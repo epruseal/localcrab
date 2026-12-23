@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+from tests._document_indexes import drop_document_indexes
+
 
 @pytest.fixture
 def store(tmp_path):
@@ -1269,6 +1271,7 @@ class TestCountMalformedProperties:
         }
 
     def test_counts_exactly_the_corrupted_rows_per_table(self, store):
+        drop_document_indexes(store._conn)
         store.upsert_node_doc("s1", "T", "good", {"pack_id": "p1"})
         store.upsert_node_doc("s1", "T", "bad1", {"pack_id": "p1"})
         store.upsert_node_doc("s1", "T", "bad2", {"pack_id": "p1"})

@@ -49,7 +49,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -61,7 +61,7 @@ from opencrab.stores import _source_fts_rank as _frank
 from opencrab.stores import _source_fts_sqlite as _sfts
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._sql_dialect import SQLITE
-from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA, _SqlDocStoreBase
+from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA, DOCUMENT_INDEXES, _SqlDocStoreBase
 from opencrab.stores._sqlite_base import _SqliteConnMixin, ddl_is_noop
 
 logger = logging.getLogger(__name__)
@@ -245,7 +245,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 try:
                     conn = self._conn  # 이 스레드 커넥션 생성 + WAL pragma
                     cur = conn.cursor()
-                    for ddl in SQLITE.render_ddl(DOC_STORE_SCHEMA):
+                    new = cur.execute(
+                        "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='doc_nodes'").fetchone() is None
+                    # #975: 선택 색인은 새 저장소에만 만든다. 있는 저장소는 운영자의 명령이 만든다.
+                    optional = [SQLITE.render_index(index) for index in DOCUMENT_INDEXES] if new else []
+                    for ddl in (*SQLITE.render_ddl(DOC_STORE_SCHEMA), *optional):
                         cur.execute(ddl)
                     conn.commit()
                     self._available = True
@@ -307,6 +311,19 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             logger.warning("LocalSQLDocStore bootstrap lock failed: %s", exc)
             self._available = False
             return
+
+    def set_document_indexes(self, names: Iterable[str], present: bool) -> list[str]:
+        """``names``의 선택 색인을 만들거나 지우고 바꾼 이름을 낸다(#975, #1056)."""
+        wanted = set(names)
+
+        def check(conn: sqlite3.Connection) -> None:
+            tables = {row[0] for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+            if not {table.name for table in DOC_STORE_SCHEMA.tables} <= tables:
+                raise RuntimeError("the document tables are missing")
+
+        self._require_available()
+        return self._set_optional_indexes(
+            [index for index in DOCUMENT_INDEXES if index.name in wanted], present, check)
 
     def _init_node_bm25(self) -> None:
         """#541: create or check the node BM25 index in one transaction.

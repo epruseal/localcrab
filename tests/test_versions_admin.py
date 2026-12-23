@@ -24,6 +24,7 @@ import pytest
 
 from opencrab.versions import admin
 from tests import _version_read_cases as cases
+from tests._document_indexes import NAMES, present
 from tests._version_env import OTHER, PACK, batch, law_item
 from tests._versions_admin_env import AdminWorld
 from tests.test_factory_single_file import _DIM, _write_ledger_state
@@ -1034,6 +1035,8 @@ def test_it16_it19_old_code_after_install_and_after_restore(world, tmp_path, old
             assert conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)).fetchone()
             conn.execute(drop)
+    # #975, #1056: 문서 저장소의 선택 색인은 옛 코드를 막지 않는다.
+    assert present(world.db) == NAMES
     accepted = _old(old_tree, world, tmp_path, "load", pack, "old-after-restore")
     assert _old_ok(accepted), (accepted.stdout, accepted.stderr)
     assert world.scalar("SELECT count(*) FROM graph_nodes WHERE node_id = 'old-after-restore'") == 1

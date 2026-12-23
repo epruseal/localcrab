@@ -23,6 +23,7 @@ from sqlalchemy import create_engine, text
 
 from apps.api import main as api
 from opencrab.auth import Principal
+from tests._document_indexes import drop_document_indexes
 from tests.test_issue948_rest_source_write_status import _rest
 
 pytestmark = pytest.mark.usefixtures("bind_test_principal")
@@ -161,7 +162,8 @@ def test_a_value_that_is_not_the_same_string_is_not_counted(store, raw):
 
 
 def test_a_row_without_valid_json_does_not_stop_the_count(local_store):
-    """PostgreSQL cannot hold such a row."""
+    """PostgreSQL cannot hold such a row. A SQLite store holds one only without the document indexes."""
+    drop_document_indexes(local_store._conn)
     _insert(local_store, "doc_nodes", [
         {"space": "s", "node_id": name, "node_type": "T", "properties": value, "updated_at": "2026"}
         for name, value in (("bad", '{"owner_id": "1"'), ("good", '{"owner_id": "1"}'))])

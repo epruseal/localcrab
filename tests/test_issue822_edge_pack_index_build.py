@@ -382,9 +382,9 @@ def test_no_sort_directory_skips_the_build(pair, monkeypatch, caplog):
     from opencrab.stores import local_graph_store
 
     graph, _docs = pair
-    assert local_graph_store._sort_file_dir_writable()
+    assert local_graph_store.sort_file_dir_writable()
     monkeypatch.setattr(local_graph_store.os, "access", lambda *_args, **_kwargs: False)
-    assert not local_graph_store._sort_file_dir_writable()
+    assert not local_graph_store.sort_file_dir_writable()
     with caplog.at_level(logging.WARNING, logger="opencrab.stores.local_graph_store"):
         for i in range(2):
             graph.upsert_node("Document", f"n{i}", {"pack_id": "p"})

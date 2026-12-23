@@ -41,8 +41,11 @@ import os
 import re
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator
-from typing import Any
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from opencrab.stores._sql_dialect import IndexSpec
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +98,42 @@ def ddl_is_noop(conn: sqlite3.Connection, statements: Iterable[str]) -> bool:
         if found[0] != stored:
             return False
     return True
+
+
+def sort_file_dir_writable() -> bool:
+    """SQLite가 색인 정렬 파일을 둘 폴더가 있는가(#822). 순서는 ``os_unix.c``의 ``unixTempFileDir``다."""
+    if os.name != "posix":
+        return True
+    candidates = (os.environ.get("SQLITE_TMPDIR"), os.environ.get("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp", ".")
+    return any(path and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK) for path in candidates)
+
+
+def _index_target(sql: str) -> str:
+    """``CREATE INDEX`` 문장에서 ``ON`` 뒤의 표와 식. 공백과 따옴표 없이 견준다. JSON 경로의 대소문자는 지킨다."""
+    return re.sub(r'[\s"]', "", re.split(r"\bON\b", sql, maxsplit=1, flags=re.IGNORECASE)[-1])
+
+
+def optional_index_names(conn: sqlite3.Connection, indexes: Iterable[IndexSpec]) -> dict[str, str]:
+    """``indexes`` 가운데 있는 것의 (정한 이름, 저장소의 이름). 손으로 만든 색인은 이름이 달라도 정의로 찾는다(#975).
+
+    정한 이름을 다른 정의가 쓰고 있으면 거부한다. 만드는 문장은 ``IF NOT EXISTS``라서 아무것도 만들지 않고
+    끝나고, 지우는 문장은 남의 색인을 지운다.
+    """
+    from opencrab.stores._single_file import ascii_identifier
+    from opencrab.stores._sql_dialect import SQLITE
+
+    stored = {ascii_identifier(name): (name, _index_target(sql or "")) for name, sql in conn.execute(
+        "SELECT name, sql FROM main.sqlite_master WHERE type='index' ORDER BY name")}
+    found = {}
+    for index in indexes:
+        target = _index_target(SQLITE.render_index(index))
+        same = [name for name, held in stored.values() if held == target]
+        name, held = stored.get(index.name, ("", target))
+        if held != target:
+            raise RuntimeError(f"another table or definition has an index named {index.name}")
+        if same:
+            found[index.name] = name or same[0]
+    return found
 
 
 class _SqliteConnMixin:
@@ -451,6 +490,57 @@ class _SqliteConnMixin:
         # store's _init_db raises it again instead of degrading.
         with store_bootstrap_lock(write_lock(data_dir)):
             yield
+
+    def _set_optional_indexes(
+        self, indexes: Sequence[IndexSpec], present: bool, check: Callable[[sqlite3.Connection], None],
+    ) -> list[str]:
+        """선택 색인을 만들거나 지우고 바꾼 색인의 정한 이름을 낸다(#1033, #975).
+
+        ``write.lock``과 트랜잭션 하나에서 한다. 끊기거나 하나라도 실패하면 앞 상태로 돌아간다. 팩 하나의
+        쓰기가 아니므로 단일 SQLite에서는 ``_tx()`` 대신 작업 단위를 직접 연다. 이 DDL은 FTS 색인을 건드리지
+        않으므로 유효했던 rowid 보호의 인증(#918)을 이어 적는다. ``check``는 잠금 안에서 스키마를 본다.
+        """
+        from opencrab.stores import _fts_rowid_guard as rowid_guard
+        from opencrab.stores._node_bm25_sqlite import FTS as NODE_FTS
+        from opencrab.stores._source_fts_sqlite import FTS as SOURCE_FTS
+        from opencrab.stores._sql_dialect import SQLITE
+
+        transaction = self._tx(immediate=True) if self._shared is None else self._shared.unit_of_work()
+        with self._bootstrap_lock(), transaction as conn:
+            check(conn)
+            found = optional_index_names(conn, indexes)
+            changed = [index for index in indexes if (index.name in found) != present]
+            if not changed:
+                return []
+            if present and not sort_file_dir_writable():
+                raise RuntimeError("no writable temporary directory for the index sort")
+            with rowid_guard.kept_over_ddl(conn, (SOURCE_FTS, NODE_FTS)):
+                for index in changed:
+                    if not present:
+                        conn.execute(f'DROP INDEX main."{found[index.name]}"')
+                        continue
+                    try:
+                        conn.execute(SQLITE.render_index(index))
+                    except sqlite3.OperationalError as exc:
+                        if str(exc) != "malformed JSON":
+                            raise
+                        raise RuntimeError(f"{index.table} has a row that is not JSON; no index was built") from exc
+                if present:
+                    # 다른 색인에만 통계가 있거나 그 통계가 새 색인의 것보다 묵었으면 SQLite가 새 색인을 고르지
+                    # 않을 수 있다. 병합 도구는 원본의 통계를 옮긴다. 그래서 표의 통계를 한 시점에서 다시 만든다.
+                    for table in dict.fromkeys(index.table for index in changed):
+                        if self._table_has_statistics(conn, table):
+                            conn.execute(f"ANALYZE main.{table}")
+        return [index.name for index in changed]
+
+    @staticmethod
+    def _table_has_statistics(conn: sqlite3.Connection, table: str) -> bool:
+        """``table``에 ``ANALYZE``의 통계가 있는가."""
+        return conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+        ).fetchone() is not None and conn.execute(
+            "SELECT 1 FROM main.sqlite_stat1 WHERE tbl=?", (table,)
+        ).fetchone() is not None
 
     def _current_schema_state(self, conn: sqlite3.Connection) -> dict[str, Any] | None:
         """``conn``의 상태에서 잠금 경로가 스키마를 바꾸지 않고 끝나면 그 경로가 정할 속성 값을 돌려준다.

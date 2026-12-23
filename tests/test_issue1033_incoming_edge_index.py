@@ -468,7 +468,7 @@ def test_the_index_is_used_right_after_the_build_in_a_store_with_statistics(stor
 @pytest.mark.parametrize("failure", ["interrupted", "after_ddl"])
 def test_a_failure_leaves_the_earlier_state(store_file, monkeypatch, present, failure):
     from opencrab.stores import _fts_rowid_guard as guard
-    from opencrab.stores import local_graph_store as module
+    from opencrab.stores import _sqlite_base as module
 
     if not present:
         _run("--apply")
@@ -493,7 +493,7 @@ def test_a_failure_leaves_the_earlier_state(store_file, monkeypatch, present, fa
     monkeypatch.setattr(guard, "kept_over_ddl", original)
     if present:
         # 정렬 파일을 둘 곳이 없으면 시작하지 않는다.
-        monkeypatch.setattr(module, "_sort_file_dir_writable", lambda: False)
+        monkeypatch.setattr(module, "sort_file_dir_writable", lambda: False)
         assert "temporary directory" in _run("--apply", code=1)["error"]
         assert not _file_has_index(store_file)
         monkeypatch.undo()

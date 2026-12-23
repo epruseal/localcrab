@@ -284,13 +284,13 @@ class TestControlsStaySame:
         pack_load.load_nodes("pack-1", f, live[0], {})
         _b, graph, docs = live
         state = pack_load.live_pack_state("pack-1", graph, docs, _NoVec())
-        calls: list[tuple[tuple[str, str], int]] = []
+        calls: list[tuple[int, int]] = []
         real = docs._fetch_all
 
         def spy(sql, params):
             rows = real(sql, params)
-            if "last_node_id" in params:
-                calls.append(((params["last_space"], params["last_node_id"]), len(rows)))
+            if "last_rowid" in params:
+                calls.append((params["last_rowid"], len(rows)))
             return rows
 
         monkeypatch.setattr(docs, "_fetch_all", spy)
