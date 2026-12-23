@@ -164,7 +164,6 @@ def load_versions(
     require_live_data("load_versions")
     from opencrab.pack.load import _require_bound_principal
     from opencrab.versions import entry
-    from opencrab.versions.write import start_incarnation
 
     principal = _require_bound_principal()
     shared = getattr(sql, "shared_file", None)
@@ -175,7 +174,7 @@ def load_versions(
     mode = "dry_run" if dry_run else "apply"
     try:
         # 입력을 읽는 동안 다시 만들어진 팩에도 쓰지 않도록 먼저 읽는다.
-        incarnation = start_incarnation(pack_name, graph=graph, docs=docs, vec=vec, sql=sql)
+        incarnation = entry.start_incarnation(pack_name, graph=graph, docs=docs, vec=vec, sql=sql)
         lines = _read_lines(path)
         build = _common_build(lines)
     except FileNotFoundError:

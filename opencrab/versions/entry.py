@@ -98,6 +98,13 @@ def migrate(pack_id: str, folder: str, approved: dict[str, Any], *, stores: Any,
                                 vec=stores.vector, sql=stores.sql, restart=restart)
 
 
+def start_incarnation(pack_id: str, **stores: Any) -> str | int:
+    """묶음 여럿을 쓰는 입구가 시작할 때 읽는 팩 세대. ``record``의 ``expected_incarnation``에 넘긴다."""
+    from opencrab.versions import write
+
+    return write.start_incarnation(pack_id, **stores)
+
+
 def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any, channel: str,
            hybrid: Any = None, loader_build: Any = None,
            expected_incarnation: str | int | None = None) -> dict[str, Any]:
