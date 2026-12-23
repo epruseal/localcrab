@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import sys
@@ -32,11 +31,10 @@ from pathlib import Path
 
 
 def _merge_module():
-    path = Path(__file__).resolve().with_name("merge_sqlite_stores.py")
-    spec = importlib.util.spec_from_file_location("merge_sqlite_stores", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from opencrab.stores import single_merge
+
+    return single_merge
 
 
 def _is_inside(path: Path, directory: Path) -> bool:

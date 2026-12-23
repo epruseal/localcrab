@@ -814,7 +814,7 @@ def test_wt21_tools_refuse_a_single_root_with_version_tables(env):
     for script in ("migrate_sqlite_to_pg", "backfill_space", "migrate_add_binary_quantization"):
         text = (REPO / "scripts" / f"{script}.py").read_text(encoding="utf-8")
         assert "reject_single_root" in text or "reject_unmanaged_single_file" in text, script
-    merge = (REPO / "scripts" / "merge_sqlite_stores.py").read_text(encoding="utf-8")
+    merge = (REPO / "opencrab" / "stores" / "single_merge.py").read_text(encoding="utf-8")
     assert "single SQLite source requires authorized access" in merge
     # migrate_graph_identity의 로컬 저장소는 공유 연결 없이 단일 파일을 열지 못한다.
     from opencrab.stores.local_graph_store import LocalGraphStore
