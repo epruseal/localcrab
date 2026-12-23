@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from scripts import search_faults as faults
+from tests._search_memory_guard import skip_if_memory_was_low
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,10 +54,10 @@ def _run(args: list[str], tmp_path: Path, script: str) -> subprocess.CompletedPr
     tmp = tmp_path / "tmp"
     tmp.mkdir(exist_ok=True)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(tmp))
-    return subprocess.run(
+    return skip_if_memory_was_low(subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / script), *args],
         cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=1500,
-    )
+    ))
 
 
 def _failed_checks(report: dict) -> list[tuple[str, str, str, object]]:
@@ -74,6 +75,26 @@ def _prepare_s0(tmp_path: Path) -> tuple[Path, Path]:
     loaded = _run(["load", "--corpus", str(corpus), "--work", str(work)], tmp_path, "search_baseline.py")
     assert loaded.returncode == 0, loaded.stdout + loaded.stderr
     return corpus, work
+
+
+@pytest.mark.parametrize("constant,skipped", [("MEM_AVAILABLE_MIN = 1 << 62", True), ("RSS_ABORT_BYTES = 0", False)])
+def test_only_low_memory_skips_an_aborted_harness(tmp_path, constant, skipped):
+    """#563: the guard of the whole machine is not a defect. Every other abort stays a failure."""
+    code = (f"import sys; sys.path.insert(0, 'scripts'); import search_baseline as b; b.{constant}; "
+            "import search_corpus as c; raise SystemExit(c.main(sys.argv[1:]))")
+    (tmp_path / "tmp").mkdir()
+    done = subprocess.run([sys.executable, "-c", code, "generate", "--preset", "S0", "--seed", "542",
+                           "--out", str(tmp_path / "corpus")], cwd=REPO_ROOT, capture_output=True, text=True, timeout=300,
+                          env=dict(os.environ, TMPDIR=str(tmp_path / "tmp")))
+    assert done.returncode == 3 and "ABORTED" in done.stderr, (done.returncode, done.stderr)
+    if skipped:
+        with pytest.raises(pytest.skip.Exception, match="mem_available"):
+            skip_if_memory_was_low(done)
+    else:
+        try:
+            assert skip_if_memory_was_low(done) is done
+        except pytest.skip.Exception as skip:  # an escaped skip would hide this failure
+            pytest.fail(f"skipped another abort: {skip}")
 
 
 def test_s0_fault_run_injects_every_scenario(tmp_path):
@@ -213,11 +234,11 @@ def test_signal_injection_does_not_depend_on_runner_speed(tmp_path, ro_delay, bu
     tmp = tmp_path / "tmp"
     tmp.mkdir(exist_ok=True)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(tmp))
-    ran = subprocess.run(
+    ran = skip_if_memory_was_low(subprocess.run(
         [sys.executable, str(REPO_ROOT / "tests" / "search_faults_timing_child_596.py"), ro_delay, budget_scale,
          "run", "--corpus", str(corpus), "--work", str(work), "--run-root", str(tmp_path / "faults"),
          "--out", str(report_path), "--scenarios", scenarios],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=1500, preexec_fn=before)
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=1500, preexec_fn=before))
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["verdict"] == "COMPLETE", (report.get("reasons"), _failed_checks(report),
                                              ran.stdout[-3000:], ran.stderr[-3000:])

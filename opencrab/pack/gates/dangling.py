@@ -12,7 +12,7 @@
     evidence 노드는 같은 id의 청크를 갖고, 같은 id의 evidence 행은 한 줄이다.
     claim과 policy 청크는 metadata 공간과 검색 앵커가 노드와 일치해야 한다.
     같은 id의 노드 행은 전부 보고 판정하므로 행 순서는 결과를 바꾸지 않는다.
-  - id가 문자열이 아닌 노드 행은 두 모드 모두 위반이다. 객체가 아닌 엣지 행과
+  - id나 space가 비어 있지 않은 문자열이 아닌 노드 행은 두 모드 모두 위반이다. 객체가 아닌 엣지 행과
     문자열이 아닌 엣지 참조는 dangling으로 센다.
   - `ev_lt_ok=True`는 기존 evidence 수 <= 청크 수 판정을 사용한다.
     evidence가 청크보다 많으면 이 완화 모드에서도 위반이다.
@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.pack.gates.chunk_bindings import (
+    blank_unusable_spaces,
     chunk_binding_violations,
     count_distinct_ids,
     evidence_node_violations,
@@ -42,11 +43,6 @@ EDGE_TGT = "target_id"
 NODE_ID = "id"
 
 
-def load_ids(path: Path | str) -> set[str]:
-    """`nodes.jsonl` 의 id 집합. shard 분할 팩도 논리 스트림으로 읽는다."""
-    return {row[NODE_ID] for row in iter_jsonl(path)}
-
-
 def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any] | None:
     """팩 하나를 점검한다. 노드·엣지 파일이 없으면 `None`(검사 불가).
 
@@ -58,7 +54,7 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
     if not (jsonl_exists(nfile) and jsonl_exists(efile)):
         return None
 
-    rows = list(iter_jsonl(nfile))
+    rows, unusable_spaces = blank_unusable_spaces(list(iter_jsonl(nfile)))
     # 노드 수와 evidence 수는 base처럼 입력 행으로 센다. 잘못된 행은 참조 판정에서만 빠진다.
     n_nodes = count_distinct_ids(rows)
     n_ev = sum(1 for row in rows if isinstance(row, dict) and row.get("space") == "evidence")
@@ -75,7 +71,7 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
     chunks = list(iter_jsonl(cfile, missing_ok=True))
     n_chunk = len(chunks)
 
-    reasons: list[str] = list(unusable_nodes)
+    reasons: list[str] = unusable_nodes + unusable_spaces
     if dangling:
         reasons.append("dangling>0")
     if ev_lt_ok:

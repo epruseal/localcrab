@@ -413,10 +413,9 @@ mkdir -p <RUN>
 git -C <REPO> fetch origin
 git -C <REPO> show <대상 커밋>:scripts/check_read_endpoints.py > <RUN>/check_read_endpoints.py
 <PY> <RUN>/check_read_endpoints.py <GW_PORT_운영> mcp --token-env <토큰 변수> --save-expected <기준 팩 목록 파일>
-grep -c . <기준 팩 목록 파일>
 ```
 
-- 합격: `RESULT: PASS`와 rc 0이다. 저장된 파일이 비어 있지 않다(`grep -c .`가 1 이상. 빈 목록은 줄바꿈 한 줄로 저장되므로 `wc -l`은 쓰지 않는다). 파일이 이미 있으면 도구가 거부한다. 이 파일은 팩 id 목록이므로 저장소에 올리지 않는다.
+- 합격: `RESULT: PASS`와 rc 0이다. 팩 목록이 비었으면 도구가 파일을 만들지 않고 rc 2로 끝난다. 파일이 이미 있어도 거부한다. 이 파일은 팩 id 목록이므로 저장소에 올리지 않는다.
 
 ```bash
 mkdir -p <RUN>

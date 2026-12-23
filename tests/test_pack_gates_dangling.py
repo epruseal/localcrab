@@ -490,3 +490,22 @@ class TestBindingCounterexamples716:
         result = check_pack(_pack(tmp_path, [_n("proof", "evidence"), _n("proof", "concept")], []))
         assert result["reasons"] == [
             "evidence==chunks 위반", "evidence chunk 미존재 proof", "node id 충돌 proof"]
+
+
+_MISSING = object()
+_BAD_SPACES = [_MISSING, None, [], ["claim"], {"a": 1}, 7, True, ""]
+
+
+class TestBadSpaceIsAViolation736:
+    @pytest.mark.parametrize("ev_lt_ok", [False, True])
+    @pytest.mark.parametrize("space", _BAD_SPACES, ids=["missing", *map(repr, _BAD_SPACES[1:])])
+    def test_a_bad_space_is_a_violation(self, tmp_path, space, ev_lt_ok):
+        nodes, edges, chunks = _reference_case("none")
+        good = check_pack(_pack(tmp_path / "good", nodes, edges, chunks), ev_lt_ok=ev_lt_ok)
+        bad_row = {**_n("odd"), "space": space}
+        if space is _MISSING:
+            bad_row.pop("space")
+        bad = check_pack(_pack(tmp_path / "bad", [*nodes, bad_row], edges, chunks), ev_lt_ok=ev_lt_ok)
+        assert good["ok"] is True, good["reasons"]
+        assert bad == good | {"ok": False, "nodes": good["nodes"] + 1,
+                              "reasons": ["node space 문자열 아님 또는 누락 odd"]}
