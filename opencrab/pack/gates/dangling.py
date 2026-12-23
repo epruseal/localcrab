@@ -17,12 +17,14 @@
   - `ev_lt_ok=True`는 기존 evidence 수 <= 청크 수 판정을 사용한다.
     evidence가 청크보다 많으면 이 완화 모드에서도 위반이다.
     이 레거시 모드는 청크 결속을 검사하지 않는다.
+  - 적재기가 읽지 않는 최상위 필드가 엣지나 청크 행에 있으면 두 모드 모두 위반이다. 저장되지 않는다(#1168).
 
 **판정만 하고 출력하지 않는다.** 어느 팩을 검사할지, 어떤 팩을 완화할지, 결과를 어떻게
 보여줄지는 전부 호출자의 정책이다.
 """
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,7 @@ from opencrab.pack.gates.chunk_bindings import (
     split_unusable_nodes,
 )
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_exists
+from opencrab.pack.schema import EDGE_KEY_ALIASES, unread_chunk_fields, unread_edge_fields
 
 # 정본 키. 이 세 값이 이 모듈의 존재 이유다 — 추측 키로 인라인 점검하면 오탐이 난다.
 EDGE_SRC = "source_id"
@@ -62,14 +65,20 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
     nodes, unusable_nodes = split_unusable_nodes(rows)
     ids = {row[NODE_ID] for row in nodes}
     n_edge = dangling = 0
+    unread: Counter = Counter()
     for e in iter_jsonl(efile):
         n_edge += 1
+        if isinstance(e, dict):
+            unread.update(("엣지", "properties", name) for name in unread_edge_fields(e))
         # 객체가 아닌 행과 문자열이 아닌 참조는 어떤 노드에도 닿지 않으므로 dangling이다.
         # 참조 키가 없으면 종전처럼 KeyError다(추측 키를 받지 않는다).
         if not isinstance(e, dict) or not is_ref(e[EDGE_SRC], ids) or not is_ref(e[EDGE_TGT], ids):
             dangling += 1
     chunks = list(iter_jsonl(cfile, missing_ok=True))
     n_chunk = len(chunks)
+    for chunk in chunks:
+        if isinstance(chunk, dict):
+            unread.update(("청크", "metadata", name) for name in unread_chunk_fields(chunk))
 
     reasons: list[str] = unusable_nodes + unusable_spaces
     if dangling:
@@ -83,6 +92,10 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
         if bindings and n_ev != n_chunk:
             reasons.append("evidence==chunks 위반")
         reasons.extend(bindings + node_type_violations(rows))
+    for (kind, home, name), count in sorted(unread.items()):
+        alias = EDGE_KEY_ALIASES.get(name) if kind == "엣지" else None
+        remedy = f"{alias!r}의 값과 다르다. 하나만 남긴다" if alias else f"{home}에 넣는다"
+        reasons.append(f"{kind} 행 {count}줄의 최상위 필드 {name!r}은 저장되지 않는다. {remedy}")
     return {
         "ok": not reasons,
         "nodes": n_nodes,
