@@ -2,16 +2,13 @@
 Shared vector-store helpers: ID generation, embedding dim-validation, and
 add/upsert input-length validation.
 
-EXTRACTED FROM (diffed byte-for-byte before extraction):
-    - opencrab/stores/chroma_store.py     (~109-170, add_texts/upsert_texts)
-    - opencrab/stores/pg_vector_store.py  (~247-318, _embed/add_texts/upsert_texts)
-    - opencrab/stores/sqlite_vec_store.py (~329-436, _embed/add_texts/upsert_texts)
+USED BY ``opencrab/stores/pg_vector_store.py`` and
+``opencrab/stores/sqlite_vec_store.py``.
 
-DESIGN CHOICE (plain functions, not a base class): the three stores keep
-    unrelated attribute names for the same concepts (``self._ef`` vs
-    ``self._embedding_function``, engine vs sqlite3 connection, etc.) and
+DESIGN CHOICE (plain functions, not a base class): the two stores hold
+    different connection objects (engine vs sqlite3 connection) and
     have divergent write paths beyond this shared preamble (vec0
-    DELETE-then-INSERT vs pgvector native UPSERT vs Chroma's collection API).
+    DELETE-then-INSERT vs pgvector native UPSERT).
     Forcing them under one base class would need either attribute-name
     coupling via a mixin protocol or constructor gymnastics for no benefit —
     these are pure input-transformation/validation steps with no state, so
@@ -19,15 +16,15 @@ DESIGN CHOICE (plain functions, not a base class): the three stores keep
     inlining it," which is the mechanical-dedup goal.
 
 CONTRACT — an owned slot may only be rewritten by its owner [#197]:
-    All three stores key their vector row/record by ``node_id``, and that key
+    Both stores key their vector row by ``node_id``, and that key
     is NOT qualified by ``pack_id``. Two packs can therefore produce the same
     ``node_id`` (a shared evidence/chunk id) and land on one slot. Until #197
     the second writer silently won it: vec0's ``upsert_texts`` deleted by
     ``node_id`` with no pack predicate then re-INSERTed the caller's row;
     pgvector's ``ON CONFLICT (node_id) DO UPDATE`` overwrote every column
-    including ``pack_id``; Chroma's replaced the record outright. The first
+    including ``pack_id``. The first
     pack's document and embedding were gone, and a query scoped to that pack
-    returned nothing — measured on all three backends.
+    returned nothing — measured on both backends.
 
     ``upsert_texts`` now REFUSES such a write. Per id: no existing row -> pass;
     existing row unowned (``pack_id`` empty, absent, or None) -> pass, because
@@ -51,12 +48,10 @@ CONTRACT — an owned slot may only be rewritten by its owner [#197]:
     ``rowcount == 0`` as the violation. That layer closes the window between
     the pre-check's unlocked SELECT and the write, in which another process
     can change the slot's owner; both raise inside a transaction, so the batch
-    rolls back. Chroma has no equivalent: no conditional write, no
-    transaction, and its cross-process lock is shared and MCP-only (#140), so
-    there the pre-check plus the store's in-process lock is the whole of it.
+    rolls back.
     Cross-process serialisation was never offered at this layer and still is
     not — that stays the caller's ``opencrab/locking.py`` write.lock
-    discipline, as ``chroma_store.upsert_texts`` documents at length.
+    discipline.
 
     WHAT THIS DOES NOT COVER. Writes only. ``delete(ids)`` still removes any
     pack's row at a given id; scoping deletion is a separate axis.
@@ -69,8 +64,7 @@ CONTRACT — an owned slot may only be rewritten by its owner [#197]:
     present and ``None``. That row reads as owned by a pack named ``None``
     here, so re-ingesting the same metadata is refused. sqlite-vec ran the
     same expression but sanitises the metadata first, which folds ``None`` to
-    ``""`` before the insert, so the shape does not arise there; chroma has no
-    owner column at all.
+    ``""`` before the insert, so the shape does not arise there.
 
     This layer does not fold that string to unowned on its own. Not because it
     could not tell the two apart -- the stored ``metadata``'s ``pack_id`` being
@@ -95,29 +89,9 @@ CONTRACT — ``upsert_texts(texts, metadatas, ids)`` full-replace semantics
       - pg_vector_store.py: ``INSERT ... ON CONFLICT (node_id) DO UPDATE SET
         metadata = EXCLUDED.metadata`` (whole-column assignment, not a jsonb
         merge) — replace.
-      - chroma_store.py: chromadb's native ``collection.upsert()`` MERGES
-        metadata into the existing record (empirically verified against
-        chromadb 1.5.7/1.5.9 — ``update()`` and ``upsert()`` both merge; only
-        delete-then-add replaces). Prior to #175 this store called
-        ``upsert()`` directly, breaking the cross-backend contract — a stale
-        key dropped by the caller's canonical metadata transform would
-        survive forever. Fixed by delete()-then-add() for exactly the ids
-        that would lose a key; where the existing metadata's keys are a
-        subset of the new one's (every brand-new id, and every caller that
-        passes the full canonical dict) the merge already equals a replace,
-        so those go through the single atomic ``upsert()`` — same observable
-        contract, no delete window. EXCEPTION [#175 v2]:
-        an id that already carries a chromadb uri (never produced by this
-        codebase, so always externally written) is routed through native
-        ``upsert()`` (merge) instead, because delete()+add() cannot carry the
-        uri over without an embedding/document mismatch — see
-        chroma_store.py's ``upsert_texts`` docstring for the full argument;
-        this matches the fallback ``opencrab/pack/load.py``'s
-        ``_vec_meta_update`` already documents for its own uri branch.
     Callers (opencrab/ontology/builder.py, opencrab/ontology/query.py,
     opencrab/pack/load.py) all pass the full canonical metadata dict on every
-    upsert_texts call, i.e. they already assume replace semantics — the
-    chroma fix makes actual behavior match what callers assumed all along.
+    upsert_texts call, i.e. they already assume replace semantics.
 
 CONTRACT -- pack-scoped raw vector export/import [#200]
     ``export_pack_vectors(pack_id)`` / ``import_vectors(records, *, pack_id)``
@@ -132,10 +106,8 @@ CONTRACT -- pack-scoped raw vector export/import [#200]
       write gate above: that one lets a pack rewrite its own slot, while an
       import that lands on ANY existing id is a fork with unmapped ids and is
       refused whoever owns it. The exception type is each backend's own --
-      sqlite-vec ``OperationalError`` (UNIQUE), pgvector ``IntegrityError``,
-      chroma ``ValueError`` from this layer's own pre-check, because chroma's
-      ``add()`` on an existing id is a SILENT no-op (measured on 1.5.9) and
-      would otherwise be the one fail-open backend. Callers must treat "any
+      sqlite-vec ``OperationalError`` (UNIQUE), pgvector ``IntegrityError``.
+      Callers must treat "any
       exception" as "this batch failed", not switch on the type.
     - **The embedding function is never called.** Embeddings are taken
       verbatim from the records, so a fork costs no re-embedding and works
@@ -156,7 +128,7 @@ CONTRACT -- pack-scoped raw vector export/import [#200]
     enforcing it rejected normal packs. Docs: docs/vector-backends.md.
 
 INTER-COPY FINDINGS:
-    - ID generation is IDENTICAL in all three: add-path uses
+    - ID generation is IDENTICAL in both: add-path uses
       ``sha256(f"{text}{time.time_ns()}")[:16]`` (time-salted, so repeated
       identical text never collides); upsert-path uses ``sha256(text)[:16]``
       (content-deterministic, so re-upserting the same text reuses the same
@@ -165,16 +137,9 @@ INTER-COPY FINDINGS:
       pg_vector_store.py and sqlite_vec_store.py:
       ``f"Embedding dim {len(vec)} != table dim {dim}."`` — unified here
       as-is, no per-store message parameter needed.
-      chroma_store.py has NO app-side ``_embed``/dim-check at all (Chroma
-      embeds internally via its own EmbeddingFunction, so there's nothing to
-      validate at this layer) — this helper is simply unused by that store.
     - The texts/metadatas/ids length-mismatch preamble
       (``"texts, metadatas, and ids must have the same length."``) is
       IDENTICAL between pg_vector_store.py and sqlite_vec_store.py.
-      chroma_store.py does NOT perform this check (it passes lists straight
-      to the chromadb collection API, which does its own validation) — a
-      structural difference, not a bug to unify; chroma's adopter is not
-      required to call ``validate_lengths``.
 """
 
 from __future__ import annotations
@@ -190,6 +155,28 @@ from typing import Any
 from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, strip_retired_keys
 
 logger = logging.getLogger(__name__)
+
+
+def sanitize_metadata(meta: dict[str, Any]) -> dict[str, Any]:
+    """Convert metadata values to scalars before a write.
+
+    Rejects non-finite floats (NaN/Infinity) outright instead of passing them
+    through (localcrab#82's vector-store sibling of the doc-store finding --
+    see ``opencrab.stores._json.dump_props`` for the SQL-JSON-column choke
+    point used by the doc/graph/PG-vector stores). ``None`` becomes ``""`` and
+    a nested value becomes its ``str()``.
+    """
+    clean: dict[str, Any] = {}
+    for k, v in meta.items():
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"metadata[{k!r}] must be a finite number, got {v!r}")
+        if isinstance(v, (str, int, float, bool)):
+            clean[k] = v
+        elif v is None:
+            clean[k] = ""
+        else:
+            clean[k] = str(v)
+    return clean
 
 
 def generate_add_ids(texts: list[str]) -> list[str]:
@@ -219,10 +206,7 @@ def default_metadatas(
 def validate_lengths(
     texts: list[str], metadatas: list[dict[str, Any]], ids: list[str]
 ) -> None:
-    """Raise ValueError when texts/metadatas/ids lengths disagree.
-
-    NOTE: chroma_store.py does not perform this check — see module docstring.
-    """
+    """Raise ValueError when texts/metadatas/ids lengths disagree."""
     if len(ids) != len(texts) or len(metadatas) != len(texts):
         raise ValueError("texts, metadatas, and ids must have the same length.")
 
@@ -256,28 +240,25 @@ def reject_batch_pack_conflicts(
 ) -> None:
     """Raise when one batch has an id claimed by two different packs [#197].
 
-    This runs BEFORE the store is read, not only before it is written, for two
-    reasons. Chroma raises ``DuplicateIDError`` on a duplicate id inside the
-    ``get()`` this layer uses to look owners up, so a later check would never
-    see the conflict; and an existing-row check cannot see it anyway -- on an
+    This runs BEFORE the store is read, not only before it is written. An
+    existing-row check cannot see this conflict -- on an
     empty slot both records read back as "no row" and both would pass, leaving
-    the backend to pick the winner (measured: sqlite-vec and pgvector keep the
-    last write, chroma refuses the batch). Whose slot it becomes is not a
-    decision to leave to write order.
+    the backend to pick the winner (measured: both backends keep the
+    last write). Whose slot it becomes is not a decision to leave to write
+    order.
 
     UNOWNED TAKES PART IN THIS COMPARISON. An id claimed once by a pack and
     once with no pack is a conflict too, even though one side names no pack.
-    Skipping the unowned side made acceptance depend on record ORDER and on
-    the backend: on an empty SQL store ``[unowned, A]`` went through and left A
+    Skipping the unowned side made acceptance depend on record ORDER:
+    on an empty store ``[unowned, A]`` went through and left A
     owning the slot, while ``[A, unowned]`` reached the write guard and rolled
-    the batch back, and chroma refused both orderings inside its own ``get()``.
+    the batch back.
     Order is exactly what this rule exists to keep out of the decision.
 
     A duplicate id whose records name the SAME state is NOT rejected here --
     two claims of pack A, or two claims of no pack. That is not a cross-pack
-    conflict, and each backend's existing behaviour for it is left exactly as
-    it was; see ``docs/vector-backends.md`` for that divergence and the
-    follow-up that may unify it.
+    conflict. The last record in the batch wins on every backend (#308); see
+    ``docs/vector-backends.md``.
     """
     owners: dict[str, str] = {}
     for doc_id, metadata in zip(ids, metadatas):
@@ -314,18 +295,15 @@ def reject_foreign_slot_writes(
     qualified by pack. Without this gate the second writer silently owned the
     whole slot and the first pack's document and embedding were gone -- a
     pack-scoped query for the first pack then returned nothing (measured on
-    all three backends, localcrab#197).
+    both backends, localcrab#197).
 
     ``existing_owners`` maps id -> the pack that currently holds that slot, for
     the ids that exist; an id absent from the mapping has no row. Each store
-    builds it from whatever it already reads: chroma from the ``get()`` its
-    rollback snapshot needs anyway (so the gate costs it no extra read), the
-    SQL stores from one ``SELECT node_id, pack_id``.
+    builds it from one ``SELECT node_id, pack_id``.
 
     The whole batch is judged before any of it is applied, so a rejected batch
     never leaves a partial write behind -- the same rule
-    ``validate_import_records`` states, and it matters most on chroma, which
-    has no transaction to roll back.
+    ``validate_import_records`` states.
 
     This gate governs WRITES ONLY. ``delete(ids)`` still removes any pack's row
     at a given id; scoping deletion is a separate axis (see
@@ -365,9 +343,6 @@ def embed_and_validate(
 
     One vector of length ``dim`` for each text fits. The writers pair the texts with the
     vectors, so a missing vector left out a row that the caller counted as saved (#948).
-
-    NOTE: chroma_store.py has no equivalent — it has no app-side embedding
-    function/dim to validate against (see module docstring).
     """
     vectors = embedding_function(list(texts))
     if len(vectors) != len(texts):
@@ -378,9 +353,8 @@ def embed_and_validate(
     return vectors
 
 
-# Keys a vector record may carry. ``uris`` is chroma-only (see
-# ``validate_import_records``'s ``allow_uris``); everything else is shared.
-_RECORD_KEYS = frozenset({"id", "embedding", "document", "metadata", "uris"})
+# Keys a vector record may carry.
+_RECORD_KEYS = frozenset({"id", "embedding", "document", "metadata"})
 
 
 def _float32_representable(value: object) -> bool:
@@ -390,8 +364,8 @@ def _float32_representable(value: object) -> bool:
     Out-of-range values do NOT raise on the way in: ``struct.pack("f", 1e40)``
     saturates to ``inf`` silently (measured), and
     ``sqlite_vec.serialize_float32`` is that same call -- so sqlite-vec would
-    store ``inf`` for a row chroma and pgvector reject outright. Doing the
-    round-trip here is what keeps the three backends on one domain, and it
+    store ``inf`` for a row pgvector rejects outright. Doing the
+    round-trip here is what keeps the two backends on one domain, and it
     puts the boundary exactly where float32 puts it rather than at a
     hand-written constant.
 
@@ -418,14 +392,11 @@ def validate_import_records(
     *,
     pack_id: str,
     dim: int | None = None,
-    allow_uris: bool = False,
 ) -> list[dict[str, Any]]:
     """Validate a whole ``import_vectors`` batch and return normalised copies.
 
     Everything is checked BEFORE any store is touched, so a bad batch cannot
-    leave a partial write behind. That matters most on chroma, which has no
-    transaction and splits large batches into chunks: without this, a single
-    bad record at position 5462 would land the first 5461 and then fail.
+    leave a partial write behind.
 
     Returns NEW record dicts with NEW metadata dicts -- the caller's input is
     never mutated. Mutating in place would leave the caller's records carrying
@@ -444,17 +415,15 @@ def validate_import_records(
       mutates in place, and the latter raises on a legacy row whose alias
       disagrees, which would block the fork entirely.
 
-    ``dim`` is passed by the stores that know their own (sqlite-vec, pgvector);
-    chroma has no app-side dim and passes ``None``. Uniform embedding LENGTH is
-    checked either way -- it needs no declared dim, and it is the chroma
-    partial-apply axis that matters most.
+    Each store passes its own ``dim``. ``None`` means the caller does not know
+    it. Uniform embedding LENGTH is checked either way.
 
-    Metadata VALUES are not type-checked. ``_sanitize_metadata`` coerces them
-    for the stores that need it, and pgvector stores nested JSON as-is, so
-    narrowing values to chroma's scalar set here would reject records pgvector
+    Metadata VALUES are not type-checked. ``sanitize_metadata`` coerces them
+    for sqlite-vec, and pgvector stores nested JSON as-is, so
+    narrowing values to a scalar set here would reject records pgvector
     itself produced -- the same over-rejection the ``node_id`` rule was
-    reverted for. Metadata KEYS are checked, because a non-str key raises in
-    chroma even after sanitising.
+    reverted for. Metadata KEYS are checked, because JSON turns a non-str key
+    into a string and the record would not read back as it was written.
     """
     if not isinstance(pack_id, str) or not pack_id:
         raise ValueError(
@@ -506,20 +475,6 @@ def validate_import_records(
                 f"import_vectors: record {pos} document must be str or None, "
                 f"got {type(document).__name__}"
             )
-
-        uris = record.get("uris")
-        if uris is not None:
-            if not allow_uris:
-                raise ValueError(
-                    f"import_vectors: record {pos} carries uris "
-                    f"({uris!r}) but this backend cannot store them; "
-                    "dropping it silently would lose data"
-                )
-            if not isinstance(uris, str):
-                raise ValueError(
-                    f"import_vectors: record {pos} uris must be str or None, "
-                    f"got {type(uris).__name__}"
-                )
 
         embedding = record["embedding"]
         if isinstance(embedding, (str, bytes)) or not isinstance(embedding, Sequence):
@@ -589,8 +544,6 @@ def validate_import_records(
             "document": document,
             "metadata": clean_metadata,
         }
-        if allow_uris:
-            entry["uris"] = uris
         normalised.append(entry)
 
     return normalised

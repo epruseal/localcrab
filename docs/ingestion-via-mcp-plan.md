@@ -2,6 +2,8 @@
 
 상태: 제안 (Proposed) · 최초 작성일: 2026-06-18 · 개정: 2026-07-03(post-chroma 3-백엔드 현행화) · 코드 구현 없음 (설계 문서)
 
+> **2.0.0 뒤의 읽는 법(#773):** Chroma 벡터 백엔드, `EMBEDDING_BACKEND=local`, `chroma.lock`은 2.0.0에서 없어졌다. 이 문서에서 Chroma를 말하는 조건과 절차는 모두 이력이다. 지금 벡터 백엔드는 `sqlite-vec`와 `pgvector` 둘이고, 정본은 `docs/vector-backends.md`다.
+
 > **개정 배경:** 최초 작성 시점엔 벡터 백엔드가 Chroma 하나뿐이었고, 이 문서의 핵심 동기는 "적재 시 MCP 중지" 운영 제약과 `chroma.lock(LOCK_EX)` 회피였다. 현재는 `VECTOR_BACKEND`가 `chroma`/`sqlite-vec`/`pgvector` 3종이고, **로컬 모드 기본값이 이미 `sqlite-vec`로 바뀌었다** — chroma는 이제 예외 경로(`EMBEDDING_BACKEND=local` 롤백, 명시적 오버라이드)다. docker 모드(Neo4j, MongoDB, Chroma HTTP)는 2.0.0에서 없어졌다(#773). §1이 이 현행 아키텍처를 먼저 설명하고, chroma 전용이었던 배경 서술은 §10(이력)으로 압축했다. §2 이후의 실질 설계(신규 MCP write 도구, 배치·purge-replace)는 벡터 백엔드와 무관하게 대부분 유효하다.
 
 범위 확정: `pack_purge`(삭제) · `pack_ingest_chunks`(청크 배치) **두 신규 MCP write 도구 신설 포함**. `--fresh`(purge-replace)까지 MCP 무중단으로 달성한다.

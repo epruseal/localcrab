@@ -1,7 +1,7 @@
 """Characterization tests for opencrab/ontology/query.py uncovered contracts.
 
 Scope (see coverage gaps against the existing test_query_*.py / test_bm25_*.py
-suite): BM25 debounced-rebuild worker lifecycle edge cases, the 3-way Chroma
+suite): BM25 debounced-rebuild worker lifecycle edge cases, the vector
 where-filter fallback's final exception leg, the keyword_search unavailable
 and routing contracts, _policy_filter, _graph_expand's pack_ids
 forwarding + per-anchor exception isolation, ingest()'s early-return and

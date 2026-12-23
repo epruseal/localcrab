@@ -7,7 +7,7 @@ TestNonePackIdIsStoredAsUnowned`` 참고), **그 버그가 과거에 써놓은 �
 남아 있어 정당한 소유자의 재적재를 막는다. 이 모듈은 그 잔존 데이터를 복구하는
 스크립트를 검증한다. 현재 스토어/게이트 코드 자체에는 결함이 없다.
 
-``pg`` 백엔드 전용이다(sqlite-vec/chroma는 이 오염 형태가 구조적으로 없다, 설계
+``pg`` 백엔드 전용이다(sqlite-vec은 이 오염 형태가 구조적으로 없다, 설계
 §2.1). ``tests/_vec_helpers.py::build_vector_store("pg", ...)``를 재사용해 실 PG
 연결이 없으면(``OPENCRAB_PG_TEST_URL`` 미설정) 깔끔히 skip한다.
 

@@ -17,11 +17,11 @@ from opencrab.pack import delete_journal
 from opencrab.pack.load import delete_pack
 from opencrab.pack.ownership import create_pack, get_pack
 from tests.test_delete_pack_journal import (  # noqa: F401 -- 픽스처 재사용
-    _ChromaShapedButUnavailable,
     _delete,
     _live_node_ids,
     _registry,
     _seed_pack,
+    _ShapedButUnavailable,
     live,
     pack_sql,
 )
@@ -61,7 +61,7 @@ class TestCompletedDeleteClearsJournal:
         """가용하지 않은 벡터 백엔드는 벡터 축을 끝내지 못한다. 저널은 남는다."""
         graph, docs = stores
         _seed_pack(graph, docs, tmp_path, "p", ["a1"])
-        _delete("p", graph, docs, _ChromaShapedButUnavailable(), sql=_registry(tmp_path))
+        _delete("p", graph, docs, _ShapedButUnavailable(), sql=_registry(tmp_path))
         journal = delete_journal.load_journal(tmp_path, "p")
         assert journal is not None
         assert journal["axes"]["vectors"]["done"] is False
@@ -116,7 +116,7 @@ class TestCompletedDeleteClearsJournal:
         _seed_pack(graph, docs, tmp_path, "p", ["a1"])
         row = get_pack(_registry(tmp_path), "p")
         delete_journal.save_journal(tmp_path, "p", _all_done_journal(row["created_at"]))
-        _delete("p", graph, docs, _ChromaShapedButUnavailable(), sql=_registry(tmp_path), resume=True)
+        _delete("p", graph, docs, _ShapedButUnavailable(), sql=_registry(tmp_path), resume=True)
         journal = delete_journal.load_journal(tmp_path, "p")
         assert journal is not None
         assert journal["axes"]["vectors"]["done"] is False

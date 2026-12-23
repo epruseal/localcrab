@@ -74,7 +74,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 - 서로 다른 파일(예: 그래프, 문서, 벡터 저장소)이 정확히 같은 시점을 가리킨다는 보장은 `write.lock`을 지키는 쓰기 주체에 한한다. 서비스의 MCP 쓰기 도구의 데이터 쓰기와 그 이벤트 기록은 다섯 파일 모드에서도 `write.lock` 안에서 한다. 다섯 파일 모드의 백업은 `billing.db.lock`을 쥐지 않는다. 단일 SQLite 모드의 보장은 [단일 SQLite 모드](#단일-sqlite-모드671)에 따로 적는다. 아래는 `write.lock`을 지키지 않는다.
   - 질의 이벤트의 `billing.db` 쓰기(이슈 #105에 따라 의도적으로 잠금 밖이다). 다섯 파일 모드에서는 `billing.db`와 다른 파일이 같은 시점을 가리킨다는 보장이 없다.
   - 다섯 파일 모드의 사용자 생성 CLI. 저장소를 초기화할 때는 `write.lock`을 얻지만 그 뒤의 사용자와 기본 팩 INSERT는 이 잠금 밖이다.
-  - `scripts/` 아래의 일부 스크립트: `reconcile_doc_graph_nodes.py`, `migrate_chroma_to_sqlite_vec.py`, `migrate_add_binary_quantization.py`.
+  - `scripts/` 아래의 일부 스크립트: `reconcile_doc_graph_nodes.py`, `migrate_add_binary_quantization.py`.
   다섯 파일 모드에서는 이 주체들을 백업과 겹쳐 실행하지 않는다. 겹치면 파일 사이 정렬이 어긋날 수 있다. 단일 모드의 질의 이벤트는 백업과 `billing.db.lock`으로 조정된다. 다른 쓰기 도구의 잠금 사용은 운영자가 확인한다.
 - 디렉터리형 대상(`chroma/`, `docs/`)과 `graph.kuzu`는 고정 구간 안에서 바이트 단위로 복사한다. 이 복사는 그동안 다른 프로세스가 쓰지 않을 때만 일관되며, 세트에는 `unverified`로 기록된다. 각 디렉터리 복사 바로 아래의 `chroma.sqlite3`가 일반 파일이면 잠금 블록 안에서 `integrity_check`를 돌린다(링크이면 건너뛴다). 그 파일이 통과해도 인덱스와 세그먼트 파일이 맞는다는 뜻은 아니다.
 - ANN 행 파일(`*.anncache`)은 백업 대상이 아니다. DB에서 다시 만드는 파일이다(`docs/issue-956-ann-cold-start.md`). 데이터 디렉터리를 통째로 복사하는 다른 백업에서는 `*.anncache*`를 뺀다.

@@ -40,7 +40,7 @@ BOB = Principal(user_id="user_bob_74", is_local=False, disabled=False)
 
 
 @pytest.fixture
-def stack(tmp_path):
+def stack(tmp_path, mock_embedding):
     """Real local store stack, isolated per test. Mirrors tests/test_pack_fork.py."""
     from opencrab.stores.factory import (
         make_doc_store,
@@ -49,9 +49,7 @@ def stack(tmp_path):
         make_vector_store,
     )
 
-    settings = Settings(
-        STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path), EMBEDDING_BACKEND="local",
-    )
+    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
     graph = make_graph_store(settings)
     docs = make_doc_store(settings)
     vector = make_vector_store(settings)
@@ -1096,14 +1094,13 @@ def test_12d_one_char_over_budget_source_survives_repeated_fork(stack):
 
 
 @pytest.fixture()
-def rest_env(tmp_path, monkeypatch):
+def rest_env(tmp_path, monkeypatch, mock_embedding):
     """REST/CLI 진입점을 위한 별도 프로세스 환경 — `stack` 과 달리 env var 로
 
     settings 를 구성해야 REST/CLI 자신의 `get_settings()` 가 이 값을 본다.
     """
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("STORAGE_MODE", "local")
-    monkeypatch.setenv("EMBEDDING_BACKEND", "local")
     from opencrab.config import get_settings
 
     get_settings.cache_clear()
@@ -1163,10 +1160,9 @@ def rest_client(rest_env, rest_module, monkeypatch):
 
 
 @pytest.fixture()
-def cli74_env(tmp_path, monkeypatch):
+def cli74_env(tmp_path, monkeypatch, mock_embedding):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("STORAGE_MODE", "local")
-    monkeypatch.setenv("EMBEDDING_BACKEND", "local")
     from opencrab.config import get_settings
 
     get_settings.cache_clear()

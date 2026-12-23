@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 
-from opencrab.pack.normalize import chroma_safe_meta, resolve_node_space_type
+from opencrab.pack.normalize import resolve_node_space_type, scalar_meta
 
 # 튜플은 해시할 수 없는 space 값도 예외 없이 비교한다.
 RULE_SPACES = ("claim", "policy")
@@ -136,7 +136,7 @@ def chunk_binding_violations(nodes: list[dict], chunks: list[dict]) -> list[str]
         metadata = metadata if isinstance(metadata, dict) else {}
         if metadata.get("space") != space:
             violations.append(f"chunk metadata space 불일치 {_short(ident)}")
-        display_id = chroma_safe_meta(metadata).get("node_id")
+        display_id = scalar_meta(metadata).get("node_id")
         if display_id and display_id != ident:
             violations.append(f"chunk metadata node_id 불일치 {_short(ident)}")
     return violations

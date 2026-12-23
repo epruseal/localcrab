@@ -1390,58 +1390,6 @@ def test_foreign_source_without_graph_keeps_a_remaining_doc_anchor_slot(tmp_path
         env.close()
 
 
-@pytest.mark.parametrize("owner", [PACK, OTHER])
-@pytest.mark.parametrize("deletion", ["normal", "silent_partial", "recheck_failed"])
-def test_shared_slot_chroma_uses_one_lock_and_preserves_foreign_slot(tmp_path, monkeypatch, owner, deletion):
-    """Chroma 후보 조회와 원시 삭제는 같은 잠금을 한 번만 잡는다."""
-    from tests.test_pack_load import _FakeChromaCollection
-
-    class Lock:
-        depth = 0
-        def __enter__(self):
-            assert self.depth == 0, "비재진입 잠금을 다시 잡았다"
-            self.depth += 1
-        def __exit__(self, *args):
-            self.depth -= 1
-    class Collection(_FakeChromaCollection):
-        def get(self, ids=None, where=None, include=None):
-            if ids is not None:
-                assert lock.depth == 1
-                if deletion == "recheck_failed" and self.delete_calls:
-                    raise RuntimeError("injected confirmation failure")
-                ids = [i for i in ids if self._rows.get(i) == (where or {}).get("pack_id")]
-            return super().get(ids=ids, where=where, include=include)
-        def delete(self, ids):
-            assert lock.depth == 1
-            return super().delete(ids)
-    class Vec:
-        available = True
-        def delete(self, ids):
-            raise AssertionError("잠금 안에서 공개 delete를 부르면 안 된다")
-    env = _Env("five", tmp_path / "five", monkeypatch)
-    try:
-        env.run(*_FIRST, env.d / "initial")
-        _seed_write(env, lambda: env.docs.upsert_source("o1", "shared chunk", {"pack_id": PACK}))
-        live = _live(env)
-        lock = Lock()
-        vec = Vec()
-        vec._lock = lock
-        vec._collection = Collection({"o1": owner, "oc1": OTHER})
-        if deletion == "silent_partial":
-            vec._collection.lossy_delete_ids.add("o1")
-        live["vec_ids"] = {"o1"} if owner == PACK else set()
-        result = _finalize(env, live, set(live["nodes"]), set(live["chunks"]) - {"o1"}, vec=vec)
-        unconfirmed = owner == PACK and deletion != "normal"
-        assert ("o1" in vec._collection._rows) == (owner == OTHER or deletion == "silent_partial")
-        assert ("o1" in _source_ids(env)) == unconfirmed, "미확인 삭제의 원본 보류가 어긋났다"
-        assert result["vec_orphan_del"] == int(owner == PACK and deletion == "normal")
-        assert result["chunk_del"] == int(not unconfirmed)
-        assert vec._collection._rows["oc1"] == OTHER
-        assert "o1" in _graph_ids(env)
-    finally:
-        env.close()
-
-
 def test_shared_vector_pg_distinguishes_foreign_objects_from_string_scalars():
     """PG 정상 다른 팩 객체만 슬롯 회수를 허용한다."""
     import os

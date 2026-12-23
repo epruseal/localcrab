@@ -4,50 +4,50 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from opencrab.ontology.query import HybridQuery, _build_chroma_where
+from opencrab.ontology.query import HybridQuery, _build_where
 from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
 # ---------------------------------------------------------------------------
-# T3 — _build_chroma_where four cases
+# T3 — _build_where four cases
 # ---------------------------------------------------------------------------
 
 
 def test_t3_build_where_none() -> None:
-    assert _build_chroma_where() is None
-    assert _build_chroma_where(spaces=None, pack_ids=None) is None
+    assert _build_where() is None
+    assert _build_where(spaces=None, pack_ids=None) is None
 
 
 def test_t3_build_where_spaces_only_single() -> None:
-    assert _build_chroma_where(spaces=["claim"]) == {"space": "claim"}
+    assert _build_where(spaces=["claim"]) == {"space": "claim"}
 
 
 def test_t3_build_where_spaces_only_multi() -> None:
-    where = _build_chroma_where(spaces=["claim", "policy"])
+    where = _build_where(spaces=["claim", "policy"])
     assert where == {"space": {"$in": ["claim", "policy"]}}
 
 
 def test_t3_build_where_pack_ids_only_single() -> None:
-    assert _build_chroma_where(pack_ids=["pack-a"]) == {"pack_id": "pack-a"}
+    assert _build_where(pack_ids=["pack-a"]) == {"pack_id": "pack-a"}
 
 
 def test_t3_build_where_pack_ids_only_multi() -> None:
-    where = _build_chroma_where(pack_ids=["pack-a", "pack-b"])
+    where = _build_where(pack_ids=["pack-a", "pack-b"])
     assert where == {"pack_id": {"$in": ["pack-a", "pack-b"]}}
 
 
 def test_t3_build_where_combined() -> None:
-    where = _build_chroma_where(spaces=["claim"], pack_ids=["pack-a"])
+    where = _build_where(spaces=["claim"], pack_ids=["pack-a"])
     assert where == {
         "$and": [{"space": "claim"}, {"pack_id": "pack-a"}],
     }
 
 
 # ---------------------------------------------------------------------------
-# T12 — Chroma where fallback on exception
+# T12 — vector where fallback on exception
 # ---------------------------------------------------------------------------
 
 
-def _make_hybrid_with_chroma(query_mock: MagicMock) -> HybridQuery:
+def _make_hybrid_with_vector(query_mock: MagicMock) -> HybridQuery:
     chroma = MagicMock()
     chroma.available = True
     chroma.query = query_mock
@@ -64,7 +64,7 @@ def test_t12_vector_search_server_side_when_no_unpackaged() -> None:
         "distance": 0.1,
     }
     query_mock = MagicMock(return_value=[hit])
-    hybrid = _make_hybrid_with_chroma(query_mock)
+    hybrid = _make_hybrid_with_vector(query_mock)
     results = hybrid._vector_search(
         "alpha", spaces=None, limit=5,
         pack_ids=["pack-a"], include_unpackaged=False,
@@ -98,7 +98,7 @@ def test_t12_vector_search_fallback_on_exception() -> None:
         return [hit_a, hit_b]
 
     query_mock = MagicMock(side_effect=fake_query)
-    hybrid = _make_hybrid_with_chroma(query_mock)
+    hybrid = _make_hybrid_with_vector(query_mock)
     results = hybrid._vector_search(
         "alpha", spaces=None, limit=5,
         pack_ids=["pack-a"], include_unpackaged=False,
@@ -172,7 +172,7 @@ def test_767_fallback_reports_incomplete_without_leaking_scope(reject_all) -> No
             raise ValueError("synthetic filter rejection")
         return [foreign, wrong_space]
 
-    hybrid = _make_hybrid_with_chroma(MagicMock(side_effect=rejected))
+    hybrid = _make_hybrid_with_vector(MagicMock(side_effect=rejected))
     outcome = hybrid.query(
         "question", pack_ids=["pack-a"], spaces=["claim"],
         use_bm25=False, use_fts=False, use_rerank=False,
@@ -193,7 +193,7 @@ def test_767_fallback_skips_invalid_space_without_losing_answer(invalid_space) -
         "id": "invalid", "document": "invalid", "distance": 0.2,
         "metadata": {"node_id": "invalid", "pack_id": "pack-a", "space": invalid_space},
     }
-    hybrid = _make_hybrid_with_chroma(MagicMock(side_effect=[ValueError("rejected"), [answer, invalid]]))
+    hybrid = _make_hybrid_with_vector(MagicMock(side_effect=[ValueError("rejected"), [answer, invalid]]))
     outcome = hybrid.query(
         "question", pack_ids=["pack-a"], spaces=["claim"],
         use_bm25=False, use_fts=False, use_rerank=False,
@@ -267,7 +267,7 @@ def test_t12_vector_search_post_filter_when_unpackaged() -> None:
         "distance": 0.4,
     }
     query_mock = MagicMock(return_value=[hit_a, hit_orphan, hit_foreign])
-    hybrid = _make_hybrid_with_chroma(query_mock)
+    hybrid = _make_hybrid_with_vector(query_mock)
     results = hybrid._vector_search(
         "x", spaces=None, limit=5,
         pack_ids=["pack-a"], include_unpackaged=True,
@@ -284,7 +284,7 @@ def test_t12_post_filter_overfetch_n_results() -> None:
     """include_unpackaged=True makes the request overfetch: max(min(limit, 80) * 4, 20)."""
     hit = {"id": "v1", "document": "a", "metadata": {"pack_id": "pack-a", "node_id": "n1"}, "distance": 0.1}
     query_mock = MagicMock(return_value=[hit])
-    hybrid = _make_hybrid_with_chroma(query_mock)
+    hybrid = _make_hybrid_with_vector(query_mock)
     hybrid._vector_search("x", spaces=None, limit=5, pack_ids=["pack-a"], include_unpackaged=True)
     kwargs = query_mock.call_args.kwargs
     # max(min(5, 80) * 4, 20) = max(20, 20) = 20
@@ -304,7 +304,7 @@ def test_t12_post_filter_matching_behind_foreign_hits_survives() -> None:
     ]
     matching = {"id": "v99", "document": "match", "metadata": {"pack_id": "pack-a", "node_id": "n99"}, "distance": 0.5}
     query_mock = MagicMock(return_value=foreign_hits + [matching])
-    hybrid = _make_hybrid_with_chroma(query_mock)
+    hybrid = _make_hybrid_with_vector(query_mock)
     results = hybrid._vector_search("x", spaces=None, limit=5, pack_ids=["pack-a"], include_unpackaged=True)
     assert any(r.node_id == "n99" for r in results)
 
@@ -313,7 +313,7 @@ def test_t12_no_overfetch_server_side_path() -> None:
     """Without include_unpackaged, server-side filter is used and n_results is not over-fetched."""
     hit = {"id": "v1", "document": "a", "metadata": {"pack_id": "pack-a", "node_id": "n1"}, "distance": 0.1}
     query_mock = MagicMock(return_value=[hit])
-    hybrid = _make_hybrid_with_chroma(query_mock)
+    hybrid = _make_hybrid_with_vector(query_mock)
     hybrid._vector_search("x", spaces=None, limit=5, pack_ids=["pack-a"], include_unpackaged=False)
     kwargs = query_mock.call_args.kwargs
     # No overfetch: min(5, 80) = 5
@@ -331,12 +331,12 @@ def test_51_vector_search_forwards_spaces_where_clause() -> None:
 
     ``pack_ids`` is now a required kwarg (issue #147); with a single pack
     scope and no ``include_unpackaged``, the server-side where clause
-    combines the spaces AND pack predicates via ``_build_chroma_where``'s
+    combines the spaces AND pack predicates via ``_build_where``'s
     ``$and`` form -- the spaces predicate is still exactly what's asserted,
     just alongside the now-mandatory pack predicate rather than alone."""
     hit = {"id": "v1", "document": "a", "metadata": {"space": "claim", "node_id": "n1"}, "distance": 0.1}
     query_mock = MagicMock(return_value=[hit])
-    hybrid = _make_hybrid_with_chroma(query_mock)
+    hybrid = _make_hybrid_with_vector(query_mock)
     results = hybrid._vector_search("x", spaces=["claim"], limit=5, pack_ids=["pack-a"])
     kwargs = query_mock.call_args.kwargs
     assert kwargs["where"] == {"$and": [{"space": "claim"}, {"pack_id": "pack-a"}]}
@@ -347,7 +347,7 @@ def test_51_query_sets_transitional_warning_when_spaces_filter_used() -> None:
     """query() surfaces a caller-visible warning when a spaces filter is active.
 
     Root cause: vectors ingested before builder.py wrote 'space' into metadata
-    have no such key, and SqliteVecStore/Chroma both treat a missing key as a
+    have no such key, and both vector stores treat a missing key as a
     match failure (not "ignored"), so a spaces filter silently zeroes the
     vector leg for pre-fix data until a backfill runs. Callers must be able to
     tell "no results" apart from "filter could not be applied".
@@ -400,7 +400,7 @@ def test_51_query_outcome_still_iterates_len_and_indexes_like_a_list() -> None:
 
 def test_51_builder_writes_space_into_vector_metadata() -> None:
     """Root fix: OntologyBuilder.add_node must write 'space' into vector metadata
-    so the where-clause SqliteVecStore/_build_chroma_where builds actually has a
+    so the where-clause SqliteVecStore/_build_where builds actually has a
     key to match against, for nodes ingested from here on.
 
     #148: add_node now calls current_principal() and authorize(sql,

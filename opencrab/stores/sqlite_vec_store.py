@@ -1,24 +1,19 @@
 """
 sqlite-vec vector store adapter (SQLite-unified backend).
 
-Drop-in replacement for :class:`ChromaStore` that keeps the vector index in the
-same SQLite WAL discipline as the graph/doc/sql stores, removing Chroma's
-"single-process writer" constraint (and the custom flock layer built around it).
-See ``docs/vector-backends.md`` sections 2 and 4 for the design.
+Keeps the vector index in the same SQLite WAL discipline as the graph/doc/sql
+stores. See ``docs/vector-backends.md`` sections 2 and 4 for the design.
 
-WHY A SEPARATE STORE (not an embedding-function swap):
-    sqlite-vec is a *vector store backend*, not an embedding backend. Chroma
-    embeds text internally; sqlite-vec stores raw vectors, so the app computes
-    the embedding (KURE via ResilientEmbeddingFunction) and INSERTs the vector.
-    The embedding path is identical to Chroma's ``openai`` branch — only the
-    storage/search backend changes. Selection is via ``VECTOR_BACKEND``.
+EMBEDDING:
+    sqlite-vec is a *vector store backend*, not an embedding backend. It stores
+    raw vectors, so the app computes the embedding (KURE via
+    ResilientEmbeddingFunction) and INSERTs the vector. Selection of the store
+    is via ``VECTOR_BACKEND``.
 
-CONTRACT PARITY (ChromaStore, chroma_store.py):
+CONTRACT PARITY (PgVectorStore, pg_vector_store.py):
     Same public methods/signatures/returns/guards. ``query`` returns dicts with
     keys ``id/document/metadata/distance`` where ``distance`` is cosine distance
-    (1 - cos), so the caller's ``score = 1 - distance`` is preserved. ID rules,
-    ``_sanitize_metadata``, and the ``available``/``ping``/``count->0`` guards
-    are reused verbatim.
+    (1 - cos), so the caller's ``score = 1 - distance`` is preserved.
 
 CONCURRENCY (LocalSQLDocStore pattern, local_sql_doc_store.py):
     Each thread gets its own sqlite3 connection (threading.local); a
@@ -35,7 +30,7 @@ VEC0 NOTES (verified against sqlite-vec 0.1.9):
       ``WHERE embedding MATCH ? AND k = ? [AND pack_id = ?] ORDER BY distance``.
     - metadata columns are limited (16 cols, 6 operators, no IN). We therefore
       store the full metadata dict as an auxiliary JSON column and replicate
-      Chroma ``where`` semantics ($in/$and/space) with a Python post-filter.
+      the ``where`` semantics ($in/$and/space) with a Python post-filter.
       The post-filter reads an absent or None ``pack_id`` as the empty owner.
       Only single ``pack_id`` equality goes down to the partition key.
 
@@ -130,11 +125,11 @@ from opencrab.stores._vector_base import (
     generate_upsert_ids,
     reject_batch_pack_conflicts,
     reject_foreign_slot_writes,
+    sanitize_metadata,
     slot_owner,
     validate_import_records,
     validate_lengths,
 )
-from opencrab.stores.chroma_store import _sanitize_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -309,7 +304,7 @@ class _AnnCache:
 
 
 class SqliteVecStore(_SqliteConnMixin):
-    """sqlite-vec (vec0) adapter mirroring the ChromaStore public interface."""
+    """sqlite-vec (vec0) adapter with the public interface of PgVectorStore."""
 
     # Rows below which no ANN row file is written (#956): a full build of so few rows is fast.
     _ANN_FILE_MIN_ROWS = 4096
@@ -335,8 +330,8 @@ class SqliteVecStore(_SqliteConnMixin):
             the vector store stays independently swappable.
         embedding_function:
             App-side embedding callable ``(list[str]) -> list[list[float]]``
-            (ResilientEmbeddingFunction / KURE). REQUIRED — unlike Chroma there
-            is no internal EF.
+            (ResilientEmbeddingFunction / KURE). REQUIRED — sqlite-vec
+            has no internal embedding function.
         dim:
             Vector dimension (KURE = 1024). The vec0 table is declared
             ``float[dim]``; writes with a mismatched length are rejected.
@@ -658,8 +653,7 @@ class SqliteVecStore(_SqliteConnMixin):
     ) -> list[str]:
         """Add text chunks (content+time hash IDs when omitted).
 
-        NOTE: unlike ChromaStore.add_texts (which warns and skips duplicate ids
-        without raising), this is a plain vec0 INSERT and raises on a duplicate
+        NOTE: this is a plain vec0 INSERT and raises on a duplicate
         primary key — vec0 supports neither INSERT OR IGNORE nor UPSERT. Callers
         that may re-add ids should use upsert_texts (builder.py uses upsert)."""
         self._require_available()
@@ -669,7 +663,7 @@ class SqliteVecStore(_SqliteConnMixin):
             ids = generate_add_ids(texts)
         metadatas = default_metadatas(texts, metadatas)
         validate_lengths(texts, metadatas, ids)
-        clean_meta = [_sanitize_metadata(m) for m in metadatas]
+        clean_meta = [sanitize_metadata(m) for m in metadatas]
         vectors = self._embed(texts)
         insert_sql = self._insert_sql()
         with self._tx() as conn:
@@ -714,7 +708,7 @@ class SqliteVecStore(_SqliteConnMixin):
         metadatas = default_metadatas(texts, metadatas)
         validate_lengths(texts, metadatas, ids)
         reject_batch_pack_conflicts(ids, metadatas)
-        clean_meta = [_sanitize_metadata(m) for m in metadatas]
+        clean_meta = [sanitize_metadata(m) for m in metadatas]
         vectors = self.prepare_upsert_vectors(texts)
         return self.upsert_precomputed(texts, clean_meta, ids, vectors)
 
@@ -731,7 +725,7 @@ class SqliteVecStore(_SqliteConnMixin):
         if len(vectors) != len(texts) or any(len(vec) != self._dim for vec in vectors):
             raise ValueError("precomputed vectors do not match texts or dimension")
         reject_batch_pack_conflicts(ids, metadatas)
-        clean_meta = [_sanitize_metadata(m) for m in metadatas]
+        clean_meta = [sanitize_metadata(m) for m in metadatas]
         insert_sql = self._insert_sql()
         with self._tx() as conn:
             self._require_version_free(conn, ids)
@@ -867,7 +861,7 @@ class SqliteVecStore(_SqliteConnMixin):
         version: Any = None,
     ) -> list[dict[str, Any]]:
         """Semantic KNN search. Returns dicts with keys id/document/metadata/
-        distance (cosine distance = 1 - cos), matching ChromaStore.query.
+        distance (cosine distance = 1 - cos), matching PgVectorStore.query.
 
         ``version`` (#810 HS1) is an ``opencrab.versions.search.SourceJudge``
         or None. With it, a revision row (id prefix ``vrev:``) must also pass
@@ -953,7 +947,7 @@ class SqliteVecStore(_SqliteConnMixin):
         # emits pack (exact, pushed down) and space filters; space is only written
         # to vector metadata starting with builder.py's #51 fix, so vectors ingested
         # before that fix still have no "space" key and match nothing here (missing
-        # key = _MISSING = no match, replicating Chroma's missing-key semantics) —
+        # key = _MISSING = no match) —
         # query.py surfaces a transitional warning for this until a backfill runs.
         # The residual path itself is a correctness safety net, not a hot path.
         #
@@ -2493,7 +2487,7 @@ class SqliteVecStore(_SqliteConnMixin):
             self._require_version_free(conn, [record["id"] for record in clean])
             self._require_pack_owners([pack_id])
             for record in clean:
-                meta = _sanitize_metadata(record["metadata"])
+                meta = sanitize_metadata(record["metadata"])
                 conn.execute(
                     insert_sql,
                     self._insert_params(
@@ -2555,7 +2549,7 @@ class SqliteVecStore(_SqliteConnMixin):
 
 
 # ---------------------------------------------------------------------------
-# where-clause parity helpers (replicate Chroma `where` semantics in Python;
+# where-clause parity helpers (evaluate the `where` dict in Python;
 # pack_id reads an absent or None value as the empty owner, see _read_field)
 # ---------------------------------------------------------------------------
 
@@ -2665,13 +2659,12 @@ def _is_pack_only(where: dict[str, Any] | None) -> bool:
 def _build_predicate(
     where: dict[str, Any] | None,
 ) -> Callable[[dict[str, Any]], bool] | None:
-    """Compile a Chroma ``where`` dict into a metadata predicate.
+    """Compile a ``where`` dict into a metadata predicate.
 
-    Supports the operators localcrab actually emits (_build_chroma_where):
+    Supports the operators localcrab actually emits (query.py, _build_where):
     flat ``{field: scalar}`` equality, ``{field: {"$in": [...]}}`` membership,
     ``{"$and": [...]}`` / ``{"$or": [...]}`` composition, plus ``$eq``/``$ne``.
-    A missing metadata key never matches an equality or membership test, as
-    in Chroma. The key ``pack_id`` is the exception. An absent or None
+    A missing metadata key never matches an equality or membership test. The key ``pack_id`` is the exception. An absent or None
     ``pack_id`` reads as the empty owner. The partition column stores the
     same value. Returns None when ``where`` is empty (no filtering)."""
     if not where:

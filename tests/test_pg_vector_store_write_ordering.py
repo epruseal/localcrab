@@ -6,7 +6,7 @@ additionally runs an ownership SELECT via ``_slot_owners`` -- before the
 per-row ``dump_props()`` call validates metadata. A batch carrying
 non-finite metadata therefore pays for the embedding call (and, for
 upsert, a DB round trip) before the ``ValueError`` fires, unlike the
-Chroma/sqlite-vec paths, which validate the whole batch up front.
+sqlite-vec path, which validates the whole batch up front.
 ``import_vectors`` has the same shape: within its single transaction it
 can execute earlier ``INSERT`` statements before a later record's
 ``dump_props()`` raises -- harmless under the ``engine.begin()`` rollback,

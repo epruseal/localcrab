@@ -884,7 +884,7 @@ def test_backup_file_is_audited_without_the_live_store(single, tmp_path):
 
 def test_unsupported_and_missing_stores_are_refused(tmp_path, monkeypatch):
     world = World("five", tmp_path, monkeypatch)
-    other = world.settings.model_copy(update={"storage_mode": "postgres"})
+    other = world.settings.model_copy(update={"storage_mode": "pg"})
     with pytest.raises(admin.AdminError, match="unsupported_backend"):
         audit.audit_packs(other, None)
     world.path("docs").unlink()
@@ -896,7 +896,7 @@ def test_unsupported_and_missing_stores_are_refused(tmp_path, monkeypatch):
 
 def test_other_vector_backend_skips_only_the_vector_checks(tmp_path, monkeypatch):
     world = _build("five", tmp_path, monkeypatch)
-    settings = world.settings.model_copy(update={"vector_backend": "chroma"})
+    settings = world.settings.model_copy(update={"vector_backend": "pgvector"})
     world.path("vec").unlink()
     out = audit.audit_packs(settings, A)
     assert out["gate"] == "pass" and "vectors" not in out["counts"]

@@ -486,12 +486,6 @@ class HashEmbedding:
     def __call__(self, input: list[str]) -> list[list[float]]:  # noqa: A002
         return [self._vec(text) for text in input]
 
-    def embed_query(self, input: list[str]) -> list[list[float]]:  # noqa: A002
-        return self(input)
-
-    def name(self) -> str:
-        return "search_baseline_hash"
-
     def _vec(self, text: str) -> list[float]:
         from opencrab.ontology.text_cues import tokenize
 
@@ -605,7 +599,7 @@ def _iter_docs(corpus: Path):
 def expected_state(corpus: Path) -> dict[str, Any]:
     """Compute the five table hashes from the corpus and the row contract only."""
     from opencrab.stores._json import dump_props
-    from opencrab.stores.chroma_store import _sanitize_metadata
+    from opencrab.stores._vector_base import sanitize_metadata
 
     _manifest, packs, _queries = _read_corpus(corpus)
     tables = {name: _TableHash() for name in ("doc_nodes", "doc_sources", "vector", "packs", "users")}
@@ -618,7 +612,7 @@ def expected_state(corpus: Path) -> dict[str, Any]:
             tables["doc_sources"].add([sid, text, _canon(dump_props(meta))])
         if rows["vector"] is not None:
             vid, vtext, vmeta = rows["vector"]
-            tables["vector"].add([vid, vtext, _canon(json.dumps(_sanitize_metadata(vmeta)))])
+            tables["vector"].add([vid, vtext, _canon(json.dumps(sanitize_metadata(vmeta)))])
     for user, display in DISPLAY_NAMES.items():
         tables["users"].add([user, display, 0])
         tables["packs"].add([f"default:{user}", user, "ready", "private", "Default pack", None, 1])
