@@ -76,8 +76,8 @@ def surface_violations(reference: dict[str, dict[str, Any]], observed: dict[str,
                        oracle_ids: dict[str, list[str]], *, rows_unchanged: bool) -> list[str]:
     """Return the query surface violations of one query pass (design 3.2).
 
-    ``reference[qid]`` has ``classes``, ``missing`` (per leg), ``wrong_pack`` and
-    ``combined_ids``. ``observed[qid]`` has the same keys plus
+    ``reference[qid]`` has ``classes``, ``missing`` (per leg), ``wrong_pack``,
+    ``no_pack`` and ``combined_ids``. ``observed[qid]`` has the same keys plus
     ``selection_warnings``, ``bm25_ids``, ``bm25_cov`` and ``combined_cov``.
     ``oracle_ids[qid]`` is the oracle BM25 id list for the observed request.
     """
@@ -106,9 +106,10 @@ def surface_violations(reference: dict[str, dict[str, Any]], observed: dict[str,
             out.append(f"{qid}:bm25: unflagged result differs from the oracle")
         if rows_unchanged and not obs["combined_cov"] and obs["combined_ids"] != ref["combined_ids"]:
             out.append(f"{qid}:combined: unflagged result differs from the reference")
-        if obs["wrong_pack"] and not ref["wrong_pack"] and not {PROBE_COVERAGE, PROBE_FAILED} & {
-                *obs["selection_warnings"]}:
-            out.append(f"{qid}: wrong_pack without {PROBE_COVERAGE}")
+        flagged = {PROBE_COVERAGE, PROBE_FAILED} & {*obs["selection_warnings"]}
+        for miss in ("wrong_pack", "no_pack"):
+            if obs[miss] and not ref[miss] and not flagged:
+                out.append(f"{qid}: {miss} without {PROBE_COVERAGE}")
     return out
 
 
@@ -140,7 +141,7 @@ def selftest_cases() -> list[tuple[str, Any, Any]]:
 
     def ref(**over: Any) -> dict[str, Any]:
         base = {"classes": {"bm25": "pass", "fts": "pass", "vector": "pass", "combined": "pass"},
-                "missing": {"bm25": [], "combined": []}, "wrong_pack": False,
+                "missing": {"bm25": [], "combined": []}, "wrong_pack": False, "no_pack": False,
                 "combined_ids": ["a", "b"]}
         base.update(over)
         return base
@@ -186,6 +187,7 @@ def selftest_cases() -> list[tuple[str, Any, Any]]:
         ("unflagged combined differs, rows changed", False,
          run(ref(), obs(combined_ids=["b", "a"]), unchanged=False)),
         ("wrong_pack without probe warning", True, run(ref(), obs(wrong_pack=True))),
+        ("no_pack without probe warning", True, run(ref(), obs(no_pack=True))),
         ("wrong_pack with probe warning", False,
          run(ref(), obs(wrong_pack=True, selection_warnings=[PROBE_COVERAGE]))),
         ("missing query", True, bool(surface_violations({"q": ref()}, {}, {}, rows_unchanged=True))),
@@ -736,7 +738,7 @@ def quality_pass(ctx: Ctx, svc: Svc) -> tuple[dict[str, dict[str, Any]], list[fl
         missing = {name: list(part["missing"]) for name, part in judged["legs"].items()}
         missing["combined"] = list(judged["combined"]["missing"])
         observed[q["qid"]] = {
-            "classes": classes, "missing": missing, "wrong_pack": judged["wrong_pack"],
+            "classes": classes, "missing": missing, "wrong_pack": judged["wrong_pack"], "no_pack": judged["no_pack"],
             "selection_warnings": selection["warnings"], "effective": selection["effective"],
             "bm25_call": {"spaces": call["spaces"], "limit": call["limit"], "pack_ids": call["pack_ids"],
                           "separate": separate, "calls_in_query": len(calls) - int(separate)},
@@ -918,7 +920,7 @@ class Scenario:
     def converged(self, st: dict[str, Any], observed: dict[str, dict[str, Any]]) -> None:
         """Design 3.7: after the fault is removed, classes equal the reference."""
         diff = [qid for qid, r in self.ctx.reference.items()
-                if observed[qid]["classes"] != r["classes"] or observed[qid]["wrong_pack"] != r["wrong_pack"]]
+                if any(observed[qid][key] != r[key] for key in ("classes", "wrong_pack", "no_pack"))]
         self.check(st, "recovery", "classes equal the reference after the fault is removed", not diff, diff)
 
     def ready_invariant(self, st: dict[str, Any]) -> None:
@@ -956,7 +958,7 @@ class Scenario:
         self.recovery_commands.append("opencrab packs bm25-index verify")
         observed, _ = quality_pass(self.ctx, svc)
         diff = [qid for qid, r in self.ctx.reference.items()
-                if observed[qid]["classes"] != r["classes"] or observed[qid]["wrong_pack"] != r["wrong_pack"]]
+                if any(observed[qid][key] != r[key] for key in ("classes", "wrong_pack", "no_pack"))]
         self.check(st, "recovery", "classes equal the reference", not diff, diff)
         oids = oracle_ids(self.ctx, svc, observed)
         off = [qid for qid in observed if observed[qid]["bm25_ids"] != oids[qid]]
@@ -2150,7 +2152,7 @@ def build_reference(ctx: Ctx) -> list[str]:
         observed, _ = quality_pass(ctx, svc)
         ctx.ref_effective = {qid: o["effective"] for qid, o in observed.items()}
         ctx.reference = {qid: {"classes": o["classes"], "missing": o["missing"],
-                               "wrong_pack": o["wrong_pack"], "combined_ids": o["combined_ids"]}
+                               "wrong_pack": o["wrong_pack"], "no_pack": o["no_pack"], "combined_ids": o["combined_ids"]}
                          for qid, o in observed.items()}
         index = ctx.oracle_index(sc.dir, svc.docs)
         ctx.reference_oracle = index

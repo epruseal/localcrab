@@ -343,7 +343,8 @@ def test_the_choice_differs_when_the_packs_are_scored_alone(monkeypatch):
         _node("b2", pack_id="bb", text="paper")])
     docs.bm25_fingerprint = MagicMock(return_value=(3, ""))
     hybrid = _hybrid(docs)
-    packs = [PackInfo(pack_id="aa"), PackInfo(pack_id="bb")]
+    # cc에는 낱말이 없다. 모든 팩에 있는 낱말로는 고르지 않는다(#1064).
+    packs = [PackInfo(pack_id="aa"), PackInfo(pack_id="bb"), PackInfo(pack_id="cc")]
 
     def choose():
         chosen, _cut, warnings = _choose_by_content_with_warnings("needle", packs, hybrid, None, min_score=1)
