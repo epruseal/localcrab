@@ -377,6 +377,9 @@ def test_an_interrupted_command_goes_on_from_the_next_question(world, monkeypatc
     _write(world.questions, [{**world.rows[0], "question": "other"}, world.rows[1]])
     assert qe.main([*_args(world, command, "cut"), *flags]) == 1
     assert "progress_is_for_other_conditions" in capsys.readouterr().err
+    if command == "pool":  # 정답이 달라지면 그래프 이웃의 후보도 달라진다
+        _write(world.questions, [world.rows[0], {**world.rows[1], "rejected": [_id("n1", pack=world.pack)]}])
+        assert qe.main(_args(world, command, "cut")) == 1
     _write(world.questions, world.rows)
     monkeypatch.setattr(qe, "_direct", None)  # 저장소를 다시 훑지 않는다
     assert qe.main([*_args(world, command, "cut"), *flags]) == 0
@@ -384,6 +387,15 @@ def test_an_interrupted_command_goes_on_from_the_next_question(world, monkeypatc
     names = ["candidates.jsonl", "paths.jsonl"] if command == "pool" else [""]
     for name in names:
         assert (world.tmp / "cut" / name).read_text() == (world.tmp / "whole" / name).read_text()
+
+
+def test_progress_drops_a_cut_line_before_it_adds_the_next(monkeypatch, tmp_path):
+    monkeypatch.setattr(qe, "_configured_roots", list)
+    qe.Progress(tmp_path / "out", {}).get("a", lambda: 1)
+    with (tmp_path / "out.part").open("a") as sink:
+        sink.write('["b", {"끊긴')
+    assert qe.Progress(tmp_path / "out", {}).get("b", lambda: "줄\u2028나눔") == "줄\u2028나눔"
+    assert qe.Progress(tmp_path / "out", {}).done == {"a": 1, "b": "줄\u2028나눔"}
 
 
 def test_a_failed_question_is_asked_again_and_no_progress_is_left(world, monkeypatch):
