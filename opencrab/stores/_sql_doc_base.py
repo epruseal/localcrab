@@ -655,6 +655,24 @@ class _SqlDocStoreBase(abc.ABC):
         rows = self._fetch_all(sql, params)
         return [self._row_to_node(r) for r in rows]
 
+    def list_node_updated_at_scoped(
+        self, pack_ids: list[str], space: str | None = None
+    ) -> list[tuple[str, str, str, str]]:
+        """(pack_id, space, node_id, updated_at) of every node document that
+        ``count_nodes_scoped`` counts, in no order (#583)."""
+        self._require_available()
+        if not pack_ids:
+            return []
+        pid_expr = self._dialect.json_truthy_text("properties", "pack_id")
+        pack_frag, transform = self._dialect.in_string_array(pid_expr, ":sc_packs")
+        where = pack_frag
+        params: dict[str, Any] = {"sc_packs": transform(sorted(set(pack_ids)))}
+        if space:
+            where += " AND space=:space"
+            params["space"] = space
+        sql = f"SELECT {pid_expr}, space, node_id, updated_at FROM {self._table('doc_nodes')} WHERE {where}"  # noqa: S608
+        return [(r[0], r[1], r[2], _ts_str(r[3])) for r in self._fetch_all(sql, params)]
+
     def count_nodes_scoped(self, pack_ids: list[str], space: str | None = None) -> int:
         """Exact ``COUNT(*)`` counterpart to ``list_nodes_scoped``, same
         ``properties.pack_id``-only predicate (no ``source``/``source_id``

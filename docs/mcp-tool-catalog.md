@@ -107,7 +107,7 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 
 | 도구 | 상한 | 순서 | 더 있을 때 |
 |---|---|---|---|
-| `ontology_list_nodes` | `limit`(기본 100) | 노드 id | `total`이 전체 수다 |
+| `ontology_list_nodes` | `limit`(기본 100) | 노드 id. `order_by`를 주면 아래 절의 순서 | `total`이 전체 수다 |
 | `ontology_list_edges` | `limit`(기본 200) | 출발 id, 관계, 도착 id | `truncated: true`. `total`은 돌려준 수다 |
 | `ontology_impact` | `affected_nodes` 20개 | 두 방향과 여러 관계를 번갈아(#937) | `affected_nodes_truncated: true` |
 | 같음 | `affected_spaces`와 영향 분류는 이웃 50개 | 같음 | `affected_spaces_truncated: true` |
@@ -124,6 +124,46 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
   고정 상한에서 잘리면 `truncated: true`를 넣는다.
 
 재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_capped_graph_reads.py -q`(PostgreSQL 시험은
+`OPENCRAB_PG_TEST_URL`이 필요하다).
+
+## 노드 목록의 정렬, 조건, 계열 (#583, #779)
+
+`ontology_list_nodes`는 속성 값으로 기록을 정확히 읽는다. 의미 검색을 쓰지 않는다. 인자를 생략한 호출의
+결과와 응답 모양은 그대로다.
+
+| 인자 | 뜻 |
+|---|---|
+| `where` | 속성 이름과 값의 객체. 모든 짝이 맞는 노드만 고른다. 20개까지다 |
+| `order_by` | 정렬할 속성의 이름이나 `$updated_at` |
+| `direction` | `order_by`의 방향. `desc`(기본)나 `asc` |
+| `offset` | 건너뛸 행의 수. 기본 0 |
+| `pack_family` | 팩 계열. 규칙은 `ontology_query`와 같다. `ontology_list_edges`에도 있다 |
+
+예: 한 팩의 최근 기록 열 건.
+
+```json
+{"pack_id": "<팩>", "where": {"node_type": "LogEntry"}, "order_by": "ended_at", "limit": 10}
+```
+
+- 범위, 공간, 조건, 정렬을 모두 적용한 뒤 `offset`과 `limit`으로 자른다. `total`은 조건에 맞는 전체 수다.
+- **순서.** 숫자, 문자열, 나머지의 차례다. 나머지는 속성이 없거나 null, 참거짓, 객체, 목록인 노드다. 이 차례는
+  방향과 무관하므로 값이 없는 노드는 늘 맨 뒤다. 방향은 숫자끼리, 문자열끼리만 바꾼다. 동률은 노드 id의
+  오름차순이다.
+- **조건.** 형까지 같아야 한다. 1과 1.0은 같고, 1과 "1"과 참은 서로 다르다. 값은 문자열, 숫자, 참거짓이다.
+- **숫자의 범위.** -2^63 이상 2^63 미만만 견준다. 범위 밖의 저장 값은 나머지로 보고, 범위 밖의 조건 값은 오류다.
+- **이름.** `properties`에 저장된 이름을 쓴다. `node_type`은 노드의 유형이다. 공간은 `space` 인자로 고른다.
+  큰따옴표, 역슬래시, 제어 문자가 있거나 `$`로 시작하는 이름은 받지 않는다.
+- **시각 속성.** 문자열로 견준다. 그래서 한 형식(예: UTC의 ISO 8601)으로 적힌 속성만 시간 순서가 된다.
+  `2024. 3. 5.`처럼 자릿수를 채우지 않은 날짜는 시간 순서가 아니다.
+- **`$updated_at`.** 이 저장소가 그 노드의 문서를 마지막으로 쓴 시각이다. 기록의 시각이 아니며, 팩을 다시 적재하면
+  바뀐다. 팩, 공간, 노드 id가 모두 같은 문서가 없는 노드는 맨 뒤다.
+- **비용과 상한.** `where`나 `order_by`가 있으면 범위의 노드를 모두 읽는다. 범위의 노드가 100,000개를 넘으면
+  지금 범위의 노드 수를 담은 오류로 답한다. 팩, 계열, 공간으로 좁힌다.
+- **계열.** `pack_id`와 함께 주면 합집합이다. 읽을 수 있는 구성원이 없으면 빈 목록과 `warnings`이고, 읽기 범위 전체로
+  넓어지지 않는다. 계열을 준 응답에만 `pack_family_filter`가 있다. 엣지 목록은 구성원 사이의 엣지도 낸다.
+- 잘못된 인자는 저장소를 열기 전에 `{"error": ...}`로 답한다.
+
+재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_node_listing_583.py -q`(PostgreSQL 시험은
 `OPENCRAB_PG_TEST_URL`이 필요하다).
 
 ## 기존 읽기 도구와 판본 행 (#841, #809 R2)

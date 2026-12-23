@@ -77,7 +77,7 @@ import re
 import threading
 import zlib
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import UTC, datetime
 from itertools import islice, zip_longest
 from pathlib import Path
@@ -138,6 +138,7 @@ from opencrab.stores._json import dump_props
 from opencrab.stores._sql_dialect import (
     Column,
     IndexSpec,
+    JsonField,
     SchemaSpec,
     SqlDialect,
     TableSpec,
@@ -3729,7 +3730,7 @@ class _SqlGraphStoreBase(abc.ABC):
         return f"{frag} AND {truthy} IS NOT NULL", transform
 
     def export_nodes_scoped(
-        self, pack_ids: list[str], limit: int, space: str | None = None
+        self, pack_ids: list[str], limit: int, space: str | None = None, *, offset: int = 0
     ) -> list[dict[str, Any]]:
         """Authorization-scoped node export (issue #147 §3.4(b)) -- the
         ``export_nodes``/``count_exported_nodes`` counterpart. The MCP and
@@ -3759,7 +3760,8 @@ class _SqlGraphStoreBase(abc.ABC):
         #995: the rows come in ``node_id`` code point order, so ``limit`` cuts
         the same rows on every backend. ``_nodes_by_id_pages`` gives that order
         on a SQLite table with the current keys. Every other table runs one
-        ordered statement, which sorts the whole scope.
+        ordered statement, which sorts the whole scope. ``offset`` skips rows of
+        that order (#583).
         """
         self._require_available()
         if not pack_ids or limit <= 0:
@@ -3778,18 +3780,23 @@ class _SqlGraphStoreBase(abc.ABC):
             if space:
                 where_parts.append("space_id = :space")
                 params["space"] = space
-            params["lim"] = limit
+            params.update(lim=limit, skip=offset)
             by_type = self._dialect.code_point_order("node_type")
             sql = (
                 f"SELECT node_type, space_id, properties FROM {table} "
                 f"WHERE {' AND '.join(where_parts)}"
-                f" ORDER BY {self._dialect.code_point_order('node_id')}, {by_type} LIMIT :lim"
+                f" ORDER BY {self._dialect.code_point_order('node_id')}, {by_type} LIMIT :lim OFFSET :skip"
             )
             return sql, params
 
-        rows = self._in_one_snapshot(lambda: self._nodes_by_id_pages(packs_sorted, limit, space))
+        rows = self._in_one_snapshot(lambda: self._nodes_by_id_pages(packs_sorted, limit, space, offset))
         if rows is None:
             rows = self._fetch_all_json_safe(build)
+        return self._node_entries(rows)
+
+    @staticmethod
+    def _node_entries(rows: Iterable[Any]) -> list[dict[str, Any]]:
+        """``export_nodes_scoped`` entries of (node_type, space_id, properties) rows."""
         results = []
         for node_type, space_id, properties in rows:
             props_raw, corrupted = decode_properties(properties)
@@ -3874,8 +3881,9 @@ class _SqlGraphStoreBase(abc.ABC):
         for start in range(0, len(ids), size):
             yield ids[start:start + size]
 
-    def _nodes_by_id_pages(self, packs: list[str], limit: int, space: str | None) -> list[Any]:
-        """The rows of ``export_nodes_scoped`` from ``_scope_id_pages``."""
+    def _nodes_by_id_pages(self, packs: list[str], limit: int, space: str | None, offset: int) -> list[Any]:
+        """The rows of ``export_nodes_scoped`` from ``_scope_id_pages``. The skipped
+        rows are read, because the ids are only candidates, and dropped page by page."""
         where, transform = self._scoped_node_where("properties", "packs")
         wanted, bind = self._dialect.in_string_array("node_id", ":ids")
         rows: list[Any] = []
@@ -3886,9 +3894,130 @@ class _SqlGraphStoreBase(abc.ABC):
                 {"ids": bind(page), "packs": transform(packs)},
             )
             rows += [row[1:] for row in sorted(found, key=lambda row: row[0])]
+            skipped = min(offset, len(rows))
+            del rows[:skipped]
+            offset -= skipped
             if len(rows) >= limit:
                 break
         return rows[:limit]
+
+    def _filtered_nodes(
+        self, pack_ids: list[str], space: str | None, where: Mapping[str, Any], columns: str
+    ) -> Callable[[bool], tuple[str, dict[str, Any]]]:
+        """``build(safe)`` for the ``columns`` of the scoped nodes that match ``where``."""
+        packs_sorted = sorted(set(pack_ids))
+
+        def build(safe: bool) -> tuple[str, dict[str, Any]]:
+            in_scope, transform = self._scoped_node_where("properties", "sc_packs", safe=safe)
+            parts = [in_scope, not_content_sql("node_id")]
+            params: dict[str, Any] = {"sc_packs": transform(packs_sorted)}
+            if space:
+                parts.append("space_id = :space")
+                params["space"] = space
+            for n, (name, value) in enumerate(where.items()):
+                field = self._node_field(name, f"k{n}", params, safe)
+                got, want = field.text, f":v{n}"
+                if isinstance(value, bool):
+                    got, value = field.boolean, json.dumps(value)
+                elif not isinstance(value, str):
+                    got, value, want = field.number, json.dumps(value), self._dialect.json_number(want)
+                parts.append(f"{got} = {want}")
+                params[f"v{n}"] = value
+            sql = f"SELECT {columns} FROM {self._table('graph_nodes')} WHERE {' AND '.join(parts)}"  # noqa: S608
+            return sql, params
+
+        return build
+
+    def _node_field(self, name: str, bind: str, params: dict[str, Any], safe: bool) -> JsonField:
+        """The property ``name`` of a node, or its type for the reserved name ``node_type``."""
+        if name == "node_type":
+            return JsonField(number="NULL", text="node_type", boolean="NULL")
+        params[bind] = self._dialect.json_field_key(name)
+        col = "properties"
+        if safe and self._dialect.name == "sqlite":
+            col = f"(CASE WHEN {json_valid_expr(col)} THEN {col} END)"
+        return self._dialect.json_field(col, f":{bind}")
+
+    def select_nodes_scoped(
+        self,
+        pack_ids: list[str],
+        limit: int,
+        space: str | None = None,
+        *,
+        where: Mapping[str, Any] | None = None,
+        order_by: str | None = None,
+        descending: bool = True,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """The nodes of ``export_nodes_scoped`` that match ``where``, sorted by one
+        property, and the number of all matches (#583). See ``_graph_protocol``.
+
+        One statement gives the page and the count, so both see one state of the
+        table. It reads every node of the scope. The caller bounds the scope."""
+        self._require_available()
+        if not pack_ids:
+            return [], 0
+        table = self._table("graph_nodes")
+        by_id = ", ".join(self._dialect.code_point_order(c) for c in ("node_id", "node_type"))
+
+        def build(safe: bool) -> tuple[str, dict[str, Any]]:
+            columns, order, keys = "node_type, node_id", by_id, {}
+            if order_by is not None:
+                field = self._node_field(order_by, "ob", keys, safe)
+                columns += f", {field.number} AS num, {field.text} AS txt"
+                way = "DESC" if descending else "ASC"
+                order = (
+                    "CASE WHEN num IS NOT NULL THEN 0 WHEN txt IS NOT NULL THEN 1 ELSE 2 END,"
+                    f" num {way}, {self._dialect.code_point_order('txt')} {way}, {by_id}"
+                )
+            matches, params = self._filtered_nodes(pack_ids, space, where or {}, columns)(safe)
+            params.update(keys, lim=max(limit, 0), skip=offset)
+            sql = (
+                f"WITH matches AS ({matches}),"
+                f" page AS (SELECT * FROM matches ORDER BY {order} LIMIT :lim OFFSET :skip)"
+                " SELECT c.total, r.node_type, r.space_id, r.properties"
+                " FROM (SELECT COUNT(*) AS total FROM matches) AS c LEFT JOIN"
+                " (SELECT p.*, g.space_id, g.properties FROM page AS p"
+                f" JOIN {table} AS g ON g.node_type = p.node_type AND g.node_id = p.node_id) AS r"
+                # An empty page still gives the row that holds the count.
+                f" ON 1 = 1 ORDER BY {order}"
+            )
+            return sql, params
+
+        rows = self._fetch_all_json_safe(build)
+        return self._node_entries(row[1:] for row in rows if row[1] is not None), int(rows[0][0])
+
+    def list_node_keys_scoped(
+        self, pack_ids: list[str], space: str | None = None, *, where: Mapping[str, Any] | None = None
+    ) -> list[tuple[str, str | None, str, str]]:
+        """(pack_id, space, node_id, node_type) of every node that ``select_nodes_scoped``
+        counts, in no order."""
+        self._require_available()
+        if not pack_ids:
+            return []
+        pack_id = self._dialect.json_truthy_text("properties", "pack_id")
+        columns = f"{pack_id}, space_id, node_id, node_type"
+        return [tuple(r) for r in self._fetch_all_json_safe(self._filtered_nodes(pack_ids, space, where or {}, columns))]
+
+    def export_nodes_by_id_scoped(
+        self, pack_ids: list[str], node_ids: list[str], space: str | None = None
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """``export_nodes_scoped`` entries of the named nodes, by (node_id, node_type).
+        A node outside the scope is left out."""
+        self._require_available()
+        if not pack_ids or not node_ids:
+            return {}
+        wanted, transform = self._dialect.in_string_array("node_id", ":ids")
+
+        def build(safe: bool) -> tuple[str, dict[str, Any]]:
+            sql, params = self._filtered_nodes(
+                pack_ids, space, {}, "node_id, node_type, space_id, properties"
+            )(safe)
+            return f"{sql} AND {wanted}", {**params, "ids": transform(node_ids)}
+
+        rows = self._fetch_all_json_safe(build)
+        entries = self._node_entries(row[1:] for row in rows)
+        return {(row[0], row[1]): entry for row, entry in zip(rows, entries, strict=True)}
 
     def count_exported_nodes_scoped(
         self, pack_ids: list[str], space: str | None = None, *, include_revisions: bool = False

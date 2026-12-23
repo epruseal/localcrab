@@ -123,6 +123,34 @@ def family_members(scope: frozenset[str], family: str) -> list[str]:
     )
 
 
+def narrow_to_named(
+    scope: frozenset[str], pack_ids: list[str] | None, family: str | None
+) -> tuple[list[str], list[str], list[PackWarning]]:
+    """The packs of ``scope`` that ``pack_ids`` and ``family`` name together.
+
+    Returns (effective packs, family members, warnings). ``family`` is a value of
+    ``validate_pack_family``. With neither named, the result is the whole scope.
+    """
+    from opencrab.pack.read_scope import narrow
+
+    members = family_members(scope, family) if family is not None else []
+    requested = list(pack_ids or []) + members
+    if family is not None and not requested:
+        # #585: an empty family searches nothing. narrow() reads an empty
+        # request as "the whole scope", which is the meaning of pack_ids=[]
+        # and must not leak into a family that matched nothing.
+        effective: list[str] = []
+        dropped_any = False
+    else:
+        effective, dropped_any = narrow(scope, requested)
+    warnings: list[PackWarning] = []
+    if dropped_any:
+        warnings.append(PackWarning(PACK_IDS_OUT_OF_SCOPE))
+    if family is not None and not members:
+        warnings.append(PackWarning(PACK_FAMILY_EMPTY))
+    return effective, members, warnings
+
+
 @observed("selection")
 def resolve_packs(
     question: str,
@@ -200,7 +228,6 @@ def resolve_packs(
         load_candidates,
     )
     from opencrab.pack.ownership import list_packs_for
-    from opencrab.pack.read_scope import narrow
     from opencrab.versions.search import VersionEpochMismatchError
 
     # Whether the CALLER named packs, kept separate from what survived the
@@ -209,24 +236,10 @@ def resolve_packs(
     # scope -- silently answering a different question than the one asked,
     # out of packs the caller did not name.
     family = validate_pack_family(pack_family)
-    members = family_members(scope, family) if family is not None else []
     requested_explicit = bool(pack_ids) or family is not None
 
-    requested = list(pack_ids or []) + members
-    if family is not None and not requested:
-        # #585: an empty family searches nothing. narrow() reads an empty
-        # request as "the whole scope", which is the meaning of pack_ids=[]
-        # and must not leak into a family that matched nothing.
-        effective, dropped_any = [], False
-    else:
-        effective, dropped_any = narrow(scope, requested)
+    effective, members, warnings = narrow_to_named(scope, pack_ids, family)
     selected_packs: list[dict[str, Any]] = []
-    warnings: list[PackWarning] = []
-
-    if dropped_any:
-        warnings.append(PackWarning(PACK_IDS_OUT_OF_SCOPE))
-    if family is not None and not members:
-        warnings.append(PackWarning(PACK_FAMILY_EMPTY))
 
     if requested_explicit and auto_pack:
         if pack_ids:

@@ -24,7 +24,8 @@
 - `auto_pack`: 계열을 주면 구성원이 0개여도 명시 지정으로 친다. `auto_pack`은 꺼지고 경고(`pack_family provided; ignoring auto_pack`)가 붙는다.
 - 입력: 생략과 명시적 `null`은 같다. 그 밖의 값은 비어 있지 않은 문자열이어야 하고 끝 글자가 `-`, `.`, `_`가 아니어야 한다. 위반이면 검색하지 않는다. MCP는 `{"error": ...}`를 돌려주고 billing 기록을 남기지 않는다. REST는 422, CLI는 사용법 오류(종료 코드 2)다.
 - 응답: 계열을 주지 않은 질의의 응답은 종전과 같다. 계열을 주면 `pack_filter`에 `pack_family` 키가 더해진다. MCP는 `include_pack_provenance=True`일 때만 `pack_filter`를 낸다. CLI는 `--json-envelope`의 `pack_filter`에 키를 더하고 경고는 표준 오류로 낸다.
-- 범위 밖: `ontology_list_nodes`와 `ontology_list_edges`의 계열 지정, 다중 팩 실행 방식(팩별 KNN 병합, 상한, 병렬화)의 변경.
+- 목록 도구: `ontology_list_nodes`와 `ontology_list_edges`는 #779에서 같은 규칙의 `pack_family`를 받는다(`docs/mcp-tool-catalog.md`).
+- 범위 밖: 다중 팩 실행 방식(팩별 KNN 병합, 상한, 병렬화)의 변경.
 
 시험: `tests/test_pack_family_585.py`.
 
