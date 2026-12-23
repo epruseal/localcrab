@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -141,24 +142,39 @@ def test_repeated_edge_moves_nothing_and_a_replaced_edge_does(env):
     assert env.moved() == {PACK: IN}
 
 
-@pytest.mark.parametrize("name", [*CONTENT_WRITES, "finalize"])
+def _plant_stale_document(e):
+    """다음 증분 적재가 노드는 그대로 두고 다른 공간의 낡은 문서만 지우게 한다."""
+    e.load_nodes([node_row("n1")])
+    props = {"pack_id": PACK, "owner_id": e.user_id}
+    e.raw(lambda: e.docs.upsert_node_doc("concept", "Document", "n1", props))
+    age(e.sql)
+
+
+@pytest.mark.parametrize("name", [*CONTENT_WRITES, "finalize", "stale-document"])
 @pytest.mark.parametrize("layout", ["five", pytest.param("pg", marks=needs_pg)])
 def test_every_write_leaves_a_recreated_pack_alone(tmp_path, monkeypatch, layout, name):
-    """내용과 시각을 따로 쓰는 배치에서, 그사이 다시 만든 팩의 시각은 바뀌지 않는다."""
+    """내용과 시각을 따로 쓰는 배치에서, 그사이 다시 만든 팩의 시각은 바뀌지 않는다.
+
+    첫 기록 앞에서 한 번만 다시 만든다. 기록마다 시각을 되돌리면 앞 기록의 잘못이 뒤 기록에 가려진다."""
     e = DatesEnv(layout, tmp_path / "store", monkeypatch)
+    write = CONTENT_WRITES["load-nodes-incremental"] if name == "stale-document" else (
+        CONTENT_WRITES.get(name) or REMOVALS[name][0])
     later = "2021-01-01 00:00:00" + ("" if e.sql._is_sqlite else "+00")
     owner, opener = _record_opener(e)
     real, records = getattr(owner, opener), []
 
     def recreated(target):
+        if not records:
+            age(e.sql, created_at=later)
         records.append(1)
-        age(e.sql, created_at=later)
         return real(target)
 
     try:
+        if name == "stale-document":
+            _plant_stale_document(e)
         with monkeypatch.context() as scoped:
             scoped.setattr(owner, opener, recreated)
-            (CONTENT_WRITES.get(name) or REMOVALS[name][0])(e)
+            write(e)
         assert records
         row = times(e.sql)[PACK]
         assert (row["ingested_at"], row["updated_at"]) == (OLD, OLD)
@@ -180,6 +196,20 @@ def test_anchor_write_is_not_content(env):
         out = ensure_anchor(env.sql, env.builder, env.graph, env.docs, env.vec, PACK)
     assert out["action"] == "created", out
     assert env.moved() == {PACK: OUT}
+
+
+def _copy_source(e):
+    """포크의 원문 복사. 그래프와 벡터는 다른 단계가 쓰므로 원문의 기록만 시각을 남긴다."""
+    kw = {"incarnation": "c" * 32} if e.layout == "single" else {}
+    begin_pack_creation(e.sql, e.user_id, "copy", forked_from=PACK, **kw)
+    age(e.sql)
+    out = e.source("s9", pack="copy", origin="server", fork_copy=True, write_graph=False, write_vector=False)
+    assert out["stores"]["documents"].startswith("ok"), out
+
+
+def test_copied_source_alone_moves_both_times(env):
+    _copy_source(env)
+    assert env.moved() == {"copy": IN}
 
 
 def test_incremental_chunks_move_only_on_change(env):
@@ -288,6 +318,52 @@ def test_finalize_orphan_cleanup_is_a_removal(env, orphan):
     assert env.moved() == {PACK: OUT}
 
 
+def test_finalize_records_vectors_even_if_the_sources_stay(env, monkeypatch):
+    """청크 벡터를 지운 뒤 원문 삭제가 실패해도 수정일이 바뀐다."""
+    env.load_chunks([chunk_row("c1", "one")])
+    age(env.sql)
+
+    def fail(*_a, **_k):
+        raise RuntimeError("store failure")
+
+    monkeypatch.setattr(env.docs, "delete_sources_with_state", fail)
+    env.finalize(drop_chunks=["c1"])
+    assert env.vec.get_by_id("c1") is None and env.docs.get_source("c1") is not None
+    assert env.moved() == {PACK: OUT}
+
+
+@pytest.mark.parametrize("axis", ["vector", "source"])
+def test_finalize_retry_one_by_one_is_a_removal(tmp_path, monkeypatch, axis):
+    """단일 SQLite의 마감은 실패한 묶음을 한 건씩 다시 지운다. 그 삭제도 수정일을 바꾼다."""
+    e = DatesEnv("single", tmp_path / "store", monkeypatch)
+    try:
+        e.load_chunks([chunk_row("c1", "one"), chunk_row("c2", "two")])
+        if axis == "source":  # 벡터를 먼저 없애 원문 삭제만 기록하게 한다
+            e.raw(lambda: e.vec.delete(["c1", "c2"]))
+        age(e.sql)
+        delete_vectors, delete_sources, singles = e.vec.delete, e.docs.delete_sources_with_state, []
+
+        def one_vector(ids):
+            if axis == "vector" and len(ids) > 1:
+                raise RuntimeError("batch refused")
+            return delete_vectors(ids)
+
+        def one_source(ids):
+            if axis == "vector" or len(ids) > 1:
+                raise RuntimeError("batch refused")
+            singles.extend(ids)
+            return delete_sources(ids)
+
+        monkeypatch.setattr(e.vec, "delete", one_vector)
+        monkeypatch.setattr(e.docs, "delete_sources_with_state", one_source)
+        e.finalize(drop_chunks=["c1", "c2"])
+        assert e.vec.get_by_id("c1") is None and e.vec.get_by_id("c2") is None
+        assert sorted(singles) == ([] if axis == "vector" else ["c1", "c2"])
+        assert e.moved() == {PACK: OUT}
+    finally:
+        e.close()
+
+
 @pytest.mark.parametrize("cross", [False, True])
 def test_delete_pack_touches_the_other_pack_only_when_it_loses_rows(env, cross):
     if cross:
@@ -336,6 +412,36 @@ def test_delete_marks_only_what_it_removed(tmp_path, monkeypatch, layout):
         e.close()
 
 
+@pytest.mark.parametrize("axis", ["twin", "vector", "source", "doc"])
+@pytest.mark.parametrize("layout", ["five", pytest.param("pg", marks=needs_pg)])
+def test_each_delete_step_records_its_own_removal(tmp_path, monkeypatch, layout, axis):
+    """한 단계만 행을 지운 삭제도 수정일을 바꾼다. 뒤 단계의 기록에 기대지 않는다."""
+    e = DatesEnv(layout, tmp_path / "store", monkeypatch)
+    try:
+        with principal_scope(e.principal):
+            create_pack(e.sql, e.user_id, "small")
+        props = {"pack_id": "small", "owner_id": e.user_id}
+        if axis == "twin":
+            e.node("t1", pack="small")
+        elif axis == "vector":
+            e.vec.upsert_texts(["loose"], [props], ["loose"])
+        elif axis == "source":
+            e.docs.upsert_source("loose", "body", props)
+        else:
+            e.docs.upsert_node_doc("resource", "Document", "loose", props)
+        age(e.sql)
+        with monkeypatch.context() as scoped:
+            if axis == "twin":  # 벡터를 확인하지 못하면 노드 문서만 지우고 나머지를 보류한다
+                scoped.setattr(type(e.vec), "available", False)
+            e.delete("small")
+        if axis == "twin":
+            assert e.docs.get_node_doc("resource", "t1") is None
+            assert e.graph.get_node("Document", "t1") is not None
+        assert e.moved() == {"small": OUT}
+    finally:
+        e.close()
+
+
 def test_owner_lookup_reads_no_whole_table(tmp_path, monkeypatch):
     e = DatesEnv("five", tmp_path / "store", monkeypatch)
     try:
@@ -350,6 +456,9 @@ def test_owner_lookup_reads_no_whole_table(tmp_path, monkeypatch):
             monkeypatch.setattr(store, "_fetch_all", explain)
         e.cross_edge("o1", "a")
         assert pack_load._other_owners(e.graph, e.docs, {("resource", "a")}, PACK) == [OTHER]
+        assert pack_load._other_owners(e.graph, e.docs, {("resource", "b")}, PACK) == []
+        e.docs.upsert_node_doc("resource", "Document", "b", {"pack_id": OTHER, "owner_id": e.user_id})
+        assert pack_load._other_owners(e.graph, e.docs, {("resource", "b")}, PACK) == [OTHER]
         assert any("doc_nodes" in plan for plan in plans) and not [p for p in plans if "SCAN" in p], plans
     finally:
         e.close()
@@ -440,6 +549,77 @@ def test_loader_in_an_open_postgresql_unit_locks_before_it_writes(tmp_path, monk
         e.close()
 
 
+@contextlib.contextmanager
+def _lock_orders(engine):
+    """내용과 주입일을 쓴 트랜잭션마다, 잠금과 쓰기가 나온 순서."""
+    from sqlalchemy import event
+
+    transactions, current, orders = [], {}, []
+
+    def key(conn):
+        return id(conn.connection.dbapi_connection)
+
+    def begin(conn):
+        current[key(conn)] = marks = []
+        transactions.append(marks)
+
+    def before(conn, _cursor, statement, *_a):
+        marks, text = current[key(conn)], statement.strip()
+        if "pg_advisory_xact_lock" in text and "947" not in text:
+            marks.append("graph")
+        elif "FROM packs" in text and text.endswith("FOR NO KEY UPDATE"):
+            marks.append("pack")
+        elif text.startswith("UPDATE packs") and "ingested_at" in text:
+            marks.append("time")
+        elif text.split()[0] in ("INSERT", "UPDATE", "DELETE"):
+            marks.append("write")
+
+    event.listen(engine, "begin", begin)
+    event.listen(engine, "before_cursor_execute", before)
+    try:
+        yield orders
+    finally:
+        event.remove(engine, "begin", begin)
+        event.remove(engine, "before_cursor_execute", before)
+        orders.extend(marks for marks in transactions if "time" in marks)
+
+
+LOCK_ORDERS = {
+    "node": (CONTENT_WRITES["node"], ["graph", "pack"]),
+    "edge": (CONTENT_WRITES["edge"], ["graph", "pack"]),
+    "source": (CONTENT_WRITES["source"], ["graph", "pack"]),
+    "copied-source": (_copy_source, ["graph", "pack"]),
+    "load-chunks": (CONTENT_WRITES["load-chunks"], ["pack"]),
+    "load-chunks-incremental": (CONTENT_WRITES["load-chunks-incremental"], ["pack"]),
+}
+
+
+@needs_pg
+@pytest.mark.parametrize("name", LOCK_ORDERS)
+def test_postgresql_units_lock_before_they_write(tmp_path, monkeypatch, name):
+    """그래프 잠금, 팩 행, 나머지 행의 순서다. 순서가 다르면 같은 팩에 쓰는 두 단위가 서로를 기다린다."""
+    write, expected = LOCK_ORDERS[name]
+    e = DatesEnv("pg-unit", tmp_path / "store", monkeypatch)
+    try:
+        with _lock_orders(e.sql._engine) as orders:
+            write(e)
+        assert orders and all(marks[:len(expected)] == expected for marks in orders), orders
+    finally:
+        e.close()
+
+
+def test_postgresql_fork_locks_before_it_writes(pgv):
+    from opencrab.ontology.builder import OntologyBuilder
+
+    pgv.record(batch(law_item("law:A")))
+    builder = OntologyBuilder(pgv.graph, pgv.docs, pgv.sql, vec=pgv.vec)
+    with principal_scope(pgv.principal), _lock_orders(pgv.engine) as orders:
+        out = forkmod.fork_pack(pgv.sql, pgv.graph, pgv.docs, pgv.vec, None, builder, principal=pgv.principal,
+                                src_pack_id=PACK, new_pack_id="copy")
+    assert out.get("status") == "ok", out
+    assert orders and all(marks[:2] == ["graph", "pack"] for marks in orders), orders
+
+
 def test_atomic_write_and_time_roll_back_together(env, monkeypatch):
     """원자 단위에서는 시각을 쓰지 못하면 내용도 남지 않는다."""
     if not env.atomic:
@@ -511,8 +691,9 @@ def test_failed_record_outside_a_unit_is_only_a_warning(env, monkeypatch, caplog
 
 
 @needs_pg
-def test_times_do_not_go_back_on_postgresql(tmp_path, monkeypatch):
-    """먼저 시작한 트랜잭션이 나중에 팩 행을 얻어도 더 새로운 시각을 되돌리지 않는다."""
+@pytest.mark.parametrize("columns", [("updated_at", "ingested_at"), ("updated_at",)])
+def test_times_do_not_go_back_on_postgresql(tmp_path, monkeypatch, columns):
+    """먼저 시작한 트랜잭션이 나중에 팩 행을 얻어도 더 새로운 시각을 되돌리지 않는다. 옛 시각만 바꾼다."""
     from sqlalchemy import text
 
     e = DatesEnv("pg-unit", tmp_path / "store", monkeypatch)
@@ -521,11 +702,13 @@ def test_times_do_not_go_back_on_postgresql(tmp_path, monkeypatch):
             with e.sql._pg_uow.connection() as conn:
                 conn.execute(text("SELECT now()"))
             with e.sql._engine.begin() as other:
-                other.execute(text("UPDATE packs SET updated_at = now() + interval '1 hour', "
-                                   "ingested_at = now() + interval '1 hour'"))
+                other.execute(text("UPDATE packs SET " + ", ".join(
+                    f"{name} = now() + interval '1 hour'" for name in columns)))
             newer = times_outside(e)
             record_pack_write(e.sql, PACK, ingested=True)
-        assert times(e.sql)[PACK] == newer[PACK]
+        row = times(e.sql)[PACK]
+        assert {name: row[name] for name in columns} == {name: newer[PACK][name] for name in columns}
+        assert row["ingested_at"] != OLD
     finally:
         e.close()
 
