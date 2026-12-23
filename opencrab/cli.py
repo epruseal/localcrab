@@ -2787,8 +2787,10 @@ def packs_set_title(pack_id: str, title: str | None, description: str | None, ap
 @click.option("--apply", "apply_changes", is_flag=True, help="계획을 적용한다. 없으면 계획만 낸다.")
 @click.option("--plan-sha256", default=None, help="승인한 계획의 plan_sha256이다.")
 @click.option("--backup-to", type=_PathArg(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
+@click.option("--use-backup", type=_PathArg(file_okay=False), default=None, metavar="SET",
+              help="새로 만들지 않고 되돌릴 자리로 쓸 백업 세트다. 이 저장소의 세트이고 지울 행이 그대로 있어야 한다.")
 def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_untagged: bool, apply_changes: bool,
-                 plan_sha256: str | None, backup_to: str | None) -> None:
+                 plan_sha256: str | None, backup_to: str | None, use_backup: str | None) -> None:
     """팩 하나를 모든 저장소와 등록부에서 지운다(#178). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
 
     되돌리기는 백업 세트의 복원뿐이다. 쓰는 서비스를 멈추고 적용한다. 절차는 docs/pack-contract-layer.md의
@@ -2796,8 +2798,9 @@ def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_u
     """
     if unregistered and as_user is not None:
         raise click.UsageError("--unregistered와 --as는 함께 쓰지 않는다.")
-    if apply_changes != bool(plan_sha256 and backup_to) or (not apply_changes and (plan_sha256 or backup_to)):
-        raise click.UsageError("--apply, --plan-sha256, --backup-to는 함께 준다.")
+    given = (bool(plan_sha256), bool(backup_to) + bool(use_backup))
+    if given != ((True, 1) if apply_changes else (False, 0)):
+        raise click.UsageError("--apply, --plan-sha256과, --backup-to나 --use-backup 하나를 함께 준다.")
     from opencrab.auth import LocalPrincipalRequiredError, require_local_principal
     from opencrab.config import get_settings
     from opencrab.pack import delete_plan
@@ -2811,7 +2814,9 @@ def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_u
         result = plan.public()
         if apply_changes:
             stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True)
-            result = delete_plan.apply(cfg, stores, plan, plan_sha256=str(plan_sha256), backup_to=str(backup_to))
+            result = delete_plan.apply(cfg, stores, plan, plan_sha256=str(plan_sha256),
+                                       backup_to=str(backup_to) if backup_to else None,
+                                       use_backup=str(use_backup) if use_backup else None)
     except AdminError as exc:
         click.echo(json.dumps(exc.payload(), ensure_ascii=False, default=str))
         raise SystemExit(exc.rc) from exc
