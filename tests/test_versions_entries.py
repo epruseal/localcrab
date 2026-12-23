@@ -231,9 +231,11 @@ def test_cli_principal_is_required(env, cmd, state, caplog, monkeypatch):
     from sqlalchemy import create_engine
 
     from opencrab import cli
+    from opencrab.config import get_settings
 
-    # env.d는 단일 root다. 설정 없이 읽으면 사용자 안내보다 그 거부가 먼저 나온다(#973).
-    monkeypatch.setenv("LOCAL_DATA_DIR", str(env.d / "new"))
+    # env.d는 단일 root다. 이 설정이 없으면 사용자 안내보다 단일 root의 거부가 먼저 나온다(#973).
+    monkeypatch.setenv("SINGLE_SQLITE_FILE", str(env.path))
+    get_settings.cache_clear()
     args = ["versions", cmd, "--input", "-"]
     if cmd == "load":
         args += ["--pack", PACK]
