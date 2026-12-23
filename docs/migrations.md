@@ -422,7 +422,7 @@ python -m pip install -e <체크아웃 경로> --no-deps
 
 **없어지는 속성** (#1120): 전환은 옛 원문 행과 벡터 행을 지운다. 본문은 개정본에 있지만 그 행의 속성은 개정본의 원문 행으로 옮기지 않는다. `attributes_lost`는 전환 뒤 어디에도 남지 않는 속성의 이름과 행의 수다. 대상마다 하나, 모두 합친 것 하나가 있다. 값은 내지 않고 이관을 막지도 않는다. 0이 아닌 이름은 옮길 것인지 정한 뒤 승인받는다.
 
-- 출처는 개정본의 내용 속성 `content.properties.provenance`에 [출처 필드](pack-contract-layer.md#출처-필드-1092)의 모양으로 적는다. 옛 이름의 주소(`source_url`, `url`, `source_doc` 등)는 `source_ref`에, 위치(`article`, `section` 등)는 `location`의 같은 이름에 같은 값으로 적으면 남은 것으로 센다. 검색 결과와 `ontology_get_source_range`는 개정본 노드의 출처를 준다.
+- 출처는 개정본의 내용 속성 `content.properties.provenance`에 [출처 필드](pack-contract-layer.md#출처-필드-1092)의 모양으로 적는다. 옛 이름의 주소(`source_url`, `url`, `source_doc` 등)는 `source_ref`에, 위치(`article`, `section` 등)는 `location`의 같은 이름에 같은 값으로 적으면 남은 것으로 센다. 논문 번호(`doi`, `pmid`, `pmcid`)는 `source_ref`에 `doi:`처럼 이름을 앞에 붙여 적는다(#1156). `https://doi.org/`로 시작하는 원래 값을 그대로 적어도 된다. 모양이 틀린 번호는 옮겨도 남은 것으로 세지 않는다. 검색 결과와 `ontology_get_source_range`는 개정본 노드의 출처를 준다.
 - 다른 속성은 내용 속성에 같은 이름과 같은 값으로 적는다. 내용 속성은 개정본 id를 정하므로 이관 전에 정한다. 남는 노드가 이미 같은 값을 가지면 그대로 센다. 노드에 없던 속성을 이관 입력의 `nodes.jsonl`에 더하면 `preserved_row_changed`로 거부하므로, 노드에 적으려면 먼저 일반 적재로 적는다.
 - 같은 글을 담은 개정본이 여럿이면 모두에 적어야 남은 것으로 센다. id가 같은 원문 행과 벡터 행은 하나로 센다. 행의 `provenance` 객체는 필드마다 센다(`provenance.location` 등). 이름이 `provenance.`로 시작하는 보통 속성은 따옴표로 감싸 구별한다. 개정본 하나에는 위치를 하나만 적으므로 청크마다 다른 위치는 남은 건수로 나온다.
 - 빈 값, 적재기와 쓰기 도구가 붙이는 이름(`pack_id`, `node_id`, `space`, `document_id`, `evidence_index`, `char_start`, `char_end`, `user_id`, `owner_id`), 행의 id를 적은 `source_id`, 팩 이름이나 쓰기 도구의 이름을 적은 `source`는 세지 않는다. `Pack.ev`가 적는 `source_package_title`은 팩이 값을 정할 수 있으므로 센다. 판본 항목의 시각이나 `source_dates`로 옮긴 날짜는 견주지 않으므로 이름이 나온다.
@@ -631,6 +631,9 @@ opencrab status
 - 다른 팩의 노드에 닿은 엣지를 거부하는 문장은 엣지가 아니라 그 끝 노드를 가리키고 해소 방법을 담는다(#353). `pack_ingest`의 `edge_errors`는 이 거부를 예외 형 이름 대신 같은 문장으로 알린다. `already attributed to a different pack`은 두 문장에 그대로 있다.
 - `tools/list`와 `include_schema` 없는 `tool_search`의 `description`은 짧은 글이다(#531). 전체 글은 `tool_search(query="<도구 이름>", include_schema=true, limit=1)`이 같은 키로 돌려준다. 도구, 인자, 응답의 키는 그대로다. [도구 카탈로그 문서](mcp-tool-catalog.md#짧은-목록과-상세-조회-531)에 있다.
 - `ontology_impact`와 `ontology_lever_simulate`는 읽기만 한다(#1072). 부를 때마다 행 하나를 저장하던 것을 없앴고, 서버가 저장소를 연 뒤에는 `write.lock`을 기다리지 않는다. 저장소를 여는 첫 호출은 다른 읽기 도구와 같이 기다릴 수 있다. 응답에 `found`가 더 있다. 읽을 수 있는 팩에 노드가 없으면 `false`이고 영향 분류와 예측이 비어 있다. 1.4.0은 없는 노드에도 분류를 채워 답했다. 응답 키의 뜻은 [도구 카탈로그 문서](mcp-tool-catalog.md#분석-도구의-답-1072)에 있다.
+- `ontology_query`는 같은 세션의 판을 한 결과로 접는다(#1152). 다른 판은 `metadata.folded_duplicates.versions`에 `node_id`와 `score`로 있다. `count`를 `members`의 길이로 쓰던 코드는 `members`를 센다. REST와 CLI도 같다.
+- `pack_ingest`에 같은 본문을 제목만 바꿔 다시 보내면 사본을 만들지 않고 `warnings`로 알린다(#1152). `#text` 자리까지 다른 제목이 있던 요청은 전에 `derived_id_conflict`였고 이제 성공이다.
+- 읽기 응답의 노드 속성에 값이 0인 `degree`가 없다(#1155). 생산자가 값을 주지 않은 노드이고, 이웃이 없다는 뜻이 아니었다. 이 이름을 늘 읽던 코드는 없는 경우를 다룬다.
 - `write.lock`을 얻지 못한 쓰기 도구의 오류는 `WriteLockBusyError`이고 `the write did not start; send it again`을 담는다(#1054). 예전에는 `TimeoutError`였다. 이 형 이름으로 가리던 코드는 새 이름을 본다.
 - `ontology_get_node`의 응답에 `node`가 없다(#1068). 같은 내용인 `properties`를 읽는다.
 - 팩을 정하지 않은 `ontology_query`의 `pack_filter.pack_ids`는 `null`이고 `pack_count`와 `scope: "all_readable"`이 있다(#1068). 목록이 필요하면 `content_pack_list`를 부른다. 팩을 정한 질의, REST와 CLI는 그대로다.
@@ -641,7 +644,10 @@ opencrab status
 - 문법에 `claim`에서 `concept`으로 가는 `describes`, `community`에서 `resource`로 가는 `clusters`와 `summarizes`, `lever`에서 `outcome`으로 가는 `affects`가 더 있다(#1114). `ontology_lever_simulate`의 응답에 `affected_outcomes`가 더 있다. `affects`로 이은 결과이고 방향을 모르므로 예측 수치가 없다. `affected_concepts`에는 결과 노드가 들지 않는다.
 - 검색 결과의 `metadata`와 `ontology_get_source_range`의 응답에 `provenance`가 있을 수 있다(#1092). 옛 이름의 값은 그대로 있다.
 - `ontology_query`는 실행한 검색이 모두 실패하면 빈 결과 대신 `{"error": "search_failed", ...}`로 답한다(#1128). 일부만 실패하면 `warnings`에 실패한 단계의 줄이 있다. CLI `query`는 모두 실패하면 종료 코드가 1이고, 일부만 실패하면 표준 오류에 `warning:` 줄을 쓴다. 줄의 뜻은 [ARCHITECTURE 20절](ARCHITECTURE.md#20-검색-단계의-실패-1128)에 있다.
-- 노드가 맞은 질의 결과의 `text`에 지문(16진수 32자 이상)인 속성을 적지 않는다. MCP가 `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다(#1116). 값은 `ontology_get_node`와 `canonical`에 있다.
+- 노드가 맞은 질의 결과의 `text`에 지문(16진수 32자 이상)인 속성을 적지 않는다. MCP가 `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다(#1116). 값은 `ontology_get_node`에 있고, 그 id의 노드가 있으면 `canonical`에도 있다.
+- `canonical.document_id`는 읽을 수 있는 노드가 있는 값만 준다(#1150). 전에는 노드에 적힌 `source_id`를 확인 없이 주었다. 노드가 없으면 `null`이고 `unresolved_fields`에 적는다.
+- 제목만 맞은 근거의 `text`가 저장된 본문으로 시작하고, `metadata`에 그 본문의 `provenance`와 `document_id`가 있다(#1149). 본문이 항목 상한보다 길면 제목은 `text`에 없다. 본문만 맞은 근거에도 같은 id의 노드에 적힌 출처가 있다.
+- `provenance.source_ref`에 `doi:`, `pmid:`, `pmcid:`로 시작하는 값이 있을 수 있다(#1156).
 - `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
 ### 팩을 다시 적재하면 바뀌는 것

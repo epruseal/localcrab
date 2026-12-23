@@ -215,8 +215,9 @@ def _state_row(item: Item, source_zone: str | None, unit_zone: str | None,
 
 
 class _Planner:
-    def __init__(self, conn: sqlite3.Connection, batch: Batch, principal: Any = None) -> None:
+    def __init__(self, conn: sqlite3.Connection, batch: Batch, principal: Any = None, channel: str = "loader") -> None:
         self.conn = conn
+        self.channel = channel
         self.principal = principal
         self.target_props: dict[str, dict[str, Any]] = {}
         self.batch = batch
@@ -352,6 +353,8 @@ class _Planner:
             elif first[:3] != decl:
                 raise VersionWriteError("logical_target_mismatch", item=i, version_id=item.version_id,
                                         detail=f"item {first[3]} declares the new target differently")
+        if node is None:
+            self.refuse_promoted(item, item.node_type, item.target_properties)
         if node is None and item.logical_id not in self.target_props:
             from opencrab.ontology.builder import validate_node_input
 
@@ -362,6 +365,17 @@ class _Planner:
             except ValueError as exc:
                 raise VersionWriteError("invalid_request", item=i, detail=f"target node is not valid: {exc}") from exc
         return axis, True
+
+    def refuse_promoted(self, item: Item, node_type: str, properties: dict[str, Any] | None) -> None:
+        """클라이언트는 새 주장 노드를 promoted로 만들지 못한다(#1090). 적재기의 파일은 정본이라 보지 않는다."""
+        from opencrab.ontology.claim_status import ClaimStatusError, refuse_new_promoted
+
+        if self.channel == "loader":
+            return
+        try:
+            refuse_new_promoted(node_type, properties)
+        except ClaimStatusError as exc:
+            raise VersionWriteError("invalid_request", item=item.index, version_id=item.version_id, detail=str(exc)) from exc
 
     def unit(self, item: Item, axis: str) -> tuple[str | None, bool]:
         key = (item.logical_id, item.jurisdiction)
@@ -439,6 +453,7 @@ class _Planner:
                                         detail="content_id names a revision of a different version")
             planned.new_content = exists is None
             if planned.new_content:
+                self.refuse_promoted(item, item.content.node_type, item.content.properties)
                 for _relation, to_id, _props in item.content.edges:
                     self.check_endpoint(to_id, item)
         else:
@@ -693,8 +708,8 @@ def _embed(batch: Batch, vec: Any, copies: dict[str, list[float]] | None = None)
     return out
 
 
-def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any) -> dict[str, Any]:
-    planner = _Planner(conn, batch, principal)
+def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any, channel: str = "loader") -> dict[str, Any]:
+    planner = _Planner(conn, batch, principal, channel)
     items = []
     for item in batch.items:
         entry: dict[str, Any] = {"item": item.index, "version_id": item.version_id, "content_id": item.content_id}
@@ -790,7 +805,7 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
         if loader_build is not None:
             loader_builds.check(snapshot, parsed.pack_id, loader_build)
         if parsed.dry_run:
-            return _dry_run(snapshot, parsed, principal)
+            return _dry_run(snapshot, parsed, principal, channel)
         copies = None
         if migration:
             old = migration.check(snapshot, parsed, principal)
@@ -842,7 +857,7 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
 
 def _write(conn: sqlite3.Connection, batch: Batch, stores: _Stores, principal: Any, channel: str,
            vectors: dict[str, list[list[float]]], current: list[Item | None]) -> dict[str, Any]:
-    planner = _Planner(conn, batch, principal)
+    planner = _Planner(conn, batch, principal, channel)
     plans: list[Planned] = []
     for item in batch.items:
         current[0] = item

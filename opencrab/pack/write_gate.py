@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from opencrab.pack.fork_remap import OWNER_KEYS
 from opencrab.pack.ownership import PACK_STATUS_CREATING, PACK_STATUS_READY
+from opencrab.pack.schema import has_unknown_degree
 
 if TYPE_CHECKING:
     from opencrab.auth import Principal
@@ -162,13 +163,15 @@ def stamp(
     return out
 
 
-def public_properties(props: Mapping[str, Any]) -> dict[str, Any]:
-    """A copy of stored properties or metadata without the id of the owner.
+def public_properties(props: Mapping[str, Any], *, edge: bool = False) -> dict[str, Any]:
+    """A copy of stored properties or metadata without the id of the owner and an unknown ``degree``.
 
-    A read response does not carry it (#1068): ``content_pack_list`` tells ownership
-    as ``is_owner``.
+    A read response does not carry the owner (#1068): ``content_pack_list`` tells ownership
+    as ``is_owner``. A node with ``degree`` 0 can have edges, because the loader wrote 0
+    when the producer gave no value (#1155). The loader never wrote it to an edge.
     """
-    return {key: value for key, value in props.items() if key not in OWNER_KEYS}
+    hidden = {*OWNER_KEYS, "degree"} if not edge and has_unknown_degree(props) else OWNER_KEYS
+    return {key: value for key, value in props.items() if key not in hidden}
 
 
 def authorize(
@@ -621,6 +624,22 @@ def edge_space_mismatch(declared: tuple[str, str], ids: tuple[str, str],
     return EdgeSpaceMismatchError(f"edge not written: {'; '.join(wrong)}{hint}")
 
 
+def _count_stored(stored: Mapping[tuple[str, str, str], Any], node_id: str, rule: Any, pack_id: str) -> int:
+    """The edges of ``related_nodes`` that count for one requirement of ``node_id``, as in ``packs audit``."""
+    from opencrab.grammar.manifest import node_space
+    from opencrab.pack.gates.relations import is_own_row
+
+    return sum(edge.get("pack_id") == node.get("pack_id") == pack_id
+               and node_space(node.get("space"), kind) == rule.space
+               and not is_own_row(source if target == node_id else target, kind)
+               for (source, _relation, target), (edge, kind, node) in stored.items())
+
+
+def count_related(graph: Any, node_id: str, rule: Any, pack_id: str) -> int:
+    """The number of stored edges in ``pack_id`` that count for one requirement of a node (#1090)."""
+    return _count_stored(graph.related_nodes(node_id, rule.relations, out=rule.direction == "out"), node_id, rule, pack_id)
+
+
 def relation_limit_warnings(graph: Any, key: tuple[str, str, str], types: tuple[str, str],
                             spaces: tuple[str | None, str | None], pack_id: str) -> list[str]:
     """Compare a new edge with the maximum numbers that the types of its end nodes declare (#1093).
@@ -631,13 +650,12 @@ def relation_limit_warnings(graph: Any, key: tuple[str, str, str], types: tuple[
     anchors do not, as in ``packs audit``.
     The caller checks that both end nodes are in that pack.
     """
-    from opencrab.grammar.manifest import node_space
     from opencrab.grammar.requirements import REJECT, requirements_of
     from opencrab.pack.gates.relations import is_own_row
 
     from_id, relation, to_id = key
     warnings, refused = [], []
-    if is_own_row(from_id) or is_own_row(to_id):
+    if is_own_row(from_id, types[0]) or is_own_row(to_id, types[1]):
         return warnings
     for direction, node_id, node_type, other in (("out", from_id, types[0], spaces[1]), ("in", to_id, types[1], spaces[0])):
         for rule in requirements_of(node_type):
@@ -646,10 +664,7 @@ def relation_limit_warnings(graph: Any, key: tuple[str, str, str], types: tuple[
             stored = graph.related_nodes(node_id, rule.relations, out=direction == "out")
             if key in stored:
                 continue
-            count = sum(edge.get("pack_id") == node.get("pack_id") == pack_id
-                        and node_space(node.get("space"), kind) == rule.space
-                        and not (is_own_row(source) or is_own_row(target))
-                        for (source, _relation, target), (edge, kind, node) in stored.items())
+            count = _count_stored(stored, node_id, rule, pack_id)
             if count >= rule.max:
                 text = f"a {node_type} has {rule}, and node {node_id!r} has {count} already"
                 (refused if rule.severity == REJECT else warnings).append(text)

@@ -244,6 +244,9 @@ callable 벡터 metadata 훅은 증분 진입에서 거부한다. 직접 청크�
   `prepare_node` 가 값을 손대지 않으므로 대칭화 대상이 아니며, 기존 설계대로
   `STORED_NODE_IGNORED_KEYS`(라이브 쪽)에만 남는다: 파일이 owner_id 를 실으면
   값과 무관하게 항상 chg 로 재기록된다(#378).
+- **`degree` 는 생산자가 준 값만 저장한다**(#1155). 뜻은 생산자가 적은 이웃 수이고 서버는 세지 않는다. 전에는 주지
+  않은 값을 0으로 적었다. 저장된 값이 0이고 파일에 값이 없으면 증분은 같은 것으로 본다. 그 노드가 다른 까닭으로 바뀔
+  때 함께 없어진다. 전량 적재(`load_nodes`)도 그것만 다른 행을 받는다. 판본 이관은 그 0을 남긴다.
 - **properties 형상이 바뀌면 다음 증분 한 번은 전량 chg 다**(#279). 라이브 행의 properties 가
   파일 파생 properties 와 다르면 그 행은 chg 로 잡힌다. 그 런의 CAS 갱신이 properties 를
   전량 치환하므로 **그 다음 런은 same 으로 복귀한다.** 전량 chg 를 한 번 보는 것 자체는
@@ -1138,6 +1141,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `edge_endpoint_owner_differs` | 끝점의 소유 팩이 엣지의 팩과 다르다 | 경고 |
 | `edge_not_in_grammar` | 관계가 두 끝점의 실제 공간 사이에 문법이 허용하지 않는 것이다. 예시는 `출발 id -[관계]-> 도착 id`다 | 경고 |
 | `relation_requirement` | 유형 스키마가 요구하는 관계의 개수를 채우지 못하거나 넘은 노드다(#1093). 노드 하나가 요구 둘을 어겨도 `count`에는 한 번 센다. `requirements`에는 요구마다의 노드 수(`nodes`), 어긴 수(`unmet`)와 예시가 있다. 선언과 세는 규칙은 [관계의 요구](#관계의-요구-1093)에 있다 | 경고 |
+| `claim_promoted_without_evidence` | 상태가 `promoted`인데 유형 스키마가 요구하는 근거가 없는 `Claim`이다(#1090). `relation_requirement`에도 센다. 근거가 나중에 지워졌거나 파일이 그렇게 적은 것이다. 근거를 잇거나 상태를 `rejected`로 바꾼다 | 경고 |
 | `graph_missing` | 노드 문서만 있고 그래프 노드가 없다 | 실패 |
 | `document_missing` | 그래프 노드의 문서가 없다 | 실패 |
 | `document_type_differs` | 같은 공간의 문서와 그래프 노드의 형이 다르다 | 실패 |
@@ -1200,7 +1204,7 @@ relations:
 - 절이 없는 유형은 그 공간의 기본 유형(`SPACE_DEFAULT_TYPE`)의 절을 쓴다. 스키마 팩이 설치한 유형도 같다. 요구를 없애려면 `relations: []`를 적는다.
 - 지금 선언은 넷이다. `Claim`은 들어오는 `supports`, `Policy`는 나가는 `cites`나 `supports`, `Outcome`과 `Lever`는 나가는 `evidenced_by`가 `evidence`와 하나 이상 있어야 한다. 모두 경고다.
 
-세는 규칙은 하나다(`opencrab.pack.gates.relations.RequirementCount`). 서로 다른 엣지를 세고, 엣지와 양 끝 노드가 같은 팩일 때만 센다. 개정본 노드(예약 id)와 앵커(`dataset:`으로 시작하는 id)는 세지 않고 판정하지도 않는다.
+세는 규칙은 하나다(`opencrab.pack.gates.relations.RequirementCount`). 서로 다른 엣지를 세고, 엣지와 양 끝 노드가 같은 팩일 때만 센다. 개정본 노드(예약 id)와 앵커(id가 `dataset:`으로 시작하는 `Dataset`)는 세지 않고 판정하지도 않는다.
 
 | 읽는 곳 | 보는 것 |
 |---|---|
@@ -1234,9 +1238,10 @@ relations:
 - `Pack.ev(..., provenance=...)`가 청크와 근거 노드에 같은 값을 적는다. 모양이 틀리면 `PackSchemaError`다. `metadata`의 `char_start: 0`과 `char_end`(청크 자신의 길이)는 더 적지 않는다. 그래서 새 함수로 다시 만든 팩은 다음 증분 적재에서 청크의 속성이 한 번 다시 쓰인다. 본문이 같으면 다시 임베딩하지 않는다.
 - 적재기는 객체인 `provenance`를 그대로 저장한다. 다른 중첩 값은 전처럼 문자열이 된다. 출처가 없는 행의 저장 결과는 바뀌지 않는다.
 - 객체가 아닌 `provenance`(글이나 수)는 이 자리가 생기기 전에 다른 뜻으로 쓴 속성이다. 저장, 색인, 비교는 전과 같고 출처로 읽지 않는다. 검색 결과의 `metadata`에는 나오지 않는다. 노드의 것은 결과의 `text`와 `ontology_get_node`에 있다.
-- 검색 결과의 `metadata.provenance`와 `ontology_get_source_range`의 `provenance`는 원문 행과 `evidence` 공간의 노드에서, 저장된 객체에 없는 `source_ref`와 `location`을 옛 이름(`source_url`, `url`, `article`, `locator` 등)으로 채워 준다. 이름만 보고 값을 해석하지 않는다. `ontology_get_node`와 내보내기는 저장된 속성만 준다.
-- 검색 결과의 출처는 결과의 `text`에 보이는 원문 행의 것이다. 원문 행이 여럿이면 모든 행에서 값이 같은 필드만 준다. 그 행들에 출처가 하나도 없으면 함께 맞은 노드의 것을 준다. 상한 뒤로 잘려 보이지 않는 글의 행은 세지 않는다. 출처는 글자 상한으로 자르지 않는다. 응답 전체의 예산은 그대로다. 벡터 행의 값이 저장된 원문 행과 다르면 저장된 원문 행의 것을 준다. `ontology_get_source_range`는 출처가 응답 예산을 넘기면 출처를 빼고 글을 준다.
-- 판본의 개정본은 출처를 내용 속성의 `provenance`에 적는다. 개정본의 원문 행에는 출처가 없으므로 원문만 찾은 검색 결과, 접힌 결과와 `ontology_get_source_range`도 개정본 노드의 출처를 준다(#1120). 검색은 노드를 아직 읽지 않은 개정본 결과마다 노드 한 건을 더 읽는다. 상한은 `offset`까지 포함한 결과 창의 크기다.
+- 검색 결과의 `metadata.provenance`와 `ontology_get_source_range`의 `provenance`는 원문 행과 `evidence` 공간의 노드에서, 저장된 객체에 없는 `source_ref`와 `location`을 옛 이름(`source_url`, `url`, `article`, `locator`, `section_title`, `page` 등)으로 채워 준다. 이름만 보고 값을 해석하지 않는다. 예외는 둘이다(#1156). `page`는 정수나 글자일 때만 옮긴다. 주소가 하나도 없으면 `doi`, `pmid`, `pmcid` 가운데 모양이 맞는 첫 값을 `source_ref`로 준다. DOI는 `10.`으로 시작하는 번호, PMID는 숫자, PMCID는 `PMC`와 숫자다. 번호만으로는 무엇의 번호인지 모르므로 `doi:10.1000/ab.1`처럼 이름을 앞에 붙인다. DOI 앞의 `https://doi.org/`는 떼고, 다른 웹 주소는 그대로 준다. 목록을 글로 바꿔 적은 값처럼 모양이 틀린 값은 주소로 읽지 않는다. 객체에 빈 값으로 적은 필드는 적지 않은 것으로 본다. `ontology_get_node`와 내보내기는 저장된 속성만 준다.
+- 검색 결과의 출처는 결과의 `text`에 보이는 원문 행의 것이다. 원문 행이 여럿이면 모든 행에서 값이 같은 필드만 준다. `location`은 그 안의 이름마다 본다. 어느 행에도 주소(`source_ref`)가 없으면 행이 적지 않은 필드를 결과와 id와 팩이 같은 노드의 출처에서 채운다. 노드가 함께 맞지 않았으면 한 번 읽는다(#1149). 주소를 적은 행이 있으면 노드를 보지 않으므로 서로 다른 원본의 값이 섞이지 않는다. 노드로만 맞은 근거는 같은 id의 원문 행을 한 번 읽어 그 본문과 출처를 준다. 상한 뒤로 잘려 보이지 않는 글의 행은 세지 않는다. 출처는 글자 상한으로 자르지 않는다. 응답 전체의 예산은 그대로다. 벡터 행의 값이 저장된 원문 행과 다르면 저장된 원문 행의 것을 준다. `ontology_get_source_range`는 출처가 응답 예산을 넘기면 출처를 빼고 글을 준다.
+- 판본의 개정본은 출처를 내용 속성의 `provenance`에 적는다. 개정본의 원문 행에는 출처가 없으므로 원문만 찾은 검색 결과, 접힌 결과와 `ontology_get_source_range`도 개정본 노드의 출처를 준다(#1120).
+- 이 보충은 결과마다 원문 행 한 건과 노드 한 건을 넘게 읽지 않는다. 상한은 `offset`까지 포함한 결과 창과 그 안에 접힌 결과의 수다. 주소를 적은 원문 행만 맞은 결과에는 읽기가 늘지 않는다. `ontology_get_source_range`도 같은 규칙으로, 그 행이 맞은 결과의 `node_id`인 노드에서 채운다.
 - 팩 이름, 그 행의 id, 행의 `node_id`와 같은 값은 주소로 읽지 않는다. `source`에 적힌 LocalCrab 쓰기 도구의 이름(`pack_create`, `pack_ingest`, `obsidian`)도 같다.
 - 단건 원문 쓰기는 `metadata.provenance`를 함께 만드는 `TextUnit` 노드에도 적는다.
 - 색인용 글과 순위 계산에는 넣지 않는다.

@@ -208,6 +208,11 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - **숫자의 범위.** -2^63 이상 2^63 미만만 견준다. 범위 밖의 저장 값은 나머지로 보고, 범위 밖의 조건 값은 오류다.
 - **이름.** `properties`에 저장된 이름을 쓴다. `node_type`은 노드의 유형이다. 공간은 `space` 인자로 고른다.
   큰따옴표, 역슬래시, 제어 문자가 있거나 `$`로 시작하는 이름은 받지 않는다.
+- **`degree`.** 팩의 생산자가 적은 이웃 수다. 서버는 세지 않고, 엣지를 더하거나 지워도 고치지 않는다. 주지 않은
+  팩의 노드에는 없다(#1155). 전에 적재한 노드에는 0이 저장되어 있을 수 있다. 이웃이 없다는 뜻이 아니므로 읽기
+  응답은 0을 내지 않는다. `where`와 `order_by`는 저장된 값을 본다. 그래서 `{"degree": 0}`은 이런 노드를 고르고,
+  정렬은 0의 자리에 놓는다. `ontology_query`는 그래프로 닿은 결과의 `metadata`에만 노드의 속성을 싣는다. 벡터나 색인이
+  찾은 결과에는 이 값이 없다. 이웃을 보려면 `ontology_impact`나 `ontology_list_edges`를 쓴다.
 - **시각 속성.** 문자열로 견준다. 그래서 한 형식(예: UTC의 ISO 8601)으로 적힌 속성만 시간 순서가 된다.
   `2024. 3. 5.`처럼 자릿수를 채우지 않은 날짜는 시간 순서가 아니다.
 - **`$updated_at`.** 이 저장소가 그 노드의 문서를 마지막으로 쓴 시각이다. 기록의 시각이 아니다. 노드를 다시 쓰면
@@ -251,6 +256,41 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 이미 있는 엣지를 다시 쓰는 것은 세지 않는다. 선언의 모양과 최소 개수는 [적재 계약](./pack-contract-layer.md#관계의-요구-1093)에 있다.
 
+## 주장의 상태 (#1090)
+
+`Claim` 노드의 `status`는 넷이다. 상태가 없으면 `candidate`다. 저장된 주장의 상태는 다음 입구로만 바꾼다. 셋이 같은
+메서드(`OntologyBuilder.set_claim_status`)를 부르고, 규칙은 `opencrab/ontology/claim_status.py`에 있다.
+
+- MCP `ontology_set_claim_status(node_id, status)`
+- REST `POST /api/claims/status` 본문 `{"node_id": ..., "status": ...}`
+- CLI `opencrab claim-status NODE_ID STATUS`
+
+| 지금 | 갈 수 있는 상태 |
+|---|---|
+| `candidate` | `validated`, `rejected` |
+| `validated` | `promoted`, `rejected` |
+| `promoted` | `rejected` |
+| `rejected` | `candidate` |
+
+- `promoted`로 가려면 `Claim.yaml`의 `relations`가 선언한 근거가 있어야 한다. 지금 선언은 같은 팩의 `evidence`에서 오는
+  `supports` 하나 이상이다. 저장된 엣지만 세고 `contradicts`는 세지 않는다.
+- 다른 속성과 엣지는 그대로다. 팩은 노드에 저장된 팩이고 인자로 받지 않는다. 감사 기록에 앞뒤 상태가 남는다.
+- 응답에는 앞 상태(`previous_status`), 새 상태(`status`)와 저장소마다의 결과(`stores`)가 있다. `partial`이 있으면 새
+  상태가 없는 저장소가 있다는 뜻이다(쓸 수 없는 저장소도 센다). 같은 요청을 다시 보내면 그 저장소를 다시 쓴다. 같은 상태의 요청은 근거를 다시
+  묻지 않는다.
+- 거부하면 아무것도 쓰지 않는다. REST는 틀린 요청 422, 지금 상태나 근거가 허용하지 않는 변경 409, 없거나 읽을 수 없는
+  팩의 노드 404, 읽을 수만 있는 팩 403이다. CLI의 종료 코드는 거부 1, `partial` 3이다.
+- **새 주장은 `promoted`로 쓸 수 없다.** `ontology_add_node`, `pack_create`, `pack_ingest`, `harness_promotion_apply`,
+  `ontology_record_versions`와 그에 해당하는 REST, CLI가 모두 같다. 근거를 같은 묶음에 넣어도 받지 않는다. 쓰고 나서
+  근거를 잇고 상태를 바꾼다. 다른 세 상태는 받는다. 이미 저장된 `promoted` 주장을 똑같이 다시 보내면 앞처럼 성공한다.
+  판본 기록도 새로 만드는 대상과 개정본만 본다.
+- 팩 적재, 포크, 이동은 이 규칙을 보지 않는다. 파일이나 원본의 상태가 그대로 들어간다. **파일로 다시 적재하면 파일의
+  상태가 이긴다.** 바꾼 상태를 남기려면 파일에도 적는다. 증분 적재가 그렇다. 지우지 않은 팩 위의 전량 적재는 앞처럼
+  내용이 다른 노드를 신원 충돌로 거부한다.
+- `ontology_query`의 결과는 `candidate`가 아닌 주장의 `metadata.status`에 상태를 싣는다. 순위는 바뀌지 않는다. 주장의
+  노드가 아니라 원문만 맞은 결과에는 없다. 그때는 `ontology_get_node`로 본다.
+- 근거 없는 `promoted`는 적재 전 검사와 `packs audit`(`claim_promoted_without_evidence`)이 센다.
+
 ## 스키마 팩 (#1088)
 
 `schema_pack_install`로 설치한 팩의 노드 유형은 팩이 선언한 공간에서 문법의 유형처럼 쓴다. 설치한 유형이 있을 때만 `ontology_manifest`에
@@ -267,17 +307,22 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 ## ontology_query 결과의 글과 팩 범위 (#1068)
 
-- 노드 결과의 `text`는 본문 속성, 그 뒤에 나머지 속성의 `이름: 값`이다. 함께 맞은 원문은 맨 앞에 저장된 그대로 나온다. 색인용 글과 노드 id
+- 노드 결과의 `text`는 본문 속성, 그 뒤에 나머지 속성의 `이름: 값`이다. 근거 노드의 원문은 제목만 맞았어도 맨 앞에 저장된 그대로 나온다(#1149). 색인용 글과 노드 id
   조각은 나오지 않는다.
 - 값 전체가 지문(16진수 32자 이상, 앞에 `sha256:` 같은 이름이 있어도 같다)인 속성과, `canonical`에 있는 `document_id`는 `text`에 붙이지
   않는다(#1116). 보일 것이 그것뿐인 노드에서는 붙인다. 값은 `ontology_get_node`에 있다.
 - 노드의 글이 잘렸고 그 노드를 읽을 수 있으면 `truncation.full_text_tool`이 `ontology_get_node`다. 결과의 `node_id`를 넘기면 지금 저장된
   속성을 자르지 않고 준다. 원문이 잘렸고 증명이 있으면 `ontology_get_source_range`와 `source_locator`다. 둘 다 아니면
   `full_text_unavailable`이다.
+- 한 팩에서 저장 본문이 같은 결과와 같은 세션의 판(`<id>`, `<id>#text`, `<id>#text-<요약값>`)은 한 결과로 접는다. 나머지는
+  `metadata.folded_duplicates`에 있다. `members`는 본문이 같은 결과이고, `versions`는 같은 세션의 다른 판의 `node_id`와
+  `score`다(#1152, [ARCHITECTURE 10절](ARCHITECTURE.md#10-질의-결과의-동일-본문-접기-482)). 다른 판의 글은 `ontology_get_node`로 읽는다.
 - 아무것도 팩을 고르지 않은 질의의 `pack_filter`는 `pack_ids: null`, `pack_count`, `scope: "all_readable"`이다. 목록은
   `content_pack_list`가 준다.
 - 글이 어느 원본의 어디에서 왔는지는 결과의 `metadata.provenance`에 있다. `ontology_get_source_range`는 `provenance`로 준다. 팩이
-  적지 않았으면 키가 없다(#1092, [출처 필드](pack-contract-layer.md#출처-필드-1092)).
+  적지 않았으면 키가 없다(#1092, [출처 필드](pack-contract-layer.md#출처-필드-1092)). 같은 근거의 출처는 제목으로 물어도 본문 문장으로 물어도
+  같다(#1149).
+- `canonical.document_id`는 읽을 수 있는 노드가 있는 값만 준다. 없으면 `null`이고 `unresolved_fields`에 적는다(#1150).
 - 읽기 도구의 응답에는 소유자의 id가 없다. `ontology_get_node`는 속성을 `properties` 하나로 준다.
 
 규칙의 전체는 [ARCHITECTURE 11절](ARCHITECTURE.md#11-질의-응답-크기-처리-511)에 있다.

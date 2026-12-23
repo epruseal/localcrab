@@ -48,6 +48,7 @@ _PACK_QUERY_EXPECTED = [
     "ontology_list_edges",
     "harness_promotion_apply",
     "ontology_record_versions",
+    "ontology_set_claim_status",
 ]
 
 

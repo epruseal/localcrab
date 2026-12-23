@@ -16,13 +16,15 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import functools
 import logging
 import os
 import re
 import threading
 import time
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
 from typing import Any
 
@@ -33,14 +35,16 @@ from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import type_or_action
 from opencrab.observability.search_trace import observed, span
 from opencrab.ontology import bm25 as _bm25_mod
+from opencrab.ontology import claim_status as _claim_status
 from opencrab.ontology import leg_failure as _leg_failure
 from opencrab.ontology import result_text as _result_text
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
+from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, text_id_source
 from opencrab.pack.write_gate import public_properties
-from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT
+from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_ID
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._source_integrity import validate_source_row_payload
 from opencrab.stores.resilient_embedding import fallback_trace
@@ -167,6 +171,8 @@ class QueryResult:
     source_id: str | None = field(default=None, repr=False)
     # #1068: ontology_get_node returns what a cut of ``text`` takes away.
     node_has_rest: bool = field(default=False, repr=False)
+    # #1150: the document id of the source row, when ``metadata`` can hold the one of the node.
+    row_document_id: Any = field(default=None, repr=False)
     # #810 HS1: the version block of a revision result (design 8.2) and the arrival
     # interpretations of a node that a revision anchor reached (design 6.5). Both stay
     # None outside a version store, and to_dict() then has the same keys as before.
@@ -212,6 +218,8 @@ class QueryResult:
             item[_PRIVATE_SOURCE_CHARS] = self.source_chars
         if self.node_has_rest:
             item[_PRIVATE_NODE_HAS_REST] = True
+        if self.row_document_id:
+            item[ROW_DOCUMENT_ID] = self.row_document_id
         return item
 
 
@@ -388,6 +396,9 @@ def _ordered_unique(values: list[str | None], limit: int) -> list[str]:
 # 본문 접기".
 _FOLD_BODIES = "_fold_bodies"
 _FOLDED_MEMBERS = "_folded_members"
+# #1152: the session that a version of its text belongs to, and the versions a result folds.
+_FOLD_SESSION = "_fold_session"
+_FOLDED_VERSIONS = "_folded_versions"
 # #571: This constant sets how many hits of each lexical leg (BM25, FTS) the
 # query passes to _reserve_leg_tops as candidates. The contract is in
 # docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
@@ -406,6 +417,24 @@ _ROW_ID = "_source_row_id"
 _ROW_METADATA = "_source_row_metadata"
 
 
+class _SourceRows:
+    """The exact source rows of one query. The store gives each row once, also when the read failed (#1149).
+
+    Each caller asks with the same packs.
+    """
+
+    def __init__(self, doc_store: Any) -> None:
+        self._read = getattr(doc_store, "get_source_scoped_exact", None)
+        self._rows: dict[str, Any] = {}
+
+    def get_source_scoped_exact(self, source_id: str, pack_ids: list[str]) -> Any:
+        if source_id not in self._rows:
+            self._rows[source_id] = None
+            if callable(self._read):
+                self._rows[source_id] = self._read(source_id, pack_ids)
+        return self._rows[source_id]
+
+
 def _source_provenance(
     doc_store: Any,
     source_id: Any,
@@ -413,12 +442,22 @@ def _source_provenance(
     *,
     permitted_packs: set[str],
 ) -> tuple[dict[str, str], Mapping[str, Any]] | None:
-    """Return private proof and the stored metadata only for one unchanged, scoped source row.
+    """Return private proof and the stored metadata only for one unchanged, scoped source row."""
+    if not isinstance(text, str):
+        return None
+    found = _proven_source(doc_store, source_id, permitted_packs, expected_text=text)
+    return None if found is None else (found[0], found[1]["metadata"])
+
+
+def _proven_source(
+    doc_store: Any, source_id: Any, permitted_packs: set[str], **expected: str
+) -> tuple[dict[str, str], Mapping[str, Any]] | None:
+    """Read one scoped source row. Return its private proof and the row, or None when the row proves nothing.
 
     The row-payload judgment is one shared G1 function. This function only
     reads the scoped row and shapes the proof.
     """
-    if not isinstance(source_id, str) or not isinstance(text, str) or not permitted_packs:
+    if not isinstance(source_id, str) or not permitted_packs:
         return None
     read_exact = getattr(doc_store, "get_source_scoped_exact", None)
     if not callable(read_exact):
@@ -432,12 +471,12 @@ def _source_provenance(
         row,
         permitted_packs=permitted_packs,
         expected_source_id=source_id,
-        expected_text=text,
+        **expected,
     )
     if validated is None:
         return None
     proof_source_id, pack_id, _text, digest = validated
-    return {"source_id": proof_source_id, "pack_id": pack_id, "source_digest": digest}, row["metadata"]
+    return {"source_id": proof_source_id, "pack_id": pack_id, "source_digest": digest}, row
 
 
 def _add_provenance(
@@ -491,6 +530,8 @@ def _collect_parts(
                     row = (item.get(_ROW_ID) or item.get("source_id") or node_id, text)
                     if row not in parts.origins:
                         parts.origins[row] = _row_origin(item)
+                    row_metadata = item.get(_ROW_METADATA) or item.get("metadata") or {}
+                    parts.document_id = parts.document_id or row_metadata.get("document_id")
                 continue
             parts.from_node = True
             # A source row with the same id can have another space.
@@ -499,7 +540,47 @@ def _collect_parts(
             props = item.get("metadata" if source == "graph" else "properties")
             if parts.props is None and props:
                 parts.props = props
+            labels = (item.get("graph_context") or {}).get("labels") or [None]
+            parts.node_type = parts.node_type or item.get("node_type") or labels[0]
     return collected
+
+
+def _with_own_source(
+    node_id: str,
+    parts: _result_text.ResultParts,
+    metadata: dict[str, Any],
+    read_node: Callable[[], dict[str, Any] | None],
+    source_rows: _SourceRows,
+    permitted_packs: set[str],
+    *,
+    spaces: list[str] | None,
+    revision: bool,
+) -> _result_text.ResultParts:
+    """``parts`` with the stored body of a node that no source leg found (#1149).
+
+    The body of an evidence node or a revision is the source row with the id of the node
+    and the same pack. The row passes the check that a found row passes, and it must name
+    a space in ``spaces``, as the source search asks. ``metadata`` gets the document id that only the row holds.
+    """
+    space = parts.space or (parts.props or {}).get("space")
+    if not (revision or (space or (read_node() or {}).get("space")) == "evidence"):
+        return parts
+    found = _proven_source(source_rows, node_id, permitted_packs)
+    if found is None:
+        return parts
+    proof, row = found
+    text, row_metadata = row["text"], row["metadata"]
+    if (
+        not text or proof["pack_id"] != metadata.get("pack_id")
+        or (spaces and row_metadata.get("space") not in spaces)
+    ):
+        return parts
+    if not metadata.get("document_id") and row_metadata.get("document_id"):
+        metadata["document_id"] = row_metadata["document_id"]
+    origin = _provenance.read(row_metadata, proof["pack_id"], node_id)
+    return replace(
+        parts, bodies=[(text, proof)], origins={(node_id, text): origin}, document_id=row_metadata.get("document_id"),
+    )
 
 
 def _tag_fold_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -519,39 +600,40 @@ def _tag_fold_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 @observed("fold")
 def _fold_identical_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Fold results with the same pack and the same set of stored bodies.
+    """Fold results of one pack that have the same stored bodies or are versions of one session.
 
     ``items`` is in final score order, so the first item of a group is its
-    representative. The other items of the group move, unchanged, to the
-    representative's ``_folded_members`` list. A group is not folded when
-    its representative's metadata already has ``folded_duplicates``, so a
-    caller-written value is never overwritten. Items without stored-body
-    keys stay as they are. The input dicts are not changed.
+    representative. An item with the same set of stored bodies moves,
+    unchanged, to the representative's ``_folded_members`` list. Another
+    version of the same session (#1152) moves to ``_folded_versions``. A
+    folded item represents no group, so its own session or bodies can still
+    take one place. A group is not folded when its representative's metadata
+    already has ``folded_duplicates``, so a caller-written value is never
+    overwritten. Items without a key stay as they are. The input dicts are
+    not changed.
     """
-    groups: dict[tuple[str | None, frozenset[str]], list[int]] = {}
-    keys: list[tuple[str | None, frozenset[str]] | None] = []
-    for index, item in enumerate(items):
-        bodies = item.get(_FOLD_BODIES)
-        key = (scope_pack_id(item), bodies) if bodies else None
-        keys.append(key)
-        if key is not None:
-            groups.setdefault(key, []).append(index)
-
     output: list[dict[str, Any]] = []
-    for index, item in enumerate(items):
-        key = keys[index]
-        group = groups.get(key) if key is not None else None
-        folds = (
-            group is not None
-            and len(group) > 1
-            and _FOLD_METADATA_KEY not in (items[group[0]].get("metadata") or {})
-        )
-        if not folds:
+    first: dict[tuple[str, Any], int] = {}  # The place of each group's representative in ``output``.
+    for item in items:
+        bodies = item.get(_FOLD_BODIES)
+        keys = [
+            key for key in (
+                ("session", item.get(_FOLD_SESSION)),
+                ("bodies", (scope_pack_id(item), bodies) if bodies else None),
+            ) if key[1] is not None
+        ]
+        home = next((
+            first[key] for key in keys
+            if key in first and _FOLD_METADATA_KEY not in (output[first[key]].get("metadata") or {})
+        ), None)
+        if home is None:
+            for key in keys:
+                first.setdefault(key, len(output))
             output.append(item)
-        elif index == group[0]:
-            representative = dict(item)
-            representative[_FOLDED_MEMBERS] = [items[i] for i in group[1:]]
-            output.append(representative)
+            continue
+        same = bool(bodies) and output[home].get(_FOLD_BODIES) == bodies
+        kind = _FOLDED_MEMBERS if same else _FOLDED_VERSIONS
+        output[home] = {**output[home], kind: [*output[home].get(kind, ()), item]}
     return output
 
 
@@ -578,7 +660,7 @@ def _reserve_leg_tops(
     """
     position: dict[str, int] = {}
     for index, item in enumerate(items):
-        for member in [item, *(item.get(_FOLDED_MEMBERS) or [])]:
+        for member in [item, *(item.get(_FOLDED_MEMBERS) or []), *(item.get(_FOLDED_VERSIONS) or [])]:
             node_id = member.get("node_id")
             if node_id and node_id not in position:
                 position[node_id] = index
@@ -1283,8 +1365,9 @@ class HybridQuery:
         QueryOutcome — ``.results`` (list[QueryResult], descending score) plus
         ``.warnings`` (list[str]). Acts like the old bare list[QueryResult] for
         iteration/len/indexing (see QueryOutcome docstring), so existing callers
-        that only care about results are unaffected. Results with the same
-        pack and the same stored bodies can be folded into one. The rules
+        that only care about results are unaffected. Results of one pack with the
+        same stored bodies, or with versions of one session's text, can be folded
+        into one. The rules
         and the exceptions are in docs/ARCHITECTURE.md, "질의 결과의 동일
         본문 접기". A later step can reorder the results to keep some BM25
         and FTS hits in the returned results. That step can also add a
@@ -1371,6 +1454,7 @@ class HybridQuery:
                 "are tagged by default and match normally."
             )
 
+        source_rows = _SourceRows(self._doc_store)
         # #1128: a leg that could not search adds its line, and the other legs go on. A leg
         # that was not asked for, or that the store does not have, is in neither count.
         searched = failed = 0
@@ -1400,7 +1484,7 @@ class HybridQuery:
             for result, item in zip(vector_hits, vector_items):
                 item[_ROW_ID] = result.source_id
                 proven = _source_provenance(
-                    self._doc_store,
+                    source_rows,
                     result.source_id,
                     result.text,
                     permitted_packs=proof_packs,
@@ -1440,7 +1524,7 @@ class HybridQuery:
                 failed += 1
             if fts_hits:
                 fts_hits = [
-                    _add_provenance(hit, self._doc_store, hit.get("source_id"), proof_packs)
+                    _add_provenance(hit, source_rows, hit.get("source_id"), proof_packs)
                     for hit in fts_hits
                 ]
                 result_lists.append(_tag_fold_bodies(fts_hits))
@@ -1523,8 +1607,9 @@ class HybridQuery:
                         merged.append(item)
                 merged.sort(key=lambda x: x.get("score", 0.0), reverse=True)
 
-        # --- Stage 5: Fold results with identical stored bodies (#482) ---
+        # --- Stage 5: Fold identical stored bodies (#482) and versions of a session (#1152) ---
         # Contract: docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기".
+        self._tag_sessions(merged)
         merged = _fold_identical_bodies(merged)
 
         # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
@@ -1592,11 +1677,17 @@ class HybridQuery:
             node_id = item.get("node_id")
             parts = parts_by_node.get(node_id) if node_id else None
             node_props: dict[str, Any] | None = None
+            revision = node_id in blocks
+            read_node = functools.cache(lambda: self._read_node(node_id, pack_ids))
             if parts is not None and parts.from_node:
+                if not parts.bodies:
+                    parts = _with_own_source(
+                        node_id, parts, metadata, read_node, source_rows, proof_packs,
+                        spaces=None if revision else spaces, revision=revision,
+                    )
                 # #1068: the ranking text of a node is not for a reader.
                 shown_text = _result_text.show(
-                    node_id, parts, metadata, lambda: self._read_node(node_id, pack_ids), QUERY_FIELD_CHAR_LIMIT,
-                    canonical_ids,
+                    node_id, parts, metadata, read_node, QUERY_FIELD_CHAR_LIMIT, canonical_ids,
                 )
                 text, provenance = shown_text.text, shown_text.proof
                 transformed, node_has_rest = shown_text.incomplete, shown_text.node_has_rest
@@ -1606,23 +1697,36 @@ class HybridQuery:
             if parts is None:
                 origin = _row_origin(item)
             else:
-                origin = _result_text.origin(
-                    node_id, parts, node_props, metadata.get("pack_id"), QUERY_FIELD_CHAR_LIMIT
-                )
-            if not origin and node_props is None and node_id in blocks:
-                # #1120: the source rows of a revision hold no origin. Its node does.
-                revision_props = self._read_node(node_id, pack_ids)
-                if revision_props is None:
-                    unread.add(node_id)
-                origin = _result_text.node_origin(node_id, revision_props, metadata.get("pack_id"))
+                if (
+                    node_props is None and (revision or parts.all_proven())
+                    and not _provenance.tells_address(parts.visible_origins(QUERY_FIELD_CHAR_LIMIT))
+                ):
+                    # #1120, #1149: the source rows tell no address. The node with the id of the result can.
+                    node_props = read_node()
+                    if node_props is None and revision:
+                        unread.add(node_id)
+                    elif node_props and spaces and not revision and node_props.get("space") not in spaces:
+                        node_props = None
+                pack_id = metadata.get("pack_id")
+                if node_props is not None and not parts.of_pack(node_props.get("pack_id") or pack_id):
+                    node_props = None
+                origin = _result_text.origin(node_id, parts, node_props, pack_id, QUERY_FIELD_CHAR_LIMIT)
             if origin:
                 metadata[_provenance.KEY] = origin
+            node_type = (parts.node_type if parts is not None else None) or (node_props or {}).get("node_type")
+            _claim_status.show_status(metadata, node_type, node_props)  # #1090
             members = item.get(_FOLDED_MEMBERS) or []
             member_results = [to_result(member) for member in members]
-            if members:
+            # #1152: the versions share most of their text, so only the ids are given.
+            versions = [
+                {"node_id": other["node_id"], "score": other.get("rerank_score") or other.get("score", 0.0)}
+                for other in item.get(_FOLDED_VERSIONS) or []
+            ]
+            if members or versions:
                 metadata[_FOLD_METADATA_KEY] = {
-                    "count": len(members),
+                    "count": len(members) + len(versions),
                     "members": [member.to_dict() for member in member_results],
+                    **({"versions": versions} if versions else {}),
                 }
             return QueryResult(
                 source=item.get("source", "hybrid"),
@@ -1635,7 +1739,7 @@ class HybridQuery:
                 # item dict. A reranked item has no single per-leg raw
                 # score, so this is None for use_rerank=True results.
                 raw_score=item.get("raw_score"),
-                folded_count=len(members),
+                folded_count=len(members) + len(versions),
                 provenance=dict(provenance) if isinstance(provenance, dict) else None,
                 provenance_invalidated=invalidated,
                 text_transformed=transformed,
@@ -1643,6 +1747,7 @@ class HybridQuery:
                 node_has_rest=node_has_rest,
                 folded_members=member_results,
                 source_id=item.get("source_id"),
+                row_document_id=parts.document_id if parts is not None and parts.of_pack(metadata.get("pack_id")) else None,
                 version=blocks.get(item.get("node_id")) if blocks else None,
                 arrivals=arrivals_by_node.get(item.get("node_id")) if arrivals_by_node else None,
             )
@@ -1653,6 +1758,40 @@ class HybridQuery:
         if unread and self._graph.available:  # A closed store has its own line already.
             warnings.append(_leg_failure.revisions_unread(len(unread)))
         return QueryOutcome(results=results, warnings=warnings)
+
+    def _tag_sessions(self, items: list[dict[str, Any]]) -> None:
+        """Mark the results that hold versions of one session's text (#1152).
+
+        ``pack_ingest`` stores a later text of ``<id>`` under an id of ``derive_text_id``
+        and writes ``<id>`` to its ``source_id``. The id form finds the candidates. The node
+        in the pack of the result proves them, because a caller can choose such an id for
+        another node. A node that is not a proven version stands for its own id.
+        """
+        named = [
+            (item, node_id, pack_id, text_id_source(node_id)) for item in items
+            if isinstance(node_id := item.get("node_id"), str) and (pack_id := scope_pack_id(item))
+        ]
+        claims = Counter((pack_id, key) for _, node_id, pack_id, source in named for key in (node_id, source) if key)
+
+        def evidence_type(node_id: str, pack_id: str) -> tuple[str | None, dict[str, Any]]:
+            node = self._read_node(node_id, [pack_id]) or {}
+            return node.get("node_type") if node.get("space") == "evidence" else None, node
+
+        versions: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        sources: dict[tuple[str, str], dict[str, Any]] = {}
+        for item, node_id, pack_id, source in named:
+            if source is not None and max(claims[pack_id, source], claims[pack_id, node_id]) > 1:
+                node_type, node = evidence_type(node_id, pack_id)
+                if node_type == "TextUnit" and node.get("source_id") == source:
+                    versions.setdefault((pack_id, source), []).append(item)
+                    continue
+            sources[pack_id, node_id] = item
+        for key, group in versions.items():
+            if key in sources and evidence_type(key[1], key[0])[0] in DERIVABLE_SOURCE_TYPES:
+                group.append(sources[key])
+            if len(group) > 1:
+                for item in group:
+                    item[_FOLD_SESSION] = key
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
         """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""

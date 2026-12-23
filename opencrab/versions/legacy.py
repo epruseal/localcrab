@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 from opencrab.common import provenance
 from opencrab.pack import write_gate
+from opencrab.pack.schema import has_unknown_degree
 from opencrab.stores import _source_fts_sqlite
 from opencrab.versions.errors import VersionWriteError
 
@@ -59,9 +60,10 @@ def _holds(props, place, value):
             return all(k in kept and _equal(kept[k], v) for k, v in value.items())
         return _equal(kept, value)
     kept = props.get(name)
+    there, moved = provenance.new_place(name, origin), provenance.as_moved(name, value)
     # 적재기는 원문 행의 목록과 객체를 글로 바꿔 적었다(``normalize.scalar_meta``).
     return (_equal(kept, value) or (isinstance(kept, (list, dict)) and str(kept) == value)
-            or _equal(provenance.new_place(name, origin), value))
+            or (moved is not None and _equal(there, moved)) or (provenance.is_url(there) and there == value))
 
 
 def _label(place):
@@ -184,6 +186,8 @@ class Legacy:
         for name in ('owner_id', 'created_by'):
             if name in props:
                 self.keep[name] = props[name]
+        if 'degree' not in self.keep and has_unknown_degree(props):
+            self.keep['degree'] = props['degree']  # 입력에 없는 0은 바뀐 값도 없어질 글도 아니다(#1155).
         for index, (_, _, raw) in enumerate(self.nodes + self.docs):
             current = metadata(raw)
             if index == 0:

@@ -297,5 +297,6 @@ def test_every_api_body_passes_the_shared_check(rest):  # noqa: F811
             checked.add(path)
     assert checked == {
         "/api/ingest", "/api/query", "/api/impact", "/api/nodes", "/api/edges", "/api/versions",
+        "/api/claims/status",
         "/api/packs/{pack_id}/visibility",
     }

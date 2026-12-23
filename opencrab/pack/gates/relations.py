@@ -18,6 +18,7 @@ from opencrab.auth import Principal
 from opencrab.common.graph_identity import normalize_edge_properties, prepare_node
 from opencrab.grammar.requirements import Requirement, requirements_of
 from opencrab.ontology.builder import validate_node_input
+from opencrab.ontology.claim_status import is_promoted
 from opencrab.pack.normalize import edge_properties, resolve_edge, transform_node
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.versions.schema import RESERVED_PREFIXES
@@ -25,15 +26,15 @@ from opencrab.versions.schema import RESERVED_PREFIXES
 End = tuple[str, str, str | None]  # id, node type, space
 
 _LOADER = Principal(user_id="loader", is_local=True, disabled=False)
-_OWN_ROWS = (*RESERVED_PREFIXES, anchor_node_id(""))
 
 
-def is_own_row(node_id: str) -> bool:
+def is_own_row(node_id: str, node_type: str | None) -> bool:
     """True for a node that the store makes itself: a revision node or the anchor of a pack.
 
-    No requirement counts it or judges it. No file declares it.
+    No requirement counts it or judges it. No file declares it. A node of another type
+    can have an id that starts like that of an anchor (#1090).
     """
-    return node_id.startswith(_OWN_ROWS)
+    return node_id.startswith(RESERVED_PREFIXES) or (node_type == "Dataset" and node_id.startswith(anchor_node_id("")))
 
 
 @dataclass
@@ -55,6 +56,7 @@ class RequirementCount:
         self.limit = limit
         self._types: dict[str, list[_Tally]] = {}
         self._judged: Counter[str] = Counter()
+        self.promoted: list[str] = []  # the promoted claims that ``count_rows`` read (#1090)
 
     def _tallies(self, node_type: str) -> list[_Tally]:
         """One count reads the schema of a type once."""
@@ -66,7 +68,7 @@ class RequirementCount:
         return [tally.rule for tally in self._tallies(node_type)]
 
     def add_edge(self, relation: str, source: End, target: End) -> None:
-        if is_own_row(source[0]) or is_own_row(target[0]):
+        if is_own_row(*source[:2]) or is_own_row(*target[:2]):
             return
         for direction, (node_id, node_type, _space), other in (("out", source, target), ("in", target, source)):
             for tally in self._tallies(node_type):
@@ -75,13 +77,13 @@ class RequirementCount:
 
     def unmet(self, node_id: str, node_type: str) -> list[Requirement]:
         """Return the requirements that the node does not meet."""
-        if is_own_row(node_id):
+        if is_own_row(node_id, node_type):
             return []
         return [tally.rule for tally in self._tallies(node_type) if not tally.rule.met_by(tally.edges[node_id])]
 
     def judge(self, node_id: str, node_type: str) -> list[Requirement]:
         """Return the requirements that the node does not meet, and put them in the report."""
-        if is_own_row(node_id):
+        if is_own_row(node_id, node_type):
             return []
         self._judged[node_type] += 1
         lacking = self.unmet(node_id, node_type)
@@ -101,8 +103,8 @@ class RequirementCount:
         ]
 
 
-def _stored_node(row: Any) -> End | None:
-    """The node that the loader stores for a row, or None when it refuses the row.
+def _stored_node(row: Any) -> tuple[End, dict[str, Any]] | None:
+    """The node that the loader stores for a row and its properties, or None when it refuses the row.
 
     The loader also refuses the id of a revision node. ``is_own_row`` leaves it out of every count.
     """
@@ -113,7 +115,7 @@ def _stored_node(row: Any) -> End | None:
         prepare_node(node_type, node_id, props, space)
     except Exception:  # noqa: BLE001 -- the loader counts any error of a row as a row that it did not store
         return None
-    return node_id, node_type, space
+    return (node_id, node_type, space), props
 
 
 def _stored_edge(row: Any, nodes: dict[str, End]) -> tuple[End, str, End] | None:
@@ -143,10 +145,14 @@ def count_rows(nodes: Iterable[Any], edges: Iterable[Any]) -> tuple[RequirementC
     refused rows. The first row of an id counts, and equal edges count once.
     """
     stored: dict[str, End] = {}
-    for row in nodes:
-        if (node := _stored_node(row)) is not None:
-            stored.setdefault(node[0], node)
     count = RequirementCount()
+    for row in nodes:
+        if (found := _stored_node(row)) is None or found[0][0] in stored:
+            continue
+        node, props = found
+        stored[node[0]] = node
+        if is_promoted(node[1], props):
+            count.promoted.append(node[0])
     seen = set()
     for row in edges:
         if (edge := _stored_edge(row, stored)) is None:

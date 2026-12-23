@@ -895,8 +895,9 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 
 ## 10. 질의 결과의 동일 본문 접기 (#482)
 
-이 절은 `HybridQuery.query()`의 동일 본문 접기 계약의 정본이다. 코드의
-docstring은 이 절을 가리킨다.
+이 절은 `HybridQuery.query()`의 접기 계약의 정본이다. 접는 경우는 둘이다. 저장
+본문이 같은 결과와, 같은 세션의 다른 판인 결과(#1152)다. 코드의 docstring은 이
+절을 가리킨다.
 
 같은 짧은 본문이 서로 다른 노드로 여러 번 적재되면 그 결과들이 limit 슬롯을
 채운다. 결과마다 본문이 같으므로 호출자는 정보를 더 얻지 못한다. #482에서는
@@ -913,10 +914,10 @@ docstring은 이 절을 가리킨다.
   검색용으로 합성한 문자열이라 키가 되지 않는다. 키는 병합이 끝난 결과가 모은 본문
   집합이다. 그래서 BM25나 그래프 leg에서 온 결과도 같은 node_id의 벡터나 FTS 결과와
   병합되면 그 본문 키를 받아 접힐 수 있다. 병합이 끝난 뒤 본문 키가 없는 결과는
-  접히지 않는다.
+  본문으로는 접히지 않는다.
 - 한 노드가 병합 동안 저장 본문 여럿을 모으면 키는 그 집합 전체다. rerank 병합과
   flat 병합은 같은 node_id의 저장 본문을 합집합으로 합친다. 두 결과는 pack_id가
-  같고 저장 본문 집합이 정확히 같을 때만 접힌다.
+  같고 저장 본문 집합이 정확히 같을 때만 본문으로 접힌다.
 - 접기는 병합 뒤에 한 번 돈다. rerank 경로에서는 rerank 결과
   상한(`_profile_for_query`의 `rerank_limit`)을 접기 뒤에 적용한다. 그래서 상한은 접은
   뒤의 결과를 센다. 그다음 limit을 적용한다.
@@ -926,6 +927,7 @@ docstring은 이 절을 가리킨다.
   키와 값)이다.
 - 대표 후보 metadata에 folded_duplicates가 이미 있는 그룹은 기존 값 보존을 위해
   접지 않는다.
+- 세션의 판은 아래 "같은 세션의 판" 절의 규칙으로 함께 접고 `versions`에 남긴다.
 - `QueryResult.folded_count`는 접힌 결과 수다. `to_dict()`에는 나가지 않는다.
   호출자는 이 값으로 접기 블록과 호출자가 쓴 같은 이름의 metadata 값을 구별한다.
 - 효과의 범위: 접기는 후보를 더 조회하지 않는다. 결과는 각 leg가 가져온 후보에서만
@@ -934,11 +936,29 @@ docstring은 이 절을 가리킨다.
   `rerank_limit`도 넘지 않는다. 어느 상한이 걸리는지는 `HybridQuery.query`와
   `_profile_for_query`가 정한다.
 
+### 같은 세션의 판 (#1152)
+
+이어진 세션은 저장할 때마다 새 노드가 된다. 앞의 판을 덮으면 저장된 글을 잃기 때문이다(#483). 판은 앞부분이
+같고 뒤만 길어지므로 저장 본문이 같지 않다. 응답은 글을 앞에서부터 자르므로 읽는 쪽에는 같은 글이 되풀이된다.
+
+- 한 팩에서 `<id>`와, 그 본문을 담은 파생 노드(`<id>#text`, `<id>#text-<요약값>`)가 한 세션이다. id를 만드는
+  규칙(`opencrab/pack/fork_remap.py`의 `derive_text_id`)의 역으로 `<id>`를 찾는다. 글이 비슷한지는 보지 않는다.
+  id의 모양은 호출자가 다른 노드에도 쓸 수 있으므로 그 결과의 팩에서 노드를 읽어 저장할 때의 조건을 본다. 파생
+  노드는 evidence의 TextUnit이고 `source_id` 속성이 `<id>`일 때만 판이다. `<id>`는 evidence의 LogEntry나 TextUnit일
+  때만 그 세션이다. 읽지 못한 노드는 접지 않는다. `<id>`가 결과에 없어도 판끼리는 접힌다.
+- 한 결과가 두 까닭에 모두 맞으면 세션을 먼저 본다. 세션의 대표와 저장 본문까지 같은 판은 `members`에, 나머지
+  판은 `versions`에 남긴다. 다른 노드에 접힌 판은 세션을 대표하지 않는다. 그 세션의 다음 판이 자기 칸을 갖는다.
+- `versions`의 항목은 `node_id`와 `score`다. 대부분 같은 글이라 본문을 다시 싣지 않는다. 글은
+  `ontology_get_node`로 읽는다. `count`는 `members`와 `versions`를 더한 수다. 접힌 판이 없으면 `versions`가 없다.
+- 대표는 점수가 가장 높은 판이고 가장 새 판이 아닐 수 있다. 저장된 판은 지우지 않고 표시도 쓰지 않는다.
+- 접기는 결과의 창을 자르기 전에 한다. 접어서 생긴 칸은 다음 결과가 채운다. 한 세션의 판이 어느 leg의 후보
+  상한을 모두 채우면 위 "효과의 범위"와 같이 그 leg는 다른 결과를 더 가져오지 않는다.
+
 ### 응답 호환성
 
 | 응답 표면 | 바뀌는 것 | 그대로인 것 |
 | --- | --- | --- |
-| MCP `ontology_query` | 같은 pack, 같은 저장 본문의 결과가 한 건으로 줄어 `total`과 결과 수가 줄 수 있다. 대표 `metadata.folded_duplicates`가 생긴다. `include_canonical_ids`가 참이면 `members` 항목도 `canonical` 보강을 받는다. | 결과 항목의 최상위 키와 점수 규칙 |
+| MCP `ontology_query` | 같은 pack에서 저장 본문이 같거나 같은 세션의 판인 결과가 한 건으로 줄어 `total`과 결과 수가 줄 수 있다. 대표 `metadata.folded_duplicates`가 생긴다. `include_canonical_ids`가 참이면 `members` 항목도 `canonical` 보강을 받는다. | 결과 항목의 최상위 키와 점수 규칙 |
 | CLI `query --json-output` | 같다(결과 수, 대표 metadata). | 결과 항목의 최상위 키와 점수 규칙 |
 | CLI `query --json-envelope` | 같다(결과 수, 대표 metadata). | 결과 항목의 최상위 키와 점수 규칙 |
 | REST `/api/query` | 같다(결과 수, 대표 metadata). | 결과 항목의 최상위 키와 점수 규칙 |
@@ -949,7 +969,7 @@ docstring은 이 절을 가리킨다.
 ### 재현 명령
 
 ```bash
-.venv/bin/pytest tests/test_query_duplicate_fold.py -q
+.venv/bin/pytest tests/test_query_duplicate_fold.py tests/test_session_versions_1152.py -q
 ```
 
 ### 결합 결과의 레그 상위 (#556, #571)
@@ -1002,6 +1022,17 @@ docstring은 이 절을 가리킨다.
 - 값 전체가 16진수 32자 이상인 속성(제목 같은 본문 속성도, 앞에 `sha256:` 같은 이름이 붙은 것도 같다)은 읽는 쪽에 뜻이 없어 적지 않는다(#1116). MCP가
   `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다. 이 둘을 빼면 보일 글이 하나도 없을 때는 적는다. 뺀 값은
   `ontology_get_node`에 그대로 있다. 한계: 색인에는 있고 그래프에는 없는 노드는 `canonical`이 풀리지 않아 그 `document_id`가 결과에 없다.
+- `canonical.document_id`는 노드의 `document_id`, 결과의 `metadata.document_id`, 원문 행의 `document_id`, 노드의 `source_id` 가운데 호출자가 읽을 수 있는 노드가 있는 첫 값이다(#1150).
+  옛 노드의 `source_id`에는 원본 자료의 열쇠가 들어 있을 수 있어 노드가 없는 값은 건너뛴다. 하나도 없으면 `null`이고 `unresolved_fields`에
+  적는다. 이때 노드에 적힌 값은 `text`에도 나오지 않는다. `ontology_get_node`에는 있다.
+- 근거의 본문과 출처는 어느 갈래로 맞았는지에 달리지 않는다(#1149). 노드로만 맞은 `evidence` 공간의 노드와 개정본은 같은 id, 같은 팩의 원문 행을
+  기본 키로 한 번 읽고, 원문 검색과 같은 검증을 거친 본문을 맨 앞에 둔다. `source_locator`와 `truncation`, 행에만 있는 `document_id`도 함께 맞은
+  결과와 같다. 원문 행이 없거나 검증을 통과하지 못하면 노드의 글만 준다. 원문으로만 맞았고 보이는 원문 행에 주소가 하나도 없으면 같은 id, 같은 팩의
+  노드를 한 번 읽어 행이 적지 않은 출처의 필드를 채운다. 제목 같은 노드의 다른 속성은 붙이지 않는다. `spaces`를 정한 질의에서는 원문 검색처럼 그 공간을
+  적은 행만, 그 공간의 노드만 쓴다. 원문 저장소가 답하지 않아 원문을 증명하지 못한 결과에는 노드의 출처를 붙이지 않는다. `metadata.node_id`로만 노드를 가리키는 원문 행은 찾지 않는다.
+  원문의 글이 앞에 오므로, 본문이 항목 상한보다 길면 제목으로 맞은 결과에도 노드의 글이 보이지 않는다. 응답 예산에 드는 결과의 수도 준다.
+- 이 보충은 순위와 접기가 끝난 뒤에 돌려줄 결과와 접힌 구성원에만 한다. id, 순서, 점수는 그대로다. 보충한 뒤 본문이 같아진 두 결과는 접지 않고
+  둘 다 준다.
 - 원문의 글은 고치지 않는다. 원문만 맞은 결과는 글, 증명, 이어 읽기가 이 단계와 무관하다. 원문이 항목 상한에 닿으면 노드의 글을
   붙이지 않는다.
 - 벡터 행이 노드의 색인용 글인지는 글이 아니라 메타데이터의 키로 가른다(`is_node_document`). 포크는 옛 id가 든 글을 그대로 복사하고,
@@ -1012,7 +1043,8 @@ docstring은 이 절을 가리킨다.
 읽기 응답에는 소유자의 id(`owner_id`, `user_id`)가 없다(`opencrab/pack/write_gate.py`의 `public_properties`). 질의 결과의
 `metadata`, 노드와 엣지를 읽는 도구, `ontology_impact`, REST의 노드 목록, 영향 분석과 키워드 대체 결과가 이 규칙을 쓴다. 소유 여부는
 `content_pack_list`의 `is_owner`로 안다. 저장된 값과 쓰기의 소유 확인은 그대로다. 최상위 속성만 뺀다. 두 이름은 서버의
-예약어라서 팩 파일이 같은 이름으로 넣은 값도 나오지 않는다. 다른 속성 안에 든 값은 호출자의 자료로 두고 그대로 낸다. REST `/api/ingest`가 만드는 원문 id에도 사용자 id를 넣지 않는다. 전에 만든 원문 id는 그대로다.
+예약어라서 팩 파일이 같은 이름으로 넣은 값도 나오지 않는다. 노드의 `degree`도 값이 0이면 내지 않는다(#1155,
+[노드 목록](mcp-tool-catalog.md#노드-목록의-정렬-조건-계열-583-779)). 질의 결과의 `metadata`에서는 원문 청크가 가진 0도 내지 않는다. 다른 속성 안에 든 값은 호출자의 자료로 두고 그대로 낸다. REST `/api/ingest`가 만드는 원문 id에도 사용자 id를 넣지 않는다. 전에 만든 원문 id는 그대로다.
 
 호출자가 팩을 정하지 않고 자동 선택도 고르지 못한 MCP 질의의 `pack_filter`는 팩 목록 대신 수를 낸다: `pack_ids: null`,
 `pack_count`, `scope: "all_readable"`. REST와 CLI는 목록을 낸다.

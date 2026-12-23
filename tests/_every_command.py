@@ -42,6 +42,8 @@ def arguments(command: click.Command, work: Path) -> list[str]:
             if param.type.exists or param.name == "path":
                 path.mkdir() if not param.type.file_okay else path.write_text("words", encoding="utf-8")
             value = str(path)
+        elif isinstance(param.type, click.Choice):
+            value = str(param.type.choices[0])
         values += [value] if isinstance(param, click.Argument) else (
             [param.opts[0]] if getattr(param, "is_flag", False) else [param.opts[0], value])
     return values

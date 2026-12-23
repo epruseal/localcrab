@@ -2661,17 +2661,17 @@ def test_483_first_text_lands_at_slot_1_even_if_it_is_a_later_version(stack):
     assert stack["graph"].get_node("TextUnit", _slot2("codex/s/483-b", "나중 본문")) is None
 
 
-def test_483_same_text_other_title_after_slot_1_adds_one_digest_node(stack):
+def test_1152_same_text_other_title_after_slot_1_adds_no_node(stack):
     _seed_logentry(stack, "codex/s/483-c")
     _ingest468(stack, text="본문 C", source_id="codex/s/483-c", metadata={"title": "t1"})
     result = _ingest468(stack, text="본문 C", source_id="codex/s/483-c", metadata={"title": "t2"})
     slot2 = _slot2("codex/s/483-c", "본문 C")
-    assert result["status"] == "ok" and result["evidence_node"] == slot2, result
-    assert stack["graph"].get_node("TextUnit", slot2)["title"] == "t2"
+    assert result["status"] == "ok" and result["evidence_node"] == "codex/s/483-c" + _DERIVED, result
+    assert stack["graph"].get_node("TextUnit", slot2) is None
     assert stack["graph"].get_node("TextUnit", "codex/s/483-c" + _DERIVED)["title"] == "t1"
 
 
-def test_483_same_text_other_title_after_slot_2_is_a_derived_conflict(stack):
+def test_1152_same_text_other_title_after_slot_2_adds_no_node(stack):
     _seed_logentry(stack, "codex/s/483-d")
     _ingest468(stack, text="첫 본문", source_id="codex/s/483-d")
     # Precondition: text B sits at its digest id.
@@ -2680,13 +2680,9 @@ def test_483_same_text_other_title_after_slot_2_is_a_derived_conflict(stack):
     assert first_b["evidence_node"] == slot2, first_b
     kept = _node_state(stack, "TextUnit", slot2)
     result = _ingest468(stack, text="본문 B", source_id="codex/s/483-d", metadata={"title": "t2"})
-    assert result["status"] == "partial" and result["text_ingested"] is False, result
-    assert result["node_errors"] == [
-        f"codex/s/483-d: derived id {slot2} already names a different node or "
-        "different content; this item was not written"
-    ], result
-    assert result["stores"]["evidence_node"] == "rejected (derived id conflict)", result
-    assert result["retryable"] is False and result["reject_codes"] == ["derived_id_conflict"]
+    assert result["status"] == "ok" and result["text_ingested"] is True, result
+    assert result["evidence_node"] == slot2 and result["added_nodes"] == 0, result
+    assert result["stores"]["evidence_node"] == "ok (text already stored)" and len(result["warnings"]) == 1, result
     assert _node_state(stack, "TextUnit", slot2) == kept
 
 

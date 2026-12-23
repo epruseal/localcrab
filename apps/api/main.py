@@ -52,11 +52,17 @@ from opencrab.ontology.builder import (
     OntologyBuilder,
     graph_write_failed,
 )
+from opencrab.ontology.claim_status import (
+    STALE,
+    ClaimNotFoundError,
+    ClaimStatusConflictError,
+    refuse_new_promoted,
+)
 from opencrab.ontology.impact import CHANGE_TYPES, ImpactEngine, check_change_type
 from opencrab.ontology.query import HybridQuery
-from opencrab.pack.fork_remap import OWNER_KEYS
 from opencrab.pack.prepared_write import (
     WritePlan,
+    plan_claim_status,
     plan_nodes,
     plan_source,
     prepared_write,
@@ -66,6 +72,7 @@ from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
     IdentityUnverifiableError,
     identity_rejection,
+    public_properties,
     reject_boundary_identity,
 )
 from opencrab.services.pack_selection import (
@@ -216,6 +223,11 @@ class NodeRequest(ApiRequest):
     node_id: str = Field(..., min_length=1)
     properties: dict[str, Any] = Field(default_factory=dict)
     pack_id: str | None = Field(default=None, description="Optional destination pack_id. Defaults to the caller's default pack.")
+
+
+class ClaimStatusRequest(ApiRequest):
+    node_id: str = Field(..., min_length=1)
+    status: str = Field(..., description="One of candidate, validated, promoted, rejected.")
 
 
 class VisibilityRequest(ApiRequest):
@@ -1276,7 +1288,10 @@ def add_node(
     builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
     try:
         # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
-        target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
+        target_pack_id = resolve_write_pack(
+            ctx.sql, auth.principal, payload.pack_id,
+            admit=lambda _pack: refuse_new_promoted(payload.node_type, payload.properties),
+        )
 
         def plan() -> WritePlan | None:
             return plan_nodes(
@@ -1315,6 +1330,49 @@ def add_node(
     if not landed:
         raise _write_not_confirmed(response)
     return _with_stored_rows(response)
+
+
+@app.post("/api/claims/status")
+def set_claim_status(
+    payload: ClaimStatusRequest,
+    auth: AuthContext = Depends(require_auth),
+    ctx: ApiContext = Depends(get_context),
+) -> dict[str, Any]:
+    """Change the status of a stored claim (#1090). The rules are in ``opencrab.ontology.claim_status``.
+
+    422 is a request that is wrong for every state of the claim, 409 a change that the stored
+    claim does not allow now, and 404 a node that is absent or in a pack that the caller cannot read.
+    """
+    from opencrab.auth import principal_scope
+    from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
+
+    builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
+
+    def plan() -> WritePlan:
+        return plan_claim_status(
+            builder, vector=ctx.vector, sql=ctx.sql, node_id=payload.node_id, status=payload.status)
+
+    try:
+        with principal_scope(auth.principal), prepared_write("rest: set_claim_status", plan, write_lock):
+            response = builder.set_claim_status(payload.node_id, payload.status)
+            landed = not graph_write_failed(response["stores"])
+            if landed:
+                _meter_call(ctx, auth, "/api/claims/status", in_write_lock=True)
+    except ClaimNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except ClaimStatusConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except NodeIdentityConflict:
+        raise HTTPException(status_code=409, detail=STALE) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=client_error_text("set_claim_status", exc)) from exc
+    except (PackForbiddenError, PackNotFoundError):
+        raise HTTPException(status_code=403, detail="PACK_NOT_WRITABLE: not the pack owner") from None
+    except Exception as exc:  # noqa: BLE001 -- the response carries no exception text (#895)
+        raise _write_raised("set_claim_status", exc) from None
+    if not landed:
+        raise _write_not_confirmed(response)
+    return response
 
 
 @app.post("/api/edges")
@@ -1514,8 +1572,8 @@ def list_nodes(
             nid = _viz_node_id(props)
             if not nid:
                 continue
-            visible = {k: v for k, v in props.items()
-                       if k not in ("id", "node_id", "space", "space_id", "node_type", *OWNER_KEYS)}
+            visible = {k: v for k, v in public_properties(props).items()
+                       if k not in ("id", "node_id", "space", "space_id", "node_type")}
             nodes.append({
                 "id": nid,
                 "space": _viz_space(props),
