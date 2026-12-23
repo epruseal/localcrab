@@ -102,7 +102,8 @@ def _retag(raw, source, target):
             pos += 1
         start = pos
         _, pos = decoder.raw_decode(raw, pos)
-        if key == "pack_id" or (key == "source" and obj[key] == source):
+        # `source_doc`은 적재기가 옮긴 원본의 `source`다. 팩 이름일 때만 태그로 본다(#1092).
+        if key == "pack_id" or (key in ("source", "source_doc") and obj[key] == source):
             edits.append((start, pos, json.dumps(target, ensure_ascii=False)))
         while raw[pos].isspace():
             pos += 1

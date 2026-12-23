@@ -9,10 +9,12 @@ A result that only source rows found keeps its text and its proof.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from opencrab.common import provenance
 from opencrab.common.pack_tags import RETIRED_KEYS
 from opencrab.ontology.bm25 import _TEXT_FIELDS
 from opencrab.pack.fork_remap import OWNER_KEYS, REMAP_SEP
@@ -27,6 +29,8 @@ _NODE_VECTOR_KEYS = frozenset({"pack_id", "source", "node_id", "space"})
 # A long value that is part of a text above it is not shown again. A shorter one can
 # be in that text by chance, so only an equal text hides it.
 _REPEAT_MIN_CHARS = 40
+# A fingerprint, with or without a name such as ``sha256:`` in front (#1116).
+_DIGEST = re.compile(r"(?:[\w-]+:)?[0-9a-fA-F]{32,}")
 
 
 @dataclass
@@ -37,6 +41,16 @@ class ResultParts:
     bodies: list[tuple[str, dict[str, str] | None]] = field(default_factory=list)
     from_node: bool = False
     props: dict[str, Any] | None = None
+    # (row id, body) -> where that row came from (#1092).
+    origins: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
+
+    def shown_bodies(self) -> list[str]:
+        """The bodies that the result shows. A body inside another one is not shown again."""
+        bodies: list[str] = []
+        for body, _proof in self.bodies:
+            if not any(body in other for other in bodies):
+                bodies = [other for other in bodies if other not in body] + [body]
+        return bodies
 
 
 @dataclass(frozen=True)
@@ -47,6 +61,8 @@ class ShownText:
     incomplete: bool
     # ``text`` is cut in the node part, and ``ontology_get_node`` can read the node.
     node_has_rest: bool
+    # The properties of the node, when they were read or a leg gave them.
+    props: dict[str, Any] | None = None
 
 
 def is_node_document(row_id: Any, metadata: Mapping[str, Any]) -> bool:
@@ -75,9 +91,12 @@ def _value_text(value: Any) -> str:
 
 
 def _node_pieces(
-    node_id: str, props: dict[str, Any], metadata: dict[str, Any], bodies: list[str]
+    node_id: str, props: dict[str, Any], metadata: dict[str, Any], bodies: list[str], canonical: bool
 ) -> list[str]:
-    """The body values, then the other properties that ``metadata`` does not have."""
+    """The body values, then the other properties that ``metadata`` does not have.
+
+    A digest, and a document id that the ``canonical`` block has, say nothing to a reader (#1116).
+    """
     pieces: list[str] = []
     seen = [body.strip() for body in bodies]
 
@@ -98,16 +117,44 @@ def _node_pieces(
         if name not in _STRUCTURE_KEYS and (name not in _TEXT_FIELDS or not isinstance(props[name], str))
     ]
     listed = [name for name in others if name not in metadata or metadata[name] != props[name]]
+
+    def lines(names: list[str]) -> list[str]:
+        out: list[str] = []
+        for name in names:
+            text = _value_text(props[name]) if props[name] is not None else ""
+            # A short value says nothing without its name, so an equal one is not a repeat.
+            if text and not repeats(text):
+                seen.append(text)
+                out.append(f"{name}: {text}")
+        return out
+
+    def says_something(name: str) -> bool:
+        if name == "document_id" and canonical:
+            return False
+        value = props[name]
+        return not (isinstance(value, str) and _DIGEST.fullmatch(value.strip()))
+
+    if pieces or bodies:
+        return pieces + lines([name for name in listed if says_something(name)])
     # Such a result would have no text at all.
-    if not pieces and not bodies:
-        listed = others
-    for name in listed:
-        text = _value_text(props[name]) if props[name] is not None else ""
-        # A short value says nothing without its name, so an equal one is not a repeat.
-        if text and not repeats(text):
-            seen.append(text)
-            pieces.append(f"{name}: {text}")
-    return pieces
+    return lines([name for name in others if says_something(name)]) or lines(others)
+
+
+def origin(
+    node_id: str, parts: ResultParts, props: dict[str, Any] | None, space: Any, pack_id: Any
+) -> dict[str, Any] | None:
+    """Where the shown text came from (#1092): the source rows of that text, then the node.
+
+    The older names tell an origin only on a source row or an evidence node. On another
+    node they can mean something else.
+    """
+    shown = parts.shown_bodies()
+    rows = [origin for (_row, body), origin in parts.origins.items() if body in shown]
+    if any(rows):
+        return provenance.common([origin or {} for origin in rows])
+    if props is None:
+        return None
+    return provenance.read(props, pack_id, node_id) if space == "evidence" else provenance.stored(props) or None
 
 
 def show(
@@ -116,22 +163,21 @@ def show(
     metadata: dict[str, Any],
     read_node: Callable[[], dict[str, Any] | None],
     limit: int,
+    canonical: bool = False,
 ) -> ShownText:
     """Build the text of a result that a node leg found.
 
     ``read_node`` reads the node from the graph. ``limit`` is the length at which
-    the response cuts a text. Source text stays first and unchanged. When it fills
+    the response cuts a text. ``canonical`` says that the response names the document
+    of the node in its own block. Source text stays first and unchanged. When it fills
     the limit, no node text follows it, so its proof still holds.
     """
-    bodies: list[str] = []
-    for body, _proof in parts.bodies:
-        if not any(body in other for other in bodies):
-            bodies = [other for other in bodies if other not in body] + [body]
+    bodies = parts.shown_bodies()
     source_length = len("\n".join(bodies))
     pieces: list[str] = []
     incomplete = readable = False
+    props = parts.props
     if source_length < limit:
-        props = parts.props
         if props is None:
             props = read_node()
             readable = props is not None
@@ -139,7 +185,7 @@ def show(
             # and it holds the id of the owner.
             incomplete = props is None and not bodies
         if props is not None:
-            pieces = _node_pieces(node_id, props, metadata, bodies)
+            pieces = _node_pieces(node_id, dict(provenance.without_object(props)), metadata, bodies, canonical)
     text = "\n".join([*bodies, *pieces])
     proof = None
     if len(bodies) == 1 and not pieces:
@@ -150,4 +196,4 @@ def show(
     # The keyword index can have a node that the graph lost. When the node is there, the
     # tool gives its properties of now, also when the index is older.
     node_has_rest = bool(pieces) and len(text) > limit and (readable or read_node() is not None)
-    return ShownText(text, proof, incomplete, node_has_rest)
+    return ShownText(text, proof, incomplete, node_has_rest, props)

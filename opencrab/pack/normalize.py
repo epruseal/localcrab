@@ -18,6 +18,7 @@ import json
 from collections.abc import Mapping
 from types import MappingProxyType
 
+from opencrab.common import provenance
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.grammar.manifest import NODE_TYPE_SPACE, space_for_node_type
 from opencrab.pack.schema import (
@@ -238,6 +239,14 @@ def flatten_props(d: dict) -> dict:
     return out
 
 
+def _keep_origin(out: dict, raw: Mapping | None) -> dict:
+    """정제한 `out`에 원본 행의 출처(`provenance`)만 객체로 되돌린다(#1092). JSON으로 적을 수 없는 객체는 글로 남는다."""
+    value = raw.get(provenance.KEY) if isinstance(raw, Mapping) else None
+    if isinstance(value, dict) and _json_text(value) is not None:
+        out[provenance.KEY] = value
+    return out
+
+
 def fill_kind(props: dict, label: str, from_space: str, to_space: str) -> None:
     """라벨이 뜻하는 `kind`를 적는다. 팩이 적은 값은 비어 있어도 그대로 둔다(#1114)."""
     kind = LABEL_KIND.get(((label or "").upper(), from_space, to_space))
@@ -354,7 +363,8 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
     # 변환이라 흡수 전/후 어느 시점에 적용해도 최종 승자 값은 같다.
     # statement 폴백은 흡수 전 값(_nested_only)만 본다(아래 사유).
     _nested_only = flatten_props(row.get("properties") or {})
-    props = flatten_props(absorb_legacy_top_level(row))
+    raw_props = absorb_legacy_top_level(row)
+    props = _keep_origin(flatten_props(raw_props), raw_props)
     # 원본 타입 보존 (오버라이드된 경우)
     # 흡수분이 로더가 계산한 original_type을 덮지 않도록, 레거시 값이 있어도 실제 원본 타입을 쓴다.
     if original_type != node_type:
@@ -444,7 +454,7 @@ def transform_chunk_meta(pack_name: str, row: dict) -> dict:
     """
     # 원본 청크 메타(char_start/char_end, evidence_index, 지리·매출 코드 등)
     # 전체 보존 — 스칼라로 정제. doc_sources(JSON)에도 동일 사용.
-    meta: dict = scalar_meta(row.get("metadata"))
+    meta: dict = _keep_origin(scalar_meta(row.get("metadata")), row.get("metadata"))
     # 원본 문서 경로는 source_doc 으로 보존(아래 source=pack_name 과 충돌 방지)
     if "source" in meta:
         meta["source_doc"] = meta.pop("source")

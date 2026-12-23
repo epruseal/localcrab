@@ -246,6 +246,10 @@ def _remap_reference_keys(
             # 합성 문자열 — 값 전체가 매핑 키와 같지 않으므로 여기로 떨어진다).
             # 새로 만들어 낼 근거가 없으므로 그대로 두고 집계만 한다.
             unverified += 1
+    # 적재기는 원본의 `source`를 `source_doc`으로 옮긴다. 그 값이 옛 팩 이름이면 사본에서는 원본의
+    # 주소로 읽힌다(#1092). 다른 값은 원본의 경로이므로 두고, 참조로도 세지 않는다.
+    if new_props.get("source_doc") == src_pack:
+        new_props["source_doc"] = dst_pack
     return new_props, unverified
 
 

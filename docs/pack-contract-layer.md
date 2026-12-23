@@ -1105,6 +1105,7 @@ MCP `content_pack_list`, REST `GET /api/packs`와 CLI `packs list`가 팩마다 
 opencrab packs audit PACK_ID              # 팩 하나
 opencrab packs audit --all                # 전체. 팩별 결함 수와 소유 팩이 없는 행도 낸다
 opencrab packs audit --all --json-values  # 저장된 JSON이 표준 JSON인지도 본다. 속성 본문을 모두 읽는다
+opencrab packs audit PACK_ID --provenance # 출처 필드가 채워진 수도 센다. 판정하지 않는다
 opencrab packs audit --all --file <백업 세트>/single.db
 ```
 
@@ -1164,6 +1165,41 @@ opencrab packs audit --all --file <백업 세트>/single.db
 - PostgreSQL 배치는 지원하지 않는다(종료 코드 2). pgvector를 쓰는 로컬 배치는 벡터 검사만 빠진다.
 
 시험: `pytest tests/test_pack_audit.py -q`. 검사마다 양성 대조군이 있다.
+
+## 출처 필드 (#1092)
+
+글이 어느 원본의 어디에서 왔는지는 `provenance` 객체 하나에 적는다. 청크는 `metadata.provenance`, 근거 노드는 `properties.provenance`다. 교환 파일의 최상위 키는 늘리지 않는다. 모양과 읽기 규칙의 정본은 `opencrab/common/provenance.py`다.
+
+```json
+{"source_ref": "https://example.org/manual.pdf",
+ "location": {"page": 12, "section": "3.2 설치", "char_start": 480, "char_end": 612},
+ "retrieved_at": "2026-12-01T09:00:00Z",
+ "extracted_by": {"name": "example-ocr", "version": "1.4"},
+ "source_version": {"id": "2판", "modified_at": "2026-11-20", "sha256": "..."}}
+```
+
+- 다섯 필드는 모두 선택이다. 뜻과 표준 용어는 `opencrab manifest --space evidence`가 보여 준다.
+- `location`은 정한 네 이름 밖의 것도 받는다. 법령의 조와 항, 표의 칸처럼 분야마다 다른 위치를 이름 그대로 적는다. `char_start`와 `char_end`는 원본의 글에서 센 유니코드 글자 자리이고 끝은 들지 않는다.
+- `Pack.ev(..., provenance=...)`가 청크와 근거 노드에 같은 값을 적는다. 모양이 틀리면 `PackSchemaError`다. `metadata`의 `char_start: 0`과 `char_end`(청크 자신의 길이)는 더 적지 않는다. 그래서 새 함수로 다시 만든 팩은 다음 증분 적재에서 청크의 속성이 한 번 다시 쓰인다. 본문이 같으면 다시 임베딩하지 않는다.
+- 적재기는 객체인 `provenance`를 그대로 저장한다. 다른 중첩 값은 전처럼 문자열이 된다. 출처가 없는 행의 저장 결과는 바뀌지 않는다.
+- 객체가 아닌 `provenance`(글이나 수)는 이 자리가 생기기 전에 다른 뜻으로 쓴 속성이다. 저장, 색인, 비교는 전과 같고 출처로 읽지 않는다. 검색 결과의 `metadata`에는 나오지 않는다. 노드의 것은 결과의 `text`와 `ontology_get_node`에 있다.
+- 검색 결과의 `metadata.provenance`와 `ontology_get_source_range`의 `provenance`는 원문 행과 `evidence` 공간의 노드에서, 저장된 객체에 없는 `source_ref`와 `location`을 옛 이름(`source_url`, `url`, `article`, `locator` 등)으로 채워 준다. 이름만 보고 값을 해석하지 않는다. `ontology_get_node`와 내보내기는 저장된 속성만 준다.
+- 검색 결과의 출처는 보이는 글이 있는 원문 행의 것이다. 원문 행이 여럿이면 모든 행에서 값이 같은 필드만 준다. 그 행들에 출처가 하나도 없으면 함께 맞은 노드의 것을 준다. 글자 상한으로 자르지 않는다. 응답 전체의 예산은 그대로다.
+- 단건 원문 쓰기는 `metadata.provenance`를 함께 만드는 `TextUnit` 노드에도 적는다.
+- 색인용 글과 순위 계산에는 넣지 않는다.
+- 이름이 비슷한 다른 것: 판본의 `source_key`는 출처 기관이나 자료의 열쇠이고, `truncation.source_locator`는 저장된 원문 행을 가리킨다. `metadata.source`는 팩 이름이다.
+
+채워진 비율은 적재 전에는 `gates.score.grade_pack`의 `provenance`로, 적재한 뒤에는 `opencrab packs audit PACK_ID --provenance`로 본다. 필드마다 `stored`는 정한 자리에 적힌 수, `old_names`는 옛 이름에서 채운 수다. `invalid`는 객체의 모양이 틀린 행의 수다. 객체가 아닌 값은 세지 않는다. 둘 다 점수나 판정을 바꾸지 않는다.
+
+한계:
+
+- 주소를 문서 노드에만 적은 팩은 청크의 결과에 주소가 나오지 않는다.
+- 이름만 보므로 `source_id`에 내부 id를 적은 팩은 그 id가 `source_ref`로 나온다.
+- 포크와 팩 이동은 `source_doc`이 옛 팩 이름이면 새 이름으로 바꾼다. 이 규칙이 생기기 전에 포크하거나 옮긴 팩은 고치지 않으므로, 옛 팩 이름이 `source_ref`로 나올 수 있다.
+- 증분 비교는 `1`과 `true`를 같은 값으로 본다.
+- 이 필드가 생기기 전에 `provenance` 객체를 단건으로 쓴 노드는 다음에 쓸 때까지 색인용 글에 그 값이 남는다.
+
+시험: `pytest tests/test_issue1092_provenance.py -q`.
 
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 
