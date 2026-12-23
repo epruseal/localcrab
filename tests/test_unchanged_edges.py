@@ -273,9 +273,11 @@ def test_a_corrupt_edge_is_not_in_the_batch_read(load):  # noqa: F811
     env = load.env
     _stored_pair(load)
     keys = [("a1", "cites", "a2"), ("a2", "cites", "a1"), ("a1", "cites", "absent")]
-    assert set(env.graph.get_edges_with_endpoints(keys)[0]) == set(keys[:2])
+    with _direct(env):
+        assert set(env.graph.get_edges_with_endpoints(keys)[0]) == set(keys[:2])
     _set_props(env, "graph_edges", lambda _props: [], from_id="a2", to_id="a1")
-    edges, nodes = env.graph.get_edges_with_endpoints(keys)
+    with _direct(env):
+        edges, nodes = env.graph.get_edges_with_endpoints(keys)
     assert set(edges) == {keys[0]} and set(nodes) == {"a1", "a2"}
 
 
