@@ -148,9 +148,13 @@ SQLite 문서 저장소는 첫 원문 저장이 원문 변경 기록 `doc_source
 
 MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
 handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽기는 이 잠금을 거치지 않는다.
-초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다.
-초기화 잠금에서 상한을 넘기면 호출은 `WriteLockBusyError`로 끝나고 handler는 실행되지 않는다.
-재현 명령: `pytest tests/test_mcp_context_lock_order_684.py`.
+HTTP 서버의 줄에서 기다린 시간, 초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다(#986).
+쓰기 스레드가 하나라서, 줄에서 기다린 시간을 빼지 않으면 뒤에 선 요청일수록 상한의 몇 배를 기다린다. 묶음 요청의
+뒤 항목에는 앞 항목을 기다린 시간도 줄에서 기다린 시간이다. 요청 자신의 임베딩 시간은 넣지 않는다. 남은 시간이
+없어도 잠금이 비어 있으면 쓰기를 실행한다. 상한을 넘기면 호출은 `WriteLockBusyError`로 끝나고 handler는 실행되지
+않는다. 서버 기록의 `waited ...s in the write queue of this server and ...s for the locks`가 두 시간을 적는다.
+stdio, CLI, REST의 쓰기는 이 줄을 거치지 않는다.
+재현 명령: `pytest tests/test_mcp_context_lock_order_684.py tests/test_issue986_queue_wait.py`.
 
 ### 쓰기는 임베딩한 뒤 `write.lock`을 잡는다 (#331)
 

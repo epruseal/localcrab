@@ -61,7 +61,8 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from time import monotonic
 from typing import Any
 
@@ -102,13 +103,36 @@ def _lock_data_dir() -> str:
 # that assembly for the full rationale of *why* write tools need serialising.
 
 
+# HTTP 서버가 이 요청을 작업 스레드에 넘긴 시각(``monotonic``). 줄을 거치지 않는 호출에서는 None이다(#986).
+request_queued_at: ContextVar[float | None] = ContextVar("opencrab_request_queued_at", default=None)
+
+
+class _LockWait:
+    """요청 하나가 쓰기 잠금을 기다릴 수 있는 시간. WRITE_LOCK_TIMEOUT에서 줄과 잠금을 기다린 시간을 뺀다(#986).
+
+    쓰기 스레드는 하나다. 줄에서 기다린 시간을 빼지 않으면 뒤에 선 요청일수록 상한의 몇 배를 기다린다.
+    """
+
+    def __init__(self) -> None:
+        from opencrab.locking import default_lock_wait_timeout
+
+        queued_at = request_queued_at.get()
+        self.limit = default_lock_wait_timeout()
+        self.queued = 0.0 if queued_at is None else monotonic() - queued_at
+        self.locks = 0.0
+
+    def left(self) -> float:
+        """0이어도 비어 있는 잠금은 얻는다."""
+        return max(0.0, self.limit - self.queued - self.locks)
+
+
 @contextmanager
-def _write_lock(purpose: str | None = None, timeout: float | None = None):
+def _write_lock(purpose: str | None = None, wait: _LockWait | None = None):
     """Hold an exclusive cross-process lock for the duration of a write tool.
 
     컨텍스트 초기화 잠금을 먼저 잡아 첫 읽기와 쓰기의 잠금 역전을 막는다(#684).
     handler는 필요할 때만 컨텍스트를 만든다. 초기화된 읽기는 잠금을 거치지 않는다.
-    초기화 잠금 대기와 write.lock 대기는 WRITE_LOCK_TIMEOUT의 상한을 나눠 쓴다.
+    HTTP 서버의 줄, 초기화 잠금과 write.lock에서 기다리는 시간은 WRITE_LOCK_TIMEOUT 하나를 나눠 쓴다.
 
     Goes through ``opencrab.locking.write_lock`` rather than calling
     ``file_lock`` directly (#69): a bare ``file_lock("write.lock", ...)``
@@ -128,26 +152,38 @@ def _write_lock(purpose: str | None = None, timeout: float | None = None):
     leaves no write.lock behind. It does nothing when SINGLE_SQLITE_FILE is
     empty.
 
-    ``timeout`` replaces WRITE_LOCK_TIMEOUT for a request that already spent
-    a part of that bound (``_planned_write_lock``).
+    ``wait`` is the bound of a request that waits for the lock more than once
+    (``_planned_write_lock``). The time spent here is added to it.
     """
     from opencrab.config import get_settings
-    from opencrab.locking import WriteLockBusyError, default_lock_wait_timeout, write_lock
+    from opencrab.locking import WriteLockBusyError, WriteLockWaitCancelledError, write_lock
     from opencrab.stores.factory import hold_single_file
 
-    if timeout is None:
-        timeout = default_lock_wait_timeout()
-    started = monotonic()
-    if not _context_init_lock.acquire(timeout=timeout):
-        raise WriteLockBusyError("write.lock entry timed out at context initialisation lock")
-    try:
-        remaining = max(0.0, timeout - (monotonic() - started))
-        with hold_single_file(get_settings()), write_lock(
-            _lock_data_dir(), purpose=purpose, timeout=remaining,
-        ):
-            yield
-    finally:
-        _context_init_lock.release()
+    wait = _LockWait() if wait is None else wait
+    before, started = wait.locks, monotonic()
+
+    def count() -> None:
+        wait.locks = before + monotonic() - started
+
+    with ExitStack() as held:
+        try:
+            if not _context_init_lock.acquire(timeout=wait.left()):
+                raise WriteLockBusyError("write.lock entry timed out at context initialisation lock")
+            held.callback(_context_init_lock.release)
+            count()
+            left = wait.left()
+            held.enter_context(hold_single_file(get_settings()))
+            held.enter_context(write_lock(_lock_data_dir(), purpose=purpose, timeout=left))
+            count()
+        except WriteLockWaitCancelledError:
+            raise  # 서버의 정지다. 시간 초과가 아니다(#932).
+        except WriteLockBusyError as exc:
+            count()
+            raise WriteLockBusyError(
+                f"waited {wait.queued:.1f}s in the write queue of this server and {wait.locks:.1f}s for the locks "
+                f"(limit {wait.limit:g}s): {exc}"
+            ) from exc
+        yield
 
 
 @contextmanager
@@ -155,29 +191,23 @@ def _planned_write_lock(purpose: str, plan: Callable[[Callable[[], dict[str, Any
     """임베딩을 잠금 앞에서 끝내고 쓰기 도구의 잠금을 잡는다(#331).
 
     계획 함수는 필요할 때만 컨텍스트를 얻는다. 첫 쓰기에는 컨텍스트가 없다. 그때는 전과 같이 잠금 안에서
-    만들고, 잠금을 푼 뒤 임베딩한다. 두 번의 잠금 대기는 WRITE_LOCK_TIMEOUT 하나를 나눠 쓴다. 임베딩에
-    걸린 시간은 이 상한에 들지 않는다.
+    만들고, 잠금을 푼 뒤 임베딩한다. 줄에서 기다린 시간과 두 번의 잠금 대기는 WRITE_LOCK_TIMEOUT 하나를
+    나눠 쓴다. 임베딩에 걸린 시간은 이 상한에 들지 않는다.
     """
-    from opencrab.locking import default_lock_wait_timeout
     from opencrab.pack.prepared_write import StoresNotOpenedError, prepared_write
 
-    remaining = default_lock_wait_timeout()
+    wait = _LockWait()
 
     def context() -> dict[str, Any]:
-        nonlocal remaining
         if _context:
             return _get_context()
-        started = monotonic()
         try:
-            with _write_lock(purpose=purpose):
-                remaining = max(0.0, remaining - (monotonic() - started))
+            with _write_lock(purpose=purpose, wait=wait):
                 return _get_context()
         except Exception as exc:
             raise StoresNotOpenedError from exc
 
-    with prepared_write(
-        purpose, lambda: plan(context), lambda: _write_lock(purpose=purpose, timeout=remaining)
-    ):
+    with prepared_write(purpose, lambda: plan(context), lambda: _write_lock(purpose=purpose, wait=wait)):
         yield
 
 
