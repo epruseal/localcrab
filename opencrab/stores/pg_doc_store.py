@@ -44,7 +44,7 @@ import re
 from contextlib import contextmanager
 from typing import Any
 
-from opencrab.ontology.text_cues import without_particles, words_and_names
+from opencrab.ontology.text_cues import question_units, question_words, without_particles
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._pg_data_dir import pack_write
@@ -378,9 +378,9 @@ class PgDocStore(_SqlDocStoreBase):
         if not toks:
             return []
 
-        # #1062: a name with a particle ("ZX90R에서") also matches as the name alone. The branch and the
-        # rank follow the question without the particle.
-        toks += [name for _token, name in words_and_names(query) if name]
+        # #1062, #1063: a word with a particle ("ZX90R에서", "해고를") also matches as the word alone. The
+        # branch and the rank follow the question without the particle.
+        toks += [stem for word in question_words(query) for stem in word.stems if stem != word.token]
         bare = without_particles(query)
         short_token = any(len(t) < 3 for t in toks)
         table = self._table("doc_sources")
@@ -421,15 +421,18 @@ class PgDocStore(_SqlDocStoreBase):
                     params,
                 ).fetchall()
             else:
-                # plainto_tsquery needs every word, so the two forms of the question are alternatives.
-                # Each one ranks alone: ts_rank of an OR query ignores the distance of the words.
+                # Every word must be there, in any of its forms (#1063). So the question is one AND query, and
+                # ts_rank sees the distance of the words. A code is several lexemes, so its forms are too.
+                # The longest unit comes first: "ABC" must not change a part of "ABC-1234" before it matches.
                 tsquery = "plainto_tsquery('simple', :q)"
+                word_params: dict[str, Any] = {}
+                for i, (unit, forms) in enumerate(sorted(question_units(query), key=lambda u: -len(u[0]))):
+                    if len(forms) == 1:
+                        continue
+                    # A unit has only word characters, "." and "-", so the quotes are safe.
+                    word_params |= {f"w{i}": unit, f"f{i}": " | ".join(f"'{form}'" for form in forms)}
+                    tsquery = f"ts_rewrite({tsquery}, plainto_tsquery('simple', :w{i}), to_tsquery('simple', :f{i}))"
                 ts_rank = f"ts_rank(to_tsvector('simple', d.text), {tsquery})"
-                bare_params: dict[str, Any] = {}
-                if bare != query:
-                    ts_rank = f"GREATEST({ts_rank}, {ts_rank.replace(':q', ':bare')})"
-                    tsquery = f"({tsquery} || plainto_tsquery('simple', :bare))"
-                    bare_params["bare"] = bare
                 rows = conn.execute(
                     self._text(
                         f"""
@@ -441,7 +444,7 @@ class PgDocStore(_SqlDocStoreBase):
                         LIMIT :lim
                         """
                     ),
-                    {"q": query, **bare_params, "lim": limit, **space_params, **pack_params},
+                    {"q": query, **word_params, "lim": limit, **space_params, **pack_params},
                 ).fetchall()
 
         out: list[dict[str, Any]] = []

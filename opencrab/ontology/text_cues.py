@@ -78,6 +78,82 @@ def words_and_names(text: str) -> list[tuple[str, str | None]]:
     return [(m.group(), names.get(m.start())) for m in re.finditer(r"\w+", text)]
 
 
+# 원문 키워드 검색이 한 낱말로 보는 끝(#1063). 질의에서 뗄 때와 꼴을 만들 때 같은 목록을 쓴다. "인"은 넣지 않는다.
+# "피고"와 "피고인"은 다른 낱말이다.
+PARTICLES = (*_COMMON_PARTICLES, "에게", "에게는", "에게서", "에도", "에서도", "에서의", "로는", "으로는", "로부터", "으로부터",
+             "로서", "으로서", "로써", "으로써", "와의", "과의", "와는", "과는", "까지의", "마다", "만을", "랑", "이랑", "라고", "이라고", "이며")
+
+
+def _fits(stem: str, particle: str) -> bool:
+    """Tell if ``particle`` can follow the sound at the end of ``stem``. The sound of a Latin letter is not known."""
+    if not "가" <= stem[-1] <= "힣":
+        return True
+    final = (ord(stem[-1]) - ord("가")) % 28  # 0: no final consonant, 8: "ㄹ"
+    if particle.startswith("으로"):
+        return final not in (0, 8)
+    if particle.startswith("로"):
+        return final in (0, 8) and stem[-1] != "으"  # "으로" is one particle.
+    if particle[0] in "은이을과":
+        return final != 0
+    return particle[0] not in "는가를와나랑라란" or final == 0
+
+
+def word_forms(stem: str) -> list[str]:
+    """``stem`` alone and with each particle that can follow it."""
+    return [stem, *(stem + particle for particle in PARTICLES if _fits(stem, particle))]
+
+
+class Word(NamedTuple):
+    """A word of a question for the source keyword search (#1063).
+
+    ``stems`` holds each reading of ``token``, the longest first: ``token``
+    itself, then ``token`` without each particle that its end can be. The end
+    can also be a part of the word ("고양이", "고속도로는"), so the caller
+    compares the forms of the stems with the documents that it may read. A name
+    has one stem, the name. ``stems`` is empty when only ``token`` counts.
+    """
+
+    token: str
+    stems: tuple[str, ...]
+
+
+# 하이픈과 점으로 이은 코드("ABC-1234에서")는 조사까지 한 덩어리다.
+_UNIT_RE = re.compile(r"\w+(?:[.-]\w+)*")
+
+
+def _stems(token: str) -> tuple[str, ...]:
+    # A number can have a unit after it ("360도"). Most particles can also be a part of a longer word after
+    # one syllable ("수", "수도").
+    if len(token) < 2 or not re.search(r"[^\W\d_]", token):
+        return ()
+    shorter = {token[:-len(p)] for p in PARTICLES if token.endswith(p) and _fits(token[:-len(p)] or "가", p)}
+    return (token, *sorted((s for s in shorter if re.search(r"\w[가-힣]$", s)), key=len, reverse=True))
+
+
+def _unit_words(unit: str) -> list[Word]:
+    words = [Word(token, (name,) if name else _stems(token)) for token, name in words_and_names(unit)]
+    last = words[-1]
+    if len(words) > 1 and last.token.isdecimal() and re.search(r"[A-Za-z]", unit):
+        words[-1] = Word(last.token, (last.token,))  # The number is a part of a code, so what follows is no unit.
+    return words
+
+
+def question_words(text: str) -> list[Word]:
+    """Return each ``\\w+`` token of a QUERY with its readings, in query order (#1063)."""
+    return [word for unit in _UNIT_RE.findall(text) for word in _unit_words(unit)]
+
+
+def question_units(text: str) -> list[tuple[str, list[str]]]:
+    """Return each word or whole code ("ABC-1234에서") of a QUERY with the forms of all its readings (#1063)."""
+    out = []
+    for unit in _UNIT_RE.findall(text):
+        last = _unit_words(unit)[-1]
+        before = unit[:len(unit) - len(last.token)]
+        forms = dict.fromkeys((last.token, *(form for stem in last.stems for form in word_forms(stem))))
+        out.append((unit, [before + form for form in forms]))
+    return out
+
+
 def without_particles(text: str) -> str:
     """Return ``text`` without the particles that ``words_and_names`` finds."""
     return _NAME_AND_PARTICLE_RE.sub(r"\1", text)
@@ -120,6 +196,9 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
             tokens += tokenize(token)
             if HANGUL_RE.search(token):
                 tokens += _ASCII_PART_RE.findall(token)
+            elif len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
+                # #1063: documents can hold the name only with a particle ("JSON을").
+                forms.update((token + particle, Form(token, JOINED_WEIGHT, True)) for particle in _COMMON_PARTICLES)
             continue
         tokens.append(name)
         forms[token] = Form(name, JOINED_WEIGHT, True)

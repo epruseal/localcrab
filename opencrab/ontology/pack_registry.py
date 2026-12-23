@@ -29,7 +29,12 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from opencrab.observability.search_trace import decision, observed, span
-from opencrab.ontology.text_cues import without_particles, words_and_names
+from opencrab.ontology.text_cues import (
+    question_words,
+    without_particles,
+    word_forms,
+    words_and_names,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -225,14 +230,19 @@ def _ordered_whole_tokens(text: str) -> list[str]:
 def _question_words(question: str) -> dict[str, str]:
     """Map each whole token of ``question`` that a text can hold to the word it counts as.
 
-    A name with a particle and the name alone are one word (#1062). Otherwise a
-    pack with both forms gets two matches for one name.
+    A word with a particle and the word alone are one word (#1062, #1063).
+    Otherwise a pack with both forms gets two matches for one word. Nothing here
+    shows which reading of a Hangul word is right, so the forms of all count.
     """
     words = {token: token for token in _whole_tokens(without_particles(question or ""))}
     for joined, name in words_and_names((question or "").lower()):
         parts, name_parts = _ordered_whole_tokens(joined), _ordered_whole_tokens(name or "")
         if parts and name_parts and name_parts[-1] in words:
             words[parts[-1]] = name_parts[-1]
+    for word in question_words((question or "").lower()):
+        if word.token in words and word.stems[:1] == (word.token,) and not word.token.isascii():
+            forms = {form for stem in word.stems for form in word_forms(stem)}
+            words.update(dict.fromkeys(forms, word.stems[-1]))
     return words
 
 

@@ -1334,6 +1334,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         holder = getattr(self._fts_read, "holder", None)
         if holder is None:
             conn = self._new_conn()
+            if self.supports_keyword:
+                _frank.open_word_list(conn)
             with self._fts_read_lock:
                 self._fts_read_conns.append(conn)
             holder = _ReadConn(conn)

@@ -99,8 +99,11 @@ def test_the_index_side_does_not_change():
 
 @pytest.mark.parametrize("text", ["건축 설계의 변경 이유", "ZX90R manual page 3", "제23조의2 2026년 개정", "혈자리를 찾는다", ""])
 def test_queries_without_a_joined_word_do_not_change(text):
-    assert query_terms(text) == (tokenize(text), {})
-    assert phrases(text) == [(f'"{t}"', None) for t in re.findall(r"\w+", text)]
+    terms, forms = query_terms(text)
+    assert [t for t in terms if t not in forms] == tokenize(text)
+    # #1063: 조사 없이 적은 이름에도 붙은 꼴을 더한다.
+    assert all(form.joined and form.name in terms for form in forms.values())
+    assert [w.token for w in phrases(text)] == re.findall(r"\w+", text)
 
 
 @pytest.mark.parametrize("text,tokens", [
@@ -372,7 +375,7 @@ def test_a_name_gets_one_share():
                              for k, t in texts.items()])
     scores = {h["node_id"]: h["score"] for h in index.search("Docker에서", limit=5, pack_ids=["p"])}
     bare = {h["node_id"]: h["score"] for h in index.search("Docker", limit=5, pack_ids=["p"])}
-    assert set(scores) == {"alone", "joined", "all"} and set(bare) == {"alone", "all"}
+    assert set(scores) == set(bare) == {"alone", "joined", "all"}
     assert scores["alone"] == bare["alone"]
     assert name_slots(query_terms("Docker에서")[1])["docker"][0] == "docker"
 
@@ -427,15 +430,15 @@ def test_the_source_index_counts_a_name_once(tmp_path):
         store.close()
 
 
-def test_a_rare_joined_form_does_not_beat_the_name(tmp_path):
-    """붙은 꼴은 이름보다 드물어서 무게가 크지만, 이름보다 많은 것을 말하지 않는다."""
+def test_a_rare_joined_form_weighs_as_much_as_the_name(tmp_path):
+    """붙은 꼴은 이름보다 드물지만, 이름보다 많은 것을 말하지 않는다."""
     store = LocalSQLDocStore(str(tmp_path / "doc.db"))
     try:
         for key, text in {"joined": "ZX90R에서 안내", **{f"n{i}": "ZX90R 안내" for i in range(9)},
                           **{f"o{i}": f"기타 설명 {i}" for i in range(40)}}.items():
             store.upsert_source(key, text, {"pack_id": "p"})
-        found = [h["source_id"] for h in store.keyword_search("ZX90R에서", pack_ids=["p"], limit=20)]
-        assert len(found) == 10 and found[-1] == "joined"
+        found = [h["score"] for h in store.keyword_search("ZX90R에서", pack_ids=["p"], limit=20)]
+        assert len(found) == 10 and len(set(found)) == 1
     finally:
         store.close()
 
