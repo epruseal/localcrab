@@ -553,7 +553,7 @@ class TestLever:
         assert got["predicted_outcome_changes"] == []
         assert [r["node_id"] for r in got["affected_outcomes"]] == [f"o{i:03d}" for i in range(min(outcomes, 20))]
         assert [r["node_id"] for r in got["affected_concepts"]] == [f"c{i:03d}" for i in range(min(concepts, 10))]
-        assert all(set(r) == {"node_id", "node_type", "name"} for r in got["affected_outcomes"])
+        assert all(set(r) == {"node_id", "node_type", "name", "basis_missing"} for r in got["affected_outcomes"])
         assert {k for k in got if k.endswith("_truncated")} == {
             *(["affected_outcomes_truncated"] if outcomes > 20 else []),
             *(["affected_concepts_truncated"] if concepts > 10 else [])}

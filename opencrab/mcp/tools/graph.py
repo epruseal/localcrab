@@ -339,8 +339,8 @@ def ontology_set_claim_status(node_id: str, status: str) -> dict[str, Any]:
                 "properties": {
                     "type": "object",
                     "description": (
-                        "Optional edge properties. For a relation that ontology_manifest marks as causal, give "
-                        "method and evidence_ids now: a later write cannot add them."
+                        "Optional edge properties. Give a causal relation its method and evidence_ids now. "
+                        "No later write adds them."
                     ),
                 },
                 "pack_id": {

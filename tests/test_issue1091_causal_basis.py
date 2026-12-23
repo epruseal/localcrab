@@ -291,13 +291,14 @@ def test_a_fork_points_to_its_own_evidence(layout, tmp_path, monkeypatch):
     forked.call("pack_create", title=A, pack_id=A, nodes=[*NODES, named], edges=[
         _body("concept", "predicts", "outcome", "o-1", evidence_ids=["ev"])])
     forked.call("pack_ingest", pack_id=A, text="only a source", source_id="only-text", text_as_node=False)
-    before = forked.call("pack_fork", pack_id=A, title="before")["unverified_refs"]
+    before = forked.call("pack_fork", pack_id=A, title="before")
     forked.call("ontology_add_edge", pack_id=A, **_body(
         "lever", "raises", "outcome", "o-0", method="experiment", evidence_ids=["ev", "only-text", "elsewhere"]))
     forked.call("ontology_add_edge", pack_id=A, **_body("lever", "raises", "outcome", "o-1", evidence_ids="ev"))
-    after = forked.call("pack_fork", pack_id=A, title="after")["unverified_refs"]
+    after = forked.call("pack_fork", pack_id=A, title="after")
     forked.close()
-    assert after - before == 3
+    assert (before["status"], after["status"]) == ("ok", "ok"), (before, after)
+    assert after["unverified_refs"] - before["unverified_refs"] == 3, (before, after)
     first, second, *copied = _edges_of(forked, "raises")
     assert (first["evidence_ids"], second["evidence_ids"]) == (["ev", "only-text", "elsewhere"], "ev")
     [new, kept] = sorted((props["evidence_ids"] for props in copied), key=lambda value: isinstance(value, str))

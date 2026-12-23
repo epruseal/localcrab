@@ -120,6 +120,7 @@ def test_the_analysis_answers_while_another_process_writes_and_stores_nothing(se
         lever = seeded.mcp("ontology_lever_simulate", lever_id="lev", **SIMULATE)
     assert rows(seeded) == before
     # 세 배치에서 같은 값이다.
+    lacking = {"basis_missing": ["method", "evidence_ids"]}  # #1091
     assert (impact["found"], impact["node_type"], impact["space"]) == (True, "Lever", "lever")
     assert {n["to_id"] for n in impact["affected_nodes"]} == {"o-name", "o-title", "o-none", "c-label"}
     assert impact["affected_spaces"] == ["concept", "lever", "outcome"]
@@ -127,15 +128,19 @@ def test_the_analysis_answers_while_another_process_writes_and_stores_nothing(se
         "lever_id": "lev", "direction": "raises", "magnitude": 0.5, "found": True, "node_type": "Lever",
         "is_lever": True,
         "predicted_outcome_changes": [
-            {"node_id": "o-title", "node_type": "KPI", "name": "churn", "relation": "lowers", "predicted_delta": -0.5},
+            {"node_id": "o-title", "node_type": "KPI", "name": "churn", "relation": "lowers", "predicted_delta": -0.5,
+             **lacking},
             {"node_id": "o-name", "node_type": "Outcome", "name": "revenue", "relation": "raises",
-             "predicted_delta": 0.5},
-            {"node_id": "o-none", "node_type": "Risk", "name": None, "relation": "raises", "predicted_delta": 0.5},
+             "predicted_delta": 0.5, **lacking},
+            {"node_id": "o-none", "node_type": "Risk", "name": None, "relation": "raises", "predicted_delta": 0.5,
+             **lacking},
         ],
         "affected_outcomes": [],
-        "affected_concepts": [{"node_id": "c-label", "node_type": "Concept", "name": "demand"}],
+        "affected_concepts": [{"node_id": "c-label", "node_type": "Concept", "name": "demand", **lacking}],
         "impact_categories": ["I5", "I7"],
-        "note": "Lever 'lev' moved in direction 'raises' with magnitude 0.50.",
+        "note": "Lever 'lev' moved in direction 'raises' with magnitude 0.50. 3 of the 3 predicted changes come from an "
+                "edge that does not tell how its effect is known or which evidence shows it. basis_missing names what is "
+                "missing.",
     }
 
 
