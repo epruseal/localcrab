@@ -325,7 +325,7 @@ def _without_user(folder, _patch):
 
 
 @pytest.mark.parametrize("change, reason", [
-    (_journal, "delete-pack-journals"), (_lost_graph, "graph.db"), (_kept_file, KEPT), (_hard_link, "graph.db"),
+    (_journal, "Run the pack deletion"), (_lost_graph, "graph.db"), (_kept_file, KEPT), (_hard_link, "graph.db"),
     (_linked_vectors, "vectors.db"), (_no_space, "bytes free"), (_full_disk, "No space left"), (_no_links, "hard links"),
     (_wrong_copy, "differs from its sources"),
     (_staging_of_another, "single-root.new"), (_without_user, "opencrab init"),
@@ -361,6 +361,19 @@ def test_undo_does_not_mix_with_a_file_in_the_way(five, name) -> None:
         code, said = command(*args)
         assert code == 1 and name in said, said
     assert snapshot(five.folder / KEPT) == before and (five.folder / "single.db").exists()
+
+
+@pytest.mark.parametrize("name", ["custom.db-wal", "vectors.db"])
+def test_undo_with_a_custom_vector_file_sees_what_is_in_the_way(new, monkeypatch, name) -> None:  # noqa: F811
+    monkeypatch.setenv("VECTOR_DB_FILE", "custom.db")
+    made = fill(new, VECTOR_DB_FILE="custom.db")
+    assert command("--apply")[0] == 0
+    (new / name).write_bytes(b"mine")
+    code, said = command("--undo", "--apply")
+    assert code == 1 and name in said and (new / "single.db").exists(), said
+    (new / name).unlink()
+    assert command("--undo", "--apply")[0] == 0
+    check_content(made, single=False, VECTOR_DB_FILE="custom.db")
 
 
 def test_a_journal_that_a_killed_writer_left_is_rolled_back(five) -> None:
