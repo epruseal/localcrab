@@ -154,8 +154,8 @@ def resolve_packs(
 
     ``sql``/``principal`` are REQUIRED keyword arguments (#397). auto_pack's
     candidate pool used to come only from ``load_pack_registry`` -- a
-    filesystem manifest scan that, on the 2026-09-15 measurement, covered 1
-    of 186 SQL-registered packs. The other 185 have no manifest and were
+    filesystem manifest scan that, on a live store, covered almost none of
+    the SQL-registered packs. The other packs have no manifest and were
     therefore invisible to auto_pack no matter how well they matched the
     question. ``sql``/``principal`` let this function query
     ``opencrab.pack.ownership.list_packs_for`` -- the SQL ``packs`` table,

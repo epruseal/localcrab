@@ -460,9 +460,9 @@ class TestGetEdgeContract:
 # The SQL backends keep space in a dedicated `space_id` column while
 # upsert_node only injects `id` into properties. export_nodes/export_edges used
 # to select `properties` alone, so the exported props had no `space` key unless
-# a caller had put one there -- measured 2026-07-29 on a live store, 206,817 of
-# 248,304 nodes (83.3%) lacked it. Every props-only consumer broke silently:
-# the BM25 space filter in ontology/query.py discarded 88% of its candidates,
+# a caller had put one there -- measured 2026-07-29 on a live store, most
+# nodes lacked it. Every props-only consumer broke silently:
+# the BM25 space filter in ontology/query.py discarded most of its candidates,
 # ontology_list_nodes and pack export emitted an empty space, and the graph API
 # fell back to "concept".
 #

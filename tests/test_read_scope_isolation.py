@@ -1083,8 +1083,8 @@ class TestPackSelectionScoping:
 
     def test_sql_registered_pack_with_no_manifest_is_a_valid_candidate(self, sql, users):
         """The #397 root cause, made positive: a pack that exists only as a
-        SQL row (no manifest.json anywhere -- the 185-of-186 case from the
-        2026-09-15 measurement) must still be selectable by auto_pack."""
+        SQL row (no manifest.json anywhere, the usual case on a live store)
+        must still be selectable by auto_pack."""
         from opencrab.services.pack_selection import resolve_packs
 
         alice = users["alice"]

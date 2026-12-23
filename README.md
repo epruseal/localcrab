@@ -359,7 +359,7 @@ export OPENAI_API_BASE="http://embed-host-1:1234/v1,http://embed-host-2:1234/v1"
 
 **`pgvector`** (`STORAGE_MODE=pg`에서 자동 선택): PostgreSQL 확장. HNSW 인덱스
 (`m=16, ef_construction=64`, 쿼리 시 `hnsw.ef_search=PG_EF_SEARCH` 기본 500)로
-전역 검색도 179,784건 전량 실측 p95 24.61ms — sqlite-vec의 binary 2단계 같은 별도 가속이 불필요.
+전역 검색도 약 18만 벡터 전량 실측 p95 24.61ms — sqlite-vec의 binary 2단계 같은 별도 가속이 불필요.
 `pip install ".[pg]"` 필요. `STORAGE_MODE!=pg`에서도 `VECTOR_BACKEND=pgvector`를
 명시하면 벡터만 PG로 보낼 수 있습니다. 설계와 실측: `docs/vector-backends.md` pgvector 절.
 
@@ -586,7 +586,7 @@ opencrab/
 apps/             REST 앱(`apps/api`)과 웹(`apps/web`)
 scripts/          운영, 이관, 진단 스크립트(마이그레이션 도구 포함)
 packaging/        Agent Plugin 패키징
-requirements/     선택 기능 의존성(`localcrab-media.txt`, `localcrab-pack-build.txt`)
+requirements/     선택 기능 의존성(`localcrab-media.txt`)
 server/           배포 진입점 어댑터(`server.api:app`이 `apps.api.main`의 `app`을 노출)
 tests/            시험
 crabharness/

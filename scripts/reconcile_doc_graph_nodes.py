@@ -65,7 +65,7 @@ LocalSQLDocStore.__init__ 은 doc_sources_fts 색인 백필(doc_nodes/graph_node
 
 그래프 쪽 진단은 이제 inspect_graph_identity() 를 쓰지 않는다(#404 이전에는
 이 메서드가 graph_nodes/graph_edges 전 테이블을 LIMIT 없이 한 번에 메모리에
-올렸고, 실제 규모(노드 369,377건/엣지 813,733건)에서 OOM kill을 냈다).
+올렸고, 실제 운영 규모에서 OOM kill을 냈다).
 graph_store.iter_graph_node_identities() 로 graph_nodes 만 배치 페이지네이션
 스트리밍하고, 배치 크기를 넘는 원시 행을 동시에 들고 있지 않는다. 문서 쪽의
 iter_node_identities() 와 짝을 이루는 방식이다. 다만 이 도구 자체는 여전히

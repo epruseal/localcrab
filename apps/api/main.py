@@ -1230,7 +1230,7 @@ def list_nodes(
 
     ``degree_in_view`` counts a node's links **within the returned edge set**
     (``/api/edges``, capped at ``EDGE_VIZ_LIMIT``), not its degree in the whole
-    graph -- a hub node can score 458 here while holding 3302 edges overall.
+    graph -- a hub node can score far lower here than its edge count overall.
     That is deliberate: this payload drives a rendered subgraph, so sizing and
     "N links" labels should describe what is on screen. Callers needing true
     degree must count edges themselves.

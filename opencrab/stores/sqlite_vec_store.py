@@ -51,7 +51,7 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
     ``max(C, 4096)`` of them when that many exist (#705, ``_scoped_candidates``).
     A filter without a pushable pack clause stays on the exact path.
 
-    WHY IN-PROCESS (measured on 0.1.9, 179,784×1024d):
+    WHY IN-PROCESS (measured on 0.1.9, 179k×1024d):
     vec0's own KNN/point machinery cannot meet the ≤100ms gate — its bit-KNN
     MATCH scan costs ~336ms (per-row vtab overhead, not popcount), and ANY
     per-row point access costs ~0.76ms (each read materialises a 4MB vector
