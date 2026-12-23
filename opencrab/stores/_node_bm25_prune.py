@@ -132,16 +132,21 @@ def _retok_cost(dls: np.ndarray) -> float:
     return float(RETOK_BASE_US * dls.size + RETOK_TOKEN_US * float(dls.sum()))
 
 
-def pack_member(expr: str, placeholder: str) -> tuple[str, Callable[[list[str]], str]]:
-    """``expr IN`` the requested packs, and the transform of the pack list for its one bind (#914).
+def pack_member(expr: str, placeholder: str, packs: list[str]) -> tuple[str, str]:
+    """The condition that ``expr`` is one of ``packs``, and the value of its one bind (#914).
 
     The pack list is one JSON array, so the count of SQL variables does not follow the count
     of packs. Before that, a scope at the variable limit failed, and only when a query term was
     in the index, so the warning told about packs outside the scope. A pack id has only the
     characters of ``PACK_ID_RE``, and a search narrows the requested packs to registered ones.
     So no id here has a NUL, which some SQLite versions cut in JSON text.
+
+    One pack is compared with ``=``, because the array lookup costs more for each row.
     """
-    return SQLITE.in_string_array(expr, placeholder)
+    if len(packs) == 1:
+        return f"{expr} = {placeholder}", packs[0]
+    cond, bind = SQLITE.in_string_array(expr, placeholder)
+    return cond, bind(packs)
 
 
 def _doc_rows(conn: sqlite3.Connection, docs: str, columns: str, keys: list[int]) -> sqlite3.Cursor:
@@ -393,9 +398,9 @@ def _match_docs(
     the condition rejects (design 6.3).
     """
     match = '"' + term.replace('"', '""') + '"'
-    # ?1 is the MATCH term, which appears twice. ?2 is the pack list as one JSON array (#914).
-    cond, bind = pack_member("d.pack_id", "?2")
-    params: list[Any] = [match, bind(open_packs)]
+    # ?1 is the MATCH term, which appears twice. ?2 is the pack list (#914).
+    cond, packs = pack_member("d.pack_id", "?2", open_packs)
+    params: list[Any] = [match, packs]
     if spaces:
         cond += " AND d.space IN (" + ",".join(f"?{i}" for i in range(3, 3 + len(spaces))) + ")"
         params += list(spaces)

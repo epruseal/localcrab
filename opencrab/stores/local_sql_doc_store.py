@@ -45,6 +45,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import sqlite3
 import threading
 import time
 import weakref
@@ -608,10 +609,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         if not self._lock.acquire(blocking=False):
             return
         try:
-            old_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-            try:
-                # #832: inside the guard, because an interrupt can come after the value changed.
-                conn.execute(f"PRAGMA busy_timeout={int(self._NODE_BM25_DRAIN_BUSY_MS)}")
+            with self._short_busy_timeout(conn):
                 batch = self._NODE_BM25_DRAIN_BATCH
                 scope = sorted({p for p in pack_ids or () if p})
                 # One pass finds the keys of the scope; the batches below only take them.
@@ -639,12 +637,34 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                     )
                     if done < batch or time.monotonic() >= deadline:
                         break
-            finally:
-                self._restore_busy_timeout(conn, old_timeout)
         except Exception as exc:  # noqa: BLE001 -- busy, read-only file, format change
+            if self._private_db and conn.in_transaction:
+                # #832: the batch could not end its transaction, and this connection stays. The
+                # search below would read the uncommitted batch as if the caller had opened it.
+                raise
             logger.debug("node BM25 search-time drain skipped: %s", exc)
         finally:
             self._lock.release()
+
+    @contextlib.contextmanager
+    def _short_busy_timeout(self, conn: Any) -> Iterator[None]:
+        """Lower ``busy_timeout`` for the block. A private database has no other writer to wait for."""
+        if self._private_db:
+            yield
+            return
+        old_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            conn.execute(f"PRAGMA busy_timeout={int(self._NODE_BM25_DRAIN_BUSY_MS)}")
+        except BaseException:
+            # #832: an interrupt can come after the value changed. SQLite sets the value when it
+            # prepares this statement, and an interrupted one stays in the statement cache as
+            # prepared. A later run on this connection would not lower the value.
+            self._discard_conn(conn)
+            raise
+        try:
+            yield
+        finally:
+            self._restore_busy_timeout(conn, old_timeout)
 
     def _node_bm25_drain_tx(self, conn: Any, step: Callable[[Any], int]) -> int:
         """Run one drain batch in its own write transaction. Returns the processed count."""
@@ -674,16 +694,15 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         """Roll back. Drop the connection when that fails, so no later read joins the transaction."""
         try:
             conn.rollback()
-            if not conn.in_transaction:
-                return
-            reason = "still in a transaction"
         except BaseException as exc:  # noqa: BLE001 -- the caller raises the first error
-            reason = type(exc).__name__
+            logger.warning("rollback failed: %s", type(exc).__name__)
+        try:
+            if not conn.in_transaction:
+                return  # An interrupted rollback can also end the transaction.
+        except sqlite3.ProgrammingError:
+            return  # ``close`` closed the connection. A closed store must not open a new one.
         if self._private_db:
-            # The data exists only on this connection.
-            logger.warning("rollback failed (%s); the private database keeps its connection", reason)
-            return
-        logger.warning("rollback failed (%s); the connection is dropped", reason)
+            return  # The data exists only on this connection.
         holder = getattr(self._fts_read, "holder", None)
         if holder is not None and holder.conn is conn:
             self._drop_read_conn(conn)

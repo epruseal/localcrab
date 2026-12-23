@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import random
 import sqlite3
@@ -16,6 +17,7 @@ import pytest
 from opencrab.stores import _node_bm25_cache as ncache
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
+from opencrab.stores._single_file import SharedSqliteFile
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
 pytestmark = pytest.mark.skipif(
@@ -40,6 +42,7 @@ def path(request, monkeypatch):
     """가지치기를 늘 거치는 경로와 전체 계산만 하는 경로."""
     if request.param == "pruned":
         monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
+        monkeypatch.delenv("OPENCRAB_BM25_PRUNE", raising=False)
     else:
         monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "0")
     return request.param
@@ -145,6 +148,13 @@ def test_a_term_outside_the_scope_does_not_show_at_the_limit(tmp_path, path, cou
     assert answers[0][0] == ([], []) and answers[0][2][0]
 
 
+def test_one_pack_is_compared_with_equality():
+    """팩 하나인 범위는 행마다 배열을 찾지 않는다. 그 비용이 검색 시간에 그대로 더해진다."""
+    assert prune.pack_member("d.pack_id", "?2", ["p0"]) == ("d.pack_id = ?2", "p0")
+    cond, value = prune.pack_member("d.pack_id", "?2", ["p0", "p1"])
+    assert cond.count("?") == 1 and json.loads(value) == ["p0", "p1"]
+
+
 # --- 중단한 읽기(#832) -------------------------------------------------------------------------------
 
 
@@ -159,8 +169,27 @@ class _InterruptAt:
         return int(self.calls == self.k)
 
 
-def _small(tmp_path):
-    store = LocalSQLDocStore(str(tmp_path / "doc.db"))
+_serial = itertools.count()
+
+
+def _timeout(conn):
+    """지금 값. SQLite는 이 문장의 값을 준비할 때 정하므로, 연결의 문장 캐시를 피해 매번 새 문장을 쓴다."""
+    return conn.execute(f"PRAGMA busy_timeout -- {next(_serial)}").fetchone()[0]
+
+
+@pytest.fixture(params=["own", "shared", "private"])
+def layout(request, tmp_path, monkeypatch):
+    """저장소가 자기 파일을 쓰는 배치, 한 파일을 나눠 쓰는 배치, 이름 없는 DB."""
+    monkeypatch.chdir(tmp_path)  # 이름 없는 저장소는 현재 디렉터리에 write.lock을 만든다.
+    return request.param
+
+
+def _small(tmp_path, layout="own"):
+    if layout == "private":
+        store = LocalSQLDocStore(":memory:")
+    else:
+        path = str(tmp_path / "doc.db")
+        store = LocalSQLDocStore(path, shared=SharedSqliteFile(path) if layout == "shared" else None)
     _write(store, [_node(f"n{i}", "steel beam", f"p{i % 2}") for i in range(4)])
     store.upsert_source("s0", "steel beam", {"pack_id": "p0"})
     return store
@@ -168,7 +197,7 @@ def _small(tmp_path):
 
 def _sweep(store, run, before=lambda: None):
     """모든 연산 지점에서 한 번씩 중단한다. 중단이 더 일어나지 않으면 끝낸다. 오류가 나온 횟수를 돌려준다."""
-    normal = store._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    normal = _timeout(store._conn)
     want, raised = run(), 0
     for k in range(1, 1_000_000):
         before()
@@ -189,7 +218,7 @@ def _sweep(store, run, before=lambda: None):
                     pass  # 저장소가 버린 연결이다.
         for conn in (store._conn, store._fts_read_conn()):
             assert not conn.in_transaction, k
-            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == normal, k
+            assert _timeout(conn) == normal, k
         assert run() == want, k
         if handler.calls < k:
             return raised
@@ -197,22 +226,32 @@ def _sweep(store, run, before=lambda: None):
 
 
 @pytest.mark.parametrize("pending", [False, True])
-def test_a_node_search_stopped_at_any_step_leaves_the_connections_clean(tmp_path, pending):
-    store = _small(tmp_path)
+def test_a_node_search_stopped_at_any_step_leaves_the_connections_clean(tmp_path, monkeypatch, layout, pending):
+    """중단한 뒤의 소진도 잠금을 짧게만 기다린다."""
+    store = _small(tmp_path, layout)
+    waits, drain = set(), store._node_bm25_drain_tx
+
+    def spy(conn, step):
+        waits.add(_timeout(conn))
+        return drain(conn, step)
+
+    monkeypatch.setattr(store, "_node_bm25_drain_tx", spy)
     before = (lambda: _write(store, [_node("n0", "steel beam", "p0")], drain=False)) if pending else (lambda: None)
     assert _sweep(store, lambda: store.node_bm25_search("steel", pack_ids=["p0"]), before) > 20
+    short = {_timeout(store._conn)} if layout == "private" else {store._NODE_BM25_DRAIN_BUSY_MS}
+    assert waits == (short if pending else set())
     store.close()
 
 
-def test_a_verification_stopped_at_any_step_leaves_the_connection_clean(tmp_path):
-    store = _small(tmp_path)
+def test_a_verification_stopped_at_any_step_leaves_the_connection_clean(tmp_path, layout):
+    store = _small(tmp_path, layout)
     assert _sweep(store, store.node_bm25_verify) > 20
     assert store.node_bm25_verify()["ok"]
     store.close()
 
 
-def test_a_source_search_stopped_at_any_step_leaves_the_connections_clean(tmp_path):
-    store = _small(tmp_path)
+def test_a_source_search_stopped_at_any_step_leaves_the_connections_clean(tmp_path, layout):
+    store = _small(tmp_path, layout)
     assert _sweep(store, lambda: store.keyword_search("steel", pack_ids=["p0"])) > 20
     store.close()
 
@@ -283,35 +322,58 @@ def test_a_thread_connection_that_cannot_end_its_transaction_is_dropped(tmp_path
     store.close()
 
 
-def test_a_private_database_keeps_its_only_connection(tmp_path, monkeypatch):
-    """이름 없는 DB의 데이터는 연결 하나에만 있다. 정리가 실패해도 그 연결을 버리지 않는다."""
-    monkeypatch.chdir(tmp_path)  # 이름 없는 저장소는 현재 디렉터리에 write.lock을 만든다.
+def test_a_rollback_that_fails_after_it_ended_the_transaction_keeps_the_connection(tmp_path):
+    store = _small(tmp_path)
+    real = store._conn
+
+    class Late(_Stuck):
+        def rollback(self):
+            self.conn.rollback()
+            raise sqlite3.OperationalError("rollback interrupted")
+
+    store._local.conn = late = Late(real)
+    with pytest.raises(sqlite3.OperationalError, match="commit interrupted"):
+        store.node_bm25_verify()
+    assert store._conn is late and real.execute("SELECT 1").fetchone()[0] == 1 and not real.in_transaction
+    store._local.conn = real
+    store.close()
+
+
+def test_a_store_closed_during_a_verification_stays_closed(tmp_path, monkeypatch):
+    """다른 스레드가 검증 도중에 저장소를 닫아도 정리가 새 연결을 열게 하지 않는다."""
+    store = _small(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(nbm, "verify", lambda conn, row_to_node: (store.close(), conn.execute("SELECT 1")))
+        with pytest.raises(sqlite3.ProgrammingError):
+            store.node_bm25_verify()
+    with pytest.raises(sqlite3.ProgrammingError):
+        store.node_bm25_verify()
+    assert store._all_conns == []
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_a_private_database_keeps_its_only_connection(tmp_path, monkeypatch, pending):
+    """이름 없는 DB의 데이터는 연결 하나에만 있다. 정리가 실패해도 그 연결을 버리지 않는다.
+
+    소진이 자기 트랜잭션을 닫지 못했으면 검색이 그 안의 색인을 읽지 않고 첫 오류를 올린다.
+    """
+    monkeypatch.chdir(tmp_path)
     store = LocalSQLDocStore(":memory:")
     _write(store, [_node("n0", "steel", "p0")])
     want = store.node_bm25_search("steel", pack_ids=["p0"])
     assert want[0]
+    if pending:
+        _write(store, [_node("n0", "steel", "p0")], drain=False)
     real = store._conn
-    broken = _Stuck(real)
-    store._local.conn = broken
+    store._local.conn = broken = _Stuck(real)
     with pytest.raises(sqlite3.OperationalError, match="commit interrupted"):
         store.node_bm25_search("steel", pack_ids=["p0"])
-    assert store._conn is broken
-    broken.stuck = False
-    broken.rollback()
+    assert store._conn is broken and real.in_transaction
+    assert store.node_bm25_status()["pending"] == 0
+    real.rollback()
+    assert store.node_bm25_status()["pending"] == int(pending)
     store._local.conn = real
     assert store.node_bm25_search("steel", pack_ids=["p0"]) == want
-
-    _write(store, [_node("n0", "steel", "p0")], drain=False)
-    real_exec = store._exec
-
-    def failing(conn, sql):
-        if sql.startswith("PRAGMA busy_timeout="):
-            raise sqlite3.OperationalError("interrupted")
-        return real_exec(conn, sql)
-
-    monkeypatch.setattr(store, "_exec", failing)
-    assert store.node_bm25_search("steel", pack_ids=["p0"]) == want
-    assert store._conn is real
     store.close()
 
 

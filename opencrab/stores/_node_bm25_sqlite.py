@@ -468,8 +468,8 @@ def scope_pending_keys(
     if not allowed:
         return []
     # The pack list appears three times and is bound once (a numbered parameter).
-    indexed_in, bind = _prune.pack_member("d.pack_id", "?1")
-    current_in, _ = _prune.pack_member("json_extract(n.properties, '$.pack_id')", "?1")
+    indexed_in, packs = _prune.pack_member("d.pack_id", "?1", allowed)
+    current_in, _ = _prune.pack_member("json_extract(n.properties, '$.pack_id')", "?1", allowed)
     # One SQL pass drops the keys that are surely out of scope: no indexed row in the packs, and
     # a current row whose valid JSON properties carry a text pack_id outside the packs. Python
     # then confirms the rest with ``scope_pack_id``. The SQL test drops a key only when that
@@ -487,7 +487,7 @@ def scope_pending_keys(
         "AND json_type(n.properties, '$.pack_id') = 'text' "
         f"AND NOT {current_in})) "
         "ORDER BY p.space, p.node_id",
-        (bind(allowed),),
+        (packs,),
     ).fetchall()
     found: list[tuple[str, str]] = []
     for space, node_id, indexed_in_scope in rows:
@@ -660,9 +660,9 @@ def _scope_statistics(
     key = tuple(pack_set)
     docs = session.scope_get(("docs", key)) if session is not None else None
     if docs is None:
-        member, bind = _prune.pack_member("pack_id", "?")
+        member, packs = _prune.pack_member("pack_id", "?", pack_set)
         row = conn.execute(
-            f"SELECT COUNT(*), TOTAL(dl) FROM {DOCS} WHERE {member}", (bind(pack_set),)
+            f"SELECT COUNT(*), TOTAL(dl) FROM {DOCS} WHERE {member}", (packs,)
         ).fetchone()
         docs = (int(row[0]), int(row[1]))
         if session is not None:
@@ -689,8 +689,7 @@ def _scope_frequencies(
     full computation reads. A heavy term's value is cached, as its index-wide pair is (#667).
     """
     # ?1 is the term (the MATCH statement uses it twice) and ?2 is the pack list.
-    member, bind = _prune.pack_member("d.pack_id", "?2")
-    packs = bind(list(key))
+    member, packs = _prune.pack_member("d.pack_id", "?2", list(key))
     out: dict[str, int] = {}
     for term, df in dfs.items():
         heavy = session is not None and cfs[term] > _prune.FULL_SCAN_CF_MAX
@@ -859,8 +858,7 @@ def _search(
             space_params = list(spaces)
         if row_cond is not None:
             space_sql += f" AND {row_cond}"
-        member, bind = _prune.pack_member("d.pack_id", "?")
-        packs = bind(pack_set)
+        member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
         tf_by_doc: dict[int, dict[str, int]] = defaultdict(dict)
         info: dict[int, tuple[int, str, str, str, str]] = {}
         for term in idf:
