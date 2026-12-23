@@ -142,8 +142,9 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 | 파생 TextUnit | 파생 id의 소유권 probe가 타 팩 귀속을 확인, 또는 마지막으로 시도한 파생 id가 식별 충돌. `#text`가 소유권 probe를 통과한 다른 노드나 다른 본문을 담고 있으면 마지막 파생 id는 본문 digest id다. 단, digest id가 id 길이 예산을 넘으면 digest id는 시도하지 않고 `#text` 충돌을 이 코드로 보고한다(아래 "이어진 세션의 본문" 절) | 최종 | `derived_id_conflict` |
 | 파생 TextUnit | probe 확인 불능, 문법 거부, 저장 실패, 그 밖의 예외 | 재시도 | |
 | legacy 텍스트(`text_as_node` false) | 소스 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
+| legacy 텍스트 | 저장소를 읽지 않는 입력 확인(`validate_source_input`)이 `metadata`를 거부(#662). `pack_ingest`가 넣는 `metadata`는 제목과 출처뿐이라 이 도구의 호출자는 받지 않는다 | 최종 | `invalid_source_input` |
 | legacy 텍스트 | 어느 저장소에도 원문이 저장되지 않음(#928. `source_id`가 길어 노드를 만들지 않고 문서와 벡터 저장소도 없음) | 재시도 | |
-| legacy 텍스트 | source writer가 올린 노드 식별 충돌(compare-and-swap 경쟁일 수 있음), `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |
+| legacy 텍스트 | source writer가 올린 노드 식별 충돌(compare-and-swap 경쟁일 수 있음), 입력 확인 뒤의 `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |
 | 텍스트(두 분기) | 같은 요청의 `source_id`와 같은 id 노드가 노드 루프의 재시도 오류로 그래프에 쓰이지 않아 본문을 보류(#484, 규칙의 정본은 `_ingest_into_pack` docstring) | 재시도 | |
 
 텍스트 경로(직접, 파생, legacy)의 문법 거부는 아직 최종 거부로 세지 않는다. 표의 해당 행은 재시도다.

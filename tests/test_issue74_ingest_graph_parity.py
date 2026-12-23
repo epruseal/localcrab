@@ -3336,7 +3336,20 @@ def test_544_the_internal_legacy_ingest_branch_refuses_a_separate_display_id(sta
 
     assert result["text_ingested"] is False, result
     assert any("node_id" in e for e in result["node_errors"]), result
+    assert (result["retryable"], result["reject_codes"]) == (False, ["invalid_source_input"]), result  # #662
     _no_source_rows(stack, "src-544-mcp")
+
+
+def test_662_a_value_error_after_the_input_check_stays_retryable(stack, monkeypatch):
+    """저장소에서 난 ``ValueError``는 다시 보내면 성공할 수 있다."""
+    def refuse(*args, **kwargs):
+        raise ValueError("later")
+
+    monkeypatch.setattr("opencrab.pack.source_writer.write_source", refuse)
+    result = _ingest468(stack, text="본문", source_id="src-662-later", text_as_node=False)
+
+    assert result["retryable"] is True and "reject_codes" not in result, result
+    assert result["text_ingested"] is False, result
 
 
 def test_544_the_internal_legacy_ingest_branch_accepts_an_equal_display_id(stack):
