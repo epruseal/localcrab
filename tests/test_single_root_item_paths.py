@@ -172,7 +172,7 @@ def test_t13_n2a_packs_list_reads_root_packs(tmp_path, monkeypatch):
     result = _invoke("packs", "list")
     assert result.exit_code == 0, result.output
     assert built.pack_id in result.output
-    assert f"T13 title {built.pack_id}" in result.output
+    assert str(built.root / "packs" / built.pack_id) in result.output  # 제목은 등록부가 먼저다(#1057)
     assert _OTHER_ID not in result.output
 
 
@@ -184,7 +184,8 @@ def test_t13_n2b_packs_show_reads_root_packs(tmp_path, monkeypatch):
     assert shown.exit_code == 0, shown.output
     info = json.loads(shown.output)
     assert info["pack_id"] == built.pack_id
-    assert info["title"] == f"T13 title {built.pack_id}"
+    assert info["title"] == "Default pack"  # 제목은 등록부가 먼저다(#1057)
+    assert info["path"] == str(built.root / "packs" / built.pack_id)
     missing = _invoke("packs", "show", _OTHER_ID)
     assert missing.exit_code == 1, missing.output
     assert "not found" in missing.output

@@ -165,15 +165,9 @@ def _cli(world: World, *args: str):
     if _pg(world):
         # 팩토리는 public 스키마를 쓴다. 이 시험의 스키마에서 연 저장소를 준다.
         env = world.env
-        kept = [SimpleNamespace(**{name: getattr(store, name) for name in ("has_pack_rows",)}, close=lambda: None)
-                for store in (env.graph, env.docs, env.vec)]
-        env.sql.close, close = (lambda: None), env.sql.close
+        kept = [SimpleNamespace(has_pack_rows=store.has_pack_rows) for store in (env.graph, env.docs, env.vec)]
         world.monkeypatch.setattr(cli, "_make_stores", lambda *a, **k: SimpleNamespace(
-            graph=kept[0], doc=kept[1], vector=kept[2], sql=env.sql))
-        try:
-            return CliRunner().invoke(cli.main, ["packs", "register", *args])
-        finally:
-            env.sql.close = close
+            graph=kept[0], doc=kept[1], vector=kept[2], sql=env.sql, close=lambda: None))
     return CliRunner().invoke(cli.main, ["packs", "register", *args])
 
 

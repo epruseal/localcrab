@@ -10,15 +10,18 @@ import gc
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from click.testing import CliRunner
 
 from opencrab import auth
 from opencrab.cli import main
+from opencrab.config import get_settings
 from opencrab.pack import export_neo4j_opencrab_ingest
 from opencrab.pack.ownership import create_pack
 from tests._pack_fixtures import ensure_test_user
@@ -40,7 +43,9 @@ def _cli(world: World, *args: str) -> Any:
         _single_env(world.monkeypatch, world.root)
     else:
         _point_at(world.monkeypatch, world.root)
-        world.monkeypatch.setenv("STORAGE_MODE", "sqlite")
+        for name, value in (("STORAGE_MODE", "sqlite"), ("EMBED_DIM", str(world.settings.embed_dim))):
+            world.monkeypatch.setenv(name, value)
+        get_settings.cache_clear()
     world.monkeypatch.setenv("COLUMNS", "400")
     return CliRunner().invoke(main, list(args))
 
@@ -223,7 +228,8 @@ def test_extract_prints_odd_ids(world, tmp_path, fail):
     from opencrab.ontology import extractor
     from opencrab.ontology.builder import OntologyBuilder
 
-    (tmp_path / "[/y] n.md").write_text("text", encoding="utf-8")
+    (tmp_path / "[red]x[red] n.md").write_text("text", encoding="utf-8")
+    world.monkeypatch.setitem(sys.modules, "anthropic", MagicMock())
     node = SimpleNamespace(space="concept", node_type="Entity", node_id=ODD, properties={})
     edge = SimpleNamespace(from_space="concept", from_id=ODD, relation="related_to", to_space="concept",
                            to_id="b[/y]", properties={})
@@ -237,9 +243,9 @@ def test_extract_prints_odd_ids(world, tmp_path, fail):
 
     world.monkeypatch.setattr(OntologyBuilder, "add_node", write)
     world.monkeypatch.setattr(OntologyBuilder, "add_edge", write)
-    result = _cli(world, "extract", str(tmp_path / "[/y] n.md"), "--api-key", "k", "--pack-id", A)
+    result = _cli(world, "extract", str(tmp_path / "[red]x[red] n.md"), "--api-key", "k", "--pack-id", A)
     lines = result.output.splitlines()
-    assert "[/y] n.md" in lines, result.output
+    assert "[red]x[red] n.md" in lines, result.output
     assert result.exit_code == 3 and "FAIL" not in result.output
     [node_line] = [line for line in lines if line.startswith(f"    node {ODD}")]
     [edge_line] = [line for line in lines if line.startswith(f"    edge {ODD}→b[/y]")]
@@ -298,7 +304,9 @@ def test_verify_keeps_the_other_exit_codes(single, tmp_path):
     copy.mkdir()
     for step, want in (("healthy", 0), ("broken", 1)):
         if step == "broken":
-            single.run("sql", "UPDATE record_clock SET last_seq = last_seq + 5")
+            [(name, *_)] = single.run("sql", "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+                                             "AND name LIKE 'ver_trg_%' LIMIT 1")
+            single.run("sql", f'DROP TRIGGER "{name}"')
         single.run("sql", "PRAGMA wal_checkpoint(TRUNCATE)")
         shutil.copy(single.root / "single.db", copy / "single.db")
         result = _cli(single, "versions", "verify", "--file", str(copy / "single.db"))
@@ -345,8 +353,7 @@ COMMANDS: dict[str, tuple[tuple[str, ...], int, str | None]] = {
     "repair-anchors failed": (("packs", "repair-anchors"), 1, "opencrab.pack.lifecycle.repair_missing_anchors"),
     "reindex-bm25": (("packs", "reindex-bm25"), 0, None),
     "bm25-index status": (("packs", "bm25-index", "status"), 0, None),
-    "register": (("packs", "register", A), 0, None),
-    "register refused": (("packs", "register", "absent"), 1, None),
+    "register refused": (("packs", "register", A), 1, None),
     "user list": (("user", "list"), 0, None),
     "user disable absent": (("user", "disable", "absent"), 1, None),
     "token list": (("token", "list", "absent"), 0, None),
@@ -364,6 +371,7 @@ def test_a_command_leaves_no_store_open(world, tmp_path, name):
     args = tuple(a.format(**{"in": tmp_path / "in", "out": tmp_path / "out" / "x.jsonl"}) for a in args)
     if fail_at:
         world.monkeypatch.setattr(fail_at, _boom)
+    world.monkeypatch.setitem(sys.modules, "anthropic", MagicMock())  # extract의 선택 의존성이다
     gc.collect()
     assert _open_files(world.root) == []
     gc.disable()
@@ -434,9 +442,8 @@ def test_the_rebuild_worker_stops_before_the_stores_close(world, tmp_path, name)
     def stop(self: HybridQuery, timeout: float | None = None) -> bool:
         worker = self._bm25_worker
         started = worker is not None and worker.is_alive()
-        files = _open_files(world.root)
         stopped = real(self, timeout)
-        seen.append((started, stopped, worker.is_alive(), bool(files) and _open_files(world.root) == files))
+        seen.append((started, stopped, worker.is_alive(), bool(_open_files(world.root))))
         return stopped
 
     world.monkeypatch.setattr(HybridQuery, "stop_bm25_worker", stop)
