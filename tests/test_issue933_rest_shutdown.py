@@ -139,6 +139,7 @@ def test_sigterm_ends_a_server_whose_startup_waits_for_the_lifetime_lock(
 def running(clean_state, monkeypatch):  # noqa: F811
     """An empty table of running calls, and the order in which the contexts close."""
     monkeypatch.setattr(http_mod, "_running", {})
+    monkeypatch.setattr(http_mod, "_cut", [])
     closed: list[str] = []
     monkeypatch.setattr(tools_mod, "close_context", lambda timeout: closed.append("mcp"))
     monkeypatch.setattr(api, "_close_context", lambda ctx: closed.append(ctx))
@@ -209,7 +210,10 @@ def test_a_cancelled_rest_request_keeps_every_store_open_while_its_thread_runs(r
 
 @pytest.mark.parametrize("stopping", [True, False])
 def test_a_request_that_ends_by_cancellation_counts_only_while_the_server_stops(stopping, running, caplog):
-    """No thread runs here: the body never came. A stopping server cancels only at its timeout."""
+    """No thread runs here: the body never came. A stopping server cancels only at its timeout.
+
+    The next server of this process closes its stores in both cases.
+    """
     async def run() -> None:
         async with api.lifespan(SimpleNamespace(state=SimpleNamespace())):
             reading = asyncio.Event()
@@ -225,6 +229,36 @@ def test_a_request_that_ends_by_cancellation_counts_only_while_the_server_stops(
         asyncio.run(run())
     assert (_VISIBILITY_CUT in caplog.text) is stopping
     assert len(running) == (0 if stopping else 2)
+    running.clear()
+    caplog.clear()
+
+    async def next_server() -> None:
+        async with api.lifespan(SimpleNamespace(state=SimpleNamespace())):
+            pass
+
+    asyncio.run(next_server())
+    assert len(running) == 2
+    assert _CUT not in caplog.text
+
+
+def test_a_refused_startup_closes_the_stores(running, monkeypatch):
+    def refuse(*args):
+        raise RuntimeError("probe")
+
+    monkeypatch.setattr(api, "assert_registry_covers_graph", refuse)
+    app = SimpleNamespace(state=SimpleNamespace())
+
+    async def run() -> None:
+        async with api.lifespan(app):
+            pytest.fail("the app started")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(run())
+    assert running == [app.state.context, "mcp"]
+
+
+def test_a_request_without_a_route_shows_no_path():
+    assert http_mod._running_label({"method": "GET", "path": "/sentinel"}) == "unrouted request"
 
 
 @pytest.mark.parametrize(("path", "counted"), [("/api/status", 1), ("/mcp", 0), ("/mcp/", 0)])
@@ -287,7 +321,10 @@ def test_ended_rest_requests_let_the_stores_close(ending, running, monkeypatch, 
 
 
 def test_a_blocked_rest_cleanup_has_a_limit(running, monkeypatch, caplog):
-    """The BM25 worker wait of the REST context has no limit of its own (#568)."""
+    """The BM25 worker wait of the REST context has no limit of its own (#568).
+
+    When it ends after the limit, the tool context can belong to the next server.
+    """
     release = threading.Event()
     closers: list[threading.Thread] = []
 
@@ -313,6 +350,7 @@ def test_a_blocked_rest_cleanup_has_a_limit(running, monkeypatch, caplog):
         for thread in closers:
             thread.join(_WAIT)
     assert "store cleanup still running" in caplog.text
+    assert running == []
 
 
 # ---------------------------------------------------------------------------

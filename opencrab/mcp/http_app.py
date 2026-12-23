@@ -327,9 +327,11 @@ def _pool(name: str) -> ThreadPoolExecutor:
 # it is a plain attribute (an Event takes a lock in `set()`). `_running` maps
 # each tool call that a pool thread runs to its label and its start time. In the
 # REST app it also maps each request outside /mcp to its ASGI scope (#933): the
-# router writes the route into the scope after the request starts.
+# router writes the route into the scope after the request starts. `_cut` holds
+# the entries of the requests that ended by the cancellation of a stopping server.
 _stopping = False
 _running: dict[object, tuple[str | dict[str, Any], float]] = {}
+_cut: list[tuple[str | dict[str, Any], float]] = []
 _RUNNING_LOCK = threading.Lock()
 # How long the server waits for the cleanup after the last request. It covers
 # the BM25 worker wait (2 seconds plus tools.CONTEXT_CLOSE_SECONDS) and the
@@ -372,7 +374,7 @@ class RunningRequests:
     cancellation does not stop a thread. The ``http`` middlewares of the app keep the
     cancelled request alive until its thread ends, so the entry stays that long. A
     request that ends under the cancellation of a stopping server outlived the
-    graceful timeout. Its entry stays, so that the log names it.
+    graceful timeout. Its entry goes to ``_cut``, so that the log names it.
     """
 
     def __init__(self, app: Any) -> None:
@@ -391,9 +393,10 @@ class RunningRequests:
             cut = _stopping
             raise
         finally:
-            if not cut:
-                with _RUNNING_LOCK:
-                    del _running[key]
+            with _RUNNING_LOCK:
+                entry = _running.pop(key)
+                if cut:
+                    _cut.append(entry)
 
 
 def _running_label(call: str | dict[str, Any]) -> str:
@@ -437,6 +440,8 @@ async def mcp_shutdown_scope(close_app: Callable[[], None] | None = None) -> Asy
     global _stopping
     _stopping = False
     cancel_write_lock_waits(False)
+    with _RUNNING_LOCK:
+        _cut.clear()  # the requests of an earlier server in this process
     previous: dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -471,7 +476,7 @@ async def mcp_shutdown_scope(close_app: Callable[[], None] | None = None) -> Asy
 async def _close_after_last_call(close_app: Callable[[], None] | None = None) -> None:
     now = time.monotonic()
     with _RUNNING_LOCK:
-        running = [f"{_running_label(call)} ({now - since:.1f}s)" for call, since in _running.values()]
+        running = [f"{_running_label(call)} ({now - since:.1f}s)" for call, since in [*_running.values(), *_cut]]
     if running:
         # A thread cannot be stopped. Closing a store under it is not safe. The
         # end of the process releases the stores, and SQLite rolls an open
@@ -482,10 +487,13 @@ async def _close_after_last_call(close_app: Callable[[], None] | None = None) ->
         )
         return
 
+    expired = False
+
     def close() -> None:
         if close_app is not None:
-            close_app()
-        _close_mcp_stores()
+            close_app()  # the BM25 worker wait of the REST app has no limit
+        if not expired:  # after the limit the next server of this process can use the tool context
+            _close_mcp_stores()
 
     # A close can block, so it runs on a daemon thread with a limit.
     closer = threading.Thread(target=close, name="mcp-close", daemon=True)
@@ -493,6 +501,7 @@ async def _close_after_last_call(close_app: Callable[[], None] | None = None) ->
     while closer.is_alive() and time.monotonic() - now < _CLEANUP_SECONDS:
         await asyncio.sleep(0.02)
     if closer.is_alive():
+        expired = True
         logger.warning("MCP shutdown: store cleanup still running after %.0fs", _CLEANUP_SECONDS)
 
 
