@@ -251,8 +251,8 @@ def test_only_packs_inside_the_scope_are_read(world):
     assert spy.reads == [["p-in"]]
 
 
-def test_title_from_other_nodes_is_shown_but_not_scored(world):
-    """source_package_title은 표시에만 쓴다. 두 경로 모두 그 제목으로 고르지 않는다."""
+def test_a_title_on_another_node_is_neither_shown_nor_scored(world):
+    """목록은 점수를 매기는 제목만 보인다(#1119). 두 경로 모두 다른 노드의 제목으로 고르지 않는다."""
     from opencrab.mcp import tools
 
     _pack(world, "p-one")
@@ -261,7 +261,7 @@ def test_title_from_other_nodes_is_shown_but_not_scored(world):
     ctx = {"graph": world.graph, "sql": world.sql}
     with principal_scope(world.principal), patch.object(tools, "_get_context", return_value=ctx):
         shown = {p["pack_id"]: p["title"] for p in tools.content_pack_list()["packs"]}
-    assert shown["p-one"] == "Harbor pilot handbook"
+    assert shown["p-one"] == "p-one"
     assert _listed(world, "harbor pilot handbook") == []
     assert _auto_top(world, "harbor pilot handbook") == []
 

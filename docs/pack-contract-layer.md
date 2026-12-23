@@ -1565,11 +1565,11 @@ opencrab packs register PACK_ID --apply   # 등록한다
 
 ## 팩의 제목과 설명 (#1119)
 
-**읽는 순서.** 제목은 등록부, `manifest.json`, 앵커 노드의 순서로 처음 있는 값을 쓴다. 등록부의 제목이 비었거나 팩 id와 같으면 제목이 없는 것으로 본다. 모두 없으면 팩 id를 낸다. MCP `content_pack_list`는 그 전에 노드의 `source_package_title`을 보인다. 이 값은 표시에만 쓰고 점수에는 넣지 않는다. 판별은 `ownership.registry_title` 하나다. 자동 팩 선택, `content_pack_list`와 REST `/api/packs`가 함께 쓴다.
+**읽는 순서.** 제목은 등록부, `manifest.json`, 앵커 노드의 순서로 처음 있는 값을 쓴다. 등록부의 제목이 비었거나 팩 id와 같으면 제목이 없는 것으로 본다. 모두 없으면 팩 id를 낸다. 자동 팩 선택, MCP `content_pack_list`와 REST `/api/packs`가 이 순서를 함께 쓴다. 목록의 제목은 `pack_registry.candidate_titles`가 정하고 부른 쪽은 고치지 않는다.
 
 자동 팩 선택과 목록 검색은 제목과 설명으로 점수를 매긴다. 사람이 쓰는 이름이 제목에 없으면 그 이름으로 물어도 팩을 고르지 못한다.
 
-**바꾸는 명령.** `opencrab packs set-title`은 등록부 행과 앵커 노드(`dataset:PACK_ID`)의 제목과 설명을 함께 바꾼다. 단일 SQLite, 다섯 파일과 PostgreSQL에서 같다.
+**바꾸는 명령.** `opencrab packs set-title`은 등록부 행의 제목과 설명을 바꾼다. 다른 표는 바꾸지 않는다. 단일 SQLite, 다섯 파일과 PostgreSQL에서 같다.
 
 ```bash
 opencrab packs set-title PACK_ID --title "새 제목"            # 계획. 지금 값과 새 값을 낸다
@@ -1577,24 +1577,16 @@ opencrab packs set-title PACK_ID --title "새 제목" --apply    # 바꾼다
 opencrab packs set-title PACK_ID --description "" --apply    # 설명을 지운다
 ```
 
-`--title`과 `--description` 가운데 하나는 준다. 주지 않은 값은 그대로 둔다. 앵커의 다른 속성도 그대로 둔다. `updated_at`은 바뀌고 `ingested_at`은 그대로다. 앵커의 글은 `write.lock`을 잡기 전에 임베딩한다.
+`--title`과 `--description` 가운데 하나는 준다. 주지 않은 값은 그대로 둔다. `updated_at`은 바뀌고 `ingested_at`은 그대로다.
 
-- **팩 파일은 바꾸지 않는다.** 그 파일을 다시 적재하면 앵커의 값은 파일의 값으로 돌아가고 등록부의 값은 남는다. 그래서 파일의 앵커도 함께 고친다.
-- 등록부의 설명을 지워도 매니페스트에 설명이 있으면 팩 선택은 그 설명을 쓴다.
-- 앵커가 없거나 앵커 자리의 노드가 다른 팩의 것이면 등록부만 바꾸고 `note`로 알린다. `opencrab packs repair-anchors --pack-id PACK_ID`의 계획이 등록부의 값으로 앵커를 만들 수 있는지 알린다.
-- 앵커와 id가 같은 원문이 이 팩에 있으면 벡터 자리는 원문의 것이다. 그때는 벡터를 바꾸지 않는다([3-0절](#3-0-공유-id-source가-있으면-노드-증분은-벡터를-쓰지-않는다529)).
-- MCP `content_pack_list`는 전과 같이 제목에서 ` ontology pack`을 빼고 보인다. 점수와 REST는 저장된 제목을 쓴다.
-- 계획은 등록부와 내용 행을 쓰지 않는다. 저장소는 다른 명령과 같은 방법으로 열고, 이때 없는 표나 색인이 생길 수 있다. 단일 SQLite의 문서 저장소만 만들지 않고 연다.
-- 단일 SQLite와 PostgreSQL은 등록부와 앵커를 한 트랜잭션에 쓴다. 다섯 파일은 앵커를 먼저 쓴다. 중간에 끊기면 같은 명령을 다시 실행한다.
+- **앵커 노드(`dataset:PACK_ID`)의 제목은 바꾸지 않는다.** 팩 파일의 앵커를 고쳐 다시 적재하면 바뀐다. 읽는 순서에서 등록부가 앞이므로 목록과 팩 선택은 바로 새 제목을 쓴다. 노드 검색은 앵커의 옛 글을 찾는다.
+- 등록부의 설명을 지우면 매니페스트나 앵커의 설명을 쓴다.
+- 새 제목을 팩 id와 같게 주면 제목이 없는 것과 같다. 매니페스트나 앵커의 제목이 보인다.
 
 | `error` | 뜻 | 할 일 |
 |---|---|---|
 | `pack_not_found` | 로컬 사용자가 소유한 `ready` 팩이 아니다. 없는 팩과 남의 팩의 답이 같다 | id를 확인한다. `creating`이나 `partial`이면 `packs repair-registry`를 본다 |
 | `nothing_to_change`, `empty_title`, `title_too_long` | 바꿀 값이 없거나, 제목이 비었거나, 등록부의 열(512자)보다 길다 | 값을 고친다 |
-| `anchor_shape` | 앵커 자리의 노드가 `resource` 공간의 `Dataset`이 아니다 | `packs audit`(SQLite 배치)으로 그 노드를 본다 |
-| `embedding_failed` | 임베딩하지 못했다. 아무것도 쓰지 않았다 | 임베딩 백엔드를 확인하고 다시 한다 |
-| `anchor_not_written` | 앵커를 다 쓰지 못했다. `detail`이 저장소를 가리킨다. 등록부의 제목과 설명은 그대로다 | 다시 한다 |
-| `changed` | 임베딩하는 동안 팩을 다시 만들었다. 아무것도 쓰지 않았다 | 계획부터 다시 본다 |
 
 `store_in_use`, `store_unavailable`과 로컬 사용자 오류의 뜻은 [등록 절](#등록부-밖-팩-id의-등록-1044)과 같다. 거부와 실패는 종료 코드 1이다.
 

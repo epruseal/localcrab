@@ -1158,7 +1158,7 @@ def content_pack_list(
     legacy data before the backfill migration runs) is dropped rather than
     surfaced with no known owner.
 
-    graph.list_packs(0) is consulted only as an AUXILIARY node-count/title
+    graph.list_packs(0) is consulted only as an AUXILIARY node-count
     source, joined onto the registry rows by pack_id. When the graph store
     is unavailable, or the aggregation call itself raises, node counts are
     simply unknown for every pack in this response (never a partial mix,
@@ -1235,9 +1235,8 @@ def content_pack_list(
     query = _clean_str(query).strip() if query else ""
     # A query reads the texts of every pack once, for the titles and for the scores.
     data_dir = get_settings().local_data_dir
-    candidates = load_candidates(registry_rows, data_dir, graph) if query else []
-    titles = ({info.pack_id: info.title for info in candidates} if query
-              else candidate_titles(registry_rows, data_dir, graph))
+    candidates = load_candidates(registry_rows, data_dir, graph) if query else None
+    titles = candidate_titles(registry_rows, data_dir, graph, candidates)
     enriched = []
     for row in registry_rows:
         pid = row["pack_id"]
@@ -1248,14 +1247,10 @@ def content_pack_list(
                 continue
         else:
             node_count = None
-        # #146: the registry title wins. A pack without one shows the title
-        # that ``_rank_packs`` scores (#1119), then the aggregate's.
-        raw_title = str(titles[pid] or (agg.get("sample_title") if agg else "") or "")
-        display_title = raw_title.replace(" ontology pack", "").replace(" ontology Pack", "").strip()
         enriched.append({
             "pack_id": pid,
             "node_count": node_count,
-            "title": display_title or pid,
+            "title": titles[pid],
             **origin_fields(row, principal.user_id),
         })
 
@@ -1279,7 +1274,7 @@ def content_pack_list(
         return response
 
     scanned = len(enriched)
-    ranked = _rank_packs(query, enriched, candidates)
+    ranked = _rank_packs(query, enriched, candidates or [])
     effective_limit = _QUERY_DEFAULT_LIMIT if limit is None else limit
     truncated = effective_limit >= 0 and len(ranked) > effective_limit
     if truncated:

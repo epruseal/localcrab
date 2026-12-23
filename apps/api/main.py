@@ -1564,14 +1564,13 @@ def _pack_view(row: dict[str, Any], user_id: str, title: str) -> dict[str, Any]:
     screen contract (design #149 §5.2/§5.3). ``owner_id``, ``status``,
     ``description`` and ``forked_from`` are never forwarded -- see the design
     note for why each is excluded. The list adds the times itself (#504). ``title`` comes from
-    ``candidate_titles`` (#1119). It falls back to ``pack_id`` here, so the display-name
-    fallback lives in exactly one place (the server), not in the client.
+    ``candidate_titles`` (#1119), which also gives the ``pack_id`` for a pack without a title.
     ``is_owner`` is a display-only derivation, not an authorization
     decision -- ``set_visibility`` below is what actually gates writes.
     """
     return {
         "pack_id": row["pack_id"],
-        "title": title or row["pack_id"],
+        "title": title,
         "visibility": row["visibility"],
         "is_default": row["is_default"],
         "is_owner": row["owner_id"] == user_id,

@@ -6,6 +6,8 @@ PostgreSQL이 같은 함수를 쓴다.
 내용은 새 팩 생성이 쓰는 술어(``has_pack_rows``)로 찾는다. 그래서 생성이 남은 내용 때문에 거부하는 id를 여기서
 등록할 수 있다. id의 형식은 보지 않는다. 그 id를 가진 행이 이미 있어서, 거부하면 서비스를 띄울 길이 없다.
 내용이 온전한지는 판정하지 않는다. 그 일은 ``packs audit``이 한다.
+
+``set_title``은 등록된 팩의 등록 행에서 제목과 설명을 바꾼다(#1119). ``opencrab packs set-title``의 본체다.
 """
 
 from __future__ import annotations
@@ -21,6 +23,8 @@ from opencrab.stores._pg_data_dir import check_data_dir
 from opencrab.versions.admin import AdminError
 
 SCHEMA = "localcrab.pack-register/v1"
+TITLE_SCHEMA = "localcrab.pack-title/v1"
+TITLE_LIMIT = 512  # PostgreSQL의 ``packs.title`` 열 길이
 
 
 def register(stores: Any, principal: Principal, pack_id: str, *, data_dir: str, apply: bool) -> dict[str, Any]:
@@ -64,3 +68,40 @@ def _content(stores: Any, pack_id: str) -> dict[str, bool]:
             detail += "; only a version loader record is left"
         raise AdminError("no_content", detail)
     return found
+
+
+def set_title(
+    stores: Any, principal: Principal, pack_id: str, *, title: str | None, description: str | None,
+    data_dir: str, apply: bool,
+) -> dict[str, Any]:
+    """등록 행의 제목과 설명을 바꾼다. 거부는 ``AdminError``이고 아무것도 쓰지 않는다. ``None``인 값은 그대로 둔다.
+
+    ``stores``에서 등록부만 쓴다. 앵커 노드의 값은 팩 파일을 다시 적재해야 바뀐다.
+    """
+    changes = _changes(title, description)
+    if not stores.sql.available:
+        raise AdminError("store_unavailable", "the pack registry is not available")
+    try:
+        with write_lock(data_dir, purpose="packs set-title") if apply else contextlib.nullcontext():
+            row = ownership.assert_writable(stores.sql, principal, pack_id)
+            if apply:
+                ownership.set_pack_texts(stores.sql, principal, pack_id, changes)
+    except (ownership.PackNotFoundError, ownership.PackForbiddenError) as exc:
+        raise AdminError("pack_not_found", "the local user owns no ready pack with this id") from exc
+    before = {key: row[key] for key in ("title", "description")}
+    return {"schema": TITLE_SCHEMA, "mode": "apply" if apply else "plan", "pack_id": pack_id,
+            "before": before, "after": {**before, **changes}, "applied": apply,
+            "note": "the title of the anchor node stays; load the changed pack file again to change it"}
+
+
+def _changes(title: str | None, description: str | None) -> dict[str, str]:
+    given = {"title": title, "description": description}
+    changes = {key: value.encode("utf-8", errors="replace").decode("utf-8").strip()
+               for key, value in given.items() if value is not None}
+    if not changes:
+        raise AdminError("nothing_to_change", "give --title, --description or both")
+    if changes.get("title") == "":
+        raise AdminError("empty_title", "the title must have a character that is not a space")
+    if len(changes.get("title", "")) > TITLE_LIMIT:
+        raise AdminError("title_too_long", f"the registry holds titles of {TITLE_LIMIT} characters or fewer")
+    return changes

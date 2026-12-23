@@ -720,17 +720,23 @@ def load_candidates(
     return _fill_from_anchors(build_candidate_registry(sql_rows, fs_packs), graph)
 
 
-def candidate_titles(sql_rows: list[dict[str, Any]], local_data_dir: str | Path, graph: Any = None) -> dict[str, str]:
-    """``{pack_id: title}`` for the pack lists, with the title that the search scores (#1119).
+def candidate_titles(
+    sql_rows: list[dict[str, Any]], local_data_dir: str | Path, graph: Any = None,
+    candidates: list[PackInfo] | None = None,
+) -> dict[str, str]:
+    """``{pack_id: title}`` that every pack list shows (#1119).
 
-    ``""`` means that no source has a title. Only packs without a title in the registry read the
+    The title is the one that the search scores: the registry, the manifest, then the anchor node.
+    A pack without a title shows its id. ``candidates`` is the result of ``load_candidates`` for
+    these rows when the caller has it. Else only the packs without a title in the registry read the
     manifests and the graph.
     """
     titles = {row["pack_id"]: registry_title(row) for row in sql_rows}
     untitled = [row for row in sql_rows if not titles[row["pack_id"]]]
-    if untitled:
-        titles |= {pack.pack_id: pack.title for pack in load_candidates(untitled, local_data_dir, graph)}
-    return titles
+    if untitled and candidates is None:
+        candidates = load_candidates(untitled, local_data_dir, graph)
+    titles |= {pack.pack_id: pack.title.strip() for pack in candidates or []}
+    return {pack_id: title or pack_id for pack_id, title in titles.items()}
 
 
 # ---------------------------------------------------------------------------

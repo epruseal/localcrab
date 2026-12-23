@@ -401,13 +401,8 @@ class GraphStoreExtended(Protocol):
     def list_packs(self, min_nodes: int = 1) -> list[dict[str, Any]]:
         """Aggregate node counts per ``pack_id``; packs below ``min_nodes`` omitted.
 
-        Returns ``[{"pack_id": str, "node_count": int, "sample_title": str,
-        "sample_description": str}, ...]`` ordered by node_count descending.
-        ``sample_title`` prefers the pack_create anchor node's title, then any
-        node's ``source_package_title``, else ``""``. ``sample_description`` is
-        the anchor node's ``description`` only (no node-level fallback exists),
-        else ``""``. Pack relevance scoring does not read these fields. It
-        reads ``pack_anchor_texts`` (#91).
+        Returns ``[{"pack_id": str, "node_count": int}, ...]`` ordered by
+        node_count descending. The titles come from ``pack_anchor_texts`` (#1119).
         """
         ...
 

@@ -1099,8 +1099,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   보기도 개정본을 내지 않는다.
 - 논리 대상 노드와 사건 대상(`evt:`)은 지금처럼 나온다.
 - 잔여 진단(#407)의 그래프 축은 `include_revisions=True`로 팩의 모든 행을 센다.
-- `list_packs`의 `node_count`는 팩 크기이므로 모든 행을 센다. 대체 제목
-  (`source_package_title`)은 개정본 노드에서 가져오지 않는다.
+- `list_packs`의 `node_count`는 팩 크기이므로 모든 행을 센다.
 - 키워드 검색 `search_nodes`의 시간 조건은 13절이다.
 - 그래프 저장소 함수의 분류 목록은 `tests/test_graph_read_inventory.py`가 소스에서
   수집해 대조한다. 수집 대상은 `graph_nodes`나 `graph_edges`를 `SELECT`하는

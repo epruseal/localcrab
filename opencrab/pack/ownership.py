@@ -5,7 +5,7 @@ in #144 for #146 to build on without a DDL migration). This module is the
 SINGLE AUTHORITY for "does this pack exist, who owns it, is it visible to
 `principal`" -- ``graph.list_packs()`` (a ``GROUP BY`` over
 ``graph_nodes.properties->>'pack_id'``) is only ever an auxiliary
-node-count/title source now (#143 acceptance criteria: "graph.list_packs()
+node-count source now (#143 acceptance criteria: "graph.list_packs()
 를 팩 목록의 권위로 쓰는 호출부가 0건").
 
 Function signatures mirror ``opencrab/auth.py``'s: every function takes
@@ -1245,8 +1245,7 @@ def delete_pack_row(
 def set_pack_texts(sql: Any, principal: Principal, pack_id: str, changes: dict[str, str]) -> None:
     """Change ``title``, ``description`` or both of one ready pack that ``principal`` owns (#1119).
 
-    ``pack.titles`` holds ``write.lock`` and has checked the pack. In an open unit of work the
-    change joins that transaction. ``ingested_at`` stays, because no content changed.
+    ``pack.register.set_title`` holds ``write.lock``. ``ingested_at`` stays, because no content changed.
     """
     from sqlalchemy import text
 
@@ -1257,12 +1256,7 @@ def set_pack_texts(sql: Any, principal: Principal, pack_id: str, changes: dict[s
         f"UPDATE packs SET {sets}, updated_at = {now_expr(sql)} "  # noqa: S608
         "WHERE pack_id = :pid AND owner_id = :oid AND status = 'ready'"
     )
-    uow = getattr(sql, "_pg_uow", None)
-    if uow is not None and uow.active:
-        unit = uow.connection(write=True)
-    else:
-        unit = write_connection(sql) if is_sqlite(sql) else pack_write(sql._engine)
-    with unit as conn:
+    with write_connection(sql) if is_sqlite(sql) else pack_write(sql._engine) as conn:
         changed = conn.execute(text(statement), {**changes, "pid": pack_id, "oid": principal.user_id})
         if changed.rowcount != 1:
             raise PackNotFoundError(pack_id)
