@@ -1100,22 +1100,33 @@ _QUERY_DEFAULT_LIMIT = 10
     "content_pack_list",
     {
         "description": (
-            "List content packs loaded in the localcrab ontology graph. Returns pack_id, node count, "
-            "and display title for each pack, whether you own it (is_owner), and three UTC times: "
-            "created_at, ingested_at (last write that put content in) and updated_at (last change of any "
-            "kind). null means the time is not known. Without `query` this is the full list; with `query` the "
-            "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
-            "description, source label, keywords/tags/category)."
+            "List content packs with pack_id, title, node count, is_owner and the UTC times of "
+            "creation, last ingest and last change. With query, rank them by keyword relevance. Use "
+            "it to find a pack_id. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "min_nodes": {"type": "integer", "description": "Only return packs with at least this many nodes, when node counts are known (default 0 -- see node_count_known in the response).", "default": 0},
+                "min_nodes": {"type": "integer", "description": (
+                    "Only return packs with at least this many nodes, when node counts are known "
+                    "(default 0)."
+                ), "default": 0},
                 "query": {"type": "string", "description": "Optional search text. When given, only packs scoring above zero are returned, ordered by relevance."},
                 "limit": {"type": "integer", "description": "Maximum packs to return. Defaults to 10 when `query` is given, unlimited otherwise."},
             },
             "required": [],
         },
+    },
+    details=(
+        "List content packs loaded in the localcrab ontology graph. Returns pack_id, node count, "
+        "and display title for each pack, whether you own it (is_owner), and three UTC times: "
+        "created_at, ingested_at (last write that put content in) and updated_at (last change of any "
+        "kind). null means the time is not known. Without `query` this is the full list; with `query` the "
+        "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
+        "description, source label, keywords/tags/category)."
+    ),
+    argument_details={
+        "min_nodes": "Only return packs with at least this many nodes, when node counts are known (default 0 -- see node_count_known in the response).",
     },
     order=9,
     access=AccessTier.READ,
@@ -2005,22 +2016,10 @@ def _object_items(*groups: Any) -> bool:
     "pack_create",
     {
         "description": (
-            "Create a new localcrab ontology pack and ingest content into it. "
-            "Caller supplies pre-extracted nodes/edges (same shape as ontology_add_node/ontology_add_edge); "
-            "the server does NOT call any LLM. pack_id is auto-slugged from title unless provided. "
-            "Optional `text` is embedded locally into the vector/doc store (no external API). "
-            "The pack becomes readable only after its content is loaded. "
-            "If the call ends without a response, it can still be running and no list shows its pack. Wait until "
-            "it cannot run any more, then call content_pack_list. If it does not list the pack, "
-            "send the same request again: the server continues your unfinished pack and returns resumed=true. "
-            "It continues a pack only when the title, description and pack_id are the same and the request "
-            "contains all items already stored. Otherwise it creates another pack. "
-            "A server on PostgreSQL never continues an unfinished pack. Its stored items keep their ids, so an "
-            "operator must remove it before you send the request again. "
-            "An operator can remove an unfinished pack with delete_pack. "
-            "If the response has an error and registry_status ready, the pack exists but some content was not "
-            "stored: send only the failed items to pack_ingest.\n\n"
-            + _NINE_SPACE_HINT
+            "Create a new pack from nodes, edges and text that you supply. If a call ends "
+            "without a response, wait until it cannot run any more, then check content_pack_list "
+            "before you send it again. ontology_manifest has the valid space, node_type and "
+            "relation values. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -2032,8 +2031,8 @@ def _object_items(*groups: Any) -> bool:
                 "pack_id": {
                     "type": "string",
                     "description": (
-                        "Optional explicit pack_id slug. Auto-slugged from title if omitted. If the id is not "
-                        "free, the pack gets the id with a random suffix. The response has the id."
+                        "Optional pack_id. Made from title if omitted. Gets a random suffix if "
+                        "the id is not free."
                     ),
                 },
                 "description": {
@@ -2072,16 +2071,48 @@ def _object_items(*groups: Any) -> bool:
                 },
                 "text": {
                     "type": "string",
-                    "description": "Optional raw text. With text_as_node=true, write an evidence/TextUnit node. When source_id names a same-pack evidence LogEntry, or a same-pack evidence TextUnit with other content, use the derived id <source_id>#text before any fork suffix. If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then use <source_id>#text-<digest> instead, where the digest is the first 16 hex of the sha256 of the text. A node of another pack at <source_id>#text refuses the text. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response returns the id in evidence_node.",
+                    "description": (
+                        "Optional raw text. It is embedded and stored as an evidence/TextUnit "
+                        "node."
+                    ),
                 },
                 "text_as_node": {
                     "type": "boolean",
                     "default": True,
-                    "description": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
+                    "description": (
+                        "True (default) embeds the text of the node. False also records a "
+                        "doc_sources row and embeds the raw text."
+                    ),
                 },
             },
             "required": ["title"],
         },
+    },
+    details=(
+        "Create a new localcrab ontology pack and ingest content into it. "
+        "Caller supplies pre-extracted nodes/edges (same shape as ontology_add_node/ontology_add_edge); "
+        "the server does NOT call any LLM. pack_id is auto-slugged from title unless provided. "
+        "Optional `text` is embedded locally into the vector/doc store (no external API). "
+        "The pack becomes readable only after its content is loaded. "
+        "If the call ends without a response, it can still be running and no list shows its pack. Wait until "
+        "it cannot run any more, then call content_pack_list. If it does not list the pack, "
+        "send the same request again: the server continues your unfinished pack and returns resumed=true. "
+        "It continues a pack only when the title, description and pack_id are the same and the request "
+        "contains all items already stored. Otherwise it creates another pack. "
+        "A server on PostgreSQL never continues an unfinished pack. Its stored items keep their ids, so an "
+        "operator must remove it before you send the request again. "
+        "An operator can remove an unfinished pack with delete_pack. "
+        "If the response has an error and registry_status ready, the pack exists but some content was not "
+        "stored: send only the failed items to pack_ingest.\n\n"
+        + _NINE_SPACE_HINT
+    ),
+    argument_details={
+        "pack_id": (
+            "Optional explicit pack_id slug. Auto-slugged from title if omitted. If the id is not "
+            "free, the pack gets the id with a random suffix. The response has the id."
+        ),
+        "text": "Optional raw text. With text_as_node=true, write an evidence/TextUnit node. When source_id names a same-pack evidence LogEntry, or a same-pack evidence TextUnit with other content, use the derived id <source_id>#text before any fork suffix. If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then use <source_id>#text-<digest> instead, where the digest is the first 16 hex of the sha256 of the text. A node of another pack at <source_id>#text refuses the text. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response returns the id in evidence_node.",
+        "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
     },
     order=13,
     access=AccessTier.WRITE,
@@ -2319,34 +2350,10 @@ def _plan_ingest(
     "pack_ingest",
     {
         "description": (
-            "Add content into a localcrab ontology pack that you own. "
-            "Caller supplies pre-extracted nodes/edges and/or raw text; the server does NOT call any LLM. "
-            "Without create_if_missing, the call fails if the pack does not exist. Use pack_create first. "
-            "With create_if_missing=true, one call creates a missing pack and ingests into it. "
-            "The server creates a pack only when create_if_missing is exactly the boolean true "
-            "and pack_id is a string. "
-            "It creates the pack only under the requested pack_id and never picks a different id. "
-            "A new pack is private. "
-            "If you already own a ready pack with that id, the server does not create a pack. "
-            "It ingests into the existing pack and returns created=false. "
-            "A call without content on that pack gets the usual 'no content provided' error. "
-            "If a creation of your pack with that id ended before it finished, send the same request again. "
-            "The server continues the pack when the request contains all items already stored. "
-            "It keeps the title of the pack and returns created=true and resumed=true. "
-            "A server on PostgreSQL never continues an unfinished pack: an operator must remove it with "
-            "delete_pack, and then you create the content again with pack_create. "
-            "In the other cases the server creates no pack, writes nothing, and gives the same response "
-            "as a call without the flag. These cases are a pack of another owner, "
-            "a pack of yours in registry status partial, an unfinished pack of yours that the server does "
-            "not continue, "
-            "an unfinished fork, "
-            "a pack of another owner under deletion, an id that leftover content still uses, "
-            "an invalid pack_id, and a missing pack with no valid content. "
-            "That response is the not-found error, except for a public ready pack of another owner, "
-            "which gets PACK_NOT_WRITABLE. "
-            "The tool lists a node or text whose id already names a different node in node_errors. "
-            "It does not write that item. It still processes the rest of the request.\n\n"
-            + _NINE_SPACE_HINT
+            "Add nodes, edges or text to a pack that you own. The call fails if the pack does "
+            "not exist, unless create_if_missing is true. node_errors and edge_errors list "
+            "the items that were not written. ontology_manifest has the valid space, node_type and "
+            "relation values. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -2359,48 +2366,15 @@ def _plan_ingest(
                     "type": "boolean",
                     "default": False,
                     "description": (
-                        "Create the pack when it does not exist, then ingest in the same call. "
-                        "Only the boolean true enables this; any other value keeps the default behaviour. "
-                        "pack_id must be a string. The server uses exactly pack_id and never negotiates another id. "
-                        "A new pack is private, and the response has created=true. "
-                        "If you already own a ready pack with that id, the server ingests into it and returns "
-                        "created=false. The created key appears only when this flag is the boolean true and "
-                        "the call reaches the ingest. "
-                        "The server creates nothing and gives the same response as without the flag for: "
-                        "a pack of another owner, a pack of yours in registry status partial, an unfinished "
-                        "pack of yours with items that are not in the request or on PostgreSQL, an unfinished "
-                        "fork, a pack of another owner "
-                        "under deletion, an id that leftover content still uses, an invalid pack_id, "
-                        "and a missing pack with no valid content. "
-                        "A call without content on your ready pack gets the usual 'no content provided' error. "
-                        "Valid content is a string text, or nodes or edges as lists of objects, "
-                        "with at least one of them non-empty. "
-                        "That response is the not-found error, except PACK_NOT_WRITABLE for a public ready pack "
-                        "of another owner. "
-                        "Creation adds no billing event beyond the one for the ingest. "
-                        "If another request takes the pack_id first, the response is the not-found error. "
-                        "If the registry insert raises an error, the server reads the row again. "
-                        "When the row is the one this call wrote, the call continues and can succeed. "
-                        "Otherwise the response is 'pack registration failed'. "
-                        "If creation stops after the reservation, the error response names pack_id and "
-                        "registry_status. No read shows such a pack. In registry_status creating, the error tells "
-                        "if the same request continues it or an operator must remove it with delete_pack. "
-                        "In registry_status partial, an operator must remove it "
-                        "with delete_pack or promote it with 'packs repair-registry --promote'."
+                        "Only the boolean true creates a missing pack. It gets exactly pack_id "
+                        "and is private."
                     ),
                 },
                 "create_title": {
                     "type": "string",
                     "description": (
-                        "Title of a new pack. The server uses it only when create_if_missing is exactly "
-                        "the boolean true and the pack does not exist. Defaults to pack_id; a value that "
-                        "is not a string is ignored. "
-                        "The new pack gets exactly the requested pack_id, never another id, and is private. "
-                        "If you already own a ready pack with that id, the server does not create a pack, "
-                        "ingests into it, and does not change its title. "
-                        "For a pack of another owner, including one under deletion, the server creates nothing "
-                        "and gives the same response as a call without create_if_missing. "
-                        "The 'title' argument stays the document title."
+                        "Title of a pack that create_if_missing creates. Defaults to pack_id. An "
+                        "existing pack keeps its title."
                     ),
                 },
                 "nodes": {
@@ -2435,12 +2409,18 @@ def _plan_ingest(
                 },
                 "text": {
                     "type": "string",
-                    "description": "Optional raw text. Materialised as a 9-space evidence/TextUnit graph node by default (text_as_node=true). Use to append conversation content to a loaded pack. If source_id already names an evidence LogEntry of the same pack, or an evidence TextUnit of the same pack with other content, the TextUnit gets the derived id <source_id>#text (before any fork suffix). If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then the TextUnit gets <source_id>#text-<digest>, where the digest is the first 16 hex of the sha256 of the text. A node of another pack at <source_id>#text refuses the text. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response reports the id in evidence_node.",
+                    "description": (
+                        "Optional raw text. It is embedded and stored as an evidence/TextUnit "
+                        "node."
+                    ),
                 },
                 "text_as_node": {
                     "type": "boolean",
                     "default": True,
-                    "description": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
+                    "description": (
+                        "True (default) embeds the text of the node. False also records a "
+                        "doc_sources row and embeds the raw text."
+                    ),
                 },
                 "title": {
                     "type": "string",
@@ -2453,6 +2433,81 @@ def _plan_ingest(
             },
             "required": ["pack_id"],
         },
+    },
+    details=(
+        "Add content into a localcrab ontology pack that you own. "
+        "Caller supplies pre-extracted nodes/edges and/or raw text; the server does NOT call any LLM. "
+        "Without create_if_missing, the call fails if the pack does not exist. Use pack_create first. "
+        "With create_if_missing=true, one call creates a missing pack and ingests into it. "
+        "The server creates a pack only when create_if_missing is exactly the boolean true "
+        "and pack_id is a string. "
+        "It creates the pack only under the requested pack_id and never picks a different id. "
+        "A new pack is private. "
+        "If you already own a ready pack with that id, the server does not create a pack. "
+        "It ingests into the existing pack and returns created=false. "
+        "A call without content on that pack gets the usual 'no content provided' error. "
+        "If a creation of your pack with that id ended before it finished, send the same request again. "
+        "The server continues the pack when the request contains all items already stored. "
+        "It keeps the title of the pack and returns created=true and resumed=true. "
+        "A server on PostgreSQL never continues an unfinished pack: an operator must remove it with "
+        "delete_pack, and then you create the content again with pack_create. "
+        "In the other cases the server creates no pack, writes nothing, and gives the same response "
+        "as a call without the flag. These cases are a pack of another owner, "
+        "a pack of yours in registry status partial, an unfinished pack of yours that the server does "
+        "not continue, "
+        "an unfinished fork, "
+        "a pack of another owner under deletion, an id that leftover content still uses, "
+        "an invalid pack_id, and a missing pack with no valid content. "
+        "That response is the not-found error, except for a public ready pack of another owner, "
+        "which gets PACK_NOT_WRITABLE. "
+        "The tool lists a node or text whose id already names a different node in node_errors. "
+        "It does not write that item. It still processes the rest of the request.\n\n"
+        + _NINE_SPACE_HINT
+    ),
+    argument_details={
+        "create_if_missing": (
+            "Create the pack when it does not exist, then ingest in the same call. "
+            "Only the boolean true enables this; any other value keeps the default behaviour. "
+            "pack_id must be a string. The server uses exactly pack_id and never negotiates another id. "
+            "A new pack is private, and the response has created=true. "
+            "If you already own a ready pack with that id, the server ingests into it and returns "
+            "created=false. The created key appears only when this flag is the boolean true and "
+            "the call reaches the ingest. "
+            "The server creates nothing and gives the same response as without the flag for: "
+            "a pack of another owner, a pack of yours in registry status partial, an unfinished "
+            "pack of yours with items that are not in the request or on PostgreSQL, an unfinished "
+            "fork, a pack of another owner "
+            "under deletion, an id that leftover content still uses, an invalid pack_id, "
+            "and a missing pack with no valid content. "
+            "A call without content on your ready pack gets the usual 'no content provided' error. "
+            "Valid content is a string text, or nodes or edges as lists of objects, "
+            "with at least one of them non-empty. "
+            "That response is the not-found error, except PACK_NOT_WRITABLE for a public ready pack "
+            "of another owner. "
+            "Creation adds no billing event beyond the one for the ingest. "
+            "If another request takes the pack_id first, the response is the not-found error. "
+            "If the registry insert raises an error, the server reads the row again. "
+            "When the row is the one this call wrote, the call continues and can succeed. "
+            "Otherwise the response is 'pack registration failed'. "
+            "If creation stops after the reservation, the error response names pack_id and "
+            "registry_status. No read shows such a pack. In registry_status creating, the error tells "
+            "if the same request continues it or an operator must remove it with delete_pack. "
+            "In registry_status partial, an operator must remove it "
+            "with delete_pack or promote it with 'packs repair-registry --promote'."
+        ),
+        "create_title": (
+            "Title of a new pack. The server uses it only when create_if_missing is exactly "
+            "the boolean true and the pack does not exist. Defaults to pack_id; a value that "
+            "is not a string is ignored. "
+            "The new pack gets exactly the requested pack_id, never another id, and is private. "
+            "If you already own a ready pack with that id, the server does not create a pack, "
+            "ingests into it, and does not change its title. "
+            "For a pack of another owner, including one under deletion, the server creates nothing "
+            "and gives the same response as a call without create_if_missing. "
+            "The 'title' argument stays the document title."
+        ),
+        "text": "Optional raw text. Materialised as a 9-space evidence/TextUnit graph node by default (text_as_node=true). Use to append conversation content to a loaded pack. If source_id already names an evidence LogEntry of the same pack, or an evidence TextUnit of the same pack with other content, the TextUnit gets the derived id <source_id>#text (before any fork suffix). If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then the TextUnit gets <source_id>#text-<digest>, where the digest is the first 16 hex of the sha256 of the text. A node of another pack at <source_id>#text refuses the text. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response reports the id in evidence_node.",
+        "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
     },
     order=14,
     access=AccessTier.WRITE,
@@ -2804,13 +2859,8 @@ def _create_and_ingest(
     "pack_publish",
     {
         "description": (
-            "Set a content pack's visibility. Owner-only. `visibility` is one of: "
-            "private (default — only the owner can see or use it), "
-            "public-read (anyone can read/query it), or "
-            "public-fork (same read access as public-read; other users can "
-            "also fork it with pack_fork into a new private pack that they "
-            "own). Other users can fork only a public-fork pack. The owner "
-            "can fork their own pack at any visibility."
+            "Set who can read a pack that you own: only you, everyone, or everyone with the "
+            "right to copy it with pack_fork. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -2828,6 +2878,15 @@ def _create_and_ingest(
             "required": ["pack_id", "visibility"],
         },
     },
+    details=(
+        "Set a content pack's visibility. Owner-only. `visibility` is one of: "
+        "private (default — only the owner can see or use it), "
+        "public-read (anyone can read/query it), or "
+        "public-fork (same read access as public-read; other users can "
+        "also fork it with pack_fork into a new private pack that they "
+        "own). Other users can fork only a public-fork pack. The owner "
+        "can fork their own pack at any visibility."
+    ),
     order=16,
     # WRITE, not ADMIN: publishing is an owner-scoped operation on the
     # caller's own pack (assert_writable gates it) -- remote principals
@@ -2939,36 +2998,9 @@ def _fork_arguments(
     "pack_fork",
     {
         "description": (
-            "Copy a public-fork-enabled pack's nodes, edges, sources, and "
-            "vectors into a brand-new pack you own. Vectors are copied raw "
-            "(never re-embedded). Two documented limitations: (1) NOT "
-            "idempotent -- retrying a call that already succeeded creates a "
-            "SECOND pack, it does not resume or dedupe the first; (2) "
-            "reference rewriting only covers exact top-level scalar "
-            "references (e.g. a node's own 'id', a doc's 'source_id'), not "
-            "references nested in a list/dict or held in a non-standard "
-            "key -- anything else is left as-is and counted in the "
-            "response's `unverified_refs`, not silently rewritten. On "
-            "success or partial completion, response is `{\"status\": "
-            "\"ok\"|\"partial\", \"pack_id\", \"forked_from\", "
-            "\"visibility\", \"copied\", \"skipped\", \"errors\", "
-            "\"unverified_refs\", \"registry_status_observed\", "
-            "\"registry_transition_confirmed\"}`; `\"partial\"` additionally "
-            "carries an \"error\" describing what stopped the write phase, "
-            "with \"copied\" reporting the number of logical units this "
-            "call itself confirmed every required leg of (not raw row "
-            "counts). `registry_status_observed` is what a post-write "
-            "registry re-read observed (one of \"ready\"/\"partial\"/"
-            "\"creating\"/\"missing\"/\"unknown\"); `registry_transition_"
-            "confirmed` is true only when that matches the status this "
-            "call was trying to leave behind -- false means the outcome "
-            "could not be verified, not that it failed. In a single "
-            "SQLite store, a versioned pack also gets the current state of "
-            "each version with its revision, sources, and vectors, and "
-            "`copied.versions` gives their number. Past states and past "
-            "revisions are not copied. A reference that the copy cannot "
-            "resolve stops the fork before it writes anything "
-            "(`version_fork_unresolved_reference`)."
+            "Copy a public-fork pack, or your own pack, into a new pack that you own. NOT "
+            "idempotent: a call sent again after success creates a second pack. Details: "
+            "tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -2979,7 +3011,10 @@ def _fork_arguments(
                 },
                 "new_pack_id": {
                     "type": "string",
-                    "description": "Optional explicit pack_id slug for the new pack. Auto-derived from pack_id (as \"{pack_id}-fork\") if omitted. Unlike pack_create, an explicitly supplied value that is too long is rejected rather than truncated.",
+                    "description": (
+                        "Optional pack_id of the new pack. Defaults to \"{pack_id}-fork\". A value "
+                        "that is too long is rejected."
+                    ),
                 },
                 "title": {
                     "type": "string",
@@ -2992,6 +3027,41 @@ def _fork_arguments(
             },
             "required": ["pack_id"],
         },
+    },
+    details=(
+        "Copy a public-fork-enabled pack's nodes, edges, sources, and "
+        "vectors into a brand-new pack you own. Vectors are copied raw "
+        "(never re-embedded). Two documented limitations: (1) NOT "
+        "idempotent -- retrying a call that already succeeded creates a "
+        "SECOND pack, it does not resume or dedupe the first; (2) "
+        "reference rewriting only covers exact top-level scalar "
+        "references (e.g. a node's own 'id', a doc's 'source_id'), not "
+        "references nested in a list/dict or held in a non-standard "
+        "key -- anything else is left as-is and counted in the "
+        "response's `unverified_refs`, not silently rewritten. On "
+        "success or partial completion, response is `{\"status\": "
+        "\"ok\"|\"partial\", \"pack_id\", \"forked_from\", "
+        "\"visibility\", \"copied\", \"skipped\", \"errors\", "
+        "\"unverified_refs\", \"registry_status_observed\", "
+        "\"registry_transition_confirmed\"}`; `\"partial\"` additionally "
+        "carries an \"error\" describing what stopped the write phase, "
+        "with \"copied\" reporting the number of logical units this "
+        "call itself confirmed every required leg of (not raw row "
+        "counts). `registry_status_observed` is what a post-write "
+        "registry re-read observed (one of \"ready\"/\"partial\"/"
+        "\"creating\"/\"missing\"/\"unknown\"); `registry_transition_"
+        "confirmed` is true only when that matches the status this "
+        "call was trying to leave behind -- false means the outcome "
+        "could not be verified, not that it failed. In a single "
+        "SQLite store, a versioned pack also gets the current state of "
+        "each version with its revision, sources, and vectors, and "
+        "`copied.versions` gives their number. Past states and past "
+        "revisions are not copied. A reference that the copy cannot "
+        "resolve stops the fork before it writes anything "
+        "(`version_fork_unresolved_reference`)."
+    ),
+    argument_details={
+        "new_pack_id": "Optional explicit pack_id slug for the new pack. Auto-derived from pack_id (as \"{pack_id}-fork\") if omitted. Unlike pack_create, an explicitly supplied value that is too long is rejected rather than truncated.",
     },
     order=17,
     access=AccessTier.WRITE,
@@ -3055,21 +3125,9 @@ def pack_fork(
     "pack_diagnose_residue",
     {
         "description": (
-            "Read-only diagnostic for one of your readable packs (issue #407). "
-            "`content_pack_list`'s node_count=0 only confirms graph nodes are "
-            "absent -- it says nothing about doc_sources, doc_nodes, or vector "
-            "residue, so a ready pack with node_count=0 could be either harmless "
-            "registry hygiene or genuine data-loss residue from a partial write. "
-            "This tool counts all five axes (graph nodes, graph edges, "
-            "doc_sources, doc_nodes, vectors) and reports one of four "
-            "classifications: not_candidate (not a residue candidate at all -- "
-            "unreadable/nonexistent/non-ready, or the graph already has nodes), "
-            "confirmed_empty (every axis confirmed zero -- hygiene, not loss, "
-            "NOT an automatic deletion candidate), content_residue (graph is "
-            "empty but another axis has confirmed data -- potential loss, cause "
-            "not attributed), or incomplete_observation (at least one axis could "
-            "not be counted, so no empty/residue verdict can be trusted yet). "
-            "Never deletes, repairs, or modifies anything."
+            "Check whether a pack without nodes is really empty or lost data in a partial write. "
+            "Counts nodes, edges, sources, documents and vectors. Read-only. Details: "
+            "tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -3082,6 +3140,23 @@ def pack_fork(
             "required": ["pack_id"],
         },
     },
+    details=(
+        "Read-only diagnostic for one of your readable packs (issue #407). "
+        "`content_pack_list`'s node_count=0 only confirms graph nodes are "
+        "absent -- it says nothing about doc_sources, doc_nodes, or vector "
+        "residue, so a ready pack with node_count=0 could be either harmless "
+        "registry hygiene or genuine data-loss residue from a partial write. "
+        "This tool counts all five axes (graph nodes, graph edges, "
+        "doc_sources, doc_nodes, vectors) and reports one of four "
+        "classifications: not_candidate (not a residue candidate at all -- "
+        "unreadable/nonexistent/non-ready, or the graph already has nodes), "
+        "confirmed_empty (every axis confirmed zero -- hygiene, not loss, "
+        "NOT an automatic deletion candidate), content_residue (graph is "
+        "empty but another axis has confirmed data -- potential loss, cause "
+        "not attributed), or incomplete_observation (at least one axis could "
+        "not be counted, so no empty/residue verdict can be trusted yet). "
+        "Never deletes, repairs, or modifies anything."
+    ),
     order=19,
     access=AccessTier.READ,
 )

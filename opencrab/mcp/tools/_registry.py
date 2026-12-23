@@ -17,7 +17,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -83,6 +83,9 @@ class ToolSpec:
     execution_error: Callable[[Exception], dict[str, Any]] | None = None
     # 쓰기 도구가 임베딩할 글을 잠금 앞에서 정하는 함수(#331). ``tool()``의 설명을 본다.
     plan: Callable[..., Any] | None = None
+    # 도구 목록에 싣지 않는 긴 글(#531). ``tool()``의 설명을 본다.
+    details: str | None = None
+    argument_details: dict[str, str] = field(default_factory=dict)
 
 
 def tool(
@@ -94,6 +97,8 @@ def tool(
     writes: bool = False,
     execution_error: Callable[[Exception], dict[str, Any]] | None = None,
     plan: Callable[..., Any] | None = None,
+    details: str | None = None,
+    argument_details: dict[str, str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register `fn` as the handler for MCP tool `name`, with its tools/list schema.
 
@@ -153,7 +158,20 @@ def tool(
     text that the plan misses is embedded under the lock and counted in the
     log line of the request, so a wrong plan costs time, not data. A handler
     that embeds and has no plan holds write.lock for the whole embedding call.
+
+    `details` and `argument_details` (#531) hold the text that is too long for
+    tools/list. A client puts tools/list into the context of the model at each
+    connection, so the descriptions in `schema` are short: what the tool does,
+    and what a caller must know before the first call. A test limits their
+    length. `details` is the full description of the tool. `argument_details`
+    maps the name of a top-level argument to its full description. Only
+    `tool_search` with include_schema=true returns them, in the place of the
+    short text. A tool with one of them ends its short description with
+    "Details: tool_search.". A name that is not in the schema fails at import.
     """
+    unknown = set(argument_details or {}) - set(schema.get("inputSchema", {}).get("properties", {}))
+    if unknown:
+        raise ValueError(f"tool {name!r}: argument_details for unknown argument(s) {sorted(unknown)}")
 
     def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
         if name in _REGISTRY:
@@ -164,7 +182,7 @@ def tool(
             raise ValueError(f"tool {name!r} order={resolved_order} collides with {collision!r}")
         _REGISTRY[name] = ToolSpec(
             name=name, schema=schema, fn=fn, order=resolved_order, access=access, writes=writes,
-            execution_error=execution_error, plan=plan,
+            execution_error=execution_error, plan=plan, details=details, argument_details=argument_details or {},
         )
         return fn
 
@@ -284,6 +302,14 @@ def tool_pool_kind(name: Any, principal: Principal) -> str | None:
     return "write" if spec.writes else "read"
 
 
+def _full_input_schema(spec: ToolSpec) -> dict[str, Any]:
+    """A copy of the tool's inputSchema with the full argument descriptions (#531)."""
+    schema = copy.deepcopy(spec.schema.get("inputSchema", {}))
+    for argument, text in spec.argument_details.items():
+        schema["properties"][argument]["description"] = text
+    return schema
+
+
 def get_tool_catalog(principal: Principal) -> dict[str, Any]:
     """Principal-scoped tool catalog snapshot with a content fingerprint (#135).
 
@@ -293,6 +319,10 @@ def get_tool_catalog(principal: Principal) -> dict[str, Any]:
     ``writes`` flag, which is the cross-process-lock axis and is exposed
     honestly as ``requires_write_lock`` instead (see ``AccessTier``'s
     docstring for why the two must not be conflated).
+
+    ``summary`` is the short description of tools/list. ``description`` and
+    ``inputSchema`` carry the full text (#531), so the fingerprint also moves
+    when only a full text changes.
 
     Raw ``order`` values are deliberately absent from both the entries and
     the fingerprint input: array position already carries determinism, and
@@ -310,8 +340,9 @@ def get_tool_catalog(principal: Principal) -> dict[str, Any]:
     entries = [
         {
             "name": spec.name,
-            "description": spec.schema.get("description", ""),
-            "inputSchema": copy.deepcopy(spec.schema.get("inputSchema", {})),
+            "summary": spec.schema.get("description", ""),
+            "description": spec.details or spec.schema.get("description", ""),
+            "inputSchema": _full_input_schema(spec),
             "access": spec.access.value,
             "requires_write_lock": spec.writes,
         }
