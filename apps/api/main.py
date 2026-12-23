@@ -18,6 +18,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, st
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     AfterValidator,
@@ -47,6 +48,7 @@ from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import close_quietly, write_lock
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
+from opencrab.observability.error_origin import OperatorActionError, type_or_action
 from opencrab.ontology.builder import (
     GRAPH_WRITE_NOT_CONFIRMED,
     OntologyBuilder,
@@ -66,6 +68,7 @@ from opencrab.services.pack_selection import (
     resolve_packs,
     validate_pack_family,
 )
+from opencrab.stores._pg_data_dir import DataDirMismatchError
 from opencrab.stores._single_file import (
     REFUSED_GRAPH_UNAVAILABLE,
     REFUSED_PACK_CHANGED,
@@ -583,6 +586,12 @@ async def _invalid_request(request: Request, exc: RequestValidationError) -> Res
     return await request_validation_exception_handler(request, RequestValidationError(errors))
 
 
+@app.exception_handler(OperatorActionError)
+async def _operator_must_act(_request: Request, exc: OperatorActionError) -> Response:
+    """The server cannot do this write until its operator acts (#947). The text is a constant of this codebase."""
+    return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"detail": str(exc)})
+
+
 def get_context() -> ApiContext:
     return app.state.context
 
@@ -1031,7 +1040,9 @@ def _refused_write(code: int, error: str, stores: Any) -> HTTPException:
 
 
 def _is_unavailable(state: Any) -> bool:
-    return isinstance(state, str) and (state == "unavailable" or state.startswith("unavailable ("))
+    """A refused data directory counts too (#947). The request is good, and only the operator can end the refusal."""
+    return isinstance(state, str) and (
+        state == "unavailable" or state.startswith(("unavailable (", f"error: {DataDirMismatchError.__name__}:")))
 
 
 def _write_not_confirmed(receipt: dict[str, Any]) -> HTTPException:
@@ -1065,6 +1076,7 @@ def _source_not_confirmed(receipt: dict[str, Any]) -> HTTPException:
         return _refused_write(status.HTTP_409_CONFLICT, _PACK_CHANGED, stores)
     failed = any(
         isinstance(state, str) and state.startswith("error:") and state != "error: rolled back"
+        and not _is_unavailable(state)
         for state in stores.values()
     )
     unavailable = any(_is_unavailable(stores.get(key)) for key in ("graph", "documents"))
@@ -1094,7 +1106,7 @@ def _write_raised(source: str, exc: Exception) -> HTTPException:
         return _refused_write(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), {})
     refused = isinstance(exc, (GraphSchemaMigrationRequired, GraphWriteUnavailable))
     name = type(exc).__name__
-    state = f"unavailable ({name})" if refused else f"error: {name}"
+    state = f"unavailable ({name})" if refused else f"error: {type_or_action(exc)}"
     if source == "ingest":
         return _source_not_confirmed({"stores": {"documents": state}})
     return _write_not_confirmed({"stores": {"graph": state}})

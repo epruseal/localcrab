@@ -135,6 +135,7 @@ import sys
 from typing import Any
 
 from opencrab.stores._graph_common import IDENT_RE
+from opencrab.stores._pg_data_dir import require_data_dir
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -922,6 +923,7 @@ def repair(engine: Any, table: str, backup_to: str | None) -> list[dict[str, Any
     with engine.connect() as conn:
         trans = conn.begin()
         try:
+            require_data_dir(conn)
             expected = conn.execute(text(_count_sql(table))).scalar()
             rows = conn.execute(text(_repair_sql(table))).mappings().all()
             if len(rows) != expected:
@@ -998,6 +1000,7 @@ def rollback(engine: Any, table: str, snapshot: dict[str, Any]) -> dict[str, str
             host = engine.url.host
             port = engine.url.port if engine.url.port is not None else 5432
             validate_snapshot_signature(snapshot, table, database, host, port, schema)
+            require_data_dir(conn)
             for row in snapshot["rows"]:
                 node_id = row["node_id"]
                 res = conn.execute(
