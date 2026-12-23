@@ -36,12 +36,11 @@ from opencrab.pack.ownership import record_pack_write
 from opencrab.pack.write_gate import (
     EDGE_STAMPED,
     NODE_STAMPED,
-    IdentityWriteRejectedError,
     authorize,
     authorize_create_load,
     authorize_fork_copy,
     edge_identity_conflict,
-    identity_reject_message,
+    identity_rejection,
     node_identity_conflict,
     resolved_endpoint_pack_conflict,
     stamp,
@@ -52,6 +51,7 @@ from opencrab.stores._single_file import (
     PackWriteRejectedError,
     RollbackOnlyError,
     is_single_file,
+    refused_field,
 )
 from opencrab.stores.sql_store import SQLStore, shared_write_unit
 from opencrab.versions.owned import reject_reserved
@@ -392,7 +392,7 @@ class OntologyBuilder:
             space=space, node_type=node_type, node_id=node_id, pack_id=pack_id,
         )
         if reason:
-            raise IdentityWriteRejectedError(identity_reject_message("node", node_id, reason))
+            raise identity_rejection("node", node_id, reason)
 
         required = [self._neo4j, self._mongo, self._sql]
         if self._vec is not None:
@@ -463,12 +463,13 @@ class OntologyBuilder:
                         for key, status in stores.items():
                             if store_write_succeeded({key: status}, key):
                                 stores[key] = "error: rolled back"
-            except PackWriteRejectedError:
+            except PackWriteRejectedError as exc:
                 return {
                     "node_id": node_id, "space": space, "node_type": node_type,
                     "properties": props, "receipt_id": f"rcpt_{uuid.uuid4().hex[:12]}",
                     "receipt_ts": now_iso(),
                     "stores": {key: "error: rolled back" for key in ("graph", "docs", "sql", "audit", "vector")},
+                    **refused_field(exc),
                 }
             except RollbackOnlyError:
                 if output is None:
@@ -852,12 +853,13 @@ class OntologyBuilder:
                                 output["stores"][key] = "error: rolled back"
                         if output["stores"].get("docs") == "audited":
                             output["stores"]["docs"] = "error: rolled back"
-            except PackWriteRejectedError:
+            except PackWriteRejectedError as exc:
                 return {
                     "from": {"space": from_space, "id": from_id},
                     "relation": relation, "to": {"space": to_space, "id": to_id},
                     "receipt_id": f"rcpt_{uuid.uuid4().hex[:12]}", "receipt_ts": now_iso(),
                     "stores": {key: "error: rolled back" for key in ("graph", "docs", "sql")},
+                    **refused_field(exc),
                 }
             except RollbackOnlyError:
                 if output is None:
@@ -987,9 +989,7 @@ class OntologyBuilder:
                     self._neo4j, endpoint_type, endpoint_id, pack_id
                 )
                 if reason:
-                    raise IdentityWriteRejectedError(
-                        identity_reject_message("edge", endpoint_id, reason)
-                    )
+                    raise identity_rejection("edge", endpoint_id, reason)
 
         # The edge's own slot, keyed by the backend's upsert conflict key --
         # which is (from_type, from_id, relation, to_type, to_id), the REAL
@@ -1004,7 +1004,7 @@ class OntologyBuilder:
                 relation=relation, to_type=to_type, to_id=to_id, pack_id=pack_id,
             )
             if reason:
-                raise IdentityWriteRejectedError(identity_reject_message("edge", from_id, reason))
+                raise identity_rejection("edge", from_id, reason)
 
         # --- Graph write ---
         if missing:

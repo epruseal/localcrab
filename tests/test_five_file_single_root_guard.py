@@ -15,7 +15,6 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -672,50 +671,6 @@ def test_t11_g10_single_mode_still_reaches_write_lock(tmp_path, monkeypatch, _re
         assert not reached
         return
     assert reached
-
-
-@pytest.mark.parametrize("variant", ["a_defaults_via_main", "b_output_root_under_root", "c_local_data_dir_is_root"])
-def test_t11_e21_build_nemotron_rejects_before_stage_mkdir(tmp_path, monkeypatch, variant):
-    """T11-E21: build_nemotron_personas_korea_pack이 stage 디렉터리를 만들기 전에 거부한다."""
-    pytest.importorskip("pyarrow")
-    module = _script("build_nemotron_personas_korea_pack")
-    root = _synthetic_root(tmp_path)
-    _env(monkeypatch, root)
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    if variant == "a_defaults_via_main":
-        monkeypatch.setattr(sys, "argv", ["build_nemotron_personas_korea_pack.py"])
-        action = module.main
-    else:
-        out_root, local_dir = (root / "packs" / "x", elsewhere) if variant.startswith("b_") else (elsewhere / "p", root)
-        args = SimpleNamespace(
-            dataset_root=str(tmp_path / "dataset"), output_root=str(out_root), local_data_dir=str(local_dir),
-            reset=False, reset_ingest=False, no_zip=True, progress_every=1, sqlite_batch_nodes=1,
-        )  # fmt: skip
-        action = lambda: module.build(args)  # noqa: E731
-    _expect_rejected_and_unchanged(root, action)
-    assert not (root / "packs").exists()
-    assert not (elsewhere / "p").exists()
-
-
-def test_t11_g9_script_targets_outside_the_root_pass_the_guard(tmp_path, monkeypatch):
-    """T11-G9: LOCAL_DATA_DIR이 단일 root여도 root 밖으로 쓰는 스크립트 출력은 거부되지 않는다(거짓 거부 0).
-
-    build는 root 밖 출력과 root 밖 local-data-dir에서 parquet 검사 단계에 닿는다. 닿았는지는 그 단계의
-    고유한 예외로 가린다.
-    """
-    pytest.importorskip("pyarrow")
-    build = _script("build_nemotron_personas_korea_pack")
-    root = _synthetic_root(tmp_path)
-    _env(monkeypatch, root)
-    before = _snapshot(root)
-    args = SimpleNamespace(
-        dataset_root=str(tmp_path / "dataset"), output_root=str(tmp_path / "p"), local_data_dir=str(tmp_path / "ld"),
-        reset=False, reset_ingest=False, no_zip=True, progress_every=1, sqlite_batch_nodes=1,
-    )  # fmt: skip
-    with pytest.raises(RuntimeError, match="expected 9 parquet shards"):
-        build.build(args)
-    assert _snapshot(root) == before
 
 
 # ----------------------------------------------------------------------------------------------

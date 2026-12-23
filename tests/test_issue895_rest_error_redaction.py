@@ -501,7 +501,7 @@ def test_foreign_lookup_failure_receipt_carries_type_name(stack_client, monkeypa
 
 
 @pytest.mark.parametrize("route", ["rest", "pack_ingest"])
-def test_foreign_graph_write_failure_receipt_carries_type_name(stack_client, monkeypatch, route):
+def test_foreign_graph_write_failure_receipt_carries_no_store_text(stack_client, monkeypatch, route):
     from opencrab.common.graph_identity import GraphWriteUnavailable
     from opencrab.mcp.tools import pack as pack_tools
 
@@ -510,12 +510,13 @@ def test_foreign_graph_write_failure_receipt_carries_type_name(stack_client, mon
     monkeypatch.setattr(stores["graph"], "upsert_node", _ForeignStoreError(GraphWriteUnavailable(f"stored {secret}")))
     if route == "rest":
         response = test_client.post("/api/ingest", json={"text": "body", "source_id": "src895"})
-        assert response.status_code == 200, response.text
-        text = response.json()["stores"]["graph"]
+        assert response.status_code == 503, response.text
+        text = response.json()["detail"]["stores"]["graph"]
+        assert text == "unavailable (the graph refuses all writes)"
     else:
         result = pack_tools.pack_ingest("pack-a", text="body", source_id="src895", text_as_node=False)
         text = result["stores"]["graph"]
-    assert text == "error: GraphWriteUnavailable"
+        assert text == "error: GraphWriteUnavailable"
     assert secret not in text
 
 

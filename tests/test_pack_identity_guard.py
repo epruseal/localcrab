@@ -44,6 +44,7 @@ def _ctx(graph, **overrides):
     chroma = MagicMock()
     chroma.available = True
     chroma.get_by_id.return_value = None
+    mongo.has_pack_rows.return_value = chroma.has_pack_rows.return_value = False
     ctx = {
         "neo4j": graph,
         "mongo": mongo,

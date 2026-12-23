@@ -266,8 +266,8 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | **분석** | `ontology_impact` | I1–I7 임팩트 분석 |
 | | `ontology_lever_simulate` | 레버 조정 시 하위 outcome 변화 시뮬레이션 |
 | **콘텐츠 팩** | `content_pack_list` | 적재된 팩 목록 (노드 수, 타이틀, 소유 여부, 만든 때와 마지막 주입, 변경 시각) |
-| | `pack_create` | 팩 신규 생성 + 노드·엣지·텍스트 인제스트. 내용 적재가 끝난 뒤에만 읽힌다. 도중에 끊기면 같은 요청으로 잇는다(PostgreSQL은 운영자가 지운 뒤 다시 만든다) |
-| | `pack_ingest` | 기존 팩에 노드, 엣지, 텍스트 추가. `create_if_missing=true`이면 없는 팩을 요청한 `pack_id` 그대로 비공개로 만들고 같은 호출에서 적재. 자기 ready 팩이 이미 있으면 그 팩에 적재하고, 내용 없이 부르면 `no content provided`. 다른 소유자의 팩(삭제 대기 포함), 미완성 팩(같은 요청으로 끊긴 자기 팩은 이어서 끝낸다. PostgreSQL 제외), 등록되지 않은 그래프 내용이 남은 id, 잘못된 id, 유효한 내용 없이 없는 팩을 요청한 호출에는 팩을 만들지 않고 아무것도 쓰지 않으며 플래그 없는 호출과 같은 응답(not-found, 다른 소유자의 공개 ready 팩은 `PACK_NOT_WRITABLE`) |
+| | `pack_create` | 팩 신규 생성 + 노드·엣지·텍스트 인제스트. 내용 적재가 끝난 뒤에만 읽힌다. 도중에 끊기면 같은 요청으로 잇는다(PostgreSQL은 운영자가 지운 뒤 다시 만든다). 요청한 `pack_id`가 쓰이고 있거나 그 id의 내용이 어느 저장소에든 남아 있으면 임의 접미사를 붙인 id로 만든다. 저장소를 읽지 못해 이를 확인할 수 없으면 만들지 않는다 |
+| | `pack_ingest` | 기존 팩에 노드, 엣지, 텍스트 추가. `create_if_missing=true`이면 없는 팩을 요청한 `pack_id` 그대로 비공개로 만들고 같은 호출에서 적재. 자기 ready 팩이 이미 있으면 그 팩에 적재하고, 내용 없이 부르면 `no content provided`. 다른 소유자의 팩(삭제 대기 포함), 미완성 팩(같은 요청으로 끊긴 자기 팩은 이어서 끝낸다. PostgreSQL 제외), 등록되지 않은 내용이 남은 id, 잘못된 id, 유효한 내용 없이 없는 팩을 요청한 호출에는 팩을 만들지 않고 아무것도 쓰지 않으며 플래그 없는 호출과 같은 응답(not-found, 다른 소유자의 공개 ready 팩은 `PACK_NOT_WRITABLE`) |
 | | `pack_publish` | 팩 가시성 설정 (소유자 전용: private / public-read / public-fork) |
 | | `pack_fork` | 공개-fork 팩의 노드·엣지·소스·벡터를 재임베딩 없이 새 팩으로 복사. 단일 SQLite와 판본을 설치한 PostgreSQL(#882)의 판본 팩은 판본마다 현재 상태와 그 개정본·원문·벡터를 새 순번으로 복사하고 `copied.versions`로 센다. 과거 상태와 과거 개정본은 복사하지 않는다. 풀리지 않는 판본 참조는 쓰기 전에 `version_fork_unresolved_reference`로 거부한다 (#844) |
 | | `pack_diagnose_residue` | 읽기 전용 진단: `content_pack_list`의 `node_count=0`이 데이터 유실 잔재인지 무해한 등록부 흔적인지 그래프·문서·벡터 5축을 세어 4분류로 판정 (#407) |
@@ -359,7 +359,7 @@ export OPENAI_API_BASE="http://embed-host-1:1234/v1,http://embed-host-2:1234/v1"
 
 **`pgvector`** (`STORAGE_MODE=pg`에서 자동 선택): PostgreSQL 확장. HNSW 인덱스
 (`m=16, ef_construction=64`, 쿼리 시 `hnsw.ef_search=PG_EF_SEARCH` 기본 500)로
-전역 검색도 179,784건 전량 실측 p95 24.61ms — sqlite-vec의 binary 2단계 같은 별도 가속이 불필요.
+전역 검색도 약 18만 벡터 전량 실측 p95 24.61ms — sqlite-vec의 binary 2단계 같은 별도 가속이 불필요.
 `pip install ".[pg]"` 필요. `STORAGE_MODE!=pg`에서도 `VECTOR_BACKEND=pgvector`를
 명시하면 벡터만 PG로 보낼 수 있습니다. 설계와 실측: `docs/vector-backends.md` pgvector 절.
 
@@ -428,7 +428,7 @@ opencrab serve
 | `LOG_LEVEL` | `INFO` | `opencrab serve --transport http`와 REST 앱의 로그 수준 |
 | `MCP_HTTP_HOST` | `127.0.0.1` | `serve --transport http`의 기본 바인드 주소(`--host`가 덮는다) |
 | `MCP_HTTP_PORT` | `8765` | `serve --transport http`의 기본 포트(`--port`가 덮는다) |
-| `MCP_HTTP_SHUTDOWN_TIMEOUT` | `70.0` | `serve --transport http`가 정지 신호 뒤 실행 중인 요청을 기다리는 상한(초). 그 뒤의 정리(최대 10초)와 더한 값을 서비스 관리자의 정지 시한보다 작게 둔다. [종료 순서](docs/issue-932-http-shutdown.md) |
+| `MCP_HTTP_SHUTDOWN_TIMEOUT` | `70.0` | `serve --transport http`와 `python -m apps.api.main`이 정지 신호 뒤 실행 중인 요청을 기다리는 상한(초). uvicorn CLI로 띄우면 `--timeout-graceful-shutdown`을 직접 준다. 그 뒤의 정리(최대 10초)와 더한 값을 서비스 관리자의 정지 시한보다 작게 둔다. [종료 순서](docs/issue-932-http-shutdown.md) |
 | `MCP_SERVER_NAME` | `opencrab` | MCP `serverInfo`에 보이는 서버 이름 |
 | `MCP_SERVER_VERSION` | `2.0.0` | MCP `serverInfo`에 보이는 서버 버전 |
 | `MCP_PROTOCOL_VERSIONS` | _(비어 있음 = 내장 버전 전부)_ | `/mcp`(stdio 서버도 같다)가 받을 프로토콜 버전을 내장 집합의 부분집합으로 제한한다(쉼표 구분). 모르는 버전은 기동을 거부한다. [docs/mcp-protocol-compat.md](docs/mcp-protocol-compat.md) |
@@ -586,7 +586,7 @@ opencrab/
 apps/             REST 앱(`apps/api`)과 웹(`apps/web`)
 scripts/          운영, 이관, 진단 스크립트(마이그레이션 도구 포함)
 packaging/        Agent Plugin 패키징
-requirements/     선택 기능 의존성(`localcrab-media.txt`, `localcrab-pack-build.txt`)
+requirements/     선택 기능 의존성(`localcrab-media.txt`)
 server/           배포 진입점 어댑터(`server.api:app`이 `apps.api.main`의 `app`을 노출)
 tests/            시험
 crabharness/

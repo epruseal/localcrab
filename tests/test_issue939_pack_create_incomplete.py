@@ -843,16 +843,23 @@ class TestPartialContentIsAToolFailure:
 
     @pytest.mark.parametrize("era", ERAS)
     @pytest.mark.parametrize("lost", ["a store failed", "no store has the text"])
-    def test_unsaved_raw_text(self, env, era, lost):
+    def test_unsaved_raw_text(self, env, era, lost, monkeypatch):
         """``text_as_node=false`` writes the text through ``write_source``."""
         arguments = {"title": "Pack 939", "text": "body 939", "text_as_node": False}
         if lost == "a store failed":
             status = "error: RuntimeError"
         else:
             # The source id is too long for a graph node, and no other store is available.
+            # The document store fails after the check for leftover content: a store that
+            # is down before the check stops the creation without a registry row (#920).
             arguments["pack_id"] = "p" * 227
             status = "unavailable"
-            env.docs._available = False
+
+            def last_answer(pack_id):
+                env.docs._available = False
+                return False
+
+            monkeypatch.setattr(env.docs, "has_pack_rows", last_answer)
         env.ctx["hybrid"].ingest.return_value = {"stores": {"chromadb": status}, "vector_id": None}
         result = self._rpc(env, era, arguments)
         body = json.loads(result["content"][0]["text"])

@@ -29,6 +29,14 @@ export class ApiError extends Error {
   }
 }
 
+/** The text of an error `detail`. The API sends a string, an object with an
+ *  `error` text (a write that no store confirmed), or a list (invalid input). */
+function detailText(detail: unknown): string | undefined {
+  if (typeof detail === 'string') return detail
+  const error = (detail as { error?: unknown } | null | undefined)?.error
+  return typeof error === 'string' ? error : undefined
+}
+
 /** Shared request path for every authenticated JSON call: performs the
  *  fetch, classifies failures into UnauthorizedError/ApiError, and returns
  *  the parsed body on success. Keeping this in one place is what lets
@@ -54,7 +62,7 @@ async function requestJson(
   }
   if (!r.ok) {
     const body = await r.json().catch(() => ({}))
-    const detail = (body as { detail?: string }).detail
+    const detail = detailText((body as { detail?: unknown } | null)?.detail)
     if (r.status === 401) throw new UnauthorizedError(detail || 'Unauthorized')
     throw new ApiError(detail || `Request failed (${r.status})`)
   }

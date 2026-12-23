@@ -6,7 +6,7 @@
 
 교환 포맷(`{nodes,edges,chunks}.jsonl` 3파일)은 팩을 **만드는 쪽**(생산자)과 그 팩을 **읽어 스토어에 반영하는 쪽**(적재기)이 공유하는 계약이다. 이 계층이 만들어지기 전에는 생산자와 소비자가 서로 다른 리포지토리에 있어 아무도 둘을 대조하지 못했고, 그 결과 실제로 두 번의 사고가 났다.
 
-1. 노드 커스텀 필드 91만 건이 라이브에 도달하지 못했다 — 생산자는 필드를 노드 최상위에 펼쳤는데 소비자는 중첩 `properties`만 읽었다. 어느 게이트도 이 불일치를 잡지 못했다.
+1. 많은 노드 커스텀 필드가 라이브에 도달하지 못했다 — 생산자는 필드를 노드 최상위에 펼쳤는데 소비자는 중첩 `properties`만 읽었다. 어느 게이트도 이 불일치를 잡지 못했다.
 2. 엣지 방향 정규화 규칙이 생산 쪽에 없어서, 파일과 라이브의 엣지 수가 다를 때 그게 유실인지 정상인지 판정하려면 스토어 스키마를 역공학해야 했다.
 
 계약(포맷 정의)·생산자(빌더)·정규화(해석)·소비자(적재기)를 한 패키지로 모으면 빌드부터 적재까지 하나의 스위트로 왕복 검증할 수 있다. 이것이 이 계층의 존재 이유다.
@@ -40,7 +40,6 @@ JSONL text writers open their output with `newline="\n"`. This preserves LF as t
 | `assembler.py` `_write_jsonl` | assembled Pack files | `Path.write_text(newline="\n")` |
 | `neo4j_export.py` | Neo4j ingest file | `newline="\n"` |
 | `cloud.py` `jsonl_bytes` | ZIP JSONL entries | `jsonl_bytes` encodes StringIO content as UTF-8 bytes; no file text translation applies |
-| `build_nemotron_personas_korea_pack.py` | staged graph, evidence, and ingest files | `newline="\n"` |
 | `reconcile_doc_graph_nodes.py` `RecordWriter` | reconciliation run record | `newline="\n"` |
 | `repair_store_mismatch_499.py` `Progress` and `publish_run` | repair progress record, candidate file | `newline="\n"`; `publish_run` writes encoded bytes, so no text translation applies |
 
@@ -436,8 +435,7 @@ Python 술어와 SQL 조각을 같은 정의에서 낸다. 두 벌로 두면 갈
 
 다섯 파일과 PG의 `delete_pack`은 graph, doc, vector 스토어를 따로 커밋한다. 크로스 스토어 단일
 트랜잭션이 없다. 중간에 죽으면 일부 축만 지워진 채 남는데, `opencrab/pack/delete_journal.py`
-가 그 상태를 원자적 파일(임시파일 + fsync + `os.replace`, `opencrab-dump` #61 rename
-저널과 동형)로 기록하고 다음 실행이 읽어 판단하게 한다.
+가 그 상태를 원자적 파일(임시파일 + fsync + `os.replace`)로 기록하고 다음 실행이 읽어 판단하게 한다.
 
 **계약은 명시-확인 전용이다. 자동 재개는 없다.**
 
@@ -986,18 +984,8 @@ evidence 노드는 같은 id의 청크를 가져야 하고, 같은 id의 evidenc
 resource id와 같으면 같은 원소로 뭉쳐 dedup이 **과소** 방향으로만 틀어진다(과다
 계수는 없다).
 
-측정(2026-08-12, `by-pack` 129팩 전수 재채점 — `grade_pack` 대상은 그 중 128팩뿐이다,
-아래 "129/128 구분" 참고):
-
-| 팩 | 이전 | 이후 |
-|---|---|---|
-| claude | 68 | 88 |
-| codex | 71 | 90 |
-| fable-mac | 71 | 91 |
-| fable-rpi | 73 | 93 |
-| openclaw | 71 | 91 |
-
-이 5팩만 바뀌었다. 나머지 123팩은 diff 0.
+측정(2026-08-12, `by-pack`에서 채점할 수 있는 모든 팩을 다시 채점): 청크의 `source`가 결측이고 `document_id`가
+resource를 가리키는 대화 기록 팩만 점수가 올랐다. 나머지 팩은 diff 0이다.
 
 재현(이 커밋의 `score.py`와 임의 이전 커밋을 대조):
 ```
@@ -1015,12 +1003,11 @@ for d in sorted(root.iterdir()):
 
 pytest 대상: `tests/test_pack_gates_score.py`의 `TestSourceCoverageResourceFallback`.
 
-### 129/128 구분
+### 채점하지 못하는 팩
 
-`by-pack`에는 팩 디렉터리가 129개 있지만 `grade_pack`이 판정을 내는 것은 128개뿐이다
-— `honda-parts-vision`은 `nodes.jsonl`이 없어 `grade_pack`이 `None`을 돌려준다
+팩 디렉터리에 `nodes.jsonl`도 그 분할 파일도 없거나 읽을 노드가 하나도 없으면 `grade_pack`은 `None`을 돌려준다
 (`None`은 "검사 불가"이지 "0점"이 아니다, `TestMissingNodesFileIsNotAVerdict` 참고).
-"128팩 전수"라는 표현이 이 문서·커밋 메시지에 나오면 이 1건이 빠진 수라는 뜻이다.
+전수 채점의 팩 수를 셀 때는 이런 디렉터리를 빼고 센다.
 
 ## 검출력 측정 — 계약 테스트가 실제로 무엇을 잡는가
 
