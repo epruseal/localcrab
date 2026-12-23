@@ -377,6 +377,27 @@ def test_version_writes(env):
 
 
 @pg
+def test_a_fork_of_a_pack_with_versions_reserves_nothing(env):
+    """This fork has its own reservation. A row that it leaves cannot be finished from this directory."""
+    from opencrab.versions import entry
+
+    if not env.installed:
+        pytest.skip("no version tables")
+    first_pack(env)
+    done = entry.record(batch(law_item(), pack=PACK), graph=env.graph, docs=env.docs, vec=env.vec, sql=env.sql,
+                        principal=env.principal, channel="mcp")
+    assert done["seq"] == 1
+    before = rows(env)
+    use(env, env.b)
+    assert HINT in json.dumps(call(env, "pack_fork", pack_id=PACK))
+    assert rows(env) == before
+    use(env, env.a)
+    answer = call(env, "pack_fork", pack_id=PACK)
+    assert answer["status"] == "ok", answer
+    assert env.q("SELECT count(*) FROM versions") == [(2,)]
+
+
+@pg
 def test_the_vector_repair_script(env):
     from scripts import repair_pgvector_legacy_none_owner as script
 
