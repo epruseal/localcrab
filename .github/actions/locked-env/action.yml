@@ -1,0 +1,24 @@
+# uv.lock에 고정한 판으로 .venv를 만들고 PATH 앞에 둔다(이슈 #855). 새 판이 나와도 PR CI의 결과가 바뀌지 않는다.
+# 잠금 밖 설치는 agent-plugin.yml의 wheel-install이 시험한다. 갱신 절차는 docs/gate-recipes.md 1절에 있다.
+name: Locked environment
+description: Install the project and the given extras from uv.lock into .venv
+
+inputs:
+  extras:
+    description: uv sync의 --extra 인자
+    default: --extra dev --extra pg
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install locked dependencies
+      shell: bash
+      run: |
+        pip install --quiet uv
+        uv sync --locked --python "$(which python)" ${{ inputs.extras }}
+        echo "$PWD/.venv/bin" >> "$GITHUB_PATH"

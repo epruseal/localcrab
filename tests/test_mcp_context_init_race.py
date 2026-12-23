@@ -41,8 +41,6 @@ def isolated_context(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("STORAGE_MODE", "local")
     config_mod.get_settings.cache_clear()
-    # The chroma shared flock is a cross-process concern (#140/#141) and not
-    # what this module measures.
     tools_mod._context.clear()
     try:
         yield

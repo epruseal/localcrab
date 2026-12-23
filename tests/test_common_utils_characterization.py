@@ -178,7 +178,7 @@ def test_dedupe_mark_seen_writes_aware_timestamps(tmp_path):
 
 
 # ===========================================================================
-# 2. file_sha256 family (4 implementations)
+# 2. file_sha256 family (3 names)
 # ===========================================================================
 
 # Golden digests for known content (verified against hashlib directly).
@@ -190,15 +190,10 @@ _SHA256_BIG = "87fdbc9d8a44bce194d4cc22e90e6c21dd71179b6ecd0ac1c2af0b34b85e2e18"
 
 
 def _file_sha256_impls():
-    """Return {label: callable(Path) -> str} for all 4 implementations.
-
-    Three live in importable packages; one lives in scripts/ which is not a
-    package, so it is loaded by file path (with a stubbed pyarrow for the
-    nemotron builder which imports pyarrow.parquet at module load).
+    """Return {label: callable(Path) -> str} for all 3 names.
     """
     # media/pack now delegate to the shared ``file_sha256`` (re-exported into
-    # each module namespace via import). The scripts/ impl still ships its
-    # own ``sha256_file``.
+    # each module namespace via import).
     from opencrab.media.image_context import file_sha256 as image_sha
     from opencrab.media.ocr import file_sha256 as ocr_sha
     from opencrab.pack.assembler import file_sha256 as assembler_sha
@@ -209,25 +204,6 @@ def _file_sha256_impls():
         "assembler._sha256": assembler_sha,
     }
 
-    # build_nemotron_personas_korea_pack.sha256_file — imports pyarrow.parquet
-    # at module scope, which is not installed; stub it so the module loads.
-    stub_pa = types.ModuleType("pyarrow")
-    stub_paq = types.ModuleType("pyarrow.parquet")
-    saved = {k: sys.modules.get(k) for k in ("pyarrow", "pyarrow.parquet")}
-    sys.modules["pyarrow"] = stub_pa
-    sys.modules["pyarrow.parquet"] = stub_paq
-    try:
-        nemotron_mod = _load_module_from_path(
-            "_char_build_nemotron", SCRIPTS_DIR / "build_nemotron_personas_korea_pack.py"
-        )
-        impls["build_nemotron.sha256_file"] = nemotron_mod.sha256_file
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = v
-
     return impls
 
 
@@ -236,12 +212,11 @@ def sha256_impls():
     return _file_sha256_impls()
 
 
-def test_file_sha256_has_four_implementations(sha256_impls):
+def test_file_sha256_has_three_names(sha256_impls):
     assert set(sha256_impls) == {
         "image_context._sha256",
         "ocr._sha256",
         "assembler._sha256",
-        "build_nemotron.sha256_file",
     }
 
 
@@ -274,7 +249,7 @@ def test_file_sha256_binary_all_bytes(tmp_path, sha256_impls):
 
 
 def test_file_sha256_all_impls_agree(tmp_path, sha256_impls):
-    """The four implementations are byte-for-byte equivalent on arbitrary data."""
+    """The three names give the same digest for arbitrary data."""
     p = tmp_path / "mixed.dat"
     p.write_bytes(b"\x00\x01mixed \xed\x95\x9c\xea\xb8\x80 content" * 1000)
     results = {label: fn(p) for label, fn in sha256_impls.items()}
@@ -593,33 +568,3 @@ def test_parse_props_broken_json_returns_empty(parse_impls):
 # ===========================================================================
 # 7. EMBEDDING_FUNCTION_NAME == "kure_v1" (3 sources)
 # ===========================================================================
-
-
-def test_embedding_function_name_constant_matches():
-    """The shared ``EMBEDDING_FUNCTION_NAME`` constant is "kure_v1" and is
-    re-exported into both embedding modules' namespaces via import."""
-    from opencrab.stores.llamacpp_embedding import (
-        EMBEDDING_FUNCTION_NAME as llama_name,  # noqa: N811
-    )
-    from opencrab.stores.openai_embedding import EMBEDDING_FUNCTION_NAME as oai_name  # noqa: N811
-
-    assert oai_name == "kure_v1"
-    assert llama_name == "kure_v1"
-
-
-def test_embedding_name_method_returns_kure_v1():
-    """All three EF .name() methods return the same "kure_v1" string.
-
-    Constructors are I/O-free (no network/model load at construction time), so
-    we can instantiate directly. Resilient delegates to primary.name()."""
-    from opencrab.stores.llamacpp_embedding import LlamaCppEmbeddingFunction
-    from opencrab.stores.openai_embedding import OpenAIEmbeddingFunction
-    from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
-
-    oai = OpenAIEmbeddingFunction(api_base="http://localhost/v1", model="kure")
-    llama = LlamaCppEmbeddingFunction(gguf_path="/nonexistent/model.gguf")
-    resilient = ResilientEmbeddingFunction(primary=oai, fallback=llama)
-
-    assert oai.name() == "kure_v1"
-    assert llama.name() == "kure_v1"
-    assert resilient.name() == "kure_v1"

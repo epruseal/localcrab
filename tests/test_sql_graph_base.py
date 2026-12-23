@@ -1050,7 +1050,7 @@ def test_count_exported_nodes_query_uses_space_index_not_full_scan():
 def test_search_nodes_keyword_pushed_ahead_of_any_scan_cap():
     """issue #86: HybridQuery.keyword_search used to call
     ``export_nodes(limit=_BM25_NODE_LIMIT)`` (50,000) and search only THOSE
-    rows in Python -- on a 252k-row corpus, ~80% of nodes were silently
+    rows in Python -- on a much larger corpus, the other nodes were silently
     unreachable by keyword search. This is #54's limit-before-filter class
     applied to the keyword predicate instead of pack_id/space.
 

@@ -11,7 +11,7 @@ doc_sources id 도 아닌 집합이다.
 
 - 증분 마감: 벡터 삭제 실패, 저장소 변경 호출 모든 지점의 중단, 확인할 수 없는 백엔드, 공유
   id, 열거 불가 백엔드(계약이 적은 불가피 조건), 백엔드 갈래 판정.
-- 팩 삭제: 벡터 축 실패, 모든 지점의 중단, 미가용 백엔드, 삭제 뒤 생존(chroma).
+- 팩 삭제: 벡터 축 실패, 모든 지점의 중단, 미가용 백엔드.
 
 모든 시험은 입력에 남은 행과 다른 팩의 행이 바뀌지 않는지(대조군)를 함께 본다. 저장소와 판정
 방식은 r20(#636)과 같다. 실 SQLite 그래프, 문서, 등록부와 파일 DB 벡터 테이블을 쓰고 판정은 별도
@@ -29,7 +29,7 @@ from opencrab.auth import Principal, principal_scope
 from opencrab.ontology.builder import OntologyBuilder
 from opencrab.pack import delete_journal
 from opencrab.pack import load as pack_load
-from tests.test_pack_load import _LIVE_TEST_USER, _FakeChromaVec, _RecordingVec, _write_jsonl
+from tests.test_pack_load import _LIVE_TEST_USER, _RecordingVec, _write_jsonl
 from tests.test_pack_load_r20_finalize_doc_first import (
     APPLIED_EDGES,
     KEEP_CHUNKS,
@@ -551,42 +551,3 @@ def test_delete_pack_interruption_at_every_point_leaves_no_ownerless_vector(env,
         finally:
             sc.close()
     assert window_seen, "순회가 벡터 삭제 뒤 그래프 노드 삭제 전 지점을 거치지 않았다"
-
-
-def test_delete_pack_chroma_survivor_keeps_the_vector_axis_open(env, monkeypatch, caplog):
-    """받아들임 기준 1, 2. 삭제 뒤 재조회에서 생존이 확인되면 벡터 축은 done 이 아니다.
-
-    chroma 의 delete 는 예외 없이 일부를 남길 수 있다. 그 축을 done 으로 두면 그래프 노드와
-    doc_sources 축이 진행해 소유 행 없는 벡터가 남는다.
-    """
-    sc = _VecScenario(env / "t")
-    monkeypatch.setenv("LOCAL_DATA_DIR", str(sc.root))
-    try:
-        before_other = sc.other_rows()
-        initial = sc.pack_rows()
-        chroma = _FakeChromaVec({**{i: PACK for i in initial["vectors"]},
-                                 **{i: OTHER for i, _p in before_other["vectors"]}})
-        chroma._collection.lossy_delete_ids = {"s1"}
-
-        def chroma_ids(pack):
-            return {i for i, owner in chroma._collection._rows.items() if owner == pack}
-
-        with caplog.at_level(logging.WARNING, logger="opencrab.pack.load"):
-            _delete(sc, vec=chroma)
-        assert chroma_ids(PACK) == {"s1"}, "전제: s1 만 삭제 뒤에도 남는다"
-        assert sc.ownerless(chroma_ids(PACK)) == set(), "소유 행 없는 벡터가 생겼다"
-        left = sc.pack_rows()
-        assert left["graph_nodes"] == initial["graph_nodes"], "생존 벡터가 있는데 그래프 노드를 지웠다"
-        assert left["doc_sources"] == initial["doc_sources"], "생존 벡터가 있는데 원본을 지웠다"
-        assert _axes(sc)["vectors"]["done"] is False, "생존 벡터가 있는데 벡터 축이 done 이다"
-        assert _warned(caplog, "벡터 삭제 뒤 생존"), "생존이 경고로 보이지 않는다"
-
-        chroma._collection.lossy_delete_ids = set()
-        _delete(sc, resume=True, vec=chroma)
-        assert chroma_ids(PACK) == set()
-        assert {k: v for k, v in sc.pack_rows().items() if k != "vectors"} == {
-            k: set() for k in ("graph_nodes", "doc_nodes", "doc_sources")}
-        assert chroma_ids(OTHER) == {i for i, _p in before_other["vectors"]}
-        assert sc.other_rows() == before_other
-    finally:
-        sc.close()

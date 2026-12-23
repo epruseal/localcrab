@@ -82,10 +82,10 @@ SAFETY:
     parent-traversing path is placed in <backup>/external-vector/<basename>
     so it cannot collide with the three core destinations above. If the
     configured path resolves to one of the core files, no second copy is
-    made -- the core copy IS the vector backup, and the run says so. A local Chroma store is a DIRECTORY
-    (<local_data_dir>/chroma via PersistentClient), not a SQLite file, so
-    it is NOT covered; the run warns and names the uncovered path rather
-    than reporting a backup that silently omits it.
+    made -- the core copy IS the vector backup, and the run says so. With
+    VECTOR_BACKEND=pgvector the vectors live in PostgreSQL and are NOT
+    covered; the run warns rather than reporting a backup that silently
+    omits them.
   - Every write is COUNTED before it runs (an expected-count assertion),
     and re-checked against the actual rowcount afterwards -- a mismatch
     aborts immediately rather than silently under- or over-writing.
@@ -1417,11 +1417,7 @@ def _backfill_vector(
             if doc is None:
                 continue
             meta = dict(doc.get("metadata") or {})
-            # Also drops the retired `pack` alias (#159/#171). LIMIT: ChromaStore's
-            # upsert_texts MERGES metadata for uri-bearing records (a deliberate
-            # exception so the uri survives), so on those the stored alias stays.
-            # Same best-effort scope this stage already declares; a leftover alias
-            # has no reader left, so it is hygiene rather than correctness.
+            # Also drops the retired `pack` alias (#159/#171).
             apply_pack_tag(meta, node_pack_map[node_id])
             vector.upsert_texts([doc.get("document") or ""], [meta], [node_id])
             updated += 1
@@ -1455,19 +1451,13 @@ def _backup_sqlite_files(local_data_dir: str, backup_to: str, settings: Any) -> 
     ``VECTOR_DB_FILE``), so a renamed vector file is still backed up under
     its real name.
 
-    Any OTHER local vector backend is NOT silently left out of the
-    "backup complete" impression: a local ``chroma`` store persists to a
-    DIRECTORY (``<local_data_dir>/chroma``, ``PersistentClient`` --
-    ``chroma_store.py``), not a single SQLite file this function's online
-    ``.backup()`` technique can copy, so this warns and names that exact
-    path rather than silently omitting it. This does not abort -- doing so
-    would turn ``--backup-to``'s existing "local SQLite files only" contract
-    into a hard requirement it never had, out of scope for this round (see
-    module docstring SCOPE for chroma/pgvector's backup being out of scope
-    entirely). This branch is only ever reached for local deployments:
-    ``main()`` already rejects ``--backup-to`` with rc 2 for any deployment
-    where ``not settings.is_local`` (pg), so pgvector never reaches
-    here either.
+    A local deployment that keeps its vectors in PostgreSQL
+    (``VECTOR_BACKEND=pgvector``) is NOT silently left out of the "backup
+    complete" impression: this function's online ``.backup()`` technique
+    cannot copy them, so it warns. It does not abort -- doing so would turn
+    ``--backup-to``'s existing "local SQLite files only" contract into a hard
+    requirement it never had. ``main()`` already rejects ``--backup-to`` with
+    rc 2 for any deployment where ``not settings.is_local`` (pg).
     """
     import sqlite3
 
@@ -1607,14 +1597,9 @@ def _backup_sqlite_files(local_data_dir: str, backup_to: str, settings: Any) -> 
                 print(f"  backed up {vec_src} -> {vec_dst}")
                 backed_up.append(str(vec_dst))
     else:
-        not_backed_up = (
-            str(Path(local_data_dir) / "chroma")
-            if settings.vector_backend_resolved == "chroma"
-            else f"vector backend {settings.vector_backend_resolved!r}"
-        )
         print(
             f"! vector backend {settings.vector_backend_resolved!r} is not a "
-            f"single SQLite file this backup can copy -- {not_backed_up} is "
+            "SQLite file this backup can copy -- it is "
             "NOT included in this backup. _backfill_vector's writes to it "
             "cannot be restored from --backup-to; take your own snapshot "
             "first if you need one."
@@ -1764,10 +1749,8 @@ def main(argv: list[str] | None = None) -> int:
         owner_id = _bootstrap_owner_id(sql)
         print(f"Bootstrap owner: {owner_id}")
 
-        # Built INSIDE the try that closes them (#140). The vector store may be a
-        # local ChromaStore, which holds chroma.lock for its lifetime; created
-        # above the boundary, a failure between here and the try left that lock
-        # held by a store nothing would close.
+        # Built INSIDE the try that closes them (#140), so a failure while one of
+        # them opens still closes the others.
         graph = docs = vector = None
 
         # {stage_name: {"outcome": ..., "reason": ...}} -- populated as each
@@ -1784,16 +1767,8 @@ def main(argv: list[str] | None = None) -> int:
             # 이미 opencrab.stores._sqlite_base._SqliteConnMixin._bootstrap_lock
             # 이 보호한다(항목 2 수정).
             #
-            # 독립 검증(codex + fable verifier, 2026-09-05)에서 이전 버전은
-            # make_vector_store(settings) 를 write_lock 블록 "안"에서 호출해,
-            # 로컬 chroma 백엔드일 때 write.lock(바깥)/chroma.lock(안쪽) 이 되어
-            # #140/#320 이 정한 chroma.lock(바깥)/write.lock(안쪽) 순서를
-            # 뒤집었다(주석은 반대로 적혀 있었으나 실제 들여쓰기가 그랬다).
-            # 세 스토어 생성을 write_lock 진입보다 먼저(이 블록 밖)로 옮겨
-            # 순서를 바로잡는다 -- ChromaStore 생성자가 그 자신의 수명 동안
-            # chroma.lock 을 쥐고 반환된 뒤에야 write_lock 에 들어간다. 생성
-            # 실패 시에도 이미 바깥 try(#140)가 graph/docs/vector 를 finally
-            # 에서 닫으므로 정리 보장은 그대로다.
+            # 스토어는 write_lock 에 들어가기 전에 만든다. 생성이 실패해도 바깥
+            # try(#140)의 finally 가 graph/docs/vector 를 닫는다.
             graph = make_graph_store(settings)
             docs = make_doc_store(settings)
             vector = make_vector_store(settings)
@@ -2043,10 +2018,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  {name}: {info['outcome']} ({info['reason']})")
             return 1
         finally:
-            # #140: the vector store may be a local ChromaStore holding
-            # chroma.lock for its lifetime. Nothing below this point uses the
-            # stores, so closing here is the last moment that is still inside the
-            # boundary which the creations sit in.
+            # #140: nothing below this point uses the stores, so closing here is
+            # the last moment that is still inside the boundary which the
+            # creations sit in.
             from opencrab.locking import close_quietly
 
             for _store, _what in (

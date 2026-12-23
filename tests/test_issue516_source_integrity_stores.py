@@ -164,6 +164,10 @@ def test_sql_integrity_write_rolls_back_with_fts(sql_store):
         def __init__(self, conn):
             self.conn = conn
 
+        @property
+        def in_transaction(self):
+            return self.conn.in_transaction
+
         def execute(self, sql, params=None):
             if "INSERT INTO doc_sources_fts" in sql:
                 raise RuntimeError("forced FTS failure")

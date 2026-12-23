@@ -26,7 +26,7 @@ def _default_env_files() -> tuple[str, ...]:
     배선돼 있어, 서비스를 거치지 않는 실행 경로에서는 코드 기본값
     "http://localhost:1234/v1" 이 그대로 쓰였다. ssh 로 적재 CLI 를 직접 돌린
     실측에서 원격 GPU 두 대(도달 가능)를 못 보고 로컬 GGUF(CPU) 폴백으로
-    1,218건을 43분간 임베딩했다. 경고 로그 154줄 외에 눈에 띄는 신호가 없었다.
+    적재 전량을 오래 임베딩했다. 경고 로그 외에 눈에 띄는 신호가 없었다.
 
     같은 클래스가 두 번째다. 2026-07-07 에는 반대 방향으로 터졌다 — 서비스가
     repo .env 를 읽지 않아(WorkingDirectory=~) LOCAL_DATA_DIR 을 env 파일 쪽에
@@ -85,10 +85,17 @@ _REMOVED_VALUES: dict[str, dict[str, str]] = {
         "docker": "the Neo4j, MongoDB and Chroma services are no longer supported",
         "kuzu": "the Kuzu graph store is no longer supported",
     },
+    "VECTOR_BACKEND": {"chroma": "the Chroma vector store is no longer supported"},
+    "EMBEDDING_BACKEND": {"local": "the MiniLM embedding was part of the Chroma vector store"},
 }
 _REMOVED_VALUE_HELP: dict[str, str] = {
     "STORAGE_MODE": "Use STORAGE_MODE=local (SQLite) or STORAGE_MODE=pg (PostgreSQL). "
     "Your old data does not move by itself. Read docs/migrations.md section 8 before you change the setting.",
+    "VECTOR_BACKEND": "Leave VECTOR_BACKEND empty to use sqlite-vec (STORAGE_MODE=local) or pgvector (STORAGE_MODE=pg). "
+    "Your old vectors do not move by themselves. Read docs/migrations.md section 6 before you change the setting.",
+    "EMBEDDING_BACKEND": "Use EMBEDDING_BACKEND=openai (an OpenAI-compatible server with a local GGUF fallback). "
+    "The old vectors have another dimension, so load the source data again. "
+    "Read docs/migrations.md section 6 before you change the setting.",
 }
 
 
@@ -114,7 +121,7 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------------
     # Storage mode:
-    #   "local"  — SQLite(graph/doc/sql) + sqlite-vec/Chroma(vector). 외부 서비스가 필요 없다.
+    #   "local"  — SQLite(graph/doc/sql) + sqlite-vec(vector). 외부 서비스가 필요 없다.
     #   "pg"     — PG-unified: 4스토어(graph/doc/sql/vector) 전부 PostgreSQL 한
     #              서버·SQLAlchemy 공유 엔진으로 통합. MVCC 다중 라이터가 필요한
     #              운영(운영 기준: MCP 서빙 중 동시 write, 벡터 수백만 스케일)에
@@ -133,38 +140,15 @@ class Settings(BaseSettings):
     )
 
     # ------------------------------------------------------------------
-    # ChromaDB (VECTOR_BACKEND=chroma)
-    # ------------------------------------------------------------------
-    chroma_host: str = Field(default="localhost", alias="CHROMA_HOST")
-    chroma_port: int = Field(default=8000, alias="CHROMA_PORT")
-    chroma_collection: str = Field(
-        default="opencrab_vectors", alias="CHROMA_COLLECTION"
-    )
-
-    # ------------------------------------------------------------------
     # 임베딩 백엔드 (EMBEDDING_BACKEND 환경변수)
     #
-    # 옵션:
-    #   "openai" (기본) — OpenAI 호환 임베딩 서버(LM Studio 등) primary + 로컬 GGUF
-    #              자동다운로드 fallback (ResilientEmbeddingFunction). 서버가 죽어도
-    #              GGUF 폴백으로 계속 동작하므로 외부 서버가 필수 의존성은 아니다.
-    #              EMBED_COLLECTION("opencrab_vectors_kure") 컬렉션 사용.
-    #              실측(KURE-v1): top-1 5/5, MRR 1.000 vs minilm top-1 0/5, MRR 0.285.
-    #   "local"  — ChromaDB 기본 EF (all-MiniLM-L6-v2, ONNX, 384d, 영어특화).
-    #              CHROMA_COLLECTION("opencrab_vectors") 사용. llama-cpp-python /
-    #              LM Studio 불필요. 명시적 롤백 옵션(한국어 변별 실패 수준).
-    #
-    # 변경 이유: 한국어 검색 품질 개선. minilm 은 한국어 변별 실패 수준이라 기본값을
-    # openai(KURE)로 전환. GGUF 폴백이 있어 로컬 운영에서도 외부 서버 없이 동작한다.
-    # 롤백: EMBEDDING_BACKEND=local 로 명시하면 기존 minilm 컬렉션 그대로 사용.
+    # 값은 "openai" 하나다. OpenAI 호환 임베딩 서버(LM Studio 등)를 먼저 쓰고 로컬 GGUF로
+    # 내려간다(ResilientEmbeddingFunction). 서버가 죽어도 GGUF 폴백으로 계속 동작하므로
+    # 외부 서버가 필수 의존성은 아니다. 이 값을 적은 옛 설정이 그대로 뜨도록 필드를 남긴다.
     # ------------------------------------------------------------------
-    embedding_backend: str = Field(
-        default="openai",
-        alias="EMBEDDING_BACKEND",
-        # Literal["local", "openai"] — pydantic-settings 호환을 위해 str 사용
-    )
+    embedding_backend: Literal["openai"] = Field(default="openai", alias="EMBEDDING_BACKEND")
 
-    # OpenAI 호환 임베딩 서버 설정 (EMBEDDING_BACKEND=openai 시 사용)
+    # OpenAI 호환 임베딩 서버 설정
     # LM Studio, Ollama, vLLM, 실제 OpenAI 등 /v1/embeddings 구현 서버 모두 호환.
     # 대안: openai 패키지 미설치라 httpx 직접 호출 방식 채택.
     # 기본값은 LM Studio 로컬 기본 포트. 원격 서버는 OPENAI_API_BASE 로 지정.
@@ -198,33 +182,26 @@ class Settings(BaseSettings):
     # 느린 원격 네트워크나 대형 배치 요청이라면 OPENAI_TIMEOUT 환경변수로 늘릴 것.
     openai_timeout: float = Field(default=8.0, alias="OPENAI_TIMEOUT")
 
-    # chroma.lock 공유 잠금 획득 대기 상한(초). 로컬 chroma PersistentClient 를
-    # 여는 모든 진입점이 이 잠금을 잡으므로(#140), 배타 적재나 마이그레이션이
-    # 잠금을 쥔 동안 기동하면 여기까지 기다린 뒤 ChromaLockTimeoutError 로
-    # 거부한다. 무한 대기를 기본으로 두면 정체가 진단 불가능한 hang 이 된다.
-    chroma_lock_timeout: float = Field(default=30.0, alias="CHROMA_LOCK_TIMEOUT")
-
     # 이름 있는 파일락(write.lock 포함) 획득 대기 상한(초), 호출자가 timeout 을
     # 안 정했을 때의 기본값. #69: fcntl.flock(LOCK_EX) 가 인자 없이 걸리면
     # 느리거나 죽은 보유자 하나가 모든 후속 쓰기 호출을 영구 정지시켰다.
     # 이 값은 락 획득 대기 시간의 상한일 뿐 보유 시간의 상한이 아니다.
     # 정상적인 쓰기 도구 한 번(임베딩 호출 포함)이 앞선 보유자로 인해
-    # 대기할 수 있는 시간을 넉넉히 잡도록 chroma_lock 기본(30s)보다 크게 둔다.
+    # 대기할 수 있는 시간을 넉넉히 잡는다.
     write_lock_timeout: float = Field(default=120.0, alias="WRITE_LOCK_TIMEOUT")
 
-    # openai 백엔드 전용 Chroma 컬렉션명. minilm("opencrab_vectors")와 분리해
-    # 차원 비호환 문제를 방지한다. 롤백 시 기존 컬렉션은 보존됨.
+    # pgvector 표 이름. 운영 DB의 실제 표 이름이므로 기본값을 바꾸지 않는다.
     embed_collection: str = Field(
         default="opencrab_vectors_kure",
         alias="EMBED_COLLECTION",
     )
 
-    # 로컬 GGUF 경로 (EMBEDDING_BACKEND=openai 시 폴백용).
+    # 로컬 GGUF 경로 (폴백용).
     # 미설정 시 _ensure_local_gguf() 가 자동 다운로드(KURE-v1-Q8_0, ~635MB).
     # 다른 모델을 쓰려면 LOCAL_GGUF_PATH 로 직접 경로 지정.
     local_gguf_path: str = Field(default="", alias="LOCAL_GGUF_PATH")
 
-    @field_validator("storage_mode", mode="before")
+    @field_validator("storage_mode", "vector_backend", "embedding_backend", mode="before")
     @classmethod
     def _refuse_removed_values(cls, v: object, info: ValidationInfo) -> object:
         """지운 백엔드를 고른 설정을 이유와 대안을 적은 오류로 거부한다(#773)."""
@@ -249,15 +226,10 @@ class Settings(BaseSettings):
     # 벡터 스토어 백엔드 (VECTOR_BACKEND 환경변수) — 임베딩 백엔드와 독립 축.
     #
     # 옵션:
-    #   ""(미설정, 기본) : 조건부 스마트 기본값 — vector_backend_resolved 참고.
-    #                      STORAGE_MODE=local AND EMBEDDING_BACKEND=openai 이면
-    #                      "sqlite-vec", EMBEDDING_BACKEND=local 이면 "chroma". local 운영의 기본 조합(openai+local)이 곧
-    #                      sqlite-vec 이 되어 Chroma 다중프로세스 쓰기 제약을 피한다.
-    #   "chroma"           : ChromaDB. 기존 동작 100% 보존(명시 롤백 옵션).
-    #   "sqlite-vec"       : sqlite-vec(vec0). 4스토어를 단일 SQLite WAL 규율로 통일해
-    #                        Chroma 다중프로세스 쓰기 제약/flock 층 제거. KURE(1024d) 표준
-    #                        — 앱이 EMBEDDING_BACKEND=openai 의 KURE EF 로 직접 임베딩 후
-    #                        INSERT(vec0 는 원시벡터 저장). VECTOR_DB_FILE 의 vec0 테이블 사용.
+    #   ""(미설정, 기본) : STORAGE_MODE=local 이면 "sqlite-vec", pg 이면 "pgvector".
+    #   "sqlite-vec"       : sqlite-vec(vec0). 다른 스토어와 같은 SQLite WAL 규율을 쓴다.
+    #                        앱이 KURE(1024d) EF 로 직접 임베딩 후 INSERT(vec0 는 원시벡터
+    #                        저장). VECTOR_DB_FILE 의 vec0 테이블 사용.
     #   "pgvector"         : pgvector(PostgreSQL 확장). PG-unified((B) 경로) 구현
     #                        완료 — HNSW(m16/ef_construction64), 쿼리 시 세션
     #                        hnsw.ef_search=PG_EF_SEARCH(기본 500). STORAGE_MODE=pg
@@ -267,15 +239,8 @@ class Settings(BaseSettings):
     #
     # 설계: docs/vector-backends.md §2. embedding 은 백엔드와 무관하게
     #       동일(ResilientEmbeddingFunction, KURE). 바뀌는 것은 저장/검색 백엔드뿐.
-    # 롤백: VECTOR_BACKEND=chroma 로 명시하면 조건부 기본값과 무관하게 기존 Chroma
-    #       스택 그대로 사용(항상 명시 설정이 최우선).
     # ------------------------------------------------------------------
-    vector_backend: str = Field(
-        default="",
-        alias="VECTOR_BACKEND",
-        # Literal["", "chroma", "sqlite-vec", "pgvector"] — pydantic-settings 호환 str
-        # ""(빈 문자열) = 미설정 센티널. vector_backend_resolved 가 조건부로 해석.
-    )
+    vector_backend: Literal["", "sqlite-vec", "pgvector"] = Field(default="", alias="VECTOR_BACKEND")
     # sqlite-vec 백엔드 벡터 DB 파일명(LOCAL_DATA_DIR 하위). graph.db/doc_store.db 와
     # 같은 디렉터리라 단일 LOCAL_DATA_DIR 백업이 벡터까지 포함.
     vector_db_file: str = Field(default="vectors.db", alias="VECTOR_DB_FILE")
@@ -320,9 +285,9 @@ class Settings(BaseSettings):
     # pgvector HNSW 런타임 노브 (VECTOR_BACKEND=pgvector 전용, PG_EF_SEARCH 환경변수)
     #
     # 쿼리 세션 파라미터 hnsw.ef_search 값(recall/속도 트레이드오프). 프리플라이트
-    # (소규모)에서 정한 기본값 150은 Phase 2 통합 게이트(179,784행 KURE 1024d 전량,
+    # (소규모)에서 정한 기본값 150은 Phase 2 통합 게이트(약 18만 행 KURE 1024d 전량,
     # docs/vector-backends.md §4.2)에서 recall@10 0.9440으로 게이트(≥0.95) 미달
-    # 확인됨 — 500으로 상향. ef별 recall/global p95 실측 곡선(179,784행 전량,
+    # 확인됨 — 500으로 상향. ef별 recall/global p95 실측 곡선(약 18만 행 전량,
     # 200쿼리, seed=1234, RPi5):
     #   ef=150: recall=0.9370  p50/p95=5.11/10.48ms
     #   ef=300: recall=0.9490  p50/p95=7.99/15.52ms
@@ -375,10 +340,6 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
 
     @property
-    def chroma_url(self) -> str:
-        return f"http://{self.chroma_host}:{self.chroma_port}"
-
-    @property
     def is_local(self) -> bool:
         """True when the graph, doc and SQL stores are SQLite files."""
         return self.storage_mode == "local"
@@ -395,19 +356,8 @@ class Settings(BaseSettings):
 
     @property
     def vector_backend_resolved(self) -> str:
-        """VECTOR_BACKEND 가 명시 설정되면 그대로, 미설정("")이면 조건부 기본값을
-        반환한다. local 운영(is_local) + KURE 임베딩(openai) 조합에서만 sqlite-vec
-        을 기본으로 골라, minilm(local) 임베딩에서는 기존 chroma
-        경로를 그대로 유지한다. storage_mode=="pg" 는 4스토어 통합 모드이므로
-        벡터도 무조건 pgvector(명시 VECTOR_BACKEND 설정이 여전히 최우선).
-        자세한 규칙은 vector_backend 필드 주석 참고."""
-        if self.vector_backend:
-            return self.vector_backend
-        if self.storage_mode == "pg":
-            return "pgvector"
-        if self.is_local and self.embedding_backend == "openai":
-            return "sqlite-vec"
-        return "chroma"
+        """VECTOR_BACKEND가 있으면 그 값, 없으면 저장소 모드에 맞는 값을 돌려준다."""
+        return self.vector_backend or ("pgvector" if self.storage_mode == "pg" else "sqlite-vec")
 
     @property
     def sqlite_url(self) -> str:

@@ -884,7 +884,7 @@ class TestRetrievalPipelineScoping:
     ):
         """The vector leg is the one that genuinely needs query.py's guard.
 
-        `_build_chroma_where` cannot express "match nothing" -- with no
+        `_build_where` cannot express "match nothing" -- with no
         clauses it returns None, which the vector store reads as "no
         filter". So unlike the SQL-backed legs, this one has no second line
         of defence underneath it: remove the empty-scope short-circuit and
@@ -1083,8 +1083,8 @@ class TestPackSelectionScoping:
 
     def test_sql_registered_pack_with_no_manifest_is_a_valid_candidate(self, sql, users):
         """The #397 root cause, made positive: a pack that exists only as a
-        SQL row (no manifest.json anywhere -- the 185-of-186 case from the
-        2026-09-15 measurement) must still be selectable by auto_pack."""
+        SQL row (no manifest.json anywhere, the usual case on a live store)
+        must still be selectable by auto_pack."""
         from opencrab.services.pack_selection import resolve_packs
 
         alice = users["alice"]

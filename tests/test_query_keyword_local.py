@@ -2,7 +2,7 @@
 Tests for search_nodes_by_keyword() in local (LocalGraphStore) mode.
 
 HybridQuery는 LocalGraphStore를 neo4j 인자로 받아 인스턴스화하며,
-ChromaStore는 MagicMock으로 대체한다.
+벡터 저장소는 MagicMock으로 대체한다.
 """
 
 from __future__ import annotations

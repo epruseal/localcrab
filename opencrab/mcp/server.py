@@ -671,7 +671,7 @@ def main() -> None:
     # first tools/call still builds its own long-lived stores lazily.
     from opencrab.config import get_settings
     from opencrab.pack.read_scope import assert_registry_covers_graph
-    from opencrab.stores.factory import make_graph_store, make_sql_store
+    from opencrab.stores.factory import make_graph_store, make_sql_store, refuse_unmigrated_setup
 
     cfg = get_settings()
     # Build both stores inside the try (#578). A constructor raises when
@@ -679,6 +679,7 @@ def main() -> None:
     # already exists.
     startup_sql = startup_graph = None
     try:
+        refuse_unmigrated_setup(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773).
         startup_sql = make_sql_store(cfg)
         startup_graph = make_graph_store(cfg)
         assert_registry_covers_graph(startup_sql, startup_graph)

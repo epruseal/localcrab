@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import shutil
 import sys
 import tempfile
@@ -136,7 +137,6 @@ def _make_stores(
     the stores they use; unrequested attributes are ``None``.
     """
     from opencrab.stores._source_tables import SourceTablesMissingError
-    from opencrab.stores.chroma_store import ChromaLockTimeoutError
     from opencrab.stores.factory import (
         make_doc_store,
         make_graph_store,
@@ -144,8 +144,7 @@ def _make_stores(
         make_vector_store,
     )
 
-    # #140: construction is failure-atomic. A local ChromaStore holds an
-    # OS-level chroma.lock for its lifetime, so a partly built namespace that
+    # #140: construction is failure-atomic. A partly built namespace that
     # is abandoned mid-construction must not leave stores open. Build in order,
     # and close what exists if a later factory raises.
     built: list[Any] = []
@@ -172,7 +171,7 @@ def _make_stores(
                     close()
                 except Exception:  # noqa: BLE001, S110 - the original error wins
                     pass
-        if isinstance(exc, (ChromaLockTimeoutError, SourceTablesMissingError)) and not json_errors:
+        if isinstance(exc, SourceTablesMissingError) and not json_errors:
             # Same operator-facing shape the rest of this module uses for a
             # deployment problem: an actionable message and exit 1, not a
             # traceback. The vector-store call sits outside every command's
@@ -213,6 +212,11 @@ def _single_mode_requested() -> bool:
     return bool(Settings().single_sqlite_file)
 
 
+_INIT_SINGLE_REFUSAL = (
+    "init does not support SINGLE_SQLITE_FILE. A single root takes its users from the merge input."
+)
+
+
 @main.command()
 @click.option(
     "--force", is_flag=True, default=False, help="Overwrite existing .env file."
@@ -223,10 +227,7 @@ def init(force: bool) -> None:
         # init writes a .env into the cwd (the root itself when cwd is the root), then DDL under write.lock
         # and the user and token rows into the database. A single root takes its users from the merge
         # input (#671), so the refusal comes before the first write.
-        err_console.print(
-            "[red]init does not support SINGLE_SQLITE_FILE. A single root takes its users from the merge "
-            "input.[/red]"
-        )
+        err_console.print(f"[red]{_INIT_SINGLE_REFUSAL}[/red]")
         raise SystemExit(1)
     here = Path.cwd()
     src = here / ".env.example"
@@ -237,10 +238,9 @@ def init(force: bool) -> None:
         pkg_dir = Path(__file__).parent.parent
         src = pkg_dir / ".env.example"
 
-    from opencrab.stores.factory import refuse_unmigrated_setup
-
     try:
-        refuse_unmigrated_setup(_settings_after_init(dst, src, force))
+        cfg = _settings_after_init(dst, src, force)
+        _refuse_init_settings(cfg)
     except RuntimeError as exc:
         err_console.print(f"[red]{exc}[/red]")
         raise SystemExit(1) from exc
@@ -270,7 +270,7 @@ def init(force: bool) -> None:
         )
     )
 
-    _bootstrap_local_user()
+    _bootstrap_local_user(cfg)
 
 
 def _settings_after_init(dst: Path, src: Path, force: bool) -> Any:
@@ -292,7 +292,22 @@ def _settings_after_init(dst: Path, src: Path, force: bool) -> Any:
         return Settings(_env_file=(*_default_env_files()[:-1], str(planned)))
 
 
-def _bootstrap_local_user() -> None:
+def _refuse_init_settings(cfg: Settings) -> None:
+    """init이 사용자를 만들 수 없는 설정을 첫 쓰기 전에 거부한다."""
+    from opencrab.stores.factory import refuse_unmigrated_setup
+
+    if cfg.single_sqlite_file:
+        raise RuntimeError(_INIT_SINGLE_REFUSAL)
+    if cfg.is_local:
+        # SQLite URL은 "?" 뒤를 경로로 읽지 않는다. 사용자가 다른 폴더에 생겨 serve가 찾지 못한다.
+        if not cfg.local_data_dir.strip() or "?" in cfg.local_data_dir:
+            raise RuntimeError("LOCAL_DATA_DIR must be a folder path that is not blank and has no '?'.")
+        # "없는폴더/../옛폴더"는 폴더를 만든 뒤에야 열린다. 만들기 전의 검사가 옛 데이터를 놓치지 않게 푼다.
+        cfg.local_data_dir = os.path.realpath(cfg.local_data_dir)
+    refuse_unmigrated_setup(cfg)
+
+
+def _bootstrap_local_user(cfg: Settings) -> None:
     """Create the bootstrap owner/local user + token once (#144), atomically
     (a crash between creating the user and issuing its token must not leave
     a tokenless local user -- see ``auth.bootstrap_local_user``). Idempotent:
@@ -308,11 +323,26 @@ def _bootstrap_local_user() -> None:
     (``get_local_user`` before ever calling the helper) so the "already
     bootstrapped, no race" message stays distinguishable from "lost a
     concurrent init race", and keeps every existing console message string
-    unchanged (tests/test_cli.py's TestInitBootstrap depends on them)."""
-    from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
-    from opencrab.config import get_settings
+    unchanged (tests/test_cli.py's TestInitBootstrap depends on them).
 
-    cfg = get_settings()
+    ``cfg`` is the settings object that ``init`` checked. ``get_settings()`` can
+    still hold the settings from before ``init`` wrote the .env file."""
+    from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
+
+    if cfg.is_local:
+        # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
+        try:
+            os.makedirs(cfg.local_data_dir, exist_ok=True)
+        except OSError as exc:
+            err_console.print(
+                f"Cannot create the data folder {cfg.local_data_dir}: {exc.strerror or exc}. "
+                "Set LOCAL_DATA_DIR to a folder that you can write, then run 'opencrab init' again.",
+                style="red",
+                markup=False,
+                emoji=False,
+                soft_wrap=True,
+            )
+            raise SystemExit(1) from exc
     sql = _make_stores(cfg, sql=True).sql
     if not sql.available:
         console.print("[red]SQL store unavailable -- skipping user bootstrap.[/red]")
@@ -358,7 +388,6 @@ def _write_default_env(path: Path) -> None:
     default_data_dir = Path.home() / ".local" / "share" / "localcrab"
     content = f"""\
 LOCAL_DATA_DIR={default_data_dir}
-CHROMA_COLLECTION=opencrab_vectors
 MCP_SERVER_NAME=localcrab
 MCP_SERVER_VERSION=2.0.0-localcrab
 LOG_LEVEL=INFO
@@ -450,7 +479,11 @@ def serve(
         # check does not need) and closed again immediately after.
         from opencrab.config import get_settings
         from opencrab.pack.read_scope import assert_registry_covers_graph
-        from opencrab.stores.factory import make_graph_store, make_sql_store
+        from opencrab.stores.factory import (
+            make_graph_store,
+            make_sql_store,
+            refuse_unmigrated_setup,
+        )
 
         cfg = get_settings()
         # Build both stores inside the try (#578). A constructor raises when
@@ -458,6 +491,7 @@ def serve(
         # already exists.
         startup_sql = startup_graph = None
         try:
+            refuse_unmigrated_setup(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773).
             startup_sql = make_sql_store(cfg)
             startup_graph = make_graph_store(cfg)
             assert_registry_covers_graph(startup_sql, startup_graph)
@@ -501,11 +535,9 @@ def serve(
 
     import uvicorn
 
-    # Single worker: historically required because the chroma PersistentClient is
-    # single-process only. Under VECTOR_BACKEND=sqlite-vec (SQLite WAL) multiple
-    # workers are technically possible, but 1 is retained — each worker would hold
-    # its own in-memory BM25 index + embedding function, and write.lock already
-    # serialises cross-process writes. Not a hard constraint under sqlite-vec.
+    # Single worker: each worker would hold its own in-memory BM25 index and
+    # embedding function, and write.lock already serialises cross-process
+    # writes. Not a hard constraint.
     uvicorn.run(
         create_app(allow_query_token=allow_query_token),
         host=bind_host,
@@ -530,6 +562,7 @@ def serve(
 def status() -> None:
     """Check connectivity to all configured data stores."""
     from opencrab.config import get_settings
+    from opencrab.observability.url_text import redacted_url
 
     cfg = get_settings()
     mode_label = "[bold cyan]LOCAL MODE[/bold cyan]"
@@ -544,14 +577,10 @@ def status() -> None:
     vector = _optional_store(cfg, "vector")
     docs = _optional_store(cfg, "doc")
 
-    # VECTOR_BACKEND 가 조건부 기본값(vector_backend_resolved)을 가지므로 라벨/경로도
-    # 하드코딩 대신 실제 선택된 백엔드를 반영한다.
     if cfg.vector_backend_resolved == "sqlite-vec":
-        vector_label = "Vector (sqlite-vec)"
-        vector_path = cfg.local_data_dir + "/" + cfg.vector_db_file
+        vector_label, vector_path = "Vector (sqlite-vec)", cfg.local_data_dir + "/" + cfg.vector_db_file
     else:
-        vector_label = "Vector (ChromaDB)"
-        vector_path = cfg.local_data_dir + "/chroma"
+        vector_label, vector_path = "Vector (pgvector)", redacted_url(cfg.postgres_url)
 
     store_rows: list[tuple[str, str, Any]] = [
         ("Graph (SQLite)",    cfg.local_data_dir + "/graph.db",    graph),
@@ -818,7 +847,6 @@ def extract(
     from opencrab.pack.ownership import resolve_write_pack
 
     if not api_key:
-        import os
         api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         console.print("[red]ANTHROPIC_API_KEY not set. Pass --api-key or set the env var.[/red]")
@@ -2297,6 +2325,55 @@ def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool,
         raise SystemExit(2) from exc
     click.echo(json.dumps(result, ensure_ascii=False, indent=2))
     if result["gate"] == audit.FAIL:
+        raise SystemExit(1)
+
+
+@packs.command("repair-rows")
+@click.argument("pack_id", required=False)
+@click.option("--all", "whole", is_flag=True, help="모든 팩의 어긋난 행을 본다.")
+@click.option("--accept-graph-owner", "accept", multiple=True, metavar="NODE_ID",
+              help="공유 id의 그래프 소유 팩을 맞는 소유로 확인한다. 반복할 수 있다.")
+@click.option("--apply", "apply_changes", is_flag=True, help="계획을 적용한다. 없으면 계획만 낸다.")
+@click.option("--plan-sha256", default=None, help="승인한 계획의 plan_sha256이다.")
+@click.option("--backup-to", type=click.Path(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
+def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...], apply_changes: bool,
+                      plan_sha256: str | None, backup_to: str | None) -> None:
+    """어긋난 노드 행을 고친다(#951, #305). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
+
+    있는 그래프 노드와 엣지는 바꾸지 않는다. 절차는 docs/pack-contract-layer.md의 "어긋난 행의 수리"
+    절에 있다.
+    """
+    if whole == (pack_id is not None):
+        raise click.UsageError("PACK_ID와 --all 가운데 하나만 준다.")
+    if apply_changes != bool(plan_sha256 and backup_to) or (not apply_changes and (plan_sha256 or backup_to)):
+        raise click.UsageError("--apply, --plan-sha256, --backup-to는 함께 준다.")
+    from opencrab.auth import LocalPrincipalRequiredError, require_local_principal
+    from opencrab.config import get_settings
+    from opencrab.pack import repair
+    from opencrab.versions.admin import AdminError
+
+    cfg = get_settings()
+    stores = None
+    try:
+        principal = require_local_principal()
+        plan = repair.plan(cfg, principal, pack_id, accept=frozenset(accept))
+        result = plan.public()
+        if apply_changes:
+            stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True)
+            result = repair.apply(cfg, principal, stores, plan, plan_sha256=str(plan_sha256),
+                                  backup_to=str(backup_to))
+    except AdminError as exc:
+        click.echo(json.dumps(exc.payload(), ensure_ascii=False, default=str))
+        raise SystemExit(exc.rc) from exc
+    except LocalPrincipalRequiredError as exc:
+        click.echo(json.dumps({"error": "local_principal_required"}))
+        raise SystemExit(1) from exc
+    finally:
+        if stores is not None:
+            for store in (stores.vector, stores.doc, stores.graph, stores.sql):
+                store.close()
+    click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    if result.get("ok") is False:
         raise SystemExit(1)
 
 
