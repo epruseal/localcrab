@@ -377,6 +377,7 @@ deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 �
   graph.db-shm      # 공유 메모리 파일 (재구축 가능한 임시 파일이라 마찬가지로 복사하지 않는다)
   doc_store.db      # LocalSQLDocStore (SQLite)
   vectors.db        # SqliteVecStore 기본 벡터 스토어 (SQLite)
+  *.anncache        # 벡터 DB에서 만든 ANN 행 파일 (#956. 지우면 다시 만든다. 백업 대상에서 제외)
   chroma/           # ChromaStore PersistentClient 디렉터리 (옵션 벡터 백엔드)
   docs/             # 2.0.0 전의 JSON 문서 파일(있으면). 서비스는 읽지 않는다
   opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,
@@ -678,9 +679,16 @@ make_vector_store(settings)
   예외로 끝난 호출은 기록을 바꾸지 않는다. 그래서 벡터 레그의 재시도는 재시도의 백엔드를 따르고,
   동시에 도는 다른 질의의 기록과 섞이지 않는다. 재현:
   `.venv/bin/pytest tests/test_query_embedding_fallback_warning.py -q`.
+- **폴백의 긴 입력(#657)**: 로컬 GGUF는 한 번에 512토큰까지 읽는다. 넘는 입력은 자르지 않고 줄바꿈이나
+  공백 근처에서 창으로 나눠 임베딩한 뒤 토큰 수로 가중 평균해 벡터 하나로 합친다. 512토큰 안의 입력은
+  나누지 않는다. CPU 시간은 토큰 수에 비례해 늘고 상한은 없다. 쓰기 도구는 그동안 `write.lock`을 쥔다(#331).
+  나눈 호출은 창 수와 경과 시간을 INFO로 남긴다. 이 변경 전에 폴백으로 쓴 긴 문서의 벡터는 앞부분만
+  반영한 채 남아 있다. 설계: `docs/issue-657-fallback-long-input.md`. 재현:
+  `.venv/bin/pytest tests/test_llamacpp_embedding_windows.py -q`.
 - **호출당 실패 시도 시간 예산**: 팩토리가 `attempt_budget = 2 * OPENAI_TIMEOUT`을 넘긴다(`OPENAI_TIMEOUT`이 0 이하이면 예산 없음). 한 호출에서
   첫 시도 이후 경과 시간이 예산 이상이면 이미 실패한 적이 있는 primary(재시도 대상)를 더 시도하지
-  않는다. 한 번도 실패하지 않은 primary는 예산과 무관하게 시도한다. 예산에 밀린 첫 재시도 대상은
+  않는다. 한 번도 실패하지 않은 primary와, 건너뜀 기한이 지난 뒤 600초 동안 시도되지 않은
+  primary(#594)는 예산과 무관하게 시도한다. 예산에 밀린 첫 재시도 대상은
   다음 호출의 첫 후보가 된다(굶김 방지). 설계와 보장 범위: `docs/issue-581-embed-backoff.md`.
 - **GGUF 자동 다운로드**: `LOCAL_GGUF_PATH` 미설정·파일 없으면 HuggingFace에서 자동 다운로드.
 - **컬렉션 분리**: minilm(384d)과 KURE(1024d)는 차원이 달라 별도 컬렉션 유지. 롤백 즉시 가능.

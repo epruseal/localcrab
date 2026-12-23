@@ -19,11 +19,13 @@ This module owns the two things built on top of it:
   reached ``ready``.
 
 ONE RULE GOVERNS THIS MODULE, and it is why none of the above has to prove a
-completeness lemma: **nothing here deletes a registry row.** The only deletion
-in the whole lifecycle is ``pack_create``'s branch that fails BEFORE the
+completeness lemma: **nothing here deletes a registry row.** A creating call
+(``pack_create``, ``pack_ingest(create_if_missing=True)``, ``pack_fork``)
+deletes only the row that it reserved itself, and only when it fails BEFORE the
 content writer is ever called, where "no content exists" follows from control
 flow rather than from a probe. Once the writer has run, a pack that cannot be
-finalised is demoted to ``partial`` instead.
+finalised is demoted to ``partial`` instead. The operator function
+``opencrab.pack.load.delete_pack`` removes a whole pack and is separate.
 
 "Finalised" is narrower than "everything went well", and the two ``status``
 fields in play make that easy to misread. A pack becomes ``ready`` when its
@@ -433,14 +435,14 @@ def repair_incomplete_packs(
     data_dir: str | None = None,
 ) -> dict[str, Any]:
     """Offline repair pass over ``packs`` rows that never reached ``ready``
-    (#170, design v4 §3.6) -- the engine behind ``opencrab packs
+    (#170) -- the engine behind ``opencrab packs
     repair-registry``.
 
     **This function never deletes a registry row, in any branch, under any
-    argument combination.** It does not import ``delete_pack_row``. The only
-    deletion in this design is ``pack_create``'s anchor-identity-conflict
-    branch, which runs BEFORE the content writer is ever called (see this
-    module's docstring and design v4 §3.0) -- a control-flow guarantee this
+    argument combination.** It does not import ``delete_pack_row``. A
+    creating call deletes its own reserved row only BEFORE the content
+    writer is ever called (see this
+    module's docstring) -- a control-flow guarantee this
     function has no access to, since every row it looks at is, by
     definition, one where SOME attempt already ran. The only outcomes here
     are demotion (``partial``), an operator-named promotion (``ready``), and
@@ -500,8 +502,8 @@ def repair_incomplete_packs(
     or the original ``pack_create`` call) decided this attempt did not
     complete -- automatically flipping it back to ``ready`` from a repair
     pass would be exactly the "second-guess the row that gave up on itself"
-    move design v4 §9 rejects for ``pack_create``'s own reconciliation
-    branch. A ``partial`` row is reported with its anchor-probe evidence
+    move that ``pack_create``'s own reconciliation branch does not make
+    either. A ``partial`` row is reported with its anchor-probe evidence
     (which store, if any, holds something under this pack_id) so an
     operator can decide; explicit promotion is available only through
     ``--promote``, which still requires a positive graph-anchor probe before
@@ -588,9 +590,8 @@ def repair_incomplete_packs(
     though ``promote_partial_pack``'s own WHERE clause already refuses to
     touch anything but a ``partial`` row: skipping the anchor check here
     would let an operator flip ``status`` to ``ready`` without the anchor
-    that status is supposed to mean actually existing (design v4 §3.6,
-    codex r2 P2-3). ``apply=False`` (the default) reports the plan without
-    calling it.
+    that status is supposed to mean actually existing. ``apply=False``
+    (the default) reports the plan without calling it.
     """
     if older_than_seconds < 0:
         # Not a wider window -- no window. Every row not dated in the future

@@ -64,7 +64,10 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
     cache (bit matrix + int8 matrix ≈ 207MB RAM at 179k×1024d) brings the
     2-stage query to tens of ms. The cache is built lazily (~3s at the size
     above, more at a larger corpus — direct shadow-chunk reads; a vtab full
-    scan would be ~97s), kept fresh via explicit invalidation after this
+    scan would be ~97s). A full build leaves its quantized rows in a file next
+    to the DB. The next process maps that file instead of reading the float
+    vectors again, and processes share its pages (#956,
+    docs/issue-956-ann-cold-start.md). The cache is kept fresh via explicit invalidation after this
     store's commits and a check of every use (PRAGMA data_version and the
     connection's total_changes, then the stamp ``(max(rowid), count(*))`` of
     ``{table}_rowids``; see ``_ann_cache_fresh``). On a detected change the
@@ -96,8 +99,10 @@ import itertools
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
+import stat
 import struct
 import threading
 import time
@@ -106,6 +111,15 @@ from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
 from opencrab.observability.db_errors import safe_error_text
+from opencrab.stores._ann_rows import (
+    AnnBuffer,
+    AnnFileWriter,
+    AnnLineage,
+    ann_file_lineage,
+    discard_ann_file,
+    open_ann_file,
+    remove_stale_tmp,
+)
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sqlite_base import _SqliteConnMixin
@@ -242,72 +256,47 @@ _ANN_SERIALS = itertools.count(1)
 _ANN_BLOCK_MAX = 65536
 
 
-# Spare rows of an ANN row buffer (#820): a sixteenth of the rows, at least this many.
-_ANN_SPARE_MIN = 256
+# Rows copied in one step when live rows move to a new buffer (#956).
+_ANN_COPY_ROWS = 8192
 
+# A new ANN row file is due when the rows missing from the last one lie in more than this share of
+# the vector chunks, and in at least this many chunks (#956). The next start reads those chunks.
+_ANN_STALE_SHARE = 16
+_ANN_STALE_MIN = 16
 
-class _AnnBuffer:
-    """Row storage of the ANN cache with spare capacity (#820).
-
-    A cache holds the first ``n`` rows of a buffer as views. ``used`` is the number of rows
-    written so far. No cache holds a row at ``used`` or after. An update from a cache of
-    exactly ``used`` rows appends there, so no array that a query reads changes. Every write
-    happens under the store's build lock.
-    """
-
-    __slots__ = ("bits", "q8", "scale", "used")
-
-    def __init__(self, rows: int, dim: int) -> None:
-        import numpy as np
-
-        capacity = rows + max(rows // 16, _ANN_SPARE_MIN)
-        self.bits = np.empty((capacity, dim // 8), dtype=np.uint8)
-        self.q8 = np.empty((capacity, dim), dtype=np.int8)
-        self.scale = np.empty(capacity, dtype=np.float32)
-        self.used = 0
-
-    @property
-    def capacity(self) -> int:
-        return len(self.scale)
-
-    def views(self, rows: int) -> tuple[Any, Any, Any]:
-        """The first ``rows`` rows as ``(bits, q8, scale)``. The bit rows are viewed as
-        uint64 when the row width allows it: XOR+popcount is ~8x faster."""
-        import numpy as np
-
-        bits = self.bits[:rows]
-        if bits.shape[1] % 8 == 0:
-            bits = bits.view(np.uint64)
-        return bits, self.q8[:rows], self.scale[:rows]
+# Below twice this many slots, dead slots do not matter (#956).
+_ANN_SPARE_FLOOR = 256
 
 
 class _AnnCache:
     """In-process 2-stage ANN cache (docs/vector-backends.md §4.1).
 
-    One cache row per vector, in ``{table}_rowids`` rowid order: the node id, the sign-bit
-    row (coarse), the int8 row and its scale (rerank), the rowid, and the partition
-    (``pack_id``) value as an index into ``pack_names``. ``packs`` is None when the build
+    One cache row per vector, in ``{table}_rowids`` rowid order: the node id, the rowid, and the
+    partition (``pack_id``) value as an index into ``pack_names``. ``packs`` is None when the build
     could not locate the partition column; scoped queries then take the exact path (#705).
+
+    The sign bits (coarse), the int8 values and their scale (rerank) of a row lie in a slot of
+    ``buffer`` (``_ann_rows.AnnBuffer``), and ``slots`` maps a cache row to its slot (#956). ``bits``,
+    ``q8`` and ``scale`` are views of the slots in use when the cache was made, so index them with
+    ``slots[row]``. A deletion only drops the slot numbers of the row.
 
     ``stamp`` is ``(max(rowid), row count)`` of ``{table}_rowids`` when the cache was built
     (#706). ``serial`` is unique within the process. ``meta_column`` names the
-    ``{table}_auxiliary`` column that holds the metadata JSON, or is None. ``buffer`` is the
-    ``_AnnBuffer`` behind ``bits``, ``q8`` and ``scale``, or None for an empty cache (#820).
+    ``{table}_auxiliary`` column that holds the metadata JSON, or is None. An empty cache has no
+    buffer. ``unsaved`` holds the ids of the vector chunks whose rows the row file may lack.
     """
 
     __slots__ = (
         "ids", "bits", "q8", "scale", "rowids", "packs", "pack_names", "meta_column",
-        "stamp", "serial", "buffer",
+        "stamp", "serial", "buffer", "slots", "unsaved",
     )
 
     def __init__(
-        self, ids, bits, q8, scale, *, rowids=None, packs=None, pack_names=None,
-        meta_column=None, stamp=(None, 0), buffer=None,
+        self, ids, *, rowids=None, packs=None, pack_names=None, meta_column=None, stamp=(None, 0),
+        buffer=None, slots=None, unsaved=frozenset(),
     ) -> None:
         self.ids = ids
-        self.bits = bits
-        self.q8 = q8
-        self.scale = scale
+        self.bits, self.q8, self.scale = buffer.views() if buffer is not None else (None, None, None)
         self.rowids = rowids
         self.packs = packs
         self.pack_names = pack_names
@@ -315,10 +304,15 @@ class _AnnCache:
         self.stamp = stamp
         self.serial = next(_ANN_SERIALS)
         self.buffer = buffer
+        self.slots = slots
+        self.unsaved = unsaved
 
 
 class SqliteVecStore(_SqliteConnMixin):
     """sqlite-vec (vec0) adapter mirroring the ChromaStore public interface."""
+
+    # Rows below which no ANN row file is written (#956): a full build of so few rows is fast.
+    _ANN_FILE_MIN_ROWS = 4096
 
     def __init__(
         self,
@@ -404,10 +398,17 @@ class SqliteVecStore(_SqliteConnMixin):
         # single-file mode `self._local` is shared by every store of the file, so the record
         # does not live there.
         self._ann_seen = threading.local()
+        # Set after a failed write of the ANN row file (#956). This store object then keeps its
+        # rows in memory and does not try again.
+        self._ann_file_failed = False
+        # Inode of the DB file when this store opened it (#956).
+        self._ann_db_inode: int | None = None
         self._available = False
         self._init_conn_state(db_path, shared)
         try:
             self._init_db()
+            if self._available:
+                self._discard_foreign_ann_file()
         except BaseException as exc:
             # 일반 예외는 _init_db가 삼킨다. 중단(KeyboardInterrupt 등)이 생성자 밖으로 나가면
             # 등록한 공유 소유자를 풀지 않아 수명 잠금이 남는다(#671). 잠금 시간 초과는
@@ -505,8 +506,6 @@ class SqliteVecStore(_SqliteConnMixin):
         # issue #141 항목 2: CREATE TABLE 을 write.lock 으로 감싼다(재진입
         # 가능하므로 이미 락을 쥔 진입점 안에서도 안전).
         try:
-            import os
-
             # #691: 결속을 검증한 단일 파일의 표가 최신이면 write.lock 없이 끝낸다.
             if not self._lock_free_bootstrap():
                 parent = os.path.dirname(self._db_path)
@@ -1487,31 +1486,16 @@ class SqliteVecStore(_SqliteConnMixin):
         )
         return bits_sub, q8_sub, scale_sub
 
-    def _build_ann_cache(self) -> _AnnCache | None:
-        """Build the in-RAM ANN cache by reading vec0's shadow tables directly.
+    def _ann_row_map(self, conn: Any) -> tuple[list[Any], dict[str, Any]]:
+        """Every row of ``{table}_rowids`` in rowid order, and the cache fields made from it.
 
-        vec0 stores float vectors as ~4MB chunk BLOBs in
-        ``{table}_vector_chunks00`` (first vector column = ``embedding``; our
-        DDL fixes the column order) and maps node_id → (chunk_id, chunk_offset)
-        in ``{table}_rowids``. Reading chunks directly costs ~1.5s for 179k —
-        the vtab full scan costs ~97s (per-row chunk materialisation), which is
-        why the public path is bypassed here. Layout verified on 0.1.9;
-        any mismatch raises and the caller falls back to exact search.
-
-        Derives per row: sign bits (== vec_quantize_binary, see _sign_bits) and
-        symmetric int8 quantization (scale = max|v|/127). Peak transient memory
-        ≈ one chunk (~4MB) + the cache itself (~210MB at 179k×1024d) with the
-        spare rows of its ``_AnnBuffer`` (a sixteenth, #820).
-
-        It also keeps each row's rowid and partition (``pack_id``) value, read
-        from ``{table}_chunks`` (#705). vec0 rejects an UPDATE of a partition
-        key column, and no code here rewrites it, so a rowid keeps its value.
-        When ``_ann_layout`` cannot locate the columns, the cache has no pack
-        values (``packs is None``).
+        A row is (rowid, id, chunk_id, chunk_offset) with the partition (``pack_id``) value after
+        it when ``_ann_layout`` locates the columns (#705). vec0 rejects an UPDATE of a partition
+        key column, and no code here rewrites it, so a rowid keeps its value. Without the columns
+        the cache has no pack values (``packs is None``).
         """
         import numpy as np
 
-        conn = self._conn
         layout = self._ann_layout(conn)
         if layout is None:
             maps = conn.execute(
@@ -1526,7 +1510,6 @@ class SqliteVecStore(_SqliteConnMixin):
                 " ORDER BY r.rowid"
             ).fetchall()
         n = len(maps)
-        rowids = np.fromiter((m[0] for m in maps), dtype=np.int64, count=n)
         packs = pack_names = meta_column = None
         if layout is not None:
             codes: dict[Any, int] = {}
@@ -1535,23 +1518,40 @@ class SqliteVecStore(_SqliteConnMixin):
             )
             pack_names = list(codes)
             meta_column = layout[1]
-        extra = {
-            "rowids": rowids, "packs": packs, "pack_names": pack_names,
-            "meta_column": meta_column, "stamp": (maps[-1][0] if n else None, n),
+        return maps, {
+            "ids": [m[1] for m in maps],
+            "rowids": np.fromiter((m[0] for m in maps), dtype=np.int64, count=n),
+            "packs": packs, "pack_names": pack_names, "meta_column": meta_column,
+            "stamp": (maps[-1][0] if n else None, n),
         }
-        if n == 0:
-            return _AnnCache(ids=[], bits=None, q8=None, scale=None, **extra)
-        ids: list[str] = [m[1] for m in maps]
-        buffer = _AnnBuffer(n, self._dim)
-        self._read_ann_rows(conn, maps, buffer, 0)
-        buffer.used = n
-        bits, q8, scale = buffer.views(n)
-        return _AnnCache(ids=ids, bits=bits, q8=q8, scale=scale, buffer=buffer, **extra)
 
-    def _read_ann_rows(self, conn: Any, maps: list[Any], buffer: _AnnBuffer, start: int) -> None:
+    def _build_ann_cache(self) -> _AnnCache | None:
+        """Build the ANN cache by reading vec0's shadow tables directly.
+
+        vec0 stores float vectors as ~4MB chunk BLOBs in
+        ``{table}_vector_chunks00`` (first vector column = ``embedding``; our
+        DDL fixes the column order) and maps node_id → (chunk_id, chunk_offset)
+        in ``{table}_rowids``. Reading chunks directly costs ~1.5s for 179k —
+        the vtab full scan costs ~97s (per-row chunk materialisation), which is
+        why the public path is bypassed here. Layout verified on 0.1.9;
+        any mismatch raises and the caller falls back to exact search.
+
+        Derives per row: sign bits (== vec_quantize_binary, see _sign_bits) and
+        symmetric int8 quantization (scale = max|v|/127). The rows go to the ANN row file when
+        this store may write one (#956), else to memory (~210MB at 179k×1024d with the spare rows
+        of the buffer, a sixteenth, #820).
+        """
+        conn = self._conn
+        maps, fields = self._ann_row_map(conn)
+        if not maps:
+            return _AnnCache(**fields)
+        buffer, _, slots, unsaved = self._place_ann_rows(conn, maps)
+        return _AnnCache(buffer=buffer, slots=slots, unsaved=unsaved, **fields)
+
+    def _read_ann_rows(self, conn: Any, maps: list[Any], sink: AnnBuffer | AnnFileWriter) -> Any:
         """Read the float vectors of ``maps`` (rows of ``{table}_rowids``: rowid, id,
-        chunk_id, chunk_offset, ...) and write their quantized rows into ``buffer`` at
-        ``start`` and after, in the order of ``maps``.
+        chunk_id, chunk_offset, ...), append their quantized rows to ``sink`` chunk by chunk,
+        and return the slot of each row in the order of ``maps``.
 
         Each chunk BLOB that holds a row of ``maps`` is read once. A missing chunk, a
         chunk size that is not a multiple of the dimension, or an offset outside the chunk
@@ -1559,10 +1559,11 @@ class SqliteVecStore(_SqliteConnMixin):
         """
         import numpy as np
 
-        by_chunk: dict[int, list[tuple[int, int]]] = {}
+        slots = np.empty(len(maps), dtype=np.int64)
+        by_chunk: dict[int, list[int]] = {}
         for pos, m in enumerate(maps):
-            by_chunk.setdefault(m[2], []).append((start + pos, m[3]))
-        for cid, entries in by_chunk.items():
+            by_chunk.setdefault(m[2], []).append(pos)
+        for cid, positions in by_chunk.items():
             blob = conn.execute(
                 f"SELECT vectors FROM {self._table}_vector_chunks00"
                 " WHERE rowid = ?",
@@ -1577,15 +1578,246 @@ class SqliteVecStore(_SqliteConnMixin):
                     f"dim {self._dim}"
                 )
             arr = arr.reshape(-1, self._dim)
-            pos_idx = np.fromiter((e[0] for e in entries), dtype=np.int64)
-            off_idx = np.fromiter((e[1] for e in entries), dtype=np.int64)
+            off_idx = np.fromiter((maps[p][3] for p in positions), dtype=np.int64)
             if off_idx.min() < 0 or off_idx.max() >= len(arr):
                 raise RuntimeError(f"ANN cache: chunk {cid} has no row at an offset of its rows")
-            sub = arr[off_idx]
-            bits_sub, q8_sub, scale_sub = self._quantize_rows(sub)
-            buffer.bits[pos_idx] = bits_sub
-            buffer.q8[pos_idx] = q8_sub
-            buffer.scale[pos_idx] = scale_sub
+            rowids = np.fromiter((maps[p][0] for p in positions), dtype=np.int64)
+            start = sink.append(rowids, *self._quantize_rows(arr[off_idx]))
+            slots[positions] = np.arange(start, start + len(positions))
+        return slots
+
+    # ------------------------------------------------------------------
+    # ANN row file (#956, docs/issue-956-ann-cold-start.md)
+    # ------------------------------------------------------------------
+
+    def _ann_file_path(self) -> str | None:
+        """Path of the ANN row file, or None for a DB that no other connection can open and on a
+        platform without ``os.pwrite``. SQLite ignores the case of a table name, so the path does too."""
+        if self._private_db or not hasattr(os, "pwrite"):
+            return None
+        return f"{self._db_path}.{self._table.lower()}.anncache"
+
+    def _ann_lineage(self, conn: Any) -> AnnLineage:
+        """The current DB state as the row file records it.
+
+        The sequence is that of the AUTOINCREMENT rowid of ``{table}_rowids``. It never decreases
+        within one history, and a rowid below it is never given to another row. So the rows of a
+        file are current when the DB continues the state that the file names. Raises ``OSError``
+        when the name now leads to another file than the one that this store opened.
+        """
+        inode = os.stat(self._db_path).st_ino
+        if inode != self._ann_db_inode:
+            raise OSError("the DB file was replaced")
+        row = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = ? COLLATE NOCASE", (f"{self._table}_rowids",)
+        ).fetchone()
+        schema = conn.execute("PRAGMA main.schema_version").fetchone()[0]
+        return AnnLineage(inode, int(row[0]) if row is not None else 0, int(schema))
+
+    def _drop_ann_file(self, path: str, reason: str) -> None:
+        """Remove a row file that must not be used. Fixed reason codes only."""
+        if discard_ann_file(path):
+            logger.warning("SqliteVecStore: ANN row file discarded: code=ann_file_discarded reason=%s", reason)
+        else:
+            logger.error(
+                "SqliteVecStore: ANN row file must be deleted by hand: code=ann_file_discard_failed reason=%s",
+                reason,
+            )
+
+    def _discard_foreign_ann_file(self) -> None:
+        """At open, remove a row file that this DB does not continue.
+
+        After a restore into the same file the sequence of the DB is below that of the file, until
+        new writes pass it and the difference is gone. Product code opens the store before it writes
+        vectors, so the check runs in time. It runs for every ``ann`` setting, because each of them can write.
+        """
+        path = self._ann_file_path()
+        if path is None:
+            return
+        try:
+            self._ann_db_inode = os.stat(self._db_path).st_ino
+            remove_stale_tmp(path)
+            saved = ann_file_lineage(path)  # before the DB read: the DB is never older than its file
+            if saved is None:
+                return
+            current = self._ann_lineage(self._conn)
+            reason = None if self._continues(saved, current) else "lineage"
+        except ValueError as exc:
+            reason = str(exc)
+        except (OSError, sqlite3.Error) as exc:
+            reason = type(exc).__name__
+        if reason is not None:
+            self._drop_ann_file(path, reason)
+
+    @staticmethod
+    def _continues(saved: AnnLineage, current: AnnLineage) -> bool:
+        return (
+            saved.inode == current.inode and saved.schema == current.schema
+            and saved.sequence <= current.sequence
+        )
+
+    def _load_ann_cache(self) -> _AnnCache | None:
+        """The cache of the current rows, made from the row file and the rows it lacks (#956).
+
+        Everything but the quantized rows comes from the DB. The rows of the file are used when the
+        DB continues the state of the file (``_continues``) and every row that both have carries the
+        same sign bits. Other sign bits mean another history, and then no row of the file is
+        trusted. Returns None when there is no usable file; the caller then takes a full build.
+        """
+        import numpy as np
+
+        path = self._ann_file_path()
+        if path is None or not self._has_bit_column:
+            return None
+        conn = self._conn
+        try:
+            if not self._rowids_autoincrement(conn) or not self._ann_bit_layout_ok(conn):
+                return None
+            try:
+                opened = open_ann_file(
+                    path, self._dim, lambda saved: self._continues(saved, self._ann_lineage(conn))
+                )
+            except ValueError as exc:
+                if str(exc) != "lineage":
+                    self._drop_ann_file(path, str(exc))
+                # Else the file can be newer than the snapshot of this query: another process has
+                # just written it. The check at open has removed the file of another history.
+                return None
+            if opened is None:
+                return None
+            buffer, saved_rowids = opened
+            maps, fields = self._ann_row_map(conn)
+            slots = self._find_saved_slots(fields["rowids"], saved_rowids)
+            if not self._saved_bits_match(conn, maps, slots, buffer):
+                self._drop_ann_file(path, "sign_bits")
+                return None
+            known = slots >= 0
+            if not known.any():
+                return None
+            missing = [maps[i] for i in np.nonzero(~known)[0].tolist()]
+            buffer, slots[known], slots[~known], unsaved = self._place_ann_rows(
+                conn, missing, buffer, slots[known], fields["rowids"][known]
+            )
+        except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+            # The full build reads the same state again and raises when the fault is in the DB.
+            logger.warning(
+                "SqliteVecStore: ANN row file not used, full build follows: code=ann_file_unusable type=%s",
+                type(exc).__name__,
+            )
+            return None
+        return _AnnCache(buffer=buffer, slots=slots, unsaved=unsaved, **fields)
+
+    @staticmethod
+    def _find_saved_slots(rowids: Any, saved_rowids: Any) -> Any:
+        """The slot of each rowid in the file, or -1."""
+        import numpy as np
+
+        order = np.argsort(saved_rowids, kind="stable")
+        pos = np.minimum(np.searchsorted(saved_rowids, rowids, sorter=order), len(order) - 1)
+        slots = order[pos]
+        return np.where(saved_rowids[slots] == rowids, slots, -1)
+
+    def _saved_bits_match(self, conn: Any, maps: list[Any], slots: Any, buffer: AnnBuffer) -> bool:
+        """Do all rows that the file has carry the sign bits that the DB stores for them?
+
+        Reads ``{table}_vector_chunks01`` (``embedding_bit``), a 32nd of the float vectors.
+        """
+        import numpy as np
+
+        width = self._dim // 8
+        by_chunk: dict[int, list[int]] = {}
+        for pos in np.nonzero(slots >= 0)[0].tolist():
+            by_chunk.setdefault(maps[pos][2], []).append(pos)
+        for cid, positions in by_chunk.items():
+            blob = conn.execute(
+                f"SELECT vectors FROM {self._table}_vector_chunks01 WHERE rowid = ?", (cid,)  # noqa: S608
+            ).fetchone()
+            if blob is None or len(blob[0]) % width:
+                raise RuntimeError(f"ANN cache: unreadable bit chunk {cid}")
+            stored = np.frombuffer(blob[0], dtype=np.uint8).reshape(-1, width)
+            offsets = np.fromiter((maps[p][3] for p in positions), dtype=np.int64)
+            if offsets.min() < 0 or offsets.max() >= len(stored):
+                raise RuntimeError(f"ANN cache: bit chunk {cid} has no row at an offset of its rows")
+            if not np.array_equal(stored[offsets], buffer.bits[slots[positions]]):
+                return False
+        return True
+
+    def _place_ann_rows(
+        self, conn: Any, new_maps: list[Any], buffer: AnnBuffer | None = None, kept: Any = None,
+        kept_rowids: Any = None, unsaved: frozenset[int] = frozenset(),
+    ) -> tuple[AnnBuffer, Any, Any, frozenset[int]]:
+        """Give every row of a new cache a slot. Returns ``(buffer, slots of the kept rows, slots of
+        the new rows, unsaved chunk ids)``.
+
+        ``kept`` are slots of ``buffer`` that stay in use. The new rows are read from the float
+        chunks into the free slots of ``buffer``. When ``_ann_buffer_due`` asks for a new buffer,
+        the kept rows are copied into it first. The new buffer is a row file when this store may
+        write one, else memory. No slot in use is written, so a query that still reads an older
+        cache is not affected.
+        """
+        import numpy as np
+
+        kept_n = 0 if kept is None else len(kept)
+        total = kept_n + len(new_maps)
+        unsaved = unsaved | {m[2] for m in new_maps}
+        if kept is None:
+            kept = np.empty(0, dtype=np.int64)
+        if buffer is not None and not self._ann_buffer_due(conn, buffer, total, len(new_maps), unsaved):
+            return buffer, kept, self._read_ann_rows(conn, new_maps, buffer), unsaved
+
+        # In slot order: neighbours in the old file are rows of one vector chunk.
+        order = np.argsort(kept, kind="stable")
+
+        def fill(sink: AnnBuffer | AnnFileWriter) -> tuple[Any, Any]:
+            moved = np.empty(kept_n, dtype=np.int64)
+            for i in range(0, kept_n, _ANN_COPY_ROWS):
+                rows = order[i:i + _ANN_COPY_ROWS]
+                source = kept[rows]
+                start = sink.append(
+                    kept_rowids[rows], buffer.bits[source], buffer.q8[source], buffer.scale[source]
+                )
+                moved[rows] = np.arange(start, start + len(rows))
+            return moved, self._read_ann_rows(conn, new_maps, sink)
+
+        if self._ann_file_wanted(total):
+            writer = None
+            try:
+                lineage = self._ann_lineage(conn)
+                mode = stat.S_IMODE(os.stat(self._db_path).st_mode)
+                writer = AnnFileWriter(self._ann_file_path(), total, self._dim, mode=mode, lineage=lineage)
+                moved, added = fill(writer)
+                return writer.finish(), moved, added, frozenset()
+            except OSError as exc:
+                self._ann_file_failed = True
+                logger.warning(
+                    "SqliteVecStore: ANN row file not written, rows stay in memory: "
+                    "code=ann_file_write_failed type=%s",
+                    type(exc).__name__,
+                )
+            finally:
+                if writer is not None:
+                    writer.close()
+        memory = AnnBuffer.in_memory(total, self._dim)
+        moved, added = fill(memory)
+        return memory, moved, added, unsaved
+
+    def _ann_file_wanted(self, rows: int) -> bool:
+        return (
+            rows >= self._ANN_FILE_MIN_ROWS and not self._ann_file_failed and self._ann_file_path() is not None
+        )
+
+    def _ann_buffer_due(
+        self, conn: Any, buffer: AnnBuffer, total: int, added: int, unsaved: frozenset[int]
+    ) -> bool:
+        """Must the rows move to a new buffer? Yes when the free slots are too few, when more slots
+        are dead than live, or when the row file lacks rows of too many chunks. The last rule
+        limits what the next start reads for writes up to the last query."""
+        if buffer.capacity - buffer.used < added or buffer.used > 2 * max(total, _ANN_SPARE_FLOOR):
+            return True
+        if len(unsaved) <= _ANN_STALE_MIN or not self._ann_file_wanted(total):
+            return False
+        chunks = conn.execute(f"SELECT count(*) FROM {self._table}_chunks").fetchone()[0]  # noqa: S608
+        return len(unsaved) > chunks // _ANN_STALE_SHARE
 
     def _rowids_autoincrement(self, conn: Any) -> bool:
         """Is the rowid of ``{table}_rowids`` AUTOINCREMENT? The incremental update needs
@@ -1599,35 +1831,45 @@ class SqliteVecStore(_SqliteConnMixin):
             r"\browid\s+INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", sql, re.IGNORECASE
         ) is not None
 
-    def _ann_vector_layout_ok(self, conn: Any) -> bool:
-        """Is the first vector column of the vec0 declaration ``embedding float[dim]``?
-
-        ``_read_ann_rows`` reads ``{table}_vector_chunks00`` as float vectors of the
-        configured dimension. When the declaration differs, the full build reads other
-        values, and an update would keep the base values instead (#820).
-        """
+    def _vector_columns(self, conn: Any) -> list[tuple[str, str, int] | None]:
+        """The vector columns of the vec0 declaration as ``(name, element type, dimension)``, in
+        declaration order. vec0 numbers ``{table}_vector_chunksNN`` in this order. None stands for a
+        column whose spelling is not understood (a quoted name, say)."""
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
             (self._table,),
         ).fetchone()
         match = re.search(r"\bUSING\s+vec0\s*\((.*)\)\s*$", (row[0] if row else "") or "",
                           re.IGNORECASE | re.DOTALL)
-        if match is None:
-            return False
-        for column in match.group(1).split(","):
-            # Only vector columns have a `[N]` type. vec0 accepts aliases for each element
-            # type (for example `f32` and `float32` for float, `i8` for int8). Any other
-            # spelling of the first vector column (a quoted name, say) fails the check.
+        columns: list[tuple[str, str, int] | None] = []
+        for column in match.group(1).split(",") if match is not None else ():
+            # Only vector columns have a `[N]` type.
             if re.search(r"\[\s*\d+\s*\]", column) is None:
                 continue
             vector = re.match(r"\s*(\w+)\s+(\w+)\s*\[\s*(\d+)\s*\]", column)
-            return (
-                vector is not None
-                and vector.group(1) == "embedding"
-                and vector.group(2).lower() in ("float", "f32", "float32")
-                and int(vector.group(3)) == self._dim
-            )
-        return False
+            columns.append(vector and (vector.group(1), vector.group(2).lower(), int(vector.group(3))))
+        return columns
+
+    def _ann_vector_layout_ok(self, conn: Any) -> bool:
+        """Is the first vector column of the vec0 declaration ``embedding float[dim]``?
+
+        ``_read_ann_rows`` reads ``{table}_vector_chunks00`` as float vectors of the
+        configured dimension. When the declaration differs, the full build reads other
+        values, and an update would keep the base values instead (#820). vec0 accepts aliases
+        for each element type (for example `f32` and `float32` for float, `i8` for int8).
+        """
+        first = next(iter(self._vector_columns(conn)), None)
+        return first in [("embedding", kind, self._dim) for kind in ("float", "f32", "float32")]
+
+    def _ann_bit_layout_ok(self, conn: Any) -> bool:
+        """Is ``{table}_vector_chunks01`` the ``embedding_bit`` column of the configured dimension?
+        ``_saved_bits_match`` reads it (#956)."""
+        columns = self._vector_columns(conn)
+        return (
+            self._ann_vector_layout_ok(conn)
+            and len(columns) > 1
+            and columns[1] == ("embedding_bit", "bit", self._dim)
+        )
 
     def _skip_ann_update(self, reason: str) -> None:
         """Log why the incremental update gives way to a full build. Fixed codes only."""
@@ -1661,12 +1903,12 @@ class SqliteVecStore(_SqliteConnMixin):
         1. Compare the table declaration with ``base``, and read the current stamp.
         2. Read the new rows. When the count shows a deletion, list the current rowids at
            or below the base maximum, and keep those rows of ``base``.
-        3. Read and quantize the new rows with the code of the full build.
+        3. Read and quantize the new rows with the code of the full build, into free slots
+           (``_place_ann_rows``). Kept rows keep their slots.
         4. Number the partition codes in rowid order of first appearance, as the full
            build does. Check the result against the stamp.
 
-        The arrays of ``base`` are never written. Kept rows go to a new buffer. New rows go
-        into the spare rows of ``base.buffer`` only when ``base`` ends at its ``used`` mark.
+        No slot that a cache uses is written.
         """
         import numpy as np
 
@@ -1731,7 +1973,6 @@ class SqliteVecStore(_SqliteConnMixin):
             ):
                 return self._skip_ann_update("unknown_rowid")
             kept = len(current)
-        total = kept + added
         names = list(base.pack_names) if base.pack_names is not None else []
         if layout is not None and not all(
             value is None or type(value) is str
@@ -1741,35 +1982,20 @@ class SqliteVecStore(_SqliteConnMixin):
             # number differently from the full build after a deletion.
             return self._skip_ann_update("pack_value_type")
 
-        old = base.buffer
-        if keep_idx is None and old.used == base_n and old.capacity >= total:
-            buffer = old
-        else:
-            buffer = _AnnBuffer(total, self._dim)
-            if keep_idx is None:
-                buffer.bits[:base_n] = old.bits[:base_n]
-                buffer.q8[:base_n] = old.q8[:base_n]
-                buffer.scale[:base_n] = old.scale[:base_n]
-            else:
-                # The indices are checked above; mode="clip" writes into `out` directly,
-                # while the default mode copies through a temporary of the same size.
-                np.take(old.bits, keep_idx, axis=0, out=buffer.bits[:kept], mode="clip")
-                np.take(old.q8, keep_idx, axis=0, out=buffer.q8[:kept], mode="clip")
-                np.take(old.scale, keep_idx, axis=0, out=buffer.scale[:kept], mode="clip")
+        kept_slots = base.slots if keep_idx is None else base.slots[keep_idx]
+        kept_rowids = base.rowids if keep_idx is None else base.rowids[keep_idx]
         try:
-            self._read_ann_rows(conn, new_maps, buffer, kept)
+            buffer, kept_slots, new_slots, unsaved = self._place_ann_rows(
+                conn, new_maps, base.buffer, kept_slots, kept_rowids, base.unsaved
+            )
         except (RuntimeError, TypeError, ValueError, sqlite3.Error):
             # A chunk that cannot be read or parsed. The full build reads every chunk again
             # in the same read state, and raises in turn when the fault is still there.
             return self._skip_ann_update("vector_chunk")
 
         new_rowids = np.fromiter((m[0] for m in new_maps), dtype=np.int64, count=added)
-        if keep_idx is None:
-            rowids = np.concatenate([base.rowids, new_rowids])
-            ids = list(base.ids)
-        else:
-            rowids = np.concatenate([base.rowids[keep_idx], new_rowids])
-            ids = [base.ids[i] for i in keep_idx.tolist()]
+        rowids = np.concatenate([kept_rowids, new_rowids])
+        ids = list(base.ids) if keep_idx is None else [base.ids[i] for i in keep_idx.tolist()]
         ids.extend(m[1] for m in new_maps)
         if len(rowids) != count or int(rowids[-1]) != max_rowid:
             return self._skip_ann_update("stamp_mismatch")
@@ -1789,12 +2015,10 @@ class SqliteVecStore(_SqliteConnMixin):
             rank[order] = np.arange(len(uniq), dtype=np.int32)
             packs = rank[inverse.reshape(-1)].astype(np.int32, copy=False)
             pack_names = [extended[int(code)] for code in uniq[order]]
-        buffer.used = total  # it only grows: a shared buffer was used up to base_n <= total
-        bits, q8, scale = buffer.views(total)
         return _AnnCache(
-            ids=ids, bits=bits, q8=q8, scale=scale, rowids=rowids, packs=packs,
-            pack_names=pack_names, meta_column=base.meta_column,
-            stamp=(max_rowid, count), buffer=buffer,
+            ids=ids, rowids=rowids, packs=packs, pack_names=pack_names,
+            meta_column=base.meta_column, stamp=(max_rowid, count), buffer=buffer,
+            slots=np.concatenate([kept_slots, new_slots]), unsaved=unsaved,
         )
 
     def _invalidate_ann_after_write(self) -> None:
@@ -1856,6 +2080,7 @@ class SqliteVecStore(_SqliteConnMixin):
                 # hold an older snapshot and would replace the newer cache. Take the exact path.
                 return None
             t0 = time.perf_counter()
+            loaded = False
             # The base was installed before this query read `installs` (the count has not
             # changed since), so its read state is not newer than this query's snapshot,
             # which is pinned after that read. `_update_ann_cache` relies on this.
@@ -1882,7 +2107,10 @@ class SqliteVecStore(_SqliteConnMixin):
                     base = None
                     with self._ann_epoch_lock:
                         self._ann_base = None
-                    cache = self._build_ann_cache()
+                    cache = self._load_ann_cache()
+                    loaded = cache is not None
+                    if not loaded:
+                        cache = self._build_ann_cache()
             finally:
                 if own_snapshot:
                     conn.rollback()
@@ -1898,6 +2126,12 @@ class SqliteVecStore(_SqliteConnMixin):
                     len(cache.ids),
                     added,
                     removed,
+                    time.perf_counter() - t0,
+                )
+            elif cache is not None and loaded:
+                logger.info(
+                    "SqliteVecStore: ANN cache loaded: code=ann_cache_loaded vectors=%d seconds=%.3f",
+                    len(cache.ids),
                     time.perf_counter() - t0,
                 )
             elif cache is not None:
@@ -2122,7 +2356,8 @@ class SqliteVecStore(_SqliteConnMixin):
         qbits = np.frombuffer(_sign_bits(qvec), dtype=np.uint8)
         if cache.bits.dtype == np.uint64:
             qbits = qbits.view(np.uint64)
-        return np.bitwise_count(cache.bits ^ qbits).sum(axis=1, dtype=np.uint32)
+        # Over the slots, dead ones too, then in cache row order.
+        return np.bitwise_count(cache.bits ^ qbits).sum(axis=1, dtype=np.uint32)[cache.slots]
 
     def _ann_coarse_candidates(self, ham: Any, coarse_k: int) -> Any:
         """Stage 1 (coarse) of a global query: row-indices into the cache of the top
@@ -2144,7 +2379,8 @@ class SqliteVecStore(_SqliteConnMixin):
         import numpy as np
 
         q = np.asarray(qvec, dtype=np.float32)
-        sub = cache.q8[cand].astype(np.float32) * cache.scale[cand, None]
+        slots = cache.slots[cand]
+        sub = cache.q8[slots].astype(np.float32) * cache.scale[slots, None]
         denom = np.linalg.norm(sub, axis=1) * (np.linalg.norm(q) or 1.0)
         denom[denom == 0] = 1.0
         sims = (sub @ q) / denom

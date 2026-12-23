@@ -206,9 +206,10 @@ def ontology_query(
     others. The rules and the exceptions are in docs/ARCHITECTURE.md,
     "질의 결과의 동일 본문 접기". No policy-aware (ReBAC) filter runs here: HybridQuery's
     ``subject_id`` param drives ``_policy_filter``, which is fail-closed
-    (ReBACEngine.check returns granted=False for any unpolicied node), so
-    wiring the caller's principal into it would silently drop every result
-    with no explicit grant (#143's explicit prohibition). subject_id is
+    (ReBACEngine.check denies a node unless a policy or a graph relation
+    grants it), so wiring the caller's principal into it would silently drop
+    every result with no such grant (#143's explicit prohibition). The
+    caller's readable packs limit the results instead. subject_id is
     therefore never forwarded to ``hybrid.query`` here, client-supplied or
     not -- #145 removed it as a tool argument entirely.
 
@@ -230,11 +231,20 @@ def ontology_query(
     ``truncation.full_text_unavailable`` appears only on an item whose ``text``
     is cut or transformed and that carries no locator.
     ``ontology_get_node(node_id)`` keeps its graph-node meaning and is not the
-    way to read the source text. When the response is over
-    ``QUERY_RESPONSE_CHAR_BUDGET``, results are dropped from the tail and the
-    response carries ``results_truncated`` and ``omitted_results``; ``total``
-    is the number of results returned. Contract: docs/ARCHITECTURE.md, "질의
-    응답 크기 처리 (#511)".
+    way to read the source text.
+
+    Response budget (#546): ``result_caps.apply_response_budget`` gives one of
+    three responses. A response within ``QUERY_RESPONSE_CHAR_BUDGET`` is not
+    changed. In a version store the ``as_of`` block counts toward the budget.
+    When the response is over the budget and at least one of two or more
+    results fits, results are dropped from the tail: ``total`` is the number
+    of results returned, and the response carries
+    ``results_truncated``, ``omitted_results`` and ``next_offset``. When no
+    result fits, the response is only ``{"error": "response_too_large",
+    "message": ...}``. That is the case when the first result alone is over the
+    budget, when an over-budget response has one result or none, and when the
+    fields outside ``results`` are over it. Contract: docs/ARCHITECTURE.md,
+    "질의 응답 크기 처리 (#511)".
 
     Parameters
     ----------

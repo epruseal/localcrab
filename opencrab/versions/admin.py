@@ -108,6 +108,18 @@ def connect_read(path: Path, *, immutable: bool) -> sqlite3.Connection:
     return conn
 
 
+def backup_file(file: str) -> Path:
+    """불변 읽기로 열어도 되는 백업 세트의 ``single.db``."""
+    path = Path(file)
+    if not path.is_file():
+        raise AdminError("store_not_found", "the file does not exist")
+    # 불변 읽기는 곁 WAL을 보지 않는다. 확정 프레임이 남은 파일은 본 파일만 보고 다른 digest를 낸다.
+    wal = Path(f"{path}-wal")
+    if wal.exists() and wal.stat().st_size > 0:
+        raise AdminError("file_has_wal", "the file has a non-empty -wal; verify a backup set file instead")
+    return path
+
+
 def _connect_write(path: Path) -> sqlite3.Connection:
     """있는 파일만 연다(``mode=rw``는 파일을 만들지 않는다)."""
     conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=rw", uri=True, isolation_level=None,
@@ -1026,14 +1038,7 @@ def verify_store(settings: Any, *, file: str | None = None, pack: str | None = N
         raise AdminError("unsupported_backend", "--export-snapshot needs PostgreSQL", RC_UNSUPPORTED)
     preferred = getattr(settings, "vector_collection", None)
     if file is not None:
-        path = Path(file)
-        if not path.is_file():
-            raise AdminError("store_not_found", "the file does not exist")
-        # 불변 읽기는 곁 WAL을 보지 않는다. 확정 프레임이 남은 파일은 본 파일만 보고 다른 digest를 낸다.
-        wal = Path(f"{path}-wal")
-        if wal.exists() and wal.stat().st_size > 0:
-            raise AdminError("file_has_wal", "the file has a non-empty -wal; verify a backup set file instead")
-        out = _verify_path(path, immutable=True, pack=pack, as_user=as_user, preferred=preferred)
+        out = _verify_path(backup_file(file), immutable=True, pack=pack, as_user=as_user, preferred=preferred)
         out["source"] = "file"
         return out
     # 라이브 파일은 결속 검사를 거치고 공유 수명 잠금을 쥔 채 읽는다. 복원(독점 잠금)과 겹치지 않는다.
