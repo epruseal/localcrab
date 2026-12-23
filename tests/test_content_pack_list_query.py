@@ -38,6 +38,7 @@ def _reg(pack_id, title="", description="", owner_id="u1", visibility="private")
         "forked_from": None,
         "created_at": None,
         "updated_at": None,
+        "ingested_at": None,
     }
 
 
@@ -102,7 +103,8 @@ def test_no_query_known_counts_shape():
         "total": 1,
         "node_count_known": True,
         "min_nodes_applied": True,
-        "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed"}],
+        "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed", "is_owner": True,
+                   "created_at": None, "ingested_at": None, "updated_at": None}],
     }
     # 관련도 전용 키가 새어나오면 안 된다.
     assert "score" not in result["packs"][0]
@@ -183,6 +185,31 @@ def test_query_ordering_is_deterministic_by_score_then_pack_id():
     reverse = _call(list(reversed(registry)), list(reversed(agg)), query="커피")
     assert [p["pack_id"] for p in forward["packs"]] == ["alpha", "bravo", "charlie"]
     assert forward["packs"] == reverse["packs"]
+
+
+def test_query_keeps_the_origin_fields_of_each_pack():
+    """점수로 다시 정렬해도 팩마다 자기 소유 여부와 세 시각이 붙는다. 검색하지 않은 목록과 같은 값이다(#504, #91)."""
+    registry = [
+        {**_reg("alpha", title="커피 기록"), "created_at": "2026-01-01 00:00:00",
+         "ingested_at": "2026-01-02 00:00:00", "updated_at": "2026-01-03 00:00:00"},
+        _reg("gardening", title="정원일"),
+        {**_reg("zeta", title="커피 로스터리", owner_id="u2", visibility="public-read"),
+         "created_at": "2026-02-01 00:00:00", "updated_at": "2026-02-03 00:00:00"},
+    ]
+    agg = [_agg("alpha", 90), _agg("gardening", 50), _agg("zeta", 1)]
+    fields = ("is_owner", "created_at", "ingested_at", "updated_at")
+
+    found = _call(registry, agg, query="커피 로스터리")["packs"]
+    assert [p["pack_id"] for p in found] == ["zeta", "alpha"]
+    assert found[0]["score"] > found[1]["score"] > 0 and all(p["matched"] for p in found)
+    shown = {p["pack_id"]: tuple(p[name] for name in fields) for p in found}
+    assert shown == {
+        "alpha": (True, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"),
+        "zeta": (False, "2026-02-01T00:00:00Z", None, "2026-02-03T00:00:00Z"),
+    }
+    assert all(set(p) == {"pack_id", "node_count", "title", "score", "matched", *fields} for p in found)
+    listed = {p["pack_id"]: tuple(p[name] for name in fields) for p in _call(registry, agg)["packs"]}
+    assert shown == {pack_id: listed[pack_id] for pack_id in shown}
 
 
 def test_query_limit_defaults_to_ten_and_reports_truncation():

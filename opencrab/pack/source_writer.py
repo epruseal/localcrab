@@ -51,8 +51,13 @@ from opencrab.common.graph_identity import (
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
-from opencrab.ontology.builder import SKIPPED_GRAPH_WRITE_FAILED, validate_node_input
+from opencrab.ontology.builder import (
+    SKIPPED_GRAPH_WRITE_FAILED,
+    store_write_succeeded,
+    validate_node_input,
+)
 from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
+from opencrab.pack.ownership import record_pack_write
 from opencrab.pack.write_gate import (
     SOURCE_STAMPED,
     authorize,
@@ -395,11 +400,11 @@ def write_source(
     # store" is fail-open, which is the pattern this work already had to walk
     # back once (see pack/load.py's _require_bound_principal).
     if fork_copy:
-        authorize_fork_copy(sql, principal, pack_id)
+        pack_row = authorize_fork_copy(sql, principal, pack_id)
     elif create_load:
-        authorize_create_load(sql, principal, pack_id)
+        pack_row = authorize_create_load(sql, principal, pack_id)
     else:
-        authorize(sql, principal, pack_id)
+        pack_row = authorize(sql, principal, pack_id)
 
     # A source_id is a global slot on both sinks -- the doc store upserts on
     # source_id with no pack predicate, and every vector store keys on the id
@@ -442,6 +447,8 @@ def write_source(
         try:
             manager = pg_uow.unit_of_work() if pg_uow is not None else shared_write_unit(sql)
             with manager:
+                if pg_uow is not None:
+                    pg_uow.lock_pack(pack_id, graph=graph)
                 if incarnation is not None:
                     shared.validate_pack_writes({pack_id: incarnation})
                     shared._uow.requested_pack = pack_id
@@ -454,8 +461,6 @@ def write_source(
                     _precomputed_vectors=prepared, _expected_pack_incarnation=incarnation,
                 )
                 statuses = output["stores"]
-                from opencrab.ontology.builder import store_write_succeeded
-
                 skipped_graph = statuses.get("graph") in (_GRAPH_SKIPPED_FORK, _GRAPH_SKIPPED_LONG_ID)
                 mandatory = ["documents"]
                 if not skipped_graph:
@@ -482,8 +487,9 @@ def write_source(
     with embedded_first(vector if write_vector and not _atomic_inner else None, [text]):
         return _write_source_legs(
             sql, hybrid, docs, vector, graph=graph, text=text, source_id=source_id, meta=meta,
-            pack_id=pack_id, origin=origin, fork_copy=fork_copy, create_load=create_load,
-            write_vector=write_vector, write_graph=write_graph, source_copy_state=source_copy_state,
+            pack_id=pack_id, pack_row=pack_row, origin=origin, fork_copy=fork_copy,
+            create_load=create_load, write_vector=write_vector, write_graph=write_graph,
+            source_copy_state=source_copy_state,
             _atomic_inner=_atomic_inner, _precomputed_vectors=_precomputed_vectors,
             _expected_pack_incarnation=_expected_pack_incarnation,
         )
@@ -513,6 +519,7 @@ def _write_source_legs(
     source_id: str,
     meta: dict[str, Any],
     pack_id: str,
+    pack_row: dict[str, Any],
     origin: Literal["client", "server"],
     fork_copy: bool,
     create_load: bool,
@@ -574,6 +581,9 @@ def _write_source_legs(
         receipt["stores"]["chromadb"] = "skipped (source record failed)"
         return receipt
 
+    if store_write_succeeded(receipt["stores"], "documents"):
+        record_pack_write(sql, pack_id, ingested=True, row=pack_row)
+
     if not write_vector:
         # design v7 §4-C-3: fork imports the original vector raw elsewhere;
         # re-embedding it here would violate #200. Recorded explicitly so
@@ -604,14 +614,14 @@ def _write_source_legs(
         receipt["stores"]["chromadb"] = f"error: {type_or_action(exc)}"
         return receipt
     receipt["stores"].update(vector_result.get("stores") or {})
+    if store_write_succeeded(receipt["stores"], "chromadb"):
+        record_pack_write(sql, pack_id, ingested=True, row=pack_row)
     if "vector_id" in vector_result:
         receipt["vector_id"] = vector_result["vector_id"]
     return receipt
 
 
 def _mark_source_rolled_back(statuses: dict[str, Any]) -> None:
-    from opencrab.ontology.builder import store_write_succeeded
-
     for key, status in statuses.items():
         if store_write_succeeded({key: status}, key):
             statuses[key] = "error: rolled back"

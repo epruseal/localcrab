@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from opencrab.pack.fork_remap import REFERENCE_KEYS, remap_id
+from opencrab.pack.ownership import record_pack_write
 from opencrab.versions import identity as vid
 from opencrab.versions import owned
 from opencrab.versions import write as vwrite
@@ -419,6 +420,7 @@ def _write_group(conn: sqlite3.Connection, col: Collected, group: list[str], sto
     conn.execute("UPDATE record_clock SET last_recorded_us = ? WHERE id = 1", (recorded_us,))
     conn.execute("INSERT INTO record_tx (seq, recorded_us, recorded_by, channel) VALUES (?, ?, ?, ?)",
                  (seq, recorded_us, getattr(principal, "user_id", None), channel))
+    record_pack_write(stores.sql, pack, ingested=True)
     if vwrite._before_commit_hook is not None:
         vwrite._before_commit_hook(conn)
     return len(copies)

@@ -41,6 +41,16 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 - 검색 대상은 MCP 도구 카탈로그뿐이다. content/schema pack 의 탐색은 전용 도구
   (`content_pack_list`, `schema_pack_list`)가 담당한다.
 
+## content_pack_list의 소유 여부와 시각 (#504)
+
+팩마다 기존 세 키(`pack_id`, `node_count`, `title`) 뒤에 네 키를 더한다. 인자와 정렬은 그대로다.
+
+- `is_owner`: 부른 사용자가 소유자인지. 소유자의 식별자는 내지 않는다.
+- `created_at`, `ingested_at`, `updated_at`: `YYYY-MM-DDTHH:MM:SSZ` 형식의 UTC. 모르면 `null`이다.
+
+뜻과 기록 시점은 `docs/pack-contract-layer.md`의 "팩의 소유 여부와 세 시각"에 있다.
+재현: `pytest tests/test_pack_dates.py tests/test_content_pack_list_query.py -q`.
+
 ## ontology_versions (#840, #809 R1)
 
 판본 행을 시간 좌표로 읽는 READ 도구다. 계약은 `docs/issue-809-point-in-time-query.md`

@@ -1101,7 +1101,9 @@ _QUERY_DEFAULT_LIMIT = 10
     {
         "description": (
             "List content packs loaded in the localcrab ontology graph. Returns pack_id, node count, "
-            "and display title for each pack. Without `query` this is the full list; with `query` the "
+            "and display title for each pack, whether you own it (is_owner), and three UTC times: "
+            "created_at, ingested_at (last write that put content in) and updated_at (last change of any "
+            "kind). null means the time is not known. Without `query` this is the full list; with `query` the "
             "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
             "description, source label, keywords/tags/category)."
         ),
@@ -1157,6 +1159,10 @@ def content_pack_list(
       defaulted to 0. ``min_nodes`` is NOT applied (filtering on an unknown
       quantity would be arbitrary) -- every readable pack is returned.
 
+    Each pack also has ``is_owner``, ``created_at``, ``ingested_at`` and
+    ``updated_at`` (#504, see ``ownership.origin_fields``). They come from
+    the registry row, so the list does not read the content for them.
+
     Parameters
     ----------
     min_nodes:
@@ -1178,12 +1184,13 @@ def content_pack_list(
     """
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_str, _get_context
-    from opencrab.pack.ownership import list_packs_for
+    from opencrab.pack.ownership import list_packs_for, origin_fields
 
     ctx = _get_context()
     graph = ctx["neo4j"]
 
-    registry_rows = list_packs_for(ctx["sql"], current_principal())
+    principal = current_principal()
+    registry_rows = list_packs_for(ctx["sql"], principal)
 
     # Every backend implements list_packs() as a SQL GROUP BY — see
     # opencrab/stores/_graph_protocol.py.
@@ -1222,6 +1229,7 @@ def content_pack_list(
             "pack_id": pid,
             "node_count": node_count,
             "title": display_title or pid,
+            **origin_fields(row, principal.user_id),
         })
 
     # Whitespace-only query == no query (an empty filter must not return an

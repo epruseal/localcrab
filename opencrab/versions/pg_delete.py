@@ -6,7 +6,7 @@ from typing import Any
 
 from sqlalchemy import text
 
-from opencrab.pack.ownership import PackNotFoundError
+from opencrab.pack.ownership import PackNotFoundError, record_pack_write
 from opencrab.pack.write_gate import authorize_delete
 from opencrab.versions import pg_schema, pg_write
 
@@ -129,6 +129,8 @@ def _components(db: pg_write.Statements, stores: Any, pack: str) -> tuple[int, i
         f'SELECT from_id,relation,to_id FROM graph_edges WHERE ({owner}) '  # noqa: S608
         'OR from_id=ANY(:ids) OR to_id=ANY(:ids) FOR UPDATE'), {**params, 'ids': node_ids})]
     registry = load._atomic_delete_registry_keys(db, {'nodes': nodes, 'edges': edges})
+    for other in load._other_owners(stores.graph, stores.docs, {(row[2], row[1]) for row in nodes}, pack):
+        record_pack_write(stores.sql, other, ingested=False)
     vector_count = sum(db.execute(f'DELETE FROM {table} WHERE pack_id=?', (pack,)).rowcount  # noqa: S608
                        for table in tables)
     source_ids = list(conn.execute(text(
@@ -162,17 +164,17 @@ def _components(db: pg_write.Statements, stores: Any, pack: str) -> tuple[int, i
 
 def delete(graph: Any, docs: Any, vec: Any, sql: Any, principal: Any, pack: str,
            generation: int | None = None) -> tuple[int, int, int]:
-    """팩 행을 먼저 잠가 첫 판본 쓰기와도 직렬화한다. 호출자가 외부 저널 부재를 확인한다.
+    """그래프 잠금과 팩 행을 먼저 잡아 첫 판본 쓰기와도 직렬화한다. 호출자가 외부 저널 부재를 확인한다.
 
     ``generation``은 호출자가 인가 전에 읽은 세대다. 잠근 행의 세대가 다르면 아무것도 지우지 않는다.
     """
     stores = pg_write.stores_for_call(graph, docs, vec, sql)
     with pg_write.transaction(stores) as db:
+        pg_write.lock_graph(db.conn, stores.graph)
         row = db.execute('SELECT incarnation FROM packs WHERE pack_id=? FOR UPDATE', (pack,)).fetchone()
         if row is None or (generation is not None and int(row[0]) != generation):
             raise PackNotFoundError(pack)
         authorize_delete(stores.sql, principal, pack)
-        pg_write.lock_graph(db.conn, stores.graph)
         db.execute('INSERT INTO pack_version_delete_marks (pack_id,xact_id) VALUES (?,pg_current_xact_id())', (pack,))
         _history(db, graph._schema, pack)
         result = _components(db, stores, pack)
