@@ -17,7 +17,14 @@ from tests.test_pack_load_r22_finalize_protect import (
     _source_ids,
     _vector_ids,
 )
-from tests.test_single_incremental_load import _FIRST, OTHER, PACK, _Env, _seed_write
+from tests.test_single_incremental_load import (
+    _FIRST,
+    OTHER,
+    PACK,
+    _connection,
+    _Env,
+    _seed_write,
+)
 from tests.test_vector_slot_ownership import store  # noqa: F401 -- 두 저장소의 fixture
 
 # ───────────────────── 저장소 ─────────────────────
@@ -154,7 +161,48 @@ def test_a_foreign_slot_does_not_make_the_batch_fail(tmp_path, monkeypatch):
 
         monkeypatch.setattr(env.vec, "delete", record)
         _without(env, live, {"c7", "c8"})
-        assert calls == [(["c7", "c8"], {"pack_id": PACK})]
+        # c7은 우리 슬롯이라 고아 정리도 먼저 지운다.
+        assert calls == [(["c7"], {"pack_id": PACK}), (["c7", "c8"], {"pack_id": PACK})]
+    finally:
+        env.close()
+
+
+def test_a_batch_of_only_foreign_slots_does_not_read_the_whole_table(tmp_path, monkeypatch):
+    """빈 목록의 소유 조회는 벡터 표 전체를 훑는다(#643)."""
+    env = _Env("single", tmp_path / "single", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        _give_slot(env, "c8")
+        live, real, seen = _live(env), env.vec._slot_owners, []
+
+        def record(conn, ids):
+            seen.append(list(ids))
+            return real(conn, ids)
+
+        monkeypatch.setattr(env.vec, "_slot_owners", record)
+        assert _without(env, live, {"c8"})["chunk_del"] == 1
+        assert ["c8"] in seen and [] not in seen, seen
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("owner", ["", None])
+def test_a_single_write_unit_still_refuses_an_unowned_slot(tmp_path, monkeypatch, owner):
+    env = _Env("single", tmp_path / "single", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        with _connection(env.paths["vec"]) as conn:
+            row = conn.execute("SELECT embedding, document, metadata FROM vectors_kure WHERE node_id = 'c8'").fetchone()
+            conn.execute("DELETE FROM vectors_kure WHERE node_id = 'c8'")
+            conn.execute("INSERT INTO vectors_kure (node_id, pack_id, embedding, document, metadata) "
+                         "VALUES (?, ?, ?, ?, ?)", ("c8", owner, *row))
+            conn.commit()
+        with pytest.raises(RuntimeError):
+            _seed_write(env, lambda: env.vec.delete(["c7", "c8"], pack_id=PACK))
+        assert env.vec.get_by_id("c7") is not None
+        res = _without(env, _live(env), {"c7", "c8"})
+        assert (res["chunk_del"], res["delete_failed"], res["delete_deferred"]) == (1, 1, 1), res
+        assert env.vec.get_by_id("c8") is not None and "c8" in _source_ids(env)
     finally:
         env.close()
 

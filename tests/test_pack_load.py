@@ -2004,7 +2004,7 @@ class _SqliteVecLike:
 
         `delete_pack` 의 sql 분기는 `_vec_backend()` 를 거쳐 직접 SQL 을 실행하지만
         (위 클래스 docstring), `incremental_finalize` 의 고아 정리는 백엔드 종류와
-        무관하게 `vec.delete(ids)` 를 호출한다 — 진짜 sqlite 행을 지워야 "요청 목록"
+        무관하게 `vec.delete(ids, pack_id=...)` 를 호출한다 — 진짜 sqlite 행을 지워야 "요청 목록"
         이 아니라 **실제 backend row** 로 확인하는 양성 테스트가 성립한다.
         """
         ids = list(ids)

@@ -121,7 +121,7 @@ VECTOR_BACKEND 명시됨?
 
 **`pack_purge(pack_id)`** — `--fresh`(삭제 후 재적재)의 삭제 절반을 담당. 로더 `delete_pack` 로직(`load_local_packs.py:313-361`)을 서버측 도구로 포팅한다.
 - 동작: ① `graph.delete_node(node_type, node_id)`로 팩 소속 노드 + 연결 엣지 cascade 삭제(`local_graph_store.py`) → ② `docs.delete_node_doc(space, node_id)` + doc_sources DELETE(`local_sql_doc_store.py`) → ③ 청크 벡터 삭제. `vec.available`가 False면 벡터 단계 skip.
-- ⚠️ **벡터 삭제 API는 백엔드마다 다르다.** `ChromaStore`는 메타데이터 `where` 기반 벌크 삭제(`_collection.delete(where={"pack_id": pack_id})`)를 지원하지만, `SqliteVecStore.delete(ids: list[str])`는 **id 리스트만** 받는다(where 인자 없음, `sqlite_vec_store.py`). 따라서 sqlite-vec/pgvector 대상일 때는 pack_purge가 먼저 `pack_id`로 id 목록을 조회(`SELECT node_id FROM {table} WHERE pack_id = ?` — 파티션 키라 저비용)한 뒤 `delete(ids=[...])`를 호출하는 어댑터가 필요하다. 구현 시 pgvector 쪽 삭제 API도 동일하게 확인할 것.
+- ⚠️ **벡터 삭제 API는 백엔드마다 다르다.** `ChromaStore`는 메타데이터 `where` 기반 벌크 삭제(`_collection.delete(where={"pack_id": pack_id})`)를 지원하지만, `SqliteVecStore.delete(ids: list[str])`는 **id 리스트로만** 지운다(where 인자 없음, `sqlite_vec_store.py`. `pack_id` 인자는 그 id 가운데 남의 행을 건너뛰게 할 뿐이다, #307). 따라서 sqlite-vec/pgvector 대상일 때는 pack_purge가 먼저 `pack_id`로 id 목록을 조회(`SELECT node_id FROM {table} WHERE pack_id = ?` — 파티션 키라 저비용)한 뒤 `delete(ids=[...])`를 호출하는 어댑터가 필요하다. 구현 시 pgvector 쪽 삭제 API도 동일하게 확인할 것.
 - 반환: 삭제된 노드/문서/벡터 수.
 
 **`pack_ingest_chunks(pack_id, chunks=[{id, text, metadata}], batch_size=256)`** — 청크 단위 벡터 적재(로더 `load_chunks` 대응). pack_ingest의 노드 경로와 별개.

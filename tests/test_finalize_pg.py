@@ -159,6 +159,23 @@ def test_finalize_keeps_a_foreign_slot_and_still_removes_our_source(pg, when):
     assert (res["chunk_del"], res["delete_failed"], res["delete_deferred"]) == (2, 0, 0), res
 
 
+def test_a_shared_slot_that_changes_its_owner_after_the_lookup_stays(pg, monkeypatch):
+    """마감이 소유를 읽은 뒤 다른 팩이 그 슬롯을 가져갔다. 삭제문의 조건이 남긴다."""
+    pg.vec.delete(["o1"])
+    pg.seed_chunk("o1")
+    live, real = pg.live(), pg.vec.delete
+
+    def change(ids, **kwargs):
+        if "o1" in ids:
+            pg.q(f"UPDATE {VEC} SET pack_id = :p WHERE node_id = 'o1'", p=OTHER)
+        return real(ids, **kwargs)
+
+    monkeypatch.setattr(pg.vec, "delete", change)
+    res = pg.finalize(live, without_chunks={"o1"})
+    assert pg.q(f"SELECT pack_id FROM {VEC} WHERE node_id = 'o1'") == [(OTHER,)]
+    assert (res["vec_orphan_del"], res["chunk_del"], res["delete_failed"], res["delete_deferred"]) == (0, 1, 0, 0), res
+
+
 # ───────────────────── 재판정 (#745) ─────────────────────
 
 
