@@ -48,6 +48,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
@@ -539,8 +540,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         일반 노드 쓰기와 달리 색인 실패를 저장점에서 삼키지 않는다. 실패는 판본 쓰기 묶음 전체를 되돌린다.
         그래서 확정된 개정본은 노드 BM25 항목을 늘 가지고 대기 키가 남지 않는다.
         """
-        from datetime import UTC, datetime
-
         from opencrab.stores._json import dump_props
 
         self._require_available()
@@ -805,14 +804,16 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     # Source ingestion — override to keep the FTS5 shadow table in sync
     # ------------------------------------------------------------------
 
-    def log_event(self, event_type: str, subject_id: str | None, details: dict[str, Any]) -> str:
+    def log_event(
+        self, event_type: str, subject_id: str | None, details: dict[str, Any],
+        timestamp: datetime | None = None,
+    ) -> str:
         if self._shared is None:
-            return super().log_event(event_type, subject_id, details)
+            return super().log_event(event_type, subject_id, details, timestamp)
         self._require_available()
         import contextlib
         import os
         import uuid
-        from datetime import UTC, datetime
 
         from opencrab.stores._json import dump_props
 
@@ -827,7 +828,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             conn.execute(
                 "INSERT INTO audit_log (event_id, event_type, subject_id, details, timestamp) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (event_id, event_type, subject_id, dump_props(details), datetime.now(UTC).isoformat()),
+                (event_id, event_type, subject_id, dump_props(details), (timestamp or datetime.now(UTC)).isoformat()),
             )
         return event_id
 

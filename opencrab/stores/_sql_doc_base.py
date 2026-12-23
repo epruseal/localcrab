@@ -1061,11 +1061,13 @@ class _SqlDocStoreBase(abc.ABC):
     # ------------------------------------------------------------------
 
     def log_event(
-        self, event_type: str, subject_id: str | None, details: dict[str, Any]
+        self, event_type: str, subject_id: str | None, details: dict[str, Any],
+        timestamp: datetime | None = None,
     ) -> str:
+        """``timestamp`` is the time of the event when the row is written later (#949)."""
         self._require_available()
         event_id = str(uuid.uuid4())
-        now = datetime.now(UTC)
+        now = timestamp or datetime.now(UTC)
         sql = self._dialect.insert(
             self._table("audit_log"),
             ["event_id", "event_type", "subject_id", "details", "timestamp"],
