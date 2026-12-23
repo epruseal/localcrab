@@ -214,14 +214,12 @@ class TestOntologyGetNodeLocalBackend:
             result = ontology_get_node("u1")
         assert result["found"] is True
         assert result["node_id"] == "u1"
-        assert result["node"]["node_type"] == "User"
-        assert result["node"]["name"] == "Ada"
-        # #55: "properties" is the same object as "node" (backward-compat
-        # addition, not a replacement) -- both keys must agree on every
-        # field, and ontology_get_node's own node_type/space top-level
-        # fields must mirror what ontology_list_nodes exposes for the same
-        # node so the two tools stop disagreeing on shape.
-        assert result["properties"] is result["node"]
+        assert result["properties"]["node_type"] == "User"
+        assert result["properties"]["name"] == "Ada"
+        # #1068: the old "node" key held the same properties a second time.
+        assert "node" not in result
+        # #55: the top-level node_type/space mirror what ontology_list_nodes
+        # gives for the same node, so the two tools agree on the shape.
         assert result["node_type"] == "User"
         assert result["space"] == ""
 

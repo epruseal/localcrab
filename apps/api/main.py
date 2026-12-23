@@ -69,6 +69,7 @@ from opencrab.pack.prepared_write import (
 from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
+    IDENTITY_KEYS,
     IdentityUnverifiableError,
     identity_rejection,
     reject_boundary_identity,
@@ -829,7 +830,8 @@ def ingest_text(
         write_source,
     )
 
-    source_id = payload.source_id or f"{auth.user_id}-{uuid4().hex[:12]}"
+    # #1068: the id is in the response of every reader, so it does not hold the id of the user.
+    source_id = payload.source_id or f"src-{uuid4().hex}"
     metadata = dict(payload.metadata)
     metadata.setdefault("source_id", source_id)
 
@@ -1126,7 +1128,7 @@ def analyse_impact(
             change_type=payload.change_type,
             depth=payload.depth,
             pack_ids=sorted(read_scope(ctx.sql, auth.principal)),
-        ).to_dict()
+        ).public_dict()
         _log_event(
             ctx.docs,
             "impact",
@@ -1482,7 +1484,7 @@ def list_nodes(
             if not nid:
                 continue
             visible = {k: v for k, v in props.items()
-                       if k not in ("id", "node_id", "space", "space_id", "node_type")}
+                       if k not in ("id", "node_id", "space", "space_id", "node_type", *IDENTITY_KEYS)}
             nodes.append({
                 "id": nid,
                 "space": _viz_space(props),

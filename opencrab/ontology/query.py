@@ -30,9 +30,12 @@ from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import type_or_action
 from opencrab.observability.search_trace import observed, span
 from opencrab.ontology import bm25 as _bm25_mod
+from opencrab.ontology import result_text as _result_text
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
+from opencrab.pack.write_gate import public_properties
+from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._source_integrity import validate_source_row_payload
 from opencrab.stores.resilient_embedding import fallback_trace
@@ -156,6 +159,8 @@ class QueryResult:
     source_chars: int | None = field(default=None, repr=False)
     folded_members: list[QueryResult] = field(default_factory=list, repr=False)
     source_id: str | None = field(default=None, repr=False)
+    # #1068: ontology_get_node returns what a cut of ``text`` takes away.
+    node_has_rest: bool = field(default=False, repr=False)
     # #810 HS1: the version block of a revision result (design 8.2) and the arrival
     # interpretations of a node that a revision anchor reached (design 6.5). Both stay
     # None outside a version store, and to_dict() then has the same keys as before.
@@ -199,6 +204,8 @@ class QueryResult:
             item[_PRIVATE_TRANSFORMED] = True
         if self.source_chars is not None:
             item[_PRIVATE_SOURCE_CHARS] = self.source_chars
+        if self.node_has_rest:
+            item[_PRIVATE_NODE_HAS_REST] = True
         return item
 
 
@@ -380,6 +387,9 @@ _PRIVATE_PROVENANCE = "_query_provenance"
 _PRIVATE_PROVENANCE_INVALIDATED = "_query_provenance_invalidated"
 _PRIVATE_TRANSFORMED = "_query_text_transformed"
 _PRIVATE_SOURCE_CHARS = "_query_text_source_chars"
+_PRIVATE_NODE_HAS_REST = "_query_node_has_rest"
+# #1068: marks a vector hit whose document is the index text of a node.
+_NODE_DOCUMENT = "_node_document"
 
 
 def _source_provenance(
@@ -431,6 +441,36 @@ def _add_provenance(
     out = dict(item)
     out[_PRIVATE_PROVENANCE] = proof
     return out
+
+
+def _collect_parts(
+    result_lists: list[list[dict[str, Any]]], *, first_only: bool
+) -> dict[str, _result_text.ResultParts]:
+    """Keep the source bodies and the node of each result apart (#1068).
+
+    The merge joins their texts for the ranking, and the parts cannot be told
+    apart after it. ``first_only`` follows the merge without reranking, which
+    keeps the first hit of a node.
+    """
+    collected: dict[str, _result_text.ResultParts] = {}
+    for items in result_lists:
+        for item in items:
+            node_id = item.get("node_id")
+            if not node_id or (first_only and node_id in collected):
+                continue
+            parts = collected.setdefault(node_id, _result_text.ResultParts())
+            text = item.get("text")
+            source = item.get("source")
+            if source == "keyword" or (source == "vector" and not item.get(_NODE_DOCUMENT)):
+                if isinstance(text, str) and text:
+                    parts.bodies.append((text, item.get(_PRIVATE_PROVENANCE)))
+                continue
+            parts.from_node = True
+            # A graph hit carries the node's properties as its metadata.
+            props = item.get("metadata" if source == "graph" else "properties")
+            if parts.props is None and props:
+                parts.props = props
+    return collected
 
 
 def _tag_fold_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1324,6 +1364,8 @@ class HybridQuery:
                 )
                 if proof is not None:
                     item[_PRIVATE_PROVENANCE] = proof
+                elif _result_text.is_node_document(result.source_id, result.metadata):
+                    item[_NODE_DOCUMENT] = True
             result_lists.append(_tag_fold_bodies(vector_items))
 
         # --- Stage 2: BM25 keyword search ---
@@ -1368,6 +1410,8 @@ class HybridQuery:
             )
             if graph_results:
                 result_lists.append([r.to_dict() for r in graph_results])
+
+        parts_by_node = _collect_parts(result_lists, first_only=not use_rerank)
 
         # --- Stage 4: Rerank ---
         if use_rerank and result_lists:
@@ -1481,6 +1525,25 @@ class HybridQuery:
                 pid = scope_pack_id(item)
                 if pid:
                     metadata["pack_id"] = pid
+            provenance = item.get(_PRIVATE_PROVENANCE)
+            source_chars = item.get(_PRIVATE_SOURCE_CHARS)
+            if isinstance(source_chars, bool) or not isinstance(source_chars, int):
+                source_chars = None
+            text = item.get("text")
+            invalidated = bool(item.get(_PRIVATE_PROVENANCE_INVALIDATED))
+            transformed = bool(item.get(_PRIVATE_TRANSFORMED))
+            node_has_rest = False
+            node_id = item.get("node_id")
+            parts = parts_by_node.get(node_id) if node_id else None
+            if parts is not None and parts.from_node:
+                # #1068: the ranking text of a node is not for a reader.
+                shown_text = _result_text.show(
+                    node_id, parts, metadata, lambda: self._read_node(node_id, pack_ids), QUERY_FIELD_CHAR_LIMIT
+                )
+                text, provenance = shown_text.text, shown_text.proof
+                transformed, node_has_rest = shown_text.incomplete, shown_text.node_has_rest
+                invalidated, source_chars = False, None
+            metadata = public_properties(metadata)
             members = item.get(_FOLDED_MEMBERS) or []
             member_results = [to_result(member) for member in members]
             if members:
@@ -1488,15 +1551,11 @@ class HybridQuery:
                     "count": len(members),
                     "members": [member.to_dict() for member in member_results],
                 }
-            provenance = item.get(_PRIVATE_PROVENANCE)
-            source_chars = item.get(_PRIVATE_SOURCE_CHARS)
-            if isinstance(source_chars, bool) or not isinstance(source_chars, int):
-                source_chars = None
             return QueryResult(
                 source=item.get("source", "hybrid"),
-                node_id=item.get("node_id"),
+                node_id=node_id,
                 score=item.get("rerank_score") or item.get("score", 0.0),
-                text=item.get("text"),
+                text=text,
                 metadata=metadata,
                 graph_context=item.get("graph_context"),
                 # #61: only the flat-merge branch sets "raw_score" on the
@@ -1505,9 +1564,10 @@ class HybridQuery:
                 raw_score=item.get("raw_score"),
                 folded_count=len(members),
                 provenance=dict(provenance) if isinstance(provenance, dict) else None,
-                provenance_invalidated=bool(item.get(_PRIVATE_PROVENANCE_INVALIDATED)),
-                text_transformed=bool(item.get(_PRIVATE_TRANSFORMED)),
+                provenance_invalidated=invalidated,
+                text_transformed=transformed,
                 source_chars=source_chars,
+                node_has_rest=node_has_rest,
                 folded_members=member_results,
                 source_id=item.get("source_id"),
                 version=blocks.get(item.get("node_id")) if blocks else None,
@@ -1518,6 +1578,17 @@ class HybridQuery:
         with span("result_convert"):
             results = [to_result(item) for item in merged[:limit]]
         return QueryOutcome(results=results, warnings=warnings)
+
+    def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
+        """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""
+        if not self._graph.available:
+            return None
+        try:
+            props = self._graph.get_node_by_id_scoped(node_id, pack_ids)
+        except Exception as exc:
+            logger.debug("Node read for a result text failed: %s", type(exc).__name__)
+            return None
+        return props if isinstance(props, dict) and not props.get("property_decode_error") else None
 
     def _bm25_probe_fingerprint(self) -> tuple[int, str] | None:
         """Return a native fingerprint or a legacy capped-input marker."""

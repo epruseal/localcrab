@@ -19,6 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
+from opencrab.pack.write_gate import public_properties
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
@@ -447,14 +448,9 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
     # free to drift into a distinguishable one.
     if result is None:
         return {"found": False, "node_id": node_id}
-    # #55: same normalised fields ontology_list_nodes exposes (node_type/space/
-    # properties), added alongside the pre-existing "node" key rather than
-    # replacing it -- "node" is part of this tool's public MCP contract and at
-    # least one existing test pins its exact shape (tests/test_mcp.py,
-    # tests/test_mcp_dispatch_extended.py), so removing it would be a breaking
-    # change for any external caller reading it. "properties" and "node" are
-    # the same object (no copy), so a caller reading either sees identical
-    # data.
+    # #55: the same normalised fields as a row of ontology_list_nodes. #1068: the
+    # old "node" key held the same properties a second time and is gone.
+    result = public_properties(result)
     node_type = result.get("node_type", "")
     n_space = result.get("space", "")
     response: dict[str, Any] = {
@@ -462,10 +458,9 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
         "node_id": node_id,
         "node_type": node_type,
         "space": n_space,
-        "node": result,
         "properties": result,
     }
-    # #428: the store's marker also sits inside node/properties; surface it
+    # #428: the store's marker also sits inside properties; surface it
     # at the top level so a caller does not read {} as a real empty node.
     if result.get("property_decode_error"):
         response["property_decode_error"] = True
@@ -743,7 +738,7 @@ def ontology_list_nodes(
             "node_id": n_id,
             "node_type": node_type,
             "space": n_space,
-            "properties": props,
+            "properties": public_properties(props),
         })
 
     response: dict[str, Any] = {
@@ -845,6 +840,8 @@ def ontology_list_edges(
     try:
         rows = graph.export_edges_scoped(effective, limit=limit + 1)
         edges, decode_errors = _drop_decode_errors(rows[:limit])
+        hidden = ("source_props", "target_props", "rel_props")
+        edges = [{k: public_properties(v or {}) if k in hidden else v for k, v in e.items()} for e in edges]
         response: dict[str, Any] = {
             "edges": edges, "total": len(edges), "pack_id_filter": pack_id, **family,
         }

@@ -278,7 +278,7 @@ def test_corrupt_properties_keep_the_decode_contract_in_a_version_store(env, sto
     got = _get(env, "plain-a")
     if found:
         assert got["found"] is True and got["property_decode_error"] is True
-        assert got["node"] == want
+        assert got["properties"] == want
     else:
         assert got == {"found": False, "node_id": "plain-a"}
 

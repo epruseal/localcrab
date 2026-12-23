@@ -594,8 +594,8 @@ def _assert_lookup(result: dict, pack_id: str) -> None:
     assert "prep-1" in result["ids"], result
     direct = result["node"]
     assert direct.get("found") is True, direct
-    assert direct["node"]["id"] == "prep-1", direct
-    assert direct["node"]["pack_id"] == pack_id, direct
+    assert direct["properties"]["id"] == "prep-1", direct
+    assert direct["properties"]["pack_id"] == pack_id, direct
 
 
 def _assert_status(output: str) -> None:

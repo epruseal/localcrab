@@ -829,11 +829,9 @@ class TestToolDispatch:
             result = dispatch_tool("ontology_get_node", {"node_id": "dataset:test"})
             assert result["found"] is True
             assert result["node_id"] == "dataset:test"
-            assert "node" in result
-            # #55: "properties" is a new field alongside the pre-existing
-            # "node" key (added, not a replacement -- "node" stays for
-            # backward compat), and both point at the SAME object.
-            assert result["properties"] is result["node"]
+            # #1068: "properties" is the only copy of the node.
+            assert result["properties"] == graph.get_node_by_id_scoped.return_value
+            assert "node" not in result
             assert result["node_type"] == "Dataset"
             assert result["space"] == "resource"
 

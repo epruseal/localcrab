@@ -551,6 +551,13 @@ class Identity:
             (pack, value)).fetchone()
         return None if found is None else ("", json.loads(found[0]))
 
+    def node_row(self, ident: Ident) -> bool:
+        """노드의 색인용 글을 담은 벡터 행인가. 결과에는 그 글이 아니라 노드의 내용이 나온다(#1068)."""
+        from opencrab.ontology.result_text import is_node_document
+
+        found = self.read(ident) if ident[1] == "row" else None
+        return found is not None and is_node_document(ident[2], found[1])
+
     def _group(self, ident: Ident) -> tuple[frozenset[Ident], frozenset[Ident]]:
         """조각 하나의 (같은 조각의 id 묶음, 그 조각이 속한 노드와 문서)."""
         found = self.read(ident)
@@ -562,7 +569,7 @@ class Identity:
         if kind != "node":
             owner = (pack, "node", str(props.get("node_id") or value))
             if (node := self.read(owner)) is not None:
-                (same if _squash(text) in _squash(node[0]) else of).add(owner)
+                (same if self.node_row(ident) or _squash(text) in _squash(node[0]) else of).add(owner)
                 of |= _documents(pack, node[1])
         return frozenset(same), frozenset(of | _documents(pack, props))
 
@@ -578,7 +585,7 @@ class Identity:
             if not (isinstance(pack, str) and pack and item.node_id):
                 continue
             shown = [i for i, text in pieces.get((pack, item.node_id), {}).items()
-                     if text and text[:200] in (item.text or "")]
+                     if self.node_row(i) or (text and text[:200] in (item.text or ""))]
             groups = [self.group(i) for i in shown] or [self.group((pack, "node", item.node_id))]
             seen |= {same for same, _ in groups if same}
             of |= {i for _, more in groups for i in more}

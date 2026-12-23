@@ -47,6 +47,10 @@ NODE_STAMPED = ("pack_id", "owner_id")
 EDGE_STAMPED = ("pack_id",)
 SOURCE_STAMPED = ("pack_id", "user_id")
 
+# The two names under which a stored row holds the id of its owner. A read response
+# does not carry them (#1068): ``content_pack_list`` tells ownership as ``is_owner``.
+IDENTITY_KEYS = ("owner_id", "user_id")
+
 # Identity a request may never carry, at any value. Superset of the stamped
 # keys: `tenant_id`/`subject_id`/`created_by` are not stamped by the gate but
 # are still refused from outside, because accepting them lets a caller author
@@ -151,6 +155,11 @@ def stamp(
             )
         out[key] = expected
     return out
+
+
+def public_properties(props: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of stored properties or metadata without the id of the owner."""
+    return {key: value for key, value in props.items() if key not in IDENTITY_KEYS}
 
 
 def authorize(
