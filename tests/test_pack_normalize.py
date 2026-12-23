@@ -909,9 +909,9 @@ def _fingerprint(table):
 
 
 TABLE_FINGERPRINTS = {
-    "REL_MAP": ("a269d2029ccf067947cb468fb8880d4e453cb5c5a6f5b0f5c71641f3fbed3516", 55),
+    "REL_MAP": ("aaf34a50a933cd8e7472fc912c8906c1011dd2c3c2ee7a863f449733558676ef", 54),
     "REVERSE_RELATIONS": ("b9ac61265dba3b6a955bbb4178d6fde0692b2443e53740075f1ba894fc1b012b", 3),
-    "LABEL_SPACE_OVERRIDE": ("e500bcbe982f3bb6b33c45ea056ef178567ee0c544c6b77afaf025a36c99858e", 50),
+    "LABEL_SPACE_OVERRIDE": ("5b5a1a3aaa892d4fa16dc422924c4cc59a5ffbcc766770f26499138412508596", 59),
     "NODE_TYPE_OVERRIDE": ("a78048f4610c345c16416bf2c2faf603787eeda39528e328eb63824f5f1c0b36", 81),
     "SPACE_DEFAULT_TYPE": ("281b8aa6600302f054040006c7402bdbcee2d9cfa9bc6fcabe7fd102ee4f1398", 9),
 }
@@ -960,7 +960,6 @@ JUDGMENT_MAPPINGS = {
     "ACHIEVES": "contributes_to",
     "AFFECTS": "optimizes",
     "CONSTRAINS": "governs",
-    "CONTAINS_TURN": "describes",
     "DEPENDS_ON": "related_to",
     "ENABLES": "contributes_to",
     "EVIDENCES": "contains",
@@ -990,7 +989,7 @@ class TestOverrideTakesPrecedenceOverRelMap:
 
     실측: 비반전 override 45 건 중 **38 건이 REL_MAP 폴백과 다른 relation** 을 낸다.
     `SUPPORTS` 를 예로 들면 폴백은 `supports` 지만 lever->evidence 에서는
-    `evidenced_by`, policy->evidence 에서는 `cites` 다. return 이 사라지면 그 38 건이
+    `evidenced_by`, resource->evidence 에서는 `derived_from` 다. return 이 사라지면 그 38 건이
     조용히 폴백 값으로 실린다 — 라이브에서 근거 연결의 의미가 바뀐다.
     """
 
@@ -1030,7 +1029,7 @@ class TestOverrideTakesPrecedenceOverRelMap:
         assert N.resolve_edge("SUPPORTS", "lever", "evidence") == \
             ("lever", "evidenced_by", "evidence", False)
         assert N.resolve_edge("SUPPORTS", "policy", "evidence") == \
-            ("policy", "cites", "evidence", False)
+            ("policy", "supports", "evidence", False)
 
 
 def test_rel_map_partitions_into_identity_and_judgment():

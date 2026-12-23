@@ -182,9 +182,21 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
             "The lever moves the outcome toward its target.",
             note="If the direction is known, use `lever raises outcome` or `lever lowers outcome`.",
         ),
+        "affects": _entry(
+            "The lever changes the outcome, but in which direction is not known.",
+            note="If the direction is known, use `lever raises outcome`, `lever lowers outcome` or "
+            "`lever stabilizes outcome`.",
+        ),
     },
     ("lever", "concept"): {
         "affects": _entry("The lever changes the state of the concept."),
+    },
+    ("claim", "concept"): {
+        "describes": _entry("The claim is about the concept.", "schema:about"),
+    },
+    ("community", "resource"): {
+        "clusters": _entry("The community has the resource as a member."),
+        "summarizes": _entry("The community, or its report, summarizes the resource."),
     },
     ("community", "concept"): {
         "clusters": _entry("The community has the concept as a member."),

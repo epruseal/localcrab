@@ -74,6 +74,7 @@ from opencrab.pack import delete_journal
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_sealed, shard_paths
 from opencrab.pack.live_data import require_live_data
 from opencrab.pack.normalize import (
+    FORMER_RELATION,
     edge_properties,
     resolve_chunk_space,
     resolve_edge,
@@ -4127,6 +4128,9 @@ def load_edges(
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
     check_data_dir(builder._sql, builder._graph, builder._docs)
     endpoint = _endpoint_reader(builder._graph, id_map)
+    # 관계 이름이 바뀐 행(#1114): 새 키 → 옛 키. 새 엣지가 저장되지 않은 것만 끝에서 옛 키를 보호한다.
+    renamed: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+    landed: set[tuple[str, str, str]] = set()
 
     def send(rows) -> None:
         nonlocal ok, skip, err, n_replaced, n_blocked, n_same
@@ -4138,6 +4142,7 @@ def load_edges(
             if unchanged and edge_key not in sent:
                 ok += 1
                 n_same += 1
+                landed.add(edge_key)
                 continue
             sent.add(edge_key)  # 이 엣지를 읽어 둔 값은 낡았다. 같은 키의 뒤 행도 보낸다.
             try:
@@ -4166,6 +4171,7 @@ def load_edges(
                                     src_id[:8], tgt_id[:8], raw_label, relation, _failure_text(fails))
                 else:
                     ok += 1
+                    landed.add(edge_key)
                     if isinstance(res, dict) and res.get("replaced"):
                         n_replaced += 1
             except IdentityUnverifiableError as exc:
@@ -4236,18 +4242,23 @@ def load_edges(
             # stale_delete_would_run=True, 2026-08-11 적대 검증).
             applied.add((src_id, relation, tgt_id))
 
-        props = edge_properties(pack_name, row, raw_label)
+        props = edge_properties(pack_name, row, raw_label, from_space, to_space)
 
         # 같은 호출에서 이미 처리한 최종 키는 교체 후보가 아니다(위 docstring).
         edge_key = (src_id, relation, tgt_id)
         replace_own = replace_changed and edge_key not in handled_keys
         handled_keys.add(edge_key)
+        former = FORMER_RELATION.get((raw_label.upper(), from_space, to_space))
+        if former:
+            renamed[edge_key] = (src_id, former, tgt_id)
 
         rows.append((raw_label, from_space, src_id, relation, to_space, tgt_id, props, src_info, tgt_info, replace_own))
         if len(rows) >= EDGE_BATCH:
             send(rows)
             rows = []
     send(rows)
+    if applied is not None:
+        applied.update(old for new, old in renamed.items() if new not in landed)
 
     if n_same:
         if counters is not None:

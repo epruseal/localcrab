@@ -49,7 +49,6 @@ REL_MAP: Mapping[str, str] = MappingProxyType({
     "USES_CANONICAL_PART": "related_to",
     # 대화 기록 팩
     "HAS_SESSION":         "contains",      # resource/Project → evidence/LogEntry
-    "CONTAINS_TURN":       "describes",     # evidence/LogEntry → concept/Topic
     # 디자인 시스템 팩
     "ACHIEVES":            "contributes_to",  # concept→outcome
     "ENABLES":             "contributes_to",  # concept→outcome
@@ -121,7 +120,8 @@ LABEL_SPACE_OVERRIDE: Mapping[tuple[str, str, str], tuple[str, bool]] = MappingP
     ("SUPPORTS", "claim",     "evidence"): ("supports",      True),   # 반전 → evidence→claim:supports
     ("SUPPORTS", "claim",     "outcome"):  ("supports",      False),  # claim→outcome:supports
     ("SUPPORTS", "lever",     "evidence"): ("evidenced_by",  False),
-    ("SUPPORTS", "policy",    "evidence"): ("cites",         False),
+    ("SUPPORTS", "policy",    "evidence"): ("supports",      False),  # 문법의 뜻이 "정책이 근거의 뒷받침을 받는다"다
+    ("SUPPORTED_BY", "policy", "evidence"): ("supports",     False),
     ("SUPPORTS", "outcome",   "evidence"): ("evidenced_by",  False),
     ("SUPPORTS", "concept",   "evidence"): ("evidenced_by",  False),
     ("SUPPORTS", "community", "evidence"): ("evidenced_by",  False),
@@ -154,6 +154,7 @@ LABEL_SPACE_OVERRIDE: Mapping[tuple[str, str, str], tuple[str, bool]] = MappingP
     # supported_by(claim→evidence)는 evidence_for의 역방향 중복이라 의도적 미매핑(skip). 같은 근거의 중복 적재를 막는다
     ("ORGANIZES",    "concept",  "evidence"): ("evidenced_by", False),  # 세션조직 concept→turn evidence
     ("ORGANIZES",    "resource", "resource"): ("cites",        False),  # 세션→세션 조직
+    ("CONTAINS_TURN", "evidence", "concept"): ("describes",    False),  # LogEntry→Topic. 주장→개념은 이 뜻이 아니다
     ("PRODUCED",     "subject",  "evidence"): ("evidenced_by", False),  # 발화 주체→evidence
     ("HAS_EVIDENCE", "resource", "evidence"): ("contains",     False),  # 세션문서→turn
     ("EVIDENCE_FOR", "evidence", "claim"):    ("supports",     False),  # turn→claim
@@ -163,8 +164,17 @@ LABEL_SPACE_OVERRIDE: Mapping[tuple[str, str, str], tuple[str, bool]] = MappingP
     ("ABOUT",        "resource", "concept"):  ("mentions",     False),  # 세션문서→주제 concept
     ("SUPPORTS_OUTCOME", "claim", "outcome"): ("supports",     False),  # claim→성과 (2026-07-06 회수)
     ("MENTIONS_MODEL", "resource", "concept"): ("mentions",    False),  # 세션→모델 concept (2026-07-06 회수)
+    ("ABOUT",        "claim",    "concept"):  ("describes",    False),  # 주장→주제 concept (#1114)
+    ("HAS_SESSION",  "community", "resource"): ("clusters",    False),  # 묶음→구성원 자료 (#1114)
     # (미매핑 의도적 skip: claim→evidence supported_by=evidence_for 중복,
-    #  concept→claim organizes·community→resource has_session=grammar 쌍 부재)
+    #  concept→claim organizes=grammar 쌍 부재)
+    # ── 관찰이 가리키는 자료 (#1114). 무엇으로 가리키는지는 아래 LABEL_KIND ──────
+    ("LINKS_TO",       "evidence", "resource"): ("cites",      False),
+    ("HAS_ATTACHMENT", "evidence", "resource"): ("cites",      False),
+    # ── 의존과 방향 없는 영향 (#1114) ─────────────────────────────────────────
+    ("DEPENDS_ON",   "concept",  "concept"):  ("depends_on",   False),
+    ("AFFECTS",      "lever",    "outcome"):  ("affects",      False),
+    ("INFLUENCES",   "lever",    "outcome"):  ("affects",      False),
     # ── 행정 문서 팩 ────────────────────────────────────────────────────────
     ("CONTAINS",     "policy",   "evidence"): ("cites",      False),  # policy→evidence: cites
     ("MENTIONS",     "resource", "resource"): ("cites",      False),  # resource→resource: cites
@@ -182,6 +192,20 @@ LABEL_SPACE_OVERRIDE: Mapping[tuple[str, str, str], tuple[str, bool]] = MappingP
     ("COMPLIES_WITH","claim",    "resource"): ("states",     True),   # 반전 → resource→claim:states
     ("SCOPES",       "resource", "concept"):  ("mentions",   False),  # resource→concept: mentions
 })
+
+# (label, src_space, tgt_space) → 엣지 속성 kind. 관계 이름이 `cites` 하나로 모이므로 라벨의 뜻을 여기 남긴다.
+LABEL_KIND: Mapping[tuple[str, str, str], str] = MappingProxyType({
+    ("LINKS_TO", "evidence", "resource"): "link",
+    ("HAS_ATTACHMENT", "evidence", "resource"): "attachment",
+})
+
+# (label, src_space, tgt_space) → #1114 앞에서 저장하던 관계. 새 이름의 저장이 실패하면 적재기가 옛 엣지를 남긴다.
+FORMER_RELATION: Mapping[tuple[str, str, str], str] = MappingProxyType({
+    ("DEPENDS_ON", "concept", "concept"): "related_to",
+    ("SUPPORTS", "policy", "evidence"): "cites",
+    ("AFFECTS", "lever", "outcome"): "optimizes",
+})
+
 
 def _json_text(value) -> str | None:
     """값의 JSON 글. JSON이나 UTF-8로 적을 수 없으면 None이다."""
@@ -215,13 +239,21 @@ def flatten_props(d: dict) -> dict:
     return out
 
 
-def edge_properties(pack_name: str, row: dict, label: str) -> dict:
+def fill_kind(props: dict, label: str, from_space: str, to_space: str) -> None:
+    """라벨이 뜻하는 `kind`를 적는다. 팩이 적은 값이 있으면 그대로 둔다(#1114)."""
+    kind = LABEL_KIND.get(((label or "").upper(), from_space, to_space))
+    if kind and not props.get("kind"):
+        props["kind"] = kind
+
+
+def edge_properties(pack_name: str, row: dict, label: str, from_space: str, to_space: str) -> dict:
     """팩 소스 엣지 행 → 저장할 속성. 적재와 판본 이관이 함께 쓴다(#1108). 두 끝과 관계는 넣지 않는다.
 
     팩 태그는 행의 속성을 합친 뒤에 붙인다. 파일에 든 다른 팩의 `pack_id`가 소유를 바꾸지 못하며, 그 값은
     `origin_pack_id`로 남는다. 파일의 `source_label`이 비어 있으면 행의 라벨을 적는다.
     """
     props = flatten_props(row.get("properties") or {})
+    fill_kind(props, label, from_space, to_space)
     props["source_label"] = props.get("source_label") or label
     if props.get("pack_id") and props["pack_id"] != pack_name:
         props["origin_pack_id"] = props["pack_id"]

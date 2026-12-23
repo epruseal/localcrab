@@ -137,7 +137,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 | `ontology_list_edges` | `limit`(기본 200) | 출발 id, 관계, 도착 id | `truncated: true`. `total`은 돌려준 수다 |
 | `ontology_impact` | `affected_nodes` 20개 | 두 방향과 여러 관계를 번갈아(#937) | `affected_nodes_truncated: true` |
 | 같음 | `affected_spaces`와 영향 분류는 이웃 50개 | 같음 | `affected_spaces_truncated: true` |
-| `ontology_lever_simulate` | 결과 관계 20개, 개념 10개 | 관계, 노드 id | `predicted_outcome_changes_truncated: true`, `affected_concepts_truncated: true` |
+| `ontology_lever_simulate` | 결과 관계 20개, 방향을 모르는 결과 20개, 개념 10개 | 관계, 노드 id | `predicted_outcome_changes_truncated: true`, `affected_outcomes_truncated: true`, `affected_concepts_truncated: true` |
 
 - `limit`이 0이나 음수면 빈 쪽이다. 이때는 `truncated`를 넣지 않는다.
 - 순서는 모두 코드 포인트 순서이고 SQLite와 PostgreSQL이 같다.
@@ -166,6 +166,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 | `is_lever`(레버) | `false`: 레버 공간의 노드가 아니다. 예측이 비어 있고 `note`가 유형을 알린다. `null`: 노드가 없거나 공간을 알 수 없다. 공간만 모르는 노드는 관계로 예측한다 |
 | `name`(레버의 결과와 개념) | `name`, `title`, `label` 가운데 글이 있는 첫 값. id와 같은 값은 이름이 아니다. 없으면 `null` |
 | `predicted_delta`(레버) | `magnitude`에 요청한 방향의 계수와 관계의 계수를 곱한 값(`raises` 1, `lowers` -1, `optimizes` 0.8, `stabilizes` 0). 방향과 상대 크기만 뜻하고 잰 값이 아니다 |
+| `affected_outcomes`(레버) | `affects`로 이은 결과(#1114). 영향을 주지만 방향이 적혀 있지 않아 `predicted_delta`가 없다. `predicted_outcome_changes`에는 나오지 않는다 |
 
 한계
 

@@ -97,11 +97,11 @@ def test_rows_of_the_old_rule_change_once(load, monkeypatch):  # noqa: F811
 
 def test_an_edge_keeps_its_label_and_its_first_pack():
     row = {"properties": {"source_label": None, "pack_id": "elsewhere", "pack": "older", "note": "n"}}
-    assert normalize.edge_properties("mine", row, "CITES") == {
+    assert normalize.edge_properties("mine", row, "CITES", "resource", "resource") == {
         "source_label": "CITES", "pack_id": "mine", "origin_pack_id": "elsewhere", "note": "n"}
-    assert normalize.edge_properties("mine", {"properties": {"source_label": "RAW"}}, "cites") == {
+    assert normalize.edge_properties("mine", {"properties": {"source_label": "RAW"}}, "cites", "resource", "resource") == {
         "source_label": "RAW", "pack_id": "mine"}
-    assert normalize.edge_properties("mine", {}, "CITES") == {"source_label": "CITES", "pack_id": "mine"}
+    assert normalize.edge_properties("mine", {}, "CITES", "resource", "resource") == {"source_label": "CITES", "pack_id": "mine"}
 
 
 def test_a_version_migration_compares_by_the_same_rule(env, monkeypatch):  # noqa: F811

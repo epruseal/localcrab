@@ -132,6 +132,7 @@ def test_the_analysis_answers_while_another_process_writes_and_stores_nothing(se
              "predicted_delta": 0.5},
             {"node_id": "o-none", "node_type": "Risk", "name": None, "relation": "raises", "predicted_delta": 0.5},
         ],
+        "affected_outcomes": [],
         "affected_concepts": [{"node_id": "c-label", "node_type": "Concept", "name": "demand"}],
         "impact_categories": ["I5", "I7"],
         "note": "Lever 'lev' moved in direction 'raises' with magnitude 0.50.",

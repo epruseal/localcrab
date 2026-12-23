@@ -12,7 +12,7 @@ from typing import Any
 # Grammar versioning
 # ---------------------------------------------------------------------------
 
-GRAMMAR_VERSION = "1.2.0"
+GRAMMAR_VERSION = "1.3.0"
 
 # ---------------------------------------------------------------------------
 # Spaces
@@ -129,7 +129,7 @@ META_EDGES: list[dict[str, Any]] = [
     {
         "from_space": "lever",
         "to_space": "outcome",
-        "relations": ["raises", "lowers", "stabilizes", "optimizes"],
+        "relations": ["raises", "lowers", "stabilizes", "optimizes", "affects"],
         "description": "Levers directly control outcome values.",
     },
     {
@@ -324,6 +324,18 @@ META_EDGES: list[dict[str, Any]] = [
         "to_space": "subject",
         "relations": ["mentions"],
         "description": "Evidence names a subject.",
+    },
+    {
+        "from_space": "claim",
+        "to_space": "concept",
+        "relations": ["describes"],
+        "description": "Claims are about concepts.",
+    },
+    {
+        "from_space": "community",
+        "to_space": "resource",
+        "relations": ["clusters", "summarizes"],
+        "description": "Communities group and summarize resources.",
     },
 ]
 

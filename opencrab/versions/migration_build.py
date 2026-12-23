@@ -49,7 +49,7 @@ def _edge(pack, row, nodes):
     _, rel, _, reverse = normalize.resolve_edge(label, nodes[src][0], nodes[dst][0])
     if reverse:
         src, dst = dst, src
-    props = normalize.edge_properties(pack, row, label)
+    props = normalize.edge_properties(pack, row, label, nodes[src][0], nodes[dst][0])
     props.update(from_id=src, relation=rel, to_id=dst)
     return (src, rel, dst), props
 

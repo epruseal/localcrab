@@ -319,8 +319,10 @@ class ImpactEngine:
 
         The result lists at most ``OUTCOME_CAP`` outcome relations and ``CONCEPT_CAP``
         concepts, in the order of relation and node id (#995).
-        ``predicted_outcome_changes_truncated`` and ``affected_concepts_truncated`` are
-        present and true when more exist in the scope. ``graph_error`` is present when
+        ``affected_outcomes`` lists at most ``OUTCOME_CAP`` outcomes that the lever affects
+        in a direction that is not known. They have no predicted delta (#1114).
+        ``predicted_outcome_changes_truncated``, ``affected_outcomes_truncated`` and
+        ``affected_concepts_truncated`` are present and true when more exist in the scope. ``graph_error`` is present when
         the graph could not be read (#994).
 
         ``found`` is None when the lookup of the node failed. ``is_lever`` is false for a
@@ -337,6 +339,7 @@ class ImpactEngine:
 
         outcomes: list[dict[str, Any]] = []
         concepts: list[dict[str, Any]] = []
+        affected: list[dict[str, Any]] = []
         notes: dict[str, Any] = {}
 
         lever, graph_error = self._find(lever_id, pack_ids, "Lever simulation: lever lookup")
@@ -367,19 +370,14 @@ class ImpactEngine:
                         "predicted_delta": _predict_delta(direction, rel, magnitude),
                     })
 
-                # Concept 탐색: lever → affects → concept
-                rows = self._graph.find_by_relations_scoped(
-                    lever_id, ["affects"], pack_ids, "out", CONCEPT_CAP + 1
-                )
-                if len(rows) > CONCEPT_CAP:
+                # lever → affects → concept, outcome. 방향이 없으므로 예측 수치를 내지 않는다(#1114).
+                to_outcomes, to_concepts = self._affected_by(lever_id, pack_ids)
+                if len(to_outcomes) > OUTCOME_CAP:
+                    notes["affected_outcomes_truncated"] = True
+                if len(to_concepts) > CONCEPT_CAP:
                     notes["affected_concepts_truncated"] = True
-                for r in rows[:CONCEPT_CAP]:
-                    props = r.get("properties") or {}
-                    concepts.append({
-                        "node_id": props.get("id", "?"),
-                        "node_type": r.get("node_type") or (r.get("labels") or ["Concept"])[0],
-                        "name": _node_name(props),
-                    })
+                affected += to_outcomes[:OUTCOME_CAP]
+                concepts += to_concepts[:CONCEPT_CAP]
             except Exception as exc:
                 notes["graph_error"] = _graph_read_failed("Lever simulation: graph query", exc)
 
@@ -401,11 +399,33 @@ class ImpactEngine:
             "node_type": node_type,
             "is_lever": is_lever,
             "predicted_outcome_changes": outcomes,
+            "affected_outcomes": affected,
             "affected_concepts": concepts,
             "impact_categories": ["I5", "I7"] if lever and is_lever is not False else [],
             "note": note,
             **notes,
         }
+
+    def _affected_by(
+        self, lever_id: str, pack_ids: list[str]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """The outcomes and the other nodes at the end of ``affects``, one more than each cap when more exist.
+
+        The store cuts one list in the order of the node id. So the read goes on until
+        both lists are full or the edges end. Neither kind takes the places of the other."""
+        limit = OUTCOME_CAP + CONCEPT_CAP + 2
+        while True:
+            rows = self._graph.find_by_relations_scoped(lever_id, ["affects"], pack_ids, "out", limit)
+            outcomes: list[dict[str, Any]] = []
+            others: list[dict[str, Any]] = []
+            for r in rows:
+                props = r.get("properties") or {}
+                node_type = r.get("node_type") or (r.get("labels") or ["Concept"])[0]
+                to = outcomes if _node_space({**props, "node_type": node_type}) == "outcome" else others
+                to.append({"node_id": props.get("id", "?"), "node_type": node_type, "name": _node_name(props)})
+            if len(rows) < limit or (len(outcomes) > OUTCOME_CAP and len(others) > CONCEPT_CAP):
+                return outcomes[:OUTCOME_CAP + 1], others[:CONCEPT_CAP + 1]
+            limit *= 4
 
 
 # ---------------------------------------------------------------------------

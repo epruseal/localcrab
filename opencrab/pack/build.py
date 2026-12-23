@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from opencrab.pack.jsonl_io import write_jsonl_sharded
-from opencrab.pack.normalize import resolve_edge
+from opencrab.pack.normalize import fill_kind, resolve_edge
 from opencrab.pack.schema import (
     ALL_SPACES,
     ALLOWED,
@@ -151,6 +151,7 @@ class Pack:
             return
         self._ek.add(k)
         p = dict(props or {})
+        fill_kind(p, raw, ss, tt)   # 라벨이 cites로 바뀌면 적재기는 원래 라벨을 모른다(#1114)
         if rel != raw:
             p['source_label'] = raw
         self.edges.append({'id': self.uid('edge', src, rel, tgt), 'workspace_id': self.slug,
