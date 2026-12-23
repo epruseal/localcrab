@@ -178,7 +178,8 @@ def test_a_prepared_load_stores_the_same_and_embeds_nothing_under_the_lock(world
     assert loads.held == []
     if incremental:
         nodes, chunks = counts
-        assert nodes[:5] == (1, 7, 1, 3, 0), "같은 행은 하나다"
+        # 새 노드를 다른 내용으로 되풀이한 행은 신원 충돌이라 오류로 센다.
+        assert nodes[:5] == (1, 7, 1, 2, 1), "같은 행은 하나다"
         assert chunks[:4] == (2, 3, 1, 2)
         # 바뀐 것이 없으면 임베딩하지 않는다. 같은 id를 다르게 되풀이한 두 행은 늘 내용을 바꾸므로 뺀다.
         for _ in range(2):
