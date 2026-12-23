@@ -330,7 +330,9 @@ def test_the_score_counts_what_the_loader_stores(tmp_path):
     own = [_row("vrev:1", "claim", "Claim"), _row("dataset:x", "claim", "Claim")]  # 판정하지 않는 노드는 분모에도 없다
     links = [_link("ev-1", "SUPPORTS", key) for key in ("c", "c2", "vrev:1", "dataset:x")]
     assert "(1/2 = 50%)" in _grade(tmp_path, [*nodes[:2], refused, *own], links)["report"][3]
-    nodes[0]["node_type"] = "TextUnit"  # 파일의 이 유형은 개념 공간의 Topic으로 저장된다
+    nodes[0]["node_type"] = "TextUnit"  # 근거로 저장된다(#1140)
+    assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 11
+    nodes[0]["space"] = "concept"  # 다른 공간에 적은 이 유형은 개념 공간의 Topic으로 저장된다
     assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 0
 
 
