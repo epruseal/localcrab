@@ -3261,7 +3261,7 @@ def load_nodes(
         if repeated := first_rows.repeats(node_id, _node_content(space, node_type, node_id, props)):
             if repeated == "other":
                 err += 1
-                log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, node_id)
+                log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, _safe_summary_token(str(node_id)))
             continue
         id_map[node_id] = (space, node_type)
         if (given := row.get("node_type", "Concept")) != node_type:
@@ -3296,7 +3296,7 @@ def load_nodes(
         except NodeIdentityConflict:
             err += 1
             unchangeable += 1
-            log.warning("노드 %s/%s/%s reason=stored_node_differs", space, node_type, node_id)
+            log.warning("노드 %s/%s/%s reason=stored_node_differs", space, node_type, _safe_summary_token(str(node_id)))
         except Exception as exc:
             err += 1
             log.warning("노드 오류 %s: %s", node_id, exc)
@@ -3874,7 +3874,7 @@ def load_nodes_incremental(
             # 뒤 행을 쓰면 적재할 때마다 첫 행과 서로를 바꾼다(#1168).
             if repeated == "other":
                 ingest_err += 1
-                log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, node_id)
+                log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, _safe_summary_token(str(node_id)))
             continue
         if is_reserved_id(node_id):
             # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. DB 트리거보다 먼저 거부한다(#808 계약 10.3절).
@@ -4707,7 +4707,7 @@ def load_chunks(
             if repeated := first_rows.repeats(chunk_id, (row["text"], meta)):
                 if repeated == "other":
                     err += 1
-                    log.warning("청크(%s) %s reason=duplicate_id", pack_name, chunk_id)
+                    log.warning("청크(%s) %s reason=duplicate_id", pack_name, _safe_summary_token(str(chunk_id)))
                 continue
             if is_reserved_id(chunk_id):
                 # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. 쓰기 전에 거부한다(#808 계약 W-07).
@@ -4952,7 +4952,7 @@ def load_chunks_incremental(
             if repeated := first_rows.repeats(chunk_id, (row["text"], meta)):
                 if repeated == "other":
                     err += 1
-                    log.warning("청크(%s) %s reason=duplicate_id", pack_name, chunk_id)
+                    log.warning("청크(%s) %s reason=duplicate_id", pack_name, _safe_summary_token(str(chunk_id)))
                 continue
             if is_reserved_id(chunk_id):
                 # 판본 소유 id의 접두사는 판본 쓰기만 쓴다(#808 계약 10.3절).

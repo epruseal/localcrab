@@ -15,9 +15,12 @@ def pack(tmp_path):
     return _pack(tmp_path)
 
 
+TYPE_SPACE = {"c": "claim", "p": "policy", "l": "lever", "o": "outcome", "d": "resource", "e": "evidence"}
+
+
 def _pack(folder):
     made = Pack("synthetic", "합성 관계", out_root=str(folder))
-    for key, space in {"c": "claim", "p": "policy", "l": "lever", "o": "outcome", "d": "resource"}.items():
+    for key, space in list(TYPE_SPACE.items())[:-1]:
         made.node(key, key, TYPES[space], space)
     return made
 
@@ -186,14 +189,13 @@ def test_a_citation_of_a_resource_without_evidence_is_counted(pack, capsys):
     assert "뜻이 바뀐 라벨" not in _saved(pack, capsys)
 
 
-def test_the_tables_have_no_other_label_with_two_targets(pack):
+def test_the_tables_have_no_other_label_with_two_targets():
     """근거로 가도, 자료로 가도 문법에 맞는 라벨은 근거를 뜻하는 CITES뿐이다. 그래서 근거를 먼저 본다."""
     from opencrab.grammar.manifest import all_relations
     from opencrab.pack.normalize import LABEL_SPACE_OVERRIDE, REL_MAP
 
-    pack.node("e", "e", "Evidence", "evidence")
     labels = {*REL_MAP, *(key[0] for key in LABEL_SPACE_OVERRIDE), *(name.upper() for name in all_relations())}
     both = {(source, label) for source in "clop" for label in labels
-            if pack._fit(source, "e", label) and pack._fit(source, "d", label)}
+            if all(Pack._fit(source, end, label, TYPE_SPACE[source], TYPE_SPACE[end]) for end in "ed")}
     assert both == {("p", "CITES")}
     assert resolve_edge("CITES", "policy", "resource")[1] == "classifies"
