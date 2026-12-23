@@ -1312,11 +1312,11 @@ def test_three_lists_give_the_same_values(tmp_path, monkeypatch):
 
         auth = api.AuthContext(user_id=e.user_id, tier="free", principal=e.principal)
         monkeypatch.setattr(api, "_meter_call", lambda *_a: None)
-        rest = next(p for p in api.list_packs(auth=auth, ctx=SimpleNamespace(sql=e.sql))["packs"]
+        ctx = SimpleNamespace(sql=e.sql, graph=e.graph, settings=config.get_settings())
+        rest = next(p for p in api.list_packs(auth=auth, ctx=ctx)["packs"]
                     if p["pack_id"] == PACK)
         assert {k: rest[k] for k in want} == want
-        changed = api.set_pack_visibility(PACK, api.VisibilityRequest(visibility="private"), auth=auth,
-                                          ctx=SimpleNamespace(sql=e.sql))
+        changed = api.set_pack_visibility(PACK, api.VisibilityRequest(visibility="private"), auth=auth, ctx=ctx)
         assert set(rest) - {"created_at", "ingested_at", "updated_at"} == set(changed.get("pack", changed))
 
         stage = e.d / "packs" / PACK / "stage"

@@ -376,9 +376,12 @@ def test_content_pack_list_same_with_number_and_string_collision(monkeypatch, tm
                 old = _current(graph, monkeypatch, lambda k=kwargs: content_pack_list(**k))
                 assert new == old
                 assert new["node_count_known"] is True
-            # The pinned answer: the number group comes last and wins.
+            # The number group comes last and wins the aggregate. The title is the
+            # one of the pack's own anchor, as in the scores (#1119).
+            aggregate = {r["pack_id"]: r for r in graph.list_packs(0)}
+            assert aggregate["1"]["sample_title"] == "Number One"
             row = next(p for p in content_pack_list()["packs"] if p["pack_id"] == "1")
-            assert row["title"] == "Number One"
+            assert row["title"] == "String One"
     finally:
         graph.close()
 

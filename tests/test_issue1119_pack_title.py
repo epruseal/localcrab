@@ -189,7 +189,6 @@ def test_apply_changes_the_two_values_everywhere_and_nothing_else(world):
     assert after["ingested"] == OLD and after["touched"]
     for store in ("graph", "docs"):
         [old], [new] = before[store], after[store]
-        assert new.pop("space", "resource") == old.pop("space", "resource")
         assert new == old | NEW and new["note"] == "kept"
     [(document, metadata)] = after["vectors"]
     assert NEW["title"] in document and NEW["description"] in document and "old words" not in document

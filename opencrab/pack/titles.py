@@ -98,7 +98,8 @@ def _anchor(graph: Any, pack_id: str) -> dict[str, Any] | None:
         return None
     if (node_type, props.get("space")) != ("Dataset", "resource"):
         raise AdminError("anchor_shape", "the anchor of the pack is not a Dataset node of the resource space")
-    return props
+    # 그래프 저장소가 더한 키다. 문서에는 없으므로 앵커를 다시 쓸 때 넘기지 않는다.
+    return {key: value for key, value in props.items() if key not in ("id", "space")}
 
 
 def _new_anchor(anchor: dict[str, Any] | None, pack_id: str, changes: dict[str, str]) -> dict[str, Any] | None:
