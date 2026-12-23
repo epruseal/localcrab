@@ -250,7 +250,7 @@ def refuse_unready_folder(settings: Settings, *, need_user: bool = True) -> None
     """
     refuse_unmigrated_setup(settings)
     refuse_missing_registry(settings)
-    refuse_missing_store_files(settings)
+    refuse_missing_store_files(settings, at_start=True)
     if need_user:
         refuse_folder_without_user(settings)
 

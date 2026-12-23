@@ -301,7 +301,9 @@ def test_the_other_content_file_is_evidence(tmp_path, missing) -> None:
         with closing(factory.make_graph_store(cfg)) as graph:
             graph.upsert_node("Entity", "n1", {"name": "n1"}, space_id="concept")
     with pytest.raises(MissingStoreFileError, match=f"{missing} missing"):
-        refuse_missing_store_files(cfg)
+        factory.refuse_unready_folder(cfg)
+    # 새 폴더에서 한 저장소에 쓴 뒤 다른 저장소를 처음 여는 스크립트는 막지 않는다.
+    (factory.make_graph_store if missing == "graph.db" else factory.make_doc_store)(cfg).close()
 
 
 _CRASH = """

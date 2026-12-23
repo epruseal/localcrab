@@ -96,17 +96,20 @@ def _content_was_stored(path: str) -> bool:
         return False  # 저장소를 여는 쪽이 손상을 알린다.
 
 
-def refuse_missing_store_files(settings: Settings) -> None:
+def refuse_missing_store_files(settings: Settings, *, at_start: bool = False) -> None:
     """내용이 있던 폴더에 ``graph.db``나 ``doc_store.db``가 없으면 거부한다.
 
     로컬 파일을 만드는 그래프, 문서, 벡터 저장소의 생성 함수가 모두 부른다. 셋이 같은 두 파일을 보므로 여는
-    순서나 ``VECTOR_DB_FILE``이 문서 파일을 가리키는 설정이 결과를 바꾸지 않는다. 근거는 남은 파일 모두에서 찾는다.
-    원문만 있는 옛 기본 팩은 등록부에 흔적이 없다.
+    순서나 ``VECTOR_DB_FILE``이 문서 파일을 가리키는 설정이 결과를 바꾸지 않는다.
+
+    ``at_start``이면 그래프와 문서 파일도 서로의 근거로 본다. 원문만 있는 옛 기본 팩은 등록부에 흔적이 없다. 생성
+    함수는 이것을 보지 않는다. 새 폴더에서 한 저장소에 쓴 뒤 다른 저장소를 처음 여는 스크립트는 정상이다.
     """
     if not _separate_files(settings):
         return
     missing = [name for name in _CONTENT_TABLES if not os.path.exists(_path(settings, name))]
-    if missing and any(_content_was_stored(_path(settings, name)) for name in (_REGISTRY, *_CONTENT_TABLES)):
+    evidence = (_REGISTRY, *_CONTENT_TABLES) if at_start else (_REGISTRY,)
+    if missing and any(_content_was_stored(_path(settings, name)) for name in evidence):
         raise MissingStoreFileError(
             f"{' and '.join(missing)} missing from LOCAL_DATA_DIR, but the other files show that this folder had content. "
             "No store was opened, so no empty file hides the loss. Restore the missing file from a backup "

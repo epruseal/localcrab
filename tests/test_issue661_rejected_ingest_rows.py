@@ -27,7 +27,7 @@ from opencrab.auth import bootstrap_local_user, create_user, issue_token
 from opencrab.cli import main as _cli_main
 from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
 from opencrab.pack.ownership import create_pack
-from tests._data_folder import add_first_user
+from tests._data_folder import add_empty_content_files, add_first_user
 
 _NODE_ID_DETAIL = "metadata.node_id must equal the source id"
 _ALIAS_DETAIL = "retired alias of pack_id"
@@ -566,6 +566,7 @@ def test_a_rejected_cli_ingest_for_a_local_user_without_a_default_pack_changes_n
     from opencrab.config import get_settings
     from opencrab.stores.factory import make_doc_store, make_sql_store, make_vector_store
 
+    add_empty_content_files(data_dir)
     sql = make_sql_store(get_settings())
     user_id, _secret = bootstrap_local_user(sql)
     with sql._engine.begin() as conn:
