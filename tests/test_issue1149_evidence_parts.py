@@ -15,6 +15,7 @@ from opencrab.ontology.query import HybridQuery
 from opencrab.pack.build import Pack
 from opencrab.pack.source_writer import write_source
 from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT as LIMIT
+from opencrab.stores._source_integrity import strict_utf8_digest
 from tests._version_env import OTHER, PACK, batch, law_item
 from tests._version_search_env import SearchEnv
 from tests.test_issue1092_provenance import FULL, MODES, _World
@@ -131,7 +132,31 @@ def test_the_rank_does_not_change_and_each_result_reads_once(world, tmp_path, mo
     assert ranking() == after
 
 
-def test_a_row_with_any_origin_hides_the_origin_of_the_node(world, tmp_path):
+def _change_hits(monkeypatch, change):
+    """벡터 갈래가 찾은 것을 고친다."""
+    search = HybridQuery._vector_search
+    monkeypatch.setattr(HybridQuery, "_vector_search", lambda *args, **kwargs: change(search(*args, **kwargs)))
+
+
+def test_a_node_without_its_space_in_the_hit_is_read_once(world, monkeypatch):
+    """옛 벡터 행에는 공간이 없다. 공간을 알려고 읽은 노드를 글과 출처에도 쓴다."""
+    world.dep.mcp("ontology_add_node", node_id="ev-alone", space="evidence", node_type="Evidence", pack_id=PACK,
+                  properties={"name": "밸브 사진", "provenance": FROM_NODE})
+    read_node, nodes = HybridQuery._read_node, []
+
+    def without_space(hits):
+        for hit in hits:
+            hit.metadata = {key: value for key, value in hit.metadata.items() if key != "space"}
+        return hits
+
+    _change_hits(monkeypatch, without_space)
+    monkeypatch.setattr(HybridQuery, "_read_node", lambda self, key, packs: nodes.append(key) or read_node(self, key, packs))
+    [found] = _ask(world, "source", "밸브 사진")
+    assert found["text"] == "밸브 사진" and found["metadata"]["provenance"] == FROM_NODE
+    assert nodes == ["ev-alone"]
+
+
+def test_a_row_with_any_origin_hides_the_origin_of_the_node(world, tmp_path, monkeypatch):
     """두 원문 행의 출처가 다르면 함께 가진 값이 없다. 그래도 노드의 출처로 바꾸지 않는다."""
     pack = Pack(PACK, "보기 팩", out_root=tmp_path / "out")
     doc = pack.resource("doc", "보기 설명서")
@@ -139,6 +164,7 @@ def test_a_row_with_any_origin_hides_the_origin_of_the_node(world, tmp_path):
         pack.ev(f"part-{page}", doc, f"{page}쪽", body, {"node_id": "ev-whole"}, provenance={"source_ref": f"{page}.pdf"})
     pack.node("ev-whole", "전체", "TextEvidence", "evidence", {"provenance": FROM_NODE})
     world.load(pack)
+    _change_hits(monkeypatch, lambda hits: [hit for hit in hits if hit.source_id != "ev-whole"])  # 노드의 벡터를 뺀다.
     assert "provenance" not in _evidence(_ask(world, "source", "나사"))["ev-whole"]["metadata"]
     for chunk in pack.chunks:
         del chunk["metadata"]["provenance"]
@@ -176,7 +202,8 @@ def _raise(*_args, **_kwargs):
     None, _raise,
     lambda row: {**row, "metadata": {**row["metadata"], "pack_id": "other"}},
     lambda row: {**row, "source_id": "ev-other"},
-    lambda row: {**row, "text": ""},
+    lambda row: {**row, "text": "", "_source_classification": {
+        **row["_source_classification"], "text": "", "text_digest": strict_utf8_digest("")}},
     lambda row: {**row, "text": None},
 ], ids=["no row", "failed read", "other pack", "other id", "empty", "no text"])
 def test_a_row_that_proves_nothing_leaves_the_answer_of_the_node(world, tmp_path, monkeypatch, change):
