@@ -415,22 +415,47 @@ def test_a_folder_that_cannot_be_listed_is_a_message(new, monkeypatch, name) -> 
 
 
 @pytest.mark.parametrize("start", ["init", "first_start"])
-@pytest.mark.parametrize("name", ["opencrab.db", "vectors.db"])
+@pytest.mark.parametrize("name", ["opencrab.db", "vectors.db", "delete-pack-journals/a"])
 def test_a_store_file_made_during_the_moves_is_reported(new, monkeypatch, name, start) -> None:
     from opencrab.stores import _single_layout as layout
 
+    (new / name).parent.mkdir(exist_ok=True)
+    shown = name.split("/")[0]
     with monkeypatch.context() as patch:
         patched(patch, layout, "_move_all", before=lambda: (new / name).write_bytes(b"x"))
         if start == "init":
             code, said = init()
-            assert code == 1 and name in said
+            assert code == 1 and shown in said
         else:
-            with pytest.raises(RuntimeError, match=name):
+            with pytest.raises(RuntimeError, match=shown):
                 first_start(patch)
     (new / name).unlink()
     code, said = init()
     assert code == 0 and "stopped command" in said, said
-    assert names(new) == ROOT_FILES and len(users(new)) == 1
+    assert names(new) - {"delete-pack-journals"} == ROOT_FILES and len(users(new)) == 1
+
+
+@pytest.mark.parametrize("start", ["init", "first_start"])
+def test_a_failed_last_sync_is_reported(new, monkeypatch, start) -> None:
+    """root가 보여도 동기화하지 못했으면 성공이라고 하지 않는다. 다음 시작은 그 root를 쓴다."""
+    from opencrab.stores import _single_layout as layout
+
+    real = layout._fsync
+
+    def fail_last(path, *flags) -> None:
+        if path.name == layout.STAGING and not (path / "single.db").exists() and (new / "single.db").exists():
+            raise OSError(errno.EIO, "Input/output error")
+        real(path, *flags)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(layout, "_fsync", fail_last)
+        if start == "init":
+            code, said = init()
+            assert code == 1 and "Input/output error" in said, said
+        else:
+            with pytest.raises(RuntimeError, match="Input/output error"):
+                first_start(patch)
+    assert first_start(monkeypatch).user_id in users(new) and len(users(new)) == 1
 
 
 # ---------------------------------------------------------------------------
