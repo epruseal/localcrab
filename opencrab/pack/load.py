@@ -77,7 +77,12 @@ from opencrab.pack.normalize import (
     transform_node,
     with_chunk_space,
 )
-from opencrab.pack.write_gate import IdentityWriteRejectedError, authorize, authorize_delete
+from opencrab.pack.write_gate import (
+    IdentityUnverifiableError,
+    IdentityWriteRejectedError,
+    authorize,
+    authorize_delete,
+)
 from opencrab.stores._pg_data_dir import check_data_dir
 from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import is_single_file
@@ -2924,11 +2929,10 @@ def _print_node_skip_reasons(pack_name: str, reasons: Counter) -> None:
 
 
 class _SkippedNode(tuple):
-    """적재기가 쓰지 않는 노드의 `id_map` 값이다. 보통의 `(space, node_type)`과 같게 비교되고 풀린다.
+    """문법 위반으로 건너뛴 노드의 `id_map` 값이다. 보통의 `(space, node_type)`과 같게 비교되고 풀린다.
 
-    문법 위반과 예약 id에만 붙인다. 이 둘은 입력이 같으면 늘 같다. 신원을 읽지 못해 건너뛴 노드는 다음
-    실행에서 저장될 수 있으므로 붙이지 않는다. 적재기는 `id_map`을 함수 사이로 넘기거나 `update`로
-    합치므로 값에 붙인 표시는 `load_edges`까지 간다. 표시를 잃으면 그 엣지는 `err`로 센다(#1023)."""
+    적재기는 `id_map`을 함수 사이로 넘기거나 `update`로 합친다. 값에 붙인 표시는 그때도 남는다.
+    표시를 잃으면 그 노드를 가리키는 엣지는 `err`로 센다(#1023)."""
 
     __slots__ = ()
 
@@ -2941,10 +2945,12 @@ def _only_blocked_by_skipped_node(res, failures, *endpoints: tuple[str, tuple[st
     """건너뛴 노드가 없다는 것이 이 엣지가 저장되지 않은 유일한 까닭인가. `endpoints`는 `(id, id_map 값)`이다.
 
     빌더는 없는 끝점을 `missing_nodes`에 `공간/id`로 적는다. 하나라도 건너뛴 노드면 다른 끝점을 고쳐도 이
-    엣지는 저장되지 않는다. 다른 저장소의 실패는 따로 알려야 한다. 원자 단위가 되돌린 감사만 예외다."""
-    missing = res.get("missing_nodes") if isinstance(res, dict) else None
-    if not missing or any(store != "graph" and status != "error: rolled back" for store, status in failures):
+    엣지는 저장되지 않는다. 그래프의 거부에 따라오는 실패는 원자 단위가 되돌린 감사뿐이다. 다른 실패나
+    모르는 상태가 함께 있으면 거짓이다."""
+    statuses = dict(failures)
+    if not statuses.pop("graph", "").startswith("no match") or statuses not in ({}, {"docs": "error: rolled back"}):
         return False
+    missing = res.get("missing_nodes") or ()
     return any(isinstance(info, _SkippedNode) and f"{info[0]}/{node_id}" in missing for node_id, info in endpoints)
 
 
@@ -2998,13 +3004,14 @@ def load_nodes(
                 ok += 1
         except GrammarValidationError as exc:
             skip += 1
-            id_map[node_id] = _SkippedNode((space, node_type))
+            id_map[node_id] = _SkippedNode(id_map[node_id])
             grammar_reasons[exc.reason] += 1
             log.debug("노드 문법위반 skip %s (%s/%s): %s", node_id, space, node_type, exc)
+        except IdentityUnverifiableError as exc:
+            err += 1
+            log.warning("노드 신원 확인 실패 %s: %s", node_id, exc)
         except ValueError as ve:
             skip += 1
-            if is_reserved_id(node_id):
-                id_map[node_id] = _SkippedNode((space, node_type))
             log.debug("노드 검증 skip %s (%s/%s): %s", node_id, space, node_type, ve)
         except Exception as exc:
             err += 1
@@ -3402,7 +3409,7 @@ def load_nodes_incremental(
             grammar_reasons[("reserved_id", "node_id", "unreserved", "reserved")] += 1
             log.warning("노드 %s/%s/%s reason=reserved_id", space, node_type, node_id)
             # 엣지는 개정본에 도착할 수 있다. 끝점을 알아야 입력의 그 엣지가 반영 목록에 들어 마감이 지우지 않는다(#1023).
-            id_map[node_id] = _SkippedNode((space, node_type))
+            id_map[node_id] = (space, node_type)
             continue
         id_map[node_id] = (space, node_type)
         bypack_ids.add(node_id)  # add 성공 여부와 무관하게 항상(엣지 endpoint·삭제 대조용)
@@ -3718,12 +3725,19 @@ def load_nodes_incremental(
                     n_chg += 1
         except GrammarValidationError as exc:
             skip += 1
-            id_map[node_id] = _SkippedNode((space, node_type))
+            id_map[node_id] = _SkippedNode(id_map[node_id])
             grammar_reasons[exc.reason] += 1
             if shared is not None:
                 log.debug("노드 검증 %s/%s/%s reason=grammar_rejected", space, node_type, node_id)
             else:
                 log.debug("노드 문법위반 skip %s (%s/%s): %s", node_id, space, node_type, exc)
+        except IdentityUnverifiableError as exc:
+            # 소유를 읽지 못했다. 다시 돌리면 저장될 수 있다(#1023).
+            ingest_err += 1
+            if shared is not None:
+                log.warning("노드 신원 확인 실패 %s/%s/%s reason=node_identity_unverifiable", space, node_type, node_id)
+            else:
+                log.warning("노드 신원 확인 실패 %s: %s", node_id, exc)
         except IdentityWriteRejectedError as ve:
             skip += 1
             if shared is not None:
@@ -3884,7 +3898,7 @@ def load_edges(
     reasons를 넘기면 집계 Counter를 그대로 돌려받는다(호출부 추가 가공용).
     """
     require_live_data("load_edges")
-    ok = skip = err = n_replaced = 0
+    ok = skip = err = n_replaced = n_blocked = 0
     if reasons is None:
         reasons = Counter()
     handled_keys: set[tuple[str, str, str]] = set()
@@ -3926,7 +3940,7 @@ def load_edges(
             # "고아가 아니다"의 근거다. 저장이 실패해도 여기 안 넣으면, 이전 증분에서
             # 이미 라이브에 들어가 있는 동일 엣지가 `incremental_finalize`의
             # `stale_edges = live_edges - applied_edges`에 걸려 **삭제**된다
-            # (재현: live_edges={('f','r','t')}, applied_edges=set() →
+            # (재현: live_edges={('f','r','t')}, applied_edges={('a','r','b')},
             # stale_delete_would_run=True, 2026-08-11 적대 검증).
             applied.add((src_id, relation, tgt_id))
 
@@ -3958,6 +3972,7 @@ def load_edges(
             fails = load_write_failures(res, "edge")
             if fails and _only_blocked_by_skipped_node(res, fails, (src_id, src_info), (tgt_id, tgt_info)):
                 skip += 1
+                n_blocked += 1
                 reasons[("끝점 노드 건너뜀", f"{raw_label}:{relation}", from_space, to_space)] += 1
                 log.debug("엣지 끝점 노드 건너뜀 skip %s->%s (%s)", src_id, tgt_id, raw_label)
             elif fails:
@@ -3974,6 +3989,14 @@ def load_edges(
                 ok += 1
                 if isinstance(res, dict) and res.get("replaced"):
                     n_replaced += 1
+        except IdentityUnverifiableError as exc:
+            err += 1
+            reasons[("신원 확인 실패", f"{raw_label}:{relation}", from_space, to_space)] += 1
+            if shared_edges:
+                log.warning("엣지 신원 확인 실패 %s/%s-%s->%s/%s reason=edge_identity_unverifiable",
+                            from_space, src_id, relation, to_space, tgt_id)
+            else:
+                log.warning("엣지 신원 확인 실패 %s->%s: %s", src_id, tgt_id, exc)
         except ValueError as ve:
             skip += 1
             identity = shared_edges and isinstance(ve, IdentityWriteRejectedError)
@@ -4000,6 +4023,10 @@ def load_edges(
         if counters is not None:
             counters["replaced"] += n_replaced
         print(f"    [{pack_name}] 엣지 교체 {n_replaced}건", flush=True)
+
+    if n_blocked:
+        # 아래 상위 사유에 들지 못해도 보이게 합계를 따로 낸다(#1023).
+        print(f"    [{pack_name}] 끝점 노드 건너뜀: 문법 위반 노드를 가리키는 엣지 {n_blocked}건", flush=True)
 
     if skip or err:
         # 사유는 log.debug라 조작자에게 보이지 않는다 — 상위 사유를 노출한다.

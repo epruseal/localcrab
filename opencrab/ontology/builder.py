@@ -1151,7 +1151,8 @@ def store_write_failures(stores: dict[str, Any]) -> list[str]:
     Callers that only check ``add_node``/``add_edge`` for a raised exception
     (see the module docstring: individual store failures are swallowed and
     reported here, not raised) must call this on the returned ``stores`` map
-    to know whether the write actually succeeded everywhere it matters.
+    to know whether the write actually succeeded everywhere it matters. The
+    pack loaders use ``load_write_failures()`` instead (#1023).
 
     DIAGNOSTIC, not authoritative for billing: this is a NEGATIVE list — "no
     recognized failure string" is its pass condition, which is fail-open for

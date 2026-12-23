@@ -1,7 +1,7 @@
 """적재의 (ok, skip, err)가 저장소의 영수증을 어떻게 세는가 (#1023).
 
 - ``ok``는 필요한 저장소가 모두 성공을 보고했을 때만이다. 모르는 상태와 빠진 키는 ``err``다.
-- 적재기가 쓰지 않는 노드(문법 위반, 예약 id)를 끝점으로 하는 엣지는 다시 돌려도 저장되지 않는다. ``skip``이다.
+- 저장소에 없고 이번 입력도 문법을 어긴 노드를 끝점으로 하는 엣지는 다시 돌려도 저장되지 않는다. ``skip``이다.
 - 다음 실행에서 나을 수 있는 실패는 ``err``로 남는다.
 
 합성 자료만 쓴다. 저장 모드는 다섯 파일, 단일 SQLite, PostgreSQL이다.
@@ -246,7 +246,7 @@ def test_an_edge_to_a_node_that_was_not_stored_stays_err(load, mode, monkeypatch
 
 
 def test_an_edge_to_a_node_whose_owner_was_not_read_stays_err(load, mode, monkeypatch):
-    """소유를 읽지 못한 노드는 skip으로 세지만 다음 실행에서 저장된다. 그 엣지를 낫지 않는 것으로 세지 않는다."""
+    """소유를 읽지 못한 노드는 다음 실행에서 저장된다. 노드도 그 엣지도 err다."""
     real = builder_module.node_identity_conflict
 
     def unread(*args, node_id, **kwargs):
@@ -256,7 +256,7 @@ def test_an_edge_to_a_node_whose_owner_was_not_read_stays_err(load, mode, monkey
 
     with monkeypatch.context() as patch:
         patch.setattr(builder_module, "node_identity_conflict", unread)
-        assert load.nodes([_node("a1"), _node("unread")], mode) == (1, 1, 0)
+        assert load.nodes([_node("a1"), _node("unread")], mode) == (1, 0, 1)
         assert load.edges([_edge("e1", "a1", "unread")]) == (0, 0, 1)
     assert load.nodes([_node("a1"), _node("unread")], mode) == (2, 0, 0)
     assert load.edges([_edge("e1", "a1", "unread")]) == (1, 0, 0)
@@ -272,8 +272,24 @@ def test_a_separate_failure_is_not_hidden_by_a_skipped_node(load, monkeypatch):
     assert load.edges([_edge("e1", "a1", "bad")]) == (0, 0, 1)
 
 
-@pytest.mark.parametrize("change", [lambda stores: stores.pop("sql"), lambda stores: stores.update(docs="queued")],
-                         ids=["missing", "unknown"])
+@pytest.mark.parametrize("method", ["get_node", "get_edge"])
+def test_an_edge_whose_owner_was_not_read_is_err(load, monkeypatch, method):
+    assert load.nodes([_node("a1"), _node("a2")]) == (2, 0, 0)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("injected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(load.env.graph, method, fail)
+        assert load.edges([_edge("e1", "a1", "a2")]) == (0, 0, 1)
+    assert load.edges([_edge("e1", "a1", "a2")]) == (1, 0, 0)
+
+
+@pytest.mark.parametrize("change", [
+    lambda stores: stores.pop("graph"), lambda stores: stores.update(graph="queued"),
+    lambda stores: stores.pop("sql"), lambda stores: stores.update(sql="error: rolled back"),
+    lambda stores: stores.update(docs="queued"),
+], ids=["graph missing", "graph unknown", "sql missing", "sql failed", "docs unknown"])
 def test_a_strange_receipt_is_not_hidden_by_a_skipped_node(five, monkeypatch, change):
     assert five.nodes([_node("a1"), _bad("bad")]) == (1, 1, 0)
     _change_receipts(monkeypatch, five.env.builder, "add_edge", change)
@@ -305,13 +321,47 @@ def test_an_edge_to_a_skipped_node_that_is_live_is_still_stored_and_kept(load, m
     assert ("a1", "cites", "bad") in left and ("a1", "cites", "a2") not in left
 
 
+def test_a_refused_row_does_not_change_the_relation_of_a_live_edge(five):
+    """거부된 행의 정규화된 공간이 끝점 해석에 들어가면 관계가 바뀌고 앞 엣지가 고아로 지워진다."""
+    assert five.nodes([_node("a1"), _node("b1")]) == (2, 0, 0)
+    assert five.edges([_edge("e1", "a1", "b1")]) == (1, 0, 0)
+    live = five.live()
+    five.id_map = {}
+    refused = _node("b1", space=None, properties={"space": "evidence"})
+    assert five.nodes([_node("a1"), refused], "incremental") == (1, 1, 0)
+    five.edges([_edge("e1", "a1", "b1"), _edge("e2", "a1", "a1")])
+    five.finalize(live)
+    left = five.live()["edges"]
+    assert ("a1", "cites", "b1") in left and not [edge for edge in left if edge[1] == "derived_from"]
+
+
+def test_the_summary_names_the_skipped_endpoint_behind_other_reasons(five, capsys):
+    five.nodes([_node("a1"), _bad("bad")])
+    rows = [dict(_edge(str(i), "a1", "absent"), label=f"L{i}") for i in range(8)]
+    capsys.readouterr()
+    assert five.edges([*rows, _edge("e", "a1", "bad")]) == (0, 9, 0)
+    assert f"{_REASON}: 문법 위반 노드를 가리키는 엣지 1건" in capsys.readouterr().out
+
+
 # ───────────────────── 예약 id ─────────────────────
 
 
-@pytest.fixture
-def versions(tmp_path, monkeypatch):
-    env = VersionEnv(tmp_path / "store", monkeypatch)
-    env.builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
+def _record(env, *items, **kw):
+    from opencrab.versions.write import record_versions
+
+    return record_versions(batch(*items, **kw), graph=env.graph, docs=env.docs, vec=env.vec, sql=env.sql,
+                           principal=env.principal, channel="loader")
+
+
+@pytest.fixture(params=["single", _LAYOUTS[-1]])
+def versions(request, tmp_path, monkeypatch):
+    """판본 표가 있는 저장소."""
+    if request.param == "pg":
+        env = _open("pg", tmp_path, monkeypatch)
+        env.install()
+    else:
+        env = VersionEnv(tmp_path / "store", monkeypatch)
+        env.builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
     try:
         yield _Load(env, tmp_path)
     finally:
@@ -320,11 +370,8 @@ def versions(tmp_path, monkeypatch):
 
 def test_an_input_edge_to_a_stored_revision_is_kept(versions, mode):
     """입력에 있는 개정본 도착 엣지는 마감이 지우지 않는다. 적재기는 개정본 노드를 쓰지 않는다."""
-    env = versions.env
-    env.direct(batch(law_item()))
-    revision, space, node_type = env.conn.execute(
-        "SELECT node_id, space_id, node_type FROM graph_nodes WHERE node_id LIKE 'vrev:%'").fetchone()
-    nodes = [_node("a1"), _node("a2"), _node(revision, space=space, node_type=node_type)]
+    revision = _record(versions.env, law_item())["items"][0]["content_id"]
+    nodes = [_node("a1"), _node("a2"), _node(revision)]
     kept = _edge("e1", "a1", revision)
     assert versions.nodes(nodes, mode) == (2, 1, 0)
     assert versions.edges([kept, _edge("e2", "a1", "a2"), _edge("e3", "a2", "a1")]) == (3, 0, 0)
@@ -336,10 +383,14 @@ def test_an_input_edge_to_a_stored_revision_is_kept(versions, mode):
     versions.finalize(live)
     left = versions.live()["edges"]
     assert ("a1", "cites", revision) in left and ("a2", "cites", "a1") not in left
-    assert env.violations() == {}
 
 
-def test_an_edge_to_an_absent_reserved_id_is_skipped(versions, mode):
-    assert versions.nodes([_node("a1"), _node("vrev:none")], mode) == (1, 1, 0)
-    assert versions.edges([_edge("e1", "a1", "vrev:none")]) == (0, 1, 0)
-    assert [key[0] for key in versions.reasons] == [_REASON]
+def test_an_edge_to_a_revision_that_is_written_later_is_err_until_then(versions, mode):
+    """판본은 같은 적재에서 엣지 뒤에 쓴다. 다음 실행에서 저장되는 엣지다."""
+    revision = _record(versions.env, law_item(), dry_run=True)["items"][0]["content_id"]
+    nodes, edge = [_node("a1"), _node(revision)], _edge("e1", "a1", revision)
+    assert versions.nodes(nodes, mode) == (1, 1, 0)
+    assert versions.edges([edge]) == (0, 0, 1)
+    _record(versions.env, law_item())
+    assert versions.nodes(nodes, mode) == (1, 1, 0)
+    assert versions.edges([edge]) == (1, 0, 0)
