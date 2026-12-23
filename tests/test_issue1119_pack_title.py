@@ -162,9 +162,9 @@ def test_the_manifest_comes_before_the_anchor_and_the_registry_before_both(world
     _same(world, "Registry words")
 
 
-@pytest.mark.parametrize(("anchor", "manifest"), [(A, None), ("", None), ("", "  ")])
+@pytest.mark.parametrize(("anchor", "manifest"), [(A, None), ("", None), ("  ", None), ("", "  ")])
 def test_a_pack_without_a_title_shows_its_id(world, anchor, manifest):
-    """대조군. 어디에도 제목이 없으면 id를 낸다. 공백뿐인 매니페스트의 제목도 없는 것이다."""
+    """대조군. 어디에도 제목이 없으면 id를 낸다. 공백뿐인 제목도 없는 것이다."""
     if manifest is not None:
         _manifest(world, manifest)
     _set_property(world, "title", anchor)
