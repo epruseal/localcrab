@@ -239,16 +239,8 @@ class _SqliteConnMixin:
         if not self._private_db:
             reject_root_of(self._db_path)
         conn = sqlite3.connect(self._db_path, check_same_thread=False)
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            if not self._private_db:
-                # WAL의 연결은 첫 읽기부터 가져오기의 독점 잠금을 막는다. 그 앞에 옮겼는지 한 번 더 본다.
-                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-                reject_root_of(self._db_path)
-        except BaseException:
-            conn.close()
-            raise
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         self._configure_connection(conn)
         with self._conns_lock:

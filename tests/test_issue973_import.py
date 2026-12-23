@@ -445,39 +445,27 @@ def once(folder: Path):
 
 
 @pytest.mark.parametrize("make", ["make_graph_store", "make_doc_store", "make_vector_store"])
-@pytest.mark.parametrize("moment", ["before_the_file_is_opened", "before_the_first_read"])
-def test_a_folder_imported_while_a_store_opens_is_refused(five, monkeypatch, make, moment) -> None:
+def test_a_store_that_waited_for_the_import_is_refused(five, monkeypatch, make) -> None:
+    """저장소의 첫 연결은 write.lock을 쥐고 연다. 그 잠금을 기다리는 동안 가져오기가 끝난다."""
     from opencrab.stores import _sqlite_base, factory
 
     cfg = settings_for(five.folder)
-    if moment == "before_the_file_is_opened":
-        patched(monkeypatch, _sqlite_base._SqliteConnMixin, "_init_conn_state", after=once(five.folder))
-    else:
-        proxy = SimpleNamespace(**vars(sqlite3))
-        patched(monkeypatch, proxy, "connect", after=once(five.folder))
-        monkeypatch.setattr(_sqlite_base, "sqlite3", proxy)
+    patched(monkeypatch, _sqlite_base._SqliteConnMixin, "_init_conn_state", after=once(five.folder))
     with pytest.raises(RuntimeError, match="single SQLite"):
         getattr(factory, make)(cfg)
     assert not set(OLD) & names(five.folder)
     check_content(five, single=True)
 
 
-@pytest.mark.parametrize("moment", ["before", "after"])
-def test_a_store_that_is_opened_directly_does_not_use_the_moved_file(five, monkeypatch, moment) -> None:
-    """스크립트는 factory를 거치지 않는다. 그런 저장소는 비가용이 되고 옛 이름의 파일에 쓰지 않는다."""
+def test_a_store_that_is_opened_directly_does_not_make_an_old_file(five, monkeypatch) -> None:
+    """스크립트는 factory를 거치지 않는다. 그런 저장소는 비가용이 된다."""
     from opencrab.stores import _sqlite_base
     from opencrab.stores.local_graph_store import LocalGraphStore
 
-    proxy = SimpleNamespace(**vars(sqlite3))
-    patched(monkeypatch, proxy, "connect", **{moment: once(five.folder)})
-    monkeypatch.setattr(_sqlite_base, "sqlite3", proxy)
+    patched(monkeypatch, _sqlite_base._SqliteConnMixin, "_init_conn_state", after=once(five.folder))
     with closing(LocalGraphStore(str(five.folder / "graph.db"))) as graph:
         assert not graph.available
-    # 검사와 연결 사이의 짧은 틈에는 빈 파일이 생길 수 있다. 다음 시작이 거부하며 알린다.
-    assert set(OLD) & names(five.folder) == ({"graph.db"} if moment == "before" else set())
-    if moment == "before":
-        with closing(sqlite3.connect(five.folder / "graph.db")) as conn:
-            assert conn.execute("SELECT count(*) FROM sqlite_master").fetchone() == (0,)
+    assert not set(OLD) & names(five.folder)
 
 
 def test_vectors_outside_the_folder_are_refused_after_an_import(new, monkeypatch) -> None:  # noqa: F811
