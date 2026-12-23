@@ -240,9 +240,9 @@ def flatten_props(d: dict) -> dict:
 
 
 def fill_kind(props: dict, label: str, from_space: str, to_space: str) -> None:
-    """라벨이 뜻하는 `kind`를 적는다. 팩이 적은 값이 있으면 그대로 둔다(#1114)."""
+    """라벨이 뜻하는 `kind`를 적는다. 팩이 적은 값은 비어 있어도 그대로 둔다(#1114)."""
     kind = LABEL_KIND.get(((label or "").upper(), from_space, to_space))
-    if kind and not props.get("kind"):
+    if kind and "kind" not in props:
         props["kind"] = kind
 
 

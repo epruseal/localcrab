@@ -120,7 +120,8 @@ def _cli(args, *extra):
 
 @pytest.mark.parametrize("args", [
     {}, {"space": "policy"}, {"relation": "supports"}, {"space": "evidence", "relation": "cites"},
-    {"space": "lever", "relation": "owns"},
+    {"space": "lever", "relation": "owns"}, {"space": "claim", "relation": "describes"},
+    {"space": "community", "relation": "summarizes"}, {"space": "lever", "relation": "affects"},
 ])
 def test_the_three_ways_give_the_same_answer(api, args):  # noqa: F811
     answer, is_error = _mcp(args)

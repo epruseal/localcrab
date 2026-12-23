@@ -507,7 +507,7 @@ opencrab manifest --space evidence --json-output
 - `subclass_of`의 `standard`는 양 끝의 유형을 조건으로 단 목록입니다. 양 끝이 `Class`이면 `rdfs:subClassOf`이고 전이적입니다. 양 끝이 `Concept`이나 `Topic`이면 `skos:broader`입니다. 그 밖에는 대응이 없습니다.
 - 없는 이름을 주면 오류 `unknown_grammar_name`과 쓸 수 있는 이름의 목록을 받습니다.
 
-관찰이 자료나 행위자를 가리키면 `evidence`에서 `resource`로 `cites`, `evidence`에서 `subject`로 `mentions`를 씁니다. 링크인지 첨부인지는 `cites` 엣지의 속성 `kind`에 `link`나 `attachment`로 적고, 둘 다이면 목록으로 적습니다. 관찰이 자료의 일부이면 `resource`에서 `evidence`로 `contains`입니다. 팩 파일의 `TextUnit` 노드는 적재할 때 `concept`의 `Topic`이 되므로 이 두 관계를 쓸 수 없습니다. 팩 파일에서는 `Evidence`나 `LogEntry`를 씁니다. 팩 파일의 라벨 `LINKS_TO`와 `HAS_ATTACHMENT`는 적재할 때 `cites`가 되고 `kind`가 채워집니다. 팩이 `kind`를 적었으면 그 값을 둡니다. 링크이면서 첨부인 자료는 팩 파일에 `CITES` 한 행으로 적고 `kind`에 `["attachment", "link"]`를 적습니다. 두 라벨을 두 행으로 적으면 첫 행만 저장되고 둘째 행은 신원 충돌로 적재 요약에 나옵니다.
+관찰이 자료나 행위자를 가리키면 `evidence`에서 `resource`로 `cites`, `evidence`에서 `subject`로 `mentions`를 씁니다. 링크인지 첨부인지는 `cites` 엣지의 속성 `kind`에 `link`나 `attachment`로 적고, 둘 다이면 목록으로 적습니다. 관찰이 자료의 일부이면 `resource`에서 `evidence`로 `contains`입니다. 팩 파일의 `TextUnit` 노드는 적재할 때 `concept`의 `Topic`이 되므로 이 두 관계를 쓸 수 없습니다. 팩 파일에서는 `Evidence`나 `LogEntry`를 씁니다. 팩 파일의 라벨 `LINKS_TO`와 `HAS_ATTACHMENT`는 적재할 때 `cites`가 되고 `kind`가 채워집니다. 팩이 `kind`를 적었으면 그 값을 둡니다. 링크이면서 첨부인 자료는 팩 파일에 `CITES` 한 행으로 적고 `kind`에 `["attachment", "link"]`를 적습니다. 두 라벨을 두 행으로 적으면 첫 행만 저장되고 둘째 행은 신원 충돌로 적재 요약에 나옵니다. 팩 빌더(`opencrab.pack.build`)는 둘째 호출을 알리지 않고 뺍니다.
 
 ### 문법 확장
 
