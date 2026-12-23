@@ -75,6 +75,14 @@ def _texts(items):
     return {text for it in items for text in it.content.texts()}
 
 
+def _total(targets):
+    """대상마다 센 없어질 속성의 합계. 앞 판의 코드가 만든 계획에는 이 키가 없다."""
+    total = Counter()
+    for target in targets:
+        total.update(target.get('attributes_lost'))
+    return dict(sorted(total.items()))
+
+
 def _inspect(conn, table, build, key):
     item = build.groups[key][0]
     wanted = build.nodes.get(key)
@@ -121,7 +129,8 @@ def _plan(conn, build, principal=None):
         errors.extend(reasons)
         targets.append({'items': entries, 'legacy_digest': old.fingerprint, 'delete': old.counts,
                         'retained': old.retained,
-                        'not_preserved': lost, 'errors': reasons, 'target': digest(key)})
+                        'not_preserved': lost, 'attributes_lost': old.attributes_lost([it.content for it in items]),
+                        'errors': reasons, 'target': digest(key)})
     preserved = build.check_preserved(conn, table, legacy_rows)
     classes['not_migrated'] += preserved['not_migrated']
     errors.extend(preserved['errors'])
@@ -136,7 +145,8 @@ def _plan(conn, build, principal=None):
     return {'ok': not errors, 'input': build.fingerprint, 'store': store, 'epoch': preview['epoch'] or None,
             'clock': write._clock(conn)[1],
             'targets': targets, 'classes': dict(classes), 'preserved': preserved, 'finalize': preserved['missing'],
-            'delete_sources': sum(len(r.sources) for r in legacy_rows), 'errors': sorted(set(errors)),
+            'delete_sources': sum(len(r.sources) for r in legacy_rows), 'attributes_lost': _total(targets),
+            'errors': sorted(set(errors)),
             'undecidable': dict(undecidable)}
 
 
@@ -186,6 +196,7 @@ def _compare(approved, actual, restart):
         check['clock'] = approved['clock']
         check['targets'] = previous
         check['delete_sources'] = sum(t['delete']['sources'] for t in previous)
+        check['attributes_lost'] = _total(previous)
     if canonical(check) != canonical(approved):
         raise VersionWriteError('migration_plan_changed')
     return done
