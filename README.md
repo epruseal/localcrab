@@ -340,6 +340,22 @@ opencrab serve
 export OPENAI_API_BASE="http://embed-host-1:1234/v1,http://embed-host-2:1234/v1"
 ```
 
+**폴백 사용 확인**: 폴백이 임베딩한 질의 문장으로 찾은 결과에는 경고가 붙는다. 적재와 쓰기에는 그런 표시가 없으므로 얼마나 자주 폴백을 썼는지는 집계로 본다. HTTP로 실행한 서버(`opencrab serve --transport http`와 REST 앱)는 `GET /status`로 그 프로세스의 임베딩 호출 수를 보인다. 인증과 Origin 규칙은 `/mcp`와 같다.
+
+```bash
+curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
+```
+
+| 값 | 뜻 |
+|---|---|
+| `primary_calls`, `primary_failures` | 원격이 처리한 호출과 실패한 호출. 건너뛴 원격은 세지 않는다 |
+| `fallback_calls`, `fallback_failures` | 로컬 폴백이 처리한 호출과 실패한 호출 |
+| `last_primary_at`, `last_primary_failure_at`, `last_fallback_at` | 마지막으로 처리하거나 실패한 시각(UTC). 없으면 `null` |
+| `fallback_since` | 원격이 마지막으로 처리한 뒤 폴백이 처음 처리한 시각. 원격이 다시 처리하면 `null`이다. 원격 장애가 시작한 시각이 아니다 |
+| `counting_since` | 세기 시작한 시각. 서버를 다시 시작하면 모든 수가 0이 된다 |
+
+값은 모두 `embedding` 아래에 있다. 호출 하나는 배치 하나를 엔드포인트에 맡긴 것이며 문장 수나 HTTP 요청 수가 아니다. 서버 프로세스마다 따로 세므로 각각 물어본다. `opencrab ingest`는 끝에 그 실행의 수를 한 줄로 낸다. stdio 서버, 다른 CLI 명령과 스크립트는 이 집계를 보이지 않는다.
+
 ## 벡터 스토어 백엔드 (`VECTOR_BACKEND`)
 
 벡터를 어디에 저장하고 검색할지 고릅니다. 명시하지 않으면 저장소 모드를 따릅니다.
@@ -433,7 +449,7 @@ opencrab serve
 | `MCP_SERVER_NAME` | `opencrab` | MCP `serverInfo`에 보이는 서버 이름 |
 | `MCP_SERVER_VERSION` | `2.0.0` | MCP `serverInfo`에 보이는 서버 버전 |
 | `MCP_PROTOCOL_VERSIONS` | _(비어 있음 = 내장 버전 전부)_ | `/mcp`(stdio 서버도 같다)가 받을 프로토콜 버전을 내장 집합의 부분집합으로 제한한다(쉼표 구분). 모르는 버전은 기동을 거부한다. [docs/mcp-protocol-compat.md](docs/mcp-protocol-compat.md) |
-| `MCP_ALLOWED_ORIGINS` | _(비어 있음 = loopback 출처만)_ | `/mcp` Origin 검사의 허용 목록(`http(s)://host[:port]`, 쉼표 구분). 형식이 틀리면 기동을 거부한다 |
+| `MCP_ALLOWED_ORIGINS` | _(비어 있음 = loopback 출처만)_ | `/mcp`와 `/status` Origin 검사의 허용 목록(`http(s)://host[:port]`, 쉼표 구분). 형식이 틀리면 기동을 거부한다 |
 | `OPENCRAB_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | REST 앱(`apps/api`)의 CORS 허용 출처(쉼표 구분). 빈 값으로 두면 교차 출처 접근을 모두 막는다(wildcard로 열리지 않는다) |
 | `OPENCRAB_BOOTSTRAP_ON_EMPTY` | _(꺼짐)_ | `1`이면 stdio MCP 서버가 로컬 사용자가 없을 때 시작하면서 자동으로 만든다. `STORAGE_MODE=local`과 명시한 `LOCAL_DATA_DIR`가 필요하다. 비어 있거나 `0`은 꺼짐이고 그 밖의 값은 기동을 거부한다. 단일 파일 배치에서는 사용자를 만들지 않는다 |
 | `OPENCRAB_TIER` | `free` | REST 앱의 등급(`free` \| `pro` \| `api`, 그 밖의 값은 `free`). `free`는 벡터와 소스 수에 상한을 둔다 |
