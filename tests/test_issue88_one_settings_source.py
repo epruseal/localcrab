@@ -68,14 +68,18 @@ def settings_file(tmp_path):
     return path
 
 
-def _start(code, checkout, settings_file, cwd, **env):
-    done = subprocess.run(
+def _run(code, checkout, settings_file, cwd, **env):
+    return subprocess.run(
         [sys.executable, "-c", code], cwd=cwd, capture_output=True, text=True, timeout=180,
         env={
             "PATH": os.environ.get("PATH", ""), "HOME": str(cwd), "LOCALCRAB_ENV_FILE": str(settings_file),
             "PYTHONPATH": os.pathsep.join([str(checkout), str(_REPO)]), **env,
         },
     )
+
+
+def _start(*args, **env):
+    done = _run(*args, **env)
     lines = [line for line in done.stdout.splitlines() if line.startswith("REPORT")]
     assert done.returncode == 0 and len(lines) == 1, done.stderr[-3000:]
     return json.loads(lines[0].removeprefix("REPORT"))
@@ -109,3 +113,10 @@ def test_a_port_of_another_program_does_not_stop_a_command(monkeypatch):
 
     monkeypatch.setenv("PORT", "tcp://192.0.2.1:80")
     assert Settings().port == "tcp://192.0.2.1:80"
+
+
+def test_the_rest_app_names_the_setting_when_the_port_is_not_a_number(checkout, settings_file, tmp_path):
+    done = _run(_REST, checkout, settings_file, tmp_path, PORT="tcp://192.0.2.1:80")
+
+    assert done.returncode == 1 and "REPORT" not in done.stdout
+    assert "PORT must be a number" in done.stderr and "Traceback" not in done.stderr, done.stderr[-3000:]

@@ -1647,10 +1647,14 @@ app.add_middleware(RunningRequests)
 if __name__ == "__main__":
     import uvicorn
 
+    try:
+        port = int(get_settings().port)
+    except ValueError:
+        raise SystemExit("PORT must be a number. Set it in the environment or in the settings file.") from None
     uvicorn.run(
         "apps.api.main:app",
         host="0.0.0.0",
-        port=int(get_settings().port),
+        port=port,
         # #609: this app has no WebSocket route. The handshake of uvicorn writes every
         # request header, Authorization included, to the log at the DEBUG level.
         ws="none",
