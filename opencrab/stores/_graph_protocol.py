@@ -415,10 +415,10 @@ class GraphStoreExtended(Protocol):
         """``{pack_id: (title, description)}`` from the ``dataset:<pack_id>``
         anchor nodes of ``pack_ids``.
 
-        An anchor whose own ``pack_id`` is another pack is not read. A pack
-        without an anchor is absent. A missing text is ``""``. The cost depends
-        on ``pack_ids``, not on the pack sizes, so each auto-pack query can
-        call it.
+        An anchor that is not a row of the pack is not read. A pack without an
+        anchor is absent. A missing text is ``""``. The lookup uses the
+        ``node_id`` key, so each auto-pack query can call it. The legacy schema
+        has no such key, and the lookup can scan the table there.
         """
         ...
 

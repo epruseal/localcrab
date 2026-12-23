@@ -450,7 +450,7 @@ opencrab serve
 | `OPENCRAB_BM25_DEBOUNCE` | `1.5` | BM25 백그라운드 재빌드 디바운스(초) — 연속 ingest를 1회 재빌드로 합침. 상세: [ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
 | `OPENCRAB_BM25_MAX_NODE_CHARS` | `65536` | BM25가 노드마다 토큰화하는 평문(`_node_text`)의 앞 글자 수. 노드는 색인에서 빠지지 않고 뒷부분 단어만 BM25로 찾지 못한다(0 이하이면 자르지 않는다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
 | `OPENCRAB_BM25_CHAR_BUDGET` | `200_000_000` | BM25 창을 최신 노드부터 채울 때, 담은 노드의 `properties` 저장 길이 합이 이 값 이상이 되면 멈춘다(0 이하이면 끈다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
-| `OPENCRAB_AUTO_PACK_MIN_SCORE` | `10.0` | 자동 팩 선택(키워드 기반 결정적 스코어링)에서 top-1 후보를 채택하는 최소 점수. 미달 시 팩 필터 없이 조회. 점수는 팩의 id, 제목, 설명과 manifest의 `source.label`, `keywords`, `tags`, `category`에 있는 낱말로만 낸다. 다른 언어의 이름이나 줄임말로도 찾게 하려면 manifest의 `keywords`와 `tags`에 적는다 |
+| `OPENCRAB_AUTO_PACK_MIN_SCORE` | `10.0` | 자동 팩 선택(키워드 기반 결정적 스코어링)에서 top-1 후보를 채택하는 최소 점수. 점수는 팩의 id, 제목, 설명과 manifest의 `source.label`, `keywords`, `tags`, `category`에 있는 낱말로만 낸다. 미달이면 질의어가 본문에 있는 팩을 고르고, 그런 팩도 없으면 읽을 수 있는 모든 팩에서 조회한다. 다른 언어의 이름이나 줄임말로도 찾게 하려면 그 낱말을 팩의 설명과 manifest의 `keywords`, `tags`에 모두 적는다. 한 낱말로 받는 점수는 설명 3, `keywords` 5, `tags` 4라서 셋에 다 있어야 기본 최소 점수를 넘는다 |
 
 ---
 

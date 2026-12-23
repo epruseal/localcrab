@@ -332,3 +332,25 @@ def test_a_word_the_pack_does_not_hold_scores_nothing_until_the_manifest_lists_i
     _pack(world, "p-word", title="도선사")
     assert not hasattr(pack_registry, "_ALIASES")
     assert [p[0] for p in _listed(world, "도선사")] == ["p-word", "p-two"]
+
+
+def test_one_foreign_word_reaches_the_default_minimum_as_the_readme_says(world):
+    """설명 3, keywords 5, tags 4. 둘에만 적으면 9점이라 자동 선택의 기본 최소 점수에 못 미친다."""
+    words = {"keywords": ["도선사"], "tags": ["도선사"]}
+    _pack(world, "p-two", title="Harbor pilot log", manifest=words)
+    assert _listed(world, "도선사")[0][1] == 9.0
+    assert _auto_top(world, "도선사") == []
+    _pack(world, "p-three", title="Harbor pilot log", description="도선사 기록", manifest=words)
+    assert [(p, s) for p, s, _m in _auto_top(world, "도선사")] == [("p-three", 12.0)]
+
+
+def test_query_without_a_graph_in_the_context_still_answers(world):
+    from opencrab.mcp import tools
+
+    _pack(world, "p-one", title="Tide office tables")
+    ctx = tools._assemble_context(world.graph, world.vec, world.docs, world.sql, world.sql)
+    ctx["hybrid"] = MagicMock(query=MagicMock(return_value=SimpleNamespace(results=[], warnings=[])))
+    del ctx["neo4j"]
+    with principal_scope(world.principal), patch.object(tools, "_get_context", return_value=ctx):
+        out = tools.ontology_query(question="tide office tables", auto_pack=True)
+    assert [p["pack_id"] for p in out["selected_packs"]] == ["p-one"]

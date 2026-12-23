@@ -977,7 +977,7 @@ _QUERY_DEFAULT_LIMIT = 10
             "List content packs loaded in the localcrab ontology graph. Returns pack_id, node count, "
             "and display title for each pack. Without `query` this is the full list; with `query` the "
             "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
-            "description, keywords/tags/category)."
+            "description, source label, keywords/tags/category)."
         ),
         "inputSchema": {
             "type": "object",

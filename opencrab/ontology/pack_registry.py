@@ -75,12 +75,17 @@ class PackInfo:
 
 def _read_manifest(manifest_path: Path) -> dict[str, Any] | None:
     try:
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     except (json.JSONDecodeError, OSError) as exc:
         logger.warning("Failed to read manifest %s: %s", manifest_path, exc)
         return None
+    if not isinstance(manifest, dict):
+        # One such file must not stop the scan of the other packs.
+        logger.warning("Manifest %s is not a JSON object", manifest_path)
+        return None
+    return manifest
 
 
 def _pack_info_from_manifest(
@@ -651,10 +656,12 @@ def _fill_from_anchors(registry: list[PackInfo], graph: Any) -> list[PackInfo]:
         texts = graph.pack_anchor_texts(missing)
         filled = []
         for pack in registry:
-            title, description = texts.get(pack.pack_id, ("", ""))
-            filled.append(replace(
-                pack, title=pack.title or title, description=pack.description or description
-            ))
+            if pack.pack_id in texts:
+                title, description = texts[pack.pack_id]
+                pack = replace(
+                    pack, title=pack.title or title, description=pack.description or description
+                )
+            filled.append(pack)
     except Exception as exc:  # noqa: BLE001 -- the anchor is an optional text source
         logger.warning("pack anchor read failed; scoring without anchor texts: %s", exc)
         return registry

@@ -536,8 +536,9 @@ def test_pack_anchor_texts_equal_the_list_packs_anchor_values(store):
     assert texts["num_title"] == ("42", "7")
     assert "eps" not in texts  # its dataset: node belongs to another pack
     assert "delta" not in texts and "absent" not in texts
+    assert "1" not in texts  # the anchor holds the number 1, which is not the pack "1"
     for pack_id, (title, description) in texts.items():
-        if title and pack_id != "1":  # the number 1 and the string "1" share one key in ``listed``
+        if title:
             assert title == str(listed[pack_id]["sample_title"])
             assert description == str(listed[pack_id]["sample_description"])
     assert store.pack_anchor_texts([]) == {}

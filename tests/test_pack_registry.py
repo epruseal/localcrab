@@ -68,6 +68,12 @@ def test_t1_load_pack_registry_skips_missing_fields(tmp_path: Path) -> None:
     assert pack.keywords == []
 
 
+def test_t1_manifest_that_is_not_an_object_does_not_hide_the_others(tmp_path: Path) -> None:
+    _write_manifest(tmp_path, "a-list", ["not", "an", "object"])
+    _write_manifest(tmp_path, "good", {"pack_id": "good", "keywords": ["harbor"]})
+    assert [(p.pack_id, p.keywords) for p in load_pack_registry(tmp_path)] == [("good", ["harbor"])]
+
+
 def test_t2_choose_packs_top1_with_manifest_words(tmp_path: Path) -> None:
     """영어 제목의 팩을 한국어 낱말로 찾게 하는 것은 manifest의 keywords와 tags다(#997)."""
     _write_manifest(tmp_path, "harbor-pilot-log", {
