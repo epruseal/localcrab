@@ -592,10 +592,13 @@ def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = N
     from opencrab.auth import principal_scope, require_local_principal
     from opencrab.config import resolve_data_folder
     from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores.factory import hold_single_file
 
     local_data_dir = Path(resolve_data_folder(local_data_dir))  # 저장소와 잠금이 같은 폴더를 본다(#702).
-    # 단일 SQLite root는 write.lock과 DB 파일을 만들기 전에 거부한다(B11).
-    reject_single_root(str(local_data_dir))
+    settings = get_settings().at_folder(local_data_dir)
+    if not settings.single_sqlite_file:
+        # 열 수 없는 단일 SQLite root는 write.lock과 DB 파일을 만들기 전에 거부한다(B11).
+        reject_single_root(str(local_data_dir))
 
     # 잠금 밖에서 먼저 수집한다(#190) -- vault 파싱은 순수 파일 읽기이므로 다른
     # 프로세스의 쓰기를 그 시간만큼 막을 이유가 없다. 이 순서는 수정 전 코드와
@@ -605,7 +608,7 @@ def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = N
     # is a standalone process entry point, so bind the local user here (same
     # as opencrab.cli's write paths) rather than assume one is already bound.
     principal = require_local_principal()
-    with write_lock(str(local_data_dir)), principal_scope(principal):
+    with hold_single_file(settings), write_lock(str(local_data_dir)), principal_scope(principal):
         result = _import_vault_unlocked(
             vault_root, local_data_dir, notes, pack_id=pack_id
         )

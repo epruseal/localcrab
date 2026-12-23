@@ -374,6 +374,8 @@ def init(force: bool) -> None:
         # input (#671), so the refusal comes before the first write.
         err_console.print(f"[red]{_INIT_SINGLE_REFUSAL}[/red]")
         raise SystemExit(1)
+    from opencrab.stores._single_layout import stopped_midway
+
     here = Path.cwd()
     src = here / ".env.example"
     dst = here / ".env"
@@ -385,7 +387,8 @@ def init(force: bool) -> None:
 
     try:
         cfg = _settings_after_init(dst, src, force)
-        _refuse_init_settings(cfg)
+        if not (cfg.is_local and stopped_midway(cfg.local_data_dir)):  # 끊긴 폴더는 잠금 안에서 마저 만든 뒤에 본다.
+            _refuse_init_settings(cfg)
     except RuntimeError as exc:
         _say((str(exc), "red"), to=err_console)
         raise SystemExit(1) from exc
@@ -424,12 +427,13 @@ def _folder_for_setup(cfg: Settings) -> Iterator[None]:
     """로컬 데이터 폴더를 만들고 그 ``bootstrap.lock``을 쥔다. ``init``은 이 안에서만 파일을 쓴다.
 
     같은 폴더에 root를 만드는 복원과 번갈아 돈다. ``.env``도 그 폴더에 생길 수 있다. 기다리는 동안 배치가 바뀌었을 수
-    있으므로 잠금을 얻은 뒤 거부 검사를 다시 한다.
+    있으므로 잠금을 얻은 뒤 거부 검사를 다시 한다. root를 놓다 끊긴 폴더이면 먼저 마저 놓는다.
     """
     if not cfg.is_local:
         yield
         return
     from opencrab.locking import file_lock
+    from opencrab.stores import _single_layout as layout
 
     # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
     try:
@@ -446,9 +450,16 @@ def _folder_for_setup(cfg: Settings) -> Iterator[None]:
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(file_lock("bootstrap.lock", cfg.local_data_dir, timeout=30))
+            root = Path(os.path.realpath(cfg.local_data_dir))
+            if layout.unfinished(root):
+                layout.finish_stopped(root)
+                console.print(
+                    "Finished the folder that a stopped command was making. If its token was not shown, "
+                    "issue a new one with 'opencrab token issue'."
+                )
             cfg.detect_single_file()
             _refuse_init_settings(cfg)
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             _say((f"Cannot set up {cfg.local_data_dir}: {exc}", "red"), to=err_console)
             raise SystemExit(1) from exc
         yield
@@ -508,6 +519,15 @@ def _bootstrap_local_user(cfg: Settings) -> None:
     still hold the settings from before ``init`` wrote the .env file."""
     from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
     from opencrab.stores.factory import make_sql_store
+    from opencrab.stores.single_create import create_root, starts_as_one_file
+
+    if starts_as_one_file(cfg):  # 새 설치다(#973).
+        try:
+            _show_bootstrap_token(*create_root(cfg, issue_token=True))
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            _say((f"Cannot set up {cfg.local_data_dir}: {exc}. Run 'opencrab init' again.", "red"), to=err_console)
+            raise SystemExit(1) from exc
+        return
 
     # init은 없는 등록부를 만드는 명령이다. _make_stores는 그 상태를 유실로 보고 거부한다(#973).
     sql = make_sql_store(cfg)
@@ -536,6 +556,10 @@ def _bootstrap_local_user(cfg: Settings) -> None:
         _say((f"Local user already bootstrapped ({user_id}) (lost a concurrent init race).", "dim"))
         return
 
+    _show_bootstrap_token(user_id, secret)
+
+
+def _show_bootstrap_token(user_id: str, secret: str | None) -> None:
     console.print(
         Panel(
             f"[bold]Local user created:[/bold] {user_id}\n\n"

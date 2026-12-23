@@ -992,6 +992,7 @@ def results_digest(db: Db, reader: Any, docs: Any, user_id: str, pack: str | Non
 def _verify_conn(conn: sqlite3.Connection, *, pack: str | None, as_user: str | None,
                  vector_collection: str | None) -> dict[str, Any]:
     from opencrab.stores import _source_fts_sqlite as sfts
+    from opencrab.stores._source_tables import VECTOR_TABLE_PENDING
     from opencrab.versions import verify as vverify
 
     _require_layout(conn)
@@ -1010,7 +1011,7 @@ def _verify_conn(conn: sqlite3.Connection, *, pack: str | None, as_user: str | N
         problems.append("source_fts_inconsistent")
     if installed:
         vt = _primary_vec_table(conn, vector_collection)
-        if vt is None:
+        if vt is None and VECTOR_TABLE_PENDING not in _tables(conn):
             problems.append("vector_table_unknown")
         integrity = vverify.verify(conn, vt)
         out["integrity"] = integrity

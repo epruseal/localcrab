@@ -40,7 +40,7 @@ import shutil
 import sqlite3
 import sys
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -422,10 +422,9 @@ def _refuse_used_folder(root: Path) -> None:
         raise _RefusedError(f"데이터 폴더가 비어 있지 않다: {shown}. 없는 폴더나 빈 폴더를 LOCAL_DATA_DIR로 준다")
 
 
-def _build_staging(root: Path, files: dict[str, tuple[Path, str]]) -> None:
+def _build_staging(root: Path, staging: Path, files: dict[str, tuple[Path, str]]) -> None:
     from opencrab.versions.admin import rotate_staged_copy
 
-    staging = layout.fresh_staging(root)
     _check_space(files, root)
     for name, (source, expected) in files.items():
         _copy_file(source, staging / name)
@@ -440,18 +439,12 @@ def _build_staging(root: Path, files: dict[str, tuple[Path, str]]) -> None:
 
 
 def _place_new_root(root: Path, files: dict[str, tuple[Path, str]]) -> None:
-    """빈 폴더에 root를 만든다. 첫 파일을 놓기 전에 실패하면 임시 폴더를 치운다."""
+    """빈 폴더에 root를 만든다."""
     _refuse_used_folder(root)
-    try:
-        _build_staging(root, files)
+    with layout.staged(root) as staging:
+        _build_staging(root, staging, files)
         _refuse_used_folder(root)  # 복사하는 동안 다른 프로세스가 파일을 만들었을 수 있다.
         layout.place(root, "restore")
-    except layout.StartedError:
-        raise
-    except Exception:
-        with suppress(OSError, layout.LayoutError):
-            layout.discard_staging(root)
-        raise
 
 
 def _restore_into_new_folder(set_dir: Path, settings: Any, *, apply: bool, say: Callable[[str], None]) -> int:

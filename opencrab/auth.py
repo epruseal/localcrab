@@ -823,6 +823,22 @@ def bootstrap_local_user_idempotent(
     return user_id, secret, True
 
 
+def _user_of_single_root(settings: Any) -> Principal | None:
+    """단일 root의 사용자를 읽기만 해서 찾는다(#671). root를 만든 명령이 사용자도 만든다.
+
+    열기 오류는 삼키지 않고 호출자에게 올린다. None은 사용자 없음과 비활성 사용자에만 쓴다. 그때 호출자가
+    ``require_local_principal``의 진단을 낸다.
+    """
+    from opencrab.stores.factory import make_auth_sql_store
+
+    sql = make_auth_sql_store(settings)
+    try:
+        outcome = _discover_local_user(sql)
+    finally:
+        _close_store(sql)
+    return None if outcome is _NOT_FOUND else outcome
+
+
 def maybe_bootstrap_on_empty() -> Principal | None:
     """Opt-in auto-bootstrap for the two stdio entry points (design #245
     v13). Returns a ``Principal`` when a local user is found or created,
@@ -859,22 +875,16 @@ def maybe_bootstrap_on_empty() -> Principal | None:
 
     from opencrab.config import get_settings
     from opencrab.locking import file_lock
+    from opencrab.stores import _single_layout as layout
     from opencrab.stores._single_file import reject_single_root
-    from opencrab.stores.factory import make_auth_sql_store, refuse_unready_folder
+    from opencrab.stores.factory import refuse_unready_folder
+    from opencrab.stores.single_create import create_root, starts_as_one_file
     from opencrab.stores.sql_store import SQLStore
 
     settings = get_settings()
     if settings.single_sqlite_file:
-        # 단일 모드는 읽기만 한다(#671). 단일 root의 사용자는 병합이 가져온 것이므로 만들지 않는다. 결속 검증이
-        # 잘못된 디렉터리를 이미 막으므로 아래 G2~G4와 reject_single_root는 비단일 모드만 지난다.
-        # 열기 오류는 삼키지 않고 호출자에게 올린다. None은 사용자 없음과 비활성 사용자에만 쓴다. 그때
-        # 호출자가 require_local_principal의 진단을 낸다.
-        sql = make_auth_sql_store(settings)
-        try:
-            outcome = _discover_local_user(sql)
-        finally:
-            _close_store(sql)
-        return None if outcome is _NOT_FOUND else outcome
+        # 결속 검증이 잘못된 디렉터리를 이미 막으므로 아래 G2~G4와 reject_single_root는 비단일 모드만 지난다.
+        return _user_of_single_root(settings)
 
     # G2: the plugin contract pins a local sqlite store only.
     if settings.storage_mode != "sqlite":
@@ -904,8 +914,10 @@ def maybe_bootstrap_on_empty() -> Principal | None:
         )
 
     # SINGLE_SQLITE_FILE 없이 단일 root를 받았거나 폴더를 살펴볼 수 없으면 거부한다(B11, #700). ``is_dir``은
-    # 권한 오류를 그대로 올리므로 그보다 먼저 본다. 없는 폴더는 통과한다.
-    reject_single_root(data_dir)
+    # 권한 오류를 그대로 올리므로 그보다 먼저 본다. 없는 폴더는 통과한다. root를 놓다 끊긴 폴더는 잠금 안에서 마저 놓는다.
+    stopped = layout.stopped_midway(data_dir)
+    if not stopped:
+        reject_single_root(data_dir)
 
     # G4: the directory itself must already exist -- never created here.
     if not Path(data_dir).is_dir():
@@ -918,7 +930,7 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     db_path = Path(data_dir, "opencrab.db")
 
     # Step 0: no-create, no-lock fast path.
-    if db_path.is_file():
+    if not stopped and db_path.is_file():
         sql = SQLStore(settings.sqlite_url, create_tables=False)
         try:
             outcome = _discover_local_user(sql)
@@ -929,7 +941,8 @@ def maybe_bootstrap_on_empty() -> Principal | None:
 
     # #773, #973: 옮기지 않은 옛 데이터나 없어진 파일이 있는 폴더에 사용자를 만들지 않는다. 잠금 파일을
     # 만들기 전에 거부한다.
-    refuse_unready_folder(settings, need_user=False)
+    if not stopped:
+        refuse_unready_folder(settings, need_user=False)
 
     with ExitStack() as stack:
         # Step 1: acquire the cross-process creation lock. Only ACQUISITION
@@ -946,6 +959,19 @@ def maybe_bootstrap_on_empty() -> Principal | None:
                 "process may be holding it, or the lock file could not be "
                 "opened."
             ) from exc
+
+        # 새 설치는 단일 파일로 시작한다(#973). 기다리는 동안 다른 프로세스가 만들었거나, 만들다 끊겼을 수 있다.
+        root = Path(os.path.realpath(data_dir))
+        if layout.unfinished(root):
+            layout.finish_stopped(root)
+        settings.detect_single_file()
+        if settings.single_sqlite_file:
+            return _user_of_single_root(settings)
+        reject_single_root(data_dir)
+        if starts_as_one_file(settings):
+            user_id, _ = create_root(settings, issue_token=False)
+            print(f"opencrab: auto-bootstrapped local user {user_id} at {data_dir}", file=sys.stderr)
+            return _user_of_single_root(settings)
 
         # Step 2: recheck immediately inside the lock -- another process may
         # have finished bootstrapping while this one waited.
