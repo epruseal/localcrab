@@ -33,6 +33,7 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.common.timefmt import now_iso
+from opencrab.grammar.manifest import node_space
 from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
@@ -44,9 +45,10 @@ from opencrab.pack.write_gate import (
     authorize_create_load,
     authorize_fork_copy,
     edge_identity_conflict,
+    edge_space_mismatch,
     identity_rejection,
     node_identity_conflict,
-    resolved_endpoint_pack_conflict,
+    resolved_endpoint,
     stamp,
 )
 from opencrab.stores._graph_protocol import GraphStoreExtended
@@ -870,7 +872,8 @@ class OntologyBuilder:
         Raises
         ------
         ValueError
-            If the edge relation is invalid for the given spaces, or
+            If the edge relation is invalid for the given spaces, a given space
+            is not the space of the stored node (``EdgeSpaceMismatchError``), or
             ``replace_own`` is combined with ``origin="client"`` or
             ``fork_copy``.
         """
@@ -1049,13 +1052,20 @@ class OntologyBuilder:
         # Check the RESOLVED typed rows, not a guessed type-agnostic result.
         # Global node identity makes each resolved id the only valid endpoint
         # in a qualified graph target.
+        #
+        # #1103: the grammar check above used the spaces that the caller declared.
+        # The same rows give the real spaces. Both owners are checked first, so the
+        # refusal never tells the space of a node of another pack.
         if not missing:
+            spaces: list[str | None] = []
             for endpoint_type, endpoint_id in ((from_type, from_id), (to_type, to_id)):
-                reason = resolved_endpoint_pack_conflict(
-                    self._graph, endpoint_type, endpoint_id, pack_id
-                )
+                reason, row = resolved_endpoint(self._graph, endpoint_type, endpoint_id, pack_id)
                 if reason:
                     raise identity_rejection("edge", endpoint_id, reason)
+                spaces.append(node_space((row or {}).get("space"), endpoint_type))
+            mismatch = edge_space_mismatch((from_space, to_space), (from_id, to_id), (spaces[0], spaces[1]))
+            if mismatch:
+                raise mismatch
 
         # The edge's own slot, keyed by the backend's upsert conflict key --
         # which is (from_type, from_id, relation, to_type, to_id), the REAL
@@ -1267,14 +1277,16 @@ class OntologyBuilder:
             logger.warning("엣지 묶음 확인 실패 reason=unchanged_edges_unread error_type=%s", type(exc).__name__)
             return unsure
 
-        def unchanged(key, properties) -> bool:
+        def unchanged(key, declared, properties) -> bool:
             if key not in stored:
                 return False
             (from_id, relation, to_id), held = key, stored[key]
             ends = nodes.get(from_id), nodes.get(to_id)
             if None in ends:
                 return False
-            for _node_type, props in ends:
+            for space, (node_type, props) in zip(declared, ends, strict=True):
+                if node_space(props.get("space"), node_type) not in (None, space):
+                    return False
                 if props.get("property_decode_error") or (props.get("pack_id") or pack_id) != pack_id:
                     return False
             try:
@@ -1289,7 +1301,7 @@ class OntologyBuilder:
             except (TypeError, ValueError):
                 return False
 
-        return [unchanged(key, edge[5]) for key, edge in zip(keys, edges, strict=True)]
+        return [unchanged(key, (edge[0], edge[3]), edge[5]) for key, edge in zip(keys, edges, strict=True)]
 
 
 # ---------------------------------------------------------------------------

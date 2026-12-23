@@ -8,7 +8,7 @@ factory는 표와 색인을 만들 수 있기 때문이다. ``write.lock``을 �
 노드 id를 흘려 읽고 묶음마다 저장소별 행을 모아 ``judge`` 하나로 판정한다. 본 id를 기억하지 않으므로
 메모리는 묶음, 벡터 청크와 팩의 수를 따른다. 팩 하나의 진단은 그 팩의 행만 읽는다. 팩 하나와 전체가 같은 판정 함수를 쓰므로 전체 진단의 팩별 결과와 팩 하나의 결과가 같다.
 
-출력에는 건수와 id만 싣는다. 본문과 속성 값은 싣지 않는다. 검사 표와 사용법은
+출력에는 건수와 id, 엣지의 관계 이름만 싣는다. 본문과 속성 값은 싣지 않는다. 검사 표와 사용법은
 ``docs/pack-contract-layer.md``의 "팩 정합성 진단" 절에 있다.
 """
 
@@ -27,8 +27,11 @@ from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
+from opencrab.grammar.manifest import node_space
+from opencrab.grammar.validator import validate_edge
 from opencrab.pack.load import _json_string_present
 from opencrab.pack.ownership import anchor_node_id
+from opencrab.stores._graph_common import _valid_space
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions import admin
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
@@ -48,6 +51,7 @@ CHECKS: dict[str, str] = {
     "edge_endpoint_missing": FAIL,
     "edge_endpoint_type_differs": FAIL,
     "edge_endpoint_owner_differs": WARN,
+    "edge_not_in_grammar": WARN,
     "graph_missing": FAIL,
     "document_missing": FAIL,
     "document_type_differs": FAIL,
@@ -207,6 +211,8 @@ class _Table:
             "SELECT name, sql FROM main.sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
             (name,)) if "".join(sql.lower().split()).replace('"', "").endswith(want)), None)
         self.pack = plain if self.index else SQLITE.json_get_safe(json_column, "pack_id")
+        # 읽기는 속성의 공간이 글이면 열보다 먼저 쓴다(_merge_space).
+        self.given_space = SQLITE.json_field(json_column, "'$.space'", safe=True).text
         self.valid = f"json_valid({json_column})" if json_values else "1"
         self.absent = f"({self.pack} IS NULL OR {self.pack} = '' OR {self.pack} = 0)"
         # _owner가 팩 이름으로 읽지 않는 값. 숫자는 문자열보다 앞에 놓인다.
@@ -375,7 +381,7 @@ class _Audit:
         self.found = _Findings(pack, limit)
         self.rows: dict[str, Counter[Owner]] = defaultdict(Counter)
         self.expected: Counter[str] = Counter()
-        self._endpoints: dict[str, tuple[str, Owner]] = {}
+        self._endpoints: dict[str, tuple[str, Owner, str | None]] = {}
 
     def _in_scope(self, owner: Owner) -> bool:
         return self.pack is None or owner == self.pack
@@ -450,10 +456,11 @@ class _Audit:
         if len(cache) > _ENDPOINT_CACHE:
             cache.clear()
         missing = {row[i] for row in batch for i in (0, 2)} - cache.keys()
-        cache.update((node_id, (node_type, _owner(raw))) for node_id, node_type, raw
-                     in self.store.nodes.lookup("node_type", json.dumps(sorted(missing))))
-        for from_id, from_type, to_id, to_type, *_, raw in batch:
-            if skip_from_pack and cache.get(from_id, ("", None))[1] == self.pack:
+        cache.update((node_id, (node_type, _owner(raw), node_space(_valid_space(given) or space, node_type)))
+                     for node_id, node_type, space, given, raw
+                     in self.store.nodes.lookup(f"node_type, space_id, {self.store.nodes.given_space}", json.dumps(sorted(missing))))
+        for from_id, from_type, to_id, to_type, relation, *_, raw in batch:
+            if skip_from_pack and cache.get(from_id, ("", None, None))[1] == self.pack:
                 continue
             owner = _owner(raw)
             hits: dict[str, tuple[str, set[Owner]]] = {}
@@ -462,12 +469,15 @@ class _Audit:
                 if node is None:
                     hits.setdefault("edge_endpoint_missing", (node_id, {owner}))
                     continue
-                node_type, node_owner = node
+                node_type, node_owner, _space = node
                 if node_type != stored_type:
                     hits.setdefault("edge_endpoint_type_differs", (node_id, {owner}))[1].add(node_owner)
                 # 소유 팩이 없는 옛 노드로 가는 엣지는 저장소가 허용한다. rows_without_pack이 센다.
                 if owner is not None and node_owner not in (None, owner):
                     hits.setdefault("edge_endpoint_owner_differs", (node_id, {owner}))[1].add(node_owner)
+            spaces = [cache[node_id][2] if node_id in cache else None for node_id in (from_id, to_id)]
+            if None not in spaces and not validate_edge(*spaces, relation).valid:
+                hits["edge_not_in_grammar"] = (f"{from_id} -[{relation}]-> {to_id}", {owner})
             for check, (node_id, owners) in hits.items():
                 self.found.add(check, owners, node_id)
 
@@ -626,16 +636,7 @@ def _five_files(settings: Any) -> dict[str, Path]:
     return paths
 
 
-@contextlib.contextmanager
-def readable_store() -> Iterator[None]:
-    """SQLite의 오류를 거부로 바꾼다. 잠긴 파일, 깨진 파일과 옛 열 구성이 여기에 든다. 오류의 문장은 싣지 않는다."""
-    try:
-        yield
-    except sqlite3.Error as exc:
-        raise AdminError("store_unreadable", type(exc).__name__, RC_UNSUPPORTED) from exc
-
-
-@readable_store()
+@admin.readable_store()
 def audit_packs(settings: Any, pack: str | None, *, file: str | None = None, limit: int = DEFAULT_LIMIT,
                 json_values: bool = False) -> dict[str, Any]:
     """설정이 가리키는 저장소, 또는 백업 세트의 ``single.db``(``file``)를 진단한다."""

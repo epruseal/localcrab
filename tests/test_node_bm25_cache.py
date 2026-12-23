@@ -469,9 +469,11 @@ def test_store_token_close_preserves_strict_callback(tmp_path, monkeypatch, mode
         else:
             with pytest.raises(error, match="token close failed"):
                 store.close()
-        if error is not sqlite3.OperationalError or shared is not None:
+        if shared is not None:  # 다른 소유자가 있어 공유 파일은 열려 있다
             assert token_conn in store._all_conns
             assert token_conn.execute("SELECT 1").fetchone()[0] == 1
+        else:  # 오류를 올려도 저장소의 연결은 같은 호출에서 모두 닫는다(#985)
+            assert store._all_conns == []
     finally:
         store.close()
         if shared is not None:

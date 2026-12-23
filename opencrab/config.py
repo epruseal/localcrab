@@ -75,6 +75,11 @@ def expand_user_path(value: str) -> str:
     return os.path.expanduser(value) if value else value
 
 
+def user_path(value: str) -> Path:
+    """명령행이 받은 경로를 ``Path``로 만든다. ``~``는 ``expand_user_path``가 펼친다(#349)."""
+    return Path(expand_user_path(value))
+
+
 def resolve_data_folder(value: str) -> str:
     """데이터 폴더를 링크까지 푼 절대 경로 하나로 바꾼다(#702).
 
@@ -84,13 +89,15 @@ def resolve_data_folder(value: str) -> str:
     """
     folder = os.path.realpath(value)
     known = True
-    if ".." in Path(value).parts:
-        try:
-            os.path.realpath(value, strict=True)
-        except FileNotFoundError:
-            pass  # 아직 만들지 않은 폴더다.
-        except OSError:
-            known = False  # 살펴볼 수 없는 구간은 링크여도 글자로 풀린다. 어느 폴더인지 알 수 없다.
+    parts = Path(value).parts
+    for index, part in enumerate(parts):
+        if part == "..":
+            try:
+                os.stat(os.path.realpath(Path(*parts[:index])))
+            except (FileNotFoundError, NotADirectoryError):
+                pass  # 아직 만들지 않은 폴더다.
+            except OSError:
+                known = False  # 살펴볼 수 없는 구간은 링크여도 글자로 풀린다. 어느 폴더인지 알 수 없다.
     if not known or os.path.realpath(os.path.abspath(value)) != folder:
         raise ValueError(
             "The data folder path has '..' after a symbolic link or after a folder that cannot be read, so it can mean "

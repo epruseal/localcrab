@@ -13,6 +13,7 @@ build_release() 를 호출해 릴리스 세트(staged 디렉터리 + 패키지 �
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -31,7 +32,7 @@ from tools.build import (  # noqa: E402  (sys.path 삽입 후 의도된 임포�
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build/verify the localcrab Agent Plugin release set.")
     parser.add_argument(
-        "--out",
+        "--out", type=os.path.expanduser,
         default=str(REPO_ROOT / "dist"),
         help="출력 디렉터리(기본: <repo_root>/dist).",
     )

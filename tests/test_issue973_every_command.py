@@ -148,7 +148,8 @@ def test_a_folder_value_with_two_meanings_is_refused(tmp_path, args) -> None:
     assert list(real.iterdir()) == list(folded.iterdir()) == []
 
 
-def test_a_link_that_cannot_be_read_does_not_choose_a_folder(tmp_path) -> None:
+@pytest.mark.parametrize("before", ["", "absent/../"])
+def test_a_link_that_cannot_be_read_does_not_choose_a_folder(tmp_path, before) -> None:
     """살펴볼 수 없는 링크 뒤의 ``..``는 글자로 풀린다. 전에는 다른 폴더에 등록부를 만들었다."""
     if os.geteuid() == 0:
         pytest.skip("root는 권한 없는 폴더도 읽는다")
@@ -160,7 +161,7 @@ def test_a_link_that_cannot_be_read_does_not_choose_a_folder(tmp_path) -> None:
     (blocked / "link").symlink_to(tmp_path / "a/sub/n")
     blocked.chmod(0)
     try:
-        code, text = _command(tmp_path / "home", f"{blocked}/link/../../data", "user", "list")
+        code, text = _command(tmp_path / "home", f"{tmp_path}/{before}b/blocked/link/../../data", "user", "list")
     finally:
         blocked.chmod(0o755)
     assert code == 1 and "can mean two folders" in text

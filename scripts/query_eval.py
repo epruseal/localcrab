@@ -1019,29 +1019,31 @@ def score(questions: Path, runs: list[Path], split: str | None = None, origin: s
 
 
 def main(argv: list[str] | None = None) -> int:
+    sys.path.insert(0, str(REPO))
+    from opencrab.config import user_path
+
     parser = argparse.ArgumentParser(description="실제 질의 평가 도구(#663)")
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("prepare")
-    p.add_argument("--set", type=Path, required=True)
-    p.add_argument("--copy", type=Path, required=True)
+    p.add_argument("--set", type=user_path, required=True)
+    p.add_argument("--copy", type=user_path, required=True)
     for name in ("pool", "run"):
         p = sub.add_parser(name)
         for option in ("--copy", "--questions", "--vectors", "--out"):
-            p.add_argument(option, type=Path, required=True)
+            p.add_argument(option, type=user_path, required=True)
     p.add_argument("--auto-pack", action="store_true")  # run만 받는다
     p = sub.add_parser("confirm")
     for option in ("--copy", "--questions"):
-        p.add_argument(option, type=Path, required=True)
-    p.add_argument("run", type=Path)
+        p.add_argument(option, type=user_path, required=True)
+    p.add_argument("run", type=user_path)
     p = sub.add_parser("score")
-    p.add_argument("--questions", type=Path, required=True)
+    p.add_argument("--questions", type=user_path, required=True)
     p.add_argument("--split", choices=("dev", "test"))
     p.add_argument("--origin", choices=("log", "written"))
-    p.add_argument("runs", type=Path, nargs="+")
+    p.add_argument("runs", type=user_path, nargs="+")
     args = parser.parse_args(argv)
     if args.command == "score" and len(args.runs) > 2:
         parser.error("실행은 하나나 둘이다")
-    sys.path.insert(0, str(REPO))
     disabled = logging.root.manager.disable
     logging.disable(logging.CRITICAL)  # 제품의 로그에는 질의와 원문이 들어갈 수 있다
     try:

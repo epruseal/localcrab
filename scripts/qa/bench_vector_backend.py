@@ -409,7 +409,7 @@ def main() -> int:
     ap.add_argument("--sample", type=int, default=0, help="corpus cap (0 = all)")
     ap.add_argument("--seed", type=int, default=1234)
     # binary-mode options
-    ap.add_argument("--src-db", default=None,
+    ap.add_argument("--src-db", type=os.path.expanduser, default=None,
                     help="[binary/pg] source vec0 DB COPY (read-only; never the live db)")
     ap.add_argument("--table", default="vectors_kure",
                     help="[binary/pg] vec0 table name")

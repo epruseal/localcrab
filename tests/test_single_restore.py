@@ -371,6 +371,67 @@ def test_t28_truncated_copy_is_refused_and_root_untouched(tmp_path, monkeypatch)
     assert _locks_free(built.root)
 
 
+@pytest.mark.parametrize("step", ["_stage_copies", "_rotate_staged_epoch"])
+def test_a_refusal_that_cannot_drop_its_copies_names_them(tmp_path, monkeypatch, step):
+    """#692: 임시 사본이 남으면 rc 3이다. 남은 이름을 말하고 다음 실행도 그 이름으로 거부한다."""
+    from opencrab.stores import single_restore as sr
+
+    built, settings = _world(tmp_path, monkeypatch)
+    set_dir = _make_set(built, tmp_path)
+    before = {n: _sha(built.root / n) for n in ("single.db", "billing.db")}
+    original, unlink = getattr(sr, step), Path.unlink
+
+    def fail(plan):
+        original(plan)
+        raise RuntimeError("injected")
+
+    def keep(self, missing_ok=False):
+        if ".restore-tmp-" in self.name and self.exists():
+            raise PermissionError("injected unlink failure")
+        unlink(self, missing_ok=missing_ok)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(sr, step, fail)
+        broken.setattr(Path, "unlink", keep)
+        rc, out = _restore(set_dir, settings, apply=True)
+    assert rc == 3, out
+    assert len(_temps(built.root)) >= 2 and all(name in out for name in _temps(built.root)), out
+    assert {n: _sha(built.root / n) for n in before} == before
+    assert _locks_free(built.root)
+    assert _restore(set_dir, settings, apply=True)[0] == 3
+    for name in _temps(built.root):
+        (built.root / name).unlink()
+    assert _restore(set_dir, settings, apply=True)[0] == 0
+
+
+def test_a_name_that_does_not_exist_is_not_left(tmp_path, monkeypatch):
+    """root가 읽기 전용이면 없는 이름의 삭제도 실패한다. 남은 사본이 없으면 찌꺼기로 알리지 않는다."""
+    from opencrab.stores import single_restore as sr
+
+    built, settings = _world(tmp_path, monkeypatch)
+    set_dir = _make_set(built, tmp_path)
+
+    def read_only(*_args, **_kwargs):
+        raise OSError(30, "Read-only file system")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(sr, "_copy_file", read_only)
+        broken.setattr(Path, "unlink", read_only)
+        rc, out = _restore(set_dir, settings, apply=True)
+    assert rc == 1 and ".restore-tmp-" not in out, out
+
+
+@pytest.mark.parametrize("argv", [[], ["set", "--aply"]])
+def test_an_argument_error_is_a_refusal(argv, capsys):
+    """#692: 2는 root가 바뀌었을 수 있다는 뜻이라 인자 오류에 쓰지 않는다."""
+    from opencrab.stores import single_restore as sr
+
+    with pytest.raises(SystemExit) as ended:
+        sr.main(argv)
+    assert ended.value.code == 1
+    assert "usage:" in capsys.readouterr().err
+
+
 def _injected_rename(monkeypatch, match, on_fail=None):
     """원본 이름이 match(이름)를 만족하는 os.rename만 OSError로 실패시킨다(호출 순번이 아니라 이름으로 고른다)."""
     real = os.rename

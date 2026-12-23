@@ -21,7 +21,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from opencrab.grammar.manifest import IMPACT_CATEGORIES, space_for_node_type
+from opencrab.grammar.manifest import IMPACT_CATEGORIES, node_space, space_for_node_type
 from opencrab.pack.write_gate import public_properties
 from opencrab.stores._graph_protocol import GraphStoreExtended
 
@@ -43,7 +43,7 @@ _NOT_READ = "Node '{}' could not be read, so it is unknown whether it exists."
 
 
 def _node_space(node: dict[str, Any]) -> str | None:
-    return node.get("space") or space_for_node_type(node.get("node_type") or "")
+    return node_space(node.get("space"), node.get("node_type") or "")
 
 
 def _node_name(props: dict[str, Any]) -> str | None:
