@@ -403,9 +403,9 @@ def test_a_stop_does_not_cut_a_lifetime_wait_under_another_lock(busy_lifetime):
     assert type(info.value) is TimeoutError
 
 
-@pytest.mark.parametrize(("name", "shared"), [(_LIFETIME, False), ("chroma.lock", True)])
+@pytest.mark.parametrize(("name", "shared"), [(_LIFETIME, False), ("other.lock", True)])
 def test_a_stop_ends_no_other_handle_lock_wait(name, shared, tmp_path, clean_state):  # noqa: F811
-    """A restore takes the lifetime lock exclusively. A Chroma store has its own busy message."""
+    """A restore takes the lifetime lock exclusively."""
     with (tmp_path / name).open("ab") as holder:
         fcntl.flock(holder, fcntl.LOCK_EX)
         locking.cancel_write_lock_waits()

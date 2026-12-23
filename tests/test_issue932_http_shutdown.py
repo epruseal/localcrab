@@ -134,7 +134,11 @@ class _Served:
             },
         )
         self._threads: list[threading.Thread] = []
-        self.until(lambda: ready in self.text(), "startup", 90.0)
+        try:
+            self.until(lambda: ready in self.text(), "startup", 90.0)
+        except BaseException:
+            self.close()  # the fixture does not know this server yet
+            raise
 
     def text(self) -> str:
         return self.log.read_text(errors="replace")
