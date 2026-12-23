@@ -527,7 +527,7 @@ def test_import_vault_merges_collection_failures(import_mod, tmp_path, monkeypat
 
     monkeypatch.setattr(
         auth_mod, "require_local_principal",
-        lambda: Principal(user_id="test-user", is_local=True, disabled=False),
+        lambda _settings: Principal(user_id="test-user", is_local=True, disabled=False),
     )
 
     result = import_mod.import_vault(

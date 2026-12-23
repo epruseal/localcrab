@@ -133,8 +133,8 @@ class TestAgentPluginSmoke:
         assert init_result.returncode == 0, (
             f"opencrab init 실패: stdout={init_result.stdout!r} stderr={init_result.stderr!r}"
         )
-        db_path = plugin_data / "opencrab.db"
-        assert db_path.is_file(), "부트스트랩이 침묵 skip 됐다 -- opencrab.db 가 생성되지 않았다"
+        db_path = plugin_data / "single.db"
+        assert db_path.is_file(), "부트스트랩이 침묵 skip 됐다 -- single.db 가 생성되지 않았다"
 
         # 5. serve 기동 → initialize → tools/list → tools/call(ontology_manifest)
         client = rc.JsonRpcStdioClient(
@@ -182,7 +182,7 @@ class TestAgentPluginSmoke:
         호출)를 생략하고 곧장 serve 를 기동한다 -- mcp.json 의 네 번째 env 키
         OPENCRAB_BOOTSTRAP_ON_EMPTY(placeholder 확장값 그대로, design-v13 §4 항목 4)가
         빈 데이터 루트에서 자동 부트스트랩을 트리거함을 검증한다. initialize → tools/list
-        왕복 성립, `<PLUGIN_DATA>/opencrab.db` 생성, plugin root 트리 해시 불변을 확인한다.
+        왕복 성립, `<PLUGIN_DATA>/single.db` 생성, plugin root 트리 해시 불변을 확인한다.
 
         TDD RED: opencrab serve stdio 는 아직 OPENCRAB_BOOTSTRAP_ON_EMPTY 를 보고 빈
         데이터 루트를 자동 부트스트랩하지 않는다 -- require_local_principal() 이 즉시
@@ -214,7 +214,7 @@ class TestAgentPluginSmoke:
             server_cfg.get("env", {}), str(plugin_root), str(plugin_data), base_env
         )
 
-        db_path = plugin_data / "opencrab.db"
+        db_path = plugin_data / "single.db"
         assert not db_path.exists(), (
             "선행조건 위반: init 생략 시나리오는 완전히 빈 PLUGIN_DATA 에서 시작해야 한다"
         )
@@ -233,7 +233,7 @@ class TestAgentPluginSmoke:
         finally:
             client.close()
 
-        assert db_path.is_file(), "자동 부트스트랩이 opencrab.db 를 생성하지 않았다"
+        assert db_path.is_file(), "자동 부트스트랩이 single.db 를 생성하지 않았다"
 
         after_hash = _tree_hash(plugin_root)
         assert after_hash == before_hash

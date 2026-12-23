@@ -1066,6 +1066,7 @@ class TestRepairSurvivesUnbuildableStores:
 
         monkeypatch.setattr(cli_mod, "_make_stores", _explode_on_vector)
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+        (tmp_path / "opencrab.db").touch()
 
         result = CliRunner().invoke(main, ["packs", "repair-registry"])
 

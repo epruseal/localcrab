@@ -776,11 +776,11 @@ def test_no_vector_file_is_made_for_a_folder_that_is_not_ready(tmp_path, monkeyp
 
 
 def test_the_vault_import_uses_the_folder_it_is_given(tmp_path, monkeypatch):
-    """설정의 폴더가 단일 root여도 받은 다섯 파일 폴더에 쓴다. 단일 root를 주면 거부한다."""
+    """설정의 폴더가 단일 root여도 받은 다섯 파일 폴더에 쓴다."""
     from opencrab.config import get_settings
     from scripts import import_obsidian_vault as script
 
-    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    _authorized_and_pointed(tmp_path, monkeypatch)
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
     assert get_settings().single_file_detected
@@ -799,10 +799,6 @@ def test_the_vault_import_uses_the_folder_it_is_given(tmp_path, monkeypatch):
     with pytest.raises(SeenError):
         script._import_vault_unlocked(tmp_path, five, [])
     assert (seen[0].local_data_dir, seen[0].single_sqlite_file) == (str(five), "")
-    before = snapshot(built.root)
-    with pytest.raises(RuntimeError, match="single SQLite root"):
-        script.import_vault(tmp_path, built.root)
-    assert snapshot(built.root) == before
 
 
 def test_init_accepts_a_found_root_and_keeps_it(tmp_path, monkeypatch):

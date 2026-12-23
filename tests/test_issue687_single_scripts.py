@@ -441,6 +441,7 @@ def test_no_store_at_all_ends_the_script_with_one(tmp_path, monkeypatch):
     get_settings.cache_clear()
     for name in ("graph", "vector", "doc", "sql"):
         monkeypatch.setattr(factory, f"make_{name}_store", lambda cfg: SimpleNamespace(available=False, close=int))
+    monkeypatch.setattr("opencrab.auth.require_local_principal", lambda: None)
     monkeypatch.setattr("sys.argv", ["seed_ontology.py"])
     with pytest.raises(SystemExit) as ended:
         runpy.run_path(str(seed_ontology.__file__), run_name="__main__")
