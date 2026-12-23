@@ -503,8 +503,8 @@ def _reserve_leg_tops(
     unprotected candidate can also be inside. ``warn_ids`` are the vector and
     graph top hits. This function does not move them. The second
     return value counts the ids of both lists that are in ``items`` but
-    outside the new window. The count skips an id that is not in ``items``. This function
-    changes only the order and keeps the same result objects.
+    outside the new window. The count skips an id that is not in ``items``.
+    This function changes only the order and keeps the same result objects.
     Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
     """
     position: dict[str, int] = {}
