@@ -49,6 +49,7 @@ python scripts/query_eval.py prepare --set <백업 세트> --copy <새 사본>
 python scripts/query_eval.py pool --copy <사본> --questions <F질의> --vectors <F벡터> --out <F새 폴더>
 python scripts/query_eval.py run --copy <사본> --questions <F질의> --vectors <F벡터> --out <F새 실행>
 python scripts/query_eval.py run --copy <사본> --questions <F질의> --vectors <F벡터> --out <F새 실행> --auto-pack
+python scripts/query_eval.py confirm --copy <사본> --questions <F질의> <F실행>
 python scripts/query_eval.py score --questions <F질의> <F실행>
 python scripts/query_eval.py score --questions <F질의> <F옛 실행> <F새 실행>
 ```
@@ -60,6 +61,7 @@ python scripts/query_eval.py score --questions <F질의> <F옛 실행> <F새 실
 - **같은 경로.** `run`은 MCP 도구 `ontology_query`를 로컬 사용자로 부른다. `limit`은 10, `offset`은 0이고 나머지는 제품의 기본값이다. 네트워크 전송만 빠진다.
 - **팩 자동 선택.** `run --auto-pack`은 `auto_pack`을 켜고 묻고, 고른 팩을 실행 파일에 남긴다. 켠 것과 끈 것을 한 번씩 돌려 `score`에 둘을 주면 견준다. 팩을 준 질의에서는 제품이 자동 선택을 끄므로 고른 팩이 없다. 제품은 선택할 때 저장소 폴더의 `packs/<팩>/stage/manifest.json`도 읽지만 백업 세트에는 그 파일이 없다. 운영과 똑같이 재려면 `prepare` 뒤에 그 파일을 사본의 같은 자리에 복사한다. 사본의 manifest가 다르면 `same_data`가 거짓이다.
 - **질의 벡터.** 첫 번째 임베딩 서버에 질의마다 한 번만 묻고 `--vectors`에 남긴다. `pool`과 모든 `run`이 그 벡터를 쓴다. 실패하면 멈추고 다른 서버나 로컬 모델로 바꾸지 않는다.
+- **중단과 이어 가기.** `pool`과 `run`은 질의를 하나 끝낼 때마다 `--out` 옆의 `.part` 파일에 남긴다. 중단된 뒤 같은 명령을 다시 부르면 남은 질의만 한다. 질의, 코드, 자료나 검색 설정이 달라졌으면 `progress_is_for_other_conditions`로 멈춘다. 그때는 `.part` 파일을 지우고 처음부터 한다. 끝나면 도구가 이 파일을 지운다.
 - **판본 저장소.** 아직 지원하지 않는다. 판본 행이 있는 저장소는 `version_store`로 거부한다.
 - **실행의 표시.** 실행 파일의 `meta`에 코드 판, 백업 세트의 이름, 자료의 표시와 검색 설정이 남는다.
 
@@ -83,7 +85,7 @@ python scripts/query_eval.py score --questions <F질의> <F옛 실행> <F새 실
 - `unjudged_share`는 돌려받은 상위 10개 가운데 판정하지 않은 결과의 비율이다. 정답이 아닌 결과는 `seen`의 조각이 모두 `rejected`에 있어야 판정한 것이다. 속한 노드나 문서를 거부한 것은 그 조각을 읽은 것으로 세지 않는다.
 - `trimmed`는 응답 크기 제한으로 결과가 줄어든 질의의 수다. 받은 만큼만 잰다.
 
-실행 둘을 주면 지표마다 나아진 질의, 나빠진 질의, 같은 질의의 수와 평균 차이를 낸다. `pack_wrong`은 작을수록 나은 것으로 세고 `pack_none`은 견주지 않는다. 어느 한쪽의 상위 10에 판정하지 않은 결과가 있으면 그 질의는 `needs_judgment`에 들어가고 비교에서 빠진다. 이때 `final`은 `false`다. 그 결과를 읽고 정답표를 고친 뒤 `score`만 다시 돌린다. 실행은 다시 하지 않는다. 새로 적은 정답은 그 실행이 돌려준 것이거나 실행할 때 셋에 있던 것이어야 한다. 아니면 `unverified_answers`로 멈추고, 그때는 `run`을 다시 한다. `same_data`는 두 실행이 같은 사본의 같은 상태에 물었다는 뜻이다.
+실행 둘을 주면 지표마다 나아진 질의, 나빠진 질의, 같은 질의의 수와 평균 차이를 낸다. `pack_wrong`은 작을수록 나은 것으로 세고 `pack_none`은 견주지 않는다. 어느 한쪽의 상위 10에 판정하지 않은 결과가 있으면 그 질의는 `needs_judgment`에 들어가고 비교에서 빠진다. 이때 `final`은 `false`다. 그 결과를 읽고 정답표를 고친 뒤 `score`만 다시 돌린다. 실행은 다시 하지 않는다. 새로 적은 정답은 그 실행이 돌려준 것이거나 실행할 때 셋에 있던 것이어야 한다. 아니면 `unverified_answers`로 멈춘다. 그때는 `confirm`으로 정답이 그 사본에 있는지 확인해 실행 파일에 남긴다. 질의는 다시 하지 않는다. 사본이 없거나 달라졌으면 `run`을 다시 한다. `same_data`는 두 실행이 같은 사본의 같은 상태에 물었다는 뜻이다.
 
 ## 5. 실패
 

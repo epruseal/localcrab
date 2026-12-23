@@ -4,6 +4,7 @@
     prepare --set DIR --copy DIR                       백업 세트로 질의용 사본을 만든다
     pool    --copy DIR --questions F --vectors F --out DIR   여러 길로 판정할 후보를 모은다
     run     --copy DIR --questions F --vectors F --out F [--auto-pack]   셋의 질의를 돌려 결과 id를 남긴다
+    confirm --copy DIR --questions F RUN               실행 뒤에 적은 정답이 그 사본에 있는지 확인해 RUN에 남긴다
     score   --questions F RUN [RUN]                    지표를 낸다. 실행이 둘이면 견준다
 
 질의와 정답은 비공개 자료다. 표준 출력과 오류 출력에는 질의 번호, 정해진 오류 코드와 집계만 낸다. 만드는 파일은
@@ -305,6 +306,37 @@ class QueryVectors:
                 self.known[key] = vector
             out.append(self.known[key])
         return out
+
+
+class Progress:
+    """끝낸 일을 하나씩 파일에 남긴다. 중단된 뒤 같은 조건으로 다시 부르면 남은 것만 한다."""
+
+    def __init__(self, out: Path, conditions: dict[str, Any]) -> None:
+        self.path, self.done = _outside_stores(out.with_name(out.name + ".part")), {}
+        head = json.dumps(conditions, sort_keys=True)
+        if not os.path.lexists(self.path):
+            _write_private(self.path, head + "\n")
+            return
+        _plain_file(self.path, "progress_file")
+        raw = self.path.read_bytes()
+        whole = raw[: raw.rfind(b"\n") + 1]  # 쓰다가 끊긴 마지막 줄은 버린다
+        first, *rows = whole.decode("ascii").splitlines() or [""]
+        if first != head:
+            raise EvalError("progress_is_for_other_conditions")
+        os.truncate(self.path, len(whole))
+        self.done = dict(json.loads(row) for row in rows)
+
+    def get(self, key: str, make: Callable[[], Any], keep: Callable[[Any], bool] = lambda _value: True) -> Any:
+        """남겨 둔 값이나 새로 만든 값. JSON을 거친 모양이라 이어 간 실행과 한 번에 끝낸 실행이 같다."""
+        if key not in self.done:
+            line = json.dumps([key, make()])  # ASCII만 써서 글 안의 줄 나눔 문자가 줄을 가르지 않는다
+            value = json.loads(line)[1]
+            if not keep(value):
+                return value
+            with self.path.open("a", encoding="ascii") as sink:
+                sink.write(line + "\n")
+            self.done[key] = value
+        return self.done[key]
 
 
 # ---------------------------------------------------------------- 저장소와 관측
@@ -643,23 +675,50 @@ def _answer_ids(row: dict[str, Any]) -> list[Ident]:
     return [_ident(i) for a in row.get("answers", []) for i in a["ids"]]
 
 
+def _checked_answers(rows: list[dict[str, Any]], ctx: dict[str, Any], identity: Identity) -> list[tuple[str, ...]]:
+    """셋의 정답이 모두 사본에 있고 질의의 범위 안인지 확인한다."""
+    scopes = _scopes(ctx, rows)
+    stale = [r["id"] for r in rows if not all(
+        identity.in_scope(i, scopes[r["id"]], r.get("args", {}).get("spaces")) for i in _answer_ids(r))]
+    if stale:
+        raise EvalError("stale_answers", stale)
+    return sorted({(r["id"], *i) for r in rows for i in _answer_ids(r)})
+
+
+def confirm(copy: Path, questions: Path, path: Path) -> dict[str, Any]:
+    """질의를 다시 하지 않고 정답만 확인한다. 실행이 물었던 그 자료여야 한다."""
+    rows = load_questions(questions)
+    root, _mark = _check_copy(copy)
+    _plain_file(path, "run_format")
+    data = _load_run(path, input_digest(rows))
+    del data["by_id"]
+    with _store(root, None) as ctx:
+        if ctx["data"] != data["meta"]["data"]:
+            raise EvalError("run_is_for_other_data")
+        data["meta"]["answers"] = _checked_answers(rows, ctx, Identity(ctx))
+    fresh = _new_path(path.with_name(path.name + ".new"))
+    _write_private(fresh, json.dumps(data))
+    os.replace(fresh, path)
+    return {"confirmed": len(data["meta"]["answers"])}
+
+
 def run(copy: Path, questions: Path, vectors: Path, out: Path, auto_pack: bool = False) -> dict[str, Any]:
     rows = load_questions(questions)
     root, mark = _check_copy(copy)
     out, cache = _new_path(out), QueryVectors(vectors)
     with _store(root, cache) as ctx:
-        identity, scopes = Identity(ctx), _scopes(ctx, rows)
-        stale = [r["id"] for r in rows if not all(
-            identity.in_scope(i, scopes[r["id"]], r.get("args", {}).get("spaces")) for i in _answer_ids(r))]
-        if stale:
-            raise EvalError("stale_answers", stale)
+        identity = Identity(ctx)
+        answers = _checked_answers(rows, ctx, identity)
         legs = Legs(ctx)
-        found = [_ask(row, legs, identity, auto_pack) for row in rows]
         meta = {"format": FORMAT, "set": mark["set"], "data": ctx["data"], "code": _commit(),
-                "search": _settings_of_search(), "auto_pack": auto_pack, "input_digest": input_digest(rows),
-                "answers": sorted({(r["id"], *i) for r in rows for i in _answer_ids(r)})}
+                "search": _settings_of_search(), "auto_pack": auto_pack, "input_digest": input_digest(rows)}
+        progress = Progress(out, {"command": "run", **meta})
+        found = [progress.get(r["id"], functools.partial(_ask, r, legs, identity, auto_pack),
+                              keep=lambda got: "error" not in got) for r in rows]
+        meta["answers"] = answers
     bad = [f"{r['id']} {r['error']}" for r in found if "error" in r]
     _write_private(out, json.dumps({"meta": {**meta, "complete": not bad}, "results": found}))
+    progress.path.unlink()
     if bad:
         raise EvalError("incomplete_run", bad)
     return {"questions": len(rows), "embedding_requests": cache.requests}
@@ -749,53 +808,65 @@ def _candidates(row: dict[str, Any], ways: dict[str, list[list[Ident]]], identit
     return shown, paths
 
 
+def _pool_one(row: dict[str, Any], ctx: dict[str, Any], identity: Identity, legs: Legs, scope: set[str],
+              direct: list[Ident]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """질의 하나의 후보와, 후보마다 어느 길의 몇 위였는지."""
+    hybrid = ctx["hybrid"]
+    text, spaces, packs = row["question"], row.get("args", {}).get("spaces"), sorted(scope)
+    legs.reset()
+    found = hybrid.query(question=text, spaces=spaces, limit=POOL_DEPTH, pack_ids=packs,
+                         full_scope=set(packs)).results
+    whole = [identity.result(r, legs.pieces)["seen"] for r in found]
+    if problem := legs.problem():
+        raise EvalError(problem, [row["id"]])
+    try:
+        _dispatch(row, legs, POOL_DEPTH, True)
+    except EvalError as exc:
+        raise EvalError(exc.code, [row["id"]]) from None
+    chosen = [identity.result(r, legs.pieces)["seen"] for r in legs.outcome.results[:POOL_DEPTH]]
+    legs.reset()
+    ways = {
+        "query": [[g[0] for g in seen] for seen in whole],
+        "auto_pack": [[g[0] for g in seen] for seen in chosen],
+        "vector": [[((r.metadata or {}).get("pack_id") or "", "row", r.source_id)]
+                   for r in hybrid._vector_search(text, spaces, POOL_DEPTH, pack_ids=packs)],
+        "bm25": [[(h.get("pack_id") or "", "node", h["node_id"])] for h in
+                 hybrid._bm25_search_with_warnings(text, spaces, POOL_DEPTH, pack_ids=packs)[0]],
+        "fts": [[((h.get("metadata") or {}).get("pack_id") or "", "source", h["source_id"])]
+                for h in hybrid._fts_search(text, spaces, POOL_DEPTH, pack_ids=packs)],
+        "direct": [[i] for i in direct],
+        # 이미 정한 정답이 있으면 그래프 이웃도 후보다.
+        "around": [[(p, "node", str(n["properties"]["id"]))] for p, k, v in _answer_ids(row)
+                   if k == "node" and p in packs
+                   for n in ctx["graph"].find_neighbors(v, limit=POOL_DEPTH, pack_ids=[p], spaces=spaces)
+                   if (n.get("properties") or {}).get("id")],
+    }
+    if legs.errors:
+        raise EvalError(str(legs.problem()), [row["id"]])
+    return _candidates(row, ways, identity)
+
+
 def pool(copy: Path, questions: Path, vectors: Path, out: Path) -> dict[str, Any]:
     """길마다 상위 후보를 모은다. candidates에는 어느 길의 몇 위인지 적지 않고 paths에만 적는다."""
     rows = load_questions(questions)
-    root, _mark = _check_copy(copy)
+    root, mark = _check_copy(copy)
     out, cache = _new_path(out), QueryVectors(vectors)
     candidates, paths = [], []
     with _store(root, cache) as ctx:
-        identity, legs, hybrid, scopes = Identity(ctx), Legs(ctx), ctx["hybrid"], _scopes(ctx, rows)
-        direct = _direct(ctx, rows, scopes)
+        identity, legs, scopes = Identity(ctx), Legs(ctx), _scopes(ctx, rows)
+        progress = Progress(out, {"command": "pool", "format": FORMAT, "set": mark["set"], "data": ctx["data"],
+                                  "code": _commit(), "search": _settings_of_search(),
+                                  "input_digest": input_digest(rows), "judgment_digest": judgment_digest(rows)})
+        direct = progress.get("", lambda: _direct(ctx, rows, scopes))  # 빈 글은 질의 번호가 될 수 없다
         for row in rows:
-            text, spaces, packs = row["question"], row.get("args", {}).get("spaces"), sorted(scopes[row["id"]])
-            legs.reset()
-            found = hybrid.query(question=text, spaces=spaces, limit=POOL_DEPTH, pack_ids=packs,
-                                 full_scope=set(packs)).results
-            whole = [identity.result(r, legs.pieces)["seen"] for r in found]
-            if problem := legs.problem():
-                raise EvalError(problem, [row["id"]])
-            try:
-                _dispatch(row, legs, POOL_DEPTH, True)
-            except EvalError as exc:
-                raise EvalError(exc.code, [row["id"]]) from None
-            chosen = [identity.result(r, legs.pieces)["seen"] for r in legs.outcome.results[:POOL_DEPTH]]
-            legs.reset()
-            ways = {
-                "query": [[g[0] for g in seen] for seen in whole],
-                "auto_pack": [[g[0] for g in seen] for seen in chosen],
-                "vector": [[((r.metadata or {}).get("pack_id") or "", "row", r.source_id)]
-                           for r in hybrid._vector_search(text, spaces, POOL_DEPTH, pack_ids=packs)],
-                "bm25": [[(h.get("pack_id") or "", "node", h["node_id"])] for h in
-                         hybrid._bm25_search_with_warnings(text, spaces, POOL_DEPTH, pack_ids=packs)[0]],
-                "fts": [[((h.get("metadata") or {}).get("pack_id") or "", "source", h["source_id"])]
-                        for h in hybrid._fts_search(text, spaces, POOL_DEPTH, pack_ids=packs)],
-                "direct": [[i] for i in direct[row["id"]]],
-                # 이미 정한 정답이 있으면 그래프 이웃도 후보다.
-                "around": [[(p, "node", str(n["properties"]["id"]))] for p, k, v in _answer_ids(row)
-                           if k == "node" and p in packs
-                           for n in ctx["graph"].find_neighbors(v, limit=POOL_DEPTH, pack_ids=[p], spaces=spaces)
-                           if (n.get("properties") or {}).get("id")],
-            }
-            if legs.errors:
-                raise EvalError(str(legs.problem()), [row["id"]])
-            shown, where = _candidates(row, ways, identity)
-            candidates.append({"id": row["id"], "question": text, "candidates": shown})
+            shown, where = progress.get(row["id"], functools.partial(
+                _pool_one, row, ctx, identity, legs, scopes[row["id"]], [tuple(i) for i in direct[row["id"]]]))
+            candidates.append({"id": row["id"], "question": row["question"], "candidates": shown})
             paths += where
     out.mkdir(mode=0o700)
     for name, lines in (("candidates.jsonl", candidates), ("paths.jsonl", paths)):
         _write_private(out / name, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines))
+    progress.path.unlink()
     return {"questions": len(rows), "embedding_requests": cache.requests}
 
 
@@ -954,6 +1025,10 @@ def main(argv: list[str] | None = None) -> int:
         for option in ("--copy", "--questions", "--vectors", "--out"):
             p.add_argument(option, type=Path, required=True)
     p.add_argument("--auto-pack", action="store_true")  # run만 받는다
+    p = sub.add_parser("confirm")
+    for option in ("--copy", "--questions"):
+        p.add_argument(option, type=Path, required=True)
+    p.add_argument("run", type=Path)
     p = sub.add_parser("score")
     p.add_argument("--questions", type=Path, required=True)
     p.add_argument("--split", choices=("dev", "test"))
@@ -976,6 +1051,8 @@ def main(argv: list[str] | None = None) -> int:
             done: dict[str, Any] = {"prepared": True}
         elif args.command == "score":
             done = score(args.questions, args.runs, args.split, args.origin)
+        elif args.command == "confirm":
+            done = confirm(args.copy, args.questions, args.run)
         elif args.command == "pool":
             done = pool(args.copy, args.questions, args.vectors, args.out)
         else:

@@ -354,6 +354,49 @@ def test_whole_path_leaves_the_set_and_the_live_store_alone(world, capsys):
         assert path.stat().st_mode & 0o077 == 0
 
 
+@pytest.mark.parametrize(("command", "step", "flags"), [("pool", "_pool_one", []), ("run", "_ask", ["--auto-pack"])])
+def test_an_interrupted_command_goes_on_from_the_next_question(world, monkeypatch, capsys, command, step, flags):
+    _prepare(world)
+    assert qe.main([*_args(world, command, "whole"), *flags]) == 0
+    make, asked = getattr(qe, step), []
+
+    def stop_at_the_second(row, *args):
+        asked.append(row["id"])
+        if len(asked) == 2:
+            raise KeyboardInterrupt
+        return make(row, *args)
+
+    monkeypatch.setattr(qe, step, stop_at_the_second)
+    with pytest.raises(KeyboardInterrupt):
+        qe.main([*_args(world, command, "cut"), *flags])
+    part = world.tmp / "cut.part"
+    assert not (world.tmp / "cut").exists() and part.stat().st_mode & 0o077 == 0
+    with part.open("a") as sink:
+        sink.write('["source", {"끊긴')
+    # 다른 조건으로는 이어 가지 않고 남긴 것을 지우지도 않는다.
+    _write(world.questions, [{**world.rows[0], "question": "other"}, world.rows[1]])
+    assert qe.main([*_args(world, command, "cut"), *flags]) == 1
+    assert "progress_is_for_other_conditions" in capsys.readouterr().err
+    _write(world.questions, world.rows)
+    monkeypatch.setattr(qe, "_direct", None)  # 저장소를 다시 훑지 않는다
+    assert qe.main([*_args(world, command, "cut"), *flags]) == 0
+    assert asked == ["node", "source", "source"] and not part.exists()
+    names = ["candidates.jsonl", "paths.jsonl"] if command == "pool" else [""]
+    for name in names:
+        assert (world.tmp / "cut" / name).read_text() == (world.tmp / "whole" / name).read_text()
+
+
+def test_a_failed_question_is_asked_again_and_no_progress_is_left(world, monkeypatch):
+    """실패한 질의는 끝낸 것으로 남기지 않는다. 결과 파일을 쓴 뒤에는 진행 기록도 없다."""
+    _prepare(world)
+    monkeypatch.setattr(qe, "_ask", lambda row, *_args: {"id": row["id"], "error": "query_error"})
+    kept = []
+    monkeypatch.setattr(qe, "_write_private", lambda path, text, write=qe._write_private: (
+        kept.append((world.tmp / "run.part").read_text() if path.name == "run" else ""), write(path, text)))
+    assert qe.main(_args(world, "run", "run")) == 1
+    assert len(kept[-1].splitlines()) == 1 and not (world.tmp / "run.part").exists()
+
+
 def test_store_refuses_writes_on_both_connection_paths(world):
     from sqlalchemy import text
     from sqlalchemy.exc import OperationalError
@@ -574,6 +617,39 @@ def test_stale_answer_stops_the_run_by_question_id(world, capsys):
     assert qe.main(_args(world, "run", "run.json")) == 1
     assert capsys.readouterr().err.strip() == "ERROR stale_answers: source"
     assert not (world.tmp / "run.json").exists() and world.asked == []
+
+
+def test_answers_written_after_the_run_are_confirmed_without_asking_again(world, capsys):
+    _prepare(world)
+    answers = world.rows[0].pop("answers")
+    world.rows[0]["status"] = "undecided"
+    _write(world.questions, [{**world.rows[0], "question": "zzz"}, world.rows[1]])
+    assert qe.main(_args(world, "run", "run.json")) == 0
+    out, asked = world.tmp / "run.json", list(world.asked)
+    before = json.loads(out.read_text())
+
+    def confirm(found, question="zzz"):
+        _write(world.questions, [{**world.rows[0], "question": question, "status": "answered", "answers": found},
+                                 world.rows[1]])
+        return qe.main(["confirm", "--copy", str(world.copy), "--questions", str(world.questions), str(out)])
+
+    def score():
+        return qe.main(["score", "--questions", str(world.questions), str(out)])
+
+    assert confirm([{"grade": 2, "ids": [_id("gone", pack=world.pack)]}]) == 1
+    assert confirm(answers, question="other") == 1
+    assert "stale_answers: node" in (error := capsys.readouterr().err) and "run_is_for_other_questions" in error
+    assert json.loads(out.read_text()) == before
+    more = [*answers, {"grade": 1, "ids": [_id("v1", "row", world.pack)]}]
+    assert confirm(more) == 0 and score() == 0
+    after = json.loads(out.read_text())
+    assert after["results"] == before["results"] and world.asked == asked
+    assert ["node", world.pack, "node", "n1"] in after["meta"]["answers"] and out.stat().st_mode & 0o077 == 0
+    with sqlite3.connect(world.copy / "single.db") as conn:
+        conn.execute("CREATE TABLE other(x)")
+    conn.close()
+    assert confirm(more) == 1
+    assert "run_is_for_other_data" in capsys.readouterr().err
 
 
 def _item(world, node_id, text, *, members=(), **meta):
