@@ -120,10 +120,7 @@ def _real_local_graph(tmp_path):
     from opencrab.config import Settings
     from opencrab.stores.factory import make_graph_store
 
-    settings = Settings(
-        STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path), EMBEDDING_BACKEND="local",
-    )
-    return make_graph_store(settings)
+    return make_graph_store(Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path)))
 
 
 # ---------------------------------------------------------------------------
@@ -722,7 +719,7 @@ class TestIngestIntoPack:
 
     def test_normal_real_hybrid_ingest_output_shape_bills(self):
         """Not a mock at all — exercises the REAL
-        opencrab.ontology.query.HybridQuery.ingest() (only its Chroma client
+        opencrab.ontology.query.HybridQuery.ingest() (only its vector store
         stubbed) so this test cannot drift from production's actual status
         string shape the way a hand-built dict can. Guards against the exact
         class of bug the finding above describes recurring."""

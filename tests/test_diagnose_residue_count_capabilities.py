@@ -1,7 +1,7 @@
 """Tests for the count-only capabilities added for issue #407's
 ``pack_diagnose_residue`` tool: ``count_exported_edges_scoped`` (graph),
 ``count_nodes_scoped``/``count_sources_scoped`` (doc stores), and
-``count_pack_vectors_bounded`` (vectors).
+``count_pack_vectors`` (vectors).
 
 Fixture styles mirror the existing precedents for the sibling
 ``*_scoped`` methods these count-only ones sit next to:
@@ -10,17 +10,19 @@ Fixture styles mirror the existing precedents for the sibling
     section.
   - SQL doc: ``LocalSQLDocStore`` over a real ``tmp_path`` SQLite file,
     same style as ``tests/test_doc_sources_scoped.py``.
-  - Vectors: a minimal fake object exposing the three ``_vec_backend``
-    shapes (``_conn``/sql, ``_collection``/chroma, ``_engine``/sqlalchemy),
-    same dispatch ``opencrab.pack.fork._vec_backend`` already reads.
+  - Vectors: a minimal fake object with the ``_conn`` shape that
+    ``opencrab.pack.fork._vec_backend`` reads. The ``_engine`` shape runs
+    against PostgreSQL in ``tests/test_versions_fork_pg.py``.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from unittest.mock import MagicMock
+from types import SimpleNamespace
 
 import pytest
+
+from opencrab.pack.fork import count_pack_vectors
 
 PACK_A = "pack-a"
 PACK_B = "pack-b"
@@ -198,7 +200,7 @@ class TestCountSourcesScopedSql:
 
 
 # ---------------------------------------------------------------------------
-# count_pack_vectors_bounded -- sql / chroma / sqlalchemy dispatch
+# count_pack_vectors
 # ---------------------------------------------------------------------------
 
 
@@ -219,160 +221,24 @@ def _sqlite_vec_conn():
     return conn
 
 
-class _FakeChromaVec:
-    available = True
-
-    def __init__(self, collection):
-        self._collection = collection
-
-
-class TestCountPackVectorsBoundedSql:
-    def test_known_exact_count(self):
-        from opencrab.pack.fork import count_pack_vectors_bounded
-
+class TestCountPackVectors:
+    def test_counts_only_the_requested_pack(self):
         conn = _sqlite_vec_conn()
-        conn.execute("INSERT INTO vectors_kure VALUES ('v1', ?)", (PACK_A,))
-        conn.execute("INSERT INTO vectors_kure VALUES ('v2', ?)", (PACK_A,))
-        conn.execute("INSERT INTO vectors_kure VALUES ('v3', ?)", (PACK_B,))
-        vec = _FakeSqlVec(conn)
+        conn.executemany("INSERT INTO vectors_kure VALUES (?, ?)", [("v1", PACK_A), ("v2", PACK_A), ("v3", PACK_B)])
+        assert count_pack_vectors(_FakeSqlVec(conn), PACK_A) == 2
 
-        assert count_pack_vectors_bounded(vec, PACK_A, cap=10) == ("known", 2)
+    def test_zero_rows_is_zero_not_none(self):
+        assert count_pack_vectors(_FakeSqlVec(_sqlite_vec_conn()), PACK_A) == 0
 
-    def test_known_zero_is_not_none(self):
-        from opencrab.pack.fork import count_pack_vectors_bounded
+    @pytest.mark.parametrize("available", [False, True])
+    def test_unavailable_or_unrecognized_backend_is_none_not_zero(self, available):
+        assert count_pack_vectors(SimpleNamespace(available=available), PACK_A) is None
 
-        vec = _FakeSqlVec(_sqlite_vec_conn())
-        assert count_pack_vectors_bounded(vec, PACK_A, cap=10) == ("known", 0)
-
-    def test_sql_count_is_never_capped(self):
-        """COUNT(*) never materializes rows -- unlike chroma, exceeding the
-        cap must still return an EXACT known count, not known_at_least."""
-        from opencrab.pack.fork import count_pack_vectors_bounded
-
-        conn = _sqlite_vec_conn()
-        for i in range(5):
-            conn.execute("INSERT INTO vectors_kure VALUES (?, ?)", (f"v{i}", PACK_A))
-        vec = _FakeSqlVec(conn)
-
-        assert count_pack_vectors_bounded(vec, PACK_A, cap=2) == ("known", 5)
-
-
-class TestCountPackVectorsBoundedChroma:
-    def test_known_when_under_cap(self):
-        from opencrab.pack.fork import count_pack_vectors_bounded
-
-        collection = MagicMock()
-        collection.get.return_value = {"ids": ["v1", "v2"]}
-        vec = _FakeChromaVec(collection)
-
-        state, count = count_pack_vectors_bounded(vec, PACK_A, cap=10)
-        assert (state, count) == ("known", 2)
-        _, kwargs = collection.get.call_args
-        assert kwargs["where"] == {"pack_id": PACK_A}
-        assert kwargs["limit"] == 11
-        assert kwargs["include"] == []
-
-    def test_known_exact_when_count_equals_cap(self):
-        """Boundary case for the ``> cap`` vs ``>= cap`` cutoff: exactly
-        ``cap`` ids (one under the ``limit=cap + 1`` request) is still a
-        precise count, not a capped lower bound (mutation testing found
-        this gap, #407)."""
-        from opencrab.pack.fork import count_pack_vectors_bounded
-
-        cap = 3
-        collection = MagicMock()
-        collection.get.return_value = {"ids": [f"v{i}" for i in range(cap)]}
-        vec = _FakeChromaVec(collection)
-
-        assert count_pack_vectors_bounded(vec, PACK_A, cap=cap) == ("known", cap)
-
-    def test_known_at_least_when_cap_is_hit(self):
-        from opencrab.pack.fork import count_pack_vectors_bounded
-
-        cap = 3
-        collection = MagicMock()
-        collection.get.return_value = {"ids": [f"v{i}" for i in range(cap + 1)]}
-        vec = _FakeChromaVec(collection)
-
-        state, count = count_pack_vectors_bounded(vec, PACK_A, cap=cap)
-        assert state == "known_at_least"
-        assert count == cap + 1
-        assert count > 0  # design contract: known_at_least's count is a positive lower bound
-
-    def test_malformed_response_is_unknown_not_zero(self):
-        from opencrab.pack.fork import count_pack_vectors_bounded
-
-        collection = MagicMock()
-        collection.get.return_value = {}  # no "ids" key
-        vec = _FakeChromaVec(collection)
-
-        assert count_pack_vectors_bounded(vec, PACK_A, cap=10) == ("unknown", None)
-
-
-class TestCountPackVectorsBoundedUnavailable:
-    def test_unavailable_backend_is_unknown_not_zero(self):
-        from opencrab.pack.fork import count_pack_vectors_bounded
-
-        class _Unavailable:
-            available = False
-
-        assert count_pack_vectors_bounded(_Unavailable(), PACK_A, cap=10) == ("unknown", None)
-
-    def test_unrecognized_shape_is_unknown_not_zero(self):
-        from opencrab.pack.fork import count_pack_vectors_bounded
-
-        class _Unrecognized:
-            available = True
-
-        assert count_pack_vectors_bounded(_Unrecognized(), PACK_A, cap=10) == ("unknown", None)
-
-
-class TestCountPackVectorsBackwardCompatWrapper:
-    def test_private_wrapper_still_returns_bare_int_or_none(self):
-        """fork.py's two call sites read a bare int|None -- the public
-        state+count function must not change that contract."""
-        from opencrab.pack.fork import _count_pack_vectors
-
-        conn = _sqlite_vec_conn()
-        conn.execute("INSERT INTO vectors_kure VALUES ('v1', ?)", (PACK_A,))
-        vec = _FakeSqlVec(conn)
-
-        assert _count_pack_vectors(vec, PACK_A, cap=10) == 1
-
-    def test_private_wrapper_preserves_the_cap_plus_one_value_on_cap_hit(self):
-        from opencrab.pack.fork import _count_pack_vectors
-
-        cap = 2
-        collection = MagicMock()
-        collection.get.return_value = {"ids": [f"v{i}" for i in range(cap + 1)]}
-        vec = _FakeChromaVec(collection)
-
-        # Pre-existing behaviour (fork_pack's `> FORK_MAX_VECTORS` check):
-        # a cap-hit chroma read returns exactly cap + 1 as a bare int.
-        assert _count_pack_vectors(vec, PACK_A, cap=cap) == cap + 1
-
-    def test_private_wrapper_returns_none_when_unavailable(self):
-        from opencrab.pack.fork import _count_pack_vectors
-
-        class _Unavailable:
-            available = False
-
-        assert _count_pack_vectors(_Unavailable(), PACK_A, cap=10) is None
-
-    def test_backend_exception_still_propagates_from_shared_counter_and_fork_wrapper(self):
+    def test_backend_exception_propagates(self):
         """Fork preflight must fail on a live backend read failure.
 
-        ``vectors_axis`` converts this exception only for diagnostics. The
-        shared counter and its fork-preflight wrapper preserve the hard
-        failure so a fork cannot mistake a failed count for an empty pack.
+        ``vectors_axis`` converts this exception only for diagnostics, so a
+        fork cannot mistake a failed count for an empty pack.
         """
-        from opencrab.pack.fork import _count_pack_vectors, count_pack_vectors_bounded
-
-        collection = MagicMock()
-        collection.get.side_effect = RuntimeError("chroma connection lost")
-        vec = _FakeChromaVec(collection)
-
-        with pytest.raises(RuntimeError, match="chroma connection lost"):
-            count_pack_vectors_bounded(vec, PACK_A, cap=10)
-        with pytest.raises(RuntimeError, match="chroma connection lost"):
-            _count_pack_vectors(vec, PACK_A, cap=10)
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            count_pack_vectors(_FakeSqlVec(sqlite3.connect(":memory:")), PACK_A)

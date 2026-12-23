@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import sqlite_vec
 
-from opencrab.ontology.query import _build_chroma_where
+from opencrab.ontology.query import _build_where
 from opencrab.stores._single_file import SharedSqliteFile
 from opencrab.stores.sqlite_vec_store import SqliteVecStore, _build_predicate
 
@@ -128,7 +128,7 @@ def test_filter_without_pack_scope_returns_the_exact_matches(opened, mode, ann):
     """전역 자리: 팩 조건 없이 space 조건만 있는 질의. ANN 설정과 무관하게 정확 경로를 탄다."""
     rows = _rows(["P0", "P1"])
     _path, store = opened(mode, ann, rows)
-    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    where = _build_where(spaces=["far"], pack_ids=None)
     assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
 
 
@@ -138,7 +138,7 @@ def test_large_scope_without_ann_returns_the_exact_matches(opened, monkeypatch, 
     monkeypatch.setattr(f"{VEC_MODULE}._PACK_KNN_MAX", 1)
     rows = _rows(["P0", "P1", "P2"])
     _path, store = opened(mode, "", rows)
-    where = _build_chroma_where(spaces=["far"], pack_ids=["P0", "P1"])
+    where = _build_where(spaces=["far"], pack_ids=["P0", "P1"])
     assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
 
 
@@ -148,7 +148,7 @@ def test_per_pack_scope_with_a_large_pack_returns_the_exact_matches(opened, mode
     """팩별 자리: 팩이 `_PACK_KNN_MAX` 이하인 범위. 팩 P0의 행 수가 k를 넘는다."""
     rows = _rows(["P0"]) + [("other", "P1", "far", _at(80, 9))]
     _path, store = opened(mode, ann, rows)
-    where = _build_chroma_where(spaces=["far"], pack_ids=["P0", "P1"])
+    where = _build_where(spaces=["far"], pack_ids=["P0", "P1"])
     assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
 
 
@@ -160,7 +160,7 @@ def test_every_cut_call_bounds_the_answer(opened, mode):
     rows += [(f"p0far{i}", "P0", "far", _at(10 + i, 8 + i)) for i in range(3)]
     rows += [(f"p1far{i:02d}", "P1", "far", _at(20 + 5 * i, 1 + i % 15)) for i in range(K_CAP + 4)]
     _path, store = opened(mode, "", rows)
-    where = _build_chroma_where(spaces=["far"], pack_ids=["P0", "P1"])
+    where = _build_where(spaces=["far"], pack_ids=["P0", "P1"])
     assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
 
 
@@ -177,7 +177,7 @@ def test_per_pack_fallback_keeps_the_partition_scope(opened):
         path, store._table, "outside", "P9", _at(30, 3),
         json.dumps({"pack_id": "P0", "space": "far"}),
     )
-    where = _build_chroma_where(spaces=["far"], pack_ids=["P0", "P1"])
+    where = _build_where(spaces=["far"], pack_ids=["P0", "P1"])
     hits = store.query("Q", n_results=4, where=where)
     assert "outside" not in _ids(hits)
     assert _ids(hits) == _reference(rows, where, 4)
@@ -190,15 +190,15 @@ def test_complete_results_do_not_take_the_fallback(opened, monkeypatch, mode):
     _path, store = opened(mode, "", rows)
     fallback = _calls(monkeypatch, store, "_knn_matching")
     for where in (
-        _build_chroma_where(spaces=["near"], pack_ids=None),
-        _build_chroma_where(spaces=["near"], pack_ids=["P0", "P1"]),
-        _build_chroma_where(spaces=None, pack_ids=["P0"]),
-        _build_chroma_where(spaces=["far"], pack_ids=["P9"]),
+        _build_where(spaces=["near"], pack_ids=None),
+        _build_where(spaces=["near"], pack_ids=["P0", "P1"]),
+        _build_where(spaces=None, pack_ids=["P0"]),
+        _build_where(spaces=["far"], pack_ids=["P9"]),
         None,
     ):
         assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
     # 상위 k개가 모두 맞고 요청 수가 k와 같다: n번째 맞는 행이 마지막 행이다.
-    where = _build_chroma_where(spaces=["near"], pack_ids=None)
+    where = _build_where(spaces=["near"], pack_ids=None)
     assert _ids(store.query("Q", n_results=K_CAP, where=where)) == _reference(rows, where, K_CAP)
     assert fallback == []
 
@@ -208,7 +208,7 @@ def test_request_above_the_k_cap_keeps_the_prior_path(opened, monkeypatch):
     rows = _rows(["P0", "P1"])
     _path, store = opened("five", "", rows)
     fallback = _calls(monkeypatch, store, "_knn_matching")
-    where = _build_chroma_where(spaces=["far"], pack_ids=["P0", "P1"])
+    where = _build_where(spaces=["far"], pack_ids=["P0", "P1"])
     store.query("Q", n_results=K_CAP + 4, where=where)
     assert fallback == []
 
@@ -219,7 +219,7 @@ def test_bad_metadata_outside_the_first_knn_returns_the_prior_result(opened, cap
     rows = _rows(["P0", "P1"])
     path, store = opened("five", "", rows)
     _raw_insert(path, store._table, "bad", "P0", _at(85, 5), metadata_text)
-    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    where = _build_where(spaces=["far"], pack_ids=None)
     with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
         hits = store.query("Q", n_results=4, where=where)
     assert hits == []  # 첫 KNN(near 행 8개)에는 맞는 행이 없다: 수정 전과 같은 결과
@@ -231,7 +231,7 @@ def test_missing_layout_returns_the_prior_result(opened, monkeypatch, caplog):
     rows = _rows(["P0", "P1"])
     _path, store = opened("five", "", rows)
     monkeypatch.setattr(store, "_ann_layout", lambda conn: None)
-    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    where = _build_where(spaces=["far"], pack_ids=None)
     with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
         assert store.query("Q", n_results=4, where=where) == []
     assert "code=exact_filter_fallback_unsupported" in caplog.text
@@ -259,7 +259,7 @@ def test_non_text_primary_key_returns_the_prior_result(tmp_path, monkeypatch, ca
     conn.close()
     store = SqliteVecStore(path, embedding_function=_query_ef, dim=DIM)
     try:
-        where = _build_chroma_where(spaces=["far"], pack_ids=None)
+        where = _build_where(spaces=["far"], pack_ids=None)
         with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
             assert store.query("Q", n_results=4, where=where) == []
         assert "code=exact_filter_fallback_unsupported" in caplog.text
@@ -307,7 +307,7 @@ def test_commit_between_knn_and_fallback_answers_from_one_state(opened, monkeypa
     path, store = opened("five", "", rows)
     _once_before(monkeypatch, store, "_knn_matching",
                  lambda: _other_conn(path, f"DELETE FROM {store._table} WHERE node_id = 'mid'"))
-    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    where = _build_where(spaces=["far"], pack_ids=None)
     with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
         hits = _ids(store.query("Q", n_results=4, where=where))
     assert hits == _reference(rows[:-1], where, 4)
@@ -322,7 +322,7 @@ def test_checkpoint_between_knn_and_fallback_keeps_the_answer(opened, monkeypatc
                  lambda: _other_conn(path, "PRAGMA wal_checkpoint(TRUNCATE)"))
     versions = iter([1, 2, 2, 2])
     monkeypatch.setattr(store, "_data_version", lambda: next(versions))
-    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    where = _build_where(spaces=["far"], pack_ids=None)
     assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
 
 
@@ -335,7 +335,7 @@ def test_state_changing_on_every_attempt_returns_the_first_result(opened, monkey
     versions = iter(range(100))
     monkeypatch.setattr(store, "_data_version", lambda: next(versions))
     calls = _calls(monkeypatch, store, "_knn_matching")
-    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    where = _build_where(spaces=["far"], pack_ids=None)
     with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
         hits = _ids(store.query("Q", n_results=4, where=where))
     assert hits == ["mid"]  # 첫 시도의 첫 KNN(mid + near 7개)을 거른 결과
@@ -373,7 +373,7 @@ def test_commit_between_pack_knn_calls_answers_from_one_state(opened, monkeypatc
         return result
 
     monkeypatch.setattr(store, "_knn", knn)
-    where = _build_chroma_where(spaces=["s"], pack_ids=["P0", "P1"])
+    where = _build_where(spaces=["s"], pack_ids=["P0", "P1"])
     assert _ids(store.query("Q", n_results=2, where=where)) in (["a"], ["b"])
 
 
@@ -391,7 +391,7 @@ def test_connection_that_refuses_transactions_still_answers(opened, kind):
     else:
         conn.set_progress_handler(lambda: int(conn.in_transaction), 1)
     try:
-        where = _build_chroma_where(spaces=["far"], pack_ids=None)
+        where = _build_where(spaces=["far"], pack_ids=None)
         assert _ids(store.query("Q", n_results=4, where=where)) == _reference(rows, where, 4)
         assert not conn.in_transaction
     finally:
@@ -409,7 +409,7 @@ def test_unreadable_data_version_returns_the_first_result(opened, caplog):
         if action == sqlite3.SQLITE_PRAGMA and arg1 == "data_version" else sqlite3.SQLITE_OK
     )
     try:
-        where = _build_chroma_where(spaces=["far"], pack_ids=None)
+        where = _build_where(spaces=["far"], pack_ids=None)
         with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
             assert store.query("Q", n_results=4, where=where) == []
         assert "code=exact_read_state_unavailable" in caplog.text
@@ -427,7 +427,7 @@ def test_ignored_data_version_returns_the_first_result(opened, caplog):
         if action == sqlite3.SQLITE_PRAGMA and arg1 == "data_version" else sqlite3.SQLITE_OK
     )
     try:
-        where = _build_chroma_where(spaces=["far"], pack_ids=None)
+        where = _build_where(spaces=["far"], pack_ids=None)
         with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
             assert _ids(store.query("Q", n_results=4, where=where)) == ["mid"]
         assert "code=exact_read_state_unavailable" in caplog.text
@@ -441,7 +441,7 @@ def test_failing_retry_returns_the_first_result(opened, monkeypatch, caplog):
     path, store = opened("five", "", rows)
     _once_before(monkeypatch, store, "_knn_matching",
                  lambda: _raw_insert(path, store._table, "broken", "P0", _at(0.5, 6), "{"))
-    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    where = _build_where(spaces=["far"], pack_ids=None)
     with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
         assert _ids(store.query("Q", n_results=4, where=where)) == ["mid"]
     assert "code=exact_retry_failed" in caplog.text
@@ -522,7 +522,7 @@ def test_concurrent_delete_in_retry_fallback_tries_the_next_attempt(opened, monk
 
     store._conn.set_trace_callback(trace)
     try:
-        where = _build_chroma_where(spaces=["s"], pack_ids=["P0", "P1"])
+        where = _build_where(spaces=["s"], pack_ids=["P0", "P1"])
         assert _ids(store.query("Q", n_results=3, where=where)) == ["b"]
     finally:
         store._conn.set_trace_callback(None)
@@ -539,7 +539,7 @@ def test_short_restricted_knn_is_no_answer(opened, caplog):
         if action == sqlite3.SQLITE_READ and arg1 == "json_each" and arg2 == "value" else sqlite3.SQLITE_OK
     )
     try:
-        where = _build_chroma_where(spaces=["far"], pack_ids=None)
+        where = _build_where(spaces=["far"], pack_ids=None)
         with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
             assert _ids(store.query("Q", n_results=4, where=where)) == ["mid"]
         assert "code=exact_filter_fallback_failed" in caplog.text
@@ -553,7 +553,7 @@ def test_query_inside_a_transaction_reads_no_data_version(opened, monkeypatch, m
     rows = _rows(["P0", "P1"])
     _path, store = opened(mode, "", rows)
     calls = _calls(monkeypatch, store, "_data_version")
-    where = _build_chroma_where(spaces=["far"], pack_ids=None)
+    where = _build_where(spaces=["far"], pack_ids=None)
     if mode == "five":
         store._conn.execute("BEGIN")
     try:

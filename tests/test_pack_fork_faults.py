@@ -49,7 +49,6 @@ from sqlalchemy import text as _sql_text
 from opencrab.auth import principal_scope
 from opencrab.pack import fork as fork_mod
 from opencrab.pack.ownership import anchor_node_id, begin_pack_creation, get_pack, mark_pack_ready
-from opencrab.pack.source_writer import write_source
 from tests.test_pack_fork import (  # noqa: F401 (pytest fixture re-export)
     ALICE,
     _fork,
@@ -1010,66 +1009,8 @@ def test_t67_metadata_pack_id_none_is_mistagged_not_invalid(stack, monkeypatch):
     assert out["skipped"]["vector_invalid"] == 0, out["skipped"]
 
 
-def test_t68_chroma_uri_bearing_record_survives_raw_copy(stack, monkeypatch):
-    """T68: a chroma record carrying a string `uris` value (planted via a
-    direct `add(uris=..., embedding=...)` call against the real chroma
-    collection -- the only way to create this shape, since no writer this
-    codebase owns ever sets `uris` itself) must survive the raw copy with
-    its `uris` value intact. Skipped outright on a non-chroma vector
-    backend (`_vec_backend`'s `"sql"`/`"sqlalchemy"` kinds have no `uris`
-    concept at all). Reverse-mutation: `allow_uris` was hardcoded to
-    `False` (`allow_uris = False` instead of
-    `_vec_backend(vector)[0] == "chroma"`) -- the uri-bearing record then
-    failed `_vector_record_invalid`'s real-validator call (chroma's own
-    `import_vectors` still passes `allow_uris=True` internally, unaffected
-    by this preflight-only mutation, but PREFLIGHT now believes uris are
-    never allowed) and became a Tier 1 `vector_invalid` skip instead of
-    surviving -- `len(uri_records) == 1` failed (`0` records with a
-    non-None `uris` field landed in the copy), a perfectly valid record
-    lost for nothing.
-    """
-    if _vec_backend_kind(stack["vector"]) != "chroma":
-        pytest.skip("uris are only meaningful on the chroma backend")
-
-    src = _seed_pack(stack, ALICE, "src-t68", node_count=10, with_edge=False, with_source=False)
-    with principal_scope(ALICE):
-        write_source(
-            stack["sql"], stack["hybrid"], stack["docs"], stack["vector"],
-            graph=stack["graph"],
-            text="legacy uri-bearing source", source_id="s-t68", pack_id=src,
-            write_vector=False,
-        )
-    sample = stack["vector"].export_pack_vectors(src)[0]["embedding"]
-    dim = len(sample)
-    handle = stack["vector"]._collection_handle()
-    handle.add(
-        ids=["s-t68"],
-        embeddings=[[0.001] * dim],
-        documents=["legacy uri-bearing source"],
-        metadatas=[{"pack_id": src, "source_id": "s-t68"}],
-        uris=["file:///legacy/blob.bin"],
-    )
-
-    out = _fork(stack, principal=ALICE, src_pack_id=src)
-    assert out["status"] == "ok", out
-    assert out["copied"]["sources"] == 1, out["copied"]
-
-    exported_dst = stack["vector"].export_pack_vectors(out["pack_id"])
-    uri_records = [r for r in exported_dst if r.get("uris")]
-    assert len(uri_records) == 1, uri_records
-    assert uri_records[0]["uris"] == "file:///legacy/blob.bin", uri_records
-
-
-def _vec_backend_kind(vec: Any) -> str | None:
-    """Mirrors `fork.py`'s own `_vec_backend`'s first element -- duplicated
-    here (not imported, it is a private name) purely to decide whether T68
-    is meaningful against the fixture's resolved backend."""
-    return fork_mod._vec_backend(vec)[0]
-
-
 # ---------------------------------------------------------------------------
-# design §12-11 contract 4 -- `_vec_backend`'s accessor-preference branch
-# (T69), `_demote`'s response-assembly guard (T70), and the "our row"
+# design §12-11 contract 4 -- `_demote`'s response-assembly guard (T70), and the "our row"
 # ownership+forked_from predicate's detection matrix across all three sites
 # that use it: `_demote`, R3's verdict-span reconfirmation, and
 # `_compensate_reservation` (T71, T71b, T72, T72b, T73 -- T63c above is the
@@ -1087,42 +1028,6 @@ def _vec_backend_kind(vec: Any) -> str | None:
 # leave the OTHER column's removal mutation undetected (design's own warning
 # about the pre-fix T63c).
 # ---------------------------------------------------------------------------
-
-
-def test_t69_collection_handle_preferred_over_raw_collection(stack):
-    """T69: design §12-11 contract 4. A fake vector store with
-    `available=True`, no `_conn`/`conn` attribute (so `_vec_backend` does
-    not take the sql/sqlalchemy branch), and a callable `_collection_handle`
-    that returns a DIFFERENT sentinel object than the raw `_collection`
-    attribute -- `_vec_backend` must prefer the accessor's handle, and call
-    the accessor exactly once. Reverse-mutation: the accessor-preference
-    branch (`if callable(collection_handle): return ("chroma",
-    collection_handle(), None)`) was removed, falling through to the raw
-    `if hasattr(vec, "_collection"): return ("chroma", vec._collection,
-    None)` branch instead -- `handle is handle_sentinel` failed (the
-    returned handle became `raw_sentinel`, the UNPROTECTED raw collection
-    object design §12-5 says the accessor's lock does not cover).
-    """
-    handle_sentinel = object()
-    raw_sentinel = object()
-
-    class _FakeVec:
-        available = True
-        _collection = raw_sentinel
-
-        def __init__(self) -> None:
-            self.handle_calls = 0
-
-        def _collection_handle(self):
-            self.handle_calls += 1
-            return handle_sentinel
-
-    fake = _FakeVec()
-    kind, handle, table = fork_mod._vec_backend(fake)
-    assert kind == "chroma", kind
-    assert handle is handle_sentinel, handle
-    assert handle is not raw_sentinel, handle
-    assert fake.handle_calls == 1, fake.handle_calls
 
 
 def test_t70_demote_residual_computation_raises_still_returns_wellformed_partial(stack, monkeypatch):

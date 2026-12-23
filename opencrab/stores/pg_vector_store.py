@@ -1,8 +1,7 @@
 """
 pgvector store adapter (PostgreSQL-unified backend, (B) 경로).
 
-Drop-in replacement for :class:`ChromaStore` (and sibling to
-:class:`SqliteVecStore`, A 경로) that keeps the vector index in the same
+Sibling to :class:`SqliteVecStore` (A 경로) that keeps the vector index in the same
 PostgreSQL instance as sql/doc/graph stores in PG-unified 모드. See
 ``docs/vector-backends.md`` (pgvector section) for the design;
 스키마/인덱스 파라미터는 프리플라이트 실측(HNSW global p95 6.44ms)으로 아래와 같이
@@ -10,15 +9,15 @@ PostgreSQL instance as sql/doc/graph stores in PG-unified 모드. See
 
 WHY A SEPARATE STORE (not an embedding-function swap):
     pgvector는 SqliteVecStore와 마찬가지로 *벡터 스토어 백엔드*이지 임베딩 백엔드가
-    아니다. Chroma는 텍스트를 받아 내부에서 임베딩했지만, pgvector 테이블에는
+    아니다. pgvector 테이블에는
     원시 벡터를 저장하므로 앱이 KURE(ResilientEmbeddingFunction)로 직접 계산한
     벡터를 INSERT한다. 임베딩 경로는 스토어와 무관하게 동일 — 바뀌는 것은
     저장/검색 백엔드뿐이다.
 
-CONTRACT PARITY (ChromaStore, chroma_store.py / SqliteVecStore, sqlite_vec_store.py):
+CONTRACT PARITY (SqliteVecStore, sqlite_vec_store.py):
     동일 공개 메서드/시그니처/반환/가드. ``query``는 ``id/document/metadata/distance``
     키를 가진 dict 리스트를 distance 오름차순으로 반환한다(distance = pgvector
-    ``<=>`` cosine distance = 1 - cos, sqlite-vec/Chroma와 동일 계약).
+    ``<=>`` cosine distance = 1 - cos, sqlite-vec와 동일 계약).
     ID 규칙(sha256 16자, add=시간 salt/upsert=content-deterministic)도 동일.
 
 SCHEMA / INDEX (프리플라이트 실증 완료, 2026-07 — 이대로 구현):
@@ -46,14 +45,14 @@ CONCURRENCY (SQLAlchemy 엔진 풀 + Postgres MVCC):
     는 원자적 단문). 스토어 자체 락은 두지 않는 것이 설계 의도(과도한 직렬화로
     PG의 동시성 이점을 죽이지 않기 위함) — 필요 시 커넥션 풀 크기만 조정한다.
 
-WHERE 번역 (Chroma dict → SQL, sqlite-vec과의 차이):
+WHERE 번역 (``where`` dict → SQL, sqlite-vec과의 차이):
     sqlite-vec은 vec0의 컬럼 제약(16개, IN 미지원) 때문에 KNN 이후 Python
     후처리 필터를 썼지만, pgvector는 JSONB를 SQL WHERE 절에 직접 넣을 수 있어
     **필터를 쿼리 자체에 완전히 푸시다운**한다(2단계 후처리 불필요, 더 단순하고
     정확 — LIMIT n 이후 필터링으로 결과가 n개 미만이 되는 sqlite-vec류 엣지
     케이스가 구조적으로 없음). ``pack_id``는 전용 컬럼, 나머지 키는
     ``metadata ->> :key`` 텍스트 비교 — SQL 3-값 논리(NULL 비교는 항상
-    unknown/false)가 Chroma의 "존재하지 않는 메타 키는 매치 실패" 규칙과 자연히
+    unknown/false)가 "존재하지 않는 메타 키는 매치 실패" 규칙과 자연히
     일치하므로 sqlite_vec_store.py의 ``_MISSING`` sentinel 같은 별도 처리가
     필요 없다.
 """
@@ -111,7 +110,7 @@ def _from_pgvector_literal(literal: str) -> list[float]:
 
 
 class PgVectorStore:
-    """pgvector(PostgreSQL 확장) 어댑터 — ChromaStore/SqliteVecStore 공개 계약 미러."""
+    """pgvector(PostgreSQL 확장) 어댑터 — SqliteVecStore 공개 계약 미러."""
 
     def __init__(
         self,
@@ -132,7 +131,7 @@ class PgVectorStore:
             지원하기 위함이다.
         embedding_function:
             앱측 임베딩 콜러블 ``(list[str]) -> list[list[float]]``
-            (ResilientEmbeddingFunction / KURE). REQUIRED — Chroma와 달리
+            (ResilientEmbeddingFunction / KURE). REQUIRED — pgvector에는
             내부 EF가 없다.
         dim:
             벡터 차원(KURE=1024). 테이블은 ``vector(dim)``으로 선언되고, 차원이
@@ -327,8 +326,7 @@ class PgVectorStore:
         ids: list[str] | None = None,
     ) -> list[str]:
         """텍스트 청크 추가(콘텐츠+시각 해시 ID, 생략 시). 중복 id는 PK 위반으로
-        raise — ChromaStore(경고 후 skip)와의 의도적 차이, SqliteVecStore와 동일
-        분기(add=엄격, upsert=갱신)."""
+        raise — SqliteVecStore와 동일하다(add=엄격, upsert=갱신)."""
         self._require_available()
         if not texts:
             return []
@@ -526,8 +524,7 @@ class PgVectorStore:
         version: Any = None,
     ) -> list[dict[str, Any]]:
         """시맨틱 KNN 검색. id/document/metadata/distance(cosine distance = 1-cos)
-        키를 가진 dict 리스트를 distance 오름차순으로 반환 — ChromaStore/
-        SqliteVecStore와 동일 계약. where 필터는 SQL WHERE 절로 완전히
+        키를 가진 dict 리스트를 distance 오름차순으로 반환 — SqliteVecStore와 동일 계약. where 필터는 SQL WHERE 절로 완전히
         푸시다운되므로(모듈 docstring 참고) sqlite-vec류 "필터 후 n개 미만" 엣지
         케이스가 구조적으로 없다.
 
@@ -787,18 +784,18 @@ class PgVectorStore:
 
 
 # ---------------------------------------------------------------------------
-# where-clause translation (Chroma dict -> parameterized SQL fragment)
+# where-clause translation (where dict -> parameterized SQL fragment)
 # ---------------------------------------------------------------------------
 
 
 def _build_where_sql(
     where: dict[str, Any] | None,
 ) -> tuple[str | None, dict[str, Any]]:
-    """Chroma ``where`` dict를 SQL WHERE 프래그먼트(및 바인드 파라미터)로 변환.
+    """``where`` dict를 SQL WHERE 프래그먼트(및 바인드 파라미터)로 변환.
 
     ``pack_id``는 전용 컬럼, 그 외 키는 ``metadata ->> :key`` JSONB 텍스트
     비교로 번역한다. 존재하지 않는 메타 키는 ``metadata ->> :key``가 SQL NULL을
-    반환하고, NULL과의 모든 비교는 unknown(=WHERE에서 배제)이므로 Chroma의
+    반환하고, NULL과의 모든 비교는 unknown(=WHERE에서 배제)이므로
     "누락 키는 매치 실패" 규칙이 SQL 3-값 논리로 자동 재현된다 — sqlite-vec의
     ``_MISSING`` sentinel 같은 명시적 분기가 필요 없다. 반환값이 ``(None, {})``
     이면 필터 없음(전체 매치)."""
@@ -837,7 +834,7 @@ def _build_where_sql(
                         # readable_pack_ids(principal) — every non-private
                         # pack in the deployment, unbounded by anything the
                         # caller controls — actually lands, via
-                        # _build_chroma_where. The generic per-value `IN
+                        # query.py's _build_where. The generic per-value `IN
                         # (:w1, :w2, ...)` branch below would bind one
                         # parameter per pack; at deployment scale that risks
                         # the same "too many bind parameters" failure mode

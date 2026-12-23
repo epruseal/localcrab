@@ -200,11 +200,12 @@ def flatten_props(d: dict) -> dict:
     return out
 
 
-def chroma_safe_meta(d: dict) -> dict:
-    """Chroma 메타데이터 정제: 스칼라(str/int/float/bool)만 허용.
+def scalar_meta(d: dict) -> dict:
+    """청크 메타데이터를 스칼라(str/int/float/bool)만 남도록 정제한다.
 
-    flatten_props와 달리 list 도 str() 직렬화한다(Chroma는 list 메타를 거부).
-    None 은 키 제거(Chroma는 None 값도 거부). doc_sources(JSON TEXT)에도 그대로 사용.
+    flatten_props와 달리 list 도 str() 직렬화하고 None 은 키를 제거한다. 저장된 벡터와
+    doc_sources(JSON TEXT)가 이 규칙으로 만들어졌으므로 규칙을 바꾸면 다음 적재가 모든 행을
+    바뀐 것으로 본다.
     """
     out: dict = {}
     for k, v in (d or {}).items():
@@ -215,6 +216,10 @@ def chroma_safe_meta(d: dict) -> dict:
         else:
             out[k] = str(v)
     return out
+
+
+# 저장소 밖의 적재 스크립트가 쓰는 옛 이름(#773).
+chroma_safe_meta = scalar_meta
 
 
 def resolve_node_space_type(space: str, node_type: str) -> tuple[str, str]:
@@ -379,14 +384,14 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
 
 
 def transform_chunk_meta(pack_name: str, row: dict) -> dict:
-    """팩 소스 청크 행 → Chroma/doc_sources 저장용 meta dict 결정적 변환.
+    """팩 소스 청크 행 → 벡터/doc_sources 저장용 meta dict 결정적 변환.
 
     load_chunks(전량)와 load_chunks_incremental(증분 대조)이 공용한다 —
     라이브 metadata와의 동일성 비교가 이 변환의 결정성에 의존한다.
     """
     # 원본 청크 메타(char_start/char_end, evidence_index, 지리·매출 코드 등)
-    # 전체 보존 — Chroma 스칼라 제약에 맞춰 정제. doc_sources(JSON)에도 동일 사용.
-    meta: dict = chroma_safe_meta(row.get("metadata"))
+    # 전체 보존 — 스칼라로 정제. doc_sources(JSON)에도 동일 사용.
+    meta: dict = scalar_meta(row.get("metadata"))
     # 원본 문서 경로는 source_doc 으로 보존(아래 source=pack_name 과 충돌 방지)
     if "source" in meta:
         meta["source_doc"] = meta.pop("source")

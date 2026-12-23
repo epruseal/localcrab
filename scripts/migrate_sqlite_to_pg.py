@@ -2,13 +2,13 @@
 """Migrate the local SQLite stores into a PostgreSQL PG-unified target.
 
 The document, SQL, and vector stores have operational apply paths. The graph
-store is limited to read-only source inspection until its global-identity
-mapping and target writer qualification are complete; a graph apply attempt
-raises ``GraphMigrationFixtureOnlyError`` before opening the target.
+store is limited to read-only source inspection; a graph apply attempt
+raises ``GraphMigrationFixtureOnlyError`` before opening the target. To get
+the graph in PostgreSQL, load the packs again (docs/migrations.md, section 7).
 
 WHAT THIS DOES: copy of the document, SQL, and vector stores,
 widening TEXT-JSON columns to JSONB and TEXT timestamps to TIMESTAMPTZ. Graph
-selection is inspection-only until its apply qualification is complete. NO
+selection is inspection-only. NO
 re-embedding - the vector table's raw
 float32 vectors are copied as-is from the source sqlite-vec (vec0) table via
 ``vec_to_json(embedding)`` (a lossless text serialisation Postgres accepts

@@ -21,7 +21,8 @@ from typing import TYPE_CHECKING, Any
 from opencrab.stores._legacy_data import (
     legacy_data_present,
     refuse_empty_store_files,
-    refuse_unmigrated_data,
+    refuse_empty_vector_table,
+    refuse_unmigrated_graph,
     warn_unread_json_documents,
 )
 
@@ -195,6 +196,7 @@ def make_graph_store(settings: Settings) -> Any:
         with _reserved_single_file(path) as shared:
             return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
     refuse_empty_store_files(settings)
+    refuse_empty_vector_table(settings, make_vector_store)
     if settings.storage_mode == "pg":
         from opencrab.stores.pg_graph_store import PGGraphStore
 
@@ -204,7 +206,7 @@ def make_graph_store(settings: Settings) -> Any:
 
         graph = LocalGraphStore(db_path=os.path.join(settings.local_data_dir, "graph.db"))
     try:
-        refuse_unmigrated_data(settings, graph)
+        refuse_unmigrated_graph(settings, graph)
     except BaseException:
         graph.close()
         raise
@@ -223,8 +225,7 @@ def refuse_unmigrated_setup(settings: Settings) -> None:
 
 def _make_kure_embedding_function(settings: Settings) -> Any:
     """Assemble the KURE embedding function (primary=OpenAI 호환 서버(들) /
-    fallback=로컬 GGUF). 공유 헬퍼 — Chroma(openai 분기)·sqlite-vec·(추후
-    pgvector)가 동일 임베딩 경로를 재사용한다. 임베딩은 벡터 스토어 백엔드와
+    fallback=로컬 GGUF). sqlite-vec와 pgvector가 같은 임베딩 경로를 쓴다. 임베딩은 벡터 스토어 백엔드와
     무관하게 동일하다.
 
     settings.openai_api_bases 가 콤마로 여러 URL 을 담고 있으면 엔드포인트별로
@@ -267,32 +268,21 @@ def _make_kure_embedding_function(settings: Settings) -> Any:
 def make_vector_store(settings: Settings) -> Any:
     """벡터 스토어 백엔드를 VECTOR_BACKEND(resolved) 로 선택해 반환.
 
-    VECTOR_BACKEND 명시 설정이 없으면 vector_backend_resolved 가 조건부 기본값을
-    고른다(local 운영 + EMBEDDING_BACKEND=openai → "sqlite-vec", 그 외 → "chroma").
-      "chroma"     : ChromaDB. EMBEDDING_BACKEND 로 EF 분기(기존 동작 100% 보존).
+    VECTOR_BACKEND 명시 설정이 없으면 vector_backend_resolved 가 저장소 모드로
+    고른다(local은 "sqlite-vec", pg는 "pgvector").
       "sqlite-vec" : sqlite-vec(vec0). 앱이 KURE EF 로 직접 임베딩 후 INSERT.
-                     4스토어를 단일 SQLite WAL 규율로 통일(Chroma 제약 제거).
+                     다른 스토어와 같은 SQLite WAL 규율을 쓴다.
       "pgvector"   : pgvector(PostgreSQL 확장). STORAGE_MODE=pg 이면 sql/doc/graph
                      와 동일 공유 SQLAlchemy 엔진을 주입받는다. storage_mode!="pg"
                      여도 VECTOR_BACKEND=pgvector 를 명시하면 벡터만 PG 를 쓸 수
                      있다(벡터만 PG로 보내는 조합. 이 경우 postgres_url 로 자체 엔진 생성).
 
     설계: docs/vector-backends.md §2. 임베딩은 백엔드와 무관하게 동일.
-    한국어 검색 품질: minilm MRR 0.285 vs KURE-v1 1.000.
     """
     single_path = _single_mode_checks(settings) if getattr(settings, "single_sqlite_file", "") else ""
     backend = settings.vector_backend_resolved
 
     if backend == "sqlite-vec":
-        # sqlite-vec 는 앱측 임베딩이 필수이고 KURE(1024d) 를 표준으로 쓴다. minilm 은
-        # Chroma 내장 ONNX EF 라 앱 직접 호출 경로가 없어(차원도 384 불일치) 지원하지 않는다.
-        # 명확한 설정 오류로 안내(막연한 차원 불일치 크래시 대신).
-        if settings.embedding_backend != "openai":
-            raise ValueError(
-                "VECTOR_BACKEND=sqlite-vec 는 EMBEDDING_BACKEND=openai (KURE 1024d) 가 필요합니다. "
-                f"현재 EMBEDDING_BACKEND={settings.embedding_backend!r}. "
-                "KURE EF 로 앱측 임베딩 후 vec0 에 INSERT 하므로 minilm(384d)은 미지원입니다."
-            )
         # VECTOR_ANN 유효성 검증: ""(off, 기본) / "binary"(2단계 양자화, docs/vector-backends.md §4.1)만 허용.
         # 잘못된 값은 막연한 런타임 오류 대신 기동 시 명확한 설정 오류로 안내.
         if settings.vector_ann not in ("", "binary"):
@@ -332,15 +322,6 @@ def make_vector_store(settings: Settings) -> Any:
     if backend == "pgvector":
         from opencrab.stores.pg_vector_store import PgVectorStore
 
-        # EMBEDDING_BACKEND guard mirrors the sqlite-vec branch above: pgvector
-        # stores raw vectors (no internal EF), so the app-side KURE EF is
-        # required — minilm has no app-callable EF (Chroma-internal ONNX only).
-        if settings.embedding_backend != "openai":
-            raise ValueError(
-                "VECTOR_BACKEND=pgvector 는 EMBEDDING_BACKEND=openai (KURE 1024d) 가 필요합니다. "
-                f"현재 EMBEDDING_BACKEND={settings.embedding_backend!r}. "
-                "KURE EF 로 앱측 임베딩 후 pgvector 테이블에 INSERT 하므로 minilm(384d)은 미지원입니다."
-            )
         # storage_mode=="pg" 이면 sql/doc/graph 와 동일 공유 엔진. 아니면
         # (VECTOR_BACKEND=pgvector 명시 + local 모드 등) 벡터 전용 DSN 으로
         # PgVectorStore 가 자체 엔진을 생성한다(dsn_or_engine=str 경로).
@@ -358,43 +339,7 @@ def make_vector_store(settings: Settings) -> Any:
             ef_search=settings.pg_ef_search,
         )
 
-    if backend != "chroma":
-        raise ValueError(f"Unknown VECTOR_BACKEND: {backend!r}")
-
-    # backend == "chroma"
-    from opencrab.stores._single_file import reject_single_root
-    from opencrab.stores.chroma_store import ChromaStore
-
-    # chroma 디렉터리와 chroma.lock은 처음 쓸 때 만들어진다. 단일 root를 받으면 만들기 전에 거부한다(B11).
-    reject_single_root(settings.local_data_dir)
-    chroma_path = os.path.join(settings.local_data_dir, "chroma")
-
-    if settings.embedding_backend == "openai":
-        # OpenAI 호환 서버 백엔드: GPU 주력 + 로컬 GGUF 폴백
-        ef = _make_kure_embedding_function(settings)
-        return ChromaStore(
-            host=settings.chroma_host,
-            port=settings.chroma_port,
-            collection_name=settings.embed_collection,
-            local_mode=settings.is_local,
-            local_path=chroma_path,
-            embedding_function=ef,
-            # #140: pass the caller's setting through. Without it ChromaStore
-            # falls back to the lru_cached global get_settings(), so a caller
-            # that built its own Settings waits the process default instead.
-            lock_timeout=settings.chroma_lock_timeout,
-        )
-
-    # 기존 경로: EMBEDDING_BACKEND=local 또는 미설정
-    # ChromaDB 기본 EF (minilm, 384d) 사용. 기존 동작 100% 보존.
-    return ChromaStore(
-        host=settings.chroma_host,
-        port=settings.chroma_port,
-        collection_name=settings.chroma_collection,
-        local_mode=settings.is_local,
-        local_path=chroma_path,
-        lock_timeout=settings.chroma_lock_timeout,  # see the branch above (#140)
-    )
+    raise ValueError(f"Unknown VECTOR_BACKEND: {backend!r}")
 
 
 def make_doc_store(settings: Settings, *, create: bool = True) -> Any:

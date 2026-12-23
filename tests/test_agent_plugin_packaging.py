@@ -1226,7 +1226,7 @@ class TestValidateEnvChokepoint:
 
 class TestDevExtraContract:
     """#246: packaging 검증기의 직접 의존(jsonschema)은 dev extra 에 직접 선언한다.
-    chromadb 전이 의존으로 우연히 설치되는 상태는 계약이 아니다."""
+    다른 패키지의 전이 의존으로 우연히 설치되는 상태는 계약이 아니다."""
 
     def test_jsonschema_declared_in_dev_extra(self):
         with open(REPO / "pyproject.toml", "rb") as f:

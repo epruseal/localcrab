@@ -3,17 +3,8 @@
 The consumer is ``pack_fork`` (#201): export a pack's vectors whole, rewrite
 the ids and the ownership tag, import them into a new pack without ever
 calling the embedding function. These tests pin the properties that flow
-makes load-bearing, per backend, because the backends do NOT agree on all of
-them:
-
-- sqlite-vec and pgvector round-trip an embedding EXACTLY. chroma does not --
-  on a ``hnsw:space=cosine`` collection (the only kind ChromaStore creates) a
-  component can shift by one float32 ULP. So the fidelity assertion is
-  per-backend: byte/vector equality for two of them, a ULP tolerance plus
-  identical KNN ordering for the third.
-- chroma's ``add()`` on an existing id is a silent no-op, where the other two
-  raise. ``ChromaStore.import_vectors`` closes that itself, so the
-  "duplicate id raises" assertion holds everywhere.
+makes load-bearing on every backend. An embedding round-trips exactly, and an
+id that already exists is refused.
 
 See ``opencrab/stores/_vector_base.py`` for the contract text and
 ``docs/vector-backends.md`` for the backend fidelity table.
@@ -26,7 +17,7 @@ import math
 import pytest
 from _vec_helpers import MockEF, build_vector_store
 
-BACKENDS = ["chroma", "sqlite-vec", "sqlite-vec-binary", "pg"]
+BACKENDS = ["sqlite-vec", "sqlite-vec-binary", "pg"]
 
 SRC_PACK = "srcpack"
 DST_PACK = "dstpack"
@@ -124,20 +115,6 @@ def _remap(records, dst: str = DST_PACK):
     return out
 
 
-def _ulp_close(a: float, b: float) -> bool:
-    """Within 2 float32 ULP at the components' own magnitude.
-
-    chroma's cosine-space drift is one ULP per component, measured against the
-    component's own size -- not the vector norm -- so the tolerance has to
-    scale the same way or it fails on small components.
-    """
-    scale = max(abs(a), abs(b))
-    if scale == 0.0:
-        return a == b
-    # float32 spacing at `scale`, without requiring numpy.
-    return abs(a - b) <= 2.0 * (2.0 ** (math.floor(math.log2(scale)) - 23))
-
-
 # ---------------------------------------------------------------------------
 # Round-trip: completeness, fidelity, isolation
 # ---------------------------------------------------------------------------
@@ -154,7 +131,7 @@ class TestRoundTrip:
         assert all(r["metadata"]["pack_id"] == SRC_PACK for r in records)
 
     def test_export_embedding_is_a_list_of_python_floats(self, store):
-        """chroma hands back float64 ndarrays; the contract says list[float].
+        """The contract says list[float], not a numpy array or numpy scalars.
 
         ``isinstance`` would not catch it -- ``isinstance(np.float64(0.1),
         float)`` is True -- so the type is compared exactly.
@@ -175,14 +152,7 @@ class TestRoundTrip:
         assert len(copied) == len(source)
         for src_id, src in source.items():
             dst = copied[f"{src_id}@{DST_PACK}"]
-            if store._test_backend == "chroma":
-                # Not bit-identical by design -- see the module docstring.
-                assert all(
-                    _ulp_close(a, b)
-                    for a, b in zip(src["embedding"], dst["embedding"])
-                )
-            else:
-                assert dst["embedding"] == src["embedding"]
+            assert dst["embedding"] == src["embedding"]
 
     def test_document_and_unrewritten_metadata_survive_the_round_trip(self, store):
         _seed(store)
@@ -322,8 +292,7 @@ class TestOwnership:
 
     def test_an_id_that_already_exists_is_refused(self, store):
         """Slot identity is node_id alone and global, so an existing id means
-        another pack's row. chroma's ``add()`` would silently keep the old
-        record; the store closes that itself.
+        another pack's row.
         """
         _seed(store)
         taken = CORPUS[0][0]
@@ -375,14 +344,12 @@ class TestValidation:
             ([_one(embedding=[True] * 32)], "finite float32"),
             ([_one(metadata={"pack_id": ""})], "disagrees with the declared target"),
             ([_one(metadata={"pack_id": None})], "disagrees with the declared target"),
-            ([_one(uris=7)], "uris"),
+            ([_one(uris="file:///a.png")], "unknown key"),
         ],
     )
     def test_a_bad_batch_is_refused_without_touching_the_store(
         self, store, records, expected
     ):
-        if expected == "!= table dim" and store._test_backend == "chroma":
-            pytest.skip("chroma has no app-side dim; length uniformity covers it")
         _seed(store)
         before = {r["id"]: r for r in store.export_pack_vectors(SRC_PACK)}
 
@@ -432,23 +399,15 @@ class TestValidation:
         ``ValueError`` asserted here. Making it unavailable instead would
         trip the RuntimeError guard first and prove nothing.
         """
-        if store._test_backend == "chroma":
-            records = [_one(id="a"), _one(id="b", embedding=[0.1] * 31)]
-            broken = object()  # any attribute access on it raises
-            original = store._collection
-            store._collection = broken
-            restore = lambda: setattr(store, "_collection", original)  # noqa: E731
-        else:
-            records = [_one(embedding=[0.1] * 8)]
-            original = store._table
-            store._table = "no_such_table_for_import"
-            restore = lambda: setattr(store, "_table", original)  # noqa: E731
+        records = [_one(embedding=[0.1] * 8)]
+        original = store._table
+        store._table = "no_such_table_for_import"
         try:
             assert store.available
             with pytest.raises(ValueError):
                 store.import_vectors(records, pack_id=DST_PACK)
         finally:
-            restore()
+            store._table = original
 
 
 class TestAvailability:
@@ -478,70 +437,6 @@ class TestFieldsWithNoNaturalFixture:
         )
 
         assert store.export_pack_vectors(DST_PACK)[0]["document"] is None
-
-    def test_a_uri_is_refused_where_it_cannot_be_stored(self, store):
-        """Dropping it silently would lose data, so the backends that have
-        nowhere to put it say so. chroma, which does, keeps it (below).
-        """
-        if store._test_backend == "chroma":
-            pytest.skip("chroma stores uris; see test_a_uri_round_trips")
-        before = store.count()
-
-        with pytest.raises(ValueError, match="cannot store them"):
-            store.import_vectors(
-                [{"id": "with-uri", "embedding": [0.1] * 32, "document": "d",
-                  "metadata": {}, "uris": "file:///a.png"}],
-                pack_id=DST_PACK,
-            )
-
-        assert store.count() == before
-
-    def test_export_omits_uris_where_the_backend_has_none(self, store):
-        if store._test_backend == "chroma":
-            pytest.skip("chroma always reports the key")
-        _seed(store)
-
-        assert all(
-            "uris" not in record for record in store.export_pack_vectors(SRC_PACK)
-        )
-
-    def test_a_uri_round_trips_on_chroma(self, store):
-        """This codebase never writes a uri, but chroma's upsert path already
-        promises to preserve one an external writer left, so a fork must not
-        be the thing that drops it.
-        """
-        if store._test_backend != "chroma":
-            pytest.skip("uris are a chroma-only field")
-        store.import_vectors(
-            [{"id": "with-uri", "embedding": [0.1] * 32, "document": "d",
-              "metadata": {"space": "s1"}, "uris": "file:///a.png"}],
-            pack_id=DST_PACK,
-        )
-
-        assert store.export_pack_vectors(DST_PACK)[0]["uris"] == "file:///a.png"
-
-    def test_a_pack_mixing_uri_and_uri_less_records_round_trips(self, store):
-        """A real pack is not uniform: an externally written uri record can sit
-        next to ordinary ones, so the batch handed to the backend carries both
-        strings and None. chroma accepts that mixture and reads it back
-        per-record (measured); this pins it so the import path is never
-        "simplified" into dropping or splitting on the None entries.
-        """
-        if store._test_backend != "chroma":
-            pytest.skip("uris are a chroma-only field")
-        store.import_vectors(
-            [{"id": "plain", "embedding": [0.1] * 32, "document": "a",
-              "metadata": {"space": "s1"}, "uris": None},
-             {"id": "carried", "embedding": [0.2] * 32, "document": "b",
-              "metadata": {"space": "s1"}, "uris": "file:///b.png"},
-             {"id": "plain2", "embedding": [0.3] * 32, "document": "c",
-              "metadata": {"space": "s1"}, "uris": None}],
-            pack_id=DST_PACK,
-        )
-
-        got = {r["id"]: r["uris"] for r in store.export_pack_vectors(DST_PACK)}
-
-        assert got == {"plain": None, "carried": "file:///b.png", "plain2": None}
 
     def test_export_is_not_truncated_at_scale(self, store):
         """The seeded corpus is far too small to catch a stray LIMIT that only
@@ -618,9 +513,8 @@ class TestSqliteVecBinaryShape:
 class TestBatchRollback:
     """A collision partway through must leave nothing behind.
 
-    #201's compensation assumes an import either lands whole or not at all on
-    the transactional backends, so it only has to unwind chroma. Without this
-    the ``_tx()`` / ``engine.begin()`` scope could be narrowed to one record
+    #201's compensation assumes an import either lands whole or not at all.
+    Without this the ``_tx()`` / ``engine.begin()`` scope could be narrowed to one record
     at a time and nothing would notice.
     """
 
@@ -679,7 +573,7 @@ class TestPgVectorLiteral:
     def test_nested_metadata_round_trips(self, tmp_path):
         """pgvector stores metadata as jsonb with no sanitising, so a pack can
         legitimately hold non-scalar values -- ``/api/ingest`` forwards the
-        caller's dict verbatim. Narrowing the contract to chroma's scalar set
+        caller's dict verbatim. Narrowing the contract to scalar values
         would make such a pack impossible to fork, so the round-trip is pinned
         here rather than left to a fixture that happens to use scalars.
         """
@@ -702,163 +596,6 @@ class TestPgVectorLiteral:
         finally:
             _drop_pg("pg", store)
             store.close()
-
-
-# ---------------------------------------------------------------------------
-# chroma only: batching, and the races the store closes itself
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def chroma(tmp_path):
-    ef = CountingEF(32)
-    s = build_vector_store("chroma", tmp_path, 32, ef=ef)
-    assert s.available
-    s._test_ef = ef
-    yield s
-
-
-def _bulk(n: int, pack: str = SRC_PACK):
-    return [
-        {"id": f"b{i}", "embedding": [(i % 97) / 100.0] * 32,
-         "document": f"doc {i}", "metadata": {"pack_id": pack, "seq": i},
-         "uris": None}
-        for i in range(n)
-    ]
-
-
-class TestChromaBatching:
-    def test_a_batch_larger_than_the_client_limit_still_lands_whole(self, chroma):
-        """chroma rejects a single add() over ``get_max_batch_size()`` (5461
-        here), so a fork of a large pack needs the store to chunk.
-        """
-        over = chroma._client.get_max_batch_size() + 1
-        records = _bulk(over)
-
-        landed = chroma.import_vectors(records, pack_id=SRC_PACK)
-
-        assert len(landed) == over
-        assert len(chroma.export_pack_vectors(SRC_PACK)) == over
-
-    def test_a_duplicate_in_a_later_chunk_stops_the_whole_import(self, chroma):
-        """The pre-check covers the entire batch, so a collision that would
-        only be reached by the second chunk still prevents the first one.
-        """
-        chroma.import_vectors(
-            [{"id": "taken", "embedding": [0.9] * 32, "document": "existing",
-              "metadata": {"pack_id": OTHER_PACK}}],
-            pack_id=OTHER_PACK,
-        )
-        over = chroma._client.get_max_batch_size() + 1
-        records = _bulk(over)
-        records[-1]["id"] = "taken"
-
-        with pytest.raises(ValueError, match="already exist"):
-            chroma.import_vectors(records, pack_id=SRC_PACK)
-
-        assert chroma.export_pack_vectors(SRC_PACK) == []
-
-
-class _Racing:
-    """Collection wrapper that runs a callback the first time add() is called.
-
-    The window this simulates -- between the pre-check and the add -- cannot be
-    reached by seeding the id up front, because then the pre-check catches it
-    and the post-write verification never runs at all.
-    """
-
-    def __init__(self, inner, on_first_add):
-        self._inner = inner
-        self._on_first_add = on_first_add
-        self._fired = False
-
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
-
-    def add(self, **kwargs):
-        if not self._fired:
-            self._fired = True
-            self._on_first_add(self._inner)
-        return self._inner.add(**kwargs)
-
-
-class TestChromaRaceDetection:
-    @pytest.mark.parametrize("field", ["document", "uris"])
-    def test_an_id_taken_mid_write_is_reported(self, chroma, field):
-        """add() on an existing id is a silent no-op in chroma, so the loser of
-        this race would otherwise report success having written nothing.
-        Counting rows cannot see it -- the id exists either way.
-
-        Parametrized so each compared field is pinned on its own: with a
-        single fixture that differs in several fields at once, dropping one
-        comparison would still be caught by the others.
-        """
-        records = [
-            {"id": "contested", "embedding": [0.1] * 32, "document": "ours",
-             "metadata": {"pack_id": SRC_PACK, "seq": 1}, "uris": None},
-            {"id": "quiet", "embedding": [0.2] * 32, "document": "second",
-             "metadata": {"pack_id": SRC_PACK, "seq": 2}, "uris": None},
-        ]
-        intruder = {
-            "document": {"documents": ["theirs"]},
-            "uris": {"documents": ["ours"], "uris": ["file:///intruder.png"]},
-        }[field]
-
-        def steal(inner):
-            inner.add(
-                ids=["contested"],
-                embeddings=[[0.1] * 32],
-                metadatas=[{"pack_id": SRC_PACK, "seq": 1}],
-                **intruder,
-            )
-
-        chroma._collection = _Racing(chroma._collection, steal)
-
-        with pytest.raises(RuntimeError, match="different payload"):
-            chroma.import_vectors(records, pack_id=SRC_PACK)
-
-    def test_a_record_deleted_mid_write_is_reported(self, chroma):
-        """The other half of the verification: an id that is simply gone
-        afterwards. The payload comparison cannot see this one, because there
-        is no payload to compare.
-        """
-        records = _bulk(3, SRC_PACK)
-
-        def drop_one(inner):
-            # Runs before the real add(), so schedule the delete for after it
-            # by wrapping delete into the same call sequence.
-            pass
-
-        chroma._collection = _Racing(chroma._collection, drop_one)
-        real_add = chroma._collection.add
-
-        def add_then_delete(**kwargs):
-            result = real_add(**kwargs)
-            chroma._collection._inner.delete(ids=[records[0]["id"]])
-            return result
-
-        chroma._collection.add = add_then_delete
-
-        with pytest.raises(RuntimeError, match="missing after the write"):
-            chroma.import_vectors(records, pack_id=SRC_PACK)
-
-
-class TestChromaMetadataHandling:
-    def test_non_scalar_metadata_is_sanitised_like_add_texts(self, chroma):
-        """chroma rejects a non-str metadata KEY outright and stores whatever
-        it is handed for a value, so ``add_texts`` runs everything through
-        ``_sanitize_metadata`` first. Import must do the same or the two write
-        paths produce different rows for the same input.
-        """
-        chroma.import_vectors(
-            [{"id": "shaped", "embedding": [0.1] * 32, "document": "d",
-              "metadata": {"tags": ["a", "b"], "space": "s1"}}],
-            pack_id=DST_PACK,
-        )
-
-        stored = chroma.export_pack_vectors(DST_PACK)[0]["metadata"]
-        assert stored["tags"] == str(["a", "b"])
-        assert stored["space"] == "s1"
 
 
 class TestSqliteVecNullMetadata:
@@ -910,65 +647,3 @@ class TestSqliteVecNullMetadata:
             assert {**record["metadata"], "pack_id": DST_PACK}
         finally:
             store.close()
-
-
-class TestChromaResultShapes:
-    def test_verification_does_not_assume_the_returned_order(self, chroma):
-        """chroma makes no promise that get() returns ids in the requested
-        order, so anything that zips the two by position is a latent bug.
-        """
-        records = _bulk(4, SRC_PACK)
-        inner = chroma._collection
-
-        class Reversing:
-            def __getattr__(self, name):
-                return getattr(inner, name)
-
-            def get(self, **kwargs):
-                got = inner.get(**kwargs)
-                order = list(range(len(got["ids"])))[::-1]
-                flipped = dict(got)
-                for key in ("ids", "documents", "metadatas", "uris"):
-                    value = got.get(key)
-                    if isinstance(value, list) and len(value) == len(order):
-                        flipped[key] = [value[i] for i in order]
-                return flipped
-
-        chroma._collection = Reversing()
-
-        assert chroma.import_vectors(records, pack_id=SRC_PACK) == [
-            r["id"] for r in records
-        ]
-
-    def test_export_normalises_the_shapes_chroma_can_return(self, chroma):
-        """A record added without metadata comes back with ``metadatas``
-        holding None, and embeddings arrive as float64 ndarrays. Neither is
-        reachable through a normal pack export, so a double supplies them.
-        """
-        import numpy as np
-
-        inner = chroma._collection
-
-        class NullShaped:
-            def __getattr__(self, name):
-                return getattr(inner, name)
-
-            def get(self, **kwargs):
-                # chroma can null the whole container, not just the entries.
-                return {
-                    "ids": ["odd"],
-                    "embeddings": np.array([[0.5] * 32], dtype=np.float64),
-                    "documents": None,
-                    "metadatas": [None],
-                    "uris": None,
-                }
-
-        chroma._collection = NullShaped()
-
-        record = chroma.export_pack_vectors(SRC_PACK)[0]
-
-        assert record["metadata"] == {}
-        assert record["document"] is None
-        assert record["uris"] is None
-        assert type(record["embedding"]) is list
-        assert all(type(x) is float for x in record["embedding"])

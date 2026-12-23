@@ -1,0 +1,791 @@
+"""어긋난 노드 행의 수리(#951, #305) 시험. 자료와 결함은 ``tests/test_pack_audit.py``의 것을 쓴다."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from click.testing import CliRunner
+
+from opencrab.auth import principal_scope
+from opencrab.pack import repair
+from opencrab.pack.ownership import anchor_node_id
+from opencrab.pack.write_gate import IdentityWriteRejectedError
+from opencrab.stores import _node_bm25_sqlite as bm25
+from opencrab.versions import admin
+from tests._version_env import batch, law_item
+from tests.test_factory_single_file import (
+    _fresh_single_registry as single_registry,  # noqa: F401  (autouse 고정물)
+)
+from tests.test_pack_audit import (
+    DEFECTS,
+    RAW,
+    SECRET,
+    VEC,
+    A,
+    B,
+    World,
+    _build,
+    _document_space,
+    _document_type,
+    _edge_owner,
+    _graph_missing,
+    _hits,
+    _registry_type,
+    _title_anchor,
+    _tree,
+    _vector_owner,
+    _vector_owner_of_source,
+)
+
+NODE = f"{A}-e3"
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    w = _build("single", tmp_path, monkeypatch)
+    w.backups = tmp_path / "backups"
+    w.backups.mkdir()
+    yield w
+    w.close()
+
+
+def _reindex(world: World) -> None:
+    """SQL로 바꾸거나 지운 문서에 BM25 색인을 맞춘다."""
+    world.open()
+    docs, sql = world.ctx["mongo"], world.ctx["sql"]
+    from opencrab.stores.sql_store import shared_write_unit
+
+    with shared_write_unit(sql) as conn:
+        for space, node_id in conn.execute(
+                f"SELECT space, node_id FROM doc_nodes UNION SELECT space, node_id FROM {bm25.DOCS}").fetchall():
+            bm25.reindex_key(conn, docs._row_to_node, space, node_id)
+    world.close()
+
+
+def _document_owner(world: World) -> None:
+    """앞 팩 B의 문서와 벡터가 남고 그래프는 A가 덮은 상태(#951의 2번 부류)."""
+    world.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.pack_id', ?) WHERE node_id = ?",
+              (B, NODE))
+    _reindex(world)
+    _vector_owner(world)
+
+
+def _old_row(world: World, space: str = "concept", node_type: str = "Entity") -> None:
+    """그래프만 새로 쓰이고 문서, 등록부와 벡터는 옛 형이나 공간으로 남은 상태(#495 이전의 부분 실패)."""
+    from opencrab.ontology.bm25 import _node_text
+
+    [(raw,)] = world.run("docs", "SELECT properties FROM doc_nodes WHERE node_id = ?", (NODE,))
+    world.run("docs", "UPDATE doc_nodes SET space = ?, node_type = ? WHERE node_id = ?", (space, node_type, NODE))
+    world.run("sql", "UPDATE ontology_nodes SET space = ?, node_type = ? WHERE node_id = ?", (space, node_type, NODE))
+    world.run("graph", f"UPDATE {VEC} SET metadata = json_set(metadata, '$.space', ?), document = ? WHERE node_id = ?",
+              (space, _node_text({"node_id": NODE, "node_type": node_type, "properties": json.loads(raw)}), NODE))
+
+
+def _own_edge(world: World, pack: str, target: str = NODE) -> None:
+    """``pack``의 엣지 하나를 그 노드에 닿게 한다."""
+    world.run("graph", "UPDATE graph_edges SET to_id = ? WHERE from_id = ?", (target, f"{pack}-e0"))
+
+
+def _plan(world: World, pack: str | None = None, *accept: str) -> repair.Plan:
+    return repair.plan(world.settings, world.principal, pack, accept=frozenset(accept))
+
+
+def _apply(world: World, plan: repair.Plan, **kwargs: Any) -> dict[str, Any]:
+    world.open()
+    graph, docs, vec, sql = world.stores
+    try:
+        return repair.apply(world.settings, world.principal, SimpleNamespace(graph=graph, doc=docs, vector=vec, sql=sql),
+                            plan, plan_sha256=kwargs.pop("sha", plan.sha256), backup_to=str(world.backups), **kwargs)
+    finally:
+        world.close()
+
+
+def _dump(world: World, *, without: str = "") -> dict[str, list[tuple]]:
+    """모든 표의 행(시각 포함). ``without``의 id는 뺀다."""
+    out = {}
+    for table, key in (("graph_nodes", "node_id"), ("graph_edges", "from_id"), ("doc_nodes", "node_id"),
+                       ("doc_sources", "source_id"), ("ontology_nodes", "node_id"), (VEC, "node_id")):
+        out[table] = world.run("graph", f"SELECT * FROM {table} WHERE {key} <> ? ORDER BY {key}", (without,))
+    return out
+
+
+def _values(world: World) -> dict[str, list[tuple]]:
+    """그래프, 문서, 등록부와 벡터의 값. 시각, 행 번호와 엣지, 옛 공간에 남는 등록부 행은 뺀다."""
+    where = {"ontology_nodes": "WHERE NOT EXISTS (SELECT 1 FROM graph_nodes g WHERE g.node_id = "
+                               "ontology_nodes.node_id AND g.space_id <> ontology_nodes.space)"}
+    return {table: world.run("graph", f"SELECT {columns} FROM {table} {where.get(table, '')} "
+                                      f"ORDER BY node_id, {columns}")
+            for table, columns in (("graph_nodes", "node_id, node_type, space_id, properties"),
+                                   ("doc_nodes", "node_id, space, node_type, properties"),
+                                   ("ontology_nodes", "node_id, space, node_type"),
+                                   (VEC, "node_id, pack_id, document, metadata"))}
+
+
+def _parsed(values: dict[str, list[tuple]]) -> dict[str, list[list[Any]]]:
+    """JSON 문자열을 풀어 키 순서와 무관하게 비교한다."""
+    return {table: [[json.loads(cell) if isinstance(cell, str) and cell.startswith("{") else cell for cell in row]
+                    for row in rows] for table, rows in values.items()}
+
+
+def _skipped(plan: repair.Plan) -> dict[str, str]:
+    return {entry["id"]: entry["reason"] for entry in plan.skipped}
+
+
+# 이름: (결함, 근거, 쓰는 표, 자리를 내주는 팩)
+CASES = {
+    "graph_missing": (_graph_missing, "document", ["graph"], None),
+    "document_missing": (lambda w: (DEFECTS["document_missing"][0](w), _reindex(w)), "graph", ["document"], None),
+    "vector_metadata_owner": (lambda w: w.set_vector_metadata_owner(NODE, B), "graph_and_document", ["vector"], None),
+    "vector_metadata_owner_of_source": (lambda w: w.set_vector_metadata_owner(RAW, B), "source", ["vector"], None),
+    "whole_old_space": (lambda w: (_old_row(w, space="resource"), _reindex(w)), "graph_and_document",
+                        ["document", "other_space_documents", "registry", "vector"], None),
+    "whole_old_type": (lambda w: (_old_row(w, node_type="Topic"), _reindex(w)), "graph_and_document",
+                       ["document", "registry", "vector"], None),
+    "document_type": (lambda w: (_document_type(w), _registry_type(w), _reindex(w)), "graph_and_document",
+                      ["document", "registry"], None),
+    "document_space": (lambda w: (_document_space(w), _reindex(w)), "graph_and_document",
+                       ["other_space_documents"], None),
+    "registry_missing": (DEFECTS["registry_missing"][0], "graph_and_document", ["registry"], None),
+    "registry_type": (_registry_type, "graph_and_document", ["registry"], None),
+    "vector_owner": (_vector_owner, "graph_and_document", ["vector"], [B]),
+    "vector_owner_of_source": (_vector_owner_of_source, "source", ["vector"], [B]),
+    "document_owner": (lambda w: (_document_owner(w), _own_edge(w, A)), "graph_owner_edges",
+                       ["document", "vector"], [B]),
+}
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_each_class_is_repaired_once(world, name):
+    """계획은 바꾸지 않는다. 적용은 그 id를 어긋나기 전의 값으로 돌리고, 다시 계획하면 할 일이 없다."""
+    inject, basis, writes, replaces = CASES[name]
+    healthy = _values(world)
+    inject(world)
+    node_id = RAW if name.endswith("_of_source") else NODE
+    before, files = _dump(world, without=node_id), _tree(world.root)
+    plan = _plan(world)
+    assert _tree(world.root) == files
+    [action] = plan.public()["repairs"]
+    assert (action["id"], action["basis"], action["writes"], action.get("replaces_owner")) == (
+        node_id, basis, writes, replaces)
+    assert action["owner"] == A and plan.skipped == []
+    out = _apply(world, plan)
+    assert out["ok"] is True and out["repaired"] == [node_id], out
+    assert os.path.isdir(out["backup"])
+    assert _hits(world.audit()) == {}
+    assert _dump(world, without=node_id) == before
+    assert _parsed(_values(world)) == _parsed(healthy)
+    again = _plan(world)
+    assert again.actions == [] and again.skipped == []
+    assert _apply(world, again)["backup"] is None
+    world.open()
+    assert world.ctx["mongo"].node_bm25_verify()["ok"]
+    world.close()
+
+
+def _canonical(world: World) -> list[dict[str, Any]]:
+    """A만 지정한 질의에서 그 노드 결과의 ``canonical``."""
+    world.open()
+    out = world.call("ontology_query", question=f"{A} e3", pack_ids=[A], limit=50)
+    world.close()
+    return [entry["canonical"] for entry in out["results"] if entry["node_id"] == NODE]
+
+
+def test_restored_graph_node_is_resolved_and_keeps_its_document(world):
+    """#951: 되살린 노드는 질의에서 ``resolved``가 된다. 그 문서 행은 시각까지 그대로다."""
+    _graph_missing(world)
+    query = "SELECT * FROM doc_nodes WHERE node_id = ?"
+    document = world.run("docs", query, (NODE,))
+    [(props,)] = world.run("docs", "SELECT properties FROM doc_nodes WHERE node_id = ?", (NODE,))
+    before = _canonical(world)
+    assert before and not any(canonical["resolved"] for canonical in before)
+    assert _apply(world, _plan(world))["ok"]
+    assert world.run("docs", query, (NODE,)) == document
+    [(kind, space, raw)] = world.run(
+        "graph", "SELECT node_type, space_id, properties FROM graph_nodes WHERE node_id = ?", (NODE,))
+    assert (kind, space) == ("Entity", "concept")
+    assert json.loads(raw).items() >= json.loads(props).items()
+    after = _canonical(world)
+    assert after and all(canonical["resolved"] for canonical in after)
+
+
+@pytest.mark.parametrize("axis", ["partition", "metadata"])
+def test_healed_vector_is_found_and_can_be_rewritten_by_its_pack(world, axis):
+    """#305: 치유 전에는 A 범위의 벡터 검색에 없고 A의 재적재가 거부된다. 치유 뒤에는 둘 다 된다."""
+    if axis == "partition":
+        _vector_owner(world)
+    else:
+        world.set_vector_metadata_owner(NODE, B)
+
+    def state() -> tuple[bool, str]:
+        world.open()
+        hits = world.ctx["chroma"].query(f"{A} e3", n_results=50, where={"pack_id": A})
+        [raw] = world.run("graph", "SELECT properties FROM graph_nodes WHERE node_id = ?", (NODE,))
+        with principal_scope(world.principal):
+            try:
+                out = world.ctx["builder"].add_node("concept", "Entity", NODE, json.loads(raw[0]), pack_id=A,
+                                                    origin="server")["stores"]["vector"]
+            except IdentityWriteRejectedError:
+                out = "error: rejected"
+        world.close()
+        return NODE in {hit["id"] for hit in hits}, out
+
+    found, rewrite = state()
+    assert not found and rewrite.startswith("error")
+    assert _apply(world, _plan(world, A))["ok"]
+    assert state() == (True, "ok")
+
+
+# ---------------------------------------------------------------------------
+# 소유의 근거
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("edges", [(), (B,), (A, B)])
+def test_shared_id_without_a_clear_owner_is_reported(world, edges):
+    """엣지가 없거나 다른 팩의 엣지가 닿으면 고치지 않는다. 운영자가 확인하면 그래프 소유로 맞춘다."""
+    _document_owner(world)
+    for pack in edges:
+        _own_edge(world, pack)
+    plan = _plan(world)
+    assert plan.actions == []
+    [entry] = plan.skipped
+    assert (entry["id"], entry["reason"]) == (NODE, "no_owner_basis")
+    assert entry["evidence"] == {"graph": A, "documents": [B], "source": None, "vector": B,
+                                 "edges": {pack: 1 for pack in edges}}
+    accepted = _plan(world, None, NODE)
+    [action] = accepted.public()["repairs"]
+    assert (action["owner"], action["basis"], action["replaces_owner"]) == (A, "accepted", [B])
+    assert accepted.sha256 != plan.sha256
+    assert _apply(world, accepted)["ok"]
+    assert {name for name in _hits(world.audit())} <= {"edge_endpoint_owner_differs"}
+
+
+def test_vector_of_another_pack_without_a_document_needs_a_basis(world):
+    _vector_owner(world)
+    DEFECTS["document_missing"][0](world)
+    _reindex(world)
+    assert _skipped(_plan(world)) == {NODE: "no_owner_basis"}
+
+
+@pytest.mark.parametrize("other", ["source", "vector"])
+def test_missing_node_with_rows_of_another_pack_is_not_restored(world, other):
+    """그래프에 없는 노드의 원문이나 벡터가 다른 팩의 것이면 문서만 보고 되살리지 않는다."""
+    if other == "source":
+        world.run("docs", "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES (?, 'x', ?, '')",
+                  (NODE, json.dumps({"pack_id": B})))
+    else:
+        _vector_owner(world)
+    _graph_missing(world)
+    assert _skipped(_plan(world)) == {NODE: "no_owner_basis"}
+
+
+def test_restored_node_without_a_vector_gets_one(world):
+    healthy = _values(world)
+    world.run("graph", f"DELETE FROM {VEC} WHERE node_id = ?", (NODE,))
+    _graph_missing(world)
+    [action] = _plan(world).public()["repairs"]
+    assert action["writes"] == ["graph", "vector"]
+    assert _apply(world, _plan(world))["ok"]
+    assert _parsed(_values(world)) == _parsed(healthy)
+
+
+def test_registry_repair_does_not_create_a_vector(world):
+    """벡터가 없는 노드는 정상이다. 그래프나 문서를 쓰지 않는 수리는 벡터를 만들지 않는다."""
+    world.run("graph", f"DELETE FROM {VEC} WHERE node_id = ?", (NODE,))
+    _registry_type(world)
+    [action] = _plan(world).public()["repairs"]
+    assert action["writes"] == ["registry"]
+
+
+def test_vector_of_a_source_is_kept_when_its_owner_is_right(world):
+    """원문이 만든 벡터는 노드의 본문이나 공간으로 바꾸지 않는다."""
+    node_id = f"{A}-src"
+    world.run("graph", f"UPDATE {VEC} SET document = 'loader text' WHERE node_id = ?", (node_id,))
+    healthy = _values(world)
+    world.run("docs", "DELETE FROM doc_nodes WHERE node_id = ?", (node_id,))
+    _reindex(world)
+    [action] = _plan(world).public()["repairs"]
+    assert (action["id"], action["writes"]) == (node_id, ["document"])
+    assert _apply(world, _plan(world))["ok"]
+    assert _parsed(_values(world)) == _parsed(healthy)
+
+
+def test_blank_source_keeps_its_vector(world):
+    """글이 공백뿐인 원문의 벡터도 지우지 않고 소유 팩만 바로잡는다."""
+    from opencrab.pack.source_writer import write_source
+
+    blank = f"{A}-blank-" + "x" * 600
+    world.open()
+    ctx = world.ctx
+    with principal_scope(world.principal):
+        write_source(ctx["sql"], ctx["hybrid"], ctx["mongo"], ctx["chroma"], graph=ctx["neo4j"], text="   ",
+                     source_id=blank, pack_id=A)
+    world.close()
+    healthy = _values(world)
+    assert any(row[0] == blank for row in healthy[VEC])
+    world.set_vector_owner(blank, B)
+    assert _apply(world, _plan(world))["repaired"] == [blank]
+    assert _parsed(_values(world)) == _parsed(healthy)
+
+
+def test_replaced_document_values_are_counted_in_the_plan(world):
+    """문서에만 있던 값은 그래프에 맞추면서 없어진다. 계획이 그 수를 알린다. 값과 키는 싣지 않는다."""
+    world.run("docs", "UPDATE doc_nodes SET node_type = 'Topic', properties = json_set(properties, '$.only_here', ?, "
+                      "'$.name', 'other') WHERE node_id = ?", (SECRET, NODE))
+    _reindex(world)
+    [action] = _plan(world).public()["repairs"]
+    assert action["document_values_replaced"] == 2
+    assert SECRET not in json.dumps(action) and "only_here" not in json.dumps(action)
+
+
+@pytest.mark.parametrize("raw", ["[1]", '"text"', "3", '{"pack_id": "alpha", "pack_id": "alpha"}'])
+def test_document_that_is_not_an_object_does_not_stop_other_repairs(world, raw):
+    _registry_type(world)
+    other = f"{A}-e0"
+    DEFECTS["registry_missing"][0](world)
+    world.run("sql", "UPDATE ontology_nodes SET node_type = 'Topic' WHERE node_id = ?", (other,))
+    world.run("docs", "UPDATE doc_nodes SET properties = ? WHERE node_id = ?", (raw, NODE))
+    world.run("docs", f"DELETE FROM {bm25.PENDING}")
+    plan = _plan(world)
+    assert _skipped(plan) == {NODE: "invalid_json"}
+    assert [action["id"] for action in plan.public()["repairs"]] == [other]
+
+
+def test_edge_with_two_owners_is_no_owner_basis(world):
+    """SQLite와 Python은 같은 키가 둘인 JSON에서 다른 값을 읽는다. 그런 엣지는 소유의 근거가 아니다."""
+    _document_owner(world)
+    _own_edge(world, A)
+    world.run("graph", "UPDATE graph_edges SET properties = ? WHERE to_id = ?",
+              (f'{{"pack_id": "{B}", "pack_id": "{A}"}}', NODE))
+    plan = _plan(world)
+    assert plan.actions == [] and _skipped(plan) == {NODE: "invalid_json"}
+
+
+def test_accept_with_a_stale_index_reports_the_index(world):
+    _document_owner(world)
+    INDEX_FAULTS["length"](world)
+    assert _skipped(_plan(world, None, NODE)) == {NODE: "bm25_stale"}
+
+
+def test_title_anchor_gets_only_its_vector(world):
+    """제목 백필 앵커에는 문서와 등록부 행을 만들지 않는다."""
+    anchor = anchor_node_id(A)
+    _title_anchor(world, A)
+    _reindex(world)
+    world.set_vector_owner(anchor, B)
+    [action] = _plan(world, None, anchor).public()["repairs"]
+    assert (action["id"], action["writes"]) == (anchor, ["vector"])
+    assert _apply(world, _plan(world, None, anchor))["ok"]
+    assert _hits(world.audit()) == {}
+    assert world.run("graph", "SELECT count(*) FROM doc_nodes WHERE node_id = ?", (anchor,)) == [(0,)]
+
+
+def test_accept_needs_an_owner_conflict(world):
+    with pytest.raises(admin.AdminError, match="accept_not_applicable"):
+        _plan(world, None, NODE)
+
+
+def test_leftover_document_of_another_pack_needs_a_basis(world):
+    """다른 공간에 남은 문서도 다른 팩의 것이면 그냥 지우지 않는다."""
+    _document_space(world)
+    world.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.pack_id', ?) "
+                      "WHERE node_id = ? AND space = 'resource'", (B, NODE))
+    _reindex(world)
+    assert _skipped(_plan(world)) == {NODE: "no_owner_basis"}
+    assert _apply(world, _plan(world, None, NODE))["ok"]
+    assert _hits(world.audit()) == {}
+
+
+# ---------------------------------------------------------------------------
+# 고치지 않는 행
+# ---------------------------------------------------------------------------
+
+
+def _with_source(world: World) -> None:
+    world.run("docs", "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES (?, 'x', ?, '')",
+              (NODE, json.dumps({"pack_id": B})))
+    _document_type(world)
+    _reindex(world)
+
+
+def _two_documents(world: World) -> None:
+    _document_space(world)
+    _reindex(world)
+    _graph_missing(world)
+
+
+def _bad_type(world: World) -> None:
+    _graph_missing(world)
+    world.run("docs", "UPDATE doc_nodes SET node_type = 'NoSuchType' WHERE node_id = ?", (NODE,))
+    _reindex(world)
+
+
+def _tag_only_source(world: World) -> None:
+    _vector_owner_of_source(world)
+    world.run("docs", "UPDATE doc_sources SET metadata = json_object('source', ?) WHERE source_id = ?", (A, RAW))
+
+
+def _other_user(world: World) -> None:
+    from opencrab.auth import create_user
+
+    world.open()
+    other = create_user(world.stores[3], "someone")
+    world.close()
+    world.run("sql", "UPDATE packs SET owner_id = ? WHERE pack_id = ?", (other, B))
+
+
+SKIPS = {
+    "source_owner_differs": (_with_source, NODE),
+    "ambiguous_document": (_two_documents, NODE),
+    "rejected": (_bad_type, NODE),
+    "source_without_pack_id": (_tag_only_source, RAW),
+    "bm25_stale": (_document_type, NODE),
+    "pack_not_writable": (lambda w: (_vector_owner(w), w.run(
+        "sql", "UPDATE packs SET status = 'partial' WHERE pack_id = ?", (B,))), NODE),
+    "pack_of_another_user": (lambda w: (_vector_owner(w), _other_user(w)), NODE),
+    "pack_being_deleted": (lambda w: (_vector_owner(w), w.run(
+        "sql", "INSERT INTO pack_delete_operations(operation_id, pack_id, incarnation, state) "
+               "SELECT 'op', pack_id, incarnation, 'pending' FROM packs WHERE pack_id = ?", (B,))), NODE),
+    "row_without_pack": (lambda w: (w.run(
+        "docs", "UPDATE doc_nodes SET properties = json_remove(properties, '$.pack_id') WHERE node_id = ?", (NODE,)),
+        _reindex(w)), NODE),
+    "graph_without_space": (lambda w: w.run(
+        "graph", "UPDATE graph_nodes SET space_id = NULL WHERE node_id = ?", (NODE,)), NODE),
+}
+
+
+@pytest.mark.parametrize("reason", SKIPS)
+def test_rows_without_a_safe_repair_are_reported_and_kept(world, reason):
+    inject, node_id = SKIPS[reason]
+    inject(world)
+    before = _dump(world)
+    plan = _plan(world)
+    reason = "pack_not_writable" if reason.startswith("pack_") else reason
+    assert plan.actions == [] and _skipped(plan) == {node_id: reason}
+    out = _apply(world, plan)
+    assert out["ok"] is True and out["repaired"] == [] and _dump(world) == before
+
+
+INDEX_FAULTS = {
+    "pending": lambda w: w.run("docs", f"INSERT INTO {bm25.PENDING}(space, node_id) VALUES ('concept', ?)", (NODE,)),
+    "leftover_mapping": lambda w: w.run(
+        "docs", f"INSERT INTO {bm25.DOCS}(space, node_id, pack_id, dl, updated_at) VALUES ('resource', ?, '', 0, '')",
+        (NODE,)),
+    "extra_term": lambda w: w.run(
+        "docs", f"INSERT INTO {bm25.FTS}(rowid, tokens) SELECT doc_key, 'extraterm' FROM {bm25.DOCS} WHERE node_id = ?",
+        (NODE,)),
+    "no_mapping": lambda w: w.run("docs", f"DELETE FROM {bm25.DOCS} WHERE node_id = ?", (NODE,)),
+    "owner": lambda w: w.run("docs", f"UPDATE {bm25.DOCS} SET pack_id = ? WHERE node_id = ?", (B, NODE)),
+    "length": lambda w: w.run("docs", f"UPDATE {bm25.DOCS} SET dl = dl + 1 WHERE node_id = ?", (NODE,)),
+    "terms": lambda w: (w.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.note', 'another-body-text') "
+                                      "WHERE node_id = ?", (NODE,)),
+                        w.run("docs", f"DELETE FROM {bm25.PENDING}")),
+}
+
+
+@pytest.mark.parametrize("name", INDEX_FAULTS)
+def test_stale_index_of_the_document_stops_the_repair(world, name):
+    """어긋난 색인 위에 쓰면 확정 전 확인이 옛 어긋남과 새 실패를 가르지 못한다."""
+    _registry_type(world)
+    assert _skipped(_plan(world)) == {}
+    INDEX_FAULTS[name](world)
+    assert _skipped(_plan(world)) == {NODE: "bm25_stale"}
+
+
+def test_version_owned_rows_are_reported(world):
+    assert admin.install_apply(world.settings)["result"] == "installed"
+    world.admin.record(batch(law_item(body="body"), pack=A))
+    world.run("sql", "DELETE FROM ontology_nodes WHERE node_id = 'law:L:art3'")
+    assert _skipped(_plan(world)) == {"law:L:art3": "version_owned"}
+
+
+def test_other_findings_are_counted_only(world):
+    _edge_owner(world)
+    out = _plan(world).public()
+    assert out["repairs"] == out["skipped"] == []
+    assert out["not_repaired"] == {"edge_endpoint_owner_differs": 1}
+
+
+# ---------------------------------------------------------------------------
+# 실패와 경쟁
+# ---------------------------------------------------------------------------
+
+
+def _fail_vector(world, monkeypatch):
+    """옛 벡터를 지운 뒤 새 벡터 쓰기가 실패한다."""
+    from opencrab.stores.sqlite_vec_store import SqliteVecStore
+
+    def boom(self, *args, **kwargs):
+        raise RuntimeError(SECRET)
+
+    monkeypatch.setattr(SqliteVecStore, "upsert_precomputed", boom)
+
+
+def _lose_vector(world, monkeypatch):
+    """벡터 쓰기가 오류 없이 아무것도 쓰지 않는다."""
+    from opencrab.stores.sqlite_vec_store import SqliteVecStore
+
+    monkeypatch.setattr(SqliteVecStore, "upsert_precomputed", lambda self, texts, metas, ids, vectors: ids)
+
+
+def _lose_registry(world, monkeypatch):
+    """등록부 쓰기가 오류 없이 아무것도 쓰지 않는다."""
+    from opencrab.stores.sql_store import SQLStore
+
+    monkeypatch.setattr(SQLStore, "register_node", lambda self, space, node_type, node_id: None)
+
+
+def _after(name: str, statement: str, *args: str):
+    """등록부 쓰기가 끝난 뒤 같은 트랜잭션에서 다른 행까지 바뀌는 부작용."""
+    def fault(world, monkeypatch):
+        from opencrab.stores.sql_store import SQLStore, shared_write_unit
+
+        real = SQLStore.register_node
+
+        def register_node(self, space, node_type, node_id):
+            real(self, space, node_type, node_id)
+            with shared_write_unit(self) as conn:
+                conn.execute(statement, args)
+
+        monkeypatch.setattr(SQLStore, "register_node", register_node)
+
+    fault.__name__ = name
+    return fault
+
+
+def _deny(target: str):
+    """쓰기 전 검사가 거부한다."""
+    def fault(world, monkeypatch):
+        def refuse(*args, **kwargs):
+            raise PermissionError(SECRET)
+
+        monkeypatch.setattr(target, refuse)
+
+    return fault
+
+
+_SIDE = "UPDATE {} SET {} WHERE node_id = ?"
+FAILURES = {
+    "graph_side_effect": (_registry_type, _after("graph", _SIDE.format(
+        "graph_nodes", "properties = json_set(properties, '$.name', 'x')"), NODE), "graph_changed"),
+    "edge_side_effect": (_registry_type, _after("edge", "UPDATE graph_edges SET to_id = ? WHERE from_id = ?",
+                                                NODE, f"{A}-e0"), "other_rows_changed"),
+    "vector_side_effect": (_registry_type, _after("vector", f"DELETE FROM {VEC} WHERE node_id = ?", NODE),
+                           "vector_changed"),
+    "document_side_effect": (lambda w: (_graph_missing(w), _registry_type(w)), _after("document", _SIDE.format(
+        "doc_nodes", "updated_at = 'x'"), NODE), "document_changed"),
+    "not_authorized": (_registry_type, _deny("opencrab.pack.write_gate.authorize"), "error: PermissionError"),
+    "layout_refused": (_registry_type, _deny("opencrab.stores._single_file.SharedSqliteFile.require_write_layout"),
+                       "error: PermissionError"),
+    "registry_lost": (_registry_type, _lose_registry, "still_inconsistent"),
+    "vector_error": (lambda w: (_document_owner(w), _own_edge(w, A)), _fail_vector, "error: RuntimeError"),
+    "vector_lost": (lambda w: (_document_owner(w), _own_edge(w, A)), _lose_vector, "vector_not_written"),
+}
+
+
+@pytest.mark.parametrize("name", FAILURES)
+def test_a_failed_write_leaves_the_row_as_it_was(world, monkeypatch, caplog, name):
+    """중간에 실패한 id는 문서와 벡터까지 전부 되돌아간다. 출력과 로그에 예외 문장이 없다."""
+    inject, fault, reason = FAILURES[name]
+    inject(world)
+    before = _dump(world)
+    plan = _plan(world)
+    with monkeypatch.context() as patched, caplog.at_level(logging.INFO):
+        fault(world, patched)
+        out = _apply(world, plan)
+    assert (out["ok"], out["failed"], out["repaired"]) == (False, [{"id": NODE, "reason": reason}], [])
+    assert _dump(world) == before
+    assert SECRET not in json.dumps(out) and SECRET not in caplog.text
+    assert _apply(world, _plan(world))["ok"], "같은 계획을 다시 실행하면 끝난다"
+
+
+@pytest.mark.parametrize("inject", [DEFECTS["document_missing"][0], _document_space], ids=["write", "delete"])
+def test_a_failed_index_write_is_not_committed(world, monkeypatch, inject):
+    """문서는 쓰거나 지웠지만 색인이 되돌아간 상태를 확정하지 않는다."""
+    inject(world)
+    _reindex(world)
+    before = _dump(world)
+    plan = _plan(world)
+    real = bm25.reindex_key
+    with monkeypatch.context() as patched:
+        patched.setattr(bm25, "reindex_key", lambda *a, **k: (_ for _ in ()).throw(ValueError("x")))
+        out = _apply(world, plan)
+    assert bm25.reindex_key is real
+    assert out["failed"] == [{"id": NODE, "reason": "bm25_not_consistent"}]
+    assert _dump(world) == before
+
+
+def _recreate_pack(world: World) -> None:
+    """같은 이름의 팩을 지웠다가 다시 만든 상태. 세대가 다르다."""
+    [row] = world.run("sql", "SELECT * FROM packs WHERE pack_id = ?", (B,))
+    names = [column[1] for column in world.run("sql", "PRAGMA table_info(packs)")]
+    values = dict(zip(names, row, strict=True)) | {"incarnation": "0" * 32}
+    world.run("sql", "DELETE FROM packs WHERE pack_id = ?", (B,))
+    world.run("sql", f"INSERT INTO packs({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+              tuple(values.values()))
+
+
+CHANGES = {
+    "edge": lambda w: w.run("graph", "DELETE FROM graph_edges WHERE to_id = ?", (NODE,)),
+    "graph": lambda w: w.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.name', 'new') "
+                                      "WHERE node_id = ?", (NODE,)),
+    "document": lambda w: w.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.name', 'new') "
+                                        "WHERE node_id = ?", (NODE,)),
+    "pack": lambda w: w.run("sql", "UPDATE packs SET status = 'partial' WHERE pack_id = ?", (B,)),
+    "incarnation": _recreate_pack,
+    "embedding": lambda w: w.run("graph", f"UPDATE {VEC} SET embedding = zeroblob(length(embedding)) "
+                                          "WHERE node_id = ?", (NODE,)),
+}
+
+
+@pytest.mark.parametrize("name", CHANGES)
+def test_a_change_after_the_plan_stops_the_repair(world, monkeypatch, name):
+    """계획의 근거가 바뀌면 쓰지 않는다. 새 계획은 지문이 다르고, 백업 뒤의 변화는 잠금 안에서 잡는다."""
+    _document_owner(world)
+    _own_edge(world, A)
+    approved = _plan(world)
+    assert len(approved.actions) == 1
+    import opencrab.stores.backup as backup
+
+    real = backup.backup_single_root
+
+    def change_after_backup(*args, **kwargs):
+        outcome = real(*args, **kwargs)
+        CHANGES[name](world)
+        return outcome
+
+    with monkeypatch.context() as patched:
+        patched.setattr(backup, "backup_single_root", change_after_backup)
+        out = _apply(world, approved)
+    assert out["failed"] == [{"id": NODE, "reason": "changed"}] and out["repaired"] == []
+    new = _plan(world)
+    assert new.sha256 != approved.sha256
+    with pytest.raises(admin.AdminError, match="plan_changed"):
+        _apply(world, new, sha=approved.sha256)
+
+
+def _events(caplog) -> list[dict[str, Any]]:
+    return [event for event in (json.loads(record.message) for record in caplog.records
+                                if record.name == "opencrab.pack.repair") if event["event"] == "pack_repair"]
+
+
+def test_backup_failure_writes_nothing(world, caplog):
+    """없는 백업 폴더에서는 아무 행도 바꾸지 않는다. 경로는 결과와 로그에 없다."""
+    _graph_missing(world)
+    before = _dump(world)
+    plan = _plan(world)
+    missing = world.backups / "no-such-folder"
+    with caplog.at_level(logging.INFO):
+        result = _cli(world, "--all", "--apply", "--plan-sha256", plan.sha256, "--backup-to", str(missing))
+    out = json.loads(result.stdout)
+    assert result.exit_code == 1 and out["error"] == "backup_failed"
+    assert "no-such-folder" not in result.output + caplog.text
+    assert _dump(world) == before
+    assert [event["phase"] for event in _events(caplog)] == ["start", "failed"]
+
+
+def test_rows_left_after_the_apply_are_not_a_success(world, monkeypatch):
+    """적용한 뒤 다시 계획해 고칠 행이 남았거나 계획하지 못하면 성공으로 끝나지 않는다."""
+    _registry_type(world)
+    from opencrab.stores.sql_store import shared_write_unit
+
+    late, plan = f"{A}-e0", _plan(world)
+    real = repair._apply_all
+
+    def then_break(settings, principal, stores, approved, out):
+        real(settings, principal, stores, approved, out)
+        with shared_write_unit(stores.sql) as conn:
+            conn.execute("UPDATE ontology_nodes SET node_type = 'Topic' WHERE node_id = ?", (late,))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(repair, "_apply_all", then_break)
+        out = _apply(world, plan)
+    assert (out["ok"], out["repaired"], out["failed"], out["remaining"]) == (False, [NODE], [], [late])
+
+    def refuse(*args, **kwargs):
+        raise admin.AdminError("store_unreadable", "x")
+
+    plan = _plan(world)
+    with monkeypatch.context() as patched:
+        patched.setattr(repair, "plan", refuse)
+        out = _apply(world, plan)
+    assert (out["ok"], out["repaired"], out["remaining"]) == (False, [late], None) and out["backup"]
+    assert _plan(world).actions == []
+
+
+def test_events_share_one_run_id(world, monkeypatch, caplog):
+    """시작과 끝은 응답과 같은 식별자를 쓴다. 중단은 취소로 남고 끝난 id는 온전하다."""
+    _registry_type(world)
+    world.run("sql", "UPDATE ontology_nodes SET node_type = 'Topic' WHERE node_id = ?", (f"{A}-e0",))
+    plan = _plan(world)
+    real = repair._apply_one
+
+    def interrupt(action, *args):
+        if action.rows.node_id == NODE:
+            raise KeyboardInterrupt
+        real(action, *args)
+
+    with monkeypatch.context() as patched, caplog.at_level(logging.INFO):
+        patched.setattr(repair, "_apply_one", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            _apply(world, plan)
+    assert [(event["phase"], event["repaired"]) for event in _events(caplog)] == [("start", 0), ("cancelled", 1)]
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        out = _apply(world, _plan(world))
+    assert out["repaired"] == [NODE]
+    assert {event["run_id"] for event in _events(caplog)} == {out["run_id"]}
+    assert [event["phase"] for event in _events(caplog)] == ["start", "completed"]
+    assert NODE not in caplog.text
+    caplog.clear()
+    sets = sorted(world.backups.iterdir())
+    with caplog.at_level(logging.INFO):
+        out = _apply(world, _plan(world))
+    assert (out["ok"], out["repairs"], out["backup"]) == (True, [], None), "고칠 것이 없는 적용"
+    assert sorted(world.backups.iterdir()) == sets
+    assert [(event["phase"], event["run_id"]) for event in _events(caplog)] == [
+        ("start", out["run_id"]), ("completed", out["run_id"])]
+
+
+# ---------------------------------------------------------------------------
+# 표면
+# ---------------------------------------------------------------------------
+
+
+def _cli(world: World, *args: str):
+    from opencrab import auth, cli, config
+
+    world.monkeypatch.setattr(config, "get_settings", lambda: world.settings)
+    world.monkeypatch.setattr(cli, "get_settings", lambda: world.settings, raising=False)
+    world.monkeypatch.setattr(auth, "require_local_principal", lambda *a, **k: world.principal)
+    return CliRunner().invoke(cli.main, ["packs", "repair-rows", *args])
+
+
+def test_cli_plans_then_applies_the_approved_plan(world):
+    _graph_missing(world)
+    _registry_type(world)
+    planned = _cli(world, "--all")
+    assert planned.exit_code == 0, planned.output
+    plan = json.loads(planned.stdout)
+    assert plan["mode"] == "plan" and SECRET not in planned.output
+    refused = _cli(world, "--all", "--apply", "--plan-sha256", "0" * 64, "--backup-to", str(world.backups))
+    assert refused.exit_code == 1 and json.loads(refused.stdout)["error"] == "plan_changed"
+    done = _cli(world, "--all", "--apply", "--plan-sha256", plan["plan_sha256"], "--backup-to", str(world.backups))
+    assert done.exit_code == 0, done.output
+    assert json.loads(done.stdout)["repaired"] == [NODE] and SECRET not in done.output
+    assert json.loads(done.stdout)["remaining"] == []
+    assert _hits(world.audit()) == {}
+
+
+def test_cli_refuses_incomplete_options_and_other_layouts(world):
+    for args in ((), (A, "--all"), ("--all", "--apply"), ("--all", "--plan-sha256", "x"),
+                 ("--all", "--apply", "--plan-sha256", "x")):
+        assert _cli(world, *args).exit_code == 2, args
+    five = world.settings.model_copy(update={"single_sqlite_file": ""})
+    with pytest.raises(admin.AdminError, match="unsupported_backend"):
+        repair.plan(five, world.principal, None)

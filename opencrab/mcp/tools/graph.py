@@ -590,9 +590,8 @@ def ontology_list_nodes(
     )
     # export_nodes returns [{"props": dict, "labels": [str]}, ...]
     # normalise to a stable shape. The space check below is now redundant
-    # with the backend's own filter (kept as cheap defense-in-depth, same
-    # spirit as _expand()'s redundant pack_set check in
-    # _sql_graph_base.py) rather than load-bearing.
+    # with the backend's own filter (kept as cheap defense-in-depth) rather
+    # than load-bearing.
     nodes: list[dict[str, Any]] = []
     for item in raw:
         props = item.get("props") or {}
@@ -661,9 +660,10 @@ def ontology_list_edges(
     The scoped predicate requires BOTH endpoints to be in the caller's
     readable set (plus the edge's own pack_id, when it has one) -- an edge
     row carries both endpoints' full properties, so one unreadable endpoint
-    would disclose that node. ``export_edges``'s OR-any-endpoint matching,
-    which also accepted caller-written ``source``/``source_id``, remains for
-    pack export and is not an access decision.
+    would disclose that node. ``export_edges`` matches an edge when any ONE
+    of the endpoints' ``pack_id``/``source`` or the edge's own ``pack_id``
+    matches. A caller can write ``source``, so that match is not an access
+    decision.
     """
     from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
     from opencrab.pack.read_scope import narrow

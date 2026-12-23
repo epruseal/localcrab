@@ -37,22 +37,27 @@ NOT_CANDIDATE_RESPONSE_SHAPE = {"classification": "not_candidate", "axes": None}
 
 
 class _FakeVec:
-    """Minimal chroma-shaped double for ``_vec_backend``'s dispatch
-    (``opencrab.pack.fork``): ``available=True`` plus a ``._collection``
-    exposing ``.get(where=..., limit=..., include=...)``.
+    """Minimal vector-store double for ``_vec_backend``'s dispatch
+    (``opencrab.pack.fork``): ``available=True`` plus a ``_conn`` whose
+    ``execute()`` answers the pack count. ``calls`` counts the queries."""
 
-    A bare ``MagicMock()`` is NOT safe here: ``_vec_backend`` picks its
-    backend kind off ``getattr(vec, "_conn", None)`` truthiness first, and
-    an unconfigured ``MagicMock`` auto-vivifies ``._conn`` as a truthy
-    child mock -- which ``_vec_backend`` would then misread as the "sql"
-    backend kind, silently skipping the "chroma" branch (and this test's
-    ``.get`` configuration) entirely.
-    """
+    available = True
+    _table = "vectors_kure"
 
-    def __init__(self, ids: list[str] | None = None):
-        self.available = True
-        self._collection = MagicMock()
-        self._collection.get.return_value = {"ids": list(ids or [])}
+    def __init__(self, count: int = 0, error: Exception | None = None):
+        self._conn = self
+        self._count = count
+        self._error = error
+        self.calls = 0
+
+    def execute(self, _sql, _params):
+        self.calls += 1
+        if self._error is not None:
+            raise self._error
+        return self
+
+    def fetchone(self):
+        return (self._count,)
 
 
 @pytest.fixture
@@ -92,7 +97,7 @@ def _assert_zero_backend_calls(ctx):
     ctx["neo4j"].count_exported_edges_scoped.assert_not_called()
     ctx["mongo"].count_sources_scoped.assert_not_called()
     ctx["mongo"].count_nodes_scoped.assert_not_called()
-    ctx["chroma"]._collection.get.assert_not_called()
+    assert ctx["chroma"].calls == 0
 
 
 class TestAuthorizationBoundaryUniformResponse:
@@ -132,7 +137,7 @@ class TestAuthorizationBoundaryUniformResponse:
         ctx["neo4j"].count_exported_edges_scoped.return_value = 0
         ctx["mongo"].count_sources_scoped.return_value = 0
         ctx["mongo"].count_nodes_scoped.return_value = 0
-        ctx["chroma"] = _FakeVec([])
+        ctx["chroma"] = _FakeVec()
         result = _call(sql, ctx, ALICE, "bob-public")
         assert result["axes"] is not None
         assert result["classification"] == "confirmed_empty"
@@ -165,7 +170,7 @@ class TestAuthorizationBoundaryUniformResponse:
         ctx["neo4j"].count_exported_edges_scoped.return_value = 0
         ctx["mongo"].count_sources_scoped.return_value = 0
         ctx["mongo"].count_nodes_scoped.return_value = 0
-        ctx["chroma"] = _FakeVec([])
+        ctx["chroma"] = _FakeVec()
         result = _call(sql, ctx, ALICE, "alice-private")
         assert result["axes"] is not None
 
@@ -184,7 +189,7 @@ class TestEndToEndResponseShape:
         ctx["neo4j"].count_exported_edges_scoped.return_value = 2
         ctx["mongo"].count_sources_scoped.return_value = 1
         ctx["mongo"].count_nodes_scoped.return_value = 1
-        ctx["chroma"] = _FakeVec(["v1"])
+        ctx["chroma"] = _FakeVec(1)
         result = _call(sql, ctx, ALICE, "alice-pack")
         assert result["classification"] == "not_candidate"
         assert result["axes"]["graph_nodes"] == {"state": "known", "count": 5}
@@ -197,7 +202,7 @@ class TestEndToEndResponseShape:
         ctx["neo4j"].count_exported_edges_scoped.return_value = 0
         ctx["mongo"].count_sources_scoped.return_value = 3
         ctx["mongo"].count_nodes_scoped.return_value = 0
-        ctx["chroma"] = _FakeVec([])
+        ctx["chroma"] = _FakeVec()
         result = _call(sql, ctx, ALICE, "alice-pack")
         assert result["classification"] == "content_residue"
         assert result["axes"]["doc_sources"] == {"state": "known", "count": 3}
@@ -210,17 +215,17 @@ class TestEndToEndResponseShape:
         ctx["neo4j"].count_exported_edges_scoped.return_value = 0
         ctx["mongo"].count_sources_scoped.return_value = 0
         ctx["mongo"].count_nodes_scoped.side_effect = RuntimeError("mongo down")
-        ctx["chroma"] = _FakeVec([])
+        ctx["chroma"] = _FakeVec()
         result = _call(sql, ctx, ALICE, "alice-pack")
         assert result["classification"] == "incomplete_observation"
         assert result["axes"]["doc_nodes"] == {"state": "unknown", "count": None}
 
-    def test_live_vector_get_failure_returns_incomplete_observation(self, sql):
+    def test_live_vector_count_failure_returns_incomplete_observation(self, sql):
         """An initialized vector backend can fail after authorization.
 
-        The real diagnostic counter reaches the Chroma-shaped collection's
-        ``.get()`` call. The tool still returns a diagnostic result instead
-        of propagating the backend exception.
+        The real diagnostic counter reaches the backend's count query. The
+        tool still returns a diagnostic result instead of propagating the
+        backend exception.
         """
         ensure_test_user(sql, "alice")
         create_pack(sql, "alice", "alice-pack")
@@ -229,12 +234,11 @@ class TestEndToEndResponseShape:
         ctx["neo4j"].count_exported_edges_scoped.return_value = 0
         ctx["mongo"].count_sources_scoped.return_value = 0
         ctx["mongo"].count_nodes_scoped.return_value = 0
-        ctx["chroma"] = _FakeVec([])
-        ctx["chroma"]._collection.get.side_effect = RuntimeError("chroma connection lost")
+        ctx["chroma"] = _FakeVec(error=RuntimeError("vector connection lost"))
 
         result = _call(sql, ctx, ALICE, "alice-pack")
 
         assert result["axes"]["vectors"] == {"state": "unknown", "count": None}
         assert result["classification"] == "incomplete_observation"
-        ctx["chroma"]._collection.get.assert_called_once()
+        assert ctx["chroma"].calls == 1
 

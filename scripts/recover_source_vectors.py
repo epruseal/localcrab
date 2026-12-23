@@ -23,8 +23,7 @@ from opencrab.auth import Principal, principal_scope, require_local_principal
 from opencrab.locking import write_lock
 from opencrab.pack.write_gate import authorize
 from opencrab.stores._graph_common import decode_properties
-from opencrab.stores._vector_base import slot_owner
-from opencrab.stores.chroma_store import _sanitize_metadata
+from opencrab.stores._vector_base import sanitize_metadata, slot_owner
 
 MANIFEST_VERSION = 1
 
@@ -75,11 +74,11 @@ def _digest(value: Any) -> str:
 
 
 def _target_digest(source: SourceRow) -> str:
-    return _digest({"text": source.text, "metadata": _sanitize_metadata(source.metadata)})
+    return _digest({"text": source.text, "metadata": sanitize_metadata(source.metadata)})
 
 
 def _vector_digest(row: dict[str, Any]) -> str:
-    return _digest({"text": row.get("document"), "metadata": _sanitize_metadata(row.get("metadata") or {})})
+    return _digest({"text": row.get("document"), "metadata": sanitize_metadata(row.get("metadata") or {})})
 
 
 def read_approved(path: Path) -> tuple[list[str], str, str]:
@@ -221,8 +220,8 @@ def plan(
 
 def verify_current_target(vector: Any, ident: str, source: SourceRow, pack_id: str) -> dict[str, Any]:
     row, _digest_value = checked_vector(vector, ident, pack_id)
-    metadata = _sanitize_metadata(source.metadata)
-    if row.get("document") != source.text or _sanitize_metadata(row["metadata"]) != metadata:
+    metadata = sanitize_metadata(source.metadata)
+    if row.get("document") != source.text or sanitize_metadata(row["metadata"]) != metadata:
         raise RecoveryError("vector readback does not match source target")
     verifier = getattr(vector, "verify_recovery_row", None)
     if not callable(verifier):
@@ -311,7 +310,7 @@ def apply(
                 raise RecoveryError("approved source or vector changed after dry-run")
             target["state"] = "written"
             write_manifest(manifest_path, manifest)
-            metadata = _sanitize_metadata(source.metadata)
+            metadata = sanitize_metadata(source.metadata)
             _event(event, "upsert")
             vector.upsert_texts(texts=[source.text], ids=[target["id"]], metadatas=[metadata])
             verify_current_target(vector, target["id"], source, pack_id)

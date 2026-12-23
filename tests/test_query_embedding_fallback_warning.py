@@ -74,7 +74,7 @@ def _ef(
 
 def _store(ef: ResilientEmbeddingFunction, before: Any = None, after: Any = None) -> MagicMock:
     """Vector store double that embeds the question in the caller's thread,
-    as the sqlite-vec, pgvector and Chroma stores do."""
+    as the sqlite-vec and pgvector stores do."""
     store = MagicMock()
     store.available = True
 
