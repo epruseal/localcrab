@@ -3642,6 +3642,18 @@ def load_nodes_incremental(
     # 판정 노드(정확히 목표 상태)도 스윕이 놓치지 않는다.
     file_types: dict[str, str] = {}
 
+    def _drop_space(other_space: str, node_id: str) -> bool:
+        """노드가 떠난 space 의 등록부 행과 doc 행을 지운다. doc 행을 지웠으면 True 다(#1140).
+
+        등록부 행을 먼저 지운다. 실패하면 doc 행이 남아 다음 증분이 `doc_node_spaces` 로 다시 시도한다.
+        """
+        with write_unit():
+            sql.unregister_node(other_space, node_id)
+            deleted = docs.delete_node_doc(other_space, node_id)
+            if deleted:
+                record_pack_write(sql, pack_name, ingested=False, row=pack_row)
+        return deleted
+
     def _cleanup_stale_doc_spaces(
         node_id: str, space: str, already_deleted_spaces: frozenset[str] = frozenset(),
     ) -> None:
@@ -3661,10 +3673,7 @@ def load_nodes_incremental(
         stale = doc_node_spaces.get(node_id, set()) - {space} - already_deleted_spaces
         for other_space in stale:
             try:
-                with write_unit():
-                    ok_del = docs.delete_node_doc(other_space, node_id)
-                    if ok_del:
-                        record_pack_write(sql, pack_name, ingested=False, row=pack_row)
+                ok_del = _drop_space(other_space, node_id)
             except Exception as exc:
                 cleanup_err += 1
                 if shared is not None:
@@ -3924,10 +3933,8 @@ def load_nodes_incremental(
                     # 필요하게 만들었다.
                     if stale_typed[1] != space:
                         try:
-                            with write_unit():
-                                if docs.delete_node_doc(stale_typed[1], node_id):
-                                    already_deleted_spaces = frozenset({stale_typed[1]})
-                                    record_pack_write(sql, pack_name, ingested=False, row=pack_row)
+                            if _drop_space(stale_typed[1], node_id):
+                                already_deleted_spaces = frozenset({stale_typed[1]})
                         except Exception as exc:
                             cleanup_err += 1
                             if shared is not None:

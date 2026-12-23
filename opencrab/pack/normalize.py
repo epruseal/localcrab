@@ -299,12 +299,17 @@ def resolve_node_space_type(space: str, node_type: str) -> tuple[str, str]:
 
     순서가 계약이다:
       1. 설치한 스키마 팩의 타입이면 NODE_TYPE_OVERRIDE 를 쓰지 않는다(#1088)
-      2. 그 밖에는 NODE_TYPE_OVERRIDE 명시 매핑이 먼저다
-      3. 그 space 의 타입이 아니면 space 기반 fallback → skip 방지
+      2. 문법이 그 타입에 정한 space 를 적은 노드의 space 는 바꾸지 않는다(#1140). evidence/TextUnit 이
+         그렇다. space 가 그대로인 매핑(concept/Entity → Concept)은 쓴다
+      3. 그 밖에는 NODE_TYPE_OVERRIDE 명시 매핑이 먼저다
+      4. 그 space 의 타입이 아니면 space 기반 fallback → skip 방지
          (미등록 타입, 그리고 subject/Document 처럼 다른 space 전용인 타입)
     """
     if node_type in NODE_TYPE_OVERRIDE and installed_schema(node_type) is None:
-        space, node_type = NODE_TYPE_OVERRIDE[node_type]
+        mapped, own = NODE_TYPE_OVERRIDE[node_type], space_for_node_type(node_type)
+        # space 가 없는 행에서 문법에 없는 타입의 own 도 None 이다. 둘을 같다고 보지 않는다
+        if own is None or own != space or mapped[0] == space:
+            space, node_type = mapped
     if space_for_node_type(node_type) != space:
         return SPACE_DEFAULT_TYPE.get(space, (space, node_type))
     return space, node_type

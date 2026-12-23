@@ -890,6 +890,12 @@ def test_delete_prefix_interrupt_matches_modes_and_reexecution_recovers(tmp_path
         finally:
             env.close()
     assert prefixes[0] == prefixes[1]
+    if site == "node_old_doc":
+        # 떠난 공간의 등록부 행은 문서 행과 한 단위로 먼저 지운다(#1140). 단일 파일은 함께 되돌리고,
+        # 다섯 파일은 등록부 행만 없어진다. 문서 행이 남아 다음 증분이 다시 지운다.
+        five, single = (state.pop("ontology_nodes") for state in prefix_states)
+        assert set(five) < set(single)
+        assert [(row["space"], row["node_id"]) for row in map(dict, set(single) - set(five))] == [("resource", "n1")]
     assert prefix_states[0] == prefix_states[1]
     assert rerun_results[0] == rerun_results[1]
     assert final_results[0] == final_results[1]

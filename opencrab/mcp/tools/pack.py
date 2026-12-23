@@ -37,6 +37,7 @@ from opencrab.pack.write_gate import (
     REJECT_RESERVED_ID,
     REJECT_SOURCE_INPUT,
     EdgeSpaceMismatchError,
+    IdentityWriteRejectedError,
     RelationLimitError,
     derived_conflict_message,
     edge_identity_conflict,
@@ -831,6 +832,16 @@ def _ingest_into_pack(
             logger.warning(
                 "_ingest_into_pack: edge identity conflict for %s -> %s",
                 item.get("from_id", "?"), item.get("to_id", "?"),
+            )
+        except IdentityWriteRejectedError as exc:
+            # #353: the text names the endpoint of the request and tells the rule. It never names the other pack.
+            edge_errors.append(
+                f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
+                f"{client_error_text('_ingest_into_pack', exc)}"
+            )
+            logger.warning(
+                "_ingest_into_pack: edge refused for %s -> %s (%s)",
+                item.get("from_id", "?"), item.get("to_id", "?"), type(exc).__name__,
             )
         except (EdgeSpaceMismatchError, RelationLimitError) as exc:
             # #1103, #1093: both endpoints passed the owner check, so the text can name their spaces and edges.
