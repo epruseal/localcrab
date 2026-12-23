@@ -395,7 +395,7 @@ v1의 digest는 판본 표만 넣어 개정본 노드 속성의 변화를 놓쳤
 
 판본 표를 백엔드 사이에서 옮기는 경로는 지원하지 않는다(I-14).
 
-- 기존 `scripts/migrate_sqlite_to_pg.py`(`docs/migrations.md` 7절)는 `--only doc,sql,vector`만 지원하고 그래프 적용과 단일 파일 배치를 받지 않는다. 그래서 단일 SQLite 배치를 PostgreSQL로 옮기는 지원 경로는 지금도 없다.
+- 기존 `scripts/migrate_sqlite_to_pg.py`(`docs/migrations.md` 7절)는 `--only doc,sql,vector`만 지원하고 그래프 적용을 받지 않는다. 단일 파일 배치는 #973부터 받는다. 판본 표가 있으면 받지 않는다.
 - 판본 표가 있는 저장소에서는 이 도구와 다른 이관, 병합 도구가 시작 전에 거부한다(`version_migration_unsupported`, #808 계약 10.4절).
 - 판본 저장소를 재적재로 다른 백엔드에 다시 만드는 것은 이동으로 보지 않는다. 기록 축의 이력(정정, 철회, 이전 기록 시각)이 사라지기 때문이다. 이력을 보존하는 이동이 필요하면 서버 내부 복사 경로(T-02)를 별도 이슈로 설계한다.
 

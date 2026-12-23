@@ -59,7 +59,7 @@ opencrab serve
 | SQL | SQLStore (SQLite) | `single.db` | `opencrab.db` |
 | 사용량 | SQLStore (SQLite) | `billing.db` | `billing.db` |
 
-`opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 데이터 폴더에 이 제품의 DB 파일이 없으면 단일 파일로 시작한다. 이미 다섯 파일이 있는 폴더는 그대로 쓴다. `opencrab storage import`가 그 폴더를 단일 파일로 바꾼다. `VECTOR_BACKEND=pgvector`처럼 단일 파일을 쓸 수 없는 설정은 다섯 파일로 시작한다. 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없고, PostgreSQL 이관 도구는 아직 단일 파일을 읽지 않는다. PostgreSQL을 쓸 계획이면 처음부터 그 설정으로 시작한다.
+`opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 데이터 폴더에 이 제품의 DB 파일이 없으면 단일 파일로 시작한다. 이미 다섯 파일이 있는 폴더는 그대로 쓴다. `opencrab storage import`가 그 폴더를 단일 파일로 바꾼다. `VECTOR_BACKEND=pgvector`처럼 단일 파일을 쓸 수 없는 설정은 다섯 파일로 시작한다. 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없다. 저장소 전체를 PostgreSQL로 옮기는 절차는 [docs/migrations.md](./docs/migrations.md) 7절에 있다.
 
 **단일 파일 배치:** graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. `LOCAL_DATA_DIR`이 단일 root이면 스스로 알아보므로 `SINGLE_SQLITE_FILE`은 비워 두어도 된다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=sqlite`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 명령은 `opencrab packs delete`이고 MCP와 REST 삭제 도구는 없다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
 

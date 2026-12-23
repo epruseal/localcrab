@@ -375,7 +375,7 @@
 - 백필과 메타데이터 재작성(`packs backfill-pack-id`, `scripts/backfill_*`, `migrate_pack_ownership`)은 판본 소유 id를 건너뛰고 수를 보고한다. 보호 행의 `pack_id` 밖 키 변경은 트리거가 거부하기 때문이다. `packs backfill-pack-id`의 수는 출력의 `version_owned_skipped`다(#686).
 - 정리와 복구 도구(`cleanup_*`, `repair_*`, `recover_*`, `source-fts-orphans`)는 판본 소유 행을 지우지 않는다. 사건 기록의 잡음을 치우려면 `retract`를 쓴다. 이력은 남는다.
 - 색인 재구축(`bm25-index backfill`, `drop`, `rebuild`)은 파생 색인이므로 보호 원천에서 다시 만든다(#807 모델 8.1절).
-- 판본 표를 모르는 이관과 병합 도구(`merge_sqlite_stores`, `migrate_sqlite_to_pg`, `migrate_graph_identity`)는 판본 표가 있는 저장소에서 시작 전에 거부한다(`version_migration_unsupported`). 판본 표를 옮기는 방법은 #811이 정한다. 지금 이 세 도구는 단일 SQLite 파일을 열기 전에 거부한다(`reject_single_root`, `reject_unmanaged_single_file`, 병합 원본의 단일 스키마 거부, 공유 연결 없는 그래프 저장소의 비가용). 판본 표는 단일 SQLite에만 생기므로(S-09) 판본 표가 있는 저장소에는 닿지 않는다. 단일 SQLite를 받는 이관 도구를 더할 때 `version_migration_unsupported` 검사를 함께 넣는다.
+- 판본 표를 모르는 이관과 병합 도구(`merge_sqlite_stores`, `migrate_sqlite_to_pg`, `migrate_graph_identity`)는 판본 표가 있는 저장소에서 시작 전에 거부한다(`version_migration_unsupported`). 판본 표를 옮기는 방법은 #811이 정한다. `migrate_sqlite_to_pg`는 단일 SQLite 파일을 원본으로 받고, 판본 표가 있으면 대상에 접속하기 전에 거부한다(#973). 나머지 두 도구는 단일 SQLite 파일을 열기 전에 거부한다(`reject_single_root`, `reject_unmanaged_single_file`, 병합 원본의 단일 스키마 거부, 공유 연결 없는 그래프 저장소의 비가용). 판본 표는 단일 SQLite에만 생기므로(S-09) 이 두 도구는 판본 표가 있는 저장소에 닿지 않는다. 단일 SQLite를 받는 도구를 더할 때는 `version_migration_unsupported` 검사를 함께 넣는다.
 
 ## 11. 팩 삭제, 이동, fork
 
