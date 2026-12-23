@@ -325,7 +325,8 @@ def test_updated_at_order(world, monkeypatch):
     assert world.list(order_by="$updated_at", limit=0, **packs)["total"] == 8
     assert world.ids(order_by="$updated_at", space="concept") == ["other-space"]
     assert world.ids(order_by="$updated_at", space="resource", **packs) == [i for i in newest if i != "other-space"]
-    assert world.ids(order_by="$updated_at", where={"node_type": "LogEntry"}) == []
+    chosen = world.list(order_by="$updated_at", where={"id": "c-old"}, limit=1)
+    assert ([n["node_id"] for n in chosen["nodes"]], chosen["total"]) == (["c-old"], 1)
     # The rows are those of the ordinary list.
     plain = {n["node_id"]: n for n in world.list()["nodes"]}
     assert world.list(order_by="$updated_at", **packs)["nodes"] == [plain[i] for i in newest]
