@@ -31,7 +31,7 @@ from typing import Any
 
 import numpy as np
 
-from opencrab.ontology.text_cues import JOINED_WEIGHT, names_before_particles
+from opencrab.ontology.text_cues import names_before_particles
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
@@ -44,6 +44,8 @@ B = 0.75
 # binary, so weight * count is exact, and the formula stays in its linear part
 # for every count that a row can hold.
 INVERT_WEIGHT = 2.0 ** -30
+# The share of a name with its particle ("ZX90R에서") when the query also has the name alone (#1062).
+JOINED_PHRASE_WEIGHT = 0.7
 # Largest distance from an integer that the inverted count may have. The
 # relative error of the inversion is a few ulp, so the absolute error stays far
 # below this value for counts up to about 10**9.
@@ -286,7 +288,7 @@ def phrases(query: str) -> list[tuple[str, float]]:
     names = names_before_particles(query or "")
     joined = {token for token, _name in names}
     tokens = re.findall(r"\w+", query or "", flags=re.UNICODE)
-    return [(f'"{token}"', JOINED_WEIGHT if token in joined else 1.0) for token in tokens] + [
+    return [(f'"{token}"', JOINED_PHRASE_WEIGHT if token in joined else 1.0) for token in tokens] + [
         (f'"{name}"', 1.0) for _token, name in names]
 
 

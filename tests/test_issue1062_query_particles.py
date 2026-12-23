@@ -214,6 +214,12 @@ CASES = {
     "a particle on the other name": (
         {"right": "ZX90R 부품 교체", **{f"s{i}": f"OpenCrab {w}" for i, w in enumerate(["소개", "설치", "요금", "후기"])},
          "j": "OpenCrab에서 보기", **OTHERS}, "OpenCrab에서 ZX90R 부품 교체"),
+    # 조사가 붙은 꼴마다 이름 하나의 몫을 주면, 꼴이 여섯인 글이 나머지 낱말이 맞는 글을 이긴다.
+    "a name with many particles": (
+        {"right": "배포 실패 사례 바다 사과 나무 가방", "name": "Docker 안내",
+         **{f"s{i}": " ".join(f"Docker{p} 바다" for p in ("는", "를", "의", "로", "가", "와")) for i in range(3)},
+         **{f"w{i}": f"{w} 모음" for i, w in enumerate(["원인", "정리", "배포", "실패"])},
+         **{f"b{i}": f"표지 {i} 쪽" for i in range(40)}}, "Docker에서 배포 실패 원인 정리"),
     "a lesson number": ({"right": "한국어 3과 본문", "a": "한국어 3 단원", "b": "한국어 5과 본문"}, "한국어 3과"),
     "a year": ({"right": "건축 허가 기준 변경", **{f"s{i}": f"2024 {w}" for i, w in enumerate(["소개", "설치", "요금"])}, **OTHERS},
                "2024부터 건축 허가 기준 변경"),
