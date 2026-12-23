@@ -568,12 +568,18 @@ def test_restore_refuses_a_recovery_set_without_source_tables(tmp_path, monkeypa
 # ---------------------------------------------------------------------------
 
 
-def test_bench_tool_refuses_a_published_root(tmp_path, monkeypatch):
+@pytest.mark.parametrize("linked", [False, True], ids=["direct", "symlink"])
+def test_bench_tool_refuses_a_published_root(tmp_path, monkeypatch, linked):
     from scripts.qa.bench_versioned_search import World
 
     built = _authorized_and_pointed(tmp_path, monkeypatch)
     _drop(built.root, "doc_nodes")
     before = _schema(built.root)
+    path = built.root / "single.db"
+    if linked:  # 다른 폴더의 심볼릭 링크로 열어도 거부한다.
+        (tmp_path / "copy").mkdir()
+        path = tmp_path / "copy" / "single.db"
+        path.symlink_to(built.root / "single.db")
     with pytest.raises(RuntimeError, match="test copies only"):
-        World(built.root / "single.db", ann=False)
+        World(path, ann=False)
     assert _schema(built.root) == before
