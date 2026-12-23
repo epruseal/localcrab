@@ -61,6 +61,9 @@ class PackInfo:
     keywords: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    # The registry row holds the pack id as the title (#1119). ``title`` is then the one of the manifest
+    # or the anchor, or "". ``score_pack`` still counts the words of the id as title words.
+    id_is_title: bool = False
 
     @property
     def has_manifest(self) -> bool:
@@ -86,7 +89,7 @@ def _read_manifest(manifest_path: Path) -> dict[str, Any] | None:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
-    except (json.JSONDecodeError, OSError) as exc:
+    except (ValueError, OSError) as exc:  # not JSON, or not UTF-8
         logger.warning("Failed to read manifest %s: %s", manifest_path, exc)
         return None
     if not isinstance(manifest, dict):
@@ -389,6 +392,8 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
             matched.append(f"source:{pack.source_label}")
 
     title_tokens = _tokens(pack.title)
+    if pack.id_is_title:
+        title_tokens |= _tokens(pack.pack_id)
     overlap_title = q_long & title_tokens
     if overlap_title:
         score += 5.0 * len(overlap_title)
@@ -662,7 +667,7 @@ def build_candidate_registry(
     for row in sql_rows:
         pack_id = row["pack_id"]
         fs = fs_by_id.get(pack_id)
-        title = registry_title(row) or (fs.title if fs else "") or ""
+        title = registry_title(row) or (fs.title.strip() if fs else "")
         description = row.get("description") or (fs.description if fs else "") or ""
         registry.append(
             PackInfo(
@@ -678,6 +683,7 @@ def build_candidate_registry(
                 keywords=list(fs.keywords) if fs else [],
                 tags=list(fs.tags) if fs else [],
                 raw=dict(fs.raw) if fs else {},
+                id_is_title=bool((row.get("title") or "").strip()) and not registry_title(row),
             )
         )
     return registry

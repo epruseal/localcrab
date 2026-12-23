@@ -190,7 +190,7 @@ def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
     """Return the owner flag and the three times that every pack list shows (#504).
 
     ``ingested_at`` is the last write that put content in. ``updated_at`` is the last change of
-    any kind: content in, content out, status or visibility. The id of the owner is not here,
+    any kind: content in, content out, status, visibility, title or description. The id of the owner is not here,
     because a list also shows public packs of other users.
     """
     return {

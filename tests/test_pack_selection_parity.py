@@ -113,6 +113,24 @@ def test_list_and_auto_pack_agree_on_the_top_pack(world, pack, query):
     assert listed[:1] == auto
 
 
+@pytest.mark.parametrize("anchor", [None, {"title": "의료법 모음"}])
+def test_the_words_of_an_id_that_is_the_title_still_find_the_pack(world, anchor):
+    """등록부의 제목이 id면 id의 낱말 일부로도 찾는다(#1119). 앵커의 제목은 거기에 더해진다."""
+    _pack(world, "medical-law-kr", title="medical-law-kr", anchor=anchor)
+    _pack(world, "medical-law-jp", title="Other words")  # 대조군. 제목이 따로 있으면 id의 일부는 세지 않는다.
+    want = [("medical-law-kr", 10.0, ["law", "medical"])]
+    assert _listed(world, "medical law") == _auto_top(world, "medical law") == want
+    found = [p for p, _score, _matched in _auto_top(world, "의료법 모음")]
+    assert found == (["medical-law-kr"] if anchor else [])
+
+
+def test_a_manifest_that_is_not_utf8_leaves_the_other_manifests(world):
+    _pack(world, "p-one", manifest={"title": "x"})
+    _pack(world, "p-two", manifest={"title": "Lighthouse keeper log"})
+    (world.dir / "packs" / "p-one" / "stage" / "manifest.json").write_bytes(b'{"title": "\xff"}')
+    assert [p for p, _score, _matched in _listed(world, "lighthouse keeper log")] == ["p-two"]
+
+
 def test_category_counts_once_for_both_paths(world):
     """category는 tags와 같은 가점(4점)을 준다. 이미 tags에 있으면 두 번 세지 않는다."""
     _pack(world, "p-one", manifest={"category": "Shipping", "tags": ["shipping"], "keywords": ["shipping"]})

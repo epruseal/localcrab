@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from types import SimpleNamespace
 from typing import Any
 
@@ -154,6 +155,9 @@ def test_the_manifest_comes_before_the_anchor_and_the_registry_before_both(world
     for anchor in ("", "Anchor words"):  # 매니페스트만 있는 팩과 둘 다 있는 팩
         _set_property(world, "title", anchor)
         _same(world, "Manifest words")
+    shutil.rmtree(world.root / "packs")
+    _manifest(world, "  ")  # 공백뿐인 제목은 앵커의 제목을 가리지 않는다.
+    _same(world, "Anchor words")
     world.run("sql", "UPDATE packs SET title = 'Registry words' WHERE pack_id = :p", {"p": A})
     _same(world, "Registry words")
 
