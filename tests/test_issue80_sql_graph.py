@@ -164,6 +164,9 @@ def test_sqlite_writer_and_protocol_behavior_actual() -> None:
 
 
 def _required_service_env(*names: str) -> dict[str, str]:
+    # CI gives OPENCRAB_ISSUE80_SERVICE_APPLY=1, so a missing service there is a failure and not a skip (#699).
+    if not os.environ.get("OPENCRAB_ISSUE80_SERVICE_APPLY"):
+        pytest.skip(f"issue80 service tests need {', '.join(names)}")
     missing = [name for name in names if not os.environ.get(name)]
     if missing:
         pytest.fail(f"required issue80 service environment is missing: {', '.join(missing)}")
