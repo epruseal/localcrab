@@ -179,7 +179,10 @@ class QueryRequest(ApiRequest):
             "end with '-', '.' or '_'. (#585)"
         ),
     )
-    auto_pack: bool = Field(default=False, description="Auto-select the best-matching pack for the question.")
+    auto_pack: bool = Field(
+        default=False,
+        description="Search only the one pack that best fits the question. A wrong choice hides the answers in all other packs.",
+    )
     include_unpackaged: bool = Field(default=False, description=("IGNORED (#147). Reads are always scoped to the packs you can read; data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."))
     # #810 HS1 (design 9, 11) and #868: the time coordinates and the replay coordinates of an
     # earlier response's as_of block. The type is Any so that the version rules give the same

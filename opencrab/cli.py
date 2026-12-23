@@ -1353,7 +1353,7 @@ def extract(
     "--auto-pack",
     is_flag=True,
     default=False,
-    help="Pick the most relevant pack from the local registry (deterministic scoring).",
+    help="Search only the one pack that best fits the question. A wrong choice hides the answers in all other packs.",
 )
 @click.option(
     "--include-unpackaged",
