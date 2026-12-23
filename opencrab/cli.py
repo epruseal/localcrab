@@ -203,10 +203,68 @@ def _make_stores(
 # ---------------------------------------------------------------------------
 
 
-@click.group()
+class _MainGroup(click.Group):
+    """Shows an error that names the operator's next step as a message, not as a traceback (#947)."""
+
+    def invoke(self, ctx: click.Context) -> Any:
+        from opencrab.observability.error_origin import OperatorActionError
+
+        try:
+            return super().invoke(ctx)
+        except OperatorActionError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+
+@click.group(cls=_MainGroup)
 @click.version_option(package_name="opencrab")
 def main() -> None:
     """OpenCrab — MetaOntology MCP server. Carcinization is inevitable."""
+
+
+@main.command("claim-data-dir")
+@click.option("--apply", "apply_changes", is_flag=True, default=False,
+              help="Bind the database to this data directory. Without this flag the command only reads.")
+def claim_data_dir(apply_changes: bool) -> None:
+    """Bind the PostgreSQL database to this data directory (default dry-run, #947).
+
+    One data directory writes packs to a PostgreSQL database. The first writer
+    binds it. Use this command when the writer moves to another directory.
+    Before ``--apply``, stop every process that uses the earlier directory, and
+    make sure that its ``delete-pack-journals`` directory is empty. A stopped
+    deletion that you leave there can later delete new content.
+    """
+    from opencrab.config import get_settings
+    from opencrab.locking import write_lock
+    from opencrab.pack.delete_journal import journal_path
+    from opencrab.stores import _pg_data_dir
+    from opencrab.stores.factory import _get_pg_engine
+
+    cfg = get_settings()
+    if cfg.is_local and cfg.vector_backend_resolved != "pgvector":
+        raise click.ClickException("this configuration writes no packs to PostgreSQL")
+    data_dir = cfg.local_data_dir
+    engine = _get_pg_engine(cfg.postgres_url)
+    # The factory opens the PostgreSQL graph and document stores in this schema.
+    schema = None if cfg.is_local else "public"
+    try:
+        before = _pg_data_dir.binding(engine, data_dir, schema)
+        changed = apply_changes and before["bound_to"] != "this"
+        if changed:
+            os.makedirs(data_dir, exist_ok=True)
+            with write_lock(data_dir, purpose="claim-data-dir"):
+                _pg_data_dir.claim(engine, data_dir, schema)
+    except Exception as exc:
+        console.print("[red]claim-data-dir failed:[/red]", _console_error_text(exc, "red"))
+        raise SystemExit(1) from exc
+    stopped = sum(1 for _ in journal_path(data_dir, "").parent.glob("*.json"))
+    console.print_json(json.dumps({"before": before, "applied": changed, "stopped_deletions_here": stopped}))
+    if before["bound_to"] == "other" and not changed:
+        console.print(
+            "[yellow]Another data directory writes to this database. Stop every process that uses it and "
+            "check that its delete-pack-journals directory is empty. Then run this command with --apply.[/yellow]"
+        )
+    elif not apply_changes:
+        console.print("[dim]Dry-run only. Re-run with --apply to bind the database to this directory.[/dim]")
 
 
 # ---------------------------------------------------------------------------
@@ -656,6 +714,31 @@ def status() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _require_same_pack(started: dict[str, Any], builder: Any, principal: Any, pack_id: str) -> None:
+    """Stop a file whose pack was made again after this command first read it (#1001).
+
+    ``ingest`` and ``extract`` release write.lock between two files. ``started`` keeps the first
+    incarnation of each pack, or ``None`` when that read refused the pack. After a refusal no later
+    file writes to the pack, because a pack with this name can be a new one. Call this under
+    write.lock before the first write of a file. Only a single SQLite store has incarnations here.
+    """
+    from opencrab.pack.load import _start_incarnation
+
+    try:
+        now = _start_incarnation(builder, principal, pack_id)
+    except Exception:
+        started.setdefault(pack_id, None)
+        raise
+    first = started.setdefault(pack_id, now)
+    if first is None:
+        raise RuntimeError(f"pack {pack_id!r} was refused for an earlier file; run the command again")
+    if first != now:
+        raise RuntimeError(
+            f"pack {pack_id!r} was deleted and made again while this command ran; "
+            "run the command again for the rest of the files"
+        )
+
+
 @main.command()
 @click.argument("path", type=click.Path(exists=True))
 @click.option("--recursive", "-r", is_flag=True, default=False)
@@ -671,6 +754,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
     from opencrab.auth import principal_scope, require_local_principal
     from opencrab.config import get_settings
     from opencrab.locking import write_lock
+    from opencrab.ontology.builder import OntologyBuilder
     from opencrab.ontology.pack_provenance import infer_pack_id_from_path
     from opencrab.ontology.query import HybridQuery
     from opencrab.pack.ownership import resolve_write_pack
@@ -679,6 +763,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
         source_write_confirmed,
         write_source,
     )
+    from opencrab.stores._pg_data_dir import check_data_dir
     from opencrab.stores.resilient_embedding import PROCESS_USAGE
 
     # #145: a CLI write is attributed to the local user, and resolving the
@@ -706,11 +791,15 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
             console.print(f"[yellow]No files with extensions {extensions} found in {path}[/yellow]")
         return
 
+    # A refused data directory stops the run here. Later it would be one failure for each file (#947).
+    check_data_dir(stores.sql, neo4j, mongo, chroma)
     console.print(f"[cyan]Ingesting {len(files)} file(s)...[/cyan]")
     usage_before = PROCESS_USAGE.snapshot()
 
     ok_count = 0
     fail_count = 0
+    builder = OntologyBuilder(neo4j, mongo, stores.sql, vec=chroma)
+    started: dict[str, Any] = {}
     for file in files:
         try:
             text = file.read_text(encoding="utf-8", errors="ignore")
@@ -747,14 +836,13 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                     )
 
             with principal_scope(principal), write_lock():
+                _require_same_pack(started, builder, principal, target_pack_id)
                 # #194: ensure anchor for ready packs that have lost it (best-effort)
                 try:
-                    from opencrab.ontology.builder import OntologyBuilder
                     from opencrab.pack.lifecycle import ensure_anchor
 
-                    _builder = OntologyBuilder(neo4j, mongo, stores.sql, vec=chroma)
                     ensure_anchor(
-                        stores.sql, _builder, neo4j, mongo, chroma, target_pack_id, apply=True
+                        stores.sql, builder, neo4j, mongo, chroma, target_pack_id, apply=True
                     )
                 except Exception:
                     pass
@@ -786,7 +874,10 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                 # failed AFTER its vector was persisted, and skip the audit
                 # row on the way out. Fatal only when nothing landed.
                 if not source_write_confirmed(receipt["stores"]):
-                    raise RuntimeError(f"source record failed: {doc_status}")
+                    # The document status names only the skipped leg. The graph status has the cause.
+                    graph_status = str(receipt["stores"].get("graph") or "")
+                    cause = f" ({graph_status})" if graph_status.startswith("error") else ""
+                    raise RuntimeError(f"source record failed: {doc_status}{cause}")
                 vector_status = receipt["stores"].get("chromadb")
                 if vector_status and str(vector_status).startswith("error"):
                     console.print(
@@ -863,6 +954,7 @@ def extract(
     )
     from opencrab.ontology.extractor import LLMExtractor
     from opencrab.pack.ownership import resolve_write_pack
+    from opencrab.stores._pg_data_dir import check_data_dir
 
     if not api_key:
         api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -900,6 +992,9 @@ def extract(
             console.print(f"[yellow]No files with extensions {extensions} found.[/yellow]")
         return
 
+    if not dry_run:
+        # Before the paid extraction, not at its first write (#947).
+        check_data_dir(sql, graph, doc)
     console.print(f"[cyan]Extracting ontology from {len(files)} file(s)...[/cyan]")
 
     total_nodes = 0
@@ -907,10 +1002,14 @@ def extract(
     total_errors = 0
     total_node_write_failures = 0
     total_edge_write_failures = 0
+    started: dict[str, Any] = {}
 
     for file in files:
         console.print(f"\n[bold]{file.name}[/bold]")
         try:
+            if not dry_run:
+                # The extraction takes long, so the first read of the incarnation comes before it.
+                _require_same_pack(started, builder, principal, target_pack_id)
             result = extractor.extract_from_file(file)
             console.print(f"  nodes={len(result.nodes)} edges={len(result.edges)}", end="")
             if result.errors:
@@ -921,6 +1020,7 @@ def extract(
 
             if not dry_run:
                 with principal_scope(principal), write_lock():
+                    _require_same_pack(started, builder, principal, target_pack_id)
                     for node in result.nodes:
                         try:
                             res = builder.add_node(
@@ -1114,6 +1214,7 @@ def query(
         resolve_packs,
         validate_pack_family,
     )
+    from opencrab.services.settled_scope import settle
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
 
@@ -1184,9 +1285,8 @@ def query(
 
     space_filter = [s.strip() for s in spaces.split(",")] if spaces else None
 
-    scope = read_scope(sql, principal)
-    version = None
-    try:
+    def compute(scope: frozenset[str]) -> tuple[Any, Any, Any]:
+        """The answer for one read scope. #826: it can run again, so it prints nothing."""
         # The store object goes in even when it is not available, as in the MCP and REST
         # entries: the shared file test reads it, and a None would drop the version scope.
         version = vsearch.resolve(graph=neo4j, docs=docs, vec=chroma, sql=sql,
@@ -1207,6 +1307,19 @@ def query(
             pack_family=pack_family,
             **vkw,
         )
+        outcome = hybrid.query(
+            question=question,
+            spaces=space_filter,
+            limit=limit,
+            pack_ids=selection.effective_pack_ids,
+            full_scope=scope,
+            **vkw,
+        )
+        return version, selection, outcome
+
+    # #826: a pack that leaves the caller's scope during the search takes its rows with it.
+    try:
+        version, selection, outcome = settle(lambda: read_scope(sql, principal), compute)
     except ReadError as exc:
         version_error(exc)
     effective_pack_ids = selection.effective_pack_ids
@@ -1221,17 +1334,6 @@ def query(
             err=True,
         )
 
-    try:
-        outcome = hybrid.query(
-            question=question,
-            spaces=space_filter,
-            limit=limit,
-            pack_ids=effective_pack_ids,
-            full_scope=scope,
-            **vkw,
-        )
-    except ReadError as exc:
-        version_error(exc)
     results = outcome.results[offset:limit]
     # #51: spaces 필터의 과도기 경고(백필 전 기존 벡터 제외)를 pack 경고와 동일하게 echo.
     # outcome.warnings 는 query() 의 반환값(지역 변수)이라 인스턴스 상태 경합이 없다.
