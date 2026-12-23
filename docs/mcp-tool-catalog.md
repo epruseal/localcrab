@@ -163,9 +163,12 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 | `node_type` | 찾은 노드의 유형 |
 | `is_lever`(레버) | `false`: 레버 공간의 노드가 아니다. 예측이 비어 있고 `note`가 유형을 알린다. `null`: 노드가 없거나 공간을 알 수 없다. 공간만 모르는 노드는 관계로 예측한다 |
 | `name`(레버의 결과와 개념) | `name`, `title`, `label` 가운데 글이 있는 첫 값. id와 같은 값은 이름이 아니다. 없으면 `null` |
-| `predicted_delta`(레버) | 관계의 부호에 `magnitude`를 곱한 값. 방향과 상대 크기만 뜻하고 잰 값이 아니다 |
+| `predicted_delta`(레버) | `magnitude`에 요청한 방향의 계수와 관계의 계수를 곱한 값(`raises` 1, `lowers` -1, `optimizes` 0.8, `stabilizes` 0). 방향과 상대 크기만 뜻하고 잰 값이 아니다 |
 
-한계: 스키마 팩이 더한 유형의 노드에 공간이 저장되어 있지 않으면 레버인지 알 수 없다. 이때 `is_lever`는 `null`이다.
+한계
+
+- 스키마 팩이 더한 유형의 노드에 공간이 저장되어 있지 않으면 레버인지 알 수 없다. 이때 `is_lever`는 `null`이다.
+- 노드와 이웃을 따로 읽는다. 그 사이에 다른 쓰기가 노드를 지우면 `found: true`와 빈 목록이 함께 나올 수 있다.
 
 재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_analysis_reads_only.py tests/test_impact_graph_paths.py -q`.
 

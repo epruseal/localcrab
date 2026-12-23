@@ -468,7 +468,7 @@ def make_billing_sql_store(settings: Settings, sql_store: Any) -> Any:
     """Return the SQLStore ``BillingHooks`` should use.
 
     issue #105: billing_events used to share `sql_store`'s file/engine with
-    ontology_nodes/impact_records/lever_simulations — tables written under
+    ontology_nodes/ontology_edges — tables written under
     the cross-process write.lock. SQLite's default (non-WAL) journal mode
     takes a whole-FILE write lock, so an unlocked billing insert could block
     behind, or lose to, an unrelated long write (e.g. bulk pack_ingest) for

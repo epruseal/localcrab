@@ -30,7 +30,7 @@ per-node_id signature — see git history / the PR discussion for why).
 
 STORAGE (issue #105): in local (SQLite) mode this table lives in its
 OWN file, ``billing.db`` — NOT ``opencrab.db``, which ontology_nodes /
-impact_records / lever_simulations / rebac_policies share. Those tables are
+impact_records / lever_simulations / rebac_policies share. Its tables are
 written under the cross-process ``write.lock``; ``opencrab.db``'s SQLAlchemy
 engine does not enable WAL (see ``sql_store.py``), so it uses SQLite's
 default rollback journal, which takes a whole-FILE write lock — any two

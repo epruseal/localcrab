@@ -14,7 +14,7 @@ import pytest
 
 from opencrab import locking
 from opencrab.config import get_settings
-from opencrab.pack.ownership import ensure_default_pack
+from opencrab.pack.ownership import ensure_default_pack, find_default_pack
 from opencrab.versions import entry
 from tests._version_entry import api_module, loader_line
 from tests._version_env import PACK, batch, law_item
@@ -66,6 +66,19 @@ def test_a_rest_write_without_the_lock_is_a_503_and_stores_nothing(seeded, rest,
     assert rest(path, WRITES[path]).status_code == 200
 
 
+def test_a_first_write_without_a_pack_leaves_at_most_the_default_pack(seeded, rest):  # noqa: F811
+    """기본 팩은 본 쓰기보다 먼저 만들어진다. 다시 보내면 그 팩을 쓴다."""
+    assert find_default_pack(seeded.sql, seeded.user_id) != PACK
+    seeded.rows(f"DELETE FROM packs WHERE pack_id <> '{PACK}'")  # noqa: S608
+    assert find_default_pack(seeded.sql, seeded.user_id) is None
+    before = rows(seeded)
+    with busy(seeded.folder):
+        response = rest("/api/nodes", NODE)
+    assert_send_again(response, seeded.folder)
+    assert {name.rsplit(":", 1)[-1] for name, held in rows(seeded).items() if held != before[name]} <= {"packs"}
+    assert rest("/api/nodes", NODE).status_code == 200
+
+
 def test_a_timeout_after_the_lock_does_not_ask_for_a_resend(seeded, rest, monkeypatch):  # noqa: F811
     """잠금을 얻은 뒤의 시한 초과는 저장한 뒤일 수 있다."""
     def slow(*_args, **_kwargs):
@@ -79,6 +92,21 @@ def test_a_timeout_after_the_lock_does_not_ask_for_a_resend(seeded, rest, monkey
         response = rest(path, body)
         assert response.status_code == 500 and "retry-after" not in response.headers, path
         assert "TimeoutError" in response.text and ADVICE not in response.text and "/srv" not in response.text
+
+
+def test_a_timeout_after_the_commit_does_not_ask_for_a_resend(seeded, rest, monkeypatch):  # noqa: F811
+    from opencrab.ontology.builder import OntologyBuilder
+
+    real = OntologyBuilder.add_node
+
+    def committed(self, *args, **kwargs):
+        real(self, *args, **kwargs)
+        raise TimeoutError("after the commit")
+
+    monkeypatch.setattr(OntologyBuilder, "add_node", committed)
+    response = rest("/api/nodes", WRITES["/api/nodes"])
+    assert seeded.graph.get_node_by_id_scoped(NODE["node_id"], [PACK]) is not None
+    assert response.status_code == 500 and "retry-after" not in response.headers and ADVICE not in response.text
 
 
 def test_a_version_write_without_the_lock_is_a_503(versioned, give_up):  # noqa: F811

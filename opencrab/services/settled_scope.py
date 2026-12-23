@@ -65,4 +65,4 @@ def settle(read_scope: Callable[[], frozenset[str]], compute: Callable[[frozense
                 return answer
         logger.info("a pack left the read scope while a query ran; computations left: %d", left)
         scope = current
-    raise ReadError(SCOPE_CHANGED, "the packs you can read changed during the search; send the query again")
+    raise ReadError(SCOPE_CHANGED, "the packs you can read changed while the answer was computed; send the request again")

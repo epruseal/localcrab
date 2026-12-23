@@ -50,9 +50,10 @@ def _node_name(props: dict[str, Any]) -> str | None:
     """The first of ``name``, ``title`` and ``label`` that has text, in the order in
     which the text of a search result has them. None when the node has no name.
     A loader can store the id as the name of a node without one. That is not a name."""
+    node_id = str(props.get("id") or "").strip()
     for key in ("name", "title", "label"):
         value = props.get(key)
-        if isinstance(value, str | int | float) and str(value).strip() not in ("", props.get("id")):
+        if isinstance(value, str | int | float) and str(value).strip() not in ("", node_id):
             return str(value)
     return None
 

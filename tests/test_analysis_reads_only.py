@@ -58,6 +58,14 @@ def rows(dep) -> dict[str, list]:  # noqa: F811
     return found
 
 
+def logged_impacts(dep, seconds: float = 20) -> list[dict]:  # noqa: F811
+    """대기열이 남긴 분석의 감사 행. 하나가 생길 때까지 기다린다."""
+    deadline = time.monotonic() + seconds
+    while not (logged := dep.docs.get_audit_log(event_type="impact")) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return logged
+
+
 @pytest.fixture
 def seeded(dep):  # noqa: F811
     """레버 하나와 그 결과, 개념. 이름은 속성마다 다른 자리에 있다."""
@@ -134,9 +142,26 @@ def test_the_rest_analysis_answers_while_another_process_writes(seeded, rest):
     with busy(seeded.folder):
         response = rest("/api/impact", {"node_id": "lev"})
         assert response.status_code == 200, response.text
+    # 단일 파일의 대기열은 잠금을 얻지 못한 기록을 버린다(#945). 표를 비교할 기록은 잠금이 풀린 뒤에 남긴다.
+    if not logged_impacts(seeded, seconds=1):
+        assert rest("/api/impact", {"node_id": "lev"}).json() == response.json()
     assert response.json() == seeded.mcp("ontology_impact", node_id="lev")
+    assert {row["subject_id"] for row in logged_impacts(seeded)} == {seeded.user_id}
     changed = {name for name, held in rows(seeded).items() if held != before[name]}
     assert {name.rsplit(":", 1)[-1] for name in changed} <= {"audit_log", "sqlite_sequence"}
+
+
+def test_a_node_deleted_between_the_two_reads_is_found_without_neighbours(seeded, monkeypatch):
+    """한계: 두 조회는 한 시점이 아니다. 답은 오류가 아니라 앞 조회의 노드와 뒤 조회의 이웃이다."""
+    real = seeded.graph.find_neighbors
+
+    def after_delete(*args, **kwargs):
+        assert seeded.graph.delete_node("Lever", "lev")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(seeded.graph, "find_neighbors", after_delete)
+    got = seeded.mcp("ontology_impact", node_id="lev")
+    assert (got["found"], got["affected_nodes"], "graph_error" in got) == (True, [], False)
 
 
 # --- 도중에 읽을 수 없게 된 팩 --------------------------------------------------------------------
@@ -199,7 +224,4 @@ def test_a_scope_that_shrinks_every_time_is_an_error(seeded, rest, monkeypatch, 
     if tool == "/api/impact":
         # 답이 정해지지 않은 요청은 감사 행도 남기지 않는다. 대기열은 넣은 순서대로 쓴다.
         assert rest(tool, {"node_id": "lev", "change_type": "delete"}).status_code == 200
-        deadline = time.monotonic() + 20
-        while not (logged := seeded.docs.get_audit_log(event_type="impact")) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert [row["details"]["change_type"] for row in logged] == ["delete"]
+        assert [row["details"]["change_type"] for row in logged_impacts(seeded)] == ["delete"]

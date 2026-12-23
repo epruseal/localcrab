@@ -572,7 +572,7 @@ opencrab status
 | 삭제 대기이거나 쓰는 동안 새 세대로 바뀐 팩의 쓰기 | 200과 영수증. 저장소 상태만 실패를 알렸다. 기본 팩이 삭제 대기인 원문은 500 | 409. `detail`은 `error`와 `stores`가 있는 객체다 |
 | 삭제 대기인 팩의 공개 범위 변경 | 500. 본문이 없다 | 409. `detail`은 `error`와 `stores`가 있는 객체다 |
 | 소유자를 읽을 수 없는 id의 쓰기 | 422. `detail`은 문자열이다 | 503. `detail`은 `error`와 `stores`가 있는 객체다 |
-| `write.lock`을 얻지 못해 시작하지 못한 쓰기(#1054) | 500 | 503과 `Retry-After`. `detail.error`가 다시 보내라고 알린다 |
+| `write.lock`을 얻지 못해 시작하지 못한 쓰기(#1054) | 500 | 503과 `Retry-After`. `detail.error`가 다시 보내라고 알린다. `/api/versions`는 `detail.detail`이 알린다 |
 
 첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 소유자를 읽을 수 없는 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다. `Retry-After`가 있는 503은 그 시간 뒤에 같은 요청을 다시 보내면 된다.
 

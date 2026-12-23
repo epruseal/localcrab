@@ -172,6 +172,8 @@ class TestAnalyseNormal:
         ({"name": ["a"], "title": {"b": 1}}, None),
         ({"name": "o", "title": "t"}, "t"),  # a loader stored the id as the name
         ({"name": "o"}, None),
+        ({"id": " o ", "name": " o "}, None),  # the id keeps its spaces
+        ({"id": " o ", "name": " o ", "title": "t"}, "t"),
         ({"description": "d"}, None),
     ])
     def test_the_name_of_an_outcome(self, props, name):
@@ -265,6 +267,7 @@ class TestAnalyseAndSimulateEdges:
         assert bool(got["predicted_outcome_changes"]) is bool(got["impact_categories"]) is predicted
         assert (got["note"] == f"Node 'x' is a node of type {node['node_type']}, not a lever. There is no prediction."
                 ) is (is_lever is False)
+        assert ("unknown whether it is a lever" in got["note"]) is (is_lever is None)
 
     @pytest.mark.parametrize("failed", [False, True])
     def test_a_lever_that_was_not_found_has_no_prediction(self, failed):

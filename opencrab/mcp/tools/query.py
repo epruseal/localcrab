@@ -617,9 +617,10 @@ def ontology_impact(
     details=(
         "Simulate downstream outcome changes from a lever movement. found is false when no "
         "node that you can read has this id. is_lever is false when the node is not a "
-        "lever; node_type tells what it is. Both have no prediction. predicted_delta is the "
-        "sign of the relation times magnitude: it gives a direction and a relative size, not "
-        "a measured value. name is null when a node has no name, title or label. "
+        "lever; node_type tells what it is. Both have no prediction. predicted_delta "
+        "multiplies magnitude by a fixed factor of the direction and one of the relation "
+        "(raises 1, lowers -1, optimizes 0.8, stabilizes 0): it gives a direction and a "
+        "relative size, not a measured value. name is null when a node has no name, title or label. "
         "Lists at most 20 outcome "
         "relations and 10 concepts, ordered by relation and node id; "
         "predicted_outcome_changes_truncated and affected_concepts_truncated are true when "
