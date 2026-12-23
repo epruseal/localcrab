@@ -10,6 +10,7 @@ from opencrab.pack.load import delete_pack
 from opencrab.pack.ownership import create_pack
 from opencrab.stores._single_file import PackWriteRejectedError
 from opencrab.stores.sql_store import SQLStore
+from tests._pack_dates_env import old_edge
 from tests.test_single_file_store import supported_stores as _single_env  # noqa: F401
 
 
@@ -95,9 +96,7 @@ def test_atomic_delete_column_space_and_owned_edge(populated):
     conn = shared.connection()
     conn.execute("UPDATE graph_nodes SET properties=? WHERE node_id='n'", (json.dumps({"pack_id": "p"}),))
     conn.commit()
-    with shared.unit_of_work():
-        shared.validate_pack_writes({"p": shared.pack_incarnation("p")})
-        graph.upsert_edge("Thing", "q1", "rel", "Thing", "q2", {"pack_id": "p"})
+    old_edge(conn, ("Thing", "q1"), "rel", ("Thing", "q2"), {"pack_id": "p"})
     conn.execute("INSERT INTO ontology_edges(from_space,from_id,relation,to_space,to_id) VALUES ('concept','q1','rel','concept','q2'),('other','q1','rel','other','q2')")
     conn.commit()
     with principal_scope(principal):
@@ -210,9 +209,7 @@ def test_atomic_delete_conflicts_do_not_mutate(populated, kind):
 
 def test_atomic_delete_current_foreign_reference_is_cascaded(populated):
     _path, shared, graph, docs, vec, sql, principal = populated
-    with shared.unit_of_work():
-        shared.validate_pack_writes({"q": shared.pack_incarnation("q")})
-        graph.upsert_edge("Thing", "n", "ref", "Thing", "q1", {"pack_id": "q"})
+    old_edge(shared.connection(), ("Thing", "n"), "ref", ("Thing", "q1"), {"pack_id": "q"})
     shared.connection().execute("UPDATE doc_nodes SET properties=? WHERE node_id='n'", (json.dumps({"pack_id": "q"}),))
     shared.connection().commit()
     with principal_scope(principal):

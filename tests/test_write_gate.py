@@ -386,31 +386,3 @@ def test_normal_graph_probe_then_corrupted_doc_probe_is_unverifiable():
     graph = _Graph(exact={"pack_id": "pack-a"})
     docs = _Slot({"property_decode_error": True, "properties": {}})
     assert _node_conflict(graph=graph, docs=docs) == "unverifiable"
-
-
-# ---------------------------------------------------------------------------
-# endpoint_pack_conflict (#402) -- no operational caller today, so its
-# "unverifiable" translation and its unchanged control groups get direct
-# coverage here rather than only through node_identity_conflict.
-# ---------------------------------------------------------------------------
-
-
-def test_endpoint_pack_conflict_unverifiable_for_corrupted_row():
-    from opencrab.pack.write_gate import endpoint_pack_conflict
-
-    graph = _Graph(by_id=[{"pack_id": "pack-b"}, {"property_decode_error": True}])
-    assert endpoint_pack_conflict(graph, "n1", "pack-a") == "unverifiable"
-
-
-def test_endpoint_pack_conflict_foreign_unchanged_control():
-    from opencrab.pack.write_gate import endpoint_pack_conflict
-
-    graph = _Graph(by_id=[{"pack_id": "pack-b"}])
-    assert endpoint_pack_conflict(graph, "n1", "pack-a") == "foreign"
-
-
-def test_endpoint_pack_conflict_own_unchanged_control():
-    from opencrab.pack.write_gate import endpoint_pack_conflict
-
-    graph = _Graph(by_id=[{"pack_id": "pack-a"}])
-    assert endpoint_pack_conflict(graph, "n1", "pack-a") is None

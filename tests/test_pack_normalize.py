@@ -27,6 +27,8 @@ N = normalize
 def test_override_wins_over_grammar_registration(src_type):
     """NODE_TYPE_OVERRIDE 는 space 까지 바꾼다 — grammar 등록 여부보다 먼저 본다.
 
+    grammar 가 그 타입에 정한 space 를 적은 노드만 예외다(#1140, `test_textunit_evidence_1140.py`).
+
     전 항목을 도는 이유: 우선순위가 실제로 갈리는 것은 **grammar 미등록**인 키뿐이다.
     임의의 한 항목만 보면 그 키가 등록형일 때 순서를 뒤집어도 테스트가 통과한다
     (실제로 그렇게 만들었다가 돌연변이 1종을 생존시켰다).

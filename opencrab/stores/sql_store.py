@@ -988,7 +988,20 @@ class SQLStore:
             f"node_type = EXCLUDED.node_type, updated_at = {now}"
         )
 
-        params = {"space": space, "node_type": node_type, "node_id": node_id}
+        self._write_node_row(sql, {"space": space, "node_type": node_type, "node_id": node_id})
+
+    def unregister_node(self, space: str, node_id: str) -> None:
+        """Delete the registry row of a space that the node has left (#1140). A missing row is not an error."""
+        self._require_available()
+
+        from sqlalchemy import text
+
+        self._write_node_row(text("DELETE FROM ontology_nodes WHERE space = :space AND node_id = :node_id"),
+                             {"space": space, "node_id": node_id})
+
+    def _write_node_row(self, sql: Any, params: dict[str, Any]) -> None:
+        """Run one write on ``ontology_nodes``. In a single file the requested pack must own the graph node."""
+        node_id = params["node_id"]
         self._require_guarded_registry_write()
         if self._shared is not None and self._shared.in_unit_of_work:
             with self._shared.joined_tx() as conn:
