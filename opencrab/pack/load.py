@@ -3970,6 +3970,55 @@ def load_nodes_incremental(
     )
 
 
+class EdgeEndpointUnresolvedError(RuntimeError):
+    """엣지의 끝점 노드가 저장소에 있는데 공간을 알 수 없어 관계를 정하지 못했다. 마감을 돌리면 안 된다(#1048)."""
+
+
+def _endpoint_reader(graph, id_map):
+    """엣지 끝점의 `(space, node_type)`을 찾는 함수를 돌려준다. 저장소에도 입력에도 없는 노드는 None이다(#1048).
+
+    저장된 공간이 먼저다. 관계는 끝점의 공간으로 정해지고, 노드 입력에는 없거나 저장이 거부된 노드가 있다.
+    `id_map`은 저장된 공간이 없을 때만 쓴다. 그래서 None인 끝점의 엣지는 저장소에 있을 수 없고, 반영 목록에서
+    빠져도 마감이 지울 것이 없다. id마다 한 번만 읽는다. 읽기 실패는 그대로 올린다.
+    """
+    known: dict[Any, tuple[str, str] | None] = {}
+
+    def read(node_id):
+        given = id_map.get(node_id)
+        if not _can_be_stored(node_id):
+            return given
+        try:
+            rows = graph.get_nodes_by_id(node_id)
+        except Exception:
+            _read_failure_voids_writes(graph)
+            raise
+        if len(rows) == 1 and isinstance(rows[0].get("space"), str) and rows[0]["space"]:
+            return rows[0]["space"], rows[0]["node_type"]
+        if rows and given is None:
+            raise EdgeEndpointUnresolvedError(
+                f"엣지의 끝점 노드 {node_id!r}가 저장소에 있지만 공간을 알 수 없다({len(rows)}행). "
+                "이 노드를 노드 입력에 넣거나 저장된 공간을 고친 뒤 다시 적재한다.")
+        return given
+
+    def endpoint(node_id):
+        if node_id not in known:
+            known[node_id] = read(node_id)
+        return known[node_id]
+
+    return endpoint
+
+
+def _can_be_stored(node_id) -> bool:
+    """저장소에 있을 수 있는 id인가. 아닌 값으로 조회하면 드라이버가 예외를 내 적재 전체가 멈춘다."""
+    if not isinstance(node_id, str) or not node_id or "\x00" in node_id:
+        return False
+    try:
+        node_id.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def load_edges(
     pack_name: str,
     edges_file: Path,
@@ -3999,6 +4048,10 @@ def load_edges(
     그 행의 키도 `applied` 에 들어간다. 쓸 수 없는 팩이면 첫 행 전에 `PackNotFoundError` 나
     `PackForbiddenError` 로 끝난다.
 
+    끝점의 공간은 저장소의 행을 `id_map`보다 먼저 쓴다. 끝점 노드가 저장소에 있는데 공간을 알 수 없으면
+    `EdgeEndpointUnresolvedError`로, 조회가 실패하면 그 예외로 끝난다. `applied`가 온전하지 않으므로
+    호출자는 마감을 돌리지 않는다(#1048).
+
     `counters`는 출력 인자다(`applied`, `reasons`와 같은 관용). 교체한 행 수를
     `counters["replaced"]`에 더한다. 교체 행은 ok 에도 센다(replaced 는 ok 의 부분집합).
     교체가 있으면 요약 한 줄을 출력한다.
@@ -4019,14 +4072,14 @@ def load_edges(
     shared_edges = getattr(builder._graph, "shared_file", None) is not None
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
     check_data_dir(builder._sql, builder._graph, builder._docs)
+    endpoint = _endpoint_reader(builder._graph, id_map)
     for row in _iter_input(edges_file):  # shard-aware 논리 스트림
         raw_label = row.get("label") or row.get("relation") or ""
         src_id    = row.get("source_id") or row.get("from_id") or ""
         tgt_id    = row.get("target_id") or row.get("to_id")   or ""
 
-        # endpoint space 조회 (통합 맵)
-        src_info = id_map.get(src_id)
-        tgt_info = id_map.get(tgt_id)
+        src_info = endpoint(src_id)
+        tgt_info = endpoint(tgt_id)
         if src_info is None or tgt_info is None:
             skip += 1
             miss = 'src' if src_info is None else ''
