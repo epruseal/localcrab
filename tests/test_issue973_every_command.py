@@ -1,0 +1,233 @@
+"""#973 단계 2, #700, #702: 모든 명령이 같은 폴더를 같은 검사로 본다."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from opencrab.cli import main
+from opencrab.config import Settings, get_settings
+from opencrab.stores import factory
+from opencrab.stores._single_file import UnreadableFolderError
+from opencrab.stores.local_graph_store import LocalGraphStore
+from opencrab.stores.sql_store import SQLStore
+from tests.test_issue973_first_start import (
+    _CLI,
+    _SERVERS,
+    _drop,
+    _files,
+    _folder_with_pack,
+    _settings,
+    _start,
+)
+
+_ROOT = Path(__file__).resolve().parents[1]
+# 파일 하나만 다루고 그 파일이 없으면 먼저 끝난다. 남은 파일로 도는 진단과 수리라서 유실을 거부하지 않는다.
+_ONE_FILE = ("packs backfill-pack-id", "packs document-indexes", "packs incoming-edge-index", "packs source-fts-orphans")
+_OPENS_STORES = (
+    "status", "user list", "user add", "user enable", "user disable", "token issue", "token list", "token revoke",
+    "packs list", "packs show", "packs register", "packs repair-registry", "packs repair-anchors", "query", "ingest",
+    "packs bm25-index status", "packs bm25-index verify", "packs bm25-index backfill", "packs bm25-index drop --yes",
+)
+
+
+def _env(home: Path, **extra: str) -> dict[str, str]:
+    home.mkdir(exist_ok=True)
+    return {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "PYTHONPATH": str(_ROOT), "COLUMNS": "2000",
+            "LOCALCRAB_ENV_FILE": os.devnull, "OPENAI_API_BASE": "http://127.0.0.1:9/v1", **extra}
+
+
+def _every_command(base: Path, state: str) -> dict[str, dict]:
+    done = subprocess.run([sys.executable, "-m", "tests._every_command", str(base), state], cwd=_ROOT,
+                          env=_env(base / "home"), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, done.stderr[-3000:]
+    return json.loads((base / "report.json").read_text(encoding="utf-8"))
+
+
+def _command(home: Path, data: str | Path, *args: str) -> tuple[int, str]:
+    done = subprocess.run([*_CLI, *args], cwd=home.parent, env=_env(home, LOCAL_DATA_DIR=str(data)),
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    return done.returncode, " ".join((done.stdout + done.stderr).split())
+
+
+# ---------------------------------------------------------------------------
+# 새 폴더와 파일이 없어진 폴더
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("state", ["absent", "empty"])
+def test_no_first_command_makes_a_new_folder_look_like_a_loss(tmp_path, state) -> None:
+    report = _every_command(tmp_path, state)
+    assert {name: r["refusal"] for name, r in report.items() if r["refusal"]} == {}
+    assert report["status"]["made"] == ["doc_store.db", "graph.db", "opencrab.db"]
+    for name in ("status", "verify", "backfill", "drop --yes"):
+        index = report[f"packs bm25-index {name}"]
+        assert index["code"] == 1 and "store_not_found" in index["output"] and index["made"] == []
+
+
+@pytest.mark.parametrize("missing", ["opencrab.db", "graph.db", "doc_store.db"])
+def test_no_command_hides_a_lost_file(tmp_path, missing) -> None:
+    template = tmp_path / "template"
+    _folder_with_pack(template)
+    _drop(template, missing)
+    report = _every_command(tmp_path, "template")
+    init = report.pop("init")
+    assert init["code"] == 0 and init["made"] == (["opencrab.db"] if missing == "opencrab.db" else [])
+    assert {name: r["made"] for name, r in report.items() if r["made"]} == {}
+    assert {name: r["crash"] for name, r in report.items() if r["crash"]} == {}
+    for name in _OPENS_STORES:
+        assert report[name]["code"] == 1 and missing in report[name]["output"], (name, report[name])
+    kept = "doc_store.db" if missing == "graph.db" else "graph.db"
+    for name in _ONE_FILE:
+        uses_kept = name in (_ONE_FILE[0], _ONE_FILE[2]) if kept == "graph.db" else name in (_ONE_FILE[1], _ONE_FILE[3])
+        if uses_kept:
+            assert report[name]["code"] == 0 and report[f"{name} --apply"]["code"] == 0, (name, report[name])
+
+
+def test_init_restores_the_registry_of_an_old_folder(tmp_path) -> None:
+    """등록부가 없던 옛 설치의 절차다. init 다음에 packs register가 된다(docs/migrations.md)."""
+    data, home = tmp_path / "data", tmp_path / "home"
+    _folder_with_pack(data)
+    _drop(data, "opencrab.db")
+    assert _command(home, data, "init")[0] == 0
+    code, text = _command(home, data, "packs", "register", "user-pack-a", "--apply")
+    assert code == 0, text
+
+
+def test_claim_data_dir_leaves_a_single_root_alone(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "ledger.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
+    monkeypatch.setenv("VECTOR_BACKEND", "pgvector")
+    get_settings.cache_clear()
+    monkeypatch.setattr(factory, "_get_pg_engine", lambda url: None)
+    monkeypatch.setattr("opencrab.stores._pg_data_dir.binding", lambda *a: {"bound_to": "unbound"})
+    monkeypatch.setattr("opencrab.stores._pg_data_dir.claim", lambda *a: None)
+    before = _files(root)
+    got = CliRunner().invoke(main, ["claim-data-dir", "--apply"])
+    assert got.exit_code == 1 and "SINGLE_SQLITE_FILE" in got.output, got.output
+    assert _files(root) == before
+
+
+# ---------------------------------------------------------------------------
+# 경로(#702)
+# ---------------------------------------------------------------------------
+
+
+def _two_meanings(tmp_path: Path) -> tuple[str, Path, Path]:
+    """``b/link/../data``는 링크를 풀면 a/data, 글자로 접으면 b/data다."""
+    real, folded = tmp_path / "a/data", tmp_path / "b/data"
+    (tmp_path / "a/sub").mkdir(parents=True)
+    (tmp_path / "b").mkdir()
+    real.mkdir()
+    folded.mkdir()
+    (tmp_path / "b/link").symlink_to(tmp_path / "a/sub")
+    return f"{tmp_path}/b/link/../data", real, folded
+
+
+@pytest.mark.parametrize("args", [("init",), ("status",), ("user", "list")])
+def test_a_folder_value_with_two_meanings_is_refused(tmp_path, args) -> None:
+    value, real, folded = _two_meanings(tmp_path)
+    code, text = _command(tmp_path / "home", value, *args)
+    assert code == 1 and "can mean two folders" in text and "migrations.md" in text
+    assert list(real.iterdir()) == list(folded.iterdir()) == []
+
+
+@pytest.mark.parametrize("form", ["link", "relative", "absent_parent"])
+def test_every_store_and_the_lock_use_one_folder(tmp_path, monkeypatch, form) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    (tmp_path / "link").symlink_to(data)
+    monkeypatch.chdir(tmp_path)
+    value = {"link": f"{tmp_path}/link", "relative": "data", "absent_parent": f"{tmp_path}/absent/../data"}[form]
+    cfg = Settings(_env_file=None, LOCAL_DATA_DIR=value)
+    assert cfg.local_data_dir == str(data)
+    for make in (factory.make_graph_store, factory.make_doc_store, factory.make_vector_store, factory.make_sql_store):
+        make(cfg).close()
+    with closing(factory.make_billing_sql_store(cfg, None)) as billing:
+        assert billing.ping()
+    assert {"graph.db", "doc_store.db", "vectors.db", "opencrab.db", "billing.db", "write.lock"} <= set(_files(data))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["data", "link"]
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_a_blank_folder_is_not_resolved_to_the_working_directory(value) -> None:
+    """init과 자동 생성이 빈 값을 거부한다. 절대 경로로 풀면 그 검사를 지나간다."""
+    assert Settings(_env_file=None, LOCAL_DATA_DIR=value).local_data_dir == value
+
+
+def test_a_loss_is_found_behind_an_absent_parent(tmp_path) -> None:
+    """검사와 열기가 같은 폴더를 본다. 전에는 검사가 없는 폴더로 보고 열기가 등록부를 만들었다."""
+    data = tmp_path / "data"
+    _folder_with_pack(data)
+    _drop(data, "opencrab.db")
+    before = _files(data)
+    code, text = _command(tmp_path / "home", f"{tmp_path}/absent/../data", "user", "list")
+    assert code == 1 and "opencrab.db is missing" in text and _files(data) == before
+
+
+def test_a_sqlite_url_is_checked_at_the_file_that_the_engine_opens(tmp_path) -> None:
+    value, _real, folded = _two_meanings(tmp_path)
+    with closing(sqlite3.connect(folded / "opencrab.db")) as conn:
+        conn.execute("CREATE TABLE pack_delete_operations (x)")
+    before = _files(folded)
+    with pytest.raises(RuntimeError, match="requires shared connection"):
+        SQLStore(f"sqlite:///{value}/opencrab.db")
+    assert _files(folded) == before
+
+
+def test_a_linked_database_file_still_opens(tmp_path) -> None:
+    data, other = tmp_path / "data", tmp_path / "other"
+    data.mkdir()
+    other.mkdir()
+    LocalGraphStore(str(other / "graph.db")).close()
+    (data / "graph.db").symlink_to(other / "graph.db")
+    with closing(factory.make_graph_store(_settings(data))) as graph:
+        graph.upsert_node("Entity", "n1", {"name": "n1"}, space_id="concept")
+    with closing(sqlite3.connect(other / "graph.db")) as conn:
+        assert conn.execute("SELECT count(*) FROM graph_nodes").fetchone() == (1,)
+
+
+# ---------------------------------------------------------------------------
+# 살펴볼 수 없는 폴더(#700)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def unreadable(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root는 권한 없는 폴더도 읽는다")
+    parent = tmp_path / "parent"
+    (parent / "data").mkdir(parents=True)
+    parent.chmod(0)
+    yield parent / "data"
+    parent.chmod(0o755)
+    assert list((parent / "data").iterdir()) == []
+
+
+@pytest.mark.parametrize("entry", _SERVERS)
+def test_a_server_names_the_reason_for_an_unreadable_folder(tmp_path, unreadable, entry) -> None:
+    code, text = _start(entry, tmp_path, LOCAL_DATA_DIR=str(unreadable))
+    assert code not in (0, None) and "cannot be inspected" in text, text[-3000:]
+    if entry != "rest":  # Starlette는 lifespan의 거부에 traceback을 붙인다.
+        assert "Traceback" not in text
+
+
+@pytest.mark.parametrize("args", [("init",), ("status",), ("user", "list"), ("packs", "list")])
+def test_a_command_names_the_reason_for_an_unreadable_folder(tmp_path, unreadable, args) -> None:
+    code, text = _command(tmp_path / "home", unreadable, *args)
+    assert code == 1 and "cannot be inspected" in text and "Traceback" not in text, text[-3000:]
+
+
+def test_the_local_user_lookup_names_the_reason_for_an_unreadable_folder(unreadable) -> None:
+    with pytest.raises(UnreadableFolderError):
+        factory.make_auth_sql_store(_settings(unreadable))

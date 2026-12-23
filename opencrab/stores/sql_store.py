@@ -410,6 +410,9 @@ class SQLStore:
             )
 
             db_path = make_url(url).database
+            if db_path and db_path != ":memory:":
+                # 엔진은 경로를 abspath로 푼 뒤 연다. 보호 검사도 같은 파일을 보게 한다(#702).
+                db_path = os.path.abspath(db_path)
             if db_path:
                 if allow_single_root:
                     # 단일 모드 billing은 엄격하게 거부한다(예외를 그대로 올린다).

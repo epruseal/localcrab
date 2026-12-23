@@ -20,6 +20,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from opencrab.observability.error_origin import OperatorActionError
+
 logger = logging.getLogger(__name__)
 
 
@@ -381,6 +383,14 @@ def _single_marker(uri: str, timeout: float) -> bool:
 
 _SINGLE_ROOT_NAMES = ("ledger.json", "single.db")
 _SINGLE_ROOT_MESSAGE = "single SQLite root requires SINGLE_SQLITE_FILE"
+_UNREADABLE_FOLDER = (
+    "The folder of the store files cannot be inspected, so nothing was opened or created in it. Check that the user of "
+    "this process can read the folder and pass through each parent folder, then try again."
+)
+
+
+class UnreadableFolderError(OperatorActionError):
+    """단일 root인지 살펴볼 수 없는 폴더(#700). 모르는 폴더에 잠금 파일을 만들지 않도록 엄격하게 거부한다."""
 
 
 def reject_single_root(directory: str) -> None:
@@ -398,7 +408,7 @@ def reject_single_root(directory: str) -> None:
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as exc:
-            raise RuntimeError(f"{_SINGLE_ROOT_MESSAGE}: cannot inspect {directory}: {exc.strerror or exc}") from exc
+            raise UnreadableFolderError(_UNREADABLE_FOLDER) from exc
         raise RuntimeError(f"{_SINGLE_ROOT_MESSAGE}: {directory}")
 
 

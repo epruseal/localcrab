@@ -191,7 +191,6 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs register PACK_ID` | 등록부에 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다. 기본은 계획만 내고 `--apply`로 적용한다. 모든 배치가 받는다([절차와 거부](./docs/pack-contract-layer.md#등록부-밖-팩-id의-등록-1044)) |
 | `opencrab packs backfill-pack-id` | 그래프의 노드와 엣지에 `pack_id` 역보충 (기본 dry-run, `--dry-run/--no-dry-run`, `--apply`로 적용, `--assume-pack-id`). 단일 SQLite도 받는다([절차와 거부](./docs/pack-contract-layer.md#팩-소속의-역보충-686)) |
 | `opencrab packs move-nodes` | 단일 SQLite 모드에서 노드 id와 임베딩을 유지해 팩 소속을 이동한다. 기본 동작은 dry run이다. |
-| `opencrab packs reindex-bm25` | BM25 캐시 강제 재구성 |
 | `opencrab packs bm25-index status\|backfill\|verify\|rebuild\|drop` | 영속 노드 BM25 색인 관리. 단일 SQLite는 `rebuild`로, 다섯 파일은 `drop`과 `backfill`로 다시 만든다([issue-541](./docs/issue-541-db-bm25.md)) |
 | `opencrab packs incoming-edge-index` | 들어오는 엣지가 많은 노드의 이웃 조회를 빠르게 하는 그래프 색인의 상태를 낸다. `--apply`로 만들고 `--drop --apply`로 지운다. 로컬 SQLite만 받는다([절차](./docs/migrations.md#18-들어오는-엣지-색인)) |
 | `opencrab packs document-indexes [INDEX]...` | 팩 하나의 문서 조회와 사용자 하나의 사용량 집계를 빠르게 하는 문서 저장소 색인의 상태를 낸다. `--apply`로 만들고 `--drop --apply`로 지운다. 이름을 적으면 그 색인만 다룬다. 로컬 SQLite만 받는다([절차](./docs/migrations.md#16-문서-저장소의-선택-색인)) |

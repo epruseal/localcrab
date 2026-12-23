@@ -248,6 +248,25 @@ class Settings(BaseSettings):
         """
         return expand_user_path(v)
 
+    @field_validator("local_data_dir", mode="after")
+    @classmethod
+    def _fix_data_folder(cls, v: str) -> str:
+        """데이터 폴더를 링크까지 푼 절대 경로 하나로 고정한다(#702).
+
+        SQLite는 링크를 푼 뒤 ``..``를 처리하고 SQLAlchemy는 ``..``를 글자로 먼저 지운다. 여기서 한 번 풀면
+        저장소, 잠금, 검사가 같은 폴더를 받는다. 두 방식이 다른 폴더를 가리키는 값은 거부한다. 한쪽을 고르면
+        다른 폴더에 있던 사용자와 토큰이 조용히 바뀐다. 빈 값은 그대로 둔다. ``init``과 자동 생성이 거부한다.
+        """
+        if not v.strip():
+            return v
+        folder = os.path.realpath(v)
+        if os.path.realpath(os.path.abspath(v)) != folder:
+            raise ValueError(
+                "LOCAL_DATA_DIR has '..' after a symbolic link, so it can mean two folders, and earlier versions used "
+                "both. Read docs/migrations.md section 19, then set LOCAL_DATA_DIR to the absolute path of one folder."
+            )
+        return folder
+
     # ------------------------------------------------------------------
     # 벡터 스토어 백엔드 (VECTOR_BACKEND 환경변수) — 임베딩 백엔드와 독립 축.
     #
