@@ -1376,7 +1376,12 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 2. `opencrab packs audit --all`로 남은 불일치를 본다.
 3. 다섯 파일에서는 그 행을 원래의 적재로 다시 쓴다. 단일 SQLite에서는 [`packs repair-rows`](#어긋난-행의-수리-951-305)로 고친다.
 
-**단일 SQLite의 한계.** 문서나 벡터에도 소유 팩이 없는 id는 지금 맞출 방법이 없다. `repair-rows`는 `row_without_pack`으로 건너뛰고, 적재는 소유 팩이 다른 행을 바꾸지 않으므로 거부한다. 그런 id에 적용하면 그래프만 팩을 얻어 `packs audit`이 실패로 판정하고, 그 팩의 `packs delete`가 `shared_ids`로 막힌다. 적용하기 전에 `packs audit --all`의 `rows_without_pack.tables`에서 `doc_nodes`와 벡터 표의 수를 보고, 0이 아니면 적용하지 않는다(#1082).
+**단일 SQLite의 한계.** 팩을 받을 노드의 문서, 원문이나 벡터에 소유 팩이 없거나 다른 팩이 적혀 있으면 적용을 거부한다(`owner_conflicts`). 그래프만 팩을 얻으면 `packs audit`이 실패로 판정하고 그 팩의 `packs delete`가 `shared_ids`로 막히기 때문이다. 문서에 적힌 팩이 맞고 `--assume-pack-id`로 준 팩이 틀렸으면 맞는 팩으로 다시 돌린다. 그 밖에는 그런 행을 제자리에서 고치는 명령이 아직 없다. `repair-rows`는 `row_without_pack`으로 건너뛰고, 적재는 소유 팩이 다른 행을 바꾸지 않는다. 그때 할 수 있는 일은 둘이다.
+
+- 모든 팩의 입력이 있으면 빈 저장소에 전부 다시 적재한다.
+- 전환 전의 다섯 파일을 계속 쓸 수 있으면, 거기서 역보충하고 다시 적재한 뒤 단일 파일로 옮긴다.
+
+둘 다 안 되면 지금은 고칠 방법이 없다. 저장소를 그대로 둔다.
 
 **단일 SQLite의 적용.** 계획, 확인, 그래프의 쓰기와 팩의 시각(#504)이 한 트랜잭션이다. 거부하거나 쓰기가 실패하면 행은 하나도 바뀌지 않고 종료 코드 1이다. 바뀔 엣지의 끝점 노드가 없어도 거부한다. 출력을 받지 못해 적용됐는지 모르면 dry-run을 다시 돌린다. 다시 적용해도 이미 바뀐 행은 바뀌지 않는다. 출력에 아래 항목이 더 있다.
 
@@ -1384,6 +1389,7 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 |---|---|---|
 | `refused_packs` | 바뀌는 행의 팩 가운데 쓰기를 받지 않는 팩과 이유. `not_registered`(등록부에 없음), `not_ready`(생성이 끝나지 않음), `deletion_pending`(삭제 중), `incarnation_missing`(세대 없음) | 하나라도 있으면 거부 |
 | `new_cross_pack_edges` | 적용하면 엣지와 끝점의 소유가 새로 갈리는 엣지. 이런 엣지는 그 팩의 조회에 나오지 않는다. 이미 갈려 있던 엣지는 없다 | 하나라도 있으면 거부 |
+| `owner_conflicts` | 팩을 받을 노드 가운데 문서, 원문이나 벡터의 소유 팩이 없거나 그 팩과 다른 것. [진단](#팩-정합성-진단-237)의 검사 이름(`document_owner_differs`, `source_owner_differs`, `vector_owner_differs`)마다 수(`count`)와 예시 id(`samples`)다. 이 표를 읽지 못하면 명령이 실패한다 | 하나라도 있으면 거부 |
 | `version_owned_skipped` | 판본이 소유해서 건너뛴 행의 수. 논리 대상, 개정본과 개정본에서 나가는 엣지다 | 건너뜀 |
 
 `receipt`에는 바뀐 행만 있고, 바뀔 행이 없으면 `null`이다. 다섯 파일의 `receipt`에는 이미 팩이 있던 행도 있다. 다섯 파일은 위의 거부를 하지 않는다.

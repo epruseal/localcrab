@@ -220,6 +220,85 @@ def test_backfill_does_not_make_a_cross_pack_edge(single, name):
     assert _graph(single) == rows
 
 
+def _document_pack(world: World, pack: str | None) -> None:
+    world.run("docs", "UPDATE doc_nodes SET properties = json_patch(properties, json_object('pack_id', ?)) "
+                      "WHERE node_id = ?", (pack, NODE))
+
+
+def _unowned_source(world: World) -> None:
+    world.run("docs", "UPDATE doc_sources SET source_id = ?, metadata = json_remove(metadata, '$.pack_id', '$.source') "
+                      "WHERE source_id = ?", (NODE, f"{A}-src"))
+
+
+CONFLICTS = {
+    "document_without_pack": (lambda w: _document_pack(w, None), "document_owner_differs"),
+    "document_of_another_pack": (lambda w: _document_pack(w, B), "document_owner_differs"),
+    "vector_of_another_pack": (lambda w: w.set_vector_owner(NODE, B), "vector_owner_differs"),
+    "vector_metadata_without_pack": (lambda w: w.set_vector_metadata_owner(NODE, None), "vector_owner_differs"),
+    "source_without_pack": (_unowned_source, "source_owner_differs"),
+}
+
+
+@pytest.mark.parametrize("name", CONFLICTS)
+def test_backfill_refuses_a_node_whose_other_rows_have_no_or_another_pack(single, name):
+    """그래프만 팩을 얻으면 진단이 실패로 바뀐다. 맞는 노드가 함께 있어도 아무것도 쓰지 않는다."""
+    inject, check = CONFLICTS[name]
+    for node_id in (NODE, f"{A}-e0"):
+        _loosen(single, node_id)
+    inject(single)
+    _age(single)
+    rows = _graph(single)
+    want = {check: {"count": 1, "samples": [NODE]}}
+
+    code, plan, text = _cli(single, *BACKFILL)
+    assert (code, plan["owner_conflicts"]) == (0, want) and "--apply refuses this plan" in text
+    code, out, text = _cli(single, *BACKFILL, "--apply")
+    assert (code, out["owner_conflicts"], out["receipt"]) == (1, want, None), text
+    assert (out["refused_packs"], out["new_cross_pack_edges"]) == ([], [])
+    message = " ".join(text.split())
+    assert "Nothing was written" in message and f"{check}=1." in message
+    assert "load all packs into a new empty store" in message
+    assert _graph(single) == rows and _dated(single) == []
+
+
+def test_backfill_needs_the_vector_table_to_compare_owners(single, monkeypatch):
+    """벡터의 소유를 읽지 못하면 맞다고 보지 않는다."""
+    monkeypatch.setattr("opencrab.pack.audit._vectors", lambda *_args: (None, "vector_layout_unknown"))
+    _loosen(single, NODE)
+    rows = _graph(single)
+    code, _out, text = _cli(single, *BACKFILL, "--apply")
+    assert code == 1 and "vector_layout_unknown" in text
+    assert _graph(single) == rows
+
+
+def test_a_load_repairs_rows_without_a_pack_only_in_five_files(world):
+    """문서와 벡터에도 팩이 없는 노드. 다섯 파일은 역보충과 적재로 맞춰지고, 단일 파일은 둘 다 거부한다.
+
+    결과가 바뀌면 docs/pack-contract-layer.md의 "단일 SQLite의 한계"도 고친다.
+    """
+    import opencrab.mcp.tools as tools
+
+    _loosen(world, NODE)
+    _document_pack(world, None)
+    world.set_vector_metadata_owner(NODE, None)
+    world.set_vector_owner(NODE, "")
+    code, _out, text = _cli(world, *BACKFILL, "--apply")
+    assert code == (1 if world.layout == "single" else 0), text
+    [node] = [n for n in _content(A)["nodes"] if n["node_id"] == NODE]
+    node["properties"]["source_path"] = f"/data/packs/{A}/x.md"  # _loosen이 넣은 경로. 원래의 입력에도 있던 값이다.
+    world.open()
+    world.monkeypatch.setattr(tools, "_get_context", lambda: world.ctx)
+    with principal_scope(world.principal):
+        errors = tools.pack_ingest(pack_id=A, nodes=[node], edges=[])["node_errors"]
+    world.close()
+    if world.layout == "single":
+        assert errors
+        assert _hits(world.audit()) == {"rows_without_pack": 2}
+    else:
+        assert not errors
+        assert _hits(world.audit()) == {}
+
+
 def test_backfill_accepts_a_cross_pack_edge_that_was_there(single):
     """이미 갈려 있던 엣지는 다른 행의 역보충을 막지 않는다."""
     single.run("graph", "UPDATE graph_edges SET to_id = ?1, properties = json_set(properties, '$.to_id', ?1) "
@@ -296,31 +375,18 @@ def test_backfill_refuses_a_partial_version_schema(single):
 
 
 def test_repair_rows_after_a_backfill(single):
-    """문서에 팩이 있으면 ``repair-rows``가 나머지를 맞춘다. 문서에도 팩이 없으면 건너뛴다."""
-    single.run("docs", "UPDATE doc_nodes SET properties = json_remove(properties, '$.pack_id') WHERE node_id = ?",
-               (f"{A}-e0",))
+    """문서와 벡터가 맞으면 ``repair-rows``가 역보충 뒤의 등록부를 맞춘다."""
     single.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (NODE,))
-    for node_id in (NODE, f"{A}-e0"):
-        _loosen(single, node_id)
+    _loosen(single, NODE)
     assert _cli(single, *BACKFILL, "--apply")[0] == 0
-    assert _hits(single.audit()), "역보충만으로는 문서와 등록부가 맞지 않는다"
+    assert _hits(single.audit()), "역보충만으로는 등록부가 맞지 않는다"
     plan = _repair_plan(single)
     assert [a.rows.node_id for a in plan.actions] == [NODE]
-    assert [(s["id"], s["reason"]) for s in plan.skipped] == [(f"{A}-e0", "row_without_pack")]
+    assert plan.skipped == []
     single.backups = single.root.parent / "backups"
     single.backups.mkdir()
     assert _repair(single, plan)["repaired"] == [NODE]
     assert not any(NODE in json.dumps(check) for check in single.audit()["checks"].values())
-    # 문서에 팩이 없는 행은 다시 적재해도 고쳐지지 않는다. 문서가 바뀌면 docs/pack-contract-layer.md도 고친다.
-    import opencrab.mcp.tools as tools
-
-    [node] = [n for n in _content(A)["nodes"] if n["node_id"] == f"{A}-e0"]
-    single.open()
-    single.monkeypatch.setattr(tools, "_get_context", lambda: single.ctx)
-    with principal_scope(single.principal):
-        assert tools.pack_ingest(pack_id=A, nodes=[node], edges=[])["node_errors"]
-    single.close()
-    assert "document_owner_differs" in _hits(single.audit())
 
 
 @pytest.mark.parametrize("layout", ["single", "five"])

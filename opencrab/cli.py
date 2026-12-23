@@ -1935,8 +1935,10 @@ def packs_backfill_pack_id(
 
     The command writes the graph only. With ``SINGLE_SQLITE_FILE`` it writes
     nothing and exits 1 when a changed row belongs to a pack that cannot take
-    writes (``refused_packs``) or when the plan makes a cross-pack edge
-    (``new_cross_pack_edges``). It leaves version rows alone (#686).
+    writes (``refused_packs``), when the plan makes a cross-pack edge
+    (``new_cross_pack_edges``), or when a document, source or vector of a node
+    has no pack or another pack (``owner_conflicts``). It leaves version rows
+    alone (#686).
     """
     from opencrab.config import get_settings
     from opencrab.ontology.pack_provenance import resolve_backfill_dry_run
@@ -1957,7 +1959,7 @@ def packs_backfill_pack_id(
         if shared is not None:
             if effective_dry_run:
                 with shared.read_transaction() as conn:
-                    plan = provenance_backfill.plan_single(conn, assume_pack_id)
+                    plan = provenance_backfill.plan_single(conn, assume_pack_id, cfg.vector_collection)
                 summary = plan.summary
             else:
                 plan, summary = provenance_backfill.apply_single(cfg, shared, assume_pack_id)
@@ -1970,7 +1972,14 @@ def packs_backfill_pack_id(
     # The plan has one record for each owned row. Rich highlighting multiplies the memory of a large plan.
     click.echo(json.dumps(summary, ensure_ascii=False, indent=2))
     if refused:
-        why = "see refused_packs and new_cross_pack_edges."
+        why = "see refused_packs, new_cross_pack_edges and owner_conflicts."
+        if summary["owner_conflicts"]:
+            counts = ", ".join(f"{name}={entry['count']}" for name, entry in summary["owner_conflicts"].items())
+            why += (f" Nodes with a document, source or vector of no pack or of another pack: {counts}."
+                    " If those rows have the correct pack, give that pack with --assume-pack-id."
+                    " If they do not, this command cannot repair them, because it writes the graph only."
+                    " If you have the input of every pack, load all packs into a new empty store."
+                    " If you do not, no command repairs these rows now, and the store stays as it is.")
         if not effective_dry_run:
             err_console.print(f"[red]Nothing was written: {why}[/red]")
             raise SystemExit(1)

@@ -3,6 +3,8 @@
 이 명령은 그래프의 ``pack_id``만 채운다. 단일 파일에서는 계획, 확인, 쓰기와 팩의 시각이 트랜잭션 하나다.
 단일 파일의 보통 쓰기가 지키는 것을 이 쓰기도 지킨다. 바뀌는 행의 팩은 쓰기를 받는 팩이어야 하고, 판본이
 소유한 행은 건너뛰며(#808 계약 10절), 엣지와 끝점의 소유가 갈리는 새 엣지를 만들지 않는다(#148).
+팩을 받을 노드의 문서, 원문이나 벡터가 다른 팩의 것이거나 소유 팩이 없으면 쓰지 않는다. 그래프만 팩을 얻으면
+진단이 실패로 바뀌고 그 팩을 지울 수 없게 되기 때문이다.
 """
 
 from __future__ import annotations
@@ -13,7 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.ontology import pack_provenance
+from opencrab.pack import audit
 from opencrab.versions.owned import owned_content_ids, owned_node_ids
+
+# 그래프가 팩을 얻은 뒤에 진단이 실패로 볼 소유의 어긋남.
+OWNER_CHECKS = ("document_owner_differs", "source_owner_differs", "vector_owner_differs")
 
 
 def read_plan(source: str | Path | sqlite3.Connection, assume_pack_id: str | None) -> dict[str, Any]:
@@ -37,7 +43,7 @@ class SinglePlan:
 
     @property
     def refused(self) -> bool:
-        return bool(self.summary["refused_packs"] or self.summary["new_cross_pack_edges"])
+        return any(self.summary[name] for name in ("refused_packs", "new_cross_pack_edges", "owner_conflicts"))
 
 
 def _gains(record: dict[str, Any]) -> bool:
@@ -95,13 +101,38 @@ def _new_cross_pack_edges(records: tuple[dict[str, Any], ...]) -> list[dict[str,
     return out
 
 
-def plan_single(conn: sqlite3.Connection, assume_pack_id: str | None) -> SinglePlan:
+def _owner_conflicts(conn: sqlite3.Connection, changes: list[dict[str, Any]], vector_table: str) -> dict[str, Any]:
+    """팩을 받을 노드 가운데 다른 저장소의 행과 소유가 어긋나게 될 것. 검사 이름마다 수와 예시 id다."""
+    gained = {r["node_id"]: r["proposed_pack_id"] for r in changes if r["kind"] == "node" and _gains(r)}
+    if not gained:
+        return {}
+    vectors, reason = audit._vectors(conn, vector_table)
+    if vectors is None:
+        raise RuntimeError(f"the owners of the vectors cannot be read: {reason}")
+    store = audit._Store(conn, conn, conn, vectors)
+    found: dict[str, Any] = {}
+    for batch in audit._batches(gained):
+        for node_id, state in store.states(batch).items():
+            if state.graph is not None:
+                state.graph = (gained[node_id], *state.graph[1:])
+            judged = audit.judge(state)
+            for check in OWNER_CHECKS:
+                if check in judged:
+                    entry = found.setdefault(check, {"count": 0, "samples": []})
+                    entry["count"] += 1
+                    if len(entry["samples"]) < audit.DEFAULT_LIMIT:
+                        entry["samples"].append(node_id)
+    return found
+
+
+def plan_single(conn: sqlite3.Connection, assume_pack_id: str | None, vector_table: str) -> SinglePlan:
     """``conn``의 트랜잭션에서 계획을 만들고 거부할 것을 찾는다. 읽기만 한다."""
     plan = read_plan(conn, assume_pack_id)
     changes, skipped = _changes(conn, plan["records"])
     incarnations, refused = _pack_states(conn, {r["proposed_pack_id"] for r in changes})
     summary = {**plan, "version_owned_skipped": skipped, "refused_packs": refused,
-               "new_cross_pack_edges": _new_cross_pack_edges(plan["records"])}
+               "new_cross_pack_edges": _new_cross_pack_edges(plan["records"]),
+               "owner_conflicts": _owner_conflicts(conn, changes, vector_table)}
     return SinglePlan(summary, changes, incarnations, {r["proposed_pack_id"] for r in changes if _gains(r)})
 
 
@@ -122,7 +153,7 @@ def apply_single(settings: Any, shared: Any, assume_pack_id: str | None) -> tupl
             raise RuntimeError("the graph store is not available")
         receipt = None
         with shared.unit_of_work() as conn:
-            plan = plan_single(conn, assume_pack_id)
+            plan = plan_single(conn, assume_pack_id, settings.vector_collection)
             if plan.changes and not plan.refused:
                 shared.validate_pack_writes(plan.incarnations)
                 receipt = asdict(graph.backfill_pack_provenance(plan.changes))
