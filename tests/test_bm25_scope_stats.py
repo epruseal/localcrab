@@ -20,6 +20,7 @@ from opencrab.ontology.query import HybridQuery
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests._document_indexes import drop_document_indexes
 
 pytestmark = pytest.mark.skipif(
     sqlite3.sqlite_version_info < (3, 43, 0),
@@ -363,6 +364,7 @@ def test_a_pending_row_with_broken_properties_counts_only_by_its_indexed_pack(
         tmp_path, monkeypatch):
     with_secret, _without = _twins(tmp_path, 1)
     _hold_pending(with_secret, monkeypatch)
+    drop_document_indexes(with_secret._conn)
     with with_secret._tx() as conn:
         conn.execute("UPDATE doc_nodes SET properties = '{not json' "
                      "WHERE node_id IN ('n0001', 's0001')")
@@ -710,6 +712,7 @@ def test_scope_pending_keys_match_the_python_rule_and_skip_out_of_scope_rows_in_
         "x-ko-esc": '{"pack_id": "\\ud329", "text": "t"}',
         "x-ko-raw": '{"pack_id": "팩", "text": "t"}',
     }
+    drop_document_indexes(store._conn)
     with store._tx() as conn:
         for node_id, props in odd.items():
             conn.execute("INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at)"

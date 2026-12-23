@@ -194,6 +194,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs reindex-bm25` | BM25 캐시 강제 재구성 |
 | `opencrab packs bm25-index status\|backfill\|verify\|rebuild\|drop` | 영속 노드 BM25 색인 관리. 단일 SQLite는 `rebuild`로, 다섯 파일은 `drop`과 `backfill`로 다시 만든다([issue-541](./docs/issue-541-db-bm25.md)) |
 | `opencrab packs incoming-edge-index` | 들어오는 엣지가 많은 노드의 이웃 조회를 빠르게 하는 그래프 색인의 상태를 낸다. `--apply`로 만들고 `--drop --apply`로 지운다. 로컬 SQLite만 받는다([절차](./docs/migrations.md#18-들어오는-엣지-색인)) |
+| `opencrab packs document-indexes [INDEX]...` | 팩 하나의 문서 조회와 사용자 하나의 사용량 집계를 빠르게 하는 문서 저장소 색인의 상태를 낸다. `--apply`로 만들고 `--drop --apply`로 지운다. 이름을 적으면 그 색인만 다룬다. 로컬 SQLite만 받는다([절차](./docs/migrations.md#16-문서-저장소의-선택-색인)) |
 | `opencrab packs source-fts-orphans` | `doc_sources` 행이 없는 소스 FTS 행을 보고하고 `--apply`로 지움. 단일 SQLite도 받는다([issue-642](./docs/issue-642-source-fts-lookup.md)) |
 | `opencrab packs repair-registry` | 생성이 끝나지 않은 팩 등록부 행을 판정·해소 (`--older-than`, `--promote`, `--apply`)[^repair] |
 | `opencrab packs repair-anchors` | `ready` 팩이 잃어버린 graph 앵커를 다시 만듦 (`--pack-id`, `--apply`)[^anchors] |

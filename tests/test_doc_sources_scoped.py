@@ -11,6 +11,8 @@ import sqlite3
 
 import pytest
 
+from tests._document_indexes import drop_document_indexes
+
 PACK_A = "pack-a"
 PACK_B = "pack-b"
 
@@ -165,6 +167,7 @@ class TestListSourcesScopedSurvivesMalformedMetadata:
             ).fetchall()
 
     def test_list_sources_scoped_survives_one_malformed_metadata_row(self, store):
+        drop_document_indexes(store._conn)
         _source(store, "good", PACK_A)
         store.upsert_source("bad", "bad text", {"pack_id": PACK_A})
         store._exec_write(
@@ -179,6 +182,7 @@ class TestListSourcesScopedSurvivesMalformedMetadata:
         assert got == {"good"}, "malformed metadata row must be excluded, not raise"
 
     def test_count_sources_scoped_survives_one_malformed_metadata_row(self, store):
+        drop_document_indexes(store._conn)
         _source(store, "good", PACK_A)
         store.upsert_source("bad", "bad text", {"pack_id": PACK_A})
         store._exec_write(

@@ -3241,31 +3241,38 @@ def _doc_node_fingerprints(
     않는다. 쓰기 게이트가 고칠 수 있는 행도 같이 빠지는 것은 의도한 한계다(게이트를
     부르지 않고는 둘을 못 가른다). 페이지 조회 자체가 실패하면(드라이버 디코딩 실패
     등) 맵 전체를 쓸 수 없으므로 `None` 을 돌려주고 호출자가 비교를 건너뛴다. 부분
-    맵은 돌려주지 않는다. properties 를 한 번에 올리지 않도록
-    `(space, node_id)` 키셋으로 나눠 읽고 행마다 지문만 남긴다. 의도한 모서리: 맵은
+    맵은 돌려주지 않는다. properties 를 한 번에 올리지 않도록 키셋으로 나눠 읽고
+    행마다 지문만 남긴다. SQLite 의 키는 `rowid` 다. 팩 색인의 항목은 그 순서이고 색인이
+    없으면 표가 그 순서라서, 어느 쪽이든 앞 묶음의 행을 다시 읽지 않는다. `(space, node_id)`
+    로 나누면 팩 색인이 있을 때 묶음마다 팩의 모든 행을 읽고 정렬한다(#975). 의도한 모서리: 맵은
     팩의 문서 행 수만큼 상주한다. 팩이 메모리를 넘기면 입력 샤드의 node_id 로
     범위를 좁히는 것이 업그레이드 경로다.
     """
     table = docs._table("doc_nodes")
     pred = _json_str_eq(docs._dialect, "properties", "pack_id", "pack")
     anchor_sql = build_anchor_sql(docs._dialect)
-    sql = f"""
-        SELECT space, node_id, node_type, properties
+    by_rowid = docs._dialect.name == "sqlite"
+    key = ("rowid",) if by_rowid else ("space", "node_id")
+    binds = [f"last_{column}" for column in key]
+    # 첫 묶음은 하한도 읽는다. SQLite의 가장 작은 rowid가 그 값이다.
+    first, following = (f"""
+        SELECT space, node_id, node_type, properties{", rowid AS row_number" if by_rowid else ""}
         FROM {table}
         WHERE {pred}
           AND NOT {anchor_sql}
-          AND (space, node_id) > (:last_space, :last_node_id)
-        ORDER BY space, node_id
+          AND ({", ".join(key)}) {after} ({", ".join(f":{bind}" for bind in binds)})
+        ORDER BY {", ".join(key)}
         LIMIT :batch
-    """
+    """ for after in (">=", ">"))
+    sql = first
     out: dict[tuple[str, str], tuple[str, bytes] | None] = {}
-    last_space = last_node_id = ""
+    last: tuple[Any, ...] = (-(2**63),) if by_rowid else ("", "")
     while True:
         try:
             rows = docs._fetch_all(sql, {
-                "pack": pack_name, "last_space": last_space,
-                "last_node_id": last_node_id, "batch": _DOC_FP_BATCH,
+                "pack": pack_name, "batch": _DOC_FP_BATCH, **dict(zip(binds, last, strict=True)),
             })
+            sql = following
         except Exception as exc:
             if getattr(docs, "shared_file", None) is not None:
                 log.warning("doc 지문 조회 실패(%s) reason=doc_fingerprint_unavailable", pack_name)
@@ -3276,7 +3283,8 @@ def _doc_node_fingerprints(
         for row in rows:
             space = docs._row_get(row, "space")
             node_id = docs._row_get(row, "node_id")
-            last_space, last_node_id = space, node_id  # 예외 경로에서도 커서가 전진한다
+            # 예외 경로에서도 커서가 전진한다
+            last = (docs._row_get(row, "row_number"),) if by_rowid else (space, node_id)
             try:
                 out[(space, node_id)] = _doc_content_fingerprint(
                     docs._row_get(row, "node_type"),

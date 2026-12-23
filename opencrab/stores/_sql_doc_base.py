@@ -151,6 +151,29 @@ DOC_STORE_SCHEMA = SchemaSpec(
 )
 
 
+# Optional SQLite indexes of the document store (#975, #1056). A new store gets them with its
+# tables. An existing store gets them only from ``opencrab packs document-indexes --apply``.
+# They stay out of ``DOC_STORE_SCHEMA``: one row that is not JSON stops the build of an index on a
+# JSON field, and that must not stop the store. A read uses such an index only when its SQL text
+# holds the same expression, so the reads below ask with ``json_get`` and not ``json_get_safe``.
+#
+# The two owner indexes also hold the JSON type, because only a JSON string is an owner (#960). The
+# count then reads the index alone. The metadata of a source is stored behind its text.
+#
+# ``timestamp`` is the second column of the audit index on purpose. With ``(subject_id, event_type)``
+# SQLite can choose that index for the newest rows of a user, and it then reads and sorts all of them.
+DOCUMENT_INDEXES = (
+    IndexSpec("idx_doc_nodes_pack", "doc_nodes", json_key=("properties", "pack_id")),
+    IndexSpec("idx_doc_sources_pack", "doc_sources", json_key=("metadata", "pack_id")),
+    IndexSpec("idx_doc_sources_source", "doc_sources", json_key=("metadata", "source")),
+    IndexSpec("idx_doc_nodes_owner", "doc_nodes",
+              "json_extract(properties, '$.owner_id'), json_type(properties, '$.owner_id')"),
+    IndexSpec("idx_doc_sources_user", "doc_sources",
+              "json_extract(metadata, '$.user_id'), json_type(metadata, '$.user_id')"),
+    IndexSpec("idx_audit_subject", "audit_log", "subject_id, timestamp DESC, event_type"),
+)
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """``json.loads(..., object_pairs_hook=...)`` 훅: 중복 키를 감지하면
     거부한다.
@@ -183,7 +206,7 @@ def _ts_str(value: Any) -> str:
 
 
 def _json_str_in(
-    dialect: SqlDialect, col: str, key: str, placeholder: str
+    dialect: SqlDialect, col: str, key: str, placeholder: str, *, safe: bool = True
 ) -> tuple[str, Callable[[list[str]], Any]]:
     """Array-bind sibling of ``opencrab/pack/load.py``'s ``_json_str_eq`` --
     same STRING-TYPE-ONLY strictness (the JSON/JSONB value must actually be
@@ -200,12 +223,16 @@ def _json_str_in(
     ``list_sources_scoped`` inherits the same "well past that" requirement
     ``list_nodes_scoped`` was built for) applied to the same typed JSON
     extraction ``_json_str_eq`` uses.
+
+    ``safe=False`` compares the expression of ``DOCUMENT_INDEXES``, so that an index can
+    serve the read. A row that is not JSON then raises. See ``_index_first``. The type check
+    stays guarded, so both forms select the same rows.
     """
     # issue #415: json_get_safe (not the bare json_get) -- a syntactically
     # malformed properties/metadata value must fold to SQL NULL here instead
     # of raising, whether this fragment lands in a WHERE clause or (as codex
     # 2라운드 지적 3 reproduced) a SELECT-list position.
-    raw = dialect.json_get_safe(col, key)
+    raw = (dialect.json_get_safe if safe else dialect.json_get)(col, key)
     frag, transform = dialect.in_string_array(raw, placeholder)
     type_check = (
         f"(CASE WHEN {json_valid_expr(col)} THEN json_type({col}, '$.{key}') = 'text' ELSE 0 END)"
@@ -216,7 +243,7 @@ def _json_str_in(
 
 
 def _doc_owner_pred_scoped(
-    dialect: SqlDialect, placeholder: str
+    dialect: SqlDialect, placeholder: str, *, safe: bool = True
 ) -> tuple[str, Callable[[list[str]], Any]]:
     """Array-bind sibling of ``opencrab/pack/load.py``'s ``_doc_owner_pred``
     -- the SAME canon, REPLICATED rather than imported (issue #201 §4-B).
@@ -255,8 +282,8 @@ def _doc_owner_pred_scoped(
     ``:pack`` reuse for the established precedent), so the caller supplies
     exactly one bound value under this name.
     """
-    pack_frag, transform = _json_str_in(dialect, "metadata", "pack_id", placeholder)
-    source_frag, _ = _json_str_in(dialect, "metadata", "source", placeholder)
+    pack_frag, transform = _json_str_in(dialect, "metadata", "pack_id", placeholder, safe=safe)
+    source_frag, _ = _json_str_in(dialect, "metadata", "source", placeholder, safe=safe)
     pack_absent = f"{dialect.json_truthy_text('metadata', 'pack_id')} IS NULL"
     return f"(({pack_frag}) OR ({pack_absent} AND ({source_frag})))", transform
 
@@ -298,6 +325,19 @@ class _SqlDocStoreBase(abc.ABC):
 
     @abc.abstractmethod
     def _row_get(self, row: Any, name: str) -> Any: ...
+
+    def _index_first(self, build: Callable[[bool], tuple[str, dict[str, Any]]], fetch: Callable[..., Any]) -> Any:
+        """Read with the expressions of the optional indexes, ``build(False)`` (#975).
+
+        SQLite raises "malformed JSON" for a row that is not JSON (#415). ``build(True)``
+        then gives the same answer without that row. A table with such a row has no index.
+        """
+        try:
+            return fetch(*build(False))
+        except Exception as exc:
+            if str(exc) != "malformed JSON":
+                raise
+            return fetch(*build(True))
 
     @abc.abstractmethod
     def _require_available(self) -> None: ...
@@ -623,8 +663,8 @@ class _SqlDocStoreBase(abc.ABC):
         SINGLE clause is enough here (unlike the graph store's
         ``_scoped_node_where``, which ANDs a second ``IS NOT NULL`` clause
         onto a bare ``json_get`` membership test for index reasons) --
-        ``doc_nodes`` has no pack_id index to preserve (see
-        ``DOC_STORE_SCHEMA``'s index list), and ``json_truthy_text``
+        the read takes the newest rows of ``idx_doc_nodes_updated_tiebreak``, and it does
+        not use the optional ``idx_doc_nodes_pack`` (#975), and ``json_truthy_text``
         already returns SQL NULL for a missing/falsy pack_id, which never
         satisfies ``IN``/``= ANY(...)`` membership on either dialect -- so
         an unpackaged row is excluded by the SAME clause that does the
@@ -659,7 +699,7 @@ class _SqlDocStoreBase(abc.ABC):
         """(pack_id, node_id, updated_at) of the named node documents of one space, in
         no order (#583). ``pack_id`` is None when the document holds no string there.
 
-        The primary key finds the rows: no index of this table holds the pack. The
+        The primary key finds the rows. The
         read is not scoped, so the caller compares ``pack_id`` with its own node."""
         self._require_available()
         if not node_ids:
@@ -681,17 +721,23 @@ class _SqlDocStoreBase(abc.ABC):
         self._require_available()
         if not pack_ids:
             return 0
-        table = self._table("doc_nodes")
-        pid_expr = self._dialect.json_truthy_text("properties", "pack_id")
-        pack_frag, transform = self._dialect.in_string_array(pid_expr, ":sc_packs")
-        where_parts = [pack_frag]
-        params: dict[str, Any] = {"sc_packs": transform(sorted(set(pack_ids)))}
-        if space:
-            where_parts.append("space=:space")
-            params["space"] = space
-        sql = f"SELECT COUNT(*) FROM {table} WHERE {' AND '.join(where_parts)}"  # noqa: S608
-        row = self._fetch_one(sql, params)
-        return int(row[0]) if row else 0
+        as_text = self._dialect.json_truthy_text("properties", "pack_id")
+        packs = sorted(set(pack_ids))
+
+        def build(safe: bool) -> tuple[str, dict[str, Any]]:
+            params: dict[str, Any]
+            if len(packs) == 1:
+                tag, params = pack_tag_where(self._dialect, "properties", packs[0], safe=safe)
+                where = f"({tag}) AND {as_text} = :pack_tag"
+            else:
+                # One statement reads one state, so a row that moves between two packs counts once.
+                where, transform = self._dialect.in_string_array(as_text, ":sc_packs")
+                params = {"sc_packs": transform(packs)}
+            if space:
+                where, params = f"{where} AND space=:space", {**params, "space": space}
+            return f"SELECT COUNT(*) FROM {self._table('doc_nodes')} WHERE {where}", params  # noqa: S608
+
+        return int(self._index_first(build, self._fetch_one)[0])
 
     def bm25_fingerprint(self, limit: int = 50000) -> tuple[int, str]:
         """Cheap ``(COUNT(*), MAX(updated_at))`` staleness probe over the WHOLE
@@ -1003,25 +1049,21 @@ class _SqlDocStoreBase(abc.ABC):
         self._require_available()
         if not pack_ids or limit <= 0:
             return []
-        table = self._table("doc_sources")
-        pred, transform = _doc_owner_pred_scoped(self._dialect, ":sc_packs")
-        params: dict[str, Any] = {
-            "sc_packs": transform(sorted(set(pack_ids))),
-            "lim": limit,
-        }
         # ORDER BY ingested_at DESC, source_id: same determinism reasoning
         # as list_nodes_scoped's tie-breaker (issue #63) -- an unordered
         # LIMIT has no SQL-standard-guaranteed row selection, and
         # pack_fork's CAP+1 truncation-detection read (design §5-1 step 4)
         # needs a stable row selection for "did we get CAP+1 back" to mean
         # the same thing across repeated calls.
-        sql = (
-            f"SELECT source_id, text, metadata, ingested_at"
-            f" FROM {table} WHERE {pred}"
-            f" ORDER BY ingested_at DESC, source_id LIMIT :lim"
-        )
-        rows = self._fetch_all(sql, params)
-        return [self._row_to_source(r) for r in rows]
+        def build(safe: bool) -> tuple[str, dict[str, Any]]:
+            pred, transform = _doc_owner_pred_scoped(self._dialect, ":sc_packs", safe=safe)
+            return (
+                f"SELECT source_id, text, metadata, ingested_at"  # noqa: S608
+                f" FROM {self._table('doc_sources')} WHERE {pred}"
+                f" ORDER BY ingested_at DESC, source_id LIMIT :lim"
+            ), {"sc_packs": transform(sorted(set(pack_ids))), "lim": limit}
+
+        return [self._row_to_source(r) for r in self._index_first(build, self._fetch_all)]
 
     def has_pack_rows(self, pack_id: str) -> bool:
         """True when a node document or a source belongs to ``pack_id`` (#920).
@@ -1031,8 +1073,10 @@ class _SqlDocStoreBase(abc.ABC):
         that its ``source`` names (``_doc_owner_pred_scoped``). A ``source`` number counts in
         PostgreSQL, which is the safe direction.
 
-        The schema has no pack index on these tables, so a free id reads both tables. The
-        predicate uses the optional indexes of docs/migrations.md when they exist.
+        Without the pack indexes of ``DOCUMENT_INDEXES`` a free id reads both tables. An id that
+        is a number with a fraction, an exponent or more than 63 bits, or ``Inf``, reads them always
+        (``pack_tag_where``). In
+        PostgreSQL every id that reads as a number or as ``True`` does.
         """
         self._require_available()
         if not pack_id:
@@ -1047,13 +1091,7 @@ class _SqlDocStoreBase(abc.ABC):
                     where_sql = f"({where_sql}) OR ({source} = :pack_tag AND {untagged})"
                 return f"SELECT 1 FROM {self._table(table)} WHERE {where_sql} LIMIT 1", params  # noqa: S608
 
-            try:
-                return self._fetch_one(*build(False)) is not None
-            except Exception as exc:
-                # #415: SQLite raises this for a row that is not JSON. Such a row has no tag.
-                if str(exc) != "malformed JSON":
-                    raise
-                return self._fetch_one(*build(True)) is not None
+            return self._index_first(build, self._fetch_one) is not None
 
         return probe("doc_nodes", "properties", by_source=False) or probe("doc_sources", "metadata", by_source=True)
 
@@ -1069,12 +1107,13 @@ class _SqlDocStoreBase(abc.ABC):
         self._require_available()
         if not pack_ids:
             return 0
-        table = self._table("doc_sources")
-        pred, transform = _doc_owner_pred_scoped(self._dialect, ":sc_packs")
-        params: dict[str, Any] = {"sc_packs": transform(sorted(set(pack_ids)))}
-        sql = f"SELECT COUNT(*) FROM {table} WHERE {pred}"  # noqa: S608
-        row = self._fetch_one(sql, params)
-        return int(row[0]) if row else 0
+
+        def build(safe: bool) -> tuple[str, dict[str, Any]]:
+            pred, transform = _doc_owner_pred_scoped(self._dialect, ":sc_packs", safe=safe)
+            sql = f"SELECT COUNT(*) FROM {self._table('doc_sources')} WHERE {pred}"  # noqa: S608
+            return sql, {"sc_packs": transform(sorted(set(pack_ids)))}
+
+        return int(self._index_first(build, self._fetch_one)[0])
 
     # ------------------------------------------------------------------
     # Usage of one user (#960)
@@ -1089,12 +1128,21 @@ class _SqlDocStoreBase(abc.ABC):
         return self._count_json_owner("doc_sources", "metadata", "user_id", user_id)
 
     def _count_json_owner(self, table: str, col: str, key: str, value: str) -> int:
-        """Reads the full table: no index covers the key. A row whose value is not a JSON
-        string, or whose column has no valid JSON, belongs to no user."""
+        """Reads the full table without the owner index of ``DOCUMENT_INDEXES``. A row whose
+        value is not a JSON string, or whose column has no valid JSON, belongs to no user."""
         self._require_available()
-        pred, transform = _json_str_in(self._dialect, col, key, ":owners")
-        sql = f"SELECT COUNT(*) FROM {self._table(table)} WHERE {pred}"  # noqa: S608
-        return int(self._fetch_one(sql, {"owners": transform([value])})[0])
+
+        def build(safe: bool) -> tuple[str, dict[str, Any]]:
+            pred, transform = _json_str_in(self._dialect, col, key, ":owners")
+            if self._dialect.name == "sqlite" and not safe:
+                # Both terms are columns of the index, so no row is read. ``json_valid`` would read
+                # it. Only a value that no writer of this package can store makes a difference:
+                # a JSONB BLOB, and JSON5 text on SQLite 3.42 to 3.44.
+                pred = f"{self._dialect.json_get(col, key)} IN (SELECT value FROM json_each(:owners))"
+                pred += f" AND json_type({col}, '$.{key}') = 'text'"
+            return f"SELECT COUNT(*) FROM {self._table(table)} WHERE {pred}", {"owners": transform([value])}  # noqa: S608
+
+        return int(self._index_first(build, self._fetch_one)[0])
 
     def count_audit_events(self, subject_id: str, event_type: str) -> int:
         """The number of audit rows of one subject and event type."""
@@ -1138,6 +1186,7 @@ class _SqlDocStoreBase(abc.ABC):
         self, limit: int = 100, event_type: str | None = None, subject_id: str | None = None
     ) -> list[dict[str, Any]]:
         """The newest rows. ``event_type`` and ``subject_id`` apply before the limit.
+        ``event_id`` settles equal times, so the rows do not depend on the index (#1056).
 
         ``limit <= 0``: returns ``[]`` without querying -- same contract
         as ``list_nodes`` above."""
@@ -1155,7 +1204,7 @@ class _SqlDocStoreBase(abc.ABC):
             f"SELECT event_id, event_type, subject_id, details, timestamp"
             f" FROM {self._table('audit_log')}"
             f"{' WHERE ' + ' AND '.join(where) if where else ''}"
-            f" ORDER BY timestamp DESC LIMIT :lim"
+            f" ORDER BY timestamp DESC, event_id LIMIT :lim"
         )
         rows = self._fetch_all(sql, params)
         return [self._row_to_audit(r) for r in rows]

@@ -25,6 +25,7 @@ from opencrab.ontology.query import HybridQuery
 from opencrab.pack import audit
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.versions import admin
+from tests._document_indexes import drop_document_indexes
 from tests._version_env import batch, law_item
 from tests._versions_admin_env import AdminWorld
 from tests.test_factory_single_file import _DIM, _point_at
@@ -459,6 +460,8 @@ def test_source_tag_owns_a_source_only_when_it_names_a_pack(world, tag, hits, em
     """``pack_id``가 없는 원문은 ``source``가 등록된 팩일 때만 그 팩의 것이다. 팩 색인이 있어도 같다."""
     if indexed:
         _pack_indexes(world)
+    else:
+        drop_document_indexes(world.path("docs"))
     world.run("docs", "UPDATE doc_sources SET metadata = json_set(?, '$.source', ?) WHERE source_id = ?",
               (empty, tag, RAW))
     out = world.audit(A)
@@ -699,8 +702,8 @@ def _grow(world: World, count: int) -> None:
 
 
 def _pack_indexes(world: World) -> None:
-    world.run("docs", "CREATE INDEX idx_doc_nodes_pack ON doc_nodes (json_extract(properties, '$.pack_id'))")
-    world.run("docs", "CREATE INDEX idx_doc_sources_pack ON doc_sources (json_extract(metadata, '$.pack_id'))")
+    world.run("docs", "CREATE INDEX IF NOT EXISTS idx_doc_nodes_pack ON doc_nodes (json_extract(properties, '$.pack_id'))")
+    world.run("docs", "CREATE INDEX IF NOT EXISTS idx_doc_sources_pack ON doc_sources (json_extract(metadata, '$.pack_id'))")
     world.run("graph", "CREATE INDEX IF NOT EXISTS idx_edges_pack ON graph_edges "
                        "(json_extract(properties, '$.pack_id'))")
 
@@ -734,9 +737,25 @@ def test_one_pack_does_not_read_the_rows_of_other_packs(world, monkeypatch):
     assert grown > before + 3000, "양성 대조군: 커진 팩의 진단은 그만큼 읽는다"
 
 
+def test_the_fallback_rows_of_other_packs_are_not_read(world, monkeypatch):
+    """팩 태그가 없고 ``source``가 다른 팩인 원문이 늘어도 한 팩의 진단은 그대로다(#975)."""
+    many = ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) "
+            "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) "
+            "SELECT 'fallback-' || i, 'x', json_object('source', 'beta'), '' FROM n")
+    before, small = _steps(world, monkeypatch, A)
+    world.run("docs", many)
+    after, out = _steps(world, monkeypatch, A)
+    assert out["counts"] == small["counts"]
+    assert after < before + 30, (before, after)
+    world.run("docs", "DROP INDEX idx_doc_sources_source")
+    without, _out = _steps(world, monkeypatch, A)
+    assert without > before + 1000, "양성 대조군: 색인이 없으면 다른 팩의 폴백 행도 읽는다"
+
+
 @pytest.mark.parametrize("json_values", [False, True])
 def test_tables_without_a_pack_index_are_scanned_once(world, monkeypatch, json_values):
     """실행한 문장마다 실행 계획을 보고 표를 통째로 훑은 횟수를 센다."""
+    drop_document_indexes(world.path("docs"))
     statements: list[str] = []
     real = admin.connect_read
 

@@ -318,7 +318,7 @@ class _Store:
         if pack in self.packs and table.index:
             stream = chain(stream, table.conn.execute(
                 f"SELECT source_id, {self._source_tag}, {table.valid}, {table.pack} FROM doc_sources "
-                f"WHERE {table.absent}"))
+                f"WHERE {table.absent} AND {SQLITE.json_get('metadata', 'source')} = ?", (pack,)))
         for source_id, tag, valid, raw in stream:
             owner = self._source_owner(raw, tag)
             if pack is None or owner == pack:

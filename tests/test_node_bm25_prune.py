@@ -18,6 +18,7 @@ from opencrab.ontology.bm25 import BM25Index
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests._document_indexes import drop_document_indexes
 
 pytestmark = pytest.mark.skipif(
     sqlite3.sqlite_version_info < (3, 43, 0),
@@ -123,6 +124,7 @@ def _zipf_corpus(store, rng: random.Random, n: int = 220) -> None:
     for j in range(6):  # identical bodies so the k-th place has ties
         store.upsert_node_doc("evidence", "Note", f"dup{j}", {"text": "steel beam qxalpha",
                                                               "pack_id": "pa"})
+    drop_document_indexes(store._conn)
     with store._tx() as conn:
         conn.execute(
             "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "

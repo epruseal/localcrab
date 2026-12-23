@@ -19,7 +19,7 @@
 13. [엣지 팩 색인과 옛 코드로 되돌리기](#13-엣지-팩-색인과-옛-코드로-되돌리기)
 14. [1.4.0에서 2.0.0으로 올리기](#14-140에서-200으로-올리기)
 15. [원문 변경 기록과 옛 코드로 되돌리기](#15-원문-변경-기록과-옛-코드로-되돌리기)
-16. [문서 팩 색인](#16-문서-팩-색인)
+16. [문서 저장소의 선택 색인](#16-문서-저장소의-선택-색인)
 17. [팩 주입 시각 열과 옛 코드로 되돌리기](#17-팩-주입-시각-열과-옛-코드로-되돌리기)
 18. [들어오는 엣지 색인](#18-들어오는-엣지-색인)
 
@@ -90,7 +90,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 엣지 팩 색인과 옛 코드로 되돌리기 | SQLite 그래프 저장소의 선택 색인 하나. 명령 없이 첫 그래프 쓰기가 만든다 | 13 |
 | 1.4.0에서 2.0.0 | 코드와 설정값. 남은 배치는 그대로 | 14 |
 | 원문 변경 기록과 옛 코드로 되돌리기 | SQLite 문서 저장소의 표 하나와 트리거 셋. 명령 없이 첫 원문 저장이 만든다 | 15 |
-| 문서 팩 색인 | 문서 저장소의 선택 색인 셋. 새 팩을 만드는 호출의 시간을 줄인다 | 16 |
+| 문서 저장소의 선택 색인 | 팩과 사용자의 문서 조회에 쓰는 선택 색인 여섯. 운영자의 명령이 만들고 지운다 | 16 |
 | 팩 주입 시각 열 | 팩 등록부의 열 하나. 명령 없이 새 코드가 저장소를 열 때 더한다 | 17 |
 | 들어오는 엣지 색인 | 그래프 저장소의 선택 색인 하나. 운영자의 명령이 만들고 지운다 | 18 |
 
@@ -667,35 +667,64 @@ COMMIT;
 SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%';
 ```
 
-## 16. 문서 팩 색인
+## 16. 문서 저장소의 선택 색인
 
-새 팩을 만드는 호출은 요청한 id의 내용이 어느 저장소에도 남지 않았는지 먼저 확인한다(#920). 노드 문서와 원문의 표에는 팩 태그 색인이 기본으로 없어서, 이 확인은 새 id마다 두 표를 끝까지 읽는다. 시간은 행 수에 비례한다. 기존 팩에 대한 적재, 읽기와 삭제에는 이 확인이 없다.
+문서 저장소는 팩이나 사용자 하나의 행을 찾을 때 색인이 없으면 표 전체를 읽는다. 원문 표의 메타데이터는 본문 뒤에 있어 본문까지 지나간다. 아래 색인이 이 조회의 시간을 다른 팩과 사용자의 양에서 떼어 놓는다(#975, #1056). 색인이 없어도 결과와 쓰기는 같고 느릴 뿐이다. 새 SQLite 저장소는 처음부터 색인을 가진다. 있는 저장소를 열거나 쓰는 일은 색인을 만들지 않는다. 운영자가 때를 골라 만든다.
 
-남은 내용이 있으면 서버 기록에 `has rows with this tag` 경고가 남고, 어느 저장소인지 적혀 있다. 벡터 표이면 지금 설정한 표만이 아니라 같은 데이터베이스의 옛 컬렉션 표도 본다. 옛 표를 더 쓰지 않으면 백업한 뒤 `DROP TABLE`로 지운다.
+| 색인 | 표를 읽지 않게 되는 일 |
+|---|---|
+| `idx_doc_nodes_pack` | 팩 하나의 노드 문서 수, 적재의 노드 비교, 새 팩 id에 남은 내용이 있는지의 확인(#920), 팩 진단 |
+| `idx_doc_sources_pack`, `idx_doc_sources_source` | 팩 하나의 원문 목록과 수, 같은 확인과 진단. `source`는 팩 태그가 없는 원문의 소속이다. 원문의 목록과 수는 둘이 모두 있어야 빨라진다 |
+| `idx_doc_nodes_owner`, `idx_doc_sources_user` | `GET /api/usage`의 노드와 원문 수. 무료 등급의 원문 수 제한은 `write.lock` 안에서도 센다 |
+| `idx_audit_subject` | `GET /api/usage`의 질의 수와 최근 활동 |
 
-큰 저장소에서 새 팩을 자주 만들면 아래 색인을 만든다. 만들지 않아도 결과는 같다.
+```bash
+opencrab packs document-indexes                              # 여섯 색인의 유무. DB의 내용을 바꾸지 않는다
+opencrab packs document-indexes --apply                      # 없는 것을 모두 만든다
+opencrab packs document-indexes idx_doc_nodes_pack --apply   # 적은 것만 만든다. 여럿을 적을 수 있다
+opencrab packs document-indexes idx_audit_subject --drop --apply   # 적은 것만 지운다. 이름이 없으면 모두 지운다
+```
 
-SQLite(다섯 파일이면 `doc_store.db`, 단일 파일이면 그 파일):
+서비스와 같은 환경 변수로 실행한다. 단일 파일과 다섯 파일 배치에서 같다. 이미 그 상태인 색인은 그대로 둔다. 이름이나 띄어쓰기가 달라도 정의가 같은 색인이 있으면 있는 것으로 보고, 지울 때 함께 지운다. `--apply` 없는 실행의 `names`가 그런 색인의 이름을 모두 내고, `--apply`의 `changed`가 실제로 만들거나 지운 이름을 낸다. 정한 이름을 다른 정의가 쓰고 있으면 아무것도 바꾸지 않고 종료 코드 1로 끝난다.
+
+- 정지 범위: 다섯 파일 배치에서는 서비스를 멈추고 실행한다. REST의 감사와 사용량 기록은 이 배치에서 `write.lock` 없이 `doc_store.db`에 쓴다. 만드는 시간이 SQLite의 잠금 대기 상한(5초)을 넘으면 그 기록을 잃는다. 단일 파일에서는 이 기록도 `write.lock`을 기다리므로 멈추지 않아도 된다.
+- 백업: 만들기 전에 [백업](./live-backup.md)을 만든다. 도중에 끊기면 색인은 앞 상태로 돌아간다. 한 번의 실행이 한 트랜잭션이다. 다섯 파일 배치의 명령은 그 앞에 서비스와 같은 방법으로 저장소를 열므로, 빠진 검색 색인을 채우는 일은 따로 확정될 수 있다. 새 저장소를 처음 만들다가 끊기면 이 색인들이 빠질 수 있다. 그때도 이 명령으로 만든다.
+- 잠금: 걸리는 시간은 세 표의 행 수와 원문 본문의 크기에 비례한다. 그동안 `write.lock`을 쥔다. 서비스와 CLI의 쓰기는 `WRITE_LOCK_TIMEOUT`까지 기다리고, 이미 연 저장소의 읽기는 이어진다. 잠금 시간을 나누려면 색인을 나눠 만든다. 규모는 저장소 사본에서 잰다. 출력의 `seconds`는 잠금을 기다린 시간을 포함한다.
+- 크기: 색인은 행마다 태그 값과 행 번호를 담는다. `idx_audit_subject`는 시각과 종류도 담고 행이 가장 많은 표에 있어 보통 가장 크다. REST 사용량을 쓰지 않으면 이 색인과 사용자 색인 둘을 만들지 않아도 된다. 만드는 동안 WAL과 임시 폴더에도 색인의 크기만큼 더 쓴다. 지워도 파일은 줄지 않고 빈 페이지를 다시 쓴다.
+- 쓰기: 노드 문서, 원문과 감사 기록의 쓰기가 색인의 항목도 고친다.
+- 손상 JSON: 고른 색인의 표에 SQLite가 JSON으로 읽지 못하는 행(1000단계를 넘게 중첩된 값도 든다)이 있으면 표 이름을 내고 실패하며 색인은 생기지 않는다. 그 행은 `SELECT rowid FROM doc_nodes WHERE NOT json_valid(properties)`로 찾는다(원문은 `doc_sources`와 `metadata`). 고치거나 지운 뒤 다시 만든다. 색인이 생긴 뒤에는 SQLite가 그런 행의 삽입과 수정을 거부한다. 감사 기록의 색인은 JSON을 읽지 않는다.
+- 통계: 표에 `ANALYZE`의 통계가 있으면 명령이 그 표의 통계를 다시 만들고, 이 색인들의 통계는 값 하나에 열 행이라고 적는다. `ANALYZE`는 값 하나의 평균 행 수만 적는다. 팩이나 사용자가 적거나 `source`가 없는 원문이 많으면 평균이 커져 SQLite가 색인 대신 표를 훑는다. 통계가 없는 저장소에는 만들지 않는다. 명령 뒤에 `ANALYZE`를 직접 실행하면 평균으로 돌아간다. 그때는 이 색인들을 지우고 다시 만든다. 제품은 `ANALYZE`를 스스로 실행하지 않는다.
+- 캐시: 단일 파일에서는 `schema_version`이 바뀌어 원문 FTS의 행 지도와 벡터 검색의 행 파일(`*.anncache`)을 [18절](#18-들어오는-엣지-색인)과 같이 한 번 다시 만든다. 두 절의 명령을 이어서 실행하고 그 사이에 질의가 없으면 다시 만드는 일도 한 번이다. 유효한 FTS rowid 보호의 인증(#918)은 명령이 이어 적는다.
+- 옛 코드: 이 색인을 모르는 코드도 저장소를 그대로 읽고 쓴다. 되돌리기 전에 지우지 않아도 된다.
+- 남는 훑기: 색인은 태그 값을 그대로 담는다. 팩 id가 소수나 지수 모양이거나, 63비트를 넘는 수이거나, `Inf`이면 남은 내용의 확인과 노드 문서 수는 숫자로 저장된 태그를 찾느라 표를 읽는다. PostgreSQL에서는 정수 모양의 id와 `True`도 그렇다. 여러 팩의 노드 문서 목록은 최신순 색인으로 읽고, 여러 팩의 수를 한 번에 세는 조회는 표를 읽는다.
+
+새 팩 id에 남은 내용이 있으면 서버 기록에 `has rows with this tag` 경고가 남고, 어느 저장소인지 적혀 있다. 벡터 표이면 지금 설정한 표만이 아니라 같은 데이터베이스의 옛 컬렉션 표도 본다. 옛 표를 더 쓰지 않으면 백업한 뒤 `DROP TABLE`로 지운다.
+
+명령을 쓸 수 없으면 서비스를 멈추고 아래 문장을 실행한다(다섯 파일이면 `doc_store.db`, 단일 파일이면 그 파일). 이때는 FTS 인증이 무효가 되어 다음 쓰기가 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)의 비용을 한 번 치른다. `DROP INDEX IF EXISTS`로 되돌린다.
 
 ```sql
 CREATE INDEX IF NOT EXISTS idx_doc_nodes_pack ON doc_nodes(json_extract(properties, '$.pack_id'));
 CREATE INDEX IF NOT EXISTS idx_doc_sources_pack ON doc_sources(json_extract(metadata, '$.pack_id'));
 CREATE INDEX IF NOT EXISTS idx_doc_sources_source ON doc_sources(json_extract(metadata, '$.source'));
+CREATE INDEX IF NOT EXISTS idx_doc_nodes_owner ON doc_nodes(json_extract(properties, '$.owner_id'), json_type(properties, '$.owner_id'));
+CREATE INDEX IF NOT EXISTS idx_doc_sources_user ON doc_sources(json_extract(metadata, '$.user_id'), json_type(metadata, '$.user_id'));
+CREATE INDEX IF NOT EXISTS idx_audit_subject ON audit_log(subject_id, timestamp DESC, event_type);
 ```
 
-- 시점과 백업: 서비스를 멈추고 [백업](./live-backup.md)을 만든 뒤 실행한다. 색인을 만드는 동안 다른 쓰기는 기다린다. `schema_version`이 바뀌므로 다음 적재가 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)의 FTS 인증 비용을 한 번 치른다.
-- 손상 JSON 행이 있으면 `malformed JSON`으로 실패하고 색인은 생기지 않는다. 그 행을 고치거나 지운 뒤 다시 만든다. 색인이 생긴 뒤에는 SQLite가 그런 행의 삽입과 수정을 거부한다. 그래서 스키마 정의에 넣지 않았다. 넣으면 손상 행 하나가 문서 저장소 전체를 열지 못하게 한다.
-- 롤백: `DROP INDEX IF EXISTS`로 세 색인을 지운다.
-
-PostgreSQL에서는 식만 다르다. 문서 저장소의 스키마에서 실행한다. `CONCURRENTLY`를 쓰면 쓰기를 막지 않는다.
+PostgreSQL 저장소에서 명령은 `unsupported_backend`로 끝난다. 아래 문장으로 만든다. 문서 저장소의 스키마에서 실행한다. `CONCURRENTLY`는 트랜잭션 밖에서 실행하고 쓰기를 막지 않는다. 도중에 실패하면 쓰이지 않는 색인이 남으므로 지우고 다시 만든다. 만든 뒤 세 표를 `ANALYZE`한다.
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_nodes_pack ON doc_nodes ((properties->>'pack_id'));
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_pack ON doc_sources ((metadata->>'pack_id'));
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_source ON doc_sources ((metadata->>'source'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_nodes_owner ON doc_nodes ((properties->>'owner_id'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_user ON doc_sources ((metadata->>'user_id'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_audit_subject ON audit_log (subject_id, "timestamp" DESC, event_type);
 ```
 
-검증: `pytest tests/test_issue920_leftover_pack_id.py -k documented_indexes`가 위 SQLite 문장을 실행하고 확인 조회가 표를 끝까지 읽지 않는지 본다.
+PostgreSQL의 B-tree 색인은 한 항목의 크기를 약 2700바이트로 제한한다. 색인이 있으면 그보다 긴 `source`나 태그를 가진 행의 저장이 오류로 끝난다. 긴 값을 넣는 저장소에는 그 색인을 만들지 않는다.
+
+검증: `pytest tests/test_document_indexes.py`가 색인이 있을 때와 없을 때의 답, 실행 계획과 명령을 확인하고 위 문장을 실행한다. 실제 옛 코드는 `pytest tests/test_versions_admin.py -k old_code`다.
 
 ## 17. 팩 주입 시각 열과 옛 코드로 되돌리기
 

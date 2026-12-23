@@ -66,6 +66,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/_single_file.py', 'require_write_layout', 'vector_sql'): ('5c79949f0703748a', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
     ('opencrab/stores/_sqlite_base.py', '_exec', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: graph and document store executor; vector rows use the vector store'),
     ('opencrab/stores/_sqlite_base.py', '_new_conn', 'vector_sql'): ('a12cbdaa0ad330c0', 'untouched: graph and document store executor; vector rows use the vector store'),
+    ('opencrab/stores/_sqlite_base.py', '_set_optional_indexes', 'vector_sql'): ('480c0e1626d8d7fd', 'untouched: builds, drops and analyzes optional indexes of the graph and document tables'),
     ('opencrab/stores/_sqlite_base.py', '_tx', 'vector_sql'): ('b665f6e8b9d0de63', 'untouched: graph and document store executor; vector rows use the vector store'),
     ('opencrab/stores/local_sql_doc_store.py', '_exec_node_write', 'vector_sql'): ('595c7ba7d4ec2b2a', 'untouched: document table statement; DB triggers guard version-owned document rows'),
     ('opencrab/stores/local_sql_doc_store.py', '_exec_scoped_write_many', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),

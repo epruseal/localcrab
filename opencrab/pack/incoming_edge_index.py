@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -17,37 +18,45 @@ from opencrab.stores._sql_graph_base import EDGE_IN_INDEX
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError, bound_store
 
 
-def _read(path: Path) -> dict[str, Any]:
+def _state(conn: sqlite3.Connection) -> dict[str, Any]:
     from opencrab.stores.local_graph_store import LocalGraphStore
 
-    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)) as conn:
-        conn.execute("BEGIN")
-        # 판정은 저장소 객체의 상태를 쓰지 않는다. 저장소를 열지 않으므로 이 읽기는 아무것도 만들지 않는다.
-        state = LocalGraphStore._classify_schema(None, conn)  # type: ignore[arg-type]
-        if state != "target":
-            raise AdminError("unsupported_layout", "the graph schema is not current", RC_UNSUPPORTED)
-        present = conn.execute(
-            "SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = ? AND tbl_name = 'graph_edges'",
-            (EDGE_IN_INDEX.name,)).fetchone() is not None
-        edges = conn.execute("SELECT count(*) FROM main.graph_edges").fetchone()[0]
+    # 판정은 저장소 객체의 상태를 쓰지 않는다. 저장소를 열지 않으므로 이 읽기는 아무것도 만들지 않는다.
+    state = LocalGraphStore._classify_schema(None, conn)  # type: ignore[arg-type]
+    if state != "target":
+        raise AdminError("unsupported_layout", "the graph schema is not current", RC_UNSUPPORTED)
+    present = conn.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = ? AND tbl_name = 'graph_edges'",
+        (EDGE_IN_INDEX.name,)).fetchone() is not None
+    edges = conn.execute("SELECT count(*) FROM main.graph_edges").fetchone()[0]
     return {"index": EDGE_IN_INDEX.name, "present": present, "edges": edges}
 
 
 def status(settings: Any) -> dict[str, Any]:
-    """색인의 유무와 엣지 수. 읽기 전용이고 ``write.lock``을 잡지 않는다."""
+    """색인의 유무와 엣지 수."""
+    return read_store(settings, "graph.db", _state)
+
+
+def read_store(settings: Any, name: str, state: Callable[[sqlite3.Connection], dict[str, Any]]) -> dict[str, Any]:
+    """저장소의 DB에서 ``state``를 읽는다. 다섯 파일이면 ``name``이다. 읽기 전용이고 ``write.lock``을 잡지 않는다."""
+    def read(path: Path) -> dict[str, Any]:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)) as conn:
+            conn.execute("BEGIN")
+            return state(conn)
+
     if not settings.is_local:
         raise AdminError("unsupported_backend", "the command supports the local SQLite stores; "
                          "docs/migrations.md has the PostgreSQL statements", RC_UNSUPPORTED)
     if settings.single_sqlite_file:
         with bound_store(settings) as (path, _ident):
-            return _read(path)
+            return read(path)
     from opencrab.stores._single_file import reject_single_root
 
     reject_single_root(settings.local_data_dir)
-    path = Path(settings.local_data_dir) / "graph.db"
+    path = Path(settings.local_data_dir) / name
     if not path.is_file():
-        raise AdminError("store_not_found", "graph.db does not exist")
-    return _read(path)
+        raise AdminError("store_not_found", f"{name} does not exist")
+    return read(path)
 
 
 def change(settings: Any, *, present: bool) -> dict[str, Any]:
