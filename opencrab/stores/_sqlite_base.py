@@ -108,31 +108,35 @@ def sort_file_dir_writable() -> bool:
     return any(path and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK) for path in candidates)
 
 
-def _index_target(sql: str) -> str:
-    """``CREATE INDEX`` 문장에서 ``ON`` 뒤의 표와 식. 공백과 따옴표 없이 견준다. JSON 경로의 대소문자는 지킨다."""
-    return re.sub(r'[\s"]', "", re.split(r"\bON\b", sql, maxsplit=1, flags=re.IGNORECASE)[-1])
+def _same_index_names(conn: sqlite3.Connection, index: IndexSpec) -> list[str]:
+    """``index``와 정의가 같은 저장소의 색인 이름. 이름은 보지 않는다."""
+    from opencrab.stores._single_file import _schema_tokens
+    from opencrab.stores._sql_dialect import SQLITE
+
+    # ``create index 이름`` 뒤의 토큰을 견준다. ``UNIQUE``가 있으면 자리가 밀려 다르고, 문자열 안의 JSON 경로는
+    # 글자 그대로 견준다.
+    wanted = _schema_tokens(SQLITE.render_index(index))
+    stored = [(name, _schema_tokens(sql)) for name, sql in conn.execute(
+        "SELECT name, sql FROM main.sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name")]
+    return [name for name, held in stored if held[3:] == wanted[3:]]
 
 
-def optional_index_names(conn: sqlite3.Connection, indexes: Iterable[IndexSpec]) -> dict[str, str]:
-    """``indexes`` 가운데 있는 것의 (정한 이름, 저장소의 이름). 손으로 만든 색인은 이름이 달라도 정의로 찾는다(#975).
+def optional_index_names(conn: sqlite3.Connection, indexes: Iterable[IndexSpec]) -> dict[str, list[str]]:
+    """``indexes`` 가운데 있는 것의 (정한 이름, 저장소의 이름들). 손으로 만든 색인은 이름이 달라도 정의로 찾는다(#975).
 
     정한 이름을 다른 정의가 쓰고 있으면 거부한다. 만드는 문장은 ``IF NOT EXISTS``라서 아무것도 만들지 않고
     끝나고, 지우는 문장은 남의 색인을 지운다.
     """
     from opencrab.stores._single_file import ascii_identifier
-    from opencrab.stores._sql_dialect import SQLITE
 
-    stored = {ascii_identifier(name): (name, _index_target(sql or "")) for name, sql in conn.execute(
-        "SELECT name, sql FROM main.sqlite_master WHERE type='index' ORDER BY name")}
+    names = [row[0] for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type='index'")]
     found = {}
     for index in indexes:
-        target = _index_target(SQLITE.render_index(index))
-        same = [name for name, held in stored.values() if held == target]
-        name, held = stored.get(index.name, ("", target))
-        if held != target:
+        same = _same_index_names(conn, index)
+        if any(ascii_identifier(name) == index.name and name not in same for name in names):
             raise RuntimeError(f"another table or definition has an index named {index.name}")
         if same:
-            found[index.name] = name or same[0]
+            found[index.name] = same
     return found
 
 
@@ -493,12 +497,20 @@ class _SqliteConnMixin:
 
     def _set_optional_indexes(
         self, indexes: Sequence[IndexSpec], present: bool, check: Callable[[sqlite3.Connection], None],
+        selective: Sequence[IndexSpec] = (),
     ) -> list[str]:
-        """선택 색인을 만들거나 지우고 바꾼 색인의 정한 이름을 낸다(#1033, #975).
+        """선택 색인을 만들거나 지우고, 만들거나 지운 색인의 이름을 모두 낸다(#1033, #975).
 
+        지울 때는 이름이 달라도 정의가 같은 색인을 모두 지운다.
         ``write.lock``과 트랜잭션 하나에서 한다. 끊기거나 하나라도 실패하면 앞 상태로 돌아간다. 팩 하나의
         쓰기가 아니므로 단일 SQLite에서는 ``_tx()`` 대신 작업 단위를 직접 연다. 이 DDL은 FTS 색인을 건드리지
         않으므로 유효했던 rowid 보호의 인증(#918)을 이어 적는다. ``check``는 잠금 안에서 스키마를 본다.
+
+        ``selective``의 색인은 다시 만든 통계에서 값 하나의 행 수를 10으로 적는다. SQLite가 통계 없는 색인에
+        쓰는 값이다. ``ANALYZE``는 평균만 적는다. 팩이나 사용자가 적은 저장소에서는 평균이 커서 SQLite가
+        표를 훑는다. 행이 없는 팩을 물어도 그렇다. 같은 값의 항목은 ``rowid`` 순서라서 행이 많아도 색인으로
+        읽는 편이 훑는 것보다 크게 느리지 않다. 다른 연결은 스키마가 바뀐 것을 보고 이 통계를 읽는다. 이 연결은
+        ``ANALYZE``의 평균을 계속 쓰므로 호출자는 저장소를 닫는다.
         """
         from opencrab.stores import _fts_rowid_guard as rowid_guard
         from opencrab.stores._node_bm25_sqlite import FTS as NODE_FTS
@@ -509,6 +521,7 @@ class _SqliteConnMixin:
         with self._bootstrap_lock(), transaction as conn:
             check(conn)
             found = optional_index_names(conn, indexes)
+            names: list[str] = []
             changed = [index for index in indexes if (index.name in found) != present]
             if not changed:
                 return []
@@ -517,7 +530,10 @@ class _SqliteConnMixin:
             with rowid_guard.kept_over_ddl(conn, (SOURCE_FTS, NODE_FTS)):
                 for index in changed:
                     if not present:
-                        conn.execute(f'DROP INDEX main."{found[index.name]}"')
+                        for name in found[index.name]:
+                            quoted = name.replace('"', '""')
+                            conn.execute(f'DROP INDEX main."{quoted}"')
+                        names += found[index.name]
                         continue
                     try:
                         conn.execute(SQLITE.render_index(index))
@@ -525,13 +541,19 @@ class _SqliteConnMixin:
                         if str(exc) != "malformed JSON":
                             raise
                         raise RuntimeError(f"{index.table} has a row that is not JSON; no index was built") from exc
+                    names.append(index.name)
                 if present:
                     # 다른 색인에만 통계가 있거나 그 통계가 새 색인의 것보다 묵었으면 SQLite가 새 색인을 고르지
                     # 않을 수 있다. 병합 도구는 원본의 통계를 옮긴다. 그래서 표의 통계를 한 시점에서 다시 만든다.
                     for table in dict.fromkeys(index.table for index in changed):
                         if self._table_has_statistics(conn, table):
                             conn.execute(f"ANALYZE main.{table}")
-        return [index.name for index in changed]
+                            for index in selective:
+                                if index.table == table:
+                                    conn.executemany(
+                                        "UPDATE main.sqlite_stat1 SET stat = CAST(stat AS INTEGER) || ' 10' WHERE idx = ?",
+                                        [(name,) for name in _same_index_names(conn, index)])
+        return names
 
     @staticmethod
     def _table_has_statistics(conn: sqlite3.Connection, table: str) -> bool:

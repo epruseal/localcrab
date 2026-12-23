@@ -313,17 +313,17 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             return
 
     def set_document_indexes(self, names: Iterable[str], present: bool) -> list[str]:
-        """``names``의 선택 색인을 만들거나 지우고 바꾼 이름을 낸다(#975, #1056)."""
+        """``names``의 선택 색인을 만들거나 지우고, 만들거나 지운 이름을 낸다(#975, #1056)."""
         wanted = set(names)
 
         def check(conn: sqlite3.Connection) -> None:
             tables = {row[0] for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
-            if not {table.name for table in DOC_STORE_SCHEMA.tables} <= tables:
+            if not {index.table for index in DOCUMENT_INDEXES} <= tables:
                 raise RuntimeError("the document tables are missing")
 
         self._require_available()
         return self._set_optional_indexes(
-            [index for index in DOCUMENT_INDEXES if index.name in wanted], present, check)
+            [index for index in DOCUMENT_INDEXES if index.name in wanted], present, check, DOCUMENT_INDEXES)
 
     def _init_node_bm25(self) -> None:
         """#541: create or check the node BM25 index in one transaction.

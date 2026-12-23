@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from opencrab.pack.incoming_edge_index import read_store
-from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA, DOCUMENT_INDEXES
+from opencrab.stores._sql_doc_base import DOCUMENT_INDEXES
 from opencrab.stores._sqlite_base import optional_index_names
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
 
@@ -21,20 +21,24 @@ NAMES = tuple(index.name for index in DOCUMENT_INDEXES)
 
 
 def status(settings: Any, names: Sequence[str] = NAMES) -> dict[str, Any]:
-    """고른 색인마다 유무를 낸다. 이름이 달라도 정의가 같은 색인이 있으면 있는 것이다."""
+    """고른 색인마다 유무를 낸다. 이름이 달라도 정의가 같은 색인이 있으면 있는 것이다. ``names``는 그 색인들이다."""
     def state(conn: sqlite3.Connection) -> dict[str, Any]:
         tables = {row[0] for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'")}
-        if not {table.name for table in DOC_STORE_SCHEMA.tables} <= tables:
+        if not {index.table for index in DOCUMENT_INDEXES} <= tables:
             raise AdminError("unsupported_layout", "the store has no current document tables", RC_UNSUPPORTED)
         chosen = [index for index in DOCUMENT_INDEXES if index.name in names]
         found = optional_index_names(conn, chosen)
-        return {"indexes": {index.name: index.name in found for index in chosen}}
+        return {"indexes": {index.name: index.name in found for index in chosen},
+                "names": [name for same in found.values() for name in same]}
 
     return read_store(settings, "doc_store.db", state)
 
 
 def change(settings: Any, names: Sequence[str] = NAMES, *, present: bool) -> dict[str, Any]:
-    """고른 색인을 만들거나 지운다. 이미 그 상태인 것은 그대로 둔다. ``seconds``는 잠금을 기다린 시간을 포함한다."""
+    """고른 색인을 만들거나 지운다. 이미 그 상태인 것은 그대로 둔다.
+
+    ``changed``는 만들거나 지운 색인의 이름이다. ``seconds``는 잠금을 기다린 시간을 포함한다.
+    """
     from opencrab.stores.factory import make_doc_store
 
     before = status(settings, names)["indexes"]

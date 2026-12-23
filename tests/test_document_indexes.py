@@ -13,6 +13,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -253,6 +255,25 @@ def test_only_the_meant_reads_use_a_new_index(docs, tmp_path, monkeypatch, analy
     assert analyzed or used == set(NAMES)
 
 
+def test_one_count_reads_one_state(docs, monkeypatch):
+    """팩을 옮기는 쓰기가 사이에 끼어도 한 행을 두 번 세거나 빠뜨리지 않는다."""
+    docs.upsert_node_doc("s", "T", "n", {"pack_id": "a"})
+    with _asked(docs, monkeypatch) as seen:
+        assert docs.count_nodes_scoped(["a", "b"]) == docs.count_nodes_scoped(["b", "a"], space="s") == 1
+    assert len(seen) == 2
+
+
+def test_the_fingerprints_read_every_row_number(docs, monkeypatch):
+    """병합 도구는 행 번호를 보존한다. 가장 작은 값과 가장 큰 값도 묶음의 경계에 걸리지 않고 읽는다."""
+    monkeypatch.setattr(pack_load, "_DOC_FP_BATCH", 2)
+    numbers = [-(2**63), -(2**63) + 1, -1, 0, 1, 2**63 - 1]
+    for number in numbers:
+        docs._conn.execute("INSERT INTO doc_nodes(rowid, space, node_id, node_type, properties, updated_at) "
+                           "VALUES (?, 's', ?, 'T', '{\"pack_id\": \"p\"}', '')", (number, str(number)))
+    docs._conn.commit()
+    assert set(pack_load._doc_node_fingerprints(docs, "p")) == {("s", str(number)) for number in numbers}
+
+
 def _fill_users(path, others: int, start: int = 0) -> None:
     text = "본문 " * 700  # 원문의 메타데이터는 본문 뒤에 있다.
     with contextlib.closing(sqlite3.connect(path)) as conn:
@@ -297,6 +318,32 @@ def test_the_usage_of_one_user_does_not_follow_the_rows_of_the_others(tmp_path):
     drop_document_indexes(path)
     # 대조군: 색인이 없으면 같은 계측이 원문마다 한 페이지가 넘는 증가를 본다.
     assert pages() > small + 1500
+
+
+def test_the_newest_rows_of_a_user_are_not_all_read(docs):
+    """시각이 둘째 열이라 상한만큼만 읽는다. 종류가 둘째 열이면 그 사용자의 기록을 모두 읽어 정렬한다."""
+    def fill(rows: int) -> None:
+        docs._conn.executemany("INSERT INTO audit_log VALUES (?, ?, 'me', '{}', ?)", [
+            (f"{rows}-{i}", ("query", "ingest")[i % 2], f"{rows:06}-{i:06}") for i in range(rows)])
+        docs._conn.commit()
+
+    def steps() -> int:
+        ticks = [0]
+        docs._conn.set_progress_handler(lambda: ticks.__setitem__(0, ticks[0] + 1), 1)
+        try:
+            assert len(docs.get_audit_log(8, None, "me")) == 8
+        finally:
+            docs._conn.set_progress_handler(None, 0)
+        return ticks[0]
+
+    fill(50)
+    few = steps()
+    fill(2000)
+    assert steps() < few * 2
+    docs._conn.execute("DROP INDEX idx_audit_subject")
+    docs._conn.execute("CREATE INDEX other_order ON audit_log(subject_id, event_type, timestamp DESC)")
+    docs._conn.execute("DROP INDEX idx_audit_ts")
+    assert steps() > few * 10, "대조군"
 
 
 def test_the_free_limit_does_not_scan_inside_the_write_lock(tmp_path, monkeypatch):
@@ -439,9 +486,9 @@ def test_plan_reports_and_changes_nothing(store_file):
     with _Holder(str(store_file.parent)) as holder:
         plan = _run()
         assert _run("--drop") == plan
-        assert _run("idx_audit_subject") == {"mode": "plan", "indexes": {"idx_audit_subject": False}}
+        assert _run("idx_audit_subject") == {"mode": "plan", "indexes": {"idx_audit_subject": False}, "names": []}
         assert holder.alive()
-    assert plan == {"mode": "plan", "indexes": dict.fromkeys(NAMES, False)}
+    assert plan == {"mode": "plan", "indexes": dict.fromkeys(NAMES, False), "names": []}
     assert store_file.read_bytes() == before
 
 
@@ -464,6 +511,14 @@ def test_the_operator_can_choose_the_indexes(store_file):
     assert present(store_file) == NAMES[:-1]
 
 
+@pytest.mark.parametrize("store_file", ["five"], indirect=True)
+def test_a_store_that_the_service_has_not_opened_yet_is_accepted(store_file):
+    """옛 저장소에는 ``doc_source_integrity``가 없을 수 있다. 이 색인들은 그 표를 쓰지 않는다."""
+    _in_file(store_file, "DROP TABLE doc_source_integrity")
+    assert _run()["indexes"] == dict.fromkeys(NAMES, False)
+    assert _run("--apply")["changed"] == NAMES
+
+
 def test_an_unknown_name_is_refused(store_file):
     from opencrab.cli import main
 
@@ -477,26 +532,41 @@ def test_an_index_built_by_hand_is_accepted(store_file):
     """문서의 SQL로 만든 것과, 이름과 띄어쓰기가 다른 것. 같은 색인을 하나 더 만들지 않는다."""
     _in_file(store_file, CREATE["idx_doc_nodes_pack"],
              'create index "my sources" on doc_sources (json_extract("metadata",\'$.pack_id\'))',
-             "CREATE INDEX another_key ON doc_sources(json_extract(metadata, '$.PACK_ID'))")
-    assert [name for name, held in _run()["indexes"].items() if held] == PACK_NAMES[:2]
-    assert _run("--apply")["changed"] == NAMES[2:]
-    assert "idx_doc_sources_pack" not in present(store_file)
-    assert _run("--drop", "--apply")["changed"] == NAMES
+             "CREATE INDEX second_one ON doc_sources(JSON_EXTRACT(metadata, '$.pack_id'))",
+             "CREATE INDEX another_key ON doc_sources(json_extract(metadata, '$.PACK_ID'))",
+             # SQLite는 경로의 글자가 다르면 이 색인을 제품의 조회에 쓰지 않는다.
+             "CREATE INDEX another_path ON doc_sources(json_extract(metadata, '$.\"source\"'))",
+             "CREATE INDEX with_space ON doc_sources(json_extract(metadata, '$.pack_ id'))",
+             "CREATE INDEX some_rows ON doc_sources(json_extract(metadata, '$.pack_id')) WHERE source_id > 'a'",
+             "CREATE UNIQUE INDEX one_each ON doc_sources(json_extract(metadata, '$.source'))",
+             CREATE["idx_doc_nodes_owner"].replace("idx_doc_nodes_owner", '"on ""disk"""'))
+    assert [name for name, held in _run()["indexes"].items() if held] == [*PACK_NAMES[:2], "idx_doc_nodes_owner"]
+    made = _run("--apply")["changed"]
+    assert made == [name for name in NAMES[2:] if name != "idx_doc_nodes_owner"]
+    held = _run("--drop")["names"]
+    by_hand = ["idx_doc_nodes_pack", "my sources", "second_one", 'on "disk"']
+    assert sorted(held) == sorted([*by_hand, *made])
+    assert _run("--drop", "--apply")["changed"] == held
+    after = _run()
+    assert after["indexes"] == dict.fromkeys(NAMES, False) and after["names"] == []
     with contextlib.closing(sqlite3.connect(store_file)) as conn:
         left = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-    assert "another_key" in left and not left & {"my sources", *NAMES}
+    assert left >= {"another_key", "another_path", "with_space", "some_rows", "one_each"}
+    assert not left & {*by_hand, *NAMES}
 
 
 @pytest.mark.parametrize("statement", [
     "CREATE INDEX idx_doc_sources_user ON doc_sources(json_extract(metadata, '$.user_id'))",
     "CREATE INDEX IDX_DOC_SOURCES_USER ON doc_sources(json_extract(metadata, '$.User_id'), json_type(metadata, '$.user_id'))",
     "CREATE INDEX idx_doc_sources_user ON doc_nodes(node_type)",
+    "CREATE UNIQUE INDEX idx_doc_sources_source ON doc_sources(json_extract(metadata, '$.source'))",
 ])
 def test_a_name_with_another_definition_is_refused(store_file, statement):
     _in_file(store_file, statement)
+    taken = re.search(r"idx_\w+", statement.lower()).group()
     for args in ((), ("--apply",), ("--drop", "--apply")):
-        assert "idx_doc_sources_user" in _run(*args, code=1)["error"]
-    assert [name for name in present(store_file) if name != "idx_doc_sources_user"] == []
+        assert taken in _run(*args, code=1)["error"]
+    assert [name for name in present(store_file) if name != taken] == []
     # 저장소는 그대로 쓰이고, 다른 색인은 고를 수 있다.
     assert _run("idx_audit_subject", "--apply")["changed"] == ["idx_audit_subject"]
 
@@ -551,6 +621,32 @@ def test_a_busy_write_lock_ends_the_command_without_a_change(store_file, monkeyp
     assert present(store_file) == []
 
 
+def test_the_command_holds_the_write_lock_while_it_builds(store_file, monkeypatch):
+    from opencrab.locking import file_lock
+    from opencrab.stores import _fts_rowid_guard as guard
+
+    original, waited = guard.kept_over_ddl, []
+
+    @contextlib.contextmanager
+    def watched(conn, indexes):
+        def other() -> None:
+            try:
+                with file_lock("write.lock", str(store_file.parent), timeout=0.2):
+                    waited.append(False)
+            except TimeoutError:
+                waited.append(True)
+
+        with original(conn, indexes):
+            yield
+            thread = threading.Thread(target=other)
+            thread.start()
+            thread.join(30)
+
+    monkeypatch.setattr(guard, "kept_over_ddl", watched)
+    assert _run("--apply")["changed"] == NAMES
+    assert waited == [True]
+
+
 def test_a_missing_or_other_store_is_refused(tmp_path, monkeypatch):
     from opencrab.config import get_settings
 
@@ -592,6 +688,46 @@ def test_the_command_renews_the_statistics_that_exist(store_file):
             assert {index.name for index in DOCUMENT_INDEXES if index.table == table} <= {name for name, _stat in stats}
 
 
+@pytest.mark.parametrize("store_file", ["five"], indirect=True)
+@pytest.mark.parametrize("packs", [1, 7])
+def test_the_statistics_do_not_turn_the_reads_back_into_scans(store_file, tmp_path, monkeypatch, packs):
+    """``ANALYZE``는 값 하나의 평균 행 수를 적는다. 팩과 사용자가 적고 ``source``가 없으면 SQLite가 표를 훑는다."""
+    path = store_file
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        for table in ("doc_nodes", "doc_sources", "audit_log"):
+            conn.execute(f"DELETE FROM {table}")
+        for i in range(3000):
+            tag = json.dumps({"pack_id": f"bg{i % packs}", "owner_id": "other", "user_id": "other"})
+            conn.execute("INSERT INTO doc_nodes VALUES ('s', ?, 'T', ?, ?)", (f"n{i}", tag, f"{i:06}"))
+            conn.execute("INSERT INTO doc_sources VALUES (?, 't', ?, ?)", (f"c{i}", tag, f"{i:06}"))
+            conn.execute("INSERT INTO audit_log VALUES (?, 'query', 'other', '{}', ?)", (f"e{i}", f"{i:06}"))
+        conn.execute("ANALYZE main")
+        conn.commit()
+    # 하나씩 만든다. 뒤의 색인이 다시 만든 통계가 앞의 색인을 되돌리지 않아야 한다.
+    for name in NAMES:
+        assert _run(name, "--apply")["changed"] == [name]
+    docs = LocalSQLDocStore(str(path))
+    graph = LocalGraphStore(str(tmp_path / "graph.db"))
+    try:
+        with _asked(docs, monkeypatch) as seen:
+            for pack in ("bg0", "none"):
+                docs.count_nodes_scoped([pack]), docs.count_sources_scoped([pack]), docs.list_sources_scoped([pack], 5)
+                docs.has_pack_rows(pack)
+                pack_load.live_pack_state(pack, graph, docs, SimpleNamespace(available=False))
+                pack_load._doc_node_fingerprints(docs, pack)
+            for user in ("other", "none"):
+                docs.count_nodes_by_owner(user), docs.count_sources_by_user(user)
+                docs.count_audit_events(user, "query"), docs.get_audit_log(8, None, user)
+    finally:
+        graph.close()
+        docs.close()
+    assert _scans(path, seen) == []
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("ANALYZE main")
+        conn.commit()
+    assert len(_scans(path, seen)) >= 4, "대조군: 평균을 적은 통계"
+
+
 def test_an_open_single_store_reads_and_writes_after_the_command(root):
     path = root.root / "single.db"
     drop_document_indexes(path)
@@ -620,6 +756,8 @@ def test_an_open_single_store_reads_and_writes_after_the_command(root):
             assert (docs.count_nodes_scoped([root.pack_id]), docs.count_sources_scoped([root.pack_id])) == (
                 before[0] + n, before[1] + n)
             assert docs.keyword_search(f"after{n}", limit=5, pack_ids=[root.pack_id])
+            hits, _warnings = docs.node_bm25_search("first", pack_ids=[root.pack_id], limit=5)
+            assert [hit["node_id"] for hit in hits] == ["first"]
     finally:
         _close_all(stores)
 
@@ -705,7 +843,9 @@ def test_the_pg_statements_serve_the_reads_and_change_no_answer(pg_store, monkey
             values = "('s', :id, 'T', CAST(:raw AS jsonb), now())" if column == "properties" else (
                 "(:id, 't', CAST(:raw AS jsonb), now())")
             execute(f"INSERT INTO {table} VALUES {values}", {"id": f"odd{i}", "raw": raw})
-    pg_store.log_event("query", "p", {}), pg_store.log_event("ingest", "p", {})
+    same = datetime(2026, 1, 1, tzinfo=UTC)  # 상한이 같은 시각의 가운데에 걸린다.
+    for i in range(12):
+        pg_store.log_event(("query", "ingest")[i % 2], "p", {}, same)
 
     def reads() -> list:
         return [pg_store.count_nodes_by_owner("p"), pg_store.count_sources_by_user("p"),
@@ -717,7 +857,7 @@ def test_the_pg_statements_serve_the_reads_and_change_no_answer(pg_store, monkey
 
     with _asked(pg_store, monkeypatch) as seen:
         without = reads()
-    assert without[:3] == [1, 1, 1]
+    assert without[:3] == [1, 1, 6]
     for sql in _guide_statements():
         execute(sql)
     for table in ("doc_nodes", "doc_sources", "audit_log"):

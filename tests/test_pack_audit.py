@@ -460,6 +460,8 @@ def test_source_tag_owns_a_source_only_when_it_names_a_pack(world, tag, hits, em
     """``pack_id``가 없는 원문은 ``source``가 등록된 팩일 때만 그 팩의 것이다. 팩 색인이 있어도 같다."""
     if indexed:
         _pack_indexes(world)
+    else:
+        drop_document_indexes(world.path("docs"))
     world.run("docs", "UPDATE doc_sources SET metadata = json_set(?, '$.source', ?) WHERE source_id = ?",
               (empty, tag, RAW))
     out = world.audit(A)

@@ -1423,7 +1423,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 - 최근 활동에서 시각이 같은 기록은 `event_id` 순서다. 상한에 걸린 행이 색인의 유무에 따라 달라지지 않는다.
 - SQLite의 SQL은 저장소가 쓰지 않는 두 형태(같은 키가 두 번 있는 객체, 3.45 이상에서 JSON5)도 읽는다. 파일을
   밖에서 고친 행에만 생기고, 이 행도 센다. 팩 범위의 집계와 같다. 사용자의 노드와 원문 수는 3.42부터 3.44의
-  JSON5와 3.45 이상의 JSONB BLOB도 센다. 색인만 읽으려고 JSON 검사 함수를 부르지 않기 때문이다.
+  JSON5와 3.45 이상의 JSONB BLOB도 센다. 색인만 읽으려고 JSON 검사 함수를 부르지 않기 때문이다. 같은 표에 JSON이
+  아닌 행이 있으면 검사하는 식으로 다시 묻고, 그때는 이 두 형태를 세지 않는다.
 
 ```bash
 .venv/bin/pytest tests/test_issue960_usage_counts.py tests/test_counters.py -q

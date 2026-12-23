@@ -663,8 +663,8 @@ class _SqlDocStoreBase(abc.ABC):
         SINGLE clause is enough here (unlike the graph store's
         ``_scoped_node_where``, which ANDs a second ``IS NOT NULL`` clause
         onto a bare ``json_get`` membership test for index reasons) --
-        ``doc_nodes`` has no pack_id index to preserve (see
-        ``DOC_STORE_SCHEMA``'s index list), and ``json_truthy_text``
+        the read takes the newest rows of ``idx_doc_nodes_updated_tiebreak``, and it does
+        not use the optional ``idx_doc_nodes_pack`` (#975), and ``json_truthy_text``
         already returns SQL NULL for a missing/falsy pack_id, which never
         satisfies ``IN``/``= ANY(...)`` membership on either dialect -- so
         an unpackaged row is excluded by the SAME clause that does the
@@ -699,7 +699,7 @@ class _SqlDocStoreBase(abc.ABC):
         """(pack_id, node_id, updated_at) of the named node documents of one space, in
         no order (#583). ``pack_id`` is None when the document holds no string there.
 
-        The primary key finds the rows: no index of this table holds the pack. The
+        The primary key finds the rows. The
         read is not scoped, so the caller compares ``pack_id`` with its own node."""
         self._require_available()
         if not node_ids:
@@ -722,20 +722,22 @@ class _SqlDocStoreBase(abc.ABC):
         if not pack_ids:
             return 0
         as_text = self._dialect.json_truthy_text("properties", "pack_id")
+        packs = sorted(set(pack_ids))
 
-        def count(pack_id: str) -> int:
-            def build(safe: bool) -> tuple[str, dict[str, Any]]:
-                tag, params = pack_tag_where(self._dialect, "properties", pack_id, safe=safe)
-                sql = (f"SELECT COUNT(*) FROM {self._table('doc_nodes')}"  # noqa: S608
-                       f" WHERE ({tag}) AND {as_text} = :pack_tag")
-                if space:
-                    sql, params = f"{sql} AND space=:space", {**params, "space": space}
-                return sql, params
+        def build(safe: bool) -> tuple[str, dict[str, Any]]:
+            params: dict[str, Any]
+            if len(packs) == 1:
+                tag, params = pack_tag_where(self._dialect, "properties", packs[0], safe=safe)
+                where = f"({tag}) AND {as_text} = :pack_tag"
+            else:
+                # One statement reads one state, so a row that moves between two packs counts once.
+                where, transform = self._dialect.in_string_array(as_text, ":sc_packs")
+                params = {"sc_packs": transform(packs)}
+            if space:
+                where, params = f"{where} AND space=:space", {**params, "space": space}
+            return f"SELECT COUNT(*) FROM {self._table('doc_nodes')} WHERE {where}", params  # noqa: S608
 
-            return int(self._index_first(build, self._fetch_one)[0])
-
-        # The text of a tag names one pack, so no row is in two of these counts.
-        return sum(count(pack_id) for pack_id in sorted(set(pack_ids)) if pack_id)
+        return int(self._index_first(build, self._fetch_one)[0])
 
     def bm25_fingerprint(self, limit: int = 50000) -> tuple[int, str]:
         """Cheap ``(COUNT(*), MAX(updated_at))`` staleness probe over the WHOLE
@@ -1072,7 +1074,8 @@ class _SqlDocStoreBase(abc.ABC):
         PostgreSQL, which is the safe direction.
 
         Without the pack indexes of ``DOCUMENT_INDEXES`` a free id reads both tables. An id that
-        is a number with a fraction or an exponent reads them always (``pack_tag_where``). In
+        is a number with a fraction, an exponent or more than 63 bits, or ``Inf``, reads them always
+        (``pack_tag_where``). In
         PostgreSQL every id that reads as a number or as ``True`` does.
         """
         self._require_available()

@@ -3254,15 +3254,17 @@ def _doc_node_fingerprints(
     by_rowid = docs._dialect.name == "sqlite"
     key = ("rowid",) if by_rowid else ("space", "node_id")
     binds = [f"last_{column}" for column in key]
-    sql = f"""
+    # 첫 묶음은 하한도 읽는다. SQLite의 가장 작은 rowid가 그 값이다.
+    first, following = (f"""
         SELECT space, node_id, node_type, properties{", rowid AS row_number" if by_rowid else ""}
         FROM {table}
         WHERE {pred}
           AND NOT {anchor_sql}
-          AND ({", ".join(key)}) > ({", ".join(f":{bind}" for bind in binds)})
+          AND ({", ".join(key)}) {after} ({", ".join(f":{bind}" for bind in binds)})
         ORDER BY {", ".join(key)}
         LIMIT :batch
-    """
+    """ for after in (">=", ">"))
+    sql = first
     out: dict[tuple[str, str], tuple[str, bytes] | None] = {}
     last: tuple[Any, ...] = (-(2**63),) if by_rowid else ("", "")
     while True:
@@ -3270,6 +3272,7 @@ def _doc_node_fingerprints(
             rows = docs._fetch_all(sql, {
                 "pack": pack_name, "batch": _DOC_FP_BATCH, **dict(zip(binds, last, strict=True)),
             })
+            sql = following
         except Exception as exc:
             if getattr(docs, "shared_file", None) is not None:
                 log.warning("doc 지문 조회 실패(%s) reason=doc_fingerprint_unavailable", pack_name)
