@@ -292,6 +292,14 @@ def test_the_score_reads_the_declaration(tmp_path, declare):
     assert "(4/9 = 44%)" in _grade(tmp_path, NODES, EDGES)["report"][3]
 
 
+def test_a_row_without_a_space_is_the_concept_that_the_loader_stores(tmp_path, declare):
+    declare("Concept", {"relation": "mentions", "direction": "in", "space": "evidence", "min": 1})
+    row = _row("k", "concept", "Concept")
+    del row["space"]
+    assert _plain(_grade(tmp_path, [row], [])["relations"]) == _before([row], []) == {
+        ("Concept", "at least 1 mentions from evidence"): (1, 1, ["k"])}
+
+
 def test_the_score_counts_what_the_loader_stores(tmp_path):
     """방향을 바로 적은 근거는 세고, 적재기가 버리는 엣지는 세지 않는다."""
     nodes = [_row("ev-1", "evidence", "Evidence"), _row("c", "claim", "Claim"), _row("p", "policy", "Policy")]

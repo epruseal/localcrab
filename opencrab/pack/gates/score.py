@@ -70,6 +70,7 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         return None
     # counts와 규모 항목은 base처럼 입력 행 수를 쓴다. 아래에서 떼어 내는 행도 센다.
     counts = {"nodes": len(nodes), "edges": len(edges), "chunks": len(chunks)}
+    given_nodes = nodes
     nodes, unusable_spaces = blank_unusable_spaces(nodes)
     # 공간 분포, 균형, 미상 키, 보고서도 입력 객체 행을 센다. 참조 판정만 걸러진 행을 쓴다.
     object_nodes = [n for n in nodes if isinstance(n, dict)]
@@ -158,7 +159,8 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
 
     # ── 4. 근거 추적성 (20) — 유형 스키마가 요구하는 evidence 연결(#1093) ──
     # 적재한 뒤의 그래프에 남을 엣지만 센다. claim→resource처럼 적재기가 버리는 엣지는 근거가 아니다.
-    requirements, stored = count_rows(object_nodes, edges)
+    # space가 없는 행은 적재기가 concept로 저장하므로 비우기 전의 행을 준다.
+    requirements, stored = count_rows(given_nodes, edges)
     for node_id, node_type, _space in stored.values():
         requirements.judge(node_id, node_type)
 
