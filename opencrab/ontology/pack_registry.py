@@ -474,8 +474,6 @@ PER_PACK_PROBE_LIMIT = 50
 # 드문 낱말: 후보 팩의 이 비율까지에만 나온 낱말. 팩이 적으면 이 개수까지 드문 것으로 본다(#1064).
 RARE_WORD_SHARE = 0.05
 RARE_WORD_PACKS = 2
-# 무게의 차이가 이보다 작으면 부동소수의 반올림이다.
-SAME_WEIGHT = 1e-12
 # 물음의 꼴을 만드는 말. 본문에는 드물어서 이름만큼 무거워지지만 무엇을 묻는지는 말하지 않는다. 본문으로 고를 때만 뺀다.
 _ASKING_WORDS = frozenset("""
     what which who whom whose when where why how
@@ -585,7 +583,7 @@ def _best_pack(
         reason = "no_rare_word"
     elif any(len(rarest & hit) > len(rarest.intersection(words)) for hit in others):
         reason = "rarer_words_elsewhere"
-    elif any(hit != set(words) and math.isclose(math.fsum(weight[word] for word in hit), value, rel_tol=SAME_WEIGHT) for hit in others):
+    elif any(hit != set(words) and math.isclose(math.fsum(weight[word] for word in hit), value) for hit in others):
         reason = "same_weight_elsewhere"
     elif recorded - {best}:
         reason = "question_quoted"

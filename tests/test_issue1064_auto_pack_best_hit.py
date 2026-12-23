@@ -199,11 +199,14 @@ def test_two_rare_names_in_two_packs_choose_no_pack():
     assert choose(question, {**texts, "first": ["Zephyr 설명", "Nimbus 설명"], "second": ["바다"]})[0] == "first"
 
 
-def test_a_small_difference_of_weight_is_no_tie():
-    """무게의 차이가 1억분의 1보다 작아도 반올림이 아니면 무거운 쪽을 고른다."""
+def test_nearly_the_same_weight_is_a_tie():
+    """무게의 상대 차이가 6e-10이다. 이만한 차이는 어느 팩이 맞는지 말해 주지 않으므로 고르지 않는다."""
     words = ["장비", "정기", "점검", "부품", "교체", "기준"]
     texts = {"manual": ["zephyr 장비 정기 점검"], "parts": ["zephyr 부품 교체 기준"]}
     texts |= {f"o{i}": [" ".join(w for w, n in zip(words, (62, 66, 72, 61, 69, 70), strict=True) if i < n)] for i in range(98)}
+    assert choose("Zephyr 장비 정기 점검 부품 교체 기준", texts) is None
+    # 대조군: "부품"이 한 팩에 덜 나오면 그 낱말이 뚜렷이 무거워진다.
+    texts["o60"] = [texts["o60"][0].replace("부품 ", "")]
     assert choose("Zephyr 장비 정기 점검 부품 교체 기준", texts)[0] == "parts"
 
 
