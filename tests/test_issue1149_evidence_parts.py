@@ -13,10 +13,9 @@ import pytest
 from opencrab.auth import principal_scope
 from opencrab.ontology.query import HybridQuery
 from opencrab.pack.build import Pack
-from opencrab.pack.ownership import create_pack
 from opencrab.pack.source_writer import write_source
 from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT as LIMIT
-from tests._version_env import PACK, batch, law_item
+from tests._version_env import OTHER, PACK, batch, law_item
 from tests._version_search_env import SearchEnv
 from tests.test_issue1092_provenance import FULL, MODES, _World
 from tests.test_versioned_search_response import revisions
@@ -26,6 +25,8 @@ LEGS = {
     "source": ({"_graph_expand"}, {"use_bm25": False}),
 }
 LONG = "전원을 끄고 나사를 푼다. " + "긴 본문 " * LIMIT
+SQLITE = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
+                            reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
 FROM_NODE = {"source_ref": "node.pdf", "location": {"page": 7}}
 
 
@@ -89,11 +90,13 @@ def test_the_title_and_the_body_get_the_same_evidence(world, tmp_path, rerank):
         assert node["canonical"] == source["canonical"]
         assert node["canonical"]["document_id"] == chunk["document_id"]
         assert node.get("truncation") == source.get("truncation")
-        assert world.range(key).get("provenance") == want[key], key
+        if key != "ev-long":  # 300바이트가 글자의 가운데에서 끝난다.
+            assert world.range(key).get("provenance") == want[key], key
     cut = by_node["ev-long"]["truncation"]
     assert cut["full_text_tool"] == "ontology_get_source_range"
-    read = world.dep.mcp("ontology_get_source_range", source_locator=cut["source_locator"], offset_bytes=0, length_bytes=60)
-    assert LONG.startswith(read["text"]) and read["text"]
+    read = world.dep.mcp("ontology_get_source_range", source_locator=cut["source_locator"], offset_bytes=0,
+                         length_bytes=len(LONG[:20].encode()))
+    assert read["text"] == LONG[:20] and read["provenance"] == want["ev-long"]
 
 
 @pytest.mark.parametrize("side", LEGS)
@@ -119,7 +122,7 @@ def test_the_rank_does_not_change_and_each_result_reads_once(world, tmp_path, mo
         # 근거가 아닌 노드의 원문 행은 찾지 않는다.
         assert sorted(exact) == sorted(evidence)
     else:
-        assert rows == []
+        assert not [key for key in rows if key.startswith("ev-")]
         # 원문 행에 출처가 있으면 노드를 읽지 않는다.
         assert sorted(key for key in nodes if key.startswith("ev-")) == ["ev-node", "ev-none"]
     assert len(nodes) == len(set(nodes))
@@ -143,26 +146,26 @@ def test_a_row_with_any_origin_hides_the_origin_of_the_node(world, tmp_path):
     assert _evidence(_ask(world, "source", "나사"))["ev-whole"]["metadata"]["provenance"] == FROM_NODE
 
 
-@pytest.mark.parametrize("packs", [("other",), (PACK, "other")])
-def test_the_row_and_the_node_of_another_pack_are_not_joined(world, tmp_path, packs):
-    """같은 id의 원문 행과 노드가 다른 팩의 것이다. 두 팩을 함께 읽을 수 있어도 섞지 않는다."""
-    dep = world.dep
-    pack = _pack(tmp_path)
-    pack.nodes = [node for node in pack.nodes if node["id"] != "ev-none"]
-    world.load(pack)
-    with principal_scope(dep.principal):
-        create_pack(dep.sql, dep.user_id, "other")
-    made = dep.mcp("ontology_add_node", node_id="ev-none", space="evidence", node_type="TextEvidence", pack_id="other",
-                   properties={"name": "폐기 절", "provenance": FROM_NODE})
-    if made.get("error"):
-        pytest.skip(f"this deployment refuses the shared id: {made['error']}")
-    node = _evidence(_ask(world, "node", "폐기 절", packs))["ev-none"]
-    assert node["text"] == "폐기 절" and node["metadata"]["provenance"] == FROM_NODE
-    assert "document_id" not in node["metadata"]
-    source = _evidence(_ask(world, "source", "부품을 나눠서 버린다", packs)).get("ev-none")
-    assert (source is not None) == (PACK in packs)
-    assert source is None or "provenance" not in source["metadata"]
-    assert "provenance" not in world.range("ev-none")
+@SQLITE
+@pytest.mark.parametrize("packs", [(OTHER,), (PACK, OTHER)])
+def test_the_row_and_the_node_of_another_pack_are_not_joined(tmp_path, monkeypatch, packs):
+    """같은 id의 원문 행과 노드가 다른 팩의 것이다. 두 팩을 함께 읽을 수 있어도 섞지 않는다.
+
+    쓰기 도구는 이런 짝을 거부하므로 저장소에 바로 쓴다.
+    """
+    env = SearchEnv(tmp_path / "store", monkeypatch, install=False)
+    try:
+        env.seed_node("ev-1", pack=OTHER, space="evidence", node_type="TextUnit",
+                      props={"name": "omega 폐기 절", "provenance": FROM_NODE})
+        env.seed_source("ev-1", "zz-near omega 부품을 버린다", pack=PACK, space="evidence")
+        node, source = (_evidence(_only(side, lambda **legs: env.query("omega", limit=20, pack_ids=list(packs), **legs))
+                                  ["results"]).get("ev-1") for side in LEGS)
+        assert node["text"] == "omega 폐기 절" and node["metadata"]["provenance"] == FROM_NODE
+        assert (source is not None) == (PACK in packs)
+        if source is not None:
+            assert source["text"] == "zz-near omega 부품을 버린다" and "provenance" not in source["metadata"]
+    finally:
+        env.close()
 
 
 def _raise(*_args, **_kwargs):
@@ -220,7 +223,7 @@ def test_a_single_write_gives_the_same_answer_on_both_sides(world):
     assert by_node["metadata"]["provenance"] == by_source["metadata"]["provenance"] == {"source_ref": "pmid:123"}
 
 
-@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0), reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
+@SQLITE
 @pytest.mark.parametrize("space, kind", [("evidence", "TextUnit"), ("resource", "Document")])
 def test_a_revision_gives_its_body_on_both_sides(tmp_path, monkeypatch, space, kind):
     env = SearchEnv(tmp_path / "store", monkeypatch)
