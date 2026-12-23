@@ -11,6 +11,7 @@ from opencrab.pack import load_versions as loader
 from opencrab.pack import normalize
 from opencrab.pack.jsonl_io import iter_jsonl
 from opencrab.pack.load import _doc_owner_pred, _is_anchor_node
+from opencrab.pack.schema import has_unknown_degree
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions import owned
 from opencrab.versions.errors import VersionWriteError
@@ -147,7 +148,10 @@ class Build:
             props.pop('owner_id', None)
             props.pop("id", None)
             props.pop("space", None)
-            compare('row', key, (space, kind, props), self.nodes.get(key))
+            given = self.nodes.get(key)
+            if given and 'degree' not in given[2] and has_unknown_degree(props):
+                del props['degree']  # 전에 적은 0은 바뀐 값이 아니다(#1155).
+            compare('row', key, (space, kind, props), given)
         for row in conn.execute("SELECT * FROM doc_nodes WHERE json_extract(properties,'$.pack_id')=? "
                                 "ORDER BY node_id,space", (pack,)):
             key = row['node_id']

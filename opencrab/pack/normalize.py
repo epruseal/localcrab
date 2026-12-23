@@ -379,7 +379,8 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
     # (#159/#171). 이 자리는 `pack_name` 이 구성상 권위이므로 입력에 실려 온 다른
     # 값은 낡은 값이고, 예외를 던지면 그 노드가 로더의 skip 으로 유실된다.
     apply_pack_tag(props, pack_name)
-    props.setdefault("degree", row.get("degree", 0))
+    if row.get("degree") is not None:  # 주지 않은 값을 지어내지 않는다(#1155).
+        props.setdefault("degree", row["degree"])
     label = row.get("label") or node_id
     # schema 필수 필드 자동 채움
     if node_type == "Document" and not props.get("title"):
