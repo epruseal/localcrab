@@ -1597,6 +1597,9 @@ class HybridQuery:
                 origin = _result_text.origin(
                     node_id, parts, node_props, metadata.get("pack_id"), QUERY_FIELD_CHAR_LIMIT
                 )
+            if not origin and node_props is None and node_id in blocks:
+                # #1120: the source rows of a revision hold no origin. Its node does.
+                origin = _result_text.node_origin(node_id, self._read_node(node_id, pack_ids), metadata.get("pack_id"))
             if origin:
                 metadata[_provenance.KEY] = origin
             members = item.get(_FOLDED_MEMBERS) or []
