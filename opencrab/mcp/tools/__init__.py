@@ -61,7 +61,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from time import monotonic
 from typing import Any
@@ -121,9 +121,14 @@ class _LockWait:
         self.queued = 0.0 if queued_at is None else monotonic() - queued_at
         self.locks = 0.0
 
-    def left(self) -> float:
-        """0이어도 비어 있는 잠금은 얻는다."""
-        return max(0.0, self.limit - self.queued - self.locks)
+    @contextmanager
+    def timed(self):
+        """잠금 하나를 기다리는 구간. 남은 시간을 준다. 0이어도 비어 있는 잠금은 얻는다."""
+        started = monotonic()
+        try:
+            yield max(0.0, self.limit - self.queued - self.locks)
+        finally:
+            self.locks += monotonic() - started
 
 
 @contextmanager
@@ -160,29 +165,24 @@ def _write_lock(purpose: str | None = None, wait: _LockWait | None = None):
     from opencrab.stores.factory import hold_single_file
 
     wait = _LockWait() if wait is None else wait
-    before, started = wait.locks, monotonic()
-
-    def count() -> None:
-        wait.locks = before + monotonic() - started
-
     with ExitStack() as held:
         try:
-            if not _context_init_lock.acquire(timeout=wait.left()):
-                raise WriteLockBusyError("write.lock entry timed out at context initialisation lock")
-            held.callback(_context_init_lock.release)
-            count()
-            left = wait.left()
+            with wait.timed() as left:
+                if not _context_init_lock.acquire(timeout=left):
+                    raise WriteLockBusyError("write.lock entry timed out at context initialisation lock")
+                held.callback(_context_init_lock.release)
             held.enter_context(hold_single_file(get_settings()))
-            held.enter_context(write_lock(_lock_data_dir(), purpose=purpose, timeout=left))
-            count()
+            with wait.timed() as left:
+                held.enter_context(write_lock(_lock_data_dir(), purpose=purpose, timeout=left))
         except WriteLockWaitCancelledError:
             raise  # 서버의 정지다. 시간 초과가 아니다(#932).
-        except WriteLockBusyError as exc:
-            count()
-            raise WriteLockBusyError(
-                f"waited {wait.queued:.1f}s in the write queue of this server and {wait.locks:.1f}s for the locks "
-                f"(limit {wait.limit:g}s): {exc}"
-            ) from exc
+        except WriteLockBusyError:
+            with suppress(Exception):  # 기록 실패가 원래 오류를 바꾸지 않는다.
+                logger.warning(
+                    "write lock wait timed out: purpose=%s queued=%.1fs locks=%.1fs limit=%gs",
+                    purpose, wait.queued, wait.locks, wait.limit,
+                )
+            raise
         yield
 
 

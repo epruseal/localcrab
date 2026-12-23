@@ -67,6 +67,11 @@ def lock_timeouts(monkeypatch):
     return seen
 
 
+def waits(caplog):
+    head = "write lock wait timed out: "
+    return [r.getMessage().removeprefix(head) for r in caplog.records if r.getMessage().startswith(head)]
+
+
 def write_behind(env, forward):  # noqa: F811
     """쓰기 스레드가 바쁠 때 쓰기 하나를 보내고, 줄에 선 뒤 시계를 앞당긴다."""
     release = threading.Event()
@@ -100,11 +105,9 @@ def test_a_write_past_the_limit_fails_at_once_and_the_log_has_both_waits(env, li
     with busy(tmp_path):
         response = write_behind(env, lambda: skip(1000))
     assert env.state.order == []
-    assert ADVICE in json.dumps(response.json()) and "waited" not in response.text
-    found = re.search(
-        r"waited (\d+)\.\ds in the write queue of this server and (\d+)\.\ds for the locks \(limit 60s\): "
-        r"timed out after 0\.0s waiting for", caplog.text,
-    )
+    assert ADVICE in json.dumps(response.json()) and "queued" not in response.text
+    [line] = waits(caplog)
+    found = re.fullmatch(r"purpose=mcp tool: probe_w queued=(\d+)\.\ds locks=(\d+)\.\ds limit=60s", line)
     assert found and int(found[1]) >= 1000 and int(found[2]) < 60
 
 
@@ -169,7 +172,30 @@ def test_a_write_outside_the_queue_keeps_the_whole_limit(monkeypatch):
     assert clock.timeouts == [10.0, 10.0]
 
 
-def test_a_timeout_at_the_initialisation_lock_names_both_waits(monkeypatch, queued):
+def test_the_time_to_open_the_single_file_is_not_a_lock_wait(monkeypatch, queued, caplog):
+    from opencrab.stores import factory
+
+    clock = Clock(monkeypatch)
+
+    @contextmanager
+    def slow_open(_settings):
+        clock.now += 1000
+        yield
+
+    @contextmanager
+    def busy_lock(*_args, timeout, **_kwargs):
+        clock.now += timeout
+        raise locking.WriteLockBusyError("busy")
+        yield
+
+    monkeypatch.setattr(factory, "hold_single_file", slow_open)
+    monkeypatch.setattr(locking, "write_lock", busy_lock)
+    with pytest.raises(locking.WriteLockBusyError), tools._write_lock("a write"):
+        pytest.fail("the write ran without the lock")
+    assert waits(caplog) == ["purpose=a write queued=4.0s locks=6.0s limit=10s"]
+
+
+def test_a_timeout_at_the_initialisation_lock_records_both_waits(monkeypatch, queued, caplog):
     clock = Clock(monkeypatch)
 
     class Busy:
@@ -178,22 +204,19 @@ def test_a_timeout_at_the_initialisation_lock_names_both_waits(monkeypatch, queu
             return False
 
     monkeypatch.setattr(tools, "_context_init_lock", Busy())
-    with pytest.raises(locking.WriteLockBusyError) as caught, tools._write_lock():
+    with pytest.raises(locking.WriteLockBusyError, match="initialisation lock"), tools._write_lock("a write"):
         pytest.fail("the write ran without the lock")
-    assert str(caught.value) == (
-        "waited 4.0s in the write queue of this server and 6.0s for the locks (limit 10s): "
-        "write.lock entry timed out at context initialisation lock"
-    )
+    assert waits(caplog) == ["purpose=a write queued=4.0s locks=6.0s limit=10s"]
     assert clock.timeouts == []
 
 
-def test_the_second_wait_reports_the_first_one_too(monkeypatch, queued):
+def test_the_second_wait_records_the_first_one_too(monkeypatch, queued, caplog):
     clock = Clock(monkeypatch)
-    waits = iter([2.0, None])
+    lock_waits = iter([2.0, None])
 
     @contextmanager
     def lock(*_args, timeout, **_kwargs):
-        wait = next(waits)
+        wait = next(lock_waits)
         clock.now += timeout if wait is None else wait
         if wait is None:
             raise locking.WriteLockBusyError("busy")
@@ -202,12 +225,13 @@ def test_the_second_wait_reports_the_first_one_too(monkeypatch, queued):
     monkeypatch.setattr(locking, "write_lock", lock)
     monkeypatch.setattr(tools, "_context", {})
     monkeypatch.setattr(tools, "_get_context", dict)
-    with pytest.raises(locking.WriteLockBusyError, match=r"waited 4\.0s .* and 6\.0s for the locks .*: busy$"):
+    with pytest.raises(locking.WriteLockBusyError, match="busy"):
         with tools._planned_write_lock("test", lambda context: context() and None):
             pytest.fail("the write ran without the lock")
+    assert waits(caplog) == ["purpose=test queued=4.0s locks=6.0s limit=10s"]
 
 
-def test_a_stop_and_an_error_of_the_write_itself_keep_their_own_message(monkeypatch, queued):
+def test_a_stop_and_an_error_of_the_write_itself_are_not_timeouts(monkeypatch, queued, caplog):
     Clock(monkeypatch)
     inside = locking.WriteLockBusyError("inside the write")
     with pytest.raises(locking.WriteLockBusyError) as caught, tools._write_lock():
@@ -224,10 +248,16 @@ def test_a_stop_and_an_error_of_the_write_itself_keep_their_own_message(monkeypa
     monkeypatch.setattr(locking, "write_lock", cancelled)
     with pytest.raises(locking.WriteLockWaitCancelledError) as caught, tools._write_lock():
         pytest.fail("the write ran without the lock")
-    assert caught.value is stop
+    assert caught.value is stop and waits(caplog) == []
     # 두 실패 모두 초기화 잠금을 놓았다.
     freed = []
-    thread = threading.Thread(target=lambda: freed.append(tools._context_init_lock.acquire(timeout=0)))
+
+    def take():
+        freed.append(tools._context_init_lock.acquire(timeout=0))
+        if freed[0]:
+            tools._context_init_lock.release()
+
+    thread = threading.Thread(target=take)
     thread.start()
     thread.join(10)
     assert freed == [True]

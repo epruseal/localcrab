@@ -168,7 +168,7 @@ def test_context_wait_uses_the_remaining_write_budget(monkeypatch, tmp_path, loc
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "1")
     get_settings.cache_clear()
-    ticks = iter([10.0, 10.25, 10.25])
+    ticks = iter([10.0, 10.25, 10.25, 10.25])
     probe = _ObservedLock()
     monkeypatch.setattr(tools, "_context_init_lock", probe)
     import opencrab.locking as locking
