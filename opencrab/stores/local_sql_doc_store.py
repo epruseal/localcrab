@@ -1123,6 +1123,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         with self._bootstrap_lock(), transaction as conn:
             if shared is not None:
                 shared._require_unshadowed_storage(conn)
+                _sfts.require_definitions(conn)
             return _sfts.prune_orphans(conn)
 
     def keyword_search(

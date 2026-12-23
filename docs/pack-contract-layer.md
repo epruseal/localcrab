@@ -1297,9 +1297,11 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 
 1. `opencrab packs backfill-pack-id`로 계획을 보고, `--apply`로 적용한다.
 2. `opencrab packs audit --all`로 남은 불일치를 본다.
-3. 단일 SQLite에서는 [`packs repair-rows`](#어긋난-행의-수리-951-305)로 고친다. 문서나 벡터에 소유 팩이 없는 행은 이 명령도 `row_without_pack`으로 건너뛴다. 그런 행은 원래의 적재로 다시 쓴다.
+3. 다섯 파일에서는 그 행을 원래의 적재로 다시 쓴다. 단일 SQLite에서는 [`packs repair-rows`](#어긋난-행의-수리-951-305)로 고친다.
 
-**단일 SQLite.** 계획, 확인, 그래프의 쓰기와 팩의 시각(#504)이 한 트랜잭션이다. 실패하면 아무것도 바뀌지 않고 종료 코드 1이다. 출력에 아래 항목이 더 있다.
+**단일 SQLite의 한계.** 문서나 벡터에도 소유 팩이 없는 id는 지금 맞출 방법이 없다. `repair-rows`는 `row_without_pack`으로 건너뛰고, 적재는 소유 팩이 다른 행을 바꾸지 않으므로 거부한다. 그런 id에 적용하면 그래프만 팩을 얻어 `packs audit`이 실패로 판정하고, 그 팩의 `packs delete`가 `shared_ids`로 막힌다. 적용하기 전에 `packs audit --all`의 `rows_without_pack.tables`에서 `doc_nodes`와 벡터 표의 수를 보고, 0이 아니면 적용하지 않는다(#1082).
+
+**단일 SQLite의 적용.** 계획, 확인, 그래프의 쓰기와 팩의 시각(#504)이 한 트랜잭션이다. 거부하거나 쓰기가 실패하면 행은 하나도 바뀌지 않고 종료 코드 1이다. 바뀔 엣지의 끝점 노드가 없어도 거부한다. 출력을 받지 못해 적용됐는지 모르면 dry-run을 다시 돌린다. 다시 적용해도 이미 바뀐 행은 바뀌지 않는다. 출력에 아래 항목이 더 있다.
 
 | 항목 | 뜻 | `--apply` |
 |---|---|---|

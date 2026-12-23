@@ -38,7 +38,7 @@ from tests.test_factory_single_file import (
 from tests.test_factory_single_file import (
     _fresh_single_registry as single_registry,  # noqa: F401  (autouse 고정물)
 )
-from tests.test_pack_audit import A, B, World, _build, _hits, _tree
+from tests.test_pack_audit import A, B, World, _build, _content, _hits, _tree
 from tests.test_pack_audit import single as single  # noqa: PLC0414  (고정물)
 from tests.test_pack_audit import world as world  # noqa: PLC0414  (고정물)
 from tests.test_pack_repair_rows import _apply as _repair
@@ -52,7 +52,7 @@ OLD = "2020-01-02 03:04:05"
 
 
 def _cli(world: World, *args: str) -> tuple[int, dict[str, Any], str]:
-    """명령을 실행하고 종료 코드, 앞의 JSON과 전체 출력을 준다."""
+    """명령을 실행하고 종료 코드, 줄 처음에서 시작하는 JSON과 전체 출력을 준다."""
     if world.layout == "single":
         _single_env(world.monkeypatch, world.root)
     else:
@@ -61,7 +61,8 @@ def _cli(world: World, *args: str) -> tuple[int, dict[str, Any], str]:
     result = CliRunner().invoke(main, list(args))
     assert result.exception is None or isinstance(result.exception, SystemExit), repr(result.exception)
     text = result.output
-    out = json.JSONDecoder().raw_decode(text[text.index("{"):])[0] if text.lstrip().startswith("{") else {}
+    start = re.search(r"^\{", text, re.MULTILINE)
+    out = json.JSONDecoder().raw_decode(text[start.start():])[0] if start else {}
     return result.exit_code, out, text
 
 
@@ -305,12 +306,21 @@ def test_repair_rows_after_a_backfill(single):
     assert _hits(single.audit()), "역보충만으로는 문서와 등록부가 맞지 않는다"
     plan = _repair_plan(single)
     assert [a.rows.node_id for a in plan.actions] == [NODE]
-    assert plan.public()["skipped"] == [{"id": f"{A}-e0", "reason": "row_without_pack"}] or [
-        s["reason"] for s in plan.skipped] == ["row_without_pack"]
+    assert [(s["id"], s["reason"]) for s in plan.skipped] == [(f"{A}-e0", "row_without_pack")]
     single.backups = single.root.parent / "backups"
     single.backups.mkdir()
     assert _repair(single, plan)["repaired"] == [NODE]
     assert not any(NODE in json.dumps(check) for check in single.audit()["checks"].values())
+    # 문서에 팩이 없는 행은 다시 적재해도 고쳐지지 않는다. 문서가 바뀌면 docs/pack-contract-layer.md도 고친다.
+    import opencrab.mcp.tools as tools
+
+    [node] = [n for n in _content(A)["nodes"] if n["node_id"] == f"{A}-e0"]
+    single.open()
+    single.monkeypatch.setattr(tools, "_get_context", lambda: single.ctx)
+    with principal_scope(single.principal):
+        assert tools.pack_ingest(pack_id=A, nodes=[node], edges=[])["node_errors"]
+    single.close()
+    assert "document_owner_differs" in _hits(single.audit())
 
 
 @pytest.mark.parametrize("layout", ["single", "five"])
@@ -416,10 +426,23 @@ def test_a_duplicate_that_stays_is_reported_after_the_delete(world):
     assert not any(row[1] == "gone" for row in _fts(world))
 
 
-@pytest.mark.parametrize("name", ["trigger", "delete_fails"])
+def _regular_tables(world: World) -> None:
+    """FTS 표를 열 이름만 같은 일반 표로 바꾼다. 고아의 id는 남의 행 번호와 같다."""
+    world.run("docs", "DROP TABLE doc_sources_fts")
+    for ddl in ("CREATE TABLE doc_sources_fts(source_id, text)", "CREATE TABLE doc_sources_fts_data(id, block)",
+                "CREATE TABLE doc_sources_fts_content(id INTEGER PRIMARY KEY, c0, c1)",
+                "CREATE INDEX idx_doc_sources_fts_source_id ON doc_sources_fts_content(c0)",
+                "INSERT INTO doc_sources_fts VALUES ('kept', 'words')",
+                "INSERT INTO doc_sources_fts_content VALUES (1, 'gone', 'words')"):
+        world.run("docs", ddl)
+
+
+@pytest.mark.parametrize("name", ["trigger", "delete_fails", "regular_tables"])
 def test_a_refused_or_failed_cleanup_deletes_nothing(single, monkeypatch, name):
     _orphan(single, "gone")
-    if name == "trigger":
+    if name == "regular_tables":
+        _regular_tables(single)
+    elif name == "trigger":
         single.run("docs", "CREATE TRIGGER surprise AFTER DELETE ON doc_sources BEGIN SELECT 1; END")
     else:
         real = sfts.prune_orphans
@@ -433,6 +456,49 @@ def test_a_refused_or_failed_cleanup_deletes_nothing(single, monkeypatch, name):
     code, _out, text = _cli(single, *ORPHANS, "--apply")
     assert code == 1, text
     assert _fts(single) == rows
+
+
+@pytest.mark.parametrize(("index", "want"), [(sfts.INDEX, 3), ("idx_doc_nodes_updated", 0)])
+def test_the_cleanup_does_not_make_a_missing_index(single, index, want):
+    """저장소를 만들기 없이 연다. 명령이 스키마를 바꾸지 않는다. 조회 색인이 없으면 지우지도 않는다."""
+    _orphan(single, "gone")
+    single.run("docs", f"DROP INDEX {index}")
+    rows, schema = _fts(single), single.run("docs", "SELECT name FROM sqlite_master ORDER BY 1")
+    code, _out, text = _cli(single, *ORPHANS, "--apply")
+    assert code == want, text
+    assert single.run("docs", "SELECT name FROM sqlite_master ORDER BY 1") == schema
+    assert (_fts(single) == rows) is (want == 3)
+
+
+def test_a_failed_final_report_does_not_hide_the_delete(world, monkeypatch):
+    _orphan(world, "gone")
+    real, calls = LocalSQLDocStore.source_fts_report, []
+
+    def report(self):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("report failure")
+        return real(self)
+
+    monkeypatch.setattr(LocalSQLDocStore, "source_fts_report", report)
+    code, out, text = _cli(world, *ORPHANS, "--apply")
+    assert (code, out["deleted"]["deleted"], out["after"]) == (3, 1, {}), text
+    assert "report failure" in text
+    assert not any(row[1] == "gone" for row in _fts(world))
+
+
+def test_a_failed_close_after_the_backfill_is_not_a_failed_write(single, monkeypatch):
+    _loosen(single, NODE)
+    real = LocalGraphStore.close
+
+    def close(self):
+        real(self)
+        raise RuntimeError("close failure")
+
+    monkeypatch.setattr(LocalGraphStore, "close", close)
+    code, out, text = _cli(single, *BACKFILL, "--apply")
+    assert code == 0 and out["receipt"], text
+    assert _owner(single) == (A, None)
 
 
 def test_prune_checks_the_layout_and_writes_nothing_without_an_orphan(tmp_path):

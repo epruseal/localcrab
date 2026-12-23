@@ -88,6 +88,7 @@ from pathlib import Path
 PACK_SUITES: dict[str, tuple[str, ...]] = {
     "opencrab/pack/audit.py": ("tests/test_pack_audit.py",),
     "opencrab/pack/repair.py": ("tests/test_pack_repair_rows.py",),
+    "opencrab/pack/provenance_backfill.py": ("tests/test_issue686_single_cli_writes.py",),
     "opencrab/pack/delete_plan.py": ("tests/test_pack_delete_command.py",),
     "opencrab/pack/normalize.py": ("tests/test_pack_normalize.py",),
     "opencrab/pack/move.py": ("tests/test_pack_move.py", "tests/test_pack_move_regressions.py", "tests/test_pack_move_batches.py"),

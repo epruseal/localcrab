@@ -1970,14 +1970,15 @@ def packs_backfill_pack_id(
                     plan = provenance_backfill.plan_single(conn, assume_pack_id)
                 summary = plan.summary
             else:
-                plan, summary = provenance_backfill.apply_single(cfg, assume_pack_id)
+                plan, summary = provenance_backfill.apply_single(cfg, shared, assume_pack_id)
             refused = plan.refused
         elif effective_dry_run:
             summary = provenance_backfill.read_plan(db_path, assume_pack_id)
         else:
             summary = _backfill_five_files(cfg, provenance_backfill.read_plan(db_path, assume_pack_id))
 
-    console.print_json(json.dumps(summary, ensure_ascii=False))
+    # The plan has one record for each owned row. Rich highlighting multiplies the memory of a large plan.
+    click.echo(json.dumps(summary, ensure_ascii=False, indent=2))
     if refused:
         why = "see refused_packs and new_cross_pack_edges."
         if not effective_dry_run:
@@ -2415,13 +2416,13 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
     Without ``--apply`` the command opens the doc store file read-only, does
     not take write.lock and changes nothing. ``--apply`` holds write.lock from
     the first report to the last one, as ``backfill-pack-id`` does (#630). It
-    also takes the single SQLite file (#686). It waits for another holder up to WRITE_LOCK_TIMEOUT and exits 1 on timeout. The JSON
-    output holds flags, counts, rowid ranges and the plan of the delete
-    statement. It holds no body text and no source_id values. A dry run
-    prints one hint line after the JSON. Exit code 3 means that the
-    store cannot use its FTS index, or that the final report is not
-    consistent after the delete. A refusal or a failed delete exits 1 and
-    changes nothing. See docs/issue-642-source-fts-lookup.md.
+    also takes the single SQLite file (#686). It waits for another holder up to
+    WRITE_LOCK_TIMEOUT and exits 1 on timeout. The JSON output holds flags,
+    counts, rowid ranges and the plan of the delete statement. It holds no body
+    text and no source_id values. A dry run prints one hint line after the
+    JSON. Exit code 3 means that the store cannot use its FTS index, or that
+    the final report failed or is not consistent after the delete. A refusal or
+    a failed delete exits 1 and changes nothing. See docs/issue-642-source-fts-lookup.md.
     """
     from opencrab.config import get_settings
     from opencrab.stores import _source_fts_sqlite as sfts
@@ -2430,6 +2431,7 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
     if not cfg.is_local:
         console.print("[red]source-fts-orphans supports the local SQLite doc store only.[/red]")
         raise SystemExit(1)
+    from opencrab.locking import close_quietly
     from opencrab.stores.factory import make_doc_store
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
@@ -2445,7 +2447,7 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
             console.print_json(json.dumps({"dry_run": True, **report}))
             console.print("[dim]Dry-run only. Re-run with --apply to delete the orphan rows.[/dim]")
             return
-        docs = LocalSQLDocStore(str(db_path)) if shared is None else make_doc_store(cfg)
+        docs = LocalSQLDocStore(str(db_path)) if shared is None else make_doc_store(cfg, create=False)
         try:
             if not docs.supports_keyword:
                 console.print_json(json.dumps(
@@ -2454,9 +2456,14 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
                 raise SystemExit(3)
             before = docs.source_fts_report()
             deleted = docs.prune_orphan_source_fts()
-            after = docs.source_fts_report()
+            try:
+                after = docs.source_fts_report()
+            except Exception as exc:  # noqa: BLE001 -- the delete is committed; do not report a failed write
+                err_console.print("[red]The delete is stored, but the final report failed:[/red]",
+                                  _console_error_text(exc, "red"))
+                after = {}
         finally:
-            docs.close()
+            close_quietly(docs, "doc store")
 
     console.print_json(json.dumps(
         {"dry_run": False, "before": before, "deleted": deleted, "after": after}

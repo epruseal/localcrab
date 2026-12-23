@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -106,25 +105,29 @@ def plan_single(conn: sqlite3.Connection, assume_pack_id: str | None) -> SingleP
     return SinglePlan(summary, changes, incarnations, {r["proposed_pack_id"] for r in changes if _gains(r)})
 
 
-def apply_single(settings: Any, assume_pack_id: str | None) -> tuple[SinglePlan, dict[str, Any]]:
+def apply_single(settings: Any, shared: Any, assume_pack_id: str | None) -> tuple[SinglePlan, dict[str, Any]]:
     """계획을 다시 만들어 한 작업 단위에서 쓴다. 거부할 것이 있으면 아무것도 쓰지 않는다.
 
-    호출자는 ``hold_single_file`` 아래에서 부른다. 돌려주는 것은 계획과 명령의 출력이다.
+    ``shared``는 ``hold_single_file``이 준 공유 객체다. 호출자가 ``write.lock``을 쥔다. 예외는 쓰기 0을 뜻한다.
+    커밋한 뒤에는 저장소를 닫는 실패도 올리지 않는다. 돌려주는 것은 계획과 명령의 출력이다.
     """
+    from opencrab.locking import close_quietly
     from opencrab.pack.ownership import record_pack_write
-    from opencrab.stores.factory import make_graph_store, make_sql_store
-    from opencrab.stores.sql_store import shared_write_unit
+    from opencrab.stores.factory import make_graph_store
 
     # 저장소는 작업 단위를 열기 전에 만든다.
-    with closing(make_sql_store(settings)) as sql, closing(make_graph_store(settings)) as graph:
-        if not (graph.available and sql.available):
-            raise RuntimeError("the graph store or the pack registry is not available")
+    graph = make_graph_store(settings)
+    try:
+        if not graph.available:
+            raise RuntimeError("the graph store is not available")
         receipt = None
-        with shared_write_unit(sql) as conn:
+        with shared.unit_of_work() as conn:
             plan = plan_single(conn, assume_pack_id)
             if plan.changes and not plan.refused:
-                sql.shared_file.validate_pack_writes(plan.incarnations)
+                shared.validate_pack_writes(plan.incarnations)
                 receipt = asdict(graph.backfill_pack_provenance(plan.changes))
                 for pack in sorted(plan.gained):
-                    record_pack_write(sql, pack, ingested=True)
+                    record_pack_write(None, pack, ingested=True, conn=conn)
+    finally:
+        close_quietly(graph, "graph store")
     return plan, {**plan.summary, "dry_run": False, "receipt": receipt}
