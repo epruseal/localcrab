@@ -204,9 +204,9 @@ def _make_stores(
     without the creation of missing tables and indexes (``make_doc_store``).
 
     The stores close when the command ends (``_close_with_command``). A command
-    that must close them before it prints calls ``close`` of the result. A
-    blocked output pipe then does not keep the single file in use. A command that makes a ``HybridQuery`` puts it in
-    ``hybrid`` of the result.
+    that must close them before it prints calls ``close`` of the result, so a
+    blocked output pipe does not keep the single file in use. A command that
+    makes a ``HybridQuery`` puts it in ``hybrid`` of the result.
     """
     from opencrab.stores._source_tables import SourceTablesMissingError
     from opencrab.stores.factory import (

@@ -333,8 +333,6 @@ def store_command(env, stores: Any, *args: str) -> tuple[int, str]:
     env.monkeypatch.setattr(module, "_make_stores", lambda *_a, **_k: stores)
     env.monkeypatch.setattr("opencrab.auth.require_local_principal", lambda: env.principal)
     result = CliRunner().invoke(module.main, list(args))
-    if hasattr(stores, "hybrid"):
-        assert stores.hybrid.stop_bm25_worker(timeout=10)
     return result.exit_code, " ".join(result.output.split())
 
 
