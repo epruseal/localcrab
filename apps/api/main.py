@@ -975,6 +975,7 @@ def query_ontology(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.ontology.leg_failure import SEARCH_FAILED
     from opencrab.services.settled_scope import SCOPE_CHANGED, settle
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
@@ -1059,7 +1060,7 @@ def query_ontology(
         version, selection, outcome, keyword_fallback = settle(
             lambda: read_scope(ctx.sql, auth.principal), compute)
     except ReadError as exc:
-        code = 503 if exc.error == SCOPE_CHANGED else 400
+        code = 503 if exc.error in (SCOPE_CHANGED, SEARCH_FAILED) else 400
         raise HTTPException(status_code=code, detail=exc.payload()) from exc
     results = outcome.results[payload.offset:payload.limit]
 

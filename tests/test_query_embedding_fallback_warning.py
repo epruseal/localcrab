@@ -13,6 +13,7 @@ import threading
 from typing import Any
 from unittest.mock import MagicMock
 
+from opencrab.ontology.leg_failure import VECTOR_FAILED
 from opencrab.ontology.query import HybridQuery
 from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
 
@@ -195,8 +196,8 @@ def test_retry_served_by_fallback_after_primary_attempt_adds_warning() -> None:
 
 
 def test_failed_fallback_adds_no_warning() -> None:
-    """A fallback that raises made no query vector. The vector leg returns no
-    hits and the warning would describe a vector that does not exist."""
+    """A fallback that raises made no query vector. The vector leg fails (#1128)
+    and the warning would describe a vector that does not exist."""
     store = MagicMock()
     store.available = True
     ef = _ef(fallback_fails=True)
@@ -206,16 +207,22 @@ def test_failed_fallback_adds_no_warning() -> None:
         return []
 
     store.query = MagicMock(side_effect=query)
-    outcome = _hybrid(store).query(
-        "fallback question", pack_ids=["pack-a"], use_bm25=False, use_fts=False
-    )
+    outcome = _with_a_working_keyword_leg(store).query("fallback question", pack_ids=["pack-a"], use_fts=False)
 
-    assert _embedding_warnings(outcome.warnings) == []
+    assert outcome.warnings == [VECTOR_FAILED]
+
+
+def _with_a_working_keyword_leg(store: MagicMock) -> HybridQuery:
+    """One leg must work, or the query has no answer to look at."""
+    hybrid = _hybrid(store)
+    hybrid._doc_store = MagicMock(supports_keyword=False)
+    hybrid._bm25_search = lambda *args, **kwargs: []  # type: ignore[method-assign]
+    return hybrid
 
 
 def test_failed_retry_after_fallback_attempt_adds_no_warning() -> None:
     """The fallback embedded the first attempt, then the store call failed.
-    The retry also failed, so the vector leg returns no hits. No vector score
+    The retry also failed, so the vector leg failed. No vector score
     exists, so the trace from the first attempt must not become a warning."""
     store = MagicMock()
     store.available = True
@@ -229,13 +236,11 @@ def test_failed_retry_after_fallback_attempt_adds_no_warning() -> None:
         raise RuntimeError("store unavailable")
 
     store.query = MagicMock(side_effect=query)
-    outcome = _hybrid(store).query(
-        "fallback question", pack_ids=["pack-a"], use_bm25=False, use_fts=False
-    )
+    outcome = _with_a_working_keyword_leg(store).query("fallback question", pack_ids=["pack-a"], use_fts=False)
 
     assert store.query.call_count == 2
     assert outcome.results == []
-    assert _embedding_warnings(outcome.warnings) == []
+    assert outcome.warnings == [VECTOR_FAILED]
 
 
 def _run_ordered(first: str, second: str) -> dict[str, list[str]]:

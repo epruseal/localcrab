@@ -409,7 +409,9 @@ def reject_single_root(directory: str) -> None:
             continue
         except OSError as exc:
             raise UnreadableFolderError(f"{_UNREADABLE_FOLDER} ({exc.strerror})") from exc
-        raise RuntimeError(f"{_SINGLE_ROOT_MESSAGE}: {directory}")
+        from opencrab.stores._single_layout import refusal_advice
+
+        raise RuntimeError(f"{_SINGLE_ROOT_MESSAGE}: {directory}. {refusal_advice(directory)}".rstrip(". "))
 
 
 def reject_published_root(db_path: str | os.PathLike[str]) -> None:

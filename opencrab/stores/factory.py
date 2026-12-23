@@ -110,7 +110,8 @@ def _single_mode_checks(settings: Settings) -> str:
     # 둘이 갈라지면 write.lock이 서로 다른 파일이 되므로 둘 다 root와 같아야 한다.
     if os.path.realpath(settings.local_data_dir) != root:
         raise RuntimeError(message)
-    env_dir = os.environ.get("LOCAL_DATA_DIR")
+    # 폴더를 인자로 받은 명령은 그 폴더의 잠금을 직접 잡으므로 환경변수와 달라도 된다(#973).
+    env_dir = "" if getattr(settings, "folder_given", False) else os.environ.get("LOCAL_DATA_DIR")
     if env_dir:
         from opencrab.config import expand_user_path
 
@@ -340,6 +341,10 @@ def make_vector_store(settings: Settings) -> Any:
 
                 return _build_on_single_file(shared, build)
 
+        from opencrab.stores._single_file import reject_single_root
+
+        # 벡터 파일이 하위 폴더나 밖에 있으면 생성자의 검사가 데이터 폴더를 보지 못한다(#973).
+        reject_single_root(settings.local_data_dir)
         refuse_missing_store_files(settings)
         db_path = os.path.join(settings.local_data_dir, settings.vector_db_file)
         ef = _make_kure_embedding_function(settings)

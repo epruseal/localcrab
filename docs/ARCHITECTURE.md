@@ -21,6 +21,7 @@
 17. [질의 도중 읽기 범위가 줄어드는 경우 (#826)](#17-질의-도중-읽기-범위가-줄어드는-경우-826)
 18. [REST 사용량 집계 (#960)](#18-rest-사용량-집계-960)
 19. [사용량을 나타내는 세 값의 역할 (#116, #949)](#19-사용량을-나타내는-세-값의-역할-116-949)
+20. [검색 단계의 실패 (#1128)](#20-검색-단계의-실패-1128)
 
 ---
 
@@ -148,9 +149,13 @@ SQLite 문서 저장소는 첫 원문 저장이 원문 변경 기록 `doc_source
 
 MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
 handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽기는 이 잠금을 거치지 않는다.
-초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다.
-초기화 잠금에서 상한을 넘기면 호출은 `WriteLockBusyError`로 끝나고 handler는 실행되지 않는다.
-재현 명령: `pytest tests/test_mcp_context_lock_order_684.py`.
+HTTP 서버의 줄에서 기다린 시간, 초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다(#986).
+쓰기 스레드가 하나라서, 줄에서 기다린 시간을 빼지 않으면 뒤에 선 요청일수록 상한의 몇 배를 기다린다. 묶음 요청의
+뒤 항목에는 앞 항목을 기다린 시간도 줄에서 기다린 시간이다. 요청 자신의 임베딩 시간은 넣지 않는다. 남은 시간이
+없어도 잠금이 비어 있으면 쓰기를 실행한다. 상한을 넘기면 호출은 `WriteLockBusyError`로 끝나고 handler는 실행되지
+않는다. 그때 WARNING `write lock wait timed out: purpose= queued= locks= limit=`가 한 줄 남는다. `queued`는 줄에서,
+`locks`는 두 잠금에서 기다린 시간이다. stdio, CLI, REST의 쓰기는 이 줄을 거치지 않는다.
+재현 명령: `pytest tests/test_mcp_context_lock_order_684.py tests/test_issue986_queue_wait.py`.
 
 ### 쓰기는 임베딩한 뒤 `write.lock`을 잡는다 (#331)
 
@@ -603,7 +608,7 @@ BM25 인덱스는 최근 노드만 전역 순서로 담는다. 오래된 팩의 
   반환한다.
 
 MCP 응답은 기존 `spaces_filter_warnings`와 같은 목록의 새 키 `warnings`에 이 경고를 담는다(#667). BM25 미커버 노드는
-벡터 검색과 FTS에서 여전히 후보가 될 수 있다.
+벡터 검색과 FTS에서 여전히 후보가 될 수 있다. 검색이 실패한 것은 [20절](#20-검색-단계의-실패-1128)의 줄로 알린다.
 
 ### 조정 방법
 
@@ -1472,4 +1477,44 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 ```bash
 .venv/bin/pytest tests/test_issue949_rest_record_queue.py tests/test_issue945_rest_record_loss.py -q
+```
+
+## 20. 검색 단계의 실패 (#1128)
+
+질의는 벡터, 키워드(BM25), 원문(FTS)의 세 검색과 그 적중에서 시작하는 그래프 확장으로 이뤄진다. 한 단계가 실패하면
+나머지 단계의 결과로 답하고 그 단계의 줄 하나를 알린다. MCP와 REST는 응답의 `warnings`에, CLI는 표준 오류의 `warning:`
+줄에 쓴다. 줄이 없으면 실행한 단계가 모두 끝까지 찾은 것이다. 문구는 `opencrab/ontology/leg_failure.py`에 있고 예외의 문장, 질의, 저장된 값을 담지 않는다.
+
+| 줄의 시작 | 뜻 |
+|---|---|
+| `vector: the search failed` | 벡터 저장소를 쓸 수 없거나 두 번째 조회까지 실패했다. 벡터 적중이 없다 |
+| `vector: the initial search failed` | 첫 조회가 실패하고 조건을 줄인 두 번째 조회가 성공했다. 적중이 빠졌을 수 있다 |
+| `BM25 coverage unavailable`, `bm25: the keyword search failed` | 앞의 것은 DB 색인, 뒤의 것은 메모리 색인의 실패다. 키워드 적중이 없다 |
+| `fts: the source text search failed` | 문서 저장소를 쓸 수 없거나 조회가 실패했다. 원문 적중이 없다 |
+| `graph: neighbour search failed for N of M anchors` | 앵커 M개 가운데 N개의 이웃을 읽지 못했다. 나머지 앵커의 이웃은 결과에 있다 |
+| `graph: N revision nodes could not be read` | 원문으로만 맞은 개정본 N개의 노드를 읽지 못했다. 결과는 있고 `provenance`가 없다 |
+| `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
+
+- **모두 실패하면 오류다.** 실행한 검색(벡터, 키워드, 원문)이 모두 실패하면 결과가 없다고 답하지 않고 `search_failed`
+  오류를 낸다. MCP는 `{"error": "search_failed", "detail": ...}`, REST는 503과 같은 내용의 `detail`, CLI는 종료 코드
+  1이다. REST는 이때 키워드 대체 검색을 하지 않고, 사용량도 기록하지 않는다. 그래프는 앞의 셋이 준 앵커에서 시작하므로
+  세지 않는다.
+- **실행하지 않은 것은 실패가 아니다.** 호출자가 끈 단계, 범위가 빈 질의, 저장소가 지원하지 않는 원문 검색에는 줄이 없다.
+- **자동 팩 선택.** 내용 탐침이 실패하면 `pack_filter.warnings`에 `auto_pack content probe failed: ...` 한 줄이 있다.
+  `for N of M packs`는 그 수의 팩을 찾지 못했다는 뜻이다. `over all packs at once`는 후보를 한꺼번에 찾는 조회가 실패해
+  팩마다 따로 찾았다는 뜻이다. 두 길은 점수의 통계가 달라 고른 팩이 다를 수 있다. DB 색인의 탐침 실패는 전부터 있던 BM25
+  범위 경고로 알린다. 줄에 팩 이름은 없다.
+- 판본의 `epoch_mismatch`는 단계의 실패가 아니다. 질의 전체를 끝낸다. 벡터와 원문 검색, 개정본의 그래프 확장에서 난 메모리
+  부족과 재귀 한도 초과도 같다.
+
+한계는 다음과 같다.
+
+- SQLite의 FTS5와 PostgreSQL의 `pg_trgm`은 "지원하지 않음"과 "색인 준비가 실패함"을 같은 값으로 알린다. 둘째 경우에도
+  원문 검색의 줄이 없다. 저장소를 열 때의 서버 기록에는 있다.
+- `include_pack_provenance=false`이면 `pack_filter`가 통째로 없으므로 탐침의 줄도 없다.
+- CLI의 표준 오류에는 이 줄과 함께 서버 기록도 나온다. 기록 줄의 예외 문장은
+  [observability-rules.md](./observability-rules.md)의 규칙을 따른다.
+
+```bash
+.venv/bin/pytest tests/test_issue1128_leg_failures.py -q
 ```

@@ -446,17 +446,23 @@ def test_t12_g3_non_single_mode_unchanged(tmp_path, monkeypatch, single_registry
 
 
 def test_t12_g6_bootstrap_scope(tmp_path, monkeypatch):
-    """T12-G6: 비단일 모드는 단일 root를 B11 문구로 거부하고 단일 모드는 같은 root에서 거부하지 않는다."""
+    """T12-G6: 설정이 없으면 인가되지 않은 root를 B11 문구로 거부한다. 인가된 root는 설정이 있든 없든 연다(#973)."""
     from opencrab import auth
     from opencrab.config import get_settings
+    from tests.test_factory_single_file import _write_ledger_state
 
     built = _authorized_and_pointed(tmp_path, monkeypatch)
+    _write_ledger_state(built.root, "ready")
     monkeypatch.setenv("OPENCRAB_BOOTSTRAP_ON_EMPTY", "1")
     monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
     get_settings.cache_clear()
     with pytest.raises(RuntimeError, match="single SQLite root requires SINGLE_SQLITE_FILE"):
         auth.maybe_bootstrap_on_empty()
+    _write_ledger_state(built.root, "authorized")
+    get_settings.cache_clear()
+    principal = auth.maybe_bootstrap_on_empty()
+    assert principal is not None and principal.user_id == built.owner
     _single_env(monkeypatch, built.root)
     principal = auth.maybe_bootstrap_on_empty()
     assert principal is not None and principal.user_id == built.owner

@@ -20,3 +20,8 @@ properties:
     description: Lifecycle stage of the claim.
     enum: [candidate, validated, promoted, rejected]
     default: candidate
+relations:
+  - relation: supports
+    direction: in
+    space: evidence
+    min: 1

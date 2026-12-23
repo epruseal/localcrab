@@ -77,7 +77,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | `graph.db`, `doc_store.db`, `opencrab.db`가 있고 위 넷이 없음 | 다섯 파일 배치 |
 | `chroma/` 디렉터리 | 벡터가 Chroma인 다섯 파일 배치. 2.0.0부터 읽지 못한다([6절](#6-chroma에서-sqlite-vec로)). sqlite-vec로 옮긴 뒤 남겨 둔 폴더일 수도 있다 |
 
-단일 root를 가리키는데 `SINGLE_SQLITE_FILE`이 비어 있는 프로세스는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). `STORAGE_MODE=pg`의 `claim-data-dir --apply`는 예외다. root에 `write.lock`과 식별자 파일을 만든다. 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
+2.0.0 뒤의 코드는 `SINGLE_SQLITE_FILE`이 비어 있으면 위 표로 배치를 정한다(#973). 단일 root로 보는 조건은 `single.db`와 `state`가 `authorized`인 `ledger.json`이 있고 `graph.db`, `doc_store.db`, `opencrab.db`가 없는 것이다. 2.0.0까지의 코드와, 이 조건에 맞지 않는데 `ledger.json`이나 `single.db`가 있는 폴더는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). `STORAGE_MODE=pg`의 `claim-data-dir --apply`는 예외다. root에 `write.lock`과 식별자 파일을 만든다. 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
 
 ## 3. 이관 절차 색인
 
@@ -333,7 +333,7 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 
 팩 등록부(#146) 전에 만든 저장소는 팩 id가 등록부에 없어 서비스가 시작을 거부한다. 데이터를 먼저 백업하고 아래 순서로 옮긴다.
 
-1. 로컬 사용자를 만든다. 다섯 파일과 PostgreSQL은 `opencrab init`이다. 단일 SQLite는 `init`을 거부하므로 `opencrab user add NAME --local`이다.
+1. 로컬 사용자를 만든다. 다섯 파일과 PostgreSQL은 `opencrab init`이다. `SINGLE_SQLITE_FILE`을 적은 배포는 `init`을 거부하므로 `opencrab user add NAME --local`이다.
 2. 시작을 거부하는 문장에 나온 id를 **모두** 등록하거나 지운다. 하나라도 남으면 서비스가 뜨지 않는다. 문장은 id를 열 개까지만 보이므로, 더 있으면 처리한 뒤 다시 띄워 나머지를 본다.
    - 살릴 id는 `opencrab packs register PACK_ID --apply`로 하나씩 등록한다. 거부와 할 일은 [팩 계약 계층의 등록 절](pack-contract-layer.md#등록부-밖-팩-id의-등록-1044)에 있다.
    - 지울 id는 단일 SQLite에서 `opencrab packs delete PACK_ID --unregistered`로 계획을 보고, 같은 명령에 `--apply --plan-sha256 HEX --backup-to DIR`를 더해 지운다. `HEX`는 계획의 `plan_sha256`이다. 다른 배치에는 등록부 밖 id를 지우는 명령이 없다. 등록한 뒤 소유자로 `delete_pack`을 부른다.
@@ -597,6 +597,7 @@ opencrab status
 | 본문이 100단계보다 깊이 중첩됐다 | 422. JSON 해석기가 읽지 못할 만큼 깊으면 400이다. 예전에는 원문과 엣지가 950단계 근처까지 200이었다. 노드는 250단계 근처까지 200이었고, 그보다 깊으면 저장한 뒤 500이었다 | 속성을 얕게 바꾸거나 깊은 값을 JSON 문자열로 넣는다 |
 | 문서나 벡터 저장소가 PostgreSQL이고 `POST /api/ingest`의 `metadata`에 NUL(U+0000)이 있다 | 422 | NUL을 뺀다 |
 | `POST /api/edges`에 적은 공간이 끝점 노드의 실제 공간과 다르다(#1103) | 422. `detail`이 노드의 실제 공간을 알린다. 두 id가 바뀐 것 같으면 그것도 알린다 | 실제 공간으로 고쳐 보낸다. 전에 저장된 틀린 엣지를 같은 내용으로 다시 보내도 422다. 저장된 틀린 엣지는 `opencrab packs audit`의 `edge_not_in_grammar`로 찾는다 |
+| `POST /api/edges`의 엣지가 유형 스키마의 최대 개수를 넘고 선언이 `reject`다(#1093) | 422. `detail`이 요구와 지금 개수를 알린다 | 옛 엣지를 정리하거나 선언을 고친다. 배포하는 스키마에는 최대 개수가 없다 |
 | 그래프가 노드나 엣지 쓰기를, 또는 어느 저장소도 원문을 확인하지 않았다 | 409, 500이나 503. `detail`은 `error`와 `stores`가 있는 객체다 | 2xx만 저장으로 본다. `stores`를 읽던 코드는 실패일 때 `detail.stores`를 읽는다 |
 
 아래 거부는 예전에도 저장하지 않았고 이제 상태 코드와 본문이 다르다.
@@ -611,6 +612,8 @@ opencrab status
 첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 소유자를 읽을 수 없는 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다. `Retry-After`가 있는 503은 그 시간 뒤에 같은 요청을 다시 보내면 된다.
 
 `POST /api/impact`의 응답은 아래 `ontology_impact`와 같이 바뀐다. 계산하는 동안 읽을 수 있는 팩이 계속 줄면 503이고 `detail.error`가 `read_scope_changed`다.
+
+`POST /api/query`는 실행한 검색이 모두 실패하면 503이고 `detail.error`가 `search_failed`다(#1128). 예전에는 200과 빈 결과였다. 일부만 실패하면 200이고 `warnings`에 실패한 단계의 줄이 있다.
 
 ### MCP 호출자가 확인할 것
 
@@ -631,6 +634,7 @@ opencrab status
 - 문법이 1.3.0이다. `evidence`에서 `resource`로 가는 `cites`와 `evidence`에서 `subject`로 가는 `mentions`를 받아들인다(#788). 전에는 쓰기가 거부됐고, 팩 적재는 이런 `CITES`, `MENTIONS`, `HAS_TOKEN_CATEGORY` 엣지와 `subject`에서 `evidence`로 가는 `SHOWN_IN` 엣지를 건너뛰었다. 건너뛴 엣지를 넣으려면 그 팩을 다시 적재한다. `ontology_manifest`, `GET /api/manifest`, `opencrab manifest`는 `space`와 `relation`을 받고, 인자가 없으면 전과 같은 키로 답한다(#1089).
 - 문법에 `claim`에서 `concept`으로 가는 `describes`, `community`에서 `resource`로 가는 `clusters`와 `summarizes`, `lever`에서 `outcome`으로 가는 `affects`가 더 있다(#1114). `ontology_lever_simulate`의 응답에 `affected_outcomes`가 더 있다. `affects`로 이은 결과이고 방향을 모르므로 예측 수치가 없다. `affected_concepts`에는 결과 노드가 들지 않는다.
 - 검색 결과의 `metadata`와 `ontology_get_source_range`의 응답에 `provenance`가 있을 수 있다(#1092). 옛 이름의 값은 그대로 있다.
+- `ontology_query`는 실행한 검색이 모두 실패하면 빈 결과 대신 `{"error": "search_failed", ...}`로 답한다(#1128). 일부만 실패하면 `warnings`에 실패한 단계의 줄이 있다. CLI `query`는 모두 실패하면 종료 코드가 1이고, 일부만 실패하면 표준 오류에 `warning:` 줄을 쓴다. 줄의 뜻은 [ARCHITECTURE 20절](ARCHITECTURE.md#20-검색-단계의-실패-1128)에 있다.
 - 노드가 맞은 질의 결과의 `text`에 지문(16진수 32자 이상)인 속성을 적지 않는다. MCP가 `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다(#1116). 값은 `ontology_get_node`와 `canonical`에 있다.
 - `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
@@ -860,6 +864,7 @@ PostgreSQL은 `VACUUM`이 지나간 페이지만 색인만으로 읽는다. 엣�
 - 이미 적재한 팩에 설치한 유형이 있으면 같은 원본을 **증분으로** 적재한다. 기본 유형으로 바뀌어 있던 노드가 원래 유형이 된다. 바뀌지 않는 노드는 [적재 계약](./pack-contract-layer.md)의 "유형을 바꾼 노드"에 적었다.
 - 도구의 답이 바뀐다. 설치의 `total_types`, `skipped`, `migrated`, `preserved_extra_fields`, `revived_manifest_fields`가 없어지고 `updated`, `unchanged`, `kept`가 생긴다. 제거의 `kept_user_customised`는 `kept`가 되고, 목록이 아니라 유형마다 경로를 담는다. 뜻은 [도구 카탈로그](./mcp-tool-catalog.md#스키마-팩-1088)에 있다.
 - 매니페스트(`opencrab/schemas/packs/*.yaml`)는 유형마다 `type_specs`에 공간을 선언한다. 선언이 없으면 설치하지 않는다. 한 유형을 두 번 적은 매니페스트의 정본은 처음 나온 순서로 한 번씩 적은 목록이다. 유형 하나가 파일 하나이므로 실제로 설치되는 것과 같기 때문이다(#345). `spaces` 목록은 읽지 않는다.
+- `type_specs`에 모르는 키나 `types`에 없는 유형이 있는 매니페스트는 이제 설치하지 않는다(#1093). 목록에서도 빠지고 제거도 거부하므로 매니페스트를 먼저 고친다. 전에는 조용히 버렸다. 배포하는 세 팩에는 그런 항목이 없다.
 - 롤백: 옛 코드로 돌아가면 설치한 유형의 노드를 읽을 수 있고 쓸 수 없다. 옛 코드로 팩을 증분 적재하면 그 노드는 기본 유형으로 돌아간다. 새 자리의 파일은 옛 코드가 읽지 않는다.
 
 ## 21. REST 앱이 읽는 설정 파일
