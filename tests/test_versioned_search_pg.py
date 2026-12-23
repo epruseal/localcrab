@@ -449,6 +449,7 @@ def test_auto_pack_selection_follows_versions_and_spaces(env):
     def pick(spaces):
         sel = resolve_packs("omega", None, True, False, str(env.d), scope=read_scope(env.sql, env.principal),
                             raise_on_error=True, sql=env.sql, principal=env.principal, hybrid=env.hybrid,
+                            graph=env.graph,
                             spaces=spaces, version=env.scope())
         return [p["pack_id"] for p in sel.selected_packs]
 

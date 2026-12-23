@@ -1214,6 +1214,7 @@ def query(
         resolve_packs,
         validate_pack_family,
     )
+    from opencrab.services.settled_scope import settle
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
 
@@ -1284,9 +1285,8 @@ def query(
 
     space_filter = [s.strip() for s in spaces.split(",")] if spaces else None
 
-    scope = read_scope(sql, principal)
-    version = None
-    try:
+    def compute(scope: frozenset[str]) -> tuple[Any, Any, Any]:
+        """The answer for one read scope. #826: it can run again, so it prints nothing."""
         # The store object goes in even when it is not available, as in the MCP and REST
         # entries: the shared file test reads it, and a None would drop the version scope.
         version = vsearch.resolve(graph=neo4j, docs=docs, vec=chroma, sql=sql,
@@ -1303,10 +1303,24 @@ def query(
             sql=sql,
             principal=principal,
             hybrid=hybrid,
+            graph=neo4j,
             spaces=space_filter,
             pack_family=pack_family,
             **vkw,
         )
+        outcome = hybrid.query(
+            question=question,
+            spaces=space_filter,
+            limit=limit,
+            pack_ids=selection.effective_pack_ids,
+            full_scope=scope,
+            **vkw,
+        )
+        return version, selection, outcome
+
+    # #826: a pack that leaves the caller's scope during the search takes its rows with it.
+    try:
+        version, selection, outcome = settle(lambda: read_scope(sql, principal), compute)
     except ReadError as exc:
         version_error(exc)
     effective_pack_ids = selection.effective_pack_ids
@@ -1321,17 +1335,6 @@ def query(
             err=True,
         )
 
-    try:
-        outcome = hybrid.query(
-            question=question,
-            spaces=space_filter,
-            limit=limit,
-            pack_ids=effective_pack_ids,
-            full_scope=scope,
-            **vkw,
-        )
-    except ReadError as exc:
-        version_error(exc)
     results = outcome.results[offset:limit]
     # #51: spaces 필터의 과도기 경고(백필 전 기존 벡터 제외)를 pack 경고와 동일하게 echo.
     # outcome.warnings 는 query() 의 반환값(지역 변수)이라 인스턴스 상태 경합이 없다.

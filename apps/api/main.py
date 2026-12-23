@@ -91,7 +91,6 @@ if not logging.getLogger().handlers:
 security = HTTPBearer(auto_error=False)
 FREE_MAX_VECTORS = 1000
 FREE_MAX_SOURCES = 1
-QUERY_EVENTS = {"query"}
 # Fixed response texts of a write that the stores refused (#948, #952).
 _SOURCE_NOT_CONFIRMED = "no store confirmed the source text; see stores for the status of each store"
 _PACK_CHANGED = (
@@ -359,59 +358,23 @@ def _warn_event_lost(event_type: str, details: dict[str, Any], reason: str) -> N
     )
 
 
-def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
+def _count_in_store(docs: Any, method: str, *args: str) -> CountResult:
+    """Count in the store. A listing has a limit, so its rows are not a total (#960)."""
     if not _docs_available(docs):
         return CountResult(value=0, status="unavailable")
+    return _safe_count(lambda: getattr(docs, method)(*args))
 
-    try:
-        rows = docs.list_nodes()
-    except Exception as exc:
-        return _classify_count_exc(exc)
 
-    matched = sum(
-        1
-        for row in rows
-        if row.get("owner_id") == user_id
-        or (row.get("properties") or {}).get("owner_id") == user_id
-    )
-    return CountResult(value=matched, status="ok")
+def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
+    return _count_in_store(docs, "count_nodes_by_owner", user_id)
 
 
 def _count_user_sources(docs: Any, user_id: str) -> CountResult:
-    if not _docs_available(docs):
-        return CountResult(value=0, status="unavailable")
-
-    try:
-        rows = docs.list_sources()
-    except Exception as exc:
-        return _classify_count_exc(exc)
-
-    matched = sum(
-        1
-        for row in rows
-        if row.get("user_id") == user_id
-        or (row.get("metadata") or {}).get("user_id") == user_id
-    )
-    return CountResult(value=matched, status="ok")
+    return _count_in_store(docs, "count_sources_by_user", user_id)
 
 
 def _count_user_queries(docs: Any, user_id: str) -> CountResult:
-    if not _docs_available(docs):
-        return CountResult(value=0, status="unavailable")
-
-    try:
-        rows = docs.get_audit_log(limit=500)
-    except TypeError:
-        rows = docs.get_audit_log()
-    except Exception as exc:
-        return _classify_count_exc(exc)
-
-    matched = sum(
-        1
-        for row in rows
-        if row.get("subject_id") == user_id and row.get("event_type") in QUERY_EVENTS
-    )
-    return CountResult(value=matched, status="ok")
+    return _count_in_store(docs, "count_audit_events", user_id, "query")
 
 
 def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, Any]]:
@@ -419,20 +382,17 @@ def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, 
         return []
 
     try:
-        rows = docs.get_audit_log(limit=100)
-    except TypeError:
-        rows = docs.get_audit_log()
+        rows = docs.get_audit_log(limit=limit, subject_id=user_id)
     except Exception:
         return []
 
-    filtered = [row for row in rows if row.get("subject_id") == user_id][:limit]
     return [
         {
             "event_type": row.get("event_type"),
             "timestamp": row.get("timestamp"),
             "details": row.get("details") or {},
         }
-        for row in filtered
+        for row in rows
     ]
 
 
@@ -870,6 +830,7 @@ def query_ontology(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.services.settled_scope import SCOPE_CHANGED, settle
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
 
@@ -883,14 +844,14 @@ def query_ontology(
     except ReadError as exc:
         raise HTTPException(status_code=400, detail=exc.payload()) from exc
 
-    # Pack selection shares the MCP/CLI service so the three query surfaces agree
-    # on the resolved filter and warning vocabulary (auto_pack failures degrade
-    # gracefully rather than failing the search).
-    scope = read_scope(ctx.sql, auth.principal)
-    try:
+    def compute(scope: frozenset[str]) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
+        """The answer for one read scope. #826: it can run again."""
         version = vsearch.resolve(graph=ctx.graph, docs=ctx.docs, vec=ctx.vector, sql=ctx.sql,
                                   full_scope=scope, args=version_args)
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
+        # Pack selection shares the MCP/CLI service so the three query surfaces agree
+        # on the resolved filter and warning vocabulary (auto_pack failures degrade
+        # gracefully rather than failing the search).
         selection = resolve_packs(
             payload.question,
             payload.pack_ids,
@@ -902,6 +863,7 @@ def query_ontology(
             sql=ctx.sql,
             principal=auth.principal,
             hybrid=ctx.hybrid,
+            graph=ctx.graph,
             spaces=payload.spaces,
             pack_family=payload.pack_family,
             **vkw,
@@ -916,23 +878,19 @@ def query_ontology(
             full_scope=scope,
             **vkw,
         )
-    except ReadError as exc:
-        raise HTTPException(status_code=400, detail=exc.payload()) from exc
-    primary_results = outcome.results
-    results = primary_results[payload.offset:payload.limit]
+        primary_results = outcome.results
 
-    keyword_fallback: list[dict[str, Any]] = []
-    # #585: a named family that matched no readable pack gets no whole-scope
-    # fallback, even when pack_ids added packs to search. A family with members
-    # keeps the fallback, the same as pack_ids naming the same packs.
-    if not primary_results and not selection.family_matched_nothing:
-        # #147: the CALLER'S FULL readable scope, not selection.effective_pack_ids.
-        # This fallback only fires when the primary (pack-filtered) search came
-        # up empty, and its job is to widen the search -- narrowing it to the
-        # same effective_pack_ids the primary leg already tried would make it
-        # search the identical space and always come up empty too. Widening
-        # stops at the caller's own read scope, never past it.
-        try:
+        keyword_fallback: list[dict[str, Any]] = []
+        # #585: a named family that matched no readable pack gets no whole-scope
+        # fallback, even when pack_ids added packs to search. A family with members
+        # keeps the fallback, the same as pack_ids naming the same packs.
+        if not primary_results and not selection.family_matched_nothing:
+            # #147: the CALLER'S FULL readable scope, not selection.effective_pack_ids.
+            # This fallback only fires when the primary (pack-filtered) search came
+            # up empty, and its job is to widen the search -- narrowing it to the
+            # same effective_pack_ids the primary leg already tried would make it
+            # search the identical space and always come up empty too. Widening
+            # stops at the caller's own read scope, never past it.
             keyword_fallback = ctx.hybrid.keyword_search(
                 keyword=payload.question,
                 spaces=payload.spaces,
@@ -949,8 +907,16 @@ def query_ontology(
                     block = blocks.get(str((item.get("node") or {}).get("id")))
                     if block is not None:
                         item["version"] = block
-        except ReadError as exc:
-            raise HTTPException(status_code=400, detail=exc.payload()) from exc
+        return version, selection, outcome, keyword_fallback
+
+    # #826: a pack that leaves the caller's scope during the search takes its rows with it.
+    try:
+        version, selection, outcome, keyword_fallback = settle(
+            lambda: read_scope(ctx.sql, auth.principal), compute)
+    except ReadError as exc:
+        code = 503 if exc.error == SCOPE_CHANGED else 400
+        raise HTTPException(status_code=code, detail=exc.payload()) from exc
+    results = outcome.results[payload.offset:payload.limit]
 
     pack_filter: dict[str, Any] = {
         "pack_ids": selection.effective_pack_ids,

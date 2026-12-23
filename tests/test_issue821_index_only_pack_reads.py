@@ -527,6 +527,60 @@ def test_legacy_schema_uses_current_sql(monkeypatch):
             legacy.close()
 
 
+def test_pack_anchor_texts_equal_the_list_packs_anchor_values(store):
+    """#91: the same anchor rule and JSON reads as ``list_packs``. There is no source title fallback."""
+    _seed_odd_shapes(store)
+    listed = {r["pack_id"]: r for r in store.list_packs(0)}
+    texts = store.pack_anchor_texts([*listed, "absent"])
+    assert texts["alpha"] == ("Alpha T", "Alpha D")
+    assert texts["json5pack"] == ("J5 Anchor", "J5 D")
+    assert texts["num_title"] == ("42", "7")
+    assert "eps" not in texts  # its dataset: node belongs to another pack
+    assert "delta" not in texts and "absent" not in texts
+    assert "1" not in texts  # the anchor holds the number 1, which is not the pack "1"
+    for pack_id, (title, description) in texts.items():
+        if title:
+            assert title == str(listed[pack_id]["sample_title"])
+            assert description == str(listed[pack_id]["sample_description"])
+    assert store.pack_anchor_texts([]) == {}
+
+
+def test_pack_anchor_texts_cross_the_chunk_size(store):
+    from opencrab.stores import _sql_graph_base as base
+
+    ids = [f"p{i:04d}" for i in range(base._NEIGHBOR_CHUNK + 1)]
+    for pack_id in ids:
+        _insert(store, f"dataset:{pack_id}", _props(pack_id=pack_id, title=f"T {pack_id}"))
+    assert store.pack_anchor_texts(ids) == {p: (f"T {p}", "") for p in ids}
+
+
+def test_pack_anchor_texts_skip_a_malformed_row(store):
+    store._conn.execute("DROP INDEX idx_nodes_pack")  # the index expression rejects such a row
+    _insert(store, "dataset:good", _props(pack_id="good", title="Good"))
+    _insert(store, "dataset:bad", "{not json")
+    assert store.pack_anchor_texts(["good", "bad"]) == {"good": ("Good", "")}
+
+
+def test_pack_anchor_texts_legacy_schema_picks_the_list_packs_value():
+    from tests.issue80_migration import FixtureHandle
+
+    for order in (1, -1):
+        with FixtureHandle.create() as fixture:
+            fixture.create_legacy()
+            fixture.seed(nodes=(
+                ("Dataset", "dataset:alpha", None, {"pack_id": "alpha", "title": "Real Title", "description": "D2"}),
+                ("Alias", "dataset:alpha", None, {"pack_id": "alpha", "title": "Alias", "description": "D1"}),
+            )[::order])
+            legacy = LocalGraphStore(str(fixture.db_path))
+            try:
+                row = legacy.list_packs(0)[0]
+                assert legacy.pack_anchor_texts(["alpha"]) == {
+                    "alpha": (row["sample_title"], row["sample_description"])
+                } == {"alpha": ("Real Title", "D2")}
+            finally:
+                legacy.close()
+
+
 def test_list_packs_reads_one_snapshot(store, monkeypatch, tmp_path):
     """A write committed by another connection between the group query and
     the anchor lookup must not mix two states in one answer."""

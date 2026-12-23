@@ -266,7 +266,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `ontology_versions` | 판본 읽기: 시점 조회(`as_of`), 전체 이력(`history`), 시계열(`timeline`). "그 기간에 유효함"만 판정하고 법적 적용 가능성은 판정하지 않는다. 판본 표가 있는 단일 SQLite 저장소와 판본 표와 등록부가 같은 PostgreSQL DB에서 읽는다 ([도구 카탈로그](docs/mcp-tool-catalog.md#ontology_versions-840-809-r1), #840) |
 | **분석** | `ontology_impact` | I1–I7 임팩트 분석. 영향받는 노드는 20개까지이고 더 있으면 알린다 |
 | | `ontology_lever_simulate` | 레버 조정 시 하위 outcome 변화 시뮬레이션 |
-| **콘텐츠 팩** | `content_pack_list` | 적재된 팩 목록 (노드 수, 타이틀, 소유 여부, 만든 때와 마지막 주입, 변경 시각) |
+| **콘텐츠 팩** | `content_pack_list` | 적재된 팩 목록 (노드 수, 타이틀, 소유 여부, 만든 때와 마지막 주입, 변경 시각). `query`를 주면 자동 팩 선택과 같은 팩 정보와 점수로 추리고 점수 순서로 보인다 |
 | | `pack_create` | 팩 신규 생성 + 노드·엣지·텍스트 인제스트. 내용 적재가 끝난 뒤에만 읽힌다. 도중에 끊기면 같은 요청으로 잇는다(PostgreSQL은 운영자가 지운 뒤 다시 만든다). 요청한 `pack_id`가 쓰이고 있거나 그 id의 내용이 어느 저장소에든 남아 있으면 임의 접미사를 붙인 id로 만든다. 저장소를 읽지 못해 이를 확인할 수 없으면 만들지 않는다 |
 | | `pack_ingest` | 기존 팩에 노드, 엣지, 텍스트 추가. `create_if_missing=true`이면 없는 팩을 요청한 `pack_id` 그대로 비공개로 만들고 같은 호출에서 적재. 자기 ready 팩이 이미 있으면 그 팩에 적재하고, 내용 없이 부르면 `no content provided`. 다른 소유자의 팩(삭제 대기 포함), 미완성 팩(같은 요청으로 끊긴 자기 팩은 이어서 끝낸다. PostgreSQL 제외), 등록되지 않은 내용이 남은 id, 잘못된 id, 유효한 내용 없이 없는 팩을 요청한 호출에는 팩을 만들지 않고 아무것도 쓰지 않으며 플래그 없는 호출과 같은 응답(not-found, 다른 소유자의 공개 ready 팩은 `PACK_NOT_WRITABLE`) |
 | | `pack_publish` | 팩 가시성 설정 (소유자 전용: private / public-read / public-fork) |
@@ -467,7 +467,7 @@ opencrab serve
 | `OPENCRAB_BM25_DEBOUNCE` | `1.5` | BM25 백그라운드 재빌드 디바운스(초) — 연속 ingest를 1회 재빌드로 합침. 상세: [ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
 | `OPENCRAB_BM25_MAX_NODE_CHARS` | `65536` | BM25가 노드마다 토큰화하는 평문(`_node_text`)의 앞 글자 수. 노드는 색인에서 빠지지 않고 뒷부분 단어만 BM25로 찾지 못한다(0 이하이면 자르지 않는다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
 | `OPENCRAB_BM25_CHAR_BUDGET` | `200_000_000` | BM25 창을 최신 노드부터 채울 때, 담은 노드의 `properties` 저장 길이 합이 이 값 이상이 되면 멈춘다(0 이하이면 끈다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
-| `OPENCRAB_AUTO_PACK_MIN_SCORE` | `10.0` | 자동 팩 선택(키워드 기반 결정적 스코어링)에서 top-1 후보를 채택하는 최소 점수. 미달 시 팩 필터 없이 조회 |
+| `OPENCRAB_AUTO_PACK_MIN_SCORE` | `10.0` | 자동 팩 선택(키워드 기반 결정적 스코어링)에서 top-1 후보를 채택하는 최소 점수. 점수는 팩의 id, 제목, 설명과 manifest의 `source.label`, `keywords`, `tags`, `category`에 있는 낱말로만 낸다. 미달이면 질의어가 본문에 있는 팩을 고르고, 그런 팩도 없으면 읽을 수 있는 모든 팩에서 조회한다. 다른 언어의 이름이나 줄임말로도 찾게 하려면 그 낱말을 팩의 설명과 manifest의 `keywords`, `tags`에 모두 적는다. 한 낱말로 받는 점수는 설명 3, `keywords` 5, `tags` 4라서 셋에 다 있어야 기본 최소 점수를 넘는다 |
 
 ---
 
