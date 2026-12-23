@@ -191,8 +191,36 @@ def test_a_failed_source_is_tried_again_and_an_earlier_one_stays(single, tmp_pat
     assert _vector(single)[:3] == good[:3] and _vector(single, OTHER)[:3] == other_good[:3]
 
 
-def test_a_stop_between_the_commit_and_the_record_needs_a_new_plan(single, tmp_path, capsys):
-    good = _damage(single)
+RESUMED = {
+    "pack_made_again": (_made_again, "pack incarnation changed"),
+    "deletion_pending": (REFUSED["deletion_pending_after_the_backup"][0], "pack deletion is pending"),
+    "values_changed": (lambda w: _damage(w, SOURCE, f"{B}-e0", text=None), "recovered vector changed"),
+}
+
+
+@pytest.mark.parametrize("name", RESUMED)
+def test_a_resumed_run_checks_the_recovered_source_again(single, tmp_path, capsys, name):
+    """앞 실행이 끝낸 원문도 다시 확인한다. 하나라도 어긋나면 나머지를 쓰지 않는다."""
+    break_it, message = RESUMED[name]
+    _damage(single)
+    _damage(single, OTHER, f"{A}-e0")
+    tool = Tool(single, tmp_path, capsys, SOURCE, OTHER)
+    assert tool()[0] == 0
+    real = SqliteVecStore.verify_recovery_row
+    with single.monkeypatch.context() as patch:
+        patch.setattr(SqliteVecStore, "verify_recovery_row",
+                      lambda self, node_id: node_id == SOURCE and real(self, node_id))
+        assert tool.apply()[0] == 1
+    break_it(single)
+    before = _vector(single), _vector(single, OTHER)
+    code, out, err = tool.apply()
+    assert (code, out) == (1, "") and message in err, err
+    assert (_vector(single), _vector(single, OTHER)) == before
+
+
+@pytest.mark.parametrize("text", ["stale text", None])
+def test_a_stop_between_the_commit_and_the_record_needs_a_new_plan(single, tmp_path, capsys, text):
+    good = _damage(single, text=text)
     tool = Tool(single, tmp_path, capsys)
     assert tool()[0] == 0
     real = recovery.write_manifest
@@ -290,6 +318,9 @@ def _assert_seeded(dep: Deployment, code: int, out: str) -> None:
         assert (vector["document"], vector["metadata"]["pack_id"]) == (text, PACK)
         [node] = dep.graph.get_nodes_by_id(source_id)
         assert (node["node_type"], node["pack_id"]) == ("TextUnit", PACK)
+    for _from_space, from_id, relation, _to_space, to_id in seed_ontology.EDGES:
+        types = [dep.graph.get_nodes_by_id(node_id)[0]["node_type"] for node_id in (from_id, to_id)]
+        assert dep.graph.get_edge(types[0], from_id, relation, types[1], to_id), (from_id, relation, to_id)
 
 
 def test_the_seed_data_is_stored_completely_and_again(dep, monkeypatch):
@@ -365,7 +396,7 @@ def test_the_rebuild_worker_stops_before_the_stores_close(dep, monkeypatch):
 def test_an_unavailable_store_changes_the_exit_code(dep, monkeypatch):
     monkeypatch.setattr(dep.vec, "_available", False)
     code, out = dep.seed(monkeypatch)
-    assert code == 3 and f"Ingested: {len(seed_ontology.INGEST_TEXTS)}/" in out, out
+    assert code == 3 and "Ingested: 0/" in out and "vector: unavailable" in out, out
 
 
 def test_no_store_at_all_ends_the_script_with_one(tmp_path, monkeypatch):

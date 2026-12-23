@@ -196,7 +196,7 @@ def seed(pack_id: str | None = None) -> int:
     """Write the example data and return the exit code.
 
     0: every item is in every store. 1: no store opened, and nothing was written.
-    3: an item failed or a store did not open (the code of the CLI for a partial failure).
+    3: an item failed (the code of the CLI for a partial failure).
     """
     console.print("\n[bold magenta]OpenCrab Seed Script[/bold magenta]")
     console.print("[dim]Populating example analytics platform ontology...[/dim]\n")
@@ -205,7 +205,7 @@ def seed(pack_id: str | None = None) -> int:
     from opencrab.cli import EXIT_PARTIAL_FAILURE
     from opencrab.config import get_settings
     from opencrab.locking import write_lock
-    from opencrab.ontology.builder import OntologyBuilder
+    from opencrab.ontology.builder import OntologyBuilder, store_write_succeeded
     from opencrab.ontology.query import HybridQuery
     from opencrab.ontology.rebac import ReBACEngine
     from opencrab.pack.ownership import resolve_write_pack
@@ -233,8 +233,7 @@ def seed(pack_id: str | None = None) -> int:
         store_table = Table(title="Store Status", show_header=True)
         store_table.add_column("Store")
         store_table.add_column("Status")
-        stores = [("Graph", graph), ("Vectors", vector), ("Documents", docs), ("SQL", sql)]
-        for name, store in stores:
+        for name, store in [("Graph", graph), ("Vectors", vector), ("Documents", docs), ("SQL", sql)]:
             status = "[green]CONNECTED[/green]" if store.available else "[red]UNAVAILABLE[/red]"
             store_table.add_row(name, status)
         console.print(store_table)
@@ -242,7 +241,7 @@ def seed(pack_id: str | None = None) -> int:
         if not any([graph.available, vector.available, docs.available, sql.available]):
             console.print("\n[red]All stores unavailable. Check STORAGE_MODE and the store settings.[/red]")
             return 1
-        failed = sum(not store.available for _name, store in stores)
+        failed = 0
 
         builder = OntologyBuilder(graph, docs, sql)
         rebac = ReBACEngine(graph, sql)
@@ -335,6 +334,8 @@ def seed(pack_id: str | None = None) -> int:
                     )
                 # The receipt of a source has the stores of its graph node and also "documents".
                 detail = _failure_text(receipt, "node")
+                if not detail and not store_write_succeeded(receipt["stores"], "vector"):
+                    detail = f"vector: {receipt['stores'].get('vector')}"
                 if detail:
                     raise RuntimeError(detail)
                 ingest_ok += 1

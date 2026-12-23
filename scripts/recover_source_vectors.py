@@ -140,6 +140,9 @@ def checked_vector(vector: Any, ident: str, pack_id: str) -> tuple[dict[str, Any
             check_vector_write(shared.connection(), [ident])
         except ValueError as exc:
             raise RecoveryError("approved source belongs to a version record") from exc
+        # A resumed run must see a change of the values alone. The five-file digest has only the text.
+        [values] = vector._conn.execute(f"SELECT embedding FROM {vector._table} WHERE node_id=?", (ident,)).fetchone()
+        return row, _digest([_vector_digest(row), hashlib.sha256(values).hexdigest()])
     return row, _vector_digest(row)
 
 
@@ -210,9 +213,9 @@ def plan(
             _event(event, "source_read")
             source, pack_id, source_digest = checked_source(reader, ident)
             _event(event, "authorized")
-            authorize(sql, principal, pack_id)
             if shared is not None:
                 incarnations.setdefault(pack_id, shared.pack_incarnation(pack_id))
+            authorize(sql, principal, pack_id)
             _event(event, "vector_read")
             _row, vector_digest = checked_vector(vector, ident, pack_id)
             targets.append({
@@ -239,8 +242,9 @@ def plan(
     return manifest
 
 
-def verify_current_target(vector: Any, ident: str, source: SourceRow, pack_id: str) -> dict[str, Any]:
-    row, _digest_value = checked_vector(vector, ident, pack_id)
+def verify_current_target(vector: Any, ident: str, source: SourceRow, pack_id: str) -> str:
+    """Compare the stored vector with the source and return its digest."""
+    row, vector_digest = checked_vector(vector, ident, pack_id)
     metadata = sanitize_metadata(source.metadata)
     if row.get("document") != source.text or sanitize_metadata(row["metadata"]) != metadata:
         raise RecoveryError("vector readback does not match source target")
@@ -249,7 +253,7 @@ def verify_current_target(vector: Any, ident: str, source: SourceRow, pack_id: s
         raise RecoveryError("vector embedding verifier is unavailable")
     if not verifier(ident):
         raise RecoveryError("vector embedding representation is invalid")
-    return row
+    return vector_digest
 
 
 def validate_manifest_targets(manifest: dict[str, Any], approved_ids: list[str]) -> list[dict[str, Any]]:
@@ -297,7 +301,7 @@ def planned_texts(
 
 @contextlib.contextmanager
 def _row_unit(sql: Any, pack_id: str, manifest: dict[str, Any]) -> Iterator[None]:
-    """One transaction for the vector of one source in the single SQLite layout.
+    """One transaction for the write or the resumed check of one source in the single SQLite layout.
 
     That layout accepts a pack row only after the unit checks the pack generation
     and the delete reservation. The generation is the one of the dry-run, so an
@@ -338,7 +342,8 @@ def apply(
         raise RecoveryError("principal does not match dry-run manifest")
     if manifest.get("vector_identity") != vector_identity(vector):
         raise RecoveryError("vector store does not match dry-run manifest")
-    if getattr(sql, "shared_file", None) is not None and (
+    single = getattr(sql, "shared_file", None) is not None
+    if single and (
             not isinstance(manifest.get("pack_incarnations"), dict)
             or {target["pack_id"] for target in targets} - set(manifest["pack_incarnations"])):
         raise RecoveryError("recovery manifest has no pack generations; run a new dry-run")
@@ -369,13 +374,16 @@ def apply(
             if target["state"] in {"written", "verified"}:
                 if source_digest != target["source_digest"]:
                     raise RecoveryError("written source changed")
-                verify_current_target(vector, target["id"], source, pack_id)
+                if single and vector_digest != target["vector_digest"]:
+                    raise RecoveryError("recovered vector changed; run a new dry-run")
+                with _row_unit(sql, pack_id, manifest):
+                    verify_current_target(vector, target["id"], source, pack_id)
                 target["state"] = "verified"
                 write_manifest(manifest_path, manifest)
                 continue
             if source_digest != target["source_digest"] or vector_digest != target["vector_digest"]:
                 raise RecoveryError("approved source or vector changed after dry-run; run a new dry-run")
-            if getattr(sql, "shared_file", None) is None:
+            if not single:
                 # A failed check cannot undo this write, so a new run must not write again.
                 target["state"] = "written"
                 write_manifest(manifest_path, manifest)
@@ -383,7 +391,9 @@ def apply(
             _event(event, "upsert")
             with _row_unit(sql, pack_id, manifest):
                 vector.upsert_texts(texts=[source.text], ids=[target["id"]], metadatas=[metadata])
-                verify_current_target(vector, target["id"], source, pack_id)
+                vector_digest = verify_current_target(vector, target["id"], source, pack_id)
+            if single:
+                target["vector_digest"] = vector_digest
             target["state"] = "verified"
             write_manifest(manifest_path, manifest)
     return manifest
