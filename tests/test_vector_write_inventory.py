@@ -80,7 +80,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/local_sql_doc_store.py', '_ensure_source_change_log', 'vector_sql'): ('930a777039908789', 'untouched: opens the write transaction that creates the source change log (#955)'),
     ('opencrab/stores/local_sql_doc_store.py', '_write_source_state', 'vector_sql'): ('bc2145ecb0ccdf25', 'untouched: document table statement; DB triggers guard version-owned document rows'),
     ('opencrab/stores/local_sql_doc_store.py', '_prepare_node_bm25_rebuild', 'vector_sql'): ('3fec22057ba0a338', 'untouched: drops only the node BM25 index triggers and reads the catalog'),
-    ('opencrab/stores/local_sql_doc_store.py', 'delete_audit_rows', 'vector_sql'): ('8b3881c55b92a3b4', 'untouched: 감사 기록의 행만 지운다(#1197). 벡터 행을 쓰지 않는다.'),
     ('opencrab/stores/local_sql_doc_store.py', 'delete_sources_with_state', 'vector_sql'): ('6f7fb2051a4638e9', 'untouched: document table statement; DB triggers guard version-owned document rows'),
     ('opencrab/stores/local_sql_doc_store.py', 'log_event', 'vector_sql'): ('a7cba4cb67bbef8b', 'untouched: document table statement; DB triggers guard version-owned document rows'),
     ('opencrab/stores/local_sql_doc_store.py', 'rewrite_source_metadata', 'vector_sql'): ('59d1f2299f278b9e', 'untouched: document table statement; DB triggers guard version-owned document rows'),

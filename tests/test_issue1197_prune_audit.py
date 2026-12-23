@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import sqlite3
 import threading
@@ -20,7 +21,7 @@ from click.testing import CliRunner
 
 from opencrab.locking import file_lock
 from opencrab.pack import audit_prune
-from opencrab.stores._sql_doc_base import DOCUMENT_INDEXES, PRUNABLE_AUDIT_EVENTS
+from opencrab.stores._sql_doc_base import DOCUMENT_INDEXES
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._version_pg_env import PG_URL
 from tests.test_issue1033_incoming_edge_index import root as root  # noqa: PLC0414  (고정물이다)
@@ -51,7 +52,7 @@ class _Store:
     def seed(self, old=7):
         """종류마다 옛 행 ``old``개(시각이 셋씩 같다), 기준 시각의 행 하나와 그 뒤의 행 하나."""
         with self.docs() as store:
-            for event in (*PRUNABLE_AUDIT_EVENTS, *KEPT):
+            for event in (*audit_prune.EVENTS, *KEPT):
                 for n in range(old):
                     store.log_event(event, "u1", {"n": n}, BEFORE - timedelta(days=30 - n // 3))
                 store.log_event(event, "u1", {"n": "at"}, BEFORE)
@@ -140,50 +141,86 @@ def test_apply_deletes_only_the_old_rows_of_the_two_events(store, monkeypatch, b
     assert store.run()["rows"] == store.run("--apply")["deleted"] == 0
 
 
+@pytest.mark.parametrize("committed", [False, True])
 @pytest.mark.parametrize("error", [RuntimeError("injected"), KeyboardInterrupt()])
-def test_a_stopped_run_keeps_its_batches_and_the_next_one_goes_on(store, monkeypatch, error):
+def test_a_stopped_run_keeps_its_batches_and_the_next_one_goes_on(store, monkeypatch, error, committed):
     monkeypatch.setattr(audit_prune, "BATCH", 4)
     store.seed()
-    with store.docs() as docs:
-        kind = type(docs)
-    real, calls = kind.delete_audit_rows, []
+    real, calls = audit_prune._AuditTable.delete, []
 
-    def stop(self, ids):
+    def stop(self, before, ids):
         calls.append(len(ids))
-        if len(calls) == 3:
-            raise error
-        return real(self, ids)
+        if len(calls) < 3:
+            return real(self, before, ids)
+        if committed:
+            real(self, before, ids)
+        raise error
 
-    monkeypatch.setattr(kind, "delete_audit_rows", stop)
+    monkeypatch.setattr(audit_prune._AuditTable, "delete", stop)
     got = store.run("--apply", code=1)
-    assert got["deleted"] == 8 and got["error"] in ("injected", "KeyboardInterrupt") and "다시" in got["next"]
-    monkeypatch.setattr(kind, "delete_audit_rows", real)
-    assert store.run()["rows"] == 6
-    assert store.run("--apply")["deleted"] == 6
+    assert got["deleted"] == 8 and got["error"] in ("injected", "KeyboardInterrupt")
+    assert "다시" in got["next"] and "빠졌을 수" in got["next"]  # 커밋 뒤에 끊긴 묶음은 수에 없다.
+    monkeypatch.setattr(audit_prune._AuditTable, "delete", real)
+    left = 2 if committed else 6
+    assert store.run()["rows"] == left
+    assert store.run("--apply")["deleted"] == left
 
 
-def test_a_batch_that_fails_is_rolled_back(store, monkeypatch):
-    """지운 뒤 커밋 앞에서 실패하면 그 묶음은 그대로다."""
+def _sql(store, *statements):
+    """저장소에 직접 실행하고 마지막 문장의 행을 낸다."""
     if store.layout == "pg":
-        pytest.skip("SQLite의 두 쓰기 단위를 본다")
+        return [_pg(sql) for sql in statements][-1]
+    path = store.folder / ("single.db" if store.layout == "single" else "doc_store.db")
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        return [conn.execute(sql).fetchall() for sql in statements][-1]
+
+
+def test_a_table_with_a_trigger_is_refused(store):
+    """트리거는 지우는 행에 딸려 다른 행을 지우거나 삭제를 막을 수 있다. 제품은 만들지 않는다."""
     store.seed()
     before = store.rows()
-    with store.docs() as docs:
-        conn = docs._conn
-        conn.execute("CREATE TRIGGER stop_it AFTER DELETE ON audit_log WHEN old.event_type = 'edge_upsert' "
-                     "BEGIN SELECT RAISE(ABORT, 'injected'); END")
-        conn.commit()
-    assert store.run("--apply", code=1)["deleted"] == 0
+    if store.layout == "pg":
+        make = ("CREATE FUNCTION public.t1197() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+                "CREATE TRIGGER t1197 BEFORE DELETE ON public.audit_log FOR EACH ROW EXECUTE FUNCTION public.t1197()")
+        drop = ("DROP FUNCTION public.t1197() CASCADE",)
+    else:
+        make = ("CREATE TRIGGER t1197 AFTER DELETE ON audit_log BEGIN DELETE FROM audit_log WHERE event_type = 'query'; END",)
+        drop = ("DROP TRIGGER t1197",)
+    _sql(store, *make)
+    try:
+        for args in ((), ("--apply",)):
+            assert store.run(*args, code=1)["error"] == "unexpected_trigger"
+    finally:
+        _sql(store, *drop)
     assert store.rows() == before
 
 
-def test_the_store_does_not_delete_another_event(store):
+def test_only_the_rows_that_still_match_are_deleted(store):
+    """고른 뒤 다른 종류이거나 기준 뒤의 행이 된 키는 지우지 않는다."""
+    from opencrab.config import get_settings
+
     store.seed()
+    before = store.rows()
     with store.docs() as docs:
         rows = [row for row in docs.get_audit_log(limit=100_000) if str(row["timestamp"]).startswith("2001")]
-        assert docs.delete_audit_rows([row["event_id"] for row in rows if row["event_type"] in KEPT]) == 0
-        assert docs.delete_audit_rows([]) == 0
-    assert len(store.rows()) == len(rows)
+    ids = [row["event_id"] for row in rows if row["event_type"] in KEPT or row["details"]["n"] in ("at", "after")]
+    with audit_prune._open(get_settings(), "rw") as table:
+        assert table.delete(BEFORE, ids) == table.delete(BEFORE, []) == 0
+    assert store.rows() == before
+
+
+@pytest.mark.parametrize("store", ["five", "single"], indirect=True)
+def test_a_time_in_another_form_is_left_alone(store):
+    """SQLite는 시각을 글자로 견준다. 다른 도구가 넣은 표기는 기준보다 늦어도 앞서 보일 수 있다."""
+    with store.docs() as docs:
+        docs.log_event("node_upsert", "u1", {"n": "whole second"}, BEFORE - timedelta(seconds=1))
+        docs.log_event("node_upsert", "u1", {"n": "fraction"}, BEFORE - timedelta(microseconds=1))
+    odd = ("2001-05-31T23:00:00-03:00", "2001-05-31T19:00:00-05:00", "2001-05-31 23:00:00+00:00", "2001-05-31T23:00:00Z",
+           "2001-05-31T23:00:00", "2001-06-01")
+    _sql(store, *(f"INSERT INTO audit_log VALUES ('odd{n}', 'node_upsert', 'u1', '{{\"n\": \"odd\"}}', '{at}')"
+                  for n, at in enumerate(odd)))
+    assert store.run()["rows"] == store.run("--apply")["deleted"] == 2
+    assert store.rows() == [("node_upsert", "odd")] * len(odd)
 
 
 @pytest.mark.parametrize("store", ["five", "single"], indirect=True)
@@ -206,25 +243,24 @@ def test_other_writers_get_the_lock_between_the_batches(store, monkeypatch):
         thread.join(30)
         return free.pop()
 
-    real_delete, real_read = LocalSQLDocStore._audit_delete, LocalSQLDocStore.prunable_audit_rows
-    held = []
+    real_lock, real_read, seen = audit_prune.write_lock, audit_prune._AuditTable.oldest, []
 
-    def deleting(self, ids):  # 잠금과 트랜잭션 안에서 불린다.
-        held.append(not lock_is_free())
-        return real_delete(self, ids)
+    @contextlib.contextmanager
+    def watched(*args, **kwargs):
+        with real_lock(*args, **kwargs):
+            yield  # 지우는 문장이 끝난 뒤다.
+            seen.append(("delete", lock_is_free()))
 
     def reading(self, *args):
-        held.append(lock_is_free())
+        seen.append(("read", lock_is_free()))
         return real_read(self, *args)
 
-    def pausing(seconds):
-        paused.append((seconds, lock_is_free()))
-
-    monkeypatch.setattr(LocalSQLDocStore, "_audit_delete", deleting)
-    monkeypatch.setattr(LocalSQLDocStore, "prunable_audit_rows", reading)
-    monkeypatch.setattr(audit_prune.time, "sleep", pausing)
+    monkeypatch.setattr(audit_prune, "write_lock", watched)
+    monkeypatch.setattr(audit_prune._AuditTable, "oldest", reading)
+    monkeypatch.setattr(audit_prune.time, "sleep", lambda seconds: paused.append((seconds, lock_is_free())))
     assert store.run("--apply")["deleted"] == 14
-    assert held == [True] * 6 and [row for row in paused if row[0] == 0.15] == [(0.15, True)] * 2
+    assert seen == [("read", True), ("delete", False)] * 3
+    assert [row for row in paused if row[0] == 0.15] == [(0.15, True)] * 2
     assert PAUSE > 0.1  # 기다리는 쓰기는 0.1초마다 다시 시도한다.
 
 
@@ -246,19 +282,21 @@ def test_a_busy_lock_ends_the_command(store, monkeypatch):
 
 @pytest.mark.parametrize("store", ["five", "single"], indirect=True)
 def test_a_batch_reads_by_time_without_a_sort(store):
-    seen = []
-    with store.docs() as docs:
-        real = docs._fetch_all
-        docs._fetch_all = lambda sql, params: seen.append((sql, params)) or real(sql, params)
-        assert docs.prunable_audit_rows(BEFORE, None, 5) == []
-        docs.prunable_audit_rows(BEFORE, "2001", 5)
-        for analyze in (False, True):
-            if analyze:
-                store.seed(300)
-                docs._conn.execute("ANALYZE")
-            for sql, params in seen:
-                plan = [row[-1] for row in docs._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
-                assert len(plan) == 1 and "USING INDEX idx_audit_ts (" in plan[0], plan
+    from opencrab.config import get_settings
+
+    for analyze in (False, True):
+        if analyze:
+            store.seed(300)
+            _sql(store, "ANALYZE")
+        with audit_prune._open(get_settings(), "ro") as table:
+            plans = []
+            explain = dataclasses.replace(table, read=lambda sql, params, read=table.read: plans.append(
+                [row[-1] for row in read(f"EXPLAIN QUERY PLAN {sql}", params)]) or [])
+            explain.oldest(BEFORE, None)
+            explain.oldest(BEFORE, "2001")
+        assert len(plans) == 2
+        for plan in plans:
+            assert len(plan) == 1 and "USING INDEX idx_audit_ts (" in plan[0], plan
 
 
 @pytest.mark.parametrize("subject_index", [False, True])
@@ -335,13 +373,43 @@ def test_a_missing_store_or_table_is_refused(tmp_path, monkeypatch, apply):
         get_settings.cache_clear()
 
 
-@pytest.mark.parametrize("store", [pytest.param("pg", marks=pytest.mark.skipif(not PG_URL, reason="no PG"))],
-                         indirect=True)
-def test_the_plan_does_not_create_the_postgresql_table(store):
-    _pg("DROP TABLE IF EXISTS public.audit_log")
+@pytest.mark.parametrize("apply", [(), ("--apply",)])
+def test_the_command_makes_no_table(store, apply):
+    """감사 표만 있는 저장소에서 다른 표와 색인을 만들지 않는다."""
+    names = ("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public'"
+             if store.layout == "pg" else "SELECT count(*) FROM sqlite_master")
+    if store.layout == "single":
+        pytest.skip("표가 없는 단일 파일은 결속 확인이 거부한다")
+    drop = ("DROP TABLE IF EXISTS public.doc_nodes", "DROP TABLE IF EXISTS public.audit_log") if store.layout == "pg" else (
+        "DROP TABLE doc_nodes", "DROP INDEX idx_audit_ts")
+    store.seed()
+    _sql(store, *drop)
     try:
-        assert json.loads(store.run(code=2))["error"] == "unsupported_layout"
-        assert _pg("SELECT to_regclass('public.audit_log')") == [(None,)]
+        before = _sql(store, names)
+        got = store.run(*apply, code=2 if store.layout == "pg" else 0)
+        assert _sql(store, names) == before
+        if store.layout == "pg":
+            assert json.loads(got)["error"] == "unsupported_layout"
+        else:
+            assert got.get("deleted", got.get("rows")) == 14
     finally:
         with store.docs():
             pass
+
+
+@pytest.mark.parametrize("apply", [(), ("--apply",)])
+def test_a_postgresql_mode_with_a_sqlite_url_makes_no_file(tmp_path, monkeypatch, apply):
+    from opencrab.config import get_settings
+
+    path = tmp_path / "typo.db"
+    monkeypatch.setenv("LOCALCRAB_ENV_FILE", str(tmp_path / "no-such.env"))
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("STORAGE_MODE", "pg")
+    monkeypatch.setenv("POSTGRES_URL", f"sqlite:///{path}")
+    monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
+    get_settings.cache_clear()
+    try:
+        assert json.loads(_Store("pg").run(*apply, code=2))["error"] == "unsupported_backend"
+        assert not path.exists()
+    finally:
+        get_settings.cache_clear()

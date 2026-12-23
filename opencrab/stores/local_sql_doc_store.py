@@ -866,17 +866,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             )
         return event_id
 
-    def delete_audit_rows(self, event_ids: list[str]) -> int:
-        """``write.lock``을 이 트랜잭션 동안만 쥔다. 팩의 쓰기가 아니므로 단일 파일에서도 팩을 확인하지 않는다."""
-        import os
-
-        from opencrab.locking import write_lock
-
-        self._require_available()
-        transaction = self._tx(immediate=True) if self._shared is None else self._shared.unit_of_work(safe_log=True)
-        with write_lock(os.path.dirname(os.path.abspath(self._db_path)), purpose="packs prune-audit"), transaction as conn:
-            return conn.execute(*self._audit_delete(event_ids)).rowcount
-
     def _reject_derived(self, identity: Any, reason: Exception) -> None:
         logger.warning("single SQLite derived protection rejected %r: derived_protection_rejected", identity)
         self._shared.mark_rollback_only()

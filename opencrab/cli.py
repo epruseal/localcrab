@@ -2793,8 +2793,11 @@ def packs_prune_audit(before_text: str, apply_changes: bool) -> None:
         click.echo(json.dumps(exc.payload(), ensure_ascii=False))
         raise SystemExit(exc.rc) from exc
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 -- 앞 묶음은 커밋됐다. 지운 수와 원인을 내고 실패로 끝난다.
-        click.echo(json.dumps({"error": log_safe_text(exc) or type(exc).__name__, "deleted": deleted,
-                               "next": "같은 명령을 다시 실행하면 남은 행부터 지운다."}, ensure_ascii=False))
+        failure = {"error": log_safe_text(exc) or type(exc).__name__}
+        if apply_changes:  # 커밋과 셈 사이에 끊길 수 있다.
+            failure |= {"deleted": deleted, "next": "끊길 때의 한 묶음은 deleted에 빠졌을 수 있다. "
+                                                    "같은 명령을 다시 실행하면 남은 행부터 지운다."}
+        click.echo(json.dumps(failure, ensure_ascii=False))
         raise SystemExit(1) from exc
     click.echo(json.dumps({**result, "notes": audit_prune.NOTES}, ensure_ascii=False))
 
