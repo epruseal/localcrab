@@ -321,14 +321,14 @@ def get_tool_catalog(principal: Principal) -> dict[str, Any]:
     docstring for why the two must not be conflated).
 
     ``summary`` is the short description of tools/list. ``description`` and
-    ``inputSchema`` carry the full text (#531), so the fingerprint also moves
-    when only a full text changes.
+    ``inputSchema`` carry the full text (#531). The fingerprint hashes the
+    tools/list view too, so it moves when a short or a full text changes.
 
     Raw ``order`` values are deliberately absent from both the entries and
     the fingerprint input: array position already carries determinism, and
     integer gaps in a remote caller's view would hint at hidden slots,
     breaking #150's hidden==unregistered invariant. The fingerprint hashes
-    ONLY the visible entries (canonical JSON, sha256), so a hidden tool's
+    ONLY what is visible (canonical JSON, sha256), so a hidden tool's
     existence, removal, or mutation never moves a remote caller's
     fingerprint. Entries are deep-copied -- mutating a returned snapshot
     must not reach the registry or the next snapshot. Computed fresh per
@@ -349,7 +349,7 @@ def get_tool_catalog(principal: Principal) -> dict[str, Any]:
         for spec in sorted(_REGISTRY.values(), key=lambda s: s.order)
         if _tool_allowed(spec, principal)
     ]
-    canonical = json.dumps(entries, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    canonical = json.dumps([tools_for_principal(principal), entries], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "fingerprint": hashlib.sha256(canonical.encode("ascii")).hexdigest(),

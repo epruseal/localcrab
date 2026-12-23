@@ -763,7 +763,8 @@ def ontology_list_nodes(
     {
         "description": (
             "List edges, optionally of one pack, ordered by source id, relation and target id. "
-            "truncated is true when more edges exist. Details: tool_search."
+            "total is the number of returned edges; truncated is true when more edges exist. "
+            "Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",

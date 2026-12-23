@@ -91,8 +91,9 @@ def tool_search(
     deterministic case-insensitive substring scan: name matches first, then
     matches in the full description only, each group in catalog (registry
     ``order``) sequence. The short descriptions are not searched: most of them
-    name this tool, so ``query="tool_search"`` would match them all (#531). Results carry the catalog fingerprint so a caller can detect a
-    stale earlier response; they grant no execution rights -- invocation
+    name this tool, so ``query="tool_search"`` would match them all (#531).
+    Results carry the catalog fingerprint so a caller can detect a stale
+    earlier response; they grant no execution rights -- invocation
     still goes through ``tools/call`` and ``dispatch_tool``'s own gate.
     """
     # Explicit JSON null == omitted for every parameter (design [R2-1]).

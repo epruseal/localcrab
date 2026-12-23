@@ -149,6 +149,19 @@ def test_a_full_text_moves_the_catalog_version_only_for_those_who_see_the_tool(m
         assert _call(REMOTE, "tool_search", query="zz full")["total_matched"] == 0
 
 
+@pytest.mark.parametrize("name", DETAILED)
+def test_a_short_text_moves_the_catalog_version(monkeypatch, name):
+    """배포로 목록이 바뀐 것을 ``catalog_version``으로 확인한다. 전체 글이 가리는 짧은 글도 센다."""
+    spec, before = _REGISTRY[name], get_tool_catalog(LOCAL)["fingerprint"]
+    changed = []
+    for argument in (None, *spec.argument_details):
+        schema = copy.deepcopy(spec.schema)
+        (schema if argument is None else schema["inputSchema"]["properties"][argument])["description"] = "zz short"
+        monkeypatch.setitem(_REGISTRY, name, dataclasses.replace(spec, schema=schema))
+        changed.append(get_tool_catalog(LOCAL)["fingerprint"])
+    assert before not in changed and len(set(changed)) == len(changed)
+
+
 def test_a_full_text_for_an_argument_that_does_not_exist_fails_at_registration():
     schema = {"description": "x", "inputSchema": {"type": "object", "properties": {"a": {"type": "string"}}}}
     with pytest.raises(ValueError, match=r"unknown argument\(s\) \['b'\]"):

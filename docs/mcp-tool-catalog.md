@@ -39,8 +39,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   `ontology_query` 는 lock 불필요이지만 billing 부수효과 때문에 write tier 다).
 - **결정성**: 배열 순서가 레지스트리 order 정렬 그대로다. 원시 order 값은 노출하지
   않는다(원격 뷰의 정수 갭이 숨김 슬롯을 시사하는 것을 막는다).
-- **fingerprint**: 가시 entry 배열의 canonical JSON sha256. 같은 프로세스·같은 가시
-  뷰에서는 상수다 — 레지스트리는 import 시점에 고정되기 때문이다. 레지스트리가
+- **fingerprint**: 가시 도구의 `tools/list` 목록과 entry 배열의 canonical JSON sha256. 짧은 글이나 전체 글 하나만
+  바뀌어도 바뀐다. 같은 프로세스·같은 가시 뷰에서는 상수다 — 레지스트리는 import 시점에 고정되기 때문이다. 레지스트리가
   런타임 가변이 되는 날, 이 값이 stale 응답 감지의 기반이 된다.
 - 스냅샷은 매 호출 재계산되고 deepcopy 로 격리된다(반환값 변조가 레지스트리에
   닿지 않는다).

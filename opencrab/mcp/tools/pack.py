@@ -2351,9 +2351,8 @@ def _plan_ingest(
     {
         "description": (
             "Add nodes, edges or text to a pack that you own. The call fails if the pack does "
-            "not exist, unless create_if_missing is true. node_errors and edge_errors list "
-            "the items that were not written. ontology_manifest has the valid space, node_type and "
-            "relation values. Details: tool_search."
+            "not exist, unless create_if_missing is true. ontology_manifest has the valid "
+            "space, node_type and relation values. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -3125,9 +3124,8 @@ def pack_fork(
     "pack_diagnose_residue",
     {
         "description": (
-            "Check whether a pack without nodes is really empty or lost data in a partial write. "
-            "Counts nodes, edges, sources, documents and vectors. Read-only. Details: "
-            "tool_search."
+            "Check whether a pack that shows no nodes is really empty or still has other content. "
+            "Counts nodes, edges, sources, documents and vectors. Read-only. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
