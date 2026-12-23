@@ -744,10 +744,8 @@ def _probe_local_user(sql: Any) -> Principal | None:
 
 
 def _close_store(sql: Any) -> None:
-    """Best-effort close, mirroring the ``getattr(..., "close", None)``
-    idiom cli.py's ``serve`` command already uses for its startup stores --
-    ``SQLStore`` has no ``close()`` today, so this is currently a no-op, but
-    stays defensive against a future one the way that call site already is.
+    """Best-effort close. ``SQLStore.close()`` disposes the connection pool
+    of an engine the store owns. An error in the close is ignored.
     """
     close = getattr(sql, "close", None)
     if callable(close):

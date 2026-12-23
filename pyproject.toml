@@ -42,6 +42,9 @@ dependencies = [
     # 의존성이지만 opencrab가 직접 import 하므로 명시.
     "numpy>=2.0",
     "sqlalchemy>=2.0",
+    # tzdata: 판본 좌표가 IANA 시간대 이름을 받는다. 배포판에 따라 시스템 자료에 옛 이름(예: US/Pacific)이
+    # 없고, 저장한 상태에는 이 패키지의 판을 적는다. 전에는 chromadb가 끌어왔다.
+    "tzdata>=2024.1",
     "psycopg2-binary>=2.9",
     "fastapi>=0.110",
     "uvicorn>=0.28",
