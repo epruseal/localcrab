@@ -15,8 +15,8 @@
 레거시 ``HybridQuery.keyword_search()`` (다른 코드 경로, issue #86 소유)를 겨냥한
 것이라 이 갭을 덮지 못했다 — 이 파일이 그 갭을 채운다.
 
-원문 검색은 ``metadata["space"]``로 거른다. 원문을 쓰는 입구는 모두 ``write_source``를 거치고 이 함수가
-공간을 채운다(#110). 공간이 없는 행은 공간을 지정한 질의에 나오지 않는다.
+원문 검색은 ``metadata["space"]``로 거른다. ``write_source``는 공간을 적지 않은 원문에
+``evidence``를 채운다(#110). 공간이 없는 행은 공간을 지정한 질의에 나오지 않는다.
 """
 from __future__ import annotations
 

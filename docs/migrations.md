@@ -652,7 +652,7 @@ opencrab status
 - `canonical.document_id`는 읽을 수 있는 노드가 있는 값만 준다(#1150). 전에는 노드에 적힌 `source_id`를 확인 없이 주었다. 노드가 없으면 `null`이고 `unresolved_fields`에 적는다.
 - 제목만 맞은 근거의 `text`가 저장된 본문으로 시작하고, `metadata`에 그 본문의 `provenance`와 `document_id`가 있다(#1149). 본문이 항목 상한보다 길면 제목은 `text`에 없다. 본문만 맞은 근거에도 같은 id의 노드에 적힌 출처가 있다.
 - `provenance.source_ref`에 `doi:`, `pmid:`, `pmcid:`로 시작하는 값이 있을 수 있다(#1156).
-- 공간을 지정한 질의의 `warnings`에 백필을 기다리라는 두 줄이 없다(#1191). 쓰는 입구는 모두 행에 공간을 채운다. 공간이 없는 행은 전처럼 공간을 지정한 질의에 나오지 않는다. 공간 이름이 틀렸다는 줄은 그대로다.
+- 공간을 지정한 질의의 `warnings`에 백필을 기다리라는 두 줄이 없다(#1191). 원문을 적재할 때 공간을 적지 않으면 `evidence`로 저장한다. 공간이 없는 행은 전처럼 공간을 지정한 질의에 나오지 않는다. 공간 이름이 틀렸다는 줄은 그대로다.
 - `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
 ### 팩을 다시 적재하면 바뀌는 것
