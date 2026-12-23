@@ -645,7 +645,7 @@ def _choose_pool(items: list[Any], principal: Principal) -> str | None:
 
 def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
     """
-    Build the shared ``/mcp`` routes (POST / GET / DELETE).
+    Build the shared ``/mcp`` routes (POST / GET / DELETE) and ``GET /status`` (#89).
 
     Every route requires a valid per-user token; there is no unauthenticated
     mode. Dispatch is delegated to ``MCPServer.handle_request`` so stdio and

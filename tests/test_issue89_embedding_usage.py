@@ -185,22 +185,37 @@ def test_two_chains_share_the_process_count_and_keep_their_own(usage):
     assert (bad.primary_calls, bad.fallback_calls) == (0, 1)
 
 
+class _LockChecked(EmbeddingUsage):
+    """Records each use of a count, a time or the clock without the lock."""
+
+    unlocked: list[str] | None = None
+
+    def _check(self, name: str) -> None:
+        found = object.__getattribute__(self, "unlocked")
+        if found is not None and name.startswith("_") and not name.startswith("__"):
+            lock = object.__getattribute__(self, "_lock")
+            if name not in ("_lock", "_check") and not lock.locked():
+                found.append(name)
+
+    def __getattribute__(self, name: str):
+        object.__getattribute__(self, "_check")(name)
+        return object.__getattribute__(self, name)
+
+    def __setattr__(self, name: str, value) -> None:
+        object.__getattribute__(self, "_check")(name)
+        object.__setattr__(self, name, value)
+
+
 @pytest.mark.parametrize(
-    "event", ["primary_succeeded", "primary_failed", "fallback_succeeded"]
+    "method",
+    ["primary_succeeded", "primary_failed", "fallback_succeeded", "fallback_failed", "snapshot"],
 )
-def test_the_time_is_read_under_the_lock(event):
-    """A time read before the lock could put an older time over a newer one."""
-    held: list[bool] = []
-
-    def now() -> datetime:
-        held.append(usage._lock.locked() if usage is not None else True)
-        return datetime(2026, 1, 1, tzinfo=UTC)
-
-    usage = None
-    usage = EmbeddingUsage(now=now)
-    held.clear()
-    getattr(usage, event)()
-    assert held == [True]
+def test_every_count_and_time_is_used_under_the_lock(method):
+    """An unlocked step could lose a count, or put an older time over a newer one."""
+    usage = _LockChecked()
+    object.__setattr__(usage, "unlocked", [])
+    getattr(usage, method)()
+    assert object.__getattribute__(usage, "unlocked") == []
 
 
 def test_counts_from_many_threads_are_complete(usage):

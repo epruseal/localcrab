@@ -43,9 +43,9 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
 
 ## 임베딩 폴백 집계의 경계
 
-임베딩 체인(`opencrab/stores/resilient_embedding.py`)은 원격과 로컬 폴백의 처리 수, 실패 수와 마지막 시각을 프로세스 단위로 센다(#89). HTTP 서버는 인증된 `GET /status`로, `opencrab ingest`는 끝 요약 한 줄로 보인다. 단위는 엔드포인트 호출 하나이고 문장 수나 창 수가 아니다. 응답에는 수와 시각만 싣는다. 주소, 모델 이름, 예외 원문과 토큰은 싣지 않는다. `/status`는 메모리의 집계만 읽는다. 도구 컨텍스트와 벡터 저장소를 만들지 않으며, 토큰 확인만 DB를 읽는다.
+임베딩 체인(`opencrab/stores/resilient_embedding.py`)은 원격과 로컬 폴백의 처리 수, 실패 수와 마지막 시각을 프로세스 단위로 센다(#89). HTTP 서버는 인증된 `GET /status`로, `opencrab ingest`는 끝 요약 한 줄로 보인다. 단위는 배치 하나를 엔드포인트에 맡긴 것이고 문장 수, 창 수나 HTTP 요청 수가 아니다. 응답에는 수와 시각만 싣는다. 주소, 모델 이름, 예외 원문과 토큰은 싣지 않는다. `/status`는 메모리의 집계만 읽는다. 도구 컨텍스트와 벡터 저장소를 만들지 않으며, 토큰 확인만 DB를 읽는다.
 
-한계: 프로세스를 다시 시작하면 0이 된다. 스스로 알리지 않으므로 운영자가 물어보아야 한다. `fallback_since`는 처리가 끝난 순서로 정한다. 느린 폴백 호출이 원격 복구 뒤에 끝나면 다음 원격 처리까지 값이 다시 생긴다. stdio 서버와 `versions load`는 이 집계를 보이지 않는다. 질의 하나의 폴백은 응답 경고(#709)가 알린다. 시험: `tests/test_issue89_embedding_usage.py`.
+한계: 프로세스를 다시 시작하면 0이 된다. 스스로 알리지 않으므로 운영자가 물어보아야 한다. `fallback_since`는 처리가 끝난 순서로 정한다. 느린 폴백 호출이 원격 복구 뒤에 끝나면 다음 원격 처리까지 값이 다시 생긴다. 집계를 보이는 곳은 위의 둘뿐이다. stdio 서버, 임베딩을 부르는 다른 CLI 명령(`versions record`, `versions load`, `versions migrate`, `packs repair-rows --apply` 등), 스크립트와 이 패키지를 라이브러리로 쓰는 적재 도구는 보이지 않으며 경고 로그만 남는다. 질의 하나의 폴백은 응답 경고(#709)가 알린다. 시험: `tests/test_issue89_embedding_usage.py`.
 
 ## 정보 보호와 용량
 
