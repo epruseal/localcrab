@@ -21,6 +21,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import chain, zip_longest
 from typing import Any
@@ -393,6 +394,8 @@ _PRIVATE_NODE_HAS_REST = "_query_node_has_rest"
 _NODE_DOCUMENT = "_node_document"
 # #1092: the id of the source row that a vector hit holds. A keyword hit has ``source_id``.
 _ROW_ID = "_source_row_id"
+# #1092: the metadata of the stored source row that proves the text of a hit.
+_ROW_METADATA = "_source_row_metadata"
 
 
 def _source_provenance(
@@ -401,8 +404,8 @@ def _source_provenance(
     text: Any,
     *,
     permitted_packs: set[str],
-) -> dict[str, str] | None:
-    """Return private proof only for one unchanged, scoped source row.
+) -> tuple[dict[str, str], Mapping[str, Any]] | None:
+    """Return private proof and the stored metadata only for one unchanged, scoped source row.
 
     The row-payload judgment is one shared G1 function. This function only
     reads the scoped row and shapes the proof.
@@ -426,7 +429,7 @@ def _source_provenance(
     if validated is None:
         return None
     proof_source_id, pack_id, _text, digest = validated
-    return {"source_id": proof_source_id, "pack_id": pack_id, "source_digest": digest}
+    return {"source_id": proof_source_id, "pack_id": pack_id, "source_digest": digest}, row["metadata"]
 
 
 def _add_provenance(
@@ -436,21 +439,23 @@ def _add_provenance(
     permitted_packs: set[str],
 ) -> dict[str, Any]:
     """Attach non-public evidence to a source result without mutating it."""
-    proof = _source_provenance(
+    proven = _source_provenance(
         doc_store, source_id, item.get("text"), permitted_packs=permitted_packs
     )
-    if proof is None:
+    if proven is None:
         return item
     out = dict(item)
-    out[_PRIVATE_PROVENANCE] = proof
+    out[_PRIVATE_PROVENANCE], out[_ROW_METADATA] = proven
     return out
 
 
 def _row_origin(item: dict[str, Any]) -> dict[str, Any] | None:
-    """Where the text of one source row came from (#1092). A merge must not mix the rows."""
-    metadata = item.get("metadata") or {}
-    return _provenance.read(metadata, scope_pack_id(item), item.get("node_id"), item.get("source_id"),
-                            item.get(_ROW_ID))
+    """Where the text of one source row came from (#1092). A merge must not mix the rows.
+
+    A vector row can hold other metadata than the stored row, so the row that proves the text comes first.
+    """
+    metadata = item.get(_ROW_METADATA) or item.get("metadata") or {}
+    return _provenance.read(metadata, scope_pack_id(item), item.get(_ROW_ID) or item.get("source_id"))
 
 
 def _collect_parts(
@@ -474,12 +479,14 @@ def _collect_parts(
             if source == "keyword" or (source == "vector" and not item.get(_NODE_DOCUMENT)):
                 if isinstance(text, str) and text:
                     parts.bodies.append((text, item.get(_PRIVATE_PROVENANCE)))
-                    # Two legs can find one row. The keyword leg has the stored metadata as it is.
+                    # Two legs can find one row.
                     row = (item.get(_ROW_ID) or item.get("source_id") or node_id, text)
-                    if row not in parts.origins or source == "keyword":
+                    if row not in parts.origins:
                         parts.origins[row] = _row_origin(item)
                 continue
             parts.from_node = True
+            # A source row with the same id can have another space.
+            parts.space = parts.space or (item.get("metadata") or {}).get("space") or item.get("space")
             # A graph hit carries the node's properties as its metadata.
             props = item.get("metadata" if source == "graph" else "properties")
             if parts.props is None and props:
@@ -644,7 +651,7 @@ def _property_text(props: dict[str, Any], relation_type: str = "") -> str:
         if value:
             parts.append(str(value))
     if len(parts) <= 1:
-        parts.append(str(props))
+        parts.append(str(_provenance.without_object(props)))
     return " ".join(parts)[:4000]
 
 
@@ -1368,14 +1375,14 @@ class HybridQuery:
             vector_items = [r.to_dict() for r in vector_hits]
             for result, item in zip(vector_hits, vector_items):
                 item[_ROW_ID] = result.source_id
-                proof = _source_provenance(
+                proven = _source_provenance(
                     self._doc_store,
                     result.source_id,
                     result.text,
                     permitted_packs=proof_packs,
                 )
-                if proof is not None:
-                    item[_PRIVATE_PROVENANCE] = proof
+                if proven is not None:
+                    item[_PRIVATE_PROVENANCE], item[_ROW_METADATA] = proven
                 elif _result_text.is_node_document(result.source_id, result.metadata):
                     item[_NODE_DOCUMENT] = True
             result_lists.append(_tag_fold_bodies(vector_items))
@@ -1558,8 +1565,9 @@ class HybridQuery:
             if parts is None:
                 origin = _row_origin(item)
             else:
-                space = (node_props or {}).get("space") or metadata.get("space") or item.get("space")
-                origin = _result_text.origin(node_id, parts, node_props, space, metadata.get("pack_id"))
+                origin = _result_text.origin(
+                    node_id, parts, node_props, metadata.get("pack_id"), QUERY_FIELD_CHAR_LIMIT
+                )
             if origin:
                 metadata[_provenance.KEY] = origin
             members = item.get(_FOLDED_MEMBERS) or []

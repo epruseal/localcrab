@@ -7,6 +7,7 @@ uid 는 팩 슬러그를 네임스페이스로 써서 팩 간 노드 id 충돌�
 집합·표를 재선언하지 않는다 — 재선언이 두 번의 실사고를 만든 원인이다.
 """
 
+import copy
 import json
 import os
 import uuid
@@ -180,7 +181,7 @@ class Pack:
             wrong = _provenance.problems(provenance)
             if wrong:
                 raise PackSchemaError(f"ev({eid!r}) provenance: {'; '.join(wrong)}")
-            origin = {_provenance.KEY: provenance}
+            origin = {_provenance.KEY: copy.deepcopy(provenance)}   # 호출자가 같은 객체를 고쳐 다시 넘긴다.
         self._evidx[doc_id] = self._evidx.get(doc_id, 0) + 1
         self.node(eid, label, ntype, 'evidence', {**(node_props or {}), **origin})
         self._ev_of.setdefault(doc_id, []).append(eid)

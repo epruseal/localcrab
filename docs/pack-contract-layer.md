@@ -1184,7 +1184,8 @@ opencrab packs audit --all --file <백업 세트>/single.db
 - 적재기는 객체인 `provenance`를 그대로 저장한다. 다른 중첩 값은 전처럼 문자열이 된다. 출처가 없는 행의 저장 결과는 바뀌지 않는다.
 - 객체가 아닌 `provenance`(글이나 수)는 이 자리가 생기기 전에 다른 뜻으로 쓴 속성이다. 저장, 색인, 비교는 전과 같고 출처로 읽지 않는다. 검색 결과의 `metadata`에는 나오지 않는다. 노드의 것은 결과의 `text`와 `ontology_get_node`에 있다.
 - 검색 결과의 `metadata.provenance`와 `ontology_get_source_range`의 `provenance`는 원문 행과 `evidence` 공간의 노드에서, 저장된 객체에 없는 `source_ref`와 `location`을 옛 이름(`source_url`, `url`, `article`, `locator` 등)으로 채워 준다. 이름만 보고 값을 해석하지 않는다. `ontology_get_node`와 내보내기는 저장된 속성만 준다.
-- 검색 결과의 출처는 보이는 글이 있는 원문 행의 것이다. 원문 행이 여럿이면 모든 행에서 값이 같은 필드만 준다. 그 행들에 출처가 하나도 없으면 함께 맞은 노드의 것을 준다. 글자 상한으로 자르지 않는다. 응답 전체의 예산은 그대로다.
+- 검색 결과의 출처는 결과의 `text`에 보이는 원문 행의 것이다. 원문 행이 여럿이면 모든 행에서 값이 같은 필드만 준다. 그 행들에 출처가 하나도 없으면 함께 맞은 노드의 것을 준다. 상한 뒤로 잘려 보이지 않는 글의 행은 세지 않는다. 출처는 글자 상한으로 자르지 않는다. 응답 전체의 예산은 그대로다. 벡터 행의 값이 저장된 원문 행과 다르면 저장된 원문 행의 것을 준다. `ontology_get_source_range`는 출처가 응답 예산을 넘기면 출처를 빼고 글을 준다.
+- 팩 이름, 그 행의 id, 행의 `node_id`와 같은 값은 주소로 읽지 않는다. `source`에 적힌 LocalCrab 쓰기 도구의 이름(`pack_create`, `pack_ingest`, `obsidian`)도 같다.
 - 단건 원문 쓰기는 `metadata.provenance`를 함께 만드는 `TextUnit` 노드에도 적는다.
 - 색인용 글과 순위 계산에는 넣지 않는다.
 - 이름이 비슷한 다른 것: 판본의 `source_key`는 출처 기관이나 자료의 열쇠이고, `truncation.source_locator`는 저장된 원문 행을 가리킨다. `metadata.source`는 팩 이름이다.
@@ -1195,8 +1196,10 @@ opencrab packs audit --all --file <백업 세트>/single.db
 
 - 주소를 문서 노드에만 적은 팩은 청크의 결과에 주소가 나오지 않는다.
 - 이름만 보므로 `source_id`에 내부 id를 적은 팩은 그 id가 `source_ref`로 나온다.
-- 포크와 팩 이동은 `source_doc`이 옛 팩 이름이면 새 이름으로 바꾼다. 이 규칙이 생기기 전에 포크하거나 옮긴 팩은 고치지 않으므로, 옛 팩 이름이 `source_ref`로 나올 수 있다.
+- 포크와 팩 이동은 `source_doc`처럼 주소를 적는 이름의 값이 옛 팩 이름이면 새 이름으로 바꾼다. 이 규칙이 생기기 전에 포크하거나 옮긴 팩은 고치지 않으므로, 옛 팩 이름이 `source_ref`로 나올 수 있다.
 - 증분 비교는 `1`과 `true`를 같은 값으로 본다.
+- 같은 id의 원문이 없는 노드는 출처만 바뀌어도 다음 증분 적재에서 다시 임베딩한다. 다른 속성만 바뀐 때와 같다.
+- REST의 키워드 대체 결과는 저장된 노드를 그대로 싣고, 그 안의 긴 글자열은 글자 상한으로 잘린다.
 - 이 필드가 생기기 전에 `provenance` 객체를 단건으로 쓴 노드는 다음에 쓸 때까지 색인용 글에 그 값이 남는다.
 
 시험: `pytest tests/test_issue1092_provenance.py -q`.

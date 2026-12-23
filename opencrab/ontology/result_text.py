@@ -43,6 +43,8 @@ class ResultParts:
     props: dict[str, Any] | None = None
     # (row id, body) -> where that row came from (#1092).
     origins: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
+    # The space of the node. A source row with the same id can have another one.
+    space: str | None = None
 
     def shown_bodies(self) -> list[str]:
         """The bodies that the result shows. A body inside another one is not shown again."""
@@ -51,6 +53,17 @@ class ResultParts:
             if not any(body in other for other in bodies):
                 bodies = [other for other in bodies if other not in body] + [body]
         return bodies
+
+    def visible_bodies(self, limit: int) -> list[str]:
+        """The bodies with a part before ``limit``, the length at which the response cuts the text."""
+        if self.from_node:
+            bodies = self.shown_bodies()
+        else:  # The text is the one that ``reranker._merge_duplicate`` joined.
+            bodies = []
+            for body, _proof in self.bodies:
+                if body not in "\n".join(bodies):
+                    bodies.append(body)
+        return [body for i, body in enumerate(bodies) if sum(len(other) + 1 for other in bodies[:i]) < limit]
 
 
 @dataclass(frozen=True)
@@ -84,6 +97,10 @@ def is_node_document(row_id: Any, metadata: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_digest(value: Any) -> bool:
+    return isinstance(value, str) and _DIGEST.fullmatch(value.strip()) is not None
+
+
 def _value_text(value: Any) -> str:
     if isinstance(value, str):
         return value.strip()
@@ -107,14 +124,16 @@ def _node_pieces(
         text = _value_text(props[name]) if isinstance(props.get(name), str) else ""
         # The pack loader gives a node without a name its id as the name, and a fork
         # keeps that value.
-        if text == node_id or node_id.startswith(text + REMAP_SEP):
+        if text == node_id or node_id.startswith(text + REMAP_SEP) or _is_digest(text):
             continue
         if text and text not in seen and not repeats(text):
             pieces = [p for p in pieces if len(p) < _REPEAT_MIN_CHARS or p not in text] + [text]
             seen.append(text)
     others = [
         name for name in props
-        if name not in _STRUCTURE_KEYS and (name not in _TEXT_FIELDS or not isinstance(props[name], str))
+        if name not in _STRUCTURE_KEYS
+        and (name not in _TEXT_FIELDS or not isinstance(props[name], str)
+             or (_is_digest(props[name]) and props[name].strip() != node_id))
     ]
     listed = [name for name in others if name not in metadata or metadata[name] != props[name]]
 
@@ -129,10 +148,7 @@ def _node_pieces(
         return out
 
     def says_something(name: str) -> bool:
-        if name == "document_id" and canonical:
-            return False
-        value = props[name]
-        return not (isinstance(value, str) and _DIGEST.fullmatch(value.strip()))
+        return not (name == "document_id" and canonical) and not _is_digest(props[name])
 
     if pieces or bodies:
         return pieces + lines([name for name in listed if says_something(name)])
@@ -141,20 +157,22 @@ def _node_pieces(
 
 
 def origin(
-    node_id: str, parts: ResultParts, props: dict[str, Any] | None, space: Any, pack_id: Any
+    node_id: str, parts: ResultParts, props: dict[str, Any] | None, pack_id: Any, limit: int
 ) -> dict[str, Any] | None:
     """Where the shown text came from (#1092): the source rows of that text, then the node.
 
     The older names tell an origin only on a source row or an evidence node. On another
     node they can mean something else.
     """
-    shown = parts.shown_bodies()
+    shown = parts.visible_bodies(limit)
     rows = [origin for (_row, body), origin in parts.origins.items() if body in shown]
     if any(rows):
         return provenance.common([origin or {} for origin in rows])
     if props is None:
         return None
-    return provenance.read(props, pack_id, node_id) if space == "evidence" else provenance.stored(props) or None
+    if (parts.space or props.get("space")) == "evidence":
+        return provenance.read(props, pack_id, node_id)
+    return provenance.stored(props) or None
 
 
 def show(

@@ -264,7 +264,8 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     coverage = Coverage()
     for n in object_nodes:
         if n["space"] == "evidence":
-            coverage.add("evidence_nodes", absorb_legacy_top_level(n), n.get("workspace_id"), n.get("id"))
+            readable = isinstance(n.get("properties") or {}, dict)
+            coverage.add("evidence_nodes", absorb_legacy_top_level(n) if readable else {}, n.get("workspace_id"), n.get("id"))
     for c in chunks:
         if isinstance(c.get("metadata"), dict):
             coverage.add("chunks", c["metadata"], c.get("workspace_id"), c.get("id"))

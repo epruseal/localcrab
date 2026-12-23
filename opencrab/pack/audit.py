@@ -593,8 +593,8 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
         if pack is not None:
             out["provenance"] = by_owner[pack].report(kinds)
         else:
-            out["provenance_by_pack"] = {owner: by_owner[owner].report(kinds)
-                                         for owner in sorted(name for name in by_owner if name is not None)}
+            owners = {*registered, *chain.from_iterable(audit.rows.values())} - {None}
+            out["provenance_by_pack"] = {owner: by_owner[owner].report(kinds) for owner in sorted(owners)}
     return out
 
 

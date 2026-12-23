@@ -26,7 +26,9 @@ _PARTS: dict[str, dict[str, tuple[type, ...]]] = {
 
 # 이 자리가 생기기 전에 팩이 쓰던 이름. 이름만 보고 값은 해석하지 않는다. 앞의 것이 이긴다.
 # 적재기는 원본의 ``source``를 ``source_doc``으로 옮기고 ``source``에 팩 이름을 적는다.
-_OLD_SOURCE_NAMES = ("source_url", "url", "source_ref", "source_doc", "source", "source_id", "source_key", "sourceKey")
+ADDRESS_NAMES = ("source_url", "url", "source_ref", "source_doc", "source", "source_id", "source_key", "sourceKey")
+# LocalCrab의 쓰기 도구가 ``source``에 적는 자기 이름. 원본의 주소가 아니다.
+_WRITER_NAMES = ("pack_create", "pack_ingest", "obsidian")
 # 분야마다 다른 위치는 합치지 않고 이름 그대로 옮긴다. ``char_start``와 ``char_end``는 원본의 자리가 아니라
 # 청크 자신의 길이로 적혀 왔으므로 넣지 않는다.
 _OLD_LOCATION_NAMES = ("locator", "article", "hang", "section", "pages", "sec_index", "part", "turn_index",
@@ -51,9 +53,9 @@ def problems(provenance: Any) -> list[str]:
         if name in provenance and not isinstance(provenance[name], str):
             found.append(f"{name} must be a string")
     for name, parts in _PARTS.items():
-        value = provenance.get(name)
-        if value is None:
+        if name not in provenance:
             continue
+        value = provenance[name]
         if not isinstance(value, dict):
             found.append(f"{name} must be an object")
             continue
@@ -71,8 +73,8 @@ def problems(provenance: Any) -> list[str]:
             found.append(f"{name} must be an ISO 8601 date or time")
     location = provenance.get("location")
     if isinstance(location, dict):
-        start, end = location.get("char_start"), location.get("char_end")
-        if type(start) is int and type(end) is int and not 0 <= start <= end:
+        places = [location[name] for name in ("char_start", "char_end") if type(location.get(name)) is int]
+        if places != sorted(places) or any(place < 0 for place in places):
             found.append("location.char_start and char_end must be a range in the source text")
     return found
 
@@ -92,7 +94,8 @@ def without_object(props: Mapping[str, Any]) -> Mapping[str, Any]:
 
 def _from_old_names(metadata: Mapping[str, Any], own: tuple[Any, ...]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for name in _OLD_SOURCE_NAMES:
+    own = (*own, metadata.get("node_id"), *_WRITER_NAMES)
+    for name in ADDRESS_NAMES:
         value = metadata.get(name)
         if isinstance(value, str) and value.strip() and value not in own:
             out["source_ref"] = value
@@ -112,7 +115,7 @@ def stored(metadata: Mapping[str, Any]) -> dict[str, Any]:
 def read(metadata: Mapping[str, Any], *own: Any) -> dict[str, Any] | None:
     """저장된 ``provenance``. 빠진 주소와 위치는 옛 이름에서 채운다. 아무것도 없으면 ``None``이다.
 
-    ``own``은 원본의 주소일 수 없는 값, 곧 팩 id와 그 행의 id다.
+    ``own``은 원본의 주소일 수 없는 값, 곧 팩 id와 그 행의 id다. 행이 적은 ``node_id``도 같다.
     """
     origin = stored(metadata)
     have = filled(origin)

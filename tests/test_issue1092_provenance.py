@@ -15,7 +15,7 @@ from click.testing import CliRunner
 from opencrab.auth import principal_scope
 from opencrab.common import provenance
 from opencrab.ontology.bm25 import _node_text
-from opencrab.ontology.query import HybridQuery
+from opencrab.ontology.query import HybridQuery, _collect_parts, _property_text
 from opencrab.ontology.reranker import _item_text
 from opencrab.ontology.result_text import ResultParts, origin, show
 from opencrab.pack import load as pack_load
@@ -25,6 +25,7 @@ from opencrab.pack.gates.score import grade_pack
 from opencrab.pack.move import _retag
 from opencrab.pack.neo4j_export import export_neo4j_opencrab_ingest
 from opencrab.pack.normalize import transform_chunk_meta, transform_node
+from opencrab.pack.ownership import create_pack
 from opencrab.pack.schema import PackSchemaError
 from opencrab.pack.source_writer import write_source
 from opencrab.services.result_caps import cap_query_item
@@ -65,6 +66,8 @@ def test_a_full_object_has_no_problem():
     ({"location": {"section": 3}}, "location.section must be str"),
     ({"location": {"char_start": 9, "char_end": 3}}, "must be a range"),
     ({"location": {"char_start": -1, "char_end": 3}}, "must be a range"),
+    ({"location": {"char_start": -1}}, "must be a range"),
+    ({"location": None}, "location must be an object"),
     ({"extracted_by": "ocr"}, "extracted_by must be an object"),
     ({"extracted_by": {"tool": "ocr"}}, "unknown field extracted_by.tool"),
     ({"source_version": {"modified_at": "작년"}}, "source_version.modified_at must be an ISO 8601"),
@@ -81,7 +84,7 @@ def test_each_old_name_of_the_address(name):
 
 
 def test_the_address_names_have_an_order():
-    names = list(provenance._OLD_SOURCE_NAMES)
+    names = list(provenance.ADDRESS_NAMES)
     metadata = {name: f"by-{name}" for name in reversed(names)}
     for name in names:
         assert provenance.read(metadata) == {"source_ref": f"by-{name}"}
@@ -89,7 +92,7 @@ def test_the_address_names_have_an_order():
 
 
 @pytest.mark.parametrize("metadata", [
-    {"source": "p"}, {"source_id": "c1"}, {"url": ""}, {"url": "  "}, {"url": None}, {"url": 3}, {"url": ["a"]},
+    {"source": "p"}, {"source_id": "c1"}, {"source_id": "n", "node_id": "n"}, {"source": "pack_ingest"}, {"source": "obsidian"}, {"url": ""}, {"url": "  "}, {"url": None}, {"url": 3}, {"url": ["a"]},
     {"char_start": 0, "char_end": 40}, {"date": "2026-01-01", "text_sha256": "ab"}, {},
 ])
 def test_what_is_not_an_origin(metadata):
@@ -174,6 +177,17 @@ def test_the_builder_writes_both_rows_and_refuses_a_wrong_shape(tmp_path):
     assert (len(pack.nodes), len(pack.chunks), len(pack.edges)) == before
 
 
+def test_the_builder_copies_the_object(tmp_path):
+    pack = Pack(PACK, "보기 팩", out_root=tmp_path / "out")
+    doc = pack.resource("doc", "보기 설명서")
+    base = {"source_ref": "a.pdf", "location": {}}
+    for page in (1, 2):
+        base["location"]["page"] = page
+        pack.ev(f"ev-{page}", doc, f"{page}쪽", f"글 {page}", provenance=base)
+    assert [c["metadata"]["provenance"]["location"]["page"] for c in pack.chunks] == [1, 2]
+    assert [n["properties"]["provenance"]["location"]["page"] for n in pack.nodes if n["id"].startswith("ev-")] == [1, 2]
+
+
 def _write(path, rows):
     path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
     return path
@@ -208,6 +222,11 @@ def test_the_grade_reports_the_counts_and_keeps_the_score(tmp_path):
     without = grade_pack(folder)
     assert without["provenance"]["chunks"]["invalid"] == 1
     assert {k: without[k] for k in ("total", "sections", "gaps")} == {k: with_origin[k] for k in ("total", "sections", "gaps")}
+    # 속성이 객체가 아닌 노드도 센다. 보고서는 끝까지 나온다.
+    for broken in (["x"], "bad", 3):
+        next(n for n in pack.nodes if n["id"] == "ev-none")["properties"] = broken
+        _write(folder / "nodes.jsonl", pack.nodes)
+        assert grade_pack(folder)["provenance"]["evidence_nodes"]["rows"] == 4
 
 
 # ───────────────────── 저장부터 읽기까지 ─────────────────────
@@ -350,13 +369,13 @@ def test_a_fork_keeps_the_origin(world, tmp_path):
     assert [p["provenance"] for p in world.exported("p-fork").values() if "provenance" in p] == [FULL]
 
 
-def _origins(rows, node=None, space="evidence", pack="p"):
+def _origins(rows, node=None, space="evidence", limit=4000):
     """원문 행 (행 id, 글, 출처)와 함께 맞은 노드의 속성으로 결과의 출처를 고른다."""
-    parts = ResultParts(from_node=node is not None, props=node)
+    parts = ResultParts(from_node=node is not None, props=node, space=space)
     for row, body, found in rows:
         parts.bodies.append((body, None))
         parts.origins[row, body] = found
-    return origin("e", parts, node, space, pack)
+    return origin("e", parts, node, "p", limit)
 
 
 def test_the_shown_rows_give_the_origin():
@@ -373,6 +392,29 @@ def test_the_shown_rows_give_the_origin():
     assert _origins([], {"section": "B-2"}, space="concept") is None
     assert _origins([], node, space="concept") == {"source_ref": "B.pdf"}
     assert _origins([], {"provenance": "p. 3"}, space="concept") is None
+    assert _origins([], {"space": "evidence", "section": "B-2"}, space=None) == {"location": {"section": "B-2"}}
+
+
+def test_only_the_rows_that_the_text_shows_count():
+    a, b, short, long = {"source_ref": "A.pdf"}, {"source_ref": "B.pdf"}, "나사", "가" * 40
+    # 원문 행만 맞으면 병합이 이은 글을 그대로 보인다. 뒤의 글이 앞의 글을 담고 있어도 둘 다 나온다.
+    assert _origins([("r1", short, a), ("r2", "나사 조립", b)]) is None
+    assert _origins([("r1", "나사 조립", a), ("r2", short, b)]) == a
+    # 상한 뒤로 잘려 보이지 않는 글의 행은 세지 않는다.
+    assert _origins([("r1", long, a), ("r2", "머리말 " + long, b)], limit=40) == a
+    assert _origins([("r1", long, a), ("r2", "다른 글", b)], limit=40) == a
+    assert _origins([("r1", long, a), ("r2", "다른 글", b)], limit=42) is None
+    assert _origins([("r1", long, a), ("r2", "다른 글", b)], {"name": "x"}, limit=40) == a
+
+
+def test_the_node_keeps_its_own_space():
+    """같은 id의 원문 행은 evidence, 노드는 concept이다."""
+    row = {"source": "vector", "node_id": "e", "text": "글", "metadata": {"space": "evidence", "pack_id": "p"}}
+    node = {"source": "bm25", "node_id": "e", "text": "색인용 글", "space": "concept", "properties": {"url": "node.pdf"}}
+    parts = _collect_parts([[row], [node]], first_only=False)["e"]
+    assert origin("e", parts, parts.props, "p", 4000) is None
+    parts = _collect_parts([[{**row, "metadata": {"space": "claim"}}], [{**node, "space": "evidence"}]], first_only=False)["e"]
+    assert origin("e", parts, parts.props, "p", 4000) == {"source_ref": "node.pdf"}
 
 
 @pytest.mark.parametrize("stored", [FULL, None])
@@ -432,7 +474,8 @@ def test_a_single_source_write_gives_its_node_the_origin(world):
     assert world.results("나사")["src-1"]["provenance"] == FULL
 
 
-def test_the_stored_row_gives_the_origin_when_two_legs_found_it(world):
+@pytest.mark.parametrize("silent, rerank", [((), True), ((), False), (("_fts_search",), True)])
+def test_the_stored_row_gives_the_origin(world, silent, rerank):
     """벡터 행의 값은 저장된 원문 행과 다를 수 있다. SQLite의 벡터 행은 목록을 글로 바꿔 둔다."""
     dep = world.dep
     with principal_scope(dep.principal):
@@ -448,9 +491,48 @@ def test_the_stored_row_gives_the_origin_when_two_legs_found_it(world):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(HybridQuery, "_vector_search", with_other_pages)
-        found = world.results("나사를 조인다")
+        for leg in silent:
+            patch.setattr(HybridQuery, leg, lambda *_args, **_kwargs: [])
+        found = world.results("나사를 조인다", use_rerank=rerank)
     assert found["src-1"]["provenance"] == {
         "source_ref": "https://example.org/a", "location": {"pages": [1, 2]}}
+
+
+def test_the_result_and_the_range_name_one_address(world):
+    """행의 id와 metadata의 node_id가 다르다. 둘 다 주소가 아니다."""
+    dep, metadata = world.dep, {"node_id": "whole", "source_id": "whole", "source_key": "archive"}
+    rows = world.file([{"id": "c1", "text": "밸브를 연다", "metadata": metadata}])
+    with principal_scope(dep.principal):
+        assert pack_load.load_chunks(PACK, rows, dep.vec, dep.docs, sql=dep.sql)
+    origins = [meta.get("provenance") for meta in world.results("밸브를 연다").values()]
+    assert world.range("c1")["provenance"] == {"source_ref": "archive"} and {"source_ref": "archive"} in origins
+
+
+def test_the_name_of_a_write_tool_is_not_an_address(world):
+    dep, tools = world.dep, {"pack_create": ["made-0", "made-1"], "pack_ingest": ["into"]}
+    with principal_scope(dep.principal):
+        create_pack(dep.sql, dep.user_id, "into")
+    for key, as_node in enumerate((True, False)):
+        made = dep.mcp("pack_create", pack_id=f"made-{key}", title="새 팩", text="밸브를 연다", text_as_node=as_node)
+        done = dep.mcp("pack_ingest", pack_id="into", text=f"밸브를 연다 {key}", source_id=f"in-{key}", text_as_node=as_node)
+        assert not made.get("error") and not done.get("error"), (made, done)
+    for tool, packs in tools.items():
+        for pack in packs:
+            found = world.results("밸브를 연다", pack=pack)
+            assert found and not [key for key, meta in found.items() if "provenance" in meta]
+            written = world.exported(pack)
+            assert tool in [props.get("source") for props in written.values()], written
+    assert dep.docs.get_source_scoped_exact("in-1", ["into"])["metadata"]["source"] == "pack_ingest"
+    assert "provenance" not in world.range("in-1", "into")
+
+
+def test_a_huge_origin_does_not_stop_the_read_of_the_text(world):
+    dep = world.dep
+    with principal_scope(dep.principal):
+        write_source(dep.sql, dep.hybrid, dep.docs, dep.vec, graph=dep.graph, text="나사를 조인다", source_id="src-1",
+                     metadata={"url": "data:" + "a" * 500_000}, pack_id=PACK)
+    found = world.range("src-1")
+    assert found["text"] == "나사를 조인다" and "provenance" not in found
 
 
 def test_a_long_origin_is_not_cut():
@@ -468,6 +550,10 @@ def test_the_origin_does_not_change_the_rank():
     told = {"text": "글", "metadata": {"title": "가", "provenance": {"source_ref": "depends on 원인 관계"}}}
     assert _item_text(told) == _item_text(item)
     assert "p. 3" in _item_text({"metadata": {"provenance": "p. 3"}})  # 객체가 아닌 값은 전과 같다.
+    # 그래프 다리는 이름도 본문도 없는 노드의 속성 전체를 계산용 글로 쓴다.
+    props = {"article": "제3조"}
+    assert _property_text({**props, "provenance": FULL}) == _property_text(props)
+    assert "p. 3" in _property_text({**props, "provenance": "p. 3"})
 
 
 def test_a_fork_and_a_move_do_not_make_the_old_pack_an_address():
@@ -481,6 +567,11 @@ def test_a_fork_and_a_move_do_not_make_the_old_pack_an_address():
     kept = {**old, "source_doc": "docs/a.md"}
     assert remap_props(kept, {}, src_pack="manual", dst_pack="copy")[0]["source_doc"] == "docs/a.md"
     assert json.loads(_retag(json.dumps(kept), "manual", "copy"))["source_doc"] == "docs/a.md"
+    for name in provenance.ADDRESS_NAMES:
+        row = {"pack_id": "manual", name: "manual"}
+        for after in (remap_props(row, {}, src_pack="manual", dst_pack="copy")[0],
+                      json.loads(_retag(json.dumps(row), "manual", "copy"))):
+            assert after[name] == "copy" and provenance.read(after, "copy") is None
 
 
 def test_the_vector_row_keeps_only_this_object():
@@ -506,6 +597,10 @@ def test_a_digest_is_not_in_the_text(digest):
     assert _text({"some_name": digest}, "원문") == "원문"
     # 보일 것이 지문뿐이면 빈 글로 두지 않는다.
     assert _text({"some_name": digest}) == f"some_name: {digest.strip()}"
+    # 본문 속성의 이름이어도 같다.
+    assert _text({"text": "글", "title": digest, "source": digest, "page": 3}) == "글\npage: 3"
+    assert _text({"title": digest}) == f"title: {digest.strip()}"
+    assert _text({"title": digest}, "원문") == "원문"
 
 
 @pytest.mark.parametrize("value", [
@@ -578,6 +673,7 @@ def test_the_audit_counts_each_field(mode, tmp_path, monkeypatch, request):
     dep = Deployment(tmp_path / "store", monkeypatch, mode)
     try:
         _World(dep, tmp_path).load(_pack(tmp_path))
+        create_pack(dep.sql, dep.user_id, "empty")
     finally:
         dep.close()
     # 단일 파일은 백업 세트처럼 파일로 준다.
@@ -595,6 +691,8 @@ def test_the_audit_counts_each_field(mode, tmp_path, monkeypatch, request):
     assert _counts(one["provenance"]["sources"]) == CHUNK_COUNTS
     assert _counts(one["provenance"]["evidence_nodes"]) == NODE_COUNTS
     assert every["provenance_by_pack"][PACK] == one["provenance"]
+    # 근거도 원문도 없는 팩은 0으로 나온다.
+    assert every["provenance_by_pack"]["empty"] == audit("empty", "--provenance")["provenance"]
     assert "provenance" not in plain and "provenance" in {item["name"] for item in plain["not_checked"]}
     assert (plain["gate"], plain["checks"]) == (one["gate"], one["checks"])
 

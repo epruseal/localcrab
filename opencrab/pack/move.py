@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from opencrab.common.provenance import ADDRESS_NAMES
 from opencrab.locking import write_lock
 from opencrab.pack.ownership import record_pack_write
 from opencrab.stores import _fts_rowid_guard
@@ -102,8 +103,8 @@ def _retag(raw, source, target):
             pos += 1
         start = pos
         _, pos = decoder.raw_decode(raw, pos)
-        # `source_doc`은 적재기가 옮긴 원본의 `source`다. 팩 이름일 때만 태그로 본다(#1092).
-        if key == "pack_id" or (key in ("source", "source_doc") and obj[key] == source):
+        # 원본의 주소를 적는 이름의 값이 팩 이름이면 주소가 아니라 태그다(#1092).
+        if key == "pack_id" or (key in ADDRESS_NAMES and obj[key] == source):
             edits.append((start, pos, json.dumps(target, ensure_ascii=False)))
         while raw[pos].isspace():
             pos += 1
