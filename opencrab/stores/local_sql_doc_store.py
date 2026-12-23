@@ -202,7 +202,10 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         WHY: WAL + synchronous=NORMAL is the same pattern as local_graph_store.py.
              DDL text now comes from DOC_STORE_SCHEMA via SQLITE.render_ddl() —
              same three tables/indexes, same statement order, dialect-shared
-             with pg_doc_store.py — created in a single transaction for atomicity.
+             with pg_doc_store.py. The core DDL is not atomic: each statement
+             commits on its own. If one fails, the earlier objects stay and
+             ``available`` is False. Every statement is ``IF NOT EXISTS``, so
+             the next open can complete the schema.
         """
         if not self._create:
             conn = self._conn
@@ -216,8 +219,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             return
         # 핵심 DDL(본체 3테이블)은 _tx() 없이 conn.commit() 그대로 둔다: 실패하면
         # _available=False 로 남고 이후 모든 쓰기는 _require_available()에서 막혀
-        # _tx()까지 도달하지 못하므로, 여기서 미완료로 남는 부분 실행분이 나중
-        # 커밋에 묻어 들어갈 경로 자체가 없다(#79 재검증에서 확인된 구분점).
+        # _tx()까지 도달하지 못한다(#79). DDL 문장은 하나씩 바로 커밋되므로, 앞
+        # 문장이 만든 객체는 실패 뒤에도 파일에 남는다(#96).
         # issue #141 항목 2: 핵심 DDL과 FTS5 백필 전체를 write.lock 으로
         # 감싼다 — 재진입 가능하므로 이미 락을 쥔 진입점 안에서도 안전.
         #
