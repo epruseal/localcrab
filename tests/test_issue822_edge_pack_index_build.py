@@ -10,6 +10,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -511,7 +512,7 @@ def test_single_file_delete_scope_is_equal_and_searches_the_index(root, atomic):
             finally:
                 conn.set_trace_callback(None)
             return ({key: sorted(rows) for key, rows in result.items()},
-                    [sql for sql in seen if "FROM graph_edges WHERE" in sql and "json_extract" in sql])
+                    [sql for sql in seen if re.search(r"FROM (main\.)?graph_edges WHERE", sql) and "json_extract" in sql])
 
         with_index, statements = scope()
         assert len(statements) == (1 if atomic else 0), statements

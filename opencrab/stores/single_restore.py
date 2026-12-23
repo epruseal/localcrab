@@ -146,9 +146,11 @@ def _check_binding(root: Path, set_single: Path) -> None:
         raise _RefusedError("세트 single.db에 원본 표가 없다. 표가 모두 있는 다른 세트를 쓴다: " + ", ".join(missing))
 
 
-def _set_files(set_dir: Path) -> dict[str, tuple[Path, str]]:
-    """세트를 검증하고 두 파일의 경로와 매니페스트의 sha256을 돌려준다."""
-    verify_backup_set(set_dir)
+def _set_files(
+    set_dir: Path, *, trust_recorded_check: bool = False
+) -> tuple[dict[str, Any], dict[str, tuple[Path, str]]]:
+    """세트를 검증하고 매니페스트와 두 파일의 (경로, sha256)을 돌려준다."""
+    verify_backup_set(set_dir, trust_recorded_check=trust_recorded_check)
     manifest = _read_manifest(set_dir)
     block = manifest["single_db_recovery"]
     names = (block.get("database"), block.get("billing"))
@@ -160,7 +162,16 @@ def _set_files(set_dir: Path) -> dict[str, tuple[Path, str]]:
         if not isinstance(meta, dict) or not meta.get("sha256"):
             raise _RefusedError(f"매니페스트에 {name}의 sha256이 없다")
         files[name] = (set_dir / name, meta["sha256"])
-    return files
+    return manifest, files
+
+
+def checked_set(
+    root: Path, set_dir: Path, *, trust_recorded_check: bool = False
+) -> tuple[dict[str, Any], dict[str, tuple[Path, str]]]:
+    """``root``로 되돌릴 수 있는 온전한 세트인지 보고 매니페스트와 두 파일의 (경로, sha256)을 낸다. 쓰지 않는다."""
+    manifest, files = _set_files(set_dir, trust_recorded_check=trust_recorded_check)
+    _check_binding(root, files[_SINGLE][0])
+    return manifest, files
 
 
 def _check_space(files: dict[str, tuple[Path, str]], folder: Path) -> None:
@@ -188,8 +199,7 @@ def _precheck(set_dir: Path, settings: Any) -> _Plan:
             RC_RESIDUE,
         )
 
-    files = _set_files(set_dir)
-    _check_binding(root, files[_SINGLE][0])
+    _manifest, files = checked_set(root, set_dir)
     _check_space(files, root)
 
     baseline = {name: layout.table_counts(path) for name, (path, _) in files.items()}
@@ -434,7 +444,7 @@ def _restore_into_new_folder(set_dir: Path, settings: Any, *, apply: bool, say: 
     files: dict[str, tuple[Path, str]] = {}
     if not layout.unfinished(root):
         _refuse_used_folder(root)
-        files = _set_files(set_dir)
+        _manifest, files = _set_files(set_dir)
         _check_set_tables(files[_SINGLE][0])
         say(f"사전 점검 통과: 새 폴더={root}, 세트={set_dir.name}")
         say("계획: 임시 복사 -> 판본 epoch 갱신(판본 표가 있을 때) -> 새 식별자 -> 파일 놓기 -> 결속 검증")
@@ -452,7 +462,7 @@ def _restore_into_new_folder(set_dir: Path, settings: Any, *, apply: bool, say: 
                 say(f"끊긴 명령을 마쳤다: {layout.finish_stopped(root)}")
             else:
                 _refuse_used_folder(root)
-                _build_staging(root, files or _set_files(set_dir))
+                _build_staging(root, files or _set_files(set_dir)[1])
                 _refuse_used_folder(root)  # 복사하는 동안 다른 프로세스가 파일을 만들었을 수 있다.
                 layout.place(root, "restore")
             if not layout.detected_single_file(str(root)):
