@@ -10,13 +10,13 @@ import ast
 import inspect
 import json
 import re
-import textwrap
 from pathlib import Path
 
 import pytest
 
 from opencrab.auth import current_principal
 from opencrab.mcp import protocol
+from opencrab.mcp import server as server_module
 from opencrab.mcp import tools as tools_pkg
 from opencrab.mcp.server import INSTRUCTIONS, MCPServer
 
@@ -27,16 +27,16 @@ _NEEDS_USER = {"tools/list", "tools/call"}
 
 def _listed():
     section = _DOC.read_text(encoding="utf-8").split(_HEADING, 1)[1].split("\n## ", 1)[0]
-    return set(re.findall(r"^\| `([^`]+)` \|", section, re.M))
+    return set(re.findall(r"^\| `([^`]+)`", section, re.M))
 
 
 def _served():
-    """Every method name that a dispatcher compares with ``method``."""
+    """Every name or prefix that the server compares with ``method`` (``==``, ``in``, ``method.startswith``)."""
     names = set()
-    for function in (MCPServer._dispatch, MCPServer._dispatch_modern):
-        for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(function)))):
-            if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "method":
-                names |= {c.value for part in node.comparators for c in ast.walk(part) if isinstance(c, ast.Constant)}
+    for node in ast.walk(ast.parse(inspect.getsource(server_module))):
+        subject = node.func if isinstance(node, ast.Call) else node if isinstance(node, ast.Compare) else None
+        if subject is not None and any(isinstance(n, ast.Name) and n.id == "method" for n in ast.walk(subject)):
+            names |= {c.value for c in ast.walk(node) if isinstance(c, ast.Constant)}
     return names
 
 
@@ -69,7 +69,9 @@ def test_only_the_methods_of_the_table_answer(server):
         method
         for method in _served() | {"resources/list", "prompts/list", "logging/setLevel"}
         for modern in (False, True)
-        if "result" in _ask(server, method, modern=modern, name="ontology_query", arguments={})
+        # A prefix in the table stands for each method that starts with it.
+        if "result" in (_ask(server, method + "x" * method.endswith("/"), modern=modern,
+                             name="ontology_query", arguments={}) or {})
     }
     assert answered == _listed()
 
@@ -82,6 +84,8 @@ def test_an_answer_holds_only_the_constants_of_the_server(server):
         "protocolVersion": "2025-03-26", "capabilities": {"tools": {"listChanged": False}},
         "serverInfo": name, "instructions": INSTRUCTIONS,
     }
+    assert _ask(server, "notifications/initialized") == {"jsonrpc": "2.0", "id": 1, "result": None}
+    assert _ask(server, "notifications/initialized", modern=True) is None
     assert _ask(server, "ping")["result"] == {"status": "ok", "server": server._name}
     discover = _ask(server, "server/discover", modern=True)["result"]
     assert discover == {
@@ -89,6 +93,12 @@ def test_an_answer_holds_only_the_constants_of_the_server(server):
         "capabilities": {"tools": {}}, "instructions": INSTRUCTIONS, "ttlMs": protocol.DISCOVER_TTL_MS,
         "cacheScope": "public", "_meta": {protocol.META_SERVER_INFO: name},
     }
+
+
+def test_the_instructions_name_only_the_two_tools_of_the_first_step():
+    """The text is a constant for every caller, so it must not grow into a list of the tools."""
+    named = {name for name in tools_pkg.TOOL_SCHEMAS if name in INSTRUCTIONS}
+    assert named == {"ontology_manifest", "tool_search"}
 
 
 @pytest.mark.parametrize("modern", [False, True], ids=["legacy", "modern"])

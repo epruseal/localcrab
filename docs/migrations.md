@@ -565,7 +565,7 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 - 사전 조건: 데이터 백업이 있다. `STORAGE_MODE`가 `docker`나 `kuzu`이면 8절을, 벡터가 Chroma이면 6절을 먼저 끝낸다.
 - PostgreSQL에 팩을 쓰는 배포: 이 버전부터 한 데이터베이스에 쓰는 `LOCAL_DATA_DIR`은 하나다(#947). 처음 쓴 디렉터리가 주인이 되고 다른 디렉터리의 쓰기는 거부된다. 그 디렉터리의 `data-dir-id` 파일을 보존한다. 컨테이너에서는 `LOCAL_DATA_DIR`을 볼륨에 둔다. 옮기는 방법은 [팩 계약 문서 8절](./pack-contract-layer.md#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)에 있다.
 - 정지 범위: 코드를 바꾸는 동안 서비스를 멈춘다.
-- 명령: 코드를 옮긴 뒤 의존성까지 다시 설치한다. 의존 목록이 바뀌었으므로 `--no-deps`를 쓰지 않는다. PostgreSQL을 쓰면 `".[pg]"`를 설치한다.
+- 명령: 코드를 옮긴 뒤 의존성까지 다시 설치한다. 의존 목록이 바뀌었으므로 `--no-deps`를 쓰지 않는다. PostgreSQL을 쓰면 `".[pg]"`를 설치한다. `crabharness`를 설치했으면 같은 커밋의 것으로 함께 올린다. 하나만 올리면 승격은 저장되지만 과금 기록이 실패한다(#115).
 
 ```bash
 python -m pip install -e .
@@ -862,7 +862,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 | 저장소 루트를 작업 폴더로 띄우고 그 폴더의 `.env`를 쓴다 | 없다. 단, 아래의 두 줄에 해당하는 값이 있는지 본다 |
 | 다른 폴더에서 띄우면서 저장소 루트의 `.env`에 기댄다 | 그 파일의 경로를 `LOCALCRAB_ENV_FILE`에 적거나, 값을 표준 환경 파일이나 서비스의 환경변수로 옮긴다 |
 | `apps/.env`를 쓴다 | 값을 위의 세 곳 가운데 하나로 옮긴다. 이 파일은 더는 읽지 않는다 |
-| `.env`에 `OPENCRAB_BM25_*`나 `OPENCRAB_BACKUP_LOCK_TIMEOUT`처럼 코드가 환경변수로만 읽는 값을 적었다 | 서비스의 환경변수로 옮긴다. `.env`에 적으면 CLI처럼 듣지 않는다 |
+| `.env`에 `EMBED_WINDOW_CHARS`, `OPENCRAB_AUTO_PACK_MIN_SCORE`, `OPENCRAB_BM25_*`, `OPENCRAB_BACKUP_LOCK_TIMEOUT`처럼 코드가 환경변수로만 읽는 값을 적었다 | 서비스의 환경변수로 옮긴다. `.env`에 적으면 CLI처럼 듣지 않고, 경고 없이 기본값을 쓴다 |
 
 - `LOG_LEVEL`, `OPENCRAB_TIER`, `OPENCRAB_CORS_ORIGINS`, `PORT`는 이름과 기본값이 그대로다. 이제 표준 환경 파일에 적어도 REST 앱에 듣는다. 전에 그 파일에 적어 두고 듣지 않던 값이 있으면 시작하기 전에 확인한다.
 - 폐지한 공유 비밀(`OPENCRAB_API_KEY`, `LOCALCRAB_MCP_TOKEN`, `LOCALCRAB_MCP_TOKEN_FILE`)이 `.env`에만 남아 있으면 REST 앱도 이제 시작한다. 이 값은 어디에도 쓰이지 않으므로 지운다. 환경변수에 있으면 지금처럼 시작을 거부한다.

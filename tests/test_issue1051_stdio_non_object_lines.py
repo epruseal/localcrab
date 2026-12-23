@@ -35,7 +35,8 @@ def test_each_line_gets_one_error_and_the_next_request_an_answer(tmp_path, modul
         input="\n".join(sent) + "\n", cwd=tmp_path, capture_output=True, text=True, timeout=180,
         env={**os.environ, "LOCAL_DATA_DIR": str(data), "STORAGE_MODE": "sqlite",
              "PYTHONPATH": str(Path(__file__).resolve().parent.parent),
-             "LOCALCRAB_ENV_FILE": os.devnull, "MCP_PROTOCOL_VERSIONS": versions},
+             "LOCALCRAB_ENV_FILE": os.devnull, "MCP_PROTOCOL_VERSIONS": versions,
+             "PYTHONINTMAXSTRDIGITS": "4300"},
     )
 
     assert done.returncode == 0, done.stderr[-3000:]

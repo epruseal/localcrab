@@ -999,7 +999,7 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
             # its body is modern-era OR it carries a modern version header --
             # a modern header on a legacy body must not slip through as
             # unvalidated legacy traffic (design §4.3.1).
-            modern_http = isinstance(body, dict) and (
+            modern_http = (
                 protocol.is_modern_request(body.get("method"), body.get("params") or {})
                 or request.headers.get("mcp-protocol-version") in protocol.MODERN_VERSIONS
             )
