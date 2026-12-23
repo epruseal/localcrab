@@ -137,6 +137,14 @@ def test_folded_member_top_moves_its_group_once():
     assert len(flat) == len(set(flat))
 
 
+def test_top_that_is_not_in_the_results_is_neither_moved_nor_counted():
+    items = _items("A", "B", "C", "F", "V")
+    out, outside = _reserve_leg_tops(items, ["gone", "F"], ["missing", "V"], 2)
+    # "gone" takes no protected place, so "F" gets it. Only "V" is counted.
+    assert [i["node_id"] for i in out] == ["A", "F", "B", "C", "V"]
+    assert outside == 1
+
+
 def test_limit_zero_and_negative_keep_the_old_slice():
     decoys = _decoys(6)
     legs = dict(

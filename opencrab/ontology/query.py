@@ -1365,8 +1365,8 @@ class HybridQuery:
         # --- Stage 4: Rerank ---
         if use_rerank and result_lists:
             reranker = _get_reranker()()
-            # #482: no cut here. The rerank cap applies after the policy
-            # filter and the fold below, so it counts folded results.
+            # #482: no cut here. The rerank cap applies after the fold
+            # below, so it counts folded results.
             merged = reranker.rerank(question, result_lists, top_k=None)
             rerank_cap: int | None = profile.rerank_limit
         else:

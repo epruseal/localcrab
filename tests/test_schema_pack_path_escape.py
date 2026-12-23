@@ -308,12 +308,11 @@ class TestUninstallMarkerRoundTrip:
 class TestSchemaListingsOmitRefusedNames:
     """A listing must not advertise a stem the name check will refuse.
 
-    ``list_registered_types`` and ``list_registered_actions`` glob their
-    directory and hand back the stem, and that stem goes straight back in as
-    the load argument. Advertising one the check refuses makes the listing
-    claim a schema is registered while the load returns None -- and for
-    actions that silently drops every required-parameter check, because
-    validate_action_params treats a missing schema as "unregistered, allowed".
+    ``list_registered_types`` globs its directory and hands back the stem, and
+    that stem goes straight back in as the load argument. Advertising one the
+    check refuses makes the listing claim a schema is registered while the
+    load returns None -- and ``validate_node_properties`` skips every property
+    check for a type without a schema.
     """
 
     @staticmethod
@@ -624,6 +623,11 @@ class TestLoaderRejectsEscapingNames:
             yaml.safe_dump({"type": "한글타입"}, allow_unicode=True), encoding="utf-8"
         )
         assert loader.load_yaml_schema(schemas, "한글타입") == {"type": "한글타입"}
+
+    def test_load_yaml_schema_raises_on_malformed_yaml(self, tmp_path):
+        (tmp_path / "Broken.yaml").write_text("properties: [unclosed\n", encoding="utf-8")
+        with pytest.raises(yaml.YAMLError):
+            loader.load_yaml_schema(tmp_path, "Broken")
 
     def test_is_pack_installed_treats_unsafe_type_names_as_not_installed(self, packs_env):
         tmp_root, types_dir, packs_dir = packs_env
