@@ -466,8 +466,10 @@ def test_a_vector_table_that_differs_from_the_settings_is_refused(vectors, chang
 
 def test_the_operator_sees_which_setting_differs(vectors, capsys) -> None:
     from opencrab import cli
+    from tests._data_folder import add_empty_content_files
 
     db, _ = vectors
+    add_empty_content_files(db.parent)  # 명령은 등록부를 먼저 연다.
     cfg = _settings(db.parent, vector_backend="sqlite-vec", embed_dim=8)
     assert cli._optional_store(cfg, "vector") is None
     shown = "".join(capsys.readouterr().out.split())

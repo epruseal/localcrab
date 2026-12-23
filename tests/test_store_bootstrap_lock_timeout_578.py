@@ -399,7 +399,9 @@ def test_cli_optional_store_returns_none_on_lock_timeout_and_recovers(tmp_path, 
     안 열려도 명령은 계속"이다. 잠금 시간 초과는 ``SystemExit`` 가 아니라 ``None`` 으로
     끝나야 하고(호출자는 ``None`` 을 "알 수 없음"으로 처리한다), 풀린 뒤에는 가용 스토어다."""
     from opencrab import cli as cli_mod
+    from tests._data_folder import add_empty_content_files
 
+    add_empty_content_files(tmp_path)  # 명령은 등록부를 먼저 연다.
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     get_settings.cache_clear()
     cfg = get_settings()
