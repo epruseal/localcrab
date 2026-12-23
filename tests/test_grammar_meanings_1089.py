@@ -18,6 +18,7 @@ from opencrab.grammar.meanings import (
     PREFIXES,
     RELATION_MEANINGS,
     SPACE_TERMS,
+    GrammarNameError,
     describe_meanings,
 )
 from opencrab.grammar.validator import describe_grammar
@@ -156,10 +157,12 @@ def test_null_is_an_argument_that_is_not_given():
 
 
 @pytest.mark.parametrize("value", [3, True, ["evidence"], {"space": "evidence"}])
-def test_a_value_that_is_not_text_is_an_unknown_name(value):
+def test_a_value_that_is_not_text_is_refused(value):
     refused, is_error = _mcp({"space": value})
-    assert is_error is True
-    assert (refused["error"], refused["allowed"]) == ("unknown_grammar_name", {"space": list(SPACES)})
+    assert is_error is True and "'space' must be string or null" in refused["error"]  # #1148
+    with pytest.raises(GrammarNameError) as caught:
+        describe_grammar(space=value)
+    assert caught.value.payload()["allowed"] == {"space": list(SPACES)}
 
 
 def test_a_relation_is_told_apart_by_its_space_pair():

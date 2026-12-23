@@ -505,17 +505,14 @@ class TestMalformedInputCreatesNothing:
         stack["billing"].on_ingest.assert_not_called()
 
     def test_non_string_pack_id_through_dispatch_writes_nothing(self, stack):
-        from opencrab.mcp.tools import dispatch_tool
+        from opencrab.mcp.tools import ToolArgumentError, dispatch_tool
 
         before = _all_pack_ids(stack["sql"])
-        with patch("opencrab.mcp.tools._get_context", return_value=stack):
-            with principal_scope(ALICE):
-                flagged = dispatch_tool(
-                    "pack_ingest", {"pack_id": None, "nodes": [NODE], "create_if_missing": True}
-                )
-                plain = dispatch_tool("pack_ingest", {"pack_id": None, "nodes": [NODE]})
+        with patch("opencrab.mcp.tools._get_context", return_value=stack), principal_scope(ALICE):
+            for more in ({"create_if_missing": True}, {}):
+                with pytest.raises(ToolArgumentError, match="'pack_id' must be string"):
+                    dispatch_tool("pack_ingest", {"pack_id": None, "nodes": [NODE], **more})
 
-        assert flagged == plain
         assert _all_pack_ids(stack["sql"]) == before
         stack["billing"].on_ingest.assert_not_called()
 
