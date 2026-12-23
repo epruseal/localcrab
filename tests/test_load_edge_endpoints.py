@@ -9,11 +9,15 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from types import SimpleNamespace
+
 import pytest
 
 from opencrab.auth import principal_scope
 from opencrab.pack import load as pack_load
 from opencrab.stores._pg_uow import RollbackOnlyError
+from opencrab.stores.sql_store import shared_write_unit
 from tests._version_env import law_item
 from tests.test_load_receipts import _open, _record, five, load, versions  # noqa: F401 -- fixtures
 from tests.test_single_incremental_load import OTHER, PACK, _edge, _node
@@ -51,6 +55,14 @@ def test_an_input_edge_to_an_anchor_outside_the_node_input_is_kept(load):  # noq
     counts, left = _round(load, pair, [kept, _edge("e3", ANCHOR, "a2")])
     assert counts == (2, 0, 0)
     assert {("a1", "cites", ANCHOR), (ANCHOR, "cites", "a2")} <= set(left) and ("a1", "cites", "a2") not in left
+
+
+def test_sqlite_keeps_an_edge_to_an_anchor_whose_id_has_a_nul(five):  # noqa: F811
+    anchor, pair = "dataset:x\x00y", [_node("a1"), _node("a2")]
+    edges = [_edge("e1", "a1", anchor), _edge("e2", "a1", "a2")]
+    assert _round(five, [*pair, _node(anchor, node_type="Dataset")], edges)[0] == (2, 0, 0)
+    counts, left = _round(five, pair, edges)
+    assert counts == (2, 0, 0) and ("a1", "cites", anchor) in left
 
 
 @pytest.mark.parametrize("target", ["revision", "logical"])
@@ -114,6 +126,15 @@ def test_a_node_whose_new_space_was_not_stored_keeps_its_edges(load, monkeypatch
     assert ("a1", "cites", "moved") in left and ("a1", "cites", "a2") not in left
 
 
+def test_a_node_that_moved_takes_its_edges_to_the_new_relation(load):  # noqa: F811
+    edges = [_edge("e1", "a1", "moved"), _edge("e2", "a1", "a2")]
+    assert _round(load, [_node("a1"), _node("a2"), _node("moved")], edges)[0] == (2, 0, 0)
+    nodes = [_node("a1"), _node("a2"), _node("moved", space="evidence", node_type="Evidence")]
+    counts, left = _round(load, nodes, edges)
+    assert counts == (2, 0, 0)
+    assert ("a1", "derived_from", "moved") in left and ("a1", "cites", "moved") not in left
+
+
 def test_the_direction_follows_the_stored_spaces(load):  # noqa: F811
     """`SUPPORTS`는 claim에서 evidence로 가면 뒤집힌다."""
     ends = [_node("dataset:claim", space="claim", node_type="Claim"),
@@ -139,24 +160,41 @@ def test_an_old_edge_to_a_node_of_another_pack_is_kept_and_a_new_one_is_refused(
 # ───────────────────── 정하지 못하면 멈춘다 ─────────────────────
 
 
-def _without_space(load, node_id):  # noqa: F811
-    load.env.graph.upsert_node("Dataset", node_id, {"pack_id": PACK, "title": "t"})
-    assert not load.env.graph.get_nodes_by_id(node_id)[0].get("space")
+def _without_space(load, node_id, label="CITES"):  # noqa: F811
+    """공간 없는 노드와 그 노드로 가는 엣지를 적재기를 거치지 않고 둔다."""
+    env, shared = load.env, getattr(load.env, "shared", None)
+    with nullcontext() if shared is None else shared_write_unit(env.sql):
+        if shared is not None:
+            shared.validate_pack_writes({PACK: shared.pack_incarnation(PACK)})
+            shared._uow.requested_pack = PACK
+        env.graph.upsert_node("Dataset", node_id, {"pack_id": PACK, "title": "t"})
+        env.graph.upsert_edge("Document", "a1", "cites", "Dataset", node_id, {"pack_id": PACK, "source_label": label})
+    assert not env.graph.get_nodes_by_id(node_id)[0].get("space")
 
 
-def test_a_stored_endpoint_without_a_space_stops_the_load(five):  # noqa: F811
+def test_a_stored_endpoint_without_a_space_stops_the_load(load):  # noqa: F811
     pair = [_node("a1"), _node("a2")]
-    assert five.nodes(pair) == (2, 0, 0)
-    _without_space(five, ANCHOR)
-    five.env.graph.upsert_edge("Document", "a1", "cites", "Dataset", ANCHOR,
-                               {"pack_id": PACK, "source_label": "CITES"})
+    assert load.nodes(pair) == (2, 0, 0)
+    _without_space(load, ANCHOR)
     edges = [_edge("e1", "a1", "a2"), _edge("e2", "a1", ANCHOR)]
     with pytest.raises(pack_load.EdgeEndpointUnresolvedError, match=ANCHOR):
-        _round(five, pair, edges)
-    assert ("a1", "cites", ANCHOR) in five.live()["edges"]
+        _round(load, pair, edges)
+    assert ("a1", "cites", ANCHOR) in load.live()["edges"]
     # 노드 입력이 공간을 말하면 적재가 끝까지 간다.
-    counts, left = _round(five, [*pair, _node(ANCHOR, node_type="Dataset")], edges)
+    counts, left = _round(load, [*pair, _node(ANCHOR, node_type="Dataset")], edges)
     assert counts == (2, 0, 0) and ("a1", "cites", ANCHOR) in left
+
+
+@pytest.mark.parametrize("space", ["", None, "nowhere"])
+def test_an_input_that_gives_no_real_space_stops_the_load_too(five, space):  # noqa: F811
+    """빈 공간으로 관계를 풀면 `MENTIONS`가 다른 관계가 되어 마감이 저장된 `cites`를 지운다."""
+    pair = [_node("a1"), _node("a2")]
+    assert five.nodes(pair) == (2, 0, 0)
+    _without_space(five, ANCHOR, "MENTIONS")
+    edges = [dict(_edge("e1", "a1", ANCHOR), label="MENTIONS"), _edge("e2", "a1", "a2")]
+    with pytest.raises(pack_load.EdgeEndpointUnresolvedError):
+        _round(five, [*pair, _node(ANCHOR, node_type="Dataset", space=space)], edges)
+    assert ("a1", "cites", ANCHOR) in five.live()["edges"]
 
 
 def _fail_reads_of(monkeypatch, graph, node_id):
@@ -178,15 +216,18 @@ def test_a_failed_read_of_an_endpoint_stops_the_load(load, monkeypatch):  # noqa
     assert ("a1", "cites", "a2") in load.live()["edges"]
 
 
-def test_a_failed_read_spoils_the_unit_that_the_caller_opened(load, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize(("why", "error"), [("read", OSError), ("space", pack_load.EdgeEndpointUnresolvedError)])
+def test_a_stopped_load_spoils_the_unit_that_the_caller_opened(load, monkeypatch, why, error):  # noqa: F811
     """호출자가 예외를 잡아도 앞선 엣지만 커밋되지 않는다."""
     if getattr(load.env, "uow", None) is None:
         pytest.skip("PostgreSQL only")
-    assert load.nodes([_node("a1"), _node("a2"), _node("a3")]) == (3, 0, 0)
-    _fail_reads_of(monkeypatch, load.env.graph, "a3")
+    assert load.nodes([_node("a1"), _node("a2")]) == (2, 0, 0)
+    _without_space(load, ANCHOR)
+    if why == "read":
+        _fail_reads_of(monkeypatch, load.env.graph, ANCHOR)
     with pytest.raises(RollbackOnlyError), load.env.uow.unit_of_work():
-        with pytest.raises(OSError, match="injected"):
-            load.edges([_edge("e1", "a1", "a2"), _edge("e2", "a1", "a3")])
+        with pytest.raises(error):
+            load.edges([_edge("e1", "a1", "a2"), _edge("e2", "a1", ANCHOR)])
     assert ("a1", "cites", "a2") not in load.live()["edges"]
 
 
@@ -194,8 +235,8 @@ def test_a_failed_read_spoils_the_unit_that_the_caller_opened(load, monkeypatch)
 
 
 class _Rows:
-    def __init__(self, **rows):
-        self.rows, self.asked = rows, []
+    def __init__(self, dialect="sqlite", **rows):
+        self._dialect, self.rows, self.asked = SimpleNamespace(name=dialect), rows, []
 
     def get_nodes_by_id(self, node_id):
         self.asked.append(node_id)
@@ -231,7 +272,7 @@ def test_a_stored_endpoint_that_gives_no_space_is_an_error(rows):
 
 @pytest.mark.parametrize("node_id", ["", "a\x00", "\ud800", 5, None])
 def test_an_id_that_no_store_can_hold_is_not_asked_for(node_id):
-    graph = _Rows()
+    graph = _Rows("postgres")
     assert pack_load._endpoint_reader(graph, {})(node_id) is None
     assert pack_load._endpoint_reader(graph, {node_id: ("resource", "Document")})(node_id) == ("resource", "Document")
     assert graph.asked == []
