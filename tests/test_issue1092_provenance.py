@@ -569,9 +569,11 @@ def test_a_fork_and_a_move_do_not_make_the_old_pack_an_address():
     assert json.loads(_retag(json.dumps(kept), "manual", "copy"))["source_doc"] == "docs/a.md"
     for name in provenance.ADDRESS_NAMES:
         row = {"pack_id": "manual", name: "manual"}
-        for after in (remap_props(row, {}, src_pack="manual", dst_pack="copy")[0],
-                      json.loads(_retag(json.dumps(row), "manual", "copy"))):
-            assert after[name] == "copy" and provenance.read(after, "copy") is None
+        copied = remap_props(row, {}, src_pack="manual", dst_pack="copy")[0]
+        assert copied[name] == "copy" and provenance.read(copied, "copy") is None
+        # 이동은 행의 id를 바꾸지 않는다. 행을 가리킬 수 있는 이름은 그대로 둔다.
+        moved = json.loads(_retag(json.dumps(row), "manual", "copy"))
+        assert moved == {"pack_id": "copy", name: "manual" if name in ("source_id", "source_key", "sourceKey") else "copy"}
 
 
 def test_the_vector_row_keeps_only_this_object():
