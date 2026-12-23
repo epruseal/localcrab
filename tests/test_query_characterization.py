@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.query import (
     HybridQuery,
     QueryResult,
@@ -153,7 +154,7 @@ class TestBm25WorkerError:
         finally:
             hybrid.shutdown_bm25()
 
-    def test_bm25_search_exception_returns_empty_list(self) -> None:
+    def test_bm25_search_exception_is_a_failed_leg(self) -> None:
         doc_store = MagicMock()
         doc_store.available = True
         doc_store.list_nodes = MagicMock(side_effect=RuntimeError("boom"))
@@ -161,10 +162,9 @@ class TestBm25WorkerError:
         try:
             # pack_ids must be non-empty here -- an empty scope short-circuits
             # to [] before list_nodes() is ever called (see _bm25_search's
-            # `if not pack_ids: return []` guard), which would make this
-            # assertion pass without ever exercising the exception path this
-            # test is about.
-            assert hybrid._bm25_search("q", spaces=None, limit=5, pack_ids=["pack-a"]) == []
+            # `if not pack_ids: return []` guard).
+            with pytest.raises(LegFailedError, match="the keyword search failed"):
+                hybrid._bm25_search("q", spaces=None, limit=5, pack_ids=["pack-a"])
         finally:
             hybrid.shutdown_bm25()
 
@@ -309,19 +309,19 @@ class TestBm25ProbeFingerprint:
 
 
 class TestVectorSearchDoubleFailure:
-    def test_both_primary_and_fallback_raise_returns_empty(self) -> None:
+    def test_both_primary_and_fallback_raise_is_a_failed_leg(self) -> None:
         """Server-side where AND the wider post-filter fallback both raise ->
-        caught by the outer except, degrades to an empty result (not a crash)."""
+        the leg says that it could not search (#1128)."""
         vector = MagicMock()
         vector.available = True
         vector.query = MagicMock(side_effect=RuntimeError("boom"))
         graph = MagicMock()
         graph.available = False
         hybrid = HybridQuery(vector, graph)
-        results = hybrid._vector_search(
-            "x", spaces=None, limit=5, pack_ids=["pack-a"], include_unpackaged=False
-        )
-        assert results == []
+        with pytest.raises(LegFailedError, match="vector: the search failed"):
+            hybrid._vector_search(
+                "x", spaces=None, limit=5, pack_ids=["pack-a"], include_unpackaged=False
+            )
         assert vector.query.call_count == 2
 
     def test_fallback_drops_orphan_hits_when_include_unpackaged_false(self) -> None:
