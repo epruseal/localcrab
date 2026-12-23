@@ -125,7 +125,7 @@
 
 ### 7.2 논리 대상과 판본 키
 
-- 기존 노드를 논리 대상으로 쓸 때: `target.logical_id`에 기존 노드 id를 적는다. 그 노드가 같은 팩에 있어야 한다(S-14). `space`와 `node_type`을 함께 적고 저장된 값과 다르면 거부한다(`logical_target_mismatch`). 판본 쓰기는 논리 대상 노드의 속성을 바꾸지 않는다. 판본과 무관한 속성은 기존 `ontology_add_node`로 고친다.
+- 기존 노드를 논리 대상으로 쓸 때: `target.logical_id`에 기존 노드 id를 적는다. 그 노드가 같은 팩에 있어야 한다(S-14). `space`와 `node_type`을 함께 적고 저장된 값과 다르면 거부한다(`logical_target_mismatch`). 판본 쓰기는 논리 대상 노드의 속성을 바꾸지 않는다. `target.properties`에 적은 값이 저장된 것과 다르면 응답의 `warnings`가 그 속성의 이름을 알린다(#1170). 저장된 노드의 속성을 바꾸는 공개 도구는 없다. 팩 파일에서 온 노드는 파일을 고쳐 증분 적재한다.
 - 새 판본 대상: `target.logical_id`, `space`, `node_type`, `properties`를 적는다. 노드가 없으면 같은 트랜잭션에서 만든다. id는 예약 접두사(W-07)를 쓰지 못한다. `properties`에는 팩 이름 태그 `source`와 정체 키(`id`, `node_id`, `pack_id`, `space`)를 적지 못한다(W-12, `invalid_request`). 같은 묶음의 여러 항목이 같은 새 대상을 선언하면 `space`, `node_type`과 `properties`의 정규 JSON 바이트가 모두 같아야 한다. 다르면 묶음 순서와 무관하게 거부한다(`logical_target_mismatch`).
 - 새 사건 대상(W-10): `target.event_key`를 적고 `logical_id`는 적지 않는다. 서버가 `"evt:"`와 `sha256(b"opencrab.issue808.event.v1\0" + canonical_json_bytes({"source_key": ..., "event_key": ...}))`의 앞 32자리로 id를 만든다. `pack_id`는 입력에 넣지 않는다. 그래서 이동이 id를 바꾸지 않는다. 다른 팩이 같은 출처 키와 사건 키를 쓰면 같은 id가 나오므로 기존 소유 검사가 거부한다(#807 모델 10.1절). 사건 키가 없으면 거부한다(`event_key_required`). 내용 digest나 도착 순번으로 사건 키를 대신하지 않는다. 같은 사건의 본문 정정이 새 사건이 되기 때문이다.
 - 축 종류: 첫 기록이 `target.axis_kind`(`valid` 또는 `event`)를 정한다. 뒤 항목의 값이 다르면 거부한다(`axis_kind_conflict`).
@@ -536,6 +536,8 @@
 ```
 
 모든 항목이 `unchanged`이면 `seq`와 `recorded_at`은 `null`이다.
+
+저장된 논리 대상의 속성이 `target.properties`와 다르면 `warnings`(글자 목록)가 더 있다(#1170). 값은 싣지 않고 이름만 적는다. `dry_run`도 같다. 다르지 않으면 이 키가 없다. 팩별 적재기에는 이 경고가 없다. 그 팩의 속성은 노드 파일이 정한다.
 
 오류 이름은 아래로 확정한다. #807 모델 11절의 이름은 그대로 쓴다.
 

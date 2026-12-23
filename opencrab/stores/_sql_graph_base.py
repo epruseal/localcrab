@@ -116,6 +116,7 @@ from opencrab.common.graph_identity import (
     canonical_receipt_bytes,
     decode_raw_properties,
     is_valid_node_type_label,
+    node_conflict,
     normalize_edge_properties,
     parse_properties_object,
     plan_sha256,
@@ -738,7 +739,9 @@ class _SqlGraphStoreBase(abc.ABC):
             except (TypeError, ValueError):
                 stored_digest = ""
             if stored_digest != digest:
-                raise NodeIdentityConflict(f"node identity conflict: {node_id}")
+                raise node_conflict(
+                    node_id, (stored_type, stored_space or stored_props.get("space"), stored_props), (node_type, space_id, props),
+                )
             if operation != "created":
                 operation = "idempotent"
             if return_receipt:

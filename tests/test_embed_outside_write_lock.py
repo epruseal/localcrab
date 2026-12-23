@@ -489,7 +489,7 @@ def test_a_node_that_the_graph_refuses_does_not_embed(dep):
     assert dep.mcp("ontology_add_node", **make_node())["stores"]["graph"] == "ok"
     dep.embedder.calls.clear()
     out = dep.mcp("ontology_add_node", **make_node(properties={"title": "another title"}))
-    assert out["error"] == "node identity conflict: n-1" and dep.embedder.calls == []
+    assert "n-1: this pack already has this node; these properties differ: " in out["error"] and dep.embedder.calls == []
 
 
 @pytest.mark.parametrize("failing, attempts", [(1, 2), (2, 1)])

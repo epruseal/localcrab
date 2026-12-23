@@ -517,7 +517,8 @@ def test_store_mutation_methods_on_version_rows_are_refused_by_db_triggers(env):
         except Exception as exc:  # noqa: BLE001 -- 거부 이름만 본다.
             outcome[name] = "refused" if any(word in repr(exc) or word in str(exc.__cause__) for word in (
                 "version_content_immutable", "version_history_immutable", "version_owner_mismatch",
-                "derived_protection_rejected", "reserved_id", "node identity conflict")) else repr(exc)
+                "derived_protection_rejected", "reserved_id", "node identity conflict",
+                "this pack already has this node")) else repr(exc)
         assert snapshot() == first, name
     # 모든 시도가 거부로 끝나고 행은 그대로다. 그래프 노드 갱신은 저장소의 식별 검사가 먼저 거부한다. 같은 갱신의
     # 직접 SQL은 W-T17이 트리거 거부로 고정한다.

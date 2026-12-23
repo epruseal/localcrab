@@ -110,7 +110,10 @@ def _plan_add_node(
 @tool(
     "ontology_add_node",
     {
-        "description": "Add or update a node in the MetaOntology graph. A new Claim cannot have the status promoted.",
+        "description": (
+            "Add a node to the MetaOntology graph. The same content again is a success. A stored node with "
+            "other content is refused and does not change. A new Claim cannot have the status promoted."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -151,7 +154,10 @@ def ontology_add_node(
     pack_id: str | None = None,
 ) -> dict[str, Any]:
     """
-    Add or update a node in the MetaOntology graph.
+    Add a node to the MetaOntology graph.
+
+    The same content again is a success. When the pack already has the node with other
+    content, ``error`` names the properties that differ and the node does not change (#1170).
 
     Parameters
     ----------

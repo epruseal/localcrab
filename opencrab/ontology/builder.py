@@ -29,6 +29,7 @@ from opencrab.common.graph_identity import (
     GraphWriteUnavailable,
     NodeIdentityConflict,
     canonical_edge_digest,
+    node_conflict,
     normalize_edge_properties,
     prepare_node,
 )
@@ -175,22 +176,30 @@ def validate_node_input(
     return props
 
 
-def node_write_conflicts(
+def node_write_conflict(
     graph: Any, node_type: str, node_id: str, props: dict[str, Any], space: str
-) -> bool:
-    """그래프가 이 노드를 신원 충돌로 거부할지 임베딩하기 전에 읽어 본다(#331).
+) -> NodeIdentityConflict | None:
+    """그래프가 이 노드를 신원 충돌로 거부하면 그 예외다. 임베딩하기 전에 읽어 본다(#331).
 
-    읽기로 판정할 수 없으면 거짓이다. 판정은 그래프 쓰기가 다시 한다.
+    읽기로 판정할 수 없으면 ``None``이다. 판정은 그래프 쓰기가 다시 한다.
     """
     if graph is None or not graph.available:
-        return False
+        return None
     try:
         # 쓰기를 받지 않는 그래프는 그 이유를 먼저 알린다. 그 오류는 그래프 쓰기가 낸다.
         graph._require_write_available()
         stored = graph.get_node_digest(node_id)
-        return isinstance(stored, str) and stored != prepare_node(node_type, node_id, props, space)[3]
+        node_type, props, space, digest = prepare_node(node_type, node_id, props, space)
+        if not isinstance(stored, str) or stored == digest:
+            return None
     except Exception:  # noqa: BLE001 -- 그래프 쓰기가 같은 오류를 정해진 자리에서 낸다.
-        return False
+        return None
+    try:
+        [row] = graph.get_nodes_by_id(node_id)
+        stored_type = row.pop("node_type")
+        return node_conflict(node_id, (stored_type, row.get("space"), row), (node_type, space, props))
+    except Exception:  # noqa: BLE001 -- 다른 점을 읽지 못해도 거부는 같다.
+        return NodeIdentityConflict(f"node identity conflict: {node_id}")
 
 
 @dataclass(frozen=True)
@@ -262,7 +271,12 @@ class OntologyBuilder:
         _vector_hold: str | None = None,
     ) -> dict[str, Any]:
         """
-        Add or update a node in all stores.
+        Add a node in all stores.
+
+        The same content again is a success and completes a store that an earlier call
+        missed. A stored node with other content is refused with ``NodeIdentityConflict``
+        and does not change (#1170). The pack loader replaces one with
+        ``_expected_current_digest``.
 
         ``origin="server"`` is for replaying data this server previously wrote
         -- the pack loader restoring its own dump. A dump can carry an
@@ -494,10 +508,10 @@ class OntologyBuilder:
             raise identity_rejection("node", node_id, reason)
 
         embeds = write_vector and not _atomic_inner and self._vec is not None and self._vec.available
-        if embeds and _expected_current_digest is None and node_write_conflicts(
-            self._graph, node_type, node_id, props, space
+        if embeds and _expected_current_digest is None and (
+            conflict := node_write_conflict(self._graph, node_type, node_id, props, space)
         ):
-            raise NodeIdentityConflict(f"node identity conflict: {node_id}")
+            raise conflict
         from opencrab.ontology.bm25 import _node_text
 
         text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})

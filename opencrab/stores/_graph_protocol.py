@@ -75,7 +75,9 @@ class GraphStore(Protocol):
         *,
         return_receipt: bool = False,
     ) -> dict[str, Any] | NodeWriteReceipt:
-        """Create or update one node; returns its stored properties dict.
+        """Create one node, or confirm that the same node is stored; returns its stored properties dict.
+
+        A stored node with other content is refused with ``NodeIdentityConflict`` and does not change.
 
         The returned dict always contains at least ``{"id": node_id, **properties}``.
         The dedicated space column is merged into the returned shape.

@@ -240,6 +240,9 @@ class _Planner:
         self.batch_targets = {it.logical_id for it in batch.items if it.op == "record"}
         # fork 사본 재입력 검사를 마친 논리 대상 id.
         self.fork_checked: set[str] = set()
+        # 저장된 논리 대상의 속성이 보낸 것과 다르다는 경고(#1170). 같은 말은 한 번만 적는다. 적재기에는 없다.
+        # 적재기의 팩은 노드 파일이 속성을 정하고, 증분 적재가 그 값을 쓴다.
+        self.warnings: dict[str, None] = {}
 
     # 참조 해석 --------------------------------------------------------------
 
@@ -317,12 +320,13 @@ class _Planner:
         node = conn.execute("SELECT node_type, space_id, properties FROM graph_nodes WHERE node_id = ?",
                             (item.logical_id,)).fetchone()
         if node is not None:
-            from opencrab.common.graph_identity import parse_properties_object
+            from opencrab.common.graph_identity import different_properties, parse_properties_object
 
             try:
-                owner = parse_properties_object(node[2]).get("pack_id")
+                kept = parse_properties_object(node[2])
             except Exception:  # noqa: BLE001
-                owner = None
+                kept = {}
+            owner = kept.get("pack_id")
             if owner != self.pack:
                 from opencrab.pack.write_gate import identity_reject_message
 
@@ -331,6 +335,10 @@ class _Planner:
             if node[0] != item.node_type or node[1] != item.space:
                 raise VersionWriteError("logical_target_mismatch", item=i, version_id=item.version_id,
                                         detail="space or node_type differs from the stored target node")
+            sent = (item.target_properties or {}) if self.channel != "loader" else {}
+            if names := different_properties(kept, sent, sent):
+                self.warnings[f"{item.logical_id}: a version write does not change the properties of a stored target; "
+                              f"these differ from target.properties: {names}"] = None
         if stored is not None:
             if stored[0] != self.pack:
                 raise VersionWriteError("version_owner_mismatch", item=i, version_id=item.version_id,
@@ -725,7 +733,11 @@ def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any, channel: st
             entry["result"] = exc.error
             entry["detail"] = exc.detail
         items.append(entry)
-    return {"dry_run": True, "epoch": planner.epoch, "items": items}
+    return {"dry_run": True, "epoch": planner.epoch, "items": items, **_warned(planner)}
+
+
+def _warned(planner: _Planner) -> dict[str, list[str]]:
+    return {"warnings": list(planner.warnings)} if planner.warnings else {}
 
 
 def start_incarnation(pack_id: str, *, graph: Any, docs: Any, vec: Any, sql: Any) -> str | int:
@@ -870,7 +882,8 @@ def _write(conn: sqlite3.Connection, batch: Batch, stores: _Stores, principal: A
                   "result": p.result} for p in plans]
     changing = [p for p in plans if p.result != "unchanged"]
     if not changing:
-        return {"epoch": planner.epoch, "seq": None, "recorded_at": None, "items": items_out}
+        return {"epoch": planner.epoch, "seq": None, "recorded_at": None, "items": items_out,
+                **_warned(planner)}
     seq = planner.last_seq + 1
     conn.execute("UPDATE record_clock SET last_seq = ? WHERE id = 1", (seq,))
     pack = batch.pack_id
@@ -928,4 +941,5 @@ def _write(conn: sqlite3.Connection, batch: Batch, stores: _Stores, principal: A
     record_pack_write(stores.sql, pack, ingested=True)
     if _before_commit_hook is not None:
         _before_commit_hook(conn)
-    return {"epoch": planner.epoch, "seq": seq, "recorded_at": _iso(recorded_us), "items": items_out}
+    return {"epoch": planner.epoch, "seq": seq, "recorded_at": _iso(recorded_us), "items": items_out,
+            **_warned(planner)}
