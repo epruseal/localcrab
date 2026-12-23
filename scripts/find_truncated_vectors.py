@@ -34,7 +34,6 @@ from typing import Any
 import numpy as np
 
 from opencrab.stores import resilient_embedding
-from opencrab.stores._embedding_utils import EMBEDDING_FUNCTION_NAME
 from opencrab.stores._graph_common import IDENT_RE
 from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
 
@@ -140,9 +139,6 @@ class _Checked:
             if not abs(norm - 1.0) < 1e-3:  # NaN도 여기에 걸린다
                 raise ValueError("응답이 쓸 수 있는 벡터가 아니다")
         return vectors
-
-    def name(self) -> str:
-        return EMBEDDING_FUNCTION_NAME
 
 
 REMOTE_FAILED = "원격 임베딩이 실패했다. 폴백을 쓰지 않고 멈춘다. 같은 명령으로 이어서 할 수 있다"
