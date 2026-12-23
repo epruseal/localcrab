@@ -271,9 +271,9 @@ class _SqliteConnMixin:
         — "예외를 삼킨다"는 없이 불변식만 강화하는 변경이라 폭넓은 예외 포착의
         일반적 위험(에러 은폐)이 적용되지 않는다.
 
-        rollback() 자체가 실패할 가능성(디스크 오류 등)은 별개로 대비한다: 그 경우도
-        try/except로 감싸 로그만 남기고 원래 예외를 그대로 재던진다 — rollback 실패로
-        원래 예외가 가려지면 호출자는 배치가 왜 실패했는지 영영 알 수 없게 된다.
+        rollback() 자체가 실패할 가능성(디스크 오류 등)은 ``_abort_tx``가 맡는다: 원래 예외를
+        그대로 재던지고, 되돌리지 못한 커넥션은 버린다. 남겨 두면 다음 쓰기가 실패한 쓰기까지
+        커밋하고, 쥐고 있는 쓰기 잠금이 다른 커넥션을 막는다(#1066).
 
         commit 성공 뒤, 위 try/except BaseException 블록을 완전히 벗어난 자리에서
         ``_checkpoint_if_wal_large()`` 를 호출한다(이슈 #94). 그 자리를 고른 이유는
@@ -321,13 +321,7 @@ class _SqliteConnMixin:
                 yield conn
                 conn.commit()
             except BaseException:
-                try:
-                    conn.rollback()
-                except BaseException as rollback_exc:
-                    logger.error(
-                        "%s._tx: rollback failed (original exception still raised): %s",
-                        type(self).__name__, rollback_exc,
-                    )
+                self._abort_tx(conn)
                 raise
             self._checkpoint_if_wal_large(conn)
 
@@ -351,16 +345,17 @@ class _SqliteConnMixin:
             raise
 
     def _abort_tx(self, conn: Any) -> None:
-        """Roll back. Drop the connection when that fails, so no later read joins the transaction."""
-        try:
-            conn.rollback()
-        except BaseException as exc:  # noqa: BLE001 -- the caller raises the first error
-            logger.warning("rollback failed: %s", type(exc).__name__)
-        try:
-            if not conn.in_transaction:
-                return  # An interrupted rollback can also end the transaction.
-        except sqlite3.ProgrammingError:
-            return  # ``close`` closed the connection. A closed store must not open a new one.
+        """Roll back. Drop the connection when that fails, so nothing later joins the transaction."""
+        for _ in range(2):  # An interrupt can stop the first rollback.
+            try:
+                conn.rollback()
+            except BaseException as exc:  # noqa: BLE001 -- the caller raises the first error
+                logger.warning("%s: rollback failed: %s", type(self).__name__, type(exc).__name__)
+            try:
+                if not conn.in_transaction:
+                    return  # An interrupted rollback can also end the transaction.
+            except sqlite3.ProgrammingError:
+                return  # ``close`` closed the connection. A closed store must not open a new one.
         if self._private_db:
             return  # The data exists only on this connection.
         self._drop_stuck_conn(conn)
