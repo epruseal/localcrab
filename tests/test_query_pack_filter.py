@@ -426,6 +426,7 @@ def test_51_builder_writes_space_into_vector_metadata() -> None:
     graph.get_node.return_value = None
     graph.get_nodes_by_id.return_value = []
     docs = MagicMock(available=False)
+    docs.get_source.return_value = None  # #1165: a source with this id would own the vector.
     from tests._pack_fixtures import ensure_test_user
 
     sql = SQLStore("sqlite:///:memory:")

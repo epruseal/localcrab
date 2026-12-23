@@ -122,6 +122,9 @@ REFERENCE_KEYS = ("node_id", "source_id", "document_id", "source", "id")
 OWNER_KEYS = ("user_id", "owner_id")
 
 
+_FORK_SALT_TAIL = re.compile(re.escape(REMAP_SEP) + "[0-9a-f]{" + str(FORK_SALT_BYTES * 2) + r"}\Z")
+
+
 def new_salt() -> str:
     """fork 호출 하나당 salt 하나. 12-hex, 암호학적으로 예측 불가능하다.
 
@@ -135,6 +138,17 @@ def new_salt() -> str:
 def remap_id(old: str, salt: str) -> str:
     """콘텐츠 id 재매핑(규칙 1). 결정적 — 같은 `(old, salt)` 는 항상 같은 값."""
     return f"{old}{REMAP_SEP}{salt}"
+
+
+def ids_before_forks(node_id: str) -> list[str]:
+    """이 id와, 끝에 붙은 fork의 salt를 하나씩 뗀 id. 벡터의 글에는 이 가운데 하나가 있다(#1165).
+
+    fork는 벡터를 다시 만들지 않고 글까지 복사한다. 복사한 노드를 다른 팩으로 옮겨도 id와 글은 그대로다.
+    """
+    ids = [node_id]
+    while (cut := _FORK_SALT_TAIL.search(ids[-1])) and cut.start():
+        ids.append(ids[-1][:cut.start()])
+    return ids
 
 
 # #470, #488: suffix of the TextUnit id that stores text rejected because the

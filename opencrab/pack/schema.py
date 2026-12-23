@@ -64,6 +64,26 @@ CHUNK_STRUCT_KEYS: frozenset[str] = frozenset({
     "source_type", "created_at", "metadata",
 })
 
+# 적재기가 `label`, `source_id`, `target_id`가 없을 때 대신 읽는 엣지 행의 이름.
+EDGE_KEY_ALIASES: dict[str, str] = {"relation": "label", "from_id": "source_id", "to_id": "target_id"}
+
+
+def unread_edge_fields(row: Mapping[str, Any]) -> list[str]:
+    """적재기가 저장하지 않고 버리는 엣지 행의 최상위 필드(#1168). 적재 요약과 게이트 ``dangling``이 함께 쓴다.
+
+    별명은 대신 읽은 때와 본래 이름의 값과 같을 때 버린 것이 아니다."""
+    def read(key) -> bool:
+        own = row.get(EDGE_KEY_ALIASES[key]) if key in EDGE_KEY_ALIASES else None
+        return key in EDGE_STRUCT_KEYS or key in EDGE_KEY_ALIASES and (not own or own == row[key])
+
+    return sorted(key for key in row if not read(key))
+
+
+def unread_chunk_fields(row: Mapping[str, Any]) -> list[str]:
+    """적재기가 저장하지 않고 버리는 청크 행의 최상위 필드(#1168)."""
+    return sorted(key for key in row if key not in CHUNK_STRUCT_KEYS)
+
+
 # 노드 props 가 덮어써서는 안 되는 최상위 필드.
 #
 # ``id``/``workspace_id``: 덮이면 nodes.jsonl 에 유령 id 가 실리는데 생산자의 내부
@@ -73,6 +93,7 @@ CHUNK_STRUCT_KEYS: frozenset[str] = frozenset({
 #
 # ``source_type`` 은 일부러 뺀다. 팩 기본값을 노드별로 덮는 것이 의도된 기능이고
 # (생성본을 self-authored 로 구분하는 등) 내부 장부가 참조하지 않아 안전하다.
+# 덮은 값은 파일에만 있다. 적재기는 저장하지 않는다(#1167).
 RESERVED_NODE_KEYS: frozenset[str] = frozenset({
     "id", "workspace_id", "label", "node_type", "space", "created_at",
 })

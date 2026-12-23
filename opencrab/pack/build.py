@@ -63,6 +63,13 @@ __all__ = [
 DEFAULT_OUT_ROOT: str | None = None
 
 
+def _means_evidence(label, space):
+    """이 공간에서 적은 라벨이 근거를 가리킨다는 뜻인가."""
+    label = str(label)
+    return label.upper() in ('SUPPORTED_BY', 'HAS_EVIDENCE') or resolve_edge(label, space, 'evidence')[1] in (
+        'evidenced_by', 'supports', 'cites')
+
+
 class Pack:
     def __init__(self, slug, title, source_type='reference-public', out_root=None):
         # 출력 루트 결정 순서: 인자 > PACK_OUT_ROOT env > 호스트 주입 기본값.
@@ -88,7 +95,10 @@ class Pack:
         self._evidx = {}
         self._space = {}                 # id → space (grammar 정합화용)
         self._ev_of = {}                 # resource id → [evidence id] (traceability 리타겟용)
-        self._eskip = Counter()          # 정합 불가로 드롭된 엣지 (raw_label, ss, ts)
+        self._calls = []                 # edge() 호출과 그 호출이 만든 엣지
+        self._aimed = set()              # 근거가 없을 때 추적 엣지가 가리킨 resource id
+        self._late = False               # 그런 resource에 근거가 생겨 엣지를 다시 놓아야 하는가
+        self._eskip = Counter()          # 정합 불가로 드롭된 엣지 (raw_label, ss, ts). 호출자가 적은 쌍이다
 
     def uid(self, *p):
         return str(uuid.uuid5(_NS, ':'.join([self.slug] + [str(x) for x in p])))
@@ -110,8 +120,8 @@ class Pack:
         validate_node_props(nid, p)
         self._nid.add(nid)
         self._space[nid] = space
-        # source_type은 최상위 구조 필드다. pop해서 중첩에 중복 기록되지 않게 한다
-        # (남겨두면 라이브 노드에 의미 없는 중복 키가 생긴다).
+        # source_type은 파일의 최상위 구조 필드다. 적재기는 최상위의 값을 저장하지 않으므로 저장소에서는 이 값으로
+        # 가를 수 없다(#1167). 저장된 값을 읽는 코드도 없다. 중첩에 남기면 이 값이 있는 노드에만 속성이 생긴다.
         rec = {'id': nid, 'workspace_id': self.slug, 'label': label[:300],
                'node_type': node_type, 'space': space,
                'source_type': p.pop('source_type', self.source_type),
@@ -124,42 +134,86 @@ class Pack:
     def edge(self, src, tgt, label, props=None):
         """Write a grammar-valid edge or record a grammar skip.
 
-        The builder retargets traceability targets to evidence.
-        It preserves KEEP pairs and valid resolve_edge mappings.
-        Invalid mappings write no edge and increment _eskip with the retargeted,
-        pre-reversal space pair. Unknown endpoint spaces pass through.
+        A traceability edge to a resource goes to the first evidence of that
+        resource when the grammar accepts that pair, and to the resource when
+        it does not (#1167). When the resource gets its first evidence after
+        this call, ``validate`` and ``save`` place the edges again in the order
+        of the calls. The order of ``edge`` and ``ev`` does not change the file.
+        KEEP pairs and valid resolve_edge mappings stay as they are.
+        ``contradicts`` from a claim goes from the evidence to the claim.
+        Invalid mappings write no edge and increment _eskip with the pair of
+        the caller. Unknown endpoint spaces pass through.
         """
         ss, tt = self._space.get(src), self._space.get(tgt)
-        # traceability(claim/lever/outcome/policy)가 resource를 가리키면 그 resource의 evidence로 리타겟
-        if ss in _TRACE_SRC and tt == 'resource' and self._ev_of.get(tgt):
-            tgt = self._ev_of[tgt][0]
-            tt = 'evidence'
-        raw, rel = label, label
-        if ss and tt:
-            if (ss, tt) in _KEEP:
-                rel = _KEEP[(ss, tt)]
-            else:
-                m_ss, m_rel, m_tt, m_rev = resolve_edge(raw, ss, tt)
-                m_allowed = _ALLOWED.get((m_ss, m_tt))
-                trace_guard = ss in _TRACE_SRC and tt in ('evidence', 'resource')
-                if m_allowed and m_rel in m_allowed and not (m_rev and trace_guard):
-                    if m_rev:
-                        src, tgt = tgt, src
-                    rel = m_rel
-                else:
-                    self._eskip[(raw, ss, tt)] += 1
-                    return
-        k = f'{src}|{rel}|{tgt}'
+        call = (src, tgt, label, dict(props or {}), ss, tt)
+        made = self._place(*call)
+        if made:
+            self.edges.append(made)
+        self._calls.append([call, made])
+        if ss in _TRACE_SRC and tt == 'resource' and not self._ev_of.get(tgt):
+            self._aimed.add(tgt)
+
+    @staticmethod
+    def _fit(src, tgt, label, ss, tt):
+        """The edge ``(source, relation, target)`` that the grammar accepts for this pair, or None."""
+        if not (ss and tt):
+            return src, label, tgt
+        if (ss, tt) in _KEEP:
+            if (label or '').upper() == 'CONTRADICTS':
+                return tgt, 'contradicts', src
+            return src, _KEEP[(ss, tt)], tgt
+        m_ss, rel, m_tt, reverse = resolve_edge(label, ss, tt)
+        trace_guard = ss in _TRACE_SRC and tt in ('evidence', 'resource')
+        if rel not in _ALLOWED.get((m_ss, m_tt), ()) or (reverse and trace_guard):
+            return None
+        return (tgt, rel, src) if reverse else (src, rel, tgt)
+
+    def _place(self, src, tgt, label, props, ss, tt):
+        """Return the new edge record of one ``edge`` call. None: a repeated edge or a grammar skip."""
+        targets = [(tgt, tt)]
+        if ss in _TRACE_SRC and tt == 'resource':
+            targets = [*((e, 'evidence') for e in self._ev_of.get(tgt, ())[:1]), (tgt, tt)]
+        fit = next(((space, found) for end, space in targets if (found := self._fit(src, end, label, ss, space))), None)
+        if fit is None:
+            self._eskip[(label, ss, tt)] += 1
+            return None
+        space, (out_src, rel, out_tgt) = fit
+        k = f'{out_src}|{rel}|{out_tgt}'
         if k in self._ek:
-            return
+            return None
         self._ek.add(k)
-        p = dict(props or {})
-        fill_kind(p, raw, ss, tt)   # 라벨이 cites로 바뀌면 적재기는 원래 라벨을 모른다(#1114)
-        if rel != raw:
-            p['source_label'] = raw
-        self.edges.append({'id': self.uid('edge', src, rel, tgt), 'workspace_id': self.slug,
-                           'source_id': src, 'target_id': tgt, 'label': rel,
-                           'created_at': self.now, 'properties': p})
+        p = dict(props)
+        fill_kind(p, label, ss, space)   # 라벨이 cites로 바뀌면 적재기는 원래 라벨을 모른다(#1114)
+        if rel != label:
+            p['source_label'] = label
+        return {'id': self.uid('edge', out_src, rel, out_tgt), 'workspace_id': self.slug,
+                'source_id': out_src, 'target_id': out_tgt, 'label': rel,
+                'created_at': self.now, 'properties': p}
+
+    def _settle(self):
+        """``edge``를 부른 뒤에 첫 근거가 생긴 자료가 있으면, 모든 호출을 부른 순서대로 다시 놓는다(#1167).
+
+        같은 자리에 남는 엣지는 있던 객체를 그대로 쓴다. 호출자가 ``edges``에 직접 넣은 것은 뒤에 남고 뺀 것은
+        되살리지 않는다."""
+        if not self._late:
+            return
+        self._late = False
+        held, own, edges = {id(e) for e in self.edges}, set(), []
+        self._ek.clear()
+        self._eskip.clear()
+        for entry in self._calls:
+            call, before = entry
+            if before:
+                own.add(id(before))
+                if id(before) not in held:
+                    continue
+            made = self._place(*call)
+            if made and before and made['id'] == before['id']:
+                made = before
+            entry[1] = made
+            if made:
+                edges.append(made)
+        self.edges[:] = edges + [e for e in self.edges if id(e) not in own]
 
     def ev(self, eid, doc_id, label, text, extra=None, ntype='TextEvidence', node_props=None, *, provenance=None):
         """evidence 노드 + 청크 + contains 엣지를 함께 생성한다.
@@ -185,6 +239,9 @@ class Pack:
         self._evidx[doc_id] = self._evidx.get(doc_id, 0) + 1
         self.node(eid, label, ntype, 'evidence', {**(node_props or {}), **origin})
         self._ev_of.setdefault(doc_id, []).append(eid)
+        if doc_id in self._aimed:
+            self._aimed.discard(doc_id)
+            self._late = True
         self.edge(doc_id, eid, 'contains')
         meta = {'evidence_index': self._evidx[doc_id], 'source_package_title': self.title,
                 **(extra or {}), **origin}
@@ -238,7 +295,9 @@ class Pack:
         """빌드 결과 정합성 검증(build-time QA gate). 기본은 경고+요약 출력만 하고 빌드를 막지 않는다.
         strict=True 또는 env PACK_LIB_STRICT=1 이면 (a)grammar 위반·(c)dangling 참조에서 예외 발생.
         (b)evidence_refs 누락·(d)9-space 커버리지는 항상 경고(빌드 차단 안 함).
-        self.nodes/edges/chunks 를 변경하지 않으므로 save() 출력 파일 내용에는 영향 없음."""
+        먼저 뒤에 생긴 근거로 대상이 바뀌는 엣지를 다시 놓는다(_settle). 그 밖에는 self.nodes/edges/chunks 를
+        변경하지 않는다."""
+        self._settle()
         if strict is None:
             strict = os.environ.get('PACK_LIB_STRICT') == '1'
         errors = []
@@ -286,6 +345,19 @@ class Pack:
                 print(f'      {c:4}  {ss}→{tt}  {lab}')
             if strict:
                 errors.append(msg)
+        # 뜻이 바뀐 라벨(#1167). 결과는 그대로 두고 센다.
+        changed = Counter()
+        for (ss, tt, raw, rel), n in fixed.items():
+            evidence_label = _means_evidence(raw, ss)
+            if (_KEEP.get((ss, tt)) == rel and not evidence_label) or (
+                    ss in _TRACE_SRC and tt == 'resource' and evidence_label):
+                changed[(ss, tt, raw, rel)] = n
+        if changed:
+            print(f'  ⚠ 뜻이 바뀐 라벨 {sum(changed.values())}건 (다른 라벨을 쓰거나 근거를 더하라):')
+            for (ss, tt, raw, rel), c in changed.most_common(8):
+                print(f'      {c:4}  {ss}→{tt}  {raw} → {rel}')
+            if len(changed) > 8:
+                print(f'      그 밖의 라벨 {len(changed) - 8}종')
         if fixed:
             n = sum(fixed.values())
             print(f'  ℹ grammar 정규화 엣지 {n}건 (원본 라벨 -> 정합 라벨):')

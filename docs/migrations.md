@@ -664,6 +664,10 @@ opencrab status
 - 세 라벨은 저장되는 관계 이름이 바뀐다(#1114). `concept` 사이의 `DEPENDS_ON`은 `related_to`에서 `depends_on`으로, `policy`에서 `evidence`로 가는 `SUPPORTS`는 `cites`에서 `supports`로, `lever`에서 `outcome`으로 가는 `AFFECTS`는 `optimizes`에서 `affects`로 바뀐다. 옛 이름의 엣지는 증분 적재의 마감이 그래프에서 지운다. 엣지 등록부(`ontology_edges`)의 옛 행은 지금까지처럼 남는다. 마감하지 않으면 두 이름이 함께 남는다. 이 라벨의 행이 저장되지 않으면 옛 엣지가 남고, 그 행은 요약에 나온다. 속성에 옛 관계 이름을 `relation`으로 적은 행과, 같은 두 노드에 `SUPPORTED_BY`나 `INFLUENCES`가 먼저 저장된 행이 그렇다. 앞의 것은 파일에서 그 속성을 지우고, 뒤의 것은 두 행을 하나로 합친 뒤 다시 적재한다.
 - 빌더의 `Pack.ev()`는 청크의 `metadata`에 자기 길이인 `char_start`와 `char_end`를 더 적지 않는다(#1092). 새 빌더로 다시 만든 팩은 청크의 속성이 한 번 다시 쓰인다. 본문이 같으면 다시 임베딩하지 않는다.
 - `opencrab.pack.build`의 빌더로 만든 팩 파일은 재적재만으로 바뀌지 않는다(#1114). 빌더는 이미 바꾼 관계를 `label`에 적고, 문법에 없던 엣지는 파일에 넣지 않는다. 이런 팩은 원본에서 다시 빌드한 뒤 증분 적재한다. 엣지의 `label`이 소문자 관계이고 `properties.source_label`이 `AFFECTS`, `DEPENDS_ON`, `SUPPORTS` 같은 원래 라벨이면 이 경우다.
+- 빌더가 `contradicts`를 저장한다(#1167). `claim`에서 `evidence`나 근거가 있는 `resource`로 적은 `contradicts`는 `evidence`에서 `claim`으로 가는 `contradicts`가 된다. 전에는 `EVIDENCED_BY`였다. 반박이 근거로 저장된 팩은 원본에서 다시 빌드한 뒤 증분 적재하고 마감한다.
+- 빌더가 만드는 파일이 `edge()`와 `ev()`의 호출 순서에 달리지 않는다(#1167). `edge()`의 두 끝은 전처럼 먼저 등록한다. `validate()`와 `save()`가 엣지의 대상을 정한다. 근거를 뒤에 더한 `resource`를 가리킨 근거 추적 엣지도 그 `resource`의 첫 근거로 간다. `evidence`와는 문법에 맞지 않고 `resource`와는 맞는 라벨은 `resource`로 가는 엣지로 남는다. 전에는 빠졌다.
+- 빌더의 `validate()`와 `save()`가 `뜻이 바뀐 라벨`을 라벨마다 센다(#1167). 근거를 뜻하지 않는 라벨이 `EVIDENCED_BY`로 저장되거나, 근거를 뜻하는 라벨이 근거가 없는 `resource`를 가리켜 다른 관계로 저장되는 경우다. 결과는 전과 같다. 다른 라벨을 쓰거나 `ev()`로 근거를 더한다.
+- 같은 파일에 id가 같고 내용이 다른 노드 행이 있으면 첫 행만 저장한다(#1168). 전에는 증분 적재를 돌릴 때마다 저장된 값이 두 행 사이를 오갔다. 이런 노드 행과 청크 행은 적재할 때마다 `err`로 세고 요약에 id를 적는다. 게이트 `dangling`은 엣지와 청크 행의 최상위 필드 가운데 저장되지 않는 것이 있으면 위반으로 답한다. 요약의 줄은 [팩 계약 6-3절](pack-contract-layer.md#요약이-알리는-것-1168)에 있다.
 
 ### 저장된 분석 기록
 
@@ -936,3 +940,12 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 - 롤백: 새로 만든 root를 옛 코드로 열려면 `SINGLE_SQLITE_FILE`에 `single.db`의 절대 경로를 적는다. 다섯 파일로 시작하려면 데이터가 없는 폴더에서 옛 코드의 `opencrab init`을 실행한다. 단일 파일을 다섯 파일로 나누는 도구는 없다.
 
 재현 명령: `pytest tests/test_issue973_new_install.py -q`.
+
+## 24. 원문과 노드가 같은 id를 쓰는 벡터
+
+벡터의 칸은 id마다 하나다. 전에는 같은 id의 노드를 MCP나 REST로 쓰거나 전량 적재하면 원문의 벡터가 노드의 글로 바뀌었고, 파일에서 청크를 빼면 그 글이 의미 검색에 남았다(#1165). 이제 두 일은 일어나지 않는다. 이미 어긋난 칸은 저절로 고쳐지지 않는다.
+
+- `opencrab packs audit --all`의 `vector_text_differs`가 그런 id를 센다. 0이면 할 일이 없다. 원문이 없는 노드는 벡터의 글이 id로 시작하는지로 판정하므로, 지운 글이 우연히 id의 낱말로 시작하면 세지 않는다.
+- 단일 SQLite에서는 `opencrab packs repair-rows`로 고친다([절차](pack-contract-layer.md#어긋난-행의-수리-951-305)). 임베딩 서버가 있어야 한다. 다섯 파일과 PostgreSQL에서는 그 팩의 파일을 `load_nodes`와 `load_chunks`로 전량 적재한다. PostgreSQL에는 이런 id를 세는 명령이 없다.
+- 노드를 쓰는 도구의 응답에서 `stores.vector`가 `skipped (the source with this id owns the vector)`일 수 있다. 실패가 아니다. `pack_ingest`의 글이 그렇게 저장되면 `warnings`에 나온다. 의미 검색은 이미 있던 원문의 글을 찾으므로, 다른 글이면 다른 `source_id`로 보낸다.
+- 롤백: 데이터 형식은 바뀌지 않는다. 옛 코드로 노드를 쓰면 칸이 다시 바뀐다.

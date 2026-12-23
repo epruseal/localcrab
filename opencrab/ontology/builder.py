@@ -80,6 +80,8 @@ GRAPH_STATE_UNKNOWN = "error: graph state unknown"
 AUDIT_GRAPH_UNCONFIRMED = "skipped (graph write not confirmed)"
 AUDIT_EDGE_UNCHANGED = "skipped (edge unchanged)"
 AUDIT_MISSING_NODE = "skipped (missing node)"
+# 같은 팩의 원문이 그 id의 벡터 칸을 쓴다(#529, #1165). 노드의 글로 바꾸지 않는다.
+VECTOR_OF_SOURCE = "skipped (the source with this id owns the vector)"
 
 
 def _safe_store_status(exc: Exception) -> str:
@@ -97,6 +99,28 @@ def _safe_store_status(exc: Exception) -> str:
     ``OperatorActionError``는 이 저장소가 쓴 고정 문장이므로 형 이름 뒤에 싣는다(#947).
     """
     return f"error: {type_or_action(exc)}"
+
+
+def vector_hold(docs: Any, node_id: str, pack_id: str) -> str | None:
+    """이 노드의 벡터를 쓰지 않을 까닭. 영수증의 ``vector``에 적는 상태이고, 써도 되면 ``None``이다(#1165).
+
+    같은 팩의 원문이 그 id를 쓰면 칸은 원문의 것이다. 원문을 읽지 못하면 원문이 있는지 모르므로 쓰지 않고
+    실패로 적는다. 그래프와 문서의 쓰기는 막지 않는다. 문서 저장소가 없는 구성에는 원문도 없다.
+    """
+    from opencrab.pack.ownership import same_pack_source
+
+    if docs is None:
+        return None
+    try:
+        return VECTOR_OF_SOURCE if same_pack_source(docs, node_id, pack_id) else None
+    except Exception as exc:  # noqa: BLE001 -- 원문이 없다고 볼 수 없다.
+        logger.warning("node vector not written, source read failed: %s", type_or_action(exc))
+        return _safe_store_status(exc)
+
+
+def node_vector_metadata(space: str, node_id: str, pack_id: str) -> dict[str, Any]:
+    """노드 벡터의 메타데이터. ``space``는 공간으로 거르는 질의가 읽는다(#51)."""
+    return {"pack_id": pack_id, "source": pack_id, "node_id": node_id, "space": space}
 
 
 def _stamped_edge_properties(
@@ -180,7 +204,6 @@ class ClaimStatusChange:
     pack_id: str
     properties: dict[str, Any]
     digest: str
-    write_vector: bool
 
     def text(self) -> str:
         """The text that the write embeds."""
@@ -236,6 +259,7 @@ class OntologyBuilder:
         _expected_pack_incarnation: str | None = None,
         _loader_write: bool = False,
         _audit_details: dict[str, Any] | None = None,
+        _vector_hold: str | None = None,
     ) -> dict[str, Any]:
         """
         Add or update a node in all stores.
@@ -297,6 +321,14 @@ class OntologyBuilder:
         ``pack_ingest(create_if_missing=True)``. Authorization goes through
         ``write_gate.authorize_create_load``. The only intended caller is
         ``_ingest_into_pack`` in ``opencrab/mcp/tools/pack.py``.
+
+        When a source of the same pack has this id, the vector of the id is
+        the vector of the source (#529). Then the graph, the document and the
+        registry are written, and ``stores["vector"]`` is
+        ``VECTOR_OF_SOURCE``. This is not a failure. When the source cannot be
+        read, the vector is not written and its status is an error (#1165).
+        ``_vector_hold`` is for a caller that made this check: the status to
+        report, or ``""`` when the vector can be written.
 
         ``write_vector`` (design v7 §4-C-3), default True, is not a gate
         opt-in: when False the vector leg is skipped entirely and the receipt
@@ -469,6 +501,10 @@ class OntologyBuilder:
         from opencrab.ontology.bm25 import _node_text
 
         text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
+        if _vector_hold is None and embeds and text.strip():
+            _vector_hold = vector_hold(self._docs, node_id, pack_id)
+        if _vector_hold:
+            write_vector = embeds = False
 
         required = [self._graph, self._docs, self._sql]
         if self._vec is not None:
@@ -518,7 +554,7 @@ class OntologyBuilder:
                     output = self.add_node(
                         space, node_type, node_id, properties, pack_id=pack_id, origin=origin,
                         pack_anchor=pack_anchor, fork_copy=fork_copy, create_load=create_load,
-                        write_vector=write_vector,
+                        write_vector=write_vector, _vector_hold=_vector_hold,
                         _allow_ready_anchor=_allow_ready_anchor,
                         _expected_current_digest=_expected_current_digest,
                         _atomic_inner=True, _precomputed_vector=prepared,
@@ -556,7 +592,7 @@ class OntologyBuilder:
         with embedded_first(self._vec if embeds else None, [text]):
             return self._write_node_legs(
                 principal, space, node_type, node_id, props, text, pack_id=pack_id, pack_row=pack_row,
-                pack_anchor=pack_anchor, write_vector=write_vector,
+                pack_anchor=pack_anchor, write_vector=write_vector, _vector_hold=_vector_hold,
                 _expected_current_digest=_expected_current_digest, _atomic_inner=_atomic_inner,
                 _precomputed_vector=_precomputed_vector, _loader_write=_loader_write, _audit_details=_audit_details,
             )
@@ -574,6 +610,7 @@ class OntologyBuilder:
         pack_row: dict[str, Any],
         pack_anchor: bool,
         write_vector: bool,
+        _vector_hold: str | None,
         _expected_current_digest: str | None,
         _atomic_inner: bool,
         _precomputed_vector: Any,
@@ -733,7 +770,9 @@ class OntologyBuilder:
             output["stores"]["sql"] = "unavailable"
 
         # --- Vector write ---
-        if not write_vector:
+        if _vector_hold:
+            output["stores"]["vector"] = _vector_hold
+        elif not write_vector:
             # design v7 §4-C-3: fork's raw node copy imports the original
             # embedding itself later (no re-embedding, #200) -- this leg
             # must not run for that call. Recorded, not silently skipped,
@@ -744,20 +783,8 @@ class OntologyBuilder:
         elif self._vec is not None and self._vec.available:
             try:
                 if text.strip():
-                    meta = {
-                        "pack_id": str(props.get("pack_id") or ""),
-                        # `pack_id` 단일 소유 키. 종전엔 폐기 별칭 `properties.pack` 을
-                        # 먼저 봤는데, 그 별칭이 stale 이면 벡터 `source` 가 옛 팩 이름으로
-                        # 찍혔다(#159). `pack_id` 없는 행은 빈 문자열이 된다 — 그 행에
-                        # source 를 주던 유일한 근거가 지금 없애는 별칭이었다.
-                        "source": str(props.get("pack_id") or ""),
-                        "node_id": node_id,
-                        # #51 루트 픽스: space where-필터(query.py._build_where)가
-                        # 매치할 키가 벡터 메타데이터에 없어 항상 0건이었다. 신규 벡터부터
-                        # 기록한다 — 백필 전 기존 벡터는 여전히 없으므로 query.py 쪽에서
-                        # 과도기 경고를 노출한다(sqlite_vec_store.py 주석 참조).
-                        "space": space,
-                    }
+                    # `pack_id`가 단일 소유 키다. 폐기한 별칭 `pack`을 보지 않는다(#159).
+                    meta = node_vector_metadata(space, node_id, str(props.get("pack_id") or ""))
                     if _atomic_inner and _precomputed_vector is not None:
                         self._vec.upsert_precomputed([text], [meta], [node_id], _precomputed_vector)
                     else:
@@ -789,7 +816,6 @@ class OntologyBuilder:
         that, the write finds another digest and refuses.
         """
         from opencrab.auth import current_principal
-        from opencrab.pack.load import _same_pack_source
         from opencrab.pack.read_scope import read_scope
 
         claim_status.check_name(status)
@@ -820,8 +846,6 @@ class OntologyBuilder:
         return ClaimStatusChange(
             node_id=node_id, before=before, after=status, space=space, pack_id=pack_id,
             properties=properties, digest=digest,
-            # A source with the id of the claim owns the vector of that id (#529).
-            write_vector=not _same_pack_source(self._docs, node_id, pack_id),
         )
 
     def set_claim_status(self, node_id: str, status: str) -> dict[str, Any]:
@@ -838,14 +862,14 @@ class OntologyBuilder:
             claim_status.check_evidence(self._graph, node_id, change.pack_id)
         receipt = self.add_node(
             change.space, claim_status.CLAIM, node_id, change.properties, pack_id=change.pack_id, origin="server",
-            write_vector=change.write_vector, _expected_current_digest=change.digest,
+            _expected_current_digest=change.digest,
             _audit_details={"status_from": change.before, "status_to": change.after},
         )
         stores = receipt["stores"]
         landed = not graph_write_failed(stores)
         # An unavailable store keeps the old status too, so it counts here.
         missed = store_write_failures(stores) or not store_write_succeeded(stores, "docs") or (
-            change.write_vector and not store_write_succeeded(stores, "vector"))
+            stores.get("vector") != VECTOR_OF_SOURCE and not store_write_succeeded(stores, "vector"))
         return {
             "node_id": node_id, "pack_id": change.pack_id, "previous_status": change.before,
             "status": change.after if landed else change.before,
