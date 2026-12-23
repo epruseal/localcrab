@@ -8,11 +8,15 @@
 값은 글로만 정해진다. 같은 글은 한 번이라도 성공하면 그 벡터를 쓰고, 실패만 했으면 준비하는 동안 다음
 차례에 다시 시도한다. 잠금 안에서는 실패한 글을 다시 시도하지 않고 준비할 때의 예외를 올린다. 쓰기 함수는
 그 자리에서 임베딩이 실패한 것과 같게 처리한다.
+
+팩 적재의 표는 다르다(#1058). 글이 많고 적재가 실패한 글을 스스로 다시 시도하기 때문이다. ``prepare``에
+``max_bytes``를 준 표는 준비할 때 성공한 벡터만 갖고, 잠금 안에서는 읽기만 한다.
 """
 
 from __future__ import annotations
 
 import logging
+import sys
 from array import array
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -29,6 +33,12 @@ NO_DEFAULT_PACK = "no_default_pack"
 PREPARE_FAILED = "prepare_failed"
 STATE_CHANGED = "state_changed"
 MISMATCH = "mismatch"
+OVER_LIMIT = "over_limit"
+
+# 상한을 셈할 때 글과 벡터의 값 말고 한 건이 쓰는 메모리다(열쇠, 배열과 사전의 자리).
+_ENTRY_BYTES = 400
+# 적재의 준비는 묶음이 이만큼 잇달아 실패하면 임베딩 서버가 멈춘 것으로 보고 그만둔다.
+_STOP_AFTER_FAILURES = 3
 
 
 @dataclass
@@ -44,6 +54,12 @@ class _Table:
     expected: dict[str, str] = field(default_factory=dict)
     changed: set[str] = field(default_factory=set)
     inside: Counter[str] = field(default_factory=Counter)
+    # 적재의 표만 쓴다. ``failed``는 실패한 글의 수이고 실패 자체는 두지 않는다.
+    max_bytes: int | None = None
+    size: int = 0
+    failed: int = 0
+    # 적재 안의 쓰기 하나가 여는 작은 표가 먼저 찾아볼 적재의 표다.
+    load: _Table | None = None
 
 
 _current: ContextVar[_Table | None] = ContextVar("prepared_embeddings", default=None)
@@ -63,9 +79,14 @@ def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[fl
     if table is None:
         return make(texts)
     keys = [_key(store, text) for text in texts]
+    found = {}
     missing = []
     for key in dict.fromkeys(keys):
         if key in table.vectors:
+            found[key] = table.vectors[key]
+            continue
+        if table.load is not None and key in table.load.vectors:
+            found[key] = table.load.vectors[key]
             continue
         if key in table.failures and not table.retry:
             raise table.failures[key]
@@ -76,39 +97,65 @@ def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[fl
         try:
             made = [array("d", vector) for vector in make([text for *_, text in missing])]
         except Exception as exc:
-            if table.preparing:
+            if table.preparing and table.max_bytes is not None:
+                table.failed += len(missing)
+            elif table.preparing:
                 table.failures.update(dict.fromkeys(missing, exc))
             raise
-        for key, vector in zip(missing, made):
-            table.vectors[key] = vector
-            table.failures.pop(key, None)
-    return [list(table.vectors[key]) for key in keys]
+        found.update(zip(missing, made))
+        if table.preparing or table.max_bytes is None:
+            for key, vector in zip(missing, made):
+                table.vectors[key] = vector
+                table.failures.pop(key, None)
+                table.size += sys.getsizeof(key[-1]) + len(vector) * vector.itemsize + _ENTRY_BYTES
+    return [list(found[key]) for key in keys]
 
 
 def prepare(
-    store: Any, groups: Iterable[Sequence[str]], *, retry: bool = True, all_or_nothing: bool = False
+    store: Any, groups: Iterable[Sequence[str]], *, retry: bool = True, all_or_nothing: bool = False,
+    max_bytes: int | None = None,
 ) -> None:
     """열린 표에 글 묶음을 채운다. 묶음 하나가 임베딩 호출 하나다. 실패는 표에 남기고 다음 묶음으로 간다.
 
     ``retry``가 거짓이면 이미 실패한 글을 다시 만들지 않는다. ``all_or_nothing``이면 첫 실패에서 멈춘다. 쓰기도
     그 글에서 요청 전체를 거부한다. 쓸 수 없는 저장소는 건너뛴다.
+
+    ``max_bytes``를 주면 표가 적재의 표가 된다(모듈 설명). 글과 벡터의 크기가 이 값을 넘거나 묶음이 잇달아
+    실패하면 준비를 그만둔다. 남은 글은 쓰기가 잠금 안에서 만든다.
     """
     table = _current.get()
+    if table is not None and max_bytes is not None:
+        table.max_bytes = max_bytes
     make = getattr(store, "prepare_upsert_vectors", None)
     if table is None or make is None or not getattr(store, "available", False):
         return
     started = monotonic()
     before = table.preparing, table.retry
     table.preparing, table.retry = True, retry
+    streak = 0
     try:
         for group in groups:
             if group:
                 try:
                     make(list(group))
+                    streak = 0
                 except Exception:  # noqa: BLE001 -- 예외는 표에 있고, 쓰기가 자기 차례에 올린다.
                     if all_or_nothing:
                         break
+                    streak += 1
+            if max_bytes is not None:
+                if table.failed:
+                    table.reason = PREPARE_FAILED
+                if table.size > max_bytes:
+                    table.reason = OVER_LIMIT
+                    break
+                if streak >= _STOP_AFTER_FAILURES:
+                    break
     finally:
+        # 끝까지 읽지 않은 계획이 팩의 상태를 계속 쥐지 않게 한다.
+        close = getattr(groups, "close", None)
+        if close is not None:
+            close()
         table.preparing, table.retry = before
         table.seconds += monotonic() - started
 
@@ -133,11 +180,12 @@ def request_scope(label: str) -> Iterator[None]:
         with _open(table):
             yield
     finally:
-        if table.vectors or table.failures or table.inside:
+        if table.vectors or table.failures or table.failed or table.inside:
+            failed = len(table.failures) + table.failed
             with suppress(Exception):
                 logger.info(
                     "write embeddings: %s texts=%d failed=%d seconds=%.3f under_lock=%d reasons=%s",
-                    label, len(table.vectors) + len(table.failures), len(table.failures), table.seconds,
+                    label, len(table.vectors) + failed, failed, table.seconds,
                     sum(table.inside.values()), ",".join(f"{k}:{v}" for k, v in sorted(table.inside.items())) or "-",
                 )
 
@@ -186,9 +234,15 @@ def embedded_first(store: Any, texts: Sequence[str]) -> Iterator[None]:
     """첫 저장소에 커밋하기 전에 글을 임베딩해 둔다(#934).
 
     저장소마다 따로 커밋하는 배치에서 임베딩하는 동안 프로세스가 죽어도 그래프에만 행이 남지 않는다.
-    요청의 표가 이미 열려 있으면 그 표를 쓰고, 이미 준비한 글은 다시 만들지 않는다.
+    요청의 표가 이미 열려 있으면 그 표를 쓰고, 이미 준비한 글은 다시 만들지 않는다. 적재의 표가 열려 있으면
+    이 쓰기만의 표를 연다. 여기서 난 실패가 같은 글을 쓰는 뒤의 행까지 실패시키지 않는다.
     """
-    with nullcontext() if _current.get() is not None else _open(_Table()):
+    table = _current.get()
+    if table is None:
+        table = _Table()
+    elif table.max_bytes is not None:
+        table = _Table(load=table, locked=table.locked, reason=table.reason, inside=table.inside)
+    with nullcontext() if table is _current.get() else _open(table):
         # 준비가 이미 실패한 글은 쓰기가 자기 차례에 그 예외를 올린다.
         prepare(store, [texts], retry=False)
         yield
