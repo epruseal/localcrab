@@ -28,20 +28,20 @@ _PARTS: dict[str, dict[str, tuple[type, ...]]] = {
 # 적재기는 원본의 ``source``를 ``source_doc``으로 옮기고 ``source``에 팩 이름을 적는다.
 ADDRESS_NAMES = ("source_url", "url", "source_ref", "source_doc", "source", "source_id", "source_key", "sourceKey")
 # LocalCrab의 쓰기 도구가 ``source``에 적는 자기 이름. 원본의 주소가 아니다.
-_WRITER_NAMES = ("pack_create", "pack_ingest", "obsidian")
+WRITER_NAMES = ("pack_create", "pack_ingest", "obsidian")
 # 분야마다 다른 위치는 합치지 않고 이름 그대로 옮긴다. ``char_start``와 ``char_end``는 원본의 자리가 아니라
 # 청크 자신의 길이로 적혀 왔으므로 넣지 않는다.
 _OLD_LOCATION_NAMES = ("locator", "article", "hang", "section", "pages", "sec_index", "part", "turn_index",
                        "segment_id")
 
 
-def _empty(value: Any) -> bool:
+def is_empty(value: Any) -> bool:
     return value is None or value in ("", [], {})
 
 
 def filled(provenance: Mapping[str, Any]) -> set[str]:
     """값이 있는 필드의 이름."""
-    return {name for name in FIELDS if not _empty(provenance.get(name))}
+    return {name for name in FIELDS if not is_empty(provenance.get(name))}
 
 
 def problems(provenance: Any) -> list[str]:
@@ -94,13 +94,13 @@ def without_object(props: Mapping[str, Any]) -> Mapping[str, Any]:
 
 def _from_old_names(metadata: Mapping[str, Any], own: tuple[Any, ...]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    own = (*own, metadata.get("node_id"), *_WRITER_NAMES)
+    own = (*own, metadata.get("node_id"), *WRITER_NAMES)
     for name in ADDRESS_NAMES:
         value = metadata.get(name)
         if isinstance(value, str) and value.strip() and value not in own:
             out["source_ref"] = value
             break
-    location = {name: metadata[name] for name in _OLD_LOCATION_NAMES if not _empty(metadata.get(name))}
+    location = {name: metadata[name] for name in _OLD_LOCATION_NAMES if not is_empty(metadata.get(name))}
     if location:
         out["location"] = location
     return out
@@ -110,6 +110,14 @@ def stored(metadata: Mapping[str, Any]) -> dict[str, Any]:
     """저장된 ``provenance`` 객체. 객체가 아닌 값은 이 자리가 생기기 전에 다른 뜻으로 쓴 속성이므로 출처로 읽지 않는다."""
     value = metadata.get(KEY)
     return value if isinstance(value, dict) else {}
+
+
+def new_place(name: str, origin: Mapping[str, Any]) -> Any:
+    """옛 이름 ``name``의 값을 옮겨 적는 자리에 ``origin``이 적은 값. 없으면 ``None``이다."""
+    if name in ADDRESS_NAMES:
+        return origin.get("source_ref")
+    location = origin.get("location")
+    return location.get(name) if name in _OLD_LOCATION_NAMES and isinstance(location, dict) else None
 
 
 def read(metadata: Mapping[str, Any], *own: Any) -> dict[str, Any] | None:

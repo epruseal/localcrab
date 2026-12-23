@@ -133,9 +133,8 @@ def _offset(off: str) -> timedelta:
 
 def local_start_us(naive: datetime, zone_name: str) -> int:
     """관할 시간대의 현지 일시 하나를 UTC로 바꾼다. 겹치거나 없는 시각은 거부한다(#808 계약 7.3절)."""
-    tz = _zones.get(zone_name)
     try:
-        us = tv._checked_us(tv.resolve_local(naive, tz), None)  # type: ignore[arg-type]
+        us = tv._checked_us(tv.resolve_local(naive, _zones.get(zone_name)), None)  # type: ignore[arg-type]
     except VersionWriteError as exc:
         raise _wrap(exc) from exc
     except (OverflowError, ValueError) as exc:

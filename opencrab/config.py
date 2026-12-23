@@ -441,6 +441,17 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
     # ------------------------------------------------------------------
+    # REST 앱(apps/api)만 읽는 값(#88)
+    # ------------------------------------------------------------------
+    opencrab_tier: str = Field(default="free", alias="OPENCRAB_TIER")
+    opencrab_cors_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000", alias="OPENCRAB_CORS_ORIGINS"
+    )
+    # PORT는 다른 프로그램도 쓰는 이름이다. 정수로 두면 현재 디렉터리의 .env에 있는 남의 값이 모든 명령을
+    # 막는다. REST 앱이 띄울 때만 정수로 바꾼다.
+    port: str = Field(default="8001", alias="PORT")
+
+    # ------------------------------------------------------------------
     # Derived helpers
     # ------------------------------------------------------------------
 

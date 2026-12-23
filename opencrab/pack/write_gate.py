@@ -547,6 +547,8 @@ REJECT_FOREIGN_PACK = "foreign_pack_identity"
 REJECT_GRAMMAR = "grammar_rejected"
 # #808 W-07: a general write used a version-owned id prefix.
 REJECT_RESERVED_ID = "reserved_id"
+# #662: ``source_writer.validate_source_input`` refused the metadata of a text.
+REJECT_SOURCE_INPUT = "invalid_source_input"
 
 
 def is_reserved_id(value: Any) -> bool:

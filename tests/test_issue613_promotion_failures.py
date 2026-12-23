@@ -16,6 +16,7 @@ call is replaced.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import sys
@@ -447,8 +448,8 @@ class TestCliPartlyStored:
 
         billed = []
 
-        def record(self, tenant_id, subject_id, package_id, node_count):
-            billed.append(node_count)
+        def record(self, tenant_id, subject_id, package_id, node_count, edge_count):
+            billed.append((node_count, edge_count))
             return {"ok": True}
 
         monkeypatch.setattr(LocalGraphStore, "upsert_node", fail_b613)
@@ -458,7 +459,7 @@ class TestCliPartlyStored:
         assert result["summary"] == {"nodes_written": 1, "edges_written": 0, "errors": 1}
         assert len(result["node_receipts"]) == 2
         assert result["billing"] == {"billed_node_count": 1, "ok": True}
-        assert billed == [1]
+        assert billed == [(1, 0)]
 
     def test_a_refused_item_states_the_rule(self, cli):
         code, result, _line = cli(_package(
@@ -469,6 +470,48 @@ class TestCliPartlyStored:
         node_error, edge_error = result["errors"]
         assert "'NoSuchType' is not valid in space" in node_error["error"]
         assert "'no_such_relation' is not valid" in edge_error["error"]
+
+
+# ---------------------------------------------------------------------------
+# #115: the billing event keeps the edge count
+# ---------------------------------------------------------------------------
+
+EDGE_ONLY = _package(edges=[_edge("b613", "a613")])
+# The events of FULL and EDGE_ONLY. A dry run and a promotion that saved nothing leave none.
+EVENTS = [
+    (2, {"package_id": "pkg-613", "edge_count": 1}),
+    (0, {"package_id": "pkg-613", "edge_count": 1}),
+]
+
+
+def _events(path):
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        rows = conn.execute("SELECT count, metadata FROM billing_events WHERE event_type = 'harness_apply'")
+        return [(count, json.loads(metadata)) for count, metadata in rows]
+
+
+class TestTheEventKeepsTheEdgeCount:
+    @pytest.mark.parametrize("era", ERAS)
+    def test_mcp(self, env, era, tmp_path):
+        from opencrab.billing.hooks import BillingHooks
+
+        env.ctx["billing"] = hooks = BillingHooks(env.ctx["sql"])
+        _succeeded(_apply(env, era, FULL), era)
+        _succeeded(_apply(env, era, EDGE_ONLY), era)
+        _succeeded(_apply(env, era, EDGE_ONLY, dry_run=True), era)
+        _failed(_apply(env, era, _package(edges=[_edge("a613", "gone")])))
+
+        assert _events(tmp_path / "opencrab.db") == EVENTS
+        assert hooks.get_usage()["by_type"] == {"harness_apply": 2}
+
+    def test_cli_keeps_the_same_numbers(self, cli):
+        assert cli(FULL)[0] == 0
+        code, result, _line = cli(EDGE_ONLY)
+        assert code == 0 and result["billing"] == {"billed_node_count": 0, "ok": True}
+        cli(EDGE_ONLY, "--dry-run")
+        assert cli(_package(edges=[_edge("a613", "gone")]))[0] == 1
+
+        assert _events(cli.data / "billing.db") == EVENTS
 
 
 class TestCliDryRun:

@@ -168,9 +168,16 @@ def origin(
     rows = [origin for (_row, body), origin in parts.origins.items() if body in shown]
     if any(rows):
         return provenance.common([origin or {} for origin in rows])
+    return node_origin(node_id, props, pack_id, parts.space)
+
+
+def node_origin(
+    node_id: str, props: dict[str, Any] | None, pack_id: Any, space: str | None = None
+) -> dict[str, Any] | None:
+    """The origin that a node gives. ``space`` is the space of the node when ``props`` does not have it."""
     if props is None:
         return None
-    if (parts.space or props.get("space")) == "evidence":
+    if (space or props.get("space")) == "evidence":
         return provenance.read(props, pack_id, node_id)
     return provenance.stored(props) or None
 

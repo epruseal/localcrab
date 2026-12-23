@@ -72,11 +72,9 @@ def refuse_stale_shared_secret_env() -> None:
             "Found in this process's environment. If you did not export it "
             "yourself, check whatever launched the process (a docker-compose "
             "environment: entry, a systemd unit's Environment=, a wrapper "
-            "script) -- and, when running apps/api, the repository root .env "
-            "or apps/.env, which that entry point loads into the environment "
-            "at import time (#88). Other entry points do not read those "
-            "files into the environment, so a value left only in a .env "
-            "file is not what triggered this."
+            "script). No entry point reads a .env file into the environment "
+            "(#88), so a value left only in a .env file is not what "
+            "triggered this."
         )
 
 

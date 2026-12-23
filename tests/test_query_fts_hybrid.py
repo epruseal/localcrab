@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
 
@@ -171,10 +172,11 @@ def test_fts_leg_unsupported_backend_fallback():
     assert hq._fts_search("q", None, 10, pack_ids=["p"]) == []   # 폴백, 크래시 없음
 
 
-def test_fts_leg_backend_error_graceful():
+def test_fts_leg_backend_error_is_a_failed_leg():
     hq = _hybrid()
     hq._doc_store = _FakeStoreRaises()
-    assert hq._fts_search("q", None, 10, pack_ids=["p"]) == []   # 예외 흡수
+    with pytest.raises(LegFailedError, match="fts: the source text search failed"):
+        hq._fts_search("q", None, 10, pack_ids=["p"])
 
 
 def test_fts_leg_ok_returns_keyword_source():

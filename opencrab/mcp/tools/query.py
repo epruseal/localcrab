@@ -14,6 +14,7 @@ from typing import Any
 
 from opencrab.common import provenance
 from opencrab.common.json_transport import serialize_tool_result
+from opencrab.ontology.result_text import node_origin
 from opencrab.services import result_caps
 from opencrab.services.result_caps import _SOURCE_LOCATOR_VERSION
 from opencrab.stores._source_integrity import source_range_from_record
@@ -167,6 +168,9 @@ logger = logging.getLogger(__name__)
         "results and a warning; it never widens to all your packs. (#585) "
         "When nothing chose a pack, pack_filter has pack_ids null, scope all_readable "
         "and pack_count, the number of packs searched. (#1068) "
+        "A search step that failed adds its line to warnings, and the other steps still "
+        "answer. When every search step failed, the response is {\"error\": \"search_failed\", "
+        "...}: it does not mean that nothing matches, so send the request again later. (#1128) "
         "In a store with version writes, every leg returns only the versions that are "
         "valid in their period at valid_at (default: now) as the store knew them at "
         "known_at (default: now). The response then has an as_of block, and a revision "
@@ -720,6 +724,21 @@ def _range_response(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def _revision_origin(ctx: Mapping[str, Any], source_id: str, pack_id: str) -> dict[str, Any] | None:
+    """The origin on the node of a revision (#1120). Its source rows hold none."""
+    from opencrab.versions import read
+
+    try:
+        found = read.node_of_source(source_id, [pack_id], graph=ctx.get("graph"), docs=ctx.get("docs"),
+                                    vec=ctx.get("vector"), sql=ctx.get("sql"))
+    except Exception as exc:  # The origin must not stop the read of the text.
+        logger.warning("Node read for the origin of a source range failed: %s", type(exc).__name__)
+        return None
+    if found is None or found[1].get("property_decode_error"):
+        return None
+    return node_origin(*found, pack_id)
+
+
 @tool(
     "ontology_get_source_range",
     {
@@ -801,7 +820,9 @@ def ontology_get_source_range(
     if "error" in response:
         return response
     # #1092: the same shape as ``metadata.provenance`` of a query result.
-    origin = provenance.read(record["metadata"], locator["pack_id"], locator["source_id"])
+    origin = provenance.read(record["metadata"], locator["pack_id"], locator["source_id"]) or _revision_origin(
+        ctx, locator["source_id"], locator["pack_id"]
+    )
     if origin and "error" not in _range_response({**response, provenance.KEY: origin}):
         response[provenance.KEY] = origin  # An origin larger than the budget must not stop the read of the text.
     return _range_response(response)
