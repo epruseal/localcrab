@@ -892,3 +892,11 @@ PR을 닫았다가 다시 열거나 실행을 `Re-run`하지 않는다. PR의 CI
 각 lifecycle 원문의 run_id, nonce와 cleanup을 부모의 기대값과 대조한다. 별도 새 경로에서 lifecycle 옵션 없이 같은 generate와 load를 실행하고 corpus 파일과 load 상태를 비교한다. run의 계측 및 비계측 비교는 동일 corpus와 종료된 공통 work를 사용한다. 두 run의 출력 경로는 분리한다. 보고서 selection과 warning 및 판정을 비교한다. 보고서는 전체 원시 반환을 보관하지 않는다. 전체 반환 비간섭은 `tests/test_query_duplicate_fold.py::test_trace_preserves_query_outcome`으로 별도 검사한다. trace terminal, checksum, ledger 및 replay 검증도 별도로 확인한다.
 
 두 child 시험은 `OPENCRAB_573_FIXTURE`가 없으면 pytest 임시 경로에 S0 corpus와 work를 생성한다. 이 변수를 지정하면 값은 `corpus`와 `work`를 포함한 입력 부모 경로여야 한다. 시험은 입력 정합을 검사하고 각 시험의 임시 경로로 복사한다. 빈 값이나 손상된 입력은 실패하며 자동 생성으로 대체하지 않는다.
+
+## 실제 질의 평가
+
+검색의 순위를 바꾸는 변경은 합성 하네스와 함께 실제 질의 셋으로도 견준다. 도구의 시험은 아래 명령이다. 실제 셋은 비공개 자료이고 저장소에 없다. 사본 만들기와 실행은 시험 슬롯에서 하고, 명령과 자료 형식은 `docs/issue-663-query-eval.md`를 따른다.
+
+```bash
+.venv/bin/python -m pytest -q tests/test_query_eval.py
+```
