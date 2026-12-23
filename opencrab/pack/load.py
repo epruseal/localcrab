@@ -53,6 +53,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from functools import cache, wraps
 from pathlib import Path
@@ -4831,8 +4832,9 @@ def prepared_load(
     저장소를 다시 읽고 판정하며, 준비가 빗나간 글만 그 자리에서 임베딩한다.
 
     - 저장소는 이 함수를 부르기 전에 열고 블록 안에서 그대로 쓴다. 다시 열면 준비한 벡터를 쓰지 못한다.
+    - 열린 쓰기 단위 안에서 부르지 않는다. 임베딩하는 동안 그 단위의 잠금을 쥐게 된다.
     - 팩은 미리 등록한다. 쓸 수 없는 팩은 준비하지 않는다. 오류는 적재기가 낸다.
-    - 준비하는 동안 대상 팩이 지워졌거나, 생겼거나, 같은 id로 다시 만들어졌으면 블록을 실행하지 않고
+    - 준비하는 동안 대상 팩의 등록이 지워졌거나, 생겼거나, 같은 id로 다시 만들어졌으면 블록을 실행하지 않고
       ``PackReplacedError``로 끝난다. 그대로 적재하면 마감이 새 팩의 행을 지울 수 있다.
     - 글과 벡터가 ``max_bytes``를 넘으면 남은 글은 잠금 안에서 임베딩한다. 피하려면 팩을 나눠 부른다. 한 팩의
       입력을 나누면 안 된다. 마감은 팩의 전체 입력으로 한 번만 한다.
@@ -4841,6 +4843,8 @@ def prepared_load(
     principal = _require_bound_principal()
     inputs = list(inputs)
     sql = builder._sql
+    if in_open_unit(sql):
+        raise RuntimeError("prepared_load cannot run inside an open unit of work")
     names = sorted({item.pack_name for item in inputs})
     before = _pack_identities(sql, names)
 
@@ -4860,11 +4864,22 @@ def prepared_load(
 
 
 def _pack_identities(sql, names) -> dict[str, tuple[Any, Any] | None]:
-    """팩마다 등록 시각과 세대. 세대는 단일 SQLite에만 있다. 등록되지 않은 팩은 ``None``이다."""
+    """팩마다 등록 시각과 세대. 세대는 단일 SQLite에서만 읽는다. 등록되지 않은 팩은 ``None``이다.
+
+    다섯 파일의 등록 시각은 초 단위라, 만든 팩을 같은 초 안에 지우고 다시 만들면 구별하지 못한다.
+    """
     shared = getattr(sql, "shared_file", None)
+
+    def registered(row):
+        # PostgreSQL의 글자는 접속의 시간대를 따른다. 접속이 달라도 같은 시각이면 같은 팩이다.
+        try:
+            return datetime.fromisoformat(row["created_at"])
+        except (TypeError, ValueError):
+            return row["created_at"]
+
     return {
         name: None if (row := get_pack(sql, name)) is None
-        else (row["created_at"], None if shared is None else shared.pack_incarnation(name))
+        else (registered(row), None if shared is None else shared.pack_incarnation(name))
         for name in names
     }
 
@@ -4889,7 +4904,7 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
         live = live_pack_state(pack_name, graph, docs, vec)
         doc_fps = _doc_node_fingerprints(docs, pack_name) if item.nodes_file is not None else None
         vec_set = live["vec_ids"] if live["vec_ids_confirmed"] else None
-    new_nodes: set[Any] = set()
+    new_nodes: dict[Any, str | None] = {}  # 저장된 적이 없는 노드마다 첫 행의 지문
 
     def node_text(row) -> str:
         """이 행을 적재할 때 임베딩할 글. 임베딩하지 않으면 빈 글이다."""
@@ -4905,14 +4920,12 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
                     return ""
             if _same_pack_source(docs, node_id, pack_name):
                 return ""  # 원문이 같은 id의 벡터를 갖는다(#529). 전량 적재는 이 구분 없이 쓴다.
-        if node_id in new_nodes:
-            return ""  # 앞 행이 새로 저장할 노드다. 내용이 같으면 글도 같고, 다르면 신원 충돌로 거부된다.
-        text = planned_node(
+        text, digest = planned_node(
             graph, principal, pack_name,
             {"space": space, "node_type": node_type, "node_id": node_id, "properties": props},
-            origin="server", replaces=stored is not None)[0]
-        if stored is None:
-            new_nodes.add(node_id)
+            origin="server", replaces=stored is not None)
+        if stored is None and new_nodes.setdefault(node_id, digest) != digest:
+            return ""  # 앞 행이 새로 저장할 노드와 내용이 다르다. 신원 충돌로 거부된다.
         return text
 
     for row in iter_jsonl(item.nodes_file) if item.nodes_file is not None else ():

@@ -436,6 +436,13 @@ class ResilientEmbeddingFunction:
             failures,
         )
 
+    def retry_now(self) -> None:
+        """건너뜀 기한을 없앤다. 다음 호출이 모든 primary 를 다시 시도한다(#1058).
+
+        연속 실패 횟수는 두므로, 또 실패하면 건너뜀 간격이 이어서 늘어난다."""
+        with self._state_lock:
+            self._unhealthy_until = [0.0] * len(self._primaries)
+
     def force_check(self) -> bool:
         """모든 primary 를 핑해 성공한 것의 TTL 을 해제한다(선택). 운영
         스크립트에서 사용 가능. 하나라도 healthy 해지면 True 반환."""

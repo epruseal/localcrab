@@ -23,9 +23,10 @@ from opencrab.locking import write_lock
 from opencrab.pack import load as pack_load
 from opencrab.pack.jsonl_io import count_jsonl, seal_jsonl
 from opencrab.pack.load import LoadInput, prepared_load
-from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, create_pack
+from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, create_pack, get_pack
 from opencrab.pack.prepared_write import PackReplacedError
 from opencrab.stores import _prepared_embeddings as embeddings
+from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
 from opencrab.stores.sql_store import shared_write_unit
 from tests._version_env import DIM, PACK
 from tests._version_pg_env import PG_URL
@@ -208,7 +209,9 @@ def test_the_order_in_the_document_loads_and_finalizes_two_packs(world):
     ]
     with principal_scope(dep.principal):
         with loads.lock():
-            create_pack(dep.sql, dep.user_id, SECOND)
+            for p in packs:
+                if get_pack(dep.sql, p.name) is None:
+                    create_pack(dep.sql, dep.user_id, p.name)
         inputs = [LoadInput(p.name, p.nodes, p.chunks) for p in packs]
         with prepared_load(inputs, builder=dep.builder, lock=loads.lock):
             for p in packs:
@@ -236,6 +239,31 @@ def test_a_node_dumped_by_another_owner_is_prepared(world, incremental):
     loads = world()
     nodes = [_node("a", properties={"owner_id": "someone-else"})]
     assert loads(nodes, [], prepared=True, incremental=incremental)[0][0] == 1
+    assert (len(loads.texts), loads.held) == (1, [])
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_a_repeated_new_node_with_another_order_of_properties_is_prepared(world, incremental):
+    """지문은 속성의 순서를 보지 않지만 임베딩할 글은 순서를 따른다. 둘째 행도 저장된다."""
+    loads = world()
+    nodes = [_node("a", properties={"aa": 1, "bb": 2}), _node("a", properties={"bb": 2, "aa": 1})]
+    assert loads(nodes, [], prepared=True, incremental=incremental)[0][0] == 2
+    assert (len(loads.texts), loads.held) == (2, [])
+
+
+def test_a_full_load_prepares_a_node_that_shares_its_id_with_a_source(world):
+    loads = world()
+    loads([], [_chunk(9)], prepared=False, incremental=False)
+    assert loads([_node("c9")], [], prepared=True, incremental=False)[0] == (1, 0, 0)
+    assert (len(loads.texts), loads.held) == (1, [])
+
+
+def test_a_changed_node_with_a_nested_space_is_prepared(world):
+    """맨 위에 공간이 없는 행은 저장된 공간으로 판정하고 쓴다. 준비도 그 공간을 쓴다."""
+    loads = world()
+    loads([_node("a")], [], prepared=False)
+    row = _node("a", label="바뀐 이름", space=None, properties={"space": "resource"})
+    assert loads([row], [], prepared=True)[0][1] == 1
     assert (len(loads.texts), loads.held) == (1, [])
 
 
@@ -335,6 +363,51 @@ def test_a_pack_that_changed_while_the_load_was_prepared_stops_every_pack(world,
         pass  # 잠금을 놓았다.
 
 
+def test_a_pack_remade_while_the_load_waits_for_the_lock_stops_it(world):
+    loads = world()
+
+    def lock():
+        _remake(loads.dep, PACK)
+        return loads.lock()
+
+    with pytest.raises(PackReplacedError):
+        loads([_node("a")], [], prepared=True, lock=lock)
+    assert loads.rows()["nodes"] == {}
+
+
+def test_another_time_zone_of_the_connection_is_not_another_pack(world, monkeypatch):
+    """PostgreSQL은 등록 시각을 접속의 시간대로 적어 준다. 준비하는 동안 접속이 바뀔 수 있다."""
+    loads = world()
+    if loads.dep.mode != "pg":
+        pytest.skip("PostgreSQL only")
+    seen = []
+    real = pack_load.get_pack
+
+    def get(sql, name):
+        row = real(sql, name)
+        seen.append(row["created_at"])
+        return row
+
+    monkeypatch.setattr(pack_load, "get_pack", get)
+
+    def lock():
+        monkeypatch.setenv("PGTZ", "Asia/Seoul")  # libpq가 접속할 때 읽는다.
+        loads.dep.env.engine.dispose()
+        return loads.lock()
+
+    assert loads([_node("a")], [], prepared=True, lock=lock)[0][0] == 1
+    assert len(set(seen)) == 2, "두 읽기의 시간대가 같아 아무것도 확인하지 못했다"
+
+
+def test_a_load_is_not_prepared_inside_an_open_unit(world):
+    loads = world()
+    if loads.dep.mode != "single":
+        pytest.skip("no shared unit")
+    with loads.raw(), pytest.raises(RuntimeError, match="open unit of work"):
+        loads([], [_chunk(1)], prepared=True, lock=nullcontext)
+    assert loads.dep.embedder.calls == []
+
+
 # ───────────────────── 임베딩의 실패 ─────────────────────
 
 
@@ -407,6 +480,24 @@ def test_a_stopped_embedding_server_ends_the_preparation(world, caplog):
     assert len(loads.texts) - len(loads.held) == 3
     line, = [r.getMessage() for r in caplog.records if r.getMessage().startswith("write embeddings: pack load")]
     assert "texts=3 failed=3" in line and f"under_lock={len(loads.held)} reasons=prepare_failed:" in line
+
+
+def test_a_remote_that_came_back_is_tried_again_under_the_lock(world):
+    """실제 임베딩 함수는 실패한 원격을 얼마 동안 건너뛴다. 준비할 때의 실패가 잠금 안의 시도를 막지 않는다."""
+    loads = world()
+    embedder = loads.dep.embedder
+
+    def remote(texts):
+        if not embedder.locked():
+            raise OSError("injected")
+        return embedder(texts)
+
+    def local(_texts):
+        raise OSError("no local model")
+
+    loads.dep.vec._ef = ResilientEmbeddingFunction(remote, local, clock=lambda: 100.0)
+    nodes, chunks = loads([_node("a")], [_chunk(1)], prepared=True)
+    assert (nodes[0], nodes[4], chunks[0], chunks[4]) == (1, 0, 1, 0)
 
 
 def test_one_success_starts_the_count_of_failures_again(world):

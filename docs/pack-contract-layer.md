@@ -908,10 +908,11 @@ graph, docs, vec, sql = (make(settings) for make in (
 builder = OntologyBuilder(graph, docs, sql, vec=vec)
 
 with principal_scope(principal):
-    # 2. 없는 팩을 등록한다. 이 잠금은 바로 놓는다.
+    # 2. 없는 팩을 등록한다. 이 잠금은 바로 놓는다. 이미 있는 id로 create_pack을 부르면 다른 id로 등록된다.
     with write_lock():
-        for pack in new_packs:
-            create_pack(sql, principal.user_id, pack)
+        for p in packs:
+            if get_pack(sql, p.name) is None:
+                create_pack(sql, principal.user_id, p.name)
 
     # 3. 임베딩할 글을 정해 임베딩한다(잠금 없음). 4. 잠금을 잡고 팩이 그대로인지 확인한 뒤 블록에 들어간다.
     inputs = [LoadInput(p.name, p.nodes, p.chunks) for p in packs]
@@ -937,12 +938,13 @@ with principal_scope(principal):
 - **저장소는 앞에서 한 번만 연다.** 블록 안에서 다시 만들면 임베딩 함수 객체가 달라져 준비한 벡터를 모두 쓰지 못한다. 적재기에는 `builder`가 가진 저장소를 그대로 넘긴다. 단일 SQLite는 `write.lock`을 쥔 채 공유 파일을 처음 열 수 없으므로 이 순서가 필요하다.
 - **팩은 앞에서 등록한다.** 등록되지 않았거나 쓸 수 없는 팩은 준비하지 않는다. 오류는 적재기가 낸다.
 - **라이브 상태는 블록 안에서 읽는다.** 앞에서 읽은 `live_pack_state`를 넘기면 준비하는 동안 다른 쓰기가 바꾼 것을 놓친다.
-- **`PackReplacedError`이면 처음부터 다시 한다.** 준비하는 동안 대상 팩이 지워졌거나, 생겼거나, 같은 id로 다시 만들어졌다. 어느 팩에도 쓰지 않았다.
-- **큰 적재는 팩을 나눠 부른다.** 글과 벡터를 블록이 끝날 때까지 메모리에 둔다. `max_bytes`(기본 256 MiB)를 넘으면 남은 글은 잠금 안에서 임베딩한다. 한 팩의 입력을 조각내면 안 된다. 조각마다 마감하면 다른 조각의 행이 지워진다.
+- **`PackReplacedError`이면 처음부터 다시 한다.** 준비하는 동안 대상 팩의 등록이 지워졌거나, 생겼거나, 같은 id로 다시 만들어졌다. 어느 팩에도 쓰지 않았다. 등록을 남기고 내용만 지우는 삭제(다섯 파일, 판본을 설치하지 않은 PostgreSQL)는 여기에 들지 않고, 적재가 내용을 다시 넣는다. 다섯 파일의 등록 시각은 초 단위라, 만든 팩을 같은 초 안에 지우고 다시 만들면 구별하지 못한다.
+- **잠금의 대기 시간을 넉넉히 준다.** 준비를 마친 뒤 잠금을 얻지 못하면 만든 벡터를 모두 버린다. 긴 적재에는 `lock=lambda: write_lock(timeout=초)`처럼 넘긴다. 열린 쓰기 단위 안에서는 부를 수 없다.
+- **큰 적재는 팩을 나눠 부른다.** 글과 벡터를 블록이 끝날 때까지 메모리에 둔다. `max_bytes`(기본 256 MiB)를 넘으면 남은 글은 잠금 안에서 임베딩한다. 묶음을 넣은 뒤에 재므로 청크 한 묶음(256건)만큼 넘을 수 있고, 준비하는 동안 읽는 팩의 라이브 상태는 세지 않는다. 한 팩의 입력을 조각내면 안 된다. 조각마다 마감하면 다른 조각의 행이 지워진다.
 
-잠금 안에서 임베딩하지 않는 것은 다음이 모두 맞을 때다. 준비한 뒤 저장소와 입력이 바뀌지 않았다. 임베딩이 실패하지 않았다. 글과 벡터가 `max_bytes` 안에 든다. 벡터 저장소가 팩의 벡터 id를 열거할 수 있다. 하나라도 아니면 빠진 글만 잠금 안에서 임베딩한다. 저장된 행, 벡터, 반환한 수는 준비하지 않은 적재와 같다. 실패한 글은 적재기가 잠금 안에서 다시 시도한다. 때나 요청의 크기에 따라 실패하는 서버라면 준비한 적재가 더 많은 행을 저장할 수 있다.
+잠금 안에서 임베딩하지 않는 것은 다음이 모두 맞을 때다. 준비한 뒤 저장소와 입력이 바뀌지 않았다. 임베딩이 실패하지 않았다. 글과 벡터가 `max_bytes` 안에 든다. 벡터 저장소가 팩의 벡터 id를 열거할 수 있다. 하나라도 아니면 빠진 글만 잠금 안에서 임베딩한다. 저장된 행, 벡터, 반환한 수는 준비하지 않은 적재와 같다. 실패한 글은 적재기가 잠금 안에서 다시 시도한다. 임베딩이 세 묶음 잇달아 실패하면 서버가 멈춘 것으로 보고 뒤의 팩까지 준비를 그만둔다. 때나 요청의 크기에 따라 실패하는 서버라면 준비한 적재가 더 많은 행을 저장할 수 있다.
 
-실행마다 INFO `write embeddings: pack load texts= failed= seconds= under_lock= reasons=`가 한 줄 남는다. `under_lock`이 0이면 잠금 안에서 임베딩하지 않은 것이다. 이유의 뜻은 [구조 문서](ARCHITECTURE.md#쓰기는-임베딩한-뒤-writelock을-잡는다-331)에 있다.
+임베딩할 글이 있던 실행마다 INFO `write embeddings: pack load texts= failed= seconds= under_lock= reasons=`가 한 줄 남는다. `under_lock`이 0이면 잠금 안에서 임베딩하지 않은 것이다. 이유의 뜻은 [구조 문서](ARCHITECTURE.md#쓰기는-임베딩한-뒤-writelock을-잡는다-331)에 있다.
 
 재현: `pytest tests/test_prepared_load.py -q`.
 
