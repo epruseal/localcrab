@@ -1422,10 +1422,10 @@ def test_foreign_graph_does_not_keep_owned_stale_chunk_slot(tmp_path, monkeypatc
             if slot == "lookup_failed" and "o1" in ids:
                 raise RuntimeError("injected owner lookup failure")
             return owners(conn, ids)
-        def remove(ids):
+        def remove(ids, **kwargs):
             if "o1" in ids and slot == "delete_failed":
                 raise RuntimeError("injected vector delete failure")
-            result = delete(ids)
+            result = delete(ids, **kwargs)
             if "o1" in ids and slot == "crash":
                 raise Interrupted()
             return result

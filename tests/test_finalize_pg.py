@@ -132,15 +132,31 @@ def test_store_delete_returns_the_number_of_removed_rows(pg):
 def test_failed_vector_batch_is_counted_and_keeps_the_owners(pg, monkeypatch):
     real = pg.vec.delete
 
-    def flaky(ids):
+    def flaky(ids, **kwargs):
         if "n6" in ids:
             raise RuntimeError("주입된 삭제 실패")
-        return real(ids)
+        return real(ids, **kwargs)
 
     monkeypatch.setattr(pg.vec, "delete", flaky)
     res = pg.finalize(pg.live(), without_nodes={"n6"}, without_chunks={"c6"})
     assert (res["delete_failed"], res["delete_deferred"], res["vec_orphan_del"]) == (2, 2, 0), res
     assert pg.owned("n6")[0] is True and "c6" in pg.sources()
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_finalize_keeps_a_foreign_slot_and_still_removes_our_source(pg, when):
+    """우리 청크 원본과 id가 같은 슬롯을 다른 팩이 가졌다(#307). 주인 없는 슬롯은 원본과 함께 지운다."""
+    live = pg.live()
+    for ident, owner in (("c7", ""), ("c8", OTHER)):
+        pg.vec.delete([ident])
+        pg.vec.upsert_texts([f"{ident}의 새 주인"], [{"pack_id": owner}], [ident])
+    if when == "before":
+        live = pg.live()
+    assert ("c8" in live["vec_ids"]) is (when == "after") and "c8" in live["chunks"], "전제"
+    res = pg.finalize(live, without_chunks={"c7", "c8"})
+    assert pg.q(f"SELECT pack_id FROM {VEC} WHERE node_id = 'c8'") == [(OTHER,)]
+    assert "c7" not in pg.ids(VEC, "node_id") and not {"c7", "c8"} & pg.sources()
+    assert (res["chunk_del"], res["delete_failed"], res["delete_deferred"]) == (2, 0, 0), res
 
 
 # ───────────────────── 재판정 (#745) ─────────────────────

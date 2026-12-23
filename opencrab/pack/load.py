@@ -5064,6 +5064,8 @@ def incremental_finalize(
             confirmed = _confirmed_rowcount(deleted)
             vec_orphan_del = None if confirmed is None or vec_orphan_del is None else vec_orphan_del + confirmed
 
+        # 마감의 모든 벡터 삭제가 `pack_id` 를 준다. 후보는 우리 팩의 id 이지만 그 슬롯의 주인은 다른 팩일 수
+        # 있다(#307). 그 슬롯은 건너뛰고, 우리 원본은 우리 슬롯이 없는 것으로 보아 그대로 지운다.
         def delete_vectors(ids, *, orphan, owned_only=False):
             for batch in _batched(ids):
                 # 소유를 읽지 못하면 후보 전체가 실패다. 읽은 뒤에는 실제로 요청한 id만 실패다.
@@ -5072,7 +5074,7 @@ def incremental_finalize(
                     with write_unit():
                         if owned_only:
                             requested = owned_vectors(batch)
-                        deleted = vec.delete(requested) if requested else 0
+                        deleted = vec.delete(requested, pack_id=pack_name) if requested else 0
                 except Exception as exc:
                     if shared is None:
                         vec_failed.update(requested)
@@ -5082,7 +5084,7 @@ def incremental_finalize(
                         try:
                             with write_unit():
                                 own = owned_vectors([sid]) if owned_only else [sid]
-                                deleted = vec.delete(own) if own else 0
+                                deleted = vec.delete(own, pack_id=pack_name) if own else 0
                         except Exception:
                             vec_failed.add(sid)
                             log.warning("벡터 삭제 오류(%s) %s reason=vector_delete_failed", pack_name, sid)
@@ -5106,13 +5108,13 @@ def incremental_finalize(
         else:
             for batch in _batched(vec_orphans):
                 try:
-                    count_orphans(vec.delete(batch))
+                    count_orphans(vec.delete(batch, pack_id=pack_name))
                 except Exception as exc:
                     vec_failed.update(batch)
                     log.warning("벡터 고아 삭제 오류(%s): %s", pack_name, exc)
             try:
                 if vec_del_ids:
-                    vec.delete(vec_del_ids)
+                    vec.delete(vec_del_ids, pack_id=pack_name)
             except Exception as exc:
                 vec_failed.update(vec_del_ids)
                 log.warning("청크 벡터 삭제 오류(%s): %s", pack_name, exc)

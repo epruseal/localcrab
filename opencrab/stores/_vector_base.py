@@ -53,10 +53,12 @@ CONTRACT — an owned slot may only be rewritten by its owner [#197]:
     not — that stays the caller's ``opencrab/locking.py`` write.lock
     discipline.
 
-    WHAT THIS DOES NOT COVER. Writes only. ``delete(ids)`` still removes any
-    pack's row at a given id; scoping deletion is a separate axis.
-    ``add_texts`` is not gated either — its ids are time-salted, and the SQL
-    backends already reject a duplicate primary key. A slot that a foreign
+    DELETION FOLLOWS THE SAME RULE (#307). ``delete(ids, pack_id=pack)`` removes
+    the rows of that pack and unowned rows, and skips the rows of other packs.
+    ``delete(ids)`` without a pack ignores the owner.
+
+    WHAT THIS DOES NOT COVER. ``add_texts`` is not gated: the SQL backends
+    already reject a duplicate primary key. A slot that a foreign
     pack took over BEFORE this gate existed is not healed by it; the gate only
     stops new ones. The same applies to one specific legacy shape: a pgvector
     row whose owner column holds the literal ``'None'``, because the pre-gate
@@ -305,8 +307,7 @@ def reject_foreign_slot_writes(
     never leaves a partial write behind -- the same rule
     ``validate_import_records`` states.
 
-    This gate governs WRITES ONLY. ``delete(ids)`` still removes any pack's row
-    at a given id; scoping deletion is a separate axis (see
+    ``delete(ids, pack_id=pack)`` applies the same rule to deletion (#307, see
     ``docs/vector-backends.md``).
 
     THE MESSAGE NEVER NAMES THE OTHER PACK. ``opencrab/pack/write_gate.py``'s

@@ -482,8 +482,11 @@ class PgVectorStore:
         ).fetchall()
         return {row[0]: row[1] for row in rows}
 
-    def delete(self, ids: list[str]) -> int | None:
-        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다."""
+    def delete(self, ids: list[str], pack_id: str | None = None) -> int | None:
+        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다.
+
+        ``pack_id``를 주면 그 팩의 행과 주인 없는 행만 지우고 남의 행은 건너뛴다(#307). ``upsert_texts``가
+        다시 쓸 수 있는 행과 같다. 주지 않으면 소유를 보지 않는다."""
         self._require_available()
         if not ids:
             return 0
@@ -495,9 +498,13 @@ class PgVectorStore:
             pname = f"id{i}"
             params[pname] = _id
             names.append(f":{pname}")
+        scope = ""
+        if pack_id is not None:
+            scope = " AND (pack_id IS NULL OR pack_id = '' OR pack_id = :pack_id)"
+            params["pack_id"] = pack_id
         with self._pg_connection(write=True) as conn:
             deleted = conn.execute(
-                text(f"DELETE FROM {self._table} WHERE node_id IN ({', '.join(names)})"),
+                text(f"DELETE FROM {self._table} WHERE node_id IN ({', '.join(names)}){scope}"),
                 params,
             ).rowcount
         return None if deleted < 0 else deleted

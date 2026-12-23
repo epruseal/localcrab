@@ -377,7 +377,7 @@ class _NoVec:
     def __init__(self):
         self.deleted: list[str] = []
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         self.deleted.extend(ids)
 
 
@@ -1079,7 +1079,7 @@ class _RecordingVec:
         for i, meta in zip(ids, metadatas):
             self.metas[i] = dict(meta or {})
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         """`incremental_finalize` 가 부른다. 이게 없으면 그 함수를 아예 호출할 수 없다."""
         self.deleted.extend(ids)
 
@@ -1622,7 +1622,7 @@ class TestIncrementalFinalize:
         class _VecThatAlwaysFailsDelete(_NoVec):
             available = True
 
-            def delete(self, ids):
+            def delete(self, ids, pack_id=None):
                 raise RuntimeError("주입된 벡터 삭제 실패")
 
         vec = _VecThatAlwaysFailsDelete()
@@ -1999,7 +1999,7 @@ class _SqliteVecLike:
         return {(r[0], r[1]) for r in
                 self._conn.execute(f"SELECT node_id, pack_id FROM {self._table}")}
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         """`incremental_finalize` 의 벡터 고아 정리가 부르는 일반 삭제 경로.
 
         `delete_pack` 의 sql 분기는 `_vec_backend()` 를 거쳐 직접 SQL 을 실행하지만
@@ -4069,7 +4069,7 @@ class _VecMetaAlwaysFailsAndReembedAlsoFails:
     def upsert_texts(self, texts, metadatas=None, ids=None):
         raise RuntimeError("주입된 벡터 스토어 다운")
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         pass
 
 
