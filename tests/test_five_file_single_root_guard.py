@@ -454,10 +454,11 @@ def test_t11_e14_init_rejects_single_root_without_touching_it(tmp_path, monkeypa
     monkeypatch.chdir(cwd)
     before = _snapshot(root)
     result = CliRunner().invoke(main, ["init"])
-    assert result.exit_code != 0
-    assert isinstance(result.exception, RuntimeError), repr(result.exception)
-    assert _msg() in str(result.exception)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), repr(result.exception)
+    # rich는 화면 폭에서 줄을 바꾼다. 공백을 빼고 비교한다.
+    assert "".join(_msg().split()) in "".join(result.output.split()), result.output
     assert _snapshot(root) == before
+    assert list(cwd.iterdir()) == []  # .env를 쓰기 전에 거부한다(#973).
 
 
 def _script(name: str):
