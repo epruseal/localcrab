@@ -3,7 +3,7 @@
 
     prepare --set DIR --copy DIR                       백업 세트로 질의용 사본을 만든다
     pool    --copy DIR --questions F --vectors F --out DIR   여러 길로 판정할 후보를 모은다
-    run     --copy DIR --questions F --vectors F --out F     셋의 질의를 돌려 결과 id를 남긴다
+    run     --copy DIR --questions F --vectors F --out F [--auto-pack]   셋의 질의를 돌려 결과 id를 남긴다
     score   --questions F RUN [RUN]                    지표를 낸다. 실행이 둘이면 견준다
 
 질의와 정답은 비공개 자료다. 표준 출력과 오류 출력에는 질의 번호, 정해진 오류 코드와 집계만 낸다. 만드는 파일은
@@ -40,11 +40,11 @@ TYPES = ("identifier", "concept", "situation", "short", "context")
 KINDS = ("node", "source", "row", "document")
 STATUSES = ("answered", "no_answer", "undecided")
 FIELDS = {"id", "question", "args", "type", "domain", "origin", "split", "status", "answers", "rejected",
-          "no_answer_reason", "note"}
+          "no_answer_reason", "tags", "note"}
 REQUIRED = {"id", "question", "type", "origin", "split", "status"}
 ARGS = {"pack_ids", "spaces"}
 LIMIT = 10
-QUESTION_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")  # 공개 출력에 나온다
+QUESTION_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")  # 공개 출력에 나온다. 묶음의 이름(tags)도 같은 모양이다
 HITS_AT = (1, 3, 5, 10)
 POOL_DEPTH = 20
 POOL_TEXT = 4000
@@ -84,6 +84,9 @@ def _check_question(row: Any) -> None:
     if not isinstance(args, dict) or not set(args) <= ARGS or not all(
         isinstance(v, list) and v and all(isinstance(x, str) for x in v) for v in args.values()
     ):
+        raise ValueError
+    tags = row.get("tags", [])
+    if not isinstance(tags, list) or not all(QUESTION_ID.fullmatch(t) for t in tags) or len(set(tags)) != len(tags):
         raise ValueError
     answers = row.get("answers", [])
     if row["status"] not in STATUSES or (row["status"] == "answered") != bool(answers):
@@ -358,11 +361,16 @@ def _refuse_version_store(ctx: dict[str, Any]) -> None:
 
 
 def _data_state(ctx: dict[str, Any]) -> str:
-    """질의할 자료의 표시. WAL을 본 파일에 옮긴 뒤 본 파일의 정체, 크기와 고친 시각으로 만든다."""
+    """질의할 자료의 표시. WAL을 본 파일에 옮긴 뒤 본 파일의 정체, 크기와 고친 시각으로 만든다.
+
+    팩 자동 선택은 DB 밖의 manifest도 읽으므로 사본에 있으면 그 내용도 넣는다.
+    """
     shared = ctx["graph"]._shared
     shared.connection().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     info = os.stat(shared.db_path)
-    return _digest([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns])
+    manifests = sorted((Path(shared.db_path).parent / "packs").rglob("manifest.json"))
+    return _digest([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                    [[str(p), hashlib.sha256(p.read_bytes()).hexdigest()] for p in manifests]])
 
 
 def _settle_index(docs: Any) -> None:
@@ -397,6 +405,8 @@ class Legs:
 
     SITES = (("vector", "vector", "query"), ("bm25", "docs", "node_bm25_search"),
              ("fts", "docs", "keyword_search"), ("graph", "graph", "find_neighbors"))
+    # 팩 자동 선택이 팩마다 찾아보는 자리. 실패하면 제품은 점수의 척도가 다른 길로 조용히 바꾼다.
+    PROBE = ("probe", "docs", "keyword_search_per_pack")
     PIECES = {"vector": ("row", "id", "document"), "fts": ("source", "source_id", "text")}
 
     def __init__(self, ctx: dict[str, Any]) -> None:
@@ -405,12 +415,14 @@ class Legs:
         self.anchors = False
         self.pieces: dict[tuple[str, str], dict[Ident, str]] = {}
         self.outcome: Any = None
-        for leg, store, method in self.SITES:
+        for leg, store, method in (*self.SITES, self.PROBE):
             setattr(ctx[store], method, self._watch(leg, getattr(ctx[store], method)))
         query = ctx["hybrid"].query
 
         @functools.wraps(query)
         def observed(*args: Any, **kwargs: Any) -> Any:
+            # 팩 자동 선택도 같은 자리를 부른다. 그 호출을 검색의 레그로 세지 않는다. 예외의 기록은 남긴다.
+            self._forget()
             self.outcome = query(*args, **kwargs)
             return self.outcome
 
@@ -442,11 +454,15 @@ class Legs:
 
         return watched
 
-    def reset(self) -> None:
+    def _forget(self) -> None:
         self.calls.clear()
-        self.errors.clear()
         self.pieces.clear()
-        self.anchors, self.outcome = False, None
+        self.anchors = False
+
+    def reset(self) -> None:
+        self._forget()
+        self.errors.clear()
+        self.outcome = None
 
     def problem(self) -> str | None:
         """제품의 질의 한 번 뒤에 부른다. 앞의 세 레그가 무엇이든 찾았으면 그래프도 불러야 한다."""
@@ -578,28 +594,48 @@ def _settings_of_search() -> dict[str, Any]:
     from opencrab.config import get_settings
 
     s = get_settings()
-    env = {k: v for k, v in sorted(os.environ.items()) if k.startswith("OPENCRAB_BM25_")}
+    env = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("OPENCRAB_BM25_", "OPENCRAB_AUTO_PACK_"))}
     return {"embed_model": s.openai_embed_model, "embed_dim": s.embed_dim, "vector_ann": s.vector_ann,
-            "vector_ann_coarse_k": s.vector_ann_coarse_k, "bm25_env": env}
+            "vector_ann_coarse_k": s.vector_ann_coarse_k, "env": env}
 
 
-def _ask(row: dict[str, Any], legs: Legs, identity: Identity) -> dict[str, Any]:
+def _dispatch(row: dict[str, Any], legs: Legs, limit: int, auto_pack: bool) -> tuple[list[Any], list[str] | None]:
+    """제품의 질의 한 번. 응답의 결과와 자동으로 고른 팩을 낸다. 자동 선택을 하지 않았으면 팩은 None이다."""
     from opencrab.mcp.tools import dispatch_tool
+    from opencrab.services.pack_selection import (
+        AUTO_PACK_BELOW_THRESHOLD,
+        PackWarning,
+        mcp_warning_text,
+    )
 
     legs.reset()
     try:
-        answer = dispatch_tool("ontology_query", {"question": row["question"], "limit": LIMIT,
+        answer = dispatch_tool("ontology_query", {"question": row["question"], "limit": limit, "auto_pack": auto_pack,
                                                   **row.get("args", {})})
     except Exception:  # noqa: BLE001 -- 예외의 글에는 자료가 들어갈 수 있다
-        return {"id": row["id"], "error": "query_exception"}
+        raise EvalError("query_exception") from None
     if not isinstance(answer, dict) or "error" in answer or legs.outcome is None:
-        return {"id": row["id"], "error": "query_error"}
+        raise EvalError("query_error")
     if problem := legs.problem():
-        return {"id": row["id"], "error": problem}
-    shown, full = answer["results"], legs.outcome.results[:LIMIT]
+        raise EvalError(problem)
+    if not answer["pack_filter"]["auto_pack"]:  # 질의가 팩을 주면 제품이 자동 선택을 끈다
+        return answer["results"], None
+    packs = [p["pack_id"] for p in answer["selected_packs"]]
+    # 제품은 선택의 예외도 "고르지 않음"처럼 전체에서 찾는다. 경고로만 가른다.
+    if not packs and mcp_warning_text(PackWarning(AUTO_PACK_BELOW_THRESHOLD)) not in answer["pack_filter"].get("warnings", []):
+        raise EvalError("auto_pack_failed")
+    return answer["results"], packs
+
+
+def _ask(row: dict[str, Any], legs: Legs, identity: Identity, auto_pack: bool) -> dict[str, Any]:
+    try:
+        shown, packs = _dispatch(row, legs, LIMIT, auto_pack)
+    except EvalError as exc:
+        return {"id": row["id"], "error": exc.code}
+    full = legs.outcome.results[:LIMIT]
     if [r["node_id"] for r in shown] != [r.node_id for r in full[: len(shown)]]:
         return {"id": row["id"], "error": "order_differs"}
-    return {"id": row["id"], "trimmed": len(shown) < len(full),
+    return {"id": row["id"], "trimmed": len(shown) < len(full), "packs": packs,
             "results": [identity.result(r, legs.pieces) for r in full[: len(shown)]]}
 
 
@@ -607,7 +643,7 @@ def _answer_ids(row: dict[str, Any]) -> list[Ident]:
     return [_ident(i) for a in row.get("answers", []) for i in a["ids"]]
 
 
-def run(copy: Path, questions: Path, vectors: Path, out: Path) -> dict[str, Any]:
+def run(copy: Path, questions: Path, vectors: Path, out: Path, auto_pack: bool = False) -> dict[str, Any]:
     rows = load_questions(questions)
     root, mark = _check_copy(copy)
     out, cache = _new_path(out), QueryVectors(vectors)
@@ -618,9 +654,9 @@ def run(copy: Path, questions: Path, vectors: Path, out: Path) -> dict[str, Any]
         if stale:
             raise EvalError("stale_answers", stale)
         legs = Legs(ctx)
-        found = [_ask(row, legs, identity) for row in rows]
+        found = [_ask(row, legs, identity, auto_pack) for row in rows]
         meta = {"format": FORMAT, "set": mark["set"], "data": ctx["data"], "code": _commit(),
-                "search": _settings_of_search(), "input_digest": input_digest(rows),
+                "search": _settings_of_search(), "auto_pack": auto_pack, "input_digest": input_digest(rows),
                 "answers": sorted({(r["id"], *i) for r in rows for i in _answer_ids(r)})}
     bad = [f"{r['id']} {r['error']}" for r in found if "error" in r]
     _write_private(out, json.dumps({"meta": {**meta, "complete": not bad}, "results": found}))
@@ -730,9 +766,15 @@ def pool(copy: Path, questions: Path, vectors: Path, out: Path) -> dict[str, Any
             whole = [identity.result(r, legs.pieces)["seen"] for r in found]
             if problem := legs.problem():
                 raise EvalError(problem, [row["id"]])
+            try:
+                _dispatch(row, legs, POOL_DEPTH, True)
+            except EvalError as exc:
+                raise EvalError(exc.code, [row["id"]]) from None
+            chosen = [identity.result(r, legs.pieces)["seen"] for r in legs.outcome.results[:POOL_DEPTH]]
             legs.reset()
             ways = {
                 "query": [[g[0] for g in seen] for seen in whole],
+                "auto_pack": [[g[0] for g in seen] for seen in chosen],
                 "vector": [[((r.metadata or {}).get("pack_id") or "", "row", r.source_id)]
                            for r in hybrid._vector_search(text, spaces, POOL_DEPTH, pack_ids=packs)],
                 "bm25": [[(h.get("pack_id") or "", "node", h["node_id"])] for h in
@@ -782,7 +824,8 @@ def judge(row: dict[str, Any], results: list[dict[str, Any]]) -> tuple[list[int]
     return grades, unjudged
 
 
-def measure(row: dict[str, Any], results: list[dict[str, Any]]) -> dict[str, float | None]:
+def measure(row: dict[str, Any], results: list[dict[str, Any]], packs: list[str] | None = None,
+            ) -> dict[str, float | None]:
     grades, _ = judge(row, results)
     wanted = [a["grade"] for a in row.get("answers", [])]
     first = next((n for n, g in enumerate(grades, 1) if g == 2), None)
@@ -795,6 +838,12 @@ def measure(row: dict[str, Any], results: list[dict[str, Any]]) -> dict[str, flo
                                     for k in HITS_AT}
     out[f"mrr@{LIMIT}"] = (1 / first if first else 0.0) if full else None
     out[f"ndcg@{LIMIT}"] = dcg(grades) / dcg(sorted(wanted, reverse=True)) if wanted else None
+    # 고른 팩에 가장 높은 등급의 정답이 있으면 맞게 고른 것이다.
+    best = {i["pack"] for a in row.get("answers", []) if a["grade"] == max(wanted) for i in a["ids"]}
+    choice = None if packs is None or not wanted else (
+        "none" if not packs else "right" if best & set(packs) else "wrong")
+    for name in ("right", "wrong", "none"):
+        out[f"pack_{name}"] = None if choice is None else float(choice == name)
     return out
 
 
@@ -827,9 +876,14 @@ def _known_answers(data: dict[str, Any]) -> set[tuple[str, ...]]:
     return known
 
 
+def _measured(row: dict[str, Any], by_id: dict[str, Any]) -> dict[str, float | None]:
+    got = by_id[row["id"]]
+    return measure(row, got["results"], got.get("packs"))
+
+
 def _summary(rows: list[dict[str, Any]], by_id: dict[str, Any]) -> dict[str, Any]:
     answered = [r for r in rows if r["status"] == "answered"]
-    each = {r["id"]: measure(r, by_id[r["id"]]["results"]) for r in answered}
+    each = {r["id"]: _measured(r, by_id) for r in answered}
 
     def table(part: list[dict[str, Any]]) -> dict[str, Any]:
         names = measure({}, [])
@@ -842,6 +896,8 @@ def _summary(rows: list[dict[str, Any]], by_id: dict[str, Any]) -> dict[str, Any
     return {
         "all": table(answered),
         "by_type": {t: table([r for r in answered if r["type"] == t]) for t in TYPES},
+        "by_tag": {t: table([r for r in answered if t in r.get("tags", [])])
+                   for t in sorted({t for r in rows for t in r.get("tags", [])})},
         "partial_only": sum(1 for r in answered if all(a["grade"] == 1 for a in r["answers"])),
         "no_answer": {"n": len(none), "returned_any": sum(1 for r in none if shown[r["id"]])},
         "undecided": len(rows) - len(shown),
@@ -862,16 +918,21 @@ def score(questions: Path, runs: list[Path], split: str | None = None, origin: s
         raise EvalError("unverified_answers", unknown)
     rows = [r for r in rows if split in (None, r["split"]) and origin in (None, r["origin"])]
     out: dict[str, Any] = {"judgments": judgment_digest(rows)[:12],
-                           "runs": [_summary(rows, d["by_id"]) for d in loaded]}
+                           "runs": [{"auto_pack": d["meta"].get("auto_pack", False), **_summary(rows, d["by_id"])}
+                                    for d in loaded]}
     if len(loaded) == 2:
         a, b = loaded
         pending = sorted({q for s in out["runs"] for q in s["unjudged"]})
         change: dict[str, Any] = {}
         for name in measure({}, []):
-            pairs = [(r["id"], measure(r, a["by_id"][r["id"]]["results"])[name],
-                      measure(r, b["by_id"][r["id"]]["results"])[name]) for r in rows if r["status"] == "answered"]
+            if name == "pack_none":  # 고르지 않은 것은 그 자체로 낫거나 못하지 않다
+                continue
+            sign = -1 if name == "pack_wrong" else 1
+            pairs = [(r["id"], _measured(r, a["by_id"])[name], _measured(r, b["by_id"])[name])
+                     for r in rows if r["status"] == "answered"]
             sure = [(q, x, y) for q, x, y in pairs if x is not None and y is not None and q not in pending]
-            change[name] = {"better": [q for q, x, y in sure if y > x], "worse": [q for q, x, y in sure if y < x],
+            change[name] = {"better": [q for q, x, y in sure if sign * (y - x) > 0],
+                            "worse": [q for q, x, y in sure if sign * (y - x) < 0],
                             "same": sum(1 for _, x, y in sure if x == y),
                             "mean_change": round(sum(y - x for _, x, y in sure) / len(sure), 4) if sure else None}
         out["compare"] = {"final": not pending, "needs_judgment": pending, "change": change,
@@ -892,6 +953,7 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name)
         for option in ("--copy", "--questions", "--vectors", "--out"):
             p.add_argument(option, type=Path, required=True)
+    p.add_argument("--auto-pack", action="store_true")  # run만 받는다
     p = sub.add_parser("score")
     p.add_argument("--questions", type=Path, required=True)
     p.add_argument("--split", choices=("dev", "test"))
@@ -914,8 +976,10 @@ def main(argv: list[str] | None = None) -> int:
             done: dict[str, Any] = {"prepared": True}
         elif args.command == "score":
             done = score(args.questions, args.runs, args.split, args.origin)
+        elif args.command == "pool":
+            done = pool(args.copy, args.questions, args.vectors, args.out)
         else:
-            done = {"pool": pool, "run": run}[args.command](args.copy, args.questions, args.vectors, args.out)
+            done = run(args.copy, args.questions, args.vectors, args.out, args.auto_pack)
     except EvalError as exc:
         print(f"ERROR {exc}", file=sys.stderr)
         return 1
