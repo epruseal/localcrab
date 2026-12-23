@@ -430,9 +430,8 @@ def _content_texts(
             slots += [stored] if stored is not None else [(key, props) for key in _derived_text_ids(source_id, text)]
 
 
-# The receipt keys that confirm a saved text. ``sql`` (the registry) holds ids only, but the
-# builder writes it only after the graph has the node with the text.
-_TEXT_CONFIRMATIONS = ("graph", "docs", "vector", "documents", "vector", "sql")
+# The receipt keys that confirm a saved text.
+_TEXT_CONFIRMATIONS = ("graph", "docs", "vector", "documents")
 
 
 def _text_landed(stores: dict[str, Any]) -> bool:
@@ -2425,7 +2424,7 @@ def pack_create(
     # probes below read from) is down, there is nothing safe to register.
     # Same precondition pack_ingest already enforces; doing it here too
     # means graph-unavailable can never leave a registry row pointing at a
-    # pack that was never actually written (docs/sql/vector/audit partial
+    # pack that was never actually written (docs/vector/audit partial
     # state with no compensating action needed, because nothing was
     # registered in the first place).
     if not getattr(graph, "available", False):

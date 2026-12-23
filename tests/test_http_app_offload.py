@@ -911,7 +911,6 @@ def test_real_stores_handle_a_read_during_a_write_without_losing_a_leg(real_env)
         assert "error" not in result, result
         stores = result["stores"]
         assert stores["graph"] == "ok"
-        assert stores["sql"] == "ok"
         assert stores["vector"] == "ok"
         assert stores["audit"] == "ok"
         assert stores["docs"].startswith("ok")

@@ -75,7 +75,7 @@ def _whole(world: World) -> dict[str, list[str]]:
         for (table,) in world.run(role, listing):
             out[f"{role}.{table}"] = sorted(map(repr, world.run(role, f'SELECT * FROM "{table}"')))
     names = {name.split(".")[1]: rows for name, rows in out.items()}
-    assert all(names[table] for table in ("packs", "graph_nodes", "graph_edges", "doc_nodes", "ontology_nodes"))
+    assert all(names[table] for table in ("packs", "graph_nodes", "graph_edges", "doc_nodes"))
     assert any(ANCHOR in row for row in names[_table(world)])
     return out
 

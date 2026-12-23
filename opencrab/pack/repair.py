@@ -3,7 +3,7 @@
 ``opencrab packs repair-rows``의 본체다. 단일 SQLite 배치만 받는다. id 하나의 여러 표를 한 트랜잭션에서
 바꿀 수 있는 배치이기 때문이다.
 
-- 있는 그래프 노드와 엣지는 바꾸지 않는다. 노드가 그래프에 있으면 문서, 등록부, 벡터를 그래프에 맞춘다.
+- 있는 그래프 노드와 엣지는 바꾸지 않는다. 노드가 그래프에 있으면 문서와 벡터를 그래프에 맞춘다.
 - 그래프에 없는 문서 행은 지우지 않고 그래프에 되살린다. 그 문서 행은 바꾸지 않는다.
 - 어긋난 표만 쓴다. 고칠 근거가 없는 id는 이유와 함께 보고한다.
 
@@ -46,8 +46,7 @@ logger = logging.getLogger(__name__)
 SCHEMA = "localcrab.pack-repair/v1"
 # 이 명령이 고치는 검사. 나머지 검사는 건수만 보고한다.
 REPAIRABLE = ("graph_missing", "document_missing", "document_type_differs", "document_space_differs",
-              "document_owner_differs", "vector_owner_differs", "vector_text_differs", "registry_missing",
-              "registry_type_differs")
+              "document_owner_differs", "vector_owner_differs", "vector_text_differs")
 _MATCH_TERMS = 50
 
 
@@ -62,7 +61,6 @@ class _Rows:
     node_id: str
     graph: tuple[str, str | None, str] | None  # 형, 공간, 속성
     docs: list[tuple[str, str, str, str]]  # 공간, 형, 속성, 시각
-    registry: list[tuple[str, str]]  # 공간, 형
     source: tuple[str, str] | None  # 본문, 메타데이터
     vector: tuple[str | None, str | None, str | None, str] | None  # 파티션, 본문, 메타데이터, 임베딩의 지문
     edges: dict[str, int]  # 이 노드에 닿은 엣지 수, 엣지의 소유 팩마다
@@ -149,13 +147,11 @@ def _read(conn: sqlite3.Connection, table: str, node_id: str, spaces: list[str])
         return None if row is None else tuple(row)
 
     graph = one("SELECT node_type, space_id, properties FROM main.graph_nodes WHERE node_id = ?")
-    # 문서와 등록부의 키는 (공간, id)다. 공간 목록을 함께 주어야 키 색인을 쓴다.
+    # 문서의 키는 (공간, id)다. 공간 목록을 함께 주어야 키 색인을 쓴다.
     in_spaces = "node_id = ? AND space IN (SELECT value FROM json_each(?))"
     keys = (node_id, json.dumps(spaces + ([graph[1]] if graph and graph[1] and graph[1] not in spaces else [])))
     docs = [tuple(row) for row in conn.execute(
         f"SELECT space, node_type, properties, updated_at FROM main.doc_nodes WHERE {in_spaces} ORDER BY space", keys)]
-    registry = [tuple(row) for row in conn.execute(
-        f"SELECT space, node_type FROM main.ontology_nodes WHERE {in_spaces} ORDER BY space", keys)]
     mapped = {row[0] for row in conn.execute(f"SELECT space FROM main.{bm25.DOCS} WHERE {in_spaces}", keys)}
     pending = conn.execute(f"SELECT 1 FROM main.{bm25.PENDING} WHERE {in_spaces}", keys).fetchone()
     vector = one(f'SELECT pack_id, document, metadata, embedding FROM main."{table}" WHERE node_id = ?')
@@ -168,7 +164,6 @@ def _read(conn: sqlite3.Connection, table: str, node_id: str, spaces: list[str])
         node_id=node_id,
         graph=graph,
         docs=docs,
-        registry=registry,
         source=one("SELECT text, metadata FROM main.doc_sources WHERE source_id = ?"),
         vector=vector and (*vector[:3], hashlib.sha256(vector[3]).hexdigest()),
         edges=dict(edges),
@@ -179,9 +174,9 @@ def _read(conn: sqlite3.Connection, table: str, node_id: str, spaces: list[str])
 
 
 def _all_spaces(conn: sqlite3.Connection) -> list[str]:
-    """문서, 문서의 색인과 등록부에 있는 공간 이름."""
+    """문서와 문서의 색인에 있는 공간 이름."""
     spaces: set[str] = set()
-    for table in ("doc_nodes", "ontology_nodes", bm25.DOCS, bm25.PENDING):
+    for table in ("doc_nodes", bm25.DOCS, bm25.PENDING):
         spaces.update(json.loads(audit._spaces(conn, table)))
     return sorted(spaces)
 
@@ -195,7 +190,6 @@ def _state(rows: _Rows) -> audit.NodeState:
     state = audit.NodeState(
         graph=(owner, rows.graph[0], rows.graph[1]) if rows.graph else None,
         docs=[(_pack(raw), kind, space) for space, kind, raw, _ in rows.docs],
-        registry=[(kind, space) for space, kind in rows.registry],
         has_vector=rows.vector is not None, vector=audit._owner(rows.vector[0]) if rows.vector else None,
         vector_meta=_pack(rows.vector[2]) if rows.vector else None,
         has_source=rows.source is not None, source=_pack(rows.source[1]) if rows.source else None,
@@ -291,8 +285,6 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
             action.writes.append("other_space_documents")
         action.replaces = sorted(str(owner) for owner in others)
 
-    if action.space is not None and not state.title_anchor and (action.node_type, action.space) not in state.registry:
-        action.writes.append("registry")
     if state.has_vector and state.vector is None:
         raise _SkipError("row_without_pack")
     text, meta = _vector_content(action)
@@ -443,8 +435,6 @@ def _write(action: _Action, stores: Any, vectors: list[list[float]] | None) -> N
         stores.graph.upsert_node(action.node_type, node_id, action.props, action.space)
     if "document" in action.writes:
         stores.doc.upsert_node_doc(action.space, action.node_type, node_id, action.props)
-    if "registry" in action.writes:
-        stores.sql.register_node(action.space, action.node_type, node_id)
     if action.vector is not None:
         text, meta = action.vector
         stores.vector.upsert_precomputed([text], [dict(meta)], [node_id], vectors)

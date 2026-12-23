@@ -138,20 +138,20 @@ def test_a_landed_response_is_the_builder_receipt(rest, monkeypatch, path, body,
     assert rest.metered() == [path]
 
 
-@pytest.mark.parametrize(("path", "body", "store", "method", "leg"), [
-    ("/api/nodes", NODE_ARGS, "docs", "upsert_node_doc", "docs"),
-    ("/api/nodes", NODE_ARGS, "sql", "register_node", "sql"),
-    ("/api/edges", EDGE_ARGS, "sql", "register_edge", "sql"),
-])
-def test_an_optional_store_failure_alone_stays_a_metered_200(
-    rest, monkeypatch, path, body, store, method, leg
-):
+@pytest.mark.parametrize(("path", "body"), [("/api/nodes", NODE_ARGS), ("/api/edges", EDGE_ARGS)])
+def test_an_optional_store_failure_alone_stays_a_metered_200(rest, monkeypatch, path, body):
     rest.env.seed_endpoints()
-    monkeypatch.setattr(getattr(rest, store), method, _raise)
+    real = rest.docs.log_event
+
+    def log_event(event, *args, **kwargs):  # the meter writes its own event with the same method
+        return _raise() if event == "edge_upsert" else real(event, *args, **kwargs)
+
+    monkeypatch.setattr(rest.docs, "upsert_node_doc", _raise)
+    monkeypatch.setattr(rest.docs, "log_event", log_event)
     response = rest.post(path, body)
     assert response.status_code == 200, response.text
     assert response.json()["stores"]["graph"] == "ok"
-    assert response.json()["stores"][leg] == "error: RuntimeError"
+    assert response.json()["stores"]["docs"] == "error: RuntimeError"
     assert rest.metered() == [path]
 
 
@@ -188,17 +188,12 @@ def test_a_graph_exception_is_a_500(either, monkeypatch, path, body, method):
     assert not either.has_node() and not either.has_edge()
 
 
-@pytest.mark.parametrize(("path", "body", "store", "method"), [
-    ("/api/nodes", NODE_ARGS, "docs", "upsert_node_doc"),
-    ("/api/edges", EDGE_ARGS, "sql", "register_edge"),
-])
-def test_a_rolled_back_unit_is_a_500(single, monkeypatch, path, body, store, method):
+def test_a_rolled_back_unit_is_a_500(single, monkeypatch):
     """In one shared transaction the failure of another store undoes the graph write."""
-    single.env.seed_endpoints()
-    monkeypatch.setattr(getattr(single, store), method, _raise)
-    stores = _assert_refused(single, single.post(path, body), 500)
+    monkeypatch.setattr(single.docs, "upsert_node_doc", _raise)
+    stores = _assert_refused(single, single.post("/api/nodes", NODE_ARGS), 500)
     assert stores["graph"] == "error: rolled back"
-    assert not single.has_node() and not single.has_edge()
+    assert not single.has_node()
 
 
 @pytest.mark.parametrize(("path", "body", "event"), [

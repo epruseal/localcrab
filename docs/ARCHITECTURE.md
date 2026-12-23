@@ -464,9 +464,9 @@ table 교체 없이 receipt만 기록하고, 다른 상태는 target conflict로
   *.anncache        # 벡터 DB에서 만든 ANN 행 파일 (#956. 지우면 다시 만든다. 백업 대상에서 제외)
   chroma/           # 2.0.0 전의 Chroma 벡터(있으면). 서비스는 읽지 않는다
   docs/             # 2.0.0 전의 JSON 문서 파일(있으면). 서비스는 읽지 않는다
-  opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,
-                     # lever_simulations, rebac_policies(뒤의 셋은 행을 쓰는 제품 코드가
-                     # 없다. #1072, #1083)
+  opencrab.db       # SQLStore (SQLite) — users, packs, ontology_nodes/edges, impact_records,
+                     # lever_simulations, rebac_policies(ontology_nodes부터는 행을 쓰는
+                     # 제품 코드가 없다. #635, #1072, #1083)
   billing.db        # billing_events 전용 (issue #105부터 opencrab.db 분리 —
                      # write.lock 쓰기와 SQLite 파일 잠금이 경합하지 않도록)
   packs/            # 외부에서 채워 넣는 팩 스테이징 콘텐츠 (백업 대상에서 제외)
@@ -1348,7 +1348,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 `POST /api/nodes`와 `POST /api/edges`는 그래프가 확인한 쓰기만 200으로 알리고 사용량으로
 기록한다. 필수 저장소는 그래프 하나다(#163). 선택 저장소만 실패하고 그래프에 남은 쓰기는 200이며
-`stores`가 그 상태를 알린다. 단일 SQLite 파일에서는 노드의 docs, sql, vector 실패와 엣지의 sql
+`stores`가 그 상태를 알린다. `stores.sql`의 값은 `skipped (registry not written)` 하나다(#635). 단일 SQLite 파일에서는 노드의 docs, vector
 실패가 그래프 쓰기까지 되돌리므로 실패다. SQLite가 트랜잭션 전체를 되돌린 감사 실패도 같다(#822).
 다섯 파일 배치와 PostgreSQL의 REST는 저장소마다 커밋하므로 이 되돌림이 없다. MCP 도구의 판정과
 같다(`docs/mcp-protocol-compat.md`, #925).

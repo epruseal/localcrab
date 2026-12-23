@@ -1041,7 +1041,7 @@ def test_node_loader_reports_real_identity_conflict(tmp_path, monkeypatch, caplo
         env.close()
 
 
-@pytest.mark.parametrize("failure", ["embedding", "graph", "digest", "docs", "registry", "vector", "getter"])
+@pytest.mark.parametrize("failure", ["embedding", "graph", "digest", "docs", "vector", "getter"])
 def test_real_node_loader_logs_no_exception_text(tmp_path, monkeypatch, caplog, failure):
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.stores.local_graph_store import LocalGraphStore
@@ -1062,7 +1062,7 @@ def test_real_node_loader_logs_no_exception_text(tmp_path, monkeypatch, caplog, 
         "embedding": (env.vec, "prepare_upsert_vectors"),
         "graph": (graph, "upsert_node"), "digest": (graph, "get_node_digest"),
         "docs": (env.docs, "upsert_node_doc"),
-        "registry": (env.sql, "register_node"), "vector": (env.vec, "upsert_precomputed"),
+        "vector": (env.vec, "upsert_precomputed"),
         "getter": (env.docs, "get_source"),
     }[failure]
     monkeypatch.setattr(target, method, fail)
@@ -1085,7 +1085,7 @@ def test_real_node_loader_logs_no_exception_text(tmp_path, monkeypatch, caplog, 
         env.close()
 
 
-@pytest.mark.parametrize("failure", ["endpoint", "graph", "edge_probe", "held_probe", "registry"])
+@pytest.mark.parametrize("failure", ["endpoint", "graph", "edge_probe"])
 def test_real_edge_loader_logs_no_exception_text(tmp_path, monkeypatch, caplog, failure):
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.stores.local_graph_store import LocalGraphStore
@@ -1110,19 +1110,9 @@ def test_real_edge_loader_logs_no_exception_text(tmp_path, monkeypatch, caplog, 
 
     target, method = {
         "endpoint": (graph, "lookup_node_type"), "graph": (graph, "upsert_edge"),
-        "edge_probe": (graph, "get_edge"), "held_probe": (graph, "upsert_edge"),
-        "registry": (env.sql, "register_edge"),
+        "edge_probe": (graph, "get_edge"),
     }[failure]
     monkeypatch.setattr(target, method, fail)
-    if failure == "held_probe":
-        original_get = graph.get_edge
-        probes = []
-        def get_edge(*args, **kwargs):
-            probes.append(True)
-            if len(probes) > 1:
-                return fail(*args, **kwargs)
-            return original_get(*args, **kwargs)
-        monkeypatch.setattr(graph, "get_edge", get_edge)
     try:
         with principal_scope(principal):
             result = pack_load.load_edges(PACK, path, builder,

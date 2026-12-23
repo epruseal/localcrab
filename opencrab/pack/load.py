@@ -1897,18 +1897,18 @@ def _atomic_delete_space(raw, column_space):
 
 
 def _atomic_delete_registry_keys(conn, scope):
-    """현재 그래프가 증명하는 공간의 등록부 키만 고정한다."""
+    """현재 그래프가 증명하는 공간의 등록부 키만 고정한다.
+
+    #635 앞의 판이 쓴 행이다. 형은 그래프와 다를 수 있으므로 보지 않는다. 어긋난 형이 삭제를 막지 않는다.
+    """
     nodes = []
     edges = []
     endpoints = set()
     # 등록부의 키는 (from_space, from_id, relation, ...)이다. 공간을 주지 않으면 엣지마다 표 전체를 읽는다(#1133).
     # PostgreSQL의 삭제도 이 함수를 부른다. 두 방언에 있는 문장만 쓴다.
     spaces_in_use = delete_rows.distinct(conn, "ontology_edges", "from_space")
-    for node_type, node_id, space in scope["nodes"]:
+    for _node_type, node_id, space in scope["nodes"]:
         if conn.execute("SELECT 1 FROM ontology_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone():
-            row = conn.execute("SELECT node_type FROM ontology_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
-            if row[0] != node_type:
-                raise RuntimeError("delete registry node type differs")
             nodes.append((space, node_id))
     for from_id, relation, to_id in scope["edges"]:
         registered = {tuple(row) for space in spaces_in_use for row in conn.execute(
@@ -3554,13 +3554,12 @@ def _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps
     # | docs.node_type                    | 그렇다                   | doc_row_stale(#374, `_doc_node_fingerprints` 의 node_type 비교). 비교는 행을 읽고 지문으로 만들 수 있고 팩의 지문 조회가 성공했을 때만 한다. 아니면 기존 same 경로를 따르고 비교 생략 집계 경고를 남긴다 |
     # | docs.properties.<그 외 필드>      | 그렇다                   | doc_row_stale(#374, 무시 키를 뺀 properties 지문 비교). 부분 기록 잔존(그래프 성공, upsert_node_doc 실패)을 다음 런이 고친다. #358 이 없앤 우연한 자가 치유의 대체물이다. node_type 행과 같은 비교 가능 조건이 붙는다 |
     # | docs(audit_log, 별도 테이블)      | **그렇다, 이 PR 은 안 잡는다(2라운드 신규 확인)** | 없음. log_event 가 문서 upsert 와 같은 try 블록이라 그 실패만으로 stores.docs 상태가 에러로 찍힐 수 있다. #375 로 이관 |
-    # | sql registry ((space,node_id): node_type) | Yes (a stale type can persist) | Current readers count rows, copy values, or select by id. They do not use node_type for semantic decisions. The same path needs no convergence check. Reconsider this row if an active reader uses node_type for semantic decisions (#376). |
     # | vector(노드 임베딩)               | 그렇다(부분 복원·백엔드 삭제) | vec_row_missing(R1/opt-in, #377 로 해소 — load_chunks_incremental 의 R1/recover_vectors(#332) 와 같은 패턴을 `load_nodes_incremental`의 same 갈래에 이식) |
     #
     # 표가 드러내는 것: docs.node_type 과 docs.properties.<그 외 필드>는
     # #374 가 아래 doc_row_stale 로 닫았다. docs(audit_log)는 #375 가 상태를
     # 분리했고 치유는 하지 않는다(추가만 되는 이벤트라 비교할 기대 상태가
-    # 없다). sql(registry)는 #376, owner_id 는 #378 로 이관했다.
+    # 없다). owner_id 는 #378 로 이관했다. 노드 등록부에는 쓰지 않는다(#635).
     # vector(노드)는 #377 이 `load_nodes_incremental` 안에서 해소했다(그 함수의
     # vec_row_missing). "add_node 가 여러 저장소에 나눠 쓰고 부분
     # 실패가 가능하다"는 더 큰 부류의 남은 사각지대이며, #358(space 대칭
@@ -3757,7 +3756,7 @@ def load_nodes_incremental(
     def _drop_space(other_space: str, node_id: str) -> bool:
         """노드가 떠난 space 의 등록부 행과 doc 행을 지운다. doc 행을 지웠으면 True 다(#1140).
 
-        등록부 행을 먼저 지운다. 실패하면 doc 행이 남아 다음 증분이 `doc_node_spaces` 로 다시 시도한다.
+        등록부 행은 #635 앞의 판이 쓴 것이다. 먼저 지운다. 실패하면 doc 행이 남아 다음 증분이 `doc_node_spaces` 로 다시 시도한다.
         """
         with write_unit():
             sql.unregister_node(other_space, node_id)

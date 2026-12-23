@@ -83,7 +83,7 @@ def test_edge_between_existing_nodes_keeps_real_types(builder, pack_id):
     result = b.add_edge("resource", "doc1", "contains", "evidence", "tu1", pack_id=pack_id)
 
     assert result["stores"]["graph"] == "ok"
-    assert result["stores"]["sql"] == "ok"
+    assert result["stores"]["sql"] == "skipped (registry not written)"
     assert "missing_nodes" not in result
     # Real types, not the space defaults (resource -> Project, evidence -> TextUnit).
     assert _edges(graph) == [("Document", "doc1", "contains", "TextUnit", "tu1")]
@@ -105,8 +105,6 @@ def test_missing_endpoint_is_refused_not_defaulted(builder, pack_id, from_id, to
 
     assert result["stores"]["graph"].startswith("no match")
     assert result["missing_nodes"] == [expected_missing]
-    # The SQL registry must not list an edge the graph refused.
-    assert result["stores"]["sql"] == "skipped (missing node)"
     # Nothing written -- in particular no "Project"/"User" space-default row.
     assert _edges(graph) == []
 
@@ -140,7 +138,6 @@ def test_guard_is_inert_when_store_unavailable(tmp_path, sql, pack_id):
     result = b.add_edge("subject", "u1", "owns", "resource", "p1", pack_id=pack_id)
 
     assert result["stores"]["graph"] == "unavailable"
-    assert result["stores"]["sql"] == "skipped (graph unavailable)"
     assert "missing_nodes" not in result
     docs.close()
 
@@ -163,7 +160,6 @@ def test_endpoint_lookup_unavailable_refuses_write_end_to_end(tmp_path, sql, pac
     result = b.add_edge("subject", "u1", "owns", "resource", "p1", pack_id=pack_id)
 
     assert result["stores"]["graph"].startswith("unavailable")
-    assert result["stores"]["sql"] == "skipped (graph unavailable)"
     assert "missing_nodes" not in result
     docs.close()
 
@@ -186,6 +182,5 @@ def test_missing_lookup_node_type_method_refuses_write(tmp_path, sql, pack_id):
     result = b.add_edge("subject", "u1", "owns", "resource", "p1", pack_id=pack_id)
 
     assert result["stores"]["graph"] == "unavailable (lookup_node_type not implemented)"
-    assert result["stores"]["sql"] == "skipped (graph unavailable)"
     assert "missing_nodes" not in result
     docs.close()

@@ -934,7 +934,7 @@ class TestNodeEdgeWriteMCP:
         # 보고한다.
         assert set(result["stores"].keys()) == {"graph", "docs", "sql", "vector", "audit"}
         assert result["stores"]["graph"] == "ok"
-        assert result["stores"]["sql"] == "ok"
+        assert result["stores"]["sql"] == "skipped (registry not written)"
         assert result["stores"]["docs"].startswith("ok")
         assert result["stores"]["vector"] == "ok"
         # #375: log_event success is reported under its own key, separate
@@ -994,7 +994,7 @@ class TestNodeEdgeWriteMCP:
         # §1.3 수렴: edge builder 도 역할 기반 키(graph/sql/docs). docs 는 audit 표식.
         assert set(result["stores"].keys()) == {"graph", "sql", "docs"}
         assert result["stores"]["graph"] == "ok"
-        assert result["stores"]["sql"] == "ok"
+        assert result["stores"]["sql"] == "skipped (registry not written)"
         assert result["stores"]["docs"] == "audited"
         assert isinstance(result["receipt_id"], str)
 
@@ -1038,7 +1038,7 @@ class TestNodeEdgeWriteHTTP:
         assert set(body["stores"].keys()) == {"graph", "docs", "sql", "vector", "audit"}
         assert body["stores"]["graph"] == "ok"
         assert body["stores"]["docs"].startswith("ok")
-        assert body["stores"]["sql"] == "ok"
+        assert body["stores"]["sql"] == "skipped (registry not written)"
         # #375: log_event success is reported under its own key, separate
         # from the doc-row write's "docs" status.
         assert body["stores"]["audit"] == "ok"
@@ -1132,7 +1132,7 @@ class TestNodeEdgeWriteHTTP:
         # §1.3 수렴: HTTP edge 도 역할 기반 키(graph/sql/docs). docs 는 audit 표식.
         assert set(body["stores"].keys()) == {"graph", "sql", "docs"}
         assert body["stores"]["graph"] == "ok"
-        assert body["stores"]["sql"] == "ok"
+        assert body["stores"]["sql"] == "skipped (registry not written)"
         assert body["stores"]["docs"] == "audited"
         # §1.6 수렴: edge 응답에도 receipt.
         assert isinstance(body["receipt_id"], str)

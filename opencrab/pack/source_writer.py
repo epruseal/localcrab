@@ -54,6 +54,7 @@ from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.ontology.builder import (
+    REGISTRY_NOT_WRITTEN,
     SKIPPED_GRAPH_WRITE_FAILED,
     store_write_succeeded,
     validate_node_input,
@@ -452,7 +453,7 @@ def write_source(
                 logger.warning("Source embedding preparation failed: %s", redacted_chain_text(exc))
                 return {"source_id": source_id, "metadata": meta, "stores": {
                     "graph": "error: rolled back", "docs": "error: rolled back",
-                    "sql": "error: rolled back", "documents": "error: rolled back",
+                    "sql": REGISTRY_NOT_WRITTEN, "documents": "error: rolled back",
                     "vector": f"error: {type_or_action(exc)}",
                 }}
         output = None
@@ -476,7 +477,7 @@ def write_source(
                 skipped_graph = statuses.get("graph") in (_GRAPH_SKIPPED_FORK, _GRAPH_SKIPPED_LONG_ID)
                 mandatory = ["documents"]
                 if not skipped_graph:
-                    mandatory.extend(("graph", "docs", "sql"))
+                    mandatory.extend(("graph", "docs"))
                 if write_vector and vector is not None:
                     mandatory.append("vector")
                 if any(not store_write_succeeded(statuses, key) for key in mandatory):
@@ -486,7 +487,7 @@ def write_source(
         except PackWriteRejectedError as exc:
             return {"source_id": source_id, "metadata": meta, "stores": {
                 "graph": "error: rolled back", "docs": "error: rolled back",
-                "sql": "error: rolled back", "documents": "error: rolled back",
+                "sql": REGISTRY_NOT_WRITTEN, "documents": "error: rolled back",
                 "vector": "error: rolled back",
             }, **refused_field(exc)}
         except RollbackOnlyError:

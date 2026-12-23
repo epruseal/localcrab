@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from opencrab.config import Settings
 
 _REGISTRY = "opencrab.db"
-# 내용이 있으면 행이 생기는 표. 노드와 엣지의 등록은 opencrab.db에도 남는다.
+# 내용이 있으면 행이 생기는 표. opencrab.db에는 팩의 주입 시각이 남고, #635 앞의 판이 쓴 노드와 엣지의 등록이 있다.
 _CONTENT_TABLES = {"graph.db": ("graph_nodes",), "doc_store.db": ("doc_nodes", "doc_sources")}
 
 LOST_REGISTRY = (
@@ -71,7 +71,8 @@ def _content_was_stored(path: str) -> bool:
     """남은 파일 하나에 내용을 쓴 흔적이 있는지 본다. 손상된 파일은 근거로 쓰지 않는다.
 
     ``opencrab init``은 기본 팩의 행을 만든다. 그 행만으로는 새 설치와 구별할 수 없으므로 노드와 엣지의 등록이나
-    주입 시각을 함께 본다. 두 열은 옛 등록부에 없을 수 있다.
+    주입 시각을 함께 본다. 두 열은 옛 등록부에 없을 수 있다. 앵커는 주입으로 세지 않는다. 기본 팩에 앵커만 있으면
+    등록부에 흔적이 없다(#635). 그 앵커는 ``packs repair-anchors``가 다시 만든다.
     """
     if not os.path.isfile(path):
         return False

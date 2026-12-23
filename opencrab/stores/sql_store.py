@@ -957,6 +957,9 @@ class SQLStore:
     def register_node(self, space: str, node_type: str, node_id: str) -> None:
         """Insert or update a node registry entry.
 
+        No product code calls this method or ``register_edge`` (#635). The tests use them to make
+        the rows of an older version.
+
         Re-registering an existing ``(space, node_id)`` updates the existing
         row rather than deleting and reinserting it: the row keeps its ``id``
         and ``created_at``, and only ``node_type`` and ``updated_at`` change.

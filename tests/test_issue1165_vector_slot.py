@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from opencrab.auth import principal_scope
-from opencrab.ontology.builder import VECTOR_OF_SOURCE
+from opencrab.ontology.builder import REGISTRY_NOT_WRITTEN, VECTOR_OF_SOURCE
 from opencrab.pack import load as pack_load
 from opencrab.pack.load import LoadInput, prepared_load
 from tests._version_env import PACK
@@ -245,6 +245,7 @@ def test_a_node_does_not_take_the_vector_of_a_source(loads, write):
         stores = write(dep)
         if stores is not None:
             assert stores.pop("vector") == VECTOR_OF_SOURCE
+            assert stores.pop("sql") == REGISTRY_NOT_WRITTEN
             assert all(status.startswith("ok") for status in stores.values()), stores
     # `pack_ingest`는 팩의 앵커를 쓴다.
     embedded = [text for group, _held in dep.embedder.calls for text in group]
@@ -324,6 +325,7 @@ def test_a_source_that_cannot_be_read_stops_only_the_vector(loads, monkeypatch):
         patch.setattr(dep.docs, "get_source", broken)
         stores = dep.mcp("ontology_add_node", pack_id=PACK, **NODE)["stores"]
     assert stores.pop("vector") == "error: RuntimeError"
+    assert stores.pop("sql") == REGISTRY_NOT_WRITTEN
     assert all(status.startswith("ok") for status in stores.values()), stores
     assert dep.embedder.calls == [] and slots(loads) == before
     assert dep.graph.get_node("Document", "c1")["title"] == "노드 제목"

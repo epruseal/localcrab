@@ -192,7 +192,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab claim-data-dir` | PostgreSQL에 팩을 쓰는 데이터 디렉터리를 지금 `LOCAL_DATA_DIR`로 바꾼다. 기본은 읽기 전용이고 `--apply`로 적용한다([절차](./docs/pack-contract-layer.md#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)) |
 | `opencrab packs list` | 등록부에서 읽을 수 있는 팩 목록. 판, 노드와 엣지 수, 경로는 `<LOCAL_DATA_DIR>/packs/` 아래의 매니페스트에서 읽고 없으면 빈칸이다. 표 뒤에 팩마다 소유 여부와 만든 때, 마지막 주입, 마지막 변경 시각을 한 줄씩 낸다([뜻](./docs/pack-contract-layer.md#팩의-소유-여부와-세-시각-504)) |
 | `opencrab packs show <pack_id>` | 읽을 수 있는 팩 하나의 제목, 설명과 매니페스트 값. 매니페스트가 없으면 그 값은 `null`이다 |
-| `opencrab packs audit PACK_ID\|--all` | 팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(`--limit`, `--json-values`, `--file <세트>/single.db`, [검사 표](./docs/pack-contract-layer.md#팩-정합성-진단-237)) |
+| `opencrab packs audit PACK_ID\|--all` | 팩의 그래프, 노드 문서, 원문, 벡터가 서로 맞는지 읽기 전용으로 진단한다(`--limit`, `--json-values`, `--file <세트>/single.db`, [검사 표](./docs/pack-contract-layer.md#팩-정합성-진단-237)) |
 | `opencrab packs repair-rows PACK_ID\|--all` | 진단이 찾은 어긋난 노드 행을 고친다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. 단일 SQLite 배치만 받는다 |
 | `opencrab packs delete PACK_ID` | 팩 하나를 모든 저장소와 등록부에서 지운다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. 이미 만든 세트가 있으면 `--backup-to` 대신 `--use-backup SET`을 준다. `--unregistered`는 등록 행 없이 남은 내용을 지운다. 단일 SQLite 배치만 받는다([절차](./docs/pack-contract-layer.md#팩-삭제-명령-178-179)) |
 | `opencrab packs register PACK_ID` | 등록부에 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다. 기본은 계획만 내고 `--apply`로 적용한다. 모든 배치가 받는다([절차와 거부](./docs/pack-contract-layer.md#등록부-밖-팩-id의-등록-1044)) |

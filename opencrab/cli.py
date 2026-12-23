@@ -2814,7 +2814,7 @@ def packs_prune_audit(before_text: str, apply_changes: bool) -> None:
               help="백업 세트의 single.db를 불변 읽기로 진단한다.")
 def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool, provenance: bool,
                 file_path: str | None) -> None:
-    """팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(#237).
+    """팩의 그래프, 노드 문서, 원문, 벡터가 서로 맞는지 읽기 전용으로 진단한다(#237).
 
     결과는 JSON이다. 종료 코드 0은 통과나 경고, 1은 실패 판정, 2는 진단하지 못함이다. 검사 표는
     docs/pack-contract-layer.md의 "팩 정합성 진단" 절에 있다.

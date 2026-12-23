@@ -116,7 +116,7 @@ def test_builder_embedding_preparation_warning_has_no_text(shared_stores, caplog
                   "Node embedding preparation failed: RuntimeError <- OSError")
     assert receipt["stores"] == {
         "graph": "error: rolled back", "docs": "error: rolled back",
-        "sql": "error: rolled back", "audit": "error: rolled back",
+        "sql": "skipped (registry not written)", "audit": "error: rolled back",
         "vector": "error: RuntimeError",
     }
     assert _count(path, "SELECT count(*) FROM graph_nodes WHERE node_id='n1'") == 0
@@ -139,7 +139,7 @@ def test_source_embedding_preparation_warning_has_no_text(shared_stores, caplog)
                   "Source embedding preparation failed: RuntimeError <- OSError")
     assert receipt["stores"] == {
         "graph": "error: rolled back", "docs": "error: rolled back",
-        "sql": "error: rolled back", "documents": "error: rolled back",
+        "sql": "skipped (registry not written)", "documents": "error: rolled back",
         "vector": "error: RuntimeError",
     }
     assert _count(path, "SELECT count(*) FROM graph_nodes WHERE node_id='s1'") == 0

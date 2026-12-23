@@ -40,9 +40,9 @@ def _world(env):  # noqa: F811
 
 
 def _rows(env):  # noqa: F811
-    """엣지를 적는 세 자리의 행 수. 거부된 쓰기는 어느 것도 바꾸지 않는다. 팩 앵커의 복구는 노드의 감사 행을 남긴다."""
+    """엣지를 적는 두 자리의 행 수. 거부된 쓰기는 어느 것도 바꾸지 않는다. 팩 앵커의 복구는 노드의 감사 행을 남긴다."""
     return [env.conn.execute(f"SELECT count(*) FROM {source}").fetchone()[0]
-            for source in ("graph_edges", "ontology_edges", "audit_log WHERE event_type = 'edge_upsert'")]
+            for source in ("graph_edges", "audit_log WHERE event_type = 'edge_upsert'")]
 
 
 def _set_node(env, node_id, **columns):  # noqa: F811

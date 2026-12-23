@@ -99,8 +99,6 @@ def test_the_rest_of_an_edge_load_stays_out_of_the_new_pack(env, monkeypatch, ch
         assert load_edges(env, path, applied=applied) == (1, 0, 2)
         # new_row keeps the edge that the first row wrote. new_pack deleted it.
         assert edges(env) == ({EDGES[0]} if change is new_row else set())
-        assert {row[0] for row in env.shared.connection().execute(
-            "SELECT from_id FROM ontology_edges WHERE to_id IN ('n3', 'n4')")} == set()
         assert applied == {(source, "cites", target) for source, target in EDGES}
         # The endpoints are there: a direct builder call and a new load reach the new pack.
         direct = env.builder.add_edge("resource", "n2", "cites", "resource", "n3", {"source_label": "cites"},
@@ -121,7 +119,7 @@ def test_the_rest_of_a_node_load_stays_out_of_the_new_pack(env, monkeypatch, cha
         assert pack_load.load_nodes(PACK, path, env.builder, {}) == (1, 0, 2)
         conn = env.shared.connection()
         left = {"m1"} if change is new_row else set()
-        for table, column in (("graph_nodes", "node_id"), ("doc_nodes", "node_id"), ("ontology_nodes", "node_id"),
+        for table, column in (("graph_nodes", "node_id"), ("doc_nodes", "node_id"),
                               (env.vec._table, "node_id")):
             found = {row[0] for row in conn.execute(f"SELECT {column} FROM {table}")} & set(names)
             assert found == left, table

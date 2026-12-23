@@ -369,8 +369,8 @@ class TestNumericCanonicalForm:
         assert self._fp(a=1) == self._fp(a=1, id="x", space="s", owner_id="o", pack="p")
 
 
-class TestOldSpaceRecoveryWithRegistryFailure:
-    """#375 이관 잔여 2: 타입(과 space) 변경 + 등록부 실패가 같은 런에 겹쳐도 구 space
+class TestOldSpaceRecoveryWithDocumentFailure:
+    """#375 이관 잔여 2: 타입(과 space) 변경 + 문서 쓰기 실패가 같은 런에 겹쳐도 구 space
     문서 행은 다음 런에 회수된다."""
 
     def test_old_space_doc_row_is_removed_on_the_next_run(
@@ -383,13 +383,13 @@ class TestOldSpaceRecoveryWithRegistryFailure:
         f2 = _write_jsonl(tmp_path / "n2.jsonl",
                           [_node(id="n1", node_type="Agent", space="subject")])
 
-        def registry_boom(*_a, **_kw):
-            raise RuntimeError("registry down")
+        def docs_boom(*_a, **_kw):
+            raise RuntimeError("docs down")
 
         with monkeypatch.context() as m:
-            m.setattr(builder._sql, "register_node", registry_boom)
+            m.setattr(builder._docs, "upsert_node_doc", docs_boom)
             first = _incremental(live, pack_sql, f2)
-        assert first[4] >= 1, "전제: 등록부 실패가 err 로 잡힌다"
+        assert first[4] >= 1, "전제: 문서 쓰기 실패가 err 로 잡힌다"
 
         second = _incremental(live, pack_sql, f2)
         assert second[4] == 0

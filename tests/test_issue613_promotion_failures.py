@@ -34,6 +34,7 @@ from tests.test_issue925_graph_write_is_error import (
     _build_env,
     _close,
     _raise,
+    lose_transaction,
 )
 
 # Literal on purpose: this text is the response contract.
@@ -224,11 +225,11 @@ class TestMcpApply:
 
     def test_optional_store_failure_alone_is_a_stored_item(self, env, era, monkeypatch):
         monkeypatch.setattr(env.docs, "upsert_node_doc", _raise)
-        monkeypatch.setattr(env.ctx["sql"], "register_edge", _raise)
+        monkeypatch.setattr(env.docs, "log_event", _raise)
         body = _succeeded(_apply(env, era, FULL), era)
         assert body["summary"] == {"nodes_written": 2, "edges_written": 1, "errors": 0}
         assert body["node_receipts"][0]["stores"]["docs"] == "error: RuntimeError"
-        assert body["edge_receipts"][0]["stores"]["sql"] == "error: RuntimeError"
+        assert body["edge_receipts"][0]["stores"]["docs"] == "error: RuntimeError"
 
     def test_refused_items_state_their_reason(self, env, era):
         """The builder raises for these. Each entry names the rule, as the
@@ -300,7 +301,7 @@ class TestMcpApply:
         back, so the same failure that is harmless above loses the item."""
         _succeeded(_apply(single_env, era, _package([_node("a613"), _node("b613")])), era)
         monkeypatch.setattr(single_env.docs, "upsert_node_doc", _raise)
-        monkeypatch.setattr(single_env.ctx["sql"], "register_edge", _raise)
+        monkeypatch.setattr(single_env.docs, "log_event", lose_transaction(single_env.ctx["sql"]))
         body = _failed(_apply(single_env, era, _package(
             [_node("c613")], [_edge("a613", "b613")]
         )))

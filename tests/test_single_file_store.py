@@ -4018,8 +4018,7 @@ def test_source_unavailable_vector_rolls_back_required_writes(stores, monkeypatc
         sql.close()
 
 
-@pytest.mark.parametrize("failure", ["documents", "registry"])
-def test_source_required_write_failure_rolls_back(stores, monkeypatch, failure):
+def test_source_required_write_failure_rolls_back(stores, monkeypatch):
     from opencrab.auth import Principal, create_user, principal_scope
     from opencrab.ontology.query import HybridQuery
     from opencrab.pack.ownership import create_pack
@@ -4034,8 +4033,7 @@ def test_source_required_write_failure_rolls_back(stores, monkeypatch, failure):
     def fail(*_args, **_kwargs):
         raise RuntimeError("injected failure")
 
-    monkeypatch.setattr(docs if failure == "documents" else sql,
-                        "upsert_source" if failure == "documents" else "register_node", fail)
+    monkeypatch.setattr(docs, "upsert_source", fail)
     try:
         with principal_scope(Principal(user_id=owner, is_local=True, disabled=False)):
             receipt = write_source(sql, hybrid, docs, vec, graph=graph, text="text",
@@ -4144,10 +4142,10 @@ def test_builder_single_db_guard_allows_valid_node_and_edge(supported_stores):
             for node in ("n1", "n2"):
                 result = builder.add_node("resource", "Document", node, {"title": node}, pack_id="p")
                 assert result["stores"]["graph"] == "ok"
-                assert result["stores"]["sql"] == "ok"
+                assert result["stores"]["sql"] == "skipped (registry not written)"
             edge = builder.add_edge("resource", "n1", "cites", "resource", "n2", pack_id="p")
         assert edge["stores"]["graph"] == "ok"
-        assert edge["stores"]["sql"] == "ok"
+        assert edge["stores"]["sql"] == "skipped (registry not written)"
     finally:
         sql.close()
 
@@ -4198,15 +4196,14 @@ def test_builder_edge_audit_failure_does_not_rollback_required_writes(stores, mo
             receipt = builder.add_edge("resource", "n1", "cites", "resource", "n2", pack_id="p")
         assert receipt["stores"]["docs"].startswith("error:")
         assert receipt["stores"]["graph"] == "ok"
-        assert receipt["stores"]["sql"] == "ok"
         with sqlite3.connect(path) as conn:
             assert conn.execute("SELECT count(*) FROM graph_edges").fetchone()[0] == 1
-            assert conn.execute("SELECT count(*) FROM ontology_edges").fetchone()[0] == 1
     finally:
         sql.close()
 
 
-def test_builder_edge_registry_failure_rolls_back_graph(stores, monkeypatch):
+@pytest.mark.parametrize("failure", ["graph raises after its write", "audit loses the transaction"])
+def test_builder_edge_failure_rolls_back_graph(stores, monkeypatch, failure):
     from opencrab.auth import Principal, create_user, principal_scope
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.pack.ownership import create_pack
@@ -4221,9 +4218,19 @@ def test_builder_edge_registry_failure_rolls_back_graph(stores, monkeypatch):
         with principal_scope(principal):
             for node in ("n1", "n2"):
                 builder.add_node("resource", "Document", node, {"title": node}, pack_id="p")
-            def fail(*_args):
-                raise RuntimeError("registry failure")
-            monkeypatch.setattr(sql, "register_edge", fail)
+            def lose(*_args, **_kwargs):
+                with shared.joined_tx() as conn:
+                    conn.rollback()
+                    raise RuntimeError("the audit write ended the transaction")
+            upsert_edge = graph.upsert_edge
+
+            def write_and_raise(*args, **kwargs):
+                upsert_edge(*args, **kwargs)
+                raise RuntimeError("after the write")
+            if failure.startswith("audit"):
+                monkeypatch.setattr(docs, "log_event", lose)
+            else:
+                monkeypatch.setattr(graph, "upsert_edge", write_and_raise)
             receipt = builder.add_edge("resource", "n1", "cites", "resource", "n2", pack_id="p")
         assert receipt["stores"]["graph"].startswith("error:")
         with sqlite3.connect(path) as conn:
