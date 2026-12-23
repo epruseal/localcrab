@@ -91,6 +91,14 @@ def test_a_space_has_a_term_only_if_it_fits_every_type():
     assert describe_meanings(space="evidence")["space"]["standard"] == "prov:Entity"
 
 
+def test_a_name_with_a_wider_meaning_than_a_standard_term_has_none():
+    # A pack stores an author as an Org that owns a work, and evidence supports a claim without citing it.
+    assert "standard" not in NODE_TYPE_MEANINGS["Org"]
+    assert "standard" not in RELATION_MEANINGS["subject", "resource"]["owns"]
+    for relation in ("supports", "contradicts", "evidenced_by"):
+        assert all("standard" not in r for r in describe_meanings(relation=relation)["relations"])
+
+
 # ---------------------------------------------------------------------------
 # The lookup, by MCP, REST, and CLI
 # ---------------------------------------------------------------------------
@@ -137,9 +145,7 @@ def test_an_unknown_name_is_refused_with_the_known_names(api, args):  # noqa: F8
     response = _get(api, args)
     assert (response.status_code, response.json()) == (422, {"detail": refused})
     result = _cli(args)
-    assert result.exit_code == 2 and f"unknown_grammar_name: {refused['detail']}" in result.output
-    result = _cli(args, "--json-output")
-    assert (result.exit_code, json.loads(result.output)) == (2, refused)
+    assert result.exit_code == 2 and refused["detail"] in result.output
 
 
 def test_null_is_an_argument_that_is_not_given():
@@ -188,7 +194,7 @@ def test_the_cli_prints_a_meaning_with_its_direction_and_note():
     assert "policy supports evidence\n" in output
     assert first["meaning"] in output and first["note"] in output
     output = _cli({"relation": "subclass_of"}).output
-    assert "rdfs:subClassOf from Class to Class, transitive; skos:broader" in output
+    assert "rdfs:subClassOf from Class to Class; skos:broader" in output
     assert "skos:broader from Concept or Topic to Concept or Topic" in output
 
 

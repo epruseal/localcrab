@@ -51,7 +51,10 @@ NODE_TYPE_MEANINGS: dict[str, dict[str, Any]] = {
     # subject
     "User": _entry("One person who acts or holds permissions.", "prov:Person"),
     "Team": _entry("A group of people who act together, or a role that such a group fills."),
-    "Org": _entry("An organization, institution, or other body that acts under one name."),
+    "Org": _entry(
+        "An organization, institution, or other body that acts under one name.",
+        note="A pack load also stores here an actor that fits no other type, such as an author.",
+    ),
     "Agent": _entry("A software agent that acts for a person or on its own.", "prov:SoftwareAgent"),
     # resource
     "Project": _entry("A planned piece of work with its own goal and its own artifacts.", "foaf:Project"),
