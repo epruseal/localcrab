@@ -981,14 +981,14 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 |---|---|---|
 | `nodes` | `load_nodes` | `stored`, `skipped`, `failed` |
 | `nodes` | `load_nodes_incremental` | `new`, `changed`, `same`, `skipped`, `failed` |
-| `edges` | `load_edges` | `stored`(그대로인 것은 뺀다), `replaced`(`stored`에 든다), `same`, `skipped`, `failed` |
+| `edges` | `load_edges` | `stored`(`ok`에서 `same`을 뺀 수), `replaced`(`stored`에 든다), `same`(묶음에서 가려내 보내지 않은 행), `skipped`, `failed` |
 | `chunks` | `load_chunks` | `stored`, `failed` |
 | `chunks` | `load_chunks_incremental` | `new`, `changed`(글), `metadata`(메타데이터만), `same`, `skipped`, `failed` |
 | `finalize` | `incremental_finalize` | 반환의 지운 수와 `delete_failed`, `delete_deferred` |
 
 - 팩 하나를 노드, 엣지, 청크, 마감으로 적재하면 여덟 줄이다. 적재 스크립트가 여러 팩을 단계별로 섞어 부르므로 팩 전체의 시작과 끝은 적재기가 알 수 없다. 한 번에 돌린 네 단계는 `pack_id`와 시각으로 묶는다.
-- 시작과 끝은 `load_id`로 짝을 짓는다. **끝이 없는 시작은 예외나 강제 종료로 끊긴 호출이다.** 아래의 유실 경고가 있으면 끝까지 돌고 기록만 빠진 것이다. 끊기기 전에 커밋한 행은 저장소에 남아 있다.
-- 벡터 저장소가 없어 건너뛴 청크, 안전핀이 멈춘 마감과 판본 이관의 마감은 아무것도 쓰지 않으므로 줄이 없다. 쓸 수 없는 팩도 같다. 다만 다섯 파일과 PostgreSQL의 `load_nodes`와 `load_edges`는 팩을 행마다 거부하므로 두 줄이 남고 모든 행이 `failed`다.
+- 시작과 끝은 `load_id`로 짝을 짓는다. **끝이 없는 시작은 지금 돌고 있거나, 예외나 강제 종료로 끊긴 호출이다.** 아래의 유실 경고가 있으면 끝까지 돌고 기록만 빠진 것이다. 끊기기 전에 커밋한 행은 저장소에 남아 있다.
+- 벡터 저장소가 없어 건너뛴 청크, 안전핀이 멈춘 마감과 판본 이관의 마감은 아무것도 쓰지 않으므로 줄이 없다. 쓸 수 없는 팩도 같다. 다만 다섯 파일과 PostgreSQL의 `load_nodes`와 `load_edges`는 팩을 행마다 거부하므로 두 줄이 남고 저장된 행은 없다.
 - 감사 행을 쓰지 못해도 적재의 답은 바뀌지 않는다. `적재 감사 기록 유실(...) reason=audit_write_failed` 경고만 남는다. 앞서는 노드와 엣지의 감사 행이 실패하면 그 행이 저장됐어도 `err`로 셌다.
 - 단일 파일의 감사 행은 `write.lock`을 기다린다. 적재 스크립트가 이미 쥐고 있으면 바로 쓴다. 호출자가 연 쓰기 단위 안에서는 그 단위와 함께 커밋되거나 사라진다.
 

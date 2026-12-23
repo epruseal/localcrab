@@ -21,8 +21,9 @@ from opencrab.auth import Principal, principal_scope
 from opencrab.common import ids
 from opencrab.locking import write_lock
 from opencrab.pack import load as pack_load
+from opencrab.pack.ownership import PackNotFoundError
 from tests.test_load_receipts import _open, load  # noqa: F401 -- fixture
-from tests.test_single_incremental_load import PACK, _edge, _node, _write_jsonl
+from tests.test_single_incremental_load import OTHER, PACK, _edge, _node, _write_jsonl
 
 _COUNTS = {
     "nodes": {"new", "changed", "same", "skipped", "failed"},
@@ -164,6 +165,54 @@ def test_a_finalize_that_the_safety_pin_stops_leaves_no_row(load):  # noqa: F811
         pack_load.incremental_finalize(
             PACK, env.graph, env.docs, env.vec, live, set(), set(live["chunks"]), set(), True, 0, 0, sql=env.sql)
     assert _audit(env) == before
+
+
+def test_a_call_that_writes_nothing_leaves_no_row(load, monkeypatch):  # noqa: F811
+    """벡터 저장소가 없어 건너뛴 청크, 판본 이관의 마감, 거부된 팩이다."""
+    env = load.env
+    assert load.nodes([_node("a1")]) == (1, 0, 0)
+    before, live = _audit(env), load.live()
+    with principal_scope(env.principal):
+        final = pack_load.incremental_finalize(
+            PACK, env.graph, env.docs, env.vec, live, set(live["nodes"]), set(live["chunks"]), set(live["edges"]),
+            False, 0, 0, sql=env.sql, migration=True)
+        assert set(final.values()) == {0}
+        for pack in ("no-such-pack", OTHER):
+            with principal_scope(Principal(user_id="stranger", is_local=False, disabled=False)), \
+                    pytest.raises(PackNotFoundError):
+                pack_load.load_nodes_incremental(
+                    pack, load._file([_node("z1")]), env.builder, {}, {}, env.graph, env.docs, {}, vec=env.vec, sql=env.sql)
+        if getattr(env, "shared", None) is None:
+            monkeypatch.setattr(type(env.vec), "available", property(lambda _self: False))
+            assert pack_load.load_chunks(PACK, load._file([_chunk("x1")]), env.vec, env.docs, sql=env.sql) == (0, 0)
+    assert _audit(env) == before
+
+
+def test_a_failed_cleanup_is_in_the_failed_count(load, monkeypatch):  # noqa: F811
+    env = load.env
+    assert load.nodes([_node("a1")]) == (1, 0, 0)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("injected")
+
+    monkeypatch.setattr(env.docs, "delete_node_doc", fail)
+    moved = _node("a1", space="subject", node_type="Agent")
+    failed = load.nodes([moved], "incremental")[2]
+    event, row = _load_rows(env)[-1]
+    assert failed >= 1 and (event, row["changed"], row["failed"]) == ("pack_load_end", 1, failed)
+
+
+def test_the_audit_row_of_a_single_file_logs_no_exception_text(tmp_path, monkeypatch):
+    """커밋 뒤의 체크포인트까지 원문을 가리는 로그 선택이 켜져 있다."""
+    env = _open("single", tmp_path, monkeypatch)
+    try:
+        seen, keeper = [], env.shared._checkpointer
+        monkeypatch.setattr(keeper, "_checkpoint_if_wal_large", lambda *_a, **_k: seen.append(env.shared.safe_log_active))
+        env.docs.log_event("query", env.user_id, {})
+        assert seen and all(seen)
+        assert env.shared.safe_log_active is False
+    finally:
+        env.close()
 
 
 # ───────────────────── 끊긴 적재 ─────────────────────

@@ -757,10 +757,7 @@ class OntologyBuilder:
                         )
                         output["stores"]["audit"] = "ok"
                 except Exception as exc:
-                    if _loader_write:
-                        logger.warning("노드 쓰기 %s/%s/%s reason=audit_write_failed", space, node_type, node_id)
-                    else:
-                        logger.warning("Audit log write failed for %s: %s", node_id, exc)
+                    logger.warning("Audit log write failed for %s: %s", node_id, exc)
                     output["stores"]["audit"] = _safe_store_status(exc)
         else:
             output["stores"]["docs"] = "unavailable"
@@ -1368,10 +1365,7 @@ class OntologyBuilder:
                 # not a stored copy of the edge.
                 output["stores"]["docs"] = "audited"
             except Exception as exc:
-                if _loader_write:
-                    logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=audit_write_failed", from_space, from_id, relation, to_space, to_id)
-                else:
-                    logger.warning("Audit log write failed: %s", exc)
+                logger.warning("Audit log write failed: %s", exc)
                 output["stores"]["docs"] = _safe_store_status(exc)
         else:
             output["stores"]["docs"] = "unavailable"

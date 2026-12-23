@@ -788,7 +788,9 @@ def test_product_writer_reports_a_lost_build_and_a_resend_is_stored(tmp_path, mo
                 assert lost.ingest_err == 1
             else:
                 assert not any(store_write_succeeded(lost, key) for key in lost), lost
-            assert rows() == before and not conn.in_transaction
+            # 적재기는 행을 저장하지 못해도 시작과 끝을 한 줄씩 남긴다(#1197).
+            kept = {**before, "audit_log": before["audit_log"] + (2 if kind == "loader" else 0)}
+            assert rows() == kept and not conn.in_transaction
             sent = write()
             if kind == "loader":
                 assert sent.ingest_err == 0
@@ -796,7 +798,7 @@ def test_product_writer_reports_a_lost_build_and_a_resend_is_stored(tmp_path, mo
                 assert store_write_succeeded(sent, "graph"), sent
             after = rows()
         # audit_log는 성공한 쓰기마다 늘고, 같은 노드의 재전송은 새 행을 만들지 않는다.
-        assert after["audit_log"] > before["audit_log"]
+        assert after["audit_log"] > kept["audit_log"]
         grown = {"node": "graph_nodes", "edge": "graph_edges", "source": "doc_sources", "loader": "graph_nodes"}
         if kind in grown:
             assert after[grown[kind]] == before[grown[kind]] + 1

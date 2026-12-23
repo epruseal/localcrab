@@ -160,6 +160,7 @@ def _mixed(layout, folder, monkeypatch, *, skip, replace, batch):
         counts = load.edges(rows, replace_changed=replace, counters=counters)
         assert sum(counts) == len(rows)
         same = counters.pop("same", 0)
+        assert _audit(env) == []
         return (counts, dict(load.reasons), dict(counters), load.applied, _edges(env)), same
     finally:
         env.close()

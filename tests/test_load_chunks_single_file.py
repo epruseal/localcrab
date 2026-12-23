@@ -974,7 +974,8 @@ def test_loader_builder_rechecks_layout_after_embedding(tmp_path, monkeypatch, d
         assert result.ingest_err == 1 and result[:2] == (0, 0)
         assert calls
         conn = env.sql.shared_file.connection()
-        for table in ("graph_nodes", "doc_nodes", "vectors_kure", "ontology_nodes"):
+        for table in ("graph_nodes", "doc_nodes", "vectors_kure", "ontology_nodes",
+                      "audit_log WHERE event_type NOT LIKE 'pack_load_%'"):
             assert conn.execute(f"SELECT count(*) FROM main.{table}").fetchone()[0] == 0
     finally:
         graph.close()
@@ -1283,7 +1284,8 @@ def test_builder_actual_insert_and_owner_reprobe_keep_original(tmp_path, monkeyp
         for error in (insertion, reprobe, savepoint):
             assert str(error) not in caplog.text
         assert "reason=" in caplog.text
-        for table in ("graph_nodes", "doc_nodes", "vectors_kure", "ontology_nodes"):
+        for table in ("graph_nodes", "doc_nodes", "vectors_kure", "ontology_nodes",
+                      "audit_log WHERE event_type NOT LIKE 'pack_load_%'"):
             assert conn.execute(f"SELECT count(*) FROM main.{table}").fetchone()[0] == 0
     finally:
         conn.rollback()
@@ -1581,7 +1583,7 @@ def test_public_loader_layout_rejects_before_data_change(tmp_path, monkeypatch, 
                                                {"keep-node"}, {"keep-chunk"}, set(), True, 1, 1, sql=env.sql)
         assert tuple(conn.execute("SELECT * FROM main.vectors_kure WHERE node_id='preserve-vector'").fetchone()) == before
         assert env.ids() == ({"preserve-vector"}, set())
-        for table in ("graph_nodes", "doc_nodes", "ontology_nodes"):
+        for table in ("graph_nodes", "doc_nodes", "ontology_nodes", "audit_log"):
             assert conn.execute(f"SELECT count(*) FROM main.{table}").fetchone()[0] == 0
     finally:
         graph.close()

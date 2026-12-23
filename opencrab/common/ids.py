@@ -42,7 +42,7 @@ def stable_id(prefix: str, value: Any) -> str:
 def time_ordered_id() -> str:
     """시각 순서의 고유 id. UUIDv7(RFC 9562)이다. 앞 48비트가 밀리초이고 나머지는 무작위다(#1197).
 
-    무작위 id를 큰 표의 키로 쓰면 한 줄마다 색인의 아무 쪽이나 고친다. 이 id는 새 줄이 색인의 끝에 모인다.
+    무작위 id를 큰 표의 키로 쓰면 한 줄마다 색인의 아무 쪽이나 고친다. 이 id는 새 줄끼리 색인의 한곳에 모인다.
     같은 밀리초의 id끼리는 순서가 없다. Python 3.14의 ``uuid.uuid7``을 쓸 수 있게 되면 바꾼다.
     """
     value = (time.time_ns() // 1_000_000) << 80 | secrets.randbits(80)

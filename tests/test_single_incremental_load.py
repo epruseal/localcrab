@@ -1005,6 +1005,7 @@ def test_same_generation_owner_change_rejects_next_unit(tmp_path, monkeypatch, b
         assert env.shared.pack_incarnation(PACK) == incarnation
         # 삭제 전 선행 단위는 커밋될 수 있다. 거부 뒤에는 기반 행이 바뀌지 않는다. 감사에는 끝난 줄만 더해진다.
         assert env.snapshot() == at_revoke[0][0]
+        assert set(at_revoke[0][1]) <= set(_audit_rows(env))
         added = set(_audit_rows(env)) - set(at_revoke[0][1])
         assert {row[1] for row in added} <= {"pack_load_end"} and len(added) <= 1
         if target_unit is None:

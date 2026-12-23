@@ -345,7 +345,7 @@ CREATE TABLE doc_sources (
     ingested_at TEXT NOT NULL
 );
 
--- 감사 로그 (UUIDv7 PK, timestamp DESC 인덱스). 키가 시각 순서라 새 행이 키 색인의 끝에 모인다.
+-- 감사 로그 (UUIDv7 PK, timestamp DESC 인덱스). 키가 시각 순서라 새 행끼리 키 색인의 한곳에 모인다.
 -- #1197 전에 쓴 행의 키는 uuid4다. 두 모양이 섞여 있어도 된다.
 CREATE TABLE audit_log (
     event_id    TEXT PRIMARY KEY,

@@ -369,8 +369,8 @@ class TestNumericCanonicalForm:
         assert self._fp(a=1) == self._fp(a=1, id="x", space="s", owner_id="o", pack="p")
 
 
-class TestOldSpaceRecoveryWithAuditFailure:
-    """#375 이관 잔여 2: 타입(과 space) 변경 + 감사 실패가 같은 런에 겹쳐도 구 space
+class TestOldSpaceRecoveryWithRegistryFailure:
+    """#375 이관 잔여 2: 타입(과 space) 변경 + 등록부 실패가 같은 런에 겹쳐도 구 space
     문서 행은 다음 런에 회수된다."""
 
     def test_old_space_doc_row_is_removed_on_the_next_run(
