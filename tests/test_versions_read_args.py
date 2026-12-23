@@ -231,9 +231,9 @@ def test_tool_schema_golden():
 
 
 def test_request_limit_admits_full_zone_window():
-    import zoneinfo
+    from opencrab.versions.timevalue import _zone_names
 
-    zones = sorted(zoneinfo.available_timezones())
+    zones = sorted(_zone_names())
     window = {z: {"from": "2026-01-01T00:00:00.000000Z", "to": "2026-01-02T00:00:00.000000Z"} for z in zones}
     req = read_args.normalize({"mode": "as_of", "valid_window": window})
     assert len(req.args["valid_window"]) == len(zones)
