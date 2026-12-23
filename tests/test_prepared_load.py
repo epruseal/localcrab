@@ -230,6 +230,15 @@ def test_the_order_in_the_document_loads_and_finalizes_two_packs(world):
     assert [held for _texts, held in dep.embedder.calls[before:]] == [False] * 4
 
 
+@pytest.mark.parametrize("incremental", [True, False])
+def test_a_node_dumped_by_another_owner_is_prepared(world, incremental):
+    """적재기는 덤프에 든 소유자를 지금 소유자로 바꿔 저장한다. 준비도 같은 글을 만든다."""
+    loads = world()
+    nodes = [_node("a", properties={"owner_id": "someone-else"})]
+    assert loads(nodes, [], prepared=True, incremental=incremental)[0][0] == 1
+    assert (len(loads.texts), loads.held) == (1, [])
+
+
 def test_the_first_load_of_a_pack_is_prepared_in_the_batches_of_the_loader(world, monkeypatch):
     loads = world()
     chunks = [_chunk(i) for i in range(pack_load.CHUNK_BATCH + 3)]
@@ -441,8 +450,9 @@ def test_a_plan_that_is_not_read_to_the_end_is_closed(world):
         finally:
             closed.append(number)
 
+    plan = groups()  # 붙잡아 둔다. 놓으면 참조가 없어져 저절로 닫힌다.
     with embeddings.request_scope("t"):
-        embeddings.prepare(loads.dep.vec, groups(), max_bytes=0)
+        embeddings.prepare(loads.dep.vec, plan, max_bytes=0)
     assert closed == [0]
 
 
