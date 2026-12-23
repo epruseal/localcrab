@@ -296,6 +296,10 @@ def _edge_owner(w):
     w.run("graph", "UPDATE graph_edges SET to_id = ? WHERE from_id = ?", (f"{B}-e3", f"{A}-e1"))
 
 
+def _edge_grammar(w):
+    w.run("graph", "UPDATE graph_edges SET relation = 'supports' WHERE from_id = ?", (f"{A}-e1",))
+
+
 def _graph_missing(w):
     w.run("graph", "DELETE FROM graph_nodes WHERE node_id = ?", (f"{A}-e3",))
 
@@ -363,6 +367,7 @@ DEFECTS = {
     "edge_endpoint_missing": (_edge_missing, "fail", "nowhere", {A}),
     "edge_endpoint_type_differs": (_edge_type, "fail", f"{A}-e2", {A}),
     "edge_endpoint_owner_differs": (_edge_owner, "warn", f"{B}-e3", {A, B}),
+    "edge_not_in_grammar": (_edge_grammar, "warn", f"{A}-e1 -[supports]-> {A}-e2", {A}),
     "graph_missing": (_graph_missing, "fail", f"{A}-e3", {A}),
     "document_missing": (_document_missing, "fail", f"{A}-e3", {A}),
     "document_type_differs": (_document_type, "fail", f"{A}-e3", {A}),
@@ -438,6 +443,35 @@ def test_id_with_documents_in_two_spaces_is_counted_once(world, monkeypatch, bat
     _document_space(world)
     _graph_missing(world)
     assert _hits(world.audit()) == {"graph_missing": 1} == _hits(world.audit(A))
+
+
+@pytest.mark.parametrize("stored,node_type,count", [
+    ("claim", "Entity", 2),  # 저장된 공간이 유형보다 먼저다. 이 노드의 두 엣지가 모두 문법에 없게 된다.
+    ("concept", "PackType", 0),
+    (None, "Entity", 0),
+    (None, "Claim", 2),
+    (None, "PackType", 0),
+])
+def test_edge_grammar_uses_the_stored_space_and_then_the_type(world, stored, node_type, count):
+    world.run("graph", "UPDATE graph_nodes SET space_id = ?, node_type = ?, "
+                       "properties = json_remove(properties, '$.space') WHERE node_id = ?",
+              (stored, node_type, f"{A}-e1"))
+    world.run("graph", "UPDATE graph_edges SET from_type = ? WHERE from_id = ?", (node_type, f"{A}-e1"))
+    assert _hits(world.audit()).get("edge_not_in_grammar", 0) == count
+
+
+def test_edge_grammar_reads_the_space_like_every_other_reader(world):
+    """속성에 적힌 공간이 열보다 먼저다."""
+    world.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.space', 'claim') WHERE node_id = ?",
+              (f"{A}-e1",))
+    assert _hits(world.audit())["edge_not_in_grammar"] == 2
+
+
+@pytest.mark.parametrize("value", ["[]", '["claim"]', '{"a": 1}', "5", "true", '""', "null"])
+def test_a_space_in_the_properties_that_is_not_a_name_does_not_count(world, value):
+    world.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.space', json(?)) WHERE node_id = ?",
+              (value, f"{A}-e1"))
+    assert "edge_not_in_grammar" not in _hits(world.audit())
 
 
 def test_foreign_edge_inside_one_pack_is_counted_once(world):
