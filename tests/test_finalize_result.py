@@ -168,6 +168,78 @@ def test_unverified_backend_counts_a_reclaimable_shared_slot_but_not_a_protected
     assert res["vec_orphan_del"] == 1 and "shared" not in _vector_ids(five), "저장소가 돌아온 다음 실행은 회수한다"
 
 
+def test_an_unreadable_vector_store_is_not_an_absent_one(tmp_path, monkeypatch):
+    """확장을 적재할 수 없는 sqlite3에서 연 실제 저장소는 "벡터 저장소 없음"이 아니다. 소유 행을 남긴다."""
+    from opencrab.stores.sqlite_vec_store import SqliteVecStore
+
+    env = _Env("five", tmp_path / "five", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        before = _vector_ids(env)
+
+        def no_extension(self, conn):
+            raise AttributeError("enable_load_extension")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteVecStore, "_configure_connection", no_extension)
+            broken = SqliteVecStore(env.vec._db_path, env.vec._ef, dim=env.vec._dim)
+            assert broken.available is False and not hasattr(broken, "_conn"), "전제"
+            live = pack_load.live_pack_state(PACK, env.graph, env.docs, broken)
+            assert live["vec_ids_confirmed"] is False
+            res = _finalize_without(env, live=live, vec=broken)
+        assert _counts(res) == (0, 0, 1, 0, 2, 0, None), res
+        assert {"n6", "n7"} <= _graph_ids(env) and {"c6", "c7"} <= _source_ids(env)
+        assert _vector_ids(env) == before
+    finally:
+        env.close()
+
+
+def test_a_failed_shared_slot_delete_counts_only_the_requested_ids(five, monkeypatch):
+    """다른 팩 노드와 id가 같은 원본 둘. 우리 슬롯 하나만 지우려다 실패하면 하나로 센다.
+
+    다른 팩이 슬롯을 가진 원본은 벡터를 기다릴 까닭이 없으므로 지운다.
+    """
+    for ident, owner in (("o1", PACK), ("o2", OTHER)):
+        five.docs.upsert_source(ident, ident, {"pack_id": PACK})
+        five.vec.upsert_texts([ident], [{"pack_id": owner}], [ident])
+    live = _live(five)
+    calls = []
+
+    def fail(ids):
+        calls.append(list(ids))
+        raise RuntimeError("주입된 삭제 실패")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(five.vec, "delete", fail)
+        res = _finalize(five, live, set(live["nodes"]), set(live["chunks"]) - {"o1", "o2"})
+    assert calls == [["o1"]]
+    assert (res["delete_failed"], res["delete_deferred"], res["chunk_del"]) == (1, 1, 1), res
+    assert "o1" in _source_ids(five) and "o2" not in _source_ids(five)
+    assert "o2" in _vector_ids(five, OTHER)
+
+
+def test_an_unreadable_shared_slot_owner_counts_every_candidate(five, monkeypatch):
+    """소유를 읽지 못하면 어느 슬롯이 우리 것인지 모른다. 후보를 모두 실패로 세고 원본을 남긴다."""
+    for ident, owner in (("o1", PACK), ("o2", OTHER)):
+        five.docs.upsert_source(ident, ident, {"pack_id": PACK})
+        five.vec.upsert_texts([ident], [{"pack_id": owner}], [ident])
+    live = _live(five)
+    _fail_when(monkeypatch, five.vec, "_slot_owners", lambda a: True)
+    res = _finalize(five, live, set(live["nodes"]), set(live["chunks"]) - {"o1", "o2"})
+    assert (res["delete_failed"], res["delete_deferred"], res["chunk_del"]) == (2, 2, 0), res
+    assert {"o1", "o2"} <= _source_ids(five)
+
+
+def test_the_migration_early_return_carries_both_keys(env):
+    """이관의 이른 반환도 같은 키를 낸다. 키가 없으면 옛 버전과 구별되지 않는다."""
+    live = _live(env)
+    with principal_scope(env.principal):
+        res = pack_load.incremental_finalize(
+            PACK, env.graph, env.docs, env.vec, live, set(live["nodes"]), set(live["chunks"]), set(live["edges"]),
+            False, len(live["nodes"]), len(live["chunks"]), sql=env.sql, migration=True)
+    assert _counts(res) == (0,) * 7
+
+
 def test_unlisted_vectors_make_the_deferred_count_unknown(env, capsys):
     """스냅숏이 벡터 id를 열거하지 못했으면 남은 고아가 있는지 모른다. 0이 아니라 미확인이다.
 

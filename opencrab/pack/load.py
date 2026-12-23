@@ -649,7 +649,9 @@ def _vec_mode(vec, available: bool | None) -> str:
         없으므로 기다릴 것이 없다.
       - `"unavailable"`: 모양은 있는데 가용하지 않다(연결, 초기화 실패).
       - `"available-unknown"`: `available` 읽기가 실패했다.
-      - `"shape-unknown"`: 가용하지 않고 모양 판별 자체가 예외로 끝났다.
+      - `"shape-unknown"`: 가용하지 않고 모양 판별 자체가 예외로 끝났다. 형에 연결 속성이 선언돼 있는데
+        읽히지 않는 경우도 든다. `hasattr` 는 property 가 낸 `AttributeError` 를 속성 없음으로 접는다
+        (확장 적재를 지원하지 않는 sqlite3 빌드의 `SqliteVecStore`). 저장소가 없는 것과 다르다.
 
     뒤의 세 값은 "벡터 삭제를 확인할 수 없다"는 뜻이다. 모양 판별 실패를 모양
     없음으로 접으면 재시도할 상태가 구조적 미지원으로 굳는다(#327 P2). 실
@@ -662,10 +664,12 @@ def _vec_mode(vec, available: bool | None) -> str:
     if available:
         return "ready"
     try:
-        has_shape = _vec_shape(vec)[0] is not None
+        if _vec_shape(vec)[0] is not None:
+            return "unavailable"
+        declared = any(hasattr(type(vec), name) for name in ("_conn", "conn", "_engine"))
     except Exception:
         return "shape-unknown"
-    return "unavailable" if has_shape else "absent"
+    return "shape-unknown" if declared else "absent"
 
 
 # `_vec_backend()`가 실제로 내는 kind 전체(`None` 제외) — 새 백엔드가 추가되면
@@ -1074,8 +1078,7 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
 
     결손의 **원인**(grammar 공간쌍 미정의 등)은 판정하지 않는다 — 숫자만 낸다.
 
-    **`vectors` 는 `int | None`.** 벡터 카운트는 `available` 을 한 번 읽고 참일 때만
-    `_vec_shape()` 로 모양을 판별한다(`_vec_backend()` 와 같은 게이트를 펼친 형태) —
+    **`vectors` 는 `int | None`.** 벡터 카운트는 `_vec_backend()` 로 가용성과 모양을 함께 판별한다.
     종전에는 `getattr(vec, "_conn")` 를 직접 봐서 pgvector 에서 **항상 0**
     이었다(`_conn` 을 안 낸다). 팩 단위 카운트를 낼 수 있으면(`sql`/
     `sqlalchemy`) 실제로 세어 `int` 를 돌려주고(빈 스토어면 `0`), 낼 수
@@ -4765,7 +4768,8 @@ def incremental_finalize(
            "doc_orphan_del":…, "delete_failed":…, "delete_deferred":…}. 앞의 다섯은 지운 수다.
            `vec_orphan_del`은 성공한 고아 정리 호출이 보고한 삭제 행 수의 합이고, 보고하지 않은 호출이
            있으면 `None`(미확인)이다. `delete_failed`는 예외로 끝난 삭제의 수다(doc 행, 벡터 id, 노드, 청크
-           원본, 엣지를 하나씩 센다). `delete_deferred`는 앞 단계 때문에 시도하지 않고 남긴 삭제의 수고,
+           원본, 엣지를 하나씩 센다). `delete_deferred`는 앞 단계 때문에 시도하지 않고 남긴 삭제의 수고(남긴 노드나
+           원본과 id가 같은 벡터는 따로 세지 않는다),
            스냅숏이 벡터 id를 열거하지 못했으면 `None`(미확인)이다. 둘 다 0이면 이 실행이 하려던 정리가
            끝났다. 지우면 안 되는 행을 남긴 보호와 보류는 어느 쪽에도 들지 않는다.
            판본 소유 행이 있는 팩은 `version_owned`(축별 건너뛴 수),
@@ -5043,18 +5047,16 @@ def incremental_finalize(
             "벡터 백엔드 상태 미확인(%s, %s): 벡터 삭제를 확인할 수 없어 이번 실행은 그래프 "
             "노드와 청크 원본을 지우지 않는다(#640)", pack_name, vec_mode)
     elif vec_mode == "ready":
-        def delete_owned_vectors(ids):
+        def owned_vectors(ids):
             kind, handle, _table = _vec_shape(vec)
             if kind == "sql":
                 owners = vec._slot_owners(handle, ids)
-                owned = [i for i in ids if owners.get(i) == pack_name]
-                return vec.delete(owned) if owned else 0
-            if kind == "sqlalchemy":
+            elif kind == "sqlalchemy":
                 with vec._pg_connection() as conn:
                     owners = vec._slot_owners(conn, ids)
-                owned = [i for i in ids if owners.get(i) == pack_name]
-                return vec.delete(owned) if owned else 0
-            raise RuntimeError("vector owner lookup is unsupported")
+            else:
+                raise RuntimeError("vector owner lookup is unsupported")
+            return [i for i in ids if owners.get(i) == pack_name]
 
         def count_orphans(deleted):
             # 한 번이라도 저장소가 행 수를 보고하지 않으면 합 전체가 미확인이다.
@@ -5064,18 +5066,23 @@ def incremental_finalize(
 
         def delete_vectors(ids, *, orphan, owned_only=False):
             for batch in _batched(ids):
+                # 소유를 읽지 못하면 후보 전체가 실패다. 읽은 뒤에는 실제로 요청한 id만 실패다.
+                requested = batch
                 try:
                     with write_unit():
-                        deleted = delete_owned_vectors(batch) if owned_only else vec.delete(batch)
+                        if owned_only:
+                            requested = owned_vectors(batch)
+                        deleted = vec.delete(requested) if requested else 0
                 except Exception as exc:
                     if shared is None:
-                        vec_failed.update(batch)
+                        vec_failed.update(requested)
                         log.warning("벡터 삭제 오류(%s): %s", pack_name, exc)
                         continue
                     for sid in batch:
                         try:
                             with write_unit():
-                                deleted = delete_owned_vectors([sid]) if owned_only else vec.delete([sid])
+                                own = owned_vectors([sid]) if owned_only else [sid]
+                                deleted = vec.delete(own) if own else 0
                         except Exception:
                             vec_failed.add(sid)
                             log.warning("벡터 삭제 오류(%s) %s reason=vector_delete_failed", pack_name, sid)
