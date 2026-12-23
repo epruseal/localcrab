@@ -53,9 +53,9 @@ def _pack_error(ctx: dict[str, Any], slug: str, subject_id: str, message: str,
                 *, disclose_status: bool = True) -> dict[str, Any]:
     """A ``pack_create`` failure response that still names the pack (#170).
 
-    Several failure branches deliberately KEEP the registry row (design v4
-    §3.0 -- past the first content write, a pack that cannot be finalised is
-    demoted, never deleted). The caller needs the id of what was kept, and it
+    Several failure branches deliberately KEEP the registry row (past
+    the first content write, the row stays ``creating`` or is
+    demoted to ``partial``, never deleted). The caller needs the id of what was kept, and it
     cannot derive it: ``create_pack``'s slug negotiation may have appended a
     random suffix, so the assigned id can differ from the one requested. That
     is why the success path already returns ``pack_id`` -- a failure that
@@ -353,8 +353,10 @@ def _ingest_into_pack(
 ) -> dict[str, Any]:
     """Store caller-supplied nodes/edges and/or embed text, all tagged with pack_id. No server LLM.
 
-    Bills exactly one ``ingest`` billing event per call (issue #66) — shared
-    by pack_create/pack_ingest so both go through a single instrumentation
+    Bills at most one ``ingest`` billing event per call, and none for a call
+    that saved nothing (issue #66). With ``text_as_node=False``, the text
+    counts only when its documents or vector write landed. It is shared by
+    pack_create/pack_ingest so both go through a single instrumentation
     point rather than each needing its own billing call. Uses ``source_id``
     when text was ingested, else falls back to ``pack_id`` (on_ingest's
     signature requires a non-None string).
@@ -1269,7 +1271,7 @@ def _write_reserved_anchor(
         error_msg = _identity_reject_message("node", anchor_id, anchor_probe_reason)
         if resumed:
             return _pack_error(ctx, slug, subject_id, error_msg), []
-        # THE ONLY DELETE IN THIS FUNCTION (#170, design v4 §3.0):
+        # THE ONLY DELETE IN THIS FUNCTION (#170):
         # builder.add_node has not been called yet -- not here, not on any
         # earlier iteration, because this is the first and only anchor
         # write attempt this call makes -- so "no content was written for
@@ -1307,6 +1309,9 @@ def _write_reserved_anchor(
 
     anchor_result: dict[str, Any] | None = None
     anchor_exc: Exception | None = None
+    # The pack anchor is not billed (#114). It is the pack's own record, not
+    # content the caller sent, so ``pack_create`` with no content adds no
+    # ``ingest`` event.
     try:
         anchor_result = ctx["builder"].add_node(
             space="resource",
@@ -1336,7 +1341,7 @@ def _write_reserved_anchor(
 
     # ------------------------------------------------------------------
     # PAST THIS POINT, NOTHING IN THIS FUNCTION DELETES THE REGISTRY ROW
-    # (#170, design v4 §3.0 -- the rule is stated once, at the top of this
+    # (#170 -- the rule is stated once, at the top of this
     # function, and enforced here by simply never calling delete_pack_row
     # again). Two reasons a probe-based delete would be unsafe from here
     # on, both measured against this codebase rather than assumed:
@@ -1391,7 +1396,7 @@ def _write_reserved_anchor(
         else:
             # optional-only / absent / unverifiable all take the SAME
             # registry action (mark_pack_partial, never delete) but must
-            # give the operator a DISTINGUISHABLE reason (design v4 §3.5).
+            # give the operator a DISTINGUISHABLE reason.
             if verdict == ANCHOR_OPTIONAL_ONLY:
                 probe_detail = (
                     "re-probe found the anchor in an optional store (docs/vector) "
@@ -1420,7 +1425,7 @@ def _write_reserved_anchor(
             return _pack_error(
                 ctx, slug, subject_id,
                 f"{write_detail}. {probe_detail}. Pack '{slug}' marked "
-                f"partial, not deleted -- see #170 design v4 §3.0. {_PARTIAL_HINT}",
+                f"partial, not deleted. {_PARTIAL_HINT}",
             ), []
 
     # graph_landed is True here, either from the direct check above or from
@@ -1484,7 +1489,7 @@ def _promote_loaded_pack(
         # therefore means either that call raised (above) or another actor
         # moved the row -- no branch above this point deletes or reassigns
         # it, so this function's own control flow never produces the
-        # sub-cases below (design v4 §3.5).
+        # sub-cases below.
         try:
             row = get_pack(ctx["sql"], slug)
         except Exception as exc:
@@ -1553,7 +1558,7 @@ def _promote_loaded_pack(
                 ctx, slug, subject_id,
                 (
                     f"pack '{slug}'s registry row was missing after its content load "
-                    f"(not caused by this call -- see #170 design v4 §3.5); "
+                    f"(not caused by this call); "
                     + (
                         f"re-registered as unfinished. {_unfinished_hint(ctx)}"
                         if reregistered
@@ -1602,7 +1607,7 @@ def _promote_loaded_pack(
             #
             # 'partial' means some other actor -- a repair-pass demotion, an
             # operator -- reached a conclusion with information this call
-            # does not have. Design v4 §9 rejected self-promotion here on
+            # does not have. This branch does not promote the row itself, on
             # purpose, so that conclusion is confirmed rather than overruled.
             if row["status"] == PACK_STATUS_CREATING:
                 detail = (
@@ -1900,7 +1905,7 @@ def pack_create(
     ``current_principal()`` (#145) -- never a client argument; tenant_id
     stays fixed at 'default'.
 
-    Registry lifecycle (#170, design v4 §3.5; #939): the pack_id is reserved
+    Registry lifecycle (#170, #939): the pack_id is reserved
     ``creating`` before any content is written and promoted to ``ready``
     when the content load ended. If the anchor cannot be confirmed
     after ``builder.add_node`` has run, the row is demoted to ``partial``
@@ -1909,8 +1914,7 @@ def pack_create(
     conflict caught BEFORE ``builder.add_node`` is ever called, where "no
     content exists for this pack" is proven by control flow rather than by
     probing a store a slow remote commit could still be about to fill. See
-    that branch's own comment, and design v4 §3.0, for why every later
-    failure demotes instead.
+    that branch's own comment for why no later failure deletes the row.
 
     A process that ends before that promotion leaves a ``creating`` row, which
     no read path shows. In SQLite, the same request from the same owner then

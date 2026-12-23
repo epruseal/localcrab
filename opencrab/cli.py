@@ -1878,7 +1878,7 @@ def packs_repair_registry(
 ) -> None:
     """Repair stale ``creating``/``partial`` registry rows (default dry-run).
 
-    Never deletes a registry row (#170, design v4 §3.0). A stale
+    Never deletes a registry row (#170). A stale
     ``creating`` row is demoted to ``partial``, or left alone when the graph
     store cannot be asked (a fork's row is demoted without that check). It is never promoted: its graph anchor does not
     prove that its content is complete (#939). Until then, in SQLite, its owner
