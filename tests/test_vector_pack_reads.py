@@ -172,21 +172,23 @@ def raw(tmp_path):
     conn.close()
 
 
-_PACK = "pack_id TEXT partition key"
-_AUX = "+document TEXT, +metadata TEXT"
+_KEY, _PACK, _AUX = "node_id TEXT PRIMARY KEY", "pack_id TEXT partition key", "+document TEXT, +metadata TEXT"
+_EMBED = "embedding float[2] distance_metric=cosine"
+_PRODUCT = f"USING vec0({_KEY}, {_PACK}, {_EMBED}, {_AUX})"
+# vec0 reads these as a normal pack_id column and one partition key, ``zone``.
+_NOT_PARTITIONS = [f"USING vec0({_KEY}, pack_id TEXT {word} partition key, zone TEXT partition key, {_EMBED}, {_AUX})"
+                   for word in ("/* */", "x")] + [
+    f"USING vec0({_KEY}, pack_id TEXT /* partition key */, zone TEXT partition key, {_EMBED}, {_AUX})"]
 
 
 @pytest.mark.parametrize(("columns", "fast"), [
-    (f"USING vec0(node_id TEXT PRIMARY KEY, {_PACK}, embedding float[2], {_AUX})", True),
-    (f"USING vec0(node_id TEXT PRIMARY KEY, zone TEXT partition key, {_PACK}, embedding float[2], {_AUX})", True),
-    (f"USING vec0(node_id INTEGER PRIMARY KEY, {_PACK}, embedding float[2], {_AUX})", False),
-    (f"USING vec0(node_id TEXT PRIMARY KEY, {_PACK}, embedding float[2])", False),
-    (f"USING vec0(node_id TEXT PRIMARY KEY, pack_id TEXT, embedding float[2], {_AUX})", False),
-    # vec0 reads these as a normal pack_id column and one partition key, ``zone``.
-    (f"USING vec0(node_id TEXT PRIMARY KEY, pack_id TEXT /* partition key */, zone TEXT partition key, "
-     f"embedding float[2], {_AUX})", False),
-    (f"USING vec0(node_id TEXT PRIMARY KEY, pack_id TEXT x partition key, zone TEXT partition key, "
-     f"embedding float[2], {_AUX})", False),
+    (_PRODUCT, True),
+    (f"using vec0(node_id text primary key,\n  pack_id TEXT PARTITION KEY, {_EMBED}, {_AUX})", True),
+    (f"USING vec0({_KEY}, zone TEXT partition key, {_PACK}, {_EMBED}, {_AUX})", False),
+    (f"USING vec0(node_id INTEGER PRIMARY KEY, {_PACK}, {_EMBED}, {_AUX})", False),
+    (f"USING vec0({_KEY}, {_PACK}, {_EMBED})", False),
+    (f"USING vec0({_KEY}, pack_id TEXT, {_EMBED}, {_AUX})", False),
+    *((columns, False) for columns in _NOT_PARTITIONS),
     (None, False),
 ])
 def test_another_layout_gives_the_same_answer(raw, columns, fast):
@@ -212,10 +214,17 @@ def test_another_layout_gives_the_same_answer(raw, columns, fast):
         assert raw.execute(f"SELECT COUNT(*) {source}", (pack,)).fetchone()[0] == count
 
 
+@pytest.mark.parametrize("columns", _NOT_PARTITIONS)
+def test_the_layout_follows_the_partition_rule_of_vec0(raw, columns):
+    """ANN과 감사도 이 배치로 팩을 고른다. 파티션이 아닌 ``pack_id``에 다른 열의 자리를 주지 않는다."""
+    raw.execute(f"CREATE VIRTUAL TABLE t {columns}")
+    assert sqlite_vec_store._vec0_layout(raw, "t") is None
+
+
 def test_a_text_key_other_than_node_id_is_read_directly(raw):
     """행 표의 id는 주 키다. ``node_id``가 보조 열이면 그 id로 다른 팩의 행을 집을 수 있다."""
     raw.execute("CREATE VIRTUAL TABLE t USING vec0(other TEXT PRIMARY KEY, +node_id TEXT, "
-                f"{_PACK}, embedding float[2], {_AUX})")
+                f"{_PACK}, {_EMBED}, {_AUX})")
     raw.executemany("INSERT INTO t(other, node_id, pack_id, embedding) VALUES (?, ?, ?, ?)", [
         ("other-id", "n", "a", struct.pack("2f", 1, 1)), ("x", "other-id", "b", struct.pack("2f", 1, 2))])
     source = pack_rows_from(raw, "t")
@@ -223,7 +232,7 @@ def test_a_text_key_other_than_node_id_is_read_directly(raw):
 
 
 def _two_packs(raw):
-    raw.execute(f"CREATE VIRTUAL TABLE t USING vec0(node_id TEXT PRIMARY KEY, {_PACK}, embedding float[2], {_AUX})")
+    raw.execute(f"CREATE VIRTUAL TABLE t {_PRODUCT}")
     raw.executemany("INSERT INTO t(node_id, pack_id, embedding) VALUES (?, ?, ?)",
                     [(f"{pack}{i}", pack, struct.pack("2f", i, 1)) for pack in "ab" for i in range(3)])
 
@@ -238,8 +247,10 @@ def test_a_damaged_chunk_table_fails_as_before(raw, damage):
     raw.execute(damage)
     with pytest.raises(sqlite3.OperationalError):
         raw.execute("SELECT node_id FROM t WHERE pack_id = 'a'").fetchall()
+    source = pack_rows_from(raw, "t")
+    assert "_rowids" not in source
     with pytest.raises(sqlite3.OperationalError):
-        raw.execute(f"SELECT node_id {pack_rows_from(raw, 't')}", ("a",)).fetchall()
+        raw.execute(f"SELECT node_id {source}", ("a",)).fetchall()
 
 
 def test_a_temp_table_does_not_hide_a_shadow_table(raw):
@@ -252,7 +263,7 @@ def test_a_temp_table_does_not_hide_a_shadow_table(raw):
 
 
 def test_a_table_name_in_another_case_uses_the_shadow_tables(raw):
-    raw.execute(f"CREATE VIRTUAL TABLE Mixed USING vec0(node_id TEXT PRIMARY KEY, {_PACK}, embedding float[2], {_AUX})")
+    raw.execute(f"CREATE VIRTUAL TABLE Mixed {_PRODUCT}")
     raw.execute("INSERT INTO Mixed(node_id, pack_id, embedding) VALUES ('n', 'a', ?)", (struct.pack("2f", 1, 1),))
     source = pack_rows_from(raw, "mixed")
     assert "_rowids" in source

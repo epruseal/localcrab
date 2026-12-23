@@ -222,6 +222,14 @@ def _vec0_layout(conn: Any, table: str) -> tuple[str, str] | None:
     return partition, auxiliary
 
 
+# The columns that this store and scripts/migrate_add_binary_quantization.py declare.
+_PRODUCT_COLUMNS = re.compile(
+    r"node_id text primary key,pack_id text partition key,embedding float\[\d+\] distance_metric=cosine,"
+    r"(embedding_bit bit\[\d+\],)?\+document text,\+metadata text",
+    re.IGNORECASE,
+)
+
+
 def _pack_rows_in_shadow(conn: Any, table: str) -> str | None:
     """``FROM ... WHERE`` that selects the rows of one pack from the shadow tables of a ``vec0`` table (#989).
 
@@ -230,15 +238,15 @@ def _pack_rows_in_shadow(conn: Any, table: str) -> str | None:
     value. One statement reads both, so the answer comes from one commit state.
 
     The columns are ``node_id``, ``chunk_id`` and ``chunk_offset``, and the one parameter is the
-    pack id. Returns None for another layout. The row table holds the primary key, and only a text
-    key, so ``node_id`` must be declared as that key.
+    pack id. Returns None for a declaration that the product does not make: the row table holds the
+    primary key, which must be ``node_id``, and another partition column must not take its place.
 
     A row without its chunk is damage. vec0 raises an error for it, so None sends the caller to
     the virtual table: a fork must stop there and not copy a part of the pack.
     """
-    layout = _vec0_layout(conn, table)
-    key = r"node_id\s+text\s+primary\s+key"
-    if layout is None or not any(re.fullmatch(key, c, re.IGNORECASE) for c in _vec0_columns(conn, table)):
+    declared = ",".join(" ".join(column.split()) for column in _vec0_columns(conn, table))
+    layout = _vec0_layout(conn, table) if _PRODUCT_COLUMNS.fullmatch(declared) else None
+    if layout is None:
         return None
     name = table.replace('"', '""')
     columns = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{name}_rowids")')}
@@ -254,7 +262,7 @@ def _pack_rows_in_shadow(conn: Any, table: str) -> str | None:
 def pack_rows_from(conn: Any, table: str) -> str:
     """``FROM ... WHERE`` for the count or the ``node_id`` list of one pack's vectors.
 
-    The one parameter is the pack id. A table with an unknown layout is read directly.
+    The one parameter is the pack id. A table that the product did not declare is read directly.
     """
     return _pack_rows_in_shadow(conn, table) or f"FROM {table} WHERE pack_id = ?"
 
