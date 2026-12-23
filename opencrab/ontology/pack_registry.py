@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.observability.search_trace import decision, observed, span
+from opencrab.ontology.text_cues import without_particles
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +213,14 @@ def _whole_tokens(text: str) -> set[str]:
     return {m for m in _WHOLE_TOKEN_RE.findall(text) if m not in _STOPWORDS}
 
 
+def _question_tokens(question: str) -> set[str]:
+    """질의의 온 낱말에, 조사를 뺀 이름을 더한다(#1062).
+
+    팩과 문서에는 쓰지 않는다. 조사가 아닌 말이 붙은 낱말은 그대로 하나이므로 #400이 막은 조각은 생기지 않는다.
+    """
+    return _whole_tokens(question) | _whole_tokens(without_particles(question or ""))
+
+
 def _ordered_whole_tokens(text: str) -> list[str]:
     """`_whole_tokens()`의 순서 보존 버전. `_phrase_tokens_in_order()`의
     연속 부분열 비교에 쓴다 -- 집합은 순서를 버리므로 이 비교에는 못 쓴다."""
@@ -301,7 +310,7 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     # "직업분포" 같은 붙여쓴 복합어가 "직업 분포" 공백 질의와 게이트에서 못
     # 만난다. keywords/tags 는 원래부터 자유 텍스트가 아니라 태그이므로
     # 토큰화하지 않고 원문을 소문자로만 바꿔 그대로 쓴다(변경 없음).
-    q_whole = _whole_tokens(question)
+    q_whole = _question_tokens(question)
 
     pack_tokens_all = (
         _tokens(pack.pack_id) | _whole_tokens(pack.pack_id)
@@ -348,21 +357,25 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     # 원본 결함은 순서 축, 하이픈-공백 관용은 별개로 이미 받아들여진
     # 기능) 세 보너스가 서로 다른 두 방식을 쓰는 것은 통일해야 할 불일치가
     # 아니다.
-    q_whole_seq = _ordered_whole_tokens(question)
+    #
+    # #1062: 영문이나 코드 바로 뒤의 조사를 뺀 질의로도 본다. "ZX90R에서"가 제목 "ZX90R"과 맞아야 한다. 조사가
+    # 아닌 말이 붙은 "LG전자"는 "LG"로 보지 않는다.
+    q_texts = {q_lower, without_particles(q_lower)}
+    q_seqs = [_ordered_whole_tokens(text) for text in q_texts]
 
     pack_id_seq = _ordered_whole_tokens(pack.pack_id)
-    if pack_id_seq and _phrase_tokens_in_order(pack_id_seq, q_whole_seq):
+    if pack_id_seq and any(_phrase_tokens_in_order(pack_id_seq, seq) for seq in q_seqs):
         score += 100.0
         matched.append(f"pack_id:{pack.pack_id}")
 
     title_lower = pack.title.strip().lower()
-    if title_lower and _phrase_at_boundary(title_lower, q_lower):
+    if title_lower and any(_phrase_at_boundary(title_lower, text) for text in q_texts):
         score += 50.0
         matched.append("title")
 
     if pack.source_label:
         source_seq = _ordered_whole_tokens(pack.source_label)
-        if source_seq and _phrase_tokens_in_order(source_seq, q_whole_seq):
+        if source_seq and any(_phrase_tokens_in_order(source_seq, seq) for seq in q_seqs):
             score += 30.0
             matched.append(f"source:{pack.source_label}")
 
@@ -453,7 +466,7 @@ def _accumulate(
     (§4.3). BM25 히트는 top-level ``pack_id``, FTS 히트는
     ``metadata.pack_id``에 소속 팩이 실려 온다.
     """
-    q_whole = _whole_tokens(question)
+    q_whole = _question_tokens(question)
     for hit in (*bm25_hits, *fts_hits):
         hit_pid = hit.get("pack_id") or (hit.get("metadata") or {}).get("pack_id")
         text = hit.get("text") or ""

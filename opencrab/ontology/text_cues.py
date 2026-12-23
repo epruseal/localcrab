@@ -43,6 +43,61 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
+# 질의에만 쓰는 규칙(#1062). "ZX90R에서"는 문서의 낱말 "zx90r"과 다른 낱말이 된다. 색인은 ``tokenize``로 만들므로
+# 그 함수를 고치면 색인을 다시 만들어야 한다. 그래서 질의를 나누는 쪽에서 이름을 더한다.
+# "만"과 "도"는 숫자 뒤에서 단위로도 쓰이므로("100만", "360도") 다른 조사 뒤에 올 때만 조사로 본다.
+_NAME_AND_PARTICLE_RE = re.compile(
+    r"(?<!\w)([A-Za-z0-9_]+)"
+    r"(?:에게서|에게|에서|에|으로|로|이랑|랑|이나|나|이란|란|부터|까지|처럼|보다|마다|와|과|은|는|이|가|을|를|의)"
+    r"(?:는|도|의|만)?(?!\w)"
+)
+# 한글과 붙은 영문 낱말. 다른 글자와 붙은 조각("café는"의 "caf")은 낱말이 아니다.
+_ASCII_PART_RE = re.compile(r"(?<![^\W가-힣])(?=\w*[a-z])[a-z0-9_]{2,}(?![^\W가-힣])")
+
+
+def names_before_particles(text: str) -> list[str]:
+    """Return each ASCII word of a QUERY that a Korean particle follows directly.
+
+    The whole token must be the word and the particle. "LG전자" and "360도"
+    are other names, so they give nothing. The case stays as written.
+    """
+    return _NAME_AND_PARTICLE_RE.findall(text)
+
+
+def without_particles(text: str) -> str:
+    """Return ``text`` with only the names that ``names_before_particles`` finds."""
+    return _NAME_AND_PARTICLE_RE.sub(r"\1", text)
+
+
+def query_tokens(text: str) -> list[str]:
+    """``tokenize`` for a QUERY: also the ASCII words that are joined to Hangul.
+
+    A name with a particle ("ZX90R에서") gives the token, the fragments of the
+    name and the name itself. The fragments find documents that write the name
+    only in a joined form. A similar name shares almost all of them, so the name
+    is repeated once more than their number. The fragments of the particle are
+    left out: they match every document that uses the same particle.
+
+    Hangul that is not a particle can be a part of the name ("LG전자"). Such a
+    token keeps its fragments, and its ASCII words are added once.
+
+    Never use this function for documents: the stored index holds ``tokenize``
+    output.
+    """
+    tokens: list[str] = []
+    for token in re.sub(r"[^\w\s]", " ", text.lower()).split():
+        joined = _NAME_AND_PARTICLE_RE.fullmatch(token)
+        if joined:
+            name = joined.group(1)
+            fragments = [name[i:i + n] for n in (2, 3) if n < len(name) for i in range(len(name) - n + 1)]
+            tokens += [token, *fragments, *[name] * (len(fragments) + 1)]
+        else:
+            tokens += tokenize(token)
+            if HANGUL_RE.search(token):
+                tokens += _ASCII_PART_RE.findall(token)
+    return tokens
+
+
 # Canonical relation-cue set. Widens vector/bm25/graph limits and graph_depth
 # in query.py, and boosts graph/keyword sources during rerank.py's rerank —
 # both consumers share this single word list (see module note above).

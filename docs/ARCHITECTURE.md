@@ -272,6 +272,11 @@ ctx["hybrid"].invalidate_bm25_cache()  # → epoch를 올려 재빌드 후 atomi
 > `docs/issue-814-fts-scope-stats.md`). PostgreSQL 문서 저장소도 같은 capability로 구현했다.
 > 구현은 `opencrab/stores/local_sql_doc_store.py`와 `opencrab/stores/pg_doc_store.py`를 참고한다.
 
+> **조사가 붙은 이름(#1062):** `ZX90R에서`는 문서의 낱말 `zx90r`과 다른 낱말이 된다. 그래서 질의를 나눌
+> 때만 조사를 뺀 이름을 더한다. BM25와 재정렬, 원문 FTS, 팩 자동 선택이 `opencrab/ontology/text_cues.py`의
+> 규칙 하나를 함께 쓴다. BM25에서는 이름을 되풀이해, 조각만 맞는 비슷한 이름의 문서가 이기지 못하게 한다.
+> 색인은 `tokenize`로 만든다. 그 결과를 바꾸면 노드 BM25 색인을 다시 만들어야 한다.
+
 이 경로에서 JSON 파일 백엔드는 매 쿼리마다 `nodes.json` 전체를 파싱한다. 데이터가
 늘어날수록 지연이 선형으로 증가한다.
 

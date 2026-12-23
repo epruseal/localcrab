@@ -100,7 +100,7 @@ WHERE v.term = ? AND d.pack_id IN (...) GROUP BY v.doc
 
 ### 6.2 정의
 
-- `q_terms`: `tokenize(question)`을 `fts_term`으로 바꾼 목록. 순서와 중복을 지킨다.
+- `q_terms`: `query_tokens(question)`(#1062)을 `fts_term`으로 바꾼 목록. 순서와 중복을 지킨다.
 - `T`: df가 0보다 큰 고유 용어. `mult(t)`: `q_terms` 안의 반복 수. `idf(t) = bm25_idf(N, df)`.
 - 상한 `ub(t) = mult(t) * idf(t) * (K1 + 1 + δ)`. `bm25_score`에서 질의 위치 하나의 기여는 `idf * (tf(K1+1) / (tf + K1(1 - b + b*dl/max(avgdl, 1))) + δ)`이다(`bm25.py`의 원문 `denominator = tf + _K1 * (1 - _B + _B * dl / max(avgdl, 1))`). 분수는 `K1 + 1`보다 엄격히 작다. 분모의 둘째 항이 `K1(1 - b) > 0` 이상이기 때문이다. 그래서 어떤 문서에서도 `t`의 기여 합은 실수 연산에서 `ub(t)`보다 작다.
 - 부분 점수의 식: 부분 점수에 더하는 용어 기여는 공용 함수와 같은 식(`max(avgdl, 1)` 포함)을 numpy로 계산한 값이다. 식이 같아도 덧셈 순서와 반복 수의 곱셈이 `bm25_score`와 다르므로 비트 단위로 같지 않다. 이 차이는 6.4절의 오차 여유가 덮는다.

@@ -20,6 +20,7 @@ from collections import Counter
 from typing import Any
 
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
+from opencrab.ontology.text_cues import query_tokens as _query_tokens
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
 logger = logging.getLogger(__name__)
@@ -325,7 +326,7 @@ class BM25Index:
         exclude_prefix: str | None = None,
     ) -> list[tuple[int, float, str]]:
         """``(position, score, pack)`` of each match, best first, ties by position."""
-        q_tokens = _tokenize(query)
+        q_tokens = _query_tokens(query)
         if not q_tokens or not self._docs:
             return []
 

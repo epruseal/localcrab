@@ -44,6 +44,7 @@ import re
 from contextlib import contextmanager
 from typing import Any
 
+from opencrab.ontology.text_cues import names_before_particles, without_particles
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._pg_data_dir import pack_write
@@ -377,6 +378,10 @@ class PgDocStore(_SqlDocStoreBase):
         if not toks:
             return []
 
+        # #1062: a name with a particle ("ZX90R에서") also matches as the name alone. The branch and the
+        # rank follow the question without the particle, so both questions give the same order.
+        toks += names_before_particles(query)
+        bare = without_particles(query)
         short_token = any(len(t) < 3 for t in toks)
         table = self._table("doc_sources")
 
@@ -402,7 +407,7 @@ class PgDocStore(_SqlDocStoreBase):
                 params: dict[str, Any] = {
                     f"t{i}": f"%{t}%" for i, t in enumerate(toks)
                 }
-                params.update({"qraw": query, "lim": limit, **space_params, **pack_params})
+                params.update({"qraw": bare, "lim": limit, **space_params, **pack_params})
                 rows = conn.execute(
                     self._text(
                         f"""
@@ -416,18 +421,24 @@ class PgDocStore(_SqlDocStoreBase):
                     params,
                 ).fetchall()
             else:
+                # plainto_tsquery needs every word, so the two forms of the question are alternatives.
+                tsquery = "plainto_tsquery('simple', :q)"
+                bare_params: dict[str, Any] = {}
+                if bare != query:
+                    tsquery = f"({tsquery} || plainto_tsquery('simple', :bare))"
+                    bare_params["bare"] = bare
                 rows = conn.execute(
                     self._text(
                         f"""
                         SELECT d.source_id, d.text, d.metadata,
-                               ts_rank(to_tsvector('simple', d.text), plainto_tsquery('simple', :q)) AS rank
+                               ts_rank(to_tsvector('simple', d.text), {tsquery}) AS rank
                         FROM {table} d
-                        WHERE to_tsvector('simple', d.text) @@ plainto_tsquery('simple', :q){space_where} AND {pack_frag}
+                        WHERE to_tsvector('simple', d.text) @@ {tsquery}{space_where} AND {pack_frag}
                         ORDER BY rank DESC
                         LIMIT :lim
                         """
                     ),
-                    {"q": query, "lim": limit, **space_params, **pack_params},
+                    {"q": query, **bare_params, "lim": limit, **space_params, **pack_params},
                 ).fetchall()
 
         out: list[dict[str, Any]] = []

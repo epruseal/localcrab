@@ -777,7 +777,7 @@ def _search(
     """
     from opencrab.ontology.bm25 import _node_text, bm25_idf, bm25_score
     from opencrab.ontology.pack_provenance import scope_pack_id
-    from opencrab.ontology.text_cues import tokenize
+    from opencrab.ontology.text_cues import query_tokens
 
     empty: Any = {} if per_pack else []
     # Design 4.5: another process may have dropped the index after the entry
@@ -806,7 +806,7 @@ def _search(
         n_seen = len(scope_pending_keys(conn, row_to_node, pack_set))
         if n_seen:
             warnings.append(PENDING_WARNING.format(n=n_seen))
-    q_terms = [fts_term(t) for t in tokenize(question)]
+    q_terms = [fts_term(t) for t in query_tokens(question)]
     if not q_terms or not pack_set:
         return empty, warnings
     # #554: the state row alone does not prove that the index tables agree. Every search

@@ -23,6 +23,7 @@ from typing import Any
 
 from opencrab.observability.search_trace import observed
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
+from opencrab.ontology.text_cues import query_tokens as _query_tokens
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
 logger = logging.getLogger(__name__)
@@ -233,7 +234,7 @@ class Reranker:
             max_rrf = 1.0
 
         # BM25 cross-score (query vs each result's text)
-        q_tokens = _tokenize(query)
+        q_tokens = _query_tokens(query)
         bm25_cross: dict[str, float] = {}
 
         if use_bm25_cross and q_tokens:

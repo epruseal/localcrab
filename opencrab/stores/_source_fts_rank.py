@@ -31,6 +31,7 @@ from typing import Any
 
 import numpy as np
 
+from opencrab.ontology.text_cues import names_before_particles
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
@@ -276,8 +277,13 @@ class _Bound:
 
 
 def phrases(query: str) -> list[str]:
-    """Return the quoted FTS5 phrase of each ``\\w+`` token, in query order."""
-    return [f'"{token}"' for token in re.findall(r"\w+", query or "", flags=re.UNICODE)]
+    """Return the quoted FTS5 phrase of each ``\\w+`` token, in query order.
+
+    The names that ``names_before_particles`` finds follow (#1062). They are
+    ASCII words, so no phrase can hold a quote or an operator.
+    """
+    tokens = re.findall(r"\w+", query or "", flags=re.UNICODE)
+    return [f'"{token}"' for token in (*tokens, *names_before_particles(query or ""))]
 
 
 def idf(n_rows: int, n_hits: int) -> float:
