@@ -446,6 +446,16 @@ class _ShapedUnavailable:
     _conn = None
 
 
+class _DeclaredButUnreadable:
+    """`SqliteVecStore`처럼 연결 property가 `AttributeError`를 낸다. `hasattr`는 이것을 없음으로 접는다."""
+
+    available = False
+
+    @property
+    def _conn(self):
+        raise AttributeError("enable_load_extension")
+
+
 @pytest.mark.parametrize(
     ("vec", "available", "mode"),
     [
@@ -454,6 +464,7 @@ class _ShapedUnavailable:
         pytest.param(_ShapedUnavailable(), False, "unavailable", id="shaped-unavailable"),
         pytest.param(_NoShape(), None, "available-unknown", id="available-unknown"),
         pytest.param(_ShapeHostile(), False, "shape-unknown", id="shape-probe-fails"),
+        pytest.param(_DeclaredButUnreadable(), False, "shape-unknown", id="declared-but-unreadable"),
         pytest.param(_NoShape(), True, "ready", id="available"),
     ],
 )

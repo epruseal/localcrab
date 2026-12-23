@@ -190,6 +190,8 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 
    `rotate-epoch`와 `verify`는 `POSTGRES_URL`이 복원한 DB를 가리키는 설정으로 실행한다. 운영 env 파일이나 현재 디렉터리의 `.env`가 운영 DB를 가리키면, `.env`가 없는 빈 디렉터리에서 `LOCALCRAB_ENV_FILE=/dev/null`로 막고 필요한 설정을 환경변수로 준다([마이그레이션 3절](./migrations.md#3-이관-절차-색인)). 막지 않고 `POSTGRES_URL`을 빠뜨리면 운영 DB의 `epoch`를 바꾼다. 적용 전에 `POSTGRES_URL`의 DB 이름이 복원한 DB인지 확인한다. 복원한 DB에는 아직 다른 접속이 없으므로 계획의 `sessions`가 비어 있어야 한다. 마지막 결과의 `ok`가 `true`이고 `digest`가 1번의 값과 같고 `record_line.epoch`가 다르면 복원이 판본 내용을 보존했다. 그 뒤에만 서비스 설정의 `POSTGRES_URL`을 복원한 DB로 바꾸고 서비스를 시작한다.
 
+   복원한 DB에 원래와 다른 데이터 디렉터리로 쓰려면 `opencrab claim-data-dir --apply`를 실행한다. 순서는 [팩 계약 문서 8절](./pack-contract-layer.md#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)에 있다.
+
 ## 문제 해결
 
 | 증상 | 원인과 조치 |

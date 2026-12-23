@@ -258,6 +258,12 @@ def _other_collection(world: World) -> None:
     world.run("vec", "INSERT INTO vectors_other(node_id, pack_id, embedding) VALUES ('x', ?, '[1,0,0,0]')", (A,))
 
 
+def _other_collection_of_other(world: World) -> None:
+    _other_collection(world)
+    world.run("vec", "DELETE FROM vectors_other")
+    world.run("vec", "INSERT INTO vectors_other(node_id, pack_id, embedding) VALUES (?, ?, '[1,0,0,0]')", (NODE, B))
+
+
 def _pending(world: World) -> None:
     world.run("sql", "INSERT INTO pack_delete_operations(operation_id, pack_id, incarnation, state) "
                      "SELECT 'op', pack_id, incarnation, 'pending' FROM packs WHERE pack_id = ?", (A,))
@@ -280,6 +286,7 @@ BLOCKS = {
     "untagged_source": (_untagged_source, {"source_without_pack_id": 1}),
     "number_tag": (None, {"unmatched_tag": 1}),
     "other_collection": (_other_collection, {"refused": 0}),
+    "other_collection_of_other": (_other_collection_of_other, {"shared_ids": 1}),
     "pending": (_pending, {"pending_deletion": 1}),
     "journal": (_journal, {"external_journal": 1}),
 }
@@ -323,6 +330,26 @@ def test_a_document_without_an_owner_goes_with_its_node(world):
     assert plan.survey.blocked == [] and plan.survey.deletes["node_documents"] == 7
     assert _apply(world, plan)["ok"]
     assert not any(_of(_dump(world), A).values())
+
+
+def test_resolving_a_block_needs_a_new_approval(world):
+    """막는 상태도 지문에 든다. 막힌 계획의 지문으로는 그 상태를 푼 뒤에도 적용하지 못한다."""
+    clean = _plan(world).sha256
+    _journal(world)
+    blocked = _plan(world).sha256
+    journal_path(str(world.root), A).unlink()
+    assert blocked != clean == _plan(world).sha256
+    with pytest.raises(admin.AdminError, match="plan_changed"):
+        _apply(world, _plan(world), sha=blocked)
+
+
+def test_a_stale_index_row_goes_with_its_document(world):
+    """BM25 색인의 행은 문서에서 만든 것이다. 팩 이름이 낡은 행도 그 문서와 함께 없어지고 다른 문서의 행은 그대로다."""
+    rows = "SELECT space, node_id, pack_id, dl FROM doc_nodes_bm25_docs WHERE node_id NOT LIKE ? ORDER BY 1, 2"
+    others = [row for row in world.run("docs", rows, (f"{A}%",)) if row[2] != A]
+    world.run("docs", "UPDATE doc_nodes_bm25_docs SET pack_id = ? WHERE node_id = ?", (B, NODE))
+    assert _apply(world, _plan(world))["ok"]
+    assert world.run("docs", rows, ("",)) == others
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +414,17 @@ def _recreate(world: World) -> None:
     world.run("sql", "INSERT INTO packs(pack_id, owner_id, status) VALUES (?, ?, 'ready')", (A, owner))
 
 
+def _move_vector_key(world: World) -> None:
+    """원문의 벡터를 내용은 그대로 두고 다른 id로 옮긴다."""
+    columns = ", ".join(sorted(world._vector_columns() & {"pack_id", "metadata", "document", "embedding"}))
+    [row] = world.run("vec", f"SELECT {columns} FROM {VEC} WHERE node_id = ?", (RAW,))
+    world.run("vec", f"DELETE FROM {VEC} WHERE node_id = ?", (RAW,))
+    world.run("vec", f"INSERT INTO {VEC}(node_id, {columns}) VALUES (?{', ?' * len(row)})", ("moved", *row))
+
+
 CHANGES = {
+    "vector_key": _move_vector_key,
+    "title": lambda w: w.run("sql", "UPDATE packs SET title = 'new' WHERE pack_id = ?", (A,)),
     "source_text": lambda w: w.run("docs", "UPDATE doc_sources SET text = 'new' WHERE source_id = ?", (RAW,)),
     "node_property": lambda w: w.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.name', "
                                               "'new') WHERE node_id = ?", (NODE,)),
@@ -424,8 +461,9 @@ def test_a_change_after_the_plan_stops_the_deletion(world, monkeypatch, name):
 
     with monkeypatch.context() as patched:
         patched.setattr(backup, "backup_single_root", change_after_backup)
-        with pytest.raises(admin.AdminError, match="plan_changed"):
+        with pytest.raises(admin.AdminError, match="plan_changed") as raised:
             _apply(world, approved)
+    assert os.path.isdir(raised.value.payload()["backup"])
     assert _dump(world) == changed
     new = _plan(world)
     assert new.sha256 != approved.sha256
@@ -501,6 +539,19 @@ def test_a_failure_leaves_every_row(world, monkeypatch, caplog, name, unregister
     assert len({event["run_id"] for event in events}) == 1 and A not in json.dumps(events)
     assert SECRET not in caplog.text
     assert _apply(world, _plan(world, unregistered=unregistered))["ok"], "다시 실행하면 끝난다"
+
+
+def test_the_deletion_does_not_log_database_messages(world, monkeypatch):
+    """삭제 트랜잭션의 정리에서 난 SQLite 오류는 고정된 이름으로만 기록한다."""
+    seen = []
+    real = ownership.leftover_content
+
+    def leftover(sql, *args):
+        seen.append(sql.shared_file.safe_log_active)
+        return real(sql, *args)
+
+    monkeypatch.setattr(ownership, "leftover_content", leftover)
+    assert _apply(world, _plan(world))["ok"] and seen == [True]
 
 
 def test_a_failed_backup_deletes_nothing(world):
@@ -599,6 +650,18 @@ def test_edges_of_a_registered_pack_stop_the_reclaim(world):
     assert _apply(world, both)["ok"]
 
 
+def test_rows_of_a_registered_legacy_id_stop_the_reclaim(world):
+    """이관이 등록한 옛 id는 지금의 규칙에 없는 글자로 시작할 수 있다. 그 팩의 행도 지우지 않는다."""
+    legacy = "[legacy]"
+    world.run("sql", "UPDATE packs SET pack_id = ? WHERE pack_id = ?", (legacy, B))
+    _edge_of_other(world)
+    world.run("graph", "UPDATE graph_edges SET properties = json_set(properties, '$.pack_id', ?) WHERE from_id = ?",
+              (legacy, f"{B}-e1"))
+    _doc_owner(f"{A}-e2", legacy)(world)
+    _residue(world, graph=True)
+    assert _reasons(_plan(world, unregistered=True)) == {"registered_rows_affected": 1, "shared_ids": 1}
+
+
 def test_an_edge_of_an_unregistered_id_is_reclaimed_first(world):
     """등록된 팩에 닿은 등록부 밖 id의 엣지가 있으면 그 id를 먼저 회수한다. 등록된 팩의 노드는 그대로다."""
     _edge_of_other(world)
@@ -657,6 +720,14 @@ def test_cli_options_and_exit_codes(world):
     assert missing.exit_code == 1 and json.loads(missing.stdout)["error"] == "pack_not_found"
     changed = _cli(world, A, "--apply", "--plan-sha256", "0" * 64, "--backup-to", str(world.backups))
     assert changed.exit_code == 1 and json.loads(changed.stdout)["error"] == "plan_changed"
+    from opencrab import cli
+
+    files = _dump(world)
+    with world.monkeypatch.context() as patched:
+        patched.setattr(cli, "_make_stores", _raise(RuntimeError(SECRET)))
+        closed = _cli(world, A, "--apply", "--plan-sha256", _plan(world).sha256, "--backup-to", str(world.backups))
+    assert closed.exit_code == 1 and json.loads(closed.stdout) == {"error": "store_unavailable", "detail": "RuntimeError"}
+    assert _dump(world) == files
     _residue(world)
     sources = _source_count(world)
     planned = _cli(world, A, "--unregistered")

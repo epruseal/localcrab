@@ -627,8 +627,8 @@ class _SqlGraphStoreBase(abc.ABC):
             self._graph_tx_state = state
         state.active = active
 
-    def _run_graph_tx(self, callback: Callable[[GraphTx], Any], *, immediate: bool = False, exclusive: bool = False, snapshot_path: Path | None = None) -> Any:
-        """Run a callback on one connection.
+    def _run_graph_tx(self, callback: Callable[[GraphTx], Any], *, immediate: bool = False, exclusive: bool = False, snapshot_path: Path | None = None, read_only: bool = False) -> Any:
+        """Run a callback on one connection. ``read_only`` says that the callback changes nothing.
 
         Concrete adapters override this to supply their native transaction
         boundary.  The fallback keeps small in-memory test adopters useful.
@@ -2454,7 +2454,7 @@ class _SqlGraphStoreBase(abc.ABC):
         def body(tx: GraphTx) -> str:
             return self._graph_fingerprint_tx(tx)
 
-        return self._run_graph_tx(body)
+        return self._run_graph_tx(body, read_only=True)
 
     @staticmethod
     def _validate_provenance_record(record: Any) -> tuple[str, dict[str, Any]]:

@@ -865,6 +865,19 @@ CI는 pytest의 느린 시험 목록을 로그에 남긴다. `Upload test result
 조각의 JUnit XML, 돌린 시험의 기록과 커버리지 데이터를 `shard-<번호>` 아티팩트로 수집한다. XML이 없거나
 불완전하면 해당 실행의 시험 결과를 확인한 것으로 판정하지 않는다.
 
+**main이 바뀐 뒤 PR의 CI를 다시 돌리기**: 아래 한 줄을 쓴다. GitHub가 지금의 main을
+PR 브랜치에 합친 커밋을 올리고, 그 커밋으로 CI가 새로 돈다.
+
+```bash
+gh pr update-branch <PR 번호>
+```
+
+PR을 닫았다가 다시 열거나 실행을 `Re-run`하지 않는다. PR의 CI는 GitHub가 만들어 둔
+병합 커밋(`refs/pull/<PR 번호>/merge`)을 돌린다. main이 바뀌어도 이 커밋은 곧바로 다시
+만들어지지 않고, API로 PR을 조회해도 옛 main과 합친 커밋이 나올 때가 있다. `Re-run`은
+처음 실행의 커밋을 그대로 쓴다. main과 충돌하면 이 명령은 실패하므로 직접 합친다.
+로컬 브랜치는 `git pull`로 맞춘 뒤 이어서 커밋한다.
+
 ## 합성 검색 trace 검사
 
 별도 승인한 새 소유 디스크 경로에서 실행한다. 운영 장치의 자원 제한과 직접 종료 판정은 4절을 따른다. 각 단계는 고유 service에서 순차 실행하며 CPUQuota 100%, LimitAS 2 GiB, Nice 19, IO best-effort 7, RuntimeMaxSec와 MALLOC_ARENA_MAX=2를 적용한다. 부모가 단계별 run ID와 nonce를 미리 정하고 각 lifecycle 경로는 아직 없어야 한다. TMPDIR은 corpus, work, run 및 출력과 겹치지 않는다.

@@ -102,6 +102,12 @@ class _RowDigests:
         return hashlib.sha256(b"".join(sorted(self.rows))).hexdigest()
 
 
+def _tag(column: str) -> str:
+    """행의 ``pack_id``가 문자열이면 그 값, 아니면 NULL. 이관이 등록한 옛 id는 어떤 글자로도 시작할 수 있다."""
+    return (f"(CASE WHEN json_valid({column}) AND json_type({column}, '$.pack_id') = 'text' "
+            f"THEN nullif(json_extract({column}, '$.pack_id'), '') END)")
+
+
 def _scope(conn: sqlite3.Connection, table: str, pack_id: str, *, unregistered: bool) -> dict[str, list]:
     """삭제가 쓰는 범위 함수를 저장소 객체 없이 부른다. SELECT만 한다."""
     reader = SimpleNamespace(_dialect=SQLITE, _table=lambda name: name,
@@ -114,8 +120,7 @@ def _survey(conn: sqlite3.Connection, table: str, pack_id: str, scope: dict[str,
             accept_untagged: bool) -> _Survey:
     """지울 행을 모두 읽어 건수, 막는 상태와 지문을 만든다."""
     digests = _RowDigests()
-    owner_of = {"properties": SQLITE.json_get_safe("properties", "pack_id"),
-                "metadata": SQLITE.json_get_safe("metadata", "pack_id")}
+    owner_of = {column: _tag(column) for column in ("properties", "metadata")}
     edges: Counter[str | None] = Counter()
     shared: set[str] = set()  # 다른 팩의 행이 있거나, 지운 뒤에도 행이 남는 id
     untagged = 0
@@ -124,7 +129,7 @@ def _survey(conn: sqlite3.Connection, table: str, pack_id: str, scope: dict[str,
         """키마다 행 하나를 읽어 지문에 넣는다. 끝 열은 소유 팩이다."""
         for key in keys:
             row = tuple(conn.execute(sql, key).fetchone())
-            digests.add(kind, row)
+            digests.add(kind, (*key, *row))
             yield (*key, row[-1])
 
     nodes = [(kind, node_id) for kind, node_id, _space in scope["nodes"]]
@@ -134,16 +139,15 @@ def _survey(conn: sqlite3.Connection, table: str, pack_id: str, scope: dict[str,
         pass
     for *_key, owner in read("edge", f"SELECT *, {owner_of['properties']} FROM main.graph_edges "  # noqa: S608
                                      "WHERE from_id = ? AND relation = ? AND to_id = ?", scope["edges"]):
-        owner = audit._owner(owner)
         if owner != pack_id:
             edges[owner] += 1
     for _space, node_id, owner in read("document", f"SELECT *, {owner_of['properties']} FROM main.doc_nodes "  # noqa: S608
                                                    "WHERE space = ? AND node_id = ?", documents):
-        if audit._owner(owner) not in (pack_id, None):
+        if owner not in (pack_id, None):
             shared.add(node_id)
     for _source_id, owner in read("source", f"SELECT *, {owner_of['metadata']} FROM main.doc_sources "  # noqa: S608
                                             "WHERE source_id = ?", scope["sources"]):
-        untagged += audit._owner(owner) != pack_id
+        untagged += owner != pack_id
     for _row in read("vector", f'SELECT document, metadata, embedding, pack_id FROM main."{table}" '  # noqa: S608
                                "WHERE node_id = ?", scope["vectors"]):
         pass
@@ -169,9 +173,7 @@ def _survey(conn: sqlite3.Connection, table: str, pack_id: str, scope: dict[str,
     forks = sorted(tuple(row) for row in conn.execute(
         "SELECT pack_id, incarnation, status FROM main.packs WHERE forked_from = ?", (pack_id,)))
     # 등록부 밖 id의 임시 등록 행은 삭제 트랜잭션에만 있다. 지문에 넣지 않는다.
-    row = None if unregistered else tuple(conn.execute(
-        "SELECT owner_id, visibility, status, is_default, forked_from, incarnation FROM main.packs WHERE pack_id = ?",
-        (pack_id,)).fetchone())
+    row = None if unregistered else tuple(conn.execute("SELECT * FROM main.packs WHERE pack_id = ?", (pack_id,)).fetchone())
     digest = repair._digest([SCHEMA, pack_id, unregistered, row, forks, blocked, registry,
                              digests.hexdigest()])
     return _Survey(
@@ -205,10 +207,11 @@ def _left_behind(conn: sqlite3.Connection, table: str, nodes: list[tuple], docum
              gone_sources),
         ):
             left.update(row[1] for row in conn.execute(sql, args) if tuple(row) not in gone)
-    for node_id in ids:
-        if node_id not in vectors and conn.execute(
-                f'SELECT 1 FROM main."{table}" WHERE node_id = ?', (node_id,)).fetchone():  # noqa: S608
-            left.add(node_id)
+    # 지울 벡터는 설정한 표의 이 팩 것뿐이다. 다른 표의 행은 모두 남는다.
+    others = [name for name, columns in load._other_vector_collections(conn, table) if "node_id" in columns]
+    for name, gone in ((f'"{table}"', vectors), *((name, set()) for name in others)):
+        left.update(node_id for node_id in ids if node_id not in gone and conn.execute(
+            f"SELECT 1 FROM main.{name} WHERE node_id = ?", (node_id,)).fetchone())  # noqa: S608
     return left
 
 
@@ -260,11 +263,13 @@ def plan(settings: Any, principal: Principal, pack_id: str, *, unregistered: boo
             scope = _scope(conn, table, pack_id, unregistered=unregistered)
             load._refuse_other_vector_collections(conn, table, pack_id)
             survey = _survey(conn, table, pack_id, scope, unregistered=unregistered, accept_untagged=accept_untagged)
-        except RuntimeError as exc:  # 삭제의 범위 함수가 거부했다. 문장은 고정된 영문이고 값이 없다.
-            survey = _Survey({}, [], 0, [{"reason": "refused", "detail": str(exc)}],
-                             repair._digest([SCHEMA, pack_id, "refused"]))
+        except RuntimeError as exc:  # 삭제의 범위 함수가 거부했다. 그 문장은 고정된 영문이고 값이 없다.
+            detail = str(exc) if type(exc) is RuntimeError else type(exc).__name__
+            survey = _Survey({}, [], 0, [{"reason": "refused", "detail": detail}],
+                             repair._digest([SCHEMA, pack_id, "refused", detail]))
     if early:
-        survey = _Survey(survey.deletes, survey.other_edges, survey.forks, [*early, *survey.blocked], survey.digest)
+        survey = _Survey(survey.deletes, survey.other_edges, survey.forks, [*early, *survey.blocked],
+                         repair._digest([survey.digest, early]))
     if unregistered and not survey.blocked and not any(
             survey.deletes[name] for name in ("nodes", "edges", "node_documents", "sources", "vectors")
     ) and not any(survey.deletes["version_rows"].values()):
@@ -343,10 +348,11 @@ def apply(settings: Any, stores: Any, approved: Plan, *, plan_sha256: str, backu
         try:
             with principal_scope(approved.principal), _refusals():
                 delete(approved.pack_id, stores.graph, stores.doc, stores.vector, sql=stores.sql, review=review)
-        except AdminError:
+        except AdminError as exc:
+            exc.extra["backup"] = out["backup"]
             raise
         except Exception as exc:
-            raise AdminError("delete_failed", f"nothing was deleted: {type(exc).__name__}",
+            raise AdminError("delete_failed", f"plan again to see the state: {type(exc).__name__}",
                              backup=out["backup"]) from exc
     except BaseException as exc:
         _event(run_id, "failed" if isinstance(exc, Exception) else "cancelled", started, approved)

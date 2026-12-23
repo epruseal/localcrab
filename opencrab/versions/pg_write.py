@@ -68,7 +68,7 @@ def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
         raise write._unavailable('stores use different units of work') from exc
     if unit is not None and (unit.active or unit.engine is not graph._engine):
         raise write._unavailable('version writes need a separate transaction')
-    shared = unit or PgUnitOfWork(graph._engine)
+    shared = unit or PgUnitOfWork(graph._engine, schema=graph._schema)
     bound = write._Stores(*(copy.copy(s) for s in stores))
     for store in (bound.graph, bound.docs, bound.vec, bound.sql):
         store._pg_uow = shared
@@ -122,11 +122,8 @@ def transaction(stores: write._Stores, *, preview: bool = False) -> Iterator[Sta
     unit = stores.sql._pg_uow
     if unit.active:
         raise write._unavailable('version writes need a separate transaction')
-    with unit.unit_of_work() as conn:
-        if preview:
-            conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-        else:
-            conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+    with unit.unit_of_work(isolation='REPEATABLE READ' if preview else 'READ COMMITTED',
+                           read_only=preview) as conn:
         require_layout(conn, stores)
         yield Statements(conn)
 
@@ -180,7 +177,8 @@ def trigger_name(exc: BaseException) -> str | None:
 
 
 def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
-           channel: str, hybrid: Any = None, loader_build: LoaderBuild | None = None) -> dict[str, Any]:
+           channel: str, hybrid: Any = None, loader_build: LoaderBuild | None = None,
+           expected_incarnation: str | int | None = None) -> dict[str, Any]:
     """판본 한 묶음을 기록한다. 공개 입구는 ``write.record_versions``를 거쳐 여기 온다."""
     if channel not in write.CHANNELS or (loader_build is not None and channel != 'loader'):
         raise ValueError('invalid version write channel')
@@ -190,6 +188,7 @@ def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: 
     with transaction(stores, preview=True) as db:
         authorize(stores.sql, principal, pack)
         generation = incarnation(db, pack)
+        write.require_incarnation(generation, expected_incarnation)
         if loader_build is not None:
             _build(db, graph._schema, pack, loader_build, preview=True)
         if parsed.dry_run:

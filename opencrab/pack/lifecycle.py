@@ -720,8 +720,8 @@ def repair_incomplete_packs(
             entry["probes"] = probes
             entry["action"] = "report only (no automatic remediation)"
             entry["reason"] = (
-                "removing this row requires the pack_delete tool (separate "
-                "issue); explicit promotion is available via --promote, "
+                "'opencrab packs delete' removes this row in a single SQLite "
+                "file; explicit promotion is available via --promote, "
                 "which still requires a positive graph anchor probe"
             )
 
