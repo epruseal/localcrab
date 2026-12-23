@@ -16,7 +16,7 @@ from opencrab.pack.ownership import create_pack, get_pack, set_visibility
 from opencrab.schemas.loader import load_type_schema
 from opencrab.versions import write as version_write
 from opencrab.versions.errors import VersionWriteError
-from tests._pack_dates_env import DatesEnv, raw_write
+from tests._pack_dates_env import DatesEnv, raw_write, store_edge
 from tests._version_env import OTHER, PACK, batch, law_item
 from tests._write_entry_env import Deployment
 from tests.test_issue1092_provenance import MODES, SQLITE_MODES, _World
@@ -171,8 +171,7 @@ def test_only_stored_evidence_of_the_same_pack_promotes(dep):
     for entry in ENTRIES:
         edge(dep, "ev", "contradicts", f"against-{entry}")
         edge(dep, "ev", "supports", f"ok-{entry}")
-        raw_write(dep.sql, lambda entry=entry: dep.graph.upsert_edge(
-            "Evidence", "far", "supports", "Claim", f"foreign-{entry}", {"pack_id": PACK}), PACK)
+        store_edge(dep, ("Evidence", "far"), "supports", ("Claim", f"foreign-{entry}"), {"pack_id": PACK})
     said = set()
     for entry in ENTRIES:
         for name in names[:3]:
