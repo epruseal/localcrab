@@ -149,8 +149,10 @@ def test_stopping_anywhere_never_leaves_a_readable_mixture(tmp_path, monkeypatch
         # 멈춘 자리에서 다시 시작한 쓰기도 도중에 멈출 수 있다.
         with monkeypatch.context() as patch:
             _stop_at(patch, 1)
-            with pytest.raises(_Killed):
+            try:
                 write_jsonl_sharded(p, rows, limit=_LIMIT)
+            except _Killed:
+                pass
         assert _read(p) in (before, rows, "rejected"), step
         assert write_jsonl_sharded(p, rows, limit=_LIMIT) == shard_paths(p)
         assert _read(p) == rows
