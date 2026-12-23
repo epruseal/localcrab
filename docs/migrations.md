@@ -585,7 +585,7 @@ opencrab status
 - 읽기 응답의 노드, 엣지, 결과의 `metadata`에 `owner_id`와 `user_id`가 없다(#1068). REST의 `/api/query`, `/api/nodes`, `/api/impact`도 같다. 소유 여부는 `content_pack_list`의 `is_owner`로 본다.
 - REST `/api/ingest`가 `source_id` 없는 요청에 만드는 id는 `src-`로 시작하고 사용자 id를 담지 않는다(#1068). id에서 사용자를 읽던 코드는 응답의 `source_id`를 자기 기록에 남겨 쓴다. 전에 만든 id는 그대로다.
 - 노드가 맞은 질의 결과의 `text`는 색인용 글이 아니라 본문 속성과 나머지 속성을 줄바꿈으로 이은 글이다(#1068). 이 글에서 속성을 가려내던 코드는 `ontology_get_node`의 `properties`를 읽는다. 노드 형과 공간은 적지 않으므로 MCP에서는 `canonical`로, REST와 CLI에서는 노드를 읽어 안다. 규칙은 [ARCHITECTURE 11절](ARCHITECTURE.md#11-질의-응답-크기-처리-511)에 있다. 이 글이 잘리면 `truncation.full_text_tool`이 `ontology_get_node`다. 전에는 `full_text_unavailable`이었다.
-- 문법이 1.2.0이다. `evidence`에서 `resource`로 가는 `cites`와 `evidence`에서 `subject`로 가는 `mentions`를 받아들인다(#788). 전에는 쓰기가 거부됐고, 팩 적재는 이런 `CITES`와 `MENTIONS` 엣지를 건너뛰었다. 건너뛴 엣지를 넣으려면 그 팩을 다시 적재한다. `ontology_manifest`, `GET /api/manifest`, `opencrab manifest`는 `space`와 `relation`을 받고, 인자가 없으면 전과 같은 키로 답한다(#1089).
+- 문법이 1.2.0이다. `evidence`에서 `resource`로 가는 `cites`와 `evidence`에서 `subject`로 가는 `mentions`를 받아들인다(#788). 전에는 쓰기가 거부됐고, 팩 적재는 이런 `CITES`, `MENTIONS`, `HAS_TOKEN_CATEGORY` 엣지와 `subject`에서 `evidence`로 가는 `SHOWN_IN` 엣지를 건너뛰었다. 건너뛴 엣지를 넣으려면 그 팩을 다시 적재한다. `ontology_manifest`, `GET /api/manifest`, `opencrab manifest`는 `space`와 `relation`을 받고, 인자가 없으면 전과 같은 키로 답한다(#1089).
 - `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
 ## 15. 원문 변경 기록과 옛 코드로 되돌리기

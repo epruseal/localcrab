@@ -10,6 +10,8 @@ A standard term is present only where its published definition fits. A space has
 one only if it fits every node type of the space. ``resource`` has none because
 a ``CrawlRun`` is a ``prov:Activity`` and a ``Document`` is a ``prov:Entity``:
 PROV declares the two disjoint. If a node type has its own term, that term wins.
+Support is not citation, so the relations that give reasons have no CiTO term:
+every CiTO relation also says that one end cites the other.
 
 Stored nodes and edges do not carry these terms. An exporter reads them here.
 """
@@ -22,7 +24,6 @@ from typing import Any
 from opencrab.grammar.manifest import GRAMMAR_VERSION, META_EDGES, SPACES, all_relations
 
 PREFIXES: dict[str, str] = {
-    "cito": "http://purl.org/spar/cito/",
     "dcat": "http://www.w3.org/ns/dcat#",
     "dcterms": "http://purl.org/dc/terms/",
     "foaf": "http://xmlns.com/foaf/0.1/",
@@ -50,7 +51,7 @@ NODE_TYPE_MEANINGS: dict[str, dict[str, Any]] = {
     # subject
     "User": _entry("One person who acts or holds permissions.", "prov:Person"),
     "Team": _entry("A group of people who act together, or a role that such a group fills."),
-    "Org": _entry("An organization, institution, or other body that acts under one name.", "prov:Organization"),
+    "Org": _entry("An organization, institution, or other body that acts under one name."),
     "Agent": _entry("A software agent that acts for a person or on its own.", "prov:SoftwareAgent"),
     # resource
     "Project": _entry("A planned piece of work with its own goal and its own artifacts.", "foaf:Project"),
@@ -88,15 +89,13 @@ NODE_TYPE_MEANINGS: dict[str, dict[str, Any]] = {
     "ApprovalRule": _entry("A rule that names an action and the approval that it needs."),
 }
 
-_EVIDENCED_BY = "cito:isSupportedBy"
-
-# (from_space, to_space) -> relation -> meaning. The sentence reads from the
-# source to the target. An entry says ``transitive`` only where it is certain.
+# (from_space, to_space) -> relation -> meaning. The sentence names both
+# ends by their spaces, and the source is ``from_space``. An entry says ``transitive`` only where it is certain.
 # The term of ``subclass_of`` depends on the node types of both ends, so it is a
 # list with conditions. A pair that no condition covers has no term.
 RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
     ("subject", "resource"): {
-        "owns": _entry("The subject owns the resource or is its author.", "schema:owns"),
+        "owns": _entry("The subject owns the resource or is its author."),
         "member_of": _entry("The subject is a member of the resource, such as a project."),
         "manages": _entry("The subject runs the resource day to day, with or without owning it."),
         "can_view": _entry("The subject is allowed to read the resource."),
@@ -117,8 +116,8 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
         "exemplifies": _entry("The evidence is an example of the concept."),
     },
     ("evidence", "claim"): {
-        "supports": _entry("The evidence is a reason to believe the claim.", "cito:supports"),
-        "contradicts": _entry("The evidence is a reason to doubt the claim.", "cito:disputes"),
+        "supports": _entry("The evidence is a reason to believe the claim."),
+        "contradicts": _entry("The evidence is a reason to doubt the claim."),
         "timestamps": _entry("The evidence shows when the claim held or was made."),
     },
     ("evidence", "resource"): {
@@ -126,7 +125,7 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
             "The evidence points to the resource, as a link or an attachment does.",
             "dcterms:references",
             note="Set the edge property 'kind' to 'link' or 'attachment', or to a list of both. "
-            "If the evidence is a part of the resource, use resource contains evidence.",
+            "If the evidence is a part of the resource, use `resource contains evidence`.",
         ),
     },
     ("evidence", "subject"): {
@@ -134,7 +133,7 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
             "The evidence names the subject without a claim about it.",
             "schema:mentions",
             note="If the subject produced the evidence or the evidence shows that the subject exists, "
-            "use subject evidenced_by evidence.",
+            "use `subject evidenced_by evidence`.",
         ),
     },
     ("claim", "lever"): {
@@ -144,7 +143,7 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
         "constrains": _entry("The policy sets the range that the lever may take."),
     },
     ("evidence", "policy"): {
-        "contradicts": _entry("The evidence is a reason to doubt or reject the policy.", "cito:disputes"),
+        "contradicts": _entry("The evidence is a reason to doubt or reject the policy."),
     },
     ("concept", "concept"): {
         "related_to": _entry(
@@ -178,7 +177,7 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
         "stabilizes": _entry("The lever makes the value of the outcome vary less."),
         "optimizes": _entry(
             "The lever moves the outcome toward its target.",
-            note="If the direction is known, use lever raises outcome, or lever lowers outcome.",
+            note="If the direction is known, use `lever raises outcome` or `lever lowers outcome`.",
         ),
     },
     ("lever", "concept"): {
@@ -201,14 +200,14 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
     ("claim", "outcome"): {
         "supports": _entry(
             "The claim gives a reason to expect or accept the outcome.",
-            note="If the source is an observation, use evidence supports claim.",
+            note="If the source is an observation, use `evidence supports claim`.",
         ),
     },
     ("claim", "policy"): {
         "complies_with": _entry("What the claim states follows the policy.", "dcterms:conformsTo"),
     },
     ("community", "evidence"): {
-        "evidenced_by": _entry("The evidence shows that the community exists or is described correctly.", _EVIDENCED_BY),
+        "evidenced_by": _entry("The evidence shows that the community exists or is described correctly."),
     },
     ("concept", "claim"): {
         "guided_by": _entry("The claim tells how to use or apply the concept."),
@@ -218,7 +217,7 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
         "serves": _entry("The concept exists for the use of the community."),
     },
     ("concept", "evidence"): {
-        "evidenced_by": _entry("The evidence shows that the concept exists or is described correctly.", _EVIDENCED_BY),
+        "evidenced_by": _entry("The evidence shows that the concept exists or is described correctly."),
     },
     ("concept", "lever"): {
         "has_variant": _entry("The lever is one of the variants in which the concept comes."),
@@ -231,10 +230,10 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
         "measured_by": _entry("The resource holds the measure or the standard by which the concept is judged."),
     },
     ("lever", "evidence"): {
-        "evidenced_by": _entry("The evidence shows that the lever exists or works as described.", _EVIDENCED_BY),
+        "evidenced_by": _entry("The evidence shows that the lever exists or works as described."),
     },
     ("outcome", "evidence"): {
-        "evidenced_by": _entry("The evidence shows that the outcome occurred or was set as a goal.", _EVIDENCED_BY),
+        "evidenced_by": _entry("The evidence shows that the outcome occurred or was set as a goal."),
     },
     ("policy", "community"): {
         "protects": _entry("The policy keeps the members of the community safe from harm."),
@@ -243,8 +242,7 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
         "cites": _entry("The policy refers to the evidence.", "dcterms:references"),
         "supports": _entry(
             "The policy is supported by the evidence, so the evidence is what supports.",
-            _EVIDENCED_BY,
-            note="If the policy only refers to the evidence, use policy cites evidence.",
+            note="If the policy only refers to the evidence, use `policy cites evidence`.",
         ),
     },
     ("policy", "outcome"): {
@@ -278,7 +276,7 @@ RELATION_MEANINGS: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
     ("subject", "evidence"): {
         "evidenced_by": _entry(
             "The evidence shows that the subject exists, acted, or produced it.",
-            note="If the evidence only names the subject, use evidence mentions subject.",
+            note="If the evidence only names the subject, use `evidence mentions subject`.",
         ),
     },
     ("subject", "subject"): {

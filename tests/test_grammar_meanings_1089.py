@@ -24,7 +24,7 @@ from opencrab.grammar.validator import describe_grammar
 from opencrab.ontology.extractor import LLMExtractor
 from opencrab.pack.build import Pack
 from opencrab.pack.gates.grammar_fit import fits
-from opencrab.pack.load import load_edges
+from opencrab.pack.load import load_edges, load_nodes
 from opencrab.pack.normalize import resolve_edge
 from tests._version_env import PACK
 from tests.test_issue644_rest_request_input import api, data_dir, rest  # noqa: F401 -- fixtures
@@ -32,6 +32,8 @@ from tests.test_mcp_protocol_2026 import MODERN_META
 from tests.test_query_text_1068 import _ask, _call, _node, _only, env  # noqa: F401 -- env is a fixture
 from tests.test_tool_details_531 import LOCAL, _request
 
+with_stores = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
+                                 reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
 TRIPLES = [(e["from_space"], name, e["to_space"]) for e in META_EDGES for name in e["relations"]]
 
 
@@ -53,8 +55,8 @@ def test_every_note_names_relations_that_exist():
     notes = [e["note"] for names in RELATION_MEANINGS.values() for e in names.values() if "note" in e]
     assert notes
     for note in notes:
-        named = [t for t in re.findall(r"(?=\b(\w+) (\w+) (\w+))", note) if t[0] in SPACES and t[2] in SPACES]
-        assert named and set(named) <= set(TRIPLES), note
+        named = re.findall(r"`([^`]*)`", note)
+        assert named and {tuple(name.split()) for name in named} <= set(TRIPLES), note
 
 
 def test_every_standard_term_has_a_known_prefix():
@@ -64,6 +66,7 @@ def test_every_standard_term_has_a_known_prefix():
     assert {term.split(":", 1)[0] for term in terms} == set(PREFIXES)
     cites = describe_meanings("evidence", "cites")["prefixes"]
     assert set(cites) == {"dcterms", "prov"}
+    assert not describe_meanings(relation="supports")["prefixes"]
 
 
 def test_subclass_of_has_a_term_only_for_two_classes_or_two_concepts():
@@ -134,7 +137,15 @@ def test_an_unknown_name_is_refused_with_the_known_names(api, args):  # noqa: F8
     response = _get(api, args)
     assert (response.status_code, response.json()) == (422, {"detail": refused})
     result = _cli(args)
-    assert result.exit_code == 2 and refused["detail"] in result.output
+    assert result.exit_code == 2 and f"unknown_grammar_name: {refused['detail']}" in result.output
+    result = _cli(args, "--json-output")
+    assert (result.exit_code, json.loads(result.output)) == (2, refused)
+
+
+def test_null_is_an_argument_that_is_not_given():
+    # The schema declares it, as in ``tool_search``.
+    assert _mcp({"space": None, "relation": None}) == _mcp({})
+    assert _mcp({"space": None, "relation": "owns"}) == _mcp({"relation": "owns"})
 
 
 @pytest.mark.parametrize("value", [3, True, ["evidence"], {"space": "evidence"}])
@@ -148,8 +159,7 @@ def test_a_relation_is_told_apart_by_its_space_pair():
     found = {(r["from_space"], r["to_space"]): r for r in describe_grammar(relation="supports")["relations"]}
     assert set(found) == {("evidence", "claim"), ("claim", "outcome"), ("policy", "evidence")}
     assert len({r["meaning"] for r in found.values()}) == 3
-    assert found["evidence", "claim"]["standard"] == "cito:supports"
-    assert found["policy", "evidence"]["standard"] == "cito:isSupportedBy"
+    assert "supported by the evidence" in found["policy", "evidence"]["meaning"]
 
 
 def test_a_space_brings_its_types_and_the_relations_on_both_sides():
@@ -175,10 +185,10 @@ def test_the_answer_without_arguments_has_no_meanings():
 def test_the_cli_prints_a_meaning_with_its_direction_and_note():
     output = _cli({"space": "evidence", "relation": "supports"}).output
     [first] = [r for r in describe_meanings("evidence", "supports")["relations"] if r["from_space"] == "policy"]
-    assert "policy supports evidence (cito:isSupportedBy)" in output
+    assert "policy supports evidence\n" in output
     assert first["meaning"] in output and first["note"] in output
     output = _cli({"relation": "subclass_of"}).output
-    assert "rdfs:subClassOf from Class to Class" in output
+    assert "rdfs:subClassOf from Class to Class, transitive; skos:broader" in output
     assert "skos:broader from Concept or Topic to Concept or Topic" in output
 
 
@@ -222,6 +232,7 @@ def _observed(env):  # noqa: F811
     _node(env, "org-1", {"name": "접수 기관"}, "subject", "Org")
 
 
+@with_stores
 def test_evidence_points_at_a_resource_and_a_subject(env):  # noqa: F811
     _observed(env)
     for relation, space, target, props in [
@@ -242,6 +253,7 @@ def test_evidence_points_at_a_resource_and_a_subject(env):  # noqa: F811
     assert {"resource", "subject"} <= set(impact["affected_spaces"])
 
 
+@with_stores
 @pytest.mark.parametrize("from_space,from_id,relation,to_space,to_id", [
     ("subject", "org-1", "mentions", "evidence", "ev-1"),
     ("resource", "doc-1", "cites", "evidence", "ev-1"),
@@ -279,6 +291,7 @@ def test_a_pack_file_keeps_its_old_label_translation():
     assert fits("SHOWN_IN", "subject", "evidence") and fits("HAS_TOKEN_CATEGORY", "evidence", "subject")
 
 
+@with_stores
 @pytest.mark.parametrize("evidence_type", ["Evidence", "LogEntry"])
 def test_a_pack_keeps_both_relations(env, tmp_path, evidence_type):  # noqa: F811
     pack = Pack("synthetic", "합성 관찰", out_root=str(tmp_path))
@@ -289,12 +302,15 @@ def test_a_pack_keeps_both_relations(env, tmp_path, evidence_type):  # noqa: F81
     pack.edge("ev-1", "org-1", "MENTIONS")
     assert [(e["label"], e["target_id"]) for e in pack.edges] == [("cites", "doc-1"), ("mentions", "org-1")]
 
-    _observed(env)
-    path = tmp_path / "edges.jsonl"
-    path.write_text("".join(json.dumps(edge) + "\n" for edge in pack.edges), encoding="utf-8")
-    id_map = {"ev-1": ("evidence", "TextUnit"), "doc-1": ("resource", "Document"), "org-1": ("subject", "Org")}
+    files = {}
+    for name, rows in (("nodes", pack.nodes), ("edges", pack.edges)):
+        files[name] = tmp_path / f"{name}.jsonl"
+        files[name].write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    id_map = {}
     with principal_scope(env.principal):
-        assert load_edges(PACK, path, env.builder, id_map) == (2, 0, 0)
+        assert load_nodes(PACK, files["nodes"], env.builder, id_map) == (3, 0, 0)
+        assert load_edges(PACK, files["edges"], env.builder, id_map) == (2, 0, 0)
+    assert env.graph.lookup_node_type("ev-1") == evidence_type
     assert _stored(env) == {("ev-1", "cites", "doc-1"), ("ev-1", "mentions", "org-1")}
 
 
@@ -303,6 +319,7 @@ def _stored(env):  # noqa: F811
             for r in env.graph.export_edges(pack_id=PACK)}
 
 
+@with_stores
 @pytest.mark.parametrize("source,label,target,stored", [
     ("doc-1", "EVIDENCED_BY", "ev-1", ("doc-1", "contains", "ev-1")),
     ("doc-1", "HAS_CHUNK", "ev-1", ("doc-1", "contains", "ev-1")),
@@ -319,7 +336,3 @@ def test_a_pack_file_loads_its_other_labels_as_before(env, tmp_path, source, lab
     with principal_scope(env.principal):
         assert load_edges(PACK, path, env.builder, id_map)[0] == (1 if stored else 0)
     assert _stored(env) == ({stored} if stored else set())
-
-
-pytestmark = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
-                                reason="FTS5 contentless_delete needs SQLite 3.43 or newer")

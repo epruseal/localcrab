@@ -56,11 +56,11 @@ def _drop_decode_errors(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]
             "type": "object",
             "properties": {
                 "space": {
-                    "type": "string",
+                    "type": ["string", "null"],
                     "description": "Space whose node types and relations to explain.",
                 },
                 "relation": {
-                    "type": "string",
+                    "type": ["string", "null"],
                     "description": "Relation to explain in every space pair that accepts it.",
                 },
             },

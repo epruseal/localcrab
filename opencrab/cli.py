@@ -1449,6 +1449,7 @@ def _print_meanings(meanings: dict[str, Any]) -> None:
         if isinstance(standard, list):
             standard = "; ".join(
                 f"{case['term']} from {' or '.join(case['from_type'])} to {' or '.join(case['to_type'])}"
+                + (", transitive" if case.get("transitive") else "")
                 for case in standard
             )
         click.echo(name + (f" ({standard})" if standard else ""))
@@ -1476,7 +1477,10 @@ def manifest(space: str | None, relation: str | None, json_output: bool) -> None
     try:
         grammar = describe_grammar(space, relation)
     except GrammarNameError as exc:
-        raise click.UsageError(str(exc)) from exc
+        if json_output:
+            click.echo(json.dumps(exc.payload(), indent=2))
+            sys.exit(2)
+        raise click.UsageError(f"{exc.code}: {exc}") from exc
 
     if json_output:
         click.echo(json.dumps(grammar, indent=2))

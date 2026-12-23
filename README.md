@@ -502,7 +502,7 @@ opencrab manifest --relation supports
 opencrab manifest --space evidence --json-output
 ```
 
-- 관계의 뜻은 시작 노드를 주어로 읽습니다. `note`에는 헷갈리기 쉬운 다른 관계가 있습니다.
+- 관계의 방향은 `from_space`에서 `to_space`이고, 뜻의 문장은 두 끝을 공간 이름으로 부릅니다. `note`에는 헷갈리기 쉬운 다른 관계가 있습니다.
 - `standard`는 SKOS, PROV-O 등의 대응 용어이고 `prefixes`에 IRI가 있습니다. 뜻이 맞는 용어가 없으면 이 키가 없습니다. 노드 유형에 용어가 있으면 공간의 용어 대신 씁니다. 용어는 저장된 노드와 엣지에 적지 않습니다.
 - `subclass_of`의 `standard`는 양 끝의 유형을 조건으로 단 목록입니다. 양 끝이 `Class`이면 `rdfs:subClassOf`이고 전이적입니다. 양 끝이 `Concept`이나 `Topic`이면 `skos:broader`입니다. 그 밖에는 대응이 없습니다.
 - 없는 이름을 주면 오류 `unknown_grammar_name`과 쓸 수 있는 이름의 목록을 받습니다.
