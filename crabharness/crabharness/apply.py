@@ -90,6 +90,7 @@ def apply_promotion_package(
             graph_write_failed,
         )
         from opencrab.pack.ownership import resolve_write_pack
+        from opencrab.pack.request_items import item_problems, package_problem
         from opencrab.pack.write_gate import reject_boundary_identity
         from opencrab.stores._single_file import reject_single_root
         from opencrab.stores.factory import (
@@ -112,6 +113,17 @@ def apply_promotion_package(
     edge_receipts: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
+    # #1166: the same checks as harness_promotion_apply. The model accepts a name that it
+    # does not know and drops what is under it.
+    if problem := package_problem(raw):
+        return {
+            "package_id": package.package_id, "node_receipts": [], "edge_receipts": [],
+            "errors": [{"error": problem}], "dry_run": dry_run,
+            "summary": {"nodes_written": 0, "edges_written": 0, "errors": 1},
+        }
+    refused_nodes = item_problems("node", raw.get("nodes", []))
+    refused_edges = item_problems("edge", raw.get("edges", []))
+
     if dry_run:
         # Validate grammar + schema without writing
         from opencrab.grammar.validator import (
@@ -119,7 +131,10 @@ def apply_promotion_package(
             validate_node,
             validate_node_properties,
         )
-        for node in package.nodes:
+        for index, node in enumerate(package.nodes):
+            if index in refused_nodes:
+                errors.append({"index": index, "error": refused_nodes[index]})
+                continue
             r = validate_node(node.space, node.node_type)
             if not r.valid:
                 errors.append({"node_id": node.node_id, "error": r.error})
@@ -136,7 +151,10 @@ def apply_promotion_package(
                     })
         # #612: grammar only, as in the MCP twin (#40). This reads no store, so it
         # does not check endpoint existence, property rules or pack permission.
-        for edge in package.edges:
+        for index, edge in enumerate(package.edges):
+            if index in refused_edges:
+                errors.append({"index": index, "error": refused_edges[index]})
+                continue
             er = validate_edge(edge.from_space, edge.to_space, edge.relation)
             if not er.valid:
                 errors.append({"edge": _edge_label(edge), "error": er.error})
@@ -194,6 +212,9 @@ def apply_promotion_package(
 
         for index, node in enumerate(package.nodes):
             item = {"node_id": node.node_id, "index": index}
+            if index in refused_nodes:
+                errors.append({"index": index, "error": refused_nodes[index]})
+                continue
             try:
                 result = builder.add_node(
                     space=node.space,
@@ -220,6 +241,9 @@ def apply_promotion_package(
 
         for index, edge in enumerate(package.edges):
             item = {"edge": _edge_label(edge), "index": index}
+            if index in refused_edges:
+                errors.append({"index": index, "error": refused_edges[index]})
+                continue
             try:
                 # #39: edge properties are stored now, so apply the same
                 # reserved identity key check the MCP dispatch applies to

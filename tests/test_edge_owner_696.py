@@ -105,7 +105,8 @@ def test_the_refusal_names_the_node_and_the_way_out(env):  # noqa: F811
     answer = _call(env, "ontology_add_edge", who=env.principal, **edge, pack_id=PACK)["error"]
     assert answer.startswith("org-1: this node is already attributed to a different pack") and answer.endswith(RULE)
     ingested = _call(env, "pack_ingest", who=env.principal, pack_id=PACK, edges=[edge])
-    assert ingested["edge_errors"] == [f"ev-1→org-1: {answer}"] and not ingested.get("reject_codes")
+    assert ingested["edge_errors"] == [f"ev-1→org-1: {answer}"]
+    assert ingested["retryable"] is False and ingested["reject_codes"] == ["foreign_pack_identity"]
     assert "secret-pack" not in json.dumps([answer, ingested])
 
 

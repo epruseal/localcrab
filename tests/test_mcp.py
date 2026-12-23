@@ -1043,14 +1043,14 @@ class TestMCPServer:
         ]
 
     @pytest.mark.parametrize("modern", [False, True])
-    def test_query_invalid_limit_error_envelope(self, server, modern):
+    def test_query_empty_question_error_envelope(self, server, modern):
         from opencrab.mcp import tools
 
-        params = {"name": "ontology_query", "arguments": {"question": "q", "limit": None}}
+        params = {"name": "ontology_query", "arguments": {"question": " "}}
         with patch.object(tools, "_get_context") as context:
             result = server._modern_tools_call(params) if modern else server._handle_tools_call(params)
         assert json.loads(result["content"][0]["text"]) == {
-            "error": "limit must be an integer >= 1"
+            "error": "question must have text"
         }
         assert result["isError"] is True  # #694: both eras mark the error dict
         context.assert_not_called()
