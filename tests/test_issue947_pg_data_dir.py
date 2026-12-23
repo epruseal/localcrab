@@ -305,7 +305,7 @@ def test_the_rest_api_names_the_command(env):
     ownership.ensure_default_pack(env.sql, owner(env))  # The REST ingest writes to it.
     before = rows(env)
     use(env, env.b)
-    auth = api.AuthContext(user_id=owner(env), tier="free", principal=env.principal)
+    auth = api.AuthContext(user_id=owner(env), tier="pro", principal=env.principal)  # No limit of one source.
     ctx = api.ApiContext(settings=None, graph=env.graph, vector=env.vec, docs=env.docs, sql=env.sql,
                          hybrid=HybridQuery(env.vec, env.graph, doc_store=env.docs), impact=MagicMock())
     env.monkeypatch.setitem(api.app.dependency_overrides, api.require_auth, lambda: auth)
@@ -398,7 +398,7 @@ def test_the_migration_script_fills_a_new_database_and_not_a_bound_one(env, caps
     env.monkeypatch.syspath_prepend(str(Path(__file__).parent.parent / "scripts"))
     script = importlib.import_module("migrate_sqlite_to_pg")
     source = LocalSQLDocStore(str(env.b / "doc_store.db"))
-    source.upsert_source("s-1", "from the source", {"pack_id": PACK})
+    source.upsert_source("s-1", "from the source", {"pack_id": "moved"})
     source.close()
 
     def run() -> int:
