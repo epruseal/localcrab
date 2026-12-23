@@ -183,6 +183,8 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
   `{id, built_at}`, `built_at`은 오프셋을 적은 일시), `sources`, `items`다. 모든 줄의 `build`가 같아야
   한다. 팩마다 마지막 적재 빌드를 기록하고 그보다 옛 빌드(같은 시각의 다른 빌드 포함)는
   `version_build_stale`로 거부한다(W-T05b). 기록 대조와 갱신은 각 줄의 쓰기 트랜잭션 안에서 한다.
+  모든 줄은 호출이 시작할 때의 팩 세대에만 쓴다. 도중에 팩이 지워지고 다시 만들어지면 그 줄에서
+  `pack_write_rejected`로 멈춘다(#1001). PostgreSQL에서 그 줄을 임베딩하는 동안 바뀌면 `not_found`다.
   첫 거부에서 멈추고 앞 줄의 확정은 남는다. 보고의 `version_ids`는 쓴 판본과 `unchanged` 판본의 id
   전부이고, 외부 오케스트레이터가 `incremental_finalize(version_input=...)`에 넘긴다.
   `--fill-expected`는 원자료를 권위로 삼는 전량 재적재용이다. `expected`가 없는 `record` 항목만 채우고

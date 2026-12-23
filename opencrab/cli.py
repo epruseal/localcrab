@@ -82,6 +82,20 @@ def _exit_if_partial_failure(has_failures: bool) -> None:
         raise SystemExit(EXIT_PARTIAL_FAILURE)
 
 
+def _report_embedding_usage(before: dict[str, Any], after: dict[str, Any]) -> None:
+    """Print how many embedding calls of this run the remote server and the local
+    fallback served and failed (#89). Print nothing when the run embedded nothing."""
+    keys = ("primary_calls", "primary_failures", "fallback_calls", "fallback_failures")
+    primary, primary_failed, fallback, fallback_failed = (after[k] - before[k] for k in keys)
+    if not (primary or primary_failed or fallback or fallback_failed):
+        return
+    style = "yellow" if primary_failed or fallback or fallback_failed else "cyan"
+    console.print(
+        f"[{style}]Embedding calls: remote {primary} (failed {primary_failed}), "
+        f"local fallback {fallback} (failed {fallback_failed})[/{style}]"
+    )
+
+
 def _discover_source_files(
     path: str, recursive: bool, extension: str, data_dir: str
 ) -> tuple[list[Path], list[Path]]:
@@ -642,6 +656,31 @@ def status() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _require_same_pack(started: dict[str, Any], builder: Any, principal: Any, pack_id: str) -> None:
+    """Stop a file whose pack was made again after this command first read it (#1001).
+
+    ``ingest`` and ``extract`` release write.lock between two files. ``started`` keeps the first
+    incarnation of each pack, or ``None`` when that read refused the pack. After a refusal no later
+    file writes to the pack, because a pack with this name can be a new one. Call this under
+    write.lock before the first write of a file. Only a single SQLite store has incarnations here.
+    """
+    from opencrab.pack.load import _start_incarnation
+
+    try:
+        now = _start_incarnation(builder, principal, pack_id)
+    except Exception:
+        started.setdefault(pack_id, None)
+        raise
+    first = started.setdefault(pack_id, now)
+    if first is None:
+        raise RuntimeError(f"pack {pack_id!r} was refused for an earlier file; run the command again")
+    if first != now:
+        raise RuntimeError(
+            f"pack {pack_id!r} was deleted and made again while this command ran; "
+            "run the command again for the rest of the files"
+        )
+
+
 @main.command()
 @click.argument("path", type=click.Path(exists=True))
 @click.option("--recursive", "-r", is_flag=True, default=False)
@@ -657,6 +696,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
     from opencrab.auth import principal_scope, require_local_principal
     from opencrab.config import get_settings
     from opencrab.locking import write_lock
+    from opencrab.ontology.builder import OntologyBuilder
     from opencrab.ontology.pack_provenance import infer_pack_id_from_path
     from opencrab.ontology.query import HybridQuery
     from opencrab.pack.ownership import resolve_write_pack
@@ -665,6 +705,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
         source_write_confirmed,
         write_source,
     )
+    from opencrab.stores.resilient_embedding import PROCESS_USAGE
 
     # #145: a CLI write is attributed to the local user, and resolving the
     # principal happens BEFORE any store is opened or written -- a missing
@@ -692,9 +733,12 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
         return
 
     console.print(f"[cyan]Ingesting {len(files)} file(s)...[/cyan]")
+    usage_before = PROCESS_USAGE.snapshot()
 
     ok_count = 0
     fail_count = 0
+    builder = OntologyBuilder(neo4j, mongo, stores.sql, vec=chroma)
+    started: dict[str, Any] = {}
     for file in files:
         try:
             text = file.read_text(encoding="utf-8", errors="ignore")
@@ -731,14 +775,13 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                     )
 
             with principal_scope(principal), write_lock():
+                _require_same_pack(started, builder, principal, target_pack_id)
                 # #194: ensure anchor for ready packs that have lost it (best-effort)
                 try:
-                    from opencrab.ontology.builder import OntologyBuilder
                     from opencrab.pack.lifecycle import ensure_anchor
 
-                    _builder = OntologyBuilder(neo4j, mongo, stores.sql, vec=chroma)
                     ensure_anchor(
-                        stores.sql, _builder, neo4j, mongo, chroma, target_pack_id, apply=True
+                        stores.sql, builder, neo4j, mongo, chroma, target_pack_id, apply=True
                     )
                 except Exception:
                     pass
@@ -803,6 +846,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
             console.print(f"  [red]FAIL[/red] {file.name}:", _console_error_text(exc))
 
     console.print(f"\n[bold green]Ingested {ok_count}/{len(files)} files.[/bold green]")
+    _report_embedding_usage(usage_before, PROCESS_USAGE.snapshot())
     # #189: an empty file is skipped above (neither ok_count nor fail_count),
     # not a failure -- only this except-branch counter may flip the exit code.
     _exit_if_partial_failure(fail_count > 0)
@@ -890,10 +934,14 @@ def extract(
     total_errors = 0
     total_node_write_failures = 0
     total_edge_write_failures = 0
+    started: dict[str, Any] = {}
 
     for file in files:
         console.print(f"\n[bold]{file.name}[/bold]")
         try:
+            if not dry_run:
+                # The extraction takes long, so the first read of the incarnation comes before it.
+                _require_same_pack(started, builder, principal, target_pack_id)
             result = extractor.extract_from_file(file)
             console.print(f"  nodes={len(result.nodes)} edges={len(result.edges)}", end="")
             if result.errors:
@@ -904,6 +952,7 @@ def extract(
 
             if not dry_run:
                 with principal_scope(principal), write_lock():
+                    _require_same_pack(started, builder, principal, target_pack_id)
                     for node in result.nodes:
                         try:
                             res = builder.add_node(

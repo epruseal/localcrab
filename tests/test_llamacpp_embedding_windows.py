@@ -328,7 +328,9 @@ def test_a_failure_in_a_later_window_reaches_the_caller(make) -> None:
 
         assert not trace.last_from_fallback
     assert emb._inflight == 0
-    assert chain.fallback_calls == 1
+    # #89: the fallback did not serve this call, so it counts as a failure.
+    assert chain.fallback_calls == 0
+    assert chain._usage.snapshot()["fallback_failures"] == 1
 
 
 def test_the_tail_survives_through_the_resilient_chain(make) -> None:

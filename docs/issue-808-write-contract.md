@@ -550,7 +550,7 @@
 | `reserved_id` | 예약 id 쓰기(9.3절). `pack_ingest`의 partial 결과에서는 재시도 불가 거부 코드다(`docs/mcp-protocol-compat.md`의 retryable 표) |
 | `version_write_unavailable` | 공유 작업 단위가 아님, 판본 쓰기가 꺼짐(S-10), PostgreSQL 해제 전(S-13), 적재기의 적재 기록 표 없음(8.3절) |
 | `version_build_stale` | by-pack 적재기의 옛 빌드 실행(8.3절, W-T05b) |
-| `pack_write_rejected` | 쓰기 중 팩 세대가 바뀜(9.2절). 저장소 문장 대신 고정 문장을 낸다 |
+| `pack_write_rejected` | 쓰기 중 팩 세대가 바뀜(9.2절). by-pack 적재기는 호출이 시작한 뒤의 변경도 거부한다(#1001). 저장소 문장 대신 고정 문장을 낸다 |
 | `version_write_failed` | 입구의 예상 밖 실패. 예외 원문 대신 형 이름만 낸다(`docs/observability-rules.md`) |
 | `version_move_unsupported`, `version_move_partial_selection`, `version_move_evidence_crossing`, `version_move_pack_mismatch`, `version_move_fork_lineage_conflict` | 이동(11.2절) |
 | `version_fork_unsupported`, `version_fork_unresolved_reference`, `fork_copy_reingest_forbidden` | fork(11.3절) |
