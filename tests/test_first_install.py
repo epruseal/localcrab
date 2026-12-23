@@ -39,7 +39,8 @@ def _run(tmp_path: Path, *args: str, stdin: str = "", **extra: str) -> subproces
 
 
 def _rows(folder: Path, table: str) -> int:
-    conn = sqlite3.connect(folder / "opencrab.db")
+    single = folder / "single.db"
+    conn = sqlite3.connect(single if single.exists() else folder / "opencrab.db")
     try:
         return conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
     finally:

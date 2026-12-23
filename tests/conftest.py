@@ -298,6 +298,10 @@ PRINCIPAL_REFUSAL_EXPECTED = {
         for state in ("missing_store", "missing_table", "no_user")
         for cmd in ("record", "load")
     },
+    "tests/test_issue973_new_install.py::test_the_example_data_needs_a_user_before_it_opens_a_store":
+        "사용자가 없는 폴더에서 예시 자료가 파일을 만들지 않는지 검사한다",
+    "tests/test_issue973_new_install.py::test_a_vault_needs_a_user_in_the_folder_that_takes_it":
+        "사용자가 없는 폴더에 vault를 가져오면 파일을 만들지 않고 거부하는지 검사한다",
     "tests/test_pack_register_command.py::test_the_local_user_of_the_command[five]":
         "사용자가 없는 경우와 비활성인 경우의 답이 다른지 검사한다",
 }
@@ -330,9 +334,9 @@ def _cli_write_needs_principal(request, _fresh_process_settings, monkeypatch):
     refused = []
     real = auth_mod.require_local_principal
 
-    def _wrapped():
+    def _wrapped(*args, **kwargs):
         try:
-            return real()
+            return real(*args, **kwargs)
         except RuntimeError as exc:
             if "opencrab init" in str(exc):
                 refused.append(str(exc))

@@ -476,7 +476,7 @@ def test_t11_e17_import_obsidian_vault_rejects_before_lock_and_docs(tmp_path, mo
     root = _synthetic_root(tmp_path)
     vault = tmp_path / "vault"
     vault.mkdir()
-    monkeypatch.setattr(auth, "require_local_principal", lambda: object())
+    monkeypatch.setattr(auth, "require_local_principal", lambda _settings: object())
     monkeypatch.setattr(auth, "principal_scope", lambda principal: contextlib.nullcontext())
 
     def run():

@@ -161,7 +161,10 @@ class VectorTableMismatchError(RuntimeError):
         self.expected_dim = expected_dim
         self.found = list(found)
         listing = ", ".join(f"{name}(차원 {dim})" for name, dim in self.found) or "없음"
-        advice = "설정을 DB에 맞추거나 DB를 설정에 맞게 다시 게시한다." if shared else (
+        advice = (
+            "설정을 DB에 맞추거나 DB를 설정에 맞게 다시 게시한다. 아직 쓴 것이 없는 새 설치이면 single.db, billing.db, "
+            "ledger.json, manifest.json, marker.json, single.db.lifetime.lock을 치우고 'opencrab init'을 다시 실행해도 된다."
+        ) if shared else (
             "설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 VECTOR_DB_FILE로 다른 파일을 고른다."
         )
         super().__init__(
@@ -593,6 +596,27 @@ class SqliteVecStore(_SqliteConnMixin):
         if declared != self._dim:
             raise VectorTableMismatchError("dim", self._table, self._dim, found, shared=self._shared is not None)
 
+    def _is_pending(self, conn: Any) -> bool:
+        """새 설치의 "벡터 표가 아직 없음" 표식이 있으면 참이다(#973)."""
+        from opencrab.stores._source_tables import VECTOR_TABLE_PENDING
+
+        return self._shared is not None and conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", (VECTOR_TABLE_PENDING,)
+        ).fetchone() is not None
+
+    def _create_table(self, conn: Any) -> None:
+        """vec0 표를 만든다. 새 설치의 표식은 같은 트랜잭션에서 지운다. 옛 코드가 표만 만들었으면 표식만 지운다."""
+        from opencrab.stores._source_tables import VECTOR_TABLE_PENDING
+
+        create = self._create_table_sql(with_bit=(self._ann == "binary"))
+        if not self._is_pending(conn):
+            conn.execute(create)
+            conn.commit()
+            return
+        with self._own_tx(conn, "BEGIN IMMEDIATE"):
+            conn.execute(create)
+            conn.execute(f"DROP TABLE {VECTOR_TABLE_PENDING}")
+
     def _detect_bit_column(self, conn: Any) -> bool:
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({self._table})")]
         return "embedding_bit" in cols
@@ -607,7 +631,7 @@ class SqliteVecStore(_SqliteConnMixin):
 
         self._check_existing_table(conn)
         has_bit = self._detect_bit_column(conn)
-        if not ddl_is_noop(conn, [self._create_table_sql(with_bit=has_bit)]):
+        if self._is_pending(conn) or not ddl_is_noop(conn, [self._create_table_sql(with_bit=has_bit)]):
             return None
         return {"_has_bit_column": has_bit, "_available": True}
 
@@ -628,8 +652,7 @@ class SqliteVecStore(_SqliteConnMixin):
                     # EXISTING float-only table is left untouched (IF NOT EXISTS) — vec0
                     # cannot ALTER TABLE ADD COLUMN, so pre-existing DBs are upgraded by
                     # scripts/migrate_add_binary_quantization.py (rebuild pattern).
-                    conn.execute(self._create_table_sql(with_bit=(self._ann == "binary")))
-                    conn.commit()
+                    self._create_table(conn)
                     # Gate the write path on the ACTUAL schema, not the config flag:
                     # once embedding_bit exists vec0 rejects INSERTs without it, and a
                     # never-migrated DB must keep the original INSERT byte-for-byte.

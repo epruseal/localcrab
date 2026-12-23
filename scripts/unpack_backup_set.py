@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -36,11 +35,10 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 def _db_names() -> tuple[str, ...]:
     """병합 도구가 정한 DB 이름에 billing.db를 더한 다섯 이름. 이름의 정본은 병합 도구다."""
-    path = Path(__file__).resolve().with_name("merge_sqlite_stores.py")
-    spec = importlib.util.spec_from_file_location("merge_sqlite_stores", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return tuple(sorted((*module.FILES, "billing.db")))
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from opencrab.stores.single_merge import FILES
+
+    return tuple(sorted((*FILES, "billing.db")))
 
 
 class _UsageError(Exception):

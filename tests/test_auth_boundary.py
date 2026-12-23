@@ -34,6 +34,7 @@ from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
 from opencrab.cli import main
+from opencrab.ontology.extractor import ExtractionResult
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -51,6 +52,15 @@ def env(tmp_path, monkeypatch):
     yield tmp_path
     get_settings.cache_clear()
     _reset_tool_context()
+
+
+@pytest.fixture()
+def separate_files(env, monkeypatch):
+    """새 폴더도 다섯 파일로 시작하는 설정. 단일 파일의 첫 시작은 ``test_issue973_new_install.py``가 본다."""
+    from opencrab.config import get_settings
+
+    monkeypatch.setenv("VECTOR_BACKEND", "pgvector")
+    get_settings.cache_clear()
 
 
 def _reset_tool_context():
@@ -261,18 +271,27 @@ class TestCliWriteActor:
         assert "opencrab init" in result.output
         assert "Traceback" not in result.output
 
-    def test_extract_dry_run_needs_no_local_user(self, env, src_dir):
+    def test_extract_dry_run_needs_no_local_user(self, env, src_dir, monkeypatch):
         """--dry-run writes nothing; requiring a principal there would break a
         command that works today."""
         (src_dir / "a.md").write_text("x")
+        monkeypatch.setattr("opencrab.ontology.extractor.LLMExtractor.__init__", lambda self, **_options: None)
+        monkeypatch.setattr("opencrab.ontology.extractor.LLMExtractor.extract_from_file",
+                            lambda _self, path: ExtractionResult(source_id=str(path), nodes=[], edges=[]))
+        before = os.listdir(env)
         result = CliRunner().invoke(
             main, ["extract", str(src_dir / "a.md"), "--dry-run", "--api-key", "sk-test"]
         )
+        assert result.exit_code == 0 and "nodes=0 edges=0" in result.output, result.output
         assert "opencrab init" not in result.output
+        assert os.listdir(env) == before
 
     def test_admin_commands_need_no_local_user(self, env):
         """They are how a local user comes to exist -- gating them would be a
-        bootstrap deadlock."""
+        bootstrap deadlock. A new folder needs ``opencrab init`` first (#973)."""
+        from opencrab.config import get_settings
+
+        Path(get_settings().local_data_dir, "opencrab.db").touch()
         r = CliRunner().invoke(main, ["user", "add", "someone"])
         assert r.exit_code == 0
         assert "user_id" in json.loads(r.output)
@@ -707,7 +726,7 @@ class TestReservedIdentityKeysInPayloads:
 class TestAutoBootstrapHappyPath:
     def test_python_dash_m_bootstraps_empty_dir(self, env):
         """AC1: opt-in + explicit LOCAL_DATA_DIR + empty real dir -> `python -m`
-        exits 0 on EOF, creates opencrab.db, one local user, zero tokens (F6),
+        exits 0 on EOF, creates single.db, one local user, zero tokens (F6),
         a stderr bootstrap notice, and no stdout output at all."""
         assert sorted(os.listdir(env)) == []
         p = _run_module(env, {"OPENCRAB_BOOTSTRAP_ON_EMPTY": "1"})
@@ -715,7 +734,7 @@ class TestAutoBootstrapHappyPath:
         assert p.stdout == ""
         assert "bootstrap" in p.stderr.lower()
 
-        db_path = Path(env) / "opencrab.db"
+        db_path = Path(env) / "single.db"
         assert db_path.is_file()
 
         from opencrab.auth import list_tokens, list_users
@@ -1130,6 +1149,7 @@ class TestBootstrapRecoversPartialState:
         assert list_tokens(sql2, principal.user_id) == [], "auto stdio path issues no token (F6)"
 
 
+@pytest.mark.usefixtures("separate_files")
 class TestBootstrapLockRecheckFindsUser:
     """Design §3.2 steps 2-3 (round-10/11 findings): both recheck points --
     immediately inside the lock, and again after the ``create_tables=True``
@@ -1219,6 +1239,7 @@ class TestBootstrapLockRecheckFindsUser:
         assert result == injected
 
 
+@pytest.mark.usefixtures("separate_files")
 class TestBootstrapLockOccupancyProbe:
     """Design §3.2 (round-5/6 findings): a decisive, non-racy check that the
     critical section (store open + user creation) really runs INSIDE the
@@ -1305,6 +1326,7 @@ class TestBootstrapLockOccupancyProbe:
         assert "acquired" not in probe_results[0]
 
 
+@pytest.mark.usefixtures("separate_files")
 class TestBootstrapLockAcquisitionErrors:
     """Design §3.2 step 1 (round-2/3 findings): a lock-acquisition failure
     converts to a contextual RuntimeError (both stdio entry points only
@@ -1391,6 +1413,7 @@ class TestBootstrapLockErrorAtEntryPoints:
         assert not (Path(env) / "opencrab.db").exists()
 
 
+@pytest.mark.usefixtures("separate_files")
 class TestBootstrapLocalUserIdempotentHelper:
     """Design §3.3/§4 [F6]: the extracted helper's own unit contract --
     IntegrityError race convergence, the ``created`` flag driving the stderr
@@ -1464,6 +1487,7 @@ class TestBootstrapLocalUserIdempotentHelper:
         assert list_tokens(sql, user_id) == []
 
 
+@pytest.mark.usefixtures("separate_files")
 class TestBootstrapDisableRaceAfterCreate:
     """Design §3.2 step 6 (round-12 finding 1, BLOCKER): the window between
     the helper's commit and the final post-create recheck is where an

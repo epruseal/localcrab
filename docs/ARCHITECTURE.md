@@ -32,6 +32,9 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 저장소 백엔드 둘 중 하나�
 `sqlite`로 바꾸고 프로세스마다 한 번 경고하므로 코드는 새 이름만 비교한다
 (`opencrab/config.py`의 `canonical_storage_mode`).
 
+새 설치의 `sqlite` 모드는 네 스토어가 `single.db` 하나를 함께 쓴다(#973). 표의 파일 이름은 전부터 쓰던 다섯 파일 배치의
+것이다. 어느 배치인지는 데이터 폴더를 보고 정한다([이관 문서 2절](./migrations.md#2-버전과-저장소-배치)).
+
 | 스토어 역할 | sqlite 모드 | pg 모드 |
 | --- | --- | --- |
 | 그래프 | `LocalGraphStore` (`graph.db`, SQLite) | `PGGraphStore` (공유 SQLAlchemy 엔진) |
@@ -435,6 +438,9 @@ table 교체 없이 receipt만 기록하고, 다른 상태는 target conflict로
 [8절](./migrations.md#8-지운-백엔드에서-sqlite로)을 따른다.
 
 ### 데이터 디렉터리 구조
+
+새 설치의 단일 파일 배치에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`,
+`single.db.lifetime.lock`이 있다. 아래는 다섯 파일 배치다.
 
 ```
 <LOCAL_DATA_DIR>/

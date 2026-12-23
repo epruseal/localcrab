@@ -290,10 +290,11 @@ def test_the_http_server_and_status_print_paths_as_they_are(tmp_path, monkeypatc
                        ("COLUMNS", "400")):
         monkeypatch.setenv(key, str(value))
     get_settings.cache_clear()
-    _ok(CliRunner().invoke(main, ["init"]))
+    folder.mkdir()
     settings = get_settings()
-    for make in (factory.make_graph_store, factory.make_doc_store, factory.make_sql_store):
+    for make in (factory.make_sql_store, factory.make_graph_store, factory.make_doc_store):
         make(settings).close()
+    _ok(CliRunner().invoke(main, ["init"]))
     for file in (name, "billing.db"):
         with closing(sqlite3.connect(folder / file)) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS t(x)")
@@ -604,8 +605,6 @@ def test_the_reconcile_script_closes_its_stores(world, monkeypatch, capsys, fail
 def test_the_vault_import_closes_its_stores(world, tmp_path, pack):
     from scripts import import_obsidian_vault as script
 
-    if world.layout == "single":
-        pytest.skip("the script refuses the single file")
     (tmp_path / "vault").mkdir()
     (tmp_path / "vault" / "n.md").write_text("text", encoding="utf-8")
     gc.disable()

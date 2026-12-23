@@ -26,6 +26,7 @@
 20. [스키마 팩의 설치 자리](#20-스키마-팩의-설치-자리)
 21. [REST 앱이 읽는 설정 파일](#21-rest-앱이-읽는-설정-파일)
 22. [개념으로 저장된 TextUnit 근거](#22-개념으로-저장된-textunit-근거)
+23. [새 설치의 단일 파일](#23-새-설치의-단일-파일)
 
 ## 1. 버전 규칙
 
@@ -78,7 +79,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | `graph.db`, `doc_store.db`, `opencrab.db`가 있고 위 넷이 없음 | 다섯 파일 배치 |
 | `chroma/` 디렉터리 | 벡터가 Chroma인 다섯 파일 배치. 2.0.0부터 읽지 못한다([6절](#6-chroma에서-sqlite-vec로)). sqlite-vec로 옮긴 뒤 남겨 둔 폴더일 수도 있다 |
 
-2.0.0 뒤의 코드는 `SINGLE_SQLITE_FILE`이 비어 있으면 위 표로 배치를 정한다(#973). 단일 root로 보는 조건은 `single.db`와 `state`가 `authorized`인 `ledger.json`이 있고 `graph.db`, `doc_store.db`, `opencrab.db`가 없는 것이다. 2.0.0까지의 코드와, 이 조건에 맞지 않는데 `ledger.json`이나 `single.db`가 있는 폴더는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). `STORAGE_MODE=pg`의 `claim-data-dir --apply`는 예외다. root에 `write.lock`과 식별자 파일을 만든다. 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
+2.0.0 뒤의 코드는 `SINGLE_SQLITE_FILE`이 비어 있으면 위 표로 배치를 정한다(#973). 새 설치는 단일 root로 시작한다([23절](#23-새-설치의-단일-파일)). 단일 root로 보는 조건은 `single.db`와 `state`가 `authorized`인 `ledger.json`이 있고 `graph.db`, `doc_store.db`, `opencrab.db`가 없는 것이다. 2.0.0까지의 코드와, 이 조건에 맞지 않는데 `ledger.json`이나 `single.db`가 있는 폴더는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). `STORAGE_MODE=pg`의 `claim-data-dir --apply`는 예외다. root에 `write.lock`과 식별자 파일을 만든다. 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
 
 ## 3. 이관 절차 색인
 
@@ -908,7 +909,30 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 - 개정본의 엣지가 가리키는 노드는 바뀌지 않고 `err`로 센다. 다른 팩의 엣지가 닿은 노드도 단일 파일에서는 같다. 다섯 파일과 PostgreSQL에서는 노드가 바뀌고 그 엣지는 남는다. 새 공간에서 문법에 맞지 않으면 그 엣지의 팩에서 `edge_not_in_grammar`로 나온다. `packs audit`은 로컬 SQLite만 읽는다.
 - 롤백: 옛 코드로 같은 팩을 증분 적재하면 그 노드는 `Topic`으로 돌아간다. 주장의 `EVIDENCED_BY`로 저장한 `supports`처럼 관계 이름이 달라지는 엣지는 빠지고, 나머지 근거 엣지는 문법에 맞지 않은 채 남는다. 새 코드로 다시 적재하면 돌아온다. 적재하지 않으면 근거로 남는다.
 
-## 23. 원문과 노드가 같은 id를 쓰는 벡터
+## 23. 새 설치의 단일 파일
+
+2.0.0 뒤의 `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 단일 파일로 시작한다(#973). 전에는 `opencrab.db`를 만들고 나머지 파일은 처음 쓸 때 만들었다. **이미 있는 데이터 폴더는 바뀌지 않는다.**
+
+| 데이터 폴더와 설정 | 결과 |
+|---|---|
+| 이 제품의 DB 파일이 없다. `.env`나 `packs/` 같은 다른 파일은 있어도 된다 | `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`과 로컬 사용자를 만든다 |
+| `graph.db`, `doc_store.db`, `opencrab.db` 가운데 하나라도 있다 | 전처럼 다섯 파일을 쓴다 |
+| 그 셋은 없고 `billing.db`, `VECTOR_DB_FILE`의 파일, `manifest.json`, `marker.json`, DB의 곁파일, `delete-pack-journals/`의 저널 가운데 하나라도 있다 | 유실로 보고 거부한다. 백업에서 되돌리거나, 내용이 필요 없으면 그 파일을 치운 뒤 다시 한다 |
+| `VECTOR_BACKEND=pgvector`, `STORAGE_MODE=pg`, Windows, `?`가 있는 경로, 하드 링크가 없는 파일 시스템 | 전과 같다 |
+| 앞의 `init`이나 복원이 파일을 놓다 끊겼다 | 남은 파일을 마저 놓는다. 다른 파일이 끼어들었거나 내용이 바뀌었으면 거부한다 |
+
+- **`init` 전의 다른 명령은 새 폴더에 파일을 만들지 않는다.** `status`, `user add`, `user list`, `token list`, `packs repair-registry`, `packs repair-anchors`, `extract --dry-run`은 전에 빈 DB를 만들었다. 이제 `extract --dry-run`은 저장소를 열지 않고 미리보기를 하고, 나머지는 종료 코드 1로 끝난다. 위 표에서 전과 같은 설정은 그대로다.
+- 단일 파일은 노드와 원문을 벡터까지 한 번에 저장한다. 임베딩 서버도 `gguf`도 없으면 쓰기를 거부한다. 다섯 파일은 벡터 없이 저장했다. `scripts/import_obsidian_vault.py`는 전부터 벡터를 만들지 않으므로 임베딩 없이도 저장한다.
+- 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없다. PostgreSQL 이관 도구는 아직 단일 파일을 읽지 않는다. PostgreSQL을 쓸 계획이면 그 설정으로 시작한다.
+- 벡터 표는 벡터 저장소를 처음 열 때 만든다. `opencrab status`나 질의도 연다. 그 전에는 `EMBED_DIM`과 `VECTOR_COLLECTION`을 바꿀 수 있다. 그 뒤에 바꾸면 거부한다. 아직 쓴 것이 없으면 위 표의 여섯 파일을 치우고 `opencrab init`을 다시 실행한다. `VECTOR_ANN=binary`가 쓰는 열도 이때만 생긴다. 나중에 더하는 스크립트는 단일 파일을 거부한다. 빈 표 `vector_table_pending`이 아직 만들지 않았다는 표식이다. 이 표식도 벡터 표도 없으면 유실로 보고 열지 않는다.
+- `opencrab init`이 토큰을 보이기 전에 끊겼으면 다시 실행한 뒤 `opencrab user list`로 사용자를 찾아 `opencrab token issue <사용자 id>`로 새 토큰을 만든다. 강제로 종료했으면 데이터 폴더에 `single-root.work-`로 시작하는 폴더가 남을 수 있다. 지워도 된다.
+- `scripts/import_obsidian_vault.py`는 `--local-data-dir`로 받은 폴더의 사용자로 쓴다. 전에는 설정의 폴더에서 사용자를 찾아, 두 폴더의 사용자가 다르면 실패했다.
+- 데이터 폴더에서 `opencrab.db`를 찾던 확인 스크립트는 `single.db`를 보게 고친다.
+- 롤백: 새로 만든 root를 옛 코드로 열려면 `SINGLE_SQLITE_FILE`에 `single.db`의 절대 경로를 적는다. 다섯 파일로 시작하려면 데이터가 없는 폴더에서 옛 코드의 `opencrab init`을 실행한다. 단일 파일을 다섯 파일로 나누는 도구는 없다.
+
+재현 명령: `pytest tests/test_issue973_new_install.py -q`.
+
+## 24. 원문과 노드가 같은 id를 쓰는 벡터
 
 벡터의 칸은 id마다 하나다. 전에는 같은 id의 노드를 MCP나 REST로 쓰거나 전량 적재하면 원문의 벡터가 노드의 글로 바뀌었고, 파일에서 청크를 빼면 그 글이 의미 검색에 남았다(#1165). 이제 두 일은 일어나지 않는다. 이미 어긋난 칸은 저절로 고쳐지지 않는다.
 

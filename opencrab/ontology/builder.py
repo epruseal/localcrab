@@ -1618,7 +1618,7 @@ def graph_write_failed(stores: dict[str, Any]) -> bool:
 # "errors" entry. The text says "did not confirm": after a commit-then-raise
 # (#495) the row can exist. It never quotes a store status or an exception.
 GRAPH_WRITE_NOT_CONFIRMED = (
-    "the graph store did not confirm this write; see stores.graph for its status"
+    "the graph store did not confirm this write; see stores for the status of each store"
 )
 
 

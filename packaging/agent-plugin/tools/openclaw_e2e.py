@@ -47,6 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MODEL_ID = "localcrab-e2e-driver"
+EMBED_DIM = 4
 
 #: 1회차 호출 -- 정적 무인자 도구. 도구 노출과 결과 형태만 확인한다.
 PROBE_TOOL = "ontology_manifest"
@@ -491,6 +492,12 @@ class DeterministicProvider:
                     body = json.loads(self.rfile.read(length) or b"{}")
                 except ValueError:
                     body = {}
+                if self.path.rstrip("/").endswith("/embeddings"):
+                    # 서버가 쓴 노드의 글이 온다. 난수가 증거를 흐리므로 기록하지 않는다.
+                    vector = [1.0] * EMBED_DIM
+                    data = [{"index": i, "embedding": vector} for i in range(len(body.get("input") or []))]
+                    self._send(200, json.dumps({"data": data}).encode())
+                    return
                 provider.log("request", body)
                 action = provider.decide(body)
                 provider.log("decision", action)
