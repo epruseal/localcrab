@@ -1072,7 +1072,8 @@ class _SqlDocStoreBase(abc.ABC):
         PostgreSQL, which is the safe direction.
 
         Without the pack indexes of ``DOCUMENT_INDEXES`` a free id reads both tables. An id that
-        is a number with a fraction or an exponent reads them always (``pack_tag_where``).
+        is a number with a fraction or an exponent reads them always (``pack_tag_where``). In
+        PostgreSQL every id that reads as a number or as ``True`` does.
         """
         self._require_available()
         if not pack_id:

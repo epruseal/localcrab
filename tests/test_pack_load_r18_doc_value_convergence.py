@@ -15,6 +15,7 @@ import logging
 import pytest
 
 from opencrab.pack import load as pack_load
+from tests._document_indexes import drop_document_indexes
 from tests.test_pack_load import (  # noqa: F401 기존 픽스처 재사용
     _node,
     _NoVec,
@@ -147,6 +148,7 @@ class TestDocValueDriftIsHealed:
         _b, _g, docs = live
         f = _write_jsonl(tmp_path / "n.jsonl", [_node(id="n1")])
         pack_load.load_nodes("pack-1", f, live[0], {})
+        drop_document_indexes(docs._conn)
         docs._conn.execute("UPDATE doc_nodes SET properties='{not json' WHERE node_id='n1'")
         docs._conn.commit()
 
@@ -509,7 +511,7 @@ class TestFingerprintScanFailure:
         real = docs._fetch_all
 
         def flaky(sql, params):
-            if params.get("last_node_id"):
+            if params.get("last_rowid", 0) > 0:
                 raise RuntimeError("second page down")
             return real(sql, params)
 
@@ -529,7 +531,7 @@ class TestFingerprintScanFailure:
         real = docs._fetch_all
 
         def flaky(sql, params):
-            if "last_node_id" in params:
+            if "last_rowid" in params:
                 raise RuntimeError("scan down")
             return real(sql, params)
 

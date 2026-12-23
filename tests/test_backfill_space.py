@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 
 import backfill_space as bf  # noqa: E402
 
+from tests._document_indexes import drop_document_indexes  # noqa: E402
 from tests._vec_helpers import MockEF  # noqa: E402
 
 COLL = "vectors_kure"
@@ -1102,6 +1103,7 @@ _NON_OBJECT_TEXTS = ["null", "5", "[]", "true", '"s"', "not json"]
 def test_non_object_metadata_is_held_unchanged(world, tmp_path, capsys, text):
     world.graph("n1", "concept", {"pack_id": PACK})
     world.doc("n1", {"pack_id": PACK})
+    drop_document_indexes(world.root / "doc_store.db")
     world.vector("n1", text, partition=PACK)
     d = sqlite3.connect(world.root / "doc_store.db")
     d.execute("UPDATE doc_sources SET metadata=? WHERE source_id='n1'", (text,))

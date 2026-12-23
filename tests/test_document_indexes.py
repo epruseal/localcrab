@@ -59,14 +59,14 @@ _VALUES = ['"p"', '"q"', '"5"', "5", "5.0", "true", '"True"', "false", "null", "
 _ASKED = ["p", "q", "5", "5.0", "True", "1.5", "1", '["p"]', "9007199254740993", "가", "0", "false", ""]
 
 
-def _odd_rows(store, *, broken: bool) -> None:
+def _odd_rows(store, *, broken: bool = False, json5: bool = SQL_JSON5) -> None:
     conn = store._conn
     metas = [f'{{"pack_id": {value}}}' for value in _VALUES]
     metas += [f'{{"source": {value}}}' for value in _VALUES]
     metas += [f'{{"pack_id": {value}, "source": "p"}}' for value in ("null", '""', "0", '"q"', "7", '["q"]')]
     metas += [f'{{"KEY": {value}, "pack_id": "bg"}}' for value in _VALUES]
     metas += ["{}", "[]", '"p"', '{"pack_id": "p", "pack_id": "q"}', '{"KEY": "q", "KEY": "p"}']
-    if SQL_JSON5:
+    if json5:
         metas += ["{pack_id: 'p'}", "{KEY: 'p',}"]
     if broken:
         metas += ["{bad", '{"pack_id": "p"', '{"KEY": "p"']
@@ -131,7 +131,7 @@ def test_answers_do_not_depend_on_the_indexes(docs, analyzed):
 def test_a_count_of_node_documents_agrees_with_the_list(docs):
     """목록은 색인을 쓰지 않는 옛 술어다. 숫자, ``true``와 배열을 글자로 읽는 규칙까지 수가 같아야 한다."""
     _odd_rows(docs, broken=False)
-    for scope in ([name] for name in _ASKED):
+    for scope in (*([name] for name in _ASKED), ["p", "q", "p", "", "5"]):
         for space in (None, "s"):
             listed = docs.list_nodes_scoped(scope, limit=10_000, space=space)
             assert docs.count_nodes_scoped(scope, space=space) == len(listed), (scope, space)
@@ -184,7 +184,9 @@ def _plan(path, sql: str, params) -> list[str]:
 
 
 def _scans(path, seen) -> list[str]:
-    return [step for sql, params in seen for step in _plan(path, sql, params) if step.startswith("SCAN")]
+    """표를 처음부터 끝까지 읽는 단계. ``rowid``로 나눠 읽는 조회는 묶음을 모두 더하면 표 전체다."""
+    return [step for sql, params in seen for step in _plan(path, sql, params)
+            if step.startswith("SCAN") or step.endswith("USING INTEGER PRIMARY KEY (rowid>?)")]
 
 
 def _product_reads(store, graph) -> None:
@@ -211,7 +213,7 @@ def _product_reads(store, graph) -> None:
 @pytest.mark.parametrize("analyzed", [False, True])
 def test_only_the_meant_reads_use_a_new_index(docs, tmp_path, monkeypatch, analyzed):
     """새 색인을 고른 조회는 정한 조건을 가진 것과, 표의 행을 모두 세는 것뿐이다."""
-    _odd_rows(docs, broken=False)
+    _odd_rows(docs, json5=False)  # 적재의 조회는 파이썬이 읽지 못하는 JSON5 행에서 멈춘다. 색인과 무관하다.
     for i in range(400):
         docs._conn.execute("INSERT INTO doc_nodes VALUES ('s', ?, 'T', '{\"pack_id\": \"bg\", \"owner_id\": \"bg\"}', ?)",
                            (f"bg{i}", f"2027-{i}"))
@@ -283,6 +285,15 @@ def test_the_usage_of_one_user_does_not_follow_the_rows_of_the_others(tmp_path):
     small = pages()
     _fill_users(path, 1500, 300)
     assert pages() < small + 40
+    # 센 행이 많아도 색인의 항목만 읽는다. 원문은 한 행이 한 페이지를 넘는다.
+    store = LocalSQLDocStore(path)
+    try:
+        store.get_source("nothing")
+        before = _bytes_read()
+        assert store.count_sources_by_user("other") == 1800
+        assert (_bytes_read() - before) // 4096 < 200
+    finally:
+        store.close()
     drop_document_indexes(path)
     # 대조군: 색인이 없으면 같은 계측이 원문마다 한 페이지가 넘는 증가를 본다.
     assert pages() > small + 1500
@@ -327,7 +338,7 @@ def test_the_free_limit_does_not_scan_inside_the_write_lock(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("ids", ["p", "5", "True"])
 def test_the_reads_of_one_pack_do_not_scan_the_document_tables(docs, tmp_path, monkeypatch, ids):
-    _odd_rows(docs, broken=False)
+    _odd_rows(docs, json5=False)
     graph = LocalGraphStore(str(tmp_path / "graph.db"))
     try:
         with _asked(docs, monkeypatch) as seen:
@@ -712,10 +723,11 @@ def test_the_pg_statements_serve_the_reads_and_change_no_answer(pg_store, monkey
     for table in ("doc_nodes", "doc_sources", "audit_log"):
         execute(f"ANALYZE {table}")
     assert reads() == without
-    used, scanned = set(), []
+    used, scanned = set(), set()
     for sql, params in seen:
         plan = "\n".join(row[0] for row in execute("EXPLAIN " + sql, params))
         used |= {name for name in NAMES if name in plan}
-        scanned += [sql] if "Seq Scan on" in plan else []
-    # 기본 설정의 계획이다. 순차 훑기를 끄지 않는다.
-    assert used == set(NAMES) and scanned == []
+        scanned |= {params.get("pack_tag")} if "Seq Scan on" in plan else set()
+    # 기본 설정의 계획이다. 순차 훑기를 끄지 않는다. 숫자와 참으로 읽히는 팩 id는 JSON의 값으로도 견주므로
+    # (``pack_tag_where``) 이 색인으로 찾지 못한다.
+    assert used == set(NAMES) and scanned <= {"5", "True"}

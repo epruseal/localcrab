@@ -419,6 +419,7 @@ class TestGetNodeDocsById:
     def test_malformed_json_preserved_as_raw_string_not_coerced(self, store):
         """같은 반례의 다른 모양: JSON 파싱 자체가 실패하는 값(닫히지 않은
         중괄호)도 {} 로 치환하지 않고 원본 문자열 그대로 돌려준다."""
+        drop_document_indexes(store._conn)
         store.upsert_node_doc("s1", "T", "n1", {"placeholder": True})
         store._exec_write(
             f"UPDATE {store._table('doc_nodes')} SET properties=:properties"

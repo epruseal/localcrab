@@ -25,6 +25,7 @@ import pytest
 import tests.test_single_incremental_load as base
 from opencrab.auth import principal_scope
 from opencrab.pack import load as pack_load
+from tests._document_indexes import drop_document_indexes
 from tests.test_single_incremental_load import (
     _FIRST,
     OTHER,
@@ -1308,6 +1309,7 @@ def test_malformed_json_sources_do_not_stop_the_finalize(tmp_path, monkeypatch, 
     env = _Env(layout, tmp_path / layout, monkeypatch)
     try:
         env.run(*_FIRST, env.d / "initial")
+        drop_document_indexes(env.paths["doc"])
         _set_source_metadata(env, "c5", "{bad")
         live = _live(env)
         assert "c5" not in live["chunks"] and "c5" in live["vec_ids"] and "c3" in live["chunks"], "전제"

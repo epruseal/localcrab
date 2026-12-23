@@ -24,6 +24,7 @@ from opencrab.stores.local_graph_store import LocalGraphStore
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.stores.sql_store import SQLStore
 from opencrab.stores.sqlite_vec_store import SqliteVecStore
+from tests._document_indexes import drop_document_indexes
 
 DIM = 4
 
@@ -3133,6 +3134,7 @@ def test_delete_rejects_invalid_reference_atomically(stores, target, raw):
         conn.execute("DROP INDEX IF EXISTS idx_edges_pack")
         conn.execute("UPDATE graph_edges SET properties=?", (raw,))
     else:
+        drop_document_indexes(conn)
         conn.execute("UPDATE doc_nodes SET properties=?", (raw,))
     conn.execute("ALTER TABLE packs ADD COLUMN incarnation TEXT")
     conn.execute("UPDATE packs SET incarnation=pack_id")
@@ -4768,6 +4770,7 @@ def test_single_source_real_decode_depth_and_original_error(supported_stores, tm
     source_id = "complete-source-identifier-with-decoder-depth"
     metadata = '{"pack_id":"p","deep":' + '[' * 2000 + '0' + ']' * 2000 + '}'
     conn = shared.connection()
+    drop_document_indexes(conn)
     conn.execute("INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES (?, 'text', ?, 'fixed')",
                  (source_id, metadata if failure == "decoder" else '{"pack_id":"p"}'))
     conn.commit()
