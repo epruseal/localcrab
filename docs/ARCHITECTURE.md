@@ -18,7 +18,8 @@
 14. [판본 저장 구조와 켜짐 판정 (#839~#882)](#14-판본-저장-구조와-켜짐-판정-839882)
 15. [REST 쓰기의 상태 코드 (#927, #948, #952)](#15-rest-쓰기의-상태-코드-927-948-952)
 16. [REST 요청 본문의 입력 오류 (#644, #678)](#16-rest-요청-본문의-입력-오류-644-678)
-17. [사용량을 나타내는 세 값의 역할 (#116, #949)](#17-사용량을-나타내는-세-값의-역할-116-949)
+17. [REST 사용량 집계 (#960)](#17-rest-사용량-집계-960)
+18. [사용량을 나타내는 세 값의 역할 (#116, #949)](#18-사용량을-나타내는-세-값의-역할-116-949)
 
 ---
 
@@ -1272,13 +1273,39 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 .venv/bin/pytest tests/test_issue644_rest_request_input.py -q
 ```
 
-## 17. 사용량을 나타내는 세 값의 역할 (#116, #949)
+## 17. REST 사용량 집계 (#960)
+
+`GET /api/usage`, `POST /api/ingest` 응답의 `usage`와 무료 등급의 원문 수 제한은 문서 저장소의 모든 행에서
+사용자의 행을 센다. SQL이 사용자 조건으로 세므로 다른 사용자의 행 수와 무관하다.
+
+| 값 | 세는 행 |
+|---|---|
+| `nodes` | `doc_nodes`에서 `properties.owner_id`가 사용자인 행 |
+| `sources`, `vectors` | `doc_sources`에서 `metadata.user_id`가 사용자인 행 |
+| `queries` | `audit_log`에서 `subject_id`가 사용자이고 `event_type`이 `query`인 행 |
+| `recent_activity` | 같은 사용자의 감사 기록 가운데 최신 여덟 건 |
+
+- 소유자 값이 JSON 문자열로 저장된 행만 센다. 소유자가 없는 행(판본의 개정본 등)은 어느 사용자에게도
+  속하지 않는다. 팩의 소유자로 추정하지 않는다.
+- 저장소를 쓸 수 없거나 세지 못하면 값은 0이고 `status`가 이유를 알린다. 이때 무료 등급의 제한은 걸리지
+  않는다.
+- 노드, 원문과 감사 기록에는 사용자 색인이 없어 표 전체를 읽는다. SQLite의 원문 행은 본문까지 지나가므로
+  시간이 전체 본문 크기에 비례한다. 무료 등급의 제한 확인은 `write.lock` 안에서 원문을 세므로 그동안 다른
+  쓰기가 기다린다. 색인을 두면 저장소 배치가 바뀐다. 이 집계는 이벤트 기록과 합치지 않고 남긴다(18절, #116).
+- SQLite의 SQL은 저장소가 쓰지 않는 두 형태(같은 키가 두 번 있는 객체, 3.45 이상에서 JSON5)도 읽는다. 파일을
+  밖에서 고친 행에만 생기고, 이 행도 센다. 팩 범위의 집계와 같다.
+
+```bash
+.venv/bin/pytest tests/test_issue960_usage_counts.py tests/test_counters.py -q
+```
+
+## 18. 사용량을 나타내는 세 값의 역할 (#116, #949)
 
 사용량을 나타내는 값은 셋이고 서로 다른 질문의 답이다. 합치지 않는다.
 
 | 값 | 답하는 질문 | 무엇에서 나오는가 |
 |---|---|---|
-| `GET /api/usage`의 수 | 지금 저장소에 이 사용자의 것이 얼마나 있는가. 무료 등급 제한의 기준이다 | 저장된 행을 센다. `queries`만 `query` 감사 행의 수다 |
+| `GET /api/usage`의 수 | 지금 저장소에 이 사용자의 것이 얼마나 있는가. 무료 등급 제한의 기준이다 | 저장된 행을 센다. `queries`만 `query` 감사 행의 수다(17절) |
 | `billing_events` | MCP 도구와 `crabharness`의 성공한 쓰기와 검색이 언제 몇 번 있었는가. 추가만 한다 | `ontology_add_node`, `ontology_add_edge`, `pack_ingest`, 내용이 있는 `pack_create`, `harness_promotion_apply`, `ontology_query`와 `crabharness promotion-apply`. REST와 `opencrab` 명령은 쓰지 않는다 |
 | `api_meter` 감사 행 | `api` 등급의 REST 호출이 언제 있었는가 | 등급이 `api`인 서버에서 성공한 요청. 저장되지 않은 쓰기와 `GET /api/nodes`, `GET /api/edges`, `GET /api/status`는 남기지 않는다. `/api/usage`의 수는 이 행을 세지 않고, `recent_activity`에는 이 행도 나온다 |
 
