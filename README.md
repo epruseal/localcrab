@@ -563,7 +563,7 @@ LocalCrab을 Agent Plugins 1.0.0 표준 패키지로 빌드해 OpenClaw 같은 �
 
 ```bash
 make dev-install   # 의존성 설치 (개발 모드)
-make seed          # 샘플 온톨로지 시드 데이터 로드
+make seed          # 샘플 온톨로지 시드 데이터 로드 (일부만 저장되면 실패로 끝남)
 make test          # 전체 테스트 실행
 make status        # 스토어 연결 상태 확인
 make manifest      # MetaOntology 문법 출력
