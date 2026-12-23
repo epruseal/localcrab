@@ -978,8 +978,9 @@ docstring은 이 절을 가리킨다.
 - 노드 id, 노드 형, 공간, 팩, `degree`, 소유자 id는 적지 않는다. 노드 형과 공간은 MCP의 `canonical`에 있다.
 - 원문의 글은 고치지 않는다. 원문만 맞은 결과는 글, 증명, 이어 읽기가 이 단계와 무관하다. 원문이 항목 상한에 닿으면 노드의 글을
   붙이지 않는다.
-- 벡터 행이 노드의 색인용 글인지는 메타데이터의 모양과 색인용 글에 늘 있는 `pack id`라는 말로 가른다(`is_node_document`). 글이 id로
-  시작하는지는 보지 않는다. 포크는 옛 id가 든 글을 그대로 복사하고, 원문도 자기 id로 시작할 수 있기 때문이다.
+- 벡터 행이 노드의 색인용 글인지는 글이 아니라 메타데이터의 키로 가른다(`is_node_document`). 포크는 옛 id가 든 글을 그대로 복사하고,
+  원문도 자기 id로 시작할 수 있기 때문이다. 한계: 팩 파일의 청크가 `document_id` 없이 `metadata`에 자기 id와 같은 `node_id`만 가지면
+  키가 노드와 같다. 이런 청크는 벡터만 찾았고 원문의 증명도 읽지 못했을 때 노드로 보인다.
 - 벡터만 찾은 노드는 질의한 팩 안에서 노드를 한 번 읽는다. 읽지 못하면 `text`를 비우고 `full_text_unavailable`을 붙인다.
 
 읽기 응답에는 소유자의 id(`owner_id`, `user_id`)가 없다(`opencrab/pack/write_gate.py`의 `public_properties`). 질의 결과의
@@ -1006,7 +1007,7 @@ docstring은 이 절을 가리킨다.
 - 식별자 자리(`node_id`, `canonical`, `graph_context`의 `anchor_id`와
   `edge_endpoints`와 `edge`, `selected_packs[i].pack_id`)와 객체 키는 자르지 않는다.
 - 항목의 `truncation`은 다음 네 모양 중 하나이거나 없다: `limit_chars`와 `fields`만 가진 모양, 그 모양에 `source_locator`와 `full_text_tool`을 더한 모양, 그 모양에 `full_text_tool: "ontology_get_node"`를 더한 모양, 그 모양에 `full_text_unavailable`을 더한 모양.
-- `full_text_tool: "ontology_get_node"`는 잘린 부분이 노드의 글이고 저장된 노드에 지금도 그 글이 있을 때 붙는다(#1068). 색인이 노드보다 낡았으면 붙지 않는다. 항목의 `node_id`를 넘기면 자르지 않은 속성을 돌려준다.
+- `full_text_tool: "ontology_get_node"`는 잘린 부분이 노드의 글이고 그 노드를 읽을 수 있을 때 붙는다(#1068). 항목의 `node_id`를 넘기면 지금 저장된 속성을 자르지 않고 돌려준다.
 - `source_locator`와 `full_text_tool: "ontology_get_source_range"`는 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. `text`에 변형 표지가 없다. 증명 무효화 표지가 없다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 표시되는 `text`가 source 본문과 바이트 단위로 같거나 증명된 본문의 앞 4000자와 글자 단위로 같다.
 - `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator도 노드를 읽는 도구도 붙지 않았을 때만 붙는다.
 - 변형 표지는 병합이 대표 `text`를 바꾼 경우에만 선다.

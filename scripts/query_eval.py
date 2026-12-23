@@ -557,7 +557,7 @@ class Identity:
         from opencrab.ontology.result_text import is_node_document
 
         found = self.read(ident) if ident[1] == "row" else None
-        return found is not None and is_node_document(ident[2], found[1], found[0])
+        return found is not None and is_node_document(ident[2], found[1])
 
     def _group(self, ident: Ident) -> tuple[frozenset[Ident], frozenset[Ident]]:
         """조각 하나의 (같은 조각의 id 묶음, 그 조각이 속한 노드와 문서)."""

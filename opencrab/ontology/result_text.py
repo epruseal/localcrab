@@ -45,26 +45,26 @@ class ShownText:
     proof: dict[str, str] | None
     # The node could not be read, so ``text`` does not have its content.
     incomplete: bool
-    # ``ontology_get_node`` returns what a cut of ``text`` takes away.
+    # ``text`` is cut in the node part, and ``ontology_get_node`` can read the node.
     node_has_rest: bool
 
 
-def is_node_document(row_id: Any, metadata: Mapping[str, Any], text: Any) -> bool:
+def is_node_document(row_id: Any, metadata: Mapping[str, Any]) -> bool:
     """True when a vector row holds the index text of a node, not a source body.
 
-    The metadata has the keys that the vector of a node has, and no other. A chunk
-    of a pack file can have the same keys, so the text must also have the words
-    that ``_node_text`` writes for the ``pack_id`` of every node. The id at the start
-    of the text is no sign: a fork copies the text with the old id, and a source
-    body can start with its own id.
+    The metadata has the keys that the vector of a node has, and no other. The id at
+    the start of the text is no sign: a fork copies the text with the old id, and a
+    source body can start with its own id.
+
+    Known limit: a chunk of a pack file has the same keys when it has no
+    ``document_id`` and its metadata has only its own id as ``node_id``. The caller
+    asks this only when the source proof cannot be read.
     """
     return (
         isinstance(row_id, str)
         and metadata.get("node_id") == row_id
         and "source" in metadata
         and _NODE_VECTOR_KEYS.issuperset(metadata)
-        and isinstance(text, str)
-        and " pack id " in text
     )
 
 
@@ -129,11 +129,12 @@ def show(
             bodies = [other for other in bodies if other not in body] + [body]
     source_length = len("\n".join(bodies))
     pieces: list[str] = []
-    incomplete = False
+    incomplete = readable = False
     if source_length < limit:
         props = parts.props
         if props is None:
             props = read_node()
+            readable = props is not None
             # The index text is all that is left of the node. It is not for a reader,
             # and it holds the id of the owner.
             incomplete = props is None and not bodies
@@ -142,14 +143,11 @@ def show(
     text = "\n".join([*bodies, *pieces])
     proof = None
     if len(bodies) == 1 and not pieces:
-        proofs = [proof for _body, proof in parts.bodies if proof is not None]
+        # A body inside this one does not count: the text is this body, and so is its proof.
+        proofs = [proof for body, proof in parts.bodies if body == bodies[0] and proof is not None]
         if proofs and all(other == proofs[0] for other in proofs):
             proof = proofs[0]
-    node_has_rest = False
-    if pieces and len(text) > limit:
-        # The keyword index can have a node that the graph lost or has changed.
-        stored = read_node()
-        node_has_rest = stored is not None and set(pieces) <= set(
-            _node_pieces(node_id, stored, metadata, bodies)
-        )
+    # The keyword index can have a node that the graph lost. When the node is there, the
+    # tool gives its properties of now, also when the index is older.
+    node_has_rest = bool(pieces) and len(text) > limit and (readable or read_node() is not None)
     return ShownText(text, proof, incomplete, node_has_rest)

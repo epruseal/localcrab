@@ -1357,7 +1357,7 @@ class HybridQuery:
                 )
                 if proof is not None:
                     item[_PRIVATE_PROVENANCE] = proof
-                elif _result_text.is_node_document(result.source_id, result.metadata, result.text):
+                elif _result_text.is_node_document(result.source_id, result.metadata):
                     item[_NODE_DOCUMENT] = True
             result_lists.append(_tag_fold_bodies(vector_items))
 

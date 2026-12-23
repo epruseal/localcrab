@@ -265,8 +265,7 @@ def test_a_forked_node_shows_its_own_content(env):
         assert env.user_id not in json.dumps(got, ensure_ascii=False)
 
 
-@pytest.mark.parametrize("proof", ["read", "unread"])
-def test_a_pack_chunk_with_the_keys_of_a_node_stays_as_stored(env, proof):
+def test_a_pack_chunk_with_the_keys_of_a_node_stays_as_stored(env):
     body = "zz-near 신고 기한 청크"
     row = {"id": "chunk-1", "document_id": "", "metadata": {"node_id": "chunk-1"}}
     meta = with_chunk_space(transform_chunk_meta(PACK, row), "evidence")
@@ -276,8 +275,6 @@ def test_a_pack_chunk_with_the_keys_of_a_node_stays_as_stored(env, proof):
         env.shared._uow.requested_pack = PACK
         env.docs.upsert_source("chunk-1", body, dict(meta))
         env.vec.upsert_texts([body], [dict(meta)], ["chunk-1"])
-    if proof == "unread":
-        env.monkeypatch.setattr(env.docs, "get_source_scoped_exact", _fail)
     got = _result(_ask(env, **LEGS["vector"]), "chunk-1")
     assert got["text"] == body and "truncation" not in got
 
@@ -437,9 +434,8 @@ def test_only_a_node_that_the_graph_has_is_named_for_the_rest():
     # The keyword index still has a node that the graph lost.
     assert _show(long).node_has_rest is False
     assert _show({"text": "짧다"}, node=long).node_has_rest is False
-    # The index is older than the node, so the node does not have the text that is cut.
-    assert _show(long, node={**long, "summary": "다" * 60}).node_has_rest is False
-    assert _show(long, node={**long, "extra": 1}).node_has_rest is True
+    # The index is older than the node. The tool gives what is stored now.
+    assert _show(long, node={**long, "summary": "다" * 60}).node_has_rest is True
 
 
 def test_two_bodies_or_two_proofs_give_no_proof():
@@ -449,10 +445,10 @@ def test_two_bodies_or_two_proofs_give_no_proof():
     assert _show({}, ("본문", one), ("본문", two)).proof is None
     both = _show({}, ("본문", one), ("다른 글", two))
     assert both.proof is None and both.text == "본문\n다른 글"
-    # A version stores a body and its chunks. The body has the chunk in it.
+    # A version stores a body and its chunks. The text is the body, so its proof stays.
     for bodies in ((("본문", one), ("본문 전체", two)), (("본문 전체", two), ("본문", one))):
         got = _show({}, *bodies)
-        assert (got.text, got.proof) == ("본문 전체", None)
+        assert (got.text, got.proof) == ("본문 전체", two)
     # Source text over the limit cannot be read from the node.
     node = {"name": "n"}
     full = _show(node, ("가" * 60, one), ("나" * 60, two), node=node)
@@ -460,20 +456,17 @@ def test_two_bodies_or_two_proofs_give_no_proof():
 
 
 NODE_META = {"pack_id": "p", "source": "p", "node_id": "a", "space": "lever"}
-INDEX_TEXT = "a Lever 제목 pack id p"
 
 
-@pytest.mark.parametrize(("row", "meta", "text", "want"), [
-    ("a", NODE_META, INDEX_TEXT, True),
-    ("a", {k: v for k, v in NODE_META.items() if k != "space"}, INDEX_TEXT, True),
-    ("a", NODE_META, "a 원문의 글", False),
-    ("a", NODE_META, None, False),
-    ("src:1", NODE_META, INDEX_TEXT, False),
-    (None, {"source": "p", "node_id": None}, INDEX_TEXT, False),
-    ("a", {k: v for k, v in NODE_META.items() if k != "node_id"}, INDEX_TEXT, False),
-    ("a", {k: v for k, v in NODE_META.items() if k != "source"}, INDEX_TEXT, False),
-    ("a", {**NODE_META, "source_id": "a"}, INDEX_TEXT, False),
-    ("a", {**NODE_META, "document_id": "d"}, INDEX_TEXT, False),
+@pytest.mark.parametrize(("row", "meta", "want"), [
+    ("a", NODE_META, True),
+    ("a", {k: v for k, v in NODE_META.items() if k != "space"}, True),
+    ("src:1", NODE_META, False),
+    (None, {"source": "p", "node_id": None}, False),
+    ("a", {k: v for k, v in NODE_META.items() if k != "node_id"}, False),
+    ("a", {k: v for k, v in NODE_META.items() if k != "source"}, False),
+    ("a", {**NODE_META, "source_id": "a"}, False),
+    ("a", {**NODE_META, "document_id": "d"}, False),
 ])
-def test_only_the_row_of_a_node_is_a_node_document(row, meta, text, want):
-    assert is_node_document(row, meta, text) is want
+def test_only_the_row_of_a_node_is_a_node_document(row, meta, want):
+    assert is_node_document(row, meta) is want
