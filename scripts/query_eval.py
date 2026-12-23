@@ -326,16 +326,13 @@ class Progress:
         os.truncate(self.path, len(whole))
         self.done = dict(json.loads(row) for row in rows)
 
-    def get(self, key: str, make: Callable[[], Any], keep: Callable[[Any], bool] = lambda _value: True) -> Any:
+    def get(self, key: str, make: Callable[[], Any]) -> Any:
         """남겨 둔 값이나 새로 만든 값. JSON을 거친 모양이라 이어 간 실행과 한 번에 끝낸 실행이 같다."""
         if key not in self.done:
             line = json.dumps([key, make()])  # ASCII만 써서 글 안의 줄 나눔 문자가 줄을 가르지 않는다
-            value = json.loads(line)[1]
-            if not keep(value):
-                return value
             with self.path.open("a", encoding="ascii") as sink:
                 sink.write(line + "\n")
-            self.done[key] = value
+            self.done[key] = json.loads(line)[1]
         return self.done[key]
 
 
@@ -660,13 +657,10 @@ def _dispatch(row: dict[str, Any], legs: Legs, limit: int, auto_pack: bool) -> t
 
 
 def _ask(row: dict[str, Any], legs: Legs, identity: Identity, auto_pack: bool) -> dict[str, Any]:
-    try:
-        shown, packs = _dispatch(row, legs, LIMIT, auto_pack)
-    except EvalError as exc:
-        return {"id": row["id"], "error": exc.code}
+    shown, packs = _dispatch(row, legs, LIMIT, auto_pack)
     full = legs.outcome.results[:LIMIT]
     if [r["node_id"] for r in shown] != [r.node_id for r in full[: len(shown)]]:
-        return {"id": row["id"], "error": "order_differs"}
+        raise EvalError("order_differs")
     return {"id": row["id"], "trimmed": len(shown) < len(full), "packs": packs,
             "results": [identity.result(r, legs.pieces) for r in full[: len(shown)]]}
 
@@ -713,14 +707,16 @@ def run(copy: Path, questions: Path, vectors: Path, out: Path, auto_pack: bool =
         meta = {"format": FORMAT, "set": mark["set"], "data": ctx["data"], "code": _commit(),
                 "search": _settings_of_search(), "auto_pack": auto_pack, "input_digest": input_digest(rows)}
         progress = Progress(out, {"command": "run", **meta})
-        found = [progress.get(r["id"], functools.partial(_ask, r, legs, identity, auto_pack),
-                              keep=lambda got: "error" not in got) for r in rows]
-        meta["answers"] = answers
-    bad = [f"{r['id']} {r['error']}" for r in found if "error" in r]
-    _write_private(out, json.dumps({"meta": {**meta, "complete": not bad}, "results": found}))
-    progress.path.unlink()
+        found, bad = [], []
+        for row in rows:
+            try:
+                found.append(progress.get(row["id"], functools.partial(_ask, row, legs, identity, auto_pack)))
+            except EvalError as exc:  # 나머지 질의는 묻는다. 다시 부르면 실패한 것만 묻는다
+                bad.append(f"{row['id']} {exc.code}")
     if bad:
         raise EvalError("incomplete_run", bad)
+    _write_private(out, json.dumps({"meta": {**meta, "answers": answers}, "results": found}))
+    progress.path.unlink()
     return {"questions": len(rows), "embedding_requests": cache.requests}
 
 
@@ -926,8 +922,8 @@ def _mean(values: list[float | None]) -> dict[str, float | int | None]:
 def _load_run(path: Path, digest: str) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if data["meta"]["format"] != FORMAT or data["meta"]["complete"] is not True:
-            raise EvalError("incomplete_run")
+        if data["meta"]["format"] != FORMAT:
+            raise EvalError("run_format")
         if data["meta"]["input_digest"] != digest:
             raise EvalError("run_is_for_other_questions")
         data["by_id"] = {r["id"]: r for r in data["results"]}

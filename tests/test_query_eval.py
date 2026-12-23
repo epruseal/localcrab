@@ -131,10 +131,10 @@ def test_example_set_is_valid():
 # ---------------------------------------------------------------- 견주기
 
 
-def _run_file(path: Path, rows, results, *, complete=True, digest=None, data="s", packs=None):
+def _run_file(path: Path, rows, results, *, form=qe.FORMAT, digest=None, data="s", packs=None):
     """packs를 주면 자동 선택을 켠 실행이다. 질의마다 고른 팩이다."""
     path.write_text(json.dumps({
-        "meta": {"format": qe.FORMAT, "complete": complete, "input_digest": digest or qe.input_digest(rows),
+        "meta": {"format": form, "input_digest": digest or qe.input_digest(rows),
                  "data": data, "auto_pack": packs is not None, "answers": [[r["id"], *i] for r in rows for i in qe._answer_ids(r)]},
         "results": [{"id": q, "trimmed": False, "results": r, "packs": packs and packs[q]}
                     for q, r in results.items()]}), encoding="utf-8")
@@ -229,7 +229,7 @@ def test_undecided_and_no_answer_stay_out_of_the_means(tmp_path):
     assert summary["unjudged"] == ["n"]
 
 
-@pytest.mark.parametrize(("more", "code"), [({"complete": False}, "incomplete_run"),
+@pytest.mark.parametrize(("more", "code"), [({"form": 0}, "run_format"),
                                              ({"digest": "0"}, "run_is_for_other_questions")])
 def test_score_refuses_a_run_it_cannot_read(tmp_path, more, code):
     rows = [_q()]
@@ -335,7 +335,7 @@ def test_whole_path_leaves_the_set_and_the_live_store_alone(world, capsys):
     assert {"n1", "src1", "v1"} <= ways["query"] and ways["auto_pack"] and {"n1", "src1"} <= ways["direct"]
 
     one, two = (json.loads((world.tmp / f"run{n}.json").read_text()) for n in (1, 2))
-    assert one["results"] == two["results"] and one["meta"]["complete"]
+    assert one["results"] == two["results"]
     earlier = capsys.readouterr()
     assert earlier.out.count("embedding_requests") == 3
     assert qe.main(["score", "--questions", str(world.questions), str(world.tmp / "run1.json"),
@@ -398,17 +398,6 @@ def test_progress_drops_a_cut_line_before_it_adds_the_next(monkeypatch, tmp_path
     assert qe.Progress(tmp_path / "out", {}).done == {"a": 1, "b": "줄\u2028나눔"}
 
 
-def test_a_failed_question_is_asked_again_and_no_progress_is_left(world, monkeypatch):
-    """실패한 질의는 끝낸 것으로 남기지 않는다. 결과 파일을 쓴 뒤에는 진행 기록도 없다."""
-    _prepare(world)
-    monkeypatch.setattr(qe, "_ask", lambda row, *_args: {"id": row["id"], "error": "query_error"})
-    kept = []
-    monkeypatch.setattr(qe, "_write_private", lambda path, text, write=qe._write_private: (
-        kept.append((world.tmp / "run.part").read_text() if path.name == "run" else ""), write(path, text)))
-    assert qe.main(_args(world, "run", "run")) == 1
-    assert len(kept[-1].splitlines()) == 1 and not (world.tmp / "run.part").exists()
-
-
 def test_store_refuses_writes_on_both_connection_paths(world):
     from sqlalchemy import text
     from sqlalchemy.exc import OperationalError
@@ -439,10 +428,11 @@ def test_a_failing_leg_fails_the_run(world, monkeypatch, capsys, leg, store, met
     assert qe.main(_args(world, "run", "run.json")) == 1
     error = capsys.readouterr().err
     assert f"node leg_error_{leg}" in error and "비밀" not in error
-    assert json.loads((world.tmp / "run.json").read_text())["meta"]["complete"] is False
+    assert not (world.tmp / "run.json").exists()
 
 
-def test_one_failed_question_does_not_mark_the_next_one(world, monkeypatch, capsys):
+def test_only_the_failed_question_is_asked_again(world, monkeypatch, capsys):
+    """실패가 다음 질의에 번지지 않고, 끝낸 질의는 남아 다시 묻지 않는다."""
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
     _prepare(world)
@@ -453,9 +443,16 @@ def test_one_failed_question_does_not_mark_the_next_one(world, monkeypatch, caps
             raise RuntimeError
         return search(self, query, *args, **kwargs)
 
-    monkeypatch.setattr(LocalSQLDocStore, "keyword_search", fail_once)
-    assert qe.main(_args(world, "run", "run.json")) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(LocalSQLDocStore, "keyword_search", fail_once)
+        assert qe.main(_args(world, "run", "run.json")) == 1
     assert capsys.readouterr().err.strip() == "ERROR incomplete_run: node leg_error_fts"
+    assert not (world.tmp / "run.json").exists()
+    ask, asked = qe._ask, []
+    monkeypatch.setattr(qe, "_ask", lambda row, *args: asked.append(row["id"]) or ask(row, *args))
+    assert qe.main(_args(world, "run", "run.json")) == 0
+    assert asked == ["node"] and not (world.tmp / "run.json.part").exists()
+    assert [r["id"] for r in json.loads((world.tmp / "run.json").read_text())["results"]] == ["node", "source"]
 
 
 def test_a_leg_that_was_not_called_or_not_ready_fails_the_run(world, monkeypatch, capsys):
