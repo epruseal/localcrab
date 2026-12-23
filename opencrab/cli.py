@@ -230,13 +230,15 @@ def claim_data_dir(apply_changes: bool) -> None:
         raise click.ClickException("this configuration writes no packs to PostgreSQL")
     data_dir = cfg.local_data_dir
     engine = _get_pg_engine(cfg.postgres_url)
+    # The factory opens the PostgreSQL graph and document stores in this schema.
+    schema = None if cfg.is_local else "public"
     try:
-        before = _pg_data_dir.binding(engine, data_dir)
+        before = _pg_data_dir.binding(engine, data_dir, schema)
         changed = apply_changes and before["bound_to"] != "this"
         if changed:
             os.makedirs(data_dir, exist_ok=True)
             with write_lock(data_dir, purpose="claim-data-dir"):
-                _pg_data_dir.claim(engine, data_dir)
+                _pg_data_dir.claim(engine, data_dir, schema)
     except Exception as exc:
         console.print("[red]claim-data-dir failed:[/red]", _console_error_text(exc, "red"))
         raise SystemExit(1) from exc
@@ -718,6 +720,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
     from opencrab.ontology.query import HybridQuery
     from opencrab.pack.ownership import resolve_write_pack
     from opencrab.pack.source_writer import preflight_source_write, write_source
+    from opencrab.stores._pg_data_dir import check_data_dir
 
     # #145: a CLI write is attributed to the local user, and resolving the
     # principal happens BEFORE any store is opened or written -- a missing
@@ -744,6 +747,8 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
             console.print(f"[yellow]No files with extensions {extensions} found in {path}[/yellow]")
         return
 
+    # A refused data directory stops the run here. Later it would be one failure for each file (#947).
+    check_data_dir(stores.sql, neo4j, mongo, chroma)
     console.print(f"[cyan]Ingesting {len(files)} file(s)...[/cyan]")
 
     ok_count = 0
@@ -825,7 +830,10 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
                 # failed AFTER its vector was persisted, and skip the audit
                 # row on the way out. Fatal only when nothing landed.
                 if not doc_ok and not (doc_status == "unavailable" and vector_ok):
-                    raise RuntimeError(f"source record failed: {doc_status}")
+                    # The document status names only the skipped leg. The graph status has the cause.
+                    graph_status = str(receipt["stores"].get("graph") or "")
+                    cause = f" ({graph_status})" if graph_status.startswith("error") else ""
+                    raise RuntimeError(f"source record failed: {doc_status}{cause}")
                 vector_status = receipt["stores"].get("chromadb")
                 if vector_status and str(vector_status).startswith("error"):
                     console.print(
@@ -901,6 +909,7 @@ def extract(
     )
     from opencrab.ontology.extractor import LLMExtractor
     from opencrab.pack.ownership import resolve_write_pack
+    from opencrab.stores._pg_data_dir import check_data_dir
 
     if not api_key:
         api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -938,6 +947,9 @@ def extract(
             console.print(f"[yellow]No files with extensions {extensions} found.[/yellow]")
         return
 
+    if not dry_run:
+        # Before the paid extraction, not at its first write (#947).
+        check_data_dir(sql, graph, doc)
     console.print(f"[cyan]Extracting ontology from {len(files)} file(s)...[/cyan]")
 
     total_nodes = 0

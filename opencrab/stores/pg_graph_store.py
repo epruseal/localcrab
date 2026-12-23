@@ -130,7 +130,7 @@ class PGGraphStore(_SqlGraphStoreBase):
         elif uow is not None:
             cm = uow.connection(write=write)
         else:
-            cm = pack_write(self._engine) if write else self._engine.connect()
+            cm = pack_write(self._engine, schema=self._schema) if write else self._engine.connect()
         with cm as conn:
             yield conn
 
@@ -165,14 +165,15 @@ class PGGraphStore(_SqlGraphStoreBase):
     GRAPH_WRITE_NAMESPACE = 80480
     GRAPH_WRITE_KEY = 1
 
-    def _run_graph_tx(self, callback: Callable[[GraphTx], Any], *, immediate: bool = False, exclusive: bool = False, snapshot_path: Path | None = None) -> Any:
+    def _run_graph_tx(self, callback: Callable[[GraphTx], Any], *, immediate: bool = False, exclusive: bool = False, snapshot_path: Path | None = None, read_only: bool = False) -> Any:
         if immediate or exclusive or snapshot_path is not None:
             raise ValueError("graph transaction options are SQLite-only")
         if self._graph_tx_is_active():
             raise RuntimeError("nested graph transaction is not allowed")
         self._set_graph_tx_active(True)
         try:
-            with self._conn(write=True) as conn:
+            # A read takes the same lock, so it sees no half-written graph. It binds no data directory (#947).
+            with self._conn(write=not read_only) as conn:
                 tx = GraphTx(conn, self._dialect, self._text)
                 tx.execute(
                     "SELECT pg_advisory_xact_lock(:graph_write_namespace, :graph_write_key)",

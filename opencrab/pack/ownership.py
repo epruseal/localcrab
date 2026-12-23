@@ -529,11 +529,11 @@ def _delete_journal_exists(pack_id: str) -> bool:
     SQLite store uses ``_deletion_pending``. Any read error except "no such
     file" propagates.
     """
-    from opencrab.locking import lock_data_dir
+    from opencrab.locking import write_lock_data_dir
     from opencrab.pack.delete_journal import journal_path
 
     try:
-        journal_path(lock_data_dir(), pack_id).lstat()
+        journal_path(write_lock_data_dir(), pack_id).lstat()
     except FileNotFoundError:
         return False
     return True

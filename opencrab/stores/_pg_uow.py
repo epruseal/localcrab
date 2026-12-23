@@ -28,8 +28,9 @@ def common_pg_uow(*stores: Any) -> PgUnitOfWork | None:
 class PgUnitOfWork:
     """한 엔진에서 스레드별 외부 트랜잭션을 관리한다."""
 
-    def __init__(self, engine: Any) -> None:
-        self.engine = engine
+    def __init__(self, engine: Any, *, schema: str | None = None) -> None:
+        """``schema``는 묶을 그래프와 문서 저장소의 스키마다. 데이터 디렉터리의 대조가 쓴다(#947)."""
+        self.engine, self.schema = engine, schema
         self._state = threading.local()
 
     @property
@@ -49,7 +50,7 @@ class PgUnitOfWork:
     @contextlib.contextmanager
     def _begin(self, isolation: str | None, read_only: bool) -> Iterator[Any]:
         if not read_only:
-            with pack_write(self.engine, isolation=isolation) as conn:
+            with pack_write(self.engine, schema=self.schema, isolation=isolation) as conn:
                 yield conn
             return
         with self.engine.begin() as conn:
@@ -126,6 +127,6 @@ class PgUnitOfWork:
             else:
                 yield conn
         else:
-            manager = pack_write(self.engine) if write else self.engine.connect()
+            manager = pack_write(self.engine, schema=self.schema) if write else self.engine.connect()
             with manager as conn:
                 yield conn

@@ -99,7 +99,7 @@ class PgDocStore(_SqlDocStoreBase):
     def _conn(self, write: bool = False):
         uow = getattr(self, "_pg_uow", None)
         cm = uow.connection(write=write) if uow is not None else (
-            pack_write(self._engine) if write else self._engine.connect()
+            pack_write(self._engine, schema=self._schema) if write else self._engine.connect()
         )
         with cm as conn:
             conn.execute(self._text("SET TIME ZONE 'UTC'"))

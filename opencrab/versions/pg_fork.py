@@ -21,9 +21,9 @@ class Reservation(PgUnitOfWork):
 
     def __init__(self, stores: Any, principal: Any, slug: str, source: str, title: str | None,
                  description: str | None) -> None:
-        super().__init__(stores.sql._engine)
+        super().__init__(stores.sql._engine, schema=stores.graph._schema)
         self.stores, self.principal = stores, principal
-        with pack_write(self.engine) as conn:
+        with pack_write(self.engine, schema=self.schema) as conn:
             pg_write.require_layout(conn, stores)
             for candidate in _pack_id_candidates(slug):
                 row = conn.execute(text(
@@ -79,7 +79,7 @@ class Reservation(PgUnitOfWork):
     def finish(self, status: str | None) -> bool:
         """쓰기 전 실패는 예약만 지운다. 쓰기 뒤에는 해당 세대의 상태만 바꾼다."""
         stmt = 'DELETE FROM packs' if status is None else 'UPDATE packs SET status=:status,updated_at=now()'
-        with pack_write(self.engine) as conn:
+        with pack_write(self.engine, schema=self.schema) as conn:
             pg_write.require_layout(conn, self.stores)
             return conn.execute(text(stmt + " WHERE pack_id=:p AND owner_id=:u AND incarnation=:i AND status='creating'"),
                                 {'p': self.pack, 'u': self.principal.user_id, 'i': self.generation,

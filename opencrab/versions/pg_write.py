@@ -68,7 +68,7 @@ def stores_for_call(graph: Any, docs: Any, vec: Any, sql: Any) -> write._Stores:
         raise write._unavailable('stores use different units of work') from exc
     if unit is not None and (unit.active or unit.engine is not graph._engine):
         raise write._unavailable('version writes need a separate transaction')
-    shared = unit or PgUnitOfWork(graph._engine)
+    shared = unit or PgUnitOfWork(graph._engine, schema=graph._schema)
     bound = write._Stores(*(copy.copy(s) for s in stores))
     for store in (bound.graph, bound.docs, bound.vec, bound.sql):
         store._pg_uow = shared

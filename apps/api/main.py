@@ -18,6 +18,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, st
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     AfterValidator,
@@ -47,6 +48,7 @@ from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import close_quietly, write_lock
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
+from opencrab.observability.error_origin import OperatorActionError, type_or_action
 from opencrab.ontology.builder import (
     GRAPH_WRITE_NOT_CONFIRMED,
     OntologyBuilder,
@@ -559,6 +561,12 @@ async def _invalid_request(request: Request, exc: RequestValidationError) -> Res
     return await request_validation_exception_handler(request, RequestValidationError(errors))
 
 
+@app.exception_handler(OperatorActionError)
+async def _operator_must_act(_request: Request, exc: OperatorActionError) -> Response:
+    """The server cannot do this write until its operator acts (#947). The text is a constant of this codebase."""
+    return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"detail": str(exc)})
+
+
 def get_context() -> ApiContext:
     return app.state.context
 
@@ -1013,8 +1021,8 @@ def _write_raised(source: str, exc: Exception) -> HTTPException:
     """
     safe_tool_error(source, exc)
     refused = isinstance(exc, (GraphSchemaMigrationRequired, GraphWriteUnavailable))
-    name = type(exc).__name__
-    return _write_not_confirmed({"graph": f"unavailable ({name})" if refused else f"error: {name}"})
+    return _write_not_confirmed(
+        {"graph": f"unavailable ({type(exc).__name__})" if refused else f"error: {type_or_action(exc)}"})
 
 
 @app.post("/api/nodes")

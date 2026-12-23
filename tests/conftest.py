@@ -114,8 +114,8 @@ def _pg_data_dir_check_off():
     from opencrab.stores import _pg_data_dir
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(_pg_data_dir, "_prepare", lambda engine: None)
-        patch.setattr(_pg_data_dir, "_compare", lambda conn: None)
+        patch.setattr(_pg_data_dir, "_prepare", lambda *_: ())
+        patch.setattr(_pg_data_dir, "_compare", lambda *_: None)
         yield
 
 
