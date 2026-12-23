@@ -402,6 +402,10 @@ DEFECTS = {
 }
 
 
+# 근거 없는 promoted 주장은 근거가 없는 주장이기도 하다(#1090).
+ALSO = {"claim_promoted_without_evidence": {"relation_requirement": 1}}
+
+
 def test_every_check_has_a_positive_control():
     assert set(DEFECTS) | {"rows_without_pack"} == set(audit.CHECKS)
 
@@ -410,16 +414,17 @@ def test_every_check_has_a_positive_control():
 def test_each_defect_raises_only_its_check(world, check):
     """결함 하나는 그 검사만 한 건으로 올린다. 걸친 팩에만 나온다."""
     inject, gate, sample, packs = DEFECTS[check]
+    found = {check: 1} | ALSO.get(check, {})
     inject(world)
     for scope in (None, A, B):
         out = world.audit(scope, json_values=True)
         if scope is not None and scope not in packs:
             assert (out["gate"], _hits(out)) == ("pass", {}), (scope, out)
             continue
-        assert (out["gate"], _hits(out)) == (gate, {check: 1}), (scope, out)
+        assert (out["gate"], _hits(out)) == (gate, found), (scope, out)
         assert out["checks"][check]["samples"] == [sample]
         if scope is None:
-            assert out["packs_with_findings"] == {pack: {check: 1} for pack in packs}
+            assert out["packs_with_findings"] == {pack: found for pack in packs}
 
 
 def test_leftover_document_of_another_pack_is_an_owner_finding(world):
