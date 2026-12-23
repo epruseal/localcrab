@@ -42,6 +42,10 @@ class Requirement:
     def matches(self, relation: str, direction: str, space: str | None) -> bool:
         return direction == self.direction and space == self.space and relation in self.relations
 
+    @property
+    def asks_evidence(self) -> bool:
+        return self.space == "evidence" and self.min > 0
+
     def met_by(self, count: int) -> bool:
         return count >= self.min and (self.max is None or count <= self.max)
 

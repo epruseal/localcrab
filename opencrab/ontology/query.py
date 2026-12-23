@@ -34,6 +34,7 @@ from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import type_or_action
 from opencrab.observability.search_trace import observed, span
 from opencrab.ontology import bm25 as _bm25_mod
+from opencrab.ontology import claim_status as _claim_status
 from opencrab.ontology import leg_failure as _leg_failure
 from opencrab.ontology import result_text as _result_text
 from opencrab.ontology.leg_failure import LegFailedError
@@ -534,6 +535,8 @@ def _collect_parts(
             props = item.get("metadata" if source == "graph" else "properties")
             if parts.props is None and props:
                 parts.props = props
+            labels = (item.get("graph_context") or {}).get("labels") or [None]
+            parts.node_type = parts.node_type or item.get("node_type") or labels[0]
     return collected
 
 
@@ -1702,6 +1705,8 @@ class HybridQuery:
                 origin = _result_text.origin(node_id, parts, node_props, pack_id, QUERY_FIELD_CHAR_LIMIT)
             if origin:
                 metadata[_provenance.KEY] = origin
+            node_type = (parts.node_type if parts is not None else None) or (node_props or {}).get("node_type")
+            _claim_status.show_status(metadata, node_type, node_props)  # #1090
             members = item.get(_FOLDED_MEMBERS) or []
             member_results = [to_result(member) for member in members]
             if members:

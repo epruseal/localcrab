@@ -348,6 +348,12 @@ def _claim_without_evidence(w):
     w.close()
 
 
+def _promoted_without_evidence(w):
+    _claim_without_evidence(w)
+    w.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.status', 'promoted') "
+                   "WHERE node_id = ?", (f"{A}-claim",))
+
+
 def _registry_missing(w):
     w.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (f"{A}-e3",))
 
@@ -378,6 +384,7 @@ DEFECTS = {
     "edge_endpoint_owner_differs": (_edge_owner, "warn", f"{B}-e3", {A, B}),
     "edge_not_in_grammar": (_edge_grammar, "warn", f"{A}-e1 -[supports]-> {A}-e2", {A}),
     "relation_requirement": (_claim_without_evidence, "warn", f"{A}-claim", {A}),
+    "claim_promoted_without_evidence": (_promoted_without_evidence, "warn", f"{A}-claim", {A}),
     "graph_missing": (_graph_missing, "fail", f"{A}-e3", {A}),
     "document_missing": (_document_missing, "fail", f"{A}-e3", {A}),
     "document_type_differs": (_document_type, "fail", f"{A}-e3", {A}),
@@ -395,6 +402,10 @@ DEFECTS = {
 }
 
 
+# 근거 없는 promoted 주장은 근거가 없는 주장이기도 하다(#1090).
+ALSO = {"claim_promoted_without_evidence": {"relation_requirement": 1}}
+
+
 def test_every_check_has_a_positive_control():
     assert set(DEFECTS) | {"rows_without_pack"} == set(audit.CHECKS)
 
@@ -403,16 +414,17 @@ def test_every_check_has_a_positive_control():
 def test_each_defect_raises_only_its_check(world, check):
     """결함 하나는 그 검사만 한 건으로 올린다. 걸친 팩에만 나온다."""
     inject, gate, sample, packs = DEFECTS[check]
+    found = {check: 1} | ALSO.get(check, {})
     inject(world)
     for scope in (None, A, B):
         out = world.audit(scope, json_values=True)
         if scope is not None and scope not in packs:
             assert (out["gate"], _hits(out)) == ("pass", {}), (scope, out)
             continue
-        assert (out["gate"], _hits(out)) == (gate, {check: 1}), (scope, out)
+        assert (out["gate"], _hits(out)) == (gate, found), (scope, out)
         assert out["checks"][check]["samples"] == [sample]
         if scope is None:
-            assert out["packs_with_findings"] == {pack: {check: 1} for pack in packs}
+            assert out["packs_with_findings"] == {pack: found for pack in packs}
 
 
 def test_leftover_document_of_another_pack_is_an_owner_finding(world):
