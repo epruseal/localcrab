@@ -237,7 +237,7 @@ def _unmatched(conn: sqlite3.Connection, pack_id: str, nodes: list[tuple], docum
 # ---------------------------------------------------------------------------
 
 
-@audit.readable_store()
+@admin.readable_store()
 def plan(settings: Any, principal: Principal, pack_id: str, *, unregistered: bool = False,
          accept_untagged: bool = False, as_user: str | None = None) -> Plan:
     """지울 범위와 막는 상태를 읽는다. ``principal``은 명령을 실행한 로컬 사용자다."""

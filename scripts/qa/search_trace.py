@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 
+from opencrab.config import user_path
 from opencrab.observability.search_trace import read_trace, timeline
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path)
+    parser.add_argument("root", type=user_path)
     args = parser.parse_args()
     try:
         print(timeline(read_trace(args.root, expected_mode="ledger"), expected_mode="ledger"))

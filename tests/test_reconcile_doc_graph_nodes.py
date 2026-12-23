@@ -79,6 +79,9 @@ class _FakeGraphStore:
     def upsert_node(self, node_type, node_id, properties, space_id):
         self.upsert_calls.append((node_type, node_id, properties, space_id))
 
+    def close(self):
+        pass
+
 
 class _RejectingGraphStore:
     def inspect_graph_identity(self):

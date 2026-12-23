@@ -122,7 +122,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -222,7 +222,9 @@ class _CallbackError(Exception):
     failure is not a backup failure -- the CLI's ``print`` raising
     ``BrokenPipeError`` after the set was published must not be reported as
     "the backup failed" -- so it is carried past the boundary and re-raised
-    unchanged there.
+    unchanged there. ``_on_step`` belongs to ``backup_sqlite``, which re-raises its failure
+    unchanged. When ``backup_data_dir`` made that call, its own boundary then turns a
+    ``sqlite3.Error`` or an ``OSError`` other than ``TimeoutError`` into ``BackupError``.
     """
 
     def __init__(self, exc: Exception) -> None:
@@ -443,6 +445,11 @@ def backup_sqlite(
     this replaced, which preserved the mode. During the copy the file (and
     the transient ``-journal`` SQLite derives from it) is readable by the
     owner only.
+
+    A failed call removes the destination that it created, so the same call can be repeated
+    (#293). A destination that was already there is refused and stays, and so does a file that
+    replaced the copy during the call. SQLite owns the names ``<dst>-journal`` and ``<dst>-wal``:
+    keep no other file there.
     """
     if not math.isfinite(deadline):
         # A NaN or infinite deadline can never expire; refuse it before the
@@ -454,8 +461,12 @@ def backup_sqlite(
     # OperationalError when the path is a directory or not writable), the
     # copy itself and the final copymode -- reports as BackupError. The
     # deadline (TimeoutError) and the observer's own exception pass through.
+    created: os.stat_result | None = None
+    done = False
     try:
-        os.close(os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        created = os.fstat(fd)
+        os.close(fd)
         # timeout=0 so a contended source returns SQLITE_BUSY to us
         # IMMEDIATELY. The default 5s busy timeout would be spent inside a
         # single sqlite3_backup_step(), and the progress callback -- the only
@@ -515,6 +526,7 @@ def backup_sqlite(
         # whose backups are read by another account configured that on the
         # source.
         shutil.copymode(src, dst)
+        done = True
     except _CallbackError as cf:
         raise cf.exc
     except TimeoutError:
@@ -529,8 +541,13 @@ def backup_sqlite(
         # "believed to have a backup" harm #128 is about.
         raise BackupError(
             f"{src} could not be copied with SQLite's online backup API ({exc}). "
-            "It is not a usable SQLite database; refusing to report a raw copy as a backup."
+            "It may be corrupt or locked by another writer; refusing to report a raw copy as a backup."
         ) from exc
+    finally:
+        if created and not done:
+            with suppress(OSError):  # the failure of the copy is the one to report
+                if os.path.samestat(created, os.lstat(dst)):
+                    os.unlink(dst)
 
 
 def verify_sqlite(path: Path) -> None:
@@ -703,6 +720,22 @@ def _tree_bytes(path: Path) -> int:
     return total
 
 
+def _present(source: Path) -> bool:
+    """Whether a target exists. One that is there but cannot be examined is an error (#294).
+
+    ``Path.exists()`` says False for a link to itself and for a link whose target is gone, at the
+    name or in a folder above it. The set would then be published without that store.
+    """
+    try:
+        source.stat()
+    except OSError as exc:
+        gone = isinstance(exc, (FileNotFoundError, NotADirectoryError))
+        if gone and not any(path.is_symlink() and not path.exists() for path in (source, *source.parents)):
+            return False
+        raise BackupError(f"backup target {source} exists but cannot be examined ({exc})") from exc
+    return True
+
+
 def _estimate_bytes(targets: Iterable[BackupTarget], data_dir: Path) -> int:
     """Rough bytes the set will take: main file plus ``-wal`` for SQLite, tree size otherwise.
 
@@ -714,7 +747,7 @@ def _estimate_bytes(targets: Iterable[BackupTarget], data_dir: Path) -> int:
         if target.kind == "excluded":
             continue
         source = _source_for(target, data_dir)
-        if not source.exists():
+        if not _present(source):
             continue
         if target.kind == "sqlite":
             # SQLite puts the -wal beside the resolved database, not beside a link to it.
@@ -1923,7 +1956,7 @@ def _run_targets(
                 outcome.entries.append(BackupEntry(target.label, "skipped", note="not present"))
             continue
 
-        if not source.exists():
+        if not _present(source):
             outcome.entries.append(BackupEntry(target.label, "skipped", note="not present"))
             continue
 
@@ -2151,22 +2184,25 @@ def _single_mode_settings() -> Any | None:
 
 
 def _main(argv: list[str] | None = None) -> int:
+    from opencrab.config import expand_user_path
+
     parser = argparse.ArgumentParser(
         prog="python -m opencrab.stores.backup",
         description=(
             "Back up the local store directory as one set while the services keep running. "
-            "SQLite files are copied with the online backup API and verified; see the "
+            "SQLite files are copied with the online backup API and each copy must pass "
+            "PRAGMA integrity_check; directories are copied as they are. See the "
             "module docstring and docs/live-backup.md for exactly what is and is not "
             "guaranteed."
         ),
     )
     parser.add_argument(
-        "--data-dir",
+        "--data-dir", type=expand_user_path,
         default=None,
         help="directory to back up (default: LOCAL_DATA_DIR from settings)",
     )
     parser.add_argument(
-        "--to",
+        "--to", type=expand_user_path,
         default=None,
         help=(
             "where to create the backup set (default: alongside the data in five-file mode; "
@@ -2210,12 +2246,15 @@ def _main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "--verify",
+        "--verify", type=expand_user_path,
         default=None,
         metavar="SET_DIR",
         help=(
             "check a published backup set against its MANIFEST.json instead of making "
-            "one: sizes, sha256 and integrity_check. Writes nothing."
+            "one: the listed files exist with the recorded size and sha256, and the store "
+            "databases copied with the online backup API pass integrity_check. Links are only "
+            "checked to be links. SQLite files inside a copied directory (chroma/, docs/) get no "
+            "integrity_check. The manifest itself is trusted. Writes nothing."
         ),
     )
     parser.add_argument(

@@ -192,4 +192,4 @@ def test_unsupported_layout_opens_no_store(env, monkeypatch):
     monkeypatch.setattr(cli, '_versions_principal', lambda: pytest.fail('지원하지 않는 배치에서 등록부를 열었다'))
     out = CliRunner().invoke(cli.main, ['versions', 'migrate', '--pack', PACK, '--input', str(path),
                                         '--plan', str(approved), '--apply'])
-    assert out.exit_code == 1 and json.loads(out.stdout)['error'] == 'unsupported_backend'
+    assert out.exit_code == 2 and json.loads(out.stdout)['error'] == 'unsupported_backend'

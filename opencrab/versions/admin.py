@@ -69,6 +69,15 @@ class AdminError(Exception):
         return {"error": self.error, "detail": self.detail, **self.extra}
 
 
+@contextlib.contextmanager
+def readable_store() -> Iterator[None]:
+    """SQLite의 오류를 거부로 바꾼다. 잠긴 파일, 깨진 파일과 옛 열 구성이 여기에 든다. 오류의 문장은 싣지 않는다."""
+    try:
+        yield
+    except sqlite3.Error as exc:
+        raise AdminError("store_unreadable", type(exc).__name__, RC_UNSUPPORTED) from exc
+
+
 # ---------------------------------------------------------------------------
 # 연결과 잠금
 # ---------------------------------------------------------------------------
@@ -137,8 +146,9 @@ def bound_store(settings: Any) -> Iterator[tuple[Path, tuple[int, int]]]:
     path = single_db_path(settings)
     with contextlib.ExitStack() as stack:
         try:
-            stack.enter_context(hold_single_file(settings))
-        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+            with readable_store():  # 결속이 어긋난 것과 읽지 못한 것을 나눈다(#996).
+                stack.enter_context(hold_single_file(settings))
+        except (ValueError, RuntimeError, OSError) as exc:
             raise AdminError("store_binding_refused", str(exc)) from exc
         st = os.lstat(path)
         yield path, (st.st_dev, st.st_ino)
@@ -1022,6 +1032,7 @@ def _verify_conn(conn: sqlite3.Connection, *, pack: str | None, as_user: str | N
     return out
 
 
+@readable_store()
 def verify_store(settings: Any, *, file: str | None = None, pack: str | None = None,
                  as_user: str | None = None,
                  export: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
