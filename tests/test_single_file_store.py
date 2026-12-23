@@ -19,7 +19,7 @@ import pytest
 import sqlite_vec
 
 from opencrab.pack.ownership import get_pack
-from opencrab.stores._single_file import SharedSqliteFile, is_single_file
+from opencrab.stores._single_file import SharedSqliteFile, is_single_file, unit_of_work_for
 from opencrab.stores.local_graph_store import LocalGraphStore
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.stores.sql_store import SQLStore
@@ -4323,9 +4323,11 @@ def test_precomputed_vector_rejects_mismatched_count_before_write(stores):
     assert _counts(path) == (0, 0, 0)
 
 
-def test_four_stores_commit_and_rollback_together(stores):
+@pytest.mark.parametrize("opened_by", ["file", "stores"])
+def test_four_stores_commit_and_rollback_together(stores, opened_by):
     path, shared, graph, docs, vec = stores
     sql = SQLStore(f"sqlite:///{path}", shared=shared)
+    unit = shared.unit_of_work if opened_by == "file" else lambda: unit_of_work_for(vec, docs, graph, sql)
     try:
         def write():
             graph.upsert_node("Thing", "n1", {"name": "first"}, "concept")
@@ -4339,13 +4341,13 @@ def test_four_stores_commit_and_rollback_together(stores):
                         conn.execute("SELECT count(*) FROM ontology_nodes").fetchone()[0])
 
         with pytest.raises(RuntimeError, match="rollback"):
-            with shared.unit_of_work():
+            with unit():
                 write()
                 assert counts() == (0, 0, 0)
                 raise RuntimeError("rollback")
         assert counts() == (0, 0, 0)
         assert _counts(path)[2] == 0
-        with shared.unit_of_work():
+        with unit():
             write()
         assert counts() == (1, 1, 1)
         assert _counts(path)[2] == 1
@@ -4506,6 +4508,32 @@ def test_close_of_one_store_keeps_the_connection_for_the_others(tmp_path, monkey
     vec.upsert_texts(texts=["a"], ids=["x"], metadatas=[{"pack_id": "p"}])
     vec.close()
     assert shared.all_conns == []
+
+
+def test_unit_of_work_for_is_a_noop_without_a_shared_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    docs = LocalSQLDocStore(str(tmp_path / "doc.db"))
+    vec = SqliteVecStore(str(tmp_path / "vec.db"), embedding_function=_embed, dim=DIM)
+    try:
+        assert docs.shared_file is None
+        assert isinstance(unit_of_work_for(vec, docs), contextlib.nullcontext)
+    finally:
+        docs.close()
+        vec.close()
+
+
+def test_unit_of_work_for_requires_the_same_shared_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    a = SharedSqliteFile(str(tmp_path / "a.db"))
+    b = SharedSqliteFile(str(tmp_path / "b.db"))
+    docs = LocalSQLDocStore(str(tmp_path / "a.db"), shared=a)
+    vec = SqliteVecStore(str(tmp_path / "b.db"), embedding_function=_embed, dim=DIM, shared=b)
+    try:
+        with pytest.raises(RuntimeError, match="shared"):
+            unit_of_work_for(vec, docs)
+    finally:
+        docs.close()
+        vec.close()
 
 
 def test_is_single_file_requires_the_same_shared_file(tmp_path, monkeypatch):
