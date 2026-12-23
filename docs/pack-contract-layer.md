@@ -415,7 +415,7 @@ row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 g
 
 - **옵트인**: `replace_changed` 는 키워드 전용이고 기본값이 False 다. 기본값의 동작은 종전과 같다.
   증분 적재 호출자가 켠다.
-- **경로**: 행마다 `builder.add_edge(..., replace_own=True)` 를 부른다. `add_edge` 는 평소처럼
+- **경로**: 저장된 것과 다른 행마다 `builder.add_edge(..., replace_own=True)` 를 부른다. `add_edge` 는 평소처럼
   `current_principal()`, `authorize`, 스탬프, 끝점 소유 팩 확인, `edge_identity_conflict` 를 거친
   뒤 `upsert_edge` 를 먼저 시도한다. `EdgeIdentityConflict` 가 나면 그때서야 `get_edge_digest` 로
   현재 digest 를 읽고 `update_edge(expected_current_digest=..., owner_pack_id=팩)` 를 부른다.
@@ -884,8 +884,9 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 - 보내지 않은 행도 `applied`에 든다. 건수는 `counters["same"]`과 요약 한 줄에 나온다.
 - 묶음의 읽기가 실패하면 그 묶음을 모두 `add_edge`로 보낸다. 호출자가 연 작업 단위 안이면 예외로 끝나고 그 단위는 커밋되지 않는다.
 - 입력을 읽는 도중 예외로 끝나면 그 묶음에서 앞서 읽은 행도 저장되지 않는다.
-- 묶음 읽기가 없는 그래프 저장소(Neo4j)에는 모든 행을 보낸다.
-- 다시 적재해도 등록부(`ontology_edges`)에서 빠진 행을 채우지 않는다.
+- 묶음을 읽은 뒤 그 묶음을 쓰는 동안 팩이 지워지고 다시 만들어지면, 읽을 때 그대로이던 행은 `ok`로 남는다. 쓰려던 행은 새 팩에 들어가지 않고 `err`다. 다음 묶음은 모두 `err`다. 이 대조는 단일 SQLite에만 있다(#732).
+- 묶음 읽기가 없는 그래프 저장소에는 모든 행을 보낸다.
+- 다시 적재해도 등록부(`ontology_edges`)와 감사 기록에서 빠진 행을 채우지 않는다. 공유 작업 단위가 없는 배치에서 그래프에는 저장됐고 등록부나 감사 쓰기만 실패한 엣지는, 처음에는 `err`이고 다음 적재부터 `ok`다.
 
 `edge_upsert` 감사 행은 그래프가 이번에 저장한 엣지에만 남는다. 남기지 않으면 `add_edge`의 `stores.docs`가 까닭을 적는다.
 

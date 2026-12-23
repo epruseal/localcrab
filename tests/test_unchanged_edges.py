@@ -16,7 +16,7 @@ from contextlib import nullcontext
 
 import pytest
 
-from opencrab.auth import principal_scope
+from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.ontology import builder as builder_module
 from opencrab.pack import load as pack_load
@@ -247,6 +247,46 @@ def test_a_row_with_an_id_that_no_store_takes_does_not_send_the_others(load, mon
                                       {**load.id_map, "\ud800": ("resource", "Document")}, counters=counters)
     assert counts[0] == 2 and sum(counts) == 3 and counters["same"] == 2
     assert {call[4] for call in sent} == {"\ud800"}
+
+
+def test_a_relation_that_no_store_takes_does_not_stop_the_others(load):  # noqa: F811
+    """PostgreSQL은 NUL이 든 글을 받지 못한다. 문법이 먼저 거부하므로 호출자가 연 단위도 커밋된다."""
+    env, rows, counters = load.env, _stored_pair(load), Counter()
+    pg, shared = getattr(env, "uow", None), getattr(env, "shared", None)
+    bad = dict(_edge("e4", "a1", "a3"), label="CI\x00TES")
+    with pg.unit_of_work() if pg else shared_write_unit(env.sql) if shared else nullcontext():
+        assert load.edges([_edge("e3", "a1", "a3")]) == (1, 0, 0)
+        assert load.edges([*rows, bad], counters=counters) == (2, 1, 0)
+    assert counters["same"] == 2 and ("a1", "cites", "a3") in load.live()["edges"]
+
+
+def test_an_edge_of_a_pack_of_another_user_is_not_ok(load):  # noqa: F811
+    env, rows = load.env, _stored_pair(load)
+    if getattr(env, "shared", None) is not None:
+        pytest.skip("single SQLite refuses the pack before the first row")
+    other = Principal(user_id=create_user(env.sql, "other", is_local=False), is_local=False, disabled=False)
+    with principal_scope(other):
+        assert pack_load.load_edges(PACK, load._file(rows), env.builder, dict(load.id_map)) == (0, 0, 2)
+
+
+def test_a_corrupt_edge_is_not_in_the_batch_read(load):  # noqa: F811
+    env = load.env
+    _stored_pair(load)
+    keys = [("a1", "cites", "a2"), ("a2", "cites", "a1"), ("a1", "cites", "absent")]
+    assert set(env.graph.get_edges_with_endpoints(keys)[0]) == set(keys[:2])
+    _set_props(env, "graph_edges", lambda _props: [], from_id="a2", to_id="a1")
+    edges, nodes = env.graph.get_edges_with_endpoints(keys)
+    assert set(edges) == {keys[0]} and set(nodes) == {"a1", "a2"}
+
+
+def test_a_read_only_graph_file_is_not_ok(five):  # noqa: F811
+    """읽기는 되고 쓰기는 실패하는 그래프다."""
+    rows, conn = _stored_pair(five), five.env.graph._conn
+    conn.execute("PRAGMA query_only=ON")
+    try:
+        assert five.edges(rows) == (0, 0, 2)
+    finally:
+        conn.execute("PRAGMA query_only=OFF")
 
 
 def test_a_graph_that_refuses_writes_is_not_ok(load):  # noqa: F811

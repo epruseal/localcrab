@@ -142,6 +142,26 @@ def test_an_unchanged_edge_of_the_new_pack_is_not_counted_as_stored(env, monkeyp
         assert load_edges(env, path) == counts
 
 
+def test_a_new_pack_inside_one_batch_gets_no_row(env, monkeypatch):
+    """The batch read saw the last two edges in the old pack, so they count as stored."""
+    old = _write_jsonl(env.d / "old.jsonl", [edge_row(*pair) for pair in EDGES[1:]])
+    path = _write_jsonl(env.d / "edges.jsonl", [edge_row(*pair) for pair in EDGES])
+    with principal_scope(env.principal):
+        add_ends(env)
+        assert load_edges(env, old) == (2, 0, 0)
+        real = env.builder.add_edge
+
+        def add_edge(*args, **kwargs):
+            monkeypatch.setattr(env.builder, "add_edge", real)
+            new_pack(env)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(env.builder, "add_edge", add_edge)
+        assert load_edges(env, path) == (2, 0, 1)
+        assert edges(env) == set()
+        assert load_edges(env, path) == (3, 0, 0)
+
+
 def test_an_unchanged_edge_of_a_pack_with_a_reserved_deletion_is_an_error(env):
     path = _write_jsonl(env.d / "edges.jsonl", [edge_row(*pair) for pair in EDGES])
     with principal_scope(env.principal):

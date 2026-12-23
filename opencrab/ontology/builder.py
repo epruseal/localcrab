@@ -290,9 +290,10 @@ class OntologyBuilder:
         builder asks the graph whether it holds exactly this write
         (``get_node_digest`` against the ``prepare_node`` digest):
 
-        - held (the commit landed, then the call raised): the doc, audit,
-          registry and vector legs run as usual; ``stores["graph"]`` keeps
-          its "error: ..." status.
+        - held (the commit landed, then the call raised): the doc, registry
+          and vector legs run as usual; ``stores["graph"]`` keeps its
+          "error: ..." status. The audit leg reads ``AUDIT_GRAPH_UNCONFIRMED``
+          and writes no row (#946).
         - not held: those four legs read ``SKIPPED_GRAPH_WRITE_FAILED`` and
           nothing else is written.
         - unknown (the read raised, or the store has no digest read): those
@@ -1202,7 +1203,7 @@ class OntologyBuilder:
         else:
             output["stores"]["docs"] = "unavailable"
 
-        # The loader sends every edge again. An edge that the graph already held is not a change (#504).
+        # An edge that the graph already held is not a change (#504).
         if edge_changed and store_write_succeeded(output["stores"], "graph"):
             record_pack_write(self._sql, pack_id, ingested=True, row=pack_row)
         logger.info("Edge added: %s/%s -[%s]-> %s/%s", from_space, from_id, relation, to_space, to_id)
@@ -1239,7 +1240,8 @@ class OntologyBuilder:
         ``edges``는 ``(from_space, from_id, relation, to_space, to_id, properties)``이고, 답은 같은 순서다. 쓰지
         않는다. ``add_edge``가 여는 단위 안에서 읽으므로, 다시 만들어졌거나 지워지는 중인 팩과 쓸 수 없는
         그래프는 여기서도 걸린다. 참은 ``add_edge``의 검사를 모두 통과한 엣지뿐이다. 확인하지 못하면 거짓이고
-        호출자가 ``add_edge``로 보낸다. 같은 묶음에서 먼저 보낸 엣지의 뒤 행은 호출자가 가린다.
+        호출자가 ``add_edge``로 보낸다. 답은 읽은 때의 것이다. 같은 묶음에서 먼저 보낸 엣지의 뒤 행은 호출자가
+        가린다. 등록부는 보지 않는다. 단일 SQLite의 세대와 삭제 예약은 ``_expected_pack_incarnation``을 줄 때만 견준다.
 
         단위를 열지 못하거나 읽기가 실패하면 모두 거짓이다. 호출자가 연 단위 안이면 예외로 끝난다. 그 단위는
         이미 커밋할 수 없다.
@@ -1248,26 +1250,29 @@ class OntologyBuilder:
 
         unsure = [False] * len(edges)
         read = getattr(self._graph, "get_edges_with_endpoints", None)
-        if not edges or not callable(read):
+        # 문법에 없는 관계는 읽지 않는다. 드라이버가 받지 못하는 글자가 들어 있을 수 있다.
+        keys = [None if is_reserved(from_id) or not validate_edge(from_space, to_space, relation)
+                else (from_id, relation, to_id) for from_space, from_id, relation, to_space, to_id, _props in edges]
+        if not any(keys) or not callable(read):
             return unsure
         principal = current_principal()
         joined = in_open_unit(self._sql)
         try:
             with self._edge_write_unit(pack_id, _expected_pack_incarnation, safe_log=True):
                 authorize(self._sql, principal, pack_id)
-                self._graph._require_write_available()
-                stored, nodes = read((from_id, relation, to_id) for _fs, from_id, relation, _ts, to_id, _p in edges)
+                stored, nodes = read(key for key in keys if key is not None)
         except Exception as exc:  # noqa: BLE001 -- add_edge가 행마다 같은 오류를 정해진 자리에서 낸다.
             if joined:
                 raise
             logger.warning("엣지 묶음 확인 실패 reason=unchanged_edges_unread error_type=%s", type(exc).__name__)
             return unsure
 
-        def unchanged(edge) -> bool:
-            from_space, from_id, relation, to_space, to_id, properties = edge
-            held = stored.get((from_id, relation, to_id))
+        def unchanged(key, properties) -> bool:
+            if key not in stored:
+                return False
+            (from_id, relation, to_id), held = key, stored[key]
             ends = nodes.get(from_id), nodes.get(to_id)
-            if held is None or None in ends or is_reserved(from_id) or not validate_edge(from_space, to_space, relation):
+            if None in ends:
                 return False
             for _node_type, props in ends:
                 if props.get("property_decode_error") or (props.get("pack_id") or pack_id) != pack_id:
@@ -1284,7 +1289,7 @@ class OntologyBuilder:
             except (TypeError, ValueError):
                 return False
 
-        return [unchanged(edge) for edge in edges]
+        return [unchanged(key, edge[5]) for key, edge in zip(keys, edges, strict=True)]
 
 
 # ---------------------------------------------------------------------------
