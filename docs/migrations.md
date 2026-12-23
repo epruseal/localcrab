@@ -329,16 +329,19 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 팩 등록부(#146) 전에 만든 저장소는 팩 id가 등록부에 없어 서비스가 시작을 거부한다. 데이터를 먼저 백업하고 아래 순서로 옮긴다.
 
 1. 로컬 사용자를 만든다. 다섯 파일과 PostgreSQL은 `opencrab init`이다. 단일 SQLite는 `init`을 거부하므로 `opencrab user add NAME --local`이다.
-2. 시작을 거부하는 문장에 나온 id를 **모두** 등록하거나 지운다. 하나라도 남으면 서비스가 뜨지 않는다.
+2. 시작을 거부하는 문장에 나온 id를 **모두** 등록하거나 지운다. 하나라도 남으면 서비스가 뜨지 않는다. 문장은 id를 열 개까지만 보이므로, 더 있으면 처리한 뒤 다시 띄워 나머지를 본다.
    - 살릴 id는 `opencrab packs register PACK_ID --apply`로 하나씩 등록한다. 거부와 할 일은 [팩 계약 계층의 등록 절](pack-contract-layer.md#등록부-밖-팩-id의-등록-1044)에 있다.
-   - 지울 id는 단일 SQLite에서 `opencrab packs delete PACK_ID --unregistered`로 지운다. 다른 배치에는 등록부 밖 id를 지우는 명령이 없다. 등록한 뒤 소유자로 `delete_pack`을 부른다.
+   - 지울 id는 단일 SQLite에서 `opencrab packs delete PACK_ID --unregistered`로 계획을 보고, 같은 명령에 `--apply --plan-sha256 HEX --backup-to DIR`를 더해 지운다. `HEX`는 계획의 `plan_sha256`이다. 다른 배치에는 등록부 밖 id를 지우는 명령이 없다. 등록한 뒤 소유자로 `delete_pack`을 부른다.
+   - 이 문장은 그래프의 id만 알린다. 문서나 벡터에만 남은 id는 서비스를 막지 않지만 그 팩은 보이지 않는다. SQLite 배치에서는 `opencrab packs audit --all`의 `pack_unregistered`로 찾는다.
 3. 서비스를 띄운다.
-4. `pack_id`가 없는 행은 서비스를 막지 않지만 아무에게도 보이지 않는다. `opencrab packs backfill-pack-id`로 그래프의 행에 팩을 준다. SQLite 배치만 받는다. 거부와 한계는 [팩 소속의 역보충](pack-contract-layer.md#팩-소속의-역보충-686)에 있다.
+4. `pack_id`가 없는 행은 서비스를 막지 않지만 아무에게도 보이지 않는다. `opencrab packs backfill-pack-id`로 계획을 보고 `--apply`로 그래프의 행에 팩을 준다. SQLite 배치만 받는다. 거부와 한계는 [팩 소속의 역보충](pack-contract-layer.md#팩-소속의-역보충-686)에 있다.
    - 단일 SQLite는 등록부에 있는 팩만 받는다(`not_registered`). 그 id의 행이 아직 없으면 `packs register`도 `no_content`로 거부한다. MCP 도구 `pack_create`로 그 id의 팩을 먼저 만든다.
    - 다섯 파일은 등록 여부를 보지 않는다. 채운 뒤 새로 생긴 id를 서비스를 다시 띄우기 전에 2번처럼 등록한다.
-   - 경로에서 추론한 이름이 지금의 팩 id 형식(첫 글자는 영문자나 숫자이고 나머지는 영문자, 숫자, `.`, `_`, `-`)에 맞지 않으면 단일 SQLite에서는 이 길로 채울 수 없다. 그 팩을 만들 수 없기 때문이다. 원본을 다시 적재한다.
+   - 경로에서 추론한 이름이 지금의 팩 id 형식(첫 글자는 영문자나 숫자이고 나머지는 영문자, 숫자, `.`, `_`, `-`이며, 마침표가 이어지지 않고 239자를 넘지 않는다)에 맞지 않으면 단일 SQLite에서는 이 길로 채울 수 없다. 그 팩을 만들 수 없기 때문이다. 빈 저장소에 모든 팩의 원본을 다시 적재한다.
 
-없어진 기능도 있다. `migrate_pack_ownership.py`는 문서와 벡터의 소유 팩도 채웠다. 지금의 명령은 그래프만 채운다. 다섯 파일에서는 원래의 적재를 다시 실행해 문서와 벡터를 맞춘다. 단일 SQLite에서 소유 팩이 없는 문서와 벡터를 맞추는 일은 #1082에 있다. PostgreSQL에는 `pack_id`가 없는 행을 제자리에서 채우는 명령이 없다. 팩을 정해 다시 적재한다.
+없어진 기능도 있다. `migrate_pack_ownership.py`는 문서와 벡터의 소유 팩도 채웠다. 지금의 명령은 그래프만 채운다. 다섯 파일에서는 원래의 적재를 다시 실행해 문서와 벡터를 맞춘다. 단일 SQLite에서 소유 팩이 없는 문서와 벡터를 맞추는 일은 #1082에 있다. PostgreSQL에는 `pack_id`가 없는 행을 제자리에서 채우는 명령이 없다. 빈 데이터베이스에 모든 팩의 원본을 다시 적재한다.
+
+쓰던 저장소에 그대로 다시 적재해서는 `pack_id`가 없는 노드가 고쳐지지 않는다. 적재할 노드에는 `pack_id`가 있어 남은 노드와 내용이 다르므로 `node identity conflict`로 거부된다.
 
 ## 10. 배포 절차와 editable 설치
 

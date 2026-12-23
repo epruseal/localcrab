@@ -189,7 +189,9 @@ def test_leftover_content_looks_like_a_taken_id(env, kind, caplog):
     assert_suffixed(taken, "taken")
     assert_suffixed(left, "left")
     assert without_id(taken) == without_id(left)
-    assert [r for r in caplog.records if "'left'" in r.getMessage()]
+    warned = [r.getMessage() for r in caplog.records if "'left'" in r.getMessage()]
+    # A register command refuses an id without content. The warning then names what to do instead (#1044).
+    assert warned and all(("use another id" in text) is (kind == "loader record") for text in warned)
     assert_suffixed(call(env, "pack_create", title="again", pack_id="left"), "left")
     assert get_pack(env.sql, "left") is None
 

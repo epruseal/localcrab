@@ -182,8 +182,9 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
         logger.warning(
             "Pack registry is empty while the graph store is in use. If this "
             "deployment has existing data, its rows have no pack_id and are "
-            "invisible to every user -- see the plan of "
-            "'opencrab packs backfill-pack-id'. This is a "
+            "invisible to every user. On a SQLite layout, see the plan of "
+            "'opencrab packs backfill-pack-id'. On PostgreSQL, load the packs "
+            "again into an empty database. This is a "
             "warning, not the condition this check refuses on -- see its "
             "docstring for why that state cannot be safely refused."
         )

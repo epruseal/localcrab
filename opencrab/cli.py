@@ -576,7 +576,7 @@ def serve(
             startup_graph = make_graph_store(cfg)
             assert_registry_covers_graph(startup_sql, startup_graph)
         except RuntimeError as exc:
-            err_console.print(f"[red]{exc}[/red]")
+            err_console.print(_console_error_text(exc, "red"), soft_wrap=True)
             raise SystemExit(1) from exc
         finally:
             for store in (startup_sql, startup_graph):
@@ -1310,7 +1310,7 @@ def query(
     try:
         assert_registry_covers_graph(sql, graph)
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(_console_error_text(exc, "red"), soft_wrap=True)
         raise SystemExit(1) from exc
 
     space_filter = [s.strip() for s in spaces.split(",")] if spaces else None
@@ -1623,7 +1623,7 @@ def export_neo4j_pack(
     try:
         assert_registry_covers_graph(sql, graph)
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(_console_error_text(exc, "red"), soft_wrap=True)
         raise SystemExit(1) from exc
     scope = read_scope(sql, principal)
     status = export_neo4j_opencrab_ingest(
@@ -1804,7 +1804,7 @@ def packs_list() -> None:
     try:
         assert_registry_covers_graph(sql, graph)
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(_console_error_text(exc, "red"), soft_wrap=True)
         raise SystemExit(1) from exc
     rows = {row["pack_id"]: origin_fields(row, principal.user_id) for row in list_packs_for(sql, principal)}
     registry = [p for p in load_pack_registry(cfg.local_data_dir) if p.pack_id in rows]
@@ -1864,7 +1864,7 @@ def packs_show(pack_id: str) -> None:
     try:
         assert_registry_covers_graph(sql, graph)
     except RuntimeError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(_console_error_text(exc, "red"), soft_wrap=True)
         raise SystemExit(1) from exc
     scope = read_scope(sql, principal)
 
@@ -2621,7 +2621,11 @@ def packs_register(pack_id: str, apply_changes: bool) -> None:
 
     등록부 행만 쓴다. 내용 행은 바꾸지 않는다. 지울 내용이면 packs delete --unregistered를 쓴다.
     """
-    from opencrab.auth import LocalPrincipalRequiredError, require_local_principal
+    from opencrab.auth import (
+        LocalPrincipalDisabledError,
+        LocalPrincipalRequiredError,
+        require_local_principal,
+    )
     from opencrab.config import get_settings
     from opencrab.observability.error_origin import OperatorActionError
     from opencrab.pack.register import register
@@ -2636,10 +2640,13 @@ def packs_register(pack_id: str, apply_changes: bool) -> None:
         result = register(stores, principal, pack_id, data_dir=cfg.local_data_dir, apply=apply_changes)
     except AdminError as exc:
         failure = exc.payload()
+    except LocalPrincipalDisabledError:
+        failure = {"error": "local_principal_disabled",
+                   "detail": "find the user in 'opencrab user list', then run 'opencrab user enable USER_ID'"}
     except LocalPrincipalRequiredError:
         failure = {"error": "local_principal_required"}
     except TimeoutError:
-        failure = {"error": "store_in_use", "detail": "another process holds write.lock; nothing was registered"}
+        failure = {"error": "store_in_use", "detail": "timed out; usually another process holds write.lock"}
     except OperatorActionError:
         raise  # 할 일을 적은 고정 문장이다. _MainGroup이 보여 준다.
     except Exception as exc:  # noqa: BLE001 -- 예외의 문장에는 경로와 설정 값이 있다.

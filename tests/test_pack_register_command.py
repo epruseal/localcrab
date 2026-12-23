@@ -240,7 +240,8 @@ def test_the_owner_searches_and_deletes_a_registered_pack(world):
     graph, docs, vec, sql = world.stores
     with principal_scope(world.principal):
         load.delete_pack(A, graph, docs, vec, sql=sql)
-    assert _reads(world, A) | {"listed": False} == NONE and _reads(world, B) == ALL
+    # 다섯 파일의 삭제는 등록 행을 남긴다.
+    assert _reads(world, A) == NONE | {"listed": world.layout == "five"} and _reads(world, B) == ALL
     assert not any(store.has_pack_rows(A) for store in (graph, docs, vec))
     world.close()
 
@@ -299,6 +300,66 @@ def test_a_refusal_writes_nothing(world, case, apply):
     assert _registry(world) == before and _rows(world) == rows
 
 
+def test_an_id_longer_than_the_registry_column_is_refused(world):
+    """PostgreSQL은 넘친 부분이 공백뿐이면 잘라서 저장한다. 그러면 다른 id가 등록되고 성공으로 끝난다."""
+    longest = "a" * ownership.PACK_ID_COLUMN_LIMIT
+    for name, pack in (("e2", longest + " "), ("e3", longest)):
+        _retag(world, "graph", "graph_nodes", f"node_id = '{B}-{name}'", pack)
+    before = _registry(world)
+    for apply in ([], ["--apply"]):
+        result = _cli(world, longest + " ", *apply)
+        assert result.exit_code == 1 and _out(result)["error"] == "id_too_long"
+    assert _registry(world) == before
+    assert _cli(world, longest, "--apply").exit_code == 0
+    assert (longest, world.user_id, "private", "ready") in _registry(world)
+
+
+def test_an_unavailable_registry_is_refused(world, monkeypatch):
+    """표를 만들지 못한 등록부 저장소에도 엔진이 남아 있어 INSERT가 될 수 있다."""
+    _unregister(world, A)
+    before = _registry(world)
+    world.open()
+    with monkeypatch.context() as patched:
+        patched.setattr(world.ctx["sql"], "_available", False)
+        for apply in (False, True):
+            with pytest.raises(AdminError, match="store_unavailable"):
+                register(_stores(world), world.principal, A, data_dir=str(world.root), apply=apply)
+    world.close()
+    assert _registry(world) == before
+
+
+def test_the_registered_pack_has_an_incarnation_without_the_trigger(tmp_path, monkeypatch):
+    """세대가 없는 팩은 쓰기와 삭제를 받지 않는다. 세대를 넣는 트리거가 없어도 등록한 팩은 세대를 가진다."""
+    w = World("single", tmp_path, monkeypatch).open()
+    w.call("pack_create", title=A, pack_id=A, **_content(A))
+    w.close()
+    _unregister(w, A)
+    w.run("sql", "DROP TRIGGER pack_incarnation_new")
+    result = _cli(w, A, "--apply")
+    assert result.exit_code == 0, result.output
+    [(incarnation,)] = w.run("sql", "SELECT incarnation FROM packs WHERE pack_id = ?", (A,))
+    assert re.fullmatch("[0-9a-f]{32}", incarnation)
+
+
+@pytest.mark.parametrize("layout", ["single", "five"])
+def test_the_local_user_of_the_command(layout, tmp_path, monkeypatch):
+    """실제 인증을 거친다. 사용자가 없는 것과 비활성인 것은 할 일이 다르다."""
+    from opencrab import cli, config
+
+    w = World(layout, tmp_path, monkeypatch).open()
+    w.call("pack_create", title=A, pack_id=A, **_content(A))
+    w.close()
+    _unregister(w, A)
+    monkeypatch.setattr(config, "get_settings", lambda: w.settings)
+    for is_local, disabled, error in ((0, 0, "local_principal_required"), (1, 1, "local_principal_disabled"),
+                                      (1, 0, None)):
+        w.run("sql", "UPDATE users SET is_local = ?, disabled = ? WHERE user_id = ?", (is_local, disabled, w.user_id))
+        result = CliRunner().invoke(cli.main, ["packs", "register", A, "--apply"])
+        assert _out(result).get("error") == error, result.output
+        assert w.user_id not in result.output
+        assert ((A, w.user_id, "private", "ready") in _registry(w)) is (error is None)
+
+
 def test_apply_keeps_the_lock_from_the_check_to_the_row(world, monkeypatch):
     """확인과 INSERT 사이에 다른 쓰기가 끼지 못한다. 계획은 잠그지 않는다."""
     _unregister(world, A)
@@ -333,7 +394,7 @@ def test_a_row_that_another_host_adds_first_is_not_replaced(world, monkeypatch):
     real = ownership._insert_pack
 
     def late(sql, pack_id, owner_id, *args, **kwargs):
-        assert real(sql, pack_id, other, *args, **kwargs)
+        assert real(sql, pack_id, other, *args)
         return real(sql, pack_id, owner_id, *args, **kwargs)
 
     world.open()
@@ -424,6 +485,21 @@ def test_the_schema_of_the_content_belongs_to_this_data_directory(tmp_path, monk
 # ---------------------------------------------------------------------------
 # 안내
 # ---------------------------------------------------------------------------
+
+
+def test_the_refusal_shows_an_odd_id_as_it_is(tmp_path, monkeypatch):
+    """운영자는 거부 문장의 글자를 그대로 등록에 준다. 화면이 표시 문법이나 그림 문자로 바꾸거나 접지 않는다."""
+    from opencrab import cli
+
+    odd = "old[red]:key:" + "x" * 120
+    w = World("single", tmp_path, monkeypatch).open()
+    w.call("pack_create", title=B, pack_id=B, **_content(B))
+    w.close()
+    _retag(w, "graph", "graph_nodes", f"node_id = '{B}-e3'", odd)
+    _cli(w, B)  # 이 배치의 설정과 사용자를 명령에 연결한다
+    for command in (["packs", "list"], ["packs", "show", B], ["query", "anything"]):
+        result = CliRunner().invoke(cli.main, command)
+        assert result.exit_code == 1 and odd in result.output, (command, result.output)
 
 
 def test_every_message_names_a_command_that_exists(tmp_path, monkeypatch, caplog):

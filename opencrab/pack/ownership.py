@@ -419,6 +419,9 @@ def _insert_pack(
         raise
 
 
+_LOADER_RECORD = "the version loader record"
+
+
 class ContentStores(NamedTuple):
     """The stores that hold pack content under a ``pack_id`` tag. ``vec`` is
     None in a context without a vector store, as in ``OntologyBuilder``."""
@@ -437,7 +440,7 @@ def leftover_content(sql: Any, stores: ContentStores, pack_id: str) -> str | Non
     read both document tables whole. A read that fails raises.
     """
     if _loader_build_recorded(sql, pack_id):
-        return "the version loader record"
+        return _LOADER_RECORD
     for name, store in (("the graph", stores.graph), ("a vector table", stores.vec),
                         ("the document store", stores.docs)):
         if store is not None and store.has_pack_rows(pack_id):
@@ -563,6 +566,13 @@ def _claim_pack_id(
                 "pack_id %r has no registry row but a pending delete record holds it; the "
                 "creation treats it as taken.", candidate,
             )
+        return False
+    if where == _LOADER_RECORD:
+        logger.warning(
+            "pack_id %r has no registry row but the version loader record has it; the creation treats it as "
+            "taken. The plan of 'opencrab packs register PACK_ID' tells if content is left to keep. If not, use "
+            "another id, or 'opencrab packs delete PACK_ID --unregistered' on a single SQLite file.", candidate,
+        )
         return False
     if where is not None:
         logger.warning(

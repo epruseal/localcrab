@@ -1533,7 +1533,7 @@ opencrab packs register PACK_ID --apply   # 등록한다
 
 내용은 그래프의 노드와 엣지, 문서와 원문, 벡터에서 찾는다. 셋 가운데 하나에만 있어도 등록한다. id의 형식은 보지 않는다. 시작 거부 문장에 나온 글자 그대로 준다.
 
-**등록은 내용을 고치지 않는다.** 내용이 온전한지도 판정하지 않는다. 어긋난 행은 `packs audit`으로 보고 `packs repair-rows`로 고친다. 숫자로 저장된 태그나 다른 팩과 겹치는 id처럼 `packs delete`를 막는 상태는 등록해도 남는다. 같은 id의 판본 이력과 적재 기록이 남아 있으면 등록한 팩이 이어받는다. 그래서 남은 기록보다 오래된 빌드의 적재는 거부된다.
+**등록은 내용을 고치지 않는다.** 내용이 온전한지도 판정하지 않는다. 어긋난 행은 `packs audit`(SQLite 배치)으로 보고 `packs repair-rows`(단일 SQLite)로 고친다. 숫자로 저장된 태그나 다른 팩과 겹치는 id처럼 `packs delete`를 막는 상태는 등록해도 남는다. 같은 id의 판본 이력과 적재 기록이 남아 있으면 등록한 팩이 이어받는다. 그래서 남은 기록보다 오래된 빌드의 적재는 거부된다.
 
 계획은 등록부와 내용 행을 쓰지 않는다. 저장소는 다른 명령과 같은 방법으로 열고, 이때 없는 표나 색인이 생길 수 있다. 단일 SQLite의 문서 저장소만 만들지 않고 연다.
 
@@ -1542,14 +1542,16 @@ opencrab packs register PACK_ID --apply   # 등록한다
 | `registered` | 이미 등록 행이 있다. `status`가 그 상태다 | `creating`이나 `partial`이면 `packs repair-registry`를 본다 |
 | `deletion_pending` | 끝나지 않은 삭제가 이 id를 붙들고 있다 | 아래 "삭제 기록이 남은 id"를 본다 |
 | `no_content` | 이 id의 내용이 없다. 판본 적재 기록만 남은 id도 그렇다 | 새 팩이면 `pack_create`로 만든다. 적재 기록만 남았으면 단일 SQLite에서는 `packs delete --unregistered`로 지운다. PostgreSQL에는 이 기록만 지우는 명령이 없으므로 다른 id로 만든다 |
-| `store_in_use` | 다른 프로세스가 `write.lock`을 쥐고 있다 | 그 쓰기가 끝난 뒤 다시 한다 |
-| `store_unavailable` | 저장소를 열거나 읽지 못했다 | `opencrab status`로 상태를 본다 |
+| `id_too_long` | id가 등록부의 열(256자)보다 길다 | 등록할 수 없다. 빈 저장소에 짧은 id로 다시 적재한다. 지울 내용이면 단일 SQLite에서는 `packs delete --unregistered`로 지운다 |
+| `store_in_use` | 제한 시간 안에 끝나지 않았다. 대개 다른 프로세스가 `write.lock`을 쥐고 있다 | 그 쓰기가 끝난 뒤 다시 한다 |
+| `store_unavailable` | 저장소를 열거나 읽거나 쓰지 못했다 | `opencrab status`로 상태를 본다 |
 | `local_principal_required` | 로컬 사용자가 없다 | `opencrab init`을 먼저 한다. 단일 SQLite에서는 `opencrab user add NAME --local`이다 |
+| `local_principal_disabled` | 로컬 사용자가 비활성이다 | `opencrab user list`에서 id를 찾아 `opencrab user enable USER_ID`로 켠다 |
 
-거부와 실패는 종료 코드 1이고 등록하지 않는다. 적용은 확인부터 등록까지 `write.lock`을 놓지 않는다. PostgreSQL이 다른 데이터 디렉터리에 묶여 있으면 적용을 거부한다([8절](#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)).
+거부와 실패는 종료 코드 1이다. 거부는 등록 행과 내용 행을 쓰지 않는다. `store_unavailable`로 끝난 적용은 결과가 확정되지 않았을 수 있다. PostgreSQL이 커밋한 뒤 연결이 끊긴 경우가 그렇다. 계획을 다시 불러 `registered`가 나오면 등록된 것이다. 적용은 확인부터 등록까지 `write.lock`을 놓지 않는다. PostgreSQL이 다른 데이터 디렉터리에 묶여 있으면 적용을 거부한다([8절](#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)). 아직 어느 디렉터리에도 묶이지 않은 PostgreSQL은 거부된 적용으로도 지금의 디렉터리에 묶인다. 서비스와 같은 `LOCAL_DATA_DIR`로 실행한다.
 
-**삭제 기록이 남은 id.** 등록 행이 없으면 `delete_pack(resume=True)`도 소유자를 확인하지 못해 거부한다. 이 상태를 푸는 명령은 없다. 내용은 지우다 만 것일 수 있다. 삭제를 시작하기 전의 백업이 있으면 그것을 복원한다. 백업이 없고 기록이 저널 파일(`<LOCAL_DATA_DIR>/delete-pack-journals/`)이면, 남은 내용을 확인하고 그 파일을 다른 곳으로 옮긴 뒤 등록한다. 지울 내용이면 그다음 소유자로 삭제를 처음부터 한다.
+**삭제 기록이 남은 id.** 등록 행이 없으면 `delete_pack(resume=True)`도 소유자를 확인하지 못해 거부한다. 이 상태를 푸는 명령은 없다. 내용은 지우다 만 것일 수 있다. 삭제를 시작하기 전의 백업이 있으면 그것을 복원한다. 백업이 없고 기록이 저널 파일이면, 남은 내용을 확인하고 그 파일을 다른 곳으로 옮긴 뒤 등록한다. 파일은 `<LOCAL_DATA_DIR>/delete-pack-journals/`에 있고 이름은 팩 id의 SHA-256 앞 32자에 `.json`을 붙인 것이다. 앞 32자는 `printf %s 'PACK_ID' | sha256sum | cut -c1-32`로 구한다. 지울 내용이면 그다음 소유자로 삭제를 처음부터 한다.
 
-등록한 팩에는 앵커 노드가 없을 수 있다. `opencrab packs repair-anchors --pack-id PACK_ID`로 만든다. 등록을 취소하는 명령은 없다. 찌꺼기를 잘못 등록했으면 `packs delete`로 등록된 팩으로서 지운다.
+등록한 팩에는 앵커 노드가 없을 수 있다. `opencrab packs repair-anchors --pack-id PACK_ID --apply`로 만든다. 등록을 취소하는 명령은 없다. 찌꺼기를 잘못 등록했으면 단일 SQLite에서는 `packs delete`로 지운다. 다른 배치에서는 소유자로 `delete_pack`을 부른다. 이때 다섯 파일과 판본을 설치하지 않은 PostgreSQL에는 등록 행이 남는다.
 
 시험: `pytest tests/test_pack_register_command.py -q`.

@@ -259,9 +259,8 @@ class TestBackfillPackIds:
 
 # ---------------------------------------------------------------------------
 # resolve_row_pack_id (#146 M P1-1, gate R4: each of the helper's outcomes,
-# directly -- the SAME helper _process (above) and the migration script's
-# node-pack-map builders call, so a divergence between them is structurally
-# impossible)
+# directly -- the SAME helper that the dry-run counts and the frozen plan
+# (inspect_pack_ids) call, so the two cannot disagree)
 # ---------------------------------------------------------------------------
 
 

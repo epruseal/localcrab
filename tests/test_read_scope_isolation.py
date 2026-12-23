@@ -1265,8 +1265,7 @@ class TestStartupCheck:
     def test_edge_only_pack_ids_are_enumerated(self, sql, graph, seeded):
         """An edge can carry a pack_id that appears on no node.
 
-        The migration's registry enumeration unions node and edge pack_ids,
-        so a guard that scans only nodes lets that pack go unregistered --
+        A guard that scans only nodes lets that pack go unregistered --
         after which scoped traversal and export drop the edge, because the
         caller's registry-derived scope cannot contain its pack.
         """

@@ -11,6 +11,7 @@ PostgreSQL이 같은 함수를 쓴다.
 from __future__ import annotations
 
 import contextlib
+import secrets
 from typing import Any
 
 from opencrab.auth import Principal
@@ -33,7 +34,10 @@ def register(stores: Any, principal: Principal, pack_id: str, *, data_dir: str, 
             # 등록부의 INSERT는 접속의 첫 스키마만 대조한다. 내용이 있는 스키마도 이 디렉터리의 것이어야 한다(#947).
             check_data_dir(stores.sql, stores.graph, stores.doc, stores.vector)
         content = _content(stores, pack_id)
-        if apply and not ownership._insert_pack(stores.sql, pack_id, principal.user_id, None, None, None):
+        if apply and not ownership._insert_pack(
+            # 세대를 직접 준다. 세대를 넣는 트리거가 없는 단일 파일에서 세대 없는 팩이 생기지 않는다.
+            stores.sql, pack_id, principal.user_id, None, None, None, incarnation=secrets.token_hex(16),
+        ):
             raise AdminError("registered", "another writer registered the pack id")
     return {"schema": SCHEMA, "mode": "apply" if apply else "plan", "pack_id": pack_id, "content": content,
             "visibility": "private", "registered": apply}
@@ -41,6 +45,11 @@ def register(stores: Any, principal: Principal, pack_id: str, *, data_dir: str, 
 
 def _content(stores: Any, pack_id: str) -> dict[str, bool]:
     """저장소마다 이 id의 행이 있는지. 등록할 수 없으면 이유를 알리고 거부한다."""
+    if not stores.sql.available:
+        raise AdminError("store_unavailable", "the pack registry is not available")
+    if len(pack_id) > ownership.PACK_ID_COLUMN_LIMIT:
+        # PostgreSQL은 넘친 부분이 공백뿐이면 오류 없이 잘라 다른 id로 저장한다.
+        raise AdminError("id_too_long", f"the registry holds ids of {ownership.PACK_ID_COLUMN_LIMIT} characters or fewer")
     row = ownership.get_pack(stores.sql, pack_id)
     if row is not None:
         raise AdminError("registered", "the pack id has a registry row", status=row["status"])

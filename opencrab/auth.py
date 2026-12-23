@@ -588,6 +588,10 @@ class LocalPrincipalRequiredError(RuntimeError):
     """로컬 사용자가 없거나 비활성이다. 저장소를 열거나 조회하지 못한 경우와 구분한다."""
 
 
+class LocalPrincipalDisabledError(LocalPrincipalRequiredError):
+    """로컬 사용자가 있지만 비활성이다. 새로 만들 수 없고 다시 켜야 한다."""
+
+
 def require_local_principal() -> Principal:
     """Return the enabled local-user Principal, or raise with what to do.
 
@@ -671,7 +675,7 @@ def require_local_principal() -> Principal:
         if principal is None:
             raise not_bootstrapped()
         if principal.disabled:
-            raise LocalPrincipalRequiredError(
+            raise LocalPrincipalDisabledError(
                 f"The local user ({principal.user_id}) is disabled. Re-enable it "
                 f"with 'opencrab user enable {principal.user_id}'."
             )
