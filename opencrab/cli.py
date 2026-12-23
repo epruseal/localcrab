@@ -1499,16 +1499,6 @@ def manifest(json_output: bool) -> None:
         impact_table.add_row(cat["id"], cat["name"], cat["question"])
     console.print(impact_table)
 
-    # ReBAC
-    rebac = grammar["rebac"]
-    console.print(
-        Panel(
-            f"[bold]Object types:[/bold] {', '.join(rebac['object_types'])}\n"
-            f"[bold]Permissions:[/bold] {', '.join(rebac['permissions'])}",
-            title="ReBAC",
-        )
-    )
-
 
 # ---------------------------------------------------------------------------
 # media adapters

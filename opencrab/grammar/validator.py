@@ -259,21 +259,6 @@ def validate_metadata_layer(layer: str, attribute: str) -> ValidationResult:
     return ValidationResult(valid=True)
 
 
-def validate_rebac_permission(permission: str) -> ValidationResult:
-    """Check that *permission* is a known ReBAC permission."""
-    from opencrab.grammar.manifest import REBAC_PERMISSIONS
-
-    if permission not in REBAC_PERMISSIONS:
-        return ValidationResult(
-            valid=False,
-            error=(
-                f"Unknown permission '{permission}'. "
-                f"Allowed: {', '.join(REBAC_PERMISSIONS)}."
-            ),
-        )
-    return ValidationResult(valid=True)
-
-
 def validate_node_properties(node_type: str, properties: dict[str, Any]) -> ValidationResult:
     """
     Validate node properties against the Type Schema Registry.
@@ -375,8 +360,6 @@ def describe_grammar() -> dict[str, Any]:
         ACTIVE_METADATA_LAYERS,
         GRAMMAR_VERSION,
         IMPACT_CATEGORIES,
-        REBAC_OBJECT_TYPES,
-        REBAC_PERMISSIONS,
         SPACES,
     )
 
@@ -386,8 +369,4 @@ def describe_grammar() -> dict[str, Any]:
         "meta_edges": META_EDGES,
         "impact_categories": IMPACT_CATEGORIES,
         "active_metadata_layers": ACTIVE_METADATA_LAYERS,
-        "rebac": {
-            "object_types": REBAC_OBJECT_TYPES,
-            "permissions": REBAC_PERMISSIONS,
-        },
     }

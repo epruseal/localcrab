@@ -650,12 +650,12 @@ _BASELINE_SHORT_RESPONSE = {
 
 
 class TestOntologyQueryDescription:
-    """The tool description is searched by ``tool_search`` and read by clients."""
+    """The full description is searched and returned by ``tool_search`` (#531)."""
 
     def _description(self) -> str:
-        from opencrab.mcp.tools import TOOL_SCHEMAS
+        from opencrab.mcp.tools._registry import _REGISTRY
 
-        return TOOL_SCHEMAS["ontology_query"]["description"]
+        return _REGISTRY["ontology_query"].details
 
     def test_description_states_the_pack_family_behavior(self):
         # #585: clients read this description, not the README, so it states the

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.observability.search_trace import decision, observed, span
+from opencrab.ontology.text_cues import without_particles, words_and_names
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +220,20 @@ def _ordered_whole_tokens(text: str) -> list[str]:
     return [m for m in _WHOLE_TOKEN_RE.findall(text) if m not in _STOPWORDS]
 
 
+def _question_words(question: str) -> dict[str, str]:
+    """Map each whole token of ``question`` that a text can hold to the word it counts as.
+
+    A name with a particle and the name alone are one word (#1062). Otherwise a
+    pack with both forms gets two matches for one name.
+    """
+    words = {token: token for token in _whole_tokens(without_particles(question or ""))}
+    for joined, name in words_and_names((question or "").lower()):
+        parts, name_parts = _ordered_whole_tokens(joined), _ordered_whole_tokens(name or "")
+        if parts and name_parts and name_parts[-1] in words:
+            words[parts[-1]] = name_parts[-1]
+    return words
+
+
 def _phrase_at_boundary(phrase: str, text: str) -> bool:
     """#400 제목 보너스 전용: 경계 조건을 더한 원문 substring 판정.
 
@@ -400,6 +415,31 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     return score, unique_matched
 
 
+def score_packs(question: str, packs: list[PackInfo]) -> list[tuple[PackInfo, float, list[str]]]:
+    """Score ``packs`` with ``score_pack`` and return the ones above 0, best first.
+
+    ``choose_packs`` and ``content_pack_list(query=...)`` both use this function,
+    so they give one pack the same score and order. Packs with equal scores are
+    in ``pack_id`` order.
+
+    #1062: a question with particles after its names ("ZX90R에서") is also
+    scored without them, and each pack keeps its better score. This does not
+    happen when the question names a pack that has such a word in its own name:
+    in "AI와 건강" the particle is a part of the title, and a pack "AI" must not win.
+    """
+    scored = [(pack, *score_pack(question, pack)) for pack in packs]
+    joined = {part for token, name in words_and_names(question or "") if name for part in _ordered_whole_tokens(token)[-1:]}
+    if joined and not any(
+        key in matched and joined & _whole_tokens(text or "")
+        for pack, _score, matched in scored
+        for key, text in ((f"pack_id:{pack.pack_id}", pack.pack_id), ("title", pack.title),
+                          (f"source:{pack.source_label}", pack.source_label))
+    ):
+        bare = without_particles(question)
+        scored = [max(entry, (entry[0], *score_pack(bare, entry[0])), key=lambda e: e[1]) for entry in scored]
+    return sorted((entry for entry in scored if entry[1] > 0.0), key=lambda e: (-e[1], e[0].pack_id))
+
+
 def choose_packs(
     question: str,
     packs: list[PackInfo],
@@ -417,13 +457,7 @@ def choose_packs(
         return []
     threshold = _env_min_score() if min_score is None else float(min_score)
 
-    scored: list[tuple[PackInfo, float, list[str]]] = []
-    for pack in packs:
-        score, matched = score_pack(question, pack)
-        if score >= threshold and score > 0.0:
-            scored.append((pack, score, matched))
-    scored.sort(key=lambda item: (-item[1], item[0].pack_id))
-    return scored[: max(1, limit)]
+    return [entry for entry in score_packs(question, packs) if entry[1] >= threshold][: max(1, limit)]
 
 
 # ---------------------------------------------------------------------------
@@ -453,14 +487,13 @@ def _accumulate(
     (§4.3). BM25 히트는 top-level ``pack_id``, FTS 히트는
     ``metadata.pack_id``에 소속 팩이 실려 온다.
     """
-    q_whole = _whole_tokens(question)
+    words = _question_words(question)
     for hit in (*bm25_hits, *fts_hits):
         hit_pid = hit.get("pack_id") or (hit.get("metadata") or {}).get("pack_id")
         text = hit.get("text") or ""
         if hit_pid != pid or not text:
             continue
-        hit_whole = _whole_tokens(text)
-        matched = q_whole & hit_whole
+        matched = {words[token] for token in _whole_tokens(text) if token in words}
         if not matched:
             continue
         pack_hits.setdefault(pid, set()).update(matched)

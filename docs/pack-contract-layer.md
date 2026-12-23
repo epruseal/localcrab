@@ -415,11 +415,11 @@ row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 g
 
 - **옵트인**: `replace_changed` 는 키워드 전용이고 기본값이 False 다. 기본값의 동작은 종전과 같다.
   증분 적재 호출자가 켠다.
-- **경로**: 행마다 `builder.add_edge(..., replace_own=True)` 를 부른다. `add_edge` 는 평소처럼
+- **경로**: 저장된 것과 다른 행마다 `builder.add_edge(..., replace_own=True)` 를 부른다. `add_edge` 는 평소처럼
   `current_principal()`, `authorize`, 스탬프, 끝점 소유 팩 확인, `edge_identity_conflict` 를 거친
   뒤 `upsert_edge` 를 먼저 시도한다. `EdgeIdentityConflict` 가 나면 그때서야 `get_edge_digest` 로
   현재 digest 를 읽고 `update_edge(expected_current_digest=..., owner_pack_id=팩)` 를 부른다.
-  변경 없는 행의 비용은 종전과 같다.
+  변경 없는 행은 `add_edge` 로 보내지 않는다(6-3절, #1078).
 - **CAS 가 지키는 것**: `update_edge` 는 한 트랜잭션 안에서 끝점 타입, 저장된 엣지의 `pack_id` 가
   이 팩인지, 저장된 digest 가 읽은 값과 같은지를 다시 확인한다. 읽은 뒤 쓰기까지의 변경은
   잡지만 실행 시작 시점의 상태를 고정하지는 않는다.
@@ -867,7 +867,7 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 `load_nodes`, `load_nodes_incremental`, `load_edges`는 빌더의 영수증을 `ontology.builder.load_write_failures()`로 읽는다.
 
-- **`ok`**: 필요한 저장소가 모두 성공을 보고했다. 노드는 그래프와 문서, 엣지는 그래프다. 나머지 저장소는 구성하지 않았거나(`unavailable`) 일부러 건너뛴(`skipped`) 때도 통과한다. 엣지의 `docs`는 사본이 아니라 감사 기록이라 `audited`가 정상이다.
+- **`ok`**: 필요한 저장소가 모두 성공을 보고했다. 노드는 그래프와 문서, 엣지는 그래프다. 나머지 저장소는 구성하지 않았거나(`unavailable`) 일부러 건너뛴(`skipped`) 때도 통과한다. 엣지의 `docs`는 사본이 아니라 감사 기록이라 `audited`가 정상이다. 저장된 것과 같은 엣지도 `ok`다.
 - **`err`**: 저장되지 않았거나 확인하지 못했다. 아는 실패, 처음 보는 상태, 영수증에 빠진 저장소, 소유를 읽지 못한 행(`IdentityUnverifiableError`)이 들어간다. 문서 저장소가 `unavailable`인 노드도 `err`다. 입력을 고칠 일이 아니다. 다시 돌리면 낫거나, 손상된 저장 행을 고쳐야 낫는다.
 - **`skip`**: 이 입력으로는 쓰지 않는다. 문법 위반, 예약 id, 다른 팩의 신원, 그 밖의 값 검증 거부다.
 
@@ -876,6 +876,32 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 건너뛴 노드의 표시는 `id_map`의 값에 붙어 있다. 값은 보통의 `(space, node_type)`과 같게 비교되고, `id_map`을 그대로 넘기거나 `dict.update`로 합치면 남는다. 같은 id가 되풀이되면 마지막 값이 남는다. 값을 새 튜플로 만들거나 JSON으로 옮기면 표시를 잃고, 그 엣지는 `err`로 센다.
 
 재현: `pytest tests/test_load_receipts.py -q`.
+
+#### 그대로인 엣지는 다시 쓰지 않는다 (#1078, #946)
+
+`load_edges`는 입력을 `EDGE_BATCH`행씩 모아, `add_edge`와 같은 쓰기 단위 하나에서 그 키의 엣지와 끝점 노드를 읽는다. `add_edge`가 "같은 엣지가 이미 있다"로 끝낼 행은 보내지 않고 `ok`로 센다. 하나라도 다르거나 확인하지 못한 행은 `add_edge`로 보낸다. 판정은 `OntologyBuilder.unchanged_edges()`가 한다.
+
+- 보내지 않은 행도 `applied`에 든다. 건수는 `counters["same"]`과 요약 한 줄에 나온다.
+- 묶음의 읽기가 실패하면 그 묶음을 모두 `add_edge`로 보낸다. 호출자가 연 작업 단위 안이면 예외로 끝나고 그 단위는 커밋되지 않는다.
+- 입력을 읽는 도중 예외로 끝나면 그 묶음에서 앞서 읽은 행도 저장되지 않는다.
+- 묶음을 읽은 뒤 그 묶음을 쓰는 동안 팩이 지워지고 다시 만들어지면, 읽을 때 그대로이던 행은 `ok`로 남는다. 쓰려던 행은 새 팩에 들어가지 않고 `err`다. 다음 묶음은 모두 `err`다. 이 대조는 단일 SQLite에만 있다(#732).
+- 묶음 읽기가 없는 그래프 저장소에는 모든 행을 보낸다.
+- 다시 적재해도 등록부(`ontology_edges`)와 감사 기록에서 빠진 행을 채우지 않는다. 공유 작업 단위가 없는 배치에서 그래프에는 저장됐고 등록부나 감사 쓰기만 실패한 엣지는, 처음에는 `err`이고 다음 적재부터 `ok`다.
+
+`edge_upsert` 감사 행은 그래프가 이번에 저장한 엣지에만 남는다. 남기지 않으면 `add_edge`의 `stores.docs`가 까닭을 적는다.
+
+| 그래프 쓰기의 결과 | 감사 행 | `stores.docs` |
+|---|---|---|
+| 새로 만들었거나 교체했다 | 하나 | `audited` |
+| 같은 엣지가 이미 있다 | 없다 | `skipped (edge unchanged)` |
+| 끝점 노드가 없다 | 없다 | `skipped (missing node)` |
+| 실패했거나 확인하지 못했다 | 없다 | `skipped (graph write not confirmed)` |
+
+- 만들었는지 이미 있었는지를 알려 주지 않는 그래프 저장소의 성공은 감사 행을 남긴다.
+- 그래프가 저장한 뒤 예외를 내면 감사 행이 없다. 다시 보내도 이미 있는 엣지라 남지 않는다.
+- 노드는 그래프 쓰기가 실패했지만 같은 노드가 있어 문서 쓰기를 이어 간 때에만 `node_upsert`를 남기지 않는다. `stores.audit`가 `skipped (graph write not confirmed)`다.
+
+재현: `pytest tests/test_unchanged_edges.py -q`.
 
 #### 엣지의 끝점은 저장소에서 먼저 찾는다 (#1048)
 
@@ -896,6 +922,57 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 - 입력 파일만 보는 `grammar_fit` 게이트는 노드 입력에 없는 끝점을 지금처럼 `missing_endpoint`로 센다.
 
 재현: `pytest tests/test_load_edge_endpoints.py -q`.
+
+### 6-4. 적재의 임베딩은 `write.lock`을 잡기 전에 끝낼 수 있다 (#1058)
+
+적재기는 저장하는 자리에서 임베딩한다. 적재 스크립트가 실행 내내 `write.lock`을 쥐면 임베딩하는 시간만큼 다른 쓰기가 기다린다. `prepared_load`는 임베딩할 글을 먼저 정해 임베딩하고, 그다음에 잠금을 잡고 블록을 실행한다. 블록 안은 지금의 적재와 같다.
+
+```python
+# 1. 저장소를 연다. 아직 write.lock을 잡지 않는다.
+graph, docs, vec, sql = (make(settings) for make in (
+    make_graph_store, make_doc_store, make_vector_store, make_sql_store))
+builder = OntologyBuilder(graph, docs, sql, vec=vec)
+
+with principal_scope(principal):
+    # 2. 없는 팩을 등록한다. 이 잠금은 바로 놓는다. id가 겹치면 create_pack은 접미사를 붙인 다른 id로 등록한다.
+    with write_lock():
+        for p in packs:
+            if get_pack(sql, p.name) is None:
+                p.name = create_pack(sql, principal.user_id, p.name)
+
+    # 3. 임베딩할 글을 정해 임베딩한다(잠금 없음). 4. 잠금을 잡고 팩이 그대로인지 확인한 뒤 블록에 들어간다.
+    inputs = [LoadInput(p.name, p.nodes, p.chunks) for p in packs]
+    with prepared_load(inputs, builder=builder, lock=write_lock):
+        for p in packs:
+            # 5. 라이브 상태를 잠금 안에서 읽는다.
+            live = live_pack_state(p.name, graph, docs, vec)
+            # 6. 지금처럼 적재한다.
+            id_map, applied = {}, set()
+            nodes = load_nodes_incremental(p.name, p.nodes, builder, id_map, live["nodes"], graph, docs,
+                                           live["doc_node_spaces"], vec=vec, sql=sql)
+            load_edges(p.name, p.edges, builder, id_map, applied)
+            chunks = load_chunks_incremental(p.name, p.chunks, vec, docs, live["chunks"], sql=sql)
+            # 7. 팩의 전체 입력으로 한 번 마감한다.
+            incremental_finalize(p.name, graph, docs, vec, live, nodes[5], chunks[5], applied, False,
+                                 count_jsonl(p.nodes), count_jsonl(p.chunks), sql=sql)
+```
+
+모든 팩의 노드를 먼저 쓰고 그다음 엣지로 넘어가는 순서도 된다. `load_nodes`와 `load_chunks`로 처음 적재하는 팩은 `LoadInput(..., incremental=False)`로 적는다. 단일 SQLite 파일이나 임베딩 함수를 잠금 앞에서 여는 다른 절차가 이미 있으면 1을 그것으로 바꾼다.
+
+부르는 쪽이 지킬 것은 다음과 같다.
+
+- **저장소는 앞에서 한 번만 연다.** 블록 안에서 다시 만들면 임베딩 함수 객체가 달라져 준비한 벡터를 모두 쓰지 못한다. 적재기에는 `builder`가 가진 저장소를 그대로 넘긴다. 단일 SQLite는 `write.lock`을 쥔 채 공유 파일을 처음 열 수 없으므로 이 순서가 필요하다.
+- **팩은 앞에서 등록한다.** 등록되지 않았거나 쓸 수 없는 팩은 준비하지 않는다. 오류는 적재기가 낸다.
+- **라이브 상태는 블록 안에서 읽는다.** 앞에서 읽은 `live_pack_state`를 넘기면 준비하는 동안 다른 쓰기가 바꾼 것을 놓친다.
+- **`PackReplacedError`이면 처음부터 다시 한다.** 준비하는 동안 대상 팩의 등록이 지워졌거나, 생겼거나, 같은 id로 다시 만들어졌다. 어느 팩에도 쓰지 않았다. 등록을 남기고 내용만 지우는 삭제(다섯 파일, 판본을 설치하지 않은 PostgreSQL)는 여기에 들지 않고, 적재가 내용을 다시 넣는다. 다섯 파일의 등록 시각은 초 단위라, 만든 팩을 같은 초 안에 지우고 다시 만들면 구별하지 못한다.
+- **잠금의 대기 시간을 넉넉히 준다.** 준비를 마친 뒤 잠금을 얻지 못하면 만든 벡터를 모두 버린다. 긴 적재에는 `lock=lambda: write_lock(timeout=초)`처럼 넘긴다. 열린 쓰기 단위 안에서는 부르지 않는다. 임베딩하는 동안 그 단위의 잠금을 쥐게 된다.
+- **큰 적재는 팩을 나눠 부른다.** 글과 벡터를 블록이 끝날 때까지 메모리에 둔다. `max_bytes`(기본 256 MiB)를 넘으면 남은 글은 잠금 안에서 임베딩한다. 묶음을 넣은 뒤에 재므로 청크 한 묶음(256건)만큼 넘을 수 있고, 준비하는 동안 읽는 팩의 라이브 상태는 세지 않는다. 한 팩의 입력을 조각내면 안 된다. 조각마다 마감하면 다른 조각의 행이 지워진다.
+
+잠금 안에서 임베딩하지 않는 것은 다음이 모두 맞을 때다. 준비한 뒤 저장소와 입력이 바뀌지 않았다. 임베딩이 실패하지 않았다. 글과 벡터가 `max_bytes` 안에 든다. 벡터 저장소가 팩의 벡터 id를 열거할 수 있다. 하나라도 아니면 빠진 글만 잠금 안에서 임베딩한다. 저장된 행, 벡터, 반환한 수는 준비하지 않은 적재와 같다. 실패한 글은 적재기가 잠금 안에서 다시 시도한다. 임베딩이 세 묶음 잇달아 실패하면 서버가 멈춘 것으로 보고 뒤의 팩까지 준비를 그만둔다. 때나 요청의 크기에 따라 실패하는 서버라면 준비한 적재가 더 많은 행을 저장할 수 있다.
+
+임베딩할 글이 있던 실행마다 INFO `write embeddings: pack load texts= failed= seconds= under_lock= reasons=`가 한 줄 남는다. `under_lock`이 0이면 잠금 안에서 임베딩하지 않은 것이다. 이유의 뜻은 [구조 문서](ARCHITECTURE.md#쓰기는-임베딩한-뒤-writelock을-잡는다-331)에 있다.
+
+재현: `pytest tests/test_prepared_load.py -q`.
 
 ### 왜 "세는 집합"과 "지키는 집합"이 다른가
 
@@ -956,7 +1033,7 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 - **식별자.** 디렉터리의 `data-dir-id` 파일과 PostgreSQL의 한 행짜리 표 `write_data_dir`에 같은 임의 값을 둔다. 첫 쓰기가 둘을 만든다. 읽기만 하는 프로세스는 만들지 않는다. 값에 경로나 호스트 이름은 없다. 표는 쓰는 행이 있는 스키마마다 둔다. 접속의 첫 스키마(등록부와 벡터)와 그래프와 문서 저장소의 스키마이고, 보통은 둘 다 `public`이다. 파일의 권한은 umask를 따른다. 디렉터리를 함께 쓰는 프로세스가 모두 읽을 수 있어야 한다.
 - **거부하는 것.** 팩 내용과 등록 행을 바꾸는 트랜잭션이다. 저장소 메서드를 직접 부르는 스크립트도 걸린다. 오류는 `DataDirMismatchError`이고 원인과 명령을 적은 고정 문장을 응답에 싣는다. REST는 503과 같은 문장을 준다. 요청은 옳고, 운영자가 조치해야 끝나는 상태이기 때문이다. `data-dir-id` 파일이 없거나, 깨졌거나, 읽을 수 없어도 거부한다. 표가 없는 데이터베이스로 바뀌면 그때의 쓰기 하나를 거부하고 다음 쓰기가 다시 묶는다.
-- **거부하지 않는 것.** 읽기, 판본 쓰기의 미리보기, 사용자와 토큰, 감사 기록, 과금, 기본 팩의 등록 행, 영향 분석과 레버 모의의 기록, ReBAC 정책, 승인과 워크플로 기록, 판본 설치다. 이것들은 `write.lock`으로 배제하지 않거나, 다른 세션이 없을 때만 돈다. 새 데이터베이스를 채우는 `migrate_sqlite_to_pg.py`는 묶지 않고 쓴다. 이미 다른 디렉터리에 묶인 데이터베이스면 시작할 때 거부한다.
+- **거부하지 않는 것.** 읽기, 판본 쓰기의 미리보기, 사용자와 토큰, 감사 기록, 과금, 기본 팩의 등록 행, 영향 분석과 레버 모의의 기록, 판본 설치다. 이것들은 `write.lock`으로 배제하지 않거나, 다른 세션이 없을 때만 돈다. 새 데이터베이스를 채우는 `migrate_sqlite_to_pg.py`는 묶지 않고 쓴다. 이미 다른 디렉터리에 묶인 데이터베이스면 시작할 때 거부한다.
 - **견주는 디렉터리.** 쓰는 스레드가 쥔 `write.lock`의 디렉터리다. 쥔 잠금이 없으면 `LOCAL_DATA_DIR`이다. 팩 삭제의 잠금과 저널도 같은 디렉터리에 둔다.
 - **새 코드에서.** PostgreSQL의 팩이나 등록 행을 바꾸는 트랜잭션은 `opencrab/stores/_pg_data_dir.py`의 `pack_write`로 연다. 표 이름에 스키마를 직접 적으면 `schema`로 넘긴다. 저장소의 쓰기 연결과 `PgUnitOfWork`는 이미 이 함수를 쓴다.
 
@@ -1270,7 +1347,7 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 
 1. **빌드**: 호출자의 빌더가 `build.Pack`으로 `{nodes,edges,chunks}.jsonl` 3파일을 생성.
 2. **게이트**: `gates.dangling` / `gates.grammar_fit` / `gates.score`로 구조를 검증(호출자가 이 판정 위에 CLI 출력·종료코드를 얹는다).
-3. **적재**: `load`의 함수들로 4스토어에 반영. 재적재 대비 삭제(`delete_pack`), 증분 적재(`load_nodes_incremental`/`load_chunks_incremental`) 경로도 포함.
+3. **적재**: `load`의 함수들로 4스토어에 반영. 재적재 대비 삭제(`delete_pack`), 증분 적재(`load_nodes_incremental`/`load_chunks_incremental`) 경로도 포함. 다른 쓰기를 오래 막지 않으려면 `prepared_load`로 감싼다(6-4절).
 
    **적재 호출자의 계약(#148, #205).** 적재는 인가를 지난다. 진입점에서 `principal_scope(...)`를 열어야 하고(로더는 principal을 스스로 고르지 않는다), 청크 로더 두 개는 등록부 스토어를 **키워드 전용 필수 인자 `sql`**로 받는다. 노드·엣지는 `OntologyBuilder` 안에서 인가되므로 별도 인자가 없다.
 

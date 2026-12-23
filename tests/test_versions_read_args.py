@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 from opencrab.mcp.tools import TOOLS, ToolArgumentError
+from opencrab.mcp.tools._registry import _REGISTRY
 from opencrab.versions import cursor as vcursor
 from opencrab.versions import read_args, read_tx
 from tests import _version_read_cases as cases
@@ -225,7 +226,8 @@ def test_tool_schema_golden():
     schema = entry["inputSchema"]
     assert schema["required"] == []
     assert sorted(schema["properties"]) == sorted(read_args.ARG_NAMES)
-    assert "valid in its period" in entry["description"] and "legal applicability" in entry["description"]
+    details = _REGISTRY["ontology_versions"].details
+    assert "valid in its period" in details and "legal applicability" in details
 
 
 def test_request_limit_admits_full_zone_window():

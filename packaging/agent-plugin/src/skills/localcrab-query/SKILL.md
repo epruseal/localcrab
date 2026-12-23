@@ -24,6 +24,10 @@ searches the current catalog by case-insensitive substring and returns a
 catalog fingerprint (`catalog_version`) for staleness detection; its results
 grant no execution rights.
 
+The descriptions in `tools/list` can be short. When a short description is not
+enough, get the full contract of one tool with
+`tool_search(query="<tool name>", include_schema=true, limit=1)`.
+
 ## Choosing a tool by task
 
 - **Understand the grammar first**: call `ontology_manifest` to get the full

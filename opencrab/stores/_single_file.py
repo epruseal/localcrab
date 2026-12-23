@@ -16,15 +16,21 @@ import sqlite3
 import stat
 import threading
 from collections.abc import Callable, Iterator
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 
-def ascii_identifier(value: str) -> str:
-    return value.translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
+
+def ascii_identifier(value: str) -> str:
+    return value.translate(_ASCII_LOWER)
+
+
+@lru_cache(maxsize=512)
 def _schema_tokens(sql: str) -> tuple[str, ...]:
     tokens = re.findall(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|[a-zA-Z_][a-zA-Z_0-9]*|[^\s]", sql or "")
     result = tuple(token if token.startswith("'") else ascii_identifier(token.strip('"')) for token in tokens)
@@ -173,6 +179,11 @@ ConnHook = Callable[[sqlite3.Connection], None]
 _failed_shared_files: dict[str, set[SharedSqliteFile]] = {}
 _failed_shared_files_lock = threading.RLock()
 _active_units = threading.local()
+
+
+def _schema_version(conn: sqlite3.Connection) -> int:
+    """``main``의 스키마 판 번호. SQLite는 DDL마다 올리고, 다른 연결의 DDL도 여기에 나타난다."""
+    return conn.execute("PRAGMA main.schema_version").fetchone()[0]
 
 
 def sqlite_unit_active() -> bool:
@@ -958,7 +969,8 @@ class SharedSqliteFile:
             raise PackWriteRejectedError("request pack is not validated")
         return requested
 
-    def _require_unshadowed_storage(self, conn) -> None:
+    def _protected_names(self, conn) -> set[str]:
+        """임시 객체가 가리거나 모르는 트리거가 붙으면 안 되는 ``main`` 객체의 이름."""
         from opencrab.stores import _node_bm25_sqlite as nbm
         from opencrab.stores import _source_change_log as changes
         from opencrab.versions.schema import LOADER_TABLE
@@ -986,14 +998,37 @@ class SharedSqliteFile:
             ascii_identifier(row[0]) for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type='index'")
             if ascii_identifier(row[0]).startswith(("idx_nodes_", "idx_edges_", "idx_doc_", "idx_audit_", "idx_pack_", "idx_packs_"))
         )
+        return protected
+
+    def _require_unshadowed_storage(self, conn) -> None:
+        """보호 저장소의 형태가 지원하는 것인지 확인한다. ``main``의 형태는 통과하면 판 번호로 기억한다(#1077).
+
+        같은 연결에서 번호가 그대로면 트리거와 외래 키도 그대로이므로 다시 읽지 않는다. 거부는 기억하지 않는다.
+        DDL을 한 단위의 확인도 기억하지 않는다. 그 DDL을 되돌리면 번호가 앞 값으로 돌아가고, 그 뒤의 다른 DDL이
+        같은 번호를 다시 만든다. 임시 객체와 판본 표의 행은 이 번호에 나타나지 않으므로 매번 읽는다.
+        """
+        version = _schema_version(conn)
+        known = getattr(self.local, "known_shape", None)
+        if known is not None and known[0] is conn and known[1] == version:
+            protected, state = known[2:]
+        else:
+            known, protected, state = None, self._protected_names(conn), None
         for name, kind, table in conn.execute("SELECT name, type, tbl_name FROM temp.sqlite_master"):
             if ascii_identifier(name) in protected or (kind == "trigger" and ascii_identifier(table) in protected):
                 raise PackWriteRejectedError("temporary object shadows protected SQLite storage")
+        from opencrab.stores import _node_bm25_sqlite as nbm
+        from opencrab.stores import _source_change_log as changes
         from opencrab.versions import schema as vschema
 
         # 판본 객체는 전부 있거나 전부 없어야 한다(#808 U1). 일부만 있으면 일반 쓰기도 시작하지 않는다.
-        if vschema.schema_state(conn) == vschema.VersionSchemaState.PARTIAL:
+        if known is None:
+            state = vschema.shape_state(conn)
+        if state == vschema.VersionSchemaState.PARTIAL or (
+            state == vschema.VersionSchemaState.INSTALLED and not vschema.base_rows_present(conn)
+        ):
             raise PackWriteRejectedError("single SQLite version schema is partially installed")
+        if known is not None:
+            return
         expected = {ascii_identifier(ddl.split()[5]): ddl for ddl in nbm.ddl_statements() if ddl.startswith("CREATE TRIGGER")}
         expected.update({ascii_identifier(ddl.split()[2]): ddl for ddl in _PACK_WRITE_TRIGGERS})
         expected.update(vschema.expected_triggers())
@@ -1019,6 +1054,8 @@ class SharedSqliteFile:
                     for row in rows for action in (row[5], row[6])
                 ) and not vschema.is_allowed_cascade(table_name, rows):
                     raise PackWriteRejectedError("unexpected foreign key action on protected SQLite storage")
+        if self.in_unit_of_work and version == self._uow.schema_version:
+            self.local.known_shape = (conn, version, protected, state)
 
     def require_write_layout(self, *, node_indexes: bool, docs=None, graph=None, vec=None) -> None:
         """현재 쓰기 연결에서 로더가 사용하는 객체와 쓰기 분기를 확인한다."""
@@ -1240,6 +1277,8 @@ class SharedSqliteFile:
             prior_delete_operation = self._uow.delete_operation
             self._uow.depth = depth + 1
             try:
+                if depth == 0:
+                    self._uow.schema_version = _schema_version(conn)
                 _active_units.depth = getattr(_active_units, "depth", 0) + 1
                 try:
                     yield conn

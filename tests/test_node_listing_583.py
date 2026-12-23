@@ -588,7 +588,7 @@ def test_schema_of_the_new_arguments():
         "limit": {"type": "integer", "default": 200},
     }
     assert nodes["required"] == edges["required"] == []
-    order_by = nodes["properties"]["order_by"]["description"]
+    order_by = _REGISTRY["ontology_list_nodes"].argument_details["order_by"]
     assert "ISO 8601" in order_by and "last wrote" in order_by
 
 

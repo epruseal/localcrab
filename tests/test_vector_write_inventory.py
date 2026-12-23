@@ -55,6 +55,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/pack/repair.py', 'one', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: 계획과 잠금 안의 확인에 쓰는 SELECT와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/repair.py', 'plan', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: 계획과 잠금 안의 확인에 쓰는 SELECT와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/stores/_single_file.py', '_require_unshadowed_storage', 'vector_sql'): ('398ccb7f2afac8bc', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
+    ('opencrab/stores/_single_file.py', '_schema_version', 'vector_sql'): ('4806ff831cbb51c6', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
     ('opencrab/stores/_single_file.py', '_unit_of_work', 'vector_sql'): ('930a777039908789', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
     ('opencrab/stores/_single_file.py', 'joined_tx', 'vector_sql'): ('74f39223d23adba1', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),
     ('opencrab/stores/_single_file.py', 'new_conn', 'vector_sql'): ('a12cbdaa0ad330c0', 'untouched: shared unit control, registry, journal or schema statement; no vector row write'),

@@ -64,11 +64,8 @@ def _plan_promotion(
     "harness_promotion_apply",
     {
         "description": (
-            "Apply a CrabHarness PromotionPackage to the OpenCrab ontology stores. "
-            "Writes each node and edge, returning receipt_id + receipt_ts per operation. "
-            "If a node or edge is not stored, the result is a tool failure: errors names each "
-            "such item with its reason, and summary counts only the items that the graph confirmed. "
-            "Use dry_run=true to validate grammar and schema without writing."
+            "Write the nodes and edges of a CrabHarness PromotionPackage to the ontology stores. "
+            "dry_run=true only validates it. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -90,6 +87,13 @@ def _plan_promotion(
             "required": ["package"],
         },
     },
+    details=(
+        "Apply a CrabHarness PromotionPackage to the OpenCrab ontology stores. "
+        "Writes each node and edge, returning receipt_id + receipt_ts per operation. "
+        "If a node or edge is not stored, the result is a tool failure: errors names each "
+        "such item with its reason, and summary counts only the items that the graph confirmed. "
+        "Use dry_run=true to validate grammar and schema without writing."
+    ),
     order=15,
     # #150: ADMIN (confirmed design decision, not derived from the handler
     # body alone) -- unlike pack_create/pack_ingest, this writes an arbitrary

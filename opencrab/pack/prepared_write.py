@@ -90,12 +90,14 @@ class WritePlan:
     """계획 함수의 답. ``groups``의 묶음 하나가 임베딩 호출 하나다.
 
     묶음 하나라도 실패하면 아무것도 쓰지 않는 요청은 ``all_or_nothing``이다. 첫 실패 뒤는 임베딩하지 않는다.
+    ``max_bytes``는 팩 적재만 준다(``opencrab.pack.load.prepared_load``).
     """
 
     vector: Any
     groups: Iterable[list[str]] = ()
     generation: PackGeneration = field(default_factory=lambda: PackGeneration(None))
     all_or_nothing: bool = False
+    max_bytes: int | None = None
 
 
 @contextmanager
@@ -110,7 +112,9 @@ def prepared_write(
         try:
             ready = plan()
             if ready is not None:
-                embeddings.prepare(ready.vector, ready.groups, all_or_nothing=ready.all_or_nothing)
+                embeddings.prepare(
+                    ready.vector, ready.groups, all_or_nothing=ready.all_or_nothing, max_bytes=ready.max_bytes,
+                )
         except StoresNotOpenedError as exc:
             assert exc.__cause__ is not None
             raise exc.__cause__  # noqa: B904 -- 저장소를 여는 오류를 그대로 올린다.
@@ -137,8 +141,13 @@ def writable_pack(sql: Any, principal: Any, requested: str | None) -> str | None
     return pack_id
 
 
-def planned_node(graph: Any, principal: Any, pack_id: str, node: Mapping[str, Any]) -> tuple[str, str | None]:
+def planned_node(
+    graph: Any, principal: Any, pack_id: str, node: Mapping[str, Any], *, origin: str = "client", replaces: bool = False,
+) -> tuple[str, str | None]:
     """``OntologyBuilder.add_node``가 이 노드로 임베딩할 글과 그래프가 저장할 지문이다.
+
+    ``origin``은 ``add_node``에 넘길 값이다. ``replaces``는 증분 적재가 저장된 행을 읽고 바꾸는 쓰기다. 저장된
+    내용과 달라도 거부되지 않는다.
 
     빈 글은 임베딩하지 않는다. 지문은 같은 요청의 노드끼리 견줄 때 쓴다. 구하지 못하면 ``None``이다. 쓰기가 거부할 노드면 같은 형의 예외(``ValueError``, ``NodeIdentityConflict``)를 낸다.
     """
@@ -151,9 +160,9 @@ def planned_node(graph: Any, principal: Any, pack_id: str, node: Mapping[str, An
     reject_reserved(node_id)
     props = validate_node_input(
         node.get("properties"), space=space, node_type=node_type,
-        principal=principal, pack_id=pack_id, origin="client",
+        principal=principal, pack_id=pack_id, origin=origin,
     )
-    if node_write_conflicts(graph, node_type, node_id, props, space):
+    if not replaces and node_write_conflicts(graph, node_type, node_id, props, space):
         raise NodeIdentityConflict(f"node identity conflict: {node_id}")
     try:
         digest = prepare_node(node_type, node_id, props, space)[3]

@@ -48,7 +48,7 @@ def _drop_decode_errors(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]
     {
         "description": (
             "Return the full MetaOntology OS grammar: spaces, meta-edges, "
-            "impact categories, active metadata layers, and ReBAC config."
+            "impact categories, and active metadata layers."
         ),
         "inputSchema": {
             "type": "object",
@@ -63,8 +63,8 @@ def ontology_manifest() -> dict[str, Any]:
     """
     Return the full MetaOntology OS grammar.
 
-    Includes spaces, meta-edges, impact categories, active metadata
-    layers, and ReBAC configuration.
+    Includes spaces, meta-edges, impact categories, and active metadata
+    layers.
     """
     from opencrab.grammar.validator import describe_grammar
 
@@ -383,17 +383,8 @@ def ontology_add_edge(
     "ontology_get_node",
     {
         "description": (
-            "Fetch a single node by node_id regardless of type or space. "
-            "Suppose the row is readable in scope but its stored properties fail to "
-            "decode. Then found stays true and the response adds "
-            "property_decode_error=true at the top level. Its properties are not "
-            "trustworthy. For a row so broken that its ownership cannot be read, "
-            "the tool answers found=false, as for an absent node. (#428) "
-            "For a version revision id the response adds version_ref: the version, its "
-            "logical target, epoch, known_seq, the latest recorded state that used this "
-            "revision, current_use and closed_by. For a logical target id it adds "
-            "version_axis (valid or event); read versions with ontology_versions. Both "
-            "fields appear only when version rows exist. (#841)"
+            "Fetch one node by node_id, whatever its type or space. For a version revision id "
+            "the response adds its version. Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
@@ -403,6 +394,19 @@ def ontology_add_edge(
             "required": ["node_id"],
         },
     },
+    details=(
+        "Fetch a single node by node_id regardless of type or space. "
+        "Suppose the row is readable in scope but its stored properties fail to "
+        "decode. Then found stays true and the response adds "
+        "property_decode_error=true at the top level. Its properties are not "
+        "trustworthy. For a row so broken that its ownership cannot be read, "
+        "the tool answers found=false, as for an absent node. (#428) "
+        "For a version revision id the response adds version_ref: the version, its "
+        "logical target, epoch, known_seq, the latest recorded state that used this "
+        "revision, current_use and closed_by. For a logical target id it adds "
+        "version_axis (valid or event); read versions with ontology_versions. Both "
+        "fields appear only when version rows exist. (#841)"
+    ),
     order=4,
     access=AccessTier.READ,
 )
@@ -500,23 +504,10 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
     "ontology_list_nodes",
     {
         "description": (
-            "List nodes, optionally filtered by space and/or pack_id. Always lists from the "
-            "graph store, whether or not pack_id is given (issue #55: this used to fall back "
-            "to a separate doc store without pack_id, which could disagree with "
-            "ontology_get_node -- both now read the same store). `total` in the response is "
-            "the TRUE count of all matching nodes -- it is NOT capped by `limit` and can be "
-            "larger than the number of `nodes` actually returned. If `total` exceeds "
-            "len(nodes), the response omits some matching rows. `limit` may have cut the "
-            "page. A larger `limit` may then return more rows, but extra rows it fetches "
-            "can be corrupt too, and the tool withholds those. Alternatively the tool "
-            "withheld corrupt rows (see `property_decode_error_count`). A larger `limit` "
-            "never returns those. Concurrent writes can also make them differ. Rows are ordered by node id unless order_by is given. Useful for inspecting a pack's contents after ingest. "
-            "Version revision nodes (ids starting with vrev:) are left out of the rows and of "
-            "total, so content_pack_list node_count can be larger; read versions with "
-            "ontology_versions or ontology_get_node (#841). "
-            "order_by and where read property values exactly, without a search, and apply "
-            "before limit: the 10 latest records are order_by plus limit 10. "
-        ) + _DECODE_ERROR_NOTE,
+            "List and count nodes by space, pack or exact property values. order_by sorts by a "
+            "property before limit: the 10 latest records are order_by plus limit 10. total "
+            "counts all matching nodes. Details: tool_search."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -532,9 +523,8 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
                 "where": {
                     "type": ["object", "null"],
                     "description": (
-                        "Property names and values that must all be equal, for example "
-                        "{\"node_type\": \"LogEntry\", \"channel\": \"a\"}. The type counts: "
-                        "1 is not \"1\"."
+                        "Property names and values that must all be equal: {\"node_type\": "
+                        "\"LogEntry\"}. The type counts: 1 is not \"1\"."
                     ),
                     "additionalProperties": {"type": ["string", "number", "boolean"]},
                     "maxProperties": 20,
@@ -542,10 +532,8 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
                 "order_by": {
                     "type": ["string", "null"],
                     "description": (
-                        "Property to sort by. Text sorts as text, so dates are in time order "
-                        "only when all have one format like ISO 8601. $updated_at is the time "
-                        "this store last wrote the node, not the time of the record. "
-                        "Nodes without a value come last."
+                        "Property to sort by. Text dates need one format. $updated_at is the "
+                        "time of the last write, not of the record."
                     ),
                 },
                 "direction": {
@@ -563,19 +551,54 @@ def _family_fields(pack_family: str | None, warnings: list[Any]) -> dict[str, An
                 "limit": {
                     "type": "integer",
                     "description": (
-                        "Maximum number of `nodes` rows returned (default 100). Does NOT cap "
-                        "`total`, which is the full match count regardless of `limit`, whether "
-                        "or not pack_id is given. 0 or negative values are not an error -- they "
-                        "return an empty `nodes` page (issue #120). This server does not "
-                        "validate `limit` against this schema before calling the handler, so a "
-                        "negative value is never rejected outright; it is simply defined to "
-                        "mean 'no rows'."
+                        "Maximum number of `nodes` rows returned (default 100). Does not cap "
+                        "`total`."
                     ),
                     "default": 100,
                 },
             },
             "required": [],
         },
+    },
+    details=(
+        "List nodes, optionally filtered by space and/or pack_id. Always lists from the "
+        "graph store, whether or not pack_id is given (issue #55: this used to fall back "
+        "to a separate doc store without pack_id, which could disagree with "
+        "ontology_get_node -- both now read the same store). `total` in the response is "
+        "the TRUE count of all matching nodes -- it is NOT capped by `limit` and can be "
+        "larger than the number of `nodes` actually returned. If `total` exceeds "
+        "len(nodes), the response omits some matching rows. `limit` may have cut the "
+        "page. A larger `limit` may then return more rows, but extra rows it fetches "
+        "can be corrupt too, and the tool withholds those. Alternatively the tool "
+        "withheld corrupt rows (see `property_decode_error_count`). A larger `limit` "
+        "never returns those. Concurrent writes can also make them differ. Rows are ordered by node id unless order_by is given. Useful for inspecting a pack's contents after ingest. "
+        "Version revision nodes (ids starting with vrev:) are left out of the rows and of "
+        "total, so content_pack_list node_count can be larger; read versions with "
+        "ontology_versions or ontology_get_node (#841). "
+        "order_by and where read property values exactly, without a search, and apply "
+        "before limit: the 10 latest records are order_by plus limit 10. "
+    ) + _DECODE_ERROR_NOTE,
+    argument_details={
+        "where": (
+            "Property names and values that must all be equal, for example "
+            "{\"node_type\": \"LogEntry\", \"channel\": \"a\"}. The type counts: "
+            "1 is not \"1\"."
+        ),
+        "order_by": (
+            "Property to sort by. Text sorts as text, so dates are in time order "
+            "only when all have one format like ISO 8601. $updated_at is the time "
+            "this store last wrote the node, not the time of the record. "
+            "Nodes without a value come last."
+        ),
+        "limit": (
+            "Maximum number of `nodes` rows returned (default 100). Does NOT cap "
+            "`total`, which is the full match count regardless of `limit`, whether "
+            "or not pack_id is given. 0 or negative values are not an error -- they "
+            "return an empty `nodes` page (issue #120). This server does not "
+            "validate `limit` against this schema before calling the handler, so a "
+            "negative value is never rejected outright; it is simply defined to "
+            "mean 'no rows'."
+        ),
     },
     order=5,
     access=AccessTier.READ,
@@ -739,12 +762,10 @@ def ontology_list_nodes(
     "ontology_list_edges",
     {
         "description": (
-            "List edges, optionally filtered by pack_id. "
-            "Useful for inspecting graph relationships after ingest. "
-            "Edges are ordered by source id, relation and target id. total is the number of "
-            "returned edges; truncated is true when more edges exist. "
-            "An edge with a version revision (vrev:) at either end is left out (#841). "
-        ) + _DECODE_ERROR_NOTE,
+            "List edges, optionally of one pack, ordered by source id, relation and target id. "
+            "total is the number of returned edges; truncated is true when more edges exist. "
+            "Details: tool_search."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -768,6 +789,13 @@ def ontology_list_nodes(
             "required": [],
         },
     },
+    details=(
+        "List edges, optionally filtered by pack_id. "
+        "Useful for inspecting graph relationships after ingest. "
+        "Edges are ordered by source id, relation and target id. total is the number of "
+        "returned edges; truncated is true when more edges exist. "
+        "An edge with a version revision (vrev:) at either end is left out (#841). "
+    ) + _DECODE_ERROR_NOTE,
     order=6,
     access=AccessTier.READ,
 )

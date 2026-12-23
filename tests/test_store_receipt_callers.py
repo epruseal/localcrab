@@ -310,8 +310,6 @@ def _run_seed(monkeypatch, tmp_path, *, add_node_receipt, add_edge_receipt):
             "opencrab.ontology.builder.OntologyBuilder", return_value=fake_builder
         ), patch(
             "opencrab.ontology.query.HybridQuery"
-        ), patch(
-            "opencrab.ontology.rebac.ReBACEngine"
         ):
             seed_mod.seed()
     finally:

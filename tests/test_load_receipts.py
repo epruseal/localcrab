@@ -265,10 +265,10 @@ def test_an_edge_to_a_node_whose_owner_was_not_read_stays_err(load, mode, monkey
 def test_a_separate_failure_is_not_hidden_by_a_skipped_node(load, monkeypatch):
     assert load.nodes([_node("a1"), _bad("bad")]) == (1, 1, 0)
 
-    def fail(*_args, **_kwargs):
-        raise OSError("injected")
+    def fail(stores):
+        stores["docs"] = "error: OSError"
 
-    monkeypatch.setattr(load.env.docs, "log_event", fail)
+    _change_receipts(monkeypatch, load.env.builder, "add_edge", fail)
     assert load.edges([_edge("e1", "a1", "bad")]) == (0, 0, 1)
 
 
