@@ -482,7 +482,7 @@ def test_a_stored_promoted_claim_keeps_its_version_writes(dep):
 
     [first] = record(_version("promoted", "promoted"), "loader")["items"]
     assert record(_version("promoted", "promoted"), "mcp")["items"][0]["result"] == "unchanged"
-    later = law_item(version_key="rev2", body="다음 본문", valid_from="2027-01-01")
+    later = law_item(version_key="rev2", body="다음 본문", jurisdiction="US")
     later["target"] = _version("promoted", None)["items"][0]["target"]
     later["content"] |= {"node_type": "Claim", "properties": {"statement": "x"}}
     preview = record(batch(later, dry_run=True), "mcp")["items"][0]
