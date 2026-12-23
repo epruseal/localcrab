@@ -27,6 +27,7 @@ from tests.test_issue1033_incoming_edge_index import root as root  # noqa: PLC04
 from tests.test_store_bootstrap_lock_timeout_578 import _Holder
 
 BEFORE = datetime(2001, 6, 1, tzinfo=UTC)
+PAUSE = audit_prune.PAUSE  # 고정물이 0으로 바꾸기 전의 값
 KEPT = ("query", "api_meter", "ingest", "pack_load_start", "pack_load_end")
 
 
@@ -224,7 +225,7 @@ def test_other_writers_get_the_lock_between_the_batches(store, monkeypatch):
     monkeypatch.setattr(audit_prune.time, "sleep", pausing)
     assert store.run("--apply")["deleted"] == 14
     assert held == [True] * 6 and [row for row in paused if row[0] == 0.15] == [(0.15, True)] * 2
-    assert audit_prune.PAUSE > 0.1  # 기다리는 쓰기는 0.1초마다 다시 시도한다.
+    assert PAUSE > 0.1  # 기다리는 쓰기는 0.1초마다 다시 시도한다.
 
 
 @pytest.mark.parametrize("store", ["five", "single"], indirect=True)
@@ -291,7 +292,7 @@ def test_the_size_is_near_the_pages_that_become_empty(tmp_path, monkeypatch, sub
         finally:
             get_settings.cache_clear()
         freed = (conn.execute("PRAGMA freelist_count").fetchone()[0] - empty) * size
-    assert 0.8 < told / freed < 1.25, (told, freed)
+    assert 0.9 < told / freed < 1.1, (told, freed)
     assert path.stat().st_size >= whole  # 파일은 줄지 않는다.
 
 
