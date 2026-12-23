@@ -1402,8 +1402,8 @@ def _start_single_file_delete(shared, sql, principal, pack_name: str, data_dir: 
     return journal
 
 
-def _single_file_delete_owner(conn, raw):
-    """참조 행의 팩 태그를 엄격히 읽고 등록된 팩의 예약을 확인한다."""
+def _single_file_delete_owner(conn, raw, *, unregistered=False):
+    """참조 행의 팩 태그를 엄격히 읽고 등록된 팩의 예약을 확인한다. ``unregistered``면 등록 행이 없는 팩도 받는다."""
     from opencrab.stores._graph_common import decode_properties
 
     props, corrupt = decode_properties(raw)
@@ -1415,6 +1415,8 @@ def _single_file_delete_owner(conn, raw):
     if not isinstance(owner, str):
         raise RuntimeError("delete reference pack identity is invalid")
     row = conn.execute("SELECT incarnation FROM packs WHERE pack_id=?", (owner,)).fetchone()
+    if row is None and unregistered:
+        return owner, None
     if row is None or not row[0]:
         raise RuntimeError("delete reference pack incarnation is missing")
     return owner, str(row[0])
@@ -1527,8 +1529,8 @@ def _single_file_delete_history_references(conn, pack_name, current_scope, incar
                 raise delete_journal.DeletePackJournalConflict("historical twin lacks current authority")
 
 
-def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False):
-    """같은 트랜잭션에서 대상과 정확한 참조 키를 고정한다."""
+def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False, unregistered=False):
+    """같은 트랜잭션에서 대상과 정확한 참조 키를 고정한다. ``unregistered``는 등록부 밖 id의 회수다(#179)."""
     from opencrab.stores._graph_common import decode_properties
 
     for table, column, keys in (
@@ -1574,7 +1576,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
         node_row = conn.execute(
             "SELECT properties FROM graph_nodes WHERE node_type=? AND node_id=?", (node_type, node_id)
         ).fetchone()
-        identity = _single_file_delete_owner(conn, node_row[0]) if node_row is not None else None
+        identity = _single_file_delete_owner(conn, node_row[0], unregistered=unregistered) if node_row is not None else None
         if identity is None or identity[0] != pack_name:
             raise RuntimeError("delete node owner differs")
         edge_rows = conn.execute(
@@ -1593,7 +1595,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
     for raw in references:
         if raw is None:
             raise RuntimeError("delete reference properties are invalid")
-        identity = _single_file_delete_owner(conn, raw)
+        identity = _single_file_delete_owner(conn, raw, unregistered=unregistered)
         if identity is None or identity[0] == pack_name:
             continue
         pending = conn.execute(
@@ -1607,7 +1609,8 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
     )} - twins
     for space, node_id in extras:
         row = conn.execute("SELECT properties FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
-        identity = _single_file_delete_owner(conn, row[0]) if row is not None and row[0] is not None else None
+        identity = (_single_file_delete_owner(conn, row[0], unregistered=unregistered)
+                    if row is not None and row[0] is not None else None)
         if identity is None or identity[0] != pack_name:
             raise RuntimeError("delete document owner differs")
     source_pred = _doc_owner_pred(docs._dialect)
@@ -1918,7 +1921,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         shared.validate_delete_operation(pack_name, journal["incarnation"], journal["operation_id"])
         if not all((graph.available, docs.available, vec.available)):
             raise RuntimeError("delete store is unavailable")
-        scope = _single_file_delete_scope(conn, pack_name, graph, docs, vec, **({"atomic": True} if atomic else {}))
+        scope = _single_file_delete_scope(conn, pack_name, graph, docs, vec,
+                                          **({"atomic": True, "unregistered": unregistered} if atomic else {}))
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pack_delete_active'"
         ).fetchone():
@@ -1971,7 +1975,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
                 params = key[:2] if kind == "nodes" else key
                 if conn.execute(query, params).fetchone() is not None:
                     raise RuntimeError("pack deletion has remaining records")
-        remaining = _single_file_delete_scope(conn, pack_name, graph, docs, vec, **({"atomic": True} if atomic else {}))
+        remaining = _single_file_delete_scope(conn, pack_name, graph, docs, vec,
+                                          **({"atomic": True, "unregistered": unregistered} if atomic else {}))
         if any(remaining[kind] for kind in ("nodes", "doc_extras", "sources", "vectors", *(('edges',) if atomic else ()))):
             raise RuntimeError("pack deletion left owned records")
         result = [len(scope["doc_extras"]) + len(scope["nodes"]), len(scope["sources"]), len(scope["vectors"])]

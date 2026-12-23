@@ -102,11 +102,12 @@ class _RowDigests:
         return hashlib.sha256(b"".join(sorted(self.rows))).hexdigest()
 
 
-def _scope(conn: sqlite3.Connection, table: str, pack_id: str) -> dict[str, list]:
+def _scope(conn: sqlite3.Connection, table: str, pack_id: str, *, unregistered: bool) -> dict[str, list]:
     """삭제가 쓰는 범위 함수를 저장소 객체 없이 부른다. SELECT만 한다."""
     reader = SimpleNamespace(_dialect=SQLITE, _table=lambda name: name,
                              _fetch_all=lambda sql, params: conn.execute(sql, params).fetchall())
-    return load._single_file_delete_scope(conn, pack_id, reader, reader, SimpleNamespace(_table=table), atomic=True)
+    return load._single_file_delete_scope(conn, pack_id, reader, reader, SimpleNamespace(_table=table), atomic=True,
+                                          unregistered=unregistered)
 
 
 def _survey(conn: sqlite3.Connection, table: str, pack_id: str, scope: dict[str, list], *, unregistered: bool,
@@ -256,7 +257,7 @@ def plan(settings: Any, principal: Principal, pack_id: str, *, unregistered: boo
                     "is_fork": row["forked_from"] is not None}
         early = _unfinished_deletion(conn, path, pack_id)
         try:
-            scope = _scope(conn, table, pack_id)
+            scope = _scope(conn, table, pack_id, unregistered=unregistered)
             load._refuse_other_vector_collections(conn, table, pack_id)
             survey = _survey(conn, table, pack_id, scope, unregistered=unregistered, accept_untagged=accept_untagged)
         except RuntimeError as exc:  # 삭제의 범위 함수가 거부했다. 문장은 고정된 영문이고 값이 없다.

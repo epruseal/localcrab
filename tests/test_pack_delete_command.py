@@ -69,6 +69,10 @@ def _apply(world: World, plan: delete_plan.Plan, sha: str | None = None) -> dict
         world.close()
 
 
+def _node_count(world: World, pack: str) -> int:
+    return world.run("graph", "SELECT count(*) FROM graph_nodes WHERE json_extract(properties, '$.pack_id') = ?", (pack,))[0][0]
+
+
 def _reasons(plan: delete_plan.Plan) -> dict[str, int]:
     return {entry["reason"]: entry.get("count", 0) for entry in plan.survey.blocked}
 
@@ -83,8 +87,8 @@ def _reads(world: World, pack: str) -> dict[str, Any]:
         found = json.dumps(tools.ontology_query(question=f"{pack} e1"), default=str)
         node = tools.ontology_get_node(node_id=f"{pack}-e1")
         nodes = json.dumps(tools.ontology_list_nodes(limit=200), default=str)
-    return {"listed": pack in listed, "query": f'"{pack}-' in found, "node": f'"{pack}-e1"' in json.dumps(node)
-            and not node.get("error"), "nodes": f'"{pack}-' in nodes,
+    return {"listed": pack in listed, "query": f'"{pack}-' in found, "node": node["found"],
+            "nodes": f'"{pack}-' in nodes,
             "source": world.ctx["mongo"].get_source(f"{pack}-src") is not None}
 
 
@@ -122,8 +126,8 @@ def test_plan_reads_only_and_apply_deletes_that_pack(world):
     assert public["blocked"] == [] and public["registered"] is True and public["forks"] == 0
     assert public["pack"] == {"status": "ready", "visibility": "private", "is_default": False, "is_fork": False}
     counts = public["deletes"]
-    # 앵커와 노드 넷, 원문 노드 하나. 노드 id로 쓸 수 없는 원문은 원문과 벡터만 있다.
-    assert (counts["nodes"], counts["node_documents"], counts["edges"], counts["sources"]) == (6, 6, 2, 3), counts
+    # 앵커, 노드 넷과 본문 노드 둘. 노드 id로 쓸 수 없게 긴 원문은 원문과 벡터만 있다.
+    assert (counts["nodes"], counts["node_documents"], counts["edges"], counts["sources"]) == (7, 7, 2, 2), counts
     out = _apply(world, plan)
     assert out["ok"] is True and out["mode"] == "apply" and os.path.isdir(out["backup"])
     assert SECRET not in json.dumps(out) + json.dumps(public)
@@ -202,8 +206,7 @@ def test_versions_go_with_the_pack_and_a_fork_stays(world):
     assert world.run("sql", "SELECT count(*) FROM versions WHERE pack_id = ?", (A,)) == [(0,)]
     assert _hits(world.audit()) == {}
     world.open()
-    assert world.call("content_pack_list")["packs"] and world.ctx["neo4j"].count_nodes([fork]) == plan.survey.deletes[
-        "nodes"]
+    assert world.call("content_pack_list")["packs"] and _node_count(world, fork) == plan.survey.deletes["nodes"]
 
 
 def _edge_of_other(world: World, target: str = NODE) -> None:
@@ -317,7 +320,7 @@ def test_a_document_without_an_owner_goes_with_its_node(world):
     """노드의 문서 행에 팩 태그가 없는 것은 다른 팩의 근거가 아니다. 노드와 함께 지운다."""
     world.run("docs", "UPDATE doc_nodes SET properties = json_remove(properties, '$.pack_id') WHERE node_id = ?", (NODE,))
     plan = _plan(world)
-    assert plan.survey.blocked == [] and plan.survey.deletes["node_documents"] == 6
+    assert plan.survey.blocked == [] and plan.survey.deletes["node_documents"] == 7
     assert _apply(world, plan)["ok"]
     assert not any(_of(_dump(world), A).values())
 
@@ -433,8 +436,8 @@ def test_a_change_after_the_plan_stops_the_deletion(world, monkeypatch, name):
 def test_a_version_after_the_plan_changes_the_fingerprint(world):
     assert admin.install_apply(world.settings)["result"] == "installed"
     prints = [_plan(world).sha256]
-    for body in ("one", "two"):
-        world.admin.record(batch(law_item(body=body), pack=A))
+    for article in ("law:L:art1", "law:L:art2"):
+        world.admin.record(batch(law_item(article), pack=A))
         prints.append(_plan(world).sha256)
     assert len(set(prints)) == 3
 
@@ -504,7 +507,7 @@ def test_rows_without_a_registry_row_are_reclaimed(world, graph):
     plan = _plan(world, unregistered=True)
     public = plan.public()
     assert public["registered"] is False and public["pack"] is None and public["register_instead"]
-    assert public["deletes"]["node_documents"] == 6 and public["deletes"]["sources"] == 3
+    assert public["deletes"]["node_documents"] == 7 and public["deletes"]["sources"] == 2
     assert (public["deletes"]["nodes"] > 0) is graph
     assert _apply(world, plan)["ok"]
     after = _dump(world)
@@ -514,8 +517,8 @@ def test_rows_without_a_registry_row_are_reclaimed(world, graph):
         _plan(world, unregistered=True)
     world.open()
     assert world.call("pack_create", title=A, pack_id=A, nodes=[], edges=[])["pack_id"] == A
-    assert world.ctx["neo4j"].count_nodes([A]) == 1
     world.close()
+    assert _node_count(world, A) == 1
     # 완료 이력이 있는 저장소도 백업할 수 있다.
     assert _apply(world, _plan(world))["ok"]
 
@@ -554,7 +557,7 @@ def test_a_registered_pack_is_never_reclaimed(world, monkeypatch, status):
         with pytest.raises(admin.AdminError, match="registered"):
             _apply(world, plan)
     assert world.run("sql", "SELECT status FROM packs WHERE pack_id = ?", (A,)) == [(status,)]
-    assert len(_of(_dump(world), A)["doc_sources"]) == 3
+    assert len(_of(_dump(world), A)["doc_sources"]) == 2
     with pytest.raises(admin.AdminError, match="registered"):
         _plan(world, unregistered=True)
 
@@ -568,7 +571,24 @@ def test_edges_of_a_registered_pack_stop_the_reclaim(world):
     with pytest.raises(admin.AdminError, match="blocked"):
         _apply(world, plan)
     world.run("sql", "DELETE FROM packs WHERE pack_id = ?", (B,))
-    assert _plan(world, unregistered=True).survey.blocked == []
+    both = _plan(world, unregistered=True)
+    assert both.survey.blocked == [] and both.survey.other_edges == [{"pack_id": B, "count": 1}]
+    assert _apply(world, both)["ok"]
+
+
+def test_an_edge_of_an_unregistered_id_is_reclaimed_first(world):
+    """등록된 팩에 닿은 등록부 밖 id의 엣지가 있으면 그 id를 먼저 회수한다. 등록된 팩의 노드는 그대로다."""
+    _edge_of_other(world)
+    world.run("sql", "DELETE FROM packs WHERE pack_id = ?", (B,))
+    refused = _plan(world)
+    assert _reasons(refused) == {"refused": 0}
+    with pytest.raises(admin.AdminError, match="blocked"):
+        _apply(world, refused)
+    before = _dump(world)
+    assert _apply(world, _plan(world, B, unregistered=True))["ok"]
+    assert _dump(world)["doc_nodes"] == [row for row in before["doc_nodes"] if B not in repr(row)]
+    assert _apply(world, _plan(world))["ok"]
+    assert _dump(world)["graph_nodes"] == []
 
 
 def test_a_source_name_is_not_a_reason_to_reclaim(world):
@@ -615,12 +635,13 @@ def test_cli_options_and_exit_codes(world):
     changed = _cli(world, A, "--apply", "--plan-sha256", "0" * 64, "--backup-to", str(world.backups))
     assert changed.exit_code == 1 and json.loads(changed.stdout)["error"] == "plan_changed"
     _residue(world)
+    sources = _source_count(world)
     planned = _cli(world, A, "--unregistered")
     assert planned.exit_code == 0, planned.output
     done = _cli(world, A, "--unregistered", "--apply", "--plan-sha256", json.loads(planned.stdout)["plan_sha256"],
                 "--backup-to", str(world.backups))
     assert done.exit_code == 0 and json.loads(done.stdout)["ok"] is True, done.output
-    assert _source_count(world) == 1
+    assert _source_count(world) == sources - 2
 
 
 def _source_count(world: World) -> int:
@@ -629,8 +650,10 @@ def _source_count(world: World) -> int:
 
 def test_long_source_without_a_node_is_deleted(world):
     """노드가 없는 긴 원문도 원문과 벡터가 함께 없어진다."""
+    others = _source_count(world) - 2
     world.open()
     _write_source(world, A, "long-" + "y" * 600)
     world.close()
     assert _apply(world, _plan(world))["ok"]
-    assert _source_count(world) == 1 and world.run("vec", f"SELECT count(*) FROM {VEC} WHERE pack_id = ?", (A,)) == [(0,)]
+    assert _source_count(world) == others
+    assert world.run("vec", f"SELECT count(*) FROM {VEC} WHERE pack_id = ?", (A,)) == [(0,)]
