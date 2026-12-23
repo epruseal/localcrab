@@ -192,7 +192,7 @@ logger = logging.getLogger(__name__)
         ),
         "limit": (
             "Maximum number of results (default 10). A query with reranking returns at most 80; "
-            "a warning tells when more matched. (#1148)"
+            "a warning tells when a larger limit reaches that number. (#1148)"
         ),
         "offset": (
             "Position inside the window of the first `limit` results (default 0). Keep the same "

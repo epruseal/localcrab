@@ -64,10 +64,10 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 `id`가 있는 요청의 응답은 거부된 이름과 어긴 규칙을 담은 최상위 `{"error": ...}` 도구 결과다. 스키마 밖 이름이 있으면 그 도구가 받는 이름도 함께 담는다. JSON-RPC 오류가 아니며, 두 세대 모두 위 규칙대로 `isError`가 true다. 거부 기록은 WARNING 수준이고 호출자가 보낸 키 이름과 값을 싣지 않으며 ERROR와 Traceback을 남기지 않는다.
 
-값은 최상위 인자의 `type`, `enum`, `minimum`, `maximum`과 목록 원소의 `type`, `enum`만 대조한다. 객체 안은 대조하지 않는다.
+값은 최상위 인자와 목록 원소의 `type`, `enum`, `minimum`, `maximum`을 대조한다. 객체 안은 대조하지 않는다.
 
 - 글자 자리의 수, 참거짓 자리의 0과 1, 목록 자리의 글자를 바꿔 주지 않는다. 참거짓은 정수나 수가 아니다. 5.0은 정수이고 도구는 5로 받는다.
-- 선택 인자의 `null`은 도구에 그대로 넘긴다. `enum`이 있는 선택 인자의 빈 글자도 같다. `ontology_list_nodes`의 빈 `space`는 거르지 않는다는 뜻이다.
+- 선택 인자의 `null`은 도구에 그대로 넘긴다. `enum`이 있는 선택 인자의 빈 글자도 같다. `ontology_list_nodes`의 빈 `space`는 거르지 않는다는 뜻이고 `ontology_impact`의 빈 `change_type`은 기본값이다. 그 밖의 도구는 빈 글자를 오류로 답한다.
 - 공간, `change_type`, 레버의 `direction`과 `tool_search`의 `access`에 적힌 허용 값은 코드의 표에서 만든다.
 
 도구 본문이 던진 예외는 종전대로 ERROR와 Traceback으로 기록한다. 대조의 전제인 스키마와 함수 시그니처의 일치는 레지스트리 계약 시험이 고정한다.

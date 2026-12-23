@@ -137,7 +137,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 | `ontology_list_nodes` | `limit`(기본 100) | 노드 id. `order_by`를 주면 아래 절의 순서 | `total`이 전체 수다 |
 | `ontology_list_edges` | `limit`(기본 200) | 출발 id, 관계, 도착 id | `truncated: true`. `total`은 돌려준 수다 |
 | `content_pack_list` | `limit`(기본은 `query`를 주면 10, 아니면 없음) | `query`를 주면 점수, 아니면 노드 수. 같으면 팩 id | `truncated: true`. `total`은 돌려준 수다 |
-| `ontology_query` | `limit`(기본 10). 재순위를 하면 80 | 점수 | 80에서 끊기면 `warnings`가 알린다(#1148) |
+| `ontology_query` | `limit`(기본 10). 재순위를 하면 80 | 점수 | 더 큰 `limit`으로 80건이 차면 `warnings`가 알린다(#1148) |
 | `ontology_impact` | `affected_nodes` 20개 | 두 방향과 여러 관계를 번갈아(#937) | `affected_nodes_truncated: true` |
 | 같음 | `affected_spaces`와 영향 분류는 이웃 50개 | 같음 | `affected_spaces_truncated: true` |
 | `ontology_lever_simulate` | 결과 관계 20개, 방향을 모르는 결과 20개, 개념 10개 | 관계, 노드 id | `predicted_outcome_changes_truncated: true`, `affected_outcomes_truncated: true`, `affected_concepts_truncated: true` |

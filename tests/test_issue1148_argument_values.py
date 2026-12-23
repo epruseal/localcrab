@@ -96,8 +96,10 @@ def test_a_limit_over_the_reranking_cap_tells_the_cap(dep, monkeypatch):
     ask = {"question": QUESTION, "pack_ids": [PACK]}
     found = len(call(dep, "ontology_query", **ask)["results"])
     assert found > 2
-    _small_cap(monkeypatch, found)  # 상한이 결과를 끊지 않으면 말하지 않는다.
-    assert "warnings" not in call(dep, "ontology_query", limit=found + 1, **ask)
+    _small_cap(monkeypatch, found + 1)  # 결과가 상한에 닿지 않으면 말하지 않는다.
+    assert "warnings" not in call(dep, "ontology_query", limit=found + 2, **ask)
+    _small_cap(monkeypatch, found)  # 단계가 같은 수에서 멈췄을 수 있어 꼭 찬 목록도 알린다.
+    assert [line for line in call(dep, "ontology_query", limit=found + 1, **ask)["warnings"] if "at most" in line]
     _small_cap(monkeypatch, 2)
     answer = call(dep, "ontology_query", limit=found, **ask)
     assert answer["total"] == 2
@@ -247,9 +249,11 @@ def test_a_number_must_be_finite(calls, value):
     assert calls("ontology_lever_simulate", magnitude=value)[0] == []
 
 
-def test_an_empty_optional_name_still_means_no_filter(dep, calls):
+def test_an_empty_optional_name_means_what_it_meant(dep, calls):
     assert call(dep, "ontology_list_nodes", space="", pack_id=PACK)["total"] > 0
-    assert call(dep, "tool_search", access="")["total_matched"] == call(dep, "tool_search")["total_matched"]
+    assert call(dep, "tool_search", access="")["error"].startswith("access must be 'read'")
+    assert "direction" in call(dep, "ontology_list_nodes", direction="")["error"]
+    assert call(dep, "ontology_versions", mode="")["error"] == "invalid_mode"
     assert calls("ontology_lever_simulate", direction="")[0] == []  # 필수 인자의 빈 글자는 거부한다.
 
 
@@ -335,6 +339,8 @@ def test_rest_gives_the_same_answers(dep, monkeypatch):
     code, answer = ask(spaces=["Evidence"])
     assert code == 200 and "no space has the name 'Evidence'" in answer["warnings"][0]
     assert not [line for line in ask(spaces=["evidence"])[1]["warnings"] if "no space has the name" in line]
+    code, answer = ask(spaces=["Evidence"], pack_ids=None, pack_family="missing")  # 찾을 팩이 없어도 말한다.
+    assert code == 200 and "no space has the name 'Evidence'" in answer["warnings"][0]
     code, answer = _rest(dep, monkeypatch, "/api/impact", {"node_id": "ev-full", "change_type": "remove"})
     assert code == 422 and "Valid change types: create" in json.dumps(answer)
     assert _rest(dep, monkeypatch, "/api/impact", {"node_id": "ev-full", "change_type": "delete"})[0] == 200

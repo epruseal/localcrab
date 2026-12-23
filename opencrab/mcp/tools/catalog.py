@@ -93,11 +93,13 @@ def tool_search(
     still goes through ``tools/call`` and ``dispatch_tool``'s own gate.
     """
     # Explicit JSON null == omitted for every parameter (design [R2-1]). ``dispatch_tool``
-    # compares the other values with the inputSchema (#1148).
+    # compares the other values with the inputSchema, but it passes an empty text (#1148).
+    if access == "":
+        return {"error": "access must be 'read', 'write', 'admin' or null"}
     from opencrab.auth import current_principal
 
     catalog = get_tool_catalog(current_principal())
-    pool = [e for e in catalog["tools"] if not access or e["access"] == access]
+    pool = [e for e in catalog["tools"] if access is None or e["access"] == access]
     q = (query or "").lower()
     if q:
         name_hits = [e for e in pool if q in e["name"].lower()]

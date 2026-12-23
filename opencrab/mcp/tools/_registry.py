@@ -389,7 +389,7 @@ _JSON_TYPES: dict[str, Callable[[Any], bool]] = {
 def _value_rule(value: Any, schema: dict[str, Any]) -> str | None:
     """``value``가 어긴 규칙의 문장이다. 맞으면 None이다(#1148).
 
-    ``type``, ``enum``, ``minimum``, ``maximum``과 목록 원소의 ``type``, ``enum``만 본다. 객체 안은 보지 않는다.
+    ``type``, ``enum``, ``minimum``, ``maximum``을 보고, 목록은 원소도 본다. 객체 안은 보지 않는다.
     """
     declared = schema.get("type")
     types = [declared] if isinstance(declared, str) else declared or []
@@ -405,7 +405,7 @@ def _value_rule(value: Any, schema: dict[str, Any]) -> str | None:
         return f"must be at most {schema['maximum']}"
     if isinstance(value, list):
         for index, item in enumerate(value):
-            rule = _value_rule(item, {k: v for k, v in schema.get("items", {}).items() if k in ("type", "enum")})
+            rule = _value_rule(item, schema.get("items", {}))
             if rule is not None:
                 return f"item {index} {rule}"
     return None
@@ -439,9 +439,9 @@ def _tool_argument_error(
     """
     properties = input_schema.get("properties", {})
     unexpected = [key for key in arguments if key not in properties]
-    missing = [key for key in input_schema.get("required", []) if key not in arguments]
     required = input_schema.get("required", [])
-    # 선택 인자의 null과, enum이 있는 선택 인자의 빈 글자는 도구에 그대로 넘긴다. 클라이언트가 "없음"을 그렇게 적는다.
+    missing = [key for key in required if key not in arguments]
+    # 선택 인자의 null과, enum이 있는 선택 인자의 빈 글자는 도구가 판단한다. 클라이언트가 "없음"을 그렇게 적는다.
     invalid = {
         key: rule
         for key, value in arguments.items()
