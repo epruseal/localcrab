@@ -48,9 +48,13 @@ class ResultParts:
     # The space of the node. A source row with the same id can have another one.
     space: str | None = None
 
-    def source_pack(self, default: Any) -> Any:
-        """The pack of the source rows. ``default`` is for rows without a proof."""
-        return next((proof["pack_id"] for _body, proof in self.bodies if proof), default)
+    def of_pack(self, pack_id: Any) -> bool:
+        """False when a source row is proven to be of another pack."""
+        return all(proof["pack_id"] == pack_id for _body, proof in self.bodies if proof)
+
+    def all_proven(self) -> bool:
+        """True when the store proved each source row. Without that, nobody knows what the row tells."""
+        return all(proof for _body, proof in self.bodies)
 
     def shown_bodies(self) -> list[str]:
         """The bodies that the result shows. A body inside another one is not shown again."""
@@ -72,10 +76,9 @@ class ResultParts:
         return [body for i, body in enumerate(bodies) if sum(len(other) + 1 for other in bodies[:i]) < limit]
 
     def visible_origins(self, limit: int) -> list[dict[str, Any] | None]:
-        """Where each source row of the visible text came from. Empty when no row tells it."""
+        """Where each source row of the visible text came from."""
         shown = self.visible_bodies(limit)
-        rows = [origin for (_row, body), origin in self.origins.items() if body in shown]
-        return rows if any(rows) else []
+        return [origin for (_row, body), origin in self.origins.items() if body in shown]
 
 
 @dataclass(frozen=True)
@@ -171,14 +174,12 @@ def _node_pieces(
 def origin(
     node_id: str, parts: ResultParts, props: dict[str, Any] | None, pack_id: Any, limit: int
 ) -> dict[str, Any] | None:
-    """Where the shown text came from (#1092): the source rows of that text, then the node.
+    """Where the shown text came from (#1092): the source rows of that text, then the node (#1149).
 
     The older names tell an origin only on a source row or an evidence node. On another
     node they can mean something else.
     """
-    if rows := parts.visible_origins(limit):
-        return provenance.common([origin or {} for origin in rows])
-    return node_origin(node_id, props, pack_id, parts.space)
+    return provenance.with_node(parts.visible_origins(limit), node_origin(node_id, props, pack_id, parts.space))
 
 
 def node_origin(

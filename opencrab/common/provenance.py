@@ -152,9 +152,36 @@ def read(metadata: Mapping[str, Any], *own: Any) -> dict[str, Any] | None:
 
 
 def common(origins: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """여러 행의 글을 함께 보일 때의 출처. 모든 행에서 값이 같은 필드만 남긴다."""
-    first, *rest = origins
-    return {name: value for name, value in first.items() if all(other.get(name) == value for other in rest)} or None
+    """여러 행의 글을 함께 보일 때의 출처. 모든 행에서 값이 같은 필드만 남긴다. 위치는 이름마다 본다."""
+    def same(parts: list[dict[str, Any]]) -> dict[str, Any]:
+        first, *rest = parts
+        return {name: value for name, value in first.items() if all(other.get(name) == value for other in rest)}
+
+    out, places = same(origins), [origin.get("location") for origin in origins]
+    if "location" not in out and all(isinstance(place, dict) for place in places):
+        place = same(places)
+        if not {"char_start", "char_end"} <= place.keys():  # 한쪽 끝만으로는 구간이 아니다.
+            place = {name: value for name, value in place.items() if name not in ("char_start", "char_end")}
+        if place:
+            out["location"] = place
+    return out or None
+
+
+def tells_address(origins: Iterable[Mapping[str, Any] | None]) -> bool:
+    """행 가운데 하나라도 주소를 적었는가. 그러면 같은 id의 노드를 보지 않는다(#1149)."""
+    return any("source_ref" in filled(origin or {}) for origin in origins)
+
+
+def with_node(origins: list[dict[str, Any] | None], node: dict[str, Any] | None) -> dict[str, Any] | None:
+    """원문 행들의 출처. 어느 행에도 주소가 없으면 행이 적지 않은 필드를 ``node``의 출처에서 채운다(#1149).
+
+    쪽 번호만 있고 주소가 없는 출처는 아무것도 가리키지 못한다. 주소를 적은 행의 출처에는 다른 원본의 값을 섞지 않는다.
+    """
+    own = common([origin or {} for origin in origins]) if origins else None
+    if tells_address(origins):
+        return own
+    told = {name for origin in origins for name in filled(origin or {})}
+    return {**(own or {}), **{name: value for name, value in (node or {}).items() if name not in told}} or None
 
 
 class Coverage:

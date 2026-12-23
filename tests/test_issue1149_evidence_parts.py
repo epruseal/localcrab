@@ -11,6 +11,7 @@ import sqlite3
 import pytest
 
 from opencrab.auth import principal_scope
+from opencrab.ontology import query as query_mod
 from opencrab.ontology.query import HybridQuery
 from opencrab.pack.build import Pack
 from opencrab.pack.source_writer import write_source
@@ -105,9 +106,8 @@ def test_the_title_and_the_body_get_the_same_evidence(world, tmp_path, rerank):
 def test_the_rank_does_not_change_and_each_result_reads_once(world, tmp_path, monkeypatch, side, rerank):
     world.load(_pack(tmp_path))
     rows, nodes = [], []
-    read_row, read_node, own = world.dep.docs.get_source_scoped_exact, HybridQuery._read_node, HybridQuery._with_own_source
-    monkeypatch.setattr(HybridQuery, "_with_own_source",
-                        lambda self, *args, **kw: rows.append(args[0]) or own(self, *args, **kw))
+    read_row, read_node, own = world.dep.docs.get_source_scoped_exact, HybridQuery._read_node, query_mod._with_own_source
+    monkeypatch.setattr(query_mod, "_with_own_source", lambda *args, **kw: rows.append(args[0]) or own(*args, **kw))
     monkeypatch.setattr(HybridQuery, "_read_node", lambda self, key, packs: nodes.append(key) or read_node(self, key, packs))
     exact = []
     monkeypatch.setattr(world.dep.docs, "get_source_scoped_exact", lambda key, packs: exact.append(key) or read_row(key, packs))
@@ -124,10 +124,10 @@ def test_the_rank_does_not_change_and_each_result_reads_once(world, tmp_path, mo
         assert sorted(exact) == sorted(evidence)
     else:
         assert not [key for key in rows if key.startswith("ev-")]
-        # 원문 행에 출처가 있으면 노드를 읽지 않는다.
+        # 원문 행에 주소가 있으면 노드를 읽지 않는다.
         assert sorted(key for key in nodes if key.startswith("ev-")) == ["ev-node", "ev-none"]
-    assert len(nodes) == len(set(nodes))
-    monkeypatch.setattr(HybridQuery, "_with_own_source", lambda self, _key, parts, *args, **kw: parts)
+    assert len(nodes) == len(set(nodes)) and len(exact) == len(set(exact))
+    monkeypatch.setattr(query_mod, "_with_own_source", lambda _key, parts, *args, **kw: parts)
     monkeypatch.setattr(HybridQuery, "_read_node", lambda *_args: None)
     assert ranking() == after
 
@@ -143,6 +143,8 @@ def test_a_node_without_its_space_in_the_hit_is_read_once(world, monkeypatch):
     world.dep.mcp("ontology_add_node", node_id="ev-alone", space="evidence", node_type="Evidence", pack_id=PACK,
                   properties={"name": "밸브 사진", "provenance": FROM_NODE})
     read_node, nodes = HybridQuery._read_node, []
+    read_row, rows = world.dep.docs.get_source_scoped_exact, []
+    monkeypatch.setattr(world.dep.docs, "get_source_scoped_exact", lambda key, packs: rows.append(key) or read_row(key, packs))
 
     def without_space(hits):
         for hit in hits:
@@ -153,7 +155,7 @@ def test_a_node_without_its_space_in_the_hit_is_read_once(world, monkeypatch):
     monkeypatch.setattr(HybridQuery, "_read_node", lambda self, key, packs: nodes.append(key) or read_node(self, key, packs))
     [found] = _ask(world, "source", "밸브 사진")
     assert found["text"] == "밸브 사진" and found["metadata"]["provenance"] == FROM_NODE
-    assert nodes == ["ev-alone"]
+    assert nodes == rows == ["ev-alone"]  # 벡터 갈래의 증명과 본문의 보충이 한 번 읽은 행을 함께 쓴다.
 
 
 def test_a_row_with_any_origin_hides_the_origin_of_the_node(world, tmp_path, monkeypatch):
@@ -170,6 +172,41 @@ def test_a_row_with_any_origin_hides_the_origin_of_the_node(world, tmp_path, mon
         del chunk["metadata"]["provenance"]
     world.load(pack, incremental=True)
     assert _evidence(_ask(world, "source", "나사"))["ev-whole"]["metadata"]["provenance"] == FROM_NODE
+    # 이어 읽기도 그 결과의 노드에서 채운다.
+    assert world.range("part-1")["provenance"] == world.range("part-2")["provenance"] == FROM_NODE
+    # 쪽이 달라 버린 위치를 노드의 위치로 채우지 않는다. 두 행에서 같은 조는 남는다.
+    for page, chunk in enumerate(pack.chunks, 1):
+        chunk["metadata"].update(page=page, article="제3조")
+    world.load(pack, incremental=True)
+    assert _evidence(_ask(world, "source", "나사"))["ev-whole"]["metadata"]["provenance"] == {
+        "source_ref": "node.pdf", "location": {"article": "제3조"}}
+
+
+@pytest.mark.parametrize("row, want", [
+    ({"page": 3}, {**FULL, "location": {"page": 3}}),
+    ({"article": "제3조"}, {**FULL, "location": {"article": "제3조"}}),
+    ({}, FULL),
+    ({"provenance": {"retrieved_at": "2026-01-01"}}, {**FULL, "retrieved_at": "2026-01-01"}),
+    ({"url": "https://example.org/a"}, {"source_ref": "https://example.org/a"}),
+])
+def test_a_row_without_an_address_gets_the_other_fields_from_its_node(world, tmp_path, row, want):
+    """쪽 번호만 적은 행의 출처는 아무것도 가리키지 못한다. 행이 적은 필드는 행의 것이다."""
+    pack = Pack(PACK, "보기 팩", out_root=tmp_path / "out")
+    pack.ev("ev-1", pack.resource("doc", "보기 설명서"), "설치 절", "나사를 푼다", row, node_props={"provenance": FULL})
+    world.load(pack)
+    for side in LEGS:
+        assert _evidence(_ask(world, side, "설치 절 나사를 푼다"))["ev-1"]["metadata"]["provenance"] == want, side
+    assert _evidence(world.dep.mcp("ontology_query", question="설치 절 나사를 푼다", pack_ids=[PACK])["results"])[
+        "ev-1"]["metadata"]["provenance"] == want
+    assert world.range("ev-1")["provenance"] == want
+
+
+def test_an_unproven_row_does_not_get_the_origin_of_the_node(world, tmp_path, monkeypatch):
+    """원문 저장소가 답하지 않으면 행이 출처를 적지 않은 것인지 알 수 없다."""
+    world.load(_pack(tmp_path))
+    monkeypatch.setattr(world.dep.docs, "get_source_scoped_exact", _raise)
+    found = _evidence(_ask(world, "source"))
+    assert found["ev-node"]["text"] and "provenance" not in found["ev-node"]["metadata"]
 
 
 @SQLITE
@@ -188,8 +225,44 @@ def test_the_row_and_the_node_of_another_pack_are_not_joined(tmp_path, monkeypat
                                   ["results"]).get("ev-1") for side in LEGS)
         assert node["text"] == "omega 폐기 절" and node["metadata"]["provenance"] == FROM_NODE
         assert (source is not None) == (PACK in packs)
+        both = _evidence(env.query("omega", limit=20, pack_ids=list(packs))["results"])["ev-1"]
+        assert both["metadata"].get("provenance") == (None if PACK in packs else FROM_NODE)
         if source is not None:
             assert source["text"] == "zz-near omega 부품을 버린다" and "provenance" not in source["metadata"]
+    finally:
+        env.close()
+
+
+@SQLITE
+def test_two_rows_of_two_packs_do_not_get_the_origin_of_a_node_of_one(tmp_path, monkeypatch):
+    env = SearchEnv(tmp_path / "store", monkeypatch, install=False)
+    try:
+        env.seed_node("ev-1", space="evidence", node_type="TextUnit", props={"name": "x", "provenance": FROM_NODE})
+        env.seed_source("row-a", "zz-near omega alpha", node_id="ev-1", space="evidence")
+        env.seed_source("row-b", "zz-near omega beta", node_id="ev-1", space="evidence", pack=OTHER)
+        for packs, want in (([PACK], FROM_NODE), ([PACK, OTHER], None)):
+            [found] = _only("source", lambda packs=packs, **legs: env.query("omega", limit=20, pack_ids=packs, **legs))["results"]
+            assert found["metadata"].get("provenance") == want, packs
+    finally:
+        env.close()
+
+
+@SQLITE
+def test_a_filter_of_spaces_also_limits_what_is_added(tmp_path, monkeypatch):
+    env = SearchEnv(tmp_path / "store", monkeypatch, install=False)
+    try:
+        env.seed_node("ev-1", space="evidence", node_type="TextUnit", props={"name": "omega 제목"})
+        env.seed_source("ev-1", "zz-near omega 주장", space="claim")
+        env.seed_node("ev-2", space="concept", node_type="Concept", props={"name": "x", "provenance": FROM_NODE})
+        env.seed_source("ev-2", "zz-near omega 근거", space="evidence")
+
+        def ask(side, **args):
+            return _evidence(_only(side, lambda **legs: env.query("omega", limit=20, **legs), **args)["results"])
+
+        assert ask("node")["ev-1"]["text"] == "zz-near omega 주장\nomega 제목"
+        assert ask("node", spaces=["evidence"])["ev-1"]["text"] == "omega 제목"
+        assert ask("source")["ev-2"]["metadata"]["provenance"] == FROM_NODE
+        assert "provenance" not in ask("source", spaces=["evidence"])["ev-2"]["metadata"]
     finally:
         env.close()
 
@@ -209,7 +282,7 @@ def _raise(*_args, **_kwargs):
 def test_a_row_that_proves_nothing_leaves_the_answer_of_the_node(world, tmp_path, monkeypatch, change):
     world.load(_pack(tmp_path))
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(HybridQuery, "_with_own_source", lambda self, _key, parts, *args, **kw: parts)
+        patch.setattr(query_mod, "_with_own_source", lambda _key, parts, *args, **kw: parts)
         before = _ask(world, "node")
     read = world.dep.docs.get_source_scoped_exact
 
