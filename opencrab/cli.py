@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import shutil
 import sys
 import tempfile
@@ -213,6 +214,11 @@ def _single_mode_requested() -> bool:
     return bool(Settings().single_sqlite_file)
 
 
+_INIT_SINGLE_REFUSAL = (
+    "init does not support SINGLE_SQLITE_FILE. A single root takes its users from the merge input."
+)
+
+
 @main.command()
 @click.option(
     "--force", is_flag=True, default=False, help="Overwrite existing .env file."
@@ -223,10 +229,7 @@ def init(force: bool) -> None:
         # init writes a .env into the cwd (the root itself when cwd is the root), then DDL under write.lock
         # and the user and token rows into the database. A single root takes its users from the merge
         # input (#671), so the refusal comes before the first write.
-        err_console.print(
-            "[red]init does not support SINGLE_SQLITE_FILE. A single root takes its users from the merge "
-            "input.[/red]"
-        )
+        err_console.print(f"[red]{_INIT_SINGLE_REFUSAL}[/red]")
         raise SystemExit(1)
     here = Path.cwd()
     src = here / ".env.example"
@@ -237,10 +240,9 @@ def init(force: bool) -> None:
         pkg_dir = Path(__file__).parent.parent
         src = pkg_dir / ".env.example"
 
-    from opencrab.stores.factory import refuse_unmigrated_setup
-
     try:
-        refuse_unmigrated_setup(_settings_after_init(dst, src, force))
+        cfg = _settings_after_init(dst, src, force)
+        _refuse_init_settings(cfg)
     except RuntimeError as exc:
         err_console.print(f"[red]{exc}[/red]")
         raise SystemExit(1) from exc
@@ -270,7 +272,7 @@ def init(force: bool) -> None:
         )
     )
 
-    _bootstrap_local_user()
+    _bootstrap_local_user(cfg)
 
 
 def _settings_after_init(dst: Path, src: Path, force: bool) -> Any:
@@ -292,7 +294,22 @@ def _settings_after_init(dst: Path, src: Path, force: bool) -> Any:
         return Settings(_env_file=(*_default_env_files()[:-1], str(planned)))
 
 
-def _bootstrap_local_user() -> None:
+def _refuse_init_settings(cfg: Settings) -> None:
+    """init이 사용자를 만들 수 없는 설정을 첫 쓰기 전에 거부한다."""
+    from opencrab.stores.factory import refuse_unmigrated_setup
+
+    if cfg.single_sqlite_file:
+        raise RuntimeError(_INIT_SINGLE_REFUSAL)
+    if cfg.is_local:
+        # SQLite URL은 "?" 뒤를 경로로 읽지 않는다. 사용자가 다른 폴더에 생겨 serve가 찾지 못한다.
+        if not cfg.local_data_dir.strip() or "?" in cfg.local_data_dir:
+            raise RuntimeError("LOCAL_DATA_DIR must be a folder path that is not blank and has no '?'.")
+        # "없는폴더/../옛폴더"는 폴더를 만든 뒤에야 열린다. 만들기 전의 검사가 옛 데이터를 놓치지 않게 푼다.
+        cfg.local_data_dir = os.path.realpath(cfg.local_data_dir)
+    refuse_unmigrated_setup(cfg)
+
+
+def _bootstrap_local_user(cfg: Settings) -> None:
     """Create the bootstrap owner/local user + token once (#144), atomically
     (a crash between creating the user and issuing its token must not leave
     a tokenless local user -- see ``auth.bootstrap_local_user``). Idempotent:
@@ -308,11 +325,26 @@ def _bootstrap_local_user() -> None:
     (``get_local_user`` before ever calling the helper) so the "already
     bootstrapped, no race" message stays distinguishable from "lost a
     concurrent init race", and keeps every existing console message string
-    unchanged (tests/test_cli.py's TestInitBootstrap depends on them)."""
-    from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
-    from opencrab.config import get_settings
+    unchanged (tests/test_cli.py's TestInitBootstrap depends on them).
 
-    cfg = get_settings()
+    ``cfg`` is the settings object that ``init`` checked. ``get_settings()`` can
+    still hold the settings from before ``init`` wrote the .env file."""
+    from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
+
+    if cfg.is_local:
+        # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
+        try:
+            os.makedirs(cfg.local_data_dir, exist_ok=True)
+        except OSError as exc:
+            err_console.print(
+                f"Cannot create the data folder {cfg.local_data_dir}: {exc.strerror or exc}. "
+                "Set LOCAL_DATA_DIR to a folder that you can write, then run 'opencrab init' again.",
+                style="red",
+                markup=False,
+                emoji=False,
+                soft_wrap=True,
+            )
+            raise SystemExit(1) from exc
     sql = _make_stores(cfg, sql=True).sql
     if not sql.available:
         console.print("[red]SQL store unavailable -- skipping user bootstrap.[/red]")
@@ -818,7 +850,6 @@ def extract(
     from opencrab.pack.ownership import resolve_write_pack
 
     if not api_key:
-        import os
         api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         console.print("[red]ANTHROPIC_API_KEY not set. Pass --api-key or set the env var.[/red]")
