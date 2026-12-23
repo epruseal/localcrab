@@ -27,7 +27,7 @@ REST 서버는 실행 중인 REST 요청을 시한 없이 기다렸다(#933). �
 uvicorn CLI로 띄운 REST 앱(`uvicorn apps.api.main:app`, `apps/api/Dockerfile`의 이미지)은 이 설정을 uvicorn에 주지 않는다. uvicorn의 기본값은 시한 없음이므로 직접 준다.
 
 ```sh
-uvicorn apps.api.main:app --timeout-graceful-shutdown 70
+uvicorn apps.api.main:app --timeout-graceful-shutdown 70 --ws none
 ```
 
 이 값은 정수다. 5번의 규칙은 같다. 컨테이너의 정지 시한은 systemd와 다르고 기본값이 더 짧다(`docker stop --time`, compose의 `stop_grace_period`). 그 시한을 늘리거나 이 값을 줄인다.

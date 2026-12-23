@@ -4,18 +4,15 @@ import asyncio
 import inspect
 import json
 import logging
-import os
 import threading
 import time
 from collections import Counter, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
 
-from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -34,10 +31,6 @@ from pydantic import (
 )
 from pydantic.functional_validators import ModelWrapValidatorHandler
 from pydantic_core import to_jsonable_python
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(REPO_ROOT / "apps" / ".env", override=False)
-load_dotenv(REPO_ROOT / ".env", override=False)
 
 from opencrab.auth import TOKEN_STORE_RETRY_AFTER, Principal
 from opencrab.common.graph_identity import (
@@ -97,7 +90,7 @@ from opencrab.stores.factory import (
 logger = logging.getLogger("opencrab.api")
 if not logging.getLogger().handlers:
     logging.basicConfig(
-        level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
+        level=getattr(logging, get_settings().log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
 
@@ -280,7 +273,7 @@ class ApiContext:
 
 
 def _tier() -> str:
-    tier = os.getenv("OPENCRAB_TIER", "free").strip().lower()
+    tier = get_settings().opencrab_tier.strip().lower()
     return tier if tier in {"free", "pro", "api"} else "free"
 
 
@@ -631,7 +624,7 @@ app = FastAPI(
 
 cors_origins = [
     item.strip()
-    for item in os.getenv("OPENCRAB_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+    for item in get_settings().opencrab_cors_origins.split(",")
     if item.strip()
 ]
 # Fail CLOSED on an empty allowlist (#145). The previous `cors_origins or ["*"]`
@@ -1654,10 +1647,17 @@ app.add_middleware(RunningRequests)
 if __name__ == "__main__":
     import uvicorn
 
+    try:
+        port = int(get_settings().port)
+    except ValueError:
+        raise SystemExit("PORT must be a number. Set it in the environment or in the settings file.") from None
     uvicorn.run(
         "apps.api.main:app",
         host="0.0.0.0",
-        port=int(os.getenv("PORT", "8001")),
+        port=port,
+        # #609: this app has no WebSocket route. The handshake of uvicorn writes every
+        # request header, Authorization included, to the log at the DEBUG level.
+        ws="none",
         reload=False,
         # #933: without a value uvicorn waits for running requests forever. This server
         # mounts /mcp too, so it uses the setting of `opencrab serve --transport http`.

@@ -167,7 +167,7 @@ class TestEmitFailure:
 
         assert hooks.on_edge_write("t1", "u1", "owns")["ok"] is False
         assert hooks.on_ingest("t1", "u1", "src1")["ok"] is False
-        assert hooks.on_harness_apply("t1", "u1", "pkg1", 3)["ok"] is False
+        assert hooks.on_harness_apply("t1", "u1", "pkg1", 3, 2)["ok"] is False
 
 
 # ---------------------------------------------------------------------------

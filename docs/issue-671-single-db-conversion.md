@@ -637,7 +637,7 @@ systemctl --user stop <TMP_GW>
 REST 앱 형태는 같은 환경으로 아래처럼 띄운다. `python -m apps.api.main`은 모든 인터페이스(0.0.0.0)에 바인드하므로 쓰지 않는다. `WorkingDirectory`는 운영 REST 단위의 값(저장소 디렉터리)과 같게 둔다.
 
 ```bash
-systemd-run --user --unit=<TMP_API> --collect -p EnvironmentFile=<ENVFILE> -p Environment=STORAGE_MODE=local -p Environment=PATH=<운영 단위와 같은 PATH> -p WorkingDirectory=<REPO> <PY> -m uvicorn apps.api.main:app --host 127.0.0.1 --port <API_PORT>
+systemd-run --user --unit=<TMP_API> --collect -p EnvironmentFile=<ENVFILE> -p Environment=STORAGE_MODE=local -p Environment=PATH=<운영 단위와 같은 PATH> -p WorkingDirectory=<REPO> <PY> -m uvicorn apps.api.main:app --host 127.0.0.1 --port <API_PORT> --ws none
 <PY> <REPO>/scripts/check_read_endpoints.py <API_PORT> api --token-env <토큰 변수> --expected <기준 팩 목록 파일>
 systemctl --user stop <TMP_API>
 ```
