@@ -638,6 +638,7 @@ def _ingest_into_pack(
     from opencrab.grammar.validator import GrammarValidationError, validate_edge, validate_node
     from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
     from opencrab.ontology.builder import store_write_failures, store_write_succeeded
+    from opencrab.ontology.claim_status import ClaimStatusError
 
     ctx = _get_context()
     added_nodes = 0
@@ -748,6 +749,10 @@ def _ingest_into_pack(
             node_errors.append(node_conflict_message(item.get("node_id", "?")))
             final_rejections.append(REJECT_NODE_CONFLICT)
             logger.warning("_ingest_into_pack: node identity conflict for %s", item.get("node_id", "?"))
+        except ClaimStatusError as exc:
+            # #1090: the text is a fixed rule, and a resend gets the same answer.
+            node_errors.append(f"{item_node_id}: {exc}")
+            final_rejections.append(REJECT_GRAMMAR)
         except GrammarValidationError as exc:
             # #480: the builder's grammar verdict on the node (a property check) is
             # final. The text stays the generic safe text.

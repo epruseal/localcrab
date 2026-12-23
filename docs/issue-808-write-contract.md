@@ -543,7 +543,7 @@
 |---|---|
 | `recorded_time_not_client_settable`, `time_zone_required`, `invalid_time_zone`, `time_zone_ambiguous`, `time_nonexistent`, `invalid_time_value`, `invalid_period_reversed`, `invalid_period_empty`, `time_boundary_required`, `inclusive_end_requires_date`, `end_kind_requires_end`, `end_evidence_required`, `time_evidence_required` | 입력 검증(7절) |
 | `event_key_required`, `event_version_fields_forbidden`, `version_key_required`, `axis_kind_conflict`, `logical_target_mismatch`, `result_unit_time_zone_conflict`, `version_identity_conflict` | 입력 검증과 등록(7.2절) |
-| `invalid_request`, `version_identifier_too_long` | 묶음과 항목의 모양, 문법 검증, 식별자 길이(7.1절, 7.2절) |
+| `invalid_request`, `version_identifier_too_long` | 묶음과 항목의 모양, 문법 검증, 식별자 길이(7.1절, 7.2절). 클라이언트가 새로 만드는 대상이나 개정본이 `promoted`인 `Claim`이면 `invalid_request`다(#1090) |
 | `version_reference_invalid` | 없는 선행 판본, 근거 원문이나 내용 참조, 원문 범위 밖 위치(7.6절, 7.7절) |
 | `version_duplicate_in_batch`, `version_precondition_required`, `version_state_conflict` | 묶음 검사와 기대 상태(8.2절) |
 | `version_period_overlap`, `version_digest_mismatch`, `version_content_immutable`, `version_history_immutable`, `version_owner_mismatch`, `version_edge_endpoint_mismatch` | 트랜잭션 안(#807 모델 11절) |

@@ -20,6 +20,7 @@ from typing import Any
 
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
 from opencrab.grammar.manifest import SPACES
+from opencrab.ontology.claim_status import CLAIM, NEXT, STALE
 from opencrab.pack.write_gate import public_properties
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
@@ -108,7 +109,7 @@ def _plan_add_node(
 @tool(
     "ontology_add_node",
     {
-        "description": "Add or update a node in the MetaOntology graph.",
+        "description": "Add or update a node in the MetaOntology graph. A new Claim cannot have the status promoted.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -174,6 +175,7 @@ def ontology_add_node(
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_meta, _clean_str, _get_context
     from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
+    from opencrab.ontology.claim_status import ClaimStatusError, refuse_new_promoted
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
     ctx = _get_context()
@@ -189,7 +191,13 @@ def ontology_add_node(
     # one in this handler is why the same node written over MCP carried
     # tenant_id/created_by and the same node written over REST did not.
     props = _clean_meta(properties or {})
-    target_pack_id = resolve_write_pack(ctx["sql"], principal, _clean_str(pack_id) if pack_id else None)
+    try:
+        target_pack_id = resolve_write_pack(
+            ctx["sql"], principal, _clean_str(pack_id) if pack_id else None,
+            admit=lambda _pack: refuse_new_promoted(node_type, props),
+        )
+    except ClaimStatusError as exc:
+        return {"error": client_error_text("ontology_add_node", exc), "valid": False}
     try:
         result = ctx["builder"].add_node(
             space=space,
@@ -244,6 +252,70 @@ def ontology_add_node(
     except Exception as exc:
         logger.error("ontology_add_node failed: %s", exc)
         return {"error": safe_tool_error("ontology_add_node", exc)}
+
+
+def _plan_claim_status(get_context: Callable[[], dict[str, Any]], node_id: str, status: str) -> Any:
+    from opencrab.mcp.tools import _clean_str
+    from opencrab.pack.prepared_write import plan_claim_status
+
+    ctx = get_context()
+    return plan_claim_status(ctx["builder"], vector=ctx["vector"], sql=ctx["sql"], node_id=_clean_str(node_id), status=status)
+
+
+@tool(
+    "ontology_set_claim_status",
+    {
+        "description": (
+            "Change the status of a stored Claim. candidate goes to validated, validated to promoted, any status "
+            "to rejected, rejected to candidate. promoted needs evidence with supports in the same pack. A Claim "
+            "without a status is a candidate."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {"type": "string", "description": "ID of the Claim node."},
+                "status": {"type": "string", "enum": list(NEXT), "description": "The new status."},
+            },
+            "required": ["node_id", "status"],
+        },
+    },
+    order=23,
+    access=AccessTier.WRITE,
+    writes=True,
+    plan=_plan_claim_status,
+)
+def ontology_set_claim_status(node_id: str, status: str) -> dict[str, Any]:
+    """Change the status of a claim in a pack of the caller (#1090).
+
+    The response has ``previous_status``, ``status`` and the state of each store. A refused
+    change writes nothing, and ``error`` says what to do. ``partial`` means that a store
+    does not have the new status yet: send the same request again.
+    """
+    from opencrab.auth import current_principal
+    from opencrab.mcp.tools import _clean_str, _get_context
+    from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
+    from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
+
+    ctx = _get_context()
+    node_id = _clean_str(node_id)
+    try:
+        result = ctx["builder"].set_claim_status(node_id, status)
+        if graph_write_failed(result["stores"]):
+            return {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
+        billed = ctx["billing"].on_node_write("default", current_principal().user_id, "claim", CLAIM)
+        if not billed.get("ok"):
+            logger.warning("on_node_write billing event failed to persist (claim status): %s", billed.get("error"))
+        ctx["hybrid"].invalidate_bm25_cache()
+        return result
+    except NodeIdentityConflict:
+        return {"error": STALE, "node_id": node_id}
+    except (PackForbiddenError, PackNotFoundError):
+        return {"error": "PACK_NOT_WRITABLE: not the pack owner", "node_id": node_id}
+    except ValueError as exc:
+        return {"error": client_error_text("ontology_set_claim_status", exc), "node_id": node_id}
+    except Exception as exc:
+        logger.error("ontology_set_claim_status failed: %s", exc)
+        return {"error": safe_tool_error("ontology_set_claim_status", exc)}
 
 
 @tool(

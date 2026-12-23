@@ -1141,6 +1141,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `edge_endpoint_owner_differs` | 끝점의 소유 팩이 엣지의 팩과 다르다 | 경고 |
 | `edge_not_in_grammar` | 관계가 두 끝점의 실제 공간 사이에 문법이 허용하지 않는 것이다. 예시는 `출발 id -[관계]-> 도착 id`다 | 경고 |
 | `relation_requirement` | 유형 스키마가 요구하는 관계의 개수를 채우지 못하거나 넘은 노드다(#1093). 노드 하나가 요구 둘을 어겨도 `count`에는 한 번 센다. `requirements`에는 요구마다의 노드 수(`nodes`), 어긴 수(`unmet`)와 예시가 있다. 선언과 세는 규칙은 [관계의 요구](#관계의-요구-1093)에 있다 | 경고 |
+| `claim_promoted_without_evidence` | 상태가 `promoted`인데 유형 스키마가 요구하는 근거가 없는 `Claim`이다(#1090). `relation_requirement`에도 센다. 근거가 나중에 지워졌거나 파일이 그렇게 적은 것이다. 근거를 잇거나 상태를 `rejected`로 바꾼다 | 경고 |
 | `graph_missing` | 노드 문서만 있고 그래프 노드가 없다 | 실패 |
 | `document_missing` | 그래프 노드의 문서가 없다 | 실패 |
 | `document_type_differs` | 같은 공간의 문서와 그래프 노드의 형이 다르다 | 실패 |
@@ -1203,7 +1204,7 @@ relations:
 - 절이 없는 유형은 그 공간의 기본 유형(`SPACE_DEFAULT_TYPE`)의 절을 쓴다. 스키마 팩이 설치한 유형도 같다. 요구를 없애려면 `relations: []`를 적는다.
 - 지금 선언은 넷이다. `Claim`은 들어오는 `supports`, `Policy`는 나가는 `cites`나 `supports`, `Outcome`과 `Lever`는 나가는 `evidenced_by`가 `evidence`와 하나 이상 있어야 한다. 모두 경고다.
 
-세는 규칙은 하나다(`opencrab.pack.gates.relations.RequirementCount`). 서로 다른 엣지를 세고, 엣지와 양 끝 노드가 같은 팩일 때만 센다. 개정본 노드(예약 id)와 앵커(`dataset:`으로 시작하는 id)는 세지 않고 판정하지도 않는다.
+세는 규칙은 하나다(`opencrab.pack.gates.relations.RequirementCount`). 서로 다른 엣지를 세고, 엣지와 양 끝 노드가 같은 팩일 때만 센다. 개정본 노드(예약 id)와 앵커(id가 `dataset:`으로 시작하는 `Dataset`)는 세지 않고 판정하지도 않는다.
 
 | 읽는 곳 | 보는 것 |
 |---|---|

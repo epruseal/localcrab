@@ -1037,6 +1037,65 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
 
 
 # ---------------------------------------------------------------------------
+# claim-status
+# ---------------------------------------------------------------------------
+
+
+@main.command("claim-status")
+@click.argument("node_id")
+@click.argument("status", type=click.Choice(["candidate", "validated", "promoted", "rejected"]))
+def claim_status(node_id: str, status: str) -> None:
+    """Change the STATUS of the stored claim NODE_ID.
+
+    candidate goes to validated, validated to promoted, any status to rejected, and rejected
+    to candidate. promoted needs evidence with supports in the same pack. The result is one
+    line of JSON. A refused change writes nothing and exits with 1. When a store does not
+    have the new status yet, the command exits with 3: run it again.
+    """
+    from opencrab.auth import principal_scope, require_local_principal
+    from opencrab.common.graph_identity import NodeIdentityConflict
+    from opencrab.config import get_settings
+    from opencrab.locking import write_lock
+    from opencrab.ontology.builder import (
+        GRAPH_WRITE_NOT_CONFIRMED,
+        OntologyBuilder,
+        graph_write_failed,
+    )
+    from opencrab.ontology.claim_status import STALE, ClaimStatusError
+    from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
+    from opencrab.pack.prepared_write import plan_claim_status, prepared_write
+    from opencrab.stores._pg_data_dir import check_data_dir
+
+    try:
+        principal = require_local_principal()
+    except RuntimeError as exc:
+        _say((str(exc), "red"))
+        raise SystemExit(1) from exc
+    stores = _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True)
+    try:
+        check_data_dir(stores.sql, stores.graph, stores.doc, stores.vector)
+        builder = OntologyBuilder(stores.graph, stores.doc, stores.sql, vec=stores.vector)
+        plan = partial(plan_claim_status, builder, vector=stores.vector, sql=stores.sql, node_id=node_id, status=status)
+        with principal_scope(principal), prepared_write("cli: claim-status", plan, write_lock):
+            result = builder.set_claim_status(node_id, status)
+        if graph_write_failed(result["stores"]):
+            result = {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
+    except NodeIdentityConflict:
+        result = {"error": STALE, "node_id": node_id}
+    except ClaimStatusError as exc:
+        result = {"error": str(exc), "node_id": node_id}
+    except (PackForbiddenError, PackNotFoundError):
+        result = {"error": "PACK_NOT_WRITABLE: not the pack owner", "node_id": node_id}
+    except Exception as exc:  # noqa: BLE001 -- the store text can hold values (#897)
+        _say(("claim-status failed: ", "red"), _console_error_text(exc))
+        raise SystemExit(1) from exc
+    click.echo(json.dumps(result, ensure_ascii=False))
+    if "error" in result:
+        raise SystemExit(1)
+    _exit_if_partial_failure("partial" in result)
+
+
+# ---------------------------------------------------------------------------
 # extract
 # ---------------------------------------------------------------------------
 
@@ -1523,9 +1582,11 @@ def query(
         if show_pack:
             pid = (result.metadata or {}).get("pack_id") or "?"
             pack_label = f"pack={pid} "
+        claim_status = (result.metadata or {}).get("status")
+        status_label = f" status={claim_status}" if isinstance(claim_status, str) else ""
         _say(
             (f"{i}.", "bold cyan"),
-            f" [{result.source}] {pack_label}node={result.node_id or '?'} score={result.score:.3f}",
+            f" [{result.source}] {pack_label}node={result.node_id or '?'} score={result.score:.3f}{status_label}",
         )
         if result.text:
             preview = result.text[:200].replace("\n", " ")

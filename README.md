@@ -177,6 +177,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab ingest <path>` | 파일을 벡터와 문서 스토어에 인제스트 (`--recursive`, `--extension`(기본 `.txt,.md,.py`), `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3. `--pack-id`나 경로로 정한 팩이 도중에 지워지고 다시 만들어지면 남은 파일은 실패다(단일 SQLite, `extract`도 같다) |
 | `opencrab extract <path>` | LLM으로 노드와 엣지를 추출해 그래프에 적재 (`--recursive`, `--extension`(기본 `.md,.txt,.py`), `--model`, `--dry-run`, `--api-key`, `--pack-id`). 파일 1건 이상 실패 시 종료 코드 3 |
 | `opencrab query "<질문>"` | 하이브리드 검색 (`--spaces`, `--limit`, `--offset`, `--pack-id`, `--pack-family`(같은 계열 팩 묶음, #585), `--auto-pack`, `--show-pack`/`--hide-pack`, `--include-unpackaged`(무시됨, #147), `--json-output`, `--json-envelope`, 시점 좌표 `--valid-at`, `--known-at`과 다음 창 재현 `--known-seq`, `--epoch`, `--valid-window`(#810, #868)) |
+| `opencrab claim-status <node_id> <status>` | 저장된 주장의 상태만 바꾼다(`candidate`, `validated`, `promoted`, `rejected`). 결과는 JSON 한 줄이고, 거부는 종료 코드 1, 일부 저장소의 실패는 3이다([주장의 상태](docs/mcp-tool-catalog.md#주장의-상태-1090)) |
 | `opencrab manifest` | MetaOntology 전체 문법 출력 (`--json-output`). `--space`나 `--relation`을 주면 그 이름의 뜻을 출력한다 |
 | `opencrab ocr <path>` | 이미지/문서 OCR (easyocr/tesseract/metadata 백엔드, `--backend`, `--lang`, `-o/--output`)[^media] |
 | `opencrab image-context <path>` | 이미지 CLIP 스타일 증거 컨텍스트 빌드 (`--backend`, `--model-name`, `-o/--output`)[^media] |
@@ -260,6 +261,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 |------|----|------|
 | **문법·노드** | `ontology_manifest` | MetaOntology OS 전체 문법 반환. `space`나 `relation`을 주면 그 이름의 뜻과 방향, 표준 용어를 반환 |
 | | `ontology_add_node` | 문법 검증 후 노드 추가/업데이트 |
+| | `ontology_set_claim_status` | 저장된 주장(`Claim`)의 상태만 바꾼다. `promoted`에는 같은 팩의 근거가 있어야 한다([주장의 상태](docs/mcp-tool-catalog.md#주장의-상태-1090)) |
 | | `ontology_add_edge` | 문법 검증 후 방향 엣지 추가. 적은 공간이 두 노드의 실제 공간과 다르면 저장하지 않음 |
 | **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |
 | | `ontology_get_node` | node_id로 단일 노드 조회. 판본 개정본 id는 `version_ref`, 논리 대상 id는 `version_axis`를 더한다(#841) |
@@ -282,7 +284,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | **하니스** | `harness_promotion_apply` | CrabHarness PromotionPackage 적용 (`dry_run` 지원) |
 | **디스커버리** | `tool_search` | 도구 카탈로그 검색과 도구 하나의 전체 계약 조회. 도구 목록에는 짧은 설명만 있다 (#135, #531) |
 
-> ReBAC/identity/promotion_promote/billing_get_usage 등 MCP 툴은 실사용 이력이 없어 죽은 코드로 삭제됐습니다(git history에 보존, 필요 시 복원). 그 뒤에 남아 있던 ReBAC, identity, 정규화, 승인, 워크플로 엔진도 지웠습니다(#1083). 읽을 수 있는 팩은 준비가 끝난(`ready`) 팩 가운데 자기 것과 공개된 것입니다. `opencrab/mcp/tools.py`는 더 이상 존재하지 않으며, 핸들러는 `opencrab/mcp/tools/`(graph.py/query.py/pack.py/schema.py/harness.py/catalog.py) 아래로 물리 분할됐습니다. 참고로 과금 자체(`opencrab.billing.hooks.BillingHooks`, `billing_events` 테이블)는 별개로 계속 살아 있고 `ontology_add_node`/`ontology_add_edge`/`ontology_query`/`pack_create`/`pack_ingest`/`harness_promotion_apply`에서 배선되어 있습니다. 삭제된 것은 `billing_get_usage` 같은 조회용 MCP 툴 노출뿐입니다.
+> ReBAC/identity/promotion_promote/billing_get_usage 등 MCP 툴은 실사용 이력이 없어 죽은 코드로 삭제됐습니다(git history에 보존, 필요 시 복원). 그 뒤에 남아 있던 ReBAC, identity, 정규화, 승인, 워크플로 엔진도 지웠습니다(#1083). 읽을 수 있는 팩은 준비가 끝난(`ready`) 팩 가운데 자기 것과 공개된 것입니다. `opencrab/mcp/tools.py`는 더 이상 존재하지 않으며, 핸들러는 `opencrab/mcp/tools/`(graph.py/query.py/pack.py/schema.py/harness.py/catalog.py) 아래로 물리 분할됐습니다. 참고로 과금 자체(`opencrab.billing.hooks.BillingHooks`, `billing_events` 테이블)는 별개로 계속 살아 있고 `ontology_add_node`/`ontology_add_edge`/`ontology_query`/`pack_create`/`pack_ingest`/`harness_promotion_apply`/`ontology_set_claim_status`에서 배선되어 있습니다. 삭제된 것은 `billing_get_usage` 같은 조회용 MCP 툴 노출뿐입니다.
 
 > **사용자별 노출 (#150).** 위 표는 로컬 principal(stdio/CLI) 기준입니다. 원격(토큰 인증) principal은 `schema_pack_install` / `schema_pack_uninstall` / `harness_promotion_apply`(관리 등급, 호스트 파일시스템 또는 팩 경계 밖 쓰기) 3개가 `tools/list`에서 빠지고 `tools/call`로 직접 호출해도 거부됩니다. 등급은 `users.role` 컬럼이 아니라 `Principal.is_local`에서 유도합니다 — 로컬 사용자는 어차피 그 파일들을 직접 편집할 수 있는 주체라 나눌 실익이 있는 경계가 로컬 대 원격이기 때문입니다. 원격 관리자가 둘 이상 필요해지면 그때 역할 컬럼을 도입합니다. 자세한 내용은 `opencrab/mcp/tools/_registry.py`의 `AccessTier`/`allowed_access_tiers`를 참고하세요.
 

@@ -31,6 +31,7 @@ from typing import Any
 from opencrab.common.provenance import Coverage
 from opencrab.grammar.manifest import NODE_TYPE_SPACE, node_space
 from opencrab.grammar.validator import validate_edge
+from opencrab.ontology.claim_status import CLAIM, PROMOTED
 from opencrab.pack import delete_rows
 from opencrab.pack.gates.relations import RequirementCount
 from opencrab.pack.load import _json_string_present
@@ -58,6 +59,7 @@ CHECKS: dict[str, str] = {
     "edge_endpoint_owner_differs": WARN,
     "edge_not_in_grammar": WARN,
     "relation_requirement": WARN,
+    "claim_promoted_without_evidence": WARN,
     "graph_missing": FAIL,
     "document_missing": FAIL,
     "document_type_differs": FAIL,
@@ -511,9 +513,18 @@ class _Audit:
     def relations(self) -> None:
         """유형 스키마의 관계 요구를 채우지 못한 노드. ``edges``가 센 수를 쓰므로 그 뒤에 부른다(#1093)."""
         types = [name for name in (*NODE_TYPE_SPACE, *installed_types()) if self.requirements.requirements(name)]
+        no_evidence: dict[str, Owner] = {}
         for node_id, node_type, raw in self.store.nodes.of_types(types, self.pack):
-            if (owner := _owner(raw)) is not None and self.requirements.judge(node_id, node_type):
+            if (owner := _owner(raw)) is not None and (unmet := self.requirements.judge(node_id, node_type)):
                 self.found.add("relation_requirement", {owner}, node_id)
+                if node_type == CLAIM and any(rule.asks_evidence for rule in unmet):
+                    no_evidence[node_id] = owner
+        # 상태는 근거가 없는 주장만 읽는다(#1090). 거의 모든 주장에는 근거가 있다.
+        status = SQLITE.json_get_safe("properties", "status")
+        for batch in _batches(no_evidence):
+            for node_id, value, _pack in self.store.nodes.lookup(status, json.dumps(batch)):
+                if value == PROMOTED:
+                    self.found.add("claim_promoted_without_evidence", {no_evidence[node_id]}, node_id)
 
     def provenance(self) -> dict[Owner, Coverage]:
         """근거 노드와 원문 행에 출처가 적힌 수를 소유 팩별로 센다(#1092). 판정하지 않는다."""

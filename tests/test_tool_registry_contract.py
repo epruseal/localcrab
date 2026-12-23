@@ -54,6 +54,7 @@ GOLDEN_TOOL_NAMES = [
     "ontology_get_source_range",
     "ontology_versions",
     "ontology_record_versions",
+    "ontology_set_claim_status",
 ]
 
 
@@ -199,6 +200,7 @@ class TestWriteLockCoverage:
         "pack_publish",
         "pack_fork",
         "ontology_record_versions",
+        "ontology_set_claim_status",
     }
 
     def test_write_tools_matches_golden_list(self):

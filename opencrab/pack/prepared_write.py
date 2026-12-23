@@ -205,6 +205,13 @@ def plan_nodes(
     return WritePlan(vector, node_texts(graph, principal, target, nodes), read_generation(sql, target))
 
 
+def plan_claim_status(builder: Any, *, vector: Any, sql: Any, node_id: str, status: str) -> WritePlan:
+    """주장의 상태를 바꾸는 쓰기의 계획(#1090)."""
+    change = builder.claim_status_change(node_id, status)
+    text = change.text() if change.write_vector else ""
+    return WritePlan(vector, [[text]] if text.strip() else [], read_generation(sql, change.pack_id))
+
+
 def plan_source(
     *, docs: Any, vector: Any, sql: Any, principal: Any, pack_id: str | None,
     text: str, source_id: str, metadata: Mapping[str, Any] | None, anchor_builder: Any = None,
