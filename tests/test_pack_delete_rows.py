@@ -6,7 +6,10 @@ import contextlib
 import json
 import re
 import shutil
+import sqlite3
+import uuid
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -29,6 +32,7 @@ from tests.test_pack_delete_command import (
     _plan,
     _stores,
 )
+from tests.test_single_restore import _rewrite_manifest_hashes
 
 _SCAN = re.compile(r"SCAN (?:main\.)?(graph_nodes|graph_edges|doc_nodes|doc_sources|ontology_nodes|ontology_edges)\b")
 
@@ -256,12 +260,13 @@ def test_one_set_serves_two_deletions_and_restores_both(world):
     assert _dump(world) == before
 
 
-def _other_store(world: World, set_dir: str, tmp_path: Any, monkeypatch: Any) -> str:
-    (tmp_path / "other").mkdir()
-    other = _build("single", tmp_path / "other", monkeypatch)
-    backups = tmp_path / "other-backups"
-    backups.mkdir()
-    return delete_plan.repair._backup(other.settings, str(backups))
+def _other_store(world: World, set_dir: str, *_args: Any) -> str:
+    """내용은 같고 저장소의 고유 id만 다른 온전한 세트."""
+    with contextlib.closing(sqlite3.connect(f"{set_dir}/single.db")) as conn:
+        conn.execute("UPDATE single_file_metadata SET db_uuid = ?", (str(uuid.uuid4()),))
+        conn.commit()
+    _rewrite_manifest_hashes(Path(set_dir))
+    return set_dir
 
 
 def _damaged(world: World, set_dir: str, *_args: Any) -> str:
