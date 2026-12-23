@@ -773,7 +773,9 @@ def test_guarded_write_creates_the_log_and_a_rollback_removes_it(single, monkeyp
         _guarded_source_write(stores, built.pack_id)
         assert _counts(docs) == (2, 2)
         # 이 트리거를 모르는 옛 코드는 쓰기를 거부하고 읽기는 잇는다.
+        # 옛 코드는 다른 프로세스이므로 이 연결이 기억한 형태(#1077)를 갖지 않는다.
         monkeypatch.setattr(changes, "TRIGGERS", {})
+        del shared.local.known_shape
         with pytest.raises(PackWriteRejectedError, match="unexpected trigger"):
             _guarded_source_write(stores, built.pack_id, "s957")
         assert len(docs.keyword_search("needle", pack_ids=[built.pack_id])) == 2
