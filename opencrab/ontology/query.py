@@ -41,7 +41,7 @@ from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
 from opencrab.pack.write_gate import public_properties
-from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT
+from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_ID
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._source_integrity import validate_source_row_payload
 from opencrab.stores.resilient_embedding import fallback_trace
@@ -168,6 +168,8 @@ class QueryResult:
     source_id: str | None = field(default=None, repr=False)
     # #1068: ontology_get_node returns what a cut of ``text`` takes away.
     node_has_rest: bool = field(default=False, repr=False)
+    # #1150: the document id of the source row, when ``metadata`` can hold the one of the node.
+    row_document_id: Any = field(default=None, repr=False)
     # #810 HS1: the version block of a revision result (design 8.2) and the arrival
     # interpretations of a node that a revision anchor reached (design 6.5). Both stay
     # None outside a version store, and to_dict() then has the same keys as before.
@@ -213,6 +215,8 @@ class QueryResult:
             item[_PRIVATE_SOURCE_CHARS] = self.source_chars
         if self.node_has_rest:
             item[_PRIVATE_NODE_HAS_REST] = True
+        if self.row_document_id:
+            item[ROW_DOCUMENT_ID] = self.row_document_id
         return item
 
 
@@ -520,6 +524,8 @@ def _collect_parts(
                     row = (item.get(_ROW_ID) or item.get("source_id") or node_id, text)
                     if row not in parts.origins:
                         parts.origins[row] = _row_origin(item)
+                    row_metadata = item.get(_ROW_METADATA) or item.get("metadata") or {}
+                    parts.document_id = parts.document_id or row_metadata.get("document_id")
                 continue
             parts.from_node = True
             # A source row with the same id can have another space.
@@ -545,8 +551,8 @@ def _with_own_source(
     """``parts`` with the stored body of a node that no source leg found (#1149).
 
     The body of an evidence node or a revision is the source row with the id of the node
-    and the same pack. The row passes the check that a found row passes, and it must not name
-    a space outside ``spaces``. ``metadata`` gets the document id that only the row holds.
+    and the same pack. The row passes the check that a found row passes, and it must name
+    a space in ``spaces``, as the source search asks. ``metadata`` gets the document id that only the row holds.
     """
     space = parts.space or (parts.props or {}).get("space")
     if not (revision or (space or (read_node() or {}).get("space")) == "evidence"):
@@ -558,13 +564,15 @@ def _with_own_source(
     text, row_metadata = row["text"], row["metadata"]
     if (
         not text or proof["pack_id"] != metadata.get("pack_id")
-        or (spaces and row_metadata.get("space") and row_metadata["space"] not in spaces)
+        or (spaces and row_metadata.get("space") not in spaces)
     ):
         return parts
     if not metadata.get("document_id") and row_metadata.get("document_id"):
         metadata["document_id"] = row_metadata["document_id"]
     origin = _provenance.read(row_metadata, proof["pack_id"], node_id)
-    return replace(parts, bodies=[(text, proof)], origins={(node_id, text): origin})
+    return replace(
+        parts, bodies=[(text, proof)], origins={(node_id, text): origin}, document_id=row_metadata.get("document_id"),
+    )
 
 
 def _tag_fold_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1720,6 +1728,7 @@ class HybridQuery:
                 node_has_rest=node_has_rest,
                 folded_members=member_results,
                 source_id=item.get("source_id"),
+                row_document_id=parts.document_id if parts is not None and parts.of_pack(metadata.get("pack_id")) else None,
                 version=blocks.get(item.get("node_id")) if blocks else None,
                 arrivals=arrivals_by_node.get(item.get("node_id")) if arrivals_by_node else None,
             )

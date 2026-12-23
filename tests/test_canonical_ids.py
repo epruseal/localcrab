@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from opencrab.services.canonical_ids import enrich
+from opencrab.services.result_caps import ROW_DOCUMENT_ID
 
 # #147: enrich()/_Resolver now require a pack_ids scope and route lookups
 # through get_node_by_id_scoped(node_id, pack_ids) instead of
@@ -115,6 +116,15 @@ def test_document_id_is_the_first_candidate_with_a_node(props, row, want):
     assert canonical["document_id"] == want
     assert canonical.get("unresolved_fields") == (None if want else ["document_id"])
     assert results[0]["metadata"] == row
+
+
+def test_the_document_of_the_source_row_comes_after_the_shown_one():
+    """그래프가 찾은 결과의 metadata에는 노드의 값이 있어 원문 행의 값이 따로 온다."""
+    documents = {f"doc:{i}": {**DOCUMENT, "id": f"doc:{i}"} for i in (1, 2)}
+    graph = FakeGraph({"claude/tdm/abc": {**TEXT_UNIT, "document_id": "key-1", "source_id": "doc:2"}, **documents})
+    results = [{"node_id": "claude/tdm/abc", "metadata": {"document_id": "key-1"}, ROW_DOCUMENT_ID: "doc:1"}]
+    enrich(graph, results, pack_ids=PACK_IDS)
+    assert results[0]["canonical"]["document_id"] == "doc:1"
 
 
 def test_file_path_source_is_not_promoted_to_document_id():

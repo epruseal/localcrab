@@ -183,23 +183,49 @@ def test_a_row_with_any_origin_hides_the_origin_of_the_node(world, tmp_path, mon
             "source_ref": "node.pdf", **want}
 
 
-@pytest.mark.parametrize("row, want", [
-    ({"page": 3}, {**FULL, "location": {"page": 3}}),
-    ({"article": "제3조"}, {**FULL, "location": {"article": "제3조"}}),
-    ({}, FULL),
-    ({"provenance": {"retrieved_at": "2026-01-01"}}, {**FULL, "retrieved_at": "2026-01-01"}),
-    ({"url": "https://example.org/a"}, {"source_ref": "https://example.org/a"}),
+NODE = {"provenance": FULL}
+
+
+@pytest.mark.parametrize("row, node, want", [
+    ({"page": 3}, {"url": "https://example.org/a"}, {"source_ref": "https://example.org/a", "location": {"page": 3}}),
+    ({"section_title": "점검"}, {"source_url": "https://example.org/b"},
+     {"source_ref": "https://example.org/b", "location": {"section_title": "점검"}}),
+    ({"page": 3}, NODE, {**FULL, "location": {"page": 3}}),
+    ({}, NODE, FULL),
+    ({"provenance": {"retrieved_at": "2026-01-01"}}, NODE, {**FULL, "retrieved_at": "2026-01-01"}),
+    ({"url": "https://example.org/a"}, NODE, {"source_ref": "https://example.org/a"}),
 ])
-def test_a_row_without_an_address_gets_the_other_fields_from_its_node(world, tmp_path, row, want):
+def test_a_row_without_an_address_gets_the_other_fields_from_its_node(world, tmp_path, row, node, want):
     """쪽 번호만 적은 행의 출처는 아무것도 가리키지 못한다. 행이 적은 필드는 행의 것이다."""
     pack = Pack(PACK, "보기 팩", out_root=tmp_path / "out")
-    pack.ev("ev-1", pack.resource("doc", "보기 설명서"), "설치 절", "나사를 푼다", row, node_props={"provenance": FULL})
+    pack.ev("ev-1", pack.resource("doc", "보기 설명서"), "설치 절", "나사를 푼다", row, node_props=node)
     world.load(pack)
     for side in LEGS:
         assert _evidence(_ask(world, side, "설치 절 나사를 푼다"))["ev-1"]["metadata"]["provenance"] == want, side
     assert _evidence(world.dep.mcp("ontology_query", question="설치 절 나사를 푼다", pack_ids=[PACK])["results"])[
         "ev-1"]["metadata"]["provenance"] == want
     assert world.range("ev-1")["provenance"] == want
+
+
+def test_the_document_of_the_row_resolves_when_the_one_of_the_node_does_not(world, tmp_path):
+    """그래프가 찾은 결과의 ``metadata``에는 노드의 값이 있다. 그 값은 그대로 두고 문서는 원문 행의 것으로 푼다."""
+    pack = Pack(PACK, "보기 팩", out_root=tmp_path / "out")
+    doc = pack.resource("doc", "보기 설명서")
+    pack.ev("ev-1", doc, "설치 절", "나사를 푼다", node_props={"document_id": "archive-key"})
+    world.load(pack)
+    made = world.dep.mcp("ontology_add_edge", from_space="resource", from_id=doc, relation="contains",
+                         to_space="evidence", to_id="ev-1", pack_id=PACK)
+    assert not made.get("error"), made
+    with pytest.MonkeyPatch.context() as patch:
+        for leg in ("_vector_search", "_fts_search"):
+            patch.setattr(HybridQuery, leg, lambda *_args, **_kwargs: [])
+        found = world.dep.mcp("ontology_query", question="보기 설명서", pack_ids=[PACK])
+    found = _evidence(found["results"])["ev-1"]
+    assert found["source"] == "graph" and found["metadata"]["document_id"] == "archive-key"
+    assert found["canonical"]["document_id"] == doc
+    assert "_query_row_document_id" not in found
+    for side in LEGS:
+        assert _evidence(_ask(world, side, "설치 절 나사를 푼다"))["ev-1"]["canonical"]["document_id"] == doc
 
 
 def test_an_unproven_row_does_not_get_the_origin_of_the_node(world, tmp_path, monkeypatch):
@@ -254,6 +280,8 @@ def test_a_filter_of_spaces_also_limits_what_is_added(tmp_path, monkeypatch):
     try:
         env.seed_node("ev-1", space="evidence", node_type="TextUnit", props={"name": "omega 제목"})
         env.seed_source("ev-1", "zz-near omega 주장", space="claim")
+        env.seed_node("ev-3", space="evidence", node_type="TextUnit", props={"name": "omega 옛것"})
+        env.seed_source("ev-3", "zz-near omega 공간 없는 행", space="")
         env.seed_node("ev-2", space="concept", node_type="Concept", props={"name": "x", "provenance": FROM_NODE})
         env.seed_source("ev-2", "zz-near omega 근거", space="evidence")
 
@@ -262,6 +290,8 @@ def test_a_filter_of_spaces_also_limits_what_is_added(tmp_path, monkeypatch):
 
         assert ask("node")["ev-1"]["text"] == "zz-near omega 주장\nomega 제목"
         assert ask("node", spaces=["evidence"])["ev-1"]["text"] == "omega 제목"
+        assert ask("node")["ev-3"]["text"] == "zz-near omega 공간 없는 행\nomega 옛것"
+        assert ask("node", spaces=["evidence"])["ev-3"]["text"] == "omega 옛것"  # 원문 검색도 이런 행을 거른다.
         assert ask("source")["ev-2"]["metadata"]["provenance"] == FROM_NODE
         assert "provenance" not in ask("source", spaces=["evidence"])["ev-2"]["metadata"]
     finally:

@@ -127,11 +127,14 @@ def test_a_location_with_an_old_name_added_still_holds_the_first_one(env):
         assert lost(plan(env, build(env, item(body="body", props=moved)))) == want
 
 
-@pytest.mark.parametrize("ref, want", [("doi:10.1/x", {}), ("10.1/x", {"doi": 1}), ("pmid:10.1/x", {"doi": 1})])
-def test_the_number_of_a_paper_moves_to_the_address_with_its_name(env, ref, want):
+@pytest.mark.parametrize("ref, want", [("doi:10.1/x", {}), ("https://doi.org/10.1/x", {}), ("10.1/x", {"doi": 1}),
+                                       ("pmid:10.1/x", {"doi": 1}), (None, {"doi": 1})])
+@pytest.mark.parametrize("stored", ["https://doi.org/10.1/x", "?"])
+def test_the_number_of_a_paper_moves_to_the_address_with_its_name(env, ref, want, stored):
+    want = want if stored != "?" else {"doi": 1}  # 번호가 아닌 값은 주소로 옮겨지지 않는다.
     env.seed_node("x", props={"degree": 0, "title": "x"})
-    put(env, "x", "zz-near omega body", source={"doi": "10.1/x"})
-    path = build(env, item(body="zz-near omega body", props={"provenance": {"source_ref": ref}}))
+    put(env, "x", "zz-near omega body", source={"doi": stored})
+    path = build(env, item(body="zz-near omega body", props={"provenance": {"source_ref": ref} if ref else {}}))
     assert lost(plan(env, path)) == want
 
 

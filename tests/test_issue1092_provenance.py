@@ -93,7 +93,8 @@ def test_the_address_names_have_an_order():
 
 @pytest.mark.parametrize("metadata", [
     {"source": "p"}, {"source_id": "c1"}, {"source_id": "n", "node_id": "n"}, {"source": "pack_ingest"}, {"source": "obsidian"}, {"url": ""}, {"url": "  "}, {"url": None}, {"url": 3}, {"url": ["a"]},
-    {"doi": ""}, {"pmid": 0.5}, {"pmid": True}, {"doi": "c1"}, {"page": 1.5}, {"page": [1]}, {"page": True},
+    {"doi": ""}, {"doi": "10"}, {"doi": "['10.1/x', '10.2/y']"}, {"doi": ["10.1/x"]}, {"pmid": "PMC9"}, {"pmcid": 9},
+    {"pmid": 0.5}, {"pmid": True}, {"doi": "c1"}, {"page": 1.5}, {"page": [1]}, {"page": True},
     {"char_start": 0, "char_end": 40}, {"date": "2026-01-01", "text_sha256": "ab"}, {},
 ])
 def test_what_is_not_an_origin(metadata):
@@ -109,9 +110,12 @@ def test_old_places_keep_their_names_and_values():
 
 @pytest.mark.parametrize("metadata, want", [
     ({"doi": "10.1000/ab.1"}, "doi:10.1000/ab.1"),
-    ({"doi": "https://doi.org/10.1000/ab.1"}, "https://doi.org/10.1000/ab.1"),
+    ({"doi": "https://doi.org/10.1000/ab.1"}, "doi:10.1000/ab.1"),
+    ({"doi": "doi.org/10.1000/ab.1"}, "doi:10.1000/ab.1"),
+    ({"pmid": "https://example.org/123"}, "https://example.org/123"),
+    ({"doi": "unknown", "pmid": 123}, "pmid:123"),
     ({"doi": "doi:10.1000/ab.1"}, "doi:10.1000/ab.1"),
-    ({"doi": "DOI: 10.1000/ab.1"}, "DOI: 10.1000/ab.1"),
+    ({"doi": "DOI: 10.1000/ab.1"}, "doi:10.1000/ab.1"),
     ({"pmid": 123}, "pmid:123"),
     ({"pmid": " 123 "}, "pmid:123"),
     ({"pmcid": "PMC9"}, "pmcid:PMC9"),

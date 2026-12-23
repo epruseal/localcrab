@@ -29,8 +29,12 @@ _PARTS: dict[str, dict[str, tuple[type, ...]]] = {
 # 적재기는 원본의 ``source``를 ``source_doc``으로 옮기고 ``source``에 팩 이름을 적는다.
 ADDRESS_NAMES = ("source_url", "url", "source_ref", "source_doc", "source", "source_id", "source_key", "sourceKey")
 # 주소가 없을 때 주소로 쓰는 논문 번호(#1156). 번호만으로는 무엇의 번호인지 모르므로 이름을 앞에 붙인다.
-_IDENTIFIER_NAMES = ("doi", "pmid", "pmcid")
-_HAS_PREFIX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")  # ``https:``이나 ``doi:``로 이미 시작한다.
+_NUMBERS = {
+    "doi": re.compile(r"(?:(?:https?://)?(?:dx\.)?doi\.org/|doi:\s*)?(10\.[\d.]+/\S+)", re.IGNORECASE),
+    "pmid": re.compile(r"(?:pmid:\s*)?(\d+)", re.IGNORECASE),
+    "pmcid": re.compile(r"(?:pmcid:\s*)?(PMC\d+)", re.IGNORECASE),
+}
+_URL = re.compile(r"https?://\S+", re.IGNORECASE)
 # LocalCrab의 쓰기 도구가 ``source``에 적는 자기 이름. 원본의 주소가 아니다.
 WRITER_NAMES = ("pack_create", "pack_ingest", "obsidian")
 # 분야마다 다른 위치는 합치지 않고 이름 그대로 옮긴다. ``char_start``와 ``char_end``는 원본의 자리가 아니라
@@ -97,11 +101,22 @@ def without_object(props: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def as_moved(name: str, value: Any) -> Any:
-    """옛 이름 ``name``의 값을 새 자리에 옮겨 적을 때의 값. 논문 번호에만 이름이 붙는다."""
-    if name not in _IDENTIFIER_NAMES or type(value) not in (str, int):
+    """옛 이름 ``name``의 값을 새 자리에 옮겨 적을 때의 값. 논문 번호는 ``doi:10.1000/ab.1``의 꼴이 된다.
+
+    번호도 웹 주소도 아닌 논문 번호의 값은 ``None``이다. 목록을 글로 바꿔 적은 값이 그렇다.
+    """
+    if name not in _NUMBERS:
         return value
+    if type(value) not in (str, int):
+        return None
     text = str(value).strip()
-    return text if _HAS_PREFIX.match(text) else f"{name}:{text}"
+    if found := _NUMBERS[name].fullmatch(text):
+        return f"{name}:{found[1]}"
+    return text if is_url(text) else None
+
+
+def is_url(value: Any) -> bool:
+    return isinstance(value, str) and _URL.fullmatch(value) is not None
 
 
 def _from_old_names(metadata: Mapping[str, Any], own: tuple[Any, ...]) -> dict[str, Any]:
@@ -113,10 +128,10 @@ def _from_old_names(metadata: Mapping[str, Any], own: tuple[Any, ...]) -> dict[s
             out["source_ref"] = value
             break
     else:
-        for name in _IDENTIFIER_NAMES:
-            value = metadata.get(name)
-            if type(value) in (str, int) and str(value).strip() and value not in own:
-                out["source_ref"] = as_moved(name, value)
+        for name in _NUMBERS:
+            value = as_moved(name, metadata.get(name))
+            if value is not None and metadata[name] not in own:
+                out["source_ref"] = value
                 break
     location = {name: metadata[name] for name in _OLD_LOCATION_NAMES
                 if not is_empty(metadata.get(name))
@@ -134,7 +149,7 @@ def stored(metadata: Mapping[str, Any]) -> dict[str, Any]:
 
 def new_place(name: str, origin: Mapping[str, Any]) -> Any:
     """옛 이름 ``name``의 값을 옮겨 적는 자리에 ``origin``이 적은 값. 없으면 ``None``이다. :func:`as_moved`와 견준다."""
-    if name in ADDRESS_NAMES or name in _IDENTIFIER_NAMES:
+    if name in ADDRESS_NAMES or name in _NUMBERS:
         return origin.get("source_ref")
     location = origin.get("location")
     return location.get(name) if name in _OLD_LOCATION_NAMES and isinstance(location, dict) else None

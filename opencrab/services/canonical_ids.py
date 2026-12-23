@@ -21,7 +21,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from opencrab.services.result_caps import ROW_DOCUMENT_ID
+
 logger = logging.getLogger(__name__)
+
 
 def _document_id(resolver: _Resolver, props: dict[str, Any], item: dict[str, Any]) -> str | None:
     """The first declared document id that an exact lookup finds (#1150).
@@ -32,8 +35,8 @@ def _document_id(resolver: _Resolver, props: dict[str, Any], item: dict[str, Any
     not resolution.
     """
     metadata = item.get("metadata")
-    row_id = metadata.get("document_id") if isinstance(metadata, dict) else None
-    for candidate in (props.get("document_id"), row_id, props.get("source_id")):
+    shown = metadata.get("document_id") if isinstance(metadata, dict) else None
+    for candidate in (props.get("document_id"), shown, item.get(ROW_DOCUMENT_ID), props.get("source_id")):
         if isinstance(candidate, str) and candidate and resolver.props(candidate) is not None:
             return candidate
     return None
