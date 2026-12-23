@@ -643,7 +643,7 @@ def audit_packs(settings: Any, pack: str | None, *, file: str | None = None, lim
     with contextlib.ExitStack() as stack:
         if file is not None:
             source, paths = "file", dict.fromkeys(_ROLES, admin.backup_file(file))
-        elif getattr(settings, "storage_mode", None) != "sqlite":
+        elif not settings.is_local:
             raise AdminError("unsupported_backend", "packs audit reads local SQLite stores only", RC_UNSUPPORTED)
         elif settings.single_sqlite_file:
             # 공유 수명 잠금을 쥔 채 읽는다. 복원(독점 잠금)과 겹치지 않는다.

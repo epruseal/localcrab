@@ -1151,7 +1151,7 @@ def test_t12_g9_init_outside_single_mode_is_unchanged(tmp_path, monkeypatch):
     get_settings.cache_clear()
     seen = {}
 
-    def fake_bootstrap():
+    def fake_bootstrap(cfg):
         seen["env_exists"] = (work / ".env").exists()
         seen["cache_size"] = get_settings.cache_info().currsize
 
