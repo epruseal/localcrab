@@ -30,7 +30,7 @@ from tests.test_issue973_first_start import (
 )
 
 _ROOT = Path(__file__).resolve().parents[1]
-# 파일 하나만 다루고 그 파일이 없으면 먼저 끝난다. 남은 파일로 도는 진단과 수리라서 유실을 거부하지 않는다.
+# 파일 하나만 읽고 그 파일이 없으면 먼저 끝난다. 다른 파일이 없어져도 계획을 낸다.
 _ONE_FILE = ("packs backfill-pack-id", "packs document-indexes", "packs incoming-edge-index", "packs source-fts-orphans")
 _OPENS_STORES = (
     "status", "user list", "user add", "user enable", "user disable", "token issue", "token list", "token revoke",
@@ -89,7 +89,8 @@ def test_no_command_hides_a_lost_file(tmp_path, missing) -> None:
     for name in _ONE_FILE:
         uses_kept = name in (_ONE_FILE[0], _ONE_FILE[2]) if kept == "graph.db" else name in (_ONE_FILE[1], _ONE_FILE[3])
         if uses_kept:
-            assert report[name]["code"] == 0 and report[f"{name} --apply"]["code"] == 0, (name, report[name])
+            assert report[name]["code"] == 0, (name, report[name])
+            assert report[f"{name} --apply"]["made"] == []
 
 
 def test_init_restores_the_registry_of_an_old_folder(tmp_path) -> None:

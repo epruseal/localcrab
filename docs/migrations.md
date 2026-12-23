@@ -826,7 +826,7 @@ PostgreSQL은 `VACUUM`이 지나간 페이지만 색인만으로 읽는다. 엣�
 
 - 앞의 셋과 뒤의 둘은 시작할 때 본다. 저장소를 여는 `opencrab` 명령도 같은 검사를 먼저 한다. 저장소를 하나씩 여는 스크립트는 `opencrab.db`의 기록만 근거로 둘째 상태를 본다. 벡터 표는 벡터 저장소를 처음 열 때 나온다. REST는 시작할 때, MCP 서버는 저장소가 필요한 첫 도구 호출에서 벡터 저장소를 연다. 벡터 표 검사는 `STORAGE_MODE=pg`에 `VECTOR_BACKEND=sqlite-vec`를 쓰는 구성에도 적용된다.
 - `opencrab status`는 둘째와 셋째 상태에서 이유를 보이고 1로 끝난다. 전에는 빈 파일을 만들고 `OK`로 보였다.
-- 한계: `vectors.db`가 없는 것은 거부하지 않는다. 벡터를 쓰지 않는 적재 경로가 있어 유실과 구별되지 않는다. 파일은 있는데 비어 있는 것도 거부하지 않는다. `packs backfill-pack-id`, `packs source-fts-orphans`, `packs document-indexes`, `packs incoming-edge-index`는 파일 하나만 다루므로 다른 파일이 없어져도 돈다. `--apply`도 없는 DB 파일을 만들지 않는다.
+- 한계: `vectors.db`가 없는 것은 거부하지 않는다. 벡터를 쓰지 않는 적재 경로가 있어 유실과 구별되지 않는다. 파일은 있는데 비어 있는 것도 거부하지 않는다. `packs backfill-pack-id`, `packs source-fts-orphans`, `packs document-indexes`, `packs incoming-edge-index`는 파일 하나만 읽으므로 다른 파일이 없어져도 계획을 낸다. `--apply`도 없는 DB 파일을 만들지 않는다.
 - `LOCAL_DATA_DIR`은 설정을 읽을 때 링크를 푼 절대 경로로 고정된다. 상대 경로는 그때의 작업 폴더를 기준으로 한다.
 - 롤백: 옛 코드로 돌아가면 검사가 없어진다. 되돌릴 데이터 변경은 없다.
 

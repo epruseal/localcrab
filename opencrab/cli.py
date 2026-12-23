@@ -170,7 +170,8 @@ def _make_stores(
         refuse_unready_folder,
     )
 
-    refuse_unready_folder(cfg, need_user=False)
+    if cfg.is_local:  # PostgreSQL에는 없어질 파일이 없다. 연결하지 못한 저장소는 아래에서 비가용이 된다.
+        refuse_unready_folder(cfg, need_user=False)
     # #140: construction is failure-atomic. A partly built namespace that
     # is abandoned mid-construction must not leave stores open. Build in order,
     # and close what exists if a later factory raises.
@@ -2328,11 +2329,12 @@ def _node_index_doc_store():
         # 보통의 열기는 빠진 색인 객체를 만든다. 진단 명령은 DB를 바꾸지 않는다.
         docs = make_doc_store(cfg, create=False)
     else:
-        refuse_unready_folder(cfg, need_user=False)
-        if cfg.is_local and not os.path.exists(os.path.join(cfg.local_data_dir, "doc_store.db")):
-            # 새 폴더에 이 파일만 만들면 다음 시작이 등록부의 유실로 본다(#973).
-            click.echo(json.dumps({"error": "store_not_found", "detail": "doc_store.db does not exist"}))
-            raise SystemExit(1)
+        if cfg.is_local:
+            refuse_unready_folder(cfg, need_user=False)
+            if not os.path.exists(os.path.join(cfg.local_data_dir, "doc_store.db")):
+                # 새 폴더에 이 파일만 만들면 다음 시작이 등록부의 유실로 본다(#973).
+                click.echo(json.dumps({"error": "store_not_found", "detail": "doc_store.db does not exist"}))
+                raise SystemExit(1)
         docs = _make_stores(cfg, doc=True).doc
     # 명령이 어떻게 끝나든 닫는다(#978). 닫기의 실패는 이미 낸 결과와 종료 코드를 바꾸지 않는다.
     click.get_current_context().call_on_close(lambda: close_quietly(docs, "node index document store"))
