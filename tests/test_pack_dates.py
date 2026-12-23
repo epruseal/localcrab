@@ -376,10 +376,10 @@ def test_finalize_retry_one_by_one_is_a_removal(tmp_path, monkeypatch, axis):
         age(e.sql)
         delete_vectors, delete_sources, singles = e.vec.delete, e.docs.delete_sources_with_state, []
 
-        def one_vector(ids):
+        def one_vector(ids, **kw):
             if axis == "vector" and len(ids) > 1:
                 raise RuntimeError("batch refused")
-            return delete_vectors(ids)
+            return delete_vectors(ids, **kw)
 
         def one_source(ids):
             if axis == "vector" or len(ids) > 1:
