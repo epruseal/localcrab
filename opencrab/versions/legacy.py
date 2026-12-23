@@ -31,30 +31,42 @@ def metadata(raw):
 
 
 # 적재기와 쓰기 도구가 원문 행과 벡터 행에 붙이는 이름. 팩이 적은 뜻이 없어 없어져도 세지 않는다.
-_ROW_STAMPS = frozenset({*write_gate.BOUNDARY_REJECTED, 'pack', 'pack_id', 'node_id', 'space', 'document_id',
-                         'evidence_index', 'char_start', 'char_end'})
+_ROW_STAMPS = frozenset({*write_gate.SOURCE_STAMPED, 'pack', 'node_id', 'space', 'document_id', 'evidence_index',
+                         'char_start', 'char_end'})
 
 
-def _row_attributes(raw, *own):
-    """행이 적은 속성의 이름과 값. 출처 객체는 필드마다 낸다. ``own``은 원본의 주소일 수 없는 팩과 행의 id다."""
+def _row_attributes(raw, slot, pack):
+    """행이 적은 속성의 자리와 값. 자리는 ``(이름, 출처 객체의 필드)``이고 보통 속성의 필드는 ``None``이다."""
     for name, value in metadata(raw).items():
         if name == provenance.KEY and isinstance(value, dict):
-            yield from ((f'{name}.{part}', v) for part, v in value.items() if not provenance.is_empty(v))
-        elif not (name in _ROW_STAMPS or provenance.is_empty(value)
-                  or (name in provenance.ADDRESS_NAMES and value in (*own, *provenance.WRITER_NAMES))):
-            yield name, value
+            yield from (((name, part), v) for part, v in value.items() if not provenance.is_empty(v))
+        elif not (name in _ROW_STAMPS or provenance.is_empty(value) or (name == 'source_id' and value == slot)
+                  or (name == 'source' and value in (pack, *provenance.WRITER_NAMES))):
+            yield (name, None), value
 
 
-def _holds(props, name, value):
+def _equal(kept, value):
+    return json.dumps(kept, sort_keys=True) == json.dumps(value, sort_keys=True)
+
+
+def _holds(props, place, value):
     """``props``가 같은 이름이나 출처의 새 자리에 같은 값을 적었는지 본다."""
+    name, part = place
     origin = provenance.stored(props)
-    prefix, _, part = name.partition('.')
-    places = [origin.get(part)] if prefix == provenance.KEY and part else [
-        props.get(name), provenance.new_place(name, origin)]
-    text = json.dumps(value, sort_keys=True)
+    if part is not None:
+        kept = origin.get(part)
+        if isinstance(kept, dict) and isinstance(value, dict):  # 옛 이름의 위치를 더해 적은 객체도 남은 것이다.
+            return all(k in kept and _equal(kept[k], v) for k, v in value.items())
+        return _equal(kept, value)
+    kept = props.get(name)
     # 적재기는 원문 행의 목록과 객체를 글로 바꿔 적었다(``normalize.scalar_meta``).
-    return any(json.dumps(v, sort_keys=True) == text or (isinstance(v, (list, dict)) and str(v) == value)
-               for v in places)
+    return (_equal(kept, value) or (isinstance(kept, (list, dict)) and str(kept) == value)
+            or _equal(provenance.new_place(name, origin), value))
+
+
+def _label(place):
+    """출력에 적는 이름. 글로 쓸 수 없는 문자는 이스케이프한다."""
+    return '.'.join(filter(None, place)).encode('utf-8', 'backslashreplace').decode()
 
 
 class Slots:
@@ -144,13 +156,13 @@ class Legacy:
         revisions = [(content.properties, set(content.texts())) for content in contents]
         lost = Counter()
         for slot in self.sources.keys() | self.vectors.keys():
-            names = set()
+            places = set()
             for text, raw, _ in filter(None, (self.sources.get(slot), self.vectors.get(slot))):
                 holders = [props for props, texts in revisions if text in texts]
-                names.update(name for name, value in _row_attributes(raw, slot, self.key, self.pack)
-                             if not _holds(self.keep, name, value)
-                             and not (holders and all(_holds(props, name, value) for props in holders)))
-            lost.update(names)
+                places.update(place for place, value in _row_attributes(raw, slot, self.pack)
+                              if not _holds(self.keep, place, value)
+                              and not (holders and all(_holds(props, place, value) for props in holders)))
+            lost.update(map(_label, places))
         return dict(sorted(lost.items()))
 
     def reduce(self, wanted):

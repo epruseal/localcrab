@@ -18,8 +18,6 @@ from opencrab.ontology.result_text import node_origin
 from opencrab.services import result_caps
 from opencrab.services.result_caps import _SOURCE_LOCATOR_VERSION
 from opencrab.stores._source_integrity import source_range_from_record
-from opencrab.versions.identity import content_id_of_source
-from opencrab.versions.search import is_revision
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
@@ -723,20 +721,19 @@ def _range_response(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-def _revision_origin(graph: Any, source_id: str, pack_id: str) -> dict[str, Any] | None:
-    """The origin on the node of a revision (#1120). Its source rows hold none.
+def _revision_origin(ctx: Mapping[str, Any], source_id: str, pack_id: str) -> dict[str, Any] | None:
+    """The origin on the node of a revision (#1120). Its source rows hold none."""
+    from opencrab.versions import read
 
-    The reserved row id names the revision. A usual row can have any ``content_id`` in its metadata.
-    """
-    if not is_revision(source_id):
-        return None
-    content_id = content_id_of_source(source_id)
     try:
-        props = graph.get_node_by_id_scoped(content_id, [pack_id])
+        found = read.node_of_source(source_id, [pack_id], graph=ctx.get("graph"), docs=ctx.get("docs"),
+                                    vec=ctx.get("vector"), sql=ctx.get("sql"))
     except Exception as exc:  # The origin must not stop the read of the text.
         logger.warning("Node read for the origin of a source range failed: %s", type(exc).__name__)
         return None
-    return None if not props or props.get("property_decode_error") else node_origin(content_id, props, pack_id)
+    if found is None or found[1].get("property_decode_error"):
+        return None
+    return node_origin(*found, pack_id)
 
 
 @tool(
@@ -821,7 +818,7 @@ def ontology_get_source_range(
         return response
     # #1092: the same shape as ``metadata.provenance`` of a query result.
     origin = provenance.read(record["metadata"], locator["pack_id"], locator["source_id"]) or _revision_origin(
-        ctx.get("graph"), locator["source_id"], locator["pack_id"]
+        ctx, locator["source_id"], locator["pack_id"]
     )
     if origin and "error" not in _range_response({**response, provenance.KEY: origin}):
         response[provenance.KEY] = origin  # An origin larger than the budget must not stop the read of the text.

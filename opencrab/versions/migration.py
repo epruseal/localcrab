@@ -77,7 +77,10 @@ def _texts(items):
 
 def _total(targets):
     """대상마다 센 없어질 속성의 합계. 앞 판의 코드가 만든 계획에는 이 키가 없다."""
-    return dict(sorted(sum((Counter(t.get('attributes_lost')) for t in targets), Counter()).items()))
+    total = Counter()
+    for target in targets:
+        total.update(target.get('attributes_lost'))
+    return dict(sorted(total.items()))
 
 
 def _inspect(conn, table, build, key):

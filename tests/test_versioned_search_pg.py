@@ -88,6 +88,14 @@ test_old_names_on_a_revision_follow_the_rule_of_its_space = (
     origin_tests.test_old_names_on_a_revision_follow_the_rule_of_its_space)
 
 
+def test_plain_rows_with_a_reserved_name_do_not_get_an_origin(tmp_path, monkeypatch):
+    env = PgSearchEnv(tmp_path / "plain", monkeypatch, install=False)
+    try:
+        origin_tests.check_plain_rows_with_a_reserved_name(env)
+    finally:
+        env.close()
+
+
 def _read_range(env, locator: str) -> dict:
     from opencrab.auth import principal_scope
     from opencrab.mcp import tools

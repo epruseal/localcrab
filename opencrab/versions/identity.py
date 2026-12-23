@@ -60,11 +60,6 @@ def chunk_source_id(content_id_: str, ordinal: int) -> str:
     return f"{content_id_}#{ordinal}"
 
 
-def content_id_of_source(source_id: str) -> str:
-    """개정본 원문 id의 개정본 id. 본문은 개정본 id를 그대로 쓰고 청크는 ``chunk_source_id``를 쓴다."""
-    return source_id.partition("#")[0]
-
-
 def parallel_key_text(value: Any) -> str:
     """적용 조건 객체를 정규 JSON 문자열로 바꾼다. 없으면 빈 문자열이다."""
     if value is None or value == "" or value == {}:

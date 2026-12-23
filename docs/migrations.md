@@ -420,9 +420,9 @@ python -m pip install -e <체크아웃 경로> --no-deps
 **없어지는 속성** (#1120): 전환은 옛 원문 행과 벡터 행을 지운다. 본문은 개정본에 있지만 그 행의 속성은 개정본의 원문 행으로 옮기지 않는다. `attributes_lost`는 전환 뒤 어디에도 남지 않는 속성의 이름과 행의 수다. 대상마다 하나, 모두 합친 것 하나가 있다. 값은 내지 않고 이관을 막지도 않는다. 0이 아닌 이름은 옮길 것인지 정한 뒤 승인받는다.
 
 - 출처는 개정본의 내용 속성 `content.properties.provenance`에 [출처 필드](pack-contract-layer.md#출처-필드-1092)의 모양으로 적는다. 옛 이름의 주소(`source_url`, `url`, `source_doc` 등)는 `source_ref`에, 위치(`article`, `section` 등)는 `location`의 같은 이름에 같은 값으로 적으면 남은 것으로 센다. 검색 결과와 `ontology_get_source_range`는 개정본 노드의 출처를 준다.
-- 다른 속성은 내용 속성이나 남는 노드의 속성에 같은 이름과 같은 값으로 적는다. 내용 속성은 개정본 id를 정하므로 이관 전에 정한다.
-- 같은 글을 담은 개정본이 여럿이면 모두에 적어야 센다. 행의 `provenance` 객체는 필드마다 센다(`provenance.location` 등). 개정본 하나에는 위치를 하나만 적으므로 청크마다 다른 위치는 남은 건수로 나온다.
-- 빈 값, 적재기와 쓰기 도구가 붙이는 이름(`pack_id`, `node_id`, `space`, `document_id`, `evidence_index`, `char_start`, `char_end`와 작성자 표시), 팩과 행의 id를 적은 주소는 세지 않는다.
+- 다른 속성은 내용 속성에 같은 이름과 같은 값으로 적는다. 내용 속성은 개정본 id를 정하므로 이관 전에 정한다. 남는 노드가 이미 같은 값을 가지면 그대로 센다. 노드에 없던 속성을 이관 입력의 `nodes.jsonl`에 더하면 `preserved_row_changed`로 거부하므로, 노드에 적으려면 먼저 일반 적재로 적는다.
+- 같은 글을 담은 개정본이 여럿이면 모두에 적어야 남은 것으로 센다. id가 같은 원문 행과 벡터 행은 하나로 센다. 행의 `provenance` 객체는 필드마다 센다(`provenance.location` 등). 개정본 하나에는 위치를 하나만 적으므로 청크마다 다른 위치는 남은 건수로 나온다.
+- 빈 값, 적재기와 쓰기 도구가 붙이는 이름(`pack_id`, `node_id`, `space`, `document_id`, `evidence_index`, `char_start`, `char_end`, `user_id`), 행의 id를 적은 `source_id`, 팩 이름이나 쓰기 도구의 이름을 적은 `source`는 세지 않는다. `Pack.ev`가 적는 `source_package_title`은 팩이 값을 정할 수 있으므로 센다. 판본 항목의 시각이나 `source_dates`로 옮긴 날짜는 견주지 않으므로 이름이 나온다.
 - 이 키가 없는 옛 계획은 `migration_plan_changed`로 거부한다. 다시 계획하고 승인받는다.
 
 **계획의 한계**: `dry_run`은 키별 판정이다. 같은 출처와 적용 조건에서 확정 유효 기간이 겹치면 적용 중 `version_period_overlap`으로 그 대상만 되돌린다. 앞 대상은 이미 확정됐을 수 있다. 설치 전 여러 팩을 계획한 경우 첫 적용이 전역 순번을 바꾼다. 다음 팩은 새 계획을 승인받는다. `store_in_use`이면 정비 구간의 다른 작성자를 확인한다.
