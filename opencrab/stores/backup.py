@@ -121,7 +121,7 @@ import shutil
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -161,6 +161,9 @@ _EXTERNAL_DIR = "external-vector"
 #: target was captured, and how long this function's write.lock block lasted (#510).
 MANIFEST_NAME = "MANIFEST.json"
 _MANIFEST_FORMAT = 1
+#: Key of a ``files`` entry: the bytes with the ``sha256`` beside it passed
+#: ``integrity_check`` when the set was made (#1115). Older versions ignore it.
+_CHECK_MARK = "integrity_check"
 
 #: Upper bound of the busy wait, in seconds, when the backup opens a source for
 #: a snapshot. The backup waits while it holds write.lock, so the bound is short
@@ -766,8 +769,13 @@ def _hash_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _manifest_files(root: Path) -> dict[str, dict[str, Any]]:
-    """Every file under ``root`` except the manifest. Links are recorded, not followed."""
+def _manifest_files(root: Path, checked: Mapping[str, str] | None = None) -> dict[str, dict[str, Any]]:
+    """Every file under ``root`` except the manifest. Links are recorded, not followed.
+
+    ``checked`` maps a path to the sha256 taken BEFORE its ``integrity_check`` passed. The entry
+    gets that sha256 and the mark ``integrity_check: ok`` (#1115).
+    """
+    checked = checked or {}
     files: dict[str, dict[str, Any]] = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
@@ -782,6 +790,8 @@ def _manifest_files(root: Path) -> dict[str, dict[str, Any]]:
                 continue
             if f.is_symlink():
                 files[rel] = {"symlink": True}
+            elif rel in checked:
+                files[rel] = {"size": f.stat().st_size, "sha256": checked[rel], _CHECK_MARK: "ok"}
             else:
                 files[rel] = {"size": f.stat().st_size, "sha256": _hash_file(f)}
     return dict(sorted(files.items()))
@@ -799,6 +809,7 @@ def _write_manifest(
     set_id: str,
     lock_info: dict[str, Any],
     recovery: dict[str, Any] | None = None,
+    checked: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     for e in outcome.entries:
@@ -816,7 +827,7 @@ def _write_manifest(
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "lock": lock_info,
         "entries": entries,
-        "files": _manifest_files(staging),
+        "files": _manifest_files(staging, checked),
     }
     if recovery is not None:
         manifest["single_db_recovery"] = recovery
@@ -841,7 +852,15 @@ def _readonly_integrity(path: Path) -> None:
         raise BackupError(f"{path.name} failed integrity_check: {result}")
 
 
-def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set[str]) -> None:
+def _stat_mark(path: Path) -> tuple[int, ...]:
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _verify_single_db_recovery(
+    root: Path, manifest: dict[str, Any], intact: set[str], check: Callable[[str], None]
+) -> None:
+    """Check the recovery block. ``check`` runs the one ``integrity_check`` of a file."""
     recovery = manifest.get("single_db_recovery")
     if not isinstance(recovery, dict):
         raise BackupError("single SQLite recovery manifest is malformed")
@@ -866,8 +885,8 @@ def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set
             cursor = cursor / component
             if cursor.is_symlink():
                 raise BackupError("single SQLite recovery path contains a symlink")
-    _readonly_integrity(root / database)
-    _readonly_integrity(root / billing)
+    for rel in (database, billing):
+        check(rel)
     try:
         conn = sqlite3.connect((root / database).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
         try:
@@ -953,19 +972,26 @@ def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set
         raise BackupError("single SQLite recovery operation has no verified journal")
 
 
-def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
+def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False) -> dict[str, Any]:
     """Check a published set against its ``MANIFEST.json``. Writes nothing.
 
     Checks that every listed file exists, that links are still links, that
     sizes and sha256 match, and that every SQLite entry that declares a
     ``capture`` passes ``integrity_check`` (opened immutable and read-only). A
     file that is in the set but not in the manifest is reported as ``unlisted``
-    and is not a failure: other tools add their own state beside a set. Raises
-    ``BackupError`` naming every mismatch.
+    and is not a failure (except in a single-file set): other tools add their own state beside a set. Raises
+    ``BackupError`` naming every mismatch. A file is integrity-checked at most once.
+    A file whose stat values change between its hash and the end of this call is a failure.
 
-    Limits (the stronger structural checks are tracked in issue #522): the
-    manifest is trusted for its own structure. An entry whose ``capture`` is
-    missing is not integrity-checked, an entry's ``path`` is not required to
+    ``trust_recorded_check`` skips ``integrity_check`` for a file whose sha256 matches and whose
+    manifest entry says that these bytes passed it when the set was made (#1115). It is for a set
+    that was just made. The result names those files in ``sqlite_integrity_recorded``. A set
+    without the mark is checked as before.
+
+    Limits: a copy that changed to other sound content before the backup hashed it passes.
+    A change that leaves every stat value as it was is found only if a later read sees it.
+    The manifest is trusted for its own structure. An entry whose ``capture`` is
+    missing is not integrity-checked (except the two databases of a single-file set), an entry's ``path`` is not required to
     appear in ``files``, a directory inside the set replaced by a link is not detected (a set root
     that is a link is refused),
     and a file removed from both the set and ``files`` goes unnoticed. The
@@ -1002,6 +1028,7 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
 
     problems: list[str] = []
     intact: set[str] = set()
+    marks: dict[str, tuple[int, ...]] = {}
     for rel, meta in files.items():
         parts = Path(rel).parts
         if os.path.isabs(rel) or ".." in parts or not isinstance(meta, dict):
@@ -1015,6 +1042,7 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
         if path.is_symlink() or not path.is_file():
             problems.append(f"{rel}: missing or not a regular file")
             continue
+        marks[rel] = _stat_mark(path)
         if path.stat().st_size != meta.get("size"):
             problems.append(f"{rel}: size differs from the manifest")
             continue
@@ -1024,18 +1052,30 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
         intact.add(rel)
 
     checked: list[str] = []
+    recorded: list[str] = []
+
+    def check(rel: str) -> None:
+        if rel in checked or rel in recorded:
+            return
+        if trust_recorded_check and files[rel].get(_CHECK_MARK) == "ok":
+            recorded.append(rel)
+            return
+        _readonly_integrity(root / rel)
+        checked.append(rel)
+
+    # The recovery block checks its two files itself, as the last step that reads them whole.
+    recovery = manifest.get("single_db_recovery")
+    later = [recovery.get("database"), recovery.get("billing")] if isinstance(recovery, dict) else []
     for e in entries:
         if not isinstance(e, dict) or "capture" not in e or "path" not in e:
             continue
         rel = e["path"]
-        if rel not in intact:
-            continue  # already reported above
+        if rel not in intact or rel in later:
+            continue  # already reported above, or checked below
         try:
-            _readonly_integrity(root / rel)
+            check(rel)
         except BackupError as exc:
             problems.append(str(exc))
-        else:
-            checked.append(rel)
 
     unlisted = sorted(
         p.relative_to(root).as_posix()
@@ -1047,7 +1087,7 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
     if problems:
         raise BackupError(f"backup set {root.name} failed verification: " + "; ".join(problems))
     if "single_db_recovery" in manifest:
-        _verify_single_db_recovery(root, manifest, intact)
+        _verify_single_db_recovery(root, manifest, intact, check)
         if unlisted:
             raise BackupError("single SQLite recovery set has unlisted files")
     else:
@@ -1069,10 +1109,17 @@ def verify_backup_set(set_dir: str | Path) -> dict[str, Any]:
                 raise BackupError("backup SQLite recovery marker cannot be read") from exc
             if marker is not None:
                 raise BackupError("single SQLite recovery manifest is missing")
+    try:
+        changed = [rel for rel in sorted(intact) if _stat_mark(root / rel) != marks[rel]]
+    except OSError as exc:
+        raise BackupError(f"backup set {root.name} changed during the verification: {exc}") from exc
+    if changed:
+        raise BackupError(f"backup set {root.name} changed during the verification: {', '.join(changed)}")
     return {
         "set": root.name,
         "files_verified": len(intact),
         "sqlite_integrity_checked": checked,
+        "sqlite_integrity_recorded": recorded,
         "unlisted": unlisted,
     }
 
@@ -1713,7 +1760,19 @@ def backup_single_root(
                     "acquired_at": acquired_at.isoformat(timespec="milliseconds"),
                     "released_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
                 }
-                _finish_jobs(jobs, pins, staging, say, timeout)
+                checked: dict[str, str] = {}
+
+                def check_once(copy: Path) -> None:
+                    # #1115: the only integrity_check of this copy. ``immutable`` reads the database
+                    # file alone, so the check sees the bytes that the sha256 before it covers.
+                    # The same stat values before both and after both tie the two together.
+                    mark = _stat_mark(copy)
+                    checked[copy.name] = _hash_file(copy)
+                    _readonly_integrity(copy)
+                    if _stat_mark(copy) != mark:
+                        raise BackupError(f"{copy.name} changed during its check")
+
+                _finish_jobs(jobs, pins, staging, say, timeout, verify=check_once)
                 conn = sqlite3.connect((staging / "single.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
                 try:
                     shared.require_source_tables(conn)
@@ -1728,11 +1787,15 @@ def backup_single_root(
                     "operations": operations,
                 }
                 outcome.manifest = _write_manifest(
-                    staging, outcome, set_id=set_id, lock_info=lock_info, recovery=recovery
+                    staging, outcome, set_id=set_id, lock_info=lock_info, recovery=recovery, checked=checked
                 )
-                verify_backup_set(staging)
+                verify_backup_set(staging, trust_recorded_check=True)
                 shutil.copymode(data_dir, staging)
                 _fsync_tree(staging)
+                extra = {path.name for path in staging.iterdir()} - {*checked, MANIFEST_NAME}
+                if extra:
+                    # A -wal, -shm or -journal file changes what SQLite reads from the checked file.
+                    raise BackupError(f"unexpected files beside the copies: {', '.join(sorted(extra))}")
             except BaseException:
                 pins.close_all()
                 if staging_owned:
@@ -1965,6 +2028,8 @@ def _finish_jobs(
     staging: Path,
     say: Callable[[str], None],
     timeout: float,
+    *,
+    verify: Callable[[Path], None] | None = None,
 ) -> None:
     """Copy the pinned snapshots, then verify the inventory SQLite copies in ``jobs``.
     Runs after this function's lock block has ended; a lock the caller holds itself stays held.
@@ -1972,6 +2037,8 @@ def _finish_jobs(
     Each snapshot connection is closed as soon as its copy ends, so the WAL of
     that database can be checkpointed again while the others are still being
     copied.
+
+    ``verify`` replaces ``verify_sqlite`` as the check of one copy.
     """
     for job in jobs:
         snapshot = job.snapshot
@@ -1987,7 +2054,7 @@ def _finish_jobs(
         )
         pins.close_checked(snapshot.connection)
     for job in jobs:
-        verify_sqlite(job.destination)
+        (verify or verify_sqlite)(job.destination)
         say(
             f"  {job.entry.status:10} {job.entry.label} -> "
             f"{job.destination.relative_to(staging)}  ({job.entry.note})"
@@ -2151,13 +2218,25 @@ def _main(argv: list[str] | None = None) -> int:
             "one: sizes, sha256 and integrity_check. Writes nothing."
         ),
     )
+    parser.add_argument(
+        "--trust-recorded-check",
+        action="store_true",
+        help=(
+            "with --verify: do not repeat integrity_check for a file whose sha256 matches and "
+            "whose manifest entry says it passed when the set was made. For a set that was just "
+            "made; leave it out to look for damage in an older set."
+        ),
+    )
     args = parser.parse_args(argv)
 
     settings = None
 
+    if args.trust_recorded_check and args.verify is None:
+        print("ERROR: --trust-recorded-check needs --verify", file=sys.stderr)
+        return 1
     if args.verify is not None:
         try:
-            report = verify_backup_set(args.verify)
+            report = verify_backup_set(args.verify, trust_recorded_check=args.trust_recorded_check)
         except BackupError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
@@ -2168,6 +2247,8 @@ def _main(argv: list[str] | None = None) -> int:
                 f"OK {report['set']}: {report['files_verified']} file(s) match the manifest, "
                 f"{len(report['sqlite_integrity_checked'])} SQLite file(s) pass integrity_check"
             )
+            for rel in report["sqlite_integrity_recorded"]:
+                print(f"  integrity_check not repeated (passed when the set was made): {rel}")
             for rel in report["unlisted"]:
                 print(f"  unlisted (not in the manifest, not checked): {rel}")
         return 0
