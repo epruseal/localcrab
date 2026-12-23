@@ -169,12 +169,15 @@ def test_a_record_with_text_at_its_ends_is_not_the_answer(before, ending):
     question = "zephyr 장비의 최근 점검 이력"
     texts = {"talks": [before + question + ending], "handbook": ["zephyr 이력 표"], "third": ["최근 점검"], "fourth": ["최근 점검"]}
     assert choose(question, texts) == ("handbook", ["zephyr", "이력"])
+    # 대조군: 질의의 낱말이 모두 있어도 질의를 적은 글이 아니면 그 팩을 고른다.
+    texts["talks"] = ["이력 점검: 최근 zephyr 장비의 교체"]
+    assert choose(question, texts)[0] == "talks"
 
 
 def test_a_short_question_in_a_title_still_counts():
     """짧은 질의는 답의 제목에도 그대로 나온다."""
     texts = {"right": ["Zephyr badge score: 80"], "other": ["badge of honour"], "third": ["the score"]}
-    for question in ("zephyr badge score", "zephyr badge score ?", "- zephyr badge score !"):
+    for question in ("zephyr badge score", "zephyr badge score?", "zephyr badge score ?", "- zephyr badge score !"):
         assert choose(question, texts) == ("right", ["badge", "score", "zephyr"])
 
 

@@ -26,7 +26,7 @@ import threading
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from opencrab.observability.search_trace import decision, observed, span
 from opencrab.ontology.text_cues import without_particles, words_and_names
@@ -483,27 +483,41 @@ _ASKING_WORDS = frozenset("""
 QUOTED_QUESTION_WORDS = 4
 
 
-def _quotable(question: str) -> str:
-    """Return the question as ``_accumulate`` looks for it in a text, or "" when it is too short (#1064).
+class _Asked(NamedTuple):
+    """What ``_accumulate`` looks for in the texts. It is read from the question once, not for each pack (#1064)."""
+
+    words: dict[str, str]                # ``_question_words`` without the words that only ask
+    ascii_words: set[str]
+    with_hangul: re.Pattern[str] | None  # one of ``ascii_words`` with Hangul after it
+    record: re.Pattern[str] | None       # the whole question; None when it is short
+
+
+def _read_question(question: str) -> _Asked:
+    """Read the question for the content probe.
 
     A text that holds the whole question is a record of an earlier
     conversation. It has every word of the question, so it would always be the
     best hit. It shows where the question was asked, not where the answer is.
+    A record can have other text directly before and after the question.
     """
-    asked = question.lower().split()
-    long_enough = sum(any(map(str.isalnum, word)) for word in asked) >= QUOTED_QUESTION_WORDS
-    return " ".join(asked).rstrip(" ?!.") if long_enough else ""
+    words = {token: word for token, word in _question_words(question).items() if word not in _ASKING_WORDS}
+    ascii_words = {word for word in words.values() if word.isascii()}
+    joined = "|".join(map(re.escape, sorted(ascii_words)))
+    pieces = question.lower().rstrip(" \t\r\n?!.").split()
+    long_enough = sum(any(map(str.isalnum, piece)) for piece in pieces) >= QUOTED_QUESTION_WORDS
+    return _Asked(words, ascii_words, re.compile(f"(?:{joined})[가-힣]") if ascii_words else None,
+                  re.compile(r"\s+".join(map(re.escape, pieces))) if long_enough else None)
 
 
 def _accumulate(
-    question: str,
+    asked: _Asked,
     pid: str,
     bm25_hits: list[dict[str, Any]],
     fts_hits: list[dict[str, Any]],
     found: dict[str, dict[frozenset[str], float]],
 ) -> None:
     """``bm25_hits``/``fts_hits`` (원시 결과) 가운데 실제로 ``pid`` 팩에
-    속하고 원문(text)이 질의의 whole 토큰과 겹치는 것만 ``found[pid]``에 모은다.
+    속하고 원문(text)이 질의의 낱말과 겹치는 것만 ``found[pid]``에 모은다.
     적중 하나가 덮은 낱말의 집합마다 가장 높은 점수 하나를 남긴다. 여러 적중의
     낱말을 합치지 않는다(#1064). 본문의 이름에 조사가 붙었으면 이름으로 센다.
     질의를 그대로 적어 둔 본문과 물음의 꼴을 만드는 말은 세지 않는다.
@@ -513,24 +527,19 @@ def _accumulate(
     (§4.3). BM25 히트는 top-level ``pack_id``, FTS 히트는
     ``metadata.pack_id``에 소속 팩이 실려 온다.
     """
-    words = {token: word for token, word in _question_words(question).items() if word not in _ASKING_WORDS}
-    asked = _quotable(question)
     # 적중이 만 건을 넘을 수 있으므로 본문은 한 번만 나누고, 더 볼 까닭이 있을 때만 다시 본다.
-    counted = set(words.values())
-    ascii_words = {word for word in counted if word.isascii()}
-    with_hangul = re.compile(f"(?:{'|'.join(map(re.escape, sorted(ascii_words)))})[가-힣]")
+    words, ascii_words, with_hangul, record = asked
     for hit in (*bm25_hits, *fts_hits):
         hit_pid = hit.get("pack_id") or (hit.get("metadata") or {}).get("pack_id")
         text = hit.get("text") or ""
         if hit_pid != pid or not text:
             continue
-        matched = frozenset(words[token] for token in _whole_tokens(text) if token in words)
         lower = text.lower()
-        if not ascii_words <= matched and with_hangul.search(lower):
-            matched |= {words[token] for token in _whole_tokens(without_particles(text)) if token in words}
-        # 질의의 첫 낱말과 마지막 낱말에는 다른 말이 붙어 있을 수 있다("고객이Zephyr ... badge라고 물었다").
-        if asked and len(matched) >= len(counted) - 2 and asked in " ".join(lower.split()):
+        if record is not None and record.search(lower):
             continue
+        matched = frozenset(words[token] for token in words.keys() & _WHOLE_TOKEN_RE.findall(lower))
+        if with_hangul is not None and not text.isascii() and not ascii_words <= matched and with_hangul.search(lower):
+            matched |= {words[token] for token in words.keys() & _WHOLE_TOKEN_RE.findall(without_particles(lower))}
         if matched:
             best = found.setdefault(pid, {})
             best[matched] = max(best.get(matched, 0.0), float(hit.get("score") or 0.0))
@@ -621,6 +630,7 @@ def _choose_by_content_with_warnings(
     vkw: dict[str, Any] = {"version": version} if version is not None else {}
     threshold = _env_min_score() if min_score is None else float(min_score)
 
+    asked = _read_question(question)
     found: dict[str, dict[frozenset[str], float]] = {}
     truncated_packs: list[str] = []
     # #437: FTS 는 가능하면 한 번의 MATCH 로 팩별 상위 N 을 받는다. 지원하지
@@ -686,7 +696,7 @@ def _choose_by_content_with_warnings(
                 )
         if len(bm25_hits) >= PER_PACK_PROBE_LIMIT or len(fts_hits) >= PER_PACK_PROBE_LIMIT:
             truncated_packs.append(pid)
-        _accumulate(question, pid, bm25_hits, fts_hits, found)
+        _accumulate(asked, pid, bm25_hits, fts_hits, found)
 
     best = _best_pack(found, len(registry))
     if best is None:

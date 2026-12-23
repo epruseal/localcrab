@@ -988,10 +988,10 @@ def judge_bundle(entry: dict[str, Any], truth: dict[str, tuple[str, str]], reada
     result["class"] = cls
     out["combined"] = result
     # A wrong pack hides the answer. No pack means a search of every readable pack (#1064).
-    missed = bool(entry["auto_pack"] and entry["expect_pack"]
-                  and list(selection["effective"]) != [entry["expect_pack"]])
-    out["no_pack"] = missed and NO_PACK_CHOSEN in selection["warnings"]
-    out["wrong_pack"] = missed and not out["no_pack"]
+    # With one readable pack that search looks like a choice. An error in the choice stays a wrong pack.
+    expected = bool(entry["auto_pack"] and entry["expect_pack"])
+    out["no_pack"] = expected and NO_PACK_CHOSEN in selection["warnings"]
+    out["wrong_pack"] = expected and not out["no_pack"] and list(selection["effective"]) != [entry["expect_pack"]]
     return out
 
 
@@ -1065,6 +1065,12 @@ def selftest_cases() -> list[tuple[str, str, str]]:
     judged = judge_bundle(entry(auto_pack=True, expect_pack="p2"), truth, readable,
                           {"effective": ["p1", "p2"], "warnings": [NO_PACK_CHOSEN]}, legs(), comb())
     results.append(("no pack", "no_pack", "no_pack" if judged["no_pack"] and not judged["wrong_pack"] else "no_flag"))
+    judged = judge_bundle(entry(auto_pack=True, expect_pack="p1"), truth, readable,
+                          {"effective": ["p1"], "warnings": [NO_PACK_CHOSEN]}, legs(), comb())
+    results.append(("no pack among one", "no_pack", "no_pack" if judged["no_pack"] else "no_flag"))
+    judged = judge_bundle(entry(auto_pack=True, expect_pack="p2"), truth, readable,
+                          {"effective": ["p1", "p2"], "warnings": ["auto_pack_failed"]}, legs(), comb())
+    results.append(("failed choice", "wrong_pack", "wrong_pack" if judged["wrong_pack"] else "no_flag"))
     # Gold past the top limit does not count as found (design 7.1).
     gold_past_limit = [{"id": "d1", "members": []}, {"id": "g1", "members": []}]
     judged = judge_bundle(entry(limit=1), truth, readable, sel, legs(), comb(gold_past_limit))
