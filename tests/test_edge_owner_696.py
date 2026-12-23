@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 
 import pytest
@@ -18,7 +19,8 @@ from tests.test_query_text_1068 import _call, env  # noqa: F401 -- fixture
 from tests.test_single_incremental_load import OTHER, _node
 from tests.test_single_incremental_load import PACK as LOADED
 
-RULE = "an edge and both of its nodes must be in one pack"
+RULE = ("an edge and both of its nodes must be in one pack. Use a node of this pack, or write the edge in the pack "
+        "that has both nodes")
 
 
 # ───────────────────── 단일 파일 저장소의 둘째 검사. p의 노드는 n, q의 노드는 q1과 q2다 ─────────────────────
@@ -50,6 +52,22 @@ def test_a_caller_that_swallows_the_refusal_commits_nothing(populated):  # noqa:
     with pytest.raises(RuntimeError):
         _write(populated, "n", "q1", swallow=True)
     assert _state(populated[1]) == before
+
+
+def test_an_old_file_without_the_delete_tables_has_the_check(populated):  # noqa: F811
+    """이 표가 없는 단일 파일은 팩의 세대를 확인하지 않는다. 끝 노드의 소유는 본다."""
+    shared, graph = populated[1:3]
+    conn = shared.connection()
+    conn.execute("DROP TABLE pack_delete_active")
+    conn.execute("DROP TABLE pack_delete_operations")
+    conn.commit()
+    for target, refused in (("q1", True), ("n", False)):
+        with pytest.raises(RuntimeError, match="endpoint owner") if refused else contextlib.nullcontext():
+            with shared.unit_of_work():
+                graph.upsert_node("Thing", f"new-{target}", {"pack_id": "p"}, "concept")
+                graph.upsert_edge("Thing", "n", "rel", "Thing", target, {"pack_id": "p"})
+        assert (graph.get_node("Thing", f"new-{target}") is None) is refused
+    assert [tuple(row) for row in conn.execute("SELECT from_id, to_id FROM graph_edges")] == [("n", "n")]
 
 
 @pytest.mark.parametrize("target, stored", [("new", True), ("q1", True), ("nowhere", False)])
@@ -85,7 +103,7 @@ def test_the_refusal_names_the_node_and_the_way_out(env):  # noqa: F811
     edge = {"from_space": "evidence", "from_id": "ev-1", "relation": "mentions", "to_space": "subject", "to_id": "org-1"}
     _give_away(env, "graph_nodes", "node_id = 'org-1'")
     answer = _call(env, "ontology_add_edge", who=env.principal, **edge, pack_id=PACK)["error"]
-    assert answer.startswith("org-1: this node is already attributed to a different pack") and RULE in answer
+    assert answer.startswith("org-1: this node is already attributed to a different pack") and answer.endswith(RULE)
     ingested = _call(env, "pack_ingest", who=env.principal, pack_id=PACK, edges=[edge])
     assert ingested["edge_errors"] == [f"ev-1→org-1: {answer}"] and not ingested.get("reject_codes")
     assert "secret-pack" not in json.dumps([answer, ingested])
