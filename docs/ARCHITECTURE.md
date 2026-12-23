@@ -165,6 +165,12 @@ handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽�
 `state_changed`(계획 뒤 다른 쓰기가 같은 id를 차지함), `mismatch`(그 밖)다. `mismatch`는 계획 함수가 실제 글과
 어긋난 결함을 뜻한다.
 
+팩 적재 스크립트는 `opencrab.pack.load.prepared_load`로 같은 순서를 쓴다(#1058). 부르는 방법은
+[팩 계약 계층 6-4절](pack-contract-layer.md#6-4-적재의-임베딩은-writelock을-잡기-전에-끝낼-수-있다-1058)에 있다. 이
+입구의 표는 성공한 벡터만 갖고 잠금 안에서는 읽기만 한다. 그래서 이유의 뜻이 조금 다르다. `prepare_failed`는
+준비할 때 임베딩이나 계획이 실패한 것까지, `mismatch`는 준비한 뒤 저장소나 입력이 바뀐 것까지 센다.
+`over_limit`는 메모리 상한에서 준비를 멈춘 것이다.
+
 임베딩하는 쓰기 도구를 더할 때는 `@tool(..., writes=True, plan=<계획 함수>)`로 등록한다. 계획 함수를 주지 않아도
 저장 결과는 같지만 임베딩이 잠금 안에서 돈다. 정비 명령 셋은 잠금 안에서 임베딩한다. 정비 구간에서 도는 `versions migrate`, 서비스가 떠 있으면
 거부하는 `scripts/repair_store_mismatch_499.py`, 등록부가 없던 자료를 한 번 옮기는

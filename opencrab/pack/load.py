@@ -51,11 +51,13 @@ import logging
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from functools import cache, wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from opencrab.common.graph_identity import (
     GraphMigrationConflict,
@@ -78,13 +80,15 @@ from opencrab.pack.normalize import (
     transform_node,
     with_chunk_space,
 )
-from opencrab.pack.ownership import get_pack, in_open_unit, record_pack_write
+from opencrab.pack.ownership import assert_writable, get_pack, in_open_unit, record_pack_write
+from opencrab.pack.prepared_write import PackReplacedError, WritePlan, planned_node, prepared_write
 from opencrab.pack.write_gate import (
     IdentityUnverifiableError,
     IdentityWriteRejectedError,
     authorize,
     authorize_delete,
 )
+from opencrab.stores import _prepared_embeddings as embeddings
 from opencrab.stores._pg_data_dir import check_data_dir
 from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import is_single_file
@@ -96,6 +100,9 @@ from opencrab.versions.owned import is_reserved as is_reserved_id
 # 로거 이름은 `__name__` 이다. 이관 전에는 호출자 스크립트 파일명으로 고정돼 있었는데
 # 그 이름에 의존하는 곳은 정의 자신뿐이었다(전수 grep 1건).
 log = logging.getLogger(__name__)
+
+# 청크 적재가 한 번에 임베딩하는 건수의 기본값. ``prepared_load``도 같은 묶음으로 준비한다.
+CHUNK_BATCH = 256
 
 
 class ChunkTransactionUncertainError(RuntimeError):
@@ -3279,6 +3286,162 @@ def _doc_node_fingerprints(
             return out
 
 
+class _NodeState(NamedTuple):
+    """입력 노드 하나를 저장된 행과 비교한 결과. ``space``는 같음을 판정할 수 있으면 정규화한 공간이다."""
+
+    space: Any
+    same: bool = False
+    doc_missing: bool = False
+    doc_stale: bool = False
+    doc_unreadable: bool = False
+
+
+def _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps) -> _NodeState:
+    """입력 노드가 저장된 그래프 행 ``live``와 문서 행과 같은지 본다. 쓰지 않는다.
+
+    증분 적재와 ``prepared_load``(#1058)가 함께 부른다. 둘이 다르게 판정하면 잠금 안에서 다시 임베딩한다.
+    """
+    # #379: same 판정 전에 `prepare_node()`(add_node 가 쓰는 것과
+    # 같은 정규화/검증 함수)를 raw `props` 에 통과시킨다. 필터로
+    # 키를 빼서 비교하기 전에 값 자체를 검증해, 필터가 불량 값을
+    # 함께 지워 same 으로 오판하는 부류(중첩 properties.space 타입
+    # 오류, 중첩 properties.id 불일치 등)를 필터 키 구성과 무관하게
+    # 막는다. 실패하면 이 행은 same 후보에서 빠지고
+    # raw space/props 를 그대로 쓴 기존 쓰기 시도 경로로 간다.
+    # 그 경로가 어떤 카운터(skip/chg/err)로 떨어지는지는 이 비교
+    # 단계가 정하지 않는다(설계 문서 첫 줄의 비약속 참고).
+    try:
+        cmp_node_type, cmp_props, cmp_space, _cmp_digest = prepare_node(
+            node_type, node_id, props, space_id=space,
+        )
+    except (GraphPropertyValidationError, ValueError):
+        return _NodeState(space)
+    # #301 등 이 행의 나머지 처리(doc 대사, 구 타입 스윕, 쓰기
+    # 시도)가 정규화된 space 와 정합하도록 raw 값을 대신한다.
+    # 재대입을 생략하면 top-level space=None + 중첩
+    # properties.space="concept" 조합에서 아래의 같음 판정은
+    # `cmp_space` 를 직접 봐 그대로 참이지만, same 경로 안의
+    # `doc_row_missing` 판정(아래)은 이 지역 `space`(raw
+    # None)를 써 실제로 존재하는 doc space 를 유실로
+    # 오판한다(#301 오경보). doc_row_missing 이 참이면 same
+    # 경로의 doc 정리(`_cleanup_stale_doc_spaces`)는 건너뛰고
+    # 대신 chg 경로로 낙하해 raw space=None 으로 쓰기를
+    # 시도하며, 그 쓰기는 문법 검증에서 거부돼 skip 으로
+    # 떨어진다(실측:
+    # test_normalized_space_reassignment_avoids_false_doc_row_missing,
+    # tests/test_pack_load.py). doc 행이 실제로 지워지는 것은
+    # 아니다.
+    space = cmp_space
+
+    # `normalize_node_properties` 가 "id" 를 node_id 로
+    # **항상** 채워 넣는다(원본에 없어도). 불일치는 여기서 이미
+    # 거부하므로(중첩 properties.id 불일치 방어), 통과한 시점의
+    # "id" 는 무조건 node_id 와 같다. "space" 는 다르다:
+    # `normalize_space` 는 effective 값이 있으면 "space" 를 그
+    # 값으로 채우지만 없으면(top-level space=None 이고 중첩
+    # properties.space 도 없으면) 아예 키를 지운다(조건부
+    # 주입/제거, prepare_node 직접 호출로 실측). 이 두 값의
+    # 동일성은 아래 딕셔너리 비교가 아니라
+    # `live[0]==cmp_node_type`/`live[1]==cmp_space` 로 이미
+    # 따로 검사하므로, 딕셔너리 비교에서는 기존
+    # `FILE_NODE_IGNORED_KEYS`/`STORED_NODE_IGNORED_KEYS` 로
+    # 뺀다(안 빼면 `live[2]` 가 이 두 키를 구조적으로 안 담는
+    # 라이브 스냅샷과 매번 chg 로 어긋난다,
+    # test_identical_row_is_skipped_without_touching_any_store /
+    # test_live_property_drift_converges_in_one_run /
+    # test_file_side_store_injected_key_converges_after_first_run
+    # 로 검출력 확인). 이 정규화 이전에는 파일 쪽에서 "id" 를
+    # 빼지 않아도 됐지만(파일 원본 props 에 "id" 가 없으면
+    # 라이브와 저절로 키 집합이 맞았다), `prepare_node` 가 "id"
+    # 를 항상 주입하므로 이제는 파일 쪽도 반드시 빼야 한다(위
+    # 상수 주석, #379). `owner_id` 는 `prepare_node` 가 값을
+    # 손대지 않으므로 이 정규화가 강제하는 대칭 삭제 사유가
+    # 없고, 기존 설계(위 상수 주석, #358)가 정한 대로 라이브
+    # 쪽에서만 빠진다(#378 관찰 유지).
+    file_cmp = {k: v for k, v in cmp_props.items()
+                if k not in FILE_NODE_IGNORED_KEYS}
+    live_cmp = {k: v for k, v in live[2].items()
+                if k not in STORED_NODE_IGNORED_KEYS}
+    # 싱크 완전성 표(#358 재리뷰, 리드 요청). `add_node`
+    # (opencrab/ontology/builder.py) 가 쓰는 영속 저장소 5개가
+    # 이 same 판정 뒤에도 어긋날 수 있는지, 어긋나면 어느 조건이
+    # 잡는지 전수 정리한다. 설계 근거: #358 설계 r7(문서 소유자
+    # 누락 키).
+    #
+    # | 저장소                          | same 뒤 어긋날 수 있는가 | 잡는 조건                                    |
+    # |----------------------------------|--------------------------|-----------------------------------------------|
+    # | graph(노드+인접 edge 타입 스냅샷) | 그렇다(그래프 쓰기 실패) | file_cmp==live_cmp, live[1]==cmp_space(P1-A, #379 재검토). edge 타입 스냅샷은 노드 갱신과 같은 트랜잭션(_sql_graph_base.py, neo4j_store.py)이라 독립 축이 아니다 |
+    # | docs(행 존재, 일반 노드)          | 그렇다                   | doc_row_missing(R2)                            |
+    # | docs(행 존재/공간 잔재, 앵커)     | **그렇다(의도적 미검사, 이번 라운드가 만든 gap 아님)** | 없음. F4-b 가 doc_node_spaces 조회에서 앵커를 빼고, R2 가 doc_row_missing 에도 같은 제외를 걸어 그 오탐(앵커마다 매 런 행 부재로 오판)을 막았다 |
+    # | docs(공간 잔재, 일반 노드)        | 그렇다                   | _cleanup_stale_doc_spaces(F4-c)                |
+    # | docs.properties.owner_id          | **그렇다, 이 PR 은 안 잡는다(범위 좁힘, 위 상수 주석 참고)** | 없음. owner_id 는 스키마 정의가 없는 순수 시스템 스탬프 필드라 실 데이터에 파일 쪽 owner_id 가 실리지 않는다(2026-09-14 실측: grammar/schema 전역에 owner_id 필드 정의 0건). 안 실리면 재스탬프가 영영 안 되고, 실리면 매 런 전량 재기록이 된다. 양방향으로 어긋난 계약이라 #378 로 이관 |
+    # | docs.node_type                    | 그렇다                   | doc_row_stale(#374, `_doc_node_fingerprints` 의 node_type 비교). 비교는 행을 읽고 지문으로 만들 수 있고 팩의 지문 조회가 성공했을 때만 한다. 아니면 기존 same 경로를 따르고 비교 생략 집계 경고를 남긴다 |
+    # | docs.properties.<그 외 필드>      | 그렇다                   | doc_row_stale(#374, 무시 키를 뺀 properties 지문 비교). 부분 기록 잔존(그래프 성공, upsert_node_doc 실패)을 다음 런이 고친다. #358 이 없앤 우연한 자가 치유의 대체물이다. node_type 행과 같은 비교 가능 조건이 붙는다 |
+    # | docs(audit_log, 별도 테이블)      | **그렇다, 이 PR 은 안 잡는다(2라운드 신규 확인)** | 없음. log_event 가 문서 upsert 와 같은 try 블록이라 그 실패만으로 stores.docs 상태가 에러로 찍힐 수 있다. #375 로 이관 |
+    # | sql registry ((space,node_id): node_type) | Yes (a stale type can persist) | Current readers count rows, copy values, or select by id. They do not use node_type for semantic decisions. The same path needs no convergence check. Reconsider this row if an active reader uses node_type for semantic decisions (#376). |
+    # | vector(노드 임베딩)               | 그렇다(부분 복원·백엔드 삭제) | vec_row_missing(R1/opt-in, #377 로 해소 — load_chunks_incremental 의 R1/recover_vectors(#332) 와 같은 패턴을 `load_nodes_incremental`의 same 갈래에 이식) |
+    #
+    # 표가 드러내는 것: docs.node_type 과 docs.properties.<그 외 필드>는
+    # #374 가 아래 doc_row_stale 로 닫았다. docs(audit_log)는 #375 가 상태를
+    # 분리했고 치유는 하지 않는다(추가만 되는 이벤트라 비교할 기대 상태가
+    # 없다). sql(registry)는 #376, owner_id 는 #378 로 이관했다.
+    # vector(노드)는 #377 이 `load_nodes_incremental` 안에서 해소했다(그 함수의
+    # vec_row_missing). "add_node 가 여러 저장소에 나눠 쓰고 부분
+    # 실패가 가능하다"는 더 큰 부류의 남은 사각지대이며, #358(space 대칭
+    # 필터)의 범위를 넘는다. docs(행 존재/공간 잔재, 앵커)는 이 네 축과
+    # 성격이 다르다(#377 해소로 다섯에서 넷으로 줄었다). 이번 라운드가
+    # 만든 gap 이 아니라 F4-b 와 R2 가 이미 받아들인 기존 설계 경계이므로 이슈로 묶지 않는다.
+    # docs(행 존재, 일반 노드) 행의 재발 여부는 `load_nodes_incremental`의 `n_doc_recovered`
+    # 집계 경고로 관측한다(#301). doc 쓰기가 지속 실패 중이면 이 값이
+    # 매 런 0 아래로 안 떨어진다.
+    if not (live[0] == cmp_node_type and file_cmp == live_cmp and live[1] == cmp_space):
+        return _NodeState(space)
+
+    # R2(#142 재리뷰): graph 는 same 이어도 이번 space 의 doc 행이
+    # 없을 수 있다 — 지난 런의 add_node 가 graph 는 쓰고 doc 만
+    # 실패한 잔재(그 실패는 err 로 잡혔지만 graph 기준선은 이미
+    # 전진해 다음 런이 same 으로만 본다, doc 행 영구 유실).
+    # 앵커는 doc_node_spaces 에 애초에 없다(F4-b 가 뺀다) — 검사하면
+    # 앵커마다 매 런 오탐 재적재 루프가 열린다.
+    is_anchor = _is_anchor_node(node_id, props)
+    doc_row_missing = (
+        not is_anchor
+        and space not in doc_node_spaces.get(node_id, set())
+    )
+    # #374: 행이 있어도 값이 `add_node` 가 쓸 것(`file_cmp`, 이 시점엔
+    # `live_cmp` 와 같다)과 다르면 지난 런의 문서 쓰기 실패 잔재다.
+    # 지문 맵에 행이 없으면(호출자 스냅샷 이후 삭제) 같은 취급이다.
+    # 지문 맵이 `None`(조회 실패)이거나 이 행의 값이 `None`(해석 불가)이거나
+    # 파일 쪽 지문을 못 만들면 비교하지 않는다. 기존 same 경로 그대로다.
+    doc_row_stale = doc_unreadable = False
+    if not is_anchor and not doc_row_missing and doc_fps is not None:
+        try:
+            if (space, node_id) not in doc_fps:
+                doc_row_stale = True  # 스냅샷 뒤 행이 사라졌다
+            else:
+                doc_fp = doc_fps[(space, node_id)]
+                if doc_fp is None:
+                    doc_unreadable = True
+                else:
+                    doc_row_stale = doc_fp != _doc_content_fingerprint(
+                        cmp_node_type, file_cmp)
+        except Exception:
+            doc_unreadable = True
+    return _NodeState(space, True, doc_row_missing, doc_row_stale, doc_unreadable)
+
+
+def _vector_lost(vec_set, item_id) -> bool:
+    """열거한 벡터 id에 없는가. 열거하지 못했으면(``None``) 거짓이다."""
+    return vec_set is not None and item_id not in vec_set
+
+
+def _chunk_text_change(live, text) -> str | None:
+    """청크를 새로 임베딩할 이유. 저장된 행이 없으면 ``"new"``, 본문이 다르면 ``"txt"``다."""
+    if live is None:
+        return "new"
+    return "txt" if live[0] != text else None
+
+
 @_loader_write_boundary
 def load_nodes_incremental(
     pack_name: str,
@@ -3531,138 +3694,12 @@ def load_nodes_incremental(
 
         live = live_nodes.get(node_id)
         if live is not None:
-            # #379: same 판정 전에 `prepare_node()`(add_node 가 쓰는 것과
-            # 같은 정규화/검증 함수)를 raw `props` 에 통과시킨다. 필터로
-            # 키를 빼서 비교하기 전에 값 자체를 검증해, 필터가 불량 값을
-            # 함께 지워 same 으로 오판하는 부류(중첩 properties.space 타입
-            # 오류, 중첩 properties.id 불일치 등)를 필터 키 구성과 무관하게
-            # 막는다. 실패하면 cmp_ok=False, 이 행은 same 후보에서 빠지고
-            # raw space/props 를 그대로 쓴 기존 쓰기 시도 경로(아래)로 간다.
-            # 그 경로가 어떤 카운터(skip/chg/err)로 떨어지는지는 이 비교
-            # 단계가 정하지 않는다(설계 문서 첫 줄의 비약속 참고).
-            try:
-                cmp_node_type, cmp_props, cmp_space, _cmp_digest = prepare_node(
-                    node_type, node_id, props, space_id=space,
-                )
-            except (GraphPropertyValidationError, ValueError):
-                cmp_ok = False
-            else:
-                cmp_ok = True
-                # #301 등 이 행의 나머지 처리(doc 대사, 구 타입 스윕, 쓰기
-                # 시도)가 정규화된 space 와 정합하도록 raw 값을 대신한다.
-                # 재대입을 생략하면 top-level space=None + 중첩
-                # properties.space="concept" 조합에서 `is_same`(아래) 은
-                # `cmp_space` 를 직접 봐 그대로 참이지만, same 경로 안의
-                # `doc_row_missing` 판정(아래)은 이 지역 `space`(raw
-                # None)를 써 실제로 존재하는 doc space 를 유실로
-                # 오판한다(#301 오경보). doc_row_missing 이 참이면 same
-                # 경로의 doc 정리(`_cleanup_stale_doc_spaces`)는 건너뛰고
-                # 대신 chg 경로로 낙하해 raw space=None 으로 쓰기를
-                # 시도하며, 그 쓰기는 문법 검증에서 거부돼 skip 으로
-                # 떨어진다(실측:
-                # test_normalized_space_reassignment_avoids_false_doc_row_missing,
-                # tests/test_pack_load.py). doc 행이 실제로 지워지는 것은
-                # 아니다.
-                space = cmp_space
-
-            is_same = False
-            if cmp_ok:
-                # `normalize_node_properties` 가 "id" 를 node_id 로
-                # **항상** 채워 넣는다(원본에 없어도). 불일치는 여기서 이미
-                # 거부하므로(중첩 properties.id 불일치 방어), 통과한 시점의
-                # "id" 는 무조건 node_id 와 같다. "space" 는 다르다:
-                # `normalize_space` 는 effective 값이 있으면 "space" 를 그
-                # 값으로 채우지만 없으면(top-level space=None 이고 중첩
-                # properties.space 도 없으면) 아예 키를 지운다(조건부
-                # 주입/제거, prepare_node 직접 호출로 실측). 이 두 값의
-                # 동일성은 아래 딕셔너리 비교가 아니라
-                # `live[0]==cmp_node_type`/`live[1]==cmp_space` 로 이미
-                # 따로 검사하므로, 딕셔너리 비교에서는 기존
-                # `FILE_NODE_IGNORED_KEYS`/`STORED_NODE_IGNORED_KEYS` 로
-                # 뺀다(안 빼면 `live[2]` 가 이 두 키를 구조적으로 안 담는
-                # 라이브 스냅샷과 매번 chg 로 어긋난다,
-                # test_identical_row_is_skipped_without_touching_any_store /
-                # test_live_property_drift_converges_in_one_run /
-                # test_file_side_store_injected_key_converges_after_first_run
-                # 로 검출력 확인). 이 정규화 이전에는 파일 쪽에서 "id" 를
-                # 빼지 않아도 됐지만(파일 원본 props 에 "id" 가 없으면
-                # 라이브와 저절로 키 집합이 맞았다), `prepare_node` 가 "id"
-                # 를 항상 주입하므로 이제는 파일 쪽도 반드시 빼야 한다(위
-                # 상수 주석, #379). `owner_id` 는 `prepare_node` 가 값을
-                # 손대지 않으므로 이 정규화가 강제하는 대칭 삭제 사유가
-                # 없고, 기존 설계(위 상수 주석, #358)가 정한 대로 라이브
-                # 쪽에서만 빠진다(#378 관찰 유지).
-                file_cmp = {k: v for k, v in cmp_props.items()
-                            if k not in FILE_NODE_IGNORED_KEYS}
-                live_cmp = {k: v for k, v in live[2].items()
-                            if k not in STORED_NODE_IGNORED_KEYS}
-                # 싱크 완전성 표(#358 재리뷰, 리드 요청). `add_node`
-                # (opencrab/ontology/builder.py) 가 쓰는 영속 저장소 5개가
-                # 이 same 판정 뒤에도 어긋날 수 있는지, 어긋나면 어느 조건이
-                # 잡는지 전수 정리한다. 설계 근거: #358 설계 r7(문서 소유자
-                # 누락 키).
-                #
-                # | 저장소                          | same 뒤 어긋날 수 있는가 | 잡는 조건                                    |
-                # |----------------------------------|--------------------------|-----------------------------------------------|
-                # | graph(노드+인접 edge 타입 스냅샷) | 그렇다(그래프 쓰기 실패) | file_cmp==live_cmp, live[1]==cmp_space(P1-A, #379 재검토). edge 타입 스냅샷은 노드 갱신과 같은 트랜잭션(_sql_graph_base.py, neo4j_store.py)이라 독립 축이 아니다 |
-                # | docs(행 존재, 일반 노드)          | 그렇다                   | doc_row_missing(R2)                            |
-                # | docs(행 존재/공간 잔재, 앵커)     | **그렇다(의도적 미검사, 이번 라운드가 만든 gap 아님)** | 없음. F4-b 가 doc_node_spaces 조회에서 앵커를 빼고, R2 가 doc_row_missing 에도 같은 제외를 걸어 그 오탐(앵커마다 매 런 행 부재로 오판)을 막았다 |
-                # | docs(공간 잔재, 일반 노드)        | 그렇다                   | _cleanup_stale_doc_spaces(F4-c)                |
-                # | docs.properties.owner_id          | **그렇다, 이 PR 은 안 잡는다(범위 좁힘, 위 상수 주석 참고)** | 없음. owner_id 는 스키마 정의가 없는 순수 시스템 스탬프 필드라 실 데이터에 파일 쪽 owner_id 가 실리지 않는다(2026-09-14 실측: grammar/schema 전역에 owner_id 필드 정의 0건). 안 실리면 재스탬프가 영영 안 되고, 실리면 매 런 전량 재기록이 된다. 양방향으로 어긋난 계약이라 #378 로 이관 |
-                # | docs.node_type                    | 그렇다                   | doc_row_stale(#374, `_doc_node_fingerprints` 의 node_type 비교). 비교는 행을 읽고 지문으로 만들 수 있고 팩의 지문 조회가 성공했을 때만 한다. 아니면 기존 same 경로를 따르고 비교 생략 집계 경고를 남긴다 |
-                # | docs.properties.<그 외 필드>      | 그렇다                   | doc_row_stale(#374, 무시 키를 뺀 properties 지문 비교). 부분 기록 잔존(그래프 성공, upsert_node_doc 실패)을 다음 런이 고친다. #358 이 없앤 우연한 자가 치유의 대체물이다. node_type 행과 같은 비교 가능 조건이 붙는다 |
-                # | docs(audit_log, 별도 테이블)      | **그렇다, 이 PR 은 안 잡는다(2라운드 신규 확인)** | 없음. log_event 가 문서 upsert 와 같은 try 블록이라 그 실패만으로 stores.docs 상태가 에러로 찍힐 수 있다. #375 로 이관 |
-                # | sql registry ((space,node_id): node_type) | Yes (a stale type can persist) | Current readers count rows, copy values, or select by id. They do not use node_type for semantic decisions. The same path needs no convergence check. Reconsider this row if an active reader uses node_type for semantic decisions (#376). |
-                # | vector(노드 임베딩)               | 그렇다(부분 복원·백엔드 삭제) | vec_row_missing(R1/opt-in, #377 로 해소 — load_chunks_incremental 의 R1/recover_vectors(#332) 와 같은 패턴을 아래 is_same 블록에 이식) |
-                #
-                # 표가 드러내는 것: docs.node_type 과 docs.properties.<그 외 필드>는
-                # #374 가 위 doc_row_stale 로 닫았다. docs(audit_log)는 #375 가 상태를
-                # 분리했고 치유는 하지 않는다(추가만 되는 이벤트라 비교할 기대 상태가
-                # 없다). sql(registry)는 #376, owner_id 는 #378 로 이관했다.
-                # vector(노드)는 #377 이 이 함수 안에서 직접 해소했다(아래
-                # vec_row_missing). "add_node 가 여러 저장소에 나눠 쓰고 부분
-                # 실패가 가능하다"는 더 큰 부류의 남은 사각지대이며, #358(space 대칭
-                # 필터)의 범위를 넘는다. docs(행 존재/공간 잔재, 앵커)는 이 네 축과
-                # 성격이 다르다(#377 해소로 다섯에서 넷으로 줄었다). 이번 라운드가
-                # 만든 gap 이 아니라 F4-b(`4d6878d`)와
-                # R2(`1f97bb3`)가 이미 받아들인 기존 설계 경계이므로 이슈로 묶지 않는다.
-                # docs(행 존재, 일반 노드) 행의 재발 여부는 이 함수의 `n_doc_recovered`
-                # 집계 경고로 관측한다(#301). doc 쓰기가 지속 실패 중이면 이 값이
-                # 매 런 0 아래로 안 떨어진다.
-                is_same = (live[0] == cmp_node_type and file_cmp == live_cmp
-                           and live[1] == cmp_space)
-
-            if is_same:
-                # R2(#142 재리뷰): graph 는 same 이어도 이번 space 의 doc 행이
-                # 없을 수 있다 — 지난 런의 add_node 가 graph 는 쓰고 doc 만
-                # 실패한 잔재(그 실패는 err 로 잡혔지만 graph 기준선은 이미
-                # 전진해 다음 런이 same 으로만 본다, doc 행 영구 유실).
-                # 앵커는 doc_node_spaces 에 애초에 없다(F4-b 가 뺀다) — 검사하면
-                # 앵커마다 매 런 오탐 재적재 루프가 열린다.
-                is_anchor = _is_anchor_node(node_id, props)
-                doc_row_missing = (
-                    not is_anchor
-                    and space not in doc_node_spaces.get(node_id, set())
-                )
-                # #374: 행이 있어도 값이 `add_node` 가 쓸 것(`file_cmp`, 이 시점엔
-                # `live_cmp` 와 같다)과 다르면 지난 런의 문서 쓰기 실패 잔재다.
-                # 지문 맵에 행이 없으면(호출자 스냅샷 이후 삭제) 같은 취급이다.
-                # 지문 맵이 `None`(조회 실패)이거나 이 행의 값이 `None`(해석 불가)이거나
-                # 파일 쪽 지문을 못 만들면 비교하지 않는다. 기존 same 경로 그대로다.
-                doc_row_stale = False
-                if not is_anchor and not doc_row_missing and doc_fps is not None:
-                    try:
-                        if (space, node_id) not in doc_fps:
-                            doc_row_stale = True  # 스냅샷 뒤 행이 사라졌다
-                        else:
-                            doc_fp = doc_fps[(space, node_id)]
-                            if doc_fp is None:
-                                n_doc_unreadable += 1
-                            else:
-                                doc_row_stale = doc_fp != _doc_content_fingerprint(
-                                    cmp_node_type, file_cmp)
-                    except Exception:
-                        n_doc_unreadable += 1
+            state = _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps)
+            # 이 행의 나머지 처리(doc 대사, 구 타입 스윕, 쓰기 시도)도 정규화한 공간을 쓴다.
+            space = state.space
+            if state.same:
+                doc_row_missing, doc_row_stale = state.doc_missing, state.doc_stale
+                n_doc_unreadable += state.doc_unreadable
 
                 # R1/opt-in(#377): doc 과 독립으로 벡터 유실을 판정한다. 하나의
                 # if/else 에 얹으면 ①벡터만 유실인데 doc 로그가 같이 찍히거나
@@ -3671,7 +3708,7 @@ def load_nodes_incremental(
                 # 차단 사유 1) — 그래서 완전히 분리한다.
                 vec_row_missing = False
                 if vec_set is not None:
-                    vec_row_missing = node_id not in vec_set
+                    vec_row_missing = _vector_lost(vec_set, node_id)
                 elif vec_get_by_id is not None:
                     try:
                         hit = vec_get_by_id(node_id)
@@ -4221,7 +4258,7 @@ def load_chunks(
     chunks_file: Path,
     vec,
     docs,
-    batch_size: int = 256,
+    batch_size: int = CHUNK_BATCH,
     *,
     sql,
 ) -> tuple[int, int]:
@@ -4429,7 +4466,7 @@ def load_chunks_incremental(
     vec,
     docs,
     live_chunks: dict[str, tuple[str, dict]],
-    batch_size: int = 256,
+    batch_size: int = CHUNK_BATCH,
     *,
     sql,
     recover_vectors: bool = False,
@@ -4657,16 +4694,12 @@ def load_chunks_incremental(
                 transform_chunk_meta(pack_name, row),
                 resolve_chunk_space(row, live[1] if live is not None else None))
 
-            if live is None:
+            change = _chunk_text_change(live, row["text"])
+            if change is not None:
                 b_ids.append(chunk_id)
                 b_texts.append(row["text"])
                 b_metas.append(meta)
-                b_kinds.append("new")
-            elif live[0] != row["text"]:
-                b_ids.append(chunk_id)
-                b_texts.append(row["text"])
-                b_metas.append(meta)
-                b_kinds.append("txt")
+                b_kinds.append(change)
             elif strip_retired_keys(live[1]) != meta:
                 try:
                     with (write_unit() if atomic else contextlib.nullcontext()):
@@ -4692,7 +4725,7 @@ def load_chunks_incremental(
                         log.warning("청크 메타갱신 오류(%s) %s reason=metadata_write_failed", pack_name, chunk_id)
                     else:
                         log.warning("청크 메타갱신 오류(%s) %s: %s", pack_name, (chunk_id if shared is not None else chunk_id[:8]), exc)
-            elif vec_set is not None and chunk_id not in vec_set:
+            elif _vector_lost(vec_set, chunk_id):
                 # R1: 텍스트·메타 모두 라이브와 동일하지만 벡터가 없다(부분 복원·
                 # 백엔드 삭제로 유실). same 으로 넘기면 다음 증분도 텍스트·메타가
                 # 여전히 같으니 또 same — **영구 부재**다. 기존 txt 배치 경로로
@@ -4773,6 +4806,146 @@ def load_chunks_incremental(
                 "벡터 유실 회수 미확인(%s): %d건 — 단건 조회 오류로 확인하지 못했다",
                 pack_name, vec_unrecovered)
     return c_new, c_txt, c_meta, c_same, err, bypack_ids, vec_unrecovered
+
+
+@dataclass(frozen=True)
+class LoadInput:
+    """``prepared_load``가 임베딩을 준비할 팩 하나. ``incremental``은 뒤에 부를 적재기의 종류다."""
+
+    pack_name: str
+    nodes_file: Path | None = None
+    chunks_file: Path | None = None
+    incremental: bool = True
+
+
+@contextlib.contextmanager
+def prepared_load(
+    inputs: Iterable[LoadInput],
+    *,
+    builder: OntologyBuilder,
+    lock: Callable[[], contextlib.AbstractContextManager[Any]],
+    max_bytes: int = 256 * 1024 * 1024,
+) -> Iterator[None]:
+    """적재할 글을 임베딩한 뒤 ``lock``을 잡고 블록을 실행한다. 블록 안에서 지금의 적재기를 그대로 부른다(#1058).
+
+    임베딩하는 동안 다른 쓰기가 기다리지 않게 하려는 것이다. 저장 결과를 바꾸지 않는다. 적재기는 잠금 안에서
+    저장소를 다시 읽고 판정하며, 준비가 빗나간 글만 그 자리에서 임베딩한다.
+
+    - 저장소는 이 함수를 부르기 전에 열고 블록 안에서 그대로 쓴다. 다시 열면 준비한 벡터를 쓰지 못한다.
+    - 열린 쓰기 단위 안에서 부르지 않는다. 임베딩하는 동안 그 단위의 잠금을 쥐게 된다.
+    - 팩은 미리 등록한다. 쓸 수 없는 팩은 준비하지 않는다. 오류는 적재기가 낸다.
+    - 준비하는 동안 대상 팩의 등록이 지워졌거나, 생겼거나, 같은 id로 다시 만들어졌으면 블록을 실행하지 않고
+      ``PackReplacedError``로 끝난다. 그대로 적재하면 마감이 새 팩의 행을 지울 수 있다.
+    - 글과 벡터가 ``max_bytes``를 넘으면 남은 글은 잠금 안에서 임베딩한다. 피하려면 팩을 나눠 부른다. 한 팩의
+      입력을 나누면 안 된다. 마감은 팩의 전체 입력으로 한 번만 한다.
+    """
+    require_live_data("prepared_load")
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
+    principal = _require_bound_principal()
+    inputs = list(inputs)
+    sql = builder._sql
+    names = sorted({item.pack_name for item in inputs})
+    before = _pack_identities(sql, names)
+
+    @contextlib.contextmanager
+    def locked() -> Iterator[None]:
+        # 계획이 예외로 끝나도 이 검사는 남는다.
+        with lock():
+            if _pack_identities(sql, names) != before:
+                raise PackReplacedError
+            yield
+
+    def plan() -> WritePlan:
+        return WritePlan(builder._vec, _load_texts(inputs, builder, principal), max_bytes=max_bytes)
+
+    with prepared_write("pack load", plan, locked):
+        yield
+
+
+def _pack_identities(sql, names) -> dict[str, tuple[Any, Any] | None]:
+    """팩마다 등록 시각과 세대. 세대는 단일 SQLite에서만 읽는다. 등록되지 않은 팩은 ``None``이다.
+
+    다섯 파일의 등록 시각은 초 단위라, 만든 팩을 같은 초 안에 지우고 다시 만들면 구별하지 못한다.
+    """
+    shared = getattr(sql, "shared_file", None)
+
+    def registered(row):
+        # PostgreSQL의 글자는 접속의 시간대를 따른다. 접속이 달라도 같은 시각이면 같은 팩이다.
+        try:
+            return datetime.fromisoformat(row["created_at"])
+        except (TypeError, ValueError):
+            return row["created_at"]
+
+    return {
+        name: None if (row := get_pack(sql, name)) is None
+        else (registered(row), None if shared is None else shared.pack_incarnation(name))
+        for name in names
+    }
+
+
+def _load_texts(inputs, builder, principal) -> Iterator[list[str]]:
+    """적재기가 임베딩할 글을 같은 묶음으로 낸다. 팩 하나를 준비하지 못해도 다음 팩으로 간다."""
+    for item in inputs:
+        try:
+            assert_writable(builder._sql, principal, item.pack_name)
+            yield from _pack_texts(item, builder, principal)
+        except Exception as exc:  # noqa: BLE001 -- 준비는 추측이다. 같은 오류를 적재기가 자기 자리에서 낸다.
+            embeddings.note_reason(embeddings.PREPARE_FAILED)
+            log.warning("적재 임베딩 준비 중단(%s): %s", item.pack_name, type(exc).__name__)
+
+
+def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
+    graph, docs, vec = builder._graph, builder._docs, builder._vec
+    pack_name = item.pack_name
+    live = {"nodes": {}, "chunks": {}, "doc_node_spaces": {}}
+    doc_fps = vec_set = None
+    if item.incremental:
+        live = live_pack_state(pack_name, graph, docs, vec)
+        doc_fps = _doc_node_fingerprints(docs, pack_name) if item.nodes_file is not None else None
+        vec_set = live["vec_ids"] if live["vec_ids_confirmed"] else None
+
+    def node_text(row) -> str:
+        """이 행을 적재할 때 임베딩할 글. 임베딩하지 않으면 빈 글이다."""
+        space, node_type, node_id, props = transform_node(pack_name, row)
+        stored = live["nodes"].get(node_id)
+        if item.incremental:
+            if stored is not None:
+                state = _node_state(
+                    node_type, node_id, space, props, stored, live["doc_node_spaces"], doc_fps)
+                space = state.space
+                if (state.same and not state.doc_missing and not state.doc_stale
+                        and not _vector_lost(vec_set, node_id)):
+                    return ""
+            if _same_pack_source(docs, node_id, pack_name):
+                return ""  # 원문이 같은 id의 벡터를 갖는다(#529). 전량 적재는 이 구분 없이 쓴다.
+        return planned_node(
+            graph, principal, pack_name,
+            {"space": space, "node_type": node_type, "node_id": node_id, "properties": props},
+            origin="server", replaces=stored is not None)[0]
+
+    for row in iter_jsonl(item.nodes_file) if item.nodes_file is not None else ():
+        try:
+            text = node_text(row)
+        except Exception:  # noqa: BLE001 -- 적재기가 건너뛰거나 오류로 셀 행이다.
+            continue
+        if text:
+            yield [text]
+
+    seen: set[str] = set()
+    texts: list[str] = []
+    for row in iter_jsonl(item.chunks_file) if item.chunks_file is not None else ():
+        chunk_id = row["id"]
+        if chunk_id in seen or is_reserved_id(chunk_id):
+            continue
+        seen.add(chunk_id)
+        if _chunk_text_change(live["chunks"].get(chunk_id), row["text"]) or _vector_lost(vec_set, chunk_id):
+            texts.append(row["text"])
+        if len(texts) >= CHUNK_BATCH:
+            yield texts
+            texts = []
+    if texts:
+        yield texts
 
 
 def _current_graph_rows(graph, ids) -> dict[str, list[tuple[str, object]]]:
