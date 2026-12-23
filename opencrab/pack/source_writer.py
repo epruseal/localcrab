@@ -50,7 +50,7 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.observability.db_errors import redacted_chain_text
-from opencrab.observability.error_origin import receipt_text
+from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.ontology.builder import (
     SKIPPED_GRAPH_WRITE_FAILED,
     store_write_succeeded,
@@ -446,7 +446,7 @@ def write_source(
                 return {"source_id": source_id, "metadata": meta, "stores": {
                     "graph": "error: rolled back", "docs": "error: rolled back",
                     "sql": "error: rolled back", "documents": "error: rolled back",
-                    "chromadb": f"error: {type(exc).__name__}",
+                    "chromadb": f"error: {type_or_action(exc)}",
                 }}
         output = None
         try:
@@ -530,7 +530,7 @@ def write_source(
                 "doc-store upsert_source failed for source_id=%s: %s",
                 source_id, exc, exc_info=True,
             )
-            receipt["stores"]["documents"] = f"error: {type(exc).__name__}"
+            receipt["stores"]["documents"] = f"error: {type_or_action(exc)}"
             doc_failed = True
     else:
         receipt["stores"]["documents"] = "unavailable"
@@ -569,7 +569,7 @@ def write_source(
             "vector store ingest failed for source_id=%s: %s",
             source_id, redacted_chain_text(exc),
         )
-        receipt["stores"]["chromadb"] = f"error: {type(exc).__name__}"
+        receipt["stores"]["chromadb"] = f"error: {type_or_action(exc)}"
         return receipt
     receipt["stores"].update(vector_result.get("stores") or {})
     if store_write_succeeded(receipt["stores"], "chromadb"):

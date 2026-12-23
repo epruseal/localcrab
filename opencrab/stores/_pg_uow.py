@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Iterator
 from typing import Any
 
+from opencrab.stores._pg_data_dir import pack_write
 from opencrab.stores._single_file import RollbackOnlyError
 
 logger = logging.getLogger(__name__)
@@ -35,8 +36,9 @@ def lock_graph(conn: Any, graph: Any) -> None:
 class PgUnitOfWork:
     """한 엔진에서 스레드별 외부 트랜잭션을 관리한다."""
 
-    def __init__(self, engine: Any) -> None:
-        self.engine = engine
+    def __init__(self, engine: Any, *, schema: str | None = None) -> None:
+        """``schema``는 묶을 그래프와 문서 저장소의 스키마다. 데이터 디렉터리의 대조가 쓴다(#947)."""
+        self.engine, self.schema = engine, schema
         self._state = threading.local()
 
     @property
@@ -70,7 +72,23 @@ class PgUnitOfWork:
         self._state.after_commit.append(callback)
 
     @contextlib.contextmanager
-    def unit_of_work(self, *, outcome: dict | None = None) -> Iterator[Any]:
+    def _begin(self, isolation: str | None, read_only: bool) -> Iterator[Any]:
+        if not read_only:
+            with pack_write(self.engine, schema=self.schema, isolation=isolation) as conn:
+                yield conn
+            return
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql(f"SET TRANSACTION ISOLATION LEVEL {isolation or 'READ COMMITTED'}, READ ONLY")
+            yield conn
+
+    @contextlib.contextmanager
+    def unit_of_work(self, *, outcome: dict | None = None, isolation: str | None = None,
+                     read_only: bool = False) -> Iterator[Any]:
+        """바깥 트랜잭션을 연다. 이미 열려 있으면 그 연결을 쓰고 나머지 인자는 보지 않는다.
+
+        쓰는 단위는 데이터 디렉터리를 한 번 대조한다(#947). ``read_only``는 아무것도 바꾸지 않는 미리보기이고
+        대조하지 않는다. ``isolation``은 첫 문장으로 정할 격리 수준이다.
+        """
         if self.active:
             try:
                 yield self._state.connection
@@ -80,7 +98,7 @@ class PgUnitOfWork:
             return
         body_error = None
         try:
-            with self.engine.begin() as conn:
+            with self._begin(isolation, read_only) as conn:
                 self._state.connection = conn
                 self._state.rollback_only = False
                 self._state.after_commit = []
@@ -133,6 +151,6 @@ class PgUnitOfWork:
             else:
                 yield conn
         else:
-            manager = self.engine.begin() if write else self.engine.connect()
+            manager = pack_write(self.engine, schema=self.schema) if write else self.engine.connect()
             with manager as conn:
                 yield conn

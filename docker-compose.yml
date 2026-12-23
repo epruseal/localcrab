@@ -58,7 +58,11 @@ services:
       OPENCRAB_TIER: ${OPENCRAB_TIER:-free}
       OPENCRAB_CORS_ORIGINS: ${OPENCRAB_CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       POSTGRES_URL: postgresql://opencrab:opencrab@postgres:5432/opencrab
+      # The database accepts pack writes from one data directory (#947). Keep it when the container changes.
+      LOCAL_DATA_DIR: /var/lib/opencrab
       PORT: 8001
+    volumes:
+      - api_data:/var/lib/opencrab
     depends_on:
       postgres:
         condition: service_healthy
@@ -91,6 +95,7 @@ services:
 
 volumes:
   postgres_data:
+  api_data:
 
 networks:
   default:

@@ -145,29 +145,33 @@ def test_repeated_edge_moves_nothing_and_a_replaced_edge_does(env):
 @pytest.mark.parametrize("layout", ["five", pytest.param("pg", marks=needs_pg)])
 def test_every_write_leaves_a_recreated_pack_alone(tmp_path, monkeypatch, layout, name):
     """내용과 시각을 따로 쓰는 배치에서, 그사이 다시 만든 팩의 시각은 바뀌지 않는다."""
-    import opencrab.execution._sql as execution_sql
-
     e = DatesEnv(layout, tmp_path / "store", monkeypatch)
     later = "2021-01-01 00:00:00" + ("" if e.sql._is_sqlite else "+00")
-    real, records = execution_sql.write_connection, []
+    owner, opener = _record_opener(e)
+    real, records = getattr(owner, opener), []
 
-    def recreated(sql):
+    def recreated(target):
         records.append(1)
-        monkeypatch.setattr(execution_sql, "write_connection", real)
-        age(sql, created_at=later)
-        monkeypatch.setattr(execution_sql, "write_connection", recreated)
-        return real(sql)
+        age(e.sql, created_at=later)
+        return real(target)
 
     try:
-        monkeypatch.setattr(execution_sql, "write_connection", recreated)
-        (CONTENT_WRITES.get(name) or REMOVALS[name][0])(e)
-        monkeypatch.setattr(execution_sql, "write_connection", real)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(owner, opener, recreated)
+            (CONTENT_WRITES.get(name) or REMOVALS[name][0])(e)
         assert records
         row = times(e.sql)[PACK]
         assert (row["ingested_at"], row["updated_at"]) == (OLD, OLD)
     finally:
-        monkeypatch.setattr(execution_sql, "write_connection", real)
         e.close()
+
+
+def _record_opener(e):
+    """내용과 따로 쓰는 시각 기록이 여는 연결. PostgreSQL은 데이터 디렉터리를 대조하는 연결이다(#947)."""
+    import opencrab.execution._sql as execution_sql
+    import opencrab.pack.ownership as ownership
+
+    return (execution_sql, "write_connection") if e.sql._is_sqlite else (ownership, "pack_write")
 
 
 def test_anchor_write_is_not_content(env):
@@ -413,7 +417,7 @@ def test_loader_in_an_open_postgresql_unit_locks_before_it_writes(tmp_path, monk
 
         def before(_conn, _cursor, statement, *_a):
             text = statement.strip()
-            if "pg_advisory_xact_lock" in text:
+            if "pg_advisory_xact_lock" in text and "947" not in text:
                 seen.append("graph")
             elif "FROM packs" in text and text.endswith("FOR NO KEY UPDATE"):
                 seen.append("pack")
@@ -497,12 +501,10 @@ def test_late_record_does_not_touch_a_recreated_pack(env):
 
 def test_failed_record_outside_a_unit_is_only_a_warning(env, monkeypatch, caplog):
     """내용은 이미 저장됐다. 시각 기록의 실패가 쓰기를 실패로 만들지 않는다."""
-    import opencrab.execution._sql as execution_sql
-
-    def fail(_sql):
+    def fail(_target):
         raise RuntimeError("secret detail")
 
-    monkeypatch.setattr(execution_sql, "write_connection", fail)
+    monkeypatch.setattr(*_record_opener(env), fail)
     with caplog.at_level(logging.WARNING):
         record_pack_write(env.sql, PACK, ingested=True)
     assert "RuntimeError" in caplog.text and "secret detail" not in caplog.text

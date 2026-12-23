@@ -7,8 +7,10 @@ from typing import Any
 
 from sqlalchemy import text
 
+from opencrab.observability.error_origin import OperatorActionError
 from opencrab.pack.ownership import PackNotFoundError, _pack_id_candidates
 from opencrab.pack.write_gate import authorize_fork_copy
+from opencrab.stores._pg_data_dir import pack_write
 from opencrab.stores._pg_uow import PgUnitOfWork
 from opencrab.versions import fork, pg_write
 from opencrab.versions.errors import VersionWriteError
@@ -19,9 +21,9 @@ class Reservation(PgUnitOfWork):
 
     def __init__(self, stores: Any, principal: Any, slug: str, source: str, title: str | None,
                  description: str | None) -> None:
-        super().__init__(stores.sql._engine)
+        super().__init__(stores.sql._engine, schema=stores.graph._schema)
         self.stores, self.principal = stores, principal
-        with self.engine.begin() as conn:
+        with pack_write(self.engine, schema=self.schema) as conn:
             pg_write.require_layout(conn, stores)
             for candidate in _pack_id_candidates(slug):
                 row = conn.execute(text(
@@ -40,9 +42,8 @@ class Reservation(PgUnitOfWork):
     @contextmanager
     def unit_of_work(self, *, outcome=None):
         outer = not self.active
-        with super().unit_of_work(outcome=outcome) as conn:
+        with super().unit_of_work(outcome=outcome, isolation='READ COMMITTED') as conn:
             if outer:
-                conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
                 pg_write.require_layout(conn, self.stores)
                 pg_write.lock_graph(conn, self.stores.graph)
                 if pg_write.incarnation(pg_write.Statements(conn), self.pack, lock=True) != self.generation:
@@ -57,7 +58,7 @@ class Reservation(PgUnitOfWork):
                 conn.exec_driver_sql('SELECT last_seq FROM record_clock WHERE id=1 FOR UPDATE').one()
                 return fork._write_group(pg_write.Statements(conn), col, group, self.stores, self.principal,
                                          self.pack, channel)
-        except (VersionWriteError, PackNotFoundError):
+        except (VersionWriteError, PackNotFoundError, OperatorActionError):
             raise
         except Exception as exc:
             name = pg_write.trigger_name(exc)
@@ -78,7 +79,7 @@ class Reservation(PgUnitOfWork):
     def finish(self, status: str | None) -> bool:
         """쓰기 전 실패는 예약만 지운다. 쓰기 뒤에는 해당 세대의 상태만 바꾼다."""
         stmt = 'DELETE FROM packs' if status is None else 'UPDATE packs SET status=:status,updated_at=now()'
-        with self.engine.begin() as conn:
+        with pack_write(self.engine, schema=self.schema) as conn:
             pg_write.require_layout(conn, self.stores)
             return conn.execute(text(stmt + " WHERE pack_id=:p AND owner_id=:u AND incarnation=:i AND status='creating'"),
                                 {'p': self.pack, 'u': self.principal.user_id, 'i': self.generation,

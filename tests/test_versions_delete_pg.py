@@ -151,7 +151,8 @@ def test_recreated_pack_is_kept(db):  # noqa: F811
 
     def swap(conn, cursor, statement, params, context, many):
         # 삭제가 그래프 잠금을 잡은 뒤에는 다른 연결의 노드 쓰기가 그 잠금을 기다린다.
-        if 'pg_advisory_xact_lock' in statement and not replacement:
+        # 947은 데이터 디렉터리를 묶는 잠금이다. 그 안에서 쓰면 같은 잠금을 기다린다.
+        if 'pg_advisory_xact_lock' in statement and '947' not in statement and not replacement:
             db.q('DELETE FROM packs WHERE pack_id=:p', p=PACK)
             assert create_pack(db.sql, db.user_id, PACK) == PACK
             replacement.extend(db.q('SELECT incarnation FROM packs WHERE pack_id=:p', p=PACK))

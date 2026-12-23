@@ -63,6 +63,18 @@ def lock_data_dir() -> str:
     return data_dir
 
 
+def write_lock_data_dir() -> str:
+    """The data directory whose ``write.lock`` this thread holds, else ``lock_data_dir()`` (#947).
+
+    Some callers name the directory of the lock. The directory that a write is checked
+    against must be the one whose lock excludes the other writers.
+    """
+    for path in reversed(getattr(_held, "locks", {})):
+        if os.path.basename(path) == "write.lock":
+            return os.path.dirname(path)
+    return lock_data_dir()
+
+
 def default_lock_wait_timeout() -> float:
     """Seconds to wait for a named file lock when the caller omits ``timeout``.
 
