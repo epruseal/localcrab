@@ -222,6 +222,22 @@ def test_copied_source_alone_moves_both_times(env):
     assert env.moved() == {"copy": IN}
 
 
+@pytest.mark.parametrize("layout", ["five", pytest.param("pg", marks=needs_pg)])
+def test_source_that_lands_only_as_a_vector_moves_both_times(tmp_path, monkeypatch, layout):
+    """노드로 만들지 않는 긴 id이고 문서 저장소도 쓸 수 없으면 벡터 기록만 시각을 남긴다."""
+    from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
+
+    e = DatesEnv(layout, tmp_path / "store", monkeypatch)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(type(e.docs), "available", False)
+            stores = e.source("s" * (SOURCE_NODE_ID_BUDGET + 1))["stores"]
+        assert stores["documents"] == "unavailable" and stores["chromadb"].startswith("ok"), stores
+        assert e.moved() == {PACK: IN}
+    finally:
+        e.close()
+
+
 def test_incremental_chunks_move_only_on_change(env):
     rows = [chunk_row("c1", "one"), chunk_row("c2", "two")]
     env.load_chunks(rows)
@@ -330,10 +346,15 @@ def test_finalize_orphan_cleanup_is_a_removal(env, orphan):
     assert env.moved() == {PACK: OUT}
 
 
-def test_finalize_records_vectors_even_if_the_sources_stay(env, monkeypatch):
-    """청크 벡터를 지운 뒤 원문 삭제가 실패해도 수정일이 바뀐다."""
+@pytest.mark.parametrize("listed", [True, False])
+def test_finalize_records_vectors_even_if_the_sources_stay(env, monkeypatch, listed):
+    """청크 벡터를 지운 뒤 원문 삭제가 실패해도 수정일이 바뀐다. 벡터 id를 열거하지 못한 마감은 벡터 고아가
+    아니라 청크 목록으로 지운다."""
     env.load_chunks([chunk_row("c1", "one")])
     age(env.sql)
+    if not listed:
+        live = env.live
+        monkeypatch.setattr(env, "live", lambda: {**live(), "vec_ids": set(), "vec_ids_confirmed": False})
 
     def fail(*_a, **_k):
         raise RuntimeError("store failure")
