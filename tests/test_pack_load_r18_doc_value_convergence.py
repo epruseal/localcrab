@@ -140,17 +140,17 @@ class TestDocValueDriftIsHealed:
         assert _counts(_incremental(live, pack_sql, f)) == (0, 1, 0, 0, 0)
         assert _doc_row(docs, "resource", "n1")[1]["pack_id"] == "pack-1"
 
-    def test_malformed_doc_properties_json_keeps_existing_outcome(
+    def test_malformed_doc_properties_json_is_an_error_not_a_refusal(
             self, live, tmp_path, pack_sql):
-        """손상 JSON 행은 지문 맵 밖이고 기존 경로(#415 unverifiable)가 skip 으로
-        센다. 복구하지 않고 죽지도 않는다. 이 이슈가 바꾸지 않는 동작을 고정한다."""
+        """손상 JSON 행은 지문 맵 밖이고, 소유를 읽지 못해(#415 unverifiable) 노드를 쓰지 않는다.
+        복구하지 않고 죽지도 않는다. 입력의 거부가 아니라 저장소의 실패이므로 err 다(#1023)."""
         _b, _g, docs = live
         f = _write_jsonl(tmp_path / "n.jsonl", [_node(id="n1")])
         pack_load.load_nodes("pack-1", f, live[0], {})
         docs._conn.execute("UPDATE doc_nodes SET properties='{not json' WHERE node_id='n1'")
         docs._conn.commit()
 
-        assert _counts(_incremental(live, pack_sql, f)) == (0, 0, 0, 1, 0)
+        assert _counts(_incremental(live, pack_sql, f)) == (0, 0, 0, 0, 1)
 
 
 class TestRealPartialFailure:

@@ -3734,7 +3734,7 @@ def load_nodes_incremental(
             else:
                 log.debug("노드 문법위반 skip %s (%s/%s): %s", node_id, space, node_type, exc)
         except IdentityUnverifiableError as exc:
-            # 소유를 읽지 못했다. 다시 돌리면 저장될 수 있다(#1023).
+            # 저장된 행의 소유를 읽지 못했다. 입력의 거부가 아니라 저장소의 실패다(#1023).
             ingest_err += 1
             if shared is not None:
                 log.warning("노드 신원 확인 실패 %s/%s/%s reason=node_identity_unverifiable", space, node_type, node_id)
