@@ -220,6 +220,10 @@ def test_backfill_does_not_make_a_cross_pack_edge(single, name):
     assert _graph(single) == rows
 
 
+def _times(world: World) -> list[tuple]:
+    return world.run("sql", "SELECT pack_id, ingested_at, updated_at FROM packs ORDER BY 1")
+
+
 def _document_pack(world: World, pack: str | None) -> None:
     world.run("docs", "UPDATE doc_nodes SET properties = json_patch(properties, json_object('pack_id', ?)) "
                       "WHERE node_id = ?", (pack, NODE))
@@ -246,8 +250,7 @@ def test_backfill_refuses_a_node_whose_other_rows_have_no_or_another_pack(single
     for node_id in (NODE, f"{A}-e0"):
         _loosen(single, node_id)
     inject(single)
-    _age(single)
-    rows = _graph(single)
+    rows, times = _graph(single), _times(single)
     want = {check: {"count": 1, "samples": [NODE]}}
 
     code, plan, text = _cli(single, *BACKFILL)
@@ -258,7 +261,24 @@ def test_backfill_refuses_a_node_whose_other_rows_have_no_or_another_pack(single
     message = " ".join(text.split())
     assert "Nothing was written" in message and f"{check}=1." in message
     assert "load all packs into a new empty store" in message
-    assert _graph(single) == rows and _dated(single) == []
+    assert _graph(single) == rows and _times(single) == times
+
+
+def test_backfill_counts_every_conflict_and_limits_the_samples(single, monkeypatch):
+    """검사마다 모든 노드를 센다. 노드 하나가 두 검사에 걸릴 수 있다. 예시 id의 수만 제한한다."""
+    monkeypatch.setattr("opencrab.pack.audit.DEFAULT_LIMIT", 2)
+    monkeypatch.setattr("opencrab.pack.audit._BATCH", 2)
+    nodes = [f"{A}-e{i}" for i in range(4)]
+    for node_id in nodes:
+        _loosen(single, node_id)
+        single.set_vector_owner(node_id, B)
+    _document_pack(single, None)
+    code, plan, text = _cli(single, *BACKFILL)
+    found = plan["owner_conflicts"]
+    assert code == 0 and found["document_owner_differs"] == {"count": 1, "samples": [NODE]}, text
+    assert found["vector_owner_differs"]["count"] == 4 and len(found["vector_owner_differs"]["samples"]) == 2
+    assert set(found["vector_owner_differs"]["samples"]) < set(nodes)
+    assert "document_owner_differs=1" in text and "vector_owner_differs=4" in text
 
 
 def test_backfill_needs_the_vector_table_to_compare_owners(single, monkeypatch):

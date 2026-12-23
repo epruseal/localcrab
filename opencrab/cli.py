@@ -1976,8 +1976,9 @@ def packs_backfill_pack_id(
         if summary["owner_conflicts"]:
             counts = ", ".join(f"{name}={entry['count']}" for name, entry in summary["owner_conflicts"].items())
             why += (f" Nodes with a document, source or vector of no pack or of another pack: {counts}."
-                    " If those rows have the correct pack, give that pack with --assume-pack-id."
-                    " If they do not, this command cannot repair them, because it writes the graph only."
+                    " If you gave --assume-pack-id and those rows have the correct pack, give that pack."
+                    " The option does not change a pack that a path gives."
+                    " This command cannot repair the other rows, because it writes the graph only."
                     " If you have the input of every pack, load all packs into a new empty store."
                     " If you do not, no command repairs these rows now, and the store stays as it is.")
         if not effective_dry_run:
