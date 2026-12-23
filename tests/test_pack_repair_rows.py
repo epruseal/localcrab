@@ -32,6 +32,7 @@ from tests.test_pack_audit import (
     _build,
     _document_space,
     _document_type,
+    _drop_vector,
     _edge_owner,
     _graph_missing,
     _hits,
@@ -148,6 +149,7 @@ CASES = {
     "vector_owner_of_source": (_vector_owner_of_source, "source", ["vector"], [B]),
     "vector_text": (lambda w: _vector_text(w, NODE), "graph_and_document", ["vector"], None),
     "vector_text_of_source": (lambda w: _vector_text(w, RAW), "source", ["vector"], None),
+    "vector_missing_of_source": (lambda w: _drop_vector(w, RAW), "source", ["vector"], None),
     "graph_missing_with_wrong_text": (lambda w: (_vector_text(w, NODE), _graph_missing(w)), "document",
                                       ["graph", "vector"], None),
     "document_owner": (lambda w: (_document_owner(w), _own_edge(w, A)), "graph_owner_edges",
@@ -333,6 +335,39 @@ def test_the_vector_of_a_shared_id_gets_the_text_of_the_source(world):
     [after] = world.run("graph", query, (node_id,))
     assert (after[0], after[1], after[3]) == (before[0][0], before[0][1], before[0][3])
     assert json.loads(after[2]) == json.loads(before[0][2])
+
+
+def test_the_lost_vector_of_a_source_with_a_node_is_made_from_the_source(world):
+    """#1129: 같은 id의 노드가 있어도 원문의 글로 만든다. 노드의 빈칸은 채우지 않는다."""
+    node_id = f"{A}-src"
+    query = f"SELECT pack_id, document, metadata, embedding FROM {VEC} WHERE node_id = ?"
+    before = world.run("graph", query, (node_id,))
+    _drop_vector(world, node_id)
+    _drop_vector(world, NODE)
+    others = _dump(world, without=node_id)
+    plan = _plan(world, A)
+    [action] = plan.public()["repairs"]
+    assert (action["id"], action["classes"], action["basis"], action["writes"]) == (
+        node_id, ["vector_missing"], "graph_and_document", ["vector"])
+    assert _apply(world, plan)["ok"]
+    [after] = world.run("graph", query, (node_id,))
+    assert (after[0], after[1], json.loads(after[2]), after[3]) == (
+        *before[0][:2], json.loads(before[0][2]), before[0][3])
+    assert _dump(world, without=node_id) == others
+    out = world.audit(A)
+    assert (_hits(out), out["nodes_without_vector"]) == ({}, {"Entity": 1})
+
+
+def test_a_forked_source_without_a_vector_is_not_repaired(world):
+    _drop_vector(world, f"{B}-src")
+    world.open()
+    fork = world.call("pack_fork", pack_id=B, title="fork")["pack_id"]
+    world.close()
+    plan = _plan(world)
+    assert [action["id"] for action in plan.public()["repairs"]] == [f"{B}-src"] and plan.skipped == []
+    assert _apply(world, plan)["ok"]
+    out = world.audit(fork)
+    assert (_hits(out), out["counts"]["forked_sources_without_vector"]) == ({}, 1)
 
 
 def test_the_metadata_of_a_loaded_source_is_kept(world):
@@ -569,6 +604,14 @@ def test_version_owned_rows_are_reported(world):
     assert _skipped(_plan(world)) == {"law:L:art3": "version_owned"}
 
 
+def test_a_version_source_without_a_vector_is_reported(world):
+    assert admin.install_apply(world.settings)["result"] == "installed"
+    world.admin.record(batch(law_item(body="body"), pack=A))
+    [(source_id,)] = world.run("sql", "SELECT source_id FROM content_sources")
+    _drop_vector(world, source_id)
+    assert _skipped(_plan(world)) == {source_id: "version_owned"}
+
+
 def test_other_findings_are_counted_only(world):
     _edge_owner(world)
     out = _plan(world).public()
@@ -640,6 +683,13 @@ def _deny(target: str):
     return fault
 
 
+def _source_without_vector(world: World) -> None:
+    """노드의 id로 원문을 더하고 벡터를 지운다."""
+    world.run("docs", "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES (?, 'x', ?, '')",
+              (NODE, json.dumps({"pack_id": A})))
+    _drop_vector(world, NODE)
+
+
 _SIDE = "UPDATE {} SET {} WHERE node_id = ?"
 FAILURES = {
     "graph_side_effect": (_document_lost, _after("document", _SIDE.format(
@@ -656,6 +706,7 @@ FAILURES = {
     "document_lost": (_document_lost, _lose_document, "still_inconsistent"),
     "vector_error": (lambda w: (_document_owner(w), _own_edge(w, A)), _fail_vector, "error: RuntimeError"),
     "vector_lost": (lambda w: (_document_owner(w), _own_edge(w, A)), _lose_vector, "vector_not_written"),
+    "source_vector_lost": (_source_without_vector, _lose_vector, "still_inconsistent"),
 }
 
 

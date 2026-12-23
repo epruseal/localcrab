@@ -600,6 +600,7 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 파이썬 인자와 함수 | `ImpactEngine(sql=)`, `SQLStore`의 `save_impact`, `get_impacts`, `save_simulation` | `ImpactEngine(graph)`. 분석은 저장하지 않는다(#1072) |
 | 응답 값 | 노드, 엣지와 원문을 쓴 답의 `stores.sql`이 내던 `ok`와 실패 상태 | `skipped (registry not written)` 하나. 노드와 엣지가 저장됐는지는 `stores.graph`로, 원문은 `stores.documents`로 본다. 노드와 엣지의 등록부에 쓰지 않는다([까닭](./pack-contract-layer.md#노드와-엣지의-등록부에는-쓰지-않는다-635)). 표와 이미 있는 행은 지우지 않는다 |
 | 응답 키 | `packs audit`의 `registry_missing`, `registry_type_differs` | 없음. 등록부를 보지 않는다(#635) |
+| 응답 값 | `packs audit`의 `not_checked`에 있던 `vector_presence` | 없음. 검사 `vector_missing`과 `nodes_without_vector`의 수가 대신한다(#1129) |
 | 응답 키 | `ontology_lever_simulate`의 `confidence` | 없음. 준 크기만으로 만든 수였고 근거가 없었다(#1072) |
 | 응답 키 | `ontology_manifest`, `GET /api/manifest`, `opencrab manifest --json-output`의 `rebac`. `opencrab manifest`가 그리던 ReBAC 칸 | 없음. 이 설정을 적용하던 입구가 없었다(#1083). 읽을 수 있는 팩은 준비가 끝난(`ready`) 팩 가운데 자기 것과 공개된 것이다 |
 | 파이썬 모듈 | `opencrab.ontology`의 `rebac`, `identity`, `canonicalize`. `opencrab.execution`의 `approvals`, `workflow`, `action_registry`. `opencrab.grammar.glossary`. `SQLStore`의 정책 함수와 `HybridQuery.query(subject_id=)` | 없음. 제품이 부르지 않던 코드다(#1083). 이미 있는 표와 행은 지우지 않는다. `rebac_policies` 표는 새 저장소에도 계속 만든다 |
