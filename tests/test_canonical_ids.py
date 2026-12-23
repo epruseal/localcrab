@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from opencrab.services.canonical_ids import enrich
+from opencrab.services.result_caps import ROW_DOCUMENT_ID
 
 # #147: enrich()/_Resolver now require a pack_ids scope and route lookups
 # through get_node_by_id_scoped(node_id, pack_ids) instead of
@@ -95,14 +96,35 @@ def test_missing_node_id_is_reported(empty):
     assert graph.calls == []
 
 
-def test_document_id_comes_from_props_only():
-    node = {**TEXT_UNIT, "source_id": "resource:session:1", "source": "/tmp/x.md"}
-    graph = FakeGraph({"claude/tdm/abc": node})
-    results = [{"node_id": "claude/tdm/abc"}]
+@pytest.mark.parametrize("props, row, want", [
+    # 순서는 노드의 document_id, 결과의 document_id, 노드의 source_id다(#1150).
+    ({"document_id": "doc:1", "source_id": "doc:3"}, {"document_id": "doc:2"}, "doc:1"),
+    ({"source_id": "doc:3"}, {"document_id": "doc:2"}, "doc:2"),
+    ({"source_id": "doc:3"}, {}, "doc:3"),
+    # 노드가 없는 값은 건너뛴다. 원본 자료의 열쇠나 다른 팩의 문서일 수 있다.
+    ({"document_id": "key-1", "source_id": "key-2"}, {"document_id": "doc:2"}, "doc:2"),
+    ({"document_id": "key-1", "source_id": "doc:3"}, {"document_id": ""}, "doc:3"),
+    ({"source_id": "key-2", "source": "doc:1"}, {"document_id": "key-1"}, None),
+    ({"document_id": ["doc:1"], "source_id": 3}, None, None),
+])
+def test_document_id_is_the_first_candidate_with_a_node(props, row, want):
+    documents = {f"doc:{i}": {**DOCUMENT, "id": f"doc:{i}"} for i in (1, 2, 3)}
+    graph = FakeGraph({"claude/tdm/abc": {**TEXT_UNIT, **props}, **documents})
+    results = [{"node_id": "claude/tdm/abc", "metadata": row}]
     enrich(graph, results, pack_ids=PACK_IDS)
     canonical = results[0]["canonical"]
-    assert canonical["document_id"] == "resource:session:1"
-    assert "unresolved_fields" not in canonical
+    assert canonical["document_id"] == want
+    assert canonical.get("unresolved_fields") == (None if want else ["document_id"])
+    assert results[0]["metadata"] == row
+
+
+def test_the_document_of_the_source_row_comes_after_the_shown_one():
+    """그래프가 찾은 결과의 metadata에는 노드의 값이 있어 원문 행의 값이 따로 온다."""
+    documents = {f"doc:{i}": {**DOCUMENT, "id": f"doc:{i}"} for i in (1, 2)}
+    graph = FakeGraph({"claude/tdm/abc": {**TEXT_UNIT, "document_id": "key-1", "source_id": "doc:2"}, **documents})
+    results = [{"node_id": "claude/tdm/abc", "metadata": {"document_id": "key-1"}, ROW_DOCUMENT_ID: "doc:1"}]
+    enrich(graph, results, pack_ids=PACK_IDS)
+    assert results[0]["canonical"]["document_id"] == "doc:1"
 
 
 def test_file_path_source_is_not_promoted_to_document_id():

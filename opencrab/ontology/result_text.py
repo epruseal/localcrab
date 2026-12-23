@@ -3,7 +3,9 @@
 The search legs carry the text that the indexes hold: id fragments, names of
 properties, the pack, the owner. The ranking, the fold and the source proof use
 that text. ``HybridQuery.query`` replaces it here after all of them are done.
-A result that only source rows found keeps its text and its proof.
+A result that only source rows found keeps its text and its proof. For an evidence node
+that no source row found, ``HybridQuery.query`` first adds the stored body (#1149), so a
+result does not depend on the leg that found it.
 """
 
 from __future__ import annotations
@@ -43,8 +45,18 @@ class ResultParts:
     props: dict[str, Any] | None = None
     # (row id, body) -> where that row came from (#1092).
     origins: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
+    # The document id of the first source row that has one. The merged metadata can hold the one of the node.
+    document_id: Any = None
     # The space of the node. A source row with the same id can have another one.
     space: str | None = None
+
+    def of_pack(self, pack_id: Any) -> bool:
+        """False when a source row is proven to be of another pack."""
+        return all(proof["pack_id"] == pack_id for _body, proof in self.bodies if proof)
+
+    def all_proven(self) -> bool:
+        """True when the store proved each source row. Without that, nobody knows what the row tells."""
+        return all(proof for _body, proof in self.bodies)
 
     def shown_bodies(self) -> list[str]:
         """The bodies that the result shows. A body inside another one is not shown again."""
@@ -64,6 +76,11 @@ class ResultParts:
                 if body not in "\n".join(bodies):
                     bodies.append(body)
         return [body for i, body in enumerate(bodies) if sum(len(other) + 1 for other in bodies[:i]) < limit]
+
+    def visible_origins(self, limit: int) -> list[dict[str, Any] | None]:
+        """Where each source row of the visible text came from."""
+        shown = self.visible_bodies(limit)
+        return [origin for (_row, body), origin in self.origins.items() if body in shown]
 
 
 @dataclass(frozen=True)
@@ -159,16 +176,12 @@ def _node_pieces(
 def origin(
     node_id: str, parts: ResultParts, props: dict[str, Any] | None, pack_id: Any, limit: int
 ) -> dict[str, Any] | None:
-    """Where the shown text came from (#1092): the source rows of that text, then the node.
+    """Where the shown text came from (#1092): the source rows of that text, then the node (#1149).
 
     The older names tell an origin only on a source row or an evidence node. On another
     node they can mean something else.
     """
-    shown = parts.visible_bodies(limit)
-    rows = [origin for (_row, body), origin in parts.origins.items() if body in shown]
-    if any(rows):
-        return provenance.common([origin or {} for origin in rows])
-    return node_origin(node_id, props, pack_id, parts.space)
+    return provenance.with_node(parts.visible_origins(limit), node_origin(node_id, props, pack_id, parts.space))
 
 
 def node_origin(
