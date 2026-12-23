@@ -829,12 +829,12 @@ def _copy_single(env, dst: Path) -> None:
 
 
 def test_wt21_tool_entries_refuse_before_any_work(env, tmp_path, monkeypatch):
-    """실제 도구 진입: 백필과 정리, 병합, 이관이 판본 표가 있는 단일 SQLite를 시작 전에 거부한다(10.4절)."""
+    """실제 도구 진입: 백필, 병합, 이관이 판본 표가 있는 단일 SQLite를 시작 전에 거부한다(10.4절)."""
     from opencrab.config import get_settings
 
     env.record(batch(law_item("law:L:art1", chunks=["one"])))
     before = env.counts()
-    # 백필과 정리: 단일 root를 데이터 디렉터리로 받으면 열기 전에 거부한다.
+    # 백필: 단일 root를 데이터 디렉터리로 받으면 열기 전에 거부한다.
     from scripts import backfill_space
 
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)

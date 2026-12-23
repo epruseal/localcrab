@@ -558,7 +558,7 @@ python3 scripts/probe_version_storage_model.py --sqlite-dir <존재하는 상위
   --pg-url <Makefile test-pg 타깃의 URL>
 ```
 
-(#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/probe_version_storage_model.py`로 지운 커밋을 찾고 `git show <커밋>^:scripts/probe_version_storage_model.py`로 꺼낸다.)
+(#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/probe_version_storage_model.py`로 지운 커밋을 찾고, `git worktree add --detach <새 폴더> <커밋>^`로 지우기 전의 저장소를 꺼내 거기서 실행한다.)
 
 운영 장치에서는 `docs/gate-recipes.md`의 주소공간 상한 실행 형태로 감싼다. 탐침은 상위 디렉터리 아래에 새 임시 디렉터리를 만들어 쓰고 끝나면 지운다. PostgreSQL 스키마는 이번 실행이 만든 경우에만 지운다.
 

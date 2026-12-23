@@ -377,10 +377,11 @@ class TestNonePackIdIsStoredAsUnowned:
 class TestLegacyNoneOwnerRow:
     """옛 pgvector 적재가 남긴 `'None'` 소유 태그 행을 찾고 고치는 문서의 순서를 확인한다(#306, #364).
 
-    게이트는 저장된 값을 그대로 읽으므로 그 행 위의 재적재를 거부한다. 그 행을 지우면 재적재가 통과한다.
+    게이트는 저장된 값을 그대로 읽으므로 그 행 위의 재적재를 거부한다. 소유 열만 비우면
+    행이 그대로 남고 재적재가 통과한다.
     """
 
-    WHERE = """WHERE pack_id = 'None' AND metadata @> '{"pack_id": null}'::jsonb"""
+    TABLE = "opencrab_vectors_kure"
 
     @pytest.fixture
     def legacy(self, tmp_path):
@@ -403,24 +404,39 @@ class TestLegacyNoneOwnerRow:
                 conn.execute(text(f"DROP TABLE IF EXISTS {store._table}"))
             store.close()
 
-    def test_the_documented_query_finds_only_the_legacy_row(self, legacy):
+    def _documented(self, store, start: str) -> str:
+        """문서에 적힌 SQL 한 문장을 시험 표의 이름으로 바꿔 낸다."""
         doc = (Path(__file__).resolve().parent.parent / "docs" / "vector-backends.md").read_text(encoding="utf-8")
-        assert self.WHERE in doc
+        begin = doc.index(f"{start} {self.TABLE}")
+        return doc[begin : doc.index(";", begin)].replace(self.TABLE, store._table)
+
+    def test_the_documented_query_finds_only_the_legacy_row(self, legacy):
         with legacy._engine.connect() as conn:
-            found = conn.exec_driver_sql(f"SELECT node_id FROM {legacy._table} {self.WHERE} ORDER BY node_id").all()
+            found = conn.exec_driver_sql(self._documented(legacy, "SELECT node_id FROM")).all()
         assert [row[0] for row in found] == ["legacy"]
 
-    def test_the_gate_refuses_the_row_until_it_is_deleted(self, legacy):
-        write = {"texts": ["새 글"], "metadatas": [{"pack_id": "A"}], "ids": ["legacy"]}
+    @pytest.mark.parametrize("pack", ["", "A"], ids=["unowned", "pack"])
+    def test_the_documented_update_keeps_the_row_and_lets_the_reload_pass(self, legacy, pack):
+        write = {"texts": ["새 글"], "metadatas": [{"pack_id": pack}], "ids": ["legacy"]}
         with pytest.raises(ValueError):
             legacy.upsert_texts(**write)
         assert legacy.delete(["legacy"], pack_id="A") == 0
-        assert legacy.get_by_id("legacy")["document"] == "옛 행"
+
+        def rows():
+            with legacy._engine.connect() as conn:
+                return {row[0]: tuple(row[1:]) for row in conn.exec_driver_sql(
+                    f"SELECT node_id, pack_id, document, embedding::text, metadata::text FROM {legacy._table}")}
+
+        before = rows()
         with legacy._engine.begin() as conn:
-            assert conn.exec_driver_sql(f"DELETE FROM {legacy._table} {self.WHERE}").rowcount == 1
+            assert conn.exec_driver_sql(self._documented(legacy, "UPDATE")).rowcount == 1
+        after = rows()
+        assert after == {**before, "legacy": ("", *before["legacy"][1:])}
+
         legacy.upsert_texts(**write)
-        assert legacy.get_by_id("legacy")["document"] == "새 글"
-        assert [legacy.get_by_id(i)["document"] for i in ("named", "owned", "unowned")] == ["None 팩", "A 팩", "미소유"]
+        stored = rows()
+        assert stored.pop("legacy")[:2] == (pack, "새 글")
+        assert stored == {key: value for key, value in after.items() if key != "legacy"}
 
 
 class TestTheOriginalErrorSurvivesAFailedOwnerLookup:

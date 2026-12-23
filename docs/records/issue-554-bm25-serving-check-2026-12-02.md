@@ -59,7 +59,7 @@
 ## 4. 비용 (합성 40만 노드)
 
 명령: `scripts/bm25_serving_check_cost.py --db <사본> --build 400000`으로 한 번 만든 뒤 `--db <사본>`으로 잰다(반복 20). 레그는 `HybridQuery._bm25_search_with_warnings`이고 BM25 limit는 60이다(요청 limit 10의 질의 프로필).
-(#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/bm25_serving_check_cost.py`로 지운 커밋을 찾고 `git show <커밋>^:scripts/bm25_serving_check_cost.py`로 꺼낸다.)
+(#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/bm25_serving_check_cost.py`로 지운 커밋을 찾고, `git worktree add --detach <새 폴더> <커밋>^`로 지우기 전의 저장소를 꺼내 거기서 실행한다.)
 
 ### 4.1 점검 단독
 

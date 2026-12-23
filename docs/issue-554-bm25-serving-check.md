@@ -121,7 +121,7 @@
 ## 9. 측정 명령
 
 이 변경은 `scripts/bm25_serving_check_cost.py`를 새로 더한다. 이 스크립트가 하는 일은 아래와 같다.
-(#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/bm25_serving_check_cost.py`로 지운 커밋을 찾고 `git show <커밋>^:scripts/bm25_serving_check_cost.py`로 꺼낸다.)
+(#1096에서 이 스크립트를 지웠다. `git log --diff-filter=D -- scripts/bm25_serving_check_cost.py`로 지운 커밋을 찾고, `git worktree add --detach <새 폴더> <커밋>^`로 지우기 전의 저장소를 꺼내 거기서 실행한다.)
 
 - `--build <행 수>`로 합성 색인을 새 파일에 만든다. 문서마다 고정 seed의 어휘(합성 단어 6000개와 한국어 단어 5개)에서 10~60개를 뽑고, 팩 7개에 고르게 나눈다.
 - 점검 함수만의 비용을 따뜻한 연결과 새 연결에서 잰다.

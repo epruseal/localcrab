@@ -573,7 +573,7 @@ v1의 digest는 판본 표만 넣어 개정본 노드 속성의 변화를 놓쳤
 python3 scripts/probe_time_migration.py --sqlite-dir <존재하는 상위 디렉터리> --pg-url <Makefile test-pg 타깃의 URL>
 ```
 
-(#1096에서 이 스크립트와 이것이 불러 쓰는 `scripts/probe_version_storage_model.py`를 함께 지웠다. `git log --diff-filter=D -- scripts/probe_time_migration.py`로 지운 커밋을 찾고 `git show <커밋>^:scripts/probe_time_migration.py`로 꺼낸다.)
+(#1096에서 이 스크립트와 이것이 불러 쓰는 `scripts/probe_version_storage_model.py`를 함께 지웠다. `git log --diff-filter=D -- scripts/probe_time_migration.py`로 지운 커밋을 찾고, `git worktree add --detach <새 폴더> <커밋>^`로 지우기 전의 저장소를 꺼내 거기서 실행한다.)
 
 | 묶음 | 사례 | 결과 |
 |---|---|---|

@@ -610,10 +610,17 @@ SELECT node_id FROM opencrab_vectors_kure
 WHERE pack_id = 'None' AND metadata @> '{"pack_id": null}'::jsonb ORDER BY node_id;
 ```
 
-행이 나오면 그 id를 가진 팩을 다시 적재해 고친다. 게이트가 그 행 위의 재적재를 거부하므로, 데이터베이스를 백업하고
-같은 조건의 `DELETE`로 그 행을 먼저 지운다. 지운 뒤 다시 적재하기 전까지 그 id는 벡터 검색에 나오지 않는다. 이 순서는
-`tests/test_vector_slot_ownership.py`의 `TestLegacyNoneOwnerRow`가 실제 PostgreSQL에서 확인한다. 이 일을 하던 일회성
-스크립트(#306)는 지웠다(#1096).
+행이 나오면 쓰기를 멈추고 데이터베이스를 백업한 뒤 소유 열만 비운다.
+
+```sql
+UPDATE opencrab_vectors_kure SET pack_id = ''
+WHERE pack_id = 'None' AND metadata @> '{"pack_id": null}'::jsonb;
+```
+
+그 행은 미소유가 되고 본문, 임베딩과 메타데이터는 그대로 남는다. 그 id를 쓰는 팩이 있으면 그 팩을 다시 적재한다. 게이트가
+미소유 행 위의 쓰기를 받으므로 소유자가 채워진다. 행을 지우지는 않는다. 팩 없이 저장한 행이라 다시 적재할 원본이 없을 수
+있다. 이 순서는 `tests/test_vector_slot_ownership.py`의 `TestLegacyNoneOwnerRow`가 실제 PostgreSQL에서 확인한다. 이 일을
+하던 일회성 스크립트(#306)는 지웠다(#1096).
 
 **거부 메시지는 남의 팩 이름을 담지 않는다.** 그 텍스트는 쓰기 영수증에 원문 그대로 실려 나가므로
 (`OntologyBuilder.add_node` 가 예외를 잡아 벡터 스토어 상태 문자열에 넣는다), 소유자를 적으면
@@ -629,7 +636,7 @@ WHERE pack_id = 'None' AND metadata @> '{"pack_id": null}'::jsonb ORDER BY node_
 의 쓰기 단위는 어느 쪽이든 요청 팩의 것이 아닌 행을 지우려는 호출 전체를 거부한다.
 
 위의 레거시 `'None'` 행은 삭제에서도 남의 것으로 읽힌다. 그 행을 고치기 전에는 마감이 지우지 않으므로
-원본 없는 벡터로 남을 수 있다. 위 질의로 찾아 먼저 지운다.
+원본 없는 벡터로 남을 수 있다. 위 방법으로 먼저 고친다.
 
 **미소유 슬롯은 먼저 쓰는 팩이 가진다(#307).** 백필과 마이그레이션이 이 길로 주인을 채운다. 금지하면 그
 행은 어떤 쓰기로도 고쳐지지 않는다. 수리 도구가 슬롯의 주인을 바꿀 때 미소유 상태를 거치면 다른 팩이 먼저
