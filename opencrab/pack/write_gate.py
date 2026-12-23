@@ -33,6 +33,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Literal
 
+from opencrab.pack.fork_remap import OWNER_KEYS
 from opencrab.pack.ownership import PACK_STATUS_CREATING, PACK_STATUS_READY
 
 if TYPE_CHECKING:
@@ -151,6 +152,15 @@ def stamp(
             )
         out[key] = expected
     return out
+
+
+def public_properties(props: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of stored properties or metadata without the id of the owner.
+
+    A read response does not carry it (#1068): ``content_pack_list`` tells ownership
+    as ``is_owner``.
+    """
+    return {key: value for key, value in props.items() if key not in OWNER_KEYS}
 
 
 def authorize(

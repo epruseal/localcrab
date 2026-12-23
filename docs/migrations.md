@@ -587,6 +587,12 @@ opencrab status
 - `tools/list`와 `include_schema` 없는 `tool_search`의 `description`은 짧은 글이다(#531). 전체 글은 `tool_search(query="<도구 이름>", include_schema=true, limit=1)`이 같은 키로 돌려준다. 도구, 인자, 응답의 키는 그대로다. [도구 카탈로그 문서](mcp-tool-catalog.md#짧은-목록과-상세-조회-531)에 있다.
 - `ontology_impact`와 `ontology_lever_simulate`는 읽기만 한다(#1072). 부를 때마다 행 하나를 저장하던 것을 없앴고, 서버가 저장소를 연 뒤에는 `write.lock`을 기다리지 않는다. 저장소를 여는 첫 호출은 다른 읽기 도구와 같이 기다릴 수 있다. 응답에 `found`가 더 있다. 읽을 수 있는 팩에 노드가 없으면 `false`이고 영향 분류와 예측이 비어 있다. 1.4.0은 없는 노드에도 분류를 채워 답했다. 응답 키의 뜻은 [도구 카탈로그 문서](mcp-tool-catalog.md#분석-도구의-답-1072)에 있다.
 - `write.lock`을 얻지 못한 쓰기 도구의 오류는 `WriteLockBusyError`이고 `the write did not start; send it again`을 담는다(#1054). 예전에는 `TimeoutError`였다. 이 형 이름으로 가리던 코드는 새 이름을 본다.
+- `ontology_get_node`의 응답에 `node`가 없다(#1068). 같은 내용인 `properties`를 읽는다.
+- 팩을 정하지 않은 `ontology_query`의 `pack_filter.pack_ids`는 `null`이고 `pack_count`와 `scope: "all_readable"`이 있다(#1068). 목록이 필요하면 `content_pack_list`를 부른다. 팩을 정한 질의, REST와 CLI는 그대로다.
+- 읽기 응답의 노드, 엣지, 결과의 `metadata`에 `owner_id`와 `user_id`가 없다(#1068). REST의 `/api/query`, `/api/nodes`, `/api/impact`도 같다. 소유 여부는 `content_pack_list`의 `is_owner`로 본다.
+- REST `/api/ingest`가 `source_id` 없는 요청에 만드는 id는 `src-`로 시작하고 사용자 id를 담지 않는다(#1068). id에서 사용자를 읽던 코드는 응답의 `source_id`를 자기 기록에 남겨 쓴다. 전에 만든 id는 그대로다.
+- 노드가 맞은 질의 결과의 `text`는 색인용 글이 아니라 본문 속성과 나머지 속성을 줄바꿈으로 이은 글이다(#1068). 이 글에서 속성을 가려내던 코드는 `ontology_get_node`의 `properties`를 읽는다. 노드 형과 공간은 적지 않으므로 MCP에서는 `canonical`로, REST와 CLI에서는 노드를 읽어 안다. 규칙은 [ARCHITECTURE 11절](ARCHITECTURE.md#11-질의-응답-크기-처리-511)에 있다. 이 글이 잘리면 `truncation.full_text_tool`이 `ontology_get_node`다. 전에는 `full_text_unavailable`이었다.
+- `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
 ### 저장된 분석 기록
 

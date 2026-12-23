@@ -919,3 +919,14 @@ def test_a_non_list_answer_of_the_rows_probe_reads_as_cannot_tell():
     for answer, expected in ((tuple(rows), None), ({"node_type": "TextUnit"}, None), (rows, rows), ([], [])):
         graph = SimpleNamespace(available=True, get_nodes_by_id=lambda _id, answer=answer: answer)
         assert _existing_node_rows(graph, "src-661") == expected, answer
+
+
+def test_an_id_that_the_server_makes_does_not_name_the_user(rest, data_dir):
+    """`source_id`가 없는 요청의 id는 공개 팩을 읽는 모든 사용자에게 보인다(#1068)."""
+    client, ctx = rest
+    user_id, headers = _user(ctx.sql, "made")
+    response = client.post("/api/ingest", json={"text": "본문"}, headers=headers)
+    assert response.status_code == 200, response.text
+    made = response.json()["source_id"]
+    assert made.startswith("src-") and user_id not in made
+    assert ctx.docs.get_source(made)["text"] == "본문"

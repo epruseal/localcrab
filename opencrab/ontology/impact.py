@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from opencrab.grammar.manifest import IMPACT_CATEGORIES, space_for_node_type
+from opencrab.pack.write_gate import public_properties
 from opencrab.stores._graph_protocol import GraphStoreExtended
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,8 @@ class ImpactResult:
     graph_error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        """The response. The nodes do not show their owner (#1068)."""
+        nodes = [{**n, "properties": public_properties(n.get("properties") or {})} for n in self.affected_nodes]
         body = {
             "node_id": self.node_id,
             "change_type": self.change_type,
@@ -92,7 +95,7 @@ class ImpactResult:
             "space": self.space,
             "node_type": self.node_type,
             "triggered_impacts": self.triggered,
-            "affected_nodes": self.affected_nodes,
+            "affected_nodes": nodes,
             "affected_spaces": self.affected_spaces,
             "summary": self.summary,
         }
@@ -383,6 +386,9 @@ class ImpactEngine:
             note = (_NOT_READ if graph_error else _NOT_FOUND).format(lever_id)
         elif is_lever is False:
             note = f"Node '{lever_id}' is a node of type {node_type}, not a lever. There is no prediction."
+        elif is_lever is None:
+            note = (f"Node '{lever_id}' of type {node_type} has no space, so it is unknown whether it is a lever. "
+                    "The prediction comes from its relations.")
         else:
             note = f"Lever '{lever_id}' moved in direction '{direction}' with magnitude {magnitude:.2f}."
 

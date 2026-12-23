@@ -224,6 +224,19 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   최근 기록 상태 `state`, `current_use`, `closed_by`)를 더한다. 논리 대상 id는
   `version_axis`(`valid` 또는 `event`)를 더한다. 두 필드는 판본 행이 있을 때만 생긴다.
 
+## ontology_query 결과의 글과 팩 범위 (#1068)
+
+- 노드 결과의 `text`는 본문 속성, 그 뒤에 나머지 속성의 `이름: 값`이다. 함께 맞은 원문은 맨 앞에 저장된 그대로 나온다. 색인용 글과 노드 id
+  조각은 나오지 않는다.
+- 노드의 글이 잘렸고 그 노드를 읽을 수 있으면 `truncation.full_text_tool`이 `ontology_get_node`다. 결과의 `node_id`를 넘기면 지금 저장된
+  속성을 자르지 않고 준다. 원문이 잘렸고 증명이 있으면 `ontology_get_source_range`와 `source_locator`다. 둘 다 아니면
+  `full_text_unavailable`이다.
+- 아무것도 팩을 고르지 않은 질의의 `pack_filter`는 `pack_ids: null`, `pack_count`, `scope: "all_readable"`이다. 목록은
+  `content_pack_list`가 준다.
+- 읽기 도구의 응답에는 소유자의 id가 없다. `ontology_get_node`는 속성을 `properties` 하나로 준다.
+
+규칙의 전체는 [ARCHITECTURE 11절](ARCHITECTURE.md#11-질의-응답-크기-처리-511)에 있다.
+
 ## ontology_query의 시점 좌표 (#842, #810 HS1)
 
 혼합 검색은 판본 저장소(판본 스키마가 설치된 단일 SQLite, 또는 판본을 설치했고 네 저장소가

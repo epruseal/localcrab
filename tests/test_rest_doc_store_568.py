@@ -179,7 +179,9 @@ def test_rest_and_mcp_auto_pack_probe_honors_the_spaces_filter(world, monkeypatc
     mcp = _mcp_ask(mcp_ctx, world, RARE, auto_pack=True, spaces=["no-such-space"])
     assert mcp["selected_packs"] == []
     assert rest["selected_packs"] == mcp["selected_packs"]
-    assert rest["pack_filter"]["pack_ids"] == mcp["pack_filter"]["pack_ids"]
+    # #1068: MCP gives the size of the scope, REST the list.
+    assert mcp["pack_filter"]["pack_ids"] is None
+    assert len(rest["pack_filter"]["pack_ids"]) == mcp["pack_filter"]["pack_count"]
 
 
 def test_rest_and_mcp_carry_the_outcome_warnings_under_both_keys(world, monkeypatch):
