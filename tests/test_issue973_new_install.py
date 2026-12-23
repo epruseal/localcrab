@@ -681,7 +681,7 @@ def test_a_vault_goes_into_one_file(new, monkeypatch, beside) -> None:
         assert users(target) != users(new)
     vault = new.parent / "vault"
     vault.mkdir()
-    (vault / "a.md").write_text("# A\n")
+    (vault / "a.md").write_text("# A\n\n[[b]]\n")
     (vault / "b.md").write_text("# B\n\n[[a]] #tag\n")
     get_settings.cache_clear()
     result = import_vault(vault, target)
