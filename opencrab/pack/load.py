@@ -1811,6 +1811,10 @@ def _verify_atomic_delete_evidence(raw, operation_id, incarnation, result, pack_
         raise delete_journal.DeletePackJournalConflict("atomic delete evidence is invalid") from exc
 
 
+class RegisteredPackError(RuntimeError):
+    """등록부 밖 id의 삭제가 등록 행을 만났다."""
+
+
 def _atomic_delete_predecessor(conn, pack_name, incarnation):
     """이전 삭제 이력이 있는 같은 세대는 새 원자 삭제에서 거부한다."""
     rows = conn.execute(
@@ -1826,8 +1830,34 @@ def _atomic_delete_predecessor(conn, pack_name, incarnation):
     return None
 
 
-def _atomic_single_file_delete(shared, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout):
-    """외부 저널 없이 삭제와 세대 종료를 한 번에 커밋한다."""
+def _refuse_other_vector_collections(conn, vec_table, pack_name):
+    """설정한 벡터 표 밖에 이 팩의 행이 있으면 거부한다. 삭제와 그 계획이 함께 쓴다."""
+    from sqlalchemy.dialects.sqlite import dialect
+
+    from opencrab.stores._single_file import ascii_identifier
+
+    tables = [(row[1], row[2]) for row in conn.execute("PRAGMA main.table_list") if row[0] == "main"]
+    if not any(ascii_identifier(name) == ascii_identifier(vec_table) and kind == "virtual" for name, kind in tables):
+        raise RuntimeError("selected vector collection metadata is missing")
+    quote = dialect().identifier_preparer.quote_identifier
+    for table, kind in tables:
+        if kind != "virtual" or ascii_identifier(table) == ascii_identifier(vec_table):
+            continue
+        columns = [row[1] for row in conn.execute(f"PRAGMA main.table_xinfo({quote(table)})")]
+        if not columns:
+            raise RuntimeError("vector collection metadata is missing")
+        if any(ascii_identifier(column) == "pack_id" for column in columns):
+            if conn.execute(f'SELECT 1 FROM main.{quote(table)} WHERE pack_id=? LIMIT 1', (pack_name,)).fetchone():
+                raise RuntimeError("another vector collection contains pack records")
+
+
+def _atomic_single_file_delete(shared, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout,
+                               *, review=None, unregistered=False):
+    """외부 저널 없이 삭제와 세대 종료를 한 번에 커밋한다.
+
+    ``unregistered``는 등록 행이 없는 팩 id를 지운다(#179). 세대를 여기서 정하고, 등록 행은 삭제 트랜잭션
+    안에서만 만든다.
+    """
     import uuid
 
     from opencrab.locking import write_lock
@@ -1836,9 +1866,12 @@ def _atomic_single_file_delete(shared, sql, principal, pack_name, graph, docs, v
         if shared.in_unit_of_work:
             shared.mark_rollback_only()
         raise RuntimeError("atomic delete requires a separate transaction")
-    with shared.unit_of_work():
-        authorize_delete(sql, principal, pack_name)
-        incarnation = shared.pack_incarnation(pack_name)
+    if unregistered:
+        incarnation = uuid.uuid4().hex
+    else:
+        with shared.unit_of_work():
+            authorize_delete(sql, principal, pack_name)
+            incarnation = shared.pack_incarnation(pack_name)
     if resume:
         raise delete_journal.DeletePackJournalConflict("atomic deletion cannot resume; inspect the completed operation")
     root = str(Path(shared.db_path).resolve().parent)
@@ -1849,10 +1882,12 @@ def _atomic_single_file_delete(shared, sql, principal, pack_name, graph, docs, v
                 if path.exists() or path.is_symlink():
                     raise delete_journal.DeletePackJournalConflict("external deletion journal exists")
                 journal = {"operation_id": uuid.uuid4().hex, "incarnation": incarnation}
-                return _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph, docs, vec, atomic=True)
+                return _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph, docs, vec,
+                                                 atomic=True, review=review, unregistered=unregistered)
 
 
-def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph, docs, vec, *, atomic=False):
+def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph, docs, vec, *, atomic=False,
+                              review=None, unregistered=False):
     """검증한 삭제 작업의 모든 저장소 변경과 완료 상태를 함께 커밋한다."""
     from opencrab.stores import _node_bm25_sqlite, _source_fts_sqlite
 
@@ -1862,29 +1897,20 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
     if any(getattr(store, "shared_file", None) is not shared for store in (graph, docs, vec, sql)):
         raise RuntimeError("delete stores do not share the same SQLite file")
     with shared.unit_of_work() as conn:
+        if unregistered:
+            # 이 트랜잭션이 끝날 때 없어지는 등록 행이다. 있는 행은 지우지 않는다. 되돌리면 함께 사라진다.
+            from opencrab.pack.ownership import PACK_STATUS_CREATING, _insert_pack
+
+            if not _insert_pack(sql, pack_name, principal.user_id, None, None, None, status=PACK_STATUS_CREATING,
+                                incarnation=journal["incarnation"]):
+                raise RegisteredPackError("pack is registered")
         authorize_delete(sql, principal, pack_name)
         if atomic:
             shared.require_write_layout(node_indexes=True, graph=graph, docs=docs, vec=vec)
             if shared.pack_incarnation(pack_name) != journal["incarnation"]:
                 raise RuntimeError("delete pack incarnation changed")
             predecessor = _atomic_delete_predecessor(conn, pack_name, journal["incarnation"])
-            from sqlalchemy.dialects.sqlite import dialect
-
-            from opencrab.stores._single_file import ascii_identifier
-
-            tables = [(row[1], row[2]) for row in conn.execute("PRAGMA main.table_list") if row[0] == "main"]
-            if not any(ascii_identifier(name) == ascii_identifier(vec._table) and kind == "virtual" for name, kind in tables):
-                raise RuntimeError("selected vector collection metadata is missing")
-            quote = dialect().identifier_preparer.quote_identifier
-            for table, kind in tables:
-                if kind != "virtual" or ascii_identifier(table) == ascii_identifier(vec._table):
-                    continue
-                columns = [row[1] for row in conn.execute(f"PRAGMA main.table_xinfo({quote(table)})")]
-                if not columns:
-                    raise RuntimeError("vector collection metadata is missing")
-                if any(ascii_identifier(column) == "pack_id" for column in columns):
-                    if conn.execute(f'SELECT 1 FROM main.{quote(table)} WHERE pack_id=? LIMIT 1', (pack_name,)).fetchone():
-                        raise RuntimeError("another vector collection contains pack records")
+            _refuse_other_vector_collections(conn, vec._table, pack_name)
             conn.execute(
                 "INSERT INTO pack_delete_operations(operation_id,pack_id,incarnation,predecessor,state) VALUES (?,?,?,?,'pending')",
                 (journal["operation_id"], pack_name, journal["incarnation"], predecessor),
@@ -1902,6 +1928,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         registry = _atomic_delete_registry_keys(conn, scope) if atomic else None
         if set(scope) != set(confirmation) or any(set(map(tuple, scope[kind])) != confirmation[kind] for kind in scope):
             raise RuntimeError("delete scope changed before mutation")
+        if review is not None:
+            review.before(conn, scope)
         # 판본 이력을 먼저 지운다(#808 계약 11.1절). 그 뒤 구성 행은 보호 대상이 아니다.
         from opencrab.versions.owned import delete_pack_versions
 
@@ -1980,6 +2008,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
             conn.execute("DELETE FROM pack_delete_active WHERE pack_id=? AND incarnation=?", (pack_name, journal["incarnation"]))
             if conn.execute("DELETE FROM packs WHERE pack_id=? AND incarnation=?", (pack_name, journal["incarnation"])).rowcount != 1:
                 raise RuntimeError("delete pack registry changed")
+        if review is not None:
+            review.after(conn)
     return tuple(result)
 
 
@@ -2065,6 +2095,20 @@ def _single_file_delete(shared, sql, principal, pack_name, graph, docs, vec, res
         return _resume_single_file_delete(shared, sql, principal, pack_name, data_dir, journal, graph, docs, vec)
 
 
+def delete_unregistered_pack(pack_name: str, graph, docs, vec, *, sql, review: Any) -> tuple[int, int, int]:
+    """등록 행이 없는 팩 id의 내용을 지운다(#179). 단일 SQLite 파일에서만 된다.
+
+    잠금과 삭제 본체는 ``delete_pack``과 같다. 등록 행이 있으면 상태와 무관하게 거부한다. 저장소 파일을 다루는
+    운영자의 경로다. 원격 호출자에게 내놓지 않는다.
+    """
+    require_live_data("delete_unregistered_pack")
+    principal = _require_bound_principal()
+    if not is_single_file(graph, docs, vec, sql):
+        raise RuntimeError("an unregistered pack id can be deleted in the single SQLite file only")
+    return _atomic_single_file_delete(sql.shared_file, sql, principal, pack_name, graph, docs, vec, False, None,
+                                      review=review, unregistered=True)
+
+
 def delete_pack(
     pack_name: str,
     graph,
@@ -2074,8 +2118,12 @@ def delete_pack(
     sql,
     resume: bool = False,
     lock_timeout: float | None = None,
+    review: Any = None,
 ) -> tuple[int, int, int | None]:
     """기존 팩 노드·엣지(cascade)·청크를 삭제. 반환: (node_del, chunk_sql_del, chunk_vec_del)
+
+    ``review``는 단일 SQLite에서만 받는다(#178). ``before(conn, scope)``는 지울 행을 정한 뒤 첫 삭제 앞에서,
+    ``after(conn)``은 확정하기 앞에서 같은 트랜잭션으로 부른다. 예외를 던지면 전부 되돌린다.
 
     지원 단일 SQLite에서는 콘텐츠와 등록부, 팩 세대 및 완료 이력을 함께 커밋한다.
     외부 저널은 만들지 않는다. ``resume=True``는 새 삭제를 시작하지 않고 거부한다.
@@ -2156,8 +2204,10 @@ def delete_pack(
         ).fetchone()
         if marker is not None:
             return _atomic_single_file_delete(
-                sql.shared_file, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout,
+                sql.shared_file, sql, principal, pack_name, graph, docs, vec, resume, lock_timeout, review=review,
             )
+    if review is not None:
+        raise RuntimeError("a reviewed deletion requires the single SQLite file")
     # 비소유자는 스토어와 잠금 파일 및 저널에 닿기 전에 거부된다.
     pg_uow = getattr(sql, "_pg_uow", None)
     if pg_uow is not None and pg_uow.active:
