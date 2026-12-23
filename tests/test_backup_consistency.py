@@ -1345,7 +1345,7 @@ class TestPathHandling:
 
 
 class TestAtomicity:
-    @pytest.mark.parametrize("failure", ["corrupt", "deadline", "observer"])
+    @pytest.mark.parametrize("failure", ["corrupt", "deadline", "observer", "interrupt"])
     def test_a_failed_copy_can_be_repeated_to_the_same_destination(self, tmp_path: Path, failure: str) -> None:
         """#293: 실패한 호출이 만든 파일이 남으면 다시 부른 호출이 거부된다."""
         src, dst = tmp_path / "src.db", tmp_path / "dst.db"
@@ -1353,17 +1353,18 @@ class TestAtomicity:
         good = src.read_bytes()
 
         def stop(*_args: int) -> None:
-            raise LookupError("observer")
+            raise KeyboardInterrupt if failure == "interrupt" else LookupError("observer")
 
         if failure == "corrupt":
             src.write_bytes(b"this is not a sqlite database at all")
-        expected = {"corrupt": bk.BackupError, "deadline": TimeoutError, "observer": LookupError}[failure]
+        expected = {"corrupt": bk.BackupError, "deadline": TimeoutError, "observer": LookupError,
+                    "interrupt": KeyboardInterrupt}[failure]
         with pytest.raises(expected):
             bk.backup_sqlite(
                 src,
                 dst,
                 deadline=time.monotonic() + (-1 if failure == "deadline" else 30),
-                _on_step=stop if failure == "observer" else None,
+                _on_step=stop if failure in ("observer", "interrupt") else None,
             )
         assert not dst.exists()
         src.write_bytes(good)
@@ -1377,6 +1378,26 @@ class TestAtomicity:
         with pytest.raises(bk.BackupError, match="already exists"):
             bk.backup_sqlite(src, dst, deadline=time.monotonic() + 30)
         assert dst.read_bytes() == b"someone else's file"
+
+    def test_a_failed_copy_leaves_the_file_that_replaced_it(self, tmp_path: Path) -> None:
+        src, dst = tmp_path / "src.db", tmp_path / "dst.db"
+        _make_db(src)
+
+        def replace(*_args: int) -> None:
+            (tmp_path / "theirs").write_bytes(b"someone else's file")
+            os.replace(tmp_path / "theirs", dst)
+            raise LookupError("observer")
+
+        with pytest.raises(LookupError):
+            bk.backup_sqlite(src, dst, deadline=time.monotonic() + 30, _on_step=replace)
+        assert dst.read_bytes() == b"someone else's file"
+
+    def test_a_target_below_a_link_to_nowhere_is_not_absent(self, tmp_path: Path) -> None:
+        """붙지 않은 볼륨을 가리키는 폴더 링크다. 링크가 없으면 전처럼 없는 대상이다."""
+        assert bk._present(tmp_path / "vol" / "vectors.db") is False
+        (tmp_path / "vol").symlink_to("gone")
+        with pytest.raises(bk.BackupError, match="exists but cannot be examined"):
+            bk._present(tmp_path / "vol" / "vectors.db")
 
     @pytest.mark.parametrize("link", ["to itself", "to nowhere"])
     @pytest.mark.parametrize("name", ["vectors.db", "docs"])

@@ -224,7 +224,7 @@ class _CallbackError(Exception):
     "the backup failed" -- so it is carried past the boundary and re-raised
     unchanged there. ``_on_step`` belongs to ``backup_sqlite``, which re-raises its failure
     unchanged. When ``backup_data_dir`` made that call, its own boundary then turns a
-    ``sqlite3.Error`` or an ``OSError`` into ``BackupError``.
+    ``sqlite3.Error`` or an ``OSError`` other than ``TimeoutError`` into ``BackupError``.
     """
 
     def __init__(self, exc: Exception) -> None:
@@ -447,7 +447,9 @@ def backup_sqlite(
     owner only.
 
     A failed call removes the destination that it created, so the same call can be repeated
-    (#293). It never touches a file that was already there.
+    (#293). A destination that was already there is refused and stays, and so does a file that
+    replaced the copy during the call. SQLite owns the names ``<dst>-journal`` and ``<dst>-wal``:
+    keep no other file there.
     """
     if not math.isfinite(deadline):
         # A NaN or infinite deadline can never expire; refuse it before the
@@ -459,10 +461,11 @@ def backup_sqlite(
     # OperationalError when the path is a directory or not writable), the
     # copy itself and the final copymode -- reports as BackupError. The
     # deadline (TimeoutError) and the observer's own exception pass through.
-    created = done = False
+    created: os.stat_result | None = None
+    done = False
     try:
         fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        created = True
+        created = os.fstat(fd)
         os.close(fd)
         # timeout=0 so a contended source returns SQLITE_BUSY to us
         # IMMEDIATELY. The default 5s busy timeout would be spent inside a
@@ -543,7 +546,8 @@ def backup_sqlite(
     finally:
         if created and not done:
             with suppress(OSError):  # the failure of the copy is the one to report
-                dst.unlink(missing_ok=True)
+                if os.path.samestat(created, os.lstat(dst)):
+                    os.unlink(dst)
 
 
 def verify_sqlite(path: Path) -> None:
@@ -719,13 +723,14 @@ def _tree_bytes(path: Path) -> int:
 def _present(source: Path) -> bool:
     """Whether a target exists. One that is there but cannot be examined is an error (#294).
 
-    ``Path.exists()`` says False for a link to itself and for a link whose target is gone. The
-    set would then be published without that store.
+    ``Path.exists()`` says False for a link to itself and for a link whose target is gone, at the
+    name or in a folder above it. The set would then be published without that store.
     """
     try:
         source.stat()
     except OSError as exc:
-        if isinstance(exc, (FileNotFoundError, NotADirectoryError)) and not os.path.lexists(source):
+        gone = isinstance(exc, (FileNotFoundError, NotADirectoryError))
+        if gone and not any(path.is_symlink() and not path.exists() for path in (source, *source.parents)):
             return False
         raise BackupError(f"backup target {source} exists but cannot be examined ({exc})") from exc
     return True
@@ -2244,8 +2249,10 @@ def _main(argv: list[str] | None = None) -> int:
         metavar="SET_DIR",
         help=(
             "check a published backup set against its MANIFEST.json instead of making "
-            "one: the listed files exist with the recorded size and sha256, and the SQLite "
-            "files pass integrity_check. The manifest itself is trusted. Writes nothing."
+            "one: the listed files exist with the recorded size and sha256, and the store "
+            "databases copied with the online backup API pass integrity_check. Links are only "
+            "checked to be links. SQLite files inside a copied directory (chroma/, docs/) get no "
+            "integrity_check. The manifest itself is trusted. Writes nothing."
         ),
     )
     parser.add_argument(

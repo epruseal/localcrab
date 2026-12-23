@@ -404,6 +404,23 @@ def test_a_refusal_that_cannot_drop_its_copies_names_them(tmp_path, monkeypatch,
     assert _restore(set_dir, settings, apply=True)[0] == 0
 
 
+def test_a_name_that_does_not_exist_is_not_left(tmp_path, monkeypatch):
+    """root가 읽기 전용이면 없는 이름의 삭제도 실패한다. 남은 사본이 없으면 찌꺼기로 알리지 않는다."""
+    from opencrab.stores import single_restore as sr
+
+    built, settings = _world(tmp_path, monkeypatch)
+    set_dir = _make_set(built, tmp_path)
+
+    def read_only(*_args, **_kwargs):
+        raise OSError(30, "Read-only file system")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(sr, "_copy_file", read_only)
+        broken.setattr(Path, "unlink", read_only)
+        rc, out = _restore(set_dir, settings, apply=True)
+    assert rc == 1 and ".restore-tmp-" not in out, out
+
+
 @pytest.mark.parametrize("argv", [[], ["set", "--aply"]])
 def test_an_argument_error_is_a_refusal(argv, capsys):
     """#692: 2는 root가 바뀌었을 수 있다는 뜻이라 인자 오류에 쓰지 않는다."""

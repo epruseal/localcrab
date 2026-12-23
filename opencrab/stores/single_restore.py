@@ -238,7 +238,8 @@ def _drop_staged(plan: _Plan) -> list[str]:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
-                left.append(path.name)
+                if os.path.lexists(path):
+                    left.append(path.name)
     return left
 
 
