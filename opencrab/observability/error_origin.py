@@ -18,9 +18,23 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-__all__ = ["authored_text", "raised_in_package", "receipt_text"]
+__all__ = ["OperatorActionError", "authored_text", "raised_in_package", "receipt_text", "type_or_action"]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+
+
+class OperatorActionError(RuntimeError):
+    """원인과 운영자의 조치를 고정 문장으로 적은 예외(#947).
+
+    문장에 경로, 호스트 이름, 팩 이름과 저장된 값을 넣지 않는다. 그래서 예외를 형 이름으로 줄이는 응답과 기록도 이
+    문장은 그대로 싣는다(:func:`type_or_action`).
+    """
+
+
+def type_or_action(exc: BaseException) -> str:
+    """응답과 영수증에 실을 예외 표시. 형 이름이고, 운영자가 조치할 예외면 고정 문장을 붙인다."""
+    name = type(exc).__name__
+    return f"{name}: {exc}" if isinstance(exc, OperatorActionError) else name
 
 
 def raised_in_package(exc: BaseException) -> bool:
