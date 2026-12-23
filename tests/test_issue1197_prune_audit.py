@@ -121,7 +121,7 @@ def test_the_plan_counts_and_changes_nothing(store):
     assert list(got["events"]) == ["node_upsert", "edge_upsert"]
     for event in got["events"].values():
         assert (event["rows"], event["oldest"][:10], event["newest"][:10]) == (7, "2001-05-02", "2001-05-04")
-        assert 7 * 200 < event["approx_bytes"] < 7 * 300
+        assert 7 * 200 < event["approx_bytes"] < 7 * 400
     assert got["approx_bytes"] == sum(event["approx_bytes"] for event in got["events"].values())
     assert "백업" in got["notes"][0] and "VACUUM" in got["notes"][1]
     assert store.rows() == before
@@ -229,8 +229,11 @@ def test_other_writers_get_the_lock_between_the_batches(store, monkeypatch):
 
 @pytest.mark.parametrize("store", ["five", "single"], indirect=True)
 def test_a_busy_lock_ends_the_command(store, monkeypatch):
+    from opencrab.config import get_settings
+
     store.seed()
     monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "0.2")
+    get_settings.cache_clear()
     before = store.rows()
     with _Holder(str(store.folder)) as holder:
         assert store.run()["rows"] == 14  # 계획은 기다리지 않는다.
@@ -288,7 +291,7 @@ def test_the_size_is_near_the_pages_that_become_empty(tmp_path, monkeypatch, sub
         finally:
             get_settings.cache_clear()
         freed = (conn.execute("PRAGMA freelist_count").fetchone()[0] - empty) * size
-    assert 0.6 < told / freed < 1.4, (told, freed)
+    assert 0.8 < told / freed < 1.25, (told, freed)
     assert path.stat().st_size >= whole  # 파일은 줄지 않는다.
 
 

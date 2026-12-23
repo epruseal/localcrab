@@ -177,15 +177,20 @@ DOCUMENT_INDEXES = (
 # 운영자가 지울 수 있는 감사 이벤트(#1197). 나머지는 사용량과 이력의 근거라 넣지 않는다.
 PRUNABLE_AUDIT_EVENTS = ("node_upsert", "edge_upsert")
 # 감사 행 하나가 세 값(details, subject_id, event_type) 밖에 쓰는 대략의 바이트. 키와 시각, 두 색인의 항목이다.
-_AUDIT_ROW_BYTES = 190
+# 시각이 앞선 색인은 새 항목이 늘 한쪽 끝에 들어가 쪽의 절반만 찬다. 키 색인은 무작위라 7할쯤 찬다.
+_AUDIT_ROW_BYTES = 220
 
 
-def prunable_audit_summary_sql(dialect: SqlDialect, table: str) -> str:
-    """``:before`` 앞의 지울 수 있는 행을 종류마다 센다. 열은 종류, 수, 처음과 끝 시각, 대략의 바이트다."""
+def prunable_audit_summary_sql(dialect: SqlDialect, table: str, subject_index: bool) -> str:
+    """``:before`` 앞의 지울 수 있는 행을 종류마다 센다. 열은 종류, 수, 처음과 끝 시각, 대략의 바이트다.
+
+    ``subject_index``는 선택 색인 ``idx_audit_subject``가 있는지다. 그 항목의 크기를 더한다.
+    """
     details = "length(CAST(details AS BLOB))" if dialect.name == "sqlite" else "pg_column_size(details)"
     return (
         f"SELECT event_type, COUNT(*), MIN(timestamp), MAX(timestamp),"  # noqa: S608
-        f" SUM({details} + COALESCE(length(subject_id), 0) + length(event_type) + {_AUDIT_ROW_BYTES})"
+        f" SUM({details} + {3 if subject_index else 1} * (COALESCE(length(subject_id), 0) + length(event_type))"
+        f" + {_AUDIT_ROW_BYTES + (84 if subject_index else 0)})"
         f" FROM {table} WHERE {_PRUNABLE} AND timestamp < :before GROUP BY event_type"
     )
 

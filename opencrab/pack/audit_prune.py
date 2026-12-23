@@ -47,7 +47,8 @@ def plan(settings: Any, before: datetime) -> dict[str, Any]:
     if settings.is_local:
         def state(conn: sqlite3.Connection) -> list[Any]:
             _require_table(conn)
-            return conn.execute(prunable_audit_summary_sql(SQLITE, "main.audit_log"),
+            indexed = conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='index' AND name='idx_audit_subject'")
+            return conn.execute(prunable_audit_summary_sql(SQLITE, "main.audit_log", indexed.fetchone() is not None),
                                 {"before": before.isoformat()}).fetchall()
 
         rows = read_store(settings, "doc_store.db", state)  # type: ignore[arg-type]
@@ -71,7 +72,8 @@ def _pg_summary(settings: Any, before: datetime) -> list[Any]:
         conn.execute(text("SET TRANSACTION READ ONLY"))
         if conn.execute(text("SELECT to_regclass('public.audit_log')")).scalar() is None:
             raise AdminError("unsupported_layout", "the store has no audit table", RC_UNSUPPORTED)
-        return list(conn.execute(text(prunable_audit_summary_sql(POSTGRES, "public.audit_log")), {"before": before}))
+        indexed = conn.execute(text("SELECT to_regclass('public.idx_audit_subject')")).scalar() is not None
+        return list(conn.execute(text(prunable_audit_summary_sql(POSTGRES, "public.audit_log", indexed)), {"before": before}))
 
 
 def prune(settings: Any, before: datetime) -> Iterator[int]:

@@ -1039,7 +1039,7 @@ opencrab packs prune-audit --before 2026-12-01 --apply   # 지운다
 - 지우지 않는 것: `query`, `api_meter`, `ingest`, `pack_load_start`, `pack_load_end`와 그 밖의 모든 이벤트. 이 명령으로 고를 수도 없다. 그래서 `GET /api/usage`의 `queries`와 사용량은 그대로다. `recent_activity`는 최신 여덟 건이므로 지운 행이 그 안에 있었으면 더 앞선 다른 기록이 올라온다. `collection_stats`의 `audit_log`는 준다.
 - 정지 범위: 없다. 서비스가 돌고 있어도 된다. 1,000행마다 커밋하고, SQLite에서는 `write.lock`을 그동안만 쥐었다가 0.15초를 쉰다. 지울 행을 찾는 읽기는 잠금 밖에서 한다. PostgreSQL에는 이 잠금이 없고 묶음마다 트랜잭션 하나다. [백업](./live-backup.md)이나 적재처럼 `write.lock`을 오래 쥐는 작업이 있으면 `WRITE_LOCK_TIMEOUT`까지 기다리고, 넘으면 종료 코드 1로 끝난다.
 - 끊겼을 때: 커밋한 묶음까지 지워져 있다. 같은 명령을 다시 실행하면 남은 행부터 지운다. 오류로 끝나면 그때까지 지운 수를 `deleted`에 낸다. 강제로 종료했으면 `--apply` 없이 실행해 남은 수를 본다.
-- 크기: `approx_bytes`는 행과 두 색인(`event_id`의 키, `idx_audit_ts`)의 항목으로 어림한 값이다. 선택 색인 `idx_audit_subject`가 있으면 실제로는 더 빈다. SQLite에서는 묶음마다 지운 쪽이 WAL에도 쓰인다. 옛 키는 무작위라서 한 묶음이 키 색인의 여러 쪽을 고친다. WAL은 커밋 뒤의 체크포인트가 비운다.
+- 크기: `approx_bytes`는 행과 색인(`event_id`의 키, `idx_audit_ts`, 있으면 `idx_audit_subject`)의 항목으로 어림한 값이다. SQLite에서는 묶음마다 지운 쪽이 WAL에도 쓰인다. 옛 키는 무작위라서 한 묶음이 키 색인의 여러 쪽을 고친다. WAL은 커밋 뒤의 체크포인트가 비운다.
 - 계획은 감사 기록을 한 번 훑는다. 행이 많으면 오래 걸리고, 그동안 연 읽기가 WAL을 비우는 일을 미룬다.
 
 | 종료 코드 | 뜻 |
