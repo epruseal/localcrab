@@ -585,7 +585,7 @@ opencrab status
 - `pack_ingest`의 partial 결과에 `refused`가 더 있을 수 있다. `retryable`과 `reject_codes`는 그대로다.
 - `ontology_add_edge`와 `pack_ingest`의 엣지 식별 충돌은 예외 형 이름 대신 `edge identity conflict: (<출발 id>, <관계>, <도착 id>)`를 담아 알린다(#993). 형 이름으로 충돌을 가리던 코드는 이 문구를 본다.
 - `tools/list`와 `include_schema` 없는 `tool_search`의 `description`은 짧은 글이다(#531). 전체 글은 `tool_search(query="<도구 이름>", include_schema=true, limit=1)`이 같은 키로 돌려준다. 도구, 인자, 응답의 키는 그대로다. [도구 카탈로그 문서](mcp-tool-catalog.md#짧은-목록과-상세-조회-531)에 있다.
-- `ontology_impact`와 `ontology_lever_simulate`는 읽기만 한다(#1072). 부를 때마다 행 하나를 저장하던 것을 없앴다. 응답에 `found`가 더 있다. 읽을 수 있는 팩에 노드가 없으면 `false`이고 영향 분류와 예측이 비어 있다. 1.4.0은 없는 노드에도 분류를 채워 답했다. 응답 키의 뜻은 [도구 카탈로그 문서](mcp-tool-catalog.md#분석-도구의-답-1072)에 있다.
+- `ontology_impact`와 `ontology_lever_simulate`는 읽기만 한다(#1072). 부를 때마다 행 하나를 저장하던 것을 없앴고, 서버가 저장소를 연 뒤에는 `write.lock`을 기다리지 않는다. 저장소를 여는 첫 호출은 다른 읽기 도구와 같이 기다릴 수 있다. 응답에 `found`가 더 있다. 읽을 수 있는 팩에 노드가 없으면 `false`이고 영향 분류와 예측이 비어 있다. 1.4.0은 없는 노드에도 분류를 채워 답했다. 응답 키의 뜻은 [도구 카탈로그 문서](mcp-tool-catalog.md#분석-도구의-답-1072)에 있다.
 - `write.lock`을 얻지 못한 쓰기 도구의 오류는 `WriteLockBusyError`이고 `the write did not start; send it again`을 담는다(#1054). 예전에는 `TimeoutError`였다. 이 형 이름으로 가리던 코드는 새 이름을 본다.
 
 ### 저장된 분석 기록

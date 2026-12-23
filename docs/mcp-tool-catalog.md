@@ -153,9 +153,9 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 ## 분석 도구의 답 (#1072)
 
-`ontology_impact`와 `ontology_lever_simulate`는 아무것도 저장하지 않으며 다른 프로세스의 쓰기를 기다리지 않는다. 다만
-서버가 저장소를 여는 첫 호출은 다섯 파일 배치에서 `write.lock`을 기다릴 수 있다. 계산하는 동안 읽을 수 있는 팩이
-줄면 다시 계산하고, 계속 줄면 `{"error": "read_scope_changed", ...}`로 답한다.
+서버가 저장소를 연 뒤에는 `ontology_impact`와 `ontology_lever_simulate`가 아무것도 저장하지 않으며 다른 프로세스의
+쓰기를 기다리지 않는다. 저장소를 여는 첫 호출은 다른 읽기 도구와 같이 `write.lock`을 기다릴 수 있다(#684). 계산하는
+동안 읽을 수 있는 팩이 줄면 다시 계산하고, 계속 줄면 `{"error": "read_scope_changed", ...}`로 답한다.
 
 | 키 | 뜻 |
 |---|---|
@@ -164,6 +164,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 | `is_lever`(레버) | `false`: 레버 공간의 노드가 아니다. 예측이 비어 있고 `note`가 유형을 알린다. `null`: 노드가 없거나 공간을 알 수 없다. 공간만 모르는 노드는 관계로 예측한다 |
 | `name`(레버의 결과와 개념) | `name`, `title`, `label` 가운데 글이 있는 첫 값. id와 같은 값은 이름이 아니다. 없으면 `null` |
 | `predicted_delta`(레버) | 관계의 부호에 `magnitude`를 곱한 값. 방향과 상대 크기만 뜻하고 잰 값이 아니다 |
+
+한계: 스키마 팩이 더한 유형의 노드에 공간이 저장되어 있지 않으면 레버인지 알 수 없다. 이때 `is_lever`는 `null`이다.
 
 재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_analysis_reads_only.py tests/test_impact_graph_paths.py -q`.
 

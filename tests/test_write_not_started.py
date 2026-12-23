@@ -5,13 +5,18 @@
 
 from __future__ import annotations
 
+import fcntl
+import json
+from types import SimpleNamespace
+from unittest import mock
+
 import pytest
 
 from opencrab import locking
 from opencrab.config import get_settings
 from opencrab.pack.ownership import ensure_default_pack
 from opencrab.versions import entry
-from tests._version_entry import api_module
+from tests._version_entry import api_module, loader_line
 from tests._version_env import PACK, batch, law_item
 from tests.test_analysis_reads_only import (  # noqa: F401 -- fixtures
     busy,
@@ -122,3 +127,32 @@ def test_only_a_wait_that_started_with_nothing_held_says_that_nothing_was_writte
 def test_a_command_that_stores_line_by_line_does_not_say_that_nothing_was_written(channel, told):
     detail = entry.failure(channel, locking.WriteLockBusyError("/srv/private/write.lock"))["detail"]
     assert (ADVICE in detail) is told and "/srv" not in detail
+
+
+def test_a_load_whose_second_line_cannot_get_the_lock_keeps_the_first_line(versioned, tmp_path):  # noqa: F811
+    """줄마다 저장하므로, 앞줄이 남은 명령은 쓰기가 시작되지 않았다고 말하지 않는다."""
+    from click.testing import CliRunner
+
+    from opencrab import cli
+
+    build = {"id": "b1", "built_at": "2026-12-01T00:00:00Z"}
+    path = tmp_path / "versions.jsonl"
+    path.write_text("".join(
+        json.dumps(loader_line(batch(law_item(f"law:L:{n}", body=f"body {n}")), build)) + "\n" for n in range(2)
+    ), encoding="utf-8")
+    stores = SimpleNamespace(graph=versioned.graph, vector=versioned.vec, doc=versioned.docs, sql=versioned.sql)
+    with (versioned.folder / "write.lock").open("ab") as holder:
+
+        def another_process_writes(texts):
+            if len(versioned.embedder.calls) == 2:  # the second line, before its lock
+                fcntl.flock(holder, fcntl.LOCK_EX)
+
+        versioned.embedder.before = another_process_writes
+        with mock.patch.object(cli, "_versions_write_stores", lambda: stores), \
+                mock.patch("opencrab.auth.require_local_principal", lambda: versioned.principal):
+            got = CliRunner().invoke(cli.main, ["versions", "load", "--input", str(path), "--pack", PACK])
+    assert got.exit_code == 1, got.output
+    answer = json.loads(got.output.strip().splitlines()[-1])
+    assert answer["error"] == "version_write_failed" and "WriteLockBusyError" in answer["detail"]
+    assert ADVICE not in got.output and str(versioned.folder) not in got.output
+    assert versioned.rows("SELECT count(*) FROM versions") == [(1,)]

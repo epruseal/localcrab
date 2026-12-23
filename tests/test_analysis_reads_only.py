@@ -1,7 +1,8 @@
 """영향 분석과 레버 시뮬레이션은 읽기만 한다(#1072).
 
 실제 저장소와 입구를 쓴다. 다른 파일 핸들이 ``write.lock``을 쥐면 이 프로세스의 획득은 다른 프로세스가 쥔 때와
-같이 기다린다. 대기 상한을 짧게 두므로, 잠금을 기다리는 도구는 답 대신 오류를 낸다.
+같이 기다린다. 대기 상한을 짧게 두므로, 잠금을 기다리는 도구는 답 대신 오류를 낸다. 저장소는 이미 열려 있다. 서버의
+첫 호출이 저장소를 여는 순서는 #684가 정한다.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ import contextlib
 import fcntl
 import json
 import sqlite3
+import time
 
 import pytest
 
@@ -22,11 +24,6 @@ from opencrab.services.settled_scope import MAX_COMPUTATIONS
 from tests._version_entry import api_module
 from tests._version_env import PACK
 from tests.test_embed_outside_write_lock import dep  # noqa: F401 -- fixtures
-from tests.test_issue932_http_shutdown import (  # noqa: F401 -- fixtures
-    embedding,
-    serve,
-)
-from tests.test_issue945_rest_record_loss import start  # noqa: F401 -- fixture
 
 SIMULATE = {"direction": "raises", "magnitude": 0.5}
 
@@ -74,7 +71,7 @@ def seeded(dep):  # noqa: F811
     node("lever", "Lever", "lev", name="price")
     node("outcome", "Outcome", "o-name", name="revenue", title="not used")
     node("outcome", "KPI", "o-title", title="churn")
-    node("outcome", "Outcome", "o-none", description="no name")
+    node("outcome", "Risk", "o-none", description="no name")
     node("concept", "Concept", "c-label", name=" ", label="demand")
     for relation, to_space, to_id in (
         ("raises", "outcome", "o-name"), ("lowers", "outcome", "o-title"), ("raises", "outcome", "o-none"),
@@ -124,7 +121,7 @@ def test_the_analysis_answers_while_another_process_writes_and_stores_nothing(se
             {"node_id": "o-title", "node_type": "KPI", "name": "churn", "relation": "lowers", "predicted_delta": -0.5},
             {"node_id": "o-name", "node_type": "Outcome", "name": "revenue", "relation": "raises",
              "predicted_delta": 0.5},
-            {"node_id": "o-none", "node_type": "Outcome", "name": None, "relation": "raises", "predicted_delta": 0.5},
+            {"node_id": "o-none", "node_type": "Risk", "name": None, "relation": "raises", "predicted_delta": 0.5},
         ],
         "affected_concepts": [{"node_id": "c-label", "node_type": "Concept", "name": "demand"}],
         "impact_categories": ["I5", "I7"],
@@ -140,17 +137,6 @@ def test_the_rest_analysis_answers_while_another_process_writes(seeded, rest):
     assert response.json() == seeded.mcp("ontology_impact", node_id="lev")
     changed = {name for name, held in rows(seeded).items() if held != before[name]}
     assert {name.rsplit(":", 1)[-1] for name in changed} <= {"audit_log", "sqlite_sequence"}
-
-
-def test_the_first_call_of_a_server_answers_while_another_process_writes(start):  # noqa: F811
-    """단일 파일의 서버는 도구 저장소를 처음 열 때도 잠금을 기다리지 않는다(#691)."""
-    server = start()
-    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "ontology_impact", "arguments": {"node_id": "doc-945"}}}
-    with busy(server.db.parent):
-        status, body = server.server.post(call)
-    assert status == 200, body
-    assert json.loads(body["result"]["content"][0]["text"])["found"] is True
 
 
 # --- 도중에 읽을 수 없게 된 팩 --------------------------------------------------------------------
@@ -198,15 +184,22 @@ def test_a_pack_withdrawn_during_the_analysis_leaves_no_trace(seeded, rest, monk
 
 @pytest.mark.parametrize("tool", ["ontology_impact", "ontology_lever_simulate", "/api/impact"])
 def test_a_scope_that_shrinks_every_time_is_an_error(seeded, rest, monkeypatch, tool):
-    steps = [frozenset(f"p{n}" for n in range(size)) for size in range(MAX_COMPUTATIONS + 1, 0, -1)]
-    left = list(steps)
-    monkeypatch.setattr(tools, "_current_read_scope", lambda ctx: left.pop(0))
-    monkeypatch.setattr(api_module(), "read_scope", lambda sql, principal: left.pop(0))
-    if tool == "/api/impact":
-        response = rest(tool, {"node_id": "lev"})
-        assert response.status_code == 503
-        body = response.json()["detail"]
-    else:
-        arguments = {"node_id": "lev"} if tool == "ontology_impact" else {"lever_id": "lev", **SIMULATE}
-        body = seeded.mcp(tool, **arguments)
+    left = [frozenset(f"p{n}" for n in range(size)) for size in range(MAX_COMPUTATIONS + 1, 0, -1)]
+    with monkeypatch.context() as patch:
+        patch.setattr(tools, "_current_read_scope", lambda ctx: left.pop(0))
+        patch.setattr(api_module(), "read_scope", lambda sql, principal: left.pop(0))
+        if tool == "/api/impact":
+            response = rest(tool, {"node_id": "lev"})
+            assert response.status_code == 503
+            body = response.json()["detail"]
+        else:
+            arguments = {"node_id": "lev"} if tool == "ontology_impact" else {"lever_id": "lev", **SIMULATE}
+            body = seeded.mcp(tool, **arguments)
     assert body["error"] == "read_scope_changed" and left == []
+    if tool == "/api/impact":
+        # 답이 정해지지 않은 요청은 감사 행도 남기지 않는다. 대기열은 넣은 순서대로 쓴다.
+        assert rest(tool, {"node_id": "lev", "change_type": "delete"}).status_code == 200
+        deadline = time.monotonic() + 20
+        while not (logged := seeded.docs.get_audit_log(event_type="impact")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert [row["details"]["change_type"] for row in logged] == ["delete"]
