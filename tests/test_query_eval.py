@@ -475,6 +475,24 @@ def test_a_leg_that_was_not_called_or_not_ready_fails_the_run(world, monkeypatch
     assert error.count("leg_missing_graph") == 3  # run의 두 질의와 pool의 첫 질의
 
 
+def test_a_leg_that_failed_only_in_the_whole_scope_search_fails_the_pool(world, monkeypatch, capsys):
+    """pool은 질의마다 두 번 검색한다. 첫 검색의 실패가 다음 검색의 성공에 가려지지 않는다."""
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    _prepare(world)
+    search, asked = LocalSQLDocStore.keyword_search, []
+
+    def fail_first(self, query, *args, **kwargs):
+        asked.append(query)
+        if len(asked) == 1:
+            raise RuntimeError
+        return search(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSQLDocStore, "keyword_search", fail_first)
+    assert qe.main(_args(world, "pool", "pool")) == 1
+    assert capsys.readouterr().err.strip() == "ERROR leg_error_fts: node" and asked == ["node one"]
+
+
 def test_auto_pack_run_keeps_the_chosen_pack(world, capsys):
     _prepare(world)
     assert qe.main([*_args(world, "run", "auto.json"), "--auto-pack"]) == 0
