@@ -410,9 +410,8 @@ def expected_triggers() -> dict[str, str]:
     return {name: ddl for name, (kind, ddl) in expected_objects().items() if kind == "trigger"}
 
 
-@lru_cache(maxsize=256)
 def _tokens(sql: str) -> tuple[str, ...]:
-    """DDL 문장의 비교 토큰. 같은 문자열의 결과를 기억한다.
+    """DDL 문장의 비교 토큰. ``_schema_tokens``가 같은 문자열의 결과를 기억한다.
 
     ``schema_state``는 판본 읽기(#840)와 ``ontology_get_node``의 판본 필드(#841)마다 불린다.
     저장된 DDL 문장은 거의 바뀌지 않으므로 토큰화를 매번 다시 하지 않는다. 비교 자체는 매번 한다.
@@ -435,6 +434,14 @@ class VersionSchemaState:
 
 def schema_state(conn: sqlite3.Connection) -> str:
     """판본 객체가 전부 있고 기대와 같으면 installed, 하나도 없으면 absent, 그 밖은 partial이다."""
+    state = shape_state(conn)
+    if state == VersionSchemaState.INSTALLED and not base_rows_present(conn):
+        return VersionSchemaState.PARTIAL
+    return state
+
+
+def shape_state(conn: sqlite3.Connection) -> str:
+    """``schema_state``에서 객체의 정의만 본 상태. 스키마 판 번호가 같으면 답도 같다(#1077)."""
     expected = _expected_cached()
     found = {
         str(name).lower(): (kind, sql)
@@ -451,12 +458,15 @@ def schema_state(conn: sqlite3.Connection) -> str:
         got_kind, got_sql = found[name]
         if got_kind != kind or _tokens(got_sql or "") != tokens:
             return VersionSchemaState.PARTIAL
+    return VersionSchemaState.INSTALLED
+
+
+def base_rows_present(conn: sqlite3.Connection) -> bool:
+    """판본 표에 늘 있어야 하는 행이 있는가. 이 행은 스키마 판 번호에 나타나지 않는다."""
     row = conn.execute("SELECT count(*) FROM main.record_clock").fetchone()
     if row is None or row[0] != 1:
-        return VersionSchemaState.PARTIAL
-    if conn.execute("SELECT 1 FROM main.record_tx WHERE seq = 0").fetchone() is None:
-        return VersionSchemaState.PARTIAL
-    return VersionSchemaState.INSTALLED
+        return False
+    return conn.execute("SELECT 1 FROM main.record_tx WHERE seq = 0").fetchone() is not None
 
 
 def is_installed(conn: sqlite3.Connection) -> bool:

@@ -104,6 +104,9 @@ def test_partial_only_and_empty_results():
     {"status": "answered", "answers": []},
     {"status": "undecided"},
     {"rejected": [_id("a")]},
+    {"tags": ["묶음"]},
+    {"tags": ["t", "t"]},
+    {"tags": "t"},
     {"answers": [{"grade": 2, "ids": [_id("a")]}, {"grade": 1, "ids": [_id("a")]}]},
     {"answers": [{"grade": 3, "ids": [_id("a")]}]},
     {"answers": [{"grade": 2, "ids": [{"pack": PACK, "id": "a"}]}]},
@@ -128,11 +131,13 @@ def test_example_set_is_valid():
 # ---------------------------------------------------------------- 견주기
 
 
-def _run_file(path: Path, rows, results, *, complete=True, digest=None, data="s"):
+def _run_file(path: Path, rows, results, *, form=qe.FORMAT, digest=None, data="s", packs=None):
+    """packs를 주면 자동 선택을 켠 실행이다. 질의마다 고른 팩이다."""
     path.write_text(json.dumps({
-        "meta": {"format": qe.FORMAT, "complete": complete, "input_digest": digest or qe.input_digest(rows),
-                 "data": data, "answers": [[r["id"], *i] for r in rows for i in qe._answer_ids(r)]},
-        "results": [{"id": q, "trimmed": False, "results": r} for q, r in results.items()]}), encoding="utf-8")
+        "meta": {"format": form, "input_digest": digest or qe.input_digest(rows),
+                 "data": data, "auto_pack": packs is not None, "answers": [[r["id"], *i] for r in rows for i in qe._answer_ids(r)]},
+        "results": [{"id": q, "trimmed": False, "results": r, "packs": packs and packs[q]}
+                    for q, r in results.items()]}), encoding="utf-8")
     return path
 
 
@@ -145,6 +150,33 @@ def test_compare_reports_better_worse_and_same(tmp_path):
     got = qe.score(questions, [a, b])["compare"]
     assert got["final"] and not got["same_data"]
     assert got["change"]["mrr@10"] == {"better": ["up"], "worse": ["down"], "same": 1, "mean_change": 0.0}
+
+
+def test_pack_choice_separates_wrong_from_none(tmp_path):
+    """가장 높은 등급의 정답이 있는 팩만 맞는 팩이다. 팩을 준 질의와 정답이 없는 질의는 세지 않는다."""
+    part = {"grade": 1, "ids": [_id("b", pack="part")]}
+    rows = [{**(row := _q(n, [(2, ["a"])])), "answers": [*row["answers"], part], "tags": ["t"]}
+            for n in ("right", "partial", "none", "given")]
+    rows += [_q("only-part", answers=[]) | {"status": "answered", "answers": [part]},
+             _q("empty", status="no_answer", no_answer_reason="없음")]
+    questions = _write(tmp_path / "q.jsonl", rows)
+    results = {r["id"]: [] for r in rows}
+    chosen = {"right": [PACK], "partial": ["part"], "none": [], "given": None, "only-part": ["part"], "empty": ["z"]}
+    off = _run_file(tmp_path / "off", rows, results)
+    a = _run_file(tmp_path / "a", rows, results, packs=chosen)
+    b = _run_file(tmp_path / "b", rows, results, packs={**chosen, "partial": [], "none": [PACK], "right": ["z"]})
+    got = qe.score(questions, [a, b])
+    assert [r["auto_pack"] for r in got["runs"]] == [True, True]
+    first = got["runs"][0]
+    assert {k: first["all"][f"pack_{k}"] for k in ("right", "wrong", "none")} == {
+        "right": {"value": 0.5, "n": 4}, "wrong": {"value": 0.25, "n": 4}, "none": {"value": 0.25, "n": 4}}
+    assert first["by_tag"]["t"]["pack_right"] == {"value": 0.3333, "n": 3}
+    change = got["compare"]["change"]
+    assert (change["pack_right"]["better"], change["pack_right"]["worse"]) == (["none"], ["right"])
+    assert (change["pack_wrong"]["better"], change["pack_wrong"]["worse"]) == (["partial"], ["right"])
+    assert "pack_none" not in change
+    plain = qe.score(questions, [off])["runs"][0]
+    assert plain["auto_pack"] is False and plain["all"]["pack_right"] == {"value": None, "n": 0}
 
 
 def test_unjudged_result_in_both_runs_blocks_the_verdict(tmp_path):
@@ -197,7 +229,7 @@ def test_undecided_and_no_answer_stay_out_of_the_means(tmp_path):
     assert summary["unjudged"] == ["n"]
 
 
-@pytest.mark.parametrize(("more", "code"), [({"complete": False}, "incomplete_run"),
+@pytest.mark.parametrize(("more", "code"), [({"form": 0}, "run_format"),
                                              ({"digest": "0"}, "run_is_for_other_questions")])
 def test_score_refuses_a_run_it_cannot_read(tmp_path, more, code):
     rows = [_q()]
@@ -300,10 +332,10 @@ def test_whole_path_leaves_the_set_and_the_live_store_alone(world, capsys):
         ids = next(q for q in pooled if q["id"] == path["id"])["candidates"][path["candidate"]]["ids"]
         ways.setdefault(path["way"], set()).update(i[2] for i in ids)
     assert "n1" in ways["bm25"] and "src1" in ways["fts"] and "v1" in ways["vector"]
-    assert {"n1", "src1", "v1"} <= ways["query"] and {"n1", "src1"} <= ways["direct"]
+    assert {"n1", "src1", "v1"} <= ways["query"] and ways["auto_pack"] and {"n1", "src1"} <= ways["direct"]
 
     one, two = (json.loads((world.tmp / f"run{n}.json").read_text()) for n in (1, 2))
-    assert one["results"] == two["results"] and one["meta"]["complete"]
+    assert one["results"] == two["results"]
     earlier = capsys.readouterr()
     assert earlier.out.count("embedding_requests") == 3
     assert qe.main(["score", "--questions", str(world.questions), str(world.tmp / "run1.json"),
@@ -320,6 +352,50 @@ def test_whole_path_leaves_the_set_and_the_live_store_alone(world, capsys):
         assert secret not in earlier.out + earlier.err + printed.out + printed.err
     for path in (world.copy, world.tmp / "pool", world.tmp / "run1.json", world.vectors):
         assert path.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize(("command", "step", "flags"), [("pool", "_pool_one", []), ("run", "_ask", ["--auto-pack"])])
+def test_an_interrupted_command_goes_on_from_the_next_question(world, monkeypatch, capsys, command, step, flags):
+    _prepare(world)
+    assert qe.main([*_args(world, command, "whole"), *flags]) == 0
+    make, asked = getattr(qe, step), []
+
+    def stop_at_the_second(row, *args):
+        asked.append(row["id"])
+        if len(asked) == 2:
+            raise KeyboardInterrupt
+        return make(row, *args)
+
+    monkeypatch.setattr(qe, step, stop_at_the_second)
+    with pytest.raises(KeyboardInterrupt):
+        qe.main([*_args(world, command, "cut"), *flags])
+    part = world.tmp / "cut.part"
+    assert not (world.tmp / "cut").exists() and part.stat().st_mode & 0o077 == 0
+    with part.open("a") as sink:
+        sink.write('["source", {"끊긴')
+    # 다른 조건으로는 이어 가지 않고 남긴 것을 지우지도 않는다.
+    _write(world.questions, [{**world.rows[0], "question": "other"}, world.rows[1]])
+    assert qe.main([*_args(world, command, "cut"), *flags]) == 1
+    assert "progress_is_for_other_conditions" in capsys.readouterr().err
+    if command == "pool":  # 정답이 달라지면 그래프 이웃의 후보도 달라진다
+        _write(world.questions, [world.rows[0], {**world.rows[1], "rejected": [_id("n1", pack=world.pack)]}])
+        assert qe.main(_args(world, command, "cut")) == 1
+    _write(world.questions, world.rows)
+    monkeypatch.setattr(qe, "_direct", None)  # 저장소를 다시 훑지 않는다
+    assert qe.main([*_args(world, command, "cut"), *flags]) == 0
+    assert asked == ["node", "source", "source"] and not part.exists()
+    names = ["candidates.jsonl", "paths.jsonl"] if command == "pool" else [""]
+    for name in names:
+        assert (world.tmp / "cut" / name).read_text() == (world.tmp / "whole" / name).read_text()
+
+
+def test_progress_drops_a_cut_line_before_it_adds_the_next(monkeypatch, tmp_path):
+    monkeypatch.setattr(qe, "_configured_roots", list)
+    qe.Progress(tmp_path / "out", {}).get("a", lambda: 1)
+    with (tmp_path / "out.part").open("a") as sink:
+        sink.write('["b", {"끊긴')
+    assert qe.Progress(tmp_path / "out", {}).get("b", lambda: "줄\u2028나눔") == "줄\u2028나눔"
+    assert qe.Progress(tmp_path / "out", {}).done == {"a": 1, "b": "줄\u2028나눔"}
 
 
 def test_store_refuses_writes_on_both_connection_paths(world):
@@ -352,7 +428,31 @@ def test_a_failing_leg_fails_the_run(world, monkeypatch, capsys, leg, store, met
     assert qe.main(_args(world, "run", "run.json")) == 1
     error = capsys.readouterr().err
     assert f"node leg_error_{leg}" in error and "비밀" not in error
-    assert json.loads((world.tmp / "run.json").read_text())["meta"]["complete"] is False
+    assert not (world.tmp / "run.json").exists()
+
+
+def test_only_the_failed_question_is_asked_again(world, monkeypatch, capsys):
+    """실패가 다음 질의에 번지지 않고, 끝낸 질의는 남아 다시 묻지 않는다."""
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    _prepare(world)
+    search = LocalSQLDocStore.keyword_search
+
+    def fail_once(self, query, *args, **kwargs):
+        if query == "node one":
+            raise RuntimeError
+        return search(self, query, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LocalSQLDocStore, "keyword_search", fail_once)
+        assert qe.main(_args(world, "run", "run.json")) == 1
+    assert capsys.readouterr().err.strip() == "ERROR incomplete_run: node leg_error_fts"
+    assert not (world.tmp / "run.json").exists()
+    ask, asked = qe._ask, []
+    monkeypatch.setattr(qe, "_ask", lambda row, *args: asked.append(row["id"]) or ask(row, *args))
+    assert qe.main(_args(world, "run", "run.json")) == 0
+    assert asked == ["node"] and not (world.tmp / "run.json.part").exists()
+    assert [r["id"] for r in json.loads((world.tmp / "run.json").read_text())["results"]] == ["node", "source"]
 
 
 def test_a_leg_that_was_not_called_or_not_ready_fails_the_run(world, monkeypatch, capsys):
@@ -373,6 +473,86 @@ def test_a_leg_that_was_not_called_or_not_ready_fails_the_run(world, monkeypatch
     error = capsys.readouterr().err
     assert "node leg_missing_fts" in error and "node leg_error_bm25" in error
     assert error.count("leg_missing_graph") == 3  # run의 두 질의와 pool의 첫 질의
+
+
+def test_a_leg_that_failed_only_in_the_whole_scope_search_fails_the_pool(world, monkeypatch, capsys):
+    """pool은 질의마다 두 번 검색한다. 첫 검색의 실패가 다음 검색의 성공에 가려지지 않는다."""
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    _prepare(world)
+    search, asked = LocalSQLDocStore.keyword_search, []
+
+    def fail_first(self, query, *args, **kwargs):
+        asked.append(query)
+        if len(asked) == 1:
+            raise RuntimeError
+        return search(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSQLDocStore, "keyword_search", fail_first)
+    assert qe.main(_args(world, "pool", "pool")) == 1
+    assert capsys.readouterr().err.strip() == "ERROR leg_error_fts: node" and asked == ["node one"]
+
+
+def test_auto_pack_run_keeps_the_chosen_pack(world, capsys):
+    _prepare(world)
+    assert qe.main([*_args(world, "run", "auto.json"), "--auto-pack"]) == 0
+    assert qe.main(_args(world, "run", "plain.json")) == 0
+    auto, plain = (json.loads((world.tmp / f"{n}.json").read_text()) for n in ("auto", "plain"))
+    assert auto["meta"]["auto_pack"] is True and plain["meta"]["auto_pack"] is False
+    # 둘째 질의는 팩을 주었으므로 제품이 자동 선택을 끈다.
+    assert [r["packs"] for r in auto["results"]] == [[world.pack], None]
+    assert [r["packs"] for r in plain["results"]] == [None, None]
+    assert auto["meta"]["data"] == plain["meta"]["data"]
+    out = capsys.readouterr()
+    assert world.pack not in out.out + out.err
+
+
+def test_a_question_that_matches_no_pack_is_not_a_failure(world):
+    _prepare(world)
+    _write(world.questions, [{**_q("none"), "question": "zzz"}])
+    assert qe.main([*_args(world, "run", "run.json"), "--auto-pack"]) == 0
+    assert json.loads((world.tmp / "run.json").read_text())["results"][0]["packs"] == []
+
+
+def test_a_failed_pack_choice_fails_the_run(world, monkeypatch, capsys):
+    """제품은 선택의 예외를 전체에서 찾기로 바꾼다. 도구는 고르지 않은 것으로 세지 않는다."""
+    from opencrab.ontology import pack_registry
+    from opencrab.ontology.query import HybridQuery
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("비밀 자료")
+
+    _prepare(world)
+    for name, owner, method, how, code in (
+        ("a", pack_registry, "load_candidates", fail, "auto_pack_failed"),
+        ("b", LocalSQLDocStore, "keyword_search_per_pack", fail, "leg_error_probe"),
+        # 선택이 부른 BM25가 검색의 BM25로 세어지면 빠진 것을 모른다.
+        ("c", HybridQuery, "_bm25_search_with_warnings", lambda *_a, **_k: ([], []), "leg_missing_bm25"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, method, how)
+            assert qe.main([*_args(world, "run", name), "--auto-pack"]) == 1
+            assert qe.main(_args(world, "pool", f"pool-{name}")) == 1
+        error = capsys.readouterr().err
+        assert error.count(f"node {code}") + error.count(f"{code}: node") == 2 and "비밀" not in error
+
+
+def test_manifests_in_the_copy_are_part_of_the_data(world):
+    _prepare(world)
+    root, _ = qe._check_copy(world.copy)
+
+    def state():
+        with qe._store(root, None) as ctx:
+            return ctx["data"]
+
+    before = state()
+    folder = world.copy / "packs/x/stage"
+    folder.mkdir(parents=True)
+    (folder / "manifest.json").write_text("{}")
+    after = state()
+    (folder / "manifest.json").write_text("[]")
+    assert len({before, after, state()}) == 3
 
 
 def test_a_response_in_another_order_fails_the_run(world, monkeypatch, capsys):
@@ -464,6 +644,39 @@ def test_stale_answer_stops_the_run_by_question_id(world, capsys):
     assert qe.main(_args(world, "run", "run.json")) == 1
     assert capsys.readouterr().err.strip() == "ERROR stale_answers: source"
     assert not (world.tmp / "run.json").exists() and world.asked == []
+
+
+def test_answers_written_after_the_run_are_confirmed_without_asking_again(world, capsys):
+    _prepare(world)
+    answers = world.rows[0].pop("answers")
+    world.rows[0]["status"] = "undecided"
+    _write(world.questions, [{**world.rows[0], "question": "zzz"}, world.rows[1]])
+    assert qe.main(_args(world, "run", "run.json")) == 0
+    out, asked = world.tmp / "run.json", list(world.asked)
+    before = json.loads(out.read_text())
+
+    def confirm(found, question="zzz"):
+        _write(world.questions, [{**world.rows[0], "question": question, "status": "answered", "answers": found},
+                                 world.rows[1]])
+        return qe.main(["confirm", "--copy", str(world.copy), "--questions", str(world.questions), str(out)])
+
+    def score():
+        return qe.main(["score", "--questions", str(world.questions), str(out)])
+
+    assert confirm([{"grade": 2, "ids": [_id("gone", pack=world.pack)]}]) == 1
+    assert confirm(answers, question="other") == 1
+    assert "stale_answers: node" in (error := capsys.readouterr().err) and "run_is_for_other_questions" in error
+    assert json.loads(out.read_text()) == before
+    more = [*answers, {"grade": 1, "ids": [_id("v1", "row", world.pack)]}]
+    assert confirm(more) == 0 and score() == 0
+    after = json.loads(out.read_text())
+    assert after["results"] == before["results"] and world.asked == asked
+    assert ["node", world.pack, "node", "n1"] in after["meta"]["answers"] and out.stat().st_mode & 0o077 == 0
+    with sqlite3.connect(world.copy / "single.db") as conn:
+        conn.execute("CREATE TABLE other(x)")
+    conn.close()
+    assert confirm(more) == 1
+    assert "run_is_for_other_data" in capsys.readouterr().err
 
 
 def _item(world, node_id, text, *, members=(), **meta):
