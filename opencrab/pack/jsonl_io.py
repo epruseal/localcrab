@@ -157,9 +157,8 @@ def _seal_path(path: Path) -> Path:
     return path.with_name(path.name + ".seal")
 
 
-def _write_seal(path: Path, files: list[Path] | None) -> None:
-    """`files` 가 `None` 이면 "쓰는 중"이다. 읽기는 그 표지를 거부한다."""
-    listed = None if files is None else [[p.name, p.stat().st_size] for p in files]
+def _write_seal(path: Path, files: list[Path]) -> None:
+    listed = [[p.name, p.stat().st_size] for p in files]
     seal = _seal_path(path)
     tmp = path.with_name(f".{seal.name}.tmp")
     try:
@@ -182,16 +181,12 @@ def _check_seal(path: Path, found: list[Path]) -> None:
         want = json.loads(raw)["files"]
     except (ValueError, KeyError, TypeError) as exc:
         raise RuntimeError(f"완결 표지를 읽을 수 없다: {seal}") from exc
-    if want is None:
-        raise RuntimeError(
-            f"전량 다시 쓰기가 끝나지 않았다: {path}\n"
-            "같은 쓰기를 다시 하면 닫힌다. 지금 있는 파일을 온전한 것으로 보지 마라.")
     have = [[p.name, p.stat().st_size] for p in found]
     if have != want:
         raise RuntimeError(
             f"완결 표지와 파일이 다르다: {path}\n"
             f"  표지: {want}\n  지금: {have}\n"
-            "잘렸거나 조각이 빠졌을 수 있다. 원본을 되찾거나 다시 만든다. 일부러 고친 파일이면 전량인지 "
+            "잘렸거나 조각이 빠졌거나 다시 쓰기가 끝나지 않았다. 원본을 되찾거나 다시 만든다. 일부러 고친 파일이면 전량인지 "
             "확인한 뒤 seal_jsonl 로 표지를 다시 만든다. 확인 없이 다시 만들면 손상을 승인하게 된다.")
 
 
@@ -421,11 +416,9 @@ def write_jsonl_sharded(path: Path | str, records, limit: int = None) -> list[Pa
         if mode is not None:
             for tmp in staged[:count]:
                 os.chmod(tmp, mode)
-        sealed = jsonl_sealed(path)
-        if sealed:
-            _write_seal(path, None)
         written = _swap_in(path, staged[:count], old_shards)
-        if sealed:
+        # 옛 표지는 여기까지 그대로 둔다. 먼저 지우면 표지가 알리던 옛 파일의 잘림이 정상으로 돌아온다.
+        if jsonl_sealed(path):
             _write_seal(path, written)
         return written
     finally:
