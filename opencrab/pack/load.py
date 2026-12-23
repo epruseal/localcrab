@@ -103,6 +103,8 @@ log = logging.getLogger(__name__)
 
 # 청크 적재가 한 번에 임베딩하는 건수의 기본값. ``prepared_load``도 같은 묶음으로 준비한다.
 CHUNK_BATCH = 256
+# 엣지 적재가 그대로인 엣지를 한 번에 가려내는 행 수(#1078).
+EDGE_BATCH = 256
 
 
 class ChunkTransactionUncertainError(RuntimeError):
@@ -3063,10 +3065,9 @@ def _only_blocked_by_skipped_node(res, failures, *endpoints: tuple[str, tuple[st
     """건너뛴 노드가 없다는 것이 이 엣지가 저장되지 않은 유일한 까닭인가. `endpoints`는 `(id, (space, node_type))`이다.
 
     빌더는 없는 끝점을 `missing_nodes`에 `공간/id`로 적는다. 하나라도 건너뛴 노드면 다른 끝점을 고쳐도 이
-    엣지는 저장되지 않는다. 그래프의 거부에 따라오는 실패는 원자 단위가 되돌린 감사뿐이다. 다른 실패나
-    모르는 상태가 함께 있으면 거짓이다."""
+    엣지는 저장되지 않는다. 다른 실패나 모르는 상태가 함께 있으면 거짓이다."""
     statuses = dict(failures)
-    if not statuses.pop("graph", "").startswith("no match") or statuses not in ({}, {"docs": "error: rolled back"}):
+    if not statuses.pop("graph", "").startswith("no match") or statuses:
         return False
     missing = res.get("missing_nodes") or ()
     return any(isinstance(info, _SkippedNode) and f"{info[0]}/{node_id}" in missing for node_id, info in endpoints)
@@ -4056,6 +4057,17 @@ def _can_be_stored(graph, node_id) -> bool:
     return "\x00" not in node_id or graph._dialect.name == "sqlite"
 
 
+def _unchanged_edges(builder, rows, pack_name, started) -> list[bool]:
+    """행마다 ``add_edge``로 보내지 않아도 되는가. 저장소가 받지 못하는 id의 행은 묻지 않는다."""
+    ask = [i for i, row in enumerate(rows)
+           if _can_be_stored(builder._graph, row[2]) and _can_be_stored(builder._graph, row[5])]
+    answer = [False] * len(rows)
+    for i, same in zip(ask, builder.unchanged_edges(
+            [rows[i][1:7] for i in ask], pack_id=pack_name, **started), strict=True):
+        answer[i] = same
+    return answer
+
+
 def load_edges(
     pack_name: str,
     edges_file: Path,
@@ -4089,9 +4101,13 @@ def load_edges(
     `EdgeEndpointUnresolvedError`로, 조회가 실패하면 그 예외로 끝난다. `applied`가 온전하지 않으므로
     호출자는 마감을 돌리지 않는다(#1048).
 
+    저장된 것과 같은 엣지는 `add_edge`로 보내지 않고 ok 로 센다(#1078). 입력을 `EDGE_BATCH` 행씩 모아 한 번에
+    가린다. 그래서 입력을 읽다가 예외로 끝나면 그 묶음의 앞 행도 저장되지 않는다. 가려낸 행은 그때 저장되어 있던
+    것이다. 같은 묶음을 쓰는 동안 팩이 다시 만들어져도 `ok`로 남고, 쓰려던 행은 err다.
+
     `counters`는 출력 인자다(`applied`, `reasons`와 같은 관용). 교체한 행 수를
-    `counters["replaced"]`에 더한다. 교체 행은 ok 에도 센다(replaced 는 ok 의 부분집합).
-    교체가 있으면 요약 한 줄을 출력한다.
+    `counters["replaced"]`에 더한다. 교체 행은 ok 에도 센다(replaced 는 ok 의 부분집합). 보내지 않은 행 수는
+    `counters["same"]`에 더한다. 건수가 있으면 각각 요약 한 줄을 출력한다.
 
     skip·err 사유를 (종류, 원라벨, from_space, to_space)로 집계해 **호출부와 무관하게** 요약을
     출력한다 — 사유가 log.debug 뿐이라 미적재 엣지가 카운트만 남고 원인이 증발하던 것을 막는다
@@ -4101,7 +4117,7 @@ def load_edges(
     reasons를 넘기면 집계 Counter를 그대로 돌려받는다(호출부 추가 가공용).
     """
     require_live_data("load_edges")
-    ok = skip = err = n_replaced = n_blocked = 0
+    ok = skip = err = n_replaced = n_blocked = n_same = 0
     if reasons is None:
         reasons = Counter()
     handled_keys: set[tuple[str, str, str]] = set()
@@ -4110,6 +4126,78 @@ def load_edges(
     started = _start_incarnation(builder, _require_bound_principal(), pack_name)
     check_data_dir(builder._sql, builder._graph, builder._docs)
     endpoint = _endpoint_reader(builder._graph, id_map)
+
+    def send(rows) -> None:
+        nonlocal ok, skip, err, n_replaced, n_blocked, n_same
+        same = _unchanged_edges(builder, rows, pack_name, started)
+        sent: set[tuple[str, str, str]] = set()
+        for (raw_label, from_space, src_id, relation, to_space, tgt_id, props, src_info, tgt_info,
+                replace_own), unchanged in zip(rows, same, strict=True):
+            edge_key = (src_id, relation, tgt_id)
+            if unchanged and edge_key not in sent:
+                ok += 1
+                n_same += 1
+                continue
+            sent.add(edge_key)  # 이 엣지를 읽어 둔 값은 낡았다. 같은 키의 뒤 행도 보낸다.
+            try:
+                res = builder.add_edge(from_space, src_id, relation, to_space, tgt_id,
+                                         properties=props, pack_id=pack_name, origin="server",
+                                         replace_own=replace_own, **started,
+                                         **({"_loader_write": True} if shared_edges else {}))
+                # **영수증을 본다.** `add_edge`도 `add_node`와 같은 계약이다 — 스토어
+                # 실패를 예외로 올리지 않고 반환 dict에 적으므로, 호출자가 이것을 불러야
+                # 실제 성공 여부를 안다(`load_write_failures()`).
+                fails = load_write_failures(res, "edge")
+                if fails and _only_blocked_by_skipped_node(res, fails, (src_id, src_info), (tgt_id, tgt_info)):
+                    skip += 1
+                    n_blocked += 1
+                    reasons[("끝점 노드 건너뜀", f"{raw_label}:{relation}", from_space, to_space)] += 1
+                    log.debug("엣지 끝점 노드 건너뜀 skip %s->%s (%s)", src_id, tgt_id, raw_label)
+                elif fails:
+                    err += 1
+                    reasons[('저장 실패', f'{raw_label}→{relation}', from_space, to_space)] += 1
+                    if shared_edges:
+                        for store, _status in fails:
+                            log.warning("엣지 저장 실패 %s/%s-%s->%s/%s store=%s reason=store_write_failed",
+                                        from_space, src_id, relation, to_space, tgt_id, store)
+                    else:
+                        log.warning("엣지 저장 실패 %s->%s [%s→%s]: %s",
+                                    src_id[:8], tgt_id[:8], raw_label, relation, _failure_text(fails))
+                else:
+                    ok += 1
+                    if isinstance(res, dict) and res.get("replaced"):
+                        n_replaced += 1
+            except IdentityUnverifiableError as exc:
+                err += 1
+                reasons[("신원 확인 실패", f"{raw_label}:{relation}", from_space, to_space)] += 1
+                if shared_edges:
+                    log.warning("엣지 신원 확인 실패 %s/%s-%s->%s/%s reason=edge_identity_unverifiable",
+                                from_space, src_id, relation, to_space, tgt_id)
+                else:
+                    log.warning("엣지 신원 확인 실패 %s->%s: %s", src_id, tgt_id, exc)
+            except ValueError as ve:
+                skip += 1
+                identity = shared_edges and isinstance(ve, IdentityWriteRejectedError)
+                reasons[("신원 충돌" if identity else "grammar 위반",
+                         f'{raw_label}→{relation}', from_space, to_space)] += 1
+                if identity:
+                    log.warning("엣지 신원 충돌 %s/%s-%s->%s/%s reason=edge_identity_conflict", from_space, src_id, relation, to_space, tgt_id)
+                else:
+                    if shared_edges:
+                        log.debug("엣지 검증 %s/%s-%s->%s/%s reason=validation_rejected",
+                                  from_space, src_id, relation, to_space, tgt_id)
+                    else:
+                        log.debug("엣지 문법위반 skip %s->%s [%s→%s]: %s", src_id[:8], tgt_id[:8], raw_label, relation, ve)
+            except Exception as exc:
+                err += 1
+                # err도 사유를 남긴다 — skip만 집계하면 예외 경로가 감시 밖에 남는다
+                reasons[('예외', f'{raw_label}: {type(exc).__name__}', from_space, to_space)] += 1
+                if shared_edges:
+                    log.warning("엣지 오류 %s/%s-%s->%s/%s reason=edge_write_failed", from_space, src_id, relation, to_space, tgt_id)
+                else:
+                    log.warning("엣지 오류 %s->%s: %s", src_id[:8], tgt_id[:8], exc)
+
+    rows: list[tuple] = []
     for row in _iter_input(edges_file):  # shard-aware 논리 스트림
         raw_label = row.get("label") or row.get("relation") or ""
         src_id    = row.get("source_id") or row.get("from_id") or ""
@@ -4164,63 +4252,16 @@ def load_edges(
         replace_own = replace_changed and edge_key not in handled_keys
         handled_keys.add(edge_key)
 
-        try:
-            res = builder.add_edge(from_space, src_id, relation, to_space, tgt_id,
-                                     properties=props, pack_id=pack_name, origin="server",
-                                     replace_own=replace_own, **started,
-                                     **({"_loader_write": True} if shared_edges else {}))
-            # **영수증을 본다.** `add_edge`도 `add_node`와 같은 계약이다 — 스토어
-            # 실패를 예외로 올리지 않고 반환 dict에 적으므로, 호출자가 이것을 불러야
-            # 실제 성공 여부를 안다(`load_write_failures()`).
-            fails = load_write_failures(res, "edge")
-            if fails and _only_blocked_by_skipped_node(res, fails, (src_id, src_info), (tgt_id, tgt_info)):
-                skip += 1
-                n_blocked += 1
-                reasons[("끝점 노드 건너뜀", f"{raw_label}:{relation}", from_space, to_space)] += 1
-                log.debug("엣지 끝점 노드 건너뜀 skip %s->%s (%s)", src_id, tgt_id, raw_label)
-            elif fails:
-                err += 1
-                reasons[('저장 실패', f'{raw_label}→{relation}', from_space, to_space)] += 1
-                if shared_edges:
-                    for store, _status in fails:
-                        log.warning("엣지 저장 실패 %s/%s-%s->%s/%s store=%s reason=store_write_failed",
-                                    from_space, src_id, relation, to_space, tgt_id, store)
-                else:
-                    log.warning("엣지 저장 실패 %s->%s [%s→%s]: %s",
-                                src_id[:8], tgt_id[:8], raw_label, relation, _failure_text(fails))
-            else:
-                ok += 1
-                if isinstance(res, dict) and res.get("replaced"):
-                    n_replaced += 1
-        except IdentityUnverifiableError as exc:
-            err += 1
-            reasons[("신원 확인 실패", f"{raw_label}:{relation}", from_space, to_space)] += 1
-            if shared_edges:
-                log.warning("엣지 신원 확인 실패 %s/%s-%s->%s/%s reason=edge_identity_unverifiable",
-                            from_space, src_id, relation, to_space, tgt_id)
-            else:
-                log.warning("엣지 신원 확인 실패 %s->%s: %s", src_id, tgt_id, exc)
-        except ValueError as ve:
-            skip += 1
-            identity = shared_edges and isinstance(ve, IdentityWriteRejectedError)
-            reasons[("신원 충돌" if identity else "grammar 위반",
-                     f'{raw_label}→{relation}', from_space, to_space)] += 1
-            if identity:
-                log.warning("엣지 신원 충돌 %s/%s-%s->%s/%s reason=edge_identity_conflict", from_space, src_id, relation, to_space, tgt_id)
-            else:
-                if shared_edges:
-                    log.debug("엣지 검증 %s/%s-%s->%s/%s reason=validation_rejected",
-                              from_space, src_id, relation, to_space, tgt_id)
-                else:
-                    log.debug("엣지 문법위반 skip %s->%s [%s→%s]: %s", src_id[:8], tgt_id[:8], raw_label, relation, ve)
-        except Exception as exc:
-            err += 1
-            # err도 사유를 남긴다 — skip만 집계하면 예외 경로가 감시 밖에 남는다
-            reasons[('예외', f'{raw_label}: {type(exc).__name__}', from_space, to_space)] += 1
-            if shared_edges:
-                log.warning("엣지 오류 %s/%s-%s->%s/%s reason=edge_write_failed", from_space, src_id, relation, to_space, tgt_id)
-            else:
-                log.warning("엣지 오류 %s->%s: %s", src_id[:8], tgt_id[:8], exc)
+        rows.append((raw_label, from_space, src_id, relation, to_space, tgt_id, props, src_info, tgt_info, replace_own))
+        if len(rows) >= EDGE_BATCH:
+            send(rows)
+            rows = []
+    send(rows)
+
+    if n_same:
+        if counters is not None:
+            counters["same"] += n_same
+        print(f"    [{pack_name}] 엣지 그대로 {n_same}건", flush=True)
 
     if n_replaced:
         if counters is not None:

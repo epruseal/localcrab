@@ -29,7 +29,7 @@ from opencrab.common.graph_identity import (
     NodeIdentityConflict,
     prepare_node,
 )
-from opencrab.ontology.builder import OntologyBuilder, store_write_failures
+from opencrab.ontology.builder import AUDIT_GRAPH_UNCONFIRMED, OntologyBuilder, store_write_failures
 from opencrab.pack.ownership import PACK_STATUS_READY, create_pack, get_pack
 from opencrab.stores.sql_store import SQLStore
 from tests._pack_fixtures import ensure_test_user
@@ -233,7 +233,7 @@ def test_t4_ambiguous_commit_held_writes_every_leg():
     result = _add(OntologyBuilder(graph, docs, sql, vec), pack_id)
     assert result["stores"]["graph"] == "error: OperationalError"
     assert result["stores"]["docs"].startswith("ok (")
-    assert result["stores"]["audit"] == "ok"
+    assert result["stores"]["audit"] == AUDIT_GRAPH_UNCONFIRMED and docs.events == []
     assert result["stores"]["sql"] == "ok"
     assert result["stores"]["vector"] == "ok"
     assert ("subject", "u495") in docs.rows and vec.writes == [["u495"]]
@@ -417,13 +417,14 @@ def alice_sql():
     return sql
 
 
-def test_t10_pack_create_held_commit_with_audit_failure_stays_partial(alice_sql):
+def test_t10_pack_create_held_commit_writes_no_audit_row(alice_sql):
+    """그래프가 저장을 확인해 주지 않은 앵커에는 감사 기록을 시도하지 않는다(#946). 재조회가 앵커를 찾으면 ok다."""
     graph = _Graph(raise_exc=sqlite3.OperationalError("dropped"), commit=True)
     graph.get_node_digest = _anchor_digest({"graph": graph})
     docs, vec = _Docs(fail_audit=True), _Vec()
     result = _pack_create(_pack_ctx(alice_sql, graph, docs, vec), "p495-held")
-    assert result.get("status") == "partial", result
-    assert any(e.startswith("audit:") for e in result["anchor_errors"])
+    assert result.get("status") == "ok", result
+    assert "anchor_errors" not in result and docs.events == []
     assert get_pack(alice_sql, "p495-held")["status"] == PACK_STATUS_READY
 
 

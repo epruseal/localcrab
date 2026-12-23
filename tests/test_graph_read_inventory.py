@@ -128,6 +128,9 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "get_nodes_by_id"): (
         "direct", "every row of one node_id (legacy homonym diagnosis)",
     ),
+    ("opencrab/stores/_sql_graph_base.py", "get_edges_with_endpoints"): (
+        "direct", "the edge keys of the loader input and their end nodes (#1078)",
+    ),
     ("opencrab/stores/_sql_graph_base.py", "_nodes_by_id_pages"): (
         "direct", "rows of the node ids that _scope_id_pages gave",
     ),
