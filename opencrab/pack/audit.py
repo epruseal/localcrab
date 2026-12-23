@@ -711,13 +711,16 @@ def _reading(paths: dict[str, Path], *, immutable: bool) -> Iterator[dict[str, s
     with contextlib.ExitStack() as stack:
         conns: dict[Path, sqlite3.Connection] = {}
         watch: list[sqlite3.Connection] = []
-        if len(set(paths.values())) > 1:
-            for path in dict.fromkeys(paths.values()):
-                watch.append(admin.connect_read(path, immutable=False))
-                stack.callback(watch[-1].close)
-        before = _data_versions(watch)
-        if watch:  # 이 읽기부터 가져오기의 독점 잠금을 막는다. 그 앞에 단일 파일이 되었는지 본다(#973).
-            _refuse_single_root(paths["graph"].parent)
+        several = len(set(paths.values())) > 1
+        try:
+            if several:
+                for path in dict.fromkeys(paths.values()):
+                    watch.append(admin.connect_read(path, immutable=False))
+                    stack.callback(watch[-1].close)
+            before = _data_versions(watch)  # 이 읽기부터 가져오기의 독점 잠금을 막는다(#973).
+        finally:
+            if several:  # 그 앞에 단일 파일이 되었으면, 옛 파일을 읽지 못한 오류보다 이것을 먼저 알린다.
+                _refuse_single_root(paths["graph"].parent)
         for path in paths.values():
             if path not in conns:
                 conns[path] = conn = admin.connect_read(path, immutable=immutable)

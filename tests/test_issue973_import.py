@@ -67,9 +67,10 @@ def _plain(path: Path, inspect_source) -> list[str]:
         single = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'pack_delete_operations'").fetchone()
         if not single:
             return inspect_source(path, immutable=False)["regular"]
-        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'")
+        rows = conn.execute("SELECT name, sql LIKE 'CREATE VIRTUAL%' FROM sqlite_master WHERE type = 'table'").fetchall()
         skip = {"single_file_metadata", "pack_delete_operations", "pack_delete_active"}
-        return [name for (name,) in rows if name not in skip and not name.startswith("sqlite_")]
+        shadows = ("sqlite_", *(f"{name}_" for name, virtual in rows if virtual))
+        return [name for name, virtual in rows if not virtual and name not in skip and not name.startswith(shadows)]
 
 
 @pytest.fixture
@@ -486,7 +487,7 @@ def test_vectors_outside_the_folder_are_refused_after_an_import(new, monkeypatch
 
 
 def test_a_backup_that_waited_for_the_import_is_refused(five, monkeypatch, tmp_path) -> None:
-    from opencrab import cli, locking
+    from opencrab import locking
     from opencrab.stores.backup import BackupError, backup_data_dir
 
     dest = tmp_path / "backups"
@@ -497,8 +498,6 @@ def test_a_backup_that_waited_for_the_import_is_refused(five, monkeypatch, tmp_p
         backup_data_dir(five.folder, dest, settings=cfg)
     assert os.listdir(dest) == []
     assert (five.folder / "ledger.json").exists()
-    with pytest.raises(SystemExit), cli._pack_file(cfg, "graph.db", "test"):
-        pass
 
 
 def test_a_pack_command_that_waited_for_the_import_is_refused(five, monkeypatch) -> None:
@@ -670,8 +669,8 @@ def test_commits_that_are_only_in_the_wal_survive_a_real_kill(five) -> None:
             "from opencrab.stores import _single_layout\n"
             "from opencrab.stores.single_import import import_folder\n"
             "real, seen = os.link, []\n"
-            "def link(a, b):\n"
-            "    real(a, b)\n"
+            "def link(a, b, **options):\n"
+            "    real(a, b, **options)\n"
             "    seen.extend([b] if 'before-import' in str(b) else [])\n"
             "    if len(seen) == 2: os.kill(os.getpid(), signal.SIGKILL)\n"
             "os.link = link\n"

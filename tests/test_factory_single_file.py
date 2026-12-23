@@ -2240,7 +2240,10 @@ def test_five_file_store_still_refuses_marked_file(tmp_path, fast_guard, target,
 
 
 def test_single_mode_billing_check_stays_strict(tmp_path, fast_guard):
-    """T7: allow_single_root=True로 만드는 단일 모드 billing은 판정 불가에서 예외를 올리고 listener를 갖지 않는다."""
+    """T7: allow_single_root=True로 만드는 단일 모드 billing은 판정 불가에서 예외를 올리고 listener를 갖지 않는다.
+
+    보통의 저장소는 폴더가 단일 파일이 되었는지 보는 listener 하나만 갖는다(#973).
+    """
     from opencrab.stores.sql_store import SQLStore
 
     corrupt = tmp_path / "corrupt.db"
@@ -2248,11 +2251,11 @@ def test_single_mode_billing_check_stays_strict(tmp_path, fast_guard):
     with pytest.raises(sqlite3.DatabaseError):
         SQLStore(f"sqlite:///{corrupt}", create_tables=False, allow_single_root=True)
     plain = _make_db(tmp_path / "plain.db", "delete", False)
-    for kwargs in ({}, {"allow_single_root": True}):
+    for kwargs, listeners in (({}, 1), ({"allow_single_root": True}, 0)):
         store = SQLStore(f"sqlite:///{plain}", create_tables=False, **kwargs)
         try:
             assert store.available is True
-            assert len(store._engine.dialect.dispatch.do_connect) == 0
+            assert len(store._engine.dialect.dispatch.do_connect) == listeners
         finally:
             store.close()
 
@@ -2276,7 +2279,7 @@ def test_refused_marked_billing_file_is_not_written_after_lock_release(tmp_path,
     try:
         assert store.available is False
         assert store._open_refusal is not None
-        assert len(store._engine.dialect.dispatch.do_connect) == 1
+        assert len(store._engine.dialect.dispatch.do_connect) == 2  # 폴더 검사(#973)와 파일 검사
         hooks = BillingHooks(store)
         assert hooks.tables_ready is False
         assert hooks.emit("node_write")["ok"] is False
@@ -2336,7 +2339,7 @@ def _build_refused_with_relative_url(tmp_path, monkeypatch, *, marker_in_a: bool
     finally:
         holder.stop()
     assert store._open_refusal is not None
-    assert len(store._engine.dialect.dispatch.do_connect) == 1
+    assert len(store._engine.dialect.dispatch.do_connect) == 2  # 폴더 검사(#973)와 파일 검사
     return store, a_path, b_dir
 
 
