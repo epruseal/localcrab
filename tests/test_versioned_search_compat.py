@@ -643,7 +643,8 @@ CLASSIFIED: dict[tuple[str, str], str] = {
         "entry applies the acceptance condition in SQL"),
     ("opencrab/stores/local_sql_doc_store.py", "self:_bm25_token"): "generation token of the posting cache",
     ("opencrab/stores/local_sql_doc_store.py", "self:_fts_scope_cache"): (
-        "FTS5 scope statistics and the rowids of revision sources; neither depends on acceptance or time (10.1)"),
+        "FTS5 row map, scope statistics and the revision flag of each source; none depends on acceptance or time "
+        "(10.1)"),
     ("opencrab/stores/local_sql_doc_store.py", "self:_node_bm25_ok"): "capability flag, no rows",
     ("opencrab/stores/_node_bm25_cache.py", "self:_cache"): "same as local_sql_doc_store self:_bm25_cache",
     ("opencrab/stores/_sql_graph_base.py", "self:_graph_tx_state"): "transaction state of this thread, no rows",

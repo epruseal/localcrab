@@ -1004,12 +1004,23 @@ def test_it16_it19_old_code_after_install_and_after_restore(world, tmp_path, old
     assert rc == 0, out
     assert "S2b" not in out
     assert world.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'record_clock'") == 0
+    # #955: 백업에 든 원문 변경 기록도 옛 코드를 막는다. 문서의 되돌리기 문장 묶음을 그대로 실행한다.
+    guide = (_REPO / "docs" / "migrations.md").read_text(encoding="utf-8")
+    logged = _old(old_tree, world, tmp_path, "load", pack, "old-with-change-log")
+    assert not _old_ok(logged), (logged.stdout, logged.stderr)
+    assert "unexpected trigger on protected SQLite storage" in logged.stdout + logged.stderr
+    assert world.scalar("SELECT count(*) FROM graph_nodes WHERE node_id = 'old-with-change-log'") == 0
+    remove = "BEGIN IMMEDIATE;" + guide.partition("```sql\nBEGIN IMMEDIATE;")[2].partition("```")[0]
+    with contextlib.closing(sqlite3.connect(world.db)) as conn:
+        assert conn.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%'").fetchone()[0]
+        conn.executescript(remove)
+    assert world.scalar("SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%'") == 0
     # #822: 백업에 든 엣지 팩 색인도 옛 코드를 막는다. 문서의 되돌리기 문장을 실행하면 쓴다.
     indexed = _old(old_tree, world, tmp_path, "load", pack, "old-with-index")
     assert not _old_ok(indexed), (indexed.stdout, indexed.stderr)
     assert "single SQLite graph schema is unavailable" in indexed.stdout + indexed.stderr
     drop = "DROP INDEX IF EXISTS idx_edges_pack;"
-    assert drop in (_REPO / "docs" / "migrations.md").read_text(encoding="utf-8").splitlines()
+    assert drop in guide.splitlines()
     with contextlib.closing(sqlite3.connect(world.db)) as conn:
         conn.execute(drop)
     accepted = _old(old_tree, world, tmp_path, "load", pack, "old-after-restore")

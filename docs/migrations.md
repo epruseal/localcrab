@@ -18,6 +18,7 @@
 12. [PostgreSQL 판본 설치와 복원](#12-postgresql-판본-설치와-복원)
 13. [엣지 팩 색인과 옛 코드로 되돌리기](#13-엣지-팩-색인과-옛-코드로-되돌리기)
 14. [1.4.0에서 2.0.0으로 올리기](#14-140에서-200으로-올리기)
+15. [원문 변경 기록과 옛 코드로 되돌리기](#15-원문-변경-기록과-옛-코드로-되돌리기)
 
 ## 1. 버전 규칙
 
@@ -85,6 +86,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | PostgreSQL 판본 설치와 복원 | 판본 표와 보호 트리거, 등록부 세대 열과 적재 기록 표 | 12 |
 | 엣지 팩 색인과 옛 코드로 되돌리기 | SQLite 그래프 저장소의 선택 색인 하나. 명령 없이 첫 그래프 쓰기가 만든다 | 13 |
 | 1.4.0에서 2.0.0 | 코드와 설정값. 남은 배치는 그대로 | 14 |
+| 원문 변경 기록과 옛 코드로 되돌리기 | SQLite 문서 저장소의 표 하나와 트리거 셋. 명령 없이 첫 원문 저장이 만든다 | 15 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -538,3 +540,49 @@ opencrab status
 
 - 검증: 두 버전 출력이 모두 2.0.0이다. `opencrab status`가 모든 저장소 `OK`를 낸다. 읽기 검증 도구가 `RESULT: PASS`를 낸다.
 - 롤백: `STORAGE_MODE`를 `sqlite`로 바꿨으면 `local`로 되돌린다. 서비스를 멈추고 이전 커밋으로 되돌린 뒤 다시 설치한다. 데이터는 바뀌지 않으므로 데이터 롤백은 없다.
+
+## 15. 원문 변경 기록과 옛 코드로 되돌리기
+
+문서 저장소의 표 `doc_source_changes`와 트리거 셋은 저장이 끼어도 다음 검색이 원문 FTS 행 지도를 전부 다시 만들지 않게 한다(#955). 동작은 [원문 FTS 문서 3절](issue-814-fts-scope-stats.md#3-흐름-opencrabstores_source_fts_rankpy)에 있다. 이관 명령은 없다. 기록이 없는 SQLite 저장소에 처음으로 원문을 저장하는 호출이 그 쓰기 트랜잭션 안에서 만든다. 옛 행을 채우지 않으므로 만드는 시간은 저장소 크기와 무관하다. 저장소를 열거나 읽기만 하는 명령은 만들지 않는다. 기록이 없어도 검색 결과는 같고 느릴 뿐이다. PostgreSQL 저장소는 바뀌지 않는다.
+
+- 만들지 못하면 `source change log not built` 경고를 남긴다. 원래 저장은 이어지고, 같은 저장소 객체는 다시 시도하지 않는다. 입출력 오류처럼 SQLite가 트랜잭션 전체를 되돌리는 실패에서는 그 저장도 실패로 보고된다.
+- 트리거는 `doc_sources`에만 있다. FTS5의 그림자 표에 트리거가 있으면 방어 모드의 연결이 DB 전체를 읽지 못한다. `sqlite3` 명령줄 도구는 방어 모드가 기본이다.
+- FTS5의 `rebuild` 명령은 기록의 표지를 지운다. 다음 원문 저장이 기록을 다시 만들고, 그때까지는 커밋마다 지도를 새로 만든다.
+- 표는 최근 16384행만 남긴다. 파일 크기는 더 늘지 않는다.
+- 표를 만들면 `schema_version`이 바뀌지만, 그때 유효한 FTS rowid 보호의 인증(#918)은 같은 트랜잭션에서 이어 적는다. 그래서 배포 뒤 첫 쓰기가 FTS 색인 전체를 다시 읽지 않는다. 아래 문장으로 기록을 지우는 일은 인증을 무효로 만든다. 그 뒤의 첫 노드 쓰기와 첫 원문 쓰기는 한 번씩 색인 전체를 읽는다. 시점과 규모를 재는 방법은 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)과 같다.
+- 표만 지우면 트리거가 남아 원문의 삭제, 팩 이동과 직접 수정이 `no such table`로 실패한다. 다음 원문 저장이 표와 트리거를 다시 만들면 풀린다. 지울 때는 아래 문장을 모두 쓴다.
+- 다섯 파일 배치의 대화 기록 정리 도구([openclaw-heartbeat-cleanup.md](openclaw-heartbeat-cleanup.md))는 트리거가 있는 DB를 거부한다. 쓰기 프로세스를 멈추고 아래 문장으로 기록을 지운 뒤 돌린다. 노드 BM25 색인처럼 다른 트리거가 있으면 그것도 지워야 한다. 다음 원문 저장이 기록을 다시 만든다.
+
+단일 SQLite의 쓰기 검사는 모르는 트리거가 있는 저장소의 쓰기를 거부한다. 그래서 기록을 받아들이는 판정이 만드는 코드보다 먼저 들어갔다.
+
+| 코드 | 확인 | 기록이 있는 단일 SQLite |
+|---|---|---|
+| 만드는 코드 | `def _ensure_source_change_log`가 있다 | 쓴다. 없으면 첫 원문 저장이 만든다 |
+| 받아들이는 코드 | `_source_change_log.py`만 있다 | 쓴다. 만들지 않는다 |
+| 옛 코드 | 둘 다 없다 | 읽기만 하고 쓰기를 거부한다 |
+
+```bash
+ls <체크아웃 경로>/opencrab/stores/_source_change_log.py
+grep -n "def _ensure_source_change_log" <체크아웃 경로>/opencrab/stores/local_sql_doc_store.py
+```
+
+- 사전 조건: 만드는 코드를 배포하기 전에 단일 SQLite를 여는 서비스, 작업자, 타이머와 CLI가 모두 받아들이는 코드 이상이어야 한다.
+- 받아들이는 코드로 되돌리기: 할 일이 없다. 트리거가 계속 적으므로 다시 올려도 이어진다.
+- 옛 코드로 되돌리기: 저장소를 여는 프로세스를 모두 멈추고, 옛 코드를 시작하기 전에 기록을 지운다. 만드는 코드가 하나라도 남아 있으면 다음 원문 저장이 다시 만든다. 기록이 든 백업을 복원해 옛 코드로 여는 경우도 같다. 다섯 파일 배치는 지우지 않아도 옛 코드가 쓴다.
+
+단일 SQLite는 `SINGLE_SQLITE_FILE`, 다섯 파일 배치는 데이터 디렉터리의 `doc_store.db`에서 실행한다. 표보다 트리거를 먼저 지운다. 원문과 색인은 바뀌지 않는다. `doc_sources_fts_data`에 남는 빈 표지 행 하나는 FTS5와 옛 코드가 읽지 않는다.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS doc_source_changes_ai;
+DROP TRIGGER IF EXISTS doc_source_changes_au;
+DROP TRIGGER IF EXISTS doc_source_changes_ad;
+DROP TABLE IF EXISTS doc_source_changes;
+COMMIT;
+```
+
+검증: 아래 문장의 결과가 0이고, 옛 코드로 서비스를 시작한 뒤 원문 저장이 성공하는지 확인한다. 재현 명령: `pytest tests/test_issue955_fts_row_map.py tests/test_issue955_source_change_log.py -k "creat or drop or guarded or old or removal"`, 실제 옛 코드는 `pytest tests/test_versions_admin.py -k old_code`.
+
+```sql
+SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%';
+```
