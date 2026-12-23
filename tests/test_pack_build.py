@@ -181,14 +181,14 @@ class TestEdge:
         assert (pack.edges[0]["source_id"], pack.edges[0]["target_id"]) == ("e", "c")
         assert pack._eskip == {}
 
-    def test_invalid_retargeted_edge_uses_the_retargeted_key(self, pack):
+    def test_invalid_retargeted_edge_uses_the_key_of_the_caller(self, pack):
         pack.node("lv", "L", "Lever", "lever")
         pack.node("r", "R", "Document", "resource")
         pack.node("e", "E", "Evidence", "evidence")
         pack._ev_of["r"] = ["e"]
         pack.edge("lv", "r", "invalid")
         assert pack.edges == []
-        assert pack._eskip == {("invalid", "lever", "evidence"): 1}
+        assert pack._eskip == {("invalid", "lever", "resource"): 1}
 
     def test_claim_to_evidence_keeps_direction_for_loader_reversal(self, pack):
         """KEEP 공간쌍. 파일에는 claim->evidence 로 적히고 적재기가 뒤집는다 —
