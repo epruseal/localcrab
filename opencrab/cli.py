@@ -1360,9 +1360,8 @@ def query(
     cfg = get_settings()
     stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
     vector, graph, docs, sql = stores.vector, stores.graph, stores.doc, stores.sql
-    hybrid = stores.hybrid = HybridQuery(vector, graph)
-    if docs.available:
-        hybrid._doc_store = docs  # noqa: SLF001 — same wiring tools.py uses
+    # #1128: also a document store that did not open, so the answer says which steps failed.
+    hybrid = stores.hybrid = HybridQuery(vector, graph, doc_store=docs)
 
     # #147 §3.11: every CLI command that reads data checks the registry/graph
     # reconciliation, not just the 4 server entry points -- this command

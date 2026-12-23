@@ -21,6 +21,7 @@
 17. [질의 도중 읽기 범위가 줄어드는 경우 (#826)](#17-질의-도중-읽기-범위가-줄어드는-경우-826)
 18. [REST 사용량 집계 (#960)](#18-rest-사용량-집계-960)
 19. [사용량을 나타내는 세 값의 역할 (#116, #949)](#19-사용량을-나타내는-세-값의-역할-116-949)
+20. [검색 단계의 실패 (#1128)](#20-검색-단계의-실패-1128)
 
 ---
 
@@ -603,7 +604,7 @@ BM25 인덱스는 최근 노드만 전역 순서로 담는다. 오래된 팩의 
   반환한다.
 
 MCP 응답은 기존 `spaces_filter_warnings`와 같은 목록의 새 키 `warnings`에 이 경고를 담는다(#667). BM25 미커버 노드는
-벡터 검색과 FTS에서 여전히 후보가 될 수 있다.
+벡터 검색과 FTS에서 여전히 후보가 될 수 있다. 검색이 실패한 것은 [20절](#20-검색-단계의-실패-1128)의 줄로 알린다.
 
 ### 조정 방법
 
@@ -1472,4 +1473,42 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 ```bash
 .venv/bin/pytest tests/test_issue949_rest_record_queue.py tests/test_issue945_rest_record_loss.py -q
+```
+
+## 20. 검색 단계의 실패 (#1128)
+
+질의는 벡터, 키워드(BM25), 원문(FTS)의 세 검색과 그 적중에서 시작하는 그래프 확장으로 이뤄진다. 한 단계가 실패하면
+나머지 단계의 결과로 답하고 `warnings`에 그 단계의 줄 하나를 넣는다. MCP, REST, CLI가 같다. 줄이 없으면 실행한 단계가
+모두 끝까지 찾은 것이다. 문구는 `opencrab/ontology/leg_failure.py`에 있고 예외의 문장, 질의, 저장된 값을 담지 않는다.
+
+| 줄의 시작 | 뜻 |
+|---|---|
+| `vector: the search failed` | 벡터 저장소를 쓸 수 없거나 두 번째 조회까지 실패했다. 벡터 적중이 없다 |
+| `vector: the initial search failed` | 첫 조회가 실패하고 조건을 줄인 두 번째 조회가 성공했다. 적중이 빠졌을 수 있다 |
+| `BM25 coverage unavailable`, `bm25: the keyword search failed` | 앞의 것은 DB 색인, 뒤의 것은 메모리 색인의 실패다. 키워드 적중이 없다 |
+| `fts: the source text search failed` | 문서 저장소를 쓸 수 없거나 조회가 실패했다. 원문 적중이 없다 |
+| `graph: neighbour search failed for N of M anchors` | 앵커 M개 가운데 N개의 이웃을 읽지 못했다. 나머지 앵커의 이웃은 결과에 있다 |
+| `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
+
+- **모두 실패하면 오류다.** 실행한 검색(벡터, 키워드, 원문)이 모두 실패하면 결과가 없다고 답하지 않고 `search_failed`
+  오류를 낸다. MCP는 `{"error": "search_failed", "detail": ...}`, REST는 503과 같은 내용의 `detail`, CLI는 종료 코드
+  1이다. REST는 이때 키워드 대체 검색을 하지 않고, 사용량도 기록하지 않는다. 그래프는 앞의 셋이 준 앵커에서 시작하므로
+  세지 않는다.
+- **실행하지 않은 것은 실패가 아니다.** 호출자가 끈 단계, 범위가 빈 질의, 저장소가 지원하지 않는 원문 검색에는 줄이 없다.
+- **자동 팩 선택.** 내용 탐침이 실패하면 `pack_filter.warnings`에 `auto_pack content probe failed: ...` 한 줄이 있다.
+  `for N of M packs`는 그 수의 팩을 찾지 못했다는 뜻이다. `over all packs at once`는 후보를 한꺼번에 찾는 조회가 실패해
+  팩마다 따로 찾았다는 뜻이다. 두 길은 점수의 통계가 달라 고른 팩이 다를 수 있다. DB 색인의 탐침 실패는 전부터 있던 BM25
+  범위 경고로 알린다. 줄에 팩 이름은 없다.
+- 판본의 `epoch_mismatch`는 단계의 실패가 아니다. 지금처럼 질의 전체를 끝낸다.
+
+한계는 다음과 같다.
+
+- SQLite의 FTS5와 PostgreSQL의 `pg_trgm`은 "지원하지 않음"과 "색인 준비가 실패함"을 같은 값으로 알린다. 둘째 경우에도
+  원문 검색의 줄이 없다. 저장소를 열 때의 서버 기록에는 있다.
+- `include_pack_provenance=false`이면 `pack_filter`가 통째로 없으므로 탐침의 줄도 없다.
+- CLI의 표준 오류에는 이 줄과 함께 서버 기록도 나온다. 기록 줄의 예외 문장은
+  [observability-rules.md](./observability-rules.md)의 규칙을 따른다.
+
+```bash
+.venv/bin/pytest tests/test_issue1128_leg_failures.py -q
 ```

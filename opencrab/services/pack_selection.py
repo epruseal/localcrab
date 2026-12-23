@@ -46,6 +46,8 @@ AUTO_PACK_PROBE_COVERAGE = "auto_pack_probe_coverage"
 AUTO_PACK_PROBE_SLOW = "auto_pack_probe_slow"
 # The warning text of ``_node_bm25_sqlite.SLOW_WARNING`` starts with this prefix.
 PROBE_LATENCY_PREFIX = "BM25 latency over budget"
+# #1128: the content probe could not search some packs. The detail has counts only.
+AUTO_PACK_PROBE_FAILED = "auto_pack_probe_failed"
 # #585: the caller named a pack family and auto_pack is ignored.
 PACK_FAMILY_OVERRIDE_AUTO = "pack_family_override_auto"
 # #585: the named family has no pack the caller can read. Members come from the
@@ -225,6 +227,7 @@ def resolve_packs(
     a probe snapshot (``VersionEpochMismatchError``) always propagates, whatever
     ``raise_on_error`` is: the whole call ends with ``epoch_mismatch``.
     """
+    from opencrab.ontology.leg_failure import PROBE_FAILED_PREFIX
     from opencrab.ontology.pack_registry import (
         _choose_by_content_with_warnings,
         choose_packs,
@@ -290,6 +293,12 @@ def resolve_packs(
                             **({"version": version} if version is not None else {}),
                         )
                     )
+                    lost = [w for w in probe_warnings if w.startswith(PROBE_FAILED_PREFIX)]
+                    probe_warnings = [w for w in probe_warnings if w not in lost]
+                    if lost:
+                        warnings.append(PackWarning(
+                            AUTO_PACK_PROBE_FAILED, ", ".join(w.removeprefix(PROBE_FAILED_PREFIX) for w in lost)
+                        ))
                     if any(not w.startswith(PROBE_LATENCY_PREFIX) for w in probe_warnings):
                         warnings.append(PackWarning(AUTO_PACK_PROBE_COVERAGE))
                     if any(w.startswith(PROBE_LATENCY_PREFIX) for w in probe_warnings):
@@ -401,6 +410,8 @@ def mcp_warning_text(warning: PackWarning) -> str:
     """MCP wording for a warning code (appended to ``pack_filter.warnings``)."""
     if warning.code == AUTO_PACK_FAILED:
         return f"auto_pack failed: {warning.detail}"
+    if warning.code == AUTO_PACK_PROBE_FAILED:
+        return f"auto_pack content probe failed: {warning.detail}; the choice can differ"
     return _MCP_WARNINGS[warning.code]
 
 
@@ -408,4 +419,6 @@ def cli_warning_text(warning: PackWarning) -> str:
     """CLI wording for a warning code (echoed to stderr)."""
     if warning.code == AUTO_PACK_FAILED:  # CLI uses raise_on_error=True, so this is unreachable
         return f"warning: auto-pack failed: {warning.detail}"
+    if warning.code == AUTO_PACK_PROBE_FAILED:
+        return f"warning: --auto-pack content probe failed: {warning.detail}; the choice can differ."
     return _CLI_WARNINGS[warning.code]

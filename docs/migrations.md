@@ -602,6 +602,8 @@ opencrab status
 
 `POST /api/impact`의 응답은 아래 `ontology_impact`와 같이 바뀐다. 계산하는 동안 읽을 수 있는 팩이 계속 줄면 503이고 `detail.error`가 `read_scope_changed`다.
 
+`POST /api/query`는 실행한 검색이 모두 실패하면 503이고 `detail.error`가 `search_failed`다(#1128). 예전에는 200과 빈 결과였다. 일부만 실패하면 200이고 `warnings`에 실패한 단계의 줄이 있다.
+
 ### MCP 호출자가 확인할 것
 
 - 도구 인자를 100단계보다 깊이 중첩하면 저장하지 않고 이유가 있는 오류를 돌려준다(#1010). 예전에는 950단계 근처까지 저장했다.
@@ -620,6 +622,7 @@ opencrab status
 - 문법이 1.3.0이다. `evidence`에서 `resource`로 가는 `cites`와 `evidence`에서 `subject`로 가는 `mentions`를 받아들인다(#788). 전에는 쓰기가 거부됐고, 팩 적재는 이런 `CITES`, `MENTIONS`, `HAS_TOKEN_CATEGORY` 엣지와 `subject`에서 `evidence`로 가는 `SHOWN_IN` 엣지를 건너뛰었다. 건너뛴 엣지를 넣으려면 그 팩을 다시 적재한다. `ontology_manifest`, `GET /api/manifest`, `opencrab manifest`는 `space`와 `relation`을 받고, 인자가 없으면 전과 같은 키로 답한다(#1089).
 - 문법에 `claim`에서 `concept`으로 가는 `describes`, `community`에서 `resource`로 가는 `clusters`와 `summarizes`, `lever`에서 `outcome`으로 가는 `affects`가 더 있다(#1114). `ontology_lever_simulate`의 응답에 `affected_outcomes`가 더 있다. `affects`로 이은 결과이고 방향을 모르므로 예측 수치가 없다. `affected_concepts`에는 결과 노드가 들지 않는다.
 - 검색 결과의 `metadata`와 `ontology_get_source_range`의 응답에 `provenance`가 있을 수 있다(#1092). 옛 이름의 값은 그대로 있다.
+- `ontology_query`는 실행한 검색이 모두 실패하면 빈 결과 대신 `{"error": "search_failed", ...}`로 답한다(#1128). 일부만 실패하면 `warnings`에 실패한 단계의 줄이 있다. CLI `query`도 같고 종료 코드는 1이다. 줄의 뜻은 [ARCHITECTURE 20절](ARCHITECTURE.md#20-검색-단계의-실패-1128)에 있다.
 - 노드가 맞은 질의 결과의 `text`에 지문(16진수 32자 이상)인 속성을 적지 않는다. MCP가 `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다(#1116). 값은 `ontology_get_node`와 `canonical`에 있다.
 - `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
