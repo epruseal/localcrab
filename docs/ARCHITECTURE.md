@@ -1250,7 +1250,9 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   저장소의 행도 바뀌지 않는다.
 - 문서나 벡터 저장소가 PostgreSQL이면 `metadata`의 키나 값에 NUL(U+0000)이 있어도 같은 자리에서 422다(#1010).
   JSONB가 NUL을 담지 못해, 거부하지 않으면 그래프 노드만 남는다. SQLite만 쓰는 배치는 NUL을 저장한다.
-  노드와 엣지의 속성에 있는 NUL은 PostgreSQL 그래프가 첫 쓰기에서 거부하므로 500이고 남는 행이 없다.
+  이 거부는 원문의 `metadata`에만 있다. 노드와 엣지의 속성에 있는 NUL은 PostgreSQL 그래프가 첫 쓰기에서
+  거부하므로 500이고 노드와 엣지의 행이 남지 않는다. 그래프가 SQLite이고 벡터만 PostgreSQL이면 노드의 속성이나
+  원문의 `text`에 있는 NUL은 벡터만 실패시킨다. 응답은 200이고 `stores`가 그 실패를 알린다.
 
 ### 노드, 엣지, 원문에 공통인 거부
 
@@ -1303,8 +1305,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   `opencrab/common/json_walk.py`의 `MAX_REQUEST_DEPTH`다. JSON 해석기가 읽지 못할 만큼 깊은 본문은 그 전에
   400으로 끝난다.
 - 이 상한은 외부 요청에만 있다. 팩 적재기와 CLI가 쓴 더 깊은 행은 남을 수 있다. 저장된 속성을 돌려주는
-  `GET /api/nodes`, `POST /api/query`, `POST /api/impact`는 응답이 pydantic의 한계보다 깊으면 표준 JSON
-  인코더로 답한다. 내용과 형식은 같다.
+  `GET /api/nodes`, `POST /api/query`, `POST /api/impact`는 pydantic의 한계에 가깝게 깊은 응답을 표준 JSON
+  인코더로 만든다. 방금 저장한 속성을 돌려주는 `POST /api/nodes`도 같다. 내용과 형식은 같다.
 - `POST /api/versions`의 본문은 모델이 아니라 묶음 객체다. 고립 서러게이트와 깊이 검사만 같은 함수로 하고,
   모르는 키는 묶음 검증이 거부한다.
 - 모델 검증 오류의 응답 `detail`은 오류 목록이다. 항목에 `input`이 없다. FastAPI의 기본 응답은 보낸

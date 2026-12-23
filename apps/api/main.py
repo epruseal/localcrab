@@ -33,6 +33,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic.functional_validators import ModelWrapValidatorHandler
+from pydantic_core import to_jsonable_python
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(REPO_ROOT / "apps" / ".env", override=False)
@@ -919,8 +920,8 @@ def ingest_text(
     return result
 
 
-# pydantic refuses to serialize a value with 255 levels.
-_PYDANTIC_DEPTH = 250
+# pydantic refuses to serialize a value with 255 levels. On Windows the limit is 99.
+_PYDANTIC_DEPTH = 90
 
 
 def _with_stored_rows(content: dict[str, Any]) -> Any:
@@ -931,7 +932,7 @@ def _with_stored_rows(content: dict[str, Any]) -> Any:
     """
     if not nested_deeper_than(content, _PYDANTIC_DEPTH):
         return content
-    body = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+    body = json.dumps(content, ensure_ascii=False, separators=(",", ":"), default=to_jsonable_python)
     return Response(body.encode("utf-8"), media_type="application/json")
 
 
@@ -1282,7 +1283,7 @@ def add_node(
 
     if not landed:
         raise _write_not_confirmed(response)
-    return response
+    return _with_stored_rows(response)
 
 
 @app.post("/api/edges")

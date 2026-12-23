@@ -13,24 +13,30 @@ PostgreSQL cases replace the graph and document stores of the same environment.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
+import sqlite3
 import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from pydantic_core import to_json
 from sqlalchemy import create_engine, text
 
 from apps.api import main as api
-from opencrab.auth import Principal
+from opencrab.auth import Principal, principal_scope
 from opencrab.common.json_walk import MAX_REQUEST_DEPTH, has_nul, nested_deeper_than
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.pack.ownership import create_pack, get_pack, set_visibility
+from opencrab.pack.source_writer import write_source
 from tests import test_issue925_graph_write_is_error as env925
 from tests._pack_fixtures import ensure_test_user
 from tests.test_issue925_graph_write_is_error import EDGE_ARGS, ERAS, NODE_ARGS, _body
-from tests.test_issue948_rest_source_write_status import PACK_CHANGED, SOURCE, _rest
+from tests.test_issue948_rest_source_write_status import PACK_CHANGED, SOURCE, _embed, _rest
+from tests.test_pack_fork import ALICE, _fork, _seed_pack, stack  # noqa: F401 -- stack is a fixture
 
 pytestmark = pytest.mark.usefixtures("bind_test_principal")
 
@@ -110,8 +116,19 @@ def _rest_body(path, value):
 def test_rest_stores_the_deepest_request(single, path, kind):
     single.env.seed_endpoints()
     # The body and ``properties`` are two levels.
-    response = single.post(path, _rest_body(path, _nest(MAX_REQUEST_DEPTH - 2, kind)))
+    value = _nest(MAX_REQUEST_DEPTH - 2, kind)
+    response = single.post(path, _rest_body(path, value))
     assert response.status_code == 200, response.text
+    if path == "/api/ingest":
+        stored = single.docs.get_source("s948")["metadata"]
+    elif path == "/api/nodes":
+        stored = single.graph.get_node(NODE_ARGS["node_type"], NODE_ARGS["node_id"])
+        assert response.json()["properties"]["k"] == value
+    else:
+        with contextlib.closing(sqlite3.connect(single.tmp_path / "single.db")) as conn:
+            ((stored,),) = conn.execute("SELECT properties FROM graph_edges").fetchall()
+        stored = json.loads(stored)
+    assert stored["k"] == value
     assert single.client.get("/api/nodes").status_code == 200
 
 
@@ -160,6 +177,7 @@ def test_mcp_refuses_a_deeper_request(single, tool, outer, era):
         assert result["isError"] is True
         assert _body(result) == {"error": f"tool '{tool}': arguments {TOO_DEEP}"}
     assert single.tables() == before
+    assert single.env.ctx["billing"].mock_calls == []
 
     result = single.env.call(era, tool, _mcp_arguments(tool, _nest(MAX_REQUEST_DEPTH - outer)))
     assert result.get("isError") is not True, result
@@ -254,8 +272,14 @@ def test_a_stored_deep_node_does_not_fail_the_query(single):
 
 
 def test_a_plain_response_is_the_same_object():
-    content = {"nodes": [{"k": _nest(200)}]}
+    content = {"nodes": [{"k": _nest(80)}]}
     assert api._with_stored_rows(content) is content
+
+
+def test_a_deep_response_writes_a_time_as_a_plain_response_does():
+    when = datetime(2026, 1, 1, tzinfo=UTC)
+    deep = json.loads(api._with_stored_rows({"when": when, "k": _nest(300)}).body)
+    assert deep["when"] == "2026-01-01T00:00:00Z" == json.loads(to_json({"when": when}))["when"]
 
 
 # ---------------------------------------------------------------------------
@@ -281,12 +305,30 @@ def test_a_store_that_refuses_a_nul_stops_the_source_before_the_first_write(
     if default_pack:
         five.default_pack()
     monkeypatch.setattr(type(getattr(five, which)), "refuses_nul", True, raising=False)
+    embedded = []
+    monkeypatch.setattr(five.vec, "_ef", lambda texts: embedded.append(texts) or _embed(texts))
     before = five.tables()
     response = five.ingest(metadata={"k": ["\x00"]})
     assert response.status_code == 422, response.text
     assert response.json() == {"detail": NUL_REFUSED}
-    assert five.tables() == before
+    assert five.tables() == before and embedded == []
     assert five.ingest(metadata={"k": ["\\u0000"]}).status_code == 200
+    assert embedded
+
+
+def test_a_fork_copies_a_source_with_a_nul(stack, monkeypatch):  # noqa: F811
+    """A fork writes no vector from the source, so the vector store must not refuse it."""
+    pack = _seed_pack(stack, ALICE, "nul-origin")
+    with principal_scope(ALICE):
+        receipt = write_source(
+            stack["sql"], stack["hybrid"], stack["docs"], stack["vector"], graph=stack["graph"],
+            text="본문", source_id="nul1010", metadata={"k": "x\x00"}, pack_id=pack)
+    assert receipt["stores"]["documents"].startswith("ok")
+    monkeypatch.setattr(type(stack["vector"]), "refuses_nul", True, raising=False)
+    result = _fork(stack, principal=ALICE, src_pack_id=pack)
+    assert result["status"] == "ok", result
+    copies = [row["metadata"] for row in stack["docs"].list_sources_scoped([result["pack_id"]])]
+    assert [meta["k"] for meta in copies if "k" in meta] == ["x\x00"]
 
 
 def test_the_postgres_stores_refuse_a_nul():

@@ -416,9 +416,8 @@ def write_source(
     # alone -- so writing someone else's id silently takes their row.
     meta = check_source(
         docs, vector, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
-        origin=origin,
+        origin=origin, write_vector=write_vector,
     )
-    _reject_nul(meta, docs, vector)
 
     required = [sql, graph, docs]
     if vector is not None:
@@ -503,14 +502,17 @@ def write_source(
 def check_source(
     docs: Any, vector: Any, *, source_id: str, metadata: Mapping[str, Any] | None,
     principal: Any, pack_id: str, origin: Literal["client", "server"] = "client",
+    write_vector: bool = True,
 ) -> dict[str, Any]:
-    """임베딩하기 전에 원문을 거부하는 검사 둘이다. 저장할 메타데이터를 돌려준다."""
+    """임베딩하기 전에 원문을 거부하는 검사 셋이다. 저장할 메타데이터를 돌려준다."""
     reason = source_identity_conflict(docs, vector, source_id=source_id, pack_id=pack_id)
     if reason:
         raise identity_rejection("source", source_id, reason)
-    return validate_source_input(
+    meta = validate_source_input(
         metadata, source_id=source_id, principal=principal, pack_id=pack_id, origin=origin,
     )
+    _reject_nul(meta, docs, vector if write_vector else None)
+    return meta
 
 
 def _write_source_legs(
@@ -691,7 +693,6 @@ def preflight_source_write(
     meta = check_source(
         docs, vector, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
     )
-    _reject_nul(meta, docs, vector)
     rows = _existing_node_rows(graph, source_id)
     if _node_leg_skipped(source_id, rows):
         return
