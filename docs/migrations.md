@@ -18,6 +18,7 @@
 12. [PostgreSQL 판본 설치와 복원](#12-postgresql-판본-설치와-복원)
 13. [엣지 팩 색인과 옛 코드로 되돌리기](#13-엣지-팩-색인과-옛-코드로-되돌리기)
 14. [1.4.0에서 2.0.0으로 올리기](#14-140에서-200으로-올리기)
+15. [원문 변경 기록과 옛 코드로 되돌리기](#15-원문-변경-기록과-옛-코드로-되돌리기)
 
 ## 1. 버전 규칙
 
@@ -56,7 +57,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 0.1.0 | 다섯 파일 배치(`STORAGE_MODE=local`): `graph.db`, `doc_store.db`, `vectors.db`, `opencrab.db`, `billing.db`와 `write.lock`. 벡터가 Chroma이면 `chroma/` 디렉터리가 `vectors.db`를 대신한다. PostgreSQL 통합(`STORAGE_MODE=pg`)과 docker 혼합(`STORAGE_MODE=docker`)도 같은 버전의 배치다 | `VECTOR_BACKEND`, `STORAGE_MODE` |
 | 1.0.0 | 위 배치 전부와 단일 파일 배치. 단일 파일 배치는 root 디렉터리 하나에 `single.db`와 `billing.db`가 있다. 기본은 꺼짐이다 | `SINGLE_SQLITE_FILE`(root 안 `single.db`의 절대 경로) |
 | 1.4.0 | 위 배치 전부와 판본 배치. 단일 SQLite 파일이나 PostgreSQL에 선택 설치하는 판본 표와 보호 트리거, 판본 읽기와 쓰기 도구, `opencrab versions` 명령, 시점 검색 인자(#839~#882). `opencrab versions install` 계획의 `schema_state`로 판정한다. 구조는 [ARCHITECTURE 14절](./ARCHITECTURE.md#14-판본-저장-구조와-켜짐-판정-839882) | 기본은 꺼짐이다. [11절](#11-판본-쓰기-켜기)과 [12절](#12-postgresql-판본-설치와-복원) 참고 |
-| 2.0.0 | `STORAGE_MODE`는 `local`(SQLite 다섯 파일이나 단일 파일)과 `pg`(PostgreSQL)뿐이다. `docker`(Neo4j, MongoDB, Chroma HTTP, PostgreSQL)와 `kuzu` 배치를 지웠다. 남은 두 배치의 파일과 표는 1.4.0과 같다 | 지운 값은 시작할 때 거부한다. [14절](#14-140에서-200으로-올리기) |
+| 2.0.0 | `STORAGE_MODE`는 `local`(SQLite 다섯 파일이나 단일 파일)과 `pg`(PostgreSQL)뿐이다. `docker`(Neo4j, MongoDB, Chroma HTTP, PostgreSQL)와 `kuzu` 배치, 벡터가 Chroma인 배치(`chroma/`)를 지웠다. 남은 두 배치의 파일과 표는 1.4.0과 같다 | 지운 값은 시작할 때 거부한다. [14절](#14-140에서-200으로-올리기) |
 
 0.1.0 표기 아래에는 여러 커밋이 있었다. 이 표는 배치의 종류만 가른다. 같은 0.1.0 안의 개별 변경(예: 등록부 복구, 백필)은 각 이슈 문서가 다룬다.
 
@@ -68,7 +69,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 |---|---|
 | `ledger.json`, `manifest.json`, `marker.json`, `single.db` 넷 | 단일 root. `ledger.json`의 `state`가 `authorized`일 때만 쓰기를 열 수 있다 |
 | `graph.db`, `doc_store.db`, `opencrab.db`가 있고 위 넷이 없음 | 다섯 파일 배치 |
-| `chroma/` 디렉터리 | 벡터가 Chroma인 다섯 파일 배치 |
+| `chroma/` 디렉터리 | 벡터가 Chroma인 다섯 파일 배치. 2.0.0부터 읽지 못한다([6절](#6-chroma에서-sqlite-vec로)). sqlite-vec로 옮긴 뒤 남겨 둔 폴더일 수도 있다 |
 
 단일 root를 가리키는데 `SINGLE_SQLITE_FILE`이 비어 있는 프로세스는 root를 바꾸기 전에 거부된다(`docs/issue-671-single-db-conversion.md` 7.2의 7번). 반대로 다섯 파일 디렉터리에 `SINGLE_SQLITE_FILE`을 설정하면 결속 검증에서 거부된다.
 
@@ -78,13 +79,14 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 |---|---|---|
 | 0.1.0에서 1.0.0 | 코드와 설치 메타데이터. 배치는 그대로 | 4 |
 | 다섯 파일에서 단일 파일 | 데이터 디렉터리를 단일 root로 | 5 |
-| Chroma에서 sqlite-vec | 벡터 저장소 | 6 |
-| SQLite에서 PostgreSQL | 문서, SQL, 벡터 저장소(그래프는 아직 아님) | 7 |
+| Chroma에서 sqlite-vec | 벡터 저장소. 2.0.0 전의 코드로 옮긴다 | 6 |
+| SQLite에서 PostgreSQL | 문서, SQL, 벡터 저장소(그래프는 팩을 다시 적재한다) | 7 |
 | 지운 백엔드에서 SQLite | Neo4j, MongoDB, Chroma HTTP, Kuzu의 데이터를 로컬 SQLite로 | 8 |
 | 판본 쓰기 켜기 | 단일 SQLite의 판본 표, 트리거, `packs.member_gen`과 적재 기록 표 | 11 |
 | PostgreSQL 판본 설치와 복원 | 판본 표와 보호 트리거, 등록부 세대 열과 적재 기록 표 | 12 |
 | 엣지 팩 색인과 옛 코드로 되돌리기 | SQLite 그래프 저장소의 선택 색인 하나. 명령 없이 첫 그래프 쓰기가 만든다 | 13 |
 | 1.4.0에서 2.0.0 | 코드와 설정값. 남은 배치는 그대로 | 14 |
+| 원문 변경 기록과 옛 코드로 되돌리기 | SQLite 문서 저장소의 표 하나와 트리거 셋. 명령 없이 첫 원문 저장이 만든다 | 15 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -146,27 +148,34 @@ opencrab --version
 
 ## 6. Chroma에서 sqlite-vec로
 
-벡터를 Chroma에서 sqlite-vec(`vectors.db`)로 옮긴다. 재임베딩하지 않고 저장된 벡터를 그대로 복사한다. 스크립트는 Chroma 쪽을 읽기만 하고 `vectors.db`만 쓴다.
+2.0.0부터 Chroma 벡터 백엔드는 없다. `VECTOR_BACKEND=chroma`나 `EMBEDDING_BACKEND=local`로 시작하면 설정 오류로 거부된다. **설정값만 바꾸면 옛 벡터는 옮겨지지 않는다.** 이관 도구도 저장소에서 빠졌으므로 2.0.0으로 올리기 전의 코드로 옮긴다. 도구는 재임베딩하지 않고 저장된 벡터를 그대로 복사한다. Chroma 쪽은 읽기만 하고 `vectors.db`만 쓴다.
+
+`EMBEDDING_BACKEND=local`로 만든 벡터는 384차원(minilm)이라 이 절차로 옮기지 못한다. 2.0.0으로 올린 뒤 원본 자료를 다시 적재해 새로 임베딩한다. 벡터 저장소가 비어 있는 동안 시작 검사가 거부하므로 `chroma`의 이름을 먼저 바꾼다.
 
 - 사전 조건: 로컬 Chroma(`<LOCAL_DATA_DIR>/chroma`)가 있다. 백업이 있다. 대상 `vectors.db`가 없거나 비어 있다(비어 있지 않으면 `--force` 없이는 거부한다). 임베딩 차원이 `EMBED_DIM`과 같다.
 - 정지 범위: 로컬 Chroma를 연 프로세스를 모두 멈춘다(MCP 서버, REST 앱, 벡터를 쓰는 CLI 명령). 스크립트는 `chroma.lock`을 쥔다.
+- 명령: 아직 올리지 않은 배포는 지금 쓰는 체크아웃과 venv에서 스크립트를 돌린다. 이미 올렸으면 [8절](#8-지운-백엔드에서-sqlite로)의 처음 네 명령으로 옛 코드를 별도 체크아웃과 venv에 준비하고 그 자리에서 돌린다.
 
 ```bash
+export LOCAL_DATA_DIR=<데이터 디렉터리>
+export EMBEDDING_BACKEND=openai
 python -m opencrab.stores.backup --to <백업 경로>
 python scripts/migrate_chroma_to_sqlite_vec.py --dry-run
 python scripts/migrate_chroma_to_sqlite_vec.py
 ```
 
-- 옵션: `--batch <건수>`는 한 번에 복사하는 건수이고 `--force`는 기존 `vectors.db`를 덮는다.
-- 검증: 스크립트가 `RESULT: PASS`를 낸다. 출력의 `chroma vectors` 건수와 `vec0 count`가 같다. 서비스를 `EMBEDDING_BACKEND=openai VECTOR_BACKEND=sqlite-vec`로 시작하고 읽기 검증 도구가 `RESULT: PASS`를 낸다.
-- 롤백: `VECTOR_BACKEND=chroma`로 되돌리고 서비스를 다시 시작한다. Chroma 디렉터리는 지워지지 않았으므로 즉시 복귀한다. 이관 뒤 sqlite-vec에만 쓴 데이터는 Chroma에 없다.
-- 이관 뒤 정리: 롤백 기간이 끝나기 전에 `chroma/`를 지우지 않는다.
+- 옵션: `--batch <건수>`는 한 번에 복사하는 건수이고 `--force`는 기존 `vectors.db`를 덮는다. 컬렉션 이름은 `EMBED_COLLECTION` 설정을 따른다.
+- 검증: 스크립트가 `RESULT: PASS`를 낸다. 출력의 `chroma vectors` 건수와 `vec0 count`가 같다. 설정에서 `VECTOR_BACKEND=chroma`를 지우고 2.0.0으로 서비스를 시작한다. 읽기 검증 도구가 `RESULT: PASS`를 낸다.
+- 롤백: 옛 코드와 `VECTOR_BACKEND=chroma`로 되돌린다. Chroma 디렉터리는 바뀌지 않는다. 이관 뒤 sqlite-vec에만 쓴 데이터는 Chroma에 없다.
+- 이관 뒤 정리: 롤백 기간이 끝나기 전에 `chroma/`를 지우지 않는다. 남아 있어도 서비스는 시작한다.
+
+`LOCAL_DATA_DIR/chroma`에 벡터가 하나라도 있고 벡터 저장소가 비어 있으면 서비스는 시작을 거부한다. Chroma 카탈로그를 읽을 수 없는 경우도 벡터가 있는 것으로 본다. 빈 저장소로 시작하는 것이 의도이면 `chroma`의 이름을 먼저 바꾼다. 벡터 저장소에 행이 하나라도 있으면 거부하지 않으므로, 일부만 옮긴 상태는 위의 건수 대조로만 찾는다. Chroma를 HTTP 서버로 쓰던 배포는 데이터 폴더에 흔적이 없어 이 검사가 잡지 못한다. 그 배포는 설정값의 거부가 막는다.
 
 ## 7. SQLite에서 PostgreSQL로
 
 `STORAGE_MODE=pg`로 가기 위해 로컬 SQLite의 데이터를 PostgreSQL로 복사한다. 스크립트는 원본 SQLite에 쓰는 문을 보내지 않는다. 연결을 읽기 전용으로 열지는 않으므로 WAL 모드 파일에는 곁파일(`-wal`, `-shm`)이 생길 수 있다.
 
-- 한계: 그래프 저장소(`graph.db`)는 이 스크립트로 옮기지 못한다. 그래프 적용은 자격 검증 전까지 거부되고(`graph apply is fixture-only`) `--dry-run`만 된다. 지원하는 범위는 `--only doc,sql,vector`다. 그래프를 옮겨야 하는 운영에는 이 절차를 쓰지 않는다.
+- 한계: 그래프 저장소(`graph.db`)는 이 스크립트로 옮기지 못한다. 그래프 적용은 거부되고(`graph apply is fixture-only`) `--dry-run`만 된다. 지원하는 범위는 `--only doc,sql,vector`다. 그래프가 필요한 운영은 [팩을 다시 적재한다](#그래프는-옮기지-않고-팩을-다시-적재한다).
 - 사전 조건: 새 PostgreSQL 데이터베이스(pgvector 확장을 쓸 수 있다)와 그 접속 문자열을 담은 `POSTGRES_URL` 설정. `pip install ".[pg]"`. 백업이 있다. 대상에 소스가 모르는 `users`와 `api_tokens` 행이 있으면 거부된다(`--allow-target-only-auth`로 허용). 소스에 이 이관이 복사하지 않는 SQLStore 표가 있으면 거부된다(`--allow-unmigrated`로 허용하고 요약에 제외 목록이 나온다).
 - 정지 범위: 이관 중 원본 SQLite에 쓰는 프로세스를 멈춘다. 복사 도중 원본이 바뀌면 사본이 일관되지 않으므로 쓰기 주체를 멈추는 것이 전제다.
 
@@ -179,6 +188,70 @@ python scripts/migrate_sqlite_to_pg.py --only doc,sql,vector --verify
 - 옵션: `--data-dir`와 `--graph-db`, `--doc-db`, `--sql-db`, `--vector-db`는 원본 경로를 바꾼다. `--pg-schema`는 그래프와 문서 대상 스키마다. 접속 문자열은 `POSTGRES_URL` 설정(환경변수나 환경 파일)에서 읽는다. `--pg-url`로 명령줄에 쓰면 프로세스 목록에 노출되므로 쓰지 않는다. 실행 머리의 `# pg-url` 줄은 방식, 사용자, 호스트, 포트, DB 이름만 보인다. 비밀번호는 `***`이고 질의 문자열은 싣지 않는다. 해석하지 못하는 접속 문자열은 전체를 가린다. 그런 문자열로 실제 실행(`--dry-run` 아님)을 하면 엔진을 만들기 전에 종료 코드 2로 끝난다. `--dry-run`은 대상에 접속하지 않으므로 그대로 진행한다(#713). `--vector-src-table`과 `--vector-dst-table`은 벡터 표 이름이다. `--batch`와 `--limit`은 복사 단위와 시험용 상한이다.
 - 검증: `--verify`가 표마다 `source`와 `pg` 건수를 비교하고(자연 키가 있는 SQL 표는 `missing_keys`도 낸다) `RESULT: PASS`를 낸다. 다시 돌리는 동작은 표마다 다르다(스크립트 docstring의 IDEMPOTENCY 절이 정본이다). 자연 키가 있는 SQL 표는 건수가 같아도 건너뛰지 않고 매번 모든 행을 upsert한다. 그래서 서비스가 PostgreSQL에 쓴 뒤에 다시 돌리면 대상 행이 원본 값으로 덮인다. 서비스가 PostgreSQL을 쓰기 시작한 뒤에는 이 스크립트를 다시 돌리지 않는다. `doc_nodes`, `audit_log`, 벡터는 건수가 같고 0보다 크면 건너뛰고, `doc_sources`는 건너뛰지 않는다. 서비스를 `STORAGE_MODE=pg POSTGRES_URL=<접속 문자열>`로 시작하고 읽기 검증 도구가 `RESULT: PASS`를 낸다.
 - 롤백: `STORAGE_MODE=local`로 되돌리고 서비스를 다시 시작한다. 원본 SQLite 파일은 바뀌지 않았다. PostgreSQL에만 쓴 데이터는 SQLite에 없다. 대상 데이터베이스는 필요하면 통째로 지운다.
+
+### 그래프는 옮기지 않고 팩을 다시 적재한다
+
+SQLite의 그래프를 PostgreSQL로 옮기는 기능은 만들지 않는다(#712). 이관이 틀리면 노드와 엣지의 소유와 형이 어긋난다. 팩 원본을 새 PostgreSQL에 다시 적재하면 정상 쓰기 경로의 검사를 그대로 거친다. 그래프가 필요한 운영은 위의 `--only doc,sql,vector` 대신 이 절차를 쓴다.
+
+- 옮겨지는 것: 사용자, 토큰, 팩 등록부는 `--only sql`이 복사한다. 노드, 엣지, 청크, 노드 문서와 벡터는 팩 원본에서 새로 만든다.
+- 옮겨지지 않는 것: 원본 파일이 없는 데이터(MCP `pack_ingest`로만 넣은 노드와 원문 등)는 새 저장소에 없다. 그런 팩이 있으면 SQLite 파일을 지우지 않는다.
+- 사전 조건: 팩마다 `nodes.jsonl`, `edges.jsonl`, `chunks.jsonl`(또는 그 분할 파일)이 든 폴더가 있다. `OPENAI_API_BASE`의 임베딩 서버가 응답한다. 응답하지 않으면 로컬 모델을 내려받아 CPU로 대신 계산하므로 시작 전에 확인한다. 벡터를 다시 계산하므로 팩 크기에 비례해 시간이 든다. 판본을 쓰는 팩의 판본 이력은 이 절차가 다루지 않는다.
+- 소유자: 적재는 로컬 사용자로 쓴다. 로컬 사용자가 소유하지 않은 팩은 거부된다.
+- 정지 범위: SQLite에 쓰는 프로세스를 멈춘다. 새 PostgreSQL을 쓰는 서비스는 적재와 검증이 끝난 뒤에 시작한다. 복사한 등록부의 팩은 이미 `ready`이므로, 먼저 시작하면 일부만 적재된 팩이 보인다.
+
+1. 새 데이터베이스에 사용자와 팩 등록부를 복사한다. `POSTGRES_URL`과 `LOCAL_DATA_DIR`은 설정에서 읽는다.
+
+   ```bash
+   python scripts/migrate_sqlite_to_pg.py --only sql --dry-run
+   python scripts/migrate_sqlite_to_pg.py --only sql --verify
+   ```
+
+2. 아래 내용을 `reload_pack.py`로 저장한다.
+
+   ```python
+   """팩 폴더 하나를 설정된 저장소에 적재한다. 사용법: reload_pack.py <pack_id> <팩 폴더>"""
+   import sys
+   from pathlib import Path
+
+   from opencrab.auth import principal_scope, require_local_principal
+   from opencrab.config import get_settings
+   from opencrab.locking import write_lock
+   from opencrab.ontology.builder import OntologyBuilder
+   from opencrab.pack.load import load_chunks, load_edges, load_nodes, pack_live_counts
+   from opencrab.stores.factory import make_doc_store, make_graph_store, make_sql_store, make_vector_store
+
+   pack_id, folder = sys.argv[1], Path(sys.argv[2])
+   principal = require_local_principal()
+   cfg = get_settings()
+   graph, docs, sql, vec = make_graph_store(cfg), make_doc_store(cfg), make_sql_store(cfg), make_vector_store(cfg)
+   if not all(store.available for store in (graph, docs, sql, vec)):
+       sys.exit("저장소를 열지 못했다")
+   ids = {}
+   with principal_scope(principal), write_lock():
+       builder = OntologyBuilder(graph, docs, sql, vec=vec)
+       nodes = load_nodes(pack_id, folder / "nodes.jsonl", builder, ids)
+       edges = load_edges(pack_id, folder / "edges.jsonl", builder, ids)
+       chunks = load_chunks(pack_id, folder / "chunks.jsonl", vec, docs, sql=sql)
+   print("노드(ok, skip, err)", nodes, "엣지(ok, skip, err)", edges, "청크(ok, err)", chunks)
+   print("저장된 수", pack_live_counts(pack_id, graph, docs, vec))
+   sys.exit(1 if nodes[2] or edges[2] or chunks[1] else 0)
+   ```
+
+3. 팩마다 적재하고, 앵커 노드가 없는 팩을 채운다. 적재 함수는 환경변수 `LOCAL_DATA_DIR`이 있는 디렉터리를 가리켜야 실행된다. 설정에 `VECTOR_BACKEND`가 있으면 지우거나 `pgvector`로 바꾼다. 이 값이 `STORAGE_MODE`보다 우선하므로 `sqlite-vec`이 남아 있으면 벡터를 PostgreSQL이 아니라 원본 `vectors.db`에 쓴다. 앵커 보수는 먼저 계획을 읽고 `--apply`로 실행한다.
+
+   ```bash
+   STORAGE_MODE=pg python reload_pack.py <pack_id> <팩 폴더>
+   STORAGE_MODE=pg opencrab packs repair-anchors
+   STORAGE_MODE=pg opencrab packs repair-anchors --apply
+   ```
+
+4. 검증한다. 적재 명령의 종료 코드가 0이고 `skip`이 0이거나 그 사유가 이미 아는 것이다. `저장된 수`의 노드와 엣지가 원본의 수와 맞는다. `vectors`는 노드 벡터와 청크 벡터를 함께 세며, 노드와 id가 같은 청크는 하나로 센다. 앵커 보수가 만든 노드는 이 수에 따로 더해진다. 질의가 팩의 내용을 돌려준다. 실패하면 원인을 고치고 같은 명령을 다시 실행한다. 같은 원본을 다시 적재해도 수가 늘지 않는다.
+
+   ```bash
+   STORAGE_MODE=pg opencrab query "<팩에 있는 문장>"
+   ```
+
+5. 서비스를 `STORAGE_MODE=pg`로 시작한다. `VECTOR_BACKEND`는 3단계와 같게 둔다. 롤백은 위 절차와 같다.
 
 ## 8. 지운 백엔드에서 SQLite로
 
@@ -231,6 +304,7 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 
 - `STORAGE_MODE=docker`와 `STORAGE_MODE=kuzu`는 설정 오류다. `docker compose`는 `COMPOSE_STORAGE_MODE`를 정하지 않으면 `docker`를 넘기므로 같은 오류로 멈춘다. 새 배포는 `.env`에 `COMPOSE_STORAGE_MODE=pg`를 적는다.
 - `LOCAL_DATA_DIR`에 `graph.kuzu`가 있고 그래프 저장소가 비어 있으면 거부한다. 빈 저장소로 시작하는 것이 의도이면 `graph.kuzu`의 이름을 먼저 바꾼다. 그래프에 노드가 하나라도 있으면 거부하지 않는다. `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 자동 생성도 사용자나 파일을 만들기 전에 같은 이유로 거부한다.
+- `LOCAL_DATA_DIR/chroma`에 벡터가 있고 벡터 저장소가 비어 있는 경우는 [6절](#6-chroma에서-sqlite-vec로)에 있다.
 - `LOCAL_DATA_DIR/docs/`에 옛 JSON 문서가 있고 문서 저장소가 비어 있으면 경고만 남긴다. 서비스는 이 파일을 전에도 읽지 않았다.
 
 ## 9. 그 밖의 일회성 스크립트
@@ -434,19 +508,22 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 
 ## 14. 1.4.0에서 2.0.0으로 올리기
 
-저장소 백엔드를 SQLite와 PostgreSQL 둘로 줄인 버전이다(#773). `STORAGE_MODE=local`이나 `pg`를 쓰던 배포는 설정과 데이터를 바꾸지 않고 그대로 올린다.
+저장소 백엔드를 SQLite와 PostgreSQL 둘로 줄인 버전이다(#773). `STORAGE_MODE=local`이나 `pg`를 쓰고 벡터가 sqlite-vec이나 pgvector인 배포는 설정과 데이터를 바꾸지 않고 그대로 올린다.
 
 지운 것은 다음과 같다.
 
 | 범위 | 지운 것 | 대신 쓸 것 |
 |---|---|---|
 | 설정값 | `STORAGE_MODE=docker`, `STORAGE_MODE=kuzu` | `local`이나 `pg`. 데이터는 [8절](#8-지운-백엔드에서-sqlite로) |
-| 설정 키 | `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`, `MONGODB_URI`, `MONGODB_DB` | 없음. 남아 있어도 무시한다 |
-| 스크립트 | `migrate_to_local.py`, `migrate_graph_to_ladybug.py`, `bench_graph_backends.py`, `export_pack_graph_from_neo4j.py`, `import_pack_graph_to_neo4j.py`, `backfill_owner_id.py` | 팩 내보내기는 `opencrab export-neo4j-pack`(이름은 Pack v1 형식에서 온다) |
+| 설정값 | `VECTOR_BACKEND=chroma` | 비워 두거나 `sqlite-vec`, `pgvector`. 벡터는 [6절](#6-chroma에서-sqlite-vec로) |
+| 설정값 | `EMBEDDING_BACKEND=local`(minilm 384차원) | `openai`. 차원이 달라 원본 자료를 다시 적재한다 |
+| 설정 키 | `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`, `MONGODB_URI`, `MONGODB_DB`, `CHROMA_HOST`, `CHROMA_PORT`, `CHROMA_COLLECTION`, `CHROMA_LOCK_TIMEOUT` | 없음. 남아 있어도 무시한다 |
+| 스크립트 | `migrate_to_local.py`, `migrate_graph_to_ladybug.py`, `bench_graph_backends.py`, `export_pack_graph_from_neo4j.py`, `import_pack_graph_to_neo4j.py`, `backfill_owner_id.py`, `migrate_chroma_to_sqlite_vec.py` | 팩 내보내기는 `opencrab export-neo4j-pack`(이름은 Pack v1 형식에서 온다) |
 | 스크립트 인자 | `import_obsidian_vault.py`의 `--neo4j-*` | 설정이 고른 저장소에 쓴다. 문서도 이제 `docs/` JSON이 아니라 서비스가 읽는 문서 저장소에 쓴다 |
+| 스크립트 인자 | `scripts/qa/bench_vector_backend.py`의 `--mode chroma-parity` | 없음. `--mode`가 필수가 되었다 |
 | compose | `neo4j`, `mongodb`, `chromadb` 서비스 | `postgres` 하나와 `COMPOSE_STORAGE_MODE=pg` |
 
-- 사전 조건: 데이터 백업이 있다. `STORAGE_MODE`가 `docker`나 `kuzu`이면 8절을 먼저 끝낸다.
+- 사전 조건: 데이터 백업이 있다. `STORAGE_MODE`가 `docker`나 `kuzu`이면 8절을, 벡터가 Chroma이면 6절을 먼저 끝낸다.
 - 정지 범위: 코드를 바꾸는 동안 서비스를 멈춘다.
 - 명령: 코드를 옮긴 뒤 의존성까지 다시 설치한다. 의존 목록이 바뀌었으므로 `--no-deps`를 쓰지 않는다. PostgreSQL을 쓰면 `".[pg]"`를 설치한다.
 
@@ -459,3 +536,49 @@ opencrab status
 
 - 검증: 두 버전 출력이 모두 2.0.0이다. `opencrab status`가 모든 저장소 `OK`를 낸다. 읽기 검증 도구가 `RESULT: PASS`를 낸다.
 - 롤백: 서비스를 멈추고 이전 커밋으로 되돌린 뒤 다시 설치한다. 데이터는 바뀌지 않으므로 데이터 롤백은 없다.
+
+## 15. 원문 변경 기록과 옛 코드로 되돌리기
+
+문서 저장소의 표 `doc_source_changes`와 트리거 셋은 저장이 끼어도 다음 검색이 원문 FTS 행 지도를 전부 다시 만들지 않게 한다(#955). 동작은 [원문 FTS 문서 3절](issue-814-fts-scope-stats.md#3-흐름-opencrabstores_source_fts_rankpy)에 있다. 이관 명령은 없다. 기록이 없는 SQLite 저장소에 처음으로 원문을 저장하는 호출이 그 쓰기 트랜잭션 안에서 만든다. 옛 행을 채우지 않으므로 만드는 시간은 저장소 크기와 무관하다. 저장소를 열거나 읽기만 하는 명령은 만들지 않는다. 기록이 없어도 검색 결과는 같고 느릴 뿐이다. PostgreSQL 저장소는 바뀌지 않는다.
+
+- 만들지 못하면 `source change log not built` 경고를 남긴다. 원래 저장은 이어지고, 같은 저장소 객체는 다시 시도하지 않는다. 입출력 오류처럼 SQLite가 트랜잭션 전체를 되돌리는 실패에서는 그 저장도 실패로 보고된다.
+- 트리거는 `doc_sources`에만 있다. FTS5의 그림자 표에 트리거가 있으면 방어 모드의 연결이 DB 전체를 읽지 못한다. `sqlite3` 명령줄 도구는 방어 모드가 기본이다.
+- FTS5의 `rebuild` 명령은 기록의 표지를 지운다. 다음 원문 저장이 기록을 다시 만들고, 그때까지는 커밋마다 지도를 새로 만든다.
+- 표는 최근 16384행만 남긴다. 파일 크기는 더 늘지 않는다.
+- 표를 만들면 `schema_version`이 바뀌지만, 그때 유효한 FTS rowid 보호의 인증(#918)은 같은 트랜잭션에서 이어 적는다. 그래서 배포 뒤 첫 쓰기가 FTS 색인 전체를 다시 읽지 않는다. 아래 문장으로 기록을 지우는 일은 인증을 무효로 만든다. 그 뒤의 첫 노드 쓰기와 첫 원문 쓰기는 한 번씩 색인 전체를 읽는다. 시점과 규모를 재는 방법은 [13절](#13-엣지-팩-색인과-옛-코드로-되돌리기)과 같다.
+- 표만 지우면 트리거가 남아 원문의 삭제, 팩 이동과 직접 수정이 `no such table`로 실패한다. 다음 원문 저장이 표와 트리거를 다시 만들면 풀린다. 지울 때는 아래 문장을 모두 쓴다.
+- 다섯 파일 배치의 대화 기록 정리 도구([openclaw-heartbeat-cleanup.md](openclaw-heartbeat-cleanup.md))는 트리거가 있는 DB를 거부한다. 쓰기 프로세스를 멈추고 아래 문장으로 기록을 지운 뒤 돌린다. 노드 BM25 색인처럼 다른 트리거가 있으면 그것도 지워야 한다. 다음 원문 저장이 기록을 다시 만든다.
+
+단일 SQLite의 쓰기 검사는 모르는 트리거가 있는 저장소의 쓰기를 거부한다. 그래서 기록을 받아들이는 판정이 만드는 코드보다 먼저 들어갔다.
+
+| 코드 | 확인 | 기록이 있는 단일 SQLite |
+|---|---|---|
+| 만드는 코드 | `def _ensure_source_change_log`가 있다 | 쓴다. 없으면 첫 원문 저장이 만든다 |
+| 받아들이는 코드 | `_source_change_log.py`만 있다 | 쓴다. 만들지 않는다 |
+| 옛 코드 | 둘 다 없다 | 읽기만 하고 쓰기를 거부한다 |
+
+```bash
+ls <체크아웃 경로>/opencrab/stores/_source_change_log.py
+grep -n "def _ensure_source_change_log" <체크아웃 경로>/opencrab/stores/local_sql_doc_store.py
+```
+
+- 사전 조건: 만드는 코드를 배포하기 전에 단일 SQLite를 여는 서비스, 작업자, 타이머와 CLI가 모두 받아들이는 코드 이상이어야 한다.
+- 받아들이는 코드로 되돌리기: 할 일이 없다. 트리거가 계속 적으므로 다시 올려도 이어진다.
+- 옛 코드로 되돌리기: 저장소를 여는 프로세스를 모두 멈추고, 옛 코드를 시작하기 전에 기록을 지운다. 만드는 코드가 하나라도 남아 있으면 다음 원문 저장이 다시 만든다. 기록이 든 백업을 복원해 옛 코드로 여는 경우도 같다. 다섯 파일 배치는 지우지 않아도 옛 코드가 쓴다.
+
+단일 SQLite는 `SINGLE_SQLITE_FILE`, 다섯 파일 배치는 데이터 디렉터리의 `doc_store.db`에서 실행한다. 표보다 트리거를 먼저 지운다. 원문과 색인은 바뀌지 않는다. `doc_sources_fts_data`에 남는 빈 표지 행 하나는 FTS5와 옛 코드가 읽지 않는다.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS doc_source_changes_ai;
+DROP TRIGGER IF EXISTS doc_source_changes_au;
+DROP TRIGGER IF EXISTS doc_source_changes_ad;
+DROP TABLE IF EXISTS doc_source_changes;
+COMMIT;
+```
+
+검증: 아래 문장의 결과가 0이고, 옛 코드로 서비스를 시작한 뒤 원문 저장이 성공하는지 확인한다. 재현 명령: `pytest tests/test_issue955_fts_row_map.py tests/test_issue955_source_change_log.py -k "creat or drop or guarded or old or removal"`, 실제 옛 코드는 `pytest tests/test_versions_admin.py -k old_code`.
+
+```sql
+SELECT count(*) FROM sqlite_master WHERE name LIKE 'doc_source_changes%';
+```

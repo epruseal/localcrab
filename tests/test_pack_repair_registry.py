@@ -578,7 +578,7 @@ def test_probe_methods_exist_on_every_real_store_backend():
     # shared bases -- so an ImportError there is breakage, never a missing
     # driver. Naming the drivers per backend, rather than accepting any
     # non-`opencrab` module name, is what makes the skip a POSITIVE
-    # identification: a typo'd `import chromadbx`, or a stdlib module going
+    # identification: a typo'd `import sqlite_vecx`, or a stdlib module going
     # missing, is not on anyone's list and fails instead of quietly shrinking
     # what this test covers. Each set names what its module actually imports,
     # read off the import statements themselves -- the PostgreSQL backends
@@ -600,7 +600,6 @@ def test_probe_methods_exist_on_every_real_store_backend():
         ("opencrab.stores.pg_doc_store", "PgDocStore", frozenset()),
     ]
     vector_backends = [
-        ("opencrab.stores.chroma_store", "ChromaStore", frozenset({"chromadb"})),
         ("opencrab.stores.sqlite_vec_store", "SqliteVecStore", frozenset({"sqlite_vec"})),
         ("opencrab.stores.pg_vector_store", "PgVectorStore", frozenset()),
     ]

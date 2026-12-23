@@ -11,8 +11,8 @@ UNOWNED로 재적재하려는 호출자)가 재적재하면 거부된다. 이 �
 버그가 이미 써놓은 **잔존 데이터**를 복구한다. 현재 코드에는 결함이 없다
 (``tests/test_vector_slot_ownership.py::TestNonePackIdIsStoredAsUnowned`` 참고).
 
-대상은 pgvector 뿐이다: sqlite-vec은 ``_sanitize_metadata``가 저장 전에 값을
-접어 이 형태가 구조적으로 발생할 수 없고, chroma는 전용 ``pack_id`` 컬럼이 없다.
+대상은 pgvector 뿐이다: sqlite-vec은 ``sanitize_metadata``가 저장 전에 값을
+접어 이 형태가 구조적으로 발생할 수 없다.
 
 탐지 조건은 ``pack_id = 'None'`` 과 ``metadata @> '{"pack_id": null}'::jsonb``
 (메타 키가 실제로 존재하고 값이 JSON null인 경우만) 둘 다를 요구한다: 진짜로

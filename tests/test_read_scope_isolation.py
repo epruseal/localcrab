@@ -884,7 +884,7 @@ class TestRetrievalPipelineScoping:
     ):
         """The vector leg is the one that genuinely needs query.py's guard.
 
-        `_build_chroma_where` cannot express "match nothing" -- with no
+        `_build_where` cannot express "match nothing" -- with no
         clauses it returns None, which the vector store reads as "no
         filter". So unlike the SQL-backed legs, this one has no second line
         of defence underneath it: remove the empty-scope short-circuit and

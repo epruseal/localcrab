@@ -49,7 +49,8 @@ from dataclasses import dataclass
 
 MAX_ROWID = 9223372036854775807
 
-# FTS5가 쓰는 %_data id는 1(평균), 10(구조)과 1 << 37 이상(세그먼트)이다.
+# FTS5가 쓰는 %_data id는 1(평균), 10(구조)과 1 << 37 이상(세그먼트)이다. 원문 색인은
+# _source_change_log의 표지가 _DIRTY_ID 다음 id를 쓴다.
 _MARK_ID = 1 << 20
 _DIRTY_ID = _MARK_ID + 1
 

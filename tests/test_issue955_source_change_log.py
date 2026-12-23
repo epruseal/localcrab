@@ -27,7 +27,8 @@ from tests.test_factory_single_file import (
 )
 
 SEED = f"INSERT INTO {changes.TABLE}(tag) VALUES (random())"
-INSTALL = (changes.TABLE_DDL, *changes.TRIGGERS.values(), SEED)
+MARK = f"REPLACE INTO doc_sources_fts_data(id, block) VALUES ({changes._MARK_ID}, x'')"
+INSTALL = (changes.TABLE_DDL, *changes.TRIGGERS.values(), SEED, MARK)
 
 
 def _install(conn, statements=INSTALL) -> None:

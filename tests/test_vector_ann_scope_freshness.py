@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 from _vec_helpers import MockEF
 
-from opencrab.ontology.query import _build_chroma_where
+from opencrab.ontology.query import _build_where
 from opencrab.stores._single_file import SharedSqliteFile
 from opencrab.stores.sqlite_vec_store import SqliteVecStore, _build_predicate
 
@@ -249,7 +249,7 @@ def test_scoped_space_filter_matches_exact_reference(opened, monkeypatch, mode):
     _write_rows(vec, rows)
     rerank = _counter(monkeypatch, vec, "_knn_bit_rerank")
     refined = _refined(monkeypatch, vec)
-    where = _build_chroma_where(spaces=["far"], pack_ids=packs)
+    where = _build_where(spaces=["far"], pack_ids=packs)
     hits = vec.query("Q", n_results=5, where=where)
     assert rerank, "the binary ANN path must serve the large-scope query"
     # 후보 단계가 실패해 정확 경로로 답한 경우와 구별한다.
@@ -276,7 +276,7 @@ def test_scoped_candidates_widen_past_the_first_block(opened, monkeypatch, mode,
     rerank = _counter(monkeypatch, vec, "_knn_bit_rerank")
     refined = _refined(monkeypatch, vec)
     if kind == "residual":
-        where = _build_chroma_where(spaces=["far"], pack_ids=["N0", "N1", "N2", "F0", "F1"])
+        where = _build_where(spaces=["far"], pack_ids=["N0", "N1", "N2", "F0", "F1"])
     else:
         where = {"pack_id": {"$in": ["F0", "F1"]}}
     hits = vec.query("Q", n_results=5, where=where)
@@ -332,7 +332,7 @@ def test_pack_only_scope_reads_no_metadata(opened, monkeypatch, mode):
         statements.clear()
         residual = vec.query(
             "synthetic document 3 topic 3", n_results=N,
-            where=_build_chroma_where(spaces=["s1"], pack_ids=["A", "B"]),
+            where=_build_where(spaces=["s1"], pack_ids=["A", "B"]),
         )
     finally:
         conn.set_trace_callback(None)
@@ -354,7 +354,7 @@ def test_missing_partition_layout_falls_back_to_exact_path(opened, monkeypatch, 
     _path, _shared, vec = opened(mode)
     _load_mixed(vec)
     monkeypatch.setattr(vec, "_ann_layout", lambda conn: None)
-    where = _build_chroma_where(spaces=["s1"], pack_ids=["A", "B"])
+    where = _build_where(spaces=["s1"], pack_ids=["A", "B"])
     with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
         hits = vec.query("synthetic document 3 topic 3", n_results=N, where=where)
     assert any("candidate" in record.getMessage() for record in caplog.records)
@@ -757,7 +757,7 @@ def test_table_name_case_still_uses_the_ann_path(opened, monkeypatch, mode):
     _p, _s, upper = opened(mode, collection_name="VECTORS_CASE")
     assert upper._ann_layout(upper._conn) is not None
     refined = _refined(monkeypatch, upper)
-    where = _build_chroma_where(spaces=["s1"], pack_ids=["A", "B"])
+    where = _build_where(spaces=["s1"], pack_ids=["A", "B"])
     hits = upper.query("synthetic document 3 topic 3", n_results=N, where=where)
     assert refined, "the ANN path, not the exact fallback, must answer"
     assert hits and all(_build_predicate(where)(hit["metadata"]) for hit in hits)
@@ -779,7 +779,7 @@ def test_metadata_statement_reads_at_most_the_block_cap(opened, monkeypatch, mod
     _write_rows(vec, rows)
     assert vec.query("Q")  # builds the cache
     refined = _refined(monkeypatch, vec)
-    where = _build_chroma_where(spaces=["far"], pack_ids=["N0", "N1", "N2", "F0", "F1"])
+    where = _build_where(spaces=["far"], pack_ids=["N0", "N1", "N2", "F0", "F1"])
     conn = vec._conn
     statements: list[str] = []
     conn.set_trace_callback(statements.append)

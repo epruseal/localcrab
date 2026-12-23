@@ -42,8 +42,7 @@ class _UnenumerableVecWithLookup:
     """`_vec_shape` 가 인식 못 하는(kind=None) 커스텀 벡터 백엔드이지만
     `get_by_id` 단건 조회는 지원한다 — #332 가 다루는 정확한 형태.
 
-    `upsert_texts` 는 3스토어(``sqlite_vec_store``/``chroma_store``/
-    ``pg_vector_store``)가 공용하는 [#197] 소유권 게이트 함수를 그대로 가져와
+    `upsert_texts` 는 두 스토어(``sqlite_vec_store``/``pg_vector_store``)가 공용하는 [#197] 소유권 게이트 함수를 그대로 가져와
     쓴다 — 손으로 짠 검사는 예외 문구에 남의 팩 이름을 노출해 불변식을 어긴다
     (design_v3 결함 5). 실제 게이트를 재사용하면 메시지 계약도 실제 스토어와
     자동으로 동일해진다.

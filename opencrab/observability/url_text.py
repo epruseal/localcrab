@@ -32,7 +32,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import quote
 
-__all__ = ["HIDDEN_URL", "redacted_host", "redacted_url"]
+__all__ = ["HIDDEN_URL", "redacted_url"]
 
 HIDDEN_URL = "[redacted URL]"
 _MASK = "***"
@@ -83,12 +83,3 @@ def redacted_url(url: object) -> str:
     if password and any(form in text for form in {password, quote(password, safe="")}):
         return HIDDEN_URL
     return text
-
-
-def redacted_host(host: object) -> str:
-    """호스트 설정값의 출력용 문자열. URL 꼴이면 ``redacted_url``을 거치고, 사용자 정보가 있으면 가린다."""
-    if not isinstance(host, str):
-        return HIDDEN_URL
-    if "://" in host:
-        return redacted_url(host)
-    return HIDDEN_URL if "@" in host else host

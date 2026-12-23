@@ -538,7 +538,7 @@ class GraphStoreExtended(Protocol):
             (#63) -- so a ``limit <= 0 -> []`` guard there would be a
             regression, not a fix. See its own docstring.
         NOT in the domain at all, so not an exclusion: the vector stores.
-        ``ChromaStore``, ``PgVectorStore`` and ``SqliteVecStore`` have no
+        ``PgVectorStore`` and ``SqliteVecStore`` have no
         ``limit`` parameter anywhere -- they bound top-k with ``n_results``.
         That is a different parameter, so this contract says nothing about
         it either way; it is not an exclusion, it is out of scope.
@@ -628,10 +628,11 @@ class GraphStoreExtended(Protocol):
     #
     # These 4 methods exist because the 4 above (``get_node_by_id``,
     # ``export_nodes``, ``count_exported_nodes``, ``export_edges``) are
-    # deliberately broad bulk-export surfaces rather than authorization
-    # predicates. The scoped methods keep their existing pack-export use case
-    # separate from permission checks (see issue #147 §3.4(b)/§8). This is a
-    # new surface, not a signature change to the 4 existing methods above.
+    # deliberately broad surfaces rather than authorization predicates
+    # (issue #147). The MCP and REST lists and counts, pack export and pack
+    # fork go through the scoped methods. Nothing
+    # under ``opencrab/`` or ``apps/`` calls the plain ``export_nodes``, ``export_edges`` and
+    # ``count_exported_nodes``.
     # ------------------------------------------------------------------
 
     def export_nodes_scoped(

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
 import sys
 
@@ -32,7 +33,6 @@ def _start(entry: str, tmp_path, **extra: str) -> subprocess.CompletedProcess[st
         "PYTHONPATH": root,
         "LOCAL_DATA_DIR": str(tmp_path / "data"),
         "MCP_HTTP_PORT": "0",
-        "EMBEDDING_BACKEND": "openai",
         **extra,
     }
     (tmp_path / "home").mkdir()
@@ -53,30 +53,84 @@ def test_removed_storage_mode_stops_every_server(tmp_path, entry) -> None:
     assert list((tmp_path / "data").iterdir()) == []
 
 
+@pytest.mark.parametrize(("name", "value"), [("VECTOR_BACKEND", "chroma"), ("EMBEDDING_BACKEND", "local")])
+def test_removed_vector_setting_stops_the_server(tmp_path, name, value) -> None:
+    """네 시작 명령은 같은 Settings를 만든다. 명령마다의 전달은 위 시험이 보므로 하나만 띄운다."""
+    done = _start("stdio", tmp_path, **{name: value})
+    assert done.returncode != 0
+    assert f"{name}={value} was removed" in done.stderr
+    assert "docs/migrations.md section 6" in done.stderr
+    assert list((tmp_path / "data").iterdir()) == []
+
+
+def _kuzu(data) -> None:
+    (data / "graph.kuzu").write_bytes(b"kuzu")
+
+
+def _chroma(data) -> None:
+    (data / "chroma").mkdir()
+    conn = sqlite3.connect(data / "chroma" / "chroma.sqlite3")
+    conn.execute("CREATE TABLE embeddings (id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO embeddings VALUES (1)")
+    conn.commit()
+    conn.close()
+
+
+def _files(data) -> dict[str, bytes]:
+    return {str(p.relative_to(data)): p.read_bytes() for p in data.rglob("*") if p.is_file()}
+
+
+_LEGACY = pytest.mark.parametrize(("make", "section"), [(_kuzu, 8), (_chroma, 6)], ids=["kuzu", "chroma"])
+
+
+@_LEGACY
 @pytest.mark.parametrize("entry", _SERVERS)
-def test_unmigrated_kuzu_data_stops_every_server(tmp_path, entry) -> None:
-    (tmp_path / "data").mkdir()
-    old = tmp_path / "data" / "graph.kuzu"
-    old.write_bytes(b"kuzu")
+def test_unmigrated_data_stops_every_server(tmp_path, entry, make, section) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    make(data)
+    before = _files(data)
     done = _start(entry, tmp_path)
     assert done.returncode != 0
     # rich 콘솔은 긴 줄을 접으므로 공백을 하나로 줄여 비교한다.
-    assert "docs/migrations.md section 8" in " ".join(done.stderr.split())
-    assert old.read_bytes() == b"kuzu"
-    assert list((tmp_path / "data").iterdir()) == [old]
+    assert f"docs/migrations.md section {section}" in " ".join(done.stderr.split())
+    assert _files(data) == before
 
 
+@_LEGACY
+@pytest.mark.parametrize("entry", ["stdio", "module"])
+def test_refusal_leaves_no_file_next_to_an_existing_user(tmp_path, entry, make, section) -> None:
+    """사용자가 있으면 사용자 안내를 지나 저장소를 연다. SQL 저장소를 먼저 열면 거부하면서 잠금 파일을 남긴다."""
+    from opencrab.auth import bootstrap_local_user
+    from opencrab.stores.sql_store import SQLStore
+
+    data = tmp_path / "data"
+    data.mkdir()
+    sql = SQLStore(f"sqlite:///{data / 'opencrab.db'}")
+    bootstrap_local_user(sql, issue_token=False)
+    sql.close()
+    (data / "write.lock").unlink(missing_ok=True)
+    make(data)
+    before = _files(data)
+    done = _start(entry, tmp_path)
+    assert done.returncode != 0
+    assert f"docs/migrations.md section {section}" in " ".join(done.stderr.split())
+    assert _files(data) == before
+
+
+@_LEGACY
 @pytest.mark.parametrize("entry", ["init", "stdio", "module"])
-def test_unmigrated_kuzu_data_is_reported_before_the_user_setup(tmp_path, entry) -> None:
+def test_unmigrated_data_is_reported_before_the_user_setup(tmp_path, entry, make, section) -> None:
     """사용자가 없다는 안내를 먼저 하면, 안내대로 init을 실행한 사람이 옛 데이터 옆에 빈 저장소를 만든다."""
-    (tmp_path / "data").mkdir()
-    old = tmp_path / "data" / "graph.kuzu"
-    old.write_bytes(b"kuzu")
+    data = tmp_path / "data"
+    data.mkdir()
+    make(data)
+    before = _files(data)
     done = _start(entry, tmp_path, OPENCRAB_BOOTSTRAP_ON_EMPTY="1")
     assert done.returncode != 0
-    assert "docs/migrations.md section 8" in " ".join(done.stderr.split())
+    assert f"docs/migrations.md section {section}" in " ".join(done.stderr.split())
     assert "opencrab init" not in " ".join(done.stderr.split())
-    assert list((tmp_path / "data").iterdir()) == [old]
+    assert _files(data) == before
     assert not (tmp_path / ".env").exists()
 
 

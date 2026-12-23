@@ -1,21 +1,15 @@
 """#201 `pack_fork` orchestrator (design v7 §5, §6, §8 test table).
 
 Builds against the REAL local store stack (``opencrab.stores.factory`` +
-a per-test ``Settings(STORAGE_MODE="local", EMBEDDING_BACKEND="local")``)
+a per-test ``Settings(STORAGE_MODE="local")``)
 rather than hand-rolled doubles: ``fork.py`` itself calls scoped-export
 methods (``export_nodes_scoped``, ``export_edges_scoped``,
 ``list_sources_scoped``, ``export_pack_vectors``, ``import_vectors``) that
 sit OUTSIDE ``OntologyBuilder``'s own contract, so a fake would have to
 reimplement both surfaces correctly to be trustworthy. Using the real
-SQLite-backed graph/doc/sql stores and a real ``ChromaStore`` (local ONNX
-MiniLM embeddings, no network) exercises the same wiring production code
+SQLite-backed graph/doc/sql/vector stores (with a deterministic embedding
+function, no network) exercises the same wiring production code
 uses (``opencrab/mcp/tools/pack.py``'s ``_get_context()``).
-
-``EMBEDDING_BACKEND="local"`` is required: ``Settings``' default
-(``"openai"``) resolves ``vector_backend_resolved`` to ``"sqlite-vec"``,
-which is not installed in this environment and would additionally need a
-live embedding server. ``"local"`` resolves to ``"chroma"`` instead, which
-uses Chroma's own bundled ONNX model (already cached locally).
 
 Every call into ``fork_pack`` and every seed-building call into
 ``builder.add_node``/``add_edge``/``write_source`` is wrapped in
@@ -44,7 +38,7 @@ and its reverse-mutation.
 from __future__ import annotations
 
 import logging
-import math
+import sqlite3
 from typing import Any
 
 import pytest
@@ -69,28 +63,13 @@ ALICE = Principal(user_id="user_alice", is_local=False, disabled=False)
 BOB = Principal(user_id="user_bob", is_local=False, disabled=False)
 
 
-def _ulp_close(a: float, b: float) -> bool:
-    """Within 2 float32 ULP at the components' own magnitude (T13).
-
-    chroma's cosine-space round-trip is not bit-exact (docs/vector-backends.md
-    §8.1: "at most one float32 ULP per component") -- a hash or exact-equality
-    comparison across a raw vector-copy round-trip is the wrong tool and would
-    make this test flaky on a passing implementation. Mirrors
-    tests/test_vector_raw_contract.py's own helper of the same name.
-    """
-    scale = max(abs(a), abs(b))
-    if scale == 0.0:
-        return a == b
-    return abs(a - b) <= 2.0 * (2.0 ** (math.floor(math.log2(scale)) - 23))
-
-
 # ---------------------------------------------------------------------------
 # Fixture: real local store stack, isolated per test via tmp_path.
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture
-def stack(tmp_path):
+def stack(tmp_path, mock_embedding):
     from opencrab.stores.factory import (
         make_doc_store,
         make_graph_store,
@@ -98,9 +77,7 @@ def stack(tmp_path):
         make_vector_store,
     )
 
-    settings = Settings(
-        STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path), EMBEDDING_BACKEND="local",
-    )
+    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
     graph = make_graph_store(settings)
     docs = make_doc_store(settings)
     vector = make_vector_store(settings)
@@ -131,8 +108,7 @@ def stack(tmp_path):
             worker.join(timeout=2.0)
             if worker.is_alive():
                 pytest.fail("BM25 worker did not stop before store close")
-        # Each test owns four native/database handles.  Chroma keeps file
-        # descriptors open beyond the last collection call, so returning the
+        # Each test owns four native/database handles. Returning the
         # dictionary without closing the stores exhausts the process limit
         # across this 100+ case module.
         vector.close()
@@ -588,7 +564,7 @@ class TestTierClassification:
         the floor check couldn't see the vector axis at all and this
         would wrongly succeed."""
         src = _seed_pack(stack, ALICE, "src-t38", node_count=1, with_edge=False, with_source=False)
-        # Directly insert a chroma vector row whose id is neither a
+        # Directly insert a vector row whose id is neither a
         # surviving node id nor a surviving source id -- a pure orphan.
         stack["vector"].upsert_texts(
             texts=["orphaned text"], ids=["orphan-id-xyz"],
@@ -828,10 +804,9 @@ class TestVectorClassification:
         pack_id` equality, e.g. a join-table-scoped backend) is classified
         skipped.vector_mistagged and excluded from the import batch
         entirely -- it must NOT be silently re-tagged and absorbed. Since
-        chroma's OWN `export_pack_vectors` filters via
-        ``where={"pack_id": pack_id}`` (so a genuinely mistagged chroma
-        write would simply never be returned by the query, never reach this
-        classification at all), the drift is injected at the returned-
+        the store's own `export_pack_vectors` filters by the pack column,
+        which the write path derives from the same metadata (so a mistagged
+        write would never reach this classification at all), the drift is injected at the returned-
         record level -- the same monkeypatch technique T44/T51 use to shape
         already-exported preflight input, not to fake the store's own
         write/read contract. Separately, a reference value that already
@@ -933,12 +908,10 @@ class TestSourceVectorCopy:
 
 
 class TestVectorFidelity:
-    def test_t13_document_metadata_embedding_preserved_within_tolerance(self, stack):
+    def test_t13_document_metadata_embedding_preserved(self, stack):
         """T13: a raw-copied vector's document text, a non-reference
         (out-of-schema) metadata key, and its embedding all survive the
-        fork -- the embedding compared with per-component float32 ULP
-        tolerance (chroma's cosine-space round-trip is not bit-exact),
-        never a hash or exact-equality gate. Reverse-mutation A (document):
+        fork unchanged. Reverse-mutation A (document):
         fork.py step 17 was patched to overwrite
         `new_rec["document"] = "MUTATED"` -- the document-equality assert
         failed. Reverse-mutation B (metadata): patched to
@@ -967,9 +940,7 @@ class TestVectorFidelity:
 
         assert dst_rec["document"] == src_rec["document"]
         assert dst_rec.get("metadata", {}).get("custom_tag") == "hello-t13"
-        assert len(dst_rec["embedding"]) == len(src_rec["embedding"])
-        for a, b in zip(src_rec["embedding"], dst_rec["embedding"]):
-            assert _ulp_close(a, b), (a, b)
+        assert dst_rec["embedding"] == src_rec["embedding"]
 
 
 # ---------------------------------------------------------------------------
@@ -1066,7 +1037,7 @@ class TestCapEnforcement:
         whole fork (before any registry row is reserved) once the source
         pack exceeds that axis's cap. Reverse-mutation: all four
         `if len(...) > CAP: raise _reject(...)` checks (and the vector
-        `_count_pack_vectors(...) > FORK_MAX_VECTORS` check) were commented
+        `count_pack_vectors(...) > FORK_MAX_VECTORS` check) were commented
         out in one batch -- every one of this test's four `"error" in out`
         assertions failed (all four over-cap packs reserved a registry row
         instead) -- see delivery report for the combined run."""
@@ -1128,15 +1099,10 @@ class TestCapEnforcement:
 
 class TestVectorPrecountMemoryBound:
     def test_t31_vector_cap_rejected_without_full_export(self, stack, monkeypatch):
-        """T31: the vector CAP+1 preflight check (`_count_pack_vectors`)
-        must use the backend's constant-memory, pack-scoped counting path
-        (chroma: `.get(..., include=[])`), never a full
-        `export_pack_vectors()` read (which would materialize every
-        embedding for a pack that is about to be rejected anyway).
-        Reverse-mutation: `_count_pack_vectors`'s chroma branch was patched
-        to `return len(vec.export_pack_vectors(pack_id))` instead of the
-        constant-memory `.get()` call -- the spy's call list went from
-        empty to non-empty and `assert calls == []` failed."""
+        """T31: the vector cap preflight check (`count_pack_vectors`)
+        must use the backend's constant-memory, pack-scoped `COUNT(*)`,
+        never a full `export_pack_vectors()` read (which would materialize
+        every embedding for a pack that is about to be rejected anyway)."""
         monkeypatch.setattr(fork_mod, "FORK_MAX_VECTORS", 2)
         src = _seed_pack(stack, ALICE, "src-t31", node_count=4, with_edge=False, with_source=False)
 
@@ -1162,17 +1128,13 @@ class TestVectorPrecountMemoryBound:
         Residue diagnostics convert the same backend error to ``unknown``.
         Forking must instead propagate it before the destination reservation.
         """
-        from unittest.mock import MagicMock
-
         src = _seed_pack(
             stack, ALICE, "src-vector-count-failure", node_count=1,
             with_edge=False, with_source=False,
         )
-        collection = MagicMock()
-        collection.get.side_effect = RuntimeError("chroma connection lost")
-        monkeypatch.setattr(stack["vector"], "_collection_handle", lambda: collection)
+        monkeypatch.setattr(stack["vector"], "_table", "no_such_vector_table")
 
-        with pytest.raises(RuntimeError, match="chroma connection lost"):
+        with pytest.raises(sqlite3.OperationalError, match="no_such_vector_table"):
             _fork(stack, principal=ALICE, src_pack_id=src)
         assert get_pack(stack["sql"], f"{src}-fork") is None
 
@@ -1191,8 +1153,8 @@ class TestStoreAvailabilityGuards:
         Reverse-mutation: the `or not (hasattr(...) and hasattr(...))` half
         of fork.py step 3's vector-availability check was removed, leaving
         only the `available` check. The stub still has no backend markers
-        (`_conn`/`_collection`/`_engine`), so `_vec_backend` falls through
-        to `(None, None, None)` and the LATER `_count_pack_vectors`
+        (`_conn`/`_engine`), so `_vec_backend` falls through
+        to `(None, None, None)` and the LATER `count_pack_vectors`
         preflight step rejects instead -- but with a DIFFERENT message
         ("vector store does not support pack-scoped counting"), so this
         test's exact-dict assertion still caught the guard's removal."""
@@ -1319,13 +1281,8 @@ class TestEdgeWriteFailureHandling:
 # keep-first agree here, since neither record fails the dimension check),
 # with pass 2 then confirming a clean pass.
 # T51 exercises pass 2 as the safety net for something pass 1's dedup/dim
-# checks cannot see: `_vector_record_invalid` (fork.py's per-record
-# pre-check) deliberately does not validate the chroma-only `uris` field
-# (see its docstring -- only checks meaningful for one record considered in
-# TOTAL isolation are reproduced there), so a record with a bad `uris`
-# type survives both the per-record pre-check AND pass 1's dedup/dim pass
-# unfiltered, and is only ever caught for real when pass 2 runs the real
-# validator over the surviving batch.
+# checks cannot see. It turns the per-record pre-check off, so a record that
+# only the real validator rejects reaches pass 2 unfiltered.
 # ---------------------------------------------------------------------------
 
 
@@ -1383,13 +1340,10 @@ class TestVectorBatchDecomposition:
     def test_t51_pass2_catches_what_pass1_cannot_and_refuses_whole_preflight(
         self, stack, monkeypatch,
     ):
-        """T51' (design v7 §12-2/§12-6 rewrite -- supersedes the pre-§12-2
-        T51, now stale): §12-2 made `_vector_record_invalid` delegate to
-        the REAL `validate_import_records`, so the old T51 injection (a
-        bad `uris` type) is now caught at pass 0 (the per-record
-        pre-check) as an ordinary Tier 1 loss, not pass 2 -- an EXPECTED,
-        design-anticipated regression (see `_vector_record_invalid`'s own
-        docstring), not an implementation defect. T51' exercises pass 2
+        """T51' (design v7 §12-2/§12-6): `_vector_record_invalid` delegates
+        to the REAL `validate_import_records`, so a record that is bad on
+        its own is caught at pass 0 (the per-record pre-check) as an
+        ordinary Tier 1 loss, not pass 2. T51' exercises pass 2
         directly per §12-6: pass 0 is monkeypatched to unconditionally
         return `None` (disabled), and an unknown-metadata-key record is
         injected -- invisible to pass 1's dedup/dim checks (unique `id`,
@@ -1459,8 +1413,8 @@ class TestVectorBatchDecomposition:
         record does NOT consume its id -- pass 1's duplicate check and its
         dimension check are independent, so a later record sharing the
         same id can still take the slot a dimension drop left open.
-        Injection: original `n0` removed, `BAD` (dim 383) then `GOOD`
-        (dim 384, matching the batch's reference dimension set by an
+        Injection: original `n0` removed, `BAD` (dim 1023) then `GOOD`
+        (dim 1024, matching the batch's reference dimension set by an
         earlier, untouched record) appended at the tail. Base color:
         GREEN.
         Reverse-mutation (measured, design §4-1): moving
@@ -1502,7 +1456,7 @@ class TestVectorBatchDecomposition:
 
     def test_o221_keep_first_is_stable_under_head_fixed_permutation(self, stack, monkeypatch):
         """T221-2 (design #221 v3.1 §5, contract V-KF-2): with the batch
-        HEAD fixed (an untouched earlier node, always dim 384, unaffected
+        HEAD fixed (an untouched earlier node, always dim 1024, unaffected
         by the injection below) and the same multiset of `n0` variants,
         the surviving id set and `copied.vectors` do not depend on which
         of the two tail orderings -- `(BAD, GOOD)` or `(GOOD, BAD)` --
@@ -1510,7 +1464,7 @@ class TestVectorBatchDecomposition:
         (design §3-4: no backend's export promises an order at all).
         Injection: original `n0` removed, variants appended at the tail
         for both orderings. Both orderings' `import_batch` head length is
-        computed and asserted 384 BEFORE comparing the two forks' results
+        computed and asserted 1024 BEFORE comparing the two forks' results
         -- the premise the rest of this test relies on. Base color:
         GREEN.
         Reverse-mutation (measured, design §4-2): the id-first (option 1)
@@ -1548,7 +1502,7 @@ class TestVectorBatchDecomposition:
             out = _fork(stack, principal=ALICE, src_pack_id=src)
             monkeypatch.setattr(type(stack["vector"]), "export_pack_vectors", real_export, raising=True)
 
-            assert captured["head_len"] == 384, captured  # premise, asserted before comparing
+            assert captured["head_len"] == 1024, captured  # premise, asserted before comparing
             results[order_name] = (
                 out["status"], out["copied"]["vectors"], out["skipped"]["vector_batch_invalid"],
             )
@@ -1559,7 +1513,7 @@ class TestVectorBatchDecomposition:
     def test_o221_first_valid_record_wins_among_equals(self, stack, monkeypatch):
         """T221-3 (design #221 v3.1 §5, literal keep-first among records
         that all share the batch reference dimension): with three `n0`
-        variants at the tail -- `GOOD2` (384), `BAD` (383), `GOOD` (384)
+        variants at the tail -- `GOOD2` (1024), `BAD` (1023), `GOOD` (1024)
         -- pass 1's duplicate check is literal keep-first among the
         reference-dimension-matching records: `GOOD2` (the first record
         with BOTH a fresh id and the reference dimension) survives, `BAD`
@@ -1643,41 +1597,6 @@ class TestVectorBatchDecomposition:
         assert out["skipped"]["vector_batch_invalid"] == 1, out["skipped"]
         assert out["copied"]["vectors"] == 10, out["copied"]
 
-    def test_o221_chroma_cannot_hold_two_rows_for_one_id(self, stack):
-        """T221-5 (design #221 v3.1 §3, backend-fact watch -- NOT a guard
-        of our own code): chroma cannot physically hold two rows for one
-        id -- adding to an already-present id neither raises nor
-        overwrites, the EXISTING row simply wins (measured on chromadb
-        1.5.9, via this store's `add_texts`, which calls the raw
-        `collection.add()` directly -- unlike `import_vectors`, which
-        pre-checks ids itself and refuses the whole batch on any
-        pre-existing id, a guard this test deliberately bypasses to reach
-        chroma's own raw semantics). This underwrites design §3's claim
-        that chroma's storage layer already guarantees pass 1's
-        duplicate-id premise for chroma specifically ("no export can ever
-        hand fork.py two rows sharing one id") -- it does not cover
-        sqlite-vec or pgvector (§3's DDL-only checks for those, not
-        reproduced here), nor chroma's dimension guarantee (also §3, a
-        different axis from this test).
-        Reverse-mutation: none (design §7 T221-5: this is a backend fact,
-        not this codebase's own guard -- there is nothing in fork.py or
-        this store to mutate that would flip this result; if chromadb's
-        own ADD semantics ever change, this test goes RED and §3's
-        judgement needs to be redone)."""
-        vector = stack["vector"]
-        pack_id = "o221-t5-pack"
-        doc_id = "o221-t5-dup"
-
-        vector.add_texts(["first text"], metadatas=[{"pack_id": pack_id}], ids=[doc_id])
-        vector.add_texts(["second text, same id"], metadatas=[{"pack_id": pack_id}], ids=[doc_id])
-
-        got = vector.get_by_id(doc_id)
-        assert got is not None and got["document"] == "first text", got
-
-        exported = [r for r in vector.export_pack_vectors(pack_id) if r["id"] == doc_id]
-        assert len(exported) == 1, exported
-        assert exported[0]["document"] == "first text", exported
-
     def test_o221_pass1_carries_no_state_between_forks(self, stack, monkeypatch):
         """T221-6 (design #221 v3.1 §5, contract V-KF-1): pass 1's result
         is a pure function of its own fixed input sequence -- forking the
@@ -1748,17 +1667,17 @@ class TestVectorBatchDecomposition:
         convention, design §7: T221-7 deliberately moves the head, so it
         builds the whole returned list explicitly): the anchor's own
         record is dim-truncated and moved to position 0; every other
-        record (the 30 untouched, dim-384 node records) keeps its
+        record (the 30 untouched, dim-1024 node records) keeps its
         original relative order after it. `import_batch`'s head length
         (post-anchor-filter) is captured DURING the export injection --
-        i.e. before pass 1 ever runs -- and asserted 384 ahead of every
+        i.e. before pass 1 ever runs -- and asserted 1024 ahead of every
         outcome assertion below.
         Base color: GREEN.
         Reverse-mutation (design §7 T221-7): computing the reference
         dimension from `exported_vectors[0]` (the raw export's own head,
         BEFORE the anchor is filtered out) instead of from
-        `import_batch`'s head makes the anchor's dim-383 poison the
-        reference, dropping all 30 dim-384 node records and rejecting the
+        `import_batch`'s head makes the anchor's dim-1023 poison the
+        reference, dropping all 30 dim-1024 node records and rejecting the
         fork with a `30/31` loss ratio."""
         src = _seed_pack(
             stack, ALICE, "src-t221-7", node_count=30, with_edge=False, with_source=False,
@@ -1783,7 +1702,7 @@ class TestVectorBatchDecomposition:
         monkeypatch.setattr(type(stack["vector"]), "export_pack_vectors", _inject, raising=True)
         out = _fork(stack, principal=ALICE, src_pack_id=src)
 
-        assert captured["head_len"] == 384, captured  # premise
+        assert captured["head_len"] == 1024, captured  # premise
         assert out["status"] == "ok", out
         assert out["copied"]["vectors"] == 30, out["copied"]
         assert out["skipped"]["vector_batch_invalid"] == 0, out["skipped"]
@@ -1794,23 +1713,23 @@ class TestVectorBatchDecomposition:
     ):
         """T221-8 (design #221 v3.1 §5, contract V-KF-0): the batch
         reference dimension comes from `import_batch`'s FIRST record,
-        never from a majority vote -- a single dim-383 `n0` record placed
-        at the HEAD of the export (with 29 untouched dim-384 node records
-        after it) makes the fork REJECT with a `29/31` loss ratio, even
-        though 29 of 30 node records agree on dim 384. Injection
+        never from a majority vote -- a single dim-1023 `n0` record placed
+        at the HEAD of the export (with 29 untouched dim-1024 node records
+        after it) makes the fork REJECT, even though 29 of 30 node records
+        agree on dim 1024. Pass 1 keeps only the bad record, and pass 2
+        refuses it against the table dimension. Injection
         (exception to the tail-append convention, design §7: T221-8
         deliberately moves the head): `n0` is dim-truncated and moved to
         position 0 of the returned list; every other record (anchor + 29
         other nodes) keeps its original relative order after it. The head
-        length (383) is captured DURING the export injection (before
+        length (1023) is captured DURING the export injection (before
         pass 1 runs) and asserted ahead of every outcome assertion.
         Base color:
-        GREEN -- this IS the current, confirmed contract (design §4-1's
-        measured `29/31` row); design §5 V-KF-0 explicitly names this the
+        GREEN -- this IS the current, confirmed contract; design §5 V-KF-0 explicitly names this the
         intended limit fork.py's own "의도된 한계" comment already owns.
         Reverse-mutation (design §7 T221-8): computing the reference
         dimension by majority vote over the batch instead of from the
-        first record makes this fork SUCCEED (384 wins the vote 29-1)
+        first record makes this fork SUCCEED (1024 wins the vote 29-1)
         instead of rejecting -- the expected rejection message
         disappears."""
         src = _seed_pack(
@@ -1838,9 +1757,9 @@ class TestVectorBatchDecomposition:
         monkeypatch.setattr(type(stack["vector"]), "export_pack_vectors", _inject, raising=True)
         out = _fork(stack, principal=ALICE, src_pack_id=src)
 
-        assert captured["head_len"] == 383, captured  # premise
+        assert captured["head_len"] == 1023, captured  # premise
         assert "error" in out, out
-        assert "vector loss ratio 29/31" in out["error"], out
+        assert "vector batch decomposition failed re-validation" in out["error"], out
 
     def test_o221_exactly_ten_percent_loss_is_not_a_rejection(self, stack, monkeypatch):
         """T221-9 (design #221 v3.1 §5, contract V-KF-3, strict-inequality
@@ -1892,7 +1811,7 @@ class TestVectorBatchDecomposition:
         `validate_import_records` (the real validator `import_vectors`
         calls at step 17) consumes a record's id UNCONDITIONALLY, before
         it ever checks that record's embedding dimension -- so two
-        records sharing an id, `[384-dim, 383-dim]`, always raise a
+        records sharing an id, `[1024-dim, 1023-dim]`, always raise a
         DUPLICATE id error, never a dimension error, regardless of
         whether a `dim` argument is passed. This is the "id-first" rule
         pass 1 deliberately does NOT mirror (design §5 V-KF-N: pass 1
@@ -1902,17 +1821,17 @@ class TestVectorBatchDecomposition:
         Reverse-mutation (design §7 T221-10): moving
         `validate_import_records`'s duplicate-id check to AFTER its
         dimension check turns this same input's error into `record 1
-        embedding has length 383 but record 0 has 384` instead of a
+        embedding has length 1023 but record 0 has 1024` instead of a
         duplicate-id message."""
         from opencrab.stores._vector_base import validate_import_records
 
         records = [
-            {"id": "o221-t10-dup", "embedding": [0.0] * 384},
-            {"id": "o221-t10-dup", "embedding": [0.0] * 383},
+            {"id": "o221-t10-dup", "embedding": [0.0] * 1024},
+            {"id": "o221-t10-dup", "embedding": [0.0] * 1023},
         ]
 
         with pytest.raises(ValueError) as exc_dim:
-            validate_import_records(records, pack_id="o221-t10-pack", dim=384)
+            validate_import_records(records, pack_id="o221-t10-pack", dim=1024)
         assert "duplicate id" in str(exc_dim.value), str(exc_dim.value)
 
         with pytest.raises(ValueError) as exc_none:
@@ -2189,20 +2108,17 @@ class TestVectorPrecountIsPackScoped:
     def test_t45_vector_precount_stays_scoped_despite_unrelated_pack_vectors(
         self, stack, monkeypatch,
     ):
-        """T45 (design §8 T45, §5-1 step 4 / `_count_pack_vectors`): the
+        """T45 (design §8 T45, §5-1 step 4 / `count_pack_vectors`): the
         CAP+1 vector pre-count is genuinely PACK-SCOPED
-        (`where={'pack_id': pack_id}` on chroma) -- an unrelated pack
-        sitting in the SAME collection with plenty of its own vectors
+        (`WHERE pack_id = ?`) -- an unrelated pack
+        sitting in the SAME table with plenty of its own vectors
         must never push a small, unrelated fork over `FORK_MAX_VECTORS`.
         `FORK_MAX_VECTORS` is monkeypatched down to a small number so the
         unrelated pack's vector count alone (seeded well above that
         number) would trip a naive, unscoped count. Reverse-mutation:
-        `_count_pack_vectors`'s chroma branch (fork.py) had its
-        `where={'pack_id': pack_id}` argument dropped (an unscoped
-        `.get(limit=cap + 1, include=[])`) -- the unrelated pack's
-        vectors were then counted too, `vector_count > FORK_MAX_VECTORS`
-        tripped, and this test's `status == 'ok'` assertion failed
-        (`'error' in out` instead, with a "too large to fork" message)."""
+        dropping the pack condition from the count makes the unrelated
+        pack's vectors count too, `vector_count > FORK_MAX_VECTORS`
+        trips, and this test's `status == 'ok'` assertion fails."""
         monkeypatch.setattr(fork_mod, "FORK_MAX_VECTORS", 3, raising=True)
 
         # Ten ordinary content-node writes (each producing a real vector via
@@ -3430,7 +3346,7 @@ class TestSourceTextFallback:
 
 
 # ---------------------------------------------------------------------------
-# T97 -- design §16: the count-then-export cap race. `_count_pack_vectors`
+# T97 -- design §16: the count-then-export cap race. `count_pack_vectors`
 # (step 4) and `export_pack_vectors` (step 6b) read the source pack's
 # vectors TWICE, not once -- a concurrent writer landing between the two can
 # grow the actual export past a cap the count already cleared, and nothing
@@ -3445,7 +3361,7 @@ class TestVectorExportLengthRecheck:
         """T97 (design §16-6): `FORK_MAX_VECTORS` lowered to 2 and the
         source pack seeded with exactly 2 REAL vectors -- the anchor's own
         plus one surviving content node's -- so step 4's
-        `_count_pack_vectors` measures 2 and clears the cap honestly (no
+        `count_pack_vectors` measures 2 and clears the cap honestly (no
         undercounting trick). A second surviving content node is seeded
         with `write_vector=False`, so it has no real vector of its own.
         `export_pack_vectors` is then replaced, pass-through style (T96's

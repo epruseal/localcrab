@@ -1,6 +1,5 @@
-"""Store adapters: SQLite, PostgreSQL and ChromaDB."""
+"""Store adapters: SQLite and PostgreSQL."""
 
-from opencrab.stores.chroma_store import ChromaStore
 from opencrab.stores.sql_store import SQLStore
 
-__all__ = ["ChromaStore", "SQLStore"]
+__all__ = ["SQLStore"]

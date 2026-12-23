@@ -379,10 +379,8 @@ def test_written_target_resumes_without_second_upsert(tmp_path, auth):
     ("mode", "backend", "want"),
     [
         ("local", "sqlite-vec", True),
-        ("local", "chroma", False),
         ("local", "pgvector", False),
         ("pg", "sqlite-vec", False),
-        ("pg", "chroma", False),
         ("pg", "pgvector", False),
     ],
 )
@@ -427,8 +425,8 @@ def test_source_reader_encodes_special_path_and_is_read_only(tmp_path, name):
 @pytest.mark.parametrize(
     ("mode", "backend"),
     [
-        ("local", "chroma"), ("local", "pgvector"),
-        ("pg", "sqlite-vec"), ("pg", "chroma"), ("pg", "pgvector"),
+        ("local", "pgvector"),
+        ("pg", "sqlite-vec"), ("pg", "pgvector"),
     ],
 )
 def test_main_refuses_unsupported_settings_before_dependencies(tmp_path, monkeypatch, mode, backend):
