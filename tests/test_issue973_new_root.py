@@ -187,6 +187,24 @@ def test_a_damaged_set_leaves_the_folder_new(lost):
     assert not lost.folder.exists()
 
 
+def test_a_copy_that_differs_from_the_set_is_refused(lost, monkeypatch):
+    """세트는 온전한데 복사가 어긋난 경우다. 사용량 DB의 빈 자리라서 행 수로는 드러나지 않는다."""
+    from opencrab.stores import single_restore
+
+    real = single_restore._copy_file
+
+    def damaged(source, target):
+        real(source, target)
+        if target.name == "billing.db":
+            with open(target, "ab") as handle:
+                handle.write(b"\0" * 4096)
+
+    monkeypatch.setattr(single_restore, "_copy_file", damaged)
+    rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 1 and "sha256" in said and "billing.db" in said
+    assert set(os.listdir(lost.folder)) <= LOCKS
+
+
 def test_a_failure_before_the_first_move_leaves_nothing(lost, monkeypatch):
     from opencrab.stores import _single_layout as layout
 
