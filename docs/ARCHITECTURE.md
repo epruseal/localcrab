@@ -1001,6 +1001,28 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 .venv/bin/pytest tests/test_query_lexical_reservation.py -q
 ```
 
+### 함께 찾은 결과 사이의 관계 (#1151)
+
+그래프 확장은 다른 레그가 이미 찾은 노드를 결과로 다시 만들지 않으므로 그 노드까지의 엣지도 버린다. 그래서 순위, 접기, 상한 자르기가 모두
+끝난 뒤 돌려줄 결과끼리의 엣지를 그래프 저장소에서 읽어(`edges_among_scoped`) `graph_context`가 빈 결과에 싣는다.
+
+- 접힌 구성원(`members`)도 결과로 본다. `versions`에 id만 남은 판과 개정본(`vrev:`)은 보지 않는다.
+- 두 끝과 엣지가 팩 범위 안에 있고, `spaces`를 주면 두 끝이 그 공간 안에 있어야 한다. `find_neighbors`가 이웃 노드와 엣지에
+  거는 검사(SQL 조건과 읽은 값의 검사)를 두 끝에 그대로 건다.
+- 결과마다 엣지 하나다. 아직 다른 결과가 보여 주지 않은 엣지, 가중치가 큰 관계, 순위가 높은 상대의 차례로 고른다.
+- 그 노드와 이 질의의 다른 결과를 잇는 엣지가 더 있으면 그 수를 `more_edges`에 적는다. 그래프 확장이 만든 `graph_context`에도 적는다. 그래서
+  어느 결과도 보여 주지 않은 엣지가 있으면 두 끝의 결과가 모두 수로 알린다. 나머지는 `ontology_list_edges`로 읽는다.
+- 칸은 그래프 확장의 것과 같다. `anchor_id`는 엣지의 다른 끝이고 `depth`는 1이다. 방향은 `edge_endpoints`에 있다.
+- 이미 있는 `graph_context`의 값은 바꾸지 않는다. 순위와 점수도 바뀌지 않는다. 재순위가 `graph_context`의 글을 읽으므로 그 앞에서 붙이면 안 된다.
+- `null`은 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 노드에 관계가 없다는 뜻이 아니다. 읽지 못했을 때는 `warnings`가 알린다.
+- 응답의 크기 예산(11절)이 뒤쪽 결과를 뺄 때 엣지의 상대가 빠질 수 있다. 그 id는 `edge_endpoints`에 남는다.
+
+재현 명령:
+
+```bash
+.venv/bin/pytest tests/test_query_result_links_1151.py -q
+```
+
 ## 11. 질의 응답 크기 처리 (#511)
 
 이 절은 MCP `ontology_query`, REST `/api/query`, CLI `query --json-envelope` 응답의 크기 처리 계약의 정본이다. 설계와 결정표는
@@ -1531,6 +1553,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `fts: the source text search failed` | 문서 저장소를 쓸 수 없거나 조회가 실패했다. 원문 적중이 없다 |
 | `graph: neighbour search failed for N of M anchors` | 앵커 M개 가운데 N개의 이웃을 읽지 못했다. 나머지 앵커의 이웃은 결과에 있다 |
 | `graph: N revision nodes could not be read` | 원문으로만 맞은 개정본 N개의 노드를 읽지 못했다. 결과는 있고 `provenance`가 없다 |
+| `graph: the relations between the results could not be read` | 결과는 모두 있고, 결과끼리의 엣지만 `graph_context`에 없다(#1151) |
 | `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
 
 - **모두 실패하면 오류다.** 실행한 검색(벡터, 키워드, 원문)이 모두 실패하면 결과가 없다고 답하지 않고 `search_failed`

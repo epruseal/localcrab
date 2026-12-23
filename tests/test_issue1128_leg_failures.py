@@ -438,3 +438,5 @@ def test_a_graph_that_the_baseline_turned_off_is_not_a_failure():
     lines: list[str] = []
     hybrid = HybridQuery(SimpleNamespace(available=False), NoGraph())
     assert hybrid._graph_expand(["a"], 1, 5, pack_ids=[PACK], warnings=lines) == [] and lines == []
+    pair = [{"node_id": "a"}, {"node_id": "b"}]  # 결과가 둘이면 서로의 엣지도 읽는다(#1151).
+    assert hybrid._result_links(pair, [PACK], None, lines) == {} and lines == []

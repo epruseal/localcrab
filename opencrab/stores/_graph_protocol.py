@@ -721,6 +721,17 @@ class GraphStoreExtended(Protocol):
         """
         ...
 
+    def edges_among_scoped(
+        self, node_ids: list[str], pack_ids: list[str], spaces: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """The edges with both ends in ``node_ids`` that a caller of ``pack_ids`` may read (#1151).
+
+        Both nodes pass the pack and space rules of ``find_neighbors``, and so does the
+        edge. An edge of a node to itself and an edge of a revision node are left out.
+        Each entry has ``from_id``, ``relation``, ``to_id``, ``from_type`` and ``to_type``.
+        """
+        ...
+
     def export_edges_scoped(
         self, pack_ids: list[str], limit: int, *, include_revisions: bool = False
     ) -> list[dict[str, Any]]:

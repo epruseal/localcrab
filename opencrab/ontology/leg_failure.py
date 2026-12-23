@@ -15,6 +15,7 @@ BM25_FAILED = "bm25: the keyword search failed; results have no keyword matches"
 FTS_FAILED = "fts: the source text search failed; results have no source text matches"
 # The content probe of the automatic pack selection starts its line with this text.
 PROBE_FAILED_PREFIX = "content probe failed: "
+LINKS_FAILED = "graph: the relations between the results could not be read; graph_context may be missing"
 GRAPH_UNAVAILABLE = "graph: the store is not available; related nodes are missing"
 
 # The error name of a query in which no leg could search.

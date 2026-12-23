@@ -4388,6 +4388,83 @@ class _SqlGraphStoreBase(abc.ABC):
                 return results[:limit]
             most *= 4
 
+    def edges_among_scoped(
+        self, node_ids: list[str], pack_ids: list[str], spaces: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """The edges with both ends in ``node_ids``, for a caller that may read ``pack_ids`` (#1151).
+
+        Both nodes and the edge pass the checks that ``find_neighbors`` makes on a neighbour:
+        the pack and space filters in SQL and again in Python, and no corrupted row. An edge
+        of a revision node and an edge of a node to itself are left out. Each entry has
+        ``from_id``, ``relation``, ``to_id``, ``from_type`` and ``to_type``, in key order.
+
+        The first statement reads keys only, and most calls find none. The others start
+        from those keys, so no index on the pack or the space can start them."""
+        self._require_available()
+        pack_set, space_set = set(pack_ids), set(spaces) if spaces else None
+        ids = sorted(set(node_ids))
+        if not pack_set or len(ids) < 2:
+            return []
+        nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
+        from_ids, bind = self._dialect.in_string_array("from_id", ":ids")
+        to_ids, _ = self._dialect.in_string_array("to_id", ":ids")
+        keys = sorted({tuple(row) for row in self._fetch_all(
+            f"SELECT from_id, relation, to_id FROM {edges} WHERE {from_ids} AND {to_ids} AND from_id <> to_id"
+            f" AND {not_content_sql('from_id')} AND {not_content_sql('to_id')}",
+            {"ids": bind(ids)},
+        )})
+        if not keys:
+            return []
+
+        member, _ = self._dialect.in_string_array("node_id", ":ids")
+        params: dict[str, Any] = {}
+        filters = []
+        for end in ("a", "b"):
+            where, pack_params = self._pack_where(f"{end}.properties", "e.properties", pack_set, False, "among")
+            params.update(pack_params)
+            filters.append(where)
+            if space_set is not None:
+                # COALESCE keeps idx_nodes_space out of the plan, as in ``_confirm_neighbors``.
+                where, bind_spaces = self._dialect.in_string_array(f"COALESCE({end}.space_id, '')", ":spaces")
+                params["spaces"] = bind_spaces(sorted(space_set))
+                filters.append(where)
+        readable: set[tuple[str, str]] = set()
+        for node_type, node_id, raw, space_id in self._fetch_all(
+            f"SELECT node_type, node_id, properties, space_id FROM {nodes} WHERE {member}",
+            {"ids": bind(sorted({end for key in keys for end in (key[0], key[2])}))},
+        ):
+            props, corrupted = decode_properties(raw)
+            props = _merge_space(props, space_id) if props and not corrupted else {}
+            if props and _node_passes(props, pack_set, False) and _space_passes(props, space_set):
+                readable.add((node_type, node_id))
+
+        found: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for start in range(0, len(keys), _NEIGHBOR_CHUNK):
+            chunk = keys[start:start + _NEIGHBOR_CHUNK]
+            values = ", ".join(f"(:f{i}, :r{i}, :t{i})" for i in range(len(chunk)))
+            for from_id, relation, to_id, from_type, to_type, raw in sorted(self._fetch_all(
+                f"SELECT e.from_id, e.relation, e.to_id, e.from_type, e.to_type, e.properties FROM {edges} e"
+                f" JOIN {nodes} a ON a.node_type=e.from_type AND a.node_id=e.from_id"
+                f" JOIN {nodes} b ON b.node_type=e.to_type AND b.node_id=e.to_id"
+                f" WHERE (e.from_id, e.relation, e.to_id) IN (VALUES {values}) AND {' AND '.join(filters)}",
+                {**params, **{
+                    f"{name}{i}": part for i, key in enumerate(chunk) for name, part in zip("frt", key, strict=True)
+                }},
+            ), key=lambda row: tuple(row[:5])):
+                if (from_type, from_id) not in readable or (to_type, to_id) not in readable:
+                    continue
+                edge_props, corrupted = decode_properties(raw)
+                if corrupted:
+                    # No id here: the pack of a corrupted edge is unknown.
+                    logger.warning("skipping a corrupted graph edge between two results")
+                elif _edge_passes(edge_props, True, True, pack_set):
+                    # A table with the old composite key can hold two types for one id. The first one wins.
+                    found.setdefault((from_id, relation, to_id), {
+                        "from_id": from_id, "relation": relation, "to_id": to_id,
+                        "from_type": from_type, "to_type": to_type,
+                    })
+        return [found[key] for key in keys if key in found]
+
     def get_node_by_id(self, node_id: str) -> dict[str, Any] | None:
         self._require_available()
         sql = (
