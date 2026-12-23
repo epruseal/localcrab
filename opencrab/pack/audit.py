@@ -8,7 +8,7 @@ factory는 표와 색인을 만들 수 있기 때문이다. ``write.lock``을 �
 노드 id를 흘려 읽고 묶음마다 저장소별 행을 모아 ``judge`` 하나로 판정한다. 본 id를 기억하지 않으므로
 메모리는 묶음, 벡터 청크와 팩의 수를 따른다. 팩 하나의 진단은 그 팩의 행만 읽는다. 팩 하나와 전체가 같은 판정 함수를 쓰므로 전체 진단의 팩별 결과와 팩 하나의 결과가 같다.
 
-출력에는 건수와 id만 싣는다. 본문과 속성 값은 싣지 않는다. 검사 표와 사용법은
+출력에는 건수와 id, 엣지의 관계 이름만 싣는다. 본문과 속성 값은 싣지 않는다. 검사 표와 사용법은
 ``docs/pack-contract-layer.md``의 "팩 정합성 진단" 절에 있다.
 """
 
@@ -211,8 +211,8 @@ class _Table:
             "SELECT name, sql FROM main.sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
             (name,)) if "".join(sql.lower().split()).replace('"', "").endswith(want)), None)
         self.pack = plain if self.index else SQLITE.json_get_safe(json_column, "pack_id")
-        # 읽기는 속성의 공간을 열보다 먼저 쓴다(_merge_space).
-        self.given_space = SQLITE.json_get_safe(json_column, "space")
+        # 읽기는 속성의 공간이 글이면 열보다 먼저 쓴다(_merge_space).
+        self.given_space = SQLITE.json_field(json_column, "'$.space'", safe=True).text
         self.valid = f"json_valid({json_column})" if json_values else "1"
         self.absent = f"({self.pack} IS NULL OR {self.pack} = '' OR {self.pack} = 0)"
         # _owner가 팩 이름으로 읽지 않는 값. 숫자는 문자열보다 앞에 놓인다.

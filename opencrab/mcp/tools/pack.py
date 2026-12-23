@@ -786,7 +786,7 @@ def _ingest_into_pack(
                 item.get("from_id", "?"), item.get("to_id", "?"),
             )
         except EdgeSpaceMismatchError as exc:
-            # #1103: the text names only the ids and spaces of the caller's own nodes.
+            # #1103: both endpoints passed the owner check, so the text can name their spaces.
             edge_errors.append(
                 f"{item.get('from_id', '?')}→{item.get('to_id', '?')}: "
                 f"{client_error_text('_ingest_into_pack', exc)}"

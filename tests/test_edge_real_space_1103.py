@@ -12,6 +12,7 @@ from opencrab.stores.sql_store import shared_write_unit
 from tests._version_env import PACK
 from tests.test_grammar_meanings_1089 import _observed, _stored, with_stores
 from tests.test_issue644_rest_request_input import api, data_dir, rest  # noqa: F401 -- fixtures
+from tests.test_issue661_rejected_ingest_rows import _all_rows, _changed
 from tests.test_query_text_1068 import _call, env  # noqa: F401 -- env is a fixture
 
 # (선언한 시작 공간, 시작 id, 관계, 선언한 끝 공간, 끝 id)
@@ -76,14 +77,17 @@ def test_every_entry_refuses_a_space_that_the_node_does_not_have(env, edge):  # 
     assert (_stored(env), _rows(env)) == (set(), before)
 
 
-def test_the_rest_write_refuses_it_too(api):  # noqa: F811
+def test_the_rest_write_refuses_it_too(api, data_dir):  # noqa: F811
     for node_id, space, node_type in (("ev-1", "evidence", "Evidence"), ("org-1", "subject", "Org")):
         response = api.post("/api/nodes", {"space": space, "node_type": node_type, "node_id": node_id,
                                            "properties": {"title": node_id, "name": node_id}})
         assert response.status_code == 200, response.text
-    response = api.post("/api/edges", _body(SWAPPED))
-    assert response.status_code == 422
-    assert "'org-1' is in space 'subject'" in response.text
+    before = _all_rows(data_dir)
+    for edge in (SWAPPED, WRONG_TO):
+        response = api.post("/api/edges", _body(edge))
+        assert response.status_code == 422
+        assert "'org-1' is in space 'subject'" in response.text
+    assert _changed(before, _all_rows(data_dir)) == []
     assert api.post("/api/edges", _body(RIGHT)).status_code == 200
 
 
@@ -142,6 +146,8 @@ def test_the_space_of_a_node_in_another_pack_is_not_told(env, edge):  # noqa: F8
     answer = _call(env, "ontology_add_edge", who=env.principal, **_body(edge), pack_id=PACK)
     assert "attributed to a different pack" in answer["error"]
     assert "space" not in answer["error"]
+    ingested = _call(env, "pack_ingest", who=env.principal, pack_id=PACK, edges=[_body(edge)])
+    assert "different pack" in ingested["edge_errors"][0] and "space" not in ingested["edge_errors"][0]
 
 
 @with_stores

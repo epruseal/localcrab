@@ -65,7 +65,7 @@ from opencrab.common.graph_identity import (
     prepare_node,
 )
 from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
-from opencrab.grammar.manifest import SPACES, node_space
+from opencrab.grammar.manifest import SPACES, space_for_node_type
 from opencrab.grammar.validator import GrammarValidationError
 from opencrab.locking import file_lock, lock_data_dir, write_lock_data_dir
 from opencrab.observability import db_errors
@@ -4028,8 +4028,9 @@ def _endpoint_reader(graph, id_map):
     """엣지 끝점의 `(space, node_type)`을 찾는 함수를 돌려준다. 저장소에도 입력에도 없는 노드는 None이다(#1048).
 
     저장된 공간이 먼저다. 관계는 끝점의 공간으로 정해지고, 노드 입력에는 없거나 저장이 거부된 노드가 있다.
-    저장된 공간이 없으면 저장된 유형의 공간이다. 빌더도 이 공간으로 확인하므로 여기서 정한 공간은 거부되지
-    않는다(#1103). `id_map`은 둘 다 없을 때만 쓴다. 노드가 저장소에 있는데 어느 쪽도 공간을 주지 못하면 예외다.
+    `id_map`은 저장된 공간이 없을 때만 쓴다. 노드가 저장소에 있는데 어느 쪽도 공간을 주지 못하면 예외다.
+    저장된 유형의 공간이 `id_map`과 달라도 예외다. 빌더는 유형의 공간으로 확인하므로(#1103), 어느 쪽으로 정해도
+    새 엣지가 거부되고 마감이 옛 엣지를 지울 수 있다.
     그래서 None인 끝점은 저장소에 없는 노드뿐이고, 그 엣지는 반영 목록에서 빠져도 된다. id마다 한 번만
     읽는다. 예외로 끝나면 호출자가 연 작업 단위도 커밋되지 않는다.
     """
@@ -4041,9 +4042,10 @@ def _endpoint_reader(graph, id_map):
             return given
         try:
             rows = graph.get_nodes_by_id(node_id)
-            if len(rows) == 1 and (space := node_space(rows[0].get("space"), rows[0]["node_type"])):
-                return space, rows[0]["node_type"]
-            if rows and (given is None or given[0] not in SPACES):
+            if len(rows) == 1 and isinstance(rows[0].get("space"), str) and rows[0]["space"]:
+                return rows[0]["space"], rows[0]["node_type"]
+            typed = space_for_node_type(rows[0]["node_type"]) if len(rows) == 1 else None
+            if rows and (given is None or given[0] not in SPACES or typed not in (None, given[0])):
                 raise EdgeEndpointUnresolvedError(
                     f"엣지의 끝점 노드 {node_id!r}가 저장소에 있지만 공간을 알 수 없다({len(rows)}행). "
                     "이 노드를 맞는 공간으로 노드 입력에 넣거나 저장된 공간을 고친 뒤 다시 적재한다.")

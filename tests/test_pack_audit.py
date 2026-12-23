@@ -449,6 +449,7 @@ def test_id_with_documents_in_two_spaces_is_counted_once(world, monkeypatch, bat
     ("claim", "Entity", 2),  # 저장된 공간이 유형보다 먼저다. 이 노드의 두 엣지가 모두 문법에 없게 된다.
     ("concept", "PackType", 0),
     (None, "Entity", 0),
+    (None, "Claim", 2),
     (None, "PackType", 0),
 ])
 def test_edge_grammar_uses_the_stored_space_and_then_the_type(world, stored, node_type, count):
@@ -464,6 +465,13 @@ def test_edge_grammar_reads_the_space_like_every_other_reader(world):
     world.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.space', 'claim') WHERE node_id = ?",
               (f"{A}-e1",))
     assert _hits(world.audit())["edge_not_in_grammar"] == 2
+
+
+@pytest.mark.parametrize("value", ["[]", '["claim"]', '{"a": 1}', "5", "true", '""', "null"])
+def test_a_space_in_the_properties_that_is_not_a_name_does_not_count(world, value):
+    world.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.space', json(?)) WHERE node_id = ?",
+              (value, f"{A}-e1"))
+    assert "edge_not_in_grammar" not in _hits(world.audit())
 
 
 def test_foreign_edge_inside_one_pack_is_counted_once(world):
