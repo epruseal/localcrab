@@ -47,8 +47,10 @@ REMOTE_LIMIT = 8192
 SAME = 0.999
 # 전체와 앞부분 가운데 한쪽이 이만큼 더 가까워야 가른다.
 MARGIN = 0.01
+# 앞부분과 이만큼 가까워야 잘림으로 확정한다. #657 뒤에 창으로 나눠 합친 정상 벡터도 앞부분 쪽에 가까울 수 있다.
+HEAD = 0.99
 # 어느 쪽과도 이만큼 가깝지 않으면 다른 모델이나 다른 글에서 온 벡터로 보고 보류한다.
-NEAR = 0.95
+NEAR = 0.9
 # 원격 모델이 저장 때와 같은지 보는 짧은 글의 수와 기준.
 CONTROL_ROWS = 50
 CONTROL_SAME = 0.99
@@ -184,7 +186,7 @@ def classify(same: float, cut: float | None, unsplit: float | None = None) -> tu
         return HOLD, "far"
     # 잘렸다고 하려면 뒷부분까지 읽은 어느 벡터보다도 앞부분에 가까워야 한다.
     if cut - (same if unsplit is None else max(same, unsplit)) >= MARGIN:
-        return CUT, "head"
+        return (CUT if cut >= HEAD else HOLD), "head"
     if unsplit is not None and unsplit - same >= MARGIN:
         return HOLD, "unsplit"
     if same - cut >= MARGIN:
@@ -442,7 +444,7 @@ def examine(source: Source, tokenizer: Any, remote: Remote, node_id: str) -> dic
     kind, reason = classify(same, cut, unsplit)
     record = {**row["record"], "class": kind, "reason": reason, "windows": len(windows), "same": round(same, 6),
               "cut": None if cut is None else round(cut, 6), "unsplit": None if unsplit is None else round(unsplit, 6)}
-    if kind == CUT:
+    if reason == "head":
         # 고치기가 원격을 다시 부르지 않게 새 벡터를 함께 둔다.
         blob = whole.astype("<f4").tobytes()
         record.update(new_vector=base64.b64encode(blob).decode("ascii"), new_vector_sha=_sha(blob))
@@ -518,7 +520,7 @@ def binding(source: Source, model: str, endpoint: str, model_path: str) -> dict[
         "version": VERSION, "db": source.identity, "remote_model": model, "remote_sha": _sha(endpoint),
         "tokenizer_bytes": os.path.getsize(model_path),
         "window": [resilient_embedding.EMBED_WINDOW_CHARS, resilient_embedding._WINDOW_MIN_TAIL],
-        "criteria": {"limit": LIMIT, "remote_limit": REMOTE_LIMIT, "same": SAME, "margin": MARGIN, "near": NEAR,
+        "criteria": {"limit": LIMIT, "remote_limit": REMOTE_LIMIT, "same": SAME, "margin": MARGIN, "head": HEAD, "near": NEAR,
                      "control": [CONTROL_ROWS, CONTROL_SAME, CONTROL_SHARE, TAIL_CHARS]},
     }
 

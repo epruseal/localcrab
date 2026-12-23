@@ -284,7 +284,9 @@ def test_head_is_the_longest_part_that_the_old_fallback_read() -> None:
         (0.985, 0.999, ("cut", "head")),
         (0.995, 0.999, ("hold", "close")),
         (0.98, 0.93, ("normal", "whole")),
-        (0.93, 0.80, ("hold", "far")),
+        (0.89, 0.80, ("hold", "far")),
+        # 옛 양자화의 폴백이 자른 벡터이거나, #657 뒤에 창으로 나눠 합친 벡터다.
+        (0.93, 0.98, ("hold", "head")),
         (float("nan"), float("nan"), ("hold", "far")),
     ],
 )
@@ -301,11 +303,22 @@ def test_classification_compares_the_two_sides(same, cut, expected) -> None:
         (0.70, 1.0, 0.9999, ("hold", "unsplit")),
         (0.93, 0.80, 0.999, ("hold", "unsplit")),
         (0.985, 0.90, 0.99, ("normal", "whole")),
-        (0.93, 0.80, 0.94, ("hold", "far")),
+        (0.88, 0.80, 0.89, ("hold", "far")),
     ],
 )
 def test_a_vector_that_may_be_an_unsplit_remote_one_is_not_cut(same, cut, unsplit, expected) -> None:
     assert tool.classify(same, cut, unsplit) == expected
+
+
+def test_a_vector_near_the_head_but_not_equal_is_held_with_a_new_vector(tmp_path) -> None:
+    text = document("q", 900)
+    vector = old_fallback(text)
+    blurred = _unit(vector + 0.25 * _unit(np.random.default_rng(3).normal(size=DIM)))
+    path = build(tmp_path / "set", {**short_rows(5), "q": (text, blurred, "p")})
+    Session(path, tmp_path / "run").go()
+    row = read_rows(tmp_path / "run")["q"]
+    assert (row["class"], row["reason"]) == ("hold", "head") and 0.9 < row["cut"] < 0.99
+    assert np.frombuffer(base64.b64decode(row["new_vector"]), dtype="<f4") == pytest.approx(remote_vector(text), abs=1e-6)
 
 
 def test_another_remote_model_stops_before_any_comparison(tmp_path) -> None:
@@ -460,7 +473,7 @@ def test_a_run_folder_is_bound_to_its_database_and_remote(tmp_path, monkeypatch)
         Session(other, tmp_path / "run")
     for owner, name, value in [
         (tool, "LIMIT", 500), (tool, "REMOTE_LIMIT", 4096), (tool, "SAME", 0.9), (tool, "MARGIN", 0.1),
-        (tool, "NEAR", 0.1), (tool, "CONTROL_ROWS", 2), (tool.resilient_embedding, "EMBED_WINDOW_CHARS", 8000),
+        (tool, "NEAR", 0.1), (tool, "HEAD", 0.1), (tool, "CONTROL_ROWS", 2), (tool.resilient_embedding, "EMBED_WINDOW_CHARS", 8000),
         (tool.os.path, "getsize", lambda _path: 1),
     ]:
         with monkeypatch.context() as patch, pytest.raises(tool.StopRunError, match="새 폴더"):
