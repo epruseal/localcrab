@@ -230,6 +230,10 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   최근 기록 상태 `state`, `current_use`, `closed_by`)를 더한다. 논리 대상 id는
   `version_axis`(`valid` 또는 `event`)를 더한다. 두 필드는 판본 행이 있을 때만 생긴다.
 
+## 엣지에 적는 공간 (#1103)
+
+`ontology_add_edge`, `pack_ingest`, `harness_promotion_apply`는 엣지에 적은 공간이 끝점 노드의 실제 공간과 다르면 저장하지 않고 실제 공간을 알린다.
+
 ## ontology_query 결과의 글과 팩 범위 (#1068)
 
 - 노드 결과의 `text`는 본문 속성, 그 뒤에 나머지 속성의 `이름: 값`이다. 함께 맞은 원문은 맨 앞에 저장된 그대로 나온다. 색인용 글과 노드 id

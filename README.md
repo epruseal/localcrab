@@ -260,7 +260,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 |------|----|------|
 | **문법·노드** | `ontology_manifest` | MetaOntology OS 전체 문법 반환. `space`나 `relation`을 주면 그 이름의 뜻과 방향, 표준 용어를 반환 |
 | | `ontology_add_node` | 문법 검증 후 노드 추가/업데이트 |
-| | `ontology_add_edge` | 문법 검증 후 방향 엣지 추가 |
+| | `ontology_add_edge` | 문법 검증 후 방향 엣지 추가. 적은 공간이 두 노드의 실제 공간과 다르면 저장하지 않음 |
 | **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |
 | | `ontology_get_node` | node_id로 단일 노드 조회. 판본 개정본 id는 `version_ref`, 논리 대상 id는 `version_axis`를 더한다(#841) |
 | | `ontology_list_nodes` | 노드 목록 (space·pack_id·pack_family 필터, 속성 조건 `where`, 정렬 `order_by`, `offset`). 판본 개정본 노드(`vrev:`)는 행과 `total`에서 빠진다(#841) |

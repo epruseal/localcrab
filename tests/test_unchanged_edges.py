@@ -20,6 +20,7 @@ from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.ontology import builder as builder_module
 from opencrab.pack import load as pack_load
+from opencrab.pack.write_gate import EdgeSpaceMismatchError
 from opencrab.stores._single_file import RollbackOnlyError
 from opencrab.stores.sql_store import shared_write_unit
 from tests.test_load_edge_endpoints import _round
@@ -312,6 +313,16 @@ def _add(env, target, **kwargs):
     with principal_scope(env.principal):
         return env.builder.add_edge("resource", "a1", "cites", "resource", target, {"note": kwargs.pop("note", "x")},
                                     pack_id=PACK, origin="server", **kwargs)["stores"]
+
+
+def test_an_edge_with_a_space_that_the_node_does_not_have_changes_no_row(load):  # noqa: F811
+    """거부는 PostgreSQL에서도 저장보다 앞선다(#1103)."""
+    env = load.env
+    assert load.nodes([_node("a1"), _node("a2")])[1:] == (0, 0)
+    before = _edges(env), _audit(env)
+    with principal_scope(env.principal), pytest.raises(EdgeSpaceMismatchError, match="space 'resource'"):
+        env.builder.add_edge("evidence", "a1", "mentions", "subject", "a2", {}, pack_id=PACK, origin="server")
+    assert (_edges(env), _audit(env)) == before
 
 
 def test_an_edge_gets_an_audit_row_only_when_it_is_stored(load, monkeypatch):  # noqa: F811

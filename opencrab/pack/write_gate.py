@@ -72,6 +72,10 @@ class IdentityUnverifiableError(IdentityWriteRejectedError):
     """The owner of the stored row cannot be read (#952). The request can be correct."""
 
 
+class EdgeSpaceMismatchError(ValueError):
+    """A declared endpoint space is not the space of the stored node (#1103)."""
+
+
 class ClientIdentityFieldError(ValueError):
     """A request carried server-owned identity, or contradicted it."""
 
@@ -433,24 +437,29 @@ def _check_probes(pack_id: str, probes: list[_Probe]) -> str | None:
     truthy extracted value differs from ``pack_id``; a falsy one is
     unattributed legacy data and passes.
     """
-    for store, method_name, args, path in probes:
-        if store is None or not getattr(store, "available", False):
-            continue
-        method = getattr(store, method_name, None)
-        if method is None:
-            return CONFLICT_UNVERIFIABLE
-        try:
-            result = method(*args)
-            value = _extract(result, path)
-        except Exception:  # noqa: BLE001 -- any failure is "cannot verify"
-            return CONFLICT_UNVERIFIABLE
-        if result is None:
-            continue
-        if result.get("property_decode_error"):
-            return CONFLICT_UNVERIFIABLE
-        if value and value != pack_id:
-            return CONFLICT_FOREIGN
-    return None
+    return next((reason for probe in probes if (reason := _check_probe(pack_id, probe)[0])), None)
+
+
+def _check_probe(pack_id: str, probe: _Probe) -> tuple[str | None, Any]:
+    """The conflict of one probe, and the row that it read when there is no conflict."""
+    store, method_name, args, path = probe
+    if store is None or not getattr(store, "available", False):
+        return None, None
+    method = getattr(store, method_name, None)
+    if method is None:
+        return CONFLICT_UNVERIFIABLE, None
+    try:
+        result = method(*args)
+        value = _extract(result, path)
+    except Exception:  # noqa: BLE001 -- any failure is "cannot verify"
+        return CONFLICT_UNVERIFIABLE, None
+    if result is None:
+        return None, None
+    if result.get("property_decode_error"):
+        return CONFLICT_UNVERIFIABLE, None
+    if value and value != pack_id:
+        return CONFLICT_FOREIGN, None
+    return None, result
 
 
 def _check_by_id_axis(graph: Any, node_id: str, pack_id: str) -> str | None:
@@ -585,19 +594,36 @@ def identity_rejection(kind: str, ident: str, reason: str) -> IdentityWriteRejec
     return error(identity_reject_message(kind, ident, reason))
 
 
-def resolved_endpoint_pack_conflict(
+def edge_space_mismatch(declared: tuple[str, str], ids: tuple[str, str],
+                        real: tuple[str | None, str | None]) -> EdgeSpaceMismatchError | None:
+    """The refusal when a declared space is not the space of the node (#1103).
+
+    An endpoint whose space is not known passes. A stored space that is not in the
+    grammar is not quoted, because the text can hold any stored value."""
+    from opencrab.grammar.manifest import SPACES
+
+    wrong = [f"node {node_id!r} is in " + (f"space {space!r}" if space in SPACES else "a space that is not in the grammar")
+             + f", not {said!r}"
+             for said, node_id, space in zip(declared, ids, real, strict=True) if space is not None and space != said]
+    if not wrong:
+        return None
+    hint = ("; from_id and to_id look swapped" if declared[0] != declared[1] and real == declared[::-1] else "")
+    return EdgeSpaceMismatchError(f"edge not written: {'; '.join(wrong)}{hint}")
+
+
+def resolved_endpoint(
     graph: Any, node_type: str, node_id: str, pack_id: str
-) -> str | None:
+) -> tuple[str | None, dict[str, Any] | None]:
     """Is the endpoint row the writer will actually attach to foreign?
 
     Checks the exact typed row that the caller's ``lookup_node_type`` resolved.
     Global node identity makes that row the only valid endpoint in a qualified
     target; legacy duplicate rows are rejected by the schema gate before a
     writer can attach an edge.
+
+    Returns the conflict, and the row when there is no conflict.
     """
-    return _check_probes(pack_id, [
-        (graph, "get_node", (node_type, node_id), ("pack_id",)),
-    ])
+    return _check_probe(pack_id, (graph, "get_node", (node_type, node_id), ("pack_id",)))
 
 
 def endpoint_pack_conflict(graph: Any, node_id: str, pack_id: str) -> str | None:

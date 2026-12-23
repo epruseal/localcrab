@@ -421,3 +421,8 @@ def space_for_node_type(node_type: str) -> str | None:
         if node_type in spec["node_types"]:
             return space_id
     return None
+
+
+def node_space(stored: object, node_type: str) -> str | None:
+    """The space of a node: the stored space, or the space of its type when none is stored."""
+    return stored if isinstance(stored, str) and stored else space_for_node_type(node_type)

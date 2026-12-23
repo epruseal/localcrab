@@ -255,10 +255,10 @@ def ontology_add_node(
         "inputSchema": {
             "type": "object",
             "properties": {
-                "from_space": {"type": "string", "description": "Source node space."},
+                "from_space": {"type": "string", "description": "Source node space. It must be the space of the stored node."},
                 "from_id": {"type": "string", "description": "Source node ID."},
                 "relation": {"type": "string", "description": "Relation label."},
-                "to_space": {"type": "string", "description": "Target node space."},
+                "to_space": {"type": "string", "description": "Target node space. It must be the space of the stored node."},
                 "to_id": {"type": "string", "description": "Target node ID."},
                 "properties": {"type": "object", "description": "Optional edge properties."},
                 "pack_id": {

@@ -90,7 +90,7 @@ class FakeBilling:
         self.calls.append(args)
         return {"ok": True}
 
-    on_edge_write = on_query
+    on_edge_write = on_ingest = on_harness_apply = on_query
 
 
 class SearchEnv(VersionEnv):
