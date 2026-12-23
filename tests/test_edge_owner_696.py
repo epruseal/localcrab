@@ -63,7 +63,7 @@ def test_the_store_accepts_its_own_and_unowned_nodes(populated, target, stored):
 
 def test_an_endpoint_that_cannot_be_read_is_refused(populated):  # noqa: F811
     conn = populated[1].connection()
-    conn.execute("UPDATE graph_nodes SET properties = '{' WHERE node_id = 'q1'")
+    conn.execute("UPDATE graph_nodes SET properties = '[]' WHERE node_id = 'q1'")
     conn.commit()
     with pytest.raises(RuntimeError, match="cannot be decoded"):
         _write(populated, "n", "q1")
