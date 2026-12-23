@@ -419,6 +419,7 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
                 link,
             )
 
+    written: list[NoteRecord] = []
     for note in notes:
         with _isolate_item_error(f"note:{note.rel_path}", failed_notes, isolate=_WRITE_ISOLATE):
             theme = note_theme(note)
@@ -567,7 +568,14 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
                     f"{note.rel_path}-[mentions]->{tag}",
                 )
 
-            for link in note.wikilinks:
+            written.append(note)
+
+    # 엣지는 끝 노드가 있어야 저장된다. 뒤에 쓰는 노트로 가는 링크도 있으므로 노트를 모두 쓴 뒤에 쓴다(#1159).
+    # 다른 팩이 가진 노트로 가는 링크는 예외가 되므로 링크마다 격리한다.
+    for note in written:
+        for link in note.wikilinks:
+            label = f"{note.rel_path}-[related_to]->{link}"
+            with _isolate_item_error(f"link:{label}", failed_items, isolate=_WRITE_ISOLATE):
                 target = note_by_rel.get(link)
                 if target is None:
                     basename_matches = note_by_basename.get(Path(link).name, [])
@@ -584,7 +592,7 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
                         properties={**edge_props, "source_path": note.rel_path},
                         pack_id=target_pack_id,
                     ),
-                    f"{note.rel_path}-[related_to]->{link}",
+                    label,
                 )
 
     return {
