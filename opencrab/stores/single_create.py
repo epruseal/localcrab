@@ -121,6 +121,10 @@ def separate_stores(settings: Settings) -> Iterator[Any]:
         stores.append(make_billing_sql_store(settings, stores[0]))
         if not all(store.available for store in stores) or not BillingHooks(stores[-1]).tables_ready:
             raise layout.LayoutError("the stores that become the single database could not be opened")
+        if stores[1].schema_state != "target":  # 합친 뒤에는 이관 도구가 단일 파일을 받지 않는다.
+            raise layout.LayoutError(
+                "graph.db has an old schema. Run scripts/migrate_graph_identity.py on it first (docs/migrations.md section 9)"
+            )
         yield stores[0]
     finally:
         for store in reversed(stores):

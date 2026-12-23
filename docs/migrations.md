@@ -965,7 +965,7 @@ opencrab storage import
 opencrab storage import --apply
 ```
 
-- 검증: `opencrab status`의 저장소가 모두 연결되고, `opencrab user list`와 질의가 전과 같은 결과를 낸다. 확인 단계는 원본을 복사하지 않으므로 벡터 표의 차원과 원본 표의 유무는 `--apply`가 옮기기 전에 본다. 명령은 옮기기 전에 표마다 행 수, 무결성, 벡터 표본을 원본의 사본과 대조하고, 옮긴 뒤 새 DB를 한 번 연다.
+- 검증: `opencrab status`의 저장소가 모두 연결되고, `opencrab user list`와 질의가 전과 같은 결과를 낸다. 확인 단계는 원본을 복사하지 않으므로 벡터 표의 차원, 그래프의 형식, 원본 표의 유무는 `--apply`가 옮기기 전에 본다. 명령은 옮기기 전에 표마다 행 수, 무결성, 벡터 표본을 원본의 사본과 대조하고, 옮긴 뒤 새 DB를 한 번 연다.
 - 롤백: 서비스를 멈추고 아래 명령을 실행한다. 가져온 뒤에 쓴 내용은 다섯 파일로 돌아가지 않는다. `single-root.undone-<시각>/`의 `single.db`에만 남는다. 사용량(`billing.db`)은 두 방향 모두 제자리에 있으므로 이어진다.
 
 ```bash
@@ -984,7 +984,7 @@ opencrab storage import --undo --apply
 - 끊긴 사이에 옮길 파일이 바뀌었으면 다시 실행해도 옮기지 않고 종료 코드 2로 끝난다. 그때는 서비스를 멈춘 채 손으로 다섯 파일로 돌린다. `single.db`는 `single-root.undone-<시각>/`이나 `single-root.new/`에만 있어야 한다. 보존 폴더의 파일과 같은 이름이 제자리에도 있으면 링크가 둘인 같은 파일이다. 그때는 보존 폴더의 것을 지운다.
   - 가져오기: `five-files.before-import/`의 파일을 제자리로 옮긴다. 그다음 `manifest.json`, `marker.json`, `single.db.lifetime.lock`, `single-root.new/`, `ledger.json`을 지운다. 새 DB는 아직 아무도 쓰지 않았다.
   - 되돌리기: `five-files.before-import/`에 남은 파일을 제자리로 옮긴다. 그다음 `single-root.new/`를 지우고 `ledger.json`을 `single-root.undone-<시각>/`으로 옮긴다.
-- 거부하는 폴더: 이미 단일 파일이다, `SINGLE_SQLITE_FILE`을 적었다, DB 파일이 없어졌거나 사용자가 없다([19절](#19-덜-갖춰진-데이터-폴더의-거부)), DB 파일이 링크이거나 링크 수가 둘 이상이다, `delete-pack-journals/`에 저널이 있다, 두 DB에 이름이 같은 객체가 있다, 벡터 표가 `EMBED_DIM`이나 `VECTOR_COLLECTION`과 다르다, 원본 표가 없다, 보존 폴더에 파일이 있다, 단일 파일 배치의 이름(`manifest.json` 등)이나 설정이 쓰지 않는 `vectors.db`가 있다, 폴더 안의 벡터 DB가 다른 파일 시스템에 있다.
+- 거부하는 폴더: 이미 단일 파일이다, `SINGLE_SQLITE_FILE`을 적었다, DB 파일이 없어졌거나 사용자가 없다([19절](#19-덜-갖춰진-데이터-폴더의-거부)), DB 파일이 링크이거나 링크 수가 둘 이상이다, `delete-pack-journals/`에 저널이 있다, 두 DB에 이름이 같은 객체가 있다, 벡터 표가 `EMBED_DIM`이나 `VECTOR_COLLECTION`과 다르다, 그래프가 옛 형식이다(`scripts/migrate_graph_identity.py`를 먼저 실행한다), 원본 표가 없다, 보존 폴더에 파일이 있다, 단일 파일 배치의 이름(`manifest.json` 등)이나 설정이 쓰지 않는 `vectors.db`가 있다, 폴더 안의 벡터 DB가 다른 파일 시스템에 있다.
 - 새 파일의 권한은 소유자만 읽고 쓰는 0600이다. 다른 사용자가 폴더를 함께 쓰고 있었으면 가져온 뒤 권한을 맞춘다.
 - `VECTOR_DB_FILE`이 데이터 폴더 밖이면 내용만 복사하고 그 파일은 제자리에 둔다. 가져온 뒤의 코드는 그 파일을 읽지 않는다. 되돌리면 다시 읽는다.
 - 되돌리기는 이 명령이 만든 단일 파일과 보존 폴더의 옛 파일이 모두 있을 때만 된다. `opencrab init`이나 `scripts/merge_sqlite_stores.py`가 만든 root는 거부한다.

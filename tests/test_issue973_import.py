@@ -283,6 +283,17 @@ def _wrong_copy(_folder, patch):
     patch.setattr("opencrab.stores.single_merge.verify", lambda *_args, **_options: {"ok": False})
 
 
+def _old_graph(folder, _patch):
+    with closing(sqlite3.connect(folder / "graph.db")) as conn:
+        conn.executescript(
+            "DROP TABLE graph_edges; DROP TABLE graph_nodes;"
+            "CREATE TABLE graph_nodes (node_type TEXT NOT NULL, node_id TEXT NOT NULL, properties TEXT, space_id TEXT,"
+            " PRIMARY KEY (node_type, node_id));"
+            "CREATE TABLE graph_edges (from_type TEXT, from_id TEXT, relation TEXT, to_type TEXT, to_id TEXT, properties TEXT,"
+            " PRIMARY KEY (from_type, from_id, relation, to_type, to_id));"
+        )
+
+
 def _no_links(_folder, patch):
     patch.setattr("opencrab.stores.single_import.has_links", lambda _folder: False)
 
@@ -309,7 +320,7 @@ def _other_file_system(folder, patch):
 
 
 # 사본을 만들어 보아야 아는 것
-LATE = (_full_disk, _wrong_copy, _no_links, {"EMBED_DIM": "8"}, {"VECTOR_COLLECTION": "other"})
+LATE = (_old_graph, _full_disk, _wrong_copy, _no_links, {"EMBED_DIM": "8"}, {"VECTOR_COLLECTION": "other"})
 
 
 def _staging_of_another(folder, _patch):
@@ -327,7 +338,7 @@ def _without_user(folder, _patch):
 @pytest.mark.parametrize("change, reason", [
     (_journal, "Run the pack deletion"), (_lost_graph, "graph.db"), (_kept_file, KEPT), (_hard_link, "graph.db"),
     (_linked_vectors, "vectors.db"), (_no_space, "bytes free"), (_full_disk, "No space left"), (_no_links, "hard links"),
-    (_wrong_copy, "differs from its sources"),
+    (_wrong_copy, "differs from its sources"), (_old_graph, "migrate_graph_identity.py"),
     (_staging_of_another, "single-root.new"), (_without_user, "opencrab init"),
     *((_file(name), name) for name in ("manifest.json", "single.db.lifetime.lock", "single.db-wal", KEPT)),
     (_linked_billing, "billing.db"), (_other_file_system, "another file system"),
