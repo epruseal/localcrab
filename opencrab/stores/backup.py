@@ -857,17 +857,6 @@ def _stat_mark(path: Path) -> tuple[int, ...]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _require_unchanged(staging: Path, marks: Mapping[str, tuple[int, ...]]) -> None:
-    """Refuse to publish a set whose files differ from the checked ones. No bytes are read again.
-
-    A ``-wal`` or ``-journal`` file would change what SQLite reads from an unchanged database file.
-    """
-    if {path.name for path in staging.iterdir()} != {*marks, MANIFEST_NAME} or any(
-        _stat_mark(staging / rel) != mark for rel, mark in marks.items()
-    ):
-        raise BackupError("the copies changed after their check, refusing to publish them")
-
-
 def _verify_single_db_recovery(root: Path, manifest: dict[str, Any], intact: set[str], sound: set[str]) -> None:
     """Check the recovery block. ``sound`` holds the files that need no more ``integrity_check``."""
     recovery = manifest.get("single_db_recovery")
@@ -991,14 +980,16 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
     file that is in the set but not in the manifest is reported as ``unlisted``
     and is not a failure: other tools add their own state beside a set. Raises
     ``BackupError`` naming every mismatch. A file is integrity-checked at most once.
+    A file whose stat values change between its hash and the end of this call is a failure.
 
     ``trust_recorded_check`` skips ``integrity_check`` for a file whose sha256 matches and whose
     manifest entry says that these bytes passed it when the set was made (#1115). It is for a set
     that was just made. The result names those files in ``sqlite_integrity_recorded``. A set
     without the mark is checked as before.
 
-    Limits (the stronger structural checks are tracked in issue #522): the
-    manifest is trusted for its own structure. An entry whose ``capture`` is
+    Limits (the stronger structural checks are tracked in issue #522): a copy that changed to
+    other sound content before the backup hashed it passes.
+    The manifest is trusted for its own structure. An entry whose ``capture`` is
     missing is not integrity-checked, an entry's ``path`` is not required to
     appear in ``files``, a directory inside the set replaced by a link is not detected (a set root
     that is a link is refused),
@@ -1036,6 +1027,7 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
 
     problems: list[str] = []
     intact: set[str] = set()
+    marks: dict[str, tuple[int, ...]] = {}
     for rel, meta in files.items():
         parts = Path(rel).parts
         if os.path.isabs(rel) or ".." in parts or not isinstance(meta, dict):
@@ -1049,6 +1041,7 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
         if path.is_symlink() or not path.is_file():
             problems.append(f"{rel}: missing or not a regular file")
             continue
+        marks[rel] = _stat_mark(path)
         if path.stat().st_size != meta.get("size"):
             problems.append(f"{rel}: size differs from the manifest")
             continue
@@ -1107,6 +1100,12 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
                 raise BackupError("backup SQLite recovery marker cannot be read") from exc
             if marker is not None:
                 raise BackupError("single SQLite recovery manifest is missing")
+    try:
+        changed = [rel for rel in sorted(intact) if _stat_mark(root / rel) != marks[rel]]
+    except OSError as exc:
+        raise BackupError(f"backup set {root.name} changed during the verification: {exc}") from exc
+    if changed:
+        raise BackupError(f"backup set {root.name} changed during the verification: {', '.join(changed)}")
     return {
         "set": root.name,
         "files_verified": len(intact),
@@ -1753,16 +1752,17 @@ def backup_single_root(
                     "released_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
                 }
                 checked: dict[str, str] = {}
-                marks: dict[str, tuple[int, ...]] = {}
 
                 def check_once(copy: Path) -> None:
                     # #1115: the only integrity_check of this copy. ``immutable`` reads the database
                     # file alone, so the check sees the bytes that the sha256 before it covers.
-                    marks[copy.name] = _stat_mark(copy)
                     checked[copy.name] = _hash_file(copy)
                     _readonly_integrity(copy)
 
                 _finish_jobs(jobs, pins, staging, say, timeout, verify=check_once)
+                if {path.name for path in staging.iterdir()} != set(checked):
+                    # A -wal, -shm or -journal file changes what SQLite reads from the checked file.
+                    raise BackupError("unexpected files beside the copies of the single SQLite set")
                 conn = sqlite3.connect((staging / "single.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
                 try:
                     shared.require_source_tables(conn)
@@ -1782,7 +1782,6 @@ def backup_single_root(
                 verify_backup_set(staging, trust_recorded_check=True)
                 shutil.copymode(data_dir, staging)
                 _fsync_tree(staging)
-                _require_unchanged(staging, marks)
             except BaseException:
                 pins.close_all()
                 if staging_owned:

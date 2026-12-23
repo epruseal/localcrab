@@ -88,7 +88,7 @@ def test_one_backup_checks_each_copy_once(built, tmp_path, checks):
 def test_a_copy_that_changes_after_its_hash_is_not_published(built, tmp_path, monkeypatch, moment, name):
     """검사 앞에서 계산한 sha256을 적으므로, 검사가 보지 못한 바이트에 표시가 붙지 않는다.
 
-    마지막 sha256 대조 뒤의 변경은 파일의 상태(크기와 시각)로 찾는다."""
+    마지막 sha256 대조 뒤의 변경은 파일의 상태(크기와 시각 등)로 찾는다."""
     dest = tmp_path / "bk"
 
     def spoil(path: Path) -> None:
@@ -115,13 +115,13 @@ def test_a_copy_that_changes_after_its_hash_is_not_published(built, tmp_path, mo
 
         monkeypatch.setattr(bk, "_finish_jobs", finish)
     elif moment == "after the last hash":
-        original_verify = bk.verify_backup_set
+        original_recovery = bk._verify_single_db_recovery
 
-        def verify(staging, **kwargs):
-            original_verify(staging, **kwargs)
+        def recovery(staging, *args):
+            original_recovery(staging, *args)
             spoil(staging / name)
 
-        monkeypatch.setattr(bk, "verify_backup_set", verify)
+        monkeypatch.setattr(bk, "_verify_single_db_recovery", recovery)
     else:
         original_write = bk._write_manifest
 
@@ -131,33 +131,64 @@ def test_a_copy_that_changes_after_its_hash_is_not_published(built, tmp_path, mo
             return manifest
 
         monkeypatch.setattr(bk, "_write_manifest", write)
-    reason = "changed after their check" if moment == "after the last hash" else rf"{name}: (size|sha256) differs"
+    reason = f"changed during the verification: {name}" if moment == "after the last hash" else rf"{name}: (size|sha256) differs"
     with pytest.raises(bk.BackupError, match=reason):
         _backup(built, dest)
     assert list(dest.iterdir()) == []
 
 
-@pytest.mark.parametrize("moment", ["before the check", "after the last hash"])
-def test_a_set_with_a_side_file_of_sqlite_is_not_published(built, tmp_path, monkeypatch, moment):
+@pytest.mark.parametrize("change", ["touch", "remove", "replace"])
+@pytest.mark.parametrize("trust", [False, True])
+def test_a_set_that_changes_during_a_verification_fails(built, tmp_path, monkeypatch, trust, change):
+    """발행한 세트의 ``--verify``도 같은 함수다. 내용과 크기가 같아도 다른 파일이거나 다시 쓴 파일이면 실패한다."""
+    set_dir = _backup(built, tmp_path / "bk").set_dir
+    original = bk._verify_single_db_recovery
+
+    def recovery(root, *args):
+        original(root, *args)
+        path = root / "billing.db"
+        if change == "touch":
+            path.touch()
+        elif change == "remove":
+            path.unlink()
+        else:
+            shutil.copy2(path, tmp_path / "same")
+            (tmp_path / "same").replace(path)
+
+    monkeypatch.setattr(bk, "_verify_single_db_recovery", recovery)
+    with pytest.raises(bk.BackupError, match="changed during the verification"):
+        bk.verify_backup_set(set_dir, trust_recorded_check=trust)
+
+
+def test_a_file_that_changes_while_the_next_one_is_read_fails(built, tmp_path, monkeypatch):
+    set_dir = _backup(built, tmp_path / "bk").set_dir
+    original = bk._hash_file
+
+    def hashed(path):
+        digest = original(path)
+        if path.name == "billing.db":
+            path.touch()
+        return digest
+
+    monkeypatch.setattr(bk, "_hash_file", hashed)
+    with pytest.raises(bk.BackupError, match="changed during the verification: billing.db"):
+        bk.verify_backup_set(set_dir)
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("name", FILES)
+def test_a_set_with_a_side_file_of_sqlite_is_not_published(built, tmp_path, monkeypatch, name, suffix):
     """``-wal``이 있으면 SQLite가 읽는 내용이 검사한 파일과 다르다. 정상 WAL이 손상된 본체를 가리는 경우도 거부한다."""
     dest = tmp_path / "bk"
-    if moment == "before the check":
-        original = bk.backup_sqlite
+    original = bk.backup_sqlite
 
-        def copy(source, destination, **kwargs):
-            original(source, destination, **kwargs)
-            Path(f"{destination}-wal").write_bytes(b"left")
+    def copy(source, destination, **kwargs):
+        original(source, destination, **kwargs)
+        if destination.name == name:
+            Path(f"{destination}{suffix}").write_bytes(b"")
 
-        monkeypatch.setattr(bk, "backup_sqlite", copy)
-    else:
-        original_verify = bk.verify_backup_set
-
-        def verify(staging, **kwargs):
-            original_verify(staging, **kwargs)
-            (staging / "single.db-wal").write_bytes(b"left")
-
-        monkeypatch.setattr(bk, "verify_backup_set", verify)
-    with pytest.raises(bk.BackupError, match="changed after their check"):
+    monkeypatch.setattr(bk, "backup_sqlite", copy)
+    with pytest.raises(bk.BackupError, match="unexpected files beside the copies"):
         _backup(built, dest)
     assert list(dest.iterdir()) == []
 
