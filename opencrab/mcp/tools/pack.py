@@ -970,34 +970,6 @@ def _ingest_into_pack(
 _QUERY_DEFAULT_LIMIT = 10
 
 
-def _manifest_extras() -> dict[str, tuple[list[str], list[str]]]:
-    """``{pack_id: (keywords, tags)}`` from the on-disk manifest registry.
-
-    Loaded ONCE per call (the registry scan walks every pack directory, so a
-    per-pack ``get_pack`` would re-read every manifest N times). Joined onto
-    the graph-derived candidates by exact pack_id, and the registry can never
-    *introduce* a pack: a manifest with no ingested nodes stays invisible.
-    ``category`` is folded into tags so the shared scorer needs no new field.
-    """
-    from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import load_pack_registry
-
-    try:
-        registry = load_pack_registry(get_settings().local_data_dir)
-    except Exception as exc:  # noqa: BLE001 — registry is optional metadata
-        logger.debug("manifest registry load failed: %s", exc)
-        return {}
-
-    extras: dict[str, tuple[list[str], list[str]]] = {}
-    for info in registry:
-        tags = list(info.tags)
-        category = info.raw.get("category")
-        if isinstance(category, str) and category:
-            tags.append(category)
-        extras[info.pack_id] = (list(info.keywords), tags)
-    return extras
-
-
 @tool(
     "content_pack_list",
     {
@@ -1067,8 +1039,9 @@ def content_pack_list(
     query:
         Optional relevance filter. Every readable registered pack is a
         candidate (not just graph-loaded ones); each is scored with the
-        same deterministic scorer auto_pack uses, and packs scoring zero
-        are dropped. Ordering is ``(score desc, pack_id asc)``.
+        same deterministic scorer and the same pack texts auto_pack uses
+        (``load_candidates``, #91), and packs scoring zero are dropped.
+        Ordering is ``(score desc, pack_id asc)``.
     limit:
         Cap on returned packs. Defaults to 10 when ``query`` is given.
 
@@ -1115,16 +1088,14 @@ def content_pack_list(
             node_count = None
         # #146: registry title/description win (they're the authority for
         # this pack's identity); the graph anchor node is only a fallback
-        # for a pack the registry has no title/description for yet.
-        raw_title = row.get("title") or (agg.get("sample_title") if agg else "") or ""
-        description = row.get("description") or (agg.get("sample_description") if agg else "") or ""
+        # for a pack the registry has no title for yet. This is the DISPLAY
+        # title only. ``_rank_packs`` scores the texts of ``load_candidates``.
+        raw_title = str(row.get("title") or (agg.get("sample_title") if agg else "") or "")
         display_title = raw_title.replace(" ontology pack", "").replace(" ontology Pack", "").strip()
         enriched.append({
             "pack_id": pid,
             "node_count": node_count,
             "title": display_title or pid,
-            "_raw_title": raw_title,
-            "_description": description,
         })
 
     # Whitespace-only query == no query (an empty filter must not return an
@@ -1135,7 +1106,7 @@ def content_pack_list(
             enriched.sort(key=lambda p: (-p["node_count"], p["pack_id"]))
         else:
             enriched.sort(key=lambda p: p["pack_id"])
-        packs = [_display_pack(p) for p in enriched]
+        packs = enriched
         total = len(packs)
         response: dict[str, Any] = {
             "total": total,
@@ -1150,7 +1121,7 @@ def content_pack_list(
         return response
 
     scanned = len(enriched)
-    ranked = _rank_packs(query, enriched)
+    ranked = _rank_packs(query, enriched, registry_rows, graph)
     effective_limit = _QUERY_DEFAULT_LIMIT if limit is None else limit
     truncated = effective_limit >= 0 and len(ranked) > effective_limit
     if truncated:
@@ -1168,50 +1139,31 @@ def content_pack_list(
     return response
 
 
-def _display_pack(item: dict[str, Any]) -> dict[str, Any]:
-    """Strip the internal scoring-only fields (``_raw_title``/
-    ``_description``) an ``enriched`` entry carries, leaving the public
-    response shape."""
-    return {"pack_id": item["pack_id"], "node_count": item["node_count"], "title": item["title"]}
-
-
-def _rank_packs(query: str, enriched: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _rank_packs(
+    query: str, enriched: list[dict[str, Any]], registry_rows: list[dict[str, Any]], graph: Any
+) -> list[dict[str, Any]]:
     """Score candidate packs against ``query``; deterministic ordering.
 
-    ``enriched`` is content_pack_list's internal per-pack list (registry
-    title/description already resolved with graph-anchor fallback, node
-    counts already known-or-null) -- the SAME resolution rule scoring uses
-    here is what built ``title``/``_raw_title``/``_description`` in the
-    first place, so ranking and display never disagree about a pack's
-    identity.
+    ``enriched`` is content_pack_list's per-pack display list. The scored
+    texts come from ``load_candidates``, the function auto_pack uses, so the
+    two paths give one pack the same score and order (#91).
     """
-    from opencrab.ontology.pack_registry import PackInfo, score_pack
+    from opencrab.config import get_settings
+    from opencrab.ontology.pack_registry import load_candidates, score_pack
 
-    extras = _manifest_extras()
-    scored: list[tuple[float, str, dict[str, Any]]] = []
-    for item in enriched:
-        pack_id = item["pack_id"]
-        keywords, tags = extras.get(pack_id, ([], []))
-        info = PackInfo(
-            pack_id=pack_id,
-            title=item["_raw_title"],
-            description=item["_description"],
-            keywords=keywords,
-            tags=tags,
-        )
+    shown = {item["pack_id"]: item for item in enriched}
+    rows = [row for row in registry_rows if row["pack_id"] in shown]
+    scored: list[dict[str, Any]] = []
+    for info in load_candidates(rows, get_settings().local_data_dir, graph):
         score, matched = score_pack(query, info)
-        if score <= 0.0:
-            continue
-        display = _display_pack(item)
-        display["score"] = score
-        display["matched"] = matched
-        scored.append((score, pack_id, display))
+        if score > 0.0:
+            scored.append({**shown[info.pack_id], "score": score, "matched": matched})
 
     # (score desc, pack_id asc) -- same ordering whether node counts are
     # known or not (#146 C: node_count is no longer part of the tie-break,
     # since it can be null).
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    return [t[2] for t in scored]
+    scored.sort(key=lambda p: (-p["score"], p["pack_id"]))
+    return scored
 
 
 def _write_reserved_anchor(

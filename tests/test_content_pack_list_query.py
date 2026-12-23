@@ -58,6 +58,9 @@ def _graph(agg_rows=(), available=True, raises=None):
         g.list_packs.side_effect = raises
     else:
         g.list_packs.return_value = list(agg_rows)
+    # 점수는 앵커 노드(dataset:<pack_id>)의 제목과 설명을 읽는다(#91).
+    anchors = {r["pack_id"]: (r["sample_title"], r["sample_description"]) for r in agg_rows}
+    g.pack_anchor_texts.side_effect = lambda ids: {p: anchors[p] for p in ids if p in anchors}
     return g
 
 
@@ -211,7 +214,7 @@ def test_manifest_only_pack_is_never_surfaced():
     assert [p["pack_id"] for p in result["packs"]] == ["in-graph"]
 
 
-def test_manifest_keywords_and_category_boost_existing_pack():
+def test_manifest_keywords_and_tags_boost_existing_pack():
     registry = [_reg("roastery")]
     agg = [_agg("roastery", 3, "로스터리", "")]
     plain = _call(registry, agg, query="에스프레소")
@@ -221,15 +224,14 @@ def test_manifest_keywords_and_category_boost_existing_pack():
         PackInfo(
             pack_id="roastery",
             keywords=["에스프레소"],
-            tags=["원두"],
-            raw={"category": "카페"},
+            tags=["원두", "카페"],
         )
     ]
     boosted = _call(registry, agg, manifest=manifest, query="에스프레소")
     assert [p["pack_id"] for p in boosted["packs"]] == ["roastery"]
 
-    by_category = _call(registry, agg, manifest=manifest, query="카페")
-    assert [p["pack_id"] for p in by_category["packs"]] == ["roastery"]
+    by_tag = _call(registry, agg, manifest=manifest, query="카페")
+    assert [p["pack_id"] for p in by_tag["packs"]] == ["roastery"]
 
 
 def test_manifest_registry_is_loaded_once_per_call():

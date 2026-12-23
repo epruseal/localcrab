@@ -68,15 +68,13 @@ def test_t1_load_pack_registry_skips_missing_fields(tmp_path: Path) -> None:
     assert pack.keywords == []
 
 
-def test_t2_choose_packs_top1_with_korean_alias(tmp_path: Path) -> None:
-    _write_manifest(tmp_path, "demo-nemotron-persona-ontology-v2-1", {
-        "pack_id": "demo-nemotron-persona-ontology-v2-1",
-        "title": "Nemotron Demo Personas — 3-axis sample ontology pack",
-        "description": (
-            "가상 페르소나의 다양성과 분포를 질의하는 "
-            "시험용 그래프입니다."
-        ),
-        "source": {"label": "example/Nemotron-Demo-Personas"},
+def test_t2_choose_packs_top1_with_manifest_words(tmp_path: Path) -> None:
+    """영어 제목의 팩을 한국어 낱말로 찾게 하는 것은 manifest의 keywords와 tags다(#997)."""
+    _write_manifest(tmp_path, "harbor-pilot-log", {
+        "pack_id": "harbor-pilot-log",
+        "title": "Harbor pilot log",
+        "keywords": ["도선사", "항만"],
+        "tags": ["도선사"],
     })
     _write_manifest(tmp_path, "ko-construction-spec", {
         "pack_id": "ko-construction-spec",
@@ -84,12 +82,12 @@ def test_t2_choose_packs_top1_with_korean_alias(tmp_path: Path) -> None:
         "description": "방수/방염 시공 표준 문서 모음",
     })
     registry = load_pack_registry(tmp_path)
-    candidates = choose_packs("네모트론 페르소나 직업 다양성", registry, limit=1)
+    candidates = choose_packs("도선사 항만 직업 다양성", registry, limit=1)
     assert candidates, "auto-pack should pick at least one pack"
     pack, score, matched = candidates[0]
-    assert pack.pack_id == "demo-nemotron-persona-ontology-v2-1"
-    assert score > 0
-    assert matched
+    assert pack.pack_id == "harbor-pilot-log"
+    assert score == 14.0
+    assert matched == ["도선사", "항만"]
 
 
 def test_t2_choose_packs_returns_empty_below_threshold(tmp_path: Path) -> None:
@@ -298,7 +296,7 @@ def test_t406_single_char_keyword_tag_overlap_cannot_create_selection() -> None:
     """한 글자 whole token은 gate를 열 수 있지만 overlap 가점으로 합산돼
     무관 팩을 선택하면 안 된다. 정답 팩은 "고혈압"의 title/description/
     keyword 가점으로 13점이다. 무관 팩은 "혈"/"맥"의 keyword/tag만
-    가진다. q_aliases가 q_whole이면 무관 팩이 18점으로 top-1을 빼앗지만,
+    가진다. q_long이 q_whole이면 무관 팩이 18점으로 top-1을 빼앗지만,
     길이 2 이상 q_whole만 쓰면 무관 팩은 0점이다."""
     correct = PackInfo(
         pack_id="hypertension-guide",
@@ -385,29 +383,6 @@ def test_t400_source_label_bonus_is_order_sensitive() -> None:
     assert any(m.startswith("source:") for m in matched_exact)
     assert score_reordered == 0.0
     assert score_exact == 30.0
-
-
-def test_t400_pack_id_bonus_alias_equivalence_still_order_sensitive() -> None:
-    """리드 지적(PR #405): `_alias_equivalent`가 위치별 비교에 들어가도
-    순서 보존을 우회하면 안 된다. 별칭이 섞인 두 토큰이 순서만 바뀌면
-    여전히 매치가 거부돼야 한다. 질의는 `_ALIASES["nemotron"]`의 별칭
-    "nvidia"를 쓴다: 정답은 별칭을 거쳐도 원래 순서(nemotron, persona)와
-    같아 매치되고, 순서를 뒤집은 pack_id는 같은 별칭 조합이라도 매치되지
-    않아야 한다."""
-    exact = PackInfo(pack_id="nemotron-persona")
-    permuted = PackInfo(pack_id="persona-nemotron")
-
-    query = "nvidia persona pack"
-
-    score_exact, matched_exact = score_pack(query, exact)
-    score_permuted, matched_permuted = score_pack(query, permuted)
-
-    assert any(m.startswith("pack_id:") for m in matched_exact)
-    assert not any(m.startswith("pack_id:") for m in matched_permuted)
-    assert score_exact > score_permuted
-
-    chosen = choose_packs(query, [permuted, exact])
-    assert [pack.pack_id for pack, _score, _matched in chosen] == ["nemotron-persona"]
 
 
 # ---------------------------------------------------------------------------

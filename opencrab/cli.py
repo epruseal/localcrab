@@ -1185,6 +1185,7 @@ def query(
             sql=sql,
             principal=principal,
             hybrid=hybrid,
+            graph=neo4j,
             spaces=space_filter,
             pack_family=pack_family,
             **vkw,

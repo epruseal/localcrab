@@ -8,6 +8,7 @@ Public API:
     choose_packs(question, packs, min_score=...)
     score_pack(question, pack)
     build_candidate_registry(sql_rows, fs_packs)
+    load_candidates(sql_rows, local_data_dir, graph)
 
 Auto-pack scoring is deterministic and keyword-based (no LLM). The first
 implementation returns only the top-1 candidate above ``min_score``; multi-
@@ -21,7 +22,7 @@ import logging
 import os
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -41,15 +42,6 @@ def _env_min_score(default: float = DEFAULT_AUTO_PACK_MIN_SCORE) -> float:
     except (TypeError, ValueError):
         logger.warning("Invalid OPENCRAB_AUTO_PACK_MIN_SCORE=%r; using %.1f", raw, default)
         return default
-
-
-# Korean ↔ English aliases for common pack themes. Hardcoded for the first
-# pass; pack maintainers can add manifest hints in a future iteration.
-_ALIASES: dict[str, tuple[str, ...]] = {
-    "nemotron": ("nemotron", "네모트론", "nvidia", "엔비디아"),
-    "persona": ("persona", "personas", "페르소나", "인물", "프로필"),
-    "korea": ("korea", "korean", "한국", "한국어"),
-}
 
 
 @dataclass
@@ -111,6 +103,10 @@ def _pack_info_from_manifest(
     tags = manifest.get("tags") or []
     if not isinstance(tags, list):
         tags = []
+    # The scorer has no category field. A category counts as one more tag (#91).
+    category = manifest.get("category")
+    if isinstance(category, str) and category and category not in tags:
+        tags = [*tags, category]
     return PackInfo(
         pack_id=str(pack_id),
         title=str(manifest.get("title") or ""),
@@ -250,20 +246,6 @@ def _phrase_at_boundary(phrase: str, text: str) -> bool:
         start = idx + 1
 
 
-def _alias_equivalent(a: str, b: str) -> bool:
-    """`_phrase_tokens_in_order()` 전용: 두 whole-token이 같거나 같은
-    `_ALIASES` 그룹의 변형이면 동치로 본다. 별도 별칭 표를 새로 두지 않고
-    기존 `_ALIASES`를 그대로 재사용해 "같은 개념, 두 정의" 드리프트를
-    피한다."""
-    if a == b:
-        return True
-    for variants in _ALIASES.values():
-        lowered = {v.lower() for v in variants}
-        if a in lowered and b in lowered:
-            return True
-    return False
-
-
 def _phrase_tokens_in_order(phrase_tokens: list[str], question_tokens: list[str]) -> bool:
     """pack_id/source_label 보너스 전용: 순서를 지키는 연속 부분열 비교.
 
@@ -280,50 +262,30 @@ def _phrase_tokens_in_order(phrase_tokens: list[str], question_tokens: list[str]
     구분자 관용은 그대로 지키면서 순서만 구분하려면 원문 substring이 아니라
     whole-token *순서열*을 비교해야 한다 -- `_WHOLE_TOKEN_RE`가 토큰 경계를
     이미 정하므로 하이픈이든 공백이든 같은 토큰열이 나온다. 부분집합이 아니라
-    질의 토큰열 안에 pack 토큰열이 "연속"으로 나타나는지를 본다. 위치별
-    비교에는 `_alias_equivalent()`를 써서 기존 별칭 매치 능력도 유지한다.
+    질의 토큰열 안에 pack 토큰열이 "연속"으로 나타나는지를 본다.
     """
     n = len(phrase_tokens)
     m = len(question_tokens)
     if n == 0 or n > m:
         return False
-    for start in range(m - n + 1):
-        if all(
-            _alias_equivalent(question_tokens[start + i], phrase_tokens[i])
-            for i in range(n)
-        ):
-            return True
-    return False
-
-
-def _resolve_aliases_whole(whole_tokens: set[str]) -> set[str]:
-    """whole-token 집합에 대한 별칭 확장 (fragment 오염 없는 별칭 매치).
-
-    #400은 게이트 전용으로 도입했다. #406부터는 겹침 가점(title/
-    description/keywords/tags)도 이 결과에서 길이 2 이상 token만 쓴다.
-    약한 가점은 query fragment와 한 글자 합산을 허용하지 않는다. fragment
-    포함 버전(옛 _resolve_aliases)은 #406에서 마지막 호출자를 잃어
-    삭제했다."""
-    expanded = set(whole_tokens)
-    for canonical, variants in _ALIASES.items():
-        for variant in variants:
-            if variant.lower() in whole_tokens:
-                expanded.add(canonical)
-                expanded.update(v.lower() for v in variants)
-                break
-    return expanded
+    return any(question_tokens[start : start + n] == phrase_tokens for start in range(m - n + 1))
 
 
 def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     """Deterministic keyword score of one pack against ``question``.
 
-    Public because ``content_pack_list(query=...)`` ranks graph-loaded packs
-    with the *same* function auto-pack uses — two scorers would let the browse
-    ranking and the auto-selection disagree about which pack a question means.
+    Public because ``content_pack_list(query=...)`` ranks packs with the *same*
+    function auto-pack uses — two scorers would let the browse ranking and the
+    auto-selection disagree about which pack a question means. Both callers
+    also take their ``PackInfo`` from ``load_candidates``, because one scorer
+    on two different inputs disagrees just the same (#91).
     Callers that only want the ranking (not auto_pack's 10.0 threshold) apply
     their own cutoff to the returned score.
     """
-    q_lower = (question or "").lower()
+    # Both callers get the same text here. Outer blanks and lone surrogates of
+    # the raw question must not change a score (#91).
+    question = (question or "").encode("utf-8", "replace").decode("utf-8").strip()
+    q_lower = question.lower()
     if not q_lower:
         return 0.0, []
 
@@ -334,7 +296,7 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     # "직업분포" 같은 붙여쓴 복합어가 "직업 분포" 공백 질의와 게이트에서 못
     # 만난다. keywords/tags 는 원래부터 자유 텍스트가 아니라 태그이므로
     # 토큰화하지 않고 원문을 소문자로만 바꿔 그대로 쓴다(변경 없음).
-    q_whole = _resolve_aliases_whole(_whole_tokens(question))
+    q_whole = _whole_tokens(question)
 
     pack_tokens_all = (
         _tokens(pack.pack_id) | _whole_tokens(pack.pack_id)
@@ -353,14 +315,14 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
         return 0.0, []
 
     # #406: 약한 겹침 가점(title/description/keywords/tags) 네 곳의 질의
-    # 집합은 whole-token alias 중 길이 2 이상만 쓴다. query n-gram 조각은
+    # 집합은 whole-token 중 길이 2 이상만 쓴다. query n-gram 조각은
     # 애초에 q_whole에 없으므로 "한의학 경락"의 "의학"/"한의"가 무관 팩을
     # top-1로 밀어 올리지 못한다. 한 글자 token을 이 약한 가점에 넣으면
     # "고혈압 혈 맥"의 무관 keyword/tag 팩이 작은 token을 합산해 정답을
     # 밀어낸다. gate와 pack_id/title/source_label의 정확 identity bonus는
     # q_whole을 그대로 쓰므로 단일 글자 매치를 보존한다. mixed-script whole
     # token은 길이만 충족하면 이 집합에 남는다.
-    q_aliases = {token for token in q_whole if len(token) >= 2}
+    q_long = {token for token in q_whole if len(token) >= 2}
 
     matched: list[str] = []
     score = 0.0
@@ -388,7 +350,7 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
         score += 100.0
         matched.append(f"pack_id:{pack.pack_id}")
 
-    title_lower = pack.title.lower()
+    title_lower = pack.title.strip().lower()
     if title_lower and _phrase_at_boundary(title_lower, q_lower):
         score += 50.0
         matched.append("title")
@@ -400,40 +362,28 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
             matched.append(f"source:{pack.source_label}")
 
     title_tokens = _tokens(pack.title)
-    overlap_title = q_aliases & title_tokens
+    overlap_title = q_long & title_tokens
     if overlap_title:
         score += 5.0 * len(overlap_title)
         matched.extend(sorted(overlap_title))
 
     desc_tokens = _tokens(pack.description)
-    overlap_desc = q_aliases & desc_tokens
+    overlap_desc = q_long & desc_tokens
     if overlap_desc:
         score += 3.0 * len(overlap_desc)
         matched.extend(sorted(overlap_desc))
 
     kw_tokens = {k.lower() for k in pack.keywords}
-    overlap_kw = q_aliases & kw_tokens
+    overlap_kw = q_long & kw_tokens
     if overlap_kw:
         score += 5.0 * len(overlap_kw)
         matched.extend(sorted(overlap_kw))
 
     tag_tokens = {t.lower() for t in pack.tags}
-    overlap_tags = q_aliases & tag_tokens
+    overlap_tags = q_long & tag_tokens
     if overlap_tags:
         score += 4.0 * len(overlap_tags)
         matched.extend(sorted(overlap_tags))
-
-    # Korean alias bonus: any explicit alias hit adds +20 once.
-    # #400: 질의 쪽 판정을 substring(q_lower) 에서 whole-token 멤버십(q_whole)
-    # 으로 바꿔 fragment 우연 일치로 보너스가 열리지 않게 한다.
-    for canonical, variants in _ALIASES.items():
-        if any(v.lower() in q_whole for v in variants) and any(
-            v.lower() in (pack.title + " " + pack.description + " " + pack.pack_id).lower()
-            for v in variants
-        ):
-            score += 20.0
-            matched.append(f"alias:{canonical}")
-            break
 
     # De-duplicate matched keys while preserving order
     seen: set[str] = set()
@@ -453,6 +403,8 @@ def choose_packs(
 ) -> list[tuple[PackInfo, float, list[str]]]:
     """Score every pack against ``question`` and return the top candidates.
 
+    Packs with equal scores are in ``pack_id`` order, as in
+    ``content_pack_list(query=...)``. The input order does not matter (#91).
     ``min_score`` defaults to ``OPENCRAB_AUTO_PACK_MIN_SCORE`` env (10.0).
     Returns an empty list when no pack clears the threshold.
     """
@@ -465,7 +417,7 @@ def choose_packs(
         score, matched = score_pack(question, pack)
         if score >= threshold and score > 0.0:
             scored.append((pack, score, matched))
-    scored.sort(key=lambda item: item[1], reverse=True)
+    scored.sort(key=lambda item: (-item[1], item[0].pack_id))
     return scored[: max(1, limit)]
 
 
@@ -496,7 +448,7 @@ def _accumulate(
     (§4.3). BM25 히트는 top-level ``pack_id``, FTS 히트는
     ``metadata.pack_id``에 소속 팩이 실려 온다.
     """
-    q_whole = _resolve_aliases_whole(_whole_tokens(question))
+    q_whole = _whole_tokens(question)
     for hit in (*bm25_hits, *fts_hits):
         hit_pid = hit.get("pack_id") or (hit.get("metadata") or {}).get("pack_id")
         text = hit.get("text") or ""
@@ -684,6 +636,46 @@ def build_candidate_registry(
             )
         )
     return registry
+
+
+def _fill_from_anchors(registry: list[PackInfo], graph: Any) -> list[PackInfo]:
+    """Fill an empty title or description from the pack's anchor node.
+
+    Only packs that still miss a text are read, in one store call. If the call
+    fails, no anchor text is used and the packs keep the texts they have.
+    """
+    missing = [p.pack_id for p in registry if not (p.title and p.description)]
+    if not missing or graph is None or not getattr(graph, "available", False):
+        return registry
+    try:
+        texts = graph.pack_anchor_texts(missing)
+        filled = []
+        for pack in registry:
+            title, description = texts.get(pack.pack_id, ("", ""))
+            filled.append(replace(
+                pack, title=pack.title or title, description=pack.description or description
+            ))
+    except Exception as exc:  # noqa: BLE001 -- the anchor is an optional text source
+        logger.warning("pack anchor read failed; scoring without anchor texts: %s", exc)
+        return registry
+    return filled
+
+
+def load_candidates(
+    sql_rows: list[dict[str, Any]], local_data_dir: str | Path, graph: Any = None
+) -> list[PackInfo]:
+    """The packs that ``content_pack_list(query=...)`` and auto-pack score (#91).
+
+    ``sql_rows`` is the candidate scope. An empty title or description comes
+    from the manifest, then from the anchor node in ``graph``. A failed
+    manifest scan or anchor read removes only that source.
+    """
+    try:
+        fs_packs = load_pack_registry(local_data_dir)
+    except Exception as exc:  # noqa: BLE001 -- the manifest only enriches the rows (#397)
+        logger.error("pack manifest scan failed: %s", exc, exc_info=True)
+        fs_packs = []
+    return _fill_from_anchors(build_candidate_registry(sql_rows, fs_packs), graph)
 
 
 # ---------------------------------------------------------------------------

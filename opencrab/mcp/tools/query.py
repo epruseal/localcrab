@@ -350,6 +350,7 @@ def ontology_query(
             sql=ctx["sql"],
             principal=principal,
             hybrid=ctx["hybrid"],
+            graph=ctx["neo4j"],
             spaces=spaces,
             pack_family=pack_family,
             **vkw,
