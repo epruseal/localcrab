@@ -199,6 +199,14 @@ def test_two_rare_names_in_two_packs_choose_no_pack():
     assert choose(question, {**texts, "first": ["Zephyr 설명", "Nimbus 설명"], "second": ["바다"]})[0] == "first"
 
 
+def test_a_small_difference_of_weight_is_no_tie():
+    """무게의 차이가 1억분의 1보다 작아도 반올림이 아니면 무거운 쪽을 고른다."""
+    words = ["장비", "정기", "점검", "부품", "교체", "기준"]
+    texts = {"manual": ["zephyr 장비 정기 점검"], "parts": ["zephyr 부품 교체 기준"]}
+    texts |= {f"o{i}": [" ".join(w for w, n in zip(words, (62, 66, 72, 61, 69, 70), strict=True) if i < n)] for i in range(98)}
+    assert choose("Zephyr 장비 정기 점검 부품 교체 기준", texts)[0] == "parts"
+
+
 @pytest.mark.parametrize(("texts", "reason"), [
     ({}, "no_match"),
     ({"talks": [QUESTION]}, "question_quoted"),
@@ -207,6 +215,7 @@ def test_two_rare_names_in_two_packs_choose_no_pack():
     ({"a": ["Zephyr badge"], "b": ["score"]}, "chosen"),
     ({"a": ["zephyr"], "b": ["badge"]}, "same_weight_elsewhere"),
     ({"a": ["zephyr"], "talks": [QUESTION]}, "question_quoted"),
+    ({"a": ["zephyr"], "b": ["badge"], "talks": [QUESTION]}, "same_weight_elsewhere"),
 ])
 def test_the_trace_gets_the_reason(monkeypatch, texts, reason):
     """고르지 않은 까닭을 나눠 셀 수 있어야 한다. 기록은 다른 까닭이 없을 때만 까닭이 된다."""
