@@ -73,6 +73,7 @@ CHUNK_STRUCT_KEYS: frozenset[str] = frozenset({
 #
 # ``source_type`` 은 일부러 뺀다. 팩 기본값을 노드별로 덮는 것이 의도된 기능이고
 # (생성본을 self-authored 로 구분하는 등) 내부 장부가 참조하지 않아 안전하다.
+# 덮은 값은 파일에만 있다. 적재기는 저장하지 않는다(#1167).
 RESERVED_NODE_KEYS: frozenset[str] = frozenset({
     "id", "workspace_id", "label", "node_type", "space", "created_at",
 })
