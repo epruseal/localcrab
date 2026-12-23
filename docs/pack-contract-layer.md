@@ -1191,6 +1191,7 @@ opencrab packs delete PACK_ID --apply --plan-sha256 HEX --backup-to DIR
 
 - fork한 팩은 자기 행을 따로 가진다. 원본을 지워도 내용과 판본이 온전하다. `forked_from`은 없어진 원본의 id를 그대로 가리킨다. 계획은 `forks`에 수만 싣는다.
 - 삭제의 완료 이력(`pack_delete_operations`)은 남는다. 같은 id로 다시 만든 팩은 새 세대를 받는다.
+- 등록부의 노드와 엣지 행은 그래프에 있는 것과 짝이 맞는 것만 지운다. 그래프 행이 이미 없던 id의 등록부 행은 남는다. 진단이 결함으로 세지 않는 행이다.
 - `<LOCAL_DATA_DIR>/packs/` 아래의 설치 파일과 설치한 스키마는 지우지 않는다.
 
 상태가 `creating`이나 `partial`인 팩, 빈 팩과 기본 팩도 지운다. 기본 팩은 다음에 필요할 때 새로 생긴다.

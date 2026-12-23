@@ -511,7 +511,9 @@ def test_rows_without_a_registry_row_are_reclaimed(world, graph):
     assert (public["deletes"]["nodes"] > 0) is graph
     assert _apply(world, plan)["ok"]
     after = _dump(world)
-    assert not any(rows for table, rows in _of(after, A).items() if table != "ontology_nodes")
+    # 그래프에 없는 id의 등록부 행은 남는다. 진단은 이것을 결함으로 세지 않는다.
+    registry = () if graph else ("ontology_nodes", "ontology_edges")
+    assert not any(rows for table, rows in _of(after, A).items() if table not in registry)
     assert _of(after, B) == _of(before, B) and _hits(world.audit()) == {}
     with pytest.raises(admin.AdminError, match="pack_not_found"):
         _plan(world, unregistered=True)
