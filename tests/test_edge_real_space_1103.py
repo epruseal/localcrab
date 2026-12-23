@@ -145,9 +145,9 @@ def test_the_space_of_a_node_in_another_pack_is_not_told(env, edge):  # noqa: F8
                      "WHERE node_id = 'org-1'")
     answer = _call(env, "ontology_add_edge", who=env.principal, **_body(edge), pack_id=PACK)
     assert "attributed to a different pack" in answer["error"]
-    assert "space" not in answer["error"]
+    assert "space" not in answer["error"] and "other-pack" not in answer["error"]
     ingested = _call(env, "pack_ingest", who=env.principal, pack_id=PACK, edges=[_body(edge)])
-    assert "IdentityWriteRejectedError" in ingested["edge_errors"][0] and "space" not in ingested["edge_errors"][0]
+    assert ingested["edge_errors"] == [f"{edge[1]}→{edge[4]}: {answer['error']}"]
 
 
 @with_stores

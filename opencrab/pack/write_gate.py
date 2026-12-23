@@ -588,7 +588,11 @@ def identity_reject_message(kind: str, ident: str, reason: str) -> str:
     if reason == CONFLICT_UNVERIFIABLE:
         return f"{ident}: cannot verify existing ownership on this backend"
     if kind == "edge":
-        return f"{ident}: edge identity is already attributed to a different pack"
+        return (f"{ident}: edge identity is already attributed to a different pack; "
+                "only that pack can write this edge again")
+    if kind == "endpoint":
+        return (f"{ident}: this node is already attributed to a different pack; an edge and both of its nodes "
+                "must be in one pack. Use a node of this pack, or write the edge in the pack that has both nodes")
     if kind == "source":
         return f"{ident}: source identity is already attributed to a different pack"
     return f"{ident}: identity is already attributed to a different pack"
@@ -679,34 +683,3 @@ def resolved_endpoint(
     Returns the conflict, and the row when there is no conflict.
     """
     return _check_probe(pack_id, (graph, "get_node", (node_type, node_id), ("pack_id",)))
-
-
-def endpoint_pack_conflict(graph: Any, node_id: str, pack_id: str) -> str | None:
-    """Is this edge endpoint attributed to a pack other than ``pack_id``?
-
-    An edge whose endpoints straddle two packs is invisible to its own pack's
-    readers: ``export_edges_scoped`` requires BOTH endpoints to be in scope, so
-    the row exists and never appears. Rather than write that, refuse it.
-
-    Unattributed endpoints pass. Legacy nodes carry no pack_id and the seed
-    scripts still create them; a rule that rejected those would refuse edges
-    over data that has no pack yet.
-    """
-    if graph is None or not getattr(graph, "available", False):
-        return None
-    method = getattr(graph, "get_nodes_by_id", None)
-    if method is None:
-        return CONFLICT_UNVERIFIABLE
-    try:
-        rows = method(node_id)
-    except Exception:  # noqa: BLE001
-        return CONFLICT_UNVERIFIABLE
-    try:
-        verdict = classify_by_id_rows(rows, pack_id)
-    except TypeError:
-        return CONFLICT_UNVERIFIABLE
-    if verdict == "foreign":
-        return CONFLICT_FOREIGN
-    if verdict == "unverifiable":
-        return CONFLICT_UNVERIFIABLE
-    return None

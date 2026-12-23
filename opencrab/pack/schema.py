@@ -153,11 +153,12 @@ TRACE_SRC: frozenset[str] = frozenset({"claim", "lever", "outcome", "policy"})
 #
 # **이 표는 생산자에게도 계약이다.** 선언한 space 와 표가 지목하는 space 가 다르면
 # 적재 시 노드가 다른 space 로 재태깅되고, 그 노드에 붙은 엣지가 grammar 위반으로
-# 통째로 skip 된다(예: evidence 노드에 node_type="TextUnit" -> 적재기가 concept 으로
-# remap -> 연결 엣지 전량 유실). 그래서 빌더의 validate() 가 이 표를 보고 함정을 경고한다.
+# 통째로 skip 된다(예: evidence 노드에 node_type="Law" -> 적재기가 resource 로
+# remap -> 연결 엣지 유실). 그래서 빌더의 validate() 가 이 표를 보고 함정을 경고한다.
+# grammar 가 그 타입에 정한 space 를 적은 노드는 이 표로 space 가 바뀌지 않는다(#1140).
 # 이관 전에는 이 표가 적재기에만 있어 빌더가 역방향 import(try/except) 로 겨우 참조했다.
 NODE_TYPE_OVERRIDE: Mapping[str, tuple[str, str]] = MappingProxyType({
-    # codex 구형 (evidence -> concept 수정)
+    # evidence 가 아닌 space 에 적은 TextUnit
     "TextUnit":             ("concept",    "Topic"),
     # graphrag/구형 Entity(필수 prop name·entity_type 미보유) -> Concept 통합
     # (concept/Entity 노드 skip 방지; original_type 보존)

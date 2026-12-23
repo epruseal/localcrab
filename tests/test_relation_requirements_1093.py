@@ -25,7 +25,7 @@ from opencrab.pack.gates.score import grade_pack
 from opencrab.pack.ownership import in_open_unit
 from opencrab.pack.write_gate import RelationLimitError
 from opencrab.schemas import loader, pack_registry
-from tests._pack_dates_env import DatesEnv
+from tests._pack_dates_env import DatesEnv, store_edge
 from tests._version_env import OTHER, PACK
 from tests._version_pg_env import PG_URL
 from tests.test_cli_bundle_1057 import _cli, world  # noqa: F401 -- world is a fixture
@@ -156,11 +156,8 @@ def test_evidence_of_another_pack_does_not_count(env):
     before = _after(env)
     env.raw(lambda: env.graph.upsert_node("Evidence", "far", {"pack_id": OTHER, "title": "far"}, "evidence"), pack=OTHER)
     env.raw(lambda: env.graph.upsert_node("Claim", "far-c", {"pack_id": OTHER, "statement": "c"}, "claim"), pack=OTHER)
-    for owner, claim in ((PACK, "c-none"), (OTHER, "c-odd")):
-        env.raw(lambda owner=owner, claim=claim: env.graph.upsert_edge(
-            "Evidence", "far", "supports", "Claim", claim, {"pack_id": owner}), pack=owner)
-    env.raw(lambda: env.graph.upsert_edge("Evidence", "ev-1", "supports", "Claim", "c-topic", {"pack_id": OTHER}),
-            pack=OTHER)
+    for owner, evidence, claim in ((PACK, "far", "c-none"), (OTHER, "far", "c-odd"), (OTHER, "ev-1", "c-topic")):
+        store_edge(env, ("Evidence", evidence), "supports", ("Claim", claim), {"pack_id": owner})
     assert _after(env) == before
     whole = _audited(env, None)["packs_with_findings"]
     assert whole[OTHER]["relation_requirement"] == 1
@@ -337,7 +334,9 @@ def test_the_score_counts_what_the_loader_stores(tmp_path):
     own = [_row("vrev:1", "claim", "Claim")]  # 판정하지 않는 노드는 분모에도 없다
     links = [_link("ev-1", "SUPPORTS", key) for key in ("c", "c2", "vrev:1")]
     assert "(1/2 = 50%)" in _grade(tmp_path, [*nodes[:2], refused, *own], links)["report"][3]
-    nodes[0]["node_type"] = "TextUnit"  # 파일의 이 유형은 개념 공간의 Topic으로 저장된다
+    nodes[0]["node_type"] = "TextUnit"  # 근거로 저장된다(#1140)
+    assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 11
+    nodes[0]["space"] = "concept"  # 다른 공간에 적은 이 유형은 개념 공간의 Topic으로 저장된다
     assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 0
 
 
@@ -461,8 +460,8 @@ def test_other_packs_do_not_count_toward_the_maximum(two_sources, declare):
     env = two_sources
     declare("Claim", supports(max=1, severity="reject"))
     env.raw(lambda: env.graph.upsert_node("Evidence", "far", {"pack_id": OTHER, "title": "far"}, "evidence"), pack=OTHER)
-    env.raw(lambda: env.graph.upsert_edge("Evidence", "far", "supports", "Claim", "c", {"pack_id": OTHER}), pack=OTHER)
-    env.raw(lambda: env.graph.upsert_edge("Evidence", "ev-3", "supports", "Claim", "c", {"pack_id": OTHER}), pack=OTHER)
+    for evidence in ("far", "ev-3"):
+        store_edge(env, ("Evidence", evidence), "supports", ("Claim", "c"), {"pack_id": OTHER})
     _support(env, "ev-1")
     with pytest.raises(RelationLimitError, match="has 1 already"):
         _support(env, "ev-2")
