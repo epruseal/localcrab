@@ -1326,10 +1326,9 @@ def list_nodes(
     """
     # export_nodes_scoped/export_edges_scoped are the #147 authorization-scoped
     # counterparts of export_nodes/export_edges (opencrab/stores/_graph_protocol.py)
-    # -- the plain export_* methods use a 3/5-way OR predicate meant for pack
-    # export/fork, which would let a node outside the caller's scope through via
-    # source/source_id inference (design #147 §3.4b). Every backend implements
-    # the _scoped pair.
+    # -- the plain export_* methods also match on source (and source_id for
+    # nodes), which a caller can write, so they would let a node outside the
+    # caller's scope through (#147). Every backend implements the _scoped pair.
     try:
         # #895: the scope read is a store read too, so its failure gets the
         # same safe 500 body as the graph reads below (as in list_edges).
