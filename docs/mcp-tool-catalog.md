@@ -242,8 +242,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 | 결과의 자리 | 뜻 |
 |---|---|
 | 설치의 `created`, `updated`, `unchanged` | 새로 쓴 유형, 새 내용으로 고친 유형, 그대로인 유형 |
-| 설치의 `kept` | 손댔거나 이 팩이 쓰지 않은 파일이라 두었다. 유형마다 `path`와 새 내용과의 `diff`가 있다. 새 내용을 받으려면 그 파일 하나를 지우고 다시 설치한다 |
-| 제거의 `removed`, `kept` | 지운 유형, 손댄 파일이라 둔 유형과 그 `path`. `force=true`면 손댄 파일과 다른 팩이 쓴 파일도 지운다 |
+| 설치의 `kept` | 손댔거나 이 팩이 쓰지 않은 파일이라 두었다. 유형마다 `path`와 새 내용과의 `diff`가 있다. 읽거나 쓰지 못한 파일은 `diff` 대신 `reason`이 있고, 다른 유형은 그대로 처리한다. 새 내용을 받으려면 그 파일 하나를 지우고 다시 설치한다 |
+| 제거의 `removed`, `kept` | 지운 유형, 두었던 유형과 그 `path`와 `reason`. `force=true`면 손댄 파일도 지운다. 다른 팩의 이름이 적힌 파일은 늘 둔다 |
 | 제거의 `error`와 `nodes` | 그 유형으로 저장된 노드가 있어 아무것도 지우지 않았다. `force=true`면 지운다. 남은 노드는 읽을 수 있고 고칠 수 없다 |
 
 ## ontology_query 결과의 글과 팩 범위 (#1068)

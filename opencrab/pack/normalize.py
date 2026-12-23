@@ -25,6 +25,7 @@ from opencrab.pack.schema import (
     SPACE_DEFAULT_TYPE,
     absorb_legacy_top_level,
 )
+from opencrab.schemas.loader import installed_schema
 from opencrab.stores._graph_common import _valid_space
 
 # 저장소 밖의 적재 스크립트가 쓰는 이름이다(#1105).
@@ -288,12 +289,12 @@ def resolve_node_space_type(space: str, node_type: str) -> tuple[str, str]:
     재구현하면 게이트 통과가 적재 성공을 뜻하지 않게 되므로 양쪽이 이 함수를 공용한다.
 
     순서가 계약이다:
-      1. NODE_TYPE_OVERRIDE 명시 매핑이 최우선
-      2. 그 space 의 타입이 아니면 space 기반 fallback → skip 방지
+      1. 설치한 스키마 팩의 타입이면 NODE_TYPE_OVERRIDE 를 쓰지 않는다(#1088)
+      2. 그 밖에는 NODE_TYPE_OVERRIDE 명시 매핑이 먼저다
+      3. 그 space 의 타입이 아니면 space 기반 fallback → skip 방지
          (미등록 타입, 그리고 subject/Document 처럼 다른 space 전용인 타입)
-         설치한 스키마 팩의 타입은 선언한 space 에서 그대로 둔다(#1088).
     """
-    if node_type in NODE_TYPE_OVERRIDE:
+    if node_type in NODE_TYPE_OVERRIDE and installed_schema(node_type) is None:
         space, node_type = NODE_TYPE_OVERRIDE[node_type]
     if space_for_node_type(node_type) != space:
         return SPACE_DEFAULT_TYPE.get(space, (space, node_type))

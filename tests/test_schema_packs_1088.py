@@ -20,11 +20,13 @@ from opencrab.grammar.manifest import SPACES, space_for_node_type
 from opencrab.grammar.meanings import describe_meanings
 from opencrab.grammar.validator import describe_grammar, validate_node, validate_node_properties
 from opencrab.pack import load as pack_load
+from opencrab.pack.build import Pack
 from opencrab.pack.normalize import resolve_node_space_type
-from opencrab.pack.schema import SPACE_DEFAULT_TYPE
+from opencrab.pack.schema import NODE_TYPE_OVERRIDE, SPACE_DEFAULT_TYPE
 from opencrab.schemas import loader, pack_registry
 from opencrab.versions import fork as vfork
 from opencrab.versions.errors import VersionWriteError
+from tests import test_load_receipts as receipts
 from tests._version_env import batch, law_item
 from tests.test_grammar_meanings_1089 import with_stores
 from tests.test_issue644_rest_request_input import api, data_dir, rest  # noqa: F401 -- fixtures
@@ -36,7 +38,14 @@ from tests.test_versions_fork import env as versions  # noqa: F401 -- fixture
 from tests.test_versions_fork import fork
 
 PACKS = ("biomedical", "legal", "saas")
-DECLARED = {t: spec["space"] for name in PACKS for t, spec in pack_registry.get_pack(name)["type_specs"].items()}
+DECLARED = {
+    "Biomarker": "concept", "ClinicalTrial": "evidence", "Disease": "concept", "Drug": "concept", "Gene": "concept",
+    "Pathway": "concept",
+    "Clause": "evidence", "Contract": "resource", "Jurisdiction": "concept", "Obligation": "policy", "Party": "subject",
+    "Regulation": "policy",
+    "ChurnSignal": "outcome", "Feature": "resource", "PricingTier": "lever", "ProductEvent": "evidence",
+    "Subscription": "resource",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -71,7 +80,7 @@ def _accepted():
 
 
 def test_every_type_is_valid_only_after_the_install_and_only_in_its_space():
-    assert len(DECLARED) == sum(len(pack_registry.get_pack(name)["types"]) for name in PACKS)
+    assert sorted(DECLARED) == sorted(t for name in PACKS for t in pack_registry.get_pack(name)["types"])
     assert _accepted() == set()
     for name in PACKS:
         pack_registry.install_pack(name)
@@ -162,20 +171,22 @@ CONTRACT = {"space": "resource", "node_type": "Contract", "node_id": "c-1", "pro
 
 @with_stores
 def test_mcp_writes_reads_and_searches_the_type(env):  # noqa: F811
-    package = {"package_id": "p", "mission_id": "m", "run_id": "r", "nodes": [{**CONTRACT, "node_id": "c-3"}], "edges": []}
+    def package(space="resource"):
+        node = {**CONTRACT, "node_id": "c-3", "space": space}
+        return {"package_id": "p", "mission_id": "m", "run_id": "r", "nodes": [node], "edges": []}
 
     def answers(space="resource"):
         node = {**CONTRACT, "space": space}
         added = _call(env, "ontology_add_node", who=env.principal, **node, pack_id=PACK)
         ingested = _call(env, "pack_ingest", who=env.principal, pack_id=PACK, nodes=[{**node, "node_id": "c-2"}])
-        dry = _call(env, "harness_promotion_apply", who=env.principal, package=package, dry_run=True)
+        dry = _call(env, "harness_promotion_apply", who=env.principal, package=package(space), dry_run=True)
         return "error" not in added, ingested.get("added_nodes") == 1, not dry["errors"]
 
     assert answers() == (False, False, False)
     assert _call(env, "schema_pack_install", who=env.principal, name="legal")["created"]
-    assert answers("claim") == (False, False, True)
+    assert answers("claim") == (False, False, False)
     assert answers() == (True, True, True)
-    applied = _call(env, "harness_promotion_apply", who=env.principal, package=package, pack_id=PACK)
+    applied = _call(env, "harness_promotion_apply", who=env.principal, package=package(), pack_id=PACK)
     assert not applied["errors"], applied
     listed = _call(env, "ontology_list_nodes", who=env.principal, pack_id=PACK)["nodes"]
     assert {"c-1", "c-2", "c-3"} <= {n.get("id") or n.get("node_id") for n in listed if n["node_type"] == "Contract"}
@@ -203,6 +214,10 @@ def test_a_version_write_and_a_fork_ask_the_same_question(versions, home):  # no
     with pytest.raises(VersionWriteError):
         versions.direct(_versioned())
     pack_registry.install_pack("legal")
+    wrong = _versioned()
+    wrong["items"][0]["target"].update(space="claim", node_type="Claim", properties={"statement": "주장"})
+    with pytest.raises(VersionWriteError, match="not valid in space 'claim'"):
+        versions.direct(wrong)
     versions.direct(_versioned())
     versions.seed_node("c-1", node_type="Contract")
     copied = fork(versions, PACK)
@@ -244,15 +259,44 @@ def test_the_load_reports_changed_types_and_the_install_restores_them(load, caps
         assert "node types changed" not in capsys.readouterr().out
 
 
+def _ascii_jsonl(path, rows):
+    """짝 없는 서러게이트는 UTF-8로 쓸 수 없고 JSON의 이스케이프로만 들어온다."""
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
 @pytest.mark.parametrize("name", ["\ud800X", "\ud800:X", "가" * 90, "W" * 300, "W" * 5000, "a/b", 7, None])
 @pytest.mark.parametrize("mode", ["full", "incremental"])
-def test_a_malformed_type_name_does_not_stop_the_load(load, capsys, home, name, mode):  # noqa: F811
+def test_a_malformed_type_name_does_not_stop_the_load(load, capsys, home, monkeypatch, name, mode):  # noqa: F811
     home.mkdir(parents=True)  # 설치한 적이 있는 폴더에서는 긴 이름의 조회가 OSError다.
+    monkeypatch.setattr(receipts, "_write_jsonl", _ascii_jsonl)
     stored, _skipped, _failed = load.nodes([_node("c1", node_type=name), _node("a1")], mode=mode)
     assert stored >= 1 and _types(load)["a1"] == "Document"
     out = capsys.readouterr().out
     assert "node types changed (1)" in out and out.encode()
     assert not validate_node("resource", name).valid
+
+
+def test_the_summary_names_every_changed_type(load, capsys):  # noqa: F811
+    load.nodes([_node(f"n-{t}", space=space, node_type=t) for t, space in DECLARED.items()])
+    [line] = [line for line in capsys.readouterr().out.splitlines() if "node types changed (17)" in line]
+    assert all(f"{t} -> {SPACE_DEFAULT_TYPE[space][1]} x1" in line for t, space in DECLARED.items()), line
+    assert "other-kinds" not in line
+
+
+def test_an_installed_type_comes_before_the_override_table(packs, capsys):
+    assert resolve_node_space_type("resource", "Law") == NODE_TYPE_OVERRIDE["Law"] != ("resource", "Law")
+    built = Pack("law", "법령")
+    built.node("n1", "법", "Law", "concept")
+    built.validate()
+    assert "remap 함정" in capsys.readouterr().out
+    packs(types=["Law"], type_specs={"Law": {"space": "concept"}})
+    pack_registry.install_pack("demo")
+    assert resolve_node_space_type("concept", "Law") == ("concept", "Law")
+    built.validate()  # 빌드 검사도 적재기와 같은 판정이다.
+    assert "remap 함정" not in capsys.readouterr().out
+    pack_registry.uninstall_pack("demo")
+    assert resolve_node_space_type("resource", "Law") == NODE_TYPE_OVERRIDE["Law"]
 
 
 def test_a_full_load_keeps_and_counts_the_types(load, capsys):  # noqa: F811
@@ -426,9 +470,47 @@ def test_a_file_that_the_pack_does_not_own_stays(packs, home, how):
     before = path.read_bytes()
     assert list(_install()["kept"]) == ["Widget"]
     assert pack_registry.uninstall_pack("demo") == {
-        "pack": "demo", "removed": [], "kept": {"Widget": {"path": str(path)}}}
+        "pack": "demo", "removed": [],
+        "kept": {"Widget": {"path": str(path), "reason": "another pack" if how == "other pack" else "edited"}}}
     assert path.read_bytes() == before
-    assert pack_registry.uninstall_pack("demo", force=True)["removed"] == ["Widget"]
+    forced = pack_registry.uninstall_pack("demo", force=True, count_nodes=lambda _t: 1)
+    assert forced["removed"] == ([] if how == "other pack" else ["Widget"])
+    assert path.exists() is (how == "other pack")
+    if how == "other pack":
+        assert "error" not in pack_registry.uninstall_pack("demo", count_nodes=lambda _t: 1)
+
+
+@pytest.mark.parametrize("change", [lambda b: b[:-1], lambda b: b.replace(b"\n", b"\r\n"), lambda b: b"\xff" + b])
+def test_the_diff_shows_every_kind_of_edit(packs, home, change):
+    pack_registry.install_pack("demo")
+    path = home / "Widget.yaml"
+    path.write_bytes(change(path.read_bytes()))
+    assert _install()["kept"]["Widget"]["diff"]
+
+
+def test_a_file_that_cannot_be_used_does_not_stop_the_other_types(packs, home, monkeypatch):
+    packs(types=["Widget", "Gadget"], type_specs={"Widget": SPEC, "Gadget": SPEC})
+    (home / "Widget.yaml").mkdir(parents=True)  # 읽기가 OSError다.
+    kept = {"Widget": {"path": str(home / "Widget.yaml"), "reason": "IsADirectoryError"}}
+    assert _install() == _result(created=["Gadget"], kept=kept)
+    assert not validate_node("concept", "Widget").valid and validate_node("concept", "Gadget").valid
+    assert pack_registry.uninstall_pack("demo", force=True) == {"pack": "demo", "removed": ["Gadget"], "kept": kept}
+    (home / "Widget.yaml").rmdir()
+
+    real = os.replace
+    monkeypatch.setattr(os, "replace", lambda a, b: real(a, b) if b.stem == "Gadget" else real(home / "absent", b))
+    result = _install()
+    assert result["created"] == ["Gadget"] and result["kept"]["Widget"]["reason"] == "FileNotFoundError"
+    assert [p.name for p in home.iterdir()] == ["Gadget.yaml"]
+
+
+def test_the_install_writes_only_to_a_new_temporary_file(packs, home, tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("mine", encoding="utf-8")
+    home.mkdir(parents=True)
+    (home / ".Widget.tmp").symlink_to(outside)
+    assert _install() == _result(created=["Widget"])
+    assert outside.read_text(encoding="utf-8") == "mine" and (home / ".Widget.tmp").is_symlink()
 
 
 @with_stores
@@ -439,7 +521,7 @@ def test_an_uninstall_stops_while_nodes_use_the_types(env):  # noqa: F811
     call("schema_pack_install", name="legal")
     call("ontology_add_node", **CONTRACT, pack_id=PACK)
     refused = call("schema_pack_uninstall", name="legal")
-    assert refused["nodes"] == {"Contract": 1} and "error" in refused
+    assert refused["nodes"] == {"Contract": 1} and "error" in refused and refused["kept"] == {}
     assert validate_node("resource", "Contract").valid
     assert len(call("schema_pack_uninstall", name="legal", force=True)["removed"]) == 6
     assert "Contract" in json.dumps(call("ontology_get_node", node_id="c-1"))

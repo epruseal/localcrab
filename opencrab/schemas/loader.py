@@ -226,7 +226,7 @@ def installed_schema(node_type: Any) -> dict[str, Any] | None:
         return None
     try:
         schema = load_yaml_schema(installed_dir(), node_type)
-    except (yaml.YAMLError, UnicodeDecodeError):
+    except (yaml.YAMLError, UnicodeDecodeError, OSError):
         schema = {}
     if schema is None:
         return None

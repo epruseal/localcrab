@@ -3055,7 +3055,7 @@ def _print_changed_types(pack_name: str, changed: Counter) -> None:
     """유형을 바꿔 저장하려 한 노드를 원래 유형마다 센다(#1088)."""
     if not changed:
         return
-    shown = changed.most_common(8)
+    shown = changed.most_common(40)
     summary = "; ".join(
         f"{_safe_summary_token(old)} -> {_safe_summary_token(new)} x{count}" for (old, new), count in shown)
     if len(changed) > len(shown):
