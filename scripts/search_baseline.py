@@ -516,6 +516,9 @@ class NoGraph:
     def get_node_by_id_scoped(self, *_args: Any) -> None:
         return None
 
+    def edges_among_scoped(self, *_args: Any) -> list[dict[str, Any]]:
+        return []
+
 
 def _principal(user_id: str) -> Any:
     from opencrab.auth import Principal

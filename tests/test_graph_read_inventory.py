@@ -90,6 +90,9 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "_relation_rows"): (
         "exclude", "statement of _find_by_relations",
     ),
+    ("opencrab/stores/_sql_graph_base.py", "edges_among_scoped"): (
+        "exclude", "edges between the results of one query (#1151)",
+    ),
     ("opencrab/stores/_sql_graph_base.py", "_scope_id_pages"): (
         "exclude", "node ids of the scoped node and edge lists in key order (#995)",
     ),

@@ -1652,6 +1652,8 @@ class HybridQuery:
             ids += [m.get("node_id") for item in shown for m in (item.get(_FOLDED_MEMBERS) or [])]
             blocks = version.blocks(i for i in ids if is_revision(i))
 
+        links = self._result_links(merged[:limit], pack_ids, spaces, warnings)
+
         unread: set[str] = set()  # The revisions whose node gave no answer about its origin.
 
         def to_result(item: dict[str, Any]) -> QueryResult:
@@ -1734,7 +1736,7 @@ class HybridQuery:
                 score=item.get("rerank_score") or item.get("score", 0.0),
                 text=text,
                 metadata=metadata,
-                graph_context=item.get("graph_context"),
+                graph_context=links.get(node_id) or item.get("graph_context"),
                 # #61: only the flat-merge branch sets "raw_score" on the
                 # item dict. A reranked item has no single per-leg raw
                 # score, so this is None for use_rerank=True results.
@@ -1758,6 +1760,70 @@ class HybridQuery:
         if unread and self._graph.available:  # A closed store has its own line already.
             warnings.append(_leg_failure.revisions_unread(len(unread)))
         return QueryOutcome(results=results, warnings=warnings)
+
+    @observed("query.links")
+    def _result_links(
+        self, shown: list[dict[str, Any]], pack_ids: list[str], spaces: list[str] | None, warnings: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """The graph context of each result that has a stored edge to another result (#1151).
+
+        The graph leg drops a neighbour that another leg already found, and its edge too.
+        This runs after the rank is final, because the reranker reads ``graph_context``.
+        A folded result is a result here. A result without a context gets one edge: an edge
+        that no result shows yet comes first, then the heavier relation, then the edge to the
+        higher result. A context of the graph leg keeps its values. In both, ``more_edges``
+        counts the other edges of the node to results of this query.
+        """
+        items = [each for item in shown for each in (item, *(item.get(_FOLDED_MEMBERS) or []))]
+        ranks: dict[str, int] = {}
+        for item in items:
+            node_id = item.get("node_id")
+            if isinstance(node_id, str) and node_id and not is_revision(node_id):
+                ranks.setdefault(node_id, len(ranks))
+        if len(ranks) < 2 or not self._graph.available:
+            return {}
+        try:
+            edges = self._graph.edges_among_scoped(list(ranks), pack_ids, spaces)
+        except Exception as exc:
+            logger.warning("Reading the edges between the results failed: %s", type(exc).__name__)
+            warnings.append(_leg_failure.LINKS_FAILED)
+            return {}
+        by_node: dict[str, list[tuple[tuple[str, str, str], str, str]]] = {}
+        for edge in edges:
+            key = (edge["from_id"], edge["relation"], edge["to_id"])
+            by_node.setdefault(key[0], []).append((key, key[2], edge["from_type"]))
+            by_node.setdefault(key[2], []).append((key, key[0], edge["to_type"]))
+        given = {
+            (ends.get("from_id"), context.get("relation_type"), ends.get("to_id"))
+            for item in items if (context := item.get("graph_context")) and (ends := context.get("edge_endpoints"))
+        }
+        links: dict[str, dict[str, Any]] = {}
+        for item in items:
+            node_id = item.get("node_id")
+            own = by_node.get(node_id)
+            if not own:
+                continue
+            context = item.get("graph_context")
+            if context:
+                ends = context.get("edge_endpoints") or {}
+                key = (ends.get("from_id"), context.get("relation_type"), ends.get("to_id"))
+            else:
+                key, other, node_type = min(own, key=lambda entry: (
+                    entry[0] in given, -_EDGE_WEIGHTS.get(entry[0][1].upper(), _DEFAULT_EDGE_SCORE),
+                    ranks[entry[1]], entry[0],
+                ))
+                given.add(key)
+                context = {
+                    "anchor_id": other,
+                    "labels": [node_type],
+                    "relation_type": key[1],
+                    "relationship_types": [key[1]],
+                    "depth": 1,
+                    "edge_endpoints": {"from_id": key[0], "to_id": key[2]},
+                }
+            more = sum(entry[0] != key for entry in own)
+            links[node_id] = {**context, "more_edges": more} if more else context
+        return links
 
     def _tag_sessions(self, items: list[dict[str, Any]]) -> None:
         """Mark the results that hold versions of one session's text (#1152).
