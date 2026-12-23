@@ -26,7 +26,7 @@ def _wait_for_blocker(env, holder, waiter):
         if env.q('SELECT :holder=ANY(pg_blocking_pids(:waiter))', holder=holder, waiter=waiter) == [(True,)]:
             return
         threading.Event().wait(0.05)
-    pytest.fail('the second connection did not wait for the pack row')
+    pytest.fail('the second connection did not wait for the first')
 
 
 @pytest.mark.parametrize('existing', [False, True])
@@ -36,10 +36,11 @@ def test_pack_lock_order(db, existing, delete_first):  # noqa: F811
         db.record(batch(law_item('old')))
     locked, waiting, release = threading.Event(), threading.Event(), threading.Event()
     pids = {}
-    holder, waiter = ('FOR UPDATE', 'FOR SHARE') if delete_first else ('FOR SHARE', 'FOR UPDATE')
+    holder = 'FOR UPDATE' if delete_first else 'FOR NO KEY UPDATE'
 
     def before(conn, cursor, statement, parameters, context, many):
-        if 'SELECT incarnation FROM packs' in statement and statement.endswith(waiter):
+        # 두 쓰기는 팩 행보다 먼저 그래프 쓰기 잠금을 잡는다(#504). 나중에 온 쪽은 거기서 기다린다.
+        if statement.startswith('SELECT pg_advisory_xact_lock') and locked.is_set():
             pids['waiter'] = conn.connection.driver_connection.get_backend_pid()
             waiting.set()
 

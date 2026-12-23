@@ -148,7 +148,7 @@ class _Graph:
                         new_properties, new_space_id):
         return self._write(new_type, node_id, new_properties, new_space_id)
 
-    def upsert_edge(self, *args):  # noqa: ARG002
+    def upsert_edge(self, *args, **kwargs):  # noqa: ARG002
         if self.raise_exc is not None:
             raise self.raise_exc
         return self.edge_result

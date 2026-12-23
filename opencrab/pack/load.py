@@ -77,6 +77,7 @@ from opencrab.pack.normalize import (
     transform_node,
     with_chunk_space,
 )
+from opencrab.pack.ownership import get_pack, in_open_unit, record_pack_write
 from opencrab.pack.write_gate import (
     IdentityUnverifiableError,
     IdentityWriteRejectedError,
@@ -188,6 +189,10 @@ def _chunk_transaction(pg_uow, shared, sql=None):
 
 def _loader_shared_entry(sql, principal, pack_name, *, docs, graph=None, vec=None,
                          node_indexes=False, incremental=False):
+    pg_uow = getattr(sql, "_pg_uow", None)
+    if pg_uow is not None and pg_uow.active:
+        # 호출자가 연 단위다. 문서를 먼저 지우고 그래프 잠금을 나중에 잡지 않게 여기서 순서대로 잡는다(#504).
+        pg_uow.lock_pack(pack_name, graph=graph)
     stores = [docs, sql]
     if graph is not None:
         stores.append(graph)
@@ -223,6 +228,8 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
         return
     try:
         with _chunk_transaction(pg_uow, shared, sql):
+            if pg_uow is not None:
+                pg_uow.lock_pack(pack_name, graph=graph)
             if shared is not None:
                 shared.require_write_layout(node_indexes=node_indexes, docs=docs, graph=graph, vec=vec)
                 shared.validate_pack_writes({pack_name: incarnation})
@@ -237,6 +244,80 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
         if pg_uow is not None:
             raise _LoaderWriteAbort(exc) from exc
         raise
+
+
+def _other_owner_map(graph, docs, keys, pack_name) -> tuple[dict[str, set[str]], dict[tuple[str, str], str]]:
+    """노드 ``keys``((space, node_id))에 닿는 엣지와 그 노드 문서 가운데 다른 팩이 소유한 것(#504).
+
+    첫 값은 노드 id마다 엣지의 소유 팩이고 둘째 값은 노드 문서마다 소유 팩이다. ``docs``가 None이면 엣지만
+    본다. 지우기 전에 부른다.
+    """
+    edges: dict[str, set[str]] = {}
+    twins: dict[tuple[str, str], str] = {}
+    keys = set(keys)
+
+    def other(owner):
+        return isinstance(owner, str) and owner and owner != pack_name
+
+    for batch in _batched(sorted({node_id for _space, node_id in keys}), 250):
+        members = set(batch)
+        froms, from_params = _in_names("fid", batch)
+        tos, to_params = _in_names("tid", batch)
+        owner = graph._dialect.json_get_safe("properties", "pack_id")
+        for row in graph._fetch_all(
+            f"SELECT DISTINCT from_id, to_id, {owner} FROM {graph._table('graph_edges')} "
+            f"WHERE (from_id IN ({froms}) OR to_id IN ({tos})) AND {owner} <> :pack",
+            {**from_params, **to_params, "pack": pack_name}):
+            if other(row[2]):
+                for node_id in {row[0], row[1]} & members:
+                    edges.setdefault(node_id, set()).add(row[2])
+        if docs is None:
+            continue
+        # 기본 키가 (space, node_id)이므로 공간을 함께 준다. id만 주면 표 전체를 읽는다.
+        names, params = _in_names("nid", batch)
+        spaces, space_params = _in_names("spc", sorted({space for space, node_id in keys if node_id in members}))
+        owner = docs._dialect.json_get_safe("properties", "pack_id")
+        for row in docs._fetch_all(
+            f"SELECT space, node_id, {owner} AS owner FROM {docs._table('doc_nodes')} "
+            f"WHERE space IN ({spaces}) AND node_id IN ({names}) AND {owner} <> :pack",
+            {**params, **space_params, "pack": pack_name}):
+            key = (docs._row_get(row, "space"), docs._row_get(row, "node_id"))
+            if key in keys and other(docs._row_get(row, "owner")):
+                twins[key] = docs._row_get(row, "owner")
+    return edges, twins
+
+
+def _other_owners(graph, docs, keys, pack_name) -> list[str]:
+    """노드 ``keys``를 한 트랜잭션에서 지울 때 행을 잃는 다른 팩(#504)."""
+    edges, twins = _other_owner_map(graph, docs, keys, pack_name)
+    return sorted(set(twins.values()).union(*edges.values()))
+
+
+def _pack_rows(sql, pack_ids) -> list[dict[str, Any]]:
+    """등록된 팩의 등록부 행. 지우기 전에 읽어, 그사이 다시 만든 팩에 시각을 남기지 않게 한다(#504)."""
+    return [row for pack_id in sorted(pack_ids) if (row := get_pack(sql, pack_id)) is not None]
+
+
+def _read_for_times(sql, read, otherwise):
+    """다른 팩의 시각에만 쓰는 읽기. 열린 단위 밖에서 실패하면 경고만 남기고 삭제는 그대로 한다(#504)."""
+    if in_open_unit(sql):
+        return read()
+    try:
+        return read()
+    except Exception as exc:  # noqa: BLE001 -- 시각을 남기지 못해도 삭제를 막지 않는다
+        log.warning("다른 팩의 변경 시각을 남기지 못한다: %s", type(exc).__name__)
+        return otherwise
+
+
+def _delete_graph_node(graph, sql, pack_row, node_type, node_id) -> bool:
+    """노드와 닿는 엣지를 지우고, 내용이 줄어든 팩마다 시각을 남긴다(#504)."""
+    others = _read_for_times(sql, lambda: _pack_rows(
+        sql, _other_owners(graph, None, {(None, node_id)}, pack_row["pack_id"])), [])
+    deleted = graph.delete_node(node_type, node_id)
+    if deleted:
+        for row in (pack_row, *others):
+            record_pack_write(sql, row["pack_id"], ingested=False, row=row)
+    return deleted
 
 
 def _start_incarnation(builder, principal, pack_name) -> dict[str, str]:
@@ -1977,6 +2058,7 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
             raise RuntimeError("delete scope changed before mutation")
         if review is not None:
             review.before(conn, scope)
+        changed_packs = _other_owners(graph, docs, {(n[2], n[1]) for n in scope["nodes"]}, pack_name)
         # 판본 이력을 먼저 지운다(#808 계약 11.1절). 그 뒤 구성 행은 보호 대상이 아니다.
         from opencrab.versions.owned import delete_pack_versions
 
@@ -2052,6 +2134,8 @@ def _apply_single_file_delete(shared, sql, principal, pack_name, journal, graph,
         ).rowcount
         if changed != 1:
             raise RuntimeError("delete operation changed during transaction")
+        for changed in changed_packs if atomic or not any(result) else (pack_name, *changed_packs):
+            record_pack_write(sql, changed, ingested=False)
         if atomic:
             conn.execute("DELETE FROM pack_delete_active WHERE pack_id=? AND incarnation=?", (pack_name, journal["incarnation"]))
             if conn.execute("DELETE FROM packs WHERE pack_id=? AND incarnation=?", (pack_name, journal["incarnation"])).rowcount != 1:
@@ -2330,6 +2414,12 @@ def delete_pack(
             axes[name] = entry
             delete_journal.save_journal(data_dir, pack_name, journal, **({"timeout": lock_timeout} if lock_timeout is not None else {}))
 
+        def _removed(count: int | None, others=()) -> None:
+            # #504: 등록부 행이 남는 배치다. 지운 자리마다 남겨서 도중에 멈춘 삭제도 반영한다.
+            # None은 몇 개를 지웠는지 모르는 벡터 삭제다. 지웠을 수 있으므로 남긴다.
+            for changed in ([row] if count != 0 else []) + [r for r in other_rows if r["pack_id"] in others]:
+                record_pack_write(sql, changed["pack_id"], ingested=False, row=changed)
+
         # ── graph_nodes/node_twin_loop 공용 조회: pack_id == pack_name 인 노드 ──
         #
         # **레거시 `source` 폴백은 정확일치여야 한다.** `LIKE '%{pack}%'` 였을 때
@@ -2365,6 +2455,13 @@ def delete_pack(
             """,
             {"pack": pack_name},
         )
+
+        def _others():
+            edges, twins = _other_owner_map(
+                graph, docs, {(space, node_id) for _type, node_id, space in rows}, pack_name)
+            return edges, twins, _pack_rows(sql, set(twins.values()).union(*edges.values()))
+
+        edge_owners, twin_owners, other_rows = _read_for_times(sql, _others, ({}, {}, []))
 
         # ── 드리프트 감지용 라이브 카운트(PR #360 리뷰 지적 1) ──
         #
@@ -2510,11 +2607,16 @@ def delete_pack(
         # 설계 그대로다 — 구현 커밋(`2999bd8`)에서 누락됐던 것을 채운다.
         if not _axis_done("node_twin_loop") or rows:
             any_doc_failed = False
+            own_twins, losers = 0, set()
             for _node_type, node_id, space in rows:
                 try:
-                    docs.delete_node_doc(space, node_id)
+                    if docs.delete_node_doc(space, node_id):
+                        owner = twin_owners.get((space, node_id))
+                        own_twins += owner is None
+                        losers |= {owner} - {None}
                 except Exception:
                     any_doc_failed = True
+            _removed(own_twins, losers)
             _commit_axis(
                 "node_twin_loop",
                 {"done": not any_doc_failed, "clean": not any_doc_failed},
@@ -2530,6 +2632,7 @@ def delete_pack(
             chunk_vec_del, kind, vec_confirmed = _delete_pack_vectors(
                 pack_name, vec, vec_available
             )
+            _removed(chunk_vec_del)
             _commit_axis(
                 "vectors",
                 {"done": vec_confirmed, "clean": vec_confirmed, "count": chunk_vec_del},
@@ -2562,6 +2665,7 @@ def delete_pack(
                 f"DELETE FROM {docs._table('doc_nodes')} WHERE {dn_pack_pred}",
                 {"pack": pack_name},
             )
+            _removed(doc_node_extra_del)
 
             chunk_sql_del = 0
             if vectors_done:
@@ -2583,6 +2687,7 @@ def delete_pack(
                         raise RuntimeError("doc store lacks source-state delete boundary")
                     deleted = delete_sources(batch)
                     chunk_sql_del += deleted
+                    _removed(deleted)
             _commit_axis(
                 "doc_node_extra_and_sources",
                 {"done": vectors_done, "count": doc_node_extra_del + chunk_sql_del},
@@ -2609,6 +2714,7 @@ def delete_pack(
         ):
             any_graph_failed = False
             graph_deleted = 0
+            losers = set()
             for node_type, node_id, _space in rows:
                 # delete_node: 노드 + 관련 엣지 cascade. bool을 돌려준다
                 # (_sql_graph_base.py 4백엔드 통일 계약, "Returns True iff the node
@@ -2623,6 +2729,8 @@ def delete_pack(
                     log.warning("노드 삭제 오류(%s) %s/%s: %s", pack_name, node_type, node_id, exc)
                 if deleted:
                     graph_deleted += 1
+                    losers |= edge_owners.get(node_id, set())
+            _removed(graph_deleted, losers)
             node_del += graph_deleted
             _commit_axis("graph_nodes", {"done": not any_graph_failed, "count": graph_deleted})
         # elif _axis_done("graph_nodes"): 이미 done 인 축은 이번 호출에서 아무
@@ -3325,6 +3433,8 @@ def load_nodes_incremental(
             try:
                 with write_unit():
                     ok_del = docs.delete_node_doc(other_space, node_id)
+                    if ok_del:
+                        record_pack_write(sql, pack_name, ingested=False, row=pack_row)
             except Exception as exc:
                 cleanup_err += 1
                 if shared is not None:
@@ -3353,7 +3463,7 @@ def load_nodes_incremental(
     if sql is None:
         raise ValueError(
             "load_nodes_incremental: sql은 필수다(팩 소유권 인가, #424)")
-    authorize(sql, principal, pack_name)
+    pack_row = authorize(sql, principal, pack_name)
     check_data_dir(sql, graph, docs, vec)
     required = [graph, docs, sql]
     if vec is not None:
@@ -3683,7 +3793,7 @@ def load_nodes_incremental(
                     # 새 행이 저장된 뒤에만 구 타입 행을 지운다.
                     try:
                         with write_unit():
-                            graph.delete_node(stale_typed[0], node_id)
+                            _delete_graph_node(graph, sql, pack_row, stale_typed[0], node_id)
                     except Exception as exc:
                         # R3(#142 재리뷰): 즉시 신호 — 이 실패는 warning 만 남기고
                         # err 미계수였다. live_pack_state 는 node_id 로 collapse
@@ -3710,6 +3820,7 @@ def load_nodes_incremental(
                             with write_unit():
                                 if docs.delete_node_doc(stale_typed[1], node_id):
                                     already_deleted_spaces = frozenset({stale_typed[1]})
+                                    record_pack_write(sql, pack_name, ingested=False, row=pack_row)
                         except Exception as exc:
                             cleanup_err += 1
                             if shared is not None:
@@ -3840,7 +3951,7 @@ def load_nodes_incremental(
         for stale_type in types - {file_type}:
             try:
                 with write_unit():
-                    graph.delete_node(stale_type, node_id)
+                    _delete_graph_node(graph, sql, pack_row, stale_type, node_id)
             except Exception as exc:
                 cleanup_err += 1
                 if shared is not None:
@@ -4089,7 +4200,7 @@ def load_chunks(
     # 소유자 검사는 `vec.available` 단락보다 **앞**이다. 뒤에 두면 벡터 없는
     # 배포에서 비소유자 호출이 거부 대신 "0건 성공" 으로 보인다 — 거부 여부가
     # 배포 형태에 좌우돼선 안 된다.
-    authorize(sql, principal, pack_name)
+    pack_row = authorize(sql, principal, pack_name)
     check_data_dir(sql, docs, vec)
     ok = err = 0
     # #671: 벡터와 doc 저장소가 같은 SharedSqliteFile을 나눠 쓰면 한 트랜잭션으로 쓴다.
@@ -4113,6 +4224,10 @@ def load_chunks(
     def write_unit():
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
                                   docs=docs, vec=vec, pg_uow=pg_uow)
+
+    def ingested():
+        record_pack_write(sql, pack_name, ingested=True, row=pack_row)
+
     seen_ids: set[str]  = set()   # 중복 청크 ID dedup
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
@@ -4136,6 +4251,7 @@ def load_chunks(
                 with write_unit():
                     vec.upsert_precomputed([txt], [meta], [sid], [vector])
                     docs.upsert_source(sid, txt, meta)
+                    ingested()
             except Exception as exc_unit:
                 err += 1
                 if shared is not None:
@@ -4147,6 +4263,7 @@ def load_chunks(
             return True
         try:
             vec.upsert_texts(texts=[txt], ids=[sid], metadatas=[meta])
+            ingested()
         except Exception as exc2:
             err += 1
             log.warning("청크 개별 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc2)
@@ -4190,6 +4307,7 @@ def load_chunks(
                     vec.upsert_precomputed(b_texts, b_metas, b_ids, vectors)
                     for sid, txt, meta in zip(b_ids, b_texts, b_metas):
                         docs.upsert_source(sid, txt, meta)
+                    ingested()
             except Exception as exc:
                 if shared is not None:
                     log.warning("청크 배치 롤백(%s) reason=batch_write_failed", pack_name)
@@ -4202,6 +4320,7 @@ def load_chunks(
         else:
             try:
                 vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
+                ingested()
             except Exception as exc:
                 # 배치 실패 시 건별 재시도 (1건 결함이 배치 전체를 날리지 않게)
                 log.warning("청크 배치 오류(%s), 건별 재시도: %s", pack_name, exc)
@@ -4304,7 +4423,7 @@ def load_chunks_incremental(
     """
     require_live_data("load_chunks_incremental")
     principal = _require_bound_principal()
-    authorize(sql, principal, pack_name)
+    pack_row = authorize(sql, principal, pack_name)
     check_data_dir(sql, docs, vec)
     c_new = c_txt = c_meta = c_same = err = 0
     reserved_skips = 0  # #808 계약 10.3절: 예약 id 청크는 쓰지 않고 센다
@@ -4323,6 +4442,10 @@ def load_chunks_incremental(
     def write_unit():
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
                                   docs=docs, vec=vec, pg_uow=pg_uow)
+
+    def ingested():
+        record_pack_write(sql, pack_name, ingested=True, row=pack_row)
+
     seen_ids: set[str]  = set()   # 중복 청크 ID dedup
     bypack_ids: set[str] = set()
     b_texts: list[str]  = []
@@ -4358,6 +4481,7 @@ def load_chunks_incremental(
                 with write_unit():
                     vec.upsert_precomputed([txt], [meta], [sid], [vector])
                     docs.upsert_source(sid, txt, meta)
+                    ingested()
             except Exception as exc:
                 err += 1
                 if shared is not None:
@@ -4372,6 +4496,7 @@ def load_chunks_incremental(
             return
         try:
             vec.upsert_texts(texts=[txt], ids=[sid], metadatas=[meta])
+            ingested()
         except Exception as exc2:
             err += 1
             log.warning("청크 개별 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc2)
@@ -4415,6 +4540,7 @@ def load_chunks_incremental(
                     vec.upsert_precomputed(b_texts, b_metas, b_ids, vectors)
                     for sid, txt, meta in zip(b_ids, b_texts, b_metas):
                         docs.upsert_source(sid, txt, meta)
+                    ingested()
             except Exception as exc:
                 if shared is not None:
                     log.warning("증분 청크 배치 롤백(%s) reason=batch_write_failed", pack_name)
@@ -4432,6 +4558,7 @@ def load_chunks_incremental(
             return
         try:
             vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
+            ingested()
         except Exception as exc:
             # 배치 실패 시 건별 재시도 (1건 결함이 배치 전체를 날리지 않게)
             log.warning("청크 배치 오류(%s), 건별 재시도: %s", pack_name, exc)
@@ -4492,6 +4619,7 @@ def load_chunks_incremental(
                     with (write_unit() if atomic else contextlib.nullcontext()):
                         updated = _vec_meta_update(vec, chunk_id, meta, pack_name)
                         if updated:
+                            ingested()  # 원자 단위가 아니면 아래 원문 쓰기가 실패해도 벡터는 이미 바뀌었다.
                             state_reader = getattr(docs, "read_source_state_exact", None)
                             metadata_rewriter = getattr(docs, "rewrite_source_metadata", None)
                             if not (callable(state_reader) and callable(metadata_rewriter)):
@@ -4977,7 +5105,7 @@ def incremental_finalize(
     """
     require_live_data("incremental_finalize")
     principal = _require_bound_principal()
-    authorize(sql, principal, pack_name)
+    pack_row = authorize(sql, principal, pack_name)
     check_data_dir(sql, graph, docs, vec)
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, graph=graph, vec=vec, node_indexes=True)
@@ -4985,6 +5113,11 @@ def incremental_finalize(
     def write_unit():
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
                                   docs=docs, graph=graph, vec=vec, node_indexes=True)
+
+    def removed(count):
+        # None은 저장소가 지운 수를 알리지 않은 것이다. 지웠을 수 있으므로 남긴다.
+        if count != 0:
+            record_pack_write(sql, pack_name, ingested=False, row=pack_row)
 
     _require_sql_hooks(graph, _GRAPH_SQL_HOOKS, "graph 스토어")
     _require_sql_hooks(docs, _DOC_SQL_HOOKS, "doc 스토어")
@@ -5154,6 +5287,7 @@ def incremental_finalize(
             try:
                 with write_unit():
                     ok_del = docs.delete_node_doc(space, node_id)
+                    removed(ok_del)
             except Exception as exc:
                 doc_failed.add(node_id)
                 delete_failed += 1
@@ -5223,6 +5357,7 @@ def incremental_finalize(
                         if owned_only:
                             requested = owned_vectors(batch)
                         deleted = vec.delete(requested, pack_id=pack_name) if requested else 0
+                        removed(deleted)
                 except Exception as exc:
                     if shared is None:
                         vec_failed.update(requested)
@@ -5233,6 +5368,7 @@ def incremental_finalize(
                             with write_unit():
                                 own = owned_vectors([sid]) if owned_only else [sid]
                                 deleted = vec.delete(own, pack_id=pack_name) if own else 0
+                                removed(deleted)
                         except Exception:
                             vec_failed.add(sid)
                             log.warning("벡터 삭제 오류(%s) %s reason=vector_delete_failed", pack_name, sid)
@@ -5256,13 +5392,15 @@ def incremental_finalize(
         else:
             for batch in _batched(vec_orphans):
                 try:
-                    count_orphans(vec.delete(batch, pack_id=pack_name))
+                    deleted = vec.delete(batch, pack_id=pack_name)
+                    count_orphans(deleted)
+                    removed(deleted)
                 except Exception as exc:
                     vec_failed.update(batch)
                     log.warning("벡터 고아 삭제 오류(%s): %s", pack_name, exc)
             try:
                 if vec_del_ids:
-                    vec.delete(vec_del_ids, pack_id=pack_name)
+                    removed(vec.delete(vec_del_ids, pack_id=pack_name))
             except Exception as exc:
                 vec_failed.update(vec_del_ids)
                 log.warning("청크 벡터 삭제 오류(%s): %s", pack_name, exc)
@@ -5291,7 +5429,7 @@ def incremental_finalize(
                     incident = {tuple(row) for row in shared.connection().execute(
                         "SELECT from_id, relation, to_id FROM main.graph_edges WHERE from_id=? OR to_id=?",
                         (node_id, node_id))}
-                deleted = graph.delete_node(node_type, node_id)
+                deleted = _delete_graph_node(graph, sql, pack_row, node_type, node_id)
             if deleted and shared is not None:
                 cascaded_edges.update(incident)
         except Exception as exc:
@@ -5323,6 +5461,7 @@ def incremental_finalize(
                 raise RuntimeError("doc store lacks source-state delete boundary")
             with write_unit():
                 deleted_sources = delete_sources(batch)
+                removed(deleted_sources)
             chunk_del += deleted_sources
         except Exception as exc:
             if shared is None:
@@ -5333,6 +5472,7 @@ def incremental_finalize(
                 try:
                     with write_unit():
                         deleted_sources = delete_sources([sid])
+                        removed(deleted_sources)
                     chunk_del += deleted_sources
                 except Exception:
                     delete_failed += 1
@@ -5372,6 +5512,7 @@ def incremental_finalize(
             # that already removed the row without double-counting it.
             with write_unit():
                 deleted_edge = graph.delete_edge(f_id, r, t_id, owner_pack_id=pack_name)
+                removed(deleted_edge)
                 if shared is not None and not deleted_edge:
                     absent = shared.connection().execute(
                         "SELECT 1 FROM main.graph_edges WHERE from_id=? AND relation=? AND to_id=?",

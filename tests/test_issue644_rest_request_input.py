@@ -296,7 +296,7 @@ def test_every_api_body_passes_the_shared_check(rest):  # noqa: F811
             validators = [getattr(m, "func", None) for m in getattr(hint, "__metadata__", ())]
             assert (
                 isinstance(hint, type) and issubclass(hint, module.ApiRequest)
-            ) or module._reject_lone_surrogates in validators, (path, name)
+            ) or module._check_body in validators, (path, name)
             checked.add(path)
     assert checked == {
         "/api/ingest", "/api/query", "/api/impact", "/api/nodes", "/api/edges", "/api/versions",

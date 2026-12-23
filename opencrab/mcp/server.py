@@ -153,6 +153,10 @@ class MCPServer:
         except json.JSONDecodeError as exc:
             logger.error("Parse error: %s", exc)
             return self._error_response(None, PARSE_ERROR, f"Parse error: {exc}")
+        except RecursionError:
+            # #1010: the decoder recurses. One such line must not end the server.
+            logger.error("Parse error: the request is nested too deep")
+            return self._error_response(None, PARSE_ERROR, "Parse error: nested too deep")
 
         return self.handle_request(request)
 

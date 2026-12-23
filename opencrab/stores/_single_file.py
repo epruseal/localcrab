@@ -134,8 +134,8 @@ def packs_layout(found: str | None) -> str | None:
     """``packs``의 저장 DDL을 쓰기 배치로 분류한다. 받지 않는 배치이면 None이다.
 
     보호 표 가운데 packs만 ALTER ADD COLUMN 이관 이력이 있다(#769). 그래서 열 순서는 보지 않는다. 판본 설치가
-    더하는 구성 세대 열(#809 계약 9.2절)은 있어도 없어도 받는다. 그 밖의 추가 열은 받지 않는다. 쓰기 배치
-    대조와 판본 설치(#866)가 이 판정을 함께 쓴다.
+    더하는 구성 세대 열(#809 계약 9.2절)과 주입 시각 열(#504)은 있어도 없어도 받는다. 그 밖의 추가 열은 받지
+    않는다. 쓰기 배치 대조와 판본 설치(#866)가 이 판정을 함께 쓴다.
     """
     from opencrab.stores.sql_store import _TABLES_SQL_SQLITE
     from opencrab.versions.schema import MEMBER_GEN_COLUMN
@@ -143,11 +143,13 @@ def packs_layout(found: str | None) -> str | None:
     if found is None:
         return None
     ddl = next(d for d in _TABLES_SQL_SQLITE if d.split()[1:6] == ["TABLE", "IF", "NOT", "EXISTS", "packs"])
-    base = ddl.rstrip().removesuffix(")") + ", incarnation TEXT"
-    if _schema_matches("packs", "table", found, f"{base}, {MEMBER_GEN_COLUMN})", any_column_order=True):
-        return PACKS_WITH_MEMBER_GEN
-    if _schema_matches("packs", "table", found, base + ")", any_column_order=True):
-        return PACKS_WITHOUT_MEMBER_GEN
+    current = ddl.rstrip().removesuffix(")") + ", incarnation TEXT"
+    before_504 = re.sub(r",\s*ingested_at\s+TEXT", "", current)
+    for base in (current, before_504):
+        if _schema_matches("packs", "table", found, f"{base}, {MEMBER_GEN_COLUMN})", any_column_order=True):
+            return PACKS_WITH_MEMBER_GEN
+        if _schema_matches("packs", "table", found, base + ")", any_column_order=True):
+            return PACKS_WITHOUT_MEMBER_GEN
     return None
 
 
@@ -498,7 +500,7 @@ REFUSED_PACK_CHANGED = "pack_changed"
 REFUSED_GRAPH_UNAVAILABLE = "graph_unavailable"
 
 
-def refused_field(exc: PackWriteRejectedError) -> dict[str, str]:
+def refused_field(exc: Exception) -> dict[str, str]:
     """실패 영수증에 더할 필드. 팩 상태 때문이 아닌 거부에는 없다."""
     return {"refused": REFUSED_PACK_CHANGED} if isinstance(exc, PackStateChangedError) else {}
 

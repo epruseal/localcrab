@@ -150,7 +150,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/versions/pg_delete.py', '_history', 'vector_sql'): ('7af99fb8197046f9', 'untouched: 판본 이력과 적재 기록만 지운다.'),
     ('opencrab/versions/pg_delete.py', 'delete', 'vector_sql'): ('84eaed76c6cb94f4', 'checked: 소유 확인 뒤 트랜잭션 삭제 표식을 두고 판본과 구성 행을 지운다.'),
     ('opencrab/versions/pg_write.py', '_build', 'vector_sql'): ('5eaa37a74a2316ec', 'untouched: 적재 빌드만 기록한다.'),
-    ('opencrab/versions/pg_write.py', 'incarnation', 'vector_sql'): ('a6493525ba5fc25c', 'untouched: 팩 세대를 읽고 잠근다.'),
+    ('opencrab/versions/pg_write.py', 'incarnation', 'vector_sql'): ('0272d8769d603665', 'untouched: 팩 세대를 읽고 잠근다.'),
     ('opencrab/versions/pg_write.py', 'writing', 'vector_sql'): ('891d93694a84a2c4', 'untouched: 기록 시계 행을 잠근다.'),
     ('opencrab/versions/pg_schema.py', '_rows', 'vector_sql'): ('5a85728cf8e77e74', 'untouched: 스키마 판정에 필요한 카탈로그와 기록 상태를 읽는다.'),
     ('opencrab/versions/pg_schema.py', 'install', 'vector_sql'): ('c274a1f28c854f77', 'untouched: 판본 객체를 만들고 기록 순번 0과 시계를 초기화한다.'),

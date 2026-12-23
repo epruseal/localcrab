@@ -41,6 +41,16 @@ docs/mcp-protocol-compat.md). `tool_search` 는 그 위의 보조 discovery 표�
 - 검색 대상은 MCP 도구 카탈로그뿐이다. content/schema pack 의 탐색은 전용 도구
   (`content_pack_list`, `schema_pack_list`)가 담당한다.
 
+## content_pack_list의 소유 여부와 시각 (#504)
+
+팩마다 기존 세 키(`pack_id`, `node_count`, `title`) 뒤에 네 키를 더한다. 인자와 정렬은 그대로다.
+
+- `is_owner`: 부른 사용자가 소유자인지. 소유자의 식별자는 내지 않는다.
+- `created_at`, `ingested_at`, `updated_at`: `YYYY-MM-DDTHH:MM:SSZ` 형식의 UTC. 모르면 `null`이다.
+
+뜻과 기록 시점은 `docs/pack-contract-layer.md`의 "팩의 소유 여부와 세 시각"에 있다.
+재현: `pytest tests/test_pack_dates.py tests/test_content_pack_list_query.py -q`.
+
 ## ontology_versions (#840, #809 R1)
 
 판본 행을 시간 좌표로 읽는 READ 도구다. 계약은 `docs/issue-809-point-in-time-query.md`
@@ -174,7 +184,7 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
   객체다. 상태 코드는 입력 오류 400, 상태 충돌 409(`version_precondition_required`,
   `version_state_conflict`, `pack_write_rejected` 등), 쓰기 불가 503, 예상 밖
   실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다. 계량은 확정한
-  묶음(`seq`가 있는 응답)만 남긴다. JSON 문법 오류가 있는 본문과 고립 서러게이트가 든 본문은 묶음 검증
+  묶음(`seq`가 있는 응답)만 남긴다. JSON 문법 오류가 있는 본문, 고립 서러게이트가 든 본문, 100단계보다 깊이 중첩한 본문은 묶음 검증
   전에 422로 끝나고 `detail`이 오류 목록이다(#678, `docs/ARCHITECTURE.md` 16절).
 - CLI `opencrab versions record --input PATH|- [--dry-run]`: 결과를 JSON 한 줄로 낸다. 거부와 예상 밖
   실패는 종료 코드 1이다. `record`와 `load`는 로컬 사용자가 없거나 비활성이면 `principal_required`를 낸다.

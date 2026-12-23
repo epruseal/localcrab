@@ -20,6 +20,7 @@
 14. [1.4.0에서 2.0.0으로 올리기](#14-140에서-200으로-올리기)
 15. [원문 변경 기록과 옛 코드로 되돌리기](#15-원문-변경-기록과-옛-코드로-되돌리기)
 16. [문서 팩 색인](#16-문서-팩-색인)
+17. [팩 주입 시각 열과 옛 코드로 되돌리기](#17-팩-주입-시각-열과-옛-코드로-되돌리기)
 
 ## 1. 버전 규칙
 
@@ -58,7 +59,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 0.1.0 | 다섯 파일 배치(`STORAGE_MODE=local`): `graph.db`, `doc_store.db`, `vectors.db`, `opencrab.db`, `billing.db`와 `write.lock`. 벡터가 Chroma이면 `chroma/` 디렉터리가 `vectors.db`를 대신한다. PostgreSQL 통합(`STORAGE_MODE=pg`)과 docker 혼합(`STORAGE_MODE=docker`)도 같은 버전의 배치다 | `VECTOR_BACKEND`, `STORAGE_MODE` |
 | 1.0.0 | 위 배치 전부와 단일 파일 배치. 단일 파일 배치는 root 디렉터리 하나에 `single.db`와 `billing.db`가 있다. 기본은 꺼짐이다 | `SINGLE_SQLITE_FILE`(root 안 `single.db`의 절대 경로) |
 | 1.4.0 | 위 배치 전부와 판본 배치. 단일 SQLite 파일이나 PostgreSQL에 선택 설치하는 판본 표와 보호 트리거, 판본 읽기와 쓰기 도구, `opencrab versions` 명령, 시점 검색 인자(#839~#882). `opencrab versions install` 계획의 `schema_state`로 판정한다. 구조는 [ARCHITECTURE 14절](./ARCHITECTURE.md#14-판본-저장-구조와-켜짐-판정-839882) | 기본은 꺼짐이다. [11절](#11-판본-쓰기-켜기)과 [12절](#12-postgresql-판본-설치와-복원) 참고 |
-| 2.0.0 | `STORAGE_MODE`는 `local`(SQLite 다섯 파일이나 단일 파일)과 `pg`(PostgreSQL)뿐이다. `docker`(Neo4j, MongoDB, Chroma HTTP, PostgreSQL)와 `kuzu` 배치, 벡터가 Chroma인 배치(`chroma/`)를 지웠다. 남은 두 배치의 파일과 표는 1.4.0과 같다 | 지운 값은 시작할 때 거부한다. [14절](#14-140에서-200으로-올리기) |
+| 2.0.0 | `STORAGE_MODE`는 `local`(SQLite 다섯 파일이나 단일 파일)과 `pg`(PostgreSQL)뿐이다. `docker`(Neo4j, MongoDB, Chroma HTTP, PostgreSQL)와 `kuzu` 배치, 벡터가 Chroma인 배치(`chroma/`)를 지웠다. 남은 두 배치의 파일과 표는 1.4.0과 같고 `packs`에 열 `ingested_at`이 더 있다([17절](#17-팩-주입-시각-열과-옛-코드로-되돌리기)) | 지운 값은 시작할 때 거부한다. [14절](#14-140에서-200으로-올리기) |
 
 0.1.0 표기 아래에는 여러 커밋이 있었다. 이 표는 배치의 종류만 가른다. 같은 0.1.0 안의 개별 변경(예: 등록부 복구, 백필)은 각 이슈 문서가 다룬다.
 
@@ -89,6 +90,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 1.4.0에서 2.0.0 | 코드와 설정값. 남은 배치는 그대로 | 14 |
 | 원문 변경 기록과 옛 코드로 되돌리기 | SQLite 문서 저장소의 표 하나와 트리거 셋. 명령 없이 첫 원문 저장이 만든다 | 15 |
 | 문서 팩 색인 | 문서 저장소의 선택 색인 셋. 새 팩을 만드는 호출의 시간을 줄인다 | 16 |
+| 팩 주입 시각 열 | 팩 등록부의 열 하나. 명령 없이 새 코드가 저장소를 열 때 더한다 | 17 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -542,26 +544,30 @@ opencrab status
 
 ### REST 호출자가 확인할 것
 
-예전에 200이던 요청 가운데 아래 요청은 이제 실패로 답한다. 저장된 쓰기의 응답은 그대로다. 상태 코드의 전체 표는 [ARCHITECTURE 15절](./ARCHITECTURE.md#15-rest-쓰기의-상태-코드-927-948-952), 입력 규칙은 [ARCHITECTURE 16절](./ARCHITECTURE.md#16-rest-요청-본문의-입력-오류-644-678)에 있다.
+예전에 200이던 요청 가운데 아래 요청은 이제 실패로 답한다. 저장된 쓰기의 응답은 그대로다. 상태 코드의 전체 표는 [ARCHITECTURE 15절](./ARCHITECTURE.md#15-rest-쓰기의-상태-코드-927-948-952), 입력 규칙은 [ARCHITECTURE 16절](./ARCHITECTURE.md#16-rest-요청-본문의-입력-오류-644-678-1010)에 있다.
 
 | 요청 | 이제 받는 답 | 호출자가 할 일 |
 |---|---|---|
 | 모델에 없는 필드가 있다 | 422. `loc`이 필드 이름을 담는다 | 그 필드를 뺀다. 예전에는 조용히 버렸으므로 결과는 같다 |
 | 본문의 키나 값에 고립 서러게이트가 있다 | 422. 예전에는 자리에 따라 저장되거나 500이었다 | 짝이 없는 서러게이트를 빼거나 U+FFFD로 바꾼다 |
 | `POST /api/ingest`의 `metadata`에 `NaN`이나 `Infinity`가 있다 | 422 | 그 값을 빼거나 `null`이나 문자열로 바꾼다 |
+| 본문이 100단계보다 깊이 중첩됐다 | 422. JSON 해석기가 읽지 못할 만큼 깊으면 400이다. 예전에는 원문과 엣지가 950단계 근처까지 200이었다. 노드는 250단계 근처까지 200이었고, 그보다 깊으면 저장한 뒤 500이었다 | 속성을 얕게 바꾸거나 깊은 값을 JSON 문자열로 넣는다 |
+| 문서나 벡터 저장소가 PostgreSQL이고 `POST /api/ingest`의 `metadata`에 NUL(U+0000)이 있다 | 422 | NUL을 뺀다 |
 | 그래프가 노드나 엣지 쓰기를, 또는 어느 저장소도 원문을 확인하지 않았다 | 409, 500이나 503. `detail`은 `error`와 `stores`가 있는 객체다 | 2xx만 저장으로 본다. `stores`를 읽던 코드는 실패일 때 `detail.stores`를 읽는다 |
 
-아래 두 거부는 예전에도 저장하지 않았고 이제 상태 코드와 본문이 다르다.
+아래 거부는 예전에도 저장하지 않았고 이제 상태 코드와 본문이 다르다.
 
 | 거부 | 1.4.0의 답 | 이제 받는 답 |
 |---|---|---|
 | 삭제 대기이거나 쓰는 동안 새 세대로 바뀐 팩의 쓰기 | 200과 영수증. 저장소 상태만 실패를 알렸다. 기본 팩이 삭제 대기인 원문은 500 | 409. `detail`은 `error`와 `stores`가 있는 객체다 |
+| 삭제 대기인 팩의 공개 범위 변경 | 500. 본문이 없다 | 409. `detail`은 `error`와 `stores`가 있는 객체다 |
 | 소유자를 읽을 수 없는 id의 쓰기 | 422. `detail`은 문자열이다 | 503. `detail`은 `error`와 `stores`가 있는 객체다 |
 
-첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 둘째 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다.
+첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 소유자를 읽을 수 없는 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다.
 
 ### MCP 호출자가 확인할 것
 
+- 도구 인자를 100단계보다 깊이 중첩하면 저장하지 않고 이유가 있는 오류를 돌려준다(#1010). 예전에는 950단계 근처까지 저장했다.
 - `pack_ingest`와 `pack_create`의 `text_ingested`는 이제 저장소가 본문을 확인했을 때만 true다(#1011). 1.4.0은 저장을 시도하기만 해도 true였다. 새로 false가 되는 결과는 모두 전에도 `status: "partial"`이었다. 뜻은 [MCP 문서](./mcp-protocol-compat.md#pack_ingest의-text_ingested와-refused)에 있다.
 - `pack_ingest`의 partial 결과에 `refused`가 더 있을 수 있다. `retryable`과 `reject_codes`는 그대로다.
 - `ontology_add_edge`와 `pack_ingest`의 엣지 식별 충돌은 예외 형 이름 대신 `edge identity conflict: (<출발 id>, <관계>, <도착 id>)`를 담아 알린다(#993). 형 이름으로 충돌을 가리던 코드는 이 문구를 본다.
@@ -641,3 +647,24 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_sources_source ON doc_sources ((
 ```
 
 검증: `pytest tests/test_issue920_leftover_pack_id.py -k documented_indexes`가 위 SQLite 문장을 실행하고 확인 조회가 표를 끝까지 읽지 않는지 본다.
+
+## 17. 팩 주입 시각 열과 옛 코드로 되돌리기
+
+팩 등록부 `packs`에 null을 받는 열 `ingested_at`을 더한다(#504). 이관 명령은 없다. 새 코드가 저장소를 처음 열 때 열이 없으면 `ALTER TABLE ... ADD COLUMN`을 한 번 실행한다. 팩 행의 값을 다시 계산하지 않는다. 있던 팩의 값은 비어 있고, 그 팩에 다음에 내용을 넣을 때 채워진다. 값의 뜻은 [팩 계약 문서](./pack-contract-layer.md#팩의-소유-여부와-세-시각-504)에 있다.
+
+- 사전 조건: 데이터 백업이 있다. 다섯 파일 배치는 `opencrab.db`, 단일 파일 배치는 `single.db`, PostgreSQL은 등록부가 있는 DB다.
+- 정지 범위: 저장소를 여는 서비스, 작업자, 타이머와 CLI를 모두 새 코드로 바꾼다. 열이 생긴 뒤에 옛 코드가 남아 있으면 단일 SQLite의 적재와 판본 쓰기가 `unsupported single SQLite object: packs`로 거부된다. 읽기와 단건 쓰기는 그대로 된다.
+- 명령: 서비스를 새 코드로 다시 시작한다.
+- 검증: 아래 문장이 `ingested_at`을 낸다. 팩에 노드 하나를 쓴 뒤 `content_pack_list`에서 그 팩의 `ingested_at`이 지금으로 바뀐다.
+
+```sql
+SELECT name FROM pragma_table_info('packs') WHERE name = 'ingested_at';
+```
+
+- 롤백: 저장소를 여는 프로세스를 모두 멈추고, 옛 코드를 시작하기 전에 열을 지운다. 지운 주입 시각은 되살릴 수 없다. 새 코드가 하나라도 남아 있으면 다음에 저장소를 열 때 열을 다시 만든다. 열이 든 백업을 복원해 옛 코드로 여는 경우도 같다. PostgreSQL은 옛 코드도 이 열을 무시하므로 지우지 않아도 된다.
+
+```sql
+ALTER TABLE packs DROP COLUMN ingested_at;
+```
+
+재현 명령: `pytest tests/test_pack_dates.py -k "column or layout" -q`.

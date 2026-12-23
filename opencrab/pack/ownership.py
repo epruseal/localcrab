@@ -30,11 +30,12 @@ from __future__ import annotations
 import logging
 import re
 import secrets
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from opencrab.common.timefmt import utc_seconds
 from opencrab.pack.fork_remap import NODE_ID_COLUMN_LIMIT
 from opencrab.stores._pg_data_dir import pack_write
 
@@ -59,7 +60,7 @@ PACK_STATUSES = (PACK_STATUS_CREATING, PACK_STATUS_PARTIAL, PACK_STATUS_READY)
 
 _SELECT_COLS = (
     "pack_id, owner_id, visibility, title, description, forked_from, "
-    "is_default, status, created_at, updated_at"
+    "is_default, status, created_at, updated_at, ingested_at"
 )
 
 
@@ -171,7 +172,95 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
         "status": row[7],
         "created_at": str(row[8]) if row[8] is not None else None,
         "updated_at": str(row[9]) if row[9] is not None else None,
+        "ingested_at": str(row[10]) if row[10] is not None else None,
     }
+
+
+def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
+    """Return the owner flag and the three times that every pack list shows (#504).
+
+    ``ingested_at`` is the last write that put content in. ``updated_at`` is the last change of
+    any kind: content in, content out, status or visibility. The id of the owner is not here,
+    because a list also shows public packs of other users.
+    """
+    return {
+        "is_owner": row["owner_id"] == user_id,
+        "created_at": utc_seconds(row["created_at"]),
+        "ingested_at": utc_seconds(row["ingested_at"]),
+        "updated_at": utc_seconds(row["updated_at"]),
+    }
+
+
+def _pack_write_statement(sqlite: bool, ingested: bool, same: Iterable[str]) -> str:
+    columns = ("updated_at", "ingested_at") if ingested else ("updated_at",)
+    if sqlite:
+        sets = ", ".join(f"{c} = datetime('now')" for c in columns)
+        stale = " OR ".join(f"{c} IS NOT datetime('now')" for c in columns)
+    else:
+        # now() is the start of the transaction. A transaction that started earlier can get
+        # the row later, so the value must not go back.
+        sets = ", ".join(f"{c} = GREATEST({c}, now())" for c in columns)
+        stale = " OR ".join(
+            f"COALESCE(date_trunc('second', {c}) < date_trunc('second', now()), TRUE)" for c in columns
+        )
+    where = f"pack_id = :pid AND ({stale})"
+    for column in same:
+        cast = column == "created_at" and not sqlite
+        where += f" AND {column} = " + (f"CAST(:{column} AS timestamptz)" if cast else f":{column}")
+    return f"UPDATE packs SET {sets} WHERE {where}"
+
+
+def in_open_unit(sql: Any) -> bool:
+    """Does an open unit of work take the next write of this SQL store?"""
+    shared, uow = getattr(sql, "shared_file", None), getattr(sql, "_pg_uow", None)
+    return bool((shared is not None and shared.in_unit_of_work) or (uow is not None and uow.active))
+
+
+def record_pack_write(
+    sql: Any, pack_id: str, *, ingested: bool, row: dict[str, Any] | None = None,
+    fork: tuple[str, str] | None = None, conn: Any = None,
+) -> None:
+    """Record that content of ``pack_id`` changed (#504). Call it after the store writes succeed.
+
+    ``ingested`` is True for a write that put content in and False for a delete. A second write
+    in the same second changes no row.
+
+    - ``conn``: the sqlite3 connection of an open write transaction, for a caller without a SQL store.
+    - In an open unit of work the change joins that transaction, and an error propagates.
+    - Without a unit, the content is already stored. An error is then only a log line. ``row`` is the
+      registry row that authorized the write: if the pack was deleted and made again in between, the
+      ``created_at`` differs and the new pack is not changed.
+    - ``fork``: the owner and the source pack of an open fork reservation. ``pack.fork`` knows them
+      without a read. Only a ``creating`` row of the same fork is changed.
+    """
+    same: dict[str, Any] = {}
+    if row is not None and row["created_at"] is not None:
+        same["created_at"] = row["created_at"]
+    if fork is not None:
+        same.update(owner_id=fork[0], forked_from=fork[1], status=PACK_STATUS_CREATING)
+    params = {"pid": pack_id, **same}
+    shared = getattr(sql, "shared_file", None)
+    if conn is None and shared is not None and shared.in_unit_of_work:
+        conn = shared.connection()
+    if conn is not None:
+        conn.execute(_pack_write_statement(True, ingested, same), params)
+        return
+
+    from sqlalchemy import text
+
+    uow = getattr(sql, "_pg_uow", None)
+    if uow is not None and uow.active:
+        with uow.connection(write=True) as pg_conn:
+            pg_conn.execute(text(_pack_write_statement(False, ingested, same)), params)
+        return
+    try:
+        from opencrab.execution._sql import is_sqlite, write_connection
+
+        # PostgreSQL: the content write passed the same check of the data directory (#947).
+        with write_connection(sql) if is_sqlite(sql) else pack_write(sql._engine) as own_conn:
+            own_conn.execute(text(_pack_write_statement(is_sqlite(sql), ingested, same)), params)
+    except Exception as exc:  # noqa: BLE001 -- the content write already succeeded
+        logger.warning("pack write time was not recorded: %s", type(exc).__name__)
 
 
 def get_pack(sql: Any, pack_id: str) -> dict[str, Any] | None:
