@@ -309,8 +309,10 @@ def test_a_source_without_a_pack_stays_in_the_single_file(dep, monkeypatch):
     assert dep.graph.get_nodes_by_id(source_id) == [] and dep.vec.get_by_id(source_id) is None
 
 
-@pytest.mark.parametrize("name", ["documents", "nodes", "vectors", "policies"])
-def test_a_failed_store_changes_the_exit_code(dep, monkeypatch, name):
+@pytest.mark.parametrize(("name", "line"), [
+    ("documents", "Ingested: 0/"), ("nodes", "Nodes: 0 ok"), ("vectors", "Ingested: 0/"), ("policies", "Policy seed failed"),
+])
+def test_a_failed_store_changes_the_exit_code(dep, monkeypatch, name, line):
     def fail(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("injected")
 
@@ -318,7 +320,7 @@ def test_a_failed_store_changes_the_exit_code(dep, monkeypatch, name):
                       "vectors": (dep.embedder, "before"), "policies": (dep.sql, "set_policy")}[name]
     monkeypatch.setattr(target, method, fail)
     code, out = dep.seed(monkeypatch)
-    assert code == 3 and "Seed incomplete" in out and "Seed complete!" not in out, out
+    assert code == 3 and line in out and "Seed incomplete" in out and "Seed complete!" not in out, out
 
 
 @pytest.mark.parametrize("dep", ["five"], indirect=True)
