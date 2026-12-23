@@ -10,9 +10,9 @@ WHAT THIS DOES: copy of the document, SQL, and vector stores,
 widening TEXT-JSON columns to JSONB and TEXT timestamps to TIMESTAMPTZ. Graph
 selection is inspection-only. NO
 re-embedding - the vector table's raw
-float32 vectors are copied as-is from the source sqlite-vec (vec0) table via
-``vec_to_json(embedding)`` (a lossless text serialisation Postgres accepts
-directly as a ``vector`` literal). If the source vec0 table has an
+float32 vectors are copied as-is from the source sqlite-vec (vec0) table. The
+script writes each stored float with enough digits to restore the same float32
+(``vec_to_json`` rounds to six decimals, so it is not used). If the source vec0 table has an
 ``embedding_bit`` column (VECTOR_ANN=binary backfill,
 scripts/migrate_add_binary_quantization.py), it is IGNORED — PgVectorStore
 has no binary 2-stage path (its HNSW index already serves global search at
@@ -89,6 +89,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import array
 import contextlib
 import json
 import os
@@ -169,7 +170,9 @@ def _hold_single_source(settings: Any, path: str) -> Iterator[None]:
     from opencrab.stores.factory import hold_single_file
 
     source = settings.model_copy(update={"storage_mode": "sqlite", "vector_backend": "", "single_sqlite_file": path})
-    with hold_single_file(source.at_folder(os.path.dirname(path))):
+    with hold_single_file(source.at_folder(os.path.dirname(path))) as shared:
+        if shared is None or shared.db_path != path:  # 판별한 뒤에 되돌리기가 시작되었다.
+            raise RuntimeError("the data directory changed its layout; run the same command again")
         _held_single = path
         try:
             with contextlib.closing(_sqlite_conn(path)) as conn:
@@ -186,11 +189,10 @@ def _check_single_source(conn: sqlite3.Connection, root: Path) -> None:
         _require_no_delete_journals,
     )
     from opencrab.versions.errors import VersionMigrationUnsupportedError
-    from opencrab.versions.schema import TABLES
+    from opencrab.versions.schema import tables_present
 
     # #808 10.4: 판본 표를 모르는 도구는 판본 이력을 조용히 버리지 않는다.
-    names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if names.intersection(TABLES):
+    if tables_present(conn):
         raise VersionMigrationUnsupportedError("the source has version tables; this tool does not copy them")
     # 끝나지 않은 삭제는 일부만 지운 팩을 남긴다. 백업과 같은 조건으로 거부한다.
     try:
@@ -261,13 +263,13 @@ def _pg_count(pg_conn: Any, text: Any, table: str) -> int:
 
 
 def _sqlite_table_names(db_path: str) -> set[str]:
-    """Real (non-internal) table names in a SQLite file."""
+    """Real (non-internal) table names in a SQLite file, in lower case as SQLite compares them."""
     conn = _sqlite_conn(db_path)
     try:
         rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     finally:
         conn.close()
-    return {r[0] for r in rows if not r[0].startswith("sqlite_")}
+    return {r[0].lower() for r in rows if not r[0].startswith("sqlite_")}
 
 
 # ---------------------------------------------------------------------------
@@ -574,7 +576,7 @@ def migrate_sql(
         reject_version_tables(engine)
     with contextlib.closing(_sqlite_conn(db_path)) as src:
         return _migrate_sql(src, _sqlite_table_names(db_path), engine, pg_url, batch, limit, dry_run,
-                            allow_target_only_auth)
+                            allow_target_only_auth, single=db_path == _held_single)
 
 
 def _migrate_sql(
@@ -586,6 +588,7 @@ def _migrate_sql(
     limit: int | None,
     dry_run: bool,
     allow_target_only_auth: bool,
+    single: bool,
 ) -> dict[str, int | None]:
     from sqlalchemy import text
 
@@ -647,7 +650,7 @@ def _migrate_sql(
     ts_cols: dict[str, set[str]] = {}
     for spec in present_specs:
         src_cols = mt.sqlite_columns(src, spec.name)
-        if spec.name == "packs" and "single_file_metadata" in source_tables:
+        if single and spec.name == "packs":
             src_cols.remove("incarnation")  # 단일 파일의 쓰기 보호가 만드는 값이다. PostgreSQL에는 이 열이 없다.
         dst_cols, booleans, timestamps = mt.pg_typed_columns(engine, spec.name)
         cols = mt.resolve_columns(spec, src_cols, dst_cols)
@@ -769,6 +772,11 @@ def migrate_vector(
         return _migrate_vector(src, engine, src_table, dst_table, dim, ef_search, batch, limit, dry_run)
 
 
+def _vector_text(blob: bytes) -> str:
+    """A pgvector literal that restores the same float32 values."""
+    return "[" + ",".join(map(repr, array.array("f", blob))) + "]"
+
+
 def _migrate_vector(
     src: sqlite3.Connection,
     engine: Any,
@@ -822,13 +830,13 @@ def _migrate_vector(
             cur = raw.cursor()
             for rows in _fetch_batches(
                 src,
-                f"SELECT node_id, pack_id, vec_to_json(embedding) AS embedding, document, metadata"
+                f"SELECT node_id, pack_id, embedding, document, metadata"
                 f" FROM {src_table}",
                 batch,
                 limit,
             ):
                 values = [
-                    (r["node_id"], r["pack_id"], r["embedding"], r["document"], r["metadata"] or "{}")
+                    (r["node_id"], r["pack_id"], _vector_text(r["embedding"]), r["document"], r["metadata"] or "{}")
                     for r in rows
                 ]
                 execute_values(
@@ -920,8 +928,14 @@ def _main(cleanup: contextlib.ExitStack) -> int:
     data_dir = args.data_dir or settings.local_data_dir
     given = {"graph": args.graph_db, "doc": args.doc_db, "sql": args.sql_db, "vector": args.vector_db}
     only = {s.strip() for s in args.only.split(",") if s.strip()}
-    # 고른 원본의 경로를 모두 따로 주었으면 폴더의 배치는 원본과 상관이 없다.
-    single = "" if all(given.get(kind) for kind in only & given.keys()) else _single_source(data_dir)
+    if not only or only - given.keys():
+        ap.error("--only takes graph, doc, sql and vector")
+    try:
+        # 고른 원본의 경로를 모두 따로 주었으면 폴더의 배치는 원본과 상관이 없다.
+        single = "" if all(given[kind] for kind in only) else _single_source(data_dir)
+    except RuntimeError as exc:
+        print(f"! {exc}")
+        return 2
     graph_db = args.graph_db or single or os.path.join(data_dir, "graph.db")
     doc_db = args.doc_db or single or os.path.join(data_dir, "doc_store.db")
     sql_db = args.sql_db or single or os.path.join(data_dir, "opencrab.db")
@@ -934,7 +948,7 @@ def _main(cleanup: contextlib.ExitStack) -> int:
     from opencrab.stores._single_file import reject_unmanaged_single_file
 
     sources = {"graph": graph_db, "doc": doc_db, "sql": sql_db, "vector": vector_db}
-    for kind in only & sources.keys():
+    for kind in only:
         if sources[kind] != single:
             reject_unmanaged_single_file(sources[kind])
     # Reject graph apply before target construction or credential probes.
@@ -943,6 +957,11 @@ def _main(cleanup: contextlib.ExitStack) -> int:
     if "graph" in only and not args.dry_run:
         raise GraphMigrationFixtureOnlyError("graph apply is fixture-only")
     _check_ident(args.pg_schema, "pg-schema")
+    # 따로 준 경로가 틀렸거나 폴더에 원본이 하나도 없으면, 옮기지 않은 것을 성공으로 알리지 않는다.
+    absent = [sources[kind] for kind in sorted(only) if not os.path.exists(sources[kind])]
+    if len(absent) == len(only) or any(given[kind] in absent for kind in only):
+        print(f"! source not found: {', '.join(absent)}")
+        return 2
     if single:
         try:
             cleanup.enter_context(_hold_single_source(settings, single))

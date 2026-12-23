@@ -337,15 +337,11 @@ class TestForwardMainGuard:
         assert "no such table" not in out.lower()
         assert "guard could not run" in out
 
-    def test_missing_sql_db_file_is_not_an_error(
+    def test_a_given_file_that_does_not_exist_is_refused(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
     ) -> None:
-        """A source file that does not exist is not an error. Replaces the old
-        unit test against the now-removed fwd._auth_tables_present helper
-        (which returned [] for a missing path); the equivalent behaviour is
-        now that main() itself exits 0 -- migrate_sql short-circuits before
-        touching SQLStore or PostgreSQL when os.path.exists(db_path) is
-        False, so this needs no --dry-run and no live PostgreSQL."""
+        """#973: a run that copies nothing must not report success. main() refuses
+        before it opens PostgreSQL, so this needs no --dry-run and no live server."""
         missing = str(tmp_path / "does_not_exist.db")
         monkeypatch.setattr(
             sys,
@@ -362,8 +358,8 @@ class TestForwardMainGuard:
         )
         rc = fwd.main()
         out = capsys.readouterr().out
-        assert rc == 0
-        assert "source not found, skipping" in out
+        assert rc == 2
+        assert "source not found" in out and "RESULT" not in out
 
     def test_post144_db_migrates_without_flag(
         self, post144_db: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture

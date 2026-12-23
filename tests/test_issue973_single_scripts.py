@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import struct
 import sys
 import uuid
 from contextlib import closing
@@ -105,18 +106,23 @@ def no_target(monkeypatch):
     real = sqlalchemy.create_engine
 
     def refuse(url, *args, **kwargs):
-        assert str(url).startswith("sqlite"), "the target was opened"
+        if not str(url).startswith("sqlite"):
+            pytest.fail("the target was opened")  # 스크립트가 잡는 Exception이 아니다.
         return real(url, *args, **kwargs)
 
     monkeypatch.setattr(sqlalchemy, "create_engine", refuse)
 
 
-def assert_free(folder: Path) -> None:
-    """수명 잠금이 풀려 있다. 가져오기의 되돌리기처럼 혼자 써야 하는 명령이 바로 잡는다."""
+def alone(folder: Path):
+    """가져오기의 되돌리기처럼 혼자 써야 하는 명령이 잡는 수명 잠금."""
     from opencrab.locking import file_lock
 
+    return file_lock("single.db.lifetime.lock", data_dir=str(folder), timeout=0)
+
+
+def assert_free(folder: Path) -> None:
     assert to_pg._held_single is None
-    with file_lock("single.db.lifetime.lock", data_dir=str(folder), timeout=0):
+    with alone(folder):
         pass
 
 
@@ -129,6 +135,7 @@ def assert_free(folder: Path) -> None:
 def test_one_file_moves_the_same_rows_as_the_five_files(five, database, monkeypatch, mode, capsys) -> None:  # noqa: F811
     from opencrab.auth import get_local_user, verify_token
     from opencrab.stores import factory
+    from opencrab.stores.pg_doc_store import PgDocStore
 
     stores = _make_four(settings_for(five.folder))
     try:
@@ -143,11 +150,19 @@ def test_one_file_moves_the_same_rows_as_the_five_files(five, database, monkeypa
     assert migrate(monkeypatch, *apply, "--pg-url", dsn, "--pg-schema", before) == 0
     want = moved(database, before)
     assert all(want.values()) and len(want) == len(COPIED) + 1, want
+    [(text,)] = database.run(f'SELECT embedding::text FROM "{before}"."{settings_for(five.folder).embed_collection}"')
+    with closing(to_pg._vec_sqlite_conn(str(five.folder / "vectors.db"))) as conn:
+        [[stored]] = conn.execute("SELECT embedding FROM vectors_kure")
+    assert struct.pack("4f", *map(float, text.strip("[]").split(","))) == stored  # float32 그대로다.
 
     assert command("--apply")[0] == 0
+    # SQLite는 표 이름의 대소문자를 가리지 않는다.
+    edit(five.folder, "ALTER TABLE impact_records RENAME TO moved_aside", "ALTER TABLE moved_aside RENAME TO IMPACT_RECORDS")
     source = tables([five.folder / "single.db"])
     after, dsn = database()
-    monkeypatch.setenv("STORAGE_MODE", mode)  # 먼저 설정을 바꿔도 원본은 이 폴더의 SQLite다.
+    if mode == "pg":  # 먼저 설정을 바꿔도 원본은 이 폴더의 SQLite다.
+        monkeypatch.setenv("STORAGE_MODE", "pg")
+        monkeypatch.setenv("VECTOR_BACKEND", "pgvector")
     for _ in range(2):  # 다시 실행해도 같다.
         assert migrate(monkeypatch, *apply, "--pg-url", dsn, "--pg-schema", after) == 0
         assert moved(database, after) == want
@@ -157,10 +172,12 @@ def test_one_file_moves_the_same_rows_as_the_five_files(five, database, monkeypa
 
     # 같은 폴더를 PostgreSQL 설정으로 쓴다.
     cfg = settings_for(five.folder, STORAGE_MODE="pg", POSTGRES_URL=dsn)
-    made = [factory.make_sql_store(cfg), factory.make_vector_store(cfg)]
+    # factory의 문서 저장소는 public 스키마를 쓴다. 시험은 옮긴 스키마를 연다.
+    made = [factory.make_sql_store(cfg), factory.make_vector_store(cfg), PgDocStore(factory._get_pg_engine(dsn), schema=after)]
     try:
         assert get_local_user(made[0]).user_id == five.owner and verify_token(made[0], five.token).user_id == five.owner
         assert [hit["id"] for hit in made[1].query("vector text one", n_results=3)] == ["v1"]
+        assert made[2].get_source("src1")["text"] == "source text one"
     finally:
         _close_all(made)
         factory._get_pg_engine(dsn).dispose()
@@ -168,7 +185,7 @@ def test_one_file_moves_the_same_rows_as_the_five_files(five, database, monkeypa
 
 def test_the_same_column_in_the_five_files_is_not_dropped(five, database, monkeypatch, capsys) -> None:  # noqa: F811
     """``packs.incarnation``은 단일 파일에서만 뜻이 정해진 열이다."""
-    edit(five.folder, "ALTER TABLE packs ADD COLUMN incarnation TEXT", name="opencrab.db")
+    edit(five.folder, "ALTER TABLE packs ADD COLUMN incarnation TEXT", "CREATE TABLE single_file_metadata (x)", name="opencrab.db")
     name, dsn = database()
     assert migrate(monkeypatch, "--data-dir", str(five.folder), "--only", "sql", "--pg-url", dsn) == 1
     assert "exist only in the source" in capsys.readouterr().out
@@ -240,8 +257,9 @@ def test_an_old_vector_file_outside_the_folder_is_not_the_source(new, monkeypatc
     assert script.main() == 3
     # 대장이 손상된 폴더에서도 남은 파일로 넘어가지 않는다.
     (new / "ledger.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="single SQLite root"):
-        migrate(monkeypatch, "--only", "vector", "--dry-run")
+    capsys.readouterr()
+    assert migrate(monkeypatch, "--only", "vector", "--dry-run") == 2
+    assert "single SQLite root" in capsys.readouterr().out
     monkeypatch.setattr(sys, "argv", quantize)
     assert script.main() == 3
     assert vectors.read_bytes() == before
@@ -253,6 +271,7 @@ _ACTIVE = ("INSERT INTO pack_delete_active(pack_id, incarnation, operation_id, s
            "SELECT pack_id, incarnation, 'op', 'stable' FROM packs")
 REFUSED = {
     "versions": (("CREATE TABLE version_sources (x)",), "version_migration_unsupported"),
+    "versions-in-capitals": (("CREATE TABLE RECORD_TX (x)",), "version_migration_unsupported"),
     "pending-delete": ((_OPERATION,), "삭제 흔적"),
     "active-delete": ((_OPERATION, _ACTIVE), "active deletion"),
     "lost-table": (("DROP TABLE doc_sources",), "doc_sources"),
@@ -295,6 +314,62 @@ def test_a_stopped_delete_journal_is_refused_and_a_finished_delete_is_not(five, 
     assert "delete-pack-journals" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("args", [
+    ("--data-dir", "{root}", "--only", "sql,vector", "--vector-db", "{root}-none/vectors.db"),
+    ("--data-dir", "{root}/single.db", "--only", "doc,sql,vector"),
+    ("--data-dir", "{root}/none", "--only", "doc,sql,vector"),
+    ("--data-dir", "{root}", "--only", "docs,vectors"),
+    ("--data-dir", "{root}", "--only", ""),
+])
+def test_a_run_that_would_copy_nothing_is_not_a_success(five, monkeypatch, no_target, args, capsys) -> None:  # noqa: F811
+    assert command("--apply")[0] == 0
+    try:
+        code = migrate(monkeypatch, *(arg.format(root=five.folder) for arg in args), "--verify")
+    except SystemExit as exc:
+        code = exc.code
+    assert code == 2 and "RESULT" not in capsys.readouterr().out
+
+
+def test_the_lifetime_lock_is_held_while_the_source_is_read(five, monkeypatch, no_target) -> None:  # noqa: F811
+    assert command("--apply")[0] == 0
+    real, tried = to_pg.inspect_graph_source, []
+
+    def read(path):
+        with pytest.raises(TimeoutError), alone(five.folder):
+            pass
+        tried.append(path)
+        return real(path)
+
+    monkeypatch.setattr(to_pg, "inspect_graph_source", read)
+    assert migrate(monkeypatch, "--dry-run") == 0 and len(tried) == 1
+    assert_free(five.folder)
+
+
+def test_a_folder_that_changes_after_it_was_found_is_not_read(five, monkeypatch, no_target, capsys) -> None:  # noqa: F811
+    from opencrab.stores import _single_layout
+
+    assert command("--apply")[0] == 0
+    real = to_pg._single_source
+
+    def found(folder):
+        path = real(folder)
+        monkeypatch.setattr(_single_layout, "detected_single_file", lambda _folder: "")  # 되돌리기가 시작되었다.
+        return path
+
+    monkeypatch.setattr(to_pg, "_single_source", found)
+    assert migrate(monkeypatch, "--dry-run") == 2
+    assert "changed its layout" in capsys.readouterr().out
+
+
+def test_the_folder_does_not_matter_when_every_file_is_given(five, monkeypatch, no_target, tmp_path) -> None:  # noqa: F811
+    damaged = tmp_path / "damaged"
+    damaged.mkdir()
+    (damaged / "ledger.json").write_text("{}", encoding="utf-8")
+    where = ("--data-dir", str(damaged), "--doc-db", str(five.folder / "doc_store.db"), "--dry-run")
+    assert migrate(monkeypatch, *where, "--only", "doc") == 0
+    assert migrate(monkeypatch, *where, "--only", "doc,sql") == 2
+
+
 def test_a_file_of_another_root_is_refused(five, monkeypatch, no_target, tmp_path) -> None:  # noqa: F811
     assert command("--apply")[0] == 0
     empty = tmp_path / "empty"
@@ -322,6 +397,7 @@ def test_the_reconcile_script_only_diagnoses_one_file(five, tmp_path, capsys, mo
     before = schema(five.folder)
     where = ["--local-data-dir", str(five.folder)]
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))  # 인자의 폴더와 환경의 폴더가 다르다.
+    monkeypatch.setenv("SINGLE_SQLITE_FILE", str(tmp_path / "single.db"))
     assert script.main(where) == script.EXIT_OK
     capsys.readouterr()
     assert script.main([*where, "--apply", "--backup-to", str(tmp_path / "set")]) == script.EXIT_REJECTED

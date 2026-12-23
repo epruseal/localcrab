@@ -482,9 +482,9 @@ opencrab serve
 ```
 
 - **재임베딩 불필요** — sqlite-vec 표준이 이미 KURE(1024d)이므로 `vectors.db`의 raw
-  float 벡터를 `vec_to_json`으로 읽어 그대로 pgvector에 복사한다.
-- 스크립트는 원본 SQLite에 쓰는 문을 보내지 않는다. 연결을 읽기 전용으로 열지는
-  않으므로 WAL 모드 파일에는 곁파일이 생길 수 있다. 이 스크립트에는 `--backup-to`
+  float32 값을 읽어 같은 값으로 되살아나는 자릿수로 pgvector에 복사한다. #973 전에는 `vec_to_json`이
+  소수점 아래 여섯 자리로 반올림했다.
+- 스크립트는 원본 SQLite에 쓰는 문을 보내지 않는다. WAL 모드 파일에는 곁파일이 생길 수 있다. 이 스크립트에는 `--backup-to`
   옵션이 없다. 이관 전 백업은 `python -m opencrab.stores.backup --to <경로>`로 한다.
   `--verify`로 이관 후 행수 대조.
 - 재실행: 표마다 다르다. 자연 키가 있는 SQL 표는 행수가 같아도 매번 upsert하고, 벡터, `doc_nodes`, `audit_log`는 행수가 같고 0보다 크면 건너뛰며 `doc_sources`는 건너뛰지 않는다. 상세는 [마이그레이션 7절](./migrations.md#7-sqlite에서-postgresql로).

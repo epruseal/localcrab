@@ -636,7 +636,8 @@ def _settings(args: argparse.Namespace) -> Any:
     storage_mode = args.storage_mode or ("pg" if args.pg_url else "sqlite")
     kwargs: dict[str, Any] = {"STORAGE_MODE": storage_mode}
     if args.local_data_dir:
-        kwargs["LOCAL_DATA_DIR"] = args.local_data_dir
+        # 인자의 폴더가 환경의 SINGLE_SQLITE_FILE보다 먼저다. 배치는 그 폴더에서 찾는다.
+        kwargs.update(LOCAL_DATA_DIR=args.local_data_dir, SINGLE_SQLITE_FILE="")
     if args.pg_url:
         kwargs["POSTGRES_URL"] = args.pg_url
     settings = Settings(**kwargs)

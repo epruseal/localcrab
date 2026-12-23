@@ -140,13 +140,13 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    folders: list[str] = []
+    folder = ""
     if args.db_path is None or args.table is None or args.dim is None:
         from opencrab.config import get_settings
 
         settings = get_settings()
         if args.db_path is None:
-            folders.append(settings.local_data_dir)  # 벡터 파일은 폴더 밖에 있을 수 있다.
+            folder = settings.local_data_dir  # 벡터 파일은 폴더 밖에 있을 수 있다.
             args.db_path = os.path.join(
                 settings.local_data_dir, settings.vector_db_file
             )
@@ -158,12 +158,19 @@ def main() -> int:
     print(f"# target db    : {args.db_path}")
     print(f"# table / dim  : {args.table} / {args.dim}")
 
-    from opencrab.stores._single_file import reject_root_of, reject_single_root
+    from opencrab.stores._single_file import (
+        UnreadableFolderError,
+        reject_root_of,
+        reject_single_root,
+    )
 
     try:
         reject_root_of(args.db_path)
-        for folder in folders:
+        if folder:
             reject_single_root(folder)
+    except UnreadableFolderError as exc:
+        print(f"! {exc}")
+        return 3
     except RuntimeError:
         print("! this tool rebuilds the vector file of the five-file layout only; the data folder is a single SQLite root")
         return 3
