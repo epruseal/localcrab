@@ -83,6 +83,7 @@ from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import is_single_file
 from opencrab.stores._sql_dialect import SQLITE, SqlDialect, json_valid_expr
 from opencrab.stores._vector_base import slot_owner
+from opencrab.stores.sqlite_vec_store import pack_rows_from
 from opencrab.versions.owned import is_reserved as is_reserved_id
 
 # 로거 이름은 `__name__` 이다. 이관 전에는 호출자 스크립트 파일명으로 고정돼 있었는데
@@ -809,7 +810,7 @@ def _live_vec_ids(
     kind, handle, table = backend if backend is not None else _vec_backend(vec)
     if kind == "sql":
         for (node_id,) in handle.execute(
-            f"SELECT node_id FROM {table} WHERE pack_id = ?", (pack_name,)
+            f"SELECT node_id {pack_rows_from(handle, table)}", (pack_name,)
         ).fetchall():
             vec_ids.add(node_id)
     elif kind == "sqlalchemy":
@@ -1108,7 +1109,7 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
         kind, handle, table = _vec_backend(vec)
         if kind == "sql":
             v = handle.execute(
-                f"SELECT COUNT(*) FROM {table} WHERE pack_id = ?", (pack_name,)
+                f"SELECT COUNT(*) {pack_rows_from(handle, table)}", (pack_name,)
             ).fetchone()[0]
         elif kind == "sqlalchemy":
             from sqlalchemy import text as _sa_text
@@ -1657,7 +1658,7 @@ def _single_file_delete_scope(conn, pack_name, graph, docs, vec, *, atomic=False
         if not isinstance(owner, str) or owner != pack_name:
             raise RuntimeError("delete source owner differs")
     vectors = [tuple(row) for row in conn.execute(
-        f"SELECT node_id FROM {vec._table} WHERE pack_id=?", (pack_name,)
+        f"SELECT node_id {pack_rows_from(conn, vec._table)}", (pack_name,)
     ).fetchall()]
     return {"nodes": nodes, "edges": list(edges), "doc_twins": list(twins),
             "doc_extras": list(extras), "sources": sources, "vectors": vectors}
@@ -1725,6 +1726,7 @@ def _independent_single_file_delete_keys(conn, pack_name, vec, *, atomic=False):
             owner = None
         if owner == pack_name:
             sources.add((source_id,))
+    # 범위 읽기(`pack_rows_from`)는 그림자 표를 읽는다. 여기서는 가상 표를 직접 읽어 그 답을 따로 확인한다(#989).
     vectors = {tuple(row) for row in conn.execute(f"SELECT node_id FROM {vec._table} WHERE pack_id=?", (pack_name,))}
     return {"nodes": nodes, "edges": edges, "doc_twins": twins,
             "doc_extras": extras, "sources": sources, "vectors": vectors}
