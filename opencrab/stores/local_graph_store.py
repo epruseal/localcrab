@@ -184,6 +184,15 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                 ):
                     self._shared.mark_rollback_only()
                     raise RuntimeError("graph edge owner is not validated")
+                # An edge and both of its nodes are in one pack (#148, #696). The builder refuses first; this is
+                # the second guard. A node without a pack is legacy data and passes.
+                for (raw,) in conn.execute(
+                    "SELECT properties FROM graph_nodes WHERE node_id IN (?, ?)", (from_id, to_id)
+                ).fetchall():
+                    owner = self._single_properties(raw)[0].get("pack_id")
+                    if owner and owner != requested:
+                        self._shared.mark_rollback_only()
+                        raise RuntimeError("graph edge endpoint owner is not validated")
         return super().upsert_edge(
             from_type, from_id, relation, to_type, to_id, properties, return_receipt=return_receipt
         )
