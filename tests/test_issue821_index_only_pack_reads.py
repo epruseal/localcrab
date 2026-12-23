@@ -553,6 +553,7 @@ def test_pack_anchor_texts_cross_the_chunk_size(store):
 
 
 def test_pack_anchor_texts_skip_a_malformed_row(store):
+    store._conn.execute("DROP INDEX idx_nodes_pack")  # the index expression rejects such a row
     _insert(store, "dataset:good", _props(pack_id="good", title="Good"))
     _insert(store, "dataset:bad", "{not json")
     assert store.pack_anchor_texts(["good", "bad"]) == {"good": ("Good", "")}
