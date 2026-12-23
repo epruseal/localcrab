@@ -16,7 +16,7 @@ from opencrab.grammar.meanings import CAUSAL_METHODS, describe_meanings
 from opencrab.ontology import extractor
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.pack import audit
-from opencrab.pack.fork_remap import remap_evidence_ids
+from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET, remap_evidence_ids
 from opencrab.pack.gates.relations import count_rows
 from opencrab.pack.load_versions import load_versions
 from tests._pack_dates_env import DatesEnv
@@ -285,24 +285,26 @@ def _edges_of(forked, relation):
 @pytest.mark.parametrize("layout", ["single", "five"])
 def test_a_fork_points_to_its_own_evidence(layout, tmp_path, monkeypatch):
     """사본의 노드로 있는 id만 바꾼다. 원문만 있는 id와 팩 밖의 id는 그대로 두고 센다."""
+    only_text = "t" * (SOURCE_NODE_ID_BUDGET + 1)  # 이보다 긴 id의 원문은 노드가 되지 않는다(#74)
     forked = World(layout, tmp_path, monkeypatch).open()
     named = _item("named", "concept")
     named["properties"]["evidence_ids"] = ["ev"]
     forked.call("pack_create", title=A, pack_id=A, nodes=[*NODES, named], edges=[
         _body("concept", "predicts", "outcome", "o-1", evidence_ids=["ev"])])
-    forked.call("pack_ingest", pack_id=A, text="only a source", source_id="only-text", text_as_node=False)
+    forked.call("pack_ingest", pack_id=A, text="only a source", source_id=only_text, text_as_node=False)
     before = forked.call("pack_fork", pack_id=A, title="before")
     forked.call("ontology_add_edge", pack_id=A, **_body(
-        "lever", "raises", "outcome", "o-0", method="experiment", evidence_ids=["ev", "only-text", "elsewhere"]))
+        "lever", "raises", "outcome", "o-0", method="experiment", evidence_ids=["ev", only_text, "elsewhere"]))
     forked.call("ontology_add_edge", pack_id=A, **_body("lever", "raises", "outcome", "o-1", evidence_ids="ev"))
     after = forked.call("pack_fork", pack_id=A, title="after")
     forked.close()
     assert (before["status"], after["status"]) == ("ok", "ok"), (before, after)
     assert after["unverified_refs"] - before["unverified_refs"] == 3, (before, after)
+    assert forked.run("graph", "SELECT 1 FROM graph_nodes WHERE node_id = ?", (only_text,)) == []
     first, second, *copied = _edges_of(forked, "raises")
-    assert (first["evidence_ids"], second["evidence_ids"]) == (["ev", "only-text", "elsewhere"], "ev")
+    assert (first["evidence_ids"], second["evidence_ids"]) == (["ev", only_text, "elsewhere"], "ev")
     [new, kept] = sorted((props["evidence_ids"] for props in copied), key=lambda value: isinstance(value, str))
-    assert kept == "ev" and new[1:] == ["only-text", "elsewhere"] and new[0] != "ev"
+    assert kept == "ev" and new[1:] == [only_text, "elsewhere"] and new[0] != "ev"
     evidence = {row[0] for row in forked.run("graph", "SELECT node_id FROM graph_nodes WHERE node_type = 'Evidence'")}
     assert {"ev", new[0]} <= evidence
     # 인과가 아닌 엣지와 노드의 같은 이름은 그대로다.
@@ -311,7 +313,7 @@ def test_a_fork_points_to_its_own_evidence(layout, tmp_path, monkeypatch):
                                 "WHERE json_extract(properties, '$.name') = 'named'")
     assert nodes == [('["ev"]',)] * 3
     check = forked.audit()["checks"]["causal_evidence_missing"]
-    assert (check["count"], check["samples"]) == (2, ["only-text"])
+    assert (check["count"], check["samples"]) == (2, [only_text])
 
 
 def test_a_fork_that_keeps_an_old_evidence_id_is_not_ready(tmp_path, monkeypatch):
