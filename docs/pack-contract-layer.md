@@ -419,7 +419,7 @@ row-at-a-time 기록은 되돌리지 않는다. 단일 SQLite 모드는 일반 g
   `current_principal()`, `authorize`, 스탬프, 끝점 소유 팩 확인, `edge_identity_conflict` 를 거친
   뒤 `upsert_edge` 를 먼저 시도한다. `EdgeIdentityConflict` 가 나면 그때서야 `get_edge_digest` 로
   현재 digest 를 읽고 `update_edge(expected_current_digest=..., owner_pack_id=팩)` 를 부른다.
-  변경 없는 행의 비용은 종전과 같다.
+  변경 없는 행은 `add_edge` 로 보내지 않는다(6-3절, #1078).
 - **CAS 가 지키는 것**: `update_edge` 는 한 트랜잭션 안에서 끝점 타입, 저장된 엣지의 `pack_id` 가
   이 팩인지, 저장된 digest 가 읽은 값과 같은지를 다시 확인한다. 읽은 뒤 쓰기까지의 변경은
   잡지만 실행 시작 시점의 상태를 고정하지는 않는다.
@@ -867,7 +867,7 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 `load_nodes`, `load_nodes_incremental`, `load_edges`는 빌더의 영수증을 `ontology.builder.load_write_failures()`로 읽는다.
 
-- **`ok`**: 필요한 저장소가 모두 성공을 보고했다. 노드는 그래프와 문서, 엣지는 그래프다. 나머지 저장소는 구성하지 않았거나(`unavailable`) 일부러 건너뛴(`skipped`) 때도 통과한다. 엣지의 `docs`는 사본이 아니라 감사 기록이라 `audited`가 정상이다.
+- **`ok`**: 필요한 저장소가 모두 성공을 보고했다. 노드는 그래프와 문서, 엣지는 그래프다. 나머지 저장소는 구성하지 않았거나(`unavailable`) 일부러 건너뛴(`skipped`) 때도 통과한다. 엣지의 `docs`는 사본이 아니라 감사 기록이라 `audited`가 정상이다. 저장된 것과 같은 엣지도 `ok`다.
 - **`err`**: 저장되지 않았거나 확인하지 못했다. 아는 실패, 처음 보는 상태, 영수증에 빠진 저장소, 소유를 읽지 못한 행(`IdentityUnverifiableError`)이 들어간다. 문서 저장소가 `unavailable`인 노드도 `err`다. 입력을 고칠 일이 아니다. 다시 돌리면 낫거나, 손상된 저장 행을 고쳐야 낫는다.
 - **`skip`**: 이 입력으로는 쓰지 않는다. 문법 위반, 예약 id, 다른 팩의 신원, 그 밖의 값 검증 거부다.
 
@@ -876,6 +876,31 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 건너뛴 노드의 표시는 `id_map`의 값에 붙어 있다. 값은 보통의 `(space, node_type)`과 같게 비교되고, `id_map`을 그대로 넘기거나 `dict.update`로 합치면 남는다. 같은 id가 되풀이되면 마지막 값이 남는다. 값을 새 튜플로 만들거나 JSON으로 옮기면 표시를 잃고, 그 엣지는 `err`로 센다.
 
 재현: `pytest tests/test_load_receipts.py -q`.
+
+#### 그대로인 엣지는 다시 쓰지 않는다 (#1078, #946)
+
+`load_edges`는 입력을 `EDGE_BATCH`행씩 모아, `add_edge`와 같은 쓰기 단위 하나에서 그 키의 엣지와 끝점 노드를 읽는다. `add_edge`가 "같은 엣지가 이미 있다"로 끝낼 행은 보내지 않고 `ok`로 센다. 하나라도 다르거나 확인하지 못한 행은 `add_edge`로 보낸다. 판정은 `OntologyBuilder.unchanged_edges()`가 한다.
+
+- 보내지 않은 행도 `applied`에 든다. 건수는 `counters["same"]`과 요약 한 줄에 나온다.
+- 묶음의 읽기가 실패하면 그 묶음을 모두 `add_edge`로 보낸다. 호출자가 연 작업 단위 안이면 예외로 끝나고 그 단위는 커밋되지 않는다.
+- 입력을 읽는 도중 예외로 끝나면 그 묶음에서 앞서 읽은 행도 저장되지 않는다.
+- 묶음 읽기가 없는 그래프 저장소(Neo4j)에는 모든 행을 보낸다.
+- 다시 적재해도 등록부(`ontology_edges`)에서 빠진 행을 채우지 않는다.
+
+`edge_upsert` 감사 행은 그래프가 이번에 저장한 엣지에만 남는다. 남기지 않으면 `add_edge`의 `stores.docs`가 까닭을 적는다.
+
+| 그래프 쓰기의 결과 | 감사 행 | `stores.docs` |
+|---|---|---|
+| 새로 만들었거나 교체했다 | 하나 | `audited` |
+| 같은 엣지가 이미 있다 | 없다 | `skipped (edge unchanged)` |
+| 끝점 노드가 없다 | 없다 | `skipped (missing node)` |
+| 실패했거나 확인하지 못했다 | 없다 | `skipped (graph write not confirmed)` |
+
+- 만들었는지 이미 있었는지를 알려 주지 않는 그래프 저장소의 성공은 감사 행을 남긴다.
+- 그래프가 저장한 뒤 예외를 내면 감사 행이 없다. 다시 보내도 이미 있는 엣지라 남지 않는다.
+- 노드는 그래프 쓰기가 실패했지만 같은 노드가 있어 문서 쓰기를 이어 간 때에만 `node_upsert`를 남기지 않는다. `stores.audit`가 `skipped (graph write not confirmed)`다.
+
+재현: `pytest tests/test_unchanged_edges.py -q`.
 
 #### 엣지의 끝점은 저장소에서 먼저 찾는다 (#1048)
 

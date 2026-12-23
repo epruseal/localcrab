@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from opencrab.common.graph_identity import (
@@ -25,6 +27,8 @@ from opencrab.common.graph_identity import (
     GraphSchemaMigrationRequired,
     GraphWriteUnavailable,
     NodeIdentityConflict,
+    canonical_edge_digest,
+    normalize_edge_properties,
     prepare_node,
 )
 from opencrab.common.pack_tags import canonicalize_pack_alias
@@ -32,7 +36,7 @@ from opencrab.common.timefmt import now_iso
 from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
-from opencrab.pack.ownership import record_pack_write
+from opencrab.pack.ownership import in_open_unit, record_pack_write
 from opencrab.pack.write_gate import (
     EDGE_STAMPED,
     NODE_STAMPED,
@@ -55,7 +59,7 @@ from opencrab.stores._single_file import (
     refused_field,
 )
 from opencrab.stores.sql_store import SQLStore, shared_write_unit
-from opencrab.versions.owned import reject_reserved
+from opencrab.versions.owned import is_reserved, reject_reserved
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +70,10 @@ logger = logging.getLogger(__name__)
 # confirms the graph through its own re-probe (pack_create's anchor path).
 SKIPPED_GRAPH_WRITE_FAILED = "skipped (graph write failed)"
 GRAPH_STATE_UNKNOWN = "error: graph state unknown"
+# 감사 행은 그래프가 이번에 저장한 쓰기에만 남긴다(#946, #1078). 남기지 않은 까닭이다.
+AUDIT_GRAPH_UNCONFIRMED = "skipped (graph write not confirmed)"
+AUDIT_EDGE_UNCHANGED = "skipped (edge unchanged)"
+AUDIT_MISSING_NODE = "skipped (missing node)"
 
 
 def _safe_store_status(exc: Exception) -> str:
@@ -83,6 +91,18 @@ def _safe_store_status(exc: Exception) -> str:
     ``OperatorActionError``는 이 저장소가 쓴 고정 문장이므로 형 이름 뒤에 싣는다(#947).
     """
     return f"error: {type_or_action(exc)}"
+
+
+def _stamped_edge_properties(
+    properties: dict[str, Any] | None, *, principal: Any, pack_id: str, origin: str
+) -> dict[str, Any]:
+    """``add_edge``가 그래프에 넘기는 속성. ``unchanged_edges``도 같은 값으로 견준다."""
+    props = stamp(
+        properties, principal=principal, pack_id=pack_id, keys=EDGE_STAMPED,
+        origin=origin,
+    )
+    canonicalize_pack_alias(props)          # #171 — see add_node
+    return props
 
 
 def validate_node_input(
@@ -651,12 +671,15 @@ class OntologyBuilder:
                 # billed.
                 output["stores"]["docs"] = f"ok (id={doc_id})"
                 try:
-                    self._docs.log_event(
-                        "node_upsert",
-                        subject_id=principal.user_id,
-                        details={"space": space, "node_type": node_type, "node_id": node_id},
-                    )
-                    output["stores"]["audit"] = "ok"
+                    if output["stores"]["graph"] == "ok":
+                        self._docs.log_event(
+                            "node_upsert",
+                            subject_id=principal.user_id,
+                            details={"space": space, "node_type": node_type, "node_id": node_id},
+                        )
+                        output["stores"]["audit"] = "ok"
+                    else:
+                        output["stores"]["audit"] = AUDIT_GRAPH_UNCONFIRMED
                 except Exception as exc:
                     if _loader_write:
                         logger.warning("노드 쓰기 %s/%s/%s reason=audit_write_failed", space, node_type, node_id)
@@ -871,11 +894,7 @@ class OntologyBuilder:
             pack_row = authorize_create_load(self._sql, principal, pack_id)
         else:
             pack_row = authorize(self._sql, principal, pack_id)
-        props = stamp(
-            properties, principal=principal, pack_id=pack_id, keys=EDGE_STAMPED,
-            origin=origin,
-        )
-        canonicalize_pack_alias(props)          # #171 — see add_node
+        props = _stamped_edge_properties(properties, principal=principal, pack_id=pack_id, origin=origin)
         required = (self._graph, self._docs, self._sql)
         pg_uow = common_pg_uow(*required)
         if not _atomic_inner and (pg_uow is not None or is_single_file(*required)):
@@ -885,13 +904,7 @@ class OntologyBuilder:
                 incarnation = shared.pack_incarnation(pack_id)
             output = None
             try:
-                manager = pg_uow.unit_of_work() if pg_uow is not None else shared_write_unit(self._sql, safe_log=_loader_write)
-                with manager:
-                    if pg_uow is not None:
-                        pg_uow.lock_pack(pack_id, graph=self._graph)
-                    if incarnation is not None:
-                        shared.validate_pack_writes({pack_id: incarnation})
-                        shared._uow.requested_pack = pack_id
+                with self._edge_write_unit(pack_id, incarnation, safe_log=_loader_write):
                     output = self.add_edge(
                         from_space, from_id, relation, to_space, to_id, properties,
                         pack_id=pack_id, origin=origin, fork_copy=fork_copy,
@@ -1151,7 +1164,18 @@ class OntologyBuilder:
             output["stores"]["sql"] = "unavailable"
 
         # --- Audit log write ---
-        if self._docs.available:
+        # Only an edge that this call stored gets a row (#946, #1078). A graph store
+        # that does not report the operation counts as "stored".
+        audit_skip: str | None = None
+        if missing:
+            audit_skip = AUDIT_MISSING_NODE
+        elif output["stores"]["graph"] != "ok":
+            audit_skip = AUDIT_GRAPH_UNCONFIRMED
+        elif not edge_changed:
+            audit_skip = AUDIT_EDGE_UNCHANGED
+        if self._docs.available and audit_skip is not None:
+            output["stores"]["docs"] = audit_skip
+        elif self._docs.available:
             try:
                 self._docs.log_event(
                     "edge_upsert",
@@ -1183,6 +1207,84 @@ class OntologyBuilder:
             record_pack_write(self._sql, pack_id, ingested=True, row=pack_row)
         logger.info("Edge added: %s/%s -[%s]-> %s/%s", from_space, from_id, relation, to_space, to_id)
         return output
+
+    @contextmanager
+    def _edge_write_unit(self, pack_id: str, incarnation: str | None, *, safe_log: bool) -> Iterator[None]:
+        """엣지를 쓰는 단위를 열고 팩을 잠그거나 세대와 삭제 예약을 확인한다. 저장소마다 파일이 다르면 열 것이 없다."""
+        required = (self._graph, self._docs, self._sql)
+        pg_uow = common_pg_uow(*required)
+        if pg_uow is not None:
+            with pg_uow.unit_of_work():
+                pg_uow.lock_pack(pack_id, graph=self._graph)
+                yield
+        elif is_single_file(*required):
+            shared = self._sql.shared_file
+            with shared_write_unit(self._sql, safe_log=safe_log):
+                if incarnation is not None:
+                    shared.validate_pack_writes({pack_id: incarnation})
+                    shared._uow.requested_pack = pack_id
+                yield
+        else:
+            yield
+
+    def unchanged_edges(
+        self,
+        edges: Sequence[tuple[str, str, str, str, str, dict[str, Any]]],
+        *,
+        pack_id: str,
+        _expected_pack_incarnation: str | None = None,
+    ) -> list[bool]:
+        """``add_edge(origin="server")``가 "같은 엣지가 이미 있다"로 끝낼 엣지를 묶음 하나로 찾는다(#1078).
+
+        ``edges``는 ``(from_space, from_id, relation, to_space, to_id, properties)``이고, 답은 같은 순서다. 쓰지
+        않는다. ``add_edge``가 여는 단위 안에서 읽으므로, 다시 만들어졌거나 지워지는 중인 팩과 쓸 수 없는
+        그래프는 여기서도 걸린다. 참은 ``add_edge``의 검사를 모두 통과한 엣지뿐이다. 확인하지 못하면 거짓이고
+        호출자가 ``add_edge``로 보낸다. 같은 묶음에서 먼저 보낸 엣지의 뒤 행은 호출자가 가린다.
+
+        단위를 열지 못하거나 읽기가 실패하면 모두 거짓이다. 호출자가 연 단위 안이면 예외로 끝난다. 그 단위는
+        이미 커밋할 수 없다.
+        """
+        from opencrab.auth import current_principal
+
+        unsure = [False] * len(edges)
+        read = getattr(self._graph, "get_edges_with_endpoints", None)
+        if not edges or not callable(read):
+            return unsure
+        principal = current_principal()
+        joined = in_open_unit(self._sql)
+        try:
+            with self._edge_write_unit(pack_id, _expected_pack_incarnation, safe_log=True):
+                authorize(self._sql, principal, pack_id)
+                self._graph._require_write_available()
+                stored, nodes = read((from_id, relation, to_id) for _fs, from_id, relation, _ts, to_id, _p in edges)
+        except Exception as exc:  # noqa: BLE001 -- add_edge가 행마다 같은 오류를 정해진 자리에서 낸다.
+            if joined:
+                raise
+            logger.warning("엣지 묶음 확인 실패 reason=unchanged_edges_unread error_type=%s", type(exc).__name__)
+            return unsure
+
+        def unchanged(edge) -> bool:
+            from_space, from_id, relation, to_space, to_id, properties = edge
+            held = stored.get((from_id, relation, to_id))
+            ends = nodes.get(from_id), nodes.get(to_id)
+            if held is None or None in ends or is_reserved(from_id) or not validate_edge(from_space, to_space, relation):
+                return False
+            for _node_type, props in ends:
+                if props.get("property_decode_error") or (props.get("pack_id") or pack_id) != pack_id:
+                    return False
+            try:
+                given = normalize_edge_properties(
+                    from_id, relation, to_id,
+                    _stamped_edge_properties(properties, principal=principal, pack_id=pack_id, origin="server"),
+                    reject_reserved_marker=True)
+                kept = normalize_edge_properties(from_id, relation, to_id, held[2])
+                # 지문에 유형과 소유 팩이 들어 있다. 같으면 그 둘도 같다.
+                return (canonical_edge_digest(from_id, relation, to_id, ends[0][0], ends[1][0], given)
+                        == canonical_edge_digest(from_id, relation, to_id, held[0], held[1], kept))
+            except (TypeError, ValueError):
+                return False
+
+        return [unchanged(edge) for edge in edges]
 
 
 # ---------------------------------------------------------------------------

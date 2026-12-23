@@ -1,8 +1,10 @@
 """A load call keeps the pack incarnation that it started with (#732).
 
-Each row of ``load_edges`` and ``load_nodes`` is its own write unit. In a single
-SQLite store, the pack can be deleted and made again under the same name between
-two rows. The rest of the call must not reach the new pack. Synthetic data only.
+Each row that ``load_edges`` and ``load_nodes`` write is its own write unit. In a
+single SQLite store, the pack can be deleted and made again under the same name
+between two rows. The rest of the call must not reach the new pack. ``load_edges``
+reads its input in batches (#1078). A batch of one row puts the change between two
+writes. Synthetic data only.
 """
 
 from __future__ import annotations
@@ -90,6 +92,7 @@ def between_rows(monkeypatch, env, action, *, after: int = 1) -> None:
 def test_the_rest_of_an_edge_load_stays_out_of_the_new_pack(env, monkeypatch, change):
     path = _write_jsonl(env.d / "edges.jsonl", [edge_row(*pair) for pair in EDGES])
     applied: set = set()
+    monkeypatch.setattr(pack_load, "EDGE_BATCH", 1)
     with principal_scope(env.principal):
         add_ends(env)
         between_rows(monkeypatch, env, change)
@@ -127,12 +130,37 @@ def test_the_rest_of_a_node_load_stays_out_of_the_new_pack(env, monkeypatch, cha
         assert pack_load.load_nodes(PACK, path, env.builder, {}) == (3, 0, 0)
 
 
+@pytest.mark.parametrize(("batch", "counts"), [(1, (1, 0, 2)), (256, (0, 0, 3))])
+def test_an_unchanged_edge_of_the_new_pack_is_not_counted_as_stored(env, monkeypatch, batch, counts):
+    """The new pack keeps the same edges. The loader must not take them for its own (#1078)."""
+    path = _write_jsonl(env.d / "edges.jsonl", [edge_row(*pair) for pair in EDGES])
+    monkeypatch.setattr(pack_load, "EDGE_BATCH", batch)
+    with principal_scope(env.principal):
+        add_ends(env)
+        assert load_edges(env, path) == (3, 0, 0)
+        between_rows(monkeypatch, env, new_row)
+        assert load_edges(env, path) == counts
+
+
+def test_an_unchanged_edge_of_a_pack_with_a_reserved_deletion_is_an_error(env):
+    path = _write_jsonl(env.d / "edges.jsonl", [edge_row(*pair) for pair in EDGES])
+    with principal_scope(env.principal):
+        add_ends(env)
+        assert load_edges(env, path) == (3, 0, 0)
+        conn = env.shared.connection()
+        conn.execute("INSERT INTO pack_delete_operations(operation_id, pack_id, incarnation, state) "
+                     "VALUES ('op', ?, ?, 'pending')", (PACK, env.shared.pack_incarnation(PACK)))
+        conn.commit()
+        assert load_edges(env, path) == (0, 0, 3)
+
+
 def test_a_replacement_stays_out_of_the_new_pack(env, monkeypatch):
     old = _write_jsonl(env.d / "old.jsonl", [edge_row(*pair, note="old") for pair in EDGES])
     new = _write_jsonl(env.d / "new.jsonl", [edge_row(*pair, note="new") for pair in EDGES])
     with principal_scope(env.principal):
         add_ends(env)
         assert load_edges(env, old) == (3, 0, 0)
+        monkeypatch.setattr(pack_load, "EDGE_BATCH", 1)
         between_rows(monkeypatch, env, new_row)
         assert load_edges(env, new, replace_changed=True) == (1, 0, 2)
     assert [notes(env, *pair) for pair in EDGES] == ["new", "old", "old"]

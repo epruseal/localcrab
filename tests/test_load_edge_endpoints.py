@@ -210,10 +210,12 @@ def _fail_reads_of(monkeypatch, graph, node_id):
 
 def test_a_failed_read_of_an_endpoint_stops_the_load(load, monkeypatch):  # noqa: F811
     assert load.nodes([_node("a1"), _node("a2"), _node("a3")]) == (3, 0, 0)
-    _fail_reads_of(monkeypatch, load.env.graph, "a3")
-    with pytest.raises(OSError, match="injected"):
-        load.edges([_edge("e1", "a1", "a2"), _edge("e2", "a1", "a3")])
-    assert ("a1", "cites", "a2") in load.live()["edges"]
+    rows = [_edge("e1", "a1", "a2"), _edge("e2", "a1", "a3")]
+    with monkeypatch.context() as patch:
+        _fail_reads_of(patch, load.env.graph, "a3")
+        with pytest.raises(OSError, match="injected"):
+            load.edges(rows)
+    assert load.edges(rows) == (2, 0, 0)
 
 
 @pytest.mark.parametrize(("why", "error"), [("read", OSError), ("space", pack_load.EdgeEndpointUnresolvedError)])

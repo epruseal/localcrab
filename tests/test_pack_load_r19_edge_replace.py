@@ -162,7 +162,7 @@ class TestReplaceChangedEdge:
         assert counters["replaced"] == 0
         assert _stored_edges(tmp_path)[_KEY]["note"] == "b", "그래프 쓰기는 이미 반영됐다"
 
-    def test_unchanged_rerun_takes_the_plain_upsert_path(self, live, tmp_path, monkeypatch):
+    def test_unchanged_rerun_writes_nothing(self, live, tmp_path, monkeypatch):
         builder, graph, docs, id_map = _setup(live, tmp_path)
         f1 = _edges_file(tmp_path, "e1.jsonl", [_edge(note="a")])
         _load("pack-a", f1, builder, id_map, replace_changed=True)
@@ -172,8 +172,8 @@ class TestReplaceChangedEdge:
         res = _load("pack-a", f1, builder, id_map, replace_changed=True, counters=counters)
 
         assert res == (1, 0, 0)
-        assert counters["replaced"] == 0
-        assert rec.count("upsert_edge") == 1
+        assert counters == {"same": 1}
+        assert rec.count("upsert_edge") == 0
         assert rec.count("get_edge_digest") == 0, "변경 없는 행이 digest 를 미리 읽었다"
         assert rec.count("update_edge") == 0
 

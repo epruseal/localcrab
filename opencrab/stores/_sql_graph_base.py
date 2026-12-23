@@ -4524,6 +4524,46 @@ class _SqlGraphStoreBase(abc.ABC):
             results.append(props)
         return results
 
+    def get_edges_with_endpoints(
+        self, keys: Iterable[tuple[str, str, str]]
+    ) -> tuple[dict[tuple[str, str, str], tuple[str, str, dict[str, Any]]], dict[str, tuple[str, dict[str, Any]]]]:
+        """키 ``(from_id, relation, to_id)``의 엣지와 양 끝점 노드를 한 번에 읽는다(#1078).
+
+        엣지는 키마다 ``(from_type, to_type, properties)``, 노드는 id마다 ``(node_type, properties)``다. 없는 행과
+        읽을 수 없는 행(손상된 속성, 유효하지 않은 유형 이름)은 싣지 않는다. 둘을 가려야 하면 단건 조회를 쓴다.
+        """
+        self._require_available()
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            return {}, {}
+        rows, params = [], {}
+        for i, key in enumerate(keys):
+            rows.append(f"(:f{i}, :r{i}, :t{i})")
+            params.update(zip((f"f{i}", f"r{i}", f"t{i}"), key, strict=True))
+        # SQLite의 CROSS JOIN은 순서를 고정한다. 키마다 기본 키로 찾는다.
+        found = self._fetch_all(
+            f"WITH k(f, r, t) AS (VALUES {', '.join(rows)})"
+            " SELECT e.from_id, e.relation, e.to_id, e.from_type, e.to_type, e.properties"
+            f" FROM k CROSS JOIN {self._table('graph_edges')} e"
+            " WHERE e.from_id = k.f AND e.relation = k.r AND e.to_id = k.t", params)
+        edges = {}
+        for from_id, relation, to_id, from_type, to_type, raw in found:
+            props, corrupted = decode_properties(raw)
+            if not corrupted:
+                edges[(from_id, relation, to_id)] = (from_type, to_type, props)
+        ids = sorted({end for from_id, _relation, to_id in edges for end in (from_id, to_id)})
+        if not ids:
+            return edges, {}
+        names, params = self._in_placeholders(ids, "n")
+        nodes = {}
+        for node_id, node_type, raw in self._fetch_all(
+            f"SELECT node_id, node_type, properties FROM {self._table('graph_nodes')} WHERE node_id IN ({names})", params,
+        ):
+            props, corrupted = decode_properties(raw)
+            if not corrupted and is_valid_node_type_label(node_type):
+                nodes[node_id] = (node_type, props)
+        return edges, nodes
+
     def _export_nodes_where(
         self, pack_id: str | None, space: str | None
     ) -> tuple[str, dict[str, Any]]:

@@ -8,7 +8,7 @@ import pytest
 
 
 class _AvailableGraphStub:
-    """쓸 수 있는 그래프 저장소. 노드 쓰기는 성공하고 ``upsert_edge``는 없어 엣지의 그래프 표시는 오류다."""
+    """쓸 수 있는 그래프 저장소. 노드와 엣지 쓰기가 성공한다."""
 
     # #148: the identity guard probes these before any write. A stub that
     # lacks them is "cannot verify", which is fail-closed and refuses the
@@ -25,6 +25,9 @@ class _AvailableGraphStub:
 
     def upsert_node(self, node_type, node_id, properties, space_id):  # noqa: ARG002
         return dict(properties)
+
+    def upsert_edge(self, *args, **kwargs):  # noqa: ARG002
+        return True
 
     def lookup_node_type(self, node_id):  # noqa: ARG002
         return "StubType"
