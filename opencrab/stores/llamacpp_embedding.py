@@ -1,5 +1,5 @@
 """
-로컬 GGUF 임베딩 EF (ChromaDB EmbeddingFunction 프로토콜) — 폴백용
+로컬 GGUF 임베딩 함수 — 폴백용
 
 변경 이유:
   - LM Studio(원격 GPU) 다운/미응답 시 검색이 완전히 불가하지 않도록
@@ -14,13 +14,10 @@
     직접 지정하는 대안이 남아 있다(동일 모델·차원이므로 컬렉션 호환).
 
 대안:
-  - 더 빠른 소형 모델(e5-small 등): 384d라 EMBED_COLLECTION 과 차원 불일치.
-    같은 컬렉션을 재사용하려면 primary 와 동일 모델·차원 필요.
+  - 더 빠른 소형 모델(e5-small 등): 384d라 벡터 표와 차원 불일치.
+    같은 표를 재사용하려면 primary 와 동일 모델·차원 필요.
   - CPU 속도: RPi5 Cortex-A76×4 NEON, Q8_0 ~0.7s/건 (Q4_K_M ~0.45s/건).
     폴백은 LM Studio 장애 시에만 발동되므로 허용.
-
-롤백:
-  - EMBEDDING_BACKEND=local 으로 기존 minilm 컬렉션 즉시 복귀.
 
 상주 메모리(#508):
   - 적재한 모델은 마지막 사용 뒤 idle_unload_seconds 가 지나면 내려놓는다
@@ -41,13 +38,9 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.observability.db_errors import redacted_chain_text
-from opencrab.stores._embedding_utils import EMBEDDING_FUNCTION_NAME, l2_normalize
+from opencrab.stores._embedding_utils import l2_normalize
 
 logger = logging.getLogger(__name__)
-
-# OpenAIEmbeddingFunction.name() 과 동일 문자열 유지.
-# ChromaDB 는 컬렉션 메타데이터에 EF name 을 저장하므로, LM Studio ↔ 로컬
-# 전환 시 같은 name 을 반환해야 같은 컬렉션을 재사용할 수 있다.
 
 
 class LlamaCppEmbeddingFunction:
@@ -124,10 +117,6 @@ class LlamaCppEmbeddingFunction:
         self.release_count = 0
         self.release_error_count = 0
 
-    # ------------------------------------------------------------------
-    # ChromaDB EmbeddingFunction 프로토콜
-    # ------------------------------------------------------------------
-
     def __call__(self, input: list[str]) -> list[list[float]]:
         """텍스트 리스트 → L2 정규화된 임베딩 리스트. n_ctx 토큰을 넘는 텍스트는
         창으로 나눠 임베딩하고 벡터 하나로 합친다(#657)."""
@@ -194,15 +183,6 @@ class LlamaCppEmbeddingFunction:
     def loaded(self) -> bool:
         """모델이 지금 적재돼 있으면 True."""
         return self._llm is not None
-
-    def name(self) -> str:
-        """OpenAIEmbeddingFunction 과 동일한 고정 이름 반환."""
-        return EMBEDDING_FUNCTION_NAME
-
-    def embed_query(self, input: list[str]) -> list[list[float]]:
-        """ChromaDB 1.5+ 가 query 경로에서 호출하는 메서드.
-        KURE 는 쿼리/패시지 임베딩이 대칭이므로 __call__ 과 동일 처리."""
-        return self.__call__(input)
 
     # ------------------------------------------------------------------
     # 내부

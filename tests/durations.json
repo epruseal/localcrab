@@ -13,7 +13,6 @@
  "tests/test_bm25_memory_bounds.py": 5.8,
  "tests/test_bm25_scope_stats.py": 12.2,
  "tests/test_check_read_endpoints.py": 29.9,
- "tests/test_chroma_lock_ownership.py": 15.8,
  "tests/test_cleanup_openclaw_heartbeat_493.py": 56.2,
  "tests/test_cli.py": 5.5,
  "tests/test_delete_pack_journal.py": 3.6,

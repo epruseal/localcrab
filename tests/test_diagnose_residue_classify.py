@@ -122,55 +122,16 @@ class TestAxisFunctionsGraphAndDoc:
 
 
 class TestVectorsAxis:
-    def test_delegates_to_count_pack_vectors_bounded(self, monkeypatch):
+    @pytest.mark.parametrize(("counted", "axis"), [
+        (7, {"state": "known", "count": 7}),
+        (0, {"state": "known", "count": 0}),
+        (None, {"state": "unknown", "count": None}),
+    ])
+    def test_reports_the_count_and_keeps_unknown_apart_from_zero(self, monkeypatch, counted, axis):
         import opencrab.pack.diagnostics as diag
 
-        monkeypatch.setattr(
-            diag, "count_pack_vectors_bounded", lambda vec, pack_id, cap: ("known_at_least", 7)
-        )
-        assert vectors_axis(object(), PACK, cap=5) == {"state": "known_at_least", "count": 7}
-
-    def test_default_cap_is_fork_max_vectors(self, monkeypatch):
-        import opencrab.pack.diagnostics as diag
-        from opencrab.pack.fork import FORK_MAX_VECTORS
-
-        seen = {}
-
-        def _fake(vec, pack_id, cap):
-            seen["cap"] = cap
-            return ("known", 0)
-
-        monkeypatch.setattr(diag, "count_pack_vectors_bounded", _fake)
-        vectors_axis(object(), PACK)
-        assert seen["cap"] == FORK_MAX_VECTORS
-
-    def test_live_chroma_get_failure_is_unknown_not_zero(self):
-        """The diagnostic adapter owns observation failure conversion.
-
-        This double follows the initialized Chroma backend shape used by
-        ``_vec_backend``. It reaches the real ``.get()`` call, unlike a
-        helper mock, then fails as a dropped backend connection would.
-        """
-        collection = MagicMock()
-        collection.get.side_effect = RuntimeError("chroma connection lost")
-
-        class _ChromaVec:
-            available = True
-            _collection = collection
-
-        assert vectors_axis(_ChromaVec(), PACK) == {"state": "unknown", "count": None}
-
-    def test_live_chroma_get_failure_keeps_diagnosis_incomplete(self):
-        collection = MagicMock()
-        collection.get.side_effect = RuntimeError("chroma connection lost")
-
-        class _ChromaVec:
-            available = True
-            _collection = collection
-
-        result = diagnose_pack(PACK, graph=_Returns(0), docs=_Returns(0), vec=_ChromaVec())
-        assert result["axes"]["vectors"] == {"state": "unknown", "count": None}
-        assert result["classification"] == "incomplete_observation"
+        monkeypatch.setattr(diag, "count_pack_vectors", lambda vec, pack_id: counted)
+        assert vectors_axis(object(), PACK) == axis
 
     def test_live_sql_execute_failure_is_unknown_not_zero(self):
         """The adapter also covers initialized SQL backend query failures."""
@@ -183,6 +144,8 @@ class TestVectorsAxis:
             _table = "vectors_kure"
 
         assert vectors_axis(_SqlVec(), PACK) == {"state": "unknown", "count": None}
+        result = diagnose_pack(PACK, graph=_Returns(0), docs=_Returns(0), vec=_SqlVec())
+        assert result["classification"] == "incomplete_observation"
 
 
 # ---------------------------------------------------------------------------
@@ -248,10 +211,6 @@ class TestClassifyContentResidue:
         axes = _axes(**{axis_name: ("known", 1)})
         assert classify(True, axes) == "content_residue"
 
-    def test_known_at_least_counts_as_residue(self):
-        axes = _axes(vectors=("known_at_least", 50001))
-        assert classify(True, axes) == "content_residue"
-
     def test_residue_wins_over_a_simultaneous_unknown_axis(self):
         """Design contract: residue evidence is sufficient on its own --
         an unrelated unknown axis does not downgrade a found residue to
@@ -302,8 +261,7 @@ class TestClassifyIncompleteObservation:
         See ``test_full_state_space_is_exhaustive_and_non_overlapping``
         below for the genuinely full 5-axis sweep this predates."""
         states = [
-            ("known", 0), ("known", 3), ("known_at_least", 5),
-            ("unknown", None), ("not_applicable", None),
+            ("known", 0), ("known", 3), ("unknown", None), ("not_applicable", None),
         ]
         labels = {"not_candidate", "confirmed_empty", "content_residue", "incomplete_observation"}
         for g_state, g_count in states:
@@ -324,15 +282,14 @@ class TestClassifyIncompleteObservation:
         sweep instead pins the complementary half: that every combination
         lands in exactly one of the four VALID labels, none escape as an
         unrecognized string or an exception. The full product is
-        4 x 5**4 = 2500 combinations, small enough to enumerate outright."""
+        4**5 = 1024 combinations, small enough to enumerate outright."""
         import itertools
 
         graph_states = [
             ("known", 0), ("known", 3), ("unknown", None), ("not_applicable", None),
         ]
         other_states = [
-            ("known", 0), ("known", 3), ("known_at_least", 5),
-            ("unknown", None), ("not_applicable", None),
+            ("known", 0), ("known", 3), ("unknown", None), ("not_applicable", None),
         ]
         labels = {"not_candidate", "confirmed_empty", "content_residue", "incomplete_observation"}
         seen = set()
@@ -388,9 +345,7 @@ class TestDiagnosePackAxisWiring:
     def test_each_axis_key_carries_its_own_functions_result(self, monkeypatch):
         import opencrab.pack.diagnostics as diag
 
-        monkeypatch.setattr(
-            diag, "count_pack_vectors_bounded", lambda vec, pack_id, cap: ("known", 50)
-        )
+        monkeypatch.setattr(diag, "count_pack_vectors", lambda vec, pack_id: 50)
         result = diagnose_pack(PACK, graph=_DistinctGraph(), docs=_DistinctDocs(), vec=object())
         assert result["axes"]["graph_nodes"] == {"state": "known", "count": 10}
         assert result["axes"]["graph_edges"] == {"state": "known", "count": 20}
@@ -408,9 +363,9 @@ class TestDiagnosePack:
         assert set(result["axes"]) == {
             "graph_nodes", "graph_edges", "doc_sources", "doc_nodes", "vectors",
         }
-        # vec has no recognizable backend shape -> count_pack_vectors_bounded
-        # itself returns ("unknown", None) for it (not not_applicable, since
-        # vectors_axis has no hasattr gate of its own -- see its docstring).
+        # vec has no recognizable backend shape -> count_pack_vectors returns
+        # None for it, which is unknown (not not_applicable, since vectors_axis
+        # has no hasattr gate of its own -- see its docstring).
         assert result["axes"]["vectors"]["state"] == "unknown"
         assert result["classification"] == "incomplete_observation"
 

@@ -620,7 +620,7 @@ def test_t8b_rows_with_a_graph_edge_or_a_vector_are_never_deleted(world):
         assert world.q("opencrab.db", "SELECT 1 FROM ontology_nodes WHERE node_id=?", (nid,)) == [(1,)]
 
 
-@pytest.mark.parametrize("env", [{"VECTOR_BACKEND": "chroma"}, {"VECTOR_DB_FILE": "other-vectors.db"}])
+@pytest.mark.parametrize("env", [{"VECTOR_BACKEND": "pgvector"}, {"VECTOR_DB_FILE": "other-vectors.db"}])
 def test_t12_vector_settings_are_checked_before_any_store_exists(world, monkeypatch, env):
     from opencrab.config import Settings
     from opencrab.stores import local_graph_store, local_sql_doc_store, sql_store, sqlite_vec_store

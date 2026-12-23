@@ -639,28 +639,8 @@ def test_t14_doc_backfill_sql_removes_the_alias_in_the_same_statement():
     assert rows[1] == {"other": 1, "pack_id": "target"}, "키가 없을 때 no-op 이 아니다"
 
 
-def test_t14b_chroma_uri_records_keep_the_alias_documented_limit():
-    """알려진 한계를 고정한다 — 이 PR 이 고치는 것이 아니라 **기록**하는 것이다.
-
-    `ChromaStore.upsert_texts` 는 uri 보유 레코드의 metadata 를 **merge** 한다
-    (uri 를 살리려는 의도된 예외, #175/#186). 그래서 그런 레코드에서는 벡터
-    backfill 이 폐기 별칭을 지우지 못한다. 잔여 별칭은 읽는 코드가 없어 무해하고,
-    그 스크립트의 벡터 축은 이미 best-effort 로 선언돼 있다.
-
-    이 단언이 깨지면 스토어의 uri 예외가 사라졌다는 뜻이고, 그때는 위 한계 서술이
-    낡은 것이 된다.
-    """
-    doc = (REPO_ROOT / "opencrab" / "stores" / "chroma_store.py").read_text(
-        encoding="utf-8")
-    assert "uri-bearing records" in doc and "merge" in doc, (
-        "chroma 의 uri merge 예외가 사라졌다 — migrate_pack_ownership 의 벡터 축 "
-        "한계 주석과 이 테스트의 서술을 함께 갱신해야 한다")
-
-
 class _FullReplaceVec:
-    """`upsert_texts` 가 메타를 **통째로 교체**하는 벡터 스토어(sqlite-vec/pgvector,
-    그리고 uri 없는 chroma 레코드의 동작). uri 보유 chroma 레코드의 merge 예외는
-    T14b 가 따로 고정한다 — 두 성질을 한 스텁에 섞으면 어느 쪽이 깨졌는지 못 읽는다."""
+    """`upsert_texts` 가 메타를 **통째로 교체**하는 벡터 스토어(sqlite-vec/pgvector)."""
 
     available = True
 
@@ -679,8 +659,7 @@ class _FullReplaceVec:
 def test_t16_vector_backfill_drops_the_alias():
     """벡터 축 backfill 도 별칭을 남기지 않는다.
 
-    이 축은 SQL set 식(T14)과도, chroma 한계(T14b)와도 다른 세 번째 경로다 —
-    파이썬 dict 를 읽어 고쳐 되쓴다.
+    이 축은 SQL set 식(T14)과 다른 경로다 — 파이썬 dict 를 읽어 고쳐 되쓴다.
     """
     import importlib.util
 

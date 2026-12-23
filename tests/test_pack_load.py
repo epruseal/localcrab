@@ -30,7 +30,7 @@ from opencrab.auth import Principal, principal_scope
 from opencrab.grammar import validator as grammar_validator
 from opencrab.ontology.builder import OntologyBuilder
 from opencrab.pack import load as pack_load
-from opencrab.pack.normalize import transform_chunk_meta, with_chunk_space
+from opencrab.pack.normalize import transform_chunk_meta
 from opencrab.pack.ownership import create_pack
 from opencrab.schemas import loader as schema_loader
 from opencrab.schemas.pack_registry import _build_type_schema
@@ -2453,216 +2453,7 @@ class TestDocSourcesReclaimBothDirectionsAndFTSShadowCleanup:
         assert "c2" in after, f"무관 행이 incremental_finalize 의 FTS 삭제에 함께 지워졌다: {after}"
 
 
-class _FakeChromaCollection:
-    """`.get`/`.delete`/`.add`/`.update`/`.upsert` 를 흉내내는 Chroma 컬렉션 더블.
-
-    계약은 **실측**(chromadb 1.5.7, `EphemeralClient` 위에서 프로브 스크립트로 확인,
-    2026-08-12)에서 그대로 베꼈다 — 산문으로 짐작하지 않는다:
-
-      · `update`/`upsert` 는 메타데이터를 **병합**한다(겹치는 키만 덮어쓰고 그 외
-        키는 존속). 실측: `update(ids=["c1"], metadatas=[{"a": 99}])` 를 `{"a": 1,
-        "b": 2}` 위에 부르면 결과가 `{"a": 99, "b": 2}` — "b"가 살아남는다.
-      · `update` 를 존재하지 않는 id 에 부르면 **예외 없이 no-op** 이다(실측:
-        `col.update(ids=["nope"], ...)` 가 조용히 통과한다).
-      · `upsert` 로 `uris` 를 안 주면 기존 uri 가 **보존**된다(실측: uri 를 준
-        레코드에 `uris=` 없이 upsert 해도 `get(include=["uris"])` 가 그대로
-        돌려준다).
-      · `delete` + `add` 는 **치환**이다 — `add` 가 레코드를 처음부터 다시 짓는다
-        (실측: delete 뒤 다른 메타로 add 하면 옛 키가 전부 사라진다).
-      · `get(ids=..., include=[...])` 는 요청한 축만 채워 돌려준다. `uris` 가
-        없는 레코드는 그 자리가 `None` 이다.
-
-    `_NoVec`(available=False)만 쓰던 판은 `delete_pack`/`pack_live_counts`/
-    `live_pack_state`/`_vec_meta_update` 의 Chroma 분기가 **한 번도 실행되지
-    않았다** — 그 경로는 영원히 미검증이었다(#pgvector 실측과 같은 클래스, F5).
-
-    **결함 주입 축**(R1 게이트 ⑥~⑭ 전용). 프로덕션 계약과 무관한 테스트 전용 표면
-    이다 — 기본값(빈 set)에서는 아무것도 바꾸지 않는다.
-
-      · `fail_get_calls`: `get(ids=...)` 호출 **순번**(1부터) 이 이 집합에 있으면
-        예외를 던진다 — `_vec_meta_update` 는 get 을 선(존재확인)·후(검증) 두 번
-        부르므로 순번으로 어느 쪽을 실패시킬지 고른다.
-      · `fail_delete_ids` / `fail_add_ids`: 그 id 에 대한 `delete`/`add` 호출이
-        예외를 던진다(둘 다 상태 변형 **전에** 던져 "실패=무변형"을 흉내낸다).
-      · `lossy_add_ids`: `add` 가 예외 없이 "성공"하지만 메타만 쓰고 임베딩·문서는
-        비워 둔다 — v11 검수가 잡은 "메타만 남는 lossy add" 를 재현한다.
-
-    **#165 축** (`delete_pack` 의 chroma 카운트 확인 경로 — 조회→삭제→재조회):
-      · `fail_get_wheres`: `where=` 조회의 **순번**(1부터)이 이 집합에 있으면 예외.
-        삭제 전 조회가 1번, 재조회가 2번이다.
-      · `malformed_get_wheres`: 그 순번의 `where=` 조회가 여기 담긴 **이상 응답**을
-        그대로 돌려준다(`ids` 키 없음 / 비 list / 비문자열 원소 / 중복 / 문자열).
-      · `lossy_delete_ids`: `delete` 가 **예외 없이** 그 id 를 안 지운다(부분 삭제).
-      · `insert_after_delete`: `delete` 직후 `{id: pack_id}` 를 삽입한다(동시 writer).
-      · `lock_probe`/`lock_depth_log`: 호출 시점의 락 보유 깊이를 기록한다 — 실제
-        스레드 경합 없이 "락 아래에서 돌았는가"를 결정적으로 단언한다.
-    """
-
-    def __init__(self, rows):
-        self._rows: dict[str, str] = dict(rows)       # {node_id: pack_id}
-        self.embeddings: dict[str, list[float]] = {}
-        self.documents: dict[str, str] = {}
-        self.metas: dict[str, dict] = {}
-        self.uris: dict[str, str] = {}
-        self.get_calls: list[dict | None] = []             # where= 호출 로그(하위호환)
-        self.get_where_calls: list[tuple[dict | None, list[str] | None]] = []
-        self.get_by_ids_calls: list[tuple[list[str], list[str] | None]] = []
-        self.delete_calls: list[list[str]] = []
-        self.update_calls: list[tuple[list[str], list[dict]]] = []
-        self.upsert_calls: list[dict] = []
-        self.add_calls: list[dict] = []
-        # 결함 주입(기본값: 무해) — docstring 참고
-        self.fail_get_calls: set[int] = set()
-        self.fail_delete_ids: set[str] = set()
-        self.fail_add_ids: set[str] = set()
-        self.lossy_add_ids: set[str] = set()
-        self._get_by_ids_call_count = 0
-        # #165 축 — `delete_pack` 의 chroma 카운트 확인(조회→삭제→재조회)을 태운다.
-        self.fail_get_wheres: set[int] = set()            # where= 조회 순번(1부터) 실패
-        self.malformed_get_wheres: dict[int, object] = {}  # 그 순번이 돌려줄 이상 응답
-        self.lossy_delete_ids: set[str] = set()           # 예외 없이 안 지워지는 id
-        self.insert_after_delete: dict[str, str] = {}     # delete 직후 삽입(동시 writer)
-        self._get_where_call_count = 0
-        self.lock_probe = None                            # 보유 깊이를 읽을 락(있으면)
-        self.lock_depth_log: list[int | None] = []        # 호출 시점의 보유 깊이
-        self.op_log: list[str] = []                       # 호출 순서(재조회가 삭제 뒤인가)
-
-    def seed(self, node_id, pack_id="pack-1", embedding=(0.1, 0.2, 0.3),
-             document="본문", metadata=None, uri=None):
-        """편의 헬퍼 — id 하나에 4축(embedding/document/metadata/uri)을 한 번에 채운다."""
-        self._rows[node_id] = pack_id
-        self.embeddings[node_id] = list(embedding)
-        self.documents[node_id] = document
-        self.metas[node_id] = dict(metadata) if metadata is not None else {}
-        if uri is not None:
-            self.uris[node_id] = uri
-        return node_id
-
-    def get(self, ids=None, where=None, include=None):
-        if ids is not None:
-            self._get_by_ids_call_count += 1
-            self.get_by_ids_calls.append((list(ids), list(include) if include else None))
-            if self._get_by_ids_call_count in self.fail_get_calls:
-                raise RuntimeError(f"simulated get failure (call #{self._get_by_ids_call_count})")
-            found = [i for i in ids if i in self._rows]
-            out: dict = {"ids": found}
-            inc = include or []
-            if "embeddings" in inc:
-                out["embeddings"] = [self.embeddings.get(i) for i in found]
-            if "documents" in inc:
-                out["documents"] = [self.documents.get(i) for i in found]
-            if "metadatas" in inc:
-                out["metadatas"] = [self.metas.get(i, {}) for i in found]
-            if "uris" in inc:
-                out["uris"] = [self.uris.get(i) for i in found]
-            return out
-        # where= 호출 (delete_pack/pack_live_counts/live_pack_state 기존 계약)
-        self.lock_depth_log.append(getattr(self.lock_probe, "depth", None))
-        self.op_log.append("get")
-        self.get_calls.append(where)
-        self.get_where_calls.append((where, list(include) if include is not None else None))
-        self._get_where_call_count += 1
-        n = self._get_where_call_count
-        if n in self.fail_get_wheres:
-            raise RuntimeError(f"simulated where-get failure (call #{n})")
-        if n in self.malformed_get_wheres:
-            return self.malformed_get_wheres[n]
-        pid = (where or {}).get("pack_id")
-        ids_ = [i for i, p in self._rows.items() if p == pid]
-        return {"ids": ids_}
-
-    def delete(self, ids):
-        self.lock_depth_log.append(getattr(self.lock_probe, "depth", None))
-        self.op_log.append("delete")
-        if any(i in self.fail_delete_ids for i in ids):
-            raise RuntimeError("simulated delete failure")   # 상태 변형 전에 던진다
-        self.delete_calls.append(list(ids))
-        for i in ids:
-            if i in self.lossy_delete_ids:
-                # 예외 없이 "성공"하지만 실제로는 안 지운다 — 부분 삭제 재현(#165 G1).
-                continue
-            self._rows.pop(i, None)
-            self.embeddings.pop(i, None)
-            self.documents.pop(i, None)
-            self.metas.pop(i, None)
-            self.uris.pop(i, None)
-        for _id, _pack in self.insert_after_delete.items():
-            # 삭제 직후 같은 pack_id 로 들어온 새 레코드(동시 writer) — 재조회에는
-            # 잡히지만 **우리가 요청한 것이 아니므로** 생존자로 세면 안 된다(G12).
-            self._rows[_id] = _pack
-
-    def add(self, ids, embeddings=None, documents=None, metadatas=None, uris=None):
-        self.add_calls.append({"ids": list(ids)})            # 실패해도 시도는 기록
-        if any(i in self.fail_add_ids for i in ids):
-            raise RuntimeError("simulated add failure")
-        for idx, i in enumerate(ids):
-            if i in self.lossy_add_ids:
-                # "성공"하지만 메타만 쓴다 — 레코드 자체는 존재하되(ids 는 조회되되)
-                # 임베딩·문서는 비워 둔 채(v11 검수가 잡은 lossy add 재현).
-                self._rows.setdefault(i, "pack-1")
-                if metadatas is not None:
-                    self.metas[i] = dict(metadatas[idx])
-                continue
-            self._rows.setdefault(i, "pack-1")
-            if embeddings is not None:
-                self.embeddings[i] = list(embeddings[idx])
-            if documents is not None:
-                self.documents[i] = documents[idx]
-            if metadatas is not None:
-                self.metas[i] = dict(metadatas[idx])          # add 는 치환 — 새로 짓는다
-            if uris is not None:
-                self.uris[i] = uris[idx]
-
-    def update(self, ids, metadatas):
-        self.update_calls.append((list(ids), list(metadatas)))
-        for i, m in zip(ids, metadatas):
-            if i not in self._rows:            # 실측: 부재 id 는 예외 없이 no-op
-                continue
-            self.metas.setdefault(i, {}).update(m)            # 병합
-
-    def upsert(self, ids, embeddings=None, documents=None, metadatas=None, uris=None):
-        self.upsert_calls.append({"ids": list(ids)})
-        for idx, i in enumerate(ids):
-            self._rows.setdefault(i, "pack-1")
-            if embeddings is not None:
-                self.embeddings[i] = list(embeddings[idx])
-            if documents is not None:
-                self.documents[i] = documents[idx]
-            if metadatas is not None:
-                self.metas.setdefault(i, {}).update(metadatas[idx])   # 병합
-            if uris is not None:
-                self.uris[i] = uris[idx]
             # uris 를 안 주면 기존 uri 를 손대지 않는다 — 보존 실측.
-
-
-class _FakeChromaVec:
-    """`_conn`/`conn`/`_engine` 이 없고 `_collection` 만 있는 Chroma 형태."""
-
-    available = True
-
-    def __init__(self, rows):
-        self._collection = _FakeChromaCollection(rows)
-
-    def upsert_texts(self, texts, ids=None, metadatas=None):
-        """실 `ChromaVecStore.upsert_texts` 위임 계약을 그대로 흉내낸다 — 임베딩은
-        안 넘기고(컬렉션이 문서에서 자동 계산하는 자리) documents/metadatas/ids 만
-        `.upsert()` 로 넘긴다. `load_chunks_incremental` 의 재임베딩 폴백 경로가
-        이 메서드를 통해서만 벡터스토어에 닿으므로, R1 통합 게이트(⑫⑭)가 이 메서드를
-        거친다."""
-        from opencrab.stores._vector_base import (
-            reject_batch_pack_conflicts,
-            reject_foreign_slot_writes,
-        )
-        ids = list(ids) if ids is not None else []
-        metas = list(metadatas) if metadatas is not None else [{}] * len(ids)
-        reject_batch_pack_conflicts(ids, metas)
-        reject_foreign_slot_writes(
-            ids, metas,
-            {i: (self._collection.metas.get(i) or {}).get("pack_id")
-             for i in ids if i in self._collection.metas},
-        )
-        self._collection.upsert(ids=ids, documents=list(texts), metadatas=metadatas)
-        return list(ids)
 
 
 class TestFallbackTagWithoutPackIdCounts:
@@ -2963,90 +2754,6 @@ def test_doc_owner_pred_where_clause_survives_malformed_metadata_row():
     conn.close()
 
 
-class TestChromaBackendBranches:
-    """`_vec_backend()` 가 `"chroma"` 로 인식하는 형태(F5-1) — 4자리 전부를 태운다."""
-
-    def test_delete_pack_uses_single_pack_id_predicate_and_deletes_the_matched_rows(
-            self, live, pack_sql, tmp_path):
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a", "a2": "pack-a", "b1": "pack-b"})
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del == 2, f"벡터 2건이 지워져야 한다 (실제 {chunk_vec_del})"
-        assert vec._collection.get_calls[-1] == {"pack_id": "pack-a"}, (
-            f"회수 술어가 pack_id 단일 조건이 아니다: {vec._collection.get_calls[-1]} — "
-            "$or 로 되돌리면 이 단언이 깨져야 한다")
-        assert set(vec._collection._rows) == {"b1"}, (
-            f"다른 팩의 벡터까지 지웠거나 대상이 남았다: {vec._collection._rows}")
-
-    def test_pack_live_counts_counts_via_get(self, tmp_path):
-        from opencrab.stores.local_graph_store import LocalGraphStore
-        from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-        graph = LocalGraphStore(str(tmp_path / "graph.db"))
-        docs = LocalSQLDocStore(str(tmp_path / "doc.db"))
-        vec = _FakeChromaVec({"a1": "pack-a", "a2": "pack-a", "b1": "pack-b"})
-
-        got = pack_load.pack_live_counts("pack-a", graph, docs, vec)
-        assert got["vectors"] == 2, f"벡터 2건을 세어야 한다 (실제 {got['vectors']!r})"
-        assert vec._collection.get_calls[-1] == {"pack_id": "pack-a"}
-
-    def test_live_pack_state_collects_vec_ids_via_get(self, live, tmp_path):
-        builder, graph, docs = live
-        self._seed_node(builder, tmp_path, "n1")
-        vec = _FakeChromaVec({"n1": "pack-1", "고아": "pack-1", "b1": "pack-b"})
-
-        state = pack_load.live_pack_state("pack-1", graph, docs, vec)
-        assert state["vec_ids"] == {"n1", "고아"}, state["vec_ids"]
-        assert vec._collection.get_calls[-1] == {"pack_id": "pack-1"}
-
-    def _seed_node(self, builder, tmp_path, node_id):
-        f = _write_jsonl(tmp_path / f"{node_id}.jsonl", [_node(id=node_id)])
-        pack_load.load_nodes("pack-1", f, builder, {})
-
-
-class _RecordingLock:
-    """보유 깊이를 세는 락 더블. `__enter__` 시 훅을 불러 `reset_collection` 같은
-    핸들 교체를 **결정적으로** 재현할 수 있게 한다(실 스레드 경합 없이)."""
-
-    def __init__(self, on_acquire=None):
-        self.depth = 0
-        self.acquires = 0
-        self._on_acquire = on_acquire
-
-    def __enter__(self):
-        self.depth += 1
-        self.acquires += 1
-        if self._on_acquire is not None:
-            self._on_acquire()
-        return self
-
-    def __exit__(self, *exc):
-        self.depth -= 1
-        return False
-
-
-class _LockedChromaVec:
-    """`_lock` 을 노출하는 chroma 형태 — 실 `ChromaStore` 가 add/upsert/delete 에
-    쓰는 그 공유 락과 같은 자리다. `swap_rows` 를 주면 **락을 잡는 순간** `_collection`
-    을 다른 컬렉션으로 바꿔치기해 `reset_collection()` 을 재현한다."""
-
-    available = True
-
-    def __init__(self, rows, swap_rows=None):
-        self._collection = _FakeChromaCollection(rows)
-        self._swap_to = (_FakeChromaCollection(swap_rows) if swap_rows is not None else None)
-        self._lock = _RecordingLock(on_acquire=self._maybe_swap)
-        self.pre_lock_collection = self._collection
-        for col in (self._collection, self._swap_to):
-            if col is not None:
-                col.lock_probe = self._lock
-
-    def _maybe_swap(self):
-        if self._swap_to is not None:
-            self._collection, self._swap_to = self._swap_to, None
-
-
 class _StubCursor:
     def __init__(self, rowcount):
         self.rowcount = rowcount
@@ -3214,291 +2921,13 @@ class TestSafeLogFormatHelpers:
 class TestDeletePackVectorCountIsConfirmedNotRequested:
     """`delete_pack` 의 벡터 삭제 카운트는 **확인된 수**여야 한다 (#165).
 
-    종전 chroma 분기는 `len(ids_to_del)`(요청 수)를 삭제 수로 냈다 — 일부만 지워져도
-    전량 삭제로 보고됐다. 같은 블록에 같은 클래스의 위반이 셋 더 있었다: 쓰기 도중
-    예외가 나도 `except` 가 카운트를 안 건드려 "확인된 N건"이 남았고(`sqlalchemy` 는
-    commit 실패 시 실제로 숫자가 남았다), `sql` 은 미보고 `rowcount` 를 `0` 으로
-    접었고, `sqlalchemy` 는 `r.rowcount or 0` 로 **-1 을 그대로** 냈다.
+    종전에는 쓰기 도중 예외가 나도 `except` 가 카운트를 안 건드려 "확인된 N건"이
+    남았고(`sqlalchemy` 는 commit 실패 시 실제로 숫자가 남았다), `sql` 은 미보고
+    `rowcount` 를 `0` 으로 접었고, `sqlalchemy` 는 `r.rowcount or 0` 로 **-1 을
+    그대로** 냈다.
 
     계약: `0` 은 "0건 지웠다", `None` 은 "몇 개인지 확인할 수 없다".
     """
-
-    # ── chroma: 재조회로 확인한다 ────────────────────────────────────────
-    def test_partial_delete_reports_the_confirmed_count_not_the_request_count(self, live, pack_sql):
-        """G1 — delete 가 예외 없이 일부만 지우면 지워진 수만 센다."""
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a", "a2": "pack-a", "a3": "pack-a"})
-        vec._collection.lossy_delete_ids = {"a2", "a3"}      # 요청 3, 실제 삭제 1
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del == 1, (
-            f"요청 3건 중 실제로 지워진 것은 1건인데 {chunk_vec_del} 로 보고했다 — "
-            "요청 수를 삭제 수로 내면 이 단언이 깨진다")
-
-    def test_delete_failure_reports_unconfirmed_not_zero(self, live, pack_sql):
-        """G2 — delete 가 예외면 어디까지 지워졌는지 모른다."""
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a", "a2": "pack-a"})
-        vec._collection.fail_delete_ids = {"a1"}
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del is None, (
-            f"삭제가 예외로 끝났는데 {chunk_vec_del!r} 를 확정 카운트로 냈다")
-
-    def test_readback_failure_reports_unconfirmed(self, live, pack_sql):
-        """G3 — 삭제는 됐는데 재조회가 예외면 확인 불가다."""
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a", "a2": "pack-a"})
-        vec._collection.fail_get_wheres = {2}                # 2번째 where= 조회 = 재조회
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del is None, (
-            f"재조회로 확인하지 못했는데 {chunk_vec_del!r} 를 냈다")
-        assert vec._collection.delete_calls, "삭제 자체는 시도됐어야 한다"
-
-    def test_full_delete_still_reports_every_row_and_reads_back_ids_only(self, live, pack_sql):
-        """G4(회귀) — 정상 경로는 여전히 전량을 세고, 재조회는 id 만 받는다."""
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a", "a2": "pack-a", "b1": "pack-b"})
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del == 2, f"벡터 2건이 지워져야 한다 (실제 {chunk_vec_del})"
-        assert set(vec._collection._rows) == {"b1"}
-        where_calls = vec._collection.get_where_calls
-        assert len(where_calls) == 2, f"조회→삭제→재조회 2회여야 한다: {where_calls}"
-        assert where_calls[0] == ({"pack_id": "pack-a"}, None)
-        assert where_calls[1] == ({"pack_id": "pack-a"}, []), (
-            f"재조회는 id 만 받아야 한다(include=[]): {where_calls[1]}")
-
-    def test_failure_before_any_write_reports_zero_not_unconfirmed(self, live, pack_sql):
-        """G5 — 삭제 시도 **전** 조회가 실패하면 0건 삭제가 확인된 사실이다.
-
-        **회귀 게이트다**: 원 결함에서도 통과한다(base 도 이 경우 0을 낸다). 이
-        자리가 장차 "미확인"으로 과교정되는 것을 막는다 — 그 변이에서는 FAIL 한다.
-        """
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a"})
-        vec._collection.fail_get_wheres = {1}                # 1번째 = 삭제 전 조회
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del == 0, (
-            f"아직 아무것도 안 지웠는데 {chunk_vec_del!r} 를 냈다 — 미확인이 아니라 0이다")
-        assert not vec._collection.delete_calls, "삭제를 시도하면 안 된다"
-
-    def test_concurrent_insert_of_a_new_id_is_not_counted_as_a_survivor(self, live, pack_sql):
-        """G12 — 재조회에 잡힌 **새** id 는 우리가 요청한 것이 아니다.
-
-        카운트만 단언하면 이 게이트는 **원 결함(요청 수 보고)에서도 통과한다** —
-        여기서는 요청 수와 확인 수가 우연히 같다. 그래서 "삭제 **뒤에** 재조회를
-        실제로 했는가"까지 단언한다(적대 검증 지적).
-        """
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a", "a2": "pack-a"})
-        vec._collection.insert_after_delete = {"a9": "pack-a"}   # 삭제 직후 유입
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del == 2, (
-            f"요청 2건이 모두 지워졌는데 {chunk_vec_del} 로 보고했다 — 재조회 결과를 "
-            "요청 집합과 교집합하지 않으면 새로 들어온 a9 가 생존자로 잡힌다")
-        assert vec._collection.op_log == ["get", "delete", "get"], (
-            f"삭제 뒤 재조회로 확인해야 한다: {vec._collection.op_log}")
-        assert vec._collection.get_where_calls[1] == ({"pack_id": "pack-a"}, []), (
-            f"재조회가 같은 술어로 id 만 받아야 한다: {vec._collection.get_where_calls}")
-        assert "a9" in vec._collection._rows, (
-            "전제: 새로 들어온 a9 는 재조회에 잡혀 있어야 한다(그런데도 안 세는 것이 계약)")
-
-    @pytest.mark.parametrize("bad", [
-        {"no_ids_key": []},                  # ids 키 없음
-        {"ids": "a1"},                       # list 가 아니다(문자열)
-        {"ids": ["a1", None]},               # 원소가 문자열이 아니다
-        {"ids": ["a1", "a1"]},               # 중복 id
-        "그냥 문자열",                          # dict 도 아니다
-    ])
-    def test_unreadable_readback_reports_unconfirmed(self, live, pack_sql, bad):
-        """G15 — 재조회 응답을 id 집합으로 못 읽으면 `None`.
-
-        관대하게 읽으면(`got.get("ids", [])`) 생존자 0 = **전량 삭제**로 접힌다 —
-        이 이슈가 닫으려는 바로 그 과대보고다.
-        """
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a", "a2": "pack-a"})
-        vec._collection.malformed_get_wheres = {2: bad}
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del is None, (
-            f"재조회 응답 {bad!r} 를 믿고 {chunk_vec_del!r} 를 냈다")
-
-    @pytest.mark.parametrize("bad", [
-        {"no_ids_key": []},
-        {"ids": "a1a2"},                     # 문자열: delete(ids="a1a2") 는 단일 id 다
-        {"ids": ["a1", None]},
-        {"ids": ["a1", "a1"]},
-    ])
-    def test_unreadable_pre_delete_query_deletes_nothing_and_reports_zero(
-            self, live, pack_sql, bad, caplog):
-        """G22 — 삭제 **전** 조회를 못 읽으면 지울 대상을 모른다: 삭제하지 않는다.
-
-        문자열을 그대로 쓰면 `delete(ids="a1a2")` 는 chroma 계약상 **단일 id 삭제**인데
-        `len("a1a2")` 는 4다 — 1건 삭제를 4건으로 보고하게 된다.
-        """
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a", "a2": "pack-a"})
-        vec._collection.malformed_get_wheres = {1: bad}
-
-        with caplog.at_level(logging.WARNING):
-            _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del == 0, f"안 지웠으면 0이다 (실제 {chunk_vec_del!r})"
-        assert not vec._collection.delete_calls, (
-            f"판독 불가 응답으로 삭제를 날렸다: {vec._collection.delete_calls}")
-        assert any("id 집합으로 읽을 수 없다" in r.getMessage() for r in caplog.records), (
-            f"조용히 지나가면 안 된다: {[r.getMessage() for r in caplog.records]}")
-
-    @pytest.mark.parametrize("hostile", [
-        pytest.param("dict", id="dict-subclass-returns-ghost-ids"),
-        pytest.param("str", id="str-subclass-lies-in-eq-and-hash"),
-    ])
-    def test_subclassed_response_shapes_are_unconfirmed(self, live, pack_sql, hostile):
-        """G27 — 응답이 **정확히 내장** dict/list/str 이 아니면 카운트를 안 낸다.
-
-        `isinstance` 로 읽으면 서브클래스가 산술을 오염시킨다: 실제 내용과 다른
-        id 를 `.get("ids")` 로 돌려주는 dict, 그리고 교집합을 비껴가는 str.
-        둘 다 **0건 삭제를 1건으로** 보고하게 만든다(적대 검증 실증).
-        """
-        _builder, graph, docs = live
-
-        if hostile == "dict":
-            class _GhostDict(dict):
-                def get(self, key, default=None):
-                    return ["ghost"] if key == "ids" else super().get(key, default)
-
-            bad = _GhostDict({"ids": ["a1"]})
-        else:
-            class _LiarStr(str):
-                def __eq__(self, other):
-                    return False        # 교집합에서 자신을 못 찾게 만든다
-
-                def __hash__(self):
-                    return id(self)
-
-            bad = {"ids": [_LiarStr("a1")]}
-
-        vec = _FakeChromaVec({"a1": "pack-a"})
-        vec._collection.malformed_get_wheres = {1: bad}
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del == 0, (
-            f"삭제를 시도하지 않았는데 {chunk_vec_del!r} 를 냈다")
-        assert not vec._collection.delete_calls, (
-            f"서브클래스 응답을 믿고 삭제를 날렸다: {vec._collection.delete_calls}")
-
-    @pytest.mark.parametrize("position", ["pre", "readback"])
-    def test_a_hostile_key_cannot_redirect_the_ids_lookup(self, live, pack_sql, position):
-        """G28 — dict 가 정확한 내장형이어도 **키**가 적대적이면 조회가 리디렉션된다.
-
-        dict 조회는 해시가 맞으면 저장된 키의 `__eq__` 를 부른다. 그래서
-        `hash("ids")` 에 충돌하고 `__eq__` 가 참을 거짓말하는 키를 심으면
-        `.get("ids")` 가 그 키의 값을 돌려준다 — 값·원소는 정확한 내장형이라
-        나머지 검사를 전부 통과한다. 적대 검증이 이 경로로 **삭제 0건을 1건으로**
-        발행시켰다.
-        """
-        class _EvilKey(str):
-            def __hash__(self):
-                return hash("ids")
-
-            def __eq__(self, other):
-                return True
-
-            def __ne__(self, other):
-                return False
-
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a"})
-
-        if position == "pre":
-            bad = {}
-            bad[_EvilKey("zzz")] = ["ghost"]          # 삭제 대상을 고스트로 바꿔치기
-            vec._collection.malformed_get_wheres = {1: bad}
-            _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-            assert chunk_vec_del == 0, (
-                f"고스트 id 를 지운 척하고 {chunk_vec_del!r} 를 발행했다")
-            assert not vec._collection.delete_calls, (
-                f"적대적 키 응답을 믿고 삭제를 날렸다: {vec._collection.delete_calls}")
-        else:
-            bad = {}
-            bad[_EvilKey("zzz")] = []                 # 생존 0으로 위장
-            vec._collection.lossy_delete_ids = {"a1"}  # 실제로는 하나도 안 지워진다
-            vec._collection.malformed_get_wheres = {2: bad}
-            _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-            assert chunk_vec_del is None, (
-                f"생존자를 확인하지 못했는데 {chunk_vec_del!r} 를 발행했다")
-
-    def test_zero_target_reports_zero_without_calling_delete(self, live, pack_sql):
-        """G21 — 대상이 0건이면 0이고, 빈 목록으로 delete 를 부르지 않는다.
-
-        **회귀 게이트다**: 원 결함(요청 수 보고)에서도 통과한다. "확인된 0" 이
-        장차 `None` 으로 과교정되는 것을 막는 것이 목적이고, 그 과교정 변이에서는
-        실제로 FAIL 한다.
-        """
-        _builder, graph, docs = live
-        vec = _FakeChromaVec({"b1": "pack-b"})
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del == 0, f"지울 것이 없었으니 0이다 (실제 {chunk_vec_del!r})"
-        assert not vec._collection.delete_calls
-
-    # ── chroma: 스토어 락 아래에서 한 덩어리로 돈다 ──────────────────────
-    def test_query_delete_readback_all_run_under_the_store_lock(self, live, pack_sql):
-        """G16 ⓐⓑ — 세 호출 전부 락 보유 중이고, 끝나면 풀린다."""
-        _builder, graph, docs = live
-        vec = _LockedChromaVec({"a1": "pack-a", "a2": "pack-a"})
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del == 2
-        depths = vec._collection.lock_depth_log
-        assert depths and all(d == 1 for d in depths), (
-            f"조회·삭제·재조회가 락 밖에서 돌았다: {depths}")
-        assert vec._lock.depth == 0, "정상 종료 후 락이 안 풀렸다"
-
-    def test_the_lock_is_released_when_the_delete_raises(self, live, pack_sql):
-        """G16 ⓑ — 예외 경로에서도 락이 풀린다(경고는 락 밖에서 찍힌다)."""
-        _builder, graph, docs = live
-        vec = _LockedChromaVec({"a1": "pack-a"})
-        vec._collection.fail_delete_ids = {"a1"}
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del is None
-        assert vec._lock.depth == 0, "예외로 빠져나오며 락을 쥔 채 남았다"
-
-    def test_the_collection_handle_is_re_read_after_taking_the_lock(self, live, pack_sql):
-        """G16 ⓒ — 락 획득 뒤의 `_collection` 을 쓴다.
-
-        `reset_collection()` 은 같은 락 아래에서 컬렉션을 교체한다. 락 전 스냅샷을
-        그대로 쓰면 **폐기된 컬렉션**에 조회·삭제를 날린다.
-        """
-        _builder, graph, docs = live
-        vec = _LockedChromaVec({"a1": "pack-a", "a2": "pack-a"},
-                               swap_rows={"n1": "pack-a"})
-        old = vec.pre_lock_collection
-
-        _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
-
-        assert chunk_vec_del == 1, (
-            "교체된 컬렉션(1건)이 아니라 옛 핸들(2건)을 봤다 — 락 안에서 핸들을 "
-            f"다시 안 읽으면 이 값이 2가 된다 (실제 {chunk_vec_del!r})")
-        assert not old.delete_calls, "폐기된 컬렉션에 삭제를 날렸다"
-        assert vec._collection.delete_calls == [["n1"]]
 
     # ── sql / sqlalchemy: rowcount 를 곧이곧대로 믿지 않는다 ─────────────
     def test_an_int_subclass_that_lies_in_comparisons_is_unconfirmed(self, live, pack_sql):
@@ -3610,17 +3039,9 @@ class TestDeletePackVectorCountIsConfirmedNotRequested:
 class TestDeletePackSummaryNamesTheActualBackend:
     """요약 문구의 백엔드 이름은 `_vec_backend` 판별 결과에서 온다 (#165).
 
-    종전엔 `벡터(sqlite-vec) N개` 고정이라 chroma·pgvector 로 돌아도 sqlite-vec 라고
+    종전엔 `벡터(sqlite-vec) N개` 고정이라 pgvector 로 돌아도 sqlite-vec 라고
     찍혔다. 카운트가 `None`(미확인)일 때 `None개` 로 찍히지도 않아야 한다.
     """
-
-    def test_chroma_is_named_chroma(self, live, pack_sql, capsys):
-        """G6."""
-        _builder, graph, docs = live
-        pack_load.delete_pack("pack-a", graph, docs,
-                              _FakeChromaVec({"a1": "pack-a"}), sql=pack_sql)
-        backend, count = _vec_line(capsys)
-        assert (backend, count) == ("chroma", "1"), f"{backend=} {count=}"
 
     def test_sql_is_named_sql(self, live, pack_sql, capsys):
         """G6."""
@@ -3657,13 +3078,11 @@ class TestDeletePackSummaryNamesTheActualBackend:
     def test_unconfirmed_count_prints_as_unconfirmed(self, live, pack_sql, capsys):
         """G7 — `None` 을 그대로 포맷하면 `None개` 가 된다."""
         _builder, graph, docs = live
-        vec = _FakeChromaVec({"a1": "pack-a"})
-        vec._collection.fail_delete_ids = {"a1"}
 
-        pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
+        pack_load.delete_pack("pack-a", graph, docs, _StubSqlVec(fail_execute=True), sql=pack_sql)
 
         backend, count = _vec_line(capsys)
-        assert (backend, count) == ("chroma", "미확인"), f"{backend=} {count=}"
+        assert (backend, count) == ("sql", "미확인"), f"{backend=} {count=}"
 
     def test_summary_does_not_reread_available(self, live, pack_sql, capsys):
         """G25 — 요약이 `available` 을 다시 읽으면 그 접근은 `try` 밖이라, 나중
@@ -3693,30 +3112,6 @@ class TestDeletePackSummaryNamesTheActualBackend:
         assert got == (0, 0, 0), f"흡수되고 0건이어야 한다 (실제 {got!r})"
         backend, count = _vec_line(capsys)
         assert (backend, count) == ("미지원", "0"), f"{backend=} {count=}"
-
-    def test_a_hostile_class_name_does_not_escape_from_the_warning(self, live, pack_sql, capsys):
-        """G29 — 경고의 인자 평가가 `try` 밖이면 적대적 메타클래스가 예외를 밖으로
-        내보낸다. base 에는 없던 탈출 경로다."""
-        class _EvilName(type):
-            def __getattribute__(cls, name):
-                if name == "__name__":
-                    raise RuntimeError("hostile metaclass blocked __name__")
-                return super().__getattribute__(name)
-
-        class _EvilVec(metaclass=_EvilName):
-            available = True
-
-            def __init__(self):
-                self._collection = _FakeChromaCollection({"a1": "pack-a"})
-                self._collection.malformed_get_wheres = {1: {"no_ids": []}}
-
-        _builder, graph, docs = live
-        vec = _EvilVec()
-
-        got = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)   # 예외가 새면 여기서 터진다
-
-        assert got == (0, 0, 0), f"삭제 미시도이므로 0이다 (실제 {got!r})"
-        assert not vec._collection.delete_calls
 
     def test_a_hostile_rowcount_does_not_mask_the_reason(self, live, pack_sql, caplog):
         """G30 — 미확인 사유 로그가 적대적 rowcount 의 속성 접근에서 터지면, 바깥
@@ -3766,7 +3161,7 @@ class TestDeletePackSummaryNamesTheActualBackend:
         backend, count = _vec_line(capsys)
         assert (backend, count) == ("미지원", "0"), f"{backend=} {count=}"
 
-    @pytest.mark.parametrize("path", ["chroma", "sql", "sqlalchemy"])
+    @pytest.mark.parametrize("path", ["sql", "sqlalchemy"])
     def test_the_reason_log_survives_a_hostile_object(self, live, pack_sql, caplog, path):
         """G32 — 사유 로그가 적대적 객체의 **포맷팅**에서 사라지면 안 된다.
 
@@ -3788,28 +3183,16 @@ class TestDeletePackSummaryNamesTheActualBackend:
 
         _builder, graph, docs = live
 
-        if path == "chroma":
-            class _HostileChromaVec(metaclass=_EvilStr):
-                available = True
-
-                def __init__(self):
-                    self._collection = _FakeChromaCollection({"a1": "pack-a"})
-                    self._collection.malformed_get_wheres = {1: {"no_ids": []}}
-
-            vec, expected, needle = _HostileChromaVec(), 0, "id 집합으로 읽을 수 없다"
-        elif path == "sql":
-            vec, expected, needle = _StubSqlVec(rowcount=_Hostile()), None, "삭제 수 미확인"
-        else:
-            vec, expected, needle = _StubSaVec(rowcount=_Hostile()), None, "삭제 수 미확인"
+        vec = (_StubSqlVec if path == "sql" else _StubSaVec)(rowcount=_Hostile())
 
         with caplog.at_level(logging.WARNING):
             _n, _c, chunk_vec_del = pack_load.delete_pack("pack-a", graph, docs, vec, sql=pack_sql)
 
-        assert chunk_vec_del == expected, f"카운트가 틀렸다: {chunk_vec_del!r}"
+        assert chunk_vec_del is None, f"카운트가 틀렸다: {chunk_vec_del!r}"
         rendered = []
         for r in caplog.records:
             rendered.append(r.getMessage())        # 실제 렌더링까지 해본다
-        assert any(needle in m for m in rendered), (
+        assert any("삭제 수 미확인" in m for m in rendered), (
             f"사유 로그가 포맷 단계에서 사라졌다 — 남은 기록: {rendered}")
 
     def test_unsupported_backend_name_access_raising_is_absorbed(self, live, pack_sql, caplog):
@@ -3911,238 +3294,6 @@ class TestDeletePackSummaryNamesTheActualBackend:
         assert (backend, count) == ("미지원", "0"), f"{backend=} {count=}"
 
 
-class TestVecMetaUpdateChromaReplace:
-    """`_vec_meta_update` 의 chroma 분기 — get→delete→add 치환 + 4축 후검증(R1, 2026-08-13).
-
-    2026-08-13 이전엔 이 분기가 `handle.update(ids=..., metadatas=...)` 하나였다
-    (`TestChromaBackendBranches.test_vec_meta_update_calls_collection_update`,
-    이 클래스로 대체). chromadb 의 `update` 는 **병합**이라 스키마가 줄어든 메타의
-    스테일 키를 못 지웠다(실측, `_FakeChromaCollection` docstring) — 그래서
-    delete+add 치환으로 바꿨고, 그 대가로 늘어난 실패 표면(get 2회·delete·add)을
-    아래에서 개별로 건다. 번호는 v18 설계의 게이트 번호와 대응한다.
-    """
-
-    # ① 부재 → False
-    def test_missing_record_returns_false(self):
-        vec = _FakeChromaVec({})
-        ok = pack_load._vec_meta_update(vec, "ghost", {"a": 1}, "pack-1")
-        assert ok is False
-        assert vec._collection.delete_calls == []
-        assert vec._collection.add_calls == []
-
-    # ② 존재+스테일 키 → True + 메타 정확 일치(스테일 소멸)
-    def test_replaces_and_drops_stale_metadata_keys(self):
-        vec = _FakeChromaVec({})
-        vec._collection.seed("c1", embedding=[0.1, 0.2, 0.3], document="본문",
-                              metadata={"pack_id": "pack-1", "stale": "old", "쪽": "1"})
-        ok = pack_load._vec_meta_update(vec, "c1", {"쪽": "99"}, "pack-1")
-        assert ok is True
-        assert vec._collection.metas["c1"] == {"쪽": "99"}, (
-            "치환이 아니라 병합이면 'stale' 키가 살아남는다")
-        assert vec._collection.delete_calls == [["c1"]]
-        assert vec._collection.add_calls[-1]["ids"] == ["c1"]
-
-    # ③ 임베딩 보존(+ 허용오차 값 비교 — v16 검수)
-    def test_embedding_is_preserved_exactly(self):
-        vec = _FakeChromaVec({})
-        emb = [0.11111, -0.22222, 0.33333]
-        vec._collection.seed("c1", embedding=emb, document="본문",
-                              metadata={"pack_id": "pack-1", "a": 1})
-        ok = pack_load._vec_meta_update(vec, "c1", {"a": 2}, "pack-1")
-        assert ok is True
-        assert vec._collection.embeddings["c1"] == emb
-
-    def test_embedding_within_float_tolerance_still_passes(self):
-        """float32 왕복 오차 수준(허용오차 1e-6 rel+abs)은 실패로 잡지 않는다."""
-        vec = _FakeChromaVec({})
-        emb = [1.0, 2.0, 3.0]
-        vec._collection.seed("c1", embedding=emb, document="본문",
-                              metadata={"pack_id": "pack-1", "a": 1})
-        real_add = vec._collection.add
-
-        def add_with_epsilon(ids, embeddings=None, documents=None, metadatas=None, uris=None):
-            if embeddings is not None:
-                embeddings = [[v + 1e-9 for v in row] for row in embeddings]
-            return real_add(ids, embeddings, documents, metadatas, uris)
-        vec._collection.add = add_with_epsilon
-
-        ok = pack_load._vec_meta_update(vec, "c1", {"a": 2}, "pack-1")
-        assert ok is True, "허용오차 이내 부동소수 미세오차까지 실패로 잡았다"
-
-    def test_embedding_value_drift_beyond_tolerance_fails_post_check(self):
-        """차원은 같지만 **값**이 달라지면 후검증이 잡는다(v16 검수 결함 재발 방지).
-
-        차원만 보는 후검증이었다면 이 케이스가 조용히 통과했다 — 임베딩 전체가
-        바뀌어도 True 가 나왔을 것이다.
-        """
-        vec = _FakeChromaVec({})
-        vec._collection.seed("c1", embedding=[1.0, 2.0, 3.0], document="본문",
-                              metadata={"pack_id": "pack-1", "a": 1})
-        real_add = vec._collection.add
-
-        def add_with_wrong_values(ids, embeddings=None, documents=None, metadatas=None, uris=None):
-            if embeddings is not None:
-                embeddings = [[v + 1.0 for v in row] for row in embeddings]  # 값 자체가 다르다
-            return real_add(ids, embeddings, documents, metadatas, uris)
-        vec._collection.add = add_with_wrong_values
-
-        ok = pack_load._vec_meta_update(vec, "c1", {"a": 2}, "pack-1")
-        assert ok is False, "임베딩 값이 전부 바뀌었는데 후검증을 통과했다"
-
-    # ⑥ URI 레코드 → delete 미호출 + False + warning + (fake upsert 후) URI 보존
-    def test_uri_record_is_not_replaced_and_returns_false(self, caplog):
-        vec = _FakeChromaVec({})
-        vec._collection.seed("c1", embedding=[0.1, 0.2], document="본문",
-                              metadata={"pack_id": "pack-1", "y": "1"}, uri="http://example.com/c1")
-        with caplog.at_level("WARNING"):
-            ok = pack_load._vec_meta_update(vec, "c1", {"y": "99"}, "pack-1")
-        assert ok is False
-        assert vec._collection.delete_calls == [], "URI 레코드인데 delete 가 불렸다"
-        assert vec._collection.add_calls == []
-        assert any("URI" in r.message for r in caplog.records), "URI 우회 경고가 안 남았다"
-
-    def test_uri_is_preserved_when_caller_falls_back_to_upsert(self, pack_sql):
-        """False 를 받은 호출자가 실제로 재임베딩(`upsert_texts`)으로 우회하면
-        URI 는 보존되고 메타는 병합된다 — `load_chunks_incremental` 전체 경로로 확인."""
-        vec = _FakeChromaVec({})
-        old_row = _chunk_row("c1", "본문A", y="1")
-        new_row = _chunk_row("c1", "본문A", y="99")
-        old_meta = transform_chunk_meta("pack-1", old_row)
-        vec._collection.seed("c1", embedding=[0.1, 0.2], document="본문A",
-                              metadata=old_meta, uri="http://example.com/c1")
-        live_chunks = {"c1": ("본문A", old_meta)}
-        chunks_file = _write_jsonl_chunks_tmp([new_row])
-
-        principal = Principal(user_id=_LIVE_TEST_USER, is_local=True, disabled=False)
-        with principal_scope(principal):
-            stats = pack_load.load_chunks_incremental(
-                "pack-1", chunks_file, vec, _NullDocs(), live_chunks, sql=pack_sql)
-        c_new, c_txt, c_meta, c_same, err, bypack_ids, _vu = stats
-
-        assert err == 0, "재임베딩 우회 경로에서 오류가 났다"
-        assert c_txt == 1, "재임베딩(텍스트) 경로로 카운트돼야 한다"
-        assert vec._collection.delete_calls == [], "URI 레코드는 delete 가 불리면 안 된다"
-        assert vec._collection.uris.get("c1") == "http://example.com/c1", "URI 가 사라졌다"
-
-    # ⑦ delete 실패 fake → False(예외 비전파) + warning
-    def test_delete_failure_returns_false_without_propagating(self, caplog):
-        vec = _FakeChromaVec({})
-        vec._collection.seed("c1", embedding=[0.1], document="본문",
-                              metadata={"pack_id": "pack-1", "a": 1})
-        vec._collection.fail_delete_ids = {"c1"}
-        with caplog.at_level("WARNING"):
-            ok = pack_load._vec_meta_update(vec, "c1", {"a": 2}, "pack-1")  # 예외가 새면 여기서 죽는다
-        assert ok is False
-        assert vec._collection.add_calls == [], "delete 가 실패했는데 add 를 시도했다"
-        assert "c1" in vec._collection._rows, "delete 실패 후에도 원본이 남아 있어야 한다"
-        assert any("치환 실패" in r.message for r in caplog.records)
-
-    # ⑧ add 실패 → 복구 add 미호출(부재 유지) + False
-    def test_add_failure_leaves_record_absent_without_recovery_add(self, caplog):
-        vec = _FakeChromaVec({})
-        vec._collection.seed("c1", embedding=[0.1], document="본문",
-                              metadata={"pack_id": "pack-1", "a": 1})
-        vec._collection.fail_add_ids = {"c1"}
-        with caplog.at_level("WARNING"):
-            ok = pack_load._vec_meta_update(vec, "c1", {"a": 2}, "pack-1")
-        assert ok is False
-        assert vec._collection.delete_calls == [["c1"]], "delete 는 실제로 실행돼야 한다"
-        assert len(vec._collection.add_calls) == 1, (
-            "add 실패 후 복구용 재-add 를 시도했다 — 설계는 '부재 유지'를 요구한다")
-        assert "c1" not in vec._collection._rows, "add 실패 후 레코드가 부재 상태로 남아야 한다"
-
-    # ⑩ add 무동작(lossy 포함) fake → 후검증 False
-    def test_lossy_add_that_drops_embedding_fails_post_check(self):
-        """add 가 예외 없이 '성공'하지만 메타만 쓰고 임베딩·문서를 비우면
-        (v11 검수가 잡은 lossy add) 후검증이 잡아야 한다."""
-        vec = _FakeChromaVec({})
-        vec._collection.seed("c1", embedding=[0.1, 0.2], document="본문",
-                              metadata={"pack_id": "pack-1", "a": 1})
-        vec._collection.lossy_add_ids = {"c1"}
-        ok = pack_load._vec_meta_update(vec, "c1", {"a": 2}, "pack-1")
-        assert ok is False, "메타만 남기고 임베딩을 비운 lossy add 를 후검증이 못 잡았다"
-        # lossy 경로라도 메타 자체는 반영됐을 수 있다 — 그래도 함수는 False 를 내야
-        # 호출자가 재임베딩으로 우회해 임베딩 손실을 복구한다.
-        assert vec._collection.embeddings.get("c1") is None
-
-    # ⑫ add 실패 후 호출자 재임베딩 경로 — 최종 메타 정확 일치(스테일 무잔존)
-    def test_add_failure_then_caller_reembed_leaves_no_stale_keys(self, pack_sql):
-        """add 가 실패하면 delete 로 이미 레코드가 지워진 상태다(⑧) — 호출자가
-        재임베딩(upsert_texts)으로 우회하면 그 upsert 는 **부재 위에서** 실행되므로
-        병합할 옛 메타가 없다. 최종 메타가 새 메타와 정확히 같아야 한다(스테일 무잔존).
-        """
-        vec = _FakeChromaVec({})
-        old_row = _chunk_row("c1", "본문A", stale="old", x="1")
-        new_row = _chunk_row("c1", "본문A", x="99")   # 텍스트 불변, 메타만 변경(stale 제거)
-        # #110: 적재기가 청크 metadata 에 space 를 항상 넣으므로 기준선도 space 를 가진다.
-        old_meta = with_chunk_space(transform_chunk_meta("pack-1", old_row), "evidence")
-        new_meta = with_chunk_space(transform_chunk_meta("pack-1", new_row), "evidence")
-        vec._collection.seed("c1", embedding=[0.1], document="본문A", metadata=old_meta)
-        vec._collection.fail_add_ids = {"c1"}
-        live_chunks = {"c1": ("본문A", old_meta)}
-        chunks_file = _write_jsonl_chunks_tmp([new_row])
-
-        principal = Principal(user_id=_LIVE_TEST_USER, is_local=True, disabled=False)
-        with principal_scope(principal):
-            stats = pack_load.load_chunks_incremental(
-                "pack-1", chunks_file, vec, _NullDocs(), live_chunks, sql=pack_sql)
-        c_new, c_txt, c_meta, c_same, err, bypack_ids, _vu = stats
-
-        assert err == 0
-        assert c_txt == 1, "add 실패 → 재임베딩 경로로 떨어져야 한다"
-        assert vec._collection.metas["c1"] == new_meta, (
-            f"재임베딩 후에도 스테일 키가 남았다: {vec._collection.metas.get('c1')}")
-
-    # ⑬ get(선·후) 예외 fake → False(비전파)
-    def test_pre_get_exception_returns_false_without_propagating(self):
-        vec = _FakeChromaVec({})
-        vec._collection.seed("c1", embedding=[0.1], document="본문",
-                              metadata={"pack_id": "pack-1", "a": 1})
-        vec._collection.fail_get_calls = {1}      # 선(존재확인) get
-        ok = pack_load._vec_meta_update(vec, "c1", {"a": 2}, "pack-1")  # 예외가 새면 여기서 죽는다
-        assert ok is False
-        assert vec._collection.delete_calls == [], "선-get 이 실패했는데 delete 로 진행했다"
-
-    def test_post_get_exception_returns_false_without_propagating(self):
-        vec = _FakeChromaVec({})
-        vec._collection.seed("c1", embedding=[0.1], document="본문",
-                              metadata={"pack_id": "pack-1", "a": 1})
-        vec._collection.fail_get_calls = {2}      # 후(검증) get
-        ok = pack_load._vec_meta_update(vec, "c1", {"a": 2}, "pack-1")  # 예외가 새면 여기서 죽는다
-        assert ok is False
-        assert vec._collection.delete_calls == [["c1"]], "후-get 실패 전까지는 delete+add 가 진행돼야 한다"
-
-    # ⑭ delete 실패 통합 시나리오 — 겹치는 키 갱신 + 여분 스테일 키 잔존(#175 창)
-    def test_delete_failure_then_caller_upsert_merges_and_leaves_stale_window(self, pack_sql):
-        """delete 가 실패하면 레코드가 원본 그대로 남는다(⑦) — 호출자가 재임베딩
-        (upsert_texts→upsert)으로 우회하면 그 upsert 는 **기존 레코드 위에서 병합**된다.
-        겹치는 키("x")는 새 값으로 갱신되지만 스테일 키("stale")는 살아남는다 —
-        이것이 localcrab#175 로 등록된, 아직 닫지 않은 창이다. 창의 존재와 정확한
-        범위를 여기서 못박아 소리 없이 넓어지지 않게 한다.
-        """
-        vec = _FakeChromaVec({})
-        old_row = _chunk_row("c1", "본문A", stale="old", x="1")
-        new_row = _chunk_row("c1", "본문A", x="99")
-        old_meta = with_chunk_space(transform_chunk_meta("pack-1", old_row), "evidence")
-        expected_meta = dict(old_meta, x="99")   # 겹치는 키 갱신 + stale 잔존(#175)
-        vec._collection.seed("c1", embedding=[0.1], document="본문A", metadata=old_meta)
-        vec._collection.fail_delete_ids = {"c1"}
-        live_chunks = {"c1": ("본문A", old_meta)}
-        chunks_file = _write_jsonl_chunks_tmp([new_row])
-
-        principal = Principal(user_id=_LIVE_TEST_USER, is_local=True, disabled=False)
-        with principal_scope(principal):
-            stats = pack_load.load_chunks_incremental(
-                "pack-1", chunks_file, vec, _NullDocs(), live_chunks, sql=pack_sql)
-        c_new, c_txt, c_meta, c_same, err, bypack_ids, _vu = stats
-
-        assert err == 0
-        assert c_txt == 1
-        assert vec._collection.metas["c1"] == expected_meta, (
-            f"#175 창의 정확한 모양이 바뀌었다(겹치는 키 갱신 + 스테일 잔존): "
-            f"{vec._collection.metas.get('c1')}")
-
-
 def _chunk_row(chunk_id, text, **metadata):
     """`load_chunks_incremental` 이 읽는 청크 행 하나. `metadata` 키워드는
     `transform_chunk_meta` 가 읽는 중첩 `metadata` 서브딕트로 들어간다 — 최상위에
@@ -4171,83 +3322,11 @@ class _NullDocs:
         pass
 
 
-class TestVecMetaUpdateChromaUriRealBackend:
-    """[U3, #175 v2] Same scenario as
-    ``TestVecMetaUpdateChromaReplace.test_uri_is_preserved_when_caller_falls_back_to_upsert``
-    (⑥), but against a REAL ``ChromaStore``/chromadb collection instead of the
-    ``_FakeChromaVec`` double — proves ``_vec_meta_update``'s uri branch (False
-    return) plus the caller's ``upsert_texts`` fallback (now merge-routed for
-    uri ids, see ``ChromaStore.upsert_texts``) actually preserve the uri
-    end-to-end through production code on *both* sides of the seam, not just
-    against a double that encodes the same assumption twice."""
-
-    def _seed_uri_record(self, vec, doc_id, document, metadata, uri):
-        vec._collection.add(
-            ids=[doc_id], embeddings=[[0.1] * 32], documents=[document],
-            metadatas=[metadata], uris=[uri],
-        )
-
-    def test_vec_meta_update_returns_false_for_real_uri_record(self, tmp_path):
-        from _vec_helpers import build_vector_store
-        vec = build_vector_store("chroma", tmp_path)
-        # pack_id 를 심고 같은 값으로 호출한다 — chroma 분기는 uri 검사보다 팩 소유
-        # 검사가 앞서므로(#172), 팩을 일치시켜야 False 의 원인이 URI 분기임이 확정된다.
-        self._seed_uri_record(
-            vec, "c1", "본문", {"pack_id": "pack-1", "y": "1"}, "http://example.com/c1"
-        )
-        # 대조군: uri 만 없는 같은 조건의 레코드는 True 여야 한다.
-        vec.upsert_texts(texts=["본문"], metadatas=[{"pack_id": "pack-1", "y": "1"}], ids=["c2"])
-        assert pack_load._vec_meta_update(
-            vec, "c2", {"pack_id": "pack-1", "y": "99"}, "pack-1"
-        ) is True, "대조군(uri 없음)이 False — False 의 원인이 URI 분기가 아니다"
-
-        ok = pack_load._vec_meta_update(
-            vec, "c1", {"pack_id": "pack-1", "y": "99"}, "pack-1"
-        )
-
-        assert ok is False, "실 chroma URI 레코드에서 _vec_meta_update 가 True 를 냈다"
-        got = vec._collection.get(ids=["c1"], include=["uris"])
-        assert got["uris"][0] == "http://example.com/c1", (
-            "False 반환 자체가 (재임베딩 우회 전에) URI 를 건드렸다")
-
-    def test_uri_preserved_end_to_end_through_load_chunks_incremental(self, tmp_path, pack_sql):
-        """_vec_meta_update → False → load_chunks_incremental 의 재임베딩
-        폴백(upsert_texts, 이제 uri id 는 merge 경로) 경유 → URI 잔존 +
-        document/meta 갱신 + 성공 카운터(c_txt) 단언."""
-        from _vec_helpers import build_vector_store
-        vec = build_vector_store("chroma", tmp_path)
-
-        old_row = _chunk_row("c1", "본문A", y="1")
-        new_row = _chunk_row("c1", "본문A", y="99")   # 텍스트 불변, 메타만 변경
-        old_meta = with_chunk_space(transform_chunk_meta("pack-1", old_row), "evidence")
-        new_meta = with_chunk_space(transform_chunk_meta("pack-1", new_row), "evidence")
-
-        self._seed_uri_record(vec, "c1", "본문A", old_meta, "http://example.com/c1")
-        live_chunks = {"c1": ("본문A", old_meta)}
-        chunks_file = _write_jsonl_chunks_tmp([new_row])
-
-        principal = Principal(user_id=_LIVE_TEST_USER, is_local=True, disabled=False)
-        with principal_scope(principal):
-            stats = pack_load.load_chunks_incremental(
-                "pack-1", chunks_file, vec, _NullDocs(), live_chunks, sql=pack_sql)
-        c_new, c_txt, c_meta, c_same, err, bypack_ids, _vu = stats
-
-        assert err == 0, "재임베딩 우회 경로에서 오류가 났다"
-        assert c_txt == 1, "재임베딩(텍스트) 경로로 카운트돼야 한다"
-
-        got = vec._collection.get(
-            ids=["c1"], include=["documents", "metadatas", "uris"])
-        assert got["uris"][0] == "http://example.com/c1", "URI 가 사라졌다"
-        assert got["documents"][0] == "본문A"
-        assert got["metadatas"][0] == new_meta, (
-            f"메타가 새 값으로 갱신되지 않았다: {got['metadatas'][0]}")
-
-
 class _SqlAlchemyVecLike:
     """pgvector 형태 흉내 — `_engine`/`_table` 만 노출한다(실 SQLAlchemy 엔진, in-memory
     SQLite 위에서 돈다).
 
-    `_vec_backend()` 는 `_conn`/`conn` 도 `_collection` 도 없고 `_engine` 만 있는
+    `_vec_backend()` 는 `_conn`/`conn` 도 없고 `_engine` 만 있는
     이 형태를 `"sqlalchemy"` 로 인식해야 한다 — pgvector 실스토어가 실제로
     `_engine`/`_table` 만 노출한다(load.py `_vec_backend` docstring).
     `begin()`/`connect()` 컨텍스트와 `rowcount`/`scalar()` 를 손으로 흉내내는 대신
@@ -4639,69 +3718,6 @@ class TestVecMetaUpdatePackScope:
         assert ok is True
         assert vec.full_row("c1") == ("pack-b", "본문", new_meta)
 
-    # ── chroma ─────────────────────────────────────────────────────────
-    def test_chroma_cross_pack_fast_path_is_false_and_leaves_foreign_row_untouched(self):
-        vec = _FakeChromaVec({})
-        a_meta = {"pack_id": "pack-a", "document_id": "docA"}
-        vec._collection.seed("c1", pack_id="pack-a", embedding=[0.1, 0.2],
-                              document="본문A", metadata=a_meta)
-
-        ok = pack_load._vec_meta_update(
-            vec, "c1", {"pack_id": "pack-b", "document_id": "docB"}, "pack-b")
-
-        assert ok is False, "남의 팩(chroma) 행에 fast-path 가 True 를 냈다"
-        assert vec._collection.delete_calls == [], "fast-path False 인데도 delete 가 불렸다"
-        assert vec._collection.metas["c1"] == a_meta, (
-            "fast-path False 인데도 남의 행 메타가 건드려졌다 — 부분 오염")
-        assert vec._collection.documents["c1"] == "본문A"
-
-    def test_chroma_cross_pack_full_caller_path_is_rejected_and_keeps_the_owners_row(self, pack_sql):
-        """[#197] 남의 팩 슬롯으로 가는 재임베딩 폴백은 거부되고, 그 청크는
-        실패로 세어진다. 남의 행은 무손상이다.
-
-        종전 이름은 `..._ends_with_a_complete_pack_b_row` 였고 `err == 0` 과
-        슬롯이 팩 B 로 넘어가는 것을 요구했다. 그 요구가 #197 의 결함이다."""
-        vec = _FakeChromaVec({})
-        vec._collection.seed("c1", pack_id="pack-a", embedding=[0.1, 0.2], document="본문",
-                              metadata={"pack_id": "pack-a", "document_id": "docA"})
-        before_meta = dict(vec._collection.metas["c1"])
-        before_doc = vec._collection.documents["c1"]
-
-        # `document_id` 대신 `tag` 로 메타를 갈린다(위 sql(vec0) 케이스의 주석 참고).
-        old_row = _chunk_row("c1", "본문", tag="B-old")
-        new_row = _chunk_row("c1", "본문", tag="B-new")
-        old_b_meta = transform_chunk_meta("pack-b", old_row)
-        live_chunks = {"c1": ("본문", old_b_meta)}
-        chunks_file = _write_jsonl_chunks_tmp([new_row])
-
-        principal = Principal(user_id=_LIVE_TEST_USER, is_local=True, disabled=False)
-        with principal_scope(principal):
-            stats = pack_load.load_chunks_incremental(
-                "pack-b", chunks_file, vec, _NullDocs(), live_chunks, sql=pack_sql)
-        c_new, c_txt, c_meta, c_same, err, _bypack, _vu = stats
-
-        assert err == 1, f"교차 팩 청크가 실패로 세어지지 않았다 (err={err})"
-        assert (c_txt, c_meta) == (0, 0), (
-            f"거부된 청크가 진전으로 세어졌다 (c_txt={c_txt} c_meta={c_meta})")
-        assert vec._collection.metas["c1"] == before_meta, (
-            f"팩 A 의 메타가 건드려졌다: {vec._collection.metas.get('c1')}")
-        assert vec._collection.documents["c1"] == before_doc, (
-            "팩 A 의 document 가 건드려졌다")
-
-    def test_chroma_same_pack_meta_only_update_is_true_and_touches_only_metadata(self):
-        vec = _FakeChromaVec({})
-        old_meta = {"pack_id": "pack-b", "document_id": "docB-old"}
-        vec._collection.seed("c1", pack_id="pack-b", embedding=[0.1, 0.2], document="본문",
-                              metadata=old_meta)
-        new_meta = {"pack_id": "pack-b", "document_id": "docB-new"}
-
-        ok = pack_load._vec_meta_update(vec, "c1", new_meta, "pack-b")
-
-        assert ok is True
-        assert vec._collection.metas["c1"] == new_meta
-        assert vec._collection.documents["c1"] == "본문"
-
-
 class TestSqlalchemyMetaUpdateSql:
     """`_sqlalchemy_meta_update_sql` — PG 에서는 스토어 관례(::jsonb 캐스트)와
     일치해야 하고(codex 리뷰 차단 지적), 테스트 더블이 쓰는 sqlite dialect 에는
@@ -4903,7 +3919,7 @@ class TestPackLiveCountsIsTheSingleSourceOfTruth:
 
         `_vec_backend()`가 `_conn`/`_table`을 가진 sqlite-vec 형태(`_SqliteVecLike`)를
         인식해 실제로 세야 한다 — 종전에는 `getattr(vec, "_conn")`을 직접 봐서
-        Chroma·pgvector에서 늘 0이었는데, 그 버그가 이 스텁으로는 안 잡혔다
+        pgvector에서 늘 0이었는데, 그 버그가 이 스텁으로는 안 잡혔다
         (스텁이 sqlite-vec 형태라 우연히 통과했다). 여기서 명시적으로 int 계약을 건다.
         """
         graph, docs, _ = self._stores(tmp_path)
@@ -5866,19 +4882,19 @@ class TestLoaderReplaysServerStampedIdentity:
 class TestSlotOwnershipThroughTheRealStores:
     """[#197] 더블이 아니라 실 스토어를 태워 교차 팩 청크의 결과를 고정한다.
 
-    바로 위 `TestVecMetaUpdatePackScope` 는 세 백엔드 형태를 더블로 태운다.
+    바로 위 `TestVecMetaUpdatePackScope` 는 백엔드 형태를 더블로 태운다.
     더블만으로 계약을 고정하면 더블과 실 스토어가 갈라져도 아무도 모르므로,
-    같은 시나리오를 실 `SqliteVecStore` 와 실 `ChromaStore` 로도 한 번 태운다.
+    같은 시나리오를 실 `SqliteVecStore` 로도 한 번 태운다.
     """
 
-    @pytest.fixture(params=["sqlite-vec", "chroma"])
-    def real_vec(self, request, tmp_path):
+    @pytest.fixture
+    def real_vec(self, tmp_path):
         import sys
 
         sys.path.insert(0, str(pathlib.Path(__file__).parent))
         from _vec_helpers import build_vector_store
 
-        store = build_vector_store(request.param, tmp_path / "realvec")
+        store = build_vector_store("sqlite-vec", tmp_path / "realvec")
         assert store.available
         yield store
         if hasattr(store, "close"):

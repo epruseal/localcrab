@@ -40,7 +40,7 @@ def test_bm25_handles_korean_relation_questions() -> None:
 
 
 def test_hybrid_query_expands_graph_from_bm25_anchor_for_relation_intent() -> None:
-    class FakeChroma:
+    class FakeVector:
         available = False
 
     class FakeDocStore:
@@ -85,7 +85,7 @@ def test_hybrid_query_expands_graph_from_bm25_anchor_for_relation_intent() -> No
             ]
 
     graph = FakeGraph()
-    hybrid = HybridQuery(FakeChroma(), graph)  # type: ignore[arg-type]
+    hybrid = HybridQuery(FakeVector(), graph)  # type: ignore[arg-type]
     hybrid._doc_store = FakeDocStore()
 
     results = hybrid.query(

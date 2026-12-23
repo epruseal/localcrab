@@ -23,14 +23,11 @@ Every axis function returns ``{"state": ..., "count": ...}`` with:
 
 - ``"known"``, ``count=n``  -- an EXACT count. ``n == 0`` is the only
   state/count pair that means "confirmed empty".
-- ``"known_at_least"``, ``count=n`` -- a positive LOWER bound (vectors
-  only, when a bounded backend read hits its cap). The true count is
-  ``>= n`` but unknown beyond that.
 - ``"unknown"``, ``count=None`` -- the axis is configured (its store type
   exists in this deployment) but this call could not count it: the store
   is unavailable, the connection failed, or the capability raised.
   NEVER collapsed to ``0`` -- see ``opencrab.pack.load.pack_live_counts``
-  and ``opencrab.pack.fork._count_pack_vectors``'s docstrings for the
+  and ``opencrab.pack.fork.count_pack_vectors``'s docstrings for the
   None-vs-0 confusion this repeats a stance against.
 - ``"not_applicable"``, ``count=None`` -- the axis's store type has no
   concept of this axis at all in this deployment (no write path exists),
@@ -48,7 +45,7 @@ cause or a repair action:
   applicable axis is known zero, and no axis is unknown. Hygiene, not
   loss -- NOT an automatic deletion candidate.
 - ``content_residue``: ready, graph node count is known zero, and some
-  applicable axis is known positive or known_at_least. Potential loss --
+  applicable axis is known positive. Potential loss --
   NOT an automatic attribution of cause.
 - ``incomplete_observation``: ready, graph node count is not known
   positive, and the row is neither of the above two. This is the
@@ -71,7 +68,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from opencrab.pack.fork import FORK_MAX_VECTORS, count_pack_vectors_bounded
+from opencrab.pack.fork import count_pack_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -147,28 +144,19 @@ def doc_nodes_axis(docs: Any, pack_id: str) -> dict[str, Any]:
         return _axis("unknown", None)
 
 
-def vectors_axis(vec: Any, pack_id: str, cap: int = FORK_MAX_VECTORS) -> dict[str, Any]:
-    """SQL/SQLAlchemy exact ``COUNT``, Chroma bounded
-    ``get(limit=cap + 1, include=[])`` -- via ``count_pack_vectors_bounded``
-    (added for #407, generalizes ``fork.py``'s private
-    ``_count_pack_vectors`` for this public reuse). Reuses ``fork.py``'s
-    own preflight cap (``FORK_MAX_VECTORS``) as the default bound so this
-    diagnostic never materializes more ids than a fork already would.
+def vectors_axis(vec: Any, pack_id: str) -> dict[str, Any]:
+    """Exact ``COUNT`` via ``fork.py``'s ``count_pack_vectors``.
 
-    ``count_pack_vectors_bounded`` only fails closed to ``("unknown",
-    None)`` for an unrecognized/absent backend -- a live backend that
-    raises mid-query (connection dropped during ``execute()``/``get()``/
-    ``connect()``) propagates that exception, because its other caller
-    (``fork.py``'s preflight) wants a hard failure there, not a silent
-    unknown. This axis wrapper wants the opposite (never crash the
-    diagnostic; report ``unknown`` like every other axis function here
-    does), so the catch lives here rather than in the shared counter."""
+    That counter lets a live backend's mid-query exception propagate, because
+    ``fork_pack`` wants a hard failure there, not a silent unknown. This axis
+    wrapper wants the opposite (never crash the diagnostic; report ``unknown``
+    like every other axis function here does), so the catch lives here."""
     try:
-        state, count = count_pack_vectors_bounded(vec, pack_id, cap)
+        count = count_pack_vectors(vec, pack_id)
     except Exception as exc:  # noqa: BLE001 -- unavailable/connection failure -> unknown, never 0
         logger.debug("vectors_axis(%s): count failed: %s", pack_id, exc)
-        return _axis("unknown", None)
-    return _axis(state, count)
+        count = None
+    return _axis("unknown", None) if count is None else _axis("known", count)
 
 
 def classify(registry_ready: bool, axes: dict[str, dict[str, Any]]) -> str:
@@ -186,8 +174,6 @@ def classify(registry_ready: bool, axes: dict[str, dict[str, Any]]) -> str:
     graph_known_zero = graph_nodes["state"] == "known" and graph_nodes["count"] == 0
 
     def _is_residue(axis: dict[str, Any]) -> bool:
-        if axis["state"] == "known_at_least":
-            return True
         return axis["state"] == "known" and (axis["count"] or 0) > 0
 
     applicable = [axes[name] for name in _OTHER_AXES if axes[name]["state"] != "not_applicable"]

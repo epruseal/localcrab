@@ -35,7 +35,7 @@ NODE = {"space": "concept", "node_type": "Entity", "node_id": "e-584-1",
 
 
 @pytest.fixture
-def stack(tmp_path, monkeypatch):
+def stack(tmp_path, monkeypatch, mock_embedding):
     """Real local store stack in ``tmp_path``. ``LOCAL_DATA_DIR`` points the
     MCP write lock at the same folder."""
     from opencrab.ontology.builder import OntologyBuilder
@@ -48,9 +48,7 @@ def stack(tmp_path, monkeypatch):
     )
 
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-    settings = Settings(
-        STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path), EMBEDDING_BACKEND="local",
-    )
+    settings = Settings(STORAGE_MODE="local", LOCAL_DATA_DIR=str(tmp_path))
     graph = make_graph_store(settings)
     docs = make_doc_store(settings)
     vector = make_vector_store(settings)

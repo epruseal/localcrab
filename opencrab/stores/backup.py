@@ -2040,7 +2040,7 @@ def _directory_note(target: BackupTarget, destination: Path, source: Path) -> st
     """
     note = (
         "directory copy: consistent only if nothing wrote to it during the run "
-        "(chroma.lock is a shared lock with the offline batch loader, see issue #140)"
+        "(this version never writes to it; stop any older version that does)"
     )
     inner = destination / "chroma.sqlite3"
     if inner.is_symlink():

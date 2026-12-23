@@ -105,10 +105,10 @@ pytest 대상: `tests/test_pack_jsonl_io.py`의 `TestShardPathsSingleScandirPass
 |---|---|---|
 | **회수** — 지운다 | `delete_pack` 의 graph_nodes·doc_nodes | `pack_id` |
 | | `delete_pack` 의 doc_sources | `pack_id` \| `source` |
-| | `delete_pack`·`live_pack_state`·`pack_live_counts` 의 chroma | `pack_id` |
+| | `delete_pack`·`live_pack_state` 의 벡터 | `pack_id` |
 | **대사** — 센다·비교한다 | `COUNT_SQL` 노드·엣지 · `live_pack_state` 노드·엣지·`doc_node_spaces` | `pack_id` |
 | | `COUNT_SQL["docs"]` · `live_pack_state` 청크 | `pack_id` \| `source` |
-| | `pack_live_counts` **벡터축** | sql·sqlalchemy: `pack_id` 컬럼 · chroma: `pack_id` |
+| | `pack_live_counts` **벡터축** | `pack_id` 컬럼 |
 
 **두 축이 갈리는 자리는 청크축 하나뿐이다.** `doc_sources` 는 회수도 대사도 `pack_id | source`
 를 본다 — `transform_chunk_meta` 가 `source = pack_name` 을 **강제**하고 원본 `source` 는
@@ -271,12 +271,12 @@ SELECT COUNT(*) FROM graph_nodes
 ### 2. `pack_live_counts()` 는 `int | None` 을 돌려준다
 
 `None` 은 **"셀 방법이 없다"**(백엔드가 팩 단위 열거를 지원 안 함), `0` 은 **"세어 보니 없다"** 다.
-다른 사실이라 섞으면 안 된다 — 종전에는 둘 다 `0` 이라 Chroma·pgvector 에서 **항상 결손처럼
+다른 사실이라 섞으면 안 된다 — 종전에는 둘 다 `0` 이라 pgvector 에서 **항상 결손처럼
 보였다**. 호출자는 **산술 전에 `None` 을 걸러라.** 그냥 빼면 `TypeError` 다.
 
 벡터 스토어의 `available` 읽기가 예외를 내도 `vectors` 는 `None` 이다(#653). 노드, 엣지, 문서 축은
 그대로 센다. 증분 마감은 삭제를 모두 마친 뒤 이 함수로 대사하므로, 이 읽기 실패가 이미 끝난 삭제의
-반환 dict 를 잃게 하지 않는다. 모양 판별, 카운트 질의, 컬렉션 조회의 예외는 종전대로 호출자에게 전파된다.
+반환 dict 를 잃게 하지 않는다. 모양 판별과 카운트 질의의 예외는 종전대로 호출자에게 전파된다.
 
 ### 3. `load_nodes_incremental(..., doc_node_spaces=)` 는 **필수**다
 
@@ -420,25 +420,13 @@ Python 술어와 SQL 조각을 같은 정의에서 낸다. 두 벌로 두면 갈
 재현: 같은 node_id 격자(`dataset:` · `DATASET:` · `DaTaSeT:` · `created_by` 없음)를 두 구현에
 태워 판정이 일치하는지 본다.
 
-### 5. `_vec_meta_update`의 chroma 분기는 delete+add **치환**이다
+### 5. `_vec_meta_update`는 메타데이터를 **치환**한다
 
-chromadb의 `update`/`upsert`는 메타데이터를 **병합**한다(겹치는 키만 갱신, 그 외 키는
-존속) — 실측(2026-08-12, chromadb 1.5.7, `EphemeralClient`). 청크 스키마가 줄어들어
-없어진 옛 메타 키(스테일 키)를 지우려면 병합이 아니라 치환이 필요해서, 이 분기는
-`delete`+`add`로 레코드를 처음부터 다시 짓는다.
+텍스트가 그대로인 청크는 임베딩을 두고 메타데이터 열만 통째로 바꾼다. 병합이 아니므로
+청크 스키마가 줄어 없어진 옛 메타 키가 남지 않는다. 요청 팩이 소유한 행이 없으면 `False`를
+돌려 호출자가 재임베딩으로 우회하게 한다.
 
-URI가 붙은 레코드(`uris` API로 만들어진 레코드 — 이 시스템은 그런 레코드를 생산하지
-않는다)는 **치환하지 않는다.** 외부 기록으로 보고 `False`를 돌려 호출자가 upsert
-병합으로 우회하게 한다. 치환 후에는 4축을 검증한다 — ID 동일성, 메타 정확 일치, 문서
-일치, 임베딩 존재·차원·허용오차(상대+절대 `1e-6`) 값 비교. 하나라도 어긋나면 `False`
-(재임베딩으로 우회).
-
-**닫지 않은 창**: `delete`가 실패하고 호출자가 upsert로 우회하면, 겹치는 메타 키는
-갱신되지만 그 외 스테일 키는 살아남는다(병합이므로). 이 창은 `localcrab#175`로
-위임돼 있다 — `_vec_meta_update`가 닫는 범위가 아니다.
-
-재현: `tests/test_pack_load.py`의 `TestVecMetaUpdateChromaReplace`(결함주입
-`_FakeChromaCollection`으로 get/delete/add 각 실패 축과 후검증 축을 개별로 확인).
+재현: `tests/test_pack_load.py`의 `_vec_meta_update` 시험.
 
 ### 6. 다섯 파일과 PG의 `delete_pack`은 재개 저널로 부분 삭제 상태를 식별한다(#327)
 
@@ -475,16 +463,15 @@ URI가 붙은 레코드(`uris` API로 만들어진 레코드 — 이 시스템�
 벡터 축은 세 갈래로 갈린다 — `_delete_pack_vectors()` docstring 참고: 백엔드 모양
 자체가 없으면(구조적 미지원) 즉시 `done=True`, 모양은 있는데 `available=False`면
 (연결·초기화 실패) 재시도 대상으로 `done=False`, `available=True`면 기존 kind 기반
-삭제를 실행하고 확인 결과로 `done` 을 정한다.
+삭제를 실행하고 확인 결과로 `done` 을 정한다. 가용한데 코드가 모르는 모양이면 지우지 않고
+미확인(`done=False`)으로 남긴다(#361).
 
 축 실행 순서는 `node_twin_loop`, `vectors`, `doc_node_extra_and_sources`, `graph_nodes` 다(#640).
 벡터를 그 소유 행(노드 벡터는 그래프 노드, 청크 벡터는 doc_sources 행)보다 먼저 지운다.
 `vectors` 가 done 이 아니면 `doc_node_extra_and_sources` 축은 doc_nodes 만 지우고 doc_sources 는
 남기며 done 이 되지 않는다. `graph_nodes` 축은 `node_twin_loop` 과 `vectors` 가 모두 done 일 때만
-진입한다. chroma 분기는 삭제 뒤 재조회에서 요청한 id 가 하나라도 남아 있으면 `vectors` 를 done 으로
-두지 않는다. 그래서 `vectors` done 은 이번 시도에서 확인하지 못한 것이 없고 확인된 생존 벡터도
-없다는 뜻이다(열거를 못 하는 가용 백엔드는 지우지 않고 done 이 된다. 6-2절 1번). 세부와 불가피
-조건은 아래 6-2절에 있다.
+진입한다. 그래서 `vectors` done 은 이번 시도에서 확인하지 못한 것이 없고 확인된 생존 벡터도
+없다는 뜻이다. 세부와 불가피 조건은 아래 6-2절에 있다.
 
 **삭제 진입점의 소유권 게이트(#434).** `delete_pack` 과 `incremental_finalize` 는 키워드
 전용 필수 `sql`(등록부 `SQLStore`)을 받고, 진입에서 `require_live_data`, 바인딩된
@@ -694,8 +681,8 @@ BM25 쪽 제외 시점은 색인 경로마다 다르다. SQLite 노드 색인(#5
   정상 객체인 다른 팩 그래프나 원본만으로는 요청 팩 슬롯을 보호하지 않는다. 원본은 해석한 소유 팩을 기존
   SQL 소유 술어로도 확인한다. 무소유, 손상, 판독 불일치와 PG 문자열 스칼라는 보존한다. 현재 그래프 앵커,
   보호 id와 doc 축 뒤에도 남은 요청 팩 doc 행은 슬롯을 보호한다. doc 앵커도 그래프 유무와 무관하게 보호한다.
-  회수는 현재 슬롯이 요청 팩 소유로 확인될 때만 수행한다. SQL은 실제 `pack_id` 열을 읽고 Chroma는 기존
-  공유 잠금 안에서 팩 술어로 조회하고 같은 원시 핸들로 삭제한다. 다른 팩 슬롯은 보존한다. 조회나 삭제가
+  회수는 현재 슬롯이 요청 팩 소유로 확인될 때만 수행한다. 실제 `pack_id` 열을 읽어
+  판정한다. 다른 팩 슬롯은 보존한다. 조회나 삭제가
   실패한 id는 기존 벡터 실패 경로가 소유 행 삭제를 보류한다. 이 회수의 요청 수는 `vec_orphan_del`에 합산한다.
 
 - `ready`: 벡터 고아 정리(대상은 고아 후보에서 스냅샷 앵커와 남는 id 를 뺀 것, 500개 배치,
@@ -751,39 +738,33 @@ doc_sources 가 남아 있으면 경고 한 줄을 남긴다. 저널 스키마, 
 
 **벗어나는 조건과 회수 경로.**
 
-1. 열거를 지원하지 않는 가용 백엔드(`available` 참, 모양 없음). 실 백엔드 세 종(sqlite-vec, chroma,
+1. 열거를 지원하지 않는 가용 백엔드(`available` 참, 모양 없음). 실 백엔드 두 종(sqlite-vec,
    pgvector)은 해당하지 않는다. 증분 마감은 노드 벡터를 찾지 못하고 그래프 노드를 지운다. 벡터
    저장소의 `delete(ids)` 는 팩 술어가 없어 다른 팩 슬롯을 지울 수 있으므로(#307) 노드 벡터를 id 로
-   지우지 않는다. 팩 삭제는 종전대로 벡터 축을 done 으로 확정하고 수동 정리 경고를 남긴다. 회수:
-   운영자가 그 백엔드의 수단으로 지운다.
+   지우지 않는다. 회수: 운영자가 그 백엔드의 수단으로 지운다. 팩 삭제는 벡터 축을 미확인으로 남기고
+   경고한다(#361). 그래프 노드와 doc_sources 도 남는다. 회수: `_vec_shape` 가 그 백엔드를 알아보게
+   고친 뒤 `resume=True` 로 재실행한다.
 2. 벡터 삭제를 계속 확인하지 못하는 백엔드. 팩 삭제는 벡터 축이 done 이 되지 못하면(rowcount
-   미보고 드라이버, chroma 의 반복 생존, 벡터 삭제 호출의 계속되는 예외, 계속되는 미가용이나 판별 실패)
+   미보고 드라이버, 벡터 삭제 호출의 계속되는 예외, 계속되는 미가용이나 판별 실패)
    `resume=True` 를 반복해도 그래프 노드와 doc_sources 를 남긴다. 증분 마감은 rowcount 를 보지 않고
    `delete(ids)` 의 정상 반환을 지움으로 받는다. 증분 마감에서 확인할 수 없는 세 갈래(계속되는 미가용,
    가용성 읽기 실패, 모양 판별 실패)는 모든 후보를 남긴다. `ready` 갈래에서도 벡터 삭제 호출이 계속
    예외로 끝나면 그 호출 대상 id 의 후보를 남긴다. 두 경우 모두 후보가 쌓여 비율 핀에 걸릴 수 있고,
-   `--force-delete` 로 넘겨도 다시 보류한다. 증분 마감에서 chroma 가 예외 없이 일부를 남기는 경우는
-   3번이다. `make_vector_store` 는 일부 초기화 실패에서 미가용 스토어 객체를 돌려주므로 미가용은
+   `--force-delete` 로 넘겨도 다시 보류한다. `make_vector_store` 는 일부 초기화 실패에서 미가용 스토어 객체를 돌려주므로 미가용은
    운영에서 생길 수 있다. 회수: 벡터 백엔드를 고친 뒤 증분을 다시 돌리거나 `resume=True` 로 재실행한다.
-3. chroma 의 예외 없는 부분 삭제. 증분 마감은 `delete(ids)` 의 정상 반환을 "지웠다"로 받는다. 일부가
-   남으면 그 노드를 지운 뒤 다음 증분까지 소유 행 없는 벡터가 남는다. 회수: 다음 증분의 고아 정리.
-   팩 삭제는 재조회로 생존을 확인하므로 이 조건이 없다.
-4. pack_id 태그가 없는 레거시 벡터. 두 함수 모두 pack_id 술어로만 벡터를 찾으므로 이 계약 밖이다.
-5. 입력에 있지만 이번 적재가 쓰기에 실패한 행. 입력 id 는 저장 전에 보호 집합에 들어간다. 공유 id 에서
+3. pack_id 태그가 없는 레거시 벡터. 두 함수 모두 pack_id 술어로만 벡터를 찾으므로 이 계약 밖이다.
+4. 입력에 있지만 이번 적재가 쓰기에 실패한 행. 입력 id 는 저장 전에 보호 집합에 들어간다. 공유 id 에서
    노드만 빠지고 입력 청크의 doc_sources 쓰기가 실패해 원본 행이 없으면, 재판정이 그 노드를
    `input_chunk_missing` 으로 보호하므로 그래프 노드와 슬롯이 남는다. 같은 원리로 노드 쓰기가 실패해
    그래프 행이 없으면 입력 노드 보류가 원본과 슬롯을 남긴다. 원본이나 그래프 행이 이전 값으로 남은 채
    갱신만 실패한 경우는 이 계약이 판별하지 않는다. 다음 실행의 적재가 행을 다시 쓴다(#161 소관).
-6. `live_pack_state` 의 관대한 chroma 열거. 응답에 `ids` 키가 없으면 빈 집합으로 접으므로 노드 벡터를
-   놓친다. 응답이 `get` 메서드를 지원하지 않거나 `ids` 가 `None` 이면 예외가 나서 `live_pack_state` 가
-   먼저 실패한다. 회수: 다음 증분의 열거가 성공하면 고아 정리가 지운다.
-7. 모양 판별이 AttributeError 로 끝나는 백엔드. `_vec_shape` 는 `hasattr` 를 쓰므로 모양 없음으로
+5. 모양 판별이 AttributeError 로 끝나는 백엔드. `_vec_shape` 는 `hasattr` 를 쓰므로 모양 없음으로
    분류된다(예: `enable_load_extension` 없는 sqlite3 빌드). 회수: 정상 환경의 다음 증분이나 팩 삭제
    재개.
 
 재현: `pytest tests/test_pack_load_r21_vector_first.py -q`(벡터 삭제 실패 주입, 저장소 변경 호출과
 저널 저장의 모든 지점에서 중단 주입과 재실행 회수, 확인할 수 없는 백엔드, 공유 id, 열거 불가 백엔드,
-chroma 삭제 뒤 생존, 대조군). 현재 상태 재판정과 대사 가용성 읽기:
+대조군). 현재 상태 재판정과 대사 가용성 읽기:
 `pytest tests/test_pack_load_r22_finalize_protect.py -q`(앵커 슬롯, 스냅샷 뒤 앵커와 타입과 소유 변경,
 사유 우선순위, 다음 실행 재인식, 사전 판정과 가드의 일치, 해석기와 손상 인접 엣지, 입력 노드 보류,
 `input_chunk_missing`, 첫 삭제 전 경고 순서, 재귀 한도를 낮춘 환경의 속성 깊이 경계 전수 검사, 청크
@@ -907,7 +888,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 - 다섯 파일 배치는 파일 사이에 공통 스냅숏이 없다(`snapshot`이 `per_file`). 읽기 트랜잭션을 열지 않으므로 서비스의 쓰기를 막지 않는다. 진단하는 동안 어느 파일이든 커밋이 있으면 `store_changed`(종료 코드 2)로 끝난다. 쓰는 프로세스가 없을 때 다시 실행한다. 쓰는 프로세스가 파일 하나를 확정하고 다음 파일을 아직 확정하지 않은 사이에 진단이 시작하고 끝나면 이 검사로도 알 수 없다. 결함이 나오면 쓰기가 끝난 뒤 다시 확인한다.
 - 팩 하나의 진단은 그 팩의 행과, 그 팩의 노드에 닿은 엣지만 읽는다. 벡터는 청크마다 파티션 값 하나를 더 읽는다. 팩 색인이 없는 표는 한 번 전체를 훑고 `full_scans`에 이름을 적는다. 메모리는 id 수가 아니라 묶음, 벡터 청크와 팩의 수를 따른다. 판정은 같다. 노드 문서와 원문의 팩 색인은 제품이 만들지 않는다.
 - 전체 진단은 모든 행을 읽는다. 서비스가 도는 저장소 대신 백업 세트를 `--file`로 볼 수 있다.
-- PostgreSQL 배치는 지원하지 않는다(종료 코드 2). Chroma나 pgvector를 쓰는 로컬 배치는 벡터 검사만 빠진다.
+- PostgreSQL 배치는 지원하지 않는다(종료 코드 2). pgvector를 쓰는 로컬 배치는 벡터 검사만 빠진다.
 
 시험: `pytest tests/test_pack_audit.py -q`. 검사마다 양성 대조군이 있다.
 
