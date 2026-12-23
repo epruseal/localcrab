@@ -747,6 +747,9 @@ def test_result_names_the_pieces_it_shows(world):
         # 읽을 노드가 없어 글이 비면 그 행이 보인 것이 아니다.
         assert identity.result(_item(world, "n1", ""), {(pack, "n1"): {own: "n1"}})["seen"] == [[node]]
         ctx["vector"].get_by_id = real
+        # 재정렬은 조각의 글에서 앞뒤 빈칸을 떼고 잇는다.
+        assert identity.result(_item(world, "n1", "vector text one\nnext"), {(pack, "n1"): {row: "\n vector text one "}})[
+            "seen"] == [[row]]
         # 글이 보이지 않는 조각은 세지 않는다.
         assert identity.result(_item(world, "n1", "node one"), pieces) == {"seen": [[node]], "of": []}
         # 응답에 적힌 접힘은 믿지 않고 실제 구성원만 센다.
@@ -778,6 +781,45 @@ def test_chunk_of_a_node_is_pooled_with_its_text_and_scored(world):
                rejected=[_id("n1", "node", world.pack)])
     _write(world.questions, [row])
     assert qe.score(world.questions, [world.tmp / "run.json"])["runs"][0]["all"]["hit@10"]["value"] == 1
+
+
+def test_a_node_that_only_the_document_table_has_is_pooled_and_scored(world):
+    """노드 BM25는 문서 표를 읽는다. 그래프에 없는 노드도 결과에 나오므로 id로 판정할 수 있어야 한다(#1204)."""
+    _prepare(world)
+    root, _ = qe._check_copy(world.copy)
+    with sqlite3.connect(world.copy / "single.db") as conn:
+        assert conn.execute("DELETE FROM graph_nodes WHERE node_id = 'n1'").rowcount == 1
+        (space,), = conn.execute("SELECT space FROM doc_nodes WHERE node_id = 'n1'")
+        conn.execute("UPDATE doc_nodes SET properties = json_set(properties, '$.space', 'other') WHERE node_id = 'n1'")
+    conn.close()
+    _write(world.questions, world.rows[:1])
+    assert qe.main(_args(world, "pool", "pool")) == 0 and qe.main(_args(world, "run", "run.json")) == 0
+    shown = {tuple(i): c["text"] for c in json.loads((world.tmp / "pool/candidates.jsonl").read_text())["candidates"]
+             for i in c["ids"]}
+    assert "node one" in shown[world.pack, "node", "n1"]
+    result = qe.score(world.questions, [world.tmp / "run.json"])["runs"][0]
+    assert result["all"]["hit@10"] == {"value": 1.0, "n": 1}
+    with qe._store(root, None) as ctx:
+        identity = qe.Identity(ctx)
+        assert identity.read((world.pack, "node", "n1")) and identity.read(("other", "node", "n1")) is None
+        assert identity.in_scope((world.pack, "node", "n1"), {world.pack}, [space])
+        assert not identity.in_scope((world.pack, "node", "n1"), {world.pack}, ["other"])
+    with sqlite3.connect(world.copy / "single.db") as conn:
+        columns = [name for _n, name, *_ in conn.execute("PRAGMA table_info(doc_nodes)")]
+        values = ", ".join("'other'" if c == "space" else c for c in columns)
+        conn.execute(f"INSERT INTO doc_nodes({', '.join(columns)}) SELECT {values} FROM doc_nodes WHERE node_id = 'n1'")
+    conn.close()
+    with qe._store(root, None) as ctx, pytest.raises(qe.EvalError, match="ambiguous_node"):
+        qe.Identity(ctx).read((world.pack, "node", "n1"))
+
+
+def test_a_result_that_no_store_names_fails_the_run(world, monkeypatch, capsys):
+    _prepare(world)
+    monkeypatch.setattr(qe.Identity, "result", lambda *_: {"seen": [], "of": []})
+    assert qe.main(_args(world, "run", "run.json")) == 1
+    err = capsys.readouterr().err
+    assert "node unknown_result" in err and "source unknown_result" in err
+    assert not (world.tmp / "run.json").exists()
 
 
 def test_answer_scope_is_the_scope_of_the_question(world, capsys):
