@@ -113,6 +113,7 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "lookup_node_type"): ("direct", "type of one node_id"),
     ("opencrab/stores/_sql_graph_base.py", "get_edge"): ("direct", "one edge key"),
     ("opencrab/stores/_sql_graph_base.py", "get_node_digest"): ("direct", "digest of one node_id"),
+    ("opencrab/stores/_sql_graph_base.py", "node_write_conflict"): ("direct", "the refusal of a write to one node_id (#1170)"),
     ("opencrab/stores/_sql_graph_base.py", "get_edge_digest"): ("direct", "digest of one edge key"),
     ("opencrab/stores/_sql_graph_base.py", "get_node_identity_by_id"): ("direct", "identity of one node_id"),
     ("opencrab/stores/_sql_graph_base.py", "_fetch_node_props_by_id"): (

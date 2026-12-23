@@ -1788,6 +1788,12 @@ def _seed_logentry(stack, node_id: str) -> dict[str, Any]:
     return stack["graph"].get_node("LogEntry", node_id)
 
 
+def _assert_named(result, node_id: str, place: str) -> None:
+    """이 팩에 있는 노드의 거부는 저장된 공간과 유형을 알린다(#1170)."""
+    [error] = result["node_errors"]
+    assert error.startswith(f"{node_id}: this pack already has this node; it is stored as {place}; "), result
+
+
 def _ingest468(stack, **kw):
     from opencrab.mcp.tools import _ingest_into_pack
 
@@ -1917,7 +1923,7 @@ def test_468_other_existing_nodes_keep_the_rejection(stack, make_existing):
     doc_before = stack["docs"].get_node_doc("evidence", "codex/s/468-o")
     result = _ingest468(stack, text="새 본문", source_id="codex/s/468-o")
     assert result["status"] == "partial", result
-    assert result["node_errors"] == [f"codex/s/468-o: {_CONFLICT_FIXED}"], result
+    _assert_named(result, "codex/s/468-o", "evidence/Evidence" if gtype == "Evidence" else "concept/Topic")
     assert result["stores"]["evidence_node"] == _CONFLICT_MARKER, result
     assert result["text_ingested"] is False and result["evidence_node"] is None, result
     assert stack["graph"].get_node("TextUnit", "codex/s/468-o" + _DERIVED) is None
@@ -1951,7 +1957,7 @@ def test_468_logentry_typed_node_in_another_space_is_not_derived_from(stack):
         stack["graph"].upsert_node("LogEntry", "codex/s/468-v", {"pack_id": "pack-a"},
                                    space_id="concept")
     result = _ingest468(stack, text="본문", source_id="codex/s/468-v")
-    assert result["node_errors"] == [f"codex/s/468-v: {_CONFLICT_FIXED}"], result
+    _assert_named(result, "codex/s/468-v", "concept/LogEntry")
     assert result["text_ingested"] is False, result
     assert stack["graph"].get_node("TextUnit", "codex/s/468-v" + _DERIVED) is None
 
@@ -1976,7 +1982,7 @@ def test_468_id_too_long_to_derive_keeps_the_rejection(stack):
     long_id = "L" * (SOURCE_NODE_ID_BUDGET - 2)
     _seed_logentry(stack, long_id)
     result = _ingest468(stack, text="본문", source_id=long_id)
-    assert result["node_errors"] == [f"{long_id}: {_CONFLICT_FIXED}"], result
+    _assert_named(result, long_id, "evidence/LogEntry")
     assert result["text_ingested"] is False, result
 
 
@@ -2224,7 +2230,7 @@ def test_468_nodes_loop_rejection_is_reported_and_later_items_still_land(stack, 
         ])
     assert result["status"] == "partial", result
     assert result["added_nodes"] == 1, result
-    assert result["node_errors"] == [f"codex/s/468-b: {_CONFLICT_FIXED}"], result
+    _assert_named(result, "codex/s/468-b", "evidence/LogEntry")
     # #480: the one error is a final rejection, so a resend cannot fix it.
     assert result["retryable"] is False, result
     assert result["reject_codes"] == ["node_identity_conflict"], result
@@ -2243,7 +2249,7 @@ def test_468_marker_does_not_depend_on_the_caller_id_spelling(stack, source_id):
     _seed_node(stack, "Evidence", source_id, text="기존")
     result = _ingest468(stack, text="본문", source_id=source_id, text_as_node=True)
     assert result["stores"]["evidence_node"] == _CONFLICT_MARKER, result
-    assert result["node_errors"] == [f"{source_id}: {_CONFLICT_FIXED}"], result
+    _assert_named(result, source_id, "evidence/Evidence")
 
 
 def test_468_legacy_text_path_keeps_its_own_behaviour(stack):
@@ -2390,8 +2396,8 @@ def test_480_unreadable_logentry_check_stays_retryable(stack):
         result = _ingest468(stack, text="본문", source_id="codex/s/480-g")
     assert len(calls) > 2, calls
     assert result["status"] == "partial" and result["text_ingested"] is False, result
-    # The fixed conflict message proves that the derivation check ran and returned None.
-    assert result["node_errors"] == [f"codex/s/480-g: {_CONFLICT_FIXED}"], result
+    # The conflict message proves that the derivation check ran and returned None.
+    _assert_named(result, "codex/s/480-g", "evidence/LogEntry")
     assert result["retryable"] is True, result
     assert "reject_codes" not in result, result
 
@@ -2962,7 +2968,8 @@ def test_488_unreadable_textunit_source_check_stays_retryable(stack):
     with patch.object(stack["graph"], "get_nodes_by_id", side_effect=flaky):
         result = _ingest468(stack, text="둘째 본문", source_id=sid)
     assert len(calls) > 2, calls
-    assert result["node_errors"] == [f"{sid}: {_CONFLICT_FIXED}"], result
+    [error] = result["node_errors"]
+    assert error.startswith(f"{sid}: this pack already has this node; these properties differ: 'text';"), result
     assert result["text_ingested"] is False, result
     assert result["retryable"] is True and "reject_codes" not in result, result
     assert stack["graph"].get_node("TextUnit", sid + _DERIVED) is None
@@ -2977,7 +2984,7 @@ def test_488_textunit_source_length_edges(stack):
         _ingest468(stack, text="첫 본문", source_id=sid)
         _ingest468(stack, text="둘째 본문", source_id=sid)
     refused_1 = _ingest468(stack, text="둘째 본문", source_id=no_slot_1)
-    assert refused_1["node_errors"] == [f"{no_slot_1}: {_CONFLICT_FIXED}"], refused_1
+    assert refused_1["node_errors"][0].startswith(f"{no_slot_1}: this pack already has this node; these properties differ: 'text';")
     assert refused_1["reject_codes"] == ["node_identity_conflict"], refused_1
     # Slot 1 holds the second text. A third text needs slot 2, which does not fit.
     assert stack["graph"].get_node("TextUnit", no_slot_2 + _DERIVED)["text"] == "둘째 본문"

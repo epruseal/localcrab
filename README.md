@@ -266,7 +266,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | 그룹 | 툴 | 설명 |
 |------|----|------|
 | **문법·노드** | `ontology_manifest` | MetaOntology OS 전체 문법 반환. `space`나 `relation`을 주면 그 이름의 뜻과 방향, 표준 용어를 반환 |
-| | `ontology_add_node` | 문법 검증 후 노드 추가/업데이트 |
+| | `ontology_add_node` | 문법 검증 후 노드 추가. 같은 내용을 다시 보내면 성공이고, 저장된 노드의 속성은 바꾸지 않는다 |
 | | `ontology_set_claim_status` | 저장된 주장(`Claim`)의 상태만 바꾼다. `promoted`에는 같은 팩의 근거가 있어야 한다([주장의 상태](docs/mcp-tool-catalog.md#주장의-상태-1090)) |
 | | `ontology_add_edge` | 문법 검증 후 방향 엣지 추가. 적은 공간이 두 노드의 실제 공간과 다르면 저장하지 않음 |
 | **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |

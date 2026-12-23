@@ -33,6 +33,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Literal
 
+from opencrab.common.graph_identity import NodeIdentityConflict, StoredNodeDiffersError
 from opencrab.pack.fork_remap import OWNER_KEYS
 from opencrab.pack.ownership import PACK_STATUS_CREATING, PACK_STATUS_READY
 from opencrab.pack.schema import has_unknown_degree
@@ -571,10 +572,15 @@ def is_reserved_id(value: Any) -> bool:
     return is_reserved(value)
 
 
-def node_conflict_message(ident: str) -> str:
+def node_conflict_message(ident: str, exc: NodeIdentityConflict) -> str:
     """Report one item the graph rejected because its id already names a
-    different node (#468). Fixed wording: it describes only the rejected
-    item, predicts nothing about a retry, and carries no store detail."""
+    different node (#468).
+
+    When this pack has the node, the text is the one of ``ontology_add_node``: it names
+    what differs, without a value (#1170). Otherwise the wording is fixed and carries no
+    store detail."""
+    if isinstance(exc, StoredNodeDiffersError):
+        return str(exc)
     return f"{ident}: node id already names a different node; this item was not written"
 
 

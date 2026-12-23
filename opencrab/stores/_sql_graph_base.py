@@ -116,6 +116,7 @@ from opencrab.common.graph_identity import (
     canonical_receipt_bytes,
     decode_raw_properties,
     is_valid_node_type_label,
+    node_conflict,
     normalize_edge_properties,
     parse_properties_object,
     plan_sha256,
@@ -728,23 +729,45 @@ class _SqlGraphStoreBase(abc.ABC):
                 row = tx.fetchone(f"SELECT node_type, space_id, properties FROM {table} WHERE node_id=:nid", {"nid": node_id})
             if row is None:
                 raise RuntimeError("graph node insert did not produce a row")
-            stored_type, stored_space, stored_raw = row
-            stored_props_raw, stored_corrupted = decode_properties(stored_raw)
-            stored_props = _merge_space(stored_props_raw, stored_space)
-            if stored_corrupted:
-                raise GraphPropertyCorruptionError(f"node properties corrupted: {node_id}")
-            try:
-                stored_digest = canonical_node_digest(stored_type, stored_space or stored_props.get("space"), stored_props)
-            except (TypeError, ValueError):
-                stored_digest = ""
+            stored_type, stored_space, _raw = row
+            stored_props, stored_digest = self._stored_node(node_id, row)
             if stored_digest != digest:
-                raise NodeIdentityConflict(f"node identity conflict: {node_id}")
+                raise node_conflict(
+                    node_id, (stored_type, stored_space or stored_props.get("space"), stored_props), (node_type, space_id, props),
+                )
             if operation != "created":
                 operation = "idempotent"
             if return_receipt:
                 return NodeWriteReceipt(operation, node_id, stored_type, stored_space, stored_props, stored_digest)
             return stored_props
         return self._run_mutation_tx(body)
+
+    @staticmethod
+    def _stored_node(node_id: str, row: Any) -> tuple[dict[str, Any], str]:
+        """The properties and the digest of a ``(node_type, space_id, properties)`` row. The digest is empty when the row has none."""
+        raw, corrupted = decode_properties(row[2])
+        if corrupted:
+            raise GraphPropertyCorruptionError(f"node properties corrupted: {node_id}")
+        props = _merge_space(raw, row[1])
+        try:
+            return props, canonical_node_digest(row[0], row[1] or props.get("space"), props)
+        except (TypeError, ValueError):
+            return props, ""
+
+    def node_write_conflict(
+        self, node_type: str, node_id: str, properties: dict[str, Any], space_id: str | None = None,
+    ) -> NodeIdentityConflict | None:
+        """The refusal that ``upsert_node`` gives for this node now, or None. Reads one row and writes nothing (#1170)."""
+        self._require_write_available()
+        row = self._fetch_one(
+            f"SELECT node_type, space_id, properties FROM {self._table('graph_nodes')} WHERE node_id=:nid", {"nid": node_id})
+        if row is None:
+            return None
+        node_type, props, space_id, digest = prepare_node(node_type, node_id, properties, space_id)
+        stored, stored_digest = self._stored_node(node_id, row)
+        if stored_digest == digest:
+            return None
+        return node_conflict(node_id, (row[0], row[1] or stored.get("space"), stored), (node_type, space_id, props))
 
     def get_node(self, node_type: str, node_id: str) -> dict[str, Any] | None:
         self._require_available()

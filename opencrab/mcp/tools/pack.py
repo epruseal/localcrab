@@ -810,12 +810,12 @@ def _ingest_into_pack(
                 landed_ids.add(item_node_id)
             else:
                 unsettled_ids.add(item_node_id)
-        except NodeIdentityConflict:
+        except NodeIdentityConflict as exc:
             # #468: global node identity rejects an id that already names a
             # different node. This is an intended per-item rejection.
             # ontology_add_node and the legacy text branch report it the same
             # way. Log no traceback for it.
-            node_errors.append(node_conflict_message(item_node_id))
+            node_errors.append(node_conflict_message(item_node_id, exc))
             final_rejections.append(REJECT_NODE_CONFLICT)
             logger.warning("_ingest_into_pack: node identity conflict for %s", item_node_id)
         except ClaimStatusError as exc:
@@ -1071,7 +1071,7 @@ def _ingest_into_pack(
                         stores["evidence_node"] = "ok"
                     if store_write_succeeded(evidence_stores or {}, "graph"):
                         billable_write = True
-            except NodeIdentityConflict:
+            except NodeIdentityConflict as exc:
                 # #468: the id already names a different node. #470, #488: when that
                 # node is a same-pack LogEntry or TextUnit, this function writes the
                 # text to a new TextUnit under a derived id and leaves that node
@@ -1086,7 +1086,7 @@ def _ingest_into_pack(
                     # The marker is fixed. store_write_failures() does not read it
                     # as a failure because it has no "error:" or "no match" prefix.
                     # The caller's id spelling cannot change that.
-                    node_errors.append(node_conflict_message(source_id))
+                    node_errors.append(node_conflict_message(source_id, exc))
                     stores["evidence_node"] = "rejected (node identity conflict)"
                     logger.warning("_ingest_into_pack: node identity conflict for %s", source_id)
                     text_rejected = True
@@ -2689,8 +2689,9 @@ def _plan_ingest(
         "an invalid pack_id, and a missing pack with no valid content. "
         "That response is the not-found error, except for a public ready pack of another owner, "
         "which gets PACK_NOT_WRITABLE. "
-        "The tool lists a node or text whose id already names a different node in node_errors. "
-        "It does not write that item. It still processes the rest of the request. "
+        "An item of nodes does not change a stored node. node_errors lists a node or text whose id already "
+        "names another node, and names the properties that differ when that node is in this pack. "
+        "The tool does not write that item. It still processes the rest of the request. "
         "An item with an unknown key, a missing key, an id that is not a string, or a value that is not JSON "
         "is also refused: put attributes inside properties. When the pack must be created, one such "
         "item stops the whole request, and the response names it in node_errors or edge_errors.\n\n"

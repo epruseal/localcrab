@@ -965,7 +965,7 @@ class TestNodeEdgeWriteMCP:
         assert "Unknown space 'badspace'" in result["error"]
 
     def test_add_node_duplicate_id_rejects_a_conflicting_payload(self, mcp_local_ctx):
-        """전역 node_id의 다른 payload는 MCP에서 identity conflict로 거부한다."""
+        """전역 node_id의 다른 payload는 MCP에서 거부하고 다른 속성의 이름을 알린다(#1170)."""
         from opencrab.mcp import tools
 
         valid_props = {"name": "Alice", "email": "a@ex.com", "role": "admin"}
@@ -977,7 +977,7 @@ class TestNodeEdgeWriteMCP:
 
         assert first["node_id"] == "u1"
         assert second["valid"] is False
-        assert "identity conflict" in second["error"]
+        assert "these properties differ: 'name';" in second["error"]
 
     def test_add_edge_success_shape(self, mcp_local_ctx):
         from opencrab.mcp import tools
@@ -1100,7 +1100,7 @@ class TestNodeEdgeWriteHTTP:
         )
         assert first.status_code == 200
         assert second.status_code == 422
-        assert "identity conflict" in second.json()["detail"]
+        assert "these properties differ: 'name';" in second.json()["detail"]
 
     def test_add_edge_success_shape(self, http_client, http_auth):
         http_client.post(

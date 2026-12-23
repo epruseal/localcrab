@@ -245,7 +245,9 @@ class TestMcpApply:
         bad_type, node_conflict, bad_relation, edge_conflict = body["errors"]
         assert bad_type["node_id"] == "x613" and "NoSuchType" in bad_type["error"]
         assert node_conflict == {
-            "node_id": "a613", "index": 1, "error": "node identity conflict: a613",
+            "node_id": "a613", "index": 1,
+            "error": "a613: this pack already has this node; these properties differ: 'title'; this item was not written, "
+                     "because a node write does not change a stored node",
         }
         assert "no_such_relation" in bad_relation["error"]
         assert edge_conflict == {
