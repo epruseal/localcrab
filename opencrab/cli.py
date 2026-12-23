@@ -1130,7 +1130,7 @@ def extract(
             raise SystemExit(1) from exc
 
     cfg = get_settings()
-    graph = doc = sql = builder = target_pack_id = None
+    builder = target_pack_id = None
     if not dry_run:  # 미리보기는 저장소를 쓰지 않는다. 새 폴더에 파일을 만들지 않게 열지도 않는다(#973).
         stores = _make_stores(cfg, graph=True, doc=True, sql=True)
         graph, doc, sql = stores.graph, stores.doc, stores.sql

@@ -361,9 +361,10 @@ def test_the_work_folder_does_not_depend_on_the_temporary_folder(new, monkeypatc
 
 
 @pytest.mark.parametrize("name", ["write.lock", "bootstrap.lock"])
-def test_a_lock_name_that_is_not_a_file_is_refused_first(new, name) -> None:
+@pytest.mark.parametrize("link", [os.symlink, os.link], ids=["symlink", "hard_link"])
+def test_a_lock_name_that_is_a_link_is_refused_first(new, name, link) -> None:
     (new.parent / "elsewhere").write_bytes(b"")
-    (new / name).symlink_to(new.parent / "elsewhere")
+    link(new.parent / "elsewhere", new / name)
     code, said = init()
     assert code == 1 and "Bootstrap token" not in said, said
     assert names(new) == set()
@@ -398,14 +399,34 @@ def test_a_database_error_is_a_message(new, monkeypatch) -> None:
     assert names(new) == set()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root는 권한 없는 폴더도 읽는다")
+@pytest.mark.parametrize("name", [".", "single-root.new"])
+def test_a_folder_that_cannot_be_listed_is_a_message(new, monkeypatch, name) -> None:
+    (new / name).mkdir(exist_ok=True)
+    (new / name).chmod(0o300)
+    try:
+        with pytest.raises(RuntimeError, match="Permission denied"):
+            first_start(monkeypatch)
+        code, said = init()
+    finally:
+        (new / name).chmod(0o700)
+    assert code == 1 and "Permission denied" in said, said
+    assert names(new) <= {"single-root.new"}
+
+
+@pytest.mark.parametrize("start", ["init", "first_start"])
 @pytest.mark.parametrize("name", ["opencrab.db", "vectors.db"])
-def test_a_store_file_made_during_the_moves_is_reported(new, monkeypatch, name) -> None:
+def test_a_store_file_made_during_the_moves_is_reported(new, monkeypatch, name, start) -> None:
     from opencrab.stores import _single_layout as layout
 
     with monkeypatch.context() as patch:
         patched(patch, layout, "_move_all", before=lambda: (new / name).write_bytes(b"x"))
-        code, said = init()
-    assert code == 1 and name in said
+        if start == "init":
+            code, said = init()
+            assert code == 1 and name in said
+        else:
+            with pytest.raises(RuntimeError, match=name):
+                first_start(patch)
     (new / name).unlink()
     code, said = init()
     assert code == 0 and "stopped command" in said, said

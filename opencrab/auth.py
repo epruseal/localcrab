@@ -874,30 +874,26 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     from opencrab.config import get_settings
     from opencrab.stores._single_layout import made_meanwhile
 
+    settings = get_settings()
     try:
-        return _find_or_make_local_user()
+        found = _find_before_lock(settings)
     except RuntimeError:
-        # 잠금 앞의 검사는 다른 프로세스가 그 사이에 만든 root를 거부한다(#973). 그때는 한 번 더 본다.
-        if not made_meanwhile(get_settings()):
+        # 이 검사는 다른 프로세스가 그 사이에 만든 root를 거부한다(#973). 그때는 한 번 더 본다.
+        if not made_meanwhile(settings):
             raise
-    return _find_or_make_local_user()
+        found = _find_before_lock(settings)
+    return _make_under_lock(settings) if found is _NOT_FOUND else found
 
 
-def _find_or_make_local_user() -> Principal | None:
-    """``maybe_bootstrap_on_empty``의 G2부터 끝까지."""
-    import sys
-    from contextlib import ExitStack
+def _find_before_lock(settings: Any) -> Any:
+    """G2부터 0단계까지. 아무 파일도 만들지 않는다. ``_NOT_FOUND``이면 잠금 안에서 만들어야 한다."""
     from pathlib import Path
 
-    from opencrab.config import get_settings
-    from opencrab.locking import file_lock
     from opencrab.stores import _single_layout as layout
     from opencrab.stores._single_file import reject_single_root
     from opencrab.stores.factory import refuse_unready_folder
-    from opencrab.stores.single_create import create_root, starts_as_one_file
     from opencrab.stores.sql_store import SQLStore
 
-    settings = get_settings()
     # root를 놓다 끊긴 폴더는 잠금 안에서 마저 놓는다. 아래의 판별보다 먼저 봐야 그 사이에 끝난 root를 놓치지 않는다.
     stopped = settings.is_local and layout.stopped_midway(settings.local_data_dir)
     settings.detect_single_file()  # 설정을 읽은 뒤에 다른 프로세스가 root를 만들었을 수 있다.
@@ -961,7 +957,22 @@ def _find_or_make_local_user() -> Principal | None:
     # 만들기 전에 거부한다.
     if not stopped:
         refuse_unready_folder(settings, need_user=False)
+    return _NOT_FOUND
 
+
+def _make_under_lock(settings: Any) -> Principal | None:
+    """``bootstrap.lock``을 쥐고 다시 본 뒤 사용자를 만든다. 여기서 난 실패는 다시 시도하지 않는다."""
+    import sys
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    from opencrab.locking import file_lock
+    from opencrab.stores import _single_layout as layout
+    from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores.single_create import create_root, starts_as_one_file
+    from opencrab.stores.sql_store import SQLStore
+
+    data_dir = settings.local_data_dir
     with ExitStack() as stack:
         # Step 1: acquire the cross-process creation lock. Only ACQUISITION
         # failures convert to RuntimeError -- a body failure (the `try`

@@ -151,7 +151,8 @@ def made_meanwhile(settings: Any) -> bool:
 def _strangers(folder: Path, known: set[str] | frozenset[str]) -> list[str]:
     def regular(name: str) -> bool:
         try:
-            return stat.S_ISREG(os.lstat(folder / name).st_mode)
+            info = os.lstat(folder / name)
+            return stat.S_ISREG(info.st_mode) and (info.st_nlink == 1 or name not in _LOCKS)  # 잠금은 링크를 거부한다.
         except FileNotFoundError:  # 새 root를 연 프로세스가 곁파일을 지웠다.
             return True
 

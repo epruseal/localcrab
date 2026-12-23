@@ -154,6 +154,7 @@ systemd-run --user --scope --quiet -p CPUQuota=100% \
 - 복원은 `python -m opencrab.stores.single_restore <세트 디렉터리> [--apply]`다. 기본은 dry-run이다. 종료 코드는 아래 표와 같다. 순서와 보존 이름 규칙은 `docs/issue-671-single-db-conversion.md`의 7.4절에 있다. 위 일반 복원 절차는 단일 root에 쓰지 않는다.
 - **원래 root를 잃었으면** 새 폴더에 복원한다(#973). `LOCAL_DATA_DIR`을 없는 폴더나 빈 폴더로 두고 같은 명령을 실행한다. 다른 폴더나 장치로 옮길 때도 이렇게 한다. 새 root는 새 식별자를 받는다. 다른 파일이 하나라도 있는 폴더는 거부한다(잠금 파일은 괜찮다). 장치의 최상위 폴더처럼 처음부터 무엇이 들어 있는 곳이면 그 안에 새 폴더를 만들어 쓴다. 백업 세트는 이 폴더 밖에 둔다. `SINGLE_SQLITE_FILE`은 비우거나 그 폴더의 `single.db`로 적는다.
   - 끊겼으면 같은 명령을 다시 실행한다. 파일을 옮기는 도중에 끊긴 폴더는 `ledger.json`이 있고 `single.db`가 없거나 아직 링크가 둘이라서 열리지 않는다. 다시 실행하면 파일이 만들어 둔 그대로인지 sha256으로 확인한 뒤 남은 것을 마저 옮기고, 이때 준 세트는 쓰지 않는다. 확인에서 거부되면 폴더를 비우고 세트로 다시 복원한다. 첫 파일을 옮기기 전에 끊겼으면 준 세트로 처음부터 한다. 마지막 파일까지 옮긴 뒤에 끊겼으면 root는 온전하다. 이때 남은 `single-root.new` 폴더는 지워도 된다.
+  - 하드 링크가 없는 파일 시스템(FAT, exFAT 등)에는 복원하지 못한다. 계획은 통과하고 `--apply`가 첫 파일을 놓기 전에 거부한다. 다른 파일 시스템의 폴더에 복원한다.
   - 이 복원은 세트를 읽고 새 폴더에만 쓴다. 그래서 다른 폴더의 서비스를 멈추지 않아도 된다. 새 폴더를 쓰는 다른 명령은 복원이 끝난 뒤에 실행한다. `opencrab init`은 복원이 끝날 때까지 기다린 뒤 복원한 root를 그대로 쓴다.
 - 세트의 `single.db`에 판본 표가 있으면 복원은 게시 전에 임시 사본의 판본 기록선 `epoch`를 새 값으로 바꾼다(S2b, `docs/issue-811-time-migration.md` 8.1절). 그래서 게시된 파일은 세트와 바이트가 다르다. 복원 전에 받은 `(epoch, known_seq)` 경계는 `epoch_mismatch`, 커서는 `cursor_stale`로 거부된다. 같음 판정은 `opencrab versions verify --file <세트>/single.db`와 복원 뒤 `opencrab versions verify`의 `digest`를 비교한다. 판본 표가 없는 세트는 이 단계를 건너뛰고 예전과 같이 게시한다.
 

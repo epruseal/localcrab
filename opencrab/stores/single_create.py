@@ -58,10 +58,10 @@ def create_root(settings: Settings, *, issue_token: bool) -> tuple[str, str | No
     하드 링크가 없는 파일 시스템에서는 만들지 않고 None을 돌려준다. 호출자가 다섯 파일로 시작한다.
     """
     root = Path(os.path.realpath(settings.local_data_dir))
-    found = layout.intruders(root, COMMAND)
-    if found:
-        raise layout.LayoutError(f"{', '.join(found)} must not be in a new folder")
     try:
+        found = layout.intruders(root, COMMAND)
+        if found:
+            raise layout.LayoutError(f"{', '.join(found)} must not be in a new folder")
         return _create(root, settings, issue_token)
     except (OSError, ValueError, sqlite3.Error, SQLAlchemyError) as exc:
         raise layout.LayoutError(f"the new folder could not be made: {exc}") from exc

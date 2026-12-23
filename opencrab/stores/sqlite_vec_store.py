@@ -162,8 +162,8 @@ class VectorTableMismatchError(RuntimeError):
         self.found = list(found)
         listing = ", ".join(f"{name}(차원 {dim})" for name, dim in self.found) or "없음"
         advice = (
-            "설정을 DB에 맞추거나 DB를 설정에 맞게 다시 게시한다. 아직 쓴 것이 없는 새 설치이면 데이터 폴더를 비우고 "
-            "'opencrab init'을 다시 실행해도 된다."
+            "설정을 DB에 맞추거나 DB를 설정에 맞게 다시 게시한다. 아직 쓴 것이 없는 새 설치이면 single.db, billing.db, "
+            "ledger.json, manifest.json, marker.json, single.db.lifetime.lock을 치우고 'opencrab init'을 다시 실행해도 된다."
         ) if shared else (
             "설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 VECTOR_DB_FILE로 다른 파일을 고른다."
         )
