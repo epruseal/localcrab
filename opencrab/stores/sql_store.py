@@ -410,6 +410,9 @@ class SQLStore:
             )
 
             db_path = make_url(url).database
+            if db_path and db_path != ":memory:":
+                # 엔진은 경로를 abspath로 푼 뒤 연다. 보호 검사도 같은 파일을 보게 한다(#702).
+                db_path = os.path.abspath(db_path)
             if db_path:
                 if allow_single_root:
                     # 단일 모드 billing은 엄격하게 거부한다(예외를 그대로 올린다).
@@ -566,8 +569,8 @@ class SQLStore:
         """
         from sqlalchemy import event
 
-        # 엔진 생성 때의 절대 경로로 고정해, 뒤의 chdir이 있어도 검사 대상이 엔진이 여는 파일과 같게 한다.
-        db_path = os.path.abspath(self._refusal_db_path) if self._refusal_db_path else None
+        # 생성자가 절대 경로로 고정했다. 뒤에 chdir이 있어도 검사 대상이 엔진이 여는 파일과 같다.
+        db_path = self._refusal_db_path
 
         def _recheck(dialect: Any, conn_rec: Any, cargs: Any, cparams: Any) -> None:
             from opencrab.stores import _single_file

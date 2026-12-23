@@ -98,6 +98,7 @@ def apply_promotion_package(
             make_doc_store,
             make_graph_store,
             make_sql_store,
+            refuse_unready_folder,
         )
     except ImportError as exc:
         raise ImportError(
@@ -165,6 +166,9 @@ def apply_promotion_package(
     # write.lock 앞에서 결속을 판정하고, 첫 factory 호출이 열린 공유 객체를 재사용하게 한다(#671).
     if not settings.single_sqlite_file:
         reject_single_root(settings.local_data_dir)
+    if settings.is_local:
+        # 저장소를 여는 것만으로 없어진 파일 자리에 빈 파일이 생긴다(#973).
+        refuse_unready_folder(settings, need_user=False)
     with hold_single_file(settings), write_lock(settings.local_data_dir):
         graph = make_graph_store(settings)
         docs = make_doc_store(settings)

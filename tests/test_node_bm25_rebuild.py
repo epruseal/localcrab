@@ -23,6 +23,7 @@ from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.factory import make_doc_store
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests._data_folder import add_empty_content_files
 from tests.test_factory_single_file import _authorized_root, _single_env
 from tests.test_factory_single_file import _fresh_single_registry as _fresh_single_registry  # noqa: F401
 from tests.test_pack_move import _apply, _plan
@@ -472,6 +473,7 @@ def test_index_commands_close_their_store(path, tmp_path, monkeypatch, single, a
         monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
         monkeypatch.delenv("SINGLE_SQLITE_FILE")
         get_settings.cache_clear()
+        add_empty_content_files(root)
         docs = make_doc_store(get_settings())
         docs.upsert_node_doc("s", "Note", "n", {"text": "words", "pack_id": "p"})
         path = str(root / "doc_store.db")
@@ -503,6 +505,7 @@ def test_index_commands_close_after_a_failed_step(tmp_path, monkeypatch, args, m
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("STORAGE_MODE", "sqlite")
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
+    add_empty_content_files(tmp_path)
     get_settings.cache_clear()
     closed, original = [], LocalSQLDocStore.close
 

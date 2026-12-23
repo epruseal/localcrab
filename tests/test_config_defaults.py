@@ -93,15 +93,16 @@ def test_local_data_dir_env_override_bare_tilde_equals_home(monkeypatch, tmp_pat
 
 
 def test_local_data_dir_env_override_unknown_user_tilde_left_literal(monkeypatch, tmp_path):
-    """"~nouser/x" 처럼 stdlib 이 풀 수 없는 사용자명은 크래시 없이 리터럴로
-    남아야 한다(회귀 아님 — os.path.expanduser 자체의 계약을 문서화)."""
+    """"~nouser/x" 처럼 stdlib 이 풀 수 없는 사용자명은 크래시 없이 글자 그대로의 폴더
+    이름이 된다(os.path.expanduser 자체의 계약을 문서화). 폴더는 절대 경로로 고정한다(#702)."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("LOCAL_DATA_DIR", "~nouserxyz123/x")
     from opencrab.config import Settings
 
     settings = Settings(_env_file=None)
 
-    assert settings.local_data_dir == "~nouserxyz123/x"
+    assert settings.local_data_dir == str(tmp_path / "~nouserxyz123/x")
 
 
 def test_local_data_dir_env_override_absolute_path_unaffected(monkeypatch, tmp_path):
@@ -115,14 +116,15 @@ def test_local_data_dir_env_override_absolute_path_unaffected(monkeypatch, tmp_p
     assert settings.local_data_dir == override
 
 
-def test_local_data_dir_env_override_relative_path_unaffected(monkeypatch, tmp_path):
-    """물결 없는 상대경로도 그대로 통과해야 한다(회귀 가드)."""
+def test_local_data_dir_env_override_relative_path_is_fixed(monkeypatch, tmp_path):
+    """상대경로는 설정을 읽을 때의 작업 폴더로 고정한다. 저장소와 잠금이 같은 폴더를 받는다(#702)."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOCAL_DATA_DIR", "relative/sub/dir")
     from opencrab.config import Settings
 
     settings = Settings(_env_file=None)
 
-    assert settings.local_data_dir == "relative/sub/dir"
+    assert settings.local_data_dir == str(tmp_path / "relative/sub/dir")
 
 
 # ---------------------------------------------------------------------------

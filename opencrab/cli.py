@@ -202,19 +202,28 @@ def _make_stores(
     ``create_doc=False`` opens the document store of a single SQLite file
     without the creation of missing tables and indexes (``make_doc_store``).
 
+    A folder that lost a store file is refused before the first store opens,
+    because an open makes an empty file that hides the loss (#973).
+
     The stores close when the command ends (``_close_with_command``). A command
     that must close them before it prints calls ``close`` of the result, so a
     blocked output pipe does not keep the single file in use. A command that
     makes a ``HybridQuery`` puts it in ``hybrid`` of the result.
     """
+    from opencrab.stores._data_folder import refuse_folder_without_registry
     from opencrab.stores._source_tables import SourceTablesMissingError
     from opencrab.stores.factory import (
         make_doc_store,
         make_graph_store,
         make_sql_store,
         make_vector_store,
+        refuse_unready_folder,
     )
 
+    if cfg.is_local:  # PostgreSQL에는 없어질 파일이 없다. 연결하지 못한 저장소는 아래에서 비가용이 된다.
+        refuse_unready_folder(cfg, need_user=False)
+        if not sql:
+            refuse_folder_without_registry(cfg)
     # #140: construction is failure-atomic. A partly built namespace that
     # is abandoned mid-construction must not leave stores open. Build in order,
     # and close what exists if a later factory raises.
@@ -309,6 +318,10 @@ def claim_data_dir(apply_changes: bool) -> None:
         before = _pg_data_dir.binding(engine, data_dir, schema)
         changed = apply_changes and before["bound_to"] != "this"
         if changed:
+            if cfg.is_local:
+                from opencrab.stores._single_file import reject_single_root
+
+                reject_single_root(data_dir)  # 단일 root에 잠금과 식별자 파일을 만들지 않는다(#973).
             os.makedirs(data_dir, exist_ok=True)
             with write_lock(data_dir, purpose="claim-data-dir"):
                 _pg_data_dir.claim(engine, data_dir, schema)
@@ -433,8 +446,6 @@ def _refuse_init_settings(cfg: Settings) -> None:
         # SQLite URL은 "?" 뒤를 경로로 읽지 않는다. 사용자가 다른 폴더에 생겨 serve가 찾지 못한다.
         if not cfg.local_data_dir.strip() or "?" in cfg.local_data_dir:
             raise RuntimeError("LOCAL_DATA_DIR must be a folder path that is not blank and has no '?'.")
-        # "없는폴더/../옛폴더"는 폴더를 만든 뒤에야 열린다. 만들기 전의 검사가 옛 데이터를 놓치지 않게 푼다.
-        cfg.local_data_dir = os.path.realpath(cfg.local_data_dir)
     refuse_unmigrated_setup(cfg)
 
 
@@ -459,6 +470,7 @@ def _bootstrap_local_user(cfg: Settings) -> None:
     ``cfg`` is the settings object that ``init`` checked. ``get_settings()`` can
     still hold the settings from before ``init`` wrote the .env file."""
     from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
+    from opencrab.stores.factory import make_sql_store
 
     if cfg.is_local:
         # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
@@ -473,7 +485,8 @@ def _bootstrap_local_user(cfg: Settings) -> None:
                 soft_wrap=True,
             )
             raise SystemExit(1) from exc
-    sql = _make_stores(cfg, sql=True).sql
+    # init은 없는 등록부를 만드는 명령이다. _make_stores는 그 상태를 유실로 보고 거부한다(#973).
+    sql = make_sql_store(cfg)
     if not sql.available:
         console.print("[red]SQL store unavailable -- skipping user bootstrap.[/red]")
         raise SystemExit(1)
@@ -697,20 +710,22 @@ def serve(
 def status() -> None:
     """Check connectivity to all configured data stores."""
     from opencrab.config import get_settings
+    from opencrab.observability.error_origin import OperatorActionError
     from opencrab.observability.url_text import redacted_url
-    from opencrab.stores._data_folder import MissingStoreFileError
-    from opencrab.stores._legacy_data import UnmigratedDataError
     from opencrab.stores.factory import refuse_unready_folder
 
     cfg = get_settings()
     try:
         # 저장소를 열면 빈 파일이 생긴다. 옮기지 않은 옛 데이터나 없어진 파일이 있으면 열기 전에 끝낸다(#773, #973).
         refuse_unready_folder(cfg, need_user=False)
-    except (UnmigratedDataError, MissingStoreFileError) as exc:
-        _say((str(exc), "red"), to=err_console)
-        raise SystemExit(1) from exc
+    except OperatorActionError:
+        raise  # _MainGroup이 문장을 보인다.
     except Exception:  # noqa: BLE001, S110 - 연결 실패는 아래 표가 UNAVAILABLE로 보인다.
-        pass
+        pass  # 단일 root의 거부는 _make_stores가 다시 올린다.
+    if cfg.is_local and not cfg.single_sqlite_file:
+        # SQL 저장소만 폴더를 만들지 않는다(#990). 없는 폴더에서 등록부만 빠지면 다음 시작이 유실로 거부한다.
+        with contextlib.suppress(OSError):
+            os.makedirs(cfg.local_data_dir, exist_ok=True)
     pg_url = redacted_url(cfg.postgres_url)
     _say("\n", (f"STORAGE_MODE={cfg.storage_mode}", "bold cyan"),
          f" - storage at: {cfg.local_data_dir if cfg.is_local else pg_url}\n")
@@ -2201,6 +2216,9 @@ def packs_repair_registry(
     # construction (a mismatched embedding backend, an uninstalled driver)
     # would block a repair whose decision rests only on the graph probe.
     sql = _make_stores(cfg, sql=True).sql
+    if not sql.available:
+        console.print("[red]SQL store unavailable.[/red]")
+        raise SystemExit(1)
     graph = _optional_store(cfg, "graph")
     doc = _optional_store(cfg, "doc")
     vector = _optional_store(cfg, "vector")
@@ -2310,28 +2328,6 @@ def packs_repair_anchors(
         console.print(
             "[dim]Dry-run only. Re-run with --apply to persist these changes.[/dim]"
         )
-
-
-@packs.command("reindex-bm25")
-def packs_reindex_bm25() -> None:
-    """Rebuild the BM25 cache once (escape hatch; lazy rebuild is the default)."""
-    from opencrab.config import get_settings
-    from opencrab.ontology.bm25 import BM25Index
-
-    cfg = get_settings()
-    docs = _make_stores(cfg, doc=True).doc
-    if not docs.available:
-        console.print("[red]Doc store unavailable.[/red]")
-        raise SystemExit(1)
-    nodes = docs.list_nodes(limit=200_000)
-    index = BM25Index.build(nodes)
-    console.print_json(
-        json.dumps(
-            {"rebuilt": True, "node_count": len(nodes), "fingerprint": index.fingerprint},
-            ensure_ascii=False,
-            default=str,
-        )
-    )
 
 
 @packs.group("bm25-index")

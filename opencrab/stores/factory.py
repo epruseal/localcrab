@@ -493,6 +493,9 @@ def make_auth_sql_store(settings: Settings) -> Any:
     if settings.is_local:
         from pathlib import Path
 
+        from opencrab.stores._single_file import reject_single_root
+
+        reject_single_root(settings.local_data_dir)  # 살펴볼 수 없는 폴더를 이유 있게 거부한다(#700).
         if not Path(settings.local_data_dir, "opencrab.db").is_file():
             return None
         return SQLStore(url=settings.sqlite_url, create_tables=False)

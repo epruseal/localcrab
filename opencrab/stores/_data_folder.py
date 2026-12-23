@@ -130,6 +130,18 @@ def refuse_missing_registry(settings: Settings) -> None:
         raise MissingStoreFileError(LOST_REGISTRY)
 
 
+def refuse_folder_without_registry(settings: Settings) -> None:
+    """등록부를 함께 열지 않는 호출이 새 폴더에 파일을 만들기 전에 거부한다.
+
+    그런 호출은 ``graph.db``나 ``doc_store.db``만 남긴다. 그러면 다음 시작이 등록부의 유실로 본다.
+    """
+    if _separate_files(settings) and not os.path.exists(_path(settings, _REGISTRY)):
+        raise MissingStoreFileError(
+            "opencrab.db does not exist in LOCAL_DATA_DIR, so no store was opened. Run 'opencrab init' with the same "
+            "LOCAL_DATA_DIR, or set LOCAL_DATA_DIR to the folder that you initialised."
+        )
+
+
 def lost_registry_advice(settings: Settings) -> str:
     """등록부에 사용자가 없는데 다른 파일에 행이 있으면 백업을 먼저 말하는 문장을, 아니면 빈 글을 준다.
 

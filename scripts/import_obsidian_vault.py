@@ -590,8 +590,10 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
 def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = None) -> dict[str, Any]:
     """Import one vault under the same cross-process write boundary as APIs."""
     from opencrab.auth import principal_scope, require_local_principal
+    from opencrab.config import resolve_data_folder
     from opencrab.stores._single_file import reject_single_root
 
+    local_data_dir = Path(resolve_data_folder(local_data_dir))  # 저장소와 잠금이 같은 폴더를 본다(#702).
     # 단일 SQLite root는 write.lock과 DB 파일을 만들기 전에 거부한다(B11).
     reject_single_root(str(local_data_dir))
 
