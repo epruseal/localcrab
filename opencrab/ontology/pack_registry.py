@@ -561,25 +561,36 @@ def _best_pack(
     searches every pack, which still finds the answer, but a wrong pack hides it.
     This is the case when no word is rare, when every candidate has the rarest
     word, or when a hit of another pack has more of the rarest words than the best hit.
-    It is also the case when another pack is in ``recorded``, because that pack can have the answer.
+    It is also the case when a hit of another pack weighs the same with other words, and
+    when another pack is in ``recorded``, because that pack can have the answer.
+    The trace gets the first reason that applies, in the order of the code.
     The counts come from the probe hits (``PER_PACK_PROBE_LIMIT``), so they are
     estimates for a pack with more hits.
     """
     if not found:
+        decision("selection.best_pack", "question_quoted" if recorded else "no_match")
         return None
     packs_with = Counter(word for hits in found.values() for word in frozenset().union(*hits))
     weight = {word: math.log(1 + n_packs / n) for word, n in packs_with.items()}
-    _value, _score, best, words = max(
+    value, _score, best, words = max(
         (math.fsum(weight[word] for word in hit), score, pid, sorted(hit))
         for pid, hits in found.items() for hit, score in hits.items()
     )
     least = min(packs_with.values())
     rarest = {word for word, n in packs_with.items() if n == least}
-    if least > max(RARE_WORD_PACKS, n_packs * RARE_WORD_SHARE) or least == n_packs > 1 or recorded - {best}:
-        return None
-    if any(len(rarest & hit) > len(rarest.intersection(words)) for pid, hits in found.items() if pid != best for hit in hits):
-        return None
-    return best, words
+    others = [hit for pid, hits in found.items() if pid != best for hit in hits]
+    if least > max(RARE_WORD_PACKS, n_packs * RARE_WORD_SHARE) or least == n_packs > 1:
+        reason = "no_rare_word"
+    elif any(len(rarest & hit) > len(rarest.intersection(words)) for hit in others):
+        reason = "rarer_words_elsewhere"
+    elif any(hit != set(words) and math.isclose(math.fsum(weight[word] for word in hit), value) for hit in others):
+        reason = "same_weight_elsewhere"
+    elif recorded - {best}:
+        reason = "question_quoted"
+    else:
+        reason = "chosen"
+    decision("selection.best_pack", reason)
+    return (best, words) if reason == "chosen" else None
 
 
 def _choose_by_content(

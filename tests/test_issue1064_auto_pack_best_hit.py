@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from opencrab.ontology import pack_registry
 from opencrab.ontology.pack_registry import (
     PER_PACK_PROBE_LIMIT,
     PackInfo,
@@ -186,6 +187,33 @@ def test_the_title_of_the_answer_does_not_lose_to_common_words(title):
     common = "취득 점수 안내. Restart of the talks after an update"
     texts = {f"o{i}": ["바다"] for i in range(38)} | {"handbook": [f"{title}: 본문"], "clinic": [common]}
     assert choose(title, texts) is None
+
+
+def test_two_rare_names_in_two_packs_choose_no_pack():
+    """#1101: 한 팩을 고르면 다른 이름의 자료가 빠진다."""
+    question = "Zephyr Nimbus 비교"
+    texts = {f"o{i}": ["바다"] for i in range(5)} | {"first": ["Zephyr 설명"], "second": ["Nimbus 설명"]}
+    assert choose(question, texts) is None
+    assert choose(question, {**texts, "both": ["Nimbus와 Zephyr"]}) == ("both", ["nimbus", "zephyr"])
+    # 한 팩의 두 글이 이름을 하나씩 담으면 의심할 까닭이 없다.
+    assert choose(question, {**texts, "first": ["Zephyr 설명", "Nimbus 설명"], "second": ["바다"]})[0] == "first"
+
+
+@pytest.mark.parametrize(("texts", "reason"), [
+    ({}, "no_match"),
+    ({"talks": [QUESTION]}, "question_quoted"),
+    ({f"p{i}": ["the score"] for i in range(4)}, "no_rare_word"),
+    ({"a": ["Zephyr"], "b": ["badge score required"], "c": ["required score"], "d": ["badge earn"], "e": ["earn"]}, "rarer_words_elsewhere"),
+    ({"a": ["Zephyr badge"], "b": ["score"]}, "chosen"),
+    ({"a": ["zephyr"], "b": ["badge"]}, "same_weight_elsewhere"),
+    ({"a": ["zephyr"], "talks": [QUESTION]}, "question_quoted"),
+])
+def test_the_trace_gets_the_reason(monkeypatch, texts, reason):
+    """고르지 않은 까닭을 나눠 셀 수 있어야 한다. 기록은 다른 까닭이 없을 때만 까닭이 된다."""
+    seen = []
+    monkeypatch.setattr(pack_registry, "decision", lambda operation, why, count=0: seen.append((operation, why)))
+    choose(QUESTION, {**{f"o{i}": ["바다"] for i in range(5)}, **texts})
+    assert {why for operation, why in seen if operation == "selection.best_pack"} == {reason}
 
 
 def test_a_short_question_in_a_title_still_counts():
