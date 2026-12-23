@@ -16,7 +16,7 @@ from typing import Any
 
 from opencrab.common.graph_identity import normalize_edge_properties, normalize_node_properties
 from opencrab.grammar.requirements import Requirement, requirements_of
-from opencrab.grammar.validator import validate_edge, validate_node
+from opencrab.grammar.validator import validate_node
 from opencrab.pack.normalize import edge_properties, resolve_edge, transform_node
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.versions.schema import RESERVED_PREFIXES
@@ -105,7 +105,11 @@ def _stored_node(row: Any) -> End | None:
 
 
 def _stored_edge(row: Any, nodes: dict[str, End]) -> tuple[End, str, End] | None:
-    """The edge that the loader stores for a row, or None when it refuses the row."""
+    """The edge that the loader stores for a row, or None when it refuses the row.
+
+    The grammar is not checked here. A requirement names only triples of the
+    grammar, so an edge outside the grammar matches none.
+    """
     try:
         label = row.get("label") or row.get("relation") or ""
         source = nodes[row.get("source_id") or row.get("from_id")]
@@ -113,8 +117,6 @@ def _stored_edge(row: Any, nodes: dict[str, End]) -> tuple[End, str, End] | None
         from_space, relation, to_space, turned = resolve_edge(label, source[2], target[2])
         if turned:
             source, target = target, source
-        if not validate_edge(from_space, to_space, relation).valid:
-            return None
         props = edge_properties("pack", row, label, from_space, to_space)
         normalize_edge_properties(source[0], relation, target[0], props, reject_reserved_marker=True)
     except Exception:  # noqa: BLE001 -- as in _stored_node

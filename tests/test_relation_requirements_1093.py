@@ -175,6 +175,12 @@ def test_an_installed_type_is_judged_too(env):
     assert _after(env) == _before(nodes, []) == {
         ("Obligation", "at least 1 cites or supports to evidence"): (1, 1, ["duty"])}
 
+    # 필수 속성이 없는 근거는 적재기가 버린다.
+    cited = [_link("duty", "CITES", "clause")]
+    for properties, unmet in (({"name": "clause"}, 0), ({}, 1)):
+        clause = _row("clause", "evidence", "Clause", properties=properties)
+        assert [found[1] for found in _before([*nodes, clause], cited).values()] == [unmet]
+
 
 @pytest.mark.parametrize("row,edge", [
     ({"id": 5}, None),
@@ -202,6 +208,23 @@ def test_a_row_that_the_loader_refuses_is_no_evidence(row, edge):
     else:
         link = edge if not isinstance(edge, dict) else link | edge
     assert _before([*nodes, "not a row"], [link]) == {("Claim", "at least 1 supports from evidence"): (1, 1, ["c"])}
+
+
+def test_the_same_edge_twice_is_one_edge(declare):
+    declare("Claim", supports(max=1))
+    nodes = [_row("c", "claim", "Claim"), _row("e", "evidence", "Evidence")]
+    edges = [_link("c", "EVIDENCED_BY", "e"), _link("e", "SUPPORTS", "c")]
+    assert _before(nodes, edges) == {("Claim", "at most 1 supports from evidence"): (1, 0, [])}
+
+
+def test_only_the_named_direction_and_space_count(declare):
+    declare("Document", {"relation": "cites", "direction": "out", "space": "resource", "min": 1})
+    declare("Evidence", {"relation": "mentions", "direction": "out", "space": "concept", "min": 1})
+    nodes = [_row("a", "resource", "Document"), _row("b", "resource", "Document"), _row("org", "subject", "Org"),
+             _row("e", "evidence", "Evidence"), _row("f", "evidence", "Evidence"), _row("topic", "concept", "Topic")]
+    edges = [_link("a", "CITES", "b"), _link("e", "MENTIONS", "org"), _link("f", "MENTIONS", "topic")]
+    assert _before(nodes, edges) == {("Document", "at least 1 cites to resource"): (2, 1, ["b"]),
+                                     ("Evidence", "at least 1 mentions to concept"): (2, 1, ["e"])}
 
 
 def test_the_rows_of_the_store_itself_are_not_judged():
@@ -264,7 +287,7 @@ def test_the_score_reads_the_declaration(tmp_path, declare):
     assert "(7/14 = 50%)" in result["report"][3]
     assert any("Claim at least 1 supports from evidence 4/7" in line for line in result["report"])
 
-    declare("Policy")
+    declare("Policy", {"relation": "scopes", "direction": "out", "space": "concept", "min": 1})
     declare("Lever", {"relation": "evidenced_by", "direction": "out", "space": "evidence", "max": 1})
     assert "(4/9 = 44%)" in _grade(tmp_path, NODES, EDGES)["report"][3]
 
@@ -274,6 +297,8 @@ def test_the_score_counts_what_the_loader_stores(tmp_path):
     nodes = [_row("ev-1", "evidence", "Evidence"), _row("c", "claim", "Claim"), _row("p", "policy", "Policy")]
     assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 11
     assert _grade(tmp_path, nodes, [_link("p", "EVIDENCED_BY", "ev-1")])["sections"]["trace"] == 0
+    reserved = [nodes[0], _row("vrev:1", "claim", "Claim")]  # 저장되지 않는 노드는 채운 것이 아니다
+    assert _grade(tmp_path, reserved, [_link("ev-1", "SUPPORTS", "vrev:1")])["sections"]["trace"] == 0
     nodes[0]["node_type"] = "TextUnit"  # 파일의 이 유형은 개념 공간의 Topic으로 저장된다
     assert _grade(tmp_path, nodes, [_link("ev-1", "SUPPORTS", "c")])["sections"]["trace"] == 0
 
