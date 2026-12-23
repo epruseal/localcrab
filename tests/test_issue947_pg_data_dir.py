@@ -386,12 +386,15 @@ def test_the_extract_command_stops_before_the_paid_call(env):
 
 @pg
 def test_the_migration_script_fills_a_new_database_and_not_a_bound_one(env, capsys):
+    import importlib
+
     from opencrab.config import get_settings
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-    from scripts import migrate_sqlite_to_pg as script
 
     if env.installed:
         pytest.skip("the script refuses a database with version tables before this check")
+    env.monkeypatch.syspath_prepend(str(Path(__file__).parent.parent / "scripts"))
+    script = importlib.import_module("migrate_sqlite_to_pg")
     source = LocalSQLDocStore(str(env.b / "doc_store.db"))
     source.upsert_source("s-1", "from the source", {"pack_id": PACK})
     source.close()

@@ -405,13 +405,28 @@ _WAIT_CANCELLED = (
 )
 
 
+class LifetimeLockWaitCancelledError(TimeoutError):
+    """The server is stopping, so it gave up its wait to open the single SQLite file (#943).
+
+    Another process, for example a restore, holds the lifetime lock of the file. This
+    process has not opened the file.
+    """
+
+
+_LIFETIME_WAIT_CANCELLED = (
+    "the server is stopping: it gave up its wait for the lifetime lock before it "
+    "opened the single SQLite file."
+)
+
+
 def cancel_write_lock_waits(cancelled: bool = True) -> None:
-    """Make every wait for write.lock in this process end at once (#932).
+    """Make every wait for write.lock or a shared lifetime lock end at once (#932, #943).
 
     A holder of write.lock can wait for this process to end, for example a
     deployment script. A write that waits for the lock then keeps the server
-    alive until the service manager kills it. The flag stops only a wait for a
-    BUSY write.lock, and only on a thread that holds no other named lock. Such a
+    alive until the service manager kills it. A restore that holds the lifetime
+    lock does the same to a server that opens the file. The flag stops only a wait
+    for a BUSY lock, and only on a thread that holds no other named lock. Such a
     thread has written nothing. A free lock is still acquired. ``False`` clears
     the flag for the next server in the same process.
     """
@@ -420,8 +435,10 @@ def cancel_write_lock_waits(cancelled: bool = True) -> None:
 
 
 def _acquire(
-    fh: BinaryIO, *, shared: bool, timeout: float | None, cancellable: bool = False
+    fh: BinaryIO, *, shared: bool, timeout: float | None, cancelled: TimeoutError | None = None
 ) -> None:
+    # ``cancelled`` is the error of a wait that a stopping server ends. None means that
+    # nothing but the timeout ends the wait.
     # Only exclusive acquisitions write a holder record. A lifetime lock is held
     # SHARED by several readers at once (#671); recording on a shared
     # acquisition would let the last reader to enter overwrite an earlier
@@ -445,8 +462,8 @@ def _acquire(
             except OSError as exc:
                 if exc.errno not in (errno.EACCES, errno.EAGAIN):
                     raise
-                if cancellable and _write_lock_waits_cancelled:
-                    raise WriteLockWaitCancelledError(_WAIT_CANCELLED) from exc
+                if cancelled is not None and _write_lock_waits_cancelled:
+                    raise cancelled from exc
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise TimeoutError("timed out waiting for file lock") from exc
@@ -468,8 +485,8 @@ def _acquire(
                 _record_holder(fh)
             return
         except OSError as exc:
-            if cancellable and _write_lock_waits_cancelled:
-                raise WriteLockWaitCancelledError(_WAIT_CANCELLED) from exc
+            if cancelled is not None and _write_lock_waits_cancelled:
+                raise cancelled from exc
             if deadline is None:
                 sleep(0.1)
                 continue
@@ -538,10 +555,11 @@ def file_lock(
         # and a successful acquire must always unlock and close. Every one
         # of them still releases ``process_lock`` via the outer finally.
         fh = _open_lock(path)
+        cancellable = filename == "write.lock" and not held
         try:
             _acquire(
                 fh, shared=shared, timeout=max(0, deadline - monotonic()),
-                cancellable=filename == "write.lock" and not held,
+                cancelled=WriteLockWaitCancelledError(_WAIT_CANCELLED) if cancellable else None,
             )
         except BaseException:
             fh.close()
@@ -590,8 +608,14 @@ def acquire_file_lock(
                    if shared_lock):
                 raise RuntimeError("shared lifetime lock upgrade is not allowed")
     fh = _open_lock(path)
+    # #943: a server opens the single file with a shared lifetime lock, at startup and at the
+    # first call after it. The rule of write.lock applies: no other named lock on this thread.
+    cancellable = lifetime and shared and not getattr(_held, "locks", None)
     try:
-        _acquire(fh, shared=shared, timeout=timeout)
+        _acquire(
+            fh, shared=shared, timeout=timeout,
+            cancelled=LifetimeLockWaitCancelledError(_LIFETIME_WAIT_CANCELLED) if cancellable else None,
+        )
         if lifetime:
             with _lifetime_handles_lock:
                 _lifetime_handles[fh] = (path, threading.get_ident(), shared)

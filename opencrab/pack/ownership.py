@@ -31,7 +31,7 @@ import logging
 import re
 import secrets
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from opencrab.pack.fork_remap import NODE_ID_COLUMN_LIMIT
 from opencrab.stores._pg_data_dir import pack_write
@@ -328,6 +328,55 @@ def _insert_pack(
         raise
 
 
+class ContentStores(NamedTuple):
+    """The stores that hold pack content under a ``pack_id`` tag. ``vec`` is
+    None in a context without a vector store, as in ``OntologyBuilder``."""
+
+    graph: Any
+    docs: Any
+    vec: Any
+
+
+def leftover_content(sql: Any, stores: ContentStores, pack_id: str) -> str | None:
+    """The first place that still holds rows of ``pack_id``, or None (#920).
+
+    The one list of places that a creation and a fork check before an id gets
+    a new owner. Every table that holds a pack tag without a foreign key to the
+    registry must be here. The order puts the cheap reads first: a free id can
+    read both document tables whole. A read that fails raises.
+    """
+    if _loader_build_recorded(sql, pack_id):
+        return "the version loader record"
+    for name, store in (("the graph", stores.graph), ("a vector table", stores.vec),
+                        ("the document store", stores.docs)):
+        if store is not None and store.has_pack_rows(pack_id):
+            return name
+    return None
+
+
+def _loader_build_recorded(sql: Any, pack_id: str) -> bool:
+    """Does ``version_loader_builds`` have a build of this id?
+
+    The next owner's loader could be refused by it as stale. An installation
+    without versions does not have the table.
+    """
+    shared = getattr(sql, "shared_file", None)
+    query = "SELECT 1 FROM version_loader_builds WHERE pack_id = :pid"
+    if shared is not None:
+        conn = shared.connection()
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='version_loader_builds'"
+        ).fetchone() is not None and conn.execute(query, {"pid": pack_id}).fetchone() is not None
+    if sql._is_sqlite:
+        return False
+    from sqlalchemy import text
+
+    with sql._pg_connection() as conn:
+        return conn.execute(
+            text("SELECT to_regclass('version_loader_builds')")
+        ).scalar_one() is not None and conn.execute(text(query), {"pid": pack_id}).first() is not None
+
+
 def _negotiate_pack_id(
     sql: Any,
     owner_id: str,
@@ -338,7 +387,7 @@ def _negotiate_pack_id(
     *,
     status: str,
     incarnation: str | None = None,
-    graph: Any = None,
+    stores: ContentStores | None = None,
 ) -> str:
     """Shared slug-collision retry for ``create_pack``/``begin_pack_creation``
     (#170) -- both need EXACTLY the same negotiation (see ``create_pack``'s
@@ -354,7 +403,7 @@ def _negotiate_pack_id(
     for candidate in _pack_id_candidates(pack_id):
         if _claim_pack_id(
             sql, candidate, owner_id, title, description, forked_from, status=status,
-            incarnation=incarnation, graph=graph,
+            incarnation=incarnation, stores=stores,
         ):
             return candidate
     raise RuntimeError(f"could not allocate a unique pack_id for {pack_id!r}")
@@ -371,7 +420,7 @@ def _claim_pack_id(
     status: str,
     was_absent: bool | None = None,
     incarnation: str | None = None,
-    graph: Any = None,
+    stores: ContentStores | None = None,
 ) -> bool:
     """One INSERT attempt for ``candidate``, with the unknown-outcome
     reconciliation. True when the row landed as this owner's, False when the
@@ -382,10 +431,10 @@ def _claim_pack_id(
     reading in. ``None`` reads it here.
 
     A taken id is not only an id with a registry row (#776). A pending delete
-    record holds an id. Graph rows with the id as their tag hold it too, when
-    the caller gives ``graph``: without a registry row, nobody knows their
-    owner, so a new owner must not get them. A read that fails raises before
-    the INSERT, because it does not prove a free id.
+    record holds an id. Content with the id as its tag holds it too, when the
+    caller gives ``stores`` (``leftover_content``, #920): without a registry
+    row, nobody knows its owner, so a new owner must not get it. A read that
+    fails raises before the INSERT, because it does not prove a free id.
     """
     if was_absent is None:
         # Evidence gathered BEFORE the attempt, because afterwards it cannot
@@ -408,13 +457,13 @@ def _claim_pack_id(
         # need per-attempt evidence the row itself carries (a creation token
         # column), which is a schema change, not a tightening of this check.
         #
-        # With ``graph``, a registry read that fails raises. The rules below
+        # With ``stores``, a registry read that fails raises. The rules below
         # need to know if the row is there.
-        was_absent = _row_absent(sql, candidate) if graph is None else get_pack(sql, candidate) is None
-    # The graph read comes last. For a free id it reads the whole edge table,
-    # so an id that a row or a delete record holds must not reach it: the
-    # longer answer would tell the two apart (#776).
-    if graph is not None and not was_absent:
+        was_absent = _row_absent(sql, candidate) if stores is None else get_pack(sql, candidate) is None
+    # The content read comes last. For a free id it can read whole tables, so
+    # an id that a row or a delete record holds must not reach it: the longer
+    # answer would tell the two apart (#776).
+    if stores is not None and not was_absent:
         return False
     if _deletion_pending(sql, candidate):
         if was_absent:
@@ -423,10 +472,12 @@ def _claim_pack_id(
                 "creation treats it as taken.", candidate,
             )
         return False
-    if graph is not None and graph.has_pack_rows(candidate):
+    where = leftover_content(sql, stores, candidate) if stores is not None else None
+    if where is not None:
         logger.warning(
-            "pack_id %r has no registry row but the graph has rows with this tag; the creation "
-            "treats it as taken. scripts/migrate_pack_ownership.py can register it.", candidate,
+            "pack_id %r has no registry row but %s has rows with this tag; the creation treats it as "
+            "taken. scripts/migrate_pack_ownership.py can register an id that the graph or the "
+            "document store has.", candidate, where,
         )
         return False
     try:
@@ -468,14 +519,14 @@ def reserve_exact_pack_id(
     title: str | None = None,
     description: str | None = None,
     *,
-    graph: Any,
+    stores: ContentStores,
 ) -> bool:
     """Reserve exactly ``pack_id`` for ``owner_id`` in status ``creating``.
 
     This function never negotiates a suffix. It returns True when the row
     landed as this owner's. It returns False when the id is occupied: by a
-    registry row, by a pending delete record, or by rows in ``graph`` that
-    carry the id as their tag (#776).
+    registry row, by a pending delete record, or by content in ``stores`` that
+    carries the id as its tag (#776, #920).
 
     The function reads the registry before the INSERT. If a row is present,
     or if the read fails, the function returns False and does not try the
@@ -494,7 +545,7 @@ def reserve_exact_pack_id(
         None,
         status=PACK_STATUS_CREATING,
         was_absent=True,
-        graph=graph,
+        stores=stores,
     )
 
 
@@ -507,10 +558,11 @@ def _pack_id_candidates(pack_id: str) -> Iterator[str]:
 
 
 def _deletion_pending(sql: Any, pack_id: str) -> bool:
-    """Does a pending delete record of a single SQLite store hold this id?"""
+    """Does a pending delete record hold this id? A single SQLite store keeps
+    the record in a table, the other layouts in a journal file."""
     shared = getattr(sql, "shared_file", None)
     if shared is None:
-        return False
+        return _delete_journal_exists(pack_id)
     conn = shared.connection()
     if conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pack_delete_operations'"
@@ -614,7 +666,7 @@ def begin_pack_creation(
     forked_from: str | None = None,
     *,
     incarnation: str | None = None,
-    graph: Any = None,
+    stores: ContentStores | None = None,
 ) -> str:
     """Reserve a pack_id in ``status='creating'`` -- the start of the
     two-phase creation lifecycle (#170): the slug is
@@ -641,13 +693,14 @@ def begin_pack_creation(
     names it on every later change, so it never acts on a row that another
     actor made under the same pack_id.
 
-    ``graph`` (#776): the negotiation also skips an id that graph rows still
-    carry as their tag. Without it, only the registry decides, and the caller
-    must check the content itself. ``pack.fork`` does that in its step 11.
+    ``stores`` (#776, #920): the negotiation also skips an id that content
+    still carries as its tag. Without it, only the registry decides, and the
+    caller must call ``leftover_content`` itself. ``pack.fork`` does that in
+    its step 11.
     """
     return _negotiate_pack_id(
         sql, owner_id, pack_id, title, description, forked_from, status=PACK_STATUS_CREATING,
-        incarnation=incarnation, graph=graph,
+        incarnation=incarnation, stores=stores,
     )
 
 

@@ -62,7 +62,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from opencrab.stores import _source_fts_sqlite as _sfts
-from opencrab.stores._graph_common import decode_properties
+from opencrab.stores._graph_common import decode_properties, pack_tag_where
 from opencrab.stores._json import dump_props
 from opencrab.stores._source_integrity import (
     SourceCopyState,
@@ -1007,6 +1007,40 @@ class _SqlDocStoreBase(abc.ABC):
         )
         rows = self._fetch_all(sql, params)
         return [self._row_to_source(r) for r in rows]
+
+    def has_pack_rows(self, pack_id: str) -> bool:
+        """True when a node document or a source belongs to ``pack_id`` (#920).
+
+        A creation asks this before it takes an id that has no registry row. The tag rule is
+        the one of the graph (``pack_tag_where``), and an untagged source belongs to the pack
+        that its ``source`` names (``_doc_owner_pred_scoped``). A ``source`` number counts in
+        PostgreSQL, which is the safe direction.
+
+        The schema has no pack index on these tables, so a free id reads both tables. The
+        predicate uses the optional indexes of docs/migrations.md when they exist.
+        """
+        self._require_available()
+        if not pack_id:
+            return False
+
+        def probe(table: str, col: str, *, by_source: bool) -> bool:
+            def build(safe: bool) -> tuple[str, dict[str, Any]]:
+                where_sql, params = pack_tag_where(self._dialect, col, pack_id, safe=safe)
+                if by_source:
+                    source = (self._dialect.json_get_safe if safe else self._dialect.json_get)(col, "source")
+                    untagged = f"{self._dialect.json_truthy_text(col, 'pack_id')} IS NULL"
+                    where_sql = f"({where_sql}) OR ({source} = :pack_tag AND {untagged})"
+                return f"SELECT 1 FROM {self._table(table)} WHERE {where_sql} LIMIT 1", params  # noqa: S608
+
+            try:
+                return self._fetch_one(*build(False)) is not None
+            except Exception as exc:
+                # #415: SQLite raises this for a row that is not JSON. Such a row has no tag.
+                if str(exc) != "malformed JSON":
+                    raise
+                return self._fetch_one(*build(True)) is not None
+
+        return probe("doc_nodes", "properties", by_source=False) or probe("doc_sources", "metadata", by_source=True)
 
     def count_sources_scoped(self, pack_ids: list[str]) -> int:
         """Exact ``COUNT(*)`` counterpart to ``list_sources_scoped``, same

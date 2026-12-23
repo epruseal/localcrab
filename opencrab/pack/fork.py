@@ -97,10 +97,12 @@ from opencrab.pack.fork_remap import (
 from opencrab.pack.ownership import PACK_ID_BUDGET as _PACK_ID_BUDGET
 from opencrab.pack.ownership import PACK_ID_COLUMN_LIMIT as _PACK_ID_COLUMN_LIMIT
 from opencrab.pack.ownership import (
+    ContentStores,
     anchor_node_id,
     begin_pack_creation,
     delete_pack_row,
     get_pack,
+    leftover_content,
     mark_pack_partial,
     mark_pack_ready,
     validate_pack_id_format,
@@ -1635,19 +1637,10 @@ def _fork_pack_inner(
 
         # step 11: dst must be genuinely empty (defense in depth -- a
         # freshly negotiated unique slug should never already have
-        # content). Design §5-2 step 11 names all FOUR axes explicitly
-        # ("노드·엣지·소스·벡터가 전부 비어 있을 것") -- the vector check
-        # uses the same pack-scoped counter as §5-1 step 4 (any count other
-        # than exactly 0, or an inability to count at all, is disqualifying
-        # here). ``has_pack_rows`` covers nodes and
-        # edges. The scoped edge export would miss an edge that carries the
-        # dst tag between two nodes of other packs (#776).
-        dst_vector_count = count_pack_vectors(vector, dst)
-        if (
-            graph.has_pack_rows(dst)
-            or docs.list_sources_scoped([dst], 1)
-            or dst_vector_count != 0
-        ):
+        # content). ``leftover_content`` is the same check that a creation
+        # makes (#920). A store that cannot answer raises, and the reservation
+        # goes away with it.
+        if leftover_content(sql, ContentStores(graph, docs, vector), dst) is not None:
             raise _compensate_reservation("pack registry state inconsistent after reservation")
 
         # step 12: bulk identity-conflict probe over every REMAPPED id,

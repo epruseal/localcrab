@@ -58,16 +58,19 @@ from opencrab.pack.write_gate import (
     authorize,
     authorize_create_load,
     authorize_fork_copy,
-    identity_reject_message,
+    identity_rejection,
     node_identity_conflict,
     source_identity_conflict,
     stamp,
 )
+from opencrab.stores._json import dump_props
 from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import (
+    REFUSED_GRAPH_UNAVAILABLE,
     PackWriteRejectedError,
     RollbackOnlyError,
     is_single_file,
+    refused_field,
 )
 from opencrab.stores._source_integrity import SourceCopyState, source_copy_context
 from opencrab.stores.sql_store import shared_write_unit
@@ -154,7 +157,27 @@ def validate_source_input(
     # check to the vector leg means the doc row is already committed when it
     # fires.
     canonicalize_pack_alias(meta)
+    # #948: the document store serializes the metadata with this function, but only
+    # after the graph write. A value that it refuses must stop the write here.
+    try:
+        dump_props(meta)
+    except (TypeError, ValueError):
+        raise ValueError("metadata must contain only values that JSON can represent") from None
     return meta
+
+
+def source_write_confirmed(stores: Mapping[str, Any]) -> bool:
+    """True when a store has the text of the source (#948).
+
+    The document store has it. In a deployment without a document store, the vector
+    store has it. The graph status is not a part of the answer: ``write_source`` writes
+    no text after a graph failure, and a skipped graph node is not a failure.
+    """
+    from opencrab.ontology.builder import store_write_succeeded
+
+    return store_write_succeeded(stores, "documents") or (
+        stores.get("documents") == "unavailable" and store_write_succeeded(stores, "chromadb")
+    )
 
 
 def _node_leg_skipped(source_id: str, rows: list[dict[str, Any]] | None) -> bool:
@@ -384,7 +407,7 @@ def write_source(
         docs, vector, source_id=source_id, pack_id=pack_id
     )
     if reason:
-        raise ValueError(identity_reject_message("source", source_id, reason))
+        raise identity_rejection("source", source_id, reason)
 
     meta = validate_source_input(
         metadata, source_id=source_id, principal=principal, pack_id=pack_id,
@@ -448,12 +471,12 @@ def write_source(
                     (pg_uow if pg_uow is not None else shared).mark_rollback_only()
                     _mark_source_rolled_back(statuses)
                     output.pop("vector_id", None)
-        except PackWriteRejectedError:
+        except PackWriteRejectedError as exc:
             return {"source_id": source_id, "metadata": meta, "stores": {
                 "graph": "error: rolled back", "docs": "error: rolled back",
                 "sql": "error: rolled back", "documents": "error: rolled back",
                 "chromadb": "error: rolled back",
-            }}
+            }, **refused_field(exc)}
         except RollbackOnlyError:
             if output is None:
                 raise
@@ -600,7 +623,7 @@ def preflight_source_write(
 
     - On the CAS path, a damaged incident edge fails the write. The SQL store
       raises ``GraphMigrationConflict``, and ``add_node`` records it in the
-      receipt (REST status 200). This function does not read incident edges.
+      receipt (REST status 500). This function does not read incident edges.
     - Some outcomes are not deterministic. This function and the write read
       the stores in separate reads, so a transient read failure in the write
       can refuse after the pack row exists. The CLI uses two separate lock
@@ -616,7 +639,7 @@ def preflight_source_write(
     """
     reason = source_identity_conflict(docs, vector, source_id=source_id, pack_id=pack_id)
     if reason:
-        raise ValueError(identity_reject_message("source", source_id, reason))
+        raise identity_rejection("source", source_id, reason)
     meta = validate_source_input(
         metadata, source_id=source_id, principal=principal, pack_id=pack_id,
     )
@@ -633,7 +656,7 @@ def preflight_source_write(
         node_id=source_id, pack_id=pack_id,
     )
     if reason:
-        raise ValueError(identity_reject_message("node", source_id, reason))
+        raise identity_rejection("node", source_id, reason)
     if graph is not None and getattr(graph, "available", False):
         prepare_node(_SOURCE_NODE_TYPE, source_id, props, _SOURCE_NODE_SPACE)
     if rows and _node_digest(graph, source_id, rows) is None:
@@ -735,6 +758,7 @@ def _graph_leg(
         # store that is merely legacy/partial or has lost its write capability
         # is a deployment state, not a client error.
         receipt["stores"]["graph"] = f"error: {receipt_text(exc)}"
+        receipt["refused"] = REFUSED_GRAPH_UNAVAILABLE
         return False
 
     node_stores = node_receipt.get("stores") or {}
