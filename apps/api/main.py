@@ -58,6 +58,12 @@ from opencrab.ontology.builder import (
 )
 from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.query import HybridQuery
+from opencrab.pack.prepared_write import (
+    WritePlan,
+    plan_nodes,
+    plan_source,
+    prepared_write,
+)
 from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
@@ -822,8 +828,18 @@ def ingest_text(
     metadata = dict(payload.metadata)
     metadata.setdefault("source_id", source_id)
 
+    def plan() -> WritePlan | None:
+        try:
+            _enforce_ingest_limits(ctx, auth, source_id)
+        except HTTPException:
+            return None  # the write refuses this request under the lock
+        return plan_source(
+            docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal,
+            pack_id=None, text=payload.text, source_id=source_id, metadata=metadata,
+        )
+
     try:
-        with write_lock():
+        with prepared_write("rest: ingest", plan, write_lock):
             _enforce_ingest_limits(ctx, auth, source_id)
             # IngestRequest carries no pack_id field, so every REST ingest lands
             # in the caller's default pack (unlike /api/nodes /api/edges, which
@@ -1206,7 +1222,14 @@ def add_node(
     try:
         # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
         target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
-        with principal_scope(auth.principal), write_lock():
+
+        def plan() -> WritePlan | None:
+            return plan_nodes(
+                graph=ctx.graph, vector=ctx.vector, sql=ctx.sql, principal=auth.principal, pack_id=target_pack_id,
+                nodes=[payload.model_dump(include={"space", "node_type", "node_id", "properties"})],
+            )
+
+        with principal_scope(auth.principal), prepared_write("rest: add_node", plan, write_lock):
             response = builder.add_node(
                 payload.space,
                 payload.node_type,
@@ -1321,8 +1344,13 @@ def record_versions_endpoint(
     from opencrab.auth import principal_scope
     from opencrab.versions import entry
 
+    def plan() -> WritePlan | None:
+        return entry.plan_versions(
+            payload, graph=ctx.graph, docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal
+        )
+
     try:
-        with principal_scope(auth.principal), write_lock():
+        with principal_scope(auth.principal), prepared_write("rest: record_versions", plan, write_lock):
             response = entry.record(payload, graph=ctx.graph, docs=ctx.docs, vec=ctx.vector, sql=ctx.sql,
                                     principal=auth.principal, channel="rest", hybrid=ctx.hybrid)
     except Exception as exc:  # noqa: BLE001 -- 예외 원문을 응답과 기록에 싣지 않는다(관측 규칙)

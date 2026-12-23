@@ -108,6 +108,7 @@ from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
 from opencrab.observability.db_errors import safe_error_text
+from opencrab.stores import _prepared_embeddings
 from opencrab.stores._ann_rows import (
     AnnBuffer,
     AnnFileWriter,
@@ -670,7 +671,9 @@ class SqliteVecStore(_SqliteConnMixin):
     # ------------------------------------------------------------------
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
-        return embed_and_validate(self._ef, self._dim, texts)
+        return _prepared_embeddings.embed(
+            self, texts, lambda missing: embed_and_validate(self._ef, self._dim, missing)
+        )
 
     def _serialize(self, vec: list[float]) -> Any:
         import sqlite_vec

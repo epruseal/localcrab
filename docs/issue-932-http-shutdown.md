@@ -15,7 +15,7 @@ REST 서버는 실행 중인 REST 요청을 시한 없이 기다렸다(#933). �
 `/mcp` 라우터를 싣는 두 앱(`create_app`, `apps/api`)의 lifespan이 `mcp_shutdown_scope`(`opencrab/mcp/http_app.py`)를 쓴다. 이 범위는 기동 단계까지 감싼다. 저장소 부트스트랩도 `write.lock`을 기다릴 수 있기 때문이다.
 
 1. SIGTERM이나 SIGINT가 오면 `_begin_shutdown`이 표시 두 개를 세우고 uvicorn의 처리기를 부른다. 신호 처리기 안에서는 잠금을 쓰지 않는다. 그래서 표시는 `threading.Event`가 아니라 속성이다. uvicorn은 요청이 끝난 뒤에야 lifespan 종료를 보낸다. 그래서 lifespan 종료에서 표시를 세우면 늦다. 범위에 들어가기 전에 온 신호는 uvicorn 서버의 `should_exit`로 알아내 표시를 세운다.
-2. 다른 프로세스가 쥔 `write.lock`을 기다리던 쓰기는 다음 확인에서 `WriteLockWaitCancelledError`로 끝난다. 아무것도 쓰기 전이다. 도구 응답은 `isError: true`다. 기동 단계의 대기도 같은 방식으로 끝나고 기동은 실패한다. 단일 SQLite 파일의 수명 잠금 대기는 `LifetimeLockWaitCancelledError`로 끝난다(4절).
+2. 다른 프로세스가 쥔 `write.lock`을 기다리던 쓰기는 다음 확인에서 `WriteLockWaitCancelledError`로 끝난다. 아무것도 쓰기 전이다. 도구 응답은 `isError: true`다. 쓰기의 임베딩은 이 대기 앞에서 돈다(#331). 기동 단계의 대기도 같은 방식으로 끝나고 기동은 실패한다. 단일 SQLite 파일의 수명 잠금 대기는 `LifetimeLockWaitCancelledError`로 끝난다(4절).
 3. 풀의 대기열에 있던 단일 도구 호출은 실행하지 않는다. 503과 `Retry-After`로 답한다.
 4. 일괄 요청은 항목 사이에서 멈춘다. 남은 항목은 실행하지 않았다는 JSON-RPC 오류를 받는다. `id`가 없는 항목은 응답 없이 버린다.
 5. 실행 중인 호출과 REST 요청은 `MCP_HTTP_SHUTDOWN_TIMEOUT`까지 기다린다. 이 값은 uvicorn의 `timeout_graceful_shutdown`이다. `opencrab serve`와 `python -m apps.api.main`이 이 값을 준다.
@@ -56,7 +56,7 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 
 | 쓰기 | 한 트랜잭션의 단위 | 끊겼을 때 | 다시 보내면 |
 |---|---|---|---|
-| 노드, 엣지 | 항목 하나. 임베딩은 그 앞에서 준비한다. | 그 항목은 온전히 되돌려진다. | 같은 결과가 된다. |
+| 노드, 엣지 | 항목 하나. 임베딩은 `write.lock` 앞에서 끝낸다. | 그 항목은 온전히 되돌려진다. | 같은 결과가 된다. |
 | `pack_ingest` | 노드, 엣지, 원문(문서, 그래프, 벡터) 각각 하나 | 끊긴 항목은 되돌려진다. 앞 항목은 온전히 남고 뒤 항목은 없다. | 나머지가 저장된다. |
 | `harness_promotion_apply` | 노드나 엣지 하나 | `pack_ingest`와 같다. | 나머지가 저장된다. |
 | `ontology_record_versions` | 묶음 전체 | 온전히 되돌려진다. | 저장된 항목은 `unchanged`다. |
@@ -83,9 +83,9 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 
 정지할 때 대기열의 스레드는 마지막 요청을 기다리는 동안에도 계속 쓴다. 2절 6번의 REST 정리는 BM25 워커 다음에 대기열이 비기를 기다리고 나서 저장소를 닫는다. 이 대기에는 따로 시한이 없고 `_CLEANUP_SECONDS`가 끝낸다. 다른 프로세스가 `write.lock`을 쥐고 있으면 남은 기록은 바로 실패하므로 정리가 늦어지지 않는다. 정리가 상한을 넘겼거나 요청이 남아 정리를 하지 않았으면, 서버는 끝나기 전에 남은 기록과 그 수를 WARNING으로 남긴다. 문장은 `docs/observability-rules.md`에 있다.
 
-팩 이동과 판본 적재는 이 서버의 도구가 아니라 CLI 명령이므로 이 종료 경로와 관계없다. PostgreSQL의 노드, 엣지, 원문도 항목 하나가 한 트랜잭션이다.
+팩 이동과 판본 적재는 이 서버의 도구가 아니라 CLI 명령이므로 이 종료 경로와 관계없다.
 
-다섯 파일 배치는 노드와 엣지도 저장소마다 커밋한다. 임베딩과 벡터 쓰기는 그래프, 문서, SQL 커밋 뒤에 온다. 그래서 임베딩이 5번의 시한을 넘기면 앞 저장소에만 남는다. "부분 상태가 남지 않는다"는 기준은 이 배치에서 충족되지 않는다. 이 한계는 이 변경 전에도 있었고, 경계가 서비스 관리자의 정지 시한에서 그보다 짧은 5번의 시한으로 바뀌었다. 같은 id로 다시 보내면 맞춰진다. 저장소 사이의 원자성은 단일 SQLite 파일 배치가 해결한다(#671).
+다섯 파일 배치와 PostgreSQL은 노드, 엣지, 원문을 저장소마다 커밋한다. 임베딩은 첫 커밋 앞에서 끝난다(#934). 그래서 임베딩이 5번의 시한을 넘기면 어느 저장소에도 남지 않는다. 저장소의 커밋 사이에서 끊기면 앞 저장소에만 남는다. 이 구간에는 임베딩이 없어 짧지만, "부분 상태가 남지 않는다"는 기준은 이 배치에서 충족되지 않는다. 같은 id로 다시 보내면 맞춰진다. 저장소 사이의 원자성은 단일 SQLite 파일 배치가 해결한다(#671).
 
 ## 4. 잠금 대기 취소의 범위
 

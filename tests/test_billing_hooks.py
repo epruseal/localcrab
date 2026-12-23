@@ -203,6 +203,7 @@ class TestEmitEdgeCases:
             events = hooks.list_events(tenant_id=tenant, limit=5)
             assert any(e["event_id"] == result["event_id"] for e in events)
         finally:
+            store.close()
             _drop_pg_schema(admin_engine, schema)
 
     def test_get_usage_aggregates_multiple_events_by_type(self):

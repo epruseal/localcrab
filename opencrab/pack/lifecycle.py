@@ -52,7 +52,8 @@ proof.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -854,6 +855,83 @@ def repair_incomplete_packs(
     }
 
 
+def anchor_properties(
+    pack_id: str, title: str, description: str, *, forked_from: str | None = None
+) -> dict[str, Any]:
+    """The properties of a pack's anchor node. The one shape for a creation, a fork and a repair."""
+    props = {
+        "pack_id": pack_id,
+        "title": title,
+        "description": description,
+        "created_by": "localcrab-mcp",
+    }
+    if forked_from:
+        props["created_by"] = "localcrab-mcp:pack_fork"
+        props["forked_from"] = forked_from
+    return props
+
+
+def _registry_anchor_properties(
+    pack: dict[str, Any], title: str | None = None, description: str | None = None
+) -> dict[str, Any]:
+    """The anchor that a repair writes for this registry row (#194).
+
+    A fork stamps its source onto its anchor. The registry row is the system of
+    record for ``forked_from``, so a rebuilt anchor gets it back. Only
+    ``pack.fork`` records that column. Title and
+    description come from the registry too: they show what the pack is called now,
+    not what it was called when it was forked.
+    """
+    return anchor_properties(
+        pack["pack_id"],
+        title if title is not None else (pack.get("title") or pack["pack_id"]),
+        description if description is not None else (pack.get("description") or ""),
+        forked_from=pack.get("forked_from"),
+    )
+
+
+def _anchor_principal(sql: Any, pack: dict[str, Any], principal: Any | None) -> Any:
+    """The given principal, else the request's, else the pack owner.
+
+    The last one is only for an offline repair, which has no request principal. The
+    ownership of the pack still authorizes the write.
+    """
+    from opencrab.auth import Principal, current_principal
+
+    if principal is not None:
+        return principal
+    try:
+        return current_principal()
+    except LookupError:
+        pass
+    try:
+        from sqlalchemy import text
+
+        with sql._engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT is_local FROM users WHERE user_id = :uid"), {"uid": pack["owner_id"]},
+            ).fetchone()
+        is_local = bool(row[0]) if row else False
+    except Exception:
+        is_local = False
+    return Principal(user_id=pack["owner_id"], is_local=is_local, disabled=False)
+
+
+def lost_anchor_texts(sql: Any, builder: Any, pack_id: str) -> Iterator[list[str]]:
+    """What ``ensure_anchor(apply=True)`` embeds now, as groups for a ``WritePlan`` (#331)."""
+    from opencrab.pack.ownership import get_pack
+    from opencrab.pack.prepared_write import anchor_texts
+
+    pack = get_pack(sql, pack_id)
+    if pack is None or ensure_anchor(
+        sql, builder, None, None, None, pack_id, apply=False
+    )["action"] != "would_create":
+        return
+    yield from anchor_texts(
+        builder._neo4j, _anchor_principal(sql, pack, None), pack_id, _registry_anchor_properties(pack),
+    )
+
+
 def ensure_anchor(
     sql: Any,
     builder: Any,
@@ -914,7 +992,7 @@ def ensure_anchor(
     """
     from contextlib import ExitStack
 
-    from opencrab.auth import Principal, current_principal, principal_scope
+    from opencrab.auth import principal_scope
     from opencrab.locking import write_lock
     from opencrab.pack.ownership import anchor_node_id, get_pack
     from opencrab.pack.write_gate import node_identity_conflict
@@ -990,8 +1068,7 @@ def ensure_anchor(
 
         # At this point graph is absent (including optional-only case).
         # Resolve title/description from explicit args or registry fallback.
-        resolved_title = title if title is not None else (pack.get("title") or pack_id)
-        resolved_description = description if description is not None else (pack.get("description") or "")
+        props = _registry_anchor_properties(pack, title, description)
 
         # Checked BEFORE the dry-run return (#224): without a usable builder
         # this call cannot write whatever it is asked to do, and that verdict
@@ -1033,70 +1110,12 @@ def ensure_anchor(
                 "action": "would_create",
                 "pack_id": pack_id,
                 "probes": probes,
-                "title": resolved_title,
+                "title": props["title"],
             }
 
         # Need a principal that owns the pack. Use explicit one if given,
         # otherwise try current_principal, otherwise synthesize from owner.
-        use_principal = principal
-        if use_principal is None:
-            try:
-                use_principal = current_principal()
-            except LookupError:
-                # Fallback: synthesize a principal for the pack owner. This is
-                # only for offline repair where no request principal exists; the
-                # anchor write is still authorized via ownership, not via the
-                # caller's identity beyond being the owner.
-                # Fetch is_local from users table if possible.
-                try:
-                    from sqlalchemy import text
-
-                    with sql._engine.connect() as conn:
-                        row = conn.execute(
-                            text("SELECT is_local FROM users WHERE user_id = :uid"),
-                            {"uid": pack["owner_id"]},
-                        ).fetchone()
-                    is_local = bool(row[0]) if row else False
-                except Exception:
-                    is_local = False
-                use_principal = Principal(
-                    user_id=pack["owner_id"], is_local=is_local, disabled=False
-                )
-
-        # Anchor shape and stamping mirrors pack_create's anchor write -- unless
-        # the registry says this pack came from a fork, in which case it mirrors
-        # pack_fork's anchor write instead (see below).
-        props = {
-            "pack_id": pack_id,
-            "title": resolved_title,
-            "description": resolved_description,
-            "created_by": "localcrab-mcp",
-        }
-        forked_from = pack.get("forked_from")
-        if forked_from:
-            # A fork stamps two extra provenance values onto its anchor (see
-            # `pack.fork`'s anchor write). Rebuilding without them would quietly
-            # rewrite a forked pack's anchor to look like a natively created
-            # one -- a repair pass must not launder provenance. These are not
-            # invented here: the registry row is the system of record for
-            # `forked_from`, and this restores what it already records.
-            #
-            # `created_by` follows because it records WHICH SHAPE of anchor this
-            # is, not which call ran -- the plain value above is equally a
-            # reconstruction, since no `pack_create` call is running here either.
-            #
-            # Assumption, deliberately narrow: a registry row carrying
-            # `forked_from` came from a fork. `ownership.create_pack` also
-            # accepts the argument, so this is a convention rather than a
-            # constraint; today the only production caller that passes it is
-            # `pack.fork`. Anyone adding a second one should revisit this.
-            #
-            # Title and description are NOT restored to fork's values. They come
-            # from the registry like every other repair, because a rebuilt anchor
-            # should show what this pack is called now, not what it was called
-            # when it was forked.
-            props["created_by"] = "localcrab-mcp:pack_fork"
-            props["forked_from"] = forked_from
+        use_principal = _anchor_principal(sql, pack, principal)
 
         try:
             with principal_scope(use_principal):
@@ -1194,6 +1213,9 @@ def repair_missing_anchors(
     that one identity, so other owners' packs come back ``failed`` rather
     than repaired.
     """
+    from opencrab.locking import write_lock
+    from opencrab.pack.prepared_write import WritePlan, prepared_write
+
     # Determine candidate pack_ids: either explicit list or all ready packs
     # visible to any owner (operator view). Use direct SQL for operator view
     # to avoid needing a principal.
@@ -1225,9 +1247,16 @@ def repair_missing_anchors(
         # ensure_anchor. In particular, an explicit target whose graph anchor
         # happens to be present must still be rejected when the registry row is
         # missing or is not ready.
-        result = ensure_anchor(
-            sql, builder, graph, docs, vector, pid, apply=apply, data_dir=data_dir
-        )
+        with prepared_write(
+            "repair: anchor",
+            lambda pid=pid: (
+                WritePlan(builder._vec, lost_anchor_texts(sql, builder, pid)) if apply and builder else None
+            ),
+            lambda: write_lock(data_dir) if apply else nullcontext(),
+        ):
+            result = ensure_anchor(
+                sql, builder, graph, docs, vector, pid, apply=apply, data_dir=data_dir
+            )
         action = result.get("action")
         if action == "already_present":
             counts["already_present"] += 1

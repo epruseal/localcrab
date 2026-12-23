@@ -65,6 +65,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from opencrab.stores import _prepared_embeddings
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
 from opencrab.stores._json import dump_props
 from opencrab.stores._pg_data_dir import pack_write
@@ -318,7 +319,9 @@ class PgVectorStore:
     # ------------------------------------------------------------------
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
-        return embed_and_validate(self._ef, self._dim, texts)
+        return _prepared_embeddings.embed(
+            self, texts, lambda missing: embed_and_validate(self._ef, self._dim, missing)
+        )
 
     def add_texts(
         self,

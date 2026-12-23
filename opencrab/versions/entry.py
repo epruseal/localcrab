@@ -118,3 +118,42 @@ def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: 
     return record_versions(batch, graph=graph, docs=docs, vec=vec, sql=sql, principal=principal,
                            channel=channel, hybrid=hybrid, loader_build=loader_build,
                            expected_incarnation=expected_incarnation)
+
+
+def plan_versions(batch: Any, *, graph: Any, docs: Any, vector: Any, sql: Any, principal: Any) -> Any:
+    """판본 쓰기가 임베딩할 글이다(``opencrab.pack.prepared_write``, #331).
+
+    개정본 하나가 묶음 하나다. ``dry_run``과 판본을 설치하지 않은 저장소는 임베딩하지 않는다.
+    """
+    from opencrab.pack.prepared_write import WritePlan, writable_pack
+    from opencrab.versions import pg_delete
+    from opencrab.versions.request import parse_batch
+    from opencrab.versions.write import embedding_texts, require_installed
+
+    parsed = parse_batch(batch)
+    if parsed.dry_run or writable_pack(sql, principal, parsed.pack_id) is None:
+        return None
+    if not pg_delete.applies(graph):  # PostgreSQL은 세대를 읽을 때 설치를 확인한다.
+        require_installed(graph, docs, vector, sql)
+    generation = version_generation(parsed.pack_id, graph=graph, docs=docs, vector=vector, sql=sql)
+    return WritePlan(vector, embedding_texts(parsed).values(), generation, all_or_nothing=True)
+
+
+def version_generation(pack_id: str, *, graph: Any, docs: Any, vector: Any, sql: Any) -> Any:
+    """판본 쓰기의 팩 세대. PostgreSQL도 판본을 설치한 저장소에는 세대가 있다."""
+    from opencrab.pack.ownership import PackNotFoundError
+    from opencrab.pack.prepared_write import PackGeneration, read_generation
+    from opencrab.versions import pg_delete
+
+    if not pg_delete.applies(graph):
+        return read_generation(sql, pack_id)
+    from opencrab.versions import pg_write
+
+    def read() -> int | None:
+        with pg_write.transaction(pg_write.stores_for_call(graph, docs, vector, sql), preview=True) as db:
+            try:
+                return pg_write.incarnation(db, pack_id)
+            except PackNotFoundError:
+                return None
+
+    return PackGeneration(read)
