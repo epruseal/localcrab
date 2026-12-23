@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -118,7 +118,8 @@ def prepared_write(
             pass  # 쓰기 함수가 거부할 요청이다. 임베딩하지 않는다.
         except Exception as exc:  # noqa: BLE001 -- 계획은 추측이다. 쓰기 함수가 같은 오류를 낸다.
             embeddings.note_reason(embeddings.PREPARE_FAILED)
-            logger.warning("write embeddings not prepared: %s error_type=%s", label, type(exc).__name__)
+            with suppress(Exception):  # 기록 실패도 쓰기를 거부하지 않는다.
+                logger.warning("write embeddings not prepared: %s error_type=%s", label, type(exc).__name__)
         with lock(), embeddings.under_lock():
             if ready is not None:
                 ready.generation.check()

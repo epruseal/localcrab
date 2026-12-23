@@ -16,7 +16,7 @@ import logging
 from array import array
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from time import monotonic
@@ -124,18 +124,22 @@ def _open(table: _Table) -> Iterator[None]:
 
 @contextmanager
 def request_scope(label: str) -> Iterator[None]:
-    """쓰기 요청 하나의 표를 연다. 요청이 끝나면 표를 버리고 기록 한 줄을 남긴다."""
+    """쓰기 요청 하나의 표를 연다. 요청이 끝나면 표를 버리고 기록 한 줄을 남긴다.
+
+    기록 실패는 이미 저장한 쓰기의 결과나 원래 예외를 바꾸지 않는다.
+    """
     table = _Table()
     try:
         with _open(table):
             yield
     finally:
         if table.vectors or table.failures or table.inside:
-            logger.info(
-                "write embeddings: %s texts=%d failed=%d seconds=%.3f under_lock=%d reasons=%s",
-                label, len(table.vectors) + len(table.failures), len(table.failures), table.seconds,
-                sum(table.inside.values()), ",".join(f"{k}:{v}" for k, v in sorted(table.inside.items())) or "-",
-            )
+            with suppress(Exception):
+                logger.info(
+                    "write embeddings: %s texts=%d failed=%d seconds=%.3f under_lock=%d reasons=%s",
+                    label, len(table.vectors) + len(table.failures), len(table.failures), table.seconds,
+                    sum(table.inside.values()), ",".join(f"{k}:{v}" for k, v in sorted(table.inside.items())) or "-",
+                )
 
 
 @contextmanager

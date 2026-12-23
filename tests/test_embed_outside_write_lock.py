@@ -534,6 +534,44 @@ def test_the_table_does_not_outlive_a_failed_request(dep):
     dep.embedder.assert_outside(1)
 
 
+@pytest.fixture
+def broken_log():
+    """임베딩 기록 두 가지를 받는 핸들러가 예외를 올린다."""
+    raised = []
+
+    class Broken(logging.Handler):
+        def emit(self, record):
+            raised.append(record.name.rsplit(".", 1)[1])
+            raise OSError("log")
+
+    handler = Broken()
+    loggers = [logging.getLogger(n) for n in ("opencrab.stores._prepared_embeddings", "opencrab.pack.prepared_write")]
+    levels = [log.level for log in loggers]
+    for log in loggers:
+        log.setLevel(logging.INFO)
+        log.addHandler(handler)
+    yield raised
+    for log, level in zip(loggers, levels):
+        log.setLevel(level)
+        log.removeHandler(handler)
+
+
+def test_a_failed_log_does_not_change_the_result_of_the_write(dep, broken_log):
+    from opencrab.pack import prepared_write
+
+    assert dep.mcp("ontology_add_node", **make_node())["stores"]["vector"] == "ok"
+    with mock.patch.object(prepared_write, "plan_nodes", side_effect=RuntimeError):
+        assert dep.mcp("ontology_add_node", **make_node("n_1"))["stores"]["vector"] == "ok"
+    assert dep.node_ids() == {"n-1", "n_1"}
+    assert broken_log == ["_prepared_embeddings", "prepared_write", "_prepared_embeddings"]
+
+
+def test_a_failed_log_does_not_replace_the_error_of_the_write(dep, broken_log):
+    with mock.patch.object(dep.builder, "add_node", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        dep.mcp("ontology_add_node", **make_node())
+    assert broken_log == ["_prepared_embeddings"]
+
+
 # --- 저장소마다 커밋하는 배치의 순서(#934) --------------------------------------------------------
 
 
