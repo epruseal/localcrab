@@ -308,7 +308,8 @@ def _other_file_system(folder, patch):
         st_dev=real(path).st_dev + (path.name == "vectors.db"), st_size=real(path).st_size))
 
 
-LATE = (_full_disk, _wrong_copy, _no_links)  # 사본을 만들어 보아야 아는 것
+# 사본을 만들어 보아야 아는 것
+LATE = (_full_disk, _wrong_copy, _no_links, {"EMBED_DIM": "8"}, {"VECTOR_COLLECTION": "other"})
 
 
 def _staging_of_another(folder, _patch):
@@ -684,7 +685,9 @@ def test_an_undo_that_stopped_before_the_first_move_takes_the_locks_again(five, 
         assert command("--undo", "--apply")[0] == 1
     finally:
         holder.communicate("")
-    init()
+    env = {**_ENV, "LOCAL_DATA_DIR": str(five.folder), "EMBED_DIM": "4"}
+    done = subprocess.run([sys.executable, "-m", "opencrab.cli", "init"], cwd=five.folder.parent, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
     check_content(five, single=True)
     assert command("--undo", "--apply")[0] == 0
     check_content(five, single=False)

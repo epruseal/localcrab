@@ -964,7 +964,7 @@ opencrab storage import
 opencrab storage import --apply
 ```
 
-- 검증: `opencrab status`의 저장소가 모두 연결되고, `opencrab user list`와 질의가 전과 같은 결과를 낸다. 명령은 옮기기 전에 표마다 행 수, 무결성, 벡터 표본을 원본의 사본과 대조하고, 옮긴 뒤 새 DB를 한 번 연다.
+- 검증: `opencrab status`의 저장소가 모두 연결되고, `opencrab user list`와 질의가 전과 같은 결과를 낸다. 확인 단계는 원본을 복사하지 않으므로 벡터 표의 차원과 원본 표의 유무는 `--apply`가 옮기기 전에 본다. 명령은 옮기기 전에 표마다 행 수, 무결성, 벡터 표본을 원본의 사본과 대조하고, 옮긴 뒤 새 DB를 한 번 연다.
 - 롤백: 서비스를 멈추고 아래 명령을 실행한다. 가져온 뒤에 쓴 내용은 다섯 파일로 돌아가지 않는다. `single-root.undone-<시각>/`의 `single.db`에만 남는다. 사용량(`billing.db`)은 두 방향 모두 제자리에 있으므로 이어진다.
 
 ```bash

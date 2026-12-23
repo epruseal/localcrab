@@ -305,7 +305,8 @@ def check_undo(settings: Settings) -> list[str]:
         root = _refuse_settings(settings)
         _refuse_stopped(root)
         if not settings.single_sqlite_file:
-            raise layout.LayoutError("this folder does not use one file")
+            advice = layout.refusal_advice(str(root)) if os.path.lexists(root / layout.LEDGER) else ""
+            raise layout.LayoutError(advice or "this folder does not use one file")
         moved = json.loads((root / "manifest.json").read_bytes()).get("moved")
         if not isinstance(moved, list) or not moved:
             raise layout.LayoutError("this database was not made by 'opencrab storage import'")
