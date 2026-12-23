@@ -155,23 +155,37 @@ def test_the_same_document_in_two_packs_is_no_doubt():
 
 @pytest.mark.parametrize("asked", [QUESTION, "what score is  required to earn\nthe zephyr badge", f"나: {QUESTION} 답: 모르겠습니다",
                                    f"{QUESTION[:-1]}라고 물었다"])
-def test_a_record_of_the_question_is_not_the_answer(asked):
-    """질의를 그대로 적어 둔 기록은 낱말을 모두 덮으므로, 세면 늘 이긴다."""
-    texts = {"talks": [asked, "other talk"], "handbook": ["A score of 80 percent earns the Zephyr badge."], "third": ["the score"]}
+def test_a_record_of_the_question_chooses_no_pack(asked):
+    """질의를 그대로 적어 둔 기록은 낱말을 모두 덮으므로, 세면 늘 이긴다. 그 글이 답일 수도 있으므로 다른 팩도 고르지 않는다."""
+    answer = "A score of 80 percent earns the Zephyr badge."
+    texts = {"talks": [asked, "other talk"], "handbook": [answer], "third": ["the score"]}
+    assert choose(QUESTION, texts) is None
+    # 기록이 고른 팩에 있으면 고른다. 맞은 낱말은 기록이 아니라 답의 것이다.
+    texts = {"talks": ["other talk"], "handbook": [asked, answer], "third": ["the score"]}
     assert choose(QUESTION, texts) == ("handbook", ["badge", "score", "zephyr"])
     assert choose(QUESTION, {"talks": texts["talks"], **{f"p{i}": ["the score"] for i in range(3)}}) is None
 
 
 @pytest.mark.parametrize("before", ["", "고객이"])
 @pytest.mark.parametrize("ending", ["", "?", "이라고 물었다"])
-def test_a_record_with_text_at_its_ends_is_not_the_answer(before, ending):
+def test_a_record_with_text_at_its_ends_is_a_record(before, ending):
     """기록의 첫 낱말이나 마지막 낱말에 다른 말이 붙으면 그 낱말은 맞지 않는다. 그래도 질의를 적은 기록이다."""
     question = "zephyr 장비의 최근 점검 이력"
     texts = {"talks": [before + question + ending], "handbook": ["zephyr 이력 표"], "third": ["최근 점검"], "fourth": ["최근 점검"]}
-    assert choose(question, texts) == ("handbook", ["zephyr", "이력"])
+    assert choose(question, texts) is None
+    both = {**texts, "talks": ["다른 이야기"], "handbook": [before + question + ending, "zephyr 이력 표"]}
+    assert choose(question, both) == ("handbook", ["zephyr", "이력"])
     # 대조군: 질의의 낱말이 모두 있어도 질의를 적은 글이 아니면 그 팩을 고른다.
     texts["talks"] = ["이력 점검: 최근 zephyr 장비의 교체"]
     assert choose(question, texts)[0] == "talks"
+
+
+@pytest.mark.parametrize("title", ["Zephyr 배지 취득 점수 기준", "Restart the Zephyr gateway after the update"])
+def test_the_title_of_the_answer_does_not_lose_to_common_words(title):
+    """답의 제목을 그대로 물었을 때 흔한 낱말이 맞은 팩을 고르면 답이 결과에서 빠진다."""
+    common = "취득 점수 안내. Restart of the talks after an update"
+    texts = {f"o{i}": ["바다"] for i in range(38)} | {"handbook": [f"{title}: 본문"], "clinic": [common]}
+    assert choose(title, texts) is None
 
 
 def test_a_short_question_in_a_title_still_counts():

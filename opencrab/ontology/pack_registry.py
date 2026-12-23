@@ -479,7 +479,7 @@ _ASKING_WORDS = frozenset("""
     what which who whom whose when where why how
     무엇 무엇을 무엇이 무엇인가 뭐 뭘 뭐가 어떤 어느 언제 어디 어디서 어디에 어디에서 왜 어떻게 누가 누구 누구의 얼마 얼마나 몇
 """.split())
-# 이만큼의 낱말로 된 질의가 본문에 그대로 있으면 그 문서는 질의를 적어 둔 기록으로 본다. 짧은 질의는 답의 제목에도 그대로 나온다.
+# 이만큼의 낱말로 된 질의가 본문에 그대로 있으면 그 문서는 세지 않는다. 짧은 질의는 우연히도 그대로 나온다.
 QUOTED_QUESTION_WORDS = 4
 
 
@@ -495,9 +495,10 @@ class _Asked(NamedTuple):
 def _read_question(question: str) -> _Asked:
     """Read the question for the content probe.
 
-    A text that holds the whole question is a record of an earlier
-    conversation. It has every word of the question, so it would always be the
-    best hit. It shows where the question was asked, not where the answer is.
+    A text that holds the whole question can be a record of an earlier
+    conversation, or the title or FAQ entry of the answer. It has every word of
+    the question, so it would always be the best hit. It does not count, and no
+    other pack is chosen (``_best_pack``).
     A record can have other text directly before and after the question.
     """
     words = {token: word for token, word in _question_words(question).items() if word not in _ASKING_WORDS}
@@ -515,12 +516,13 @@ def _accumulate(
     bm25_hits: list[dict[str, Any]],
     fts_hits: list[dict[str, Any]],
     found: dict[str, dict[frozenset[str], float]],
+    recorded: set[str],
 ) -> None:
     """``bm25_hits``/``fts_hits`` (원시 결과) 가운데 실제로 ``pid`` 팩에
     속하고 원문(text)이 질의의 낱말과 겹치는 것만 ``found[pid]``에 모은다.
     적중 하나가 덮은 낱말의 집합마다 가장 높은 점수 하나를 남긴다. 여러 적중의
     낱말을 합치지 않는다(#1064). 본문의 이름에 조사가 붙었으면 이름으로 센다.
-    질의를 그대로 적어 둔 본문과 물음의 꼴을 만드는 말은 세지 않는다.
+    질의를 그대로 적어 둔 본문과 물음의 꼴을 만드는 말은 세지 않는다. 그런 본문이 있는 팩은 ``recorded``에 적는다.
 
     substring 스캔이 아니라 토큰 집합 대 토큰 집합 비교다 -- "art"가
     "cartography" 안에서 우연히 잡히는 것과 같은 모양의 오탐을 막는다
@@ -536,6 +538,7 @@ def _accumulate(
             continue
         lower = text.lower()
         if record is not None and record.search(lower):
+            recorded.add(pid)
             continue
         matched = frozenset(words[token] for token in words.keys() & _WHOLE_TOKEN_RE.findall(lower))
         if with_hangul is not None and not text.isascii() and not ascii_words <= matched and with_hangul.search(lower):
@@ -545,7 +548,9 @@ def _accumulate(
             best[matched] = max(best.get(matched, 0.0), float(hit.get("score") or 0.0))
 
 
-def _best_pack(found: dict[str, dict[frozenset[str], float]], n_packs: int) -> tuple[str, list[str]] | None:
+def _best_pack(
+    found: dict[str, dict[frozenset[str], float]], n_packs: int, recorded: set[str]
+) -> tuple[str, list[str]] | None:
     """Return the pack with the best single hit and the words of that hit, or None when unsure (#1064).
 
     A word weighs more when fewer candidate packs have it. The hit of a pack
@@ -556,6 +561,7 @@ def _best_pack(found: dict[str, dict[frozenset[str], float]], n_packs: int) -> t
     searches every pack, which still finds the answer, but a wrong pack hides it.
     This is the case when no word is rare, when every candidate has the rarest
     word, or when a hit of another pack has more of the rarest words than the best hit.
+    It is also the case when another pack is in ``recorded``, because that pack can have the answer.
     The counts come from the probe hits (``PER_PACK_PROBE_LIMIT``), so they are
     estimates for a pack with more hits.
     """
@@ -569,7 +575,7 @@ def _best_pack(found: dict[str, dict[frozenset[str], float]], n_packs: int) -> t
     )
     least = min(packs_with.values())
     rarest = {word for word, n in packs_with.items() if n == least}
-    if least > max(RARE_WORD_PACKS, n_packs * RARE_WORD_SHARE) or least == n_packs > 1:
+    if least > max(RARE_WORD_PACKS, n_packs * RARE_WORD_SHARE) or least == n_packs > 1 or recorded - {best}:
         return None
     if any(len(rarest & hit) > len(rarest.intersection(words)) for pid, hits in found.items() if pid != best for hit in hits):
         return None
@@ -632,6 +638,7 @@ def _choose_by_content_with_warnings(
 
     asked = _read_question(question)
     found: dict[str, dict[frozenset[str], float]] = {}
+    recorded: set[str] = set()
     truncated_packs: list[str] = []
     # #437: FTS 는 가능하면 한 번의 MATCH 로 팩별 상위 N 을 받는다. 지원하지
     # 않는 백엔드나 호출 실패(None)는 종전 팩별 루프로 돌아간다.
@@ -696,9 +703,9 @@ def _choose_by_content_with_warnings(
                 )
         if len(bm25_hits) >= PER_PACK_PROBE_LIMIT or len(fts_hits) >= PER_PACK_PROBE_LIMIT:
             truncated_packs.append(pid)
-        _accumulate(asked, pid, bm25_hits, fts_hits, found)
+        _accumulate(asked, pid, bm25_hits, fts_hits, found, recorded)
 
-    best = _best_pack(found, len(registry))
+    best = _best_pack(found, len(registry), recorded)
     if best is None:
         return [], truncated_packs, probe_warnings
 
