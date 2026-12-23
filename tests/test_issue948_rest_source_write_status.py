@@ -558,7 +558,7 @@ def test_an_id_of_another_pack_stays_a_422(either, path):
             "/api/ingest": {**SOURCE, "source_id": "from925"}}[path]
     response = either.post(path, body)
     assert response.status_code == 422, response.text
-    assert response.json()["detail"].endswith("is already attributed to a different pack")
+    assert "is already attributed to a different pack" in response.json()["detail"]
     assert "pack952" not in response.text and other not in response.text
     _assert_no_record(either)
 

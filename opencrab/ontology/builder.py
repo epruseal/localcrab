@@ -1063,7 +1063,7 @@ class OntologyBuilder:
             for endpoint_type, endpoint_id in ((from_type, from_id), (to_type, to_id)):
                 reason, row = resolved_endpoint(self._graph, endpoint_type, endpoint_id, pack_id)
                 if reason:
-                    raise identity_rejection("edge", endpoint_id, reason)
+                    raise identity_rejection("endpoint", endpoint_id, reason)
                 spaces.append(node_space((row or {}).get("space"), endpoint_type))
                 owners.append((row or {}).get("pack_id"))
             mismatch = edge_space_mismatch((from_space, to_space), (from_id, to_id), (spaces[0], spaces[1]))
