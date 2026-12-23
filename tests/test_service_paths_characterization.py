@@ -130,21 +130,17 @@ def mcp_local_ctx(local_stores, builder, local_principal):
     from opencrab.billing.hooks import BillingHooks
     from opencrab.ontology.impact import ImpactEngine
     from opencrab.ontology.query import HybridQuery
-    from opencrab.ontology.rebac import ReBACEngine
 
     g = local_stores["graph"]
     s = local_stores["sql"]
     hybrid = HybridQuery(local_stores["vector"], g)
     hybrid._doc_store = local_stores["docs"]
-    rebac = ReBACEngine(g, s)
-    hybrid._rebac = rebac
     ctx = {
         "graph": g,
         "vector": local_stores["vector"],
         "docs": local_stores["docs"],
         "sql": s,
         "builder": builder,
-        "rebac": rebac,
         "impact": ImpactEngine(g, s),
         "hybrid": hybrid,
         "billing": BillingHooks(s),
@@ -213,7 +209,6 @@ def _mock_query_ctx(results, sql=None):
         "docs": MagicMock(),
         "sql": sql,
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": hybrid,
         "billing": billing,

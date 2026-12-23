@@ -24,7 +24,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from opencrab.execution import action_registry
 from opencrab.schemas import loader, pack_registry
 
 # --------------------------------------------------------------------------
@@ -82,12 +81,10 @@ def packs_env(tmp_path, monkeypatch):
     monkeypatch.setattr(pack_registry, "_TYPES_DIR", types_dir)
     monkeypatch.setattr(pack_registry, "_PACKS_DIR", packs_dir)
     monkeypatch.setattr(loader, "SCHEMAS_DIR", types_dir)
-    # Both loaders are process-global @cache; clear each side before and after.
+    # The loader is a process-global @cache; clear it before and after.
     loader.load_type_schema.cache_clear()
-    action_registry.load_action_schema.cache_clear()
     yield tmp_path, types_dir, packs_dir
     loader.load_type_schema.cache_clear()
-    action_registry.load_action_schema.cache_clear()
 
 
 def write_manifest(packs_dir: Path, name: str, types: list[str]) -> None:
@@ -335,17 +332,6 @@ class TestSchemaListingsOmitRefusedNames:
 
         assert loader.list_registered_types() == ["Normal"]
 
-    def test_action_listing_omits_refused_stems(self, monkeypatch, tmp_path):
-        actions = tmp_path / "act"
-        actions.mkdir()
-        self._populate(actions)
-        monkeypatch.setattr(action_registry, "ACTIONS_DIR", actions)
-        action_registry.load_action_schema.cache_clear()
-        try:
-            assert action_registry.list_registered_actions() == ["Normal"]
-        finally:
-            action_registry.load_action_schema.cache_clear()
-
     def test_every_listed_name_passes_the_name_check(self, monkeypatch, tmp_path):
         """The contract this establishes -- deliberately not "every listed name loads".
 
@@ -353,29 +339,21 @@ class TestSchemaListingsOmitRefusedNames:
         listed and still loads as None. Name safety is what this pins.
         """
         schemas = tmp_path / "sch"
-        actions = tmp_path / "act"
         schemas.mkdir()
-        actions.mkdir()
         self._populate(schemas)
-        self._populate(actions)
         monkeypatch.setattr(loader, "SCHEMAS_DIR", schemas)
-        monkeypatch.setattr(action_registry, "ACTIONS_DIR", actions)
         loader.load_type_schema.cache_clear()
-        action_registry.load_action_schema.cache_clear()
         try:
-            listed = loader.list_registered_types() + action_registry.list_registered_actions()
+            listed = loader.list_registered_types()
             assert listed, "expected the fixture to leave something listed"
             assert [n for n in listed if not loader.safe_schema_name(n)] == []
         finally:
             loader.load_type_schema.cache_clear()
-            action_registry.load_action_schema.cache_clear()
 
     def test_the_repositorys_own_schemas_all_survive_the_filter(self):
         """Nothing shipped is dropped. Compared against the glob, not a list."""
         on_disk = sorted(p.stem for p in loader.SCHEMAS_DIR.glob("*.yaml"))
         assert loader.list_registered_types() == on_disk
-        actions_on_disk = sorted(p.stem for p in action_registry.ACTIONS_DIR.glob("*.yaml"))
-        assert action_registry.list_registered_actions() == actions_on_disk
 
 
 class TestListingAndLookupAgree:

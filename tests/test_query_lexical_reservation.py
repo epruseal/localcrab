@@ -6,7 +6,6 @@ Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from opencrab.ontology.query import (
@@ -136,24 +135,6 @@ def test_folded_member_top_moves_its_group_once():
     assert outside == 0
     flat = [x["node_id"] for i in out for x in [i, *i.get(_FOLDED_MEMBERS, [])]]
     assert len(flat) == len(set(flat))
-
-
-def test_policy_filtered_top_is_neither_moved_nor_warned():
-    decoys = _decoys(6)
-    hybrid = _hybrid(
-        vector=[(d, 0.9 - i * 0.01) for i, d in enumerate(decoys)],
-        bm25=[("hidden", 50.0)] + [(d, 40.0 - i) for i, d in enumerate(decoys)],
-        fts=[(d, 3.0 - i * 0.1) for i, d in enumerate(decoys)],
-    )
-    hybrid._rebac = MagicMock()
-    hybrid._rebac.check = MagicMock(
-        side_effect=lambda subject_id, permission, resource_id: SimpleNamespace(
-            granted=(resource_id != "hidden")
-        )
-    )
-    outcome = hybrid.query("q", pack_ids=["pack-a"], limit=4, subject_id="u1")
-    assert "hidden" not in [r.node_id for r in outcome.results]
-    assert _fusion(outcome.warnings) == []
 
 
 def test_limit_zero_and_negative_keep_the_old_slice():

@@ -69,7 +69,7 @@ def stack(tmp_path, monkeypatch, mock_embedding):
     ctx = {
         "sql": sql, "graph": graph, "docs": docs, "vector": vector,
         "builder": builder, "hybrid": hybrid, "billing": billing,
-        "rebac": MagicMock(), "impact": MagicMock(),
+        "impact": MagicMock(),
     }
     try:
         yield ctx
@@ -404,7 +404,7 @@ def _mock_ctx(sql, **overrides):
     builder.add_node.return_value = {"stores": {"graph": "ok"}}
     ctx = {
         "graph": MagicMock(), "vector": MagicMock(), "docs": MagicMock(),
-        "sql": sql, "builder": builder, "rebac": MagicMock(), "impact": MagicMock(),
+        "sql": sql, "builder": builder, "impact": MagicMock(),
         "hybrid": MagicMock(), "billing": MagicMock(),
     }
     ctx["graph"].available = True

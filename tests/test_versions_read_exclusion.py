@@ -81,7 +81,7 @@ def _ctx(env):
     from unittest.mock import MagicMock
 
     return {"graph": env.graph, "vector": env.vec, "docs": env.docs, "sql": env.sql,
-            "hybrid": MagicMock(), "billing": MagicMock(), "rebac": MagicMock(),
+            "hybrid": MagicMock(), "billing": MagicMock(),
             "impact": ImpactEngine(env.graph, env.sql)}
 
 

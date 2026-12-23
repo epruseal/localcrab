@@ -364,7 +364,6 @@ def _stub_context(sql):
         "docs": MagicMock(),
         "sql": sql,
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": MagicMock(),
         "billing": MagicMock(),

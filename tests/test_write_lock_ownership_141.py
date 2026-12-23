@@ -176,7 +176,7 @@ def test_bootstrap_lock_is_reentrant_inside_held_write_lock(tmp_path: Path) -> N
 
 
 # ---------------------------------------------------------------------------
-# 항목 2 (SQLStore 어댑터) + 항목 6 (execution/_sql.py, IdentityEngine)
+# 항목 2 (SQLStore 어댑터) + 항목 6 (execution/_sql.py)
 # ---------------------------------------------------------------------------
 
 
@@ -357,21 +357,6 @@ def test_ensure_tables_own_file_lock_serializes_same_file(tmp_path: Path) -> Non
     release.set()
     t.join(timeout=5)
     holder.join(timeout=5)
-    assert done.is_set()
-    assert not error, error
-
-
-def test_identity_engine_ensure_tables_waits_for_write_lock(tmp_path: Path) -> None:
-    from opencrab.ontology.identity import IdentityEngine
-    from opencrab.stores.sql_store import SQLStore
-
-    db_path = tmp_path / "opencrab.db"
-    store = SQLStore(url=f"sqlite:///{db_path}")
-    assert store.available
-    with _LockHolder(str(tmp_path)) as holder:
-        t, done, error = _assert_blocks_then_completes(lambda: IdentityEngine(store))
-        holder.release.set()
-        t.join(timeout=5)
     assert done.is_set()
     assert not error, error
 

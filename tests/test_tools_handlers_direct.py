@@ -53,7 +53,6 @@ def _base_ctx(**overrides):
         "docs": MagicMock(),
         "sql": MagicMock(),
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": MagicMock(),
         "billing": MagicMock(),
@@ -2324,7 +2323,7 @@ class TestGetContextRealWiring:
             assert result["packs"] == []
             assert set(tools_mod._context.keys()) == {
                 "graph", "vector", "docs", "sql",
-                "builder", "rebac", "impact", "hybrid", "billing",
+                "builder", "impact", "hybrid", "billing",
             }
         finally:
             tools_mod._context.clear()

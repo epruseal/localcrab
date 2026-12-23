@@ -88,28 +88,22 @@ _NAIVE_Z_ISO_RE = re.compile(
 
 
 def _all_now_iso_funcs():
-    # After the common-util extraction the 5 call-site modules all delegate to
+    # After the common-util extraction the call-site modules all delegate to
     # the single shared ``now_iso`` (re-exported into each module namespace via
     # their import). Pinning them here still asserts every call site converged
     # on the same helper; the golden format assertions below are unchanged.
     from opencrab.billing.hooks import now_iso as billing_now
     from opencrab.common.timefmt import now_iso as promotion_now
-    from opencrab.execution.approvals import now_iso as approvals_now
-    from opencrab.execution.workflow import now_iso as workflow_now
-    from opencrab.ontology.identity import now_iso as identity_now
 
     return {
-        "workflow": workflow_now,
-        "approvals": approvals_now,
-        "identity": identity_now,
         "timefmt": promotion_now,
         "billing": billing_now,
     }
 
 
-@pytest.mark.parametrize("label", ["workflow", "approvals", "identity", "timefmt", "billing"])
+@pytest.mark.parametrize("label", ["timefmt", "billing"])
 def test_now_iso_aware_offset_format(label):
-    """All 5 _now_iso definitions emit an aware "+00:00" offset ISO string."""
+    """Every now_iso call site emits an aware "+00:00" offset ISO string."""
     func = _all_now_iso_funcs()[label]
     value = func()
     assert _AWARE_ISO_RE.match(value), f"{label} produced {value!r}"
@@ -117,8 +111,8 @@ def test_now_iso_aware_offset_format(label):
     assert not value.endswith("Z")
 
 
-def test_now_iso_all_five_share_one_format():
-    """The 5 definitions are structurally identical (same regex matches all)."""
+def test_now_iso_call_sites_share_one_format():
+    """The call sites are structurally identical (same regex matches all)."""
     values = {label: f() for label, f in _all_now_iso_funcs().items()}
     for label, value in values.items():
         assert _AWARE_ISO_RE.match(value), f"{label}: {value!r}"

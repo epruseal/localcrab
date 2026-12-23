@@ -204,14 +204,8 @@ def ontology_query(
     reranking. Results with the same pack and the same stored bodies can
     be folded into one result; ``metadata.folded_duplicates`` keeps the
     others. The rules and the exceptions are in docs/ARCHITECTURE.md,
-    "질의 결과의 동일 본문 접기". No policy-aware (ReBAC) filter runs here: HybridQuery's
-    ``subject_id`` param drives ``_policy_filter``, which is fail-closed
-    (ReBACEngine.check denies a node unless a policy or a graph relation
-    grants it), so wiring the caller's principal into it would silently drop
-    every result with no such grant (#143's explicit prohibition). The
-    caller's readable packs limit the results instead. subject_id is
-    therefore never forwarded to ``hybrid.query`` here, client-supplied or
-    not -- #145 removed it as a tool argument entirely.
+    "질의 결과의 동일 본문 접기". The caller's readable packs limit the
+    results. No other access filter runs (#1083).
 
     ``offset`` starts a page inside the fixed ``limit`` result window. Reuse the
     same query input and limit with ``next_offset`` to resume an over-budget page.

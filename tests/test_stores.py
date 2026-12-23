@@ -157,35 +157,6 @@ class TestSQLStoreUnit:
         row_id = sql_store.save_simulation("lever-001", "raises", 0.8, results)
         assert row_id >= 0
 
-    def test_set_and_check_policy_grant(self, sql_store):
-        sql_store.set_policy("user-001", "view", "doc-001", granted=True)
-        result = sql_store.check_policy("user-001", "view", "doc-001")
-        assert result is True
-
-    def test_set_and_check_policy_deny(self, sql_store):
-        sql_store.set_policy("user-002", "edit", "doc-002", granted=False)
-        result = sql_store.check_policy("user-002", "edit", "doc-002")
-        assert result is False
-
-    def test_check_policy_none_when_not_set(self, sql_store):
-        result = sql_store.check_policy("unknown-user", "view", "unknown-resource")
-        assert result is None
-
-    def test_set_policy_overwrite(self, sql_store):
-        sql_store.set_policy("u3", "approve", "r3", granted=True)
-        sql_store.set_policy("u3", "approve", "r3", granted=False)
-        result = sql_store.check_policy("u3", "approve", "r3")
-        assert result is False
-
-    def test_list_policies(self, sql_store):
-        sql_store.set_policy("u4", "view", "r4", granted=True)
-        sql_store.set_policy("u4", "edit", "r5", granted=True)
-        policies = sql_store.list_policies("u4")
-        assert len(policies) == 2
-        permissions = {p["permission"] for p in policies}
-        assert "view" in permissions
-        assert "edit" in permissions
-
     def test_table_counts_returns_dict(self, sql_store):
         counts = sql_store.table_counts()
         assert isinstance(counts, dict)
