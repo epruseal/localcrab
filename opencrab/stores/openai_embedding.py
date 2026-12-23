@@ -1,15 +1,11 @@
 """
-OpenAI 호환 임베딩 EF (ChromaDB EmbeddingFunction 프로토콜)
+OpenAI 호환 임베딩 함수
 
 표준 OpenAI `/v1/embeddings` 엔드포인트를 httpx 로 직접 호출한다. LM Studio,
 Ollama, vLLM, Text-Embeddings-Inference, 실제 OpenAI API 등 동일 스펙을 구현한
 모든 서버에서 동작한다.
 
-변경 이유:
-  - ChromaDB 기본 EF(all-MiniLM-L6-v2, 384d)는 영어 특화라 한국어 검색
-    품질이 낮음(실측: top-1 0/5, MRR 0.285).
-  - OpenAI 호환 서버에 KURE-v1(1024d, 한국어 SOTA) 등을 서빙해 품질 개선
-    (실측: top-1 5/5, MRR 1.000).
+기본 모델은 한국어 검색용 KURE-v1(1024d)이다.
 
 대안:
   - openai 패키지 사용: 추가 의존성이 필요해 제외.
@@ -19,16 +15,13 @@ Ollama, vLLM, Text-Embeddings-Inference, 실제 OpenAI API 등 동일 스펙을 
 인증:
   - api_key 가 주어지면 Authorization: Bearer 헤더를 보낸다(실제 OpenAI /
     인증 게이트웨이용). 미설정 시 헤더 없이 호출(LM Studio 등 무인증 서버).
-
-롤백:
-  - EMBEDDING_BACKEND=local 환경변수로 기존 minilm 경로 즉시 복귀 가능.
 """
 
 import logging
 
 import httpx
 
-from opencrab.stores._embedding_utils import EMBEDDING_FUNCTION_NAME, l2_normalize
+from opencrab.stores._embedding_utils import l2_normalize
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +55,6 @@ def _install_httpx_url_redaction() -> None:
 
 
 _install_httpx_url_redaction()
-
-# ChromaDB 1.5+ 는 get_or_create_collection 시 EF name 으로 컬렉션을
-# 재식별한다. 동일 name 을 반환해야 재시작 후에도 컬렉션을 재사용할 수 있다.
 
 
 class OpenAIEmbeddingFunction:
@@ -109,10 +99,6 @@ class OpenAIEmbeddingFunction:
         라벨(primary[i])로 엔드포인트를 구분한다."""
         return self._api_base
 
-    # ------------------------------------------------------------------
-    # ChromaDB EmbeddingFunction 프로토콜
-    # ------------------------------------------------------------------
-
     def __call__(self, input: list[str]) -> list[list[float]]:
         """텍스트 리스트 → 임베딩 리스트 (batch 단위 처리)."""
         if not input:
@@ -122,15 +108,6 @@ class OpenAIEmbeddingFunction:
             chunk = input[i : i + self._batch]
             result.extend(self._embed_batch(chunk))
         return result
-
-    def name(self) -> str:
-        """ChromaDB persistence 에서 EF 를 식별하는 고정 이름."""
-        return EMBEDDING_FUNCTION_NAME
-
-    def embed_query(self, input: list[str]) -> list[list[float]]:
-        """ChromaDB 1.5+ 가 query 경로에서 호출하는 메서드.
-        KURE 는 쿼리/패시지 임베딩이 대칭이므로 __call__ 과 동일 처리."""
-        return self.__call__(input)
 
     # ------------------------------------------------------------------
     # 헬스체크

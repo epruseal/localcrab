@@ -87,6 +87,7 @@ from pathlib import Path
 # 없애려고 둔다. `opencrab/pack/` 에 모듈이 새로 생겼는데 여기 없으면 `--all` 이 죽는다.
 PACK_SUITES: dict[str, tuple[str, ...]] = {
     "opencrab/pack/audit.py": ("tests/test_pack_audit.py",),
+    "opencrab/pack/repair.py": ("tests/test_pack_repair_rows.py",),
     "opencrab/pack/normalize.py": ("tests/test_pack_normalize.py",),
     "opencrab/pack/move.py": ("tests/test_pack_move.py", "tests/test_pack_move_regressions.py", "tests/test_pack_move_batches.py"),
     "opencrab/pack/schema.py": ("tests/test_pack_schema.py",),

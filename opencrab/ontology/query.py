@@ -1,11 +1,11 @@
 """
 Hybrid Query Engine.
 
-Combines vector similarity search (ChromaDB) with graph traversal
+Combines vector similarity search with graph traversal
 to answer natural language questions about the ontology.
 
 Query pipeline:
-  1. Embed the question and perform a vector similarity search in ChromaDB.
+  1. Embed the question and perform a vector similarity search.
   2. Extract node IDs from the top vector hits.
   3. Use those IDs as anchors for a graph neighbourhood expansion.
   4. Merge, deduplicate, and rank results.
@@ -34,7 +34,6 @@ from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_C
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._source_integrity import validate_source_row_payload
-from opencrab.stores.chroma_store import ChromaStore
 from opencrab.stores.resilient_embedding import fallback_trace
 from opencrab.versions.search import DEGRADED_WARNING as _VERSION_DEGRADED_WARNING
 from opencrab.versions.search import PREFIX as _REVISION_PREFIX
@@ -284,8 +283,8 @@ class Bm25CacheState:
 # These constants set the vector request size (#53). The profile clamps
 # ``vector_limit`` to the maximum. The request reads the same constant, so the
 # profile clamp and the request clamp share one value. An overfetch (post
-# filter or error fallback) multiplies once and stays bounded. PG and Chroma
-# have no clamp of their own, so these two caps are the only ones.
+# filter or error fallback) multiplies once and stays bounded. PG has
+# no clamp of its own, so these two caps are the only ones.
 _VECTOR_LIMIT_MAX = 80
 _VECTOR_OVERFETCH = 4
 _VECTOR_FETCH_MAX = _VECTOR_LIMIT_MAX * _VECTOR_OVERFETCH
@@ -541,14 +540,14 @@ def _reserve_leg_tops(
     return [items[i] for i in order], outside
 
 
-def _build_chroma_where(
+def _build_where(
     spaces: list[str] | None = None,
     pack_ids: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Compose a ChromaDB ``where`` clause from spaces and pack_ids filters.
+    """Compose the vector store ``where`` filter from spaces and pack_ids.
 
-    Single-condition queries return a flat ``{field: value-or-$in}`` dict to
-    stay compatible with older Chroma versions; multi-condition queries
+    Single-condition queries return a flat ``{field: value-or-$in}`` dict;
+    multi-condition queries
     return ``{"$and": [...]}``. When both inputs are empty/None, returns
     ``None`` (caller skips the where clause).
     """
@@ -965,7 +964,7 @@ class HybridQuery:
 
     def __init__(
         self,
-        chroma: ChromaStore,
+        chroma: Any,
         neo4j: GraphStoreExtended,
         *,
         doc_store: Any = None,
@@ -1244,7 +1243,7 @@ class HybridQuery:
         proof_packs = set(pack_ids) & (full_scope if full_scope is not None else set(pack_ids))
 
         # #51: 벡터 store 는 "space" 키가 없는 메타데이터를 매치 실패로 처리한다(무시가
-        # 아님 — Chroma missing-key 시맨틱의 의도적 복제, sqlite_vec_store.py 참조).
+        # 아님 — sqlite_vec_store.py 참조).
         # builder.py 는 이 픽스 이후 신규 벡터에만 space 를 기록하므로, 백필 전까지는
         # 기존 벡터가 space 필터에서 조용히 빠진다. "0건"과 "필터 미적용"을 호출자가
         # 구분할 수 있도록 지역 변수에 담아 반환값(QueryOutcome)으로 전달한다 — 인스턴스
@@ -1254,7 +1253,7 @@ class HybridQuery:
 
         # #147: an empty scope is answered here, before any store call. Two
         # reasons it has to be this early rather than inside each leg:
-        # `_build_chroma_where` has no way to express "match nothing" (it
+        # `_build_where` has no way to express "match nothing" (it
         # returns None, i.e. no filter, when it has no clauses), and the
         # graph/BM25 helpers historically read an empty pack set as "no
         # filter". Returning first makes both unreachable with an empty
@@ -1964,7 +1963,7 @@ class HybridQuery:
         ``space`` 사후 필터는 개정본이 아닌 행에만 건다(6.1절).
         """
         if not self._chroma.available:
-            logger.debug("ChromaDB unavailable, skipping vector search.")
+            logger.debug("Vector store unavailable, skipping vector search.")
             return []
         if not pack_ids:
             return []
@@ -1978,10 +1977,10 @@ class HybridQuery:
             use_post_filter = bool(pack_ids) and include_unpackaged
             where_spaces = None if version is not None else spaces
             if use_post_filter:
-                where = _build_chroma_where(spaces=where_spaces, pack_ids=None)
+                where = _build_where(spaces=where_spaces, pack_ids=None)
                 effective_pack_filter: list[str] | None = list(pack_ids) if pack_ids else None
             else:
-                where = _build_chroma_where(spaces=where_spaces, pack_ids=pack_ids)
+                where = _build_where(spaces=where_spaces, pack_ids=pack_ids)
                 effective_pack_filter = None
 
             fallback_spaces: set[str] | None = None
@@ -1997,12 +1996,12 @@ class HybridQuery:
                 raise
             except Exception as exc:
                 # 제한 창 뒤의 사후 필터는 정답을 놓칠 수 있으므로 팩 조건은 유지한다.
-                logger.warning("Chroma where filter rejected (%s); using scoped fallback.", exc)
+                logger.warning("Vector search failed (%s); using scoped fallback.", exc)
                 if warnings is not None:
                     warnings.append(
                         "vector: the initial search failed; fallback results may be incomplete"
                     )
-                fallback_where = _build_chroma_where(pack_ids=pack_ids)
+                fallback_where = _build_where(pack_ids=pack_ids)
                 fallback_spaces = set(spaces) if spaces else None
                 hits = self._chroma.query(
                     query_text=question,
@@ -2271,11 +2270,11 @@ class HybridQuery:
         except Exception as exc:
             # #168: this receipt's stores map flows straight into an MCP
             # response (pack.py's legacy ingest path, via write_source) --
-            # str(exc) here would put a ChromaDB backend's own error text
+            # str(exc) here would put a vector backend's own error text
             # there. The caller gets only the exception's type name.
             # #906: 이 쓰기가 임베딩을 하므로 운영 기록에도 예외 형 연쇄만
             # 싣고 추적은 싣지 않는다.
-            logger.warning("Ingest to ChromaDB failed: %s", redacted_chain_text(exc))
+            logger.warning("Vector write failed: %s", redacted_chain_text(exc))
             result["stores"]["chromadb"] = f"error: {type(exc).__name__}"
 
         # Doc-store mutations happen outside ingest() today, but vector

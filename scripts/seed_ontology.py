@@ -204,11 +204,7 @@ def seed(pack_id: str | None = None) -> None:
     cfg = get_settings()
 
     # Init stores via factory to respect STORAGE_MODE
-    # Built inside a boundary that closes them (#140). The vector store may be
-    # a local ChromaStore holding chroma.lock for its lifetime, so a failure
-    # anywhere below must not leave it open with nothing to close it. This is
-    # a short-lived script and process exit would eventually reclaim the lock,
-    # but relying on that is exactly the gap this issue closes elsewhere.
+    # Built inside a boundary that closes them (#140).
     graph = vector = docs = sql = None
     try:
         graph = make_graph_store(cfg)

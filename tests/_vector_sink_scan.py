@@ -25,7 +25,7 @@ import re
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SCANNED_ROOTS = ("opencrab", "apps", "scripts", "crabharness")
 
-# 벡터 저장소 클래스(sqlite-vec, pgvector, chroma)의 쓰기와 삭제 메서드.
+# 벡터 저장소 클래스(sqlite-vec, pgvector)의 쓰기와 삭제 메서드.
 VECTOR_METHODS = frozenset({
     "add_texts", "upsert_texts", "upsert_precomputed", "import_vectors", "delete", "reset_collection",
 })
@@ -33,7 +33,7 @@ VECTOR_METHODS = frozenset({
 VECTOR_META_FUNCS = frozenset({"_vec_meta_update"})
 _VECTOR_STORE_FILES = frozenset({
     "opencrab/stores/sqlite_vec_store.py", "opencrab/stores/pg_vector_store.py",
-    "opencrab/stores/chroma_store.py", "opencrab/stores/_vector_base.py",
+    "opencrab/stores/_vector_base.py",
 })
 # 벡터 표를 다루는 모듈을 고르는 표지. 벡터 표 이름은 설정 값이라 설정 키와 기본 이름도 표지로 본다.
 # 이 표지는 모듈을 고르는 데만 쓴다. 고른 모듈 안의 SQL은 표 이름과 무관하게 모두 모은다.

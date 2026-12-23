@@ -163,8 +163,7 @@ def doc_props_from_graph(node_type: str, node_id: str, space_id: str | None, raw
 def vector_target(node_id: str, node_type: str, space: str, props: dict[str, Any]) -> dict[str, Any]:
     """Text and metadata exactly as ``OntologyBuilder.add_node`` writes them."""
     from opencrab.ontology.bm25 import _node_text
-    from opencrab.stores._vector_base import slot_owner
-    from opencrab.stores.chroma_store import _sanitize_metadata
+    from opencrab.stores._vector_base import sanitize_metadata, slot_owner
 
     text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
     meta = {
@@ -173,7 +172,7 @@ def vector_target(node_id: str, node_type: str, space: str, props: dict[str, Any
         "node_id": node_id,
         "space": space,
     }
-    clean = _sanitize_metadata(meta)
+    clean = sanitize_metadata(meta)
     return {
         "text": text,
         "meta": meta,

@@ -53,6 +53,7 @@ from typing import Any
 from opencrab.locking import StoreBootstrapLockTimeoutError
 from opencrab.stores import _node_bm25_cache as _ncache
 from opencrab.stores import _node_bm25_sqlite as _nbm
+from opencrab.stores import _source_change_log as _changes
 from opencrab.stores import _source_fts_rank as _frank
 from opencrab.stores import _source_fts_sqlite as _sfts
 from opencrab.stores._graph_common import decode_properties
@@ -157,6 +158,9 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         # #814: rows of the requested pack sets for the source FTS rank. It shares the
         # version token of the node BM25 cache and stays None when that token is off.
         self._fts_scope_cache: _frank.ScopeCache | None = None
+        # #955: true after a failed install of the source change log. This object does not
+        # try again. A new object does.
+        self._source_change_log_failed = False
         # #814, #851: per-thread read connections of the source FTS rank and the node BM25
         # search (_fts_read_conn).
         self._fts_read = threading.local()
@@ -887,6 +891,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         """Write source state and the FTS shadow entry in one transaction."""
         if self._shared_guarded():
             with self._tx() as conn:
+                self._ensure_source_change_log(conn)
                 try:
                     self._source_guard(conn, source_id, metadata, writing=True)
                     source_params, integrity_params = self._source_write_params(
@@ -918,8 +923,34 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                     ),
                 ]
             )
-        self._exec_scoped_write_many(statements)
+        with self._tx() as conn:
+            self._ensure_source_change_log(conn)
+            for sql, params in statements:
+                conn.execute(sql, params)
         return source_id
+
+    def _ensure_source_change_log(self, conn: Any) -> None:
+        """#955: 원문 변경 기록이 없거나 정의가 다르면 이 쓰기 트랜잭션에서 만든다.
+
+        읽기만 하는 프로세스는 만들지 않는다. 실패는 저장점까지만 되돌리고 호출자의 쓰기를 잇는다. 기록이
+        없어도 검색 결과는 같고, 커밋마다 행 지도를 전부 다시 만든다. SQLite가 트랜잭션 전체를 되돌린
+        실패는 호출자의 쓰기 실패로 올린다.
+        """
+        if self._source_change_log_failed or not self._fts_ok or _changes.installed(conn):
+            return
+        if not conn.in_transaction:
+            # 먼저 열지 않으면 저장점의 해제가 커밋이 되고, 두 프로세스가 번갈아 만들 수 있다.
+            conn.execute("BEGIN IMMEDIATE")
+            if _changes.installed(conn):
+                return
+        try:
+            _changes.install(conn, (_sfts.FTS, _nbm.FTS))
+        except Exception as exc:
+            self._source_change_log_failed = True
+            logger.warning("source change log not built (exception=%s); every commit rebuilds the source FTS row map",
+                           type(exc).__name__)
+            if not conn.in_transaction:
+                raise
 
     def upsert_source(
         self, source_id: str, text: str, metadata: dict[str, Any]
@@ -1173,7 +1204,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             space_cond = version.source_sql("s.source_id", space_cond, spaces)
             if not version.present:
                 # #842: no version in the scope, so the condition is the prefix test plus the
-                # metadata space. The rank drops revision rows with its cached rowid set.
+                # metadata space. The rank drops revision rows with the flag of its row map.
                 return _frank.Scope(pack_expr, params, space_cond, packs, other_cond, True)
         return _frank.Scope(pack_expr, params, space_cond, packs)
 
@@ -1205,31 +1236,43 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         if own and token_source is not None and cache is not None:
             # #667 rule: read the version token before BEGIN and confirm it after the
             # first read pins the snapshot. Equal tokens mean no commit in between.
+            # #955: the change log position is a value of the snapshot itself, so it
+            # needs no confirmation. The token still turns the cache off for a closed
+            # store and a replaced file.
             pre, stamp = token_source.read()
 
             def open_cache() -> Any:
-                if pre is None or token_source() != pre:
+                if pre is None:
                     return None
-                return cache.bind(pre, stamp)
+                position = _changes.position(conn)
+                if position is not None:
+                    return cache.bind(position, stamp)
+                return cache.bind(pre, stamp) if token_source() == pre else None
+
+        def attempt(open_cache: Any) -> list[tuple[_frank.Hit, Any]] | None:
+            hits = pick(_frank.rank(conn, query, scope, committed=own, open_cache=open_cache))
+            if version is not None:
+                # #810 HS1 (design 13): the record line of this snapshot.
+                version.check_epoch(conn)
+            return self._keyword_rows(conn, scope, hits)
+
         try:
             # BEGIN is inside the try: an interrupted BEGIN can leave the transaction
             # open, and the commit below then closes it.
             if own:
                 conn.execute("BEGIN")
-            hits = pick(_frank.rank(conn, query, scope, committed=own, open_cache=open_cache))
-            if version is not None:
-                # #810 HS1 (design 13): the record line of this snapshot.
-                version.check_epoch(conn)
-            found = self._keyword_rows(conn, scope, hits)
+            try:
+                found = attempt(open_cache)
+            except _frank.FrequencyInversionError:
+                found = None
             if found is None:
-                # Lead ruling (#814): drop the cache and rank once more without it in
-                # the same snapshot. A second mismatch is a defect.
+                # Lead ruling (#814, #955): drop the cache and rank once more without it
+                # in the same snapshot. A second mismatch is a defect.
                 logger.warning("source FTS rank does not match the snapshot; "
                                "recompute without the scope cache")
                 if cache is not None:
                     cache.clear()
-                hits = pick(_frank.rank(conn, query, scope, committed=own))
-                found = self._keyword_rows(conn, scope, hits)
+                found = attempt(None)
                 if found is None:
                     raise RuntimeError("source FTS rank does not match the snapshot")
             return found

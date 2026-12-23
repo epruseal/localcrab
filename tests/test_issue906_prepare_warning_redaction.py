@@ -178,7 +178,7 @@ def test_source_separate_embedding_failure_warning_has_no_text(separate_stores, 
                                    source_id="s1", metadata={}, pack_id="p")
     finally:
         hybrid.shutdown_bm25()
-    _assert_clean(caplog, "opencrab.ontology.query", "Ingest to ChromaDB failed: RuntimeError <- OSError")
+    _assert_clean(caplog, "opencrab.ontology.query", "Vector write failed: RuntimeError <- OSError")
     assert receipt["stores"]["chromadb"] == "error: RuntimeError"
     assert receipt["stores"]["documents"].startswith("ok")
 
@@ -280,21 +280,6 @@ def test_sqlite_vec_init_warning_has_no_text(tmp_path, caplog, monkeypatch):
     finally:
         store.close()
     _assert_clean(caplog, "opencrab.stores.sqlite_vec_store", "SqliteVecStore init failed: OperationalError")
-
-
-def test_chroma_local_init_warning_has_no_text(tmp_path, caplog, monkeypatch):
-    chromadb = pytest.importorskip("chromadb")
-    from opencrab.stores.chroma_store import ChromaStore
-
-    monkeypatch.setattr(chromadb, "PersistentClient", _raise_marked)
-    with caplog.at_level(logging.DEBUG):
-        store = ChromaStore(host="localhost", port=8000, collection_name="c", local_mode=True,
-                            local_path=str(tmp_path / "chroma"), embedding_function=None)
-    try:
-        assert store.available is False
-    finally:
-        store.close()
-    _assert_clean(caplog, "opencrab.stores.chroma_store", "ChromaDB local init failed: RuntimeError")
 
 
 class _BusyError(sqlite3.OperationalError):

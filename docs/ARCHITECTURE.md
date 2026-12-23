@@ -29,15 +29,16 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 저장소 백엔드 둘 중 하나�
 | --- | --- | --- |
 | 그래프 | `LocalGraphStore` (`graph.db`, SQLite) | `PGGraphStore` (공유 SQLAlchemy 엔진) |
 | 문서 | `LocalSQLDocStore` (`doc_store.db`, SQLite) | `PgDocStore` (공유 엔진) |
-| 벡터 | `SqliteVecStore` (`vectors.db`, 기본) / `ChromaStore` (PersistentClient, `chroma/`, 옵션) | `PgVectorStore` (공유 엔진, HNSW) |
+| 벡터 | `SqliteVecStore` (`vectors.db`, SQLite) | `PgVectorStore` (공유 엔진, HNSW) |
 | SQL | `SQLStore` (`opencrab.db`, SQLite) | `SQLStore` (`POSTGRES_URL`, 공유 엔진) |
 
-2.0.0에서 `docker`(Neo4j, MongoDB, Chroma HTTP)와 `kuzu` 모드를 지웠다(#773). 두 값은
-설정 검증에서 이유와 대안을 담은 오류로 거부한다(`opencrab/config.py`의
-`_REMOVED_VALUES`). 값만 바꾼 배포가 빈 저장소로 뜨지 않도록 `make_graph_store`는
-`LOCAL_DATA_DIR`에 `graph.kuzu`가 있고 그래프가 비어 있으면 `UnmigratedDataError`로
-시작을 막는다(`opencrab/stores/_legacy_data.py`). 이관은
-[이관 문서 8절](./migrations.md#8-지운-백엔드에서-sqlite로)에 있다.
+2.0.0에서 `docker`(Neo4j, MongoDB, Chroma HTTP)와 `kuzu` 모드, `VECTOR_BACKEND=chroma`,
+`EMBEDDING_BACKEND=local`을 지웠다(#773). 네 값은 설정 검증에서 이유와 대안을 담은 오류로
+거부한다(`opencrab/config.py`의 `_REMOVED_VALUES`). 값만 바꾼 배포가 빈 저장소로 뜨지 않도록
+`make_graph_store`는 `LOCAL_DATA_DIR`에 옛 데이터(`graph.kuzu`, 벡터가 든 `chroma/`)가 있고 그
+자리를 이은 저장소가 비어 있으면 `UnmigratedDataError`로 시작을 막는다
+(`opencrab/stores/_legacy_data.py`). 이관은 이관 문서의
+[6절](./migrations.md#6-chroma에서-sqlite-vec로)과 [8절](./migrations.md#8-지운-백엔드에서-sqlite로)에 있다.
 
 `pg` 모드는 `is_local=False`다.
 네 저장소는 factory가 `POSTGRES_URL`별로 만든 SQLAlchemy 엔진과 연결 풀을 공유한다(`_get_pg_engine`). 설치는 `pip install ".[pg]"`로 한다. 벡터 구성은 [pgvector 절](./vector-backends.md)을 참조한다.
@@ -50,7 +51,7 @@ LocalCrab은 `STORAGE_MODE` 환경변수로 저장소 백엔드 둘 중 하나�
 스케일이면 **`pg` 모드(PostgreSQL 단일 통합)**로 이행한다. MVCC로 리더가 라이터를
 막지 않고 그래프, 벡터, 문서, 등록부가 단일 커넥션 풀을 공유한다.
 
-벡터 백엔드는 `VECTOR_BACKEND`(미설정 시 `STORAGE_MODE`·`EMBEDDING_BACKEND` 조건부 결정)로 선택한다. 상세 규칙·매트릭스는 §8과 `docs/vector-backends.md` 참고.
+벡터 백엔드는 `VECTOR_BACKEND`(미설정 시 `STORAGE_MODE`를 따름)로 선택한다. 상세 규칙·매트릭스는 §8과 `docs/vector-backends.md` 참고.
 
 ### 팩토리 (`opencrab/stores/factory.py`)
 
@@ -67,12 +68,11 @@ make_doc_store(settings)
     else                → PgDocStore(_get_pg_engine(POSTGRES_URL))
 
 make_vector_store(settings)
-    VECTOR_BACKEND(명시 또는 조건부 기본, STORAGE_MODE=pg → "pgvector") 로 분기:
-      "sqlite-vec" → SqliteVecStore(db_path="<LOCAL_DATA_DIR>/<VECTOR_DB_FILE>")  # EMBEDDING_BACKEND=local 조합 시 ValueError
-      "pgvector"   → PgVectorStore(engine or POSTGRES_URL, dim=EMBED_DIM,        # EMBEDDING_BACKEND=local 조합 시 ValueError
+    VECTOR_BACKEND(명시. 없으면 STORAGE_MODE=pg는 "pgvector", local은 "sqlite-vec") 로 분기:
+      "sqlite-vec" → SqliteVecStore(db_path="<LOCAL_DATA_DIR>/<VECTOR_DB_FILE>")
+      "pgvector"   → PgVectorStore(engine or POSTGRES_URL, dim=EMBED_DIM,
                                     collection=EMBED_COLLECTION, ef_search=PG_EF_SEARCH)
                      # STORAGE_MODE=pg → 공유 엔진 주입, 그 외(VECTOR_BACKEND=pgvector 명시)는 자체 엔진
-      "chroma"     → ChromaStore(local_mode=is_local, local_path="<LOCAL_DATA_DIR>/chroma")
 
 make_sql_store(settings)
     STORAGE_MODE=pg      SQLStore(url=POSTGRES_URL, engine=_get_pg_engine(POSTGRES_URL))
@@ -91,8 +91,7 @@ make_sql_store(settings)
 (`TimeoutError`의 하위 클래스, `opencrab/locking.py`)를 올린다. 스토어를
 `available=False`로 남기지 않는다. 불가용 스토어로 이뤄진 MCP 컨텍스트가 게시되면
 이후 모든 호출이 그 컨텍스트를 재사용한다. 그러면 검색 레그가 경고 없이 빠진 채
-프로세스를 재시작할 때까지 남는다. ChromaStore는 `chroma.lock` 시간 초과를
-`ChromaLockTimeoutError`로 이미 전파한다. 방침은 같고 잠금 파일은 다르다.
+프로세스를 재시작할 때까지 남는다.
 
 컨텍스트 빌드(`opencrab/mcp/tools/__init__.py`의 `_build_context`)는 예외가 나면
 아무것도 게시하지 않고, 다음 호출이 처음부터 다시 만든다. 시작 가드(`serve`의
@@ -122,6 +121,12 @@ stdio 분기, `opencrab.mcp.server.main`, HTTP lifespan)는 이 예외로 기동
 생성자와 읽기는 만들지 않는다. PostgreSQL 저장소는 색인을 받기만 하고 만들지 않는다. 되돌리는
 절차는 [이관 문서 13절](migrations.md#13-엣지-팩-색인과-옛-코드로-되돌리기)에 있다. 재현 명령:
 `pytest tests/test_issue822_edge_pack_index.py tests/test_issue822_edge_pack_index_build.py`.
+
+SQLite 문서 저장소는 첫 원문 저장이 원문 변경 기록 `doc_source_changes`와 트리거 셋을 만든다(#955).
+키워드 검색은 이 기록으로 원문 FTS 행 지도의 바뀐 행만 고친다. 단일 SQLite의 쓰기 검사는 정의가
+정확히 같은 트리거만 받는다. 동작은 [원문 FTS 문서](issue-814-fts-scope-stats.md), 되돌리는 절차는
+[이관 문서 15절](migrations.md#15-원문-변경-기록과-옛-코드로-되돌리기)에 있다. 재현 명령:
+`pytest tests/test_issue955_source_change_log.py tests/test_issue955_fts_row_map.py`.
 
 MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
 handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽기는 이 잠금을 거치지 않는다.
@@ -378,7 +383,7 @@ deny 를 돌려주고 예외를 전파하지 않는다. 조회가 성공하고 �
   doc_store.db      # LocalSQLDocStore (SQLite)
   vectors.db        # SqliteVecStore 기본 벡터 스토어 (SQLite)
   *.anncache        # 벡터 DB에서 만든 ANN 행 파일 (#956. 지우면 다시 만든다. 백업 대상에서 제외)
-  chroma/           # ChromaStore PersistentClient 디렉터리 (옵션 벡터 백엔드)
+  chroma/           # 2.0.0 전의 Chroma 벡터(있으면). 서비스는 읽지 않는다
   docs/             # 2.0.0 전의 JSON 문서 파일(있으면). 서비스는 읽지 않는다
   opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,
                      # lever_simulations, rebac_policies
@@ -453,8 +458,8 @@ WAL 모드 파일은 `write.lock`을 쥔 채 읽기 트랜잭션으로 고정하
 배타 획득 직후에는 `write.lock` 파일 자체에 진단용 보유자 레코드
 (pid, 획득 시각, 있으면 purpose)를 남긴다(issue #352). 이 레코드는 순수
 진단용이라 flock 의미론을 바꾸지 않는다 — 읽기와 쓰기 어느 쪽이
-실패해도 로그만 남기고 삼키며 획득과 해제를 막지 않는다. 공유 획득
-(`chroma.lock`의 다중 리더)에는 남기지 않고, 해제 시에도 지우지 않는다
+실패해도 로그만 남기고 삼키며 획득과 해제를 막지 않는다. 공유 획득에는
+남기지 않고, 해제 시에도 지우지 않는다
 (다음 배타 보유자가 그대로 덮어쓴다). 대기가 타임아웃되면 이 레코드를
 읽어 안내 메시지에 보유자 정보를 붙인다 — 레코드가 없거나 헐었으면
 "보유자 불명"으로 안내한다.
@@ -501,8 +506,7 @@ opencrab manifest
 opencrab query "test"
 ```
 
-`status` 출력에서 `LocalGraphStore`, `LocalSQLDocStore`, `ChromaStore (local)` 가
-표시되면 정상이다.
+`status` 출력에서 그래프, 문서, 벡터, SQL 저장소가 모두 `OK`이면 정상이다.
 
 ---
 
@@ -637,17 +641,16 @@ SQLite 3.45 이상에서 이 술어는 JSON5 텍스트도 통과시킨다. `json
 
 ## 8. 임베딩 백엔드 (EMBEDDING_BACKEND)
 
-`EMBEDDING_BACKEND` 환경변수로 전환:
-- `openai` (기본): OpenAI 호환 `/v1/embeddings` API 백엔드(*모델*이 아니라 *전송 방식*). 실제 OpenAI 클라우드 모델(`text-embedding-3-*`)도, 자체호스팅 서버(LM Studio·Ollama·vLLM·HF TEI) 모델도 사용 가능. 모델은 `OPENAI_EMBED_MODEL`, 차원은 `EMBED_DIM`으로 지정. 한국어 추천 기본은 KURE-v1 (한국어 SOTA, 1024d). 컬렉션: `opencrab_vectors_kure`. primary(원격 서버) 실패 시 로컬 GGUF로 자동 폴백(KURE-v1-Q8_0, ~635MB, 자동 다운로드, `pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요; 저사양은 `LOCAL_GGUF_PATH`로 Q4_K_M 지정 가능) — 외부 서버 없이도 완전 로컬 동작 가능.
+값은 `openai` 하나다.
+- `openai`: OpenAI 호환 `/v1/embeddings` API 백엔드(*모델*이 아니라 *전송 방식*). 실제 OpenAI 클라우드 모델(`text-embedding-3-*`)도, 자체호스팅 서버(LM Studio·Ollama·vLLM·HF TEI) 모델도 사용 가능. 모델은 `OPENAI_EMBED_MODEL`, 차원은 `EMBED_DIM`으로 지정. 한국어 추천 기본은 KURE-v1 (한국어 SOTA, 1024d). 컬렉션: `opencrab_vectors_kure`. primary(원격 서버) 실패 시 로컬 GGUF로 자동 폴백(KURE-v1-Q8_0, ~635MB, 자동 다운로드, `pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요; 저사양은 `LOCAL_GGUF_PATH`로 Q4_K_M 지정 가능) — 외부 서버 없이도 완전 로컬 동작 가능.
   - **경량 대안(CPU 부담 시)**: [`BM-K/KoSimCSE-roberta`](https://huggingface.co/BM-K/KoSimCSE-roberta) (RoBERTa-base, ~110M, 768d) — KURE보다 가볍지만 한국어 전용·품질 다소 낮음. OpenAI 호환 서버(HF TEI 등)에 서빙 + `EMBED_DIM=768` + 별도 `EMBED_COLLECTION`이면 코드 수정 없이 사용(전량 재색인). 로컬 GGUF 폴백은 GGUF 빌드 필요해 기본 미적용.
   - **한 컬렉션 = 한 모델**: 모델·차원을 바꾸면 새 `EMBED_COLLECTION` + 전량 재색인 필요. 서로 다른 모델 벡터를 한 컬렉션에 섞지 말 것. primary/fallback도 동일 모델·차원이어야 함.
-- `local` (롤백 옵션): ChromaDB 기본 EF (all-MiniLM-L6-v2, ONNX, 384d). 컬렉션: `opencrab_vectors`. 설정 없이 바로 동작하지만 한국어 검색 품질이 낮다. `VECTOR_BACKEND=sqlite-vec`와는 조합 불가(기동 시 ValueError) — sqlite-vec를 쓰려면 `EMBEDDING_BACKEND=openai`가 필요.
 
 **KURE 아키텍처**:
 ```
 make_vector_store(settings)
-  └─ EMBEDDING_BACKEND=openai
-       └─ ChromaStore("opencrab_vectors_kure", ef=ResilientEmbeddingFunction)
+  └─ SqliteVecStore 또는 PgVectorStore
+       └─ embedding_function=ResilientEmbeddingFunction
             ├─ primary[0]: OpenAIEmbeddingFunction (GPU, http://embed-host-1:1234/v1)
             ├─ primary[1]: OpenAIEmbeddingFunction (GPU, http://embed-host-2:1234/v1)  ← 선택
             ├─ ...                                    (OPENAI_API_BASE 콤마 구분 순서)
@@ -658,7 +661,7 @@ make_vector_store(settings)
 - **다중 엔드포인트 순차 체인**: `OPENAI_API_BASE`에 콤마로 여러 URL을 지정하면 primary가
   리스트가 되어 순서대로 시도된다. 첫 원격이 죽어도 GGUF(CPU, 느림)로 내려가기 전에 다음
   원격을 우선 시도. 단일 URL이면 길이 1 체인으로 기존 동작과 100% 동일. 모든 엔드포인트는
-  동일 모델(KURE-v1)을 서빙한다고 가정한다(`name()`은 첫 primary 기준 → 컬렉션 재사용 보장).
+  동일 모델(KURE-v1)을 서빙한다고 가정한다.
 - **자동 폴백 + 엔드포인트별 독립 건너뜀**: 각 primary는 실패하면 개별적으로 건너뛴다(첫 실패는
   `health_ttl` 15초). 연속 실패하면 간격이 두 배씩 늘어 `max_backoff`(120초)에서 멈춘다. 성공하면
   연속 실패 횟수가 0으로 돌아간다. 죽어 있는 엔드포인트 하나가 다음 엔드포인트 시도까지 지연시키지
@@ -692,26 +695,20 @@ make_vector_store(settings)
   primary(#594)는 예산과 무관하게 시도한다. 예산에 밀린 첫 재시도 대상은
   다음 호출의 첫 후보가 된다(굶김 방지). 설계와 보장 범위: `docs/issue-581-embed-backoff.md`.
 - **GGUF 자동 다운로드**: `LOCAL_GGUF_PATH` 미설정·파일 없으면 HuggingFace에서 자동 다운로드.
-- **컬렉션 분리**: minilm(384d)과 KURE(1024d)는 차원이 달라 별도 컬렉션 유지. 롤백 즉시 가능.
 
-**벡터 스토어 백엔드 (`VECTOR_BACKEND`) — 임베딩과 독립 축**:
-`make_vector_store` 는 먼저 `VECTOR_BACKEND` 로 분기한다(`EMBEDDING_BACKEND` 분기는 `chroma` 내부).
-`VECTOR_BACKEND` 미설정 시 조건부 기본(`vector_backend_resolved`, 체크 순서 고정): ①
-`STORAGE_MODE=pg` → `pgvector`; ② (아니고) `STORAGE_MODE=local` + `EMBEDDING_BACKEND=openai`(기본) →
-`sqlite-vec`; ③ 그 외(`EMBEDDING_BACKEND=local`) → `chroma`. 명시 설정은 항상 우선.
+**벡터 스토어 백엔드 (`VECTOR_BACKEND`)**:
+`make_vector_store` 는 `VECTOR_BACKEND` 로 분기한다. 미설정이면(`vector_backend_resolved`)
+`STORAGE_MODE=pg` 는 `pgvector`, `local` 은 `sqlite-vec` 이다. 명시 설정은 항상 우선한다.
 - `sqlite-vec`(로컬 모드 기본): `SqliteVecStore`(vec0, `LOCAL_DATA_DIR/vectors.db`). 벡터를 graph/doc/sql 과 같은
-  SQLite WAL 규율에 편입 → Chroma 다중프로세스 쓰기 제약/flock 층 제거. 임베딩은 KURE 공유 헬퍼
-  `_make_kure_embedding_function` 로 앱측 계산 후 INSERT. `EMBEDDING_BACKEND=local`과 조합 시 ValueError.
+  SQLite WAL 규율로 저장한다. 임베딩은 KURE 공유 헬퍼 `_make_kure_embedding_function` 로 앱측 계산 후 INSERT.
   검색 경로는 이원화: 팩 32개 이하의 pack-scoped 는 partition key exact KNN(~8ms), 전역(pack 미지정)과
   팩 32개를 넘는 큰 범위는 기본 exact 브루트포스이며 `VECTOR_ANN=binary` 옵트인 시 **binary 2단계 ANN**(bit
   hamming coarse → float cosine rerank, 큰 범위는 조건에 맞는 범위 행만 후보)으로 가속(기본 off, 기존 경로 불변; 기존 DB 는
   `scripts/migrate_add_binary_quantization.py` 로 bit 컬럼 backfill).
-  전환: `scripts/migrate_chroma_to_sqlite_vec.py`, 설계·성능(전역 브루트포스·binary 2단계):
-  `docs/vector-backends.md` §4.1.
-- `chroma`(local+minilm 조합 기본): `ChromaStore` (위 그림 그대로).
+  설계·성능(전역 브루트포스·binary 2단계): `docs/vector-backends.md` §4.1.
 - `pgvector`(`STORAGE_MODE=pg` 기본): `PgVectorStore`(HNSW `m=16,ef_construction=64`,
   쿼리 세션 `hnsw.ef_search=PG_EF_SEARCH` 기본 500. `docs/vector-backends.md` §4.2 Phase 2 게이트 재측정으로
-  150→500 상향). `EMBEDDING_BACKEND=local`과 조합 시 ValueError(sqlite-vec와 동일 가드).
+  150→500 상향).
   전역 검색도 HNSW로 179,784건 전량 실측 p95 24.61ms라 sqlite-vec의 binary 2단계 같은
   별도 가속 불필요. 설계와 실측: `docs/vector-backends.md` §4.2.
 
@@ -721,7 +718,7 @@ make_vector_store(settings)
 - `opencrab/stores/openai_embedding.py` — OpenAI 호환 임베딩 EF
 - `opencrab/stores/llamacpp_embedding.py` — 로컬 GGUF EF (자동 다운로드 포함)
 - `opencrab/stores/resilient_embedding.py` — 다중 primary 순차 체인 + 폴백 자동 전환 래퍼
-- `opencrab/stores/factory.py` — `make_vector_store` 백엔드 분기 (VECTOR_BACKEND × EMBEDDING_BACKEND)
+- `opencrab/stores/factory.py` — `make_vector_store` 백엔드 분기 (VECTOR_BACKEND)
 - `opencrab/stores/sqlite_vec_store.py` — sqlite-vec(vec0) 벡터 스토어
 - `opencrab/config.py` — `vector_backend`/`vector_db_file`/`vector_collection`, `embedding_backend`, `openai_*`, `local_gguf_path` 등
 
@@ -729,7 +726,6 @@ make_vector_store(settings)
 
 | 모델 | top-1 | MRR | 정답-무관 마진 | 건당 속도 |
 |------|-------|-----|----------------|-----------|
-| minilm (기존, 384d ONNX) | 0/5 | 0.285 | -0.086 (무관↑) | 0.25s 로컬 |
 | KURE-v1 LM Studio (주력, 1024d) | 5/5 | 1.000 | +0.447 | 0.06s GPU |
 | KURE-v1 로컬 GGUF (폴백, 1024d) | 5/5 | 1.000 | +0.446 | 1.07s CPU |
 

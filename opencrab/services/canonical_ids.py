@@ -1,7 +1,7 @@
 """Canonical identifier enrichment for query results.
 
 ``ontology_query`` returns items whose ``node_id`` came from vector metadata,
-a Chroma document id, or a graph property — none of which prove a node with
+a vector row id, or a graph property — none of which prove a node with
 that id exists in the graph. This module resolves each result against the
 graph with an **exact** lookup and attaches what it found, so a caller can
 address the hit by canonical (pack_id, node_id, node_type, space).

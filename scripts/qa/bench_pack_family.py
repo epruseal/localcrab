@@ -58,12 +58,6 @@ class HashEmbedding:
             out.append((vec / np.linalg.norm(vec)).tolist())
         return out
 
-    def embed_query(self, input: list[str]) -> list[list[float]]:  # noqa: A002
-        return self(input)
-
-    def name(self) -> str:
-        return "bench_hash"
-
 
 def _stores(root: Path):
     from opencrab.stores.local_graph_store import LocalGraphStore

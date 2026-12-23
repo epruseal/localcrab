@@ -595,8 +595,8 @@ def _vec_shape(vec):
 
     반환은 `_vec_backend()` 와 같은 3튜플이되, `available=False` 인 객체도 모양이
     있으면 `None` 이 아닌 kind 를 돌려준다. `_vec_backend()` 의 `available` 게이트를
-    그대로 두면 "벡터 스토어를 아예 안 준 경우"(`_NoVec` — `_conn`/`_collection`/
-    `_engine` 어느 것도 없다, 구조적 미지원)와 "벡터 스토어는 있는데 연결·초기화가
+    그대로 두면 "벡터 스토어를 아예 안 준 경우"(`_NoVec` — `_conn`/`_engine`
+    어느 것도 없다, 구조적 미지원)와 "벡터 스토어는 있는데 연결·초기화가
     실패한 경우"(모양은 있는데 `available=False`, 재시도하면 나을 수 있다)가 똑같이
     `(None, None, None)` 로 뭉개진다(#327 로컬 지적 4). `delete_pack` 의 재개 저널이
     이 둘을 구분해야 하므로, 모양 판별만 하는 이 함수를 게이트 앞에 따로 둔다.
@@ -609,8 +609,6 @@ def _vec_shape(vec):
     if hasattr(vec, "_conn") or hasattr(vec, "conn"):
         conn = getattr(vec, "_conn", None) or getattr(vec, "conn", None)
         return ("sql", conn, getattr(vec, "_table", None) or getattr(vec, "table_name", "vectors_kure"))
-    if hasattr(vec, "_collection"):
-        return ("chroma", vec._collection, None)
     if hasattr(vec, "_engine"):
         return ("sqlalchemy", getattr(vec, "_engine", None), getattr(vec, "_table", None) or "vectors")
     return (None, None, None)
@@ -619,11 +617,10 @@ def _vec_shape(vec):
 def _vec_backend(vec):
     """벡터 스토어가 **팩 단위 연산을 어떤 방식으로 지원하는가**.
 
-    반환: `("sql", conn, table)` · `("chroma", collection, None)` ·
-          `("sqlalchemy", engine, table)` · `(None, None, None)`
+    반환: `("sql", conn, table)` · `("sqlalchemy", engine, table)` · `(None, None, None)`
 
     **왜 한 자리로 모으는가.** 종전에는 삭제(`delete_pack`)·수집(`live_pack_state`)이
-    각자 `getattr(vec, "_conn")` / `hasattr(vec, "_collection")` 를 따로 열거했고,
+    백엔드 모양을 따로 열거했고,
     그 목록에서 **pgvector 가 빠져 있었다**(`_engine`/`_table` 만 노출한다).
     결과는 조용한 실패였다 — 삭제는 "성공"을 보고하면서 벡터가 전부 남고,
     증분은 `vec_ids` 가 항상 비어 고아 임베딩을 영영 못 지운다(2026-08-11 리뷰 지적).
@@ -676,7 +673,7 @@ def _vec_mode(vec, available: bool | None) -> str:
 # 새 소비자에서 조용히 미지원 취급으로 떨어진다(pgvector 가 `_vec_meta_update` 에서
 # 그랬다, #172) — `tests/test_pack_load.py::TestVecBackendKindsCoverage` 가 소스를
 # AST 로 대사해 어긋나면 실패한다.
-_VEC_BACKEND_KINDS = ("sql", "chroma", "sqlalchemy")
+_VEC_BACKEND_KINDS = ("sql", "sqlalchemy")
 
 
 def _safe_type_name(obj) -> str:
@@ -775,90 +772,8 @@ def _rowcount_reason(rc) -> str:
     return "음수"
 
 
-def _id_set(got) -> set[str] | None:
-    """chroma 조회 응답에서 **믿을 수 있는 id 집합**만 꺼낸다. 아니면 `None`(판독 불가).
-
-    관대한 판독의 실패 방향이 하필 **"전량 삭제"** 라서 엄격해야 한다(#165).
-      · 재조회를 `got.get("ids", [])` 로 읽으면 응답이 깨졌을 때 생존 0 = 전량 삭제.
-      · 바깥 타입만 보면 `{"ids": [None]}` 이 통과하고, 교집합이 비어 역시 전량 삭제.
-      · `ids` 가 문자열이면 `delete(ids="abcd")` 는 chroma 계약상 **단일 id 삭제**인데
-        `len("abcd")` 는 4다 — 1건 삭제를 4건으로 보고한다.
-    그래서 삭제 전 조회와 재조회가 **이 판독기 하나를 공유**한다(사본 금지).
-
-    **정확히 내장 `dict`/`list`/`str`** 여야 한다. `isinstance` 로는 서브클래스가
-    산술을 오염시킨다 — 실측 반례 둘: ⓐ `{"ids": ["real"]}` 를 담고도 `.get("ids")`
-    가 `["ghost"]` 를 돌려주는 `dict` 서브클래스면, ghost 삭제는 no-op 이고 재조회엔
-    real 만 남아 `1 - 0 = 1` 이 발행된다(실제 삭제 0). ⓑ `__hash__`/`__eq__` 를
-    조작한 `str` 서브클래스도 교집합을 비껴간다(적대 검증이 `(0, 0, 1)` 로 실증).
-    **키도 본다.** dict 조회는 해시가 맞으면 **저장된 키**의 `__eq__` 를 부르므로,
-    dict 자체가 정확한 내장형이어도 `hash("ids")` 에 충돌하고 `__eq__` 가 참을
-    거짓말하는 `str` 서브클래스 **키**가 있으면 `.get("ids")` 가 그 키의 값(고스트
-    id)을 돌려준다 — 값과 원소가 정확한 내장형이라 뒤 검사도 전부 통과한다(적대
-    검증이 삭제 0건을 1건으로 발행시켜 실증). 그래서 한 번의 순회로 **모든 키가
-    정확한 `str` 인지 확인하면서 그 자리에서 값을 집는다** — 검증과 조회 사이의
-    창도 없앤다.
-
-    실 chroma 는 네 자리(컨테이너·키·리스트·원소) 모두 평범한 내장형이다(1.5.9
-    실측, `GetResult` 는 TypedDict 라 런타임에 평 `dict`). 어느 자리든 서브클래스가
-    오면 이 함수가 `None` 을 내고 카운트는 미확인으로 떨어진다 — 보이는 실패이지
-    틀린 수가 아니다.
-    """
-    if type(got) is not dict:
-        return None
-    ids = None
-    for k, v in got.items():
-        if type(k) is not str:
-            return None
-        if k == "ids":                            # 정확한 str 끼리의 비교라 정직하다
-            ids = v
-    if type(ids) is not list:                     # chroma GetResult: ids 는 List[str]
-        return None
-    if not all(type(i) is str for i in ids):
-        return None
-    out = set(ids)
-    if len(out) != len(ids):                      # 중복 = 유효한 id 집합이 아니다
-        return None
-    return out
-
-
-@contextlib.contextmanager
-def _chroma_locked_handle(vec, fallback):
-    """`ChromaStore` 가 add/upsert/delete 에 쓰는 **그 공유 락**(있으면) 아래에서
-    조회→삭제→재조회를 한 덩어리로 돌리고, **락 안에서 컬렉션 핸들을 다시 읽어**
-    yield 한다. 락이 없는 형태(테스트 더블·타 백엔드)면 받은 핸들 그대로 no-op.
-
-    그 락은 인스턴스 락이 아니라 (client target, collection) 당 하나씩 프로세스
-    전역 레지스트리가 나눠 주는 공유 락이다(`chroma_store.py` 의 `_collection_lock`).
-    이 자리는 원시 핸들을 쓰므로 종전엔 락 밖이었다 — `ChromaStore.delete` 의
-    docstring 이 "load.py mutates the raw chroma handle directly in places and so
-    stays outside this lock" 로 기록한 그 성질이다. 삭제 수를 **재조회로 확인**하게
-    되면서 조회·삭제·재조회 셋이 한 덩어리여야 의미가 있으므로 이 블록만 락 아래로
-    넣는다(다른 원시 핸들 사용처는 그대로 락 밖이다).
-
-    **핸들을 락 안에서 다시 읽는 이유**: `_vec_backend` 가 준 핸들은 락을 잡기 **전**
-    스냅샷인데 `reset_collection()` 이 같은 락 아래에서 `_collection` 을 교체한다 —
-    그 사이에 끼면 락을 잡고도 폐기된 컬렉션에 조회·삭제를 날린다.
-
-    교착 없음: 이 구간은 원시 컬렉션 메서드만 부르고 `ChromaStore` 공개 메서드를
-    부르지 않으므로 비재진입 락을 두 번 잡지 않는다.
-
-    **남는 창**: 같은 컬렉션을 보는 **다른** `ChromaStore` 인스턴스가 reset 하면
-    우리 `_collection` 은 락 안에서 다시 읽어도 폐기된 것을 가리킨다. 닫지 않는다 —
-    그 결과가 안전한 방향이기 때문이다. 폐기 핸들의 `get`/`delete` 는 예외가 되고,
-    삭제 전이면 카운트는 `0`(실제로 0건 지웠다 — 참), 삭제 후면 `None`(미확인)이다.
-    어느 쪽도 오보고가 아니다. 닫으려면 `ChromaStore` 가 인스턴스 간에 현재 핸들을
-    공표해야 하는데 그것은 스토어 계층 변경이다.
-    """
-    lock = getattr(vec, "_lock", None)
-    if lock is None:
-        yield fallback
-    else:
-        with lock:
-            yield getattr(vec, "_collection", fallback)
-
-
 def _live_vec_ids(
-    vec, pack_name: str, *, backend: tuple | None = None, strict: bool = False
+    vec, pack_name: str, *, backend: tuple | None = None
 ) -> set[str] | None:
     """이 팩의 라이브 벡터 ID 전량. 가용성 판정은 `_vec_backend()` 의 **kind**
     기준이다 — `vec.available` 만 보면 "가용하지만 열거를 지원 안 하는 백엔드"
@@ -879,19 +794,6 @@ def _live_vec_ids(
     경로만 캐시된 값을 넘겨 "호출당 정확히 한 번" 규율(#327 리뷰 P2)을
     지킨다.
 
-    `strict=True` 는 `delete_pack` 의 peek 경로만 쓴다(#327 codex 리뷰
-    P1, 2026-09-07). chroma 분기가 기본으로 쓰는 `got.get("ids", [])` 는
-    `"ids"` 키가 없는 malformed 응답을 조용히 빈 리스트로 접어 "확인된
-    0건"과 구분 못 한다 — 완료된 축을 재확인하는 peek 에서 이걸 놓치면
-    재유입된 벡터가 영원히 삭제를 피한다. `strict=True` 면 삭제 경로가
-    이미 쓰는 `_id_set()`(#165)으로 판독해, 판독 불가면 예외를 던져
-    호출자(`delete_pack` peek)의 기존 `try/except` 가 "확인 불가 →
-    재시도"로 다루게 한다. 두 기존 호출자는 `strict` 를 생략해(기본값
-    `False`) 동작이 전혀 안 바뀐다 — 그 두 호출자에 `_id_set()` 을 적용하지
-    않기로 한 범위 밖 결정(GREEN 커밋 38ec2b8 참고, `load_chunks_incremental`
-    의 1회성 증분 스캔에서 malformed 응답이 복구를 영구히 건너뛰는 역행
-    회귀 위험)은 그대로 유지한다.
-
     **한계**: 공유-id 팩(evidence 노드 id == 청크 id)에서는 노드 벡터와 청크
     벡터가 같은 슬롯(`pack_id` 컬럼의 같은 `node_id`)을 쓴다 — 이 함수는 그
     슬롯 충돌 자체를 고치지 않는다(기존 한계, `load.py` 상단 주석 참고).
@@ -904,24 +806,6 @@ def _live_vec_ids(
             f"SELECT node_id FROM {table} WHERE pack_id = ?", (pack_name,)
         ).fetchall():
             vec_ids.add(node_id)
-    elif kind == "chroma":
-        # F6 이후 delete_pack 의 회수 술어와 동일하게 pack_id 단일 키로 좁혔다.
-        # 이 vec_ids 는 incremental_finalize 에서 그대로
-        # `vec_orphans = live_vecids - (bypack_node_ids | bypack_chunk_ids)` 로
-        # 이어져 **삭제를 만든다** — source 까지 넓게 매치하면 pack_id 가 다른
-        # 팩인 벡터 행(레거시 source 만 이 팩명과 같은 행)이 고아 후보에 섞여
-        # 지워진다. F6 가 SQL 쪽에서 닫은 것과 같은 교차팩 삭제 경로다.
-        got = handle.get(where={"pack_id": pack_name})
-        if strict:
-            ids = _id_set(got)
-            if ids is None:
-                raise RuntimeError(
-                    f"chroma 조회 응답을 id 집합으로 읽을 수 없다(팩 {pack_name}) "
-                    "— 확인 불가, 재시도 대상으로 남긴다"
-                )
-            vec_ids.update(ids)
-        else:
-            vec_ids.update(got.get("ids", []))
     elif kind == "sqlalchemy":
         from sqlalchemy import text as _sa_text
         pg_uow = getattr(vec, "_pg_uow", None)
@@ -1020,8 +904,8 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
     지원하지 않으면 **False 를 돌려 호출자가 재임베딩으로 우회**하게 한다 —
     조용히 True 를 내면 그 어긋남이 영구히 남는다(다음 증분이 "동일"로 판정하므로).
 
-    **`pack_id` 는 호출자(현재 처리 중인 팩)를 명시한다(#172 재리뷰 P1).** 세
-    분기(sql/sqlalchemy/chroma) 전부 이 값과 실제 레코드 소유 팩이 다르면
+    **`pack_id` 는 호출자(현재 처리 중인 팩)를 명시한다(#172 재리뷰 P1).** 두
+    분기(sql/sqlalchemy) 모두 이 값과 실제 레코드 소유 팩이 다르면
     매칭 0건(= 매칭 안 됨)으로 취급해 **False** 를 돌려준다 — 매칭 0건은
     이 함수의 기존 계약(부재)과 동일하게 재임베딩 우회로 이어진다.
 
@@ -1045,25 +929,7 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
     재시도하고, 충돌이 그대로면 계속 실패한다. 그것이 받아들이는 결과다.
     시끄러운 실패가 조용한 소실보다 낫다.
 
-    **chroma 분기의 한계(2026-08-13 실측 근거)**: chromadb 1.5.7 의 `update`/`upsert`
-    는 메타를 **병합**하고(겹치는 키만 갱신, 그 외 키는 존속) `delete`+`add` 만
-    **치환**한다. 스테일 키(청크 스키마가 축소되어 없어진 옛 메타 키)를 없애려면
-    치환이 필요해 이 분기는 delete+add 를 쓴다. 그 대가로 세 한계를 그대로 안는다:
-    ① **단일 작성자 전제** — delete 와 add 사이의 창에서 동시 writer 가 같은
-    레코드를 건드리면(TOCTOU) 그 갱신이 사라질 수 있다. 이 함수의 모든 호출자는
-    단일 프로세스 순차 적재이므로 이 창은 실측상 열리지 않지만, 코드 자체가 그것을
-    보장하지는 않는다. ② **URI 보존은 이 함수의 성공 조건이 아니다** — URI 가 붙은
-    레코드를 만나면 치환하지 않고 False 로 물러나 호출자가 upsert 병합으로
-    우회하게 한다(아래 참고). ③ **스테일 키 병합 창**(delete 실패 시 호출자가
-    upsert 로 병합 갱신하면 겹치는 키는 새 값, 그 외 옛 키는 그대로 남는다)은
-    닫지 않는다 — 그 창은 `localcrab#175` 로 등록돼 있다.
-
-    **sqlalchemy(pgvector) 분기가 chroma 분기와 다른 이유**: chroma 는 `update`/
-    `upsert` 가 메타를 병합만 하고 치환을 못 해(위 참고) delete+add 로 우회해야
-    한다. pgvector 의 `metadata` 는 보통의 PostgreSQL 테이블 컬럼(JSONB)이라
-    `UPDATE ... SET metadata = ...` 가 그 컬럼만 원자적으로 **치환**한다 — sql(vec0)
-    분기의 `+metadata` 보조 컬럼과 동일하게, delete+add 의 TOCTOU 창이나 URI
-    보존 예외 없이 실컬럼 UPDATE 로 충분하다.
+    두 분기 모두 메타데이터 열만 원자적으로 **치환**한다. 옛 키는 남지 않는다.
     """
     # 백엔드가 전용 API 를 내놓으면 그것을 쓴다 — 내부 속성을 뒤지는 것보다 낫고,
     # 테스트 더블도 이 축으로 실계약을 흉내낼 수 있다. **주의**: 이 지름길은
@@ -1121,49 +987,6 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
             # 다음 증분이 c_same으로 넘어간다(영구 불일치). rowcount를 봐야
             # 재임베딩 경로로 보낼 수 있다.
             return bool(cur.rowcount)
-        if kind == "chroma":
-            got = handle.get(ids=[chunk_id],
-                             include=["embeddings", "documents", "uris", "metadatas"])
-            if not got["ids"]:
-                return False                      # 부재 — 재임베딩(upsert=add, 정확 메타)
-            if got["metadatas"][0].get("pack_id") != pack_id:
-                # 남의 팩 소유 슬롯(공유 node_id 재사용) — 치환하면 남의
-                # document/embedding 은 그대로 두고 metadata 만 갈아치우는
-                # 부분 오염이 된다(#172 재리뷰). False → 호출자의 upsert_texts
-                # 재임베딩이 슬롯 전체를 현재 팩 값으로 재작성한다.
-                return False
-            if got.get("uris") and got["uris"][0] is not None:
-                # URI 레코드는 이 시스템이 생산하지 않는다(uris API 사용 전수 검색 0).
-                # 외부 기록으로 보고 파괴적 치환을 하지 않는다. False → upsert 병합:
-                # URI 보존·값 갱신 실측. 여분 스테일 키 창은 localcrab#175.
-                log.warning("URI 벡터 레코드(%s) — 치환 대신 병합 갱신으로 우회한다", chunk_id)
-                return False
-            try:
-                handle.delete(ids=[chunk_id])      # delete 도 try 안 — 예외는 False 로 수렴
-                handle.add(ids=[chunk_id], embeddings=got["embeddings"],
-                           documents=got["documents"], metadatas=[meta])
-            except Exception as exc:               # noqa: BLE001
-                # 원상복구는 하지 않는다(v11 검수 실증: 복구로 레코드가 남으면 호출자
-                # upsert 가 구 메타와 병합해 스테일 키가 영구화된다). 이 분기에 오는
-                # 레코드는 URI 없는 시스템 생산분뿐이라 **부재가 정확 치유 상태**다 —
-                # 재임베딩 upsert=add 가 임베딩·문서·메타를 전부 정본에서 재생성한다.
-                # 재임베딩마저 실패하면 청크가 실패로 기록되고 기준선이 안 전진해
-                # 다음 실행이 재시도한다(기존 TestVectorTotalLoss 경로).
-                log.warning("벡터 치환 실패(%s): %s — 재임베딩으로 우회한다", chunk_id, exc)
-                return False
-            post = handle.get(ids=[chunk_id],       # 후상태 3축 검증
-                              include=["embeddings", "documents", "metadatas"])
-            ok = (post["ids"] == [chunk_id]          # ID 동일성까지 (v14 검수)
-                  and post["metadatas"][0] == meta
-                  and post["documents"][0] == got["documents"][0]
-                  and post["embeddings"] is not None and post["embeddings"][0] is not None
-                  and len(post["embeddings"][0]) == len(got["embeddings"][0])
-                  and all(abs(float(a) - float(b)) <= 1e-6 + 1e-6 * abs(float(b))
-                          for a, b in zip(post["embeddings"][0], got["embeddings"][0])))
-            if not ok:
-                log.warning("치환 후검증 실패(%s) — 재임베딩으로 우회한다", chunk_id)
-                return False
-            return True
         if kind == "sqlalchemy":
             from sqlalchemy import text as _sa_text
             with _vector_write_connection(vec, handle) as _c:
@@ -1228,9 +1051,9 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
 
     **`vectors` 는 `int | None`.** 벡터 카운트는 `available` 을 한 번 읽고 참일 때만
     `_vec_shape()` 로 모양을 판별한다(`_vec_backend()` 와 같은 게이트를 펼친 형태) —
-    종전에는 `getattr(vec, "_conn")` 를 직접 봐서 Chroma·pgvector 에서 **항상 0**
-    이었다(둘 다 `_conn` 을 안 낸다). 팩 단위 카운트를 낼 수 있으면(`sql`/
-    `chroma`/`sqlalchemy`) 실제로 세어 `int` 를 돌려주고(빈 스토어면 `0`), 낼 수
+    종전에는 `getattr(vec, "_conn")` 를 직접 봐서 pgvector 에서 **항상 0**
+    이었다(`_conn` 을 안 낸다). 팩 단위 카운트를 낼 수 있으면(`sql`/
+    `sqlalchemy`) 실제로 세어 `int` 를 돌려주고(빈 스토어면 `0`), 낼 수
     없으면(백엔드 미지원·미가용) `None` 을 돌려준다. **`0` 과 `None` 은 다른
     사실이다** — `0` 은 "세어보니 없다", `None` 은 "셀 방법이 없어 모른다"다.
     이 둘을 섞으면 "벡터 0건"이라는 잘못된 결론이 조용히 보고서에 남는다.
@@ -1263,12 +1086,6 @@ def pack_live_counts(pack_name: str, graph, docs, vec) -> dict[str, int | None]:
         v = handle.execute(
             f"SELECT COUNT(*) FROM {table} WHERE pack_id = ?", (pack_name,)
         ).fetchone()[0]
-    elif kind == "chroma":
-        # F6 이후 delete_pack 의 회수 술어와 동일하게 pack_id 단일 키로 좁혔다 —
-        # source 는 소유 키가 아니라 대사에도 넣지 않는다(위 graph_nodes 조회
-        # 주석 참고).
-        got = handle.get(where={"pack_id": pack_name})
-        v = len(got.get("ids", []))
     elif kind == "sqlalchemy":
         from sqlalchemy import text as _sa_text
         pg_uow = getattr(vec, "_pg_uow", None)
@@ -1377,8 +1194,8 @@ def _delete_pack_vectors(
 
     `chunk_vec_del`(#165 확인-건수 규율, R1/R2 는 아래 본문 참고)과 `vec_confirmed`
     (#327 재개 저널의 `done`/`clean` 판정 근거)는 **서로 다른 축**이다. 섞으면 안
-    되는 이유: `chunk_vec_del` 은 "몇 건 지웠는지"만 말하고, chroma 조회가 아예
-    안 읽혀 삭제를 시도조차 안 했을 때도 참인 값 `0`(0건 삭제가 확인된 사실)을
+    되는 이유: `chunk_vec_del` 은 "몇 건 지웠는지"만 말하고, 연결이 없어 삭제를
+    시도조차 안 했을 때도 참인 값 `0`(0건 삭제가 확인된 사실)을
     낸다 — 그 `0` 을 "축 완료"로 오인하면 다시 조회하면 나을 상황을 영구 방치한다.
 
     **네 갈래(#327 로컬 지적 4, P2-2 로 갈래 0 추가)**:
@@ -1388,16 +1205,13 @@ def _delete_pack_vectors(
       1. 백엔드 모양 자체가 없다(`_vec_shape` 가 `None`, 예: `_NoVec`) → 구조적
          미지원 — 대기할 것이 없으므로 즉시 `vec_confirmed=True`(#165 기존 계약과
          동형, `chunk_vec_del=0`).
-      2. 백엔드 모양은 있는데 `available=False`(연결·초기화 실패, 예: 방금 생성된
-         `ChromaStore` 가 아직 클라이언트를 못 열었다) → 재시도하면 나을 수 있는
+      2. 백엔드 모양은 있는데 `available=False`(연결·초기화 실패) → 재시도하면 나을 수 있는
          상태이므로 `vec_confirmed=False` 로 남긴다 — 즉시 done 을 확정하면 재시도
          기회가 영구히 사라진다.
-      3. `available=True` → 기존 kind 기반 삭제를 그대로 실행한다. 조회·삭제 도중
-         "확인 불가"(rowcount 미확인, chroma 재조회 판독 불가) 신호가 하나라도
-         뜨면 `vec_confirmed=False`. chroma 재조회가 요청한 id 의 생존을 확인해도
-         `vec_confirmed=False` 다(#640). 그래서 `vec_confirmed` 가 참이면 이번
-         시도에서 모르는 것이 없었고 확인된 생존 벡터도 없었다(열거를 못 하는 가용
-         백엔드는 지우지 않고 참을 돌려준다. 계약 문서 6-2절 1번).
+      3. `available=True` → 기존 kind 기반 삭제를 그대로 실행한다. 삭제 도중
+         "확인 불가"(rowcount 미확인, 예외, `_vec_shape` 가 모르는 모양) 신호가
+         하나라도 뜨면 `vec_confirmed=False`. 그래서 `vec_confirmed` 가 참이면
+         이번 시도에서 모르는 것이 없었다.
          `delete_pack` 은 이 값을 doc_sources 삭제와 graph_nodes 축의 문으로 쓴다.
 
     갈래 0, 1, 2 와 3 의 진입 판정은 `_vec_mode()` 하나로 한다(#640,
@@ -1405,8 +1219,6 @@ def _delete_pack_vectors(
     """
     chunk_vec_del: int | None = 0
     kind = None
-    chroma_unreadable = ""
-    chroma_left = 0
     vec_confirmed = True
     # 갈래 판정은 `incremental_finalize` 와 같은 `_vec_mode` 하나로 한다(#640).
     mode = _vec_mode(vec, vec_available)
@@ -1469,55 +1281,6 @@ def _delete_pack_vectors(
                 # 어느 백엔드가 무엇을 안 세어줬는지 알 수 없다.
                 log.warning("벡터 삭제 수 미확인(%s, 팩 %s): 드라이버 rowcount %s",
                             kind, pack_name, _rowcount_reason(rc))
-        elif kind == "chroma":
-            # 회수 술어 — pack_id 단일 소유 키(F6, graph_nodes 조회 주석의 근거와
-            # 동일: source 는 소유 키가 아니다).
-            with _chroma_locked_handle(vec, handle) as col:
-                requested = _id_set(col.get(where={"pack_id": pack_name}))
-                if requested is None:
-                    # 지울 대상을 모른다 — 삭제하지 않는다. 카운트는 0(0건 삭제가 참).
-                    chroma_unreadable = "삭제 대상을 모른다 — 삭제를 시도하지 않았다"
-                    vec_confirmed = False
-                elif requested:
-                    chunk_vec_del = None                           # R1
-                    col.delete(ids=list(requested))
-                    # Chroma 의 delete 는 삭제 건수를 알려주지 않는다. 1.5.9 의
-                    # `DeleteResult` 는 `{'deleted': N}` 을 내지만 그 N 은 **요청
-                    # 수**다(부재 id 3개를 지워도 3을 보고한다, 실측). 재조회만이
-                    # 확인 수단이다 — 같은 술어로 다시 읽어 생존자를 센다.
-                    # `include=[]` 로 id 만 받는다(대형 팩에서 문서·메타를 한 번
-                    # 더 끌어오지 않는다). 교집합을 쓰는 이유: 삭제와 재조회 사이에
-                    # 같은 pack_id 로 들어온 **새** 레코드는 우리가 요청한 것이
-                    # 아니므로 생존자로 세면 안 된다.
-                    survivors = _id_set(
-                        col.get(where={"pack_id": pack_name}, include=[]))
-                    if survivors is None:
-                        # 카운트는 이미 None(R1). 요약의 "미확인"만으로는 원인을
-                        # 못 찾으므로 사유를 남긴다 — 삭제는 실제로 날아갔다.
-                        chroma_unreadable = "삭제 후 재조회를 판독할 수 없다 — 삭제 수 미확인"
-                        vec_confirmed = False
-                    else:
-                        chroma_left = len(requested & survivors)
-                        chunk_vec_del = len(requested) - chroma_left  # R2
-                        if chroma_left:
-                            # 요청한 id 가 삭제 뒤에도 남았다(예외 없는 부분 삭제).
-                            # 이 축을 done 으로 두면 그래프 노드와 doc_sources 축이
-                            # 진행해 주인 없는 벡터가 남는다(#640). 재시도 대상이다.
-                            vec_confirmed = False
-            if chroma_left:
-                # 락 밖에서 건수만 남긴다(아래 판독 불가 경고와 같은 이유).
-                log.warning("벡터 삭제 뒤 생존(%s, 팩 %s): %d건. 벡터 축을 재시도 "
-                            "대상으로 남긴다", kind, pack_name, chroma_left)
-            if chroma_unreadable:
-                # 락은 위 `with` 가 이미 풀었다 — 락을 쥔 채 로깅하지 않으면서도
-                # 인자 평가가 `try` 안이라, 적대적 `vec` 이 여기서 던져도 흡수된다.
-                # **진단 객체는 포맷하지 않는다**: 인자 평가가 안전해도(`type()` 은
-                # 타입 슬롯 읽기라 가로챌 수 없다) 포맷 단계가 메타클래스 `__str__`
-                # 을 돌리고, 거기서 터지면 `logging` 이 레코드를 버려 사유가 통째로
-                # 사라진다(적대 검증 실증). `kind` 는 `_vec_backend` 가 내는 리터럴,
-                # 뒤는 우리가 쓴 문자열이다.
-                log.warning("벡터 조회 응답을 id 집합으로 읽을 수 없다(%s, 팩 %s): %s",
-                            kind, pack_name, chroma_unreadable)
         elif kind == "sqlalchemy":
             from sqlalchemy import text as _sa_text
             chunk_vec_del = None                                   # R1
@@ -1530,16 +1293,14 @@ def _delete_pack_vectors(
                 log.warning("벡터 삭제 수 미확인(%s, 팩 %s): 드라이버 rowcount %s",
                             kind, pack_name, _rowcount_reason(rc))
         else:
-            # **조용히 0 을 내지 않는다.** `available=True` 인데도 인식 가능한 모양이
-            # 없는 백엔드 — 벡터가 그대로 남는데 삭제가 "성공"으로 보고되면 다음
-            # 적재가 고아 임베딩 위에 쌓인다. (여기서 카운트가 `0` 인 것은 맞다 —
-            # 삭제를 **시도하지 않았으므로** 0건 삭제가 확인된 사실이다. `None`
-            # (모른다)과 섞지 않는다.) `vec_confirmed` 는 그대로 `True` 로 둔다 —
-            # 연결은 됐는데 모양이 없는 것은 재시도로 나아질 여지가 없는 구조적
-            # 제약이라 갈래 1 과 같은 부류다.
+            # 가용한데 `_vec_shape` 가 모르는 백엔드다. 벡터가 남아 있는지 알 수
+            # 없으므로 축을 완료로 올리지 않는다(#361). 카운트 `0` 은 맞다. 삭제를
+            # 시도하지 않았으므로 0건 삭제가 확인된 사실이다.
+            vec_confirmed = False
             log.warning(
-                "벡터 삭제 미지원 백엔드(%s) — 팩 %s 의 벡터가 남는다. "
-                "수동 정리가 필요하다", _safe_type_name(vec), pack_name)
+                "벡터 삭제 미지원 백엔드(%s): 팩 %s 의 벡터 축을 미확인으로 남긴다. "
+                "_vec_shape 가 이 백엔드를 알아보게 고친 뒤 다시 실행한다",
+                _safe_type_name(vec), pack_name)
     except Exception as e:
         shared = getattr(vec, "shared_file", None)
         if shared is not None and shared.in_unit_of_work:
@@ -2329,11 +2090,8 @@ def delete_pack(
     재조회하거나 수동 확인해야 한다.
 
     **이 함수는 벡터 스토어에 대한 배타 접근을 전제한다.** 동시 writer 가 있으면 삭제
-    자체가 이미 불완전하고(첫 조회 이후 들어온 벡터는 삭제 목록에 없다), 그때는 chroma
-    분기의 확인 수도 양방향으로 틀릴 수 있다(다른 writer 가 우리 대상을 먼저 지우면
-    과대, 우리가 지운 id 를 되살리면 과소). 프로세스 **안**의 `ChromaStore` writer 와의
-    창은 `_chroma_locked_handle` 이 닫고, 프로세스 **간** 창은 호출자가 flock 으로
-    막는다(ops 로더의 `chroma.lock`).
+    자체가 이미 불완전하다(삭제 뒤에 들어온 벡터는 남는다). 프로세스 **간** 창은
+    호출자가 `write.lock` 으로 막는다.
 
     **재개 저널(#327).** 이 함수 전체를
     `file_lock(delete_journal.lock_filename(pack_name))` 로 감싼다. 4축을 `node_twin_loop`,
@@ -2623,7 +2381,6 @@ def delete_pack(
                 live_ids = _live_vec_ids(
                     vec, pack_name,
                     backend=(_vec_shape_kind, _vec_shape_handle, _vec_shape_table),
-                    strict=True,
                 )
             except Exception:
                 vectors_drift = True
@@ -2799,7 +2556,7 @@ def delete_pack(
                 log.warning("삭제 저널 정리 실패(%s): %s", pack_name, _safe_str(exc))
 
         # 백엔드 이름은 `_vec_backend` 판별 결과에서 가져온다 — 종전엔 "sqlite-vec" 고정
-        # 문자열이라 chroma·pgvector 로 돌아도 sqlite-vec 라고 찍혔다(#165). kind 를 그대로
+        # 문자열이라 pgvector 로 돌아도 sqlite-vec 라고 찍혔다(#165). kind 를 그대로
         # 쓰고 표시명 매핑표를 만들지 않는다: `sql` 은 `_conn` 을 노출하는 아무 스토어나,
         # `sqlalchemy` 는 `_engine` 을 노출하는 아무 스토어나 잡으므로 sqlite-vec/pgvector
         # 로 옮겨 적는 순간 거짓이 될 수 있고, `_VEC_BACKEND_KINDS` 주석이 경고하는
@@ -4169,7 +3926,7 @@ def load_chunks(
     # 아니면(기본) 아래 기존 경로가 한 줄도 달라지지 않는다.
     sqlite_shared = is_single_file(vec, docs, sql)
     if not sqlite_shared and not vec.available:
-        print(f"  [{pack_name}] Chroma 미가용 -> 청크 skip", flush=True)
+        print(f"  [{pack_name}] 벡터 저장소 미가용 -> 청크 skip", flush=True)
         return 0, 0
     pg_uow = common_pg_uow(vec, docs, sql)
     if pg_uow is not None and sqlite_shared:
@@ -5225,17 +4982,6 @@ def incremental_finalize(
                 if owned:
                     vec.delete(owned)
                 return len(owned)
-            if kind == "chroma":
-                with _chroma_locked_handle(vec, handle) as col:
-                    owned = _id_set(col.get(ids=ids, where={"pack_id": pack_name}, include=[]))
-                    if owned is None or not owned <= set(ids):
-                        raise RuntimeError("vector owner lookup is unreadable")
-                    if owned:
-                        col.delete(ids=sorted(owned))
-                        survivors = _id_set(col.get(ids=sorted(owned), where={"pack_id": pack_name}, include=[]))
-                        if survivors is None or survivors:
-                            raise RuntimeError("vector delete is unconfirmed")
-                    return len(owned)
             raise RuntimeError("vector owner lookup is unsupported")
 
         # 벡터 고아 정리: live vec_ids 가운데 이번 적재의 노드와 청크 어느 쪽 id 도 아닌 것.
