@@ -282,7 +282,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 ## 스키마 팩 (#1088)
 
 `schema_pack_install`로 설치한 팩의 노드 유형은 팩이 선언한 공간에서 문법의 유형처럼 쓴다. 설치한 유형이 있을 때만 `ontology_manifest`에
-`installed_types`(유형마다 공간, 팩, 필수 속성)가 나온다. 도구 설명과 `opencrab extract`의 프롬프트에는 문법의 유형만 있다. 설치와 제거는 떠 있는 다른 프로세스에도 바로 적용된다.
+`installed_types`(유형마다 공간, 팩, 필수 속성)가 나온다. `opencrab extract`의 프롬프트에는 설치한 유형이 공간마다 팩과 필수 속성과 함께 나온다(#1135). 도구 설명은 서버가 뜰 때 정해지므로 문법의 유형만 있고, 설치한 유형은 `ontology_manifest`에서 보라고 알린다. 설치와 제거는 떠 있는 다른 프로세스에도 바로 적용된다.
 
 매니페스트의 `type_specs`에는 `space`, `required`, `optional`, `relations`(관계의 요구, #1093)만 적는다. 모르는 키, 문법에 없는 관계나 공간, `types`에 없는 유형이 있으면 아무것도 설치하지 않고 `error`에 이유를 싣는다. 이미 설치한 파일의 틀린 요구는 로그에 경고하고 그 요구만 건너뛴다.
 
