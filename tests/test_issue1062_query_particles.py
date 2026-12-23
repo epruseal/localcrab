@@ -278,6 +278,13 @@ def test_the_cross_score_gives_a_name_one_share(case):
     assert score["right"] > max(s for k, s in score.items() if k.startswith("s"))
 
 
+def test_the_cross_score_does_not_add_up_the_joined_forms():
+    """길이가 같으면, 붙은 꼴이 셋인 글도 하나인 글과 같은 몫을 받는다."""
+    terms, forms = query_terms("Docker에서")
+    one, three = ["docker는", "바다", "사과"], ["docker는", "docker를", "docker의"]
+    assert _bm25_cross_score(terms, one, 3.0, forms) == _bm25_cross_score(terms, three, 3.0, forms) > 0
+
+
 def _ranked(hits: list[dict]) -> list[tuple[str, float]]:
     """점수와 문서. 같은 점수끼리의 순서는 두 색인의 문서 순서를 따르므로 보지 않는다."""
     return sorted(((h["node_id"], h["score"]) for h in hits), key=lambda x: (-x[1], x[0]))

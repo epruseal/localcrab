@@ -15,6 +15,7 @@ store would pass a query whose WHERE clause was deleted.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -287,23 +288,36 @@ class TestMcpFamilyQuery:
 
         monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
         monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
+        # The one pack that alice can read with OTHER_TERM is "other". The foreign pack has more of it.
+        for i in range(3):
+            _node(world, FOREIGN_PRIVATE, f"n-secret-{i}", f"body {OTHER_TERM}")
         with_ctx = _mcp_ctx(world, monkeypatch)
         without_ctx = _mcp_ctx(world_without_foreign, monkeypatch)
-        for kwargs in (
-            {"pack_family": FAMILY},
-            {"pack_ids": _readable_members(world)},
-            {"auto_pack": True},
-            {},
+
+        def pack_filter(response):
+            # Each world has its own random default pack id. The whole scope has no list (#1068).
+            found = response["pack_filter"]
+            return {**found, "pack_ids": [re.sub(r"^default-.+", "default", p) for p in found["pack_ids"] or []]}
+
+        # Every readable pack has TERM, so auto_pack chooses none. Only one has OTHER_TERM (#1064).
+        for term, chosen, kwargs in (
+            (TERM, None, {"pack_family": FAMILY}),
+            (TERM, None, {"pack_ids": _readable_members(world)}),
+            (TERM, None, {"auto_pack": True}),
+            (OTHER_TERM, "other", {"auto_pack": True}),
+            (TERM, None, {}),
         ):
-            with_resp = _mcp_ask(with_ctx, world["alice"], TERM, limit=25, **kwargs)
+            with_resp = _mcp_ask(with_ctx, world["alice"], term, limit=25, **kwargs)
             without_resp = _mcp_ask(
-                without_ctx, world_without_foreign["alice"], TERM, limit=25, **kwargs
+                without_ctx, world_without_foreign["alice"], term, limit=25, **kwargs
             )
             assert with_resp["results"], kwargs
             assert with_resp["results"] == without_resp["results"], kwargs
             assert with_resp.get("warnings") == without_resp.get("warnings"), kwargs
-            if kwargs:  # the whole scope lists each world's own random default pack id
-                assert with_resp["pack_filter"] == without_resp["pack_filter"], kwargs
+            assert pack_filter(with_resp) == pack_filter(without_resp), kwargs
+            assert with_resp.get("selected_packs") == without_resp.get("selected_packs"), kwargs
+            if chosen is not None:
+                assert with_resp["pack_filter"]["pack_ids"] == [chosen]
 
     def test_foreign_public_pack_joins_the_family(self, world, monkeypatch):
         ctx = _mcp_ctx(world, monkeypatch)
