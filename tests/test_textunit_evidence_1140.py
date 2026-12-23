@@ -7,6 +7,7 @@ import json
 import sqlite3
 
 import pytest
+from sqlalchemy import text
 
 from opencrab.grammar.manifest import SPACES
 from opencrab.pack import audit, normalize
@@ -79,6 +80,13 @@ def test_a_new_pack_keeps_the_evidence_and_its_edges(load):  # noqa: F811
     assert _stored(load) == ("TextUnit", "evidence", "evidence", {"evidence"}, None)
 
 
+def _registered(load):  # noqa: F811
+    """등록부에 근거 노드의 행이 있는 (공간, 유형)."""
+    with load.env.sql._pg_connection() as conn:
+        rows = conn.execute(text("SELECT space, node_type FROM ontology_nodes WHERE node_id = 't1'")).fetchall()
+    return {tuple(row) for row in rows}
+
+
 def _failures(load, pack=PACK):  # noqa: F811
     paths = load.env.paths
     with contextlib.ExitStack() as stack:
@@ -99,12 +107,32 @@ def _old_round(load, monkeypatch, edges):  # noqa: F811
 
 def test_the_next_load_turns_the_topic_back_into_evidence(load, monkeypatch):  # noqa: F811
     assert _old_round(load, monkeypatch, EDGES) == ((0, len(EDGES), 0), set())
+    assert _registered(load) == {("concept", "Topic")}
     for _ in range(2):  # 두 번째는 바뀐 것이 없는 적재다.
         counts, edges = _round(load, NODES, EDGES)
         assert tuple(counts) == (len(EDGES), 0, 0) and set(edges) == set(LINKS)
         assert _stored(load) == ("TextUnit", "evidence", "evidence", {"evidence"}, None)
+        assert _registered(load) == {("evidence", "TextUnit")}
     if hasattr(load.env, "paths"):  # 진단은 로컬 SQLite만 읽는다.
         assert _failures(load) == {}
+
+
+def test_a_failed_registry_cleanup_is_counted_and_tried_again(load, monkeypatch):  # noqa: F811
+    _old_round(load, monkeypatch, EDGES)
+
+    def broken(*_args):
+        raise RuntimeError("injected")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(load.env.sql, "unregister_node", broken)
+        stored, skipped, failed = load.nodes(NODES, mode="incremental")
+    # 새 행은 저장됐고 옛 공간의 두 행은 함께 남는다. 첫 정리와 뒤이은 이종 공간 정리가 한 번씩 실패한다.
+    assert (stored, skipped, failed) == (len(NODES), 0, 2)
+    assert _registered(load) == {("evidence", "TextUnit"), ("concept", "Topic")}
+    assert load.live()["doc_node_spaces"]["t1"] == {"evidence", "concept"}
+    assert load.nodes(NODES, mode="incremental") == (len(NODES), 0, 0)
+    assert _registered(load) == {("evidence", "TextUnit")}
+    assert load.live()["doc_node_spaces"]["t1"] == {"evidence"}
 
 
 def test_an_edge_that_only_the_concept_allowed(load, monkeypatch):  # noqa: F811

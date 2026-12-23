@@ -1163,7 +1163,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 
 - 원문과 벡터만 있고 그래프 노드가 없는 id. fork의 원문 복사, 청크 적재, 노드 id로 쓸 수 없게 긴 원문 id가 이런 행을 만든다. 행 수는 `counts.sources_only`에 있다.
 - 제목 백필이 만든 앵커(`dataset:<팩 id>`이고 `created_by`가 `title-backfill`인 `Dataset`)의 없는 문서와 등록부 행. 행 수는 `counts.title_anchors`에 있다.
-- 증분 적재가 남긴 등록부 행. 지운 노드와 옛 공간의 행이다.
+- 증분 적재가 남긴 등록부 행. 지운 노드의 행과, #1140 앞의 판이 남긴 옛 공간의 행이다.
 - 벡터가 없는 노드와 엣지가 없는 노드.
 - 소유 팩이 없는 옛 노드로 가는 엣지. 그 노드는 `rows_without_pack`이 센다.
 
