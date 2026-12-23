@@ -22,7 +22,7 @@ from opencrab.ontology.pack_registry import (
     score_pack,
     score_packs,
 )
-from opencrab.ontology.reranker import Reranker
+from opencrab.ontology.reranker import Reranker, _bm25_cross_score
 from opencrab.ontology.text_cues import (
     FRAGMENTS_WEIGHT,
     JOINED_WEIGHT,
@@ -206,6 +206,13 @@ def test_a_document_with_only_the_joined_form_is_still_found(name, form):
     assert index.search(JOINED.format(name), limit=3, pack_ids=["p"])[0]["node_id"] == "right"
 
 
+def test_the_joined_form_outweighs_a_similar_name_with_another_word():
+    """붙은 꼴의 무게가 0.5이면 진다. 두 문서의 길이는 같다."""
+    texts = {"right": "채움 " * 23 + "ZX90R은", "similar": "채움 " * 20 + "YX90R에서 표기",
+             **{f"w{i}": "채움 " * 31 + "표기" for i in range(2)}, **{f"o{i}": "채움 " * 32 for i in range(26)}}
+    assert _index(texts).search("ZX90R에서 표기", limit=3, pack_ids=["p"])[0]["node_id"] == "right"
+
+
 OTHERS = {f"o{i}": f"{word} 신청 절차" for i, word in enumerate(["휴가", "회의실", "명함", "교육", "보안"])}
 # (문서, 질의). 정답의 id는 right다. 설계 판정과 구현 판정이 찾은 반례가 들어 있다.
 CASES = {
@@ -260,6 +267,15 @@ def test_the_reranker_keeps_the_right_document_first(case):
     texts, question = CASES[case]
     results = [{"node_id": k, "text": t, "source": "vector", "score": 0.5} for k, t in texts.items()]
     assert Reranker().rerank(question, [results], top_k=None)[0]["node_id"] == "right"
+
+
+@pytest.mark.parametrize("case", ["both forms in every document", "the name alone against many forms"])
+def test_the_cross_score_gives_a_name_one_share(case):
+    """재정렬의 순서는 레그의 순위와 섞이므로 교차 점수만 따로 본다."""
+    texts, question = CASES[case]
+    terms, forms = query_terms(question)
+    score = {k: _bm25_cross_score(terms, tokenize(t), 12.0, forms) for k, t in texts.items()}
+    assert score["right"] > max(s for k, s in score.items() if k.startswith("s"))
 
 
 def _ranked(hits: list[dict]) -> list[tuple[str, float]]:
