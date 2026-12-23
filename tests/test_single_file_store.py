@@ -5343,10 +5343,10 @@ def test_loader_layout_accepts_packs_migrated_by_alter(tmp_path, monkeypatch, er
     """#769: ALTER 이관이 열 순서를 바꾼 packs도 쓰기 배치 검사를 통과한다."""
     if era == "before_is_default":
         ddl = _legacy_packs_ddl(*_LEGACY_PACKS_HEAD, *_LEGACY_PACKS_TIME)
-        tail = ["is_default", "status", "incarnation"]
+        tail = ["is_default", "status", "ingested_at", "incarnation"]
     else:
         ddl = _legacy_packs_ddl(*_LEGACY_PACKS_HEAD, _LEGACY_IS_DEFAULT, *_LEGACY_PACKS_TIME)
-        tail = ["status", "incarnation"]
+        tail = ["status", "ingested_at", "incarnation"]
     columns = _check_migrated_packs_layout(tmp_path, monkeypatch, ddl, node_indexes=node_indexes)
     head = ["pack_id", "owner_id", "visibility", "title", "description", "forked_from"]
     if era == "before_status":

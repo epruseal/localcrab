@@ -63,7 +63,7 @@ class _Graph:
                 return t
         return None
 
-    def upsert_edge(self, from_type, from_id, relation, to_type, to_id, properties):  # noqa: ARG002
+    def upsert_edge(self, from_type, from_id, relation, to_type, to_id, properties, **_kw):  # noqa: ARG002
         # Records the properties it is handed. A double that discarded them
         # made the stamping assertion below vacuous -- removing edge stamping
         # from the builder killed nothing.

@@ -142,6 +142,7 @@ def _reg_row(pack_id, title="", description=""):
         "forked_from": None,
         "created_at": None,
         "updated_at": None,
+        "ingested_at": None,
     }
 
 
@@ -162,7 +163,8 @@ class TestContentPackList:
             "total": 1,
             "node_count_known": True,
             "min_nodes_applied": True,
-            "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed"}],
+            "packs": [{"pack_id": "biomed", "node_count": 5, "title": "Biomed", "is_owner": True,
+                       "created_at": None, "ingested_at": None, "updated_at": None}],
         }
 
     def test_normal_falls_back_to_pack_id_when_no_title(self):
@@ -211,7 +213,8 @@ class TestContentPackList:
         assert "error" not in result
         assert result["node_count_known"] is False
         assert result["min_nodes_applied"] is False
-        assert result["packs"] == [{"pack_id": "mine", "node_count": None, "title": "mine"}]
+        assert result["packs"] == [{"pack_id": "mine", "node_count": None, "title": "mine", "is_owner": True,
+                                    "created_at": None, "ingested_at": None, "updated_at": None}]
 
 
 # ---------------------------------------------------------------------------

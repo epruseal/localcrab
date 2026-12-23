@@ -277,6 +277,7 @@ def _assert_lock_path(built, monkeypatch, factory_name: str, settings=None) -> N
 
 _AC3_EDITS = {
     "sql-status-index-missing": ("make_sql_store", ("DROP INDEX idx_packs_status",)),
+    "sql-ingested-at-missing": ("make_sql_store", ("ALTER TABLE packs DROP COLUMN ingested_at",)),
     "sql-one-default-non-unique": ("make_sql_store", (
         "DROP INDEX idx_packs_one_default",
         "CREATE INDEX idx_packs_one_default ON packs (owner_id) WHERE is_default = 1",

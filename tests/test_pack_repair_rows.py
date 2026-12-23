@@ -166,6 +166,8 @@ def test_each_class_is_repaired_once(world, name):
     healthy = _values(world)
     inject(world)
     node_id = RAW if name.endswith("_of_source") else NODE
+    old = "2020-01-02 03:04:05"
+    world.run("sql", "UPDATE packs SET ingested_at = ?, updated_at = ?", (old, old))
     before, files = _dump(world, without=node_id), _tree(world.root)
     plan = _plan(world)
     assert _tree(world.root) == files
@@ -176,6 +178,10 @@ def test_each_class_is_repaired_once(world, name):
     out = _apply(world, plan)
     assert out["ok"] is True and out["repaired"] == [node_id], out
     assert os.path.isdir(out["backup"])
+    # #504: 고친 행의 팩과 그 행을 잃은 팩의 수정일만 바뀐다.
+    assert world.run("sql", "SELECT pack_id FROM packs WHERE updated_at <> ? ORDER BY pack_id", (old,)) == [
+        (pack,) for pack in sorted([A, *(replaces or [])])]
+    assert world.run("sql", "SELECT count(*) FROM packs WHERE ingested_at <> ?", (old,)) == [(0,)]
     assert _hits(world.audit()) == {}
     assert _dump(world, without=node_id) == before
     assert _parsed(_values(world)) == _parsed(healthy)

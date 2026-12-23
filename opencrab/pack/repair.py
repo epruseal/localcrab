@@ -33,6 +33,7 @@ from opencrab.common.graph_identity import parse_properties_object
 from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.builder import validate_node_input
 from opencrab.pack import audit, write_gate
+from opencrab.pack.ownership import record_pack_write
 from opencrab.stores import _node_bm25_sqlite as bm25
 from opencrab.stores._fts_rowid_guard import size_total
 from opencrab.versions import admin
@@ -476,6 +477,9 @@ def _apply_one(action: _Action, fingerprint: str, stores: Any, principal: Any, t
         shared.validate_pack_writes({pack: packs[pack][0] for pack in concerned})
         _write(action, stores, vectors)
         _confirm(action, _read(conn, table, action.rows.node_id, spaces))
+        # 수리는 있던 내용을 맞출 뿐 새로 넣지 않는다(#504).
+        for pack in sorted(concerned):
+            record_pack_write(stores.sql, pack, ingested=False)
 
 
 def _event(run_id: str, phase: str, started: float, out: dict[str, Any]) -> None:
