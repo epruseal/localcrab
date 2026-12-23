@@ -817,17 +817,20 @@ class SqliteVecStore(_SqliteConnMixin):
         ).fetchall()
         return {row["node_id"]: row["pack_id"] for row in rows}
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str]) -> int | None:
+        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다."""
         self._require_available()
         if not ids:
-            return
+            return 0
+        counts = []
         with self._tx() as conn:
             self._require_version_free(conn, ids, inserting=False)
             if self._shared is not None and self._shared.in_unit_of_work:
                 self._require_pack_owners(list(self._slot_owners(conn, ids).values()))
             for _id in ids:
-                conn.execute(f"DELETE FROM {self._table} WHERE node_id = ?", (_id,))
+                counts.append(conn.execute(f"DELETE FROM {self._table} WHERE node_id = ?", (_id,)).rowcount)
         self._invalidate_ann_after_write()  # in-process write: invalidate ANN cache
+        return None if min(counts) < 0 else sum(counts)
 
     def reset_collection(self) -> None:
         """Empty the collection (destructive). Uses DELETE (not DROP+CREATE) so
