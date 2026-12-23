@@ -863,6 +863,20 @@ doc_sources 가 남아 있으면 경고 한 줄을 남긴다. 저널 스키마, 
 JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JSONB 판독 차이는 같은 파일의 PG 시험이
 `OPENCRAB_PG_TEST_URL` 이 있을 때 확인한다.
 
+### 6-3. 적재의 `ok`, `skip`, `err`가 뜻하는 것 (#1023)
+
+`load_nodes`, `load_nodes_incremental`, `load_edges`는 빌더의 영수증을 `ontology.builder.load_write_failures()`로 읽는다.
+
+- **`ok`**: 필요한 저장소가 모두 성공을 보고했다. 노드는 그래프와 문서, 엣지는 그래프다. 나머지 저장소는 구성하지 않았거나(`unavailable`) 일부러 건너뛴(`skipped`) 때도 통과한다. 엣지의 `docs`는 사본이 아니라 감사 기록이라 `audited`가 정상이다.
+- **`err`**: 저장되지 않았거나 확인하지 못했다. 아는 실패, 처음 보는 상태, 영수증에 빠진 저장소, 소유를 읽지 못한 행(`IdentityUnverifiableError`)이 들어간다. 문서 저장소가 `unavailable`인 노드도 `err`다. 입력을 고칠 일이 아니다. 다시 돌리면 낫거나, 손상된 저장 행을 고쳐야 낫는다.
+- **`skip`**: 이 입력으로는 쓰지 않는다. 문법 위반, 예약 id, 다른 팩의 신원, 그 밖의 값 검증 거부다.
+
+문법 위반으로 건너뛴 노드가 저장소에도 없으면 그 노드를 끝점으로 하는 엣지는 `skip`이고, 요약에 `끝점 노드 건너뜀`과 건수가 따로 나온다. 엣지의 저장은 먼저 시도한다. 앞선 실행이 저장한 같은 id의 노드가 있으면 그 엣지는 저장되고 `ok`다. 감사 기록 실패나 모르는 상태가 함께 있으면 `err`다. 없는 끝점이 저장에 실패한 노드이거나, 값 검증에 걸린 노드이거나, 아직 쓰지 않은 개정본뿐이면 `err`다.
+
+건너뛴 노드의 표시는 `id_map`의 값에 붙어 있다. 값은 보통의 `(space, node_type)`과 같게 비교되고, `id_map`을 그대로 넘기거나 `dict.update`로 합치면 남는다. 같은 id가 되풀이되면 마지막 값이 남는다. 값을 새 튜플로 만들거나 JSON으로 옮기면 표시를 잃고, 그 엣지는 `err`로 센다.
+
+재현: `pytest tests/test_load_receipts.py -q`.
+
 ### 왜 "세는 집합"과 "지키는 집합"이 다른가
 
 `ok` 카운터는 *이번 실행이 실제로 저장한 수*이고, `applied_edges`·`bypack_ids` 는
@@ -871,12 +885,11 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 한 집합으로 겸용하면 "카운트를 정확하게 고치면 삭제가 바뀌는" 결합이 생긴다. 실측 반례:
 
     live_edges={('f','r','t')}   # 라이브에 이전 값이 있다
-    applied_edges=set()          # 이번 저장이 실패해 빠졌다
+    applied_edges={('a','r','b')} # f의 저장이 실패해 빠졌다
     stale_delete_would_run=True  # 그래서 멀쩡한 이전 값이 지워진다
 
 `add_node`/`add_edge` 는 스토어 실패를 **예외로 안 올리고 반환 dict 에 적는다**
-(`ontology.builder.store_write_failures()` docstring 이 "호출자가 이것을 불러야 실제 성공
-여부를 안다"고 명시한다). 그 영수증을 봐야 `ok` 가 참이 된다.
+(적재기는 `ontology.builder.load_write_failures()` 로 읽는다). 그 영수증을 봐야 `ok` 가 참이 된다.
 
 **이 분리가 "저장 실패 시 정리 보류" 안전핀이 불필요한 이유다.** 네 삭제 축의 보호 집합이
 전부 저장 **전에** 파일에서 만들어진다.
