@@ -126,6 +126,16 @@ def json_valid_expr(col: str, *, conn: sqlite3.Connection | None = None) -> str:
 
 
 @dataclass(frozen=True)
+class JsonField:
+    """One JSON field as three SQL expressions. At most one of them is not NULL, and
+    all three are NULL for a missing key, JSON null, an object and an array (#583)."""
+
+    number: str
+    text: str
+    boolean: str  # 'true' or 'false', as text
+
+
+@dataclass(frozen=True)
 class Column:
     """One DDL column. ``default`` is an abstract literal ("" or "{}"); it is
     rendered per-dialect by ``SqlDialect.render_ddl`` (e.g. "{}" becomes
@@ -220,6 +230,55 @@ class SqlDialect:
         if self.name == "sqlite":
             return f"(CASE WHEN {json_valid_expr(col)} THEN {raw} ELSE NULL END)"
         return raw
+
+    def json_field(self, col: str, key: str, *, safe: bool = False) -> JsonField:
+        """The field that the bind parameter ``key`` names, split by JSON type (#583).
+
+        The caller binds ``json_field_key(name)``, so a name from a caller never
+        enters the SQL text. The type comes from the JSON and not from the
+        extracted value, because SQLite extracts ``true`` as 1.
+
+        A number outside [-2**63, 2**63) is NULL. SQLite reads such an integer as
+        a REAL, so it cannot compare it exactly. PostgreSQL applies the same bounds.
+
+        ``safe`` gives NULL for a ``col`` that is not JSON, as ``json_get_safe`` does."""
+        if self.name == "sqlite":
+            if safe:
+                col = f"(CASE WHEN {json_valid_expr(col)} THEN {col} END)"
+            kind, raw = f"json_type({col}, {key})", f"json_extract({col}, {key})"
+            return JsonField(
+                number=(
+                    f"(CASE WHEN {kind} = 'integer' AND typeof({raw}) = 'integer' THEN {raw}"
+                    f" WHEN {kind} = 'real' AND {raw} >= -9223372036854775808.0"
+                    f" AND {raw} < 9223372036854775808.0 THEN {raw} END)"
+                ),
+                text=f"(CASE WHEN {kind} = 'text' THEN {raw} END)",
+                boolean=f"(CASE WHEN {kind} IN ('true', 'false') THEN {kind} END)",
+            )
+        node, raw = f"({col}->CAST({key} AS text))", f"({col}->>CAST({key} AS text))"
+        value = f"CAST({node} AS numeric)"
+        return JsonField(
+            # The inner CASE keeps the cast away from a value that is not a number.
+            number=(
+                f"(CASE WHEN jsonb_typeof({node}) = 'number' THEN"
+                f" (CASE WHEN {value} >= -9223372036854775808 AND {value} < 9223372036854775808"
+                f" THEN {value} END) END)"
+            ),
+            text=f"(CASE WHEN jsonb_typeof({node}) = 'string' THEN {raw} END)",
+            boolean=f"(CASE WHEN jsonb_typeof({node}) = 'boolean' THEN {raw} END)",
+        )
+
+    def json_field_key(self, name: str) -> str:
+        """The value to bind as the ``key`` of ``json_field``. ``name`` must hold no
+        quote, backslash or control character: the path of SQLite has no escape for them."""
+        return f'$."{name}"' if self.name == "sqlite" else name
+
+    def json_number(self, placeholder: str) -> str:
+        """The number whose JSON text is bound as ``placeholder``. Both sides of a
+        comparison then go through one parser, so equal texts give equal values."""
+        if self.name == "sqlite":
+            return f"json_extract({placeholder}, '$')"
+        return f"CAST({placeholder} AS numeric)"
 
     def json_truthy_text(self, col: str, key: str) -> str:
         """Canonical TEXT form of a JSON field, or SQL NULL — mirroring

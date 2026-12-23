@@ -655,6 +655,21 @@ class _SqlDocStoreBase(abc.ABC):
         rows = self._fetch_all(sql, params)
         return [self._row_to_node(r) for r in rows]
 
+    def list_node_updated_at(self, space: str, node_ids: list[str]) -> list[tuple[str | None, str, str]]:
+        """(pack_id, node_id, updated_at) of the named node documents of one space, in
+        no order (#583). ``pack_id`` is None when the document holds no string there.
+
+        The primary key finds the rows: no index of this table holds the pack. The
+        read is not scoped, so the caller compares ``pack_id`` with its own node."""
+        self._require_available()
+        if not node_ids:
+            return []
+        wanted, transform = self._dialect.in_string_array("node_id", ":ids")
+        pack_id = self._dialect.json_field("properties", ":pack_key", safe=True).text
+        sql = f"SELECT {pack_id}, node_id, updated_at FROM {self._table('doc_nodes')} WHERE space=:space AND {wanted}"  # noqa: S608
+        params = {"space": space, "ids": transform(node_ids), "pack_key": self._dialect.json_field_key("pack_id")}
+        return [(r[0], r[1], _ts_str(r[2])) for r in self._fetch_all(sql, params)]
+
     def count_nodes_scoped(self, pack_ids: list[str], space: str | None = None) -> int:
         """Exact ``COUNT(*)`` counterpart to ``list_nodes_scoped``, same
         ``properties.pack_id``-only predicate (no ``source``/``source_id``
