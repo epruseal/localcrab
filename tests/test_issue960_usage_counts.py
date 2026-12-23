@@ -204,3 +204,31 @@ def test_the_first_free_source_is_saved_and_the_second_is_refused(rest):
     assert rest.docs.get_source("second") is None
     # The same source again is not a new source.
     assert rest.ingest(text="changed").status_code == 200
+
+
+@pytest.mark.parametrize(("tier", "counted_in_lock"), [("free", 1), ("pro", 0), ("api", 0)])
+def test_only_the_free_tier_counts_inside_the_write_lock(rest, monkeypatch, tier, counted_in_lock):
+    """The count reads the full table, so it must not make other writers wait."""
+    held, counts = [], []
+    real_lock, real_count = api.write_lock, rest.docs.count_sources_by_user
+
+    @contextlib.contextmanager
+    def lock(*args, **kwargs):
+        with real_lock(*args, **kwargs) as value:
+            held.append(True)
+            try:
+                yield value
+            finally:
+                held.pop()
+
+    def count(user_id):
+        counts.append(bool(held))
+        return real_count(user_id)
+
+    monkeypatch.setattr(api, "write_lock", lock)
+    monkeypatch.setattr(rest.docs, "count_sources_by_user", count)
+    rest.set_tier(tier)
+    assert rest.ingest().status_code == 200
+    assert counts.count(True) == counted_in_lock
+    # The usage in the response is counted after the lock.
+    assert counts.count(False) == 1
