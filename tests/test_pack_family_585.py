@@ -372,7 +372,7 @@ class TestMcpInvalidFamily:
         sql = MagicMock()
         ctx = {
             "graph": MagicMock(), "vector": MagicMock(), "docs": MagicMock(), "sql": sql,
-            "builder": MagicMock(), "rebac": MagicMock(), "impact": MagicMock(),
+            "builder": MagicMock(), "impact": MagicMock(),
             "hybrid": hybrid, "billing": billing,
         }
         principal = Principal(user_id="u", is_local=True, disabled=False)

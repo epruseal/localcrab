@@ -43,7 +43,7 @@
 | MINOR | 호환되는 기능을 더한다. 기본이 꺼진 새 배치를 더하는 것도 여기에 든다 |
 | PATCH | 호환되는 결함 수정만 한다 |
 
-1.0.0은 위 다섯 범위를 공개 API로 선언한 첫 버전이다(SemVer 5항). 이후 공개 API를 지우거나 호환되지 않게 바꾸는 변경은 MAJOR다. 지우기 전에는 MINOR에서 폐기를 예고하고 다음 MAJOR에서 지운다(SemVer 7항). 2.0.0의 저장소 백엔드 제거는 이 예고를 거치지 않은 예외다(#773). 옛 데이터가 있는 설정은 시작할 때 거부하고 [8절](#8-지운-백엔드에서-sqlite로)로 안내한다.
+1.0.0은 위 다섯 범위를 공개 API로 선언한 첫 버전이다(SemVer 5항). 이후 공개 API를 지우거나 호환되지 않게 바꾸는 변경은 MAJOR다. 지우기 전에는 MINOR에서 폐기를 예고하고 다음 MAJOR에서 지운다(SemVer 7항). 2.0.0의 저장소 백엔드 제거(#773)와 `ontology_manifest`의 `rebac` 제거(#1083)는 이 예고를 거치지 않은 예외다. 옛 데이터가 있는 설정은 시작할 때 거부하고 [8절](#8-지운-백엔드에서-sqlite로)로 안내한다.
 
 버전을 정하는 변경은 아래 위치를 한 번에 맞춘다. 맞는지는 이 명령으로 센다.
 
@@ -531,7 +531,9 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 응답 키 | 원문 적재 응답(`pack_create`와 `pack_ingest`의 `text_as_node=false`, `POST /api/ingest`)의 `stores.chromadb` | `stores.vector`. 값의 뜻은 같다. 이 키를 읽는 호출자는 함께 고친다 |
 | 응답 값 | `GET /api/status`의 `storage_mode`가 내던 `local` | `sqlite`. 설정에 옛 이름을 적어도 `sqlite`를 낸다. 이 값을 비교하는 호출자는 함께 고친다 |
 | 파이썬 설정 값 | `get_settings().storage_mode`의 `local` | `sqlite`. `settings.is_local`은 그대로다 |
-| 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)`, `ReBACEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
+| 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
+| 응답 키 | `ontology_manifest`, `GET /api/manifest`, `opencrab manifest --json-output`의 `rebac`. `opencrab manifest`가 그리던 ReBAC 칸 | 없음. 이 설정을 적용하던 입구가 없었다(#1083). 읽을 수 있는 팩은 준비가 끝난(`ready`) 팩 가운데 자기 것과 공개된 것이다 |
+| 파이썬 모듈 | `opencrab.ontology`의 `rebac`, `identity`, `canonicalize`. `opencrab.execution`의 `approvals`, `workflow`, `action_registry`. `opencrab.grammar.glossary`. `SQLStore`의 정책 함수와 `HybridQuery.query(subject_id=)` | 없음. 제품이 부르지 않던 코드다(#1083). 이미 있는 표와 행은 지우지 않는다. `rebac_policies` 표는 새 저장소에도 계속 만든다 |
 
 - 사전 조건: 데이터 백업이 있다. `STORAGE_MODE`가 `docker`나 `kuzu`이면 8절을, 벡터가 Chroma이면 6절을 먼저 끝낸다.
 - PostgreSQL에 팩을 쓰는 배포: 이 버전부터 한 데이터베이스에 쓰는 `LOCAL_DATA_DIR`은 하나다(#947). 처음 쓴 디렉터리가 주인이 되고 다른 디렉터리의 쓰기는 거부된다. 그 디렉터리의 `data-dir-id` 파일을 보존한다. 컨테이너에서는 `LOCAL_DATA_DIR`을 볼륨에 둔다. 옮기는 방법은 [팩 계약 문서 8절](./pack-contract-layer.md#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)에 있다.

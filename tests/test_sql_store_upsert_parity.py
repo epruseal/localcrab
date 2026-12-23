@@ -1,7 +1,7 @@
 """
 SQLStore 의 upsert 가 SQLite 와 PostgreSQL 에서 같은 의미를 갖는지 고정한다 (이슈 #81).
 
-``register_node`` 와 ``set_policy`` 는 같은 키로 다시 호출됐을 때 **삭제 후 재삽입이 아니라
+``register_node`` 는 같은 키로 다시 호출됐을 때 **삭제 후 재삽입이 아니라
 기존 행을 갱신**해야 한다. SQLite 의 ``INSERT OR REPLACE`` 는 DELETE 후 INSERT 이므로
 AUTOINCREMENT ``id`` 를 새로 할당하고 ``created_at`` DEFAULT 를 재평가한다. PG 의
 ``ON CONFLICT ... DO UPDATE`` 는 둘 다 보존한다. 이 파일이 고정하는 공통 계약은 그 두 컬럼이다.
@@ -100,20 +100,6 @@ def _node_row(store: SQLStore, space: str, node_id: str) -> dict[str, Any] | Non
     return {"id": row[0], "node_type": row[1], "created_at": row[2], "updated_at": row[3]}
 
 
-def _policy_row(store: SQLStore, sid: str, perm: str, rid: str) -> dict[str, Any] | None:
-    with store._engine.connect() as conn:
-        row = conn.execute(
-            text(
-                "SELECT id, granted, created_at FROM rebac_policies "
-                "WHERE subject_id = :sid AND permission = :perm AND resource_id = :rid"
-            ),
-            {"sid": sid, "perm": perm, "rid": rid},
-        ).fetchone()
-    if row is None:
-        return None
-    return {"id": row[0], "granted": bool(row[1]), "created_at": row[2]}
-
-
 def _count(store: SQLStore, table: str, where: str, params: dict[str, Any]) -> int:
     with store._engine.connect() as conn:
         return int(
@@ -130,17 +116,6 @@ def _backdate_node(store: SQLStore, space: str, node_id: str) -> None:
                 "WHERE space = :space AND node_id = :nid"
             ),
             {"ts": _sentinel(store), "space": space, "nid": node_id},
-        )
-
-
-def _backdate_policy(store: SQLStore, sid: str, perm: str, rid: str) -> None:
-    with store._engine.begin() as conn:
-        conn.execute(
-            text(
-                "UPDATE rebac_policies SET created_at = :ts "
-                "WHERE subject_id = :sid AND permission = :perm AND resource_id = :rid"
-            ),
-            {"ts": _sentinel(store), "sid": sid, "perm": perm, "rid": rid},
         )
 
 
@@ -170,38 +145,16 @@ class TestUpsertPreservesIdentityNormal:
         assert after["updated_at"] != _sentinel(sql_store), "재등록이 updated_at 을 갱신하지 않았다"
         assert after["node_type"] == "Agent", "재등록이 node_type 갱신을 반영하지 않았다"
 
-    def test_set_policy_reset_preserves_id_and_created_at(self, sql_store):
-        sql_store.set_policy("u1", "view", "r1", granted=True)
-        _backdate_policy(sql_store, "u1", "view", "r1")
-        before = _policy_row(sql_store, "u1", "view", "r1")
-        assert before is not None
-        assert before["granted"] is True
-        assert before["created_at"] == _sentinel(sql_store)
-
-        sql_store.set_policy("u1", "view", "r1", granted=False)
-        after = _policy_row(sql_store, "u1", "view", "r1")
-        assert after is not None
-
-        assert after["id"] == before["id"], "정책 재설정이 새 id 를 할당했다"
-        assert after["created_at"] == before["created_at"], "정책 재설정이 created_at 을 재평가했다"
-        assert after["granted"] is False, "정책 재설정이 granted 갱신을 반영하지 않았다"
-
     def test_first_registration_writes_row_with_non_null_timestamps(self, sql_store):
-        """신규 INSERT 경로: 두 테이블 모두 행 하나가 생기고 타임스탬프가 NULL 이 아니다.
+        """신규 INSERT 경로: 행 하나가 생기고 타임스탬프가 NULL 이 아니다.
         (updated_at 을 INSERT 컬럼에 명시하는 이유 -- DDL DEFAULT 에만 기대지 않는다.)"""
         sql_store.register_node("subject", "User", "fresh-node")
-        sql_store.set_policy("fresh-subj", "view", "fresh-res", granted=True)
 
         node = _node_row(sql_store, "subject", "fresh-node")
         assert node is not None
         assert node["node_type"] == "User"
         assert node["created_at"] is not None
         assert node["updated_at"] is not None
-
-        policy = _policy_row(sql_store, "fresh-subj", "view", "fresh-res")
-        assert policy is not None
-        assert policy["granted"] is True
-        assert policy["created_at"] is not None
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +175,7 @@ class TestUpsertContract:
         )
 
     def test_executed_sql_uses_on_conflict_do_update(self, sql_store):
-        """소스 텍스트 핀보다 강한 실동작 핀: 두 메서드가 엔진에 실제로 넘긴 SQL 을 가로채
+        """소스 텍스트 핀보다 강한 실동작 핀: ``register_node`` 가 엔진에 실제로 넘긴 SQL 을 가로채
         REPLACE 형태가 아니라 ON CONFLICT DO UPDATE 임을 확인한다. 소스 핀은 docstring 의
         표현까지 걸리지만 이 핀은 실행 경로만 본다 -- 방언 분기가 되살아나면 SQLite 파라미터에서
         곧바로 드러난다."""
@@ -236,16 +189,11 @@ class TestUpsertContract:
         event.listen(sql_store._engine, "before_cursor_execute", _capture)
         try:
             sql_store.register_node("subject", "User", "sql-capture")
-            sql_store.set_policy("cap-s", "view", "cap-r", granted=True)
         finally:
             event.remove(sql_store._engine, "before_cursor_execute", _capture)
 
-        writes = [
-            stmt
-            for stmt in captured
-            if "ontology_nodes" in stmt or "rebac_policies" in stmt
-        ]
-        assert len(writes) == 2, f"기대한 쓰기 2건이 아니라 {len(writes)}건: {writes}"
+        writes = [stmt for stmt in captured if "ontology_nodes" in stmt]
+        assert len(writes) == 1, f"기대한 쓰기 1건이 아니라 {len(writes)}건: {writes}"
         for stmt in writes:
             upper = stmt.upper()
             assert "OR REPLACE" not in upper, f"실행된 SQL 이 REPLACE 형태다: {stmt}"
@@ -255,8 +203,6 @@ class TestUpsertContract:
     def test_reregistration_does_not_add_rows(self, sql_store):
         sql_store.register_node("subject", "User", "dup")
         sql_store.register_node("subject", "User", "dup")
-        sql_store.set_policy("dup-s", "view", "dup-r", granted=True)
-        sql_store.set_policy("dup-s", "view", "dup-r", granted=True)
 
         assert (
             _count(
@@ -264,15 +210,6 @@ class TestUpsertContract:
                 "ontology_nodes",
                 "space = :space AND node_id = :nid",
                 {"space": "subject", "nid": "dup"},
-            )
-            == 1
-        )
-        assert (
-            _count(
-                sql_store,
-                "rebac_policies",
-                "subject_id = :sid AND permission = :perm AND resource_id = :rid",
-                {"sid": "dup-s", "perm": "view", "rid": "dup-r"},
             )
             == 1
         )
@@ -292,23 +229,6 @@ class TestUpsertConflictKeyEdges:
         assert _count(sql_store, "ontology_nodes", "node_id = :nid", {"nid": "shared-id"}) == 2
         assert _node_row(sql_store, "subject", "shared-id")["node_type"] == "User"
         assert _node_row(sql_store, "resource", "shared-id")["node_type"] == "Project"
-
-    def test_same_subject_permission_different_resource_are_distinct_rows(self, sql_store):
-        """충돌 키는 (subject_id, permission, resource_id) 셋 모두다."""
-        sql_store.set_policy("multi", "view", "r-a", granted=True)
-        sql_store.set_policy("multi", "view", "r-b", granted=False)
-
-        assert (
-            _count(
-                sql_store,
-                "rebac_policies",
-                "subject_id = :sid AND permission = :perm",
-                {"sid": "multi", "perm": "view"},
-            )
-            == 2
-        )
-        assert _policy_row(sql_store, "multi", "view", "r-a")["granted"] is True
-        assert _policy_row(sql_store, "multi", "view", "r-b")["granted"] is False
 
     def test_repeated_reregistration_keeps_identity_stable(self, sql_store):
         """1회성 보존이 아니라 반복 보존임을 고정한다. AUTOINCREMENT 는 재사용을 하지 않으므로

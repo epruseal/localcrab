@@ -386,7 +386,7 @@ def _pack_ctx(sql, graph, docs, vec):
     builder = OntologyBuilder(graph, docs, sql, vec)
     return {
         "graph": graph, "vector": vec, "docs": docs, "sql": sql, "builder": builder,
-        "rebac": MagicMock(), "impact": MagicMock(), "hybrid": MagicMock(), "billing": MagicMock(),
+        "impact": MagicMock(), "hybrid": MagicMock(), "billing": MagicMock(),
     }
 
 

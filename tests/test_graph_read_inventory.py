@@ -76,7 +76,7 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
         "exclude", "edge count with the export_edges_scoped predicate",
     ),
     ("opencrab/stores/_sql_graph_base.py", "_edge_groups"): (
-        "exclude", "find_neighbors candidate edges (ontology_query graph context, impact, ReBAC)",
+        "exclude", "find_neighbors candidate edges (ontology_query graph context, impact)",
     ),
     ("opencrab/stores/_sql_graph_base.py", "find_by_relations_scoped"): (
         "exclude", "ontology_lever_simulate and ontology_impact relation lookup",

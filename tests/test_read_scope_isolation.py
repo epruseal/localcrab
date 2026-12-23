@@ -150,7 +150,6 @@ def ctx(graph, docs, sql):
         "sql": sql,
         "vector": MagicMock(available=False),
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": ImpactEngine(graph, sql),
         "hybrid": MagicMock(),
         "billing": MagicMock(),

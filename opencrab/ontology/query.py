@@ -543,9 +543,8 @@ def _reserve_leg_tops(
     unprotected candidate can also be inside. ``warn_ids`` are the vector and
     graph top hits. This function does not move them. The second
     return value counts the ids of both lists that are in ``items`` but
-    outside the new window. The count skips an id that is not in ``items``
-    (for example, an id that the policy filter removed). This function
-    changes only the order and keeps the same result objects.
+    outside the new window. The count skips an id that is not in ``items``.
+    This function changes only the order and keeps the same result objects.
     Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
     """
     position: dict[str, int] = {}
@@ -1016,8 +1015,6 @@ class HybridQuery:
         # server contexts (REST _build_context, MCP _assemble_context) pass it
         # here (#568). Without it, query() skips those three steps.
         self._doc_store: Any = doc_store
-        # _assemble_context() in tools.py sets this at runtime.
-        self._rebac: Any = None
         # BM25 index cache — rebuilt off the query hot path by a background
         # worker thread (debounced). Queries serve the (possibly slightly
         # stale) cached index immediately; a write or an out-of-band
@@ -1209,7 +1206,6 @@ class HybridQuery:
         spaces: list[str] | None = None,
         limit: int = 10,
         graph_depth: int = 1,
-        subject_id: str | None = None,
         use_bm25: bool = True,
         use_rerank: bool = True,
         use_fts: bool = True,
@@ -1228,9 +1224,6 @@ class HybridQuery:
             Maximum number of results to return.
         graph_depth:
             Neighbourhood expansion depth from vector-hit anchors.
-        subject_id:
-            If set, policy-aware filter: removes nodes the subject cannot view.
-            Requires self._rebac to be attached (done by _get_context in tools.py).
         use_bm25:
             Include BM25 keyword results in the merge (default True).
         use_rerank:
@@ -1416,8 +1409,8 @@ class HybridQuery:
         # --- Stage 4: Rerank ---
         if use_rerank and result_lists:
             reranker = _get_reranker()()
-            # #482: no cut here. The rerank cap applies after the policy
-            # filter and the fold below, so it counts folded results.
+            # #482: no cut here. The rerank cap applies after the fold
+            # below, so it counts folded results.
             merged = reranker.rerank(question, result_lists, top_k=None)
             rerank_cap: int | None = profile.rerank_limit
         else:
@@ -1468,17 +1461,11 @@ class HybridQuery:
                         merged.append(item)
                 merged.sort(key=lambda x: x.get("score", 0.0), reverse=True)
 
-        # --- Stage 5: Policy-aware filter ---
-        if subject_id and self._rebac is not None:
-            merged = self._policy_filter(merged, subject_id)
-
-        # --- Stage 6: Fold results with identical stored bodies (#482) ---
-        # After the policy filter step. When that filter runs (subject_id and a
-        # ReBAC engine are set), every folded member already passed it.
+        # --- Stage 5: Fold results with identical stored bodies (#482) ---
         # Contract: docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기".
         merged = _fold_identical_bodies(merged)
 
-        # --- Stage 7: Keep leg top hits in the returned window (#556, #571) ---
+        # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
         # Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
         if limit >= 1:
             window = limit if rerank_cap is None else min(limit, rerank_cap)
@@ -1955,62 +1942,6 @@ class HybridQuery:
             ]
             for pid, hits in raw.items()
         }
-
-    @observed("policy")
-    def _policy_filter(
-        self,
-        results: list[dict[str, Any]],
-        subject_id: str,
-    ) -> list[dict[str, Any]]:
-        """
-        Remove results the subject cannot view.
-
-        Uses ReBAC 'view' permission check. A result with no node ID is not
-        policy-checked and always passes through (pre-existing, out of
-        scope for #288 -- see test_item_without_node_id_passes_through).
-        For a result with a node ID, a denial drops it, and so does a
-        policy evaluation that raises: only an explicit grant
-        (``decision.granted is True``) passes it through.
-
-        Failure contract (#288): policy evaluation -- the rebac.check()
-        call and reading its decision -- is a fail-closed boundary here,
-        matching ReBACEngine.check's own contract (#78). If it raises, the
-        result is dropped like an explicit deny. The WARNING names the
-        exception type and the subject/permission/resource identifiers
-        only; the full traceback is logged at DEBUG, because the exception
-        text can carry a DSN or a server message.
-        """
-        filtered = []
-        for item in results:
-            nid = item.get("node_id")
-            if not nid:
-                filtered.append(item)
-                continue
-            try:
-                decision = self._rebac.check(
-                    subject_id=subject_id,
-                    permission="view",
-                    resource_id=nid,
-                )
-                granted = decision.granted is True
-            except Exception as exc:
-                logger.warning(
-                    "Policy filter: policy evaluation failed with %s for "
-                    "subject=%s permission=view resource=%s; default deny "
-                    "applied (fail-closed).",
-                    type(exc).__name__, subject_id, nid,
-                )
-                logger.debug(
-                    "Policy filter policy evaluation traceback", exc_info=exc
-                )
-                continue
-            if granted:
-                filtered.append(item)
-            else:
-                logger.debug(
-                    "Policy filter: %s denied view on %s", subject_id, nid
-                )
-        return filtered
 
     @observed("query.vector")
     def _vector_search(

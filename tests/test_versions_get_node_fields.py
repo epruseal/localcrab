@@ -34,7 +34,7 @@ def env(tmp_path, monkeypatch):
 
 def _ctx(env):
     return {"graph": env.graph, "vector": env.vec, "docs": env.docs, "sql": env.sql,
-            "hybrid": MagicMock(), "billing": MagicMock(), "rebac": MagicMock()}
+            "hybrid": MagicMock(), "billing": MagicMock()}
 
 
 def _get(env, node_id, principal=None):

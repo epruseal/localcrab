@@ -159,7 +159,7 @@ INGEST_TEXTS: list[tuple[str, str, dict]] = [
         {"space": "lever", "type": "analysis", "date": "2026-01-20"},
     ),
     (
-        "ReBAC Policy: The Data Access Policy v1.3 grants Alice Chen full read access to the "
+        "Access Policy: The Data Access Policy v1.3 grants Alice Chen full read access to the "
         "User Events Dataset. AI agents require explicit approval before accessing PII-sensitive data.",
         "src-policy-v1.3",
         {"space": "policy", "type": "policy_document", "version": "1.3"},
@@ -192,7 +192,6 @@ def seed(pack_id: str | None = None) -> None:
         store_write_succeeded_for,
     )
     from opencrab.ontology.query import HybridQuery
-    from opencrab.ontology.rebac import ReBACEngine
     from opencrab.pack.ownership import resolve_write_pack
     from opencrab.pack.prepared_write import WritePlan, prepared_write
     from opencrab.stores.factory import (
@@ -227,7 +226,6 @@ def seed(pack_id: str | None = None) -> None:
             return
 
         builder = OntologyBuilder(graph, docs, sql)
-        rebac = ReBACEngine(graph, sql)
         hybrid = HybridQuery(vector, graph)
 
         # #148: builder.add_node/add_edge now require a bound principal + pack_id.
@@ -287,22 +285,6 @@ def seed(pack_id: str | None = None) -> None:
                 progress.advance(task)
 
         console.print(f"  Edges: [green]{edge_ok} ok[/green], [red]{edge_fail} failed[/red]")
-
-        # --- Seed ReBAC policies ---
-        console.print("\n[bold]Seeding ReBAC policies...[/bold]")
-        if sql.available:
-            try:
-                with write_lock(cfg.local_data_dir):
-                    rebac.grant("user-alice", "view",    "ds-events")
-                    rebac.grant("user-alice", "edit",    "doc-spec")
-                    rebac.grant("user-bob",   "admin",   "proj-analytics")
-                    rebac.grant("team-data",  "view",    "ds-events")
-                    rebac.deny("agent-rag",   "edit",    "ds-events")
-                console.print("  [green]5 policies seeded.[/green]")
-            except Exception as exc:
-                console.print(f"  [red]Policy seed failed: {exc}[/red]")
-        else:
-            console.print("  [yellow]SQL store unavailable, skipping ReBAC seed.[/yellow]")
 
         # --- Ingest text documents ---
         console.print(f"\n[bold]Ingesting {len(INGEST_TEXTS)} text documents...[/bold]")

@@ -1,8 +1,7 @@
 """
-Shared SQL-dialect plumbing for the execution/billing layer.
+Shared SQL-dialect plumbing for billing, auth and the pack registry.
 
-workflow.py (workflow_runs/action_log), approvals.py (approval_queue), and
-billing/hooks.py (billing_events) each hand-roll the same three things:
+These callers need the same three things:
   - picking a SQLite-DDL-list vs PG-DDL-list by ``sql_store._is_sqlite``
   - a "run these CREATE TABLE/INDEX statements once" ensure-tables loop
   - a ``datetime('now')`` vs ``NOW()`` branch for hand-written UPDATE SQL
@@ -10,10 +9,10 @@ billing/hooks.py (billing_events) each hand-roll the same three things:
 This module centralizes that plumbing on top of the dialect fragments
 already defined in ``opencrab.stores._sql_dialect`` (SqlDialect
 SQLITE/POSTGRES), without adopting its SchemaSpec/render_ddl system --
-each of the three callers still writes its own literal CREATE TABLE
-strings per dialect (columns differ table to table); this only stops
-each module from re-deriving "is this store sqlite or postgres", "what's
-the ensure-tables loop", and "what's the now() fragment" by hand.
+each caller still writes its own literal CREATE TABLE strings per dialect
+(columns differ table to table); this only stops each module from
+re-deriving "is this store sqlite or postgres", "what's the ensure-tables
+loop", and "what's the now() fragment" by hand.
 """
 
 from __future__ import annotations
@@ -79,8 +78,8 @@ def ensure_tables(
     setup failures (e.g. BillingHooks, which is fire-and-forget) wrap this
     call in their own try/except -- this function itself always raises.
 
-    issue #141 항목 6: 이 함수가 workflow.py/approvals.py/billing/hooks.py
-    가 공유하는 DDL 실행 지점이다 — write.lock 없이 *sql_store*._engine에
+    issue #141 항목 6: 이 함수가 표를 스스로 만드는 모듈(지금은
+    billing/hooks.py)의 DDL 실행 지점이다 — write.lock 없이 *sql_store*._engine에
     직접 DDL을 실행했다. 여기 한 곳만 잠그면 그 호출자들이 보호된다
     (opencrab.stores.sql_store의 write_lock_for_store와 같은 헬퍼: SQLite
     전용, PG는 no-op).

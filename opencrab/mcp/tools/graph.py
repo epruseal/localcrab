@@ -49,7 +49,7 @@ def _drop_decode_errors(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]
     {
         "description": (
             "Return the full MetaOntology OS grammar: spaces, meta-edges, "
-            "impact categories, active metadata layers, and ReBAC config."
+            "impact categories, and active metadata layers."
         ),
         "inputSchema": {
             "type": "object",
@@ -64,8 +64,8 @@ def ontology_manifest() -> dict[str, Any]:
     """
     Return the full MetaOntology OS grammar.
 
-    Includes spaces, meta-edges, impact categories, active metadata
-    layers, and ReBAC configuration.
+    Includes spaces, meta-edges, impact categories, and active metadata
+    layers.
     """
     from opencrab.grammar.validator import describe_grammar
 

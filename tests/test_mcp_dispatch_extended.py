@@ -98,7 +98,6 @@ class TestErrorEnvelopeContract:
         builder.add_edge.side_effect = exc
         return {
             "builder": builder,
-            "rebac": MagicMock(),
             "impact": MagicMock(),
             "hybrid": MagicMock(),
             "docs": MagicMock(),

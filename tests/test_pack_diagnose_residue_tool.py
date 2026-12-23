@@ -79,7 +79,6 @@ def _base_ctx(sql, **overrides):
         "docs": MagicMock(),
         "sql": sql,
         "builder": MagicMock(),
-        "rebac": MagicMock(),
         "impact": MagicMock(),
         "hybrid": MagicMock(),
         "billing": MagicMock(),
