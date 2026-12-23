@@ -113,19 +113,18 @@ def test_only_requests_outside_the_write_lock_use_the_queue(client, monkeypatch)
         ("/api/nodes", {**NODE, "node_id": "a-644", "pack_id": client.pack_id}),
         ("/api/nodes", {**NODE, "node_id": "b-644", "pack_id": client.pack_id}),
         ("/api/edges", {**EDGE, "pack_id": client.pack_id}),
-        ("/api/impact", {**IMPACT, "node_id": "a-644"}),
     ):
         assert client.post(path, body).status_code == 200
         newest = client.ctx.docs.get_audit_log(limit=1, event_type="api_meter")
         assert [row["details"]["endpoint"] for row in newest] == [path]
-    for event in ("ingest", "impact"):
-        assert len(client.ctx.docs.get_audit_log(event_type=event)) == 1
+    assert len(client.ctx.docs.get_audit_log(event_type="ingest")) == 1
     assert queued == []
 
     before = client.ctx.docs.collection_stats()["audit_log"]
     assert client.post("/api/query", QUERY).status_code == 200
+    assert client.post("/api/impact", {**IMPACT, "node_id": "a-644"}).status_code == 200
     assert client.post("/api/packs/PACK/visibility", VISIBILITY).status_code == 200
-    assert queued == ["query", "/api/query", "/api/packs/{pack_id}/visibility"]
+    assert queued == ["query", "/api/query", "impact", "/api/impact", "/api/packs/{pack_id}/visibility"]
     assert client.ctx.docs.collection_stats()["audit_log"] == before
 
 

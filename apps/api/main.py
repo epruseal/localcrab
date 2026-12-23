@@ -39,7 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(REPO_ROOT / "apps" / ".env", override=False)
 load_dotenv(REPO_ROOT / ".env", override=False)
 
-from opencrab.auth import Principal
+from opencrab.auth import TOKEN_STORE_RETRY_AFTER, Principal
 from opencrab.common.graph_identity import (
     EdgeIdentityConflict,
     GraphSchemaMigrationRequired,
@@ -49,7 +49,7 @@ from opencrab.common.graph_identity import (
 from opencrab.common.json_walk import MAX_REQUEST_DEPTH, nested_deeper_than
 from opencrab.config import get_settings
 from opencrab.grammar.validator import describe_grammar
-from opencrab.locking import close_quietly, write_lock
+from opencrab.locking import WriteLockBusyError, close_quietly, write_lock
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
 from opencrab.observability.error_origin import OperatorActionError, type_or_action
@@ -541,7 +541,7 @@ def _build_context() -> ApiContext:
             docs=docs,
             sql=sql,
             hybrid=HybridQuery(vector, graph, doc_store=docs),
-            impact=ImpactEngine(graph, sql),
+            impact=ImpactEngine(graph),
         )
     except BaseException:
         for store in reversed(built):
@@ -702,7 +702,7 @@ def require_auth(
     audit attribution, ``/api/usage`` -- reads this server-derived value
     instead of a client-supplied one.
     """
-    from opencrab.auth import TOKEN_STORE_RETRY_AFTER, token_store_unavailable_reason, verify_token
+    from opencrab.auth import token_store_unavailable_reason, verify_token
 
     presented = (
         credentials.credentials
@@ -1122,24 +1122,34 @@ def analyse_impact(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    with write_lock():
-        result = ctx.impact.analyse(
+    from opencrab.services.settled_scope import settle
+    from opencrab.versions.coords import ReadError
+
+    # #1072: several reads without a lock, so a pack can leave the scope between them.
+    try:
+        result = settle(lambda: read_scope(ctx.sql, auth.principal), lambda scope: ctx.impact.analyse(
             node_id=payload.node_id,
             change_type=payload.change_type,
             depth=payload.depth,
-            pack_ids=sorted(read_scope(ctx.sql, auth.principal)),
-        ).public_dict()
-        _log_event(
-            ctx.docs,
-            "impact",
-            auth.user_id,
-            {
-                "node_id": payload.node_id,
-                "change_type": payload.change_type,
-            },
-        )
-        _meter_call(ctx, auth, "/api/impact", in_write_lock=True)
+            pack_ids=sorted(scope),
+        )).to_dict()
+    except ReadError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=exc.payload()) from exc
+    ctx.records.add(
+        ctx.docs,
+        "impact",
+        auth.user_id,
+        {
+            "node_id": payload.node_id,
+            "change_type": payload.change_type,
+        },
+    )
+    _meter_call(ctx, auth, "/api/impact")
     return _with_stored_rows(result)
+
+
+# #1054: the same wait as for a busy token store.
+_SEND_AGAIN = {"Retry-After": TOKEN_STORE_RETRY_AFTER}
 
 
 def _refused_write(code: int, error: str, stores: Any) -> HTTPException:
@@ -1205,8 +1215,15 @@ def _write_raised(source: str, exc: Exception) -> HTTPException:
     The builder raises when the graph refuses all writes, and when the owner of a
     stored row cannot be read (#952). A request without a pack_id also meets a changed
     pack here, before the write starts. The cause goes to the operator log only.
+    A write that did not get write.lock has stored nothing, so the caller can send it
+    again (#1054). Any other ``TimeoutError`` can come after a store has written.
     """
     safe_tool_error(source, exc)
+    if isinstance(exc, WriteLockBusyError):
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail={"error": exc.ADVICE, "stores": {}},
+            headers=_SEND_AGAIN,
+        )
     if isinstance(exc, PackStateChangedError):
         return _refused_write(status.HTTP_409_CONFLICT, _PACK_CHANGED, {})
     if isinstance(exc, IdentityUnverifiableError):
@@ -1382,7 +1399,9 @@ def record_versions_endpoint(
     except Exception as exc:  # noqa: BLE001 -- 예외 원문을 응답과 기록에 싣지 않는다(관측 규칙)
         refused = entry.refusal(exc)
         if refused is None:
-            raise HTTPException(status_code=500, detail=entry.failure("rest", exc)) from None
+            busy = isinstance(exc, WriteLockBusyError)
+            raise HTTPException(status_code=503 if busy else 500, detail=entry.failure("rest", exc),
+                                headers=_SEND_AGAIN if busy else None) from None
         code = _VERSION_STATUS[refused.kind]
         detail: Any = refused.payload["error"] if code in (403, 404) else refused.payload
         raise HTTPException(status_code=code, detail=detail) from None
@@ -1585,7 +1604,7 @@ def set_pack_visibility(
         raise HTTPException(status_code=404, detail="pack not found; use pack_create first") from None
     except PackForbiddenError:
         raise HTTPException(status_code=403, detail="PACK_NOT_WRITABLE: not the pack owner") from None
-    except PackStateChangedError as exc:
+    except (PackStateChangedError, WriteLockBusyError) as exc:
         raise _write_raised("set_pack_visibility", exc) from None
 
     _meter_call(ctx, auth, "/api/packs/{pack_id}/visibility")

@@ -1026,7 +1026,7 @@ class _RecordingVec:
 
     벡터 백엔드는 배치 실패 주입이 필요한데(아래 배치 폴백 검사) 실스토어로는 결정적으로
     실패시킬 수 없다. 실패 주입이 필요한 축에만 스텁을 쓰는 것이 이 리포의 관례다
-    (`tests/test_impact_graph_paths.py` 의 FakeSQLStore 와 같은 계층).
+    (`tests/test_impact_graph_paths.py` 의 FakeGraphStore 와 같은 계층).
     """
 
     def __init__(self, fail_batches_larger_than: int | None = None,

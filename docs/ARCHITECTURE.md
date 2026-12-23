@@ -142,7 +142,7 @@ SQLite 문서 저장소는 첫 원문 저장이 원문 변경 기록 `doc_source
 MCP 쓰기 도구는 컨텍스트 초기화 잠금을 `write.lock`보다 먼저 얻는다(#684).
 handler는 필요할 때만 컨텍스트를 만든다. 초기화가 끝난 읽기는 이 잠금을 거치지 않는다.
 초기화 잠금 대기와 `write.lock` 대기는 `WRITE_LOCK_TIMEOUT`의 상한을 나눠 쓴다.
-초기화 잠금에서 상한을 넘기면 호출은 `TimeoutError`로 끝나고 handler는 실행되지 않는다.
+초기화 잠금에서 상한을 넘기면 호출은 `WriteLockBusyError`로 끝나고 handler는 실행되지 않는다.
 재현 명령: `pytest tests/test_mcp_context_lock_order_684.py`.
 
 ### 쓰기는 임베딩한 뒤 `write.lock`을 잡는다 (#331)
@@ -435,7 +435,8 @@ table 교체 없이 receipt만 기록하고, 다른 상태는 target conflict로
   chroma/           # 2.0.0 전의 Chroma 벡터(있으면). 서비스는 읽지 않는다
   docs/             # 2.0.0 전의 JSON 문서 파일(있으면). 서비스는 읽지 않는다
   opencrab.db       # SQLStore (SQLite) — ontology_nodes/edges, impact_records,
-                     # lever_simulations, rebac_policies(행을 쓰는 제품 코드는 없다. #1083)
+                     # lever_simulations, rebac_policies(뒤의 셋은 행을 쓰는 제품 코드가
+                     # 없다. #1072, #1083)
   billing.db        # billing_events 전용 (issue #105부터 opencrab.db 분리 —
                      # write.lock 쓰기와 SQLite 파일 잠금이 경합하지 않도록)
   packs/            # 외부에서 채워 넣는 팩 스테이징 콘텐츠 (백업 대상에서 제외)
@@ -1300,8 +1301,13 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | 팩이 삭제 대기이거나 쓰는 동안 새 세대로 바뀜(단일 SQLite) | 409 | 팩을 다시 읽는다. 삭제가 끝나기 전에는 다시 보내도 실패한다 |
 | 이미 있는 행의 소유자를 읽을 수 없음(손상된 행, 읽기 실패) | 503 | 저장소를 확인한다. 요청은 고칠 것이 없다 |
 | 다른 팩이 소유한 id | 422 | 다른 id를 쓴다 |
+| `write.lock`을 얻지 못해 시작하지 못함(#1054) | 503과 `Retry-After` | 그 시간 뒤에 같은 요청을 다시 보낸다 |
 
 `POST /api/packs/{pack_id}/visibility`도 삭제 대기인 팩이면 같은 409다(#1009). 등록부의 행은 바뀌지 않는다.
+
+시작하지 못한 쓰기는 요청한 내용을 하나도 저장하지 않았다. 팩을 지정하지 않은 첫 쓰기는 기본 팩 행을 먼저 만들 수
+있고, 다시 보내면 그 팩을 쓴다. `POST /api/versions`와 단일 SQLite의 팩 공개 범위 변경도 같은 503이다. 잠금을 얻은
+뒤의 시한 초과는 저장한 뒤일 수 있으므로 503이 아니라 500이다. 다른 이름 있는 잠금을 쥔 채 기다린 작업도 같다.
 
 단일 SQLite의 노드 쓰기는 팩의 상태를 보기 전에 임베딩한다. 삭제 대기와 임베딩 실패가 겹치면 409가 아니라
 500이다. 두 경우 모두 저장하지 않는다.
@@ -1312,8 +1318,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   `IdentityUnverifiableError`)으로 가른다. 영수증이 나오기 전의 거부는 `stores`가 빈 객체다.
 - 실패 본문은 `{"detail": {"error": <고정 문구>, "stores": <저장소 상태>}}`다. 예외 문장은 싣지 않는다.
 - 빌더가 영수증 없이 예외로 끝나도 본문 모양은 같다. 그래프가 쓰기를 거부한 예외
-  (`GraphSchemaMigrationRequired`, `GraphWriteUnavailable`)는 503, 그 밖은 500이다. `write.lock`
-  대기가 끝나 시작하지 못한 쓰기도 500이며 `error: <오류 형>`이다. 원인은 운영 기록에 있다.
+  (`GraphSchemaMigrationRequired`, `GraphWriteUnavailable`)는 503, 그 밖은 500이다. 원인은 운영 기록에 있다.
 - 500은 저장되지 않았다는 뜻이 아니라 확인되지 않았다는 뜻이다. 커밋 뒤에 예외가 나면 행이 남을 수
   있다(#495). 같은 내용으로 다시 보내면 같은 결과가 된다.
 - 문법과 속성 오류, 이미 쓰인 id나 엣지에 다른 내용을 보낸 신원 충돌은 422다. 팩이 없으면 404, 남의
@@ -1322,7 +1327,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### 재현 명령
 
 ```bash
-.venv/bin/pytest tests/test_issue927_rest_write_status.py tests/test_issue948_rest_source_write_status.py -q
+.venv/bin/pytest tests/test_issue927_rest_write_status.py tests/test_issue948_rest_source_write_status.py \
+  tests/test_write_not_started.py -q
 ```
 
 ## 16. REST 요청 본문의 입력 오류 (#644, #678, #1010)
@@ -1361,7 +1367,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 ## 17. 질의 도중 읽기 범위가 줄어드는 경우 (#826)
 
-질의는 호출자가 읽을 수 있는 팩의 집합을 한 번 구하고, 그 집합으로 팩을 고르고 레그를 차례로 돌린다. 그 사이에 팩이 비공개로 바뀌거나 삭제되면 앞서 구한 집합은 낡는다. MCP `ontology_query`, REST `/api/query`, CLI `query`는 계산이 끝난 뒤 집합을 다시 구해 이 경우를 거른다. 코드는 `opencrab/services/settled_scope.py`의 `settle`이다.
+질의는 호출자가 읽을 수 있는 팩의 집합을 한 번 구하고, 그 집합으로 팩을 고르고 레그를 차례로 돌린다. 그 사이에 팩이 비공개로 바뀌거나 삭제되면 앞서 구한 집합은 낡는다. MCP `ontology_query`, REST `/api/query`, CLI `query`와 영향 분석(`ontology_impact`, `ontology_lever_simulate`, REST `/api/impact`. #1072)은 계산이 끝난 뒤 집합을 다시 구해 이 경우를 거른다. 코드는 `opencrab/services/settled_scope.py`의 `settle`이다.
 
 - 계산에 쓴 팩이 모두 남아 있으면 그 응답을 보낸다. 팩이 늘어난 것은 다시 계산할 이유가 아니다.
 - 하나라도 빠졌으면 응답을 버리고 새 집합으로 처음부터 다시 계산한다. 후보, BM25 통계와 캐시 키, pending 경고, 자동 선택, 표준 식별자가 모두 새 집합만 쓴다. 요청 팩만이 아니라 읽기 범위 전체를 비교한다. 자동 선택과 표준 식별자는 요청하지 않은 팩도 읽기 때문이다.
@@ -1374,6 +1380,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### 알려진 한계
 
 - 마지막 확인 뒤에 비공개가 된 팩은 그 응답에 남는다.
+- 계산하는 동안 비공개가 됐다가 다시 공개된 팩은 빠진 것으로 보이지 않는다. 그 사이에만 있던 행이 응답에 남을 수 있다.
 - 다섯 파일 배치와 판본을 설치하지 않은 PostgreSQL의 팩 삭제는 내용만 지우고 등록부 행을 남긴다. 삭제 직전에 읽은 행이 그 응답에 남을 수 있다. 호출자가 읽을 수 있는 팩이므로 권한은 어기지 않는다.
 - 다시 계산하면 노드 BM25의 검색 시 소진이 한 번 더 돈다. 남은 팩의 대기 키가 많으면 한 번만 계산한 질의보다 더 많은 행이 색인되어 결과에 들어올 수 있다. 첫 계산이 빠진 팩의 대기 키부터 소진했으면 그만큼 덜 색인된다. 어느 쪽이든 결과에는 남은 팩의 현재 행만 있고 pending 경고가 남은 양을 알린다.
 - `OPENCRAB_BM25_DB_INDEX=0`의 메모리 색인은 팩이 삭제된 뒤에도 뒤에서 다시 만들 때까지 앞서 만든 창을 쓴다. 다시 계산한 질의도 그 창을 쓴다. 빠진 팩의 행은 나오지 않지만, 창에서 밀려난 남은 팩의 행은 새 색인이 나올 때까지 빠진다.
@@ -1429,10 +1436,10 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### REST 읽기의 응답은 기록을 기다리지 않는다
 
 단일 SQLite 파일 배치에서 감사 행의 쓰기는 `write.lock`을 기다린다. 읽기 요청이 이 기록을 기다리면 다른
-프로세스의 큰 적재가 끝날 때까지 응답이 늦어진다. 그래서 `write.lock`을 쥐지 않은 요청(`/api/query`,
+프로세스의 큰 적재가 끝날 때까지 응답이 늦어진다. 그래서 `write.lock`을 쥐지 않은 요청(`/api/query`, `/api/impact`,
 `/api/manifest`, `/api/usage`, `/api/packs`, 팩 공개 범위 변경, `/api/versions`)은 기록을 프로세스 안의 대기열에
 넣고 바로 응답한다. 스레드 하나가 넣은 순서대로 쓴다. 응답은 기록 때문에 `write.lock`을 기다리지 않는다.
-세 배치가 같다. `/api/ingest`, `/api/impact`, `/api/nodes`, `/api/edges`는 전과 같이 쓰기와 같은 잠금 안에서
+세 배치가 같다. `/api/ingest`, `/api/nodes`, `/api/edges`는 전과 같이 쓰기와 같은 잠금 안에서
 기록하고 나서 응답한다.
 
 - 행의 `timestamp`는 저장한 시각이 아니라 요청이 기록을 넘긴 시각이다.

@@ -72,7 +72,7 @@ def _source(e: SearchEnv, source_id: str, text: str, node_id: str) -> None:
 def _call(e: SearchEnv, tool: str, who: Principal | None = None, **args: Any) -> dict[str, Any]:
     from opencrab.mcp import tools
 
-    context = {**e.context(), "builder": e.builder, "impact": ImpactEngine(e.graph, e.sql)}
+    context = {**e.context(), "builder": e.builder, "impact": ImpactEngine(e.graph)}
     e.monkeypatch.setattr(tools, "_get_context", lambda: context)
     with principal_scope(who or e.reader):
         return tools.dispatch_tool(tool, args)
@@ -326,9 +326,6 @@ def test_no_read_response_carries_the_id_of_another_user(env):
     assert answers["get_node"]["found"] and answers["list_nodes"]["nodes"] and answers["list_edges"]["edges"]
     assert answers["impact"]["affected_nodes"] and answers["rest_fallback"]["keyword_fallback"]
     assert answers["rest_nodes"]["nodes"] and answers["rest_impact"]["affected_nodes"]
-    # The stored record of the analysis stays as it was.
-    with env.sql._engine.connect() as conn:
-        assert env.user_id in conn.exec_driver_sql("SELECT impact_json FROM impact_records").scalar()
     for name, answer in answers.items():
         assert "error" not in answer, (name, answer)
         assert env.user_id not in json.dumps(answer, ensure_ascii=False, default=str), name

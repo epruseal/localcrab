@@ -531,13 +531,6 @@ class GraphStoreExtended(Protocol):
           - ``keyword_search`` (issue #139) on the 2 doc stores that
             implement it, separately (NOT shared via ``_sql_doc_base.py``):
             ``local_sql_doc_store.py`` and ``pg_doc_store.py``.
-          - ``sql_store.py``'s ``get_impacts`` (issue #139) -- a single
-            shared Local/PG class outside the graph/doc protocol surface
-            this module otherwise enumerates (it belongs to a different
-            subsystem: impact records, lever simulations, per that
-            module's own docstring). Included here as COVERED, not because this issue redefines that module's
-            domain, but because #139 explicitly names this method as a
-            target for the same ``limit <= 0 -> []`` contract.
           - Five scope-authorized variants that already carry this exact
             guard, unrelated to this round's changes: ``export_nodes_scoped``,
             ``export_edges_scoped``, ``find_by_relations_scoped``

@@ -23,7 +23,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from opencrab.common.json_walk import MAX_REQUEST_DEPTH, nested_deeper_than
-from opencrab.observability.error_origin import authored_text, type_or_action
+from opencrab.observability.error_origin import authored_text, request_error
 from opencrab.pack.write_gate import boundary_identity_violations
 
 if TYPE_CHECKING:
@@ -142,7 +142,8 @@ def tool(
     future handler performs a store mutation that a shared file's write
     lock is the only thing protecting, it must be `writes=True` regardless
     of how "read-shaped" the tool's name looks (this is exactly how #65 was
-    missed for ontology_impact/ontology_lever_simulate).
+    missed for ontology_impact/ontology_lever_simulate, which wrote a row
+    until #1072).
 
     `access` (#150) is required and keyword-only with NO default: a missing
     value fails the call with ``TypeError`` before ``deco`` even runs, i.e.
@@ -428,6 +429,7 @@ def safe_tool_error(source: str, exc: Exception) -> str:
     Python identifier this codebase defines or imports, never user data) --
     never ``str(exc)`` or ``repr(exc)``. The one exception is
     ``OperatorActionError``: its text is a constant of this codebase (#947).
+    ``NotStartedError`` adds such a constant too (#1054).
 
     Full detail (`str(exc)`, traceback) goes to the operator-only log
     channel, not the response. This is a log-sink trust boundary: whatever
@@ -444,7 +446,7 @@ def safe_tool_error(source: str, exc: Exception) -> str:
     degrades this call to "no operator log line" but never to "no
     response" or "unsafe response".
     """
-    safe_message = f"{source} failed ({type_or_action(exc)})"
+    safe_message = f"{source} failed ({request_error(exc)})"
     try:
         logger.error("%s failed: %s: %s", source, type(exc).__name__, exc, exc_info=True)
     except Exception:  # noqa: BLE001

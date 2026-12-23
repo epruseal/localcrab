@@ -43,7 +43,7 @@
 | MINOR | 호환되는 기능을 더한다. 기본이 꺼진 새 배치를 더하는 것도 여기에 든다 |
 | PATCH | 호환되는 결함 수정만 한다 |
 
-1.0.0은 위 다섯 범위를 공개 API로 선언한 첫 버전이다(SemVer 5항). 이후 공개 API를 지우거나 호환되지 않게 바꾸는 변경은 MAJOR다. 지우기 전에는 MINOR에서 폐기를 예고하고 다음 MAJOR에서 지운다(SemVer 7항). 2.0.0의 저장소 백엔드 제거(#773)와 `ontology_manifest`의 `rebac` 제거(#1083)는 이 예고를 거치지 않은 예외다. 옛 데이터가 있는 설정은 시작할 때 거부하고 [8절](#8-지운-백엔드에서-sqlite로)로 안내한다.
+1.0.0은 위 다섯 범위를 공개 API로 선언한 첫 버전이다(SemVer 5항). 이후 공개 API를 지우거나 호환되지 않게 바꾸는 변경은 MAJOR다. 지우기 전에는 MINOR에서 폐기를 예고하고 다음 MAJOR에서 지운다(SemVer 7항). 2.0.0의 저장소 백엔드 제거(#773), `ontology_manifest`의 `rebac` 제거(#1083), `ontology_lever_simulate`의 `confidence` 제거(#1072)는 이 예고를 거치지 않은 예외다. 옛 데이터가 있는 설정은 시작할 때 거부하고 [8절](#8-지운-백엔드에서-sqlite로)로 안내한다.
 
 버전을 정하는 변경은 아래 위치를 한 번에 맞춘다. 맞는지는 이 명령으로 센다.
 
@@ -532,6 +532,8 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 응답 값 | `GET /api/status`의 `storage_mode`가 내던 `local` | `sqlite`. 설정에 옛 이름을 적어도 `sqlite`를 낸다. 이 값을 비교하는 호출자는 함께 고친다 |
 | 파이썬 설정 값 | `get_settings().storage_mode`의 `local` | `sqlite`. `settings.is_local`은 그대로다 |
 | 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
+| 파이썬 인자와 함수 | `ImpactEngine(sql=)`, `SQLStore`의 `save_impact`, `get_impacts`, `save_simulation` | `ImpactEngine(graph)`. 분석은 저장하지 않는다(#1072) |
+| 응답 키 | `ontology_lever_simulate`의 `confidence` | 없음. 준 크기만으로 만든 수였고 근거가 없었다(#1072) |
 | 응답 키 | `ontology_manifest`, `GET /api/manifest`, `opencrab manifest --json-output`의 `rebac`. `opencrab manifest`가 그리던 ReBAC 칸 | 없음. 이 설정을 적용하던 입구가 없었다(#1083). 읽을 수 있는 팩은 준비가 끝난(`ready`) 팩 가운데 자기 것과 공개된 것이다 |
 | 파이썬 모듈 | `opencrab.ontology`의 `rebac`, `identity`, `canonicalize`. `opencrab.execution`의 `approvals`, `workflow`, `action_registry`. `opencrab.grammar.glossary`. `SQLStore`의 정책 함수와 `HybridQuery.query(subject_id=)` | 없음. 제품이 부르지 않던 코드다(#1083). 이미 있는 표와 행은 지우지 않는다. `rebac_policies` 표는 새 저장소에도 계속 만든다 |
 
@@ -570,8 +572,11 @@ opencrab status
 | 삭제 대기이거나 쓰는 동안 새 세대로 바뀐 팩의 쓰기 | 200과 영수증. 저장소 상태만 실패를 알렸다. 기본 팩이 삭제 대기인 원문은 500 | 409. `detail`은 `error`와 `stores`가 있는 객체다 |
 | 삭제 대기인 팩의 공개 범위 변경 | 500. 본문이 없다 | 409. `detail`은 `error`와 `stores`가 있는 객체다 |
 | 소유자를 읽을 수 없는 id의 쓰기 | 422. `detail`은 문자열이다 | 503. `detail`은 `error`와 `stores`가 있는 객체다 |
+| `write.lock`을 얻지 못해 시작하지 못한 쓰기(#1054) | 500 | 503과 `Retry-After`. `detail.error`가 다시 보내라고 알린다. `/api/versions`는 `detail.detail`이 알린다 |
 
-첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 소유자를 읽을 수 없는 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다.
+첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 소유자를 읽을 수 없는 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다. `Retry-After`가 있는 503은 그 시간 뒤에 같은 요청을 다시 보내면 된다.
+
+`POST /api/impact`의 응답은 아래 `ontology_impact`와 같이 바뀐다. 계산하는 동안 읽을 수 있는 팩이 계속 줄면 503이고 `detail.error`가 `read_scope_changed`다.
 
 ### MCP 호출자가 확인할 것
 
@@ -580,12 +585,22 @@ opencrab status
 - `pack_ingest`의 partial 결과에 `refused`가 더 있을 수 있다. `retryable`과 `reject_codes`는 그대로다.
 - `ontology_add_edge`와 `pack_ingest`의 엣지 식별 충돌은 예외 형 이름 대신 `edge identity conflict: (<출발 id>, <관계>, <도착 id>)`를 담아 알린다(#993). 형 이름으로 충돌을 가리던 코드는 이 문구를 본다.
 - `tools/list`와 `include_schema` 없는 `tool_search`의 `description`은 짧은 글이다(#531). 전체 글은 `tool_search(query="<도구 이름>", include_schema=true, limit=1)`이 같은 키로 돌려준다. 도구, 인자, 응답의 키는 그대로다. [도구 카탈로그 문서](mcp-tool-catalog.md#짧은-목록과-상세-조회-531)에 있다.
+- `ontology_impact`와 `ontology_lever_simulate`는 읽기만 한다(#1072). 부를 때마다 행 하나를 저장하던 것을 없앴고, 서버가 저장소를 연 뒤에는 `write.lock`을 기다리지 않는다. 저장소를 여는 첫 호출은 다른 읽기 도구와 같이 기다릴 수 있다. 응답에 `found`가 더 있다. 읽을 수 있는 팩에 노드가 없으면 `false`이고 영향 분류와 예측이 비어 있다. 1.4.0은 없는 노드에도 분류를 채워 답했다. 응답 키의 뜻은 [도구 카탈로그 문서](mcp-tool-catalog.md#분석-도구의-답-1072)에 있다.
+- `write.lock`을 얻지 못한 쓰기 도구의 오류는 `WriteLockBusyError`이고 `the write did not start; send it again`을 담는다(#1054). 예전에는 `TimeoutError`였다. 이 형 이름으로 가리던 코드는 새 이름을 본다.
 - `ontology_get_node`의 응답에 `node`가 없다(#1068). 같은 내용인 `properties`를 읽는다.
 - 팩을 정하지 않은 `ontology_query`의 `pack_filter.pack_ids`는 `null`이고 `pack_count`와 `scope: "all_readable"`이 있다(#1068). 목록이 필요하면 `content_pack_list`를 부른다. 팩을 정한 질의, REST와 CLI는 그대로다.
 - 읽기 응답의 노드, 엣지, 결과의 `metadata`에 `owner_id`와 `user_id`가 없다(#1068). REST의 `/api/query`, `/api/nodes`, `/api/impact`도 같다. 소유 여부는 `content_pack_list`의 `is_owner`로 본다.
 - REST `/api/ingest`가 `source_id` 없는 요청에 만드는 id는 `src-`로 시작하고 사용자 id를 담지 않는다(#1068). id에서 사용자를 읽던 코드는 응답의 `source_id`를 자기 기록에 남겨 쓴다. 전에 만든 id는 그대로다.
 - 노드가 맞은 질의 결과의 `text`는 색인용 글이 아니라 본문 속성과 나머지 속성을 줄바꿈으로 이은 글이다(#1068). 이 글에서 속성을 가려내던 코드는 `ontology_get_node`의 `properties`를 읽는다. 노드 형과 공간은 적지 않으므로 MCP에서는 `canonical`로, REST와 CLI에서는 노드를 읽어 안다. 규칙은 [ARCHITECTURE 11절](ARCHITECTURE.md#11-질의-응답-크기-처리-511)에 있다. 이 글이 잘리면 `truncation.full_text_tool`이 `ontology_get_node`다. 전에는 `full_text_unavailable`이었다.
 - `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
+
+### 저장된 분석 기록
+
+`impact_records`와 `lever_simulations` 표와 이미 있는 행은 그대로 둔다. 이 행을 읽는 제품 코드는 없다. `impact_records`의 행에는 분석할 때 본 이웃 노드 속성의 사본이 있으므로, 그 노드를 지워도 사본은 남는다. 남기지 않으려면 백업한 뒤 서비스를 멈추고 다음 SQL을 실행한다. 표는 지우지 않는다.
+
+```sql
+DELETE FROM impact_records; DELETE FROM lever_simulations;
+```
 
 ## 15. 원문 변경 기록과 옛 코드로 되돌리기
 

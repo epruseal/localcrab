@@ -141,7 +141,7 @@ def mcp_local_ctx(local_stores, builder, local_principal):
         "docs": local_stores["docs"],
         "sql": s,
         "builder": builder,
-        "impact": ImpactEngine(g, s),
+        "impact": ImpactEngine(g),
         "hybrid": hybrid,
         "billing": BillingHooks(s),
     }

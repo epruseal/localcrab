@@ -82,7 +82,7 @@ def _ctx(env):
 
     return {"graph": env.graph, "vector": env.vec, "docs": env.docs, "sql": env.sql,
             "hybrid": MagicMock(), "billing": MagicMock(),
-            "impact": ImpactEngine(env.graph, env.sql)}
+            "impact": ImpactEngine(env.graph)}
 
 
 def _call(env, tool, **kw):
@@ -216,7 +216,10 @@ def test_relation_lookups_and_lever_simulation_skip_revisions(env, world):
     target_in = env.graph.find_by_relations_scoped(TARGET, rels, [PACK], "in", 20)
     assert target_in == []
     assert env.graph.find_by_relations(TARGET, rels, "in", 20) == []
-    sim = _call(env, "ontology_lever_simulate", lever_id="plain-a", direction="raises", magnitude=0.5)
+    env.seed_node("plain-lever", space="lever", node_type="Lever")
+    _seed_edge(env, "plain-lever", "raises", "plain-b", from_type="Lever")
+    _seed_edge(env, "plain-lever", "raises", world["current"], from_type="Lever")
+    sim = _call(env, "ontology_lever_simulate", lever_id="plain-lever", direction="raises", magnitude=0.5)
     assert [o["node_id"] for o in sim["predicted_outcome_changes"]] == ["plain-b"]
 
 

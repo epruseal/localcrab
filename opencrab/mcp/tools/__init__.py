@@ -132,14 +132,14 @@ def _write_lock(purpose: str | None = None, timeout: float | None = None):
     a part of that bound (``_planned_write_lock``).
     """
     from opencrab.config import get_settings
-    from opencrab.locking import default_lock_wait_timeout, write_lock
+    from opencrab.locking import WriteLockBusyError, default_lock_wait_timeout, write_lock
     from opencrab.stores.factory import hold_single_file
 
     if timeout is None:
         timeout = default_lock_wait_timeout()
     started = monotonic()
     if not _context_init_lock.acquire(timeout=timeout):
-        raise TimeoutError("write.lock entry timed out at context initialisation lock")
+        raise WriteLockBusyError("write.lock entry timed out at context initialisation lock")
     try:
         remaining = max(0.0, timeout - (monotonic() - started))
         with hold_single_file(get_settings()), write_lock(
@@ -437,7 +437,7 @@ def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
     from opencrab.ontology.query import HybridQuery
 
     builder = OntologyBuilder(graph, docs, sql, vec=vector)
-    impact = ImpactEngine(graph, sql)
+    impact = ImpactEngine(graph)
     hybrid = HybridQuery(vector, graph, doc_store=docs)
 
     # Phase 5: billing hooks
@@ -581,8 +581,8 @@ dispatch_tool = _registry_dispatch_tool
 # *Derived* from each handler's `@tool(..., writes=True)` declaration (see
 # _registry.tool) rather than hand-copied here. Issue #65: a hand-maintained
 # WRITE_TOOLS set silently missed ontology_impact / ontology_lever_simulate,
-# which persist rows via save_impact/save_simulation, so dispatch_tool never
-# locked around them. Deriving it means a future write handler that forgets
+# which wrote a row until #1072, so dispatch_tool never locked around them.
+# Deriving it means a future write handler that forgets
 # `writes=True` fails the registry contract test instead of silently
 # bypassing the lock.
 #

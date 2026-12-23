@@ -347,7 +347,7 @@ def test_mcp_transport_lock_timeout(env, busy_write_lock, caplog, modern):
         assert result["isError"] is True
     out = json.loads(result["content"][0]["text"])
     assert out == {"error": "version_write_failed", "item": None, "version_id": None,
-                   "detail": "version write failed (TimeoutError)"}
+                   "detail": "version write failed (WriteLockBusyError: the write did not start; send it again)"}
     assert env.scalar("SELECT last_seq FROM record_clock") == 0
     assert SECRET not in caplog.text and "Traceback" not in caplog.text and "write.lock" not in caplog.text
 
@@ -357,9 +357,9 @@ def test_rest_transport_lock_timeout(env, rest, busy_write_lock, caplog):
 
     client = TestClient(rest.api.app, raise_server_exceptions=False)
     response = client.post("/api/versions", json=batch(law_item()), headers=rest.headers)
-    assert response.status_code == 500
+    assert (response.status_code, response.headers["Retry-After"]) == (503, "5")
     assert response.json()["detail"] == {"error": "version_write_failed", "item": None, "version_id": None,
-                                         "detail": "version write failed (TimeoutError)"}
+                                         "detail": "version write failed (WriteLockBusyError: the write did not start; send it again)"}
     assert env.scalar("SELECT last_seq FROM record_clock") == 0
     assert SECRET not in caplog.text and "Traceback" not in caplog.text and "write.lock" not in caplog.text
 

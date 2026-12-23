@@ -543,19 +543,18 @@ def ontology_query(
         },
     },
     details=(
-        "Analyse the I1–I7 impact of a change to a node. affected_nodes lists at most 20 "
+        "Analyse the I1–I7 impact of a change to a node. found is false when no node that "
+        "you can read has this id; then there are no impacts. "
+        "affected_nodes lists at most 20 "
         "neighbours; affected_nodes_truncated is true when more exist. affected_spaces and "
         "the triggered impacts come from the first 50 neighbours, so a space can come from "
         "a neighbour that is not listed; affected_spaces_truncated is true when more than "
         "50 exist. graph_error means that the graph could not be read, so empty lists do "
-        "not mean that nothing is affected."
+        "not mean that nothing is affected; found is null when the node itself could not "
+        "be read."
     ),
     order=7,
-    # #65: analyse() persists a row via ImpactEngine -> save_impact() (SQL
-    # INSERT into impact_records), so this "analysis" tool must be lock-covered
-    # like any other write despite its read-shaped name.
-    access=AccessTier.WRITE,
-    writes=True,
+    access=AccessTier.READ,
 )
 def ontology_impact(
     node_id: str,
@@ -576,15 +575,17 @@ def ontology_impact(
         relationship_add, relationship_remove, bulk_import.
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
+    from opencrab.services.settled_scope import settle
+    from opencrab.versions.coords import ReadError
 
     ctx = _get_context()
     try:
-        result = ctx["impact"].analyse(
-            node_id=node_id,
-            change_type=change_type,
-            pack_ids=sorted(_current_read_scope(ctx)),
-        )
-        return result.public_dict()
+        # #1072: several reads without a lock, so a pack can leave the scope between them.
+        return settle(lambda: _current_read_scope(ctx), lambda scope: ctx["impact"].analyse(
+            node_id=node_id, change_type=change_type, pack_ids=sorted(scope),
+        )).to_dict()
+    except ReadError as exc:
+        return exc.payload()
     except Exception as exc:
         logger.error("ontology_impact failed: %s", exc)
         return {"error": safe_tool_error("ontology_impact", exc)}
@@ -614,16 +615,20 @@ def ontology_impact(
         },
     },
     details=(
-        "Simulate downstream outcome changes from a lever movement. Lists at most 20 outcome "
+        "Simulate downstream outcome changes from a lever movement. found is false when no "
+        "node that you can read has this id. is_lever is false when the node is not a "
+        "lever; node_type tells what it is. Both have no prediction. predicted_delta "
+        "multiplies magnitude by a fixed factor of the direction and one of the relation "
+        "(raises 1, lowers -1, optimizes 0.8, stabilizes 0): it gives a direction and a "
+        "relative size, not a measured value. name is null when a node has no name, title or label. "
+        "Lists at most 20 outcome "
         "relations and 10 concepts, ordered by relation and node id; "
         "predicted_outcome_changes_truncated and affected_concepts_truncated are true when "
-        "more exist. graph_error means that the graph could not be read."
+        "more exist. graph_error means that the graph could not be read; found is null when "
+        "the lever itself could not be read."
     ),
     order=8,
-    # #65: lever_simulate() persists a row via ImpactEngine -> save_simulation()
-    # (SQL INSERT into lever_simulations); same rationale as ontology_impact above.
-    access=AccessTier.WRITE,
-    writes=True,
+    access=AccessTier.READ,
 )
 def ontology_lever_simulate(
     lever_id: str,
@@ -646,15 +651,17 @@ def ontology_lever_simulate(
         Strength of the lever movement (recommended 0.0–1.0).
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
+    from opencrab.services.settled_scope import settle
+    from opencrab.versions.coords import ReadError
 
     ctx = _get_context()
     try:
-        return ctx["impact"].lever_simulate(
-            lever_id=lever_id,
-            direction=direction,
-            magnitude=float(magnitude),
-            pack_ids=sorted(_current_read_scope(ctx)),
-        )
+        # #1072: see ontology_impact.
+        return settle(lambda: _current_read_scope(ctx), lambda scope: ctx["impact"].lever_simulate(
+            lever_id=lever_id, direction=direction, magnitude=float(magnitude), pack_ids=sorted(scope),
+        ))
+    except ReadError as exc:
+        return exc.payload()
     except ValueError as exc:
         return {"error": client_error_text("ontology_lever_simulate", exc)}
     except Exception as exc:

@@ -293,8 +293,10 @@ def test_a_refused_write_has_the_same_body(
         raise error(SECRET)
 
     monkeypatch.setattr(either.graph, method, refuse)
-    stores = _assert_refused(either, either.post(path, body), code)
+    response = either.post(path, body)
+    stores = _assert_refused(either, response, code)
     assert stores["graph"] == graph_status
+    assert "retry-after" not in response.headers  # only a write that did not start (#1054)
     assert not either.has_node() and not either.has_edge()
     assert logged in caplog.text
 

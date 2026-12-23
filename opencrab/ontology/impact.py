@@ -24,7 +24,6 @@ from typing import Any
 from opencrab.grammar.manifest import IMPACT_CATEGORIES, space_for_node_type
 from opencrab.pack.write_gate import public_properties
 from opencrab.stores._graph_protocol import GraphStoreExtended
-from opencrab.stores.sql_store import SQLStore
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +35,27 @@ OUTCOME_CAP = 20
 CONCEPT_CAP = 10
 
 _GRAPH_UNAVAILABLE = "graph store is unavailable"
+
+# A node that is absent and a node outside the read scope get the same text (#143
+# invariant 7).
+_NOT_FOUND = "Node '{}' was not found in the packs that you can read."
+_NOT_READ = "Node '{}' could not be read, so it is unknown whether it exists."
+
+
+def _node_space(node: dict[str, Any]) -> str | None:
+    return node.get("space") or space_for_node_type(node.get("node_type") or "")
+
+
+def _node_name(props: dict[str, Any]) -> str | None:
+    """The first of ``name``, ``title`` and ``label`` that has text, in the order in
+    which the text of a search result has them. None when the node has no name.
+    A loader can store the id as the name of a node without one. That is not a name."""
+    node_id = str(props.get("id") or "").strip()
+    for key in ("name", "title", "label"):
+        value = props.get(key)
+        if isinstance(value, str | int | float) and str(value).strip() not in ("", node_id):
+            return str(value)
+    return None
 
 
 def _graph_read_failed(what: str, exc: Exception) -> str:
@@ -49,13 +69,15 @@ def _graph_read_failed(what: str, exc: Exception) -> str:
 class ImpactResult:
     """Structured result of an impact analysis.
 
-    ``to_dict`` leaves the last three fields out when they say nothing, so a
-    complete result has the same keys as before (#994)."""
+    ``found`` is None when the node lookup failed. Without a node there are no impact
+    categories (#1072). ``to_dict`` leaves the last three fields out when they say
+    nothing (#994)."""
 
     node_id: str
     change_type: str
     space: str | None
     node_type: str | None
+    found: bool | None = None
     triggered: list[dict[str, Any]] = field(default_factory=list)
     affected_nodes: list[dict[str, Any]] = field(default_factory=list)
     affected_spaces: list[str] = field(default_factory=list)
@@ -65,13 +87,16 @@ class ImpactResult:
     graph_error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        """The response. The nodes do not show their owner (#1068)."""
+        nodes = [{**n, "properties": public_properties(n.get("properties") or {})} for n in self.affected_nodes]
         body = {
             "node_id": self.node_id,
             "change_type": self.change_type,
+            "found": self.found,
             "space": self.space,
             "node_type": self.node_type,
             "triggered_impacts": self.triggered,
-            "affected_nodes": self.affected_nodes,
+            "affected_nodes": nodes,
             "affected_spaces": self.affected_spaces,
             "summary": self.summary,
         }
@@ -79,11 +104,6 @@ class ImpactResult:
             if getattr(self, name):
                 body[name] = getattr(self, name)
         return body
-
-    def public_dict(self) -> dict[str, Any]:
-        """The response of a read. ``to_dict`` is the stored record and keeps the owner (#1068)."""
-        nodes = [{**n, "properties": public_properties(n.get("properties") or {})} for n in self.affected_nodes]
-        return {**self.to_dict(), "affected_nodes": nodes}
 
 
 # Map: space → set of impact category IDs always triggered
@@ -111,21 +131,23 @@ _CHANGE_TYPE_IMPACTS: dict[str, list[str]] = {
 }
 
 
-class _LeverOutOfScopeError(Exception):
-    """Internal control-flow signal: the lever is outside the read scope.
-
-    Raised and caught inside ``lever_simulate`` only. Its whole job is to
-    reach the same empty-result state an unknown lever_id reaches, without a
-    parallel branch that could later be given different behaviour.
-    """
-
-
 class ImpactEngine:
-    """Analyses the blast radius of ontology changes."""
+    """Analyses the blast radius of ontology changes. It only reads (#1072)."""
 
-    def __init__(self, graph: GraphStoreExtended, sql: SQLStore) -> None:
+    def __init__(self, graph: GraphStoreExtended) -> None:
         self._graph = graph
-        self._sql = sql
+
+    def _find(self, node_id: str, pack_ids: list[str], what: str) -> tuple[dict[str, Any] | None, str]:
+        """The node in the read scope and the ``graph_error`` text of a failed lookup.
+
+        #147: the scoped lookup, not ``get_node_by_id`` plus a check afterwards. The
+        store query applies the pack predicate before its result limit."""
+        if not self._graph.available:
+            return None, _GRAPH_UNAVAILABLE
+        try:
+            return self._graph.get_node_by_id_scoped(node_id, pack_ids), ""
+        except Exception as exc:
+            return None, _graph_read_failed(what, exc)
 
     def analyse(
         self,
@@ -154,16 +176,17 @@ class ImpactEngine:
             that does not exist produces, apart from the node_id echoed
             back -- the caller's own input, which tells them nothing they
             did not supply (#143 invariant 7). That
-            falls out of the two lookups rather than from a special branch:
-            ``get_node_by_id_scoped`` returns None for both, and
-            ``find_neighbors`` returns [] for both (its anchor must pass the
-            same pack filter). A dedicated "not permitted" branch would be a
-            second code path free to drift from the "not found" one -- and
-            drift here is exactly how existence leaks back in.
+            falls out of the lookup rather than from a special branch:
+            ``get_node_by_id_scoped`` returns None for both. A dedicated "not
+            permitted" branch would be a second code path free to drift from
+            the "not found" one -- and drift here is exactly how existence
+            leaks back in.
 
         Returns
         -------
         ImpactResult
+            ``found`` tells whether the node is in the scope. When it is not, the result
+            has no categories and no neighbours.
             ``affected_nodes`` holds at most ``AFFECTED_NODE_CAP`` neighbours.
             ``affected_spaces`` and the triggered categories come from the first
             ``NEIGHBOUR_CAP`` neighbours, so a space can come from a neighbour that is
@@ -178,23 +201,14 @@ class ImpactEngine:
             node_type=None,
         )
 
-        # --- Discover node space and type ---
-        if self._graph.available:
-            try:
-                # #147: the scoped lookup, not get_node_by_id plus a Python
-                # check afterwards. The pack predicate has to run in the
-                # store query before its result limit is applied.
-                node = self._graph.get_node_by_id_scoped(node_id, pack_ids)
-                if node:
-                    result.node_type = node.get("node_type")
-                    result.space = (
-                        node.get("space")
-                        or space_for_node_type(result.node_type or "")
-                    )
-            except Exception as exc:
-                result.graph_error = _graph_read_failed("Impact engine: node lookup", exc)
-        else:
-            result.graph_error = _GRAPH_UNAVAILABLE
+        node, result.graph_error = self._find(node_id, pack_ids, "Impact engine: node lookup")
+        if node is None:
+            result.found = None if result.graph_error else False
+            result.summary = (_NOT_READ if result.graph_error else _NOT_FOUND).format(node_id)
+            return result
+        result.found = True
+        result.node_type = node.get("node_type")
+        result.space = _node_space(node)
 
         # --- Triggered impact categories ---
         triggered_ids: set[str] = set()
@@ -215,50 +229,49 @@ class ImpactEngine:
         ]
 
         # --- Affected neighbouring nodes ---
-        if self._graph.available:
-            try:
-                neighbours = self._graph.find_neighbors(
-                    node_id=node_id,
-                    direction="both",
-                    depth=depth,
-                    limit=NEIGHBOUR_CAP + 1,
-                    pack_ids=pack_ids,
-                    include_unpackaged=False,
-                )
-                result.affected_nodes_truncated = len(neighbours) > AFFECTED_NODE_CAP
-                result.affected_spaces_truncated = len(neighbours) > NEIGHBOUR_CAP
-                neighbours = neighbours[:NEIGHBOUR_CAP]
-                result.affected_nodes = neighbours[:AFFECTED_NODE_CAP]
+        try:
+            neighbours = self._graph.find_neighbors(
+                node_id=node_id,
+                direction="both",
+                depth=depth,
+                limit=NEIGHBOUR_CAP + 1,
+                pack_ids=pack_ids,
+                include_unpackaged=False,
+            )
+            result.affected_nodes_truncated = len(neighbours) > AFFECTED_NODE_CAP
+            result.affected_spaces_truncated = len(neighbours) > NEIGHBOUR_CAP
+            neighbours = neighbours[:NEIGHBOUR_CAP]
+            result.affected_nodes = neighbours[:AFFECTED_NODE_CAP]
 
-                # Collect affected spaces
-                affected_spaces: set[str] = set()
-                if result.space:
-                    affected_spaces.add(result.space)
-                for n in neighbours:
-                    ns = n.get("properties", {}).get("space")
-                    if ns:
-                        affected_spaces.add(ns)
-                    # Infer from label
-                    for lbl in n.get("labels", []):
-                        inferred = space_for_node_type(lbl)
-                        if inferred:
-                            affected_spaces.add(inferred)
-                result.affected_spaces = sorted(affected_spaces)
+            # Collect affected spaces
+            affected_spaces: set[str] = set()
+            if result.space:
+                affected_spaces.add(result.space)
+            for n in neighbours:
+                ns = n.get("properties", {}).get("space")
+                if ns:
+                    affected_spaces.add(ns)
+                # Infer from label
+                for lbl in n.get("labels", []):
+                    inferred = space_for_node_type(lbl)
+                    if inferred:
+                        affected_spaces.add(inferred)
+            result.affected_spaces = sorted(affected_spaces)
 
-                # If cross-space effects exist, trigger I3 and I7
-                if len(result.affected_spaces) > 1:
-                    if not any(t["id"] == "I3" for t in result.triggered):
-                        i3 = next((c for c in IMPACT_CATEGORIES if c["id"] == "I3"), None)
-                        if i3:
-                            result.triggered.append(i3)
-                    # Downstream systems if lever or outcome space involved
-                    if any(s in result.affected_spaces for s in ("lever", "outcome")):
-                        if not any(t["id"] == "I7" for t in result.triggered):
-                            i7 = next((c for c in IMPACT_CATEGORIES if c["id"] == "I7"), None)
-                            if i7:
-                                result.triggered.append(i7)
-            except Exception as exc:
-                result.graph_error = _graph_read_failed("Impact engine: neighbor traversal", exc)
+            # If cross-space effects exist, trigger I3 and I7
+            if len(result.affected_spaces) > 1:
+                if not any(t["id"] == "I3" for t in result.triggered):
+                    i3 = next((c for c in IMPACT_CATEGORIES if c["id"] == "I3"), None)
+                    if i3:
+                        result.triggered.append(i3)
+                # Downstream systems if lever or outcome space involved
+                if any(s in result.affected_spaces for s in ("lever", "outcome")):
+                    if not any(t["id"] == "I7" for t in result.triggered):
+                        i7 = next((c for c in IMPACT_CATEGORIES if c["id"] == "I7"), None)
+                        if i7:
+                            result.triggered.append(i7)
+        except Exception as exc:
+            result.graph_error = _graph_read_failed("Impact engine: neighbor traversal", exc)
 
         # --- Build summary ---
         cat_names = [t["name"] for t in result.triggered]
@@ -268,13 +281,6 @@ class ImpactEngine:
             f"(space={result.space or 'unknown'}) triggers: {', '.join(cat_names)}. "
             f"Affected spaces: {', '.join(result.affected_spaces) or no_spaces}."
         )
-
-        # --- Persist to SQL ---
-        if self._sql.available:
-            try:
-                self._sql.save_impact(node_id, change_type, result.to_dict())
-            except Exception as exc:
-                logger.debug("Impact engine: SQL persist error: %s", exc)
 
         return result
 
@@ -299,8 +305,8 @@ class ImpactEngine:
             Numeric strength of the lever action (0.0–1.0 scale recommended).
         pack_ids:
             REQUIRED (#147). The caller's readable pack scope. A lever
-            outside it is treated as absent, producing the same empty
-            outcome/concept lists an unknown lever_id produces.
+            outside it is treated as absent: ``found`` is false and the lists
+            are empty, the same as for an unknown lever_id.
 
             Relations are read through ``find_by_relations_scoped``,
             which constrains the anchor, the other endpoint AND the edge
@@ -316,6 +322,11 @@ class ImpactEngine:
         ``predicted_outcome_changes_truncated`` and ``affected_concepts_truncated`` are
         present and true when more exist in the scope. ``graph_error`` is present when
         the graph could not be read (#994).
+
+        ``found`` is None when the lookup of the node failed. ``is_lever`` is false for a
+        node outside the lever space, and then there is no prediction (#1072). It is None
+        when the space of the node is unknown; its relations still give a prediction.
+        ``predicted_delta`` gives a direction and a relative size, not a measured value.
         """
         valid_directions = {"raises", "lowers", "stabilizes", "optimizes"}
         if direction not in valid_directions:
@@ -328,17 +339,16 @@ class ImpactEngine:
         concepts: list[dict[str, Any]] = []
         notes: dict[str, Any] = {}
 
-        if not self._graph.available:
-            notes["graph_error"] = _GRAPH_UNAVAILABLE
-        else:
-            try:
-                # #147: gate on the anchor first. An unreadable lever must
-                # look exactly like an absent one, and an absent one reaches
-                # the same empty lists by returning no relations.
-                anchor = self._graph.get_node_by_id_scoped(lever_id, pack_ids)
-                if anchor is None:
-                    raise _LeverOutOfScopeError
+        lever, graph_error = self._find(lever_id, pack_ids, "Lever simulation: lever lookup")
+        if graph_error:
+            notes["graph_error"] = graph_error
+        node_type = lever.get("node_type") if lever else None
+        # None: no node, or a node without a space whose type the base grammar does not have.
+        space = _node_space(lever) if lever else None
+        is_lever = space == "lever" if space else None
 
+        if lever and is_lever is not False:
+            try:
                 # Outcome 탐색: lever → (raises|lowers|stabilizes|optimizes) → outcome
                 _lever_relations = ["raises", "lowers", "stabilizes", "optimizes"]
                 rows = self._graph.find_by_relations_scoped(
@@ -352,6 +362,7 @@ class ImpactEngine:
                     outcomes.append({
                         "node_id": props.get("id", "?"),
                         "node_type": r.get("node_type") or (r.get("labels") or ["Outcome"])[0],
+                        "name": _node_name(props),
                         "relation": rel,
                         "predicted_delta": _predict_delta(direction, rel, magnitude),
                     })
@@ -367,37 +378,34 @@ class ImpactEngine:
                     concepts.append({
                         "node_id": props.get("id", "?"),
                         "node_type": r.get("node_type") or (r.get("labels") or ["Concept"])[0],
+                        "name": _node_name(props),
                     })
-            except _LeverOutOfScopeError:
-                # Not an error: the lever is not readable, so it has no
-                # readable relations. Same state as an unknown lever_id.
-                pass
             except Exception as exc:
                 notes["graph_error"] = _graph_read_failed("Lever simulation: graph query", exc)
 
-        sim_result: dict[str, Any] = {
+        if lever is None:
+            note = (_NOT_READ if graph_error else _NOT_FOUND).format(lever_id)
+        elif is_lever is False:
+            note = f"Node '{lever_id}' is a node of type {node_type}, not a lever. There is no prediction."
+        elif is_lever is None:
+            note = (f"Node '{lever_id}' of type {node_type} has no space, so it is unknown whether it is a lever. "
+                    "The prediction comes from its relations.")
+        else:
+            note = f"Lever '{lever_id}' moved in direction '{direction}' with magnitude {magnitude:.2f}."
+
+        return {
             "lever_id": lever_id,
             "direction": direction,
             "magnitude": magnitude,
+            "found": None if graph_error else lever is not None,
+            "node_type": node_type,
+            "is_lever": is_lever,
             "predicted_outcome_changes": outcomes,
             "affected_concepts": concepts,
-            "impact_categories": ["I5", "I7"],
-            "confidence": min(0.95, 0.5 + magnitude * 0.45),
-            "note": (
-                f"Lever '{lever_id}' moved in direction '{direction}' "
-                f"with magnitude {magnitude:.2f}."
-            ),
+            "impact_categories": ["I5", "I7"] if lever and is_lever is not False else [],
+            "note": note,
             **notes,
         }
-
-        # Persist
-        if self._sql.available:
-            try:
-                self._sql.save_simulation(lever_id, direction, magnitude, sim_result)
-            except Exception as exc:
-                logger.debug("Lever simulation SQL persist error: %s", exc)
-
-        return sim_result
 
 
 # ---------------------------------------------------------------------------

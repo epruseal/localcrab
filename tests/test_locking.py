@@ -473,7 +473,8 @@ def test_dispatch_timeout_error_excludes_holder_info_at_modern_boundary(
                 {"name": "ontology_add_node", "arguments": _ADD_NODE_ARGUMENTS}
             )
     text = response["content"][0]["text"]
-    assert json.loads(text) == {"error": "ontology_add_node failed (TimeoutError)"}
+    assert json.loads(text) == {
+        "error": "ontology_add_node failed (WriteLockBusyError: the write did not start; send it again)"}
     assert "pid=" not in text
     warning_text = " ".join(r.getMessage() for r in caplog.records if r.levelname == "WARNING")
     assert "pid=" in warning_text
@@ -494,7 +495,8 @@ def test_dispatch_timeout_error_excludes_holder_info_at_legacy_boundary(
                 {"name": "ontology_add_node", "arguments": _ADD_NODE_ARGUMENTS}
             )
     text = response["content"][0]["text"]
-    assert json.loads(text) == {"error": "ontology_add_node failed (TimeoutError)"}
+    assert json.loads(text) == {
+        "error": "ontology_add_node failed (WriteLockBusyError: the write did not start; send it again)"}
     assert "pid=" not in text
     warning_text = " ".join(r.getMessage() for r in caplog.records if r.levelname == "WARNING")
     assert "pid=" in warning_text

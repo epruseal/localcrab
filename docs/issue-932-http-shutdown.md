@@ -61,7 +61,6 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 | `harness_promotion_apply` | 노드나 엣지 하나 | `pack_ingest`와 같다. | 나머지가 저장된다. |
 | `ontology_record_versions` | 묶음 전체 | 온전히 되돌려진다. | 저장된 항목은 `unchanged`다. |
 | `pack_publish` | 등록부 갱신 하나 | 되돌려진다. | 같은 결과가 된다. |
-| `ontology_impact`, `ontology_lever_simulate` | 분석 기록 행 하나 | 되돌려진다. | 새로 분석한다. |
 | `pack_create` | 예약 행, 앵커, 내용 항목(`pack_ingest`와 같다), `ready` 전환 각각 | 팩이 `creating`으로 남는다. 앞 항목만 있어도 읽기에 보이지 않는다(#939). | 같은 요청이면 그 팩을 이어서 끝낸다. 내용이 다른 요청이거나 PostgreSQL이면 다른 id의 새 팩이 만들어진다. |
 | `pack_ingest`의 `create_if_missing` | `pack_create`와 같다 | `pack_create`와 같다. | 같은 요청이면 그 팩을 이어서 끝낸다. 내용이 다르거나, 회수가 `partial`로 낮춘 뒤거나, PostgreSQL이면 없는 팩으로 거부된다. |
 | `pack_fork` | 예약 행 뒤에 노드, 엣지, 원문, 벡터 단계별 | 복사하던 `creating` 팩이 남는다. 읽기에 보이지 않는다. | 이어지지 않고 새 팩을 만든다. 남은 행은 회수 경로가 `partial`로 낮춘다. |
@@ -94,7 +93,7 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 - 기다리는 잠금이 다른 프로세스가 쥔 `write.lock`이거나, `*.lifetime.lock`의 공유 획득이다. `write.lock`을 같은 프로세스의 다른 스레드가 쥔 경우에는 그 스레드가 끝나기를 전과 같이 기다린다. 수명 잠금은 쥔 쪽을 가리지 않는다. 서버 안에는 이 잠금을 배타로 쥐는 경로가 없다.
 - 기다리는 스레드가 다른 이름 있는 잠금을 쥐지 않았다. 다른 잠금을 쥔 작업은 중간 단계일 수 있다.
 
-비어 있는 잠금은 정지 중에도 얻는다. 표시는 프로세스 전체에 걸린다. 그래서 REST 쓰기 요청의 대기도 함께 끝난다. `WriteLockWaitCancelledError`는 `TimeoutError`의 하위 형이다. 저장소 부트스트랩은 이 예외도 `StoreBootstrapLockTimeoutError`로 바꿔 올린다(#578).
+비어 있는 잠금은 정지 중에도 얻는다. 표시는 프로세스 전체에 걸린다. 그래서 REST 쓰기 요청의 대기도 함께 끝나고 503과 `Retry-After`로 답한다(#1054). `WriteLockWaitCancelledError`는 `WriteLockBusyError`의 하위 형이고, 그 위는 `TimeoutError`다. 저장소 부트스트랩은 이 예외도 `StoreBootstrapLockTimeoutError`로 바꿔 올린다(#578).
 
 수명 잠금의 공유 획득은 단일 SQLite 파일을 여는 자리 하나에 있다(`opencrab/stores/_single_file.py`). 서버는 기동할 때 이 잠금을 얻는다. `opencrab serve`는 기동 검사 뒤 저장소를 닫으므로 첫 토큰 조회와 첫 도구 호출이 다시 얻는다. 파일을 열기 전이고, `write.lock`이나 팩 삭제 잠금을 쥔 스레드는 이 파일을 새로 열지 못하므로(`assert_lifetime_lock_order`) 아무것도 쓰지 않았다. `LifetimeLockWaitCancelledError`도 `TimeoutError`의 하위 형이다. 토큰 조회는 바쁜 저장소와 같이 503으로 답한다. 복원과 색인 관리 명령의 배타 획득은 취소하지 않으며 잠금을 얻는 순서는 바뀌지 않는다.
 

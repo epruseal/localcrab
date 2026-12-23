@@ -274,7 +274,7 @@ def test_sigterm_ends_the_server_while_writes_wait_for_a_busy_write_lock(serve, 
         assert (polled["status"], queued["status"]) == (200, 503), answers
         waited = polled["body"]
     assert waited["result"]["isError"] is True
-    assert "WriteLockWaitCancelledError" in waited["result"]["content"][0]["text"]
+    assert "WriteLockWaitCancelledError: the write did not start; send it again" in waited["result"]["content"][0]["text"]
     assert not {"doc-1", "doc-2"} & server.nodes()
     idle.close()
 
