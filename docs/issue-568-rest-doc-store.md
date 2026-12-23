@@ -73,7 +73,8 @@ REST `query_ontology`의 `resolve_packs` 호출에 `hybrid=ctx.hybrid, spaces=pa
 
 1. `hybrid.shutdown_bm25()`를 부른다. 정지 신호를 세우고 워커를 기본 대기(`_Bm25CacheWorker.shutdown`의 2초)까지 기다린다.
 2. 그 뒤에도 워커 스레드(`hybrid._bm25_worker`)가 살아 있으면 경고 로그를 남기고 `hybrid._bm25_join()`을 시간 제한 없이 부른다. `_bm25_join`은 "tests/shutdown"에서 진행 중인 재빌드가 정리되길 기다리는 용도로 `HybridQuery`에 이미 있다. 정지 신호가 세워졌으므로 워커는 진행 중인 회차를 끝내고 끝난다.
-3. 워커가 끝난 뒤에 기존 정리 루프가 저장소를 닫는다.
+3. 워커가 끝난 뒤에 감사와 사용량 기록의 대기열이 비기를 기다린다(#949). 이 대기에도 시간 제한이 없다.
+4. 그 뒤에 기존 정리 루프가 저장소를 닫는다.
 
 1번과 2번은 `HybridQuery.stop_bm25_worker`에 있으며 MCP와 함께 쓴다(#590). REST는 시한을 주지 않는다.
 

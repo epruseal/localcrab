@@ -2,7 +2,8 @@
 
 ``POST /api/query`` writes two ``audit_log`` rows after the search. In single SQLite
 file mode that write waits for ``write.lock``. When the wait ended without the lock,
-both rows were lost, the client got a 200, and only a DEBUG line said so.
+both rows were lost, the client got a 200, and only a DEBUG line said so. Since #949
+the answer does not wait for these rows, so the tests wait for them.
 
 The first part runs the real REST app as a child process on synthetic stores. The
 search answer must be the same as with a free lock. The second part checks the log
@@ -17,7 +18,6 @@ import http.client
 import json
 import logging
 import sqlite3
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -101,21 +101,19 @@ def test_a_busy_write_lock_leaves_a_warning_and_the_same_answer(start, ending, e
     server = rest.server
     free = rest.query()
     assert free[0] == 200 and free[1]["total"] > 0, free
-    before = rest.rows()
-    assert before == [1, 2]  # one query; the node write and the query are metered
+    before = [1, 2]  # one query; the node write and the query are metered
+    server.until(lambda: rest.rows() == before, "rows of the first query")
     assert _LOST not in server.text()
 
-    answers = []
     with (rest.db.parent / "write.lock").open("rb") as holder:
         fcntl.flock(holder, fcntl.LOCK_EX)
-        thread = threading.Thread(target=lambda: answers.append(rest.query()), daemon=True)
-        thread.start()
-        server.until(server.polls_write_lock, "write.lock wait")
+        assert rest.query() == free
         if ending == "stop":
+            server.until(server.polls_write_lock, "write.lock wait")
             server.stop()  # the lock is still held here
-        thread.join(_WAIT)
+        else:
+            server.until(lambda: server.text().count(_LOST) == 2, "warnings")
 
-    assert answers == [free]
     assert rest.rows() == before
     log = server.text()
     lost = [line.split(_LOST, 1)[1] for line in log.splitlines() if _LOST in line and " WARNING " in line]
@@ -158,7 +156,7 @@ class _Docs:
     def __init__(self, error=None, available=True):
         self.error, self.available, self.rows = error, available, []
 
-    def log_event(self, event_type, subject_id, details):
+    def log_event(self, event_type, subject_id, details, timestamp=None):  # noqa: ARG002
         if self.error is not None:
             raise self.error
         self.rows.append((event_type, subject_id, details))
@@ -167,7 +165,7 @@ class _Docs:
 def _record(docs, tier="api"):
     auth = SimpleNamespace(user_id="user-945", tier=tier)
     api._log_event(docs, "query", auth.user_id, {"question": _QUESTION})
-    api._meter_call(SimpleNamespace(docs=docs), auth, "/api/query")
+    api._meter_call(SimpleNamespace(docs=docs), auth, "/api/query", in_write_lock=True)
 
 
 @pytest.mark.parametrize(("docs", "reason"), [
