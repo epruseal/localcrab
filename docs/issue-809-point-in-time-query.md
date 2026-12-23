@@ -10,7 +10,7 @@
 
 - 목록 도구가 과거 개정본 노드와 미래 개정본 노드를 현재 노드처럼 함께 낸다. T-32를 어긴다.
 - "가장 최근에 적재한 행"을 고르는 읽기는 E-03의 정정 뒤 시점 조회에서 틀린 판본을 고른다. 탐침의 반례 행이 이것을 보인다(15절).
-- 세션 사건을 시간순으로 끝까지 읽는 방법이 없다. 지금 `ontology_list_nodes`는 순서를 약속하지 않고 오프셋도 없다(#583). `total`과 페이지를 서로 다른 읽기에서 센다.
+- 세션 사건을 시간순으로 끝까지 읽는 방법이 없다. `ontology_list_nodes`는 노드 id 순서이고(#995) 오프셋이 없다(#583). `total`과 페이지를 서로 다른 읽기에서 센다.
 
 목표는 아래 다섯 가지다.
 
@@ -40,7 +40,7 @@
 
 | 경로 | 입구 | 저장소 함수 | 판본 행이 생기면 생기는 문제 |
 |---|---|---|---|
-| 노드 목록 | `opencrab/mcp/tools/graph.py`의 `ontology_list_nodes` | `count_exported_nodes_scoped`, `export_nodes_scoped` | 개정본 노드(`vrev:`)가 시간과 무관하게 나온다. `total`과 페이지를 다른 읽기에서 센다. 순서 약속이 없다 |
+| 노드 목록 | `opencrab/mcp/tools/graph.py`의 `ontology_list_nodes` | `count_exported_nodes_scoped`, `export_nodes_scoped` | 개정본 노드(`vrev:`)가 시간과 무관하게 나온다. `total`과 페이지를 다른 읽기에서 센다. 순서는 #995에서 노드 id 순으로 정했다 |
 | 엣지 목록 | 같은 파일의 `ontology_list_edges` | `export_edges_scoped` | 개정본에서 나가는 내용 엣지가 시간과 무관하게 나온다 |
 | 노드 조회 | 같은 파일의 `ontology_get_node` | `get_node_by_id_scoped` | 개정본 id를 직접 지정하면 판본과 기간 정보 없이 노드만 나온다(T-32) |
 | 이웃 확장 | `opencrab/stores/_sql_graph_base.py`의 `find_neighbors`. `ontology_query`의 그래프 문맥과 `ontology_impact`가 쓴다 | 같은 함수 | 과거와 미래 개정본으로 확장한다 |

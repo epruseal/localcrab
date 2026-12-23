@@ -901,10 +901,8 @@ def _fork_pack_inner(
             node_errors.append(f"node {node_id!r} missing space/type; skipped (Tier 1)")
             continue
         if node_id in seen_node_types and seen_node_types[node_id] != node_type:
-            # design §12-3: which of the two rows "wins" depends on
-            # export_nodes_scoped's row order, which is undeclared (no
-            # ORDER BY) -- there is no deterministic, lossless way to pick
-            # one, so this is a whole-fork rejection, not a Tier 1 drop of
+            # design §12-3: there is no lossless way to pick one of the two
+            # rows, so this is a whole-fork rejection, not a Tier 1 drop of
             # either row.
             raise _declared_limit_reject(
                 f"node {node_id!r} appears with more than one node_type "
