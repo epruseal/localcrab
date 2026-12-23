@@ -233,8 +233,10 @@ def test_cli_principal_is_required(env, cmd, state, caplog, monkeypatch):
     from opencrab import cli
     from opencrab.config import get_settings
 
-    # env.d는 단일 root다. 이 설정이 없으면 사용자 안내보다 단일 root의 거부가 먼저 나온다(#973).
-    monkeypatch.setenv("SINGLE_SQLITE_FILE", str(env.path))
+    # env.d는 단일 root라서 사용자 안내보다 그 거부가 먼저 나온다(#973). 빈 새 폴더로 사용자 없음을 본다.
+    data_dir = env.d / "new"
+    data_dir.mkdir()
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(data_dir))
     get_settings.cache_clear()
     args = ["versions", cmd, "--input", "-"]
     if cmd == "load":

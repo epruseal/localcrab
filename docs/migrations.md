@@ -813,7 +813,7 @@ PostgreSQL은 `VACUUM`이 지나간 페이지만 색인만으로 읽는다. 엣�
 
 - 앞의 셋은 시작할 때 본다. 서버를 거치지 않고 저장소를 하나씩 여는 명령과 스크립트는 `opencrab.db`의 기록만 근거로 둘째 상태를 본다. 벡터 표는 벡터 저장소를 처음 열 때 나온다. REST는 시작할 때, MCP 서버는 저장소가 필요한 첫 도구 호출에서 벡터 저장소를 연다. 벡터 표 검사는 `STORAGE_MODE=pg`에 `VECTOR_BACKEND=sqlite-vec`를 쓰는 구성에도 적용된다.
 - `opencrab status`는 둘째와 셋째 상태에서 이유를 보이고 1로 끝난다. 전에는 빈 파일을 만들고 `OK`로 보였다.
-- 한계: `vectors.db`가 없는 것은 거부하지 않는다. 벡터를 쓰지 않는 적재 경로가 있어 유실과 구별되지 않는다. 파일은 있는데 비어 있는 것도 거부하지 않는다. `opencrab user list`처럼 등록부만 여는 명령은 이 검사를 하지 않아 없어진 `opencrab.db` 자리에 빈 파일을 만든다. 그 뒤의 안내도 백업을 먼저 말하지만 자동 생성은 막지 않는다.
+- 한계: `vectors.db`가 없는 것은 거부하지 않는다. 벡터를 쓰지 않는 적재 경로가 있어 유실과 구별되지 않는다. 파일은 있는데 비어 있는 것도 거부하지 않는다. `opencrab user list`처럼 등록부만 여는 명령은 이 검사를 하지 않아 없어진 `opencrab.db` 자리에 빈 파일을 만든다. 그 뒤의 안내도 백업을 먼저 말하지만 자동 생성은 막지 않는다. 새 폴더에서 `opencrab packs bm25-index status`를 먼저 실행하면 `doc_store.db`만 생겨 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 자동 생성이 셋째 상태로 거부된다. `opencrab init`을 한 번 실행하면 풀린다.
 - 롤백: 옛 코드로 돌아가면 검사가 없어진다. 되돌릴 데이터 변경은 없다.
 
 재현 명령: `pytest tests/test_issue973_first_start.py -q`.
