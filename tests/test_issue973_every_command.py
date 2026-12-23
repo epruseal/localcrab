@@ -69,16 +69,17 @@ def _command(home: Path, data: str | Path, *args: str) -> tuple[int, str]:
 
 
 @pytest.mark.parametrize("state", ["absent", "empty"])
-def test_no_first_command_makes_a_new_folder_look_like_a_loss(tmp_path, state) -> None:
+def test_only_init_makes_a_database_in_a_new_folder(tmp_path, state) -> None:
+    """다른 명령이 빈 파일을 만들면 다음 ``init``이 단일 파일로 시작하지 못한다."""
     report = _every_command(tmp_path, state)
     assert {name: r["refusal"] for name, r in report.items() if r["refusal"]} == {}
-    assert report["status"]["made"] == ["doc_store.db", "graph.db", "opencrab.db"]
-    for name in ("status", "verify", "backfill", "drop --yes"):
-        index = report[f"packs bm25-index {name}"]
-        assert index["code"] == 1 and "opencrab init" in index["output"] and index["made"] == []
-    if state == "absent":  # SQL 저장소가 열리지 않는다. 다른 저장소를 만들고 이어 가지 않는다.
-        repair = report["packs repair-registry"]
-        assert (repair["code"], repair["made"], repair["crash"]) == (1, [], "")
+    assert {name: r["made"] for name, r in report.items() if r["made"]} == {}
+    for name in _OPENS_STORES:
+        got = report[name]
+        reason = "local_principal" if name == "packs register" else "opencrab init"
+        assert got["code"] == 1 and reason in got["output"] and got["crash"] == "", (name, got)
+    folders = [path for path in tmp_path.glob("*/data") if any(path.glob("*.db*"))]
+    assert len(folders) == 1 and (folders[0] / "single.db").exists()  # init의 폴더다.
 
 
 @pytest.mark.parametrize("missing", ["opencrab.db", "graph.db", "doc_store.db"])

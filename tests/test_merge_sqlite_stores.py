@@ -12,7 +12,6 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
-import importlib.util
 import json
 import os
 import shutil
@@ -23,13 +22,11 @@ from pathlib import Path
 import pytest
 import sqlite_vec
 
+from opencrab.stores import single_merge as merge_mod
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._document_indexes import NAMES, drop_document_indexes, present
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "merge_sqlite_stores.py"
-_spec = importlib.util.spec_from_file_location("merge_sqlite_stores", SCRIPT)
-merge_mod = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(merge_mod)
 
 
 @pytest.mark.parametrize("kind", ["directory", "symlink", "file"])

@@ -37,7 +37,7 @@ from tests.test_issue925_graph_write_is_error import (
 pytestmark = pytest.mark.usefixtures("bind_test_principal")
 
 # Literal on purpose: this text is the response contract.
-NOT_CONFIRMED = "the graph store did not confirm this write; see stores.graph for its status"
+NOT_CONFIRMED = "the graph store did not confirm this write; see stores for the status of each store"
 WRITES = [("/api/nodes", NODE_ARGS, "add_node"), ("/api/edges", EDGE_ARGS, "add_edge")]
 
 

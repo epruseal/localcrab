@@ -181,6 +181,17 @@ def _report_refused_sources(refused: list[Path], data_dir: str) -> None:
               "ingested as documents (#520).", "yellow"))
 
 
+def _refuse_folder(cfg: Settings, *, need_registry: bool = False) -> None:
+    """저장소를 열기 전에 덜 갖춰진 폴더를 거부한다. 새 폴더에 빈 파일을 만들면 ``init``이 단일 파일로 시작하지 못한다(#973)."""
+    from opencrab.stores._data_folder import refuse_folder_without_registry
+    from opencrab.stores.factory import refuse_unready_folder
+    from opencrab.stores.single_create import starts_as_one_file
+
+    refuse_unready_folder(cfg, need_user=False)
+    if need_registry or starts_as_one_file(cfg):
+        refuse_folder_without_registry(cfg)
+
+
 def _make_stores(
     cfg: Settings,
     *,
@@ -210,20 +221,16 @@ def _make_stores(
     blocked output pipe does not keep the single file in use. A command that
     makes a ``HybridQuery`` puts it in ``hybrid`` of the result.
     """
-    from opencrab.stores._data_folder import refuse_folder_without_registry
     from opencrab.stores._source_tables import SourceTablesMissingError
     from opencrab.stores.factory import (
         make_doc_store,
         make_graph_store,
         make_sql_store,
         make_vector_store,
-        refuse_unready_folder,
     )
 
     if cfg.is_local:  # PostgreSQL에는 없어질 파일이 없다. 연결하지 못한 저장소는 아래에서 비가용이 된다.
-        refuse_unready_folder(cfg, need_user=False)
-        if not sql:
-            refuse_folder_without_registry(cfg)
+        _refuse_folder(cfg, need_registry=not sql)
     # #140: construction is failure-atomic. A partly built namespace that
     # is abandoned mid-construction must not leave stores open. Build in order,
     # and close what exists if a later factory raises.
@@ -374,6 +381,8 @@ def init(force: bool) -> None:
         # input (#671), so the refusal comes before the first write.
         err_console.print(f"[red]{_INIT_SINGLE_REFUSAL}[/red]")
         raise SystemExit(1)
+    from opencrab.stores._single_layout import made_meanwhile
+
     here = Path.cwd()
     src = here / ".env.example"
     dst = here / ".env"
@@ -383,12 +392,15 @@ def init(force: bool) -> None:
         pkg_dir = Path(__file__).parent.parent
         src = pkg_dir / ".env.example"
 
+    cfg = None
     try:
         cfg = _settings_after_init(dst, src, force)
         _refuse_init_settings(cfg)
     except RuntimeError as exc:
-        _say((str(exc), "red"), to=err_console)
-        raise SystemExit(1) from exc
+        # 끊긴 폴더와 그 사이에 다른 프로세스가 만든 root는 잠금 안에서 다시 본다.
+        if cfg is None or not cfg.is_local or not made_meanwhile(cfg):
+            _say((str(exc), "red"), to=err_console)
+            raise SystemExit(1) from exc
 
     with _folder_for_setup(cfg):
         if dst.exists() and not force:
@@ -424,12 +436,13 @@ def _folder_for_setup(cfg: Settings) -> Iterator[None]:
     """로컬 데이터 폴더를 만들고 그 ``bootstrap.lock``을 쥔다. ``init``은 이 안에서만 파일을 쓴다.
 
     같은 폴더에 root를 만드는 복원과 번갈아 돈다. ``.env``도 그 폴더에 생길 수 있다. 기다리는 동안 배치가 바뀌었을 수
-    있으므로 잠금을 얻은 뒤 거부 검사를 다시 한다.
+    있으므로 잠금을 얻은 뒤 거부 검사를 다시 한다. root를 놓다 끊긴 폴더이면 먼저 마저 놓는다.
     """
     if not cfg.is_local:
         yield
         return
     from opencrab.locking import file_lock
+    from opencrab.stores import _single_layout as layout
 
     # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
     try:
@@ -446,6 +459,13 @@ def _folder_for_setup(cfg: Settings) -> Iterator[None]:
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(file_lock("bootstrap.lock", cfg.local_data_dir, timeout=30))
+            root = Path(os.path.realpath(cfg.local_data_dir))
+            if layout.unfinished(root):
+                layout.finish_stopped(root)
+                console.print(
+                    "Finished the folder that a stopped command was making. If its token was not shown, "
+                    "find the user with 'opencrab user list', then run 'opencrab token issue <user id>'."
+                )
             cfg.detect_single_file()
             _refuse_init_settings(cfg)
         except (OSError, RuntimeError) as exc:
@@ -508,6 +528,16 @@ def _bootstrap_local_user(cfg: Settings) -> None:
     still hold the settings from before ``init`` wrote the .env file."""
     from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
     from opencrab.stores.factory import make_sql_store
+    from opencrab.stores.single_create import create_root, starts_as_one_file
+
+    try:
+        made = create_root(cfg, issue_token=True) if starts_as_one_file(cfg) else None  # 새 설치다(#973).
+    except RuntimeError as exc:
+        _say((f"Cannot set up {cfg.local_data_dir}: {exc}. Run 'opencrab init' again after you fix it.", "red"), to=err_console)
+        raise SystemExit(1) from exc
+    if made:
+        _show_bootstrap_token(*made)
+        return
 
     # init은 없는 등록부를 만드는 명령이다. _make_stores는 그 상태를 유실로 보고 거부한다(#973).
     sql = make_sql_store(cfg)
@@ -536,6 +566,10 @@ def _bootstrap_local_user(cfg: Settings) -> None:
         _say((f"Local user already bootstrapped ({user_id}) (lost a concurrent init race).", "dim"))
         return
 
+    _show_bootstrap_token(user_id, secret)
+
+
+def _show_bootstrap_token(user_id: str, secret: str | None) -> None:
     console.print(
         Panel(
             f"[bold]Local user created:[/bold] {user_id}\n\n"
@@ -736,12 +770,11 @@ def status() -> None:
     from opencrab.config import get_settings
     from opencrab.observability.error_origin import OperatorActionError
     from opencrab.observability.url_text import redacted_url
-    from opencrab.stores.factory import refuse_unready_folder
 
     cfg = get_settings()
     try:
-        # 저장소를 열면 빈 파일이 생긴다. 옮기지 않은 옛 데이터나 없어진 파일이 있으면 열기 전에 끝낸다(#773, #973).
-        refuse_unready_folder(cfg, need_user=False)
+        # 저장소를 열면 빈 파일이 생긴다. 새 폴더, 옮기지 않은 옛 데이터, 없어진 파일은 열기 전에 끝낸다(#773, #973).
+        _refuse_folder(cfg)
     except OperatorActionError:
         raise  # _MainGroup이 문장을 보인다.
     except Exception:  # noqa: BLE001, S110 - 연결 실패는 아래 표가 UNAVAILABLE로 보인다.
@@ -1156,11 +1189,13 @@ def extract(
             raise SystemExit(1) from exc
 
     cfg = get_settings()
-    stores = _make_stores(cfg, graph=True, doc=True, sql=True)
-    graph, doc, sql = stores.graph, stores.doc, stores.sql
-    builder = OntologyBuilder(graph, doc, sql)
+    builder = target_pack_id = None
+    if not dry_run:  # 미리보기는 저장소를 쓰지 않는다. 새 폴더에 파일을 만들지 않게 열지도 않는다(#973).
+        stores = _make_stores(cfg, graph=True, doc=True, sql=True)
+        graph, doc, sql = stores.graph, stores.doc, stores.sql
+        builder = OntologyBuilder(graph, doc, sql)
+        target_pack_id = resolve_write_pack(sql, principal, pack_id)
     extractor = LLMExtractor(api_key=api_key, model=model)
-    target_pack_id = resolve_write_pack(sql, principal, pack_id) if principal else None
 
     extensions = [e.strip() for e in extension.split(",")]
     files, refused = _discover_source_files(path, recursive, extension, cfg.local_data_dir)

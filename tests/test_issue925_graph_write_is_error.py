@@ -40,7 +40,7 @@ MODERN_META = {
 ERAS = ["legacy", "modern"]
 PACK = "issue925-pack"
 # Literal on purpose: this text is the response contract.
-NOT_CONFIRMED = "the graph store did not confirm this write; see stores.graph for its status"
+NOT_CONFIRMED = "the graph store did not confirm this write; see stores for the status of each store"
 # A store exception text must not reach the response.
 SECRET = "secret-925 /srv/private/graph.db"
 

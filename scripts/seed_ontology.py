@@ -218,6 +218,8 @@ def seed(pack_id: str | None = None) -> int:
     )
 
     cfg = get_settings()
+    # #148: every write needs a bound principal. Find the local user before a store opens, because an open makes files.
+    principal = require_local_principal()
 
     # Init stores via factory to respect STORAGE_MODE
     # Built inside a boundary that closes them (#140).
@@ -244,10 +246,6 @@ def seed(pack_id: str | None = None) -> int:
         builder = OntologyBuilder(graph, docs, sql)
         hybrid = HybridQuery(vector, graph, doc_store=docs)
 
-        # #148: builder.add_node/add_edge now require a bound principal + pack_id.
-        # This script is a standalone entry point, so bind the local user here
-        # (same as opencrab.cli's write paths) rather than assume one is already bound.
-        principal = require_local_principal()
         target_pack_id = resolve_write_pack(sql, principal, pack_id)
 
         # --- Seed nodes ---

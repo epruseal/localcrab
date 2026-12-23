@@ -6,6 +6,7 @@ import logging
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from opencrab.ontology.builder import (
     store_write_succeeded_for,
 )
 from opencrab.stores.factory import make_doc_store, make_graph_store, make_sql_store
+from opencrab.stores.sql_store import shared_write_unit
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +280,18 @@ def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[N
             close_quietly(store, "vault import store")
 
 
+@contextmanager
+def _source_unit(sql: Any, pack_id: str) -> Iterator[None]:
+    """원문 한 건을 쓰는 단위. 단일 파일의 쓰기는 팩을 확인한 작업 단위 안에서만 된다."""
+    shared = getattr(sql, "shared_file", None)
+    if shared is None:
+        yield
+        return
+    with shared_write_unit(sql):
+        shared.validate_pack_writes({pack_id: shared.pack_incarnation(pack_id)})
+        yield
+
+
 def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | None, pack_id: str | None) -> dict[str, Any]:
     # notes=None 분기는 실제 호출자가 없는 죽은 코드다(테스트 편의용 시그니처로
     # 남겨둔다 -- #190 범위 밖). 도달할 경우에 대비해 튜플 언패킹만 안전하게
@@ -483,20 +497,21 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
             conflict = source_identity_conflict(docs, None, source_id=source_id, pack_id=target_pack_id)
             if conflict is not None:
                 raise ValueError(identity_reject_message("source", source_id, conflict))
-            docs.upsert_source(
-                source_id=source_id,
-                text=note.text,
-                metadata={
-                    "pack_id": target_pack_id,
-                    "source": "obsidian",
-                    "workspace_id": workspace_id,
-                    "workspace_label": vault_root.name,
-                    "relative_path": note.rel_path,
-                    "title": title,
-                    "tags": note.tags,
-                    "wikilinks": note.wikilinks,
-                },
-            )
+            with _source_unit(sql, target_pack_id):
+                docs.upsert_source(
+                    source_id=source_id,
+                    text=note.text,
+                    metadata={
+                        "pack_id": target_pack_id,
+                        "source": "obsidian",
+                        "workspace_id": workspace_id,
+                        "workspace_label": vault_root.name,
+                        "relative_path": note.rel_path,
+                        "title": title,
+                        "tags": note.tags,
+                        "wikilinks": note.wikilinks,
+                    },
+                )
 
             edges.record(
                 builder.add_edge(
@@ -592,10 +607,13 @@ def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = N
     from opencrab.auth import principal_scope, require_local_principal
     from opencrab.config import resolve_data_folder
     from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores.factory import hold_single_file
 
     local_data_dir = Path(resolve_data_folder(local_data_dir))  # 저장소와 잠금이 같은 폴더를 본다(#702).
-    # 단일 SQLite root는 write.lock과 DB 파일을 만들기 전에 거부한다(B11).
-    reject_single_root(str(local_data_dir))
+    settings = get_settings().at_folder(local_data_dir)
+    if not settings.single_sqlite_file:
+        # 열 수 없는 단일 SQLite root는 write.lock과 DB 파일을 만들기 전에 거부한다(B11).
+        reject_single_root(str(local_data_dir))
 
     # 잠금 밖에서 먼저 수집한다(#190) -- vault 파싱은 순수 파일 읽기이므로 다른
     # 프로세스의 쓰기를 그 시간만큼 막을 이유가 없다. 이 순서는 수정 전 코드와
@@ -604,8 +622,9 @@ def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = N
     # #148: builder.add_node/add_edge now require a bound principal -- this
     # is a standalone process entry point, so bind the local user here (same
     # as opencrab.cli's write paths) rather than assume one is already bound.
-    principal = require_local_principal()
-    with write_lock(str(local_data_dir)), principal_scope(principal):
+    # The user is the one of the folder that takes the notes (#973).
+    principal = require_local_principal(settings)
+    with hold_single_file(settings), write_lock(str(local_data_dir)), principal_scope(principal):
         result = _import_vault_unlocked(
             vault_root, local_data_dir, notes, pack_id=pack_id
         )
