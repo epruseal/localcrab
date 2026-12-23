@@ -441,8 +441,8 @@ def test_a_damaged_file_layout_stays_a_500(single, path, body):
         conn.execute("CREATE TRIGGER other952 AFTER INSERT ON graph_nodes BEGIN SELECT 1; END")
     response = single.post(path, body)
     assert response.status_code == 500, response.text
-    status = "error: PackWriteRejectedError" if path == "/api/ingest" else ROLLED_BACK
-    assert set(response.json()["detail"]["stores"].values()) == {status}
+    statuses = {"error: PackWriteRejectedError"} if path == "/api/ingest" else {ROLLED_BACK, REGISTRY_NOT_WRITTEN}
+    assert set(response.json()["detail"]["stores"].values()) == statuses
     assert response.json()["detail"]["error"] != PACK_CHANGED
 
 
