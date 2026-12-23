@@ -335,35 +335,31 @@ def ontology_query(
     tenant_id = "default"
 
     def compute(scope: frozenset[str]) -> dict[str, Any]:
-        """The answer for one read scope, or an error payload. #826: it can run again."""
-        # #810 HS1 (design 5.1): one resolution per call, before the selection and the legs.
-        try:
-            version = vsearch.resolve(
-                graph=ctx.get("neo4j"), docs=ctx.get("mongo"), vec=ctx.get("chroma"), sql=ctx.get("sql"),
-                full_scope=scope, args=version_args,
-            )
-        except ReadError as exc:
-            return exc.payload()
+        """The answer for one read scope, or an error payload. #826: it can run again.
+
+        A ``ReadError`` passes through, so ``settle`` sees it as an error.
+        """
+        # #810 HS1 (design 5.1): one resolution per computation, before the selection and the legs.
+        version = vsearch.resolve(
+            graph=ctx.get("neo4j"), docs=ctx.get("mongo"), vec=ctx.get("chroma"), sql=ctx.get("sql"),
+            full_scope=scope, args=version_args,
+        )
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
-        try:
-            selection = resolve_packs(
-                question,
-                list(pack_ids) if pack_ids else None,
-                auto_pack,
-                include_unpackaged,
-                cfg.local_data_dir,
-                scope=scope,
-                raise_on_error=False,
-                sql=ctx["sql"],
-                principal=principal,
-                hybrid=ctx["hybrid"],
-                spaces=spaces,
-                pack_family=pack_family,
-                **vkw,
-            )
-        except ReadError as exc:
-            # #810 HS1: a probe snapshot with another record line ends the call.
-            return exc.payload()
+        selection = resolve_packs(
+            question,
+            list(pack_ids) if pack_ids else None,
+            auto_pack,
+            include_unpackaged,
+            cfg.local_data_dir,
+            scope=scope,
+            raise_on_error=False,
+            sql=ctx["sql"],
+            principal=principal,
+            hybrid=ctx["hybrid"],
+            spaces=spaces,
+            pack_family=pack_family,
+            **vkw,
+        )
 
         try:
             outcome = ctx["hybrid"].query(
@@ -397,8 +393,8 @@ def ontology_query(
                 enrich_canonical(
                     ctx.get("neo4j"), result_dicts + members, pack_ids=sorted(scope)
                 )
-        except ReadError as exc:
-            return exc.payload()
+        except ReadError:
+            raise
         except Exception as exc:
             logger.error("ontology_query failed: %s", exc)
             return {"error": safe_tool_error("ontology_query", exc)}

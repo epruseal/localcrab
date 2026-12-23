@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 
 import pytest
 from fastapi import HTTPException
@@ -15,14 +16,18 @@ from fastapi import HTTPException
 from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.ontology.query import HybridQuery, QueryOutcome
 from opencrab.pack import load as pack_load
-from opencrab.pack.ownership import set_visibility
+from opencrab.pack.ownership import create_pack, set_visibility
 from opencrab.services import canonical_ids, settled_scope
 from opencrab.services.settled_scope import MAX_COMPUTATIONS, SCOPE_CHANGED, settle
 from opencrab.stores import _node_bm25_sqlite as nbm
+from opencrab.stores.local_graph_store import LocalGraphStore
+from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from opencrab.stores.sql_store import SQLStore
+from opencrab.stores.sqlite_vec_store import SqliteVecStore
 from opencrab.versions import search as vsearch
 from opencrab.versions.coords import ReadError
 from tests._version_env import OTHER, PACK, batch, law_item
-from tests._version_search_env import SearchEnv
+from tests._version_search_env import FakeBilling, SearchEnv, mark_embedder
 
 needs_fts = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
                                reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
@@ -152,9 +157,13 @@ class ReaderEnv(SearchEnv):
                     argv += ["--" + name.replace("_", "-"), str(args[name])]
             if args.get("valid_window"):
                 argv += ["--valid-window", json.dumps(args["valid_window"])]
+            if args.get("include_unpackaged"):
+                argv += ["--include-unpackaged"]
             res = self.cli(question, *argv)
-            assert res.exit_code in (0, 1) and res.stdout, res.output
-            return {**json.loads(res.stdout), "stderr": res.stderr}
+            assert res.stdout, res.output
+            out = json.loads(res.stdout)
+            assert res.exit_code == (1 if "error" in out else 0), res.output
+            return {**out, "stderr": res.stderr}
         finally:
             self.reader = None
 
@@ -222,8 +231,11 @@ def test_a_pack_withdrawn_during_the_query_leaves_no_trace(env, monkeypatch, ent
     assert "kept" in json.dumps(raced["results"])
     # 같은 저장소에 다시 보낸 질의와 행, 점수, 순서, 경고가 모두 같다.
     assert raced == env.ask(entry)
+    # 저장소를 다시 열어 캐시가 빈 질의와도 같다. 버린 계산의 캐시 값이 섞이지 않았다.
+    env.reopen()
+    assert raced == env.ask(entry)
     scores = {i["node_id"]: i["score"] for i in before["results"]}
-    assert any(scores.get(i["node_id"]) != i["score"] for i in raced["results"]), "the pack changed no score"
+    assert any(scores.get(i["node_id"], i["score"]) != i["score"] for i in raced["results"]), "the pack changed no score"
 
 
 @needs_fts
@@ -360,9 +372,102 @@ def test_rest_writes_one_audit_event_and_the_cli_prints_a_warning_once(env, monk
     with principal_scope(env.owner):
         set_visibility(env.sql, env.owner, OTHER, "public-read")
     calls.clear()
-    out = env.ask("cli")
+    out = env.ask("cli", include_unpackaged=True)
     assert len(calls) == 2
+    # 첫 경고는 확정된 계산에만, 둘째 경고는 두 계산 모두에 있다.
     assert out["stderr"].count("--pack-id values are unavailable") == 1
+    assert out["stderr"].count("--include-unpackaged is not honoured") == 1
+
+
+@needs_fts
+@pytest.mark.parametrize("entry", ["mcp", "rest", "cli"])
+def test_a_failed_check_after_an_error_keeps_the_error_name(env, monkeypatch, entry):
+    from opencrab.pack import ownership
+
+    real, reads = ownership.readable_pack_ids, []
+
+    def flaky(sql, principal):
+        reads.append(1)
+        if len(reads) == 2:
+            raise RuntimeError("registry")
+        return real(sql, principal)
+
+    monkeypatch.setattr(ownership, "readable_pack_ids", flaky)
+    day = {"from": "2030-01-01T00:00:00.000000Z", "to": "2030-01-01T00:00:00.000001Z"}
+    assert env.ask(entry, valid_window={"Asia/Tokyo": day})["error"] == "valid_window_zone_missing"
+    assert len(reads) == 2
+
+
+@needs_fts
+@pytest.mark.parametrize("nth", [1, 2, 3])
+def test_a_withdrawal_from_another_connection_inside_a_leg_snapshot(env, monkeypatch, nth):
+    """레그의 읽기 스냅숏이 열린 동안 다른 스레드의 연결이 팩을 비공개로 바꾼다."""
+    real, seen, errors = vsearch.VersionScope.check_epoch, [], []
+
+    def withdraw():
+        try:
+            env.withdraw("private")
+        except Exception as exc:  # noqa: BLE001 -- the test asserts on it
+            errors.append(exc)
+
+    def check(self, conn):
+        out = real(self, conn)
+        seen.append(1)
+        if len(seen) == nth:
+            thread = threading.Thread(target=withdraw)
+            thread.start()
+            thread.join(60)
+            assert not thread.is_alive()
+        return out
+
+    assert "gone" in json.dumps(env.ask("mcp")["results"])
+    monkeypatch.setattr(vsearch.VersionScope, "check_epoch", check)
+    raced = env.ask("mcp")
+    assert len(seen) > nth and errors == []
+    assert "gone" not in json.dumps(raced) and "kept" in json.dumps(raced["results"])
+    assert raced == env.ask("mcp")
+
+
+class FiveFileEnv(ReaderEnv):
+    """등록부와 검색 표가 서로 다른 파일에 있는 배치. 판본은 없다."""
+
+    def __init__(self, d, monkeypatch) -> None:
+        d.mkdir(parents=True)
+        monkeypatch.setenv("LOCAL_DATA_DIR", str(d))
+        self.d, self.monkeypatch, self.billing, self.reader = d, monkeypatch, FakeBilling(), None
+        self.graph = LocalGraphStore(str(d / "graph.db"))
+        self.docs = LocalSQLDocStore(str(d / "doc_store.db"))
+        self.vec = SqliteVecStore(str(d / "vectors.db"), embedding_function=mark_embedder(4), dim=4)
+        self.sql = SQLStore(f"sqlite:///{d / 'opencrab.db'}")
+        self.hybrid = HybridQuery(self.vec, self.graph, doc_store=self.docs)
+        self.user_id = create_user(self.sql, "owner", is_local=True)
+        self.owner = self.principal
+        for pack, word in ((PACK, "kept"), (OTHER, "gone")):
+            create_pack(self.sql, self.user_id, pack)
+            set_visibility(self.sql, self.owner, pack, "public-read")
+            for i in range(3):
+                node = {"pack_id": pack, "summary": f"omega {word} plain " + "pad " * i}
+                self.graph.upsert_node("Document", f"plain:{word}:{i}", dict(node), "resource")
+                self.docs.upsert_node_doc("resource", "Document", f"plain:{word}:{i}", dict(node))
+                text, meta = f"zz-close omega {word} source {i}", {"pack_id": pack, "space": "resource"}
+                self.docs.upsert_source(f"src:{word}:{i}", text, dict(meta))
+                self.vec.upsert_texts([text], [dict(meta)], [f"src:{word}:{i}"])
+        self.outsider = Principal(user_id=create_user(self.sql, "reader"), is_local=False, disabled=False)
+
+
+@needs_fts
+@pytest.mark.parametrize("entry", ["mcp", "rest", "cli"])
+def test_stores_in_separate_files_drop_a_withdrawn_pack(tmp_path, monkeypatch, entry):
+    env = FiveFileEnv(tmp_path / "five", monkeypatch)
+    try:
+        assert "gone" in json.dumps(env.ask(entry)["results"])
+        calls = withdraw_at(env, monkeypatch, HybridQuery, "_fts_search", "private", before=False)
+        raced = env.ask(entry)
+        assert len(calls) == 2
+        assert "gone" not in json.dumps(raced) and "kept" in json.dumps(raced["results"])
+        assert raced == env.ask(entry)
+    finally:
+        env.close()
 
 
 @needs_fts

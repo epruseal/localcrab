@@ -48,7 +48,7 @@ def settle(read_scope: Callable[[], frozenset[str]], compute: Callable[[frozense
     query; it never becomes an empty scope.
     """
     scope = read_scope()
-    for _ in range(MAX_COMPUTATIONS):
+    for left in range(MAX_COMPUTATIONS - 1, -1, -1):
         try:
             answer = compute(scope)
         except Exception:
@@ -63,6 +63,6 @@ def settle(read_scope: Callable[[], frozenset[str]], compute: Callable[[frozense
             current = read_scope()
             if scope <= current:
                 return answer
-        logger.info("a query is computed again: a pack left the read scope while it ran")
+        logger.info("a pack left the read scope while a query ran; computations left: %d", left)
         scope = current
     raise ReadError(SCOPE_CHANGED, "the packs you can read changed during the search; send the query again")
