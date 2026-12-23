@@ -18,6 +18,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, st
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     AfterValidator,
@@ -47,6 +48,7 @@ from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import close_quietly, write_lock
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
+from opencrab.observability.error_origin import OperatorActionError, type_or_action
 from opencrab.ontology.builder import (
     GRAPH_WRITE_NOT_CONFIRMED,
     OntologyBuilder,
@@ -66,6 +68,7 @@ from opencrab.services.pack_selection import (
     resolve_packs,
     validate_pack_family,
 )
+from opencrab.stores._pg_data_dir import DataDirMismatchError
 from opencrab.stores._single_file import (
     REFUSED_GRAPH_UNAVAILABLE,
     REFUSED_PACK_CHANGED,
@@ -88,7 +91,6 @@ if not logging.getLogger().handlers:
 security = HTTPBearer(auto_error=False)
 FREE_MAX_VECTORS = 1000
 FREE_MAX_SOURCES = 1
-QUERY_EVENTS = {"query"}
 # Fixed response texts of a write that the stores refused (#948, #952).
 _SOURCE_NOT_CONFIRMED = "no store confirmed the source text; see stores for the status of each store"
 _PACK_CHANGED = (
@@ -356,59 +358,23 @@ def _warn_event_lost(event_type: str, details: dict[str, Any], reason: str) -> N
     )
 
 
-def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
+def _count_in_store(docs: Any, method: str, *args: str) -> CountResult:
+    """Count in the store. A listing has a limit, so its rows are not a total (#960)."""
     if not _docs_available(docs):
         return CountResult(value=0, status="unavailable")
+    return _safe_count(lambda: getattr(docs, method)(*args))
 
-    try:
-        rows = docs.list_nodes()
-    except Exception as exc:
-        return _classify_count_exc(exc)
 
-    matched = sum(
-        1
-        for row in rows
-        if row.get("owner_id") == user_id
-        or (row.get("properties") or {}).get("owner_id") == user_id
-    )
-    return CountResult(value=matched, status="ok")
+def _count_user_nodes(docs: Any, user_id: str) -> CountResult:
+    return _count_in_store(docs, "count_nodes_by_owner", user_id)
 
 
 def _count_user_sources(docs: Any, user_id: str) -> CountResult:
-    if not _docs_available(docs):
-        return CountResult(value=0, status="unavailable")
-
-    try:
-        rows = docs.list_sources()
-    except Exception as exc:
-        return _classify_count_exc(exc)
-
-    matched = sum(
-        1
-        for row in rows
-        if row.get("user_id") == user_id
-        or (row.get("metadata") or {}).get("user_id") == user_id
-    )
-    return CountResult(value=matched, status="ok")
+    return _count_in_store(docs, "count_sources_by_user", user_id)
 
 
 def _count_user_queries(docs: Any, user_id: str) -> CountResult:
-    if not _docs_available(docs):
-        return CountResult(value=0, status="unavailable")
-
-    try:
-        rows = docs.get_audit_log(limit=500)
-    except TypeError:
-        rows = docs.get_audit_log()
-    except Exception as exc:
-        return _classify_count_exc(exc)
-
-    matched = sum(
-        1
-        for row in rows
-        if row.get("subject_id") == user_id and row.get("event_type") in QUERY_EVENTS
-    )
-    return CountResult(value=matched, status="ok")
+    return _count_in_store(docs, "count_audit_events", user_id, "query")
 
 
 def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, Any]]:
@@ -416,20 +382,17 @@ def _recent_activity(docs: Any, user_id: str, limit: int = 8) -> list[dict[str, 
         return []
 
     try:
-        rows = docs.get_audit_log(limit=100)
-    except TypeError:
-        rows = docs.get_audit_log()
+        rows = docs.get_audit_log(limit=limit, subject_id=user_id)
     except Exception:
         return []
 
-    filtered = [row for row in rows if row.get("subject_id") == user_id][:limit]
     return [
         {
             "event_type": row.get("event_type"),
             "timestamp": row.get("timestamp"),
             "details": row.get("details") or {},
         }
-        for row in filtered
+        for row in rows
     ]
 
 
@@ -581,6 +544,12 @@ async def _invalid_request(request: Request, exc: RequestValidationError) -> Res
     """
     errors = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
     return await request_validation_exception_handler(request, RequestValidationError(errors))
+
+
+@app.exception_handler(OperatorActionError)
+async def _operator_must_act(_request: Request, exc: OperatorActionError) -> Response:
+    """The server cannot do this write until its operator acts (#947). The text is a constant of this codebase."""
+    return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"detail": str(exc)})
 
 
 def get_context() -> ApiContext:
@@ -861,6 +830,7 @@ def query_ontology(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.services.settled_scope import SCOPE_CHANGED, settle
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
 
@@ -874,14 +844,14 @@ def query_ontology(
     except ReadError as exc:
         raise HTTPException(status_code=400, detail=exc.payload()) from exc
 
-    # Pack selection shares the MCP/CLI service so the three query surfaces agree
-    # on the resolved filter and warning vocabulary (auto_pack failures degrade
-    # gracefully rather than failing the search).
-    scope = read_scope(ctx.sql, auth.principal)
-    try:
+    def compute(scope: frozenset[str]) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
+        """The answer for one read scope. #826: it can run again."""
         version = vsearch.resolve(graph=ctx.graph, docs=ctx.docs, vec=ctx.vector, sql=ctx.sql,
                                   full_scope=scope, args=version_args)
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
+        # Pack selection shares the MCP/CLI service so the three query surfaces agree
+        # on the resolved filter and warning vocabulary (auto_pack failures degrade
+        # gracefully rather than failing the search).
         selection = resolve_packs(
             payload.question,
             payload.pack_ids,
@@ -893,6 +863,7 @@ def query_ontology(
             sql=ctx.sql,
             principal=auth.principal,
             hybrid=ctx.hybrid,
+            graph=ctx.graph,
             spaces=payload.spaces,
             pack_family=payload.pack_family,
             **vkw,
@@ -907,23 +878,19 @@ def query_ontology(
             full_scope=scope,
             **vkw,
         )
-    except ReadError as exc:
-        raise HTTPException(status_code=400, detail=exc.payload()) from exc
-    primary_results = outcome.results
-    results = primary_results[payload.offset:payload.limit]
+        primary_results = outcome.results
 
-    keyword_fallback: list[dict[str, Any]] = []
-    # #585: a named family that matched no readable pack gets no whole-scope
-    # fallback, even when pack_ids added packs to search. A family with members
-    # keeps the fallback, the same as pack_ids naming the same packs.
-    if not primary_results and not selection.family_matched_nothing:
-        # #147: the CALLER'S FULL readable scope, not selection.effective_pack_ids.
-        # This fallback only fires when the primary (pack-filtered) search came
-        # up empty, and its job is to widen the search -- narrowing it to the
-        # same effective_pack_ids the primary leg already tried would make it
-        # search the identical space and always come up empty too. Widening
-        # stops at the caller's own read scope, never past it.
-        try:
+        keyword_fallback: list[dict[str, Any]] = []
+        # #585: a named family that matched no readable pack gets no whole-scope
+        # fallback, even when pack_ids added packs to search. A family with members
+        # keeps the fallback, the same as pack_ids naming the same packs.
+        if not primary_results and not selection.family_matched_nothing:
+            # #147: the CALLER'S FULL readable scope, not selection.effective_pack_ids.
+            # This fallback only fires when the primary (pack-filtered) search came
+            # up empty, and its job is to widen the search -- narrowing it to the
+            # same effective_pack_ids the primary leg already tried would make it
+            # search the identical space and always come up empty too. Widening
+            # stops at the caller's own read scope, never past it.
             keyword_fallback = ctx.hybrid.keyword_search(
                 keyword=payload.question,
                 spaces=payload.spaces,
@@ -940,8 +907,16 @@ def query_ontology(
                     block = blocks.get(str((item.get("node") or {}).get("id")))
                     if block is not None:
                         item["version"] = block
-        except ReadError as exc:
-            raise HTTPException(status_code=400, detail=exc.payload()) from exc
+        return version, selection, outcome, keyword_fallback
+
+    # #826: a pack that leaves the caller's scope during the search takes its rows with it.
+    try:
+        version, selection, outcome, keyword_fallback = settle(
+            lambda: read_scope(ctx.sql, auth.principal), compute)
+    except ReadError as exc:
+        code = 503 if exc.error == SCOPE_CHANGED else 400
+        raise HTTPException(status_code=code, detail=exc.payload()) from exc
+    results = outcome.results[payload.offset:payload.limit]
 
     pack_filter: dict[str, Any] = {
         "pack_ids": selection.effective_pack_ids,
@@ -1031,7 +1006,9 @@ def _refused_write(code: int, error: str, stores: Any) -> HTTPException:
 
 
 def _is_unavailable(state: Any) -> bool:
-    return isinstance(state, str) and (state == "unavailable" or state.startswith("unavailable ("))
+    """A refused data directory counts too (#947). The request is good, and only the operator can end the refusal."""
+    return isinstance(state, str) and (
+        state == "unavailable" or state.startswith(("unavailable (", f"error: {DataDirMismatchError.__name__}:")))
 
 
 def _write_not_confirmed(receipt: dict[str, Any]) -> HTTPException:
@@ -1065,6 +1042,7 @@ def _source_not_confirmed(receipt: dict[str, Any]) -> HTTPException:
         return _refused_write(status.HTTP_409_CONFLICT, _PACK_CHANGED, stores)
     failed = any(
         isinstance(state, str) and state.startswith("error:") and state != "error: rolled back"
+        and not _is_unavailable(state)
         for state in stores.values()
     )
     unavailable = any(_is_unavailable(stores.get(key)) for key in ("graph", "documents"))
@@ -1094,7 +1072,7 @@ def _write_raised(source: str, exc: Exception) -> HTTPException:
         return _refused_write(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), {})
     refused = isinstance(exc, (GraphSchemaMigrationRequired, GraphWriteUnavailable))
     name = type(exc).__name__
-    state = f"unavailable ({name})" if refused else f"error: {name}"
+    state = f"unavailable ({name})" if refused else f"error: {type_or_action(exc)}"
     if source == "ingest":
         return _source_not_confirmed({"stores": {"documents": state}})
     return _write_not_confirmed({"stores": {"graph": state}})

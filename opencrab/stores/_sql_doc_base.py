@@ -283,6 +283,11 @@ class _SqlDocStoreBase(abc.ABC):
     @abc.abstractmethod
     def _exec_write_many(self, statements: list[tuple[str, dict[str, Any]]]) -> list[int]: ...
 
+    def _exec_audit_write(self, sql: str, params: dict[str, Any]) -> int:
+        """Write one ``audit_log`` row. It is not pack content, and a read request writes one
+        too. A store that limits who writes content (#947) overrides this."""
+        return self._exec_write(sql, params)
+
     def _exec_node_write(self, sql: str, params: dict[str, Any], space: str, node_id: str) -> int:
         """Write one ``doc_nodes`` row and return the rowcount.
 
@@ -1057,6 +1062,35 @@ class _SqlDocStoreBase(abc.ABC):
         return int(row[0]) if row else 0
 
     # ------------------------------------------------------------------
+    # Usage of one user (#960)
+    # ------------------------------------------------------------------
+
+    def count_nodes_by_owner(self, owner_id: str) -> int:
+        """The number of ``doc_nodes`` rows whose ``properties.owner_id`` is this string."""
+        return self._count_json_owner("doc_nodes", "properties", "owner_id", owner_id)
+
+    def count_sources_by_user(self, user_id: str) -> int:
+        """The number of ``doc_sources`` rows whose ``metadata.user_id`` is this string."""
+        return self._count_json_owner("doc_sources", "metadata", "user_id", user_id)
+
+    def _count_json_owner(self, table: str, col: str, key: str, value: str) -> int:
+        """Reads the full table: no index covers the key. A row whose value is not a JSON
+        string, or whose column has no valid JSON, belongs to no user."""
+        self._require_available()
+        pred, transform = _json_str_in(self._dialect, col, key, ":owners")
+        sql = f"SELECT COUNT(*) FROM {self._table(table)} WHERE {pred}"  # noqa: S608
+        return int(self._fetch_one(sql, {"owners": transform([value])})[0])
+
+    def count_audit_events(self, subject_id: str, event_type: str) -> int:
+        """The number of audit rows of one subject and event type."""
+        self._require_available()
+        sql = (
+            f"SELECT COUNT(*) FROM {self._table('audit_log')}"  # noqa: S608
+            " WHERE subject_id=:subject_id AND event_type=:event_type"
+        )
+        return int(self._fetch_one(sql, {"subject_id": subject_id, "event_type": event_type})[0])
+
+    # ------------------------------------------------------------------
     # Audit log
     # ------------------------------------------------------------------
 
@@ -1071,7 +1105,7 @@ class _SqlDocStoreBase(abc.ABC):
             ["event_id", "event_type", "subject_id", "details", "timestamp"],
             json_columns=["details"],
         )
-        self._exec_write(
+        self._exec_audit_write(
             sql,
             {
                 "event_id": event_id,
@@ -1084,27 +1118,28 @@ class _SqlDocStoreBase(abc.ABC):
         return event_id
 
     def get_audit_log(
-        self, limit: int = 100, event_type: str | None = None
+        self, limit: int = 100, event_type: str | None = None, subject_id: str | None = None
     ) -> list[dict[str, Any]]:
-        """``limit <= 0``: returns ``[]`` without querying -- same contract
+        """The newest rows. ``event_type`` and ``subject_id`` apply before the limit.
+
+        ``limit <= 0``: returns ``[]`` without querying -- same contract
         as ``list_nodes`` above."""
         self._require_available()
         if limit <= 0:
             return []
-        table = self._table("audit_log")
+        where, params = [], {"lim": limit}
         if event_type:
-            sql = (
-                f"SELECT event_id, event_type, subject_id, details, timestamp"
-                f" FROM {table} WHERE event_type=:event_type"
-                f" ORDER BY timestamp DESC LIMIT :lim"
-            )
-            params = {"event_type": event_type, "lim": limit}
-        else:
-            sql = (
-                f"SELECT event_id, event_type, subject_id, details, timestamp"
-                f" FROM {table} ORDER BY timestamp DESC LIMIT :lim"
-            )
-            params = {"lim": limit}
+            where.append("event_type=:event_type")
+            params["event_type"] = event_type
+        if subject_id is not None:
+            where.append("subject_id=:subject_id")
+            params["subject_id"] = subject_id
+        sql = (
+            f"SELECT event_id, event_type, subject_id, details, timestamp"
+            f" FROM {self._table('audit_log')}"
+            f"{' WHERE ' + ' AND '.join(where) if where else ''}"
+            f" ORDER BY timestamp DESC LIMIT :lim"
+        )
         rows = self._fetch_all(sql, params)
         return [self._row_to_audit(r) for r in rows]
 

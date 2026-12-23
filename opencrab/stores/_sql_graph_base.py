@@ -627,8 +627,8 @@ class _SqlGraphStoreBase(abc.ABC):
             self._graph_tx_state = state
         state.active = active
 
-    def _run_graph_tx(self, callback: Callable[[GraphTx], Any], *, immediate: bool = False, exclusive: bool = False, snapshot_path: Path | None = None) -> Any:
-        """Run a callback on one connection.
+    def _run_graph_tx(self, callback: Callable[[GraphTx], Any], *, immediate: bool = False, exclusive: bool = False, snapshot_path: Path | None = None, read_only: bool = False) -> Any:
+        """Run a callback on one connection. ``read_only`` says that the callback changes nothing.
 
         Concrete adapters override this to supply their native transaction
         boundary.  The fallback keeps small in-memory test adopters useful.
@@ -2454,7 +2454,7 @@ class _SqlGraphStoreBase(abc.ABC):
         def body(tx: GraphTx) -> str:
             return self._graph_fingerprint_tx(tx)
 
-        return self._run_graph_tx(body)
+        return self._run_graph_tx(body, read_only=True)
 
     @staticmethod
     def _validate_provenance_record(record: Any) -> tuple[str, dict[str, Any]]:
@@ -3542,6 +3542,38 @@ class _SqlGraphStoreBase(abc.ABC):
             }
             for pack_id, node_count, sample_title, sample_description in rows
         ]
+
+    def pack_anchor_texts(self, pack_ids: list[str]) -> dict[str, tuple[str, str]]:
+        """``{pack_id: (title, description)}`` of the anchor nodes.
+
+        Only an anchor that ``_scoped_node_where`` counts as a row of the pack
+        is read. So a JSON number ``0`` or ``false`` does not stand for the pack
+        named ``"0"`` or ``"false"``. The JSON reads are those of
+        ``_list_packs_guarded``, so the texts of an own anchor are the same.
+        The legacy schema can hold two anchors with one ``node_id``; ``MAX``
+        picks the same value there too. There is no ``source_package_title``
+        fallback.
+        """
+        self._require_available()
+        table = self._table("graph_nodes")
+        pid = self._dialect.json_get_safe("properties", "pack_id")
+        title = self._dialect.json_get_safe("properties", "title")
+        desc = self._dialect.json_get_safe("properties", "description")
+        owned, transform = self._scoped_node_where("properties", "an_packs", safe=True)
+        out: dict[str, tuple[str, str]] = {}
+        for start in range(0, len(pack_ids), _NEIGHBOR_CHUNK):
+            node_ids = [f"dataset:{p}" for p in pack_ids[start : start + _NEIGHBOR_CHUNK]]
+            placeholders, params = self._in_placeholders(node_ids, "an")
+            params["an_packs"] = transform(pack_ids[start : start + _NEIGHBOR_CHUNK])
+            rows = self._fetch_all(
+                f"SELECT node_id, MAX({title}), MAX({desc}) FROM {table}"  # noqa: S608
+                f" WHERE node_id IN ({placeholders}) AND {owned} AND node_id = 'dataset:' || ({pid})"
+                " GROUP BY node_id",
+                params,
+            )
+            for node_id, found_title, found_desc in rows:
+                out[node_id.removeprefix("dataset:")] = (str(found_title or ""), str(found_desc or ""))
+        return out
 
     @staticmethod
     def _in_placeholders(values: list[str], prefix: str) -> tuple[str, dict[str, str]]:

@@ -687,6 +687,8 @@ class _FakeResult:
 
 
 class _FakeConn:
+    engine = None  # The data directory check reads it (#947). conftest.py replaces the check.
+
     def __init__(self, *, begin_error=None, exit_error=None, rows=1):
         self.begin_error, self.exit_error, self.rows = begin_error, exit_error, rows
         self.committed = False

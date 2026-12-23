@@ -69,10 +69,13 @@ class _RaisingDocs:
     def __init__(self, exc: BaseException) -> None:
         self._exc = exc
 
-    def list_nodes(self) -> Any:
+    def count_nodes_by_owner(self, _owner_id: str) -> int:
         raise self._exc
 
-    def list_sources(self) -> Any:
+    def count_sources_by_user(self, _user_id: str) -> int:
+        raise self._exc
+
+    def count_audit_events(self, _subject_id: str, _event_type: str) -> int:
         raise self._exc
 
     def get_audit_log(self, *_a: Any, **_k: Any) -> Any:

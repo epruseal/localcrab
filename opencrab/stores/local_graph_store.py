@@ -587,7 +587,7 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         if not self._available:
             raise RuntimeError(f"{type(self).__name__} is not available.")
 
-    def _run_graph_tx(self, callback: Callable[[GraphTx], Any], *, immediate: bool = False, exclusive: bool = False, snapshot_path: Path | None = None) -> Any:
+    def _run_graph_tx(self, callback: Callable[[GraphTx], Any], *, immediate: bool = False, exclusive: bool = False, snapshot_path: Path | None = None, read_only: bool = False) -> Any:
         """Run one graph callback on the writer connection.
 
         A graph snapshot is deliberately an executor concern.  It is made

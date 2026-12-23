@@ -31,7 +31,7 @@ from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.common.timefmt import now_iso
 from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
 from opencrab.observability.db_errors import redacted_chain_text
-from opencrab.observability.error_origin import receipt_text
+from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.pack.write_gate import (
     EDGE_STAMPED,
     NODE_STAMPED,
@@ -78,8 +78,9 @@ def _safe_store_status(exc: Exception) -> str:
     being recognized there. 독립 호출의 경고는 기존 예외 정보를 유지한다.
     예외: 임베딩 준비 실패와 벡터 쓰기 실패의 경고는 예외 형 연쇄만 싣는다(#906).
     로더 내부 표식이 켜진 경로는 고정 사유 코드만 기록한다.
+    ``OperatorActionError``는 이 저장소가 쓴 고정 문장이므로 형 이름 뒤에 싣는다(#947).
     """
-    return f"error: {type(exc).__name__}"
+    return f"error: {type_or_action(exc)}"
 
 
 def validate_node_input(

@@ -84,6 +84,7 @@ from typing import Any
 from opencrab.auth import Principal
 from opencrab.common.pack_tags import canonicalize_pack_alias, strip_retired_keys
 from opencrab.grammar.validator import validate_edge, validate_node, validate_node_properties
+from opencrab.observability.error_origin import type_or_action
 from opencrab.pack.fork_remap import (
     REFERENCE_KEYS,
     build_mapping,
@@ -1498,7 +1499,7 @@ def _fork_pack_inner(
             "pack_fork: begin_pack_creation failed for requested_slug=%s: %s",
             requested_slug, exc, exc_info=True,
         )
-        raise _reject(f"pack registration failed ({type(exc).__name__})") from exc
+        raise _reject(f"pack registration failed ({type_or_action(exc)})") from exc
 
     def _registry_kw() -> dict[str, Any]:
         return {} if incarnation is None else {"incarnation": incarnation}
