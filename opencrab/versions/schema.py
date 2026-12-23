@@ -435,6 +435,14 @@ class VersionSchemaState:
 
 def schema_state(conn: sqlite3.Connection) -> str:
     """판본 객체가 전부 있고 기대와 같으면 installed, 하나도 없으면 absent, 그 밖은 partial이다."""
+    state = shape_state(conn)
+    if state == VersionSchemaState.INSTALLED and not base_rows_present(conn):
+        return VersionSchemaState.PARTIAL
+    return state
+
+
+def shape_state(conn: sqlite3.Connection) -> str:
+    """``schema_state``에서 객체의 정의만 본 상태. 스키마 판 번호가 같으면 답도 같다(#1077)."""
     expected = _expected_cached()
     found = {
         str(name).lower(): (kind, sql)
@@ -451,12 +459,15 @@ def schema_state(conn: sqlite3.Connection) -> str:
         got_kind, got_sql = found[name]
         if got_kind != kind or _tokens(got_sql or "") != tokens:
             return VersionSchemaState.PARTIAL
+    return VersionSchemaState.INSTALLED
+
+
+def base_rows_present(conn: sqlite3.Connection) -> bool:
+    """판본 표에 늘 있어야 하는 행이 있는가. 이 행은 스키마 판 번호에 나타나지 않는다."""
     row = conn.execute("SELECT count(*) FROM main.record_clock").fetchone()
     if row is None or row[0] != 1:
-        return VersionSchemaState.PARTIAL
-    if conn.execute("SELECT 1 FROM main.record_tx WHERE seq = 0").fetchone() is None:
-        return VersionSchemaState.PARTIAL
-    return VersionSchemaState.INSTALLED
+        return False
+    return conn.execute("SELECT 1 FROM main.record_tx WHERE seq = 0").fetchone() is not None
 
 
 def is_installed(conn: sqlite3.Connection) -> bool:
