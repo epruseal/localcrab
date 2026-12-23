@@ -1507,7 +1507,9 @@ def test_a_valid_pack_keeps_its_report_to_the_byte(tmp_path):
     chunks = [{"id": f"evidence{i}", "document_id": "resource0", "source": "s", "text": "t",
                "metadata": {"evidence_index": i + 1}} for i in range(4)]
     result = grade_pack(_pack(tmp_path, nodes, edges, chunks))
-    assert "\n".join(result.pop("report")) == GOLDEN_REPORT
+    result.pop("provenance")  # 감점이 없는 출처 집계는 제 시험이 본다(#1092).
+    report = [line for line in result.pop("report") if not line.startswith("   출처(")]
+    assert "\n".join(report) == GOLDEN_REPORT
     assert result == GOLDEN_RESULT
 
 
