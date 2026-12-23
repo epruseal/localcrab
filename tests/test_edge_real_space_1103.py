@@ -147,7 +147,7 @@ def test_the_space_of_a_node_in_another_pack_is_not_told(env, edge):  # noqa: F8
     assert "attributed to a different pack" in answer["error"]
     assert "space" not in answer["error"]
     ingested = _call(env, "pack_ingest", who=env.principal, pack_id=PACK, edges=[_body(edge)])
-    assert "different pack" in ingested["edge_errors"][0] and "space" not in ingested["edge_errors"][0]
+    assert "IdentityWriteRejectedError" in ingested["edge_errors"][0] and "space" not in ingested["edge_errors"][0]
 
 
 @with_stores
