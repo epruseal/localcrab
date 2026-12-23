@@ -35,7 +35,7 @@ pip install -e ".[dev]"
 
 ```bash
 opencrab init
-# 현재 디렉토리에 .env 생성(LOCAL_DATA_DIR 등 기본 설정 포함) + 로컬 사용자와 첫 토큰 1회 생성
+# 현재 디렉토리에 .env 생성(LOCAL_DATA_DIR 등 기본 설정 포함) + 데이터 폴더(local 모드에서 없으면), 로컬 사용자와 첫 토큰 1회 생성
 ```
 
 설정은 실제 환경변수, 현재 디렉터리의 `.env`, 표준 환경 파일(`~/.openclaw/localcrab-kure.env`, `LOCALCRAB_ENV_FILE`로 바꿀 수 있음) 순으로 읽는다. 앞의 것이 뒤의 것을 덮는다. `LOCAL_DATA_DIR`의 기본값은 `~/.local/share/localcrab`이다. `SINGLE_SQLITE_FILE`을 쓰는 단일 root에서는 `opencrab init`이 거부된다(사용자와 토큰은 병합 입력에서 온다).
@@ -168,7 +168,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 
 | 명령어 | 설명 |
 |--------|------|
-| `opencrab init` | `.env` 생성(`--force`로 덮어쓰기) + 로컬 사용자와 첫 토큰 생성. 단일 root에서는 거부 |
+| `opencrab init` | `.env` 생성(`--force`로 덮어쓰기) + 데이터 폴더(local 모드에서 없으면), 로컬 사용자와 첫 토큰 생성. 단일 root에서는 거부 |
 | `opencrab --version` | 설치 메타데이터의 패키지 버전 출력(editable 설치는 재설치 전까지 옛 값, [마이그레이션 10절](./docs/migrations.md#10-배포-절차와-editable-설치)) |
 | `opencrab serve` | MCP 서버 시작 (stdio 기본; `--transport http` 로 Streamable HTTP). 인증은 사용자별 토큰 필수 |
 | `opencrab user add\|list\|disable\|enable` | 사용자 관리 (`add --local`은 stdio/CLI 로컬 주체로 묶음) |
@@ -185,6 +185,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs list` | `<LOCAL_DATA_DIR>/packs/` 아래에서 찾은 팩 목록 |
 | `opencrab packs show <pack_id>` | 팩 매니페스트 상세 |
 | `opencrab packs audit PACK_ID\|--all` | 팩의 그래프, 노드 문서, 원문, 등록부, 벡터가 서로 맞는지 읽기 전용으로 진단한다(`--limit`, `--json-values`, `--file <세트>/single.db`, [검사 표](./docs/pack-contract-layer.md#팩-정합성-진단-237)) |
+| `opencrab packs repair-rows PACK_ID\|--all` | 진단이 찾은 어긋난 노드 행을 고친다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. 단일 SQLite 배치만 받는다 |
 | `opencrab packs backfill-pack-id` | 노드와 엣지에 `pack_id` 역보충 (기본 dry-run, `--dry-run/--no-dry-run`, `--apply`로 적용, `--assume-pack-id`) |
 | `opencrab packs move-nodes` | 단일 SQLite 모드에서 노드 id와 임베딩을 유지해 팩 소속을 이동한다. 기본 동작은 dry run이다. |
 | `opencrab packs reindex-bm25` | BM25 캐시 강제 재구성 |

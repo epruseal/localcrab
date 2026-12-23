@@ -816,8 +816,7 @@ def test_cli_exit_codes_and_output(world):
     unknown = _cli(world, "no-such-pack")
     assert unknown.exit_code == 2 and json.loads(unknown.stdout)["error"] == "pack_not_found"
     assert _cli(world).exit_code == 2 and _cli(world, A, "--all").exit_code == 2
-    world.run("docs", "UPDATE doc_sources SET metadata = json_set(metadata, '$.pack_id', '') WHERE source_id = ?",
-              (f"{B}-src",))
+    world.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.pack_id', '') WHERE node_id = ?", (f"{B}-e3",))
     empty = _cli(world, "")
     assert empty.exit_code == 2 and json.loads(empty.stdout)["error"] == "pack_not_found"
 
