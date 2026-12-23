@@ -18,7 +18,7 @@ SCHEMA DESIGN:
     Three tables hold the three logical collections:
         doc_nodes   — upserted node docs (space × node_id PK)
         doc_sources — ingested source records (source_id PK)
-        audit_log   — append-only event log (uuid4 PK, indexed by timestamp)
+        audit_log   — append-only event log (UUIDv7 PK, indexed by timestamp)
 
     properties / metadata / details are stored as JSON TEXT.  Structured
     columns are avoided because the dict schema is open and varies by caller.
@@ -846,11 +846,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         self._require_available()
         import contextlib
         import os
-        import uuid
 
+        from opencrab.common.ids import time_ordered_id
         from opencrab.stores._json import dump_props
 
-        event_id = str(uuid.uuid4())
+        event_id = time_ordered_id()
         from opencrab.locking import write_lock
 
         transaction = self._shared.joined_tx() if self._shared.in_unit_of_work else self._shared.unit_of_work()

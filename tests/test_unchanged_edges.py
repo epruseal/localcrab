@@ -1,6 +1,6 @@
 """그대로인 엣지를 다시 쓰지 않고, 저장하지 않은 엣지를 저장했다고 적지 않는다 (#1078, #946).
 
-- 저장된 것과 같은 엣지는 적재가 `add_edge`로 보내지 않는다. 감사 행도 늘지 않는다.
+- 저장된 것과 같은 엣지는 적재가 `add_edge`로 보내지 않는다. 행마다의 감사는 적재가 남기지 않는다(#1197).
 - 건너뛰기를 켠 적재와 끈 적재는 저장된 행, 반환값, 사유가 같다.
 - `edge_upsert` 감사 행은 그래프가 이번에 저장한 엣지에만 남는다.
 
@@ -95,7 +95,7 @@ def test_an_unchanged_pack_writes_no_edge_and_no_audit_row(load, monkeypatch, ca
     assert counts == (len(edges), 0, 0)
     env = load.env
     before = _audit(env), _audit(env, "node_upsert"), _edges(env)
-    assert len(before[0]) == len(edges)
+    assert before[:2] == ([], [])
     sent = _calls(monkeypatch, env.builder, "add_edge")
     units = _calls(monkeypatch, env.builder, "_edge_write_unit")
     capsys.readouterr()
@@ -146,7 +146,7 @@ def _mixed(layout, folder, monkeypatch, *, skip, replace, batch):
             _store_edge(env, "Document", "evt:x", "cites", "Document", "a1", "CITES")
             _store_edge(env, "Document", "a1", "nosuch", "Document", "a2", "NOSUCH")
 
-        audit, counters = Counter(_audit(env)), Counter()
+        counters = Counter()
         if not skip:
             monkeypatch.setattr(env.builder, "unchanged_edges", lambda edges, **_kw: [False] * len(edges))
         monkeypatch.setattr(pack_load, "EDGE_BATCH", batch)
@@ -160,8 +160,7 @@ def _mixed(layout, folder, monkeypatch, *, skip, replace, batch):
         counts = load.edges(rows, replace_changed=replace, counters=counters)
         assert sum(counts) == len(rows)
         same = counters.pop("same", 0)
-        return (counts, dict(load.reasons), dict(counters), load.applied, _edges(env),
-                Counter(_audit(env)) - audit), same
+        return (counts, dict(load.reasons), dict(counters), load.applied, _edges(env)), same
     finally:
         env.close()
 

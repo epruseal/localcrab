@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
+import time
+import uuid
 from typing import Any
 
 
@@ -34,3 +37,15 @@ def stable_id(prefix: str, value: Any) -> str:
     """Return ``{prefix}:{16-hex}`` SHA-256 of the canonical-JSON encoding."""
     digest = hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()[:16]
     return f"{prefix}:{digest}"
+
+
+def time_ordered_id() -> str:
+    """시각 순서의 고유 id. UUIDv7(RFC 9562)이다. 앞 48비트가 밀리초이고 나머지는 무작위다(#1197).
+
+    무작위 id를 큰 표의 키로 쓰면 한 줄마다 색인의 아무 쪽이나 고친다. 이 id는 새 줄이 색인의 끝에 모인다.
+    같은 밀리초의 id끼리는 순서가 없다. Python 3.14의 ``uuid.uuid7``을 쓸 수 있게 되면 바꾼다.
+    """
+    value = (time.time_ns() // 1_000_000) << 80 | secrets.randbits(80)
+    value = value & ~(0xF << 76) | 0x7 << 76  # 판(version)
+    value = value & ~(0b11 << 62) | 0b10 << 62  # 모양(variant)
+    return str(uuid.UUID(int=value))

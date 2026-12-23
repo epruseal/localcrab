@@ -122,8 +122,7 @@ class _Env:
                 state["doc_node_spaces"], vec=self.vec, sql=self.sql,
             )
             applied: set = set()
-            counters: Counter = Counter()
-            e_res = pack_load.load_edges(PACK, ef, self.builder, id_map, applied, counters=counters)
+            e_res = pack_load.load_edges(PACK, ef, self.builder, id_map, applied)
             c_res = pack_load.load_chunks_incremental(
                 PACK, cf, self.vec, self.docs, state["chunks"], sql=self.sql,
             )
@@ -144,8 +143,8 @@ class _Env:
         _assert_round_logs(self, records)
         assert _other_rows(self) == other_before
         assert set(audit_before).issubset(set(_audit_rows(self)))
-        written = n_res[0] + n_res[1] + e_res[0] - counters["same"]
-        assert (len(_audit_rows(self)) > len(audit_before)) == (written > 0)
+        # 노드, 엣지, 청크와 마감이 시작과 끝을 한 줄씩 남긴다. 행의 수와 무관하다(#1197).
+        assert len(_audit_rows(self)) == len(audit_before) + 8
         return {"node_errors": (n_res.ingest_err, n_res.cleanup_err),
                 "nodes": _result(n_res), "edges": tuple(e_res),
                 "chunks": _result(c_res), "finalize": fin}
@@ -954,7 +953,6 @@ def test_same_generation_owner_change_rejects_next_unit(tmp_path, monkeypatch, b
                     return pack_load.load_chunks_incremental(PACK, path, env.vec, env.docs, {}, sql=env.sql)
             target_unit = None
         before = env.snapshot()
-        audit_before = _audit_rows(env)
         incarnation = env.shared.pack_incarnation(PACK)
         changed = []
         denied = []
@@ -1005,11 +1003,12 @@ def test_same_generation_owner_change_rejects_next_unit(tmp_path, monkeypatch, b
         assert (env.principal, PACK, True, PACK, {PACK: incarnation}) in denied
         assert all(row[:2] == (env.principal, PACK) for row in denied)
         assert env.shared.pack_incarnation(PACK) == incarnation
-        # 삭제 전 선행 단위는 커밋될 수 있다. 거부 뒤에는 기반 행과 감사가 바뀌지 않는다.
-        assert (env.snapshot(), _audit_rows(env)) == at_revoke[0]
+        # 삭제 전 선행 단위는 커밋될 수 있다. 거부 뒤에는 기반 행이 바뀌지 않는다. 감사에는 끝난 줄만 더해진다.
+        assert env.snapshot() == at_revoke[0][0]
+        added = set(_audit_rows(env)) - set(at_revoke[0][1])
+        assert {row[1] for row in added} <= {"pack_load_end"} and len(added) <= 1
         if target_unit is None:
             assert env.snapshot() == before
-            assert _audit_rows(env) == audit_before
         assert _other_rows(env)
         assert not env.shared.in_unit_of_work
         assert not env.shared.connection().in_transaction

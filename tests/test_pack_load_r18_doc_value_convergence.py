@@ -383,13 +383,13 @@ class TestOldSpaceRecoveryWithAuditFailure:
         f2 = _write_jsonl(tmp_path / "n2.jsonl",
                           [_node(id="n1", node_type="Agent", space="subject")])
 
-        def audit_boom(*_a, **_kw):
-            raise RuntimeError("audit down")
+        def registry_boom(*_a, **_kw):
+            raise RuntimeError("registry down")
 
         with monkeypatch.context() as m:
-            m.setattr(docs, "log_event", audit_boom)
+            m.setattr(builder._sql, "register_node", registry_boom)
             first = _incremental(live, pack_sql, f2)
-        assert first[4] >= 1, "전제: 감사 실패가 err 로 잡힌다"
+        assert first[4] >= 1, "전제: 등록부 실패가 err 로 잡힌다"
 
         second = _incremental(live, pack_sql, f2)
         assert second[4] == 0
