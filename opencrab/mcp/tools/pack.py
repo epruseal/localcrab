@@ -2864,6 +2864,7 @@ def pack_publish(pack_id: str, visibility: str) -> dict[str, Any]:
     from opencrab.mcp.tools import _clean_str, _get_context
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
     from opencrab.pack.ownership import set_visibility as _set_visibility
+    from opencrab.stores._single_file import refused_field
 
     ctx = _get_context()
     principal = current_principal()
@@ -2892,7 +2893,8 @@ def pack_publish(pack_id: str, visibility: str) -> dict[str, Any]:
             ),
         }
     except Exception as exc:  # noqa: BLE001
-        return {"error": safe_tool_error("pack_publish", exc)}
+        # #952: ``refused`` says that the state of the pack stopped the change.
+        return {"error": safe_tool_error("pack_publish", exc), **refused_field(exc)}
 
     return {"status": "ok", "pack_id": pack["pack_id"], "visibility": pack["visibility"]}
 

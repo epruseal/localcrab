@@ -57,6 +57,8 @@ logger = logging.getLogger(__name__)
 class PgDocStore(_SqlDocStoreBase):
     """PostgreSQL-backed document store with the same interface as LocalSQLDocStore."""
 
+    # JSONB cannot hold U+0000. ``write_source`` reads this before the first write (#1010).
+    refuses_nul = True
     _dialect = POSTGRES
 
     def __init__(self, dsn_or_engine: Any, schema: str = "public", *, pg_uow: Any = None) -> None:

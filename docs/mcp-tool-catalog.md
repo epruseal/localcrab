@@ -184,7 +184,7 @@ by-pack 적재기)는 모두 `opencrab.versions.entry`를 거쳐 하나의 쓰�
   객체다. 상태 코드는 입력 오류 400, 상태 충돌 409(`version_precondition_required`,
   `version_state_conflict`, `pack_write_rejected` 등), 쓰기 불가 503, 예상 밖
   실패 500이다. 팩 없음 404와 공개된 남의 팩 403의 `detail`은 `/api/nodes`와 같은 문장이다. 계량은 확정한
-  묶음(`seq`가 있는 응답)만 남긴다. JSON 문법 오류가 있는 본문과 고립 서러게이트가 든 본문은 묶음 검증
+  묶음(`seq`가 있는 응답)만 남긴다. JSON 문법 오류가 있는 본문, 고립 서러게이트가 든 본문, 100단계보다 깊이 중첩한 본문은 묶음 검증
   전에 422로 끝나고 `detail`이 오류 목록이다(#678, `docs/ARCHITECTURE.md` 16절).
 - CLI `opencrab versions record --input PATH|- [--dry-run]`: 결과를 JSON 한 줄로 낸다. 거부와 예상 밖
   실패는 종료 코드 1이다. `record`와 `load`는 로컬 사용자가 없거나 비활성이면 `principal_required`를 낸다.

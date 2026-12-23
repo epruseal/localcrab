@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from opencrab.common.json_walk import MAX_REQUEST_DEPTH, nested_deeper_than
 from opencrab.observability.error_origin import authored_text, type_or_action
 from opencrab.pack.write_gate import boundary_identity_violations
 
@@ -570,6 +571,13 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
             f"tool {name!r}: client-supplied {forbidden} is not allowed -- "
             "the principal is derived server-side from the caller's "
             "authenticated identity, never from tool arguments."
+        )
+
+    # #1010: before the walks below, which recurse. A stored value of this depth also
+    # makes REST responses fail.
+    if nested_deeper_than(arguments, MAX_REQUEST_DEPTH):
+        raise ToolArgumentError(
+            f"tool {name!r}: arguments must not be nested deeper than {MAX_REQUEST_DEPTH} levels"
         )
 
     embedded = _reserved_identity_violations(arguments)

@@ -48,6 +48,7 @@ from opencrab.common.graph_identity import (
     NodeIdentityConflict,
     prepare_node,
 )
+from opencrab.common.json_walk import has_nul
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
@@ -170,6 +171,15 @@ def validate_source_input(
     except (TypeError, ValueError):
         raise ValueError("metadata must contain only values that JSON can represent") from None
     return meta
+
+
+def _reject_nul(meta: Mapping[str, Any], *stores: Any) -> None:
+    """Raise ``ValueError`` when one of ``stores`` cannot hold U+0000 in the metadata (#1010).
+
+    The graph node holds no metadata, so it is saved before such a store fails.
+    """
+    if any(getattr(store, "refuses_nul", None) is True for store in stores) and has_nul(meta):
+        raise ValueError("metadata must not contain U+0000: PostgreSQL cannot store it")
 
 
 def source_write_confirmed(stores: Mapping[str, Any]) -> bool:
@@ -411,7 +421,7 @@ def write_source(
     # alone -- so writing someone else's id silently takes their row.
     meta = check_source(
         docs, vector, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
-        origin=origin,
+        origin=origin, write_vector=write_vector,
     )
 
     required = [sql, graph, docs]
@@ -498,14 +508,17 @@ def write_source(
 def check_source(
     docs: Any, vector: Any, *, source_id: str, metadata: Mapping[str, Any] | None,
     principal: Any, pack_id: str, origin: Literal["client", "server"] = "client",
+    write_vector: bool = True,
 ) -> dict[str, Any]:
-    """임베딩하기 전에 원문을 거부하는 검사 둘이다. 저장할 메타데이터를 돌려준다."""
+    """임베딩하기 전에 원문을 거부하는 검사 셋이다. 저장할 메타데이터를 돌려준다."""
     reason = source_identity_conflict(docs, vector, source_id=source_id, pack_id=pack_id)
     if reason:
         raise identity_rejection("source", source_id, reason)
-    return validate_source_input(
+    meta = validate_source_input(
         metadata, source_id=source_id, principal=principal, pack_id=pack_id, origin=origin,
     )
+    _reject_nul(meta, docs, vector if write_vector else None)
+    return meta
 
 
 def _write_source_legs(

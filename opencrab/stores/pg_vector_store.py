@@ -114,6 +114,9 @@ def _from_pgvector_literal(literal: str) -> list[float]:
 class PgVectorStore:
     """pgvector(PostgreSQL 확장) 어댑터 — SqliteVecStore 공개 계약 미러."""
 
+    # JSONB는 U+0000을 담지 못한다. write_source가 첫 쓰기 전에 읽는다(#1010).
+    refuses_nul = True
+
     def __init__(
         self,
         dsn_or_engine: Any,
