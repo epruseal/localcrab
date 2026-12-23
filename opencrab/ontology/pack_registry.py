@@ -9,6 +9,7 @@ Public API:
     score_pack(question, pack)
     build_candidate_registry(sql_rows, fs_packs)
     load_candidates(sql_rows, local_data_dir, graph)
+    pack_titles(sql_rows, local_data_dir, graph)
 
 Auto-pack scoring is deterministic and keyword-based (no LLM). The first
 implementation returns only the top-1 candidate above ``min_score``; multi-
@@ -28,6 +29,7 @@ from typing import Any
 
 from opencrab.observability.search_trace import decision, observed, span
 from opencrab.ontology.text_cues import without_particles, words_and_names
+from opencrab.pack.ownership import registry_title
 
 logger = logging.getLogger(__name__)
 
@@ -642,8 +644,8 @@ def build_candidate_registry(
     the returned list -- the SQL ``packs`` table is the read-scope authority
     (#143), so admitting a manifest-only pack here would open a path around
     that scope. ``title``/``description`` come from the SQL row when it has
-    a non-empty value; the manifest fills them only when the SQL row does
-    not, since ``pack_publish`` keeps the SQL row current while the
+    a value (a title equal to the pack_id is none, #1119); the manifest fills
+    them only when the SQL row does not, since ``pack_publish`` keeps the SQL row current while the
     manifest is a load-time snapshot. Every other field
     (``source_label``, ``source_url``, ``keywords``, ``tags``, ``counts``,
     ``path``, ``manifest_path``) is manifest-only data with no SQL
@@ -655,7 +657,7 @@ def build_candidate_registry(
     for row in sql_rows:
         pack_id = row["pack_id"]
         fs = fs_by_id.get(pack_id)
-        title = row.get("title") or (fs.title if fs else "") or ""
+        title = registry_title(row) or (fs.title if fs else "") or ""
         description = row.get("description") or (fs.description if fs else "") or ""
         registry.append(
             PackInfo(
@@ -716,6 +718,19 @@ def load_candidates(
         logger.error("pack manifest scan failed: %s", exc, exc_info=True)
         fs_packs = []
     return _fill_from_anchors(build_candidate_registry(sql_rows, fs_packs), graph)
+
+
+def pack_titles(sql_rows: list[dict[str, Any]], local_data_dir: str | Path, graph: Any = None) -> dict[str, str]:
+    """``{pack_id: title}`` for the pack lists, with the title that the search scores (#1119).
+
+    ``""`` means that no source has a title. Only packs without a title in the registry read the
+    manifests and the graph.
+    """
+    titles = {row["pack_id"]: registry_title(row) for row in sql_rows}
+    untitled = [row for row in sql_rows if not titles[row["pack_id"]]]
+    if untitled:
+        titles |= {pack.pack_id: pack.title for pack in load_candidates(untitled, local_data_dir, graph)}
+    return titles
 
 
 # ---------------------------------------------------------------------------

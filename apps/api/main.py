@@ -1559,19 +1559,19 @@ def list_edges(
         raise HTTPException(status_code=500, detail=safe_tool_error("list_edges", exc)) from None
 
 
-def _pack_view(row: dict[str, Any], user_id: str) -> dict[str, Any]:
+def _pack_view(row: dict[str, Any], user_id: str, title: str) -> dict[str, Any]:
     """Narrow an ``opencrab.pack.ownership`` registry row to the five-field
     screen contract (design #149 §5.2/§5.3). ``owner_id``, ``status``,
     ``description`` and ``forked_from`` are never forwarded -- see the design
-    note for why each is excluded. The list adds the times itself (#504). ``title`` falls back to
-    ``pack_id`` when the registry column is NULL/empty so the display-name
+    note for why each is excluded. The list adds the times itself (#504). ``title`` comes from
+    ``pack_titles`` (#1119). It falls back to ``pack_id`` here, so the display-name
     fallback lives in exactly one place (the server), not in the client.
     ``is_owner`` is a display-only derivation, not an authorization
     decision -- ``set_visibility`` below is what actually gates writes.
     """
     return {
         "pack_id": row["pack_id"],
-        "title": row["title"] or row["pack_id"],
+        "title": title or row["pack_id"],
         "visibility": row["visibility"],
         "is_default": row["is_default"],
         "is_owner": row["owner_id"] == user_id,
@@ -1583,11 +1583,13 @@ def list_packs(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.ontology.pack_registry import pack_titles
     from opencrab.pack.ownership import list_packs_for, origin_fields
 
     rows = list_packs_for(ctx.sql, auth.principal)
+    titles = pack_titles(rows, ctx.settings.local_data_dir, ctx.graph)
     packs = sorted(
-        ({**_pack_view(row, auth.user_id), **origin_fields(row, auth.user_id)} for row in rows),
+        ({**_pack_view(row, auth.user_id, titles[row["pack_id"]]), **origin_fields(row, auth.user_id)} for row in rows),
         key=lambda p: p["pack_id"],
     )
     _meter_call(ctx, auth, "/api/packs")
@@ -1601,6 +1603,7 @@ def set_pack_visibility(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    from opencrab.ontology.pack_registry import pack_titles
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, set_visibility
 
     try:
@@ -1618,7 +1621,7 @@ def set_pack_visibility(
         raise _write_raised("set_pack_visibility", exc) from None
 
     _meter_call(ctx, auth, "/api/packs/{pack_id}/visibility")
-    return _pack_view(row, auth.user_id)
+    return _pack_view(row, auth.user_id, pack_titles([row], ctx.settings.local_data_dir, ctx.graph)[row["pack_id"]])
 
 
 ## ─── Remote MCP Server (Streamable HTTP) ────────────────────────────────────

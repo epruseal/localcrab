@@ -1194,7 +1194,9 @@ def content_pack_list(
     reject packs that really exist.
     """
     from opencrab.auth import current_principal
+    from opencrab.config import get_settings
     from opencrab.mcp.tools import _clean_str, _get_context
+    from opencrab.ontology.pack_registry import pack_titles
     from opencrab.pack.ownership import list_packs_for, origin_fields
 
     ctx = _get_context()
@@ -1220,6 +1222,7 @@ def content_pack_list(
             node_count_known = False
     min_nodes_applied = node_count_known
 
+    titles = pack_titles(registry_rows, get_settings().local_data_dir, graph)
     enriched = []
     for row in registry_rows:
         pid = row["pack_id"]
@@ -1230,11 +1233,9 @@ def content_pack_list(
                 continue
         else:
             node_count = None
-        # #146: registry title/description win (they're the authority for
-        # this pack's identity); the graph anchor node is only a fallback
-        # for a pack the registry has no title for yet. This is the DISPLAY
-        # title only. ``_rank_packs`` scores the texts of ``load_candidates``.
-        raw_title = str(row.get("title") or (agg.get("sample_title") if agg else "") or "")
+        # #146: the registry title wins. A pack without one shows the title
+        # that ``_rank_packs`` scores (#1119), then the aggregate's.
+        raw_title = str(titles[pid] or (agg.get("sample_title") if agg else "") or "")
         display_title = raw_title.replace(" ontology pack", "").replace(" ontology Pack", "").strip()
         enriched.append({
             "pack_id": pid,

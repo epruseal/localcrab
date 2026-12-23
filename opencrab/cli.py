@@ -21,7 +21,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -2659,13 +2659,10 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
         raise SystemExit(1)
 
 
-@packs.command("register")
-@click.argument("pack_id")
-@click.option("--apply", "apply_changes", is_flag=True, help="등록한다. 없으면 계획만 낸다.")
-def packs_register(pack_id: str, apply_changes: bool) -> None:
-    """등록부에 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다(#1044). 기본은 읽기 전용 계획이다.
+def _owner_pack_command(action: Callable[..., dict[str, Any]], *, create_doc: bool) -> None:
+    """로컬 사용자의 팩 하나를 다루는 명령을 실행하고 JSON을 낸다. 거부와 실패는 종료 코드 1이다.
 
-    등록부 행만 쓴다. 내용 행은 바꾸지 않는다. 지울 내용이면 packs delete --unregistered를 쓴다.
+    ``action``은 저장소 넷, 로컬 사용자와 데이터 디렉터리를 받는다.
     """
     from opencrab.auth import (
         LocalPrincipalDisabledError,
@@ -2674,7 +2671,6 @@ def packs_register(pack_id: str, apply_changes: bool) -> None:
     )
     from opencrab.config import get_settings
     from opencrab.observability.error_origin import OperatorActionError
-    from opencrab.pack.register import register
     from opencrab.versions.admin import AdminError
 
     cfg = get_settings()
@@ -2682,8 +2678,8 @@ def packs_register(pack_id: str, apply_changes: bool) -> None:
     failure: dict[str, Any] | None = None
     try:
         principal = require_local_principal()
-        stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True, create_doc=False)
-        result = register(stores, principal, pack_id, data_dir=cfg.local_data_dir, apply=apply_changes)
+        stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True, create_doc=create_doc)
+        result = action(stores, principal, data_dir=cfg.local_data_dir)
     except AdminError as exc:
         failure = exc.payload()
     except LocalPrincipalDisabledError:
@@ -2704,6 +2700,38 @@ def packs_register(pack_id: str, apply_changes: bool) -> None:
     click.echo(json.dumps(failure or result, ensure_ascii=False, indent=2))
     if failure:
         raise SystemExit(1)
+
+
+@packs.command("register")
+@click.argument("pack_id")
+@click.option("--apply", "apply_changes", is_flag=True, help="등록한다. 없으면 계획만 낸다.")
+def packs_register(pack_id: str, apply_changes: bool) -> None:
+    """등록부에 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다(#1044). 기본은 읽기 전용 계획이다.
+
+    등록부 행만 쓴다. 내용 행은 바꾸지 않는다. 지울 내용이면 packs delete --unregistered를 쓴다.
+    """
+    from opencrab.pack.register import register
+
+    _owner_pack_command(partial(register, pack_id=pack_id, apply=apply_changes), create_doc=False)
+
+
+@packs.command("set-title")
+@click.argument("pack_id")
+@click.option("--title", default=None, help="새 제목. 빈 제목은 거부한다.")
+@click.option("--description", default=None, help="새 설명. 빈 값은 설명을 지운다.")
+@click.option("--apply", "apply_changes", is_flag=True, help="바꾼다. 없으면 지금 값과 새 값만 낸다.")
+def packs_set_title(pack_id: str, title: str | None, description: str | None, apply_changes: bool) -> None:
+    """등록된 팩의 제목과 설명을 바꾼다(#1119). 기본은 읽기 전용 계획이다. 로컬 사용자의 팩만 받는다.
+
+    팩 등록부와 그래프의 앵커 노드(dataset:PACK_ID)를 함께 바꾼다. 팩 파일은 바꾸지 않는다. 그 파일을 다시 적재하면
+    앵커의 값은 파일의 값으로 돌아가고 등록부의 값은 남는다. 그래서 파일의 앵커도 함께 고친다.
+    """
+    from opencrab.pack.titles import set_title
+
+    _owner_pack_command(
+        partial(set_title, pack_id=pack_id, title=title, description=description, apply=apply_changes),
+        create_doc=apply_changes,
+    )
 
 
 @packs.command("delete")

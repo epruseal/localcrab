@@ -238,7 +238,7 @@ class OntologyBuilder:
         ``partial`` pack (those never reach this branch's
         ``allowed_statuses``).
 
-        Three call sites pass it, and they do not all write in the same
+        Four call sites pass it, and they do not all write in the same
         lifecycle window:
 
         - ``pack_create`` (``opencrab/mcp/tools/pack.py``) -- ``creating``,
@@ -247,7 +247,10 @@ class OntologyBuilder:
           too, also before it copies the content.
         - ``ensure_anchor`` (``opencrab/pack/lifecycle.py``, #194) --
           ``ready``, rebuilding an anchor an already-published pack lost.
-          It is the only caller that sets ``_allow_ready_anchor``.
+        - ``set_title`` (``opencrab/pack/titles.py``, #1119) -- ``ready``,
+          changing the title and description of the anchor.
+
+        The last two set ``_allow_ready_anchor``.
 
         Everything else -- including the pack loader and every ordinary
         ``ontology_add_node``/REST call -- leaves it at the default False.
@@ -257,8 +260,8 @@ class OntologyBuilder:
         ``authorize``'s own default of ``ready``. It exists so that an
         anchor write says out loud which lifecycle window it belongs to,
         rather than reading as an ordinary write that happens to land on an
-        anchor-shaped node. ``ensure_anchor`` gates on ``ready`` before it
-        ever gets here, so no other status is reachable through it.
+        anchor-shaped node. Its callers gate on ``ready`` before they
+        ever get here, so no other status is reachable through it.
 
         ``fork_copy`` (design v7 §4-C-2) is the second, narrower, opt-in:
         when True, authorization goes through

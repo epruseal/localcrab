@@ -176,6 +176,16 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     }
 
 
+def registry_title(row: dict[str, Any]) -> str:
+    """The title that the registry row holds, or ``""`` when it holds none (#1119).
+
+    A title equal to the pack id says nothing that the id does not. It counts as no title, so
+    the readers go on to the manifest and to the anchor node.
+    """
+    title = str(row.get("title") or "").strip()
+    return "" if title == row["pack_id"] else title
+
+
 def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
     """Return the owner flag and the three times that every pack list shows (#504).
 
@@ -1230,6 +1240,32 @@ def delete_pack_row(
             params,
         )
         return result.rowcount > 0
+
+
+def set_pack_texts(sql: Any, principal: Principal, pack_id: str, changes: dict[str, str]) -> None:
+    """Change ``title``, ``description`` or both of one ready pack that ``principal`` owns (#1119).
+
+    ``pack.titles`` holds ``write.lock`` and has checked the pack. In an open unit of work the
+    change joins that transaction. ``ingested_at`` stays, because no content changed.
+    """
+    from sqlalchemy import text
+
+    from opencrab.execution._sql import is_sqlite, now_expr, write_connection
+
+    sets = ", ".join(f"{column} = :{column}" for column in ("title", "description") if column in changes)
+    statement = (
+        f"UPDATE packs SET {sets}, updated_at = {now_expr(sql)} "  # noqa: S608
+        "WHERE pack_id = :pid AND owner_id = :oid AND status = 'ready'"
+    )
+    uow = getattr(sql, "_pg_uow", None)
+    if uow is not None and uow.active:
+        unit = uow.connection(write=True)
+    else:
+        unit = write_connection(sql) if is_sqlite(sql) else pack_write(sql._engine)
+    with unit as conn:
+        changed = conn.execute(text(statement), {**changes, "pid": pack_id, "oid": principal.user_id})
+        if changed.rowcount != 1:
+            raise PackNotFoundError(pack_id)
 
 
 def mark_pack_ready(sql: Any, pack_id: str, owner_id: str, *, incarnation: str | None = None) -> bool:
