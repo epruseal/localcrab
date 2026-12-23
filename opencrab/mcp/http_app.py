@@ -101,6 +101,7 @@ from opencrab.mcp import tools as tools_pkg
 from opencrab.mcp.server import INTERNAL_ERROR, MCPServer
 from opencrab.mcp.tools import tool_pool_kind
 from opencrab.observability import db_errors
+from opencrab.stores.resilient_embedding import PROCESS_USAGE
 
 logger = logging.getLogger(__name__)
 
@@ -1051,16 +1052,32 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
         # for parity with GET (401 before 405).
         return Response(status_code=405, headers={"Allow": "POST", **_NO_STORE})
 
+    @router.get("/status")
+    @router.get("/status/", include_in_schema=False)
+    async def status(
+        request: Request,
+        creds: HTTPAuthorizationCredentials | None = Depends(bearer),
+    ):
+        """#89: embedding calls of THIS process, remote and local fallback.
+
+        Each server process has its own counts, so ask each one. The handler
+        reads counters in memory. It builds no tool context and opens no
+        vector store; only the token lookup reads the database.
+        """
+        await _check_off_loop(request, creds)
+        return JSONResponse({"embedding": PROCESS_USAGE.snapshot()}, headers=_NO_STORE)
+
     return router
 
 
-def _is_mcp(request: Request) -> bool:
-    """True for /mcp and its trailing-slash alias, and nothing else."""
-    return request.url.path.rstrip("/") == "/mcp"
+def _is_guarded(request: Request) -> bool:
+    """True for the paths ``mcp_router`` serves (/mcp, and /status since #89)
+    and their trailing-slash aliases, and nothing else."""
+    return request.url.path.rstrip("/") in ("/mcp", "/status")
 
 
 def install_mcp_no_store(app: FastAPI) -> None:
-    """Guarantee ``Cache-Control: no-store`` on every ``/mcp`` response.
+    """Guarantee ``Cache-Control: no-store`` on every ``/mcp`` and ``/status`` response.
 
     The per-handler headers cover the responses this module writes, but not the
     ones the framework produces on its own -- 405s from route matching,
@@ -1077,7 +1094,7 @@ def install_mcp_no_store(app: FastAPI) -> None:
     @app.middleware("http")
     async def _no_store(request: Request, call_next):
         response = await call_next(request)
-        if _is_mcp(request):
+        if _is_guarded(request):
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -1089,10 +1106,10 @@ def install_mcp_no_store(app: FastAPI) -> None:
     # layer that sees it -- verified by injecting a handler-level raise and
     # watching the 500 come back with no Cache-Control before this existed.
     async def _no_store_on_error(request: Request, exc: Exception):
-        if not _is_mcp(request):
+        if not _is_guarded(request):
             # Registered app-wide because Starlette takes only one bare
             # Exception handler, but this function has no business changing
-            # anything outside /mcp -- apps/api serves /api/* from the same
+            # anything outside those paths -- apps/api serves /api/* from the same
             # app, and swapping its 500 body for this one would be a
             # behaviour change nobody asked for. Re-raising hands the request
             # straight back to ServerErrorMiddleware, which produces exactly
@@ -1108,6 +1125,7 @@ def install_mcp_no_store(app: FastAPI) -> None:
 def install_mcp_origin_guard(app: FastAPI) -> None:
     """#136: Origin validation on every ``/mcp`` request (2026-07-28
     Streamable HTTP "Security & Endpoint" MUST -- DNS-rebinding defence).
+    ``/status`` takes the same token, so it sits behind the same check (#89).
 
     App-level middleware, NOT a route check: framework-generated responses
     (e.g. the 405 for an unrouted PUT) must also sit behind it, so an
@@ -1133,7 +1151,7 @@ def install_mcp_origin_guard(app: FastAPI) -> None:
 
     @app.middleware("http")
     async def _origin_guard(request: Request, call_next):
-        if _is_mcp(request):
+        if _is_guarded(request):
             origin = request.headers.get("origin")
             if origin is not None and not protocol.origin_allowed(origin, allowed):
                 return JSONResponse(

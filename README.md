@@ -339,6 +339,22 @@ opencrab serve
 export OPENAI_API_BASE="http://embed-host-1:1234/v1,http://embed-host-2:1234/v1"
 ```
 
+**폴백 사용 확인**: 폴백은 느리고 경고 로그 말고는 겉으로 드러나지 않는다. HTTP로 실행한 서버(`opencrab serve --transport http`와 REST 앱)는 `GET /status`로 그 프로세스의 임베딩 호출 수를 보인다. 인증과 Origin 규칙은 `/mcp`와 같다.
+
+```bash
+curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
+```
+
+| 값 | 뜻 |
+|---|---|
+| `primary_calls`, `primary_failures` | 원격이 처리한 호출과 실패한 호출. 건너뛴 원격은 세지 않는다 |
+| `fallback_calls`, `fallback_failures` | 로컬 폴백이 처리한 호출과 실패한 호출 |
+| `last_primary_at`, `last_primary_failure_at`, `last_fallback_at` | 마지막으로 처리하거나 실패한 시각(UTC). 없으면 `null` |
+| `fallback_since` | 원격이 마지막으로 처리한 뒤 폴백이 처음 처리한 시각. 원격이 다시 처리하면 `null`이다. 원격 장애가 시작한 시각이 아니다 |
+| `counting_since` | 세기 시작한 시각. 서버를 다시 시작하면 모든 수가 0이 된다 |
+
+값은 모두 `embedding` 아래에 있다. 호출 하나는 엔드포인트를 한 번 부른 것이며 문장 수가 아니다. 서버 프로세스마다 따로 세므로 각각 물어본다. stdio 서버는 HTTP가 없어 이 조회를 받지 않는다. `opencrab ingest`는 끝에 같은 수를 한 줄로 낸다.
+
 ## 벡터 스토어 백엔드 (`VECTOR_BACKEND`)
 
 벡터를 어디에 저장하고 검색할지 고릅니다. 명시하지 않으면 저장소 모드를 따릅니다.
