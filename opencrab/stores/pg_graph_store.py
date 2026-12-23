@@ -38,6 +38,7 @@ from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._pg_data_dir import pack_write
 from opencrab.stores._sql_dialect import POSTGRES
 from opencrab.stores._sql_graph_base import (
+    EDGE_IN_INDEX,
     EDGE_PACK_INDEX,
     GRAPH_STORE_SCHEMA,
     GraphTx,
@@ -47,15 +48,22 @@ from opencrab.stores._sql_graph_base import (
 logger = logging.getLogger(__name__)
 
 
-def _is_edge_pack_definition(definition: str | None) -> bool:
-    """#822: whether a ``pg_indexes.indexdef`` is exactly the optional edge pack index.
+# The optional indexes (#822, #1033) and their key lists as ``pg_indexes.indexdef`` prints them.
+_OPTIONAL_INDEX_KEYS = {
+    EDGE_PACK_INDEX.name: "((properties ->> 'pack_id'::text))",
+    EDGE_IN_INDEX.name: EDGE_IN_INDEX.expr,
+}
+
+
+def _is_optional_definition(name: str, definition: str | None) -> bool:
+    """Whether a ``pg_indexes.indexdef`` is exactly the optional index ``name``.
 
     The JSON key is case and whitespace sensitive, so the text is not normalized.
     Only the schema name between the two parts varies.
     """
     text = definition or ""
-    return text.startswith(f"CREATE INDEX {EDGE_PACK_INDEX.name} ON ") and text.endswith(
-        f".{EDGE_PACK_INDEX.table} USING btree (((properties ->> 'pack_id'::text)))"
+    return text.startswith(f"CREATE INDEX {name} ON ") and text.endswith(
+        f".{EDGE_PACK_INDEX.table} USING btree ({_OPTIONAL_INDEX_KEYS[name]})"
     )
 
 
@@ -312,10 +320,10 @@ class PGGraphStore(_SqlGraphStoreBase):
                 secondary = []
                 primary = 0
                 for name, definition in indexes:
-                    # #822: the edge pack index may be present or absent. Another
+                    # #822, #1033: an optional index may be present or absent. Another
                     # definition under its name is refused.
-                    if name == EDGE_PACK_INDEX.name:
-                        if not _is_edge_pack_definition(definition):
+                    if name in _OPTIONAL_INDEX_KEYS:
+                        if not _is_optional_definition(name, definition):
                             return "partial"
                         continue
                     normalized = "".join((definition or "").lower().split())

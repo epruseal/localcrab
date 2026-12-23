@@ -41,10 +41,12 @@ rowid 정의와 ``fts5_storage.c``의 ``sqlite3Fts5StorageDeleteAll``).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import heapq
 import json
 import sqlite3
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 MAX_ROWID = 9223372036854775807
@@ -180,3 +182,24 @@ def save(conn: sqlite3.Connection, certificate: Certificate) -> None:
         certificate.dirty_changed = False
     mark = _mark(conn, certificate.fts)
     conn.execute(sql, (_MARK_ID, json.dumps([mark, certificate.high]).encode()))
+
+
+@contextlib.contextmanager
+def kept_over_ddl(conn: sqlite3.Connection, indexes: Iterable[str]) -> Iterator[None]:
+    """FTS 색인을 건드리지 않는 DDL의 앞뒤를 감싸, 유효했던 인증을 새 ``schema_version``에 맞춘다.
+
+    호출자의 쓰기 트랜잭션 안에서 쓴다. FTS 가상 표가 없는 색인은 건너뛴다. ``%_data``와 이름만 같은 일반
+    표의 행은 지우지 않는다. 유효하지 않은 인증은 지운다. 백업을 복원한
+    파일은 ``schema_version``이 원본보다 작으므로, 남겨 두면 DDL을 되풀이하는 동안 값이 다시 같아져 인증이
+    되살아날 수 있다. 다음 보호 쓰기가 색인을 읽어 다시 만든다. 블록의 예외는 그대로 올리고 아무것도 적지
+    않는다.
+    """
+    held = {fts: load(conn, fts) for fts in indexes if conn.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ? AND sql LIKE 'CREATE VIRTUAL TABLE%'",
+        (fts,)).fetchone()}
+    yield
+    for fts, certificate in held.items():
+        if certificate is None:
+            conn.execute(f"DELETE FROM main.{fts}_data WHERE id IN (?, ?)", (_MARK_ID, _DIRTY_ID))
+        else:
+            save(conn, certificate)
