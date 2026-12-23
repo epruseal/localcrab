@@ -6,6 +6,7 @@ import logging
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from opencrab.ontology.builder import (
     store_write_succeeded_for,
 )
 from opencrab.stores.factory import make_doc_store, make_graph_store, make_sql_store
+from opencrab.stores.sql_store import shared_write_unit
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +280,18 @@ def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[N
             close_quietly(store, "vault import store")
 
 
+@contextmanager
+def _source_unit(sql: Any, pack_id: str) -> Iterator[None]:
+    """원문 한 건을 쓰는 단위. 단일 파일의 쓰기는 팩을 확인한 작업 단위 안에서만 된다."""
+    shared = getattr(sql, "shared_file", None)
+    if shared is None:
+        yield
+        return
+    with shared_write_unit(sql):
+        shared.validate_pack_writes({pack_id: shared.pack_incarnation(pack_id)})
+        yield
+
+
 def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | None, pack_id: str | None) -> dict[str, Any]:
     # notes=None 분기는 실제 호출자가 없는 죽은 코드다(테스트 편의용 시그니처로
     # 남겨둔다 -- #190 범위 밖). 도달할 경우에 대비해 튜플 언패킹만 안전하게
@@ -483,20 +497,21 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
             conflict = source_identity_conflict(docs, None, source_id=source_id, pack_id=target_pack_id)
             if conflict is not None:
                 raise ValueError(identity_reject_message("source", source_id, conflict))
-            docs.upsert_source(
-                source_id=source_id,
-                text=note.text,
-                metadata={
-                    "pack_id": target_pack_id,
-                    "source": "obsidian",
-                    "workspace_id": workspace_id,
-                    "workspace_label": vault_root.name,
-                    "relative_path": note.rel_path,
-                    "title": title,
-                    "tags": note.tags,
-                    "wikilinks": note.wikilinks,
-                },
-            )
+            with _source_unit(sql, target_pack_id):
+                docs.upsert_source(
+                    source_id=source_id,
+                    text=note.text,
+                    metadata={
+                        "pack_id": target_pack_id,
+                        "source": "obsidian",
+                        "workspace_id": workspace_id,
+                        "workspace_label": vault_root.name,
+                        "relative_path": note.rel_path,
+                        "title": title,
+                        "tags": note.tags,
+                        "wikilinks": note.wikilinks,
+                    },
+                )
 
             edges.record(
                 builder.add_edge(

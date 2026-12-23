@@ -16,7 +16,7 @@ LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니�
 - **한국어 검색 품질**: OpenAI 호환 임베딩 서버(LM Studio 등) + 로컬 GGUF 폴백으로 KURE-v1 등 한국어 특화 모델 지원.
 - **MCP 서버**: Claude Code·IDE·원격 클라이언트에 stdio 또는 직접 Streamable HTTP(`serve --transport http`)로 연결.
 - **팩 내보내기** (선택): 구축한 그래프를 OpenCrab Pack v1 ZIP으로 내보내기 가능.
-- **단일 파일 배치** (선택, 기본 꺼짐): 다섯 SQLite 파일을 root 디렉터리 하나의 `single.db`로 합쳐 운영한다(`SINGLE_SQLITE_FILE`). 전환 절차는 [마이그레이션](#마이그레이션)에 있다.
+- **단일 파일 배치** (새 설치의 기본): 그래프, 문서, 벡터, SQL을 데이터 폴더의 `single.db` 하나에 둔다. 다섯 파일로 쓰던 폴더는 그대로 쓸 수 있고, 합치는 절차는 [마이그레이션](#마이그레이션)에 있다.
 
 버전 2.0.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
 
@@ -38,7 +38,9 @@ opencrab init
 # 현재 디렉토리에 .env 생성(LOCAL_DATA_DIR 등 기본 설정 포함) + 데이터 폴더(sqlite 모드에서 없으면), 로컬 사용자와 첫 토큰 1회 생성
 ```
 
-설정은 실제 환경변수, 현재 디렉터리의 `.env`, 표준 환경 파일(`~/.openclaw/localcrab-kure.env`, `LOCALCRAB_ENV_FILE`로 바꿀 수 있음) 순으로 읽는다. 앞의 것이 뒤의 것을 덮는다. `LOCAL_DATA_DIR`의 기본값은 `~/.local/share/localcrab`이다. `SINGLE_SQLITE_FILE`을 적었으면 `opencrab init`이 거부된다(사용자와 토큰은 병합 입력에서 온다).
+설정은 실제 환경변수, 현재 디렉터리의 `.env`, 표준 환경 파일(`~/.openclaw/localcrab-kure.env`, `LOCALCRAB_ENV_FILE`로 바꿀 수 있음) 순으로 읽는다. 앞의 것이 뒤의 것을 덮는다. `LOCAL_DATA_DIR`의 기본값은 `~/.local/share/localcrab`이다. `SINGLE_SQLITE_FILE`은 적지 않는다. 적었으면 `opencrab init`이 거부된다. 끊긴 `opencrab init`은 다시 실행하면 이어서 끝난다.
+
+노드와 원문을 쓰기 전에 임베딩을 준비한다. 임베딩 서버(`OPENAI_API_BASE`)를 켜거나 로컬 모델을 쓰는 `gguf`를 함께 설치한다([임베딩 백엔드](#임베딩-백엔드)). 단일 파일은 임베딩하지 못한 노드와 원문을 저장하지 않고 쓰기를 거부한다. `EMBED_DIM`과 `VECTOR_COLLECTION`은 벡터 표를 처음 만들 때 굳는다. 그 전에는 바꿀 수 있다.
 
 ### 3. 실행
 
@@ -49,14 +51,17 @@ opencrab serve
 
 **SQLite 모드 스토어 구성:**
 
-| 역할 | 백엔드 | 파일 (`LOCAL_DATA_DIR` 기준) |
-|------|--------|------------------------------|
-| 그래프 | `LocalGraphStore` (SQLite BFS) | `graph.db` |
-| 문서 | `LocalSQLDocStore` (SQLite) | `doc_store.db` |
-| 벡터 | `SqliteVecStore` | `vectors.db` |
-| SQL | SQLStore (SQLite) | `opencrab.db` |
+| 역할 | 백엔드 | 새 설치 (`LOCAL_DATA_DIR` 기준) | 다섯 파일 배치 |
+|------|--------|------------------------------|------|
+| 그래프 | `LocalGraphStore` (SQLite BFS) | `single.db` | `graph.db` |
+| 문서 | `LocalSQLDocStore` (SQLite) | `single.db` | `doc_store.db` |
+| 벡터 | `SqliteVecStore` | `single.db` | `vectors.db` |
+| SQL | SQLStore (SQLite) | `single.db` | `opencrab.db` |
+| 사용량 | SQLStore (SQLite) | `billing.db` | `billing.db` |
 
-**단일 파일 배치(선택, 기본 꺼짐):** graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. `LOCAL_DATA_DIR`이 단일 root이면 스스로 알아보므로 `SINGLE_SQLITE_FILE`은 비워 두어도 된다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=sqlite`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 명령은 `opencrab packs delete`이고 MCP와 REST 삭제 도구는 없다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
+`opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 데이터 폴더에 이 제품의 DB 파일이 없으면 단일 파일로 시작한다. 이미 다섯 파일이 있는 폴더는 그대로 쓴다. `VECTOR_BACKEND=pgvector`처럼 단일 파일을 쓸 수 없는 설정은 다섯 파일로 시작한다. 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없고, PostgreSQL 이관 도구는 아직 단일 파일을 읽지 않는다. PostgreSQL을 쓸 계획이면 처음부터 그 설정으로 시작한다.
+
+**단일 파일 배치:** graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. `LOCAL_DATA_DIR`이 단일 root이면 스스로 알아보므로 `SINGLE_SQLITE_FILE`은 비워 두어도 된다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=sqlite`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 명령은 `opencrab packs delete`이고 MCP와 REST 삭제 도구는 없다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
 
 > 벡터 백엔드는 정하지 않으면 `STORAGE_MODE`를 따릅니다. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend), [벡터 백엔드 매트릭스](./docs/vector-backends.md).
 
@@ -371,7 +376,7 @@ curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
 모드×옵션 조합 전체 매트릭스와 백엔드별 장단점 상세는 [벡터 스토어 백엔드 매트릭스](./docs/vector-backends.md) 참고.
 
 **`sqlite-vec` (`STORAGE_MODE=sqlite` 기본)**: sqlite-vec(vec0). 벡터를 graph/doc/sql 과 **같은 SQLite WAL 규율**로
-저장합니다. 앱이 직접 임베딩한 뒤 `vec0` 테이블에 INSERT합니다. 벡터 DB는 `LOCAL_DATA_DIR/vectors.db`.
+저장합니다. 앱이 직접 임베딩한 뒤 `vec0` 테이블에 INSERT합니다. 벡터는 단일 파일에서 `single.db`에, 다섯 파일 배치에서 `vectors.db`에 있습니다.
 설계와 트레이드오프: `docs/vector-backends.md` sqlite-vec 절.
 
 > 특성: pack-scoped 검색은 매우 빠르나(수 ms), 전역(pack 미지정) 검색은 기본 브루트포스라 대규모에서 느립니다.
@@ -387,7 +392,7 @@ curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
 | 환경변수 | 기본값 | 설명 |
 |----------|--------|------|
 | `VECTOR_BACKEND` | _(미설정 = 저장소 모드를 따름)_ | `sqlite-vec` \| `pgvector` |
-| `VECTOR_DB_FILE` | `vectors.db` | sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위) |
+| `VECTOR_DB_FILE` | `vectors.db` | 다섯 파일 배치의 sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위). 단일 파일은 쓰지 않는다 |
 | `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. DB에 있는 vec0 표와 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(`docs/vector-backends.md`) |
 | `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색과 큰 팩 범위(팩 32개 초과) 검색의 2단계 양자화 가속(sqlite-vec 전용) |
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수(recall 튜닝). 큰 팩 범위 검색은 범위 안에서 조건에 맞는 행 `max(이 값, 4096)`개를 후보 예산으로 쓴다 |

@@ -55,11 +55,20 @@ silently doing nothing:
   there, which would split the checked/locked path from the one the
   database actually opens).
 - The directory it names already exists. The server never creates the
-  directory itself, only the database file inside one that's already
+  directory itself, only the database files inside one that's already
   there — creating `${PLUGIN_DATA}` remains this package's client's job.
 - No store file is missing. If `graph.db` or `doc_store.db` is there without
   `opencrab.db`, or a file is gone from a directory that had content, the
   server names the file and creates nothing.
+
+A directory with none of this product's database files gets one SQLite file,
+`single.db`, with `billing.db` and four small files that describe them. A
+directory that already has separate files keeps them.
+
+**Set up embeddings before the first write.** The single file stores a node or
+a source together with its vector, so a write is refused while no embedding
+server answers and the local model (the `gguf` extra) is not installed. Put
+`OPENAI_API_BASE` and `EMBED_DIM` in `<PLUGIN_DATA>/localcrab.env`.
 
 When bootstrap actually creates the local user and store, the server prints
 one line to stderr naming the path and the new user id. A directory that's

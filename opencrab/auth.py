@@ -882,6 +882,7 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     from opencrab.stores.sql_store import SQLStore
 
     settings = get_settings()
+    settings.detect_single_file()  # 설정을 읽은 뒤에 다른 프로세스가 root를 만들었을 수 있다.
     if settings.single_sqlite_file:
         # 결속 검증이 잘못된 디렉터리를 이미 막으므로 아래 G2~G4와 reject_single_root는 비단일 모드만 지난다.
         return _user_of_single_root(settings)

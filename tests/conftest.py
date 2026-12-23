@@ -298,6 +298,8 @@ PRINCIPAL_REFUSAL_EXPECTED = {
         for state in ("missing_store", "missing_table", "no_user")
         for cmd in ("record", "load")
     },
+    "tests/test_issue973_new_install.py::test_the_example_data_needs_a_user_before_it_opens_a_store":
+        "사용자가 없는 폴더에서 예시 자료가 파일을 만들지 않는지 검사한다",
     "tests/test_pack_register_command.py::test_the_local_user_of_the_command[five]":
         "사용자가 없는 경우와 비활성인 경우의 답이 다른지 검사한다",
 }

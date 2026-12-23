@@ -9,7 +9,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -37,7 +39,6 @@ from tests.test_issue973_new_root import (
 )
 
 PENDING = "vector_table_pending"
-FIVE = {"graph.db", "doc_store.db", "opencrab.db", "vectors.db"}
 
 
 def names(folder: Path) -> set[str]:
@@ -68,6 +69,30 @@ def new(tmp_path, monkeypatch):
     return folder
 
 
+@pytest.fixture
+def embedding_server():
+    """하위 프로세스가 쓸 임베딩 서버. 차원은 4다."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            texts = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
+            data = [{"index": number, "embedding": [1.0, 2.0, 3.0, float(len(text))]} for number, text in enumerate(texts)]
+            body = json.dumps({"data": data}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield {"OPENAI_API_BASE": f"http://127.0.0.1:{server.server_port}/v1", "EMBED_DIM": "4"}
+    server.shutdown()
+    server.server_close()
+
+
 def init() -> tuple[int, str]:
     from click.testing import CliRunner
 
@@ -90,7 +115,7 @@ def first_start(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_the_first_steps_of_the_readme_use_one_file(tmp_path) -> None:
+def test_the_first_steps_of_the_readme_use_one_file(tmp_path, embedding_server) -> None:
     from opencrab.auth import verify_token
     from opencrab.stores import factory
 
@@ -99,7 +124,7 @@ def test_the_first_steps_of_the_readme_use_one_file(tmp_path) -> None:
     assert first.returncode == 0, first.stdout + first.stderr
     assert names(folder) == ROOT_FILES
     token = next(word for word in first.stdout.split() if word.startswith("lc_"))
-    with closing(factory.make_auth_sql_store(settings_for(folder))) as sql:
+    with closing(factory.make_auth_sql_store(settings_for(tmp_path).at_folder(folder))) as sql:
         assert verify_token(sql, token).user_id == users(folder)[0]
 
     calls = [
@@ -109,7 +134,7 @@ def test_the_first_steps_of_the_readme_use_one_file(tmp_path) -> None:
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ontology_get_node", "arguments": {
             "node_id": "d1"}}},
     ]
-    served = _run(tmp_path, "serve", stdin="".join(json.dumps(call) + "\n" for call in calls))
+    served = _run(tmp_path, "serve", stdin="".join(json.dumps(call) + "\n" for call in calls), **embedding_server)
     answers = {answer["id"]: answer for answer in map(json.loads, served.stdout.splitlines())}
     assert answers[2]["result"].get("isError", False) is False, answers[2]
     assert "one" in json.dumps(answers[3]["result"]), answers[3]
@@ -165,15 +190,24 @@ def test_a_backup_of_an_unused_root_can_be_restored(new, monkeypatch) -> None:
 
 
 def test_a_new_root_has_the_objects_of_a_converted_one(new, tmp_path, monkeypatch) -> None:
-    """전환한 설치와 표, 색인, 트리거의 정의가 같다. 벡터 표만 아직 없다."""
+    """처음 쓴 뒤에는 전환한 설치와 표, 색인, 트리거의 정의가 같다. 첫 쓰기가 만드는 색인도 생긴다."""
+    from opencrab.stores.sql_store import shared_write_unit
+
     assert init()[0] == 0
+    stores = _make_four(settings_for(new))
+    try:
+        graph, docs, _vec, sql = stores
+        (pack, incarnation), = rows(new, "SELECT pack_id, incarnation FROM packs")
+        with shared_write_unit(sql):
+            sql.shared_file.validate_pack_writes({pack: incarnation})
+            graph.upsert_node("Entity", "n1", {"pack_id": pack, "name": "one"})
+            docs.upsert_source("s1", "text", {"pack_id": pack})
+    finally:
+        _close_all(stores)
     query = "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_stat%'"
     made = set(rows(new, query))
     (tmp_path / "other").mkdir()
-    converted = set(rows(_authorized_and_pointed(tmp_path / "other", monkeypatch).root, query))
-    vectors = {row for row in converted if row[1].startswith("vectors_kure") or "vectors_kure" in row[1]}
-    assert vectors and {row[1] for row in made - converted} == {PENDING}
-    assert converted - made == vectors
+    assert made == set(rows(_authorized_and_pointed(tmp_path / "other", monkeypatch).root, query))
 
 
 # ---------------------------------------------------------------------------
@@ -350,12 +384,13 @@ def test_starts_at_the_same_time_make_one_user(tmp_path) -> None:
     assert names(folder) == ROOT_FILES and len(users(folder)) == 1
 
 
-def test_the_first_start_serves_in_the_same_process(tmp_path) -> None:
+def test_the_first_start_serves_in_the_same_process(tmp_path, embedding_server) -> None:
     folder = tmp_path / "data"
     folder.mkdir()
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ontology_add_node", "arguments": {
         "space": "resource", "node_type": "Document", "node_id": "d1", "properties": {"title": "one"}}}}
-    done = _run(tmp_path, "serve", stdin=json.dumps(call) + "\n", LOCAL_DATA_DIR=str(folder), OPENCRAB_BOOTSTRAP_ON_EMPTY="1")
+    done = _run(tmp_path, "serve", stdin=json.dumps(call) + "\n", LOCAL_DATA_DIR=str(folder),
+                OPENCRAB_BOOTSTRAP_ON_EMPTY="1", **embedding_server)
     assert done.returncode == 0 and "auto-bootstrapped local user" in done.stderr, done.stderr
     answer = json.loads(done.stdout.splitlines()[0])
     assert answer["result"].get("isError", False) is False, answer
