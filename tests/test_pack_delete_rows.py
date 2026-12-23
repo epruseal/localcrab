@@ -63,6 +63,7 @@ def test_each_table_is_read_whole_once_in_the_plan_and_twice_in_the_transaction(
     등록부의 표는 한 번도 통째로 읽지 않는다.
     """
     drop_document_indexes(world.path("docs"))
+    world.run("graph", "DROP INDEX IF EXISTS idx_edges_pack")
     _doc(world, "bad", "{")
     if unregistered:
         world.run("sql", "DELETE FROM packs WHERE pack_id = ?", (A,))
@@ -247,8 +248,11 @@ def _make_set(world: World) -> str:
 def test_one_set_serves_two_deletions_and_restores_both(world):
     """한 세트로 두 팩을 이어서 지운다. 먼저 지운 팩의 삭제가 남의 엣지를 지웠어도 받는다. 되돌리면 둘 다 돌아온다."""
     _edge_of_other(world)
+    world.run("sql", "UPDATE packs SET updated_at = '2026-01-01 00:00:00'")
     before, set_dir = _dump(world), _make_set(world)
     for pack in (A, B):
+        changed = world.run("sql", "SELECT updated_at <> '2026-01-01 00:00:00' FROM packs WHERE pack_id = ?", (pack,))
+        assert changed == [(pack == B,)], "앞 팩의 삭제가 뒤 팩의 변경 시각을 바꾼다"
         out = _reuse(world, _plan(world, pack), set_dir)
         assert out["ok"] is True and out["backup"] == set_dir
         with open(f"{set_dir}/MANIFEST.json", encoding="utf-8") as manifest:
