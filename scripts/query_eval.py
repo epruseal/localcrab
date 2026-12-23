@@ -528,10 +528,26 @@ class Identity:
         self.props = functools.lru_cache(maxsize=4096)(self._props)
         self.group = functools.lru_cache(maxsize=4096)(self._group)
         self.node_row = functools.lru_cache(maxsize=4096)(self._node_row)
+        self.spaces = functools.cache(self._spaces)
 
     def _props(self, pack: str, node_id: str) -> dict[str, Any] | None:
         found = self.ctx["graph"].get_node_by_id_scoped(node_id, [pack])
-        return found if isinstance(found, dict) else None
+        if isinstance(found, dict):
+            return found
+        # 노드 BM25는 문서 표를 읽으므로 그래프에 없는 노드도 결과에 나온다(#951, #1204).
+        rows = []
+        for space in self.spaces():
+            props = (self.ctx["docs"].get_node_doc(space, node_id) or {}).get("properties")
+            if isinstance(props, dict) and props.get("pack_id") == pack:
+                rows.append({**props, "space": space})  # 검색은 속성이 아니라 표의 공간으로 거른다
+        if len(rows) > 1:  # 결과에 공간이 없어 어느 행인지 정할 수 없다
+            raise EvalError("ambiguous_node")
+        return rows[0] if rows else None
+
+    def _spaces(self) -> list[str]:
+        """문서 표의 공간. 키가 (공간, id)라서 공간마다 물으면 표를 훑지 않는다."""
+        rows = self.ctx["graph"]._shared.connection().execute("SELECT DISTINCT space FROM doc_nodes ORDER BY space")
+        return [space for (space,) in rows]
 
     def read(self, ident: Ident) -> tuple[str, dict[str, Any]] | None:
         """조각의 글과 속성. 그 팩에 없으면 None이다."""
@@ -585,7 +601,9 @@ class Identity:
             pack = (item.metadata or {}).get("pack_id")
             if not (isinstance(pack, str) and pack and item.node_id):
                 continue
-            shown = [i for i, text in pieces.get((pack, item.node_id), {}).items()
+            # 재정렬은 글의 앞뒤 빈칸을 떼고 잇는다(reranker.py). 견줄 글도 뗀다.
+            found = {i: text.strip() for i, text in pieces.get((pack, item.node_id), {}).items()}
+            shown = [i for i, text in found.items()
                      if item.text and text and (self.node_row(i) or text[:200] in item.text)]
             groups = [self.group(i) for i in shown] or [self.group((pack, "node", item.node_id))]
             seen |= {same for same, _ in groups if same}
@@ -671,8 +689,10 @@ def _ask(row: dict[str, Any], legs: Legs, identity: Identity, auto_pack: bool) -
     full = legs.outcome.results[:LIMIT]
     if [r["node_id"] for r in shown] != [r.node_id for r in full[: len(shown)]]:
         raise EvalError("order_differs")
-    return {"id": row["id"], "trimmed": len(shown) < len(full), "packs": packs,
-            "results": [identity.result(r, legs.pieces) for r in full[: len(shown)]]}
+    results = [identity.result(r, legs.pieces) for r in full[: len(shown)]]
+    if not all(r["seen"] or r["of"] for r in results):  # 무엇인지 모르는 결과는 끝내 판정할 수 없다
+        raise EvalError("unknown_result")
+    return {"id": row["id"], "trimmed": len(shown) < len(full), "packs": packs, "results": results}
 
 
 def _answer_ids(row: dict[str, Any]) -> list[Ident]:
