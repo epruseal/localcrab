@@ -374,8 +374,7 @@ def test_a_failed_read_of_the_revision_ids_fails_its_legs(versions, monkeypatch)
         leg_failure.VECTOR_FAILED, leg_failure.FTS_FAILED]
 
 
-@pytest.mark.parametrize("error", [RuntimeError(MARK), VersionEpochMismatchError()])
-def test_a_failed_revision_expansion_keeps_the_other_anchors(versions, monkeypatch, error):
+def test_a_failed_revision_expansion_keeps_the_other_anchors(versions, monkeypatch):
     revision = next(iter(crowded(versions).values()))
     versions.seed_node("plain:x", props={"summary": "x"})
     neighbour = {"properties": {"id": "plain:y", "pack_id": PACK}, "labels": ["Document"],
@@ -387,11 +386,38 @@ def test_a_failed_revision_expansion_keeps_the_other_anchors(versions, monkeypat
         found = versions.hybrid._graph_expand(anchors, 1, 20, pack_ids=[PACK], version=versions.scope(), warnings=lines)
         return [item.node_id for item in found], lines
 
-    plain_only = expand(["plain:x"])
-    assert plain_only == (["plain:y"], [])
-    monkeypatch.setattr(VersionScope, "expand", lambda *_args, **_kwargs: (_ for _ in ()).throw(error))
-    if isinstance(error, VersionEpochMismatchError):
-        with pytest.raises(VersionEpochMismatchError):
-            expand(["plain:x", revision])
-    else:
-        assert expand(["plain:x", revision]) == (["plain:y"], [leg_failure.graph_failed(1, 2)])
+    assert expand(["plain:x"]) == (["plain:y"], [])
+    monkeypatch.setattr(VersionScope, "expand", _boom)
+    assert expand(["plain:x", revision]) == (["plain:y"], [leg_failure.graph_failed(1, 2)])
+
+
+@pytest.mark.parametrize("step", ["_fts_search", "_fts_search_per_pack", "_graph_expand"])
+@pytest.mark.parametrize("error", [MemoryError, RecursionError, VersionEpochMismatchError])
+def test_an_error_of_the_whole_query_is_not_a_failed_step(versions, monkeypatch, step, error):
+    revision = next(iter(crowded(versions).values()))
+
+    def fail(*_args, **_kwargs):
+        raise error()
+
+    for name in ("content_ids", "expand"):
+        monkeypatch.setattr(VersionScope, name, fail)
+    first = ([revision], 1, 5) if step == "_graph_expand" else ("zz-near alpha", None, 5)
+    with pytest.raises(error):
+        getattr(versions.hybrid, step)(*first, pack_ids=[PACK], version=versions.scope())
+
+
+def test_a_failed_keyword_step_of_a_version_scope_has_one_line(versions, monkeypatch):
+    crowded(versions)
+    plain(versions)
+    monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
+    monkeypatch.setattr(BM25Index, "search", _boom)
+    found = versions.query("zz-near alpha plain")
+    assert found["results"] and [line for line in found["warnings"] if "bm25" in line.lower()] == [leg_failure.BM25_FAILED]
+
+
+def test_a_graph_that_the_baseline_turned_off_is_not_a_failure():
+    from scripts.search_baseline import NoGraph
+
+    lines: list[str] = []
+    hybrid = HybridQuery(SimpleNamespace(available=False), NoGraph())
+    assert hybrid._graph_expand(["a"], 1, 5, pack_ids=[PACK], warnings=lines) == [] and lines == []

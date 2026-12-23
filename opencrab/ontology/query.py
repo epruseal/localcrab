@@ -313,6 +313,10 @@ def _degraded(version: Any) -> list[str]:
     return [_VERSION_DEGRADED_WARNING] if version is not None and version.present else []
 
 
+# A step never takes these for its own failure (#147 3.4(c), #810): they end the query.
+_ENDS_THE_QUERY = (MemoryError, RecursionError, VersionEpochMismatchError)
+
+
 def _merge_keys(version: Any, hits: list[dict[str, Any]]) -> Any:
     """#810 HS1 (design 7.1): the merge key function of one leg result.
 
@@ -1772,7 +1776,7 @@ class HybridQuery:
             return hits, self._coverage_warnings(state, pack_ids) + degraded
         except Exception as exc:
             logger.warning("BM25 search error: %s", exc)
-            return [], [_leg_failure.BM25_FAILED, *degraded]
+            return [], [_leg_failure.BM25_FAILED]
 
     def _bm25_search_per_pack(
         self,
@@ -1945,7 +1949,7 @@ class HybridQuery:
                 **({"version": version} if version is not None else {}),
             )
             key = _merge_keys(version, hits)
-        except VersionEpochMismatchError:
+        except _ENDS_THE_QUERY:
             raise
         except Exception as exc:
             logger.warning("FTS keyword search error: %s", exc)
@@ -1994,7 +1998,7 @@ class HybridQuery:
             if not isinstance(raw, dict):
                 return None
             key = _merge_keys(version, [h for hits in raw.values() for h in hits])
-        except VersionEpochMismatchError:
+        except _ENDS_THE_QUERY:
             raise
         except Exception as exc:
             logger.warning("FTS per-pack keyword search error: %s", exc)
@@ -2121,7 +2125,7 @@ class HybridQuery:
             if retried and warnings is not None:
                 warnings.append(_leg_failure.VECTOR_FALLBACK)
             return results
-        except (MemoryError, RecursionError, VersionEpochMismatchError):
+        except _ENDS_THE_QUERY:
             # #147 §3.4(c): a scope-sized blow-up must not be absorbed as
             # "no results". The vector leg receives the caller's whole
             # readable scope now, so an oversized query fails loudly rather
@@ -2267,7 +2271,7 @@ class HybridQuery:
             found, table = [], {}
             try:
                 found, table = version.expand(revision_anchors, packs=list(pack_ids), spaces=spaces, limit=limit)
-            except VersionEpochMismatchError:
+            except _ENDS_THE_QUERY:
                 raise
             except Exception as exc:  # One read for all the revisions, so they fail together.
                 failed += len(revision_anchors)
