@@ -555,7 +555,7 @@ def _best_pack(found: dict[str, dict[frozenset[str], float]], n_packs: int) -> t
     None means that the evidence does not name one pack. Then the caller
     searches every pack, which still finds the answer, but a wrong pack hides it.
     This is the case when no word is rare, when every candidate has the rarest
-    word, or when another hit has more of the rarest words than the best hit.
+    word, or when a hit of another pack has more of the rarest words than the best hit.
     The counts come from the probe hits (``PER_PACK_PROBE_LIMIT``), so they are
     estimates for a pack with more hits.
     """
@@ -571,7 +571,7 @@ def _best_pack(found: dict[str, dict[frozenset[str], float]], n_packs: int) -> t
     rarest = {word for word, n in packs_with.items() if n == least}
     if least > max(RARE_WORD_PACKS, n_packs * RARE_WORD_SHARE) or least == n_packs > 1:
         return None
-    if any(len(rarest & hit) > len(rarest.intersection(words)) for hits in found.values() for hit in hits):
+    if any(len(rarest & hit) > len(rarest.intersection(words)) for pid, hits in found.items() if pid != best for hit in hits):
         return None
     return best, words
 

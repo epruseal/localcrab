@@ -295,9 +295,9 @@ class TestMcpFamilyQuery:
         without_ctx = _mcp_ctx(world_without_foreign, monkeypatch)
 
         def pack_filter(response):
-            # Each world has its own random default pack id.
+            # Each world has its own random default pack id. The whole scope has no list (#1068).
             found = response["pack_filter"]
-            return {**found, "pack_ids": [re.sub(r"^default-.+", "default", p) for p in found["pack_ids"]]}
+            return {**found, "pack_ids": [re.sub(r"^default-.+", "default", p) for p in found["pack_ids"] or []]}
 
         # Every readable pack has TERM, so auto_pack chooses none. Only one has OTHER_TERM (#1064).
         for term, chosen, kwargs in (

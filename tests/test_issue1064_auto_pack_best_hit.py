@@ -239,3 +239,9 @@ def test_the_real_probes_choose_the_pack_of_the_name(docs, batch):
         hybrid.shutdown_bm25()
     assert [(c[0].pack_id, c[2]) for c in chosen] == [("handbook", ["badge", "score", "zephyr"])]
     assert truncated == ["clinic"]
+
+
+def test_another_text_of_the_chosen_pack_is_no_doubt():
+    texts = {f"o{i}": ["바다"] for i in range(38)}
+    texts |= {"only": ["alpha beta gamma delta", "zephyr badge"], "second": ["alpha beta", "gamma delta"]}
+    assert choose("alpha beta gamma delta zephyr badge", texts) == ("only", ["alpha", "beta", "delta", "gamma"])
