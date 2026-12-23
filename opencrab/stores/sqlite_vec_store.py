@@ -918,18 +918,32 @@ class SqliteVecStore(_SqliteConnMixin):
         ).fetchall()
         return {row["node_id"]: row["pack_id"] for row in rows}
 
-    def delete(self, ids: list[str]) -> int | None:
-        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다."""
+    def delete(self, ids: list[str], pack_id: str | None = None) -> int | None:
+        """``ids``의 벡터를 지우고 실제로 지운 행 수를 낸다. 드라이버가 세지 않았으면 ``None``이다.
+
+        ``pack_id``를 주면 그 팩의 행과 주인 없는 행만 지우고 남의 행은 건너뛴다(#307). ``upsert_texts``가
+        다시 쓸 수 있는 행과 같다. 주지 않으면 소유로 거르지 않는다. 단일 파일의 쓰기 단위 안에서는 어느
+        쪽이든 요청 팩의 것이 아닌 행을 지우려는 호출 전체를 거부한다."""
         self._require_available()
         if not ids:
             return 0
         counts = []
+        scope, params = "", ()
         with self._tx() as conn:
+            in_unit = self._shared is not None and self._shared.in_unit_of_work
+            owners = self._slot_owners(conn, ids) if in_unit or pack_id is not None else {}
+            if pack_id is not None:
+                # 지우지 않을 행 때문에 아래 두 검사가 예외를 내지 않게 한다. 지우는 조건은 문장에도 둔다.
+                ids = [_id for _id in ids if (owners.get(_id) or "") in ("", pack_id)]
+                if not ids:
+                    return 0
+                scope, params = " AND (pack_id IS NULL OR pack_id = '' OR pack_id = ?)", (pack_id,)
             self._require_version_free(conn, ids, inserting=False)
-            if self._shared is not None and self._shared.in_unit_of_work:
-                self._require_pack_owners(list(self._slot_owners(conn, ids).values()))
+            if in_unit:
+                self._require_pack_owners([owners[_id] for _id in ids if _id in owners])
             for _id in ids:
-                counts.append(conn.execute(f"DELETE FROM {self._table} WHERE node_id = ?", (_id,)).rowcount)
+                counts.append(conn.execute(
+                    f"DELETE FROM {self._table} WHERE node_id = ?{scope}", (_id, *params)).rowcount)  # noqa: S608
         self._invalidate_ann_after_write()  # in-process write: invalidate ANN cache
         return None if min(counts) < 0 else sum(counts)
 

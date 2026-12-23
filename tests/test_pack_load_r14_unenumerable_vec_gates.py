@@ -71,7 +71,7 @@ class _UnenumerableVecWithLookup:
         for i, m in zip(ids, metadatas):
             self.rows[i] = {"metadata": dict(m or {})}
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         for i in ids:
             self.rows.pop(i, None)
 

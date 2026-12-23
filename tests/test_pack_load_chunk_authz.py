@@ -61,7 +61,7 @@ class _SpyVec:
         self.upsert_calls += 1
         self.ids.extend(ids or [])
 
-    def delete(self, ids):  # noqa: ARG002
+    def delete(self, ids, pack_id=None):  # noqa: ARG002
         return None
 
 

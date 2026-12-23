@@ -90,8 +90,8 @@ class _Hidden:
         self.available = True
         self._inner = inner
 
-    def delete(self, ids):
-        self._inner.delete(ids)
+    def delete(self, ids, pack_id=None):
+        self._inner.delete(ids, pack_id=pack_id)
 
 
 class _ShapeHostile:
@@ -104,7 +104,7 @@ class _ShapeHostile:
     def _conn(self):
         raise RuntimeError("shape probe failed")
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         raise RuntimeError("vector store unavailable")
 
 
@@ -126,7 +126,7 @@ class _AvailableFailsOnce:
             raise RuntimeError("available read failed")
         return False
 
-    def delete(self, ids):
+    def delete(self, ids, pack_id=None):
         self.delete_calls.append(list(ids))
         raise AssertionError("delete must not be reached")
 
