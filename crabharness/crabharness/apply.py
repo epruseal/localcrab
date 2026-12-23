@@ -133,7 +133,7 @@ def apply_promotion_package(
         )
         for index, node in enumerate(package.nodes):
             if index in refused_nodes:
-                errors.append({"node_id": node.node_id, "error": refused_nodes[index]})
+                errors.append({"index": index, "error": refused_nodes[index]})
                 continue
             r = validate_node(node.space, node.node_type)
             if not r.valid:
@@ -153,7 +153,7 @@ def apply_promotion_package(
         # does not check endpoint existence, property rules or pack permission.
         for index, edge in enumerate(package.edges):
             if index in refused_edges:
-                errors.append({"edge": _edge_label(edge), "error": refused_edges[index]})
+                errors.append({"index": index, "error": refused_edges[index]})
                 continue
             er = validate_edge(edge.from_space, edge.to_space, edge.relation)
             if not er.valid:
@@ -213,7 +213,7 @@ def apply_promotion_package(
         for index, node in enumerate(package.nodes):
             item = {"node_id": node.node_id, "index": index}
             if index in refused_nodes:
-                errors.append({**item, "error": refused_nodes[index]})
+                errors.append({"index": index, "error": refused_nodes[index]})
                 continue
             try:
                 result = builder.add_node(
@@ -242,7 +242,7 @@ def apply_promotion_package(
         for index, edge in enumerate(package.edges):
             item = {"edge": _edge_label(edge), "index": index}
             if index in refused_edges:
-                errors.append({**item, "error": refused_edges[index]})
+                errors.append({"index": index, "error": refused_edges[index]})
                 continue
             try:
                 # #39: edge properties are stored now, so apply the same

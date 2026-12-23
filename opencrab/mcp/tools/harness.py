@@ -44,7 +44,7 @@ def _plan_promotion(
     dry_run: bool = False,
     pack_id: str | None = None,
 ) -> Any:
-    if dry_run:
+    if dry_run or package_problem(package):
         return None
     from crabharness.models import PromotionPackage
 
@@ -166,7 +166,7 @@ def harness_promotion_apply(
     if dry_run:
         for index, node in enumerate(promo.nodes):
             if index in refused_nodes:
-                errors.append({"node_id": node.node_id, "error": refused_nodes[index]})
+                errors.append({"index": index, "error": refused_nodes[index]})
                 continue
             r = validate_node(node.space, node.node_type, node.properties or {})
             if not r.valid:
@@ -183,7 +183,7 @@ def harness_promotion_apply(
         # permission; this branch does not.
         for index, edge in enumerate(promo.edges):
             if index in refused_edges:
-                errors.append({"edge": f"{edge.from_id}-[{edge.relation}]->{edge.to_id}", "error": refused_edges[index]})
+                errors.append({"index": index, "error": refused_edges[index]})
                 continue
             er = validate_edge(edge.from_space, edge.to_space, edge.relation)
             if not er.valid:
@@ -254,7 +254,7 @@ def harness_promotion_apply(
     for index, node in enumerate(promo.nodes):
         item = {"node_id": node.node_id, "index": index}
         if index in refused_nodes:
-            errors.append({**item, "error": refused_nodes[index]})
+            errors.append({"index": index, "error": refused_nodes[index]})
             continue
         try:
             result = builder.add_node(
@@ -283,7 +283,7 @@ def harness_promotion_apply(
     for index, edge in enumerate(promo.edges):
         item = {"edge": f"{edge.from_id}-[{edge.relation}]->{edge.to_id}", "index": index}
         if index in refused_edges:
-            errors.append({**item, "error": refused_edges[index]})
+            errors.append({"index": index, "error": refused_edges[index]})
             continue
         try:
             result = builder.add_edge(

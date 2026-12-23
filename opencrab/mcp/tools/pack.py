@@ -364,8 +364,10 @@ def _content_texts(
     graph = ctx["graph"]
     planned: dict[str, str | None] = {}  # id마다 먼저 쓸 노드의 지문
     seen = _PlannedRows(graph)
+    invalid: set[str | None] = set()
     for item in nodes or []:
         if item_problem("node", item):
+            invalid.add(_item_id(item))
             continue
         try:
             props = dict(item.get("properties") or {})
@@ -383,6 +385,8 @@ def _content_texts(
             yield [made]
 
     if not (text and source_id) or is_reserved_id(source_id) or _text_errors(text, source_id, metadata):
+        return
+    if source_id in invalid - planned.keys():
         return
     if not text_as_node:
         if not _source_probe_conflict(ctx, source_id, pack_id):
@@ -533,6 +537,12 @@ def _final_codes(exc: Exception) -> list[str]:
     return []
 
 
+def _item_id(item: Any) -> str | None:
+    """The id of a node item that the shape check refused, when it has a usable one."""
+    node_id = item.get("node_id") if isinstance(item, dict) else None
+    return node_id if isinstance(node_id, str) and node_id else None
+
+
 def _text_errors(text: Any, source_id: Any, metadata: dict[str, Any]) -> list[str]:
     """Why the text of a request cannot be stored as sent (#1166). It reads no store."""
     named = {**{key: value for key, value in metadata.items() if isinstance(value, str)}, "text": text, "source_id": source_id}
@@ -660,6 +670,8 @@ def _ingest_into_pack(
         is ``"deferred (node with this id not written)"``. When another item
         with that id landed in the graph, the function stores the text as usual.
         A resend that writes the node stores the text by the rules above.
+        The text also waits when the shape check refused that node (#1166). That
+        refusal is final: the caller corrects the node and sends both again.
 
         A partial result carries ``retryable`` and, when it is False,
         ``reject_codes`` (#480). The table "pack_ingest partial 결과의 retryable
@@ -718,12 +730,16 @@ def _ingest_into_pack(
     # an id that a node of this request still needs.
     landed_ids: set[str] = set()
     unsettled_ids: set[str] = set()
+    # #1166: the reject code of a node item that is final and can name a node that does not exist.
+    refused_nodes: dict[str, str] = {}
 
     for index, item in enumerate(nodes or []):
         problem = item_problem("node", item)
         if problem:
             node_errors.append(f"nodes[{index}]: {problem}")
             final_rejections.append(REJECT_ITEM)
+            if node_id := _item_id(item):
+                refused_nodes[node_id] = REJECT_ITEM
             continue
         item_space, item_node_type, item_node_id = item["space"], item["node_type"], item["node_id"]
         try:
@@ -743,6 +759,7 @@ def _ingest_into_pack(
                 # below that this fix targets.
                 node_errors.append(f"{item_node_id}: {exc}")
                 final_rejections.append(REJECT_GRAMMAR)
+                refused_nodes.setdefault(item_node_id, REJECT_GRAMMAR)
                 continue
             if is_reserved_id(item_node_id):
                 node_errors.append(_reserved_message("node", item_node_id))
@@ -798,17 +815,16 @@ def _ingest_into_pack(
             # #1090: the text is a fixed rule, and a resend gets the same answer.
             node_errors.append(f"{item_node_id}: {exc}")
             final_rejections.append(REJECT_GRAMMAR)
-        except GraphPropertyValidationError as exc:
-            # #1166: a property name that the graph keeps for itself. The text has no value.
-            node_errors.append(f"{item_node_id}: {client_error_text('_ingest_into_pack', exc)}")
-            final_rejections.extend(_final_codes(exc))
+            refused_nodes.setdefault(item_node_id, REJECT_GRAMMAR)
         except Exception as exc:
             # #480: the builder's grammar verdict on the node (a property check) is
             # final. Its text can quote a property value, so the generic safe text stays.
             node_errors.append(f"{item_node_id}: {safe_tool_error('_ingest_into_pack', exc)}")
             codes = _final_codes(exc)
             final_rejections.extend(codes)
-            if not codes:
+            if codes:
+                refused_nodes.setdefault(item_node_id, codes[0])
+            else:
                 unsettled_ids.add(item_node_id)
 
     for index, item in enumerate(edges or []):
@@ -864,16 +880,18 @@ def _ingest_into_pack(
                 edge_errors.append(f"{item_from_id}->{item_to_id}: {receipt_text(exc)}")
                 continue
             missing = [
-                f"{space}/{node_id}" for space, node_id, node_type in (
+                (space, node_id) for space, node_id, node_type in (
                     (item_from_space, item_from_id, from_type), (item_to_space, item_to_id, to_type),
                 ) if node_type is None
             ]
             if missing and lookup is not None:
                 # #1166: the same words as the receipt of ``ontology_add_edge``.
                 edge_errors.append(
-                    f"{item_from_id}->{item_to_id}: no match (missing node: {', '.join(missing)}); "
+                    f"{item_from_id}->{item_to_id}: no match (missing node: {', '.join(map('/'.join, missing))}); "
                     "write the node first, then send the edge again"
                 )
+                # The same request writes this node, and it always refuses it.
+                final_rejections.extend([refused_nodes[key] for _, key in missing if key in refused_nodes][:1])
                 continue
             if missing:
                 edge_errors.append(
@@ -943,6 +961,15 @@ def _ingest_into_pack(
         # #1166: the text is stored as sent or not at all.
         node_errors.append("; ".join(text_errors))
         stores["evidence_node"] = "rejected (invalid text)"
+        text_rejected = True
+        final_rejections.append(REJECT_ITEM)
+    elif text and source_id and source_id not in landed_ids and refused_nodes.get(source_id) == REJECT_ITEM:
+        # #1166: as below, but the caller must correct the node first.
+        node_errors.append(
+            f"{source_id} (evidence/TextUnit): not written because the node with "
+            "this id in the same request is invalid; correct the node and send both again"
+        )
+        stores["evidence_node"] = "rejected (node with this id is invalid)"
         text_rejected = True
         final_rejections.append(REJECT_ITEM)
     elif text and source_id and source_id in unsettled_ids - landed_ids:
@@ -2640,7 +2667,7 @@ def _plan_ingest(
         "It keeps the title of the pack and returns created=true and resumed=true. "
         "A server on PostgreSQL never continues an unfinished pack: an operator must remove it with "
         "delete_pack, and then you create the content again with pack_create. "
-        "In the other cases the server creates no pack, writes nothing, and gives the same response "
+        "In the other cases the server creates no pack, writes nothing, and gives the same error "
         "as a call without the flag. These cases are a pack of another owner, "
         "a pack of yours in registry status partial, an unfinished pack of yours that the server does "
         "not continue, "
@@ -2665,7 +2692,7 @@ def _plan_ingest(
             "If you already own a ready pack with that id, the server ingests into it and returns "
             "created=false. The created key appears only when this flag is the boolean true and "
             "the call reaches the ingest. "
-            "The server creates nothing and gives the same response as without the flag for: "
+            "The server creates nothing and gives the error of a call without the flag for: "
             "a pack of another owner, a pack of yours in registry status partial, an unfinished "
             "pack of yours with items that are not in the request or on PostgreSQL, an unfinished "
             "fork, a pack of another owner "

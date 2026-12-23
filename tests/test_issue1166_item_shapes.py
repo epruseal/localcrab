@@ -138,11 +138,37 @@ def test_a_text_is_stored_as_sent_or_not_at_all(one, name, as_node):
 
 
 def test_a_property_name_of_the_graph_is_a_final_refusal(one):
-    answer = ingest(one, nodes=[topic("a"), topic("b"), topic("bad", properties={"node_type": SECRET})],
-                    edges=[link("a", "b", properties={"edge_key": SECRET})])
+    answer = ingest(one, nodes=[topic("a"), topic("b"), topic("bad", properties={"node_type": SECRET, "id": SECRET})],
+                    edges=[link("a", "b", properties={"edge_key": SECRET}), link("b", "a", properties={"pack_id": 7})])
     final(answer, "invalid_item")
-    assert answer["node_errors"] == ["bad: reserved graph property"] and SECRET not in json.dumps(answer, ensure_ascii=False)
-    assert answer["edge_errors"] == ["a→b: reserved graph property"]
+    assert answer["node_errors"] == [
+        "nodes[2]: property 'node_type': reserved graph property; property 'id': reserved graph property"]
+    assert answer["edge_errors"] == ["edges[0]: property 'edge_key': reserved graph property"]
+    assert SECRET not in json.dumps(answer, ensure_ascii=False) and list(edges(one)) == [("b", "a")]
+
+
+@pytest.mark.parametrize("as_node", [True, False])
+@pytest.mark.parametrize("wrong", [{"name": "x"}, {"properties": {"size": math.nan}}, {"properties": {"node_type": "x"}}])
+def test_a_text_waits_for_the_correction_of_the_node_with_its_id(one, as_node, wrong):
+    """본문이 그 id를 먼저 차지하면 고친 노드가 식별 충돌로 거부된다."""
+    log = {"space": "evidence", "node_type": "LogEntry", "node_id": "s-1166", "properties": {"title": "기록"}}
+    sent = {"text": "세션의 글", "source_id": "s-1166", "text_as_node": as_node}
+    answer = ingest(one, nodes=[{**log, **wrong}, topic("a")], **sent)
+    final(answer, "invalid_item")
+    assert (answer["added_nodes"], answer["text_ingested"], stored(one, "s-1166")) == (1, False, None)
+    assert not any("세션의 글" in text for texts, _ in one.embedder.calls for text in texts)
+    ingest(one, nodes=[log], **sent)
+    assert stored(one, "s-1166")["node_type"] == "LogEntry"
+    if as_node:
+        assert stored(one, "s-1166#text")["text"] == "세션의 글"
+
+
+def test_an_edge_to_a_node_that_this_request_refuses_is_final(one):
+    wrong_type = {**topic("bad"), "node_type": "NoSuchType"}
+    for bad, code in ((topic("bad", name="x"), "invalid_item"), (wrong_type, "grammar_rejected")):
+        final(ingest(one, nodes=[topic("a"), bad], edges=[link("a", "bad"), link("bad", "bad")]), code)
+    answer = ingest(one, nodes=[topic("a"), topic("bad", name="x")], edges=[link("bad", "bad"), link("a", "absent")])
+    assert answer["retryable"] is True
 
 
 def test_a_right_request_is_stored_as_before(dep):
@@ -256,6 +282,7 @@ def test_the_table_has_each_code():
 BAD_CONTENT = {
     "node": ({"nodes": [topic("a"), topic("b", name="x")]}, "node_errors", "nodes[1]: unknown key(s) ['name']"),
     "edge": ({"nodes": [topic("a")], "edges": [link("a", None)]}, "edge_errors", "edges[0]: 'to_id' is required"),
+    "reserved": ({"nodes": [topic("a"), topic("b", properties={"space_id": "x"})]}, "node_errors", "property 'space_id': reserved"),
     "text": ({"nodes": [topic("a")], "text": LONE}, "node_errors", "text: must not contain a lone surrogate"),
 }
 
@@ -349,29 +376,32 @@ def apply(request, one, tmp_path, monkeypatch):
 @pytest.mark.parametrize("dry_run", [False, True])
 @pytest.mark.parametrize("parts", [
     {"node": [topic("a")]}, {"Nodes": [topic("a")]}, {"nodes": [topic("a")], "edge": []},
-    {"nodes": [topic("a")], "relations": [link("a", "a")]}, {"items": [topic("a")]},
+    {"nodes": [topic("a")], "relations": [link("a", "a")]}, {"items": [topic("a")]}, {"items": topic("a")},
+    {"graph": {"nodes": [topic("a")]}}, {"nodes": [topic("a")], "relations": {"r": link("a", "a")}},
 ])
 def test_a_package_with_its_items_under_a_wrong_name_is_refused(one, apply, parts, dry_run):
     answer = apply(package(**parts), dry_run)
     [wrong] = set(parts) - {"nodes"}
     assert f"unknown package key(s) ['{wrong}']" in json.dumps(answer) and stored(one, "a") is None
+    assert one.embedder.calls == []
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_a_package_item_with_a_wrong_shape_is_not_written(one, apply, dry_run):
     sent = package(
-        nodes=[topic("a"), topic("bad", name=SECRET), topic("b")], edges=[link("a", "b", weight=SECRET), link("b", "a")],
+        nodes=[topic("a"), topic(LONE, name=SECRET, properties={}), topic("b")], edges=[link("a", LONE, weight=SECRET), link("b", "a")],
         evidence=[{"node_id": "a", "quote": "글"}], note="옛 묶음의 여분 키",
     )
     answer = apply(sent, dry_run)
-    assert [error["error"] for error in answer["errors"]] == [
-        "unknown key(s) ['name']; put attributes inside 'properties'",
-        "unknown key(s) ['weight']; put attributes inside 'properties'",
+    lone, inside = "must not contain a lone surrogate code point", "put attributes inside 'properties'"
+    assert answer["errors"] == [
+        {"index": 1, "error": f"nodes[1]: 'node_id' {lone}; unknown key(s) ['name']; {inside}"},
+        {"index": 0, "error": f"edges[0]: 'to_id' {lone}; unknown key(s) ['weight']; {inside}"},
     ]
     assert len(answer["node_receipts"]) == 2 and len(answer["edge_receipts"]) == 1
     if not dry_run:
         assert answer["summary"] == {"nodes_written": 2, "edges_written": 1, "errors": 2}
-        assert stored(one, "a") and not stored(one, "bad") and list(edges(one)) == [("b", "a")]
+        assert stored(one, "a") and not stored(one, f"{SECRET}?") and list(edges(one)) == [("b", "a")]
 
 
 def test_the_check_reads_the_keys_of_the_public_schema():

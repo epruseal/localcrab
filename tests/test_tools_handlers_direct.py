@@ -2129,7 +2129,8 @@ class TestHarnessPromotionApply:
             direct = ontology_add_edge("resource", "c1", "cites", "resource", "c2", props)
             lone = {"note": "a\ud800b"}
             [refused] = harness_promotion_apply(self._edge_package("b1", "b2", lone))["errors"]
-            assert refused["error"] == ontology_add_edge("resource", "c1", "cites", "resource", "c2", lone)["error"]
+            assert refused["error"] == (
+                "edges[0]: " + ontology_add_edge("resource", "c1", "cites", "resource", "c2", lone)["error"])
         assert promoted["errors"] == []
         assert "error" not in direct
 
@@ -2150,7 +2151,7 @@ class TestHarnessPromotionApply:
                 self._edge_package("d1", "d2", {"edge_key": "forged"})
             )
         assert result["summary"]["edges_written"] == 0
-        assert [e["edge"] for e in result["errors"]] == ["d1-[cites]->d2"]
+        assert result["errors"] == [{"index": 0, "error": "edges[0]: property 'edge_key': reserved graph property"}]
         assert self._stored(graph, "d1", "d2") is None
 
     def test_normal_edge_without_properties_matches_ontology_add_edge(self, real_stack):
