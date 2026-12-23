@@ -199,9 +199,12 @@ def test_a_folder_that_only_ran_init_is_imported(new) -> None:  # noqa: F811
 
     add_first_user(new)
     assert names(new) == {"opencrab.db"}
+    (new / "graph.db").touch()  # 빈 파일은 SQLite의 빈 DB다.
+    code, said = command()
+    assert code == 0 and f"no vector database at {new / 'vectors.db'}" in said, said
     code, said = command("--apply")
     assert code == 0, said
-    assert os.listdir(new / KEPT) == ["opencrab.db"] and usage(new) == 0
+    assert set(os.listdir(new / KEPT)) == {"opencrab.db", "graph.db"} and usage(new) == 0
     with closing(sqlite3.connect(new / "single.db")) as conn:  # 표가 없어진 DB와 아직 만들지 않은 DB를 가르는 표식이다.
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vector_table_pending'").fetchone()
     stores = _make_four(settings_for(new, EMBED_DIM=8))
@@ -210,7 +213,7 @@ def test_a_folder_that_only_ran_init_is_imported(new) -> None:  # noqa: F811
     finally:
         _close_all(stores)
     assert command("--undo", "--apply")[0] == 0
-    assert {name for name in names(new) if not name.startswith("single-root.undone-")} == {"opencrab.db", "billing.db"}
+    assert {name for name in names(new) if not name.startswith("single-root.undone-")} == {"opencrab.db", "graph.db", "billing.db"}
 
 
 @pytest.mark.parametrize("where", ["nested/vectors.db", "{outside}/vectors.db", "doc_store.db"])
@@ -284,6 +287,30 @@ def _no_links(_folder, patch):
     patch.setattr("opencrab.stores.single_import.has_links", lambda _folder: False)
 
 
+def _file(name):
+    def change(folder, _patch):
+        (folder / name).write_bytes(b"mine")
+
+    change.__name__ = name
+    return change
+
+
+def _linked_billing(folder, _patch):
+    os.rename(folder / "billing.db", folder.parent / "usage.db")
+    (folder / "billing.db").symlink_to(folder.parent / "usage.db")
+
+
+def _other_file_system(folder, patch):
+    from opencrab.stores import single_import
+
+    real = single_import._regular
+    patch.setattr(single_import, "_regular", lambda path: SimpleNamespace(
+        st_dev=real(path).st_dev + (path.name == "vectors.db"), st_size=real(path).st_size))
+
+
+LATE = (_full_disk, _wrong_copy, _no_links)  # 사본을 만들어 보아야 아는 것
+
+
 def _staging_of_another(folder, _patch):
     (folder / "single-root.new").mkdir()
     (folder / "single-root.new" / "mine.txt").write_text("mine")
@@ -301,6 +328,9 @@ def _without_user(folder, _patch):
     (_linked_vectors, "vectors.db"), (_no_space, "bytes free"), (_full_disk, "No space left"), (_no_links, "hard links"),
     (_wrong_copy, "differs from its sources"),
     (_staging_of_another, "single-root.new"), (_without_user, "opencrab init"),
+    *((_file(name), name) for name in ("manifest.json", "single.db.lifetime.lock", "single.db-wal", KEPT)),
+    (_linked_billing, "billing.db"), (_other_file_system, "another file system"),
+    ({"VECTOR_DB_FILE": "custom.db"}, "vectors.db"), ({"VECTOR_DB_FILE": "billing.db"}, "VECTOR_DB_FILE"),
     ({"EMBED_DIM": "8"}, "EMBED_DIM"), ({"VECTOR_COLLECTION": "other"}, "VECTOR_COLLECTION"),
     ({"VECTOR_BACKEND": "pgvector"}, "VECTOR_BACKEND"), ({"SINGLE_SQLITE_FILE": "{folder}/single.db"}, "SINGLE_SQLITE_FILE"),
 ], ids=lambda value: value.__name__ if callable(value) else None)
@@ -311,10 +341,43 @@ def test_a_folder_that_cannot_be_imported_stays_as_it_is(five, monkeypatch, chan
         for name, value in change.items():
             monkeypatch.setenv(name, value.format(folder=five.folder))
     before = snapshot(five.folder)
+    if change not in LATE:
+        code, said = command()
+        assert code == 1 and reason in said, said
     code, said = command("--apply")
     assert code == 1 and reason in said, said
     after = {name: value for name, value in snapshot(five.folder).items() if name not in LOCKS}
     assert after == {name: value for name, value in before.items() if name not in LOCKS}
+
+
+@pytest.mark.parametrize("name", ["graph.db", "graph.db-wal", "opencrab.db-journal", "vectors.db"])
+def test_undo_does_not_mix_with_a_file_in_the_way(five, name) -> None:
+    """남은 ``-wal``은 제자리로 돌아온 DB에 섞인다."""
+    assert command("--apply")[0] == 0
+    (five.folder / name).write_bytes(b"mine")
+    before = snapshot(five.folder / KEPT)
+    for args in (("--undo",), ("--undo", "--apply")):
+        code, said = command(*args)
+        assert code == 1 and name in said, said
+    assert snapshot(five.folder / KEPT) == before and (five.folder / "single.db").exists()
+
+
+def test_a_journal_that_a_killed_writer_left_is_rolled_back(five) -> None:
+    writer = ("import os, signal, sqlite3, sys\n"
+              "conn = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+              "conn.execute('PRAGMA cache_size=1')\n"
+              "conn.execute('BEGIN')\n"
+              "conn.execute('CREATE TABLE zz_torn(a)')\n"
+              "for _ in range(500): conn.execute('INSERT INTO zz_torn VALUES (?)', ('x' * 500,))\n"
+              "os.kill(os.getpid(), signal.SIGKILL)\n")
+    old = five.folder / "opencrab.db"
+    subprocess.run([sys.executable, "-c", writer, str(old)])
+    assert Path(f"{old}-journal").read_bytes()[:8].hex() == "d9d505f920a163d7"
+    code, said = command("--apply")
+    assert code == 0, said
+    assert "zz_torn" not in tables([five.folder / "single.db"])
+    assert set(os.listdir(five.folder / KEPT)) == set(OLD) and "opencrab.db-journal" not in names(five.folder)
+    check_content(five, single=True)
 
 
 def test_undo_needs_every_old_file(five) -> None:
@@ -603,6 +666,52 @@ def test_a_run_killed_at_any_move_is_finished_by_the_next(five, monkeypatch, und
         assert node_ids(folder / "graph.db") == {"n1"} and usage(folder) == 2 and not (folder / KEPT).exists()
     else:
         assert set(os.listdir(folder / KEPT)) == set(OLD)
+
+
+def test_an_undo_that_stopped_before_the_first_move_takes_the_locks_again(five, monkeypatch) -> None:
+    """아직 단일 파일인 폴더다. 서비스가 다시 연 DB를 치우지 않고, ``init``이 되돌리기를 마저 하지도 않는다."""
+    from opencrab.stores.single_import import undo_import
+
+    assert command("--apply")[0] == 0
+    run_killed(monkeypatch, lambda: undo_import(settings_for(five.folder)), 1, after=True)
+    code = ("import sys\nfrom opencrab.locking import acquire_file_lock\n"
+            "lock = acquire_file_lock('single.db.lifetime.lock', sys.argv[1], shared=True, timeout=0)\n"
+            "print(True, flush=True); sys.stdin.read()\n")
+    holder = subprocess.Popen([sys.executable, "-c", code, str(five.folder)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, env=_ENV)
+    try:
+        assert holder.stdout.readline().strip() == "True"
+        assert command("--undo", "--apply")[0] == 1
+    finally:
+        holder.communicate("")
+    init()
+    check_content(five, single=True)
+    assert command("--undo", "--apply")[0] == 0
+    check_content(five, single=False)
+
+
+def test_the_import_finishes_a_stopped_init_and_says_so(new, monkeypatch) -> None:  # noqa: F811
+    run_killed(monkeypatch, init, 4, after=False)
+    code, said = command("--apply")
+    assert code == 0 and "stopped command was making (init)" in said and KEPT not in said, said
+
+
+def test_an_interrupt_between_the_moves_is_reported_as_midway(five, monkeypatch) -> None:
+    from opencrab.stores import _single_layout as layout
+
+    calls = []
+
+    def interrupt() -> None:
+        calls.append(1)
+        if len(calls) == 3:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patched(patch, layout, "_make_folder", before=interrupt)
+        code, said = command("--apply")
+    assert code == 2 and "interrupted" in said, said
+    assert command("--apply")[0] == 0
+    check_content(five, single=True)
 
 
 @pytest.mark.parametrize("next_command", ["init", "restore"])

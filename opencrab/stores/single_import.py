@@ -40,6 +40,7 @@ _VECTORS = "vectors.db"
 _LOCK_WAIT = 5.0
 _COPY_LIMIT = 24 * 3600.0
 _SPARE = 64 * 1024 * 1024
+_JOURNAL_MAGIC = bytes.fromhex("d9d505f920a163d7")  # 되돌릴 내용이 있는 롤백 저널의 첫 여덟 바이트
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,11 @@ def _regular(path: Path) -> os.stat_result:
     return info
 
 
+def _movable(path: Path, root: Path) -> None:
+    if _regular(path).st_dev != os.stat(root).st_dev:
+        raise layout.LayoutError(f"{path} is on another file system than the folder. Move the file into the folder first")
+
+
 def _sources(settings: Settings, root: Path) -> list[Source]:
     def source(name: str, path: Path) -> Source:
         inside = path.is_relative_to(root)
@@ -105,8 +111,10 @@ def _sources(settings: Settings, root: Path) -> list[Source]:
     vectors = Path(os.path.realpath(given.parent), given.name)
     if os.path.lexists(vectors):
         if vectors.is_relative_to(root):
-            _regular(vectors)  # 폴더 안의 링크는 옮긴 뒤에 남는다.
+            _movable(vectors, root)  # 폴더 안의 링크는 옮긴 뒤에 남는다.
         vectors = _vector_path(settings)
+        if vectors == root / layout.BILLING:
+            raise layout.LayoutError("VECTOR_DB_FILE is billing.db, and that file stays in the folder")
         if not any(os.path.samefile(vectors, item.path) for item in found):
             found.append(source(_VECTORS, vectors))
     return found
@@ -128,9 +136,11 @@ def check_import(settings: Settings) -> list[Source]:
                 "delete-pack-journals is not empty. Run the pack deletion that stopped again. Move the journals of completed "
                 "deletions away"
             )
-        if any(files for _folder, _folders, files in os.walk(root / layout.KEPT)):
-            raise layout.LayoutError(f"{layout.KEPT} has files from an earlier import. Move it away")
+        kept = root / layout.KEPT
+        if os.path.lexists(kept) and (kept.is_symlink() or not kept.is_dir() or any(files for _at, _folders, files in os.walk(kept))):
+            raise layout.LayoutError(f"{layout.KEPT} is there from an earlier import. Move it away")
         sources = _sources(settings, root)
+        layout.refuse_intruders(root, layout.IMPORT, layout.side_files(layout.BILLING, *(item.kept for item in sources if item.kept)))
         need = 2 * sum(item.size for item in sources) + _SPARE
         free = shutil.disk_usage(root).free
         if free < need:
@@ -164,14 +174,17 @@ def _held(paths: list[Path]) -> Iterator[dict[Path, sqlite3.Connection]]:
 
 
 def _fold(path: Path, conn: sqlite3.Connection) -> None:
-    """WAL을 본체에 모두 반영하고 곁파일을 지운다. 파일을 옮기면 WAL은 옛 자리에 남기 때문이다."""
+    """WAL을 본체에 모두 반영하고 곁파일을 지운다. 파일을 옮기면 곁파일은 옛 자리에 남기 때문이다."""
     busy, frames, done = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-    wal = f"{path}-wal"
-    if busy or frames != done or (os.path.lexists(wal) and os.lstat(wal).st_size) or os.path.lexists(f"{path}-journal"):
+    wal, journal = Path(f"{path}-wal"), Path(f"{path}-journal")
+    left = wal.stat().st_size if os.path.lexists(wal) else 0
+    if os.path.lexists(journal):  # 독점 잠금을 쥔 연결은 다 쓴 저널을 지우지 않고 머리만 지운다.
+        with open(journal, "rb") as handle:
+            left = left or handle.read(len(_JOURNAL_MAGIC)) == _JOURNAL_MAGIC
+    if busy or frames != done or left:
         raise layout.LayoutError(f"{path.name} keeps changes outside its main file")
-    for side in (wal, f"{path}-shm"):  # 독점 잠금을 쥔 연결은 -shm을 쓰지 않는다. 남은 것은 끊긴 프로세스의 것이다.
-        with suppress(FileNotFoundError):
-            os.unlink(side)
+    for side in (wal, journal, Path(f"{path}-shm")):  # 이 연결은 -shm을 쓰지 않는다. 남은 것은 끊긴 프로세스의 것이다.
+        side.unlink(missing_ok=True)
 
 
 def _no_embedding(_texts: list[str]) -> list[list[float]]:
@@ -214,6 +227,12 @@ def _build(settings: Settings, held: dict[Path, sqlite3.Connection], sources: li
 
 def _vector_path(settings: Settings) -> Path:
     return Path(os.path.realpath(_root(settings) / settings.vector_db_file))
+
+
+def missing_vectors(settings: Settings) -> str:
+    """설정이 가리키는 벡터 DB가 없으면 그 경로를, 있으면 빈 글을 준다."""
+    path = _vector_path(settings)
+    return "" if path.exists() else str(path)
 
 
 def _drop_caches(root: Path, names: list[str]) -> None:
@@ -295,8 +314,10 @@ def check_undo(settings: Settings) -> list[str]:
                 _regular(root / layout.KEPT / name)
             except FileNotFoundError:
                 raise layout.LayoutError(f"{layout.KEPT}/{name} is missing. Nothing was changed") from None
-            if os.path.lexists(root / name):
-                raise layout.LayoutError(f"{name} is in the folder. Move it away")
+            for side in layout.side_files(name):  # 남은 -wal은 되돌린 DB에 섞인다.
+                if os.path.lexists(root / side):
+                    raise layout.LayoutError(f"{side} is in the folder. Move it away")
+        layout.refuse_intruders(root, layout.UNDO, {*layout.NEW_ROOT_FILES, *layout.side_files(layout.SINGLE, layout.BILLING)})
         return moved
 
 

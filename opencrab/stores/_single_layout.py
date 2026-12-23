@@ -169,6 +169,18 @@ def intruders(root: Path, command: str, known: tuple[str, ...] = ()) -> list[str
     return [name for name in found if name in ours or name.split("/")[0] == STAGING]
 
 
+def side_files(*names: str) -> set[str]:
+    """DB 이름마다 그 이름과 SQLite가 옆에 두는 파일의 이름."""
+    return {f"{name}{suffix}" for name in names for suffix in ("", *_SIDECARS)}
+
+
+def refuse_intruders(root: Path, command: str, known: set[str]) -> None:
+    """첫 파일을 옮기기 전에, 옮긴 뒤의 검사가 거부할 이름을 알린다. 남은 ``single.db-wal``은 새 DB에 섞인다."""
+    found = intruders(root, command, tuple(known))
+    if found:
+        raise LayoutError(f"{', '.join(found)} is not a file that this command can use. Move it out of the folder")
+
+
 def made_meanwhile(settings: Any) -> bool:
     """검사하는 동안 다른 프로세스가 ``settings``의 폴더에 root를 만들었거나 만드는 중이면 참이다."""
     if stopped_midway(settings.local_data_dir):  # 끝난 root는 아래에서 보이도록 먼저 본다.
@@ -444,7 +456,7 @@ def _valid_moves(command: str, moves: Any) -> bool:
 def unfinished(root: Path) -> bool:
     """다시 실행한 명령이 마저 할 폴더이면 참이다. 다 옮긴 폴더는 그 뒤로 바뀌지 않았을 때만 그렇다.
 
-    대장이 없는 폴더는 첫 파일을 옮기기 전이거나, 되돌리기가 다 옮긴 뒤다. 앞의 것은 처음부터 한다.
+    첫 파일을 옮기기 전에 끊긴 폴더는 서비스가 다시 쓰고 있을 수 있다. 잠금을 새로 얻고 처음부터 한다.
     """
     if stopped_midway(root) or not os.path.lexists(root / STAGING / _MOVES):
         return stopped_midway(root)
@@ -452,7 +464,8 @@ def unfinished(root: Path) -> bool:
         command = check_stopped(root)
     except (OSError, ValueError, LayoutError):
         return False
-    return command == UNDO or os.path.lexists(root / LEDGER)
+    # 도중이 아니면 첫 파일의 앞이거나 마지막 파일의 뒤다. 다 옮겼으면 되돌리기는 대장이 없고 나머지는 있다.
+    return os.path.lexists(root / LEDGER) != (command == UNDO)
 
 
 def finish_stopped(root: Path) -> str:

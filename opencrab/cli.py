@@ -3426,9 +3426,11 @@ def storage_import(undo: bool, apply_changes: bool) -> None:
             single_import.undo_import(cfg)
             said = ["The separate files are back. The single database is in a folder with the name single-root.undone-<time>."]
         elif apply_changes:
-            single_import.import_folder(cfg)
+            done = single_import.import_folder(cfg)
             said = [f"The folder uses one file now. The old files are in {layout.KEPT}. Start the services and check the content. "
                     "Then delete that folder, or go back with 'opencrab storage import --undo --apply'."]
+            if done != layout.IMPORT:
+                said = [f"Finished the folder that a stopped command was making ({done}). There were no separate files to import."]
         elif undo:
             names = single_import.check_undo(cfg)
             said = [f"These files go back: {', '.join(names)}.",
@@ -3437,9 +3439,12 @@ def storage_import(undo: bool, apply_changes: bool) -> None:
         else:
             sources = single_import.check_import(cfg)
             said = [f"{item.path} ({item.size:,} bytes){'' if item.kept else ' stays where it is'}" for item in sources]
+            vectors = single_import.missing_vectors(cfg)
+            if vectors:
+                said.append(f"There is no vector database at {vectors}. If the services use another VECTOR_DB_FILE, set it here too.")
             said.append("Nothing was changed. Stop the services, then add --apply.")
-    except layout.LayoutError as exc:
-        _say((f"Cannot change {cfg.local_data_dir}: {exc}", "red"), to=err_console)
+    except (layout.LayoutError, KeyboardInterrupt) as exc:
+        _say((f"Cannot change {cfg.local_data_dir}: {str(exc) or 'interrupted'}", "red"), to=err_console)
         midway = isinstance(exc, layout.StartedError) or layout.stopped_midway(cfg.local_data_dir)
         raise SystemExit(2 if midway and apply_changes else 1) from exc
     for line in said:
