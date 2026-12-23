@@ -2314,7 +2314,7 @@ def _main(argv: list[str] | None = None) -> int:
         # printed a traceback instead of the reason. local_data_dir_inventory
         # raises BackupError for that case on its own.
         try:
-            targets = list(_SINGLE_TARGETS) if _single_mode_settings() is not None else local_data_dir_inventory(settings)
+            targets = list(_SINGLE_TARGETS) if _single_mode_settings(args.data_dir) is not None else local_data_dir_inventory(settings)
         except BackupError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1

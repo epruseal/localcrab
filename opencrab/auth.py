@@ -628,9 +628,9 @@ def require_local_principal() -> Principal:
     from opencrab.stores.factory import make_auth_sql_store, refuse_unready_folder
 
     settings = get_settings()
-    if settings.single_sqlite_file:
-        # 단일 root의 사용자는 병합 입력에서 온다. init과 bootstrap-on-empty는 사용자를 만들지 않으므로
-        # 그 안내를 따르면 막다른 길이다(#671).
+    if settings.single_sqlite_file and not settings.single_file_detected:
+        # SINGLE_SQLITE_FILE을 적은 배포에서는 init과 bootstrap-on-empty가 사용자를 만들지 않으므로
+        # 그 안내를 따르면 막다른 길이다(#671). 폴더에서 찾은 root에서는 init이 만든다(#973).
         message = _SINGLE_NOT_BOOTSTRAPPED
     else:
         message = (

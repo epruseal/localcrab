@@ -332,7 +332,7 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 
 팩 등록부(#146) 전에 만든 저장소는 팩 id가 등록부에 없어 서비스가 시작을 거부한다. 데이터를 먼저 백업하고 아래 순서로 옮긴다.
 
-1. 로컬 사용자를 만든다. 다섯 파일과 PostgreSQL은 `opencrab init`이다. 단일 SQLite는 `init`을 거부하므로 `opencrab user add NAME --local`이다.
+1. 로컬 사용자를 만든다. 다섯 파일과 PostgreSQL은 `opencrab init`이다. `SINGLE_SQLITE_FILE`을 적은 배포는 `init`을 거부하므로 `opencrab user add NAME --local`이다.
 2. 시작을 거부하는 문장에 나온 id를 **모두** 등록하거나 지운다. 하나라도 남으면 서비스가 뜨지 않는다. 문장은 id를 열 개까지만 보이므로, 더 있으면 처리한 뒤 다시 띄워 나머지를 본다.
    - 살릴 id는 `opencrab packs register PACK_ID --apply`로 하나씩 등록한다. 거부와 할 일은 [팩 계약 계층의 등록 절](pack-contract-layer.md#등록부-밖-팩-id의-등록-1044)에 있다.
    - 지울 id는 단일 SQLite에서 `opencrab packs delete PACK_ID --unregistered`로 계획을 보고, 같은 명령에 `--apply --plan-sha256 HEX --backup-to DIR`를 더해 지운다. `HEX`는 계획의 `plan_sha256`이다. 다른 배치에는 등록부 밖 id를 지우는 명령이 없다. 등록한 뒤 소유자로 `delete_pack`을 부른다.

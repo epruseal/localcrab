@@ -40,7 +40,7 @@ import shutil
 import sqlite3
 import sys
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -368,7 +368,7 @@ def _apply(plan: _Plan, settings: Any, say: Callable[[str], None]) -> int:
 def _makes_new_root(settings: Any) -> bool:
     """이미 있는 root가 아니라 새 root를 만드는 호출인지 본다. 끊긴 만들기도 여기에 든다."""
     single = getattr(settings, "single_sqlite_file", "")
-    return not (single and os.path.lexists(single)) or layout.stopped_midway(os.path.dirname(single))
+    return not (single and os.path.lexists(single)) or layout.unfinished(Path(single).parent)
 
 
 def _new_root_folder(settings: Any) -> Path:
@@ -404,19 +404,18 @@ def _check_set_tables(set_single: Path) -> None:
         raise _RefusedError("세트 single.db에 원본 표가 없다. 표가 모두 있는 다른 세트를 쓴다: " + ", ".join(missing))
 
 
-def _refuse_used_folder(settings: Any) -> None:
-    found = layout.traces_of_data(settings)
+def _refuse_used_folder(root: Path) -> None:
+    found = layout.other_names(root)
     if found:
-        raise _RefusedError(
-            f"데이터 폴더가 새 폴더가 아니다: {', '.join(found)}. 이미 있는 데이터를 덮어쓰지 않는다. "
-            "빈 폴더를 LOCAL_DATA_DIR로 준다"
-        )
+        shown = ", ".join(found[:10]) + (f" 외 {len(found) - 10}개" if len(found) > 10 else "")
+        raise _RefusedError(f"데이터 폴더가 비어 있지 않다: {shown}. 없는 폴더나 빈 폴더를 LOCAL_DATA_DIR로 준다")
 
 
 def _build_staging(root: Path, files: dict[str, tuple[Path, str]]) -> None:
     from opencrab.versions.admin import rotate_staged_copy
 
     staging = layout.fresh_staging(root)
+    _check_space(files, root)
     for name, (source, expected) in files.items():
         _copy_file(source, staging / name)
         if not _sha_matches(staging / name, expected):
@@ -432,34 +431,42 @@ def _build_staging(root: Path, files: dict[str, tuple[Path, str]]) -> None:
 def _restore_into_new_folder(set_dir: Path, settings: Any, *, apply: bool, say: Callable[[str], None]) -> int:
     """새 폴더에 root를 만든다. 첫 파일을 옮기기 전의 실패는 거부(1)이고 그 뒤는 오류(2)다."""
     root = _new_root_folder(settings)
-    if not layout.stopped_midway(root):
-        _refuse_used_folder(settings)
+    files: dict[str, tuple[Path, str]] = {}
+    if not layout.unfinished(root):
+        _refuse_used_folder(root)
         files = _set_files(set_dir)
         _check_set_tables(files[_SINGLE][0])
-        say(f"사전 점검 통과: 새 폴더={root.name}, 세트={set_dir.name}")
+        say(f"사전 점검 통과: 새 폴더={root}, 세트={set_dir.name}")
         say("계획: 임시 복사 -> 판본 epoch 갱신(판본 표가 있을 때) -> 새 식별자 -> 파일 놓기 -> 결속 검증")
     else:
-        say("앞의 명령이 파일을 놓다 끊겼다. 그 명령의 남은 일을 마저 한다. 준 세트는 쓰지 않는다")
+        say(f"앞의 명령이 {root}에 파일을 놓다 끊겼다. 그 명령의 남은 일을 마저 한다. 준 세트는 쓰지 않는다")
+        if not apply:
+            layout.check_stopped(root)
     if not apply:
         say("dry-run이다. 폴더를 바꾸지 않았다. 적용하려면 --apply를 붙인다.")
         return RC_OK
     root.mkdir(parents=True, exist_ok=True)
     with file_lock(layout.LAYOUT_LOCK, str(root), timeout=_WRITE_LOCK_TIMEOUT):
         try:
-            if layout.stopped_midway(root):  # 잠금을 기다리는 동안 다른 명령이 끊겼거나 끝났을 수 있다.
+            if layout.unfinished(root):  # 잠금을 기다리는 동안 다른 명령이 끊겼거나 끝났을 수 있다.
                 say(f"끊긴 명령을 마쳤다: {layout.finish_stopped(root)}")
             else:
-                _refuse_used_folder(settings)
-                files = _set_files(set_dir)
-                _check_space(files, root)
-                _build_staging(root, files)
-                layout.place(root, "restore", [(f"{layout.STAGING}/{name}", name) for name in layout.NEW_ROOT_FILES])
+                _refuse_used_folder(root)
+                _build_staging(root, files or _set_files(set_dir))
+                _refuse_used_folder(root)  # 복사하는 동안 다른 프로세스가 파일을 만들었을 수 있다.
+                layout.place(root, "restore")
+            if not layout.detected_single_file(str(root)):
+                raise layout.LayoutError(layout.refusal_advice(str(root)) or "the new folder is not a complete root")
         except Exception as exc:
-            if not layout.stopped_midway(root):
-                shutil.rmtree(root / layout.STAGING, ignore_errors=True)
+            if isinstance(exc, _RefusedError) or not os.path.lexists(root / layout.LEDGER):
+                with suppress(OSError, layout.LayoutError):
+                    layout.discard_staging(root)
                 say(f"거부: 파일을 놓기 전에 실패했다: {exc}")
                 return RC_REFUSED
-            say(f"오류: 파일을 놓다가 실패했다. 원인을 없앤 뒤 같은 명령을 다시 실행한다: {exc}")
+            say(
+                f"오류: 파일을 놓다가 실패했다: {exc}. 원인을 없앤 뒤 같은 명령을 다시 실행한다. "
+                "그래도 되지 않으면 폴더를 비우고 세트를 다시 복원한다"
+            )
             return RC_FAILED
     settings.detect_single_file()
     rc = _verify_binding(settings, say)

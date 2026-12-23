@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -139,10 +140,11 @@ def test_a_set_with_versions_gets_a_new_epoch(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("name", [
-    "ledger.json", "manifest.json", "marker.json", "single.db", "graph.db", "doc_store.db", "opencrab.db", "vectors.db",
-    "billing.db", "single.db-wal", "opencrab.db-journal", "delete-pack-journals/a.json", "graph.kuzu",
+    "ledger.json", "single.db", "opencrab.db", "vectors.db", "single.db-wal", "single.db.lifetime.lock",
+    "single.db.restore-saved-1", "data-dir-id", "delete-pack-journals", "packs/a.json", "graph.kuzu", "notes.txt",
+    "single-root.new", "single-root.new/MANIFEST.json",
 ])
-def test_a_folder_with_any_product_file_is_not_new(lost, name):
+def test_a_folder_with_any_other_file_is_not_new(lost, name):
     target = lost.folder / name
     target.parent.mkdir(parents=True)
     target.write_bytes(b"x")
@@ -152,15 +154,40 @@ def test_a_folder_with_any_product_file_is_not_new(lost, name):
         assert rc == 1, said
         assert snapshot(lost.folder) == before
     if name != "single.db":  # single.db만 있으면 기존 root의 점검이 거부한다.
-        assert name.split("/")[0].split(".kuzu")[0] in said or "removed backend" in said
+        assert name.split("/")[0] in said
 
 
-def test_other_files_do_not_stop_a_new_root(lost):
+def test_a_set_inside_the_new_folder_is_kept(lost):
+    """임시 폴더의 이름에 둔 세트도 지우지 않는다."""
     lost.folder.mkdir()
-    (lost.folder / "notes.txt").write_text("mine")
-    (lost.folder / "delete-pack-journals").mkdir()
-    assert restore(lost.set_dir, settings_for(lost.folder))[0] == 0
-    assert (lost.folder / "notes.txt").read_text() == "mine"
+    for name in ("sets", "single-root.new"):
+        inside = lost.folder / name
+        shutil.copytree(lost.set_dir, inside)
+        before = snapshot(lost.folder)
+        rc, said = restore(inside, settings_for(lost.folder))
+        assert rc == 1 and name in said and snapshot(lost.folder) == before
+        shutil.rmtree(inside)
+
+
+def test_a_link_at_the_staging_name_is_kept(lost):
+    mine = lost.folder.parent / "mine"
+    mine.mkdir()
+    lost.folder.mkdir()
+    (lost.folder / "single-root.new").symlink_to(mine)
+    assert restore(lost.set_dir, settings_for(lost.folder))[0] == 1
+    assert (lost.folder / "single-root.new").is_symlink()
+
+
+def test_empty_leftovers_do_not_stop_a_new_root(lost):
+    """잠금 파일과, 표식을 쓰기 전에 끊긴 빈 임시 폴더는 새 폴더의 것이다. 폴더 밖의 벡터 파일은 상관없다."""
+    lost.folder.mkdir()
+    (lost.folder / "write.lock").touch()
+    (lost.folder / "single-root.new").mkdir()
+    outside = lost.folder.parent / "elsewhere.db"
+    outside.write_bytes(b"x")
+    rc, said = restore(lost.set_dir, settings_for(lost.folder, VECTOR_DB_FILE=str(outside)))
+    assert rc == 0, said
+    assert set(os.listdir(lost.folder)) - LOCKS == ROOT_FILES
 
 
 @pytest.mark.parametrize("bad", [
@@ -233,6 +260,103 @@ def test_the_folder_is_checked_again_inside_the_lock(lost, monkeypatch):
     assert (lost.folder / "graph.db").read_bytes() == b"x" and "ledger.json" not in os.listdir(lost.folder)
 
 
+def patched(monkeypatch, module, name, before=None, after=None):
+    """``module.name``의 앞뒤에 할 일을 끼운다."""
+    real = getattr(module, name)
+
+    def wrapper(*args, **kwargs):
+        if before:
+            before()
+        result = real(*args, **kwargs)
+        if after:
+            after()
+        return result
+
+    monkeypatch.setattr(module, name, wrapper)
+
+
+def test_a_file_made_during_the_copy_is_refused(lost, monkeypatch):
+    from opencrab.stores import _single_layout as layout
+
+    patched(monkeypatch, layout, "seal", after=lambda: (lost.folder / "opencrab.db").write_bytes(b"x"))
+    rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 1 and "opencrab.db" in said
+    assert set(os.listdir(lost.folder)) - LOCKS == {"opencrab.db"}
+
+
+def test_a_file_made_during_the_moves_is_reported(lost, monkeypatch):
+    """마지막 확인 뒤에 다른 프로세스가 다섯 파일을 만들면 성공이라고 하지 않는다."""
+    from opencrab.stores import _single_layout as layout
+
+    patched(monkeypatch, layout, "_move_all", before=lambda: (lost.folder / "opencrab.db").write_bytes(b"x"))
+    rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 2 and "opencrab.db must not be" in said
+
+
+def test_a_file_made_right_before_a_move_is_not_overwritten(lost, monkeypatch):
+    from opencrab.stores import _single_layout as layout
+
+    real = os.link
+
+    def link(source, target):
+        if Path(target).name == "billing.db":
+            Path(target).write_bytes(b"someone else")
+        real(source, target)
+
+    monkeypatch.setattr(layout.os, "link", link)
+    rc, said = restore(lost.set_dir, settings_for(lost.folder))
+    assert rc == 2 and "billing.db" in said
+    assert (lost.folder / "billing.db").read_bytes() == b"someone else"
+
+
+def test_init_waits_for_a_restore_and_uses_its_root(lost, monkeypatch):
+    """복원과 ``init``이 같은 새 폴더에서 겹치면 뒤의 것이 앞의 결과를 쓴다."""
+    from click.testing import CliRunner
+
+    from opencrab import cli, locking
+
+    monkeypatch.setenv("LOCALCRAB_ENV_FILE", str(lost.folder.parent / "none.env"))
+    work = lost.folder.parent / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    real, restored = locking.file_lock, []
+
+    def file_lock(name, *args, **kwargs):
+        if name == "bootstrap.lock" and not restored:  # init이 잠금을 기다리는 동안 복원이 끝났다.
+            restored.append(True)
+            restored.append(restore(lost.set_dir, settings_for(lost.folder)))
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(locking, "file_lock", file_lock)
+    result = CliRunner().invoke(cli.main, ["init"])
+    assert restored[1][0] == 0, restored
+    assert result.exit_code == 0 and "already bootstrapped" in result.output, result.output
+    assert "opencrab.db" not in os.listdir(lost.folder)
+
+
+@pytest.mark.parametrize("state", ["stopped", "busy"])
+def test_init_refuses_a_folder_that_a_restore_is_making(lost, monkeypatch, state):
+    from click.testing import CliRunner
+
+    from opencrab import cli, locking
+
+    monkeypatch.setenv("LOCALCRAB_ENV_FILE", str(lost.folder.parent / "none.env"))
+    work = lost.folder.parent / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    def file_lock(*_args, **_kwargs):
+        if state == "busy":
+            raise TimeoutError("timed out waiting for bootstrap.lock")
+        (lost.folder / "ledger.json").write_text("{}")
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(locking, "file_lock", file_lock)
+    result = CliRunner().invoke(cli.main, ["init"])
+    assert result.exit_code == 1 and "Cannot set up" in result.output, result.output
+    assert not {"opencrab.db", "graph.db"} & set(os.listdir(lost.folder))
+
+
 def test_a_busy_layout_lock_is_refused(lost, monkeypatch):
     from opencrab.stores import single_restore
 
@@ -256,24 +380,32 @@ def test_a_busy_layout_lock_is_refused(lost, monkeypatch):
 # 끊긴 뒤의 재실행
 # ---------------------------------------------------------------------------
 
-RENAMES = 1 + len(ROOT_FILES)  # 목록을 적는 이름 바꾸기 하나와 파일 여섯
+# 목록을 적는 이름 바꾸기 하나, 파일마다 링크와 지우기, 임시 폴더의 목록과 표식 지우기다.
+STEPS = 1 + 2 * len(ROOT_FILES) + 2
 
 
 def killer(monkeypatch, at: int, *, after: bool):
-    """``at``번째 이름 바꾸기의 앞이나 뒤에서 죽는다."""
+    """임시 폴더의 파일에 하는 ``at``번째 이름 바꾸기, 링크, 지우기의 앞이나 뒤에서 죽는다."""
     from opencrab.stores import _single_layout as layout
 
-    real, seen = os.rename, []
+    seen = []
 
-    def rename(source, target):
-        seen.append(target)
-        if len(seen) == at and not after:
-            raise Killed
-        real(source, target)
-        if len(seen) == at:
-            raise Killed
+    def killing(real):
+        def step(source, *rest, **options):
+            if "single-root.new" not in str(source):
+                return real(source, *rest, **options)
+            seen.append(source)
+            if len(seen) == at and not after:
+                raise Killed
+            real(source, *rest)
+            if len(seen) == at:
+                raise Killed
 
-    monkeypatch.setattr(layout.os, "rename", rename)
+        return step
+
+    for name in ("rename", "link", "unlink"):
+        monkeypatch.setattr(layout.os, name, killing(getattr(os, name)))
+    return seen
 
 
 def other_set(lost) -> Path:
@@ -305,36 +437,71 @@ def assert_closed(folder: Path) -> None:
             if not store.available:  # SQL 저장소는 거부를 비가용으로 알린다.
                 store.close()
                 raise RuntimeError("Run the same command again")
-    with pytest.raises((RuntimeError, OSError)):
+    with pytest.raises((RuntimeError, OSError, ValueError)):
         factory.make_sql_store(settings_for(folder, SINGLE_SQLITE_FILE=str(folder / "single.db")))
     after = snapshot(folder)
     assert {name for name in after if name not in before} <= LOCKS
 
 
 @pytest.mark.parametrize("after", [False, True], ids=["before", "after"])
-@pytest.mark.parametrize("at", range(1, RENAMES + 1))
+@pytest.mark.parametrize("at", range(1, STEPS + 1))
 def test_a_run_killed_at_any_move_is_finished_by_the_next(lost, monkeypatch, at, after):
     other = other_set(lost)
     with monkeypatch.context() as patch:
         killer(patch, at, after=after)
         with pytest.raises(Killed):
             restore(lost.set_dir, settings_for(lost.folder))
-    moved = at + after - 2  # 옮긴 파일의 수. 목록을 적는 이름 바꾸기는 세지 않는다.
-    if 0 < moved < len(ROOT_FILES):
+    done = at + after - 2  # 끝낸 링크와 지우기의 수. 목록을 적는 이름 바꾸기는 세지 않는다.
+    midway = 0 < done < 2 * len(ROOT_FILES)
+    if midway:
         assert_closed(lost.folder)
+        before = snapshot(lost.folder)
+        assert restore(other, settings_for(lost.folder), apply=False)[0] == 0 and snapshot(lost.folder) == before
 
-    # 다른 세트로 다시 실행한다. 첫 파일을 옮기기 전이면 새 세트를, 옮긴 뒤이면 끊긴 명령의 파일을 쓴다.
+    # 다른 세트로 다시 실행한다. 첫 파일을 옮기기 전이면 새 세트를, 옮긴 뒤이면 끊긴 명령의 파일을 쓴다. 목록까지
+    # 지운 뒤이면 이미 있는 root의 복원이라, 식별자가 다른 세트를 거부한다. 어느 쪽이든 root는 온전하다.
     rc, said = restore(other, settings_for(lost.folder))
-    assert rc == 0, said
-    assert set(os.listdir(lost.folder)) - LOCKS == ROOT_FILES
-    assert ("zz_other" in _plain_table_counts(lost.folder / "single.db")) is (moved <= 0)
+    assert rc == (1 if done > 2 * len(ROOT_FILES) else 0), said
+    left = set(os.listdir(lost.folder)) - LOCKS
+    assert left == ROOT_FILES or (rc == 1 and left == ROOT_FILES | {"single-root.new"})
+    assert ("zz_other" in _plain_table_counts(lost.folder / "single.db")) is (done <= 0)
     _close_all(_make_four(settings_for(lost.folder)))
 
 
-@pytest.mark.parametrize("second", range(1, 5))
+def test_a_list_left_beside_a_used_root_is_not_a_stopped_command(lost, monkeypatch):
+    """다 옮긴 뒤에 끊기고 그 root를 이미 썼으면, 복원은 준 세트로 되돌린다. 목록은 막지 않는다."""
+    with monkeypatch.context() as patch:
+        killer(patch, STEPS - 1, after=False)
+        with pytest.raises(Killed):
+            restore(lost.set_dir, settings_for(lost.folder))
+    assert (lost.folder / "single-root.new" / "moves.json").exists()
+    conn = sqlite3.connect(lost.folder / "single.db")
+    try:
+        conn.execute("CREATE TABLE zz_later(a)")
+        conn.commit()
+    finally:
+        conn.close()
+    from opencrab.stores.backup import backup_single_root
+
+    dest = lost.folder.parent / "later"
+    dest.mkdir()
+    settings = settings_for(lost.folder)
+    made = backup_single_root(lost.folder, dest, settings=settings).set_dir
+    rc, said = restore(made, settings)
+    assert rc == 0 and any(".restore-saved-" in name for name in os.listdir(lost.folder)), said
+
+
+def test_the_steps_are_all_counted(lost, monkeypatch):
+    seen = killer(monkeypatch, 0, after=False)
+    assert restore(lost.set_dir, settings_for(lost.folder))[0] == 0
+    assert len(seen) == STEPS
+    assert set(os.listdir(lost.folder)) - LOCKS == ROOT_FILES
+
+
+@pytest.mark.parametrize("second", range(1, 7))
 def test_the_finishing_run_can_be_killed_too(lost, monkeypatch, second):
     with monkeypatch.context() as patch:
-        killer(patch, 3, after=False)
+        killer(patch, 6, after=False)
         with pytest.raises(Killed):
             restore(lost.set_dir, settings_for(lost.folder))
     with monkeypatch.context() as patch:
@@ -352,11 +519,11 @@ def test_a_real_kill_leaves_the_same_state(lost, monkeypatch):
         "import os, signal, sys\n"
         "from opencrab.config import Settings\n"
         "from opencrab.stores.single_restore import restore_single\n"
-        "real, seen = os.rename, []\n"
-        "def rename(a, b):\n"
+        "real, seen = os.link, []\n"
+        "def link(a, b):\n"
         "    real(a, b); seen.append(b)\n"
         "    if len(seen) == 4: os.kill(os.getpid(), signal.SIGKILL)\n"
-        "os.rename = rename\n"
+        "os.link = link\n"
         "restore_single(sys.argv[1], Settings(LOCAL_DATA_DIR=sys.argv[2]), apply=True)\n"
     )
     done = subprocess.run([sys.executable, "-c", code, str(lost.set_dir), str(lost.folder)], capture_output=True)
@@ -366,11 +533,58 @@ def test_a_real_kill_leaves_the_same_state(lost, monkeypatch):
     assert set(os.listdir(lost.folder)) - LOCKS == ROOT_FILES
 
 
-def test_an_unexpected_file_at_the_target_stops_the_move(lost, monkeypatch):
+def stop_midway(lost, monkeypatch):
+    """대장과 매니페스트를 옮기고 끊긴 폴더를 만든다."""
     with monkeypatch.context() as patch:
-        killer(patch, 3, after=False)
+        killer(patch, 6, after=False)
         with pytest.raises(Killed):
             restore(lost.set_dir, settings_for(lost.folder))
+    assert {"ledger.json", "manifest.json"} == set(os.listdir(lost.folder)) - LOCKS - {"single-root.new"}
+
+
+def damage_waiting(folder):
+    with open(folder / "single-root.new" / "billing.db", "ab") as handle:
+        handle.write(b"\0")
+
+
+def link_waiting(folder):
+    waiting = folder / "single-root.new" / "billing.db"
+    shutil.copy(waiting, folder.parent / "copy.db")
+    waiting.unlink()
+    waiting.symlink_to(folder.parent / "copy.db")
+
+
+def change_ledger(folder):
+    ledger = json.loads((folder / "ledger.json").read_text())
+    (folder / "ledger.json").write_text(json.dumps({**ledger, "state": "ready"}))
+
+
+def empty_list(folder):
+    (folder / "single-root.new" / "moves.json").write_text('{"command": "restore", "files": {}}')
+
+
+def lose_waiting(folder):
+    (folder / "single-root.new" / "marker.json").unlink()
+
+
+def add_a_registry(folder):
+    (folder / "opencrab.db").write_bytes(b"")
+
+
+@pytest.mark.parametrize("change", [damage_waiting, link_waiting, change_ledger, empty_list, lose_waiting, add_a_registry],
+                         ids=lambda change: change.__name__)
+def test_a_changed_folder_is_not_finished(lost, monkeypatch, change):
+    stop_midway(lost, monkeypatch)
+    change(lost.folder)
+    before = snapshot(lost.folder)
+    for apply, code in ((False, 1), (True, 2)):
+        rc, said = restore(lost.set_dir, settings_for(lost.folder), apply=apply)
+        assert rc == code, said
+        assert snapshot(lost.folder) == before
+
+
+def test_an_unexpected_file_at_the_target_stops_the_move(lost, monkeypatch):
+    stop_midway(lost, monkeypatch)
     (lost.folder / "billing.db").write_bytes(b"someone else")
     rc, said = restore(lost.set_dir, settings_for(lost.folder))
     assert rc == 2 and "billing.db" in said
@@ -414,12 +628,19 @@ def test_which_folders_are_read_as_one_file(tmp_path, monkeypatch, state, files,
     assert snapshot(folder) == before
 
 
-@pytest.mark.parametrize("raw", [b"", b"[]", b"{", b"\xff"])
-def test_a_ledger_that_cannot_be_read_is_not_a_root(tmp_path, monkeypatch, raw):
+@pytest.mark.parametrize("raw", [b"", b"[]", b"{", b"\xff", "fifo", "link"])
+def test_a_ledger_that_cannot_be_read_is_not_a_root(tmp_path, monkeypatch, tmp_path_factory, raw):
     from opencrab.stores import factory
 
     monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
-    (tmp_path / "ledger.json").write_bytes(raw)
+    if raw == "fifo":
+        os.mkfifo(tmp_path / "ledger.json")
+    elif raw == "link":
+        real = tmp_path_factory.mktemp("real") / "ledger.json"
+        real.write_text('{"state": "authorized"}')
+        (tmp_path / "ledger.json").symlink_to(real)
+    else:
+        (tmp_path / "ledger.json").write_bytes(raw)
     (tmp_path / "single.db").write_bytes(b"")
     settings = settings_for(tmp_path)
     assert settings.single_sqlite_file == ""
@@ -436,6 +657,51 @@ def test_the_refusal_names_a_store_file_beside_the_single_database(tmp_path, mon
     (built.root / "opencrab.db").write_bytes(b"")
     with pytest.raises(RuntimeError, match="opencrab.db must not be in the folder"):
         factory.make_graph_store(settings_for(built.root))
+
+
+@pytest.mark.parametrize("vectors", ["vectors.db", "nested/vectors.db", "{outside}/vectors.db"])
+def test_no_vector_file_is_made_for_a_folder_that_is_not_ready(tmp_path, monkeypatch, vectors):
+    from opencrab.stores import factory
+
+    monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
+    folder, outside = tmp_path / "data", tmp_path / "outside"
+    for made in (folder / "nested", outside):
+        made.mkdir(parents=True)
+    (folder / "ledger.json").write_text("{}")
+    before = snapshot(tmp_path)
+    with pytest.raises(RuntimeError, match="single SQLite root"):
+        factory.make_vector_store(settings_for(folder, VECTOR_DB_FILE=vectors.format(outside=outside)))
+    assert snapshot(tmp_path) == before
+
+
+def test_the_vault_import_uses_the_folder_it_is_given(tmp_path, monkeypatch):
+    """설정의 폴더가 단일 root여도 받은 다섯 파일 폴더에 쓴다. 단일 root를 주면 거부한다."""
+    from opencrab.config import get_settings
+    from scripts import import_obsidian_vault as script
+
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
+    get_settings.cache_clear()
+    assert get_settings().single_file_detected
+    five = tmp_path / "five"
+    five.mkdir()
+    seen = []
+
+    class SeenError(Exception):
+        pass
+
+    def make(settings):
+        seen.append(settings)
+        raise SeenError
+
+    monkeypatch.setattr(script, "make_graph_store", make)
+    with pytest.raises(SeenError):
+        script._import_vault_unlocked(tmp_path, five, [])
+    assert (seen[0].local_data_dir, seen[0].single_sqlite_file) == (str(five), "")
+    before = snapshot(built.root)
+    with pytest.raises(RuntimeError, match="single SQLite root"):
+        script.import_vault(tmp_path, built.root)
+    assert snapshot(built.root) == before
 
 
 def test_init_accepts_a_found_root_and_keeps_it(tmp_path, monkeypatch):
@@ -456,8 +722,9 @@ def test_init_accepts_a_found_root_and_keeps_it(tmp_path, monkeypatch):
     assert not {"graph.db", "opencrab.db"} & set(os.listdir(built.root))
 
 
+@pytest.mark.parametrize("where", ["file", "environment"])
 @pytest.mark.parametrize("given", ["single", "five"])
-def test_backup_reads_the_layout_of_the_folder_it_is_given(tmp_path, monkeypatch, capsys, given):
+def test_backup_reads_the_layout_of_the_folder_it_is_given(tmp_path, monkeypatch, capsys, given, where):
     """``--data-dir``이 설정의 폴더와 다르면 준 폴더의 배치를 따른다."""
     from opencrab.stores.backup import _main
 
@@ -469,13 +736,16 @@ def test_backup_reads_the_layout_of_the_folder_it_is_given(tmp_path, monkeypatch
     _point_at(monkeypatch, default)
     dest = tmp_path / "sets"
     dest.mkdir()
-    monkeypatch.delenv("LOCAL_DATA_DIR")
+    if where == "file":
+        monkeypatch.delenv("LOCAL_DATA_DIR")
     monkeypatch.setenv("LOCALCRAB_ENV_FILE", str(tmp_path / "default.env"))
     (tmp_path / "default.env").write_text(f"LOCAL_DATA_DIR={default}\nEMBED_DIM={_DIM}\n")
     from opencrab.config import get_settings
 
     get_settings.cache_clear()
     assert get_settings().local_data_dir == str(default)
+    assert _main(["--data-dir", str(target), "--list"]) == 0
+    assert ("graph.db" in capsys.readouterr().out) is (given == "five")
     assert _main(["--data-dir", str(target), "--to", str(dest)]) == 0, capsys.readouterr().err
     (made,) = dest.iterdir()
     assert (made / "single.db").exists() is (given == "single")

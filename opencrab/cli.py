@@ -470,9 +470,6 @@ def _bootstrap_local_user(cfg: Settings) -> None:
 
     ``cfg`` is the settings object that ``init`` checked. ``get_settings()`` can
     still hold the settings from before ``init`` wrote the .env file."""
-    from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
-    from opencrab.stores.factory import make_sql_store
-
     if cfg.is_local:
         # SQL 저장소는 읽기 명령도 열므로 폴더를 만들지 않는다(#990). 처음 쓰는 상태를 준비하는 init이 만든다.
         try:
@@ -486,6 +483,26 @@ def _bootstrap_local_user(cfg: Settings) -> None:
                 soft_wrap=True,
             )
             raise SystemExit(1) from exc
+    with contextlib.ExitStack() as stack:
+        if cfg.is_local:
+            from opencrab.locking import file_lock
+
+            try:
+                # 같은 폴더에 root를 만드는 복원과 번갈아 돈다. 기다리는 동안 배치가 바뀌었을 수 있으므로 다시 본다.
+                stack.enter_context(file_lock("bootstrap.lock", cfg.local_data_dir, timeout=30))
+                cfg.detect_single_file()
+                _refuse_init_settings(cfg)
+            except (OSError, RuntimeError) as exc:
+                _say((f"Cannot set up {cfg.local_data_dir}: {exc}", "red"), to=err_console)
+                raise SystemExit(1) from exc
+        _create_local_user(cfg)
+
+
+def _create_local_user(cfg: Settings) -> None:
+    """``_bootstrap_local_user``의 본문이다. 로컬 폴더이면 호출자가 ``bootstrap.lock``을 쥔다."""
+    from opencrab.auth import bootstrap_local_user_idempotent, get_local_user
+    from opencrab.stores.factory import make_sql_store
+
     # init은 없는 등록부를 만드는 명령이다. _make_stores는 그 상태를 유실로 보고 거부한다(#973).
     sql = make_sql_store(cfg)
     if not sql.available:

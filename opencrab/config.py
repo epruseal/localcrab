@@ -288,11 +288,17 @@ class Settings(BaseSettings):
         return resolve_data_folder(v) if v.strip() else v
 
     _single_file_detected: bool = PrivateAttr(default=False)
+    _folder_given: bool = PrivateAttr(default=False)
 
     @property
     def single_file_detected(self) -> bool:
         """``single_sqlite_file``이 설정에 적은 값이 아니라 폴더에서 찾은 값이면 참이다."""
         return self._single_file_detected
+
+    @property
+    def folder_given(self) -> bool:
+        """데이터 폴더가 설정이 아니라 명령의 인자에서 왔으면 참이다(``at_folder``)."""
+        return self._folder_given
 
     @model_validator(mode="after")
     def _detect_after_load(self) -> Settings:
@@ -317,6 +323,7 @@ class Settings(BaseSettings):
     def at_folder(self, folder: str | Path) -> Settings:
         """같은 설정으로 다른 데이터 폴더를 본다. 배치는 그 폴더에서 다시 찾는다."""
         other = self.model_copy(update={"local_data_dir": resolve_data_folder(folder)})
+        other._folder_given = True
         other.detect_single_file()
         return other
 

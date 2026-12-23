@@ -13,14 +13,11 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import sqlite3
-from contextlib import closing
+import stat
+from contextlib import closing, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from opencrab.config import Settings
+from typing import Any
 
 LAYOUT_LOCK = "bootstrap.lock"
 LEDGER = "ledger.json"
@@ -28,6 +25,8 @@ SINGLE = "single.db"
 BILLING = "billing.db"
 STAGING = "single-root.new"
 _MOVES = "moves.json"
+_OWNER = "made-by-localcrab"  # 이 표식이 있는 임시 폴더만 지운다.
+_LOCKS = ("bootstrap.lock", "write.lock", "billing.db.lock")
 _LIFETIME_LOCK = "single.db.lifetime.lock"
 # 옮기는 순서다. 대장이 처음이고 DB가 마지막이다.
 NEW_ROOT_FILES = (LEDGER, "manifest.json", "marker.json", _LIFETIME_LOCK, BILLING, SINGLE)
@@ -43,23 +42,34 @@ class LayoutError(RuntimeError):
 def detected_single_file(folder: str) -> str:
     """``folder``가 인가된 단일 root이면 ``single.db``의 실제 경로를, 아니면 빈 글을 돌려준다. 읽기만 한다.
 
-    결속은 저장소를 여는 쪽이 검증한다. 다섯 파일의 이름이 함께 있거나 대장을 읽지 못하면 고르지 않는다. 그러면
+    결속은 저장소를 여는 쪽이 검증한다. 다섯 파일의 이름이 함께 있거나, 옮기다 끊겼거나, 대장을 읽지 못하면 고르지 않는다. 그러면
     ``reject_single_root``가 그 폴더를 거부한다.
     """
     root = os.path.realpath(folder)
     path = os.path.join(root, SINGLE)
     if not os.path.lexists(path) or any(os.path.lexists(os.path.join(root, name)) for name in _FIVE_FILE_STORES):
         return ""
-    try:
-        ledger = json.loads(Path(root, LEDGER).read_bytes())
-    except (OSError, ValueError):
+    if stopped_midway(root):
         return ""
-    return path if isinstance(ledger, dict) and ledger.get("state") == "authorized" else ""
+    from opencrab.stores._single_file import decode_binding_json, read_binding_file
+
+    try:
+        folder_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            ledger = decode_binding_json(read_binding_file(folder_fd, LEDGER))
+        finally:
+            os.close(folder_fd)
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    return path if ledger.get("state") == "authorized" else ""
 
 
 def stopped_midway(folder: str | os.PathLike[str]) -> bool:
-    """첫 파일을 옮긴 뒤 끝맺지 못한 폴더이면 참이다. 다 옮기고 목록만 남은 폴더도 그렇다."""
-    return os.path.lexists(os.path.join(folder, LEDGER)) and os.path.lexists(os.path.join(folder, STAGING, _MOVES))
+    """첫 파일을 옮긴 뒤 마지막 파일을 다 옮기지 못한 폴더이면 참이다. 다 옮기고 목록만 남은 폴더는 온전하다."""
+    def there(*parts: str) -> bool:
+        return os.path.lexists(os.path.join(folder, *parts))
+
+    return there(LEDGER) and there(STAGING, _MOVES) and (there(STAGING, SINGLE) or not there(SINGLE))
 
 
 def refusal_advice(folder: str) -> str:
@@ -74,20 +84,34 @@ def refusal_advice(folder: str) -> str:
     return ""
 
 
-def traces_of_data(settings: Settings) -> list[str]:
-    """데이터 폴더에서 이 제품이 만드는 이름을 찾는다. 하나라도 있으면 새 폴더가 아니다."""
-    from opencrab.stores._legacy_data import legacy_data_present
+def other_names(root: Path, known: tuple[str, ...] = ()) -> list[str]:
+    """폴더에서 잠금 파일, 이 모듈의 임시 폴더, ``known``이 아닌 이름을 찾는다. 하나라도 있으면 새 폴더가 아니다."""
+    names = set(os.listdir(root)) if os.path.lexists(root) else set()
+    found = names - {*_LOCKS, STAGING, *known}
+    if not _own_staging(root / STAGING):
+        found.add(STAGING)
+    return sorted(found)
 
-    folder = settings.local_data_dir
-    databases = dict.fromkeys((SINGLE, *_FIVE_FILE_STORES, BILLING, settings.vector_db_file))
-    names = [LEDGER, "manifest.json", "marker.json", *(f"{name}{suffix}" for name in databases for suffix in ("", *_SIDECARS))]
-    found = [name for name in names if os.path.lexists(os.path.join(folder, name))]
-    journals = Path(folder, "delete-pack-journals")
-    if journals.is_symlink() or (journals.is_dir() and any(journals.iterdir())):
-        found.append(journals.name)
-    if legacy_data_present(settings):
-        found.append("data of a removed backend")
-    return found
+
+def _own_staging(staging: Path) -> bool:
+    """임시 폴더가 없거나 이 모듈이 만든 것이면 참이다. 빈 폴더는 표식을 쓰기 전에 끊긴 것이다."""
+    if not os.path.lexists(staging):
+        return True
+    if staging.is_symlink() or not staging.is_dir():
+        return False
+    names = os.listdir(staging)
+    return not names or _OWNER in names
+
+
+def discard_staging(root: Path) -> None:
+    """이 모듈이 만든 임시 폴더를 지운다. 목록을 처음, 표식을 마지막에 지워 끊겨도 다시 지울 수 있다."""
+    staging = root / STAGING
+    if not _own_staging(staging):
+        raise LayoutError(f"{STAGING} was not made by this command. Move it away, then run the command again.")
+    if os.path.lexists(staging):
+        for path in sorted(staging.iterdir(), key=lambda item: (item.name == _OWNER, item.name != _MOVES)):
+            os.unlink(path)
+        staging.rmdir()
 
 
 def _fsync(path: Path, flags: int = os.O_RDONLY) -> None:
@@ -96,6 +120,11 @@ def _fsync(path: Path, flags: int = os.O_RDONLY) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _sha256(path: Path) -> str:
+    with open(path, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def write_new(path: Path, data: bytes) -> None:
@@ -108,12 +137,12 @@ def write_new(path: Path, data: bytes) -> None:
 
 def fresh_staging(root: Path) -> Path:
     """앞에서 끊긴 임시 폴더를 버리고 새로 만든다. 첫 파일을 옮긴 뒤에는 부르지 않는다."""
-    staging = root / STAGING
     if stopped_midway(root):
         raise LayoutError(refusal_advice(str(root)))
-    if os.path.lexists(staging):
-        shutil.rmtree(staging)
+    discard_staging(root)
+    staging = root / STAGING
     staging.mkdir(mode=0o700)
+    write_new(staging / _OWNER, b"")
     return staging
 
 
@@ -153,15 +182,13 @@ def seal(root: Path, staging: Path, *, source: str) -> None:
     }
     _bind_database(staging / SINGLE, identity)
     billing = staging / BILLING
-    with open(billing, "rb") as handle:
-        billing_digest = hashlib.file_digest(handle, "sha256").hexdigest()
 
     def encoded(payload: dict[str, Any]) -> bytes:
         return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
 
     manifest = encoded({
         "version": 1, **identity, "source": source, "tables": table_counts(staging / SINGLE),
-        "billing": {"size": billing.stat().st_size, "sha256": billing_digest},
+        "billing": {"size": billing.stat().st_size, "sha256": _sha256(billing)},
     })
     digest = hashlib.sha256(manifest).hexdigest()
     write_new(staging / "manifest.json", manifest)
@@ -173,37 +200,69 @@ def seal(root: Path, staging: Path, *, source: str) -> None:
         (staging / name).chmod(0o600)
 
 
-def place(root: Path, command: str, moves: list[tuple[str, str]]) -> None:
-    """옮길 목록을 적은 뒤 차례로 옮긴다. 경로는 ``root`` 기준이다."""
+def place(root: Path, command: str) -> None:
+    """임시 폴더의 파일과 그 sha256을 목록에 적은 뒤 차례로 옮긴다."""
     staging = root / STAGING
-    record = staging / _MOVES
     draft = staging / f"{_MOVES}.tmp"
-    write_new(draft, json.dumps({"command": command, "moves": moves}).encode())
-    os.rename(draft, record)
+    files = {name: _sha256(staging / name) for name in NEW_ROOT_FILES}
+    write_new(draft, json.dumps({"command": command, "files": files}).encode())
+    os.rename(draft, staging / _MOVES)
     _fsync(staging)
     _fsync(root)
-    _move_all(root, moves)
+    _move_all(root)
 
 
-def _move_all(root: Path, moves: list[tuple[str, str]]) -> None:
-    for source, target in moves:
-        old, new = root / source, root / target
-        waiting, moved = os.path.lexists(old), os.path.lexists(new)
-        if waiting == moved:
-            raise LayoutError(f"{'both' if waiting else 'neither'} of {source} and {target} exist in {root}")
-        if waiting:
-            os.rename(old, new)
-            _fsync(new.parent)
-            _fsync(old.parent)
-    shutil.rmtree(root / STAGING, ignore_errors=True)  # 남아도 root는 온전하다. 다음 명령이 다시 지운다.
-    _fsync(root)
+def _move_all(root: Path) -> None:
+    staging = root / STAGING
+    for name in NEW_ROOT_FILES:
+        old, new = staging / name, root / name
+        if not os.path.lexists(old):
+            continue
+        # 링크를 걸고 옛 이름을 지운다. rename과 달리 그 사이에 생긴 파일을 덮어쓰지 않는다.
+        try:
+            os.link(old, new)
+        except FileExistsError:
+            if not os.path.samestat(os.lstat(old), os.lstat(new)):
+                raise LayoutError(f"another process made {name} in {root}") from None
+        _fsync(root)
+        os.unlink(old)
+        _fsync(staging)
+    with suppress(OSError):  # 남아도 root는 온전하다.
+        discard_staging(root)
+
+
+def check_stopped(root: Path) -> str:
+    """끊긴 폴더가 목록에 적은 그대로인지 보고 그 명령의 이름을 돌려준다. 읽기만 한다."""
+    found = other_names(root, NEW_ROOT_FILES)
+    if found:
+        raise LayoutError(f"{', '.join(found)} must not be in a folder that a command is making")
+    record = json.loads((root / STAGING / _MOVES).read_bytes())
+    files = record.get("files") if isinstance(record, dict) else None
+    if not isinstance(files, dict) or set(files) != set(NEW_ROOT_FILES):
+        raise LayoutError("the list of files to move is invalid")
+    for name in NEW_ROOT_FILES:
+        places = [path for path in (root / STAGING / name, root / name) if os.path.lexists(path)]
+        stats = [os.lstat(path) for path in places]
+        # 두 곳에 있으면 링크를 걸고 끊긴 같은 파일이어야 한다.
+        same = places and all(stat.S_ISREG(info.st_mode) and os.path.samestat(info, stats[0]) for info in stats)
+        if not same or stats[0].st_nlink != len(places) or _sha256(places[0]) != files[name]:
+            raise LayoutError(f"{name} is missing or is not the file that the stopped command made")
+    return str(record.get("command"))
+
+
+def unfinished(root: Path) -> bool:
+    """다시 실행한 명령이 마저 할 폴더이면 참이다. 다 옮긴 root는 그 뒤로 바뀌지 않았을 때만 그렇다."""
+    if stopped_midway(root) or not all(os.path.lexists(path) for path in (root / LEDGER, root / STAGING / _MOVES)):
+        return stopped_midway(root)
+    try:
+        check_stopped(root)
+    except (OSError, ValueError, LayoutError):
+        return False
+    return True
 
 
 def finish_stopped(root: Path) -> str:
     """끊긴 옮기기를 마저 하고 그 명령의 이름을 돌려준다."""
-    record = json.loads((root / STAGING / _MOVES).read_bytes())
-    moves = [(str(source), str(target)) for source, target in record["moves"]]
-    if any(os.path.isabs(path) or ".." in Path(path).parts for move in moves for path in move):
-        raise LayoutError("the list of files to move is invalid")
-    _move_all(root, moves)
-    return str(record["command"])
+    command = check_stopped(root)
+    _move_all(root)
+    return command
