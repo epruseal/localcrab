@@ -198,6 +198,9 @@ def _vec0_layout(conn: Any, table: str) -> tuple[str, str] | None:
     declaration order (verified on 0.1.9). Returns None when the declaration
     or the shadow tables do not match; the cache is then built without pack
     values and scoped queries take the exact path (#705).
+
+    vec0 reads a column as a partition key only when the two words follow the type at once. A
+    comment or another word before them leaves a normal column (#989).
     """
     partition = auxiliary = None
     n_partition = n_auxiliary = 0
@@ -206,7 +209,7 @@ def _vec0_layout(conn: Any, table: str) -> tuple[str, str] | None:
             if column[1:].split()[0:1] == ["metadata"]:
                 auxiliary = f"value{n_auxiliary:02d}"
             n_auxiliary += 1
-        elif re.search(r"\bpartition\s+key\b", column, re.IGNORECASE):
+        elif re.match(r"\w+\s+\w+\s+partition\s+key\b", column, re.IGNORECASE):
             if column.split()[0:1] == ["pack_id"]:
                 partition = f"partition{n_partition:02d}"
             n_partition += 1
@@ -214,7 +217,7 @@ def _vec0_layout(conn: Any, table: str) -> tuple[str, str] | None:
         return None
     chunk_cols = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{table}_chunks")')}
     aux_cols = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{table}_auxiliary")')}
-    if partition not in chunk_cols or auxiliary not in aux_cols:
+    if not {partition, "chunk_id"} <= chunk_cols or auxiliary not in aux_cols:
         return None
     return partition, auxiliary
 
@@ -229,6 +232,9 @@ def _pack_rows_in_shadow(conn: Any, table: str) -> str | None:
     The columns are ``node_id``, ``chunk_id`` and ``chunk_offset``, and the one parameter is the
     pack id. Returns None for another layout. The row table holds the primary key, and only a text
     key, so ``node_id`` must be declared as that key.
+
+    A row without its chunk is damage. vec0 raises an error for it, so None sends the caller to
+    the virtual table: a fork must stop there and not copy a part of the pack.
     """
     layout = _vec0_layout(conn, table)
     key = r"node_id\s+text\s+primary\s+key"
@@ -238,8 +244,11 @@ def _pack_rows_in_shadow(conn: Any, table: str) -> str | None:
     columns = {r[1] for r in conn.execute(f'PRAGMA main.table_info("{name}_rowids")')}
     if not {"id", "chunk_id", "chunk_offset"} <= columns:
         return None
+    if conn.execute(f'SELECT 1 FROM main."{name}_rowids" r WHERE NOT EXISTS'  # noqa: S608
+                    f' (SELECT 1 FROM main."{name}_chunks" c WHERE c.chunk_id = r.chunk_id) LIMIT 1').fetchone():
+        return None
     return (f'FROM (SELECT id AS node_id, chunk_id, chunk_offset FROM main."{name}_rowids")'  # noqa: S608
-            f' WHERE chunk_id IN (SELECT chunk_id FROM main."{name}_chunks" WHERE {layout[0]} = ?)')
+            f' WHERE chunk_id IN (SELECT c.chunk_id FROM main."{name}_chunks" c WHERE c.{layout[0]} = ?)')
 
 
 def pack_rows_from(conn: Any, table: str) -> str:

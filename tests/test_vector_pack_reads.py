@@ -176,15 +176,21 @@ _PACK = "pack_id TEXT partition key"
 _AUX = "+document TEXT, +metadata TEXT"
 
 
-@pytest.mark.parametrize(("table", "columns", "fast"), [
-    ("t", f"USING vec0(node_id TEXT PRIMARY KEY, {_PACK}, embedding float[2], {_AUX})", True),
-    ("t", f"USING vec0(node_id TEXT PRIMARY KEY, zone TEXT partition key, {_PACK}, embedding float[2], {_AUX})", True),
-    ("t", f"USING vec0(node_id INTEGER PRIMARY KEY, {_PACK}, embedding float[2], {_AUX})", False),
-    ("t", f"USING vec0(node_id TEXT PRIMARY KEY, {_PACK}, embedding float[2])", False),
-    ("t", f"USING vec0(node_id TEXT PRIMARY KEY, pack_id TEXT, embedding float[2], {_AUX})", False),
-    ("t", None, False),
+@pytest.mark.parametrize(("columns", "fast"), [
+    (f"USING vec0(node_id TEXT PRIMARY KEY, {_PACK}, embedding float[2], {_AUX})", True),
+    (f"USING vec0(node_id TEXT PRIMARY KEY, zone TEXT partition key, {_PACK}, embedding float[2], {_AUX})", True),
+    (f"USING vec0(node_id INTEGER PRIMARY KEY, {_PACK}, embedding float[2], {_AUX})", False),
+    (f"USING vec0(node_id TEXT PRIMARY KEY, {_PACK}, embedding float[2])", False),
+    (f"USING vec0(node_id TEXT PRIMARY KEY, pack_id TEXT, embedding float[2], {_AUX})", False),
+    # vec0 reads these as a normal pack_id column and one partition key, ``zone``.
+    (f"USING vec0(node_id TEXT PRIMARY KEY, pack_id TEXT /* partition key */, zone TEXT partition key, "
+     f"embedding float[2], {_AUX})", False),
+    (f"USING vec0(node_id TEXT PRIMARY KEY, pack_id TEXT x partition key, zone TEXT partition key, "
+     f"embedding float[2], {_AUX})", False),
+    (None, False),
 ])
-def test_another_layout_gives_the_same_answer(raw, table, columns, fast):
+def test_another_layout_gives_the_same_answer(raw, columns, fast):
+    table = "t"
     integer = columns is not None and "INTEGER" in columns
     if columns is None:
         raw.execute(f"CREATE TABLE {table} (node_id TEXT PRIMARY KEY, pack_id TEXT, embedding BLOB)")
@@ -214,6 +220,35 @@ def test_a_text_key_other_than_node_id_is_read_directly(raw):
         ("other-id", "n", "a", struct.pack("2f", 1, 1)), ("x", "other-id", "b", struct.pack("2f", 1, 2))])
     source = pack_rows_from(raw, "t")
     assert raw.execute(f"SELECT node_id {source}", ("a",)).fetchall() == [("n",)]
+
+
+def _two_packs(raw):
+    raw.execute(f"CREATE VIRTUAL TABLE t USING vec0(node_id TEXT PRIMARY KEY, {_PACK}, embedding float[2], {_AUX})")
+    raw.executemany("INSERT INTO t(node_id, pack_id, embedding) VALUES (?, ?, ?)",
+                    [(f"{pack}{i}", pack, struct.pack("2f", i, 1)) for pack in "ab" for i in range(3)])
+
+
+@pytest.mark.parametrize("damage", [
+    "ALTER TABLE t_chunks RENAME COLUMN chunk_id TO other",
+    "DELETE FROM t_chunks WHERE partition00 = 'a'",
+])
+def test_a_damaged_chunk_table_fails_as_before(raw, damage):
+    """가상 표가 오류를 내는 손상에서 다른 팩의 행이나 모자란 답을 내지 않는다."""
+    _two_packs(raw)
+    raw.execute(damage)
+    with pytest.raises(sqlite3.OperationalError):
+        raw.execute("SELECT node_id FROM t WHERE pack_id = 'a'").fetchall()
+    with pytest.raises(sqlite3.OperationalError):
+        raw.execute(f"SELECT node_id {pack_rows_from(raw, 't')}", ("a",)).fetchall()
+
+
+def test_a_temp_table_does_not_hide_a_shadow_table(raw):
+    _two_packs(raw)
+    raw.execute("CREATE TEMP TABLE t_rowids AS SELECT * FROM main.t_rowids WHERE 0")
+    raw.execute("CREATE TEMP TABLE t_chunks AS SELECT * FROM main.t_chunks WHERE 0")
+    source = pack_rows_from(raw, "t")
+    assert "_rowids" in source
+    assert raw.execute(f"SELECT COUNT(*) {source}", ("a",)).fetchone()[0] == 3
 
 
 def test_a_table_name_in_another_case_uses_the_shadow_tables(raw):
