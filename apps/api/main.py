@@ -903,6 +903,7 @@ def query_ontology(
             sql=ctx.sql,
             principal=auth.principal,
             hybrid=ctx.hybrid,
+            graph=ctx.graph,
             spaces=payload.spaces,
             pack_family=payload.pack_family,
             **vkw,

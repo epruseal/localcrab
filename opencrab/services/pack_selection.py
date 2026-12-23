@@ -4,7 +4,8 @@ Both ``ontology_query`` (MCP) and the ``query`` CLI command derive the effective
 pack filter from the same ``resolve_packs`` logic. Auto_pack's candidate pool
 is the SQL ``packs`` table (``list_packs_for``, #397); ``load_pack_registry``
 (the on-disk manifest scan) only enriches fields that have no SQL equivalent
-(``source_label``/``keywords``/``tags``) via ``build_candidate_registry``.
+(``source_label``/``keywords``/``tags``) and empty titles or descriptions. The
+graph anchor node fills what is still empty (``load_candidates``, #91).
 Previously each caller re-implemented the ~5 lines around it with its own warning
 wording, delivery channel (MCP appends to a ``pack_filter.warnings`` list; CLI
 echoes to stderr) and error policy (MCP swallows exceptions and degrades; CLI
@@ -135,6 +136,7 @@ def resolve_packs(
     sql: Any,
     principal: Any,
     hybrid: Any = None,
+    graph: Any = None,
     spaces: list[str] | None = None,
     pack_family: str | None = None,
     version: Any = None,
@@ -163,6 +165,11 @@ def resolve_packs(
     primary candidate source, with the filesystem manifest kept only as a
     field-enrichment layer (see ``build_candidate_registry``).
 
+    ``graph`` (#91) is OPTIONAL. With it, a pack whose registry row and
+    manifest have no title or description is scored with the texts of its
+    anchor node, as ``content_pack_list(query=...)`` scores it. Without it, or
+    when the read fails, the candidates keep the registry and manifest texts.
+
     ``hybrid``/``spaces`` (#400) are OPTIONAL. When ``choose_packs`` (the
     title/description/keyword/tag literal-token gate) finds nothing, and a
     ``hybrid`` was supplied, auto_pack probes each candidate pack's actual
@@ -189,9 +196,8 @@ def resolve_packs(
     """
     from opencrab.ontology.pack_registry import (
         _choose_by_content_with_warnings,
-        build_candidate_registry,
         choose_packs,
-        load_pack_registry,
+        load_candidates,
     )
     from opencrab.pack.ownership import list_packs_for
     from opencrab.pack.read_scope import narrow
@@ -252,18 +258,7 @@ def resolve_packs(
             failed = True
         else:
             try:
-                fs_packs = load_pack_registry(local_data_dir)
-            except Exception as exc:  # noqa: BLE001 — manifest enrichment is best-effort
-                # A broken/unreadable manifest scan must not block SQL-only
-                # candidates: the manifest is enrichment data, not the
-                # candidate source (#397). Continue with an empty
-                # enrichment layer instead of failing auto_pack outright.
-                logger.error(
-                    "auto_pack manifest enrichment failed: %s", exc, exc_info=True
-                )
-                fs_packs = []
-            try:
-                registry = build_candidate_registry(sql_rows, fs_packs)
+                registry = load_candidates(sql_rows, local_data_dir, graph)
                 candidates = choose_packs(question, registry, limit=1)
                 if not candidates and hybrid is not None:
                     # #400 §4/§5: the literal-token gate found nothing in
@@ -292,7 +287,7 @@ def resolve_packs(
             except VersionEpochMismatchError:
                 raise
             except Exception as exc:  # noqa: BLE001 — degrade gracefully (MCP) or re-raise (CLI)
-                # build_candidate_registry/choose_packs is the candidate
+                # load_candidates/choose_packs is the candidate
                 # selection step itself. If it fails, auto_pack still
                 # produced no candidate even though the SQL lookup
                 # succeeded, so this maps to the same policy as a SQL
