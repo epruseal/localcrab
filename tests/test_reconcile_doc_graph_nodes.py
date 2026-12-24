@@ -441,6 +441,24 @@ class TestDocOnlyPromotion:
         results = recon.heal(graph_store, doc_store, report, promote_doc_only=True)
         assert results == []
 
+    @pytest.mark.parametrize("given", ["space-b", "", None])
+    def test_another_property_space_is_promoted_with_the_space_of_the_row(self, graph_store, doc_store, given):
+        """#1169: 저장된 행의 값은 거부하지 않고 그 행의 공간으로 바꿔 넣는다."""
+        doc_store.upsert_node_doc("space-a", "Concept", "d-space", {"x": 1, "space": given})
+
+        report = recon.diagnose(graph_store, doc_store)
+        assert report.doc_only[0].healable is True
+        [result] = recon.heal(graph_store, doc_store, report, promote_doc_only=True)
+
+        assert result.outcome == "healed"
+        assert graph_store.get_node("Concept", "d-space")["space"] == "space-a"
+        assert recon.diagnose(graph_store, doc_store).doc_only == []
+
+    def test_a_property_space_that_is_no_text_is_not_promoted(self, graph_store, doc_store):
+        doc_store.upsert_node_doc("space-a", "Concept", "d-space", {"space": 3})
+        [row] = recon.diagnose(graph_store, doc_store).doc_only
+        assert (row.healable, "'space'" in row.reason) == (False, True)
+
     def test_non_string_pack_id_rejected_before_prepare_node(self, graph_store, doc_store):
         doc_store.upsert_node_doc("space-a", "Concept", "d-badpack", {"pack_id": 12345})
 

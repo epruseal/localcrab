@@ -36,6 +36,7 @@ from tests.test_pack_audit import (
     _edge_owner,
     _graph_missing,
     _hits,
+    _property_space,
     _title_anchor,
     _tree,
     _vector_owner,
@@ -215,6 +216,20 @@ def test_restored_graph_node_is_resolved_and_keeps_its_document(world):
     assert json.loads(raw).items() >= json.loads(props).items()
     after = _canonical(world)
     assert after and all(canonical["resolved"] for canonical in after)
+
+
+def test_a_node_is_restored_from_a_document_with_another_property_space(world):
+    """#1169: 저장된 값은 클라이언트의 값과 달리 거부하지 않는다. 문서 행은 그대로 둔다."""
+    _property_space(world)
+    _reindex(world)
+    _graph_missing(world)
+    query = "SELECT * FROM doc_nodes WHERE node_id = ?"
+    document = world.run("docs", query, (NODE,))
+    out = _apply(world, _plan(world))
+    assert (out["ok"], out["repaired"]) == (True, [NODE]), out
+    assert world.run("graph", "SELECT space_id FROM graph_nodes WHERE node_id = ?", (NODE,)) == [("concept",)]
+    assert world.run("docs", query, (NODE,)) == document
+    assert _hits(world.audit()) == {"property_space_differs": 1}
 
 
 @pytest.mark.parametrize("axis", ["partition", "metadata"])

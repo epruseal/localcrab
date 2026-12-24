@@ -90,7 +90,12 @@ def apply_promotion_package(
             graph_write_failed,
         )
         from opencrab.pack.ownership import resolve_write_pack
-        from opencrab.pack.request_items import item_problems, package_problem
+        from opencrab.pack.request_items import (
+            NothingToStoreError,
+            admit_package,
+            item_problems,
+            package_problem,
+        )
         from opencrab.pack.write_gate import reject_boundary_identity
         from opencrab.stores._single_file import reject_single_root
         from opencrab.stores.factory import (
@@ -203,7 +208,17 @@ def apply_promotion_package(
         # instead of the requester. Binding is the entry point's job (the
         # crabharness CLI does it); a library call refuses instead.
         principal = current_principal()
-        target_pack_id = resolve_write_pack(sql, principal, pack_id)
+        # #1169: a package whose items are all refused writes nothing. It needs no pack, so it does not create the
+        # default pack, and the loops below only tell the reasons.
+        target_pack_id = pack_id
+        bad_nodes: dict[int, str] = {}
+        bad_edges: dict[int, str] = {}
+        if not 0 < len(package.nodes) + len(package.edges) == len(refused_nodes) + len(refused_edges):
+            try:
+                target_pack_id = resolve_write_pack(sql, principal, pack_id, admit=admit_package(
+                    package, refused_nodes, refused_edges, principal=principal, reason=str))
+            except NothingToStoreError as exc:
+                bad_nodes, bad_edges = exc.nodes, exc.edges
 
         # #613: the builder reports a failed store in the receipt and does not raise.
         # Count and bill only what the graph confirmed (#66), and report the rest.
@@ -214,6 +229,9 @@ def apply_promotion_package(
             item = {"node_id": node.node_id, "index": index}
             if index in refused_nodes:
                 errors.append({"index": index, "error": refused_nodes[index]})
+                continue
+            if index in bad_nodes:
+                errors.append({**item, "error": bad_nodes[index]})
                 continue
             try:
                 result = builder.add_node(
@@ -243,6 +261,9 @@ def apply_promotion_package(
             item = {"edge": _edge_label(edge), "index": index}
             if index in refused_edges:
                 errors.append({"index": index, "error": refused_edges[index]})
+                continue
+            if index in bad_edges:
+                errors.append({**item, "error": bad_edges[index]})
                 continue
             try:
                 # #39: edge properties are stored now, so apply the same

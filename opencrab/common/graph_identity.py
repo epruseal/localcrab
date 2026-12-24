@@ -65,13 +65,16 @@ class GraphPropertyValidationError(ValueError):  # noqa: N818 - public domain ex
     per-store failure path instead of being conflated with a validation
     rejection.
 
-    ``names``는 예약된 이름이라 거부한 속성의 이름이다. 호출자가 지은 이름은 들어가지 않는다. 문장에는 없고
-    적재 요약이 읽는다(#1168).
+    ``names``는 예약된 이름이라 거부한 속성의 이름이다. 호출자가 지은 이름은 들어가지 않는다. 문장의 끝에 붙고
+    적재 요약이 읽는다(#1168, #1169).
     """
 
     def __init__(self, *args: object, names: Iterable[str] = ()) -> None:
-        super().__init__(*args)
         self.names = tuple(names)
+        if self.names:
+            quoted = ", ".join(map(repr, self.names))
+            args = (f"{args[0]} {quoted}: the graph writes it, so put your value under another name",)
+        super().__init__(*args)
 
 
 _NODE_TYPE_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -330,7 +333,12 @@ def normalize_space(space_id: Any, properties: dict[str, Any]) -> tuple[str | No
         # malformed rather than silently changing the digest.
         raise GraphPropertyValidationError("graph identity fields must be non-empty strings")
     prop_space = properties.get("space")
-    if prop_space is not None and not isinstance(prop_space, str):
+    if space_id is None:
+        refused = prop_space is not None and not isinstance(prop_space, str)
+    else:
+        # #1169: the graph would keep the space of the node, and the document and the vector the other value.
+        refused = "space" in properties and prop_space != space_id
+    if refused:
         raise GraphPropertyValidationError("reserved graph property", names=("space",))
     effective = space_id if space_id is not None else (prop_space or None)
     out = dict(properties)
@@ -339,6 +347,19 @@ def normalize_space(space_id: Any, properties: dict[str, Any]) -> tuple[str | No
     else:
         out["space"] = effective
     return effective, out
+
+
+def without_other_space(properties: Any, space_id: Any) -> Any:
+    """저장된 행이나 파일의 속성을 다시 쓰기 전에, 노드의 공간과 다른 ``space``를 뺀 사본이다(#1169).
+
+    클라이언트의 값은 ``normalize_space``가 거부한다. 이미 있는 행은 거부하면 잃으므로 그 값만 뺀다. 글도
+    null도 아닌 값은 빼지 않는다. 그런 행은 전부터 거부한다.
+    """
+    if not space_id or not isinstance(properties, dict) or properties.get("space", space_id) == space_id:
+        return properties
+    if not isinstance(properties["space"], str | None):
+        return properties
+    return {key: value for key, value in properties.items() if key != "space"}
 
 
 def canonical_node_digest(node_type: str, space_id: str | None, properties: dict[str, Any]) -> str:

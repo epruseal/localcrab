@@ -316,6 +316,18 @@ def test_a_wrong_space_only_in_the_properties_needs_a_changed_row(world, tmp_pat
     assert _hits(_load_inc(world, tmp_path, [_inc("n1", note="new")], [])) == {}
 
 
+def test_a_document_with_another_property_space_needs_a_changed_row(world, tmp_path):
+    """증분 적재는 속성 ``space``를 견주지 않는다. 다른 속성을 바꾸면 문서와 벡터가 함께 맞는다(#1169)."""
+    _load_inc(world, tmp_path, [_inc("n1", properties={"space": "claim"})], [])
+    assert _hits(world.audit("inc")) == {}
+    for value, hits in (("claim", 1), ("", 1), (None, 1), (3, 1), ("resource", 0)):
+        world.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.space', ?) WHERE node_id = 'inc-n1'", (value,))
+        assert _hits(world.audit("inc")) == ({"property_space_differs": 1} if hits else {})
+    world.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.space', 'claim') WHERE node_id = 'inc-n1'")
+    assert _hits(_load_inc(world, tmp_path, [_inc("n1")], [])) == {"property_space_differs": 1}
+    assert _hits(_load_inc(world, tmp_path, [_inc("n1", note="new")], [])) == {}
+
+
 # ---------------------------------------------------------------------------
 # 결함마다 양성 대조군
 # ---------------------------------------------------------------------------
@@ -360,6 +372,11 @@ def _document_space(w):
     w.run("docs", "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
                   "SELECT 'resource', node_id, node_type, properties, updated_at FROM doc_nodes WHERE node_id = ?",
           (f"{A}-e3",))
+
+
+def _property_space(w):
+    """그래프는 노드의 공간으로 덮고 문서에는 받은 값이 남은 상태(#1169 이전)."""
+    w.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.space', 'claim') WHERE node_id = ?", (f"{A}-e3",))
 
 
 def _document_owner(w):
@@ -446,6 +463,7 @@ DEFECTS = {
     "document_missing": (_document_missing, "fail", f"{A}-e3", {A}),
     "document_type_differs": (_document_type, "fail", f"{A}-e3", {A}),
     "document_space_differs": (_document_space, "fail", f"{A}-e3", {A}),
+    "property_space_differs": (_property_space, "warn", f"{A}-e3", {A}),
     "document_owner_differs": (_document_owner, "fail", f"{A}-e3", {A, B}),
     "source_owner_differs": (_source_owner, "fail", f"{A}-src", {A, B}),
     "vector_owner_differs": (_vector_owner, "fail", f"{A}-e3", {A, B}),
@@ -485,6 +503,21 @@ def test_each_defect_raises_only_its_check(world, check):
         assert out["checks"][check]["samples"] == [sample]
         if scope is None:
             assert out["packs_with_findings"] == {pack: found for pack in packs}
+
+
+def test_a_document_of_another_pack_with_another_property_space_is_told_to_both(world):
+    _property_space(world)
+    world.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.pack_id', ?) WHERE node_id = ?", (B, f"{A}-e3"))
+    for scope in (None, A, B):
+        assert _hits(world.audit(scope)) == {"document_owner_differs": 1, "property_space_differs": 1}
+
+
+def test_leftover_document_that_names_its_own_space_is_one_finding(world):
+    """다른 공간에 남은 문서는 ``document_space_differs``가 센다. 속성의 공간은 같은 공간의 문서만 본다(#1169)."""
+    _document_space(world)
+    world.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.space', 'resource') "
+                      "WHERE node_id = ? AND space = 'resource'", (f"{A}-e3",))
+    assert _hits(world.audit()) == {"document_space_differs": 1}
 
 
 def test_leftover_document_of_another_pack_is_an_owner_finding(world):
