@@ -669,9 +669,12 @@ def test_the_example_data_needs_a_user_before_it_opens_a_store(new) -> None:
 @pytest.mark.parametrize("beside", [False, True], ids=["the_folder", "another_folder"])
 def test_a_vault_goes_into_one_file(new, monkeypatch, beside) -> None:
     from opencrab.config import get_settings
+    from opencrab.stores import factory
     from opencrab.stores.single_create import create_root
     from scripts.import_obsidian_vault import import_vault
+    from tests._version_env import embed
 
+    monkeypatch.setattr(factory, "_make_kure_embedding_function", lambda settings: embed)
     assert init()[0] == 0
     target = new
     if beside:  # 설정의 폴더와 다른 단일 root를 준다. 사용자도 다르다.
@@ -688,7 +691,8 @@ def test_a_vault_goes_into_one_file(new, monkeypatch, beside) -> None:
     assert result["notes"] == 2 and not result["notes_failed"], result
     assert (result["node_write_failures"], result["edge_write_failures"]) == (0, 0)
     assert names(target) == ROOT_FILES
-    assert rows(target, "SELECT count(*) FROM graph_nodes")[0][0] == result["nodes_written"]
+    # 원문도 노드를 하나씩 만든다(#1212).
+    assert rows(target, "SELECT count(*) FROM graph_nodes")[0][0] == result["nodes_written"] + result["notes"]
     if beside:
         assert rows(new, "SELECT count(*) FROM graph_nodes") == [(0,)]
 

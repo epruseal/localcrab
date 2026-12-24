@@ -9,14 +9,17 @@ import pytest
 
 from opencrab.common.graph_identity import NodeIdentityConflict
 from tests._data_folder import add_empty_content_files, add_first_user
+from tests._version_env import embed
 from tests.test_factory_single_file import _fresh_single_registry as single_registry  # noqa: F401
 from tests.test_issue973_new_install import init, new  # noqa: F401
 
 
 @pytest.fixture(params=["five", "single"])
-def folder(request, new):  # noqa: F811
+def folder(request, new, monkeypatch):  # noqa: F811
     from opencrab.config import get_settings
+    from opencrab.stores import factory
 
+    monkeypatch.setattr(factory, "_make_kure_embedding_function", lambda settings: embed)
     if request.param == "five":
         add_first_user(new)
         add_empty_content_files(new)

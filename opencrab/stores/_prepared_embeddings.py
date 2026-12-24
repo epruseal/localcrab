@@ -111,6 +111,12 @@ def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[fl
     return [list(found[key]) for key in keys]
 
 
+def ready(store: Any, text: str) -> bool:
+    """열린 표에 이 글의 벡터가 있는가. 있으면 쓰기가 임베딩 서버를 부르지 않는다."""
+    table = _current.get()
+    return table is not None and _key(store, text) in table.vectors
+
+
 def prepare(
     store: Any, groups: Iterable[Sequence[str]], *, retry: bool = True, all_or_nothing: bool = False,
     max_bytes: int | None = None,
