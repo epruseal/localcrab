@@ -55,8 +55,8 @@ def server(monkeypatch):
     return made
 
 
-def _remote(model=ASKED, **more):
-    return OpenAIEmbeddingFunction(api_base="http://user:pass@secret-host:1234/v1", model=model, dim=2, **more)
+def _remote(model=ASKED, host="user:pass@secret-host:1234", **more):
+    return OpenAIEmbeddingFunction(api_base=f"http://{host}/v1", model=model, dim=2, **more)
 
 
 def _warnings(caplog):
@@ -153,7 +153,7 @@ def test_calls_at_the_same_time_read_one_list(server):
 def test_the_list_is_asked_with_the_key(server):
     server.answers = [OTHER]
     with pytest.raises(EmbeddingAnswerError):
-        _remote(api_key="k")(["a"])
+        _remote(host="secret-host", api_key="k")(["a"])
     assert server.keys == ["Bearer k", "Bearer k"]
 
 
