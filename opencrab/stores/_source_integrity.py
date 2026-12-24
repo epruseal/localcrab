@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -109,15 +109,48 @@ def current_source_copy_state() -> SourceCopyState | None:
     return _copy_state.get()
 
 
-def strict_utf8_digest(value: Any) -> str | None:
-    """Return a SHA-256 digest only for a strict UTF-8 string."""
+def _strict_utf8(value: Any) -> bytes | None:
+    """The bytes of a strict UTF-8 string, or None for any other value."""
     if not isinstance(value, str):
         return None
     try:
-        encoded = value.encode("utf-8", "strict")
+        return value.encode("utf-8", "strict")
     except UnicodeEncodeError:
         return None
-    return hashlib.sha256(encoded).hexdigest()
+
+
+class PackScope(frozenset[str]):
+    """The pack ids that bound a read of source rows, checked once when it is made (#1235).
+
+    One id that is not a strict UTF-8 string makes the whole scope empty, and an empty scope
+    permits nothing. A text or a mapping is not a list of ids. A ``PackScope`` passes through as it
+    is, so a query makes one and each of its rows uses it without another check.
+    """
+
+    def __new__(cls, packs: Any = ()) -> PackScope:
+        if type(packs) is cls:
+            return packs
+        if isinstance(packs, (str, bytes, Mapping)):
+            return super().__new__(cls)
+        try:
+            ids = tuple(packs)
+        except TypeError:
+            return super().__new__(cls)
+        # Before the set: a value that only equals an id must not disappear into it.
+        return super().__new__(cls, () if any(_strict_utf8(pack_id) is None for pack_id in ids) else ids)
+
+    def bind_value(self, transform: Callable[[list[str]], Any]) -> Any:
+        """``transform`` of the sorted ids, made once. Each row of a query binds the same value."""
+        made = self.__dict__.setdefault("_bind_values", {})
+        if transform not in made:
+            made[transform] = transform(sorted(self))
+        return made[transform]
+
+
+def strict_utf8_digest(value: Any) -> str | None:
+    """Return a SHA-256 digest only for a strict UTF-8 string."""
+    encoded = _strict_utf8(value)
+    return None if encoded is None else hashlib.sha256(encoded).hexdigest()
 
 
 def require_original_source(source_id: Any, text: Any) -> tuple[str, str, str]:
@@ -244,47 +277,28 @@ def validate_source_row_payload(
     expected_text: Any = _UNSET,
 ) -> tuple[str, str, str, str] | None:
     """Return one exact scoped source payload without a backend lookup."""
-    if (
-        not isinstance(record, Mapping)
-        or not isinstance(expected_source_id, str)
-        or strict_utf8_digest(expected_source_id) is None
-        or isinstance(permitted_packs, (str, bytes, Mapping))
-    ):
+    if not isinstance(record, Mapping) or _strict_utf8(expected_source_id) is None:
         return None
-    try:
-        scope = set(permitted_packs)
-    except TypeError:
-        return None
-    if not scope or any(
-        not isinstance(pack_id, str) or strict_utf8_digest(pack_id) is None
-        for pack_id in scope
-    ):
-        return None
+    scope = PackScope(permitted_packs)
     source_id = record.get("source_id")
     text = record.get("text")
     metadata = record.get("metadata")
     classification = record.get("_source_classification")
     if (
         not isinstance(source_id, str)
-        or strict_utf8_digest(source_id) is None
         or source_id != expected_source_id
         or not isinstance(text, str)
-        or strict_utf8_digest(text) is None
         or not isinstance(metadata, Mapping)
         or not isinstance(classification, Mapping)
     ):
         return None
-    if expected_text is not _UNSET and (
-        not isinstance(expected_text, str)
-        or strict_utf8_digest(expected_text) is None
-        or text != expected_text
-    ):
+    if expected_text is not _UNSET and (not isinstance(expected_text, str) or text != expected_text):
         return None
     pack_id = metadata.get("pack_id")
     digest = strict_utf8_digest(text)
     if (
-        not isinstance(pack_id, str)
-        or strict_utf8_digest(pack_id) is None
+        digest is None
+        or not isinstance(pack_id, str)
         or pack_id not in scope
         or classification.get("source_id") != source_id
         or classification.get("text") != text

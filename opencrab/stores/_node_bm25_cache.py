@@ -42,6 +42,8 @@ class _Generation:
         # the packs, and ("scope", packs, term) -> the places there of those that hold the term.
         self.postings: OrderedDict[Hashable, tuple[np.ndarray, ...]] = OrderedDict()
         self.bytes = 0
+        # #1235: a search of this version found that the index tables agree (#554).
+        self.serving_ok = False
 
 
 class PostingCache:
@@ -110,6 +112,17 @@ class PostingCache:
             self.counts["scope_stores"] += 1
             return True
 
+    def _serving_ok(self, token: Hashable) -> bool:
+        with self._lock:
+            gen = self._current(token)
+            return gen is not None and gen.serving_ok
+
+    def _serving_passed(self, token: Hashable) -> None:
+        with self._lock:
+            gen = self._current(token)
+            if gen is not None:
+                gen.serving_ok = True
+
     def _postings_has(self, token: Hashable, term: str) -> bool:
         with self._lock:
             gen = self._current(token)
@@ -162,6 +175,13 @@ class Session:
 
     def scope_put(self, key: tuple, value: tuple[int, ...]) -> bool:
         return self._cache._scope_put(self._token, key, value)
+
+    def serving_ok(self) -> bool:
+        """True when a search of this version passed the serving check (#1235)."""
+        return self._cache._serving_ok(self._token)
+
+    def serving_passed(self) -> None:
+        self._cache._serving_passed(self._token)
 
     def has_postings(self, term: str) -> bool:
         return self._cache._postings_has(self._token, term)

@@ -114,9 +114,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("scripts/qa/bench_versioned_search.py", "_write_plain"): (
         "#842 benchmark; writes synthetic rows into its own new temporary DB only"
     ),
-    ("scripts/import_obsidian_vault.py", "_write_vault"): (
-        "operator import tool, binds a principal"
-    ),
 }
 
 

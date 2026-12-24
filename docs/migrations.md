@@ -973,12 +973,16 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 | 앞의 `init`이나 복원이 파일을 놓다 끊겼다 | 남은 파일을 마저 놓는다. 다른 파일이 끼어들었거나 내용이 바뀌었으면 거부한다 |
 
 - **`init` 전의 다른 명령은 새 폴더에 파일을 만들지 않는다.** `status`, `user add`, `user list`, `token list`, `packs repair-registry`, `packs repair-anchors`, `extract --dry-run`은 전에 빈 DB를 만들었다. 이제 `extract --dry-run`은 저장소를 열지 않고 미리보기를 하고, 나머지는 종료 코드 1로 끝난다. 위 표에서 전과 같은 설정은 그대로다.
-- 단일 파일은 노드와 원문을 벡터까지 한 번에 저장한다. 임베딩 서버도 `gguf`도 없으면 쓰기를 거부한다. 다섯 파일은 벡터 없이 저장했다. `scripts/import_obsidian_vault.py`는 전부터 벡터를 만들지 않으므로 임베딩 없이도 저장한다.
+- 단일 파일은 노드와 원문을 벡터까지 한 번에 저장한다. 임베딩 서버도 `gguf`도 없으면 쓰기를 거부한다. 다섯 파일은 벡터 없이 저장했다. `scripts/import_obsidian_vault.py`는 임베딩 없이도 저장한다(#1212의 줄).
 - 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없다. 저장소 전체를 PostgreSQL로 옮기는 절차는 [7절](#7-sqlite에서-postgresql로)에 있고 단일 파일도 받는다. 벡터만 PostgreSQL에 둘 계획이면 그 설정으로 시작한다.
 - 벡터 표는 벡터 저장소를 처음 열 때 만든다. `opencrab status`나 질의도 연다. 그 전에는 `EMBED_DIM`과 `VECTOR_COLLECTION`을 바꿀 수 있다. 그 뒤에 바꾸면 거부한다. 아직 쓴 것이 없으면 위 표의 여섯 파일을 치우고 `opencrab init`을 다시 실행한다. `VECTOR_ANN=binary`가 쓰는 열도 이때만 생긴다. 나중에 더하는 스크립트는 단일 파일을 거부한다. 빈 표 `vector_table_pending`이 아직 만들지 않았다는 표식이다. 이 표식도 벡터 표도 없으면 유실로 보고 열지 않는다.
 - `opencrab init`이 토큰을 보이기 전에 끊겼으면 다시 실행한 뒤 `opencrab user list`로 사용자를 찾아 `opencrab token issue <사용자 id>`로 새 토큰을 만든다. 강제로 종료했으면 데이터 폴더에 `single-root.work-`로 시작하는 폴더가 남을 수 있다. 지워도 된다.
 - `scripts/import_obsidian_vault.py`는 `--local-data-dir`로 받은 폴더의 사용자로 쓴다. 전에는 설정의 폴더에서 사용자를 찾아, 두 폴더의 사용자가 다르면 실패했다.
 - `scripts/import_obsidian_vault.py`는 위키링크 엣지를 노트를 모두 쓴 뒤에 쓴다(#1159). 전에는 뒤에 처리하는 노트로 가는 링크를 첫 가져오기에서 저장하지 못했다. 한 번만 가져온 vault는 다시 가져오면 빠진 링크가 채워진다.
+- `scripts/import_obsidian_vault.py`가 노트의 글과 노드에 벡터를 만든다(#1212). 전에 가져온 노트는 의미 검색에 나오지 않는다. 같은 vault를 다시 가져오면 글이 같은 노트의 빠진 벡터를 채우고, 벡터가 있는 것은 다시 임베딩하지 않는다. 노트의 글은 `pack_ingest`와 같은 길로 저장하므로 노트의 절대 경로를 id로 하는 `TextUnit` 노드가 하나씩 더 생긴다. 경로가 243자를 넘으면 노드 없이 원문만 저장한다. 임베딩이 실패한 노트와 노드도 저장하고, 그 수(`notes_without_vector`, `nodes_without_vector`)를 알리며 종료 코드 3으로 끝난다. 임베딩 서버가 답할 때 다시 가져온다.
+- `scripts/import_obsidian_vault.py`는 50건씩 나누어 임베딩하고, 저장할 때만 `write.lock`을 잡는다(#1212). 전에는 가져오는 내내 잡았다. 도중에 멈추면 앞의 묶음은 저장돼 있다. 다시 가져오면 이어진다. 그 사이 팩을 지우고 다시 만들었으면 멈추고, 다른 쓰기가 노트의 글을 바꿨으면 그 노트만 거부한다.
+- 같은 vault를 다시 가져오면 앞서 가져온 노드를 새 내용으로 바꾼다(#1212). 전에는 노트를 고치거나 파일의 수정 시각만 바뀌어도 신원 충돌로 실패해 새 글이 저장되지 않았다. 노트에서 지운 태그와 링크의 엣지, 지운 노트의 노드는 지우지 않는다. 고친 글의 임베딩이 실패하면 벡터 없는 것으로 세고, 다시 가져올 때까지 앞 글의 벡터가 남는다.
+- `scripts/import_obsidian_vault.py`는 대소문자만 다른 꼬리표(`#Tag`, `#tag`)와 없는 노트의 링크를 주제 하나로 저장한다(#1212). 전에는 둘째 이름이 신원 충돌로 실패했다.
 - 데이터 폴더에서 `opencrab.db`를 찾던 확인 스크립트는 `single.db`를 보게 고친다.
 - 롤백: 새로 만든 root를 옛 코드로 열려면 `SINGLE_SQLITE_FILE`에 `single.db`의 절대 경로를 적는다. 다섯 파일로 시작하려면 데이터가 없는 폴더에서 옛 코드의 `opencrab init`을 실행한다. 단일 파일을 다섯 파일로 나누는 도구는 없다. `opencrab storage import --undo`는 가져오기 전의 옛 파일을 되돌릴 뿐이다.
 
