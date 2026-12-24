@@ -17,6 +17,7 @@ import pytest
 
 from opencrab.stores import _node_bm25_cache as cmod
 from opencrab.stores import _node_bm25_prune as prune
+from opencrab.stores import _node_bm25_scope as scope_mod
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests.test_node_bm25_prune import (
@@ -817,6 +818,7 @@ def test_a_pruned_search_falls_back_with_a_warm_cache(tmp_path, monkeypatch, low
     def broken(*a, **k):
         raise prune.PruneFallbackError("forced")
 
+    monkeypatch.setattr(scope_mod, "WIDE_PART", 10**9)  # The fault is in the joined read (#1215).
     monkeypatch.setattr(prune, "_match_docs", broken)
     caplog.set_level(logging.WARNING)
     got, _ = _search(store, q, ["pa"], limit=10)

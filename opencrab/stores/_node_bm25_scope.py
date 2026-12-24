@@ -69,13 +69,10 @@ class ScopeDocs:
         return mask
 
     def _read(self, term: str, df: int) -> np.ndarray | None:
-        count, text = self._conn.execute(
-            f"SELECT count(*), group_concat(rowid, ' ') FROM {self._fts} WHERE {self._fts} MATCH ?",
+        rows = _prune._ints(self._conn.execute(
+            f"SELECT group_concat(rowid, ' ') FROM {self._fts} WHERE {self._fts} MATCH ?",
             (_prune.match_phrase(term),),
-        ).fetchone()
-        if int(count) != df:
-            return None
-        rows = _prune._ints(text)
+        ).fetchone()[0])
         return _found(self.keys, rows) if rows.size == df and _ascends(rows) else None
 
     def accepted(self, keys: np.ndarray, spaces: list[str] | None, row_cond: str | None) -> np.ndarray:

@@ -117,12 +117,13 @@ def test_the_arrays_give_the_answer_of_the_joined_statements(tmp_path, monkeypat
     store.close()
 
 
-def test_a_term_reads_its_match_set_one_time(store, monkeypatch):
+@pytest.mark.parametrize("cache", [cmod.PostingCache, lambda: None], ids=["on", "off"])
+def test_a_term_reads_its_match_set_one_time(store, monkeypatch, cache):
     """범위의 df와 후보가 같은 읽기를 쓴다. 앞의 길은 문장 둘이 MATCH를 두 번씩 읽는다."""
     counts = {}
     for part in (JOINS, ARRAYS):
         monkeypatch.setattr(scope_mod, "WIDE_PART", part)
-        store._bm25_cache = cmod.PostingCache()
+        store._bm25_cache = cache()
         sent = _statements(store, lambda: _ask(store, "steel", ["pa"], limit=1))
         counts[part] = sum(sql.count(" MATCH ") for sql in sent)
         assert any(f"JOIN {nbm.DOCS} d ON d.doc_key = f.rowid" in sql for sql in sent) == (part == JOINS)
