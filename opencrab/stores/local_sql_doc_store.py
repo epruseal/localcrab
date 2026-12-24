@@ -707,13 +707,11 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         pack_ids: list[str],
         spaces: list[str] | None = None,
         limit: int = 10,
-        per_pack: bool = False,
         version: Any = None,
-    ) -> tuple[Any, list[str]] | None:
+    ) -> tuple[list[dict[str, Any]], list[str]] | None:
         """Search the node index. Returns ``None`` when it is not ready.
 
-        Returns ``(hits, warnings)``; ``hits`` is a dict keyed by pack when
-        ``per_pack``. The shape of each hit is the ``BM25Index.search`` shape.
+        Returns ``(hits, warnings)``. The shape of each hit is the ``BM25Index.search`` shape.
         ``version`` (#810 HS1) is the call's ``VersionScope``: its row condition
         joins the pack and space conditions before the cut, and the search
         checks the record line in its own snapshot.
@@ -741,7 +739,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             with self._own_tx(conn) if own else contextlib.nullcontext():
                 return _nbm.search(
                     conn, self._row_to_node, query,
-                    pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack,
+                    pack_ids=pack_ids, spaces=spaces, limit=limit,
                     cache_scope=scope, version=version,
                 )
         except _nbm.NotReadyError:
@@ -1210,7 +1208,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             return []
         if not self._conn:
             return []
-        rows = self._keyword_ranked(query, pack_ids, spaces, lambda ranked: ranked.top(limit), version)
+        rows = self._keyword_ranked(query, pack_ids, spaces, limit, version)
         out: list[dict[str, Any]] = []
         skipped = 0
         for hit, row in rows:
@@ -1256,10 +1254,10 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         query: str,
         pack_ids: list[str],
         spaces: list[str] | None,
-        pick: Callable[[_frank.Ranked], list[_frank.Hit]],
+        limit: int,
         version: Any = None,
     ) -> list[tuple[_frank.Hit, Any]]:
-        """Rank in one read snapshot, keep ``pick(ranked)`` and read their rows.
+        """Rank in one read snapshot and read the rows of the first ``limit`` hits.
 
         When the thread connection has no transaction, the store opens the
         read transaction on its own read connection (``_fts_read_conn``). A
@@ -1293,7 +1291,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 return cache.bind(pre, stamp) if token_source() == pre else None
 
         def attempt(open_cache: Any) -> list[tuple[_frank.Hit, Any]] | None:
-            hits = pick(_frank.rank(conn, query, scope, committed=own, open_cache=open_cache))
+            hits = _frank.rank(conn, query, scope, committed=own, open_cache=open_cache).top(limit)
             if version is not None:
                 # #810 HS1 (design 13): the record line of this snapshot.
                 version.check_epoch(conn)
@@ -1377,51 +1375,3 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             if row is None or row["pack"] != h.pack_id.encode("utf-8", "surrogatepass"):
                 return None
         return [(h, rows[h.rowid]) for h in hits]
-
-    def keyword_search_per_pack(
-        self,
-        query: str,
-        *,
-        pack_ids: list[str],
-        per_pack_limit: int,
-        spaces: list[str] | None = None,
-        version: Any = None,
-    ) -> dict[str, list[dict[str, Any]]]:
-        """#437: top ``per_pack_limit`` FTS hits of EACH pack in one call.
-
-        #814: every pack is scored with ONE statistic, the statistics of all
-        requested packs (the #781 rule). So the hits of one pack equal the
-        hits of that pack in ``keyword_search(query, pack_ids=pack_ids,
-        spaces=spaces)``, cut at ``per_pack_limit``. They no longer equal a
-        search that requests that pack alone. Equal scores keep FTS rowid
-        order. A small pack's hits never compete with a large pack's hits.
-        The dict lists the packs in pack id order. Packs without a hit are
-        absent from the returned dict. Empty ``pack_ids``, ``per_pack_limit
-        <= 0`` or an unavailable index return ``{}`` without querying.
-        A hit whose metadata does not decode is skipped as in
-        ``keyword_search`` (#763). A pack whose only hits are skipped is
-        absent from the returned dict.
-        """
-        if not self._available or not self._fts_ok:
-            return {}
-        if not pack_ids or per_pack_limit <= 0:
-            return {}
-        if not _frank.phrases(query):
-            return {}
-        # Connection access comes last: on a fresh thread it opens a connection
-        # and runs PRAGMAs, which the input guards above must not trigger.
-        if not self._conn:
-            return {}
-
-        out: dict[str, list[dict[str, Any]]] = {}
-        skipped = 0
-        for hit, row in self._keyword_ranked(
-            query, pack_ids, spaces, lambda ranked: ranked.per_pack(per_pack_limit), version
-        ):
-            meta = _hit_metadata(row["meta"])
-            if meta is None:
-                skipped += 1
-                continue
-            out.setdefault(hit.pack_id, []).append(_keyword_hit(hit, row, meta))
-        _warn_skipped_hits(skipped)
-        return out

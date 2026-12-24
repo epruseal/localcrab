@@ -92,30 +92,6 @@ def test_keyword_search_skips_unreadable_rows_and_returns_the_rest(doc_store, ca
     assert len(msgs) == 1 and "skipped=2" in msgs[0], msgs
 
 
-@pytest.mark.parametrize("spaces", [None, ["s1"]])
-def test_keyword_search_per_pack_skips_unreadable_rows_and_returns_the_rest(
-        doc_store, caplog, spaces):
-    with caplog.at_level(logging.WARNING):
-        out = doc_store.keyword_search_per_pack(
-            "keyword", pack_ids=["packA"], per_pack_limit=20, spaces=spaces)
-
-    assert list(out) == ["packA"]
-    assert [hit["source_id"] for hit in out["packA"]] == ["ok-0"]
-    assert out["packA"][0]["metadata"] == _OK_META
-    msgs = _warnings(caplog, "reason=metadata_unreadable")
-    assert len(msgs) == 1 and "skipped=2" in msgs[0], msgs
-
-
-def test_keyword_search_per_pack_drops_a_pack_whose_only_hit_is_unreadable(doc_store):
-    doc_store.upsert_source("other-0", "keyword gamma", {"pack_id": "packB", "space": "s1"})
-    _set_raw_metadata(doc_store, "other-0", "{pack_id:'packB',space:'s1',}")
-
-    out = doc_store.keyword_search_per_pack(
-        "keyword", pack_ids=["packA", "packB"], per_pack_limit=20)
-
-    assert sorted(out) == ["packA"]
-
-
 def test_keyword_search_without_unreadable_rows_logs_nothing(tmp_path, caplog):
     store = LocalSQLDocStore(str(tmp_path / "doc.db"))
     if not store.supports_keyword:
@@ -124,12 +100,9 @@ def test_keyword_search_without_unreadable_rows_logs_nothing(tmp_path, caplog):
     try:
         with caplog.at_level(logging.WARNING):
             hits = store.keyword_search("keyword", pack_ids=["packA"], limit=20)
-            per_pack = store.keyword_search_per_pack(
-                "keyword", pack_ids=["packA"], per_pack_limit=20)
     finally:
         store.close()
     assert [hit["metadata"] for hit in hits] == [_OK_META]
-    assert [hit["metadata"] for hit in per_pack["packA"]] == [_OK_META]
     assert _warnings(caplog, "reason=metadata_unreadable") == []
 
 
@@ -152,11 +125,8 @@ def test_keyword_search_skips_a_row_whose_decode_overflows_the_stack(
     try:
         with caplog.at_level(logging.WARNING):
             hits = store.keyword_search("keyword", pack_ids=["packA"], limit=20)
-            per_pack = store.keyword_search_per_pack(
-                "keyword", pack_ids=["packA"], per_pack_limit=20)
     finally:
         store.close()
     assert [hit["source_id"] for hit in hits] == ["ok-0"]
-    assert [hit["source_id"] for hit in per_pack["packA"]] == ["ok-0"]
     msgs = _warnings(caplog, "reason=metadata_unreadable")
-    assert len(msgs) == 2 and all("skipped=1" in m for m in msgs), msgs
+    assert len(msgs) == 1 and "skipped=1" in msgs[0], msgs

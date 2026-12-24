@@ -136,18 +136,6 @@ class Ranked:
         """The first ``limit`` rows."""
         return [self._hit(i) for i in range(min(limit, len(self.rowids)))]
 
-    def per_pack(self, limit: int) -> list[Hit]:
-        """The first ``limit`` rows of each pack, packs in pack id order."""
-        order = np.argsort(self.pack_index, kind="stable")
-        grouped = self.pack_index[order]
-        out: list[Hit] = []
-        present = (int(p) for p in np.unique(grouped))
-        for pack in sorted(present, key=lambda p: self.packs[p]):
-            lo = int(np.searchsorted(grouped, pack, side="left"))
-            hi = int(np.searchsorted(grouped, pack, side="right"))
-            out.extend(self._hit(int(i)) for i in order[lo:min(hi, lo + limit)])
-        return out
-
     def _hit(self, i: int) -> Hit:
         return Hit(int(self.rowids[i]), float(self.scores[i]),
                    self.packs[int(self.pack_index[i])])

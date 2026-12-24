@@ -23,7 +23,6 @@ FTS5_DELETE_OK = sqlite3.sqlite_version_info >= (3, 43, 0)
 def _no_latency_warning(monkeypatch):
     """Keep wall-clock time out of the `warnings == []` assertion of this file."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
 
 
 def _node(nid: str, text: str, pack: str = "A") -> dict:
@@ -60,8 +59,7 @@ def test_db_index_also_keeps_the_long_document_in_the_top_limit(tmp_path) -> Non
     assert store.supports_node_bm25
     for node in _pressure_corpus():
         store.upsert_node_doc(node["space"], node["node_type"], node["node_id"], node["properties"])
-    result = store.node_bm25_search("rarex commonx", pack_ids=["A"], spaces=None, limit=10,
-                                    per_pack=False)
+    result = store.node_bm25_search("rarex commonx", pack_ids=["A"], spaces=None, limit=10)
     assert result is not None
     hits, warnings = result
     assert warnings == []

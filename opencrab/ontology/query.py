@@ -1257,13 +1257,12 @@ class HybridQuery:
         spaces: list[str] | None,
         limit: int,
         pack_ids: list[str],
-        per_pack: bool,
         version: Any = None,
-    ) -> tuple[Any, list[str]] | None:
+    ) -> tuple[list[dict[str, Any]], list[str]] | None:
         """Run one DB node index search; ``None`` means use the memory path."""
         try:
             result = ds.node_bm25_search(
-                question, pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack,
+                question, pack_ids=pack_ids, spaces=spaces, limit=limit,
                 **({"version": version} if version is not None else {}),
             )
         except VersionEpochMismatchError:
@@ -1293,11 +1292,11 @@ class HybridQuery:
                 "node BM25 index search error: reason=%s exception=%s", reason, type(exc).__name__
             )
 
-            return ({} if per_pack else []), [UNAVAILABLE_WARNING]
+            return [], [UNAVAILABLE_WARNING]
         if result is None:
             return None
         hits, warnings = result
-        for hit in (h for group in hits.values() for h in group) if per_pack else hits:
+        for hit in hits:
             hit["source"] = "bm25"
         return hits, list(warnings)
 
@@ -2097,7 +2096,7 @@ class HybridQuery:
             return [], []
         ds = self._node_index_store()
         if ds is not None:
-            found = self._node_index_search(ds, question, spaces, limit, pack_ids, False, version)
+            found = self._node_index_search(ds, question, spaces, limit, pack_ids, version)
             if found is not None:
                 return found
         self._memory_path_entered()

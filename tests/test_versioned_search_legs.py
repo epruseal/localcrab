@@ -140,13 +140,11 @@ def _ready(env) -> None:
     assert env.docs.node_bm25_ready() is True
 
 
-def _bm25_ids(env, version, k, *, per_pack=False, packs=(PACK,)):
-    res = env.docs.node_bm25_search("alpha", pack_ids=list(packs), limit=k, per_pack=per_pack,
+def _bm25_ids(env, version, k):
+    res = env.docs.node_bm25_search("alpha", pack_ids=[PACK], limit=k,
                                     **({"version": version} if version is not None else {}))
     assert res is not None
     hits, _ = res
-    if per_pack:
-        return {p: [h["node_id"] for h in hs] for p, hs in hits.items()}
     return [h["node_id"] for h in hits]
 
 
@@ -154,7 +152,6 @@ def _bm25_ids(env, version, k, *, per_pack=False, packs=(PACK,)):
 def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, caplog, mode):
     """H-T01 BM25: DB 전체 계산과 가지치기 모두 오라클과 같다."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
     monkeypatch.setenv("OPENCRAB_BM25_CACHE", "0")
     selected = {"n": 0}
     if mode == "prune":
@@ -190,7 +187,6 @@ def test_node_bm25_score_does_not_depend_on_coordinates(env, monkeypatch):
     """H-T17: 좌표만 다른 두 질의가 같은 개정본 문서를 내면 그 점수가 같다(10.1절)."""
     monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "0")
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
     specs = [("old", "2020-01-01", "2025-01-01", "alpha shared words"),
              ("new", "2025-01-01", None, "alpha other words")]
     ids = crowded(env, specs=specs)
@@ -210,11 +206,8 @@ def test_node_bm25_score_does_not_depend_on_coordinates(env, monkeypatch):
 
 # -- FTS -----------------------------------------------------------------------
 
-def _fts_ids(env, version, k, *, per_pack=False, packs=(PACK,)):
+def _fts_ids(env, version, k, *, packs=(PACK,)):
     kw = {"version": version} if version is not None else {}
-    if per_pack:
-        got = env.docs.keyword_search_per_pack("alpha", pack_ids=list(packs), per_pack_limit=k, **kw)
-        return {p: [h["source_id"] for h in hs] for p, hs in got.items()}
     return [h["source_id"] for h in env.docs.keyword_search("alpha", pack_ids=list(packs), limit=k, **kw)]
 
 
@@ -229,22 +222,19 @@ def test_fts_leg_matches_oracle_under_crowding(env):
     assert ids["cur"] in {env.content_of().get(g) for g in got}
 
 
-def test_fts_per_pack_leg_matches_oracle_under_crowding(env):
-    """H-T01 FTS 팩별 호출. 팩마다 같은 통계의 전체 순위에서 수용 행만 남겨 자른 목록과 같다."""
+def test_fts_leg_over_two_packs_matches_oracle_under_crowding(env):
+    """H-T01 FTS 두 팩의 호출. 전체 순위에서 수용 행만 남겨 자른 목록과 같다."""
     ids_a = crowded(env)
     ids_b = crowded(env, pack=OTHER, logical="law:L:art5")
     plain(env, 1)
     plain(env, 1, pack=OTHER)
     packs = (PACK, OTHER)
     scope = env.scope()
-    full = _fts_ids(env, None, 100, per_pack=True, packs=packs)
-    got = _fts_ids(env, scope, 2, per_pack=True, packs=packs)
-    keep = env.keep({ids_a["cur"], ids_b["cur"]})
-    for pack in packs:
-        assert got[pack] == oracle(full[pack], keep, 2)
+    full = _fts_ids(env, None, 100, packs=packs)
+    got = _fts_ids(env, scope, 4, packs=packs)
+    assert got == oracle(full, env.keep({ids_a["cur"], ids_b["cur"]}), 4)
     content = env.content_of()
-    assert ids_a["cur"] in {content.get(i) for i in got[PACK]}
-    assert ids_b["cur"] in {content.get(i) for i in got[OTHER]}
+    assert {ids_a["cur"], ids_b["cur"]} <= {content.get(i) for i in got}
 
 
 # -- 메모리 BM25 창(H-T01b) ---------------------------------------------------
@@ -305,7 +295,6 @@ def test_memory_bm25_path_drops_revisions_and_warns(env, monkeypatch, case):
 def test_memory_bm25_db_index_keeps_current_revision_past_the_window(env, monkeypatch):
     """H-T01b: DB 색인이 있으면 창을 넘겨 쓴 현재 판본이 BM25 결과에 있고 오라클과 같다."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
     ids = _window_env(env, monkeypatch)
     _ready(env)
     scope = env.scope()
@@ -377,7 +366,6 @@ def _two_spaces(env):
 def test_space_filter_keeps_accepted_revisions_of_the_space_in_every_leg(env, monkeypatch):
     """H-T19: ``spaces=[S]``이면 S의 수용 개정본이 벡터, FTS, BM25에 나오고 T의 개정본은 어디에도 없다."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
     s_ids, t_ids = _two_spaces(env)
     scope = env.scope()
     content = env.content_of()

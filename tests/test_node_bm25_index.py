@@ -31,7 +31,6 @@ pytestmark = pytest.mark.skipif(
 def _no_latency_warning(monkeypatch):
     """Keep wall-clock time out of the `warnings == []` assertions of this file."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
 
 
 class _NoGraph:
@@ -65,16 +64,8 @@ def _oracle(store, question, pack_ids, spaces=None, limit=10):
     return index.search(question, spaces=spaces, limit=limit, pack_ids=pack_ids)
 
 
-def _oracle_per_pack(store, question, pack_ids, spaces=None, limit=10):
-    nodes = store.list_nodes(limit=10**9)
-    index = BM25Index.build(nodes, max_text_chars=bm25_mod.max_text_chars_setting())
-    return index.search_per_pack(question, spaces=spaces, limit=limit, pack_ids=pack_ids)
-
-
-def _db(store, question, pack_ids, spaces=None, limit=10, per_pack=False):
-    result = store.node_bm25_search(
-        question, pack_ids=pack_ids, spaces=spaces, limit=limit, per_pack=per_pack
-    )
+def _db(store, question, pack_ids, spaces=None, limit=10):
+    result = store.node_bm25_search(question, pack_ids=pack_ids, spaces=spaces, limit=limit)
     assert result is not None
     return result
 
@@ -133,11 +124,6 @@ def test_db_index_equals_the_full_memory_index(tmp_path, monkeypatch, seed):
                     want = _oracle(store, q, scope, spaces, limit)
                     assert _shape(got) == _shape(want), (q, scope, spaces, limit)
                     assert warnings == []
-            per, _w = _db(store, q, scope, None, 3, per_pack=True)
-            # #781: per-pack mode scores with the statistics of the whole call.
-            want_per = _oracle_per_pack(store, q, scope, None, 3)
-            for pid in scope:
-                assert _shape(per.get(pid, [])) == _shape(want_per.get(pid, []))
 
 
 def test_token_round_trip_and_long_token_surrogate(tmp_path):

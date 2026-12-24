@@ -1,6 +1,6 @@
 # #814 SQLite 원문 FTS 순위를 요청 팩 범위의 통계로 계산한다
 
-> `auto_pack`은 #1205부터 팩마다 본문을 찾지 않는다([앞세운 팩](ARCHITECTURE.md)). 이 문서에서 자동 선택의 탐침을 적은 곳은 그 앞의 동작이다.
+> `auto_pack`은 #1205부터 팩마다 본문을 찾지 않는다([앞세운 팩](ARCHITECTURE.md)). 이 문서에서 자동 선택의 탐침과 팩별 검색을 적은 곳은 그 앞의 동작이고, 그 코드는 지웠다.
 
 이 문서는 #814의 설계이며 살아 있는 문서다. 관측 수치는 날짜를 박은 기록(`docs/records/issue-814-fts-scope-stats-2026-12-16.md`)에 둔다. 노드 BM25의 같은 규칙은 [`docs/issue-781-bm25-scope-stats.md`](issue-781-bm25-scope-stats.md)에 있다.
 
@@ -82,4 +82,4 @@ SQLite 문서 저장소의 원문 FTS 레그(`LocalSQLDocStore.keyword_search`, 
 - `tests/test_issue955_fts_row_map.py`: 제품 쓰기, 다른 저장소 객체의 쓰기, 직접 SQL(메타데이터만 수정, 고아, 중복, 이름 바꾸기, FTS 다시 만들기, 롤백)을 섞은 뒤마다 고친 지도와 검색 결과가 새로 연 저장소와 같은지, 실제 팩 이동과 팩 삭제, 저장 뒤 검색의 SQLite 명령 수가 저장소 크기와 무관한지, 많이 바뀐 뒤의 전체 구축, 해시가 모두 겹친 지도, 기록을 믿을 수 없는 경우와 정의가 다른 경우의 전체 구축, 옛 스냅숏, 표를 만드는 시점과 실패, 문서의 되돌리기 문장을 `sqlite3` 명령줄 도구로 돌린 결과를 시험한다.
 - `tests/test_issue955_source_change_log.py`: 단일 SQLite의 쓰기 검사가 정확한 정의만 받는지, 쓰기마다 남는 기록, 그림자 표에 트리거가 없는지, 백업과 복원을 시험한다.
 
-재현: `python -m pytest tests/test_fts_scope_stats.py tests/test_keyword_per_pack.py tests/test_issue955_fts_row_map.py tests/test_issue955_source_change_log.py -q`.
+재현: `python -m pytest tests/test_fts_scope_stats.py tests/test_issue955_fts_row_map.py tests/test_issue955_source_change_log.py -q`.
