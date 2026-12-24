@@ -1948,7 +1948,10 @@ class HybridQuery:
             if ranked is None:
                 return None
             relevance = [item[_RELEVANCE] for item in ranked if item.get(_RELEVANCE) is not None]
-            merged = ranked[:limit]
+            # The new order can leave the text of a session record outside the answer, so it takes the place
+            # of the record now. The model read the record there, so the text gets no ``relevance``.
+            merged = self._with_session_texts(
+                replace(found, items=ranked), limit, read_shown, source_rows, proof_packs, spaces)
         links = self._result_links(merged, pack_ids, spaces, warnings)
 
         def to_result(item: dict[str, Any]) -> QueryResult:

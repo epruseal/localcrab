@@ -478,21 +478,31 @@ def _found_nodes(e: SearchEnv, *ids: str) -> None:
     from opencrab.ontology.result_text import ResultParts
 
     e.hybrid._search = lambda *_, **__: _Found(
-        [{"node_id": i, "metadata": {"pack_id": PACK}, "score": 1 - n / 10, "source": "bm25"} for n, i in enumerate(ids)],
+        [{"node_id": i, "metadata": {"pack_id": PACK}, "score": 1 - n / 100, "source": "bm25"} for n, i in enumerate(ids)],
         [], parts={i: ResultParts(from_node=True) for i in ids})
 
 
-@needs_fts
-@pytest.mark.parametrize("limit", [1, 2, 3, 4])
-def test_the_first_texts_of_the_model_are_the_answer_without_it(env, limit):
-    """기록과 본문이 접히지 않고 따로 있어도, 넓힌 창이 앞의 ``limit``개를 바꾸지 않는다."""
+SESSIONS = [f"s{n}" for n in range(1, 7)]
+
+
+@pytest.fixture
+def sessions(env):
+    """기록 여섯이 앞에 있고 그 본문 여섯이 뒤에 따로 있다."""
     from opencrab.ontology.builder import OntologyBuilder
     from tests.test_issue1217_session_text import _save
 
     env.builder = OntologyBuilder(env.graph, env.docs, env.sql, env.vec)
-    for key in ("s1", "s2"):
+    for key in SESSIONS:
         _save(env, key, f"{key}의 본문")
-    _found_nodes(env, "s1", "s2", "s1#text", "s2#text")
+    _found_nodes(env, *SESSIONS, *(f"{key}#text" for key in SESSIONS))
+    return env
+
+
+@needs_fts
+@pytest.mark.parametrize("limit", [1, 3, 10, 25])
+def test_the_first_texts_of_the_model_are_the_answer_without_it(sessions, limit):
+    """기록과 본문이 접히지 않고 따로 있어도, 넓힌 창이 앞의 ``limit``개를 바꾸지 않는다."""
+    env = sessions
 
     def ask() -> list[tuple[str, str]]:
         return [(r.node_id, r.text) for r in env.hybrid.query("질의", pack_ids=[PACK], limit=limit)]
@@ -503,7 +513,46 @@ def test_the_first_texts_of_the_model_are_the_answer_without_it(env, limit):
     [(_question, texts)] = model.asked
     assert texts[:limit] == [text for _node, text in plain]
     if limit == 1:  # s1의 자리에 본문이 들었으므로 그 본문은 다시 나가지 않는다.
-        assert plain[0][0] == "s1#text" and sum("s1의 본문" in text for text in texts) == 1 and len(texts) == 3
+        assert plain[0][0] == "s1#text" and sum("s1의 본문" in text for text in texts) == 1 and len(texts) == 11
+
+
+@needs_fts
+@pytest.mark.parametrize("limit", [1, 3, 5, 10, 25])
+def test_a_record_that_the_model_moves_up_brings_its_text(sessions, limit):
+    """모델이 제목을 앞에 놓고 본문을 답 밖으로 보내도, 답은 제목만 보이지 않는다."""
+    sessions.hybrid._rerank_server = _Model(lambda text: 0.0 if "본문" in text else 1.0)
+    got = sessions.hybrid.query("질의", pack_ids=[PACK], limit=limit)
+    ids = [r.node_id for r in got]
+    assert len(ids) == len(set(ids)) == min(limit, 12)
+    assert all(f"{node}#text" in ids for node in ids if node in SESSIONS)
+    if limit == 3:  # s4의 제목이 올라온 자리다. 모델은 그 자리에서 본문을 읽지 않았다.
+        assert ids == ["s1#text", "s4#text", "s2#text"] and "s4의 본문" in got[1].text
+        assert [r.relevance for r in got] == [0.0, None, 0.0]
+
+
+@needs_fts
+def test_a_pack_that_becomes_private_while_the_model_reads_is_not_in_the_answer(tmp_path, monkeypatch):
+    """글은 이미 서버로 나갔다. 답은 남은 범위로 다시 만든다(#826)."""
+    from tests.test_query_scope_withdrawal import ReaderEnv
+
+    e = ReaderEnv(tmp_path / "w", monkeypatch)
+    try:
+        for pack, word in ((PACK, "kept"), (OTHER, "gone")):
+            e.seed_source(f"src:{word}", f"zz-close omega {word}", pack=pack)
+        model = _Model()
+
+        def scores(question: str, texts: list[str]) -> list[float]:
+            if not model.asked:
+                e.withdraw("private")
+            return _Model.scores(model, question, texts)
+
+        model.scores = scores
+        e.hybrid._rerank_server = model
+        got = json.dumps(e.ask("mcp"), ensure_ascii=False)
+    finally:
+        e.close()
+    first, second = ("".join(texts) for _question, texts in model.asked)
+    assert "gone" in first and "gone" not in second and "kept" in got and "gone" not in got and OTHER not in got
 
 
 @needs_fts
