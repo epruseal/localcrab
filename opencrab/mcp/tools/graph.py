@@ -131,7 +131,7 @@ def _plan_add_node(
                 },
                 "properties": {
                     "type": "object",
-                    "description": "Optional key/value properties, without id, space, node_type and node_digest.",
+                    "description": "Optional key/value properties, without node_type, space_id and node_digest.",
                 },
                 "pack_id": {
                     "type": "string",
