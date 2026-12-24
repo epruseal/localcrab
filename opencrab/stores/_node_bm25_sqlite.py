@@ -658,6 +658,8 @@ def _scope_statistics(
     """
     key = tuple(pack_set)
     n_scope, len_scope, scope = _scope.read_scope(conn, FTS, DOCS, key, n_docs, session)
+    if n_scope == 0:
+        return 0, 0, {}, None  # The search has no result, so it reads no term.
     if n_scope == n_docs:
         # Every indexed document is in the scope, so the index-wide df is the scope df.
         return n_scope, len_scope, dict(dfs), scope

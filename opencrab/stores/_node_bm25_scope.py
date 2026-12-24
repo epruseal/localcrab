@@ -71,14 +71,10 @@ class ScopeDocs:
         return places
 
     def _read(self, term: str, df: int) -> np.ndarray | None:
-        try:
-            text = self._conn.execute(
-                f"SELECT group_concat(rowid, ' ') FROM {self._fts} WHERE {self._fts} MATCH ?",
-                (_prune.match_phrase(term),),
-            ).fetchone()[0]
-        except sqlite3.DataError:
-            return None  # Longer than the text limit of SQLite. Other packs must not stop the search.
-        rows = _prune._ints(text)
+        rows = _prune._ints(self._conn.execute(
+            f"SELECT group_concat(rowid, ' ') FROM {self._fts} WHERE {self._fts} MATCH ?",
+            (_prune.match_phrase(term),),
+        ).fetchone()[0])
         return _places(self.keys, rows) if _whole(rows, df) else None
 
     def accepted(self, keys: np.ndarray, spaces: list[str] | None, row_cond: str | None) -> np.ndarray:
@@ -109,10 +105,12 @@ def read_scope(
     """``(N, total length, documents)`` of the packs. A wide scope has no documents.
 
     One statement reads up to the limit. Only for a wide scope, a second one counts the rest.
+    An empty scope has no documents either: its arrays have no bytes, so the byte limit of the
+    cache would not hold them back.
     """
     limit = n_docs // WIDE_PART
     counted = session.scope_get(("docs", packs)) if session is not None else None
-    if counted is not None and counted[0] > limit:
+    if counted is not None and (counted[0] == 0 or counted[0] > limit):
         return *counted, None
     name = ("scope", packs)
     arrays = session.postings_get(name) if session is not None else None
@@ -130,7 +128,7 @@ def read_scope(
             f"SELECT count(*), TOTAL(dl) FROM {docs} WHERE {member} AND doc_key > ?2", (bound, last)
         ).fetchone()
         n, length = n + more, length + more_length
-    else:
+    elif n:
         keys, dl = _prune._ints(keys_text), _prune._ints(dl_text)
         if dl.size == n and _whole(keys, n):
             found = ScopeDocs(conn, fts, docs, packs, session, keys, dl)

@@ -135,7 +135,7 @@ class PostingCache:
             old = gen.postings.pop(term, None)
             if old is not None:
                 gen.bytes -= _bytes(old)
-            # The count has a limit too: an empty array has no bytes, but its entry does (#1215).
+            # The count has a limit too: a small array has fewer bytes than its entry (#1215).
             while gen.postings and (gen.bytes + size > self._max_bytes or len(gen.postings) >= self._max_stats):
                 gen.bytes -= _bytes(gen.postings.popitem(last=False)[1])
             gen.postings[term] = arrays

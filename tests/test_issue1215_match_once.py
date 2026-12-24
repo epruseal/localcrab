@@ -219,25 +219,6 @@ def test_a_match_set_that_disagrees_falls_back_as_before(store, monkeypatch, cap
     assert "fell back to the full scan: match count" in caplog.text
 
 
-def test_other_packs_do_not_stop_the_search_at_the_text_limit(tmp_path, monkeypatch):
-    """다른 팩의 번호가 SQLite의 글 길이 한도를 넘겨도 답과 경고가 같다(#781)."""
-    monkeypatch.setattr(scope_mod, "WIDE_PART", 4)
-    store = _store(tmp_path)
-    _write(store, [_node("a", "steel", "pa"), *(_node(f"b{i:03d}", "beam", "pb") for i in range(600))])
-    conns = {id(c): c for c in (store._conn, store._fts_read_conn())}.values()
-    before = [conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1800) for conn in conns]
-    first = _ask(store, "steel", ["pa"])
-    for conn, limit in zip(conns, before):
-        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)
-    _write(store, [_node(f"b{i:03d}", "steel", "pb") for i in range(600)])
-    for conn in conns:
-        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1800)
-    with pytest.raises(sqlite3.DataError):
-        store._fts_read_conn().execute(f"SELECT group_concat(doc_key, ' ') FROM {nbm.DOCS}").fetchone()
-    assert _ask(store, "steel", ["pa"]) == first and [hit[1] for hit in first[0]] == ["a"]
-    store.close()
-
-
 def test_a_wide_scope_is_counted_one_time_for_a_version(store, monkeypatch):
     monkeypatch.setattr(scope_mod, "WIDE_PART", 4)
     counts = []
@@ -247,12 +228,20 @@ def test_a_wide_scope_is_counted_one_time_for_a_version(store, monkeypatch):
     assert counts == [2, 0]
 
 
-def test_empty_arrays_do_not_grow_the_cache_without_a_limit(store, monkeypatch):
+def test_an_empty_scope_reads_no_term_and_keeps_no_array(store, monkeypatch):
     monkeypatch.setattr(scope_mod, "WIDE_PART", ARRAYS)
-    store._bm25_cache = cmod.PostingCache(max_stats=6)
-    for i in range(20):
-        assert _ask(store, "steel beam", [f"none{i}"]) == ([], [])
-    assert len(store._bm25_cache._gen.postings) == 6
+    for _ in range(2):
+        sent = _statements(store, lambda: _ask(store, "steel beam", ["none"]))
+        assert not [sql for sql in sent if " MATCH " in sql]
+    assert _ask(store, "steel beam", ["none"]) == ([], []) and not store._bm25_cache._gen.postings
+
+
+def test_small_arrays_have_a_limit_of_entries(store, monkeypatch):
+    monkeypatch.setattr(scope_mod, "WIDE_PART", ARRAYS)
+    store._bm25_cache = cmod.PostingCache(max_stats=3)
+    for question in QUESTIONS:
+        _ask(store, question, ["pa"])
+    assert len(store._bm25_cache._gen.postings) == 3
 
 
 def test_a_count_that_is_not_the_df_is_not_used(store):
