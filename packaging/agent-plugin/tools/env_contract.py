@@ -61,6 +61,8 @@ ENV_CONTRACT: dict[str, str] = {
     "MCP_HTTP_HOST": "튜너블",
     "MCP_HTTP_PORT": "튜너블",
     "MCP_HTTP_SHUTDOWN_TIMEOUT": "튜너블",
+    # #959: "0"이면 http 서버가 시작한 뒤 뒤에서 검색 캐시를 만들지 않는다. 답은 바뀌지 않는다.
+    "OPENCRAB_WARM_START": "튜너블",
     # #136(#243): dual-era 프로토콜 게이트. 값이 malformed 면(미지 버전,
     # bare-origin 이 아닌 항목, 빈 항목) 기동을 거부하는 튜너블이다.
     # MCP_PROTOCOL_VERSIONS 는 MCPServer.__init__(stdio 포함) 경로에서,
