@@ -203,7 +203,9 @@ def apply_promotion_package(
         # instead of the requester. Binding is the entry point's job (the
         # crabharness CLI does it); a library call refuses instead.
         principal = current_principal()
-        target_pack_id = resolve_write_pack(sql, principal, pack_id)
+        # #1169: a package whose items are all refused writes nothing, so it does not create the default pack.
+        nothing_left = 0 < len(package.nodes) + len(package.edges) == len(refused_nodes) + len(refused_edges)
+        target_pack_id = pack_id if nothing_left else resolve_write_pack(sql, principal, pack_id)
 
         # #613: the builder reports a failed store in the receipt and does not raise.
         # Count and bill only what the graph confirmed (#66), and report the rest.

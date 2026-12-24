@@ -71,6 +71,7 @@ CHECKS: dict[str, str] = {
     "document_missing": FAIL,
     "document_type_differs": FAIL,
     "document_space_differs": FAIL,
+    "property_space_differs": WARN,
     "document_owner_differs": FAIL,
     "source_owner_differs": FAIL,
     "vector_owner_differs": FAIL,
@@ -117,6 +118,7 @@ class NodeState:
     source: Owner = None
     title_anchor: bool = False  # 제목 백필이 만든 앵커. 문서 행을 만들지 않는다.
     space: str | None = None  # 읽기가 보는 그래프 노드의 공간. 속성의 공간이 열보다 먼저다.
+    other_property_space: bool = False  # 문서의 속성에 적힌 공간이 그래프 노드의 공간과 다르다(#1169).
     vector_missing: bool = False  # 글이 있는 원문인데 벡터가 없다(#1129).
     raw_copy: bool = False  # 벡터가 없는 fork의 원문. fork는 원본에 없는 벡터를 만들지 않는다.
     node_missing: bool = False  # 원문의 ``node_id``가 가리키는 노드가 그래프에 없다.
@@ -184,6 +186,8 @@ def judge(state: NodeState) -> dict[str, set[Owner]]:
             found["document_space_differs"].update((owner, doc_owner))
         elif doc_type != node_type:
             found["document_type_differs"].update((owner, doc_owner))
+    if state.other_property_space:
+        found["property_space_differs"].add(owner)
     if state.has_source and state.source != owner:
         found["source_owner_differs"].update((owner, state.source))
     if state.has_vector and (state.vector != owner or state.vector_meta != owner):
@@ -360,6 +364,8 @@ class _Store:
         self.json_values = json_values
         self.vectors = vectors
         self.doc_spaces = _spaces(docs, "doc_nodes")
+        # 바이트로 견준다. UTF-8이 아닌 값이 진단을 멈추지 않게 한다.
+        self._doc_given_space = f"CAST({self.docs.given_space} AS BLOB)"
         self._source_tag = SQLITE.json_get_safe("metadata", "source")
         # 글인 값만 노드를 가리킨다. 바이트로 읽는다. UTF-8이 아닌 값이 진단을 멈추지 않게 한다.
         named = SQLITE.json_field("metadata", "'$.node_id'", safe=True).text
@@ -413,8 +419,12 @@ class _Store:
                 f"node_type, space_id, {self.nodes.given_space}", wanted):
             out[node_id].graph = (_owner(raw), node_type, space)
             out[node_id].space = _valid_space(given) or space or None
-        for node_id, node_type, space, raw in self.docs.lookup("node_type, space", wanted, self.doc_spaces):
-            out[node_id].docs.append((_owner(raw), node_type, space))
+        for node_id, node_type, space, given, raw in self.docs.lookup(
+                f"node_type, space, {self._doc_given_space}", wanted, self.doc_spaces):
+            state = out[node_id]
+            state.docs.append((_owner(raw), node_type, space))
+            if given is not None and state.graph is not None and space == state.graph[2]:
+                state.other_property_space = given != (state.space or "").encode("utf-8", "surrogatepass")
         mine = wanted
         if pack is not None:
             for source_id, tag, raw in self.sources.lookup(self._source_tag, wanted):

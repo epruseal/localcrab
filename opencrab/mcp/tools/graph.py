@@ -131,7 +131,10 @@ def _plan_add_node(
                 },
                 "properties": {
                     "type": "object",
-                    "description": "Optional key/value properties.",
+                    "description": (
+                        "Optional key/value properties. The names id, node_id, space, space_id, node_type and "
+                        "node_digest belong to the graph."
+                    ),
                 },
                 "pack_id": {
                     "type": "string",

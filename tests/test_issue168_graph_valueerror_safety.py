@@ -260,4 +260,6 @@ class TestGraphIdentityLoneSurrogateIsGraphPropertyValidationError:
         with pytest.raises(GraphPropertyValidationError) as excinfo:
             normalize_edge_properties("a", "owns", "b", {"edge_key": "forged"})
 
-        assert str(excinfo.value) == "reserved graph property"
+        assert str(excinfo.value) == (
+            "reserved graph property 'edge_key': the graph writes it, so put your value under another name")
+        assert "forged" not in str(excinfo.value)

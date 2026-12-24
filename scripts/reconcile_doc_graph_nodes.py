@@ -108,6 +108,7 @@ from opencrab.common.graph_identity import (
     NodeIdentityConflict,
     prepare_node,
     thaw_json,
+    with_node_space,
 )
 from opencrab.config import canonical_storage_mode, expand_user_path
 
@@ -346,7 +347,8 @@ def _classify_doc_only(
         return
 
     try:
-        prepare_node(node_type=node_type, node_id=node_id, properties=properties, space_id=space)
+        # 문서의 속성 ``space``가 다르면 그 행의 공간으로 바꿔 넣는다. 클라이언트의 값만 거부한다(#1169).
+        prepare_node(node_type=node_type, node_id=node_id, properties=with_node_space(properties, space), space_id=space)
     except Exception as exc:  # noqa: BLE001 - 쟁점1: prepare_node() 호출 지점 하나만 신뢰한다.
         reason = f"{REASON_PROMOTION_REJECTED}: {type(exc).__name__}: {exc}"
         report.doc_only.append(DocOnlyRow(node_id, node_type, space, False, reason))
@@ -503,7 +505,8 @@ def _promote_one(graph_store: Any, doc_store: Any, row: DocOnlyRow) -> HealResul
 
     try:
         node_type, props, effective_space, _digest = prepare_node(
-            node_type=current["node_type"], node_id=row.node_id, properties=properties, space_id=row.space
+            node_type=current["node_type"], node_id=row.node_id,
+            properties=with_node_space(properties, row.space), space_id=row.space,
         )
     except Exception as exc:  # noqa: BLE001 - 쟁점1과 같은 근거를 적용 지점에도 적용한다.
         reason = f"{REASON_PROMOTION_REJECTED_AT_APPLY}: {type(exc).__name__}: {exc}"

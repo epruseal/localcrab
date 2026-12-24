@@ -27,6 +27,7 @@ MODES = ["five", "single", pytest.param("pg", marks=pytest.mark.skipif(not PG_UR
 SECRET = "비밀값"
 LONE = f"{SECRET}\ud800"
 OTHER = "other-1166"
+RESERVED = "the graph writes it, so put your value under another name"
 
 
 @pytest.fixture(params=MODES)
@@ -142,8 +143,8 @@ def test_a_property_name_of_the_graph_is_a_final_refusal(one):
                     edges=[link("a", "b", properties={"edge_key": SECRET}), link("b", "a", properties={"pack_id": 7})])
     final(answer, "invalid_item")
     assert answer["node_errors"] == [
-        "nodes[2]: property 'node_type': reserved graph property; property 'id': reserved graph property"]
-    assert answer["edge_errors"] == ["edges[0]: property 'edge_key': reserved graph property"]
+        f"nodes[2]: reserved graph property 'node_type': {RESERVED}; reserved graph property 'id': {RESERVED}"]
+    assert answer["edge_errors"] == [f"edges[0]: reserved graph property 'edge_key': {RESERVED}"]
     assert SECRET not in json.dumps(answer, ensure_ascii=False) and list(edges(one)) == [("b", "a")]
 
 

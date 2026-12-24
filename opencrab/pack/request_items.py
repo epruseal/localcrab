@@ -66,7 +66,7 @@ def _property_problems(kind: str, item: Mapping[str, Any], named: bool) -> list[
         try:
             _check_properties(kind, item, {key: value}, named)
         except GraphPropertyValidationError as exc:
-            problems.append(f"property {key!r}: {exc}")
+            problems.append(str(exc) if exc.names else f"property {key!r}: {exc}")
     return problems
 
 

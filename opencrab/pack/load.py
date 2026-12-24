@@ -85,10 +85,12 @@ from opencrab.pack.live_data import require_live_data
 from opencrab.pack.normalize import (
     FORMER_RELATION,
     edge_properties,
+    replaced_node_space,
     resolve_chunk_space,
     resolve_edge,
     transform_chunk_meta,
     transform_node,
+    unknown_chunk_space,
     with_chunk_space,
 )
 from opencrab.pack.ownership import assert_writable, get_pack, in_open_unit, record_pack_write
@@ -3106,11 +3108,15 @@ def _refusal(exc: ValueError) -> str:
     return f"값 거부({type(exc).__name__})"
 
 
-def _print_refused_nodes(pack_name: str, refused: Counter, unchangeable: int = 0) -> None:
-    """문법이 아닌 까닭으로 쓰지 않은 노드. ``unchangeable``은 전량 적재가 저장된 노드와 달라 거부당한 수다(#1168)."""
+def _print_refused_nodes(pack_name: str, refused: Counter, respaced: int, unchangeable: int = 0) -> None:
+    """문법이 아닌 까닭으로 쓰지 않은 노드. ``unchangeable``은 전량 적재가 저장된 노드와 달라 거부당한 수다(#1168).
+
+    ``respaced``는 거부하지 않고 속성 ``space``를 노드의 공간으로 바꿔 읽은 행의 수다(#1169)."""
     name = _safe_summary_token(pack_name)
     if refused:
         print(f"    [{name}] 노드 거부 {sum(refused.values())}건: {_counted(refused)}", flush=True)
+    if respaced:
+        print(f"    [{name}] 속성 `space`가 노드의 공간과 다른 노드 행 {respaced}건은 공간의 이름으로 적었다", flush=True)
     if unchangeable:
         print(f"    [{name}] 저장된 노드와 내용이 다르다 {unchangeable}건. 전량 적재는 저장된 노드를 바꾸지 않는다. "
               "증분으로 적재한다", flush=True)
@@ -3129,6 +3135,12 @@ def _print_unread_fields(pack_name: str, kind: str, home: str, fields: Counter) 
         print(f"    [{name}] {kind} 행의 최상위 필드를 저장하지 않았다({home}에 넣는다): {_counted(stray, 40)}", flush=True)
     if aliases:
         print(f"    [{name}] {kind} 행의 다른 이름을 읽지 않았다: {_counted(aliases)}", flush=True)
+
+
+def _print_unknown_spaces(pack_name: str, spaces: Counter) -> None:
+    """공간의 이름이 아닌 청크의 ``metadata.space``를 값마다 센다(#1169)."""
+    if spaces:
+        print(f"    [{_safe_summary_token(pack_name)}] 청크 행의 metadata.space가 공간의 이름이 아니다: {_counted(spaces)}", flush=True)
 
 
 def _node_content(space, node_type, node_id, props: dict) -> object:
@@ -3241,7 +3253,7 @@ def load_nodes(
     id마다 첫 행만 쓴다. 내용이 같은 뒤 행은 세지 않고, 다른 뒤 행은 쓰지 않고 err로 센다(#1168). 저장된 노드와
     내용이 다른 노드도 err다. 전량 적재는 저장된 노드를 바꾸지 않는다."""
     require_live_data("load_nodes")
-    ok = skip = err = unchangeable = 0
+    ok = skip = err = unchangeable = respaced = 0
     grammar_reasons: Counter = Counter()
     refused: Counter = Counter()
     changed_types: Counter = Counter()
@@ -3259,6 +3271,7 @@ def load_nodes(
                 log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, _safe_summary_token(str(node_id)))
             continue
         id_map[node_id] = (space, node_type)
+        respaced += replaced_node_space(row, props)
         if (given := row.get("node_type", "Concept")) != node_type:
             changed_types[str(given), node_type] += 1
 
@@ -3301,7 +3314,7 @@ def load_nodes(
             print(f"    …노드 {done} (ok={ok} skip={skip} err={err})", flush=True)
 
     _print_node_skip_reasons(pack_name, grammar_reasons)
-    _print_refused_nodes(pack_name, refused, unchangeable)
+    _print_refused_nodes(pack_name, refused, respaced, unchangeable)
     first_rows.report(pack_name, "노드")
     _print_changed_types(pack_name, changed_types)
     finished(stored=ok, skipped=skip, failed=err)
@@ -3743,6 +3756,7 @@ def load_nodes_incremental(
     n_new = n_chg = n_same = skip = ingest_err = cleanup_err = 0
     grammar_reasons: Counter = Counter()
     refused: Counter = Counter()
+    respaced = 0
     first_rows = _FirstRows()
     changed_types: Counter = Counter()
     n_doc_recovered = 0
@@ -3884,6 +3898,7 @@ def load_nodes_incremental(
             continue
         id_map[node_id] = (space, node_type)
         bypack_ids.add(node_id)  # add 성공 여부와 무관하게 항상(엣지 endpoint·삭제 대조용)
+        respaced += replaced_node_space(row, props)
         if (given := row.get("node_type", "Concept")) != node_type:
             changed_types[str(given), node_type] += 1
         file_types[node_id] = node_type  # same-continue 앞 — same 판정 노드도 스윕 대상에 든다
@@ -4197,7 +4212,7 @@ def load_nodes_incremental(
                 log.warning("구 타입 행 스윕 삭제(%s) %s(%s)", pack_name, node_id, stale_type)
 
     _print_node_skip_reasons(pack_name, grammar_reasons)
-    _print_refused_nodes(pack_name, refused)
+    _print_refused_nodes(pack_name, refused, respaced)
     first_rows.report(pack_name, "노드")
     _print_changed_types(pack_name, changed_types)
     err = ingest_err + cleanup_err
@@ -4585,6 +4600,7 @@ def load_chunks(
 
     first_rows = _FirstRows()
     unread: Counter = Counter()
+    unknown_spaces: Counter = Counter()
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
     b_metas: list[dict] = []
@@ -4701,6 +4717,8 @@ def load_chunks(
     for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
             chunk_id = row["id"]
             unread.update(unread_chunk_fields(row))
+            if (named := unknown_chunk_space(row)) is not None:
+                unknown_spaces[_safe_summary_token(named)] += 1
             meta: dict = transform_chunk_meta(pack_name, row)
             # #110: 전량 적재기는 라이브 값을 읽지 않는다. 유효한 원본 space, 없으면 evidence 를 넣고
             # 기존 레코드 위 재적재는 라이브의 비기본 space 를 이 결과로 바꾼다.
@@ -4724,6 +4742,7 @@ def load_chunks(
 
     flush()
     _print_unread_fields(pack_name, "청크", "metadata", unread)
+    _print_unknown_spaces(pack_name, unknown_spaces)
     first_rows.report(pack_name, "청크")
     finished(stored=ok, failed=err)
     return ok, err
@@ -4809,6 +4828,7 @@ def load_chunks_incremental(
 
     first_rows = _FirstRows()
     unread: Counter = Counter()
+    unknown_spaces: Counter = Counter()
     bypack_ids: set[str] = set()
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
@@ -4947,6 +4967,8 @@ def load_chunks_incremental(
     for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
             chunk_id = row["id"]
             unread.update(unread_chunk_fields(row))
+            if (named := unknown_chunk_space(row)) is not None:
+                unknown_spaces[_safe_summary_token(named)] += 1
             meta: dict = transform_chunk_meta(pack_name, row)
             live = live_chunks.get(chunk_id)
             # #110: 라이브 조회 직후, 분기 선택 앞에서 space 를 한 번 결정한다. 비교와
@@ -5053,6 +5075,7 @@ def load_chunks_incremental(
 
     flush()
     _print_unread_fields(pack_name, "청크", "metadata", unread)
+    _print_unknown_spaces(pack_name, unknown_spaces)
     first_rows.report(pack_name, "청크")
     if reserved_skips:
         print(f"    청크(증분) reason=reserved_id 건너뜀 {reserved_skips}", flush=True)

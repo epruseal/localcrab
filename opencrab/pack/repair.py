@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from opencrab.common.graph_identity import parse_properties_object
+from opencrab.common.graph_identity import parse_properties_object, with_node_space
 from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.builder import validate_node_input
 from opencrab.pack import audit, write_gate
@@ -435,7 +435,8 @@ def _write(action: _Action, stores: Any, vectors: list[list[float]] | None) -> N
         stores.vector.delete([node_id])
     uow.requested_pack = action.owner
     if "graph" in action.writes:
-        stores.graph.upsert_node(action.node_type, node_id, action.props, action.space)
+        # 문서에서 되살리는 노드다. 문서와 벡터의 글은 그대로 두고 그래프에 넣는 값만 맞춘다(#1169).
+        stores.graph.upsert_node(action.node_type, node_id, with_node_space(action.props, action.space), action.space)
     if "document" in action.writes:
         stores.doc.upsert_node_doc(action.space, action.node_type, node_id, action.props)
     if action.vector is not None:

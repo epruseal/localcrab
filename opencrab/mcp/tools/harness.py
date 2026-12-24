@@ -223,7 +223,9 @@ def harness_promotion_apply(
     principal = current_principal()
     tenant_id = "default"
     subject_id = principal.user_id
-    target_pack_id = resolve_write_pack(ctx["sql"], principal, pack_id)
+    # #1169: a package whose items are all refused writes nothing, so it does not create the default pack.
+    nothing_left = 0 < len(promo.nodes) + len(promo.edges) == len(refused_nodes) + len(refused_edges)
+    target_pack_id = pack_id if nothing_left else resolve_write_pack(ctx["sql"], principal, pack_id)
 
     # Fail the whole apply up front rather than once per node/edge below --
     # every item targets the same pack_id, so a bad pack_id fails identically
@@ -231,7 +233,8 @@ def harness_promotion_apply(
     # -- #143 invariant 7 folds "doesn't exist" and "someone else's private
     # pack" into one indistinguishable response.
     try:
-        assert_writable(ctx["sql"], principal, target_pack_id)
+        if target_pack_id:
+            assert_writable(ctx["sql"], principal, target_pack_id)
     except PackNotFoundError:
         return {"error": "pack not found; use pack_create first", "pack_id": target_pack_id}
     except PackForbiddenError:

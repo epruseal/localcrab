@@ -173,7 +173,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 - 노드의 키는 `space`, `node_type`, `node_id`, `properties`다. 엣지의 키는 `from_space`, `from_id`, `relation`, `to_space`, `to_id`, `properties`이고, `id`는 받지만 저장하지 않는다. 다른 키가 있으면 거부한다. 이름이나 설명 같은 속성은 `properties` 안에 적는다.
 - `properties`와 엣지의 `id`를 뺀 키는 모두 필수이고 비지 않은 글자다. 수나 `null`을 글자로 바꾸지 않는다.
-- `properties`는 객체이고 `null`은 생략과 같다. 안의 값은 유한한 JSON이다. 그래프가 스스로 쓰는 이름은 적을 수 없다. 노드는 `node_type`, `node_digest`, `space_id`, `property_decode_error`이고, 엣지는 `edge_key`, `from_type`, `to_type`, `edge_digest`, `property_decode_error`다. 노드의 `id`와 `node_id`, 엣지의 `from_id`, `relation`, `to_id`는 항목의 값과 같을 때만 받는다.
+- `properties`는 객체이고 `null`은 생략과 같다. 안의 값은 유한한 JSON이다. 그래프가 스스로 쓰는 이름은 [아래](#그래프가-쓰는-속성-이름-1169)의 규칙을 따른다.
 - 짝이 없는 서로게이트가 든 글자는 물음표로 바꾸지 않고 거부한다. `text`, `source_id`, `title`도 같고, 그때는 본문만 쓰지 않는다.
 
 모두 쓰거나 아무것도 쓰지 않는 요청(`pack_create`, 없는 팩을 만드는 `pack_ingest(create_if_missing=true)`)은 틀린 항목이 하나라도 있으면 팩을 만들지 않는다. 응답의 `node_errors`와 `edge_errors`가 틀린 곳을 모두 알린다. `create_if_missing`의 응답은 팩이 없을 때의 오류에 이 두 목록을 더한 것이고, 다른 사용자의 비공개 팩이 있을 때도 같다. 다른 사용자의 공개 ready 팩이면 `PACK_NOT_WRITABLE`이다.
@@ -181,6 +181,27 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 `ontology_add_node`와 `ontology_add_edge`도 같은 규칙으로 거부하고 `valid: false`와 `error`를 준다. `harness_promotion_apply`와 `crabharness promotion-apply`는 `package.nodes`와 `package.edges`의 틀린 항목을 자리(`index`)와 함께 `errors`에 싣는다. 노드나 엣지를 `node`, `relations`처럼 다른 이름 아래에 적은 묶음은 아무것도 쓰지 않고 그 이름을 알린다. 묶음의 다른 여분 키는 받는다.
 
 재현: `pytest tests/test_issue1166_item_shapes.py`.
+
+### 그래프가 쓰는 속성 이름 (#1169)
+
+아래 이름은 그래프가 쓴다. 모든 쓰기 도구와 REST `/api/nodes`, `/api/edges`가 같은 규칙으로 거부하고, 오류가 그 이름과 "put your value under another name"을 적는다. 값은 싣지 않는다. 거부한 항목은 어느 저장소에도 쓰지 않는다.
+
+| 항목 | 항목의 값과 같을 때만 받는다 | 언제나 거부한다 |
+|---|---|---|
+| 노드 | `id`, `node_id`, `space` | `node_type`, `space_id`, `node_digest`, `property_decode_error` |
+| 엣지 | `from_id`, `relation`, `to_id` | `edge_key`, `from_type`, `to_type`, `edge_digest`, `property_decode_error` |
+
+- 속성 `space`는 `null`과 빈 글도 거부한다. 전에는 그래프가 노드의 공간으로 덮고, 문서와 벡터의 글에는 받은 값이 남았다.
+- `ontology_get_node`가 준 `properties`에는 `node_type`이 있다. 그대로 다시 보내면 거부되므로 그 이름을 빼고 보낸다. 나머지 이름은 값이 같으므로 두어도 된다.
+- 팩 파일의 노드는 거부하지 않는다. 적재기가 노드의 공간으로 바꿔 적고 요약이 건수를 알린다([규칙](pack-contract-layer.md#요약이-알리는-것-1168)).
+- 항목이 모두 거부된 `harness_promotion_apply`와 `crabharness promotion-apply`, 거부된 `/api/nodes`는 기본 팩을 만들지 않는다.
+
+REST `/api/ingest`의 `metadata`에는 이름 둘의 규칙이 있다. 어긋나면 422이고 아무것도 쓰지 않는다. 사용량 한도보다 먼저 본다.
+
+- `source_id`는 요청의 `source_id`와 같아야 한다. `null`과 빈 글은 생략과 같다. 글의 출처는 `metadata.provenance.source_ref`에 적는다.
+- `space`는 공간의 이름이어야 한다. 생략하거나 `null`이면 `evidence`다. 공간의 이름이 아니면 공간으로 거른 질의에 나오지 않기 때문이다.
+
+재현: `pytest tests/test_issue1169_reserved_names.py`.
 
 ## 이어진 세션의 본문과 격리 payload 재적재 (#483, #488)
 

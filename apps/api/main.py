@@ -68,6 +68,7 @@ from opencrab.pack.prepared_write import (
     prepared_write,
 )
 from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
+from opencrab.pack.request_items import item_problem
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
     IdentityUnverifiableError,
@@ -851,6 +852,7 @@ def ingest_text(
     from opencrab.auth import principal_scope
     from opencrab.pack.ownership import resolve_write_pack
     from opencrab.pack.source_writer import (
+        check_source_metadata,
         preflight_source_write,
         source_write_confirmed,
         write_source,
@@ -858,8 +860,11 @@ def ingest_text(
 
     # #1068: the id is in the response of every reader, so it does not hold the id of the user.
     source_id = payload.source_id or f"src-{uuid4().hex}"
-    metadata = dict(payload.metadata)
-    metadata.setdefault("source_id", source_id)
+    try:
+        # #1169: before the limits, so that a wrong value is a 422 for every caller.
+        metadata = check_source_metadata({"source_id": source_id, **payload.metadata}, source_id=source_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=client_error_text("ingest", exc)) from exc
 
     def plan() -> WritePlan | None:
         try:
@@ -1265,6 +1270,10 @@ def add_node(
     except ValueError as exc:
         # Client error, not a 500 -- same shape the grammar failures below use.
         raise HTTPException(status_code=422, detail=client_error_text("add_node", exc)) from exc
+    # #1169: the check of the MCP tools. It runs before the call that can create the default pack.
+    node = payload.model_dump(include={"space", "node_type", "node_id", "properties"})
+    if problem := item_problem("node", node):
+        raise HTTPException(status_code=422, detail=problem)
     # Route through the shared OntologyBuilder so HTTP and MCP writes converge:
     # deep grammar + required-field validation, receipt stamping, role-based
     # store keys and audit are all produced once. owner_id/pack_id are now
@@ -1284,7 +1293,7 @@ def add_node(
             return plan_nodes(
                 graph=ctx.graph, docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal,
                 pack_id=target_pack_id,
-                nodes=[payload.model_dump(include={"space", "node_type", "node_id", "properties"})],
+                nodes=[node],
             )
 
         with principal_scope(auth.principal), prepared_write("rest: add_node", plan, write_lock):
@@ -1380,6 +1389,10 @@ def add_edge(
     except ValueError as exc:
         # Client error, not a 500 -- same shape the grammar failures below use.
         raise HTTPException(status_code=422, detail=client_error_text("add_edge", exc)) from exc
+    # #1169: see add_node. A refused edge must not create the default pack either.
+    edge = payload.model_dump(include={"from_space", "from_id", "relation", "to_space", "to_id", "properties"})
+    if problem := item_problem("edge", edge):
+        raise HTTPException(status_code=422, detail=problem)
     # Shared OntologyBuilder path (see add_node). The builder resolves real node
     # types via the graph store's lookup_node_type, validates the relation, and
     # produces a receipt + role-based store keys + audit in one place.
