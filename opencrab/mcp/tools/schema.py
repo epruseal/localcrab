@@ -58,7 +58,7 @@ def schema_pack_install(name: str) -> dict[str, Any]:
 @tool(
     "schema_pack_uninstall",
     {
-        "description": "Remove the node types of a schema pack. Stops when stored nodes use them, and keeps edited files, unless force=true. Nodes that stay can be read but not written.",
+        "description": "Remove the node types of a schema pack. Stops when stored nodes use them, and keeps edited files, unless force=true. Nodes that stay can be read but not written, and a fork of their pack leaves them out or is refused.",
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -1586,8 +1586,8 @@ def test_single_delete_and_fork_preflight_on_the_published_root(tmp_path, monkey
         builder = OntologyBuilder(graph, docs, sql, vec=vec)
         with principal_scope(principal):
             result = fork_pack(sql, graph, docs, vec, None, builder, principal=principal, src_pack_id=built.pack_id)
-            assert result == {"error": "fork rejected: node loss ratio 1/1 exceeds the 10% completeness floor"}, \
-                result
+            assert list(result) == ["error"] and result["error"].startswith(
+                "fork rejected: node loss ratio 1/1 exceeds the 10% completeness floor. Not copied: node "), result
             after_fork = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in before}
             assert after_fork == before
             assert not conn.in_transaction

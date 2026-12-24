@@ -849,7 +849,7 @@ def _property_text(props: dict[str, Any], relation_type: str = "") -> str:
         if value:
             parts.append(str(value))
     if len(parts) <= 1:
-        parts.append(str(_provenance.without_object(props)))
+        parts.append(str(_provenance.text_properties(props)))
     return " ".join(parts)[:4000]
 
 

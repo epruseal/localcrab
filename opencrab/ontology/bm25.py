@@ -20,7 +20,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from opencrab.common.provenance import without_object
+from opencrab.common.provenance import text_properties
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import RARE_NAME, RARE_NAME_DOCS, Form, question_names
 from opencrab.ontology.text_cues import query_terms as _query_terms
@@ -209,7 +209,7 @@ def _flatten_property_text(value: Any, depth: int = 0) -> list[str]:
 
 def _node_text(node: dict[str, Any]) -> str:
     """Build a flat text string from a node document for indexing."""
-    props = without_object(node.get("properties") or {})
+    props = text_properties(node.get("properties") or {})
     parts: list[str] = []
     # Include node_id and node_type as searchable terms
     if node.get("node_id"):

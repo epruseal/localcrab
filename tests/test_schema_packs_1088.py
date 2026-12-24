@@ -231,6 +231,7 @@ def test_a_version_write_and_a_fork_ask_the_same_question(versions, home):  # no
     pack_registry.uninstall_pack("legal", force=True)
     refused = fork(versions, PACK)
     assert refused["error"] == vfork.INVALID_NODE, refused
+    assert "'law:A'" in refused["detail"] and "Node type 'Contract' is not valid" in refused["detail"], refused  # #1171
     assert versions.counts() == before
 
 

@@ -73,6 +73,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 - `is_owner`: 부른 사용자가 소유자인지. 소유자의 식별자는 내지 않는다.
 - `created_at`, `ingested_at`, `updated_at`: `YYYY-MM-DDTHH:MM:SSZ` 형식의 UTC. 모르면 `null`이다.
+- `forked_from`: 부른 사용자가 소유한 포크에만 있다. 원본의 팩 id다(#1171).
 
 뜻과 기록 시점은 `docs/pack-contract-layer.md`의 "팩의 소유 여부와 세 시각"에 있다.
 재현: `pytest tests/test_pack_dates.py tests/test_content_pack_list_query.py -q`.

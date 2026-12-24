@@ -848,7 +848,7 @@ def test_reference_key_in_target_props_is_kept_and_counted(env):
     lid = env.scalar("SELECT logical_id FROM logical_targets WHERE pack_id = ?", (out["pack_id"],))
     assert json.loads(env.scalar("SELECT properties FROM graph_nodes WHERE node_id = ?", (lid,)))["document_id"] \
         == "g1"
-    assert out["unverified_refs"] >= 1, out
+    assert out["unverified_refs_by_property"] == {"document_id": 1}, out
 
 
 def test_version_vectors_are_copied_without_re_embedding(env):
@@ -933,10 +933,10 @@ def test_h4_reads_general_edges_to_revisions_again(env, monkeypatch):
     real = forkmod.remap_props
 
     def leave_one_reference(props, mapping, **kw):
-        out, unverified = real(props, mapping, **kw)
+        out = real(props, mapping, **kw)
         if props.get("probe") == "yes":
             out["node_id"] = "g1"
-        return out, unverified
+        return out
 
     monkeypatch.setattr(forkmod, "remap_props", leave_one_reference)
     out = fork(env, PACK)

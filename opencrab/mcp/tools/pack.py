@@ -1353,7 +1353,8 @@ _QUERY_DEFAULT_LIMIT = 10
         "List content packs loaded in the localcrab ontology graph. Returns pack_id, node count, "
         "and display title for each pack, whether you own it (is_owner), and three UTC times: "
         "created_at, ingested_at (last write that put content in) and updated_at (last change of any "
-        "kind). null means the time is not known. Without `query` this is the full list; with `query` the "
+        "kind). null means the time is not known. Your own fork also has forked_from, the pack_id of "
+        "its source, which can be deleted or private now. Without `query` this is the full list; with `query` the "
         "packs are filtered and ranked by deterministic keyword relevance (pack_id, title, "
         "description, source label, keywords/tags/category). `total` is the number of returned "
         "packs; `truncated` is true when more packs match."
@@ -1404,7 +1405,8 @@ def content_pack_list(
       quantity would be arbitrary) -- every readable pack is returned.
 
     Each pack also has ``is_owner``, ``created_at``, ``ingested_at`` and
-    ``updated_at`` (#504, see ``ownership.origin_fields``). They come from
+    ``updated_at`` (#504, see ``ownership.origin_fields``), and a fork of the
+    caller has ``forked_from`` (#1171). They come from
     the registry row, so the list does not read the content for them.
 
     Parameters
@@ -3255,14 +3257,18 @@ def _fork_arguments(
         "idempotent -- retrying a call that already succeeded creates a "
         "SECOND pack, it does not resume or dedupe the first; (2) "
         "reference rewriting only covers exact top-level scalar "
-        "references (e.g. a node's own 'id', a doc's 'source_id'), not "
-        "references nested in a list/dict or held in a non-standard "
-        "key -- anything else is left as-is and counted in the "
-        "response's `unverified_refs`, not silently rewritten. On "
+        "references (e.g. a node's own 'id', a doc's 'source_id'). A "
+        "property with another name, a list and an object keep their "
+        "values. `unverified_refs` counts the values of the copied nodes "
+        "and edges that are still an id of the source pack, also inside "
+        "lists and objects, and `unverified_refs_by_property` gives the "
+        "count for each property name (the 20 largest): write the new "
+        "ids there. On "
         "success or partial completion, response is `{\"status\": "
         "\"ok\"|\"partial\", \"pack_id\", \"forked_from\", "
         "\"visibility\", \"copied\", \"skipped\", \"errors\", "
-        "\"unverified_refs\", \"registry_status_observed\", "
+        "\"unverified_refs\", \"unverified_refs_by_property\", "
+        "\"registry_status_observed\", "
         "\"registry_transition_confirmed\"}`; `\"partial\"` additionally "
         "carries an \"error\" describing what stopped the write phase, "
         "with \"copied\" reporting the number of logical units this "
@@ -3278,7 +3284,11 @@ def _fork_arguments(
         "`copied.versions` gives their number. Past states and past "
         "revisions are not copied. A reference that the copy cannot "
         "resolve stops the fork before it writes anything "
-        "(`version_fork_unresolved_reference`)."
+        "(`version_fork_unresolved_reference`). A pack that would lose "
+        "more than 10% of its nodes, edges, sources or vectors is not "
+        "copied, and the error gives the first rows and the reasons. "
+        "The copy does not tell other users the name of the source "
+        "pack; `content_pack_list` gives you `forked_from`."
     ),
     argument_details={
         "new_pack_id": "Optional explicit pack_id slug for the new pack. Auto-derived from pack_id (as \"{pack_id}-fork\") if omitted. Unlike pack_create, an explicitly supplied value that is too long is rejected rather than truncated.",
@@ -3319,11 +3329,9 @@ def pack_fork(
       dedupes the first. There is no ``operation_id`` idempotency key.
     - **Reference rewriting is best-effort.** Only exact top-level scalar
       values under a small fixed set of reference-shaped keys (id/source_id/
-      document_id/etc.) are remapped to the new pack's id-space. A
-      reference nested inside a list or dict, held under a non-standard
-      key, or already pointing outside the source pack, is left untouched
-      and counted in the response's ``unverified_refs`` instead of being
-      (possibly wrongly) rewritten.
+      document_id/etc.) are remapped to the new pack's id-space. Every
+      other value is left untouched. ``unverified_refs`` counts the values
+      that are still an id of the source pack (#1171).
 
     See ``opencrab.pack.fork.fork_pack`` for the full write-phase contract
     (two-tier error model, completeness floor, H4 post-write verification).

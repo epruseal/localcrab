@@ -34,6 +34,7 @@ from collections.abc import Iterable, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from opencrab.common.graph_identity import NodeIdentityConflict, StoredNodeDiffersError
+from opencrab.common.pack_anchor import without_fork_source
 from opencrab.pack.fork_remap import OWNER_KEYS
 from opencrab.pack.ownership import PACK_STATUS_CREATING, PACK_STATUS_READY
 from opencrab.pack.schema import has_unknown_degree
@@ -170,7 +171,9 @@ def public_properties(props: Mapping[str, Any], *, edge: bool = False) -> dict[s
     A read response does not carry the owner (#1068): ``content_pack_list`` tells ownership
     as ``is_owner``. A node with ``degree`` 0 can have edges, because the loader wrote 0
     when the producer gave no value (#1155). The loader never wrote it to an edge.
+    The anchor of an old fork loses the name of its source pack (#1171).
     """
+    props = without_fork_source(props)
     hidden = {*OWNER_KEYS, "degree"} if not edge and has_unknown_degree(props) else OWNER_KEYS
     return {key: value for key, value in props.items() if key not in hidden}
 

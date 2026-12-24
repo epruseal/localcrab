@@ -811,10 +811,9 @@ class TestVectorClassification:
         already-exported preflight input, not to fake the store's own
         write/read contract. Separately, a reference value that already
         pointed OUTSIDE the source pack before the fork (the 'dangling'
-        case, never in mapping, never == src_pack) is left untouched and
-        counted in unverified_refs (same code path T33 exercises with a
-        composite string -- this row exercises it with a plain out-of-pack
-        value). Reverse-mutation: the mistagged check (fork.py step 6b,
+        case, never in mapping, never == src_pack) is left untouched. It is
+        not counted in unverified_refs, because only an old id of the source
+        pack is (#1171). Reverse-mutation: the mistagged check (fork.py step 6b,
         'declared != src_pack_id') was commented out; the (until-then-
         mistagged) vector then imported successfully under n0's new id, and
         this test's `new_n0 not in dst_vector_ids` assertion failed -- see
@@ -841,7 +840,7 @@ class TestVectorClassification:
 
         out = _fork(stack, principal=ALICE, src_pack_id=src)
         assert out["status"] == "ok", out
-        assert out["unverified_refs"] >= 1
+        assert out["unverified_refs"] == 0, out
         assert out["skipped"]["vector_mistagged"] >= 1
 
         dst = out["pack_id"]
@@ -945,8 +944,8 @@ class TestVectorFidelity:
 
 # ---------------------------------------------------------------------------
 # T47 / T33 -- reference-rewrite boundary: only REFERENCE_KEYS top-level
-# scalar strings are rewritten; everything else is left untouched and
-# counted in unverified_refs, never flagged as an H4 leak.
+# scalar strings are rewritten; everything else is left untouched, never
+# flagged as an H4 leak. unverified_refs counts only whole old ids (#1171).
 # ---------------------------------------------------------------------------
 
 
@@ -985,18 +984,13 @@ class TestReferenceRewriteBoundaries:
             "as-is -- neither rewritten nor flagged as an H4 leak"
         )
 
-    def test_t33_composite_and_nested_reference_left_untouched_and_counted(self, stack):
+    def test_t33_composite_and_nested_reference_left_untouched(self, stack):
         """T33: a composite string embedding an old id (`"node:"+old_id`,
         under the REFERENCE_KEYS name `source`) and a nested list under a
         REFERENCE_KEYS name (`node_id`) are both left EXACTLY untouched
-        (not partially/substring-rewritten) and counted in
-        `unverified_refs` -- never flagged as an H4 leak, since the string
-        value as a WHOLE is not a mapping key. Reverse-mutation: the
-        `else: unverified += 1` branch in `fork_remap._remap_reference_keys`
-        was removed (leaving the value untouched but silently uncounted) --
-        `out["unverified_refs"] >= 2` failed (counted 0 for these two
-        fields) while the untouched-value asserts still passed, isolating
-        the counting guard specifically."""
+        (not partially/substring-rewritten) and never flagged as an H4
+        leak, since the string value as a WHOLE is not a mapping key. For
+        the same reason `unverified_refs` does not count them (#1171)."""
         src = _seed_pack(stack, ALICE, "src-t33", node_count=2, with_edge=False, with_source=False)
         old_n0 = f"{src}-n0"
         composite = f"node:{old_n0}"
@@ -1013,7 +1007,7 @@ class TestReferenceRewriteBoundaries:
 
         out = _fork(stack, principal=ALICE, src_pack_id=src)
         assert out["status"] == "ok", out
-        assert out["unverified_refs"] >= 2
+        assert out["unverified_refs"] == 0, out  # neither holds a whole old id (#1171)
 
         dst = out["pack_id"]
         dst_by_title = {
@@ -2024,10 +2018,9 @@ class TestNestedReferenceValueWithOldId:
         (never silently replaced), invisible to H4 (which, like the
         rewrite rule, only scans top-level string values), and still
         counted once in `unverified_refs`. Reverse-mutation:
-        `_remap_reference_keys`'s `isinstance(value, dict | list)` branch
-        (fork_remap.py) was changed to rewrite any mapping-key string
-        found INSIDE a nested list before falling through to `unverified
-        += 1; continue` -- the nested old id was then silently replaced
+        `_remap_reference_keys` (fork_remap.py) was changed to rewrite any
+        mapping-key string found INSIDE a nested list -- the nested old id
+        was then silently replaced
         with its new id, failing this test's "the nested value is
         untouched, byte for byte" assertion (T33's own nested-list case,
         containing no mapping-key string, would NOT have caught this same
@@ -2042,7 +2035,7 @@ class TestNestedReferenceValueWithOldId:
 
         out = _fork(stack, principal=ALICE, src_pack_id=src)
         assert out["status"] == "ok", out
-        assert out["unverified_refs"] >= 1, out
+        assert out["unverified_refs_by_property"] == {"source_id": 1}, out
 
         dst = out["pack_id"]
         dst_by_title = {

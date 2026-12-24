@@ -189,15 +189,20 @@ def registry_title(row: dict[str, Any]) -> str:
 def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
     """Return the owner flag and the three times that every pack list shows (#504).
 
+    The owner of a fork also gets ``forked_from``, the pack id of the source (#1171). It is only
+    the name: the source can be deleted or private now. Another reader does not get it.
+
     ``ingested_at`` is the last write that put content in. ``updated_at`` is the last change of
     any kind: content in, content out, status, visibility, title or description. The id of the owner is not here,
     because a list also shows public packs of other users.
     """
+    is_owner = row["owner_id"] == user_id
     return {
-        "is_owner": row["owner_id"] == user_id,
+        "is_owner": is_owner,
         "created_at": utc_seconds(row["created_at"]),
         "ingested_at": utc_seconds(row["ingested_at"]),
         "updated_at": utc_seconds(row["updated_at"]),
+        **({"forked_from": row["forked_from"]} if is_owner and row.get("forked_from") else {}),
     }
 
 

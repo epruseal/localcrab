@@ -78,6 +78,7 @@ import contextlib
 import copy
 import logging
 import secrets
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -89,6 +90,7 @@ from opencrab.observability.error_origin import type_or_action
 from opencrab.pack.fork_remap import (
     REFERENCE_KEYS,
     build_mapping,
+    leftover_ids,
     new_salt,
     remap_evidence_ids,
     remap_id,
@@ -150,6 +152,11 @@ FORK_MAX_VERSIONS = 20_000
 
 # Design v7 §5-1 step 8b / §6, verbatim value.
 FORK_MAX_LOSS_RATIO = 0.10
+
+# How many reasons a rejection under that floor gives, and how many property names
+# ``unverified_refs_by_property`` gives (#1171).
+_REJECT_REASONS = 3
+_LEFTOVER_NAMES = 20
 
 # Length budget for the new pack_id (design v7 §3, §13-3): a node id has at
 # most ``NODE_ID_COLUMN_LIMIT`` characters (#1209), and TWO things grow the
@@ -283,6 +290,14 @@ def count_pack_vectors(vec: Any, pack_id: str) -> int | None:
 # ---------------------------------------------------------------------------
 # Small preflight helpers
 # ---------------------------------------------------------------------------
+
+
+def _leftover_view(found: Counter[str]) -> dict[str, Any]:
+    """The old ids that the copy still holds: the number, and the number for each property name (#1171)."""
+    return {
+        "unverified_refs": found.total(),
+        "unverified_refs_by_property": dict(found.most_common(_LEFTOVER_NAMES)),
+    }
 
 
 def _node_id(record: dict[str, Any]) -> str | None:
@@ -560,14 +575,16 @@ def fork_pack(
 
     Reference rewriting (``fork_remap.remap_props``/``remap_vector_metadata``)
     covers exact top-level scalar values under ``fork_remap.REFERENCE_KEYS``
-    only. A reference nested in a dict/list, a composite/non-standard-key
-    string, or a value that already pointed outside the source pack is left
-    untouched and counted in the response's ``unverified_refs`` instead of
-    being (possibly wrongly) rewritten.
+    only. Every other value is left untouched. ``unverified_refs`` counts the
+    values of the copied nodes and edges that are still an old id of the source
+    pack, also inside lists and objects, and ``unverified_refs_by_property``
+    gives the count for each property name (#1171). A composite string and a
+    value that already pointed outside the source pack are not counted.
 
     Returns a dict shaped ``{"status": "ok"|"partial", "pack_id": ...,
     "forked_from": ..., "visibility": "private", "copied": {...}, "skipped":
-    {...}, "errors": {...}, "unverified_refs": ..., "registry_status_observed":
+    {...}, "errors": {...}, "unverified_refs": ...,
+    "unverified_refs_by_property": {...}, "registry_status_observed":
     ..., "registry_transition_confirmed": ...}`` on completion (design §3's
     schema names both statuses under this one shape -- "partial" adds an
     "error" key and reports actual progress so far, it does not shrink to a
@@ -676,7 +693,7 @@ def plan_fork(
         return None
     embeddings.expect("pack", dst)
     return WritePlan(vector, anchor_texts(graph, principal, dst, anchor_properties(
-        dst, *_fork_labels(src, title, description), forked_from=src_pack_id,
+        dst, *_fork_labels(src, title, description), is_fork=True,
     )))
 
 
@@ -1007,13 +1024,17 @@ def _fork_pack_inner(
                 f"({seen_node_types[node_id]!r} and {node_type!r})"
             )
         seen_node_types[node_id] = node_type
-        if not validate_node(space, node_type, props).valid:
-            node_errors.append(f"node {node_id!r} failed grammar validation; skipped (Tier 1)")
+        checked = validate_node(space, node_type, props)
+        if not checked.valid:
+            node_errors.append(
+                f"node {node_id!r} failed grammar validation; skipped (Tier 1): {checked.short_error()}"
+            )
             continue
         try:
             canonicalize_pack_alias(props)
         except ValueError:
             skipped_alias_nodes += 1
+            node_errors.append(f"node {node_id!r} has a pack alias that conflicts with its pack_id; skipped (Tier 1)")
             continue
         # design §18-4: NO `strip_retired_keys` on the node axis, unlike the
         # source and edge sites below. A retired `pack` alias cannot reach
@@ -1092,7 +1113,9 @@ def _fork_pack_inner(
             continue
         grammar = validate_edge(from_space, to_space, relation)
         if not grammar.valid:
-            edge_errors.append(f"edge {from_id!r}->{to_id!r} failed grammar validation; skipped (Tier 1)")
+            edge_errors.append(
+                f"edge {from_id!r}->{to_id!r} failed grammar validation; skipped (Tier 1): {grammar.short_error()}"
+            )
             continue
         # The target graph writer derives these fields from the endpoint
         # arguments and stores them in dedicated identity columns.  They are
@@ -1110,6 +1133,7 @@ def _fork_pack_inner(
             canonicalize_pack_alias(rel_props)
         except ValueError:
             skipped_alias_edges += 1
+            edge_errors.append(f"edge {from_id!r}->{to_id!r} has a pack alias that conflicts with its pack_id; skipped (Tier 1)")
             continue
         # design §18-4: AFTER canonicalize, never before -- the order is the
         # contract. Canonicalize first is what still classifies "truthy
@@ -1159,6 +1183,7 @@ def _fork_pack_inner(
             canonicalize_pack_alias(metadata)
         except ValueError:
             skipped_alias_sources += 1
+            source_errors.append(f"source {source_id!r} has a pack alias that conflicts with its pack_id; skipped (Tier 1)")
             continue
         # design §18-4: same order contract and same counter as the edge site.
         metadata_before = len(metadata)
@@ -1239,6 +1264,10 @@ def _fork_pack_inner(
     if vcol is not None:
         # General content that refers to a version row gets the id of the copied row.
         mapping.update(vcol.mapping)
+    # Every id of the source pack, also of the rows that are not copied. ``leftover_ids`` counts these.
+    old_ids = {*mapping, *map(_node_id, nodes), *map(_source_id, sources)}
+    if vcol is not None:
+        old_ids |= vcol.owned_nodes | vcol.owned_sources
     # The graph nodes of the copy. ``mapping`` also has ids that are only sources.
     copied_nodes = surviving_node_ids | (set(vcol.targets) | set(vcol.revisions) if vcol is not None else set())
 
@@ -1490,25 +1519,31 @@ def _fork_pack_inner(
     requested_slug = _requested_slug(src_pack_id, new_pack_id)
 
     # ---------------- §5-1 step 8b: completeness floor per axis ----------------
-    def _check_floor(name: str, total: int, dropped: int) -> None:
+    def _check_floor(name: str, total: int, dropped: int, reasons: list[str]) -> None:
         if total == 0:
             return
         if dropped / total > FORK_MAX_LOSS_RATIO:
+            # The first reasons only: the list can have a line for every row of the pack (#1171).
+            first = "; ".join(reason.replace("; skipped (Tier 1)", "") for reason in reasons[:_REJECT_REASONS])
             raise _reject(
                 f"fork rejected: {name} loss ratio {dropped}/{total} exceeds the "
-                f"{FORK_MAX_LOSS_RATIO:.0%} completeness floor"
+                f"{FORK_MAX_LOSS_RATIO:.0%} completeness floor" + (f". Not copied: {first}" if first else "")
             )
 
     nodes_dropped = len(nodes) - len(surviving_nodes_by_id) - src_anchor_seen
     nodes_dropped = max(nodes_dropped, 0)
-    _check_floor("node", len(nodes), nodes_dropped)
-    _check_floor("edge", len(edges), len(edges) - len(surviving_edges))
-    _check_floor("source", len(sources), len(sources) - len(surviving_sources))
+    _check_floor("node", len(nodes), nodes_dropped, node_errors)
+    _check_floor("edge", len(edges), len(edges) - len(surviving_edges), edge_errors)
+    _check_floor("source", len(sources), len(sources) - len(surviving_sources), source_errors)
     vectors_dropped = (
         skipped_vector_orphans + skipped_vector_mistagged
         + skipped_vector_invalid + skipped_vector_batch_invalid
     )
-    _check_floor("vector", len(exported_vectors), vectors_dropped)
+    _check_floor("vector", len(exported_vectors), vectors_dropped, [
+        *([f"{skipped_vector_orphans} vectors without a copied node or source"] if skipped_vector_orphans else []),
+        *([f"{skipped_vector_mistagged} vectors with another pack_id"] if skipped_vector_mistagged else []),
+        *vector_errors,
+    ])
 
     # design §18-4 contract 3: exactly once, AFTER all four completeness
     # floors and BEFORE the reservation below. After the floors because a run
@@ -1782,7 +1817,7 @@ def _fork_pack_inner(
     # registry row (design §6-1). Every Tier 2 failure demotes instead.
     # =====================================================================
     tier2_failure: str | None = None
-    unverified_refs_total = 0
+    unverified_refs: Counter[str] = Counter()
     # Declared here (before the anchor write can fail) rather than beside
     # each write-phase loop below: design §3's response schema is ONE shape
     # for both "ok" and "partial" ("status": "ok"|"partial" sharing the same
@@ -1924,7 +1959,7 @@ def _fork_pack_inner(
                 "sources": demote_source_errors,
                 "vectors": vector_errors,
             },
-            "unverified_refs": unverified_refs_total,
+            **_leftover_view(unverified_refs),
             # Design §12-1-2: what the registry was OBSERVED to be at the
             # moment of this call, not a promise about what it is now -- a
             # concurrent actor can still move it after this read. "observed"
@@ -1949,7 +1984,7 @@ def _fork_pack_inner(
         anchor_receipt = builder.add_node(
             space="resource", node_type="Dataset", node_id=dst_anchor,
             properties=anchor_properties(
-                dst, *_fork_labels(src, title, description), forked_from=src_pack_id,
+                dst, *_fork_labels(src, title, description), is_fork=True,
             ),
             pack_id=dst, pack_anchor=True, **incarnation_kw,
         )
@@ -1978,15 +2013,13 @@ def _fork_pack_inner(
                 except Exception:  # noqa: BLE001 -- the next query rebuilds the cache.
                     pass
             if tier2_failure is None:
-                unverified_refs_total += vcol.unverified
+                unverified_refs.update(vfork.leftover_references(vcol, old_ids))
 
         # step 14: nodes.
         for old_id in surviving_node_ids if tier2_failure is None else ():
             record = surviving_nodes_by_id[old_id]
             new_id = mapping[old_id]
-            props, unverified = remap_props(
-                record["props"], mapping, src_pack=src_pack_id, dst_pack=dst,
-            )
+            props = remap_props(record["props"], mapping, src_pack=src_pack_id, dst_pack=dst)
             props["id"] = new_id
             node_type = seen_node_types[old_id]
             receipt = builder.add_node(
@@ -1998,7 +2031,7 @@ def _fork_pack_inner(
                 tier2_failure = f"node {old_id!r} -> {new_id!r} write failed"
                 break
             written_nodes += 1
-            unverified_refs_total += unverified
+            unverified_refs.update(leftover_ids(props, old_ids, old_id))
 
         # step 15: edges (only if node writes fully succeeded).
         if tier2_failure is None:
@@ -2007,7 +2040,7 @@ def _fork_pack_inner(
                 to_id = _node_id({"props": record.get("target_props") or {}})
                 new_from = mapping[from_id]
                 new_to = mapping[to_id]
-                rel_props, unverified = remap_props(
+                rel_props = remap_props(
                     record.get("rel_props") or {}, mapping, src_pack=src_pack_id, dst_pack=dst,
                 )
                 # add_edge takes (from_space, to_space), NOT node types --
@@ -2021,8 +2054,7 @@ def _fork_pack_inner(
                 from_space = (record.get("source_props") or {}).get("space")
                 to_space = (record.get("target_props") or {}).get("space")
                 if causal.is_causal(from_space, record["relation"], to_space):
-                    rel_props, not_copied = remap_evidence_ids(rel_props, mapping, copied_nodes)
-                    unverified += not_copied
+                    rel_props = remap_evidence_ids(rel_props, mapping, copied_nodes)
                 receipt = builder.add_edge(
                     from_space, new_from, record["relation"],
                     to_space, new_to,
@@ -2033,14 +2065,14 @@ def _fork_pack_inner(
                     tier2_failure = f"edge {from_id!r}->{to_id!r} write failed"
                     break
                 written_edges += 1
-                unverified_refs_total += unverified
+                unverified_refs.update(leftover_ids(rel_props, old_ids))
 
         # step 16: sources.
         if tier2_failure is None:
             for record in surviving_sources:
                 old_id = _source_id(record)
                 new_id = mapping[old_id]
-                meta, unverified = remap_props(
+                meta = remap_props(
                     record.get("metadata") or {}, mapping, src_pack=src_pack_id, dst_pack=dst,
                 )
                 text, source_state, state_failure = source_prepared[old_id]
@@ -2066,19 +2098,16 @@ def _fork_pack_inner(
                     break
                 written_sources += 1
                 imported_source_payload.append({"source_id": old_id})
-                unverified_refs_total += unverified
 
         # step 17: vectors -- one raw import_vectors batch, no re-embedding.
         if tier2_failure is None and import_batch:
             records = []
-            vector_meta_unverified = 0
             for rec in import_batch:
                 new_id = mapping[rec["id"]]
-                meta, unverified = remap_vector_metadata(
+                meta = remap_vector_metadata(
                     rec.get("metadata") or {}, mapping,
                     src_pack=src_pack_id, dst_pack=dst, owner_id=owner_id,
                 )
-                vector_meta_unverified += unverified
                 new_rec = dict(rec)
                 new_rec["id"] = new_id
                 new_rec["metadata"] = meta
@@ -2118,15 +2147,6 @@ def _fork_pack_inner(
                 else:
                     written_vectors = len(records)
                     imported_vector_payload = [{"id": r["id"]} for r in records]
-                    # Only counted once the whole batch actually landed --
-                    # matches the node/edge/source loops above, which likewise
-                    # fold a record's own `unverified` count into the total
-                    # only past its own `_fork_leg_ok` check. A batch that
-                    # Tier-2-fails here is reported via `_demote()` instead,
-                    # whose `unverified_refs_total` correctly excludes it: an
-                    # unwritten record's residual-reference count would
-                    # misdescribe content that never made it into `copied`.
-                    unverified_refs_total += vector_meta_unverified
 
         # step 18: H4 post-write verification (design §5-4 step 18, §4-A
         # predicates 1-2) -- re-read the copy just written and confirm no
@@ -2248,7 +2268,7 @@ def _fork_pack_inner(
                 "sources": source_errors,
                 "vectors": vector_errors,
             },
-            "unverified_refs": unverified_refs_total,
+            **_leftover_view(unverified_refs),
             "registry_status_observed": "ready",
             "registry_transition_confirmed": True,
         }

@@ -15,12 +15,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections import Counter
+from collections.abc import Container
 from dataclasses import dataclass, field
 from typing import Any
 
-from opencrab.grammar import causal
 from opencrab.grammar.validator import validate_node
-from opencrab.pack.fork_remap import REFERENCE_KEYS, remap_evidence_ids, remap_id
+from opencrab.pack.fork_remap import leftover_ids, remap_id
 from opencrab.pack.ownership import record_pack_write
 from opencrab.versions import identity as vid
 from opencrab.versions import owned
@@ -112,7 +113,6 @@ class Collected:
     mapping: dict[str, str] = field(default_factory=dict)
     groups: list[list[str]] = field(default_factory=list)
     vectors: dict[str, list[float]] = field(default_factory=dict)
-    unverified: int = 0
 
     @property
     def new_revisions(self) -> set[str]:
@@ -213,17 +213,16 @@ def collect_owned(conn: Any, pack_id: str, pack_rows: dict[str, set]) -> Collect
                      revisions=revisions, owned_nodes=set(pack_rows["nodes"]), owned_sources=set(pack_rows["sources"]))
 
 
-def _reference_count(props: dict[str, Any]) -> int:
-    return sum(1 for key in REFERENCE_KEYS if key in props)
-
-
-def _evidence_count(col: Collected, rev: Revision, relation: str, to_old: str, eprops: dict[str, Any]) -> int:
-    """개정본의 인과 엣지가 적은 근거 id의 수(#1091). 개정본의 엣지는 바꾸지 않고 베끼므로 모두 확인하지 못한 것이다."""
-    to_target = to_old if to_old in col.targets else col.copies[col.revisions[to_old].version_old].target_old
-    from_space = col.targets[col.copies[rev.version_old].target_old].space
-    if not causal.is_causal(from_space, relation, col.targets[to_target].space):
-        return 0
-    return remap_evidence_ids(eprops, {}, set())[1]
+def leftover_references(col: Collected, old_ids: Container[str]) -> Counter[str]:
+    """복사한 대상, 개정본과 그 엣지에 남은 옛 id의 수. 판본의 속성은 바꾸지 않고 베낀다."""
+    found: Counter[str] = Counter()
+    for target in col.targets.values():
+        found.update(leftover_ids(target.props, old_ids, target.old))
+    for rev in col.revisions.values():
+        found.update(leftover_ids(rev.props, old_ids, col.copies[rev.version_old].target_old))
+        for _relation, _to_old, eprops in rev.edges:
+            found.update(leftover_ids(eprops, old_ids))
+    return found
 
 
 def remap(col: Collected, salt: str) -> None:
@@ -234,7 +233,6 @@ def remap(col: Collected, salt: str) -> None:
             raise VersionForkError(TOO_LONG, f"a logical target id is {len(target.new)} characters after the fork "
                                              f"remap, past the {vid.LOGICAL_ID_LIMIT}-character limit")
         col.mapping[target.old] = target.new
-        col.unverified += _reference_count(target.props)
     for copy in col.copies.values():
         copy.new = vid.version_id(col.targets[copy.target_old].new, copy.jurisdiction, copy.source_key,
                                   copy.parallel_key, copy.version_key)
@@ -255,10 +253,12 @@ def remap(col: Collected, salt: str) -> None:
             else:
                 raise _unresolved("a revision edge points to a revision that is not a current state")
             edges.append((relation, to_new, eprops))
-            col.unverified += _reference_count(eprops) + _evidence_count(col, rev, relation, to_old, eprops)
         # 개정본의 공간은 논리 대상의 공간이다. 일반 노드와 같은 검사를 쓰기 전에 한다(#1088).
-        if not validate_node(col.targets[col.copies[rev.version_old].target_old].space, rev.node_type, rev.props).valid:
-            raise VersionForkError(INVALID_NODE, "a revision has a node type or properties that the grammar rejects")
+        target = col.targets[col.copies[rev.version_old].target_old]
+        checked = validate_node(target.space, rev.node_type, rev.props)
+        if not checked.valid:
+            raise VersionForkError(INVALID_NODE, f"the grammar rejects a revision of {target.old!r}: "
+                                                 f"{checked.short_error()}")
         body, chunks = rev.texts[0], rev.texts[1:]
         cdigest = vid.content_digest(rev.node_type, rev.props, body, chunks, edges)
         new_cid = vid.content_id(col.copies[rev.version_old].new, cdigest)
@@ -267,7 +267,6 @@ def remap(col: Collected, salt: str) -> None:
                                     content_digest=cdigest, content_id=new_cid)
         col.mapping[cid] = new_cid
         col.mapping.update(zip(rev.sources_old, rev.content.source_ids(), strict=True))
-        col.unverified += _reference_count(rev.props)
         return new_cid
 
     for cid in sorted(col.revisions):

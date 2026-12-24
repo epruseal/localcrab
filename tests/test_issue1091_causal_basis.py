@@ -361,7 +361,7 @@ def _edges_of(forked, relation):
 
 @pytest.mark.parametrize("layout", ["single", "five"])
 def test_a_fork_points_to_its_own_evidence(layout, tmp_path, monkeypatch):
-    """사본의 노드로 있는 id만 바꾼다. 원문만 있는 id와 팩 밖의 id는 그대로 두고 센다."""
+    """사본의 노드로 있는 id만 바꾼다. 원문만 있는 id와 팩 밖의 id는 그대로 두고, 이 팩의 옛 id만 센다(#1171)."""
     only_text = "t" * (SOURCE_NODE_ID_BUDGET + 1)  # 이보다 긴 id의 원문은 노드가 되지 않는다(#74)
     forked = World(layout, tmp_path, monkeypatch).open()
     named = _item("named", "concept")
@@ -376,7 +376,9 @@ def test_a_fork_points_to_its_own_evidence(layout, tmp_path, monkeypatch):
     after = forked.call("pack_fork", pack_id=A, title="after")
     forked.close()
     assert (before["status"], after["status"]) == ("ok", "ok"), (before, after)
-    assert after["unverified_refs"] - before["unverified_refs"] == 3, (before, after)
+    # 노드와 predicts 엣지의 "ev" 둘은 늘 남는다. 더한 엣지에서는 원문만 있는 id와 목록이 아닌 "ev"가 남는다.
+    assert before["unverified_refs_by_property"] == {"evidence_ids": 2}, before
+    assert after["unverified_refs_by_property"] == {"evidence_ids": 4}, after
     assert forked.run("graph", "SELECT 1 FROM graph_nodes WHERE node_id = ?", (only_text,)) == []
     first, second, *copied = _edges_of(forked, "raises")
     assert (first["evidence_ids"], second["evidence_ids"]) == (["ev", only_text, "elsewhere"], "ev")
@@ -400,7 +402,7 @@ def test_a_fork_that_keeps_an_old_evidence_id_is_not_ready(tmp_path, monkeypatch
 
     forked = World("single", tmp_path, monkeypatch).open()
     forked.call("pack_create", title=A, pack_id=A, nodes=NODES, edges=[_body("lever", "raises", "outcome", "o-0", **BOTH)])
-    monkeypatch.setattr(fork_mod, "remap_evidence_ids", lambda props, _mapping, _nodes: (dict(props), 0))
+    monkeypatch.setattr(fork_mod, "remap_evidence_ids", lambda props, _mapping, _nodes: dict(props))
     with principal_scope(forked.principal):
         answer = pack_fork(pack_id=A, title="fork")
     forked.close()
@@ -408,14 +410,13 @@ def test_a_fork_that_keeps_an_old_evidence_id_is_not_ready(tmp_path, monkeypatch
     assert "evidence_ids has" in json.dumps(answer)
 
 
-@pytest.mark.parametrize("value,want,unverified", [
-    (["a", "b"], ["a~1", "b~1"], 0), (["a", "x", "s"], ["a~1", "x", "s"], 2), ([], [], 0),
-    (["a", 3], ["a", 3], 1), (["a", ""], ["a", ""], 1),
-    ("a", "a", 1), ("", "", 0), (None, None, 0),
+@pytest.mark.parametrize("value,want", [
+    (["a", "b"], ["a~1", "b~1"]), (["a", "x", "s"], ["a~1", "x", "s"]), ([], []),
+    (["a", 3], ["a", 3]), (["a", ""], ["a", ""]), ("a", "a"), ("", ""), (None, None),
 ])
-def test_a_fork_rewrites_each_id_of_a_copied_node(value, want, unverified):
+def test_a_fork_rewrites_each_id_of_a_copied_node(value, want):
     got = remap_evidence_ids({"evidence_ids": value}, {"a": "a~1", "b": "b~1", "s": "s~1"}, {"a", "b"})
-    assert got == ({"evidence_ids": want}, unverified)
+    assert got == {"evidence_ids": want}
 
 
 # ───────────────────── 판본 ─────────────────────
@@ -489,16 +490,14 @@ def test_a_versions_file_that_the_load_refuses_adds_nothing(tmp_path, lines):
     assert _grade(tmp_path, [_node("l", "lever")], [])["causal_edges"] == []
 
 
-def test_a_fork_counts_the_evidence_of_a_revision(versioned):
+def test_a_fork_counts_the_old_ids_of_a_revision(versioned):
     env = versioned
     env.record(batch(_concept("a", _influences("b", evidence_ids=["ev", "gone"])), _concept("b")))
     first = fork(env, PACK)
+    assert first["unverified_refs_by_property"] == {"evidence_ids": 1}, first
     env.record(batch(_concept("c", _influences("b")), _concept("d", {
-        "relation": "related_to", "to_id": "b", "properties": {"evidence_ids": ["ev"]}})))
-    second = fork(env, PACK)
-    assert first["unverified_refs"] == second["unverified_refs"] == 2
-    env.record(batch(_concept("e", _influences("b", evidence_ids=["ev", 3]))))
-    assert fork(env, PACK)["unverified_refs"] == 3
+        "relation": "related_to", "to_id": "b", "properties": {"evidence_ids": ["ev"], "of": {"at": "a"}}})))
+    assert fork(env, PACK)["unverified_refs_by_property"] == {"evidence_ids": 2, "of": 1}
 
 
 # ───────────────────── 그대로인 것 ─────────────────────

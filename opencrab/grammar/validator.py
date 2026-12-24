@@ -114,6 +114,10 @@ class ValidationResult:
     error: str | None = None
     reason: tuple[str, str, str, str] | None = None
 
+    def short_error(self) -> str:
+        """The first sentence of the error, without the list of the allowed values."""
+        return (self.error or "Validation failed").split(". ")[0].rstrip(".")[:200]
+
     def raise_if_invalid(self) -> None:
         if not self.valid:
             raise ValueError(self.error or "Validation failed")
