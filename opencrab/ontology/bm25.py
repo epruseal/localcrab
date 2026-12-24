@@ -347,39 +347,13 @@ class BM25Index:
             the place of another hit.
         """
         scored = self._scored(query, spaces, pack_ids, exclude_prefix)
-        return [self._hit(i, score) for i, score, _pid in scored[:limit]]
-
-    def search_per_pack(
-        self,
-        query: str,
-        spaces: list[str] | None = None,
-        limit: int = 10,
-        *,
-        pack_ids: list[str],
-        exclude_prefix: str | None = None,
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Return the top ``limit`` hits of each requested pack (#781).
-
-        One call scores every requested pack with the statistics of all of
-        them, as ``search`` with the same ``pack_ids`` does, and cuts the list
-        of each pack. A pack without a hit is absent. ``limit`` slices each
-        pack's list as ``search`` slices its one list.
-        """
-        groups: dict[str, list[tuple[int, float]]] = {}
-        for i, score, pid in self._scored(query, spaces, pack_ids, exclude_prefix):
-            groups.setdefault(pid, []).append((i, score))
-        out: dict[str, list[dict[str, Any]]] = {}
-        for pid, scored in groups.items():
-            hits = [self._hit(i, score) for i, score in scored[:limit]]
-            if hits:
-                out[pid] = hits
-        return out
+        return [self._hit(i, score) for i, score in scored[:limit]]
 
     def _scored(
         self, query: str, spaces: list[str] | None, pack_ids: list[str],
         exclude_prefix: str | None = None,
-    ) -> list[tuple[int, float, str]]:
-        """``(position, score, pack)`` of each match, best first, ties by position."""
+    ) -> list[tuple[int, float]]:
+        """``(position, score)`` of each match, best first, ties by position."""
         q_tokens, forms = _query_terms(query)
         if not q_tokens or not self._docs:
             return []
@@ -396,7 +370,7 @@ class BM25Index:
         n_docs = 0
         total_len = 0
         df: Counter[str] = Counter()
-        candidates: list[tuple[int, str, dict[str, int], int]] = []
+        candidates: list[tuple[int, dict[str, int], int]] = []
 
         # #411: walk only the documents of the requested packs. The bucket is
         # a build-time snapshot, so each candidate's pack is re-checked with
@@ -420,18 +394,18 @@ class BM25Index:
                 if tf and not (spaces and doc.get("space") not in spaces):
                     if exclude_prefix is not None and str(doc.get("node_id") or "").startswith(exclude_prefix):
                         continue
-                    candidates.append((i, pack_id, tf, len(toks)))
+                    candidates.append((i, tf, len(toks)))
 
         if not n_docs:
             return []
         avgdl = total_len / n_docs
         idf = query_idf(n_docs, df, forms)
         slots = name_slots(forms)
-        scores: list[tuple[int, float, str]] = []
-        for i, pack_id, tf, dl in candidates:
+        scores: list[tuple[int, float]] = []
+        for i, tf, dl in candidates:
             score = bm25_score(q_tokens, tf, idf, dl, avgdl, slots)
             if score > 0:
-                scores.append((i, score, pack_id))
+                scores.append((i, score))
 
         # Ties keep ascending document position, as the old stable
         # reverse-sort over a position-ordered scan did.

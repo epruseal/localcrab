@@ -32,7 +32,6 @@ FALLBACK = "pruned search fell back"
 def _no_latency_warning(monkeypatch):
     """Keep wall-clock time out of the `warnings == []` assertions of this file."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
 
 
 @pytest.fixture
@@ -70,9 +69,8 @@ def _store(tmp_path, name="doc.db") -> LocalSQLDocStore:
     return store
 
 
-def _search(store, q, packs, spaces=None, limit=10, per_pack=False):
-    result = store.node_bm25_search(q, pack_ids=packs, spaces=spaces, limit=limit,
-                                    per_pack=per_pack)
+def _search(store, q, packs, spaces=None, limit=10):
+    result = store.node_bm25_search(q, pack_ids=packs, spaces=spaces, limit=limit)
     assert result is not None
     return result
 
@@ -87,12 +85,6 @@ def _oracle(store, q, packs, spaces=None, limit=10):
     nodes = store.list_nodes(limit=10**9)
     index = BM25Index.build(nodes, max_text_chars=bm25_mod.max_text_chars_setting())
     return index.search(q, spaces=spaces, limit=limit, pack_ids=packs)
-
-
-def _oracle_per_pack(store, q, packs, spaces=None, limit=10):
-    nodes = store.list_nodes(limit=10**9)
-    index = BM25Index.build(nodes, max_text_chars=bm25_mod.max_text_chars_setting())
-    return index.search_per_pack(q, spaces=spaces, limit=limit, pack_ids=packs)
 
 
 def _shape(hits):
@@ -155,15 +147,6 @@ def test_pruned_path_equals_full_scan_and_memory_oracle(tmp_path, monkeypatch, f
                     want = _oracle(store, q, scope, spaces, limit)
                     assert _shape(got) == _shape(full) == _shape(want), (q, scope, spaces, limit)
                     assert warnings == []
-            for limit in (1, 3, 50):
-                per, _ = _search(store, q, scope, None, limit, per_pack=True)
-                per_full, _ = _full(store, monkeypatch, q, scope, None, limit, per_pack=True)
-                assert {p: _shape(h) for p, h in per.items()} == \
-                    {p: _shape(h) for p, h in per_full.items()}, (q, scope, limit)
-                # #781: per-pack mode scores with the statistics of the whole call.
-                want_per = _oracle_per_pack(store, q, scope, None, limit)
-                for pid in scope:
-                    assert _shape(per.get(pid, [])) == _shape(want_per.get(pid, []))
     assert forced["select"] > 0
     assert FALLBACK not in caplog.text
 
@@ -360,9 +343,9 @@ def test_match_count_mismatch_falls_back(tmp_path, monkeypatch, forced, caplog):
     full, _ = _full(store, monkeypatch, q, ["pa"], limit=10)
     real_match = prune._match_docs
 
-    def wrong_df(*a):
+    def wrong_df(*a, **k):
         *head, df_term = a
-        return real_match(*head, df_term + 1)
+        return real_match(*head, df_term + 1, **k)
 
     monkeypatch.setattr(prune, "_match_docs", wrong_df)
     got, _ = _search(store, q, ["pa"], limit=10)
@@ -455,13 +438,12 @@ def test_row_check_falls_back_without_retokenising(tmp_path, monkeypatch, forced
 
 def test_eligibility_rules():
     idf = {"t": 1.0}
-    assert prune.eligible(3, prune.FULL_SCAN_CF_MAX + 1, False, 10, idf)
-    assert not prune.eligible(3, prune.FULL_SCAN_CF_MAX, False, 10, idf)
-    assert prune.eligible(3, 0, True, 10, idf)
-    assert not prune.eligible(3, 10**9, False, 0, idf)
-    assert not prune.eligible(prune.PRUNE_MAX_TERMS + 1, 10**9, False, 10, idf)
+    assert prune.eligible(3, prune.FULL_SCAN_CF_MAX + 1, 10, idf)
+    assert not prune.eligible(3, prune.FULL_SCAN_CF_MAX, 10, idf)
+    assert not prune.eligible(3, 10**9, 0, idf)
+    assert not prune.eligible(prune.PRUNE_MAX_TERMS + 1, 10**9, 10, idf)
     # A computed idf of 0 (huge document counts) breaks the strict upper bound.
-    assert not prune.eligible(3, 10**9, False, 10, {"t": 1.0, "u": 0.0})
+    assert not prune.eligible(3, 10**9, 10, {"t": 1.0, "u": 0.0})
 
 
 def test_switch_off_skips_the_pruned_path(tmp_path, monkeypatch, forced):

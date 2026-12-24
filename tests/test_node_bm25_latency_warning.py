@@ -23,14 +23,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 LEG_TEXT = "BM25 latency over budget: the search took longer than 500 ms"
-PROBE_TEXT = "BM25 latency over budget: the search took longer than 2000 ms"
 
 
-def test_budgets_follow_the_latency_requirement():
-    """docs/issue-542-search-baseline.md 4.3: BM25 leg 500 ms. The auto request gets 2500 ms
-    and the probe leaves the leg budget of the query that follows it."""
+def test_the_budget_follows_the_latency_requirement():
+    """docs/issue-542-search-baseline.md 4.3: BM25 leg 500 ms."""
     assert nbm.LEG_BUDGET_MS == 500.0
-    assert nbm.PROBE_BUDGET_MS + nbm.LEG_BUDGET_MS == 2500.0
 
 
 def test_slow_search_names_the_budget(tmp_path, monkeypatch):
@@ -42,7 +39,6 @@ def test_slow_search_names_the_budget(tmp_path, monkeypatch):
     _hits, warnings = _search(store, common, ["pa"], limit=10)
     assert warnings == []
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", -1.0)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", -1.0)
     hits, warnings = _search(store, common, ["pa"], limit=10)
     assert warnings == ["BM25 latency over budget: the search took longer than -1 ms"]
     # The hits equal the hits of a search that is fast enough.
@@ -55,11 +51,6 @@ def test_slow_search_names_the_budget(tmp_path, monkeypatch):
     # A query term that is not in the index, or a scope without documents, too.
     assert len(_search(store, "qzxnotindexed", ["pa"], limit=10)[1]) == 1
     assert len(_search(store, common, ["no-such-pack"], limit=10)[1]) == 1
-    # The per-pack probe reads its own budget.
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 10**9)
-    assert _search(store, common, ["pa"], limit=10, per_pack=True)[1] == []
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", -1.0)
-    assert len(_search(store, common, ["pa"], limit=10, per_pack=True)[1]) == 1
 
 
 def test_the_warning_does_not_follow_the_common_term_rule(tmp_path, monkeypatch):
@@ -70,14 +61,12 @@ def test_the_warning_does_not_follow_the_common_term_rule(tmp_path, monkeypatch)
     store = _store(tmp_path)
     _skewed(store)
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", -1.0)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", -1.0)
     seen = set()
     for bound in (200, 150, 149):
         monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", bound)
-        for per_pack in (False, True):
-            _hits, warnings = _search(store, "qxrare", ["pa"], limit=10, per_pack=per_pack)
-            assert len(warnings) == 1
-            seen.add(warnings[0])
+        _hits, warnings = _search(store, "qxrare", ["pa"], limit=10)
+        assert len(warnings) == 1
+        seen.add(warnings[0])
     assert seen == {"BM25 latency over budget: the search took longer than -1 ms"}
 
 
@@ -91,7 +80,7 @@ class _Clock:
         return next(self._reads)
 
 
-def _timed_search(monkeypatch, ms, *, per_pack=False, earlier=()):
+def _timed_search(monkeypatch, ms, *, earlier=()):
     """``nbm.search`` with a body that takes ``ms``."""
 
     def body(conn, row_to_node, question, **kwargs):
@@ -99,30 +88,25 @@ def _timed_search(monkeypatch, ms, *, per_pack=False, earlier=()):
 
     monkeypatch.setattr(nbm, "_search", body)
     monkeypatch.setattr(nbm, "time", SimpleNamespace(perf_counter=_Clock(ms).perf_counter))
-    return nbm.search(None, None, "q", pack_ids=["pa"], spaces=None, limit=1,
-                      per_pack=per_pack)[1]
+    return nbm.search(None, None, "q", pack_ids=["pa"], spaces=None, limit=1)[1]
 
 
 def test_the_warning_needs_only_a_time_over_the_budget(monkeypatch):
     assert _timed_search(monkeypatch, 500) == []  # the budget itself is within it
     assert _timed_search(monkeypatch, 501) == [LEG_TEXT]
-    assert _timed_search(monkeypatch, 2000, per_pack=True) == []
-    assert _timed_search(monkeypatch, 2001, per_pack=True) == [PROBE_TEXT]
 
 
 def test_the_warning_text_has_no_elapsed_time(monkeypatch):
     """#827: the response budget measures the response, so the text must not grow or
     shrink with the clock. Two slow searches give the same text."""
     assert _timed_search(monkeypatch, 501) == _timed_search(monkeypatch, 99_999) == [LEG_TEXT]
-    assert _timed_search(monkeypatch, 2001, per_pack=True) == \
-        _timed_search(monkeypatch, 123_456, per_pack=True) == [PROBE_TEXT]
 
 
 def test_the_server_log_keeps_the_elapsed_time(monkeypatch, caplog):
     with caplog.at_level(logging.INFO, logger=nbm.__name__):
         _timed_search(monkeypatch, 750)
     assert [r.getMessage() for r in caplog.records] == [
-        "node BM25 search over budget: 750 ms against 500 ms (per_pack=False)"]
+        "node BM25 search over budget: 750 ms against 500 ms"]
 
 
 def test_the_warning_follows_the_earlier_warnings(monkeypatch):

@@ -2,8 +2,8 @@
 
 Design: docs/issue-814-fts-scope-stats.md. A source outside the call's
 ``pack_ids`` (for example another user's private pack) must not change the
-results, the order or the scores of the FTS leg (``keyword_search``,
-``keyword_search_per_pack``) or the pack that ``auto_pack`` prefers.
+results, the order or the scores of the FTS leg (``keyword_search``) or the
+pack that ``auto_pack`` prefers.
 
 The oracle tokenizes the corpus in Python. The corpus uses only lower-case
 ASCII words, words joined by ``_`` and Hangul words, so a split on every
@@ -108,10 +108,6 @@ def _shape(hits):
     return [(h["source_id"], h["node_id"], h["score"], h["text"], h["metadata"]) for h in hits]
 
 
-def _per_shape(per):
-    return {pid: _shape(hits) for pid, hits in per.items()}
-
-
 # ---------------------------------------------------------------------------
 # Oracle
 # ---------------------------------------------------------------------------
@@ -160,7 +156,7 @@ def _oracle(rows, question, pack_ids, spaces=None):
 
 
 # ---------------------------------------------------------------------------
-# keyword_search and keyword_search_per_pack
+# keyword_search
 # ---------------------------------------------------------------------------
 
 
@@ -191,34 +187,6 @@ def test_keyword_search_ignores_an_out_of_scope_pack(twins):
                     assert _shape(got) == _shape(want), (q, scope, spaces, limit)
                     compared += len(got)
     assert compared > 0
-
-
-def test_per_pack_ignores_an_out_of_scope_pack(twins):
-    with_secret, without, _base = twins
-    for q in _QUESTIONS:
-        for scope in _SCOPES:
-            for spaces in (None, ["s2"]):
-                for limit in (1, 4, 500):
-                    got = with_secret.keyword_search_per_pack(
-                        q, pack_ids=scope, per_pack_limit=limit, spaces=spaces)
-                    want = without.keyword_search_per_pack(
-                        q, pack_ids=scope, per_pack_limit=limit, spaces=spaces)
-                    assert _per_shape(got) == _per_shape(want), (q, scope, spaces, limit)
-
-
-def test_per_pack_uses_the_statistics_of_the_whole_call(twins):
-    """#781 rule: one statistic for every pack of the call, cut per pack."""
-    with_secret, _without, _base = twins
-    for q in _QUESTIONS:
-        per = with_secret.keyword_search_per_pack(q, pack_ids=["pa", "pb"], per_pack_limit=5)
-        joint = with_secret.keyword_search(q, pack_ids=["pa", "pb"], limit=500)
-        want = {}
-        for pid in ("pa", "pb"):
-            hits = [h for h in joint if h["metadata"]["pack_id"] == pid][:5]
-            if hits:
-                want[pid] = hits
-        assert _per_shape(per) == _per_shape(want), q
-        assert list(per) == sorted(per), q
 
 
 def test_spaces_filter_results_but_not_statistics(twins):
@@ -275,23 +243,17 @@ def test_equal_scores_keep_rowid_order_with_and_without_an_out_of_scope_row(tmp_
         assert _shape(got) == _shape(want), limit
     assert [h["source_id"] for h in plain.keyword_search("alpha", pack_ids=["pa", "pb"])] == \
         ["t0", "t1"]
-    per_got = extra.keyword_search_per_pack("alpha", pack_ids=["pa", "pb"], per_pack_limit=1)
-    per_want = plain.keyword_search_per_pack("alpha", pack_ids=["pa", "pb"], per_pack_limit=1)
-    assert _per_shape(per_got) == _per_shape(per_want)
 
 
 def test_scope_without_rows_and_empty_tables(tmp_path):
     store = _store(tmp_path / "doc.db")
     # A new table: the FTS5 averages record is empty.
     assert store.keyword_search("alpha", pack_ids=["pa"]) == []
-    assert store.keyword_search_per_pack("alpha", pack_ids=["pa"], per_pack_limit=3) == {}
     _fill(store, [("a", "alpha beta", {"pack_id": "pa"})])
     assert store.keyword_search("alpha", pack_ids=["nothing"]) == []
-    assert store.keyword_search_per_pack("alpha", pack_ids=["nothing"], per_pack_limit=3) == {}
     # Every row deleted: the averages record holds zeros.
     assert store.delete_sources_with_state(["a"]) == 1
     assert store.keyword_search("alpha", pack_ids=["pa"]) == []
-    assert store.keyword_search_per_pack("alpha", pack_ids=["pa"], per_pack_limit=3) == {}
 
 
 def test_terms_only_outside_the_scope_add_nothing(tmp_path):
@@ -341,8 +303,6 @@ def test_missing_docsize_row_is_an_error(tmp_path):
         conn.execute("DELETE FROM doc_sources_fts_docsize WHERE id = ?", (rowid,))
     with pytest.raises(RuntimeError, match="docsize"):
         store.keyword_search("beta", pack_ids=["pa"])
-    with pytest.raises(RuntimeError, match="docsize"):
-        store.keyword_search_per_pack("beta", pack_ids=["pa"], per_pack_limit=3)
 
 
 def test_missing_docsize_rows_inside_a_caller_transaction_are_an_error(tmp_path):
@@ -374,8 +334,6 @@ def test_pack_id_that_is_not_utf8_outside_the_scope(tmp_path):
     for scope in (["pa"], ["pa", "pb"]):
         assert _shape(store.keyword_search("alpha", pack_ids=scope, limit=50)) == \
             _shape(plain.keyword_search("alpha", pack_ids=scope, limit=50)), scope
-        assert _per_shape(store.keyword_search_per_pack("alpha", pack_ids=scope, per_pack_limit=5)) \
-            == _per_shape(plain.keyword_search_per_pack("alpha", pack_ids=scope, per_pack_limit=5))
 
 
 def test_row_map_matches_the_sql_join():
@@ -463,11 +421,6 @@ def test_an_open_cursor_does_not_pin_the_search_snapshot(tmp_path, caplog, write
                 got = store.keyword_search("alpha", pack_ids=scope, limit=50)
                 want = fresh.keyword_search("alpha", pack_ids=scope, limit=50)
                 assert _ranked_ids(got) == _ranked_ids(want), scope
-                per = store.keyword_search_per_pack("alpha", pack_ids=scope, per_pack_limit=50)
-                want_per = fresh.keyword_search_per_pack("alpha", pack_ids=scope,
-                                                         per_pack_limit=50)
-                assert {p: _ranked_ids(h) for p, h in per.items()} == \
-                    {p: _ranked_ids(h) for p, h in want_per.items()}, scope
             cursor.close()
     assert _recomputes(caplog) == []
     writer.close()
@@ -605,7 +558,6 @@ def test_the_read_connection_holds_no_snapshot_or_lock_between_searches(tmp_path
     store = _store(path)
     _fill(store, _corpus(5, 40))
     assert store.keyword_search("alpha", pack_ids=["pa"])
-    store.keyword_search_per_pack("alpha", pack_ids=["pa", "pb"], per_pack_limit=3)
     read_conn = store._fts_read.holder.conn
 
     def assert_free():
@@ -657,8 +609,6 @@ def test_pack_mismatch_recomputes_once_without_the_cache(tmp_path, caplog):
         pytest.skip("no data_version token source")
     scope = ["pa", "pb"]
     want = _shape(store.keyword_search("alpha beta", pack_ids=scope, limit=20))
-    want_per = _per_shape(store.keyword_search_per_pack("alpha beta", pack_ids=scope,
-                                                        per_pack_limit=5))
     assert want and _swap_cached_packs(store._fts_scope_cache) > 0
     with caplog.at_level("WARNING", logger="opencrab.stores.local_sql_doc_store"):
         got = _shape(store.keyword_search("alpha beta", pack_ids=scope, limit=20))
@@ -668,9 +618,7 @@ def test_pack_mismatch_recomputes_once_without_the_cache(tmp_path, caplog):
     assert store._fts_scope_cache._map is None
     store.keyword_search("alpha beta", pack_ids=scope, limit=20)
     assert _swap_cached_packs(store._fts_scope_cache) > 0
-    got_per = _per_shape(store.keyword_search_per_pack("alpha beta", pack_ids=scope,
-                                                       per_pack_limit=5))
-    assert got_per == want_per
+    assert _shape(store.keyword_search("alpha beta", pack_ids=scope, limit=5)) == want[:5]
 
 
 def test_pack_mismatch_after_the_recompute_is_an_error(tmp_path, monkeypatch):
@@ -698,7 +646,7 @@ def test_pack_mismatch_after_the_recompute_is_an_error(tmp_path, monkeypatch):
     try:
         calls.clear()
         with pytest.raises(RuntimeError, match="does not match the snapshot"):
-            store.keyword_search_per_pack("alpha beta", pack_ids=["pa", "pb"], per_pack_limit=5)
+            store.keyword_search("alpha beta", pack_ids=["pa", "pb"], limit=5)
         assert calls == [False, False]
     finally:
         conn.rollback()
@@ -754,23 +702,17 @@ def test_search_inside_a_caller_transaction_sees_uncommitted_rows(tmp_path):
                      "(SELECT id FROM doc_sources_fts_content WHERE c0 = 'gone')")
         conn.execute("DELETE FROM doc_sources WHERE source_id = 'gone'")
         got = pending.keyword_search("alpha beta", pack_ids=["pa", "pb"], limit=500)
-        per = pending.keyword_search_per_pack("alpha beta", pack_ids=["pa", "pb"],
-                                              per_pack_limit=500)
         assert conn.in_transaction
     finally:
         conn.rollback()
     want = committed.keyword_search("alpha beta", pack_ids=["pa", "pb"], limit=500)
     assert _shape(got) == _shape(want)
-    assert _per_shape(per) == _per_shape(
-        committed.keyword_search_per_pack("alpha beta", pack_ids=["pa", "pb"],
-                                          per_pack_limit=500))
 
 
 def test_search_leaves_no_transaction_open(tmp_path):
     store = _store(tmp_path / "doc.db")
     _fill(store, _corpus(3, 20))
     store.keyword_search("alpha", pack_ids=["pa"])
-    store.keyword_search_per_pack("alpha", pack_ids=["pa"], per_pack_limit=2)
     assert not store._conn.in_transaction
 
 
@@ -925,7 +867,6 @@ def _no_latency_warning(monkeypatch):
     from opencrab.stores import _node_bm25_sqlite as nbm
 
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
 
 
 def test_mcp_auto_pack_ignores_a_foreign_private_pack(tmp_path, monkeypatch):

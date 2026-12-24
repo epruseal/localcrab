@@ -542,7 +542,6 @@ def test_versions_outside_the_read_scope_never_appear(tmp_path, monkeypatch):
     from opencrab.stores import _node_bm25_sqlite as nbm
 
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
     e = SearchEnv(tmp_path / "s", monkeypatch)
     try:
         mine = e.record(batch(law_item("law:L:art3", "a", body="zz-mid omega mine", valid_from="2025-01-01")))

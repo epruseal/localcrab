@@ -24,7 +24,6 @@ from tests.test_node_bm25_prune import (
     FALLBACK,
     _full,
     _oracle,
-    _oracle_per_pack,
     _search,
     _shape,
     _skewed,
@@ -42,7 +41,6 @@ pytestmark = pytest.mark.skipif(
 def _no_latency_warning(monkeypatch):
     """Keep wall-clock time and the caller's cache switch out of every test of this file."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
     monkeypatch.delenv(cmod.SWITCH, raising=False)
 
 
@@ -577,13 +575,6 @@ def test_cache_on_equals_cache_off_the_full_scan_and_the_oracle(
                     want = _oracle(on, q, scope, spaces, limit)
                     assert _shape(cold) == _shape(warm) == _shape(plain) == _shape(full) \
                         == _shape(want), (q, scope, spaces, limit)
-            for limit in (1, 3, 50):
-                per, _ = _search(on, q, scope, None, limit, per_pack=True)
-                per_again, _ = _search(on, q, scope, None, limit, per_pack=True)
-                per_off, _ = _search(off, q, scope, None, limit, per_pack=True)
-                assert {p: _shape(h) for p, h in per.items()} == \
-                    {p: _shape(h) for p, h in per_again.items()} == \
-                    {p: _shape(h) for p, h in per_off.items()}, (q, scope, limit)
     assert sum(call.get("cache_hits", 0) for call in lowered) > 0
     assert FALLBACK not in caplog.text
 
@@ -784,21 +775,22 @@ def test_a_failed_token_read_bypasses_the_cache(tmp_path, lowered):
 
 def test_a_term_is_cached_only_above_the_full_scan_bound(tmp_path, monkeypatch, lowered):
     """``qxrare`` occurs 150 times. A term at the bound is not cached, a term above it is.
-    The per-pack search always takes the pruned path, so it reads the arrays too."""
+    Every search here takes the pruned path, so it reads the arrays."""
     store = _store(tmp_path)
     _skewed(store)
     cache = store._bm25_cache
+    monkeypatch.setattr(prune, "eligible", lambda *_args: True)
     monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 150)
-    for per_pack in (False, True, False, True):
-        _search(store, "qxrare", ["pa"], limit=10, per_pack=per_pack)
+    for _ in range(2):
+        _search(store, "qxrare", ["pa"], limit=10)
     # #781: the scope values have their own counts (tests/test_bm25_scope_stats.py).
     assert {k: cache.counts[k] for k in ("stats_hits", "postings_hits", "stores")} == \
         {"stats_hits": 0, "postings_hits": 0, "stores": 0}
     assert lowered[-1]["cache_stores"] == 0 and lowered[-1]["cache_hits"] == 0
     monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 149)
-    _search(store, "qxrare", ["pa"], limit=10, per_pack=True)
+    _search(store, "qxrare", ["pa"], limit=10)
     assert lowered[-1]["cache_stores"] > 0 and cache.counts["stores"] >= 2
-    _search(store, "qxrare", ["pa"], limit=10, per_pack=True)
+    _search(store, "qxrare", ["pa"], limit=10)
     assert lowered[-1]["cache_hits"] > 0 and cache.counts["stats_hits"] > 0
 
 
@@ -901,7 +893,6 @@ def test_an_open_cursor_does_not_put_old_values_in_the_new_generation(
     q = "qxterm beta"
     for _ in range(3):
         _search(store, q, ["pa"], limit=100)
-        _search(store, q, ["pa"], limit=100, per_pack=True)
     counts = store._bm25_cache.counts
     cursor = _open_cursor(store)
     writer = LocalSQLDocStore(str(tmp_path / "doc.db"))
@@ -911,17 +902,12 @@ def test_an_open_cursor_does_not_put_old_values_in_the_new_generation(
     plain = LocalSQLDocStore(str(tmp_path / "doc.db"))
     assert plain._bm25_cache is None
     want = _shape(_oracle(plain, q, ["pa"], limit=100))
-    want_per = {p: _shape(h) for p, h in _oracle_per_pack(plain, q, ["pa"], limit=100).items()}
     assert _shape(_search(plain, q, ["pa"], limit=100)[0]) == want
-    plain_per, _ = _search(plain, q, ["pa"], limit=100, per_pack=True)
-    assert {p: _shape(h) for p, h in plain_per.items()} == want_per
     caplog.set_level(logging.WARNING)
     before = dict(counts)
     for step in ("during the cursor", "after the cursor", "again"):
         hits, warnings = _search(store, q, ["pa"], limit=100)
         assert _shape(hits) == want and warnings == [], step
-        per, warnings = _search(store, q, ["pa"], limit=100, per_pack=True)
-        assert {p: _shape(h) for p, h in per.items()} == want_per and warnings == [], step
         # The first search of the new generation already fills it, while the cursor is open.
         assert counts["scope_stores"] > before["scope_stores"], step
         cursor.close()
@@ -979,10 +965,9 @@ def test_the_read_connection_holds_no_snapshot_after_a_node_search(tmp_path, mon
 
     for cf_max in (prune.FULL_SCAN_CF_MAX, -1):
         monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", cf_max)
-        for per_pack in (False, True):
-            hits, _ = _search(store, "qxterm beta", ["pa"], per_pack=per_pack)
-            assert hits
-            assert_free((cf_max, per_pack))
+        hits, _ = _search(store, "qxterm beta", ["pa"])
+        assert hits
+        assert_free(cf_max)
     kept = []
     for steps in range(1, 400, 7):
         read_conn.set_progress_handler(lambda: 1, steps)
@@ -1038,8 +1023,6 @@ def test_a_private_database_searches_on_its_only_connection_without_a_cache(
             hits, warnings = _search(store, "qxterm", ["pa"])
             assert _shape(hits) == _shape(_oracle(store, "qxterm", ["pa"])) and hits
             assert warnings == []
-            per, _ = _search(store, "qxterm", ["pa"], per_pack=True)
-            assert _shape(per["pa"]) == _shape(hits)
             assert [h["text"] for h in store.keyword_search("qxterm", pack_ids=["pa"])] == [text]
     assert not store._conn.in_transaction
     store.close()

@@ -51,7 +51,6 @@ _ELAPSED = re.compile(r"^(BM25 latency over budget: )-?\d+( ms)")
 @pytest.fixture(autouse=True)
 def _over_budget(monkeypatch):
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", -1.0)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", -1.0)
 
 
 def _texts(*, secret: bool) -> list[tuple[str, str, str]]:
@@ -95,20 +94,13 @@ def twins(tmp_path):
 def test_the_db_search_warning_ignores_an_out_of_scope_pack(twins, q):
     with_secret, without = twins
     for scope in SCOPES:
-        for per_pack in (False, True):
-            got, got_w = with_secret.node_bm25_search(
-                q, pack_ids=scope, spaces=None, limit=10, per_pack=per_pack)
-            want, want_w = without.node_bm25_search(
-                q, pack_ids=scope, spaces=None, limit=10, per_pack=per_pack)
-            case = (q, scope, per_pack)
-            if per_pack:
-                assert {p: _shape(h) for p, h in got.items()} == \
-                    {p: _shape(h) for p, h in want.items()}, case
-            else:
-                assert _shape(got) == _shape(want), case
-            _same_warnings(got_w, want_w, case)
-            # Every search is over the forced budget, so each one warns once.
-            assert got_w == [SLOW], case
+        got, got_w = with_secret.node_bm25_search(q, pack_ids=scope, spaces=None, limit=10)
+        want, want_w = without.node_bm25_search(q, pack_ids=scope, spaces=None, limit=10)
+        case = (q, scope)
+        assert _shape(got) == _shape(want), case
+        _same_warnings(got_w, want_w, case)
+        # Every search is over the forced budget, so each one warns once.
+        assert got_w == [SLOW], case
 
 
 @pytest.mark.parametrize("q", QUESTIONS)

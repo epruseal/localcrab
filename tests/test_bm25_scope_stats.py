@@ -39,7 +39,6 @@ _SECRET = "secret"
 def _no_latency_warning(monkeypatch):
     """Keep wall-clock time out of the warning comparisons."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
 
 
 def _rows(rng: random.Random, packs: list[str], n: int, prefix: str) -> list[tuple]:
@@ -91,13 +90,8 @@ def _shape(hits):
     return [(h["node_id"], h["space"], h["score"], h["pack_id"]) for h in hits]
 
 
-def _per_shape(per):
-    return {p: _shape(h) for p, h in per.items()}
-
-
-def _db(store, q, packs, spaces=None, limit=10, per_pack=False):
-    result = store.node_bm25_search(q, pack_ids=packs, spaces=spaces, limit=limit,
-                                    per_pack=per_pack)
+def _db(store, q, packs, spaces=None, limit=10):
+    result = store.node_bm25_search(q, pack_ids=packs, spaces=spaces, limit=limit)
     assert result is not None
     return result
 
@@ -133,11 +127,6 @@ def test_db_search_ignores_an_out_of_scope_pack(tmp_path, monkeypatch, seed, pru
                     assert _shape(got) == _shape(want), (q, scope, spaces, limit)
                     assert got_w == want_w == []
                     compared += len(got)
-            for limit in (1, 3, 50):
-                per, per_w = _db(with_secret, q, scope, None, limit, per_pack=True)
-                per_want, per_want_w = _db(without, q, scope, None, limit, per_pack=True)
-                assert _per_shape(per) == _per_shape(per_want), (q, scope, limit)
-                assert per_w == per_want_w == []
     assert compared > 0, "no hit; the comparison would be vacuous"
 
 
@@ -173,16 +162,11 @@ def test_db_search_equals_the_memory_oracle_with_scope_statistics(tmp_path, monk
                     got, _ = _db(with_secret, q, scope, spaces, limit)
                     want = index.search(q, spaces=spaces, limit=limit, pack_ids=scope)
                     assert _shape(got) == _shape(want), (q, scope, spaces, limit)
-            for limit in (1, 3, 50):
-                per, _ = _db(with_secret, q, scope, None, limit, per_pack=True)
-                want_per = index.search_per_pack(q, limit=limit, pack_ids=scope)
-                assert _per_shape(per) == _per_shape(want_per), (q, scope, limit)
 
 
 def test_scope_without_documents_returns_nothing(tmp_path):
     with_secret, _without = _twins(tmp_path, 1)
     assert _db(with_secret, "steel", ["missing"]) == ([], [])
-    assert _db(with_secret, "steel", ["missing"], per_pack=True) == ({}, [])
 
 
 def test_a_term_found_only_outside_the_scope_adds_nothing(tmp_path):
@@ -333,12 +317,10 @@ def test_out_of_scope_pending_rows_give_no_warning(tmp_path, monkeypatch):
     _update(with_secret, "s0001", "qxalpha changed", _SECRET)
     _update(with_secret, "s9999", "brand new secret", _SECRET)
     assert with_secret.node_bm25_status()["pending"] == 2
-    for per_pack in (False, True):
-        got, got_w = _db(with_secret, "qxalpha steel", ["pa", "pb"], limit=10, per_pack=per_pack)
-        want, want_w = _db(without, "qxalpha steel", ["pa", "pb"], limit=10, per_pack=per_pack)
-        assert got_w == want_w == []
-        assert (_per_shape(got) if per_pack else _shape(got)) == \
-            (_per_shape(want) if per_pack else _shape(want))
+    got, got_w = _db(with_secret, "qxalpha steel", ["pa", "pb"], limit=10)
+    want, want_w = _db(without, "qxalpha steel", ["pa", "pb"], limit=10)
+    assert got_w == want_w == []
+    assert _shape(got) == _shape(want)
 
 
 def test_in_scope_pending_rows_are_counted(tmp_path, monkeypatch):
@@ -354,7 +336,7 @@ def test_in_scope_pending_rows_are_counted(tmp_path, monkeypatch):
     assert warnings == [_pending_warning(3)]
     _, warnings = _db(with_secret, "steel", ["pb"], limit=10)
     assert warnings == [_pending_warning(1)]
-    _, warnings = _db(with_secret, "steel", ["pa", "pb"], limit=10, per_pack=True)
+    _, warnings = _db(with_secret, "steel", ["pa", "pb"], limit=10)
     assert warnings == [_pending_warning(4)]
     _, warnings = _db(with_secret, "steel", [_SECRET], limit=10)
     assert warnings == [_pending_warning(2)]
@@ -633,12 +615,10 @@ def test_scope_pending_lookup_binds_the_pack_list_once(tmp_path, monkeypatch):
     _limit_variables(with_secret, without)
     packs = _many_packs(_VAR_LIMIT // 2)
     for q in ("qxalpha steel", "load frame joint"):
-        for per_pack in (False, True):
-            got, got_w = _db(with_secret, q, packs, limit=10, per_pack=per_pack)
-            want, want_w = _db(without, q, packs, limit=10, per_pack=per_pack)
-            assert got_w == want_w == []
-            assert (_per_shape(got) if per_pack else _shape(got)) == \
-                (_per_shape(want) if per_pack else _shape(want))
+        got, got_w = _db(with_secret, q, packs, limit=10)
+        want, want_w = _db(without, q, packs, limit=10)
+        assert got_w == want_w == []
+        assert _shape(got) == _shape(want)
     # The search-time drain also binds the list once: without the hold it drains the key.
     monkeypatch.undo()
     _limit_variables(with_secret)
@@ -658,13 +638,11 @@ def test_scope_df_and_pruning_bind_the_match_term_once(tmp_path, monkeypatch, pr
     packs = _many_packs(_VAR_LIMIT - 1)
     compared = 0
     for q in _QUESTIONS:
-        for per_pack in (False, True):
-            got, got_w = _db(with_secret, q, packs, limit=10, per_pack=per_pack)
-            want, want_w = _db(without, q, packs, limit=10, per_pack=per_pack)
-            assert got_w == want_w == [], q
-            assert (_per_shape(got) if per_pack else _shape(got)) == \
-                (_per_shape(want) if per_pack else _shape(want)), q
-            compared += len(got)
+        got, got_w = _db(with_secret, q, packs, limit=10)
+        want, want_w = _db(without, q, packs, limit=10)
+        assert got_w == want_w == [], q
+        assert _shape(got) == _shape(want), q
+        compared += len(got)
     assert compared > 0
 
 
@@ -790,20 +768,7 @@ def test_memory_search_ignores_an_out_of_scope_pack(seed):
                     want = without.search(q, spaces=spaces, limit=limit, pack_ids=scope)
                     assert _shape(got) == _shape(want), (q, scope, spaces, limit)
                     compared += len(got)
-                per = with_secret.search_per_pack(q, spaces=spaces, limit=3, pack_ids=scope)
-                per_want = without.search_per_pack(q, spaces=spaces, limit=3, pack_ids=scope)
-                assert _per_shape(per) == _per_shape(per_want), (q, scope, spaces)
     assert compared > 0
-
-
-def test_memory_search_per_pack_uses_the_statistics_of_the_whole_call():
-    with_secret, _without = _memory_twins(4)
-    per = with_secret.search_per_pack("qxalpha steel", limit=50, pack_ids=["pa", "pb"])
-    joint = with_secret.search("qxalpha steel", limit=500, pack_ids=["pa", "pb"])
-    for pid in ("pa", "pb"):
-        assert _shape(per[pid]) == _shape([h for h in joint if h["pack_id"] == pid][:50])
-    assert set(per) <= {"pa", "pb"}
-    assert with_secret.search_per_pack("steel", limit=3, pack_ids=[]) == {}
 
 
 # ---------------------------------------------------------------------------

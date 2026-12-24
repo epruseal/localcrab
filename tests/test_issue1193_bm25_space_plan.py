@@ -36,16 +36,15 @@ _VERSION = SimpleNamespace(
     row_sql=lambda expr, _kind: f"NOT EXISTS (SELECT 1 FROM doc_nodes x WHERE x.node_id = {expr} AND x.space = 'gone')",
 )
 CASES = [
-    {"spaces": spaces, "per_pack": per_pack, "version": version}
+    {"spaces": spaces, "version": version}
     for spaces in (None, ["evidence"], ["concept", "evidence"])
-    for per_pack in (False, True) for version in (None, _VERSION)
+    for version in (None, _VERSION)
 ]
 
 
 def _name(case):
     """실행마다 같은 시험 id를 만든다."""
-    return "-".join([str(len(case["spaces"] or [])), "per_pack" if case["per_pack"] else "all",
-                     "version" if case["version"] else "now"])
+    return "-".join([str(len(case["spaces"] or [])), "version" if case["version"] else "now"])
 
 
 @pytest.fixture(params=[False, True], ids=["plain", "analyzed"])
@@ -104,7 +103,7 @@ def test_the_recount_starts_at_the_term(store):
     _check(conn, statements)
 
 
-@pytest.mark.parametrize("case", CASES[4:], ids=_name)
+@pytest.mark.parametrize("case", CASES[2:], ids=_name)
 def test_the_result_with_spaces_equals_the_full_computation(store, monkeypatch, case):
     packs = _PACKS[:7]
     monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
@@ -129,8 +128,7 @@ def test_more_nodes_in_the_space_do_not_make_one_term_slower(tmp_path):
             steps[0] += 1
 
         conn.set_progress_handler(step, 1)
-        keys, _dl, _grp = prune._match_docs(
-            conn, nbm.FTS, nbm.DOCS, "qxrare", ["p"], {"p": 0}, ["evidence"], False, 5)
+        keys, _dl = prune._match_docs(conn, nbm.FTS, nbm.DOCS, "qxrare", ["p"], ["evidence"], 5)
         conn.set_progress_handler(None, 1)
         made.close()
         assert keys.size == 5

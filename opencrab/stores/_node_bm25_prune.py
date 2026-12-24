@@ -1,15 +1,15 @@
 """Exact top-k pruning for the SQLite node BM25 search (#567).
 
 The design is ``docs/issue-567-bm25-prune.md``. ``select`` returns the scored
-candidates that contain the exact top ``limit`` of every group (one group, or
-one per pack in per-pack mode), in the order of ``_node_bm25_sqlite.search``.
-The caller runs the current-row checks on that list. Scores are computed with
-``bm25_score``, so the result equals the full computation.
+candidates that contain the exact top ``limit``, in the order of
+``_node_bm25_sqlite.search``. The caller runs the current-row checks on that
+list. Scores are computed with ``bm25_score``, so the result equals the full
+computation.
 
 Term-at-a-time MaxScore: terms are taken in descending upper bound. When the
-upper bound of the pending terms falls below the k-th lower bound of a group,
-the group takes no new documents. Candidates get the pending terms from a
-posting scan or from re-tokenising their current row.
+upper bound of the pending terms falls below the k-th lower bound, the search
+takes no new documents. Candidates get the pending terms from a posting scan
+or from re-tokenising their current row.
 
 Every function reads inside the caller's read transaction. Nothing is written.
 """
@@ -47,15 +47,14 @@ class PruneFallbackError(Exception):
 RowToNode = Callable[[Any], dict[str, Any]]
 
 
-def eligible(n_terms: int, cf_sum: int, per_pack: bool, limit: int,
-             idf: dict[str, float]) -> bool:
+def eligible(n_terms: int, cf_sum: int, limit: int, idf: dict[str, float]) -> bool:
     """True when ``select`` may run (the caller checks the switch and pending)."""
     if limit <= 0 or n_terms > PRUNE_MAX_TERMS:
         return False
     # Design 6.1: a computed idf of 0 would break the strict upper bound.
     if not idf or not all(v > 0 for v in idf.values()):
         return False
-    return per_pack or cf_sum > FULL_SCAN_CF_MAX
+    return cf_sum > FULL_SCAN_CF_MAX
 
 
 def _ints(text: str | None) -> np.ndarray:
@@ -97,35 +96,18 @@ def _contrib(tf: np.ndarray, dl: np.ndarray, idf_t: float, mult_t: int, avgdl: f
     )
 
 
-def _kth(values: np.ndarray, grp: np.ndarray, groups: int, k: int) -> np.ndarray:
-    """k-th largest value per group; -inf for a group with fewer than k values."""
-    theta = np.full(groups, -np.inf)
-    if values.size == 0:
-        return theta
-    if groups == 1:
-        if values.size >= k:
-            theta[0] = np.partition(values, values.size - k)[values.size - k]
-        return theta
-    order = np.lexsort((-values, grp))
-    sorted_grp = grp[order]
-    ids = np.arange(groups)
-    start = np.searchsorted(sorted_grp, ids, "left")
-    count = np.searchsorted(sorted_grp, ids, "right") - start
-    full = count >= k
-    theta[full] = values[order[start[full] + k - 1]]
-    return theta
+def _kth(values: np.ndarray, k: int) -> float:
+    """The k-th largest value; -inf when there are fewer than k values."""
+    if values.size < k:
+        return -math.inf
+    return float(np.partition(values, values.size - k)[values.size - k])
 
 
-def _topk_index(values: np.ndarray, grp: np.ndarray, groups: int, k: int) -> np.ndarray:
-    """Indices of the k largest values per group (ties broken arbitrarily)."""
-    if groups == 1:
-        if values.size <= k:
-            return np.arange(values.size)
-        return np.argpartition(values, values.size - k)[values.size - k:]
-    order = np.lexsort((-values, grp))
-    sorted_grp = grp[order]
-    rank = np.arange(sorted_grp.size) - np.searchsorted(sorted_grp, sorted_grp, "left")
-    return order[rank < k]
+def _topk_index(values: np.ndarray, k: int) -> np.ndarray:
+    """Indices of the k largest values (ties broken arbitrarily)."""
+    if values.size <= k:
+        return np.arange(values.size)
+    return np.argpartition(values, values.size - k)[values.size - k:]
 
 
 def _retok_cost(dls: np.ndarray) -> float:
@@ -166,7 +148,6 @@ class _Candidates:
     def __init__(self) -> None:
         empty = np.zeros(0, dtype=np.int64)
         self.keys = empty
-        self.grp = empty
         self.dls = empty
         self.part = np.zeros(0, dtype=np.float64)
         self.exact = np.zeros(0, dtype=np.float64)
@@ -181,14 +162,13 @@ class _Candidates:
         if mask.all():
             return
         self.dead = np.concatenate((self.dead, self.keys[~mask]))
-        for name in ("keys", "grp", "dls", "part", "exact", "has_exact"):
+        for name in ("keys", "dls", "part", "exact", "has_exact"):
             setattr(self, name, getattr(self, name)[mask])
         self.tfs = {term: tf[mask] for term, tf in self.tfs.items()}
 
-    def add(self, keys: np.ndarray, grp: np.ndarray, dls: np.ndarray) -> None:
+    def add(self, keys: np.ndarray, dls: np.ndarray) -> None:
         n = keys.size
         self.keys = np.concatenate((self.keys, keys))
-        self.grp = np.concatenate((self.grp, grp))
         self.dls = np.concatenate((self.dls, dls))
         self.part = np.concatenate((self.part, np.zeros(n)))
         self.exact = np.concatenate((self.exact, np.zeros(n)))
@@ -211,7 +191,6 @@ def select(
     pack_set: list[str],
     spaces: list[str] | None,
     limit: int,
-    per_pack: bool,
     max_text_chars: int | None,
     node_terms: Callable[[dict[str, Any], int | None], list[str]],
     node_columns: str,
@@ -219,11 +198,11 @@ def select(
     cache: Any | None = None,
     row_cond: str | None = None,
     slots: Slots | None = None,
-) -> list[tuple[float, str, str, str, str]]:
-    """Return ``(score, updated_at, space, node_id, pack_id)`` in search order.
+) -> list[tuple[float, str, str, str]]:
+    """Return ``(score, updated_at, space, node_id)`` in search order.
 
     ``names`` maps "fts", "vinst" and "docs" to the index table names. The list
-    holds every document of each group's exact top ``limit`` and the boundary
+    holds every document of the exact top ``limit`` and the boundary
     ties (design 6.4). Raises ``PruneFallbackError`` when a consistency check fails.
     ``cache`` is a ``_node_bm25_cache.Session`` or ``None``. With a session, a heavy
     term's posting arrays come from the cache and a scan of such a term costs nothing
@@ -232,8 +211,6 @@ def select(
     """
     slots = slots or {}
     fts, vinst, docs = names["fts"], names["vinst"], names["docs"]
-    groups = len(pack_set) if per_pack else 1
-    pack_index = {p: (i if per_pack else 0) for i, p in enumerate(pack_set)}
     k = limit
     mult = Counter(t for t in q_terms if t in idf)
     ub = {t: mult[t] * idf[t] * (_K1 + 1 + _DELTA) for t in idf}
@@ -244,7 +221,7 @@ def select(
     scanned: set[str] = set()
     want = set(idf)
     cand = _Candidates()
-    closed = np.zeros(groups, dtype=bool)
+    closed = False
     log = stats if stats is not None else {}
     log.update({"postings": 0, "retokenised": 0, "admitted": 0, "terms": len(pending),
                 "cache_hits": 0, "cache_stores": 0})
@@ -319,16 +296,16 @@ def select(
     while pending:
         rest = math.fsum(ub[t] for t in pending)
         if cand.keys.size:
-            top = _topk_index(cand.lower(), cand.grp, groups, k)
+            top = _topk_index(cand.lower(), k)
             top = top[~cand.has_exact[top]]
             if 0 < top.size <= SEED_MAX and _retok_cost(cand.dls[top]) <= SEED_BUDGET_US:
                 retokenise(top)
-            theta = _kth(cand.lower(), cand.grp, groups, k)
+            theta = _kth(cand.lower(), k)
             upper = np.where(cand.has_exact, cand.exact, cand.part + rest)
-            cand.keep(upper * (1 + rho) >= theta[cand.grp] * (1 - rho))
-            closed |= theta * (1 - rho) > rest * (1 + rho)
+            cand.keep(upper * (1 + rho) >= theta * (1 - rho))
+            closed = closed or theta * (1 - rho) > rest * (1 + rho)
         nonexact = np.flatnonzero(~cand.has_exact)
-        if closed.all():
+        if closed:
             scan_cost = SCAN_US * sum(scan_cf(t) for t in pending)
             if _retok_cost(cand.dls[nonexact]) <= scan_cost:
                 if nonexact.size:
@@ -342,10 +319,7 @@ def select(
             add_tf(term, _lookup(p_keys, p_tf, cand.keys))
             continue
         term = pending.pop(0)
-        open_packs = [p for p in pack_set if not closed[pack_index[p]]]
-        a_keys, a_dl, a_grp = _match_docs(conn, fts, docs, term, open_packs, pack_index,
-                                          spaces, per_pack, df[term],
-                                          **({"row_cond": row_cond} if row_cond else {}))
+        a_keys, a_dl = _match_docs(conn, fts, docs, term, pack_set, spaces, df[term], row_cond=row_cond)
         new = np.ones(a_keys.size, dtype=bool)
         if cand.keys.size:
             new &= ~np.isin(a_keys, cand.keys)
@@ -354,7 +328,7 @@ def select(
         log["admitted"] += int(new.sum())
         if _retok_cost(a_dl[new]) + _retok_cost(cand.dls[nonexact]) < SCAN_US * scan_cf(term):
             start = cand.keys.size
-            cand.add(a_keys[new], a_grp[new], a_dl[new])
+            cand.add(a_keys[new], a_dl[new])
             idx = np.concatenate((nonexact, np.arange(start, cand.keys.size)))
             if idx.size:
                 retokenise(idx, must_hold=term, first_new=start)
@@ -368,15 +342,14 @@ def select(
         tf_new = _lookup(p_keys, p_tf, new_keys)
         if new_keys.size and not np.all(tf_new > 0):
             raise PruneFallbackError("match outside postings")
-        cand.add(new_keys, a_grp[new], a_dl[new])
+        cand.add(new_keys, a_dl[new])
         scanned.add(term)
         add_tf(term, np.concatenate((tf_old, tf_new)))
 
     if cand.keys.size == 0:
         return []
     low = cand.lower()
-    theta = _kth(low, cand.grp, groups, k)
-    chosen = np.flatnonzero(low >= theta[cand.grp] * (1 - 2 * rho))
+    chosen = np.flatnonzero(low >= _kth(low, k) * (1 - 2 * rho))
     log["chosen"] = int(chosen.size)
     scored_idx: list[tuple[float, int]] = []
     for j in chosen:
@@ -387,10 +360,10 @@ def select(
             score = bm25_score(q_terms, tf_map, idf, int(cand.dls[j]), avgdl, slots)
         if score > 0:
             scored_idx.append((score, int(cand.keys[j])))
-    info: dict[int, tuple[str, str, str, str]] = {}
+    info: dict[int, tuple[str, str, str]] = {}
     keys = [key for _score, key in scored_idx]
-    for key, upd, space, node_id, pid in _doc_rows(conn, docs, "updated_at, space, node_id, pack_id", keys):
-        info[int(key)] = (upd, space, node_id, pid)
+    for key, upd, space, node_id in _doc_rows(conn, docs, "updated_at, space, node_id", keys):
+        info[int(key)] = (upd, space, node_id)
     if len(info) != len(keys):
         raise PruneFallbackError("docs info")
     scored = [(score, *info[key]) for score, key in scored_idx]
@@ -406,15 +379,13 @@ def _match_docs(
     fts: str,
     docs: str,
     term: str,
-    open_packs: list[str],
-    pack_index: dict[str, int],
+    packs: list[str],
     spaces: list[str] | None,
-    per_pack: bool,
     df_term: int,
     *,
     row_cond: str | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(doc keys, dl, group) of the term's documents in the open packs and spaces.
+) -> tuple[np.ndarray, np.ndarray]:
+    """(doc keys, dl) of the term's documents in the packs and spaces.
 
     ``row_cond`` (#810 HS1) is a SQL condition on ``d.node_id`` without binds.
     It is the only candidate entry, so the pruner never takes a document that
@@ -426,17 +397,16 @@ def _match_docs(
     """
     match = '"' + term.replace('"', '""') + '"'
     # ?1 is the MATCH term, which appears twice. ?2 is the pack list (#914).
-    cond, packs = pack_member("d.pack_id", "?2", open_packs)
-    params: list[Any] = [match, packs]
+    cond, bound = pack_member("d.pack_id", "?2", packs)
+    params: list[Any] = [match, bound]
     if spaces:
         cond += " AND d.space IN (" + ",".join(f"?{i}" for i in range(3, 3 + len(spaces))) + ")"
         params += list(spaces)
     if row_cond is not None:
         cond += f" AND {row_cond}"
-    pack_col = ", group_concat(d.pack_id, char(31))" if per_pack else ""
     row = conn.execute(
         f"SELECT (SELECT count(*) FROM {fts} WHERE {fts} MATCH ?1), count(*), "
-        f"group_concat(d.doc_key, ' '), group_concat(d.dl, ' '){pack_col} "
+        f"group_concat(d.doc_key, ' '), group_concat(d.dl, ' ') "
         f"FROM {fts} f CROSS JOIN {docs} d ON d.doc_key = f.rowid "
         f"WHERE {fts} MATCH ?1 AND {cond}",
         params,
@@ -447,18 +417,11 @@ def _match_docs(
     n = int(row[1])
     keys = _ints(row[2])
     dl = _ints(row[3])
-    if per_pack and n:
-        packs = row[4].split("\x1f")
-        if len(packs) != n:
-            raise PruneFallbackError("pack text")
-        grp = np.fromiter((pack_index[p] for p in packs), dtype=np.int64, count=n)
-    else:
-        grp = np.zeros(n, dtype=np.int64)
     if keys.size != n or dl.size != n:
         raise PruneFallbackError("match text")
     if n > 1 and np.any(np.diff(keys) <= 0):
         order = np.argsort(keys, kind="stable")
-        keys, dl, grp = keys[order], dl[order], grp[order]
+        keys, dl = keys[order], dl[order]
         if np.any(np.diff(keys) == 0):
             raise PruneFallbackError("match duplicate")
-    return keys, dl, grp
+    return keys, dl
