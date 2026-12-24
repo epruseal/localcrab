@@ -112,10 +112,10 @@ def test_a_version_without_a_text_is_passed_over(env):  # noqa: F811
 def test_a_version_that_a_source_found_has_a_text(env):  # noqa: F811
     """본문 노드에 글이 없어도 그 노드를 가리키는 원문이 찾아졌으면 결과에 글이 있다."""
     _save(env, "s1")
-    _node(env, "s1#text", {"title": "zz-close 제목", "source_id": "s1"}, "evidence", "TextUnit")
+    _node(env, "s1#text", {"title": "제목", "source_id": "s1"}, "evidence", "TextUnit")
     env.seed_source("row", "zz-close 조각", space="evidence", node_id="s1#text")
-    [new] = _query(env, **VECTOR)
-    assert new["node_id"] == "s1#text" and new["text"].startswith("zz-close 조각")
+    [old], [new] = _as_before(env, **FLAT), _query(env, **FLAT)
+    assert (old["node_id"], new["node_id"]) == ("s1", "s1#text") and new["text"].startswith("zz-close 조각")
 
 
 @pytest.mark.parametrize("space, shown", [("evidence", "s1#text"), ("claim", "s1")])
@@ -227,6 +227,13 @@ def test_the_edge_that_found_the_record_stays(env):  # noqa: F811
     assert new["source"] == "graph" and new["graph_context"] == old["graph_context"]
     assert new["graph_context"]["edge_endpoints"] == {"from_id": "s1", "to_id": "topic"}
 
+    def fail(*_args, **_kw):  # 결과 사이의 엣지를 읽지 못해도 찾은 까닭은 남는다.
+        raise RuntimeError("busy")
+
+    env.monkeypatch.setattr(env.graph, "edges_among_scoped", fail)
+    [new] = [r for r in _query(env, **VECTOR) if r["node_id"] == "s1#text"]
+    assert new["graph_context"]["edge_endpoints"] == {"from_id": "s1", "to_id": "topic"}
+
 
 @pytest.mark.parametrize("end", ["s1", "s1#text"])
 def test_the_links_of_the_record_and_of_the_text_are_links_of_the_place(env, end):  # noqa: F811
@@ -275,7 +282,7 @@ def test_a_text_that_another_result_shows_is_not_repeated(env):  # noqa: F811
     assert shown(item("s1"), item("s1#text"), limit=1)[0] == ["s1#text"]
     # 기록에 이른 까닭도 본문으로 옮긴다(#810).
     about, cites = {"relation": "about"}, {"relation": "cites"}
-    ids, found = shown(item("s2"), arrivals={"s2": [about], "s2#text": [about, cites]})
+    ids, found = shown(item("s2"), arrivals={"s2": [about], "s2#text": [cites, about]})
     assert ids == ["s2#text"] and found.arrivals["s2#text"] == [about, cites]
 
 
