@@ -24,6 +24,7 @@ from opencrab.stores.sqlite_vec_store import SqliteVecStore
 ASKED, OTHER = "kure-b", "kure-a"
 UNIT = [1.0, 0.0]
 WARNING = "다른 이름으로 답했다"
+PATHS = ["/Users/someone/models/kure-v3.gguf", "C:\\Users\\someone\\kure-v3.gguf", "~/models/kure-v3.gguf", "../models/kure-v3.gguf"]
 
 
 @pytest.fixture
@@ -305,6 +306,25 @@ def test_an_address_in_the_name_is_not_written(server, caplog):
 
 
 @pytest.mark.parametrize(("name", "shown"), [
-    ("Org/모델-v1.5_x:q8+b@q8", "Org/모델-v1.5_x:q8+b@q8"), ("a\nb %s", "a?b??s"), ("a" * 90, "a" * 80)])
+    ("Org/모델-v1.5_x:q8+b@q8", "Org/모델-v1.5_x:q8+b@q8"), ("a\nb %s", "a?b??s"), ("a" * 90, "a" * 80),
+    ("nlpai-lab/KURE-v3", "nlpai-lab/KURE-v3"), ("text-embedding-kure-v1@q8_0", "text-embedding-kure-v1@q8_0"), ("kure:latest", "kure:latest"),
+    ("host:1234/kure-v3", "kure-v3"), ("user:pass@host/kure-v3", "kure-v3"), ("/" + "d" * 90 + "/kure-v3", "kure-v3"),
+    ("http://host", "<name redacted>"), ("/Users/someone/", "<name redacted>"), *((path, "kure-v3.gguf") for path in PATHS)])
 def test_the_letters_of_a_written_name(name, shown):
     assert openai_embedding._shown(name) == shown
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_the_folder_of_a_model_file_is_not_written(server, caplog, path):
+    """llama.cpp는 모델 파일의 경로를 이름으로 답할 수 있다. 경고, 오류, 실패의 기록을 차례로 본다."""
+    def local(_texts):
+        raise LocalModelUnavailableError("로컬 모델이 없다")
+
+    server.answers, server.listed = [path], []
+    assert _remote("KURE-v3")(["a"]) == [UNIT]
+    assert "kure-v3.gguf" in _warnings(caplog)[0]
+    server.listed = ["KURE-v3", path]
+    with pytest.raises(EmbeddingAnswerError, match="answered with model kure-v3.gguf, not") as error:
+        ResilientEmbeddingFunction(_remote("KURE-v3"), local)(["a"])
+    assert "EmbeddingAnswerError: the embedding server answered with model kure-v3.gguf" in caplog.text
+    assert not any(folder in caplog.text + str(error.value) for folder in ("someone", "models/", ":\\"))

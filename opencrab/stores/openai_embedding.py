@@ -19,6 +19,7 @@ Ollama, vLLM, Text-Embeddings-Inference, 실제 OpenAI API 등 동일 스펙을 
 
 import logging
 import math
+import re
 import threading
 import time
 from typing import Any
@@ -88,8 +89,13 @@ _MODELS_AGE = 600.0
 
 
 def _shown(name: str) -> str:
-    """기록과 오류에 적을 모델의 이름. 서버가 주는 값이므로 주소일 수 있는 것은 적지 않는다(#593)."""
-    if "://" in name:
+    """기록과 오류에 적을 모델의 이름. 서버가 주는 값이므로 주소와 폴더는 적지 않는다(#593, #906).
+
+    ``조직/이름``은 그대로 적는다. 그 밖에 빗금이 있으면 모델 파일의 경로일 수 있어 마지막 조각만 적는다.
+    """
+    if "://" not in name and not re.fullmatch(r"\w[\w.-]*/[^/\\]+", name):
+        name = re.split(r"[/\\]", name)[-1]
+    if not name or "://" in name:
         return "<name redacted>"
     return "".join(ch if ch.isalnum() or ch in ".-_/:@+" else "?" for ch in name[:80])
 

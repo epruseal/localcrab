@@ -1146,6 +1146,8 @@ sqlite3 -readonly <벡터 파일> 'PRAGMA auto_vacuum; PRAGMA integrity_check;'
 | `EmbeddingAnswerError: ... returned N dimensions, but EMBED_DIM is M` | 모델과 `EMBED_DIM`을 맞춘다. 저장된 벡터와 같은 모델이어야 한다 |
 | `임베딩 서버가 다른 이름으로 답했다. 벡터는 쓴다` | 별칭이면 할 일이 없다. 모르는 이름이면 서버의 모델을 확인한다 |
 
+이름이 모델 파일의 경로이면 로그에는 마지막 조각만 나온다. `OPENAI_EMBED_MODEL`에 적을 전체 이름은 서버의 `/models` 목록에서 본다.
+
 이미 저장된 벡터가 어느 모델의 것인지는 저장된 자료로 알 수 없다. 다른 모델로 답하던 기간에 쓴 것이 있으면 그 자료를 다시 적재한다.
 
 재현 명령: `pytest tests/test_issue1233_answered_model.py -q`.
