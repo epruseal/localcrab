@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from opencrab.ontology.bm25 import BM25Index
-from opencrab.ontology.leg_failure import LegFailedError
+from opencrab.ontology.leg_failure import BM25_FAILED, LegFailedError
 from opencrab.ontology.query import (
     _PREFERRED_PACK_FAILED,
     HybridQuery,
@@ -132,15 +132,15 @@ def test_a_rare_top_hit_stays_without_a_second_ranking(monkeypatch, limit, cause
     if cause == "no pack":
         monkeypatch.setattr("opencrab.ontology.query._vote", lambda items: None)
 
-    def failing(leg: Any) -> Any:
-        def call(*args: Any, pack_ids: list[str], **kw: Any) -> Any:
-            if pack_ids == ["a"]:
-                raise LegFailedError("실패")
-            return leg(*args, pack_ids=pack_ids, **kw)
-        return call
+    # 벡터와 원문의 실패는 예외이고, 낱말 검색의 실패는 경고 줄이다(#1128).
+    def failing(leg: Any, failed: Any) -> Any:
+        return lambda *args, pack_ids, **kw: failed() if pack_ids == ["a"] else leg(*args, pack_ids=pack_ids, **kw)
 
-    for name in ("_vector_search", "_bm25_search", "_fts_search"):
-        setattr(hq, name, failing(getattr(hq, name)))
+    def refuse() -> Any:
+        raise LegFailedError("실패")
+
+    hq._vector_search, hq._fts_search = failing(hq._vector_search, refuse), failing(hq._fts_search, refuse)
+    hq._bm25_search_with_warnings = failing(hq._bm25_search_with_warnings, lambda: ([], [BM25_FAILED]))
     got = _ask(hq, limit=limit)
     assert _ids(got) == [*DECOYS[:limit - 1], "gold"] and _fusion(got) == []
     assert (_PREFERRED_PACK_FAILED in got.warnings) is (cause == "failed")
