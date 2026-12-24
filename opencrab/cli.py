@@ -1351,10 +1351,9 @@ def extract(
     ),
 )
 @click.option(
-    "--auto-pack",
-    is_flag=True,
-    default=False,
-    help="Search only the one pack that best fits the question. A wrong choice hides the answers in all other packs.",
+    "--auto-pack/--no-auto-pack",
+    default=None,
+    help="Also search in the one pack that best fits the question, and give its results in turn with the results of all packs.",
 )
 @click.option(
     "--include-unpackaged",
@@ -1417,7 +1416,7 @@ def query(
     json_output: bool,
     pack_ids: tuple[str, ...],
     pack_family: str | None,
-    auto_pack: bool,
+    auto_pack: bool | None,
     include_unpackaged: bool,
     show_pack: bool,
     json_envelope: bool,
@@ -1518,26 +1517,14 @@ def query(
                                   full_scope=scope, args=version_args)
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
         selection = resolve_packs(
-            question,
-            list(pack_ids) if pack_ids else None,
-            auto_pack,
-            include_unpackaged,
-            cfg.local_data_dir,
-            scope=scope,
-            raise_on_error=True,
-            sql=sql,
-            principal=principal,
-            hybrid=hybrid,
-            graph=graph,
-            spaces=space_filter,
-            pack_family=pack_family,
-            **vkw,
+            list(pack_ids) if pack_ids else None, auto_pack, include_unpackaged, scope=scope, pack_family=pack_family
         )
         outcome = hybrid.query(
             question=question,
             spaces=space_filter,
             limit=limit,
             pack_ids=selection.effective_pack_ids,
+            prefer_pack=selection.auto_pack_active,
             full_scope=scope,
             **vkw,
         )
@@ -1548,15 +1535,13 @@ def query(
         version, selection, outcome = settle(lambda: read_scope(sql, principal), compute)
     except ReadError as exc:
         version_error(exc)
-    effective_pack_ids = selection.effective_pack_ids
-    selected_packs = selection.selected_packs
+    selected_packs = outcome.selected_packs
     auto_pack = selection.auto_pack_active
     for warning in selection.warnings:
         click.echo(cli_warning_text(warning), err=True)
     for sp in selected_packs:
         click.echo(
-            f"info: auto-pack selected '{sp['pack_id']}' "
-            f"(score={sp['score']:.1f}, matched={sp['matched'][:6]})",
+            f"info: auto-pack prefers '{sp['pack_id']}' (share of the first results={sp['score']:.2f})",
             err=True,
         )
 
@@ -1586,7 +1571,7 @@ def query(
             "question": question,
             "spaces_filter": space_filter,
             "pack_filter": {
-                "pack_ids": effective_pack_ids,
+                **selection.packs_searched(outcome.selected_packs, brief=False),
                 "auto_pack": bool(auto_pack),
                 "include_unpackaged": selection.include_unpackaged_effective,
             },
@@ -1615,7 +1600,7 @@ def query(
     _say("\n", ("Query:", "bold"), f" {question}")
     if selected_packs:
         sp = selected_packs[0]
-        _say((f"Auto-pack selected pack={sp['pack_id']} score={sp['score']:.1f}", "dim"))
+        _say((f"Auto-pack prefers pack={sp['pack_id']} score={sp['score']:.2f}", "dim"))
     console.print(f"[dim]Found {len(results)} result(s)[/dim]\n")
 
     for i, result in enumerate(results, 1):
@@ -1987,13 +1972,9 @@ def packs_list() -> None:
     from opencrab.pack.ownership import list_packs_for, origin_fields
     from opencrab.pack.read_scope import assert_registry_covers_graph
 
-    # #147: auto_pack candidate selection (pack_selection.resolve_packs)
-    # already filters by scope, sourcing its candidates from the SQL packs
-    # table (#397) with the on-disk manifest only enriching fields -- leaving
-    # this command unfiltered would be self-contradictory (a pack this
-    # command would refuse to auto-select is still listed here with its
-    # title, node/edge counts and path exposed) and, per invariant 7, would
-    # leak the existence of someone else's private pack.
+    # #147: the queries read the packs of the scope only. An unfiltered list here
+    # would show someone else's private pack (invariant 7) with its title, counts
+    # and path.
     try:
         principal = require_local_principal()
     except RuntimeError as exc:

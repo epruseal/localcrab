@@ -29,12 +29,8 @@ from tests.test_single_mode_auth_lock_order import (
     fresh_tool_context as _tool_context,  # noqa: F401  (MCP 도구 컨텍스트를 비우는 고정물이다)
 )
 
-# manifest에만 있는 고유 토큰. SQL packs 표와 제목에는 없다. auto_pack 문턱(점수 10)을 넘기려고
-# 키워드 둘(5점씩)과 태그 하나(4점)를 둔다.
+# manifest에만 있는 고유 토큰. SQL packs 표와 제목에는 없다.
 _TOKEN = "t13zorbquux"
-_TOKEN2 = "t13quuxzorb"
-_TAG = "t13tag"
-_QUESTION = f"{_TOKEN} {_TOKEN2} {_TAG}"
 _OTHER_ID = "t13-outside-scope"
 
 # 읽기 경로가 root에 만들면 안 되는 이름(옛 다섯 파일, 삭제 저널, .env)과, 저장소를 여는 읽기 명령이
@@ -82,7 +78,7 @@ def _prepare(tmp_path, monkeypatch, *, packs: bool = True):
     built = _authorized_and_pointed(tmp_path, monkeypatch)
     _single_env(monkeypatch, built.root)
     if packs:
-        _put_manifests(built.root, [(built.pack_id, [_TOKEN, _TOKEN2], [_TAG]), (_OTHER_ID, ["t13other"], [])])
+        _put_manifests(built.root, [(built.pack_id, [_TOKEN], []), (_OTHER_ID, ["t13other"], [])])
     return built
 
 
@@ -117,30 +113,6 @@ def _content_pack_list(built, **arguments):
         return dispatch_tool("content_pack_list", arguments)
 
 
-def _resolve_with(sql, built, question: str):
-    """이미 연 sql 저장소로 resolve_packs를 부른다."""
-    from opencrab.auth import principal_scope
-    from opencrab.config import get_settings
-    from opencrab.pack.read_scope import read_scope
-    from opencrab.services.pack_selection import resolve_packs
-
-    principal = _owner(built)
-    with principal_scope(principal):
-        scope = read_scope(sql, principal)
-        return resolve_packs(
-            question, None, True, False, get_settings().local_data_dir,
-            scope=scope, raise_on_error=True, sql=sql, principal=principal,
-        )
-
-
-def _resolve(built, question: str):
-    stores = _make_four(_single_settings(built.root))
-    try:
-        return _resolve_with(stores[3], built, question)
-    finally:
-        _close_all(stores)
-
-
 # ---------------------------------------------------------------------------
 # 정상
 # ---------------------------------------------------------------------------
@@ -162,7 +134,7 @@ def test_t13_n1_registry_reads_root_packs(tmp_path, monkeypatch):
     again = get_pack(local_data_dir, built.pack_id)
     assert again is not None
     assert again.pack_id == built.pack_id
-    assert again.keywords == [_TOKEN, _TOKEN2]
+    assert again.keywords == [_TOKEN]
 
 
 def test_t13_n2a_packs_list_reads_root_packs(tmp_path, monkeypatch):
@@ -197,14 +169,6 @@ def test_t13_n3_content_pack_list_enrichment(tmp_path, monkeypatch):
     built = _prepare(tmp_path, monkeypatch)
     result = _content_pack_list(built, query=_TOKEN)
     assert [pack["pack_id"] for pack in result["packs"]] == [built.pack_id], result
-
-
-def test_t13_n4_resolve_packs_enrichment(tmp_path, monkeypatch):
-    """T13-N4: resolve_packs auto_pack이 manifest keywords의 토큰으로 그 팩을 고른다."""
-    built = _prepare(tmp_path, monkeypatch)
-    selection = _resolve(built, _QUESTION)
-    assert [item["pack_id"] for item in selection.selected_packs] == [built.pack_id], selection
-    assert selection.effective_pack_ids == [built.pack_id]
 
 
 def test_t13_n5_journal_and_lock_paths(tmp_path, monkeypatch):
@@ -290,12 +254,13 @@ def test_t13_g1a_pure_reads_leave_root_entries_alone(tmp_path, monkeypatch, vari
     """T13-G1a: 순수 읽기 함수는 root에 새 이름을 만들지 않고 이름을 지우지도 않는다.
 
     첫 단계는 저장소를 열기 전의 root에서 돈다. 저장소 생성자가 write.lock을 먼저 만들면 순수 함수가
-    write.lock을 잡는 결함이 새 이름으로 보이지 않기 때문이다. 둘째 단계는 저장소를 연 뒤 resolve_packs를 부른다.
+    write.lock을 잡는 결함이 새 이름으로 보이지 않기 때문이다. 둘째 단계는 저장소를 연 뒤 후보를 읽는다.
     """
     from opencrab import locking
     from opencrab.config import get_settings
-    from opencrab.ontology.pack_registry import get_pack, load_pack_registry
+    from opencrab.ontology.pack_registry import get_pack, load_candidates, load_pack_registry
     from opencrab.pack import delete_journal
+    from opencrab.pack.ownership import list_packs_for
 
     built = _prepare(tmp_path, monkeypatch, packs=(variant == "packs_present"))
     # 단계 1: 저장소를 열지 않은 root.
@@ -310,11 +275,12 @@ def test_t13_g1a_pure_reads_leave_root_entries_alone(tmp_path, monkeypatch, vari
     _assert_names_change(before, after, NO_NEW_NAMES)
     if variant == "packs_absent":
         assert "packs" not in after
-    # 단계 2: 저장소 넷을 연 뒤의 resolve_packs.
+    # 단계 2: 저장소 넷을 연 뒤의 load_candidates.
     stores = _make_four(_single_settings(built.root))
     try:
         opened = _listing(built.root)
-        _resolve_with(stores[3], built, _QUESTION)
+        found = load_candidates(list_packs_for(stores[3], _owner(built)), local_data_dir, stores[0])
+        assert built.pack_id in [pack.pack_id for pack in found]
         _assert_names_change(opened, _listing(built.root), NO_NEW_NAMES)
     finally:
         _close_all(stores)

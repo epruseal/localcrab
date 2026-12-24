@@ -234,40 +234,6 @@ def test_shared_context_body_error_precedes_reset(monkeypatch, outer_type, bound
 
 
 @pytest.mark.parametrize("outer_type", [RuntimeError, asyncio.CancelledError])
-@pytest.mark.parametrize("reason", ["batch_bm25", "batch_fts"])
-@pytest.mark.parametrize("observer_type", [RuntimeError, asyncio.CancelledError])
-def test_selection_dispatch_observer_cancel(outer_type, reason, observer_type):
-    from opencrab.ontology.pack_registry import PackInfo, _choose_by_content_with_warnings
-
-    trace = Trace("selection-dispatch")
-    emit = trace.emit
-    failure = observer_type("observer")
-    reached = []
-    hybrid = SimpleNamespace(_fts_search_per_pack=lambda *args, **kwargs: {},
-                             _bm25_search_per_pack_with_warnings=lambda *args, **kwargs: ({}, []),
-                             _fts_search=lambda *args, **kwargs: [],
-                             _bm25_search=lambda *args, **kwargs: [])
-    def injected(kind, operation, **fields):
-        if kind == "decision" and operation == "selection.dispatch" and fields.get("reason") == reason:
-            reached.append(reason)
-            raise failure
-        return emit(kind, operation, **fields)
-    trace.emit = injected
-    with observe(trace):
-        try:
-            raise outer_type("outer")
-        except outer_type:
-            if observer_type is asyncio.CancelledError:
-                with pytest.raises(asyncio.CancelledError) as caught:
-                    _choose_by_content_with_warnings("question", [PackInfo(pack_id="p1")], hybrid, None)
-                assert caught.value is failure
-            else:
-                result = _choose_by_content_with_warnings("question", [PackInfo(pack_id="p1")], hybrid, None)
-                assert result == ([], [], [])
-    assert reached == [reason] and trace.failed
-
-
-@pytest.mark.parametrize("outer_type", [RuntimeError, asyncio.CancelledError])
 @pytest.mark.parametrize("body_type", [None, RuntimeError, asyncio.CancelledError])
 @pytest.mark.parametrize("observer_type", [RuntimeError, asyncio.CancelledError])
 def test_phase_end_observer_failure(outer_type, body_type, observer_type):

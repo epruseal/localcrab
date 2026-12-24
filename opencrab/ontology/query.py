@@ -18,12 +18,14 @@ import ctypes
 import dataclasses
 import functools
 import logging
+import math
 import os
 import re
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
 from typing import Any
@@ -40,11 +42,13 @@ from opencrab.ontology import leg_failure as _leg_failure
 from opencrab.ontology import result_text as _result_text
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
+from opencrab.ontology.reranker import _RRF_K
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
 from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, text_id_source
 from opencrab.pack.write_gate import public_properties
 from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_ID
+from opencrab.stores import _prepared_embeddings
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._source_integrity import validate_source_row_payload
 from opencrab.stores.resilient_embedding import fallback_trace
@@ -61,6 +65,13 @@ logger = logging.getLogger(__name__)
 _EMBED_FALLBACK_WARNING = (
     "embedding: the local fallback model embedded this question, so vector "
     "scores and close ranks can differ slightly from the primary embedding server"
+)
+
+_IN_PREFERRED_PACK = "in the preferred pack: "
+# #1205: this many first results choose the pack of ``prefer_pack``.
+_VOTERS = 10
+_PREFERRED_PACK_FAILED = (
+    "auto_pack: the search in the preferred pack failed, so the results are in the order of all packs"
 )
 
 # Edge-type weights for graph expansion scoring
@@ -243,6 +254,8 @@ class QueryOutcome:
 
     results: list[QueryResult]
     warnings: list[str] = field(default_factory=list)
+    # #1205: the pack that ``prefer_pack`` chose, as ``{"pack_id", "score"}``, or nothing.
+    selected_packs: list[dict[str, Any]] = field(default_factory=list)
 
     def __iter__(self):
         return iter(self.results)
@@ -635,6 +648,86 @@ def _fold_identical_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         kind = _FOLDED_MEMBERS if same else _FOLDED_VERSIONS
         output[home] = {**output[home], kind: [*output[home].get(kind, ()), item]}
     return output
+
+
+@dataclass
+class _Found:
+    """What ``HybridQuery._search`` ranked, before the results are written out."""
+
+    items: list[dict[str, Any]]
+    warnings: list[str]
+    parts: dict[str, Any] = field(default_factory=dict)       # node_id -> the stored pieces that the legs found
+    arrivals: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    most: int | None = None                                   # the rerank cap
+
+
+def _held(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """What one ranked item stands for: itself and the items folded into it."""
+    return [item, *(item.get(_FOLDED_MEMBERS) or []), *(item.get(_FOLDED_VERSIONS) or [])]
+
+
+def _held_ids(item: dict[str, Any]) -> set[str]:
+    return {node_id for each in _held(item) if (node_id := each.get("node_id"))}
+
+
+@observed("vote")
+def _vote(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The pack that the first results point to, or None without results (#1205).
+
+    Each of the first ``_VOTERS`` results gives ``1 / (60 + rank)`` to its pack, and to the
+    packs of the results folded into it. The pack with the highest sum wins, and the first
+    one of equal sums. ``score`` is its share of all the votes. No pack is searched for this,
+    so the choice costs nothing and a question that has results always has a pack.
+    """
+    votes: dict[str, float] = {}
+    for rank, item in enumerate(items[:_VOTERS], 1):
+        for pack_id in dict.fromkeys(p for each in _held(item) if (p := scope_pack_id(each))):
+            votes[pack_id] = votes.get(pack_id, 0.0) + 1 / (_RRF_K + rank)
+    if not votes:
+        return None
+    best = max(votes, key=votes.__getitem__)
+    return {"pack_id": best, "score": round(votes[best] / sum(votes.values()), 4)}
+
+
+@observed("take_turns")
+def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
+    """Join the ranking over all packs and the ranking in the preferred pack (#1205).
+
+    The two give one result each in turn, and the ranking over all packs starts. A result
+    that is already in the list, also as a folded one, is passed over for the next one of the
+    same ranking. So the first place stays, and the first half of both rankings is in the
+    answer. A sum of ``1 / (60 + rank)`` does not do this: a tenth place in both rankings is
+    above a first place in one. The score of a result is the higher one of its two scores,
+    and never above the score before it. Contract: docs/ARCHITECTURE.md, "앞세운 팩".
+    """
+    def score(item: dict[str, Any]) -> float:
+        return item.get("rerank_score") or item.get("score") or 0.0
+
+    best: dict[str, float] = {}
+    for item in (*whole.items, *own.items):
+        for node_id in _held_ids(item):
+            best[node_id] = max(best.get(node_id, 0.0), score(item))
+
+    most = limit if whole.most is None else min(limit, whole.most)
+    # A line of the second search alone does not speak of all the results.
+    only_own = [f"{_IN_PREFERRED_PACK}{w}" for w in own.warnings if w not in whole.warnings]
+    out = _Found([], [w for w in [*whole.warnings, *only_own] if "fusion: " not in w],
+                 arrivals={**own.arrivals, **whole.arrivals}, most=whole.most)
+    taken: set[str] = set()
+    top = math.inf
+    turns = [(whole, iter(whole.items)), (own, iter(own.items))]
+    while turns and len(out.items) < most:
+        found, rest = turn = turns.pop(0)
+        item = next((each for each in rest if not _held_ids(each) & taken), None)
+        if item is None:
+            continue
+        turns.append(turn)
+        ids = _held_ids(item)
+        taken |= ids
+        top = min(top, max([score(item), *(best[node_id] for node_id in ids)]))
+        out.items.append({**item, "score": top, "rerank_score": top})  # the reader of an item takes a zero for a missing score
+        out.parts.update({node_id: found.parts[node_id] for node_id in ids if node_id in found.parts})
+    return out
 
 
 @observed("reserve")
@@ -1322,6 +1415,7 @@ class HybridQuery:
         use_fts: bool = True,
         version: Any = None,
         canonical_ids: bool = False,
+        prefer_pack: bool = False,
     ) -> QueryOutcome:
         """
         Execute a hybrid query: vector + BM25 + graph expansion, then rerank.
@@ -1359,6 +1453,13 @@ class HybridQuery:
             the parameter could still do was widen a scope past what the
             principal may read. The legs keep their own parameter for
             non-authorization callers; this method passes False.
+        prefer_pack:
+            Also search in the one pack that the results of ``pack_ids`` point to
+            (``_vote``), and give the results of the two searches in turn
+            (``_take_turns``) (#1205). ``selected_packs`` of the outcome names the pack.
+            Results of other packs stay. The question is embedded once. Both searches
+            rank at least ``_VOTERS`` results, so a small ``limit`` gives the first
+            results of a larger one.
 
         Returns
         -------
@@ -1380,6 +1481,57 @@ class HybridQuery:
         that a revision anchor reached carry ``arrivals``. A leg snapshot with
         another record line raises ``VersionEpochMismatchError`` for the whole call.
         """
+        source_rows = _SourceRows(self._doc_store)
+        # A locator is private proof of a source row inside the caller's full
+        # readable scope AND the searched packs. An absent full scope leaves
+        # the searched packs as the only bound.
+        proof_packs = set(pack_ids) & (full_scope if full_scope is not None else set(pack_ids))
+        joins = prefer_pack and limit >= 1 and len(set(pack_ids)) > 1
+        search = functools.partial(
+            self._search, question, source_rows=source_rows, proof_packs=proof_packs, spaces=spaces,
+            limit=max(limit, _VOTERS) if joins else limit,
+            graph_depth=graph_depth, use_bm25=use_bm25, use_rerank=use_rerank, use_fts=use_fts, version=version,
+        )
+        with _prepared_embeddings.reused() if joins else nullcontext() as embed_no_more:
+            found = search(pack_ids)
+            chosen = _vote(found.items) if prefer_pack else None
+            if joins and chosen is not None:
+                embed_no_more()
+                try:
+                    found = _take_turns(found, search([chosen["pack_id"]]), limit)
+                except ReadError as exc:
+                    if exc.error != _leg_failure.SEARCH_FAILED:
+                        raise
+                    found.warnings.append(_PREFERRED_PACK_FAILED)
+        if not pack_ids:
+            return QueryOutcome([], found.warnings)
+        outcome = self._shown(
+            found, pack_ids=pack_ids, spaces=spaces, limit=limit, version=version, canonical_ids=canonical_ids,
+            source_rows=source_rows, proof_packs=proof_packs,
+        )
+        outcome.selected_packs = [chosen] if chosen is not None else []
+        return outcome
+
+    def _search(
+        self,
+        question: str,
+        pack_ids: list[str],
+        *,
+        source_rows: _SourceRows,
+        proof_packs: set[str],
+        spaces: list[str] | None,
+        limit: int,
+        graph_depth: int,
+        use_bm25: bool,
+        use_rerank: bool,
+        use_fts: bool,
+        version: Any,
+    ) -> _Found:
+        """Search the legs in ``pack_ids`` and rank what they found. See ``query`` for the parameters.
+
+        ``proof_packs`` bounds the source rows that can prove a locator: the
+        caller's full readable scope AND the packs of the query.
+        """
         result_lists: list[list[dict[str, Any]]] = []
         # #810 HS1: pass the scope to a leg only when it exists, so a leg that a
         # test or a caller replaced keeps its old signature outside a version store.
@@ -1387,10 +1539,6 @@ class HybridQuery:
         arrivals_by_node: dict[str, list[dict[str, Any]]] = {}
         include_unpackaged = False
         profile = _profile_for_query(question, limit, graph_depth)
-        # A locator is private proof of a source row inside the caller's full
-        # readable scope AND the searched packs. An absent full scope leaves
-        # the searched packs as the only bound.
-        proof_packs = set(pack_ids) & (full_scope if full_scope is not None else set(pack_ids))
 
         # #51: the warnings are a local list. This object serves many requests at once, so a
         # list on the instance would mix their warnings.
@@ -1410,9 +1558,8 @@ class HybridQuery:
         # filter". Returning first makes both unreachable with an empty
         # scope instead of relying on each of them to be defensive.
         if not pack_ids:
-            return QueryOutcome([], warnings)
+            return _Found([], warnings)
 
-        source_rows = _SourceRows(self._doc_store)
         # #1128: a leg that could not search adds its line, and the other legs go on. A leg
         # that was not asked for, or that the store does not have, is in neither count.
         searched = failed = 0
@@ -1527,8 +1674,8 @@ class HybridQuery:
             #
             # This normalization promises leg-to-leg SCALE alignment only.
             # It does not promise relevance: which document ends up
-            # relevant is decided upstream, by which packs even entered the
-            # candidate pool (#397's auto_pack fix), not by this merge step.
+            # relevant is decided upstream, by what each leg found, not by this
+            # merge step.
             # Making that split explicit turns two merge-order effects into
             # deterministic rules instead of incidental behaviour:
             # (1) When two or more legs each contribute a top item that
@@ -1600,6 +1747,23 @@ class HybridQuery:
             if limit > rerank_cap and len(merged) >= rerank_cap:
                 warnings.append(f"limit: a query with reranking returns at most {rerank_cap} results; more can match")
             merged = merged[:rerank_cap]
+        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap)
+
+    def _shown(
+        self,
+        found: _Found,
+        *,
+        pack_ids: list[str],
+        spaces: list[str] | None,
+        limit: int,
+        version: Any,
+        canonical_ids: bool,
+        source_rows: _SourceRows,
+        proof_packs: set[str],
+    ) -> QueryOutcome:
+        """The first ``limit`` ranked items as results. See ``query`` for the parameters."""
+        merged, warnings = found.items, found.warnings
+        parts_by_node, arrivals_by_node = found.parts, found.arrivals
 
         # #810 HS1 (design 8.2): one version block per revision result of the returned
         # window, folded members included. The cost is bound by the returned results.
@@ -1876,10 +2040,7 @@ class HybridQuery:
     def _bm25_acquire_state(self) -> Bm25CacheState | None:
         """Cold-build or probe once, then return the current cache state.
 
-        Shared by ``_bm25_search_state`` (one search) and
-        ``_bm25_search_per_pack`` (many searches on one pinned state), so one
-        code path owns the cold build, the fingerprint probe and
-        ``mark_stale``. Raises when the cold build raises; callers decide the
+        It owns the cold build, the fingerprint probe and ``mark_stale``. Raises when the cold build raises; callers decide the
         containment.
         """
         state = self._bm25.state
@@ -1960,85 +2121,6 @@ class HybridQuery:
         except Exception as exc:
             logger.warning("BM25 search error: %s", exc)
             return [], [_leg_failure.BM25_FAILED]
-
-    def _bm25_search_per_pack(
-        self,
-        question: str,
-        spaces: list[str] | None,
-        limit: int,
-        *,
-        pack_ids: list[str],
-        version: Any = None,
-    ) -> dict[str, list[dict[str, Any]]] | None:
-        """#411: per-pack top-``limit`` BM25 hits on ONE pinned cache state.
-
-        The content fallback probes every candidate pack. A per-pack
-        ``_bm25_search`` call runs the fingerprint probe (a whole-table
-        ``COUNT(*)``) each time. This method probes once, pins the state, and
-        searches all packs on that state in one call (one consistent
-        generation, as in a single ``query()``). #781: the scores use the
-        statistics of all requested packs, so they differ from a loop of
-        one-pack searches; each pack's hits are the hits of that pack in a
-        search over all requested packs.
-
-        Returns ``None`` when the caller must loop over ``_bm25_search``: an
-        instance-level ``_bm25_search`` override exists, the cold build raised,
-        no state exists, or a per-pack search raised.
-        """
-        return self._bm25_search_per_pack_with_warnings(
-            question, spaces, limit, pack_ids=pack_ids,
-            **({"version": version} if version is not None else {}),
-        )[0]
-
-    @observed("selection.batch_bm25")
-    def _bm25_search_per_pack_with_warnings(
-        self,
-        question: str,
-        spaces: list[str] | None,
-        limit: int,
-        *,
-        pack_ids: list[str],
-        version: Any = None,
-    ) -> tuple[dict[str, list[dict[str, Any]]] | None, list[str]]:
-        """``_bm25_search_per_pack`` plus the coverage warnings of that probe.
-
-        #541 design 4.5: the auto-pack probe forwards these warnings to the
-        pack selection, so a probe on a partial index stays visible. #1128: ``None``
-        with ``BM25_FAILED`` means that the search failed. ``None`` alone means that
-        this store has no such search.
-        """
-        if self.__dict__.get("_bm25_search") is not None:
-            return None, []
-        if not pack_ids:
-            return {}, []
-        ds = self._node_index_store()
-        if ds is not None:
-            found = self._node_index_search(ds, question, spaces, limit, pack_ids, True, version)
-            if found is not None:
-                hits, warnings = found
-                return {pid: hits.get(pid, []) for pid in pack_ids}, warnings
-        self._memory_path_entered()
-        exclude = _memory_exclusion(version)
-        degraded = _degraded(version)
-        try:
-            state = self._bm25_acquire_state()
-            if state is None:
-                return None, degraded
-            # #781: one call scores every pack with the statistics of all of them,
-            # as the DB node index does in per-pack mode.
-            found = state.index.search_per_pack(
-                question, spaces=spaces, limit=limit, pack_ids=pack_ids, **exclude
-            )
-            out: dict[str, list[dict[str, Any]]] = {}
-            for pid in pack_ids:
-                hits = found.get(pid, [])
-                for hit in hits:
-                    hit["source"] = "bm25"
-                out[pid] = hits
-            return out, self._coverage_warnings(state, pack_ids) + degraded
-        except Exception as exc:
-            logger.warning("BM25 per-pack search error: %s", exc)
-            return None, [_leg_failure.BM25_FAILED, *degraded]
 
     @observed("query.bm25")
     def _bm25_search_with_warnings(
@@ -2148,58 +2230,6 @@ class HybridQuery:
                 "metadata": h.get("metadata") or {},
             })
         return out
-
-    @observed("selection.batch_fts")
-    def _fts_search_per_pack(
-        self,
-        question: str,
-        spaces: list[str] | None,
-        limit: int,
-        *,
-        pack_ids: list[str],
-        version: Any = None,
-    ) -> dict[str, list[dict[str, Any]]] | None:
-        """#437: per-pack top-``limit`` FTS hits in one doc-store call.
-
-        Returns ``{pack_id: hits}`` shaped like ``_fts_search`` hits (packs
-        without a hit are absent), or ``None`` when the caller must loop over
-        ``_fts_search`` instead, because the doc store has no
-        ``keyword_search_per_pack``. A call that failed raises ``LegFailedError``
-        (#1128): the caller also loops, but the scores of the loop differ.
-        """
-        ds = self._doc_store
-        per_pack = getattr(ds, "keyword_search_per_pack", None)
-        if ds is None or per_pack is None or not getattr(ds, "supports_keyword", False):
-            return None
-        if not pack_ids:
-            return {}
-        try:
-            raw = per_pack(
-                question, pack_ids=pack_ids, per_pack_limit=limit, spaces=spaces,
-                **({"version": version} if version is not None else {}),
-            )
-            if not isinstance(raw, dict):
-                return None
-            key = _merge_keys(version, [h for hits in raw.values() for h in hits])
-        except _ENDS_THE_QUERY:
-            raise
-        except Exception as exc:
-            logger.warning("FTS per-pack keyword search error: %s", exc)
-            raise LegFailedError(_leg_failure.FTS_FAILED) from None
-        return {
-            pid: [
-                {
-                    "source": "keyword",
-                    "source_id": h.get("source_id"),
-                    "node_id": key(h),
-                    "score": h.get("score", 0.0),
-                    "text": h.get("text"),
-                    "metadata": h.get("metadata") or {},
-                }
-                for h in hits
-            ]
-            for pid, hits in raw.items()
-        }
 
     @observed("query.vector")
     def _vector_search(

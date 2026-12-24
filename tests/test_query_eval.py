@@ -494,9 +494,9 @@ def test_a_leg_that_failed_only_in_the_whole_scope_search_fails_the_pool(world, 
 
 
 @pytest.mark.parametrize(("leg", "store", "method", "good"), [
-    ("fts", "docs", "keyword_search", 2), ("vector", "vector", "query", 2), ("bm25", "docs", "node_bm25_search", 3)])
+    ("fts", "docs", "keyword_search", 2), ("vector", "vector", "query", 2), ("bm25", "docs", "node_bm25_search", 2)])
 def test_a_leg_that_failed_only_when_the_pool_asks_it_alone(world, monkeypatch, capsys, leg, store, method, good):
-    """pool의 두 질의가 성공한 뒤 레그 하나를 직접 부를 때의 실패다. 키워드의 셋 가운데 하나는 자동 선택의 탐침이다."""
+    """pool의 두 질의가 성공한 뒤 레그 하나를 직접 부를 때의 실패다."""
     _prepare(world)
     original, asked = qe.Legs.__init__, []
 
@@ -548,35 +548,11 @@ def test_auto_pack_run_keeps_the_chosen_pack(world, capsys):
     assert world.pack not in out.out + out.err
 
 
-def test_a_question_that_matches_no_pack_is_not_a_failure(world):
+def test_a_question_without_results_chooses_no_pack(world):
     _prepare(world)
-    _write(world.questions, [{**_q("none"), "question": "zzz"}])
+    _write(world.questions, [{**_q("none"), "question": "zzz", "args": {"spaces": ["policy"]}}])
     assert qe.main([*_args(world, "run", "run.json"), "--auto-pack"]) == 0
     assert json.loads((world.tmp / "run.json").read_text())["results"][0]["packs"] == []
-
-
-def test_a_failed_pack_choice_fails_the_run(world, monkeypatch, capsys):
-    """제품은 선택의 예외를 전체에서 찾기로 바꾼다. 도구는 고르지 않은 것으로 세지 않는다."""
-    from opencrab.ontology import pack_registry
-    from opencrab.ontology.query import HybridQuery
-    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-
-    def fail(*_args, **_kwargs):
-        raise RuntimeError("비밀 자료")
-
-    _prepare(world)
-    for name, owner, method, how, code in (
-        ("a", pack_registry, "load_candidates", fail, "auto_pack_failed"),
-        ("b", LocalSQLDocStore, "keyword_search_per_pack", fail, "leg_error_probe"),
-        # 선택이 부른 BM25가 검색의 BM25로 세어지면 빠진 것을 모른다.
-        ("c", HybridQuery, "_bm25_search_with_warnings", lambda *_a, **_k: ([], []), "leg_missing_bm25"),
-    ):
-        with monkeypatch.context() as patch:
-            patch.setattr(owner, method, how)
-            assert qe.main([*_args(world, "run", name), "--auto-pack"]) == 1
-            assert qe.main(_args(world, "pool", f"pool-{name}")) == 1
-        error = capsys.readouterr().err
-        assert error.count(f"node {code}") + error.count(f"{code}: node") == 2 and "비밀" not in error
 
 
 def test_manifests_in_the_copy_are_part_of_the_data(world):

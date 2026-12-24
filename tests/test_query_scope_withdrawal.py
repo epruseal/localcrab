@@ -315,13 +315,13 @@ def test_the_settled_answer_uses_one_pack_set_everywhere(env, monkeypatch):
 
 @needs_fts
 @pytest.mark.parametrize("entry", ["mcp", "rest"])
-def test_auto_pack_does_not_choose_a_pack_withdrawn_during_the_probe(env, monkeypatch, entry):
+def test_auto_pack_does_not_choose_a_pack_withdrawn_during_the_search(env, monkeypatch, entry):
     args = {"pack_ids": None, "auto_pack": True}
     chosen = env.ask(entry, "gone", **args)
     assert [p["pack_id"] for p in chosen["selected_packs"]] == [OTHER]
     calls = withdraw_at(env, monkeypatch, type(env.docs), "node_bm25_search", "private", before=False)
     raced = env.ask(entry, "gone", **args)
-    assert len(calls) >= 2 and raced["selected_packs"] == []
+    assert calls and OTHER not in [p["pack_id"] for p in raced["selected_packs"]]
     assert OTHER not in json.dumps(raced) and "gone article" not in json.dumps(raced)
     assert raced == env.ask(entry, "gone", **args)
 

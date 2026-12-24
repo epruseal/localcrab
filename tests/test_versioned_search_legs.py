@@ -336,31 +336,30 @@ def test_memory_bm25_without_versions_has_no_warning(env, monkeypatch):
     assert warns == base_warns and DEGRADED_WARNING not in warns
 
 
-# -- 자동 선택(H-T10) ----------------------------------------------------------
+# -- 앞세운 팩(H-T10, H-T19) ---------------------------------------------------
 
-def test_auto_pack_selection_picks_the_pack_with_the_current_version(env, monkeypatch):
-    """H-T10: 팩 X에는 맞는 만료 판본만, 팩 Y에는 맞는 현재 판본이 있으면 탐침이 Y를 고른다."""
-    from opencrab.services.pack_selection import resolve_packs
-
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
+@pytest.mark.parametrize(("args", "chosen"), [({}, OTHER), ({"valid_at": "2020-06-01"}, PACK), ({"spaces": ["evidence"]}, PACK)])
+def test_auto_pack_chooses_from_the_accepted_versions(env, args, chosen):
+    """만료 판본이 더 잘 맞는 팩을 고르지 않는다(#1205). 시점과 ``spaces``가 다르면 고르는 팩도 다르다."""
     crowded(env, pack=PACK, specs=[("old", "2020-01-01", "2021-01-01", "zz-near omega omega omega")])
-    crowded(env, pack=OTHER, logical="law:L:art7",
-            specs=[("now", "2025-01-01", None, "zz-near omega current")])
-    _ready(env)
-    from opencrab.pack.read_scope import read_scope
+    crowded(env, pack=PACK, logical="law:L:art6", space="evidence",
+            specs=[("e", "2022-01-01", None, "zz-far omega other words of a longer text")])
+    crowded(env, pack=OTHER, logical="law:L:art7", specs=[("now", "2021-06-01", None, "zz-near omega current")])
+    crowded(env, pack=OTHER, logical="law:L:art8", specs=[("now2", "2021-06-01", None, "zz-near omega again")])
+    got = env.query("omega", pack_ids=None, auto_pack=True, limit=5, **args)
+    assert [p["pack_id"] for p in got["selected_packs"]] == [chosen], got["results"]
 
-    def pick(version):
-        sel = resolve_packs("omega", None, True, False, str(env.d), scope=read_scope(env.sql, env.principal),
-                            raise_on_error=True, sql=env.sql, principal=env.principal, hybrid=env.hybrid,
-                            graph=env.graph,
-                            **({"version": version} if version is not None else {}))
-        return [p["pack_id"] for p in sel.selected_packs]
 
-    got = pick(env.scope())
-    assert OTHER in got and PACK not in got
-    # 대조: 판본 조건이 없으면 만료 판본의 높은 점수로 X를 고른다.
-    assert PACK in pick(None)
+def test_the_second_search_reads_the_same_versions_and_spaces(env):
+    crowded(env, pack=OTHER, logical="law:L:art7", specs=[("old", "2020-01-01", "2021-01-01", "zz-near omega omega omega"),
+                                                          ("now", "2021-06-01", None, "zz-near omega current")])
+    crowded(env, pack=OTHER, logical="law:L:art8", specs=[("now2", "2021-06-01", None, "zz-near omega again")])
+    crowded(env, pack=OTHER, logical="law:L:art9", space="evidence", specs=[("ev", "2021-06-01", None, "zz-near omega omega evidence")])
+    crowded(env, pack=PACK, specs=[("p", "2021-06-01", None, "zz-far omega other")])
+    for args in ({}, {"valid_at": "2020-06-01"}, {"spaces": ["evidence"]}, {"spaces": ["resource"]}):
+        on, off = (env.query("omega", pack_ids=None, auto_pack=auto, limit=10, **args) for auto in (True, False))
+        assert {r["node_id"] for r in on["results"]} == {r["node_id"] for r in off["results"]} != set(), args
+        assert [p["pack_id"] for p in on["selected_packs"]] == [OTHER]
 
 
 # -- space(H-T19) --------------------------------------------------------------
@@ -447,31 +446,6 @@ def test_graph_arrivals_follow_the_space_filter(env):
     # 대조: space 조건이 없으면 T의 도착이 결과에 있다.
     got_all, _ = expand(None)
     assert {cid_t, "law:P:t"} <= got_all
-
-
-def test_auto_pack_selection_follows_the_space_filter(env, monkeypatch):
-    """H-T19 자동 선택: 팩 X에는 T의 맞는 개정본만, 팩 Y에는 S의 맞는 개정본만 있으면 ``spaces``가 고를 팩을 정한다."""
-    from opencrab.pack.read_scope import read_scope
-    from opencrab.services.pack_selection import resolve_packs
-
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
-    env.record(batch(rev("law:A:t", "t", "2025-01-01", None, "zz-near omega omega omega evidence",
-                         space="evidence"), pack=PACK))
-    env.record(batch(rev("law:A:s", "s", "2025-01-01", None, "zz-near omega resource"), pack=OTHER))
-    _ready(env)
-
-    def pick(spaces):
-        sel = resolve_packs("omega", None, True, False, str(env.d), scope=read_scope(env.sql, env.principal),
-                            raise_on_error=True, sql=env.sql, principal=env.principal, hybrid=env.hybrid,
-                            graph=env.graph,
-                            spaces=spaces, version=env.scope())
-        return [p["pack_id"] for p in sel.selected_packs]
-
-    resource = pick(["resource"])
-    assert OTHER in resource and PACK not in resource
-    evidence = pick(["evidence"])
-    assert PACK in evidence and OTHER not in evidence
 
 
 # -- REST 대체 검색(H-T20) ------------------------------------------------------

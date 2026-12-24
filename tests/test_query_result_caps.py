@@ -732,17 +732,6 @@ class TestOntologyQueryHandler:
         assert block["members"][0]["truncation"]["fields"][0]["original_chars"] == 30_000
         assert "truncation" not in response["results"][0]
 
-    def test_selected_packs_matched_is_cut(self):
-        from opencrab.services.pack_selection import PackSelection
-
-        selection = PackSelection(
-            [PACK], [{"pack_id": PACK, "score": 3.0, "matched": ["source:" + "s" * 9000]}], [], False, False
-        )
-        with patch("opencrab.services.pack_selection.resolve_packs", return_value=selection):
-            response = _query([_qr("n1", "t")])
-        entry = response["selected_packs"][0]
-        assert len(entry["matched"][0]) == LIMIT and "truncation" in entry
-
     def test_over_budget_drops_tail_results_and_total_counts_returned(self, monkeypatch):
         results = [_qr(f"n{i}", "x" * 3000, score=1.0 - i / 100) for i in range(10)]
         full = _query(results)

@@ -1,10 +1,7 @@
-"""#437: one-MATCH per-pack FTS probe of the content fallback.
+"""#437: ``keyword_search_per_pack`` gives the hits of each pack with one MATCH.
 
 The control group of the hits is one ``keyword_search`` over all the
 requested packs, cut per pack (#814: one statistic for the whole call).
-The ``_choose_by_content`` wiring must make the same selection as the old
-loop (``keyword_search`` once per pack) on this data, ties included, while
-the doc-store call count stays independent of the candidate pack count.
 """
 from __future__ import annotations
 
@@ -12,10 +9,10 @@ import sqlite3
 
 import pytest
 
-from opencrab.ontology.pack_registry import PER_PACK_PROBE_LIMIT, PackInfo, _choose_by_content
-from opencrab.ontology.query import HybridQuery
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._document_indexes import drop_document_indexes
+
+PER_PACK_LIMIT = 50
 
 
 @pytest.fixture()
@@ -28,9 +25,9 @@ def store(tmp_path):
 
 
 def _seed(store: LocalSQLDocStore) -> list[str]:
-    """Big pack over the probe limit, small pack, tie group, other space,
+    """Big pack over the largest limit, small pack, tie group, other space,
     numeric pack_id, unpackaged row."""
-    for i in range(PER_PACK_PROBE_LIMIT + 10):
+    for i in range(PER_PACK_LIMIT + 10):
         store.upsert_source(
             f"big-{i:03d}",
             "common " * (1 + i % 3) + f"filler{i} word",
@@ -65,7 +62,7 @@ def _loop(store, query, pack_ids, limit, spaces=None):
 @pytest.mark.parametrize("query", ["common", "common rareword", "rareword tied", "zzz"])
 def test_per_pack_equals_per_pack_loop(store, query, spaces):
     packs = _seed(store)
-    for limit in (1, 5, PER_PACK_PROBE_LIMIT):
+    for limit in (1, 5, PER_PACK_LIMIT):
         assert store.keyword_search_per_pack(
             query, pack_ids=packs, per_pack_limit=limit, spaces=spaces
         ) == _loop(store, query, packs, limit, spaces)
@@ -155,88 +152,3 @@ def test_malformed_metadata_row_does_not_crash(store, tmp_path):
     assert store.keyword_search_per_pack(
         "rareword", pack_ids=packs, per_pack_limit=5
     ) == _loop(store, "rareword", packs, 5)
-
-
-class _CountingStore:
-    """Delegates to a real store and counts the FTS calls."""
-
-    supports_keyword = True
-
-    def __init__(self, inner, *, per_pack: bool = True):
-        self._inner = inner
-        self.keyword_calls = 0
-        self.per_pack_calls = 0
-        if per_pack:
-            self.keyword_search_per_pack = self._per_pack
-
-    def keyword_search(self, *a, **k):
-        self.keyword_calls += 1
-        return self._inner.keyword_search(*a, **k)
-
-    def _per_pack(self, *a, **k):
-        self.per_pack_calls += 1
-        return self._inner.keyword_search_per_pack(*a, **k)
-
-
-class _NoBm25(HybridQuery):
-    def __init__(self, ds):
-        super().__init__(None, None)
-        self._doc_store = ds
-
-    def _bm25_search(self, question, spaces, limit, *, pack_ids):
-        return []
-
-
-def _registry(n_extra: int) -> list[PackInfo]:
-    ids = ["big", "small", "tie", "other-space", "empty", "7"]
-    ids += [f"filler-pack-{i}" for i in range(n_extra)]
-    return [PackInfo(pack_id=i, title="", description="") for i in ids]
-
-
-@pytest.mark.parametrize("query", ["rareword", "common", "tied", "common tied text"])
-@pytest.mark.parametrize("spaces", [None, ["s1"]])
-def test_choose_by_content_same_as_loop(store, query, spaces):
-    _seed(store)
-    reg = _registry(20)
-    fast = _CountingStore(store)
-    slow = _CountingStore(store, per_pack=False)
-    a = _choose_by_content(query, reg, _NoBm25(fast), spaces)
-    b = _choose_by_content(query, reg, _NoBm25(slow), spaces)
-    assert a == b
-    assert fast.keyword_calls == 0 and fast.per_pack_calls == 1
-    assert slow.keyword_calls == len(reg)
-
-
-def test_fts_call_count_independent_of_pack_count(store):
-    _seed(store)
-    calls = []
-    for extra in (0, 50, 200):
-        ds = _CountingStore(store)
-        _choose_by_content("rareword", _registry(extra), _NoBm25(ds), None)
-        calls.append(ds.per_pack_calls + ds.keyword_calls)
-    assert len(set(calls)) == 1
-
-
-def test_per_pack_failure_falls_back_to_loop(store):
-    _seed(store)
-
-    class _Boom(_CountingStore):
-        def _per_pack(self, *a, **k):
-            raise RuntimeError("boom")
-
-    ds = _Boom(store)
-    reg = _registry(3)
-    got = _choose_by_content("rareword", reg, _NoBm25(ds), None)
-    want = _choose_by_content(
-        "rareword", reg, _NoBm25(_CountingStore(store, per_pack=False)), None
-    )
-    assert got == want
-    assert ds.keyword_calls == len(reg)
-
-
-def test_store_without_capability_uses_loop(store):
-    _seed(store)
-    ds = _CountingStore(store, per_pack=False)
-    reg = _registry(2)
-    _choose_by_content("rareword", reg, _NoBm25(ds), None)
-    assert ds.keyword_calls == len(reg)

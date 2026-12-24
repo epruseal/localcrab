@@ -283,45 +283,43 @@ def http_auth(local_principal):
 
 # ===========================================================================
 # 1. Pack selection logic
-#    MCP(ontology_query) 와 CLI(query) 가 공유하는 choose_packs + load_pack_registry 분기
+#    MCP(ontology_query) 와 CLI(query) 가 공유하는 팩 선택 분기
 # ===========================================================================
 
 
 class TestPackSelectionMCP:
     """MCP ontology_query 의 auto_pack / pack_ids 우선순위 / 임계값 / include_unpackaged 분기."""
 
-    def test_auto_pack_selects_single_pack(self, local_env):
-        _write_pack_manifest(
-            local_env,
-            "lantern-pack",
-            title="Lantern Pack",
-            description="about lantern",
-            keywords=["lantern"],
-        )
+    def test_auto_pack_prefers_a_pack_and_searches_them_all(self, local_env):
+        """#1205: the choice comes from the search, and it does not limit the packs."""
         from opencrab.mcp import tools
 
-        # #147: lantern-pack must be owned by the bound principal ("test-user")
-        # or auto_pack's candidate list is filtered to empty BEFORE scoring
-        # (resolve_packs filters the disk registry to `p.pack_id in scope`
-        # before choose_packs runs) regardless of how well the query matches.
-        ctx = _mock_query_ctx(
-            [_make_query_result(pack_id="lantern-pack")], sql=_owned_sql("lantern-pack")
-        )
+        ctx = _mock_query_ctx([_make_query_result(pack_id="lantern-pack")], sql=_owned_sql("lantern-pack", "other-pack"))
+        chosen = [{"pack_id": "lantern-pack", "score": 0.6}]
+        ctx["hybrid"].query.return_value.selected_packs = chosen
         with patch.object(tools, "_get_context", return_value=ctx):
             resp = tools.ontology_query("tell me about lantern", auto_pack=True)
 
-        # 정확히 1개 선택, pack_id 박제. score 값은 키워드/alias 가중 합이라 구조만 검증.
-        assert len(resp["selected_packs"]) == 1
-        assert resp["selected_packs"][0]["pack_id"] == "lantern-pack"
-        assert isinstance(resp["selected_packs"][0]["score"], float)
-        assert isinstance(resp["selected_packs"][0]["matched"], list)
-        assert resp["pack_filter"]["pack_ids"] == ["lantern-pack"]
-        assert resp["pack_filter"]["auto_pack"] is True
-        assert resp["pack_filter"]["include_unpackaged"] is False
-        # 정상 선택 시 warnings 키는 없다.
-        assert "warnings" not in resp["pack_filter"]
-        # auto_pack이 effective_pack_ids를 hybrid.query에 전달했는지.
-        assert ctx["hybrid"].query.call_args.kwargs["pack_ids"] == ["lantern-pack"]
+        assert resp["selected_packs"] == chosen
+        assert resp["pack_filter"] == {
+            "pack_ids": None, "pack_count": 2, "scope": "all_readable", "preferred_pack": "lantern-pack",
+            "auto_pack": True, "include_unpackaged": False,
+        }
+        called = ctx["hybrid"].query.call_args.kwargs
+        assert called["pack_ids"] == ["lantern-pack", "other-pack"] and called["prefer_pack"] is True
+
+    def test_auto_pack_without_a_result_chooses_nothing(self, local_env):
+        from opencrab.mcp import tools
+
+        ctx = _mock_query_ctx([], sql=_owned_sql())
+        with patch.object(tools, "_get_context", return_value=ctx):
+            resp = tools.ontology_query("anything", auto_pack=True)
+
+        assert resp["selected_packs"] == []
+        # #147, #1068: an empty readable scope has the size 0.
+        assert resp["pack_filter"] == {
+            "pack_ids": None, "pack_count": 0, "scope": "all_readable", "auto_pack": True, "include_unpackaged": False,
+        }
 
     def test_pack_ids_take_priority_over_auto_pack(self, local_env):
         from opencrab.mcp import tools
@@ -338,53 +336,6 @@ class TestPackSelectionMCP:
         assert resp["pack_filter"]["warnings"] == ["pack_ids provided; ignoring auto_pack"]
         # 명시 pack_ids 우선이므로 selected_packs는 비어 있다 (auto 선택 미수행).
         assert resp["selected_packs"] == []
-
-    def test_auto_pack_below_threshold_falls_back(self, local_env):
-        _write_pack_manifest(
-            local_env,
-            "lantern-pack",
-            title="Lantern Pack",
-            description="about lantern",
-            keywords=["lantern"],
-        )
-        from opencrab.mcp import tools
-
-        # #147: own lantern-pack so it survives resolve_packs's scope filter
-        # and reaches choose_packs -- this test's whole point is that the
-        # KEYWORD MATCH is what falls short, not the scope filter.
-        ctx = _mock_query_ctx([], sql=_owned_sql("lantern-pack"))
-        with patch.object(tools, "_get_context", return_value=ctx):
-            resp = tools.ontology_query("totally unrelated random words", auto_pack=True)
-
-        assert resp["selected_packs"] == []
-        # #147: "no explicit pack_ids" resolves to the caller's whole readable
-        # scope, here the one owned pack. #1068: the response gives the size of
-        # that scope, not the list.
-        assert resp["pack_filter"]["pack_ids"] is None
-        assert resp["pack_filter"]["pack_count"] == 1
-        assert resp["pack_filter"]["scope"] == "all_readable"
-        assert resp["pack_filter"]["auto_pack"] is True
-        # #147: wording changed -- there is no more "full-store search" state
-        # to fall back to; the fallback is the caller's own readable scope.
-        assert resp["pack_filter"]["warnings"] == [
-            "auto_pack could not select a pack above the score threshold; "
-            "searching all packs you can read"
-        ]
-
-    def test_auto_pack_no_registry_falls_back(self, local_env):
-        """packs 디렉토리가 없으면 (registry 비어 있음) 임계값 미달과 동일하게 fallback."""
-        from opencrab.mcp import tools
-
-        # No pack owned either -- scope is empty, same as an empty disk registry.
-        ctx = _mock_query_ctx([], sql=_owned_sql())
-        with patch.object(tools, "_get_context", return_value=ctx):
-            resp = tools.ontology_query("anything", auto_pack=True)
-
-        assert resp["selected_packs"] == []
-        # #147, #1068: an empty readable scope has the size 0.
-        assert resp["pack_filter"]["pack_ids"] is None
-        assert resp["pack_filter"]["pack_count"] == 0
-        assert "warnings" in resp["pack_filter"]
 
     def test_include_unpackaged_without_pack_filter_warns(self, local_env):
         from opencrab.mcp import tools
@@ -443,7 +394,7 @@ class TestPackSelectionMCP:
 
 
 class TestPackSelectionCLI:
-    """CLI query --json-envelope 가 MCP와 동일한 choose_packs 로직을 쓰는지 박제."""
+    """CLI query --json-envelope 가 MCP와 동일한 resolve_packs를 쓰는지 박제."""
 
     def _run_envelope(self, args):
         from click.testing import CliRunner
@@ -511,25 +462,6 @@ class TestPackSelectionCLI:
             "include_unpackaged": False,
         }
 
-    def test_cli_auto_pack_selects_and_emits_info(self, local_env):
-        self._bootstrap_cli_user("lantern-pack")
-        _write_pack_manifest(
-            local_env,
-            "lantern-pack",
-            title="Lantern Pack",
-            description="about lantern",
-            keywords=["lantern"],
-        )
-        result, env = self._run_envelope(
-            ["query", "tell me about lantern", "--auto-pack", "--json-envelope"]
-        )
-        assert result.exit_code == 0
-        assert "auto-pack selected 'lantern-pack'" in result.output
-        assert env["pack_filter"]["pack_ids"] == ["lantern-pack"]
-        assert env["pack_filter"]["auto_pack"] is True
-        assert len(env["selected_packs"]) == 1
-        assert env["selected_packs"][0]["pack_id"] == "lantern-pack"
-
     def test_cli_pack_id_priority_warns_to_stderr(self, local_env):
         self._bootstrap_cli_user("pack-a")
         result, env = self._run_envelope(
@@ -553,181 +485,6 @@ class TestPackSelectionCLI:
         out = result.output
         parsed = json.loads(out[out.index("[") :])
         assert parsed == []
-
-
-class TestResolvePacksErrorPolicy:
-    """공통 서비스 resolve_packs 의 예외 정책 분기 박제:
-    MCP(raise_on_error=False) 는 graceful degrade(AUTO_PACK_FAILED 경고),
-    CLI(raise_on_error=True) 는 예외 전파.
-
-    #397: auto_pack 의 후보 소스가 SQL list_packs_for 로 바뀌면서, 이
-    클래스가 주입하던 실패 지점도 (구 후보 소스였던) load_pack_registry 에서
-    list_packs_for 로 옮긴다. sql/principal 은 list_packs_for 가
-    monkeypatch 로 완전히 대체되므로 자리만 채우는 MagicMock 이다."""
-
-    @staticmethod
-    def _boom(*_a, **_k):
-        raise RuntimeError("kaboom")
-
-    def test_auto_pack_failure_graceful(self, monkeypatch):
-        from opencrab.services.pack_selection import AUTO_PACK_FAILED, resolve_packs
-
-        monkeypatch.setattr("opencrab.pack.ownership.list_packs_for", self._boom)
-        sel = resolve_packs(
-            "q", None, True, False, "/tmp",
-            scope=frozenset(), raise_on_error=False,
-            sql=MagicMock(), principal=MagicMock(),
-        )
-        # #147: effective_pack_ids is never None -- no requested pack_ids
-        # resolves to the caller's (here empty) readable scope, a concrete list.
-        assert sel.effective_pack_ids == []
-        assert sel.selected_packs == []
-        assert [w.code for w in sel.warnings] == [AUTO_PACK_FAILED]
-        # #168: detail is the exception's type name only, never str(exc) --
-        # "kaboom" (the backend message) must not reach the caller verbatim.
-        assert sel.warnings[0].detail == "RuntimeError"
-
-    def test_auto_pack_failure_raises(self, monkeypatch):
-        from opencrab.services.pack_selection import resolve_packs
-
-        monkeypatch.setattr("opencrab.pack.ownership.list_packs_for", self._boom)
-        with pytest.raises(RuntimeError):
-            resolve_packs(
-                "q", None, True, False, "/tmp",
-                scope=frozenset(), raise_on_error=True,
-                sql=MagicMock(), principal=MagicMock(),
-            )
-
-    def test_manifest_only_failure_does_not_block_sql_candidates(self, monkeypatch):
-        """#397: 매니페스트(파일시스템) 스캔 단독 실패는 SQL 후보를 막지
-        않는다. SQL 조회는 성공하는데 load_pack_registry 만 실패하면,
-        AUTO_PACK_FAILED 경고 없이 SQL-only 후보로 계속 진행해야 한다."""
-        from opencrab.services.pack_selection import AUTO_PACK_FAILED, resolve_packs
-
-        monkeypatch.setattr(
-            "opencrab.pack.ownership.list_packs_for",
-            lambda sql, principal: [
-                {"pack_id": "pack-a", "title": "quantum widget research", "description": ""}
-            ],
-        )
-        monkeypatch.setattr(
-            "opencrab.ontology.pack_registry.load_pack_registry", self._boom
-        )
-        sel = resolve_packs(
-            "quantum widget research", None, True, False, "/tmp",
-            scope=frozenset({"pack-a"}), raise_on_error=False,
-            sql=MagicMock(), principal=MagicMock(),
-        )
-        assert AUTO_PACK_FAILED not in [w.code for w in sel.warnings]
-        assert sel.selected_packs and sel.selected_packs[0]["pack_id"] == "pack-a"
-        assert sel.effective_pack_ids == ["pack-a"]
-
-    def test_pack_ids_override_does_not_touch_registry(self, monkeypatch):
-        # pack_ids 가 있으면 auto_pack 은 무력화되어 registry 를 건드리지 않는다
-        # (override 경고만 — 예외 함수가 호출되면 안 됨).
-        from opencrab.services.pack_selection import PACK_IDS_OVERRIDE_AUTO, resolve_packs
-
-        monkeypatch.setattr("opencrab.pack.ownership.list_packs_for", self._boom)
-        # scope must include "pack-a" or narrow() drops it and adds an extra
-        # PACK_IDS_OUT_OF_SCOPE warning this test isn't about.
-        sel = resolve_packs(
-            "q", ["pack-a"], True, False, "/tmp",
-            scope=frozenset({"pack-a"}), raise_on_error=True,
-            sql=MagicMock(), principal=MagicMock(),
-        )
-        assert sel.effective_pack_ids == ["pack-a"]
-        assert sel.auto_pack_active is False
-        assert [w.code for w in sel.warnings] == [PACK_IDS_OVERRIDE_AUTO]
-
-
-class TestResolvePacksContentFallback:
-    """#400 §5 배선: choose_packs(제목/설명/키워드/태그 리터럴 게이트)가 빈
-    리스트를 낸 뒤에만, ``hybrid``가 주어졌을 때 resolve_packs가 콘텐츠
-    폴백(_choose_by_content)으로 넘어간다. 단위 시험은
-    tests/test_pack_registry.py의 test_t400_content_fallback_* 가 맡고,
-    여기서는 그 폴백이 resolve_packs 배선을 실제로 타는지만 확인한다."""
-
-    def test_content_fallback_selects_pack_the_lexical_gate_missed(self, monkeypatch):
-        from opencrab.services.pack_selection import AUTO_PACK_BELOW_THRESHOLD, resolve_packs
-
-        # title/description 어디에도 질의 토큰이 없다 -- choose_packs는 반드시 빈 리스트.
-        monkeypatch.setattr(
-            "opencrab.pack.ownership.list_packs_for",
-            lambda sql, principal: [
-                {"pack_id": "pack-a", "title": "기타 자료", "description": "분류 없음"}
-            ],
-        )
-
-        class _FakeHybrid:
-            def _bm25_search(self, question, spaces, limit, *, pack_ids):
-                return [{"pack_id": pack_ids[0], "text": "네오다임 합금 규격", "score": 3.5}]
-
-            def _fts_search(self, question, spaces, limit, *, pack_ids):
-                return []
-
-        sel = resolve_packs(
-            "네오다임", None, True, False, "/tmp",
-            scope=frozenset({"pack-a"}), raise_on_error=False,
-            sql=MagicMock(), principal=MagicMock(),
-            hybrid=_FakeHybrid(), spaces=None,
-        )
-        assert AUTO_PACK_BELOW_THRESHOLD not in [w.code for w in sel.warnings]
-        assert sel.selected_packs and sel.selected_packs[0]["pack_id"] == "pack-a"
-        assert sel.effective_pack_ids == ["pack-a"]
-
-    def test_no_hybrid_skips_fallback_and_reports_below_threshold(self, monkeypatch):
-        """hybrid=None(기본값)이면 콘텐츠 폴백을 아예 타지 않는다 -- #400
-        이전과 동일하게 AUTO_PACK_BELOW_THRESHOLD로 저조 처리."""
-        from opencrab.services.pack_selection import AUTO_PACK_BELOW_THRESHOLD, resolve_packs
-
-        monkeypatch.setattr(
-            "opencrab.pack.ownership.list_packs_for",
-            lambda sql, principal: [
-                {"pack_id": "pack-a", "title": "기타 자료", "description": "분류 없음"}
-            ],
-        )
-        sel = resolve_packs(
-            "네오다임", None, True, False, "/tmp",
-            scope=frozenset({"pack-a"}), raise_on_error=False,
-            sql=MagicMock(), principal=MagicMock(),
-        )
-        assert sel.selected_packs == []
-        assert [w.code for w in sel.warnings] == [AUTO_PACK_BELOW_THRESHOLD]
-
-    def test_hybrid_not_probed_when_lexical_gate_already_selected(self, monkeypatch):
-        """설계 §7 항목7 (회귀 대조군). hybrid가 주어져도 choose_packs가 이미
-        후보를 냈으면 resolve_packs는 콘텐츠 폴백을 아예 부르지 않는다 --
-        hybrid mock이 호출됐는지 자체를 assert한다(코드 대조가 아니라
-        resolve_packs 배선을 직접 관측)."""
-        from opencrab.services.pack_selection import resolve_packs
-
-        # exact title이 질의와 같아 +50 직접 보너스로 기본 임계값을 넘긴다.
-        # 이 대조군은 fragment recall이 아니라 lexical-first 배선만 검증한다.
-        monkeypatch.setattr(
-            "opencrab.pack.ownership.list_packs_for",
-            lambda sql, principal: [
-                {"pack_id": "pack-a", "title": "네오다임 합금 규격", "description": ""}
-            ],
-        )
-
-        class _PoisonHybrid:
-            """호출되면 즉시 실패한다 -- 폴백이 잘못 실행되면 이 테스트가 그
-            자리에서 AssertionError로 잡아낸다."""
-
-            def _bm25_search(self, question, spaces, limit, *, pack_ids):
-                raise AssertionError("lexical 게이트가 이미 후보를 냈는데 콘텐츠 폴백이 호출됐다")
-
-            def _fts_search(self, question, spaces, limit, *, pack_ids):
-                raise AssertionError("lexical 게이트가 이미 후보를 냈는데 콘텐츠 폴백이 호출됐다")
-
-        sel = resolve_packs(
-            "네오다임 합금 규격", None, True, False, "/tmp",
-            scope=frozenset({"pack-a"}), raise_on_error=False,
-            sql=MagicMock(), principal=MagicMock(),
-            hybrid=_PoisonHybrid(), spaces=None,
-        )
-        assert sel.selected_packs and sel.selected_packs[0]["pack_id"] == "pack-a"
-        assert sel.effective_pack_ids == ["pack-a"]
 
 
 # ===========================================================================

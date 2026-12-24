@@ -71,7 +71,6 @@ VECTOR_TABLE = "vectors_kure"
 DISPLAY_NAMES = {"user_a": "search-baseline A", "user_b": "search-baseline B"}
 COVERAGE_PREFIX = "BM25 coverage"
 OUT_OF_SCOPE = "pack_ids_out_of_scope"
-NO_PACK_CHOSEN = "auto_pack_below_threshold"
 
 
 # ---------------------------------------------------------------------------
@@ -1000,11 +999,6 @@ def judge_bundle(entry: dict[str, Any], truth: dict[str, tuple[str, str]], reada
         cls = "pass"
     result["class"] = cls
     out["combined"] = result
-    # A wrong pack hides the answer. No pack means a search of every readable pack (#1064).
-    # With one readable pack that search looks like a choice. An error in the choice stays a wrong pack.
-    expected = bool(entry["auto_pack"] and entry["expect_pack"])
-    out["no_pack"] = expected and NO_PACK_CHOSEN in selection["warnings"]
-    out["wrong_pack"] = expected and not out["no_pack"] and list(selection["effective"]) != [entry["expect_pack"]]
     return out
 
 
@@ -1018,7 +1012,7 @@ def selftest_cases() -> list[tuple[str, str, str]]:
 
     def entry(**over: Any) -> dict[str, Any]:
         base = {"limit": 3, "spaces": None, "forbidden": ["f1"], "decoys": ["d1"],
-                "gold": ["g1"], "auto_pack": False, "expect_pack": None,
+                "gold": ["g1"], "auto_pack": False,
                 "expect_scope_warning": False, "expect_empty": False,
                 "must_hit": {"bm25": ["g1"], "fts": ["g1"], "vector": [], "combined": ["g1"]}}
         base.update(over)
@@ -1073,17 +1067,6 @@ def selftest_cases() -> list[tuple[str, str, str]]:
         judged = judge_bundle(ent, truth, readable, selection, leg_map, combined)
         actual = judged["combined"]["class"] if target == "combined" else judged["legs"][target]["class"]
         results.append((name, expected, actual))
-    judged = judge_bundle(entry(auto_pack=True, expect_pack="p2"), truth, readable, sel, legs(), comb())
-    results.append(("wrong pack", "wrong_pack", "wrong_pack" if judged["wrong_pack"] else "no_flag"))
-    judged = judge_bundle(entry(auto_pack=True, expect_pack="p2"), truth, readable,
-                          {"effective": ["p1", "p2"], "warnings": [NO_PACK_CHOSEN]}, legs(), comb())
-    results.append(("no pack", "no_pack", "no_pack" if judged["no_pack"] and not judged["wrong_pack"] else "no_flag"))
-    judged = judge_bundle(entry(auto_pack=True, expect_pack="p1"), truth, readable,
-                          {"effective": ["p1"], "warnings": [NO_PACK_CHOSEN]}, legs(), comb())
-    results.append(("no pack among one", "no_pack", "no_pack" if judged["no_pack"] else "no_flag"))
-    judged = judge_bundle(entry(auto_pack=True, expect_pack="p2"), truth, readable,
-                          {"effective": ["p1", "p2"], "warnings": ["auto_pack_failed"]}, legs(), comb())
-    results.append(("failed choice", "wrong_pack", "wrong_pack" if judged["wrong_pack"] else "no_flag"))
     # Gold past the top limit does not count as found (design 7.1).
     gold_past_limit = [{"id": "d1", "members": []}, {"id": "g1", "members": []}]
     judged = judge_bundle(entry(limit=1), truth, readable, sel, legs(), comb(gold_past_limit))
@@ -1409,11 +1392,9 @@ def _cmd_run_with_watchdog(args, corpus, work, run_dir, out, manifest, packs, qu
         started = time.perf_counter()
         timer.start(started)
         try:
-            selection = resolve_packs(
-                q["text"], q["pack_ids"], q["auto_pack"], False, str(run_dir), scope=scope,
-                raise_on_error=False, sql=sql, principal=principal_a, hybrid=hq, spaces=q["spaces"])
+            selection = resolve_packs(q["pack_ids"], q["auto_pack"], False, scope=scope)
             outcome = hq.query(q["text"], pack_ids=selection.effective_pack_ids, full_scope=scope,
-                               spaces=q["spaces"], limit=q["limit"])
+                               spaces=q["spaces"], limit=q["limit"], prefer_pack=selection.auto_pack_active)
             ended = time.perf_counter()
             elapsed = (ended - started) * 1000.0
             timer.end(ended)
@@ -1550,7 +1531,6 @@ def _cmd_run_with_watchdog(args, corpus, work, run_dir, out, manifest, packs, qu
             judged, selection, warnings = last
             per_query.append({"qid": q["qid"], "kind": q["kind"], "shape": q["shape"],
                               "selection": selection, "combined_warnings": warnings,
-                              "wrong_pack": judged["wrong_pack"], "no_pack": judged["no_pack"],
                               "legs": {**judged["legs"], "combined": judged["combined"]}})
         phase_cpu["warm"] = time.process_time() - cpu0
         report["queries"] = per_query
@@ -1847,9 +1827,7 @@ def _cmd_run_with_watchdog(args, corpus, work, run_dir, out, manifest, packs, qu
     defects["concurrent_dup"] = conc_violations["dup"]
     report["summary"] = {"classes": classes, "latency": latency, "leg_latency": legs_summary,
                          "repeat_defects": defects, "repeat_classes": repeat_classes,
-                         "discarded_bundles": discarded_bundles,
-                         "wrong_pack": sum(1 for e in per_query if e["wrong_pack"]),
-                         "no_pack": sum(1 for e in per_query if e["no_pack"])}
+                         "discarded_bundles": discarded_bundles}
 
     def met(value: Any, limit: float) -> bool | None:
         return None if value is None else value <= limit
@@ -1866,9 +1844,8 @@ def _cmd_run_with_watchdog(args, corpus, work, run_dir, out, manifest, packs, qu
     req["quality_partial_silent"] = {"observed": defects["partial_silent"], "limit": 0}
     req["quality_scope_error"] = {"observed": defects["scope_error"], "limit": 0}
     req["quality_warning_dropped"] = {"observed": defects["warning_dropped"], "limit": 0}
-    req["quality_wrong_pack"] = {"observed": report["summary"]["wrong_pack"], "limit": 0}
     for key in ("quality_leak", "quality_dup", "quality_combined_non_pass", "quality_partial_silent",
-                "quality_scope_error", "quality_warning_dropped", "quality_wrong_pack"):
+                "quality_scope_error", "quality_warning_dropped"):
         req[key]["met"] = req[key]["observed"] == 0
     req["quality_leg_non_pass"]["met"] = all(v == 0 for v in req["quality_leg_non_pass"]["observed"].values())
     for shape, limit in REQ_LATENCY_P95_MS.items():

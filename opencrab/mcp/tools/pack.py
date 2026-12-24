@@ -1415,8 +1415,8 @@ def content_pack_list(
     query:
         Optional relevance filter. Every readable registered pack is a
         candidate (not just graph-loaded ones); each is scored with the
-        same deterministic scorer and the same pack texts auto_pack uses
-        (``load_candidates``, #91), and packs scoring zero are dropped.
+        deterministic scorer ``score_packs`` on the pack texts of
+        ``load_candidates`` (#91), and packs scoring zero are dropped.
         Ordering is ``(score desc, pack_id asc)``.
     limit:
         Cap on returned packs. Defaults to 10 when ``query`` is given.
@@ -1521,8 +1521,7 @@ def _rank_packs(query: str, enriched: list[dict[str, Any]], candidates: list[Any
     """Score candidate packs against ``query``; deterministic ordering.
 
     ``enriched`` is content_pack_list's per-pack display list. ``candidates``
-    come from ``load_candidates``, the function auto_pack uses, so the
-    two paths give one pack the same score and order (#91).
+    come from ``load_candidates`` (#91).
     """
     from opencrab.ontology.pack_registry import score_packs
 

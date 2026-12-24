@@ -358,15 +358,15 @@ def test_a_query_that_names_no_pack_gets_the_size_of_the_scope(env):
              "auto_pack": False, "include_unpackaged": False}
     assert _ask(env, pack_ids=None)["pack_filter"] == whole
     assert _ask(env, pack_ids=[])["pack_filter"] == whole
-    missed = _ask(env, "아무 팩에도 없는 말 qqqqq", pack_ids=None, auto_pack=True)["pack_filter"]
-    assert missed["pack_ids"] is None and missed["pack_count"] == 2 and missed["warnings"]
+    missed = _ask(env, pack_ids=None, auto_pack=True, spaces=["policy"])["pack_filter"]
+    assert missed["pack_ids"] is None and missed["pack_count"] == 2 and "preferred_pack" not in missed
 
     named = {"pack_ids": [PACK], "auto_pack": False, "include_unpackaged": False}
     assert _ask(env, pack_ids=[PACK])["pack_filter"] == named
     family = _ask(env, pack_ids=None, pack_family=PACK)["pack_filter"]
     assert family == {**named, "pack_family": PACK}
-    chosen = _ask(env, f"{PACK} 신고 기한 연장", pack_ids=None, auto_pack=True)
-    assert chosen["selected_packs"] and chosen["pack_filter"]["pack_ids"] == [PACK]
+    chosen = _ask(env, "신고 기한 연장", pack_ids=None, auto_pack=True)
+    assert chosen["pack_filter"] == {**whole, "auto_pack": True, "preferred_pack": PACK}
     # A named pack out of the scope searches nothing. That is not the whole scope.
     assert _ask(env, pack_ids=[OTHER])["pack_filter"]["pack_ids"] == []
     listed = env.rest("신고", principal=env.reader, pack_ids=None)["pack_filter"]["pack_ids"]

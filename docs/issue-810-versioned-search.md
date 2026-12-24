@@ -1,5 +1,7 @@
 # #810 설계: 혼합 검색과 근거 응답의 시점 판본 계약
 
+> `auto_pack`은 #1205부터 팩마다 본문을 찾지 않는다([앞세운 팩](ARCHITECTURE.md)). 이 문서에서 자동 선택의 탐침을 적은 곳은 그 앞의 동작이다.
+
 대상 이슈는 #810이다. 우산 이슈 #805의 다섯째 하위 설계다. 의미 계약은 [`docs/issue-806-time-semantics.md`](issue-806-time-semantics.md)(이하 #806 계약), 저장 모델은 [`docs/issue-807-version-storage-model.md`](issue-807-version-storage-model.md)(이하 #807 모델), 쓰기 계약은 [`docs/issue-808-write-contract.md`](issue-808-write-contract.md)(이하 #808 계약), 읽기 계약은 [`docs/issue-809-point-in-time-query.md`](issue-809-point-in-time-query.md)(이하 #809 계약)다. 이 문서는 네 문서의 규칙 번호(`T-`, `E-`, `S-`, `W-`, `Q-`)를 그대로 인용한다. 이 문서의 결정 번호는 `H-`다.
 
 이 판은 v4다. 설계 판정 1회차부터 3회차까지의 지적과 리드 재정의 반영은 20절에 있다.

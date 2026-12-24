@@ -4,18 +4,14 @@ import json
 import re
 from pathlib import Path
 
-import pytest
-
 from opencrab.ontology.pack_registry import (
     _STOPWORDS,
-    PER_PACK_PROBE_LIMIT,
     PackInfo,
-    _choose_by_content,
     build_candidate_registry,
-    choose_packs,
     get_pack,
     load_pack_registry,
     score_pack,
+    score_packs,
 )
 
 
@@ -74,7 +70,7 @@ def test_t1_manifest_that_is_not_an_object_does_not_hide_the_others(tmp_path: Pa
     assert [(p.pack_id, p.keywords) for p in load_pack_registry(tmp_path)] == [("good", ["harbor"])]
 
 
-def test_t2_choose_packs_top1_with_manifest_words(tmp_path: Path) -> None:
+def test_t2_the_manifest_words_find_a_pack(tmp_path: Path) -> None:
     """영어 제목의 팩을 한국어 낱말로 찾게 하는 것은 manifest의 keywords와 tags다(#997)."""
     _write_manifest(tmp_path, "harbor-pilot-log", {
         "pack_id": "harbor-pilot-log",
@@ -88,42 +84,11 @@ def test_t2_choose_packs_top1_with_manifest_words(tmp_path: Path) -> None:
         "description": "방수/방염 시공 표준 문서 모음",
     })
     registry = load_pack_registry(tmp_path)
-    candidates = choose_packs("도선사 항만 직업 다양성", registry, limit=1)
-    assert candidates, "auto-pack should pick at least one pack"
+    candidates = score_packs("도선사 항만 직업 다양성", registry)
     pack, score, matched = candidates[0]
     assert pack.pack_id == "harbor-pilot-log"
     assert score == 14.0
     assert matched == ["도선사", "항만"]
-
-
-def test_t2_choose_packs_returns_empty_below_threshold(tmp_path: Path) -> None:
-    _write_manifest(tmp_path, "weather-data", {
-        "pack_id": "weather-data",
-        "title": "Daily weather observations",
-        "description": "rainfall and humidity",
-    })
-    registry = load_pack_registry(tmp_path)
-    assert choose_packs("페르소나 분포", registry, limit=1, min_score=50.0) == []
-
-
-def test_t2_choose_packs_explicit_min_score_override(tmp_path: Path) -> None:
-    _write_manifest(tmp_path, "tiny", {"pack_id": "tiny", "title": "tiny"})
-    registry = load_pack_registry(tmp_path)
-    candidates = choose_packs("tiny", registry, limit=1, min_score=0.0)
-    assert candidates and candidates[0][0].pack_id == "tiny"
-
-
-@pytest.mark.parametrize("env_value,expected_min", [(None, 10.0), ("1", 1.0)])
-def test_t2_env_min_score_default(monkeypatch, tmp_path: Path, env_value, expected_min) -> None:
-    _write_manifest(tmp_path, "tiny", {"pack_id": "tiny", "title": "tiny"})
-    registry = load_pack_registry(tmp_path)
-    if env_value is None:
-        monkeypatch.delenv("OPENCRAB_AUTO_PACK_MIN_SCORE", raising=False)
-    else:
-        monkeypatch.setenv("OPENCRAB_AUTO_PACK_MIN_SCORE", env_value)
-    candidates = choose_packs("tiny", registry, limit=1)
-    # The "tiny" pack scores 100 + 50 (pack_id + title), well above either threshold.
-    assert candidates and candidates[0][1] >= expected_min
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +120,7 @@ def test_t400_particle_only_gate_overlap_is_rejected() -> None:
         pack_id="fixture", title="자리 는", description="자리", keywords=["자리"],
     )
     assert score_pack("혈자리 는", pack) == (0.0, [])
-    assert choose_packs("혈자리 는", [pack]) == []
+    assert score_packs("혈자리 는", [pack]) == []
 
 
 def test_t400_script_boundary_fragment_is_not_a_whole_token() -> None:
@@ -184,16 +149,13 @@ def test_t400_whole_word_query_matches_exact_field_value() -> None:
 
 def test_t400_space_separated_query_opens_gate_via_pack_side_fragment() -> None:
     """설계 §7 테스트2b(정정). "자리"가 "별자리" 안에만 내장된 무관 팩에
-    질의 "혈 자리"(공백 있음)는 게이트는 열리되(의도된 비대칭) 기본
-    임계값(10.0) 아래라 선택은 안 되고, 임계값을 낮추면 선택된다. "무조건
-    미선택"은 아니다(라운드4 반례c)."""
+    질의 "혈 자리"(공백 있음)는 게이트가 열린다(의도된 비대칭, 라운드4 반례c)."""
     pack = PackInfo(
         pack_id="stargazing", title="별자리 관측", description="밤하늘 별자리 사진",
         keywords=["별자리"],
     )
     assert score_pack("혈 자리", pack) == (8.0, ["자리"])
-    assert choose_packs("혈 자리", [pack]) == []
-    assert choose_packs("혈 자리", [pack], min_score=5) == [(pack, 8.0, ["자리"])]
+    assert score_packs("혈 자리", [pack]) == [(pack, 8.0, ["자리"])]
     # 공백 없는 질의는 하나의 whole 토큰이라 이 fragment 겹침 경로 자체가 안 열린다.
     assert score_pack("혈자리", pack) == (0.0, [])
 
@@ -228,7 +190,7 @@ def test_t400_title_bonus_is_order_sensitive() -> None:
     """대체 리뷰 차단 지적(PR #405) 반례. 제목 보너스가 문자열 포함 판정에서
     whole-token 부분집합 비교로 바뀌면서, 낱말 구성은 같고 순서만 다른
     제목이 정확히 일치하는 제목과 같은 +50 보너스를 받아 동점이 됐다.
-    안정 정렬 + 기본 limit=1 때문에 나중 후보(정확한 제목)가 탈락한다.
+    그러면 정확한 제목의 팩이 첫 자리를 잃을 수 있다.
     `_phrase_at_boundary`로 substring 판정을 복원해 순서를 구분한다."""
     exact = PackInfo(pack_id="p2", title="dog bites man")
     reordered = PackInfo(pack_id="p1", title="man bites dog")
@@ -241,7 +203,7 @@ def test_t400_title_bonus_is_order_sensitive() -> None:
     assert score_exact == 65.0
     assert score_reordered == 15.0
 
-    chosen = choose_packs("dog bites man", [reordered, exact])
+    chosen = score_packs("dog bites man", [reordered, exact])[:1]
     assert [pack.pack_id for pack, _score, _matched in chosen] == ["p2"]
 
 
@@ -256,9 +218,7 @@ def test_t400_title_bonus_rejects_fragment_without_boundary() -> None:
     고정했었다. 그 판단은 겹침 가점이 이미 게이트로 걸러진 후보의 순위만
     바꾼다는 전제 위에 있었는데, 반례("한의학 경락", 아래
     test_t406_query_fragment_must_not_win_overlap_bonus)가 그 전제를
-    깬다 -- choose_packs는 임계값 미만을 버리고 top-1만 반환하므로 조각
-    겹침 가점이 무관한 팩을 정답 위로 올려 정답을 선택지에서 완전히
-    밀어낼 수 있다. 그래서 #406이 질의 쪽 겹침 가점 판정을 whole-token
+    깬다 -- 조각 겹침 가점이 무관한 팩을 정답 위로 올린다. 그래서 #406이 질의 쪽 겹침 가점 판정을 whole-token
     기준으로 좁혔고, 이 시험의 +5 조각 가점은 사라진다."""
     pack = PackInfo(pack_id="혈자리", title="자리")
     score, matched = score_pack("혈자리", pack)
@@ -272,9 +232,7 @@ def test_t406_query_fragment_must_not_win_overlap_bonus() -> None:
     {"한의학", "경락"}뿐이다. 정답 팩(A)은 이 두 토큰과 직접 만나고,
     오답 팩(B)은 whole-token 접점이 "경락" 하나뿐이며 나머지 점수는
     질의를 조각낸 "의학"/"한의"가 B의 keywords/tags와 겹쳐서 나온다.
-    조각 겹침이 살아 있으면 B(31.0)가 A(23.0)를 이겨 choose_packs가
-    A를 아예 반환하지 않는다(순위 왜곡이 아니라 #400과 같은 선택 실패).
-    수정 후에는 A가 선택되고 B는 임계값을 넘지 못한다."""
+    조각 겹침이 살아 있으면 B(31.0)가 A(23.0)를 이긴다."""
     correct = PackInfo(
         pack_id="tcm-meridian",
         title="한의학 경락 사전",
@@ -294,7 +252,7 @@ def test_t406_query_fragment_must_not_win_overlap_bonus() -> None:
     assert "한의" not in matched_wrong
     assert score_correct > score_wrong
 
-    chosen = choose_packs("한의학 경락", [wrong, correct])
+    chosen = score_packs("한의학 경락", [wrong, correct])[:1]
     assert [pack.pack_id for pack, _score, _matched in chosen] == ["tcm-meridian"]
 
 
@@ -316,7 +274,7 @@ def test_t406_single_char_keyword_tag_overlap_cannot_create_selection() -> None:
         tags=["혈", "맥"],
     )
     assert score_pack("고혈압 혈 맥", wrong) == (0.0, [])
-    chosen = choose_packs("고혈압 혈 맥", [correct, wrong])
+    chosen = score_packs("고혈압 혈 맥", [correct, wrong])[:1]
     assert [pack.pack_id for pack, _score, _matched in chosen] == ["hypertension-guide"]
 
 
@@ -337,7 +295,7 @@ def test_t406_single_char_identity_bonus_is_preserved() -> None:
 def test_t406_normal_whole_tokens_keep_overlap_bonus() -> None:
     """한글 두 낱말인 질의("가을밤하늘 별자리") 경로를 합성 팩으로
     고정한다. 두 낱말은 _tokens()와 _whole_tokens() 모두에 있으므로
-    keyword/tag 가점 18점이 유지되고 기본 임계값을 넘는다."""
+    keyword/tag 가점 18점이 유지된다."""
     pack = PackInfo(
         pack_id="harbor-logistics",
         keywords=["가을밤하늘", "별자리"],
@@ -347,16 +305,13 @@ def test_t406_normal_whole_tokens_keep_overlap_bonus() -> None:
         18.0,
         ["가을밤하늘", "별자리"],
     )
-    assert [candidate.pack_id for candidate, _score, _matched in choose_packs(
-        "가을밤하늘 별자리", [pack]
-    )] == ["harbor-logistics"]
 
 
 def test_t400_pack_id_bonus_is_order_sensitive() -> None:
     """대체 리뷰 차단 지적(PR #405, review-cli-d611860). pack_id 보너스가
     whole-token 부분집합 비교라 낱말 구성은 같고 순서만 다른 pack_id가
-    정확한 pack_id와 동점(+100)이 됐다. 안정 정렬 + 기본 limit=1 때문에
-    나중 후보(정확한 pack_id)가 탈락한다. title과 달리 pack_id는 구분자
+    정확한 pack_id와 동점(+100)이 됐다. 그러면 정확한 pack_id의 팩이
+    첫 자리를 잃을 수 있다. title과 달리 pack_id는 구분자
     관용(하이픈 vs 공백, `test_t400_hyphenated_pack_id_bonus_via_whole_
     token_subset`)을 지켜야 하므로 `_phrase_at_boundary`가 아니라
     `_phrase_tokens_in_order`(순서 보존 연속 부분열 비교)로 고친다."""
@@ -371,7 +326,7 @@ def test_t400_pack_id_bonus_is_order_sensitive() -> None:
     assert score_exact == 100.0
     assert score_reordered == 0.0
 
-    chosen = choose_packs("dog-bites-man", [reordered, exact])
+    chosen = score_packs("dog-bites-man", [reordered, exact])[:1]
     assert [pack.pack_id for pack, _score, _matched in chosen] == ["dog-bites-man"]
 
 
@@ -389,188 +344,6 @@ def test_t400_source_label_bonus_is_order_sensitive() -> None:
     assert any(m.startswith("source:") for m in matched_exact)
     assert score_reordered == 0.0
     assert score_exact == 30.0
-
-
-# ---------------------------------------------------------------------------
-# #400 §4: _choose_by_content -- BM25/FTS 콘텐츠 폴백. score_pack()의 게이트가
-# 전부 닫혔을 때(title/description/keywords/tags 어디에도 리터럴이 없을 때)만
-# 쓰는 마지막 안전망. 실제 HybridQuery 대신 pack_id별 히트를 미리 준비해 두는
-# 가짜 객체로 격리 시험한다.
-# ---------------------------------------------------------------------------
-
-
-class _FakeHybrid:
-    """``hybrid._bm25_search``/``_fts_search``만 흉내 낸다. 호출 인자(질의,
-    spaces, limit, pack_ids)를 그대로 기록해 배선(§7 항목10) 확인에 쓴다."""
-
-    def __init__(
-        self,
-        bm25_by_pack: dict[str, list[dict]] | None = None,
-        fts_by_pack: dict[str, list[dict]] | None = None,
-    ) -> None:
-        self.bm25_by_pack = bm25_by_pack or {}
-        self.fts_by_pack = fts_by_pack or {}
-        self.bm25_calls: list[tuple] = []
-        self.fts_calls: list[tuple] = []
-
-    def _bm25_search(self, question, spaces, limit, *, pack_ids):
-        self.bm25_calls.append((question, spaces, limit, tuple(pack_ids)))
-        pid = pack_ids[0]
-        return list(self.bm25_by_pack.get(pid, []))
-
-    def _fts_search(self, question, spaces, limit, *, pack_ids):
-        self.fts_calls.append((question, spaces, limit, tuple(pack_ids)))
-        pid = pack_ids[0]
-        return list(self.fts_by_pack.get(pid, []))
-
-
-def test_t400_content_fallback_selects_pack_by_literal_body_text() -> None:
-    """설계 §7 항목1. title/description엔 없는 고유명사가 doc 본문에만
-    whole 토큰으로 있으면 콘텐츠 폴백이 그 팩을 고른다."""
-    pack = PackInfo(pack_id="misc-pack", title="기타 자료", description="분류 없음")
-    hybrid = _FakeHybrid(
-        bm25_by_pack={"misc-pack": [{"pack_id": "misc-pack", "text": "네오다임 합금 규격", "score": 3.5}]},
-    )
-    candidates, truncated = _choose_by_content("네오다임", [pack], hybrid, spaces=None)
-    assert truncated == []
-    assert len(candidates) == 1
-    got_pack, score, matched = candidates[0]
-    assert got_pack.pack_id == "misc-pack"
-    assert matched == ["네오다임"]
-    assert score == 10.0  # 기본 OPENCRAB_AUTO_PACK_MIN_SCORE -- 실제 BM25 점수가 아니라 문턱값 자체
-
-
-def test_t400_content_fallback_rejects_fragment_only_body_hit() -> None:
-    """§4.3. 원문 재검증은 substring 스캔이 아니라 whole-토큰 집합 비교다 --
-    "art"가 "cartography" 안에서 우연히 잡히는 것과 같은 모양의 오탐을 막는다."""
-    pack = PackInfo(pack_id="geo-pack", title="지도", description="지도 제작")
-    hybrid = _FakeHybrid(
-        bm25_by_pack={"geo-pack": [{"pack_id": "geo-pack", "text": "cartography basics", "score": 9.0}]},
-    )
-    candidates, _ = _choose_by_content("art", [pack], hybrid, spaces=None)
-    assert candidates == []
-
-
-def test_t400_content_fallback_fts_only_pack_is_selected() -> None:
-    """설계 §7 항목5. doc_nodes(BM25)엔 없고 doc_sources(FTS)에만 원문이 있는
-    팩도 콘텐츠 폴백으로 정상 선택된다."""
-    pack = PackInfo(pack_id="fts-pack", title="본문 전용", description="")
-    hybrid = _FakeHybrid(
-        fts_by_pack={"fts-pack": [{"metadata": {"pack_id": "fts-pack"}, "text": "표준번호 KS123", "score": 2.0}]},
-    )
-    candidates, _ = _choose_by_content("KS123", [pack], hybrid, spaces=None)
-    assert len(candidates) == 1
-    assert candidates[0][0].pack_id == "fts-pack"
-    assert candidates[0][2] == ["ks123"]
-
-
-def test_t400_content_fallback_small_pack_hit_not_shadowed_by_large_pack() -> None:
-    """설계 §7 항목6. 팩별 개별 조회이므로 큰 팩의 히트 수가 많아도 작은 팩의
-    (매치 없는) 히트가 작은 팩의 조회 자체를 가리지 않는다."""
-    big = PackInfo(pack_id="big-pack", title="대형", description="")
-    small = PackInfo(pack_id="small-pack", title="소형", description="")
-    hybrid = _FakeHybrid(
-        bm25_by_pack={
-            "big-pack": [{"pack_id": "big-pack", "text": "무관 본문", "score": 1.0}],
-            "small-pack": [{"pack_id": "small-pack", "text": "고유토큰123 매치", "score": 1.0}],
-        },
-    )
-    candidates, _ = _choose_by_content("고유토큰123", [big, small], hybrid, spaces=None)
-    assert len(candidates) == 1
-    assert candidates[0][0].pack_id == "small-pack"
-
-
-def test_t400_content_fallback_not_invoked_when_lexical_gate_already_selected() -> None:
-    """설계 §7 항목7 (회귀 대조군). choose_packs가 이미 후보를 낸 경우
-    resolve_packs 수준에서는 콘텐츠 폴백을 아예 부르지 않는다 -- 이 테스트는
-    _choose_by_content 자체가 아니라 그 전제(폴백은 lexical이 빈 리스트일
-    때만 실행)를 score_pack을 통해 재확인한다."""
-    pack = PackInfo(pack_id="p2", title="자리", description="자리", keywords=["자리"])
-    assert choose_packs("자리", [pack]) != []  # lexical 경로가 이미 후보를 낸다 -- 폴백 불필요 조건
-
-
-def test_t400_content_fallback_truncation_is_observed() -> None:
-    """설계 §7 항목9. 팩 하나의 히트 수가 PER_PACK_PROBE_LIMIT에 닿으면
-    truncated_packs에 나타난다 -- 선택 결과 자체에는 영향 없음."""
-    hits = [{"pack_id": "cap-pack", "text": f"항목{i} 고유토큰", "score": 1.0} for i in range(PER_PACK_PROBE_LIMIT)]
-    pack = PackInfo(pack_id="cap-pack", title="", description="")
-    hybrid = _FakeHybrid(bm25_by_pack={"cap-pack": hits})
-    candidates, truncated = _choose_by_content("고유토큰", [pack], hybrid, spaces=None)
-    assert truncated == ["cap-pack"]
-    assert len(candidates) == 1
-
-
-def test_t400_content_fallback_forwards_spaces_to_both_legs() -> None:
-    """설계 §7 항목10. spaces 인자가 BM25/FTS 양쪽 조회 호출에 그대로 전달된다."""
-    pack = PackInfo(pack_id="p1", title="", description="")
-    hybrid = _FakeHybrid()
-    _choose_by_content("무관질의", [pack], hybrid, spaces=["space-a"])
-    assert hybrid.bm25_calls[0][1] == ["space-a"]
-    assert hybrid.fts_calls[0][1] == ["space-a"]
-
-
-def test_t400_content_fallback_spaces_actually_exclude_out_of_space_hits() -> None:
-    """설계 §7 항목10 두 번째 층위. 앞 테스트는 spaces 인자가 mock 호출에
-    그대로 전달되는지(배선)만 봤다 -- 이 테스트는 spaces를 실제로 반영하는
-    하이브리드를 흉내 내, 요청 space 밖의 히트가 선택에서 실제로 배제되는지
-    확인한다. out-space 팩이 더 높은 점수(5.0 > 1.0)를 갖고 있어도 space
-    필터가 없으면 잘못 선택될 것이므로, 이 테스트는 필터가 실제로 걸렸을
-    때만 통과한다."""
-
-    class _SpaceFilteringHybrid:
-        def __init__(self, hits_by_pack: dict[str, list[tuple[str, dict]]]) -> None:
-            self._hits_by_pack = hits_by_pack
-
-        def _bm25_search(self, question, spaces, limit, *, pack_ids):
-            pid = pack_ids[0]
-            return [
-                hit
-                for space, hit in self._hits_by_pack.get(pid, [])
-                if spaces is None or space in spaces
-            ]
-
-        def _fts_search(self, question, spaces, limit, *, pack_ids):
-            return []
-
-    in_space = PackInfo(pack_id="in-space", title="", description="")
-    out_space = PackInfo(pack_id="out-space", title="", description="")
-    hybrid = _SpaceFilteringHybrid(
-        {
-            "in-space": [("space-a", {"pack_id": "in-space", "text": "고유토큰123", "score": 1.0})],
-            "out-space": [("space-b", {"pack_id": "out-space", "text": "고유토큰123", "score": 5.0})],
-        }
-    )
-    candidates, _ = _choose_by_content("고유토큰123", [in_space, out_space], hybrid, spaces=["space-a"])
-    assert len(candidates) == 1
-    assert candidates[0][0].pack_id == "in-space"
-
-
-def test_t400_content_fallback_tiebreak_prefers_the_higher_score() -> None:
-    """설계 §7 항목11. 맞은 낱말이 같으면 적중의 점수가 더 큰 팩이 선택된다. 적중의 점수를 더하지 않는다(#1064).
-    모든 후보에 있는 낱말로는 고르지 않으므로(#1064) 그 낱말이 없는 팩을 하나 둔다."""
-    low = PackInfo(pack_id="low-pack", title="", description="")
-    high = PackInfo(pack_id="high-pack", title="", description="")
-    other = PackInfo(pack_id="other-pack", title="", description="")
-    hybrid = _FakeHybrid(
-        bm25_by_pack={
-            "low-pack": [{"pack_id": "low-pack", "text": "고유토큰", "score": 5.0}] * 3,
-            "high-pack": [{"pack_id": "high-pack", "text": "고유토큰", "score": 9.0}],
-        },
-    )
-    candidates, _ = _choose_by_content("고유토큰", [low, high, other], hybrid, spaces=None)
-    assert len(candidates) == 1
-    assert candidates[0][0].pack_id == "high-pack"
-    assert _choose_by_content("고유토큰", [low, high], hybrid, spaces=None)[0] == []
-
-
-def test_t400_content_fallback_reported_score_follows_min_score_override() -> None:
-    """설계 §7 항목12. OPENCRAB_AUTO_PACK_MIN_SCORE를 바꾸면(여기서는
-    min_score 인자로) 콘텐츠 폴백이 보고하는 점수도 그 값을 따른다 --
-    실제 BM25 점수가 아니라 문턱값 자체이기 때문이다(§4.4)."""
-    pack = PackInfo(pack_id="p1", title="", description="")
-    hybrid = _FakeHybrid(bm25_by_pack={"p1": [{"pack_id": "p1", "text": "고유토큰", "score": 1.0}]})
-    candidates, _ = _choose_by_content("고유토큰", [pack], hybrid, spaces=None, min_score=42.0)
-    assert candidates[0][1] == 42.0
 
 
 _OLD_WORD_RE = re.compile(r"[a-z0-9]+")
@@ -656,7 +429,7 @@ def test_build_candidate_registry_sql_row_with_no_manifest_still_becomes_a_candi
     assert len(registry) == 1
     assert registry[0].pack_id == "sql-only"
     assert registry[0].title == "quantum widget research"
-    candidates = choose_packs("quantum widget research", registry, limit=1)
+    candidates = score_packs("quantum widget research", registry)
     assert candidates and candidates[0][0].pack_id == "sql-only"
 
 
