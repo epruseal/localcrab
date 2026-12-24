@@ -609,6 +609,12 @@ def _logical_snapshot(
     paths: Paths, *, include_metadata: bool = True, include_files: bool = True
 ) -> dict[str, str]:
     """Return logical digests. Apply excludes planned metadata and file hashes."""
+    # Hash the files before SQLite opens them. Closing a file drops the locks of each connection to it (#1219).
+    files = {
+        "graph_file": file_sha256(paths.graph),
+        "doc_file": file_sha256(paths.doc),
+        "vector_file": file_sha256(paths.vector),
+    }
     gconn, dconn, vconn = (
         _open(paths.graph, "ro", False),
         _open(paths.doc, "ro", False),
@@ -635,9 +641,7 @@ def _logical_snapshot(
             for value in row:
                 _digest_value(vector, value)
         return {
-            "graph_file": file_sha256(paths.graph),
-            "doc_file": file_sha256(paths.doc),
-            "vector_file": file_sha256(paths.vector),
+            **files,
             "graph": _digest_rows(
                 gconn.execute("SELECT node_type, node_id, space_id, properties FROM graph_nodes")
             ),
