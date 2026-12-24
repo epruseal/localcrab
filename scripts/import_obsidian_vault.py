@@ -504,6 +504,7 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
                     text=note.text,
                     metadata={
                         "pack_id": target_pack_id,
+                        "space": "evidence",  # write_source를 거치지 않는다. 없으면 공간으로 거른 질의에 나오지 않는다.
                         "source": "obsidian",
                         "workspace_id": workspace_id,
                         "workspace_label": vault_root.name,

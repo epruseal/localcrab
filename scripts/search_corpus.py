@@ -49,8 +49,6 @@ RECENT_FRACTION = 0.10
 SOURCE_FRACTION = 0.25
 CONCEPT_FRACTION = 0.10
 
-# Character budget of the default BM25 window (OPENCRAB_BM25_CHAR_BUDGET).
-DEFAULT_CHAR_BUDGET = 200_000_000
 
 PRESETS: dict[str, dict[str, Any]] = {
     "S0": {
@@ -572,8 +570,6 @@ def generate(preset_name: str, seed: int, out: Path) -> dict[str, Any]:
             node_count += 1
             source_count += record["form"] == "S"
             fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-    if stored_chars >= DEFAULT_CHAR_BUDGET:
-        raise RuntimeError("stored properties exceed the default BM25 character budget")
 
     pack_records = {
         role: {k: v for k, v in pack.items() if k != "size"} | {"size": pack["size"]}

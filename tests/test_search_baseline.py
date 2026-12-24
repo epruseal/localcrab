@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from scripts import search_baseline as harness
 from scripts import search_corpus as corpus_gen
 from tests._search_memory_guard import skip_if_memory_was_low
@@ -59,6 +60,28 @@ def test_generator_is_deterministic_and_keeps_its_invariants(tmp_path):
     assert ranks == list(range(len(ranks))) and len(ranks) == int(n * corpus_gen.OLD_FRACTION)
     assert all(d["rank"] >= n - n * corpus_gen.RECENT_FRACTION for d in docs if d["recent"])
     assert all(d["form"] == "N" for d in docs if d["pack"] is None)
+
+
+def test_the_character_budget_binds_only_the_memory_index(tmp_path, monkeypatch):
+    """#1218: DB 색인은 문자 예산을 쓰지 않는다. 예산을 넘는 큰 단계도 DB 색인으로는 잰다."""
+    corpus = tmp_path / "corpus"
+    corpus_gen.generate("S0", 542, corpus)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    store = LocalSQLDocStore(str(run_dir / "doc.db"))
+    if not store.supports_node_bm25:
+        pytest.skip("the DB node index needs SQLite 3.43 or newer")
+    for doc in _docs(corpus):
+        store.upsert_node_doc(doc["space"], doc["node_type"], doc["id"], {"text": doc["text"]})
+    store.close()
+    line = "stored properties reach the character budget"
+    def problems(budget: int) -> list[str]:
+        return harness._invariants(run_dir, corpus, 10, 10**6, budget)
+
+    assert problems(1) == problems(10**12) and line not in problems(1)
+    monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
+    assert line in problems(1) and "default window does not hold every row" in problems(1)
+    assert line not in problems(10**12)
 
 
 def test_judge_detects_every_planted_defect():
@@ -205,6 +228,11 @@ def test_s0_end_to_end_and_tampered_state(tmp_path):
     assert [q["qid"] for q in report["queries"]] == [q["qid"] for q in queries]
     assert all(count == 0 for count in report["summary"]["repeat_defects"].values()), report["summary"]
     assert report["environment"]["bm25_defaults_match"] is True
+    # #1218: each question that names no pack is asked once more with the default of the product.
+    asked = {q["qid"]: q for q in report["default_queries"]}
+    assert list(asked) == [q["qid"] for q in queries if q["shape"] == "whole_scope"] and asked
+    assert all(len(q["preferred"]) == 1 for q in asked.values())
+    assert report["requirements"]["quality_default_non_pass"] == {"observed": 0, "limit": 0, "met": True}
 
     # A report path that already exists is refused, so a rerun cannot
     # overwrite evidence.

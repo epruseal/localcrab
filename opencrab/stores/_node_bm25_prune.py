@@ -25,7 +25,7 @@ from typing import Any
 
 import numpy as np
 
-from opencrab.ontology.bm25 import _B, _DELTA, _K1, JOINED, Slots, bm25_score, name_share
+from opencrab.ontology.bm25 import _B, _DELTA, _K1, LARGEST, Slots, bm25_score, name_share
 from opencrab.stores._sql_dialect import SQLITE
 
 # Entry conditions (design 6.1). FULL_SCAN_CF_MAX only chooses the cheaper path.
@@ -153,6 +153,7 @@ class _Candidates:
         self.exact = np.zeros(0, dtype=np.float64)
         self.has_exact = np.zeros(0, dtype=bool)
         self.tfs: dict[str, np.ndarray] = {}
+        self.shares: dict[str, np.ndarray] = {}  # name of ``Slots`` -> a row for each place (#1154)
         self.dead = empty
 
     def lower(self) -> np.ndarray:
@@ -165,6 +166,7 @@ class _Candidates:
         for name in ("keys", "dls", "part", "exact", "has_exact"):
             setattr(self, name, getattr(self, name)[mask])
         self.tfs = {term: tf[mask] for term, tf in self.tfs.items()}
+        self.shares = {name: share[:, mask] for name, share in self.shares.items()}
 
     def add(self, keys: np.ndarray, dls: np.ndarray) -> None:
         n = keys.size
@@ -176,6 +178,7 @@ class _Candidates:
         self.tfs = {
             term: np.concatenate((tf, np.zeros(n, dtype=np.int64))) for term, tf in self.tfs.items()
         }
+        self.shares = {name: np.hstack((share, np.zeros((4, n)))) for name, share in self.shares.items()}
 
 
 def select(
@@ -207,7 +210,7 @@ def select(
     ``cache`` is a ``_node_bm25_cache.Session`` or ``None``. With a session, a heavy
     term's posting arrays come from the cache and a scan of such a term costs nothing
     (#667 design 5.3). The cost changes the path only, never the result.
-    ``slots`` are the terms that say one name; a document gets one share for them (#1062).
+    ``slots`` are the terms that say one name or word; a document gets one share for them (#1062, #1154).
     """
     slots = slots or {}
     fts, vinst, docs = names["fts"], names["vinst"], names["docs"]
@@ -267,31 +270,21 @@ def select(
             cand.has_exact[j] = True
         log["retokenised"] += len(keys)
 
-    def part_of(term: str, rows: np.ndarray) -> np.ndarray:
-        tf = cand.tfs[term][rows]
-        return np.where(tf > 0, _contrib(tf, cand.dls[rows], idf[term], mult[term], avgdl), 0.0)
-
-    def share_of(name: str, rows: np.ndarray) -> np.ndarray:
-        """``bm25.add_up``'s share of ``name`` from the terms that ``cand.tfs`` has."""
-        share = np.zeros((3, rows.size))
-        for term in cand.tfs:
-            if term in slots and slots[term][0] == name:
-                place = slots[term][1]
-                part = part_of(term, rows)
-                share[place] = np.maximum(share[place], part) if place == JOINED else share[place] + part
-        return name_share(*share, larger=np.maximum)
-
     def add_tf(term: str, tf: np.ndarray) -> None:
+        cand.tfs[term] = tf
         rows = np.flatnonzero((tf > 0) & ~cand.has_exact)
+        part = _contrib(tf[rows], cand.dls[rows], idf[term], mult[term], avgdl)
         if term not in slots:
-            cand.tfs[term] = tf
-            cand.part[rows] += part_of(term, rows)
+            cand.part[rows] += part
             return
         # The lower bound takes only what the share of the name grows by (#1062).
-        name = slots[term][0]
-        before = share_of(name, rows)
-        cand.tfs[term] = tf
-        cand.part[rows] += share_of(name, rows) - before
+        name, place = slots[term]
+        if name not in cand.shares:
+            cand.shares[name] = np.zeros((4, cand.keys.size))
+        share = cand.shares[name]
+        before = name_share(*share[:, rows], larger=np.maximum)
+        share[place, rows] = np.maximum(share[place, rows], part) if place in LARGEST else share[place, rows] + part
+        cand.part[rows] += name_share(*share[:, rows], larger=np.maximum) - before
 
     while pending:
         rest = math.fsum(ub[t] for t in pending)

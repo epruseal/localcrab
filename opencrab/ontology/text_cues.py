@@ -162,20 +162,50 @@ def without_particles(text: str) -> str:
     return _NAME_AND_PARTICLE_RE.sub(r"\1", text)
 
 
-class Form(NamedTuple):
-    """Another form of a name of the question (#1062).
+# #1218: a name that this many documents of the searched packs hold, or fewer, points to its documents.
+RARE_NAME_DOCS = 10
+# The key of a BM25 or FTS hit that holds such a name of the question. It is absent when the hit holds
+# none, and when the search cannot tell (PostgreSQL). It never reaches a QueryResult.
+RARE_NAME = "_rare_name"
+_NAME_RE = re.compile(r"(?=_*[A-Za-z0-9])[A-Za-z0-9_]{2,200}")
 
-    A document gets one share for a name: the larger one of the name alone, and
-    the best joined form plus the fragments (``bm25.add_up``).
+
+def is_name(word: str) -> bool:
+    """Whether a word of the question is an identifier: ASCII letters, digits and ``_``, two or more.
+
+    The upper limit keeps the three searches equal: the node index stores a very long word as a hash.
+    """
+    return _NAME_RE.fullmatch(word) is not None
+
+
+def question_names(text: str) -> set[str]:
+    """The identifiers of a QUESTION in lower case, also the ones joined to Hangul.
+
+    ``tokenize`` cuts a word with Hangul into fragments ("2024년" gives "024"). A fragment is not a word
+    of the question, so it is not here. A number joined to Hangul is a quantity or a date, not a name.
+    """
+    found: set[str] = set()
+    for token, name in words_and_names(text.lower()):
+        found.update([name] if name else _ASCII_PART_RE.findall(token) if HANGUL_RE.search(token) else [token])
+    return {word for word in found if is_name(word)}
+
+
+class Form(NamedTuple):
+    """Another form of a name (#1062) or of a Hangul word (#1154) of the question.
+
+    A document gets one share for a name or a word: the largest one of the name
+    alone, the best reading, and the best joined form plus the fragments
+    (``bm25.add_up``).
     """
 
     name: str
     weight: float
-    joined: bool     # the name with a particle; False is a fragment of the name
+    joined: bool     # the name with a particle, or the ASCII part of the word; False is a fragment
+    reading: bool = False  # the word without a particle
 
 
-def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
-    """``tokenize`` for a QUERY. The second value holds the terms that are other forms of a name.
+def query_terms(text: str, one_share: bool = False) -> tuple[list[str], dict[str, Form]]:
+    """``tokenize`` for a QUERY. The second value holds the terms that are other forms of a name or a word.
 
     A name with a particle ("ZX90R에서") counts as the name, as it does without
     the particle. Its other forms find the documents that write the name only
@@ -192,6 +222,20 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     Hangul that is not a particle can be a part of the name ("LG전자"). Such a
     token keeps the ``tokenize`` output, and its ASCII words are added.
 
+    ``one_share`` is for the node BM25 search (#1154). ``tokenize`` counts each
+    piece of a Hangul word as a word, so one common verb has the weight of four
+    to six words. With ``one_share`` these are other forms of the token: its
+    readings without a particle (``_stems``), its ASCII words, and its pieces of
+    two characters. A document with a piece of three characters has the two in
+    it too, except in a number, which has no pieces in the index. So the same
+    documents are found. One piece weighs ``2 * FRAGMENTS_WEIGHT / (pieces + 1)``,
+    which is one part in as many as the word has characters, unless a piece repeats.
+    So all the pieces together stay below the word. A form that two words or names have is a form of neither: it counts
+    on its own, with the larger weight. Else the order of the words in the
+    question would change the ranking. The reranker does not use ``one_share``:
+    it has no document frequency, and its document length counts the pieces, so
+    the share of one word would be too small there.
+
     Never use this function for documents: the stored index holds ``tokenize``
     output.
     """
@@ -199,22 +243,41 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     tokens: list[str] = []
     forms: dict[str, Form] = {}
     korean = HANGUL_RE.search(text)
+
+    def add(term: str, form: Form) -> None:
+        other = forms.setdefault(term, form)
+        if one_share and other.name != form.name:
+            forms[term] = Form(term, max(other.weight, form.weight), False)
+
     for token, name in words_and_names(text):
         if name is None:
-            tokens += tokenize(token)
-            if HANGUL_RE.search(token):
-                tokens += _ASCII_PART_RE.findall(token)
-            elif korean and len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
+            words = tokenize(token)
+            parts = _ASCII_PART_RE.findall(token) if HANGUL_RE.search(token) else []
+            if one_share:
+                tokens.append(token)
+                for part in parts:
+                    add(part, Form(token, JOINED_WEIGHT, True))
+                pieces = {w for w in words if len(w) == 2 or len(w) == 3 and not HANGUL_RE.search(w)}
+                if pieces:
+                    for stem in _stems(token)[1:]:
+                        add(stem, Form(token, JOINED_WEIGHT, True, reading=True))
+                for piece in pieces:
+                    add(piece, Form(token, 2 * FRAGMENTS_WEIGHT / (len(pieces) + 1), False))
+            else:
+                tokens += words + parts
+            if korean and len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
                 # Documents can hold the name only with a particle ("JSON을").
-                forms.update((token + particle, Form(token, JOINED_WEIGHT, True)) for particle in _COMMON_PARTICLES)
+                for particle in _COMMON_PARTICLES:
+                    add(token + particle, Form(token, JOINED_WEIGHT, True))
             continue
         tokens.append(name)
-        forms[token] = Form(name, JOINED_WEIGHT, True)
+        add(token, Form(name, JOINED_WEIGHT, True))
         if len(name) > 3:
-            forms.update((name + particle, Form(name, JOINED_WEIGHT, True)) for particle in _COMMON_PARTICLES)
+            for particle in _COMMON_PARTICLES:
+                add(name + particle, Form(name, JOINED_WEIGHT, True))
             fragments = {name[i:i + n] for n in (2, 3) for i in range(len(name) - n + 1)}
             for fragment in fragments:
-                forms.setdefault(fragment, Form(name, FRAGMENTS_WEIGHT / len(fragments), False))
+                add(fragment, Form(name, FRAGMENTS_WEIGHT / len(fragments), False))
     # A word that the question also has on its own is not a form.
     for token in tokens:
         forms.pop(token, None)

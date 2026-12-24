@@ -51,6 +51,7 @@ from opencrab.common.graph_identity import (
 )
 from opencrab.common.json_walk import has_nul
 from opencrab.common.pack_tags import canonicalize_pack_alias
+from opencrab.grammar.manifest import SPACES
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.ontology.builder import (
@@ -134,6 +135,29 @@ def _check_display_node_id(
         )
 
 
+def check_source_metadata(metadata: Mapping[str, Any], *, source_id: str) -> dict[str, Any]:
+    """The client metadata with its ``source_id`` and ``space`` in the form that every store reads (#1169).
+
+    The vector has the id of the source, and a search result shows the metadata of the document. A
+    different ``source_id`` thus names a source that does not exist. A ``space`` that is no space name
+    is in no filtered search. A null or empty ``source_id`` and a null ``space`` count as omitted.
+    Raises ``ValueError``. Reads no store and no pack, so a caller can run it before every other check.
+    """
+    meta = dict(metadata)
+    if "source_id" in meta:
+        if meta["source_id"] not in (None, "", source_id):
+            raise ValueError(
+                f"{source_id}: metadata.source_id must equal the source id; "
+                "put the origin of the text in metadata.provenance.source_ref"
+            )
+        meta["source_id"] = source_id
+    if meta.get("space") is None:
+        meta["space"] = _DEFAULT_SPACE
+    elif meta["space"] not in tuple(SPACES):
+        raise ValueError(f"{source_id}: metadata.space must be the name of a space: {', '.join(SPACES)}")
+    return meta
+
+
 def validate_source_input(
     metadata: Mapping[str, Any] | None,
     *,
@@ -145,8 +169,8 @@ def validate_source_input(
     """The checks of ``write_source`` that read no store, and the stamped metadata.
 
     Stamps the server-owned identity keys, fills the default space, refuses a
-    separate display ``node_id`` (#544) and a ``pack`` alias that disagrees
-    with ``pack_id`` (#171). Raises ``ValueError`` and writes nothing.
+    separate display ``node_id`` (#544), a wrong ``source_id`` or ``space`` of a
+    client (#1169) and a ``pack`` alias that disagrees with ``pack_id`` (#171). Raises ``ValueError`` and writes nothing.
     ``write_source`` and ``preflight_source_write`` both run this one function,
     so the two cannot disagree on what a request must look like.
     """
@@ -158,7 +182,10 @@ def validate_source_input(
         metadata, principal=principal, pack_id=pack_id, keys=SOURCE_STAMPED,
         origin=origin,
     )
-    meta.setdefault("space", _DEFAULT_SPACE)
+    if origin == "client":
+        meta = check_source_metadata(meta, source_id=source_id)
+    else:
+        meta.setdefault("space", _DEFAULT_SPACE)
     _check_display_node_id(meta, source_id=source_id, origin=origin)
 
     # #171 ownership-tag invariant, checked BEFORE the first write. `pack` is

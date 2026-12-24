@@ -694,7 +694,7 @@ class TestLoadNodesIncremental:
         seeded = pack_load.live_pack_state("pack-1", graph, docs, _NoVec())["nodes"]
         node_type, space, props = seeded["n1"]
         digest = graph.get_node_digest("n1", node_type=node_type)
-        graph.update_node("n1", digest, node_type, props, "concept")
+        graph.update_node("n1", digest, node_type, {**props, "space": "concept"}, "concept")
 
         drifted = pack_load.live_pack_state("pack-1", graph, docs, _NoVec())["nodes"]
         assert drifted["n1"][1] == "concept", "사전 조건: space_id 드리프트가 실제로 적용됐다"

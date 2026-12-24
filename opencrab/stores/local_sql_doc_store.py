@@ -54,6 +54,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
+from opencrab.ontology.text_cues import RARE_NAME
 from opencrab.stores import _node_bm25_cache as _ncache
 from opencrab.stores import _node_bm25_sqlite as _nbm
 from opencrab.stores import _source_change_log as _changes
@@ -100,6 +101,7 @@ def _keyword_hit(hit: Any, row: Any, meta: dict[str, Any]) -> dict[str, Any]:
         "text": row["text"],
         "metadata": meta,
         "score": hit.score,
+        **({RARE_NAME: True} if hit.rare_name else {}),
     }
 
 

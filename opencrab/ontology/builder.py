@@ -181,6 +181,29 @@ def validate_node_input(
     return props
 
 
+def refuse_new_node(
+    space: str, node_type: str, node_id: str, properties: dict[str, Any] | None, *, principal: Any, pack_id: str,
+) -> None:
+    """새 팩에 쓰는 클라이언트의 노드를 ``add_node``가 저장소를 읽지 않고 거부할 것이면 그 예외를 낸다(#1169).
+
+    ``resolve_write_pack``의 ``admit``이 기본 팩을 만들기 전에 부른다.
+    """
+    reject_reserved(node_id)
+    props = validate_node_input(
+        properties, space=space, node_type=node_type, principal=principal, pack_id=pack_id, origin="client")
+    claim_status.refuse_new_promoted(node_type, props)
+
+
+def refuse_new_edge(
+    from_space: str, from_id: str, relation: str, to_space: str, properties: dict[str, Any] | None,
+    *, principal: Any, pack_id: str,
+) -> None:
+    """``refuse_new_node``의 엣지 쪽이다. 끝점이 있는지는 보지 않는다."""
+    validate_edge(from_space, to_space, relation).raise_if_invalid()
+    reject_reserved(from_id)
+    _stamped_edge_properties(properties, principal=principal, pack_id=pack_id, origin="client")
+
+
 def node_write_conflict(
     graph: Any, node_type: str, node_id: str, props: dict[str, Any], space: str
 ) -> NodeIdentityConflict | None:

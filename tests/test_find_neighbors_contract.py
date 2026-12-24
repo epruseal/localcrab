@@ -18,6 +18,8 @@ import uuid
 
 import pytest
 
+from opencrab.common.graph_identity import GraphPropertyValidationError
+
 BACKENDS = ["local", "pg"]
 
 
@@ -318,31 +320,16 @@ class TestFindNeighborsSpaceMismatch:
         and were then all rejected, starving genuinely valid neighbours
         further down the scan.
 
-        Root-cause fix (_graph_common.py's _normalize_space -- the explicit
-        space_id ARGUMENT wins over properties["space"], see its docstring
-        for why): upsert_node now reconciles space_id/properties["space"]
-        at WRITE time, so the "mismatched" nodes seeded below can no longer
-        be stored divergent at all post-fix -- properties["space"] is
-        forced to match the space_id argument the caller actually passed
-        ("target"), so they become genuine, correctly-INCLUDED space=
-        "target" nodes. There is no longer any way to construct the
-        pre-fix divergent row shape through this store's public write API
-        at all, which is exactly why find_neighbors is never starved by it
-        again -- not just for the always-valid nodes seeded after the
-        mismatched batch, but for the (now also valid) mismatched batch
-        itself, since it is impossible to tell them apart anymore.
+        #1169: the write refuses the divergent row, so no such row can fill
+        the limit.
         """
         _name, store = backend
         store.upsert_node("Hub", "h", {}, space_id="target")
-        # First 10 (== limit): caller passes space_id="target" but
-        # properties["space"]="other" -- pre-fix these are stored genuinely
-        # divergent and consume the whole SQL LIMIT before Python ever
-        # rejects them.
         for i in range(10):
-            store.upsert_node("Leaf", f"m{i}", {"space": "other"}, space_id="target")
+            with pytest.raises(GraphPropertyValidationError):
+                store.upsert_node("Leaf", f"m{i}", {"space": "other"}, space_id="target")
+            store.upsert_node("Leaf", f"m{i}", {"space": "target"}, space_id="target")
             store.upsert_edge("Hub", "h", "touches", "Leaf", f"m{i}", {})
-        # 5 more, always-valid (no divergence), inserted AFTER the mismatched
-        # batch so a LIMIT-before-effective-filter bug never reaches them.
         for i in range(5):
             store.upsert_node("Leaf", f"v{i}", {}, space_id="target")
             store.upsert_edge("Hub", "h", "touches", "Leaf", f"v{i}", {})

@@ -769,9 +769,9 @@ def _search(
     check reads the condition again, and the search checks the record line of
     its snapshot.
     """
-    from opencrab.ontology.bm25 import _node_text, bm25_score, name_slots, query_idf
+    from opencrab.ontology.bm25 import _node_text, bm25_score, name_slots, query_idf, rare_names
     from opencrab.ontology.pack_provenance import scope_pack_id
-    from opencrab.ontology.text_cues import query_terms
+    from opencrab.ontology.text_cues import RARE_NAME, query_terms
 
     # Design 4.5: another process may have dropped the index after the entry
     # check. An absent meta table means "not ready", not "unavailable".
@@ -799,7 +799,7 @@ def _search(
         n_seen = len(scope_pending_keys(conn, row_to_node, pack_set))
         if n_seen:
             warnings.append(PENDING_WARNING.format(n=n_seen))
-    tokens, by_token = query_terms(question)
+    tokens, by_token = query_terms(question, one_share=True)
     q_terms = [fts_term(t) for t in tokens]
     forms = {fts_term(t): form._replace(name=fts_term(form.name)) for t, form in by_token.items()}
     slots = name_slots(forms)
@@ -846,6 +846,8 @@ def _search(
         return [], warnings
     avgdl = len_scope / n_scope
     idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
+    rare = rare_names(question, scope_df, forms)
+    max_text_chars = _decode_chars(_meta(conn).get("max_text_chars"))
 
     def full_scored() -> list[tuple]:
         space_sql = ""
@@ -921,14 +923,18 @@ def _search(
                 if strict:
                     raise _prune.PruneFallbackError("version changed")
                 continue
+            text = _node_text(node)
+            # The cheap test comes first: few documents hold a rare name, and a text can be long.
+            held = any(name in text.lower() for name in rare) and not rare.isdisjoint(node_terms(node, max_text_chars))
             out.append({
                 "node_id": node.get("node_id"),
                 "space": node.get("space"),
                 "node_type": node.get("node_type"),
                 "score": round(score, 4),
                 "properties": node.get("properties") or {},
-                "text": _node_text(node),
+                "text": text,
                 "pack_id": cur_pid,
+                **({RARE_NAME: True} if held else {}),
             })
         return out
 
@@ -952,7 +958,7 @@ def _search(
                 names={"fts": FTS, "vinst": VINST, "docs": DOCS},
                 q_terms=q_terms, idf=idf, df=dfs, cf=cfs, avgdl=avgdl,
                 pack_set=pack_set, spaces=spaces, limit=limit,
-                max_text_chars=_decode_chars(_meta(conn).get("max_text_chars")),
+                max_text_chars=max_text_chars,
                 node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=session,
                 row_cond=row_cond, slots=slots,
             )

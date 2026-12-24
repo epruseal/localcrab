@@ -1185,25 +1185,22 @@ def test_upsert_nodes_batch_empty_returns_zero():
     assert store.upsert_edges_batch([]) == 0
 
 
-def test_upsert_nodes_batch_normalizes_space_same_as_upsert_node():
+def test_upsert_nodes_batch_checks_space_same_as_upsert_node():
     """Issue #118: upsert_nodes_batch builds its params dict inline instead
-    of delegating to upsert_node, so it needs the identical
-    _normalize_space reconciliation applied per node -- otherwise a batch
-    caller could reintroduce the exact space_id/properties["space"]
-    divergence upsert_node itself no longer allows. Precedence (codex
-    review [2]): the explicit space_id ARGUMENT wins."""
+    of delegating to upsert_node, so it needs the identical space rule per
+    node. #1169: a different properties["space"] is refused, and the batch
+    stores no node."""
     store = _store()
-    store.upsert_nodes_batch([
-        {
-            "node_type": "Item", "node_id": "a",
-            "properties": {"space": "claim"}, "space_id": "evidence",
-        },
-    ])
-    row = store._conn.execute(
-        "SELECT space_id, properties FROM graph_nodes WHERE node_id='a'"
-    ).fetchone()
-    assert row[0] == "evidence"  # the explicit argument wins, not the stale JSON key
-    assert '"space": "evidence"' in row[1]
+    batch = [{"node_type": "Item", "node_id": name, "properties": {}, "space_id": "evidence"} for name in "ab"]
+    batch[1]["properties"] = {"space": "claim"}
+    with pytest.raises(GraphPropertyValidationError):
+        store.upsert_nodes_batch(batch)
+    assert store._conn.execute("SELECT COUNT(*) FROM graph_nodes").fetchone() == (0,)
+
+    batch[1]["properties"] = {"space": "evidence"}
+    store.upsert_nodes_batch(batch)
+    for row in store._conn.execute("SELECT space_id, properties FROM graph_nodes").fetchall():
+        assert row[0] == "evidence" and '"space": "evidence"' in row[1]
 
 
 # ---------------------------------------------------------------------------
@@ -1217,7 +1214,7 @@ def test_upsert_node_normalizes_space_id_column_to_match_props_space():
     upsert_node, the space_id COLUMN must equal the effective
     properties["space"] value -- the two can no longer diverge."""
     store = _store()
-    store.upsert_node("Item", "a", {"space": "claim"}, space_id="evidence")
+    store.upsert_node("Item", "a", {}, space_id="evidence")
     row = store._conn.execute(
         "SELECT space_id, properties FROM graph_nodes WHERE node_id='a'"
     ).fetchone()
@@ -1237,13 +1234,14 @@ def test_export_nodes_space_mismatch_reports_the_requested_space_not_the_stale_j
     (space_id="target") could still be merged (via _merge_space, which
     reads whatever properties["space"] literally says) into a report
     claiming a DIFFERENT space entirely -- so a caller asking for
-    space="target" got back rows self-labeled as "other".
+    space="target" got back rows self-labeled as "other". #1169: such a row
+    is refused now, so no row can carry another label.
     """
     store = _store()
     for i in range(3):
-        store.upsert_node(
-            "Item", f"mis{i}", {"pack_id": "p1", "space": "other"}, space_id="target"
-        )
+        with pytest.raises(GraphPropertyValidationError):
+            store.upsert_node("Item", f"mis{i}", {"pack_id": "p1", "space": "other"}, space_id="target")
+        store.upsert_node("Item", f"mis{i}", {"pack_id": "p1", "space": "target"}, space_id="target")
     store.upsert_node("Item", "real", {"pack_id": "p1"}, space_id="target")
 
     total = store.count_exported_nodes(pack_id="p1", space="target")

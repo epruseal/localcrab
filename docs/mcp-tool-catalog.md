@@ -332,6 +332,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - 한 팩에서 저장 본문이 같은 결과와 같은 세션의 판(`<id>`, `<id>#text`, `<id>#text-<요약값>`)은 한 결과로 접는다. 나머지는
   `metadata.folded_duplicates`에 있다. `members`는 본문이 같은 결과이고, `versions`는 같은 세션의 다른 판의 `node_id`와
   `score`다(#1152, [ARCHITECTURE 10절](ARCHITECTURE.md#10-질의-결과의-동일-본문-접기-482)). 다른 판의 글은 `ontology_get_node`로 읽는다.
+- 본문 없는 세션 기록(LogEntry)이 찾아지면 그 자리에 같은 세션의 본문 노드가 나온다. `node_id`는 본문 노드이고 `score`는 기록의 것이다. 기록은
+  `metadata.folded_duplicates.versions`에 있다(#1217, [규칙](ARCHITECTURE.md#본문-없는-세션-기록-1217)).
 - 팩을 정하지 않은 질의의 `pack_filter`는 `pack_ids: null`, `pack_count`, `scope: "all_readable"`이다. 목록은
   `content_pack_list`가 준다. `auto_pack`은 팩을 정하지 않은 질의에서 기본으로 켜지고, 찾는 팩을 줄이지 않는다. 첫 결과들이 몰린 팩 하나에서 한 번 더 찾아 모든 팩의 결과와
   번갈아 싣고, 그 팩을 `preferred_pack`과 `selected_packs`에 적는다(#1205, [앞세운 팩](ARCHITECTURE.md)).
