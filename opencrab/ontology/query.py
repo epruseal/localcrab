@@ -87,6 +87,7 @@ _LOW_RELEVANCE = (
     "rerank: the relevance of every result is below RERANK_MIN_RELEVANCE; the searched packs may not have an answer"
 )
 _REFERENCE_MISSING = "question: no returned result contains {}; the searched packs may not have it"
+_REFERENCES_NAMED = 5  # The line names so many numbers. It goes into the budget of the answer.
 
 # Edge-type weights for graph expansion scoring
 _EDGE_WEIGHTS: dict[str, float] = {
@@ -1601,6 +1602,8 @@ class HybridQuery:
         show = functools.partial(
             self._shown, question=question, pack_ids=pack_ids, spaces=spaces, limit=limit, version=version,
             canonical_ids=canonical_ids, source_rows=source_rows, proof_packs=proof_packs,
+            # Two steps can need the same node, and so can the answer after a failed model. Each node is read once.
+            read_shown=functools.cache(lambda node_id: self._read_node(node_id, pack_ids)),
         )
         outcome = None
         if asks_model:
@@ -1872,6 +1875,7 @@ class HybridQuery:
         canonical_ids: bool,
         source_rows: _SourceRows,
         proof_packs: PackScope,
+        read_shown: Callable[[str], dict[str, Any] | None],
         model: RerankServer | None = None,
     ) -> QueryOutcome | None:
         """The first ``limit`` ranked items as results. See ``query`` for the parameters.
@@ -1880,11 +1884,9 @@ class HybridQuery:
         ``limit``. The answer is None when none of them has a text, and ``RerankFailedError``
         passes through: ``found`` then holds changes for the wider window and is of no more use.
         """
-        # Two steps can need the same node, so each node is read once.
-        read_shown = functools.cache(lambda node_id: self._read_node(node_id, pack_ids))
         # First of all: the steps below use the id of the shown node.
-        width = max(limit, _MODEL_READS) if model is not None else limit
-        merged = self._with_session_texts(found, width, read_shown, source_rows, proof_packs, spaces)
+        merged = self._with_session_texts(
+            found, limit, read_shown, source_rows, proof_packs, spaces, _MODEL_READS if model is not None else 0)
         warnings, parts_by_node, arrivals_by_node = found.warnings, found.parts, found.arrivals
 
         # #810 HS1 (design 8.2): one version block per revision result of the returned
@@ -1939,11 +1941,13 @@ class HybridQuery:
                 node_props = shown_text.props
             return text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest, source_chars
 
+        relevance: list[float] = []
         if model is not None:
             # Every entry asks with the same text, whatever its ``canonical_ids`` is.
             ranked = self._ranked_by_model(model, question, merged, lambda item: text_of(item, True)[0])
             if ranked is None:
                 return None
+            relevance = [item[_RELEVANCE] for item in ranked if item.get(_RELEVANCE) is not None]
             merged = ranked[:limit]
         links = self._result_links(merged, pack_ids, spaces, warnings)
 
@@ -2020,14 +2024,18 @@ class HybridQuery:
             results = [to_result(item) for item in merged]
         if unread and self._graph.available:  # A closed store has its own line already.
             warnings.append(_leg_failure.revisions_unread(len(unread)))
-        relevance = [result.relevance for result in results if result.relevance is not None]
+        # The best of all that the model read, so a small ``limit`` changes nothing.
         if self._min_relevance is not None and relevance and max(relevance) < self._min_relevance:
             warnings.append(_LOW_RELEVANCE)
         # A result without a text can hide a number, for example when the graph gave no answer.
         if self._reference_warning and limit >= _article_refs.MIN_WINDOW and results and all(r.text for r in results):
-            stored = self._stored_texts(merged, results, parts_by_node, read_shown)
+            stored = self._stored_texts(
+                merged, results, parts_by_node, read_shown,
+                lambda node_id: _proven_source(source_rows, node_id, proof_packs),
+            )
             if absent := _article_refs.missing(question, stored):
-                warnings.append(_REFERENCE_MISSING.format(", ".join(absent)))
+                named, more = ", ".join(absent[:_REFERENCES_NAMED]), len(absent) - _REFERENCES_NAMED
+                warnings.append(_REFERENCE_MISSING.format(f"{named} and {more} more" if more > 0 else named))
         return QueryOutcome(results=results, warnings=warnings)
 
     @observed("query.model")
@@ -2062,17 +2070,20 @@ class HybridQuery:
         results: list[QueryResult],
         parts_by_node: Mapping[str, _result_text.ResultParts],
         read_node: Callable[[str], dict[str, Any] | None],
+        read_source: Callable[[str], tuple[dict[str, str], Mapping[str, Any]] | None],
     ) -> Iterator[str]:
         """All that the results say, with the whole stored texts behind them (#664).
 
         The reranker cuts a text that it joined from source rows, and the cut can end inside a
         number. So the rows come in the place of such a text. A folded version shows its id only,
-        and its text counts too.
+        and its text counts too, also when no leg found it. The node counts because the MCP entry
+        adds its document id later.
         """
         def shown(result: QueryResult) -> Iterator[str]:
             fold = _FOLD_METADATA_KEY if result.folded_count else None  # The members come below.
             metadata = {key: value for key, value in result.metadata.items() if key != fold}
-            yield from _article_refs.strings([result.node_id, metadata, result.graph_context])
+            yield from _article_refs.strings([
+                result.node_id, metadata, result.graph_context, result.version, result.row_document_id])
             parts = parts_by_node.get(result.node_id) if result.node_id else None
             if parts is None or parts.from_node or not parts.bodies:
                 yield from _article_refs.strings(result.text)
@@ -2085,8 +2096,10 @@ class HybridQuery:
             if (parts := parts_by_node.get(node_id)) is not None:
                 yield node_id
                 yield from (body for body, _proof in parts.bodies)
-                if parts.from_node:
-                    yield from _article_refs.strings(public_properties(dict(parts.props or read_node(node_id) or {})))
+                if not parts.bodies and (source := read_source(node_id)) is not None:
+                    yield from _article_refs.strings([source[1]["text"], source[1]["metadata"]])
+                yield from _article_refs.strings(public_properties(dict(parts.props or {})))
+                yield from _article_refs.strings(public_properties(dict(read_node(node_id) or {})))
 
     @observed("query.links")
     def _result_links(
@@ -2199,6 +2212,7 @@ class HybridQuery:
         source_rows: _SourceRows,
         proof_packs: PackScope,
         spaces: list[str] | None,
+        width: int = 0,
     ) -> list[dict[str, Any]]:
         """The first ``limit`` items. A session record without a text gives its place to the text (#1217).
 
@@ -2208,6 +2222,9 @@ class HybridQuery:
         place shows the folded version with the highest score that has a text, or the node of
         ``derive_text_id``. The rank and the score stay, and the record goes to ``_folded_versions``.
         ``found`` gets the parts and the arrivals of a node that no leg found.
+
+        With ``width`` above ``limit`` the next items follow, up to that many places (#663). They do
+        not change the first ones: an item gives way when its text took the place of a record there.
         """
         shown = found.items[:limit]
         taken = {node_id for item in shown for node_id in _held_ids(item)}
@@ -2275,7 +2292,13 @@ class HybridQuery:
                 _FOLDED_VERSIONS: [item, *(version for version in versions if version is not text)],
             }
 
-        return [with_text(item) for item in shown]
+        out = [with_text(item) for item in shown]
+        if rest := found.items[limit:width]:
+            moved = {node_id for item in out for node_id in _held_ids(item)} - taken
+            rest = [item for item in rest if moved.isdisjoint(_held_ids(item))]
+            taken |= moved.union(*map(_held_ids, rest))
+            out += [with_text(item) for item in rest]
+        return out
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
         """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""

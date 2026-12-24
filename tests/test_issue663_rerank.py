@@ -329,6 +329,12 @@ def test_a_low_relevance_gives_a_line_only_below_the_threshold():
         return _LOW_RELEVANCE in got.warnings
 
     assert warned(0.6) and not warned(0.5) and not warned(None)
+    # 답에 들지 않은 후보도 모델이 읽었다. 문턱은 ``limit``에 따라 달라지지 않는다.
+    last = _ids(_ask(_hq(ROWS), limit=20, use_rerank=True))[-1]
+    for limit in (1, 20):
+        got = _ask(_hq(ROWS, _Model(lambda text: 0.9 if text == f"글 {last}" else 0.5), min_relevance=0.6),
+                   limit=limit, use_rerank=True)
+        assert _LOW_RELEVANCE not in got.warnings and got.results[0].relevance == 0.5
     assert not warned(0.6, fails=True) and not warned(0.6, server=False)
 
 
@@ -465,6 +471,72 @@ def test_the_text_of_a_session_is_what_the_model_reads(env):
     assert {text[:5] for text in texts} >= {"대화 s1", "대화 s2"} and all(len(text) <= 1000 for text in texts)
     relevant = {r["node_id"]: r["relevance"] for r in out["results"]}
     assert relevant.get("s2#text") == 1.0 and "s1" not in relevant and "s2" not in relevant
+
+
+def _found_nodes(e: SearchEnv, *ids: str) -> None:
+    """검색이 이 노드들을 이 차례로 찾은 것으로 한다. 레그는 글을 싣지 않는다."""
+    from opencrab.ontology.result_text import ResultParts
+
+    e.hybrid._search = lambda *_, **__: _Found(
+        [{"node_id": i, "metadata": {"pack_id": PACK}, "score": 1 - n / 10, "source": "bm25"} for n, i in enumerate(ids)],
+        [], parts={i: ResultParts(from_node=True) for i in ids})
+
+
+@needs_fts
+@pytest.mark.parametrize("limit", [1, 2, 3, 4])
+def test_the_first_texts_of_the_model_are_the_answer_without_it(env, limit):
+    """기록과 본문이 접히지 않고 따로 있어도, 넓힌 창이 앞의 ``limit``개를 바꾸지 않는다."""
+    from opencrab.ontology.builder import OntologyBuilder
+    from tests.test_issue1217_session_text import _save
+
+    env.builder = OntologyBuilder(env.graph, env.docs, env.sql, env.vec)
+    for key in ("s1", "s2"):
+        _save(env, key, f"{key}의 본문")
+    _found_nodes(env, "s1", "s2", "s1#text", "s2#text")
+
+    def ask() -> list[tuple[str, str]]:
+        return [(r.node_id, r.text) for r in env.hybrid.query("질의", pack_ids=[PACK], limit=limit)]
+
+    plain, model = ask(), _Model()
+    env.hybrid._rerank_server = model
+    assert ask() == plain
+    [(_question, texts)] = model.asked
+    assert texts[:limit] == [text for _node, text in plain]
+    if limit == 1:  # s1의 자리에 본문이 들었으므로 그 본문은 다시 나가지 않는다.
+        assert plain == [("s1#text", "s1의 본문")] and texts.count("s1의 본문") == 1 and len(texts) == 3
+
+
+@needs_fts
+def test_the_answer_after_a_failure_reads_no_node_again(env):
+    """모델이 답하지 못하는 사이에 그래프도 멈추면, 앞에서 읽은 글로 답한다."""
+    from opencrab.auth import principal_scope
+    from opencrab.ontology.builder import OntologyBuilder
+
+    with principal_scope(env.principal):
+        for n in range(3):
+            OntologyBuilder(env.graph, env.docs, env.sql, env.vec).add_node(
+                "concept", "Concept", f"c{n}", {"name": f"개념 {n}"}, pack_id=PACK)
+    _found_nodes(env, "c0", "c1", "c2")
+
+    def ask() -> Any:
+        return env.hybrid.query("제99조", pack_ids=[PACK], limit=3)
+
+    plain, read = ask(), env.graph.get_node_by_id_scoped
+    assert all("개념" in r.text for r in plain) and len(plain.warnings) == 1
+    seen: set[str] = set()
+
+    def once(node_id: str, *args: Any, **kw: Any) -> Any:
+        if node_id in seen:
+            raise OSError("closed")
+        seen.add(node_id)
+        return read(node_id, *args, **kw)
+
+    env.graph.get_node_by_id_scoped = once
+    env.hybrid._rerank_server = model = _Model()
+    model.fails = True
+    got = ask()
+    assert len(model.asked) == 1 and got.results == plain.results
+    assert sorted(got.warnings) == sorted([*plain.warnings, _MODEL_FAILED])
 
 
 @needs_fts

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sqlite3
+import unicodedata
 from typing import Any
 
 import pytest
@@ -32,6 +33,17 @@ from tests.test_issue1218_rare_names import _legs
     # 번호가 아닌 것
     ("3조 규모의 예산", []), ("4조 3교대", []), ("3조의 2가지", []), ("3조의2가지", []), ("별표 2개를 달라", []),
     ("별표 제3호", []), ("제조 3건", []), ("", []),
+    # 앞말의 끝 글자가 "제"인 것, 수를 세는 말, 다른 낱말
+    ("이제 3조 규모의 예산", []), ("어제 99조 원", []), ("민법제3조", ["제3조"]), ("민법 제 3조", ["제 3조"]),
+    ("별표 3개만 보여줘", []), ("별표 3 개를 찾아줘", []), ("별표 3개씩", []), ("별표 3개월", []), ("별표 2024년", []),
+    ("별표 3 개정 내용", ["별표 3"]), ("별표 3개정안", ["별표 3"]), ("별표 3 개인정보", ["별표 3"]), ("제3조합의 규약", []),
+    # 항과 호의 번호는 가지번호가 아니다.
+    ("제3조의1항", ["제3조"]), ("제3조의 12호", ["제3조"]), ("3조의1항", []), ("제3조의2 제1항", ["제3조의2"]),
+    ("별표 3의1호", ["별표 3"]), ("제3조의2목적", ["제3조의2"]),
+    # 원문자는 번호에 붙지 않는다.
+    ("제99조의5①", ["제99조의5"]), ("별표 3②", ["별표 3"]), ("제99조의5²", ["제99조의5"]),
+    # 조문의 번호일 수 없게 긴 것
+    (f"제{'9' * 5000}조와 제3조의{'9' * 5000}", ["제3조"]), (f"별표 {'9' * 5000}", []),
 ])
 def test_what_the_question_asks_for(question, written):
     assert list(refs.asked(question)) == written
@@ -47,14 +59,13 @@ def test_what_the_question_asks_for(question, written):
     ("제3조의2가지", "제3조", []),
     ("별표 3", "[별표 3]", []), ("별표 3", "별표3의2", ["별표 3"]), ("별표 3", "제3조", ["별표 3"]), ("별표 3의2", "별표 3", ["별표 3의2"]),
     ("제3조와 제99조의5", "제3조", ["제99조의5"]),
+    ("제99조의5", "제99조의5①에 따라", []), ("제99조의5①", "제99조의5(특례) ①", []), ("별표 3", "별표 3②에 따른", []),
+    ("제3조의1항", "제3조(정의) ①", []), ("제3조의1항", "제99조", ["제3조"]), ("제3조", "제3조의1항", []),
+    ("별표 3", "별표 제3호", []), ("별표 3의2", "별표 제3호의2", []), ("별표 3", "별표 3개", []),
+    ("제99조의5", unicodedata.normalize("NFD", "제99조의5"), []),
 ])
 def test_what_a_text_has(question, text, absent):
     assert refs.missing(question, ["다른 글", text]) == absent
-
-
-def test_a_very_long_number_is_read():
-    long = "9" * 5000
-    assert refs.missing(f"제{long}조", [f"제0{long}조"]) == [] and refs.missing(f"제{long}조", ["제9조"]) == [f"제{long}조"]
 
 
 def test_the_texts_are_read_only_while_a_number_is_missing():
@@ -98,6 +109,22 @@ def _lines(outcome: Any) -> list[str]:
 def test_a_small_window_and_an_empty_answer_give_no_line():
     assert _lines(_query(ROWS, "제99조", limit=2)) == [] and _lines(_query([], "제99조")) == []
     assert _lines(_query(ROWS, "제99조", limit=3)) == [_line("제99조")]
+
+
+def test_the_line_names_only_some_of_many_numbers():
+    """경고도 응답 예산에 든다. 번호가 많은 질문이 답을 밀어내면 안 된다."""
+    many = [f"제99조의{n}" for n in range(5, 12)]
+    assert _lines(_query(ROWS, " ".join(many[:5]))) == [_line(", ".join(many[:5]))]
+    assert _lines(_query(ROWS, " ".join(many))) == [_line(", ".join(many[:5]) + " and 2 more")]
+
+
+def test_the_version_and_the_document_id_of_the_row_count():
+    def told(**fields: Any) -> str:
+        result = QueryResult(source="vector", node_id="n", score=1.0, text="글", metadata={}, **fields)
+        return " ".join(HybridQuery._stored_texts([], [result], {}, lambda _id: None, lambda _id: None))
+
+    assert "제99조의5" in told(version={"version_key": "제99조의5-개정", "valid_to": None})
+    assert "제99조의5" in told(row_document_id="규정 제99조의5") and "제99조의5" not in told()
 
 
 def test_a_result_without_a_text_gives_no_line():
@@ -175,6 +202,40 @@ def test_a_number_in_the_text_of_a_folded_version_counts(env):
     [shown] = [r for r in got["results"] if r["node_id"] == second]
     assert first in [v["node_id"] for v in shown["metadata"]["folded_duplicates"]["versions"]]
     assert "제99조의5" not in str(got["results"])
+    assert not any(w.startswith("question: ") for w in got.get("warnings", []))
+
+
+def test_the_text_of_a_folded_version_that_no_leg_found_counts(env):
+    from opencrab.ontology.builder import OntologyBuilder
+    from opencrab.ontology.query import _Found
+    from opencrab.ontology.result_text import ResultParts
+    from tests.test_issue1217_session_text import _save
+
+    env.builder = OntologyBuilder(env.graph, env.docs, env.sql, env.vec)
+    first, second = _save(env, "s1", "제99조의5 첫 본문", "둘째 본문")
+
+    def item(node_id: str, **more: Any) -> dict[str, Any]:
+        return {"node_id": node_id, "metadata": {"pack_id": PACK}, "score": 0.5, "source": "bm25", **more}
+
+    env.hybrid._search = lambda *_, **__: _Found(
+        [item(second, _folded_versions=[item(first)])], [],
+        parts={node_id: ResultParts(from_node=True, space="evidence") for node_id in (first, second)})
+    got = env.query("제99조의5와 제3조", use_rerank=False)
+    assert [r["node_id"] for r in got["results"]] == [second] and "제99조의5" not in str(got["results"])
+    assert [w for w in got["warnings"] if w.startswith("question: ")] == [_line("제3조")]
+
+
+def test_the_document_id_of_the_node_counts_when_only_its_source_row_is_found(env):
+    """MCP는 결과의 노드를 읽어 ``canonical.document_id``를 싣는다."""
+    from opencrab.auth import principal_scope
+    from opencrab.ontology.builder import OntologyBuilder
+
+    with principal_scope(env.principal):
+        OntologyBuilder(env.graph, env.docs, env.sql, env.vec).add_node(
+            "concept", "Concept", "only", {"name": "다른 이름", "document_id": "규정 제99조의5"}, pack_id=PACK)
+    env.seed_source("src:only", "zz-near 조각", node_id="only")
+    got = env.query("zz-near 제99조의5", use_bm25=False, use_fts=False)
+    assert "조각" in {r["node_id"]: r["text"] for r in got["results"]}["only"]
     assert not any(w.startswith("question: ") for w in got.get("warnings", []))
 
 
