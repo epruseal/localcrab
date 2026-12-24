@@ -56,8 +56,8 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
     MATCH scan costs ~336ms (per-row vtab overhead, not popcount), and ANY
     per-row point access cost ~0.76ms (that file had no ``auto_vacuum``, so
     each read followed the page chain of a 4MB vector chunk, #1231), so a
-    vec0-native coarse+rerank landed at ~730ms. The in-process cache (bit matrix + int8 matrix ≈ 207MB RAM at 179k×1024d) brings the
-    2-stage query to tens of ms. The cache is built lazily (~3s at the size
+    vec0-native coarse+rerank landed at ~730ms. The in-process cache (bit
+    matrix + int8 matrix ≈ 207MB RAM at 179k×1024d) brings the 2-stage query to tens of ms. The cache is built lazily (~3s at the size
     above, more at a larger corpus — direct shadow-chunk reads; a vtab full
     scan would be ~97s). A full build leaves its quantized rows in a file next
     to the DB. The next process maps that file instead of reading the float
