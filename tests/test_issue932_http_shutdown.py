@@ -130,6 +130,7 @@ class _Served:
                 "STORAGE_MODE": "sqlite", "LOCAL_DATA_DIR": str(self.data), "LOG_LEVEL": "INFO",
                 "EMBEDDING_BACKEND": "openai", "VECTOR_BACKEND": "sqlite-vec", "EMBED_DIM": str(embedding.dim),
                 "OPENAI_API_BASE": f"http://127.0.0.1:{embedding.server_port}/v1", "OPENAI_TIMEOUT": "100",
+                "OPENCRAB_WARM_START": "0",
                 **env,
             },
         )

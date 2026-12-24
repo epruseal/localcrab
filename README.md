@@ -460,6 +460,7 @@ opencrab serve
 | `MCP_HTTP_HOST` | `127.0.0.1` | `serve --transport http`의 기본 바인드 주소(`--host`가 덮는다) |
 | `MCP_HTTP_PORT` | `8765` | `serve --transport http`의 기본 포트(`--port`가 덮는다) |
 | `MCP_HTTP_SHUTDOWN_TIMEOUT` | `70.0` | `serve --transport http`와 `python -m apps.api.main`이 정지 신호 뒤 실행 중인 요청을 기다리는 상한(초). uvicorn CLI로 띄우면 `--timeout-graceful-shutdown`을 직접 준다. 그 뒤의 정리(최대 10초)와 더한 값을 서비스 관리자의 정지 시한보다 작게 둔다. [종료 순서](docs/issue-932-http-shutdown.md) |
+| `OPENCRAB_WARM_START` | `1` | `serve --transport http`가 시작한 뒤 뒤에서 도구 저장소를 열고 검색 캐시를 만든다. 재시작 뒤 첫 질의가 이 일을 기다리지 않게 한다. `0`이면 첫 도구 호출이 연다. stdio 서버, CLI, REST 앱은 하지 않는다([issue-959](./docs/issue-959-warm-start.md)) |
 | `MCP_SERVER_NAME` | `opencrab` | MCP `serverInfo`에 보이는 서버 이름 |
 | `MCP_SERVER_VERSION` | `2.0.0` | MCP `serverInfo`에 보이는 서버 버전 |
 | `MCP_PROTOCOL_VERSIONS` | _(비어 있음 = 내장 버전 전부)_ | `/mcp`(stdio 서버도 같다)가 받을 프로토콜 버전을 내장 집합의 부분집합으로 제한한다(쉼표 구분). 모르는 버전은 기동을 거부한다. [docs/mcp-protocol-compat.md](docs/mcp-protocol-compat.md) |

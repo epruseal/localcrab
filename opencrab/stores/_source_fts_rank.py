@@ -198,10 +198,14 @@ class ScopeCache:
     of a phrase do not depend on the requested packs, so a second search with other
     packs reads them again without SQL (#837). Every array is immutable by convention: a repair makes new
     arrays, so a search that still reads the old ones is not disturbed.
+
+    One thread at a time builds or repairs the map (#959). A search that waits for it holds
+    only its own read snapshot, and then uses the new map or repairs it.
     """
 
     def __init__(self, max_entries: int = 8) -> None:
         self._lock = threading.Lock()
+        self.build_lock = threading.Lock()
         self._token: Hashable | None = None
         self._stamp = 0
         self._map: RowMap | None = None
@@ -323,14 +327,19 @@ class _Bound:
         known = self._cache._get_map(pack_expr)
         if known is not None and known.token == self._token:
             return known.rows
-        rows = _repaired(conn, known, self._token) if known is not None else None
-        # The log does not name a write that changes only the FTS table.
-        repaired = rows is not None and _drift(whole, rows) == known.drift
-        if not repaired:
-            rows = _all_rows(conn, pack_expr)
-        self._cache._put_map(RowMap(pack_expr, self._token, rows, _drift(whole, rows)),
-                             repaired=repaired)
-        return rows
+        with self._cache.build_lock:
+            # Another search can have put the map of this snapshot during the wait.
+            known = self._cache._get_map(pack_expr)
+            if known is not None and known.token == self._token:
+                return known.rows
+            rows = _repaired(conn, known, self._token) if known is not None else None
+            # The log does not name a write that changes only the FTS table.
+            repaired = rows is not None and _drift(whole, rows) == known.drift
+            if not repaired:
+                rows = _all_rows(conn, pack_expr)
+            self._cache._put_map(RowMap(pack_expr, self._token, rows, _drift(whole, rows)),
+                                 repaired=repaired)
+            return rows
 
 
 def open_word_list(conn: sqlite3.Connection) -> None:
@@ -727,6 +736,17 @@ class _Forms:
         """The different rows of ``occurrences`` and how often each is there."""
         where, counts = np.unique(np.concatenate(occurrences), return_counts=True)
         return where, counts.astype(np.float64)
+
+
+def load_row_map(conn: sqlite3.Connection, pack_expr: str, open_cache: Callable[[], _Bound | None]) -> bool:
+    """Put the row map of this read transaction in the cache (#959). False when no cache can hold it."""
+    # The order of ``rank``: the first read pins the snapshot, then the cache opens.
+    whole = _whole_totals(conn, committed=True)
+    cache = open_cache()
+    if cache is None:
+        return False
+    cache.row_map(conn, pack_expr, whole)
+    return True
 
 
 def rank(

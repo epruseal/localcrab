@@ -544,7 +544,8 @@ class SqliteVecStore(_SqliteConnMixin):
         if conn.execute("PRAGMA page_count").fetchone()[0] == 0:
             conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
 
-    def _configure_connection(self, conn: Any) -> None:
+    @staticmethod
+    def _configure_connection(conn: Any) -> None:
         """sqlite-vec extension load + cross-process writer tolerance.
 
         Runs after the mixin's WAL/synchronous pragmas (the original loaded
@@ -1213,6 +1214,27 @@ class SqliteVecStore(_SqliteConnMixin):
                     row_predicate.judge.seal()
 
         return self._post_filter(rows, predicate, n_results)
+
+    def warm(self) -> bool:
+        """Load the ANN cache that the first query over many packs needs (#959).
+
+        It embeds nothing and it does not write to the database. False means that this store
+        has no cache to load, because the ANN path is off. The number of packs in the table
+        does not matter: ``query`` decides by the number of packs that the caller can read.
+        """
+        if not self._available or self._ann != "binary" or not self._has_bit_column:
+            return False
+        conn = self._conn
+        if conn.in_transaction:
+            return False
+        if self._shared is None:
+            return self._get_ann_cache() is not None
+        try:
+            # As in ``query``: no database read comes between BEGIN and the epoch read.
+            self._open_snapshot()
+            return self._get_ann_cache() is not None
+        finally:
+            conn.rollback()
 
     @staticmethod
     def _post_filter(
