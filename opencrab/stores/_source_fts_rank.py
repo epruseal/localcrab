@@ -58,6 +58,10 @@ INVERT_WEIGHT = 2.0 ** -30
 # relative error of the inversion is a few ulp, so the absolute error stays far
 # below this value for counts up to about 10**9.
 _TOLERANCE = 1e-3
+# The most bytes that the cached rows of phrases take (#837). A row takes 16. The key and the
+# two array objects take some 400 bytes, so the phrases without a row do not pile up either.
+PHRASE_BYTES = 16 * 1024 * 1024
+_PHRASE_OBJECTS = 512
 # FTS5 uses this idf when the formula gives zero or less.
 _IDF_FLOOR = 1e-6
 
@@ -167,8 +171,15 @@ class Ranked:
 _EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), (), np.zeros(0, bool))
 
 
+PhraseRows = tuple[np.ndarray, np.ndarray]  # The FTS rowids with one phrase and their ``bm25()`` values.
+
+
+def _phrase_size(rows: PhraseRows) -> int:
+    return _PHRASE_OBJECTS + sum(column.nbytes for column in rows)
+
+
 class ScopeCache:
-    """In-process cache of the row map and the ``ScopeRows`` of requested pack sets.
+    """In-process cache of the row map, the ``ScopeRows`` of requested pack sets and the rows of phrases.
 
     One cache per store. A value is valid only for its token. There are two kinds.
 
@@ -182,8 +193,10 @@ class ScopeCache:
       (``LocalSQLDocStore._fts_read_conn``). A snapshot older than the current
       generation gets nothing, so a slow query cannot replace a newer generation.
 
-    The cache keeps one row map and the ``max_entries`` most recently used pack sets
-    of the current token. Every array is immutable by convention: a repair makes new
+    The cache keeps one row map, and the ``max_entries`` most recently used pack sets
+    and the most recently used phrases (``PHRASE_BYTES``) of the current token. The rows
+    of a phrase do not depend on the requested packs, so a second search with other
+    packs reads them again without SQL (#837). Every array is immutable by convention: a repair makes new
     arrays, so a search that still reads the old ones is not disturbed.
     """
 
@@ -194,7 +207,9 @@ class ScopeCache:
         self._map: RowMap | None = None
         self._entries: OrderedDict[tuple, Any] = OrderedDict()
         self._max = max_entries
-        # Totals over the life of the cache. Tests read them.
+        self._phrases: OrderedDict[str, PhraseRows] = OrderedDict()
+        self._phrase_bytes = 0
+        # Totals over the life of the cache, without the phrases. Tests read them.
         self.counts = {"hits": 0, "stores": 0, "builds": 0, "repairs": 0}
 
     def bind(self, token: Hashable | None, stamp: int) -> _Bound | None:
@@ -206,14 +221,19 @@ class ScopeCache:
                         and not isinstance(token, _changes.Position)):
                     return None
                 self._token, self._stamp = token, stamp
-                self._entries.clear()
+                self._drop_entries()
         return _Bound(self, token)
 
     def clear(self) -> None:
         """Drop every value. The next query builds them again."""
         with self._lock:
             self._map = None
-            self._entries.clear()
+            self._drop_entries()
+
+    def _drop_entries(self) -> None:
+        self._entries.clear()
+        self._phrases.clear()
+        self._phrase_bytes = 0
 
     def _get_map(self, pack_expr: str) -> RowMap | None:
         with self._lock:
@@ -255,6 +275,25 @@ class ScopeCache:
                 self._entries.popitem(last=False)
             self.counts["stores"] += 1
 
+    def _get_phrase(self, token: Hashable, form: str) -> PhraseRows | None:
+        with self._lock:
+            if token != self._token or form not in self._phrases:
+                return None
+            self._phrases.move_to_end(form)
+            return self._phrases[form]
+
+    def _put_phrase(self, token: Hashable, form: str, rows: PhraseRows) -> None:
+        size = _phrase_size(rows)
+        with self._lock:
+            # Another thread can have the same phrase first.
+            if token != self._token or form in self._phrases or size > PHRASE_BYTES:
+                return
+            self._phrases[form] = rows
+            self._phrase_bytes += size
+            while self._phrase_bytes > PHRASE_BYTES:
+                _form, old = self._phrases.popitem(last=False)
+                self._phrase_bytes -= _phrase_size(old)
+
 
 class _Bound:
     """A cache bound to one confirmed version token."""
@@ -268,6 +307,12 @@ class _Bound:
 
     def put(self, key: tuple, value: Any) -> None:
         self._cache._put(self._token, key, value)
+
+    def phrase(self, form: str) -> PhraseRows | None:
+        return self._cache._get_phrase(self._token, form)
+
+    def put_phrase(self, form: str, rows: PhraseRows) -> None:
+        self._cache._put_phrase(self._token, form, rows)
 
     def row_map(self, conn: sqlite3.Connection, pack_expr: str, whole: tuple[int, int]) -> ScopeRows:
         """The row map of the snapshot: the cached one, a repaired one, or a full build.
@@ -565,8 +610,9 @@ def _locate(sorted_ids: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.nda
 class _Forms:
     """The FTS rows of the forms of the question's words, in one snapshot (#1063)."""
 
-    def __init__(self, conn: sqlite3.Connection, in_scope: ScopeRows, n_whole: int, avgdl_whole: float) -> None:
-        self._conn, self._in_scope = conn, in_scope
+    def __init__(self, conn: sqlite3.Connection, in_scope: ScopeRows, n_whole: int, avgdl_whole: float,
+                 cache: _Bound | None) -> None:
+        self._conn, self._in_scope, self._cache = conn, in_scope, cache
         self._n_whole, self._avgdl_whole = n_whole, avgdl_whole
         self._found: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._limit = max(COMMON_ROWS, math.ceil(COMMON_SHARE * len(in_scope.rowids)))
@@ -582,18 +628,27 @@ class _Forms:
         """The positions in ``in_scope`` of the rows with ``form``, and its count in each row."""
         if form in self._found:
             return self._found[form]
-        matched = self._execute(
-            f"SELECT rowid, bm25({FTS}, 0.0, :weight) FROM {FTS} WHERE {FTS} MATCH :match",
-            {"weight": INVERT_WEIGHT, "match": f'"{form}"'},
-        ).fetchall()
-        ids = np.fromiter((m[0] for m in matched), dtype=np.int64, count=len(matched))
-        values = np.fromiter((m[1] for m in matched), dtype=np.float64, count=len(matched))
+        ids, values = self._phrase(form)
         pos, hit = _locate(self._in_scope.rowids, ids)
         where = pos[hit]
         k = K1 * (1 - B + B * self._in_scope.lengths[where] / self._avgdl_whole)
-        counts = invert_frequency(-values[hit], idf(self._n_whole, len(matched)), k) if len(where) else np.zeros(0)
+        counts = invert_frequency(-values[hit], idf(self._n_whole, len(ids)), k) if len(where) else np.zeros(0)
         self._found[form] = (where, counts)
         return self._found[form]
+
+    def _phrase(self, form: str) -> PhraseRows:
+        """All the FTS rows with ``form`` and their ``bm25()`` values, in any pack."""
+        rows = self._cache.phrase(form) if self._cache is not None else None
+        if rows is None:
+            matched = self._execute(
+                f"SELECT rowid, bm25({FTS}, 0.0, :weight) FROM {FTS} WHERE {FTS} MATCH :match",
+                {"weight": INVERT_WEIGHT, "match": f'"{form}"'},
+            ).fetchall()
+            rows = (np.fromiter((m[0] for m in matched), dtype=np.int64, count=len(matched)),
+                    np.fromiter((m[1] for m in matched), dtype=np.float64, count=len(matched)))
+            if self._cache is not None:
+                self._cache.put_phrase(form, rows)
+        return rows
 
     def _listed_rows(self, forms: list[str], have: np.ndarray, limit: int) -> list[np.ndarray] | None:
         """The rows in scope of each occurrence of ``forms`` in the word list.
@@ -712,7 +767,7 @@ def rank(
         return _EMPTY
 
     avgdl_whole = float(tokens_whole) / float(n_whole)
-    forms = _Forms(conn, in_scope, n_whole, avgdl_whole)
+    forms = _Forms(conn, in_scope, n_whole, avgdl_whole, cache)
     rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
     grouped = [rows_of[word] for word in words]
     candidates = np.unique(np.concatenate([where for where, _counts, _n in grouped]))
