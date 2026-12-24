@@ -24,7 +24,7 @@ import re
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
@@ -37,6 +37,7 @@ from opencrab.grammar.manifest import SPACES
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import type_or_action
 from opencrab.observability.search_trace import observed, span
+from opencrab.ontology import article_refs as _article_refs
 from opencrab.ontology import bm25 as _bm25_mod
 from opencrab.ontology import claim_status as _claim_status
 from opencrab.ontology import leg_failure as _leg_failure
@@ -44,6 +45,7 @@ from opencrab.ontology import result_text as _result_text
 from opencrab.ontology.builder import node_vector_metadata
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
+from opencrab.ontology.rerank_server import RerankFailedError, RerankServer
 from opencrab.ontology.reranker import _RRF_K
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RARE_NAME, query_terms, tokenize
@@ -76,6 +78,15 @@ _VOTERS = 10
 _PREFERRED_PACK_FAILED = (
     "auto_pack: the search in the preferred pack failed, so the results are in the order of all packs"
 )
+
+# #663: the rerank server reads the first results and the start of each text. The answer keeps the whole text.
+_MODEL_READS = 20
+_MODEL_CHARS = 1000
+_MODEL_FAILED = "rerank: the rerank server gave no scores, so the results are in the order without it"
+_LOW_RELEVANCE = (
+    "rerank: the relevance of every result is below RERANK_MIN_RELEVANCE; the searched packs may not have an answer"
+)
+_REFERENCE_MISSING = "question: no returned result contains {}; the searched packs may not have it"
 
 # Edge-type weights for graph expansion scoring
 _EDGE_WEIGHTS: dict[str, float] = {
@@ -195,6 +206,9 @@ class QueryResult:
     # None outside a version store, and to_dict() then has the same keys as before.
     version: dict[str, Any] | None = None
     arrivals: list[dict[str, Any]] | None = None
+    # #663: the score of the rerank server for this question and this text. Servers use different ranges.
+    # None, and no key in to_dict(), when no model read the result.
+    relevance: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -210,6 +224,8 @@ class QueryResult:
             out["version"] = self.version
         if self.arrivals is not None:
             out["arrivals"] = self.arrivals
+        if self.relevance is not None:
+            out["relevance"] = self.relevance
         return out
 
     def to_cap_item(self) -> dict[str, Any]:
@@ -422,6 +438,8 @@ _FOLDED_VERSIONS = "_folded_versions"
 _PLACE_KEYS = frozenset({"source", "score", "rerank_score", "raw_score", _FOLDED_MEMBERS})
 # #1217: the item of the session record whose place the text took.
 _RECORD = "_session_record"
+# #663: the score that the rerank server gave to the text that the item shows.
+_RELEVANCE = "_model_relevance"
 # #571: This constant sets how many hits of each lexical leg (BM25, FTS) the
 # query passes to _reserve_leg_tops as candidates. The contract is in
 # docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
@@ -672,6 +690,7 @@ class _Found:
     arrivals: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     most: int | None = None                                   # the rerank cap
     tops: list[str] = field(default_factory=list)             # the lexical top hits that the window keeps (#1218)
+    leg_tops: list[str] = field(default_factory=list)         # the ranked top hits of every leg, for the fusion line
 
 
 def _held(item: dict[str, Any]) -> list[dict[str, Any]]:
@@ -703,7 +722,7 @@ def _vote(items: list[dict[str, Any]]) -> dict[str, Any] | None:
 
 
 @observed("take_turns")
-def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
+def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None) -> _Found:
     """Join the ranking over all packs and the ranking in the preferred pack (#1205).
 
     The two give one result each in turn, and the ranking over all packs starts. A result
@@ -715,6 +734,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
     that hold a rare name stay in the answer (#1218): they can be in the second half of the
     ranking, because the other words of the question are common. They take the last places.
     An empty ``own`` gives the first ranking, cut at ``limit`` by the same rule (#1238).
+    ``width`` above ``limit`` gives more results after the same first ones (#663).
     Contract: docs/ARCHITECTURE.md, "앞세운 팩".
     """
     def score(item: dict[str, Any]) -> float:
@@ -725,7 +745,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
         for node_id in _held_ids(item):
             best[node_id] = max(best.get(node_id, 0.0), score(item))
 
-    most = limit if whole.most is None else min(limit, whole.most)
+    most, width = (n if whole.most is None else min(n, whole.most) for n in (limit, max(limit, width or 0)))
     # A line of the second search alone does not speak of all the results.
     only_own = [f"{_IN_PREFERRED_PACK}{w}" for w in own.warnings if w not in whole.warnings]
     out = _Found([], [w for w in [*whole.warnings, *only_own] if "fusion: " not in w],
@@ -733,7 +753,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
     taken: set[str] = set()
     top = math.inf
     turns = [(whole, iter(whole.items)), (own, iter(own.items))]
-    while turns and (whole.tops or len(out.items) < most):
+    while turns and (whole.tops or len(out.items) < width):
         found, rest = turn = turns.pop(0)
         item = next((each for each in rest if not _held_ids(each) & taken), None)
         if item is None:
@@ -744,7 +764,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
         top = min(top, max([score(item), *(best[node_id] for node_id in ids)]))
         out.items.append({**item, "score": top, "rerank_score": top})  # the reader of an item takes a zero for a missing score
         out.parts.update({node_id: found.parts[node_id] for node_id in ids if node_id in found.parts})
-    out.items = _reserve_leg_tops(out.items, whole.tops, [], most)[0][:most]
+    out.items = _reserve_leg_tops(out.items, whole.tops, [], most)[0][:width]
     # A group that was passed over is not in the list at all, so the count comes from the answer.
     if lost := len({*whole.tops} - {node_id for item in out.items for node_id in _held_ids(item)}):
         out.warnings.append(_FUSION_WARNING.format(lost))
@@ -1244,6 +1264,19 @@ class _Bm25CacheWorker:
             thread.join(timeout)
 
 
+def query_options(settings: Any) -> dict[str, Any]:
+    """The options of ``HybridQuery`` that the MCP, REST and CLI entries read from the settings (#663, #664)."""
+    base = settings.rerank_api_base.strip()
+    server = RerankServer(
+        base, model=settings.rerank_model, api_key=settings.rerank_api_key, timeout=settings.rerank_timeout,
+    ) if base else None
+    return {
+        "rerank_server": server,
+        "min_relevance": settings.rerank_min_relevance,
+        "reference_warning": settings.query_reference_warning,
+    }
+
+
 class HybridQuery:
     """Orchestrates hybrid vector + graph queries."""
 
@@ -1253,9 +1286,15 @@ class HybridQuery:
         graph: GraphStoreExtended,
         *,
         doc_store: Any = None,
+        rerank_server: RerankServer | None = None,
+        min_relevance: float | None = None,
+        reference_warning: bool = True,
     ) -> None:
         self._vector = vector
         self._graph = graph
+        self._rerank_server = rerank_server
+        self._min_relevance = min_relevance
+        self._reference_warning = reference_warning
         # The doc store feeds the BM25 leg, the FTS leg and source proofs. Both
         # server contexts (REST _build_context, MCP _assemble_context) pass it
         # here (#568). Without it, query() skips those three steps.
@@ -1473,7 +1512,9 @@ class HybridQuery:
         use_bm25:
             Include BM25 keyword results in the merge (default True).
         use_rerank:
-            Apply RRF + BM25 cross-score reranking (default True).
+            Apply RRF + BM25 cross-score reranking (default True). With a
+            ``rerank_server`` the server then reads the first results and
+            half of the rank comes from it (#663, docs/issue-663-rerank.md).
         canonical_ids:
             The caller adds a ``canonical`` block to each result, so the text of a
             node does not repeat its ``document_id`` (#1116).
@@ -1513,7 +1554,8 @@ class HybridQuery:
         본문 접기". A later step can reorder the results to keep some BM25
         and FTS hits in the returned results. That step can also add a
         ``fusion:`` warning. The rules are in docs/ARCHITECTURE.md, "결합
-        결과의 레그 상위".
+        결과의 레그 상위". A ``question:`` warning names the article numbers of
+        the question that no result has (#664).
 
         ``version`` (#810 HS1) is the ``VersionScope`` that the entry resolved
         once for this call, or None outside a version store. Every leg gets the
@@ -1533,8 +1575,10 @@ class HybridQuery:
             graph_depth=graph_depth, use_bm25=use_bm25, use_rerank=use_rerank, use_fts=use_fts, version=version,
             rare_tops_only=joins,
         )
+        width = max(limit, _MODEL_READS)
+        asks_model = use_rerank and self._rerank_server is not None and limit >= 1
         with _prepared_embeddings.reused() if joins else nullcontext() as embed_no_more:
-            found = search(pack_ids)
+            found = wide = search(pack_ids)
             chosen = _vote(found.items) if prefer_pack else None
             if joins:
                 own, failed = _Found([], []), []
@@ -1547,14 +1591,32 @@ class HybridQuery:
                             raise
                         failed = [_PREFERRED_PACK_FAILED]
                 # Also without a second ranking: the first search ranked for a wider window than ``limit``.
+                if asks_model:
+                    wide = _take_turns(found, own, limit, width)
+                    wide.warnings += failed
                 found = _take_turns(found, own, limit)
                 found.warnings += failed
         if not pack_ids:
             return QueryOutcome([], found.warnings)
-        outcome = self._shown(
-            found, pack_ids=pack_ids, spaces=spaces, limit=limit, version=version, canonical_ids=canonical_ids,
-            source_rows=source_rows, proof_packs=proof_packs,
+        show = functools.partial(
+            self._shown, question=question, pack_ids=pack_ids, spaces=spaces, limit=limit, version=version,
+            canonical_ids=canonical_ids, source_rows=source_rows, proof_packs=proof_packs,
         )
+        outcome = None
+        if asks_model:
+            # ``_shown`` writes into what it gets, and ``found`` must stay whole for the answer without the model.
+            wide = replace(wide, warnings=[*wide.warnings], parts={**wide.parts}, arrivals={**wide.arrivals})
+            if not joins:  # ``_take_turns`` counted for this width already.
+                wide.warnings = [w for w in wide.warnings if "fusion: " not in w]
+                held = {node_id for item in wide.items[:width] for node_id in _held_ids(item)}
+                if lost := sum(node_id not in held for node_id in wide.leg_tops):
+                    wide.warnings.append(_FUSION_WARNING.format(lost))
+            try:
+                outcome = show(wide, model=self._rerank_server)
+            except RerankFailedError:
+                found.warnings.append(_MODEL_FAILED)
+        if outcome is None:
+            outcome = show(found)
         outcome.selected_packs = [chosen] if chosen is not None else []
         return outcome
 
@@ -1768,6 +1830,7 @@ class HybridQuery:
         # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
         # Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
         place_ids: list[str] = []
+        leg_tops: list[str] = []
         if limit >= 1:
             window = limit if rerank_cap is None else min(limit, rerank_cap)
             warn_ids: list[str] = []
@@ -1785,6 +1848,8 @@ class HybridQuery:
                 for node_id in hits:
                     if node_id and node_id not in place_ids and node_id not in warn_ids:
                         target.append(node_id)
+            ranked = {node_id for item in merged for node_id in _held_ids(item)}
+            leg_tops = [node_id for node_id in (*place_ids, *warn_ids) if node_id in ranked]
             merged, outside = _reserve_leg_tops(merged, place_ids, warn_ids, window)
             if outside:
                 warnings.append(_FUSION_WARNING.format(outside))
@@ -1793,12 +1858,13 @@ class HybridQuery:
             if limit > rerank_cap and len(merged) >= rerank_cap:
                 warnings.append(f"limit: a query with reranking returns at most {rerank_cap} results; more can match")
             merged = merged[:rerank_cap]
-        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap, place_ids)
+        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap, place_ids, leg_tops)
 
     def _shown(
         self,
         found: _Found,
         *,
+        question: str,
         pack_ids: list[str],
         spaces: list[str] | None,
         limit: int,
@@ -1806,12 +1872,19 @@ class HybridQuery:
         canonical_ids: bool,
         source_rows: _SourceRows,
         proof_packs: PackScope,
-    ) -> QueryOutcome:
-        """The first ``limit`` ranked items as results. See ``query`` for the parameters."""
+        model: RerankServer | None = None,
+    ) -> QueryOutcome | None:
+        """The first ``limit`` ranked items as results. See ``query`` for the parameters.
+
+        With ``model`` the first ``_MODEL_READS`` items get their order from it before the cut at
+        ``limit``. The answer is None when none of them has a text, and ``RerankFailedError``
+        passes through: ``found`` then holds changes for the wider window and is of no more use.
+        """
         # Two steps can need the same node, so each node is read once.
         read_shown = functools.cache(lambda node_id: self._read_node(node_id, pack_ids))
         # First of all: the steps below use the id of the shown node.
-        merged = self._with_session_texts(found, limit, read_shown, source_rows, proof_packs, spaces)
+        width = max(limit, _MODEL_READS) if model is not None else limit
+        merged = self._with_session_texts(found, width, read_shown, source_rows, proof_packs, spaces)
         warnings, parts_by_node, arrivals_by_node = found.warnings, found.parts, found.arrivals
 
         # #810 HS1 (design 8.2): one version block per revision result of the returned
@@ -1822,11 +1895,10 @@ class HybridQuery:
             ids += [m.get("node_id") for item in merged for m in (item.get(_FOLDED_MEMBERS) or [])]
             blocks = version.blocks(i for i in ids if is_revision(i))
 
-        links = self._result_links(merged, pack_ids, spaces, warnings)
-
         unread: set[str] = set()  # The revisions whose node gave no answer about its origin.
 
-        def to_result(item: dict[str, Any]) -> QueryResult:
+        def text_of(item: dict[str, Any], canonical: bool) -> tuple[Any, ...]:
+            """The text that a result shows, and what the other fields of the result need from it."""
             metadata = dict(item.get("metadata") or {})
             # #1092: the merged metadata can hold the origin of another row, so the shown rows give it below.
             metadata.pop(_provenance.KEY, None)
@@ -1859,12 +1931,28 @@ class HybridQuery:
                     )
                 # #1068: the ranking text of a node is not for a reader.
                 shown_text = _result_text.show(
-                    node_id, parts, metadata, read_node, QUERY_FIELD_CHAR_LIMIT, canonical_ids,
+                    node_id, parts, metadata, read_node, QUERY_FIELD_CHAR_LIMIT, canonical,
                 )
                 text, provenance = shown_text.text, shown_text.proof
                 transformed, node_has_rest = shown_text.incomplete, shown_text.node_has_rest
                 invalidated, source_chars = False, None
                 node_props = shown_text.props
+            return text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest, source_chars
+
+        if model is not None:
+            # Every entry asks with the same text, whatever its ``canonical_ids`` is.
+            ranked = self._ranked_by_model(model, question, merged, lambda item: text_of(item, True)[0])
+            if ranked is None:
+                return None
+            merged = ranked[:limit]
+        links = self._result_links(merged, pack_ids, spaces, warnings)
+
+        def to_result(item: dict[str, Any]) -> QueryResult:
+            (text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest,
+             source_chars) = text_of(item, canonical_ids)
+            node_id = item.get("node_id")
+            revision = node_id in blocks
+            read_node = functools.partial(read_shown, node_id)
             metadata = public_properties(metadata)
             if parts is None:
                 origin = _row_origin(item)
@@ -1924,6 +2012,7 @@ class HybridQuery:
                 row_document_id=parts.document_id if parts is not None and parts.of_pack(metadata.get("pack_id")) else None,
                 version=blocks.get(item.get("node_id")) if blocks else None,
                 arrivals=arrivals_by_node.get(item.get("node_id")) if arrivals_by_node else None,
+                relevance=item.get(_RELEVANCE),
             )
 
         # Convert back to QueryResult
@@ -1931,7 +2020,73 @@ class HybridQuery:
             results = [to_result(item) for item in merged]
         if unread and self._graph.available:  # A closed store has its own line already.
             warnings.append(_leg_failure.revisions_unread(len(unread)))
+        relevance = [result.relevance for result in results if result.relevance is not None]
+        if self._min_relevance is not None and relevance and max(relevance) < self._min_relevance:
+            warnings.append(_LOW_RELEVANCE)
+        # A result without a text can hide a number, for example when the graph gave no answer.
+        if self._reference_warning and limit >= _article_refs.MIN_WINDOW and results and all(r.text for r in results):
+            stored = self._stored_texts(merged, results, parts_by_node, read_shown)
+            if absent := _article_refs.missing(question, stored):
+                warnings.append(_REFERENCE_MISSING.format(", ".join(absent)))
         return QueryOutcome(results=results, warnings=warnings)
+
+    @observed("query.model")
+    def _ranked_by_model(
+        self, model: RerankServer, question: str, items: list[dict[str, Any]], text_of: Callable[[dict[str, Any]], Any],
+    ) -> list[dict[str, Any]] | None:
+        """``items`` with the first ``_MODEL_READS`` in the joined order of this ranking and the model (#663).
+
+        The sum of ``1 / (60 + rank)`` in both decides, and this ranking decides an equal sum.
+        An item without a text is last for the model. The scores stay with the places, the
+        highest first. None when no item has a text.
+        """
+        head = items[:_MODEL_READS]
+        texts = [str(text_of(item) or "")[:_MODEL_CHARS] for item in head]
+        asked = [place for place, text in enumerate(texts) if text.strip()]
+        if not asked:
+            return None
+        given = dict(zip(asked, model.scores(question, [texts[place] for place in asked])))
+        by_model = sorted(range(len(head)), key=lambda place: (place not in given, -given.get(place, 0.0)))
+        share = {place: 1 / (_RRF_K + rank) for rank, place in enumerate(by_model, 1)}
+        order = sorted(range(len(head)), key=lambda place: (-(1 / (_RRF_K + place + 1) + share[place]), place))
+        # A hit that the window kept (#556) can stand before a higher score.
+        scores = sorted((item.get("rerank_score") or item.get("score") or 0.0 for item in head), reverse=True)
+        return [
+            {**head[place], "score": score, "rerank_score": score, _RELEVANCE: given.get(place)}
+            for place, score in zip(order, scores)
+        ] + items[_MODEL_READS:]
+
+    @staticmethod
+    def _stored_texts(
+        items: list[dict[str, Any]],
+        results: list[QueryResult],
+        parts_by_node: Mapping[str, _result_text.ResultParts],
+        read_node: Callable[[str], dict[str, Any] | None],
+    ) -> Iterator[str]:
+        """All that the results say, with the whole stored texts behind them (#664).
+
+        The reranker cuts a text that it joined from source rows, and the cut can end inside a
+        number. So the rows come in the place of such a text. A folded version shows its id only,
+        and its text counts too.
+        """
+        def shown(result: QueryResult) -> Iterator[str]:
+            fold = _FOLD_METADATA_KEY if result.folded_count else None  # The members come below.
+            metadata = {key: value for key, value in result.metadata.items() if key != fold}
+            yield from _article_refs.strings([result.node_id, metadata, result.graph_context])
+            parts = parts_by_node.get(result.node_id) if result.node_id else None
+            if parts is None or parts.from_node or not parts.bodies:
+                yield from _article_refs.strings(result.text)
+            for member in result.folded_members:
+                yield from shown(member)
+
+        for result in results:
+            yield from shown(result)
+        for node_id in dict.fromkeys(node_id for item in items for node_id in _held_ids(item)):
+            if (parts := parts_by_node.get(node_id)) is not None:
+                yield node_id
+                yield from (body for body, _proof in parts.bodies)
+                if parts.from_node:
+                    yield from _article_refs.strings(public_properties(dict(parts.props or read_node(node_id) or {})))
 
     @observed("query.links")
     def _result_links(

@@ -61,7 +61,7 @@ from opencrab.ontology.claim_status import (
     ClaimStatusConflictError,
 )
 from opencrab.ontology.impact import CHANGE_TYPES, ImpactEngine, check_change_type
-from opencrab.ontology.query import HybridQuery
+from opencrab.ontology.query import HybridQuery, query_options
 from opencrab.pack.prepared_write import (
     WritePlan,
     plan_claim_status,
@@ -562,7 +562,7 @@ def _build_context() -> ApiContext:
             vector=vector,
             docs=docs,
             sql=sql,
-            hybrid=HybridQuery(vector, graph, doc_store=docs),
+            hybrid=HybridQuery(vector, graph, doc_store=docs, **query_options(settings)),
             impact=ImpactEngine(graph),
         )
     except BaseException:

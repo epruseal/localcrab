@@ -241,6 +241,19 @@ class Settings(BaseSettings):
     # 느린 원격 네트워크나 대형 배치 요청이라면 OPENAI_TIMEOUT 환경변수로 늘릴 것.
     openai_timeout: float = Field(default=8.0, alias="OPENAI_TIMEOUT")
 
+    # 재정렬 서버(#663, docs/issue-663-rerank.md). 주소가 비면 쓰지 않는다. 예: "http://host:8080".
+    # 질의와 검색된 글이 이 서버로 나간다.
+    rerank_api_base: str = Field(default="", alias="RERANK_API_BASE")
+    rerank_model: str = Field(default="", alias="RERANK_MODEL")
+    rerank_api_key: str = Field(default="", alias="RERANK_API_KEY")
+    # 연결, 보내기, 응답 읽기의 기다림마다 걸리는 상한(초).
+    rerank_timeout: float = Field(default=3.0, gt=0, allow_inf_nan=False, alias="RERANK_TIMEOUT")
+    # 모든 결과의 relevance가 이보다 낮으면 질의가 경고한다. 폭은 모델과 서버마다 달라 기본값이 없다.
+    rerank_min_relevance: float | None = Field(default=None, allow_inf_nan=False, alias="RERANK_MIN_RELEVANCE")
+
+    # 질문에 적힌 조문과 별표의 번호가 어느 결과에도 없으면 질의가 경고한다(#664).
+    query_reference_warning: bool = Field(default=True, alias="QUERY_REFERENCE_WARNING")
+
     # 이름 있는 파일락(write.lock 포함) 획득 대기 상한(초), 호출자가 timeout 을
     # 안 정했을 때의 기본값. #69: fcntl.flock(LOCK_EX) 가 인자 없이 걸리면
     # 느리거나 죽은 보유자 하나가 모든 후속 쓰기 호출을 영구 정지시켰다.
@@ -260,6 +273,11 @@ class Settings(BaseSettings):
     # KURE-v1 이 아니면 내려받지 않고 폴백을 끈다(#1241).
     # 다른 모델을 쓰려면 LOCAL_GGUF_PATH 로 직접 경로 지정.
     local_gguf_path: str = Field(default="", alias="LOCAL_GGUF_PATH")
+
+    @field_validator("rerank_min_relevance", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("storage_mode", "vector_backend", "embedding_backend", mode="before")
     @classmethod

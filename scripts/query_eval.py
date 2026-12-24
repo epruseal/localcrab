@@ -660,7 +660,8 @@ def _settings_of_search() -> dict[str, Any]:
     s = get_settings()
     env = {k: v for k, v in sorted(os.environ.items()) if k.startswith("OPENCRAB_BM25_")}
     return {"embed_model": s.openai_embed_model, "embed_dim": s.embed_dim, "vector_ann": s.vector_ann,
-            "vector_ann_coarse_k": s.vector_ann_coarse_k, "env": env}
+            "vector_ann_coarse_k": s.vector_ann_coarse_k, "env": env,
+            "rerank": {"on": bool(s.rerank_api_base.strip()), "model": s.rerank_model}}
 
 
 def _dispatch(row: dict[str, Any], legs: Legs, limit: int, auto_pack: bool) -> tuple[list[Any], list[str] | None]:
