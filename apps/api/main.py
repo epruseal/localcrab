@@ -1005,8 +1005,10 @@ def query_ontology(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    # #573: MCP의 도구 호출과 같은 한 줄을 남긴다.
-    return timed_call("rest.query", lambda: _answer_query(payload, auth, ctx), classify=_http_status)
+    # #573: MCP의 도구 호출과 같은 한 줄을 남긴다. 결과를 세도록 직렬화하기 전의 답을 잰다.
+    return _with_stored_rows(
+        timed_call("rest.query", lambda: _answer_query(payload, auth, ctx), classify=_http_status)
+    )
 
 
 def _http_status(exc: BaseException) -> str | None:
@@ -1143,7 +1145,7 @@ def _answer_query(payload: QueryRequest, auth: AuthContext, ctx: ApiContext) -> 
         },
     )
     _meter_call(ctx, auth, "/api/query")
-    return _with_stored_rows(response)
+    return response
 
 
 @app.post("/api/impact")

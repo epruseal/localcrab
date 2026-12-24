@@ -47,17 +47,17 @@ tool_call id=12 at=2026-01-01T00:00:00Z tool=ontology_query seconds=1.234 status
 
 - `id`는 프로세스 안의 번호다. 서버를 다시 띄우면 1부터 센다. `at`은 호출이 시작한 UTC 시각이고 `seconds`는 단조 시계로 잰 시간이다.
 - `tool`은 등록된 도구 이름이다. 등록되지 않은 이름은 외부 입력이므로 `unknown`으로 적는다. REST의 질의는 `rest.query`다.
-- `status`는 다섯이다. `ok`, 도구가 `error`를 답한 `tool_error`, 도구 함수에 닿기 전에 거부한 `rejected`(모르는 도구, 인자 거부), `cancelled`, 그 밖의 예외인 `exception`이다. REST에서는 500 앞의 상태 코드가 `rejected`이고 그 뒤가 `tool_error`다. 일부만 저장한 적재는 `error`가 없으므로 `ok`다.
+- `status`는 다섯이다. `ok`, 도구가 `error`를 답한 `tool_error`, 도구 함수에 닿기 전에 거부한 `rejected`(모르는 도구, 인자 거부), 서버의 정지로 `write.lock`을 기다리다 그만둔 쓰기와 멈춤 신호인 `cancelled`, 그 밖의 예외인 `exception`이다. REST에서는 500 앞의 상태 코드가 `rejected`이고 그 뒤가 `tool_error`다. 일부만 저장한 적재는 `error`가 없으므로 `ok`다.
 - `results`는 답의 `results`, `nodes`, `edges`, `packs` 가운데 처음 나온 목록의 길이다. 목록이 없으면 `-`다. `warnings`는 답의 `warnings` 목록의 길이다.
-- `phases`는 검색 trace의 단계 이름마다 시간의 합과 횟수다. 바깥 단계는 안쪽 단계를 품으므로 합이 `seconds`보다 클 수 있다. `query.vector:0.410x2`는 벡터 검색이 두 번 돌아 모두 0.41초를 썼다는 뜻이다. 단계가 없으면 `-`다.
+- `phases`는 검색 trace의 단계 이름마다 시간의 합과 횟수다. 바깥 단계는 안쪽 단계를 품으므로 합이 `seconds`보다 클 수 있다. `query.vector:0.410x2`는 벡터 검색이 두 번 돌아 모두 0.41초를 썼다는 뜻이다. 단계가 없거나 하나라도 재지 못했으면 `-`다.
 
 질의, 팩 이름, 노드 id, 사용자, 인자와 예외 문장은 적지 않는다. 기록 실패는 답과 예외, 취소를 바꾸지 않는다. 줄은 서버의 기존 기록에 섞이고 따로 모으거나 지우지 않는다.
 
-이 경계 밖인 것은 다음과 같다. 서버의 줄에서 기다린 시간(HTTP는 풀의 줄을 지난 뒤부터 잰다), 응답의 직렬화와 전송, 화면과 네트워크 대기, SQLite 안의 시간, 임베딩 서버 안의 시간, `POST /api/query`가 아닌 REST 요청, REST의 인증과 본문 검증에서 끝난 요청, 프로세스 강제 종료다. 쓰기 도구의 `write.lock` 대기는 `seconds`에 들지만 단계로 나누지 않는다. HTTP의 클라이언트가 연결을 끊어도 도구는 끝까지 돌므로 그 줄은 도구의 실제 결과를 적는다. 하네스의 관측기가 이미 걸려 있으면 `phases`는 `-`다.
+이 경계 밖인 것은 다음과 같다. 서버의 줄에서 기다린 시간(HTTP는 풀의 줄을 지난 뒤부터 잰다), 응답의 마지막 직렬화와 전송(답의 크기를 재는 직렬화는 `seconds`에 든다), 화면과 네트워크 대기, SQLite 안의 시간, 임베딩 서버 안의 시간, `POST /api/query`가 아닌 REST 요청, REST의 인증과 본문 검증에서 끝난 요청, 도구 이름이 글자가 아니거나 인자가 객체가 아니어서 `dispatch_tool` 앞에서 거부된 요청, 프로세스 강제 종료다. 쓰기 도구의 `write.lock` 대기는 `seconds`에 들지만 단계로 나누지 않는다. HTTP의 클라이언트가 연결을 끊어도 도구는 끝까지 돌므로 그 줄은 도구의 실제 결과를 적는다. 하네스의 관측기가 이미 걸려 있으면 `phases`는 `-`다.
 
 `LOG_LEVEL`이 INFO보다 높으면 줄이 없고 재지도 않는다. stdio 서버의 기록 수준은 WARNING이라 줄이 나오지 않는다.
 
-`python scripts/tool_call_times.py <기록 파일> --since <시각>`은 도구마다 횟수, 중앙값, p95와 가장 오래 걸린 단계를 보인다.
+`python scripts/tool_call_times.py <기록 파일> --since <시각>`은 도구마다 횟수, 중앙값, p95와 가장 오래 걸린 단계를 보인다. 거부된 호출은 횟수에만 센다.
 
 시험: `tests/test_issue573_tool_call_line.py`.
 

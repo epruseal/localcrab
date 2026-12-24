@@ -629,10 +629,12 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
 
     #573: 호출마다 INFO 한 줄을 남긴다. 등록되지 않은 이름은 외부 입력이므로 ``unknown``으로 적는다.
     """
+    answered: list[Exception] = []
     return timed_call(
         name if name in _REGISTRY else "unknown",
-        lambda: _dispatch(name, arguments),
+        lambda: _dispatch(name, arguments, answered),
         classify=lambda exc: "rejected" if isinstance(exc, _REJECTIONS) else None,
+        answered=answered,
     )
 
 
@@ -640,8 +642,8 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
 _REJECTIONS = (UnknownToolError, ForbiddenArgumentError, ToolArgumentError)
 
 
-def _dispatch(name: str, arguments: dict[str, Any]) -> Any:
-    """``dispatch_tool``의 본문. 순서와 뜻은 그 설명에 있다."""
+def _dispatch(name: str, arguments: dict[str, Any], answered: list[Exception]) -> Any:
+    """``dispatch_tool``의 본문. 순서와 뜻은 그 설명에 있다. ``answered``에는 답으로 바꾼 예외를 더한다."""
     # Import from the package (__init__.py) itself, NOT the opencrab.mcp.tools._shared
     # shim submodule: importing a submodule for the first time binds it as an
     # attribute of the parent package under its own name, which would silently
@@ -726,4 +728,5 @@ def _dispatch(name: str, arguments: dict[str, Any]) -> Any:
             if isinstance(exc, PackReplacedError):
                 return dict(PACK_REPLACED)
             raise
+        answered.append(exc)
         return spec.execution_error(exc)

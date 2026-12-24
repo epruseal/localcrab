@@ -11,7 +11,7 @@ import asyncio
 import itertools
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
@@ -58,11 +58,13 @@ class PhaseTotals:
 
 def timed_call(
     tool: str, call: Callable[[], Any], *, classify: Callable[[BaseException], str | None] = lambda exc: None,
+    answered: Sequence[BaseException] = (),
 ) -> Any:
     """``call``을 부르고 줄 하나를 남긴다. 답과 예외는 그대로 돌려준다.
 
     ``tool``은 고정된 이름이어야 한다. ``classify``는 입구마다 다른 예외의 ``status``를 정한다.
-    None이면 취소는 ``cancelled``, 그 밖은 ``exception``이다.
+    None이면 취소는 ``cancelled``, 그 밖은 ``exception``이다. ``answered``는 ``call``이 오류 답으로 바꾼
+    예외를 담는 목록이다. 그 가운데 취소가 있으면 답이 있어도 ``cancelled``다.
     """
     if not logger.isEnabledFor(logging.INFO):
         return call()
@@ -74,27 +76,33 @@ def timed_call(
         # 하네스의 관측기가 걸려 있으면 그대로 둔다. 그때 줄에는 단계가 없다.
         with observe(phases) if active() is None else nullcontext():
             result = call()
-        status = "tool_error" if isinstance(result, dict) and "error" in result else "ok"
+        if any(isinstance(exc, _CANCELLED) for exc in answered):
+            status = "cancelled"
+        else:
+            status = "tool_error" if isinstance(result, dict) and "error" in result else "ok"
         return result
     except BaseException as exc:
         status = classify(exc) or ("cancelled" if isinstance(exc, _CANCELLED) else "exception")
         raise
     finally:
-        _write(number, tool, at, time.perf_counter() - started, status, result, phases)
+        _write(number, tool, at, started, status, result, phases)
 
 
 def _write(
-    number: int, tool: str, at: datetime, seconds: float, status: str, result: Any, phases: PhaseTotals,
+    number: int, tool: str, at: datetime, started: float, status: str, result: Any, phases: PhaseTotals,
 ) -> None:
     try:
+        seconds = time.perf_counter() - started
         answer = result if isinstance(result, dict) else {}
         found = next((answer[key] for key in _RESULT_LISTS if isinstance(answer.get(key), list)), None)
         warnings = answer.get("warnings")
+        # 단계 하나라도 놓쳤으면 나머지의 합도 적지 않는다.
+        totals = {} if phases.failed else phases.totals
         logger.info(
             "tool_call id=%d at=%s tool=%s seconds=%.3f status=%s results=%s warnings=%d phases=%s",
             number, at.strftime("%Y-%m-%dT%H:%M:%SZ"), tool, seconds, status,
             "-" if found is None else len(found), len(warnings) if isinstance(warnings, list) else 0,
-            ",".join(f"{name}:{total:.3f}x{count}" for name, (total, count) in phases.totals.items()) or "-",
+            ",".join(f"{name}:{total:.3f}x{count}" for name, (total, count) in totals.items()) or "-",
         )
     except Exception:  # noqa: BLE001 -- 기록의 실패는 답과 원래 예외를 바꾸지 않는다.
         pass

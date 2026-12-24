@@ -11,13 +11,14 @@ import logging
 import re
 import sqlite3
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from fastapi import HTTPException
 
 from opencrab.auth import principal_scope
-from opencrab.locking import WriteLockWaitCancelledError
+from opencrab.locking import LifetimeLockWaitCancelledError, WriteLockWaitCancelledError
 from opencrab.mcp import tools
 from opencrab.mcp.server import MCPServer
 from opencrab.mcp.tools._registry import _REGISTRY
@@ -75,7 +76,7 @@ def _replace(monkeypatch, fn) -> None:
 
 
 def _raises(exc: BaseException):
-    def run(**kwargs):
+    def run(*args, **kwargs):
         raise exc
 
     return run
@@ -91,7 +92,8 @@ def test_each_call_leaves_one_line_with_its_status(env, lines, monkeypatch, era)
     _send(env, era, "ontology_query", {**ask, MARK: 1})
     _send(env, era, "ontology_query", {**ask, "subject_id": MARK})
     _send(env, era, MARK, ask)
-    for fn in (lambda **kw: {"error": MARK}, _raises(ValueError(MARK)), _raises(WriteLockWaitCancelledError(MARK))):
+    for fn in (lambda **kw: {"error": MARK}, _raises(ValueError(MARK)), _raises(WriteLockWaitCancelledError(MARK)),
+               _raises(LifetimeLockWaitCancelledError(MARK))):
         _replace(monkeypatch, fn)
         _send(env, era, "ontology_query", ask)
     got = [(line["tool"], line["status"], line["results"]) for line in lines()]
@@ -102,6 +104,7 @@ def test_each_call_leaves_one_line_with_its_status(env, lines, monkeypatch, era)
         ("unknown", "rejected", "-"),
         ("ontology_query", "tool_error", "-"),
         ("ontology_query", "exception", "-"),
+        ("ontology_query", "cancelled", "-"),
         ("ontology_query", "cancelled", "-"),
     ]
     numbers = [int(line["id"]) for line in lines()]
@@ -116,6 +119,18 @@ def test_a_cancelled_call_is_logged_and_still_cancelled(env, lines, monkeypatch)
         tools.dispatch_tool("ontology_query", {"question": MARK})
     assert caught.value is stopped
     assert [line["status"] for line in lines()] == ["cancelled"]
+
+
+@needs_fts
+def test_a_cancel_that_the_tool_answers_is_a_cancel(env, lines, monkeypatch):
+    """판본 쓰기는 잠금의 취소를 오류 답으로 바꾼다."""
+    monkeypatch.setattr(tools, "_planned_write_lock", _raises(WriteLockWaitCancelledError(MARK)))
+    batch = {"pack_id": PACK, "items": []}
+    with principal_scope(env.principal):
+        assert "error" in tools.dispatch_tool("ontology_record_versions", {"batch": batch})
+        monkeypatch.setattr(tools, "_planned_write_lock", _raises(ValueError(MARK)))
+        assert "error" in tools.dispatch_tool("ontology_record_versions", {"batch": batch})
+    assert [line["status"] for line in lines()] == ["cancelled", "tool_error"]
 
 
 @needs_fts
@@ -158,9 +173,15 @@ def test_the_rest_query_leaves_the_same_line(env, lines, monkeypatch):
         monkeypatch.setattr(api, "_answer_query", _fails(code))
         with pytest.raises(HTTPException):
             env.rest(MARK)
+    # 깊은 행이 있는 답은 미리 직렬화되어 나간다(#1010). 그래도 결과를 센다.
+    deep: dict[str, Any] = {}
+    for _ in range(95):
+        deep = {"a": deep}
+    monkeypatch.setattr(api, "_answer_query", lambda *args: {"results": [deep]})
+    assert isinstance(env.rest(MARK), api.Response)
     assert [(line["tool"], line["status"], line["results"]) for line in lines()] == [
         ("rest.query", "ok", str(total)), ("rest.query", "rejected", "-"),
-        ("rest.query", "rejected", "-"), ("rest.query", "tool_error", "-"),
+        ("rest.query", "rejected", "-"), ("rest.query", "tool_error", "-"), ("rest.query", "ok", "1"),
     ]
 
 
@@ -208,6 +229,27 @@ def test_the_phases_add_up_by_name(lines):
     assert 0.03 <= float(phases["inner"][0]) <= float(phases["outer"][0]) <= float(line["seconds"])
 
 
+def test_a_phase_that_was_missed_hides_the_phases(lines, monkeypatch):
+    def call():
+        with span("first"):
+            pass
+        monkeypatch.setattr(tool_calls.PhaseTotals, "emit", _raises(OSError()))
+        with span("second"):
+            return {}
+
+    tool_calls.timed_call("t", call)
+    assert [(line["status"], line["phases"]) for line in lines()] == [("ok", "-")]
+
+
+@pytest.mark.parametrize("key", ["results", "nodes", "edges", "packs"])
+def test_the_line_counts_the_list_of_the_answer_and_starts_in_utc(lines, key):
+    before = datetime.now(UTC).replace(microsecond=0)
+    tool_calls.timed_call("t", lambda: {"total": 9, key: [1, 2, 3]})
+    (line,) = lines()
+    assert line["results"] == "3"
+    assert before <= datetime.fromisoformat(line["at"]) <= datetime.now(UTC)
+
+
 def test_a_higher_log_level_measures_nothing(caplog):
     caplog.set_level(logging.WARNING, logger=tool_calls.logger.name)
     assert tool_calls.timed_call("t", active) is None
@@ -251,11 +293,16 @@ def test_the_reader_shows_each_tool(tmp_path, capsys):
     log.write_text(
         _line(early, "a", 9.0) + "INFO:other:tool_call\n"
         + "".join(_line(late, "a", n / 10, slow) for n in range(1, 21))
-        + _line(late, "b", 0.5, status="tool_error") + _line(late, "b", 0.1, slow)[:-40],
+        + _line(late, "b", 0.5, status="tool_error") + _line(late, "b", 0.0, status="rejected")
+        + _line(late, "c", 0.0, status="rejected") + _line(late, "b", 0.1, slow).rstrip("\n"),
         encoding="utf-8",
     )
     assert tool_call_times.main([str(log), "--since", "2026-01-01T09:00:00+00:00"]) == 0
     rows = [row.split() for row in capsys.readouterr().out.splitlines()[1:]]
     assert rows == [["a", "20", "1.050", "1.900", "query.vector", "0.500"],
-                    ["b", "1", "0.500", "0.500", "-", "tool_error=1"]]
+                    ["b", "2", "0.500", "0.500", "-", "rejected=1", "tool_error=1"],
+                    ["c", "1", "-", "-", "-", "rejected=1"]]
     assert tool_call_times.main([str(log), "--since", "2027-01-01"]) == 1
+    with pytest.raises(SystemExit) as refused:
+        tool_call_times.main([str(log), "--since", "어제"])
+    assert refused.value.code == 2
