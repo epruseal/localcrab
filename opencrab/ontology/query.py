@@ -2047,7 +2047,7 @@ class HybridQuery:
             if record_id in found.arrivals:
                 found.arrivals[text_id] = [*found.arrivals[record_id], *found.arrivals.get(text_id, [])]
             return {
-                **{key: value for key, value in text.items() if key not in _PLACE_KEYS},
+                **text,
                 **{key: value for key, value in item.items() if key in _PLACE_KEYS},
                 "graph_context": item.get("graph_context") or text.get("graph_context"),
                 _FOLDED_VERSIONS: [item, *versions[1:]],

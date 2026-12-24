@@ -173,6 +173,7 @@ def test_a_link_to_another_result_is_the_one_of_the_shown_node(env):  # noqa: F8
     _save(env, "s1", "본문")
     _edge(env, "evidence", "s1#text", "mentions", "concept", "topic")
     env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "topic", "s1"))
+    env.monkeypatch.setattr(env.hybrid, "_graph_expand", lambda *_a, **_kw: [])  # 그래프로는 본문 노드에 이르지 못했다.
     [new] = [r for r in _query(env, **FLAT) if r["node_id"] == "s1#text"]
     assert new["graph_context"]["edge_endpoints"] == {"from_id": "s1#text", "to_id": "topic"}
 
