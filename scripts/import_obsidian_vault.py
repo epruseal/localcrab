@@ -7,7 +7,7 @@ import re
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,7 +24,14 @@ from opencrab.ontology.builder import (
     store_write_succeeded_for,
 )
 from opencrab.ontology.query import HybridQuery
-from opencrab.pack.prepared_write import WritePlan, planned_node, prepared_write, read_generation
+from opencrab.pack.load import _pack_identities
+from opencrab.pack.prepared_write import (
+    PackReplacedError,
+    WritePlan,
+    planned_node,
+    prepared_write,
+    writable_pack,
+)
 from opencrab.pack.source_writer import source_write_confirmed, write_source
 from opencrab.stores import _prepared_embeddings as embeddings
 from opencrab.stores.factory import (
@@ -45,9 +52,8 @@ _IDENTITY_UNVERIFIABLE_MARKER = "cannot verify existing ownership on this backen
 
 # 임베딩과 쓰기를 한 번에 하는 항목(주제나 노트)의 수. 준비한 벡터의 메모리와 write.lock을 쥐는 시간을 묶는다.
 _BATCH = 50
-# 이만큼 잇달아 실패하면 짧은 글로 임베딩 서버를 확인한다. 그것도 실패하면 남은 글은 임베딩하지 않는다.
-_CHECK_AFTER_FAILURES = 3
-_CHECK_TEXT = "확인"
+# 서버가 확인에는 답해도 임베딩이 이만큼 잇달아 실패하면 남은 글은 임베딩하지 않는다.
+_GIVE_UP_AFTER = 10
 
 # _collect_notes 전용 화이트리스트: 파일 1건을 못 읽는 것(OSError)만 그 파일
 # 국소 문제로 본다.
@@ -109,37 +115,61 @@ class _WriteTally:
         return False
 
 
+class _SourceWriter(HybridQuery):
+    """원문의 벡터만 쓴다. 가져오기는 질의하지 않으므로 메모리 색인을 만드는 스레드를 시작하지 않는다."""
+
+    def invalidate_bm25_cache(self) -> None:
+        pass
+
+
 class _Vectors:
     """벡터를 write.lock 밖에서 만들고, 잠금 안에서는 만들어 둔 것만 쓴다(#1212).
 
     만들지 못한 벡터는 쓰기를 막지 않는다. 그 행은 벡터 없이 저장하고 수를 센다. 다시 가져오면 채워진다.
-    같은 글의 벡터가 저장돼 있으면 다시 만들지 않는다.
+    같은 글의 벡터가 저장돼 있으면 다시 만들지 않는다. 잠금을 쥘 때마다 처음에 정한 팩 그대로인지 본다.
     """
 
-    def __init__(self, stores: tuple[Any, ...], principal: Any, pack_id: str, lock: Callable[[], Any]) -> None:
-        self._graph, self._docs, sql, self._vector = stores
-        self._principal, self._pack_id, self._lock = principal, pack_id, lock
-        self._generation = read_generation(sql, pack_id)
+    def __init__(self, stores: tuple[Any, ...], pack_id: str, lock: Callable[[], Any]) -> None:
+        from opencrab.auth import current_principal
+
+        self._graph, self._sql, self._vector = stores
+        self._principal, self._pack_id, self._lock = current_principal(), pack_id, lock
+        self._pack = _pack_identities(self._sql, [pack_id])
         self._texts: dict[str, str] = {}
-        self._streak = 0
+        self.digests: dict[str, str | None] = {}  # 임베딩하기 전에 읽은 저장된 노드의 지문.
+        self._failures = 0
         self._stopped = False
 
     @contextmanager
-    def locked(self, nodes: Sequence[dict[str, Any]] = (), sources: Sequence[tuple[str, str]] = ()) -> Iterator[None]:
-        """``nodes``와 ``sources``(id와 글)의 벡터를 만든 뒤 write.lock을 잡고 블록을 실행한다."""
-
-        def plan() -> WritePlan:
-            self._texts = dict(sources)
-            for node in nodes:
-                try:
-                    self._texts[node["node_id"]] = planned_node(
-                        self._graph, self._principal, self._pack_id, node, docs=self._docs)[0]
-                except (ValueError, NodeIdentityConflict):
-                    pass  # 쓰기가 거부하고, 그 까닭도 쓰기가 적는다.
-            return WritePlan(self._vector, self._groups(), self._generation)
-
-        with prepared_write("vault import", plan, self._lock):
+    def locked(self, items: Sequence[tuple[list[dict[str, Any]], tuple[str, str] | None]] = ()) -> Iterator[None]:
+        """``items``(노드들과, 있으면 원문의 id와 글)의 벡터를 만든 뒤 write.lock을 잡고 블록을 실행한다."""
+        with prepared_write("vault import", lambda: self._plan(items), self._same_pack):
             yield
+
+    @contextmanager
+    def _same_pack(self) -> Iterator[None]:
+        with self._lock():
+            if _pack_identities(self._sql, [self._pack_id]) != self._pack:
+                raise PackReplacedError
+            yield
+
+    def _plan(self, items: Sequence[tuple[list[dict[str, Any]], tuple[str, str] | None]]) -> WritePlan:
+        self._texts, self.digests = {}, {}
+        writable_pack(self._sql, self._principal, self._pack_id)
+        for nodes, source in items:
+            try:
+                for node in nodes:
+                    node_id = node["node_id"]
+                    with suppress(Exception):  # 읽지 못한 노드는 새 노드로 쓴다. 저장된 것과 다르면 거부된다.
+                        self.digests[node_id] = self._graph.get_node_digest(node_id, node_type=node["node_type"])
+                    self._texts[node_id] = planned_node(
+                        self._graph, self._principal, self._pack_id, node,
+                        replaces=self.digests.get(node_id) is not None)[0]
+            except (ValueError, NodeIdentityConflict):
+                continue  # 쓰기도 여기서 이 항목을 멈추고, 까닭을 적는다.
+            if source is not None:
+                self._texts.update([source])
+        return WritePlan(self._vector, self._groups())
 
     def _groups(self) -> Iterator[list[str]]:
         for item_id, text in self._texts.items():
@@ -148,10 +178,14 @@ class _Vectors:
             if not text.strip() or self._stored(item_id, text):
                 continue
             yield [text]
-            self._streak = 0 if embeddings.ready(self._vector, text) else self._streak + 1
-            if self._streak >= _CHECK_AFTER_FAILURES:
-                yield [_CHECK_TEXT]
-                self._streak, self._stopped = 0, not embeddings.ready(self._vector, _CHECK_TEXT)
+            if embeddings.ready(self._vector, text):
+                self._failures = 0
+                continue
+            # 임베딩 함수는 한 번 실패한 서버를 한동안 건너뛴다. 서버가 답하면 그 글만 거부한 것이므로 건너뜀을
+            # 풀고 다음 글을 보낸다.
+            self._failures += 1
+            check = getattr(self._vector._ef, "force_check", None)
+            self._stopped = self._failures >= _GIVE_UP_AFTER or (check is not None and not check())
 
     def _stored(self, item_id: str, text: str) -> bool:
         if not self._vector.available:
@@ -187,6 +221,7 @@ class NoteRecord:
     wikilinks: list[str]
     folders: list[str]
     modified_at: int
+    source_id: str
 
 
 def sha_id(prefix: str, value: str) -> str:
@@ -274,6 +309,7 @@ def build_note_record(root: Path, path: Path) -> NoteRecord:
         wikilinks=[link for link in wikilinks if link],
         folders=folders,
         modified_at=modified_at,
+        source_id=str(path.resolve()),
     )
 
 
@@ -440,7 +476,7 @@ def _write_vault(
 
     graph, docs, sql, vector = stores
     builder = OntologyBuilder(graph, docs, sql, vec=vector)
-    hybrid = HybridQuery(vector, graph, doc_store=docs)  # 원문의 벡터를 쓴다. 질의하지 않으므로 색인을 만들지 않는다.
+    hybrid = _SourceWriter(vector, graph, doc_store=docs)
 
     # #148: builder.add_node/add_edge now require a bound principal + pack_id.
     # The caller (import_vault) opens principal_scope around this call, so
@@ -449,10 +485,9 @@ def _write_vault(
     from opencrab.auth import current_principal
     from opencrab.pack.ownership import resolve_write_pack
 
-    principal = current_principal()
     with lock():
-        target_pack_id = resolve_write_pack(sql, principal, pack_id)
-    vectors = _Vectors((graph, docs, sql, vector), principal, target_pack_id, lock)
+        target_pack_id = resolve_write_pack(sql, current_principal(), pack_id)
+        vectors = _Vectors((graph, sql, vector), target_pack_id, lock)
 
     nodes = _WriteTally("node")
     edges = _WriteTally("edge")
@@ -460,8 +495,10 @@ def _write_vault(
 
     def add_node(node: dict[str, Any], label: str) -> None:
         nonlocal nodes_without_vector
-        receipt, missing = vectors.write(
-            node["node_id"], lambda embed: builder.add_node(**node, pack_id=target_pack_id, write_vector=embed))
+        # 앞서 가져온 노드는 새 내용으로 바꾼다. 임베딩하는 동안 다른 쓰기가 바꾼 노드는 지문이 달라 거부된다.
+        receipt, missing = vectors.write(node["node_id"], lambda embed: builder.add_node(
+            **node, pack_id=target_pack_id, write_vector=embed,
+            _expected_current_digest=vectors.digests.get(node["node_id"])))
         if nodes.record(receipt, label) and missing:
             nodes_without_vector += 1
 
@@ -487,7 +524,7 @@ def _write_vault(
                 unresolved_links.add(link)
 
     # 폴더의 부모는 이름 순서로 앞에 있으므로 part_of 엣지의 끝 노드가 먼저 저장된다.
-    topics: list[tuple[str, str, dict[str, Any], str | None]] = [
+    named: list[tuple[str, str, dict[str, Any], str | None]] = [
         *((f"folder:{path}", path, _topic(
             folder_topic_id(workspace_id, path), path.split("/")[-1], vault_root, topic_theme(path),
             obsidian_path=path,
@@ -500,9 +537,14 @@ def _write_vault(
             obsidian_kind="wikilink_stub", obsidian_target=link,
         ), None) for link in sorted(unresolved_links)),
     ]
+    # 꼬리표와 링크의 id는 대소문자를 가리지 않는다. 대소문자만 다른 이름은 앞의 것 하나로 저장한다.
+    unique: dict[str, tuple[str, str, dict[str, Any], str | None]] = {}
+    for topic in named:
+        unique.setdefault(topic[2]["node_id"], topic)
+    topics = list(unique.values())
     for start in range(0, len(topics), _BATCH):
         batch = topics[start:start + _BATCH]
-        with vectors.locked([node for _, _, node, _ in batch]):
+        with vectors.locked([([node], None) for _, _, node, _ in batch]):
             for item, label, node, parent in batch:
                 with _isolate_item_error(item, failed_items, isolate=_WRITE_ISOLATE):
                     add_node(node, label)
@@ -522,15 +564,20 @@ def _write_vault(
 
     written: list[NoteRecord] = []
 
-    def write_note(note: NoteRecord, note_nodes: list[dict[str, Any]]) -> None:
+    def stored_text(note: NoteRecord) -> str | None:
+        row = docs.get_source(note.source_id)
+        return None if row is None else row["text"]
+
+    def write_note(note: NoteRecord, note_nodes: list[dict[str, Any]], before: str | None) -> None:
         nonlocal notes_without_vector
         with _isolate_item_error(f"note:{note.rel_path}", failed_notes, isolate=_WRITE_ISOLATE):
+            if stored_text(note) != before:
+                raise ValueError("the stored text changed while the note was embedded; import the vault again")
             for node in note_nodes:
                 add_node(node, note.rel_path)
 
-            source_id = str(note.path.resolve())
-            receipt, missing = vectors.write(source_id, lambda embed: write_source(
-                sql, hybrid, docs, vector, graph=graph, text=note.text, source_id=source_id,
+            receipt, missing = vectors.write(note.source_id, lambda embed: write_source(
+                sql, hybrid, docs, vector, graph=graph, text=note.text, source_id=note.source_id,
                 metadata={
                     "source": "obsidian",
                     "workspace_id": workspace_id,
@@ -604,13 +651,10 @@ def _write_vault(
             written.append(note)
 
     for start in range(0, len(notes), _BATCH):
-        batch_notes = [(note, _note_nodes(note, vault_root)) for note in notes[start:start + _BATCH]]
-        with vectors.locked(
-            [node for _, note_nodes in batch_notes for node in note_nodes],
-            [(str(note.path.resolve()), note.text) for note, _ in batch_notes],
-        ):
-            for note, note_nodes in batch_notes:
-                write_note(note, note_nodes)
+        batch_notes = [(note, _note_nodes(note, vault_root), stored_text(note)) for note in notes[start:start + _BATCH]]
+        with vectors.locked([(note_nodes, (note.source_id, note.text)) for note, note_nodes, _ in batch_notes]):
+            for note, note_nodes, before in batch_notes:
+                write_note(note, note_nodes, before)
 
     # 엣지는 끝 노드가 있어야 저장된다. 뒤에 쓰는 노트로 가는 링크도 있으므로 노트를 모두 쓴 뒤에 쓴다(#1159).
     # 다른 팩이 가진 노트로 가는 링크는 예외가 되므로 링크마다 격리한다.

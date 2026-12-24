@@ -80,7 +80,8 @@ def _wire_stores(import_mod, monkeypatch, fake_builder):
     docs = MagicMock()
     docs.get_source.return_value = None  # 원문 id를 쓰는 다른 팩이 없다.
     monkeypatch.setattr(import_mod, "make_doc_store", MagicMock(return_value=docs))
-    monkeypatch.setattr(import_mod, "make_sql_store", MagicMock(return_value=MagicMock(shared_file=None)))
+    monkeypatch.setattr(import_mod, "make_sql_store", MagicMock())
+    monkeypatch.setattr(import_mod, "_pack_identities", lambda sql, names: {})
     monkeypatch.setattr(import_mod, "make_vector_store", MagicMock())
     monkeypatch.setattr(import_mod, "write_source", MagicMock(return_value={"stores": {"documents": "ok"}}))
 

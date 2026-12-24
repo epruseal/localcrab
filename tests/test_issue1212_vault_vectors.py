@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import os
+import threading
+from contextlib import nullcontext
+
 import pytest
 
 from opencrab.auth import principal_scope
 from opencrab.locking import write_lock
 from opencrab.pack.fork import _node_id
+from opencrab.pack.ownership import PackNotFoundError
 from opencrab.pack.prepared_write import PackReplacedError
+from opencrab.pack.source_writer import write_source
+from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
 from scripts import import_obsidian_vault as script
 from tests._version_env import PACK
 from tests._write_entry_env import Deployment
@@ -25,7 +32,6 @@ NODES = 3 + 2 * 3
 def dep(request, tmp_path, monkeypatch):
     made = Deployment(tmp_path / "store", monkeypatch, request.param)
     made.vault = tmp_path / "vault"
-    monkeypatch.setattr(script, "HybridQuery", made.make_hybrid)
     try:
         yield made
     finally:
@@ -79,21 +85,43 @@ def test_a_note_and_its_nodes_have_vectors_made_outside_the_lock(dep):
     assert _counts(again) == (0, 0, 0, 0) and dep.embedder.calls == []
 
 
+def _real_function(dep):
+    """운영의 임베딩 함수에 가짜 서버 하나를 물린다. 폴백은 없다. 실패한 서버를 한동안 건너뛴다."""
+
+    class Server:
+        up = True
+
+        def __call__(self, texts):
+            return dep.embedder(texts)
+
+        def ping(self):
+            return self.up
+
+    def no_fallback(texts):
+        raise RuntimeError("no local model")
+
+    server = Server()
+    dep.vec._ef = ResilientEmbeddingFunction(server, no_fallback)
+    return server
+
+
 def test_a_vault_that_has_no_vectors_gets_them_from_another_import(dep):
-    """임베딩이 되지 않으면 저장하고 수를 알린다. 서버가 멈췄으면 네 번만 묻는다."""
+    """임베딩이 되지 않으면 저장하고 수를 알린다. 서버가 멈췄으면 남은 글을 보내지 않는다."""
     _write(dep.vault, NOTES)
+    server = _real_function(dep)
 
     def down(texts):
         raise ConnectionError("no server")
 
-    dep.embedder.before = down
+    dep.embedder.before, server.up = down, False
     out = _import(dep)
     assert _counts(out) == (2, NODES, 0, 0) and out["nodes_written"] == NODES, out
-    dep.embedder.assert_outside(4)
+    dep.embedder.assert_outside(1)
     assert not any(map(dep.vec.get_by_id, _imported(dep))) and dep.docs.get_source(_source(dep, "a"))["text"] == NOTES["a"]
 
     dep.embedder.before = lambda texts: None
     dep.embedder.calls.clear()
+    _real_function(dep)
     assert _counts(_import(dep)) == (0, 0, 0, 0)
     dep.embedder.assert_outside(NODES + 2)
     assert _source(dep, "a") in _semantic(dep, "물음")
@@ -101,6 +129,7 @@ def test_a_vault_that_has_no_vectors_gets_them_from_another_import(dep):
 
 def test_a_text_that_the_server_refuses_does_not_stop_the_other_texts(dep):
     """잇달아 거부된 글이 있어도 서버가 답하면 나머지를 임베딩한다."""
+    _real_function(dep)
     _write(dep.vault, {**{f"n{i}": f"거부 {i}" for i in range(4)}, "z": "받는 글"})
 
     def refuse(texts):
@@ -112,6 +141,19 @@ def test_a_text_that_the_server_refuses_does_not_stop_the_other_texts(dep):
     assert _counts(out) == (4, 0, 0, 0), out
     assert dep.vec.get_by_id(_source(dep, "z")) and not dep.vec.get_by_id(_source(dep, "n0"))
     assert all(held is False for _, held in dep.embedder.calls)
+
+
+def test_a_server_that_answers_but_does_not_embed_is_given_up(dep, monkeypatch):
+    monkeypatch.setattr(script, "_GIVE_UP_AFTER", 3)
+    _real_function(dep)
+    _write(dep.vault, NOTES)
+
+    def broken(texts):
+        raise TimeoutError
+
+    dep.embedder.before = broken
+    assert _counts(_import(dep)) == (2, NODES, 0, 0)
+    dep.embedder.assert_outside(3)
 
 
 def test_a_vector_is_not_written_for_a_node_that_changed_in_the_meantime(dep):
@@ -155,22 +197,108 @@ def test_batches_keep_the_links_and_an_empty_note_needs_no_vector(dep, monkeypat
     assert dep.vec.get_by_id(_source(dep, "c")) is None and dep.docs.get_source(_source(dep, "c"))["text"] == ""
 
 
-def test_a_pack_made_again_in_the_meantime_gets_no_notes(tmp_path, monkeypatch):
-    dep = Deployment(tmp_path / "store", monkeypatch, "single")
-    dep.vault = tmp_path / "vault"
-    try:
-        _write(dep.vault, {"a": "가나다"})
+def test_a_pack_made_again_in_the_meantime_gets_no_notes(dep, monkeypatch):
+    _write(dep.vault, {"a": "가나다"})
+    before = script._pack_identities(dep.sql, [PACK])
 
-        def again(texts):
-            dep.embedder.before = lambda texts: None
-            dep.recreate_pack()
+    def again(texts):
+        # 다섯 파일의 등록 시각은 초 단위라 시험에서는 다른 시각을 준다.
+        monkeypatch.setattr(script, "_pack_identities", lambda sql, names: {PACK: ("later", before)})
 
-        dep.embedder.before = again
-        with pytest.raises(PackReplacedError):
-            _import(dep)
-        assert _imported(dep) == set()
-    finally:
-        dep.close()
+    dep.embedder.before = again
+    with pytest.raises(PackReplacedError):
+        _import(dep)
+    assert _imported(dep) == set()
+
+
+def test_a_text_that_changed_in_the_meantime_is_not_replaced(dep):
+    _write(dep.vault, {"a": "가나다", "b": "라마바"})
+    notes = script._collect_notes(dep.vault)[0]
+    source_id = _source(dep, "a")
+
+    def change(texts):
+        dep.embedder.before = lambda texts: None
+        with principal_scope(dep.principal):
+            write_source(dep.sql, dep.hybrid, dep.docs, dep.vec, graph=dep.graph, text="새 글", source_id=source_id,
+                         pack_id=PACK, write_vector=False)
+
+    dep.embedder.before = change
+    out = _import(dep, collected=notes)
+    assert [item["item"] for item in out["failed_notes"]] == ["note:a.md"], out
+    assert dep.docs.get_source(source_id)["text"] == "새 글" and dep.vec.get_by_id(source_id) is None
+    assert dep.vec.get_by_id(_source(dep, "b"))
+
+
+def test_a_note_that_only_has_another_time_gets_its_vectors(dep):
+    _write(dep.vault, {"a": "가나다"})
+
+    def down(texts):
+        raise ConnectionError("no server")
+
+    dep.embedder.before = down
+    assert _counts(_import(dep)) == (1, 3, 0, 0)
+    dep.embedder.before = lambda texts: None
+    os.utime(dep.vault / "a.md", (1, 1))
+    out = _import(dep)
+    assert _counts(out) == (0, 0, 0, 0) and all(map(dep.vec.get_by_id, _imported(dep))), out
+
+
+def test_an_edited_note_replaces_the_nodes_of_the_last_import(dep):
+    _write(dep.vault, {"a": "앞의 글 #Tag"})
+    _import(dep)
+    (dep.vault / "a.md").write_text("고친 글 #tag", encoding="utf-8")
+    note = script._collect_notes(dep.vault)[0][0]
+    dep.embedder.calls.clear()
+    out = _import(dep)
+    assert _counts(out) == (0, 0, 0, 0) and out["failed_items"] == [], out
+    # 바뀐 글은 태그, 문서, 글 노드와 원문이다. 노트 주제는 그대로라 다시 임베딩하지 않는다.
+    dep.embedder.assert_outside(4)
+    [node] = dep.graph.get_nodes_by_id(note.note_text_id)
+    assert node["text"] == "고친 글 #tag" and "고친 글" in dep.vec.get_by_id(note.note_text_id)["document"]
+    assert dep.docs.get_source(note.source_id)["text"] == "고친 글 #tag"
+
+
+def test_a_node_that_changed_in_the_meantime_is_not_replaced(dep):
+    _write(dep.vault, {"a": "앞의 글"})
+    _import(dep)
+    (dep.vault / "a.md").write_text("고친 글", encoding="utf-8")
+    note = script._collect_notes(dep.vault)[0][0]
+
+    def change(texts):
+        dep.embedder.before = lambda texts: None
+        with principal_scope(dep.principal):
+            dep.builder.add_node(
+                "resource", "Document", note.note_doc_id, {"name": "다른 쓰기"}, pack_id=PACK, write_vector=False,
+                _expected_current_digest=dep.graph.get_node_digest(note.note_doc_id, node_type="Document"))
+
+    dep.embedder.before = change
+    out = _import(dep)
+    assert [item["item"] for item in out["failed_notes"]] == ["note:a.md"], out
+    assert dep.graph.get_nodes_by_id(note.note_doc_id)[0]["name"] == "다른 쓰기"
+
+
+def test_names_that_differ_only_in_case_are_one_topic(dep):
+    _write(dep.vault, {"a": "글 #Tag #tag [[Link]] [[link]]"})
+    out = _import(dep)
+    assert _counts(out) == (0, 0, 0, 0) and out["failed_items"] == [] and out["nodes_written"] == 5, out
+    dep.embedder.assert_outside(6)
+
+
+def test_an_import_starts_no_index_thread(dep, monkeypatch):
+    """색인을 만드는 스레드가 남으면 닫힌 저장소를 다시 연다."""
+    monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
+    before = set(threading.enumerate())
+    _write(dep.vault, {"a": "가나다"})
+    _import(dep)
+    assert not [thread for thread in set(threading.enumerate()) - before if thread.name == "bm25-rebuild"]
+
+
+def test_a_pack_that_cannot_be_written_embeds_nothing(dep):
+    _write(dep.vault, {"a": "가나다"})
+    notes = script._collect_notes(dep.vault)[0]
+    with principal_scope(dep.principal), pytest.raises(PackNotFoundError):
+        script._write_vault(dep.vault, [dep.graph, dep.docs, dep.sql, dep.vec], notes, "absent", nullcontext)
+    assert dep.embedder.calls == []
 
 
 def test_a_note_removed_after_it_was_read_is_stored(dep):
