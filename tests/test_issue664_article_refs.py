@@ -171,7 +171,7 @@ def test_a_number_in_the_text_of_a_folded_version_counts(env):
 
     env.builder = OntologyBuilder(env.graph, env.docs, env.sql, env.vec)
     first, second = _save(env, "s1", "zz-mid 제99조의5 첫 본문", "zz-near 둘째 본문")
-    got = env.query("zz-near 제99조의5", use_bm25=False, use_fts=False)
+    got = env.query("zz-near 제99조의5", use_bm25=False, use_fts=False, use_rerank=False)
     [shown] = [r for r in got["results"] if r["node_id"] == second]
     assert first in [v["node_id"] for v in shown["metadata"]["folded_duplicates"]["versions"]]
     assert "제99조의5" not in str(got["results"])

@@ -146,6 +146,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - `ontology_list_nodes`와 `ontology_list_edges`의 `limit`이 0이나 음수면 빈 쪽이다. 이때는 `truncated`를 넣지 않는다. `content_pack_list`의 음수는 상한 없음이고, `ontology_query`는 1보다 작은 값을 거부한다.
 - `ontology_query`의 `offset`은 처음 `limit`개로 된 창 안의 위치다. `limit` 이상이면 맞는 결과가 더 있어도 0건이고 `warnings`가 알린다. `limit`을 키워야만 더 볼 수 있다. REST와 CLI도 같다(#1148).
 - `ontology_query`의 결과에서 `graph_context`가 `null`이면 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 관계가 없다는 뜻이 아니다. 엣지가 더 있으면 `more_edges`가 그 수다(#1151).
+- `ontology_query`의 `warnings`에 `question: no returned result contains 제99조의5`가 있으면 질문한 조문이나 별표가 돌려준 결과에 없다는 뜻이다. 옆 조문을 근거로 답하지 말고 다시 찾거나 없다고 알린다(#664). 결과의 `relevance`는 재정렬 서버가 준 관련도이고 서버가 있을 때만 있다(#663, `docs/issue-663-rerank.md`).
 - `ontology_query`에 `spaces`를 주면 관계 탐색도 그 공간 안에서만 한다(#52). 두 공간 사이의 관계가 필요하면 둘을 함께 준다.
 - `ontology_list_nodes`와 `ontology_list_edges`에 준 `pack_id`를 쓸 수 없으면 0건과 함께 `warnings`가 온다. 없는 팩과 읽을 수 없는 팩은 같은 문장이다(#1148).
 - 순서는 모두 코드 포인트 순서이고 SQLite와 PostgreSQL이 같다.

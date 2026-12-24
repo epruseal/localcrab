@@ -1073,6 +1073,15 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 .venv/bin/pytest tests/test_query_lexical_reservation.py -q
 ```
 
+### 재정렬 서버와 번호 경고 (#663, #664)
+
+정본은 [`docs/issue-663-rerank.md`](issue-663-rerank.md)다.
+
+- `RERANK_API_BASE`가 있으면 위의 단계와 앞세운 팩까지 끝난 순위의 앞 20개를 바깥의 교차 인코더 서버가 읽고, 지금 순위와
+  모델 순위를 반씩 섞어 다시 놓는다. 실패하면 서버가 없을 때의 답에 `rerank:` 경고 한 줄을 더한다.
+- 모델이 답했으면 위의 `fusion:` 줄은 모델이 읽지 못한 상위만 센다. 레그 상위의 자리 보장은 다시 걸지 않는다.
+- 질문에 적힌 조문이나 별표의 번호가 결과 어디에도 없으면 `question:` 경고 한 줄을 더한다. 결과는 바꾸지 않는다.
+
 ### 함께 찾은 결과 사이의 관계 (#1151)
 
 그래프 확장은 다른 레그가 이미 찾은 노드를 결과로 다시 만들지 않으므로 그 노드까지의 엣지도 버린다. 그래서 순위, 접기, 상한 자르기가 모두
