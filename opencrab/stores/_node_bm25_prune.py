@@ -158,7 +158,6 @@ class _Seen:
         """The mask of the ascending ``keys`` that are new. After the call, no key is new."""
         if self.keys is None and keys.size and (keys[0] < 0 or keys[-1] >= SEEN_KEYS):
             self.keys = np.flatnonzero(self.flags)
-            self.flags = np.zeros(0, dtype=bool)
         if self.keys is not None:
             new = ~np.isin(keys, self.keys)
             self.keys = np.concatenate((self.keys, keys[new]))

@@ -381,7 +381,7 @@ def test_a_key_is_new_once(monkeypatch, largest):
     seen = prune._Seen()
     keys = [np.array(k, dtype=np.int64) for k in ([2, 5], [], [1, 2, 900], [2, 5, 900, 901])]
     assert [seen.take(k).tolist() for k in keys] == [[True, True], [], [True, False, True], [False, False, False, True]]
-    assert (seen.keys is not None, seen.flags.size > 0) == (largest <= 900, largest > 900)
+    assert (seen.keys is not None) == (largest <= 900)
 
 
 def test_match_count_mismatch_falls_back(tmp_path, monkeypatch, forced, caplog):
