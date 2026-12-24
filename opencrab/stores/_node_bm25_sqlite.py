@@ -23,7 +23,6 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
-from opencrab.common.pack_anchor import FORK_CREATOR, FORK_SOURCE
 from opencrab.stores import _fts_rowid_guard as _rowid_guard
 from opencrab.stores import _node_bm25_cache as _cache
 from opencrab.stores import _node_bm25_prune as _prune
@@ -53,8 +52,6 @@ OBJECT_NAMES = (VINST, VROW, FTS, DOCS, STATS, PENDING, META, *FTS_SHADOWS, *TRI
 
 STATE_BACKFILL = "backfill"
 STATE_READY = "ready"
-# The meta key that says that no index row has the source pack of a fork (#1171).
-_FORK_TEXT = "fork_source_hidden"
 
 # FTS5 cuts terms longer than 32768 bytes. Longer tokens become a surrogate
 # term: U+2063 (not a \w character, so tokenize never emits it) followed by the
@@ -197,24 +194,7 @@ def _reset(conn: sqlite3.Connection, max_text_chars: int | None) -> None:
         state=STATE_BACKFILL,
         cursor_space=None,
         cursor_node_id=None,
-        **{_FORK_TEXT: "1"},
     )
-
-
-def _requeue_old_forks(conn: sqlite3.Connection) -> None:
-    """Index the anchors of old forks again, once (#1171).
-
-    Their index text had the name of the source pack. The key range is the ids of the
-    anchors, so the query does not read the other nodes.
-    """
-    if _meta(conn).get(_FORK_TEXT) is None:
-        conn.execute(
-            f"INSERT OR IGNORE INTO {PENDING}(space, node_id) SELECT space, node_id FROM doc_nodes "
-            "WHERE space = 'resource' AND node_id >= 'dataset:' AND node_id < 'dataset;' "
-            "AND instr(properties, ?) > 0 AND instr(properties, ?) > 0",
-            (json.dumps(FORK_CREATOR), json.dumps(FORK_SOURCE)),
-        )
-        _set_meta(conn, **{_FORK_TEXT: "1"})
 
 
 def ensure_schema(conn: sqlite3.Connection, max_text_chars: int | None) -> str:
@@ -239,7 +219,6 @@ def ensure_schema(conn: sqlite3.Connection, max_text_chars: int | None) -> str:
         )
         _reset(conn, max_text_chars)
         return STATE_BACKFILL
-    _requeue_old_forks(conn)
     if meta.get("state") == STATE_READY:
         pending = conn.execute(f"SELECT 1 FROM {PENDING} LIMIT 1").fetchone()
         if pending is None:

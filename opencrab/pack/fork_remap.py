@@ -305,11 +305,12 @@ def leftover_ids(props: Mapping[str, Any], old_ids: Container[str], own_id: str 
     """바꾼 뒤에도 남은 옛 id를 맨 위 속성 이름마다 센다(#1171).
 
     목록과 객체의 안까지 보고, 값 전체가 ``old_ids``에 있는 글만 센다. 이름이 없는 노드에는 적재기가 자기 id를
-    대신 적으므로, 그 자리(``_NAME_KEYS``)에 있는 자기 옛 id(``own_id``)는 참조가 아니다.
+    대신 적으므로, 그 자리(``_NAME_KEYS``)에 있는 자기 옛 id(``own_id``)는 참조가 아니다. ``space``는 저장소가
+    적는 공간의 이름이다.
     """
     found: Counter[str] = Counter()
     for name, value in props.items():
-        if name in _NAME_KEYS and value == own_id:
+        if name == "space" or (name in _NAME_KEYS and value == own_id):
             continue
         rest = [value]
         while rest:

@@ -3287,8 +3287,11 @@ def _fork_arguments(
         "(`version_fork_unresolved_reference`). A pack that would lose "
         "more than 10% of its nodes, edges, sources or vectors is not "
         "copied, and the error gives the first rows and the reasons. "
-        "The copy does not tell other users the name of the source "
-        "pack; `content_pack_list` gives you `forked_from`."
+        "Other users do not get `forked_from`; your own "
+        "`content_pack_list` has it. The default `new_pack_id`, a copied "
+        "title or description, and a source id that `pack_ingest` made "
+        "from the pack_id (`<pack_id>:doc:...`) can still show them the "
+        "name of the source pack."
     ),
     argument_details={
         "new_pack_id": "Optional explicit pack_id slug for the new pack. Auto-derived from pack_id (as \"{pack_id}-fork\") if omitted. Unlike pack_create, an explicitly supplied value that is too long is rejected rather than truncated.",

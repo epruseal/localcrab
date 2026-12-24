@@ -693,7 +693,7 @@ opencrab status
 - 판본 쓰기의 응답에 `warnings`가 있을 수 있다(#1170). 저장된 논리 대상의 속성이 보낸 `target.properties`와 다를 때다.
 - 공간을 지정한 질의의 `warnings`에 백필을 기다리라는 두 줄이 없다(#1191). 원문을 적재할 때 공간을 적지 않으면 `evidence`로 저장한다. 공간이 없는 행은 전처럼 공간을 지정한 질의에 나오지 않는다. 공간 이름이 틀렸다는 줄은 그대로다.
 - `pack_fork`의 `unverified_refs`가 세는 것이 바뀌었다(#1171). 복사한 노드와 엣지의 속성에 남은 원본의 옛 id만 센다. 도구가 적은 `source`, 팩 밖의 참조와 섞인 글은 세지 않고, `parent_id`처럼 다른 이름의 속성과 목록이나 객체의 안은 센다. 속성 이름마다의 수인 `unverified_refs_by_property`가 더 있다. 거부의 오류에는 빠지는 것의 앞 셋과 까닭이 붙는다.
-- 포크한 팩의 앵커 노드에 `forked_from`이 없다(#1171). 이미 저장된 것도 읽기 응답에서 빠진다. 소유자는 `content_pack_list`, `GET /api/packs`와 `packs list`의 `forked_from`을 읽는다. 단일 SQLite와 다섯 파일에서는 배포 뒤 문서 저장소를 처음 쓰기로 열 때 그런 앵커를 노드 색인의 대기 목록에 한 번 넣는다. 다음 검색이나 쓰기가 다시 색인한다. 앞의 코드로 되돌려도 저장된 것은 그대로 읽는다.
+- 포크한 팩의 앵커 노드에 `forked_from`이 없다(#1171). 이미 저장된 것도 읽기 응답에서 빠진다. 소유자는 `content_pack_list`, `GET /api/packs`와 `packs list`의 `forked_from`을 읽는다. 저장된 행과 색인은 고치지 않으므로 할 일이 없다. 사본에 원본의 이름이 남을 수 있는 자리는 [계약 문서](pack-contract-layer.md#포크가-남기는-것-1171)에 있다.
 - `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
 ### 팩을 다시 적재하면 바뀌는 것

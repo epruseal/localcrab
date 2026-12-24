@@ -3,23 +3,21 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from unittest import mock
 
 import pytest
 
-import opencrab.ontology.bm25 as bm25_mod
 from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.mcp import tools
+from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.impact import ImpactEngine
-from opencrab.ontology.query import _property_text
+from opencrab.ontology.query import _property_text, _without_fork_sources
+from opencrab.ontology.text_cues import RARE_NAME
 from opencrab.pack import fork as fork_mod
 from opencrab.pack import lifecycle
 from opencrab.pack.fork_remap import leftover_ids
 from opencrab.pack.write_gate import public_properties
 from opencrab.schemas import loader, pack_registry
-from opencrab.stores import _node_bm25_sqlite as nbm
-from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._write_entry_env import Deployment
 from tests.test_issue1092_provenance import MODES
 
@@ -142,7 +140,10 @@ def test_the_name_of_the_source_finds_and_sorts_nothing(opened):
     for options in ({}, {"use_rerank": False}):
         found = opened.ask("ontology_query", question="secret", limit=20, auto_pack=False, **options)
         assert ANCHOR not in json.dumps(found["results"]), found
-    assert ANCHOR in json.dumps(opened.ask("ontology_query", question="묶음", limit=20, auto_pack=False)["results"])
+    found = json.dumps(opened.ask("ontology_query", question="secret 묶음", limit=20, auto_pack=False)["results"])
+    assert ANCHOR in found and SOURCE not in found
+    if getattr(opened.docs, "supports_node_bm25", False) is True:
+        assert opened.docs.node_bm25_verify()["ok"]  # 색인은 저장된 행 그대로다.
 
 
 def test_only_the_owner_of_the_copy_gets_the_source(opened):
@@ -167,39 +168,19 @@ def test_only_the_anchor_of_a_fork_loses_the_name():
     anchor = _old_anchor("open", "", "", is_fork=True)
     assert "forked_from" not in public_properties(anchor)
     assert SOURCE not in _property_text(anchor)  # 제목도 설명도 없으면 속성 전체가 글이다.
-    assert SOURCE.replace("-", " ") not in bm25_mod._node_text({"node_id": "n", "properties": anchor}).replace("-", " ")
     mine = {"name": "가지", "forked_from": "줄기"}
     assert public_properties(mine) == mine
-    assert "줄기" in bm25_mod._node_text({"node_id": "n", "properties": mine})
 
+    def hit(props):
+        node = {"node_id": ANCHOR, "node_type": "Dataset", "properties": props}
+        return {**node, "score": 1.0, "text": _node_text(node), RARE_NAME: True}
 
-# ───────────────────── 앞 판이 만든 색인 ─────────────────────
-
-
-@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0), reason="FTS5 contentless_delete needs SQLite 3.43")
-def test_an_old_index_reads_the_anchors_of_forks_again_once(tmp_path, monkeypatch):
-    path = tmp_path / "doc.db"
-
-    def store():
-        return LocalSQLDocStore(str(path))
-
-    old = store()
-    with monkeypatch.context() as patch:
-        patch.setattr(bm25_mod, "text_properties", lambda props: props)
-        old.upsert_node_doc("resource", "Dataset", ANCHOR, _old_anchor("open", "묶음", "", is_fork=True))
-        old.upsert_node_doc("resource", "Dataset", "dataset:plain", lifecycle.anchor_properties("plain", "묶음", ""))
-        old.upsert_node_doc("concept", "Concept", "c", {"pack_id": "open", "name": "가지", "forked_from": "secret"})
-    with old._tx() as conn:
-        conn.execute(f"DELETE FROM {nbm.META} WHERE key = ?", (nbm._FORK_TEXT,))
-    assert not nbm.verify(old._conn, old._row_to_node)["ok"]
-    old.close()
-    for want in ([("resource", ANCHOR)], []):
-        again = store()
-        assert [tuple(row) for row in again._conn.execute(f"SELECT space, node_id FROM {nbm.PENDING}")] == want
-        with again._tx() as conn:
-            nbm.drain(conn, again._row_to_node, 10)
-        assert nbm.verify(again._conn, again._row_to_node)["ok"]
-        again.close()
+    titled = _old_anchor("open", "자료 묶음", "", is_fork=True)
+    assert _without_fork_sources("secret-src", [hit(titled)]) == []
+    [kept] = _without_fork_sources("secret-src 묶음을", [hit(titled)])
+    assert SOURCE not in json.dumps(kept, ensure_ascii=False) and "묶음" in kept["text"] and RARE_NAME not in kept
+    others = [hit(mine), hit(lifecycle.anchor_properties("open", "자료 묶음", "", is_fork=True))]
+    assert _without_fork_sources("없는 낱말", others) == others
 
 
 # ───────────────────── 남은 옛 id ─────────────────────
@@ -218,7 +199,8 @@ def test_a_fork_counts_the_old_ids_that_stay(dep):
 
 
 def test_a_fork_without_a_reference_counts_nothing(dep):
-    _make(dep, "plain", [_node("a", name="a"), _node("b")], [_edge("a", "b", weight=2)])
+    # "concept"는 노드의 id이면서 저장소가 적는 공간의 이름이다.
+    _make(dep, "plain", [_node("a", name="a"), _node("concept")], [_edge("a", "concept", weight=2)])
     dep.mcp("pack_create", title="원문만", pack_id="text-only")
     assert "error" not in dep.mcp("pack_ingest", pack_id="text-only", text="원문 하나", source_id="s1")
     for pack_id in ("plain", "text-only"):

@@ -98,8 +98,12 @@ def _is_iso(value: str) -> bool:
 
 
 def text_properties(props: Mapping[str, Any]) -> Mapping[str, Any]:
-    """색인과 결과의 글에 쓰는 속성. 주소와 해시는 찾는 낱말이 아니고, 포크의 원본은 알리지 않는다(#1171)."""
-    props = without_fork_source(props)
+    """질의가 견주거나 보이는 글에 쓰는 속성. 색인용 글과 같고, 옛 포크의 원본도 뺀다(#1171)."""
+    return without_object(without_fork_source(props))
+
+
+def without_object(props: Mapping[str, Any]) -> Mapping[str, Any]:
+    """색인용 글에 쓰는 속성. 주소와 해시는 찾는 낱말이 아니다."""
     return {k: v for k, v in props.items() if k != KEY} if isinstance(props.get(KEY), dict) else props
 
 
