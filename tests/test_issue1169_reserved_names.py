@@ -142,8 +142,8 @@ def test_a_refused_request_makes_no_default_pack(dep, rest, crabharness):  # noq
     assert _packs(dep) == [] and dep.embedder.calls == []
 
     # 하나라도 바르면 기본 팩을 만들어 저장한다.
-    answer = dep.mcp("harness_promotion_apply", package=_package([bad, _document("n-2")]))
-    assert len(answer["errors"]) == 1 and len(_packs(dep)) == 1 and _stored(dep, "n-2")[0]
+    answer = dep.mcp("harness_promotion_apply", package=_package([bad, unknown, _document("n-2")]))
+    assert len(answer["errors"]) == 2 and len(_packs(dep)) == 1 and _stored(dep, "n-2")[0]
     # 기본 팩이 있을 때의 답도 같다.
     again = dep.mcp("harness_promotion_apply", package=_package([bad, unknown, reserved, promoted], [edge, wrong]))
     assert again["errors"] == refused

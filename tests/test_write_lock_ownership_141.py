@@ -434,7 +434,7 @@ def test_apply_promotion_package_holds_write_lock_across_live_write(tmp_path, mo
     monkeypatch.setattr(factory_mod, "make_billing_sql_store", lambda settings, sql: object())
     monkeypatch.setattr(builder_mod, "OntologyBuilder", _FakeBuilder)
     monkeypatch.setattr(auth_mod, "current_principal", lambda: "test-principal")
-    monkeypatch.setattr(ownership_mod, "resolve_write_pack", lambda sql, principal, pack_id: "pack-1")
+    monkeypatch.setattr(ownership_mod, "resolve_write_pack", lambda sql, principal, pack_id, admit=None: "pack-1")
 
     apply_promotion_package(str(package_path))
     assert checked.is_set(), "락 점검 프로브가 실행되지 않았다"
