@@ -747,7 +747,7 @@ SQLite 3.45 이상에서 이 술어는 JSON5 텍스트도 통과시킨다. `json
 
 값은 `openai` 하나다.
 - `openai`: OpenAI 호환 `/v1/embeddings` API 백엔드(*모델*이 아니라 *전송 방식*). 실제 OpenAI 클라우드 모델(`text-embedding-3-*`)도, 자체호스팅 서버(LM Studio·Ollama·vLLM·HF TEI) 모델도 사용 가능. 모델은 `OPENAI_EMBED_MODEL`, 차원은 `EMBED_DIM`으로 지정. 한국어 추천 기본은 KURE-v1 (한국어 SOTA, 1024d). 컬렉션: `opencrab_vectors_kure`. primary(원격 서버) 실패 시 로컬 GGUF로 자동 폴백(KURE-v1-Q8_0, ~635MB, 자동 다운로드, `pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요; 저사양은 `LOCAL_GGUF_PATH`로 Q4_K_M 지정 가능) — 외부 서버 없이도 완전 로컬 동작 가능.
-  - **경량 대안(CPU 부담 시)**: [`BM-K/KoSimCSE-roberta`](https://huggingface.co/BM-K/KoSimCSE-roberta) (RoBERTa-base, ~110M, 768d) — KURE보다 가볍지만 한국어 전용·품질 다소 낮음. OpenAI 호환 서버(HF TEI 등)에 서빙 + `EMBED_DIM=768` + 별도 `EMBED_COLLECTION`이면 코드 수정 없이 사용(전량 재색인). 로컬 GGUF 폴백은 GGUF 빌드 필요해 기본 미적용.
+  - **경량 대안(CPU 부담 시)**: [`BM-K/KoSimCSE-roberta`](https://huggingface.co/BM-K/KoSimCSE-roberta) (RoBERTa-base, ~110M, 768d) — KURE보다 가볍지만 한국어 전용·품질 다소 낮음. OpenAI 호환 서버(HF TEI 등)에 서빙 + `EMBED_DIM=768` + 별도 `EMBED_COLLECTION`이면 코드 수정 없이 사용(전량 재색인). 로컬 폴백은 꺼진다. 그 모델의 GGUF를 `LOCAL_GGUF_PATH`에 적으면 켜진다.
   - **한 컬렉션 = 한 모델**: 모델·차원을 바꾸면 새 `EMBED_COLLECTION` + 전량 재색인 필요. 서로 다른 모델 벡터를 한 컬렉션에 섞지 말 것. primary/fallback도 동일 모델·차원이어야 함.
 
 **KURE 아키텍처**:
@@ -772,7 +772,8 @@ make_vector_store(settings)
   않는다. 모든 primary가 실패/건너뜀이면 로컬 GGUF 폴백. 복구된 primary는 건너뜀이 끝난 뒤 다시
   쓰인다(`force_check()`로 즉시 해제 가능). 실패, 건너뜀, 헬스체크 로그는 엔드포인트를
   `primary[i]`(`OPENAI_API_BASE` 콤마 목록에서 빈 항목을 뺀 0부터 센 순서)로 가리킨다. 실패 로그는 예외 형
-  이름과 HTTP 상태 코드(응답이 있을 때)만 싣는다. 엔드포인트 URL과 예외 문장은 싣지 않는다(#593).
+  이름과 HTTP 상태 코드(응답이 있을 때)만 싣는다. 엔드포인트 URL과 예외 문장은 싣지 않는다(#593). 모델 이름과 차원만
+  담는 `EmbeddingAnswerError`의 문장은 싣는다(#1233).
   httpx가 요청마다 남기는 INFO 기록(`HTTP Request: ...`)은 `openai_embedding` import 때 거는
   filter가 URL 자리를 `<url redacted>`로 바꾼다. 이 filter는 프로세스 안의 다른 httpx 요청 기록에도
   적용된다. httpcore의 DEBUG 기록(호스트와 포트)과 서버가 정한 응답 사유 문구(reason phrase)는 대상이 아니다. 재현:
@@ -780,6 +781,16 @@ make_vector_store(settings)
 - **응답과 글의 짝(#1074)**: 원격 응답의 항목은 `index`로 제자리에 놓는다. 모든 항목의 `index`가 없거나
   `null`이면 배열 순서를 쓴다. 항목 수가 글 수와 다르거나, `index`가 일부에만 있거나, 겹치거나, 범위 밖이거나, 정수가 아니면 그
   엔드포인트의 실패로 센다. 그래서 다음 엔드포인트를 시도하고, 남은 것이 없으면 로컬 GGUF가 임베딩한다. 재현: `.venv/bin/pytest tests/test_issue1074_embedding_index.py -q`.
+- **다른 모델의 답(#1233)**: 서버가 요청한 모델이 아닌 다른 모델로 답할 수 있다. 응답의 `model`이 요청한 이름과 다르고
+  (대소문자는 가리지 않는다) 두 이름이 모두 서버의 `/models` 목록에 있으면 그 벡터를 쓰지 않는다. 그 엔드포인트의 실패로
+  세므로 다음 엔드포인트나 로컬 GGUF가 임베딩한다. 두 항목의 `root`가 같으면 한 모델의 두 이름이므로 쓴다(vLLM). `root` 없이
+  한 모델의 두 이름을 목록에 두는 서버에서 거부되면 `OPENAI_EMBED_MODEL`을 서버가 답하는 이름으로 바꾼다. 두 이름이 KURE의 다른 판이면
+  (`kure-v1`과 `kure-v3`) 목록과 상관없이 쓰지 않는다. 그 밖에 두 이름 가운데 하나라도 목록에 없거나 목록을 읽은 적이 없으면
+  벡터를 쓰고 이름마다 `WARNING`을 한 번 남긴다. 별칭이나 판 이름으로 답하는 정상 서버가 있기 때문이다. **한계:** 다른 모델인데 목록에 적지 않는 서버와 구별하지 못한다. 이 경고가 나오면 서버에 올린 모델을 확인한다. 목록은
+  이름이 다를 때만 읽는다. 마지막으로 읽은 때(실패도)부터 10분이 지나야 다시 읽고, 읽지 못하면 앞서 읽은 목록을 쓴다. 벡터의 차원이
+  `EMBED_DIM`과 다르면 원격과 로컬 모두 저장소로 보내지 않는다. 까닭(모델 이름이나 두 차원)은 실패 로그의 `EmbeddingAnswerError`
+  뒤에 있다. 이름이 파일의 경로이면 마지막 조각만 적고 주소이면 적지 않는다. 로컬 모델도 쓸 수 없으면(설치되지 않음, 내려받기 실패, 아래의 #1241) 로컬의 오류 대신 이 오류가 올라온다. 재현:
+  `.venv/bin/pytest tests/test_issue1233_answered_model.py -q`.
 - **폴백 질의 경고(#709)**: 로컬 GGUF 폴백의 벡터는 원격 서버의 벡터와 약간 다를 수 있다. 그래서
   폴백이 질의 문장을 임베딩하면 같은 데이터에서도 벡터 점수와 가까운 순위가 달라질 수 있다. 폴백은
   한 호출에서 성공한 primary가 없을 때 쓰인다. 이때 각 primary는 시도했다가 실패했거나, 건너뜀 기간
@@ -801,7 +812,13 @@ make_vector_store(settings)
   않는다. 한 번도 실패하지 않은 primary와, 건너뜀 기한이 지난 뒤 600초 동안 시도되지 않은
   primary(#594)는 예산과 무관하게 시도한다. 예산에 밀린 첫 재시도 대상은
   다음 호출의 첫 후보가 된다(굶김 방지). 설계와 보장 범위: `docs/issue-581-embed-backoff.md`.
-- **GGUF 자동 다운로드**: `LOCAL_GGUF_PATH` 미설정·파일 없으면 HuggingFace에서 자동 다운로드.
+- **GGUF 자동 다운로드**: `LOCAL_GGUF_PATH` 미설정·파일 없으면 HuggingFace에서 KURE-v1을 자동 다운로드.
+- **다른 모델이면 폴백을 끈다(#1241)**: `OPENAI_EMBED_MODEL`이 KURE-v1이 아니면 내려받지 않고, 이미 받아 둔 KURE-v1도 쓰지 않는다. 두 모델의 벡터는
+  견줄 수 없는데 차원이 같으면 섞여도 드러나지 않기 때문이다. 이름에 `kure`가 있고(대소문자는 가리지 않는다) 판이 1이거나 없으면 KURE-v1으로
+  본다. 판은 `kure` 바로 뒤의 번호(`KURE-3`)나 그 뒤의 `v`가 붙은 첫 번호(`kure-v3`)이고 두 자리까지만 읽는다. 양자화, 차원과 날짜의 수는 판이 아니다. 다른 모델의 폴백은 `LOCAL_GGUF_PATH`에 같은 모델의 GGUF 파일을 적어 켠다. 그 파일이 설정한 모델인지는 제품이
+  보지 않는다. 폴백이 꺼지는 설정이면 서버(MCP의 HTTP와 stdio, REST)가 시작할 때 한 줄로 알린다. 폴백이 꺼진 채로 원격이
+  모두 실패하면 임베딩은 `LocalModelUnavailableError`이고 까닭은 `WARNING`으로 남는다. `opencrab serve`의 stdio는 `ERROR`만 기록하므로 시작할 때의 안내만 보인다. 재현:
+  `.venv/bin/pytest tests/test_issue1241_other_model_fallback.py -q`.
 
 **벡터 스토어 백엔드 (`VECTOR_BACKEND`)**:
 `make_vector_store` 는 `VECTOR_BACKEND` 로 분기한다. 미설정이면(`vector_backend_resolved`)

@@ -19,7 +19,8 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
   - healthy 한 primary 를 리스트 순서대로 시도. 첫 성공 즉시 반환.
   - 각 primary 에서 예외 발생 → 경고 로그 후 해당 primary 만 unhealthy 마킹,
     다음 primary 로 계속. 로그는 인덱스 라벨(primary[i]), 예외 형 이름과 HTTP
-    상태 코드만 싣는다. 엔드포인트 URL과 예외 문장은 싣지 않는다(#593).
+    상태 코드만 싣는다. 엔드포인트 URL과 예외 문장은 싣지 않는다(#593). 이름과 차원만 담는
+    EmbeddingAnswerError 의 문장은 싣는다(#1233).
   - 모든 primary 가 unhealthy 이거나 전부 실패 → fallback 호출.
   - health_ttl(기본 15s) 동안 해당 primary 장애 캐시 → 불필요한 재시도 방지.
     연속 실패하면 건너뜀 간격을 두 배씩 늘려 max_backoff(기본 120s)까지 키운다
@@ -52,7 +53,11 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
-from opencrab.stores._embedding_utils import l2_normalize
+from opencrab.stores._embedding_utils import (
+    EmbeddingAnswerError,
+    LocalModelUnavailableError,
+    l2_normalize,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -182,8 +187,11 @@ def _label(index: int) -> str:
 def _failure_summary(exc: BaseException) -> str:
     """primary 실패 로그에 싣는 예외 요약(#593). 예외 형 이름과, 예외가 HTTP 응답을
     가지면 그 상태 코드만 담는다. 예외 문장은 요청 URL 등을 담으므로 싣지 않는다.
-    상태 코드 읽기가 실패하면 형 이름만 낸다(관측이 폴백 흐름을 바꾸지 않게 한다)."""
+    상태 코드 읽기가 실패하면 형 이름만 낸다(관측이 폴백 흐름을 바꾸지 않게 한다).
+    ``EmbeddingAnswerError``의 문장은 이름과 차원만 담으므로 함께 싣는다(#1233)."""
     name = type(exc).__name__
+    if isinstance(exc, EmbeddingAnswerError):
+        return f"{name}: {exc}"
     try:
         status = getattr(getattr(exc, "response", None), "status_code", None)
     except Exception:
@@ -272,6 +280,9 @@ class ResilientEmbeddingFunction:
         self._unhealthy_until: list[float] = [0.0] * len(self._primaries)
         # primary 별 연속 실패 횟수(성공하면 0). 건너뜀 간격 계산에 쓴다.
         self._failures: list[int] = [0] * len(self._primaries)
+        # primary 별 마지막 실패가 응답의 거부였으면 그 문장(#1233). 그 밖에는 빈 글이다. 폴백까지 온 호출만 읽고,
+        # 그때 모든 primary 의 마지막 시도는 실패다. 그래서 성공이 지우지 않는다. 지우면 함께 도는 호출이 까닭을 잃는다.
+        self._refused: list[str] = [""] * len(self._primaries)
         # 다음 호출이 스캔을 시작할 위치. 예산에 걸려 건너뛴 첫 재시도 대상의
         # 위치를 기록해 그 대상이 굶지 않게 한다. 평소 0.
         self._resume = 0
@@ -330,7 +341,7 @@ class ResilientEmbeddingFunction:
                 )
                 for usage in self._usages:
                     usage.primary_failed()
-                self._mark_unhealthy(i)
+                self._mark_unhealthy(i, str(exc) if isinstance(exc, EmbeddingAnswerError) else "")
                 continue
             for usage in self._usages:
                 usage.primary_succeeded()
@@ -354,9 +365,17 @@ class ResilientEmbeddingFunction:
             logger.info("임베딩 폴백: 로컬 GGUF (모든 primary 장애 또는 unhealthy)")
         try:
             out = self._fallback(input)
-        except Exception:
+        except Exception as exc:
             for usage in self._usages:
                 usage.fallback_failed()
+            if isinstance(exc, (LocalModelUnavailableError, EmbeddingAnswerError)):
+                logger.warning("임베딩 폴백을 쓸 수 없다: %s", str(exc).partition("\n")[0])
+            if isinstance(exc, LocalModelUnavailableError):
+                # 대체할 모델이 없으면 원격의 답을 거부한 것이 고칠 까닭이다(#1233). 다른 예외는 형을 바꾸지 않는다.
+                with self._state_lock:
+                    refused = next(filter(None, self._refused), None)
+                if refused:
+                    raise EmbeddingAnswerError(refused) from exc
             raise
         for usage in self._usages:
             usage.fallback_succeeded()
@@ -419,11 +438,12 @@ class ResilientEmbeddingFunction:
                 and self._clock() < self._unhealthy_until[index] + _FAILURE_MEMORY_SECONDS
             )
 
-    def _mark_unhealthy(self, index: int) -> None:
+    def _mark_unhealthy(self, index: int, refused: str) -> None:
         """연속 실패 횟수를 올리고 건너뜀 기한을 정한다. 간격은 health_ttl 에서
         시작해 실패마다 두 배가 되며 max(max_backoff, health_ttl) 에서 멈춘다.
         지수는 20 에서 자른다(큰 횟수에서 부동소수 넘침 방지)."""
         with self._state_lock:
+            self._refused[index] = refused
             self._failures[index] += 1
             failures = self._failures[index]
             cap = max(self._max_backoff, self._health_ttl)

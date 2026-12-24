@@ -166,9 +166,9 @@ def env(tmp_path, monkeypatch):
 
     def make(idle: float = IDLE, *, real_timer: bool = False, **kw) -> LlamaCppEmbeddingFunction:
         if real_timer:
-            return LlamaCppEmbeddingFunction(gguf_path=str(gguf), idle_unload_seconds=idle, **kw)
+            return LlamaCppEmbeddingFunction(gguf_path=str(gguf), dim=3, idle_unload_seconds=idle, **kw)
         emb = LlamaCppEmbeddingFunction(
-            gguf_path=str(gguf), idle_unload_seconds=idle, clock=clock, **kw
+            gguf_path=str(gguf), dim=3, idle_unload_seconds=idle, clock=clock, **kw
         )
         emb._timer_factory = timers
         return emb

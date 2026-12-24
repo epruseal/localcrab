@@ -681,12 +681,15 @@ def serve(
         from opencrab.config import get_settings
         from opencrab.pack.read_scope import assert_registry_covers_graph
         from opencrab.stores.factory import (
+            embedding_fallback_off,
             make_graph_store,
             make_sql_store,
             refuse_unready_folder,
         )
 
         cfg = get_settings()
+        if off := embedding_fallback_off(cfg):
+            _say((off, "yellow"), to=err_console)  # 이 명령의 기록은 ERROR만 남는다.
         # Build both stores inside the try (#578). A constructor raises when
         # write.lock stays busy. The finally block then closes the store that
         # already exists.

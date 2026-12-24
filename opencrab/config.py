@@ -256,7 +256,8 @@ class Settings(BaseSettings):
     )
 
     # 로컬 GGUF 경로 (폴백용).
-    # 미설정 시 _ensure_local_gguf() 가 자동 다운로드(KURE-v1-Q8_0, ~635MB).
+    # 미설정 시 _ensure_local_gguf() 가 자동 다운로드(KURE-v1-Q8_0, ~635MB). OPENAI_EMBED_MODEL 이
+    # KURE-v1 이 아니면 내려받지 않고 폴백을 끈다(#1241).
     # 다른 모델을 쓰려면 LOCAL_GGUF_PATH 로 직접 경로 지정.
     local_gguf_path: str = Field(default="", alias="LOCAL_GGUF_PATH")
 

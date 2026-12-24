@@ -32,6 +32,7 @@
 26. [옛 감사 행의 정리](#26-옛-감사-행의-정리)
 27. [`auto_pack`의 뜻과 기본값](#27-auto_pack의-뜻과-기본값)
 28. [벡터 파일의 쪽 지도](#28-벡터-파일의-쪽-지도)
+29. [임베딩 모델의 검사](#29-임베딩-모델의-검사)
 
 ## 1. 버전 규칙
 
@@ -1132,3 +1133,37 @@ sqlite3 -readonly <벡터 파일> 'PRAGMA auto_vacuum; PRAGMA integrity_check;'
 - 롤백: 백업을 복원한다. 옛 코드도 이 파일을 그대로 읽고 쓰므로, 코드를 되돌리려고 설정을 되돌릴 필요는 없다.
 
 재현 명령: `pytest tests/test_issue1231_auto_vacuum.py -q`.
+
+## 29. 임베딩 모델의 검사
+
+### 임베딩 서버가 다른 모델로 답할 때
+
+서버의 목록이나 KURE의 판으로 다른 모델인 것이 드러난 벡터와, `EMBED_DIM`과 다른 차원의 벡터를 쓰지 않는다(#1233). 전에는 차원이 같으면 조용히 저장했다. 다른 모델인지 알 수 없으면 경고하고 쓴다. 규칙은 [임베딩 백엔드](./ARCHITECTURE.md#8-임베딩-백엔드-embedding_backend)에 있다.
+
+| 로그 | 할 일 |
+|---|---|
+| `EmbeddingAnswerError: ... answered with model A, not B` | 서버에 B가 올라와 있는지 본다. 같은 모델의 두 이름이면 `OPENAI_EMBED_MODEL`을 A로 바꾼다 |
+| `EmbeddingAnswerError: ... returned N dimensions, but EMBED_DIM is M` | 모델과 `EMBED_DIM`을 맞춘다. 저장된 벡터와 같은 모델이어야 한다 |
+| `임베딩 서버가 다른 이름으로 답했다. 벡터는 쓴다` | 별칭이면 할 일이 없다. 모르는 이름이면 서버의 모델을 확인한다 |
+
+이름이 모델 파일의 경로이면 로그에는 마지막 조각만 나온다. `OPENAI_EMBED_MODEL`에 적을 전체 이름은 서버의 `/models` 목록에서 본다.
+
+이미 저장된 벡터가 어느 모델의 것인지는 저장된 자료로 알 수 없다. 다른 모델로 답하던 기간에 쓴 것이 있으면 그 자료를 다시 적재한다.
+
+재현 명령: `pytest tests/test_issue1233_answered_model.py -q`.
+
+### KURE-v1이 아닌 모델의 로컬 폴백
+
+`OPENAI_EMBED_MODEL`이 KURE-v1이 아니고 `LOCAL_GGUF_PATH`가 비어 있으면 로컬 폴백이 꺼진다(#1241). 전에는 원격이 모두 실패하면 설정과 상관없이 KURE-v1이 임베딩했다. 차원이 같으면 다른 모델의 벡터가 조용히 섞였다. 기본 설정은 그대로다.
+
+이름에 `kure`가 있고 판이 1이거나 없으면 KURE-v1으로 본다(`text-embedding-kure-v1`, `nlpai-lab/KURE-v1`, `kure`). 폴백이 꺼지는 설정이면 서버를 시작할 때 표준 오류나 로그에 `임베딩 폴백이 꺼져 있다`로 시작하는 한 줄이 나온다.
+
+| 설치 | 할 일 |
+|---|---|
+| KURE-v1을 다른 이름으로 띄웠다 | 서버의 이름을 위의 꼴로 바꾸거나, 내려받은 파일의 경로를 `LOCAL_GGUF_PATH`에 적는다. 기본 자리는 `~/.cache/localcrab/models/KURE-v1-Q8_0.gguf`다 |
+| 다른 모델을 쓰고 같은 모델의 GGUF가 있다 | `LOCAL_GGUF_PATH`에 그 파일을 적는다. 파일이 없으면 켜지지 않는다 |
+| 다른 모델을 쓰고 GGUF가 없다 | 원격이 모두 실패하면 임베딩도 실패한다. `OPENAI_API_BASE`에 서버를 하나 더 적을 수 있다 |
+
+다른 1024차원 모델을 쓰면서 원격이 멈춘 동안 저장한 글이 있으면 그 벡터는 KURE-v1의 것일 수 있다. 저장된 자료로는 가릴 수 없으므로 그 기간의 자료를 다시 적재한다.
+
+재현 명령: `pytest tests/test_issue1241_other_model_fallback.py -q`.
