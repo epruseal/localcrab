@@ -23,6 +23,7 @@ from typing import Any
 from opencrab.grammar.validator import validate_node
 from opencrab.pack.fork_remap import leftover_ids, remap_id
 from opencrab.pack.ownership import record_pack_write
+from opencrab.pack.write_gate import NODE_STAMPED
 from opencrab.versions import identity as vid
 from opencrab.versions import owned
 from opencrab.versions import write as vwrite
@@ -231,7 +232,8 @@ def leftover_references(col: Collected, group: list[str], old_ids: Container[str
 
 def _check_type(target: Target, node_type: str, props: dict[str, Any], name: str) -> None:
     """일반 노드와 같은 검사를 쓰기 전에 한다(#1088). 개정본의 공간은 논리 대상의 공간이다."""
-    checked = validate_node(target.space, node_type, props)
+    # 쓰기는 사본의 팩과 소유자를 적은 속성을 검사한다. 읽을 때 뗀 이름을 다시 두고 본다.
+    checked = validate_node(target.space, node_type, {**props, **dict.fromkeys(NODE_STAMPED, "fork")})
     if not checked.valid:
         raise VersionForkError(INVALID_NODE, f"the grammar rejects {name}: {checked.short_error()}")
 

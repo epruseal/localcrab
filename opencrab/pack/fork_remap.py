@@ -306,11 +306,11 @@ def leftover_ids(props: Mapping[str, Any], old_ids: Container[str], own_id: str 
 
     목록과 객체의 안까지 보고, 값 전체가 ``old_ids``에 있는 글만 센다. 이름이 없는 노드에는 적재기가 자기 id를
     대신 적으므로, 그 자리(``_NAME_KEYS``)에 있는 자기 옛 id(``own_id``)는 참조가 아니다. ``space``는 저장소가
-    적는 공간의 이름이다.
+    적는 공간의 이름이고, ``pack_id``는 쓰기가 사본의 것으로 바꾼다.
     """
     found: Counter[str] = Counter()
     for name, value in props.items():
-        if name == "space" or (name in _NAME_KEYS and value == own_id):
+        if name in ("space", "pack_id") or (name in _NAME_KEYS and value == own_id):
             continue
         rest = [value]
         while rest:

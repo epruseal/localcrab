@@ -106,6 +106,12 @@ class GrammarValidationError(ValueError):
         self.reason = reason
 
 
+def property_refusal(reason: tuple[str, str, str, str]) -> str:
+    """The refusal of a property without its value. The error message quotes the value (#613)."""
+    _, field, expected, actual = reason
+    return f"property '{field}' does not match the node type schema: expected {expected}, got {actual}"
+
+
 @dataclass
 class ValidationResult:
     """Outcome of a grammar validation check."""
@@ -115,7 +121,9 @@ class ValidationResult:
     reason: tuple[str, str, str, str] | None = None
 
     def short_error(self) -> str:
-        """The first sentence of the error, without the list of the allowed values."""
+        """The first sentence of the error, without the list of the allowed values or a property value."""
+        if self.reason is not None and self.reason[0] == "property":
+            return property_refusal(self.reason)
         return (self.error or "Validation failed").split(". ")[0].rstrip(".")[:200]
 
     def raise_if_invalid(self) -> None:

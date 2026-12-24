@@ -251,6 +251,19 @@ def test_a_fork_checks_the_type_of_the_target_before_it_writes(versions, home): 
     assert fork(versions, PACK)["status"] == "ok"
 
 
+@with_stores
+def test_a_fork_checks_the_properties_that_the_write_stamps(versions, home):  # noqa: F811
+    """판본 쓰기는 팩과 소유자를 적은 뒤 검사한다. 그 둘이 필수인 유형도 포크한다(#1171)."""
+    pack_registry.install_pack("legal")
+    path = home / "Contract.yaml"
+    schema = yaml.safe_load(path.read_text(encoding="utf-8"))
+    schema["properties"].update({name: {"type": "string", "required": True} for name in ("pack_id", "owner_id")})
+    path.write_text(yaml.safe_dump(schema, allow_unicode=True), encoding="utf-8")
+    versions.direct(_versioned())
+    copied = fork(versions, PACK)
+    assert copied.get("status") == "ok", copied
+
+
 # ───────────────────── 적재 ─────────────────────
 
 ROWS = [_node("a1"), _node("c1", node_type="Contract"), _node("k1", space="evidence", node_type="Clause")]

@@ -8,6 +8,7 @@ from unittest import mock
 import pytest
 
 from opencrab.auth import Principal, create_user, principal_scope
+from opencrab.grammar.validator import validate_node
 from opencrab.mcp import tools
 from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.impact import ImpactEngine
@@ -237,6 +238,17 @@ def test_a_refusal_tells_the_nodes_and_the_reason(dep, tmp_path, monkeypatch):
     assert "node 'c-0'" in refused and "Allowed types" not in refused and "Tier 1" not in refused
     pack_registry.install_pack("legal")
     assert _fork(dep, "laws")["status"] == "ok"
+
+
+def test_a_refusal_does_not_quote_a_stored_value():
+    """속성 스키마의 오류 글은 저장된 값을 담는다. 거부의 까닭에는 이름과 기대한 형만 있다."""
+    checked = validate_node("claim", "Claim", {"statement": "글", "confidence": "저장된 값"})
+    assert "저장된 값" in checked.error
+    assert "저장된 값" not in checked.short_error() and "'confidence'" in checked.short_error()
+
+
+def test_a_source_name_that_is_also_an_old_id_does_not_count():
+    assert leftover_ids({"pack_id": "laws", "note": "laws"}, {"laws"}) == {"note": 1}
 
 
 def test_the_id_of_a_node_that_is_not_copied_counts(dep, tmp_path, monkeypatch):
