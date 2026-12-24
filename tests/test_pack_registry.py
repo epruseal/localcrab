@@ -513,7 +513,21 @@ def test_a_word_in_the_id_and_in_another_text_counts_once(texts) -> None:
     assert score_pack("harbor", PackInfo(pack_id="harbor-log", **texts)) == score_pack("harbor", PackInfo(pack_id="log", **texts))
 
 
+def test_a_word_of_a_named_source_label_does_not_count_again_in_the_id() -> None:
+    packs = [PackInfo(pack_id=f"{name}-log", title="기록", source_label="harbor") for name in ("alpha", "harbor")]
+    assert _found("harbor", packs) == [("alpha-log", 30.0), ("harbor-log", 30.0)]
+    # 대조군. 출처의 이름이 다 맞지 않으면 출처는 점수가 없고 id의 낱말만 센다.
+    assert _found("harbor", [PackInfo(pack_id="harbor-log", source_label="harbor office")]) == [("harbor-log", 1.0)]
+
+
+def test_the_word_title_in_an_id_is_not_a_title_that_the_question_names() -> None:
+    """``matched``의 표시 "title"과 같은 낱말이다. 이름 뒤의 조사를 떼는 규칙(#1062)이 이것에 막히지 않는다."""
+    packs = [PackInfo(pack_id="zx90r"), PackInfo(pack_id="title-index", title="ZX90R에서 발생한 오류")]
+    assert _found("ZX90R에서 title", packs)[0] == ("zx90r", 100.0)
+
+
 @pytest.mark.parametrize(("asked", "bare"), [
+    ("사과_농장을", "사과_농장"), ("농장을_기록", "농장_기록"),
     ("농장을", "농장"), ("농장은 어디", "농장 어디"), ("사과 농장에서 수확", "사과 농장 수확"), ("k2관세를", "k2관세"),
     ("물류센터로는", "물류센터"), ("고속도로는", "고속도로"), ("기록까지도 농장의", "기록까지도 농장"),
 ])
@@ -549,5 +563,7 @@ def test_every_pack_that_shows_its_id_scores_alike(tmp_path: Path) -> None:
     assert [(pack.pack_id, pack.title, pack.id_is_title) for pack in packs] == [
         *((pack_id, "", True) for pack_id in ids[:4]), *((pack_id, title, False) for pack_id, title in titled)]
     assert _found("official prompts", packs) == [*((pack_id, 10.0) for pack_id in ids[:4]), *((pack_id, 2.0) for pack_id in ids[4:])]
+    # 등록부의 제목이 앞이면 매니페스트의 제목이 id여도 id의 낱말은 제목의 점수를 받지 않는다.
+    assert _found("official prompts", load_candidates([{"pack_id": ids[3], "title": "Human words"}], tmp_path)) == [(ids[3], 2.0)]
     # 그래프를 읽지 못해도 제목이 없는 팩은 id로 보이고 id로 찾는다.
     assert [pack.id_is_title for pack in load_candidates(rows, tmp_path)] == [True] * 5 + [False]

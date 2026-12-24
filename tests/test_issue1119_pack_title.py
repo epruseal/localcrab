@@ -214,6 +214,14 @@ def test_a_fork_of_a_pack_without_a_title_shows_its_own_id(world):
     assert _forked(world, "copy") == ("copy", ("", ""), ("", ""))
 
 
+def test_a_fork_takes_a_manifest_text_that_the_registry_cannot_hold(world):
+    """512자가 넘는 제목은 자르고, 짝이 없는 서로게이트는 바꾼다. 목록은 이런 글도 보인다."""
+    _manifest(world, "t" * 511 + "\ud83d more")
+    world.run("sql", "UPDATE packs SET title = NULL WHERE pack_id = :p", {"p": A})
+    title = "t" * 511 + "?"
+    assert _forked(world, "copy") == (title, (title, "old words"), (title, "old words"))
+
+
 def test_a_fork_with_its_own_texts_or_a_named_source_stays_as_it_was(world):
     """대조군. 준 글이 앞이고, 다음이 등록부의 글이다. 빈 글을 주면 비운다."""
     world.run("sql", "UPDATE packs SET title = 'Registry words' WHERE pack_id = :p", {"p": A})

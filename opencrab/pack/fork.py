@@ -659,7 +659,8 @@ def plan_fork(
 ) -> Any:
     """The one embedding of a fork, its anchor, for ``prepared_write`` (#331).
 
-    A fork copies the other vectors. The plan reads only the registry. The content
+    A fork copies the other vectors. The plan reads only the registry, the
+    manifest and the anchor of the source, for the title and the description. The content
     checks of the fork run under the lock as before.
     """
     from opencrab.pack.prepared_write import WritePlan, anchor_texts
@@ -688,10 +689,13 @@ def _fork_labels(src: dict[str, Any], title: str | None, description: str | None
     """
     from opencrab.config import get_settings
     from opencrab.ontology.pack_registry import shown_texts
+    from opencrab.pack.register import TITLE_LIMIT
 
     if title is None or description is None:
-        shown = shown_texts(src, get_settings().local_data_dir, graph)
-        title = shown[0] if title is None else title
+        # A manifest can hold a text that the registry cannot: a lone surrogate, or a longer title.
+        shown = [text.encode("utf-8", "replace").decode("utf-8")
+                 for text in shown_texts(src, get_settings().local_data_dir, graph)]
+        title = shown[0][:TITLE_LIMIT] if title is None else title
         description = shown[1] if description is None else description
     return title, description
 

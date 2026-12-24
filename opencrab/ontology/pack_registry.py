@@ -45,9 +45,9 @@ class PackInfo:
     keywords: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
-    # The lists show the pack id as the title, or the registry or the manifest holds it as the title
-    # (#1119, #1134). ``title`` is then the one of a later source, or "". ``score_pack`` counts the words
-    # of the id as title words.
+    # The lists show the pack id as the title, or the first title that the registry and the manifest hold is
+    # the pack id (#1119, #1134). ``title`` is then the one of a later source, or "". ``score_pack`` counts
+    # the words of the id as title words.
     id_is_title: bool = False
 
     @property
@@ -285,6 +285,33 @@ def _pack_words(pack: PackInfo) -> set[str]:
                        (word.lower() for word in (*pack.keywords, *pack.tags)))
 
 
+def _named_texts(question: str, pack: PackInfo) -> list[tuple[float, str, str]]:
+    """``(points, mark, text)`` of the id, the title and the source label that the question holds whole."""
+    # pack_id/source_label 보너스는 순서 보존 연속 부분열 비교를 쓴다(대체
+    # 리뷰 PR #405 반례: whole-token 부분집합 비교는 순서를 무시해 순서만
+    # 다른 pack_id/source_label 이 정답과 동점이 된다). 질의 쪽 순서열은
+    # 한 번만 뽑아 두 보너스에서 재사용한다.
+    #
+    # title은 이 방식을 쓰지 않고 아래처럼 _phrase_at_boundary(원문
+    # substring + 경계 조건)를 그대로 쓴다. pack_id/source_label은 식별자
+    # 성격의 문자열이라 하이픈/공백/밑줄 같은 구분자가 값 자체의 의미를
+    # 바꾸지 않는다(같은 대상을 어떻게 표기하느냐의 차이일 뿐이다). title은
+    # manifest 저자가 쓴 자연어 문장이라 구분자(공백, 구두점)가 문장의
+    # 읽는 방식과 뜻을 이룬다. 그래서 pack_id/source_label은 구분자를
+    # 정규화하는 토큰 비교가 맞고, title은 원문 그대로의 substring 비교가
+    # 맞다. 순서 보존 여부와 구분자 관용 여부는 서로 다른 축이라(#400
+    # 원본 결함은 순서 축, 하이픈-공백 관용은 별개로 이미 받아들여진
+    # 기능) 세 보너스가 서로 다른 두 방식을 쓰는 것은 통일해야 할 불일치가
+    # 아니다.
+    q_whole_seq = _ordered_whole_tokens(question)
+    label = pack.source_label or ""
+    return [entry for held, entry in (
+        (_phrase_tokens_in_order(_ordered_whole_tokens(pack.pack_id), q_whole_seq), (100.0, f"pack_id:{pack.pack_id}", pack.pack_id)),
+        (_phrase_at_boundary(pack.title.strip().lower(), question.lower()), (50.0, "title", pack.title)),
+        (_phrase_tokens_in_order(_ordered_whole_tokens(label), q_whole_seq), (30.0, f"source:{label}", label)),
+    ) if held]
+
+
 def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     """Deterministic keyword score of one pack against ``question``.
 
@@ -314,40 +341,9 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     matched: list[str] = []
     score = 0.0
 
-    # pack_id/source_label 보너스는 순서 보존 연속 부분열 비교를 쓴다(대체
-    # 리뷰 PR #405 반례: whole-token 부분집합 비교는 순서를 무시해 순서만
-    # 다른 pack_id/source_label 이 정답과 동점이 된다). 질의 쪽 순서열은
-    # 한 번만 뽑아 두 보너스에서 재사용한다.
-    #
-    # title은 이 방식을 쓰지 않고 아래처럼 _phrase_at_boundary(원문
-    # substring + 경계 조건)를 그대로 쓴다. pack_id/source_label은 식별자
-    # 성격의 문자열이라 하이픈/공백/밑줄 같은 구분자가 값 자체의 의미를
-    # 바꾸지 않는다(같은 대상을 어떻게 표기하느냐의 차이일 뿐이다). title은
-    # manifest 저자가 쓴 자연어 문장이라 구분자(공백, 구두점)가 문장의
-    # 읽는 방식과 뜻을 이룬다. 그래서 pack_id/source_label은 구분자를
-    # 정규화하는 토큰 비교가 맞고, title은 원문 그대로의 substring 비교가
-    # 맞다. 순서 보존 여부와 구분자 관용 여부는 서로 다른 축이라(#400
-    # 원본 결함은 순서 축, 하이픈-공백 관용은 별개로 이미 받아들여진
-    # 기능) 세 보너스가 서로 다른 두 방식을 쓰는 것은 통일해야 할 불일치가
-    # 아니다.
-    q_whole_seq = _ordered_whole_tokens(question)
-
-    pack_id_seq = _ordered_whole_tokens(pack.pack_id)
-    id_named = _phrase_tokens_in_order(pack_id_seq, q_whole_seq)
-    if id_named:
-        score += 100.0
-        matched.append(f"pack_id:{pack.pack_id}")
-
-    title_lower = pack.title.strip().lower()
-    if title_lower and _phrase_at_boundary(title_lower, q_lower):
-        score += 50.0
-        matched.append("title")
-
-    if pack.source_label:
-        source_seq = _ordered_whole_tokens(pack.source_label)
-        if source_seq and _phrase_tokens_in_order(source_seq, q_whole_seq):
-            score += 30.0
-            matched.append(f"source:{pack.source_label}")
+    named = _named_texts(question, pack)
+    score += sum(points for points, _mark, _text in named)
+    matched += [mark for _points, mark, _text in named]
 
     title_tokens = _tokens(pack.title)
     if pack.id_is_title:
@@ -376,7 +372,8 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
         matched.extend(sorted(overlap_tags))
 
     # #1153: a word that only the id holds finds the pack, below a word of any other text.
-    overlap_id = set() if id_named else (q_long & _tokens(pack.pack_id)) - title_tokens - desc_tokens - kw_tokens - tag_tokens
+    counted = set().union(title_tokens, desc_tokens, kw_tokens, tag_tokens, *(_tokens(text) for _points, _mark, text in named))
+    overlap_id = (q_long & _tokens(pack.pack_id)) - counted
     if overlap_id:
         score += 1.0 * len(overlap_id)
         matched.extend(sorted(overlap_id))
@@ -398,7 +395,8 @@ def _known_words(question: str, packs: list[PackInfo]) -> str:
     pack holds wins. A word that a pack holds stays, so "고양이" does not become "고양" next to a cat pack.
     """
     # A name has one stem. ``score_packs`` takes the particle off it by another rule (#1062).
-    readings = [word.stems if len(word.stems) > 1 else () for word in question_words(question)]
+    # The words of a pack end at "_", so the words of the question do too.
+    readings = [word.stems if len(word.stems) > 1 else () for word in question_words(question.replace("_", " "))]
     if not any(readings):
         return question
     known = set().union(*map(_pack_words, packs))
@@ -407,7 +405,7 @@ def _known_words(question: str, packs: list[PackInfo]) -> str:
     def read(match: re.Match[str]) -> str:
         return next((stem for stem in next(each) if stem.lower() in known), match.group())
 
-    return re.sub(r"\w+", read, question)
+    return re.sub(r"[^\W_]+", read, question)
 
 
 def score_packs(question: str, packs: list[PackInfo]) -> list[tuple[PackInfo, float, list[str]]]:
@@ -425,10 +423,7 @@ def score_packs(question: str, packs: list[PackInfo]) -> list[tuple[PackInfo, fl
     scored = [(pack, *score_pack(question, pack)) for pack in packs]
     joined = {part for token, name in words_and_names(question or "") if name for part in _ordered_whole_tokens(token)[-1:]}
     if joined and not any(
-        key in matched and joined & _whole_tokens(text or "")
-        for pack, _score, matched in scored
-        for key, text in ((f"pack_id:{pack.pack_id}", pack.pack_id), ("title", pack.title),
-                          (f"source:{pack.source_label}", pack.source_label))
+        joined & _whole_tokens(text) for pack in packs for _points, _mark, text in _named_texts(question, pack)
     ):
         bare = without_particles(question)
         scored = [max(entry, (entry[0], *score_pack(bare, entry[0])), key=lambda e: e[1]) for entry in scored]
