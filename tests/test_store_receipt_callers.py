@@ -402,7 +402,9 @@ def _run_import(tmp_path, monkeypatch, *, add_node_receipt, add_edge_receipt):
     docs = MagicMock()
     docs.get_source.return_value = None  # 원문 id를 쓰는 다른 팩이 없다.
     monkeypatch.setattr(import_mod, "make_doc_store", MagicMock(return_value=docs))
-    monkeypatch.setattr(import_mod, "make_sql_store", MagicMock())
+    monkeypatch.setattr(import_mod, "make_sql_store", MagicMock(return_value=MagicMock(shared_file=None)))
+    monkeypatch.setattr(import_mod, "make_vector_store", MagicMock())
+    monkeypatch.setattr(import_mod, "write_source", MagicMock(return_value={"stores": {"documents": "ok"}}))
 
     from opencrab.auth import Principal, principal_scope
 

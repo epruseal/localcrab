@@ -6,8 +6,8 @@ import logging
 import re
 import sys
 from collections import defaultdict
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,10 +20,19 @@ from opencrab.locking import close_quietly, write_lock
 from opencrab.ontology.builder import (
     OntologyBuilder,
     store_write_failures,
+    store_write_succeeded,
     store_write_succeeded_for,
 )
-from opencrab.stores.factory import make_doc_store, make_graph_store, make_sql_store
-from opencrab.stores.sql_store import shared_write_unit
+from opencrab.ontology.query import HybridQuery
+from opencrab.pack.prepared_write import WritePlan, planned_node, prepared_write, read_generation
+from opencrab.pack.source_writer import source_write_confirmed, write_source
+from opencrab.stores import _prepared_embeddings as embeddings
+from opencrab.stores.factory import (
+    make_doc_store,
+    make_graph_store,
+    make_sql_store,
+    make_vector_store,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +42,12 @@ logger = logging.getLogger(__name__)
 # identity probe 자체가 backend 장애로 실패한 것이지 이 노트/엣지의 데이터 문제가
 # 아니므로 격리하지 않고 재던진다(#190).
 _IDENTITY_UNVERIFIABLE_MARKER = "cannot verify existing ownership on this backend"
+
+# 임베딩과 쓰기를 한 번에 하는 항목(주제나 노트)의 수. 준비한 벡터의 메모리와 write.lock을 쥐는 시간을 묶는다.
+_BATCH = 50
+# 이만큼 잇달아 실패하면 짧은 글로 임베딩 서버를 확인한다. 그것도 실패하면 남은 글은 임베딩하지 않는다.
+_CHECK_AFTER_FAILURES = 3
+_CHECK_TEXT = "확인"
 
 # _collect_notes 전용 화이트리스트: 파일 1건을 못 읽는 것(OSError)만 그 파일
 # 국소 문제로 본다.
@@ -81,16 +96,76 @@ class _WriteTally:
     written: int = 0
     failed: int = 0
 
-    def record(self, receipt: Any, label: str) -> None:
+    def record(self, receipt: Any, label: str) -> bool:
         stores = receipt.get("stores") if isinstance(receipt, dict) else None
         if not isinstance(stores, dict):  # truthy non-dict 도 여기서 걸러야 한다:
             stores = {}  # store_write_failures() 는 .items() 를 바로 부른다
         if store_write_succeeded_for(stores, self.kind):
             self.written += 1
-            return
+            return True
         self.failed += 1
         detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
         logger.warning("%s %s not stored: %s", self.kind, label, detail)
+        return False
+
+
+class _Vectors:
+    """벡터를 write.lock 밖에서 만들고, 잠금 안에서는 만들어 둔 것만 쓴다(#1212).
+
+    만들지 못한 벡터는 쓰기를 막지 않는다. 그 행은 벡터 없이 저장하고 수를 센다. 다시 가져오면 채워진다.
+    같은 글의 벡터가 저장돼 있으면 다시 만들지 않는다.
+    """
+
+    def __init__(self, stores: tuple[Any, ...], principal: Any, pack_id: str, lock: Callable[[], Any]) -> None:
+        self._graph, self._docs, sql, self._vector = stores
+        self._principal, self._pack_id, self._lock = principal, pack_id, lock
+        self._generation = read_generation(sql, pack_id)
+        self._texts: dict[str, str] = {}
+        self._streak = 0
+        self._stopped = False
+
+    @contextmanager
+    def locked(self, nodes: Sequence[dict[str, Any]] = (), sources: Sequence[tuple[str, str]] = ()) -> Iterator[None]:
+        """``nodes``와 ``sources``(id와 글)의 벡터를 만든 뒤 write.lock을 잡고 블록을 실행한다."""
+
+        def plan() -> WritePlan:
+            self._texts = dict(sources)
+            for node in nodes:
+                try:
+                    self._texts[node["node_id"]] = planned_node(
+                        self._graph, self._principal, self._pack_id, node, docs=self._docs)[0]
+                except (ValueError, NodeIdentityConflict):
+                    pass  # 쓰기가 거부하고, 그 까닭도 쓰기가 적는다.
+            return WritePlan(self._vector, self._groups(), self._generation)
+
+        with prepared_write("vault import", plan, self._lock):
+            yield
+
+    def _groups(self) -> Iterator[list[str]]:
+        for item_id, text in self._texts.items():
+            if self._stopped:
+                return
+            if not text.strip() or self._stored(item_id, text):
+                continue
+            yield [text]
+            self._streak = 0 if embeddings.ready(self._vector, text) else self._streak + 1
+            if self._streak >= _CHECK_AFTER_FAILURES:
+                yield [_CHECK_TEXT]
+                self._streak, self._stopped = 0, not embeddings.ready(self._vector, _CHECK_TEXT)
+
+    def _stored(self, item_id: str, text: str) -> bool:
+        if not self._vector.available:
+            return False
+        row = self._vector.get_by_id(item_id)
+        return bool(row) and row["document"] == text and (row["metadata"] or {}).get("pack_id") == self._pack_id
+
+    def write(self, item_id: str, put: Callable[[bool], dict[str, Any]]) -> tuple[dict[str, Any], bool]:
+        """``put(벡터도 쓸지)``의 영수증과, 쓴 뒤에 그 행의 벡터가 없는지를 낸다."""
+        text = self._texts.get(item_id)
+        if text is not None and (not text.strip() or self._stored(item_id, text)):
+            return put(False), False
+        receipt = put(text is not None and embeddings.ready(self._vector, text))
+        return receipt, not store_write_succeeded(receipt.get("stores"), "vector")
 
 
 WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
@@ -111,6 +186,7 @@ class NoteRecord:
     tags: list[str]
     wikilinks: list[str]
     folders: list[str]
+    modified_at: int
 
 
 def sha_id(prefix: str, value: str) -> str:
@@ -170,6 +246,7 @@ def normalize_wikilink(link: str) -> str:
 
 def build_note_record(root: Path, path: Path) -> NoteRecord:
     raw = path.read_text(encoding="utf-8", errors="ignore")
+    modified_at = int(path.stat().st_mtime)  # 쓰는 동안에는 파일을 다시 보지 않는다(#342).
     frontmatter, body = parse_frontmatter(raw)
     rel_path = path.relative_to(root).as_posix()
     title = str(frontmatter.get("title") or path.stem)
@@ -196,6 +273,7 @@ def build_note_record(root: Path, path: Path) -> NoteRecord:
         tags=tags,
         wikilinks=[link for link in wikilinks if link],
         folders=folders,
+        modified_at=modified_at,
     )
 
 
@@ -268,31 +346,87 @@ def _collect_notes(vault_root: Path) -> tuple[list[NoteRecord], list[dict[str, s
     return notes, failed
 
 
-def _import_vault_unlocked(vault_root: Path, local_data_dir: Path, notes: list[NoteRecord] | None = None, pack_id: str | None = None) -> dict[str, Any]:
+def _import_vault_unlocked(
+    vault_root: Path, local_data_dir: Path, notes: list[NoteRecord] | None = None, pack_id: str | None = None,
+    lock: Callable[[], Any] = nullcontext,
+) -> dict[str, Any]:
+    """저장소를 열고 가져온다. 쓰는 동안에만 ``lock``을 잡는다. 주지 않으면 호출자가 잠금을 맡는다."""
     settings = get_settings().at_folder(local_data_dir)
     stores: list[Any] = []
     try:
-        for make in (make_graph_store, make_doc_store, make_sql_store):
+        for make in (make_graph_store, make_doc_store, make_sql_store, make_vector_store):
             stores.append(make(settings))
-        return _write_vault(vault_root, stores, notes, pack_id)
+        return _write_vault(vault_root, stores, notes, pack_id, lock)
     finally:
         for store in reversed(stores):  # #985: 거부와 실패로 끝나도 닫는다.
             close_quietly(store, "vault import store")
 
 
-@contextmanager
-def _source_unit(sql: Any, pack_id: str) -> Iterator[None]:
-    """원문 한 건을 쓰는 단위. 단일 파일의 쓰기는 팩을 확인한 작업 단위 안에서만 된다."""
-    shared = getattr(sql, "shared_file", None)
-    if shared is None:
-        yield
-        return
-    with shared_write_unit(sql):
-        shared.validate_pack_writes({pack_id: shared.pack_incarnation(pack_id)})
-        yield
+def _topic(node_id: str, name: str, vault_root: Path, theme: str, **properties: Any) -> dict[str, Any]:
+    return {
+        "space": "concept",
+        "node_type": "Topic",
+        "node_id": node_id,
+        "properties": {
+            "name": name,
+            "source": "obsidian",
+            "workspace_id": vault_workspace_id(vault_root),
+            "workspace_label": vault_root.name,
+            **properties,
+            "viz_theme": theme,
+            "viz_color": theme_color(theme),
+        },
+    }
 
 
-def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | None, pack_id: str | None) -> dict[str, Any]:
+def _note_nodes(note: NoteRecord, vault_root: Path) -> list[dict[str, Any]]:
+    """노트 하나의 문서, 글, 주제 노드."""
+    theme = note_theme(note)
+    text_excerpt = excerpt(note.text)
+    common = {
+        "source": "obsidian",
+        "source_path": note.rel_path,
+        "workspace_label": vault_root.name,
+        "workspace_id": vault_workspace_id(vault_root),
+        "obsidian_rel_path": note.rel_path,
+        "viz_theme": theme,
+        "viz_color": theme_color(theme),
+    }
+    return [
+        {
+            "space": "resource",
+            "node_type": "Document",
+            "node_id": note.note_doc_id,
+            "properties": {
+                "name": note.title,
+                "title": note.title,
+                "summary": text_excerpt[:400],
+                "obsidian_theme": theme,
+                **common,
+            },
+        },
+        {
+            "space": "evidence",
+            "node_type": "TextUnit",
+            "node_id": note.note_text_id,
+            "properties": {
+                "title": note.title,
+                "text": text_excerpt,
+                "char_count": len(note.text),
+                "modified_at": note.modified_at,
+                **common,
+            },
+        },
+        _topic(
+            note.note_topic_id, note.title, vault_root, theme,
+            obsidian_kind="note", obsidian_rel_path=note.rel_path,
+        ),
+    ]
+
+
+def _write_vault(
+    vault_root: Path, stores: list[Any], notes: list[NoteRecord] | None, pack_id: str | None, lock: Callable[[], Any],
+) -> dict[str, Any]:
     # notes=None 분기는 실제 호출자가 없는 죽은 코드다(테스트 편의용 시그니처로
     # 남겨둔다 -- #190 범위 밖). 도달할 경우에 대비해 튜플 언패킹만 안전하게
     # 고치고, 그 경로의 수집 실패는 버려진다(도달 불가능하므로 무해).
@@ -304,8 +438,9 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
     for note in notes:
         note_by_basename[note.path.stem].append(note)
 
-    graph, docs, sql = stores
-    builder = OntologyBuilder(graph, docs, sql)
+    graph, docs, sql, vector = stores
+    builder = OntologyBuilder(graph, docs, sql, vec=vector)
+    hybrid = HybridQuery(vector, graph, doc_store=docs)  # 원문의 벡터를 쓴다. 질의하지 않으므로 색인을 만들지 않는다.
 
     # #148: builder.add_node/add_edge now require a bound principal + pack_id.
     # The caller (import_vault) opens principal_scope around this call, so
@@ -313,12 +448,23 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
     # itself (its direct callers, e.g. tests, are expected to bind their own).
     from opencrab.auth import current_principal
     from opencrab.pack.ownership import resolve_write_pack
-    from opencrab.pack.write_gate import identity_reject_message, source_identity_conflict
 
-    target_pack_id = resolve_write_pack(sql, current_principal(), pack_id)
+    principal = current_principal()
+    with lock():
+        target_pack_id = resolve_write_pack(sql, principal, pack_id)
+    vectors = _Vectors((graph, docs, sql, vector), principal, target_pack_id, lock)
 
     nodes = _WriteTally("node")
     edges = _WriteTally("edge")
+    nodes_without_vector = notes_without_vector = 0
+
+    def add_node(node: dict[str, Any], label: str) -> None:
+        nonlocal nodes_without_vector
+        receipt, missing = vectors.write(
+            node["node_id"], lambda embed: builder.add_node(**node, pack_id=target_pack_id, write_vector=embed))
+        if nodes.record(receipt, label) and missing:
+            nodes_without_vector += 1
+
     failed_items: list[dict[str, str]] = []
     failed_notes: list[dict[str, str]] = []
     edge_props = {
@@ -340,180 +486,66 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
             if target is None and len(note_by_basename.get(Path(link).name, [])) != 1:
                 unresolved_links.add(link)
 
-    for folder_path in sorted(folder_paths):
-        with _isolate_item_error(f"folder:{folder_path}", failed_items, isolate=_WRITE_ISOLATE):
-            name = folder_path.split("/")[-1]
-            nodes.record(
-                builder.add_node(
-                    space="concept",
-                    node_type="Topic",
-                    node_id=folder_topic_id(workspace_id, folder_path),
-                    properties={
-                        "name": name,
-                        "source": "obsidian",
-                        "workspace_id": workspace_id,
-                        "workspace_label": vault_root.name,
-                        "obsidian_path": folder_path,
-                        "viz_theme": topic_theme(folder_path),
-                        "viz_color": theme_color(topic_theme(folder_path)),
-                    },
-                    pack_id=target_pack_id,
-                ),
-                folder_path,
-            )
-            parent = folder_path.rsplit("/", 1)[0] if "/" in folder_path else None
-            if parent:
-                edges.record(
-                    builder.add_edge(
-                        "concept",
-                        folder_topic_id(workspace_id, folder_path),
-                        "part_of",
-                        "concept",
-                        folder_topic_id(workspace_id, parent),
-                        properties=edge_props,
-                        pack_id=target_pack_id,
-                    ),
-                    f"{folder_path}-[part_of]->{parent}",
-                )
-
-    for tag in sorted(tag_names):
-        with _isolate_item_error(f"tag:{tag}", failed_items, isolate=_WRITE_ISOLATE):
-            nodes.record(
-                builder.add_node(
-                    space="concept",
-                    node_type="Topic",
-                    node_id=tag_topic_id(workspace_id, tag),
-                    properties={
-                        "name": tag,
-                        "source": "obsidian",
-                        "workspace_id": workspace_id,
-                        "workspace_label": vault_root.name,
-                        "obsidian_kind": "tag",
-                        "viz_theme": topic_theme(tag),
-                        "viz_color": theme_color(topic_theme(tag)),
-                    },
-                    pack_id=target_pack_id,
-                ),
-                tag,
-            )
-
-    for link in sorted(unresolved_links):
-        with _isolate_item_error(f"link:{link}", failed_items, isolate=_WRITE_ISOLATE):
-            nodes.record(
-                builder.add_node(
-                    space="concept",
-                    node_type="Topic",
-                    node_id=unresolved_link_topic_id(workspace_id, link),
-                    properties={
-                        "name": Path(link).name,
-                        "source": "obsidian",
-                        "workspace_id": workspace_id,
-                        "workspace_label": vault_root.name,
-                        "obsidian_kind": "wikilink_stub",
-                        "obsidian_target": link,
-                        "viz_theme": topic_theme(link),
-                        "viz_color": theme_color(topic_theme(link)),
-                    },
-                    pack_id=target_pack_id,
-                ),
-                link,
-            )
+    # 폴더의 부모는 이름 순서로 앞에 있으므로 part_of 엣지의 끝 노드가 먼저 저장된다.
+    topics: list[tuple[str, str, dict[str, Any], str | None]] = [
+        *((f"folder:{path}", path, _topic(
+            folder_topic_id(workspace_id, path), path.split("/")[-1], vault_root, topic_theme(path),
+            obsidian_path=path,
+        ), path.rsplit("/", 1)[0] if "/" in path else None) for path in sorted(folder_paths)),
+        *((f"tag:{tag}", tag, _topic(
+            tag_topic_id(workspace_id, tag), tag, vault_root, topic_theme(tag), obsidian_kind="tag",
+        ), None) for tag in sorted(tag_names)),
+        *((f"link:{link}", link, _topic(
+            unresolved_link_topic_id(workspace_id, link), Path(link).name, vault_root, topic_theme(link),
+            obsidian_kind="wikilink_stub", obsidian_target=link,
+        ), None) for link in sorted(unresolved_links)),
+    ]
+    for start in range(0, len(topics), _BATCH):
+        batch = topics[start:start + _BATCH]
+        with vectors.locked([node for _, _, node, _ in batch]):
+            for item, label, node, parent in batch:
+                with _isolate_item_error(item, failed_items, isolate=_WRITE_ISOLATE):
+                    add_node(node, label)
+                    if parent:
+                        edges.record(
+                            builder.add_edge(
+                                "concept",
+                                node["node_id"],
+                                "part_of",
+                                "concept",
+                                folder_topic_id(workspace_id, parent),
+                                properties=edge_props,
+                                pack_id=target_pack_id,
+                            ),
+                            f"{label}-[part_of]->{parent}",
+                        )
 
     written: list[NoteRecord] = []
-    for note in notes:
+
+    def write_note(note: NoteRecord, note_nodes: list[dict[str, Any]]) -> None:
+        nonlocal notes_without_vector
         with _isolate_item_error(f"note:{note.rel_path}", failed_notes, isolate=_WRITE_ISOLATE):
-            theme = note_theme(note)
-            color = theme_color(theme)
-            text_excerpt = excerpt(note.text)
-            title = note.title
-            mtime = int(note.path.stat().st_mtime)
-
-            nodes.record(
-                builder.add_node(
-                    space="resource",
-                    node_type="Document",
-                    node_id=note.note_doc_id,
-                    properties={
-                        "name": title,
-                        "title": title,
-                        "source": "obsidian",
-                        "source_path": note.rel_path,
-                        "workspace_label": vault_root.name,
-                        "workspace_id": workspace_id,
-                        "summary": text_excerpt[:400],
-                        "obsidian_rel_path": note.rel_path,
-                        "obsidian_theme": theme,
-                        "viz_theme": theme,
-                        "viz_color": color,
-                    },
-                    pack_id=target_pack_id,
-                ),
-                note.rel_path,
-            )
-
-            nodes.record(
-                builder.add_node(
-                    space="evidence",
-                    node_type="TextUnit",
-                    node_id=note.note_text_id,
-                    properties={
-                        "title": title,
-                        "text": text_excerpt,
-                        "source": "obsidian",
-                        "source_path": note.rel_path,
-                        "workspace_label": vault_root.name,
-                        "workspace_id": workspace_id,
-                        "obsidian_rel_path": note.rel_path,
-                        "char_count": len(note.text),
-                        "modified_at": mtime,
-                        "viz_theme": theme,
-                        "viz_color": color,
-                    },
-                    pack_id=target_pack_id,
-                ),
-                note.rel_path,
-            )
-
-            nodes.record(
-                builder.add_node(
-                    space="concept",
-                    node_type="Topic",
-                    node_id=note.note_topic_id,
-                    properties={
-                        "name": title,
-                        "source": "obsidian",
-                        "workspace_label": vault_root.name,
-                        "workspace_id": workspace_id,
-                        "obsidian_kind": "note",
-                        "obsidian_rel_path": note.rel_path,
-                        "viz_theme": theme,
-                        "viz_color": color,
-                    },
-                    pack_id=target_pack_id,
-                ),
-                note.rel_path,
-            )
+            for node in note_nodes:
+                add_node(node, note.rel_path)
 
             source_id = str(note.path.resolve())
-            conflict = source_identity_conflict(docs, None, source_id=source_id, pack_id=target_pack_id)
-            if conflict is not None:
-                raise ValueError(identity_reject_message("source", source_id, conflict))
-            with _source_unit(sql, target_pack_id):
-                docs.upsert_source(
-                    source_id=source_id,
-                    text=note.text,
-                    metadata={
-                        "pack_id": target_pack_id,
-                        "space": "evidence",  # write_source를 거치지 않는다. 없으면 공간으로 거른 질의에 나오지 않는다.
-                        "source": "obsidian",
-                        "workspace_id": workspace_id,
-                        "workspace_label": vault_root.name,
-                        "relative_path": note.rel_path,
-                        "title": title,
-                        "tags": note.tags,
-                        "wikilinks": note.wikilinks,
-                    },
-                )
+            receipt, missing = vectors.write(source_id, lambda embed: write_source(
+                sql, hybrid, docs, vector, graph=graph, text=note.text, source_id=source_id,
+                metadata={
+                    "source": "obsidian",
+                    "workspace_id": workspace_id,
+                    "workspace_label": vault_root.name,
+                    "relative_path": note.rel_path,
+                    "title": note.title,
+                    "tags": note.tags,
+                    "wikilinks": note.wikilinks,
+                },
+                pack_id=target_pack_id, write_vector=embed,
+            ))
+            if not source_write_confirmed(receipt["stores"]):
+                # 저장소가 쓰지 못하는 상태다. 다음 노트도 같으므로 멈춘다(#190).
+                raise RuntimeError(f"note text not stored: {'; '.join(store_write_failures(receipt['stores']))}")
+            notes_without_vector += missing
 
             edges.record(
                 builder.add_edge(
@@ -571,30 +603,40 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
 
             written.append(note)
 
+    for start in range(0, len(notes), _BATCH):
+        batch_notes = [(note, _note_nodes(note, vault_root)) for note in notes[start:start + _BATCH]]
+        with vectors.locked(
+            [node for _, note_nodes in batch_notes for node in note_nodes],
+            [(str(note.path.resolve()), note.text) for note, _ in batch_notes],
+        ):
+            for note, note_nodes in batch_notes:
+                write_note(note, note_nodes)
+
     # 엣지는 끝 노드가 있어야 저장된다. 뒤에 쓰는 노트로 가는 링크도 있으므로 노트를 모두 쓴 뒤에 쓴다(#1159).
     # 다른 팩이 가진 노트로 가는 링크는 예외가 되므로 링크마다 격리한다.
-    for note in written:
-        for link in note.wikilinks:
-            label = f"{note.rel_path}-[related_to]->{link}"
-            with _isolate_item_error(f"link:{label}", failed_items, isolate=_WRITE_ISOLATE):
-                target = note_by_rel.get(link)
-                if target is None:
-                    basename_matches = note_by_basename.get(Path(link).name, [])
-                    target_topic_id = basename_matches[0].note_topic_id if len(basename_matches) == 1 else unresolved_link_topic_id(workspace_id, link)
-                else:
-                    target_topic_id = target.note_topic_id
-                edges.record(
-                    builder.add_edge(
-                        "concept",
-                        note.note_topic_id,
-                        "related_to",
-                        "concept",
-                        target_topic_id,
-                        properties={**edge_props, "source_path": note.rel_path},
-                        pack_id=target_pack_id,
-                    ),
-                    label,
-                )
+    with vectors.locked():
+        for note in written:
+            for link in note.wikilinks:
+                label = f"{note.rel_path}-[related_to]->{link}"
+                with _isolate_item_error(f"link:{label}", failed_items, isolate=_WRITE_ISOLATE):
+                    target = note_by_rel.get(link)
+                    if target is None:
+                        basename_matches = note_by_basename.get(Path(link).name, [])
+                        target_topic_id = basename_matches[0].note_topic_id if len(basename_matches) == 1 else unresolved_link_topic_id(workspace_id, link)
+                    else:
+                        target_topic_id = target.note_topic_id
+                    edges.record(
+                        builder.add_edge(
+                            "concept",
+                            note.note_topic_id,
+                            "related_to",
+                            "concept",
+                            target_topic_id,
+                            properties={**edge_props, "source_path": note.rel_path},
+                            pack_id=target_pack_id,
+                        ),
+                        label,
+                    )
 
     return {
         "notes": len(notes),
@@ -602,6 +644,8 @@ def _write_vault(vault_root: Path, stores: list[Any], notes: list[NoteRecord] | 
         "edges_written": edges.written,
         "node_write_failures": nodes.failed,
         "edge_write_failures": edges.failed,
+        "notes_without_vector": notes_without_vector,
+        "nodes_without_vector": nodes_without_vector,
         "folder_topics": len(folder_paths),
         "tag_topics": len(tag_names),
         "unresolved_link_topics": len(unresolved_links),
@@ -633,9 +677,9 @@ def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = N
     # as opencrab.cli's write paths) rather than assume one is already bound.
     # The user is the one of the folder that takes the notes (#973).
     principal = require_local_principal(settings)
-    with hold_single_file(settings), write_lock(str(local_data_dir)), principal_scope(principal):
+    with hold_single_file(settings), principal_scope(principal):
         result = _import_vault_unlocked(
-            vault_root, local_data_dir, notes, pack_id=pack_id
+            vault_root, local_data_dir, notes, pack_id=pack_id, lock=lambda: write_lock(str(local_data_dir)),
         )
     result["failed_notes"] = collect_failures + result.get("failed_notes", [])
     result["notes_failed"] = len(result["failed_notes"])
@@ -674,6 +718,14 @@ def main() -> None:
             file=sys.stderr,
         )
 
+    if result["notes_without_vector"] or result["nodes_without_vector"]:
+        print(
+            f"WARNING: {result['notes_without_vector']} note text(s) and {result['nodes_without_vector']} node(s) "
+            "were stored without a vector and are not in semantic search -- "
+            "import the vault again when the embedding server answers",
+            file=sys.stderr,
+        )
+
     # #189 의 부분 실패 종료 코드 계약을 그대로 재사용한다(opencrab/cli.py).
     from opencrab.cli import _exit_if_partial_failure
 
@@ -683,6 +735,8 @@ def main() -> None:
             or result["edge_write_failures"]
             or result["failed_notes"]
             or result["failed_items"]
+            or result["notes_without_vector"]
+            or result["nodes_without_vector"]
         )
     )
 

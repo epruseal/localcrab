@@ -11,8 +11,9 @@ vault 임포트를 중단시켰다. 이 파일은 이슈 #190 설계(3라운드 
   "unverifiable"을 반환해 생긴 ``ValueError``(고정 문구
   "cannot verify existing ownership on this backend" 포함)는 치명(전파).
 - ``OSError``: ``_collect_notes``에서 파일 1건을 못 읽는 것은 항목 국소
-  (격리)이지만, 쓰기 루프 안에서(``upsert_source`` 등) 나는
-  것은 스토어 전체의 쓰기 불가를 뜻하므로 치명(전파).
+  (격리)이지만, 쓰기 루프에서 원문을 저장하지 못한 것은 스토어 전체의
+  쓰기 불가를 뜻하므로 치명(중단)이다. 원문 쓰기는 예외가 아니라 영수증으로
+  알린다(#1212).
 
 ``tests/test_store_receipt_callers.py``의 ``_load_module_from_path``/
 ``_run_import`` 관례를 재사용하되, 이 파일 전용 ``sys.modules`` 이름으로
@@ -28,7 +29,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from opencrab.common.graph_identity import GraphWriteUnavailable, NodeIdentityConflict
+from opencrab.common.graph_identity import (
+    EdgeIdentityConflict,
+    GraphWriteUnavailable,
+    NodeIdentityConflict,
+)
 from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -75,7 +80,9 @@ def _wire_stores(import_mod, monkeypatch, fake_builder):
     docs = MagicMock()
     docs.get_source.return_value = None  # 원문 id를 쓰는 다른 팩이 없다.
     monkeypatch.setattr(import_mod, "make_doc_store", MagicMock(return_value=docs))
-    monkeypatch.setattr(import_mod, "make_sql_store", MagicMock())
+    monkeypatch.setattr(import_mod, "make_sql_store", MagicMock(return_value=MagicMock(shared_file=None)))
+    monkeypatch.setattr(import_mod, "make_vector_store", MagicMock())
+    monkeypatch.setattr(import_mod, "write_source", MagicMock(return_value={"stores": {"documents": "ok"}}))
 
 
 def _run_unlocked(import_mod, tmp_path, notes):
@@ -305,21 +312,38 @@ def test_write_phase_os_error_aborts_entire_run(import_mod, tmp_path, monkeypatc
     fake_builder = MagicMock()
     fake_builder.add_node.return_value = OK_RECEIPT
     fake_builder.add_edge.return_value = OK_RECEIPT
-    monkeypatch.setattr(import_mod, "OntologyBuilder", MagicMock(return_value=fake_builder))
-    monkeypatch.setattr(import_mod, "make_graph_store", MagicMock())
-    monkeypatch.setattr(import_mod, "make_sql_store", MagicMock())
+    _wire_stores(import_mod, monkeypatch, fake_builder)
+    write_source = MagicMock(return_value={"stores": {"graph": "ok", "documents": "error: OSError"}})
+    monkeypatch.setattr(import_mod, "write_source", write_source)
 
-    fake_docs = MagicMock()
-    fake_docs.get_source.return_value = None
-    fake_docs.upsert_source.side_effect = OSError("No space left on device")
-    monkeypatch.setattr(import_mod, "make_doc_store", MagicMock(return_value=fake_docs))
-
-    with pytest.raises(OSError, match="No space left"):
+    with pytest.raises(RuntimeError, match="note text not stored: documents: error: OSError"):
         _run_unlocked(import_mod, tmp_path, notes)
 
-    # 첫 노트에서 스토어 자체가 못 쓰는 상태이므로 두 번째 노트의 upsert_source는
-    # 호출되지 않는다 (즉시 중단).
-    assert fake_docs.upsert_source.call_count == 1
+    # 첫 노트에서 스토어 자체가 못 쓰는 상태이므로 두 번째 노트는 쓰지 않는다 (즉시 중단).
+    assert write_source.call_count == 1
+
+
+def test_an_edge_identity_conflict_isolates_one_note(import_mod, tmp_path, monkeypatch):
+    """엣지의 신원 충돌은 그 노트에만 실패로 남는다(#342)."""
+    notes = [
+        import_mod.build_note_record(tmp_path, _write_note(tmp_path, "a.md")),
+        import_mod.build_note_record(tmp_path, _write_note(tmp_path, "b.md")),
+    ]
+
+    def add_edge(*args, **kwargs):
+        if kwargs["properties"].get("source_path") == "a.md":
+            raise EdgeIdentityConflict("a.md conflicts with a stored edge")
+        return OK_RECEIPT
+
+    fake_builder = MagicMock()
+    fake_builder.add_node.return_value = OK_RECEIPT
+    fake_builder.add_edge.side_effect = add_edge
+    _wire_stores(import_mod, monkeypatch, fake_builder)
+
+    result = _run_unlocked(import_mod, tmp_path, notes)
+
+    assert [item["item"] for item in result["failed_notes"]] == ["note:a.md"]
+    assert result["edges_written"] == 2
 
 
 def test_collect_phase_os_error_is_isolated(import_mod, tmp_path, monkeypatch):
@@ -429,6 +453,8 @@ def test_main_exits_3_when_receipt_and_isolation_failures_combine(import_mod, mo
         "edges_written": 1,
         "node_write_failures": 1,
         "edge_write_failures": 0,
+        "notes_without_vector": 0,
+        "nodes_without_vector": 0,
         "folder_topics": 0,
         "tag_topics": 0,
         "unresolved_link_topics": 0,
@@ -455,6 +481,8 @@ def test_main_exits_cleanly_when_all_succeed(import_mod, monkeypatch, capsys):
         "edges_written": 4,
         "node_write_failures": 0,
         "edge_write_failures": 0,
+        "notes_without_vector": 0,
+        "nodes_without_vector": 0,
         "folder_topics": 0,
         "tag_topics": 0,
         "unresolved_link_topics": 0,
