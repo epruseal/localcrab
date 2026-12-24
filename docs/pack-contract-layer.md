@@ -1812,9 +1812,13 @@ opencrab packs register PACK_ID --apply   # 등록한다
 
 ## 팩의 제목과 설명 (#1119)
 
-**읽는 순서.** 제목은 등록부, `manifest.json`, 앵커 노드의 순서로 처음 있는 값을 쓴다. 등록부의 제목이 비었거나 팩 id와 같으면 제목이 없는 것으로 본다. 모두 없으면 팩 id를 낸다. MCP `content_pack_list`, REST `/api/packs`, CLI `packs list`와 `packs show`가 이 순서를 함께 쓴다. 보이는 제목은 `pack_registry.candidate_titles`가 정한다. `packs list`의 표만 60자에서 자른다.
+**읽는 순서.** 제목은 등록부, `manifest.json`, 앵커 노드의 순서로 처음 있는 값을 쓴다. 어느 자리의 제목이든 비었거나 팩 id와 같으면 제목이 없는 것으로 본다(#1134). 모두 없으면 팩 id를 낸다. MCP `content_pack_list`, REST `/api/packs`, CLI `packs list`와 `packs show`가 이 순서를 함께 쓴다. 보이는 제목은 `pack_registry.candidate_titles`가 정한다. `packs list`의 표만 60자에서 자른다.
 
-목록 검색(`content_pack_list`의 `query`)은 제목과 설명으로 점수를 매긴다. 사람이 쓰는 이름이 제목에 없으면 그 이름으로 물어도 팩을 찾지 못한다. 다른 언어의 이름이나 줄임말로도 찾게 하려면 그 낱말을 설명이나 매니페스트의 `keywords`, `tags`에 적는다. 등록부의 제목이 팩 id인 팩은 id의 낱말도 제목의 낱말로 센다. 그래서 매니페스트나 앵커의 제목으로도, id의 낱말 일부로도 찾는다.
+목록 검색(`content_pack_list`의 `query`)은 제목과 설명으로 점수를 매긴다. 사람이 쓰는 이름이 제목에 없으면 그 이름으로 물어도 팩을 찾지 못한다. 다른 언어의 이름이나 줄임말로도 찾게 하려면 그 낱말을 설명이나 매니페스트의 `keywords`, `tags`에 적는다. 팩 id를 제목으로 보이는 팩과, 등록부나 매니페스트의 제목이 팩 id인 팩은 id의 낱말도 제목의 낱말로 센다. 그래서 매니페스트나 앵커의 제목으로도, id의 낱말 일부로도 찾는다. 다른 팩에서는 id에만 있는 낱말에 설명의 낱말보다 작은 점수를 준다(#1153). 그래서 id의 낱말로 물으면 그 팩이 모두 나오고, 제목이나 설명에 그 낱말이 있는 팩이 앞이다.
+
+한글 낱말은 어느 팩에도 없을 때만 조사를 떼고 찾는다(#1153). "농장을"은 "농장"과 같은 팩을 준다. 볼 수 있는 팩에 "고양이"가 있으면 "고양이"를 "고양"으로 읽지 않는다. 없으면 "고양"이 든 팩이 나올 수 있다. 조사의 목록은 원문 검색의 것(#1063)이다.
+
+**포크.** `pack_fork`에 제목이나 설명을 주지 않으면 원본이 목록에서 보이는 글을 쓴다(#1134). 원본에 제목이 없으면 새 팩의 제목도 비운다. 새 팩은 자기 id로 보인다. 설명도 같다.
 
 **바꾸는 명령.** `opencrab packs set-title`은 등록부 행의 제목과 설명을 바꾼다. 다른 표는 바꾸지 않는다. 단일 SQLite, 다섯 파일과 PostgreSQL에서 같다.
 
@@ -1837,4 +1841,4 @@ opencrab packs set-title PACK_ID --description "" --apply    # 설명을 지운�
 
 `store_in_use`, `store_unavailable`과 로컬 사용자 오류의 뜻은 [등록 절](#등록부-밖-팩-id의-등록-1044)과 같다. 거부와 실패는 종료 코드 1이다.
 
-시험: `pytest tests/test_issue1119_pack_title.py -q`.
+시험: `pytest tests/test_issue1119_pack_title.py tests/test_pack_registry.py -q`.

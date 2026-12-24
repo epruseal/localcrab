@@ -172,6 +172,56 @@ def test_a_pack_without_a_title_shows_its_id(world, anchor, manifest):
     _same(world, A)
 
 
+@pytest.mark.parametrize("anchor", ["Anchor words", "", A])
+def test_a_manifest_title_that_is_the_pack_id_does_not_hide_the_anchor(world, anchor):
+    """#1134: ``assemble-pack-v1``은 제목을 주지 않으면 매니페스트의 제목에 팩 id를 쓴다."""
+    _manifest(world, A)
+    _set_property(world, "title", anchor)
+    world.run("sql", "UPDATE packs SET title = NULL WHERE pack_id = :p", {"p": A})
+    _same(world, anchor or A)
+
+
+def _forked(world: World, new: str, **texts: str) -> tuple[Any, ...]:
+    """A의 포크가 보이는 제목, 등록부의 글과 앵커의 글."""
+    world.open()
+    try:
+        answer = world.call("pack_fork", pack_id=A, new_pack_id=new, **texts)
+        assert answer["status"] == "ok", answer
+        [shown] = [p["title"] for p in world.call("content_pack_list")["packs"] if p["pack_id"] == new]
+        anchor = world.ctx["graph"].pack_anchor_texts([new])[new]
+    finally:
+        world.close()
+    title, description, *_ = _registry(world, new)
+    return shown, (title or "", description or ""), anchor
+
+
+@pytest.mark.parametrize("registry", [A, None])
+def test_a_fork_takes_the_texts_that_the_source_shows(world, registry):
+    """#1134: 등록부에 없는 글은 매니페스트와 앵커의 것을 쓴다."""
+    _set_property(world, "title", "Anchor words")
+    _set_property(world, "description", "anchor text")
+    world.run("sql", "UPDATE packs SET title = :t, description = NULL WHERE pack_id = :p", {"t": registry, "p": A})
+    assert _forked(world, "copy-1") == ("Anchor words", ("Anchor words", "anchor text"), ("Anchor words", "anchor text"))
+    _manifest(world, "Manifest words")
+    assert _forked(world, "copy-2") == ("Manifest words", ("Manifest words", "anchor text"), ("Manifest words", "anchor text"))
+
+
+def test_a_fork_of_a_pack_without_a_title_shows_its_own_id(world):
+    """원본의 id를 제목이나 설명으로 옮기지 않는다."""
+    _manifest(world, A)
+    _set_property(world, "description", "")
+    world.run("sql", "UPDATE packs SET description = NULL WHERE pack_id = :p", {"p": A})
+    assert _forked(world, "copy") == ("copy", ("", ""), ("", ""))
+
+
+def test_a_fork_with_its_own_texts_or_a_named_source_stays_as_it_was(world):
+    """대조군. 준 글이 앞이고, 다음이 등록부의 글이다. 빈 글을 주면 비운다."""
+    world.run("sql", "UPDATE packs SET title = 'Registry words' WHERE pack_id = :p", {"p": A})
+    assert _forked(world, "copy-1") == ("Registry words", ("Registry words", "old words"), ("Registry words", "old words"))
+    given = {"title": "Mine", "description": ""}
+    assert _forked(world, "copy-2", **given) == ("Mine", ("Mine", ""), ("Mine", ""))
+
+
 # ---------------------------------------------------------------------------
 # 바꾸기
 # ---------------------------------------------------------------------------
