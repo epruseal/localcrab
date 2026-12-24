@@ -714,6 +714,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
     and never above the score before it. The first hits of the BM25 and FTS legs over all packs
     that hold a rare name stay in the answer (#1218): they can be in the second half of the
     ranking, because the other words of the question are common. They take the last places.
+    An empty ``own`` gives the first ranking, cut at ``limit`` by the same rule (#1238).
     Contract: docs/ARCHITECTURE.md, "앞세운 팩".
     """
     def score(item: dict[str, Any]) -> float:
@@ -1535,14 +1536,19 @@ class HybridQuery:
         with _prepared_embeddings.reused() if joins else nullcontext() as embed_no_more:
             found = search(pack_ids)
             chosen = _vote(found.items) if prefer_pack else None
-            if joins and chosen is not None:
-                embed_no_more()
-                try:
-                    found = _take_turns(found, search([chosen["pack_id"]]), limit)
-                except ReadError as exc:
-                    if exc.error != _leg_failure.SEARCH_FAILED:
-                        raise
-                    found.warnings.append(_PREFERRED_PACK_FAILED)
+            if joins:
+                own, failed = _Found([], []), []
+                if chosen is not None:
+                    embed_no_more()
+                    try:
+                        own = search([chosen["pack_id"]])
+                    except ReadError as exc:
+                        if exc.error != _leg_failure.SEARCH_FAILED:
+                            raise
+                        failed = [_PREFERRED_PACK_FAILED]
+                # Also without a second ranking: the first search ranked for a wider window than ``limit``.
+                found = _take_turns(found, own, limit)
+                found.warnings += failed
         if not pack_ids:
             return QueryOutcome([], found.warnings)
         outcome = self._shown(

@@ -14,7 +14,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from opencrab.ontology.bm25 import BM25Index
-from opencrab.ontology.query import HybridQuery, QueryResult, _Found, _take_turns
+from opencrab.ontology.leg_failure import LegFailedError
+from opencrab.ontology.query import (
+    _PREFERRED_PACK_FAILED,
+    HybridQuery,
+    QueryResult,
+    _Found,
+    _take_turns,
+)
 from opencrab.ontology.text_cues import RARE_NAME, RARE_NAME_DOCS, is_name, question_names
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
@@ -115,6 +122,37 @@ def test_a_common_top_hit_takes_no_place_before_the_mix(monkeypatch, leg, chosen
     # 한 번만 찾는 질의는 흔한 상위도 지킨다.
     for once in ({"prefer": False}, {"packs": ("a",)}):
         assert _ids(_ask(common, **once)) == [*DECOYS[:9], "gold"]
+
+
+@pytest.mark.parametrize("limit", [4, 9, 10])
+@pytest.mark.parametrize("cause", ["failed", "no pack"])
+def test_a_rare_top_hit_stays_without_a_second_ranking(monkeypatch, limit, cause):
+    """첫 검색은 10칸으로 지킨다. 그 답만 남아도 실제 ``limit`` 안에서 다시 지킨다(#1238)."""
+    hq = _legs(bm25=[("gold", True)])
+    if cause == "no pack":
+        monkeypatch.setattr("opencrab.ontology.query._vote", lambda items: None)
+
+    def failing(leg: Any) -> Any:
+        def call(*args: Any, pack_ids: list[str], **kw: Any) -> Any:
+            if pack_ids == ["a"]:
+                raise LegFailedError("실패")
+            return leg(*args, pack_ids=pack_ids, **kw)
+        return call
+
+    for name in ("_vector_search", "_bm25_search", "_fts_search"):
+        setattr(hq, name, failing(getattr(hq, name)))
+    got = _ask(hq, limit=limit)
+    assert _ids(got) == [*DECOYS[:limit - 1], "gold"] and _fusion(got) == []
+    assert (_PREFERRED_PACK_FAILED in got.warnings) is (cause == "failed")
+    # 한 칸이면 지킬 자리가 없고, 그것을 알린다.
+    assert _fusion(_ask(hq, limit=1)) == ["fusion: 1 leg top hit(s) fall outside the returned results"]
+
+
+def test_the_place_of_the_mark_gives_the_order_of_the_kept_hits():
+    """BM25의 1위에 표시가 없어도 2위가 1위의 차례를 받지 않는다. 지킬 자리는 하나다."""
+    got = _ask(_legs(bm25=[("common", False), ("second", True)], fts=[("first", True)]), limit=2)
+    assert _ids(got) == [DECOYS[0], "first"]
+    assert _fusion(got) == ["fusion: 1 leg top hit(s) fall outside the returned results"]
 
 
 def test_a_top_hit_that_has_no_place_gives_one_line():
