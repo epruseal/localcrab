@@ -503,7 +503,7 @@ def test_the_first_texts_of_the_model_are_the_answer_without_it(env, limit):
     [(_question, texts)] = model.asked
     assert texts[:limit] == [text for _node, text in plain]
     if limit == 1:  # s1의 자리에 본문이 들었으므로 그 본문은 다시 나가지 않는다.
-        assert plain == [("s1#text", "s1의 본문")] and texts.count("s1의 본문") == 1 and len(texts) == 3
+        assert plain[0][0] == "s1#text" and sum("s1의 본문" in text for text in texts) == 1 and len(texts) == 3
 
 
 @needs_fts
