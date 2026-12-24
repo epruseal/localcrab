@@ -148,13 +148,14 @@ def test_a_name_is_rare_up_to_the_limit_and_other_packs_do_not_count(tmp_path, l
 @pytest.mark.parametrize("leg", LEGS)
 @pytest.mark.parametrize(("ask", "want"), [
     ("드문말 측정", []),                      # 한글 낱말은 드물어도 식별자가 아니다
-    ("zx90r에서 측정", ["n000", "n001"]),     # 조사와 붙은 꼴도 같은 이름이다
-    ("zx90r 측정", ["n000"]),
+    ("zx90r에서 측정", ["n003", "n004"]),     # 조사와 붙은 꼴도 같은 이름이다
+    ("zx90r 측정", ["n003"]),
     ("zx90q에서 측정", []),                   # 비슷한 이름은 조각이 같을 뿐이다
     ("측정 x", []),
 ])
 def test_which_hits_get_the_mark(tmp_path, leg, ask, want):
-    marks = _Marks(tmp_path / "s.db", [("a", "zx90r 측정"), ("a", "zx90r에서 측정"), ("a", "드문말 측정"), ("a", "x 측정"), ("a", "측정")])
+    # 이름이 든 문서는 뒤에 적히고 앞 순위로 나온다. 표시는 적힌 차례가 아니라 결과를 따라간다.
+    marks = _Marks(tmp_path / "s.db", [("a", "측정"), ("a", "x 측정"), ("a", "드문말 측정"), ("a", "zx90r 측정"), ("a", "zx90r에서 측정")])
     assert _marked(getattr(marks, leg)(ask)) == want
 
 
@@ -163,6 +164,24 @@ def test_which_hits_get_the_mark(tmp_path, leg, ask, want):
 def test_an_ascii_part_of_a_hangul_word_is_a_name(tmp_path, leg):
     marks = _Marks(tmp_path / "s.db", [("a", "kq 측정"), ("a", "측정")])
     assert _marked(getattr(marks, leg)("kq전자 측정")) == ["n000"]
+
+
+@needs_fts
+@pytest.mark.parametrize("question", ["run_query 측정", "측정"])
+def test_a_name_that_only_the_source_search_finds_stays_in_the_answer(tmp_path, question):
+    """저장소의 원문 검색이 단 표시가 섞은 답까지 간다."""
+    store = LocalSQLDocStore(str(tmp_path / "s.db"))
+    for node in DECOYS:
+        store.upsert_source(node, f"측정 {node}", {"pack_id": "a"})
+    store.upsert_source("gold", "측정 측정 run_query", {"pack_id": "b"})
+    hq = _legs()
+    del hq._fts_search
+    hq._doc_store = store
+    ask = {"pack_ids": ["a", "b"], "limit": 10}
+    assert hq._fts_search(question, None, 10, pack_ids=["a", "b"])[0]["node_id"] == "gold"
+    plain = _ids(hq.query(question, **ask))
+    assert plain.index("gold") >= 5, "앞쪽 절반에 있으면 섞기만으로도 남는다"
+    assert ("gold" in _ids(hq.query(question, prefer_pack=True, **ask))) is (question != "측정")
 
 
 @needs_fts

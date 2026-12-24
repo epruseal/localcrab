@@ -1750,8 +1750,7 @@ class HybridQuery:
             merged, outside = _reserve_leg_tops(merged, place_ids, warn_ids, window)
             if outside:
                 warnings.append(_FUSION_WARNING.format(outside))
-            named = {h.get("node_id") for hits in (bm25_hits, fts_hits) for h in hits[:_LEXICAL_TOP_DEPTH]
-                     if h.get(RARE_NAME)}
+            named = {h.get("node_id") for h in (*bm25_hits, *fts_hits) if h.get(RARE_NAME)}
             tops = [node_id for node_id in place_ids if node_id in named]
         if rerank_cap is not None:
             # A search leg can stop at the same number, so the full list does not tell whether more match.

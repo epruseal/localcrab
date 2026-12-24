@@ -364,7 +364,7 @@ class BM25Index:
             the place of another hit.
         """
         scored, rare = self._scored(query, spaces, pack_ids, exclude_prefix)
-        return [{**self._hit(i, score), **({} if rare.isdisjoint(self._tokens[i]) else {RARE_NAME: True})}
+        return [{**self._hit(i, score), **({RARE_NAME: True} if rare and not rare.isdisjoint(self._tokens[i]) else {})}
                 for i, score in scored[:limit]]
 
     def _scored(
