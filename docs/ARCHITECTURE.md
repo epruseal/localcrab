@@ -951,9 +951,30 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   판은 `versions`에 남긴다. 다른 노드에 접힌 판은 세션을 대표하지 않는다. 그 세션의 다음 판이 자기 칸을 갖는다.
 - `versions`의 항목은 `node_id`와 `score`다. 대부분 같은 글이라 본문을 다시 싣지 않는다. 글은
   `ontology_get_node`로 읽는다. `count`는 `members`와 `versions`를 더한 수다. 접힌 판이 없으면 `versions`가 없다.
-- 대표는 점수가 가장 높은 판이고 가장 새 판이 아닐 수 있다. 저장된 판은 지우지 않고 표시도 쓰지 않는다.
+- 대표는 점수가 가장 높은 판이고 가장 새 판이 아닐 수 있다. 저장된 판은 지우지 않고 표시도 쓰지 않는다. 대표가
+  본문 없는 세션 기록이면 아래 "본문 없는 세션 기록" 절의 규칙으로 본문을 보인다.
 - 접기는 결과의 창을 자르기 전에 한다. 접어서 생긴 칸은 다음 결과가 채운다. 한 세션의 판이 어느 leg의 후보
   상한을 모두 채우면 위 "효과의 범위"와 같이 그 leg는 다른 결과를 더 가져오지 않는다.
+
+### 본문 없는 세션 기록 (#1217)
+
+클라이언트는 세션을 `<id>`의 기록(evidence의 LogEntry. 제목, 프로젝트, 끝난 때)과 `<id>#text`의 본문으로 나눠 저장한다.
+기록의 임베딩 글에는 프로젝트 이름이 있어 그 이름이 든 질의와 가장 가깝지만 답은 본문에 있다. 그래서 돌려줄 결과에
+본문 없는 기록이 있으면 그 자리에 본문 노드를 보인다.
+
+- 본문 없는 기록은 결과에 보일 자기 글이 없는 LogEntry다. `text` 속성이 없거나 빈 글이고, 같은 팩에 같은 id의 증명된
+  원문도 없는 것이다. 자기 글이 있으면 그것을 보인다. 다른 원문이 `node_id`로 기록을 가리켜 찾아진 결과도 그 원문을 보인다.
+- 보일 본문은 접힌 판 가운데 글이 있고 점수가 가장 높은 것이다. 그런 판이 없으면 `derive_text_id(<id>)`의 노드를 읽는다.
+  위 절의 판과 같은 조건(같은 팩, evidence의 TextUnit, `source_id`가 `<id>`)을 보고, 저장된 글이 질의의 `spaces`에
+  맞아야 한다. 다른 결과가 이미 보이는 노드는 되풀이하지 않는다.
+- `node_id`, `text`, `metadata`, `canonical`은 본문 노드의 것이다. 자리, `score`, `raw_score`, `source`는 기록의 것이고
+  순위를 다시 매기지 않는다. 기록은 `versions`의 첫 항목이고 `count`에 든다. 기록과 색인 글이 같아 접혀 있던
+  `members`는 그대로 남는다.
+- `graph_context`와 `arrivals`는 그 결과를 찾은 까닭이므로 기록의 것을 지킨다. 이때 `edge_endpoints`는 기록을 가리킨다.
+  결과 사이의 엣지(#1151)는 기록의 것과 본문 노드의 것을 모두 그 자리의 것으로 본다. 기록의 엣지가 먼저다. 그래서 다른
+  결과의 `graph_context`가 `versions`에 있는 기록의 id를 가리킬 수 있다.
+- 창을 자른 뒤, 응답을 만들기 전에 한다. 앞세운 팩의 결과를 합친 뒤이기도 하다. 후보와 순위를 바꾸지 않으므로 기록을
+  프로젝트 이름이나 세션 id로 찾는 길은 그대로다. 읽지 못한 노드는 바꾸지 않는다.
 
 ### 응답 호환성
 
@@ -970,7 +991,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 ### 재현 명령
 
 ```bash
-.venv/bin/pytest tests/test_query_duplicate_fold.py tests/test_session_versions_1152.py -q
+.venv/bin/pytest tests/test_query_duplicate_fold.py tests/test_session_versions_1152.py tests/test_issue1217_session_text.py -q
 ```
 
 ### 결합 결과의 레그 상위 (#556, #571)
