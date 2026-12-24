@@ -939,7 +939,7 @@ def test_node_index_failure_log_keeps_only_safe_diagnostics(
 
 
 def _assert_unavailable(hq) -> None:
-    # Twice: a search after a checked one must check again (no pass is reused).
+    # Twice: a fault is not kept, and it does not count as a pass (#1235).
     for _ in range(2):
         hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
         assert (hits, warnings) == ([], [nbm.UNAVAILABLE_WARNING])
