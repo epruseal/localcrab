@@ -54,10 +54,10 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
     WHY IN-PROCESS (measured on 0.1.9, 179k×1024d):
     vec0's own KNN/point machinery cannot meet the ≤100ms gate — its bit-KNN
     MATCH scan costs ~336ms (per-row vtab overhead, not popcount), and ANY
-    per-row point access costs ~0.76ms (each read materialises a 4MB vector
-    chunk), so a vec0-native coarse+rerank lands at ~730ms. The in-process
-    cache (bit matrix + int8 matrix ≈ 207MB RAM at 179k×1024d) brings the
-    2-stage query to tens of ms. The cache is built lazily (~3s at the size
+    per-row point access cost ~0.76ms (that file had no ``auto_vacuum``, so
+    each read followed the page chain of a 4MB vector chunk, #1231), so a
+    vec0-native coarse+rerank landed at ~730ms. The in-process cache (bit
+    matrix + int8 matrix ≈ 207MB RAM at 179k×1024d) brings the 2-stage query to tens of ms. The cache is built lazily (~3s at the size
     above, more at a larger corpus — direct shadow-chunk reads; a vtab full
     scan would be ~97s). A full build leaves its quantized rows in a file next
     to the DB. The next process maps that file instead of reading the float
@@ -532,6 +532,17 @@ class SqliteVecStore(_SqliteConnMixin):
     # ------------------------------------------------------------------
     # Connection / lifecycle
     # ------------------------------------------------------------------
+
+    def _configure_empty_file(self, conn: Any) -> None:
+        """Give a new file ``auto_vacuum=INCREMENTAL`` (#1231).
+
+        vec0 keeps 1024 vectors in one value. SQLite finds a place in a large value by the chain of its
+        pages, and each page holds the number of the next one. With this setting the file also has a map of
+        the pages, so SQLite goes along a chain of pages in sequence without a read of each page. The file never shrinks by
+        itself. In a file that has the setting the pragma writes on every open, and in one that does not
+        it does nothing, so only an empty file gets it. docs/migrations.md changes an existing file."""
+        if conn.execute("PRAGMA page_count").fetchone()[0] == 0:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
 
     def _configure_connection(self, conn: Any) -> None:
         """sqlite-vec extension load + cross-process writer tolerance.
@@ -2349,7 +2360,7 @@ class SqliteVecStore(_SqliteConnMixin):
         2. rerank : int8-dequantized cosine over the candidates (RAM),
            keep the top R = max(3n, n+20).
         3. refine : EXACT float cosine + document/metadata for those R rows via
-           vec0 point queries (~0.76ms each → ~23ms at R=30). Returned
+           vec0 point queries (see ``_ann_refine_exact`` for the cost). Returned
            distances are exact — same contract as :meth:`_knn`.
 
         Returns None when the cache failed or changed while the query waited, when
@@ -2596,8 +2607,15 @@ class SqliteVecStore(_SqliteConnMixin):
         self, qvec: list[float], refine_ids: list[str]
     ) -> list[dict[str, Any]]:
         """Stage 3 (refine): EXACT float cosine + document/metadata for the
-        refinement pool via vec0 point queries (~0.76ms each → ~23ms at
-        R=30). Returned distances are exact — same contract as :meth:`_knn`."""
+        refinement pool via vec0 point queries. Returned distances are exact —
+        same contract as :meth:`_knn`.
+
+        A query reads one vector out of a chunk of 1024. In an older file it reads
+        every page of the chunk before the vector too, up to 4MB at 1024 dimensions.
+        A file with ``auto_vacuum=INCREMENTAL`` (a new file, #1231) skips these pages
+        where the pages of the chunk are in sequence. A chunk in scattered free pages
+        costs the same as before. docs/migrations.md section 28 changes an older
+        file. The answers are the same."""
         qser = self._serialize(qvec)
         scored: list[dict[str, Any]] = []
         for nid in refine_ids:

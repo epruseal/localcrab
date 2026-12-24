@@ -214,6 +214,10 @@ class _SqliteConnMixin:
             overridden = type(self)._configure_connection is not _SqliteConnMixin._configure_connection
             shared.acquire(self, self._configure_connection if overridden else None)
 
+    def _configure_empty_file(self, conn: sqlite3.Connection) -> None:
+        """Hook for a store whose own file needs a setting that only an empty file takes. It runs before
+        the WAL pragma, because that pragma writes the first page. No-op by default."""
+
     def _configure_connection(self, conn: sqlite3.Connection) -> None:
         """Hook for subclasses needing extra per-connection setup (e.g.
         SqliteVecStore's extension load + busy_timeout). No-op by default."""
@@ -240,6 +244,7 @@ class _SqliteConnMixin:
             reject_root_of(self._db_path)
         conn = sqlite3.connect(self._db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        self._configure_empty_file(conn)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         self._configure_connection(conn)
