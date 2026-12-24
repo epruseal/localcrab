@@ -1432,7 +1432,7 @@ def query(
     """Run a hybrid query and print results."""
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
-    from opencrab.ontology.query import HybridQuery
+    from opencrab.ontology.query import HybridQuery, query_options
     from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
     from opencrab.services import result_caps
     from opencrab.services.pack_selection import (
@@ -1495,7 +1495,7 @@ def query(
     stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
     vector, graph, docs, sql = stores.vector, stores.graph, stores.doc, stores.sql
     # #1128: also a document store that did not open, so the answer says which steps failed.
-    hybrid = stores.hybrid = HybridQuery(vector, graph, doc_store=docs)
+    hybrid = stores.hybrid = HybridQuery(vector, graph, doc_store=docs, **query_options(cfg))
 
     # #147 §3.11: every CLI command that reads data checks the registry/graph
     # reconciliation, not just the 4 server entry points -- this command

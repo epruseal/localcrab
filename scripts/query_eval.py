@@ -507,7 +507,13 @@ class Legs:
         if self.errors:
             return "leg_error_" + min(self.errors)
         missing = {"vector", "bm25", "fts", *(["graph"] if self.anchors else [])} - set(self.calls)
-        return "leg_missing_" + min(missing) if missing else None
+        if missing:
+            return "leg_missing_" + min(missing)
+        # 서버가 실패한 질의는 재정렬 없는 순위로 답한다. 한 실행에 두 순위를 섞지 않는다(#663).
+        from opencrab.ontology.query import _MODEL_FAILED
+
+        failed = self.outcome is not None and _MODEL_FAILED in self.outcome.warnings
+        return "rerank_error" if failed else None
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -660,7 +666,8 @@ def _settings_of_search() -> dict[str, Any]:
     s = get_settings()
     env = {k: v for k, v in sorted(os.environ.items()) if k.startswith("OPENCRAB_BM25_")}
     return {"embed_model": s.openai_embed_model, "embed_dim": s.embed_dim, "vector_ann": s.vector_ann,
-            "vector_ann_coarse_k": s.vector_ann_coarse_k, "env": env}
+            "vector_ann_coarse_k": s.vector_ann_coarse_k, "env": env,
+            "rerank": {"on": bool(s.rerank_api_base.strip()), "model": s.rerank_model}}
 
 
 def _dispatch(row: dict[str, Any], legs: Legs, limit: int, auto_pack: bool) -> tuple[list[Any], list[str] | None]:

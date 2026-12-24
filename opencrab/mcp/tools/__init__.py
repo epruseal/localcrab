@@ -466,13 +466,14 @@ def _assemble_context(graph, vector, docs, sql, billing_sql, *, only_available: 
     """
     global _context
 
+    from opencrab.config import get_settings
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.ontology.impact import ImpactEngine
-    from opencrab.ontology.query import HybridQuery
+    from opencrab.ontology.query import HybridQuery, query_options
 
     builder = OntologyBuilder(graph, docs, sql, vec=vector)
     impact = ImpactEngine(graph)
-    hybrid = HybridQuery(vector, graph, doc_store=docs)
+    hybrid = HybridQuery(vector, graph, doc_store=docs, **query_options(get_settings()))
 
     # Phase 5: billing hooks
     # issue #105: billing_events gets its own SQLite file in sqlite mode

@@ -39,6 +39,14 @@ ENV_CONTRACT: dict[str, str] = {
     "OPENAI_API_KEY": "외부 전송 결정",
     "EMBED_DIM": "튜너블",
     "OPENAI_TIMEOUT": "튜너블",
+    # #663: 재정렬 서버. 주소가 있으면 질의와 검색된 글이 그 서버로 나간다.
+    "RERANK_API_BASE": "외부 전송 결정",
+    "RERANK_MODEL": "튜너블",
+    "RERANK_API_KEY": "외부 전송 결정",
+    "RERANK_TIMEOUT": "튜너블",
+    "RERANK_MIN_RELEVANCE": "튜너블",
+    # #664: "0"이면 질문의 조문 번호가 결과에 없다는 경고를 내지 않는다.
+    "QUERY_REFERENCE_WARNING": "튜너블",
     # #69: file_lock()/acquire_file_lock() 의 timeout 생략 기본값. write.lock
     # 을 포함해 opencrab/mcp/tools 의 모든 쓰기 도구가 거치는 _write_lock() 이
     # 이 경로를 타므로 serve 도달 경로다.

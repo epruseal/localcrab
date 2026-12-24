@@ -343,6 +343,8 @@ export OPENAI_EMBED_MODEL=text-embedding-kure-v1
 opencrab serve
 ```
 
+**재정렬 서버(선택)**: 교차 인코더 서버(TEI, vLLM, Infinity, llama.cpp)가 있으면 `RERANK_API_BASE`에 적는다. 질의가 앞의 결과 20개를 그 점수로 다시 매긴다. 비우면 쓰지 않는다. 질문과 검색된 글이 그 서버로 나간다. 띄우는 예와 나머지 설정(`RERANK_MODEL`, `RERANK_API_KEY`, `RERANK_TIMEOUT`, `RERANK_MIN_RELEVANCE`)은 [재정렬 서버](docs/issue-663-rerank.md)에 있다.
+
 **다중 원격 엔드포인트(장애 대비)**: `OPENAI_API_BASE`에 콤마로 여러 URL을 나열하면
 순서대로 시도된다. 첫 서버가 죽어도 GGUF(CPU) 폴백으로 내려가기 전에 다음 서버를
 우선 시도한다. 각 엔드포인트는 독립적으로 헬스 TTL을 추적하므로, 죽어 있는 서버
@@ -456,6 +458,8 @@ opencrab serve
 | `POSTGRES_URL` | `postgresql://opencrab:opencrab@localhost:5432/opencrab` | PostgreSQL 접속 문자열(`STORAGE_MODE=pg`) |
 | `LOCALCRAB_ENV_FILE` | `~/.openclaw/localcrab-kure.env` | 표준 환경 파일 경로. 현재 디렉터리 `.env`가 이 파일을 덮는다 |
 | `WRITE_LOCK_TIMEOUT` | `120.0` | 이름 있는 파일 잠금(`write.lock` 포함)을 얻으려고 기다리는 상한(초). 호출자가 대기 시간을 정하지 않을 때의 기본값이다. HTTP MCP 서버의 쓰기는 서버의 줄에서 기다린 시간도 여기서 뺀다 |
+| `RERANK_API_BASE` | _(없음 = 끔)_ | 질의의 앞 결과를 다시 매길 교차 인코더 서버. 나머지 `RERANK_*`와 함께 [재정렬 서버](docs/issue-663-rerank.md)에 설명한다 |
+| `QUERY_REFERENCE_WARNING` | `1` | 질문에 적힌 조문이나 별표의 번호가 결과에 없으면 `warnings`로 알린다. `0`이면 끈다([설명](docs/issue-663-rerank.md)) |
 | `LOG_LEVEL` | `INFO` | `opencrab serve --transport http`와 REST 앱의 로그 수준 |
 | `MCP_HTTP_HOST` | `127.0.0.1` | `serve --transport http`의 기본 바인드 주소(`--host`가 덮는다) |
 | `MCP_HTTP_PORT` | `8765` | `serve --transport http`의 기본 포트(`--port`가 덮는다) |
