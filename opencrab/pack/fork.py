@@ -659,7 +659,8 @@ def plan_fork(
 ) -> Any:
     """The one embedding of a fork, its anchor, for ``prepared_write`` (#331).
 
-    A fork copies the other vectors. The plan reads only the registry. The content
+    A fork copies the other vectors. The plan reads only the registry, the
+    manifest and the anchor of the source, for the title and the description. The content
     checks of the fork run under the lock as before.
     """
     from opencrab.pack.prepared_write import WritePlan, anchor_texts
@@ -676,16 +677,27 @@ def plan_fork(
         return None
     embeddings.expect("pack", dst)
     return WritePlan(vector, anchor_texts(graph, principal, dst, anchor_properties(
-        dst, *_fork_labels(src, title, description), forked_from=src_pack_id,
+        dst, *_fork_labels(src, title, description, graph), forked_from=src_pack_id,
     )))
 
 
-def _fork_labels(src: dict[str, Any], title: str | None, description: str | None) -> tuple[str, str]:
-    """The title and the description on the anchor of a fork."""
-    return (
-        (title if title is not None else src.get("title")) or "",
-        (description if description is not None else src.get("description")) or "",
-    )
+def _fork_labels(src: dict[str, Any], title: str | None, description: str | None, graph: Any) -> tuple[str, str]:
+    """The title and the description of a fork, for its registry row and its anchor (#1134).
+
+    A text that the caller does not give is the one that the lists show for the source. A source that
+    shows its id has no title, and neither has the fork. The fork then shows its own id.
+    """
+    from opencrab.config import get_settings
+    from opencrab.ontology.pack_registry import shown_texts
+    from opencrab.pack.register import TITLE_LIMIT
+
+    if title is None or description is None:
+        # A manifest can hold a text that the registry cannot: a lone surrogate, or a longer title.
+        shown = [text.encode("utf-8", "replace").decode("utf-8")
+                 for text in shown_texts(src, get_settings().local_data_dir, graph)]
+        title = shown[0][:TITLE_LIMIT] if title is None else title
+        description = shown[1] if description is None else description
+    return title, description
 
 
 def _fork_with_snapshot(sql, graph, docs, vector, hybrid, builder, *, principal, src_pack_id,
@@ -1523,6 +1535,8 @@ def _fork_pack_inner(
             retired_alias_dropped, src_pack_id,
         )
 
+    fork_title, fork_description = _fork_labels(src, title, description, graph)
+
     # #844: the preflight reads end here. A snapshot that ended early gave reads from more than one
     # state, so the fork stops before it reserves anything.
     if not snapshot.close():
@@ -1533,8 +1547,6 @@ def _fork_pack_inner(
     # =====================================================================
     sql, graph, docs, vector = original_stores
     owner_id = principal.user_id
-    fork_title = title if title is not None else src.get("title")
-    fork_description = description if description is not None else src.get("description")
     # #844: in a single SQLite store with pack incarnations, the reservation INSERT sets the
     # incarnation that this call chose. Every later write and registry change names it, so none of
     # them acts on a row that another actor made under the same pack_id.
@@ -1949,7 +1961,7 @@ def _fork_pack_inner(
         anchor_receipt = builder.add_node(
             space="resource", node_type="Dataset", node_id=dst_anchor,
             properties=anchor_properties(
-                dst, *_fork_labels(src, title, description), forked_from=src_pack_id,
+                dst, fork_title, fork_description, forked_from=src_pack_id,
             ),
             pack_id=dst, pack_anchor=True, **incarnation_kw,
         )

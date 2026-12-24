@@ -10,6 +10,7 @@ Public API:
     build_candidate_registry(sql_rows, fs_packs)
     load_candidates(sql_rows, local_data_dir, graph)
     candidate_titles(sql_rows, local_data_dir, graph)
+    shown_texts(sql_row, local_data_dir, graph)
 
 The score is deterministic and keyword-based (no LLM). ``auto_pack`` does not use
 it: the search results choose that pack (#1205, ``query._vote``).
@@ -25,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from opencrab.ontology.text_cues import without_particles, words_and_names
+from opencrab.ontology.text_cues import question_words, without_particles, words_and_names
 from opencrab.pack.ownership import registry_title
 
 logger = logging.getLogger(__name__)
@@ -44,8 +45,9 @@ class PackInfo:
     keywords: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
-    # The registry row holds the pack id as the title (#1119). ``title`` is then the one of the manifest
-    # or the anchor, or "". ``score_pack`` still counts the words of the id as title words.
+    # The lists show the pack id as the title, or the first title that the registry and the manifest hold is
+    # the pack id (#1119, #1134). ``title`` is then the one of a later source, or "". ``score_pack`` counts
+    # the words of the id as title words.
     id_is_title: bool = False
 
     @property
@@ -270,55 +272,21 @@ def _phrase_tokens_in_order(phrase_tokens: list[str], question_tokens: list[str]
     return any(question_tokens[start : start + n] == phrase_tokens for start in range(m - n + 1))
 
 
-def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
-    """Deterministic keyword score of one pack against ``question``.
-
-    ``content_pack_list(query=...)`` ranks packs with it, through ``score_packs``.
-    """
-    # content_pack_list cleans lone surrogates before this call. Another caller may not (#91).
-    question = (question or "").encode("utf-8", "replace").decode("utf-8")
-    q_lower = question.lower()
-    if not q_lower:
-        return 0.0, []
-
-    # #400: 게이트 — 질의의 whole 토큰이 팩 어딘가에 리터럴로 존재하는가.
-    # pack_id/title/description/source_label 네 필드는 기존 _tokens()
+def _pack_words(pack: PackInfo, description: bool = True) -> set[str]:
+    """The words of a pack that a word of the question can match (the gate of ``score_pack``)."""
+    # #400: pack_id/title/description/source_label 네 필드는 기존 _tokens()
     # (fragment 포함)와 신규 _whole_tokens()(길이 무관)의 합집합을 쓴다 —
     # _tokens()만으로는 1글자 리터럴 매치가 막히고, _whole_tokens()만으로는
     # "직업분포" 같은 붙여쓴 복합어가 "직업 분포" 공백 질의와 게이트에서 못
     # 만난다. keywords/tags 는 원래부터 자유 텍스트가 아니라 태그이므로
-    # 토큰화하지 않고 원문을 소문자로만 바꿔 그대로 쓴다(변경 없음).
-    q_whole = _whole_tokens(question)
+    # 토큰화하지 않고 원문을 소문자로만 바꿔 그대로 쓴다.
+    texts = (pack.pack_id, pack.title, pack.description if description else "", pack.source_label or "")
+    return set().union(*(_tokens(text) | _whole_tokens(text) for text in texts),
+                       (word.lower() for word in (*pack.keywords, *pack.tags)))
 
-    pack_tokens_all = (
-        _tokens(pack.pack_id) | _whole_tokens(pack.pack_id)
-        | _tokens(pack.title) | _whole_tokens(pack.title)
-        | _tokens(pack.description) | _whole_tokens(pack.description)
-        | {k.lower() for k in pack.keywords}
-        | {t.lower() for t in pack.tags}
-        | (
-            (_tokens(pack.source_label) | _whole_tokens(pack.source_label))
-            if pack.source_label
-            else set()
-        )
-    )
-    gate_open = bool(q_whole & pack_tokens_all)
-    if not gate_open:
-        return 0.0, []
 
-    # #406: 약한 겹침 가점(title/description/keywords/tags) 네 곳의 질의
-    # 집합은 whole-token 중 길이 2 이상만 쓴다. query n-gram 조각은
-    # 애초에 q_whole에 없으므로 "한의학 경락"의 "의학"/"한의"가 무관 팩을
-    # top-1로 밀어 올리지 못한다. 한 글자 token을 이 약한 가점에 넣으면
-    # "고혈압 혈 맥"의 무관 keyword/tag 팩이 작은 token을 합산해 정답을
-    # 밀어낸다. gate와 pack_id/title/source_label의 정확 identity bonus는
-    # q_whole을 그대로 쓰므로 단일 글자 매치를 보존한다. mixed-script whole
-    # token은 길이만 충족하면 이 집합에 남는다.
-    q_long = {token for token in q_whole if len(token) >= 2}
-
-    matched: list[str] = []
-    score = 0.0
-
+def _named_texts(question: str, pack: PackInfo) -> list[tuple[float, str, str]]:
+    """``(points, mark, text)`` of the id, the title and the source label that the question holds whole."""
     # pack_id/source_label 보너스는 순서 보존 연속 부분열 비교를 쓴다(대체
     # 리뷰 PR #405 반례: whole-token 부분집합 비교는 순서를 무시해 순서만
     # 다른 pack_id/source_label 이 정답과 동점이 된다). 질의 쪽 순서열은
@@ -336,22 +304,46 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     # 기능) 세 보너스가 서로 다른 두 방식을 쓰는 것은 통일해야 할 불일치가
     # 아니다.
     q_whole_seq = _ordered_whole_tokens(question)
+    label = pack.source_label or ""
+    return [entry for held, entry in (
+        (_phrase_tokens_in_order(_ordered_whole_tokens(pack.pack_id), q_whole_seq), (100.0, f"pack_id:{pack.pack_id}", pack.pack_id)),
+        (_phrase_at_boundary(pack.title.strip().lower(), question.lower()), (50.0, "title", pack.title)),
+        (_phrase_tokens_in_order(_ordered_whole_tokens(label), q_whole_seq), (30.0, f"source:{label}", label)),
+    ) if held]
 
-    pack_id_seq = _ordered_whole_tokens(pack.pack_id)
-    if pack_id_seq and _phrase_tokens_in_order(pack_id_seq, q_whole_seq):
-        score += 100.0
-        matched.append(f"pack_id:{pack.pack_id}")
 
-    title_lower = pack.title.strip().lower()
-    if title_lower and _phrase_at_boundary(title_lower, q_lower):
-        score += 50.0
-        matched.append("title")
+def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
+    """Deterministic keyword score of one pack against ``question``.
 
-    if pack.source_label:
-        source_seq = _ordered_whole_tokens(pack.source_label)
-        if source_seq and _phrase_tokens_in_order(source_seq, q_whole_seq):
-            score += 30.0
-            matched.append(f"source:{pack.source_label}")
+    ``content_pack_list(query=...)`` ranks packs with it, through ``score_packs``.
+    """
+    # content_pack_list cleans lone surrogates before this call. Another caller may not (#91).
+    question = (question or "").encode("utf-8", "replace").decode("utf-8")
+    q_lower = question.lower()
+    if not q_lower:
+        return 0.0, []
+
+    # #400: 게이트 — 질의의 whole 토큰이 팩 어딘가에 리터럴로 존재하는가.
+    q_whole = _whole_tokens(question)
+    if q_whole.isdisjoint(_pack_words(pack)):
+        return 0.0, []
+
+    # #406: 약한 겹침 가점(title/description/keywords/tags) 네 곳의 질의
+    # 집합은 whole-token 중 길이 2 이상만 쓴다. query n-gram 조각은
+    # 애초에 q_whole에 없으므로 "한의학 경락"의 "의학"/"한의"가 무관 팩을
+    # top-1로 밀어 올리지 못한다. 한 글자 token을 이 약한 가점에 넣으면
+    # "고혈압 혈 맥"의 무관 keyword/tag 팩이 작은 token을 합산해 정답을
+    # 밀어낸다. gate와 pack_id/title/source_label의 정확 identity bonus는
+    # q_whole을 그대로 쓰므로 단일 글자 매치를 보존한다. mixed-script whole
+    # token은 길이만 충족하면 이 집합에 남는다.
+    q_long = {token for token in q_whole if len(token) >= 2}
+
+    matched: list[str] = []
+    score = 0.0
+
+    named = _named_texts(question, pack)
+    score += sum(points for points, _mark, _text in named)
+    matched += [mark for _points, mark, _text in named]
 
     title_tokens = _tokens(pack.title)
     if pack.id_is_title:
@@ -379,6 +371,13 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
         score += 4.0 * len(overlap_tags)
         matched.extend(sorted(overlap_tags))
 
+    # #1153: a word that only the id holds finds the pack, below a word of any other text.
+    counted = set().union(title_tokens, desc_tokens, kw_tokens, tag_tokens, *(_tokens(text) for _points, _mark, text in named))
+    overlap_id = (q_long & _tokens(pack.pack_id)) - counted
+    if overlap_id:
+        score += 1.0 * len(overlap_id)
+        matched.extend(sorted(overlap_id))
+
     # De-duplicate matched keys while preserving order
     seen: set[str] = set()
     unique_matched: list[str] = []
@@ -387,6 +386,29 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
             seen.add(item)
             unique_matched.append(item)
     return score, unique_matched
+
+
+def _known_words(question: str, packs: list[PackInfo]) -> str:
+    """Return ``question`` with the particle off each Hangul word that no pack has as a name (#1153).
+
+    "농장을" becomes "농장" when a pack holds "농장". The longest reading that a pack holds wins. A word in the
+    id, the title, the source label, a keyword or a tag of a pack stays, so "고양이" does not become "고양" next
+    to a pack with that title. A description is prose with particles, so a word that only it holds does not stay.
+    """
+    # A name has one stem. ``score_packs`` takes the particle off it by another rule (#1062).
+    # The words of a pack end at "_", so the words of the question do too.
+    readings = [word.stems if len(word.stems) > 1 else () for word in question_words(question.replace("_", " "))]
+    if not any(readings):
+        return question
+    known = set().union(*map(_pack_words, packs))
+    names = set().union(*(_pack_words(pack, description=False) for pack in packs))
+    each = iter(readings)
+
+    def read(match: re.Match[str]) -> str:
+        word, stems = match.group(), next(each)
+        return word if word.lower() in names else next((stem for stem in stems[1:] if stem.lower() in known), word)
+
+    return re.sub(r"[^\W_]+", read, question)
 
 
 def score_packs(question: str, packs: list[PackInfo]) -> list[tuple[PackInfo, float, list[str]]]:
@@ -398,17 +420,17 @@ def score_packs(question: str, packs: list[PackInfo]) -> list[tuple[PackInfo, fl
     scored without them, and each pack keeps its better score. This does not
     happen when the question names a pack that has such a word in its own name:
     in "AI와 건강" the particle is a part of the title, and a pack "AI" must not win.
+    The question without the particles of its Hangul words (``_known_words``, #1153) is one more reading.
     """
-    scored = [(pack, *score_pack(question, pack)) for pack in packs]
-    joined = {part for token, name in words_and_names(question or "") if name for part in _ordered_whole_tokens(token)[-1:]}
+    question = question or ""
+    asked = [question, _known_words(question, packs)]
+    joined = {part for token, name in words_and_names(question) if name for part in _ordered_whole_tokens(token)[-1:]}
     if joined and not any(
-        key in matched and joined & _whole_tokens(text or "")
-        for pack, _score, matched in scored
-        for key, text in ((f"pack_id:{pack.pack_id}", pack.pack_id), ("title", pack.title),
-                          (f"source:{pack.source_label}", pack.source_label))
+        joined & _whole_tokens(text) for one in asked for pack in packs for _points, _mark, text in _named_texts(one, pack)
     ):
-        bare = without_particles(question)
-        scored = [max(entry, (entry[0], *score_pack(bare, entry[0])), key=lambda e: e[1]) for entry in scored]
+        asked = [*asked, *map(without_particles, asked)]
+    readings = list(dict.fromkeys(asked))
+    scored = [(pack, *max((score_pack(one, pack) for one in readings), key=lambda found: found[0])) for pack in packs]
     return sorted((entry for entry in scored if entry[1] > 0.0), key=lambda e: (-e[1], e[0].pack_id))
 
 
@@ -422,7 +444,7 @@ def build_candidate_registry(
     the returned list -- the SQL ``packs`` table is the read-scope authority
     (#143), so admitting a manifest-only pack here would open a path around
     that scope. ``title``/``description`` come from the SQL row when it has
-    a value (a title equal to the pack_id is none, #1119); the manifest fills
+    a value (a title equal to the pack_id is none, also in the manifest, #1119 and #1134); the manifest fills
     them only when the SQL row does not, since ``pack_publish`` keeps the SQL row current while the
     manifest is a load-time snapshot. Every other field
     (``source_label``, ``source_url``, ``keywords``, ``tags``, ``counts``,
@@ -435,12 +457,14 @@ def build_candidate_registry(
     for row in sql_rows:
         pack_id = row["pack_id"]
         fs = fs_by_id.get(pack_id)
-        title = registry_title(row) or (fs.title.strip() if fs else "")
+        in_row = registry_title(row)
+        in_manifest = registry_title({"pack_id": pack_id, "title": fs.title}) if fs else ""
+        held = (row.get("title"), fs.title if fs else "")
         description = row.get("description") or (fs.description if fs else "") or ""
         registry.append(
             PackInfo(
                 pack_id=pack_id,
-                title=title,
+                title=in_row or in_manifest,
                 description=description,
                 version=fs.version if fs else "",
                 source_label=fs.source_label if fs else None,
@@ -451,7 +475,7 @@ def build_candidate_registry(
                 keywords=list(fs.keywords) if fs else [],
                 tags=list(fs.tags) if fs else [],
                 raw=dict(fs.raw) if fs else {},
-                id_is_title=bool((row.get("title") or "").strip()) and not registry_title(row),
+                id_is_title=not in_row and pack_id in [(title or "").strip() for title in held],
             )
         )
     return registry
@@ -496,7 +520,23 @@ def load_candidates(
     except Exception as exc:  # noqa: BLE001 -- the manifest only enriches the rows (#397)
         logger.error("pack manifest scan failed: %s", exc, exc_info=True)
         fs_packs = []
-    return _fill_from_anchors(build_candidate_registry(sql_rows, fs_packs), graph)
+    packs = _fill_from_anchors(build_candidate_registry(sql_rows, fs_packs), graph)
+    # The anchor can hold the id as the title too. A pack that has no title now shows its id (#1134).
+    titles = [registry_title({"pack_id": pack.pack_id, "title": pack.title}) for pack in packs]
+    return [replace(pack, title=title, id_is_title=pack.id_is_title or not title)
+            for pack, title in zip(packs, titles, strict=True)]
+
+
+def shown_texts(sql_row: dict[str, Any], local_data_dir: str | Path, graph: Any = None) -> tuple[str, str]:
+    """The title and the description that the lists take for one registry row, each "" when no source has it.
+
+    The title is never the pack id (#1134): the caller gives the texts to a pack with another id.
+    """
+    title, description = registry_title(sql_row), sql_row.get("description") or ""
+    if not (title and description):
+        [pack] = load_candidates([sql_row], local_data_dir, graph)
+        title, description = pack.title, pack.description
+    return title, description
 
 
 def candidate_titles(

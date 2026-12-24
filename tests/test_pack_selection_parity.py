@@ -99,8 +99,8 @@ def test_each_kind_of_text_finds_its_pack(world, pack, query):
 def test_the_words_of_an_id_that_is_the_title_still_find_the_pack(world, anchor):
     """등록부의 제목이 id면 id의 낱말 일부로도 찾는다(#1119). 앵커의 제목은 거기에 더해진다."""
     _pack(world, "medical-law-kr", title="medical-law-kr", anchor=anchor)
-    _pack(world, "medical-law-jp", title="Other words")  # 대조군. 제목이 따로 있으면 id의 일부는 세지 않는다.
-    want = [("medical-law-kr", 10.0, ["law", "medical"])]
+    _pack(world, "medical-law-jp", title="Other words")  # 대조군. 제목이 따로 있으면 id의 낱말은 1점이다(#1153).
+    want = [("medical-law-kr", 10.0, ["law", "medical"]), ("medical-law-jp", 2.0, ["law", "medical"])]
     assert _listed(world, "medical law") == want
     found = [p for p, _score, _matched in _listed(world, "의료법 모음")]
     assert found == (["medical-law-kr"] if anchor else [])
