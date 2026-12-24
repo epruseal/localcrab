@@ -507,7 +507,13 @@ class Legs:
         if self.errors:
             return "leg_error_" + min(self.errors)
         missing = {"vector", "bm25", "fts", *(["graph"] if self.anchors else [])} - set(self.calls)
-        return "leg_missing_" + min(missing) if missing else None
+        if missing:
+            return "leg_missing_" + min(missing)
+        # 서버가 실패한 질의는 재정렬 없는 순위로 답한다. 한 실행에 두 순위를 섞지 않는다(#663).
+        from opencrab.ontology.query import _MODEL_FAILED
+
+        failed = self.outcome is not None and _MODEL_FAILED in self.outcome.warnings
+        return "rerank_error" if failed else None
 
 
 def _strings(value: Any) -> Iterator[str]:

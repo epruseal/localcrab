@@ -9,6 +9,7 @@ import json
 import logging
 import sqlite3
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -431,6 +432,18 @@ def test_the_mcp_context_reads_the_settings(env, server, monkeypatch):
     ctx = tools._assemble_context(env.graph, env.vec, env.docs, env.sql, env.sql)
     assert ctx["hybrid"]._rerank_server._url == f"{server.base}/rerank"
     assert ctx["hybrid"].stop_bm25_worker(timeout=10)
+
+
+def test_the_evaluation_refuses_a_question_that_the_server_failed():
+    """실패한 질의의 답은 재정렬 없는 순위다. 평가의 한 실행에 두 순위가 섞이면 안 된다."""
+    from scripts import query_eval
+
+    def problem(warnings: list[str]) -> str | None:
+        seen = SimpleNamespace(errors=[], anchors=False, calls=["vector", "bm25", "fts"],
+                               outcome=SimpleNamespace(warnings=warnings))
+        return query_eval.Legs.problem(seen)
+
+    assert problem([_MODEL_FAILED]) == "rerank_error" and problem([_LOW_RELEVANCE]) is None
 
 
 # ───────────────────── 다른 단계와의 자리 ─────────────────────
