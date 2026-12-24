@@ -30,7 +30,7 @@ from typing import Any
 
 import numpy as np
 
-from opencrab.ontology.text_cues import words_and_names
+from opencrab.ontology.text_cues import RARE_NAME_DOCS, is_name, words_and_names
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
@@ -82,11 +82,15 @@ class Scope:
 
 @dataclass(frozen=True)
 class Hit:
-    """One ranked FTS row. ``pack_id`` is the text pack id of its source."""
+    """One ranked FTS row. ``pack_id`` is the text pack id of its source.
+
+    ``rare_name`` says that the row holds a name of the question that few rows in scope hold (#1218).
+    """
 
     rowid: int
     score: float
     pack_id: str
+    rare_name: bool
 
 
 @dataclass(frozen=True)
@@ -131,6 +135,7 @@ class Ranked:
     scores: np.ndarray
     pack_index: np.ndarray
     packs: tuple[str, ...]
+    rare_name: np.ndarray
 
     def top(self, limit: int) -> list[Hit]:
         """The first ``limit`` rows."""
@@ -138,10 +143,10 @@ class Ranked:
 
     def _hit(self, i: int) -> Hit:
         return Hit(int(self.rowids[i]), float(self.scores[i]),
-                   self.packs[int(self.pack_index[i])])
+                   self.packs[int(self.pack_index[i])], bool(self.rare_name[i]))
 
 
-_EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), ())
+_EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), (), np.zeros(0, bool))
 
 
 class ScopeCache:
@@ -616,7 +621,13 @@ def rank(
             joined_idf = min(phrase_idf, idf(n_scope, len(found[joined][0])))
             best = np.maximum(best, part(joined, JOINED_PHRASE_WEIGHT * joined_idf))
         scores = scores + best
+    rare = np.zeros(len(candidates), dtype=bool)
+    for phrase, joined in quoted:
+        if is_name(phrase[1:-1]):
+            holders = np.unique(np.concatenate([found[form][0] for form in (phrase, joined) if form]))
+            if len(holders) <= RARE_NAME_DOCS:
+                rare |= np.isin(candidates, holders)
     rowids = in_scope.rowids[candidates]
     order = np.lexsort((rowids, -scores))
     return Ranked(rowids[order], scores[order], in_scope.pack_index[candidates][order],
-                  in_scope.packs)
+                  in_scope.packs, rare[order])
