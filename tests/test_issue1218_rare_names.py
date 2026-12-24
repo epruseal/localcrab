@@ -201,6 +201,10 @@ def test_the_forms_of_one_name_count_together(tmp_path, leg):
     """꼴마다 10개 이하여도 이름을 담은 문서가 11개면 드물지 않다."""
     marks = _Marks(tmp_path / "s.db", [("a", f"zx90r에서 측정 {i}") for i in range(6)] + [("a", f"zx90r는 측정 {i}") for i in range(5)])
     assert _marked(getattr(marks, leg)("zx90r에서 zx90r는")) == []
+    # 조사가 겹친 꼴은 질문에 적힌 것만 찾는다. 질문에 둘이 적히면 그 둘도 함께 센다.
+    other = _Marks(tmp_path / "t.db", [("a", f"zx90r까지도 측정 {i}") for i in range(6)] + [("a", f"zx90r부터는 측정 {i}") for i in range(5)])
+    assert len(_marked(getattr(other, leg)("zx90r까지도"))) == 6
+    assert _marked(getattr(other, leg)("zx90r까지도 zx90r부터는")) == []
     # 두 낱말 검색은 질문에 적히지 않은 꼴도 찾아 함께 센다(#1109).
     assert _marked(getattr(marks, leg)("zx90r에서")) == [] == _marked(getattr(marks, leg)("zx90r 측정"))
 

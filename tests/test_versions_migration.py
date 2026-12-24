@@ -416,3 +416,48 @@ def test_it05_it06_it08_it09(tmp_path, monkeypatch):
         assert e.violations() == {}
     finally:
         e.close()
+
+
+def test_a_property_that_repeats_the_place_of_the_node_changes_nothing(env):
+    """#1213: 파일이 노드의 id나 공간을 속성에도 적은 팩의 계획이 적지 않은 팩의 계획과 같다."""
+    def repeats(key):
+        return {**node(key), 'properties': {**node(key)['properties'], 'id': key, 'space': 'resource'}}
+
+    def comparable(report):
+        targets = [{k: v for k, v in target.items() if k != 'legacy_digest'} for target in report['targets']]
+        preserved = {k: v for k, v in report['preserved'].items() if k != 'digest'}
+        return {**report, 'input': None, 'targets': targets, 'preserved': preserved}
+
+    def seed(own=lambda key: {}):
+        env.seed_node('x', props={'text': 'original', 'title': 'x', 'degree': 0, **own('x')})
+        env.seed_node('y', props={'title': 'y', **own('y')})
+
+    item = legacy(env)
+    plain = {'nodes': [node('x'), node('y')]}
+    seed()
+    expected = plan(env, build(env, item, **plain))
+    assert expected['ok'], expected
+    both = {'nodes': [repeats('x'), repeats('y')]}
+    # 노드 문서에는 적재한 파일이 적은 그대로 있다.
+    for own in (lambda key: {}, lambda key: {'id': key, 'space': 'resource'}):
+        seed(own)
+        for rows in (plain, both):
+            assert comparable(plan(env, build(env, item, **rows))) == comparable(expected)
+    for index, name in ((0, 'title'), (1, 'title'), (0, 'id'), (1, 'id')):
+        rows = [repeats('x'), repeats('y')]
+        rows[index]['properties'][name] = 'changed'
+        assert 'preserved_row_changed' in plan(env, build(env, item, nodes=rows))['errors']
+    # 다른 공간의 문서는 그 문서의 공간과 견준다.
+    with shared_write_unit(env.sql):
+        env.shared.validate_pack_writes({PACK: env.shared.pack_incarnation(PACK)})
+        env.shared._uow.requested_pack = PACK
+        props = env.docs.get_node_doc('resource', 'x')['properties']
+        env.docs.upsert_node_doc('concept', 'Document', 'x', {**props, 'space': 'concept'})
+    path = build(env, item, **both)
+    approved = plan(env, path)
+    apply(env, path, approved)
+    assert apply(env, path, approved, restart=True)['committed'] == 0
+    stored = env.graph.get_node('Document', 'x')
+    assert (stored['id'], stored['space'], stored['title']) == ('x', 'resource', 'x') and 'text' not in stored
+    assert env.docs.get_node_doc('resource', 'x')['properties'].keys() == {
+        'name', 'title', 'degree', 'pack_id', 'owner_id'}

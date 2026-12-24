@@ -4,11 +4,14 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from opencrab.ontology.pack_registry import (
     _STOPWORDS,
     PackInfo,
     build_candidate_registry,
     get_pack,
+    load_candidates,
     load_pack_registry,
     score_pack,
     score_packs,
@@ -324,7 +327,7 @@ def test_t400_pack_id_bonus_is_order_sensitive() -> None:
     assert any(m.startswith("pack_id:") for m in matched_exact)
     assert not any(m.startswith("pack_id:") for m in matched_reordered)
     assert score_exact == 100.0
-    assert score_reordered == 0.0
+    assert score_reordered == 3.0  # id의 낱말 셋(#1153)
 
     chosen = score_packs("dog-bites-man", [reordered, exact])[:1]
     assert [pack.pack_id for pack, _score, _matched in chosen] == ["dog-bites-man"]
@@ -482,3 +485,100 @@ def test_build_candidate_registry_enriches_manifest_only_fields(tmp_path: Path) 
     assert registry[0].source_label == "arxiv"
     assert registry[0].keywords == ["kw1", "kw2"]
     assert registry[0].tags == ["tag1"]
+
+
+# ---------------------------------------------------------------------------
+# #1153: id의 낱말과 조사가 붙은 낱말. #1134: 제목이 어디에도 없는 팩.
+# ---------------------------------------------------------------------------
+
+
+def _found(question: str, packs: list[PackInfo]) -> list[tuple[str, float]]:
+    return [(pack.pack_id, score) for pack, score, _matched in score_packs(question, packs)]
+
+
+def test_a_word_of_the_id_finds_every_titled_pack_below_a_title_and_a_description() -> None:
+    packs = [
+        PackInfo(pack_id="harbor-log", title="도선 기록"),
+        PackInfo(pack_id="harbor-tide", title="물때표"),
+        PackInfo(pack_id="by-text", title="crane", description="the harbor"),
+        PackInfo(pack_id="by-title", title="harbor crane"),
+        PackInfo(pack_id="other", title="other"),
+    ]
+    assert _found("harbor", packs) == [("by-title", 5.0), ("by-text", 3.0), ("harbor-log", 1.0), ("harbor-tide", 1.0)]
+    assert score_pack("harbor", packs[0])[1] == ["harbor"]
+
+
+@pytest.mark.parametrize("texts", [{"title": "harbor"}, {"description": "harbor x"}, {"keywords": ["harbor"]}, {"tags": ["harbor"]}])
+def test_a_word_in_the_id_and_in_another_text_counts_once(texts) -> None:
+    assert score_pack("harbor", PackInfo(pack_id="harbor-log", **texts)) == score_pack("harbor", PackInfo(pack_id="log", **texts))
+
+
+def test_a_word_of_a_named_source_label_does_not_count_again_in_the_id() -> None:
+    packs = [PackInfo(pack_id=f"{name}-log", title="기록", source_label="harbor") for name in ("alpha", "harbor")]
+    assert _found("harbor", packs) == [("alpha-log", 30.0), ("harbor-log", 30.0)]
+    # 대조군. 출처의 이름이 다 맞지 않으면 출처는 점수가 없고 id의 낱말만 센다.
+    assert _found("harbor", [PackInfo(pack_id="harbor-log", source_label="harbor office")]) == [("harbor-log", 1.0)]
+
+
+def test_the_word_title_in_an_id_is_not_a_title_that_the_question_names() -> None:
+    """``matched``의 표시 "title"과 같은 낱말이다. 이름 뒤의 조사를 떼는 규칙(#1062)이 이것에 막히지 않는다."""
+    packs = [PackInfo(pack_id="zx90r"), PackInfo(pack_id="title-index", title="ZX90R에서 발생한 오류")]
+    assert _found("ZX90R에서 title", packs)[0] == ("zx90r", 100.0)
+
+
+@pytest.mark.parametrize(("asked", "bare"), [
+    ("사과_농장을", "사과_농장"), ("농장을_기록", "농장_기록"),
+    ("농장을", "농장"), ("농장은 어디", "농장 어디"), ("사과 농장에서 수확", "사과 농장 수확"), ("k2관세를", "k2관세"),
+    ("물류센터로는", "물류센터"), ("고속도로는", "고속도로"), ("기록까지도 농장의", "기록까지도 농장"),
+])
+def test_a_particle_after_a_hangul_word_does_not_change_the_packs(asked, bare) -> None:
+    packs = [PackInfo(pack_id="farm", title="사과 농장"), PackInfo(pack_id="farm-2", description="큰농장 자료"),
+             PackInfo(pack_id="tax", keywords=["k2관세"]), PackInfo(pack_id="goods", title="물류센터"),
+             PackInfo(pack_id="road", title="고속도로"), PackInfo(pack_id="speed", title="고속도 필름")]
+    assert score_packs(asked, packs) == score_packs(bare, packs) != []
+
+
+def test_a_word_with_its_particle_in_a_description_does_not_hide_the_title() -> None:
+    """설명은 문장이라 조사가 붙은 꼴이 흔하다. 제목이나 id에 그 꼴이 있을 때만 그대로 읽는다."""
+    farm, guide = PackInfo(pack_id="farm", title="농장"), PackInfo(pack_id="guide", description="사과 농장을 소개한다")
+    assert _found("농장을", [farm, guide]) == _found("농장", [farm, guide]) == [("farm", 55.0), ("guide", 3.0)]
+    named = PackInfo(pack_id="named", title="농장을 돌보는 법")
+    assert _found("농장을", [farm, guide, named]) == [("named", 5.0), ("guide", 3.0)]
+
+
+def test_each_pack_keeps_the_better_of_the_two_readings() -> None:
+    """네 글자가 넘는 줄기는 설명의 조각이 아니다. 줄기로만 물으면 둘째 팩이 빠진다."""
+    packs = [PackInfo(pack_id="a", title="물류센터"), PackInfo(pack_id="b", description="물류센터는 넓다")]
+    assert _found("물류센터는", packs) == [("a", 55.0), ("b", 3.0)]
+    assert _found("물류센터", packs) == [("a", 55.0)]
+
+
+def test_a_word_that_ends_like_a_particle_stays_when_a_pack_has_it_as_a_name() -> None:
+    cat, city, meeting = (PackInfo(pack_id=f"p{i}", title=title) for i, title in enumerate(("고양이 사전", "고양 안내", "회의 기록")))
+    assert _found("고양이", [cat, city, meeting]) == [("p0", 5.0)]
+    assert _found("회의", [cat, city, meeting]) == [("p2", 5.0)]
+    assert _found("사과", [cat, PackInfo(pack_id="p3", title="사")]) == []  # 한 글자는 줄기가 아니다.
+
+
+def test_every_pack_that_shows_its_id_scores_alike(tmp_path: Path) -> None:
+    ids = [f"alpha{i}-official-prompts" for i in range(6)]
+    _write_manifest(tmp_path, ids[3], {"pack_id": ids[3], "title": f" {ids[3]} "})
+    titled = [(ids[4], "Anchor words"), (ids[5], "Manifest words")]
+    _write_manifest(tmp_path, ids[5], {"pack_id": ids[5], "title": "Manifest words"})
+    rows = [{"pack_id": pack_id, "title": title} for pack_id, title in zip(ids, (None, "", ids[2], None, None, None), strict=True)]
+
+    class Graph:
+        available = True
+
+        def pack_anchor_texts(self, wanted: list[str]) -> dict[str, tuple[str, str]]:
+            texts = {ids[1]: (ids[1], ""), ids[4]: ("Anchor words", "")}
+            return {pack_id: texts[pack_id] for pack_id in wanted if pack_id in texts}
+
+    packs = load_candidates(rows, tmp_path, Graph())
+    assert [(pack.pack_id, pack.title, pack.id_is_title) for pack in packs] == [
+        *((pack_id, "", True) for pack_id in ids[:4]), *((pack_id, title, False) for pack_id, title in titled)]
+    assert _found("official prompts", packs) == [*((pack_id, 10.0) for pack_id in ids[:4]), *((pack_id, 2.0) for pack_id in ids[4:])]
+    # 등록부의 제목이 앞이면 매니페스트의 제목이 id여도 id의 낱말은 제목의 점수를 받지 않는다.
+    assert _found("official prompts", load_candidates([{"pack_id": ids[3], "title": "Human words"}], tmp_path)) == [(ids[3], 2.0)]
+    # 그래프를 읽지 못해도 제목이 없는 팩은 id로 보이고 id로 찾는다.
+    assert [pack.id_is_title for pack in load_candidates(rows, tmp_path)] == [True] * 5 + [False]

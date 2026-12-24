@@ -176,7 +176,7 @@
 
 ## 9. 부수 항목
 
-- `dead` 제외(#567): `select`가 가지치기로 지운 문서를 다시 받지 않음을 지키는 시험을 더한다. 지운 문서의 재수용은 반환 결과를 바꾸지 않고 `admitted` 통계를 늘린다. 시험은 `admitted`를 단언한다. 이 시험이 있는 시험 파일 하나에서 제외를 지운 변이가 실패함을 확인한다.
+- 지운 문서의 제외(#567, 지금은 `seen` 표시 #1215): `select`가 가지치기로 지운 문서를 다시 받지 않음을 지키는 시험을 더한다. 지운 문서의 재수용은 반환 결과를 바꾸지 않고 `admitted` 통계를 늘린다. 시험은 `admitted`를 단언한다. 이 시험이 있는 시험 파일 하나에서 제외를 지운 변이가 실패함을 확인한다.
 - 오라클 대조의 변이: `scripts/search_faults.py`의 DB 대 오라클 대조 두 자리는 `_db_matches_oracle`을 거친다. 이 함수를 직접 부르는 시험을 더한다. 호출 자리 두 곳은 전체 하네스 실행 안에 있어 시험이 그 자리를 직접 부르지 않는다. 함수의 판정 줄(없는 결과, 미커버 경고, 항목과 점수와 순서, 지연 경고의 무시)을 하나씩 망가뜨린 변이에서 시험이 실패한다.
 - 벽시계 의존 단언: `warnings == []`를 단언하는 기존 시험이 예산을 고정한다. 시험 파일마다 지역 고정 장치를 둔다. 전역 고정 장치는 예산 상수를 단언하는 시험(`test_budgets_follow_the_latency_requirement`)과 충돌하므로 쓰지 않는다. 단언 자리가 모의 객체만 거치는 곳(`tests/test_bm25_fingerprint.py`)은 시간에 의존하지 않으므로 고치지 않는다.
 - 경고 키 이름: MCP와 REST 응답의 `spaces_filter_warnings`는 `outcome.warnings` 전체를 싣는다. 이름이 내용과 맞지 않는다. 키를 지우거나 바꾸면 소비자가 깨지므로 새 키 `warnings`가 같은 목록을 싣고 옛 키를 호환용으로 남긴다. 고치는 곳은 `opencrab/mcp/tools/query.py`와 `apps/api/main.py`와 그 시험(`tests/test_mcp_pack_aware.py` 등)이다. 같은 응답의 `pack_filter.warnings`는 한 단계 안쪽 키라 이름이 부딪치지 않는다. 응답 크기 예산(`apply_response_budget`)은 응답 전체를 재므로 같은 목록이 두 번 센다. 경고 목록은 짧고 경고가 예산을 혼자 넘는 시험(`test_query_result_caps.py`의 `n0_warnings`)은 옛 키만 써 그대로 통과한다. 새 키를 쓴 같은 형태의 시험을 더해 같은 오류가 나는지 본다.

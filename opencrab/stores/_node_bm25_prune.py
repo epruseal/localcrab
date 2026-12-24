@@ -38,6 +38,7 @@ RETOK_BASE_US = 50.0     # re-tokenising one document
 RETOK_TOKEN_US = 1.0     # plus one stored token
 SEED_BUDGET_US = 30_000.0
 SEED_MAX = 400
+SEEN_KEYS = 64_000_000   # from this document key on, no array has a place for each key
 
 
 class PruneFallbackError(Exception):
@@ -142,19 +143,53 @@ def _doc_rows(conn: sqlite3.Connection, docs: str, columns: str, keys: list[int]
     )
 
 
+class _Seen:
+    """The document keys that the search took, also those that it dropped (#1215).
+
+    One byte for each key up to the largest one. The index gives the keys in sequence, so the
+    array is small. A lookup in it does not sort, as ``np.isin`` does.
+    """
+
+    def __init__(self) -> None:
+        self.flags = np.zeros(0, dtype=bool)
+        self.keys: np.ndarray | None = None  # In place of ``flags`` when a key has no place there.
+
+    def take(self, keys: np.ndarray) -> np.ndarray:
+        """The mask of the ascending ``keys`` that are new. After the call, no key is new."""
+        if self.keys is None and keys.size and (keys[0] < 0 or keys[-1] >= SEEN_KEYS):
+            self.keys = np.flatnonzero(self.flags)
+        if self.keys is not None:
+            new = ~np.isin(keys, self.keys)
+            self.keys = np.concatenate((self.keys, keys[new]))
+            return new
+        if keys.size and keys[-1] >= self.flags.size:
+            size = min(max(int(keys[-1]) + 1, 2 * self.flags.size), SEEN_KEYS)
+            self.flags = np.concatenate((self.flags, np.zeros(size - self.flags.size, dtype=bool)))
+        new = ~self.flags[keys]
+        self.flags[keys] = True
+        return new
+
+
 class _Candidates:
-    """Column arrays of the candidate documents (design 6.2)."""
+    """Column arrays of the candidate documents (design 6.2).
+
+    ``order`` numbers the documents as they come, so it stays ascending. What a scan reads
+    for a term stays under these numbers and does not follow the changes of the other
+    columns (#1215). A document that comes after the scan is not there: it has no such term.
+    """
 
     def __init__(self) -> None:
         empty = np.zeros(0, dtype=np.int64)
         self.keys = empty
         self.dls = empty
+        self.order = empty
         self.part = np.zeros(0, dtype=np.float64)
         self.exact = np.zeros(0, dtype=np.float64)
         self.has_exact = np.zeros(0, dtype=bool)
-        self.tfs: dict[str, np.ndarray] = {}
-        self.shares: dict[str, np.ndarray] = {}  # name of ``Slots`` -> a row for each place (#1154)
-        self.dead = empty
+        self.count = 0
+        self.tfs: dict[str, tuple[np.ndarray, np.ndarray]] = {}  # term -> (order, tf) without an exact score
+        # name of ``Slots`` -> (place, order, contribution) of each term of the name (#1154)
+        self.shares: dict[str, list[tuple[int, np.ndarray, np.ndarray]]] = {}
 
     def lower(self) -> np.ndarray:
         return np.where(self.has_exact, self.exact, self.part)
@@ -162,23 +197,28 @@ class _Candidates:
     def keep(self, mask: np.ndarray) -> None:
         if mask.all():
             return
-        self.dead = np.concatenate((self.dead, self.keys[~mask]))
-        for name in ("keys", "dls", "part", "exact", "has_exact"):
+        for name in ("keys", "dls", "order", "part", "exact", "has_exact"):
             setattr(self, name, getattr(self, name)[mask])
-        self.tfs = {term: tf[mask] for term, tf in self.tfs.items()}
-        self.shares = {name: share[:, mask] for name, share in self.shares.items()}
 
     def add(self, keys: np.ndarray, dls: np.ndarray) -> None:
         n = keys.size
         self.keys = np.concatenate((self.keys, keys))
         self.dls = np.concatenate((self.dls, dls))
+        self.order = np.concatenate((self.order, np.arange(self.count, self.count + n)))
+        self.count += n
         self.part = np.concatenate((self.part, np.zeros(n)))
         self.exact = np.concatenate((self.exact, np.zeros(n)))
         self.has_exact = np.concatenate((self.has_exact, np.zeros(n, dtype=bool)))
-        self.tfs = {
-            term: np.concatenate((tf, np.zeros(n, dtype=np.int64))) for term, tf in self.tfs.items()
-        }
-        self.shares = {name: np.hstack((share, np.zeros((4, n)))) for name, share in self.shares.items()}
+
+    def tfs_of(self, idx: np.ndarray) -> dict[str, list[int]]:
+        """The tf of each scanned term in the candidates ``idx``, which have no exact score."""
+        order = self.order[idx]
+        return {term: _lookup(*held, order).tolist() for term, held in self.tfs.items()}
+
+
+def _more(place: int, share: np.ndarray, part: np.ndarray) -> np.ndarray:
+    """The share of a place in a name with one more term (``bm25.add_up``)."""
+    return np.maximum(share, part) if place in LARGEST else share + part
 
 
 def select(
@@ -221,9 +261,9 @@ def select(
     # so its rounding error is relative to the value. rho covers it many times.
     rho = 2.0 ** -30 * (len(q_terms) + 32)
     pending = sorted(idf, key=lambda t: (-ub[t], t))
-    scanned: set[str] = set()
     want = set(idf)
     cand = _Candidates()
+    seen = _Seen()
     closed = False
     log = stats if stats is not None else {}
     log.update({"postings": 0, "retokenised": 0, "admitted": 0, "terms": len(pending),
@@ -249,7 +289,8 @@ def select(
         where: dict[int, tuple[str, str]] = {}
         for key, space, node_id in _doc_rows(conn, docs, "space, node_id", keys):
             where[int(key)] = (space, node_id)
-        for j, key in zip(idx, keys):
+        scanned = cand.tfs_of(idx)
+        for i, (j, key) in enumerate(zip(idx, keys)):
             if key not in where:
                 raise PruneFallbackError("docs row")
             row = conn.execute(
@@ -261,8 +302,8 @@ def select(
             if len(terms) != int(cand.dls[j]):
                 raise PruneFallbackError("dl")
             tf_map = Counter(t for t in terms if t in want)
-            for term in scanned:
-                if tf_map.get(term, 0) != int(cand.tfs[term][j]):
+            for term, tfs in scanned.items():
+                if tf_map.get(term, 0) != tfs[i]:
                     raise PruneFallbackError("tf")
             if must_hold is not None and j >= first_new and tf_map.get(must_hold, 0) <= 0:
                 raise PruneFallbackError("match without term")
@@ -271,20 +312,23 @@ def select(
         log["retokenised"] += len(keys)
 
     def add_tf(term: str, tf: np.ndarray) -> None:
-        cand.tfs[term] = tf
         rows = np.flatnonzero((tf > 0) & ~cand.has_exact)
+        order = cand.order[rows]
+        cand.tfs[term] = (order, tf[rows])
         part = _contrib(tf[rows], cand.dls[rows], idf[term], mult[term], avgdl)
         if term not in slots:
             cand.part[rows] += part
             return
         # The lower bound takes only what the share of the name grows by (#1062).
         name, place = slots[term]
-        if name not in cand.shares:
-            cand.shares[name] = np.zeros((4, cand.keys.size))
-        share = cand.shares[name]
-        before = name_share(*share[:, rows], larger=np.maximum)
-        share[place, rows] = np.maximum(share[place, rows], part) if place in LARGEST else share[place, rows] + part
-        cand.part[rows] += name_share(*share[:, rows], larger=np.maximum) - before
+        terms = cand.shares.setdefault(name, [])
+        share = np.zeros((4, rows.size))
+        for at, held, before in terms:
+            share[at] = _more(at, share[at], _lookup(held, before, order))
+        terms.append((place, order, part))
+        old = name_share(*share, larger=np.maximum)
+        share[place] = _more(place, share[place], part)
+        cand.part[rows] += name_share(*share, larger=np.maximum) - old
 
     while pending:
         rest = math.fsum(ub[t] for t in pending)
@@ -308,16 +352,11 @@ def select(
             pending.remove(term)
             p_keys, p_tf = postings(term)
             log["postings"] += 1
-            scanned.add(term)
             add_tf(term, _lookup(p_keys, p_tf, cand.keys))
             continue
         term = pending.pop(0)
         a_keys, a_dl = _match_docs(conn, fts, docs, term, pack_set, spaces, df[term], row_cond=row_cond)
-        new = np.ones(a_keys.size, dtype=bool)
-        if cand.keys.size:
-            new &= ~np.isin(a_keys, cand.keys)
-        if cand.dead.size:
-            new &= ~np.isin(a_keys, cand.dead)
+        new = seen.take(a_keys)
         log["admitted"] += int(new.sum())
         if _retok_cost(a_dl[new]) + _retok_cost(cand.dls[nonexact]) < SCAN_US * scan_cf(term):
             start = cand.keys.size
@@ -325,9 +364,7 @@ def select(
             idx = np.concatenate((nonexact, np.arange(start, cand.keys.size)))
             if idx.size:
                 retokenise(idx, must_hold=term, first_new=start)
-            # Documents taken later cannot hold this term (design 6.4, 1).
-            cand.tfs[term] = np.zeros(cand.keys.size, dtype=np.int64)
-            continue
+            continue  # Documents taken later cannot hold this term (design 6.4, 1).
         p_keys, p_tf = postings(term)
         log["postings"] += 1
         tf_old = _lookup(p_keys, p_tf, cand.keys)
@@ -336,7 +373,6 @@ def select(
         if new_keys.size and not np.all(tf_new > 0):
             raise PruneFallbackError("match outside postings")
         cand.add(new_keys, a_dl[new])
-        scanned.add(term)
         add_tf(term, np.concatenate((tf_old, tf_new)))
 
     if cand.keys.size == 0:
@@ -345,11 +381,12 @@ def select(
     chosen = np.flatnonzero(low >= _kth(low, k) * (1 - 2 * rho))
     log["chosen"] = int(chosen.size)
     scored_idx: list[tuple[float, int]] = []
-    for j in chosen:
+    scanned = cand.tfs_of(chosen)
+    for i, j in enumerate(chosen):
         if cand.has_exact[j]:
             score = float(cand.exact[j])
         else:
-            tf_map = {t: int(tf[j]) for t, tf in cand.tfs.items() if tf[j] > 0}
+            tf_map = {t: tfs[i] for t, tfs in scanned.items() if tfs[i] > 0}
             score = bm25_score(q_terms, tf_map, idf, int(cand.dls[j]), avgdl, slots)
         if score > 0:
             scored_idx.append((score, int(cand.keys[j])))

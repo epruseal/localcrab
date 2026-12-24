@@ -290,13 +290,13 @@ def test_the_second_of_two_different_nodes_with_one_id_is_not_embedded(anchored)
 # --- 포크 -----------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("taken", [False, True])
-def test_pack_fork_embeds_its_anchor_outside_the_lock(anchored, taken):
+@pytest.mark.parametrize(("taken", "texts"), [(False, {"title": "copy"}), (True, {"title": "copy"}), (False, {})])
+def test_pack_fork_embeds_its_anchor_outside_the_lock(anchored, taken, texts):
     assert anchored.mcp("pack_ingest", pack_id=PACK, nodes=NODES)["status"] == "ok"
     if taken:
         create_pack(anchored.sql, create_user(anchored.sql, "other"), f"{PACK}-fork")
     anchored.embedder.calls.clear()
-    out = anchored.mcp("pack_fork", pack_id=PACK, title="copy")
+    out = anchored.mcp("pack_fork", pack_id=PACK, **texts)
     assert out["status"] == "ok" and (out["pack_id"] == f"{PACK}-fork") is not taken, out
     anchored.embedder.assert_outside(1)
     assert _stored_text(anchored, f"dataset:{out['pack_id']}") == anchored.embedder.calls[0][0][0]
