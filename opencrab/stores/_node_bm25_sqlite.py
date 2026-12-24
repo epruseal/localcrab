@@ -844,7 +844,7 @@ def _search(
         return [], warnings
     avgdl = len_scope / n_scope
     idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
-    rare = rare_names(scope_df, forms)
+    rare = rare_names(question, scope_df, forms)
     max_text_chars = _decode_chars(_meta(conn).get("max_text_chars"))
 
     def full_scored() -> list[tuple]:

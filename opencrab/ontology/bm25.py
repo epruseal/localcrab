@@ -22,7 +22,7 @@ from typing import Any
 
 from opencrab.common.provenance import without_object
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
-from opencrab.ontology.text_cues import RARE_NAME, RARE_NAME_DOCS, Form, is_name
+from opencrab.ontology.text_cues import RARE_NAME, RARE_NAME_DOCS, Form, question_names
 from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
@@ -81,21 +81,21 @@ def bm25_idf(n: int, df: int) -> float:
     return math.log((n - df + 0.5) / (df + 0.5) + 1)
 
 
-def rare_names(df: Mapping[str, int], forms: dict[str, Form]) -> set[str]:
-    """The terms of ``df`` that say a rare name of the question (#1218).
+def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> set[str]:
+    """The terms of ``df`` that say a rare name of ``question`` (#1218).
 
     ``df`` counts the documents of the requested packs. The counts of a name and its joined
     forms add up, so a document with two of them counts twice and a name in ``RARE_NAME_DOCS``
     documents or fewer can stay without the mark, but a name in more never gets it. The
-    fragments of a name say nothing here, because a similar name has them too.
+    fragments of a word say nothing here, because a similar word has them too.
     """
-    names: dict[str, list[str]] = {}
+    said: dict[str, list[str]] = {name: [] for name in question_names(question)}
     for term, count in df.items():
         form = forms.get(term)
-        if count > 0 and (form is None or form.joined):
-            names.setdefault(term if form is None else form.name, []).append(term)
-    return {term for name, terms in names.items()
-            if is_name(name) and sum(df[t] for t in terms) <= RARE_NAME_DOCS for term in terms}
+        name = term if form is None else form.name if form.joined else ""
+        if count > 0 and name in said:
+            said[name].append(term)
+    return {term for terms in said.values() if sum(df[t] for t in terms) <= RARE_NAME_DOCS for term in terms}
 
 
 def query_idf(n: int, df: dict[str, int], forms: dict[str, Form]) -> dict[str, float]:
@@ -428,7 +428,7 @@ class BM25Index:
         # Ties keep ascending document position, as the old stable
         # reverse-sort over a position-ordered scan did.
         scores.sort(key=lambda x: (-x[1], x[0]))
-        return scores, rare_names(df, forms)
+        return scores, rare_names(query, df, forms)
 
     def _hit(self, idx: int, score: float) -> dict[str, Any]:
         doc = self._docs[idx]

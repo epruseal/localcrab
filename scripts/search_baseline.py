@@ -1193,10 +1193,11 @@ def _invariants(run_dir: Path, corpus: Path, cap25: int, cap: int, char_budget: 
                 nodes = trim_to_budget(store.list_nodes(limit=limit), max_chars=char_budget)
             return {n["node_id"] for n in nodes}
 
-        # The DB index has no character budget (#541), so the budget binds only the memory index.
         hq = HybridQuery(NoGraph(), NoGraph())
         hq._doc_store = store
-        if stored >= char_budget and hq._node_index_store() is None:
+        if hq._node_index_store() is not None:
+            char_budget = 2**62  # the DB index has no character budget (#541)
+        if stored >= char_budget:
             problems.append("stored properties reach the character budget")
         window25 = window_ids(cap25)
         window = window_ids(cap)

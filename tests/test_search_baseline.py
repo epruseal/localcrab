@@ -75,10 +75,13 @@ def test_the_character_budget_binds_only_the_memory_index(tmp_path, monkeypatch)
         store.upsert_node_doc(doc["space"], doc["node_type"], doc["id"], {"text": doc["text"]})
     store.close()
     line = "stored properties reach the character budget"
-    assert line not in harness._invariants(run_dir, corpus, 10, 10, 1)
+    def problems(budget: int) -> list[str]:
+        return harness._invariants(run_dir, corpus, 10, 10**6, budget)
+
+    assert problems(1) == problems(10**12) and line not in problems(1)
     monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
-    assert line in harness._invariants(run_dir, corpus, 10, 10, 1)
-    assert line not in harness._invariants(run_dir, corpus, 10, 10, 10**12)
+    assert line in problems(1) and "default window does not hold every row" in problems(1)
+    assert line not in problems(10**12)
 
 
 def test_judge_detects_every_planted_defect():

@@ -14,8 +14,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from opencrab.ontology.bm25 import BM25Index
-from opencrab.ontology.query import HybridQuery, QueryResult
-from opencrab.ontology.text_cues import RARE_NAME, RARE_NAME_DOCS, is_name
+from opencrab.ontology.query import HybridQuery, QueryResult, _Found, _take_turns
+from opencrab.ontology.text_cues import RARE_NAME, RARE_NAME_DOCS, is_name, question_names
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
@@ -69,6 +69,29 @@ def test_the_first_two_hits_of_both_legs_stay_and_the_third_does_not():
     assert {"b1", "b2", "f1", "f2"} <= {*_ids(got)} and not {"b3", "f3"} & {*_ids(got)}
 
 
+def test_only_the_mark_of_a_first_or_second_hit_counts():
+    """BM25가 표시 없이 1위로 낸 노드에 FTS가 3위로 표시를 달아도 되살리지 않는다."""
+    got = _ask(_legs(bm25=[("gold", False)], fts=[("f1", False), ("f2", False), ("gold", True)]))
+    assert _ids(got) == _ids(_ask(_legs(bm25=[("gold", False)], fts=[("f1", False), ("f2", False), ("gold", False)])))
+
+
+def _found(*nodes: str, folded: dict[str, str] | None = None, **kw: Any) -> _Found:
+    return _Found([{"node_id": n, "score": 1 - i / 100, **({"_folded_members": [{"node_id": (folded or {})[n]}]} if n in (folded or {}) else {})}
+                   for i, n in enumerate(nodes)], [], **kw)
+
+
+def test_the_window_is_the_rerank_limit_when_that_is_smaller():
+    got = _take_turns(_found("w0", "w1", "w2", "w3", most=4, tops=["w3"]), _found("o0", "o1", "o2", "o3", most=4), 10)
+    assert [i["node_id"] for i in got.items] == ["w0", "o0", "w1", "w3"] and got.warnings == []
+
+
+def test_a_marked_hit_whose_group_is_passed_over_gives_the_line():
+    """고른 팩이 묶음의 다른 노드를 먼저 실으면 그 묶음은 건너뛴다(#1205). 알림 없이 사라지지는 않는다."""
+    got = _take_turns(_found("w0", "gold", folded={"gold": "same"}, tops=["gold"]), _found("same"), 10)
+    assert [i["node_id"] for i in got.items] == ["w0", "same"]
+    assert got.warnings == ["fusion: 1 leg top hit(s) fall outside the returned results"]
+
+
 @pytest.mark.parametrize("leg", ["bm25", "fts"])
 def test_a_top_hit_without_a_rare_name_changes_nothing(leg):
     got = _ask(_legs(**{leg: [("gold", False)]}))
@@ -91,9 +114,16 @@ def test_the_mark_does_not_change_a_query_that_prefers_no_pack():
 
 @pytest.mark.parametrize(("word", "expected"), [
     ("run_query", True), ("zx90", True), ("1234", True), ("ab", True), ("_a", True),
-    ("a", False), ("__", False), ("측정", False), ("lg전자", False), ("café", False), ("", False)])
+    ("a" * 200, True), ("a" * 201, False), ("a", False), ("__", False), ("측정", False), ("lg전자", False), ("café", False), ("", False)])
 def test_what_an_identifier_is(word, expected):
     assert is_name(word) is expected
+
+
+@pytest.mark.parametrize(("question", "names"), [
+    ("Run_Query의 뜻", {"run_query"}), ("ABC-1234에서 측정", {"abc", "1234"}), ("오류 1234", {"1234"}), ("kq전자", {"kq"}),
+    ("zx90q함수", {"zx90q"}), ("2024년 1234오류 90분 10일", set()), ("측정 방법", set())])
+def test_the_identifiers_of_a_question(question, names):
+    assert question_names(question) == names
 
 
 needs_fts = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
@@ -152,11 +182,24 @@ def test_a_name_is_rare_up_to_the_limit_and_other_packs_do_not_count(tmp_path, l
     ("zx90r 측정", ["n003"]),
     ("zx90q에서 측정", []),                   # 비슷한 이름은 조각이 같을 뿐이다
     ("측정 x", []),
+    # 한글과 붙은 낱말을 나눈 조각("zx", "023")은 질문의 낱말이 아니다.
+    ("zx90q함수 측정", []), ("2023년 측정", []),
 ])
 def test_which_hits_get_the_mark(tmp_path, leg, ask, want):
     # 이름이 든 문서는 뒤에 적히고 앞 순위로 나온다. 표시는 적힌 차례가 아니라 결과를 따라간다.
-    marks = _Marks(tmp_path / "s.db", [("a", "측정"), ("a", "x 측정"), ("a", "드문말 측정"), ("a", "zx90r 측정"), ("a", "zx90r에서 측정")])
+    marks = _Marks(tmp_path / "s.db", [("a", "측정"), ("a", "x 측정"), ("a", "드문말 측정"), ("a", "zx90r 측정"), ("a", "zx90r에서 측정"),
+                                       ("a", "1023개 측정")])
     assert _marked(getattr(marks, leg)(ask)) == want
+
+
+@needs_fts
+@pytest.mark.parametrize("leg", LEGS)
+def test_the_forms_of_one_name_count_together(tmp_path, leg):
+    """꼴마다 10개 이하여도 이름을 담은 문서가 11개면 드물지 않다."""
+    marks = _Marks(tmp_path / "s.db", [("a", f"zx90r에서 측정 {i}") for i in range(6)] + [("a", f"zx90r는 측정 {i}") for i in range(5)])
+    assert _marked(getattr(marks, leg)("zx90r에서 zx90r는")) == []
+    # 원문 검색은 질문에 적힌 꼴만 찾아 6개로 센다. 노드 검색은 흔한 조사가 붙은 꼴도 찾아 11개로 센다.
+    assert len(_marked(getattr(marks, leg)("zx90r에서"))) == (6 if leg == "fts" else 0)
 
 
 @needs_fts

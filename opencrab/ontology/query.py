@@ -699,7 +699,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
     The two give one result each in turn, and the ranking over all packs starts. A result
     that is already in the list, also as a folded one, is passed over for the next one of the
     same ranking. So the first place stays, and the first half of both rankings is in the
-    answer. A sum of ``1 / (60 + rank)`` does not do this: a tenth place in both rankings is
+    answer, but for the places that the kept hits below take. A sum of ``1 / (60 + rank)`` does not do this: a tenth place in both rankings is
     above a first place in one. The score of a result is the higher one of its two scores,
     and never above the score before it. The first hits of the BM25 and FTS legs over all packs
     that hold a rare name stay in the answer (#1218): they can be in the second half of the
@@ -733,10 +733,10 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
         top = min(top, max([score(item), *(best[node_id] for node_id in ids)]))
         out.items.append({**item, "score": top, "rerank_score": top})  # the reader of an item takes a zero for a missing score
         out.parts.update({node_id: found.parts[node_id] for node_id in ids if node_id in found.parts})
-    ranked, outside = _reserve_leg_tops(out.items, whole.tops, [], most)
-    out.items = ranked[:most]
-    if outside:
-        out.warnings.append(_FUSION_WARNING.format(outside))
+    out.items = _reserve_leg_tops(out.items, whole.tops, [], most)[0][:most]
+    # A group that was passed over is not in the list at all, so the count comes from the answer.
+    if lost := len({*whole.tops} - {node_id for item in out.items for node_id in _held_ids(item)}):
+        out.warnings.append(_FUSION_WARNING.format(lost))
     return out
 
 
@@ -1750,7 +1750,8 @@ class HybridQuery:
             merged, outside = _reserve_leg_tops(merged, place_ids, warn_ids, window)
             if outside:
                 warnings.append(_FUSION_WARNING.format(outside))
-            named = {h.get("node_id") for h in (*bm25_hits, *fts_hits) if h.get(RARE_NAME)}
+            named = {h.get("node_id") for hits in (bm25_hits, fts_hits) for h in hits[:_LEXICAL_TOP_DEPTH]
+                     if h.get(RARE_NAME)}
             tops = [node_id for node_id in place_ids if node_id in named]
         if rerank_cap is not None:
             # A search leg can stop at the same number, so the full list does not tell whether more match.

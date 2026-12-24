@@ -622,11 +622,14 @@ def rank(
             best = np.maximum(best, part(joined, JOINED_PHRASE_WEIGHT * joined_idf))
         scores = scores + best
     rare = np.zeros(len(candidates), dtype=bool)
+    said: dict[str, list[np.ndarray]] = {}  # the rows of each name, in all the forms that the question has
     for phrase, joined in quoted:
         if is_name(phrase[1:-1]):
-            holders = np.unique(np.concatenate([found[form][0] for form in (phrase, joined) if form]))
-            if len(holders) <= RARE_NAME_DOCS:
-                rare |= np.isin(candidates, holders)
+            said.setdefault(phrase.lower(), []).extend(found[form][0] for form in (phrase, joined) if form)
+    for rows in said.values():
+        holders = np.unique(np.concatenate(rows))
+        if len(holders) <= RARE_NAME_DOCS:
+            rare |= np.isin(candidates, holders)
     rowids = in_scope.rowids[candidates]
     order = np.lexsort((rowids, -scores))
     return Ranked(rowids[order], scores[order], in_scope.pack_index[candidates][order],
