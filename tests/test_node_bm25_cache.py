@@ -17,6 +17,7 @@ import pytest
 
 from opencrab.stores import _node_bm25_cache as cmod
 from opencrab.stores import _node_bm25_prune as prune
+from opencrab.stores import _node_bm25_scope as scope_mod
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests.test_node_bm25_prune import (
@@ -781,6 +782,7 @@ def test_a_term_is_cached_only_above_the_full_scan_bound(tmp_path, monkeypatch, 
     cache = store._bm25_cache
     monkeypatch.setattr(prune, "eligible", lambda *_args: True)
     monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 150)
+    monkeypatch.setattr(scope_mod, "WIDE_PART", 10**9)  # The documents of a narrow scope are kept at every bound (#1215).
     for _ in range(2):
         _search(store, "qxrare", ["pa"], limit=10)
     # #781: the scope values have their own counts (tests/test_bm25_scope_stats.py).
@@ -817,6 +819,7 @@ def test_a_pruned_search_falls_back_with_a_warm_cache(tmp_path, monkeypatch, low
     def broken(*a, **k):
         raise prune.PruneFallbackError("forced")
 
+    monkeypatch.setattr(scope_mod, "WIDE_PART", 10**9)  # The fault is in the joined read (#1215).
     monkeypatch.setattr(prune, "_match_docs", broken)
     caplog.set_level(logging.WARNING)
     got, _ = _search(store, q, ["pa"], limit=10)
@@ -824,7 +827,9 @@ def test_a_pruned_search_falls_back_with_a_warm_cache(tmp_path, monkeypatch, low
     assert _shape(got) == _shape(want) == _shape(_oracle(store, q, ["pa"], limit=10))
 
 
-def test_cached_arrays_cannot_be_changed_by_the_search(tmp_path, lowered):
+@pytest.mark.parametrize("wide_part", [1, 10**9], ids=["arrays", "joined"])
+def test_cached_arrays_cannot_be_changed_by_the_search(tmp_path, monkeypatch, lowered, wide_part):
+    monkeypatch.setattr(scope_mod, "WIDE_PART", wide_part)
     store = _store(tmp_path)
     _skewed(store)
     q = "qxrare alpha beta gamma"
@@ -832,8 +837,8 @@ def test_cached_arrays_cannot_be_changed_by_the_search(tmp_path, lowered):
         _search(store, q, ["pa"], limit=10)
     gen = store._bm25_cache._gen
     assert gen.postings
-    for keys, tf in gen.postings.values():
-        assert not keys.flags.writeable and not tf.flags.writeable
+    assert any(name[0] == "scope" for name in gen.postings) == (wide_part == 1)
+    assert not any(array.flags.writeable for arrays in gen.postings.values() for array in arrays)
 
 
 # -- #851, #755: an open cursor on the store connection -------------------------------------
