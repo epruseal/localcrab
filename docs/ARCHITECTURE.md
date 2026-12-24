@@ -1062,6 +1062,8 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - 두 끝과 엣지가 팩 범위 안에 있고, `spaces`를 주면 두 끝이 그 공간 안에 있어야 한다. `find_neighbors`가 이웃 노드와 엣지에
   거는 검사(SQL 조건과 읽은 값의 검사)를 두 끝에 그대로 건다.
 - 결과마다 엣지 하나다. 아직 다른 결과가 보여 주지 않은 엣지, 가중치가 큰 관계, 순위가 높은 상대의 차례로 고른다.
+  가중치는 `query.py`의 `_EDGE_WEIGHTS`다. 그래프 확장이 이웃의 점수에도 쓰지만, 재정렬은 그 점수가 아니라 저장소가 준 차례를
+  쓴다. 그래서 가중치가 이웃의 순위를 바꾸는 것은 재정렬을 끈(`use_rerank=false`) 질의뿐이다(#1221).
 - 그 노드와 이 질의의 다른 결과를 잇는 엣지가 더 있으면 그 수를 `more_edges`에 적는다. 그래프 확장이 만든 `graph_context`에도 적는다. 그래서
   어느 결과도 보여 주지 않은 엣지가 있으면 두 끝의 결과가 모두 수로 알린다. 나머지는 `ontology_list_edges`로 읽는다.
 - 칸은 그래프 확장의 것과 같다. `anchor_id`는 엣지의 다른 끝이고 `depth`는 1이다. 방향은 `edge_endpoints`에 있다.
