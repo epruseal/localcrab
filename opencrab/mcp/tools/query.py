@@ -182,6 +182,10 @@ logger = logging.getLogger(__name__)
         "query. null means that no edge to another result was found. It does not mean that the "
         "node has no relations: read them with ontology_list_edges. A version result (vrev:) "
         "takes no part in this. (#1151) "
+        "A session record without a text (LogEntry) gives its place to the stored text of the "
+        "session. node_id is then the text node, the score is the one of the record, and the "
+        "record is in metadata.folded_duplicates.versions. graph_context can still name the "
+        "record, because its edge led to the result. (#1217) "
         "A result whose node is a Claim has metadata.status when the claim is validated, "
         "promoted or rejected. A Claim without it is a candidate. When only the source text of "
         "a claim matched, the result has no status: read the node. The status does not change "
@@ -265,7 +269,8 @@ def ontology_query(
     Pipeline: vector similarity → BM25 keyword → graph expansion → RRF
     reranking. Results of one pack with the same stored bodies, or with
     versions of one session's text, can be folded into one result;
-    ``metadata.folded_duplicates`` keeps the others. The rules and the
+    ``metadata.folded_duplicates`` keeps the others. A session record without
+    a text shows the text of its session (#1217). The rules and the
     exceptions are in docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기". The
     caller's readable packs limit the results. No other access filter runs (#1083).
 

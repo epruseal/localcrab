@@ -40,12 +40,14 @@ from opencrab.ontology import bm25 as _bm25_mod
 from opencrab.ontology import claim_status as _claim_status
 from opencrab.ontology import leg_failure as _leg_failure
 from opencrab.ontology import result_text as _result_text
+from opencrab.ontology.builder import node_vector_metadata
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.reranker import _RRF_K
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
+from opencrab.ontology.text_cues import RARE_NAME
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
-from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, text_id_source
+from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, derive_text_id, text_id_source
 from opencrab.pack.write_gate import public_properties
 from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_ID
 from opencrab.stores import _prepared_embeddings
@@ -412,10 +414,15 @@ _FOLDED_MEMBERS = "_folded_members"
 # #1152: the session that a version of its text belongs to, and the versions a result folds.
 _FOLD_SESSION = "_fold_session"
 _FOLDED_VERSIONS = "_folded_versions"
+# #1217: what the place in the ranking gave to an item. It stays when the text of a session takes the place.
+_PLACE_KEYS = frozenset({"source", "score", "rerank_score", "raw_score", _FOLDED_MEMBERS})
+# #1217: the item of the session record whose place the text took.
+_RECORD = "_session_record"
 # #571: This constant sets how many hits of each lexical leg (BM25, FTS) the
 # query passes to _reserve_leg_tops as candidates. The contract is in
 # docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
 _LEXICAL_TOP_DEPTH = 2
+_FUSION_WARNING = "fusion: {} leg top hit(s) fall outside the returned results"
 _FOLD_METADATA_KEY = "folded_duplicates"
 _PRIVATE_PROVENANCE = "_query_provenance"
 _PRIVATE_PROVENANCE_INVALIDATED = "_query_provenance_invalidated"
@@ -659,6 +666,7 @@ class _Found:
     parts: dict[str, Any] = field(default_factory=dict)       # node_id -> the stored pieces that the legs found
     arrivals: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     most: int | None = None                                   # the rerank cap
+    tops: list[str] = field(default_factory=list)             # the lexical top hits that hold a rare name (#1218)
 
 
 def _held(item: dict[str, Any]) -> list[dict[str, Any]]:
@@ -696,9 +704,12 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
     The two give one result each in turn, and the ranking over all packs starts. A result
     that is already in the list, also as a folded one, is passed over for the next one of the
     same ranking. So the first place stays, and the first half of both rankings is in the
-    answer. A sum of ``1 / (60 + rank)`` does not do this: a tenth place in both rankings is
+    answer, but for the places that the kept hits below take. A sum of ``1 / (60 + rank)`` does not do this: a tenth place in both rankings is
     above a first place in one. The score of a result is the higher one of its two scores,
-    and never above the score before it. Contract: docs/ARCHITECTURE.md, "앞세운 팩".
+    and never above the score before it. The first hits of the BM25 and FTS legs over all packs
+    that hold a rare name stay in the answer (#1218): they can be in the second half of the
+    ranking, because the other words of the question are common. They take the last places.
+    Contract: docs/ARCHITECTURE.md, "앞세운 팩".
     """
     def score(item: dict[str, Any]) -> float:
         return item.get("rerank_score") or item.get("score") or 0.0
@@ -716,7 +727,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
     taken: set[str] = set()
     top = math.inf
     turns = [(whole, iter(whole.items)), (own, iter(own.items))]
-    while turns and len(out.items) < most:
+    while turns and (whole.tops or len(out.items) < most):
         found, rest = turn = turns.pop(0)
         item = next((each for each in rest if not _held_ids(each) & taken), None)
         if item is None:
@@ -727,6 +738,10 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
         top = min(top, max([score(item), *(best[node_id] for node_id in ids)]))
         out.items.append({**item, "score": top, "rerank_score": top})  # the reader of an item takes a zero for a missing score
         out.parts.update({node_id: found.parts[node_id] for node_id in ids if node_id in found.parts})
+    out.items = _reserve_leg_tops(out.items, whole.tops, [], most)[0][:most]
+    # A group that was passed over is not in the list at all, so the count comes from the answer.
+    if lost := len({*whole.tops} - {node_id for item in out.items for node_id in _held_ids(item)}):
+        out.warnings.append(_FUSION_WARNING.format(lost))
     return out
 
 
@@ -1718,6 +1733,7 @@ class HybridQuery:
 
         # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
         # Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
+        tops: list[str] = []
         if limit >= 1:
             window = limit if rerank_cap is None else min(limit, rerank_cap)
             place_ids: list[str] = []
@@ -1738,15 +1754,16 @@ class HybridQuery:
                         target.append(node_id)
             merged, outside = _reserve_leg_tops(merged, place_ids, warn_ids, window)
             if outside:
-                warnings.append(
-                    f"fusion: {outside} leg top hit(s) fall outside the returned results"
-                )
+                warnings.append(_FUSION_WARNING.format(outside))
+            named = {h.get("node_id") for hits in (bm25_hits, fts_hits) for h in hits[:_LEXICAL_TOP_DEPTH]
+                     if h.get(RARE_NAME)}
+            tops = [node_id for node_id in place_ids if node_id in named]
         if rerank_cap is not None:
             # A search leg can stop at the same number, so the full list does not tell whether more match.
             if limit > rerank_cap and len(merged) >= rerank_cap:
                 warnings.append(f"limit: a query with reranking returns at most {rerank_cap} results; more can match")
             merged = merged[:rerank_cap]
-        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap)
+        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap, tops)
 
     def _shown(
         self,
@@ -1761,19 +1778,21 @@ class HybridQuery:
         proof_packs: set[str],
     ) -> QueryOutcome:
         """The first ``limit`` ranked items as results. See ``query`` for the parameters."""
-        merged, warnings = found.items, found.warnings
-        parts_by_node, arrivals_by_node = found.parts, found.arrivals
+        # Two steps can need the same node, so each node is read once.
+        read_shown = functools.cache(lambda node_id: self._read_node(node_id, pack_ids))
+        # First of all: the steps below use the id of the shown node.
+        merged = self._with_session_texts(found, limit, read_shown, source_rows, proof_packs, spaces)
+        warnings, parts_by_node, arrivals_by_node = found.warnings, found.parts, found.arrivals
 
         # #810 HS1 (design 8.2): one version block per revision result of the returned
         # window, folded members included. The cost is bound by the returned results.
         blocks: dict[str, dict[str, Any]] = {}
         if version is not None and version.present:
-            shown = merged[:limit] if limit >= 0 else merged
-            ids = [item.get("node_id") for item in shown]
-            ids += [m.get("node_id") for item in shown for m in (item.get(_FOLDED_MEMBERS) or [])]
+            ids = [item.get("node_id") for item in merged]
+            ids += [m.get("node_id") for item in merged for m in (item.get(_FOLDED_MEMBERS) or [])]
             blocks = version.blocks(i for i in ids if is_revision(i))
 
-        links = self._result_links(merged[:limit], pack_ids, spaces, warnings)
+        links = self._result_links(merged, pack_ids, spaces, warnings)
 
         unread: set[str] = set()  # The revisions whose node gave no answer about its origin.
 
@@ -1801,7 +1820,7 @@ class HybridQuery:
             parts = parts_by_node.get(node_id) if node_id else None
             node_props: dict[str, Any] | None = None
             revision = node_id in blocks
-            read_node = functools.cache(lambda: self._read_node(node_id, pack_ids))
+            read_node = functools.partial(read_shown, node_id)
             if parts is not None and parts.from_node:
                 if not parts.bodies:
                     parts = _with_own_source(
@@ -1857,7 +1876,9 @@ class HybridQuery:
                 score=item.get("rerank_score") or item.get("score", 0.0),
                 text=text,
                 metadata=metadata,
-                graph_context=links.get(node_id) or item.get("graph_context"),
+                graph_context=(
+                    links.get((item.get(_RECORD) or {}).get("node_id")) or links.get(node_id) or item.get("graph_context")
+                ),
                 # #61: only the flat-merge branch sets "raw_score" on the
                 # item dict. A reranked item has no single per-leg raw
                 # score, so this is None for use_rerank=True results.
@@ -1877,7 +1898,7 @@ class HybridQuery:
 
         # Convert back to QueryResult
         with span("result_convert"):
-            results = [to_result(item) for item in merged[:limit]]
+            results = [to_result(item) for item in merged]
         if unread and self._graph.available:  # A closed store has its own line already.
             warnings.append(_leg_failure.revisions_unread(len(unread)))
         return QueryOutcome(results=results, warnings=warnings)
@@ -1893,14 +1914,18 @@ class HybridQuery:
         A folded result is a result here. A result without a context gets one edge: an edge
         that no result shows yet comes first, then the heavier relation, then the edge to the
         higher result. A context of the graph leg keeps its values. In both, ``more_edges``
-        counts the other edges of the node to results of this query.
+        counts the other edges of the node to results of this query. A session record that gave
+        its place to a text (#1217) still stands in that place with its edges.
         """
-        items = [each for item in shown for each in (item, *(item.get(_FOLDED_MEMBERS) or []))]
+        records = {item["node_id"]: record for item in shown if (record := item.get(_RECORD))}
+        items = [each for item in shown for each in (item, *(item.get(_FOLDED_MEMBERS) or []))] + list(records.values())
         ranks: dict[str, int] = {}
         for item in items:
             node_id = item.get("node_id")
             if isinstance(node_id, str) and node_id and not is_revision(node_id):
                 ranks.setdefault(node_id, len(ranks))
+        for text_id, record in records.items():
+            ranks[record["node_id"]] = ranks[text_id]
         if len(ranks) < 2 or not self._graph.available:
             return {}
         try:
@@ -1979,6 +2004,93 @@ class HybridQuery:
             if len(group) > 1:
                 for item in group:
                     item[_FOLD_SESSION] = key
+
+    @observed("query.session_texts")
+    def _with_session_texts(
+        self,
+        found: _Found,
+        limit: int,
+        read_node: Callable[[str], dict[str, Any] | None],
+        source_rows: _SourceRows,
+        proof_packs: set[str],
+        spaces: list[str] | None,
+    ) -> list[dict[str, Any]]:
+        """The first ``limit`` items. A session record without a text gives its place to the text (#1217).
+
+        A client writes the record of a session as an evidence/LogEntry node ``<id>``. The text
+        that it sends with the same id gets its own node (#470). The record has a title and dates
+        only, so it is near a question with the name of the project, but it answers nothing. Its
+        place shows the folded version with the highest score that has a text, or the node of
+        ``derive_text_id``. The rank and the score stay, and the record goes to ``_folded_versions``.
+        ``found`` gets the parts and the arrivals of a node that no leg found.
+        """
+        shown = found.items[:limit]
+        taken = {node_id for item in shown for node_id in _held_ids(item)}
+
+        def stored(node_id: str, pack_id: str, node_type: str) -> tuple[dict[str, Any], str | None] | None:
+            """The evidence node of this type in the pack, and the space of the text that a result shows for it.
+
+            The space is None without a text. A source row without a space gives "".
+            """
+            node = read_node(node_id) or {}
+            if (node.get("space"), node.get("node_type"), node.get("pack_id")) != ("evidence", node_type, pack_id):
+                return None
+            if str(node.get("text") or "").strip():
+                return node, "evidence"
+            row = _proven_source(source_rows, node_id, proof_packs)
+            if row is None or row[0]["pack_id"] != pack_id or not row[1]["text"].strip():
+                return node, None
+            return node, row[1]["metadata"].get("space") or ""
+
+        def text_node(node_id: str | None, record_id: str, pack_id: str) -> dict[str, Any] | None:
+            node, space = (stored(node_id, pack_id, "TextUnit") if node_id else None) or ({}, None)
+            shows_text = space is not None and (not spaces or space in spaces)
+            return node if shows_text and node.get("source_id") == record_id else None
+
+        def text_item(record_id: str, pack_id: str, versions: list[dict[str, Any]]) -> dict[str, Any] | None:
+            for version in versions:  # The highest score is first.
+                found_parts = found.parts.get(version["node_id"])
+                if (found_parts and found_parts.bodies) or text_node(version["node_id"], record_id, pack_id):
+                    return version
+            text_id = derive_text_id(record_id)
+            # Another result can show this node already. A version here has no text to show.
+            node = text_node(text_id, record_id, pack_id) if text_id not in taken else None
+            if node is None:
+                return None
+            found.parts[text_id] = _result_text.ResultParts(
+                from_node=True, props=node, node_type="TextUnit", space="evidence")
+            return {"node_id": text_id, "metadata": node_vector_metadata("evidence", text_id, pack_id)}
+
+        def with_text(item: dict[str, Any]) -> dict[str, Any]:
+            record_id, pack_id = item.get("node_id"), scope_pack_id(item)
+            parts = found.parts.get(record_id) if isinstance(record_id, str) else None
+            if (
+                not pack_id or parts is None or parts.bodies
+                or parts.node_type not in (None, "LogEntry") or parts.space not in (None, "evidence")
+            ):
+                return item
+            record = stored(record_id, pack_id, "LogEntry")
+            if record is None or record[1] is not None:
+                return item
+            versions = item.get(_FOLDED_VERSIONS) or []
+            text = text_item(record_id, pack_id, versions)
+            # A value that a caller wrote under the name of the fold is not overwritten.
+            if text is None or _FOLD_METADATA_KEY in (text.get("metadata") or {}):
+                return item
+            text_id = text["node_id"]
+            if record_id in found.arrivals:
+                own = found.arrivals.get(text_id, [])
+                found.arrivals[text_id] = [
+                    *found.arrivals[record_id], *(each for each in own if each not in found.arrivals[record_id])]
+            return {
+                **text,
+                **{key: value for key, value in item.items() if key in _PLACE_KEYS},
+                "graph_context": item.get("graph_context") or text.get("graph_context"),
+                _RECORD: item,
+                _FOLDED_VERSIONS: [item, *(version for version in versions if version is not text)],
+            }
+
+        return [with_text(item) for item in shown]
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
         """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""
@@ -2227,6 +2339,7 @@ class HybridQuery:
                 "score": h.get("score", 0.0),
                 "text": h.get("text"),
                 "metadata": h.get("metadata") or {},
+                **({RARE_NAME: True} if h.get(RARE_NAME) else {}),
             })
         return out
 
