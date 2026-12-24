@@ -38,7 +38,7 @@ RETOK_BASE_US = 50.0     # re-tokenising one document
 RETOK_TOKEN_US = 1.0     # plus one stored token
 SEED_BUDGET_US = 30_000.0
 SEED_MAX = 400
-SEEN_KEYS = 64_000_000   # above this document key, no array has a place for each key
+SEEN_KEYS = 64_000_000   # from this document key on, no array has a place for each key
 
 
 class PruneFallbackError(Exception):
@@ -158,6 +158,7 @@ class _Seen:
         """The mask of the ascending ``keys`` that are new. After the call, no key is new."""
         if self.keys is None and keys.size and (keys[0] < 0 or keys[-1] >= SEEN_KEYS):
             self.keys = np.flatnonzero(self.flags)
+            self.flags = np.zeros(0, dtype=bool)
         if self.keys is not None:
             new = ~np.isin(keys, self.keys)
             self.keys = np.concatenate((self.keys, keys[new]))

@@ -360,9 +360,9 @@ def test_a_document_that_comes_after_the_scan_of_its_term_falls_back(tmp_path, m
     assert [r.getMessage() for r in caplog.records if FALLBACK in r.getMessage()] == [f"node BM25 {FALLBACK} to the full scan: tf"]
 
 
-@pytest.mark.parametrize("largest", [0, 60, 10**9])
+@pytest.mark.parametrize("largest", [0, 200])
 def test_the_largest_document_key_does_not_change_the_search(tmp_path, monkeypatch, forced, largest):
-    """#1215: above ``SEEN_KEYS`` the search looks up the keys in a list. 60 changes to it in one query."""
+    """#1215: from ``SEEN_KEYS`` on, the search looks up the keys in a list."""
     store = _store(tmp_path)
     _zipf_corpus(store, random.Random(3))
     seen = []
@@ -374,10 +374,14 @@ def test_the_largest_document_key_does_not_change_the_search(tmp_path, monkeypat
     assert seen[::2] == seen[1::2]
 
 
-def test_a_key_is_new_once():
+@pytest.mark.parametrize("largest", [10**6, 900, 0])
+def test_a_key_is_new_once(monkeypatch, largest):
+    """At 900 the third call changes from the array to the list, and the keys of the array stay known."""
+    monkeypatch.setattr(prune, "SEEN_KEYS", largest)
     seen = prune._Seen()
-    keys = [np.array(k, dtype=np.int64) for k in ([2, 5], [], [1, 2, 900], [5, 900, 901])]
-    assert [seen.take(k).tolist() for k in keys] == [[True, True], [], [True, False, True], [False, False, True]]
+    keys = [np.array(k, dtype=np.int64) for k in ([2, 5], [], [1, 2, 900], [2, 5, 900, 901])]
+    assert [seen.take(k).tolist() for k in keys] == [[True, True], [], [True, False, True], [False, False, False, True]]
+    assert (seen.keys is not None, seen.flags.size > 0) == (largest <= 900, largest > 900)
 
 
 def test_match_count_mismatch_falls_back(tmp_path, monkeypatch, forced, caplog):
