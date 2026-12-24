@@ -274,8 +274,6 @@ def validate_source_row_payload(
     if not isinstance(record, Mapping) or _strict_utf8(expected_source_id) is None:
         return None
     scope = PackScope(permitted_packs)
-    if not scope:
-        return None
     source_id = record.get("source_id")
     text = record.get("text")
     metadata = record.get("metadata")
