@@ -35,8 +35,8 @@ fork 호출마다 하나의 salt로 모든 콘텐츠 id를 결정적으로 재�
    - 매핑의 키에 있으면 매핑값으로 치환
    - `src_pack` 과 같으면 `dst_pack` 으로 치환(`source` 는 빌더가 pack_id 를
      넣는 자리다)
-   - 둘 다 아니면 그대로 두고 **unverified 로 집계**(원본에서 이미 팩 밖을
-     가리키던 참조를 새로 만들어 낼 근거가 없다)
+   - 둘 다 아니면 그대로 둔다(원본에서 이미 팩 밖을 가리키던 참조를 새로
+     만들어 낼 근거가 없다)
 
    **앞의 두 갈래가 서로소라는 것은 호출자가 세우는 전제다**(설계 §14). 콘텐츠
    id 하나가 `src_pack` 문자열과 같으면 그것이 매핑 키가 되어 두 갈래가 같은
@@ -46,11 +46,15 @@ fork 호출마다 하나의 salt로 모든 콘텐츠 id를 결정적으로 재�
    "매핑 키가 남았다"에도 "`src_pack` 이 남았다"에도 안 걸린다). 그래서
    `pack_fork` 의 preflight 가 그런 팩을 아예 거부하고(§5-1 step 6c), 목적지
    쪽 짝은 예약 직후에 본다(step 10). 그 두 가드가 이 규칙의 전제조건이다.
-   값이 `dict`/`list` 면 재귀하지 않고 그대로 두되 **똑같이 unverified 로
-   집계**한다(pgvector 는 중첩 JSON metadata 를 그대로 보존하므로 실제로 도달
-   가능한 형상이다). 합성 문자열(`"node:" + old_id`)은 값 전체가 매핑 키와
-   같지 않으므로 세 번째 갈래(unverified)로 떨어진다 — 부분 문자열 치환은
-   무관한 값을 훼손할 수 있어(흔한 접두어면 오탐이 확실하다) 하지 않는다.
+   값이 `dict`/`list` 면 재귀하지 않고 그대로 둔다(pgvector 는 중첩 JSON
+   metadata 를 그대로 보존하므로 실제로 도달 가능한 형상이다). 합성
+   문자열(`"node:" + old_id`)은 값 전체가 매핑 키와 같지 않으므로 세 번째
+   갈래로 떨어진다. 부분 문자열 치환은 무관한 값을 훼손할 수 있어(흔한
+   접두어면 오탐이 확실하다) 하지 않는다.
+
+   바꾸지 못하고 남은 옛 id 는 이 규칙과 따로 :func:`leftover_ids` 가 센다(#1171).
+   노드와 엣지의 모든 속성을 목록과 객체의 안까지 보고, 값 전체가 원본의 노드나
+   원문의 옛 id 와 같은 것만 센다. 팩 밖의 참조와 합성 문자열은 세지 않는다.
 
 4. **`pack_id` 는 재작성한다.** `validate_import_records`(#200)는
    "absent/equal → assign, present and different → reject" 이고
@@ -80,7 +84,8 @@ from __future__ import annotations
 
 import re
 import secrets
-from collections.abc import Iterable, Mapping
+from collections import Counter
+from collections.abc import Container, Iterable, Mapping
 from typing import Any
 
 from opencrab.common.provenance import ADDRESS_NAMES
@@ -114,14 +119,17 @@ NODE_ID_COLUMN_LIMIT = 256
 SOURCE_NODE_ID_BUDGET = NODE_ID_COLUMN_LIMIT - len(REMAP_SEP) - FORK_SALT_BYTES * 2
 
 # 규칙 3 의 순회 도메인(정본). node/edge properties, doc 소스 행, 벡터 metadata
-# 전부에서 같은 다섯 키만 본다 — 이 밖의 키(`parent_id` 등)는 설계상 보장 범위
-# 밖이고 unverified 로만 집계된다(§4-A "보장 범위의 명시적 한계").
+# 전부에서 같은 다섯 키만 바꾼다. 이 밖의 키(`parent_id` 등)는 설계상 보장 범위
+# 밖이라 그대로 두고, `leftover_ids` 가 세어 알린다(§4-A "보장 범위의 명시적 한계").
 REFERENCE_KEYS = ("node_id", "source_id", "document_id", "source", "id")
 
 # 규칙 5 의 소유 키. 벡터 metadata 에서만 재작성한다 — 그래프/doc 소유권은
 # `write_gate.stamp()` 가 쓰기 시점에 이미 forker 값으로 찍으므로 여기서
 # 다시 만질 필요가 없다(source/node properties 는 이 목록의 대상이 아니다).
 OWNER_KEYS = ("user_id", "owner_id")
+
+# 적재기가 이름 없는 노드의 id를 대신 적는 자리(`normalize.py`).
+_NAME_KEYS = ("name", "title", "statement")
 
 
 _FORK_SALT_TAIL = re.compile(re.escape(REMAP_SEP) + "[0-9a-f]{" + str(FORK_SALT_BYTES * 2) + r"}\Z")
@@ -250,7 +258,7 @@ def _remap_reference_keys(
     *,
     src_pack: str,
     dst_pack: str,
-) -> tuple[dict[str, Any], int]:
+) -> dict[str, Any]:
     """규칙 3 을 `REFERENCE_KEYS` 최상위 scalar `str` 자리에만 적용한다.
 
     `remap_props`/`remap_vector_metadata` 공용 로직. 두 함수의 차이(pack_id
@@ -260,22 +268,12 @@ def _remap_reference_keys(
     입력을 제자리 수정하지 않는다 — 항상 얕은 사본을 새로 만들어 반환한다.
     """
     new_props = dict(props)
-    unverified = 0
     for key in REFERENCE_KEYS:
-        if key not in new_props:
-            continue
-        value = new_props[key]
-        if isinstance(value, dict | list):
-            # 중첩 구조는 규칙 3 의 도메인 밖이다(최상위 scalar 만). 참조
-            # 판정 스키마가 없어 재귀하면 무관한 값을 훼손할 위험이 있다 —
-            # 그대로 두고 unverified 로만 집계한다(§4-A 보장 범위 한계).
-            unverified += 1
-            continue
+        value = new_props.get(key)
         if not isinstance(value, str):
-            # str 도 dict/list 도 아닌 값(int/bool/None 등)은 REFERENCE_KEYS
-            # 라는 이름을 우연히 가진 비참조 필드로 보고 손대지 않는다. 규칙 3
-            # 은 "값이 str 일 때만"이라 발화 자체가 안 하는 자리이므로 unverified
-            # 로도 집계하지 않는다 — 애초에 참조로 판정하지 않은 값이다.
+            # 규칙 3 은 "값이 str 일 때만"이다. 중첩 구조(dict/list)는 참조 판정
+            # 스키마가 없어 재귀하면 무관한 값을 훼손할 위험이 있다. 그 밖의
+            # 값(int/bool/None 등)은 이 이름을 우연히 가진 비참조 필드다.
             continue
         if value in mapping:
             new_props[key] = mapping[value]
@@ -284,17 +282,12 @@ def _remap_reference_keys(
             # (모듈 docstring 규칙 3). 그 전제는 `pack_fork` 의 preflight 가
             # 세운다 — 여기서 재판정하지 않는다.
             new_props[key] = dst_pack
-        else:
-            # 원본에서 이미 팩 밖을 가리키던 참조(또는 "node:"+old_id 같은
-            # 합성 문자열 — 값 전체가 매핑 키와 같지 않으므로 여기로 떨어진다).
-            # 새로 만들어 낼 근거가 없으므로 그대로 두고 집계만 한다.
-            unverified += 1
     # 원본의 주소를 적는 이름의 값이 옛 팩 이름이면 사본에서는 주소로 읽힌다(#1092). 적재기가 `source`를 옮긴
-    # `source_doc`이 그렇다. 다른 값은 원본의 주소이므로 두고, 참조로도 세지 않는다.
+    # `source_doc`이 그렇다. 다른 값은 원본의 주소이므로 둔다.
     for key in ADDRESS_NAMES:
         if new_props.get(key) == src_pack:
             new_props[key] = dst_pack
-    return new_props, unverified
+    return new_props
 
 
 def remap_props(
@@ -303,34 +296,46 @@ def remap_props(
     *,
     src_pack: str,
     dst_pack: str,
-) -> tuple[dict[str, Any], int]:
-    """노드/엣지/소스 properties 에 규칙 3 을 적용한다.
-
-    Returns
-    -------
-    ``(재작성된 properties 사본, unverified_ref_count)``. 후자는 §4-A 의
-    "보장 범위 밖" 참조(팩 밖 참조, 합성 문자열, 중첩 dict/list) 건수로,
-    오케스트레이터가 응답의 `unverified_refs` 로 그대로 합산해 보고한다.
-    """
+) -> dict[str, Any]:
+    """노드/엣지/소스 properties 에 규칙 3 을 적용한 사본을 돌려준다."""
     return _remap_reference_keys(props, mapping, src_pack=src_pack, dst_pack=dst_pack)
 
 
-def remap_evidence_ids(
-    props: Mapping[str, Any], mapping: Mapping[str, str], node_ids: set[str]
-) -> tuple[dict[str, Any], int]:
+def leftover_ids(props: Mapping[str, Any], old_ids: Container[str], own_id: str | None = None) -> Counter[str]:
+    """바꾼 뒤에도 남은 옛 id를 맨 위 속성 이름마다 센다(#1171).
+
+    목록과 객체의 안까지 보고, 값 전체가 ``old_ids``에 있는 글만 센다. 이름이 없는 노드에는 적재기가 자기 id를
+    대신 적으므로, 그 자리(``_NAME_KEYS``)에 있는 자기 옛 id(``own_id``)는 참조가 아니다. ``space``는 저장소가
+    적는 공간의 이름이고, ``pack_id``는 쓰기가 사본의 것으로 바꾼다.
+    """
+    found: Counter[str] = Counter()
+    for name, value in props.items():
+        if name in ("space", "pack_id") or (name in _NAME_KEYS and value == own_id):
+            continue
+        rest = [value]
+        while rest:
+            item = rest.pop()
+            if isinstance(item, str):
+                if item in old_ids:
+                    found[name] += 1
+            elif isinstance(item, dict):
+                rest.extend(item.values())
+            elif isinstance(item, list):
+                rest.extend(item)
+    return found
+
+
+def remap_evidence_ids(props: Mapping[str, Any], mapping: Mapping[str, str], node_ids: set[str]) -> dict[str, Any]:
     """인과 엣지의 ``evidence_ids``에서 사본에도 노드로 있는 id만 새 id로 바꾼다(#1091).
 
     ``mapping``에는 노드 없이 원문만 있는 id도 들어 있어, 그것으로 바꾸면 없는 노드를 가리킨다. 그래서 복사한
-    그래프 노드(``node_ids``)만 바꾸고 나머지는 그대로 두어 센다. id의 목록이 아닌 값은 통째로 그대로 두고 하나로 센다.
+    그래프 노드(``node_ids``)만 바꾸고 나머지는 그대로 둔다. id의 목록이 아닌 값은 통째로 그대로 둔다.
     사후 확인도 같은 ``evidence_ids``로 읽는다. 다른 엣지와 노드의 같은 이름은 호출자가 넘기지 않는다.
     """
     ids = evidence_ids(props)
     if not ids:
-        return dict(props), int(bool(props.get(EVIDENCE_IDS)))
-    return (
-        {**props, EVIDENCE_IDS: [mapping[item] if item in node_ids else item for item in ids]},
-        sum(item not in node_ids for item in ids),
-    )
+        return dict(props)
+    return {**props, EVIDENCE_IDS: [mapping[item] if item in node_ids else item for item in ids]}
 
 
 def remap_vector_metadata(
@@ -340,7 +345,7 @@ def remap_vector_metadata(
     src_pack: str,
     dst_pack: str,
     owner_id: str,
-) -> tuple[dict[str, Any], int]:
+) -> dict[str, Any]:
     """벡터 metadata 에 규칙 3·4·5 를 전부 적용한다.
 
     규칙 3(참조 키)은 `remap_props` 와 동일 로직. 그 위에:
@@ -354,20 +359,13 @@ def remap_vector_metadata(
       이 재작성이 빠져도 잡지 못한다** — owner 값은 매핑의 키가 아니라서
       "매핑 키가 안 남아 있다"는 H4 술어가 볼 수 있는 도메인 밖이다. 이 결함을
       막는 유일한 장치가 `tests/test_fork_remap.py` 의 T7c 다.
-
-    Returns
-    -------
-    ``(재작성된 metadata 사본, unverified_ref_count)`` — 규칙 3 몫만 집계한다.
-    (규칙 4·5 는 무조건 재작성이라 "unverified" 개념이 없다.)
     """
-    new_meta, unverified = _remap_reference_keys(
-        meta, mapping, src_pack=src_pack, dst_pack=dst_pack
-    )
+    new_meta = _remap_reference_keys(meta, mapping, src_pack=src_pack, dst_pack=dst_pack)
     new_meta["pack_id"] = dst_pack
     for key in OWNER_KEYS:
         if key in new_meta:
             new_meta[key] = owner_id
-    return new_meta, unverified
+    return new_meta
 
 
 def surviving_source_ids(

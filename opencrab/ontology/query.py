@@ -31,6 +31,7 @@ from itertools import chain, zip_longest
 from typing import Any
 
 from opencrab.common import provenance as _provenance
+from opencrab.common.pack_anchor import without_fork_source
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.grammar.manifest import SPACES
 from opencrab.observability.db_errors import redacted_chain_text
@@ -45,7 +46,7 @@ from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.reranker import _RRF_K
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
-from opencrab.ontology.text_cues import RARE_NAME
+from opencrab.ontology.text_cues import RARE_NAME, query_terms, tokenize
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
 from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, derive_text_id, text_id_source
 from opencrab.pack.write_gate import public_properties
@@ -828,6 +829,26 @@ def _build_where(
     return {"$and": clauses}
 
 
+def _without_fork_sources(question: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """BM25 hits without the anchors of old forks that match only by the name of the source pack (#1171).
+
+    The index still has the text of such an anchor as it was written. An anchor that also
+    matches another word stays, without the name.
+    """
+    kept = []
+    terms, _forms = query_terms(question, one_share=True)  # As the index searches.
+    for hit in hits:
+        shown = without_fork_source(hit.get("properties") or {})
+        if len(shown) != len(hit.get("properties") or {}):
+            text = _bm25_mod._node_text({**hit, "properties": shown})
+            if set(terms).isdisjoint(tokenize(text)):
+                continue
+            hit = {**hit, "properties": shown, "text": text}
+            hit.pop(RARE_NAME, None)
+        kept.append(hit)
+    return kept
+
+
 def _property_text(props: dict[str, Any], relation_type: str = "") -> str:
     parts = [relation_type.replace("_", " ")]
     for key in (
@@ -849,7 +870,7 @@ def _property_text(props: dict[str, Any], relation_type: str = "") -> str:
         if value:
             parts.append(str(value))
     if len(parts) <= 1:
-        parts.append(str(_provenance.without_object(props)))
+        parts.append(str(_provenance.text_properties(props)))
     return " ".join(parts)[:4000]
 
 
@@ -2254,7 +2275,7 @@ class HybridQuery:
                 pack_ids=pack_ids,
                 include_unpackaged=include_unpackaged,
             ), []
-        return self._bm25_search_state(
+        hits, warnings = self._bm25_search_state(
             question,
             spaces,
             limit,
@@ -2262,6 +2283,7 @@ class HybridQuery:
             include_unpackaged=include_unpackaged,
             version=version,
         )
+        return _without_fork_sources(question, hits), warnings
 
     def _bm25_search(
         self,

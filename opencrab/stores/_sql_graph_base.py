@@ -125,6 +125,7 @@ from opencrab.common.graph_identity import (
     thaw_json,
     validate_digest,
 )
+from opencrab.common.pack_anchor import CREATOR, FORK_CREATOR, FORK_SOURCE
 from opencrab.stores._graph_common import (
     KEYWORD_SEARCH_FIELDS,
     _as_dict,
@@ -3881,7 +3882,16 @@ class _SqlGraphStoreBase(abc.ABC):
         if name == "node_type":
             return JsonField(number="NULL", text="node_type", boolean="NULL")
         params[bind] = self._dialect.json_field_key(name)
-        return self._dialect.json_field("properties", f":{bind}", safe=safe)
+        field = self._dialect.json_field("properties", f":{bind}", safe=safe)
+        if name != FORK_SOURCE:
+            return field
+        # #1171: the anchor of an old fork has the name of a source pack that can be private.
+        params.update({f"{bind}c": self._dialect.json_field_key(CREATOR), f"{bind}f": FORK_CREATOR})
+        creator = self._dialect.json_field("properties", f":{bind}c", safe=safe).text
+        return JsonField(*(
+            f"CASE WHEN {creator} = :{bind}f THEN NULL ELSE {part} END"
+            for part in (field.number, field.text, field.boolean)
+        ))
 
     def select_nodes_scoped(
         self,

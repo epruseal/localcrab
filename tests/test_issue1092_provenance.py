@@ -581,18 +581,17 @@ def test_the_origin_does_not_change_the_rank():
 
 def test_a_fork_and_a_move_do_not_make_the_old_pack_an_address():
     old = {"source": "manual", "source_doc": "manual", "source_id": "D-123", "pack_id": "manual"}
-    copied, unverified = remap_props(old, {}, src_pack="manual", dst_pack="copy")
+    copied = remap_props(old, {}, src_pack="manual", dst_pack="copy")
     assert (copied["source"], copied["source_doc"]) == ("copy", "copy")
-    assert unverified == remap_props({**old, "source_doc": "docs/a.md"}, {}, src_pack="manual", dst_pack="copy")[1]
     assert provenance.read(copied, "copy") == {"source_ref": "D-123"}
     moved = json.loads(_retag(json.dumps(old), "manual", "copy"))
     assert moved == {**old, "source": "copy", "source_doc": "copy", "pack_id": "copy"}
     kept = {**old, "source_doc": "docs/a.md"}
-    assert remap_props(kept, {}, src_pack="manual", dst_pack="copy")[0]["source_doc"] == "docs/a.md"
+    assert remap_props(kept, {}, src_pack="manual", dst_pack="copy")["source_doc"] == "docs/a.md"
     assert json.loads(_retag(json.dumps(kept), "manual", "copy"))["source_doc"] == "docs/a.md"
     for name in provenance.ADDRESS_NAMES:
         row = {"pack_id": "manual", name: "manual"}
-        copied = remap_props(row, {}, src_pack="manual", dst_pack="copy")[0]
+        copied = remap_props(row, {}, src_pack="manual", dst_pack="copy")
         assert copied[name] == "copy" and provenance.read(copied, "copy") is None
         # 이동은 행의 id를 바꾸지 않는다. 행을 가리킬 수 있는 이름은 그대로 둔다.
         moved = json.loads(_retag(json.dumps(row), "manual", "copy"))

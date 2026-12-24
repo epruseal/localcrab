@@ -15,6 +15,8 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import Any
 
+from opencrab.common.pack_anchor import without_fork_source
+
 KEY = "provenance"
 FIELDS = ("source_ref", "location", "retrieved_at", "extracted_by", "source_version")
 
@@ -93,6 +95,11 @@ def _is_iso(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def text_properties(props: Mapping[str, Any]) -> Mapping[str, Any]:
+    """질의가 견주거나 보이는 글에 쓰는 속성. 색인용 글과 같고, 옛 포크의 원본도 뺀다(#1171)."""
+    return without_object(without_fork_source(props))
 
 
 def without_object(props: Mapping[str, Any]) -> Mapping[str, Any]:

@@ -57,6 +57,8 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
+from opencrab.common.pack_anchor import CREATOR, FORK_CREATOR
+
 # Per-store probe outcomes. `unknown` is deliberately NOT `absent`: a store we
 # could not ask must never read as a store that answered "no" (fail-closed).
 PROBE_PRESENT = "present"
@@ -855,20 +857,18 @@ def repair_incomplete_packs(
     }
 
 
-def anchor_properties(
-    pack_id: str, title: str, description: str, *, forked_from: str | None = None
-) -> dict[str, Any]:
-    """The properties of a pack's anchor node. The one shape for a creation, a fork and a repair."""
-    props = {
+def anchor_properties(pack_id: str, title: str, description: str, *, is_fork: bool = False) -> dict[str, Any]:
+    """The properties of a pack's anchor node. The one shape for a creation, a fork and a repair.
+
+    The anchor of a fork does not name the source pack (#1171): the source can be private
+    while the fork is public. The registry row has the name.
+    """
+    return {
         "pack_id": pack_id,
         "title": title,
         "description": description,
-        "created_by": "localcrab-mcp",
+        CREATOR: FORK_CREATOR if is_fork else "localcrab-mcp",
     }
-    if forked_from:
-        props["created_by"] = "localcrab-mcp:pack_fork"
-        props["forked_from"] = forked_from
-    return props
 
 
 def _registry_anchor_properties(
@@ -876,9 +876,8 @@ def _registry_anchor_properties(
 ) -> dict[str, Any]:
     """The anchor that a repair writes for this registry row (#194).
 
-    A fork stamps its source onto its anchor. The registry row is the system of
-    record for ``forked_from``, so a rebuilt anchor gets it back. Only
-    ``pack.fork`` records that column. Title and
+    The anchor of a fork says that it is a fork. Only ``pack.fork`` records
+    ``forked_from`` in the registry row. Title and
     description come from the registry too: they show what the pack is called now,
     not what it was called when it was forked.
     """
@@ -886,7 +885,7 @@ def _registry_anchor_properties(
         pack["pack_id"],
         title if title is not None else (pack.get("title") or pack["pack_id"]),
         description if description is not None else (pack.get("description") or ""),
-        forked_from=pack.get("forked_from"),
+        is_fork=bool(pack.get("forked_from")),
     )
 
 

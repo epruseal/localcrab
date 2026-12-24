@@ -224,7 +224,7 @@ def show(
             # and it holds the id of the owner.
             incomplete = props is None and not bodies
         if props is not None:
-            pieces = _node_pieces(node_id, dict(provenance.without_object(props)), metadata, bodies, canonical)
+            pieces = _node_pieces(node_id, dict(provenance.text_properties(props)), metadata, bodies, canonical)
     text = "\n".join([*bodies, *pieces])
     proof = None
     if len(bodies) == 1 and not pieces:
