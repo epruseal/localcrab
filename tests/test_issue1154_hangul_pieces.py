@@ -118,7 +118,17 @@ def test_the_order_of_the_words_does_not_change_the_forms(words, shared):
 def test_the_order_of_the_words_does_not_change_the_ranking(words):
     texts = {"a": "AI의 종류 설명", "b": "AI 도입 AI 활용", "c": "온돌은 온돌집", "d": "온돌 시공", "e": "생성AI의 뜻", **OTHERS}
     first, second = (_index(texts).search(" ".join(turn), limit=9, pack_ids=["p"]) for turn in (words.split(), words.split()[::-1]))
-    assert first and _ranked(first) == _ranked(second)
+    assert first and first == second
+
+
+@pytest.mark.parametrize("asked", ["법인세 소득세 부가세", "부가세 소득세 법인세", "소득세 법인세 부가세"])
+def test_the_order_of_the_words_does_not_break_a_tie(asked):
+    """세 몫을 더하는 순서가 다르면 마지막 자리의 반올림이 달라져, 점수가 같은 두 글의 차례가 바뀌었다."""
+    counts = {"a": (2, 4, 4), "b": (4, 4, 2)}
+    texts = {n: " ".join(word for word, k in zip(("법인세", "소득세", "부가세"), c, strict=True) for _ in range(k)) for n, c in counts.items()}
+    index = _index(texts)
+    assert [h["node_id"] for h in index.search(asked, limit=2, pack_ids=["p"])] == ["a", "b"]
+    assert [h["node_id"] for h in index.search(asked, limit=1, pack_ids=["p"])] == ["a"]
 
 
 def test_a_repeated_word_shares_nothing_with_itself():
@@ -155,6 +165,13 @@ def test_a_word_gets_one_share():
     assert share("뜻하는", "뜻하", "하는") == max(share("뜻하는"), share("뜻하", "하는")) > 0
     # 조사를 뗀 꼴은 다른 조각과 더하지 않는다. "뜻하"는 "뜻하는"에서 조사를 뗀 꼴로도 읽힌다.
     assert share("뜻하", "하는") == max(share("뜻하"), share("하는")) == share("뜻하")
+    # 조사를 뗀 꼴이 둘이어도 더하지 않는다.
+    terms, forms = query_terms("어린이나")
+    slots = name_slots(forms)
+    assert [t for t, f in sorted(forms.items()) if f.reading] == ["어린", "어린이"]
+    assert share("어린", "어린이") == share("어린이") == share("어린")
+    terms, forms = query_terms("뜻하는")
+    slots = name_slots(forms)
     # 세 글자 낱말 하나와 두 글자 낱말 하나의 몫이 같다.
     assert share("뜻하는") == bm25_score(["온돌"], {"온돌": 1}, {"온돌": 1.0}, 3, 3.0)
 

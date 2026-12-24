@@ -116,19 +116,21 @@ def name_share(alone: Any, joined: Any, fragments: Any, reading: Any, larger: Ca
 
 
 def add_up(parts: Iterable[tuple[str, float]], slots: Slots) -> float:
-    """Return the sum of the term scores of one document, with one share for each name in ``slots``."""
-    score = 0.0
+    """Return the sum of the term scores of one document, with one share for each name in ``slots``.
+
+    The order of ``parts`` is that of the words in the question. ``fsum`` rounds once, so
+    that order does not decide between two documents with the same score.
+    """
+    scores = []
     shares: dict[str, list[float]] = {}
     for term, part in parts:
         if term not in slots:
-            score += part
+            scores.append(part)
             continue
         name, place = slots[term]
         share = shares.setdefault(name, [0.0] * 4)
         share[place] = max(share[place], part) if place in LARGEST else share[place] + part
-    for share in shares.values():
-        score += name_share(*share)
-    return score
+    return math.fsum([*scores, *(name_share(*share) for share in shares.values())])
 
 
 def bm25_score(
@@ -143,7 +145,7 @@ def bm25_score(
 
     ``q_tokens`` keeps the query order and duplicates. ``tf_map`` maps a term to
     its count in the document. The memory index and the SQLite node index call
-    this one function, so both add the same floats in the same order.
+    this one function, so both give the same float.
 
     #550: a term with ``tf > 0`` also adds ``idf * _DELTA`` (BM25+). A term
     with ``tf == 0`` adds nothing, so the set of documents that score above 0

@@ -200,9 +200,9 @@ def query_terms(text: str, one_share: bool = False) -> tuple[list[str], dict[str
     readings without a particle (``_stems``), its ASCII words, and its pieces of
     two characters. A document with a piece of three characters has the two in
     it too, except in a number, which has no pieces in the index. So the same
-    documents are found. Each character of the word is worth
-    ``FRAGMENTS_WEIGHT / len(token)``, thus all the pieces together stay below
-    the word. A form that two words or names have is a form of neither: it counts
+    documents are found. One piece weighs ``2 * FRAGMENTS_WEIGHT / (pieces + 1)``,
+    which is one part in as many as the word has characters, unless a piece repeats.
+    So all the pieces together stay below the word. A form that two words or names have is a form of neither: it counts
     on its own, with the larger weight. Else the order of the words in the
     question would change the ranking. The reranker does not use ``one_share``:
     it has no document frequency, and its document length counts the pieces, so
@@ -229,7 +229,7 @@ def query_terms(text: str, one_share: bool = False) -> tuple[list[str], dict[str
                 tokens.append(token)
                 for part in parts:
                     add(part, Form(token, JOINED_WEIGHT, True))
-                pieces = {w for w in words if len(w) == 2 or len(w) == 3 and not HANGUL_RE.search(w)} - {token}
+                pieces = {w for w in words if len(w) == 2 or len(w) == 3 and not HANGUL_RE.search(w)}
                 if pieces:
                     for stem in _stems(token)[1:]:
                         add(stem, Form(token, JOINED_WEIGHT, True, reading=True))
