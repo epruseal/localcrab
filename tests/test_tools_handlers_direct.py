@@ -2151,7 +2151,8 @@ class TestHarnessPromotionApply:
                 self._edge_package("d1", "d2", {"edge_key": "forged"})
             )
         assert result["summary"]["edges_written"] == 0
-        assert result["errors"] == [{"index": 0, "error": "edges[0]: property 'edge_key': reserved graph property"}]
+        assert result["errors"] == [{"index": 0, "error": "edges[0]: reserved graph property 'edge_key': "
+                                     "the graph writes it, so put your value under another name"}]
         assert self._stored(graph, "d1", "d2") is None
 
     def test_normal_edge_without_properties_matches_ontology_add_edge(self, real_stack):

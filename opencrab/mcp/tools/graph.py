@@ -131,7 +131,7 @@ def _plan_add_node(
                 },
                 "properties": {
                     "type": "object",
-                    "description": "Optional key/value properties.",
+                    "description": "Optional key/value properties, without node_type, space_id and node_digest.",
                 },
                 "pack_id": {
                     "type": "string",
@@ -181,8 +181,11 @@ def ontology_add_node(
     """
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_str, _get_context
-    from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
-    from opencrab.ontology.claim_status import ClaimStatusError, refuse_new_promoted
+    from opencrab.ontology.builder import (
+        GRAPH_WRITE_NOT_CONFIRMED,
+        graph_write_failed,
+        refuse_new_node,
+    )
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
     # #1166: the node is stored as sent or not at all.
@@ -203,9 +206,10 @@ def ontology_add_node(
     try:
         target_pack_id = resolve_write_pack(
             ctx["sql"], principal, _clean_str(pack_id) if pack_id else None,
-            admit=lambda _pack: refuse_new_promoted(node_type, properties),
+            admit=lambda new_pack_id: refuse_new_node(
+                space, node_type, node_id, properties, principal=principal, pack_id=new_pack_id),
         )
-    except ClaimStatusError as exc:
+    except ValueError as exc:
         return {"error": client_error_text("ontology_add_node", exc), "valid": False}
     try:
         result = ctx["builder"].add_node(
@@ -400,7 +404,11 @@ def ontology_add_edge(
     """
     from opencrab.auth import current_principal
     from opencrab.mcp.tools import _clean_str, _get_context
-    from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
+    from opencrab.ontology.builder import (
+        GRAPH_WRITE_NOT_CONFIRMED,
+        graph_write_failed,
+        refuse_new_edge,
+    )
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, resolve_write_pack
 
     problem = item_problem("edge", {
@@ -413,7 +421,14 @@ def ontology_add_edge(
     principal = current_principal()
     tenant_id = "default"
     subject_id = principal.user_id
-    target_pack_id = resolve_write_pack(ctx["sql"], principal, _clean_str(pack_id) if pack_id else None)
+    try:
+        target_pack_id = resolve_write_pack(
+            ctx["sql"], principal, _clean_str(pack_id) if pack_id else None,
+            admit=lambda new_pack_id: refuse_new_edge(
+                from_space, from_id, relation, to_space, properties, principal=principal, pack_id=new_pack_id),
+        )
+    except ValueError as exc:
+        return {"error": client_error_text("ontology_add_edge", exc), "valid": False}
     try:
         result = ctx["builder"].add_edge(
             from_space=from_space,

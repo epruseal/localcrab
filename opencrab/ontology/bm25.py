@@ -17,12 +17,12 @@ import logging
 import math
 import os
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from opencrab.common.provenance import without_object
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
-from opencrab.ontology.text_cues import Form
+from opencrab.ontology.text_cues import RARE_NAME, RARE_NAME_DOCS, Form, question_names
 from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
@@ -79,6 +79,24 @@ def max_text_chars_setting() -> int | None:
 def bm25_idf(n: int, df: int) -> float:
     """Return the IDF of a term with document frequency ``df`` among ``n`` docs."""
     return math.log((n - df + 0.5) / (df + 0.5) + 1)
+
+
+def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> set[str]:
+    """The terms of ``df`` that say a rare name of ``question`` (#1218).
+
+    ``df`` counts the documents of the requested packs. The counts of a name and its joined
+    forms add up, so a document with two of them counts twice and a name in ``RARE_NAME_DOCS``
+    documents or fewer can stay without the mark, but a name in more never gets it. The
+    fragments of a word say nothing here, because a similar word has them too.
+    """
+    said: dict[str, list[str]] = {name: [] for name in question_names(question)}
+    for term, count in df.items():
+        form = forms.get(term)
+        # The ASCII part of "LG전자" is a name of the question and also a form of that word (#1154).
+        name = term if term in said else form.name if form is not None and form.joined else ""
+        if count > 0 and name in said:
+            said[name].append(term)
+    return {term for terms in said.values() if sum(df[t] for t in terms) <= RARE_NAME_DOCS for term in terms}
 
 
 def query_idf(n: int, df: dict[str, int], forms: dict[str, Form]) -> dict[str, float]:
@@ -350,17 +368,18 @@ class BM25Index:
             cut comes after the exclusion, so an excluded document never takes
             the place of another hit.
         """
-        scored = self._scored(query, spaces, pack_ids, exclude_prefix)
-        return [self._hit(i, score) for i, score in scored[:limit]]
+        scored, rare = self._scored(query, spaces, pack_ids, exclude_prefix)
+        return [{**self._hit(i, score), **({RARE_NAME: True} if rare and not rare.isdisjoint(self._tokens[i]) else {})}
+                for i, score in scored[:limit]]
 
     def _scored(
         self, query: str, spaces: list[str] | None, pack_ids: list[str],
         exclude_prefix: str | None = None,
-    ) -> list[tuple[int, float]]:
-        """``(position, score)`` of each match, best first, ties by position."""
+    ) -> tuple[list[tuple[int, float]], set[str]]:
+        """``(position, score)`` of each match, best first, ties by position. Also the rare names (#1218)."""
         q_tokens, forms = _query_terms(query, one_share=True)
         if not q_tokens or not self._docs:
-            return []
+            return [], set()
 
         # #147: an empty scope means "nothing is readable", never "no filter".
         # include_unpackaged is accepted for signature compatibility but is
@@ -401,7 +420,7 @@ class BM25Index:
                     candidates.append((i, tf, len(toks)))
 
         if not n_docs:
-            return []
+            return [], set()
         avgdl = total_len / n_docs
         idf = query_idf(n_docs, df, forms)
         slots = name_slots(forms)
@@ -414,7 +433,7 @@ class BM25Index:
         # Ties keep ascending document position, as the old stable
         # reverse-sort over a position-ordered scan did.
         scores.sort(key=lambda x: (-x[1], x[0]))
-        return scores
+        return scores, rare_names(query, df, forms)
 
     def _hit(self, idx: int, score: float) -> dict[str, Any]:
         doc = self._docs[idx]

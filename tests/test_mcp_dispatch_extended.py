@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from opencrab.common.graph_identity import GraphPropertyValidationError
 from opencrab.mcp.server import MCPServer
 from opencrab.mcp.tools import (
     _context,
@@ -125,7 +126,7 @@ class TestErrorEnvelopeContract:
             )
             result = dispatch_tool(
                 "ontology_add_node",
-                {"space": "subject", "node_type": "User", "node_id": "u1"},
+                {"space": "subject", "node_type": "User", "node_id": "u1", "properties": {"name": "n", "email": "n@example.com", "role": "viewer"}},
             )
         assert result == {"error": "ontology_add_node failed (RuntimeError)"}
 
@@ -403,9 +404,10 @@ class TestOntologyListNodesLocalBackend:
         #54 `test_limit_boundary_caps_rows_but_not_total`).
         """
         for i in range(3):
-            graph.upsert_node(
-                "Lever", f"mis-{i}", {"pack_id": "pack-a", "space": "other"}, space_id="target"
-            )
+            # #1169: the write refuses the divergence, so no row can be mislabeled.
+            with pytest.raises(GraphPropertyValidationError):
+                graph.upsert_node("Lever", f"mis-{i}", {"pack_id": "pack-a", "space": "other"}, space_id="target")
+            graph.upsert_node("Lever", f"mis-{i}", {"pack_id": "pack-a", "space": "target"}, space_id="target")
         graph.upsert_node("Lever", "real-1", {"pack_id": "pack-a"}, space_id="target")
 
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
