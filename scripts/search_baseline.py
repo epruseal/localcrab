@@ -1176,13 +1176,12 @@ def _invariants(run_dir: Path, corpus: Path, cap25: int, cap: int, char_budget: 
         stored = conn.execute("SELECT COALESCE(SUM(LENGTH(properties)), 0) FROM doc_nodes").fetchone()[0]
     finally:
         conn.close()
-    if stored >= char_budget:
-        problems.append("stored properties reach the character budget")
 
     # Read the windows with the API the BM25 build uses
     # (_Bm25CacheWorker._read_window): the budgeted query, and on failure
     # list_nodes cut by the same budget rule.
     from opencrab.ontology.bm25 import trim_to_budget
+    from opencrab.ontology.query import HybridQuery
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
     store = LocalSQLDocStore(str(run_dir / "doc.db"))
@@ -1194,6 +1193,11 @@ def _invariants(run_dir: Path, corpus: Path, cap25: int, cap: int, char_budget: 
                 nodes = trim_to_budget(store.list_nodes(limit=limit), max_chars=char_budget)
             return {n["node_id"] for n in nodes}
 
+        # The DB index has no character budget (#541), so the budget binds only the memory index.
+        hq = HybridQuery(NoGraph(), NoGraph())
+        hq._doc_store = store
+        if stored >= char_budget and hq._node_index_store() is None:
+            problems.append("stored properties reach the character budget")
         window25 = window_ids(cap25)
         window = window_ids(cap)
     finally:
@@ -1535,6 +1539,28 @@ def _cmd_run_with_watchdog(args, corpus, work, run_dir, out, manifest, packs, qu
         phase_cpu["warm"] = time.process_time() - cpu0
         report["queries"] = per_query
 
+    empty_legs = {name: {"ids": [], "warnings": []} for name in ("bm25", "fts", "vector")}
+
+    with trace_obs.phase("phase.default"):
+        # A question that names no pack, as the product asks it by default (step 5, #1218). Quality only, no latency.
+        cpu0 = time.process_time()
+        default_queries: list[dict[str, Any]] = []
+        for q in queries:
+            if q["pack_ids"] is not None or q["auto_pack"]:
+                continue
+            with watchdog.operation(f"default:{q['qid']}"):
+                sel = resolve_packs(None, None, False, scope=scope)
+                outcome = hq.query(q["text"], pack_ids=sel.effective_pack_ids, full_scope=scope,
+                                   spaces=q["spaces"], limit=q["limit"], prefer_pack=sel.auto_pack_active)
+            judged = judge_bundle(q, truth, readable,
+                                  {"effective": list(sel.effective_pack_ids), "warnings": [w.code for w in sel.warnings]},
+                                  empty_legs,
+                                  {"items": _items_from_results(outcome.results), "warnings": list(outcome.warnings)})
+            default_queries.append({"qid": q["qid"], "kind": q["kind"], "preferred": outcome.selected_packs,
+                                    "combined_warnings": list(outcome.warnings), "combined": judged["combined"]})
+        phase_cpu["default"] = time.process_time() - cpu0
+        report["default_queries"] = default_queries
+
     with trace_obs.phase("phase.freshness"):
         # Freshness (step 6).
         cpu0 = time.process_time()
@@ -1703,7 +1729,6 @@ def _cmd_run_with_watchdog(args, corpus, work, run_dir, out, manifest, packs, qu
                             record_request("accepted", accepted_for_metric=True)
                             selection = {"effective": list(sel.effective_pack_ids),
                                          "warnings": [w.code for w in sel.warnings]}
-                            empty_legs = {name: {"ids": [], "warnings": []} for name in ("bm25", "fts", "vector")}
                             combined = {"items": _items_from_results(outcome.results), "warnings": list(outcome.warnings)}
                             judged = judge_bundle(q, truth, readable, selection, empty_legs, combined)
                             conc_violations["leak"] += bool(judged["combined"]["flags"]["leak"])
@@ -1839,12 +1864,13 @@ def _cmd_run_with_watchdog(args, corpus, work, run_dir, out, manifest, packs, qu
     req["quality_leak"] = {"observed": defects["leak"] + defects["concurrent_leak"], "limit": 0}
     req["quality_dup"] = {"observed": defects["dup"] + defects["concurrent_dup"], "limit": 0}
     req["quality_combined_non_pass"] = {"observed": non_pass.get("combined", 0), "limit": 0}
+    req["quality_default_non_pass"] = {"observed": sum(q["combined"]["class"] != "pass" for q in default_queries), "limit": 0}
     req["quality_leg_non_pass"] = {"observed": {k: v for k, v in non_pass.items() if k != "combined"},
                                    "limit": 0}
     req["quality_partial_silent"] = {"observed": defects["partial_silent"], "limit": 0}
     req["quality_scope_error"] = {"observed": defects["scope_error"], "limit": 0}
     req["quality_warning_dropped"] = {"observed": defects["warning_dropped"], "limit": 0}
-    for key in ("quality_leak", "quality_dup", "quality_combined_non_pass", "quality_partial_silent",
+    for key in ("quality_leak", "quality_dup", "quality_combined_non_pass", "quality_default_non_pass", "quality_partial_silent",
                 "quality_scope_error", "quality_warning_dropped"):
         req[key]["met"] = req[key]["observed"] == 0
     req["quality_leg_non_pass"]["met"] = all(v == 0 for v in req["quality_leg_non_pass"]["observed"].values())
