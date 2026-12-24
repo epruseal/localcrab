@@ -40,12 +40,13 @@ from opencrab.ontology import bm25 as _bm25_mod
 from opencrab.ontology import claim_status as _claim_status
 from opencrab.ontology import leg_failure as _leg_failure
 from opencrab.ontology import result_text as _result_text
+from opencrab.ontology.builder import node_vector_metadata
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.reranker import _RRF_K
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
-from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, text_id_source
+from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, derive_text_id, text_id_source
 from opencrab.pack.write_gate import public_properties
 from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_ID
 from opencrab.stores import _prepared_embeddings
@@ -412,6 +413,8 @@ _FOLDED_MEMBERS = "_folded_members"
 # #1152: the session that a version of its text belongs to, and the versions a result folds.
 _FOLD_SESSION = "_fold_session"
 _FOLDED_VERSIONS = "_folded_versions"
+# #1217: what the place in the ranking gave to an item. It stays when the text of a session takes the place.
+_PLACE_KEYS = frozenset({"source", "score", "rerank_score", "raw_score"})
 # #571: This constant sets how many hits of each lexical leg (BM25, FTS) the
 # query passes to _reserve_leg_tops as candidates. The contract is in
 # docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
@@ -1761,19 +1764,21 @@ class HybridQuery:
         proof_packs: set[str],
     ) -> QueryOutcome:
         """The first ``limit`` ranked items as results. See ``query`` for the parameters."""
-        merged, warnings = found.items, found.warnings
-        parts_by_node, arrivals_by_node = found.parts, found.arrivals
+        # Two steps can need the same node, so each node is read once.
+        read_shown = functools.cache(lambda node_id: self._read_node(node_id, pack_ids))
+        # First of all: the steps below use the id of the shown node.
+        merged = self._with_session_texts(found, limit, read_shown, source_rows, proof_packs)
+        warnings, parts_by_node, arrivals_by_node = found.warnings, found.parts, found.arrivals
 
         # #810 HS1 (design 8.2): one version block per revision result of the returned
         # window, folded members included. The cost is bound by the returned results.
         blocks: dict[str, dict[str, Any]] = {}
         if version is not None and version.present:
-            shown = merged[:limit] if limit >= 0 else merged
-            ids = [item.get("node_id") for item in shown]
-            ids += [m.get("node_id") for item in shown for m in (item.get(_FOLDED_MEMBERS) or [])]
+            ids = [item.get("node_id") for item in merged]
+            ids += [m.get("node_id") for item in merged for m in (item.get(_FOLDED_MEMBERS) or [])]
             blocks = version.blocks(i for i in ids if is_revision(i))
 
-        links = self._result_links(merged[:limit], pack_ids, spaces, warnings)
+        links = self._result_links(merged, pack_ids, spaces, warnings)
 
         unread: set[str] = set()  # The revisions whose node gave no answer about its origin.
 
@@ -1801,7 +1806,7 @@ class HybridQuery:
             parts = parts_by_node.get(node_id) if node_id else None
             node_props: dict[str, Any] | None = None
             revision = node_id in blocks
-            read_node = functools.cache(lambda: self._read_node(node_id, pack_ids))
+            read_node = functools.partial(read_shown, node_id)
             if parts is not None and parts.from_node:
                 if not parts.bodies:
                     parts = _with_own_source(
@@ -1877,7 +1882,7 @@ class HybridQuery:
 
         # Convert back to QueryResult
         with span("result_convert"):
-            results = [to_result(item) for item in merged[:limit]]
+            results = [to_result(item) for item in merged]
         if unread and self._graph.available:  # A closed store has its own line already.
             warnings.append(_leg_failure.revisions_unread(len(unread)))
         return QueryOutcome(results=results, warnings=warnings)
@@ -1979,6 +1984,76 @@ class HybridQuery:
             if len(group) > 1:
                 for item in group:
                     item[_FOLD_SESSION] = key
+
+    @observed("query.session_texts")
+    def _with_session_texts(
+        self,
+        found: _Found,
+        limit: int,
+        read_node: Callable[[str], dict[str, Any] | None],
+        source_rows: _SourceRows,
+        proof_packs: set[str],
+    ) -> list[dict[str, Any]]:
+        """The first ``limit`` items. A session record without a text gives its place to the text (#1217).
+
+        A client writes the record of a session as an evidence/LogEntry node ``<id>``. The text
+        that it sends with the same id gets its own node (#470). The record has a title and dates
+        only, so it is near a question with the name of the project, but it answers nothing. Its
+        place shows the folded version with the highest score, or the node of ``derive_text_id``.
+        The rank and the score stay, and the record goes to ``_folded_versions``. ``found`` gets
+        the parts and the arrivals of a node that no leg found.
+        """
+        shown = found.items[:limit]
+        taken = {node_id for item in shown for node_id in _held_ids(item)}
+
+        def stored(node_id: str, pack_id: str, node_type: str) -> tuple[dict[str, Any], bool] | None:
+            """The evidence node of this type in the pack, and whether a text is stored for it."""
+            node = read_node(node_id) or {}
+            if (node.get("space"), node.get("node_type"), node.get("pack_id")) != ("evidence", node_type, pack_id):
+                return None
+            if str(node.get("text") or "").strip():
+                return node, True
+            row = _proven_source(source_rows, node_id, proof_packs)
+            return node, row is not None and row[0]["pack_id"] == pack_id
+
+        def text_item(record_id: str, pack_id: str) -> dict[str, Any] | None:
+            text_id = derive_text_id(record_id)
+            if text_id is None or text_id in taken:  # Another result shows this node.
+                return None
+            node, has_text = stored(text_id, pack_id, "TextUnit") or ({}, False)
+            if not has_text or node.get("source_id") != record_id:
+                return None
+            found.parts[text_id] = _result_text.ResultParts(
+                from_node=True, props=node, node_type="TextUnit", space="evidence")
+            return {"node_id": text_id, "metadata": node_vector_metadata("evidence", text_id, pack_id)}
+
+        def with_text(item: dict[str, Any]) -> dict[str, Any]:
+            record_id, pack_id = item.get("node_id"), scope_pack_id(item)
+            parts = found.parts.get(record_id) if isinstance(record_id, str) else None
+            if (
+                not pack_id or parts is None or parts.bodies or item.get(_FOLDED_MEMBERS)
+                or parts.node_type not in (None, "LogEntry") or parts.space not in (None, "evidence")
+            ):
+                return item
+            record = stored(record_id, pack_id, "LogEntry")
+            if record is None or record[1]:
+                return item
+            versions = item.get(_FOLDED_VERSIONS) or []
+            text = versions[0] if versions else text_item(record_id, pack_id)
+            # A value that a caller wrote under the name of the fold is not overwritten.
+            if text is None or _FOLD_METADATA_KEY in (text.get("metadata") or {}):
+                return item
+            text_id = text["node_id"]
+            if record_id in found.arrivals:
+                found.arrivals[text_id] = [*found.arrivals[record_id], *found.arrivals.get(text_id, [])]
+            return {
+                **{key: value for key, value in text.items() if key not in _PLACE_KEYS},
+                **{key: value for key, value in item.items() if key in _PLACE_KEYS},
+                "graph_context": item.get("graph_context") or text.get("graph_context"),
+                _FOLDED_VERSIONS: [item, *versions[1:]],
+            }
+
+        return [with_text(item) for item in shown]
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
         """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""
