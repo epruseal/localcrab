@@ -36,7 +36,7 @@ def _places(keys: np.ndarray, rows: np.ndarray) -> np.ndarray:
 
 def _whole(keys: np.ndarray, count: int) -> bool:
     """True when ``keys`` are ``count`` numbers that ascend and have no repeat."""
-    return keys.size == count and not np.any(np.diff(keys) <= 0)
+    return keys.size == count and bool((keys[1:] > keys[:-1]).all())
 
 
 class ScopeDocs:
