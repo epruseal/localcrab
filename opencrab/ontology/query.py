@@ -45,6 +45,7 @@ from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.reranker import _RRF_K
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
+from opencrab.ontology.text_cues import RARE_NAME
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
 from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, derive_text_id, text_id_source
 from opencrab.pack.write_gate import public_properties
@@ -421,6 +422,7 @@ _RECORD = "_session_record"
 # query passes to _reserve_leg_tops as candidates. The contract is in
 # docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
 _LEXICAL_TOP_DEPTH = 2
+_FUSION_WARNING = "fusion: {} leg top hit(s) fall outside the returned results"
 _FOLD_METADATA_KEY = "folded_duplicates"
 _PRIVATE_PROVENANCE = "_query_provenance"
 _PRIVATE_PROVENANCE_INVALIDATED = "_query_provenance_invalidated"
@@ -664,6 +666,7 @@ class _Found:
     parts: dict[str, Any] = field(default_factory=dict)       # node_id -> the stored pieces that the legs found
     arrivals: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     most: int | None = None                                   # the rerank cap
+    tops: list[str] = field(default_factory=list)             # the lexical top hits that hold a rare name (#1218)
 
 
 def _held(item: dict[str, Any]) -> list[dict[str, Any]]:
@@ -701,9 +704,12 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
     The two give one result each in turn, and the ranking over all packs starts. A result
     that is already in the list, also as a folded one, is passed over for the next one of the
     same ranking. So the first place stays, and the first half of both rankings is in the
-    answer. A sum of ``1 / (60 + rank)`` does not do this: a tenth place in both rankings is
+    answer, but for the places that the kept hits below take. A sum of ``1 / (60 + rank)`` does not do this: a tenth place in both rankings is
     above a first place in one. The score of a result is the higher one of its two scores,
-    and never above the score before it. Contract: docs/ARCHITECTURE.md, "앞세운 팩".
+    and never above the score before it. The first hits of the BM25 and FTS legs over all packs
+    that hold a rare name stay in the answer (#1218): they can be in the second half of the
+    ranking, because the other words of the question are common. They take the last places.
+    Contract: docs/ARCHITECTURE.md, "앞세운 팩".
     """
     def score(item: dict[str, Any]) -> float:
         return item.get("rerank_score") or item.get("score") or 0.0
@@ -721,7 +727,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
     taken: set[str] = set()
     top = math.inf
     turns = [(whole, iter(whole.items)), (own, iter(own.items))]
-    while turns and len(out.items) < most:
+    while turns and (whole.tops or len(out.items) < most):
         found, rest = turn = turns.pop(0)
         item = next((each for each in rest if not _held_ids(each) & taken), None)
         if item is None:
@@ -732,6 +738,10 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
         top = min(top, max([score(item), *(best[node_id] for node_id in ids)]))
         out.items.append({**item, "score": top, "rerank_score": top})  # the reader of an item takes a zero for a missing score
         out.parts.update({node_id: found.parts[node_id] for node_id in ids if node_id in found.parts})
+    out.items = _reserve_leg_tops(out.items, whole.tops, [], most)[0][:most]
+    # A group that was passed over is not in the list at all, so the count comes from the answer.
+    if lost := len({*whole.tops} - {node_id for item in out.items for node_id in _held_ids(item)}):
+        out.warnings.append(_FUSION_WARNING.format(lost))
     return out
 
 
@@ -1723,6 +1733,7 @@ class HybridQuery:
 
         # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
         # Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
+        tops: list[str] = []
         if limit >= 1:
             window = limit if rerank_cap is None else min(limit, rerank_cap)
             place_ids: list[str] = []
@@ -1743,15 +1754,16 @@ class HybridQuery:
                         target.append(node_id)
             merged, outside = _reserve_leg_tops(merged, place_ids, warn_ids, window)
             if outside:
-                warnings.append(
-                    f"fusion: {outside} leg top hit(s) fall outside the returned results"
-                )
+                warnings.append(_FUSION_WARNING.format(outside))
+            named = {h.get("node_id") for hits in (bm25_hits, fts_hits) for h in hits[:_LEXICAL_TOP_DEPTH]
+                     if h.get(RARE_NAME)}
+            tops = [node_id for node_id in place_ids if node_id in named]
         if rerank_cap is not None:
             # A search leg can stop at the same number, so the full list does not tell whether more match.
             if limit > rerank_cap and len(merged) >= rerank_cap:
                 warnings.append(f"limit: a query with reranking returns at most {rerank_cap} results; more can match")
             merged = merged[:rerank_cap]
-        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap)
+        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap, tops)
 
     def _shown(
         self,
@@ -2327,6 +2339,7 @@ class HybridQuery:
                 "score": h.get("score", 0.0),
                 "text": h.get("text"),
                 "metadata": h.get("metadata") or {},
+                **({RARE_NAME: True} if h.get(RARE_NAME) else {}),
             })
         return out
 

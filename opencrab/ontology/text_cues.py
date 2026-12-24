@@ -83,6 +83,34 @@ def without_particles(text: str) -> str:
     return _NAME_AND_PARTICLE_RE.sub(r"\1", text)
 
 
+# #1218: a name that this many documents of the searched packs hold, or fewer, points to its documents.
+RARE_NAME_DOCS = 10
+# The key of a BM25 or FTS hit that holds such a name of the question. It is absent when the hit holds
+# none, and when the search cannot tell (PostgreSQL). It never reaches a QueryResult.
+RARE_NAME = "_rare_name"
+_NAME_RE = re.compile(r"(?=_*[A-Za-z0-9])[A-Za-z0-9_]{2,200}")
+
+
+def is_name(word: str) -> bool:
+    """Whether a word of the question is an identifier: ASCII letters, digits and ``_``, two or more.
+
+    The upper limit keeps the three searches equal: the node index stores a very long word as a hash.
+    """
+    return _NAME_RE.fullmatch(word) is not None
+
+
+def question_names(text: str) -> set[str]:
+    """The identifiers of a QUESTION in lower case, also the ones joined to Hangul.
+
+    ``tokenize`` cuts a word with Hangul into fragments ("2024년" gives "024"). A fragment is not a word
+    of the question, so it is not here. A number joined to Hangul is a quantity or a date, not a name.
+    """
+    found: set[str] = set()
+    for token, name in words_and_names(text.lower()):
+        found.update([name] if name else _ASCII_PART_RE.findall(token) if HANGUL_RE.search(token) else [token])
+    return {word for word in found if is_name(word)}
+
+
 class Form(NamedTuple):
     """Another form of a name of the question (#1062).
 

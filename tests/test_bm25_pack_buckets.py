@@ -14,9 +14,11 @@ import random
 from collections import Counter
 from typing import Any
 
+import pytest
+
 from opencrab.ontology.bm25 import _B, _DELTA, _K1, BM25Index, _node_text
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
-from opencrab.ontology.text_cues import tokenize
+from opencrab.ontology.text_cues import RARE_NAME, tokenize
 
 _WORDS = ["alpha", "beta", "gamma", "delta", "common"]
 
@@ -122,6 +124,11 @@ def _mixed_nodes() -> list[dict[str, Any]]:
     return nodes
 
 
+def _unmarked(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The hits without the mark of #1218, which the old algorithm does not have."""
+    return [{key: value for key, value in hit.items() if key != RARE_NAME} for hit in hits]
+
+
 def test_equivalence_with_full_scan_oracle() -> None:
     index = BM25Index.build(_mixed_nodes())
     scopes = [
@@ -142,7 +149,7 @@ def test_equivalence_with_full_scan_oracle() -> None:
     for scope, query, spaces, limit in itertools.product(
         scopes, queries, [None, ["claim"], ["evidence"], ["claim", "evidence"]], [1, 3, 7, 50]
     ):
-        got = index.search(query, spaces=spaces, limit=limit, pack_ids=scope)
+        got = _unmarked(index.search(query, spaces=spaces, limit=limit, pack_ids=scope))
         want = _oracle_search(index, query, spaces, limit, scope)
         assert got == want, (scope, query, spaces, limit)
 
@@ -150,7 +157,7 @@ def test_equivalence_with_full_scan_oracle() -> None:
 def test_ties_across_packs_keep_document_order_at_limit_boundary() -> None:
     nodes = [_node(f"t{i}", "alpha", properties_pack="A" if i % 2 == 0 else "B") for i in range(10)]
     index = BM25Index.build(nodes)
-    got = index.search("alpha", limit=3, pack_ids=["B", "A"])
+    got = _unmarked(index.search("alpha", limit=3, pack_ids=["B", "A"]))
     assert [h["node_id"] for h in got] == ["t0", "t1", "t2"]
     assert got == _oracle_search(index, "alpha", None, 3, ["B", "A"])
 
@@ -190,12 +197,14 @@ class _CountingList(list):
         return super().__getitem__(key)
 
 
-def test_single_pack_search_visits_only_that_packs_documents() -> None:
+@pytest.mark.parametrize(("word", "marked"), [("alpha", True), ("측정", False)])
+def test_single_pack_search_visits_only_that_packs_documents(word: str, marked: bool) -> None:
+    """A rare name (#1218) costs one more read of the terms for each returned hit, and other words cost none."""
     total, small_pack_size = 300, 5
     nodes = [
         _node(
             f"n{i}",
-            "alpha common",
+            "alpha 측정 common",
             properties_pack="small" if i < small_pack_size else f"big{i % 7}",
         )
         for i in range(total)
@@ -205,8 +214,8 @@ def test_single_pack_search_visits_only_that_packs_documents() -> None:
     index._tokens = _CountingList(index._tokens)
 
     limit = 2
-    hits = index.search("alpha", limit=limit, pack_ids=["small"])
+    hits = index.search(word, limit=limit, pack_ids=["small"])
 
     assert len(hits) == limit
-    assert index._tokens.reads <= small_pack_size
+    assert index._tokens.reads <= small_pack_size + (limit if marked else 0)
     assert index._docs.reads <= small_pack_size + limit
