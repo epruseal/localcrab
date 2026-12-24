@@ -52,7 +52,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
-from opencrab.stores._embedding_utils import l2_normalize
+from opencrab.stores._embedding_utils import EmbeddingAnswerError, l2_normalize
 
 logger = logging.getLogger(__name__)
 
@@ -182,8 +182,11 @@ def _label(index: int) -> str:
 def _failure_summary(exc: BaseException) -> str:
     """primary 실패 로그에 싣는 예외 요약(#593). 예외 형 이름과, 예외가 HTTP 응답을
     가지면 그 상태 코드만 담는다. 예외 문장은 요청 URL 등을 담으므로 싣지 않는다.
-    상태 코드 읽기가 실패하면 형 이름만 낸다(관측이 폴백 흐름을 바꾸지 않게 한다)."""
+    상태 코드 읽기가 실패하면 형 이름만 낸다(관측이 폴백 흐름을 바꾸지 않게 한다).
+    ``EmbeddingAnswerError``의 문장은 이름과 차원만 담으므로 함께 싣는다(#1233)."""
     name = type(exc).__name__
+    if isinstance(exc, EmbeddingAnswerError):
+        return f"{name}: {exc}"
     try:
         status = getattr(getattr(exc, "response", None), "status_code", None)
     except Exception:

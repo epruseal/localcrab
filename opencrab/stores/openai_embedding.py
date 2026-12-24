@@ -18,11 +18,12 @@ Ollama, vLLM, Text-Embeddings-Inference, 실제 OpenAI API 등 동일 스펙을 
 """
 
 import logging
+import time
 from typing import Any
 
 import httpx
 
-from opencrab.stores._embedding_utils import l2_normalize
+from opencrab.stores._embedding_utils import EmbeddingAnswerError, l2_normalize, require_dim
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,17 @@ def _in_input_order(items: list[dict[str, Any]], count: int) -> list[dict[str, A
     return sorted(items, key=lambda item: item["index"])
 
 
+# 다른 이름으로 답한 서버의 목록을 다시 읽는 간격(초).
+_MODELS_AGE = 600.0
+
+
+def _shown(name: str) -> str:
+    """기록과 오류에 적을 모델의 이름. 서버가 주는 값이므로 주소일 수 있는 것은 적지 않는다(#593)."""
+    if "://" in name or "@" in name:
+        return "<name redacted>"
+    return "".join(ch if ch.isprintable() else "?" for ch in name[:80])
+
+
 class OpenAIEmbeddingFunction:
     """OpenAI 호환 /v1/embeddings 호출 EF.
 
@@ -85,7 +97,7 @@ class OpenAIEmbeddingFunction:
     model : str
         임베딩 모델 id. 예: "text-embedding-kure-v1", "text-embedding-3-small"
     dim : int
-        임베딩 차원 (KURE = 1024). 검증·로그용; 실제 clip 은 없음.
+        임베딩 차원 (KURE = 1024). 서버가 다른 차원으로 답하면 EmbeddingAnswerError다.
     timeout : float
         HTTP 타임아웃(초). 기본 30s. 네트워크 지연에 따라 조정.
     batch : int
@@ -110,6 +122,8 @@ class OpenAIEmbeddingFunction:
         self._timeout = timeout
         self._batch = batch
         self._api_key = api_key or None
+        # 서버가 답한 다른 이름마다 (그 벡터를 거부하는가, 목록을 다시 읽을 시각).
+        self._answers: dict[str, tuple[bool, float]] = {}
 
     @property
     def api_base(self) -> str:
@@ -134,18 +148,47 @@ class OpenAIEmbeddingFunction:
     def ping(self) -> bool:
         """서버가 응답하면 True. ResilientEF 헬스 TTL 캐시에서 사용."""
         try:
-            resp = httpx.get(
-                f"{self._api_base}/models",
-                headers=self._headers(),
-                timeout=5.0,
-            )
-            return resp.status_code == 200
+            return self._get_models().status_code == 200
         except Exception:
             return False
 
     # ------------------------------------------------------------------
     # 내부
     # ------------------------------------------------------------------
+
+    def _get_models(self) -> httpx.Response:
+        return httpx.get(f"{self._api_base}/models", headers=self._headers(), timeout=5.0)
+
+    def _check_model(self, answered: Any) -> None:
+        """응답의 ``model``이 요청한 모델인지 본다(#1233).
+
+        서버가 두 이름을 모두 목록에 두면 서로 다른 모델이므로 그 벡터를 거부한다. 답한 이름이 목록에 없으면
+        같은 모델의 다른 이름일 수 있다. 모델 하나만 띄우는 서버, 별칭을 주는 게이트웨이, 판을 붙여 답하는 서버가
+        그렇다. 그때는 벡터를 쓰고 경고를 한 번 남긴다. 목록을 읽지 못하면 앞의 판정을 지키고, 없으면 쓴다.
+        """
+        if not isinstance(answered, str) or not answered or answered.casefold() == self._model.casefold():
+            return
+        name = answered.casefold()
+        known = self._answers.get(name)
+        if known is None or time.monotonic() >= known[1]:
+            listed = self._listed_models()
+            refused = {name, self._model.casefold()} <= listed if listed is not None else known is not None and known[0]
+            self._answers[name] = (refused, time.monotonic() + _MODELS_AGE)
+            if not refused and known is None:
+                logger.warning(
+                    "임베딩 서버가 다른 이름으로 답했다. 벡터는 쓴다: 요청 %s, 응답 %s", _shown(self._model), _shown(answered))
+        if self._answers[name][0]:
+            raise EmbeddingAnswerError(
+                f"the embedding server answered with model {_shown(answered)}, not {_shown(self._model)}")
+
+    def _listed_models(self) -> set[str] | None:
+        """``/models``의 이름. 읽지 못하면 ``None``이다."""
+        try:
+            resp = self._get_models()
+            resp.raise_for_status()
+            return {item["id"].casefold() for item in resp.json()["data"]}
+        except Exception:  # noqa: BLE001 -- 목록이 없는 서버도 있다. 임베딩은 이미 받았다.
+            return None
 
     def _headers(self) -> dict[str, str]:
         """api_key 가 설정된 경우에만 Authorization 헤더를 반환."""
@@ -163,5 +206,7 @@ class OpenAIEmbeddingFunction:
         resp.raise_for_status()
         data = resp.json()
         vecs = [item["embedding"] for item in _in_input_order(data["data"], len(texts))]
+        require_dim(vecs, self._dim, "the embedding server")
+        self._check_model(data.get("model"))
         # KURE 등은 이미 L2 정규화된 벡터를 반환하나, 안전하게 재정규화.
         return [l2_normalize(v) for v in vecs]

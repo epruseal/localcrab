@@ -1093,3 +1093,15 @@ sqlite3 <데이터 폴더>/doc_store.db 'VACUUM;'
 | 찾는 일이 두 번이다. 임베딩은 한 번이다 | 시간이 중요하면 끈다 |
 
 재현 명령: `pytest tests/test_issue1205_preferred_pack.py tests/test_issue1205_query_entries.py -q`.
+
+## 28. 임베딩 서버가 다른 모델로 답할 때
+
+서버가 요청하지 않은 모델이나 `EMBED_DIM`과 다른 차원으로 답한 벡터를 쓰지 않는다(#1233). 전에는 차원이 같으면 조용히 저장했다. 규칙은 [임베딩 백엔드](./ARCHITECTURE.md#8-임베딩-백엔드-embedding_backend)에 있다.
+
+| 로그 | 할 일 |
+|---|---|
+| `EmbeddingAnswerError: ... answered with model A, not B` | 서버에 B가 올라와 있는지 본다. A와 B가 같은 모델의 두 이름이면 `OPENAI_EMBED_MODEL`을 A로 바꾼다 |
+| `EmbeddingAnswerError: ... returned N dimensions, but EMBED_DIM is M` | 모델과 `EMBED_DIM`을 맞춘다. 저장된 벡터와 같은 모델이어야 한다 |
+| `임베딩 서버가 다른 이름으로 답했다. 벡터는 쓴다` | 별칭이면 할 일이 없다. 모르는 이름이면 서버의 모델을 확인한다 |
+
+이미 저장된 벡터가 어느 모델의 것인지는 저장된 자료로 알 수 없다. 다른 모델로 답하던 기간에 쓴 것이 있으면 그 자료를 다시 적재한다.

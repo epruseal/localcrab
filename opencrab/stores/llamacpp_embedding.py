@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.observability.db_errors import redacted_chain_text
-from opencrab.stores._embedding_utils import l2_normalize
+from opencrab.stores._embedding_utils import l2_normalize, require_dim
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +139,7 @@ class LlamaCppEmbeddingFunction:
                     "로컬 GGUF 긴 입력 분할 완료: 창 %d개, %.1f초",
                     total, time.monotonic() - started,
                 )
-            return result
+            return require_dim(result, self._dim, "the local GGUF model")
         finally:
             self._return_lease()
 

@@ -77,6 +77,7 @@ def make(tmp_path, monkeypatch):
     def build(**kw) -> LlamaCppEmbeddingFunction:
         kw.setdefault("idle_unload_seconds", 0)
         kw.setdefault("n_ctx", LIMIT)
+        kw.setdefault("dim", 1 + len(MARKERS))
         return LlamaCppEmbeddingFunction(gguf_path=str(gguf), **kw)
 
     return build
