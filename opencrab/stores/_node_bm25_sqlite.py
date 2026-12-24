@@ -26,6 +26,7 @@ from typing import Any
 from opencrab.stores import _fts_rowid_guard as _rowid_guard
 from opencrab.stores import _node_bm25_cache as _cache
 from opencrab.stores import _node_bm25_prune as _prune
+from opencrab.stores import _node_bm25_scope as _scope
 from opencrab.stores._source_fts_sqlite import DerivedRowProtectionError
 
 logger = logging.getLogger(__name__)
@@ -648,27 +649,19 @@ def _scope_statistics(
     n_docs: int,
     dfs: dict[str, int],
     cfs: dict[str, int],
-) -> tuple[int, int, dict[str, int]]:
+) -> tuple[int, int, dict[str, int], _scope.ScopeDocs | None]:
     """``(N, total length, df per term)`` of the indexed documents in ``pack_set`` (#781).
 
     ``dfs`` and ``cfs`` are the index-wide values of the query terms. A session of the
-    #667 cache keeps the values of one database version.
+    #667 cache keeps the values of one database version. The last value is the documents
+    themselves for the pruner, or ``None`` when the scope is wide (#1215).
     """
     key = tuple(pack_set)
-    docs = session.scope_get(("docs", key)) if session is not None else None
-    if docs is None:
-        member, packs = _prune.pack_member("pack_id", "?", pack_set)
-        row = conn.execute(
-            f"SELECT COUNT(*), TOTAL(dl) FROM {DOCS} WHERE {member}", (packs,)
-        ).fetchone()
-        docs = (int(row[0]), int(row[1]))
-        if session is not None:
-            session.scope_put(("docs", key), docs)
-    n_scope, len_scope = docs
+    n_scope, len_scope, scope = _scope.read_scope(conn, FTS, DOCS, key, n_docs, session)
     if n_scope == n_docs:
         # Every indexed document is in the scope, so the index-wide df is the scope df.
-        return n_scope, len_scope, dict(dfs)
-    return n_scope, len_scope, _scope_frequencies(conn, session, key, dfs, cfs)
+        return n_scope, len_scope, dict(dfs), scope
+    return n_scope, len_scope, _scope_frequencies(conn, session, key, dfs, cfs, scope), scope
 
 
 def _scope_frequencies(
@@ -677,6 +670,7 @@ def _scope_frequencies(
     key: tuple[str, ...],
     dfs: dict[str, int],
     cfs: dict[str, int],
+    scope: _scope.ScopeDocs | None = None,
 ) -> dict[str, int]:
     """df of each term among the indexed documents of the packs in ``key`` (#781).
 
@@ -685,6 +679,7 @@ def _scope_frequencies(
     index-wide df, the term's df is counted again from the instance vocabulary, which the
     full computation reads. A heavy term's value is cached, as its index-wide pair is (#667).
     ``CROSS JOIN`` keeps the term's rows as the outer loop, as in ``_match_docs`` (#1193).
+    With ``scope``, the count comes from its arrays and the pruner uses the same read (#1215).
     """
     # ?1 is the term (the MATCH statement uses it twice) and ?2 is the pack list.
     member, packs = _prune.pack_member("d.pack_id", "?2", list(key))
@@ -696,14 +691,17 @@ def _scope_frequencies(
             if hit is not None:
                 out[term] = hit[0]
                 continue
-        match = '"' + term.replace('"', '""') + '"'
-        total, scoped = conn.execute(
-            f"SELECT (SELECT count(*) FROM {FTS} WHERE {FTS} MATCH ?1), count(*) "
-            f"FROM {FTS} f CROSS JOIN {DOCS} d ON d.doc_key = f.rowid "
-            f"WHERE {FTS} MATCH ?1 AND {member}",
-            (match, packs),
-        ).fetchone()
-        if int(total) != df:
+        if scope is not None:
+            held = scope.holding(term, df, cfs[term])
+            total, scoped = (df, held.sum()) if held is not None else (None, None)
+        else:
+            total, scoped = conn.execute(
+                f"SELECT (SELECT count(*) FROM {FTS} WHERE {FTS} MATCH ?1), count(*) "
+                f"FROM {FTS} f CROSS JOIN {DOCS} d ON d.doc_key = f.rowid "
+                f"WHERE {FTS} MATCH ?1 AND {member}",
+                (_prune.match_phrase(term), packs),
+            ).fetchone()
+        if total != df:
             logger.warning("node BM25 scope df read the vocabulary table: match count differs")
             scoped = conn.execute(
                 f"SELECT count(DISTINCT v.doc) FROM {VINST} v CROSS JOIN {DOCS} d ON d.doc_key = v.doc "
@@ -841,7 +839,7 @@ def _search(
                     session.stats_put(term, int(df), int(cnt))
     # #781: N, avgdl and df of the scores come from the indexed documents of the requested
     # packs, so documents of other packs do not change the scores or the order.
-    n_scope, len_scope, scope_df = _scope_statistics(conn, session, pack_set, n_docs, dfs, cfs)
+    n_scope, len_scope, scope_df, scope = _scope_statistics(conn, session, pack_set, n_docs, dfs, cfs)
     if n_scope <= 0:
         return [], warnings
     avgdl = len_scope / n_scope
@@ -960,7 +958,7 @@ def _search(
                 pack_set=pack_set, spaces=spaces, limit=limit,
                 max_text_chars=max_text_chars,
                 node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=session,
-                row_cond=row_cond, slots=slots,
+                row_cond=row_cond, slots=slots, scope=scope,
             )
             return render(pruned, strict=True), warnings
         except _prune.PruneFallbackError as exc:

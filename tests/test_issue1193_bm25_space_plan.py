@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from opencrab.stores import _node_bm25_prune as prune
+from opencrab.stores import _node_bm25_scope as scope_mod
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests.test_issue914_node_bm25_bounds import (  # noqa: F401
@@ -86,7 +87,9 @@ def _check(conn, statements):
 
 @pytest.mark.parametrize("packs", [_PACKS[:1], _PACKS[:7]], ids=["one-pack", "packs"])
 @pytest.mark.parametrize("case", CASES, ids=_name)
-def test_every_term_statement_starts_at_the_term(store, path, packs, case):  # noqa: F811
+def test_every_term_statement_starts_at_the_term(store, monkeypatch, path, packs, case):  # noqa: F811
+    # 좁은 범위는 두 표를 잇지 않는다(#1215). 여기서는 넓은 범위의 문장을 본다.
+    monkeypatch.setattr(scope_mod, "WIDE_PART", 10**9)
     conn = store._fts_read_conn()
     terms = [term for question in _QUESTIONS for term in question.split()]
     statements = _joins(conn, lambda: [_search(store, question, packs, **case) for question in _QUESTIONS])

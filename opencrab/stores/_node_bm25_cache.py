@@ -38,7 +38,9 @@ class _Generation:
         # #781: statistics of one requested pack set. The key is a tuple whose first item
         # names the value ("docs" or "df"), so it never meets a key of ``stats``.
         self.scope: dict[tuple, tuple[int, ...]] = {}
-        self.postings: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+        # term -> (doc keys, tf). #1215: ("scope", packs) -> (doc keys, dl) of the documents of
+        # the packs, and ("scope", packs, term) -> the mask of those that hold the term.
+        self.postings: OrderedDict[Hashable, tuple[np.ndarray, ...]] = OrderedDict()
         self.bytes = 0
 
 
@@ -113,7 +115,7 @@ class PostingCache:
             gen = self._current(token)
             return gen is not None and term in gen.postings
 
-    def _postings_get(self, token: Hashable, term: str) -> tuple[np.ndarray, np.ndarray] | None:
+    def _postings_get(self, token: Hashable, term: Hashable) -> tuple[np.ndarray, ...] | None:
         with self._lock:
             gen = self._current(token)
             found = gen.postings.get(term) if gen is not None else None
@@ -122,8 +124,8 @@ class PostingCache:
                 self.counts["postings_hits"] += 1
             return found
 
-    def _postings_put(self, token: Hashable, term: str, keys: np.ndarray, tf: np.ndarray) -> bool:
-        size = int(keys.nbytes + tf.nbytes)
+    def _postings_put(self, token: Hashable, term: Hashable, arrays: tuple[np.ndarray, ...]) -> bool:
+        size = _bytes(arrays)
         if size > self._max_bytes:
             return False
         with self._lock:
@@ -132,11 +134,10 @@ class PostingCache:
                 return False
             old = gen.postings.pop(term, None)
             if old is not None:
-                gen.bytes -= int(old[0].nbytes + old[1].nbytes)
+                gen.bytes -= _bytes(old)
             while gen.postings and gen.bytes + size > self._max_bytes:
-                _term, (old_keys, old_tf) = gen.postings.popitem(last=False)
-                gen.bytes -= int(old_keys.nbytes + old_tf.nbytes)
-            gen.postings[term] = (keys, tf)
+                gen.bytes -= _bytes(gen.postings.popitem(last=False)[1])
+            gen.postings[term] = arrays
             gen.bytes += size
             self.counts["stores"] += 1
             return True
@@ -164,13 +165,16 @@ class Session:
     def has_postings(self, term: str) -> bool:
         return self._cache._postings_has(self._token, term)
 
-    def postings_get(self, term: str) -> tuple[np.ndarray, np.ndarray] | None:
+    def postings_get(self, term: Hashable) -> tuple[np.ndarray, ...] | None:
         return self._cache._postings_get(self._token, term)
 
-    def postings_put(self, term: str, keys: np.ndarray, tf: np.ndarray) -> bool:
-        """Take the two arrays. They become read-only; the caller must not change them."""
-        keys, tf = _frozen(keys), _frozen(tf)
-        return self._cache._postings_put(self._token, term, keys, tf)
+    def postings_put(self, term: Hashable, *arrays: np.ndarray) -> bool:
+        """Take the arrays. They become read-only; the caller must not change them."""
+        return self._cache._postings_put(self._token, term, tuple(_frozen(a) for a in arrays))
+
+
+def _bytes(arrays: tuple[np.ndarray, ...]) -> int:
+    return sum(int(a.nbytes) for a in arrays)
 
 
 def _frozen(array: np.ndarray) -> np.ndarray:
