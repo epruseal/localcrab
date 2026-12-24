@@ -22,13 +22,13 @@ from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 DECOYS = [f"d{n:02d}" for n in range(12)]
 
 
-def _legs(**tops: list[tuple[str, bool]]) -> HybridQuery:
-    """세 레그가 팩 a의 노드를 같은 차례로 찾는다. ``tops``는 레그가 그 앞에 두는 팩 b의 노드와 표시다."""
+def _legs(pack: str = "b", **tops: list[tuple[str, bool]]) -> HybridQuery:
+    """세 레그가 팩 a의 노드를 같은 차례로 찾는다. ``tops``는 레그가 그 앞에 두는 팩 ``pack``의 노드와 표시다."""
     hq = HybridQuery(MagicMock(available=False), MagicMock(available=False))
     hq._doc_store = MagicMock()
 
     def rows(leg: str, pack_ids: list[str]) -> list[dict[str, Any]]:
-        found = [("b", *top) for top in tops.get(leg, [])] + [("a", node, False) for node in DECOYS]
+        found = [(pack, *top) for top in tops.get(leg, [])] + [("a", node, False) for node in DECOYS]
         return [{"source": leg, "node_id": node, "score": 50.0 - n, "text": f"{leg} {node}", "metadata": {"pack_id": pack},
                  **({RARE_NAME: True} if marked else {})}
                 for n, (pack, node, marked) in enumerate(found) if pack in pack_ids]
@@ -41,8 +41,8 @@ def _legs(**tops: list[tuple[str, bool]]) -> HybridQuery:
     return hq
 
 
-def _ask(hq: HybridQuery, *, prefer: bool = True, limit: int = 10) -> Any:
-    return hq.query("질의", pack_ids=["a", "b"], limit=limit, prefer_pack=prefer)
+def _ask(hq: HybridQuery, *, prefer: bool = True, limit: int = 10, packs: tuple[str, ...] = ("a", "b")) -> Any:
+    return hq.query("질의", pack_ids=list(packs), limit=limit, prefer_pack=prefer)
 
 
 def _ids(outcome: Any) -> list[str]:
@@ -99,6 +99,22 @@ def test_a_marked_hit_whose_group_is_passed_over_gives_the_line():
 def test_a_top_hit_without_a_rare_name_changes_nothing(leg):
     got = _ask(_legs(**{leg: [("gold", False)]}))
     assert _ids(got) == DECOYS[:10] and _fusion(got) == []
+
+
+@pytest.mark.parametrize("leg", ["bm25", "fts"])
+@pytest.mark.parametrize("chosen", [True, False])
+def test_a_common_top_hit_takes_no_place_before_the_mix(monkeypatch, leg, chosen):
+    """고른 팩의 두 목록에 모두 있는 흔한 상위다. 자리를 받으면 열째 답이 밀려난다(#1238)."""
+    if not chosen:
+        monkeypatch.setattr("opencrab.ontology.query._vote", lambda items: None)
+    common, rare = (_legs("a", **{leg: [("gold", marked)]}) for marked in (False, True))
+    got = _ask(common)
+    assert bool(got.selected_packs) is chosen
+    assert _ids(got) == DECOYS[:10] and _fusion(got) == []
+    assert _ids(_ask(rare)) == [*DECOYS[:9], "gold"]
+    # 한 번만 찾는 질의는 흔한 상위도 지킨다.
+    for once in ({"prefer": False}, {"packs": ("a",)}):
+        assert _ids(_ask(common, **once)) == [*DECOYS[:9], "gold"]
 
 
 def test_a_top_hit_that_has_no_place_gives_one_line():
