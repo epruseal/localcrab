@@ -164,7 +164,7 @@ class SearchEnv(VersionEnv):
         finally:
             ctx.records.close()  # the test closes the stores itself (#949)
 
-    def cli(self, question: str, *args: str, envelope: bool = True):
+    def cli(self, question: str, *args: str, envelope: bool = True, pack: str | None = PACK):
         """CLI ``query``를 이 환경의 저장소로 부른다. ``CliRunner`` 결과를 돌려준다."""
         from types import SimpleNamespace
 
@@ -176,7 +176,7 @@ class SearchEnv(VersionEnv):
         stores = SimpleNamespace(vector=self.vec, graph=self.graph, doc=self.docs, sql=self.sql)
         self.monkeypatch.setattr(cli_mod, "_make_stores", lambda cfg, **k: stores)
         self.monkeypatch.setattr(auth_mod, "require_local_principal", lambda: self.principal)
-        argv = ["query", question, "--pack-id", PACK, *(["--json-envelope"] if envelope else []), *args]
+        argv = ["query", question, *(["--pack-id", pack] if pack else []), *(["--json-envelope"] if envelope else []), *args]
         return CliRunner().invoke(cli_mod.main, argv)
 
     # -- 일반 행 ----------------------------------------------------------

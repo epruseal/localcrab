@@ -425,8 +425,7 @@ def _plan_queries(
         plan.long.add(plan.pick(role))
     # #567: common-term queries are planned last, so the earlier queries, their
     # documents and every earlier pick stay the same. The common words are the
-    # top Zipf general words that no pack title or description holds, so an
-    # auto_pack query reaches the content probe.
+    # top Zipf general words that no pack title or description holds.
     named = {w for p in packs.values() for w in f"{p['title']} {p['description']}".split()}
     eligible = [w for w in vocab.words if w not in named]
     common = eligible[:COMMON_WORDS]

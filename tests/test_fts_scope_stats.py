@@ -3,7 +3,7 @@
 Design: docs/issue-814-fts-scope-stats.md. A source outside the call's
 ``pack_ids`` (for example another user's private pack) must not change the
 results, the order or the scores of the FTS leg (``keyword_search``,
-``keyword_search_per_pack``) or of the auto pack content probe.
+``keyword_search_per_pack``) or the pack that ``auto_pack`` prefers.
 
 The oracle tokenizes the corpus in Python. The corpus uses only lower-case
 ASCII words, words joined by ``_`` and Hangul words, so a split on every
@@ -21,7 +21,6 @@ import sqlite3
 
 import pytest
 
-from opencrab.ontology.pack_registry import PackInfo, _choose_by_content_with_warnings
 from opencrab.ontology.query import HybridQuery
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests.test_pack_move import _apply as _apply_move
@@ -880,7 +879,7 @@ def test_long_document_frequency(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# HybridQuery and the auto pack content probe
+# HybridQuery and auto_pack
 # ---------------------------------------------------------------------------
 
 
@@ -920,44 +919,6 @@ def test_hybrid_fts_leg_ignores_an_out_of_scope_pack(twins):
         hq_without.shutdown_bm25()
 
 
-def _probe_world(tmp_path, name: str, *, secret: bool) -> LocalSQLDocStore:
-    """Two readable packs tie on matched tokens; the FTS score picks the winner.
-
-    ``pa`` holds ``qxalpha`` many times and ``qxbeta`` once; ``pb`` the
-    other way round. The secret pack makes ``qxalpha`` common in the whole
-    table, which lowers its global idf.
-    """
-    store = _store(tmp_path / name)
-    if secret:
-        for i in range(60):
-            store.upsert_source(f"sec{i}", "qxalpha filler words here",
-                                {"pack_id": _SECRET})
-    store.upsert_source("a0", "qxalpha qxalpha qxalpha qxbeta", {"pack_id": "pa"})
-    store.upsert_source("a1", "plain words", {"pack_id": "pa"})
-    store.upsert_source("b0", "qxbeta qxbeta qxalpha", {"pack_id": "pb"})
-    store.upsert_source("b1", "qxbeta words", {"pack_id": "pb"})
-    store.upsert_source("c0", "unrelated text", {"pack_id": "pc"})
-    return store
-
-
-def _registry():
-    return [PackInfo(pack_id=p, title=f"t {p}", description="") for p in ("pa", "pb", "pc")]
-
-
-def _capture_scores(monkeypatch):
-    from opencrab.ontology import pack_registry
-
-    captured: list[dict] = []
-    real = pack_registry._accumulate
-
-    def spy(asked, pid, bm25_hits, fts_hits, found, recorded):
-        real(asked, pid, bm25_hits, fts_hits, found, recorded)
-        captured.append({p: dict(hits) for p, hits in found.items()})
-
-    monkeypatch.setattr(pack_registry, "_accumulate", spy)
-    return captured
-
-
 def _no_latency_warning(monkeypatch):
     """#827: the node BM25 latency warning follows the wall clock only, so a stalled
     search on one side would differ. The comparisons below keep the clock out."""
@@ -967,34 +928,8 @@ def _no_latency_warning(monkeypatch):
     monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
 
 
-@pytest.mark.parametrize("batch", [True, False])
-def test_content_probe_ignores_an_out_of_scope_pack(tmp_path, monkeypatch, batch):
-    """The selected pack and the accumulated probe scores do not depend on the
-    secret pack. ``batch=False`` forces the per-pack fallback loop."""
-    _no_latency_warning(monkeypatch)
-    with_secret = _probe_world(tmp_path, "with.db", secret=True)
-    without = _probe_world(tmp_path, "without.db", secret=False)
-    results = []
-    for store in (with_secret, without):
-        if not batch:
-            def boom(*_a, **_k):
-                raise RuntimeError("forced batch failure")
-            monkeypatch.setattr(store, "keyword_search_per_pack", boom)
-        captured = _capture_scores(monkeypatch)
-        hq = _hybrid(store)
-        try:
-            chosen, truncated, warnings = _choose_by_content_with_warnings(
-                "qxalpha qxbeta", _registry(), hq, None)
-        finally:
-            hq.shutdown_bm25()
-        results.append(([p.pack_id for p, _s, _t in chosen], truncated, warnings,
-                        captured[-1] if captured else {}))
-    assert results[0] == results[1]
-    assert results[0][0]
-
-
 def test_mcp_auto_pack_ignores_a_foreign_private_pack(tmp_path, monkeypatch):
-    """MCP ``ontology_query`` with ``auto_pack``: the selected pack, the results
+    """MCP ``ontology_query`` with ``auto_pack``: the preferred pack, the results
     and the warnings do not depend on another user's private sources, with the
     FTS leg on and off."""
     pytest.importorskip("fastapi")
@@ -1061,7 +996,9 @@ def test_mcp_auto_pack_ignores_a_foreign_private_pack(tmp_path, monkeypatch):
             got, want = responses
             assert got["pack_filter"] == want["pack_filter"], use_fts
             assert got["results"] == want["results"], use_fts
+            assert got["selected_packs"] == want["selected_packs"], use_fts
             assert got.get("warnings") == want.get("warnings"), use_fts
+            assert bool(got["selected_packs"]) is use_fts
     finally:
         close(with_world)
         close(without_world)

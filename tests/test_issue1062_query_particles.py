@@ -17,8 +17,6 @@ import pytest
 from opencrab.ontology.bm25 import BM25Index, bm25_idf, name_slots, query_idf
 from opencrab.ontology.pack_registry import (
     PackInfo,
-    _choose_by_content,
-    choose_packs,
     score_pack,
     score_packs,
 )
@@ -467,7 +465,7 @@ def test_the_cross_score_of_the_reranker_uses_the_word():
 
 
 # ---------------------------------------------------------------------------
-# 팩 자동 선택
+# 목록 검색의 팩 점수
 # ---------------------------------------------------------------------------
 
 
@@ -476,14 +474,14 @@ def test_the_cross_score_of_the_reranker_uses_the_word():
 def test_a_pack_with_the_name_is_chosen_with_and_without_a_particle(field, name):
     named = PackInfo(**{"pack_id": "named", field: name})
     other = PackInfo(pack_id="other", title="바다", description="문자 표기를 모은 팩")
-    apart = choose_packs(f"{name} 문자 표기", [other, named])
+    apart = score_packs(f"{name} 문자 표기", [other, named])[:1]
     assert [c[0] for c in apart] == [named]
-    joined = choose_packs(f"{name}에서 문자 표기", [other, named])
+    joined = score_packs(f"{name}에서 문자 표기", [other, named])[:1]
     assert [(c[0], c[1]) for c in joined] == [(c[0], c[1]) for c in apart]
 
 
 def test_a_noun_after_the_name_does_not_open_the_gate():
-    """"LG전자"는 "LG"와 다른 이름이다. 관문이 열리면 본문에 "LG전자"가 있는 팩을 찾는 탐침이 돌지 않는다."""
+    """"LG전자"는 "LG"와 다른 이름이다. 관문이 열리면 이름이 다른 팩이 목록 검색의 답이 된다."""
     assert score_packs("LG전자 냉장고", [PackInfo(pack_id="a", title="LG", keywords=["LG"])]) == []
 
 
@@ -491,19 +489,19 @@ def test_a_noun_after_the_name_does_not_open_the_gate():
 def test_a_particle_that_is_a_part_of_the_title(title, short):
     """질의에 적힌 그대로가 팩의 이름이면, 조사를 뺀 이름의 팩이 이기지 않는다."""
     exact = PackInfo(pack_id="exact", title=title)
-    assert choose_packs(f"{title} 요약", [PackInfo(pack_id=short), exact])[0][0] == exact
+    assert score_packs(f"{title} 요약", [PackInfo(pack_id=short), exact])[0][0] == exact
 
 
 def test_the_particle_stays_out_when_no_title_has_it():
     """다른 팩의 이름이 질의에 있어도, 그 이름에 조사가 든 것이 아니면 조사를 뺀 질의도 본다."""
     named, other = PackInfo(pack_id="named", title="ZX90R"), PackInfo(pack_id="other", title="표기")
-    assert [c[0] for c in choose_packs("ZX90R에서 표기", [other, named], limit=2)] == [named, other]
+    assert [c[0] for c in score_packs("ZX90R에서 표기", [other, named])[:2]] == [named, other]
 
 
 def test_the_title_and_the_label_are_read_apart():
     """맞은 것이 표지의 이름이면, 맞지 않은 제목에 조사 붙은 낱말이 있어도 조사를 뺀 질의를 본다."""
     packs = [PackInfo(pack_id="zx90r"), PackInfo(pack_id="other", title="ZX90R에서 발생한 오류", source_label="표기")]
-    assert choose_packs("ZX90R에서 표기", packs)[0][0].pack_id == choose_packs("ZX90R 표기", packs)[0][0].pack_id == "zx90r"
+    assert score_packs("ZX90R에서 표기", packs)[0][0].pack_id == score_packs("ZX90R 표기", packs)[0][0].pack_id == "zx90r"
 
 
 def test_a_name_that_is_a_stop_word():
@@ -523,27 +521,3 @@ def test_hangul_fragments_still_do_not_open_the_gate():
     for question in ("x자리", "ab자리", "혈1자리", "혈자리를"):
         assert score_pack(question, pack) == (0.0, [])
         assert score_packs(question, [pack]) == []
-
-
-class _Probe:
-    """팩마다 문서 전부를 적중으로 낸다."""
-
-    def __init__(self, texts: dict[str, list[str]]):
-        self.texts = texts
-
-    def _bm25_search(self, question, spaces, limit, *, pack_ids):
-        return [{"pack_id": p, "text": t, "score": 1.0} for p in pack_ids for t in self.texts[p]]
-
-    def _fts_search(self, question, spaces, limit, *, pack_ids):
-        return []
-
-
-@pytest.mark.parametrize("texts", [
-    {"a_other": ["ZX90R에서 바다 산책", "ZX90R 바다 사진"], "right": ["ZX90R 측정오류"]},
-    {"right": ["ZX90R에서 측정오류"], "z_other": ["ZX90R에서 바다", "ZX90R 사진"]},
-    {"a_other": ["ZX90R 바다", "ZX90S에서 측정"], "right": ["ZX90R 측정오류"]},
-])
-def test_the_content_probe_counts_a_name_once(texts):
-    packs = [PackInfo(pack_id=p) for p in texts]
-    chosen, _truncated = _choose_by_content("ZX90R에서 측정오류", packs, _Probe(texts), None)
-    assert [(c[0].pack_id, c[2]) for c in chosen] == [("right", ["zx90r", "측정오류"])]

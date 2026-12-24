@@ -434,8 +434,6 @@ class Legs:
 
     SITES = (("vector", "vector", "query"), ("bm25", "docs", "node_bm25_search"),
              ("fts", "docs", "keyword_search"), ("graph", "graph", "find_neighbors"))
-    # 팩 자동 선택이 팩마다 찾아보는 자리. 실패하면 제품은 점수의 척도가 다른 길로 바꾸고 경고만 남긴다.
-    PROBE = ("probe", "docs", "keyword_search_per_pack")
     PIECES = {"vector": ("row", "id", "document"), "fts": ("source", "source_id", "text")}
 
     def __init__(self, ctx: dict[str, Any]) -> None:
@@ -444,13 +442,12 @@ class Legs:
         self.anchors = False
         self.pieces: dict[tuple[str, str], dict[Ident, str]] = {}
         self.outcome: Any = None
-        for leg, store, method in (*self.SITES, self.PROBE):
+        for leg, store, method in self.SITES:
             setattr(ctx[store], method, self._watch(leg, getattr(ctx[store], method)))
         query = ctx["hybrid"].query
 
         @functools.wraps(query)
         def observed(*args: Any, **kwargs: Any) -> Any:
-            # 팩 자동 선택도 같은 자리를 부른다. 그 호출을 검색의 레그로 세지 않는다. 예외의 기록은 남긴다.
             self._forget()
             self.outcome = query(*args, **kwargs)
             return self.outcome
@@ -649,7 +646,7 @@ def _settings_of_search() -> dict[str, Any]:
     from opencrab.config import get_settings
 
     s = get_settings()
-    env = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("OPENCRAB_BM25_", "OPENCRAB_AUTO_PACK_"))}
+    env = {k: v for k, v in sorted(os.environ.items()) if k.startswith("OPENCRAB_BM25_")}
     return {"embed_model": s.openai_embed_model, "embed_dim": s.embed_dim, "vector_ann": s.vector_ann,
             "vector_ann_coarse_k": s.vector_ann_coarse_k, "env": env}
 
@@ -657,11 +654,6 @@ def _settings_of_search() -> dict[str, Any]:
 def _dispatch(row: dict[str, Any], legs: Legs, limit: int, auto_pack: bool) -> tuple[list[Any], list[str] | None]:
     """제품의 질의 한 번. 응답의 결과와 자동으로 고른 팩을 낸다. 자동 선택을 하지 않았으면 팩은 None이다."""
     from opencrab.mcp.tools import dispatch_tool
-    from opencrab.services.pack_selection import (
-        AUTO_PACK_BELOW_THRESHOLD,
-        PackWarning,
-        mcp_warning_text,
-    )
 
     legs.reset()
     try:
@@ -677,11 +669,7 @@ def _dispatch(row: dict[str, Any], legs: Legs, limit: int, auto_pack: bool) -> t
         raise EvalError(problem)
     if not answer["pack_filter"]["auto_pack"]:  # 질의가 팩을 주면 제품이 자동 선택을 끈다
         return answer["results"], None
-    packs = [p["pack_id"] for p in answer["selected_packs"]]
-    # 제품은 선택의 예외도 "고르지 않음"처럼 전체에서 찾는다. 경고로만 가른다.
-    if not packs and mcp_warning_text(PackWarning(AUTO_PACK_BELOW_THRESHOLD)) not in answer["pack_filter"].get("warnings", []):
-        raise EvalError("auto_pack_failed")
-    return answer["results"], packs
+    return answer["results"], [p["pack_id"] for p in answer["selected_packs"]]
 
 
 def _ask(row: dict[str, Any], legs: Legs, identity: Identity, auto_pack: bool) -> dict[str, Any]:

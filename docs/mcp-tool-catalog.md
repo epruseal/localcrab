@@ -332,8 +332,9 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - 한 팩에서 저장 본문이 같은 결과와 같은 세션의 판(`<id>`, `<id>#text`, `<id>#text-<요약값>`)은 한 결과로 접는다. 나머지는
   `metadata.folded_duplicates`에 있다. `members`는 본문이 같은 결과이고, `versions`는 같은 세션의 다른 판의 `node_id`와
   `score`다(#1152, [ARCHITECTURE 10절](ARCHITECTURE.md#10-질의-결과의-동일-본문-접기-482)). 다른 판의 글은 `ontology_get_node`로 읽는다.
-- 아무것도 팩을 고르지 않은 질의의 `pack_filter`는 `pack_ids: null`, `pack_count`, `scope: "all_readable"`이다. 목록은
-  `content_pack_list`가 준다.
+- 팩을 정하지 않은 질의의 `pack_filter`는 `pack_ids: null`, `pack_count`, `scope: "all_readable"`이다. 목록은
+  `content_pack_list`가 준다. `auto_pack`은 팩을 정하지 않은 질의에서 기본으로 켜지고, 찾는 팩을 줄이지 않는다. 첫 결과들이 몰린 팩 하나에서 한 번 더 찾아 모든 팩의 결과와
+  번갈아 싣고, 그 팩을 `preferred_pack`과 `selected_packs`에 적는다(#1205, [앞세운 팩](ARCHITECTURE.md)).
 - 글이 어느 원본의 어디에서 왔는지는 결과의 `metadata.provenance`에 있다. `ontology_get_source_range`는 `provenance`로 준다. 팩이
   적지 않았으면 키가 없다(#1092, [출처 필드](pack-contract-layer.md#출처-필드-1092)). 같은 근거의 출처는 제목으로 물어도 본문 문장으로 물어도
   같다(#1149).

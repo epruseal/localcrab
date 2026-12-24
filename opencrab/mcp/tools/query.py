@@ -18,6 +18,7 @@ from opencrab.grammar.manifest import SPACES
 from opencrab.ontology.impact import CHANGE_TYPES, LEVER_DIRECTIONS
 from opencrab.ontology.result_text import node_origin
 from opencrab.services import result_caps
+from opencrab.services.pack_selection import AUTO_PACK_DEFAULT
 from opencrab.services.result_caps import _SOURCE_LOCATOR_VERSION
 from opencrab.stores._source_integrity import source_range_from_record
 
@@ -89,8 +90,8 @@ logger = logging.getLogger(__name__)
                 },
                 "auto_pack": {
                     "type": "boolean",
-                    "description": "Search only the one pack that best fits the question. A wrong choice hides the answers in all other packs.",
-                    "default": False,
+                    "description": "Also search the best-fitting pack and mix its results in. On by default when no pack is named; false is faster.",
+                    "default": AUTO_PACK_DEFAULT,
                 },
                 "include_unpackaged": {
                     "type": "boolean",
@@ -218,6 +219,12 @@ logger = logging.getLogger(__name__)
             "your packs. Null is the same as omission. Must not end with '-', "
             "'.' or '_'. (#585)"
         ),
+        "auto_pack": (
+            "Also search in the one pack that best fits the question, and give its results in turn "
+            "with the results of all packs. The first results over all packs choose the pack, and "
+            "results of other packs stay. On by default when no pack is named; false searches once "
+            "and is faster. (#1205)"
+        ),
         "include_unpackaged": (
             "IGNORED (#147). Reads are always scoped to the packs you can read, and data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."
         ),
@@ -241,7 +248,7 @@ def ontology_query(
     use_rerank: bool = True,
     use_fts: bool = True,
     pack_ids: list[str] | None = None,
-    auto_pack: bool = False,
+    auto_pack: bool | None = None,
     include_unpackaged: bool = False,
     include_pack_provenance: bool = True,
     include_canonical_ids: bool = True,
@@ -311,8 +318,9 @@ def ontology_query(
         Optional list of pack_ids to scope retrieval. Takes precedence over
         auto_pack.
     auto_pack:
-        When True (and pack_ids is empty), pick the most relevant pack from
-        the local registry using deterministic keyword scoring.
+        When True or omitted (and no pack is named), also search in the one pack that the
+        first results point to, and give the results of the two searches in
+        turn (#1205). Results of the other packs stay.
     pack_family:
         Optional family name (#585). Its members are the readable packs whose
         id is the name or starts with the name and a separator; they join
@@ -344,7 +352,6 @@ def ontology_query(
     the scope shrank during every computation; the caller can send the query again.
     """
     from opencrab.auth import current_principal
-    from opencrab.config import get_settings
     from opencrab.mcp.tools import _current_read_scope, _get_context
     from opencrab.services.canonical_ids import enrich as enrich_canonical
     from opencrab.services.pack_selection import (
@@ -382,7 +389,6 @@ def ontology_query(
         return exc.payload()
 
     ctx = _get_context()
-    cfg = get_settings()
     principal = current_principal()
     tenant_id = "default"
 
@@ -398,20 +404,7 @@ def ontology_query(
         )
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
         selection = resolve_packs(
-            question,
-            list(pack_ids) if pack_ids else None,
-            auto_pack,
-            include_unpackaged,
-            cfg.local_data_dir,
-            scope=scope,
-            raise_on_error=False,
-            sql=ctx["sql"],
-            principal=principal,
-            hybrid=ctx["hybrid"],
-            graph=ctx.get("graph"),
-            spaces=spaces,
-            pack_family=pack_family,
-            **vkw,
+            list(pack_ids) if pack_ids else None, auto_pack, include_unpackaged, scope=scope, pack_family=pack_family
         )
 
         try:
@@ -423,6 +416,7 @@ def ontology_query(
                 use_rerank=use_rerank,
                 use_fts=use_fts,
                 pack_ids=selection.effective_pack_ids,
+                prefer_pack=selection.auto_pack_active,
                 full_scope=scope,
                 canonical_ids=include_canonical_ids,
                 **vkw,
@@ -465,8 +459,6 @@ def ontology_query(
     version, selection, outcome = found["version"], found["selection"], found["outcome"]
     results, result_dicts = found["results"], found["result_dicts"]
 
-    effective_pack_ids = selection.effective_pack_ids
-    selected_packs = selection.selected_packs
     auto_pack = selection.auto_pack_active
     pack_filter_warnings = [mcp_warning_text(w) for w in selection.warnings]
 
@@ -527,13 +519,11 @@ def ontology_query(
                 result_caps.cap_selected_pack(
                     pack, limit=result_caps.QUERY_FIELD_CHAR_LIMIT
                 )
-                for pack in selected_packs
+                for pack in outcome.selected_packs
             ]
-            # #1068: a call that named no pack did not ask for the list of all packs.
-            whole = selection.whole_scope
             response["pack_filter"] = {
-                "pack_ids": None if whole else effective_pack_ids,
-                **({"pack_count": len(effective_pack_ids), "scope": "all_readable"} if whole else {}),
+                # #1068: a call that named no pack did not ask for the list of all packs.
+                **selection.packs_searched(outcome.selected_packs, brief=True),
                 "auto_pack": bool(auto_pack),
                 "include_unpackaged": selection.include_unpackaged_effective,
             }

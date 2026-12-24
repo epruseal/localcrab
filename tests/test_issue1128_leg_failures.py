@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from types import SimpleNamespace
 
 import pytest
@@ -287,77 +286,6 @@ def test_an_answer_without_a_failure_is_as_before(world, monkeypatch):
     assert nothing["results"] == [] and set(nothing) == set(found)
 
 
-def _probe_lines(world):
-    answer = ask(world, pack_ids=None, auto_pack=True)
-    assert MARK not in json.dumps(answer, ensure_ascii=False)
-    lines = [line for line in answer["pack_filter"].get("warnings", []) if "content probe" in line]
-    return [re.sub(r"for (\d+) of \1 packs", "for all packs", line) for line in lines]
-
-
-def _probe_line(detail):
-    return [f"auto_pack content probe failed: {detail}; the choice can differ"]
-
-
-def test_the_content_probe_says_that_it_could_not_search(world, monkeypatch):
-    # PostgreSQL에는 원문을 한꺼번에 찾는 길이 없다. 없는 것은 실패가 아니다.
-    assert _probe_lines(world) == []
-    for name in ("keyword_search_per_pack", "keyword_search"):
-        monkeypatch.setattr(world.dep.docs, name, _boom, raising=False)
-    assert _probe_lines(world) == _probe_line("FTS for all packs")
-    _memory_index(world, monkeypatch)
-    _no_nodes(world, monkeypatch)
-    assert _probe_lines(world) == _probe_line("BM25 for all packs, FTS for all packs")
-
-
-def test_a_probe_over_all_packs_that_failed_is_told(sqlite_world, monkeypatch):
-    world = sqlite_world
-    monkeypatch.setattr(world.dep.docs, "keyword_search_per_pack", _boom)
-    assert _probe_lines(world) == _probe_line("FTS over all packs at once")
-    _memory_index(world, monkeypatch)
-    assert _probe_lines(world) == _probe_line("FTS over all packs at once")
-    monkeypatch.setattr(BM25Index, "search_per_pack", _boom)
-    assert _probe_lines(world) == _probe_line("BM25 over all packs at once, FTS over all packs at once")
-
-
-def test_a_failed_text_probe_is_not_a_coverage_problem(sqlite_world, monkeypatch):
-    world = sqlite_world
-
-    def warnings():
-        return ask(world, pack_ids=None, auto_pack=True)["pack_filter"].get("warnings", [])
-
-    before = warnings()
-    monkeypatch.setattr(world.dep.docs, "keyword_search_per_pack", _boom)
-    assert sorted(warnings()) == sorted(before + _probe_line("FTS over all packs at once"))
-
-
-def test_the_choice_differs_when_the_packs_are_scored_alone(monkeypatch):
-    """한꺼번에 찾으면 aa, 팩마다 찾으면 bb를 고르는 자료다. 뒤의 것에는 경고가 있다."""
-    from unittest.mock import MagicMock
-
-    from opencrab.ontology.pack_registry import PackInfo, _choose_by_content_with_warnings
-    from tests.test_bm25_fingerprint import _hybrid, _node
-
-    docs = MagicMock(available=True, supports_keyword=False, supports_node_bm25=False)
-    docs.list_nodes = MagicMock(return_value=[
-        _node("a1", pack_id="aa", text="needle needle"), _node("b1", pack_id="bb", text="needle"),
-        _node("b2", pack_id="bb", text="paper")])
-    docs.bm25_fingerprint = MagicMock(return_value=(3, ""))
-    hybrid = _hybrid(docs)
-    # cc에는 낱말이 없다. 모든 팩에 있는 낱말로는 고르지 않는다(#1064).
-    packs = [PackInfo(pack_id="aa"), PackInfo(pack_id="bb"), PackInfo(pack_id="cc")]
-
-    def choose():
-        chosen, _cut, warnings = _choose_by_content_with_warnings("needle", packs, hybrid, None, min_score=1)
-        return [pack.pack_id for pack, _score, _words in chosen], warnings
-
-    try:
-        assert choose() == (["aa"], [])
-        monkeypatch.setattr(hybrid._bm25.state.index, "search_per_pack", _boom)
-        assert choose() == (["bb"], [leg_failure.PROBE_FAILED_PREFIX + "BM25 over all packs at once"])
-    finally:
-        hybrid.shutdown_bm25()
-
-
 @pytest.fixture
 def versions(tmp_path, monkeypatch, quiet):
     env = SearchEnv(tmp_path / "s", monkeypatch)
@@ -392,7 +320,7 @@ def test_a_failed_revision_expansion_keeps_the_other_anchors(versions, monkeypat
     assert expand(["plain:x", revision]) == (["plain:y"], [leg_failure.graph_failed(1, 2)])
 
 
-@pytest.mark.parametrize("step", ["_fts_search", "_fts_search_per_pack", "_graph_expand"])
+@pytest.mark.parametrize("step", ["_fts_search", "_graph_expand"])
 @pytest.mark.parametrize("error", [MemoryError, RecursionError, VersionEpochMismatchError])
 def test_an_error_of_the_whole_query_is_not_a_failed_step(versions, monkeypatch, step, error):
     revision = next(iter(crowded(versions).values()))

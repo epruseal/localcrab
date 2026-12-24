@@ -319,30 +319,6 @@ def test_snapshot_falls_back_when_another_process_resets(tmp_path, monkeypatch):
     hq.shutdown_bm25()
 
 
-def test_auto_pack_probe_forwards_pending_warning(tmp_path):
-    from opencrab.ontology.pack_registry import PackInfo, _choose_by_content_with_warnings
-    from opencrab.services import pack_selection as ps
-
-    store = _store(tmp_path)
-    store.upsert_node_doc("evidence", "Note", "k", {"text": "qzxmarker", "pack_id": "a"})
-    _raw(str(tmp_path / "doc.db"), "UPDATE doc_nodes SET properties=? WHERE node_id='k'",
-         ('{"text": "qzxmarker two", "pack_id": "a"}',))
-    other = sqlite3.connect(str(tmp_path / "doc.db"), timeout=0)
-    other.execute("BEGIN IMMEDIATE")
-    try:
-        hq = _hybrid(store)
-        _c, _t, warnings = _choose_by_content_with_warnings(
-            "qzxmarker", [PackInfo(pack_id="a")], hq, None)
-    finally:
-        other.rollback()
-        other.close()
-    assert warnings and warnings[0].startswith("BM25 coverage pending changes")
-    code = ps.AUTO_PACK_PROBE_COVERAGE
-    assert ps.mcp_warning_text(ps.PackWarning(code))
-    assert ps.cli_warning_text(ps.PackWarning(code))
-    hq.shutdown_bm25()
-
-
 def test_scope_and_top_k_against_many_out_of_scope_hits(tmp_path):
     store = _store(tmp_path)
     for i in range(60):
@@ -933,7 +909,6 @@ _DAMAGE = [
 ]
 
 
-@pytest.mark.parametrize("per_pack", [False, True])
 @pytest.mark.parametrize(("error_type", "detail", "reason"), [
     (sqlite3.OperationalError, "SELECT secret_756 FROM private_756", "query_failed"),
     (RuntimeError, "secret_756", "query_failed"),
@@ -948,7 +923,7 @@ _DAMAGE = [
     (nbm.IndexIntegrityError, "secret_756", "integrity_failed"),
 ])
 def test_node_index_failure_log_keeps_only_safe_diagnostics(
-    tmp_path, monkeypatch, caplog, per_pack, error_type, detail, reason
+    tmp_path, monkeypatch, caplog, error_type, detail, reason
 ):
     store = _store(tmp_path)
     message = ("node BM25 index fails a serving check: " + detail
@@ -961,10 +936,8 @@ def test_node_index_failure_log_keeps_only_safe_diagnostics(
     monkeypatch.setattr(store, "node_bm25_search", fail)
     hq = _hybrid(store)
     try:
-        search = (hq._bm25_search_per_pack_with_warnings if per_pack
-                  else hq._bm25_search_with_warnings)
-        hits, warnings = search("secret_756", None, 10, pack_ids=["a", "b"])
-        assert hits == ({"a": [], "b": []} if per_pack else [])
+        hits, warnings = hq._bm25_search_with_warnings("secret_756", None, 10, pack_ids=["a", "b"])
+        assert hits == []
         assert warnings == [nbm.UNAVAILABLE_WARNING]
         records = [r for r in caplog.records if r.name == "opencrab.ontology.query"]
         assert len(records) == 1
@@ -984,8 +957,6 @@ def _assert_unavailable(hq) -> None:
     for _ in range(2):
         hits, warnings = hq._bm25_search_with_warnings("alpha omega", None, 10, pack_ids=["a"])
         assert (hits, warnings) == ([], [nbm.UNAVAILABLE_WARNING])
-    per_pack, warnings = hq._bm25_search_per_pack_with_warnings("alpha omega", None, 10, pack_ids=["a"])
-    assert (per_pack, warnings) == ({"a": []}, [nbm.UNAVAILABLE_WARNING])
 
 
 @pytest.fixture(params=["cache-on", "cache-off"])

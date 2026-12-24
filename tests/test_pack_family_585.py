@@ -157,22 +157,8 @@ class TestMembershipRule:
          "대화", "대화-1", "대화방"}
     )
 
-    def _resolve(self, **kw):
-        defaults: dict[str, Any] = {
-            "question": "q", "pack_ids": None, "auto_pack": False,
-            "include_unpackaged": False, "local_data_dir": "/nonexistent",
-            "scope": self.SCOPE, "raise_on_error": True, "sql": MagicMock(),
-            "principal": MagicMock(),
-        }
-        defaults.update(kw)
-        question = defaults.pop("question")
-        pack_ids = defaults.pop("pack_ids")
-        auto_pack = defaults.pop("auto_pack")
-        include_unpackaged = defaults.pop("include_unpackaged")
-        local_data_dir = defaults.pop("local_data_dir")
-        return pack_selection.resolve_packs(
-            question, pack_ids, auto_pack, include_unpackaged, local_data_dir, **defaults
-        )
+    def _resolve(self, *, pack_ids=None, auto_pack=False, pack_family=None):
+        return pack_selection.resolve_packs(pack_ids, auto_pack, False, scope=self.SCOPE, pack_family=pack_family)
 
     def test_exact_id_and_three_separators_are_members(self):
         sel = self._resolve(pack_family="conv")
@@ -299,7 +285,7 @@ class TestMcpFamilyQuery:
             found = response["pack_filter"]
             return {**found, "pack_ids": [re.sub(r"^default-.+", "default", p) for p in found["pack_ids"] or []]}
 
-        # Every readable pack has TERM, so auto_pack chooses none. Only one has OTHER_TERM (#1064).
+        # Only one readable pack has OTHER_TERM, so auto_pack prefers it (#1205).
         for term, chosen, kwargs in (
             (TERM, None, {"pack_family": FAMILY}),
             (TERM, None, {"pack_ids": _readable_members(world)}),
@@ -317,7 +303,7 @@ class TestMcpFamilyQuery:
             assert pack_filter(with_resp) == pack_filter(without_resp), kwargs
             assert with_resp.get("selected_packs") == without_resp.get("selected_packs"), kwargs
             if chosen is not None:
-                assert with_resp["pack_filter"]["pack_ids"] == [chosen]
+                assert with_resp["pack_filter"]["preferred_pack"] == chosen
 
     def test_foreign_public_pack_joins_the_family(self, world, monkeypatch):
         ctx = _mcp_ctx(world, monkeypatch)
@@ -349,7 +335,7 @@ class TestMcpFamilyQuery:
         resp = _mcp_ask(ctx, world["alice"], TERM)
         # #1068: no pack is named, so the filter tells the size of the scope.
         assert set(resp["pack_filter"]) == {
-            "pack_ids", "pack_count", "scope", "auto_pack", "include_unpackaged"}
+            "pack_ids", "pack_count", "scope", "preferred_pack", "auto_pack", "include_unpackaged"}
         assert "pack_family" not in resp["pack_filter"]
 
     @pytest.mark.parametrize("params", [{}, {"pack_family": "conv"}, {"pack_family": None}])
@@ -457,7 +443,8 @@ class TestRestFamilyQuery:
     def test_response_keys_without_family_are_unchanged(self, world, monkeypatch):
         ctx = _rest_ctx(world, monkeypatch)
         resp = _rest_ask(ctx, world["alice"], TERM)
-        assert set(resp["pack_filter"]) == {"pack_ids", "auto_pack", "include_unpackaged"}
+        assert set(resp["pack_filter"]) == {
+            "pack_ids", "pack_count", "scope", "preferred_pack", "auto_pack", "include_unpackaged"}
 
 
 # ---------------------------------------------------------------------------

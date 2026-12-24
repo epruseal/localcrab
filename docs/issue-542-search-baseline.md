@@ -29,7 +29,7 @@
 
 결합 결과는 레그 결과의 rerank, 동일 본문 접기(#482), 레그 상위의 반환 창 보장(#556, #571. BM25와 FTS 상위 2를 후보로 창 크기의 절반까지 보호하고, 창 밖에 남은 후보와 vector, graph 1위는 `fusion:` 경고로 알린다. 계약은 `docs/ARCHITECTURE.md`의 "결합 결과의 레그 상위" 소절이다), 상위 `limit` 자르기의 결과다.
 
-권한 경계는 `read_scope`(주체가 소유하거나 `private`가 아닌 `ready` 팩)와 `in_pack_scope`(엄격한 `pack_id` 일치)로 정해진다. `resolve_packs`는 명시 `pack_ids`를 `narrow`로 읽기 범위와 교차한다. 하나라도 빠지면 `pack_ids_out_of_scope` 경고를 낸다. 교차 결과가 비면 `HybridQuery.query`는 store를 부르지 않고 빈 결과를 낸다. 팩을 명시하지 않으면 읽기 범위 전체가 대상이다. `auto_pack`이면 `choose_packs`가 SQL 팩 행과 manifest의 제목, 설명, 키워드, 태그, source label로 점수를 매긴다. 임계값을 넘는 후보가 없을 때만 `_choose_by_content`가 팩별 BM25와 FTS probe로 한 팩을 고른다.
+권한 경계는 `read_scope`(주체가 소유하거나 `private`가 아닌 `ready` 팩)와 `in_pack_scope`(엄격한 `pack_id` 일치)로 정해진다. `resolve_packs`는 명시 `pack_ids`를 `narrow`로 읽기 범위와 교차한다. 하나라도 빠지면 `pack_ids_out_of_scope` 경고를 낸다. 교차 결과가 비면 `HybridQuery.query`는 store를 부르지 않고 빈 결과를 낸다. 팩을 명시하지 않으면 읽기 범위 전체가 대상이다. `auto_pack`이면 읽기 범위 전체에서 찾고, 첫 결과들이 몰린 팩에서 한 번 더 찾아 두 순위를 번갈아 싣는다(#1205).
 
 ## 3. 목표 규모와 단계
 
@@ -84,7 +84,7 @@
 - 레그 누락 0: 각 레그는 자기 계약이 찾아야 하는 정답(6.3절의 must-hit)을 자기 목록의 상위 `limit` 안에 전부 낸다.
 - 조용한 부분 결과 0: BM25 레그가 must-hit 정답을 놓쳤으면 그 레그 호출의 coverage 경고가 있어야 한다. 결합 결과가 정답을 놓쳤고 그 정답이 BM25 must-hit이면 결합 호출의 `warnings`에도 coverage 경고가 있어야 한다. BM25 레그 호출이 낸 coverage 경고는 같은 BM25 상태 세대의 결합 호출 `warnings`에도 있어야 한다.
 - 범위 처리 정확성: 명시 `pack_ids`에 읽기 범위 밖 팩이 섞이면 `pack_ids_out_of_scope` 경고가 있고, 범위 밖 팩만 요청하면 결과가 비어 있다.
-- 자동 선택 정확성: `auto_pack` 질의는 틀린 팩을 고르지 않는다. 고른 팩은 읽기 범위 안에 있다. 정답 팩을 고르지 못하고 전체에서 찾은 것(`no_pack`)은 수를 적되 품질 요구치로 보지 않는다(#1064).
+- 자동 선택: 고른 팩은 읽기 범위 안에 있다. 고르는 것은 순서만 바꾸므로 따로 판정하지 않고, 다른 질의와 같이 결과의 정답으로 본다(#1205).
 
 ### 4.3 지연 요구치 (warm, 모든 단계)
 
@@ -144,7 +144,7 @@ cold 요구치: 프로세스 시작 뒤 첫 결합 질의는 15초 안에 답한
 | 미완성 팩 | A | `begin_pack_creation`, `creating` | private | 밖 |
 | 무소속 문서 | 없음 | 팩 행 없음, 빈 `pack_id` | 없음 | 밖 |
 
-`create_pack`이 접미사를 붙여 다른 ID를 돌려주면 하네스는 적재를 멈춘다. 팩 제목과 설명은 일반 어휘로만 만든다. 그래서 표지 토큰으로 묻는 `auto_pack` 질의는 `choose_packs`의 임계값을 넘지 못하고 콘텐츠 probe를 거친다. 제목 토큰으로 묻는 `auto_pack` 질의도 따로 둔다.
+`create_pack`이 접미사를 붙여 다른 ID를 돌려주면 하네스는 적재를 멈춘다. 팩 제목과 설명은 일반 어휘로만 만든다. 표지 토큰으로 묻는 `auto_pack` 질의와 제목 토큰으로 묻는 `auto_pack` 질의를 따로 둔다.
 
 ### 5.4 저장소별 행 계약
 
@@ -185,8 +185,8 @@ source 형태의 `node_id`는 `source_id`와 같다. `doc_sources`의 메타데�
 | explicit-mixed | 허용 팩 하나와 권한 밖 팩과 미완성 팩을 함께 명시 | 허용 팩 문서, `pack_ids_out_of_scope` 경고 | 권한 밖과 미완성 팩의 같은 토큰 문서 |
 | explicit-forbidden | 권한 밖 팩만 명시 | 없음(빈 결과), `pack_ids_out_of_scope` 경고 | 권한 밖 팩의 같은 토큰 문서 |
 | whole-scope | 대형 팩과 공개 팩에 나뉜 표지 토큰, 팩 미지정 | 두 팩의 문서(공개 팩 정답 포함) | 권한 밖, 미완성, 무소속의 같은 토큰 문서 |
-| auto-content | 소형 팩 문서의 표지 토큰, `auto_pack` | 그 문서, 그 팩 선택 | 다른 팩의 같은 토큰 문서 |
-| auto-title | 팩 제목 토큰, `auto_pack` | 그 팩 선택 | 없음(선택만 판정) |
+| auto-content | 소형 팩 문서의 표지 토큰, `auto_pack` | 그 문서 | 다른 팩의 같은 토큰 문서 |
+| auto-title | 팩 제목 토큰, `auto_pack` | 없음 | 없음(누출, 중복, 지연만 판정) |
 | scope-filter | 대형 팩 둘에 같은 토큰, 하나만 명시 | 명시 팩 문서 | 다른 대형 팩 문서 |
 | space-filter | 같은 토큰이 `concept`과 `evidence`에 있음, `spaces=[concept]` | `concept` 문서 | `evidence` 문서 |
 | korean-variant | 조사가 붙은 어절만 있는 문서, 어간 질의 | 그 문서 | 다른 팩의 같은 어절 문서 |
@@ -213,7 +213,7 @@ source 형태의 `node_id`는 `source_id`와 같다. `doc_sources`의 메타데�
 
 ### 7.1 호출과 판정 입력
 
-하네스는 MCP 요청 하나를 "요청"이라 부른다. 요청은 `resolve_packs` 호출과 그 결과의 `effective_pack_ids`로 부른 `HybridQuery.query`다. 반복마다 요청을 새로 하므로 `auto_pack`의 콘텐츠 probe 비용이 매 표본에 들어간다. 요청 뒤에 같은 `resolve_packs` 결과로 레그 셋을 따로 부른다. 레그 호출의 요청 크기는 `HybridQuery.query`가 그 레그에 주는 크기(`_profile_for_query`)와 같다. 품질 판정 구간에는 쓰기가 없다. 하네스는 요청 앞과 레그 호출 뒤에 BM25 상태의 세대(`state.generation`)를 읽고, 같지 않으면 그 질의를 다시 돈다. 세 번 연속 다르면 그 질의는 `unstable`로 `INCOMPLETE` 사유가 된다.
+하네스는 MCP 요청 하나를 "요청"이라 부른다. 요청은 `resolve_packs` 호출과 그 결과의 `effective_pack_ids`로 부른 `HybridQuery.query`다. 반복마다 요청을 새로 하므로 `auto_pack`의 둘째 검색 비용이 매 표본에 들어간다. 요청 뒤에 같은 `resolve_packs` 결과로 레그 셋을 따로 부른다. 레그 호출의 요청 크기는 `HybridQuery.query`가 그 레그에 주는 크기(`_profile_for_query`)와 같다. 품질 판정 구간에는 쓰기가 없다. 하네스는 요청 앞과 레그 호출 뒤에 BM25 상태의 세대(`state.generation`)를 읽고, 같지 않으면 그 질의를 다시 돈다. 세 번 연속 다르면 그 질의는 `unstable`로 `INCOMPLETE` 사유가 된다.
 
 판정 함수는 질의 묶음 하나만 받는 순수 함수다. 묶음은 질의의 정답표 항목, `resolve_packs`의 결과, 레그마다의 결과 목록과 경고, 결합 결과(접힌 구성원 포함)와 그 경고로 이루어진다. 결합의 `warning_dropped`는 같은 묶음 안의 BM25 레그 경고와 결합 경고를 비교해 정한다. 레그와 결합 결과 각각에 대해 다음을 계산한다.
 
@@ -238,7 +238,7 @@ source 형태의 `node_id`는 `source_id`와 같다. `doc_sources`의 메타데�
 7. `miss`: `missing > 0`.
 8. `pass`.
 
-`auto_pack` 질의는 다른 팩을 골랐으면 결합 분류 앞에 `wrong_pack`을 붙인다. 근거가 모자라 고르지 않았으면 `no_pack`이다. 선택이 예외로 실패한 것은 `wrong_pack`으로 세어 품질 요구치에 걸리게 둔다. 틀리게 고르면 정답이 결과에서 빠지고, 고르지 않으면 읽을 수 있는 팩 전체에서 찾으므로 나눠 센다(#1064). `no_pack`은 품질 요구치가 아니다. 4.2절의 품질 요구치는 `pass`만 충족으로 본다. `partial_flagged`는 조용한 부분 결과 요구는 지키지만 누락 요구를 어긴다.
+4.2절의 품질 요구치는 `pass`만 충족으로 본다. `partial_flagged`는 조용한 부분 결과 요구는 지키지만 누락 요구를 어긴다.
 
 ### 7.3 실행 판정
 
@@ -303,7 +303,7 @@ source 형태의 `node_id`는 `source_id`와 같다. `doc_sources`의 메타데�
 
 1. 환경 기록: Python 버전, 플랫폼, `/proc/self/limits`의 주소 공간 상한, `/proc/self/cgroup`이 가리키는 cgroup의 `cpu.max`, 넣은 BM25 설정 세 값과 모듈 기본 상수.
 2. 불변식 확인: 7.3절과 3.1절.
-3. cold: 프로세스의 첫 BM25 접근은 질의 계획의 첫 질의(명시 단일 팩, `auto_pack` 아님)의 요청이다. 이 요청의 지연을 cold 지연으로 기록한다. 그 안의 BM25 첫 구축 시간은 하네스가 `_bm25.ensure_built`를 감싼 시간 측정으로 따로 기록한다. 이 요청보다 먼저 `resolve_packs`의 콘텐츠 probe나 레그 호출이 BM25를 건드리지 않는다.
+3. cold: 프로세스의 첫 BM25 접근은 질의 계획의 첫 질의(명시 단일 팩, `auto_pack` 아님)의 요청이다. 이 요청의 지연을 cold 지연으로 기록한다. 그 안의 BM25 첫 구축 시간은 하네스가 `_bm25.ensure_built`를 감싼 시간 측정으로 따로 기록한다. 이 요청보다 먼저 레그 호출이 BM25를 건드리지 않는다.
 4. warm: 질의마다 요청과 레그 호출을 한 번 데운 뒤 `repeats`번 돈다. 매 반복은 요청(선택부터 결합 반환까지)의 지연과 레그 호출 각각의 지연을 따로 기록한다. 질의 형태별 p50, p95, 최댓값을 낸다.
 5. 품질 판정: 마지막 warm 반복의 결과로 7절 판정을 한다. 모든 반복의 `leak`과 `dup`도 센다.
 6. freshness: 측정 전용 팩에서 4.4절대로 새 문서, 수정, 삭제를 잰다. 레그마다 100ms 간격으로 30초까지 확인한다. 30초 안에 바뀌지 않으면 `not_converged`로 기록한다. 쓰기와 삭제는 운영 적재 도구처럼 store 쓰기와 `invalidate_bm25_cache()`를 같은 `write_lock(<실행 디렉터리>)` 블록 안에서 한다.

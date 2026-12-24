@@ -179,9 +179,9 @@ class QueryRequest(ApiRequest):
             "end with '-', '.' or '_'. (#585)"
         ),
     )
-    auto_pack: bool = Field(
-        default=False,
-        description="Search only the one pack that best fits the question. A wrong choice hides the answers in all other packs.",
+    auto_pack: bool | None = Field(
+        default=None,
+        description="Also search in the one pack that best fits the question, and give its results in turn with the results of all packs. On by default when no pack is named; false searches once and is faster.",
     )
     include_unpackaged: bool = Field(default=False, description=("IGNORED (#147). Reads are always scoped to the packs you can read; data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."))
     # #810 HS1 (design 9, 11) and #868: the time coordinates and the replay coordinates of an
@@ -1019,23 +1019,9 @@ def query_ontology(
                                   full_scope=scope, args=version_args)
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
         # Pack selection shares the MCP/CLI service so the three query surfaces agree
-        # on the resolved filter and warning vocabulary (auto_pack failures degrade
-        # gracefully rather than failing the search).
+        # on the resolved filter and warning vocabulary.
         selection = resolve_packs(
-            payload.question,
-            payload.pack_ids,
-            payload.auto_pack,
-            payload.include_unpackaged,
-            ctx.settings.local_data_dir,
-            scope=scope,
-            raise_on_error=False,
-            sql=ctx.sql,
-            principal=auth.principal,
-            hybrid=ctx.hybrid,
-            graph=ctx.graph,
-            spaces=payload.spaces,
-            pack_family=payload.pack_family,
-            **vkw,
+            payload.pack_ids, payload.auto_pack, payload.include_unpackaged, scope=scope, pack_family=payload.pack_family
         )
 
         outcome = ctx.hybrid.query(
@@ -1044,6 +1030,7 @@ def query_ontology(
             limit=payload.limit,
             graph_depth=payload.graph_depth,
             pack_ids=selection.effective_pack_ids,
+            prefer_pack=selection.auto_pack_active,
             full_scope=scope,
             **vkw,
         )
@@ -1088,7 +1075,7 @@ def query_ontology(
     results = outcome.results[payload.offset:payload.limit]
 
     pack_filter: dict[str, Any] = {
-        "pack_ids": selection.effective_pack_ids,
+        **selection.packs_searched(outcome.selected_packs, brief=False),
         "auto_pack": selection.auto_pack_active,
         "include_unpackaged": selection.include_unpackaged_effective,
     }
@@ -1111,7 +1098,7 @@ def query_ontology(
             result_caps.cap_keyword_fallback(item) for item in keyword_fallback
         ],
         "selected_packs": [
-            result_caps.cap_selected_pack(item) for item in selection.selected_packs
+            result_caps.cap_selected_pack(item) for item in outcome.selected_packs
         ],
         "pack_filter": pack_filter,
     }
