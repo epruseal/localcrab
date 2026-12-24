@@ -84,6 +84,9 @@ _EDGE_WEIGHTS: dict[str, float] = {
     "RELATED_TO": 0.6,
     "CONTAINS": 0.65,
     "INFLUENCES": 0.65,
+    # #1221: each says more than RELATED_TO. PART_OF is CONTAINS in the other direction.
+    "PART_OF": 0.65,
+    "SUBCLASS_OF": 0.65,
     "CONTRADICTS": 0.5,
 }
 _DEFAULT_EDGE_SCORE: float = 0.5
