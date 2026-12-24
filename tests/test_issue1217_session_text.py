@@ -62,14 +62,15 @@ def _versions(result):
     return result["metadata"].get("folded_duplicates", {}).get("versions", [])
 
 
-@pytest.mark.parametrize("args", [VECTOR, FLAT, {}, {"spaces": ["evidence"]}])
-@pytest.mark.parametrize("found", [False, True])
+@pytest.mark.parametrize("args, found", [
+    (VECTOR, True), (FLAT, True), ({}, True), ({"spaces": ["evidence"]}, True),
+    (VECTOR, False), (FLAT, False), ({**VECTOR, "spaces": ["evidence"]}, False),
+])
 def test_the_text_of_the_session_takes_the_place_of_its_record(env, args, found):  # noqa: F811
     for key in SESSIONS:
         assert _save(env, key, _body(key)) == [f"{key}#text"]
     if not found:  # 본문은 어느 검색의 후보에도 없다.
         env.monkeypatch.setattr(env.vec, "query", _only(env.vec, *SESSIONS))
-        args = {**args, **VECTOR}
     before, after = _as_before(env, **args), _query(env, **args)
     assert set(SESSIONS) & {r["node_id"] for r in before}
     assert [_place(r) for r in after] == [_place(r) for r in before]
@@ -96,10 +97,68 @@ def test_the_version_with_the_highest_score_is_shown(env):  # noqa: F811
     assert new["metadata"]["folded_duplicates"]["count"] == 3
 
 
+def test_a_version_without_a_text_is_passed_over(env):  # noqa: F811
+    """점수가 더 높아도 글이 없는 판은 보이지 않는다. 글이 있는 판이 없으면 기록이 남는다."""
+    _save(env, "s1")
+    _node(env, "s1#text", {"title": "zz-close 빈 판", "source_id": "s1"}, "evidence", "TextUnit")
+    [only] = _query(env, **FLAT)
+    assert (only["node_id"], [v["node_id"] for v in _versions(only)]) == ("s1", ["s1#text"])
+    _node(env, "s1#text-0123456789abcdef", {"text": "zz-far 글", "source_id": "s1"}, "evidence", "TextUnit")
+    [new] = _query(env, **FLAT)
+    assert new["node_id"] == "s1#text-0123456789abcdef" and new["text"].startswith("zz-far 글")
+    assert [v["node_id"] for v in _versions(new)] == ["s1", "s1#text"]
+
+
+def test_a_version_that_a_source_found_has_a_text(env):  # noqa: F811
+    """본문 노드에 글이 없어도 그 노드를 가리키는 원문이 찾아졌으면 결과에 글이 있다."""
+    _save(env, "s1")
+    _node(env, "s1#text", {"title": "zz-close 제목", "source_id": "s1"}, "evidence", "TextUnit")
+    env.seed_source("row", "zz-close 조각", space="evidence", node_id="s1#text")
+    [new] = _query(env, **VECTOR)
+    assert new["node_id"] == "s1#text" and new["text"].startswith("zz-close 조각")
+
+
+@pytest.mark.parametrize("space, shown", [("evidence", "s1#text"), ("claim", "s1")])
+def test_a_source_that_the_question_leaves_out_is_not_the_text(env, space, shown):  # noqa: F811
+    """본문이 원문에만 있고 그 원문의 공간이 질의의 공간이 아니다."""
+    _save(env, "s1")
+    _node(env, "s1#text", {"title": "제목", "source_id": "s1"}, "evidence", "TextUnit")
+    env.seed_source("s1#text", "원문의 글", space=space, vector=False)
+    env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "s1"))
+    [new] = _query(env, spaces=["evidence"], **VECTOR)
+    assert new["node_id"] == shown and ("원문의 글" in new["text"]) == (shown == "s1#text")
+    assert [r["node_id"] for r in _query(env, **VECTOR)] == ["s1#text"]
+
+
+def test_a_record_with_an_empty_text_shows_the_text_of_the_session(env):  # noqa: F811
+    _save(env, "s1", "본문", record=_record("s1", text=" "))
+    env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "s1"))
+    assert [r["node_id"] for r in _query(env, **VECTOR)] == ["s1#text"]
+
+
+def test_records_with_the_same_index_text_keep_their_fold(env):  # noqa: F811
+    """색인 글은 id의 구분자를 지우므로 두 기록의 글이 같을 수 있다(#482의 접기)."""
+    for key in ("a-1", "a_1"):
+        _save(env, key, f"본문 {key}", record={**_record("x"), "node_id": key})
+    env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "a-1", "a_1"))
+    [old], [new] = _as_before(env, **VECTOR), _query(env, **VECTOR)
+    [member] = old["metadata"]["folded_duplicates"]["members"]
+    assert new["node_id"] == f"{old['node_id']}#text" and new["text"].startswith(f"본문 {old['node_id']}")
+    folded = new["metadata"]["folded_duplicates"]
+    assert folded["count"] == 2 and [v["node_id"] for v in folded["versions"]] == [old["node_id"]]
+    assert [m["node_id"] for m in folded["members"]] == [member["node_id"]]
+
+
 def _own_source(env):  # noqa: F811
     """기록과 id가 같은 원문이 있다."""
     _save(env, "s1", "본문")
     env.seed_source("s1", "기록의 원문", space="evidence", vector=False)
+
+
+def _found_by_a_source(env):  # noqa: F811
+    """다른 id의 원문이 기록을 가리킨다. 결과는 그 원문을 보인다."""
+    _save(env, "s1", "본문")
+    env.seed_source("s1-chunk", "zz-near 조각", space="evidence", node_id="s1")
 
 
 def _another_space(env):  # noqa: F811
@@ -117,6 +176,7 @@ CONTROLS = {
     "no text": lambda env: _save(env, "s1"),
     "a record with a text": lambda env: _save(env, "s1", "본문", record=_record("s1", text="기록에 바로 넣은 글")),
     "a record with a source": _own_source,
+    "a record found by a source": _found_by_a_source,
     "a text of another pack": lambda env: (
         _save(env, "s1"), _node(env, "s1#text", {"text": "본문", "source_id": "s1"}, "evidence", "TextUnit", pack=OTHER)),
     "a text of another source": lambda env: (
@@ -135,7 +195,7 @@ CONTROLS = {
 @pytest.mark.parametrize("make", CONTROLS)
 def test_what_stays_as_it_was(env, make):  # noqa: F811
     CONTROLS[make](env)
-    env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "s1"))
+    env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "s1", "s1-chunk"))
     args = {**VECTOR, "pack_ids": [PACK, OTHER]}
     after = _query(env, **args)
     assert [r["node_id"] for r in after] == ["s1"] and after == _as_before(env, **args)
@@ -168,14 +228,18 @@ def test_the_edge_that_found_the_record_stays(env):  # noqa: F811
     assert new["graph_context"]["edge_endpoints"] == {"from_id": "s1", "to_id": "topic"}
 
 
-def test_a_link_to_another_result_is_the_one_of_the_shown_node(env):  # noqa: F811
+@pytest.mark.parametrize("end", ["s1", "s1#text"])
+def test_the_links_of_the_record_and_of_the_text_are_links_of_the_place(env, end):  # noqa: F811
+    """결과 사이의 엣지(#1151)는 기록에 있어도 본문 노드에 있어도 두 결과에 남는다."""
     _node(env, "topic", {"name": "zz-near topic"}, "concept", "Concept")
     _save(env, "s1", "본문")
-    _edge(env, "evidence", "s1#text", "mentions", "concept", "topic")
+    _edge(env, "evidence", end, "mentions", "concept", "topic")
     env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "topic", "s1"))
     env.monkeypatch.setattr(env.hybrid, "_graph_expand", lambda *_a, **_kw: [])  # 그래프로는 본문 노드에 이르지 못했다.
-    [new] = [r for r in _query(env, **FLAT) if r["node_id"] == "s1#text"]
-    assert new["graph_context"]["edge_endpoints"] == {"from_id": "s1#text", "to_id": "topic"}
+    results = {r["node_id"]: r["graph_context"] for r in _query(env, **FLAT)}
+    assert set(results) == {"topic", "s1#text"}
+    for context in results.values():
+        assert context["edge_endpoints"] == {"from_id": end, "to_id": "topic"} and "more_edges" not in context
 
 
 def test_the_search_in_the_preferred_pack_shows_each_session_once(env):  # noqa: F811
@@ -202,7 +266,7 @@ def test_a_text_that_another_result_shows_is_not_repeated(env):  # noqa: F811
         parts = {key: ResultParts(from_node=True) for key in ("s1", "s2", "s1#text")}
         found = _Found(list(items), [], parts=parts, arrivals=arrivals or {})
         kept = env.hybrid._with_session_texts(
-            found, limit, lambda key: env.graph.get_node_by_id_scoped(key, [PACK]), _SourceRows(env.docs), {PACK})
+            found, limit, lambda key: env.graph.get_node_by_id_scoped(key, [PACK]), _SourceRows(env.docs), {PACK}, None)
         return [each["node_id"] for each in kept], found
 
     assert shown(item("s1"), item("s1#text"), item("s2"))[0] == ["s1", "s1#text", "s2#text"]
@@ -210,8 +274,9 @@ def test_a_text_that_another_result_shows_is_not_repeated(env):  # noqa: F811
     # 돌려주지 않을 결과는 자리를 막지 않는다.
     assert shown(item("s1"), item("s1#text"), limit=1)[0] == ["s1#text"]
     # 기록에 이른 까닭도 본문으로 옮긴다(#810).
-    ids, found = shown(item("s2"), arrivals={"s2": [{"relation": "about"}]})
-    assert ids == ["s2#text"] and found.arrivals["s2#text"] == [{"relation": "about"}]
+    about, cites = {"relation": "about"}, {"relation": "cites"}
+    ids, found = shown(item("s2"), arrivals={"s2": [about], "s2#text": [about, cites]})
+    assert ids == ["s2#text"] and found.arrivals["s2#text"] == [about, cites]
 
 
 def test_a_value_of_the_caller_under_the_name_of_the_fold_stays(env):  # noqa: F811
@@ -220,7 +285,7 @@ def test_a_value_of_the_caller_under_the_name_of_the_fold_stays(env):  # noqa: F
     _save(env, "s1", "본문")
     found = _Found([record], [], parts={"s1": ResultParts(from_node=True)})
     read = lambda key: env.graph.get_node_by_id_scoped(key, [PACK])  # noqa: E731
-    assert env.hybrid._with_session_texts(found, 5, read, _SourceRows(env.docs), {PACK}) == [record]
+    assert env.hybrid._with_session_texts(found, 5, read, _SourceRows(env.docs), {PACK}, None) == [record]
 
 
 def test_the_next_page_repeats_and_skips_nothing(env, monkeypatch):  # noqa: F811
