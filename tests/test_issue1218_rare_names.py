@@ -217,8 +217,10 @@ def test_a_common_name_with_few_written_forms_is_not_rare(tmp_path, monkeypatch)
 @needs_fts
 @pytest.mark.parametrize("leg", ["memory", "stored"])
 def test_an_ascii_part_of_a_hangul_word_is_a_name(tmp_path, leg):
-    marks = _Marks(tmp_path / "s.db", [("a", "kq 측정"), ("a", "측정")])
-    assert _marked(getattr(marks, leg)("kq전자 측정")) == ["n000"]
+    marks = _Marks(tmp_path / "s.db", [("a", "kq 측정"), ("a", "측정"), ("a", "전자 측정")])
+    # 두 낱말에 든 이름은 어느 한쪽의 꼴이 아니다(#1154).
+    for question in ("kq전자 측정", "kq전자 kq화학 측정"):
+        assert _marked(getattr(marks, leg)(question)) == ["n000"]
 
 
 @needs_fts
