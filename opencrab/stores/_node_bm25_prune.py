@@ -158,6 +158,7 @@ class _Seen:
         """The mask of the ascending ``keys`` that are new. After the call, no key is new."""
         if self.keys is None and keys.size and (keys[0] < 0 or keys[-1] >= SEEN_KEYS):
             self.keys = np.flatnonzero(self.flags)
+            self.flags = self.flags[:0].copy()
         if self.keys is not None:
             new = ~np.isin(keys, self.keys)
             self.keys = np.concatenate((self.keys, keys[new]))
@@ -241,6 +242,7 @@ def select(
     cache: Any | None = None,
     row_cond: str | None = None,
     slots: Slots | None = None,
+    scope: Any | None = None,
 ) -> list[tuple[float, str, str, str]]:
     """Return ``(score, updated_at, space, node_id)`` in search order.
 
@@ -251,6 +253,8 @@ def select(
     term's posting arrays come from the cache and a scan of such a term costs nothing
     (#667 design 5.3). The cost changes the path only, never the result.
     ``slots`` are the terms that say one name or word; a document gets one share for them (#1062, #1154).
+    ``scope`` is a ``_node_bm25_scope.ScopeDocs`` or ``None``. With it, the documents of a term come
+    from the MATCH set that the scope df read (#1215).
     """
     slots = slots or {}
     fts, vinst, docs = names["fts"], names["vinst"], names["docs"]
@@ -268,6 +272,21 @@ def select(
     log = stats if stats is not None else {}
     log.update({"postings": 0, "retokenised": 0, "admitted": 0, "terms": len(pending),
                 "cache_hits": 0, "cache_stores": 0})
+
+    def new_docs(term: str) -> tuple[np.ndarray, np.ndarray]:
+        """(doc keys, dl) of the term's accepted documents that the search did not take before."""
+        if scope is None:
+            keys, dl = _match_docs(conn, fts, docs, term, pack_set, spaces, df[term], row_cond=row_cond)
+            new = seen.take(keys)
+            return keys[new], dl[new]
+        held = scope.holding(term, df[term], cf[term])
+        if held is None:
+            raise PruneFallbackError("match count")
+        keys, dl = scope.keys[held], scope.dl[held]
+        new = seen.take(keys)  # A rejected key is taken too, so its row is read one time.
+        keys, dl = keys[new], dl[new]
+        ok = scope.accepted(keys, spaces, row_cond)
+        return keys[ok], dl[ok]
 
     def scan_cf(term: str) -> int:
         """Occurrences that a scan of ``term`` reads. None when its arrays are cached."""
@@ -355,12 +374,11 @@ def select(
             add_tf(term, _lookup(p_keys, p_tf, cand.keys))
             continue
         term = pending.pop(0)
-        a_keys, a_dl = _match_docs(conn, fts, docs, term, pack_set, spaces, df[term], row_cond=row_cond)
-        new = seen.take(a_keys)
-        log["admitted"] += int(new.sum())
-        if _retok_cost(a_dl[new]) + _retok_cost(cand.dls[nonexact]) < SCAN_US * scan_cf(term):
+        new_keys, new_dl = new_docs(term)
+        log["admitted"] += new_keys.size
+        if _retok_cost(new_dl) + _retok_cost(cand.dls[nonexact]) < SCAN_US * scan_cf(term):
             start = cand.keys.size
-            cand.add(a_keys[new], a_dl[new])
+            cand.add(new_keys, new_dl)
             idx = np.concatenate((nonexact, np.arange(start, cand.keys.size)))
             if idx.size:
                 retokenise(idx, must_hold=term, first_new=start)
@@ -368,11 +386,10 @@ def select(
         p_keys, p_tf = postings(term)
         log["postings"] += 1
         tf_old = _lookup(p_keys, p_tf, cand.keys)
-        new_keys = a_keys[new]
         tf_new = _lookup(p_keys, p_tf, new_keys)
         if new_keys.size and not np.all(tf_new > 0):
             raise PruneFallbackError("match outside postings")
-        cand.add(new_keys, a_dl[new])
+        cand.add(new_keys, new_dl)
         add_tf(term, np.concatenate((tf_old, tf_new)))
 
     if cand.keys.size == 0:
@@ -404,6 +421,11 @@ def select(
     return scored
 
 
+def match_phrase(term: str) -> str:
+    """The MATCH text that finds only ``term``."""
+    return '"' + term.replace('"', '""') + '"'
+
+
 def _match_docs(
     conn: sqlite3.Connection,
     fts: str,
@@ -418,17 +440,16 @@ def _match_docs(
     """(doc keys, dl) of the term's documents in the packs and spaces.
 
     ``row_cond`` (#810 HS1) is a SQL condition on ``d.node_id`` without binds.
-    It is the only candidate entry, so the pruner never takes a document that
-    the condition rejects (design 6.3).
+    This and ``ScopeDocs.accepted`` (#1215) are the two candidate entries, so the
+    pruner never takes a document that the condition rejects (design 6.3).
 
     ``CROSS JOIN`` keeps the full-text table as the outer loop (#1193). With a space
     condition, SQLite can start at the (space, node_id) index of the documents instead. It
     then opens the full-text search again for each node of the space.
     """
-    match = '"' + term.replace('"', '""') + '"'
     # ?1 is the MATCH term, which appears twice. ?2 is the pack list (#914).
     cond, bound = pack_member("d.pack_id", "?2", packs)
-    params: list[Any] = [match, bound]
+    params: list[Any] = [match_phrase(term), bound]
     if spaces:
         cond += " AND d.space IN (" + ",".join(f"?{i}" for i in range(3, 3 + len(spaces))) + ")"
         params += list(spaces)
