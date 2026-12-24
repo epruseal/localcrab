@@ -671,7 +671,7 @@ class _Found:
     parts: dict[str, Any] = field(default_factory=dict)       # node_id -> the stored pieces that the legs found
     arrivals: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     most: int | None = None                                   # the rerank cap
-    tops: list[str] = field(default_factory=list)             # the lexical top hits that hold a rare name (#1218)
+    tops: list[str] = field(default_factory=list)             # the lexical top hits that the window keeps (#1218)
 
 
 def _held(item: dict[str, Any]) -> list[dict[str, Any]]:
@@ -714,6 +714,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int) -> _Found:
     and never above the score before it. The first hits of the BM25 and FTS legs over all packs
     that hold a rare name stay in the answer (#1218): they can be in the second half of the
     ranking, because the other words of the question are common. They take the last places.
+    An empty ``own`` gives the first ranking, cut at ``limit`` by the same rule (#1238).
     Contract: docs/ARCHITECTURE.md, "앞세운 팩".
     """
     def score(item: dict[str, Any]) -> float:
@@ -1530,18 +1531,24 @@ class HybridQuery:
             self._search, question, source_rows=source_rows, proof_packs=proof_packs, spaces=spaces,
             limit=max(limit, _VOTERS) if joins else limit,
             graph_depth=graph_depth, use_bm25=use_bm25, use_rerank=use_rerank, use_fts=use_fts, version=version,
+            rare_tops_only=joins,
         )
         with _prepared_embeddings.reused() if joins else nullcontext() as embed_no_more:
             found = search(pack_ids)
             chosen = _vote(found.items) if prefer_pack else None
-            if joins and chosen is not None:
-                embed_no_more()
-                try:
-                    found = _take_turns(found, search([chosen["pack_id"]]), limit)
-                except ReadError as exc:
-                    if exc.error != _leg_failure.SEARCH_FAILED:
-                        raise
-                    found.warnings.append(_PREFERRED_PACK_FAILED)
+            if joins:
+                own, failed = _Found([], []), []
+                if chosen is not None:
+                    embed_no_more()
+                    try:
+                        own = search([chosen["pack_id"]])
+                    except ReadError as exc:
+                        if exc.error != _leg_failure.SEARCH_FAILED:
+                            raise
+                        failed = [_PREFERRED_PACK_FAILED]
+                # Also without a second ranking: the first search ranked for a wider window than ``limit``.
+                found = _take_turns(found, own, limit)
+                found.warnings += failed
         if not pack_ids:
             return QueryOutcome([], found.warnings)
         outcome = self._shown(
@@ -1565,11 +1572,13 @@ class HybridQuery:
         use_rerank: bool,
         use_fts: bool,
         version: Any,
+        rare_tops_only: bool,
     ) -> _Found:
         """Search the legs in ``pack_ids`` and rank what they found. See ``query`` for the parameters.
 
         ``proof_packs`` bounds the source rows that can prove a locator: the
-        caller's full readable scope AND the packs of the query.
+        caller's full readable scope AND the packs of the query. ``rare_tops_only``
+        (#1238) keeps a lexical top hit in the window only when it holds a rare name.
         """
         result_lists: list[list[dict[str, Any]]] = []
         # #810 HS1: pass the scope to a leg only when it exists, so a leg that a
@@ -1758,17 +1767,16 @@ class HybridQuery:
 
         # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
         # Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
-        tops: list[str] = []
+        place_ids: list[str] = []
         if limit >= 1:
             window = limit if rerank_cap is None else min(limit, rerank_cap)
-            place_ids: list[str] = []
             warn_ids: list[str] = []
             # BM25 1st, FTS 1st, BM25 2nd, FTS 2nd: the window cap keeps the
             # first hits before any second hit.
-            lexical = chain.from_iterable(zip_longest(
-                [h.get("node_id") for h in bm25_hits[:_LEXICAL_TOP_DEPTH]],
-                [h.get("node_id") for h in fts_hits[:_LEXICAL_TOP_DEPTH]],
-            ))
+            lexical = chain.from_iterable(zip_longest(*(
+                [h.get("node_id") if h.get(RARE_NAME) or not rare_tops_only else None for h in hits[:_LEXICAL_TOP_DEPTH]]
+                for hits in (bm25_hits, fts_hits)
+            )))
             for hits, target in (
                 (list(lexical), place_ids),
                 ([h.node_id for h in vector_hits[:1]], warn_ids),
@@ -1780,15 +1788,12 @@ class HybridQuery:
             merged, outside = _reserve_leg_tops(merged, place_ids, warn_ids, window)
             if outside:
                 warnings.append(_FUSION_WARNING.format(outside))
-            named = {h.get("node_id") for hits in (bm25_hits, fts_hits) for h in hits[:_LEXICAL_TOP_DEPTH]
-                     if h.get(RARE_NAME)}
-            tops = [node_id for node_id in place_ids if node_id in named]
         if rerank_cap is not None:
             # A search leg can stop at the same number, so the full list does not tell whether more match.
             if limit > rerank_cap and len(merged) >= rerank_cap:
                 warnings.append(f"limit: a query with reranking returns at most {rerank_cap} results; more can match")
             merged = merged[:rerank_cap]
-        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap, tops)
+        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap, place_ids)
 
     def _shown(
         self,

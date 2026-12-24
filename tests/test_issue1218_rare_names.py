@@ -14,7 +14,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from opencrab.ontology.bm25 import BM25Index
-from opencrab.ontology.query import HybridQuery, QueryResult, _Found, _take_turns
+from opencrab.ontology.leg_failure import BM25_FAILED, LegFailedError
+from opencrab.ontology.query import (
+    _PREFERRED_PACK_FAILED,
+    HybridQuery,
+    QueryResult,
+    _Found,
+    _take_turns,
+)
 from opencrab.ontology.text_cues import RARE_NAME, RARE_NAME_DOCS, is_name, question_names
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
@@ -22,13 +29,13 @@ from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 DECOYS = [f"d{n:02d}" for n in range(12)]
 
 
-def _legs(**tops: list[tuple[str, bool]]) -> HybridQuery:
-    """세 레그가 팩 a의 노드를 같은 차례로 찾는다. ``tops``는 레그가 그 앞에 두는 팩 b의 노드와 표시다."""
+def _legs(pack: str = "b", **tops: list[tuple[str, bool]]) -> HybridQuery:
+    """세 레그가 팩 a의 노드를 같은 차례로 찾는다. ``tops``는 레그가 그 앞에 두는 팩 ``pack``의 노드와 표시다."""
     hq = HybridQuery(MagicMock(available=False), MagicMock(available=False))
     hq._doc_store = MagicMock()
 
     def rows(leg: str, pack_ids: list[str]) -> list[dict[str, Any]]:
-        found = [("b", *top) for top in tops.get(leg, [])] + [("a", node, False) for node in DECOYS]
+        found = [(pack, *top) for top in tops.get(leg, [])] + [("a", node, False) for node in DECOYS]
         return [{"source": leg, "node_id": node, "score": 50.0 - n, "text": f"{leg} {node}", "metadata": {"pack_id": pack},
                  **({RARE_NAME: True} if marked else {})}
                 for n, (pack, node, marked) in enumerate(found) if pack in pack_ids]
@@ -41,8 +48,8 @@ def _legs(**tops: list[tuple[str, bool]]) -> HybridQuery:
     return hq
 
 
-def _ask(hq: HybridQuery, *, prefer: bool = True, limit: int = 10) -> Any:
-    return hq.query("질의", pack_ids=["a", "b"], limit=limit, prefer_pack=prefer)
+def _ask(hq: HybridQuery, *, prefer: bool = True, limit: int = 10, packs: tuple[str, ...] = ("a", "b")) -> Any:
+    return hq.query("질의", pack_ids=list(packs), limit=limit, prefer_pack=prefer)
 
 
 def _ids(outcome: Any) -> list[str]:
@@ -99,6 +106,53 @@ def test_a_marked_hit_whose_group_is_passed_over_gives_the_line():
 def test_a_top_hit_without_a_rare_name_changes_nothing(leg):
     got = _ask(_legs(**{leg: [("gold", False)]}))
     assert _ids(got) == DECOYS[:10] and _fusion(got) == []
+
+
+@pytest.mark.parametrize("leg", ["bm25", "fts"])
+@pytest.mark.parametrize("chosen", [True, False])
+def test_a_common_top_hit_takes_no_place_before_the_mix(monkeypatch, leg, chosen):
+    """고른 팩의 두 목록에 모두 있는 흔한 상위다. 자리를 받으면 열째 답이 밀려난다(#1238)."""
+    if not chosen:
+        monkeypatch.setattr("opencrab.ontology.query._vote", lambda items: None)
+    common, rare = (_legs("a", **{leg: [("gold", marked)]}) for marked in (False, True))
+    got = _ask(common)
+    assert bool(got.selected_packs) is chosen
+    assert _ids(got) == DECOYS[:10] and _fusion(got) == []
+    assert _ids(_ask(rare)) == [*DECOYS[:9], "gold"]
+    # 한 번만 찾는 질의는 흔한 상위도 지킨다.
+    for once in ({"prefer": False}, {"packs": ("a",)}):
+        assert _ids(_ask(common, **once)) == [*DECOYS[:9], "gold"]
+
+
+@pytest.mark.parametrize("limit", [4, 9, 10])
+@pytest.mark.parametrize("cause", ["failed", "no pack"])
+def test_a_rare_top_hit_stays_without_a_second_ranking(monkeypatch, limit, cause):
+    """첫 검색은 10칸으로 지킨다. 그 답만 남아도 실제 ``limit`` 안에서 다시 지킨다(#1238)."""
+    hq = _legs(bm25=[("gold", True)])
+    if cause == "no pack":
+        monkeypatch.setattr("opencrab.ontology.query._vote", lambda items: None)
+
+    # 벡터와 원문의 실패는 예외이고, 낱말 검색의 실패는 경고 줄이다(#1128).
+    def failing(leg: Any, failed: Any) -> Any:
+        return lambda *args, pack_ids, **kw: failed() if pack_ids == ["a"] else leg(*args, pack_ids=pack_ids, **kw)
+
+    def refuse() -> Any:
+        raise LegFailedError("실패")
+
+    hq._vector_search, hq._fts_search = failing(hq._vector_search, refuse), failing(hq._fts_search, refuse)
+    hq._bm25_search_with_warnings = failing(hq._bm25_search_with_warnings, lambda: ([], [BM25_FAILED]))
+    got = _ask(hq, limit=limit)
+    assert _ids(got) == [*DECOYS[:limit - 1], "gold"] and _fusion(got) == []
+    assert (_PREFERRED_PACK_FAILED in got.warnings) is (cause == "failed")
+    # 한 칸이면 지킬 자리가 없고, 그것을 알린다.
+    assert _fusion(_ask(hq, limit=1)) == ["fusion: 1 leg top hit(s) fall outside the returned results"]
+
+
+def test_the_place_of_the_mark_gives_the_order_of_the_kept_hits():
+    """BM25의 1위에 표시가 없어도 2위가 1위의 차례를 받지 않는다. 지킬 자리는 하나다."""
+    got = _ask(_legs(bm25=[("common", False), ("second", True)], fts=[("first", True)]), limit=2)
+    assert _ids(got) == [DECOYS[0], "first"]
+    assert _fusion(got) == ["fusion: 1 leg top hit(s) fall outside the returned results"]
 
 
 def test_a_top_hit_that_has_no_place_gives_one_line():
