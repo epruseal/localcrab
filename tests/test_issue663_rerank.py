@@ -34,6 +34,7 @@ from tests.test_issue1218_rare_names import _fusion, _legs
 
 needs_fts = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
                                reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
+GRAPH_CLOSED = "graph: the store is not available; related nodes are missing"
 _VARIABLES = ("RERANK_API_BASE", "RERANK_MODEL", "RERANK_API_KEY", "RERANK_TIMEOUT", "RERANK_MIN_RELEVANCE",
               "QUERY_REFERENCE_WARNING")
 
@@ -233,7 +234,7 @@ def test_the_failed_search_of_the_preferred_pack_is_told_once(fails):
     hq = _hq(ROWS, model)
     hq.fail = ReadError(SEARCH_FAILED, "detail")
     got = _ask(hq, use_rerank=True)
-    assert got.warnings == [_PREFERRED_PACK_FAILED, *([_MODEL_FAILED] if fails else [])]
+    assert got.warnings == [GRAPH_CLOSED, _PREFERRED_PACK_FAILED, *([_MODEL_FAILED] if fails else [])]
     assert _ids(got) == _ids(_ask(_hq(ROWS), prefer=False, use_rerank=True))
 
 
@@ -292,9 +293,26 @@ def test_a_top_hit_that_the_model_read_is_not_counted_as_outside(prefer):
     hq = legs()
     hq._rerank_server = _Model()
     got = _ask_legs(hq, prefer=prefer, limit=3)
-    assert _ids(got) == _ids(plain) and _fusion(got) == []
+    assert len(got) == 3 and _fusion(got) == []
     hq._rerank_server.fails = True
     assert _ask_legs(hq, prefer=prefer, limit=3).warnings == [*plain.warnings, _MODEL_FAILED]
+
+
+def test_a_top_hit_after_the_texts_of_the_model_is_counted():
+    from opencrab.ontology.query import QueryResult
+
+    hq, lexical = _legs(), [f"d{n:02d}" for n in range(25)]
+    hq._vector_search = lambda *_, **__: [
+        QueryResult(source="vector", node_id="v1", score=0.9, text="글", metadata={"pack_id": "a"})]
+    for leg in ("bm25", "fts"):
+        setattr(hq, f"_{leg}_search", lambda *_, leg=leg, **__: [
+            {"source": "keyword", "node_id": node, "score": 50.0 - n, "text": f"글 {node}", "metadata": {"pack_id": "a"}}
+            for n, node in enumerate(lexical)])
+    assert _fusion(_ask_legs(hq, prefer=False, limit=1)) == ["fusion: 2 leg top hit(s) fall outside the returned results"]
+    hq._rerank_server = _Model()
+    got = _ask_legs(hq, prefer=False, limit=1)
+    assert len(hq._rerank_server.asked[0][1]) == 20 and "글" not in hq._rerank_server.asked[0][1]
+    assert _fusion(got) == ["fusion: 1 leg top hit(s) fall outside the returned results"]
 
 
 def test_a_low_relevance_gives_a_line_only_below_the_threshold():

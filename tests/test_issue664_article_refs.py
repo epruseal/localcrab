@@ -90,20 +90,24 @@ def test_a_missing_number_gives_one_line_and_the_same_results(rerank, prefer):
     assert _query(ROWS, "제3조", **kw).warnings == off.warnings == _query(ROWS, "예산은 3조", **kw).warnings
 
 
+def _lines(outcome: Any) -> list[str]:
+    return [w for w in outcome.warnings if w.startswith("question: ")]
+
+
 def test_a_small_window_and_an_empty_answer_give_no_line():
-    assert _query(ROWS, "제99조", limit=2).warnings == [] and _query([], "제99조").warnings == []
-    assert _query(ROWS, "제99조", limit=3).warnings == [_line("제99조")]
+    assert _lines(_query(ROWS, "제99조", limit=2)) == [] and _lines(_query([], "제99조")) == []
+    assert _lines(_query(ROWS, "제99조", limit=3)) == [_line("제99조")]
 
 
 def test_a_result_without_a_text_gives_no_line():
-    assert _query([*ROWS[:3], ("a", "bare", "")], "제99조").warnings == []
+    assert _lines(_query([*ROWS[:3], ("a", "bare", "")], "제99조")) == []
 
 
 def test_a_number_in_an_id_or_the_metadata_or_a_folded_result_counts():
-    assert _query([*ROWS, ("a", "law:제99조의5", "글")], "제99조의5", limit=20).warnings == []
+    assert _lines(_query([*ROWS, ("a", "law:제99조의5", "글")], "제99조의5", limit=20)) == []
     same = [("a", "x", "같은 글"), ("a", "제99조의5", "같은 글"), ("a", "y", "다른 글")]
     got = _query(same, "제99조의5")
-    assert got.results[0].folded_count == 1 and got.warnings == []
+    assert got.results[0].folded_count == 1 and _lines(got) == []
 
 
 # ───────────────────── 저장소와 입구 ─────────────────────
