@@ -44,7 +44,7 @@ def _save(env, key, *texts, pack=PACK, record=None):  # noqa: F811
 def _query(env, **args):  # noqa: F811
     out = env.query("zz-near project", **args)
     assert "error" not in out, out
-    return out["results"]
+    return [r for r in out["results"] if not r["node_id"].startswith("dataset:")]  # 팩의 앵커는 보지 않는다.
 
 
 def _as_before(env, **args):  # noqa: F811
@@ -244,7 +244,7 @@ def test_mcp_rest_and_the_command_give_the_same_answer(env):  # noqa: F811
     ]
     shown = [[(r["node_id"], r["score"], r["text"][:40], _versions(r)) for r in results] for results in answers]
     assert shown[0] == shown[1] == shown[2]
-    assert {row[0] for row in shown[0]} == {f"{key}#text" for key in SESSIONS}
+    assert {row[0] for row in shown[0] if not row[0].startswith("dataset:")} == {f"{key}#text" for key in SESSIONS}
 
 
 def test_a_forked_session_shows_the_text_of_the_fork(env):  # noqa: F811
