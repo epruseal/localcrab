@@ -268,13 +268,13 @@ def test_a_node_that_changed_in_the_meantime_is_not_replaced(dep):
         dep.embedder.before = lambda texts: None
         with principal_scope(dep.principal):
             dep.builder.add_node(
-                "resource", "Document", note.note_doc_id, {"name": "다른 쓰기"}, pack_id=PACK, write_vector=False,
+                "resource", "Document", note.note_doc_id, {"title": "다른 쓰기"}, pack_id=PACK, write_vector=False,
                 _expected_current_digest=dep.graph.get_node_digest(note.note_doc_id, node_type="Document"))
 
     dep.embedder.before = change
     out = _import(dep)
     assert [item["item"] for item in out["failed_notes"]] == ["note:a.md"], out
-    assert dep.graph.get_nodes_by_id(note.note_doc_id)[0]["name"] == "다른 쓰기"
+    assert dep.graph.get_nodes_by_id(note.note_doc_id)[0]["title"] == "다른 쓰기"
 
 
 def test_names_that_differ_only_in_case_are_one_topic(dep):
