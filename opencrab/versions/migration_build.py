@@ -15,7 +15,7 @@ from opencrab.pack.schema import has_unknown_degree
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions import owned
 from opencrab.versions.errors import VersionWriteError
-from opencrab.versions.legacy import canonical, digest, metadata
+from opencrab.versions.legacy import canonical, digest, metadata, without_place
 from opencrab.versions.request import parse_batch
 
 
@@ -40,7 +40,7 @@ def _unique(pairs):
 
 def _node(pack, row):
     space, kind, key, props = normalize.transform_node(pack, row)
-    return key, (space, kind, props)
+    return key, (space, kind, without_place(props, key, space))
 
 
 def _edge(pack, row, nodes):
