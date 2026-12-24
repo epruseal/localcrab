@@ -71,8 +71,11 @@ def test_the_first_two_hits_of_both_legs_stay_and_the_third_does_not():
 
 def test_only_the_mark_of_a_first_or_second_hit_counts():
     """BM25가 표시 없이 1위로 낸 노드에 FTS가 3위로 표시를 달아도 되살리지 않는다."""
-    got = _ask(_legs(bm25=[("gold", False)], fts=[("f1", False), ("f2", False), ("gold", True)]))
-    assert _ids(got) == _ids(_ask(_legs(bm25=[("gold", False)], fts=[("f1", False), ("f2", False), ("gold", False)])))
+    got = _ask(_legs(bm25=[("gold", False)], fts=[("f1", False), ("f2", False), ("gold", True)]), limit=2)
+    assert _ids(got) == DECOYS[:2] and _fusion(got) == []
+    # 같은 노드의 표시가 2위에 있으면 되살린다.
+    got = _ask(_legs(bm25=[("gold", False)], fts=[("f1", False), ("gold", True)]), limit=2)
+    assert _ids(got) == [DECOYS[0], "gold"]
 
 
 def _found(*nodes: str, folded: dict[str, str] | None = None, **kw: Any) -> _Found:
