@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 SCHEMA = "localcrab.pack-repair/v1"
 # 이 명령이 고치는 검사. 나머지 검사는 건수만 보고한다.
 REPAIRABLE = ("graph_missing", "document_missing", "document_type_differs", "document_space_differs",
-              "document_owner_differs", "vector_owner_differs", "vector_text_differs")
+              "document_owner_differs", "vector_owner_differs", "vector_text_differs", "vector_missing")
 _MATCH_TERMS = 50
 
 
@@ -198,6 +198,8 @@ def _state(rows: _Rows) -> audit.NodeState:
     if rows.vector is not None:
         state.vector_text_differs = audit.other_text(
             rows.node_id, state, rows.vector[1] or "", rows.source[0] if rows.source else None)
+    elif rows.source is not None:
+        audit.note_missing_vector(rows.node_id, state, rows.source[0])
     return state
 
 
@@ -241,7 +243,7 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
         raise _SkipError("bm25_stale")
 
     if state.graph is None and not state.docs:
-        # 원문만 있다. 벡터를 원문의 팩으로 바꾼다.
+        # 원문만 있다. 벡터를 원문의 팩과 글로 맞춘다.
         action = _Action(rows, str(state.source), "source", classes, [])
     elif state.graph is None:
         if len(rows.docs) > 1:
@@ -288,9 +290,10 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
     if state.has_vector and state.vector is None:
         raise _SkipError("row_without_pack")
     text, meta = _vector_content(action)
-    # 새로 만드는 벡터는 제품의 쓰기와 같이 글이 있을 때만 만든다.
+    # 새로 만드는 벡터는 제품의 쓰기와 같이 글이 있을 때만 만든다. 노드만 있는 id의 빈칸은 일부러 비운 것일
+    # 수 있으므로 그 노드를 쓸 때만 채운다(#1129).
     if _vector_differs(action, text, meta) if state.has_vector else (
-            text.strip() and {"graph", "document"} & set(action.writes)):
+            state.vector_missing or (text.strip() and {"graph", "document"} & set(action.writes))):
         action.vector = (text, meta)
         action.writes.append("vector")
     if state.has_vector and state.vector != action.owner:
@@ -441,7 +444,7 @@ def _write(action: _Action, stores: Any, vectors: list[list[float]] | None) -> N
 
 
 def _confirm(action: _Action, after: _Rows) -> None:
-    """확정하기 전에 저장된 결과를 확인한다. 진단은 없어진 벡터와 색인을 보지 않으므로 따로 본다."""
+    """확정하기 전에 저장된 결과를 확인한다. 진단은 노드의 없어진 벡터와 색인을 판정하지 않으므로 따로 본다."""
     before = action.rows
     if set(audit.judge(_state(after))) & set(REPAIRABLE):
         raise _RowFailedError("still_inconsistent")

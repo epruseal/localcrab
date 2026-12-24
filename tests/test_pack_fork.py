@@ -2517,7 +2517,7 @@ class TestToolRegistration:
 # ---------------------------------------------------------------------------
 # T75-T85 -- the id LENGTH contract (design §13, §13-8, §13-9).
 #
-# The registry's node_id / edge-endpoint columns are VARCHAR(256). Two things
+# A node id has at most 256 characters (NODE_ID_COLUMN_LIMIT, #1209). Two things
 # push ids at that limit, and this PR introduced both:
 #   - the destination anchor's `dataset:` prefix (covered by the budget, see
 #     T26/T50/T74 above);

@@ -151,9 +151,9 @@ FORK_MAX_VERSIONS = 20_000
 # Design v7 §5-1 step 8b / §6, verbatim value.
 FORK_MAX_LOSS_RATIO = 0.10
 
-# Length budget for the new pack_id (design v7 §3, §13-3): the registry's
-# node_id/from_id/to_id columns are VARCHAR(256), and TWO things grow the
-# destination pack_id before it reaches them:
+# Length budget for the new pack_id (design v7 §3, §13-3): a node id has at
+# most ``NODE_ID_COLUMN_LIMIT`` characters (#1209), and TWO things grow the
+# destination pack_id before it becomes the id of the anchor node:
 #   - ``begin_pack_creation``'s collision suffix, exactly
 #     ``f"{pack_id}-{secrets.token_hex(4)}"`` -- 1 (``-``) + 8 (hex) = 9. It
 #     is applied to the ORIGINAL slug on every retry, never cumulatively
@@ -1025,8 +1025,8 @@ def _fork_pack_inner(
         # predicate ever loosens to admit alias-only rows, this axis needs
         # the same strip the other two got.
         # Design §13-8-1 / §13-9-1: the remap suffix can push an id the store
-        # itself accepts past the registry's VARCHAR(256) node_id and
-        # edge-endpoint columns. That overflow is made by OUR transform, not
+        # itself accepts past the node id limit (#1209 gives the reason of the
+        # limit). That overflow is made by OUR transform, not
         # by a defect in the source data, so it is NOT a Tier 1 drop --
         # dropping a hub node here would take its edges with it while barely
         # moving the node axis's own loss ratio, and the fork would still
@@ -1041,7 +1041,7 @@ def _fork_pack_inner(
         if remapped_len > _PACK_ID_COLUMN_LIMIT:
             raise _declared_limit_reject(
                 f"node {node_id!r} is {len(node_id)} characters and the fork "
-                f"id remap would make it {remapped_len}, past the registry's "
+                f"id remap would make it {remapped_len}, past the "
                 f"{_PACK_ID_COLUMN_LIMIT}-character node_id limit",
                 remedy="shorten the id so it still fits once the remap suffix is appended",
             )
