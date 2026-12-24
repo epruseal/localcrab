@@ -1070,17 +1070,19 @@ sqlite3 <데이터 폴더>/doc_store.db 'VACUUM;'
 
 재현 명령: `pytest tests/test_issue1197_prune_audit.py -q`.
 
-## 27. `auto_pack`의 뜻
+## 27. `auto_pack`의 뜻과 기본값
 
-`auto_pack`(CLI는 `--auto-pack`)은 고른 팩 하나에서만 찾았다. 틀리게 고르면 다른 팩에 있는 답이 나오지 않았다. 이제 읽을 수 있는 모든 팩에서 찾고, 첫 결과들이 몰린 팩에서 한 번 더 찾아 두 순위를 번갈아 싣는다([앞세운 팩](./ARCHITECTURE.md), #1205). 저장된 자료와 스키마는 그대로다. 되돌리려면 앞의 코드로 돌아간다. `auto_pack`을 켜지 않은 질의는 달라지지 않는다.
+**팩을 정하지 않은 질의는 이제 `auto_pack`이 켜진다.** MCP, REST, CLI에서 같다. 결과의 순서가 달라지고, 한 번 더 찾으므로 더 걸린다. 앞의 결과를 원하면 `auto_pack=false`나 `--no-auto-pack`으로 끈다. `pack_ids`나 `pack_family`를 준 질의는 그대로다.
+
+`auto_pack`(CLI는 `--auto-pack`)은 고른 팩 하나에서만 찾았다. 틀리게 고르면 다른 팩에 있는 답이 나오지 않았다. 이제 읽을 수 있는 모든 팩에서 찾고, 첫 결과들이 몰린 팩에서 한 번 더 찾아 두 순위를 번갈아 싣는다([앞세운 팩](./ARCHITECTURE.md), #1205). 저장된 자료와 스키마는 그대로다. 되돌리려면 앞의 코드로 돌아간다. `auto_pack`을 끈 질의의 결과는 달라지지 않는다.
 
 | 달라진 것 | 할 일 |
 |---|---|
 | 결과에 다른 팩의 글도 있다 | 한 팩의 글만 원하면 `pack_ids`를 준다 |
-| 팩을 골랐을 때 `pack_filter.pack_ids`가 그 팩의 목록이 아니라 `null`이다. `pack_count`, `scope: "all_readable"`, `preferred_pack`이 함께 있다 | 고른 팩은 `preferred_pack`이나 `selected_packs`에서 읽는다 |
+| 팩을 골랐을 때 `pack_filter.pack_ids`가 팩의 목록이 아니라 `null`이다. 팩을 정하지 않은 REST와 CLI의 질의도 그렇다. `pack_count`, `scope: "all_readable"`, `preferred_pack`이 함께 있다 | 고른 팩은 `preferred_pack`이나 `selected_packs`에서 읽는다 |
 | `selected_packs[i].matched`가 없고, `score`는 고른 팩이 얻은 표의 몫(0에서 1)이다 | 낱말 점수에 기대던 문턱을 없앤다 |
 | `auto_pack could not select a pack ...`, `auto_pack content probe ...` 경고가 없다 | 없다. 결과가 있으면 늘 팩을 고른다 |
 | `OPENCRAB_AUTO_PACK_MIN_SCORE`를 읽지 않는다 | 서비스의 환경 변수에서 지운다. 남겨 두어도 해가 없다 |
-| 찾는 일이 두 번이다. 임베딩은 한 번이다 | 시간이 중요하면 켜지 않는다 |
+| 찾는 일이 두 번이다. 임베딩은 한 번이다 | 시간이 중요하면 끈다 |
 
 재현 명령: `pytest tests/test_issue1205_preferred_pack.py tests/test_issue1205_query_entries.py -q`.

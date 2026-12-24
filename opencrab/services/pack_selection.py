@@ -18,7 +18,7 @@ from typing import Any
 from opencrab.observability.search_trace import observed
 
 # #1205: what a call that does not say ``auto_pack`` gets, in MCP, REST and the CLI.
-AUTO_PACK_DEFAULT = False
+AUTO_PACK_DEFAULT = True
 
 # Interface-neutral warning codes. Callers map these to their own wording.
 PACK_IDS_OVERRIDE_AUTO = "pack_ids_override_auto"

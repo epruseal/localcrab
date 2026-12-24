@@ -181,7 +181,7 @@ class QueryRequest(ApiRequest):
     )
     auto_pack: bool | None = Field(
         default=None,
-        description="Also search in the one pack that best fits the question, and give its results in turn with the results of all packs.",
+        description="Also search in the one pack that best fits the question, and give its results in turn with the results of all packs. On by default when no pack is named; false searches once and is faster.",
     )
     include_unpackaged: bool = Field(default=False, description=("IGNORED (#147). Reads are always scoped to the packs you can read; data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."))
     # #810 HS1 (design 9, 11) and #868: the time coordinates and the replay coordinates of an

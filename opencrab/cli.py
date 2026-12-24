@@ -1353,7 +1353,7 @@ def extract(
 @click.option(
     "--auto-pack/--no-auto-pack",
     default=None,
-    help="Also search in the one pack that best fits the question, and give its results in turn with the results of all packs.",
+    help="Also search in the one pack that best fits the question, and give its results in turn with the results of all packs. On by default when no pack is named; --no-auto-pack searches once and is faster.",
 )
 @click.option(
     "--include-unpackaged",

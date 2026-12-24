@@ -90,7 +90,7 @@ logger = logging.getLogger(__name__)
                 },
                 "auto_pack": {
                     "type": "boolean",
-                    "description": "Also search in the one pack that best fits the question, and give its results in turn with the results of all packs.",
+                    "description": "Also search the best-fitting pack and mix its results in. On by default when no pack is named; false is faster.",
                     "default": AUTO_PACK_DEFAULT,
                 },
                 "include_unpackaged": {
@@ -219,6 +219,12 @@ logger = logging.getLogger(__name__)
             "your packs. Null is the same as omission. Must not end with '-', "
             "'.' or '_'. (#585)"
         ),
+        "auto_pack": (
+            "Also search in the one pack that best fits the question, and give its results in turn "
+            "with the results of all packs. The first results over all packs choose the pack, and "
+            "results of other packs stay. On by default when no pack is named; false searches once "
+            "and is faster. (#1205)"
+        ),
         "include_unpackaged": (
             "IGNORED (#147). Reads are always scoped to the packs you can read, and data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."
         ),
@@ -312,7 +318,7 @@ def ontology_query(
         Optional list of pack_ids to scope retrieval. Takes precedence over
         auto_pack.
     auto_pack:
-        When True (and pack_ids is empty), also search in the one pack that the
+        When True or omitted (and no pack is named), also search in the one pack that the
         first results point to, and give the results of the two searches in
         turn (#1205). Results of the other packs stay.
     pack_family:

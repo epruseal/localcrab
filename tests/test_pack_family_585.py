@@ -335,7 +335,7 @@ class TestMcpFamilyQuery:
         resp = _mcp_ask(ctx, world["alice"], TERM)
         # #1068: no pack is named, so the filter tells the size of the scope.
         assert set(resp["pack_filter"]) == {
-            "pack_ids", "pack_count", "scope", "auto_pack", "include_unpackaged"}
+            "pack_ids", "pack_count", "scope", "preferred_pack", "auto_pack", "include_unpackaged"}
         assert "pack_family" not in resp["pack_filter"]
 
     @pytest.mark.parametrize("params", [{}, {"pack_family": "conv"}, {"pack_family": None}])
@@ -443,7 +443,8 @@ class TestRestFamilyQuery:
     def test_response_keys_without_family_are_unchanged(self, world, monkeypatch):
         ctx = _rest_ctx(world, monkeypatch)
         resp = _rest_ask(ctx, world["alice"], TERM)
-        assert set(resp["pack_filter"]) == {"pack_ids", "auto_pack", "include_unpackaged"}
+        assert set(resp["pack_filter"]) == {
+            "pack_ids", "pack_count", "scope", "preferred_pack", "auto_pack", "include_unpackaged"}
 
 
 # ---------------------------------------------------------------------------

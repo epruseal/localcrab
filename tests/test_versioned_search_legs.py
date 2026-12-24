@@ -346,7 +346,7 @@ def test_auto_pack_chooses_from_the_accepted_versions(env, args, chosen):
             specs=[("e", "2022-01-01", None, "zz-far omega other words of a longer text")])
     crowded(env, pack=OTHER, logical="law:L:art7", specs=[("now", "2021-06-01", None, "zz-near omega current")])
     crowded(env, pack=OTHER, logical="law:L:art8", specs=[("now2", "2021-06-01", None, "zz-near omega again")])
-    got = env.query("omega", pack_ids=None, auto_pack=True, limit=5, **args)
+    got = env.query("omega", pack_ids=None, limit=5, **args)  # auto_pack은 기본으로 켜진다
     assert [p["pack_id"] for p in got["selected_packs"]] == [chosen], got["results"]
 
 

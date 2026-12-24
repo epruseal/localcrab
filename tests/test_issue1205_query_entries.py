@@ -69,6 +69,13 @@ def test_the_first_place_stays_and_the_preferred_pack_takes_the_next(env):
     assert {*plain[:4], *own[:4]} <= set(preferred)
 
 
+def test_a_call_that_names_no_pack_and_no_choice_prefers_a_pack(env):
+    got = [env.query(ASKED, pack_ids=None, limit=8), env.rest(ASKED, pack_ids=None, limit=8),
+           json.loads(env.cli(ASKED, "--limit", "8", pack=None).stdout)]
+    assert [_ids(g) for g in got] == [_ids(_mcp(env, limit=8))] * 3
+    assert [g["pack_filter"]["preferred_pack"] for g in got] == [OTHER] * 3
+
+
 def test_one_constant_is_the_default_of_the_three_entries(env, monkeypatch):
     from opencrab.services import pack_selection
 

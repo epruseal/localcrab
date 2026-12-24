@@ -458,7 +458,7 @@ class TestPackSelectionCLI:
         default_pack_id = ensure_default_pack(sql, user_id)
         assert env["pack_filter"] == {
             "pack_ids": [default_pack_id],
-            "auto_pack": False,
+            "auto_pack": True,
             "include_unpackaged": False,
         }
 
@@ -607,7 +607,7 @@ class TestQueryResponseHTTP:
         default_pack_id = ensure_default_pack(local_stores["sql"], user_id)
         assert body["pack_filter"] == {
             "pack_ids": [default_pack_id],
-            "auto_pack": False,
+            "auto_pack": True,
             "include_unpackaged": False,
         }
 
