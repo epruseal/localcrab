@@ -90,6 +90,7 @@ from opencrab.stores._single_file import (
     PackStateChangedError,
 )
 from opencrab.stores.factory import (
+    embedding_fallback_off,
     make_doc_store,
     make_graph_store,
     make_sql_store,
@@ -627,6 +628,8 @@ async def lifespan(app: FastAPI) -> Any:
             # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
             # 그래서 기동 단계만 감싼다. yield는 밖에 두어 종료 단계의 예외는 그대로 둔다.
             with db_errors.reraise_redacted(logger, "API startup failed"):
+                if off := embedding_fallback_off(get_settings()):
+                    logger.warning(off)
                 refuse_unready_folder(get_settings())  # 거부할 폴더에 파일을 만들지 않는다(#1006).
                 app.state.context = _build_context()
                 # #147: the registry/graph reconciliation guard needs a live sql + graph

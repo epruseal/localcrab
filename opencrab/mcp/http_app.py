@@ -1243,9 +1243,16 @@ async def _startup_registry_check(app: FastAPI) -> Any:
     """
     from opencrab.config import get_settings
     from opencrab.pack.read_scope import assert_registry_covers_graph
-    from opencrab.stores.factory import make_graph_store, make_sql_store, refuse_unready_folder
+    from opencrab.stores.factory import (
+        embedding_fallback_off,
+        make_graph_store,
+        make_sql_store,
+        refuse_unready_folder,
+    )
 
     cfg = get_settings()
+    if off := embedding_fallback_off(cfg):
+        logger.warning(off)
     async with mcp_shutdown_scope():
         # Build both stores inside the try (#578). A constructor raises when
         # write.lock stays busy. The finally block then closes the store that

@@ -17,16 +17,21 @@ class LocalModelUnavailableError(RuntimeError):
     """로컬 대체 모델을 쓸 수 없다: 설치되지 않았거나, 내려받지 못했거나, 설정한 모델과 다르다(#1241)."""
 
 
-def kure_version(model: str) -> float | None:
-    """모델의 이름이 가리키는 KURE의 판. ``kure`` 뒤의 첫 ``v`` 번호이고, 번호가 없으면 1, KURE가 아니면 ``None``이다.
+# 이름에는 판이 아닌 수도 있다: 양자화(``Q8_0``, ``8bit``), 차원(``1024``), 날짜(``v20250101``).
+_KURE_VERSION = re.compile(r"^[\W_]*(\d{1,2}(?:\.\d+)?)(?![\da-z]|\.\d)|v(\d{1,2}(?:\.\d+)?)(?!\d)")
 
-    서버마다 이름이 다르다(``text-embedding-kure-v1``, ``nlpai-lab/KURE-v1``, ``kure``).
+
+def kure_version(model: str) -> float | None:
+    """모델의 이름이 가리키는 KURE의 판. KURE가 아니면 ``None``이다.
+
+    ``kure`` 바로 뒤의 번호나 ``v``가 붙은 첫 번호이고, 없으면 1이다. 서버마다 이름이 다르다
+    (``text-embedding-kure-v1``, ``nlpai-lab/KURE-v1``, ``kure``, ``KURE-3``).
     """
     _, kure, rest = model.casefold().partition("kure")
     if not kure:
         return None
-    found = re.search(r"v(\d+(?:\.\d+)?)", rest)
-    return float(found.group(1)) if found else 1.0
+    found = _KURE_VERSION.search(rest)
+    return float(found[1] or found[2]) if found else 1.0
 
 
 def require_dim(vectors: list[list[float]], dim: int, who: str) -> list[list[float]]:

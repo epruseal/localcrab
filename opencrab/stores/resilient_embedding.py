@@ -19,7 +19,8 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
   - healthy 한 primary 를 리스트 순서대로 시도. 첫 성공 즉시 반환.
   - 각 primary 에서 예외 발생 → 경고 로그 후 해당 primary 만 unhealthy 마킹,
     다음 primary 로 계속. 로그는 인덱스 라벨(primary[i]), 예외 형 이름과 HTTP
-    상태 코드만 싣는다. 엔드포인트 URL과 예외 문장은 싣지 않는다(#593).
+    상태 코드만 싣는다. 엔드포인트 URL과 예외 문장은 싣지 않는다(#593). 이름과 차원만 담는
+    EmbeddingAnswerError 의 문장은 싣는다(#1233).
   - 모든 primary 가 unhealthy 이거나 전부 실패 → fallback 호출.
   - health_ttl(기본 15s) 동안 해당 primary 장애 캐시 → 불필요한 재시도 방지.
     연속 실패하면 건너뜀 간격을 두 배씩 늘려 max_backoff(기본 120s)까지 키운다
@@ -279,7 +280,8 @@ class ResilientEmbeddingFunction:
         self._unhealthy_until: list[float] = [0.0] * len(self._primaries)
         # primary 별 연속 실패 횟수(성공하면 0). 건너뜀 간격 계산에 쓴다.
         self._failures: list[int] = [0] * len(self._primaries)
-        # primary 별 마지막 실패가 응답의 거부였으면 그 문장(#1233). 그 밖에는 빈 글이다.
+        # primary 별 마지막 실패가 응답의 거부였으면 그 문장(#1233). 그 밖에는 빈 글이다. 폴백까지 온 호출만 읽고,
+        # 그때 모든 primary 의 마지막 시도는 실패다. 그래서 성공이 지우지 않는다. 지우면 함께 도는 호출이 까닭을 잃는다.
         self._refused: list[str] = [""] * len(self._primaries)
         # 다음 호출이 스캔을 시작할 위치. 예산에 걸려 건너뛴 첫 재시도 대상의
         # 위치를 기록해 그 대상이 굶지 않게 한다. 평소 0.
@@ -346,7 +348,6 @@ class ResilientEmbeddingFunction:
             with self._state_lock:
                 self._failures[i] = 0
                 self._unhealthy_until[i] = 0.0
-                self._refused[i] = ""
                 # 건너뛴 재시도 대상이 있으면 성공해도 그 차례를 남긴다.
                 self._resume = 0 if first_skipped is None else first_skipped
             return out, False
@@ -367,8 +368,9 @@ class ResilientEmbeddingFunction:
         except Exception as exc:
             for usage in self._usages:
                 usage.fallback_failed()
-            if isinstance(exc, LocalModelUnavailableError):
+            if isinstance(exc, (LocalModelUnavailableError, EmbeddingAnswerError)):
                 logger.warning("임베딩 폴백을 쓸 수 없다: %s", str(exc).partition("\n")[0])
+            if isinstance(exc, LocalModelUnavailableError):
                 # 대체할 모델이 없으면 원격의 답을 거부한 것이 고칠 까닭이다(#1233). 다른 예외는 형을 바꾸지 않는다.
                 with self._state_lock:
                     refused = next(filter(None, self._refused), None)

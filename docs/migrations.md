@@ -32,6 +32,7 @@
 26. [옛 감사 행의 정리](#26-옛-감사-행의-정리)
 27. [`auto_pack`의 뜻과 기본값](#27-auto_pack의-뜻과-기본값)
 28. [벡터 파일의 쪽 지도](#28-벡터-파일의-쪽-지도)
+29. [임베딩 모델의 검사](#29-임베딩-모델의-검사)
 
 ## 1. 버전 규칙
 
@@ -1137,7 +1138,7 @@ sqlite3 -readonly <벡터 파일> 'PRAGMA auto_vacuum; PRAGMA integrity_check;'
 
 ### 임베딩 서버가 다른 모델로 답할 때
 
-서버가 요청하지 않은 모델이나 `EMBED_DIM`과 다른 차원으로 답한 벡터를 쓰지 않는다(#1233). 전에는 차원이 같으면 조용히 저장했다. 규칙은 [임베딩 백엔드](./ARCHITECTURE.md#8-임베딩-백엔드-embedding_backend)에 있다.
+서버의 목록이나 KURE의 판으로 다른 모델인 것이 드러난 벡터와, `EMBED_DIM`과 다른 차원의 벡터를 쓰지 않는다(#1233). 전에는 차원이 같으면 조용히 저장했다. 다른 모델인지 알 수 없으면 경고하고 쓴다. 규칙은 [임베딩 백엔드](./ARCHITECTURE.md#8-임베딩-백엔드-embedding_backend)에 있다.
 
 | 로그 | 할 일 |
 |---|---|
@@ -1153,7 +1154,7 @@ sqlite3 -readonly <벡터 파일> 'PRAGMA auto_vacuum; PRAGMA integrity_check;'
 
 `OPENAI_EMBED_MODEL`이 KURE-v1이 아니고 `LOCAL_GGUF_PATH`가 비어 있으면 로컬 폴백이 꺼진다(#1241). 전에는 원격이 모두 실패하면 설정과 상관없이 KURE-v1이 임베딩했다. 차원이 같으면 다른 모델의 벡터가 조용히 섞였다. 기본 설정은 그대로다.
 
-이름에 `kure`가 있고 그 뒤의 첫 판이 `v1`이거나 판이 없으면 KURE-v1으로 본다(`text-embedding-kure-v1`, `nlpai-lab/KURE-v1`, `kure`). 폴백이 꺼지면 서비스를 시작할 때 `임베딩 폴백이 꺼져 있다`가 로그에 남는다.
+이름에 `kure`가 있고 판이 1이거나 없으면 KURE-v1으로 본다(`text-embedding-kure-v1`, `nlpai-lab/KURE-v1`, `kure`). 폴백이 꺼지는 설정이면 서버를 시작할 때 표준 오류나 로그에 `임베딩 폴백이 꺼져 있다`로 시작하는 한 줄이 나온다.
 
 | 설치 | 할 일 |
 |---|---|

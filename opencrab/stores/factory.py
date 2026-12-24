@@ -23,6 +23,7 @@ from opencrab.stores._data_folder import (
     refuse_missing_registry,
     refuse_missing_store_files,
 )
+from opencrab.stores._embedding_utils import kure_version
 from opencrab.stores._legacy_data import (
     legacy_data_present,
     refuse_empty_store_files,
@@ -282,6 +283,14 @@ def refuse_unready_folder(settings: Settings, *, need_user: bool = True) -> None
         refuse_folder_without_user(settings)
 
 
+def embedding_fallback_off(settings: Settings) -> str:
+    """로컬 폴백이 꺼지는 설정이면 그 까닭이다. 서버가 시작할 때 한 줄로 알린다(#1241). 켜지면 빈 글이다."""
+    if kure_version(settings.openai_embed_model) == 1 or os.path.exists(settings.local_gguf_path):
+        return ""
+    return ("임베딩 폴백이 꺼져 있다: OPENAI_EMBED_MODEL이 KURE-v1이 아니고 LOCAL_GGUF_PATH에 파일이 없다. "
+            "원격 임베딩 서버가 모두 멈추면 임베딩도 실패한다")
+
+
 def _make_kure_embedding_function(settings: Settings) -> Any:
     """Assemble the KURE embedding function (primary=OpenAI 호환 서버(들) /
     fallback=로컬 GGUF). sqlite-vec와 pgvector가 같은 임베딩 경로를 쓴다. 임베딩은 벡터 스토어 백엔드와
@@ -297,7 +306,6 @@ def _make_kure_embedding_function(settings: Settings) -> Any:
     KURE-v1-Q8_0 을 자동 다운로드. 모든 원격이 장애일 때 폴백으로 사용됨. openai_embed_model 이
     KURE-v1 이 아니면 내려받지 않고, local_gguf_path 의 파일이 있을 때만 폴백을 쓴다(#1241).
     """
-    from opencrab.stores._embedding_utils import kure_version
     from opencrab.stores.llamacpp_embedding import LlamaCppEmbeddingFunction
     from opencrab.stores.openai_embedding import OpenAIEmbeddingFunction
     from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
@@ -312,13 +320,10 @@ def _make_kure_embedding_function(settings: Settings) -> Any:
         )
         for api_base in settings.openai_api_bases
     ]
-    same_model = kure_version(settings.openai_embed_model) == 1
-    if not same_model and not settings.local_gguf_path:
-        logger.info("임베딩 폴백이 꺼져 있다: OPENAI_EMBED_MODEL이 KURE-v1이 아니고 LOCAL_GGUF_PATH가 비어 있다")
     fallback_ef = LlamaCppEmbeddingFunction(
         gguf_path=settings.local_gguf_path,
         dim=settings.embed_dim,
-        download=same_model,
+        download=kure_version(settings.openai_embed_model) == 1,
     )
     # 호출당 실패한 원격 시도 시간 상한: 시간 초과의 두 배(primary 둘이 모두
     # 시간 초과까지 가는 최악을 허용). 시간 초과가 양수가 아니면 예산을 끈다

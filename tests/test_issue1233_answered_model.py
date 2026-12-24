@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import httpx
@@ -27,13 +29,17 @@ WARNING = "다른 이름으로 답했다"
 @pytest.fixture
 def server(monkeypatch):
     """``answers``는 요청마다 답할 이름이고 마지막 것을 되풀이한다. ``listed``가 ``None``이면 목록이 없다."""
-    made = SimpleNamespace(answers=[ASKED], listed=[ASKED, OTHER], roots={}, vector=[3.0, 0.0], asked=[], now=1000.0, delay=0.0, down=False)
+    made = SimpleNamespace(on_list=lambda: None, data=None, keys=[], answers=[ASKED], listed=[ASKED, OTHER], roots={}, vector=[3.0, 0.0], asked=[], now=1000.0, delay=0.0, down=False)
 
     def handle(self, request):
         path = request.url.path.rsplit("/", 1)[1]
         made.asked.append(path)
+        made.keys.append(request.headers.get("authorization"))
         if path == "models":
             made.now += made.delay
+            made.on_list()
+            if made.data is not None:
+                return httpx.Response(200, json={"data": made.data})
             if made.listed is None:
                 return httpx.Response(404)
             return httpx.Response(200, json={"data": [
@@ -110,9 +116,50 @@ def test_two_names_of_one_root_are_one_model(server, caplog, roots, same):
     assert _warnings(caplog) == []
 
 
+@pytest.mark.parametrize(("data", "used"), [({}, False), ("", False), ([{"name": "x"}], False), ([], True)])
+def test_only_a_real_list_replaces_the_list(server, data, used):
+    server.answers = [OTHER]
+    remote = _remote()
+    with pytest.raises(EmbeddingAnswerError):
+        remote(["a"])
+    server.data = data
+    server.now += 600
+    if used:
+        assert remote(["a"]) == [UNIT]
+    else:
+        with pytest.raises(EmbeddingAnswerError):
+            remote(["a"])
+
+
+def test_calls_at_the_same_time_read_one_list(server):
+    """첫 목록을 읽는 동안 다른 호출의 답이 모두 온다. 잠금이 없으면 저마다 읽고, 늦은 목록이 새 목록을 덮는다."""
+    server.answers = [OTHER]
+    remote, threads = _remote(), 4
+    more = threading.Event()
+
+    def wait():
+        if server.asked.count("models") > 1:
+            more.set()
+        else:
+            more.wait(timeout=0.5)
+
+    server.on_list = wait
+    with ThreadPoolExecutor(threads) as pool:
+        done = [pool.submit(remote, ["a"]) for _ in range(threads)]
+        assert all(isinstance(each.exception(timeout=30), EmbeddingAnswerError) for each in done)
+    assert server.asked.count("models") == 1 and not more.is_set()
+
+
+def test_the_list_is_asked_with_the_key(server):
+    server.answers = [OTHER]
+    with pytest.raises(EmbeddingAnswerError):
+        _remote(api_key="k")(["a"])
+    assert server.keys == ["Bearer k", "Bearer k"]
+
+
 @pytest.mark.parametrize("listed", ["only_the_answer", "no_list"])
 @pytest.mark.parametrize(("asked", "answered"), [
-    ("text-embedding-kure-v1", "kure-v3"), ("KURE-v3", "text-embedding-kure-v1"), ("kure", "nlpai-lab/KURE-v3")])
+    ("text-embedding-kure-v1", "kure-v3"), ("KURE-v3", "text-embedding-kure-v1"), ("kure", "nlpai-lab/KURE-v3"), ("kure-v1", "KURE-3")])
 def test_another_version_of_kure_is_refused_without_the_list(server, listed, asked, answered):
     server.answers, server.listed = [answered], [answered] if listed == "only_the_answer" else None
     with pytest.raises(EmbeddingAnswerError, match=f"answered with model {answered}, not {asked}"):
@@ -140,23 +187,23 @@ def test_the_list_is_read_again_after_a_while(server, caplog):
     server.answers, server.listed = [OTHER], [OTHER]
     remote = _remote()
     assert remote(["a"]) == [UNIT]
-    server.now += openai_embedding._MODELS_AGE
+    server.now += 600
     assert remote(["a"]) == [UNIT]
     server.listed = [OTHER, ASKED]
-    server.now += openai_embedding._MODELS_AGE - 1
+    server.now += 600 - 1
     assert remote(["a"]) == [UNIT]
     server.now += 1
     with pytest.raises(EmbeddingAnswerError):
         remote(["a"])
     # 목록을 읽지 못하면 앞서 읽은 목록을 쓴다.
     server.listed = None
-    server.now += openai_embedding._MODELS_AGE
+    server.now += 600
     with pytest.raises(EmbeddingAnswerError):
         remote(["a"])
     assert server.asked.count("models") == 4 and len(_warnings(caplog)) == 1
     # 읽지 못한 때부터도 10분 동안 다시 읽지 않는다. 목록에서 빠진 이름은 다시 쓴다.
     server.listed = [OTHER]
-    server.now += openai_embedding._MODELS_AGE - 1
+    server.now += 600 - 1
     with pytest.raises(EmbeddingAnswerError):
         remote(["a"])
     server.now += 1
@@ -177,7 +224,7 @@ def test_the_time_of_the_list_counts_for_the_attempt_budget(server):
 
     chain = ResilientEmbeddingFunction([_remote(), second], lambda texts: [UNIT for _ in texts], attempt_budget=5.0, clock=lambda: server.now)
     assert chain(["a"]) == [UNIT] and calls == ["second"]
-    server.now = 1005.0 + openai_embedding._MODELS_AGE
+    server.now = 1005.0 + 600
     assert chain(["a"]) == [UNIT] and calls == ["second"]
     assert chain(["a"]) == [[0.0, 1.0]] and server.asked.count("models") == 2
 
@@ -223,16 +270,31 @@ def test_another_dimension_is_refused_with_both_numbers(server):
     assert server.asked == ["embeddings"]
 
 
-def test_the_local_model_has_the_same_check(tmp_path, monkeypatch):
-    path = tmp_path / "m.gguf"
-    path.write_bytes(b"x")
-    local = LlamaCppEmbeddingFunction(gguf_path=str(path), dim=2, idle_unload_seconds=0)
+@pytest.mark.parametrize(("text", "sizes", "wrong"), [("a", [3], 3), ("abcd", [0, 2], 0), ("abcd", [2, 3], 3)])
+def test_the_local_model_has_the_same_check_in_each_window(server, monkeypatch, caplog, text, sizes, wrong):
+    local = LlamaCppEmbeddingFunction(gguf_path="", dim=2, n_ctx=2, idle_unload_seconds=0)
     model = SimpleNamespace(
-        tokenize=lambda text: [1], create_embedding=lambda text: {"data": [{"embedding": [1.0, 0.0, 0.0]}]})
+        tokenize=lambda raw: raw, create_embedding=lambda _text: {"data": [{"embedding": [1.0] * sizes.pop(0)}]})
     monkeypatch.setattr(local, "_acquire", lambda *_a: model)
     monkeypatch.setattr(local, "_return_lease", lambda: None)
-    with pytest.raises(EmbeddingAnswerError, match="returned 3 dimensions, but EMBED_DIM is 2"):
-        local(["a"])
+    server.down = True
+    with pytest.raises(EmbeddingAnswerError, match=f"local GGUF model returned {wrong} dimensions, but EMBED_DIM is 2"):
+        ResilientEmbeddingFunction(_remote(), local)([text])
+    assert f"returned {wrong} dimensions" in caplog.text
+
+
+def test_another_call_that_succeeds_does_not_take_the_reason_away(server):
+    """거부된 호출이 로컬 모델을 기다리는 동안 다른 호출이 성공한다."""
+    def local(texts):
+        server.answers = [ASKED]
+        server.now += 100
+        assert chain(["b"]) == [UNIT]
+        raise LocalModelUnavailableError("로컬 모델이 없다")
+
+    server.answers = [OTHER]
+    chain = ResilientEmbeddingFunction(_remote(), local, clock=lambda: server.now)
+    with pytest.raises(EmbeddingAnswerError, match="answered with model kure-a"):
+        chain(["a"])
 
 
 def test_an_address_in_the_name_is_not_written(server, caplog):

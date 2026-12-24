@@ -144,7 +144,7 @@ class LlamaCppEmbeddingFunction:
                     "로컬 GGUF 긴 입력 분할 완료: 창 %d개, %.1f초",
                     total, time.monotonic() - started,
                 )
-            return require_dim(result, self._dim, "the local GGUF model")
+            return result
         finally:
             self._return_lease()
 
@@ -176,7 +176,8 @@ class LlamaCppEmbeddingFunction:
             # KURE 는 쿼리/패시지 프리픽스 불필요 (bge-m3 계열, 대칭 임베딩).
             with self._infer_lock:
                 resp = llm.create_embedding(text)
-            vector = l2_normalize(resp["data"][0]["embedding"])
+            # 합치기 전에 창마다 본다. 합친 뒤에는 어긋난 창이 가려진다(#1233).
+            [vector] = require_dim([l2_normalize(resp["data"][0]["embedding"])], self._dim, "the local GGUF model")
             if len(windows) == 1:
                 return vector
             if not pooled:
@@ -271,7 +272,7 @@ class LlamaCppEmbeddingFunction:
             if not self._download:
                 raise LocalModelUnavailableError(
                     "로컬 대체 모델은 KURE-v1인데 OPENAI_EMBED_MODEL은 다른 모델이라 대신 쓸 수 없습니다. "
-                    "같은 모델의 GGUF 파일이 있으면 LOCAL_GGUF_PATH에 그 경로를 적으세요."
+                    "LOCAL_GGUF_PATH에 같은 모델의 GGUF 파일이 있어야 합니다. 지금은 비어 있거나 그 파일이 없습니다."
                 )
             self._gguf_path = _ensure_local_gguf(self._gguf_path)
 

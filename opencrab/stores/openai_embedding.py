@@ -19,6 +19,7 @@ Ollama, vLLM, Text-Embeddings-Inference, 실제 OpenAI API 등 동일 스펙을 
 
 import logging
 import math
+import threading
 import time
 from typing import Any
 
@@ -132,6 +133,7 @@ class OpenAIEmbeddingFunction:
         self._listed: dict[str, Any] = {}
         self._reread_at = -math.inf
         self._warned: set[str] = set()
+        self._list_lock = threading.Lock()
 
     @property
     def api_base(self) -> str:
@@ -182,12 +184,15 @@ class OpenAIEmbeddingFunction:
             "if they are the same model, set OPENAI_EMBED_MODEL to the name in the answer")
         if len({kure_version(self._model), kure_version(answered)} - {None}) > 1:
             raise refusal
-        if time.monotonic() >= self._reread_at:
-            listed = self._read_models()
-            if listed is not None:
-                self._listed = listed
-            self._reread_at = time.monotonic() + _MODELS_AGE
-        listed, asked, name = self._listed, self._model.casefold(), answered.casefold()
+        # 한 스레드만 읽고 나머지는 기다린다. 늦게 온 앞의 목록이 새 목록을 덮지 않는다.
+        with self._list_lock:
+            if time.monotonic() >= self._reread_at:
+                read = self._read_models()
+                if read is not None:
+                    self._listed = read
+                self._reread_at = time.monotonic() + _MODELS_AGE
+            listed = self._listed
+        asked, name = self._model.casefold(), answered.casefold()
         if asked in listed and name in listed:
             if listed[asked] and listed[asked] == listed[name]:
                 return
@@ -202,7 +207,8 @@ class OpenAIEmbeddingFunction:
         try:
             resp = self._get_models()
             resp.raise_for_status()
-            return {item["id"].casefold(): item.get("root") for item in resp.json()["data"]}
+            items = resp.json()["data"]
+            return {item["id"].casefold(): item.get("root") for item in items} if isinstance(items, list) else None
         except Exception:  # noqa: BLE001 -- 목록이 없는 서버도 있다. 임베딩은 이미 받았다.
             return None
 

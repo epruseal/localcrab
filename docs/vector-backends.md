@@ -457,7 +457,8 @@ Raspberry Pi 5급 자원 제한 환경에서 확인된 제약이다. 값은 그 
   OpenAI 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction`
   구조. primary 서버가 죽으면 15초 TTL로 GGUF 폴백에 자동 전환하고 복구 후 자동 복귀한다.
   GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선 — Q4_K_M은 `LOCAL_GGUF_PATH`로 지정
-  가능한 저사양 대안)을 최초 실행 시 HuggingFace에서 자동 다운로드하며,
+  가능한 저사양 대안)을 최초 실행 시 HuggingFace에서 자동 다운로드하며(`OPENAI_EMBED_MODEL`이
+  KURE-v1일 때만, 아니면 폴백이 꺼진다),
   `pip install "opencrab[gguf]"`로 `llama-cpp-python`을 설치해야 동작한다. 즉 외부 서버
   없이도 완전 로컬로 동작 가능하다. 한국어 검색 품질 실측: KURE-v1 MRR 1.000 (top-1 5/5)
   vs minilm MRR 0.285 (top-1 0/5).
