@@ -210,9 +210,13 @@ def test_the_text_of_a_folded_version_that_no_leg_found_counts(env):
     from opencrab.ontology.query import _Found
     from opencrab.ontology.result_text import ResultParts
     from tests.test_issue1217_session_text import _save
+    from tests.test_query_text_1068 import _node
 
     env.builder = OntologyBuilder(env.graph, env.docs, env.sql, env.vec)
-    first, second = _save(env, "s1", "제99조의5 첫 본문", "둘째 본문")
+    [second] = _save(env, "s1", "둘째 본문")
+    first = "s1#text-0123456789abcdef"  # 노드에는 글이 없고 원문 행에만 있다.
+    _node(env, first, {"title": "빈 판", "source_id": "s1"}, "evidence", "TextUnit")
+    env.seed_source(first, "제99조의5 첫 본문", space="evidence", vector=False)
 
     def item(node_id: str, **more: Any) -> dict[str, Any]:
         return {"node_id": node_id, "metadata": {"pack_id": PACK}, "score": 0.5, "source": "bm25", **more}
