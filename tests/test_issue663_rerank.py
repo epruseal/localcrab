@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 from typing import Any
 
 import pytest
@@ -88,6 +89,7 @@ def _row(index: Any, score: Any) -> dict[str, Any]:
     json.dumps([_row(0, 1.0), _row(0, 0.5)]).encode(),
     json.dumps([_row(0, 1.0), _row(2, 0.5)]).encode(),
     json.dumps([_row(0, 1.0), _row(1, 0.5), _row(2, 0.1)]).encode(),
+    json.dumps([_row(0, 1.0), _row(1, 0.5), _row(1, 0.1)]).encode(),
     json.dumps([_row(0, 1.0), _row(1, None)]).encode(),
     json.dumps([_row(0, 1.0), _row(1, "0.5")]).encode(),
     json.dumps([_row(0, 1.0), _row(True, 0.5)]).encode(),
@@ -131,8 +133,10 @@ def test_a_refused_question_does_not_stop_the_next_one(server, status):
 
 def test_a_slow_server_and_a_closed_one_fail(server):
     server.hold.clear()
+    begun = time.monotonic()
     with pytest.raises(rs.RerankFailedError):
         rs.RerankServer(server.base, timeout=0.2).scores("질문", ["글"])
+    assert time.monotonic() - begun < 10
     with pytest.raises(rs.RerankFailedError):
         rs.RerankServer("http://127.0.0.1:9", timeout=2).scores("질문", ["글"])
     with pytest.raises(rs.RerankFailedError):
@@ -385,6 +389,12 @@ def _shown(response: dict[str, Any]) -> list[tuple[Any, ...]]:
 
 @needs_fts
 def test_the_three_entries_ask_the_same_and_give_the_same_order(env, server, monkeypatch):
+    from opencrab.auth import principal_scope
+    from opencrab.ontology.builder import OntologyBuilder
+
+    with principal_scope(env.principal):  # MCP만 이 노드의 document_id를 글에서 빼고 따로 싣는다.
+        OntologyBuilder(env.graph, env.docs, env.sql, env.vec).add_node(
+            "concept", "Concept", "k0", {"name": "신고 기한의 뜻", "document_id": "문서 7"}, pack_id=PACK)
     plain = _entries(env, limit=6)
     assert server.requests == [] and all("relevance" not in r for p in plain for r in p["results"])
     monkeypatch.setenv("RERANK_API_BASE", server.base)
@@ -394,6 +404,7 @@ def test_the_three_entries_ask_the_same_and_give_the_same_order(env, server, mon
     assert len(server.requests) == 3 and server.requests[0] == server.requests[1] == server.requests[2]
     sent = json.dumps(server.requests, ensure_ascii=False)
     assert PACK not in sent and OTHER not in sent and "src:" not in sent and "x0" not in sent
+    assert "신고 기한의 뜻" in sent and "문서 7" not in sent
     rest = _entries(env, limit=6, offset=2)
     assert [_shown(r) for r in rest] == [_shown(g)[2:] for g in got]
 

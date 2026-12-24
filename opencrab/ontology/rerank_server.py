@@ -32,7 +32,7 @@ class RerankFailedError(Exception):
 
 
 def _scores_in_order(answer: Any, count: int) -> list[float]:
-    """The score of each text in the order of the request. ``ValueError`` when one is missing or no number.
+    """The score of each text in the order of the request. An exception when one is missing or no number.
 
     A status of 200 proves nothing: a server can answer so to an address that it does not know.
     """
@@ -46,9 +46,7 @@ def _scores_in_order(answer: Any, count: int) -> list[float]:
         if type(index) is not int or type(score) not in (int, float) or not math.isfinite(score):
             raise ValueError("a row without an index and a finite score")
         scores[index] = float(score)
-    if set(scores) != set(range(count)):
-        raise ValueError("indexes that do not match the texts")
-    return [scores[index] for index in range(count)]
+    return [scores[index] for index in range(count)]  # A KeyError tells of a missing or a repeated index.
 
 
 def _sendable(text: str) -> str:

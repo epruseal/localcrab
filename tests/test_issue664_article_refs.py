@@ -11,10 +11,11 @@ from typing import Any
 import pytest
 
 from opencrab.ontology import article_refs as refs
-from opencrab.ontology.query import HybridQuery
+from opencrab.ontology.query import HybridQuery, QueryResult
 from tests._version_env import PACK
 from tests._version_search_env import SearchEnv
 from tests.test_issue1205_preferred_pack import _Hq, _ids
+from tests.test_issue1218_rare_names import _legs
 
 
 @pytest.mark.parametrize(("question", "written"), [
@@ -110,6 +111,24 @@ def test_a_number_in_an_id_or_the_metadata_or_a_folded_result_counts():
     assert got.results[0].folded_count == 1 and _lines(got) == []
 
 
+def test_the_end_of_a_joined_and_cut_text_is_not_read_as_a_number():
+    """두 레그의 글을 합쳐 자른 자리가 "제99조의5"를 "제99조"로 만들어도, 저장된 조각으로 본다."""
+    body = "가" * 3996 + "제99조의5 뒤의 글"
+    hq = _legs()
+    hq._vector_search = lambda *_, **__: [
+        QueryResult(source="vector", node_id="long", score=0.9, text=body, metadata={"pack_id": "a"})]
+    hq._bm25_search = lambda *_, **__: []
+    hq._fts_search = lambda *_, **__: [
+        {"source": "keyword", "node_id": "long", "score": 1.0, "text": "다른 조각", "metadata": {"pack_id": "a"}}]
+
+    def ask(question: str) -> Any:
+        return hq.query(question, pack_ids=["a"], limit=10)
+
+    [result] = ask("질의").results
+    assert result.text.endswith("제99조")
+    assert _lines(ask("제99조의5")) == [] and _lines(ask("제99조")) == [_line("제99조")]
+
+
 # ───────────────────── 저장소와 입구 ─────────────────────
 
 
@@ -146,24 +165,17 @@ def test_a_number_before_the_offset_counts(env):
     assert _warnings(env, f"zz-near {number} 신고 기한", limit=5, offset=4) == [[]] * 3
 
 
-def test_a_number_after_the_cut_of_a_joined_text_counts(env):
-    """두 레그의 글을 합쳐 자른 자리가 번호를 잘라 다른 번호로 만들어도, 저장된 본문으로 본다."""
-    body = "zz-near " + "가" * 3988 + "제99조의5 뒤의 글"
-    env.seed_source("src:long1", body, node_id="long")
-    env.seed_source("src:long2", "zz-near 다른 조각 신고 기한", node_id="long")
-    env.seed_source("src:other1", "zz-near 셋째", node_id="o1")
-    assert _warnings(env, "zz-near 제99조의5 신고 기한") == [[]] * 3
-    assert _warnings(env, "zz-near 제99조 신고 기한") == [[_line("제99조")]] * 3
-
-
 def test_a_number_in_the_text_of_a_folded_version_counts(env):
     from opencrab.ontology.builder import OntologyBuilder
     from tests.test_issue1217_session_text import _save
 
     env.builder = OntologyBuilder(env.graph, env.docs, env.sql, env.vec)
-    _save(env, "s1", "zz-near 제99조의5 첫 본문", "zz-near 둘째 본문")
-    got = env.query("zz-near 제99조의5")
-    assert "warnings" not in got or not any(w.startswith("question: ") for w in got["warnings"])
+    first, second = _save(env, "s1", "zz-mid 제99조의5 첫 본문", "zz-near 둘째 본문")
+    got = env.query("zz-near 제99조의5", use_bm25=False, use_fts=False)
+    [shown] = [r for r in got["results"] if r["node_id"] == second]
+    assert first in [v["node_id"] for v in shown["metadata"]["folded_duplicates"]["versions"]]
+    assert "제99조의5" not in str(got["results"])
+    assert not any(w.startswith("question: ") for w in got.get("warnings", []))
 
 
 def test_the_document_id_counts_in_every_entry(env):
