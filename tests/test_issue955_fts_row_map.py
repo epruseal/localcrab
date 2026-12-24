@@ -291,6 +291,7 @@ def test_a_real_pack_delete_repairs_the_map(single):  # noqa: F811
 def _steps(store) -> int:
     """검색 한 번이 돈 SQLite 가상 기계 명령 수."""
     conn, count = store._fts_read.holder.conn, [0]
+    store._fts_scope_cache._drop_entries()  # 구절도 매번 다시 읽는다(#837). 지도는 남는다.
 
     def tick() -> int:
         count[0] += 1
@@ -584,7 +585,7 @@ def test_other_definitions_fall_back_and_the_next_source_write_restores_them(sto
 
 
 def test_a_docsize_row_removed_after_the_map_is_cached(store, path):
-    """그림자 표를 직접 고치는 SQL은 지원하지 않는다. 그 행이 맞는 질의는 FTS5가 오류를 내고, 맞지 않는
+    """그림자 표를 직접 고치는 SQL은 지원하지 않는다. 그 행이 맞는 구절을 처음 찾는 질의는 FTS5가 오류를 내고, 맞지 않는
     질의의 답은 그대로다. 지도를 새로 만들면 모든 질의가 오류다."""
     _fill(store, 20)
     want = _shape(store.keyword_search("word3", pack_ids=["p"]))

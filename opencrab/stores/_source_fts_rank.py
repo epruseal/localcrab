@@ -51,8 +51,10 @@ INVERT_WEIGHT = 2.0 ** -30
 # relative error of the inversion is a few ulp, so the absolute error stays far
 # below this value for counts up to about 10**9.
 _TOLERANCE = 1e-3
-# The most bytes that the cached rows of phrases take (#837). A row takes 16.
+# The most bytes that the cached rows of phrases take (#837). A row takes 16. The key and the
+# two array objects take some 400 bytes, so the phrases without a row do not pile up either.
 PHRASE_BYTES = 16 * 1024 * 1024
+_PHRASE_OBJECTS = 512
 # FTS5 uses this idf when the formula gives zero or less.
 _IDF_FLOOR = 1e-6
 
@@ -160,6 +162,10 @@ _EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), ())
 PhraseRows = tuple[np.ndarray, np.ndarray]  # The FTS rowids with one phrase and their ``bm25()`` values.
 
 
+def _phrase_size(rows: PhraseRows) -> int:
+    return _PHRASE_OBJECTS + sum(column.nbytes for column in rows)
+
+
 class ScopeCache:
     """In-process cache of the row map, the ``ScopeRows`` of requested pack sets and the rows of phrases.
 
@@ -265,7 +271,7 @@ class ScopeCache:
             return self._phrases[form]
 
     def _put_phrase(self, token: Hashable, form: str, rows: PhraseRows) -> None:
-        size = sum(column.nbytes for column in rows)
+        size = _phrase_size(rows)
         with self._lock:
             # Another thread can have the same phrase first.
             if token != self._token or form in self._phrases or size > PHRASE_BYTES:
@@ -274,7 +280,7 @@ class ScopeCache:
             self._phrase_bytes += size
             while self._phrase_bytes > PHRASE_BYTES:
                 _form, old = self._phrases.popitem(last=False)
-                self._phrase_bytes -= sum(column.nbytes for column in old)
+                self._phrase_bytes -= _phrase_size(old)
 
 
 class _Bound:

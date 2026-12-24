@@ -80,7 +80,7 @@ def test_a_write_between_two_searches_is_seen(store, tmp_path):
     _ask(store, ALL)
     writer = _store(tmp_path / "doc.db")
     writer.upsert_source("new", "alpha alpha 건축을 beta", {"pack_id": "pa"})
-    writer.delete_source("src0001")
+    writer.delete_sources_with_state(["src0001"])
     writer.close()
     seen = _phrases_read(store)
     got = _ask(store, ["pa"])
@@ -104,13 +104,13 @@ def test_a_caller_transaction_does_not_use_the_cache(store):
 
 
 def _size(cache) -> int:
-    return sum(ids.nbytes + values.nbytes for ids, values in cache._phrases.values())
+    return sum(512 + ids.nbytes + values.nbytes for ids, values in cache._phrases.values())
 
 
 def test_the_cache_keeps_the_last_phrases_within_the_bytes(store, monkeypatch):
     cache = store._fts_scope_cache
     want = {word: _cold(store, ALL, word) for word in ("alpha", "beta", "gamma", "delta")}
-    rows = {word: 16 * len(want[word]) for word in want}  # 모든 행이 범위 안에 있다.
+    rows = {word: 512 + 16 * len(want[word]) for word in want}  # 모든 행이 범위 안에 있다.
     store._fts_scope_cache.clear()
     monkeypatch.setattr(frank, "PHRASE_BYTES", rows["alpha"] + rows["beta"] + rows["gamma"])
     for word in ("alpha", "beta", "gamma", "alpha", "delta"):   # alpha를 다시 써서 beta가 가장 오래됐다.
@@ -139,4 +139,14 @@ def test_a_value_of_an_older_snapshot_is_not_used():
     # 같은 구절을 두 스레드가 함께 읽으면 크기를 한 번만 센다.
     new.put_phrase("x", rows)
     new.put_phrase("x", (np.arange(4), np.zeros(4)))
-    assert new.phrase("x") is rows and cache._phrase_bytes == _size(cache) == 48
+    assert new.phrase("x") is rows and cache._phrase_bytes == _size(cache) == 512 + 48
+    assert old.phrase("x") is None
+
+
+def test_phrases_without_a_row_do_not_pile_up(monkeypatch):
+    monkeypatch.setattr(frank, "PHRASE_BYTES", 5000)
+    cache = frank.ScopeCache()
+    bound = cache.bind(("t", 1), 1)
+    for i in range(100):
+        bound.put_phrase(f"x{i}", (np.zeros(0, np.int64), np.zeros(0)))
+    assert list(cache._phrases) == [f"x{i}" for i in range(91, 100)]
