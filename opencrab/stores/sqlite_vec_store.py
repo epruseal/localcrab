@@ -544,7 +544,8 @@ class SqliteVecStore(_SqliteConnMixin):
         if conn.execute("PRAGMA page_count").fetchone()[0] == 0:
             conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
 
-    def _configure_connection(self, conn: Any) -> None:
+    @staticmethod
+    def _configure_connection(conn: Any) -> None:
         """sqlite-vec extension load + cross-process writer tolerance.
 
         Runs after the mixin's WAL/synchronous pragmas (the original loaded
