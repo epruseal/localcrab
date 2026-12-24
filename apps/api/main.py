@@ -1646,8 +1646,9 @@ def list_edges(
 def _pack_view(row: dict[str, Any], user_id: str, title: str) -> dict[str, Any]:
     """Narrow an ``opencrab.pack.ownership`` registry row to the five-field
     screen contract (design #149 §5.2/§5.3). ``owner_id``, ``status``,
-    ``description`` and ``forked_from`` are never forwarded -- see the design
-    note for why each is excluded. The list adds the times itself (#504). ``title`` comes from
+    ``description`` and ``forked_from`` are not in this view -- see the design
+    note for why each is excluded. The list adds the times itself (#504), and
+    ``forked_from`` for the owner of a fork only (#1171). ``title`` comes from
     ``candidate_titles`` (#1119), which also gives the ``pack_id`` for a pack without a title.
     ``is_owner`` is a display-only derivation, not an authorization
     decision -- ``set_visibility`` below is what actually gates writes.

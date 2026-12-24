@@ -13,8 +13,8 @@
   `dst_anchor` 를 직통으로 가리키는지 — 잘못 읽으면 앵커 벡터 이중 ADD 로
   벡터 축 전량이 죽는다(§4-A 규칙 2).
 - 규칙 3 의 보장 범위 한계(§4-A "보장 범위의 명시적 한계", T33/T40/T47):
-  중첩 dict/list, 합성 문자열, 팩 밖 참조는 재작성하지 않고 `unverified_refs`
-  로만 집계한다 — 조용히 통과시키면(집계 누락) 사용자에게 보고되지 않는다.
+  중첩 dict/list, 합성 문자열, 팩 밖 참조는 재작성하지 않는다. 남은 옛 id 를
+  세는 시험은 `tests/test_issue1171_fork.py` 에 있다.
 - 입력 비-변경: `remap_props`/`remap_vector_metadata` 가 호출자의 dict 를
   제자리 수정하면, 오케스트레이터가 원본 export 결과를 재사용하는 다른 축
   (예: §5-4-18b 잔차 보고)에서 이미 재매핑된 값을 다시 읽는 오염이 생긴다.
@@ -73,40 +73,36 @@ def test_remap_id_is_deterministic_and_salt_sensitive():
 
 def test_remap_props_rewrites_node_id_via_mapping():
     mapping = _mapping("node-1")
-    props, unverified = remap_props(
+    props = remap_props(
         {"node_id": "node-1"}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["node_id"] == mapping["node-1"]
-    assert unverified == 0
 
 
 def test_remap_props_rewrites_source_id_via_mapping():
     mapping = _mapping("source-1")
-    props, unverified = remap_props(
+    props = remap_props(
         {"source_id": "source-1"}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["source_id"] == mapping["source-1"]
-    assert unverified == 0
 
 
 def test_remap_props_rewrites_document_id_via_mapping():
     mapping = _mapping("doc-1")
-    props, unverified = remap_props(
+    props = remap_props(
         {"document_id": "doc-1"}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["document_id"] == mapping["doc-1"]
-    assert unverified == 0
 
 
 def test_remap_props_rewrites_source_field_from_src_pack_to_dst_pack():
     # "source" 는 매핑 키가 아니라 규칙 3 의 두 번째 갈래(== src_pack)로 걸린다 —
     # 빌더가 노드 벡터의 `source` 자리에 pack_id 를 그대로 찍기 때문이다.
     mapping = _mapping()
-    props, unverified = remap_props(
+    props = remap_props(
         {"source": SRC_PACK}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["source"] == DST_PACK
-    assert unverified == 0
 
 
 def test_t91_pack_id_as_a_content_key_makes_the_two_branches_ambiguous():
@@ -118,23 +114,21 @@ def test_t91_pack_id_as_a_content_key_makes_the_two_branches_ambiguous():
     # §14-3 의 양방향 반례를 다시 검토하게 만든다 — 뒤집으면 반대로 충돌 노드를
     # 가리키는 진짜 참조가 팩 id 를 가리키게 되므로 그쪽도 옳지 않다.
     mapping = _mapping(SRC_PACK)
-    props, unverified = remap_props(
+    props = remap_props(
         {"source": SRC_PACK}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["source"] == mapping[SRC_PACK]
     assert props["source"] != DST_PACK
-    assert unverified == 0
 
 
 def test_remap_props_rewrites_id_key_via_mapping():
     # REFERENCE_KEYS 의 다섯 번째 키. `upsert_node` 가 항상 주입하는
     # `props["id"]` 자리(설계 §1 실측)를 커버한다.
     mapping = _mapping("node-1")
-    props, unverified = remap_props(
+    props = remap_props(
         {"id": "node-1"}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["id"] == mapping["node-1"]
-    assert unverified == 0
 
 
 def test_reference_keys_tuple_has_exactly_the_five_normative_keys():
@@ -154,7 +148,7 @@ def test_remap_vector_metadata_rewrites_pack_id_to_dst_pack():
     # export_pack_vectors 는 모든 record 에 pack_id=src 를 달아 내보내므로
     # (설계 §1 실측, §4-A 규칙 4) 벡터 축 전체가 첫 record 에서 죽는다.
     meta = {"pack_id": SRC_PACK}
-    new_meta, _ = remap_vector_metadata(
+    new_meta = remap_vector_metadata(
         meta, _mapping(), src_pack=SRC_PACK, dst_pack=DST_PACK, owner_id="forker-1"
     )
     assert new_meta["pack_id"] == DST_PACK
@@ -162,7 +156,7 @@ def test_remap_vector_metadata_rewrites_pack_id_to_dst_pack():
 
 def test_remap_vector_metadata_sets_pack_id_even_if_absent():
     # 방어적 케이스: 무조건 재작성이지 "있으면 고친다"가 아니다.
-    new_meta, _ = remap_vector_metadata(
+    new_meta = remap_vector_metadata(
         {}, _mapping(), src_pack=SRC_PACK, dst_pack=DST_PACK, owner_id="forker-1"
     )
     assert new_meta["pack_id"] == DST_PACK
@@ -176,7 +170,7 @@ def test_remap_vector_metadata_sets_pack_id_even_if_absent():
 def test_remap_vector_metadata_rewrites_owner_keys_to_forker():
     assert OWNER_KEYS == ("user_id", "owner_id")
     meta = {"user_id": "original-owner", "owner_id": "original-owner"}
-    new_meta, _ = remap_vector_metadata(
+    new_meta = remap_vector_metadata(
         meta, _mapping(), src_pack=SRC_PACK, dst_pack=DST_PACK, owner_id="forker-1"
     )
     assert new_meta["user_id"] == "forker-1"
@@ -188,7 +182,7 @@ def test_remap_vector_metadata_does_not_add_absent_owner_keys():
     # 원본 벡터 metadata 형상에 없던 필드를 추가하면 H10(비참조 metadata
     # 그대로 통과)과 충돌한다.
     meta = {"user_id": "original-owner"}
-    new_meta, _ = remap_vector_metadata(
+    new_meta = remap_vector_metadata(
         meta, _mapping(), src_pack=SRC_PACK, dst_pack=DST_PACK, owner_id="forker-1"
     )
     assert new_meta["user_id"] == "forker-1"
@@ -221,68 +215,62 @@ def test_structural_edge_endpoints_are_remapped_via_build_mapping():
 # ---------------------------------------------------------------------------
 
 
-def test_nested_dict_under_reference_key_is_not_rewritten_and_is_unverified():
+def test_nested_dict_under_reference_key_is_not_rewritten():
     mapping = _mapping("node-1")
     original_nested = {"node_id": "node-1"}
-    props, unverified = remap_props(
+    props = remap_props(
         {"node_id": original_nested}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["node_id"] == original_nested
     assert props["node_id"] is original_nested  # 재귀 안 함 — 참조 그대로 보존
-    assert unverified == 1
 
 
-def test_list_under_reference_key_is_not_rewritten_and_is_unverified():
+def test_list_under_reference_key_is_not_rewritten():
     mapping = _mapping("node-1", "node-2")
     original_list = ["node-1", "node-2"]
-    props, unverified = remap_props(
+    props = remap_props(
         {"node_id": original_list}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["node_id"] == original_list
-    assert unverified == 1
 
 
-def test_composite_string_reference_is_not_rewritten_and_is_unverified():
+def test_composite_string_reference_is_not_rewritten():
     # 값 전체가 매핑 키와 같지 않으므로("node:node-1" != "node-1") 세 번째
-    # 갈래(unverified)로 떨어진다. 부분 문자열 치환은 하지 않는다(오탐 방지).
+    # 갈래로 떨어진다. 부분 문자열 치환은 하지 않는다(오탐 방지).
     mapping = _mapping("node-1")
-    props, unverified = remap_props(
+    props = remap_props(
         {"document_id": "node:node-1"}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["document_id"] == "node:node-1"
-    assert unverified == 1
 
 
-def test_out_of_pack_reference_is_left_unchanged_and_unverified():
+def test_out_of_pack_reference_is_left_unchanged():
     # 매핑 키에도 없고 src_pack 도 아닌 값 — 원본에서 이미 다른 팩을 가리키던
-    # 참조. 새로 만들어 낼 근거가 없으므로 그대로 두고 집계만 한다.
+    # 참조. 새로 만들어 낼 근거가 없으므로 그대로 둔다.
     mapping = _mapping("node-1")
-    props, unverified = remap_props(
+    props = remap_props(
         {"source": "some-other-pack"}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["source"] == "some-other-pack"
-    assert unverified == 1
 
 
-def test_unverified_keys_outside_reference_keys_are_ignored():
+def test_keys_outside_reference_keys_are_ignored():
     # REFERENCE_KEYS 밖의 임의 키(`parent_id`)는 값이 원본 id 와 같아도
-    # 손대지 않고 unverified 로도 세지 않는다 — 도메인 자체가 아니다.
+    # 손대지 않는다. 남은 것은 leftover_ids 가 센다(test_issue1171_fork.py).
     mapping = _mapping("node-1")
-    props, unverified = remap_props(
+    props = remap_props(
         {"parent_id": "node-1"}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["parent_id"] == "node-1"
-    assert unverified == 0
 
 
-def test_non_string_scalar_under_reference_key_is_left_alone_and_not_counted():
+def test_non_string_scalar_under_reference_key_is_left_alone():
     # str 도 dict/list 도 아닌 값(예: None)은 규칙 3 이 발화하는 도메인 밖이다.
     mapping = _mapping("node-1")
-    props, unverified = remap_props(
+    props = remap_props(
         {"node_id": None}, mapping, src_pack=SRC_PACK, dst_pack=DST_PACK
     )
     assert props["node_id"] is None
-    assert unverified == 0
 
 
 # ---------------------------------------------------------------------------

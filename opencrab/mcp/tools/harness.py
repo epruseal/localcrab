@@ -35,11 +35,10 @@ def _refusal_text(exc: Exception) -> str:
     A property schema message quotes the value, so build the text from the safe
     summary that the validator keeps. It names the first refused property. The
     other refusals name only identifiers and the rule."""
-    from opencrab.grammar.validator import GrammarValidationError
+    from opencrab.grammar.validator import GrammarValidationError, property_refusal
 
     if isinstance(exc, GrammarValidationError) and exc.reason[0] == "property":
-        _, field, expected, actual = exc.reason
-        return f"property '{field}' does not match the node type schema: expected {expected}, got {actual}"
+        return property_refusal(exc.reason)
     return client_error_text("harness_promotion_apply", exc)
 
 

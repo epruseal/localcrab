@@ -272,7 +272,7 @@ def test_ensure_anchor_leaves_an_in_flight_fork_alone(sql, alice):
 
 class TestRebuiltAnchorProvenance:
     def test_forked_pack_keeps_its_fork_markers(self, sql, alice):
-        """`pack_fork` stamps `forked_from` and its own `created_by` onto the
+        """`pack_fork` stamps its own `created_by` onto the
         anchor it writes. A repair that dropped them would quietly rewrite a
         forked pack's history into a natively created one."""
         create_pack(sql, alice, "upstream")
@@ -284,8 +284,8 @@ class TestRebuiltAnchorProvenance:
 
         assert result["action"] == "created"
         written = graph.nodes[(ANCHOR_TYPE, anchor_node_id(pack_id))]
-        assert written["forked_from"] == "upstream"
         assert written["created_by"] == "localcrab-mcp:pack_fork"
+        assert "forked_from" not in written  # the source can be private (#1171)
 
     def test_ordinary_pack_gets_no_fork_markers(self, sql, alice):
         """Control: the fork shape is conditional, not applied to everything."""
@@ -356,8 +356,8 @@ class TestRepairMissingAnchorsApply:
         assert summary["counts"]["created"] == 5
         assert summary["counts"]["failed"] == 0
 
-        assert graph.nodes[(ANCHOR_TYPE, anchor_node_id(a_pack))]["forked_from"] == "up"
-        assert "forked_from" not in graph.nodes[(ANCHOR_TYPE, anchor_node_id(b_pack))]
+        assert graph.nodes[(ANCHOR_TYPE, anchor_node_id(a_pack))]["created_by"] == "localcrab-mcp:pack_fork"
+        assert graph.nodes[(ANCHOR_TYPE, anchor_node_id(b_pack))]["created_by"] == "localcrab-mcp"
         for pid in (a_pack, b_pack):
             assert get_pack(sql, pid)["status"] == PACK_STATUS_READY
 
@@ -409,7 +409,7 @@ class TestRepairMissingAnchorsApply:
         # it claims to pin is gone. The re-probe branch adds this key.
         assert "reprobe" not in result
         assert get_pack(sql, pack_id)["status"] == PACK_STATUS_READY
-        assert graph.nodes[(ANCHOR_TYPE, anchor_node_id(pack_id))]["forked_from"] == "up"
+        assert graph.nodes[(ANCHOR_TYPE, anchor_node_id(pack_id))]["created_by"] == "localcrab-mcp:pack_fork"
 
 
 # ---------------------------------------------------------------------------
@@ -462,8 +462,7 @@ def test_pack_ingest_rebuilds_a_forked_anchor_with_its_provenance(bind_test_prin
     ]
     assert len(anchor_calls) == 1
     props = anchor_calls[0].kwargs["properties"]
-    assert props["forked_from"] == "upstream"
-    assert props["created_by"] == "localcrab-mcp:pack_fork"
+    assert props["created_by"] == "localcrab-mcp:pack_fork" and "forked_from" not in props
 
 
 # ---------------------------------------------------------------------------
@@ -529,7 +528,7 @@ class TestCLIRepairAnchorsApply:
         graph = _optional_store(get_settings(), "graph")
         written = graph.get_node(ANCHOR_TYPE, anchor_node_id(pack_id))
         assert written is not None
-        assert written["forked_from"] == "upstream"
+        assert written["created_by"] == "localcrab-mcp:pack_fork" and "forked_from" not in written
         assert get_pack(sql, pack_id)["status"] == PACK_STATUS_READY
 
 

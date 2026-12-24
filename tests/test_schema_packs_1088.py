@@ -231,7 +231,39 @@ def test_a_version_write_and_a_fork_ask_the_same_question(versions, home):  # no
     pack_registry.uninstall_pack("legal", force=True)
     refused = fork(versions, PACK)
     assert refused["error"] == vfork.INVALID_NODE, refused
+    assert "'law:A'" in refused["detail"] and "Node type 'Contract' is not valid" in refused["detail"], refused  # #1171
     assert versions.counts() == before
+
+
+@with_stores
+def test_a_fork_checks_the_type_of_the_target_before_it_writes(versions, home):  # noqa: F811
+    """개정본의 유형은 문법에 있고 논리 대상의 유형만 없다(#1171)."""
+    pack_registry.install_pack("legal")
+    item = _versioned("Document")
+    item["items"][0]["target"].update(node_type="Contract", properties={"name": "계약", "title": "계약"})
+    versions.direct(item)
+    before = versions.counts()
+    pack_registry.uninstall_pack("legal", force=True)
+    refused = fork(versions, PACK)
+    assert refused["error"] == vfork.INVALID_NODE and versions.counts() == before, refused
+    assert "rejects 'law:A': Node type 'Contract' is not valid" in refused["detail"], refused
+    pack_registry.install_pack("legal")
+    assert fork(versions, PACK)["status"] == "ok"
+
+
+@with_stores
+def test_a_fork_checks_the_properties_that_the_write_stamps(versions, home):  # noqa: F811
+    """논리 대상은 팩과 소유자를 적은 뒤 검사한다. 그 둘이 필수인 유형도 포크한다(#1171)."""
+    pack_registry.install_pack("legal")
+    path = home / "Contract.yaml"
+    schema = yaml.safe_load(path.read_text(encoding="utf-8"))
+    schema["properties"].update({name: {"type": "string", "required": True} for name in ("pack_id", "owner_id")})
+    path.write_text(yaml.safe_dump(schema, allow_unicode=True), encoding="utf-8")
+    item = _versioned("Document")
+    item["items"][0]["target"].update(node_type="Contract", properties={"name": "계약", "title": "계약"})
+    versions.direct(item)
+    copied = fork(versions, PACK)
+    assert copied.get("status") == "ok", copied
 
 
 # ───────────────────── 적재 ─────────────────────

@@ -318,7 +318,10 @@ def test_wf04_copies_refuse_reingest_in_every_lineage_state(env):
 
 
 def test_wf05_failed_batch_leaves_a_partial_pack_and_retry_is_a_new_fork(env, monkeypatch):
-    env.record(batch(law_item("law:A", "rev1"), law_item("law:B", "rev1")))
+    items = [law_item("law:A", "rev1"), law_item("law:B", "rev1")]
+    for item, other in zip(items, ("law:B", "law:A"), strict=True):
+        item["target"]["properties"]["parent_id"] = item["content"]["properties"]["parent_id"] = other
+    env.record(batch(*items))
     monkeypatch.setattr(vfork, "BATCH_VERSIONS", 1)
     calls = {"n": 0}
 
@@ -331,6 +334,7 @@ def test_wf05_failed_batch_leaves_a_partial_pack_and_retry_is_a_new_fork(env, mo
     first = fork(env, PACK)
     assert first["status"] == "partial", first
     assert first["copied"]["versions"] == 1
+    assert first["unverified_refs_by_property"] == {"parent_id": 2}, first  # 쓴 묶음만 센다(#1171).
     bad = first["pack_id"]
     assert env.scalar("SELECT status FROM packs WHERE pack_id = ?", (bad,)) == "partial"
     left = [r[1] for r in current(env, bad)]
@@ -341,7 +345,7 @@ def test_wf05_failed_batch_leaves_a_partial_pack_and_retry_is_a_new_fork(env, mo
     monkeypatch.setattr(vwrite, "_before_commit_hook", None)
     second = fork(env, PACK)
     assert second["status"] == "ok" and second["copied"]["versions"] == 2, second
-    assert second["pack_id"] != bad
+    assert second["pack_id"] != bad and second["unverified_refs_by_property"] == {"parent_id": 4}, second
     salt = {r[1].split(REMAP_SEP)[1] for r in current(env, second["pack_id"])}
     assert len(salt) == 1 and salt.isdisjoint({lid.split(REMAP_SEP)[1] for lid in left})
     delete(env, bad)
@@ -848,7 +852,7 @@ def test_reference_key_in_target_props_is_kept_and_counted(env):
     lid = env.scalar("SELECT logical_id FROM logical_targets WHERE pack_id = ?", (out["pack_id"],))
     assert json.loads(env.scalar("SELECT properties FROM graph_nodes WHERE node_id = ?", (lid,)))["document_id"] \
         == "g1"
-    assert out["unverified_refs"] >= 1, out
+    assert out["unverified_refs_by_property"] == {"document_id": 1}, out
 
 
 def test_version_vectors_are_copied_without_re_embedding(env):
@@ -933,10 +937,10 @@ def test_h4_reads_general_edges_to_revisions_again(env, monkeypatch):
     real = forkmod.remap_props
 
     def leave_one_reference(props, mapping, **kw):
-        out, unverified = real(props, mapping, **kw)
+        out = real(props, mapping, **kw)
         if props.get("probe") == "yes":
             out["node_id"] = "g1"
-        return out, unverified
+        return out
 
     monkeypatch.setattr(forkmod, "remap_props", leave_one_reference)
     out = fork(env, PACK)
