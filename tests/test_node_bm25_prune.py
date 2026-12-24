@@ -11,6 +11,7 @@ import logging
 import random
 import sqlite3
 
+import numpy as np
 import pytest
 
 from opencrab.ontology import bm25 as bm25_mod
@@ -333,6 +334,50 @@ def test_inconsistencies_fall_back_to_the_full_scan(tmp_path, monkeypatch, force
         got, _ = _search(store, q, ["pa"], limit=10)
     assert _shape(got) == _shape(full)
     assert FALLBACK in caplog.text and "dl" in caplog.text
+
+
+def test_a_document_that_comes_after_the_scan_of_its_term_falls_back(tmp_path, monkeypatch, forced, caplog):
+    """#1215: the scan of ``qxrare`` did not get n0, so no tf of it may appear when n0 comes with ``alpha``."""
+    store = _store(tmp_path)
+    for i in range(8):
+        store.upsert_node_doc("evidence", "Note", f"n{i}", {"text": "qxrare alpha" if i < 3 else "alpha beta", "pack_id": "pa"})
+    caplog.set_level(logging.WARNING)
+    full, _ = _full(store, monkeypatch, "qxrare alpha", ["pa"], limit=20)
+    real_match = prune._match_docs
+
+    def without_the_first(conn, fts, docs, term, *a, **k):
+        keys, dl = real_match(conn, fts, docs, term, *a, **k)
+        if term != "qxrare":
+            monkeypatch.setattr(prune, "RETOK_BASE_US", 0.0)
+            monkeypatch.setattr(prune, "RETOK_TOKEN_US", 0.0)
+            return keys, dl
+        return keys[1:], dl[1:]
+
+    monkeypatch.setattr(prune, "RETOK_BASE_US", 1e12)
+    monkeypatch.setattr(prune, "_match_docs", without_the_first)
+    got, _ = _search(store, "qxrare alpha", ["pa"], limit=20)
+    assert _shape(got) == _shape(full)
+    assert [r.getMessage() for r in caplog.records if FALLBACK in r.getMessage()] == [f"node BM25 {FALLBACK} to the full scan: tf"]
+
+
+@pytest.mark.parametrize("largest", [0, 60, 10**9])
+def test_the_largest_document_key_does_not_change_the_search(tmp_path, monkeypatch, forced, largest):
+    """#1215: above ``SEEN_KEYS`` the search looks up the keys in a list. 60 changes to it in one query."""
+    store = _store(tmp_path)
+    _zipf_corpus(store, random.Random(3))
+    seen = []
+    for q in _QUESTIONS:
+        for keys in (10**9, largest):
+            monkeypatch.setattr(prune, "SEEN_KEYS", keys)
+            hits, _ = _search(store, q, ["pa", "pb"], limit=5)
+            seen.append((_shape(hits), forced["stats"]))
+    assert seen[::2] == seen[1::2]
+
+
+def test_a_key_is_new_once():
+    seen = prune._Seen()
+    keys = [np.array(k, dtype=np.int64) for k in ([2, 5], [], [1, 2, 900], [5, 900, 901])]
+    assert [seen.take(k).tolist() for k in keys] == [[True, True], [], [True, False, True], [False, False, True]]
 
 
 def test_match_count_mismatch_falls_back(tmp_path, monkeypatch, forced, caplog):
