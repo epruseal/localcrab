@@ -9,6 +9,7 @@ import uuid
 
 import pytest
 
+from opencrab.common.graph_identity import GraphPropertyValidationError
 from opencrab.stores._graph_protocol import GraphStore, GraphStoreExtended
 
 BACKENDS = ["local", "pg"]
@@ -497,25 +498,16 @@ class TestExportCarriesSpace:
         assert row["props"]["space"] == "evidence"
         assert row["labels"] == ["TextUnit"]
 
-    def test_explicit_space_id_argument_overwrites_props_space(self, backend):
-        """issue #118 codex review [2]: the explicit ``space_id`` ARGUMENT
-        wins over a conflicting ``properties["space"]`` key, not the other
-        way around -- this used to pin the reverse ("the column is a
-        fallback, never an override"), which matched _merge_space's
-        read-time precedence. A caller's explicit ``space=`` argument should
-        not be silently overridden by an incidental key in an arbitrary
-        ``properties`` dict. See
-        opencrab/stores/_graph_common.py's ``_normalize_space`` docstring.
-        """
+    @pytest.mark.parametrize("given", ["claim", "", None, 3])
+    def test_a_props_space_that_differs_from_the_argument_is_refused(self, backend, given):
+        """#1169: the argument used to replace the value here only, so the document and the vector kept the other one."""
         _name, store = backend
-        store.upsert_node(
-            "TextUnit", "n-space-2", {"text": "body", "space": "claim"}, space_id="evidence"
-        )
+        with pytest.raises(GraphPropertyValidationError, match="'space'"):
+            store.upsert_node("TextUnit", "n-space-2", {"text": "body", "space": given}, space_id="evidence")
+        assert store.get_node("TextUnit", "n-space-2") is None
 
-        rows = store.export_nodes()
-        row = next(r for r in rows if (r["props"].get("id") == "n-space-2"))
-
-        assert row["props"]["space"] == "evidence"
+        store.upsert_node("TextUnit", "n-space-2", {"text": "body", "space": "evidence"}, space_id="evidence")
+        assert store.get_node("TextUnit", "n-space-2")["space"] == "evidence"
 
     def test_export_edges_both_endpoints_carry_space(self, backend):
         _name, store = backend
@@ -544,22 +536,15 @@ class TestExportCarriesSpace:
 
         assert "space" not in row["props"]
 
-    def test_falsy_props_space_is_filled_from_column(self, backend):
-        """An empty/None space in props is treated as absent, not as a value.
-
-        Pins the precedence _merge_space actually implements: only a *truthy*
-        props value wins. An empty space would otherwise survive and keep
-        reproducing the exact breakage this fold exists to fix.
-        """
+    def test_empty_props_space_without_an_argument_is_dropped(self, backend):
+        """With no ``space_id`` an empty space in props is absent, not a value."""
         _name, store = backend
-        store.upsert_node(
-            "TextUnit", "n-space-4", {"text": "body", "space": ""}, space_id="evidence"
-        )
+        store.upsert_node("TextUnit", "n-space-4", {"text": "body", "space": ""})
 
         rows = store.export_nodes()
         row = next(r for r in rows if (r["props"].get("id") == "n-space-4"))
 
-        assert row["props"]["space"] == "evidence"
+        assert "space" not in row["props"]
 
 
 # ---------------------------------------------------------------------------
@@ -599,16 +584,6 @@ class TestSingleNodeReadsCarrySpace:
         props = nb.get("properties") or nb
 
         assert props["space"] == "evidence"
-
-    def test_get_node_reflects_space_id_argument_over_conflicting_props_space(self, backend):
-        """issue #118 codex review [2]: the explicit space_id ARGUMENT wins
-        (see test_graph_protocol_contract.py::TestExportCarriesSpace's
-        test_explicit_space_id_argument_overwrites_props_space for the
-        export_nodes-level version of this same precedence pin)."""
-        _name, store = backend
-        store.upsert_node("TextUnit", "g-3", {"text": "b", "space": "claim"}, space_id="evidence")
-
-        assert store.get_node("TextUnit", "g-3")["space"] == "evidence"
 
 
 # ---------------------------------------------------------------------------

@@ -19,8 +19,9 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 from opencrab.common import provenance
+from opencrab.common.graph_identity import without_other_space
 from opencrab.common.pack_tags import apply_pack_tag
-from opencrab.grammar.manifest import NODE_TYPE_SPACE, space_for_node_type
+from opencrab.grammar.manifest import NODE_TYPE_SPACE, SPACES, space_for_node_type
 from opencrab.pack.schema import (
     NODE_TYPE_OVERRIDE,
     SPACE_DEFAULT_TYPE,
@@ -369,7 +370,8 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
     # statement 폴백은 흡수 전 값(_nested_only)만 본다(아래 사유).
     _nested_only = flatten_props(row.get("properties") or {})
     raw_props = absorb_legacy_top_level(row)
-    props = _keep_origin(flatten_props(raw_props), raw_props)
+    # 노드의 공간과 다른 속성 ``space``는 저장하지 않는다. 문서와 벡터의 글에만 남기 때문이다(#1169).
+    props = without_other_space(_keep_origin(flatten_props(raw_props), raw_props), space)
     # 원본 타입 보존 (오버라이드된 경우)
     # 흡수분이 로더가 계산한 original_type을 덮지 않도록, 레거시 값이 있어도 실제 원본 타입을 쓴다.
     if original_type != node_type:
@@ -498,6 +500,18 @@ def resolve_chunk_space(row: dict, live_meta: dict | None = None) -> str:
         return raw
     live = _valid_space(live_meta.get("space")) if isinstance(live_meta, dict) else None
     return live if live is not None else CHUNK_DEFAULT_SPACE
+
+
+def dropped_node_space(row: dict, props: dict) -> bool:
+    """``transform_node``가 이 행의 속성 ``space``를 노드의 공간과 달라서 뺐는가(#1169)."""
+    return "space" in (row.get("properties") or {}) and "space" not in props
+
+
+def unknown_chunk_space(row: dict) -> str | None:
+    """청크 행의 ``metadata.space``가 공간의 이름이 아니면 그 값을 적은 JSON이다(#1169). 저장하는 값은 바꾸지 않는다."""
+    md = row.get("metadata")
+    given = md.get("space") if isinstance(md, dict) else None
+    return None if given is None or given in tuple(SPACES) else json.dumps(given, ensure_ascii=False)
 
 
 def with_chunk_space(meta: dict, space: str) -> dict:

@@ -631,6 +631,8 @@ opencrab status
 | `POST /api/ingest`의 `metadata`에 `NaN`이나 `Infinity`가 있다 | 422 | 그 값을 빼거나 `null`이나 문자열로 바꾼다 |
 | 본문이 100단계보다 깊이 중첩됐다 | 422. JSON 해석기가 읽지 못할 만큼 깊으면 400이다. 예전에는 원문과 엣지가 950단계 근처까지 200이었다. 노드는 250단계 근처까지 200이었고, 그보다 깊으면 저장한 뒤 500이었다 | 속성을 얕게 바꾸거나 깊은 값을 JSON 문자열로 넣는다 |
 | 문서나 벡터 저장소가 PostgreSQL이고 `POST /api/ingest`의 `metadata`에 NUL(U+0000)이 있다 | 422 | NUL을 뺀다 |
+| `POST /api/nodes`의 `properties.space`가 노드의 `space`와 다르다(#1169). `null`과 빈 글도 다른 값이다 | 422. `detail`이 이름을 알린다. 예전에는 그래프가 노드의 공간으로 덮고 문서와 벡터의 글에는 보낸 값이 남았다 | 그 속성을 빼거나 다른 이름으로 적는다 |
+| `POST /api/ingest`의 `metadata.source_id`가 원문의 id와 다르거나 `metadata.space`가 공간의 이름이 아니다(#1169) | 422. 사용량 한도에 닿았어도 429가 아니라 422다 | 출처는 `metadata.provenance.source_ref`에 적는다. 공간은 이름을 고치거나 뺀다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#그래프가-쓰는-속성-이름-1169)에 있다 |
 | `POST /api/edges`에 적은 공간이 끝점 노드의 실제 공간과 다르다(#1103) | 422. `detail`이 노드의 실제 공간을 알린다. 두 id가 바뀐 것 같으면 그것도 알린다 | 실제 공간으로 고쳐 보낸다. 전에 저장된 틀린 엣지를 같은 내용으로 다시 보내도 422다. 저장된 틀린 엣지는 `opencrab packs audit`의 `edge_not_in_grammar`로 찾는다 |
 | `POST /api/edges`의 엣지가 유형 스키마의 최대 개수를 넘고 선언이 `reject`다(#1093) | 422. `detail`이 요구와 지금 개수를 알린다 | 옛 엣지를 정리하거나 선언을 고친다. 배포하는 스키마에는 최대 개수가 없다 |
 | 그래프가 노드나 엣지 쓰기를, 또는 어느 저장소도 원문을 확인하지 않았다 | 409, 500이나 503. `detail`은 `error`와 `stores`가 있는 객체다 | 2xx만 저장으로 본다. `stores`를 읽던 코드는 실패일 때 `detail.stores`를 읽는다 |
@@ -658,6 +660,7 @@ opencrab status
 - 공백뿐인 `question`은 오류다. `offset`이 `limit` 이상이거나 80보다 큰 `limit`으로 재순위의 상한 80건이 차면 `ontology_query`의 `warnings`가 알린다. `ontology_list_nodes`와 `ontology_list_edges`에 쓸 수 없는 `pack_id`를 주면 `warnings`가 있다(#1148).
 - 선택 인자의 `null`은 생략과 같다(#1177). `ontology_query`의 `use_bm25`, `use_fts`, `use_rerank`, `include_pack_provenance`, `include_canonical_ids`와 `pack_create`, `pack_ingest`의 `text_as_node`는 기본값이 참인데 예전에는 `null`을 거짓으로 읽었다. 끄려면 `false`를 보낸다. `limit`과 `offset`의 `null`은 오류였고 이제 기본값이다.
 - `pack_ingest`와 `pack_create`는 `nodes`와 `edges`의 항목에서 모르는 키, 빠진 키, 글자가 아닌 id, 유한하지 않은 수, 짝이 없는 서로게이트를 거부하고 자리와 까닭을 알린다(#1166). 예전에는 `properties` 밖의 속성을 버리고 성공으로 답했고, `null`인 id를 `None`으로, 서로게이트를 물음표로 바꿔 저장했다. `pack_ingest`는 나머지 항목을 저장하고 `reject_codes`에 `invalid_item`을 준다. `ontology_add_node`, `ontology_add_edge`, `harness_promotion_apply`, `crabharness promotion-apply`도 같다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#항목의-모양-1166)에 있다.
+- 노드의 `properties.space`가 노드의 `space`와 다르면 거부한다(#1169). 예약된 이름을 거부하는 문장이 바뀌었다. `reserved graph property`와 정확히 같은지 보던 코드는 앞부분만 본다. 뒤에 이름과 할 일이 붙는다. `packs audit`에 경고 `property_space_differs`가 더 있다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#그래프가-쓰는-속성-이름-1169)에 있다.
 - `pack_ingest`에서 엣지 식별 충돌(`edge_identity_conflict`), 다른 팩의 노드에 닿은 엣지(`foreign_pack_identity`, #1158), 다른 유형의 노드가 쓰는 id의 `text_as_node: false` 본문(`node_identity_conflict`)은 이제 `retryable: false`다(#1166). 예전에는 다시 보내라고 답했다.
 - 도구 인자를 100단계보다 깊이 중첩하면 저장하지 않고 이유가 있는 오류를 돌려준다(#1010). 예전에는 950단계 근처까지 저장했다.
 - `pack_ingest`와 `pack_create`의 `text_ingested`는 이제 저장소가 본문을 확인했을 때만 true다(#1011). 1.4.0은 저장을 시도하기만 해도 true였다. 새로 false가 되는 결과는 모두 전에도 `status: "partial"`이었다. 뜻은 [MCP 문서](./mcp-protocol-compat.md#pack_ingest의-text_ingested와-refused)에 있다.
@@ -694,6 +697,7 @@ opencrab status
 
 저장된 행을 고치는 도구는 없다. 아래 변화는 그 팩을 증분 적재할 때 한 번 반영되고 두 번째 적재에서는 없다. 엣지는 `load_edges(..., replace_changed=True)`로 적재한다. 이 인자가 없으면 값이 달라진 엣지가 바뀌지 않고 신원 충돌로 요약에 나온다. 이미 있는 팩을 지우지 않고 전체 적재하면 값이 달라진 행이 신원 충돌로 거부된다. 판본으로 옮길 팩은 먼저 증분 적재를 한다. 그러지 않으면 계획이 `preserved_row_changed`, `preserved_edge_changed`, `preserved_edge_missing`이나 `ordinary_addition`을 낸다.
 
+- 노드의 속성 `space`가 노드의 공간과 다르면 그 값을 저장하지 않고 요약이 건수를 알린다(#1169). 전에 문서와 벡터에 남은 값은 같은 파일의 증분 적재로 바뀌지 않는다. `packs audit`의 `property_space_differs`로 찾고, 그 노드의 다른 속성을 바꿔 증분 적재한다. 전량 적재는 그래프의 값이 같은 노드의 문서와 벡터를 다시 쓰므로 같은 파일로도 바뀐다.
 - 엣지 속성의 목록이 목록으로 저장된다(#1108). 전에는 파이썬 표기의 글(`"['a', 'b']"`)이었다. `null`은 노드와 같이 빈 글이다. 전에는 `"None"`이었다. PostgreSQL의 JSONB는 `1e16` 이상의 실수와 `-0.0`을 다르게 적으므로, 이런 수가 든 목록은 새로 저장되지 않거나 적재할 때마다 교체된다. NUL 문자가 든 목록은 거부된다. 원시값 속성과 노드의 목록은 전부터 이렇다. 이런 값은 파일에서 글로 적는다.
 - 노드와 엣지 속성의 객체와 객체가 든 목록은 JSON 글로 저장된다(#1108). 전에는 파이썬 표기의 글이라 JSON으로 읽을 수 없었다. 이런 값이 있는 노드는 다시 임베딩한다.
 - 전에 건너뛰던 엣지가 저장된다(#1114). `evidence`에서 `resource`로 가는 `LINKS_TO`와 `HAS_ATTACHMENT`는 `cites`이고 속성 `kind`가 `link`나 `attachment`다. 같은 두 노드에 두 라벨이 있으면 둘째 행은 신원 충돌로 요약에 나온다. `opencrab.pack.build`의 빌더는 같은 엣지의 둘째 호출을 알리지 않고 뺀다. 둘 다 남기려면 `CITES` 한 행에 `kind`를 `["attachment", "link"]`로 적는다. `policy`에서 `evidence`로 가는 `SUPPORTED_BY`는 `supports`, `claim`에서 `concept`으로 가는 `ABOUT`은 `describes`, `lever`에서 `outcome`으로 가는 `INFLUENCES`는 `affects`다. `community`에서 `resource`로 가는 `HAS_SESSION`은 `clusters`, `SUMMARIZES`는 `summarizes`다.

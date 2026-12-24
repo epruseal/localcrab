@@ -19,7 +19,6 @@ inter-copy differences found, no parameterisation needed):
 from __future__ import annotations
 
 import json
-import logging
 import math
 import re
 from typing import Any
@@ -28,8 +27,6 @@ from opencrab.common.graph_identity import (
     GraphPropertyValidationError,
     parse_properties_object,
 )
-
-logger = logging.getLogger(__name__)
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -297,90 +294,10 @@ def _valid_space(value: Any) -> str | None:
     usable space identifier: a non-empty ``str`` (it does ``props.get(
     "space") in space_set``, a set of caller-supplied strings -- anything
     else, e.g. an int/dict/list/bool, can never be in that set regardless of
-    its value). Used by both ``_normalize_space`` and ``_merge_space`` so a
-    value the WRITE side considers "real" is exactly the same one the READ
-    side does -- issue #118 codex review [3]: before this, both used bare
-    Python truthiness on ``props.get("space")`` directly, which agreed on
-    falsy-vs-truthy but not on TYPE (a truthy non-string, e.g. ``{"a": 1}``
-    or ``5``, would have been treated as "a real space" by one code path's
-    truthiness check while never matching anything at the actual filtering
-    layer) -- and it keeps ``_normalize_space`` from ever writing a
-    non-string value into the ``space_id`` TEXT column, which risked a PG
-    bind-type error even where SQLite would have silently tolerated it.
+    its value). A truthy non-string, e.g. ``{"a": 1}`` or ``5``, is thus no
+    space (issue #118).
     """
     return value if isinstance(value, str) and value else None
-
-
-def _normalize_space(props: dict[str, Any], space_id: str | None) -> tuple[dict[str, Any], str | None]:
-    """Reconcile a node's two space representations BEFORE a write lands
-    (issue #118), so ``space_id`` (the column SQL predicates filter
-    on) and ``props["space"]`` can never diverge for any node written
-    through ``upsert_node``/``upsert_nodes_batch`` again.
-
-    PRECEDENCE: the explicit ``space_id`` ARGUMENT wins when it is a valid,
-    truthy string -- not ``props["space"]``. This is the reverse of
-    ``_merge_space``'s read-time fallback (still JSON-wins, see below) and
-    is a deliberate choice, not an oversight: an explicit ``space=`` the
-    caller passed to ``upsert_node`` is the least-surprising authority --
-    silently letting an incidental key in an arbitrary ``properties`` dict
-    override it is not. Re-measured live 2026-08-06 (see PR
-    description) across every combination the two values can disagree on
-    (not just "both present and different" -- also JSON-truthy/column-NULL,
-    the case codex review [1] pointed out the first measurement missed): no
-    graph_nodes row actually diverges either way, so flipping the
-    precedence does not touch any existing data.
-    tests/test_graph_protocol_contract.py::TestExportCarriesSpace's
-    ``test_explicit_props_space_is_not_overwritten_by_column`` pinned the
-    OLD precedence and was renamed/flipped to
-    ``test_explicit_space_id_argument_overwrites_props_space`` alongside
-    this change (same file's ``TestSingleNodeReadsCarrySpace`` had a second,
-    ``get_node``-level copy of the same old pin, flipped too).
-
-    WARNING, NOT SILENT DISCARD (codex review [2]): when both sides are
-    valid, truthy, and DIFFERENT, the losing value is not just dropped --
-    it's logged, since a caller passing conflicting values for the same
-    node is itself a sign of a bug somewhere upstream worth surfacing.
-
-    Returns ``(props, space_id)`` -- ``props`` is the input dict unchanged
-    (same object) unless a value needs folding in (matching ``_merge_space``'s
-    own mutation contract); ``space_id`` is the effective value to persist,
-    ALWAYS either ``None`` or a non-empty ``str`` (never a passthrough of a
-    caller's invalid, e.g. non-string, argument -- see ``_valid_space``).
-
-    SCOPE: this closes the divergence for every write going through
-    ``upsert_node``/``upsert_nodes_batch``
-    from here on. It does NOT retroactively fix rows already divergent
-    before this shipped (measured 0 live, so nothing to backfill), and it
-    does NOT cover writers that bypass these methods entirely, such as a
-    direct edit of the ``graph_nodes`` table.
-    # ponytail: SQL predicates (find_neighbors, export_nodes,
-    # count_exported_nodes, _scan_space_matching) still filter on the raw
-    # space_id column, not an effective-space expression -- a row written
-    # out-of-band (a direct DB edit, a restored
-    # backup) could still be divergent and still starve a LIMIT-bound query
-    # the way issue #118 describes. Upgrade path if that ever measures
-    # nonzero again: either re-run the backfill query above, or push
-    # COALESCE(NULLIF(json_extract(properties,'$.space'),''), space_id) into
-    # the predicate (measured cost on this store's live 250k-row table: an
-    # indexed `space_id = ?` SEARCH at ~2.5ms became a full `SCAN` at
-    # ~439ms -- 173x -- so pair it with a second index on the JSON
-    # expression, not a bare COALESCE wrap, if it's ever needed).
-    """
-    sid = _valid_space(space_id)
-    pspace = _valid_space(props.get("space"))
-    if sid and pspace and sid != pspace:
-        logger.warning(
-            "upsert_node: space_id=%r and properties['space']=%r disagree for "
-            "node_id=%r; space_id (the explicit argument) wins.",
-            sid, pspace, props.get("id"),
-        )
-    if sid:
-        if pspace == sid:
-            return props, sid
-        return {**props, "space": sid}, sid
-    if pspace:
-        return props, pspace
-    return props, None
 
 
 def _merge_space(props: dict[str, Any], space_id: Any) -> dict[str, Any]:
@@ -388,7 +305,7 @@ def _merge_space(props: dict[str, Any], space_id: Any) -> dict[str, Any]:
 
     All supported graph upserts call ``prepare_node()``, which calls
     ``normalize_space()`` before persistence. A valid explicit ``space_id``
-    sets ``props["space"]``. When the argument is absent, a valid property
+    sets a missing ``props["space"]`` and refuses a different one. When the argument is absent, a valid property
     space stays in ``props``. This function is a read-time fallback for legacy
     rows and rows that bypass these upserts. It does not repair stored rows.
 
@@ -410,24 +327,11 @@ def _merge_space(props: dict[str, Any], space_id: Any) -> dict[str, Any]:
     non-string one (e.g. an int/dict a caller wrote directly, bypassing
     ``upsert_node``) is treated as absent and the column fills it -- an
     empty or wrong-shaped space is not a meaningful value, and leaving it
-    would keep exactly the breakage this exists to fix. (issue #118 codex
-    review [3]: this used to be a bare ``props.get("space")`` truthiness
-    check, which agreed with ``_normalize_space``'s on falsy-vs-truthy but
-    not on type -- ``_valid_space`` is now the single shared definition of
-    "a real space value" both functions use, so a write-time and read-time
-    judgement of the same row can no longer disagree just because one
-    checked the type and the other didn't.)
+    would keep exactly the breakage this exists to fix.
 
-    NOTE this is the OPPOSITE precedence from ``_normalize_space`` (which
-    makes the ``space_id`` argument win) -- deliberate, not a leftover: this
-    function's job is to be a read-time SAFETY NET for rows this fix cannot
-    retroactively touch (written before it shipped, or by a script that
-    bypasses ``upsert_node`` -- see ``_normalize_space``'s docstring
-    "SCOPE"), so it keeps favoring whatever a human is most likely to have
-    intentionally put in the JSON by hand. For every row written through
-    ``upsert_node``/``upsert_nodes_batch`` after this fix, ``space_id`` and
-    ``props["space"]`` are identical by construction, so this function's
-    choice of winner never actually matters for them either way.
+    A write refuses a ``props["space"]`` that differs from ``space_id``
+    (#1169), so the precedence matters only for old rows and for rows that a
+    script wrote without the graph upserts.
 
     Returns the input dict unchanged (same object) when there is nothing to
     fold; otherwise a new dict. The input is never mutated, so callers sharing a
