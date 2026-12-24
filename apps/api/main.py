@@ -47,6 +47,7 @@ from opencrab.locking import WriteLockBusyError, close_quietly, write_lock
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
 from opencrab.observability.error_origin import OperatorActionError, type_or_action
+from opencrab.observability.tool_calls import timed_call
 from opencrab.ontology.builder import (
     GRAPH_WRITE_NOT_CONFIRMED,
     OntologyBuilder,
@@ -1004,6 +1005,18 @@ def query_ontology(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
+    # #573: MCP의 도구 호출과 같은 한 줄을 남긴다.
+    return timed_call("rest.query", lambda: _answer_query(payload, auth, ctx), classify=_http_status)
+
+
+def _http_status(exc: BaseException) -> str | None:
+    """REST 거부의 ``status``(#573). 500 앞의 상태 코드는 요청이 틀린 것이다."""
+    if not isinstance(exc, HTTPException):
+        return None
+    return "rejected" if exc.status_code < 500 else "tool_error"
+
+
+def _answer_query(payload: QueryRequest, auth: AuthContext, ctx: ApiContext) -> dict[str, Any]:
     from opencrab.ontology.leg_failure import SEARCH_FAILED
     from opencrab.services.settled_scope import SCOPE_CHANGED, settle
     from opencrab.versions import search as vsearch

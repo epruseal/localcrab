@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from opencrab.common.json_walk import MAX_REQUEST_DEPTH, nested_deeper_than
 from opencrab.observability.error_origin import authored_text, request_error
+from opencrab.observability.tool_calls import timed_call
 from opencrab.pack.write_gate import boundary_identity_violations
 
 if TYPE_CHECKING:
@@ -625,7 +626,22 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
     with LookupError, before the name is even looked up -- a behavior
     change from the pre-#150 dispatch order, where an unregistered name
     would have raised UnknownToolError first regardless of principal.
+
+    #573: 호출마다 INFO 한 줄을 남긴다. 등록되지 않은 이름은 외부 입력이므로 ``unknown``으로 적는다.
     """
+    return timed_call(
+        name if name in _REGISTRY else "unknown",
+        lambda: _dispatch(name, arguments),
+        classify=lambda exc: "rejected" if isinstance(exc, _REJECTIONS) else None,
+    )
+
+
+# 도구 함수에 닿기 전에 호출을 거부하는 예외(#573의 ``rejected``).
+_REJECTIONS = (UnknownToolError, ForbiddenArgumentError, ToolArgumentError)
+
+
+def _dispatch(name: str, arguments: dict[str, Any]) -> Any:
+    """``dispatch_tool``의 본문. 순서와 뜻은 그 설명에 있다."""
     # Import from the package (__init__.py) itself, NOT the opencrab.mcp.tools._shared
     # shim submodule: importing a submodule for the first time binds it as an
     # attribute of the parent package under its own name, which would silently
