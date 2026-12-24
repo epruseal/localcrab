@@ -1023,6 +1023,27 @@ def test_one_pack_does_not_read_the_rows_of_other_packs(world, monkeypatch):
     assert grown > before + 3000, "양성 대조군: 커진 팩의 진단은 그만큼 읽는다"
 
 
+@pytest.mark.parametrize("metadata", [{"pack_id": B}, {"source": B}, {"source": "report.pdf"}])
+def test_the_text_of_a_source_of_another_pack_is_not_read(world, monkeypatch, metadata):
+    """두 팩이 같은 id를 쓰면 한 팩의 진단은 다른 팩의 원문에서 소유 팩만 읽는다."""
+    text, seen = "beta-only-text", []
+    world.run("docs", "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES (?, ?, ?, '')",
+              (f"{A}-e3", text, json.dumps(metadata | {"node_id": "nowhere"})))
+    real = admin.connect_read
+
+    def connect_read(path: Path, *, immutable: bool):
+        conn = real(path, immutable=immutable)
+        conn.text_factory = lambda raw: seen.append(raw.decode()) or seen[-1]
+        return conn
+
+    whole = world.audit()["packs_with_findings"]
+    monkeypatch.setattr(admin, "connect_read", connect_read)
+    assert _hits(world.audit(A)) == whole[A] == {"source_owner_differs": 1}
+    assert text not in seen
+    world.audit()
+    assert text in seen, "양성 대조군: 전체 진단은 읽는다"
+
+
 def test_the_fallback_rows_of_other_packs_are_not_read(world, monkeypatch):
     """팩 태그가 없고 ``source``가 다른 팩인 원문이 늘어도 한 팩의 진단은 그대로다(#975)."""
     many = ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) "

@@ -405,8 +405,8 @@ class _Store:
         return {node_id for node_id, raw in self.nodes.lookup_owner(json.dumps(ids))
                 if pack is None or _owner(raw) == pack}
 
-    def states(self, ids: list[str]) -> dict[str, NodeState]:
-        """id마다 모든 저장소의 행을 모은다."""
+    def states(self, ids: list[str], pack: str | None = None) -> dict[str, NodeState]:
+        """id마다 모든 저장소의 행을 모은다. ``pack``이 있으면 다른 팩의 원문은 소유 팩만 읽는다."""
         out = {node_id: NodeState() for node_id in ids}
         wanted = json.dumps(ids)
         for node_id, node_type, space, given, raw in self.nodes.lookup(
@@ -415,9 +415,15 @@ class _Store:
             out[node_id].space = _valid_space(given) or space or None
         for node_id, node_type, space, raw in self.docs.lookup("node_type, space", wanted, self.doc_spaces):
             out[node_id].docs.append((_owner(raw), node_type, space))
+        mine = wanted
+        if pack is not None:
+            for source_id, tag, raw in self.sources.lookup(self._source_tag, wanted):
+                if (owner := self._source_owner(raw, tag)) != pack:
+                    out[source_id].has_source, out[source_id].source = True, owner
+            mine = json.dumps([node_id for node_id, state in out.items() if not state.has_source])
         texts, shown = {}, {}  # 원문의 글과, 검색이 원문 대신 보이는 노드 id
         for source_id, tag, pointed, text, raw in self.sources.lookup(
-                f"{self._source_tag}, {self._source_node}, text", wanted):
+                f"{self._source_tag}, {self._source_node}, text", mine):
             out[source_id].has_source, out[source_id].source = True, self._source_owner(raw, tag)
             texts[source_id] = text
             if pointed and (named := pointed.decode("utf-8", "surrogatepass")) != source_id:
@@ -479,7 +485,7 @@ class _Audit:
 
     def _judge(self, table: str, ids: dict[str, str | None]) -> None:
         bare: dict[str, str] = {}
-        for node_id, state in self.store.states(list(ids)).items():
+        for node_id, state in self.store.states(list(ids), self.pack).items():
             if table != "graph_nodes" and self._judged_before(table, ids[node_id], state):
                 continue
             if state.source_only and self.pack in (None, state.source):
