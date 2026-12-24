@@ -297,7 +297,8 @@ def _make_kure_embedding_function(settings: Settings) -> Any:
     KURE-v1-Q8_0 을 자동 다운로드. 모든 원격이 장애일 때 폴백으로 사용됨. openai_embed_model 이
     KURE-v1 이 아니면 내려받지 않고, local_gguf_path 의 파일이 있을 때만 폴백을 쓴다(#1241).
     """
-    from opencrab.stores.llamacpp_embedding import LlamaCppEmbeddingFunction, is_kure_v1
+    from opencrab.stores._embedding_utils import kure_version
+    from opencrab.stores.llamacpp_embedding import LlamaCppEmbeddingFunction
     from opencrab.stores.openai_embedding import OpenAIEmbeddingFunction
     from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
 
@@ -311,7 +312,7 @@ def _make_kure_embedding_function(settings: Settings) -> Any:
         )
         for api_base in settings.openai_api_bases
     ]
-    same_model = is_kure_v1(settings.openai_embed_model)
+    same_model = kure_version(settings.openai_embed_model) == 1
     if not same_model and not settings.local_gguf_path:
         logger.info("임베딩 폴백이 꺼져 있다: OPENAI_EMBED_MODEL이 KURE-v1이 아니고 LOCAL_GGUF_PATH가 비어 있다")
     fallback_ef = LlamaCppEmbeddingFunction(

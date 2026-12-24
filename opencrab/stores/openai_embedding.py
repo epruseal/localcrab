@@ -24,7 +24,12 @@ from typing import Any
 
 import httpx
 
-from opencrab.stores._embedding_utils import EmbeddingAnswerError, l2_normalize, require_dim
+from opencrab.stores._embedding_utils import (
+    EmbeddingAnswerError,
+    kure_version,
+    l2_normalize,
+    require_dim,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -168,10 +173,15 @@ class OpenAIEmbeddingFunction:
         서버가 두 이름을 모두 목록에 두면 서로 다른 모델이므로 그 벡터를 거부한다. 두 항목의 ``root``가 같으면 한 모델의
         두 이름이다(vLLM). 답한 이름이 목록에 없으면 같은 모델의 다른 이름일 수 있다. 모델 하나만 띄우는 서버, 별칭을 주는
         게이트웨이, 판을 붙여 답하는 서버가 그렇다. 그때는 벡터를 쓰고 이름마다 경고를 한 번 남긴다. 목록을 읽지
-        못하면 앞서 읽은 목록을 쓴다.
+        못하면 앞서 읽은 목록을 쓴다. 두 이름이 KURE의 다른 판이면 목록을 읽지 않고 거부한다. 차원이 같아 뒤에서 드러나지 않는다.
         """
         if not isinstance(answered, str) or not answered or answered.casefold() == self._model.casefold():
             return
+        refusal = EmbeddingAnswerError(
+            f"the embedding server answered with model {_shown(answered)}, not {_shown(self._model)}; "
+            "if they are the same model, set OPENAI_EMBED_MODEL to the name in the answer")
+        if len({kure_version(self._model), kure_version(answered)} - {None}) > 1:
+            raise refusal
         if time.monotonic() >= self._reread_at:
             listed = self._read_models()
             if listed is not None:
@@ -181,9 +191,7 @@ class OpenAIEmbeddingFunction:
         if asked in listed and name in listed:
             if listed[asked] and listed[asked] == listed[name]:
                 return
-            raise EmbeddingAnswerError(
-                f"the embedding server answered with model {_shown(answered)}, not {_shown(self._model)}; "
-                "if they are the same model, set OPENAI_EMBED_MODEL to the name in the answer")
+            raise refusal
         if name not in self._warned:
             self._warned.add(name)
             logger.warning(

@@ -49,8 +49,8 @@ def server(monkeypatch):
     return made
 
 
-def _remote(**more):
-    return OpenAIEmbeddingFunction(api_base="http://user:pass@secret-host:1234/v1", model=ASKED, dim=2, **more)
+def _remote(model=ASKED, **more):
+    return OpenAIEmbeddingFunction(api_base="http://user:pass@secret-host:1234/v1", model=model, dim=2, **more)
 
 
 def _warnings(caplog):
@@ -108,6 +108,23 @@ def test_two_names_of_one_root_are_one_model(server, caplog, roots, same):
         with pytest.raises(EmbeddingAnswerError):
             _remote()(["a"])
     assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("listed", ["only_the_answer", "no_list"])
+@pytest.mark.parametrize(("asked", "answered"), [
+    ("text-embedding-kure-v1", "kure-v3"), ("KURE-v3", "text-embedding-kure-v1"), ("kure", "nlpai-lab/KURE-v3")])
+def test_another_version_of_kure_is_refused_without_the_list(server, listed, asked, answered):
+    server.answers, server.listed = [answered], [answered] if listed == "only_the_answer" else None
+    with pytest.raises(EmbeddingAnswerError, match=f"answered with model {answered}, not {asked}"):
+        _remote(asked)(["a"])
+    assert server.asked == ["embeddings"]
+
+
+@pytest.mark.parametrize(("asked", "answered"), [
+    ("text-embedding-kure-v1", "nlpai-lab/KURE-v1"), ("text-embedding-kure-v1", "bge-m3"), ("bge-m3", "kure-v3")])
+def test_the_version_alone_refuses_no_other_name(server, caplog, asked, answered):
+    server.answers, server.listed = [answered], [answered]
+    assert _remote(asked)(["a"]) == [UNIT] and len(_warnings(caplog)) == 1
 
 
 def test_one_list_serves_all_the_names(server, caplog):

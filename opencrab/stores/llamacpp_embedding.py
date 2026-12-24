@@ -31,7 +31,6 @@
 
 import ctypes
 import logging
-import re
 import threading
 import time
 from collections.abc import Callable
@@ -430,12 +429,6 @@ _HF_FILENAME = "KURE-v1-Q8_0.gguf"
 # (벡터 일치도 cosine ~0.9999). 크기 ~635MB·속도 ~0.7s/건으로
 # Q4_K_M(438MB, ~0.45s/건)보다 무겁지만 폴백 품질 저하를 없앤다.
 # 저사양 환경은 LOCAL_GGUF_PATH 로 Q4_K_M 등 다른 양자화를 직접 지정 가능.
-
-
-def is_kure_v1(model: str) -> bool:
-    """모델의 이름이 KURE-v1을 가리키는가(#1241). 서버마다 이름이 달라 ``kure``가 있고 다른 판이 없으면 그렇다고 본다."""
-    _, kure, rest = model.casefold().partition("kure")
-    return bool(kure) and all(float(version) == 1 for version in re.findall(r"v(\d+(?:\.\d+)?)", rest))
 
 
 def _ensure_local_gguf(requested_path: str) -> str:

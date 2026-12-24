@@ -14,9 +14,8 @@ import pytest
 
 from opencrab.config import Settings
 from opencrab.stores import llamacpp_embedding
-from opencrab.stores._embedding_utils import LocalModelUnavailableError
+from opencrab.stores._embedding_utils import LocalModelUnavailableError, kure_version
 from opencrab.stores.factory import _make_kure_embedding_function
-from opencrab.stores.llamacpp_embedding import is_kure_v1
 from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
 LOCAL = [0.0, 1.0]
@@ -58,11 +57,11 @@ def _chain(model: str, path: str = ""):
     return chain
 
 
-@pytest.mark.parametrize(("model", "same"), [
-    ("text-embedding-kure-v1", True), ("nlpai-lab/KURE-v1", True), ("kure", True), ("KURE-v1-Q8_0.gguf", True), ("kure-v1.0", True),
-    ("KURE-v3", False), ("kure-v2", False), ("kure-v10", False), ("kure-v1.5", False), ("BAAI/bge-m3", False), ("e5-v1", False), ("", False)])
-def test_the_name_tells_whether_the_model_is_kure_v1(model, same):
-    assert is_kure_v1(model) is same
+@pytest.mark.parametrize(("model", "version"), [
+    ("text-embedding-kure-v1", 1), ("nlpai-lab/KURE-v1", 1), ("kure", 1), ("KURE-v1-Q8_0.gguf", 1), ("kure-v1.0", 1), ("v3/kure-v1-v2", 1),
+    ("KURE-v3", 3), ("kure-v2", 2), ("kure-v10", 10), ("kure-v1.5", 1.5), ("BAAI/bge-m3", None), ("e5-v1", None), ("", None)])
+def test_the_name_tells_the_version_of_kure(model, version):
+    assert kure_version(model) == version
 
 
 @pytest.mark.parametrize("model", ["BAAI/bge-m3", "KURE-v3"])
