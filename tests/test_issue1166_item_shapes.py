@@ -283,7 +283,7 @@ def test_the_table_has_each_code():
 BAD_CONTENT = {
     "node": ({"nodes": [topic("a"), topic("b", name="x")]}, "node_errors", "nodes[1]: unknown key(s) ['name']"),
     "edge": ({"nodes": [topic("a")], "edges": [link("a", None)]}, "edge_errors", "edges[0]: 'to_id' is required"),
-    "reserved": ({"nodes": [topic("a"), topic("b", properties={"space_id": "x"})]}, "node_errors", "property 'space_id': reserved"),
+    "reserved": ({"nodes": [topic("a"), topic("b", properties={"space_id": "x"})]}, "node_errors", "reserved graph property 'space_id'"),
     "text": ({"nodes": [topic("a")], "text": LONE}, "node_errors", "text: must not contain a lone surrogate"),
 }
 
