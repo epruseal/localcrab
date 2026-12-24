@@ -15,12 +15,13 @@ from opencrab.auth import principal_scope
 from opencrab.grammar.manifest import SPACES
 from opencrab.pack.source_writer import validate_source_input
 from tests._version_env import PACK, embed
-from tests.test_embed_outside_write_lock import crabharness, dep, rest, versioned  # noqa: F401 -- fixture
+from tests.test_embed_outside_write_lock import crabharness, dep, rest  # noqa: F401 -- fixture
 from tests.test_factory_single_file import _fresh_single_registry as single_registry  # noqa: F401
 from tests.test_issue613_promotion_failures import _package, cli  # noqa: F401 -- fixture
 from tests.test_issue973_new_install import new  # noqa: F401
 from tests.test_issue1159_vault_links import _vault, folder  # noqa: F401 -- fixture
 from tests.test_issue1165_vector_slot import full, loads, node_slot, slots, sync, words  # noqa: F401 -- fixture
+from tests.test_issue1166_item_shapes import one  # noqa: F401 -- fixture
 from tests.test_load_receipts import load, mode  # noqa: F401 -- fixture
 from tests.test_load_report_1168 import _chunks, _incremental
 from tests.test_single_incremental_load import _chunk, _node
@@ -148,14 +149,13 @@ def test_a_refused_request_makes_no_default_pack(dep, rest, crabharness):  # noq
     assert again["errors"] == refused
 
 
-def test_a_refused_package_does_not_look_at_the_default_pack(versioned, crabharness):  # noqa: F811
+def test_a_refused_package_does_not_look_at_the_default_pack(one, crabharness):  # noqa: F811
     """삭제를 기다리는 기본 팩이 있어도 모양이 틀린 항목의 까닭을 답한다."""
-    dep = versioned  # noqa: F811
-    dep.rows("DELETE FROM packs")
-    assert dep.mcp("harness_promotion_apply", package=_package([_document()]))["errors"] == []
-    dep.rows("INSERT INTO pack_delete_operations(operation_id, pack_id, incarnation, state) "
+    one.rows("DELETE FROM packs")
+    assert one.mcp("harness_promotion_apply", package=_package([_document()]))["errors"] == []
+    one.rows("INSERT INTO pack_delete_operations(operation_id, pack_id, incarnation, state) "
              "SELECT 'op', pack_id, incarnation, 'pending' FROM packs")
-    answer = dep.mcp("harness_promotion_apply", package=_package([_document("n-2", space="claim")]))
+    answer = one.mcp("harness_promotion_apply", package=_package([_document("n-2", space="claim")]))
     assert [REFUSED in item["error"] for item in answer["errors"]] == [True], answer
 
 
