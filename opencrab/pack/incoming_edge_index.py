@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -39,24 +39,30 @@ def status(settings: Any) -> dict[str, Any]:
 
 def read_store(settings: Any, name: str, state: Callable[[sqlite3.Connection], dict[str, Any]]) -> dict[str, Any]:
     """저장소의 DB에서 ``state``를 읽는다. 다섯 파일이면 ``name``이다. 읽기 전용이고 ``write.lock``을 잡지 않는다."""
-    def read(path: Path) -> dict[str, Any]:
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)) as conn:
-            conn.execute("BEGIN")
-            return state(conn)
+    with store_file(settings, name) as path, closing(
+        sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+    ) as conn:
+        conn.execute("BEGIN")
+        return state(conn)
 
+
+@contextmanager
+def store_file(settings: Any, name: str) -> Iterator[Path]:
+    """로컬 저장소의 DB 파일. 다섯 파일이면 ``name``이다. 단일 파일은 결속을 확인하고 블록 동안 복원을 막는다."""
     if not settings.is_local:
         raise AdminError("unsupported_backend", "the command supports the local SQLite stores; "
                          "docs/migrations.md has the PostgreSQL statements", RC_UNSUPPORTED)
     if settings.single_sqlite_file:
         with bound_store(settings) as (path, _ident):
-            return read(path)
+            yield path
+        return
     from opencrab.stores._single_file import reject_single_root
 
     reject_single_root(settings.local_data_dir)
     path = Path(settings.local_data_dir) / name
     if not path.is_file():
         raise AdminError("store_not_found", f"{name} does not exist")
-    return read(path)
+    yield path
 
 
 def change(settings: Any, *, present: bool) -> dict[str, Any]:

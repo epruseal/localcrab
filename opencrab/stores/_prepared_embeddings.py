@@ -191,6 +191,22 @@ def request_scope(label: str) -> Iterator[None]:
 
 
 @contextmanager
+def reused() -> Iterator[Callable[[], None]]:
+    """질의 하나가 같은 글로 두 번 찾을 때 임베딩을 한 번만 요청하게 한다(#1205).
+
+    첫 검색에서는 실패한 글을 다시 요청할 수 있다. 내준 함수를 부른 뒤에는 요청하지 않고 앞의 예외를 올린다.
+    그래서 임베딩 서버가 멈춰도 두 번 찾는 질의가 한 번 찾는 질의보다 더 기다리지 않는다.
+    """
+    table = _Table(preparing=True, retry=True)
+
+    def embed_no_more() -> None:
+        table.retry = False
+
+    with _open(table):
+        yield embed_no_more
+
+
+@contextmanager
 def under_lock() -> Iterator[None]:
     """이 블록에서 새로 만드는 임베딩을 잠금 안에서 만든 것으로 센다."""
     table = _current.get()

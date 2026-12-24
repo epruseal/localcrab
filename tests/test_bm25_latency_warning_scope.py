@@ -127,14 +127,6 @@ def test_hybrid_query_warnings_ignore_an_out_of_scope_pack(twins, monkeypatch, q
                     [r.to_dict() for r in want.results], case
                 _same_warnings(got.warnings, want.warnings, case)
                 assert _latency(got.warnings) == [SLOW], case
-            per, per_w = hq_with._bm25_search_per_pack_with_warnings(
-                q, None, 5, pack_ids=scope)
-            per_want, per_want_w = hq_without._bm25_search_per_pack_with_warnings(
-                q, None, 5, pack_ids=scope)
-            assert {p: _shape(h) for p, h in per.items()} == \
-                {p: _shape(h) for p, h in per_want.items()}, (q, scope)
-            _same_warnings(per_w, per_want_w, (q, scope))
-            assert _latency(per_w) == [SLOW], (q, scope)
     finally:
         hq_with.shutdown_bm25()
         hq_without.shutdown_bm25()
@@ -202,14 +194,12 @@ def _pack_filter(resp: dict) -> dict:
 
 
 def test_mcp_query_warnings_ignore_an_out_of_scope_pack(worlds, monkeypatch):
-    from opencrab.services import pack_selection as ps
     from tests.test_pack_family_585 import _mcp_ask, _mcp_ctx
 
     with_world, without_world = worlds
     with_ctx = _mcp_ctx(with_world, monkeypatch)
     without_ctx = _mcp_ctx(without_world, monkeypatch)
-    slow_code = ps.mcp_warning_text(ps.PackWarning(ps.AUTO_PACK_PROBE_SLOW))
-    probed = 0
+    chosen = 0
     failures = []
     for q in QUESTIONS:
         for kwargs in ({"pack_ids": IN_SCOPE}, {"pack_ids": ["pa"]}, {"auto_pack": True}, {}):
@@ -223,10 +213,8 @@ def test_mcp_query_warnings_ignore_an_out_of_scope_pack(worlds, monkeypatch):
                 assert _pack_filter(got) == _pack_filter(want), case
             except AssertionError as exc:
                 failures.append(str(exc).splitlines()[0])
-            if slow_code in (got["pack_filter"].get("warnings") or []):
-                probed += 1
+            chosen += bool(got["selected_packs"])
     # Every differing case is listed, so a run on the old code shows each cause.
     assert failures == []
-    # The content probe ran over its forced budget, so the selection code was part
-    # of the comparison.
-    assert probed
+    # The search in the preferred pack was a part of the comparison (#1205).
+    assert chosen

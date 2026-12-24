@@ -1049,114 +1049,38 @@ class TestSearchNodesScoping:
 
 
 class TestPackSelectionScoping:
-    """#397: auto_pack's candidate source moved from a filesystem manifest
-    scan to ``list_packs_for`` (the SQL ``packs`` table) -- these tests now
-    build real SQL rows via ``create_pack`` instead of writing a
-    manifest.json nobody's SQL row backs. The scope-before-scoring
-    invariant from #147 (a pack the caller cannot read never becomes a
-    candidate, however well it matches) is unchanged; only the source of
-    the candidates moved.
+    """#147: the packs to search never leave the read scope. ``auto_pack`` chooses from
+    the results of that search (#1205), so it cannot name another pack.
     """
 
-    def test_auto_pack_will_not_select_a_pack_outside_the_scope(self, sql, users):
-        from opencrab.pack.ownership import create_pack
+    def test_auto_pack_keeps_the_scope(self):
+        """auto_pack only orders the results (#1205). The packs to search are the read scope."""
         from opencrab.services.pack_selection import resolve_packs
 
-        alice = users["alice"]
-        # A second bob-owned pack, titled so it would win auto_pack scoring
-        # outright if scoping were not applied before scoring.
-        bob_match = create_pack(
-            sql, users["bob"].user_id,
-            "pack-b-match",
-            title="quantum widget research",
-            description="quantum widget research",
-        )
+        sel = resolve_packs(None, True, False, scope=frozenset({PACK_A, PACK_PUBLIC}))
+        assert sel.effective_pack_ids == sorted([PACK_A, PACK_PUBLIC])
+        assert sel.auto_pack_active and sel.warnings == []
 
-        sel = resolve_packs(
-            "quantum widget research",
-            None,
-            True,
-            False,
-            "/nonexistent-local-data-dir",
-            scope=frozenset({PACK_A}),
-            raise_on_error=False,
-            sql=sql,
-            principal=alice,
-        )
-        assert all(p["pack_id"] != bob_match for p in sel.selected_packs)
-        assert bob_match not in sel.effective_pack_ids
-
-    def test_sql_registered_pack_with_no_manifest_is_a_valid_candidate(self, sql, users):
-        """The #397 root cause, made positive: a pack that exists only as a
-        SQL row (no manifest.json anywhere, the usual case on a live store)
-        must still be selectable by auto_pack."""
-        from opencrab.services.pack_selection import resolve_packs
-
-        alice = users["alice"]
-        sel = resolve_packs(
-            "Alice private",
-            None,
-            True,
-            False,
-            "/nonexistent-local-data-dir",
-            scope=frozenset({PACK_A, PACK_PUBLIC}),
-            raise_on_error=False,
-            sql=sql,
-            principal=alice,
-        )
-        assert sel.selected_packs and sel.selected_packs[0]["pack_id"] == PACK_A
-        assert sel.effective_pack_ids == [PACK_A]
-
-    def test_requested_out_of_scope_pack_does_not_fall_back_to_auto_pack(self, sql, users):
+    def test_requested_out_of_scope_pack_does_not_fall_back_to_auto_pack(self):
         """Naming an unreadable pack must not silently answer from another one."""
         from opencrab.services.pack_selection import PACK_IDS_OUT_OF_SCOPE, resolve_packs
 
-        alice = users["alice"]
-        sel = resolve_packs(
-            "quantum widget research",
-            [PACK_B],
-            True,
-            False,
-            "/nonexistent-local-data-dir",
-            scope=frozenset({PACK_A}),
-            raise_on_error=False,
-            sql=sql,
-            principal=alice,
-        )
-        assert sel.effective_pack_ids == []
-        assert sel.selected_packs == []
+        sel = resolve_packs([PACK_B], True, False, scope=frozenset({PACK_A}))
+        assert sel.effective_pack_ids == [] and not sel.auto_pack_active
         assert PACK_IDS_OUT_OF_SCOPE in [w.code for w in sel.warnings]
 
-    def test_out_of_scope_and_nonexistent_produce_the_same_warning(self, sql, users):
+    def test_out_of_scope_and_nonexistent_produce_the_same_warning(self):
         from opencrab.services.pack_selection import resolve_packs
 
-        alice = users["alice"]
-        kw = {
-            "scope": frozenset({PACK_A}),
-            "raise_on_error": False,
-            "sql": sql,
-            "principal": alice,
-        }
-        foreign = resolve_packs("q", [PACK_B], False, False, "/nonexistent", **kw)
-        absent = resolve_packs("q", ["never-created"], False, False, "/nonexistent", **kw)
+        foreign = resolve_packs([PACK_B], False, False, scope=frozenset({PACK_A}))
+        absent = resolve_packs(["never-created"], False, False, scope=frozenset({PACK_A}))
         assert [w.code for w in foreign.warnings] == [w.code for w in absent.warnings]
         assert foreign.effective_pack_ids == absent.effective_pack_ids == []
 
-    def test_include_unpackaged_is_not_honoured(self, sql, users):
+    def test_include_unpackaged_is_not_honoured(self):
         from opencrab.services.pack_selection import INCLUDE_UNPACKAGED_NOOP, resolve_packs
 
-        alice = users["alice"]
-        sel = resolve_packs(
-            "q",
-            [PACK_A],
-            False,
-            True,
-            "/nonexistent-local-data-dir",
-            scope=frozenset({PACK_A}),
-            raise_on_error=False,
-            sql=sql,
-            principal=alice,
-        )
+        sel = resolve_packs([PACK_A], False, True, scope=frozenset({PACK_A}))
         assert sel.include_unpackaged_effective is False
         assert INCLUDE_UNPACKAGED_NOOP in [w.code for w in sel.warnings]
 
@@ -1166,13 +1090,13 @@ class TestPackSelectionScoping:
 
         codes = [
             ps.PACK_IDS_OVERRIDE_AUTO,
-            ps.AUTO_PACK_BELOW_THRESHOLD,
             ps.INCLUDE_UNPACKAGED_NOOP,
             ps.PACK_IDS_OUT_OF_SCOPE,
-            ps.AUTO_PACK_FAILED,
+            ps.PACK_FAMILY_OVERRIDE_AUTO,
+            ps.PACK_FAMILY_EMPTY,
         ]
         for code in codes:
-            w = ps.PackWarning(code, "detail")
+            w = ps.PackWarning(code)
             assert ps.mcp_warning_text(w)
             assert ps.cli_warning_text(w)
 

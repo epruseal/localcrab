@@ -43,6 +43,7 @@ from tests.test_pack_audit import single as single  # noqa: PLC0414  (고정물)
 from tests.test_pack_audit import world as world  # noqa: PLC0414  (고정물)
 from tests.test_pack_repair_rows import _apply as _repair
 from tests.test_pack_repair_rows import _plan as _repair_plan
+from tests.test_pack_repair_rows import _reindex
 from tests.test_store_bootstrap_lock_timeout_578 import _Holder
 
 BACKFILL = ("packs", "backfill-pack-id")
@@ -395,11 +396,12 @@ def test_backfill_refuses_a_partial_version_schema(single):
 
 
 def test_repair_rows_after_a_backfill(single):
-    """문서와 벡터가 맞으면 ``repair-rows``가 역보충 뒤의 등록부를 맞춘다."""
-    single.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (NODE,))
+    """역보충은 문서를 만들지 않는다. ``repair-rows``가 그래프에서 되살린다."""
+    single.run("docs", "DELETE FROM doc_nodes WHERE node_id = ?", (NODE,))
+    _reindex(single)
     _loosen(single, NODE)
     assert _cli(single, *BACKFILL, "--apply")[0] == 0
-    assert _hits(single.audit()), "역보충만으로는 등록부가 맞지 않는다"
+    assert _hits(single.audit()), "역보충만으로는 문서가 없다"
     plan = _repair_plan(single)
     assert [a.rows.node_id for a in plan.actions] == [NODE]
     assert plan.skipped == []

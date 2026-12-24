@@ -57,6 +57,8 @@ class World:
             self.run("graph", "DELETE FROM graph_nodes WHERE node_id = 'n1'")
             self.run("docs", "DELETE FROM doc_nodes WHERE node_id = 'n1'")
             self.run("vec", f"DELETE FROM {VEC} WHERE node_id = 'v1'")
+            # 벡터가 없는 원문이다(#1129). 행을 지우면 FTS에 고아가 남으므로 글만 비운다.
+            self.run("docs", "UPDATE doc_sources SET text = '' WHERE source_id = 'src1'")
         else:
             from opencrab.config import Settings
 
@@ -113,6 +115,21 @@ class World:
         finally:
             conn.close()
 
+    def fill_old_registry(self) -> None:
+        """#635 앞의 판이 쓴 등록부 행을 만든다. 그래프의 노드와 엣지마다 하나다."""
+        spaces = {node_id: (space, kind) for node_id, space, kind in self.run(
+            "graph", "SELECT node_id, space_id, node_type FROM graph_nodes")}
+        edges = self.run("graph", "SELECT from_id, relation, to_id FROM graph_edges")
+        conn = admin._connect_write(self.path("sql"))
+        try:
+            conn.executemany("INSERT INTO ontology_nodes(space, node_type, node_id) VALUES (?, ?, ?)",
+                             [(space, kind, node_id) for node_id, (space, kind) in sorted(spaces.items())])
+            conn.executemany("INSERT INTO ontology_edges(from_space, from_id, relation, to_space, to_id) "
+                             "VALUES (?, ?, ?, ?, ?)",
+                             [(spaces[a][0], a, relation, spaces[b][0], b) for a, relation, b in edges])
+        finally:
+            conn.close()
+
     def set_vector_owner(self, node_id: str, pack: str) -> None:
         """벡터 행을 다른 파티션으로 옮긴다."""
         columns = "node_id, pack_id, metadata, document, embedding"
@@ -166,7 +183,6 @@ def _title_anchor(world: World, pack: str) -> None:
     world.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.created_by', 'title-backfill') "
                        "WHERE node_id = ?", (node_id,))
     world.run("docs", "DELETE FROM doc_nodes WHERE node_id = ?", (node_id,))
-    world.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (node_id,))
 
 
 def _build(layout: str, tmp_path: Path, monkeypatch) -> World:
@@ -212,6 +228,8 @@ def test_healthy_packs_pass(world):
         assert out["snapshot"] == ("single" if world.layout == "single" else "per_file")
     out = world.audit(A)
     assert out["counts"]["sources_only"] == 1 and out["counts"]["title_anchors"] == 1
+    assert out["counts"]["nodes_without_vector"] == out["counts"]["forked_sources_without_vector"] == 0
+    assert out["nodes_without_vector"] == {}
     assert out["scope"] == {"pack_id": A, "status": "ready"}
     assert out["counts"]["graph_edges"] == 2
     assert out["counts"]["graph_nodes"] == out["counts"]["doc_nodes"] + 1
@@ -235,44 +253,67 @@ def test_forked_and_versioned_packs_pass(single):
     assert single.run("sql", "SELECT count(*) FROM packs WHERE forked_from = ?", (B,)) == [(1,)]
 
 
-def test_incremental_loads_leave_no_findings(world, tmp_path):
-    """제품의 증분 적재로 노드를 바꾸고, 공간을 옮기고, 지운 뒤에도 0이다."""
+def _inc(name: str, space: str = "resource", node_type: str = "Document", **extra: Any) -> dict[str, Any]:
+    return {"id": f"inc-{name}", "label": name, "node_type": node_type, "space": space, **extra}
+
+
+def _load_inc(world: World, tmp_path: Path, nodes: list[dict[str, Any]], chunks: list[str]) -> dict[str, Any]:
+    """팩 ``inc``를 제품의 증분 적재로 파일과 맞추고 진단한다."""
     from opencrab.pack import load
 
-    def row(name: str, space: str = "resource", node_type: str = "Document", **extra: Any) -> dict[str, Any]:
-        return {"id": f"inc-{name}", "label": name, "node_type": node_type, "space": space, **extra}
-
-    rounds = [([row("n1"), row("n2"), row("n3"), row("n4")], ["c1", "c2"]),
-              ([row("n1", note="new"), row("n2", "concept", "Entity"), row("n4")], ["c1", "c3"])]
+    nodes_file, chunks_file = tmp_path / "nodes.jsonl", tmp_path / "chunks.jsonl"
+    nodes_file.write_text("".join(json.dumps(node) + "\n" for node in nodes), encoding="utf-8")
+    chunks_file.write_text("".join(
+        json.dumps({"id": f"inc-{name}", "document_id": "inc-n1", "text": f"text {name}"}) + "\n"
+        for name in chunks), encoding="utf-8")
+    new = not world.run("sql", "SELECT 1 FROM packs WHERE pack_id = 'inc'")
     world.open()
-    world.call("pack_create", title="inc", pack_id="inc", nodes=[], edges=[])
     graph, docs, vec, sql = world.stores
-    for number, (nodes, chunks) in enumerate(rounds):
-        nodes_file, chunks_file = tmp_path / f"n{number}.jsonl", tmp_path / f"c{number}.jsonl"
-        nodes_file.write_text("".join(json.dumps(node) + "\n" for node in nodes), encoding="utf-8")
-        chunks_file.write_text("".join(
-            json.dumps({"id": f"inc-{name}", "document_id": "inc-n1", "text": f"text {name}"}) + "\n"
-            for name in chunks), encoding="utf-8")
-        with principal_scope(world.principal):
-            state = load.live_pack_state("inc", graph, docs, vec)
-            loaded = load.load_nodes_incremental("inc", nodes_file, world.ctx["builder"], {}, state["nodes"], graph,
-                                                 docs, state["doc_node_spaces"], vec=vec, sql=sql)
-            done = load.load_chunks_incremental("inc", chunks_file, vec, docs, state["chunks"], sql=sql)
-            load.incremental_finalize("inc", graph, docs, vec, state, set(loaded[5]), set(done[5]), set(), True,
-                                      len(nodes), len(chunks), sql=sql)
+    if new:
+        world.call("pack_create", title="inc", pack_id="inc", nodes=[], edges=[])
+    with principal_scope(world.principal):
+        state = load.live_pack_state("inc", graph, docs, vec)
+        loaded = load.load_nodes_incremental("inc", nodes_file, world.ctx["builder"], {}, state["nodes"], graph,
+                                             docs, state["doc_node_spaces"], vec=vec, sql=sql)
+        done = load.load_chunks_incremental("inc", chunks_file, vec, docs, state["chunks"], sql=sql)
+        load.incremental_finalize("inc", graph, docs, vec, state, set(loaded[5]), set(done[5]), set(), True,
+                                  len(nodes), len(chunks), sql=sql)
     world.close()
-    assert world.run("sql", "SELECT count(*) FROM ontology_nodes WHERE node_id = 'inc-n3'") == [(1,)]
+    return world.audit("inc", json_values=True)
+
+
+def test_incremental_loads_leave_no_findings(world, tmp_path):
+    """제품의 증분 적재로 노드를 바꾸고, 공간을 옮기고, 지운 뒤에도 0이다."""
+    for nodes, chunks in (([_inc("n1"), _inc("n2"), _inc("n3"), _inc("n4")], ["c1", "c2"]),
+                          ([_inc("n1", note="new"), _inc("n2", "concept", "Entity"), _inc("n4")], ["c1", "c3"])):
+        assert _hits(_load_inc(world, tmp_path, nodes, chunks)) == {}
     assert world.run("graph", "SELECT count(*) FROM graph_nodes WHERE node_id = 'inc-n3'") == [(0,)]
-    for scope in (None, "inc"):
-        assert _hits(world.audit(scope, json_values=True)) == {}
+    assert _hits(world.audit(json_values=True)) == {}
 
 
-def test_incremental_registry_leftovers_are_not_findings(world):
-    """증분 적재가 남기는 옛 공간의 등록부 행과 지운 노드의 등록부 행은 결함이 아니다."""
-    world.run("sql", "INSERT INTO ontology_nodes(space, node_type, node_id) VALUES ('resource', 'Document', ?)",
-              (f"{A}-e0",))
-    world.run("sql", "INSERT INTO ontology_nodes(space, node_type, node_id) VALUES ('concept', 'Entity', 'gone')")
-    assert _hits(world.audit()) == {} == _hits(world.audit(A))
+def test_the_same_file_repairs_what_the_audit_finds(world, tmp_path):
+    """#1129의 새 검사와 노드의 빈칸은 같은 파일의 증분 적재 뒤에 0이다."""
+    nodes, chunks = [_inc("n1"), _inc("n2"), _inc("n3")], ["c1", "c2"]
+    assert _hits(_load_inc(world, tmp_path, nodes, chunks)) == {}
+    for lost in ("inc-c1", "inc-n1"):
+        _drop_vector(world, lost)
+    _source_node(world, "inc-c2")
+    _set_type(world, "inc-n2", "OntologyAxis")
+    _set_type(world, "inc-n3", "Document", "claim")
+    out = world.audit("inc")
+    assert _hits(out) == {"vector_missing": 1, "source_node_missing": 1, "node_type_unknown": 1, "node_space_differs": 1}
+    assert out["nodes_without_vector"] == {"Document": 1}
+    out = _load_inc(world, tmp_path, nodes, chunks)
+    assert (_hits(out), out["nodes_without_vector"]) == ({}, {})
+
+
+def test_a_wrong_space_only_in_the_properties_needs_a_changed_row(world, tmp_path):
+    """증분 적재는 열의 공간이 맞으면 같은 노드로 본다. 파일에서 그 노드의 속성을 바꾸면 공간도 함께 맞는다."""
+    _load_inc(world, tmp_path, [_inc("n1")], [])
+    world.run("graph", "UPDATE graph_nodes SET properties = json_set(properties, '$.space', 'claim') "
+                       "WHERE node_id = 'inc-n1'")
+    assert _hits(world.audit("inc")) == {"node_space_differs": 1}
+    assert _hits(_load_inc(world, tmp_path, [_inc("n1", note="new")], [])) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +386,15 @@ def _vector_text(w, node_id: str = f"{A}-src", text: str = "지운 글"):
     w.run("vec", f"UPDATE {VEC} SET document = ? WHERE node_id = ?", (text, node_id))
 
 
+def _drop_vector(w, node_id: str = f"{A}-src"):
+    w.run("vec", f"DELETE FROM {VEC} WHERE node_id = ?", (node_id,))
+
+
+def _source_node(w, source_id: str = f"{A}-src"):
+    w.run("docs", "UPDATE doc_sources SET metadata = json_set(metadata, '$.node_id', 'nowhere') "
+                  "WHERE source_id = ?", (source_id,))
+
+
 def _claim_without_evidence(w):
     w.open()
     w.call("ontology_add_node", space="claim", node_type="Claim", node_id=f"{A}-claim",
@@ -365,14 +415,6 @@ def _influences(**properties):
                to_id=f"{A}-e2", properties=properties, pack_id=A)
         w.close()
     return write
-
-
-def _registry_missing(w):
-    w.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (f"{A}-e3",))
-
-
-def _registry_type(w):
-    w.run("sql", "UPDATE ontology_nodes SET node_type = 'Topic' WHERE node_id = ?", (f"{A}-e3",))
 
 
 def _unregistered(w):
@@ -409,8 +451,10 @@ DEFECTS = {
     "vector_owner_differs": (_vector_owner, "fail", f"{A}-e3", {A, B}),
     "vector_orphan": (_vector_orphan, "fail", RAW, {A}),
     "vector_text_differs": (_vector_text, "fail", f"{A}-src", {A}),
-    "registry_missing": (_registry_missing, "warn", f"{A}-e3", {A}),
-    "registry_type_differs": (_registry_type, "warn", f"{A}-e3", {A}),
+    "vector_missing": (_drop_vector, "warn", f"{A}-src", {A}),
+    "source_node_missing": (_source_node, "warn", f"{A}-src", {A}),
+    "node_type_unknown": (lambda w: _set_type(w, f"{A}-e3", "OntologyAxis"), "warn", f"{A}-e3", {A}),
+    "node_space_differs": (lambda w: _set_type(w, f"{A}-e3", "Entity", "claim"), "warn", f"{A}-e3", {A}),
     "pack_unregistered": (_unregistered, "fail", A, {A}),
     "pack_partial": (_status("partial"), "fail", A, {A}),
     "pack_creating": (_status("creating"), "warn", A, {A}),
@@ -649,18 +693,17 @@ def test_dataset_node_that_is_not_a_title_anchor_needs_its_document(world, colum
     else:
         world.run("graph", "INSERT INTO graph_nodes(node_type, node_id, space_id, properties) SELECT node_type, "
                            "'other', space_id, properties FROM graph_nodes WHERE node_id = ?", (anchor_node_id(A),))
-    assert _hits(world.audit()) == {"document_missing": 1, "registry_missing": 1} == _hits(world.audit(A))
+    assert _hits(world.audit()) == {"document_missing": 1} == _hits(world.audit(A))
 
 
 def test_pack_result_holds_only_findings_of_that_pack(world):
     """두 팩에 걸친 id에서, 한 팩만의 어긋남과 상태는 다른 팩의 결과에 나오지 않는다."""
     _vector_owner(world)
-    _registry_missing(world)
     _status("partial")(world)
     _nan(world)
     assert _hits(world.audit(B, json_values=True)) == {"vector_owner_differs": 1}
     assert _hits(world.audit(A, json_values=True)) == {
-        "vector_owner_differs": 1, "registry_missing": 1, "pack_partial": 1, "json_not_standard": 1}
+        "vector_owner_differs": 1, "pack_partial": 1, "json_not_standard": 1}
 
 
 def test_deleted_vectors_are_not_read(world):
@@ -685,6 +728,138 @@ def test_whole_store_result_equals_each_pack_result(world):
     assert len(_hits(whole)) >= 8, whole
     for pack in (A, B):
         assert _hits(world.audit(pack, json_values=True)) == whole["packs_with_findings"][pack], pack
+
+
+# ---------------------------------------------------------------------------
+# 빈칸과 옛 유형(#1129)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("source_id", [f"{A}-src", RAW], ids=["with_node", "source_only"])
+def test_a_source_without_a_vector_is_counted_with_or_without_its_node(world, source_id):
+    _drop_vector(world, source_id)
+    for scope in (None, A):
+        out = world.audit(scope)
+        assert (out["gate"], _hits(out)) == ("warn", {"vector_missing": 1})
+        assert out["checks"]["vector_missing"]["samples"] == [source_id]
+        assert (out["counts"]["nodes_without_vector"], out["nodes_without_vector"]) == (0, {})
+    assert _hits(world.audit(B)) == {}
+
+
+@pytest.mark.parametrize("text", ["", " \n\t"])
+def test_a_blank_source_needs_no_vector(world, text):
+    _drop_vector(world, RAW)
+    world.run("docs", "UPDATE doc_sources SET text = ? WHERE source_id = ?", (text, RAW))
+    assert _hits(world.audit()) == {} == _hits(world.audit(A))
+
+
+def test_a_forked_source_without_a_vector_is_counted_apart(world):
+    """포크는 원본에 없는 벡터를 만들지 않는다. 원본은 경고이고 복사본은 수만 나온다."""
+    _drop_vector(world, f"{B}-src")
+    world.open()
+    fork = world.call("pack_fork", pack_id=B, title="fork")["pack_id"]
+    world.close()
+    out = world.audit(fork)
+    assert (_hits(out), out["counts"]["forked_sources_without_vector"]) == ({}, 1)
+    assert out["counts"]["nodes_without_vector"] == 0
+    original = world.audit(B)
+    assert (_hits(original), original["counts"]["forked_sources_without_vector"]) == ({"vector_missing": 1}, 0)
+    whole = world.audit()
+    assert (_hits(whole), whole["counts"]["forked_sources_without_vector"]) == ({"vector_missing": 1}, 1)
+
+
+def test_nodes_without_a_vector_are_counted_by_type(world):
+    """일부러 비운 노드와 쓰기가 실패한 노드를 가릴 수 없어 경고하지 않는다. 팩의 앵커는 세지 않는다."""
+    for node_id in (f"{A}-e1", f"{A}-e3", f"{B}-e0", anchor_node_id(A)):
+        _drop_vector(world, node_id)
+    for scope, count in ((None, 3), (A, 2), (B, 1)):
+        out = world.audit(scope)
+        assert (out["gate"], _hits(out)) == ("pass", {})
+        assert (out["counts"]["nodes_without_vector"], out["nodes_without_vector"]) == (count, {"Entity": count})
+
+
+def test_a_node_counts_only_for_its_own_pack(world):
+    """다른 팩의 문서가 남은 노드도 유형과 빈칸은 그래프의 소유 팩에서만 센다."""
+    _set_type(world, f"{A}-e3", "OntologyAxis")
+    _document_owner(world)
+    _drop_vector(world, f"{A}-e3")
+    for scope, types in ((None, {"OntologyAxis": 1}), (A, {"OntologyAxis": 1}), (B, {})):
+        out = world.audit(scope)
+        assert out["nodes_without_vector"] == types == out["checks"]["node_type_unknown"]["types"]
+        assert out["checks"]["document_owner_differs"]["count"] == 1
+
+
+def test_the_nodes_of_a_version_are_written_without_a_vector(single):
+    assert admin.install_apply(single.settings)["result"] == "installed"
+    single.admin.record(batch(law_item(body="body", chunks=["조각 하나"]), pack=A))
+    out = single.audit(A)
+    assert (_hits(out), out["nodes_without_vector"]) == ({}, {})
+    [(source_id,)] = single.run("sql", "SELECT source_id FROM content_sources WHERE role = 'body'")
+    _drop_vector(single, source_id)
+    assert _hits(single.audit(A)) == {"vector_missing": 1}
+
+
+@pytest.mark.parametrize("pointed, count", [
+    ("nowhere", 1), (f"{A}-e1", 0), (f"{B}-e1", 0), (RAW, 0), ("", 0), (None, 0), (7, 0), (["x"], 0), ([], 0), ({}, 0),
+    ("\ud800", 1)])
+def test_a_source_names_a_node_of_the_graph(world, pointed, count):
+    """검색은 원문의 ``node_id``를 노드 id로 보인다. 비었거나 저장 키와 같으면 저장 키를 보이는 것과 같다.
+
+    글이 아닌 값은 노드를 가리키지 않는다. UTF-8이 아닌 값도 진단을 멈추지 않는다.
+    """
+    world.run("docs", "UPDATE doc_sources SET metadata = json_set(metadata, '$.node_id', json(?)) WHERE source_id = ?",
+              (json.dumps(pointed), RAW))
+    for scope in (None, A):
+        assert _hits(world.audit(scope)) == ({"source_node_missing": 1} if count else {})
+    assert _hits(world.audit(B)) == {}
+
+
+def _set_type(world: World, node_id: str, node_type: str, space: str = "concept") -> None:
+    """그래프와 문서의 유형과 공간을 함께 바꾼다. 둘 사이는 어긋나지 않는다."""
+    world.run("graph", "UPDATE graph_nodes SET node_type = ?, space_id = ?, "
+                       "properties = json_set(properties, '$.space', ?) WHERE node_id = ?",
+              (node_type, space, space, node_id))
+    world.run("docs", "UPDATE doc_nodes SET node_type = ?, space = ? WHERE node_id = ?", (node_type, space, node_id))
+
+
+@pytest.mark.parametrize("node_type", ["OntologyAxis", "Component", "Disease"])
+def test_a_type_that_the_grammar_does_not_know_is_reported(world, monkeypatch, node_type):
+    """적재기가 바꿔 저장하는 옛 이름도 저장된 채로는 모르는 유형이다. 스키마 팩의 유형은 설치해야 안다."""
+    _set_type(world, f"{A}-e3", node_type)
+    out = world.audit(A)
+    assert _hits(out) == {"node_type_unknown": 1}
+    assert out["checks"]["node_type_unknown"]["types"] == {node_type: 1}
+    monkeypatch.setattr(audit, "installed_types", lambda: {node_type: {"space": "concept"}})
+    assert _hits(world.audit(A)) == {}
+    monkeypatch.setattr(audit, "installed_types", lambda: {node_type: {"space": "claim"}})
+    out = world.audit(A)
+    assert _hits(out) == {"node_space_differs": 1}
+    assert out["checks"]["node_space_differs"]["spaces"] == [
+        {"node_type": node_type, "space": "concept", "expected": "claim", "count": 1}]
+
+
+@pytest.mark.parametrize("column, given, count", [
+    ("concept", "claim", 1), ("claim", "concept", 0), ("claim", None, 1), (None, None, 0), ("claim", 5, 1)])
+def test_the_space_of_a_node_is_read_like_everywhere_else(world, column, given, count):
+    """속성의 공간이 이름이면 열보다 먼저다. 공간이 없으면 유형의 공간으로 읽으므로 어긋나지 않는다."""
+    world.run("graph", "UPDATE graph_nodes SET space_id = ?, properties = json_set(properties, '$.space', json(?)) "
+                       "WHERE node_id = ?", (column, json.dumps(given), f"{A}-e3"))
+    assert world.audit(A)["checks"]["node_space_differs"]["count"] == count
+
+
+def test_the_names_of_unknown_types_are_limited_and_the_count_is_not(world):
+    raw = json.dumps({"pack_id": A})
+    conn = admin._connect_write(world.path("graph"))
+    try:
+        conn.executemany("INSERT INTO graph_nodes(node_type, node_id, space_id, properties) VALUES (?, ?, 'concept', ?)",
+                         [(f"Old{i}", f"old-{i}-{n}", raw) for i in range(50) for n in range(1 + (i == 49))])
+    finally:
+        conn.close()
+    out = world.audit(A)
+    check = out["checks"]["node_type_unknown"]
+    assert check["count"] == 51 and len(check["types"]) == 40
+    assert next(iter(check["types"].items())) == ("Old49", 2)
+    assert out["counts"]["nodes_without_vector"] == 51 and len(out["nodes_without_vector"]) == 40
 
 
 # ---------------------------------------------------------------------------
@@ -848,6 +1023,27 @@ def test_one_pack_does_not_read_the_rows_of_other_packs(world, monkeypatch):
     assert grown > before + 3000, "양성 대조군: 커진 팩의 진단은 그만큼 읽는다"
 
 
+@pytest.mark.parametrize("metadata", [{"pack_id": B}, {"source": B}, {"source": "report.pdf"}])
+def test_the_text_of_a_source_of_another_pack_is_not_read(world, monkeypatch, metadata):
+    """두 팩이 같은 id를 쓰면 한 팩의 진단은 다른 팩의 원문에서 소유 팩만 읽는다."""
+    text, seen = "beta-only-text", []
+    world.run("docs", "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES (?, ?, ?, '')",
+              (f"{A}-e3", text, json.dumps(metadata | {"node_id": "nowhere"})))
+    real = admin.connect_read
+
+    def connect_read(path: Path, *, immutable: bool):
+        conn = real(path, immutable=immutable)
+        conn.text_factory = lambda raw: seen.append(raw.decode()) or seen[-1]
+        return conn
+
+    whole = world.audit()["packs_with_findings"]
+    monkeypatch.setattr(admin, "connect_read", connect_read)
+    assert _hits(world.audit(A)) == whole[A] == {"source_owner_differs": 1}
+    assert text not in seen
+    world.audit()
+    assert text in seen, "양성 대조군: 전체 진단은 읽는다"
+
+
 def test_the_fallback_rows_of_other_packs_are_not_read(world, monkeypatch):
     """팩 태그가 없고 ``source``가 다른 팩인 원문이 늘어도 한 팩의 진단은 그대로다(#975)."""
     many = ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) "
@@ -891,23 +1087,27 @@ def test_tables_without_a_pack_index_are_scanned_once(world, monkeypatch, json_v
 
 
 def test_memory_does_not_follow_the_number_of_ids(world):
-    """원문만 있는 id를 크게 늘려도 진단이 쥐는 메모리는 묶음의 크기에 머문다."""
+    """원문만 있는 id와 벡터가 없는 노드를 크게 늘려도 진단이 쥐는 메모리는 묶음의 크기에 머문다."""
     import tracemalloc
 
-    def peak(scope: str | None) -> int:
+    def peak(scope: str | None, hits: dict[str, int]) -> int:
         tracemalloc.start()
         try:
-            assert _hits(world.audit(scope)) == {}
+            assert _hits(world.audit(scope)) == hits
             return tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
 
-    before = {scope: peak(scope) for scope in (None, B)}
+    before = {scope: peak(scope, {}) for scope in (None, B)}
     world.run("docs", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000) "
                       "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) "
-                      "SELECT 'many-' || i, 'x', json_object('pack_id', 'beta'), '' FROM n")
+                      "SELECT 'many-' || i, 'x', json_object('pack_id', 'beta', 'node_id', 'gone-' || i), '' FROM n")
+    world.run("graph", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000) "
+                       "INSERT INTO graph_nodes(node_type, node_id, space_id, properties) "
+                       "SELECT 'Entity', 'bare-' || i, 'concept', json_object('pack_id', 'beta') FROM n")
+    hits = dict.fromkeys(("document_missing", "vector_missing", "source_node_missing"), 30_000)
     for scope, small in before.items():
-        assert peak(scope) < small + 2_000_000, scope  # id 하나에 약 130바이트를 쥐면 4 MB 가까이 는다
+        assert peak(scope, hits) < small + 2_000_000, scope  # id 하나에 약 130바이트를 쥐면 4 MB 가까이 는다
 
 
 def test_missing_pack_index_scans_once_and_says_so(world):
@@ -938,7 +1138,7 @@ def test_cli_exit_codes_and_output(world):
     ok = _cli(world, "--all")
     assert ok.exit_code == 0, ok.output
     assert json.loads(ok.stdout)["gate"] == "pass"
-    _registry_missing(world)
+    _edge_owner(world)
     assert _cli(world, A).exit_code == 0
     _document_missing(world)
     bad = _cli(world, A)
@@ -979,8 +1179,12 @@ def test_vector_table_name_ignores_case(world):
 
 
 def test_output_holds_no_body_and_no_property_value(world):
-    for inject in (_edge_missing, _document_type, _vector_orphan, _nan):
+    for inject in (_edge_missing, _document_type, _vector_orphan, _nan, _source_node):
         inject(world)
+    _set_type(world, f"{A}-e0", "OntologyAxis")
+    _set_type(world, f"{A}-e1", "Entity", SECRET)
+    spaces = world.audit(A)["checks"]["node_space_differs"]["spaces"]
+    assert spaces == [{"node_type": "Entity", "space": None, "expected": "concept", "count": 1}]
     for args in (("--all", "--json-values"), (A, "--json-values")):
         result = _cli(world, *args)
         assert result.exit_code == 1
@@ -1031,4 +1235,10 @@ def test_other_vector_backend_skips_only_the_vector_checks(tmp_path, monkeypatch
     out = audit.audit_packs(settings, A)
     assert out["gate"] == "pass" and "vectors" not in out["counts"]
     assert {"name": "vectors", "reason": "backend_not_supported"} in out["not_checked"]
-    assert not {"vector_orphan", "vector_owner_differs", "vector_text_differs"} & set(out["checks"])
+    assert not set(audit._VECTOR_CHECKS) & set(out["checks"])
+    # 벡터를 읽지 못하면 빈칸의 수를 0으로 적지 않는다.
+    assert "nodes_without_vector" not in out and not {
+        "nodes_without_vector", "forked_sources_without_vector"} & set(out["counts"])
+    _source_node(world)
+    _set_type(world, f"{A}-e3", "OntologyAxis")
+    assert _hits(audit.audit_packs(settings, A)) == {"source_node_missing": 1, "node_type_unknown": 1}

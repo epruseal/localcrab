@@ -981,12 +981,12 @@ def ensure_anchor(
     **Only the graph leg decides success.** The optional doc and vector legs
     are reported in ``stores`` and never make this call fail. That is a
     weaker bar than ``pack.fork``'s ``_fork_leg_ok("anchor")``, which
-    requires all four legs, and the difference is deliberate: fork's
+    requires all three legs, and the difference is deliberate: fork's
     preflight has already established that every store is available before
     it writes, so a failing leg there means something broke mid-call and the
     half-built pack is better demoted. This function repairs a pack that is
     already ``ready``, under whatever deployment shape it finds. Demanding
-    all four legs would make a pack permanently unrepairable whenever the
+    all three legs would make a pack permanently unrepairable whenever the
     vector store is down, and restoring the graph anchor is strictly better
     than restoring nothing. Nothing is promoted either way -- this call
     never touches the registry row's status.

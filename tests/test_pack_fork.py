@@ -2178,36 +2178,9 @@ class TestNodeWriterLegFailures:
         assert out["status"] == "partial", out
         assert out["copied"]["nodes"] == 0, out
 
-    def test_t36_node_sql_leg_failure_demotes_to_partial(self, stack, monkeypatch):
-        """T36 (sql leg, second case): same as above but the fork-copy
-        node write's SQL leg fails instead. Reverse-mutation:
-        `_fork_leg_ok`'s `kind == 'node'` branch's `_leg_ok(stores.get
-        ('sql'))` conjunct was replaced with `True` -- `status` stayed
-        'ok' and `copied.nodes` became nonzero despite the injected sql
-        failure."""
-        src = _seed_pack(stack, ALICE, "src-t36sql", node_count=3, with_edge=False, with_source=False)
-
-        real_add_node = type(stack["builder"]).add_node
-
-        def _fake_add_node(self, space, node_type, node_id, properties=None, *, pack_id, **kw):
-            if kw.get("fork_copy"):
-                return {
-                    "stores": {
-                        "graph": "ok", "docs": "ok (id=x)",
-                        "sql": "error: injected sql failure", "vector": "skipped (raw copy)",
-                    }
-                }
-            return real_add_node(self, space, node_type, node_id, properties, pack_id=pack_id, **kw)
-
-        monkeypatch.setattr(type(stack["builder"]), "add_node", _fake_add_node, raising=True)
-
-        out = _fork(stack, principal=ALICE, src_pack_id=src)
-        assert out["status"] == "partial", out
-        assert out["copied"]["nodes"] == 0, out
-
 
 # ---------------------------------------------------------------------------
-# T43 -- the anchor write requires ALL FOUR legs to positively succeed
+# T43 -- the anchor write requires ALL THREE legs to positively succeed
 # (unlike node/source, the anchor's vector leg is real, not skipped).
 # ---------------------------------------------------------------------------
 
@@ -2215,7 +2188,7 @@ class TestNodeWriterLegFailures:
 class TestAnchorWriterLegFailures:
     def test_t43_anchor_docs_leg_failure_demotes_to_partial(self, stack, monkeypatch):
         """T43 (design §8 T43, §6-3 kind='anchor' docs leg, §12-6): unlike
-        the node/source legs, the anchor write requires ALL FOUR legs
+        the node/source legs, the anchor write requires ALL THREE legs
         (including vector) to positively succeed --
         `_fork_leg_ok(kind='anchor')` demotes to `partial` immediately if
         the docs leg fails, before any node/edge/source/vector write is
@@ -2277,40 +2250,6 @@ class TestAnchorWriterLegFailures:
         assert out["status"] == "partial", out
         assert out["error"] == "anchor write did not confirm across all stores", out
         assert out["copied"]["nodes"] == 0, out
-
-
-# ---------------------------------------------------------------------------
-# T49 -- an edge write whose graph leg succeeds but sql leg fails is still
-# a Tier 2 failure (the docs/audit leg is deliberately excluded from this
-# check -- design §6-3 only names graph+sql for edges).
-# ---------------------------------------------------------------------------
-
-
-class TestEdgeSqlLegFailure:
-    def test_t49_edge_sql_leg_failure_demotes_to_partial(self, stack, monkeypatch):
-        """T49 (design §8 T49, §6-3 kind='edge' sql leg, §12-6): an edge
-        write whose GRAPH leg succeeds but whose SQL leg fails must still
-        be caught -- `_fork_leg_ok(kind='edge')` requires BOTH `graph ==
-        'ok'` and a positive sql leg (T29 already covers the graph-leg
-        failure axis; this pins the sql-leg axis specifically).
-        Reverse-mutation: `_fork_leg_ok`'s `kind == 'edge'` branch's
-        `_leg_ok(stores.get('sql'))` conjunct was replaced with `True` --
-        `status` stayed 'ok' and `copied.edges` became 1 despite the
-        injected sql failure."""
-        src = _seed_pack(stack, ALICE, "src-t49", node_count=2, with_edge=True, with_source=False)
-
-        real_add_edge = type(stack["builder"]).add_edge
-
-        def _fake_add_edge(self, from_space, from_id, relation, to_space, to_id, **kw):
-            if kw.get("fork_copy"):
-                return {"stores": {"graph": "ok", "sql": "error: injected sql failure"}}
-            return real_add_edge(self, from_space, from_id, relation, to_space, to_id, **kw)
-
-        monkeypatch.setattr(type(stack["builder"]), "add_edge", _fake_add_edge, raising=True)
-
-        out = _fork(stack, principal=ALICE, src_pack_id=src)
-        assert out["status"] == "partial", out
-        assert out["copied"]["edges"] == 0, out
 
 
 # ---------------------------------------------------------------------------
@@ -2578,7 +2517,7 @@ class TestToolRegistration:
 # ---------------------------------------------------------------------------
 # T75-T85 -- the id LENGTH contract (design §13, §13-8, §13-9).
 #
-# The registry's node_id / edge-endpoint columns are VARCHAR(256). Two things
+# A node id has at most 256 characters (NODE_ID_COLUMN_LIMIT, #1209). Two things
 # push ids at that limit, and this PR introduced both:
 #   - the destination anchor's `dataset:` prefix (covered by the budget, see
 #     T26/T50/T74 above);
@@ -2970,7 +2909,7 @@ class TestRemappedIdLengthRejection:
 
         from opencrab.stores.sql_store import _TABLES_SQL
 
-        # The two tables builder.register_node / register_edge write through.
+        # The two registry tables. Nothing writes them now (#635), but an older version does.
         wanted = {
             "ontology_nodes": {"node_id"},
             "ontology_edges": {"from_id", "to_id"},

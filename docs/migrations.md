@@ -29,6 +29,7 @@
 23. [새 설치의 단일 파일](#23-새-설치의-단일-파일)
 24. [원문과 노드가 같은 id를 쓰는 벡터](#24-원문과-노드가-같은-id를-쓰는-벡터)
 25. [있는 폴더를 그 자리에서 단일 파일로](#25-있는-폴더를-그-자리에서-단일-파일로)
+26. [옛 감사 행의 정리](#26-옛-감사-행의-정리)
 
 ## 1. 버전 규칙
 
@@ -102,6 +103,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 들어오는 엣지 색인 | 그래프 저장소의 선택 색인 하나. 운영자의 명령이 만들고 지운다 | 18 |
 | 덜 갖춰진 데이터 폴더의 거부 | 없음. 다섯 파일 배치에서 사용자나 저장소 파일이 없는 폴더로 시작하지 않는다 | 19 |
 | 스키마 팩의 설치 자리 | 설치한 유형의 YAML 파일. 데이터 폴더의 `schemas/types/`에 다시 설치한다 | 20 |
+| 옛 감사 행의 정리 | 감사 기록의 행. 운영자의 명령이 지운다. 배치는 그대로다 | 26 |
 
 모든 절차는 이 틀을 따른다. 틀에 없는 항목은 각 절에서 따로 적는다.
 
@@ -596,6 +598,9 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 파이썬 설정 값 | `get_settings().storage_mode`의 `local` | `sqlite`. `settings.is_local`은 그대로다 |
 | 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
 | 파이썬 인자와 함수 | `ImpactEngine(sql=)`, `SQLStore`의 `save_impact`, `get_impacts`, `save_simulation` | `ImpactEngine(graph)`. 분석은 저장하지 않는다(#1072) |
+| 응답 값 | 노드, 엣지와 원문을 쓴 답의 `stores.sql`이 내던 `ok`와 실패 상태 | `skipped (registry not written)` 하나. 노드와 엣지가 저장됐는지는 `stores.graph`로, 원문은 `stores.documents`로 본다. 노드와 엣지의 등록부에 쓰지 않는다([까닭](./pack-contract-layer.md#노드와-엣지의-등록부에는-쓰지-않는다-635)). 표와 이미 있는 행은 지우지 않는다 |
+| 응답 키 | `packs audit`의 `registry_missing`, `registry_type_differs` | 없음. 등록부를 보지 않는다(#635) |
+| 응답 값 | `packs audit`의 `not_checked`에 있던 `vector_presence` | 없음. 검사 `vector_missing`과 `nodes_without_vector`의 수가 대신한다(#1129) |
 | 응답 키 | `ontology_lever_simulate`의 `confidence` | 없음. 준 크기만으로 만든 수였고 근거가 없었다(#1072) |
 | 응답 키 | `ontology_manifest`, `GET /api/manifest`, `opencrab manifest --json-output`의 `rebac`. `opencrab manifest`가 그리던 ReBAC 칸 | 없음. 이 설정을 적용하던 입구가 없었다(#1083). 읽을 수 있는 팩은 준비가 끝난(`ready`) 팩 가운데 자기 것과 공개된 것이다 |
 | 파이썬 모듈 | `opencrab.ontology`의 `rebac`, `identity`, `canonicalize`. `opencrab.execution`의 `approvals`, `workflow`, `action_registry`. `opencrab.grammar.glossary`. `SQLStore`의 정책 함수와 `HybridQuery.query(subject_id=)` | 없음. 제품이 부르지 않던 코드다(#1083). 이미 있는 표와 행은 지우지 않는다. `rebac_policies` 표는 새 저장소에도 계속 만든다 |
@@ -927,7 +932,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 | 저장소 루트를 작업 폴더로 띄우고 그 폴더의 `.env`를 쓴다 | 없다. 단, 아래의 두 줄에 해당하는 값이 있는지 본다 |
 | 다른 폴더에서 띄우면서 저장소 루트의 `.env`에 기댄다 | 그 파일의 경로를 `LOCALCRAB_ENV_FILE`에 적거나, 값을 표준 환경 파일이나 서비스의 환경변수로 옮긴다 |
 | `apps/.env`를 쓴다 | 값을 위의 세 곳 가운데 하나로 옮긴다. 이 파일은 더는 읽지 않는다 |
-| `.env`에 `EMBED_WINDOW_CHARS`, `OPENCRAB_AUTO_PACK_MIN_SCORE`, `OPENCRAB_BM25_*`, `OPENCRAB_BACKUP_LOCK_TIMEOUT`처럼 코드가 환경변수로만 읽는 값을 적었다 | 서비스의 환경변수로 옮긴다. `.env`에 적으면 CLI처럼 듣지 않고, 경고 없이 기본값을 쓴다 |
+| `.env`에 `EMBED_WINDOW_CHARS`, `OPENCRAB_BM25_*`, `OPENCRAB_BACKUP_LOCK_TIMEOUT`처럼 코드가 환경변수로만 읽는 값을 적었다 | 서비스의 환경변수로 옮긴다. `.env`에 적으면 CLI처럼 듣지 않고, 경고 없이 기본값을 쓴다 |
 
 - `LOG_LEVEL`, `OPENCRAB_TIER`, `OPENCRAB_CORS_ORIGINS`, `PORT`는 이름과 기본값이 그대로다. 이제 표준 환경 파일에 적어도 REST 앱에 듣는다. 전에 그 파일에 적어 두고 듣지 않던 값이 있으면 시작하기 전에 확인한다.
 - 폐지한 공유 비밀(`OPENCRAB_API_KEY`, `LOCALCRAB_MCP_TOKEN`, `LOCALCRAB_MCP_TOKEN_FILE`)이 `.env`에만 남아 있으면 REST 앱도 이제 시작한다. 이 값은 어디에도 쓰이지 않으므로 지운다. 환경변수에 있으면 지금처럼 시작을 거부한다.
@@ -941,7 +946,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 팩 파일의 `evidence`/`TextUnit` 노드를 전에는 적재기가 `concept`/`Topic`으로 저장하고 그 노드의 근거 엣지를 버렸다(#1140). 이제 근거로 저장한다. MCP나 REST로 쓴 노드는 처음부터 근거였으므로 할 일이 없다.
 
 - 대상은 파일에 그런 노드가 있는 팩이다. 저장된 노드는 유형이 `Topic`이고 `original_type`이 `TextUnit`이다. 파일에 `concept`/`TextUnit`이라고 적은 노드도 이렇게 남으며 그 노드는 바뀌지 않는다.
-- 같은 원본을 **증분으로** 적재한다. 노드의 유형과 공간, 노드 문서, 등록부 행과 벡터가 함께 바뀌고 버려졌던 엣지가 저장된다. 옛 공간의 노드 문서와 등록부 행은 지운다. 전량 적재는 저장된 노드의 유형을 바꾸지 못한다.
+- 같은 원본을 **증분으로** 적재한다. 노드의 유형과 공간, 노드 문서와 벡터가 함께 바뀌고 버려졌던 엣지가 저장된다. 옛 공간의 노드 문서와 등록부 행은 지운다. 전량 적재는 저장된 노드의 유형을 바꾸지 못한다.
 - 파일에 그 노드가 더는 없으면 다시 적재해도 바뀌지 않는다. 증분 적재의 마감은 파일에 없는 노드를 지울 후보로 본다. `packs audit`은 이런 노드를 알리지 않는다. 저장된 유형과 공간이 서로 맞기 때문이다. `original_type`으로 찾는다.
 - 노드가 개념일 때만 문법에 맞던 엣지는 이제 저장되지 않고 요약에 문법 위반으로 나온다. 문서에서 이 노드로 가는 `ABOUT`이나 이 노드에서 개념으로 가는 `RELATED_TO`가 그렇다. 전에 저장된 엣지는, 라벨이 다른 관계 이름으로 풀리게 되면(`ABOUT`, `DESCRIBES`, `PART_OF`, `DEPENDS_ON`, `DEFINES`, `TARGETS` 등) 마감이 지우고, 이름이 그대로이면(`RELATED_TO`, 문서의 `MENTIONS`) 문법에 맞지 않은 채 남아 `packs audit`의 `edge_not_in_grammar`에 나온다. 적재 전에 `predict_grammar_fit`이 이런 행을 센다. 근거에 맞는 라벨로 파일을 고치고 적재한다.
 - 노드와 id가 같은 청크가 있으면 노드의 벡터 대신 그 청크의 벡터를 쓴다. 청크의 `metadata.space`가 파일이나 저장소에 `concept`으로 적혀 있으면 청크는 그대로 남는다. `scripts/backfill_space.py`가 옛 청크에 적은 값이 그럴 수 있다. 파일에서 그 청크의 `metadata.space`를 `evidence`로 적고 증분 적재한다.
@@ -1021,3 +1026,63 @@ opencrab storage import --undo --apply
 - 다섯 파일을 연 프로세스가 돌고 있을 때 가져오기가 끝나면, 2.0.0 뒤의 코드는 다음 연결에서 거부한다. 그 프로세스를 다시 시작한다.
 
 재현 명령: `pytest tests/test_issue973_import.py -q`.
+
+## 26. 옛 감사 행의 정리
+
+#1197 앞의 적재는 노드와 엣지마다 감사 행(`node_upsert`, `edge_upsert`)을 남겼다. 지금 적재는 [호출마다 두 줄](./pack-contract-layer.md#적재의-감사-기록-1197)만 남기지만 옛 행은 그대로 있다. 이 명령은 그 두 종류의 행만 시각으로 골라 지운다. 도구와 REST가 노드와 엣지마다 남긴 행도 같은 종류이므로 함께 지운다.
+
+```bash
+opencrab packs prune-audit --before 2026-12-01           # 지울 수와 비게 될 크기. 아무것도 바꾸지 않는다
+opencrab packs prune-audit --before 2026-12-01 --apply   # 지운다
+```
+
+서비스와 같은 환경 변수로 실행한다. 다섯 파일, 단일 파일, PostgreSQL에서 같다. `--before`는 ISO 8601 날짜나 시각이고 시간대가 없으면 UTC다. 그 시각의 행과 그 뒤의 행은 남는다. 미래의 시각은 거부한다. 도는 동안 더 앞선 시각으로 들어온 행은 남을 수 있다. 다시 실행하면 지운다. SQLite에서는 제품이 쓰는 UTC 표기(`2026-12-01T00:00:00+00:00`)의 행만 고른다. 다른 도구가 넣은 다른 표기의 행은 수에도 들지 않고 남는다.
+
+- **지운 행은 되돌릴 수 없다.** `--apply` 전에 [백업](./live-backup.md)을 만든다. 되돌리는 길은 그 백업의 복원뿐이고, 복원하면 백업 뒤의 다른 쓰기도 사라진다.
+- 지우지 않는 것: `query`, `api_meter`, `ingest`, `pack_load_start`, `pack_load_end`와 그 밖의 모든 이벤트. 이 명령으로 고를 수도 없다. 그래서 `GET /api/usage`의 `queries`와 사용량은 그대로다. `recent_activity`는 최신 여덟 건이므로 지운 행이 그 안에 있었으면 더 앞선 다른 기록이 올라온다. `collection_stats`의 `audit_log`는 준다.
+- 정지 범위: 없다. 서비스가 돌고 있어도 된다. 1,000행마다 커밋하고, SQLite에서는 `write.lock`을 그동안만 쥐었다가 0.15초를 쉰다. 지울 행을 찾는 읽기는 잠금 밖에서 한다. PostgreSQL에는 이 잠금이 없고 묶음마다 트랜잭션 하나다. [백업](./live-backup.md)이나 적재처럼 `write.lock`을 오래 쥐는 작업이 있으면 `WRITE_LOCK_TIMEOUT`까지 기다리고, 넘으면 종료 코드 1로 끝난다.
+- 끊겼을 때: 커밋한 묶음까지 지워져 있다. 같은 명령을 다시 실행하면 남은 행부터 지운다. 오류나 Ctrl-C로 끝나면 그때까지 지운 수를 `deleted`에 낸다. 커밋과 셈 사이에 끊긴 한 묶음은 빠질 수 있다. 정확한 수나 강제로 종료한 뒤의 상태는 `--apply` 없이 실행한 결과의 남은 수로 본다.
+- 크기: `approx_bytes`는 행과 색인(`event_id`의 키, `idx_audit_ts`, 있으면 `idx_audit_subject`)의 항목으로 어림한 값이다. SQLite에서는 묶음마다 지운 쪽이 WAL에도 쓰인다. 옛 키는 무작위라서 한 묶음이 키 색인의 여러 쪽을 고친다. 그래서 지우는 동안 쓰는 양은 비는 크기의 여러 배이고, 행이 많을수록 배수가 커진다. WAL은 체크포인트가 다시 쓰지만, 다른 연결이 읽기를 오래 열어 두면 그동안 계속 커진다.
+- 계획은 감사 기록을 한 번 훑는다. 행이 많으면 오래 걸리고, 이 읽기도 그동안 WAL을 비우지 못하게 한다. DB의 내용은 바꾸지 않지만 SQLite의 `-wal`과 `-shm` 파일은 생길 수 있다.
+- 명령은 감사 표만 연다. 없는 표나 색인을 만들지 않는다. 감사 표에 트리거가 있으면 다른 행을 함께 지울 수 있으므로 거부한다. 제품은 그런 트리거를 만들지 않는다.
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | 끝났다. `--apply`가 없으면 계획을 냈다는 뜻이다 |
+| 1 | 저장소가 없거나 단일 파일의 결속이 어긋났다. 감사 표에 트리거가 있다. 도중에 실패했다. 출력의 `error`가 까닭이다 |
+| 2 | `--before`를 읽을 수 없다. 감사 표가 없다. 단일 파일이나 `POSTGRES_URL`의 설정이 배치와 맞지 않는다 |
+
+### 파일은 줄지 않는다
+
+지운 자리는 빈 쪽으로 남고 다음 쓰기가 다시 쓴다. 그래서 파일은 그대로이고 한동안 더 커지지 않는다. 대부분은 이것으로 충분하다. 명령은 `VACUUM`을 실행하지 않는다. 파일을 줄이려면 직접 한다.
+
+- 사전 조건: 백업이 있다. 그 파일의 크기의 두 배까지 디스크가 더 든다. 새 사본을 임시 폴더에 만들고 WAL에 다시 쓰기 때문이다.
+- 정지 범위: 저장소를 여는 서비스, 작업자, 타이머와 CLI를 모두 멈춘다.
+- 명령: 다섯 파일이면 `doc_store.db`, 단일 파일이면 `single.db`다.
+
+```bash
+sqlite3 <데이터 폴더>/doc_store.db 'VACUUM;'
+```
+
+- 검증: `PRAGMA integrity_check`가 `ok`이고, 서비스를 시작한 뒤 `opencrab packs audit --all`의 판정과 벡터 질의의 결과가 앞과 같다. 단일 파일에는 벡터 표가 함께 있다. sqlite-vec은 청크 표의 행 번호에 기대고, SQLite의 문서는 `INTEGER PRIMARY KEY`가 없는 표의 행 번호가 `VACUUM` 뒤에도 같다고 약속하지 않는다. SQLite 3.53.1과 sqlite-vec 0.1.9에서는 번호와 검색 결과가 같았다. 다르면 백업을 복원한다.
+- 단일 파일에서는 `schema_version`이 바뀌어 [16절](#16-문서-저장소의-선택-색인)의 캐시를 다시 만들고 FTS 인증이 무효가 된다.
+- PostgreSQL은 autovacuum이 지운 자리를 다시 쓸 수 있게 한다. 파일을 줄이는 `VACUUM FULL audit_log`는 끝날 때까지 그 표의 읽기와 쓰기를 막는다.
+
+재현 명령: `pytest tests/test_issue1197_prune_audit.py -q`.
+
+## 27. `auto_pack`의 뜻과 기본값
+
+**팩을 정하지 않은 질의는 이제 `auto_pack`이 켜진다.** MCP, REST, CLI에서 같다. 결과의 순서가 달라지고, 한 번 더 찾으므로 더 걸린다. 앞의 결과를 원하면 `auto_pack=false`나 `--no-auto-pack`으로 끈다. `pack_ids`나 `pack_family`를 준 질의는 그대로다.
+
+`auto_pack`(CLI는 `--auto-pack`)은 고른 팩 하나에서만 찾았다. 틀리게 고르면 다른 팩에 있는 답이 나오지 않았다. 이제 읽을 수 있는 모든 팩에서 찾고, 첫 결과들이 몰린 팩에서 한 번 더 찾아 두 순위를 번갈아 싣는다([앞세운 팩](./ARCHITECTURE.md), #1205). 저장된 자료와 스키마는 그대로다. 되돌리려면 앞의 코드로 돌아간다. `auto_pack`을 끈 질의의 결과는 달라지지 않는다.
+
+| 달라진 것 | 할 일 |
+|---|---|
+| 결과에 다른 팩의 글도 있다 | 한 팩의 글만 원하면 `pack_ids`를 준다 |
+| 팩을 골랐을 때 `pack_filter.pack_ids`가 팩의 목록이 아니라 `null`이다. 팩을 정하지 않은 REST와 CLI의 질의도 그렇다. `pack_count`, `scope: "all_readable"`, `preferred_pack`이 함께 있다 | 고른 팩은 `preferred_pack`이나 `selected_packs`에서 읽는다 |
+| `selected_packs[i].matched`가 없고, `score`는 고른 팩이 얻은 표의 몫(0에서 1)이다 | 낱말 점수에 기대던 문턱을 없앤다 |
+| `auto_pack could not select a pack ...`, `auto_pack content probe ...` 경고가 없다 | 없다. 결과가 있으면 늘 팩을 고른다 |
+| `OPENCRAB_AUTO_PACK_MIN_SCORE`를 읽지 않는다 | 서비스의 환경 변수에서 지운다. 남겨 두어도 해가 없다 |
+| 찾는 일이 두 번이다. 임베딩은 한 번이다 | 시간이 중요하면 끈다 |
+
+재현 명령: `pytest tests/test_issue1205_preferred_pack.py tests/test_issue1205_query_entries.py -q`.

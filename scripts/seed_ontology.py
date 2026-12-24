@@ -335,6 +335,8 @@ def seed(pack_id: str | None = None) -> int:
             summary.add_column("Table")
             summary.add_column("Rows", justify="right")
             for table, count in counts.items():
+                if table.startswith("ontology_"):  # 노드와 엣지의 등록부에는 쓰지 않는다(#635).
+                    continue
                 summary.add_row(table, str(count))
             console.print(summary)
 

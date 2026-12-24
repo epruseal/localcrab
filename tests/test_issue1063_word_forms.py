@@ -7,7 +7,6 @@ import sqlite3
 import pytest
 
 from opencrab.ontology.bm25 import BM25Index
-from opencrab.ontology.pack_registry import _accumulate, _best_pack, _read_question
 from opencrab.ontology.text_cues import question_words, word_forms
 from opencrab.stores import _source_fts_rank as frank
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
@@ -292,44 +291,3 @@ def test_a_question_with_many_names_fits_in_one_search(store):
     store._fts_read_conn().setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 40)
     hits, _warnings = store.node_bm25_search("해고 " + " ".join(f"word{i}" for i in range(60)), pack_ids=["p"], limit=5)
     assert [h["node_id"] for h in hits] == ["n"]
-
-
-def test_the_pack_choice_drops_an_asking_word_with_a_particle():
-    assert "언제부터" not in _read_question("언제부터 해고가 되는가").words
-
-
-@pytest.mark.parametrize("asked", ["해고를 GLIMMER", "해고 GLIMMER에서", "해고는 GLIMMER의"])
-def test_the_pack_choice_counts_every_form(asked):
-    found = {}
-    hits = [{"pack_id": "p", "text": "해고의 근거와 GLIMMER가 있다", "score": 1.0}]
-    _accumulate(_read_question(asked), "p", hits, [], found, set())
-    assert [len(words) for words in found["p"]] == [2]
-
-
-def _chosen(question, texts):
-    """The pack that the content probe chooses. ``texts`` maps a pack to its hits."""
-    asked, found = _read_question(question), {}
-    for pack, hits in texts.items():
-        _accumulate(asked, pack, [{"pack_id": pack, "text": text, "score": score} for text, score in hits], [], found, set())
-    best = _best_pack(found, 40, set())
-    return best and best[0]
-
-
-@pytest.mark.parametrize("question, right, wrong", [
-    ("마이크로 가공", "마이크로 드릴 장비 목록", "마이크를 켠다"), ("고양이 키우기", "고양이 사료", "고양은 넓다"),
-])
-def test_the_pack_choice_prefers_the_word_as_the_question_writes_it(question, right, wrong):
-    """조사로 읽은 끝이 낱말의 일부일 수 있다. 짧은 문서의 높은 점수가 이기지 않는다."""
-    assert _chosen(question, {"right": [(right, 0.2)], "wrong": [(wrong, 4.2)]}) == "right"
-
-
-def test_a_name_with_a_particle_is_written_as_asked():
-    assert _chosen("GLIMMER 해고", {"a": [("GLIMMER를 켠다", 2.0)], "b": [("GLIMMER 설명", 1.0)]}) == "a"
-
-
-def test_the_pack_choice_does_not_follow_the_order_of_the_question():
-    """묶음이 겹치는 낱말은 한 몫이다."""
-    texts = {"road": [("고속도로에서 달린다", 2.0)], "both": [("고속도 열차 고속도로", 1.0)], "bus": [("버스 요금", 0.0)]}
-    for question in ("고속도로 고속도로에서", "고속도로에서 고속도로"):
-        assert len(set(_read_question(question).words.values())) == 1
-        assert _chosen(question, texts) == "road"

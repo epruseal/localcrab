@@ -170,7 +170,6 @@ def _write_plain(world: World, owner: str, n: int, rng: np.random.Generator) -> 
                 props = {"pack_id": PACK, "owner_id": owner, "name": node, "summary": text}
                 world.graph.upsert_node("Document", node, props, "resource")
                 world.docs.upsert_node_doc("resource", "Document", node, props)
-                world.sql.register_node("resource", "Document", node)
                 meta = {"pack_id": PACK, "space": "resource", "node_id": node}
                 world.docs.upsert_source(f"doc:{i}", text, dict(meta))
                 texts.append(text)

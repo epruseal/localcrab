@@ -668,6 +668,8 @@ def _deletion_setup(env, monkeypatch, site):
     env.run(*_FIRST, env.d / "initial")
     if site == "node_space":
         _seed_write(env, lambda: env.docs.upsert_node_doc("concept", "Document", "n1", {"pack_id": PACK}))
+    if site == "node_old_doc":  # 등록부에 쓰던 판(#635)이 남긴 행
+        _seed_write(env, lambda: env.sql.register_node("resource", "Document", "n1"))
     with principal_scope(env.principal):
         state = pack_load.live_pack_state(PACK, env.graph, env.docs, env.vec)
     if site.startswith("node_"):
@@ -1035,8 +1037,7 @@ def test_builder_and_chunk_writes_follow_real_authorization(tmp_path, monkeypatc
             authorized = _observe_authorization(env, spy, unit)
             for store, method in ((env.graph, "upsert_node"), (env.graph, "upsert_edge"),
                                   (env.docs, "upsert_node_doc"), (env.docs, "upsert_source"),
-                                  (env.vec, "upsert_precomputed"), (env.sql, "register_node"),
-                                  (env.sql, "register_edge")):
+                                  (env.vec, "upsert_precomputed")):
                 original_write = getattr(store, method)
                 def observe(*args, _original=original_write, _method=method, **kwargs):
                     _assert_authorized(env, authorized, unit)
@@ -1045,8 +1046,7 @@ def test_builder_and_chunk_writes_follow_real_authorization(tmp_path, monkeypatc
                 spy.setattr(store, method, observe)
             env.run(*_FIRST, env.d / "first")
         assert {name for name, _ in writes} == {"upsert_node", "upsert_edge", "upsert_node_doc",
-                                               "upsert_source", "upsert_precomputed",
-                                               "register_node", "register_edge"}
+                                               "upsert_source", "upsert_precomputed"}
     finally:
         env.close()
 
@@ -1143,7 +1143,7 @@ def test_existing_audit_and_live_foreign_registry_survive_old_key_registration(t
         with env.sql._engine.connect() as conn:
             row = conn.execute(text("SELECT node_type FROM ontology_nodes "
                                     "WHERE space='resource' AND node_id='old-registry-key'")).fetchone()
-        assert row[0] == "Document"
+        assert row[0] == "Concept"  # 적재는 등록부의 옛 행을 보지도 고치지도 않는다(#635).
         assert env.graph.get_node("Document", "old-registry-key") is not None
     finally:
         env.close()

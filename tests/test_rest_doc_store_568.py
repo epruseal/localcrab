@@ -158,19 +158,18 @@ def test_rest_and_mcp_return_the_same_nodes_and_legs(world, monkeypatch):
 
 
 def test_rest_and_mcp_choose_the_same_pack_for_auto_pack(world, monkeypatch):
-    """The pack metadata never mentions the term; only one pack's content does."""
     ctx = _rest_ctx(world, monkeypatch)
     mcp_ctx = _mcp_ctx(world, monkeypatch)
     rest = _rest_ask(ctx, world, RARE, auto_pack=True)
     mcp = _mcp_ask(mcp_ctx, world, RARE, auto_pack=True)
     assert [p["pack_id"] for p in mcp["selected_packs"]] == [PACK]
     assert [p["pack_id"] for p in rest["selected_packs"]] == [PACK]
-    assert rest["pack_filter"]["pack_ids"] == mcp["pack_filter"]["pack_ids"] == [PACK]
+    assert rest["pack_filter"] == mcp["pack_filter"] and mcp["pack_filter"]["preferred_pack"] == PACK
     assert _legs(rest) == _legs(mcp)
 
 
-def test_rest_and_mcp_auto_pack_probe_honors_the_spaces_filter(world, monkeypatch):
-    """The probe reads ``spaces``: a space that holds no match selects no pack."""
+def test_rest_and_mcp_auto_pack_honors_the_spaces_filter(world, monkeypatch):
+    """A space that holds no match selects no pack."""
     ctx = _rest_ctx(world, monkeypatch)
     mcp_ctx = _mcp_ctx(world, monkeypatch)
     hit = _rest_ask(ctx, world, RARE, auto_pack=True, spaces=["resource"])

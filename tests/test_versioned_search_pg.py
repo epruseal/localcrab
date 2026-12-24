@@ -23,7 +23,7 @@ from tests import test_versioned_search_graph as graph_tests
 from tests import test_versioned_search_legs as legs
 from tests import test_versioned_search_response as response
 from tests import test_versioned_search_window as window
-from tests._version_env import OTHER, PACK, batch, law_item
+from tests._version_env import PACK, batch, law_item
 from tests._version_pg_env import PG_URL
 from tests._version_search_env import SearchEnv, oracle
 from tests._version_search_pg_env import PgSearchEnv
@@ -447,26 +447,6 @@ def test_space_filter_keeps_accepted_revisions_of_the_space_in_every_leg(env):
     bm25, warnings = env.hybrid._bm25_search_with_warnings("alpha", spaces, 3, pack_ids=[PACK], version=scope)
     assert not any(str(h["node_id"]).startswith("vrev:") for h in bm25)
     assert warnings.count(DEGRADED_WARNING) == 1
-
-
-def test_auto_pack_selection_follows_versions_and_spaces(env):
-    """자동 선택의 탐침이 같은 좌표와 space 조건을 쓴다."""
-    from opencrab.pack.read_scope import read_scope
-    from opencrab.services.pack_selection import resolve_packs
-
-    env.record(batch(rev("law:A:t", "t", "2025-01-01", None, "zz-near omega omega omega evidence",
-                         space="evidence"), pack=PACK))
-    env.record(batch(rev("law:A:s", "s", "2025-01-01", None, "zz-near omega resource"), pack=OTHER))
-
-    def pick(spaces):
-        sel = resolve_packs("omega", None, True, False, str(env.d), scope=read_scope(env.sql, env.principal),
-                            raise_on_error=True, sql=env.sql, principal=env.principal, hybrid=env.hybrid,
-                            graph=env.graph,
-                            spaces=spaces, version=env.scope())
-        return [p["pack_id"] for p in sel.selected_packs]
-
-    assert OTHER in pick(["resource"]) and PACK not in pick(["resource"])
-    assert PACK in pick(["evidence"]) and OTHER not in pick(["evidence"])
 
 
 # -- H-T01b 노드 BM25 저하 경로 ------------------------------------------------

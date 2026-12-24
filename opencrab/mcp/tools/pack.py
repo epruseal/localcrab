@@ -430,9 +430,8 @@ def _content_texts(
             slots += [stored] if stored is not None else [(key, props) for key in _derived_text_ids(source_id, text)]
 
 
-# The receipt keys that confirm a saved text. ``sql`` (the registry) holds ids only, but the
-# builder writes it only after the graph has the node with the text.
-_TEXT_CONFIRMATIONS = ("graph", "docs", "vector", "documents", "vector", "sql")
+# The receipt keys that confirm a saved text.
+_TEXT_CONFIRMATIONS = ("graph", "docs", "vector", "documents")
 
 
 def _text_landed(stores: dict[str, Any]) -> bool:
@@ -1416,8 +1415,8 @@ def content_pack_list(
     query:
         Optional relevance filter. Every readable registered pack is a
         candidate (not just graph-loaded ones); each is scored with the
-        same deterministic scorer and the same pack texts auto_pack uses
-        (``load_candidates``, #91), and packs scoring zero are dropped.
+        deterministic scorer ``score_packs`` on the pack texts of
+        ``load_candidates`` (#91), and packs scoring zero are dropped.
         Ordering is ``(score desc, pack_id asc)``.
     limit:
         Cap on returned packs. Defaults to 10 when ``query`` is given.
@@ -1522,8 +1521,7 @@ def _rank_packs(query: str, enriched: list[dict[str, Any]], candidates: list[Any
     """Score candidate packs against ``query``; deterministic ordering.
 
     ``enriched`` is content_pack_list's per-pack display list. ``candidates``
-    come from ``load_candidates``, the function auto_pack uses, so the
-    two paths give one pack the same score and order (#91).
+    come from ``load_candidates`` (#91).
     """
     from opencrab.ontology.pack_registry import score_packs
 
@@ -2425,7 +2423,7 @@ def pack_create(
     # probes below read from) is down, there is nothing safe to register.
     # Same precondition pack_ingest already enforces; doing it here too
     # means graph-unavailable can never leave a registry row pointing at a
-    # pack that was never actually written (docs/sql/vector/audit partial
+    # pack that was never actually written (docs/vector/audit partial
     # state with no compensating action needed, because nothing was
     # registered in the first place).
     if not getattr(graph, "available", False):

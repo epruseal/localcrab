@@ -29,7 +29,12 @@ from opencrab.common.graph_identity import (
     NodeIdentityConflict,
     prepare_node,
 )
-from opencrab.ontology.builder import AUDIT_GRAPH_UNCONFIRMED, OntologyBuilder, store_write_failures
+from opencrab.ontology.builder import (
+    AUDIT_GRAPH_UNCONFIRMED,
+    REGISTRY_NOT_WRITTEN,
+    OntologyBuilder,
+    store_write_failures,
+)
 from opencrab.pack.ownership import PACK_STATUS_READY, create_pack, get_pack
 from opencrab.stores.sql_store import SQLStore
 from tests._pack_fixtures import ensure_test_user
@@ -37,7 +42,7 @@ from tests._pack_fixtures import ensure_test_user
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import reconcile_doc_graph_nodes as reconcile  # noqa: E402
 
-LEGS = ("docs", "audit", "sql", "vector")
+LEGS = ("docs", "audit", "vector")
 # Receipt status contract (literal on purpose: consumers match these strings).
 SKIPPED_GRAPH_WRITE_FAILED = "skipped (graph write failed)"
 GRAPH_STATE_UNKNOWN = "error: graph state unknown"
@@ -234,7 +239,6 @@ def test_t4_ambiguous_commit_held_writes_every_leg():
     assert result["stores"]["graph"] == "error: OperationalError"
     assert result["stores"]["docs"].startswith("ok (")
     assert result["stores"]["audit"] == AUDIT_GRAPH_UNCONFIRMED and docs.events == []
-    assert result["stores"]["sql"] == "ok"
     assert result["stores"]["vector"] == "ok"
     assert ("subject", "u495") in docs.rows and vec.writes == [["u495"]]
 
@@ -268,9 +272,9 @@ def test_t5_control_success_writes_every_leg_once():
     result = _add(OntologyBuilder(graph, docs, sql, vec), pack_id)
     assert result["stores"]["graph"] == "ok"
     assert result["stores"]["docs"].startswith("ok (")
-    assert result["stores"]["sql"] == "ok" and result["stores"]["vector"] == "ok"
+    assert result["stores"]["sql"] == REGISTRY_NOT_WRITTEN and result["stores"]["vector"] == "ok"
     assert len(docs.events) == 1 and vec.writes == [["u495"]]
-    assert _registry_rows(sql, "ontology_nodes") == 1
+    assert _registry_rows(sql, "ontology_nodes") == 0
     assert graph.digest_calls == 0
 
 
@@ -288,95 +292,17 @@ def _edge(builder, pack_id):
     return builder.add_edge("resource", "e-from", "cites", "resource", "e-to", pack_id=pack_id)
 
 
-def test_t6_edge_error_not_held_skips_registry():
-    builder, sql, pack_id = _edge_builder(_Graph(raise_exc=sqlite3.OperationalError("locked")))
-    result = _edge(builder, pack_id)
-    assert result["stores"]["sql"] == SKIPPED_GRAPH_WRITE_FAILED
-    assert _registry_rows(sql, "ontology_edges") == 0
-
-
-def test_t7_edge_no_match_skips_registry():
-    builder, sql, pack_id = _edge_builder(_Graph(edge_result=False))
-    result = _edge(builder, pack_id)
-    assert result["stores"]["graph"] == "no match"
-    assert result["stores"]["sql"] == SKIPPED_GRAPH_WRITE_FAILED
-    assert _registry_rows(sql, "ontology_edges") == 0
-
-
-def test_t7b_edge_probe_raises_is_unknown():
-    builder, sql, pack_id = _edge_builder(_Graph(raise_exc=sqlite3.OperationalError("locked")))
-    builder._graph.edge_row = None
-    real_get_edge = builder._graph.get_edge
-    calls = {"n": 0}
-
-    def get_edge(*args):
-        # The identity probe before the write must see "free"; the probe
-        # after the failed write raises.
-        calls["n"] += 1
-        if calls["n"] > 1:
-            raise sqlite3.OperationalError("locked")
-        return real_get_edge(*args)
-
-    builder._graph.get_edge = get_edge
-    result = _edge(builder, pack_id)
-    assert result["stores"]["sql"] == GRAPH_STATE_UNKNOWN
-    assert _registry_rows(sql, "ontology_edges") == 0
-
-
-def test_t8_edge_error_but_held_writes_registry():
-    graph = _Graph(raise_exc=sqlite3.OperationalError("dropped"))
-    builder, sql, pack_id = _edge_builder(graph)
-    probes = {"n": 0}
-
-    def get_edge(*args):  # noqa: ARG001
-        probes["n"] += 1
-        return None if probes["n"] == 1 else {"pack_id": pack_id}
-
-    graph.get_edge = get_edge
-    result = _edge(builder, pack_id)
-    assert result["stores"]["graph"] == "error: OperationalError"
-    assert result["stores"]["sql"] == "ok"
-    assert _registry_rows(sql, "ontology_edges") == 1
-
-
-@pytest.mark.parametrize("commit, sql_status, rows", [
-    (True, "ok", 1),
-    (False, SKIPPED_GRAPH_WRITE_FAILED, 0),
+@pytest.mark.parametrize(("graph", "status"), [
+    ({"raise_exc": sqlite3.OperationalError("locked")}, "error: OperationalError"),
+    ({"edge_result": False}, "no match"),
+    ({}, "ok"),
 ])
-def test_t8b_edge_probe_wiring_with_real_local_graph(tmp_path, commit, sql_status, rows):
-    """The edge probe passes the resolved node types and the endpoints in
-    order. A real store keys get_edge on the endpoint ids and their types.
-    With a swapped endpoint or a space in a type slot, the probe reads
-    "absent". The builder then drops the registry row of a committed edge."""
-    from opencrab.stores.local_graph_store import LocalGraphStore
-
-    real = LocalGraphStore(db_path=str(tmp_path / "graph.db"))
-
-    class EdgeFault:
-        def __getattr__(self, name):
-            return getattr(real, name)
-
-        def upsert_edge(self, *args, **kwargs):
-            if commit:
-                real.upsert_edge(*args, **kwargs)
-            raise sqlite3.OperationalError("dropped")
-
-    sql, pack_id = _sql_and_pack()
-    builder = OntologyBuilder(EdgeFault(), _Docs(), sql, None)
-    for nid in ("e-from", "e-to"):
-        assert builder.add_node("resource", "Document", nid, properties={"title": nid},
-                                pack_id=pack_id)["stores"]["graph"] == "ok"
-    result = builder.add_edge("resource", "e-from", "cites", "resource", "e-to", pack_id=pack_id)
-    assert result["stores"]["graph"] == "error: OperationalError"
-    assert result["stores"]["sql"] == sql_status
-    assert _registry_rows(sql, "ontology_edges") == rows
-
-
-def test_t9_edge_control_success_writes_registry():
-    builder, sql, pack_id = _edge_builder(_Graph())
+def test_t6_an_edge_reports_the_graph_and_no_registry_row(graph, status):
+    """#635: the receipt says that the registry is not written, whatever the graph did."""
+    builder, sql, pack_id = _edge_builder(_Graph(**graph))
     result = _edge(builder, pack_id)
-    assert result["stores"]["graph"] == "ok" and result["stores"]["sql"] == "ok"
-    assert _registry_rows(sql, "ontology_edges") == 1
+    assert (result["stores"]["graph"], result["stores"]["sql"]) == (status, REGISTRY_NOT_WRITTEN)
+    assert _registry_rows(sql, "ontology_edges") == 0
 
 
 # --- pack_create consumer -------------------------------------------------

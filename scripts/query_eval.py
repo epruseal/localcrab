@@ -446,8 +446,6 @@ class Legs:
 
     SITES = (("vector", "vector", "query"), ("bm25", "docs", "node_bm25_search"),
              ("fts", "docs", "keyword_search"), ("graph", "graph", "find_neighbors"))
-    # 팩 자동 선택이 팩마다 찾아보는 자리. 실패하면 제품은 점수의 척도가 다른 길로 바꾸고 경고만 남긴다.
-    PROBE = ("probe", "docs", "keyword_search_per_pack")
     PIECES = {"vector": ("row", "id", "document"), "fts": ("source", "source_id", "text")}
 
     def __init__(self, ctx: dict[str, Any]) -> None:
@@ -456,13 +454,12 @@ class Legs:
         self.anchors = False
         self.pieces: dict[tuple[str, str], dict[Ident, str]] = {}
         self.outcome: Any = None
-        for leg, store, method in (*self.SITES, self.PROBE):
+        for leg, store, method in self.SITES:
             setattr(ctx[store], method, self._watch(leg, getattr(ctx[store], method)))
         query = ctx["hybrid"].query
 
         @functools.wraps(query)
         def observed(*args: Any, **kwargs: Any) -> Any:
-            # 팩 자동 선택도 같은 자리를 부른다. 그 호출을 검색의 레그로 세지 않는다. 예외의 기록은 남긴다.
             self._forget()
             self.outcome = query(*args, **kwargs)
             return self.outcome
@@ -540,10 +537,26 @@ class Identity:
         self.props = functools.lru_cache(maxsize=4096)(self._props)
         self.group = functools.lru_cache(maxsize=4096)(self._group)
         self.node_row = functools.lru_cache(maxsize=4096)(self._node_row)
+        self.spaces = functools.cache(self._spaces)
 
     def _props(self, pack: str, node_id: str) -> dict[str, Any] | None:
         found = self.ctx["graph"].get_node_by_id_scoped(node_id, [pack])
-        return found if isinstance(found, dict) else None
+        if isinstance(found, dict):
+            return found
+        # 노드 BM25는 문서 표를 읽으므로 그래프에 없는 노드도 결과에 나온다(#951, #1204).
+        rows = []
+        for space in self.spaces():
+            props = (self.ctx["docs"].get_node_doc(space, node_id) or {}).get("properties")
+            if isinstance(props, dict) and props.get("pack_id") == pack:
+                rows.append({**props, "space": space})  # 검색은 속성이 아니라 표의 공간으로 거른다
+        if len(rows) > 1:  # 결과에 공간이 없어 어느 행인지 정할 수 없다
+            raise EvalError("ambiguous_node")
+        return rows[0] if rows else None
+
+    def _spaces(self) -> list[str]:
+        """문서 표의 공간. 키가 (공간, id)라서 공간마다 물으면 표를 훑지 않는다."""
+        rows = self.ctx["graph"]._shared.connection().execute("SELECT DISTINCT space FROM doc_nodes ORDER BY space")
+        return [space for (space,) in rows]
 
     def read(self, ident: Ident) -> tuple[str, dict[str, Any]] | None:
         """조각의 글과 속성. 그 팩에 없으면 None이다."""
@@ -597,7 +610,9 @@ class Identity:
             pack = (item.metadata or {}).get("pack_id")
             if not (isinstance(pack, str) and pack and item.node_id):
                 continue
-            shown = [i for i, text in pieces.get((pack, item.node_id), {}).items()
+            # 재정렬은 글의 앞뒤 빈칸을 떼고 잇는다(reranker.py). 견줄 글도 뗀다.
+            found = {i: text.strip() for i, text in pieces.get((pack, item.node_id), {}).items()}
+            shown = [i for i, text in found.items()
                      if item.text and text and (self.node_row(i) or text[:200] in item.text)]
             groups = [self.group(i) for i in shown] or [self.group((pack, "node", item.node_id))]
             seen |= {same for same, _ in groups if same}
@@ -643,7 +658,7 @@ def _settings_of_search() -> dict[str, Any]:
     from opencrab.config import get_settings
 
     s = get_settings()
-    env = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("OPENCRAB_BM25_", "OPENCRAB_AUTO_PACK_"))}
+    env = {k: v for k, v in sorted(os.environ.items()) if k.startswith("OPENCRAB_BM25_")}
     return {"embed_model": s.openai_embed_model, "embed_dim": s.embed_dim, "vector_ann": s.vector_ann,
             "vector_ann_coarse_k": s.vector_ann_coarse_k, "env": env}
 
@@ -651,11 +666,6 @@ def _settings_of_search() -> dict[str, Any]:
 def _dispatch(row: dict[str, Any], legs: Legs, limit: int, auto_pack: bool) -> tuple[list[Any], list[str] | None]:
     """제품의 질의 한 번. 응답의 결과와 자동으로 고른 팩을 낸다. 자동 선택을 하지 않았으면 팩은 None이다."""
     from opencrab.mcp.tools import dispatch_tool
-    from opencrab.services.pack_selection import (
-        AUTO_PACK_BELOW_THRESHOLD,
-        PackWarning,
-        mcp_warning_text,
-    )
 
     legs.reset()
     try:
@@ -671,11 +681,7 @@ def _dispatch(row: dict[str, Any], legs: Legs, limit: int, auto_pack: bool) -> t
         raise EvalError(problem)
     if not answer["pack_filter"]["auto_pack"]:  # 질의가 팩을 주면 제품이 자동 선택을 끈다
         return answer["results"], None
-    packs = [p["pack_id"] for p in answer["selected_packs"]]
-    # 제품은 선택의 예외도 "고르지 않음"처럼 전체에서 찾는다. 경고로만 가른다.
-    if not packs and mcp_warning_text(PackWarning(AUTO_PACK_BELOW_THRESHOLD)) not in answer["pack_filter"].get("warnings", []):
-        raise EvalError("auto_pack_failed")
-    return answer["results"], packs
+    return answer["results"], [p["pack_id"] for p in answer["selected_packs"]]
 
 
 def _ask(row: dict[str, Any], legs: Legs, identity: Identity, auto_pack: bool) -> dict[str, Any]:
@@ -683,8 +689,10 @@ def _ask(row: dict[str, Any], legs: Legs, identity: Identity, auto_pack: bool) -
     full = legs.outcome.results[:LIMIT]
     if [r["node_id"] for r in shown] != [r.node_id for r in full[: len(shown)]]:
         raise EvalError("order_differs")
-    return {"id": row["id"], "trimmed": len(shown) < len(full), "packs": packs,
-            "results": [identity.result(r, legs.pieces) for r in full[: len(shown)]]}
+    results = [identity.result(r, legs.pieces) for r in full[: len(shown)]]
+    if not all(r["seen"] or r["of"] for r in results):  # 무엇인지 모르는 결과는 끝내 판정할 수 없다
+        raise EvalError("unknown_result")
+    return {"id": row["id"], "trimmed": len(shown) < len(full), "packs": packs, "results": results}
 
 
 def _answer_ids(row: dict[str, Any]) -> list[Ident]:

@@ -87,6 +87,12 @@ def _registered(load):  # noqa: F811
     return {tuple(row) for row in rows}
 
 
+def _old_registry_row(load):  # noqa: F811
+    """등록부에 쓰던 판(#635)이 남긴 행. 지금 판은 행을 만들지 않는다."""
+    with load.env.sql._engine.begin() as conn:
+        conn.execute(text("INSERT INTO ontology_nodes(space, node_type, node_id) VALUES ('concept', 'Topic', 't1')"))
+
+
 def _failures(load, pack=PACK):  # noqa: F811
     paths = load.env.paths
     with contextlib.ExitStack() as stack:
@@ -107,18 +113,20 @@ def _old_round(load, monkeypatch, edges):  # noqa: F811
 
 def test_the_next_load_turns_the_topic_back_into_evidence(load, monkeypatch):  # noqa: F811
     assert _old_round(load, monkeypatch, EDGES) == ((0, len(EDGES), 0), set())
-    assert _registered(load) == {("concept", "Topic")}
+    assert _registered(load) == set()
+    _old_registry_row(load)
     for _ in range(2):  # 두 번째는 바뀐 것이 없는 적재다.
         counts, edges = _round(load, NODES, EDGES)
         assert tuple(counts) == (len(EDGES), 0, 0) and set(edges) == set(LINKS)
         assert _stored(load) == ("TextUnit", "evidence", "evidence", {"evidence"}, None)
-        assert _registered(load) == {("evidence", "TextUnit")}
+        assert _registered(load) == set()  # 떠난 공간의 옛 행은 지우고 새 행은 만들지 않는다.
     if hasattr(load.env, "paths"):  # 진단은 로컬 SQLite만 읽는다.
         assert _failures(load) == {}
 
 
 def test_a_failed_registry_cleanup_is_counted_and_tried_again(load, monkeypatch):  # noqa: F811
     _old_round(load, monkeypatch, EDGES)
+    _old_registry_row(load)
 
     def broken(*_args):
         raise RuntimeError("injected")
@@ -128,10 +136,10 @@ def test_a_failed_registry_cleanup_is_counted_and_tried_again(load, monkeypatch)
         stored, skipped, failed = load.nodes(NODES, mode="incremental")
     # 새 행은 저장됐고 옛 공간의 두 행은 함께 남는다. 첫 정리와 뒤이은 이종 공간 정리가 한 번씩 실패한다.
     assert (stored, skipped, failed) == (len(NODES), 0, 2)
-    assert _registered(load) == {("evidence", "TextUnit"), ("concept", "Topic")}
+    assert _registered(load) == {("concept", "Topic")}
     assert load.live()["doc_node_spaces"]["t1"] == {"evidence", "concept"}
     assert load.nodes(NODES, mode="incremental") == (len(NODES), 0, 0)
-    assert _registered(load) == {("evidence", "TextUnit")}
+    assert _registered(load) == set()
     assert load.live()["doc_node_spaces"]["t1"] == {"evidence"}
 
 

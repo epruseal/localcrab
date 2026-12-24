@@ -845,12 +845,6 @@ def test_hybrid_query_ignores_an_out_of_scope_pack(tmp_path, monkeypatch, db_ind
                     assert [r.to_dict() for r in got.results] == \
                         [r.to_dict() for r in want.results], (q, scope, rerank)
                     assert got.warnings == want.warnings, (q, scope, rerank)
-                per, per_w = hq_with._bm25_search_per_pack_with_warnings(
-                    q, None, 5, pack_ids=scope)
-                per_want, per_want_w = hq_without._bm25_search_per_pack_with_warnings(
-                    q, None, 5, pack_ids=scope)
-                assert _per_shape(per) == _per_shape(per_want), (q, scope)
-                assert per_w == per_want_w, (q, scope)
     finally:
         hq_with.shutdown_bm25()
         hq_without.shutdown_bm25()

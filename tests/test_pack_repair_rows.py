@@ -32,10 +32,10 @@ from tests.test_pack_audit import (
     _build,
     _document_space,
     _document_type,
+    _drop_vector,
     _edge_owner,
     _graph_missing,
     _hits,
-    _registry_type,
     _title_anchor,
     _tree,
     _vector_owner,
@@ -77,12 +77,11 @@ def _document_owner(world: World) -> None:
 
 
 def _old_row(world: World, space: str = "concept", node_type: str = "Entity") -> None:
-    """그래프만 새로 쓰이고 문서, 등록부와 벡터는 옛 형이나 공간으로 남은 상태(#495 이전의 부분 실패)."""
+    """그래프만 새로 쓰이고 문서와 벡터는 옛 형이나 공간으로 남은 상태(#495 이전의 부분 실패)."""
     from opencrab.ontology.bm25 import _node_text
 
     [(raw,)] = world.run("docs", "SELECT properties FROM doc_nodes WHERE node_id = ?", (NODE,))
     world.run("docs", "UPDATE doc_nodes SET space = ?, node_type = ? WHERE node_id = ?", (space, node_type, NODE))
-    world.run("sql", "UPDATE ontology_nodes SET space = ?, node_type = ? WHERE node_id = ?", (space, node_type, NODE))
     world.run("graph", f"UPDATE {VEC} SET metadata = json_set(metadata, '$.space', ?), document = ? WHERE node_id = ?",
               (space, _node_text({"node_id": NODE, "node_type": node_type, "properties": json.loads(raw)}), NODE))
 
@@ -110,20 +109,16 @@ def _dump(world: World, *, without: str = "") -> dict[str, list[tuple]]:
     """모든 표의 행(시각 포함). ``without``의 id는 뺀다."""
     out = {}
     for table, key in (("graph_nodes", "node_id"), ("graph_edges", "from_id"), ("doc_nodes", "node_id"),
-                       ("doc_sources", "source_id"), ("ontology_nodes", "node_id"), (VEC, "node_id")):
+                       ("doc_sources", "source_id"), (VEC, "node_id")):
         out[table] = world.run("graph", f"SELECT * FROM {table} WHERE {key} <> ? ORDER BY {key}", (without,))
     return out
 
 
 def _values(world: World) -> dict[str, list[tuple]]:
-    """그래프, 문서, 등록부와 벡터의 값. 시각, 행 번호와 엣지, 옛 공간에 남는 등록부 행은 뺀다."""
-    where = {"ontology_nodes": "WHERE NOT EXISTS (SELECT 1 FROM graph_nodes g WHERE g.node_id = "
-                               "ontology_nodes.node_id AND g.space_id <> ontology_nodes.space)"}
-    return {table: world.run("graph", f"SELECT {columns} FROM {table} {where.get(table, '')} "
-                                      f"ORDER BY node_id, {columns}")
+    """그래프, 문서와 벡터의 값. 시각, 행 번호와 엣지는 뺀다."""
+    return {table: world.run("graph", f"SELECT {columns} FROM {table} ORDER BY node_id, {columns}")
             for table, columns in (("graph_nodes", "node_id, node_type, space_id, properties"),
                                    ("doc_nodes", "node_id, space, node_type, properties"),
-                                   ("ontology_nodes", "node_id, space, node_type"),
                                    (VEC, "node_id, pack_id, document, metadata"))}
 
 
@@ -144,19 +139,17 @@ CASES = {
     "vector_metadata_owner": (lambda w: w.set_vector_metadata_owner(NODE, B), "graph_and_document", ["vector"], None),
     "vector_metadata_owner_of_source": (lambda w: w.set_vector_metadata_owner(RAW, B), "source", ["vector"], None),
     "whole_old_space": (lambda w: (_old_row(w, space="resource"), _reindex(w)), "graph_and_document",
-                        ["document", "other_space_documents", "registry", "vector"], None),
+                        ["document", "other_space_documents", "vector"], None),
     "whole_old_type": (lambda w: (_old_row(w, node_type="Topic"), _reindex(w)), "graph_and_document",
-                       ["document", "registry", "vector"], None),
-    "document_type": (lambda w: (_document_type(w), _registry_type(w), _reindex(w)), "graph_and_document",
-                      ["document", "registry"], None),
+                       ["document", "vector"], None),
+    "document_type": (lambda w: (_document_type(w), _reindex(w)), "graph_and_document", ["document"], None),
     "document_space": (lambda w: (_document_space(w), _reindex(w)), "graph_and_document",
                        ["other_space_documents"], None),
-    "registry_missing": (DEFECTS["registry_missing"][0], "graph_and_document", ["registry"], None),
-    "registry_type": (_registry_type, "graph_and_document", ["registry"], None),
     "vector_owner": (_vector_owner, "graph_and_document", ["vector"], [B]),
     "vector_owner_of_source": (_vector_owner_of_source, "source", ["vector"], [B]),
     "vector_text": (lambda w: _vector_text(w, NODE), "graph_and_document", ["vector"], None),
     "vector_text_of_source": (lambda w: _vector_text(w, RAW), "source", ["vector"], None),
+    "vector_missing_of_source": (lambda w: _drop_vector(w, RAW), "source", ["vector"], None),
     "graph_missing_with_wrong_text": (lambda w: (_vector_text(w, NODE), _graph_missing(w)), "document",
                                       ["graph", "vector"], None),
     "document_owner": (lambda w: (_document_owner(w), _own_edge(w, A)), "graph_owner_edges",
@@ -305,12 +298,13 @@ def test_restored_node_without_a_vector_gets_one(world):
     assert _parsed(_values(world)) == _parsed(healthy)
 
 
-def test_registry_repair_does_not_create_a_vector(world):
+def test_a_repair_that_only_deletes_does_not_create_a_vector(world):
     """벡터가 없는 노드는 정상이다. 그래프나 문서를 쓰지 않는 수리는 벡터를 만들지 않는다."""
     world.run("graph", f"DELETE FROM {VEC} WHERE node_id = ?", (NODE,))
-    _registry_type(world)
+    _document_space(world)
+    _reindex(world)
     [action] = _plan(world).public()["repairs"]
-    assert action["writes"] == ["registry"]
+    assert action["writes"] == ["other_space_documents"]
 
 
 def test_vector_of_a_source_is_kept_when_its_owner_is_right(world):
@@ -343,6 +337,39 @@ def test_the_vector_of_a_shared_id_gets_the_text_of_the_source(world):
     assert json.loads(after[2]) == json.loads(before[0][2])
 
 
+def test_the_lost_vector_of_a_source_with_a_node_is_made_from_the_source(world):
+    """#1129: 같은 id의 노드가 있어도 원문의 글로 만든다. 노드의 빈칸은 채우지 않는다."""
+    node_id = f"{A}-src"
+    query = f"SELECT pack_id, document, metadata, embedding FROM {VEC} WHERE node_id = ?"
+    before = world.run("graph", query, (node_id,))
+    _drop_vector(world, node_id)
+    _drop_vector(world, NODE)
+    others = _dump(world, without=node_id)
+    plan = _plan(world, A)
+    [action] = plan.public()["repairs"]
+    assert (action["id"], action["classes"], action["basis"], action["writes"]) == (
+        node_id, ["vector_missing"], "graph_and_document", ["vector"])
+    assert _apply(world, plan)["ok"]
+    [after] = world.run("graph", query, (node_id,))
+    assert (after[0], after[1], json.loads(after[2]), after[3]) == (
+        *before[0][:2], json.loads(before[0][2]), before[0][3])
+    assert _dump(world, without=node_id) == others
+    out = world.audit(A)
+    assert (_hits(out), out["nodes_without_vector"]) == ({}, {"Entity": 1})
+
+
+def test_a_forked_source_without_a_vector_is_not_repaired(world):
+    _drop_vector(world, f"{B}-src")
+    world.open()
+    fork = world.call("pack_fork", pack_id=B, title="fork")["pack_id"]
+    world.close()
+    plan = _plan(world)
+    assert [action["id"] for action in plan.public()["repairs"]] == [f"{B}-src"] and plan.skipped == []
+    assert _apply(world, plan)["ok"]
+    out = world.audit(fork)
+    assert (_hits(out), out["counts"]["forked_sources_without_vector"]) == ({}, 1)
+
+
 def test_the_metadata_of_a_loaded_source_is_kept(world):
     """적재기는 파일의 ``source_id``를 두고, 벡터 저장소는 목록을 글로 저장한다. 수리도 같은 값을 만든다."""
     world.open()
@@ -373,8 +400,8 @@ def test_the_text_of_a_source_without_a_pack_id_is_reported(world):
     assert _skipped(_plan(world)) == {RAW: "source_without_pack_id"}
 
 
-def test_the_vectors_of_a_fork_are_repaired_only_for_a_source(world):
-    """포크한 노드의 벡터에는 원본의 id가 있다. 소유 팩을 고칠 때도 어긋난 글로 보지 않는다."""
+def test_the_vectors_of_a_fork_are_not_repaired(world):
+    """포크한 노드의 벡터에는 원본의 id가 있다. 어긋난 글로 보지 않는다."""
     world.open()
     fork = world.call("pack_fork", pack_id=B, title="fork")["pack_id"]
     world.close()
@@ -383,11 +410,8 @@ def test_the_vectors_of_a_fork_are_repaired_only_for_a_source(world):
         (fork,))
     [(text,)] = world.run("graph", f"SELECT document FROM {VEC} WHERE node_id = ?", (node_id,))
     assert not text.startswith(node_id)
-    world.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (node_id,))
-    [action] = _plan(world, fork).public()["repairs"]
-    assert (action["classes"], action["writes"]) == (["registry_missing"], ["registry"])
-    assert _apply(world, _plan(world, fork))["ok"]
-    assert world.run("graph", f"SELECT document FROM {VEC} WHERE node_id = ?", (node_id,)) == [(text,)]
+    out = _plan(world, fork).public()
+    assert out["repairs"] == [] == out["skipped"]
 
 
 def test_blank_source_keeps_its_vector(world):
@@ -420,10 +444,9 @@ def test_replaced_document_values_are_counted_in_the_plan(world):
 
 @pytest.mark.parametrize("raw", ["[1]", '"text"', "3", '{"pack_id": "alpha", "pack_id": "alpha"}'])
 def test_document_that_is_not_an_object_does_not_stop_other_repairs(world, raw):
-    _registry_type(world)
     other = f"{A}-e0"
-    DEFECTS["registry_missing"][0](world)
-    world.run("sql", "UPDATE ontology_nodes SET node_type = 'Topic' WHERE node_id = ?", (other,))
+    _vector_text(world, NODE)
+    _vector_text(world, other)
     world.run("docs", "UPDATE doc_nodes SET properties = ? WHERE node_id = ?", (raw, NODE))
     world.run("docs", f"DELETE FROM {bm25.PENDING}")
     plan = _plan(world)
@@ -566,7 +589,7 @@ INDEX_FAULTS = {
 @pytest.mark.parametrize("name", INDEX_FAULTS)
 def test_stale_index_of_the_document_stops_the_repair(world, name):
     """어긋난 색인 위에 쓰면 확정 전 확인이 옛 어긋남과 새 실패를 가르지 못한다."""
-    _registry_type(world)
+    _vector_text(world, NODE)
     assert _skipped(_plan(world)) == {}
     INDEX_FAULTS[name](world)
     assert _skipped(_plan(world)) == {NODE: "bm25_stale"}
@@ -575,8 +598,18 @@ def test_stale_index_of_the_document_stops_the_repair(world, name):
 def test_version_owned_rows_are_reported(world):
     assert admin.install_apply(world.settings)["result"] == "installed"
     world.admin.record(batch(law_item(body="body"), pack=A))
-    world.run("sql", "DELETE FROM ontology_nodes WHERE node_id = 'law:L:art3'")
+    [row] = world.run("vec", f"SELECT metadata, document, embedding FROM {VEC} WHERE node_id = ?", (NODE,))
+    world.run("vec", f"INSERT INTO {VEC}(node_id, pack_id, metadata, document, embedding) "
+                     "VALUES ('law:L:art3', ?, ?, ?, ?)", (B, *row))
     assert _skipped(_plan(world)) == {"law:L:art3": "version_owned"}
+
+
+def test_a_version_source_without_a_vector_is_reported(world):
+    assert admin.install_apply(world.settings)["result"] == "installed"
+    world.admin.record(batch(law_item(body="body"), pack=A))
+    [(source_id,)] = world.run("sql", "SELECT source_id FROM content_sources")
+    _drop_vector(world, source_id)
+    assert _skipped(_plan(world)) == {source_id: "version_owned"}
 
 
 def test_other_findings_are_counted_only(world):
@@ -608,29 +641,35 @@ def _lose_vector(world, monkeypatch):
     monkeypatch.setattr(SqliteVecStore, "upsert_precomputed", lambda self, texts, metas, ids, vectors: ids)
 
 
-def _lose_registry(world, monkeypatch):
-    """등록부 쓰기가 오류 없이 아무것도 쓰지 않는다."""
-    from opencrab.stores.sql_store import SQLStore
+def _lose_document(world, monkeypatch):
+    """문서 쓰기가 오류 없이 아무것도 쓰지 않는다."""
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
-    monkeypatch.setattr(SQLStore, "register_node", lambda self, space, node_type, node_id: None)
+    monkeypatch.setattr(LocalSQLDocStore, "upsert_node_doc", lambda self, *_args: "x")
 
 
-def _after(name: str, statement: str, *args: str):
-    """등록부 쓰기가 끝난 뒤 같은 트랜잭션에서 다른 행까지 바뀌는 부작용."""
+def _after(owner: str, statement: str, *args: str):
+    """문서나 그래프의 쓰기가 끝난 뒤 같은 트랜잭션에서 다른 행까지 바뀌는 부작용."""
     def fault(world, monkeypatch):
-        from opencrab.stores.sql_store import SQLStore, shared_write_unit
+        from opencrab.stores.local_graph_store import LocalGraphStore
+        from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
-        real = SQLStore.register_node
+        store, method = {"document": (LocalSQLDocStore, "upsert_node_doc"), "graph": (LocalGraphStore, "upsert_node")}[owner]
+        real = getattr(store, method)
 
-        def register_node(self, space, node_type, node_id):
-            real(self, space, node_type, node_id)
-            with shared_write_unit(self) as conn:
-                conn.execute(statement, args)
+        def write(self, *values):
+            out = real(self, *values)
+            self._shared.connection().execute(statement, args)
+            return out
 
-        monkeypatch.setattr(SQLStore, "register_node", register_node)
+        monkeypatch.setattr(store, method, write)
 
-    fault.__name__ = name
     return fault
+
+
+def _document_lost(world: World) -> None:
+    DEFECTS["document_missing"][0](world)
+    _reindex(world)
 
 
 def _deny(target: str):
@@ -644,22 +683,30 @@ def _deny(target: str):
     return fault
 
 
+def _source_without_vector(world: World) -> None:
+    """노드의 id로 원문을 더하고 벡터를 지운다."""
+    world.run("docs", "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) VALUES (?, 'x', ?, '')",
+              (NODE, json.dumps({"pack_id": A})))
+    _drop_vector(world, NODE)
+
+
 _SIDE = "UPDATE {} SET {} WHERE node_id = ?"
 FAILURES = {
-    "graph_side_effect": (_registry_type, _after("graph", _SIDE.format(
+    "graph_side_effect": (_document_lost, _after("document", _SIDE.format(
         "graph_nodes", "properties = json_set(properties, '$.name', 'x')"), NODE), "graph_changed"),
-    "edge_side_effect": (_registry_type, _after("edge", "UPDATE graph_edges SET to_id = ? WHERE from_id = ?",
+    "edge_side_effect": (_document_lost, _after("document", "UPDATE graph_edges SET to_id = ? WHERE from_id = ?",
                                                 NODE, f"{A}-e0"), "other_rows_changed"),
-    "vector_side_effect": (_registry_type, _after("vector", f"DELETE FROM {VEC} WHERE node_id = ?", NODE),
+    "vector_side_effect": (_document_lost, _after("document", f"DELETE FROM {VEC} WHERE node_id = ?", NODE),
                            "vector_changed"),
-    "document_side_effect": (lambda w: (_graph_missing(w), _registry_type(w)), _after("document", _SIDE.format(
+    "document_side_effect": (_graph_missing, _after("graph", _SIDE.format(
         "doc_nodes", "updated_at = 'x'"), NODE), "document_changed"),
-    "not_authorized": (_registry_type, _deny("opencrab.pack.write_gate.authorize"), "error: PermissionError"),
-    "layout_refused": (_registry_type, _deny("opencrab.stores._single_file.SharedSqliteFile.require_write_layout"),
+    "not_authorized": (_document_lost, _deny("opencrab.pack.write_gate.authorize"), "error: PermissionError"),
+    "layout_refused": (_document_lost, _deny("opencrab.stores._single_file.SharedSqliteFile.require_write_layout"),
                        "error: PermissionError"),
-    "registry_lost": (_registry_type, _lose_registry, "still_inconsistent"),
+    "document_lost": (_document_lost, _lose_document, "still_inconsistent"),
     "vector_error": (lambda w: (_document_owner(w), _own_edge(w, A)), _fail_vector, "error: RuntimeError"),
     "vector_lost": (lambda w: (_document_owner(w), _own_edge(w, A)), _lose_vector, "vector_not_written"),
+    "source_vector_lost": (_source_without_vector, _lose_vector, "still_inconsistent"),
 }
 
 
@@ -766,7 +813,7 @@ def test_backup_failure_writes_nothing(world, caplog):
 
 def test_rows_left_after_the_apply_are_not_a_success(world, monkeypatch):
     """적용한 뒤 다시 계획해 고칠 행이 남았거나 계획하지 못하면 성공으로 끝나지 않는다."""
-    _registry_type(world)
+    _vector_text(world, NODE)
     from opencrab.stores.sql_store import shared_write_unit
 
     late, plan = f"{A}-e0", _plan(world)
@@ -775,7 +822,7 @@ def test_rows_left_after_the_apply_are_not_a_success(world, monkeypatch):
     def then_break(settings, principal, stores, approved, out):
         real(settings, principal, stores, approved, out)
         with shared_write_unit(stores.sql) as conn:
-            conn.execute("UPDATE ontology_nodes SET node_type = 'Topic' WHERE node_id = ?", (late,))
+            conn.execute(f"UPDATE {VEC} SET document = 'x' WHERE node_id = ?", (late,))
 
     with monkeypatch.context() as patched:
         patched.setattr(repair, "_apply_all", then_break)
@@ -795,8 +842,8 @@ def test_rows_left_after_the_apply_are_not_a_success(world, monkeypatch):
 
 def test_events_share_one_run_id(world, monkeypatch, caplog):
     """시작과 끝은 응답과 같은 식별자를 쓴다. 중단은 취소로 남고 끝난 id는 온전하다."""
-    _registry_type(world)
-    world.run("sql", "UPDATE ontology_nodes SET node_type = 'Topic' WHERE node_id = ?", (f"{A}-e0",))
+    _vector_text(world, NODE)
+    _vector_text(world, f"{A}-e0")
     plan = _plan(world)
     real = repair._apply_one
 
@@ -843,7 +890,6 @@ def _cli(world: World, *args: str):
 
 def test_cli_plans_then_applies_the_approved_plan(world):
     _graph_missing(world)
-    _registry_type(world)
     planned = _cli(world, "--all")
     assert planned.exit_code == 0, planned.output
     plan = json.loads(planned.stdout)

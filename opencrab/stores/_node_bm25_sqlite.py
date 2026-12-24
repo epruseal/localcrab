@@ -66,11 +66,8 @@ PENDING_WARNING = "BM25 coverage pending changes: {n} node rows are not indexed 
 UNAVAILABLE_WARNING = "BM25 coverage unavailable: node index query failed"
 
 # #569: the response says so when a search runs past the latency requirement of
-# docs/issue-542-search-baseline.md section 4.3. The per-pack probe gets the
-# auto-selection request budget (2500 ms) minus the budget of the BM25 leg of the
-# query that follows it (500 ms). The prefix is not "BM25 coverage", so coverage
-# classification ignores this warning, and ``pack_selection.PROBE_LATENCY_PREFIX``
-# routes it to its own warning code.
+# docs/issue-542-search-baseline.md section 4.3. The prefix is not "BM25 coverage", so
+# coverage classification ignores this warning.
 # #827: the text holds only the fixed budget. Index-wide term counts showed terms of
 # packs outside the scope, and the elapsed time changes the response size that the
 # response budget cuts. The server log keeps the elapsed time.

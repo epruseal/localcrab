@@ -1,5 +1,7 @@
 # #814 SQLite 원문 FTS 순위를 요청 팩 범위의 통계로 계산한다
 
+> `auto_pack`은 #1205부터 팩마다 본문을 찾지 않는다([앞세운 팩](ARCHITECTURE.md)). 이 문서에서 자동 선택의 탐침을 적은 곳은 그 앞의 동작이다.
+
 이 문서는 #814의 설계이며 살아 있는 문서다. 관측 수치는 날짜를 박은 기록(`docs/records/issue-814-fts-scope-stats-2026-12-16.md`)에 둔다. 노드 BM25의 같은 규칙은 [`docs/issue-781-bm25-scope-stats.md`](issue-781-bm25-scope-stats.md)에 있다.
 
 ## 1. 결론
