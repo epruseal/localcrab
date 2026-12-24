@@ -444,7 +444,7 @@ def _write(action: _Action, stores: Any, vectors: list[list[float]] | None) -> N
 
 
 def _confirm(action: _Action, after: _Rows) -> None:
-    """확정하기 전에 저장된 결과를 확인한다. 진단은 없어진 벡터와 색인을 보지 않으므로 따로 본다."""
+    """확정하기 전에 저장된 결과를 확인한다. 진단은 노드의 없어진 벡터와 색인을 판정하지 않으므로 따로 본다."""
     before = action.rows
     if set(audit.judge(_state(after))) & set(REPAIRABLE):
         raise _RowFailedError("still_inconsistent")

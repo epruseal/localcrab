@@ -30,7 +30,7 @@ from typing import Any
 
 from opencrab.common.provenance import Coverage
 from opencrab.grammar import causal
-from opencrab.grammar.manifest import NODE_TYPE_SPACE, node_space
+from opencrab.grammar.manifest import NODE_TYPE_SPACE, SPACES, node_space
 from opencrab.grammar.validator import validate_edge
 from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.claim_status import CLAIM, PROMOTED
@@ -50,11 +50,11 @@ SCHEMA = "localcrab.pack-audit/v1"
 DEFAULT_LIMIT = 20
 _BATCH = 500
 _ENDPOINT_CACHE = 50_000
-_NAMES = 40  # 유형처럼 저장소가 정하는 이름을 싣는 수
+_NAMES = 40  # 싣는 유형 이름의 수
 
 PASS, WARN, FAIL = "pass", "warn", "fail"
-# 검사와 판정. fail은 읽는 사람이 틀리거나 빠진 결과를 보는 상태다. warn은 읽기 결과를 바꾸지 않거나
-# 계약이 남겨 두기로 한 상태다(#696).
+# 검사와 판정. fail은 읽는 사람이 틀리거나 빠진 결과를 보는 상태다. warn은 읽기 결과를 바꾸지 않거나, 바꿔도
+# 다른 검색으로 찾을 수 있거나, 계약이 남겨 두기로 한 상태다(#696, #1129).
 CHECKS: dict[str, str] = {
     "pack_unregistered": FAIL,
     "pack_partial": FAIL,
@@ -361,7 +361,9 @@ class _Store:
         self.vectors = vectors
         self.doc_spaces = _spaces(docs, "doc_nodes")
         self._source_tag = SQLITE.json_get_safe("metadata", "source")
-        self._source_node = SQLITE.json_get_safe("metadata", "node_id")
+        # 글인 값만 노드를 가리킨다. 바이트로 읽는다. UTF-8이 아닌 값이 진단을 멈추지 않게 한다.
+        named = SQLITE.json_field("metadata", "'$.node_id'", safe=True).text
+        self._source_node = f"CAST({named} AS BLOB)"
         self.packs = {str(pack): str(status) for pack, status in sql.execute("SELECT pack_id, status FROM packs")}
 
     def source_rows(self, pack: str | None) -> Iterator[tuple[str, Any, Owner]]:
@@ -418,8 +420,8 @@ class _Store:
                 f"{self._source_tag}, {self._source_node}, text", wanted):
             out[source_id].has_source, out[source_id].source = True, self._source_owner(raw, tag)
             texts[source_id] = text
-            if pointed and pointed != source_id:
-                shown[source_id] = pointed
+            if pointed and (named := pointed.decode("utf-8", "surrogatepass")) != source_id:
+                shown[source_id] = named
         if self.vectors is not None:
             for node_id, owner, meta_owner, text in self.vectors.lookup(wanted):
                 state = out[node_id]
@@ -430,8 +432,8 @@ class _Store:
                 note_missing_vector(node_id, out[node_id], text)
         if shown:
             present = self.in_graph(list(set(shown.values())), None)
-            for source_id, pointed in shown.items():
-                out[source_id].node_missing = pointed not in present
+            for source_id, named in shown.items():
+                out[source_id].node_missing = named not in present
         bare = [node_id for node_id, state in out.items() if state.graph is not None and not state.docs]
         if bare:
             for (node_id,) in self.nodes.conn.execute(
@@ -457,7 +459,7 @@ class _Audit:
         self.expected: Counter[str] = Counter()
         self.types = NODE_TYPE_SPACE | {name: spec["space"] for name, spec in installed_types().items()}
         self.unknown_types: Counter[str] = Counter()
-        self.other_spaces: Counter[tuple[str, str]] = Counter()
+        self.other_spaces: Counter[tuple[str, str | None]] = Counter()
         self.bare_nodes: Counter[str] = Counter()
         self._endpoints: dict[str, tuple[str, Owner, str | None]] = {}
         self.requirements = RequirementCount(limit)
@@ -488,13 +490,14 @@ class _Audit:
                 self.expected["forked_sources_without_vector"] += 1
             if state.graph is not None and self._in_scope(state.graph[0]):
                 self._judge_type(node_id, state)
-                # 원문이 있으면 원문의 검사가 본다. 앵커는 일부러 벡터 없이 쓴다.
+                # 원문이 있으면 원문의 검사가 본다. 앵커는 팩의 기록이고 내용이 아니다.
                 owner, node_type, _ = state.graph
-                if not (state.has_vector or state.has_source or node_id == anchor_node_id(owner or "")):
+                if self.store.vectors is not None and not (
+                        state.has_vector or state.has_source or node_id == anchor_node_id(owner or "")):
                     bare[node_id] = node_type
             for check, owners in judge(state).items():
                 self.found.add(check, owners, node_id)
-        if bare:  # 판본의 노드도 일부러 벡터 없이 쓴다.
+        if bare:  # 판본의 노드는 일부러 벡터 없이 쓴다.
             for node_id in owned_node_ids(self.store.nodes.conn, bare):
                 del bare[node_id]
             self.bare_nodes.update(bare.values())
@@ -506,7 +509,8 @@ class _Audit:
             self.unknown_types[node_type] += 1
             self.found.add("node_type_unknown", {owner}, node_id)
         elif state.space not in (None, self.types[node_type]):
-            self.other_spaces[node_type, str(state.space)] += 1
+            # 문법에 없는 공간은 속성에 적힌 임의의 글일 수 있으므로 싣지 않는다.
+            self.other_spaces[node_type, state.space if state.space in SPACES else None] += 1
             self.found.add("node_space_differs", {owner}, node_id)
 
     def _streams(self) -> Iterator[tuple[str, Iterator[tuple[str, str | None, Any, Any]]]]:
@@ -668,7 +672,7 @@ def _report(audit: _Audit, *, unowned: dict[str, dict[str, int]] | None, skipped
     checks["node_type_unknown"]["types"] = dict(audit.unknown_types.most_common(_NAMES))
     checks["node_space_differs"]["spaces"] = [
         {"node_type": node_type, "space": space, "expected": audit.types[node_type], "count": count}
-        for (node_type, space), count in audit.other_spaces.most_common(_NAMES)]
+        for (node_type, space), count in audit.other_spaces.most_common()]
     if unowned is not None:
         checks["rows_without_pack"]["tables"] = unowned
     gates = {check["gate"] for check in checks.values()}

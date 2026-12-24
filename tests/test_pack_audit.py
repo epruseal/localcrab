@@ -800,9 +800,13 @@ def test_the_nodes_of_a_version_are_written_without_a_vector(single):
 
 
 @pytest.mark.parametrize("pointed, count", [
-    ("nowhere", 1), (f"{A}-e1", 0), (f"{B}-e1", 0), (RAW, 0), ("", 0), (None, 0), (7, 1), (["x"], 1)])
+    ("nowhere", 1), (f"{A}-e1", 0), (f"{B}-e1", 0), (RAW, 0), ("", 0), (None, 0), (7, 0), (["x"], 0), ([], 0), ({}, 0),
+    ("\ud800", 1)])
 def test_a_source_names_a_node_of_the_graph(world, pointed, count):
-    """검색은 원문의 ``node_id``를 노드 id로 보인다. 비었거나 저장 키와 같으면 저장 키를 보이는 것과 같다."""
+    """검색은 원문의 ``node_id``를 노드 id로 보인다. 비었거나 저장 키와 같으면 저장 키를 보이는 것과 같다.
+
+    글이 아닌 값은 노드를 가리키지 않는다. UTF-8이 아닌 값도 진단을 멈추지 않는다.
+    """
     world.run("docs", "UPDATE doc_sources SET metadata = json_set(metadata, '$.node_id', json(?)) WHERE source_id = ?",
               (json.dumps(pointed), RAW))
     for scope in (None, A):
@@ -1062,7 +1066,7 @@ def test_tables_without_a_pack_index_are_scanned_once(world, monkeypatch, json_v
 
 
 def test_memory_does_not_follow_the_number_of_ids(world):
-    """원문만 있는 id를 크게 늘려도 진단이 쥐는 메모리는 묶음의 크기에 머문다."""
+    """원문만 있는 id와 벡터가 없는 노드를 크게 늘려도 진단이 쥐는 메모리는 묶음의 크기에 머문다."""
     import tracemalloc
 
     def peak(scope: str | None, hits: dict[str, int]) -> int:
@@ -1076,9 +1080,13 @@ def test_memory_does_not_follow_the_number_of_ids(world):
     before = {scope: peak(scope, {}) for scope in (None, B)}
     world.run("docs", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000) "
                       "INSERT INTO doc_sources(source_id, text, metadata, ingested_at) "
-                      "SELECT 'many-' || i, 'x', json_object('pack_id', 'beta'), '' FROM n")
+                      "SELECT 'many-' || i, 'x', json_object('pack_id', 'beta', 'node_id', 'gone-' || i), '' FROM n")
+    world.run("graph", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000) "
+                       "INSERT INTO graph_nodes(node_type, node_id, space_id, properties) "
+                       "SELECT 'Entity', 'bare-' || i, 'concept', json_object('pack_id', 'beta') FROM n")
+    hits = dict.fromkeys(("document_missing", "vector_missing", "source_node_missing"), 30_000)
     for scope, small in before.items():
-        assert peak(scope, {"vector_missing": 30_000}) < small + 2_000_000, scope  # id 하나에 약 130바이트를 쥐면 4 MB 가까이 는다
+        assert peak(scope, hits) < small + 2_000_000, scope  # id 하나에 약 130바이트를 쥐면 4 MB 가까이 는다
 
 
 def test_missing_pack_index_scans_once_and_says_so(world):
@@ -1150,8 +1158,12 @@ def test_vector_table_name_ignores_case(world):
 
 
 def test_output_holds_no_body_and_no_property_value(world):
-    for inject in (_edge_missing, _document_type, _vector_orphan, _nan):
+    for inject in (_edge_missing, _document_type, _vector_orphan, _nan, _source_node):
         inject(world)
+    _set_type(world, f"{A}-e0", "OntologyAxis")
+    _set_type(world, f"{A}-e1", "Entity", SECRET)
+    spaces = world.audit(A)["checks"]["node_space_differs"]["spaces"]
+    assert spaces == [{"node_type": "Entity", "space": None, "expected": "concept", "count": 1}]
     for args in (("--all", "--json-values"), (A, "--json-values")):
         result = _cli(world, *args)
         assert result.exit_code == 1

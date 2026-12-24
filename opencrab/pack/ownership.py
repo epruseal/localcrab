@@ -75,8 +75,8 @@ def anchor_node_id(pack_id: str) -> str:
 
 # pack_id 길이 예산 (#180, fork.py 의 기존 파생을 그대로 옮긴 것 -- 이 모듈이
 # 이미 `anchor_node_id` 를 소유하므로 앵커 접두사 길이의 자연스러운 소유자다).
-# 그래프 앵커 노드 id(`anchor_node_id(pack_id)`)가 `NODE_ID_COLUMN_LIMIT`
-# 컬럼에 들어가야 하고, `_negotiate_pack_id` 의 랜덤 충돌 접미사
+# 그래프 앵커 노드 id(`anchor_node_id(pack_id)`)가 노드 id 의 상한
+# `NODE_ID_COLUMN_LIMIT` 안에 들어야 하고, `_negotiate_pack_id` 의 랜덤 충돌 접미사
 # (`-` + 8자리 16진수)까지 감안한, 단순 `len<=256` 보다 더 정확한 상한이다.
 PACK_ID_COLUMN_LIMIT = NODE_ID_COLUMN_LIMIT
 _PACK_ID_COLLISION_SUFFIX_LEN = 9  # "-" + 8자리 16진수, _negotiate_pack_id 재시도 접미사와 동일
