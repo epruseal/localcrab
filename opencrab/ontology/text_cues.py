@@ -78,6 +78,85 @@ def words_and_names(text: str) -> list[tuple[str, str | None]]:
     return [(m.group(), names.get(m.start())) for m in re.finditer(r"\w+", text)]
 
 
+# 원문 키워드 검색이 한 낱말로 보는 끝(#1063). 질의에서 뗄 때와 꼴을 만들 때 같은 목록을 쓴다. "인"은 넣지 않는다.
+# "피고"와 "피고인"은 다른 낱말이다.
+PARTICLES = (*_COMMON_PARTICLES, "에게", "에게는", "에게서", "에도", "에서도", "에서의", "로는", "으로는", "로부터", "으로부터",
+             "로서", "으로서", "로써", "으로써", "와의", "과의", "와는", "과는", "까지의", "마다", "만을", "랑", "이랑", "라고", "이라고", "이며")
+
+
+# 조사 뒤에 조사가 또 붙은 꼴("서울에서만", "까지는"). 목록에는 흔한 것만 있어, 나머지는 긴 낱말의 근거와 헷갈린다.
+# "로"와 "과" 뒤에는 "가"나 "를"이 오지 않으므로 "고속도로를"과 "정신과를"은 "고속도로"와 "정신과"의 근거다.
+_AFTER_ANY = ("은", "는", "도", "만", "만을", "의", "나", "이나", "까지", "까지의", "부터", "처럼", "보다",
+              "라는", "이라는", "이란", "란", "라고", "이라고", "이며")
+_AFTER_MOST = (*_AFTER_ANY, "이", "가", "을", "를", "로", "으로", "로는", "으로는", "에", "에는")
+_STACKS = {**dict.fromkeys(("로", "으로", "로서", "으로서", "로써", "으로써", "와", "과", "랑", "이랑"), _AFTER_ANY),
+           **dict.fromkeys(("에", "에서", "에게", "에게서", "까지", "부터", "만", "처럼", "보다", "마다", "라고", "이라고"), _AFTER_MOST)}
+
+
+def _fits(stem: str, particle: str) -> bool:
+    """Tell if ``particle`` can follow the sound at the end of ``stem``. The sound of a Latin letter is not known."""
+    if stem.isdecimal():
+        return particle[0] not in "만도과"  # Units: "4만", "4도", "4과".
+    if not "가" <= stem[-1] <= "힣":
+        return True
+    final = (ord(stem[-1]) - ord("가")) % 28  # 0: no final consonant, 8: "ㄹ"
+    if particle.startswith("으로"):
+        return final not in (0, 8)
+    if particle.startswith("로"):
+        return final in (0, 8) and stem[-1] != "으"  # "으로" is one particle.
+    if particle[0] in "은이을과":
+        return final != 0
+    return particle[0] not in "는가를와나랑라란" or final == 0
+
+
+def word_forms(stem: str) -> list[str]:
+    """``stem`` alone and with each particle that can follow it."""
+    return [stem, *(stem + particle for particle in PARTICLES if _fits(stem, particle))]
+
+
+def stacked_forms(stem: str) -> set[str]:
+    """``stem`` with two particles, where the second one can follow the first."""
+    return {stem + first + second for first, after in _STACKS.items() if _fits(stem, first) for second in after}
+
+
+class Word(NamedTuple):
+    """A word of a question for the source keyword search (#1063).
+
+    ``stems`` holds each reading of ``token``, the longest first: ``token``
+    itself, then ``token`` without each particle that its end can be. The end
+    can also be a part of the word ("고양이", "고속도로는"), so the caller
+    compares the forms of the stems with the documents that it may read. A name
+    has one stem, the name. ``stems`` is empty when only ``token`` counts.
+    """
+
+    token: str
+    stems: tuple[str, ...]
+
+
+# 하이픈과 점으로 이은 코드("ABC-1234에서")는 조사까지 한 덩어리다.
+_UNIT_RE = re.compile(r"\w+(?:[.-]\w+)*")
+
+
+def _stems(token: str) -> tuple[str, ...]:
+    # A number can have a unit after it ("360도"). Most particles can also be a part of a longer word after
+    # one syllable ("수", "수도").
+    if len(token) < 2 or not re.search(r"[^\W\d_]", token):
+        return ()
+    shorter = {token[:-len(p)] for p in PARTICLES if token.endswith(p) and _fits(token[:-len(p)] or "가", p)}
+    return (token, *sorted((s for s in shorter if re.search(r"\w[가-힣]$", s)), key=len, reverse=True))
+
+
+def question_words(text: str) -> list[Word]:
+    """Return each ``\\w+`` token of a QUERY with its readings, in query order (#1063)."""
+    out: list[Word] = []
+    for unit in _UNIT_RE.findall(text):
+        out += [Word(token, (name,) if name else _stems(token)) for token, name in words_and_names(unit)]
+        number = out[-1].token
+        if number != unit and number.isdecimal() and re.search(r"[A-Za-z]", unit):
+            out[-1] = Word(number, (number,))  # The number is a part of a code, so what follows is no unit.
+    return out
+
+
 def without_particles(text: str) -> str:
     """Return ``text`` without the particles that ``words_and_names`` finds."""
     return _NAME_AND_PARTICLE_RE.sub(r"\1", text)
@@ -134,6 +213,10 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     or three characters is a fragment itself and needs only the joined form
     that the question has.
 
+    A name without a particle gets the joined forms too, when the question has
+    Hangul (#1063). An English question keeps the ``tokenize`` output. Else each
+    of its words would cost a search for each particle.
+
     Hangul that is not a particle can be a part of the name ("LG전자"). Such a
     token keeps the ``tokenize`` output, and its ASCII words are added.
 
@@ -143,11 +226,15 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     text = text.lower()
     tokens: list[str] = []
     forms: dict[str, Form] = {}
+    korean = HANGUL_RE.search(text)
     for token, name in words_and_names(text):
         if name is None:
             tokens += tokenize(token)
             if HANGUL_RE.search(token):
                 tokens += _ASCII_PART_RE.findall(token)
+            elif korean and len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
+                # Documents can hold the name only with a particle ("JSON을").
+                forms.update((token + particle, Form(token, JOINED_WEIGHT, True)) for particle in _COMMON_PARTICLES)
             continue
         tokens.append(name)
         forms[token] = Form(name, JOINED_WEIGHT, True)

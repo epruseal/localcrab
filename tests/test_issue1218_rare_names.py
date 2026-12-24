@@ -182,7 +182,7 @@ def test_a_name_is_rare_up_to_the_limit_and_other_packs_do_not_count(tmp_path, l
 @pytest.mark.parametrize(("ask", "want"), [
     ("드문말 측정", []),                      # 한글 낱말은 드물어도 식별자가 아니다
     ("zx90r에서 측정", ["n003", "n004"]),     # 조사와 붙은 꼴도 같은 이름이다
-    ("zx90r 측정", ["n003"]),
+    ("zx90r 측정", ["n003", "n004"]),         # 조사가 붙은 꼴로만 적힌 문서도 이름을 담았다(#1109)
     ("zx90q에서 측정", []),                   # 비슷한 이름은 조각이 같을 뿐이다
     ("측정 x", []),
     # 한글과 붙은 낱말을 나눈 조각("zx", "023")은 질문의 낱말이 아니다.
@@ -201,8 +201,17 @@ def test_the_forms_of_one_name_count_together(tmp_path, leg):
     """꼴마다 10개 이하여도 이름을 담은 문서가 11개면 드물지 않다."""
     marks = _Marks(tmp_path / "s.db", [("a", f"zx90r에서 측정 {i}") for i in range(6)] + [("a", f"zx90r는 측정 {i}") for i in range(5)])
     assert _marked(getattr(marks, leg)("zx90r에서 zx90r는")) == []
-    # 원문 검색은 질문에 적힌 꼴만 찾아 6개로 센다. 노드 검색은 흔한 조사가 붙은 꼴도 찾아 11개로 센다.
-    assert len(_marked(getattr(marks, leg)("zx90r에서"))) == (6 if leg == "fts" else 0)
+    # 두 낱말 검색은 질문에 적히지 않은 꼴도 찾아 함께 센다(#1109).
+    assert _marked(getattr(marks, leg)("zx90r에서")) == [] == _marked(getattr(marks, leg)("zx90r 측정"))
+
+
+@needs_fts
+def test_a_common_name_with_few_written_forms_is_not_rare(tmp_path, monkeypatch):
+    """흔한 낱말은 적힌 꼴의 문서만 읽는다(#1109). 그 수가 적어도 이름은 드물지 않다."""
+    monkeypatch.setattr("opencrab.stores._source_fts_rank.COMMON_ROWS", RARE_NAME_DOCS + 1)
+    marks = _Marks(tmp_path / "s.db", [("a", "zx90r 측정")] + [("a", f"zx90r을 측정 {i}") for i in range(RARE_NAME_DOCS)])
+    hits = marks.fts("zx90r")
+    assert [h["node_id"] for h in hits] == ["n000"] and _marked(hits) == []
 
 
 @needs_fts

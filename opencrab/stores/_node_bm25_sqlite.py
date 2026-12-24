@@ -14,6 +14,7 @@ reads in one read transaction.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -828,9 +829,10 @@ def _search(
         dfs[term] = df
         cfs[term] = cnt
     if missing:
+        # #1063: a name of a Korean question has many forms, so the terms are one variable.
         for term, df, cnt in conn.execute(
-            f"SELECT term, doc, cnt FROM {VROW} WHERE term IN ({_placeholders(len(missing))})",
-            missing,
+            f"SELECT term, doc, cnt FROM {VROW} WHERE term IN (SELECT value FROM json_each(?))",
+            (json.dumps(missing),),
         ):
             if df:
                 dfs[term] = int(df)
