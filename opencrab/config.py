@@ -248,7 +248,7 @@ class Settings(BaseSettings):
     rerank_api_key: str = Field(default="", alias="RERANK_API_KEY")
     # 연결, 보내기, 응답 읽기의 기다림마다 걸리는 상한(초).
     rerank_timeout: float = Field(default=3.0, gt=0, allow_inf_nan=False, alias="RERANK_TIMEOUT")
-    # 모든 결과의 relevance가 이보다 낮으면 질의가 경고한다. 폭은 모델과 서버마다 달라 기본값이 없다.
+    # 모델이 읽은 글의 가장 높은 relevance가 이보다 낮으면 질의가 경고한다. 폭은 모델과 서버마다 달라 기본값이 없다.
     rerank_min_relevance: float | None = Field(default=None, allow_inf_nan=False, alias="RERANK_MIN_RELEVANCE")
 
     # 질문에 적힌 조문과 별표의 번호가 어느 결과에도 없으면 질의가 경고한다(#664).
