@@ -230,9 +230,9 @@ def test_a_wide_scope_is_counted_one_time_for_a_version(store, monkeypatch):
 
 def test_an_empty_scope_reads_no_term_and_keeps_no_array(store, monkeypatch):
     monkeypatch.setattr(scope_mod, "WIDE_PART", ARRAYS)
-    for _ in range(2):
+    for scans in (1, 0):  # 같은 판의 둘째 검색은 문서 표를 다시 훑지 않는다.
         sent = _statements(store, lambda: _ask(store, "steel beam", ["none"]))
-        assert not [sql for sql in sent if " MATCH " in sql]
+        assert not [sql for sql in sent if " MATCH " in sql] and sum("TOTAL(dl)" in sql for sql in sent) == scans
     assert _ask(store, "steel beam", ["none"]) == ([], []) and not store._bm25_cache._gen.postings
 
 
