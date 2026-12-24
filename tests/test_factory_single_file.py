@@ -1599,6 +1599,30 @@ def test_single_delete_and_fork_preflight_on_the_published_root(tmp_path, monkey
         _close_all((graph, docs, vec, sql))
 
 
+def test_two_spellings_of_the_file_share_one_object(tmp_path, monkeypatch, _fresh_single_registry):
+    """#1219: ``root//single.db``로 만든 저장소를 닫아도 먼저 연 저장소의 잠금이 남는다."""
+    from opencrab.stores import factory
+
+    built = _authorized_root(tmp_path, monkeypatch)
+    _point_at(monkeypatch, built.root)
+    settings = _single_settings(built.root)
+    first = factory.make_doc_store(settings)
+    second = other = billing = None
+    try:
+        settings.single_sqlite_file = f"{built.root}//single.db"
+        second = factory.make_doc_store(settings)
+        other = factory.make_sql_store(settings)
+        assert first._shared is second._shared is other.shared_file
+        billing = factory.make_billing_sql_store(settings, other)
+        assert billing.available
+        second.close()
+        assert not first._shared._closed
+    finally:
+        for store in (first, second, billing, other):
+            if store is not None:
+                store.close()
+
+
 # ---------------------------------------------------------------------------
 # B1: 공유 연결 없이 단일 파일을 여는 경로의 보호 검사(#671, 설계 6판 V1~V8c)
 # ---------------------------------------------------------------------------

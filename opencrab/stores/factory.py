@@ -95,13 +95,22 @@ def _refuse_inside_unit() -> None:
         raise RuntimeError("single SQLite store construction cannot enter an active unit of work")
 
 
+def _single_path(settings: Settings) -> str:
+    """단일 파일의 경로. 등록부의 열쇠이므로 같은 파일을 늘 같은 글로 적는다.
+
+    ``root//single.db``가 다른 열쇠가 되면 한 파일의 공유 객체가 둘이 된다. 그 하나를 닫을 때 다른 하나의 잠금이
+    풀린다(#1219). 폴더의 다른 표기는 ``_single_mode_checks``가 거부한다.
+    """
+    return os.path.join(*os.path.split(settings.single_sqlite_file))
+
+
 def _single_mode_checks(settings: Settings) -> str:
     """단일 모드 설정을 검사하고 single.db 경로를 돌려준다. 파일을 만지기 전에 거부한다."""
     if settings.storage_mode != "sqlite":
         raise RuntimeError("single SQLite requires STORAGE_MODE=sqlite")
     if settings.vector_backend_resolved != "sqlite-vec":
         raise RuntimeError("single SQLite requires the sqlite-vec vector backend")
-    path = settings.single_sqlite_file
+    path = _single_path(settings)
     message = "single SQLite requires LOCAL_DATA_DIR to be the database directory"
     if not os.path.isabs(path):
         raise RuntimeError(message)
@@ -558,7 +567,7 @@ def make_billing_sql_store(settings: Settings, sql_store: Any) -> Any:
     if getattr(settings, "single_sqlite_file", ""):
         # 결속을 마친 열린 SQL 저장소가 아니면 billing 파일을 만들지 않는다. 호출 순서에 기대지 않는다.
         _refuse_inside_unit()  # _SINGLE_FILES_LOCK을 잡기 전이어야 한다.
-        path = settings.single_sqlite_file
+        path = _single_path(settings)
         shared = getattr(sql_store, "shared_file", None)
         with _SINGLE_FILES_LOCK:
             bound = _SINGLE_FILES.get(path)
