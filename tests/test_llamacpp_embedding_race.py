@@ -395,7 +395,7 @@ def test_inference_calls_on_one_model_never_overlap(tmp_path, monkeypatch) -> No
     _install_fake_llama_cpp(monkeypatch, lambda **kwargs: llm)  # noqa: ARG005
     gguf = tmp_path / "model.gguf"
     gguf.write_bytes(b"not a real gguf, never read by the fake Llama ctor")
-    emb = LlamaCppEmbeddingFunction(gguf_path=str(gguf), idle_unload_seconds=0)
+    emb = LlamaCppEmbeddingFunction(gguf_path=str(gguf), dim=2, idle_unload_seconds=0)
     # raising=False: before #577 the attribute does not exist; the assertions
     # below then fail because the code never takes the lock.
     probe = _RaceLock(race_point)

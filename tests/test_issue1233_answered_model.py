@@ -97,6 +97,8 @@ def test_the_list_is_read_again_after_a_while(server, caplog):
     server.answers, server.listed = [OTHER], [OTHER]
     remote = _remote()
     assert remote(["a"]) == [UNIT]
+    server.now += openai_embedding._MODELS_AGE
+    assert remote(["a"]) == [UNIT]
     server.listed = [OTHER, ASKED]
     server.now += openai_embedding._MODELS_AGE - 1
     assert remote(["a"]) == [UNIT]
@@ -108,7 +110,7 @@ def test_the_list_is_read_again_after_a_while(server, caplog):
     server.now += openai_embedding._MODELS_AGE
     with pytest.raises(EmbeddingAnswerError):
         remote(["a"])
-    assert server.asked.count("models") == 3 and len(_warnings(caplog)) == 1
+    assert server.asked.count("models") == 4 and len(_warnings(caplog)) == 1
 
 
 def test_each_batch_and_window_is_checked(server, monkeypatch):
