@@ -805,12 +805,15 @@ def _search(
     slots = name_slots(forms)
     if not q_terms or not pack_set:
         return [], warnings
-    # #554: the state row alone does not prove that the index tables agree. Every search
-    # checks its own snapshot and reuses no earlier pass, so the check does not depend on the
-    # #667 version token.
-    fault = serving_fault(conn, pending=n_pending > 0)
-    if fault is not None:
-        raise IndexIntegrityError(f"node BM25 index fails a serving check: {fault}")
+    # #554: the state row alone does not prove that the index tables agree, so a search checks
+    # its own snapshot. #1235: a session has the version of this snapshot, so one pass serves
+    # every search of that version. A fault is not kept.
+    if session is None or not session.serving_ok():
+        fault = serving_fault(conn, pending=n_pending > 0)
+        if fault is not None:
+            raise IndexIntegrityError(f"node BM25 index fails a serving check: {fault}")
+        if session is not None:
+            session.serving_passed()
     stats = conn.execute(f"SELECT doc_count, total_len FROM {STATS} WHERE id=1").fetchone()
     n_docs = int(stats[0]) if stats else 0
     if n_docs <= 0:

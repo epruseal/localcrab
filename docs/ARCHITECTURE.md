@@ -180,6 +180,9 @@ HTTP 서버의 줄에서 기다린 시간, 초기화 잠금 대기와 `write.loc
 `state_changed`(계획 뒤 다른 쓰기가 같은 id를 차지함), `mismatch`(그 밖)다. `mismatch`는 계획 함수가 실제 글과
 어긋난 결함을 뜻한다.
 
+`scripts/import_obsidian_vault.py`도 `prepared_write`를 쓴다(#1212). 다만 표에 없는 글은 잠금 안에서 임베딩하지 않고
+벡터 없이 저장한 뒤 그 수를 알린다.
+
 팩 적재 스크립트는 `opencrab.pack.load.prepared_load`로 같은 순서를 쓴다(#1058). 부르는 방법은
 [팩 계약 계층 6-4절](pack-contract-layer.md#6-4-적재의-임베딩은-writelock을-잡기-전에-끝낼-수-있다-1058)에 있다. 이
 입구의 표는 성공한 벡터만 갖고 잠금 안에서는 읽기만 한다. 그래서 이유의 뜻이 조금 다르다. `prepare_failed`는

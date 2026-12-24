@@ -607,8 +607,9 @@ def test_a_write_by_any_connection_starts_a_new_generation(tmp_path, lowered):
 def test_a_warm_query_reads_no_vocabulary_table(tmp_path, lowered):
     """Negative control: only statements on the two fts5vocab tables are counted.
 
-    #554: every search reads the first row of the instance table in its serving check.
-    That read does not depend on the query terms, so only that exact statement is left out.
+    #554: the serving check reads the first row of the instance table. #1235: only the first
+    search of a version checks. That read does not depend on the query terms, so only that
+    exact statement is left out.
     """
     store = _store(tmp_path)
     _skewed(store)
@@ -618,17 +619,17 @@ def test_a_warm_query_reads_no_vocabulary_table(tmp_path, lowered):
     store._fts_read_conn().set_trace_callback(seen.append)
     probe = f"SELECT 1 FROM {nbm.VINST} LIMIT 1"
 
-    def vocab_reads():
+    def vocab_reads(checks=0):
         seen.clear()
         _search(store, q, ["pa"], limit=10)
-        assert sum(1 for sql in seen if sql.strip() == probe) == 1
+        assert sum(1 for sql in seen if sql.strip() == probe) == checks
         return sum(1 for sql in seen
                    if (nbm.VINST in sql or nbm.VROW in sql) and sql.strip() != probe)
 
-    counts = [vocab_reads() for _ in range(4)]
+    counts = [vocab_reads(checks=1), *(vocab_reads() for _ in range(3))]
     assert counts[0] > 0 and counts[-1] == 0, counts
     store.upsert_node_doc("evidence", "Note", "rnew", {"text": "qxrare alpha", "pack_id": "pa"})
-    assert vocab_reads() > 0
+    assert vocab_reads(checks=1) > 0
 
 
 def test_a_replaced_database_file_switches_the_cache_off(tmp_path, lowered):

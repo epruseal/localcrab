@@ -24,7 +24,7 @@ import re
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
@@ -53,7 +53,7 @@ from opencrab.pack.write_gate import public_properties
 from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_ID
 from opencrab.stores import _prepared_embeddings
 from opencrab.stores._graph_protocol import GraphStoreExtended
-from opencrab.stores._source_integrity import validate_source_row_payload
+from opencrab.stores._source_integrity import PackScope, validate_source_row_payload
 from opencrab.stores.resilient_embedding import fallback_trace
 from opencrab.versions.coords import ReadError
 from opencrab.versions.search import DEGRADED_WARNING as _VERSION_DEGRADED_WARNING
@@ -451,7 +451,7 @@ class _SourceRows:
         self._read = getattr(doc_store, "get_source_scoped_exact", None)
         self._rows: dict[str, Any] = {}
 
-    def get_source_scoped_exact(self, source_id: str, pack_ids: list[str]) -> Any:
+    def get_source_scoped_exact(self, source_id: str, pack_ids: Collection[str]) -> Any:
         if source_id not in self._rows:
             self._rows[source_id] = None
             if callable(self._read):
@@ -464,7 +464,7 @@ def _source_provenance(
     source_id: Any,
     text: Any,
     *,
-    permitted_packs: set[str],
+    permitted_packs: Collection[str],
 ) -> tuple[dict[str, str], Mapping[str, Any]] | None:
     """Return private proof and the stored metadata only for one unchanged, scoped source row."""
     if not isinstance(text, str):
@@ -474,26 +474,27 @@ def _source_provenance(
 
 
 def _proven_source(
-    doc_store: Any, source_id: Any, permitted_packs: set[str], **expected: str
+    doc_store: Any, source_id: Any, permitted_packs: Collection[str], **expected: str
 ) -> tuple[dict[str, str], Mapping[str, Any]] | None:
     """Read one scoped source row. Return its private proof and the row, or None when the row proves nothing.
 
     The row-payload judgment is one shared G1 function. This function only
-    reads the scoped row and shapes the proof.
+    reads the scoped row and shapes the proof. A query passes one ``PackScope`` for all its rows.
     """
-    if not isinstance(source_id, str) or not permitted_packs:
+    scope = PackScope(permitted_packs)
+    if not isinstance(source_id, str) or not scope:
         return None
     read_exact = getattr(doc_store, "get_source_scoped_exact", None)
     if not callable(read_exact):
         return None
     try:
-        row = read_exact(source_id, sorted(permitted_packs))
+        row = read_exact(source_id, scope)
     except Exception:
         logger.debug("Exact source proof read failed", exc_info=True)
         return None
     validated = validate_source_row_payload(
         row,
-        permitted_packs=permitted_packs,
+        permitted_packs=scope,
         expected_source_id=source_id,
         **expected,
     )
@@ -507,7 +508,7 @@ def _add_provenance(
     item: dict[str, Any],
     doc_store: Any,
     source_id: Any,
-    permitted_packs: set[str],
+    permitted_packs: PackScope,
 ) -> dict[str, Any]:
     """Attach non-public evidence to a source result without mutating it."""
     proven = _source_provenance(
@@ -575,7 +576,7 @@ def _with_own_source(
     metadata: dict[str, Any],
     read_node: Callable[[], dict[str, Any] | None],
     source_rows: _SourceRows,
-    permitted_packs: set[str],
+    permitted_packs: PackScope,
     *,
     spaces: list[str] | None,
     revision: bool,
@@ -1523,7 +1524,7 @@ class HybridQuery:
         # A locator is private proof of a source row inside the caller's full
         # readable scope AND the searched packs. An absent full scope leaves
         # the searched packs as the only bound.
-        proof_packs = set(pack_ids) & (full_scope if full_scope is not None else set(pack_ids))
+        proof_packs = PackScope(set(pack_ids) & (full_scope if full_scope is not None else set(pack_ids)))
         joins = prefer_pack and limit >= 1 and len(set(pack_ids)) > 1
         search = functools.partial(
             self._search, question, source_rows=source_rows, proof_packs=proof_packs, spaces=spaces,
@@ -1556,7 +1557,7 @@ class HybridQuery:
         pack_ids: list[str],
         *,
         source_rows: _SourceRows,
-        proof_packs: set[str],
+        proof_packs: PackScope,
         spaces: list[str] | None,
         limit: int,
         graph_depth: int,
@@ -1799,7 +1800,7 @@ class HybridQuery:
         version: Any,
         canonical_ids: bool,
         source_rows: _SourceRows,
-        proof_packs: set[str],
+        proof_packs: PackScope,
     ) -> QueryOutcome:
         """The first ``limit`` ranked items as results. See ``query`` for the parameters."""
         # Two steps can need the same node, so each node is read once.
@@ -2036,7 +2037,7 @@ class HybridQuery:
         limit: int,
         read_node: Callable[[str], dict[str, Any] | None],
         source_rows: _SourceRows,
-        proof_packs: set[str],
+        proof_packs: PackScope,
         spaces: list[str] | None,
     ) -> list[dict[str, Any]]:
         """The first ``limit`` items. A session record without a text gives its place to the text (#1217).
