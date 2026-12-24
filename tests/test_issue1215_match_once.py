@@ -174,6 +174,29 @@ def test_the_arrays_count_toward_the_byte_limit(store, monkeypatch):
 
 
 @pytest.mark.parametrize("change", ["fewer", "other-order", "repeat"])
+def test_kept_numbers_that_disagree_fall_back_as_before(store, monkeypatch, caplog, change):
+    """공간의 조건을 통과한 번호도 수와 차례를 본다. 빠진 문서는 이미 본 것이라 다음 낱말이 되찾지 못한다."""
+    ask = {"spaces": ["evidence"], "limit": 500}
+    monkeypatch.setattr(scope_mod, "WIDE_PART", JOINS)
+    want = _ask(store, "steel", ["pa"], **ask)
+    kept = len(want[0])
+    monkeypatch.setattr(scope_mod, "WIDE_PART", ARRAYS)
+    store._bm25_cache = cmod.PostingCache()
+    real = prune._ints
+
+    def ints(text):
+        rows = real(text)
+        if rows.size != kept:
+            return rows
+        return {"fewer": rows[1:], "other-order": rows[::-1], "repeat": np.repeat(rows, 2)[:kept]}[change]
+
+    monkeypatch.setattr(prune, "_ints", ints)
+    caplog.set_level(logging.WARNING)
+    assert _ask(store, "steel", ["pa"], **ask) == want and kept > 2
+    assert "fell back to the full scan: match text" in caplog.text
+
+
+@pytest.mark.parametrize("change", ["fewer", "other-order", "repeat"])
 def test_a_match_set_that_disagrees_falls_back_as_before(store, monkeypatch, caplog, change):
     """수나 차례가 어긋난 MATCH 결과는 쓰지 않는다. df는 낱말 표에서 세고 가지치기는 전체 계산으로 물러난다."""
     monkeypatch.setattr(scope_mod, "WIDE_PART", JOINS)
@@ -196,6 +219,42 @@ def test_a_match_set_that_disagrees_falls_back_as_before(store, monkeypatch, cap
     assert "fell back to the full scan: match count" in caplog.text
 
 
+def test_other_packs_do_not_stop_the_search_at_the_text_limit(tmp_path, monkeypatch):
+    """다른 팩의 번호가 SQLite의 글 길이 한도를 넘겨도 답과 경고가 같다(#781)."""
+    monkeypatch.setattr(scope_mod, "WIDE_PART", 4)
+    store = _store(tmp_path)
+    _write(store, [_node("a", "steel", "pa"), *(_node(f"b{i:03d}", "beam", "pb") for i in range(600))])
+    conns = {id(c): c for c in (store._conn, store._fts_read_conn())}.values()
+    before = [conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1800) for conn in conns]
+    first = _ask(store, "steel", ["pa"])
+    for conn, limit in zip(conns, before):
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)
+    _write(store, [_node(f"b{i:03d}", "steel", "pb") for i in range(600)])
+    for conn in conns:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1800)
+    with pytest.raises(sqlite3.DataError):
+        store._fts_read_conn().execute(f"SELECT group_concat(doc_key, ' ') FROM {nbm.DOCS}").fetchone()
+    assert _ask(store, "steel", ["pa"]) == first and [hit[1] for hit in first[0]] == ["a"]
+    store.close()
+
+
+def test_a_wide_scope_is_counted_one_time_for_a_version(store, monkeypatch):
+    monkeypatch.setattr(scope_mod, "WIDE_PART", 4)
+    counts = []
+    for _ in range(2):
+        sent = _statements(store, lambda: _ask(store, "steel", PACKS))
+        counts.append(sum("TOTAL(dl)" in sql for sql in sent))
+    assert counts == [2, 0]
+
+
+def test_empty_arrays_do_not_grow_the_cache_without_a_limit(store, monkeypatch):
+    monkeypatch.setattr(scope_mod, "WIDE_PART", ARRAYS)
+    store._bm25_cache = cmod.PostingCache(max_stats=6)
+    for i in range(20):
+        assert _ask(store, "steel beam", [f"none{i}"]) == ([], [])
+    assert len(store._bm25_cache._gen.postings) == 6
+
+
 def test_a_count_that_is_not_the_df_is_not_used(store):
     conn = store._fts_read_conn()
     df, cf = conn.execute(f"SELECT doc, cnt FROM {nbm.VROW} WHERE term='steel'").fetchone()
@@ -205,7 +264,7 @@ def test_a_count_that_is_not_the_df_is_not_used(store):
         assert docs.holding("steel", df + wrong, cf) is None
         assert docs.holding("steel", df + wrong, cf) is None  # 두 번째 물음도 같은 답이다.
     docs = scope_mod.ScopeDocs(conn, nbm.FTS, nbm.DOCS, ("pa",), None, keys, keys)
-    assert docs.holding("steel", df, cf).sum() == df
+    assert docs.holding("steel", df, cf).size == df
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -253,10 +312,10 @@ def test_a_refused_document_is_checked_one_time(store, monkeypatch):
 
 
 @pytest.mark.parametrize("seed", range(20))
-def test_found_is_the_set_test(seed):
+def test_places_are_the_set_test(seed):
     rng = np.random.default_rng(seed)
     keys, rows = (np.unique(rng.integers(1, 60, rng.integers(0, 40))) for _ in range(2))
-    assert scope_mod._found(keys, rows).tolist() == np.isin(keys, rows).tolist()
+    assert scope_mod._places(keys, rows).tolist() == np.flatnonzero(np.isin(keys, rows)).tolist()
 
 
 def test_the_list_takes_the_place_of_the_flags(monkeypatch):

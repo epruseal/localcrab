@@ -23,18 +23,20 @@ from opencrab.stores import _node_bm25_prune as _prune
 WIDE_PART = 4
 
 
-def _found(keys: np.ndarray, rows: np.ndarray) -> np.ndarray:
-    """The mask of ``keys`` that are in ``rows``. Both ascend and have no repeat."""
+def _places(keys: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """The places in ``keys`` of those that are in ``rows``. Both ascend and have no repeat.
+
+    The work and the result follow the smaller array, so a rare term is cheap in a large scope.
+    """
     if rows.size < keys.size:
         at = np.minimum(np.searchsorted(keys, rows), keys.size - 1)
-        mask = np.zeros(keys.size, dtype=bool)
-        mask[at[keys[at] == rows]] = True
-        return mask
-    return rows[np.minimum(np.searchsorted(rows, keys), rows.size - 1)] == keys
+        return at[keys[at] == rows].astype(np.int32)
+    return np.flatnonzero(rows[np.minimum(np.searchsorted(rows, keys), rows.size - 1)] == keys).astype(np.int32)
 
 
-def _ascends(keys: np.ndarray) -> bool:
-    return not np.any(np.diff(keys) <= 0)
+def _whole(keys: np.ndarray, count: int) -> bool:
+    """True when ``keys`` are ``count`` numbers that ascend and have no repeat."""
+    return keys.size == count and not np.any(np.diff(keys) <= 0)
 
 
 class ScopeDocs:
@@ -52,45 +54,53 @@ class ScopeDocs:
         self.dl = dl
 
     def holding(self, term: str, df: int, cf: int) -> np.ndarray | None:
-        """The mask of the documents that hold ``term``.
+        """The places in ``keys`` of the documents that hold ``term``.
 
         ``None`` when the MATCH set does not have the ``df`` documents of the vocabulary
-        (#567 design 6.5). The mask of a heavy term stays in the cache, as its postings do.
+        (#567 design 6.5). The places of a heavy term stay in the cache, as its postings do.
         """
         if term in self._held:
             return self._held[term]
         name = ("scope", self._packs, term)
         heavy = self._session is not None and cf > _prune.FULL_SCAN_CF_MAX
         hit = self._session.postings_get(name) if heavy else None
-        mask = hit[0] if hit is not None else self._read(term, df)
-        if heavy and hit is None and mask is not None:
-            self._session.postings_put(name, mask)
-        self._held[term] = mask
-        return mask
+        places = hit[0] if hit is not None else self._read(term, df)
+        if heavy and hit is None and places is not None:
+            self._session.postings_put(name, places)
+        self._held[term] = places
+        return places
 
     def _read(self, term: str, df: int) -> np.ndarray | None:
-        rows = _prune._ints(self._conn.execute(
-            f"SELECT group_concat(rowid, ' ') FROM {self._fts} WHERE {self._fts} MATCH ?",
-            (_prune.match_phrase(term),),
-        ).fetchone()[0])
-        return _found(self.keys, rows) if rows.size == df and _ascends(rows) else None
+        try:
+            text = self._conn.execute(
+                f"SELECT group_concat(rowid, ' ') FROM {self._fts} WHERE {self._fts} MATCH ?",
+                (_prune.match_phrase(term),),
+            ).fetchone()[0]
+        except sqlite3.DataError:
+            return None  # Longer than the text limit of SQLite. Other packs must not stop the search.
+        rows = _prune._ints(text)
+        return _places(self.keys, rows) if _whole(rows, df) else None
 
     def accepted(self, keys: np.ndarray, spaces: list[str] | None, row_cond: str | None) -> np.ndarray:
-        """The mask of ``keys`` whose document row passes the space and version conditions.
+        """The places of the ``keys`` whose document row passes the space and version conditions.
 
-        The search reads only documents of the packs here, so it does not start at the term.
+        This and ``_match_docs`` are the two entries of a candidate. A new condition on the
+        documents goes into both.
         """
         conds = [row_cond] if row_cond is not None else []
         if spaces:
             conds.append(f"d.space IN ({','.join('?' for _ in spaces)})")
         if not conds or not keys.size:
-            return np.ones(keys.size, dtype=bool)
-        text = self._conn.execute(
-            f"SELECT group_concat(d.doc_key, ' ') FROM json_each(?) j "
+            return np.arange(keys.size)
+        count, text = self._conn.execute(
+            f"SELECT count(*), group_concat(d.doc_key, ' ') FROM json_each(?) j "
             f"CROSS JOIN {self._docs} d ON d.doc_key = j.value WHERE {' AND '.join(conds)}",
             (json.dumps(keys.tolist()), *(spaces or [])),
-        ).fetchone()[0]
-        return _found(keys, _prune._ints(text))
+        ).fetchone()
+        kept = _prune._ints(text)
+        if not _whole(kept, count):
+            raise _prune.PruneFallbackError("match text")
+        return _places(keys, kept)
 
 
 def read_scope(
@@ -122,7 +132,7 @@ def read_scope(
         n, length = n + more, length + more_length
     else:
         keys, dl = _prune._ints(keys_text), _prune._ints(dl_text)
-        if keys.size == dl.size == n and _ascends(keys):
+        if dl.size == n and _whole(keys, n):
             found = ScopeDocs(conn, fts, docs, packs, session, keys, dl)
             if session is not None:
                 session.postings_put(name, keys, dl)

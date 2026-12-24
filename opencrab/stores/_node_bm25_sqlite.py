@@ -693,7 +693,7 @@ def _scope_frequencies(
                 continue
         if scope is not None:
             held = scope.holding(term, df, cfs[term])
-            total, scoped = (df, held.sum()) if held is not None else (None, None)
+            total, scoped = (df, held.size) if held is not None else (None, None)
         else:
             total, scoped = conn.execute(
                 f"SELECT (SELECT count(*) FROM {FTS} WHERE {FTS} MATCH ?1), count(*) "

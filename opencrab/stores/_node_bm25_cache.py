@@ -39,7 +39,7 @@ class _Generation:
         # names the value ("docs" or "df"), so it never meets a key of ``stats``.
         self.scope: dict[tuple, tuple[int, ...]] = {}
         # term -> (doc keys, tf). #1215: ("scope", packs) -> (doc keys, dl) of the documents of
-        # the packs, and ("scope", packs, term) -> the mask of those that hold the term.
+        # the packs, and ("scope", packs, term) -> the places there of those that hold the term.
         self.postings: OrderedDict[Hashable, tuple[np.ndarray, ...]] = OrderedDict()
         self.bytes = 0
 
@@ -135,7 +135,8 @@ class PostingCache:
             old = gen.postings.pop(term, None)
             if old is not None:
                 gen.bytes -= _bytes(old)
-            while gen.postings and gen.bytes + size > self._max_bytes:
+            # The count has a limit too: an empty array has no bytes, but its entry does (#1215).
+            while gen.postings and (gen.bytes + size > self._max_bytes or len(gen.postings) >= self._max_stats):
                 gen.bytes -= _bytes(gen.postings.popitem(last=False)[1])
             gen.postings[term] = arrays
             gen.bytes += size

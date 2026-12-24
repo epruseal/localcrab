@@ -440,8 +440,8 @@ def _match_docs(
     """(doc keys, dl) of the term's documents in the packs and spaces.
 
     ``row_cond`` (#810 HS1) is a SQL condition on ``d.node_id`` without binds.
-    It is the only candidate entry, so the pruner never takes a document that
-    the condition rejects (design 6.3).
+    This and ``ScopeDocs.accepted`` (#1215) are the two candidate entries, so the
+    pruner never takes a document that the condition rejects (design 6.3).
 
     ``CROSS JOIN`` keeps the full-text table as the outer loop (#1193). With a space
     condition, SQLite can start at the (space, node_id) index of the documents instead. It
