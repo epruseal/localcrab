@@ -165,23 +165,24 @@ def test_the_line_holds_no_text_pack_or_id(env, lines, caplog):
 @needs_fts
 def test_the_rest_query_leaves_the_same_line(env, lines, monkeypatch):
     import apps.api.main as api
+    from opencrab.services import result_caps
 
     total = env.rest(MARK)["total"]
     with pytest.raises(HTTPException):
         env.rest(MARK, valid_at="어제")
-    for code in (400, 503):
-        monkeypatch.setattr(api, "_answer_query", _fails(code))
-        with pytest.raises(HTTPException):
-            env.rest(MARK)
     # 깊은 행이 있는 답은 미리 직렬화되어 나간다(#1010). 그래도 결과를 센다.
     deep: dict[str, Any] = {}
     for _ in range(95):
         deep = {"a": deep}
-    monkeypatch.setattr(api, "_answer_query", lambda *args: {"results": [deep]})
+    monkeypatch.setattr(result_caps, "apply_response_budget", lambda response, **kw: {**response, "deep": deep})
     assert isinstance(env.rest(MARK), api.Response)
+    for code in (400, 503):
+        monkeypatch.setattr(api, "_answer_query", _fails(code))
+        with pytest.raises(HTTPException):
+            env.rest(MARK)
     assert [(line["tool"], line["status"], line["results"]) for line in lines()] == [
-        ("rest.query", "ok", str(total)), ("rest.query", "rejected", "-"),
-        ("rest.query", "rejected", "-"), ("rest.query", "tool_error", "-"), ("rest.query", "ok", "1"),
+        ("rest.query", "ok", str(total)), ("rest.query", "rejected", "-"), ("rest.query", "ok", str(total)),
+        ("rest.query", "rejected", "-"), ("rest.query", "tool_error", "-"),
     ]
 
 
