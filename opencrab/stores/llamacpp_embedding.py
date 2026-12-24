@@ -31,6 +31,7 @@
 
 import ctypes
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -38,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.observability.db_errors import redacted_chain_text
-from opencrab.stores._embedding_utils import l2_normalize, require_dim
+from opencrab.stores._embedding_utils import LocalModelUnavailableError, l2_normalize, require_dim
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,9 @@ class LlamaCppEmbeddingFunction:
         않는다(프로세스 수명 동안 상주, 종전 동작). 설계: docs/issue-508-gguf-fallback-release.md
     clock : Callable[[], float]
         유휴 시간 판정에 쓰는 단조 시계. 시험이 대체한다.
+    download : bool
+        파일이 없을 때 KURE-v1을 내려받아 쓴다. 설정한 모델이 KURE-v1이 아니면 거짓을 준다. 다른 모델의
+        벡터를 섞지 않도록 ``LocalModelUnavailableError``로 끝난다(#1241).
     """
 
     def __init__(
@@ -76,8 +80,10 @@ class LlamaCppEmbeddingFunction:
         n_ctx: int = 512,
         idle_unload_seconds: float = 120.0,
         clock: Callable[[], float] = time.monotonic,
+        download: bool = True,
     ) -> None:
         self._gguf_path = gguf_path
+        self._download = download
         self._dim = dim
         self._n_threads = n_threads
         self._n_ctx = n_ctx
@@ -219,7 +225,7 @@ class LlamaCppEmbeddingFunction:
         경우는 여전히 데드락이다(이 클래스에는 그런 호출자가 없다).
 
         GGUF 파일이 없으면 huggingface_hub 로 자동 다운로드를 시도한다.
-        다운로드 실패 시 안내 메시지와 함께 RuntimeError 를 발생시킨다.
+        다운로드 실패 시 안내 메시지와 함께 LocalModelUnavailableError 를 발생시킨다.
         """
         if lease:
             with self._state_lock:
@@ -263,12 +269,17 @@ class LlamaCppEmbeddingFunction:
         import os
         # ── GGUF 파일 존재 확인 / 자동 다운로드 ──────────────────
         if not self._gguf_path or not os.path.exists(self._gguf_path):
+            if not self._download:
+                raise LocalModelUnavailableError(
+                    "로컬 대체 모델은 KURE-v1인데 OPENAI_EMBED_MODEL은 다른 모델이라 대신 쓸 수 없습니다. "
+                    "같은 모델의 GGUF 파일이 있으면 LOCAL_GGUF_PATH에 그 경로를 적으세요."
+                )
             self._gguf_path = _ensure_local_gguf(self._gguf_path)
 
         try:
             from llama_cpp import Llama  # type: ignore[import]
         except ImportError as exc:
-            raise RuntimeError(
+            raise LocalModelUnavailableError(
                 "llama-cpp-python 이 설치되지 않았습니다. "
                 "pip install llama-cpp-python 으로 설치하세요."
             ) from exc
@@ -421,6 +432,12 @@ _HF_FILENAME = "KURE-v1-Q8_0.gguf"
 # 저사양 환경은 LOCAL_GGUF_PATH 로 Q4_K_M 등 다른 양자화를 직접 지정 가능.
 
 
+def is_kure_v1(model: str) -> bool:
+    """모델의 이름이 KURE-v1을 가리키는가(#1241). 서버마다 이름이 달라 ``kure``가 있고 다른 판이 없으면 그렇다고 본다."""
+    _, kure, rest = model.casefold().partition("kure")
+    return bool(kure) and all(float(version) == 1 for version in re.findall(r"v(\d+(?:\.\d+)?)", rest))
+
+
 def _ensure_local_gguf(requested_path: str) -> str:
     """GGUF 파일이 없으면 HuggingFace 에서 자동 다운로드.
 
@@ -436,7 +453,7 @@ def _ensure_local_gguf(requested_path: str) -> str:
 
     Raises
     ------
-    RuntimeError
+    LocalModelUnavailableError
         다운로드 실패 시 안내 메시지 포함.
     """
     import os
@@ -459,7 +476,7 @@ def _ensure_local_gguf(requested_path: str) -> str:
     try:
         from huggingface_hub import hf_hub_download  # type: ignore[import]
     except ImportError as exc:
-        raise RuntimeError(
+        raise LocalModelUnavailableError(
             f"KURE GGUF 자동 다운로드 실패: huggingface_hub 미설치.\n"
             f"  pip install huggingface_hub 후 재시도하거나\n"
             f"  huggingface-cli download {_HF_REPO} {_HF_FILENAME} "
@@ -480,7 +497,7 @@ def _ensure_local_gguf(requested_path: str) -> str:
     except Exception as exc:
         # #906: 하위 예외의 문장은 URL이나 경로를 담을 수 있다. 문장에는 형 이름만 두고 원인은
         # ``from exc`` 연쇄로 남긴다.
-        raise RuntimeError(
+        raise LocalModelUnavailableError(
             f"KURE GGUF 자동 다운로드 실패: {type(exc).__name__}\n"
             f"  수동 다운로드:\n"
             f"    huggingface-cli download {_HF_REPO} {_HF_FILENAME} "

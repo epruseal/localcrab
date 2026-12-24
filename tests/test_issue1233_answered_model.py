@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from opencrab.stores import openai_embedding, resilient_embedding
-from opencrab.stores._embedding_utils import EmbeddingAnswerError
+from opencrab.stores._embedding_utils import EmbeddingAnswerError, LocalModelUnavailableError
 from opencrab.stores.llamacpp_embedding import LlamaCppEmbeddingFunction
 from opencrab.stores.openai_embedding import OpenAIEmbeddingFunction
 from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
@@ -27,15 +27,19 @@ WARNING = "다른 이름으로 답했다"
 @pytest.fixture
 def server(monkeypatch):
     """``answers``는 요청마다 답할 이름이고 마지막 것을 되풀이한다. ``listed``가 ``None``이면 목록이 없다."""
-    made = SimpleNamespace(answers=[ASKED], listed=[ASKED, OTHER], vector=[3.0, 0.0], asked=[], now=1000.0)
+    made = SimpleNamespace(answers=[ASKED], listed=[ASKED, OTHER], roots={}, vector=[3.0, 0.0], asked=[], now=1000.0, delay=0.0, down=False)
 
     def handle(self, request):
         path = request.url.path.rsplit("/", 1)[1]
         made.asked.append(path)
         if path == "models":
+            made.now += made.delay
             if made.listed is None:
                 return httpx.Response(404)
-            return httpx.Response(200, json={"data": [{"id": name} for name in made.listed]})
+            return httpx.Response(200, json={"data": [
+                {"id": name, **({"root": made.roots[name]} if name in made.roots else {})} for name in made.listed]})
+        if made.down:
+            return httpx.Response(500)
         name = made.answers.pop(0) if len(made.answers) > 1 else made.answers[0]
         items = [{"index": i, "embedding": made.vector} for i, _ in enumerate(json.loads(request.content)["input"])]
         return httpx.Response(200, json={"data": items, **({} if name is None else {"model": name})})
@@ -64,7 +68,7 @@ def test_a_vector_of_another_listed_model_is_neither_stored_nor_asked(server, tm
     server.answers = [OTHER.upper()]
     store = SqliteVecStore(str(tmp_path / "v.db"), embedding_function=_remote(), dim=2)
     try:
-        with pytest.raises(EmbeddingAnswerError, match="answered with model KURE-A, not kure-b"):
+        with pytest.raises(EmbeddingAnswerError, match="answered with model KURE-A, not kure-b; .* set OPENAI_EMBED_MODEL"):
             store.upsert_texts(texts=["a"], ids=["a"], metadatas=[{"pack_id": "p"}])
         with pytest.raises(EmbeddingAnswerError):
             store.query("a", 1, {"pack_id": "p"})
@@ -93,6 +97,28 @@ def test_a_name_that_can_be_an_alias_is_used_with_one_warning(server, caplog, li
     assert server.asked.count("models") == 1
 
 
+@pytest.mark.parametrize(("roots", "same"), [
+    ({ASKED: "/m/a", OTHER: "/m/a"}, True), ({ASKED: "/m/a", OTHER: "/m/b"}, False),
+    ({ASKED: "/m/a"}, False), ({ASKED: "", OTHER: ""}, False), ({ASKED: None, OTHER: None}, False)])
+def test_two_names_of_one_root_are_one_model(server, caplog, roots, same):
+    server.answers, server.roots = [OTHER], roots
+    if same:
+        assert _remote()(["a"]) == [UNIT]
+    else:
+        with pytest.raises(EmbeddingAnswerError):
+            _remote()(["a"])
+    assert _warnings(caplog) == []
+
+
+def test_one_list_serves_all_the_names(server, caplog):
+    server.answers, server.listed = ["x", "y", OTHER], [ASKED, OTHER]
+    remote = _remote(batch=1)
+    assert remote(["a", "b"]) == [UNIT, UNIT]
+    with pytest.raises(EmbeddingAnswerError):
+        remote(["c"])
+    assert server.asked.count("models") == 1 and len(_warnings(caplog)) == 2
+
+
 def test_the_list_is_read_again_after_a_while(server, caplog):
     server.answers, server.listed = [OTHER], [OTHER]
     remote = _remote()
@@ -105,12 +131,61 @@ def test_the_list_is_read_again_after_a_while(server, caplog):
     server.now += 1
     with pytest.raises(EmbeddingAnswerError):
         remote(["a"])
-    # 목록을 읽지 못하면 앞의 판정을 지킨다.
+    # 목록을 읽지 못하면 앞서 읽은 목록을 쓴다.
     server.listed = None
     server.now += openai_embedding._MODELS_AGE
     with pytest.raises(EmbeddingAnswerError):
         remote(["a"])
     assert server.asked.count("models") == 4 and len(_warnings(caplog)) == 1
+    # 읽지 못한 때부터도 10분 동안 다시 읽지 않는다. 목록에서 빠진 이름은 다시 쓴다.
+    server.listed = [OTHER]
+    server.now += openai_embedding._MODELS_AGE - 1
+    with pytest.raises(EmbeddingAnswerError):
+        remote(["a"])
+    server.now += 1
+    assert remote(["a"]) == [UNIT]
+    assert server.asked.count("models") == 5 and len(_warnings(caplog)) == 1
+
+
+def test_the_time_of_the_list_counts_for_the_attempt_budget(server):
+    """목록을 읽느라 예산이 다하면 실패한 적이 있는 다음 서버는 이번에 빠지고, 다음 호출의 첫 후보가 된다."""
+    server.answers, server.delay = [OTHER], 5.0
+    calls: list[str] = []
+
+    def second(texts):
+        calls.append("second")
+        if len(calls) == 1:
+            raise RuntimeError("잠깐 실패")
+        return [[0.0, 1.0] for _ in texts]
+
+    chain = ResilientEmbeddingFunction([_remote(), second], lambda texts: [UNIT for _ in texts], attempt_budget=5.0, clock=lambda: server.now)
+    assert chain(["a"]) == [UNIT] and calls == ["second"]
+    server.now = 1005.0 + openai_embedding._MODELS_AGE
+    assert chain(["a"]) == [UNIT] and calls == ["second"]
+    assert chain(["a"]) == [[0.0, 1.0]] and server.asked.count("models") == 2
+
+
+@pytest.mark.parametrize(("error", "raised"), [
+    (LocalModelUnavailableError("로컬 모델이 없다"), EmbeddingAnswerError), (OSError("다른 까닭"), OSError)])
+def test_the_refusal_comes_up_only_when_the_local_model_is_not_available(server, caplog, error, raised):
+    def local(texts):
+        raise error
+
+    server.answers = [OTHER]
+    chain = ResilientEmbeddingFunction(_remote(), local, clock=lambda: server.now)
+    # 둘째 호출은 서버를 건너뛰는 동안이다. 까닭은 그대로다.
+    for _ in range(2):
+        with pytest.raises(raised) as caught:
+            chain(["a"])
+    assert server.asked.count("embeddings") == 1
+    if raised is EmbeddingAnswerError:
+        assert "answered with model kure-a" in str(caught.value) and caught.value.__cause__ is error
+        assert "로컬 모델이 없다" in caplog.text
+    # 서버의 마지막 실패가 다른 것이면 로컬의 오류가 그대로 올라온다.
+    server.now += 100
+    server.down = True
+    with pytest.raises(type(error)):
+        chain(["a"])
 
 
 def test_each_batch_and_window_is_checked(server, monkeypatch):
@@ -143,10 +218,14 @@ def test_the_local_model_has_the_same_check(tmp_path, monkeypatch):
         local(["a"])
 
 
-@pytest.mark.parametrize("name", ["http://model-host/m", "user@host"])
-def test_an_address_in_the_name_is_not_written(server, caplog, name):
-    server.answers = [name]
+def test_an_address_in_the_name_is_not_written(server, caplog):
+    server.answers = ["http://model-host/m"]
     assert _remote()(["a"]) == [UNIT]
     [warning] = _warnings(caplog)
-    assert name not in warning and "redacted" in warning
-    assert openai_embedding._shown("a\nb" + "c" * 200) == "a?b" + "c" * 77
+    assert "model-host" not in warning and "redacted" in warning
+
+
+@pytest.mark.parametrize(("name", "shown"), [
+    ("Org/모델-v1.5_x:q8+b@q8", "Org/모델-v1.5_x:q8+b@q8"), ("a\nb %s", "a?b??s"), ("a" * 90, "a" * 80)])
+def test_the_letters_of_a_written_name(name, shown):
+    assert openai_embedding._shown(name) == shown

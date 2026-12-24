@@ -81,8 +81,11 @@ sqlite-vec 백엔드 전용 옵트인 기능이며 **기본 off**(미설정 시 
    후보가 C개보다 훨씬 많을 수 있다.
 
 **왜 vec0 네이티브가 아닌 인프로세스 캐시인가(실측).** vec0 0.1.9 의 bit KNN
-MATCH 스캔은 ~336ms(행당 vtab 오버헤드), 임의 point 접근은 ~0.76ms/행(접근마다
-4MB 벡터 청크 실체화)이라 vec0 네이티브 2단계는 ~730ms — 게이트(≤100ms) 불달성.
+MATCH 스캔은 ~336ms(행당 vtab 오버헤드), 임의 point 접근은 ~0.76ms/행이라 vec0 네이티브 2단계는 ~730ms — 게이트(≤100ms) 불달성.
+이 값은 `auto_vacuum`이 꺼진 파일에서 쟀다. 그런 파일에서는 벡터 하나를 읽을 때 청크(1024차원이면
+4MB)의 앞쪽을 모두 읽는다(#1231). 지금 만드는 파일은 `auto_vacuum=INCREMENTAL`이라, 쪽이
+이어져 놓인 청크에서는 앞쪽을 건너뛴다. 지운 자리에 흩어져 놓인 청크는 앞처럼 읽는다. 앞에 만든 파일을
+바꾸는 절차와 한계는 [마이그레이션 28절](./migrations.md#28-벡터-파일의-쪽-지도)에 있다.
 캐시는 첫 전역 ANN 쿼리에서 지연 빌드(~3s, vec0 shadow 청크 직독 — vtab 풀스캔은
 ~97s, 행 수와 청크 수에 비례해 운영 규모에서는 그 몇 배)되고, 이 스토어의 쓰기는 commit 뒤 즉시
 캐시를 무효화한다. 쿼리마다 하는
@@ -242,7 +245,7 @@ opencrab serve
   테이블을 옮기지 않음)하므로 내부적으로 **임시테이블 스테이징 → 원본 재생성 → 재복사**
   패턴을 쓴다. 각 단계 카운트 검증, 실패 시 원본/임시 보존 + 백업 복구 안내.
 - 재구성 특성상 파일에 free page 가 남아 크기가 약 2배가 된다 — 마이그레이션 후
-  `sqlite3 <db> 'VACUUM;'` 로 회수(선택).
+  `sqlite3 <db> 'PRAGMA auto_vacuum=INCREMENTAL; VACUUM;'` 로 회수(선택, [절차](./migrations.md#28-벡터-파일의-쪽-지도)).
 
 **롤백:** `VECTOR_ANN` 미설정으로 되돌리면 즉시 exact 경로로 복귀한다. 스키마 원복은
 불필요 — bit 컬럼은 남아 있어도 미사용일 뿐이며 쓰기 시 계속 동기 유지되므로 나중에
@@ -505,7 +508,7 @@ opencrab serve
 | `OPENAI_API_BASE` | `http://<server-host>:1234/v1` | OpenAI 호환 서버 주소. 콤마로 여러 URL 을 나열하면 순서대로 시도하는 체인이 된다(예: `http://a:1234/v1,http://b:1234/v1`) — 첫 서버 장애 시 다음 서버, 전부 장애 시 GGUF 폴백. 단일 URL 이면 기존과 동일 |
 | `OPENAI_EMBED_MODEL` | `text-embedding-kure-v1` | 서버에 로드된 임베딩 모델 id |
 | `EMBED_DIM` | `1024` | 임베딩 차원(모델에 맞게 설정) |
-| `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 GGUF 폴백 경로 |
+| `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 GGUF 폴백 경로. `OPENAI_EMBED_MODEL`이 KURE-v1이 아니면 같은 모델의 파일을 적어야 폴백이 켜진다(#1241) |
 | `EMBED_COLLECTION` | `opencrab_vectors_kure` | pgvector 벡터 표 이름 |
 
 ---

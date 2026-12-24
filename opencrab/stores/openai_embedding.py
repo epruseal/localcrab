@@ -18,6 +18,7 @@ Ollama, vLLM, Text-Embeddings-Inference, 실제 OpenAI API 등 동일 스펙을 
 """
 
 import logging
+import math
 import time
 from typing import Any
 
@@ -82,9 +83,9 @@ _MODELS_AGE = 600.0
 
 def _shown(name: str) -> str:
     """기록과 오류에 적을 모델의 이름. 서버가 주는 값이므로 주소일 수 있는 것은 적지 않는다(#593)."""
-    if "://" in name or "@" in name:
+    if "://" in name:
         return "<name redacted>"
-    return "".join(ch if ch.isprintable() else "?" for ch in name[:80])
+    return "".join(ch if ch.isalnum() or ch in ".-_/:@+" else "?" for ch in name[:80])
 
 
 class OpenAIEmbeddingFunction:
@@ -122,8 +123,10 @@ class OpenAIEmbeddingFunction:
         self._timeout = timeout
         self._batch = batch
         self._api_key = api_key or None
-        # 서버가 답한 다른 이름마다 (그 벡터를 거부하는가, 목록을 다시 읽을 시각).
-        self._answers: dict[str, tuple[bool, float]] = {}
+        # 다른 이름으로 답한 서버의 마지막 목록(이름: root), 그것을 다시 읽을 시각, 경고한 이름(#1233).
+        self._listed: dict[str, Any] = {}
+        self._reread_at = -math.inf
+        self._warned: set[str] = set()
 
     @property
     def api_base(self) -> str:
@@ -162,31 +165,36 @@ class OpenAIEmbeddingFunction:
     def _check_model(self, answered: Any) -> None:
         """응답의 ``model``이 요청한 모델인지 본다(#1233).
 
-        서버가 두 이름을 모두 목록에 두면 서로 다른 모델이므로 그 벡터를 거부한다. 답한 이름이 목록에 없으면
-        같은 모델의 다른 이름일 수 있다. 모델 하나만 띄우는 서버, 별칭을 주는 게이트웨이, 판을 붙여 답하는 서버가
-        그렇다. 그때는 벡터를 쓰고 경고를 한 번 남긴다. 목록을 읽지 못하면 앞의 판정을 지키고, 없으면 쓴다.
+        서버가 두 이름을 모두 목록에 두면 서로 다른 모델이므로 그 벡터를 거부한다. 두 항목의 ``root``가 같으면 한 모델의
+        두 이름이다(vLLM). 답한 이름이 목록에 없으면 같은 모델의 다른 이름일 수 있다. 모델 하나만 띄우는 서버, 별칭을 주는
+        게이트웨이, 판을 붙여 답하는 서버가 그렇다. 그때는 벡터를 쓰고 이름마다 경고를 한 번 남긴다. 목록을 읽지
+        못하면 앞서 읽은 목록을 쓴다.
         """
         if not isinstance(answered, str) or not answered or answered.casefold() == self._model.casefold():
             return
-        name = answered.casefold()
-        known = self._answers.get(name)
-        if known is None or time.monotonic() >= known[1]:
-            listed = self._listed_models()
-            refused = {name, self._model.casefold()} <= listed if listed is not None else known is not None and known[0]
-            self._answers[name] = (refused, time.monotonic() + _MODELS_AGE)
-            if not refused and known is None:
-                logger.warning(
-                    "임베딩 서버가 다른 이름으로 답했다. 벡터는 쓴다: 요청 %s, 응답 %s", _shown(self._model), _shown(answered))
-        if self._answers[name][0]:
+        if time.monotonic() >= self._reread_at:
+            listed = self._read_models()
+            if listed is not None:
+                self._listed = listed
+            self._reread_at = time.monotonic() + _MODELS_AGE
+        listed, asked, name = self._listed, self._model.casefold(), answered.casefold()
+        if asked in listed and name in listed:
+            if listed[asked] and listed[asked] == listed[name]:
+                return
             raise EmbeddingAnswerError(
-                f"the embedding server answered with model {_shown(answered)}, not {_shown(self._model)}")
+                f"the embedding server answered with model {_shown(answered)}, not {_shown(self._model)}; "
+                "if they are the same model, set OPENAI_EMBED_MODEL to the name in the answer")
+        if name not in self._warned:
+            self._warned.add(name)
+            logger.warning(
+                "임베딩 서버가 다른 이름으로 답했다. 벡터는 쓴다: 요청 %s, 응답 %s", _shown(self._model), _shown(answered))
 
-    def _listed_models(self) -> set[str] | None:
-        """``/models``의 이름. 읽지 못하면 ``None``이다."""
+    def _read_models(self) -> dict[str, Any] | None:
+        """``/models``의 이름과 ``root``. 읽지 못하면 ``None``이다."""
         try:
             resp = self._get_models()
             resp.raise_for_status()
-            return {item["id"].casefold() for item in resp.json()["data"]}
+            return {item["id"].casefold(): item.get("root") for item in resp.json()["data"]}
         except Exception:  # noqa: BLE001 -- 목록이 없는 서버도 있다. 임베딩은 이미 받았다.
             return None
 

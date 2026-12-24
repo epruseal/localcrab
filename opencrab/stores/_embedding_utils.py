@@ -12,6 +12,10 @@ class EmbeddingAnswerError(RuntimeError):
     """
 
 
+class LocalModelUnavailableError(RuntimeError):
+    """로컬 대체 모델을 쓸 수 없다: 설치되지 않았거나, 내려받지 못했거나, 설정한 모델과 다르다(#1241)."""
+
+
 def require_dim(vectors: list[list[float]], dim: int, who: str) -> list[list[float]]:
     """``vectors``의 차원이 설정과 같으면 그대로 돌려준다. 다르면 ``EmbeddingAnswerError``다."""
     for vector in vectors:

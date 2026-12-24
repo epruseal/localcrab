@@ -320,8 +320,8 @@ CPU 자원이 부족하면 한국어 경량 임베딩 [`BM-K/KoSimCSE-roberta`](
 (RoBERTa-base, 약 110M, 768d)를 추천합니다. KURE보다 가볍고 빠르지만 한국어 전용이며 검색 품질은
 다소 낮을 수 있습니다. OpenAI 호환 서버(예: HF Text-Embeddings-Inference)에 KoSimCSE를 서빙하고
 `OPENAI_EMBED_MODEL`, `EMBED_DIM=768`, 별도 `EMBED_COLLECTION`만 지정하면 코드 수정 없이 사용
-가능합니다(전량 재색인 필요). 단 로컬 GGUF 폴백은 GGUF 빌드가 있어야 하므로 KoSimCSE에는 기본
-적용되지 않습니다(원격 primary만 사용).
+가능합니다(전량 재색인 필요). 자동으로 내려받는 로컬 폴백은 KURE-v1이므로, `OPENAI_EMBED_MODEL`이 KURE-v1이 아니면
+폴백이 꺼집니다(원격만 사용). 같은 모델의 GGUF 파일이 있으면 `LOCAL_GGUF_PATH`에 적어 켭니다.
 
 ### 설정
 
@@ -332,7 +332,7 @@ CPU 자원이 부족하면 한국어 경량 임베딩 [`BM-K/KoSimCSE-roberta`](
 | `OPENAI_EMBED_MODEL` | `text-embedding-kure-v1` | 서버에 로드된 모델 id |
 | `OPENAI_API_KEY` | _(없음)_ | 임베딩 서버가 인증을 요구할 때의 Bearer 토큰 (아웃바운드 자격증명) |
 | `EMBED_DIM` | `1024` | 임베딩 차원 (모델에 맞게 설정) |
-| `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 폴백 GGUF 경로 |
+| `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 폴백 GGUF 경로. `OPENAI_EMBED_MODEL`과 같은 모델이어야 한다. 비어 있으면 KURE-v1을 받고, 설정한 모델이 KURE-v1이 아니면 폴백을 쓰지 않는다 |
 | `EMBED_COLLECTION` | `opencrab_vectors_kure` | pgvector 벡터 표 이름. sqlite-vec은 `VECTOR_COLLECTION`을 쓴다 |
 | `OPENAI_TIMEOUT` | `8.0` | 서버 응답 타임아웃(초) |
 
@@ -431,6 +431,7 @@ opencrab serve
 | 지운 저장소 모드(`docker`, `kuzu`)에서 SQLite로 | [8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로) |
 | 1.4.0에서 2.0.0으로 올리기 | [14절](./docs/migrations.md#14-140에서-200으로-올리기) |
 | 판본 쓰기 켜기(단일 SQLite, 판본 이관 포함) | [11절](./docs/migrations.md#11-판본-쓰기-켜기) |
+| 이미 있는 SQLite 파일의 벡터 검색을 빠르게(하면 좋은 절차) | [28절](./docs/migrations.md#28-벡터-파일의-쪽-지도) |
 | PostgreSQL 판본 설치와 복원 | [12절](./docs/migrations.md#12-postgresql-판본-설치와-복원), 백업은 [docs/live-backup.md](./docs/live-backup.md#postgresql-판본-저장소) |
 
 5절의 단일 파일 전환에 쓰는 보조 도구는 `scripts/`에 있다.
@@ -521,7 +522,7 @@ opencrab manifest --space evidence --json-output
 
 ### 문법 확장
 
-노드 타입과 엣지 관계는 `opencrab/grammar/manifest.py`의 `SPACES`와 `META_EDGES`에 더합니다. 뜻은 `opencrab/grammar/meanings.py`에 함께 적습니다. 새 공간쌍이면 `opencrab/pack/schema.py`의 `FIX`에 대표 관계도 적습니다. 빠뜨리면 시험이 실패합니다. 추출기가 모델에 주는 글은 이 표들과 설치한 스키마 팩의 유형에서 만들어집니다.
+노드 타입과 엣지 관계는 `opencrab/grammar/manifest.py`의 `SPACES`와 `META_EDGES`에 더합니다. 뜻은 `opencrab/grammar/meanings.py`에 함께 적습니다. 새 공간쌍이면 `opencrab/pack/schema.py`의 `FIX`에 대표 관계도 적습니다. 관계는 `opencrab/ontology/query.py`의 점수표(`_EDGE_WEIGHTS`)나 `tests/test_issue1221_edge_weights.py`의 기본 점수 목록 가운데 하나에도 적습니다. 빠뜨리면 시험이 실패합니다. 추출기가 모델에 주는 글은 이 표들과 설치한 스키마 팩의 유형에서 만들어집니다.
 
 ---
 

@@ -1150,6 +1150,8 @@ def merge(
         if needs_vec:
             _load_vec(conn)
         conn.execute(f"PRAGMA page_size={page_size}")
+        # #1231: 벡터 한 줄을 읽을 때 묶음의 앞쪽을 읽지 않는다. 첫 표를 만들기 전에만 걸린다.
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         conn.execute("PRAGMA journal_mode=OFF")
         conn.execute("PRAGMA synchronous=OFF")
         conn.execute(f"PRAGMA cache_size=-{int(cache_kib)}")
