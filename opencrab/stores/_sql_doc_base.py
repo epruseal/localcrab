@@ -56,7 +56,7 @@ from __future__ import annotations
 
 import abc
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -65,13 +65,13 @@ from opencrab.stores import _source_fts_sqlite as _sfts
 from opencrab.stores._graph_common import decode_properties, pack_tag_where
 from opencrab.stores._json import dump_props
 from opencrab.stores._source_integrity import (
+    PackScope,
     SourceCopyState,
     classify_integrity,
     complete_integrity,
     decode_integrity_value,
     require_original_source,
     source_classification,
-    strict_utf8_digest,
     unknown_integrity,
 )
 from opencrab.stores._sql_dialect import (
@@ -965,18 +965,19 @@ class _SqlDocStoreBase(abc.ABC):
         return self._row_to_source(row)
 
     def get_source_scoped_exact(
-        self, source_id: str, pack_ids: list[str]
+        self, source_id: str, pack_ids: Collection[str]
     ) -> dict[str, Any] | None:
+        """The source row with its private classification, or None when no pack of the caller owns it.
+
+        The statement finds one row by its key, and the pack check below decides alone (#1235).
+        ``decode_properties`` refuses each metadata that the JSON functions of SQL refuse, and more.
+        """
         self._require_available()
-        if not pack_ids or any(
-            not isinstance(pack_id, str) or strict_utf8_digest(pack_id) is None
-            for pack_id in pack_ids
-        ):
+        scope = PackScope(pack_ids)
+        if not scope:
             return None
-        predicate, transform = _json_str_in(self._dialect, "s.metadata", "pack_id", ":sc_packs")
         row = self._fetch_one(
-            self._source_state_join(f"s.source_id=:source_id AND ({predicate})"),
-            {"source_id": source_id, "sc_packs": transform(sorted(set(pack_ids)))},
+            self._source_state_join("s.source_id=:source_id"), {"source_id": source_id}
         )
         if row is None:
             return None
@@ -984,13 +985,8 @@ class _SqlDocStoreBase(abc.ABC):
         if entry.get("property_decode_error"):
             return None
         metadata = entry.get("metadata")
-        normalized_scope = set(pack_ids)
         pack_id = metadata.get("pack_id") if isinstance(metadata, dict) else None
-        if (
-            not isinstance(pack_id, str)
-            or strict_utf8_digest(pack_id) is None
-            or pack_id not in normalized_scope
-        ):
+        if not isinstance(pack_id, str) or pack_id not in scope:
             return None
         helper_present = self._row_get(row, "integrity_source_id") is not None
         raw_state = self._decode_integrity_raw(self._row_get(row, "source_integrity")) if helper_present else None
