@@ -84,8 +84,8 @@ from opencrab.pack.jsonl_io import iter_jsonl, jsonl_sealed, shard_paths
 from opencrab.pack.live_data import require_live_data
 from opencrab.pack.normalize import (
     FORMER_RELATION,
+    dropped_node_space,
     edge_properties,
-    replaced_node_space,
     resolve_chunk_space,
     resolve_edge,
     transform_chunk_meta,
@@ -445,10 +445,10 @@ class NodeIncrementalResult(tuple):
 # 뺀다(아래 `FILE_NODE_IGNORED_KEYS`).
 #
 # ── space : Q1=Yes(중첩 properties.space 로, #125, #358), Q2=No ──
-# 라이브 쪽 값은 `graph_identity.normalize_space` 가 항상 덮어써 신뢰할 수
+# 라이브 쪽 값은 `graph_identity.normalize_space` 가 항상 노드의 공간으로 적어 신뢰할 수
 # 있는 단일 진실이다(실측: LocalGraphStore/PGGraphStore 원시 properties 컬럼에
-# `space` 키가 항상 존재, 2026-09-14). 파일 값이 달라도 재기록으로 바꿀
-# 이유가 없다. 레거시 생산자가 실제로 중첩 `properties.space` 를 실어 보낸
+# `space` 키가 항상 존재, 2026-09-14). 파일의 다른 값은 `transform_node` 가 뺀다(#1169).
+# 재기록으로 바꿀 이유가 없다. 레거시 생산자가 실제로 중첩 `properties.space` 를 실어 보낸
 # 사례가 있으므로(#125, #358 원 보고) 양쪽에서 같이 뺀다.
 #
 # `_merge_space`(opencrab/stores/_graph_common.py) 의 docstring 은 "SQL 백엔드는
@@ -3111,12 +3111,12 @@ def _refusal(exc: ValueError) -> str:
 def _print_refused_nodes(pack_name: str, refused: Counter, respaced: int, unchangeable: int = 0) -> None:
     """문법이 아닌 까닭으로 쓰지 않은 노드. ``unchangeable``은 전량 적재가 저장된 노드와 달라 거부당한 수다(#1168).
 
-    ``respaced``는 거부하지 않고 속성 ``space``를 노드의 공간으로 바꿔 읽은 행의 수다(#1169)."""
+    ``respaced``는 속성 ``space``가 노드의 공간과 달라 그 값을 뺀 행의 수다(#1169). 거부한 행도 센다."""
     name = _safe_summary_token(pack_name)
     if refused:
         print(f"    [{name}] 노드 거부 {sum(refused.values())}건: {_counted(refused)}", flush=True)
     if respaced:
-        print(f"    [{name}] 속성 `space`가 노드의 공간과 다른 노드 행 {respaced}건은 공간의 이름으로 적었다", flush=True)
+        print(f"    [{name}] 노드 행 {respaced}건의 속성 `space`를 저장하지 않았다(노드의 공간과 다르다)", flush=True)
     if unchangeable:
         print(f"    [{name}] 저장된 노드와 내용이 다르다 {unchangeable}건. 전량 적재는 저장된 노드를 바꾸지 않는다. "
               "증분으로 적재한다", flush=True)
@@ -3271,7 +3271,7 @@ def load_nodes(
                 log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, _safe_summary_token(str(node_id)))
             continue
         id_map[node_id] = (space, node_type)
-        respaced += replaced_node_space(row, props)
+        respaced += dropped_node_space(row, props)
         if (given := row.get("node_type", "Concept")) != node_type:
             changed_types[str(given), node_type] += 1
 
@@ -3898,7 +3898,7 @@ def load_nodes_incremental(
             continue
         id_map[node_id] = (space, node_type)
         bypack_ids.add(node_id)  # add 성공 여부와 무관하게 항상(엣지 endpoint·삭제 대조용)
-        respaced += replaced_node_space(row, props)
+        respaced += dropped_node_space(row, props)
         if (given := row.get("node_type", "Concept")) != node_type:
             changed_types[str(given), node_type] += 1
         file_types[node_id] = node_type  # same-continue 앞 — same 판정 노드도 스윕 대상에 든다

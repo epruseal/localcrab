@@ -20,6 +20,7 @@ from tests.test_factory_single_file import _fresh_single_registry as single_regi
 from tests.test_issue613_promotion_failures import _package, cli  # noqa: F401 -- fixture
 from tests.test_issue973_new_install import new  # noqa: F401
 from tests.test_issue1159_vault_links import _vault, folder  # noqa: F401 -- fixture
+from tests.test_issue1165_vector_slot import full, loads, node_slot, slots, sync, words  # noqa: F401 -- fixture
 from tests.test_load_receipts import load, mode  # noqa: F401 -- fixture
 from tests.test_load_report_1168 import _chunks, _incremental
 from tests.test_single_incremental_load import _chunk, _node
@@ -120,6 +121,21 @@ def test_a_refused_request_makes_no_default_pack(dep, rest, crabharness):  # noq
     assert len(answer["errors"]) == 2 and REFUSED in answer["errors"][0]["error"]
     assert _packs(dep) == [] and dep.embedder.calls == []
 
+    # 문법만으로 거부되는 것도 같다. 까닭은 항목마다 답한다.
+    unknown, reserved = {**_document(), "node_type": "NoSuchType"}, _document("ver:x")
+    promoted = {"space": "claim", "node_type": "Claim", "node_id": "c-1", "properties": {"statement": "글", "status": "promoted"}}
+    wrong = {**edge, "relation": "no_such_relation", "properties": {}}
+    for node in (unknown, reserved, promoted):
+        assert rest("/api/nodes", node).status_code == 422
+        assert dep.mcp("ontology_add_node", **node)["valid"] is False
+    assert rest("/api/edges", wrong).status_code == 422
+    assert dep.mcp("ontology_add_edge", **wrong)["valid"] is False
+    answer = dep.mcp("harness_promotion_apply", package=_package([bad, unknown, reserved, promoted], [edge, wrong]))
+    assert [item["index"] for item in answer["errors"]] == [0, 1, 2, 3, 0, 1]
+    assert all(text in item["error"] for text, item in zip(
+        (REFUSED, "NoSuchType", "ver:", "cannot be promoted", "'edge_key'", "no_such_relation"), answer["errors"], strict=True)), answer
+    assert _packs(dep) == [] and dep.embedder.calls == []
+
     # 하나라도 바르면 기본 팩을 만들어 저장한다.
     answer = dep.mcp("harness_promotion_apply", package=_package([bad, _document("n-2")]))
     assert len(answer["errors"]) == 1 and len(_packs(dep)) == 1 and _stored(dep, "n-2")[0]
@@ -135,42 +151,52 @@ def test_a_refused_package_of_the_command_makes_no_default_pack(crabharness, cli
         with closing(sqlite3.connect(registry)) as conn:
             return conn.execute("SELECT count(*) FROM packs").fetchone()[0]
 
-    code, result, _line = cli(_package([_document(space="claim")]))
-    assert code != 0 and REFUSED in result["errors"][0]["error"] and packs() == 0
+    code, result, _line = cli(_package([_document(space="claim"), {**_document(), "node_type": "NoSuchType"}]))
+    assert code != 0 and REFUSED in result["errors"][0]["error"] and "NoSuchType" in result["errors"][1]["error"]
+    assert packs() == 0
     assert cli(_package([_document()]))[0] == 0 and packs() == 1
 
 
 # --- 팩 파일의 적재 ---------------------------------------------------------------------------
 
 
-def test_a_file_with_another_space_is_loaded_with_the_space_of_the_node(load, mode, capsys):  # noqa: F811
+def test_another_space_of_a_file_is_not_stored(load, mode, capsys):  # noqa: F811
     rows = [_node("a1", properties={"space": "claim", "note": "글"}), _node("a2", properties={"space": None}),
             _node("a3", properties={"space": "resource"}), _node("a4")]
     assert load.nodes(rows, mode) == (4, 0, 0)
-    line = "속성 `space`가 노드의 공간과 다른 노드 행 2건은 공간의 이름으로 적었다"
+    line = "노드 행 2건의 속성 `space`를 저장하지 않았다(노드의 공간과 다르다)"
     assert line in capsys.readouterr().out
     env = load.env
-    for node_id in ("a1", "a2", "a3"):
+    for node_id in ("a1", "a2", "a3", "a4"):
         assert [row["space"] for row in env.graph.get_nodes_by_id(node_id)] == ["resource"]
-        assert [row["properties"]["space"] for row in env.docs.get_node_docs_by_id(node_id)] == ["resource"]
-        text = env.vec.get_by_id(node_id)["document"]
-        assert "resource" in text and "claim" not in text
-    assert "space" not in env.docs.get_node_docs_by_id("a4")[0]["properties"]
+        [kept] = env.docs.get_node_docs_by_id(node_id)
+        assert kept["properties"].get("space") == ("resource" if node_id == "a3" else None)
+        assert "claim" not in env.vec.get_by_id(node_id)["document"]
 
     # 다시 적재하면 바뀐 노드가 없다. 속성을 지운 파일도 같은 노드다.
     assert _incremental(load, rows)[:5] == (0, 0, 4, 0, 0)
     assert line in capsys.readouterr().out
     assert _incremental(load, [_node("a1", properties={"note": "글"}), *map(_node, ("a2", "a3", "a4"))])[:5] == (0, 0, 4, 0, 0)
-    assert "공간의 이름으로" not in capsys.readouterr().out
+    assert "`space`" not in capsys.readouterr().out
+
+
+def test_the_slot_of_a_removed_chunk_gets_the_text_that_the_node_is_written_with(loads):  # noqa: F811
+    """#1165의 다시 쓰기는 그래프의 속성에서 글을 만든다. 다른 ``space``를 적은 노드도 바로 쓴 글과 같다."""
+    node = _node("c1", label="펌프 안내", properties={"space": "claim"})
+    full(loads, [node], [_chunk(1), _chunk(9)])
+    assert sync(loads, [node], [_chunk(9)])[2]["chunk_del"] == 1
+    kept = slots(loads)["c1"]
+    assert (words(kept), kept[2]) == node_slot(loads, node)
 
 
 def test_a_chunk_space_that_is_no_space_is_counted_and_stored_as_before(load, mode, capsys):  # noqa: F811
-    given = {11: "Evidence", 12: "Evidence", 13: "claim", 14: 7, 15: None}
+    given = {11: "Evidence", 12: "Evidence", 13: "claim", 14: 7, 15: None, 17: "7", 18: ""}
     rows = [_chunk(16), *({**_chunk(i), "metadata": {"space": space}} for i, space in given.items())]
-    assert _chunks(load, rows, mode) == (6, 0, 0)
-    assert "청크 행의 metadata.space가 공간의 이름이 아니다: Evidence x2; 7 x1\n" in capsys.readouterr().out
-    kept = {i: load.env.docs.get_source(f"c{i}")["metadata"]["space"] for i in range(11, 17)}
-    assert kept == {11: "Evidence", 12: "Evidence", 13: "claim", 14: "evidence", 15: "evidence", 16: "evidence"}
+    assert _chunks(load, rows, mode) == (8, 0, 0)
+    assert '청크 행의 metadata.space가 공간의 이름이 아니다: "Evidence" x2; 7 x1; "7" x1; "" x1\n' in capsys.readouterr().out
+    kept = {i: load.env.docs.get_source(f"c{i}")["metadata"]["space"] for i in range(11, 19)}
+    assert kept == {11: "Evidence", 12: "Evidence", 13: "claim", 14: "evidence", 15: "evidence", 16: "evidence",
+                    17: "7", 18: "evidence"}
 
 
 # --- 원문의 메타데이터 -------------------------------------------------------------------------

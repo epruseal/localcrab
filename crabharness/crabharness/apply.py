@@ -90,7 +90,12 @@ def apply_promotion_package(
             graph_write_failed,
         )
         from opencrab.pack.ownership import resolve_write_pack
-        from opencrab.pack.request_items import item_problems, package_problem
+        from opencrab.pack.request_items import (
+            NothingToStoreError,
+            admit_package,
+            item_problems,
+            package_problem,
+        )
         from opencrab.pack.write_gate import reject_boundary_identity
         from opencrab.stores._single_file import reject_single_root
         from opencrab.stores.factory import (
@@ -203,9 +208,12 @@ def apply_promotion_package(
         # instead of the requester. Binding is the entry point's job (the
         # crabharness CLI does it); a library call refuses instead.
         principal = current_principal()
-        # #1169: a package whose items are all refused writes nothing, so it does not create the default pack.
-        nothing_left = 0 < len(package.nodes) + len(package.edges) == len(refused_nodes) + len(refused_edges)
-        target_pack_id = pack_id if nothing_left else resolve_write_pack(sql, principal, pack_id)
+        try:
+            target_pack_id = resolve_write_pack(sql, principal, pack_id, admit=admit_package(
+                package, refused_nodes, refused_edges, principal=principal, reason=str))
+        except NothingToStoreError as exc:
+            # #1169: the loops below only tell the reasons. There is no default pack, and nothing needs one.
+            target_pack_id, refused_nodes, refused_edges = None, exc.nodes, exc.edges
 
         # #613: the builder reports a failed store in the receipt and does not raise.
         # Count and bill only what the graph confirmed (#66), and report the rest.

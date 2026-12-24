@@ -193,8 +193,8 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 - 속성 `space`는 `null`과 빈 글도 거부한다. 전에는 그래프가 노드의 공간으로 덮고, 문서와 벡터의 글에는 받은 값이 남았다.
 - `ontology_get_node`가 준 `properties`에는 `node_type`이 있다. 그대로 다시 보내면 거부되므로 그 이름을 빼고 보낸다. 나머지 이름은 값이 같으므로 두어도 된다.
-- 팩 파일의 노드는 거부하지 않는다. 적재기가 노드의 공간으로 바꿔 적고 요약이 건수를 알린다([규칙](pack-contract-layer.md#요약이-알리는-것-1168)).
-- 항목이 모두 거부된 `harness_promotion_apply`와 `crabharness promotion-apply`, 거부된 `/api/nodes`는 기본 팩을 만들지 않는다.
+- 팩 파일의 노드는 속성 `space`가 다른 글이나 `null`이어도 거부하지 않는다. 적재기가 그 값을 빼고 요약이 건수를 알린다([규칙](pack-contract-layer.md#요약이-알리는-것-1168)). 글이 아닌 값과 다른 이름은 파일에서도 거부한다.
+- 모양이나 문법만으로 거부되는 노드와 엣지는 기본 팩을 만들지 않는다. `ontology_add_node`, `ontology_add_edge`, `/api/nodes`, `/api/edges`와, 모든 항목이 그렇게 거부된 `harness_promotion_apply`와 `crabharness promotion-apply`가 그렇다. 저장소를 읽어야 아는 거부(없는 끝점 등)는 전처럼 기본 팩을 만든 뒤에 난다.
 
 REST `/api/ingest`의 `metadata`에는 이름 둘의 규칙이 있다. 어긋나면 422이고 아무것도 쓰지 않는다. 사용량 한도보다 먼저 본다.
 

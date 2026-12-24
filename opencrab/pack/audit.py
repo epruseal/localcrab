@@ -41,7 +41,7 @@ from opencrab.pack.load import _json_string_present
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.schemas.loader import installed_types
 from opencrab.stores._graph_common import _valid_space, decode_properties
-from opencrab.stores._sql_dialect import SQLITE
+from opencrab.stores._sql_dialect import SQLITE, json_valid_expr
 from opencrab.versions import admin
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
 from opencrab.versions.owned import owned_node_ids
@@ -184,10 +184,11 @@ def judge(state: NodeState) -> dict[str, set[Owner]]:
             found["document_owner_differs"].update((owner, doc_owner))
         if doc_space != space:
             found["document_space_differs"].update((owner, doc_owner))
-        elif doc_type != node_type:
+            continue
+        if doc_type != node_type:
             found["document_type_differs"].update((owner, doc_owner))
-    if state.other_property_space:
-        found["property_space_differs"].add(owner)
+        if state.other_property_space:
+            found["property_space_differs"].update((owner, doc_owner))
     if state.has_source and state.source != owner:
         found["source_owner_differs"].update((owner, state.source))
     if state.has_vector and (state.vector != owner or state.vector_meta != owner):
@@ -364,8 +365,9 @@ class _Store:
         self.json_values = json_values
         self.vectors = vectors
         self.doc_spaces = _spaces(docs, "doc_nodes")
-        # 바이트로 견준다. UTF-8이 아닌 값이 진단을 멈추지 않게 한다.
-        self._doc_given_space = f"CAST({self.docs.given_space} AS BLOB)"
+        # 바이트로 견준다. UTF-8이 아닌 값이 진단을 멈추지 않게 한다. 글이 아닌 값은 빈 글로 읽는다. 키가 없으면 NULL이다.
+        kind = f"json_type(CASE WHEN {json_valid_expr('properties')} THEN properties END, '$.space')"
+        self._doc_given_space = f"CASE WHEN {kind} IS NOT NULL THEN CAST(COALESCE({self.docs.given_space}, '') AS BLOB) END"
         self._source_tag = SQLITE.json_get_safe("metadata", "source")
         # 글인 값만 노드를 가리킨다. 바이트로 읽는다. UTF-8이 아닌 값이 진단을 멈추지 않게 한다.
         named = SQLITE.json_field("metadata", "'$.node_id'", safe=True).text

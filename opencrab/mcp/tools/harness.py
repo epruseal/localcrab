@@ -10,7 +10,12 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from opencrab.pack.request_items import item_problems, package_problem
+from opencrab.pack.request_items import (
+    NothingToStoreError,
+    admit_package,
+    item_problems,
+    package_problem,
+)
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
@@ -223,9 +228,12 @@ def harness_promotion_apply(
     principal = current_principal()
     tenant_id = "default"
     subject_id = principal.user_id
-    # #1169: a package whose items are all refused writes nothing, so it does not create the default pack.
-    nothing_left = 0 < len(promo.nodes) + len(promo.edges) == len(refused_nodes) + len(refused_edges)
-    target_pack_id = pack_id if nothing_left else resolve_write_pack(ctx["sql"], principal, pack_id)
+    try:
+        target_pack_id = resolve_write_pack(ctx["sql"], principal, pack_id, admit=admit_package(
+            promo, refused_nodes, refused_edges, principal=principal, reason=_refusal_text))
+    except NothingToStoreError as exc:
+        # #1169: the loops below only tell the reasons. There is no default pack, and nothing needs one.
+        target_pack_id, refused_nodes, refused_edges = None, exc.nodes, exc.edges
 
     # Fail the whole apply up front rather than once per node/edge below --
     # every item targets the same pack_id, so a bad pack_id fails identically

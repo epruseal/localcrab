@@ -51,12 +51,13 @@ from opencrab.ontology.builder import (
     GRAPH_WRITE_NOT_CONFIRMED,
     OntologyBuilder,
     graph_write_failed,
+    refuse_new_edge,
+    refuse_new_node,
 )
 from opencrab.ontology.claim_status import (
     STALE,
     ClaimNotFoundError,
     ClaimStatusConflictError,
-    refuse_new_promoted,
 )
 from opencrab.ontology.impact import CHANGE_TYPES, ImpactEngine, check_change_type
 from opencrab.ontology.query import HybridQuery
@@ -1286,7 +1287,9 @@ def add_node(
         # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
         target_pack_id = resolve_write_pack(
             ctx.sql, auth.principal, payload.pack_id,
-            admit=lambda _pack: refuse_new_promoted(payload.node_type, payload.properties),
+            admit=lambda new_pack_id: refuse_new_node(
+                payload.space, payload.node_type, payload.node_id, payload.properties,
+                principal=auth.principal, pack_id=new_pack_id),
         )
 
         def plan() -> WritePlan | None:
@@ -1402,7 +1405,12 @@ def add_edge(
     builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
     try:
         # Without a pack_id this waits for write.lock too, so it is inside the try (#927).
-        target_pack_id = resolve_write_pack(ctx.sql, auth.principal, payload.pack_id)
+        target_pack_id = resolve_write_pack(
+            ctx.sql, auth.principal, payload.pack_id,
+            admit=lambda new_pack_id: refuse_new_edge(
+                payload.from_space, payload.from_id, payload.relation, payload.to_space, payload.properties,
+                principal=auth.principal, pack_id=new_pack_id),
+        )
         with principal_scope(auth.principal), write_lock():
             response = builder.add_edge(
                 payload.from_space,

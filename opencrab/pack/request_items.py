@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from opencrab.common.graph_identity import (
@@ -113,6 +113,51 @@ def _list_problems(kind: str, items: Any) -> list[str]:
 def item_problems(kind: str, items: Iterable[Any]) -> dict[int, str]:
     """틀린 항목의 자리와 문장이다. 문장도 자리로 시작한다."""
     return {index: f"{kind}s[{index}]: {text}" for index, item in enumerate(items) if (text := item_problem(kind, item))}
+
+
+class NothingToStoreError(ValueError):
+    """승격 묶음의 모든 항목이 요청만으로 거부된다. ``nodes``와 ``edges``는 자리와 문장이다."""
+
+    def __init__(self, nodes: dict[int, str], edges: dict[int, str]) -> None:
+        super().__init__("every item of the package is refused")
+        self.nodes, self.edges = nodes, edges
+
+
+def admit_package(
+    package: Any, nodes: dict[int, str], edges: dict[int, str], *, principal: Any, reason: Callable[[Exception], str],
+) -> Callable[[str], None]:
+    """승격 묶음의 ``resolve_write_pack(admit=...)``다. 저장할 항목이 없으면 기본 팩을 만들지 않게 한다(#1169).
+
+    ``nodes``와 ``edges``는 이미 거부한 항목이다. 나머지를 문법으로 보고, 모두 거부되면 ``NothingToStoreError``를 낸다.
+    """
+    from opencrab.ontology.builder import refuse_new_edge, refuse_new_node
+    from opencrab.pack.write_gate import reject_boundary_identity
+
+    def check_node(item: Any, pack_id: str) -> None:
+        refuse_new_node(item.space, item.node_type, item.node_id, item.properties, principal=principal, pack_id=pack_id)
+
+    def check_edge(item: Any, pack_id: str) -> None:
+        reject_boundary_identity({"properties": item.properties})
+        refuse_new_edge(item.from_space, item.from_id, item.relation, item.to_space, item.properties,
+                        principal=principal, pack_id=pack_id)
+
+    def admit(pack_id: str) -> None:
+        found = []
+        for kind, items, refused, check in (("node", package.nodes, nodes, check_node), ("edge", package.edges, edges, check_edge)):
+            refused = dict(refused)
+            for index, item in enumerate(items):
+                if index not in refused:
+                    try:
+                        check(item, pack_id)
+                    except ValueError as exc:
+                        refused[index] = f"{kind}s[{index}]: {reason(exc)}"
+            found.append(refused)
+            if len(refused) < len(items):
+                return
+        if any(found):
+            raise NothingToStoreError(*found)
+
+    return admit
 
 
 def package_problem(package: Mapping[str, Any]) -> str | None:
