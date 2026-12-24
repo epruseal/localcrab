@@ -116,7 +116,7 @@ def item_problems(kind: str, items: Iterable[Any]) -> dict[int, str]:
 
 
 class NothingToStoreError(ValueError):
-    """승격 묶음의 모든 항목이 요청만으로 거부된다. ``nodes``와 ``edges``는 자리와 문장이다."""
+    """승격 묶음의 모든 항목이 요청만으로 거부된다. ``nodes``와 ``edges``는 문법으로 거부한 항목의 자리와 까닭이다."""
 
     def __init__(self, nodes: dict[int, str], edges: dict[int, str]) -> None:
         super().__init__("every item of the package is refused")
@@ -142,18 +142,17 @@ def admit_package(
                         principal=principal, pack_id=pack_id)
 
     def admit(pack_id: str) -> None:
-        found = []
-        for kind, items, refused, check in (("node", package.nodes, nodes, check_node), ("edge", package.edges, edges, check_edge)):
-            refused = dict(refused)
+        found: list[dict[int, str]] = []
+        for items, refused, check in ((package.nodes, nodes, check_node), (package.edges, edges, check_edge)):
+            found.append({})
             for index, item in enumerate(items):
                 if index not in refused:
                     try:
                         check(item, pack_id)
                     except ValueError as exc:
-                        refused[index] = f"{kind}s[{index}]: {reason(exc)}"
-            found.append(refused)
-            if len(refused) < len(items):
-                return
+                        found[-1][index] = reason(exc)
+                    else:
+                        return
         if any(found):
             raise NothingToStoreError(*found)
 

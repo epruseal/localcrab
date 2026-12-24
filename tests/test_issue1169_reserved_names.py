@@ -15,7 +15,7 @@ from opencrab.auth import principal_scope
 from opencrab.grammar.manifest import SPACES
 from opencrab.pack.source_writer import validate_source_input
 from tests._version_env import PACK, embed
-from tests.test_embed_outside_write_lock import crabharness, dep, rest  # noqa: F401 -- fixture
+from tests.test_embed_outside_write_lock import crabharness, dep, rest, versioned  # noqa: F401 -- fixture
 from tests.test_factory_single_file import _fresh_single_registry as single_registry  # noqa: F401
 from tests.test_issue613_promotion_failures import _package, cli  # noqa: F401 -- fixture
 from tests.test_issue973_new_install import new  # noqa: F401
@@ -132,13 +132,31 @@ def test_a_refused_request_makes_no_default_pack(dep, rest, crabharness):  # noq
     assert dep.mcp("ontology_add_edge", **wrong)["valid"] is False
     answer = dep.mcp("harness_promotion_apply", package=_package([bad, unknown, reserved, promoted], [edge, wrong]))
     assert [item["index"] for item in answer["errors"]] == [0, 1, 2, 3, 0, 1]
+    refused = answer["errors"]
     assert all(text in item["error"] for text, item in zip(
         (REFUSED, "NoSuchType", "ver:", "cannot be promoted", "'edge_key'", "no_such_relation"), answer["errors"], strict=True)), answer
+    # 문법으로 거부한 항목은 기본 팩이 있을 때처럼 id도 싣는다(#613).
+    assert [item.get("node_id") or item.get("edge") for item in answer["errors"]] == [
+        None, "n-1", "ver:x", "c-1", None, "n-1-[no_such_relation]->n-2"]
     assert _packs(dep) == [] and dep.embedder.calls == []
 
     # 하나라도 바르면 기본 팩을 만들어 저장한다.
     answer = dep.mcp("harness_promotion_apply", package=_package([bad, _document("n-2")]))
     assert len(answer["errors"]) == 1 and len(_packs(dep)) == 1 and _stored(dep, "n-2")[0]
+    # 기본 팩이 있을 때의 답도 같다.
+    again = dep.mcp("harness_promotion_apply", package=_package([bad, unknown, reserved, promoted], [edge, wrong]))
+    assert again["errors"] == refused
+
+
+def test_a_refused_package_does_not_look_at_the_default_pack(versioned, crabharness):  # noqa: F811
+    """삭제를 기다리는 기본 팩이 있어도 모양이 틀린 항목의 까닭을 답한다."""
+    dep = versioned  # noqa: F811
+    dep.rows("DELETE FROM packs")
+    assert dep.mcp("harness_promotion_apply", package=_package([_document()]))["errors"] == []
+    dep.rows("INSERT INTO pack_delete_operations(operation_id, pack_id, incarnation, state) "
+             "SELECT 'op', pack_id, incarnation, 'pending' FROM packs")
+    answer = dep.mcp("harness_promotion_apply", package=_package([_document("n-2", space="claim")]))
+    assert [REFUSED in item["error"] for item in answer["errors"]] == [True], answer
 
 
 def test_a_refused_package_of_the_command_makes_no_default_pack(crabharness, cli):  # noqa: F811
@@ -153,6 +171,7 @@ def test_a_refused_package_of_the_command_makes_no_default_pack(crabharness, cli
 
     code, result, _line = cli(_package([_document(space="claim"), {**_document(), "node_type": "NoSuchType"}]))
     assert code != 0 and REFUSED in result["errors"][0]["error"] and "NoSuchType" in result["errors"][1]["error"]
+    assert [item.get("node_id") for item in result["errors"]] == [None, "n-1"]
     assert packs() == 0
     assert cli(_package([_document()]))[0] == 0 and packs() == 1
 

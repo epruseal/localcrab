@@ -126,7 +126,7 @@ class TestErrorEnvelopeContract:
             )
             result = dispatch_tool(
                 "ontology_add_node",
-                {"space": "subject", "node_type": "User", "node_id": "u1", "properties": {"name": "n", "email": "n@example.com", "role": "user"}},
+                {"space": "subject", "node_type": "User", "node_id": "u1", "properties": {"name": "n", "email": "n@example.com", "role": "viewer"}},
             )
         assert result == {"error": "ontology_add_node failed (RuntimeError)"}
 

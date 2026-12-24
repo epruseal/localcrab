@@ -228,12 +228,17 @@ def harness_promotion_apply(
     principal = current_principal()
     tenant_id = "default"
     subject_id = principal.user_id
-    try:
-        target_pack_id = resolve_write_pack(ctx["sql"], principal, pack_id, admit=admit_package(
-            promo, refused_nodes, refused_edges, principal=principal, reason=_refusal_text))
-    except NothingToStoreError as exc:
-        # #1169: the loops below only tell the reasons. There is no default pack, and nothing needs one.
-        target_pack_id, refused_nodes, refused_edges = None, exc.nodes, exc.edges
+    # #1169: a package whose items are all refused writes nothing. It needs no pack, so it does not create the
+    # default pack, and the loops below only tell the reasons.
+    target_pack_id = pack_id
+    bad_nodes: dict[int, str] = {}
+    bad_edges: dict[int, str] = {}
+    if not 0 < len(promo.nodes) + len(promo.edges) == len(refused_nodes) + len(refused_edges):
+        try:
+            target_pack_id = resolve_write_pack(ctx["sql"], principal, pack_id, admit=admit_package(
+                promo, refused_nodes, refused_edges, principal=principal, reason=_refusal_text))
+        except NothingToStoreError as exc:
+            bad_nodes, bad_edges = exc.nodes, exc.edges
 
     # Fail the whole apply up front rather than once per node/edge below --
     # every item targets the same pack_id, so a bad pack_id fails identically
@@ -268,6 +273,9 @@ def harness_promotion_apply(
         if index in refused_nodes:
             errors.append({"index": index, "error": refused_nodes[index]})
             continue
+        if index in bad_nodes:
+            errors.append({**item, "error": bad_nodes[index]})
+            continue
         try:
             result = builder.add_node(
                 space=node.space,
@@ -296,6 +304,9 @@ def harness_promotion_apply(
         item = {"edge": f"{edge.from_id}-[{edge.relation}]->{edge.to_id}", "index": index}
         if index in refused_edges:
             errors.append({"index": index, "error": refused_edges[index]})
+            continue
+        if index in bad_edges:
+            errors.append({**item, "error": bad_edges[index]})
             continue
         try:
             result = builder.add_edge(

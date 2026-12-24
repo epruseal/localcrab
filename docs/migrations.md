@@ -697,7 +697,7 @@ opencrab status
 
 저장된 행을 고치는 도구는 없다. 아래 변화는 그 팩을 증분 적재할 때 한 번 반영되고 두 번째 적재에서는 없다. 엣지는 `load_edges(..., replace_changed=True)`로 적재한다. 이 인자가 없으면 값이 달라진 엣지가 바뀌지 않고 신원 충돌로 요약에 나온다. 이미 있는 팩을 지우지 않고 전체 적재하면 값이 달라진 행이 신원 충돌로 거부된다. 판본으로 옮길 팩은 먼저 증분 적재를 한다. 그러지 않으면 계획이 `preserved_row_changed`, `preserved_edge_changed`, `preserved_edge_missing`이나 `ordinary_addition`을 낸다.
 
-- 노드의 속성 `space`가 노드의 공간과 다르면 그 값을 저장하지 않고 요약이 건수를 알린다(#1169). 전에 문서와 벡터에 남은 값은 같은 파일의 재적재로 바뀌지 않는다. `packs audit`의 `property_space_differs`로 찾고, 그 노드의 다른 속성을 바꿔 적재한다.
+- 노드의 속성 `space`가 노드의 공간과 다르면 그 값을 저장하지 않고 요약이 건수를 알린다(#1169). 전에 문서와 벡터에 남은 값은 같은 파일의 증분 적재로 바뀌지 않는다. `packs audit`의 `property_space_differs`로 찾고, 그 노드의 다른 속성을 바꿔 증분 적재한다. 전량 적재는 그래프의 값이 같은 노드의 문서와 벡터를 다시 쓰므로 같은 파일로도 바뀐다.
 - 엣지 속성의 목록이 목록으로 저장된다(#1108). 전에는 파이썬 표기의 글(`"['a', 'b']"`)이었다. `null`은 노드와 같이 빈 글이다. 전에는 `"None"`이었다. PostgreSQL의 JSONB는 `1e16` 이상의 실수와 `-0.0`을 다르게 적으므로, 이런 수가 든 목록은 새로 저장되지 않거나 적재할 때마다 교체된다. NUL 문자가 든 목록은 거부된다. 원시값 속성과 노드의 목록은 전부터 이렇다. 이런 값은 파일에서 글로 적는다.
 - 노드와 엣지 속성의 객체와 객체가 든 목록은 JSON 글로 저장된다(#1108). 전에는 파이썬 표기의 글이라 JSON으로 읽을 수 없었다. 이런 값이 있는 노드는 다시 임베딩한다.
 - 전에 건너뛰던 엣지가 저장된다(#1114). `evidence`에서 `resource`로 가는 `LINKS_TO`와 `HAS_ATTACHMENT`는 `cites`이고 속성 `kind`가 `link`나 `attachment`다. 같은 두 노드에 두 라벨이 있으면 둘째 행은 신원 충돌로 요약에 나온다. `opencrab.pack.build`의 빌더는 같은 엣지의 둘째 호출을 알리지 않고 뺀다. 둘 다 남기려면 `CITES` 한 행에 `kind`를 `["attachment", "link"]`로 적는다. `policy`에서 `evidence`로 가는 `SUPPORTED_BY`는 `supports`, `claim`에서 `concept`으로 가는 `ABOUT`은 `describes`, `lever`에서 `outcome`으로 가는 `INFLUENCES`는 `affects`다. `community`에서 `resource`로 가는 `HAS_SESSION`은 `clusters`, `SUMMARIZES`는 `summarizes`다.

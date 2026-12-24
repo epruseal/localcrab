@@ -188,7 +188,7 @@ class TestToolDispatch:
             with principal_scope(actor):
                 dispatch_tool("ontology_add_node", {
                     "space": "subject", "node_type": "User", "node_id": "u1",
-                    "properties": {"name": "n", "email": "n@example.com", "role": "user"},
+                    "properties": {"name": "n", "email": "n@example.com", "role": "viewer"},
                 })
                 # resolve_write_pack is idempotent for the same owner -- this
                 # recomputes, it does not just echo back the handler's own call.
@@ -208,7 +208,7 @@ class TestToolDispatch:
         with pytest.raises(ForbiddenArgumentError):
             dispatch_tool("ontology_add_node", {
                 "space": "subject", "node_type": "User", "node_id": "u1",
-                    "properties": {"name": "n", "email": "n@example.com", "role": "user"},
+                    "properties": {"name": "n", "email": "n@example.com", "role": "viewer"},
                 "subject_id": "actor-1",
             })
 
@@ -235,7 +235,7 @@ class TestToolDispatch:
             }
             result = dispatch_tool("ontology_add_node", {
                 "space": "subject", "node_type": "User", "node_id": "u1",
-                    "properties": {"name": "n", "email": "n@example.com", "role": "user"},
+                    "properties": {"name": "n", "email": "n@example.com", "role": "viewer"},
             })
             # #925: the receipt fields stay and a top-level error marks the failure.
             assert result["node_id"] == "u1"
@@ -266,7 +266,7 @@ class TestToolDispatch:
             }
             dispatch_tool("ontology_add_node", {
                 "space": "subject", "node_type": "User", "node_id": "u1",
-                    "properties": {"name": "n", "email": "n@example.com", "role": "user"},
+                    "properties": {"name": "n", "email": "n@example.com", "role": "viewer"},
             })
             billing.on_node_write.assert_not_called()
 
