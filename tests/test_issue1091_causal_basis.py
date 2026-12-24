@@ -492,11 +492,11 @@ def test_a_versions_file_that_the_load_refuses_adds_nothing(tmp_path, lines):
 
 def test_a_fork_counts_the_old_ids_of_a_revision(versioned):
     env = versioned
-    env.record(batch(_concept("a", _influences("b", evidence_ids=["ev", "gone"])), _concept("b")))
+    env.record(batch(_concept("a", _influences("b", evidence_ids=["b", "gone"])), _concept("b")))
     first = fork(env, PACK)
     assert first["unverified_refs_by_property"] == {"evidence_ids": 1}, first
     env.record(batch(_concept("c", _influences("b")), _concept("d", {
-        "relation": "related_to", "to_id": "b", "properties": {"evidence_ids": ["ev"], "of": {"at": "a"}}})))
+        "relation": "related_to", "to_id": "b", "properties": {"evidence_ids": ["b"], "of": {"at": "a"}}})))
     assert fork(env, PACK)["unverified_refs_by_property"] == {"evidence_ids": 2, "of": 1}
 
 

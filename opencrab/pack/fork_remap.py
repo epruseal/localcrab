@@ -128,8 +128,8 @@ REFERENCE_KEYS = ("node_id", "source_id", "document_id", "source", "id")
 # 다시 만질 필요가 없다(source/node properties 는 이 목록의 대상이 아니다).
 OWNER_KEYS = ("user_id", "owner_id")
 
-# 적재기가 이름 없는 노드의 id를 이름으로 적는 자리(`normalize.py`).
-_NAME_KEYS = ("name", "title", "label")
+# 적재기가 이름 없는 노드의 id를 대신 적는 자리(`normalize.py`).
+_NAME_KEYS = ("name", "title", "statement")
 
 
 _FORK_SALT_TAIL = re.compile(re.escape(REMAP_SEP) + "[0-9a-f]{" + str(FORK_SALT_BYTES * 2) + r"}\Z")
@@ -305,7 +305,7 @@ def leftover_ids(props: Mapping[str, Any], old_ids: Container[str], own_id: str 
     """바꾼 뒤에도 남은 옛 id를 맨 위 속성 이름마다 센다(#1171).
 
     목록과 객체의 안까지 보고, 값 전체가 ``old_ids``에 있는 글만 센다. 이름이 없는 노드에는 적재기가 자기 id를
-    이름으로 적으므로, 이름 자리에 있는 자기 옛 id(``own_id``)는 참조가 아니다.
+    대신 적으므로, 그 자리(``_NAME_KEYS``)에 있는 자기 옛 id(``own_id``)는 참조가 아니다.
     """
     found: Counter[str] = Counter()
     for name, value in props.items():

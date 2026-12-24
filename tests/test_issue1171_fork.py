@@ -11,6 +11,7 @@ import pytest
 import opencrab.ontology.bm25 as bm25_mod
 from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.mcp import tools
+from opencrab.ontology.impact import ImpactEngine
 from opencrab.ontology.query import _property_text
 from opencrab.pack import fork as fork_mod
 from opencrab.pack import lifecycle
@@ -39,6 +40,7 @@ def _edge(from_id, to_id, **props):
 def dep(request, tmp_path, monkeypatch):
     made = Deployment(tmp_path / "store", monkeypatch, request.param)
     made.patch = monkeypatch
+    made.context["impact"] = ImpactEngine(made.graph)
     try:
         yield made
     finally:
@@ -152,9 +154,11 @@ def test_only_the_owner_of_the_copy_gets_the_source(opened):
     assert mine["open"]["forked_from"] == SOURCE and "forked_from" not in mine[SOURCE]
     # 원본을 읽을 수 없게 된 뒤에도 이름만 남는다.
     from opencrab.pack.load import delete_pack
+    from opencrab.pack.ownership import delete_pack_row
 
     with principal_scope(opened.principal):
         delete_pack(SOURCE, opened.graph, opened.docs, opened.vec, sql=opened.sql)
+    delete_pack_row(opened.sql, SOURCE, opened.user_id)  # 다섯 파일에서는 등록부의 행이 남는다.
     mine = rows(opened.mcp)
     assert SOURCE not in mine and mine["open"]["forked_from"] == SOURCE
 
@@ -231,7 +235,7 @@ def test_an_edge_and_a_source_id_count_too(dep):
 
 def test_the_name_of_a_node_is_not_a_reference_to_itself():
     old_ids = {"a", "b"}
-    assert not leftover_ids({"name": "a", "title": "a", "label": "a"}, old_ids, "a")
+    assert not leftover_ids({"name": "a", "title": "a", "statement": "a"}, old_ids, "a")
     assert leftover_ids({"name": "b", "of": "a"}, old_ids, "a") == {"name": 1, "of": 1}
     assert not leftover_ids({"n": 1, "none": None, "part": "ab", "a": "z"}, old_ids)
 
