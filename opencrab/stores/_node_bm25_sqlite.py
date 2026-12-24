@@ -799,7 +799,7 @@ def _search(
         n_seen = len(scope_pending_keys(conn, row_to_node, pack_set))
         if n_seen:
             warnings.append(PENDING_WARNING.format(n=n_seen))
-    tokens, by_token = query_terms(question)
+    tokens, by_token = query_terms(question, one_share=True)
     q_terms = [fts_term(t) for t in tokens]
     forms = {fts_term(t): form._replace(name=fts_term(form.name)) for t, form in by_token.items()}
     slots = name_slots(forms)
