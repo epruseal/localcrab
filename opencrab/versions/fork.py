@@ -232,8 +232,7 @@ def leftover_references(col: Collected, group: list[str], old_ids: Container[str
 
 def _check_type(target: Target, node_type: str, props: dict[str, Any], name: str) -> None:
     """일반 노드와 같은 검사를 쓰기 전에 한다(#1088). 개정본의 공간은 논리 대상의 공간이다."""
-    # 쓰기는 사본의 팩과 소유자를 적은 속성을 검사한다. 읽을 때 뗀 이름을 다시 두고 본다.
-    checked = validate_node(target.space, node_type, {**props, **dict.fromkeys(NODE_STAMPED, "fork")})
+    checked = validate_node(target.space, node_type, props)
     if not checked.valid:
         raise VersionForkError(INVALID_NODE, f"the grammar rejects {name}: {checked.short_error()}")
 
@@ -241,7 +240,9 @@ def _check_type(target: Target, node_type: str, props: dict[str, Any], name: str
 def remap(col: Collected, salt: str) -> None:
     """대응표를 만들고 모든 참조가 그 안에서 풀리는지 본다. 풀리지 않으면 ``VersionForkError``다."""
     for target in col.targets.values():
-        _check_type(target, target.node_type, target.props, repr(target.old))
+        # 대상은 사본의 팩과 소유자를 적은 뒤에 검사하고 쓴다. 개정본은 적기 전의 속성을 검사한다.
+        stamped = {**target.props, **dict.fromkeys(NODE_STAMPED, "fork")}
+        _check_type(target, target.node_type, stamped, repr(target.old))
         target.new = remap_id(target.old, salt)
         if len(target.new) > vid.LOGICAL_ID_LIMIT:
             raise VersionForkError(TOO_LONG, f"a logical target id is {len(target.new)} characters after the fork "
