@@ -1999,11 +1999,12 @@ def _fork_pack_inner(
                 for group in vcol.groups:
                     if reservation is not None:
                         written_versions += reservation.group(vcol, group, channel)
-                        continue
-                    written_versions += vfork.write_group(
-                        vcol, group, shared=sql.shared_file, graph=graph, docs=docs, vec=vector, sql=sql,
-                        principal=principal, pack=dst, incarnation=incarnation, channel=channel,
-                    )
+                    else:
+                        written_versions += vfork.write_group(
+                            vcol, group, shared=sql.shared_file, graph=graph, docs=docs, vec=vector, sql=sql,
+                            principal=principal, pack=dst, incarnation=incarnation, channel=channel,
+                        )
+                    unverified_refs.update(vfork.leftover_references(vcol, group, old_ids))
             except VersionWriteError as exc:
                 logger.error("pack_fork: version write failed for dst pack_id=%s: %s", dst, exc, exc_info=True)
                 tier2_failure = f"version write failed ({exc.error})"
@@ -2012,8 +2013,6 @@ def _fork_pack_inner(
                     hybrid.invalidate_bm25_cache()
                 except Exception:  # noqa: BLE001 -- the next query rebuilds the cache.
                     pass
-            if tier2_failure is None:
-                unverified_refs.update(vfork.leftover_references(vcol, old_ids))
 
         # step 14: nodes.
         for old_id in surviving_node_ids if tier2_failure is None else ():

@@ -836,12 +836,12 @@ def _without_fork_sources(question: str, hits: list[dict[str, Any]]) -> list[dic
     matches another word stays, without the name.
     """
     kept = []
-    terms, forms = query_terms(question, one_share=True)  # As the index searches.
+    terms, _forms = query_terms(question, one_share=True)  # As the index searches.
     for hit in hits:
         shown = without_fork_source(hit.get("properties") or {})
         if len(shown) != len(hit.get("properties") or {}):
             text = _bm25_mod._node_text({**hit, "properties": shown})
-            if {*terms, *forms}.isdisjoint(tokenize(text)):
+            if set(terms).isdisjoint(tokenize(text)):
                 continue
             hit = {**hit, "properties": shown, "text": text}
             hit.pop(RARE_NAME, None)

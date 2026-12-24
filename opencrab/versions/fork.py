@@ -213,21 +213,33 @@ def collect_owned(conn: Any, pack_id: str, pack_rows: dict[str, set]) -> Collect
                      revisions=revisions, owned_nodes=set(pack_rows["nodes"]), owned_sources=set(pack_rows["sources"]))
 
 
-def leftover_references(col: Collected, old_ids: Container[str]) -> Counter[str]:
-    """복사한 대상, 개정본과 그 엣지에 남은 옛 id의 수. 판본의 속성은 바꾸지 않고 베낀다."""
+def leftover_references(col: Collected, group: list[str], old_ids: Container[str]) -> Counter[str]:
+    """쓴 묶음의 대상, 개정본과 그 엣지에 남은 옛 id의 수. 판본의 속성은 바꾸지 않고 베낀다."""
     found: Counter[str] = Counter()
-    for target in col.targets.values():
-        found.update(leftover_ids(target.props, old_ids, target.old))
+    members = set(group)
+    for old in group:
+        found.update(leftover_ids(col.targets[old].props, old_ids, old))
     for rev in col.revisions.values():
-        found.update(leftover_ids(rev.props, old_ids, col.copies[rev.version_old].target_old))
+        target_old = col.copies[rev.version_old].target_old
+        if target_old not in members:
+            continue
+        found.update(leftover_ids(rev.props, old_ids, target_old))
         for _relation, _to_old, eprops in rev.edges:
             found.update(leftover_ids(eprops, old_ids))
     return found
 
 
+def _check_type(target: Target, node_type: str, props: dict[str, Any], name: str) -> None:
+    """일반 노드와 같은 검사를 쓰기 전에 한다(#1088). 개정본의 공간은 논리 대상의 공간이다."""
+    checked = validate_node(target.space, node_type, props)
+    if not checked.valid:
+        raise VersionForkError(INVALID_NODE, f"the grammar rejects {name}: {checked.short_error()}")
+
+
 def remap(col: Collected, salt: str) -> None:
     """대응표를 만들고 모든 참조가 그 안에서 풀리는지 본다. 풀리지 않으면 ``VersionForkError``다."""
     for target in col.targets.values():
+        _check_type(target, target.node_type, target.props, repr(target.old))
         target.new = remap_id(target.old, salt)
         if len(target.new) > vid.LOGICAL_ID_LIMIT:
             raise VersionForkError(TOO_LONG, f"a logical target id is {len(target.new)} characters after the fork "
@@ -253,12 +265,8 @@ def remap(col: Collected, salt: str) -> None:
             else:
                 raise _unresolved("a revision edge points to a revision that is not a current state")
             edges.append((relation, to_new, eprops))
-        # 개정본의 공간은 논리 대상의 공간이다. 일반 노드와 같은 검사를 쓰기 전에 한다(#1088).
         target = col.targets[col.copies[rev.version_old].target_old]
-        checked = validate_node(target.space, rev.node_type, rev.props)
-        if not checked.valid:
-            raise VersionForkError(INVALID_NODE, f"the grammar rejects a revision of {target.old!r}: "
-                                                 f"{checked.short_error()}")
+        _check_type(target, rev.node_type, rev.props, f"a revision of {target.old!r}")
         body, chunks = rev.texts[0], rev.texts[1:]
         cdigest = vid.content_digest(rev.node_type, rev.props, body, chunks, edges)
         new_cid = vid.content_id(col.copies[rev.version_old].new, cdigest)

@@ -235,6 +235,22 @@ def test_a_version_write_and_a_fork_ask_the_same_question(versions, home):  # no
     assert versions.counts() == before
 
 
+@with_stores
+def test_a_fork_checks_the_type_of_the_target_before_it_writes(versions, home):  # noqa: F811
+    """개정본의 유형은 문법에 있고 논리 대상의 유형만 없다(#1171)."""
+    pack_registry.install_pack("legal")
+    item = _versioned("Document")
+    item["items"][0]["target"].update(node_type="Contract", properties={"name": "계약", "title": "계약"})
+    versions.direct(item)
+    before = versions.counts()
+    pack_registry.uninstall_pack("legal", force=True)
+    refused = fork(versions, PACK)
+    assert refused["error"] == vfork.INVALID_NODE and versions.counts() == before, refused
+    assert "rejects 'law:A': Node type 'Contract' is not valid" in refused["detail"], refused
+    pack_registry.install_pack("legal")
+    assert fork(versions, PACK)["status"] == "ok"
+
+
 # ───────────────────── 적재 ─────────────────────
 
 ROWS = [_node("a1"), _node("c1", node_type="Contract"), _node("k1", space="evidence", node_type="Clause")]
