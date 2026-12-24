@@ -172,15 +172,16 @@ def _read_kb(store, node_id) -> float:
 @pytest.mark.skipif(not IO.exists(), reason="the read count comes from /proc")
 def test_the_exact_step_reads_the_same_amount_at_every_place_of_a_chunk(tmp_path, monkeypatch):
     path = tmp_path / "vectors.db"
-    store = _old_file(path, monkeypatch, dim=DIM, ann="binary")
+    store, fresh = _old_file(path, monkeypatch, dim=DIM, ann="binary"), _open(tmp_path / "new.db", DIM, ann="binary")
     # 묶음은 팩마다 하나씩이므로 한 팩에 넣는다.
-    vectors = np.random.default_rng(7).standard_normal((CHUNK, DIM)).astype("f4")
-    store.upsert_precomputed(["글"] * CHUNK, [{"pack_id": "p"}] * CHUNK, [f"n{i}" for i in range(CHUNK)], vectors.tolist())
+    vectors = np.random.default_rng(7).standard_normal((CHUNK, DIM)).astype("f4").tolist()
+    for made in (store, fresh):
+        made.upsert_precomputed(["글"] * CHUNK, [{"pack_id": "p"}] * CHUNK, [f"n{i}" for i in range(CHUNK)], vectors)
     places = [f"n{i}" for i in (10, 500, 1000)]
     first, middle, last = [_read_kb(store, key) for key in places]
     assert last > middle + 300 > first + 600  # 대조: 설정이 없으면 앞의 쪽을 모두 읽는다.
     store.close()
     _convert(path)
-    store = _open(path, DIM, ann="binary")
-    assert max(_read_kb(store, key) for key in places) < 200
-    store.close()
+    for made in (fresh, _open(path, DIM, ann="binary")):
+        assert max(_read_kb(made, key) for key in places) < 200
+        made.close()

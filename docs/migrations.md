@@ -1108,10 +1108,10 @@ sqlite3 <데이터 폴더>/doc_store.db 'VACUUM;'
 
 sqlite-vec은 벡터 1024개를 값 하나(1024차원이면 4MB)로 저장한다. SQLite는 큰 값의 뒤쪽을 읽을 때 쪽의 사슬을 앞에서부터 따라가고, 다음 쪽의 번호는 앞 쪽 안에 있다. 그래서 벡터 하나(4KB)를 읽거나 쓰려고 많게는 4MB를 읽는다. `auto_vacuum=INCREMENTAL`인 파일에는 쪽마다 부모를 적은 지도가 있어, 이어져 놓인 사슬을 쪽을 읽지 않고 지나간다. 이득은 `VECTOR_ANN=binary`의 마지막 단계와 벡터의 쓰기에서 크다.
 
-지금의 설정을 본다. 서비스를 멈추지 않아도 된다. `2`이면 할 일이 없다. `0`이면 아래를 한다. 단일 파일이면 `single.db`, 다섯 파일이면 `vectors.db`(또는 `VECTOR_DB_FILE`의 파일)다. 다른 파일에는 벡터 표가 없으므로 하지 않는다.
+단일 파일이면 `single.db`, 다섯 파일이면 `vectors.db`(또는 `VECTOR_DB_FILE`의 파일)에 한다. 아래 명령의 `<벡터 파일>`이 그 경로다. 다른 파일에는 벡터 표가 없으므로 하지 않는다. 먼저 지금의 설정을 본다. 서비스를 멈추지 않아도 된다. `2`이면 할 일이 없다. `0`이면 아래를 한다. `-readonly`를 빼면 경로가 틀렸을 때 빈 파일이 생기고, 빈 `single.db`가 생긴 다섯 파일 폴더는 열리지 않는다.
 
 ```bash
-sqlite3 <데이터 폴더>/single.db 'PRAGMA auto_vacuum;'
+sqlite3 -readonly <벡터 파일> 'PRAGMA auto_vacuum;'
 ```
 
 - 사전 조건: [백업](./live-backup.md)이 있다. 그 파일의 크기의 두 배까지 디스크가 더 든다. 새 사본을 임시 폴더에 만들고 WAL에 다시 쓰기 때문이다. 임시 폴더가 메모리에 있으면 `SQLITE_TMPDIR`로 디스크의 폴더를 준다.
@@ -1119,14 +1119,16 @@ sqlite3 <데이터 폴더>/single.db 'PRAGMA auto_vacuum;'
 - 명령: 두 문장을 한 연결에서 실행한다. 설정만 하고 `VACUUM`을 하지 않으면 바뀌지 않는다.
 
 ```bash
-sqlite3 <데이터 폴더>/single.db 'PRAGMA auto_vacuum=INCREMENTAL; VACUUM;'
-sqlite3 <데이터 폴더>/single.db 'PRAGMA auto_vacuum; PRAGMA integrity_check;'
+sqlite3 <벡터 파일> 'PRAGMA auto_vacuum=INCREMENTAL; VACUUM;'
+sqlite3 -readonly <벡터 파일> 'PRAGMA auto_vacuum; PRAGMA integrity_check;'
 ```
 
 - 검증: 둘째 명령이 `2`와 `ok`를 낸다. 서비스를 시작한 뒤 벡터 질의의 답이 앞과 같다. 바꾸기 전에 질의 몇 개의 답을 적어 두고 견준다. 견주는 까닭은 [26절](#파일은-줄지-않는다)의 `VACUUM` 검증에 있다.
 - 단일 파일에서는 `schema_version`이 바뀌어 [16절](#16-문서-저장소의-선택-색인)의 캐시를 다시 만들고 FTS 인증이 무효가 된다. 벡터 검색의 행 파일(`*.anncache`)도 첫 질의가 다시 만든다. 그래서 첫 질의는 느리다.
 - 백업과 복원은 쪽을 그대로 옮기므로 설정이 따라간다. 바꾸기 전의 백업을 복원하면 다시 `0`이다.
 - `INCREMENTAL`은 저절로 파일을 줄이지 않는다. 빈 쪽은 전처럼 다음 쓰기가 다시 쓴다.
+- 한계: 이득은 이어져 놓인 쪽에서만 난다. 많이 지운 뒤 흩어진 빈 쪽에 새로 놓인 묶음은 앞처럼 많이 읽는다. 설정이 없을 때보다 나빠지지는 않는다. `VACUUM`을 다시 하면 이어진다.
+- 한계: `VECTOR_DB_FILE`이 `graph.db`나 `doc_store.db`를 가리키면 다른 저장소가 그 파일을 먼저 만들 수 있고, 그러면 새 파일도 `0`이다. 이 절의 명령으로 바꾼다.
 - 롤백: 백업을 복원한다. 옛 코드도 이 파일을 그대로 읽고 쓰므로, 코드를 되돌리려고 설정을 되돌릴 필요는 없다.
 
 재현 명령: `pytest tests/test_issue1231_auto_vacuum.py -q`.

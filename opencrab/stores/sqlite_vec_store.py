@@ -538,7 +538,7 @@ class SqliteVecStore(_SqliteConnMixin):
 
         vec0 keeps 1024 vectors in one value. SQLite finds a place in a large value by the chain of its
         pages, and each page holds the number of the next one. With this setting the file also has a map of
-        the pages, so SQLite goes along a chain without a read of each page. The file never shrinks by
+        the pages, so SQLite goes along a chain of pages in sequence without a read of each page. The file never shrinks by
         itself. In a file that has the setting the pragma writes on every open, and in one that does not
         it does nothing, so only an empty file gets it. docs/migrations.md changes an existing file."""
         if conn.execute("PRAGMA page_count").fetchone()[0] == 0:
@@ -2610,11 +2610,12 @@ class SqliteVecStore(_SqliteConnMixin):
         refinement pool via vec0 point queries. Returned distances are exact —
         same contract as :meth:`_knn`.
 
-        A query reads one vector out of a chunk of 1024. In a file with
-        ``auto_vacuum=INCREMENTAL`` (every new file, #1231) it reads the pages of
-        that vector. In an older file it reads every page of the chunk before the
-        vector too, up to 4MB at 1024 dimensions. docs/migrations.md section 28
-        changes an older file. The answers are the same."""
+        A query reads one vector out of a chunk of 1024. In an older file it reads
+        every page of the chunk before the vector too, up to 4MB at 1024 dimensions.
+        A file with ``auto_vacuum=INCREMENTAL`` (a new file, #1231) skips these pages
+        where the pages of the chunk are in sequence. A chunk in scattered free pages
+        costs the same as before. docs/migrations.md section 28 changes an older
+        file. The answers are the same."""
         qser = self._serialize(qvec)
         scored: list[dict[str, Any]] = []
         for nid in refine_ids:

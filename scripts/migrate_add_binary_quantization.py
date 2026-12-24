@@ -265,7 +265,8 @@ def _migrate(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     print(f"# done: {copied} rows in {time.perf_counter()-t0:.1f}s; "
           f"spot-check bit==sign(float) mismatches: {mismatch}/1000")
     print("# note: the rebuild leaves free pages in the file (size roughly "
-          "doubles). Run `sqlite3 <db> 'VACUUM;'` afterwards to reclaim.")
+          "doubles). Run `sqlite3 <db> 'PRAGMA auto_vacuum=INCREMENTAL; VACUUM;'` "
+          "afterwards to reclaim (docs/migrations.md section 28).")
     ok = mismatch == 0
     print("RESULT:", "PASS" if ok else "FAIL (bit/float mismatch)")
     return 0 if ok else 4
