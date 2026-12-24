@@ -127,8 +127,9 @@ def test_a_vault_that_has_no_vectors_gets_them_from_another_import(dep):
     assert _source(dep, "a") in _semantic(dep, "물음")
 
 
-def test_a_text_that_the_server_refuses_does_not_stop_the_other_texts(dep):
-    """잇달아 거부된 글이 있어도 서버가 답하면 나머지를 임베딩한다."""
+def test_a_text_that_the_server_refuses_does_not_stop_the_other_texts(dep, monkeypatch):
+    """거부된 글이 여럿이어도 서버가 답하면 나머지를 임베딩한다. 그만두는 셈은 잇달아 실패한 것만 센다."""
+    monkeypatch.setattr(script, "_GIVE_UP_AFTER", 2)
     _real_function(dep)
     _write(dep.vault, {**{f"n{i}": f"거부 {i}" for i in range(4)}, "z": "받는 글"})
 
