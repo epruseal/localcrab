@@ -17,6 +17,7 @@ import pytest
 from opencrab.ontology import bm25 as bm25_mod
 from opencrab.ontology.bm25 import BM25Index
 from opencrab.stores import _node_bm25_prune as prune
+from opencrab.stores import _node_bm25_scope as scope_mod
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._document_indexes import drop_document_indexes
@@ -343,6 +344,7 @@ def test_a_document_that_comes_after_the_scan_of_its_term_falls_back(tmp_path, m
         store.upsert_node_doc("evidence", "Note", f"n{i}", {"text": "qxrare alpha" if i < 3 else "alpha beta", "pack_id": "pa"})
     caplog.set_level(logging.WARNING)
     full, _ = _full(store, monkeypatch, "qxrare alpha", ["pa"], limit=20)
+    monkeypatch.setattr(scope_mod, "WIDE_PART", 10**9)  # The fault is in the joined read (#1215).
     real_match = prune._match_docs
 
     def without_the_first(conn, fts, docs, term, *a, **k):
@@ -390,6 +392,7 @@ def test_match_count_mismatch_falls_back(tmp_path, monkeypatch, forced, caplog):
     caplog.set_level(logging.WARNING)
     q = "qxrare alpha beta gamma"
     full, _ = _full(store, monkeypatch, q, ["pa"], limit=10)
+    monkeypatch.setattr(scope_mod, "WIDE_PART", 10**9)  # The fault is in the joined read (#1215).
     real_match = prune._match_docs
 
     def wrong_df(*a, **k):

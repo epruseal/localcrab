@@ -148,9 +148,11 @@ def _bm25_ids(env, version, k):
     return [h["node_id"] for h in hits]
 
 
+@pytest.mark.parametrize("wide_part", [1, 10**9], ids=["arrays", "joined"])
 @pytest.mark.parametrize("mode", ["full", "prune"])
-def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, caplog, mode):
-    """H-T01 BM25: DB 전체 계산과 가지치기 모두 오라클과 같다."""
+def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, caplog, mode, wide_part):
+    """H-T01 BM25: DB 전체 계산과 가지치기의 두 후보 입구(#1215) 모두 오라클과 같다."""
+    monkeypatch.setattr("opencrab.stores._node_bm25_scope.WIDE_PART", wide_part)
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
     monkeypatch.setenv("OPENCRAB_BM25_CACHE", "0")
     selected = {"n": 0}
