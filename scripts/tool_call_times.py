@@ -17,7 +17,8 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+
+from opencrab.config import user_path
 
 _PHASE = r"[^\s:,]+:[\d.]+x\d+"
 _LINE = re.compile(
@@ -76,7 +77,7 @@ def summary(calls: Iterable[Call]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="서버 기록의 tool_call 줄을 도구마다 모아 시간을 보인다.")
-    parser.add_argument("log", type=Path)
+    parser.add_argument("log", type=user_path)
     parser.add_argument("--since", type=datetime.fromisoformat, help="이 시각이나 그 뒤에 시작한 호출만 센다")
     args = parser.parse_args(argv)
     since = args.since.astimezone(UTC) if args.since else None

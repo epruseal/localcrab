@@ -22,7 +22,7 @@ from opencrab.mcp import tools
 from opencrab.mcp.server import MCPServer
 from opencrab.mcp.tools._registry import _REGISTRY
 from opencrab.observability import tool_calls
-from opencrab.observability.search_trace import Trace, observe, span
+from opencrab.observability.search_trace import Trace, active, observe, span
 from scripts import tool_call_times
 from tests._version_env import OTHER, PACK
 from tests._version_search_env import SearchEnv
@@ -206,6 +206,13 @@ def test_the_phases_add_up_by_name(lines):
     phases = {name: spent.split("x") for name, spent in (p.split(":") for p in line["phases"].split(","))}
     assert {name: count for name, (_, count) in phases.items()} == {"inner": "3", "outer": "1", "failed": "1"}
     assert 0.03 <= float(phases["inner"][0]) <= float(phases["outer"][0]) <= float(line["seconds"])
+
+
+def test_a_higher_log_level_measures_nothing(caplog):
+    caplog.set_level(logging.WARNING, logger=tool_calls.logger.name)
+    assert tool_calls.timed_call("t", active) is None
+    caplog.set_level(logging.INFO, logger=tool_calls.logger.name)
+    assert tool_calls.timed_call("t", active) is not None
 
 
 def test_an_observer_already_in_place_keeps_the_phases(lines):
