@@ -538,7 +538,22 @@ def test_a_particle_after_a_hangul_word_does_not_change_the_packs(asked, bare) -
     assert score_packs(asked, packs) == score_packs(bare, packs) != []
 
 
-def test_a_word_that_ends_like_a_particle_stays_when_a_pack_holds_it() -> None:
+def test_a_word_with_its_particle_in_a_description_does_not_hide_the_title() -> None:
+    """설명은 문장이라 조사가 붙은 꼴이 흔하다. 제목이나 id에 그 꼴이 있을 때만 그대로 읽는다."""
+    farm, guide = PackInfo(pack_id="farm", title="농장"), PackInfo(pack_id="guide", description="사과 농장을 소개한다")
+    assert _found("농장을", [farm, guide]) == _found("농장", [farm, guide]) == [("farm", 55.0), ("guide", 3.0)]
+    named = PackInfo(pack_id="named", title="농장을 돌보는 법")
+    assert _found("농장을", [farm, guide, named]) == [("named", 5.0), ("guide", 3.0)]
+
+
+def test_each_pack_keeps_the_better_of_the_two_readings() -> None:
+    """네 글자가 넘는 줄기는 설명의 조각이 아니다. 줄기로만 물으면 둘째 팩이 빠진다."""
+    packs = [PackInfo(pack_id="a", title="물류센터"), PackInfo(pack_id="b", description="물류센터는 넓다")]
+    assert _found("물류센터는", packs) == [("a", 55.0), ("b", 3.0)]
+    assert _found("물류센터", packs) == [("a", 55.0)]
+
+
+def test_a_word_that_ends_like_a_particle_stays_when_a_pack_has_it_as_a_name() -> None:
     cat, city, meeting = (PackInfo(pack_id=f"p{i}", title=title) for i, title in enumerate(("고양이 사전", "고양 안내", "회의 기록")))
     assert _found("고양이", [cat, city, meeting]) == [("p0", 5.0)]
     assert _found("회의", [cat, city, meeting]) == [("p2", 5.0)]

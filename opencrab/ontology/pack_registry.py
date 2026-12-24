@@ -272,7 +272,7 @@ def _phrase_tokens_in_order(phrase_tokens: list[str], question_tokens: list[str]
     return any(question_tokens[start : start + n] == phrase_tokens for start in range(m - n + 1))
 
 
-def _pack_words(pack: PackInfo) -> set[str]:
+def _pack_words(pack: PackInfo, description: bool = True) -> set[str]:
     """The words of a pack that a word of the question can match (the gate of ``score_pack``)."""
     # #400: pack_id/title/description/source_label 네 필드는 기존 _tokens()
     # (fragment 포함)와 신규 _whole_tokens()(길이 무관)의 합집합을 쓴다 —
@@ -280,7 +280,7 @@ def _pack_words(pack: PackInfo) -> set[str]:
     # "직업분포" 같은 붙여쓴 복합어가 "직업 분포" 공백 질의와 게이트에서 못
     # 만난다. keywords/tags 는 원래부터 자유 텍스트가 아니라 태그이므로
     # 토큰화하지 않고 원문을 소문자로만 바꿔 그대로 쓴다.
-    texts = (pack.pack_id, pack.title, pack.description, pack.source_label or "")
+    texts = (pack.pack_id, pack.title, pack.description if description else "", pack.source_label or "")
     return set().union(*(_tokens(text) | _whole_tokens(text) for text in texts),
                        (word.lower() for word in (*pack.keywords, *pack.tags)))
 
@@ -389,10 +389,11 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
 
 
 def _known_words(question: str, packs: list[PackInfo]) -> str:
-    """Return ``question`` with the particle off each Hangul word that no pack holds (#1153).
+    """Return ``question`` with the particle off each Hangul word that no pack has as a name (#1153).
 
-    "농장을" becomes "농장" when a pack holds "농장" and no pack holds "농장을". The longest reading that a
-    pack holds wins. A word that a pack holds stays, so "고양이" does not become "고양" next to a cat pack.
+    "농장을" becomes "농장" when a pack holds "농장". The longest reading that a pack holds wins. A word in the
+    id, the title, the source label, a keyword or a tag of a pack stays, so "고양이" does not become "고양" next
+    to a pack with that title. A description is prose with particles, so a word that only it holds does not stay.
     """
     # A name has one stem. ``score_packs`` takes the particle off it by another rule (#1062).
     # The words of a pack end at "_", so the words of the question do too.
@@ -400,10 +401,12 @@ def _known_words(question: str, packs: list[PackInfo]) -> str:
     if not any(readings):
         return question
     known = set().union(*map(_pack_words, packs))
+    names = set().union(*(_pack_words(pack, description=False) for pack in packs))
     each = iter(readings)
 
     def read(match: re.Match[str]) -> str:
-        return next((stem for stem in next(each) if stem.lower() in known), match.group())
+        word, stems = match.group(), next(each)
+        return word if word.lower() in names else next((stem for stem in stems[1:] if stem.lower() in known), word)
 
     return re.sub(r"[^\W_]+", read, question)
 
@@ -417,16 +420,17 @@ def score_packs(question: str, packs: list[PackInfo]) -> list[tuple[PackInfo, fl
     scored without them, and each pack keeps its better score. This does not
     happen when the question names a pack that has such a word in its own name:
     in "AI와 건강" the particle is a part of the title, and a pack "AI" must not win.
-    A Hangul word loses its particle only when no pack holds the word as it is (#1153).
+    The question without the particles of its Hangul words (``_known_words``, #1153) is one more reading.
     """
-    question = _known_words(question or "", packs)
-    scored = [(pack, *score_pack(question, pack)) for pack in packs]
-    joined = {part for token, name in words_and_names(question or "") if name for part in _ordered_whole_tokens(token)[-1:]}
+    question = question or ""
+    asked = [question, _known_words(question, packs)]
+    joined = {part for token, name in words_and_names(question) if name for part in _ordered_whole_tokens(token)[-1:]}
     if joined and not any(
-        joined & _whole_tokens(text) for pack in packs for _points, _mark, text in _named_texts(question, pack)
+        joined & _whole_tokens(text) for one in asked for pack in packs for _points, _mark, text in _named_texts(one, pack)
     ):
-        bare = without_particles(question)
-        scored = [max(entry, (entry[0], *score_pack(bare, entry[0])), key=lambda e: e[1]) for entry in scored]
+        asked = [*asked, *map(without_particles, asked)]
+    readings = list(dict.fromkeys(asked))
+    scored = [(pack, *max((score_pack(one, pack) for one in readings), key=lambda found: found[0])) for pack in packs]
     return sorted((entry for entry in scored if entry[1] > 0.0), key=lambda e: (-e[1], e[0].pack_id))
 
 
