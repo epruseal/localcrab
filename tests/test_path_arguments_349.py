@@ -48,6 +48,7 @@ NOT_PATHS: dict[str, set[str]] = {
     "scripts/search_baseline.py": _LIFECYCLE,
     "scripts/search_corpus.py": _LIFECYCLE,
     "scripts/search_faults.py": _LIFECYCLE | {"--scenarios", "--fail-key", "--write-id"},
+    "scripts/tool_call_times.py": {"--since"},
     "scripts/unpack_backup_set.py": set(),
     "scripts/verify_openclaw_e2e.py": set(),
     "scripts/qa/bench_ann_cold_start.py": set(),

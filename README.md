@@ -613,7 +613,7 @@ opencrab/
   billing/        과금 훅과 billing_events
   common/         공용 헬퍼(그래프 식별 등)
   media/          OCR, 이미지 컨텍스트
-  observability/  검색 추적
+  observability/  검색 추적, 도구 호출의 시간 기록
   services/       팩 선택, 결과 크기 상한, 정규 id
 apps/             REST 앱(`apps/api`)과 웹(`apps/web`)
 scripts/          운영, 이관, 진단 스크립트(마이그레이션 도구 포함)

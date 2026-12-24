@@ -343,7 +343,7 @@ class SingleFileUnavailableError(RuntimeError):
         self.reason = reason
 
 
-# 보호 검사가 파일 모드별로 기다리는 시간(초)이다. WAL 파일은 `_new_conn`의 기본 대기와 같다.
+# 보호 검사가 파일 모드별로 기다리는 시간(초)이다. WAL 파일은 첫 읽기를 더해 `_new_conn`의 기본 대기와 같다.
 _UNMANAGED_CHECK_TIMEOUT = 0.2
 _UNMANAGED_WAL_WAIT = 5.0
 _MARKER_QUERY = "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='pack_delete_operations'"
@@ -355,6 +355,29 @@ def sqlite_busy_or_locked(exc: BaseException) -> bool:
     return isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
+# 헤더를 읽은 기술자. 열쇠는 (장치, inode)이다. 프로세스가 끝날 때까지 닫지 않는다.
+_header_fds: dict[tuple[int, int], int] = {}
+_header_fds_lock = threading.Lock()
+
+
+def _read_header(path: str) -> bytes:
+    """파일의 앞 100바이트를 읽는다. 연 기술자는 닫지 않고 다음 읽기에 다시 쓴다(#1219).
+
+    이 프로세스가 같은 파일의 기술자를 하나라도 닫으면, 다른 SQLite 연결이 쥔 ``fcntl`` 잠금이 모두 풀린다.
+    그 뒤 다른 프로세스가 파일을 닫으면 쓰고 있는 WAL을 지운다. 그래서 열기 전에 inode로 가진 것을 찾는다.
+    """
+    with _header_fds_lock:
+        found = os.stat(path)
+        fd = _header_fds.get((found.st_dev, found.st_ino))
+        if fd is None:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            opened = os.fstat(fd)
+            # 그 사이에 파일이 바뀌어 이미 가진 파일을 열었더라도 닫지 않는다. 닫으면 잠금이 풀린다.
+            _header_fds.setdefault((opened.st_dev, opened.st_ino), fd)
+        os.lseek(fd, 0, os.SEEK_SET)  # os.pread는 Windows에 없다.
+        return os.read(fd, 100)
+
+
 def _journal_kind(path: str) -> str:
     """파일 헤더 100바이트를 잠금 없이 읽어 저널 모드를 돌려준다.
 
@@ -362,8 +385,7 @@ def _journal_kind(path: str) -> str:
     읽기 오류는 other다(판정 불가).
     """
     try:
-        with open(path, "rb") as handle:
-            head = handle.read(100)
+        head = _read_header(path)
     except OSError:
         return "other"
     if len(head) < 100 or head[:16] != b"SQLite format 3\x00":
@@ -443,6 +465,27 @@ def reject_root_of(db_path: str) -> None:
         reject_single_root(directory)
 
 
+def _marker_after_failure(resolved: Path, base: str, exc: sqlite3.OperationalError) -> bool:
+    """표식을 읽지 못한 파일을 헤더의 저널 모드로 갈라 다시 읽는다. 판정할 수 없으면 ``exc``를 올린다."""
+    busy = sqlite_busy_or_locked(exc)
+    readonly = ((getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF) == sqlite3.SQLITE_READONLY
+    kind = _journal_kind(str(resolved)) if busy or readonly else "other"
+    if busy and kind == "wal":
+        return _single_marker(base, _UNMANAGED_WAL_WAIT - _UNMANAGED_CHECK_TIMEOUT)
+    if kind != "rollback":
+        raise exc
+    if readonly:
+        # hot journal: 읽기 전용 연결은 저널을 되돌리지 못한다. rw 연결이 회복한다. 실패는 그대로 올린다.
+        return _single_marker(resolved.as_uri() + "?mode=rw", _UNMANAGED_CHECK_TIMEOUT)
+    try:
+        found = _single_marker(base + "&immutable=1", 0)
+    except sqlite3.Error:
+        raise exc from None
+    if _journal_kind(str(resolved)) != "rollback":
+        raise exc
+    return found
+
+
 def reject_unmanaged_single_file(db_path: str, *, allow_single_root: bool = False) -> None:
     """공유 연결 없이 단일 파일 스키마를 열지 않는다.
 
@@ -452,7 +495,8 @@ def reject_unmanaged_single_file(db_path: str, *, allow_single_root: bool = Fals
     둘)에 ``reject_single_root``를 건다. 참으로 넘기는 호출은 단일 모드 billing 저장소 하나뿐이다. 그
     저장소는 root 안 billing.db를 공유 객체 없이 연다.
 
-    헤더로 저널 모드를 가른다. WAL 파일은 `_UNMANAGED_WAL_WAIT`만큼 기다리고 읽지 못하면 그 BUSY를 올린다.
+    표식을 먼저 읽는다. 읽지 못할 때만 헤더로 저널 모드를 가른다. DB 파일을 SQLite 밖에서 여는 일을 줄인다(#1219).
+    WAL 파일은 모두 `_UNMANAGED_WAL_WAIT`만큼 기다리고 읽지 못하면 그 BUSY를 올린다.
     롤백 저널 파일이 잠겨 있으면 잠금 없는 읽기(immutable)로 표식만 판정하고, 헤더를 다시 읽어 여전히
     롤백일 때만 그 결과를 쓴다. 판정할 수 없으면 거부한다(fail-closed). 롤백 DB에 hot journal이 남아
     읽기 전용 연결이 회복하지 못하면(READONLY) rw 연결로 저널을 회복한 뒤 판정한다.
@@ -475,22 +519,10 @@ def reject_unmanaged_single_file(db_path: str, *, allow_single_root: bool = Fals
         return
     resolved = path.resolve()
     base = resolved.as_uri() + "?mode=ro"
-    kind = _journal_kind(str(resolved))
     try:
-        found = _single_marker(base, _UNMANAGED_WAL_WAIT if kind == "wal" else _UNMANAGED_CHECK_TIMEOUT)
+        found = _single_marker(base, _UNMANAGED_CHECK_TIMEOUT)
     except sqlite3.OperationalError as exc:
-        if kind == "rollback" and ((getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF) == sqlite3.SQLITE_READONLY:
-            # hot journal: 읽기 전용 연결은 저널을 되돌리지 못한다. rw 연결이 회복한다. 실패는 그대로 올린다.
-            found = _single_marker(resolved.as_uri() + "?mode=rw", _UNMANAGED_CHECK_TIMEOUT)
-        else:
-            if not sqlite_busy_or_locked(exc) or kind != "rollback":
-                raise
-            try:
-                found = _single_marker(base + "&immutable=1", 0)
-            except sqlite3.Error:
-                raise exc from None
-            if _journal_kind(str(resolved)) != "rollback":
-                raise exc
+        found = _marker_after_failure(resolved, base, exc)
     if found:
         raise RuntimeError("single SQLite file requires shared connection")
 

@@ -519,9 +519,10 @@ def backup_sqlite(
 
                 src_conn.backup(dst_conn, pages=pages, progress=progress, sleep=0)
             finally:
+                # The connection goes first: closing a file drops the locks of each connection to it (#1219).
+                dst_conn.close()
                 if flush_fd >= 0:
                     os.close(flush_fd)
-                dst_conn.close()
         finally:
             if owns_src:
                 src_conn.close()
