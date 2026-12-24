@@ -1391,7 +1391,6 @@ class TestPgDocSourceIntegritySnapshot:
             assert (pack_before, state_after) == ("old-pack", "complete")
             whole = store.get_source_scoped_exact("source", ["old-pack", "new-pack"])
             assert (whole["metadata"]["pack_id"], whole["_source_classification"]["complete"]) == ("new-pack", True)
-            # #1235: the pack check runs after the read, and a row of another pack does not leave the store.
             assert store.get_source_scoped_exact("source", ["old-pack"]) is None
         finally:
             _drop_schema(pg_engine, schema)

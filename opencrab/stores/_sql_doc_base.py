@@ -969,15 +969,18 @@ class _SqlDocStoreBase(abc.ABC):
     ) -> dict[str, Any] | None:
         """The source row with its private classification, or None when no pack of the caller owns it.
 
-        The statement finds one row by its key, and the pack check below decides alone (#1235).
-        ``decode_properties`` refuses each metadata that the JSON functions of SQL refuse, and more.
+        SQL and Python both check the pack. They can read odd metadata in different ways, and the
+        text of a row outside the scope stays in the database. A ``PackScope`` keeps its bind
+        value, so a query sorts and encodes its packs once (#1235).
         """
         self._require_available()
         scope = PackScope(pack_ids)
         if not scope:
             return None
+        predicate, transform = _json_str_in(self._dialect, "s.metadata", "pack_id", ":sc_packs")
         row = self._fetch_one(
-            self._source_state_join("s.source_id=:source_id"), {"source_id": source_id}
+            self._source_state_join(f"s.source_id=:source_id AND ({predicate})"),
+            {"source_id": source_id, "sc_packs": scope.bind_value(transform)},
         )
         if row is None:
             return None

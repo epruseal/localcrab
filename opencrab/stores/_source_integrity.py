@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -127,18 +127,24 @@ class PackScope(frozenset[str]):
     is, so a query makes one and each of its rows uses it without another check.
     """
 
-    __slots__ = ()
-
     def __new__(cls, packs: Any = ()) -> PackScope:
         if type(packs) is cls:
             return packs
         if isinstance(packs, (str, bytes, Mapping)):
             return super().__new__(cls)
         try:
-            ids = frozenset(packs)
+            ids = tuple(packs)
         except TypeError:
             return super().__new__(cls)
+        # Before the set: a value that only equals an id must not disappear into it.
         return super().__new__(cls, () if any(_strict_utf8(pack_id) is None for pack_id in ids) else ids)
+
+    def bind_value(self, transform: Callable[[list[str]], Any]) -> Any:
+        """``transform`` of the sorted ids, made once. Each row of a query binds the same value."""
+        made = self.__dict__.setdefault("_bind_values", {})
+        if transform not in made:
+            made[transform] = transform(sorted(self))
+        return made[transform]
 
 
 def strict_utf8_digest(value: Any) -> str | None:
@@ -286,7 +292,7 @@ def validate_source_row_payload(
         or not isinstance(classification, Mapping)
     ):
         return None
-    if expected_text is not _UNSET and text != expected_text:
+    if expected_text is not _UNSET and (not isinstance(expected_text, str) or text != expected_text):
         return None
     pack_id = metadata.get("pack_id")
     digest = strict_utf8_digest(text)

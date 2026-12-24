@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import UserString
 
 import pytest
 
@@ -15,6 +16,7 @@ from opencrab.ontology.query import HybridQuery
 from opencrab.stores import _node_bm25_cache as cmod
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores import _source_integrity as shared
+from opencrab.stores import _sql_doc_base as doc_base
 from opencrab.stores._source_integrity import (
     PackScope,
     source_classification,
@@ -28,7 +30,8 @@ from tests.test_node_bm25_index import _gold_key, _hybrid, _raw, _remove_gold_en
 SQLITE = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
                             reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
 BAD = {"text": "pack", "bytes": b"pack", "mapping": {"pack": 1}, "none": None, "number": 7, "empty": [],
-       "not a string": ["pack", 7], "broken text": ["pack", "\ud800"], "unhashable": ["pack", ["pack"]]}
+       "not a string": ["pack", 7], "broken text": ["pack", "\ud800"], "unhashable": ["pack", ["pack"]],
+       "equal to an id": ["pack", UserString("pack")]}
 
 
 # -- 1. 팩 범위 --------------------------------------------------------------------------
@@ -68,7 +71,9 @@ def test_a_wrong_source_id_proves_nothing(source_id):
     assert validate_source_row_payload(row, permitted_packs=["pack"], expected_source_id=expected) is None
 
 
-def test_a_text_that_is_not_utf8_proves_nothing():
+def test_a_text_that_is_not_a_utf8_string_proves_nothing():
+    body = UserString("본문")
+    assert validate_source_row_payload(_row(), permitted_packs=["pack"], expected_source_id="s1", expected_text=body) is None
     row = _row(text="\ud800")
     row["_source_classification"].update(complete=True, text_digest=None)
     for more in ({}, {"expected_text": "\ud800"}):
@@ -91,9 +96,10 @@ def test_a_text_that_is_not_utf8_proves_nothing():
     ('{"pack_id": "in", "x": NaN}', False),
     ('{"pack_id": "out", "pack_id": "in"}', False),
     ('{"pack_id": "in", "pack_id": "out"}', False),
+    ('{"pack_id\\u0000": "out", "pack_id": "in"}', None),  # SQLite의 판에 따라 두 해석이 다르다.
 ])
 def test_the_store_gives_only_a_row_of_the_scope(tmp_path, metadata, found):
-    """SQL의 팩 조건이 없어도 범위 밖의 행은 나가지 않는다."""
+    """SQL과 파이썬이 모두 범위 안이라고 읽은 행만 나간다."""
     store = LocalSQLDocStore(str(tmp_path / "docs.db"))
     store.upsert_source("s1", "본문", {"pack_id": "in"})
     path = str(tmp_path / "docs.db")
@@ -102,20 +108,41 @@ def test_the_store_gives_only_a_row_of_the_scope(tmp_path, metadata, found):
         _raw(path, f"DROP INDEX {name}")
     _raw(path, "UPDATE doc_sources SET metadata=?", (metadata,))
     row = store.get_source_scoped_exact("s1", ["in", "more"])
+    if found is None:
+        found = _raw_rows(path, "SELECT json_extract(metadata, '$.pack_id') FROM doc_sources") == [("in",)]
     assert (row is not None) is found
     if found:
         assert row["metadata"] == json.loads(metadata) and row["_source_classification"]["complete"]
 
 
-def test_the_statement_of_a_row_does_not_carry_the_packs(tmp_path):
+def test_the_text_of_a_row_outside_the_scope_is_not_read(tmp_path):
+    """범위 밖의 행은 글이 깨져 있어도 오류 없이 없는 행이다. 오류 글에 그 행의 글이 실리지 않는다."""
     store = LocalSQLDocStore(str(tmp_path / "docs.db"))
-    store.upsert_source("s1", "본문", {"pack_id": "pack-0"})
-    seen: list[str] = []
-    store._conn.set_trace_callback(seen.append)
-    for n in (1, 500):
-        assert store.get_source_scoped_exact("s1", [f"pack-{i}" for i in range(n)])
-    store._conn.set_trace_callback(None)
-    assert len(seen) == 2 and seen[0] == seen[1]
+    store.upsert_source("s1", "본문", {"pack_id": "out"})
+    _raw(str(tmp_path / "docs.db"), "UPDATE doc_sources SET text=CAST(x'61ff62' AS TEXT)")
+    assert store.get_source_scoped_exact("s1", ["in"]) is None
+    with pytest.raises(sqlite3.OperationalError):  # 대조: 범위 안이면 읽는다.
+        store.get_source_scoped_exact("s1", ["out"])
+
+
+def test_the_rows_of_one_scope_share_one_bind_value(tmp_path, monkeypatch):
+    store = LocalSQLDocStore(str(tmp_path / "docs.db"))
+    for i in range(3):
+        store.upsert_source(f"s{i}", "본문", {"pack_id": f"pack-{i}"})
+    made, real = [], doc_base._json_str_in
+    encode = real(store._dialect, "s.metadata", "pack_id", ":x")[1]
+
+    def counted(ids):
+        made.append(list(ids))
+        return encode(ids)
+
+    monkeypatch.setattr(doc_base, "_json_str_in", lambda *args, **kw: (real(*args, **kw)[0], counted))
+    scope = PackScope({"pack-1", "pack-0"})
+    found = [store.get_source_scoped_exact(f"s{i}", scope) for i in range(3)]
+    assert [row and row["source_id"] for row in found] == ["s0", "s1", None]
+    assert made == [["pack-0", "pack-1"]]
+    assert store.get_source_scoped_exact("s2", PackScope({"pack-2"}))["source_id"] == "s2"
+    assert made[1:] == [["pack-2"]]
 
 
 @pytest.mark.parametrize("more", [0, 60])
