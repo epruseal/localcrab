@@ -605,6 +605,8 @@ def test_the_reconcile_script_closes_its_stores(world, monkeypatch, capsys, fail
 def test_the_vault_import_closes_its_stores(world, tmp_path, pack):
     from scripts import import_obsidian_vault as script
 
+    world.monkeypatch.setenv("EMBED_DIM", str(world.settings.embed_dim))
+    get_settings.cache_clear()
     (tmp_path / "vault").mkdir()
     (tmp_path / "vault" / "n.md").write_text("text", encoding="utf-8")
     gc.disable()
