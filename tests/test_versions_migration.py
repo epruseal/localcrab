@@ -443,10 +443,16 @@ def test_a_property_that_repeats_the_place_of_the_node_changes_nothing(env):
         seed(own)
         for rows in (plain, both):
             assert comparable(plan(env, build(env, item, **rows))) == comparable(expected)
-    for index in (0, 1):
+    for index, name in ((0, 'title'), (1, 'title'), (0, 'id'), (1, 'id')):
         rows = [repeats('x'), repeats('y')]
-        rows[index]['properties']['title'] = 'changed'
+        rows[index]['properties'][name] = 'changed'
         assert 'preserved_row_changed' in plan(env, build(env, item, nodes=rows))['errors']
+    # 다른 공간의 문서는 그 문서의 공간과 견준다.
+    with shared_write_unit(env.sql):
+        env.shared.validate_pack_writes({PACK: env.shared.pack_incarnation(PACK)})
+        env.shared._uow.requested_pack = PACK
+        props = env.docs.get_node_doc('resource', 'x')['properties']
+        env.docs.upsert_node_doc('concept', 'Document', 'x', {**props, 'space': 'concept'})
     path = build(env, item, **both)
     approved = plan(env, path)
     apply(env, path, approved)

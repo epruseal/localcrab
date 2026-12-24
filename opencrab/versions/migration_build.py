@@ -140,12 +140,14 @@ class Build:
             key, space, kind, raw = row
             if key in exclude:
                 continue
-            props = without_place(metadata(raw), key, space)
+            props = metadata(raw)
             observe('node', row)
             nodes.add(key)
             if _is_anchor_node(key, props) and key not in self.nodes:
                 continue
             props.pop('owner_id', None)
+            props.pop("id", None)
+            props.pop("space", None)
             given = self.nodes.get(key)
             if given and 'degree' not in given[2] and has_unknown_degree(props):
                 del props['degree']  # 전에 적은 0은 바뀐 값이 아니다(#1155).

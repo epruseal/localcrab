@@ -197,8 +197,13 @@ class Legacy:
                 self.keep[name] = props[name]
         if 'degree' not in self.keep and has_unknown_degree(props):
             self.keep['degree'] = props['degree']  # 입력에 없는 0은 바뀐 값도 없어질 글도 아니다(#1155).
-        for row_space, _, raw in self.nodes + self.docs:
-            current = without_place(metadata(raw), self.key, row_space)
+        for index, (row_space, _, raw) in enumerate(self.nodes + self.docs):
+            current = metadata(raw)
+            if index == 0:
+                current.pop("id", None)
+                current.pop("space", None)
+            else:
+                current = without_place(current, self.key, row_space)
             if any(k not in current or canonical(current[k]) != canonical(v) for k, v in self.keep.items()):
                 self.errors.add('preserved_row_changed')
             for k, v in current.items():
