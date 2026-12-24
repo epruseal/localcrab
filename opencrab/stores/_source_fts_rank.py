@@ -19,7 +19,9 @@ transaction: every statement of one search must see one snapshot.
 
 from __future__ import annotations
 
+import logging
 import math
+import re
 import sqlite3
 import threading
 from array import array
@@ -30,11 +32,20 @@ from typing import Any
 
 import numpy as np
 
-from opencrab.ontology.text_cues import RARE_NAME_DOCS, is_name, words_and_names
+from opencrab.ontology.text_cues import (
+    RARE_NAME_DOCS,
+    Word,
+    is_name,
+    question_words,
+    stacked_forms,
+    word_forms,
+)
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
 from opencrab.versions.judge import RESERVED_REVISION_PREFIX as REVISION_PREFIX
+
+logger = logging.getLogger(__name__)
 
 # FTS5 bm25() constants (sqlite fts5_aux.c, fts5Bm25Function).
 K1 = 1.2
@@ -43,14 +54,21 @@ B = 0.75
 # binary, so weight * count is exact, and the formula stays in its linear part
 # for every count that a row can hold.
 INVERT_WEIGHT = 2.0 ** -30
-# What a row that has only the joined form ("ZX90R에서") of a name gets, against a row with the name (#1062).
-JOINED_PHRASE_WEIGHT = 0.7
 # Largest distance from an integer that the inverted count may have. The
 # relative error of the inversion is a few ulp, so the absolute error stays far
 # below this value for counts up to about 10**9.
 _TOLERANCE = 1e-3
 # FTS5 uses this idf when the formula gives zero or less.
 _IDF_FLOOR = 1e-6
+
+# A word with a form in this many rows of the scope, and in this share of them, is common (``_Forms.word_rows``, #1063).
+# Both values are measured: the rows of common words are most of the time of a search.
+COMMON_ROWS = 300
+COMMON_SHARE = 0.01
+# The words of the index. It is a TEMP table of the read connection of the store (``open_word_list``).
+WORD_LIST = "source_fts_words"
+# FTS5 keeps such a word as it is. It splits a word at "_" and takes the accent off "é".
+_PLAIN_RE = re.compile(r"[A-Za-z0-9가-힣]+")
 
 DOCSIZE = f"{FTS}_docsize"
 DATA = f"{FTS}_data"
@@ -270,14 +288,24 @@ class _Bound:
         return rows
 
 
-def phrases(query: str) -> list[tuple[str, str | None]]:
-    """Return the quoted FTS5 phrase of each ``\\w+`` token, in query order.
+def open_word_list(conn: sqlite3.Connection) -> None:
+    """Make the word list on a connection that only the searches use. It reads the index at each query.
 
-    A name with a particle ("ZX90R에서") gives the phrase of the name and the
-    phrase of the joined form (#1062). A row gets the better one. Another token
-    gives ``None`` as the second phrase. No phrase can hold a quote or an operator.
+    A connection can refuse a new table (``PRAGMA query_only``). The searches then look for each form alone.
     """
-    return [(f'"{name or token}"', f'"{token}"' if name else None) for token, name in words_and_names(query or "")]
+    try:
+        conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS temp.{WORD_LIST} USING fts5vocab(main, '{FTS}', 'instance')")
+    except sqlite3.Error as exc:
+        logger.warning("no word list for the source search, so a question with particles is slower: %s", exc)
+
+
+def has_word_list(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM temp.sqlite_master WHERE name = ?", (WORD_LIST,)).fetchone() is not None
+
+
+def phrases(query: str) -> list[Word]:
+    """Return the words of ``query``, in query order. A form of a word cannot hold a quote or an operator."""
+    return question_words(query or "")
 
 
 def idf(n_rows: int, n_hits: int) -> float:
@@ -534,6 +562,118 @@ def _locate(sorted_ids: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.nda
     return pos, found
 
 
+class _Forms:
+    """The FTS rows of the forms of the question's words, in one snapshot (#1063)."""
+
+    def __init__(self, conn: sqlite3.Connection, in_scope: ScopeRows, n_whole: int, avgdl_whole: float) -> None:
+        self._conn, self._in_scope = conn, in_scope
+        self._n_whole, self._avgdl_whole = n_whole, avgdl_whole
+        self._found: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._limit = max(COMMON_ROWS, math.ceil(COMMON_SHARE * len(in_scope.rowids)))
+        # Only the read connection of the store has the word list. Without it every form is looked up.
+        self._listed = has_word_list(conn)
+
+    def _execute(self, sql: str, params: Any) -> sqlite3.Cursor:
+        cursor = self._conn.cursor()
+        cursor.row_factory = None  # Plain tuples. The row objects of the store cost more than the search itself.
+        return cursor.execute(sql, params)
+
+    def rows(self, form: str) -> tuple[np.ndarray, np.ndarray]:
+        """The positions in ``in_scope`` of the rows with ``form``, and its count in each row."""
+        if form in self._found:
+            return self._found[form]
+        matched = self._execute(
+            f"SELECT rowid, bm25({FTS}, 0.0, :weight) FROM {FTS} WHERE {FTS} MATCH :match",
+            {"weight": INVERT_WEIGHT, "match": f'"{form}"'},
+        ).fetchall()
+        ids = np.fromiter((m[0] for m in matched), dtype=np.int64, count=len(matched))
+        values = np.fromiter((m[1] for m in matched), dtype=np.float64, count=len(matched))
+        pos, hit = _locate(self._in_scope.rowids, ids)
+        where = pos[hit]
+        k = K1 * (1 - B + B * self._in_scope.lengths[where] / self._avgdl_whole)
+        counts = invert_frequency(-values[hit], idf(self._n_whole, len(matched)), k) if len(where) else np.zeros(0)
+        self._found[form] = (where, counts)
+        return self._found[form]
+
+    def _listed_rows(self, forms: list[str], have: np.ndarray, limit: int) -> list[np.ndarray] | None:
+        """The rows in scope of each occurrence of ``forms`` in the word list.
+
+        ``None`` when these rows and ``have`` are ``limit`` different rows or more. The read stops there.
+        """
+        cursor = self._execute(
+            f"SELECT doc FROM temp.{WORD_LIST} WHERE term IN ({','.join('?' * len(forms))})",
+            [form.lower() for form in forms])
+        found: list[np.ndarray] = []
+        most = len(have)
+        size = limit - most + 1
+        try:
+            while batch := cursor.fetchmany(size):
+                pos, hit = _locate(self._in_scope.rowids, np.fromiter((r[0] for r in batch), np.int64, len(batch)))
+                found.append(pos[hit])
+                most += len(found[-1])
+                if most >= limit:  # Else the different rows cannot be that many.
+                    have = np.unique(np.concatenate([have, *found]))
+                    if len(have) >= limit:
+                        return None
+                size = min(size * 2, 10_000)  # Few of the rows are in scope.
+            return found
+        finally:
+            cursor.close()  # An open statement would hold the snapshot.
+
+    def _searched_rows(self, forms: list[str], have: np.ndarray, limit: int) -> list[np.ndarray] | None:
+        """``_listed_rows`` with one search per form."""
+        found = [np.repeat(where, counts.astype(np.int64)) for where, counts in map(self.rows, forms)]
+        return None if len(np.unique(np.concatenate([have, *found]))) >= limit else found
+
+    def word_rows(self, word: Word) -> tuple[np.ndarray, np.ndarray, int]:
+        """The rows in scope with a form of ``word``, the count of its forms in each row, and the number of rows for its weight.
+
+        The documents choose the reading: the longest stem with a form in scope that no shorter stem explains.
+        A form that can also be a shorter stem with two particles ("서울에서만") shows nothing. It is a form of
+        the word in both readings, so it counts. The rows outside the scope decide nothing.
+
+        A common word gets only the rows with the written form or the name (#1062). It weighs less than a
+        rare word, and its rows cost the most. Its weight is that of ``_limit`` rows or more, because the
+        written form alone can be rare.
+        """
+        token, stems = word
+        if stems and stems[-1].endswith("_"):
+            token, stems = stems[-1], ()  # FTS5 drops the "_", so this phrase also matches each form ("__init__을").
+        # FTS5 folds the case. ``str.lower`` is not the same for each letter ("İ").
+        # Always search the written form: the inverted counts prove that the row map fits the index.
+        written = list(dict.fromkeys((token, *stems[:1])))
+        where, counts = self.rows(token)
+        if len(written) > 1:
+            where, counts = self._add_up([np.repeat(w, c.astype(np.int64)) for w, c in map(self.rows, written)])
+        if not stems or len(where) >= self._limit:
+            return where, counts, len(where)
+        # FTS5 keeps a plain word as it is, so the word list holds the form itself. It splits another word ("my_code를").
+        read = self._listed_rows if self._listed and _PLAIN_RE.fullmatch(token) else self._searched_rows
+        none = np.zeros(0, dtype=np.int64)
+        unclear: list[str] = []
+        for i, stem in enumerate(stems):
+            shorter = {form for other in stems[i + 1:] for form in word_forms(other)}
+            stacked = {form for other in stems[i + 1:] for form in stacked_forms(other)}
+            own = [form for form in word_forms(stem) if form not in shorter]  # ``token`` is in ``shorter``.
+            shown = [form for form in own if form not in stacked]
+            if not shorter or (shown and read(shown, none, 1) is None):
+                break
+            unclear += [form for form in own if form in stacked]
+        others = read([form for form in dict.fromkeys((*word_forms(stem), *unclear)) if form not in written], where, self._limit)
+        if others is None:
+            return where, counts, max(self._limit, len(where))
+        if not others:
+            return where, counts, len(where)
+        where, counts = self._add_up([np.repeat(where, counts.astype(np.int64)), *others])
+        return where, counts, len(where)
+
+    @staticmethod
+    def _add_up(occurrences: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        """The different rows of ``occurrences`` and how often each is there."""
+        where, counts = np.unique(np.concatenate(occurrences), return_counts=True)
+        return where, counts.astype(np.float64)
+
+
 def rank(
     conn: sqlite3.Connection,
     query: str,
@@ -552,8 +692,8 @@ def rank(
     ``ScopeCache`` or ``None``; it runs after the first read, which pins the
     snapshot. It is used only when ``committed`` is true.
     """
-    quoted = phrases(query)
-    if not quoted:
+    words = phrases(query)
+    if not words:
         return _EMPTY
     # The first read pins the snapshot; the cache opens only after it (#667 rule).
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
@@ -572,23 +712,10 @@ def rank(
         return _EMPTY
 
     avgdl_whole = float(tokens_whole) / float(n_whole)
-    # Per distinct phrase: positions in ``in_scope`` of the matching rows and their counts.
-    found: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for phrase in dict.fromkeys(phrase for pair in quoted for phrase in pair if phrase):
-        matched = conn.execute(
-            f"SELECT rowid, bm25({FTS}, 0.0, :weight) FROM {FTS} WHERE {FTS} MATCH :match",
-            {"weight": INVERT_WEIGHT, "match": phrase},
-        ).fetchall()
-        ids = np.fromiter((m[0] for m in matched), dtype=np.int64, count=len(matched))
-        values = np.fromiter((m[1] for m in matched), dtype=np.float64, count=len(matched))
-        pos, hit = _locate(in_scope.rowids, ids)
-        where = pos[hit]
-        k = K1 * (1 - B + B * in_scope.lengths[where] / avgdl_whole)
-        counts = invert_frequency(-values[hit], idf(n_whole, len(matched)), k) \
-            if len(where) else np.zeros(0)
-        found[phrase] = (where, counts)
-
-    candidates = np.unique(np.concatenate([w for w, _c in found.values()]))
+    forms = _Forms(conn, in_scope, n_whole, avgdl_whole)
+    rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
+    grouped = [rows_of[word] for word in words]
+    candidates = np.unique(np.concatenate([where for where, _counts, _n in grouped]))
     if scope.exclude_revisions:
         # #842: the version scope has no version (prefix test only). The row map flags
         # the revision rows, so no SQL per call tests the prefix.
@@ -604,31 +731,22 @@ def rank(
     avgdl_scope = float(in_scope.tokens) / float(n_scope)
     norm = 1 - B + B * in_scope.lengths[candidates] / avgdl_scope
     scores = np.zeros(len(candidates))
-
-    def part(phrase: str, phrase_idf: float) -> np.ndarray:
-        where, counts = found[phrase]
+    for where, counts, n_rows in grouped:
         freq = np.zeros(len(candidates))
         slot, present = _locate(candidates, where)
         freq[slot[present]] = counts[present]
         # FTS5 operation order: score += idf * ((f * (k1 + 1)) / (f + k1 * norm)).
-        return phrase_idf * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
-
-    for phrase, joined in quoted:
-        phrase_idf = idf(n_scope, len(found[phrase][0]))
-        best = part(phrase, phrase_idf)
-        if joined is not None:
-            # The joined form is often rarer than the name, but it does not say more.
-            joined_idf = min(phrase_idf, idf(n_scope, len(found[joined][0])))
-            best = np.maximum(best, part(joined, JOINED_PHRASE_WEIGHT * joined_idf))
-        scores = scores + best
+        scores = scores + idf(n_scope, n_rows) * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
     rare = np.zeros(len(candidates), dtype=bool)
-    said: dict[str, list[np.ndarray]] = {}  # the rows of each name, in all the forms that the question has
-    for phrase, joined in quoted:
-        if is_name(phrase[1:-1]):
-            said.setdefault(phrase.lower(), []).extend(found[form][0] for form in (phrase, joined) if form)
-    for rows in said.values():
-        holders = np.unique(np.concatenate(rows))
-        if len(holders) <= RARE_NAME_DOCS:
+    said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
+    for (token, stems), (where, _counts, n_rows) in rows_of.items():
+        name = next((word for word in (token, *stems) if is_name(word)), None)
+        if name is not None:
+            said.setdefault(name.lower(), []).append((where, n_rows))
+    for found in said.values():
+        holders = np.unique(np.concatenate([where for where, _n in found]))
+        # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
+        if max(len(holders), *(n_rows for _where, n_rows in found)) <= RARE_NAME_DOCS:
             rare |= np.isin(candidates, holders)
     rowids = in_scope.rowids[candidates]
     order = np.lexsort((rowids, -scores))

@@ -14,6 +14,7 @@ reads in one read transaction.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -798,7 +799,7 @@ def _search(
         n_seen = len(scope_pending_keys(conn, row_to_node, pack_set))
         if n_seen:
             warnings.append(PENDING_WARNING.format(n=n_seen))
-    tokens, by_token = query_terms(question)
+    tokens, by_token = query_terms(question, one_share=True)
     q_terms = [fts_term(t) for t in tokens]
     forms = {fts_term(t): form._replace(name=fts_term(form.name)) for t, form in by_token.items()}
     slots = name_slots(forms)
@@ -828,9 +829,10 @@ def _search(
         dfs[term] = df
         cfs[term] = cnt
     if missing:
+        # #1063: a name of a Korean question has many forms, so the terms are one variable.
         for term, df, cnt in conn.execute(
-            f"SELECT term, doc, cnt FROM {VROW} WHERE term IN ({_placeholders(len(missing))})",
-            missing,
+            f"SELECT term, doc, cnt FROM {VROW} WHERE term IN (SELECT value FROM json_each(?))",
+            (json.dumps(missing),),
         ):
             if df:
                 dfs[term] = int(df)

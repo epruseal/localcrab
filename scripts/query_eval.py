@@ -345,6 +345,7 @@ def _store(root: Path, vectors: QueryVectors | None) -> Iterator[dict[str, Any]]
     from opencrab import auth
     from opencrab.config import get_settings
     from opencrab.mcp import tools
+    from opencrab.stores import _source_fts_rank
 
     single = root / "single.db"
     before = {k: os.environ.get(k) for k in ("LOCAL_DATA_DIR", "SINGLE_SQLITE_FILE")}
@@ -368,6 +369,8 @@ def _store(root: Path, vectors: QueryVectors | None) -> Iterator[dict[str, Any]]
             vectors.settings = settings
             ctx["vector"]._ef = vectors
             release = _make_read_only(ctx)
+            if not _source_fts_rank.has_word_list(ctx["docs"]._fts_read_conn()):
+                raise EvalError("word_list")  # 검색이 제품과 다른 길로 돌아 시간이 달라진다
         with auth.principal_scope(principal):
             yield ctx
     finally:
@@ -414,13 +417,22 @@ def _settle_index(docs: Any) -> None:
 
 
 def _make_read_only(ctx: dict[str, Any]) -> Callable[[], None]:
-    """single.db로 가는 두 길(공유 연결과 SQLAlchemy 연결) 모두에 query_only를 건다. 공유 연결을 놓는 함수를 돌려준다."""
+    """single.db로 가는 두 길(공유 연결과 SQLAlchemy 연결) 모두에 query_only를 건다. 공유 연결을 놓는 함수를 돌려준다.
+
+    query_only는 임시 표도 막는다. 제품의 읽기 연결이 만드는 낱말 목록은 그 전에 만든다(#1063).
+    """
     from sqlalchemy import event
+
+    from opencrab.stores._source_fts_rank import open_word_list
+
+    def read_only(conn: Any) -> None:
+        open_word_list(conn)
+        conn.execute("PRAGMA query_only=ON")
 
     shared, engine = ctx["graph"]._shared, ctx["sql"]._engine
     owner = object()
     # 저장소의 훅처럼 등록하면 지금 있는 연결과 앞으로 만들 연결에 모두 걸린다.
-    shared.acquire(owner, lambda conn: conn.execute("PRAGMA query_only=ON"))
+    shared.acquire(owner, read_only)
     event.listen(engine, "connect", lambda conn, _record: conn.execute("PRAGMA query_only=ON"))
     engine.dispose()  # 이미 만든 연결을 버려 다음 연결부터 훅이 걸리게 한다
     return functools.partial(shared.release, owner)

@@ -92,17 +92,18 @@ def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> 
     said: dict[str, list[str]] = {name: [] for name in question_names(question)}
     for term, count in df.items():
         form = forms.get(term)
-        name = term if form is None else form.name if form.joined else ""
+        # The ASCII part of "LG전자" is a name of the question and also a form of that word (#1154).
+        name = term if term in said else form.name if form is not None and form.joined else ""
         if count > 0 and name in said:
             said[name].append(term)
     return {term for terms in said.values() if sum(df[t] for t in terms) <= RARE_NAME_DOCS for term in terms}
 
 
 def query_idf(n: int, df: dict[str, int], forms: dict[str, Form]) -> dict[str, float]:
-    """Return the IDF of each term in ``df``. ``forms`` comes from ``query_terms`` (#1062).
+    """Return the IDF of each term in ``df``. ``forms`` comes from ``query_terms`` (#1062, #1154).
 
-    A form of a name has the IDF of the name at most, times its weight. A form
-    is often rarer than the name, but it does not say more.
+    A form of a name or a word has the IDF of the name at most, times its weight.
+    A form is often rarer than the name, but it does not say more.
     """
     idf = {}
     for term, count in df.items():
@@ -114,36 +115,40 @@ def query_idf(n: int, df: dict[str, int], forms: dict[str, Form]) -> dict[str, f
 
 
 # The places of a term in the share of a name.
-ALONE, JOINED, FRAGMENT = 0, 1, 2
+ALONE, JOINED, FRAGMENT, READING = 0, 1, 2, 3
+LARGEST = (JOINED, READING)  # One term counts, however many the document has.
 Slots = dict[str, tuple[str, int]]
 
 
 def name_slots(forms: dict[str, Form]) -> Slots:
-    """Map each term that says a name of the question to ``(name, place)`` (#1062)."""
-    slots = {term: (form.name, JOINED if form.joined else FRAGMENT) for term, form in forms.items()}
+    """Map each term that says a name or a Hangul word of the question to ``(name, place)`` (#1062, #1154)."""
+    slots = {term: (form.name, READING if form.reading else JOINED if form.joined else FRAGMENT)
+             for term, form in forms.items()}
     slots.update({form.name: (form.name, ALONE) for form in forms.values()})
     return slots
 
 
-def name_share(alone: Any, joined: Any, fragments: Any, larger: Callable[[Any, Any], Any] = max) -> Any:
-    """Return what one document gets for one name, in any number of forms (#1062)."""
-    return larger(alone, joined + fragments)
+def name_share(alone: Any, joined: Any, fragments: Any, reading: Any, larger: Callable[[Any, Any], Any] = max) -> Any:
+    """Return what one document gets for one name or word, in any number of forms (#1062, #1154)."""
+    return larger(larger(alone, reading), joined + fragments)
 
 
 def add_up(parts: Iterable[tuple[str, float]], slots: Slots) -> float:
-    """Return the sum of the term scores of one document, with one share for each name (#1062)."""
-    score = 0.0
+    """Return the sum of the term scores of one document, with one share for each name in ``slots``.
+
+    The order of ``parts`` is that of the words in the question. ``fsum`` rounds once, so
+    that order does not decide between two documents with the same score.
+    """
+    scores = []
     shares: dict[str, list[float]] = {}
     for term, part in parts:
         if term not in slots:
-            score += part
+            scores.append(part)
             continue
         name, place = slots[term]
-        share = shares.setdefault(name, [0.0, 0.0, 0.0])
-        share[place] = max(share[place], part) if place == JOINED else share[place] + part
-    for share in shares.values():
-        score += name_share(*share)
-    return score
+        share = shares.setdefault(name, [0.0] * 4)
+        share[place] = max(share[place], part) if place in LARGEST else share[place] + part
+    return math.fsum([*scores, *(name_share(*share) for share in shares.values())])
 
 
 def bm25_score(
@@ -158,13 +163,13 @@ def bm25_score(
 
     ``q_tokens`` keeps the query order and duplicates. ``tf_map`` maps a term to
     its count in the document. The memory index and the SQLite node index call
-    this one function, so both add the same floats in the same order.
+    this one function, so both give the same float.
 
     #550: a term with ``tf > 0`` also adds ``idf * _DELTA`` (BM25+). A term
     with ``tf == 0`` adds nothing, so the set of documents that score above 0
     does not change.
 
-    ``slots`` (``name_slots``) are the terms that say one name (#1062).
+    ``slots`` (``name_slots``) are the terms that say one name or word (#1062, #1154).
     """
     parts = []
     for term in q_tokens:
@@ -372,7 +377,7 @@ class BM25Index:
         exclude_prefix: str | None = None,
     ) -> tuple[list[tuple[int, float]], set[str]]:
         """``(position, score)`` of each match, best first, ties by position. Also the rare names (#1218)."""
-        q_tokens, forms = _query_terms(query)
+        q_tokens, forms = _query_terms(query, one_share=True)
         if not q_tokens or not self._docs:
             return [], set()
 
