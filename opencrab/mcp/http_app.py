@@ -47,7 +47,8 @@ worker, ``mcp-auth`` (one thread, a bounded queue, #580). Single ``initialize``,
 ``ping`` requests, and batches without a ``tools/call``, stay on the loop. An
 error for a ``tools/call`` (for example an unknown tool name) is produced by
 ``handle_request`` on the pool thread that call was sent to. See ``mcp_router``
-for the routing rules and the lock reasoning.
+for the routing rules and the lock reasoning. The ``mcp-warm`` thread of
+``create_app`` runs once at the start and ends (#959, ``_start_warm``).
 
 AUTH AVAILABILITY (#580). A token lookup that cannot finish because the token
 store is busy or unreachable is not an invalid token. It answers 503 with
@@ -504,6 +505,70 @@ async def _close_after_last_call(close_app: Callable[[], None] | None = None) ->
     if closer.is_alive():
         expired = True
         logger.warning("MCP shutdown: store cleanup still running after %.0fs", _CLEANUP_SECONDS)
+
+
+def _start_warm() -> Callable[[], None]:
+    """Load the search caches on a background thread (#959). The result cancels the work.
+
+    The first query of a process otherwise waits for them. The entry in ``_running`` keeps
+    the stores open under the thread, as for a call. A stop does not wait for it: the thread
+    ends before its next store, and the end of the process ends a store that it still reads.
+    """
+    from opencrab.config import get_settings
+
+    cancelled = threading.Event()
+    cfg = get_settings()
+    # PostgreSQL stores keep no such cache, so nothing opens before the first call.
+    if not cfg.warm_start or (cfg.storage_mode == "pg" and cfg.vector_backend_resolved == "pgvector"):
+        return cancelled.set
+    key = object()
+
+    def run() -> None:
+        try:
+            # ``_stopping`` is for a signal, ``cancelled`` for the end of this app. A later
+            # app in the same process clears only the first one.
+            _warm_stores(lambda: _stopping or cancelled.is_set())
+        finally:
+            with _RUNNING_LOCK:
+                del _running[key]
+
+    with _RUNNING_LOCK:
+        _running[key] = ("warm start", time.monotonic())
+    try:
+        threading.Thread(target=run, name="mcp-warm", daemon=True).start()
+    except RuntimeError as exc:  # no thread: the first query builds the caches
+        with _RUNNING_LOCK:
+            del _running[key]
+        logger.warning("MCP warm start: no thread (%s)", type(exc).__name__)
+    return cancelled.set
+
+
+def _warm_stores(stopped: Callable[[], bool]) -> None:
+    """Open the tool stores and call ``warm()`` of each search store. Never raises."""
+    started = time.monotonic()
+    steps: list[str] = []
+
+    def step(name: str, work: Callable[[], Any]) -> Any:
+        begun, result, outcome = time.monotonic(), None, "failed"
+        try:
+            result = work()
+            outcome = "skipped" if result is False else "ok"
+        except Exception as exc:  # noqa: BLE001 -- the first call does the same work and reports it
+            logger.warning("MCP warm start: %s failed: %s", name, db_errors.safe_error_text(exc))
+        steps.append(f"{name}={outcome}:{time.monotonic() - begun:.1f}s")
+        return result
+
+    if stopped():
+        return
+    ctx = step("open", lambda: tools_pkg._get_context(early=True))
+    for name, store in (("sources", "docs"), ("vectors", "vector")):
+        if ctx is None or stopped():
+            break
+        warm = getattr(ctx[store], "warm", None)
+        if callable(warm):
+            step(name, warm)
+    logger.info("MCP warm start %s in %.1fs: %s", "stopped" if stopped() else "finished",
+                time.monotonic() - started, " ".join(steps))
 
 
 # #580: the token lookup runs on its own worker instead of a pool, so that the
@@ -1240,6 +1305,8 @@ async def _startup_registry_check(app: FastAPI) -> Any:
     Built directly via the store factory (not ``_get_context``, which also
     loads the vector/doc/billing stores this check does not need) and closed
     again immediately after.
+
+    #959: then the search caches load in the background, while the app serves requests.
     """
     from opencrab.config import get_settings
     from opencrab.pack.read_scope import assert_registry_covers_graph
@@ -1266,7 +1333,11 @@ async def _startup_registry_check(app: FastAPI) -> Any:
                         close()
                     except Exception:
                         pass
-        yield
+        cancel_warm = _start_warm()
+        try:
+            yield
+        finally:
+            cancel_warm()
 
 
 def create_app(*, allow_query_token: bool = False) -> FastAPI:

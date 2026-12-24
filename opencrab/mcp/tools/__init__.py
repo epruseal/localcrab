@@ -61,12 +61,12 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from time import monotonic
 from typing import Any
 
-from opencrab.locking import lock_data_dir
+from opencrab.locking import lock_data_dir, short_lock_waits
 from opencrab.observability import db_errors
 
 from ._registry import _REGISTRY, build_tools
@@ -343,8 +343,20 @@ def close_context(timeout: float) -> bool | None:
         _context_init_lock.release()
 
 
-def _get_context() -> dict[str, Any]:
+# Seconds that ``_get_context(early=True)`` waits for one busy lock.
+EARLY_LOCK_WAIT_SECONDS = 1.0
+
+
+class StoreUnavailableError(RuntimeError):
+    """An early initialisation met a store that did not open, so it published nothing (#959)."""
+
+
+def _get_context(*, early: bool = False) -> dict[str, Any]:
     """Lazily initialise LocalCrab stores and engines using the local factory.
+
+    ``early`` is for the warm start, which runs before any caller asks (#959). A caller can
+    then wait for this initialisation. So it gives up soon on a busy lock, and it does not
+    publish a store that is unavailable: the first call opens the stores as before.
 
     Initialisation is serialised so that concurrent first callers share one
     set of store instances (#192). The fast path below reads ``_context``
@@ -377,12 +389,13 @@ def _get_context() -> dict[str, Any]:
             # that reuses this one's identity walk straight past
             # _build_context()'s ownership check.
             _context_init_owner = threading.current_thread()
-            return _build_context()
+            with short_lock_waits(EARLY_LOCK_WAIT_SECONDS) if early else nullcontext():
+                return _build_context(only_available=early)
         finally:
             _context_init_owner = None
 
 
-def _build_context() -> dict[str, Any]:
+def _build_context(*, only_available: bool = False) -> dict[str, Any]:
     """Build and publish the store/engine context. The caller holds the lock.
 
     Split out only so the initialisation body keeps its original indentation
@@ -430,7 +443,11 @@ def _build_context() -> dict[str, Any]:
         docs = _make(make_doc_store, cfg)
         sql = _make(make_sql_store, cfg)
         billing_sql = _make(make_billing_sql_store, cfg, sql)
-        return _assemble_context(graph, vector, docs, sql, billing_sql)
+        if only_available:
+            for store in built:
+                if getattr(store, "available", True) is False:
+                    raise StoreUnavailableError(type(store).__name__)
+        return _assemble_context(graph, vector, docs, sql, billing_sql, only_available=only_available)
     except BaseException:
         # The boundary runs to the published context, not just to the last
         # factory (#140). Engine and BillingHooks construction can raise, and
@@ -439,7 +456,7 @@ def _build_context() -> dict[str, Any]:
         raise
 
 
-def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
+def _assemble_context(graph, vector, docs, sql, billing_sql, *, only_available: bool = False) -> dict[str, Any]:
     """Build the engines over already-created stores and publish the context.
 
     Split out of _build_context only so the failure boundary there can wrap
@@ -465,6 +482,9 @@ def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
     from opencrab.billing.hooks import BillingHooks
 
     billing = BillingHooks(billing_sql)
+    if only_available and not billing.tables_ready:
+        # ``BillingHooks`` makes its table only here, and a short lock wait can fail it (#959).
+        raise StoreUnavailableError("BillingHooks")
 
     _context = {
         "graph": graph,

@@ -220,7 +220,11 @@ class _SqliteConnMixin:
 
     def _configure_connection(self, conn: sqlite3.Connection) -> None:
         """Hook for subclasses needing extra per-connection setup (e.g.
-        SqliteVecStore's extension load + busy_timeout). No-op by default."""
+        SqliteVecStore's extension load + busy_timeout). No-op by default.
+
+        Override it with a ``staticmethod``. A shared file registers one function once. A bound
+        method is another function for each store, and the file refuses a new one while any
+        connection has a transaction. The second group of stores of a process then fails (#1245)."""
 
     def _new_conn(self) -> sqlite3.Connection:
         """이 스레드 전용 커넥션을 생성한다.

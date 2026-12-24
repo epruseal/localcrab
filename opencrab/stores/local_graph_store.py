@@ -296,7 +296,8 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                         raise RuntimeError("graph owner is not validated")
         return super().delete_node(node_type, node_id)
 
-    def _configure_connection(self, conn: sqlite3.Connection) -> None:
+    @staticmethod
+    def _configure_connection(conn: sqlite3.Connection) -> None:
         """search_nodes()'s keyword predicate (_sql_graph_base.py) matches
         via SQL ``LOWER(...) LIKE``, but SQLite's builtin ``LOWER()`` is
         ASCII-only -- a stored "FÜR" stays "FÜR" (issue #86 verifier

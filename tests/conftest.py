@@ -64,6 +64,9 @@ os.environ["LOCAL_DATA_DIR"] = _TEST_DATA_DIR
 # (표준 env 로딩 자체를 검증하는 테스트가 이 경로로 실제 파일을 지정한다).
 os.environ.setdefault("LOCALCRAB_ENV_FILE", os.devnull)
 
+# #959: 서버가 뜰 때 뒤에서 저장소를 여는 일을 끈다. 켠 동작은 test_issue959_warm_start.py가 본다.
+os.environ["OPENCRAB_WARM_START"] = "0"
+
 # 이슈 #414: SQLAlchemy 2.1 은 드라이버 미명시 postgresql:// 의 기본 DBAPI 를
 # psycopg2 에서 psycopg(v3) 로 바꿨고, 이 저장소는 psycopg2-binary 만 설치한다.
 # OPENCRAB_PG_TEST_URL 로 지정하는 시험용 DSN 이 드라이버를 명시하지 않으면
