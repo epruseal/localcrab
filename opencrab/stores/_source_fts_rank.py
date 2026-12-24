@@ -32,7 +32,14 @@ from typing import Any
 
 import numpy as np
 
-from opencrab.ontology.text_cues import Word, question_words, stacked_forms, word_forms
+from opencrab.ontology.text_cues import (
+    RARE_NAME_DOCS,
+    Word,
+    is_name,
+    question_words,
+    stacked_forms,
+    word_forms,
+)
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
@@ -93,11 +100,15 @@ class Scope:
 
 @dataclass(frozen=True)
 class Hit:
-    """One ranked FTS row. ``pack_id`` is the text pack id of its source."""
+    """One ranked FTS row. ``pack_id`` is the text pack id of its source.
+
+    ``rare_name`` says that the row holds a name of the question that few rows in scope hold (#1218).
+    """
 
     rowid: int
     score: float
     pack_id: str
+    rare_name: bool
 
 
 @dataclass(frozen=True)
@@ -142,6 +153,7 @@ class Ranked:
     scores: np.ndarray
     pack_index: np.ndarray
     packs: tuple[str, ...]
+    rare_name: np.ndarray
 
     def top(self, limit: int) -> list[Hit]:
         """The first ``limit`` rows."""
@@ -149,10 +161,10 @@ class Ranked:
 
     def _hit(self, i: int) -> Hit:
         return Hit(int(self.rowids[i]), float(self.scores[i]),
-                   self.packs[int(self.pack_index[i])])
+                   self.packs[int(self.pack_index[i])], bool(self.rare_name[i]))
 
 
-_EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), ())
+_EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), (), np.zeros(0, bool))
 
 
 class ScopeCache:
@@ -725,7 +737,18 @@ def rank(
         freq[slot[present]] = counts[present]
         # FTS5 operation order: score += idf * ((f * (k1 + 1)) / (f + k1 * norm)).
         scores = scores + idf(n_scope, n_rows) * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
+    rare = np.zeros(len(candidates), dtype=bool)
+    said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
+    for (token, stems), (where, _counts, n_rows) in rows_of.items():
+        name = next((word for word in (token, *stems) if is_name(word)), None)
+        if name is not None:
+            said.setdefault(name.lower(), []).append((where, n_rows))
+    for found in said.values():
+        holders = np.unique(np.concatenate([where for where, _n in found]))
+        # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
+        if max(len(holders), *(n_rows for _where, n_rows in found)) <= RARE_NAME_DOCS:
+            rare |= np.isin(candidates, holders)
     rowids = in_scope.rowids[candidates]
     order = np.lexsort((rowids, -scores))
     return Ranked(rowids[order], scores[order], in_scope.pack_index[candidates][order],
-                  in_scope.packs)
+                  in_scope.packs, rare[order])
