@@ -521,7 +521,7 @@ opencrab manifest --space evidence --json-output
 
 ### 문법 확장
 
-노드 타입과 엣지 관계는 `opencrab/grammar/manifest.py`의 `SPACES`와 `META_EDGES`에 더합니다. 뜻은 `opencrab/grammar/meanings.py`에 함께 적습니다. 새 공간쌍이면 `opencrab/pack/schema.py`의 `FIX`에 대표 관계도 적습니다. 빠뜨리면 시험이 실패합니다. 추출기가 모델에 주는 글은 이 표들과 설치한 스키마 팩의 유형에서 만들어집니다.
+노드 타입과 엣지 관계는 `opencrab/grammar/manifest.py`의 `SPACES`와 `META_EDGES`에 더합니다. 뜻은 `opencrab/grammar/meanings.py`에 함께 적습니다. 새 공간쌍이면 `opencrab/pack/schema.py`의 `FIX`에 대표 관계도 적습니다. 관계는 `opencrab/ontology/query.py`의 점수표(`_EDGE_WEIGHTS`)나 `tests/test_issue1221_edge_weights.py`의 기본 점수 목록 가운데 하나에도 적습니다. 빠뜨리면 시험이 실패합니다. 추출기가 모델에 주는 글은 이 표들과 설치한 스키마 팩의 유형에서 만들어집니다.
 
 ---
 

@@ -34,7 +34,8 @@ def test_no_relation_between_concepts_weighs_less_than_related_to():
     between, = [edge["relations"] for edge in META_EDGES
                 if edge["from_space"] == edge["to_space"] == "concept"]
     assert {"related_to", "part_of", "subclass_of"} <= set(between)
-    assert min(between, key=_weight) == "related_to"
+    assert min(map(_weight, between)) == _weight("related_to")
+    assert _weight("part_of") == _weight("subclass_of") == _weight("contains") == 0.65
 
 
 @pytest.mark.parametrize("relation", ["part_of", "subclass_of"])
