@@ -306,15 +306,14 @@ def test_the_stored_node_index_gives_the_same_result(tmp_path, monkeypatch, prun
         for name in NAMES:
             pack = "p" + name.replace("-", "")
             for question in (JOINED.format(name), APART.format(name)):
-                hits, _warnings = store.node_bm25_search(question, pack_ids=[pack], spaces=None, limit=5, per_pack=False)
+                hits, _warnings = store.node_bm25_search(question, pack_ids=[pack], spaces=None, limit=5)
                 assert hits[0]["node_id"] == f"{pack}:right"
                 memory = index.search(question, limit=5, pack_ids=[pack])
                 assert _ranked(hits) == _ranked(memory)
                 everywhere = ["p" + n.replace("-", "") for n in NAMES]
-                by_pack, _warnings = store.node_bm25_search(question, pack_ids=everywhere, spaces=None, limit=3, per_pack=True)
-                memory = index.search_per_pack(question, limit=3, pack_ids=everywhere)
-                assert {p: _ranked(h) for p, h in by_pack.items()} == {p: _ranked(h) for p, h in memory.items()}
-                assert by_pack[pack][0]["node_id"] == f"{pack}:right"
+                hits, _warnings = store.node_bm25_search(question, pack_ids=everywhere, spaces=None, limit=1000)
+                assert _ranked(hits) == _ranked(index.search(question, limit=1000, pack_ids=everywhere))
+                assert next(h for h in hits if h["pack_id"] == pack)["node_id"] == f"{pack}:right"
         assert bool(calls) == pruned
     finally:
         store.close()
@@ -347,17 +346,15 @@ def test_pruning_keeps_the_full_order_when_a_name_has_many_forms(tmp_path, monke
         for retok in (prune.RETOK_BASE_US, 10.0**9):
             monkeypatch.setattr(prune, "RETOK_BASE_US", retok)
             for question in ("Docker에서 배포 실패", "Docker는 RX7에서 원인", "Docker에서 Docker 설정", "RX7에서 도구", "Docker에서"):
-                for per_pack in (False, True):
-                    got = []
-                    for limit_cf in (-1, 10**9):
-                        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", limit_cf)
-                        monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "1" if limit_cf < 0 else "0")
-                        hits, _warnings = store.node_bm25_search(question, pack_ids=packs, spaces=None, limit=limit, per_pack=per_pack)
-                        got.append(hits if per_pack else {"": hits})
-                    pruned, full = ({p: [(h["node_id"], h["score"]) for h in hits] for p, hits in g.items()} for g in got)
-                    assert pruned == full, (question, per_pack, retok)
-        assert len(done) == len(calls) == 20     # 전체 계산으로 물러난 질의가 없다
-        assert any(s["retokenised"] for s in done[:10]) and all(s["postings"] and not s["retokenised"] for s in done[10:])
+                got = []
+                for limit_cf in (-1, 10**9):
+                    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", limit_cf)
+                    monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "1" if limit_cf < 0 else "0")
+                    hits, _warnings = store.node_bm25_search(question, pack_ids=packs, spaces=None, limit=limit)
+                    got.append([(h["node_id"], h["score"]) for h in hits])
+                assert got[0] == got[1], (question, retok)
+        assert len(done) == len(calls) == 10     # 전체 계산으로 물러난 질의가 없다
+        assert any(s["retokenised"] for s in done[:5]) and all(s["postings"] and not s["retokenised"] for s in done[5:])
     finally:
         store.close()
 
@@ -416,9 +413,7 @@ def test_the_source_index_counts_a_name_once(tmp_path):
                           "joined": "ZX90R에서 지원하는 기능", **{f"o{i}": "기타 안내 설명" for i in range(5)}}.items():
             store.upsert_source(key, text, {"pack_id": "p"})
         for question in ("ZX90R에서 측정오류", "ZX90R 측정오류", "ZX90R도 측정오류"):
-            for hits in (store.keyword_search(question, pack_ids=["p"], limit=3),
-                         store.keyword_search_per_pack(question, pack_ids=["p"], per_pack_limit=3)["p"]):
-                assert hits[0]["source_id"] == "right"
+            assert store.keyword_search(question, pack_ids=["p"], limit=3)[0]["source_id"] == "right"
         found = [h["source_id"] for h in store.keyword_search("ZX90R에서", pack_ids=["p"], limit=9)]
         assert set(found) == {"right", "both", "joined"}
     finally:

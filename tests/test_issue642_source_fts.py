@@ -88,8 +88,6 @@ def _keyword_snapshot(store):
     for query in QUERIES:
         rows = store.keyword_search(query, pack_ids=PACKS, limit=20)
         hits.append([(r["source_id"], r["node_id"], r["score"], r["text"]) for r in rows])
-        per = store.keyword_search_per_pack(query, pack_ids=PACKS, per_pack_limit=3)
-        hits.append({p: [(r["source_id"], r["score"]) for r in rs] for p, rs in sorted(per.items())})
     return hits
 
 

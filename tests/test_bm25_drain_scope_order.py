@@ -35,7 +35,6 @@ _WHEN = "2026-05-01T00:00:00+00:00"
 def _no_latency_warning(monkeypatch):
     """Keep wall-clock time out of the warning comparisons."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
 
 
 class _NoBudgetClock:
@@ -111,27 +110,22 @@ _VARIANTS = {
 }
 
 
-def _forced_search(monkeypatch, store, q, packs, per_pack):
+def _forced_search(monkeypatch, store, q, packs):
     monkeypatch.setattr(store, "_NODE_BM25_DRAIN_BATCH", _BATCH)
     monkeypatch.setattr(lsds, "time", _NoBudgetClock())
-    result = store.node_bm25_search(q, pack_ids=packs, spaces=None, limit=20, per_pack=per_pack)
+    result = store.node_bm25_search(q, pack_ids=packs, spaces=None, limit=20)
     assert result is not None
     hits, warnings = result
-    if per_pack:
-        shape = {p: [(h["node_id"], h["score"]) for h in hs] for p, hs in hits.items()}
-    else:
-        shape = [(h["node_id"], h["score"]) for h in hits]
-    return shape, warnings
+    return [(h["node_id"], h["score"]) for h in hits], warnings
 
 
-@pytest.mark.parametrize("per_pack", [False, True])
 @pytest.mark.parametrize("packs", [["pa"], ["pa", "pb"]])
 def test_out_of_scope_pending_keys_do_not_change_a_search_whose_budget_ended(
-        tmp_path, monkeypatch, per_pack, packs):
+        tmp_path, monkeypatch, packs):
     seen = {}
     for name, rows in _VARIANTS.items():
         store = _store(tmp_path, name, rows)
-        seen[name] = _forced_search(monkeypatch, store, "qxalpha steel", packs, per_pack)
+        seen[name] = _forced_search(monkeypatch, store, "qxalpha steel", packs)
     want = seen["none"]
     assert want[0], "no result; the comparison would be vacuous"
     for name, got in seen.items():
@@ -143,9 +137,9 @@ def test_the_first_scope_batch_runs_and_the_rest_waits_for_the_next_search(
     """With the budget gone, one search takes exactly one scope batch of its keys."""
     store = _store(tmp_path, "before", _VARIANTS["before"])
     scope_keys = 6
-    _, warnings = _forced_search(monkeypatch, store, "qxalpha", ["pa"], False)
+    _, warnings = _forced_search(monkeypatch, store, "qxalpha", ["pa"])
     assert warnings == [nbm.PENDING_WARNING.format(n=scope_keys - _BATCH)]
-    _, warnings = _forced_search(monkeypatch, store, "qxalpha", ["pa"], False)
+    _, warnings = _forced_search(monkeypatch, store, "qxalpha", ["pa"])
     assert warnings == []
 
 
@@ -188,7 +182,7 @@ def test_pending_keys_outside_the_scope_still_drain_through_searches(tmp_path, m
         # More in-scope keys per search than two batches take; all sort before "x".
         _insert(store, [_row(f"m-more{round_:02d}{i}", "qxalpha", "pa")
                         for i in range(2 * _BATCH + 1)])
-        _, warnings = _forced_search(monkeypatch, store, "qxalpha", ["pa"], False)
+        _, warnings = _forced_search(monkeypatch, store, "qxalpha", ["pa"])
         assert len(warnings) == 1 and warnings[0].startswith("BM25 coverage pending changes")
     left = pending()
     assert not left & others, sorted(left & others)

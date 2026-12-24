@@ -32,7 +32,6 @@ def _boom(*_args, **_kwargs):
 def quiet(monkeypatch):
     """느린 장치의 지연 경고는 이 시험의 대상이 아니다."""
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
 
 
 def _world(mode, tmp_path, monkeypatch):
@@ -108,7 +107,6 @@ def _no_nodes(world, patch):
     patch.setattr(world.dep.docs, "list_nodes", _boom)
     patch.setattr(world.dep.docs, "list_nodes_within_budget", _boom)
     patch.setattr(BM25Index, "search", _boom)  # 이미 만든 색인도 쓰지 못한다.
-    patch.setattr(BM25Index, "search_per_pack", _boom)
 
 
 # 이름: (준비, 실패를 일으킴, 그 단계가 정상으로 빈 결과를 줌, 응답의 줄)

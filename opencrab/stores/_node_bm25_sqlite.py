@@ -19,7 +19,7 @@ import os
 import sqlite3
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import Any
 
 from opencrab.stores import _fts_rowid_guard as _rowid_guard
@@ -71,7 +71,6 @@ UNAVAILABLE_WARNING = "BM25 coverage unavailable: node index query failed"
 # packs outside the scope, and the elapsed time changes the response size that the
 # response budget cuts. The server log keeps the elapsed time.
 LEG_BUDGET_MS = 500.0
-PROBE_BUDGET_MS = 2000.0
 SLOW_WARNING = "BM25 latency over budget: the search took longer than {budget} ms"
 
 
@@ -724,14 +723,12 @@ def search(
     pack_ids: list[str],
     spaces: list[str] | None,
     limit: int,
-    per_pack: bool,
     cache_scope: Any | None = None,
     version: Any = None,
-) -> tuple[Any, list[str]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Search inside the caller's read snapshot.
 
-    Returns ``(hits, warnings)``. ``hits`` is a list, or a dict of lists keyed
-    by pack when ``per_pack``. Raises ``NotReadyError`` when the snapshot is not a
+    Returns ``(hits, warnings)``. Raises ``NotReadyError`` when the snapshot is not a
     ready index of this format. The hits do not depend on the elapsed time.
 
     #827: the latency warning depends on the elapsed time only. It reads no index
@@ -741,14 +738,13 @@ def search(
     started = time.perf_counter()
     hits, warnings = _search(
         conn, row_to_node, question, pack_ids=pack_ids, spaces=spaces, limit=limit,
-        per_pack=per_pack, cache_scope=cache_scope, version=version,
+        cache_scope=cache_scope, version=version,
     )
     elapsed_ms = (time.perf_counter() - started) * 1000
-    budget = PROBE_BUDGET_MS if per_pack else LEG_BUDGET_MS
-    if elapsed_ms > budget:
-        logger.info("node BM25 search over budget: %d ms against %d ms (per_pack=%s)",
-                    int(elapsed_ms), int(budget), per_pack)
-        warnings = [*warnings, SLOW_WARNING.format(budget=int(budget))]
+    if elapsed_ms > LEG_BUDGET_MS:
+        logger.info("node BM25 search over budget: %d ms against %d ms",
+                    int(elapsed_ms), int(LEG_BUDGET_MS))
+        warnings = [*warnings, SLOW_WARNING.format(budget=int(LEG_BUDGET_MS))]
     return hits, warnings
 
 
@@ -760,10 +756,9 @@ def _search(
     pack_ids: list[str],
     spaces: list[str] | None,
     limit: int,
-    per_pack: bool,
     cache_scope: Any | None = None,
     version: Any = None,
-) -> tuple[Any, list[str]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     """``search`` without the latency warning.
 
     ``version`` (#810 HS1, design 6.3) is the call's ``VersionScope`` or None.
@@ -777,7 +772,6 @@ def _search(
     from opencrab.ontology.pack_provenance import scope_pack_id
     from opencrab.ontology.text_cues import query_terms
 
-    empty: Any = {} if per_pack else []
     # Design 4.5: another process may have dropped the index after the entry
     # check. An absent meta table means "not ready", not "unavailable".
     if conn.execute(
@@ -809,7 +803,7 @@ def _search(
     forms = {fts_term(t): form._replace(name=fts_term(form.name)) for t, form in by_token.items()}
     slots = name_slots(forms)
     if not q_terms or not pack_set:
-        return empty, warnings
+        return [], warnings
     # #554: the state row alone does not prove that the index tables agree. Every search
     # checks its own snapshot and reuses no earlier pass, so the check does not depend on the
     # #667 version token.
@@ -819,7 +813,7 @@ def _search(
     stats = conn.execute(f"SELECT doc_count, total_len FROM {STATS} WHERE id=1").fetchone()
     n_docs = int(stats[0]) if stats else 0
     if n_docs <= 0:
-        return empty, warnings
+        return [], warnings
 
     uniq = list(dict.fromkeys(q_terms))
     # ``dfs`` and ``cfs`` are index-wide. They choose paths and check the MATCH sets of
@@ -847,7 +841,7 @@ def _search(
     # packs, so documents of other packs do not change the scores or the order.
     n_scope, len_scope, scope_df = _scope_statistics(conn, session, pack_set, n_docs, dfs, cfs)
     if n_scope <= 0:
-        return empty, warnings
+        return [], warnings
     avgdl = len_scope / n_scope
     idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
 
@@ -861,24 +855,24 @@ def _search(
             space_sql += f" AND {row_cond}"
         member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
         tf_by_doc: dict[int, dict[str, int]] = defaultdict(dict)
-        info: dict[int, tuple[int, str, str, str, str]] = {}
+        info: dict[int, tuple[int, str, str, str]] = {}
         for term in idf:
             # ``CROSS JOIN`` keeps the term's rows as the outer loop (#1193).
-            for doc_key, tf, dl, upd, space, node_id, pid in conn.execute(
-                f"SELECT v.doc, COUNT(*), d.dl, d.updated_at, d.space, d.node_id, d.pack_id "
+            for doc_key, tf, dl, upd, space, node_id in conn.execute(
+                f"SELECT v.doc, COUNT(*), d.dl, d.updated_at, d.space, d.node_id "
                 f"FROM {VINST} v CROSS JOIN {DOCS} d ON d.doc_key = v.doc "
                 f"WHERE v.term = ? AND {member}{space_sql} GROUP BY v.doc",
                 [term, packs, *space_params],
             ):
                 tf_by_doc[doc_key][term] = int(tf)
-                info[doc_key] = (int(dl), upd, space, node_id, pid)
+                info[doc_key] = (int(dl), upd, space, node_id)
 
         scored = []
         for doc_key, tf_map in tf_by_doc.items():
-            dl, upd, space, node_id, pid = info[doc_key]
+            dl, upd, space, node_id = info[doc_key]
             score = bm25_score(q_terms, tf_map, idf, dl, avgdl, slots)
             if score > 0:
-                scored.append((score, upd, space, node_id, pid))
+                scored.append((score, upd, space, node_id))
         # (-score, updated_at DESC, space, node_id): stable sorts, last key first.
         scored.sort(key=lambda c: (c[2], c[3]))
         scored.sort(key=lambda c: c[1], reverse=True)
@@ -888,10 +882,10 @@ def _search(
     allowed = set(pack_set)
 
     def checked(
-        cands: Iterator[tuple], want: int | None, same_pack: bool, strict: bool
+        cands: list[tuple], want: int | None, strict: bool
     ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        for score, _upd, space, node_id, pid in cands:
+        for score, _upd, space, node_id in cands:
             if want is not None and len(out) >= want:
                 break
             if conn.execute(
@@ -910,7 +904,7 @@ def _search(
                 continue
             node = row_to_node(row)
             cur_pid = scope_pack_id(node)
-            if cur_pid is None or cur_pid not in allowed or (same_pack and cur_pid != pid):
+            if cur_pid is None or cur_pid not in allowed:
                 if strict:
                     raise _prune.PruneFallbackError("pack changed")
                 continue
@@ -936,37 +930,26 @@ def _search(
             })
         return out
 
-    def render(scored: list[tuple], strict: bool) -> Any:
+    def render(scored: list[tuple], strict: bool) -> list[dict[str, Any]]:
         # BM25Index.search applies ``scores[:limit]``; a non-positive limit keeps
         # that slice meaning, so every candidate is checked first.
         want = limit if limit > 0 else None
-        if not per_pack:
-            hits = checked(iter(scored), want, same_pack=False, strict=strict)
-            return hits if limit > 0 else hits[:limit]
-        by_pack: dict[str, list[tuple]] = defaultdict(list)
-        for cand in scored:
-            by_pack[cand[4]].append(cand)
-        out: dict[str, list[dict[str, Any]]] = {}
-        for pid in pack_set:
-            hits = checked(iter(by_pack.get(pid, ())), want, same_pack=True, strict=strict)
-            hits = hits if limit > 0 else hits[:limit]
-            if hits:
-                out[pid] = hits
-        return out
+        hits = checked(scored, want, strict=strict)
+        return hits if limit > 0 else hits[:limit]
 
     # #567: exact top-k pruning when the snapshot has no pending row (design 6.1).
     if (
         not n_pending
         and idf
         and os.getenv("OPENCRAB_BM25_PRUNE", "1") != "0"
-        and _prune.eligible(len(q_terms), sum(cfs.values()), per_pack, limit, idf)
+        and _prune.eligible(len(q_terms), sum(cfs.values()), limit, idf)
     ):
         try:
             pruned = _prune.select(
                 conn, row_to_node,
                 names={"fts": FTS, "vinst": VINST, "docs": DOCS},
                 q_terms=q_terms, idf=idf, df=dfs, cf=cfs, avgdl=avgdl,
-                pack_set=pack_set, spaces=spaces, limit=limit, per_pack=per_pack,
+                pack_set=pack_set, spaces=spaces, limit=limit,
                 max_text_chars=_decode_chars(_meta(conn).get("max_text_chars")),
                 node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=session,
                 row_cond=row_cond, slots=slots,

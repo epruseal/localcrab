@@ -34,7 +34,6 @@ _QUESTIONS = ["qxrare steel", "steel beam load", "건축"]
 @pytest.fixture(autouse=True)
 def _no_latency_warning(monkeypatch):
     monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-    monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
 
 
 @pytest.fixture(params=["pruned", "full"])
@@ -95,8 +94,8 @@ def test_the_pack_count_does_not_meet_the_variable_limit(tmp_path, monkeypatch, 
         monkeypatch.setattr(store, "_node_bm25_try_drain", lambda *a, **k: None)
         _write(store, [_node("n001", "steel changed", _PACKS[1])], drain=False)
     packs = _PACKS[:count]
-    cases = [(q, {"per_pack": per_pack, "spaces": spaces, "limit": limit})
-             for q in _QUESTIONS for per_pack in (False, True) for spaces in (None, ["concept", "evidence"])
+    cases = [(q, {"spaces": spaces, "limit": limit})
+             for q in _QUESTIONS for spaces in (None, ["concept", "evidence"])
              for limit in (3, 500)]
     want = [_search(store, q, packs, **case) for q, case in cases]
     _limit(store)
@@ -141,11 +140,10 @@ def test_a_term_outside_the_scope_does_not_show_at_the_limit(tmp_path, path, cou
         store = LocalSQLDocStore(str(tmp_path / f"{name}.db"))
         _write(store, _corpus() + extra)
         _limit(store)
-        answers.append([_search(store, q, _PACKS[:count], per_pack=per_pack)
-                        for q in ("qxsecret", "qxsecret steel") for per_pack in (False, True)])
+        answers.append([_search(store, q, _PACKS[:count]) for q in ("qxsecret", "qxsecret steel")])
         store.close()
     assert answers[0] == answers[1]
-    assert answers[0][0] == ([], []) and answers[0][2][0]
+    assert answers[0][0] == ([], []) and answers[0][1][0]
 
 
 def test_one_pack_is_compared_with_equality():

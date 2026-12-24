@@ -273,7 +273,6 @@ class TestMcpFamilyQuery:
         from opencrab.stores import _node_bm25_sqlite as nbm
 
         monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-        monkeypatch.setattr(nbm, "PROBE_BUDGET_MS", 1e9)
         # The one pack that alice can read with OTHER_TERM is "other". The foreign pack has more of it.
         for i in range(3):
             _node(world, FOREIGN_PRIVATE, f"n-secret-{i}", f"body {OTHER_TERM}")

@@ -1,5 +1,7 @@
 # #642 원문 FTS 행을 rowid로 찾아 지운다
 
+> `keyword_search_per_pack`을 적은 곳은 #1205 앞의 동작이다. 그 함수는 지웠다.
+
 원문 쓰기는 `doc_sources_fts`의 행을 바꾸려고 먼저 그 원문의 FTS 행을 지운다. 종전 삭제는
 `source_id` 열 조건을 썼다. FTS5 가상 표는 rowid 조건과 `MATCH`만 색인으로 받으므로 이 삭제는
 FTS 전체를 훑었다(질의 계획 `SCAN doc_sources_fts VIRTUAL TABLE INDEX 0:`). 이 문서는 수정의 결정,
