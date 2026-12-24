@@ -11,6 +11,8 @@ import contextlib
 import fcntl
 import logging
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -26,6 +28,11 @@ from opencrab.stores import _source_fts_rank as frank
 from opencrab.stores._single_file import SharedSqliteFile
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.stores.sqlite_vec_store import _PACK_KNN_MAX, SqliteVecStore
+from tests.test_factory_single_file import (  # noqa: F401 -- fixture
+    _authorized_and_pointed,
+    _fresh_single_registry,
+    _single_env,
+)
 from tests.test_issue932_http_shutdown import (  # noqa: F401 -- fixtures
     _CLOSED,
     _five_files,
@@ -148,6 +155,42 @@ def test_a_failed_build_frees_the_lock(docs, monkeypatch):
     assert _found(docs)
 
 
+_EXIT_WHILE_READING = """
+import atexit, sys, threading
+from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+seen = []
+def look():
+    try:
+        seen[0].execute("SELECT 1")
+        print("open")
+    except Exception as exc:
+        print(type(exc).__name__)
+
+atexit.register(look)  # weakref보다 먼저 등록하므로 그 뒤에 돈다.
+store = LocalSQLDocStore(sys.argv[1])
+ready, never = threading.Event(), threading.Event()
+
+def read():
+    conn = store._fts_read_conn()
+    conn.execute("BEGIN")
+    conn.execute("SELECT count(*) FROM doc_sources").fetchone()
+    seen.append(conn)
+    ready.set()
+    never.wait()
+
+threading.Thread(target=read, daemon=True).start()
+assert ready.wait(30)
+"""
+
+
+def test_the_end_of_the_process_closes_no_connection_that_a_thread_reads(path):
+    """데우는 스레드는 데몬이라 인터프리터가 끝날 때도 읽는다. 그때 연결을 닫으면 프로세스가 죽을 수 있다."""
+    done = subprocess.run([sys.executable, "-c", _EXIT_WHILE_READING, str(path)],
+                          capture_output=True, text=True, timeout=120)
+    assert (done.returncode, done.stdout.strip()) == (0, "open"), done.stderr
+
+
 def test_the_source_warm_start_has_nothing_to_do(path, docs, builds, monkeypatch):
     docs._conn.execute("BEGIN")
     assert docs.warm() is False
@@ -215,17 +258,23 @@ def test_a_query_after_the_warm_start_loads_no_ann_cache(vectors, monkeypatch, m
 
 @pytest.mark.parametrize("mode", ["five", "single"])
 def test_the_vector_warm_start_has_nothing_to_do(vectors, mode):
-    few = vectors(mode, [f"p{i:02d}" for i in range(_PACK_KNN_MAX)])
-    assert few.warm() is False  # 팩마다 정확히 찾으므로 어떤 질의도 배열을 읽지 않는다.
-    assert few._ann_cache is None
-    many = [f"q{i:02d}" for i in range(_PACK_KNN_MAX + 1)]
-    few.upsert_texts(texts=many, ids=many, metadatas=[{"pack_id": pack, "space": "s"} for pack in many])
-    few._conn.execute("BEGIN")
-    assert few.warm() is False
-    assert few._conn.in_transaction  # 호출자의 트랜잭션은 그대로다.
-    few._conn.rollback()
-    assert vectors(mode, many, ann="", seed=False).warm() is False
-    assert few.warm() is True
+    store = vectors(mode, ["p"])
+    store._conn.execute("BEGIN")
+    assert store.warm() is False
+    assert store._conn.in_transaction  # 호출자의 트랜잭션은 그대로다.
+    store._conn.rollback()
+    assert vectors(mode, ["p"], ann="", seed=False).warm() is False
+
+
+@pytest.mark.parametrize("mode", ["five", "single"])
+def test_the_vector_warm_start_does_not_go_by_the_packs_of_the_table(vectors, monkeypatch, mode):
+    """질의는 읽을 수 있는 팩의 수로 정한다. 그 팩에 벡터가 있는지는 묻지 않는다."""
+    store = vectors(mode, ["p"])
+    assert store.warm() is True
+    monkeypatch.setattr(store, "_build_ann_cache", lambda: pytest.fail("build"))
+    monkeypatch.setattr(store, "_load_ann_cache", lambda: pytest.fail("load"))
+    readable = ["p", *(f"empty{i}" for i in range(_PACK_KNN_MAX))]
+    assert store.query("document n003", n_results=3, where={"pack_id": {"$in": readable}})
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +349,19 @@ def test_an_early_initialisation_does_not_publish_an_unavailable_store(five, mon
     ctx = tools_mod._get_context()
     assert ctx["docs"].available
     assert tools_mod._get_context(early=True) is ctx
+
+
+def test_an_early_initialisation_does_not_publish_billing_without_its_table(five, monkeypatch):
+    """사용량 표는 이때만 만든다. 없는 채로 게시하면 그 프로세스의 사용량 기록이 모두 빠진다."""
+    monkeypatch.setattr(tools_mod, "EARLY_LOCK_WAIT_SECONDS", 0.2)
+    lock = five / "billing.db.lock"
+    lock.touch()
+    with lock.open("rb") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with pytest.raises(tools_mod.StoreUnavailableError):
+            tools_mod._get_context(early=True)
+        assert tools_mod._context == {}
+    assert tools_mod._get_context()["billing"].emit("query")["ok"]
 
 
 # ---------------------------------------------------------------------------
@@ -420,6 +482,42 @@ def test_a_server_without_a_thread_still_serves(app_scope, monkeypatch, caplog):
     assert closes == [1]
 
 
+@pytest.mark.parametrize("step", ["docs", "vector"])
+def test_the_next_server_of_a_process_starts_while_the_first_one_still_warms(
+    tmp_path, monkeypatch, _fresh_single_registry, step,  # noqa: F811
+):
+    """단일 파일에서 앞 데우기가 읽기 트랜잭션을 열고 있다. 다음 서버의 기동 검사도 저장소를 연다(#1245)."""
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    _single_env(monkeypatch, built.root)
+    monkeypatch.setenv("OPENCRAB_WARM_START", "1")
+    monkeypatch.setenv("VECTOR_ANN", "")
+    get_settings.cache_clear()
+    monkeypatch.setattr(tools_mod, "_context", {})
+    entered, release, seen = threading.Event(), threading.Event(), []
+
+    def hold(store):
+        conn = store._conn
+        conn.execute("BEGIN")
+        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        entered.set()
+        release.wait(_WAIT)
+        conn.rollback()
+
+    target = LocalSQLDocStore if step == "docs" else SqliteVecStore
+    monkeypatch.setattr(target, "warm", hold)
+    scope = lambda: http_mod._startup_registry_check(SimpleNamespace())  # noqa: E731
+    try:
+        _serve_once(scope, lambda: entered.wait(_WAIT))
+        monkeypatch.setenv("OPENCRAB_WARM_START", "0")
+        get_settings.cache_clear()
+        _serve_once(scope, lambda: seen.append(entered.is_set() and not release.is_set()))
+    finally:
+        release.set()
+        _until(lambda: not http_mod._running, "the end of the warm start")
+        tools_mod.close_context(_WAIT)
+    assert seen == [True]
+
+
 # ---------------------------------------------------------------------------
 # 실제 서버
 # ---------------------------------------------------------------------------
@@ -430,7 +528,7 @@ def test_the_real_server_warms_up_and_closes(serve, embedding):  # noqa: F811
     server = serve(OPENCRAB_WARM_START="1", VECTOR_ANN="binary")
     server.until(lambda: _FINISHED in server.text(), "the end of the warm start")
     line = next(row for row in server.text().splitlines() if _FINISHED in row)
-    assert "open=ok:" in line and "sources=ok:" in line and "vectors=skipped:" in line
+    assert "open=ok:" in line and "sources=ok:" in line and "vectors=ok:" in line
     assert str(server.data) not in line
     assert not embedding.entered.is_set()
     embedding.hold.clear()

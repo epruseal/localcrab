@@ -42,7 +42,7 @@ uvicorn apps.api.main:app --timeout-graceful-shutdown 70 --ws none
 | 저장소 닫기가 실패했다 | WARNING `Failed to close <저장소 형> during context cleanup: <오류 형과 식별자>` |
 | 정리가 상한을 넘겼다 | WARNING `MCP shutdown: store cleanup still running after ...` |
 
-정리 완료 로그는 모든 저장소의 `close()`가 오류 없이 돌아왔을 때만 남는다. 저장소가 안에서 처리한 닫기 오류는 여기에 나타나지 않는다. 단일 SQLite 파일 배치에서는 토큰 저장소가 같은 파일을 함께 쓰므로 연결은 프로세스가 끝날 때 닫힌다. 닫기 실패의 오류는 `db_errors.safe_error_text`로 적는다. 이 값은 형 이름과, 드라이버가 주는 경우 SQLSTATE, 제약, 표, 열 이름이다. 일괄 요청은 실행 중인 항목의 도구 이름을 남긴다. 호출자가 쓸 수 없는 도구 이름은 외부 입력이므로 `unknown`으로 적는다. 도구를 한 번도 부르지 않은 서버는 닫을 도구 저장소가 없으므로 정리 완료 로그를 남기지 않는다.
+정리 완료 로그는 모든 저장소의 `close()`가 오류 없이 돌아왔을 때만 남는다. 저장소가 안에서 처리한 닫기 오류는 여기에 나타나지 않는다. 단일 SQLite 파일 배치에서는 토큰 저장소가 같은 파일을 함께 쓰므로 연결은 프로세스가 끝날 때 닫힌다. 닫기 실패의 오류는 `db_errors.safe_error_text`로 적는다. 이 값은 형 이름과, 드라이버가 주는 경우 SQLSTATE, 제약, 표, 열 이름이다. 일괄 요청은 실행 중인 항목의 도구 이름을 남긴다. 호출자가 쓸 수 없는 도구 이름은 외부 입력이므로 `unknown`으로 적는다. 도구 저장소를 열지 않은 서버는 닫을 것이 없으므로 정리 완료 로그를 남기지 않는다. 데우기(#959)를 껐거나 데우기가 저장소를 열지 못했고, 도구도 부르지 않은 경우다.
 
 REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝까지 센다. 핸들러와 의존성은 스레드에서 돌고, uvicorn이 시한에 요청을 취소해도 그 스레드는 이어진다. 앱의 `http` 미들웨어가 취소된 요청을 그 스레드가 끝날 때까지 붙들므로 표의 항목도 그동안 남는다. 정지 중에 취소로 끝난 요청은 시한을 넘긴 요청이다. 스레드가 이미 끝났더라도 로그에 적고 저장소를 닫지 않는다. 정지와 무관하게 취소되어 끝난 요청은 표에서 빠진다. 라우트가 정해지지 않은 요청은 `unrouted request`로 적는다. 실제 경로, 인자와 본문은 적지 않는다.
 
@@ -96,7 +96,7 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 
 비어 있는 잠금은 정지 중에도 얻는다. 표시는 프로세스 전체에 걸린다. 그래서 REST 쓰기 요청의 대기도 함께 끝나고 503과 `Retry-After`로 답한다(#1054). `WriteLockWaitCancelledError`는 `WriteLockBusyError`의 하위 형이고, 그 위는 `TimeoutError`다. 저장소 부트스트랩은 이 예외도 `StoreBootstrapLockTimeoutError`로 바꿔 올린다(#578).
 
-수명 잠금의 공유 획득은 단일 SQLite 파일을 여는 자리 하나에 있다(`opencrab/stores/_single_file.py`). 서버는 기동할 때 이 잠금을 얻는다. `opencrab serve`는 기동 검사 뒤 저장소를 닫으므로 첫 토큰 조회와 첫 도구 호출이 다시 얻는다. 파일을 열기 전이고, `write.lock`이나 팩 삭제 잠금을 쥔 스레드는 이 파일을 새로 열지 못하므로(`assert_lifetime_lock_order`) 아무것도 쓰지 않았다. `LifetimeLockWaitCancelledError`도 `TimeoutError`의 하위 형이다. 토큰 조회는 바쁜 저장소와 같이 503으로 답한다. 복원과 색인 관리 명령의 배타 획득은 취소하지 않으며 잠금을 얻는 순서는 바뀌지 않는다.
+수명 잠금의 공유 획득은 단일 SQLite 파일을 여는 자리 하나에 있다(`opencrab/stores/_single_file.py`). 서버는 기동할 때 이 잠금을 얻는다. `opencrab serve`는 기동 검사 뒤 저장소를 닫으므로 데우기(#959), 첫 토큰 조회, 첫 도구 호출 가운데 먼저 온 것이 다시 얻는다. 파일을 열기 전이고, `write.lock`이나 팩 삭제 잠금을 쥔 스레드는 이 파일을 새로 열지 못하므로(`assert_lifetime_lock_order`) 아무것도 쓰지 않았다. `LifetimeLockWaitCancelledError`도 `TimeoutError`의 하위 형이다. 토큰 조회는 바쁜 저장소와 같이 503으로 답한다. 복원과 색인 관리 명령의 배타 획득은 취소하지 않으며 잠금을 얻는 순서는 바뀌지 않는다.
 
 ## 5. BM25 워커 정지의 공유 계약 (#590)
 

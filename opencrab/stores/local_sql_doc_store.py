@@ -1361,7 +1361,9 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             holder = _ReadConn(conn)
             # The thread-local value goes away when the thread ends. The connection
             # then closes, so ended threads leave no open connection behind.
-            weakref.finalize(holder, _release_read_conn, weakref.ref(self), conn)
+            # At the end of the process it does nothing: a daemon thread can still read on the
+            # connection (#959), and a close under a running statement can crash the process.
+            weakref.finalize(holder, _release_read_conn, weakref.ref(self), conn).atexit = False
             self._fts_read.holder = holder
         return holder.conn
 

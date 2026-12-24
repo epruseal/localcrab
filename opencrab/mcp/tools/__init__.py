@@ -447,7 +447,7 @@ def _build_context(*, only_available: bool = False) -> dict[str, Any]:
             for store in built:
                 if getattr(store, "available", True) is False:
                     raise StoreUnavailableError(type(store).__name__)
-        return _assemble_context(graph, vector, docs, sql, billing_sql)
+        return _assemble_context(graph, vector, docs, sql, billing_sql, only_available=only_available)
     except BaseException:
         # The boundary runs to the published context, not just to the last
         # factory (#140). Engine and BillingHooks construction can raise, and
@@ -456,7 +456,7 @@ def _build_context(*, only_available: bool = False) -> dict[str, Any]:
         raise
 
 
-def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
+def _assemble_context(graph, vector, docs, sql, billing_sql, *, only_available: bool = False) -> dict[str, Any]:
     """Build the engines over already-created stores and publish the context.
 
     Split out of _build_context only so the failure boundary there can wrap
@@ -482,6 +482,9 @@ def _assemble_context(graph, vector, docs, sql, billing_sql) -> dict[str, Any]:
     from opencrab.billing.hooks import BillingHooks
 
     billing = BillingHooks(billing_sql)
+    if only_available and not billing.tables_ready:
+        # ``BillingHooks`` makes its table only here, and a short lock wait can fail it (#959).
+        raise StoreUnavailableError("BillingHooks")
 
     _context = {
         "graph": graph,
