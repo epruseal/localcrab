@@ -431,6 +431,7 @@ opencrab serve
 | 지운 저장소 모드(`docker`, `kuzu`)에서 SQLite로 | [8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로) |
 | 1.4.0에서 2.0.0으로 올리기 | [14절](./docs/migrations.md#14-140에서-200으로-올리기) |
 | 판본 쓰기 켜기(단일 SQLite, 판본 이관 포함) | [11절](./docs/migrations.md#11-판본-쓰기-켜기) |
+| 이미 있는 SQLite 파일의 벡터 검색을 빠르게(하면 좋은 절차) | [28절](./docs/migrations.md#28-벡터-파일의-쪽-지도) |
 | PostgreSQL 판본 설치와 복원 | [12절](./docs/migrations.md#12-postgresql-판본-설치와-복원), 백업은 [docs/live-backup.md](./docs/live-backup.md#postgresql-판본-저장소) |
 
 5절의 단일 파일 전환에 쓰는 보조 도구는 `scripts/`에 있다.
