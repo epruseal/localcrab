@@ -1274,23 +1274,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         own = not conn.in_transaction
         if own:
             conn = self._fts_read_conn()
-        open_cache = None
-        token_source, cache = self._bm25_token, self._fts_scope_cache
-        if own and token_source is not None and cache is not None:
-            # #667 rule: read the version token before BEGIN and confirm it after the
-            # first read pins the snapshot. Equal tokens mean no commit in between.
-            # #955: the change log position is a value of the snapshot itself, so it
-            # needs no confirmation. The token still turns the cache off for a closed
-            # store and a replaced file.
-            pre, stamp = token_source.read()
-
-            def open_cache() -> Any:
-                if pre is None:
-                    return None
-                position = _changes.position(conn)
-                if position is not None:
-                    return cache.bind(position, stamp)
-                return cache.bind(pre, stamp) if token_source() == pre else None
+        cache = self._fts_scope_cache
+        open_cache = self._fts_cache_opener(conn) if own else None
 
         def attempt(open_cache: Any) -> list[tuple[_frank.Hit, Any]] | None:
             hits = _frank.rank(conn, query, scope, committed=own, open_cache=open_cache).top(limit)
@@ -1315,6 +1300,43 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 if found is None:
                     raise RuntimeError("source FTS rank does not match the snapshot")
             return found
+
+    def _fts_cache_opener(self, conn: Any) -> Callable[[], Any] | None:
+        """Call this before the read transaction on ``conn`` starts. The result opens the
+        row map cache after the first read of that transaction. None means no cache."""
+        token_source, cache = self._bm25_token, self._fts_scope_cache
+        if token_source is None or cache is None:
+            return None
+        # #667 rule: read the version token before BEGIN and confirm it after the
+        # first read pins the snapshot. Equal tokens mean no commit in between.
+        # #955: the change log position is a value of the snapshot itself, so it
+        # needs no confirmation. The token still turns the cache off for a closed
+        # store and a replaced file.
+        pre, stamp = token_source.read()
+
+        def open_cache() -> Any:
+            if pre is None:
+                return None
+            position = _changes.position(conn)
+            if position is not None:
+                return cache.bind(position, stamp)
+            return cache.bind(pre, stamp) if token_source() == pre else None
+
+        return open_cache
+
+    def warm(self) -> bool:
+        """Build the row map that the first source search of a process needs (#959).
+
+        It only reads. False means that this store has nothing to build.
+        """
+        if not self.supports_keyword or self._conn.in_transaction:
+            return False
+        conn = self._fts_read_conn()
+        open_cache = self._fts_cache_opener(conn)
+        if open_cache is None:
+            return False
+        with self._own_tx(conn):
+            return _frank.load_row_map(conn, self._dialect.json_truthy_text("s.metadata", "pack_id"), open_cache)
 
     def _fts_read_conn(self) -> Any:
         """This thread's read connection for the two FTS5 searches (#814, #851).

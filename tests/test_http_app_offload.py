@@ -709,7 +709,7 @@ def _cold_probes(cold: _Cold, env: _Env):
         # Requests handed to the tool pools so far (the auth pool is not counted).
         return env.submits("mcp-write") + env.submits("mcp-read")
 
-    def fake_build():
+    def fake_build(*, only_available: bool = False):  # noqa: ARG001
         cold.builds += 1
         attempt = cold.builds
         cold.build_threads.append(threading.current_thread().name)

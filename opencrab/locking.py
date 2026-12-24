@@ -77,6 +77,21 @@ def write_lock_data_dir() -> str:
     return lock_data_dir()
 
 
+@contextmanager
+def short_lock_waits(seconds: float) -> Iterator[None]:
+    """Bound every lock wait of this thread that names no timeout of its own (#959).
+
+    For background work that can give up. A caller of a tool can wait for this thread, so
+    this thread must not spend ``WRITE_LOCK_TIMEOUT`` on a busy lock first.
+    """
+    before = getattr(_held, "wait_bound", None)
+    _held.wait_bound = seconds
+    try:
+        yield
+    finally:
+        _held.wait_bound = before
+
+
 def default_lock_wait_timeout() -> float:
     """Seconds to wait for a named file lock when the caller omits ``timeout``.
 
@@ -98,7 +113,8 @@ def default_lock_wait_timeout() -> float:
         raise ValueError(
             f"WRITE_LOCK_TIMEOUT must be a finite, non-negative number of seconds, got {value!r}"
         )
-    return value
+    bound = getattr(_held, "wait_bound", None)
+    return value if bound is None else min(value, bound)
 
 
 def _resolve_timeout(timeout: float | None) -> float:

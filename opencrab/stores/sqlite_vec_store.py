@@ -1215,6 +1215,37 @@ class SqliteVecStore(_SqliteConnMixin):
 
         return self._post_filter(rows, predicate, n_results)
 
+    def warm(self) -> bool:
+        """Load the ANN cache that the first query over many packs needs (#959).
+
+        It embeds nothing and it does not write to the database. False means that no query
+        reads the cache here: the ANN path is off, or the table holds so few packs that
+        ``query`` searches each pack exactly.
+        """
+        if not self._available or self._ann != "binary" or not self._has_bit_column:
+            return False
+        conn = self._conn
+        if conn.in_transaction or not self._holds_many_packs(conn):
+            return False
+        if self._shared is None:
+            return self._get_ann_cache() is not None
+        try:
+            # As in ``query``: no database read comes between BEGIN and the epoch read.
+            self._open_snapshot()
+            return self._get_ann_cache() is not None
+        finally:
+            conn.rollback()
+
+    def _holds_many_packs(self, conn: Any) -> bool:
+        layout = self._ann_layout(conn)
+        if layout is None:
+            return False
+        packs = conn.execute(
+            f'SELECT DISTINCT {layout[0]} FROM main."{self._table}_chunks" LIMIT ?',  # noqa: S608
+            (_PACK_KNN_MAX + 1,),
+        ).fetchall()
+        return len(packs) > _PACK_KNN_MAX
+
     @staticmethod
     def _post_filter(
         rows: list[dict[str, Any]],
