@@ -96,6 +96,7 @@ def test_a_text_that_is_not_a_utf8_string_proves_nothing():
     ('{"pack_id": "in", "x": NaN}', False),
     ('{"pack_id": "out", "pack_id": "in"}', False),
     ('{"pack_id": "in", "pack_id": "out"}', False),
+    ('{"pack_id\\u0000": "in", "pack_id": "out"}', False),
     ('{"pack_id\\u0000": "out", "pack_id": "in"}', None),  # SQLite의 판에 따라 두 해석이 다르다.
 ])
 def test_the_store_gives_only_a_row_of_the_scope(tmp_path, metadata, found):
