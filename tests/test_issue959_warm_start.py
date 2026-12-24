@@ -488,6 +488,8 @@ def test_the_next_server_of_a_process_starts_while_the_first_one_still_warms(
 ):
     """단일 파일에서 앞 데우기가 읽기 트랜잭션을 열고 있다. 다음 서버의 기동 검사도 저장소를 연다(#1245)."""
     built = _authorized_and_pointed(tmp_path, monkeypatch)
+    with contextlib.closing(sqlite3.connect(built.root / "billing.db")) as conn:  # 지어낸 표에는 tenant_id가 없다.
+        conn.execute("DROP TABLE billing_events")
     _single_env(monkeypatch, built.root)
     monkeypatch.setenv("OPENCRAB_WARM_START", "1")
     monkeypatch.setenv("VECTOR_ANN", "")
@@ -507,7 +509,7 @@ def test_the_next_server_of_a_process_starts_while_the_first_one_still_warms(
     monkeypatch.setattr(target, "warm", hold)
     scope = lambda: http_mod._startup_registry_check(SimpleNamespace())  # noqa: E731
     try:
-        _serve_once(scope, lambda: entered.wait(_WAIT))
+        _serve_once(scope, lambda: seen.append(entered.wait(_WAIT)))
         monkeypatch.setenv("OPENCRAB_WARM_START", "0")
         get_settings.cache_clear()
         _serve_once(scope, lambda: seen.append(entered.is_set() and not release.is_set()))
@@ -515,7 +517,7 @@ def test_the_next_server_of_a_process_starts_while_the_first_one_still_warms(
         release.set()
         _until(lambda: not http_mod._running, "the end of the warm start")
         tools_mod.close_context(_WAIT)
-    assert seen == [True]
+    assert seen == [True, True]
 
 
 # ---------------------------------------------------------------------------
