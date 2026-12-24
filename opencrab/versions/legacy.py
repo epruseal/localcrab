@@ -31,6 +31,15 @@ def metadata(raw):
     return parsed if isinstance(parsed, dict) else {}
 
 
+def without_place(props, key, space):
+    """노드의 id, 공간을 되풀이한 속성 ``id``와 ``space``를 뺀 사본이다(#1213).
+
+    그래프는 모든 노드의 속성에 둘을 더해 저장한다. 파일과 노드 문서에는 팩이 적었을 때만 있다.
+    """
+    place = {"id": key, "space": space}
+    return {name: value for name, value in props.items() if name not in place or value != place[name]}
+
+
 # 적재기와 쓰기 도구가 원문 행과 벡터 행에 붙이는 이름. 팩이 적은 뜻이 없어 없어져도 세지 않는다.
 _ROW_STAMPS = frozenset({*write_gate.SOURCE_STAMPED, *write_gate.NODE_STAMPED, 'pack', 'node_id', 'space', 'document_id', 'evidence_index',
                          'char_start', 'char_end'})
@@ -188,11 +197,8 @@ class Legacy:
                 self.keep[name] = props[name]
         if 'degree' not in self.keep and has_unknown_degree(props):
             self.keep['degree'] = props['degree']  # 입력에 없는 0은 바뀐 값도 없어질 글도 아니다(#1155).
-        for index, (_, _, raw) in enumerate(self.nodes + self.docs):
-            current = metadata(raw)
-            if index == 0:
-                current.pop("id", None)
-                current.pop("space", None)
+        for row_space, _, raw in self.nodes + self.docs:
+            current = without_place(metadata(raw), self.key, row_space)
             if any(k not in current or canonical(current[k]) != canonical(v) for k, v in self.keep.items()):
                 self.errors.add('preserved_row_changed')
             for k, v in current.items():

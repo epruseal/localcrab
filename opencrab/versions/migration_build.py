@@ -15,7 +15,7 @@ from opencrab.pack.schema import has_unknown_degree
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions import owned
 from opencrab.versions.errors import VersionWriteError
-from opencrab.versions.legacy import canonical, digest, metadata
+from opencrab.versions.legacy import canonical, digest, metadata, without_place
 from opencrab.versions.request import parse_batch
 
 
@@ -40,7 +40,7 @@ def _unique(pairs):
 
 def _node(pack, row):
     space, kind, key, props = normalize.transform_node(pack, row)
-    return key, (space, kind, props)
+    return key, (space, kind, without_place(props, key, space))
 
 
 def _edge(pack, row, nodes):
@@ -140,14 +140,12 @@ class Build:
             key, space, kind, raw = row
             if key in exclude:
                 continue
-            props = metadata(raw)
+            props = without_place(metadata(raw), key, space)
             observe('node', row)
             nodes.add(key)
             if _is_anchor_node(key, props) and key not in self.nodes:
                 continue
             props.pop('owner_id', None)
-            props.pop("id", None)
-            props.pop("space", None)
             given = self.nodes.get(key)
             if given and 'degree' not in given[2] and has_unknown_degree(props):
                 del props['degree']  # 전에 적은 0은 바뀐 값이 아니다(#1155).
