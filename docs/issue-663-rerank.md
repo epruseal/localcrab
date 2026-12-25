@@ -1,6 +1,6 @@
 # #663 재정렬 서버와 #664 번호 경고
 
-살아 있는 문서다. 측정값은 [날짜 기록](records/issue-663-rerank-2026-12-24.md)에 있다.
+살아 있는 문서다. 측정값은 날짜 기록([2026-12-24](records/issue-663-rerank-2026-12-24.md), [2026-12-25](records/issue-663-rerank-2026-12-25.md))에 있다.
 
 ## 1. 재정렬 서버
 
@@ -52,7 +52,20 @@ MCP, REST, CLI의 질의가 같은 설정을 읽는다. `ontology_query`의 `use
 
 `{주소}/rerank`에 `query`와 글의 목록을 받는 서버면 된다. 요청은 글을 `texts`와 `documents` 두 이름으로 싣고 `truncate`를 켠다. 응답은 `[{index, score}]`와 `{"results": [{index, relevance_score}]}`를 읽는다.
 
-Text Embeddings Inference로 `nlpai-lab/KURE-Reranker-nano`를 띄우는 예다.
+**권장 구성은 `nlpai-lab/KURE-Reranker-nano`(149M)를 GPU가 있는 장비에 띄우는 것이다.** 실제 질의 평가셋에서 순위가 나아졌고, 글 20개를 `RERANK_TIMEOUT`의 기본값 안에 매겼다. 더 큰 모델은 재지 않았다. 토큰마다 드는 계산이 몇 배라 같은 장비에서 시한을 넘기 쉽다.
+
+애플 실리콘 맥에서는 Homebrew의 Text Embeddings Inference가 GPU(Metal)로 돈다.
+
+```bash
+brew install text-embeddings-inference
+text-embeddings-router --model-id nlpai-lab/KURE-Reranker-nano --port 8099 --auto-truncate --max-batch-tokens 2048
+```
+
+이 서버는 따로 정하지 않으면 모든 네트워크 주소에서 인증 없이 받는다. 같은 장비에서만 쓰면 `--hostname 127.0.0.1`로 묶고, 다른 장비에서 부르면 `--api-key`와 `RERANK_API_KEY`에 같은 값을 준다.
+
+모델을 받는 것이 느리면 `config.json`, `tokenizer.json`, `tokenizer_config.json`, `special_tokens_map.json`, `model.safetensors`를 폴더 하나에 따로 받고 `--model-id`에 그 폴더를 적는다.
+
+Docker로 띄우는 예다. 이 이미지는 CPU로 돌아 글이 길면 시한을 넘긴다.
 
 ```bash
 docker run -p 127.0.0.1:8099:80 ghcr.io/huggingface/text-embeddings-inference:cpu-1.10 \
@@ -63,7 +76,7 @@ export RERANK_API_BASE=http://127.0.0.1:8099 RERANK_MODEL=KURE-Reranker-nano
 - `--max-batch-tokens`를 줄이지 않으면 시작할 때의 준비 실행이 16GB 메모리를 넘겨 꺼졌다. 질문과 글을 더한 길이가 이 값보다 길면 서버가 자른다.
 - 서버가 한 요청에 글 20개를 받아야 한다(TEI의 `--max-client-batch-size`는 기본 32다).
 - llama.cpp 서버(`--reranking`)는 `--ubatch-size`를 질문과 글을 더한 토큰 수보다 크게 둔다. 작으면 요청이 실패한다.
-- 글 20개를 `RERANK_TIMEOUT` 안에 매길 수 있어야 한다. CPU만 있는 장치에서는 작은 모델로도 넘기 쉽다. GPU가 있는 다른 장비에 띄우는 구성을 권한다.
+- 글 20개를 `RERANK_TIMEOUT` 안에 매길 수 있어야 한다. CPU만 있는 장치에서는 작은 모델로도 넘기 쉽다. 걸리는 시간은 글의 길이에 비례하고 질의마다 그만큼 늦어진다.
 - 질문은 자르지 않고 보낸다. 질문이 서버의 상한보다 길면 글이 잘려 나가 점수가 모두 비슷해지거나 요청이 거부된다.
 
 ## 3. 질문의 번호가 결과에 없다는 경고 (#664)
