@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 from collections import Counter, deque
+from collections.abc import Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -13,10 +14,12 @@ from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     AfterValidator,
@@ -646,11 +649,40 @@ async def lifespan(app: FastAPI) -> Any:
             ctx.records.abandon()
 
 
+# Not ``request.state``: a server that does not copy the state for each request would share it.
+_AUTH_KEY = "opencrab.auth"
+
+
+class TokenFirstRoute(APIRoute):
+    """Check the token before FastAPI reads the request body (#1285).
+
+    FastAPI reads the whole body before it solves the dependencies. So a client without
+    a token could make the server hold a large body. The routes keep their own
+    ``Depends(require_auth)``, and it finds the answer of this check.
+    """
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handle = super().get_route_handler()
+        if all(dependency.call is not require_auth for dependency in self.dependant.dependencies):
+            return handle
+
+        async def token_first(request: Request) -> Response:
+            # Only tests replace a dependency. FastAPI solves the replacement.
+            if not app.dependency_overrides:
+                request.scope[_AUTH_KEY] = await run_in_threadpool(
+                    require_auth, request, await security(request), get_context()
+                )
+            return await handle(request)
+
+        return token_first
+
+
 app = RequestContextApp(
     title="OpenCrab SaaS API",
     version="2.0.0",
     lifespan=lifespan,
 )
+app.router.route_class = TokenFirstRoute  # before the first route
 
 cors_origins = [
     item.strip()
@@ -714,6 +746,9 @@ def require_auth(
     """
     from opencrab.auth import token_store_unavailable_reason, verify_token
 
+    checked = request.scope.get(_AUTH_KEY)
+    if checked is not None:  # TokenFirstRoute called this function before (#1285).
+        return checked
     presented = (
         credentials.credentials
         if (credentials is not None and credentials.scheme.lower() == "bearer")
@@ -1708,7 +1743,7 @@ def set_pack_visibility(
 
 from opencrab.mcp.http_app import (  # noqa: E402
     RunningRequests,
-    install_body_read_stop,
+    install_body_read_rules,
     install_mcp_no_store,
     install_mcp_origin_guard,
     mcp_router,
@@ -1725,7 +1760,7 @@ install_mcp_origin_guard(app)
 install_mcp_no_store(app)
 # #933: outside the others, so that it sees the whole request. It changes no response.
 app.add_middleware(RunningRequests)
-install_body_read_stop(app)
+install_body_read_rules(app)
 
 
 if __name__ == "__main__":

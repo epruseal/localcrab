@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -23,6 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from unittest.mock import MagicMock, patch
+from urllib.parse import unquote
 
 import pytest
 from click.testing import CliRunner
@@ -67,8 +69,27 @@ def test_keeps_other_parameters_and_lookalike_names():
     )
 
 
-def test_path_without_query_is_untouched():
-    assert _access_path("/healthz") == "/healthz"
+@pytest.mark.parametrize("path", [
+    "/healthz", "/mcp%3Fx=1", "/mcp%3Fx%3D1%26y%3Dtoken", "/mcp%3FToken=keep&access_token=keep", "/a/token=keep",
+    "/mcp%3Ftoken", "/mcp%3Ftoken?x=1", "/mcp%3Fx%3Dtoken?y=2",
+])
+def test_path_without_a_token_parameter_is_untouched(path):
+    assert _access_path(path) == path
+
+
+@pytest.mark.parametrize(("path", "logged"), [
+    ("/mcp%3Ftoken=SECRETVALUE", "/mcp%3Ftoken=***"),
+    ("/mcp%3Ftoken%3DSECRETVALUE", "/mcp%3Ftoken%3D***"),
+    ("/mcp%3ftoken%3dSECRETVALUE", "/mcp%3ftoken%3d***"),
+    ("/mcp%3F%74oken=SECRETVALUE", "/mcp%3F%74oken=***"),
+    ("/mcp%3Fx%3D1%26token%3DSECRETVALUE%26y%3D2", "/mcp%3Fx%3D1%26token%3D***"),
+    ("/mcp%3Fflag%26token%3DSECRETVALUE", "/mcp%3Fflag%26token%3D***"),
+    ("/mcp%3Fx=1&token=SECRETVALUE", "/mcp%3Fx=1&token=***"),
+    ("/mcp%3Ftoken=SECRETVALUE?token=OTHER&y=2", "/mcp%3Ftoken=***?token=***&y=2"),
+])
+def test_masks_a_token_behind_an_encoded_question_mark(path, logged):
+    """#1290: a client can encode the whole URL once more."""
+    assert _access_path(path) == logged
 
 
 def test_unexpected_args_shapes_pass_through():
@@ -85,6 +106,23 @@ def test_asgi_trace_scope_query_string_is_masked_on_a_copy():
     AccessLogTokenRedactor().filter(rec)
     assert rec.args[2]["query_string"] == b"token=***&x=1"
     assert scope["query_string"] == b"token=SECRETVALUE&x=1"  # the live scope is not mutated
+
+
+@pytest.mark.parametrize(("raw", "masked"), [
+    (b"/mcp%3Ftoken=SECRETVALUE", b"/mcp%3Ftoken=***"),
+    (b"/mcp%3Fx%3D1%26token%3DSECRETVALUE", b"/mcp%3Fx%3D1%26token%3D***"),
+    (b"/mcp%3Fx=1", b"/mcp%3Fx=1"),
+    (None, None),  # ASGI does not require the raw path
+])
+def test_asgi_trace_scope_paths_are_masked_on_a_copy(raw, masked):
+    scope = {"type": "http", "path": unquote((raw or b"/mcp%3Ftoken=SECRETVALUE").decode()), "query_string": b"",
+             "raw_path": raw}
+    kept = dict(scope)
+    rec = _record("ASGI", 1, scope, name="uvicorn.asgi")
+    AccessLogTokenRedactor().filter(rec)
+    assert rec.args[2]["path"] == unquote((masked or b"/mcp%3Ftoken=***").decode())
+    assert rec.args[2]["raw_path"] == masked
+    assert scope == kept
 
 
 def test_install_is_idempotent_and_attaches_both_loggers():
@@ -226,6 +264,9 @@ def test_query_token_never_reaches_server_logs(served):
     # Leak channel: secret in the URL (POST and GET, plain and trailing slash).
     _get(f"{base}/mcp?token={secret}", method="POST", data=b"{}")
     _get(f"{base}/mcp/?token={secret}", method="GET")
+    # The same with the question mark encoded (#1290). The server answers 404.
+    assert _get(f"{base}/mcp%3Ftoken={secret}") == 404
+    assert _get(f"{base}/mcp%3ftoken%3d{secret}") == 404
     # Control: header auth. Control: no token at all.
     _get(f"{base}/mcp?marker=header", headers={"Authorization": f"Bearer {secret}"}, method="POST", data=b"{}")
     _get(f"{base}/mcp?marker=anon", method="POST", data=b"{}")
@@ -238,9 +279,13 @@ def test_query_token_never_reaches_server_logs(served):
     assert "marker=header" in stdout
     assert "marker=anon" in stdout
     assert "/mcp?token=***" in stdout
+    # Old uvicorn versions write the path with their own percent-encoding.
+    assert len(re.findall(r"/mcp%3Ftoken(?:=|%3D)\*\*\*", stdout, re.IGNORECASE)) == 2
     if level == "trace":
         # Positive control for the uvicorn.asgi channel.
         assert "Started scope" in stderr
         assert "token=***" in stderr
+        assert "'path': '/mcp?token=***'" in stderr
+        assert "'raw_path': b'/mcp%3Ftoken=***'" in stderr
     for text in (stdout, stderr):
         assert secret not in text
