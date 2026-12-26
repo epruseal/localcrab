@@ -363,8 +363,6 @@ _PACKS_ONE_DEFAULT_INDEX_SQLITE = (
     "ON packs (owner_id) WHERE is_default = 1"
 )
 _PACKS_STATUS_INDEX = "CREATE INDEX IF NOT EXISTS idx_packs_status ON packs (status)"
-# The columns that the packs migrations add to an older table.
-_PACKS_ADDED_COLUMNS = {"is_default", "status", "ingested_at"}
 
 
 class SQLStore:
@@ -562,7 +560,7 @@ class SQLStore:
         if not ddl_is_noop(conn, [*_TABLES_SQL_SQLITE, _PACKS_ONE_DEFAULT_INDEX_SQLITE, _PACKS_STATUS_INDEX]):
             return None
         columns = {row[1] for row in conn.execute("PRAGMA main.table_info(packs)")}
-        if not _PACKS_ADDED_COLUMNS <= columns:
+        if not {"is_default", "status", "ingested_at"} <= columns:
             return None
         return {}
 
@@ -623,10 +621,10 @@ class SQLStore:
 
         SQLite runs every step in one transaction (#1259). The driver does not open a transaction for DDL,
         so each statement would commit and sync the file by itself, and a process that stops midway would
-        leave a part of the schema. A file that lacks nothing gets the same steps without the transaction:
-        none of them writes, so it opens while another process holds the write lock. So does an engine that the
-        caller supplies, because its transaction settings are not known here. PostgreSQL keeps one transaction
-        for each step.
+        leave a part of the schema. A file with every table and index gets the same steps without the
+        transaction. A complete file then opens while another process holds the write lock. An engine that the
+        caller supplies also gets them without the transaction, because its settings are not known here.
+        PostgreSQL keeps one transaction for each step.
         """
         steps = (self._create_missing_tables, self._migrate_packs_is_default,
                  self._migrate_packs_status, self._migrate_packs_ingested_at)
@@ -644,22 +642,21 @@ class SQLStore:
 
     @staticmethod
     def _lacks_schema_parts(conn: Any) -> bool:
-        """Return True if a step of :meth:`_create_tables` has something to add to the SQLite file.
+        """Return True if the SQLite file lacks a table or an index that :meth:`_create_tables` makes.
 
         It compares names only, as ``IF NOT EXISTS`` does. :meth:`_current_schema_state` also compares the text
-        of each index, so it can refuse a file that no step changes.
+        of each index, so it can refuse a file that no step changes. It does not look at the ``packs`` columns:
+        without ``is_default`` or ``status`` the index on that column is missing too, and a file that lacks only
+        ``ingested_at`` needs one statement.
         """
         from opencrab.stores._single_file import ascii_identifier
         from opencrab.stores._sqlite_base import _BOOTSTRAP_HEAD
 
         found = {(kind, ascii_identifier(name))
                  for kind, name in conn.exec_driver_sql("SELECT type, name FROM main.sqlite_master")}
-        columns = {ascii_identifier(row[1]) for row in conn.exec_driver_sql("PRAGMA main.table_info(packs)")}
         heads = map(_BOOTSTRAP_HEAD.match,
                     [*_TABLES_SQL_SQLITE, _PACKS_ONE_DEFAULT_INDEX_SQLITE, _PACKS_STATUS_INDEX])
-        return not (_PACKS_ADDED_COLUMNS <= columns
-                    and all(head is not None and (head[2].lower(), ascii_identifier(head[3])) in found
-                            for head in heads))
+        return not all(head is not None and (head[2].lower(), ascii_identifier(head[3])) in found for head in heads)
 
     def _create_missing_tables(self, conn: Any) -> None:
         from sqlalchemy import text
