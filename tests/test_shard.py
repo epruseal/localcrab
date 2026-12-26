@@ -51,6 +51,37 @@ def test_check_accepts_a_complete_run_and_names_each_gap():
     assert _shard.problems([], _records([], [])) == ["전체 목록이 비었다"]
 
 
+def test_a_stale_table_is_reported_but_does_not_fail(tmp_path, monkeypatch, capsys):
+    """#1259: 시간표에 없는 새 파일이 쌓이면 CI가 경고로 알린다."""
+    monkeypatch.setattr(_shard, "DURATIONS", tmp_path / "durations.json")
+    _shard.DURATIONS.write_text('{"a": 1.0, "b": 1.0}', encoding="utf-8")
+    listing = tmp_path / "suite.txt"
+    listing.write_text("a::1\nb::1\nnew::1\n", encoding="utf-8")
+
+    def check(a: float, b: float, new: float) -> str:
+        records = _records(["a::1"], ["b::1", "new::1"])
+        records[0]["seconds"], records[1]["seconds"] = {"a": a}, {"b": b, "new": new}
+        paths = [tmp_path / "1.json", tmp_path / "2.json"]
+        for path, record in zip(paths, records, strict=True):
+            path.write_text(json.dumps(record), encoding="utf-8")
+        assert _shard.main(["check", str(listing), *map(str, paths)]) == 0
+        return capsys.readouterr().out
+
+    assert "::warning" not in check(80, 10, 10)
+    assert "\n::warning title=시험의 시간표가 낡았다::시간표에 없는 파일이 11초를 썼다. 전체의 10%를" in check(80, 9, 11)
+
+
+def test_durations_takes_the_median_of_the_runs(tmp_path, monkeypatch):
+    """실행기마다 속도가 달라 실행 하나의 시간만 쓰면 균형이 틀어진다."""
+    monkeypatch.setattr(_shard, "DURATIONS", tmp_path / "durations.json")
+    paths = []
+    for run, seconds in enumerate([{"b": 10.0, "a": 0.5}, {"b": 30.0, "a": 0.6}, {"b": 12.04, "new": 3.0}]):
+        paths.append(tmp_path / f"{run}.json")
+        paths[-1].write_text(json.dumps({"shard": 1, "shards": 1, "ran": [], "seconds": seconds}), encoding="utf-8")
+    assert _shard.main(["durations", *map(str, paths)]) == 0
+    assert json.loads(_shard.DURATIONS.read_text(encoding="utf-8")) == {"b": 12.0, "new": 3.0}
+
+
 @pytest.fixture
 def suite(tmp_path):
     """작은 스위트의 폴더와, 거기서 pytest를 새 프로세스로 돌리는 함수."""

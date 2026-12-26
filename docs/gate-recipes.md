@@ -171,23 +171,25 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   돌린다. 조각 수는 `ci.yml`의 `matrix.shard`가 정본이다. 조각 안에서도 시험 파일을
   묶음으로 나눠 프로세스 여럿으로 동시에 돌린다(이슈 #1035). 묶음마다 데이터베이스,
   `TMPDIR`과 커버리지 파일이 따로 있고 작업 트리는 함께 쓴다.
-  묶음 하나를 로컬에서 돌리는 명령은 아래와 같다(`2/20`은 묶음 스물 가운데 둘째다. CI의 묶음 번호는 `Test` 단계의 로그에 있다). 환경 변수 셋은 CI와 같은 시험을 같은 설치로 돌리는 데 필요하다.
+  묶음 하나를 로컬에서 돌리는 명령은 아래와 같다(`2/24`는 묶음 스물넷 가운데 둘째다. CI의 묶음 번호는 `Test` 단계의 로그에 있다). 환경 변수 셋은 CI와 같은 시험을 같은 설치로 돌리는 데 필요하다.
   전용 시험 데이터베이스인지 먼저 확인한다:
 
   ```bash
   cd "<워크트리>"
   OPENCRAB_PG_TEST_URL=<Makefile test-pg 타깃의 값> OPENCRAB_ISSUE80_SERVICE_APPLY=1 \
     OPENCRAB_SMOKE_BIN_DIR="<워크트리>/.venv/bin" \
-    .venv/bin/python -m pytest -o addopts='' -p tests._shard --shard 2/20 tests/
+    .venv/bin/python -m pytest -o addopts='' -p tests._shard --shard 2/24 tests/
   ```
 
   묶음은 `tests/durations.json`의 파일별 시간으로 고르게 나눈다. 거기 없는 새 파일은 이름의
-  해시로 한 묶음에 들어가므로 시험을 더할 때 이 파일을 고칠 필요가 없다. 묶음의 시간이 크게
-  벌어지면 CI 실행의 기록으로 시간표를 다시 쓴다:
+  해시로 한 묶음에 들어가므로 시험을 더할 때 이 파일을 고칠 필요가 없다. 시간표에 없는
+  파일이 전체 시간의 10%를 넘게 쓰면 `whole-suite` 작업이 경고를 남긴다. 그때 시간표를 다시 쓴다.
+  실행기마다 속도가 두 배 가까이 다르므로 최근 PR 실행 셋 이상의 기록을 함께 준다. 파일마다 가운데값을 쓴다.
+  main의 실행은 Python 판이 달라 쓰지 않는다:
 
   ```bash
-  gh run download <CI 실행 번호> --pattern 'shard-*' --dir <임시 루트>/shards
-  .venv/bin/python -m tests._shard durations <임시 루트>/shards/*/record-*.json
+  gh run download <CI 실행 번호> --pattern 'shard-*' --dir <임시 루트>/shards/<CI 실행 번호>  # 실행마다 한 번
+  .venv/bin/python -m tests._shard durations <임시 루트>/shards/*/*/record-*.json
   ```
 
   pytest가 폴더에서 찾은 파일 가운데 다른 묶음의 것은 import하지 않는다(이슈 #1259). 다른 시험 파일이

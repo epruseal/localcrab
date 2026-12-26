@@ -14,8 +14,8 @@ pytest 플러그인으로 쓴다. pytest가 폴더에서 찾은 파일 가운데
     python -m tests._shard check suite.txt records/*.json
     python -m tests._shard durations records/*.json
 
-``check``는 조각과 따로 모은 전체 목록에 조각이 실제로 끝낸 시험을 견준다. ``durations``는 이번 실행의
-시간으로 ``durations.json``을 다시 쓴다.
+``check``는 조각과 따로 모은 전체 목록에 조각이 실제로 끝낸 시험을 견준다. ``durations``는 주어진
+실행들의 시간(파일마다 가운데값)으로 ``durations.json``을 다시 쓴다.
 """
 
 from __future__ import annotations
@@ -27,12 +27,15 @@ import sys
 import zlib
 from collections import Counter
 from pathlib import Path
+from statistics import median
 
 import pytest
 
 DURATIONS = Path(__file__).with_name("durations.json")
 # 시간표에 적는 가장 짧은 시간(초)이다.
 SHORT = 1.0
+# 시간표에 없는 파일이 전체 시간에서 이 몫을 넘으면 시간표가 낡은 것으로 본다(이슈 #1259).
+STALE = 0.1
 
 
 def split(durations: dict[str, float], shards: int) -> list[list[str]]:
@@ -60,6 +63,20 @@ def problems(suite: list[str], records: list[dict]) -> list[str]:
         if tests:
             found.append(f"{label} {tests.total()}건: {sorted(tests)[:20]}")
     return found
+
+
+def stale(records: list[dict]) -> str | None:
+    """시간표에 없는 파일의 몫이 커졌으면 알릴 문장을 만든다. 실패로 보지 않는다.
+
+    묶음의 시간을 견주지 않는다. 실행기마다 속도가 두 배 가까이 달라 시간표가 맞아도 크게 벌어진다.
+    """
+    durations = json.loads(DURATIONS.read_text(encoding="utf-8"))
+    seconds = [(file, spent) for record in records for file, spent in record["seconds"].items()]
+    unlisted = sum(spent for file, spent in seconds if file not in durations)
+    if unlisted <= STALE * sum(spent for _, spent in seconds):
+        return None
+    return (f"시간표에 없는 파일이 {unlisted:.0f}초를 썼다. 전체의 {STALE:.0%}를 넘으므로 tests/durations.json을 "
+            "다시 쓴다(docs/gate-recipes.md 4절)")
 
 
 class _Shard:
@@ -127,13 +144,16 @@ def main(argv: list[str] | None = None) -> int:
     check = commands.add_parser("check", help="조각들이 전체를 정확히 한 번 돌렸는지 확인한다")
     check.add_argument("suite", type=Path, help="pytest --collect-only -q --disable-warnings의 출력")
     check.add_argument("records", nargs="+", type=Path)
-    durations = commands.add_parser("durations", help="이 실행의 시간으로 durations.json을 다시 쓴다")
+    durations = commands.add_parser("durations", help="실행들의 시간으로 durations.json을 다시 쓴다")
     durations.add_argument("records", nargs="+", type=Path)
     args = parser.parse_args(argv)
     records = [json.loads(path.read_text(encoding="utf-8")) for path in args.records]
     if args.command == "durations":
-        seconds = {file: spent for record in records for file, spent in record["seconds"].items()}
-        table = {file: round(spent, 1) for file, spent in sorted(seconds.items()) if spent > SHORT}
+        seconds: dict[str, list[float]] = {}
+        for record in records:
+            for file, spent in record["seconds"].items():
+                seconds.setdefault(file, []).append(spent)
+        table = {file: round(median(spent), 1) for file, spent in sorted(seconds.items()) if median(spent) > SHORT}
         DURATIONS.write_text(json.dumps(table, indent=1) + "\n", encoding="utf-8")
         return 0
     suite = [line for line in args.suite.read_text(encoding="utf-8").splitlines() if "::" in line]
@@ -144,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"조각 {record['shard']}/{record['shards']}: 시험 {len(record['ran'])}건, "
               f"{sum(record['seconds'].values()):.0f}초")
     print(f"전체 시험 {len(suite)}건을 모두 한 번씩 돌렸다")
+    if message := stale(records):
+        print(f"::warning title=시험의 시간표가 낡았다::{message}")
     return 0
 
 

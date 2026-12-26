@@ -33,7 +33,7 @@ jobs:
       # 한 조각이 실패해도 나머지 조각의 실패를 함께 본다.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6]
 
     services:
       postgres:
