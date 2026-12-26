@@ -254,10 +254,25 @@ def test_pack_delete_inside_the_version_read_keeps_the_snapshot(env, monkeypatch
         return original(r, node_id, packs)
 
     monkeypatch.setattr(version_read, "_node_fields", delete_then_read)
-    got = _get(env, cid)
+    node, fields = _snap(env, cid, [PACK])
     assert deleted == [True]
-    assert got["found"] is True and got["version_ref"]["version_id"] == out["version_id"]
+    assert node and fields["version_ref"]["version_id"] == out["version_id"]
     assert _get(env, cid) == {"found": False, "node_id": cid}
+
+
+def test_pack_delete_inside_the_tool_gives_the_absent_response(env, monkeypatch):
+    """#1296: the tool reads the scope again after its reads and drops an answer of a pack that is gone."""
+    cid = _item(env.record(batch(law_item(ARTICLE))))["content_id"]
+    original, calls = version_read._node_fields, []
+
+    def delete_then_read(r, node_id, packs):
+        calls.append(node_id)
+        if len(calls) == 1:
+            _delete_pack(env)
+        return original(r, node_id, packs)
+
+    monkeypatch.setattr(version_read, "_node_fields", delete_then_read)
+    assert _get(env, cid) == {"found": False, "node_id": cid} and calls == [cid]
 
 
 @pytest.mark.parametrize("stored, found", [

@@ -64,11 +64,11 @@ def test_only_a_text_over_the_limit_is_cut(world, tmp_path):  # noqa: F811
         assert read["text"] == text
 
 
-def test_a_text_that_the_node_holds_is_not_given_twice(world):  # noqa: F811
-    """``pack_ingest``가 만드는 ``TextUnit``은 속성에 원문을 그대로 둔다."""
-    made = world.dep.mcp("pack_ingest", text=LONG, source_id="unit", pack_id=PACK)
-    assert not made.get("error"), made
-    found = _node(world, "unit")
+def test_a_text_that_the_node_holds_is_not_given_twice(world, tmp_path):  # noqa: F811
+    pack = Pack(PACK, "보기 팩", out_root=tmp_path / "out")
+    pack.ev("ev-both", pack.resource("doc", "보기 설명서"), "분해 절", LONG, node_props={"text": LONG})
+    world.load(pack)
+    found = _node(world, "ev-both")
     assert LONG in found["properties"].values()
     assert set(found["source"]) == {"total_chars", "source_locator"}
     assert found["source"]["total_chars"] == len(LONG)
