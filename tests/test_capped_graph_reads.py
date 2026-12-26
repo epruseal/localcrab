@@ -146,6 +146,9 @@ class TestOrder:
     @pytest.mark.parametrize("route", ROUTES)
     def test_lists_match_the_oracle(self, store, monkeypatch, route):
         _use_route(monkeypatch, route)
+        if store._dialect.name == "sqlite":
+            # The first write of the store API makes it, and _seed does not use that API.
+            store._ensure_edge_pack_index(store._conn)
         rng = random.Random(995)
         for _round in range(12):
             _raw(store, f"DELETE FROM {store._table('graph_edges')}")
@@ -395,6 +398,7 @@ class TestCost:
         self._wide(local)
         _seed(local, [(f"y{i}", "tiny", "s") for i in range(3)],
               [("y0", "r", "a0000", "tiny"), ("y1", "r", "y2", None), ("z1400", "r", "y0", "tiny")])
+        local._ensure_edge_pack_index(local._conn)
         ran = _spy(local, monkeypatch)
 
         readable = ["early", "late", "tiny"]
@@ -402,10 +406,13 @@ class TestCost:
 
         assert _edge_keys(rows) == [("y0", "r", "a0000"), ("y1", "r", "y2"), ("z1400", "r", "y0")]
         assert max(len(found) for sql, _params, found in ran if "e.properties" in sql) <= 5
+        assert any("DISTINCT from_id" in sql for sql, _params, _rows in ran) is not small
         for sql, params, _rows in ran:
             for row in local._conn.execute("EXPLAIN QUERY PLAN " + sql, params):
                 step = row[3]
                 assert "INDEX" in step or not step.startswith(("SCAN graph_", "SCAN e", "SCAN a", "SCAN b")), step
+                # The walk follows the source index, so it can stop when a page is full.
+                assert "DISTINCT from_id" not in sql or "TEMP B-TREE" not in step, step
 
     def test_a_small_scope_does_not_walk_the_table(self, local, monkeypatch):
         self._wide(local)
