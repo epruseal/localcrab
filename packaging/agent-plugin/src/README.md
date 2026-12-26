@@ -50,10 +50,7 @@ silently doing nothing:
   and behavior is unchanged from before this feature existed; any other
   value refuses startup rather than being silently ignored).
 - `STORAGE_MODE` is exactly `sqlite` — this package's own setting.
-- `LOCAL_DATA_DIR` was set explicitly (env or an env file), is non-blank,
-  and does not contain `?` (SQLAlchemy's sqlite URL parsing truncates
-  there, which would split the checked/locked path from the one the
-  database actually opens).
+- `LOCAL_DATA_DIR` was set explicitly (env or an env file) and is non-blank.
 - The directory it names already exists. The server never creates the
   directory itself, only the database files inside one that's already
   there — creating `${PLUGIN_DATA}` remains this package's client's job.

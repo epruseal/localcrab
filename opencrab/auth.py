@@ -855,11 +855,9 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     G1-G4 (§3.1) gate every side effect: opt-in must be exactly "1"
     (``bootstrap_on_empty_requested``), storage mode must be "sqlite" (the
     plugin contract only ever pins a local sqlite store),
-    ``LOCAL_DATA_DIR`` must be explicitly set and non-blank, must not
-    contain "?" (sqlalchemy's sqlite URL parsing truncates there, splitting
-    the checked/locked path from the connected one), and must already
-    exist as a directory (this function never creates one -- PLUGIN_DATA's
-    existence is the client's contract).
+    ``LOCAL_DATA_DIR`` must be explicitly set and non-blank, and must
+    already exist as a directory (this function never creates one --
+    PLUGIN_DATA's existence is the client's contract).
 
     Step 0 (§3.2): before ever taking the lock, mirror
     ``require_local_principal``'s own no-create precaution (the same

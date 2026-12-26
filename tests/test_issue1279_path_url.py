@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import shutil
 from contextlib import closing
 from pathlib import Path
@@ -78,8 +79,9 @@ def test_the_write_lock_is_in_the_folder_of_the_database(odd) -> None:
         assert sql.available and names_in(odd.folder) == {"opencrab.db"}
         for own_file, lock in ((False, "write.lock"), (True, "opencrab.db.lock")):
             assert not (odd.folder / lock).exists()
-            with write_lock_for_store(sql, own_file=own_file):
-                assert (odd.folder / lock).is_file()
+            with write_lock_for_store(sql, own_file=own_file), (odd.folder / lock).open("rb") as other:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @pytest.mark.parametrize("name", ["a%20b", "h?i"])
@@ -107,8 +109,10 @@ def test_a_shown_url_has_the_path_as_it_is() -> None:
 def test_a_parsed_postgres_url_is_handled_like_its_text() -> None:
     from sqlalchemy.engine import make_url
 
-    text = "postgresql://user:secret@host:5432/db"
+    text = "postgresql://user:first@second@host:5432/db"
     parsed = make_url(text)
     assert normalize_pg_url(parsed) == normalize_pg_url(text)
     assert pg_connect_args(parsed) == pg_connect_args(text) != {}
-    assert redacted_url(parsed) == redacted_url(text) == "postgresql://user:***@host:5432/db"
+    # 해석한 뒤에는 비밀번호의 일부가 다른 칸에 있어도 알 수 없다.
+    assert "second" in str(parsed.host) + str(parsed.password)
+    assert redacted_url(parsed) == redacted_url(text) == HIDDEN_URL

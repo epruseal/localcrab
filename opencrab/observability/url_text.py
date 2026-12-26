@@ -39,29 +39,19 @@ _MASK = "***"
 
 
 def _parse(url: object) -> Any:
-    """비밀번호를 다른 칸으로 읽을 위험이 없을 때만 ``make_url`` 결과를 낸다. 아니면 ``None``이다.
-
-    ``URL``은 칸이 이미 나뉜 값이라 그 위험이 없다(#1279).
-    """
-    from sqlalchemy.engine import URL, make_url
-
-    if isinstance(url, URL):
-        parts: tuple = url
-    elif isinstance(url, str) and url.strip() and "#" not in url:
-        parts = (url,)
-    else:
+    """비밀번호를 다른 칸으로 읽을 위험이 없을 때만 ``make_url`` 결과를 낸다. 아니면 ``None``이다."""
+    if not isinstance(url, str) or not url.strip() or "#" in url:
         return None
     try:
-        for part in parts:  # a surrogate escape (bytes that are not UTF-8) cannot be shown or quoted
-            str(part or "").encode("utf-8")
+        url.encode("utf-8")  # a surrogate escape (bytes that are not UTF-8) cannot be shown or quoted
     except UnicodeEncodeError:
         return None
-    if isinstance(url, URL):
-        return url
     at_count = url.count("@")
     if at_count > 1 or (at_count == 1 and "?" in url.split("@", 1)[0]):
         return None
     try:
+        from sqlalchemy.engine import make_url
+
         parsed = make_url(url)
     except Exception:  # noqa: BLE001 -- 어떤 해석 실패든 입력을 싣지 않는다
         return None
@@ -70,8 +60,25 @@ def _parse(url: object) -> Any:
     return parsed
 
 
+def _file_url_text(url: Any) -> str:
+    """해석된 ``URL``은 파일 경로로 만든 SQLite 주소만 보인다(#1279).
+
+    문자열을 해석해 얻은 그 밖의 ``URL``은 비밀번호의 일부가 이미 다른 칸에 있을 수 있어 가린다.
+    """
+    text = f"sqlite:///{url.database}"
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return HIDDEN_URL
+    return text if url == type(url).create("sqlite", database=url.database) else HIDDEN_URL
+
+
 def redacted_url(url: object) -> str:
     """출력용 URL. 비밀번호는 ``***``이고 질의 문자열은 있었다는 표시만 남는다. 가려야 하면 고정 문구다."""
+    from sqlalchemy.engine import URL
+
+    if isinstance(url, URL):
+        return _file_url_text(url)
     parsed = _parse(url)
     if parsed is None:
         return HIDDEN_URL

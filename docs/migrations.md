@@ -911,7 +911,7 @@ PostgreSQL은 `VACUUM`이 지나간 페이지만 색인만으로 읽는다. 엣�
 |---|---|
 | 사용자가 없다 | 같은 `LOCAL_DATA_DIR`로 `opencrab init`을 실행한다. 초기화한 폴더가 따로 있으면 경로를 고친다 |
 | 남은 파일에 내용이나 그 등록이 있는데 `graph.db`나 `doc_store.db`가 없다 | 백업에서 되살린다. 그 내용 없이 계속하려면 그 이름의 빈 파일을 직접 만들고 서비스를 한 번 시작한다. 표는 그때 생긴다 |
-| `graph.db`나 `doc_store.db`가 있는데 `opencrab.db`가 없다 | 백업에서 되살린다. 원래 등록부가 없던 옛 설치이면 `opencrab init`을 실행한다. `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`은 이 폴더에 사용자를 만들지 않는다 |
+| `graph.db`나 `doc_store.db`가 있는데 `opencrab.db`가 없다 | 백업에서 되살린다. 원래 등록부가 없던 옛 설치이면 `opencrab init`을 실행한다. `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`은 이 폴더에 사용자를 만들지 않는다. 폴더의 이름에 `%XX`가 있으면 [31절](#31-xx나-가-있는-데이터-폴더)을 먼저 본다 |
 | 벡터 표의 이름이나 차원이 `VECTOR_COLLECTION`, `EMBED_DIM`과 다르다 | 설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 `VECTOR_DB_FILE`로 다른 파일을 고른다. 옛 `chroma/`가 남아 있으면 [6절](#6-chroma에서-sqlite-vec로)의 거부가 먼저다 |
 | `LOCAL_DATA_DIR`에 심볼릭 링크와 그 뒤의 `..`가 있어 두 폴더로 읽힌다(#702). 살펴볼 권한이 없는 폴더 뒤에 `..`가 있는 값도 같다 | 전에는 `opencrab.db`, `billing.db`, `write.lock`, `delete-pack-journals/`가 `..`를 글자로 접은 폴더에, 나머지가 링크를 푼 폴더에 생겼다. 서비스를 멈추고 두 폴더를 각각 `LOCAL_DATA_DIR`에 절대 경로로 적어 백업한다. DB는 곁파일(`-wal`, `-journal`)까지, `delete-pack-journals/`는 통째로 한 폴더에 모으고 그 절대 경로를 `LOCAL_DATA_DIR`에 적는다. 양쪽에 같은 이름의 파일이 있으면 어느 것이 쓰던 것인지 확인하기 전에는 덮어쓰지 않는다 |
 | 폴더를 살펴볼 수 없다(#700) | 문장 끝의 괄호가 이유다. 권한이면 프로세스의 사용자가 그 폴더를 읽고 상위 폴더를 지날 수 있게 한다. 순환하는 링크이면 링크를 고친다 |
@@ -1185,7 +1185,7 @@ sqlite3 -readonly <벡터 파일> 'PRAGMA auto_vacuum; PRAGMA integrity_check;'
 SQL 저장소가 `LOCAL_DATA_DIR`을 문자열 주소로 바꾸지 않고 그대로 연다(#1279). 경로에 `%`와 16진수 두 글자(`a%20b`)도 `?`도 없으면 바뀌는 것이 없다.
 
 - 전에는 SQLAlchemy 2.1에서 `a%20b`의 `opencrab.db`와 `billing.db`를 `a b`에서 열었다. `a b`가 없으면 시작하지 못했고, 있으면 그 폴더에 만들었다. `graph.db`, `doc_store.db`, `vectors.db`는 `a%20b`에 있다. SQLAlchemy 2.0은 해당하지 않는다.
-- 그렇게 갈린 폴더는 `graph.db`나 `doc_store.db`가 있는데 `opencrab.db`가 없으므로 [19절](#19-덜-갖춰진-데이터-폴더의-거부)의 셋째 상태로 거부된다. 서비스를 멈추고 두 폴더를 백업한 뒤, 푼 이름의 폴더에서 `opencrab.db`와 `billing.db`를 곁파일(`-wal`, `-journal`)까지 `LOCAL_DATA_DIR`로 옮긴다. 푼 이름의 폴더를 다른 설치가 쓰고 있으면 두 설치가 등록부 하나를 함께 쓴 것이므로 옮기지 말고 복사한다.
+- 그렇게 갈린 폴더는 `graph.db`나 `doc_store.db`가 있는데 `opencrab.db`가 없으므로 [19절](#19-덜-갖춰진-데이터-폴더의-거부)의 셋째 상태로 거부된다. 서비스를 멈추고 두 폴더를 백업한 뒤, 푼 이름의 폴더에서 `opencrab.db`와 `billing.db`를 곁파일(`-wal`, `-journal`)까지 `LOCAL_DATA_DIR`로 옮긴다. `LOCAL_DATA_DIR`에 같은 이름의 파일이 이미 있으면 덮어쓰지 않는다. 2.0에서 쓰다가 2.1로 올린 설치가 그렇다. 이때는 시작이 거부되지 않고 옛 등록부가 열리므로, `opencrab user list`와 `packs list`를 두 폴더에서 견주어 쓰던 것을 고른다. 푼 이름의 폴더를 다른 설치가 쓰고 있으면 두 설치가 등록부 하나를 함께 쓴 것이므로 옮기지 말고 복사한다.
 - 경로에 `?`가 있는 폴더도 쓸 수 있다. 전에는 `init`과 첫 시작, `storage import`, 새 폴더로 하는 복원이 거부했다.
 - `Settings.sqlite_url`은 문자열이 아니라 SQLAlchemy의 `URL`이다. `SQLStore`와 `create_engine`에는 그대로 넘긴다. 파일 경로는 `.database`로 읽는다. `SQLStore`에 직접 적어 넘기는 문자열 주소는 전처럼 SQLAlchemy의 규칙을 따르므로, 경로로 주소를 만들 때는 `opencrab.stores.sql_store.sqlite_file_url`을 쓴다.
 - `POSTGRES_URL`의 데이터베이스 이름도 SQLAlchemy 2.1에서는 `%XX`가 풀린다. 2.1을 쓰고 이름에 `%`가 있으면 `%25`로 적는다.

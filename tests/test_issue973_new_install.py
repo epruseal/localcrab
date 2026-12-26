@@ -345,14 +345,11 @@ def test_a_file_system_without_hard_links_starts_with_separate_files(new, monkey
 
 
 def test_the_work_folder_does_not_depend_on_the_temporary_folder(new, monkeypatch) -> None:
-    """SQLite URL은 ``?``에서 끊긴다. 시스템의 임시 폴더에 만들면 다른 DB를 연다."""
-    outside = new.parent / "t?x"
-    outside.mkdir()
-    (new.parent / "t").write_bytes(b"")
-    monkeypatch.setattr("tempfile.tempdir", str(outside))
+    """시스템의 임시 폴더는 다른 파일 시스템일 수 있어 하드 링크로 옮기지 못한다."""
+    monkeypatch.setattr("tempfile.tempdir", str(new.parent / "absent"))
     code, said = init()
     assert code == 0, said
-    assert names(new) == ROOT_FILES and (new.parent / "t").read_bytes() == b""
+    assert names(new) == ROOT_FILES
 
 
 @pytest.mark.parametrize("name", ["write.lock", "bootstrap.lock"])
