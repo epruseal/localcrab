@@ -8,7 +8,7 @@ import sqlite3
 import threading
 
 import pytest
-from sqlalchemy import create_engine
+import sqlalchemy
 
 from opencrab.stores import sql_store
 from opencrab.stores.sql_store import SQLStore
@@ -19,6 +19,15 @@ _LEGACY_PACKS = (
     "visibility TEXT NOT NULL DEFAULT 'private', title TEXT, description TEXT, "
     "forked_from TEXT, created_at TEXT, updated_at TEXT)"
 )
+_ROW = "INSERT INTO packs (pack_id, owner_id) VALUES ('kept', 'owner')"
+# 다 있는 파일에서 빼는 것. 없으면 옛 packs 하나만 있는 파일이나 새 파일이다.
+_MISSING = {
+    "new": None,
+    "legacy": None,
+    "columns": ["DROP TABLE packs", _LEGACY_PACKS, _ROW],
+    "one_column": [_ROW, "ALTER TABLE packs DROP COLUMN ingested_at"],
+    "indexes": [_ROW, *(f"DROP INDEX idx_packs_{name}" for name in ("owner", "visibility", "one_default", "status"))],
+}
 
 
 def _open(path, **kwargs) -> bool:
@@ -29,17 +38,18 @@ def _open(path, **kwargs) -> bool:
         store.close()
 
 
-def _schema(path) -> set[tuple]:
-    with contextlib.closing(sqlite3.connect(path)) as conn:
-        return set(conn.execute("SELECT type, name, sql FROM sqlite_master"))
+def _run(path, *statements: str) -> None:
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        for statement in statements:
+            conn.execute(statement)
 
 
-def _rows(path) -> list[tuple]:
-    """옛 표에 있던 행. 새 파일이면 표가 없다."""
+def _content(path) -> tuple[list, list]:
+    """스키마의 원문과, 처음부터 있던 행. 새 파일에는 표가 없다."""
     with contextlib.closing(sqlite3.connect(path)) as conn:
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'packs'").fetchone():
-            return []
-        return conn.execute("SELECT pack_id, owner_id FROM packs").fetchall()
+        schema = conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").fetchall()
+        rows = conn.execute("SELECT pack_id, owner_id FROM packs").fetchall() if ("packs" in {r[1] for r in schema}) else []
+    return schema, rows
 
 
 def _writes(path) -> int:
@@ -47,84 +57,129 @@ def _writes(path) -> int:
     return int.from_bytes(path.read_bytes()[24:28], "big")
 
 
-@pytest.fixture(params=["new", "legacy", "only_columns"])
+@pytest.fixture(params=_MISSING)
 def db(tmp_path, request):
-    """새 파일, 옛 ``packs`` 하나만 있는 파일, 나머지 표는 다 있고 ``packs``의 열만 빠진 파일."""
     path = tmp_path / "opencrab.db"
     path.touch()
-    if request.param == "only_columns":
+    if request.param == "legacy":
+        _run(path, _LEGACY_PACKS, _ROW)
+    elif request.param != "new":
         assert _open(path)
-        with contextlib.closing(sqlite3.connect(path)) as conn:
-            conn.execute("DROP TABLE packs")
-    if request.param != "new":
-        with contextlib.closing(sqlite3.connect(path)) as conn:
-            conn.execute(_LEGACY_PACKS)
-            conn.execute("INSERT INTO packs (pack_id, owner_id) VALUES ('kept', 'owner')")
-            conn.commit()
+        _run(path, *_MISSING[request.param])
     return path
 
 
-def test_the_first_open_commits_once(db):
-    before = _writes(db) if db.stat().st_size else 0
+@pytest.fixture
+def expected(db, tmp_path, monkeypatch):
+    """같은 파일을 트랜잭션 없이 문장마다 커밋해 연 결과. 예전의 길이다."""
+    path = tmp_path / "expected.db"
+    shutil.copy(db, path)
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLStore, "_lacks_schema_parts", staticmethod(lambda conn: False))
+        assert _open(path)
+    return _content(path)
+
+
+def test_the_first_open_commits_once(db, expected):
+    before = _writes(db)
     assert _open(db)
+    assert _content(db) == expected
     assert _writes(db) == before + 1
     assert _open(db)
     assert _writes(db) == before + 1
 
 
-def test_a_failed_step_leaves_the_file_as_it_was(db, monkeypatch):
-    before = _schema(db), _rows(db)
+def test_a_failed_step_leaves_the_file_as_it_was(db, expected, monkeypatch):
+    before = _content(db)
     with monkeypatch.context() as patch:
         def fail(self, conn):
             raise RuntimeError("stopped before the last step")
 
         patch.setattr(SQLStore, "_migrate_packs_ingested_at", fail)
         assert not _open(db)
-    assert (_schema(db), _rows(db)) == before
+    assert _content(db) == before
     assert _open(db)
-    assert {"ontology_nodes", "packs", "idx_packs_status", "idx_packs_one_default"} <= {row[1] for row in _schema(db)}
+    assert _content(db) == expected
 
 
-def test_a_failed_commit_leaves_the_file_and_the_connection_clean(db):
+def test_a_failed_commit_leaves_the_file_and_the_connection_clean(db, expected, monkeypatch):
     """읽는 연결이 남아 있으면 롤백 저널의 COMMIT이 실패한다. 풀에 돌아간 연결이 잠금을 쥐면 안 된다."""
-    before = _schema(db), _rows(db)
-    url = f"sqlite:///{db}"
-    engine = create_engine(url, connect_args={"timeout": 0})
-    try:
-        with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as reader:
-            reader.execute("BEGIN")
-            reader.execute("SELECT count(*) FROM sqlite_master").fetchall()
-            assert not _open(db, engine=engine)
-            with engine.connect() as conn:
+    before = _content(db)
+    create_engine = sqlalchemy.create_engine
+    monkeypatch.setattr(sqlalchemy, "create_engine", lambda url, connect_args, **kw: create_engine(
+        url, connect_args={**connect_args, "timeout": 0}, **kw))
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM sqlite_master").fetchall()
+        store = SQLStore(f"sqlite:///{db}")
+        try:
+            assert not store.available
+            with store._engine.connect() as conn:
                 assert not conn.connection.driver_connection.in_transaction
             with contextlib.closing(sqlite3.connect(db, isolation_level=None, timeout=0)) as writer:
                 writer.execute("BEGIN IMMEDIATE")
                 writer.execute("ROLLBACK")
-        assert (_schema(db), _rows(db)) == before
-        assert _open(db, engine=engine)
-        assert _rows(db) == before[1]
+        finally:
+            store.close()
+    assert _content(db) == before
+    assert _open(db)
+    assert _content(db) == expected
+
+
+@pytest.mark.parametrize("changes", [
+    [],
+    ["DROP INDEX idx_packs_status", "CREATE INDEX IDX_packs_status ON packs(status)"],
+    ["ALTER TABLE packs RENAME COLUMN ingested_at TO INGESTED_AT"],
+], ids=["same", "index_text", "column_case"])
+def test_a_complete_schema_opens_while_another_connection_writes(tmp_path, changes):
+    """색인의 원문이나 이름의 대소문자만 다른 파일도 빠진 것이 없으므로 쓰기 잠금을 기다리지 않는다."""
+    path = tmp_path / "opencrab.db"
+    assert _open(path)
+    _run(path, *changes)
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert _open(path)
+        writer.execute("ROLLBACK")
+
+
+def test_a_name_of_another_kind_does_not_count(tmp_path):
+    """SQLite는 표나 색인과 이름이 같은 트리거를 허용한다. 그 이름만 보고 다 있다고 하면 반쪽이 남는다."""
+    path = tmp_path / "opencrab.db"
+    assert _open(path)
+    _run(path, "DROP TABLE ontology_edges", "DROP INDEX idx_packs_status",
+         "CREATE TRIGGER ontology_edges AFTER INSERT ON packs BEGIN SELECT 1; END",
+         "CREATE TRIGGER idx_packs_status AFTER INSERT ON packs BEGIN SELECT 1; END")
+    before = _writes(path)
+    assert _open(path)
+    assert _writes(path) == before + 1
+
+
+def test_a_missing_part_waits_for_the_writer(tmp_path):
+    """읽고 나서 쓰기로 올리면 다른 쓰기가 있을 때 기다리지 않고 실패한다. 쓰기 잠금을 먼저 잡아야 한다."""
+    path = tmp_path / "opencrab.db"
+    assert _open(path)
+    _run(path, "DROP INDEX idx_packs_status")
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None, check_same_thread=False)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        release = threading.Timer(0.3, writer.execute, ["ROLLBACK"])
+        release.start()
+        assert _open(path)
+        release.join()
+
+
+def test_an_engine_of_the_caller_keeps_its_own_transactions(tmp_path):
+    """주입한 엔진이 스스로 BEGIN을 보내면 하나 더 보낼 수 없다."""
+    url = f"sqlite:///{tmp_path / 'opencrab.db'}"
+    engine = sqlalchemy.create_engine(url)
+    sqlalchemy.event.listen(engine, "begin", lambda conn: conn.exec_driver_sql("BEGIN"))
+    try:
+        assert _open(tmp_path / "opencrab.db", engine=engine)
     finally:
         engine.dispose()
 
 
-@pytest.mark.parametrize("rebuilt", [None, "CREATE INDEX IDX_packs_status ON packs(status)"])
-def test_a_complete_schema_opens_while_another_connection_writes(db, rebuilt):
-    """색인의 원문이나 이름의 대소문자만 다른 파일도 빠진 것이 없으므로 쓰기 잠금을 기다리지 않는다."""
-    assert _open(db)
-    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as writer:
-        if rebuilt:
-            writer.execute("DROP INDEX idx_packs_status")
-            writer.execute(rebuilt)
-        writer.execute("BEGIN IMMEDIATE")
-        assert _open(db)
-        writer.execute("ROLLBACK")
-
-
-def test_first_opens_that_do_not_share_the_write_lock_all_succeed(db, tmp_path, monkeypatch):
+def test_first_opens_that_do_not_share_the_write_lock_all_succeed(db, expected, monkeypatch):
     """``write.lock``을 모르는 연결과 겨뤄도 열을 두 번 더하거나 반쪽을 보지 않는다."""
-    expected_db = tmp_path / "expected.db"
-    shutil.copy(db, expected_db)
-    assert _open(expected_db)
     monkeypatch.setattr(sql_store, "write_lock_for_store", lambda *_args, **_kw: contextlib.nullcontext())
     judged, opened, lacks = threading.Barrier(4, timeout=60), [], SQLStore._lacks_schema_parts
 
@@ -140,4 +195,4 @@ def test_first_opens_that_do_not_share_the_write_lock_all_succeed(db, tmp_path, 
     for thread in threads:
         thread.join()
     assert opened == [True] * 4
-    assert (_schema(db), _rows(db)) == (_schema(expected_db), _rows(expected_db))
+    assert _content(db) == expected

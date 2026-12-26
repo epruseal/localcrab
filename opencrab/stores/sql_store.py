@@ -624,14 +624,15 @@ class SQLStore:
         SQLite runs every step in one transaction (#1259). The driver does not open a transaction for DDL,
         so each statement would commit and sync the file by itself, and a process that stops midway would
         leave a part of the schema. A file that lacks nothing gets the same steps without the transaction:
-        none of them writes, so it opens while another process holds the write lock. PostgreSQL keeps one
-        transaction for each step.
+        none of them writes, so it opens while another process holds the write lock. So does an engine that the
+        caller supplies, because its transaction settings are not known here. PostgreSQL keeps one transaction
+        for each step.
         """
         steps = (self._create_missing_tables, self._migrate_packs_is_default,
                  self._migrate_packs_status, self._migrate_packs_ingested_at)
         if self._is_sqlite:
             with self._engine.begin() as conn:
-                if self._lacks_schema_parts(conn):
+                if self._owns_engine and self._lacks_schema_parts(conn):
                     conn.exec_driver_sql("BEGIN IMMEDIATE")
                 for step in steps:
                     step(conn)
@@ -648,14 +649,17 @@ class SQLStore:
         It compares names only, as ``IF NOT EXISTS`` does. :meth:`_current_schema_state` also compares the text
         of each index, so it can refuse a file that no step changes.
         """
+        from opencrab.stores._single_file import ascii_identifier
         from opencrab.stores._sqlite_base import _BOOTSTRAP_HEAD
 
-        names = {row[0].lower() for row in conn.exec_driver_sql("SELECT name FROM main.sqlite_master")}
-        columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(packs)")}
+        found = {(kind, ascii_identifier(name))
+                 for kind, name in conn.exec_driver_sql("SELECT type, name FROM main.sqlite_master")}
+        columns = {ascii_identifier(row[1]) for row in conn.exec_driver_sql("PRAGMA main.table_info(packs)")}
         heads = map(_BOOTSTRAP_HEAD.match,
                     [*_TABLES_SQL_SQLITE, _PACKS_ONE_DEFAULT_INDEX_SQLITE, _PACKS_STATUS_INDEX])
         return not (_PACKS_ADDED_COLUMNS <= columns
-                    and all(head is not None and head[3].lower() in names for head in heads))
+                    and all(head is not None and (head[2].lower(), ascii_identifier(head[3])) in found
+                            for head in heads))
 
     def _create_missing_tables(self, conn: Any) -> None:
         from sqlalchemy import text
