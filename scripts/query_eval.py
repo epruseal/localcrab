@@ -610,7 +610,9 @@ class Identity:
     def result(self, result: Any, pieces: dict[tuple[str, str], dict[Ident, str]]) -> dict[str, Any]:
         """결과 하나와 실제로 접힌 구성원. 응답 메타데이터의 접힘 표시는 쓰지 않는다.
 
-        같은 노드의 조각이 여럿 합쳐진 결과에서는 글의 앞부분이 결과에 보이는 조각만 센다.
+        같은 노드의 조각이 여럿 합쳐진 결과에서는 글의 앞부분이 결과에 보이는 조각만 센다. 원문의 조각을 찾지 못한
+        결과에도 제품은 같은 id의 원문을 보여 줄 수 있다(#1149). 그 원문의 글이 모두 결과에 있으면 보인 조각이다.
+        색인용 행과 같은 모양의 원문 행도 있다. 글이 원문과 같으면 이미 찾은 조각이므로 더하지 않는다.
         """
         seen: set[frozenset[Ident]] = set()
         of: set[Ident] = set()
@@ -622,6 +624,11 @@ class Identity:
             found = {i: text.strip() for i, text in pieces.get((pack, item.node_id), {}).items()}
             shown = [i for i, text in found.items()
                      if item.text and text and (self.node_row(i) or text[:200] in item.text)]
+            if item.text and all(self.node_row(i) for i in found):
+                own = (pack, "source", item.node_id)
+                text = (self.read(own) or ("",))[0].strip()
+                if text and text in item.text and text not in found.values():
+                    shown.append(own)
             groups = [self.group(i) for i in shown] or [self.group((pack, "node", item.node_id))]
             seen |= {same for same, _ in groups if same}
             of |= {i for _, more in groups for i in more}
