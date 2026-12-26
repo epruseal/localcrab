@@ -554,7 +554,7 @@ def _source_fields(docs: Any, node_id: str, props: dict[str, Any]) -> dict[str, 
         "property_decode_error=true at the top level. Its properties are not "
         "trustworthy. For a row so broken that its ownership cannot be read, "
         "the tool answers found=false, as for an absent node. (#428) "
-        "When a stored source has the id and the pack of the node, the response adds source: "
+        "When the text of the node is a stored source with the same id, the response adds source: "
         "text (its first 4000 characters), total_chars and source_locator. Pass that locator to "
         "ontology_get_source_range to read the text. When the text is cut, next_offset_bytes is "
         "where the rest starts. When a property of the node holds the same text, source has no "

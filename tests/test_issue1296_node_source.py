@@ -66,7 +66,7 @@ def test_only_a_text_over_the_limit_is_cut(world, tmp_path):  # noqa: F811
 
 def test_a_text_that_the_node_holds_is_not_given_twice(world, tmp_path):  # noqa: F811
     pack = Pack(PACK, "보기 팩", out_root=tmp_path / "out")
-    pack.ev("ev-both", pack.resource("doc", "보기 설명서"), "분해 절", LONG, node_props={"text": LONG})
+    pack.ev("ev-both", pack.resource("doc", "보기 설명서"), "분해 절", LONG, node_props={"quote": LONG})
     world.load(pack)
     found = _node(world, "ev-both")
     assert LONG in found["properties"].values()
