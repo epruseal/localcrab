@@ -313,10 +313,10 @@ def test_a_top_hit_after_the_texts_of_the_model_is_counted():
         hq = _legs()
         hq._vector_search = lambda *_, **__: [
             QueryResult(source="vector", node_id=n, score=0.9 - i / 100, text=f"글 {n}", metadata={"pack_id": "a"})
-            for i, n in enumerate([*nodes, "v1"] if top == "d00" else nodes)]
+            for i, n in enumerate(["v1", *nodes] if top == "d00" else nodes)]
         for leg, found in (("bm25", [*dict.fromkeys([top, *nodes])]), ("fts", nodes)):
             setattr(hq, f"_{leg}_search", lambda *_, leg=leg, found=found, **__: [
-                {"source": leg, "node_id": n, "score": 50.0 - i, "text": f"글 {n}", "metadata": {"pack_id": "a"}}
+                {"source": "keyword", "node_id": n, "score": 50.0 - i, "text": f"글 {n}", "metadata": {"pack_id": "a"}}
                 for i, n in enumerate(found)])
         return hq
 
@@ -328,7 +328,7 @@ def test_a_top_hit_after_the_texts_of_the_model_is_counted():
     assert len(hq._rerank_server.asked[0][1]) == 20 and "글 gold" not in hq._rerank_server.asked[0][1]
     # 자리가 둘이면 1위는 모델이 읽는 글에 든다.
     assert _fusion(_ask_legs(hq, prefer=False, limit=4)) == [] and "글 gold" in hq._rerank_server.asked[1][1]
-    # 의미 검색의 결과가 스물 뒤에 있는 것은 세지 않는다(#1275).
+    # 의미 검색 1위가 스물 뒤에 있는 것은 세지 않는다(#1275).
     hq = legs("d00")
     hq._rerank_server = _Model()
     assert _fusion(_ask_legs(hq, prefer=False, limit=1)) == [] and "글 v1" not in hq._rerank_server.asked[0][1]

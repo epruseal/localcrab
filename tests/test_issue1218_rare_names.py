@@ -99,6 +99,9 @@ def test_a_marked_hit_whose_group_is_passed_over_gives_the_line():
     """고른 팩이 묶음의 다른 노드를 먼저 실으면 그 묶음은 건너뛴다(#1205). 알림 없이 사라지지는 않는다."""
     got = _take_turns(_found("w0", "gold", folded={"gold": "same"}, tops=["gold"]), _found("same"), 10)
     assert [i["node_id"] for i in got.items] == ["w0", "same"]
+    # ``limit``을 키워도 나오지 않으므로 그 말을 붙이지 않는다(#1275).
+    assert got.warnings == ["fusion: 1 top keyword hit(s) fall outside the returned results"]
+    got = _take_turns(_found("w0", "gold", "far", folded={"gold": "same"}, tops=["far"]), _found("same"), 1)
     assert got.warnings == ["fusion: 1 top keyword hit(s) fall outside the returned results; a larger limit can show them"]
 
 

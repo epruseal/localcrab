@@ -24,7 +24,7 @@ import re
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Set
 from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
 from typing import Any
@@ -457,7 +457,8 @@ _RELEVANCE = "_model_relevance"
 # query passes to _reserve_leg_tops as candidates. The contract is in
 # docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
 _LEXICAL_TOP_DEPTH = 2
-_FUSION_WARNING = "fusion: {} top keyword hit(s) fall outside the returned results; a larger limit can show them"
+_FUSION_WARNING = "fusion: {} top keyword hit(s) fall outside the returned results"
+_LARGER_LIMIT = "; a larger limit can show them"
 _FOLD_METADATA_KEY = "folded_duplicates"
 _PRIVATE_PROVENANCE = "_query_provenance"
 _PRIVATE_PROVENANCE_INVALIDATED = "_query_provenance_invalidated"
@@ -784,18 +785,22 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
         top = min(top, max([score(item), *(best[node_id] for node_id in ids)]))
         out.items.append({**item, "score": top, "rerank_score": top})  # the reader of an item takes a zero for a missing score
         out.parts.update({node_id: found.parts[node_id] for node_id in ids if node_id in found.parts})
+    # A group that was passed over is not in the list at all, and no limit brings it back.
+    passed_over = _missing(whole.tops, out.items)
     out.items = _reserve_leg_tops(out.items, whole.tops, most)[:width]
-    out.warnings += _fusion_line(whole.tops, out.items)
+    out.warnings += _fusion_line(whole.tops, out.items, passed_over)
     return out
 
 
-def _fusion_line(tops: list[str], answer: list[dict[str, Any]]) -> list[str]:
-    """The warning about the ``tops`` that ``answer`` does not hold, or nothing (#556, #1275).
+def _missing(tops: list[str], items: list[dict[str, Any]]) -> set[str]:
+    return {*tops} - {node_id for item in items for node_id in _held_ids(item)}
 
-    A group that was passed over is not in any list, so the count comes from the answer.
-    """
-    lost = len({*tops} - {node_id for item in answer for node_id in _held_ids(item)})
-    return [_FUSION_WARNING.format(lost)] if lost else []
+
+def _fusion_line(tops: list[str], answer: list[dict[str, Any]], passed_over: Set[str] = frozenset()) -> list[str]:
+    """The warning about the ``tops`` that ``answer`` does not hold, or nothing (#556, #1275)."""
+    if not (lost := _missing(tops, answer)):
+        return []
+    return [_FUSION_WARNING.format(len(lost)) + ("" if lost & passed_over else _LARGER_LIMIT)]
 
 
 @observed("reserve")
