@@ -35,12 +35,6 @@ _SCOPES = [["pa"], ["pa", "pb"], ["pb"]]
 _SECRET = "secret"
 
 
-@pytest.fixture(autouse=True)
-def _no_latency_warning(monkeypatch):
-    """Keep wall-clock time out of the warning comparisons."""
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-
-
 def _rows(rng: random.Random, packs: list[str], n: int, prefix: str) -> list[tuple]:
     weights = [1.0 / (r + 1) ** 1.1 for r in range(len(_WORDS))]
     out = []

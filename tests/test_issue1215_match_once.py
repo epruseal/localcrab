@@ -38,7 +38,6 @@ _VERSION = SimpleNamespace(
 
 @pytest.fixture(autouse=True)
 def _settings(monkeypatch):
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
     monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
     monkeypatch.delenv("OPENCRAB_BM25_PRUNE", raising=False)
     monkeypatch.delenv(cmod.SWITCH, raising=False)

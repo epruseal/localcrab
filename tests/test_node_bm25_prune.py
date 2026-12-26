@@ -30,12 +30,6 @@ pytestmark = pytest.mark.skipif(
 FALLBACK = "pruned search fell back"
 
 
-@pytest.fixture(autouse=True)
-def _no_latency_warning(monkeypatch):
-    """Keep wall-clock time out of the `warnings == []` assertions of this file."""
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-
-
 @pytest.fixture
 def forced(monkeypatch):
     monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
