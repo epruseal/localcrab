@@ -746,7 +746,7 @@ def test_first_version_written_between_resolution_and_legs_is_not_returned(env):
     """표식이 거짓으로 정해진 뒤 레그 전에 쓴 첫 판본의 개정본 행이 결과에 없다."""
     for i in range(2):
         env.seed_node(f"plain:{i}", props={"summary": f"omega plain {i}"})
-    real = env.hybrid._vector_search
+    real = env.hybrid._bm25_search_with_warnings
     written: dict = {}
 
     def inject(*a, **k):
@@ -755,11 +755,11 @@ def test_first_version_written_between_resolution_and_legs_is_not_returned(env):
             written["cid"] = out["items"][0]["content_id"]
         return real(*a, **k)
 
-    env.hybrid._vector_search = inject
+    env.hybrid._bm25_search_with_warnings = inject
     resp = env.query("zz-near omega", limit=10)
     assert written and "error" not in resp
     assert not any(str(i["node_id"]).startswith("vrev:") for i in resp["results"])
-    env.hybrid._vector_search = real
+    env.hybrid._bm25_search_with_warnings = real
     assert written["cid"] in {i["node_id"] for i in env.query("zz-near omega", limit=10)["results"]}
 
 
@@ -788,6 +788,27 @@ def test_epoch_change_after_resolution_fails_every_leg(env, leg):
             scope.expand([ids["cur"]], packs=[PACK], spaces=None, limit=3)
         else:
             scope.blocks([ids["cur"]])
+
+
+def test_epoch_change_before_a_failed_vector_search_fails_the_whole_query(env, monkeypatch):
+    """낱말 검색이 먼저 읽고(#1254), 그 뒤에 기록선이 바뀌고, 의미 검색은 임베딩이 없어 아무것도 읽지 못한다."""
+    crowded(env)
+    env.seed_node("plain:kappa", props={"summary": "kappa plain words"})
+
+    def no_embedding(texts):
+        raise RuntimeError("no embedding server")
+
+    monkeypatch.setattr(env.vec, "_ef", no_embedding)
+    assert [r["node_id"] for r in env.query("kappa", limit=5)["results"]] == ["plain:kappa"]
+    real = env.hybrid._vector_search
+
+    def rotate_then_search(*a, **k):
+        _rotate(env)
+        return real(*a, **k)
+
+    monkeypatch.setattr(env.hybrid, "_vector_search", rotate_then_search)
+    resp = env.query("kappa", limit=5)
+    assert resp.get("error") == "epoch_mismatch", resp
 
 
 def test_epoch_change_fails_the_whole_query(env, monkeypatch):

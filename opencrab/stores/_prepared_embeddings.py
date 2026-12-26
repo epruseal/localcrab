@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 from array import array
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -25,6 +26,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any
+
+from opencrab.stores.resilient_embedding import _record_backend, fallback_trace, question
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +62,37 @@ class _Table:
     max_bytes: int | None = None
     size: int = 0
     failed: int = 0
+    # 다른 스레드가 만드는 중인 벡터다(``start``). 한 번만 꺼낸다.
+    coming: dict[tuple[int, int, str], _Coming] = field(default_factory=dict)
     # 적재 안의 쓰기 하나가 여는 작은 표가 먼저 찾아볼 적재의 표다.
     load: _Table | None = None
+
+
+class _Coming(threading.Thread):
+    """질문을 임베딩하는 스레드(#1254). 질의가 답을 버려도 프로세스의 끝을 막지 않게 데몬이다."""
+
+    def __init__(self, store: Any, text: str) -> None:
+        super().__init__(name="query-embedding", daemon=True)
+        self._make = lambda: store._embed([text])
+        self._made: list[list[float]] = []
+        self._failure: BaseException | None = None
+        self._from_fallback = False
+
+    def run(self) -> None:
+        # 새 스레드는 빈 문맥에서 시작한다. 그래서 여기의 ``embed``는 부른 쪽의 표를 보지 않고 새로 만든다.
+        try:
+            with question(), fallback_trace() as trace:
+                self._made = self._make()
+            self._from_fallback = trace.last_from_fallback
+        except BaseException as exc:  # noqa: BLE001 -- 기다리는 스레드가 올린다.
+            self._failure = exc
+
+    def result(self) -> list[list[float]]:
+        self.join()
+        if self._failure is not None:
+            raise self._failure
+        _record_backend(self._from_fallback)  # 기록은 스레드마다 따로다(#709).
+        return self._made
 
 
 _current: ContextVar[_Table | None] = ContextVar("prepared_embeddings", default=None)
@@ -95,8 +127,10 @@ def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[fl
     if missing:
         if table.locked:
             table.inside[STATE_CHANGED if table.changed else table.reason] += len(missing)
+        coming = table.coming.pop(missing[0], None) if len(missing) == 1 else None
         try:
-            made = [array("d", vector) for vector in make([text for *_, text in missing])]
+            made = [array("d", vector) for vector in (
+                make([text for *_, text in missing]) if coming is None else coming.result())]
         except Exception as exc:
             if table.preparing and table.max_bytes is not None:
                 table.failed += len(missing)
@@ -116,6 +150,25 @@ def ready(store: Any, text: str) -> bool:
     """열린 표에 이 글의 벡터가 있는가. 있으면 쓰기가 임베딩 서버를 부르지 않는다."""
     table = _current.get()
     return table is not None and _key(store, text) in table.vectors
+
+
+def start(store: Any, text: str) -> None:
+    """이 질문의 임베딩을 다른 스레드에서 먼저 부른다(#1254). 열린 표에서 이 글을 처음 찾는 ``embed``가 기다려서 쓴다.
+
+    첫 요청을 앞당길 뿐이다. 요청의 수와, 실패한 뒤에 다시 부르는 규칙은 같다. ``embed``가 표의 벡터나 실패로 답할 글은
+    부르지 않는다. 스레드는 임베딩 함수만 부르고 저장소의 연결을 쓰지 않는다.
+    """
+    table = _current.get()
+    if table is None or not table.retry:  # 표는 질의(``reused``)가 연 것이어야 한다.
+        return
+    if not hasattr(type(store), "_embed") or not getattr(store, "available", False):
+        return
+    key = _key(store, text)
+    if key in table.coming or (key in table.vectors and not table.renew):
+        return
+    coming = _Coming(store, text)
+    coming.start()
+    table.coming[key] = coming
 
 
 def known(store: Any, text: str) -> list[float] | None:
@@ -222,7 +275,7 @@ def reused(*, renew: bool = False) -> Iterator[Callable[[], None]]:
     def embed_no_more() -> None:
         table.retry = False
 
-    with _open(table):
+    with _open(table), question():
         yield embed_no_more
 
 

@@ -1593,6 +1593,8 @@ class HybridQuery:
         asks_model = use_rerank and self._rerank_server is not None and limit >= 1
         # Both searches of a query that joins use one embedding. Any query keeps it for the similarity (#1258).
         with _prepared_embeddings.reused(renew=not joins) as embed_no_more:
+            if pack_ids:  # The word legs run while the server answers (#1254).
+                _prepared_embeddings.start(self._vector, question)
             found = wide = search(pack_ids)
             chosen = _vote(found.items) if prefer_pack else None
             if joins:
@@ -1691,8 +1693,38 @@ class HybridQuery:
         # that was not asked for, or that the store does not have, is in neither count.
         searched = failed = 0
 
-        # --- Stage 1: Vector similarity search ---
-        # #709: every vector store embeds the question in this thread, so the
+        # #1254: the two word legs run first, while the embedding server answers. They need no
+        # result of the vector leg. The merge and the warnings keep the order vector, BM25, FTS.
+        word_warnings: list[str] = []
+        # --- Stage 1: BM25 keyword search ---
+        bm25_hits: list[dict[str, Any]] = []
+        if use_bm25 and self._doc_store is not None:
+            bm25_hits, bm25_warnings = self._bm25_search_with_warnings(
+                question, spaces, profile.bm25_limit,
+                pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
+            )
+            word_warnings.extend(bm25_warnings)
+            if _leg_failure.bm25_failure(bm25_warnings):
+                failed += 1
+            else:
+                searched += 1
+
+        # --- Stage 1b: FTS5 keyword search over doc bodies (capability-gated) ---
+        fts_hits: list[dict[str, Any]] = []
+        if use_fts:
+            try:
+                fts_hits = self._fts_search(
+                    question, spaces, profile.bm25_limit,
+                    pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
+                )
+                searched += bool(getattr(self._doc_store, "supports_keyword", False))
+            except LegFailedError as exc:
+                word_warnings.append(exc.warning)
+                failed += 1
+
+        # --- Stage 2: Vector similarity search ---
+        # #709: the store asks for the vector of the question in this thread, and a vector that
+        # another thread made (#1254) is recorded here when the store takes it. So the
         # thread-local trace sees which backend made the query vector. The
         # vector leg retries only after a failed store call, so when it returns
         # hits, the last successful embedding is the one behind them. Without
@@ -1711,6 +1743,9 @@ class HybridQuery:
             except LegFailedError as exc:
                 warnings.append(exc.warning)
                 failed += 1
+                if version is not None:
+                    # The word legs read before the wait, and this leg read nothing (#1254).
+                    version.check_epoch_now()
         if vector_hits and embed_trace.last_from_fallback:
             warnings.append(_EMBED_FALLBACK_WARNING)
         if vector_hits:
@@ -1729,40 +1764,15 @@ class HybridQuery:
                     item[_NODE_DOCUMENT] = True
             result_lists.append(_tag_fold_bodies(vector_items))
 
-        # --- Stage 2: BM25 keyword search ---
-        bm25_hits: list[dict[str, Any]] = []
-        if use_bm25 and self._doc_store is not None:
-            bm25_hits, bm25_warnings = self._bm25_search_with_warnings(
-                question, spaces, profile.bm25_limit,
-                pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
-            )
-            warnings.extend(bm25_warnings)
-            if _leg_failure.bm25_failure(bm25_warnings):
-                failed += 1
-            else:
-                searched += 1
-            if bm25_hits:
-                result_lists.append(bm25_hits)
-
-        # --- Stage 2b: FTS5 keyword search over doc bodies (capability-gated) ---
-        fts_hits: list[dict[str, Any]] = []
-        if use_fts:
-            try:
-                fts_hits = self._fts_search(
-                    question, spaces, profile.bm25_limit,
-                    pack_ids=pack_ids, include_unpackaged=include_unpackaged, **vkw,
-                )
-                searched += bool(getattr(self._doc_store, "supports_keyword", False))
-            except LegFailedError as exc:
-                warnings.append(exc.warning)
-                failed += 1
-            if fts_hits:
-                fts_hits = [
-                    _add_provenance(hit, source_rows, hit.get("source_id"), proof_packs)
-                    for hit in fts_hits
-                ]
-                result_lists.append(_tag_fold_bodies(fts_hits))
-
+        if bm25_hits:
+            result_lists.append(bm25_hits)
+        if fts_hits:
+            fts_hits = [
+                _add_provenance(hit, source_rows, hit.get("source_id"), proof_packs)
+                for hit in fts_hits
+            ]
+            result_lists.append(_tag_fold_bodies(fts_hits))
+        warnings += word_warnings
         if failed and not searched:
             raise ReadError(_leg_failure.SEARCH_FAILED, _leg_failure.SEARCH_FAILED_DETAIL)
 

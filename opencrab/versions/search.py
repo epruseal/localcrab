@@ -243,6 +243,12 @@ class VersionScope:
         if row is None or str(row[0]) != self.epoch:
             raise VersionEpochMismatchError()
 
+    def check_epoch_now(self) -> None:
+        """새 스냅숏에서 기록선을 비교한다. 앞서 읽은 결과를 그 뒤의 읽기 없이 쓰려는 호출자의 것이다(#1254)."""
+        if self.present:
+            with self._snapshot_reader():
+                pass
+
     @contextlib.contextmanager
     def pg_snapshot(self) -> Iterator[Any]:
         """PostgreSQL 레그의 읽기 스냅숏(13절). 기록선을 확인한 연결을 낸다. 레그 질의는 이 연결에서 돈다."""

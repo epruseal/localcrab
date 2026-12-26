@@ -139,6 +139,20 @@ def bm25_leg_budget():
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _no_second_embedding_server():
+    """답이 늦어서 다음 임베딩 서버에도 묻는 일이 없게 한다(#1254).
+
+    그 시간은 벽시계만 따른다. 실행기가 밀리면 요청의 수를 세는 시험이 드물게 갈린다. 이 동작을 보는 시험
+    (``tests/test_issue1254_slow_embedding_server.py``)은 시간을 스스로 정한다. 하위 프로세스에는 닿지 않는다.
+    """
+    from opencrab.stores import resilient_embedding
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(resilient_embedding, "_ASK_NEXT_AFTER", 60.0)
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _pg_extensions_in_public(_pg_test_db_tripwire):
     """PostgreSQL 확장을 첫 시험 전에 public 스키마에 설치한다.
 
