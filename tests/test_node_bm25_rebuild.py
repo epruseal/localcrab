@@ -1,6 +1,7 @@
 """#942: 단일 SQLite의 노드 BM25 색인을 한 트랜잭션에서 다시 만든다."""
 from __future__ import annotations
 
+import gc
 import json
 import os
 import signal
@@ -491,6 +492,7 @@ def test_index_commands_close_their_store(path, tmp_path, monkeypatch, single, a
                 pass  # 목록을 읽는 동안 닫힌 번호
         return sorted(name for name in names if name.startswith(str(tmp_path)))
 
+    gc.collect()  # 준비가 닫지 않은 연결이 명령이 도는 동안 닫히면 아래 비교가 갈린다.
     before = opened()
     for _ in range(2):
         assert _run("packs", "bm25-index", *args).exit_code == code

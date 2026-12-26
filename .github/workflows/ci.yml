@@ -18,6 +18,10 @@ env:
   # 모으는 시험의 목록이 이 값에 따라 달라지므로 모든 작업이 같은 값을 쓴다.
   OPENCRAB_PG_TEST_URL: postgresql://opencrab:opencrab@localhost:5432/opencrab_test
   OPENCRAB_ISSUE80_SERVICE_APPLY: "1"
+  # PR은 커버리지 측정이 빠른 3.13(sys.monitoring)으로, main은 지원하는 가장 낮은 판으로 전체를 돌린다(#1259).
+  # PR에서는 suite-list가 3.11로 모든 시험과 제품 모듈을 import한다.
+  PYTHON: ${{ github.event_name == 'push' && '3.11' || '3.13' }}
+  COVERAGE_CORE: ${{ github.event_name == 'push' && 'ctrace' || 'sysmon' }}
 
 jobs:
   test:
@@ -40,9 +44,9 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U opencrab -d opencrab_test"
-          --health-interval 10s
+          --health-interval 2s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 30
 
     steps:
       - uses: actions/checkout@v4
@@ -51,6 +55,8 @@ jobs:
           fetch-depth: 0
 
       - uses: ./.github/actions/locked-env
+        with:
+          python-version: ${{ env.PYTHON }}
 
       - name: Test
         env:
@@ -128,6 +134,8 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: ./.github/actions/locked-env
+        with:
+          python-version: ${{ env.PYTHON }}
 
       - uses: actions/download-artifact@v4
         with:
