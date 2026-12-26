@@ -171,8 +171,8 @@ def start(store: Any, text: str) -> None:
     key = _key(store, text)
     if key in table.coming or (key in table.vectors and not table.renew):
         return
-    coming = _Coming(store, text)
     try:
+        coming = _Coming(store, text)
         coming.start()
     except RuntimeError:  # 스레드를 더 만들 수 없다. ``embed``가 부른 자리에서 만든다.
         return

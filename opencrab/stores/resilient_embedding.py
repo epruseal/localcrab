@@ -47,7 +47,6 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
 """
 
 import logging
-import math
 import os
 import queue
 import threading
@@ -304,8 +303,8 @@ class ResilientEmbeddingFunction:
         self._unhealthy_until: list[float] = [0.0] * len(self._primaries)
         # primary 별 연속 실패 횟수(성공하면 0). 건너뜀 간격 계산에 쓴다.
         self._failures: list[int] = [0] * len(self._primaries)
-        # primary 별 마지막으로 센 실패의 시각(#1254).
-        self._failed_at: list[float] = [-math.inf] * len(self._primaries)
+        # primary 별로 지금까지 센 실패의 수. 성공해도 줄지 않는다. 함께 기다린 요청들의 실패를 가린다(#1254).
+        self._outages: list[int] = [0] * len(self._primaries)
         # primary 별 마지막 실패가 응답의 거부였으면 그 문장(#1233). 그 밖에는 빈 글이다. 폴백까지 온 호출만 읽고,
         # 그때 모든 primary 의 마지막 시도는 실패다. 그래서 성공이 지우지 않는다. 지우면 함께 도는 호출이 까닭을 잃는다.
         self._refused: list[str] = [""] * len(self._primaries)
@@ -400,7 +399,8 @@ class ResilientEmbeddingFunction:
 
     def _try(self, index: int, input: list[str]) -> list[list[float]] | None:
         """primary 하나를 부른다. 실패하면 기록하고 건너뛰게 한 뒤 None 이다."""
-        sent = self._clock()
+        with self._state_lock:
+            outage = self._outages[index]
         try:
             out = self._primaries[index](input)
         except Exception as exc:
@@ -411,7 +411,7 @@ class ResilientEmbeddingFunction:
             )
             for usage in self._usages:
                 usage.primary_failed()
-            self._mark_unhealthy(index, str(exc) if isinstance(exc, EmbeddingAnswerError) else "", sent)
+            self._mark_unhealthy(index, str(exc) if isinstance(exc, EmbeddingAnswerError) else "", outage)
             return None
         with self._state_lock:
             self._failures[index] = 0
@@ -452,11 +452,14 @@ class ResilientEmbeddingFunction:
             except RuntimeError:  # 스레드를 더 만들 수 없다. 여기서 묻는다.
                 ask(i)
             waiting += 1
+            timeout = _ASK_NEXT_AFTER
             with suppress(queue.Empty):
-                out = take(_ASK_NEXT_AFTER)
-                waiting -= 1
-                if out is not None:
-                    return out
+                while waiting:
+                    out = take(timeout)
+                    waiting -= 1
+                    if out is not None:
+                        return out
+                    timeout = 0  # 실패 뒤에는 이미 와 있는 답만 보고 바로 다음에 묻는다.
         for _ in range(waiting):
             if (out := take()) is not None:
                 return out
@@ -519,24 +522,23 @@ class ResilientEmbeddingFunction:
                 and self._clock() < self._unhealthy_until[index] + _FAILURE_MEMORY_SECONDS
             )
 
-    def _mark_unhealthy(self, index: int, refused: str, sent: float) -> None:
+    def _mark_unhealthy(self, index: int, refused: str, outage: int) -> None:
         """연속 실패 횟수를 올리고 건너뜀 기한을 정한다. 간격은 health_ttl 에서
         시작해 실패마다 두 배가 되며 max(max_backoff, health_ttl) 에서 멈춘다.
         지수는 20 에서 자른다(큰 횟수에서 부동소수 넘침 방지).
 
-        마지막으로 센 실패보다 먼저 보낸(``sent``) 요청은 다시 세지 않는다. 서버가 멈추면 질문 여럿이 그 답을 함께
-        기다리다 차례로 실패한다. 장애는 하나다(#1254)."""
+        ``outage`` 는 요청을 보낼 때 읽은 ``_outages`` 다. 그 뒤에 다른 요청의 실패를 이미 셌으면 다시 세지 않는다. 서버가
+        멈추면 질문 여럿이 그 답을 함께 기다리다 차례로 실패한다. 장애는 하나다(#1254)."""
         with self._state_lock:
             self._refused[index] = refused
-            now = self._clock()
-            if sent < self._failed_at[index]:
+            if outage != self._outages[index]:
                 return
-            self._failed_at[index] = now
+            self._outages[index] += 1
             self._failures[index] += 1
             failures = self._failures[index]
             cap = max(self._max_backoff, self._health_ttl)
             interval = min(self._health_ttl * 2 ** min(failures - 1, 20), cap)
-            self._unhealthy_until[index] = now + interval
+            self._unhealthy_until[index] = self._clock() + interval
         logger.info(
             "primary(%s) 를 %.0fs 동안 건너뜀 (연속 실패 %d회)",
             _label(index),

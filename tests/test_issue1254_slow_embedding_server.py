@@ -180,7 +180,7 @@ def test_the_fallback_answers_only_after_both_slow_servers_fail(ask_soon, sooner
 def test_a_skipped_server_is_not_asked_when_the_first_is_slow(ask_soon):
     first, second, third = _Server(1), _Server(2), _Server(3)
     chain = ResilientEmbeddingFunction([first, second, third], _Server(4))
-    chain._mark_unhealthy(1, "", chain._clock())
+    chain._mark_unhealthy(1, "", 0)
     first.hold()
     assert _ask(chain, "질문") == [[3, 0.0]] and second.calls == []
     first.free.set()
@@ -191,7 +191,7 @@ def test_a_retry_past_the_budget_keeps_its_turn_for_the_next_call(ask_soon):
     """예산을 넘긴 재시도 대상은 이번에 묻지 않고, 다음 호출의 첫 차례다(#581)."""
     first, second, third = _Server(1).hold(), _Server(2), _Server(3)
     chain = ResilientEmbeddingFunction([first, second, third], _Server(4), health_ttl=0, attempt_budget=0.001)
-    chain._mark_unhealthy(1, "", chain._clock())
+    chain._mark_unhealthy(1, "", 0)
     assert _ask(chain, "질문") == [[3, 0.0]] and second.calls == []
     ask_soon()
     assert _ask(chain, "다음") == [[2, 0.0]] and len(first.calls) == 1
@@ -199,10 +199,11 @@ def test_a_retry_past_the_budget_keeps_its_turn_for_the_next_call(ask_soon):
     _settle()
 
 
-def test_questions_that_waited_for_one_outage_count_it_once(ask_soon):
+@pytest.mark.parametrize("clock", [time.monotonic, lambda: 100.0], ids=["running clock", "stopped clock"])
+def test_questions_that_waited_for_one_outage_count_it_once(ask_soon, clock):
     """질문 셋이 멈춘 서버를 함께 기다리다 실패해도 장애는 하나다. 그 뒤에 보낸 요청의 실패는 더 센다."""
     first, second = _Server(1, fail=True).hold(), _Server(2)
-    chain = ResilientEmbeddingFunction([first, second], _Server(3), max_backoff=15.0)
+    chain = ResilientEmbeddingFunction([first, second], _Server(3), clock=clock)
     for text in ("하나", "둘", "셋"):
         assert _ask(chain, text) == [[2, 0.0]]
     first.free.set()
@@ -234,6 +235,29 @@ def test_a_question_is_asked_without_a_new_thread(ask_soon, monkeypatch, refused
     chain = ResilientEmbeddingFunction([first, second], _Server(3))
     assert _ask(chain, "질문") == [[1, 0.0]]
     assert len(first.calls) == 1 and len(second.calls) == refused - 1 and _counts(chain)[2] == 0
+
+
+def test_an_answer_that_is_here_ends_the_asking(ask_soon, monkeypatch):
+    """둘째를 부른 스레드에서 묻는 동안 첫째의 실패와 둘째의 성공이 함께 왔다. 셋째에는 묻지 않는다."""
+    start, started = threading.Thread.start, []
+
+    def only_the_first(self: threading.Thread) -> None:
+        if self.name == "embedding-primary":
+            started.append(self)
+            if len(started) > 1:
+                raise RuntimeError("can't start new thread")
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", only_the_first)
+    first, third = _Server(1, fail=True).hold(), _Server(3)
+
+    def second(input: list[str]) -> list[list[float]]:
+        first.free.set()
+        _settle()
+        return [[2, 0.0]]
+
+    chain = ResilientEmbeddingFunction([first, second, third], _Server(4))
+    assert _ask(chain, "질문") == [[2, 0.0]] and third.calls == [] and _counts(chain) == (1, 1, 0)
 
 
 def test_a_cancellation_reaches_the_caller(ask_soon):
@@ -278,7 +302,7 @@ def test_a_late_success_ends_the_failure_of_another_request(ask_soon):
     first, second = _Server(1).hold(), _Server(2)
     chain = ResilientEmbeddingFunction([first, second], _Server(3))
     assert _ask(chain, "하나") == [[2, 0.0]]
-    chain._mark_unhealthy(0, "", chain._clock())
+    chain._mark_unhealthy(0, "", 0)
     assert chain._failures == [1, 0] and chain._unhealthy_until[0] > 0
     first.free.set()
     _settle()
@@ -516,7 +540,8 @@ def test_the_early_request_gives_its_vector_only_to_the_waiting_query(env):
 
 
 @needs_fts
-def test_a_query_without_a_new_thread_answers_the_same(env, monkeypatch):
+@pytest.mark.parametrize("at", ["make", "start"])
+def test_a_query_without_a_new_thread_answers_the_same(env, monkeypatch, at):
     expected, start = _shape(env.ask()), threading.Thread.start
 
     def refused(self: threading.Thread) -> None:
@@ -524,7 +549,10 @@ def test_a_query_without_a_new_thread_answers_the_same(env, monkeypatch):
             raise RuntimeError("can't start new thread")
         start(self)
 
-    monkeypatch.setattr(threading.Thread, "start", refused)
+    if at == "make":  # 데몬 스레드를 금한 하위 인터프리터는 만들 때 거부한다
+        monkeypatch.setattr(_prepared_embeddings, "_Coming", _raises(RuntimeError("daemon threads are disabled")))
+    else:
+        monkeypatch.setattr(threading.Thread, "start", refused)
     assert _shape(env.ask()) == expected and env.embed.asked == {QUESTION: 1}
 
 
