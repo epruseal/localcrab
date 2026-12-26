@@ -25,7 +25,6 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
 from typing import Any
@@ -46,7 +45,7 @@ from opencrab.ontology.builder import node_vector_metadata
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.rerank_server import RerankFailedError, RerankServer
-from opencrab.ontology.reranker import _RRF_K
+from opencrab.ontology.reranker import _RRF_K, mix_similarity
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RARE_NAME, query_terms, tokenize
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
@@ -374,6 +373,19 @@ def _merge_keys(version: Any, hits: list[dict[str, Any]]) -> Any:
         return lambda h: h.get("node_id")
     content = version.content_ids(h.get("source_id") for h in hits)
     return lambda h: version.merge_key(h.get("source_id"), h.get("node_id"), content)
+
+
+def _vector_row_node(version: Any, rows: list[dict[str, Any]]) -> Callable[[dict[str, Any]], str | None]:
+    """The node id that a row of the vector store stands for, for the rows of one read."""
+    key = _merge_keys(version, [{"source_id": row.get("id")} for row in rows] if version is not None else [])
+
+    def node_of(row: dict[str, Any]) -> str | None:
+        node_id = (row.get("metadata") or {}).get("node_id")
+        if version is None:
+            return node_id or row.get("id")
+        return key({"source_id": row.get("id"), "node_id": node_id})
+
+    return node_of
 
 
 def _vector_request_size(limit: int, *, overfetch: bool) -> int:
@@ -1513,7 +1525,8 @@ class HybridQuery:
         use_bm25:
             Include BM25 keyword results in the merge (default True).
         use_rerank:
-            Apply RRF + BM25 cross-score reranking (default True). With a
+            Apply RRF + BM25 cross-score reranking and mix in the similarity
+            to the question (#1258). The default is True. With a
             ``rerank_server`` the server then reads the first results and
             half of the rank comes from it (#663, docs/issue-663-rerank.md).
         canonical_ids:
@@ -1578,7 +1591,8 @@ class HybridQuery:
         )
         width = max(limit, _MODEL_READS)
         asks_model = use_rerank and self._rerank_server is not None and limit >= 1
-        with _prepared_embeddings.reused() if joins else nullcontext() as embed_no_more:
+        # Both searches of a query that joins use one embedding. Any query keeps it for the similarity (#1258).
+        with _prepared_embeddings.reused(renew=not joins) as embed_no_more:
             found = wide = search(pack_ids)
             chosen = _vote(found.items) if prefer_pack else None
             if joins:
@@ -1684,6 +1698,7 @@ class HybridQuery:
         # hits, the last successful embedding is the one behind them. Without
         # hits there are no vector scores, so there is nothing to warn about.
         vector_hits: list[QueryResult] = []
+        vector_searched = False
         with fallback_trace() as embed_trace:
             try:
                 vector_hits = self._vector_search(
@@ -1691,6 +1706,7 @@ class HybridQuery:
                     pack_ids=pack_ids, include_unpackaged=include_unpackaged,
                     warnings=warnings, **vkw,
                 )
+                vector_searched = True
                 searched += 1
             except LegFailedError as exc:
                 warnings.append(exc.warning)
@@ -1776,6 +1792,10 @@ class HybridQuery:
             # #482: no cut here. The rerank cap applies after the fold
             # below, so it counts folded results.
             merged = reranker.rerank(question, result_lists, top_k=None)
+            if vector_searched:
+                merged = mix_similarity(merged, self._similarities(
+                    question, merged, vector_hits, fts_hits, pack_ids=pack_ids, spaces=spaces, version=version,
+                ))
             rerank_cap: int | None = profile.rerank_limit
         else:
             rerank_cap = None
@@ -2626,7 +2646,7 @@ class HybridQuery:
                 retried = True
                 effective_pack_filter = list(pack_ids) if pack_ids else None
 
-            key = _merge_keys(version, [{"source_id": h.get("id")} for h in hits] if version is not None else [])
+            node_of = _vector_row_node(version, hits)
             results: list[QueryResult] = []
             for hit in hits:
                 meta = hit.get("metadata") or {}
@@ -2651,8 +2671,7 @@ class HybridQuery:
                 results.append(
                     QueryResult(
                         source="vector",
-                        node_id=(key({"source_id": hit.get("id"), "node_id": meta.get("node_id")})
-                                 if version is not None else meta.get("node_id") or hit.get("id")),
+                        node_id=node_of(hit),
                         score=score,
                         text=hit.get("document"),
                         metadata=meta,
@@ -2672,6 +2691,59 @@ class HybridQuery:
         except Exception as exc:
             logger.warning("Vector search error: %s", exc)
             raise LegFailedError(_leg_failure.VECTOR_FAILED) from None
+
+    @observed("query.similarity")
+    def _similarities(
+        self,
+        question: str,
+        items: list[dict[str, Any]],
+        vector_hits: list[QueryResult],
+        fts_hits: list[dict[str, Any]],
+        *,
+        pack_ids: list[str],
+        spaces: list[str] | None,
+        version: Any,
+    ) -> dict[str, float]:
+        """The cosine similarity of each candidate to the question, by node id (#1258).
+
+        A hit of the vector leg keeps the score that it has. For the others the store reads the row
+        with the id of the node and the source rows that the FTS leg found. Such a row counts only
+        when the vector leg could have given it for this candidate: it stands for this node, its
+        pack is the pack of the candidate, and it is in ``spaces``. The legs judged the candidate
+        itself, so a row of a revision needs no other test. The nearest row counts. A candidate
+        without such a row is not in the answer. The answer is empty, and the ranking then stays as
+        it is, when the store cannot read the rows or the read fails. This embeds nothing: it uses
+        the vector that the vector leg asked for.
+        """
+        read = getattr(self._vector, "distances_of", None)
+        vector = _prepared_embeddings.known(self._vector, question) if callable(read) else None
+        if vector is None:
+            return {}
+        found: dict[str, float] = {}
+        for hit in vector_hits:
+            if hit.node_id:
+                found[hit.node_id] = max(found.get(hit.node_id, 0.0), hit.score)
+        packs = {node_id: scope_pack_id(item) for item in items if (node_id := item["node_id"]) not in found}
+        wanted = {*packs, *(hit["source_id"] for hit in fts_hits if hit.get("source_id") and hit.get("node_id") in packs)}
+        if not wanted:
+            return found
+        try:
+            rows = read(vector, sorted(wanted), pack_ids, version=version)
+            node_of = _vector_row_node(version, rows)
+        except _ENDS_THE_QUERY:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- the ranking without the similarity is an answer
+            logger.warning("The similarity of the candidates could not be read: %s", type(exc).__name__)
+            return {}
+        for row in rows:
+            node_id, metadata = node_of(row), row["metadata"]
+            if node_id not in packs or scope_pack_id(row) != packs[node_id]:
+                continue
+            if spaces and metadata.get("space") not in spaces and not (version is not None and is_revision(row["id"])):
+                continue
+            # As the vector leg converts a distance.
+            found[node_id] = max(found.get(node_id, 0.0), 1.0 - row["distance"])
+        return found
 
     @observed("query.graph")
     def _graph_expand(

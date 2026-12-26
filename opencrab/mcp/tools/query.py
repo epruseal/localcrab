@@ -322,7 +322,7 @@ def ontology_query(
     use_bm25:
         Include BM25 keyword results (default True).
     use_rerank:
-        Apply RRF + BM25 cross-score reranking (default True).
+        Apply RRF + BM25 cross-score reranking and mix in the similarity to the question (default True).
     pack_ids:
         Optional list of pack_ids to scope retrieval. Takes precedence over
         auto_pack.

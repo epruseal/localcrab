@@ -11,6 +11,8 @@ Approach:
   - BM25 cross-score: when the original query text is available, additionally
     scores each result's text against the query using in-memory BM25.
   - Final score = alpha * rrf_score + (1-alpha) * bm25_cross_score
+  - Similarity (#1258): ``mix_similarity`` then takes the mean of that score and
+    the cosine similarity of each result to the question.
 
 RRF constant k=60 (standard, prevents high-rank docs dominating).
 """
@@ -19,6 +21,8 @@ from __future__ import annotations
 
 import logging
 from collections import Counter, defaultdict
+from collections.abc import Mapping
+from statistics import median
 from typing import Any
 
 from opencrab.common.provenance import text_properties
@@ -35,6 +39,9 @@ _RRF_K = 60
 _ALPHA = 0.7   # weight for RRF vs BM25 cross-score
 _K1 = 1.5
 _B = 0.75
+# #1257: the cross score reads only this many first characters of a text. The time to tokenise
+# follows the length, and the texts of a query have no limit. The answer keeps the whole text.
+_CROSS_CHARS = 4000
 
 
 _SOURCE_WEIGHTS = {
@@ -205,7 +212,8 @@ class Reranker:
             in score order (#482: the query pipeline applies its cap after
             the duplicate-body fold).
         use_bm25_cross:
-            If True, supplement RRF with a BM25 cross-score over result texts.
+            If True, supplement RRF with a BM25 cross-score over the first
+            ``_CROSS_CHARS`` characters of the result texts.
 
         Returns
         -------
@@ -246,7 +254,7 @@ class Reranker:
 
         if use_bm25_cross and q_tokens:
             doc_texts = {
-                nid: _tokenize(item.get("text") or "")
+                nid: _tokenize((item.get("text") or "")[:_CROSS_CHARS])
                 for nid, item in all_results.items()
             }
             avg_dl = sum(len(t) for t in doc_texts.values()) / max(len(doc_texts), 1)
@@ -283,3 +291,20 @@ class Reranker:
             output.append(item)
 
         return output
+
+
+def mix_similarity(items: list[dict[str, Any]], similarity: Mapping[str, float]) -> list[dict[str, Any]]:
+    """Rank the results of ``Reranker.rerank`` again by the mean of their score and their similarity (#1258).
+
+    The ranks of the legs do not tell a result that the vector search nearly found from one that
+    is far from the question. ``similarity`` is the cosine similarity to the question by
+    ``node_id``. A result without one counts as one in the middle: it gets the median of the others.
+    Equal means keep their order. Without any similarity the items come back as they are.
+    """
+    known = [similarity[item["node_id"]] for item in items if item["node_id"] in similarity]
+    if not known:
+        return items
+    middle = median(known)
+    mixed = [((item["rerank_score"] + similarity.get(item["node_id"], middle)) / 2, item) for item in items]
+    mixed.sort(key=lambda pair: pair[0], reverse=True)
+    return [{**item, "rerank_score": round(score, 4)} for score, item in mixed]
