@@ -734,6 +734,11 @@ def _vote(items: list[dict[str, Any]]) -> dict[str, Any] | None:
     return {"pack_id": best, "score": round(votes[best] / sum(votes.values()), 4)}
 
 
+def _join_arrivals(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The interpretations of ``first``, then those that only ``second`` has."""
+    return [*first, *(each for each in second if each not in first)]
+
+
 @observed("take_turns")
 def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None) -> _Found:
     """Join the ranking over all packs and the ranking in the preferred pack (#1205).
@@ -746,6 +751,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
     and never above the score before it. The first hits of the BM25 and FTS legs over all packs
     that hold a rare name stay in the answer (#1218): they can be in the second half of the
     ranking, because the other words of the question are common. They take the last places.
+    A node keeps the arrivals of both searches (#1249): the second one can reach it from more anchors.
     An empty ``own`` gives the first ranking, cut at ``limit`` by the same rule (#1238).
     ``width`` above ``limit`` gives more results after the same first ones (#663).
     Contract: docs/ARCHITECTURE.md, "앞세운 팩".
@@ -762,7 +768,8 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
     # A line of the second search alone does not speak of all the results.
     only_own = [f"{_IN_PREFERRED_PACK}{w}" for w in own.warnings if w not in whole.warnings]
     out = _Found([], [w for w in [*whole.warnings, *only_own] if "fusion: " not in w],
-                 arrivals={**own.arrivals, **whole.arrivals}, most=whole.most)
+                 arrivals={node_id: _join_arrivals(whole.arrivals.get(node_id, []), own.arrivals.get(node_id, []))
+                           for node_id in {**whole.arrivals, **own.arrivals}}, most=whole.most)
     taken: set[str] = set()
     top = math.inf
     turns = [(whole, iter(whole.items)), (own, iter(own.items))]
@@ -2268,7 +2275,8 @@ class HybridQuery:
         def stored(node_id: str, pack_id: str, node_type: str) -> tuple[dict[str, Any], str | None] | None:
             """The evidence node of this type in the pack, and the space of the text that a result shows for it.
 
-            The space is None without a text. A source row without a space gives "".
+            The space is None without a text. A source row without a space gives "". A result does not
+            show a source row of a space that the question leaves out (``_with_own_source``).
             """
             node = read_node(node_id) or {}
             if (node.get("space"), node.get("node_type"), node.get("pack_id")) != ("evidence", node_type, pack_id):
@@ -2278,7 +2286,8 @@ class HybridQuery:
             row = _proven_source(source_rows, node_id, proof_packs)
             if row is None or row[0]["pack_id"] != pack_id or not row[1]["text"].strip():
                 return node, None
-            return node, row[1]["metadata"].get("space") or ""
+            space = row[1]["metadata"].get("space") or ""
+            return node, space if not spaces or space in spaces else None
 
         def text_node(node_id: str | None, record_id: str, pack_id: str) -> dict[str, Any] | None:
             node, space = (stored(node_id, pack_id, "TextUnit") if node_id else None) or ({}, None)
@@ -2317,9 +2326,7 @@ class HybridQuery:
                 return item
             text_id = text["node_id"]
             if record_id in found.arrivals:
-                own = found.arrivals.get(text_id, [])
-                found.arrivals[text_id] = [
-                    *found.arrivals[record_id], *(each for each in own if each not in found.arrivals[record_id])]
+                found.arrivals[text_id] = _join_arrivals(found.arrivals[record_id], found.arrivals.get(text_id, []))
             return {
                 **text,
                 **{key: value for key, value in item.items() if key in _PLACE_KEYS},
