@@ -49,7 +49,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Hashable, Iterable, Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -1338,10 +1338,28 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         with self._own_tx(conn):
             return _frank.load_row_map(conn, self._dialect.json_truthy_text("s.metadata", "pack_id"), open_cache)
 
+    def row_map_behind(self) -> Hashable | None:
+        """The present position of the sources when the next source search has no map to repair (#1253).
+
+        That search then builds the whole row map. ``None`` when it has the map or repairs it. A
+        repair that does not agree with the index still ends in a build, and only the search sees
+        that. The position is equal between two calls when no source changed. The call reads some
+        rows by key and changes no cache.
+        """
+        token_source, cache = self._bm25_token, self._fts_scope_cache
+        # The token is None for a closed store and for a file that is not the one this store opened.
+        if cache is None or token_source is None or token_source() is None:
+            return None
+        if not self.supports_keyword or self._conn.in_transaction:
+            return None
+        conn = self._fts_read_conn()
+        with self._own_tx(conn):
+            return _frank.build_position(conn, self._dialect.json_truthy_text("s.metadata", "pack_id"), cache)
+
     def _fts_read_conn(self) -> Any:
         """This thread's read connection for the two FTS5 searches (#814, #851).
 
-        Only ``_keyword_ranked`` and ``node_bm25_search`` use it, one after the
+        Only the searches and the warm start use it, one after the
         other, and every statement there is read to the end or closed. So no statement
         holds an old snapshot between searches, and the first read of a search
         takes the latest snapshot. ``close`` closes it.

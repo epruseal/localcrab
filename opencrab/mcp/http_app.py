@@ -48,7 +48,8 @@ worker, ``mcp-auth`` (one thread, a bounded queue, #580). Single ``initialize``,
 error for a ``tools/call`` (for example an unknown tool name) is produced by
 ``handle_request`` on the pool thread that call was sent to. See ``mcp_router``
 for the routing rules and the lock reasoning. The ``mcp-warm`` thread of
-``create_app`` runs once at the start and ends (#959, ``_start_warm``).
+``create_app`` loads the search caches at the start (#959, ``_start_warm``) and then
+keeps the row map of the source search near the sources (#1253, ``_follow_sources``).
 
 AUTH AVAILABILITY (#580). A token lookup that cannot finish because the token
 store is busy or unreachable is not an invalid token. It answers 503 with
@@ -74,10 +75,11 @@ import asyncio
 import contextvars
 import logging
 import queue
+import random
 import signal
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Hashable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any
@@ -513,10 +515,17 @@ def _start_warm() -> Callable[[], None]:
     The first query of a process otherwise waits for them. The entry in ``_running`` keeps
     the stores open under the thread, as for a call. A stop does not wait for it: the thread
     ends before its next store, and the end of the process ends a store that it still reads.
+    The thread then goes on with ``_follow_sources``.
     """
     from opencrab.config import get_settings
 
     cancelled = threading.Event()
+
+    def stopped() -> bool:
+        # ``_stopping`` is for a signal, ``cancelled`` for the end of this app. A later
+        # app in the same process clears only the first one.
+        return _stopping or cancelled.is_set()
+
     cfg = get_settings()
     # PostgreSQL stores keep no such cache, so nothing opens before the first call.
     if not cfg.warm_start or (cfg.storage_mode == "pg" and cfg.vector_backend_resolved == "pgvector"):
@@ -525,12 +534,11 @@ def _start_warm() -> Callable[[], None]:
 
     def run() -> None:
         try:
-            # ``_stopping`` is for a signal, ``cancelled`` for the end of this app. A later
-            # app in the same process clears only the first one.
-            _warm_stores(lambda: _stopping or cancelled.is_set())
+            _warm_stores(stopped)
         finally:
             with _RUNNING_LOCK:
                 del _running[key]
+        _follow_sources(cancelled.wait, stopped)
 
     with _RUNNING_LOCK:
         _running[key] = ("warm start", time.monotonic())
@@ -543,8 +551,8 @@ def _start_warm() -> Callable[[], None]:
     return cancelled.set
 
 
-def _warm_stores(stopped: Callable[[], bool]) -> None:
-    """Open the tool stores and call ``warm()`` of each search store. Never raises."""
+def _warm_stores(stopped: Callable[[], bool]) -> bool:
+    """Open the tool stores and call ``warm()`` of each search store. Never raises. False when no store opened."""
     started = time.monotonic()
     steps: list[str] = []
 
@@ -559,7 +567,7 @@ def _warm_stores(stopped: Callable[[], bool]) -> None:
         return result
 
     if stopped():
-        return
+        return False
     ctx = step("open", lambda: tools_pkg._get_context(early=True))
     for name, store in (("sources", "docs"), ("vectors", "vector")):
         if ctx is None or stopped():
@@ -569,6 +577,79 @@ def _warm_stores(stopped: Callable[[], bool]) -> None:
             step(name, warm)
     logger.info("MCP warm start %s in %.1fs: %s", "stopped" if stopped() else "finished",
                 time.monotonic() - started, " ".join(steps))
+    return ctx is not None
+
+
+# #1253: the least pause between two looks at the sources. Two looks that see the same
+# position mean that the writes rest.
+WARM_CHECK_SECONDS = 30.0
+# Under writes that do not rest, one build in this time. Also the least pause after a failure.
+WARM_BUSY_SECONDS = 300.0
+
+
+class _BuildTimes:
+    """When the warm thread builds the row map again (#1253).
+
+    A build holds one read snapshot, so a WAL checkpoint waits for it. After a build the next
+    one needs two more looks, or ``WARM_BUSY_SECONDS`` of writes.
+    """
+
+    def __init__(self) -> None:
+        self._position: Hashable | None = None
+        self._since = 0.0
+
+    def due(self, position: Hashable | None, now: float) -> str:
+        """Why to build at ``now``, or "". ``position`` is the answer of ``row_map_behind``."""
+        if self._position is None:
+            self._since = now
+        why = ""
+        if position is not None:
+            if position == self._position:
+                why = "quiet"
+            elif now - self._since >= WARM_BUSY_SECONDS:
+                why = "busy"
+        self._position = None if why else position
+        return why
+
+
+def _follow_sources(pause: Callable[[float], bool], stopped: Callable[[], bool]) -> None:
+    """Build the row map of the source search again after many sources changed (#1253). Never raises.
+
+    The next query otherwise builds it and the caller waits. When the warm start could not
+    open the stores and no call did, this tries the warm start again. ``pause`` waits some
+    seconds and returns True at the end of the app. The thread is in ``_running`` only while
+    it reads, so a stop closes the stores under a thread that pauses.
+    """
+    times, seconds = _BuildTimes(), WARM_CHECK_SECONDS
+    # The random part keeps two servers of one database from building at the same time each time.
+    while not pause(seconds * random.uniform(1.0, 1.5)):
+        key = object()
+        with _RUNNING_LOCK:
+            if stopped():  # From here on the stores can close.
+                return
+            _running[key] = ("warm start", time.monotonic())
+        seconds = WARM_CHECK_SECONDS
+        try:
+            ctx = tools_pkg._context
+            if not ctx:
+                if not _warm_stores(stopped):
+                    seconds = WARM_BUSY_SECONDS
+                continue
+            docs = ctx["docs"]
+            behind = getattr(docs, "row_map_behind", None)
+            if behind is None:  # PostgreSQL has no row map
+                return
+            why = times.due(behind(), time.monotonic())
+            if why and not stopped():
+                started = time.monotonic()
+                docs.warm()
+                logger.info("MCP warm start: sources built again in %.1fs (%s)", time.monotonic() - started, why)
+        except Exception as exc:  # noqa: BLE001 -- the next query does the same work and reports it
+            logger.warning("MCP warm start: sources failed: %s", db_errors.safe_error_text(exc))
+            seconds = WARM_BUSY_SECONDS
+        finally:
+            with _RUNNING_LOCK:
+                del _running[key]
 
 
 # #580: the token lookup runs on its own worker instead of a pool, so that the

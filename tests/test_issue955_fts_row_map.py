@@ -600,9 +600,11 @@ def test_a_docsize_row_removed_after_the_map_is_cached(store, path):
         store.keyword_search("word3", pack_ids=["p"])
 
 
-def test_an_old_snapshot_gets_its_own_rows(store, path):
-    """느린 검색이 옛 스냅숏을 쥔 동안 다른 검색이 새 지도를 둔 경우. 느린 검색이 만든 옛 지도는 다음
-    검색이 고쳐 쓴다."""
+@pytest.mark.parametrize("floor", [frank.REPAIR_FLOOR, 0], ids=["repaired", "built"])
+def test_an_old_snapshot_gets_its_own_rows(store, path, floor, monkeypatch):
+    """느린 검색이 옛 스냅숏을 쥔 동안 다른 검색이 새 지도를 둔 경우. 느린 검색은 자기 지도로 답하고, 새 지도를
+    밀어내지 않는다(#1253). 그래서 다음 검색은 만들지도 고치지도 않는다."""
+    monkeypatch.setattr(frank, "REPAIR_FLOOR", floor)
     _fill(store, 20)
     store.keyword_search("alpha", pack_ids=["p"])
     cache = store._fts_scope_cache
@@ -613,15 +615,44 @@ def test_an_old_snapshot_gets_its_own_rows(store, path):
         want = _rows(frank._all_rows(slow, PACK_EXPR))
         store.upsert_source("p3", "alpha ghost", {"pack_id": "q"})
         store.keyword_search("alpha", pack_ids=["p"])
-        assert cache._map.token.seq > old.seq
+        newer = cache._map
+        assert newer.token.seq > old.seq
         for _ in range(2):
             ranked = frank.rank(slow, "alpha", scope, committed=True, open_cache=lambda: cache.bind(old, 0))
             assert ranked.rowids.tolist() == frank.rank(slow, "alpha", scope, committed=True).rowids.tolist()
         assert _rows(cache.bind(old, 0).row_map(slow, PACK_EXPR, frank._whole_totals(slow, committed=True))) == want
-        assert cache._map.token == old
-    builds, repairs = _counts(store)
+        assert cache._map is newer
+    counts = _counts(store)
+    assert counts == ((1, 1) if floor else (2, 0))
     _agree(store, path)
-    assert _counts(store) == (builds, repairs + 1)
+    assert _counts(store) == counts
+
+
+def test_an_early_search_with_the_newer_snapshot_puts_its_map(store, path):
+    """먼저 시작했어도 스냅숏을 늦게 잡았으면 더 새 지도다. 시작한 순서만으로 버리지 않는다."""
+    _fill(store, 20)
+    _agree(store, path)
+    cache = store._fts_scope_cache
+    store.upsert_source("p3", "alpha ghost", {"pack_id": "q"})
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("BEGIN")
+        now = changes.position(conn)
+        cache.bind(now, 0).row_map(conn, PACK_EXPR, frank._whole_totals(conn, committed=True))
+    assert cache._map.token == now and cache._map.stamp == 0
+    assert _counts(store) == (1, 1)
+
+
+def test_a_later_search_puts_its_map_whatever_the_position_says(store, path):
+    """백업 복원처럼 기록이 작은 번호로 돌아가면 뒤에 온 검색의 지도가 자리를 얻는다. 번호만 보면 늘 버려진다."""
+    _fill(store, 20)
+    _agree(store, path)
+    _shorter_history(path)
+    before = store._fts_scope_cache._map.token.seq
+    _agree(store, path)
+    assert store._fts_scope_cache._map.token.seq < before
+    counts = _counts(store)
+    _agree(store, path)
+    assert _counts(store) == counts
 
 
 # ---------------------------------------------------------------------------
