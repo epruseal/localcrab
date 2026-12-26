@@ -427,7 +427,7 @@ class ResilientEmbeddingFunction:
     def _ask_together(self, input: list[str], turns: Iterator[int]) -> list[list[float]] | None:
         """질문을 묻고, 답이 늦으면 다음 primary 에도 물어 먼저 온 답을 쓴다(#1254).
 
-        실패는 지금 차례의 규칙대로 바로 다음으로 간다. 늦게 온 답은 버린다. 성공이면 그 서버의 실패 기록만 지우고
+        기다리는 요청이 모두 실패하면 바로 다음으로 간다. 늦게 온 답은 버린다. 성공이면 그 서버의 실패 기록만 지우고
         사용 집계에 넣지 않으며, 예외이면 다른 실패와 같이 센다. 요청은 취소하지 않는다. 그 요청이 서버의 모델을
         올려 다음 질의가 빨라진다. 스레드는 프로세스의 끝을 막지 않게 데몬이다.
         """
@@ -452,14 +452,11 @@ class ResilientEmbeddingFunction:
             except RuntimeError:  # 스레드를 더 만들 수 없다. 여기서 묻는다.
                 ask(i)
             waiting += 1
-            timeout = _ASK_NEXT_AFTER
             with suppress(queue.Empty):
                 while waiting:
-                    out = take(timeout)
-                    waiting -= 1
-                    if out is not None:
+                    if (out := take(_ASK_NEXT_AFTER)) is not None:
                         return out
-                    timeout = 0  # 실패 뒤에는 이미 와 있는 답만 보고 바로 다음에 묻는다.
+                    waiting -= 1
         for _ in range(waiting):
             if (out := take()) is not None:
                 return out
