@@ -190,7 +190,7 @@ def common(origins: list[dict[str, Any]]) -> dict[str, Any] | None:
 
 
 def tells_address(origins: Iterable[Mapping[str, Any] | None]) -> bool:
-    """행 가운데 하나라도 주소를 적었는가. 그러면 같은 id의 노드를 보지 않는다(#1149)."""
+    """행 가운데 하나라도 주소를 적었는가. 그러면 같은 id의 노드의 출처를 쓰지 않는다(#1149)."""
     return any("source_ref" in filled(origin or {}) for origin in origins)
 
 
