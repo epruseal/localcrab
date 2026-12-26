@@ -33,7 +33,7 @@ SOLID 판정: 새 단위는 함수 하나(`hold_backfill`)와 actor 옵션 하�
 ## 3. 시험
 
 - `tests/search_faults_timing_child_596.py`는 하네스를 감싼 자식이다. 부모 쪽 `ro_status`가 읽은 뒤 지정한 시간만큼 멈추게 하고(부모 지연), `--max-seconds` 예산에 배수를 곱한다(빠른 러너). 자식 프로세스는 건드리지 않는다.
-- `tests/test_search_faults.py::test_signal_injection_does_not_depend_on_runner_speed`는 두 경우로 그 자식을 돌려 `COMPLETE`를 요구한다. `parent_stall`은 C3와 K1을 부모 지연 아래에서, `fast_runner`는 C3를 예산 배수 아래에서 돈다. 수정 전 코드에서는 둘 다 `not injected`로 실패하고 수정 뒤에는 통과한다. 실패 메시지에는 실패한 확인이 단계별로 실린다.
+- `tests/test_search_faults_signals.py::test_signal_injection_does_not_depend_on_runner_speed`는 두 경우로 그 자식을 돌려 `COMPLETE`를 요구한다. `parent_stall`은 C3와 K1을 부모 지연 아래에서, `fast_runner`는 C3를 예산 배수 아래에서 돈다. 수정 전 코드에서는 둘 다 `not injected`로 실패하고 수정 뒤에는 통과한다. 실패 메시지에는 실패한 확인이 단계별로 실린다.
 - 역변이: 하네스를 폴링 방식(`wait_progress`)이나 `--max-seconds 0.2`로 되돌리면 위 시험이 실패해야 한다.
 
 재현 명령(기준선 코퍼스는 `docs/gate-recipes.md`의 S0 절차로 만든다):

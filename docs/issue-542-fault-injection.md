@@ -285,10 +285,10 @@ root 권한 없이 쓰기 실패를 만드는 수단을 찾아봤다. loop 장�
 
 ## 7. 시험 전략
 
-`tests/test_search_faults.py`를 둔다. 시험은 `tmp_path`만 쓰고 pytest 기본 basetemp에서도 돈다.
+`tests/test_search_faults.py`와 `tests/test_search_faults_*.py`를 둔다. 시험은 `tmp_path`만 쓰고 pytest 기본 basetemp에서도 돈다.
 
 - 판정기 검출력: `selftest`와 같은 심은 입력으로 3.6절의 각 값이 나온다. 역변이로 확인한다: 3.2절 판정에서 `partial_silent` 검사를 끄면 이 시험이 실패해야 한다(`docs/gate-recipes.md` 6절 역변이 소절).
-- S0 종단: S0 코퍼스를 만들고 적재한 뒤 `run`을 모든 시나리오로 돈다. 보고서가 `COMPLETE`이고, 모든 시나리오가 주입을 확인했다(D1b는 `unavailable`도 허용). `silent_partial`과 `inconsistent`의 장애 판정 값은 제품 결함 후보의 관측이므로 이 시험이 그 값 자체를 단언하지 않는다. 고정하면 결함을 시험으로 굳히기 때문이다.
+- S0 종단: S0 코퍼스를 만들고 적재한 뒤 `run`을 모든 시나리오로 돈다. CI가 시험을 파일로 나누므로 시나리오를 세 묶음으로 갈라 파일마다 한 묶음씩 돈다(#1259, `tests/_search_faults_s0.py`의 `GROUPS`). 보고서가 `COMPLETE`이고, 모든 시나리오가 주입을 확인했다(D1b는 `unavailable`도 허용). `silent_partial`과 `inconsistent`의 장애 판정 값은 제품 결함 후보의 관측이므로 이 시험이 그 값 자체를 단언하지 않는다. 고정하면 결함을 시험으로 굳히기 때문이다.
 
 ### 7.1 SOLID 판정
 
@@ -301,7 +301,7 @@ root 권한 없이 쓰기 실패를 만드는 수단을 찾아봤다. loop 장�
 ## 8. 받아들임 기준
 
 - 이 문서가 Codex 설계 검증에서 PASS를 받는다.
-- `selftest`와 `tests/test_search_faults.py`가 통과하고 판정기 역변이에서 시험이 실패한다.
+- `selftest`와 `tests/test_search_faults*.py`가 통과하고 판정기 역변이에서 시험이 실패한다.
 - transient systemd 서비스 안에서 S1(seed 542) `run`이 `COMPLETE` 보고서를 낸다. 실행 중 주 PID의 `/proc/<pid>/limits`와 cgroup `cpu.max`를 기록한다.
 - 여섯 장애마다 판정 값과 근거가 `docs/records/`의 날짜 기록에 있다. `silent_partial`이나 `inconsistent`가 나온 장애는 재현 조건, 관측 결과, 기대 결과를 따로 적는다.
 - 제품 코드를 바꾸지 않는다.
@@ -315,7 +315,7 @@ S2 이상 측정, 제품 결함의 수정(#550, #552 포함), 라이브 서비�
 명령은 저장소 루트에서 실행한다. 설치와 import 경로 확인은 `docs/gate-recipes.md` 1절과 2절을 따른다. 실행 틀은 `docs/issue-542-search-baseline.md` 14절의 transient systemd 서비스와 같다.
 
 1. 판정기 점검: `scripts/search_faults.py selftest`
-2. S0 시험: `-m pytest tests/test_search_faults.py -p no:cacheprovider --basetemp=<스크래치>/basetemp`
+2. S0 시험: `-m pytest tests/test_search_faults*.py -p no:cacheprovider --basetemp=<스크래치>/basetemp`
 3. 코퍼스와 적재: `docs/issue-542-search-baseline.md` 14절의 3번과 4번
 4. 장애 주입: `scripts/search_faults.py run --corpus <스크래치>/corpus-S1 --work <스크래치>/work-S1 --run-root <스크래치>/faults-S1 --out <스크래치>/report-faults-S1.json`
 
