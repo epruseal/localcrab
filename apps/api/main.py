@@ -78,6 +78,7 @@ from opencrab.pack.write_gate import (
     public_properties,
     reject_boundary_identity,
 )
+from opencrab.request_context import RequestContextApp
 from opencrab.services.pack_selection import (
     mcp_warning_text,
     resolve_packs,
@@ -645,7 +646,7 @@ async def lifespan(app: FastAPI) -> Any:
             ctx.records.abandon()
 
 
-app = FastAPI(
+app = RequestContextApp(
     title="OpenCrab SaaS API",
     version="2.0.0",
     lifespan=lifespan,
