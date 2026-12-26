@@ -51,24 +51,24 @@ def test_check_accepts_a_complete_run_and_names_each_gap():
     assert _shard.problems([], _records([], [])) == ["전체 목록이 비었다"]
 
 
-def test_uneven_shards_are_reported_but_do_not_fail(tmp_path, capsys):
-    """#1259: 시간표가 낡으면 CI가 경고로 알린다."""
+def test_a_stale_table_is_reported_but_does_not_fail(tmp_path, monkeypatch, capsys):
+    """#1259: 시간표에 없는 새 파일이 쌓이면 CI가 경고로 알린다."""
+    monkeypatch.setattr(_shard, "DURATIONS", tmp_path / "durations.json")
+    _shard.DURATIONS.write_text('{"a": 1.0, "b": 1.0}', encoding="utf-8")
     listing = tmp_path / "suite.txt"
-    listing.write_text("a::1\nb::1\nc::1\n", encoding="utf-8")
+    listing.write_text("a::1\nb::1\nnew::1\n", encoding="utf-8")
 
-    def check(*seconds: float) -> str:
-        records = _records(["a::1"], ["b::1"], ["c::1"])
-        paths = []
-        for record, spent in zip(records, seconds, strict=True):
-            record["seconds"] = {"file": spent}
-            paths.append(tmp_path / f"{record['shard']}.json")
-            paths[-1].write_text(json.dumps(record), encoding="utf-8")
+    def check(a: float, b: float, new: float) -> str:
+        records = _records(["a::1"], ["b::1", "new::1"])
+        records[0]["seconds"], records[1]["seconds"] = {"a": a}, {"b": b, "new": new}
+        paths = [tmp_path / "1.json", tmp_path / "2.json"]
+        for path, record in zip(paths, records, strict=True):
+            path.write_text(json.dumps(record), encoding="utf-8")
         assert _shard.main(["check", str(listing), *map(str, paths)]) == 0
         return capsys.readouterr().out
 
-    assert "::warning" not in check(90, 100, 130)
-    warned = check(131, 100, 90)
-    assert "\n::warning title=" in warned and "가장 긴 묶음 131초가 가운데 묶음 100초의 1.3배" in warned
+    assert "::warning" not in check(80, 10, 10)
+    assert "\n::warning title=시험의 시간표가 낡았다::시간표에 없는 파일이 11초를 썼다. 전체의 10%를" in check(80, 9, 11)
 
 
 def test_durations_takes_the_median_of_the_runs(tmp_path, monkeypatch):
