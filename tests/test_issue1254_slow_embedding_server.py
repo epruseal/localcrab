@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import threading
 import time
@@ -179,7 +180,7 @@ def test_the_fallback_answers_only_after_both_slow_servers_fail(ask_soon, sooner
 def test_a_skipped_server_is_not_asked_when_the_first_is_slow(ask_soon):
     first, second, third = _Server(1), _Server(2), _Server(3)
     chain = ResilientEmbeddingFunction([first, second, third], _Server(4))
-    chain._mark_unhealthy(1, "")
+    chain._mark_unhealthy(1, "", chain._clock())
     first.hold()
     assert _ask(chain, "질문") == [[3, 0.0]] and second.calls == []
     first.free.set()
@@ -190,12 +191,59 @@ def test_a_retry_past_the_budget_keeps_its_turn_for_the_next_call(ask_soon):
     """예산을 넘긴 재시도 대상은 이번에 묻지 않고, 다음 호출의 첫 차례다(#581)."""
     first, second, third = _Server(1).hold(), _Server(2), _Server(3)
     chain = ResilientEmbeddingFunction([first, second, third], _Server(4), health_ttl=0, attempt_budget=0.001)
-    chain._mark_unhealthy(1, "")
+    chain._mark_unhealthy(1, "", chain._clock())
     assert _ask(chain, "질문") == [[3, 0.0]] and second.calls == []
     ask_soon()
     assert _ask(chain, "다음") == [[2, 0.0]] and len(first.calls) == 1
     first.free.set()
     _settle()
+
+
+def test_questions_that_waited_for_one_outage_count_it_once(ask_soon):
+    """질문 셋이 멈춘 서버를 함께 기다리다 실패해도 장애는 하나다. 그 뒤에 보낸 요청의 실패는 더 센다."""
+    first, second = _Server(1, fail=True).hold(), _Server(2)
+    chain = ResilientEmbeddingFunction([first, second], _Server(3), max_backoff=15.0)
+    for text in ("하나", "둘", "셋"):
+        assert _ask(chain, text) == [[2, 0.0]]
+    first.free.set()
+    _settle()
+    assert len(first.calls) == 3 and chain._failures == [1, 0] and _counts(chain) == (3, 3, 0)
+    chain.retry_now()
+    assert _ask(chain, "넷") == [[2, 0.0]]
+    _settle()
+    assert chain._failures == [2, 0]
+
+
+@pytest.mark.parametrize("refused", [1, 2])
+def test_a_question_is_asked_without_a_new_thread(ask_soon, monkeypatch, refused):
+    """스레드를 만들 수 없으면 부른 스레드에서 묻는다. 이미 보낸 요청의 답도 쓴다."""
+    start, started = threading.Thread.start, []
+
+    def limited(self: threading.Thread) -> None:
+        if self.name == "embedding-primary":
+            started.append(self)
+            if len(started) >= refused:
+                raise RuntimeError("can't start new thread")
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", limited)
+    first, second = _Server(1), _Server(2, fail=True)
+    if refused == 2:
+        first.hold()
+        threading.Timer(0.2, first.free.set).start()
+    chain = ResilientEmbeddingFunction([first, second], _Server(3))
+    assert _ask(chain, "질문") == [[1, 0.0]]
+    assert len(first.calls) == 1 and len(second.calls) == refused - 1 and _counts(chain)[2] == 0
+
+
+def test_a_cancellation_reaches_the_caller(ask_soon):
+    """취소는 서버의 실패가 아니다. 다음 서버로 넘어가지 않고 부른 쪽에 닿는다."""
+    ask_soon()
+    second = _Server(2)
+    chain = ResilientEmbeddingFunction([_raises(asyncio.CancelledError()), second], _Server(3))
+    with pytest.raises(asyncio.CancelledError):
+        _ask(chain, "질문")
+    assert second.calls == [] and _counts(chain) == (0, 0, 0) and chain._failures == [0, 0]
 
 
 @pytest.mark.parametrize("texts", [["하나"], ["하나", "둘"], ["긴 글 " * 4000]], ids=["one", "batch", "windows"])
@@ -230,7 +278,7 @@ def test_a_late_success_ends_the_failure_of_another_request(ask_soon):
     first, second = _Server(1).hold(), _Server(2)
     chain = ResilientEmbeddingFunction([first, second], _Server(3))
     assert _ask(chain, "하나") == [[2, 0.0]]
-    chain._mark_unhealthy(0, "")
+    chain._mark_unhealthy(0, "", chain._clock())
     assert chain._failures == [1, 0] and chain._unhealthy_until[0] > 0
     first.free.set()
     _settle()
@@ -279,7 +327,7 @@ def no_start(monkeypatch):
     return ask
 
 
-def _raises(error: Exception) -> Any:
+def _raises(error: BaseException) -> Any:
     def fail(*_: Any, **__: Any) -> Any:
         raise error
 
@@ -454,6 +502,30 @@ def test_the_error_of_the_early_request_is_the_error_of_the_embedding(env):
         _prepared_embeddings.start(env.vec, QUESTION)
         with pytest.raises(LookupError, match="busy"):
             env.vec._embed([QUESTION])
+
+
+def test_the_early_request_gives_its_vector_only_to_the_waiting_query(env):
+    """스레드가 질의의 문맥을 물려받아도 표에 직접 쓰지 않는다. 직접 쓰면 폴백 기록이 질의에 닿지 않는다."""
+    env.vec._ef = ResilientEmbeddingFunction(_raises(RuntimeError("down")), env.embed)
+    with _prepared_embeddings.reused(), fallback_trace() as trace:
+        coming = _prepared_embeddings._Coming(env.vec, QUESTION)
+        coming.run()  # 이 스레드의 문맥에서 돈다. 문맥을 물려받은 스레드와 같다
+        assert _prepared_embeddings.known(env.vec, QUESTION) is None and not trace.last_from_fallback
+        coming.join = lambda: None  # type: ignore[method-assign]
+        assert coming.result() == env.embed([QUESTION]) and trace.last_from_fallback
+
+
+@needs_fts
+def test_a_query_without_a_new_thread_answers_the_same(env, monkeypatch):
+    expected, start = _shape(env.ask()), threading.Thread.start
+
+    def refused(self: threading.Thread) -> None:
+        if self.name in ("query-embedding", "embedding-primary"):
+            raise RuntimeError("can't start new thread")
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", refused)
+    assert _shape(env.ask()) == expected and env.embed.asked == {QUESTION: 1}
 
 
 @needs_fts

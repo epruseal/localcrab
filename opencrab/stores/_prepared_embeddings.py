@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import sys
 import threading
@@ -79,7 +80,11 @@ class _Coming(threading.Thread):
         self._from_fallback = False
 
     def run(self) -> None:
-        # 새 스레드는 빈 문맥에서 시작한다. 그래서 여기의 ``embed``는 부른 쪽의 표를 보지 않고 새로 만든다.
+        # 빈 문맥에서 만든다. 스레드가 부른 쪽의 문맥을 물려받는 파이썬(3.14의 설정)에서도 표에 직접 쓰지 않고
+        # ``result``로만 넘긴다. 표에 직접 쓰면 폴백 기록이 빠진다.
+        contextvars.Context().run(self._embed)
+
+    def _embed(self) -> None:
         try:
             with question(), fallback_trace() as trace:
                 self._made = self._make()
@@ -167,7 +172,10 @@ def start(store: Any, text: str) -> None:
     if key in table.coming or (key in table.vectors and not table.renew):
         return
     coming = _Coming(store, text)
-    coming.start()
+    try:
+        coming.start()
+    except RuntimeError:  # 스레드를 더 만들 수 없다. ``embed``가 부른 자리에서 만든다.
+        return
     table.coming[key] = coming
 
 
@@ -261,7 +269,7 @@ def request_scope(label: str) -> Iterator[None]:
 def reused(*, renew: bool = False) -> Iterator[Callable[[], None]]:
     """질의 하나가 같은 글로 두 번 찾을 때 임베딩을 한 번만 요청하게 한다(#1205).
 
-    ``renew``이면 요청하는 때와 수를 바꾸지 않고 벡터를 ``known``에 남기기만 한다(#1258). 한 번 찾는 질의는 저장소의
+    ``renew``이면 요청의 수를 바꾸지 않고 벡터를 ``known``에 남기기만 한다(#1258). 한 번 찾는 질의는 저장소의
     조회가 실패하면 질문을 다시 임베딩하고, 두 요청을 다른 모델이 처리할 수 있다. 바깥에 열린 표가 있으면 그 표를 쓴다.
 
     첫 검색에서는 실패한 글을 다시 요청할 수 있다. 내준 함수를 부른 뒤에는 요청하지 않고 앞의 예외를 올린다.
