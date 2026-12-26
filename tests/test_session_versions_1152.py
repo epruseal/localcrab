@@ -229,8 +229,8 @@ def test_the_two_folds_meet(items, want):
 def test_a_leg_top_inside_a_folded_version_keeps_its_group():
     items = _fold_identical_bodies(
         [_item("x"), _item("y"), _item("a", None, "s"), _item("c", None, "s")])
-    kept, outside = _reserve_leg_tops(items, ["c"], [], 2)
-    assert [i["node_id"] for i in kept[:2]] == ["x", "a"] and outside == 0
+    kept = _reserve_leg_tops(items, ["c"], 2)
+    assert [i["node_id"] for i in kept[:2]] == ["x", "a"]
 
 
 @pytest.mark.parametrize("source", ["s", "s#text", "a/b~0123456789ab", "줄\n바꿈", "s~0123456789ab~ba9876543210"])
