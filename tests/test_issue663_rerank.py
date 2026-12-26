@@ -525,7 +525,10 @@ def test_the_first_texts_of_the_model_are_the_answer_without_it(sessions, limit)
     env.hybrid._rerank_server = model
     assert ask() == plain
     [(_question, texts)] = model.asked
-    assert texts[:limit] == [text for _node, text in plain]
+    # 답은 노드의 시각을 metadata로 옮기고, 모델의 글에는 남긴다(#1295).
+    env.monkeypatch.setattr("opencrab.ontology.result_text.dates", lambda _props: {})
+    env.hybrid._rerank_server = None
+    assert texts[:limit] == [text for _node, text in ask()]
     if limit == 1:  # s1의 자리에 본문이 들었으므로 그 본문은 다시 나가지 않는다.
         assert plain[0][0] == "s1#text" and sum("s1의 본문" in text for text in texts) == 1 and len(texts) == 11
 

@@ -1432,6 +1432,7 @@ def query(
     from opencrab.auth import require_local_principal
     from opencrab.config import get_settings
     from opencrab.ontology.query import HybridQuery, query_options
+    from opencrab.ontology.result_text import dates
     from opencrab.pack.read_scope import assert_registry_covers_graph, read_scope
     from opencrab.services import result_caps
     from opencrab.services.pack_selection import (
@@ -1612,9 +1613,11 @@ def query(
             pack_label = f"pack={pid} "
         claim_status = (result.metadata or {}).get("status")
         status_label = f" status={claim_status}" if isinstance(claim_status, str) else ""
+        # #1295: the text does not have the dates of the node.
+        dates_label = "".join(f" {name}={value}" for name, value in dates(result.metadata).items())
         _say(
             (f"{i}.", "bold cyan"),
-            f" [{result.source}] {pack_label}node={result.node_id or '?'} score={result.score:.3f}{status_label}",
+            f" [{result.source}] {pack_label}node={result.node_id or '?'} score={result.score:.3f}{status_label}{dates_label}",
         )
         if result.text:
             preview = result.text[:200].replace("\n", " ")

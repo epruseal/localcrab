@@ -124,8 +124,8 @@ def test_the_rank_does_not_change_and_each_result_reads_once(world, tmp_path, mo
         assert sorted(exact) == sorted(evidence)
     else:
         assert not [key for key in rows if key.startswith("ev-")]
-        # 원문 행에 주소가 있으면 노드를 읽지 않는다.
-        assert sorted(key for key in nodes if key.startswith("ev-")) == ["ev-node", "ev-none"]
+        # 원문 행에 주소가 있어도 노드의 시각을 읽는다(#1295).
+        assert sorted(key for key in nodes if key.startswith("ev-")) == sorted(evidence)
     assert len(nodes) == len(set(nodes)) and len(exact) == len(set(exact))
     monkeypatch.setattr(query_mod, "_with_own_source", lambda _key, parts, *args, **kw: parts)
     monkeypatch.setattr(HybridQuery, "_read_node", lambda *_args: None)
