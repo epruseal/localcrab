@@ -990,7 +990,7 @@ class TestToolDispatch:
             assert result["total"] == 1
             assert result["pack_id_filter"] == "test-pack"
             # One more than the default limit, to tell whether more edges exist (#995).
-            graph.export_edges_scoped.assert_called_once_with(["test-pack"], limit=201)
+            graph.export_edges_scoped.assert_called_once_with(["test-pack"], limit=201, owner_packs=["test-pack"])
 
 
 # ---------------------------------------------------------------------------

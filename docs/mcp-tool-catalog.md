@@ -151,6 +151,10 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - `ontology_list_nodes`와 `ontology_list_edges`에 준 `pack_id`를 쓸 수 없으면 0건과 함께 `warnings`가 온다. 없는 팩과 읽을 수 없는 팩은 같은 문장이다(#1148).
 - 순서는 모두 코드 포인트 순서이고 SQLite와 PostgreSQL이 같다.
 - `ontology_impact`의 `affected_spaces`에는 `affected_nodes`에 나오지 않은 이웃의 공간도 들 수 있다.
+- `ontology_list_edges`에 팩을 주면 그 팩에 속한 엣지를 준다(#1297). 엣지는 자기 `pack_id`의 팩에 속하고, 없으면 출발
+  노드의 팩에 속한다. 그래서 다른 팩의 노드로 가는 엣지도 나온다. 두 끝의 팩은 `source_props`와 `target_props`의
+  `pack_id`로 안다. 다른 팩이 이 팩의 노드로 이은 엣지는 그 팩의 목록에 있다. 두 끝과 엣지의 팩 가운데 하나라도 읽을
+  수 없으면 엣지는 나오지 않고, 그런 엣지가 있다는 것도 알리지 않는다. `pack_family`도 같다.
 - `ontology_list_edges`는 읽을 수 없는 행을 빼기 전에 잘림을 정한다. 그래서 `total`이 `limit`보다 작아도
   `truncated`가 있을 수 있다. 뺀 수는 `property_decode_error_count`다.
 - `ontology_impact`와 `ontology_lever_simulate`는 그래프를 읽지 못하면 `graph_error`를 넣는다. 이때 빈
@@ -224,7 +228,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - **비용과 상한.** `where`나 `order_by`가 있으면 범위의 노드를 모두 읽는다. 범위의 노드가 100,000개를 넘으면
   지금 범위의 노드 수를 담은 오류로 답한다. 팩, 계열, 공간으로 좁힌다.
 - **계열.** `pack_id`와 함께 주면 합집합이다. 읽을 수 있는 구성원이 없으면 `warnings`가 붙고, `pack_id`도 없으면 빈
-  목록이다. 읽기 범위 전체로 넓어지지 않는다. 계열을 준 응답에만 `pack_family_filter`가 있다. 엣지 목록은 구성원 사이의 엣지도 낸다.
+  목록이다. 읽기 범위 전체로 넓어지지 않는다. 계열을 준 응답에만 `pack_family_filter`가 있다. 엣지 목록은 구성원에 속한 엣지를 낸다. 규칙은 "상한과 잘림 표시" 절에 있다(#1297).
 - 잘못된 인자는 저장소를 열기 전에 `{"error": ...}`로 답한다.
 
 재현: `"<워크트리>/.venv/bin/python" -m pytest tests/test_node_listing_583.py -q`(PostgreSQL 시험은

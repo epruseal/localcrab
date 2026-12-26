@@ -71,6 +71,7 @@ from __future__ import annotations
 import abc
 import contextlib
 import hashlib
+import heapq
 import json
 import logging
 import os
@@ -80,7 +81,7 @@ import zlib
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import UTC, datetime
-from itertools import islice, zip_longest
+from itertools import chain, groupby, islice, zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -4066,7 +4067,8 @@ class _SqlGraphStoreBase(abc.ABC):
         return int(row[0]) if row else 0
 
     def export_edges_scoped(
-        self, pack_ids: list[str], limit: int, *, include_revisions: bool = False
+        self, pack_ids: list[str], limit: int, *, include_revisions: bool = False,
+        owner_packs: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Authorization-scoped edge export (issue #147 §3.4(b)) -- AND
         rule, the exact OPPOSITE of ``export_edges``'s 5-way OR:
@@ -4098,10 +4100,15 @@ class _SqlGraphStoreBase(abc.ABC):
         revision edges itself and remaps the other ones.
 
         #995: the rows come in edge key order (from, relation, to) by code
-        point, in the same two ways as ``export_nodes_scoped``."""
+        point, in the same two ways as ``export_nodes_scoped``.
+
+        #1297: ``owner_packs`` keeps only the edges that belong to these packs: the
+        edge's own ``pack_id``, or the pack of its source when it has none. It never
+        widens ``pack_ids``, so an edge to a node outside the scope stays out."""
         self._require_available()
-        if not pack_ids or limit <= 0:
+        if not pack_ids or limit <= 0 or owner_packs == []:
             return []
+        owners = sorted(set(owner_packs or []))
         nodes = self._table("graph_nodes")
         edges = self._table("graph_edges")
         packs_sorted = sorted(set(pack_ids))
@@ -4111,7 +4118,7 @@ class _SqlGraphStoreBase(abc.ABC):
         )
 
         def build(safe: bool) -> tuple[str, dict[str, Any]]:
-            where, transform = self._scoped_edge_where("sc_packs", safe=safe)
+            where, transform = self._scoped_edge_where("sc_packs", safe=safe, owners=bool(owners))
             order = ", ".join(map(
                 self._dialect.code_point_order, ("e.from_id", "e.relation", "e.to_id", "e.from_type", "e.to_type")
             ))
@@ -4126,23 +4133,34 @@ class _SqlGraphStoreBase(abc.ABC):
                 LIMIT :lim
             """
             params = {"sc_packs": transform(packs_sorted), "lim": limit}
+            if owners:
+                params["owners"] = transform(owners)
             return sql, params
 
-        rows = self._in_one_snapshot(lambda: self._edges_by_id_pages(packs_sorted, limit, include_revisions))
+        rows = self._in_one_snapshot(lambda: self._edges_by_id_pages(packs_sorted, limit, include_revisions, owners))
         if rows is None:
             rows = self._fetch_all_json_safe(build)
         return [self._edge_entry(row) for row in rows]
 
     def _scoped_edge_where(
-        self, bind_name: str, *, safe: bool = False, safe_edge: bool = False
+        self, bind_name: str, *, safe: bool = False, safe_edge: bool = False, owners: bool = False
     ) -> tuple[str, Callable[[list[str]], Any]]:
         """The scope condition of one edge row: both endpoints (aliases a and b) are
         in scope, and the edge's own pack_id is absent or in scope. ``safe`` and the
         return value are as in ``_scoped_node_where``. ``safe_edge`` guards only the
-        edge, whose ``properties`` no required index covers."""
+        edge, whose ``properties`` no required index covers. ``owners`` adds the
+        condition that the edge belongs to a pack of the bind ``owners`` (#1297)."""
         a_where, transform = self._scoped_node_where("a.properties", bind_name, safe=safe)
         b_where, _ = self._scoped_node_where("b.properties", bind_name, safe=safe)
-        return f"{a_where} AND {b_where} AND {self._edge_pack_where(bind_name, safe=safe or safe_edge)}", transform
+        where = f"{a_where} AND {b_where} AND {self._edge_pack_where(bind_name, safe=safe or safe_edge)}"
+        if owners:
+            own_pack = self._dialect.json_truthy_text("e.properties", "pack_id")
+            source, _ = self._scoped_node_where("a.properties", "owners", safe=safe)
+            where += (
+                f" AND {self._edge_pack_where('owners', safe=safe or safe_edge)}"
+                f" AND ({own_pack} IS NOT NULL OR ({source}))"
+            )
+        return where, transform
 
     def _edge_pack_where(self, bind_name: str, *, safe: bool) -> str:
         truthy = self._dialect.json_truthy_text("e.properties", "pack_id")
@@ -4165,18 +4183,64 @@ class _SqlGraphStoreBase(abc.ABC):
             entry["property_decode_error"] = True
         return entry
 
-    def _edges_by_id_pages(self, packs: list[str], limit: int, include_revisions: bool) -> list[Any]:
+    def _edge_source_ids(self, packs: list[str], include_revisions: bool) -> Iterator[str]:
+        """Yield the source ids of the edges whose own pack is in ``packs``, in key order (#1297).
+
+        The rows of a few edges are read and sorted. For more edges, a walk of the
+        source index keeps the rowids that the pack index gives, and it reads no row. The
+        walk stops when a page is full. The pages grow, because each one starts with all
+        rowids of the packs."""
+        table = self._table("graph_edges")
+        in_pack, transform = self._dialect.in_string_array(self._dialect.json_get("properties", "pack_id"), ":packs")
+        bind = {"packs": transform(packs)}
+        kept = "" if include_revisions else f" AND {not_content_sql('from_id')}"
+        counted = self._fetch_one(
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM {table} WHERE {in_pack} LIMIT :most)", {**bind, "most": _SMALL_SCOPE + 1}
+        )
+        if counted[0] <= _SMALL_SCOPE:
+            yield from sorted({row[0] for row in self._fetch_all(f"SELECT from_id FROM {table} WHERE {in_pack}{kept}", bind)})
+            return
+        after, size = "", _LEAST_ID_PAGE
+        while True:
+            ids = [row[0] for row in self._fetch_all(
+                f"SELECT DISTINCT from_id FROM {table} WHERE from_id > :after{kept}"
+                f" AND +rowid IN (SELECT rowid FROM {table} WHERE {in_pack}) ORDER BY from_id LIMIT :size",
+                {**bind, "after": after, "size": size},
+            )]
+            yield from ids
+            if len(ids) < size:
+                return
+            after, size = ids[-1], size * 4
+
+    def _edges_by_id_pages(
+        self, packs: list[str], limit: int, include_revisions: bool, owners: list[str]
+    ) -> list[Any] | None:
         """The rows of ``export_edges_scoped`` from ``_scope_id_pages``.
 
         An edge sorts by its source first. So the edge keys of one page of sources
         are read and sorted, and then the endpoints and the properties are read for
-        about as many edges as the limit still needs."""
+        about as many edges as the limit still needs.
+
+        An edge of ``owners`` (#1297) starts at a node of these packs, or it has one of
+        them as its own pack. The second kind needs the pack index of the edges."""
         nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
-        where, transform = self._scoped_edge_where("packs", safe_edge=True)
+        pages = self._scope_id_pages(owners or packs, limit, include_revisions=include_revisions)
+        own: dict[str, Any] = {}
+        where, transform = self._scoped_edge_where("packs", safe_edge=True, owners=bool(owners))
+        if owners:
+            if not self._fetch_one(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=:name", {"name": EDGE_PACK_INDEX.name}
+            ):
+                return None
+            own["owners"] = transform(owners)
+            both = heapq.merge(chain.from_iterable(pages), self._edge_source_ids(owners, include_revisions))
+            sources = (node_id for node_id, _ in groupby(both))
+            # Small pages: a source that is not needed can cost a walk of an index.
+            pages = iter(lambda: list(islice(sources, _LEAST_ID_PAGE)), [])
         from_page, bind = self._dialect.in_string_array("from_id", ":ids")
         to_kept = "" if include_revisions else f" AND {not_content_sql('to_id')}"
         rows: list[Any] = []
-        for page in self._scope_id_pages(packs, limit, include_revisions=include_revisions):
+        for page in pages:
             keys = sorted(map(tuple, self._fetch_all(
                 f"SELECT from_id, relation, to_id FROM {edges} WHERE {from_page}{to_kept}", {"ids": bind(page)}
             )))
@@ -4191,7 +4255,7 @@ class _SqlGraphStoreBase(abc.ABC):
                     f" JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id"
                     f" JOIN {nodes} b ON e.to_type=b.node_type AND e.to_id=b.node_id"
                     f" WHERE (e.from_id, e.relation, e.to_id) IN (VALUES {values}) AND {where}",
-                    {**params, "packs": transform(packs)},
+                    {**params, **own, "packs": transform(packs)},
                 )
                 rows += sorted(found, key=lambda row: (row[8], row[5], row[9]))
                 if len(rows) >= limit:
