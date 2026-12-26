@@ -72,7 +72,7 @@ logger = logging.getLogger(__name__)
                 },
                 "use_rerank": {
                     "type": "boolean",
-                    "description": "Apply RRF + BM25 cross-score reranking and mix in the similarity to the question (default true).",
+                    "description": "Rerank by RRF, BM25 and similarity (default true).",
                     "default": True,
                 },
                 "pack_ids": {
