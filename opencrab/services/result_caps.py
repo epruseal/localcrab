@@ -38,7 +38,7 @@ QUERY_FIELD_CHAR_LIMIT = 4000
 # was not measured.
 QUERY_RESPONSE_CHAR_BUDGET = 500_000
 
-_FULL_TEXT_TOOL = "ontology_get_source_range"
+FULL_TEXT_TOOL = "ontology_get_source_range"
 _FULL_NODE_TOOL = "ontology_get_node"
 _SOURCE_LOCATOR_VERSION = "1"
 _FOLD_KEY = "folded_duplicates"
@@ -173,13 +173,19 @@ def _capture_evidence(item: Any, *, folded: bool) -> _Evidence:
     )
 
 
+def source_locator(source_id: str, pack_id: str, source_digest: str) -> dict[str, str]:
+    """The argument that ``ontology_get_source_range`` takes for one source row."""
+    return {"version": _SOURCE_LOCATOR_VERSION, "source_id": source_id, "pack_id": pack_id,
+            "source_digest": source_digest}
+
+
 def _valid_locator(provenance: Any) -> dict[str, str] | None:
     if not isinstance(provenance, dict):
         return None
     keys = ("source_id", "pack_id", "source_digest")
     if not all(isinstance(provenance.get(key), str) for key in keys):
         return None
-    return {"version": _SOURCE_LOCATOR_VERSION, **{key: provenance[key] for key in keys}}
+    return source_locator(*(provenance[key] for key in keys))
 
 
 def window_warnings(offset: int, limit: int) -> list[str]:
@@ -305,7 +311,7 @@ def cap_query_item(
         )
         if locator is not None:
             truncation["source_locator"] = locator
-            truncation["full_text_tool"] = _FULL_TEXT_TOOL
+            truncation["full_text_tool"] = FULL_TEXT_TOOL
         elif text_changed or transformed:
             if node_has_rest:
                 truncation["full_text_tool"] = _FULL_NODE_TOOL
