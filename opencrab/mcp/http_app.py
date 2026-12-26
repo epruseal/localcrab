@@ -61,7 +61,8 @@ header, a blank token) stay 401 and never enter the queue. See
 ``docs/issue-580-auth-unavailable.md``.
 
 SHUTDOWN (#932, #590). A stop signal ends every wait for a busy write.lock and
-refuses tool calls that have not started. A running call gets until
+refuses tool calls that have not started. A request body that does not arrive soon
+after the signal gets a 503 (#1282). A running call gets until
 ``MCP_HTTP_SHUTDOWN_TIMEOUT``. Then ``mcp_shutdown_scope`` stops the BM25 worker
 and closes the stores. See ``docs/issue-932-http-shutdown.md``.
 
@@ -336,7 +337,7 @@ def _pool(name: str) -> ThreadPoolExecutor:
 # router writes the route into the scope after the request starts. `_cut` holds
 # the entries of the requests that ended by the cancellation of a stopping server.
 _stopping = False
-_stopping_since = 0.0  # ``time.monotonic()`` of the stop signal
+_stopping_since = 0.0  # ``time.monotonic()`` of the first stop signal
 _running: dict[object, tuple[str | dict[str, Any], float]] = {}
 _cut: list[tuple[str | dict[str, Any], float]] = []
 _RUNNING_LOCK = threading.Lock()
@@ -344,10 +345,11 @@ _RUNNING_LOCK = threading.Lock()
 # the BM25 worker wait (2 seconds plus tools.CONTEXT_CLOSE_SECONDS) and the
 # store closes. In the REST app it covers the cleanup of both contexts (#933).
 _CLEANUP_SECONDS = 10.0
-# #1282: how long a request body can still arrive after a stop signal, and how often
-# a read that waits for it looks at `_stopping`. A short graceful timeout shortens both.
+# #1282: how long a request body can still arrive after a stop signal. A short graceful
+# timeout shortens it. `_body_reads` holds the reads that wait for a part of a body. The
+# signal handler puts the callback of each one on its loop, and that sets the time limit.
 _BODY_GRACE_SECONDS = 1.0
-_STOP_CHECK_SECONDS = 0.1
+_body_reads: dict[asyncio.Timeout, tuple[asyncio.AbstractEventLoop, Callable[[], None]]] = {}
 
 
 class _ServerStoppingError(Exception):
@@ -355,14 +357,22 @@ class _ServerStoppingError(Exception):
 
 
 def _begin_shutdown() -> None:
-    """Refuse calls that have not started and end write.lock waits.
+    """Refuse calls that have not started, end write.lock waits and limit body reads.
 
-    A signal handler calls this. It only sets flags.
+    A signal handler calls this. It takes no lock: it sets flags and wakes the loop.
+    A second signal does not give the body reads more time.
     """
     global _stopping, _stopping_since
-    _stopping_since = time.monotonic()
+    if not _stopping:
+        _stopping_since = time.monotonic()
     _stopping = True
     cancel_write_lock_waits()
+    for loop, end_after_grace in list(_body_reads.values()):
+        loop.call_soon_threadsafe(end_after_grace)
+
+
+def _grace_left(grace: float) -> float:
+    return max(0.0, _stopping_since + grace - time.monotonic())
 
 
 def _run_call(label: str, fn: Callable[..., Any], *args: Any) -> Any:
@@ -417,8 +427,8 @@ class EndBodyReadAtStop:
     A client can send a part of a body and then nothing. Most uvicorn versions wait
     for the rest until the graceful timeout. ``_BODY_GRACE_SECONDS`` after a stop
     signal the read ends as if the client had left, and the client gets a 503 in
-    place of the answer to a cut body. No handler or tool ran yet. A request whose
-    body is complete runs as before.
+    place of the answer to a cut body. No REST handler and no tool ran yet: both need
+    the whole body. A request whose body is complete runs as before.
 
     It must be the innermost middleware, so that the others see the 503.
     """
@@ -429,7 +439,6 @@ class EndBodyReadAtStop:
         self.app = app
         # The 503 must leave before the server cancels the request.
         self.grace = min(_BODY_GRACE_SECONDS, get_settings().mcp_http_shutdown_timeout / 4)
-        self.check = min(_STOP_CHECK_SECONDS, self.grace)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -441,22 +450,29 @@ class EndBodyReadAtStop:
             nonlocal complete, cut
             if complete:
                 return await receive()
-            message = asyncio.ensure_future(receive())
+            loop = asyncio.get_running_loop()
+
+            def end_after_grace() -> None:
+                if limit in _body_reads and not limit.expired():
+                    limit.reschedule(loop.time() + _grace_left(self.grace))
+
             try:
-                while True:
-                    await asyncio.wait({message}, timeout=self.check)
-                    if message.done():
-                        got = message.result()
-                        complete = got["type"] == "http.request" and not got.get("more_body", False)
-                        # uvicorn 0.43 and 0.44 end the read themselves at a stop.
-                        cut = cut or _stopping and got["type"] == "http.disconnect"
-                    if not complete and _stopping and time.monotonic() >= _stopping_since + self.grace:
-                        cut = True
-                        return {"type": "http.disconnect"}
-                    if message.done():
-                        return got
-            finally:
-                message.cancel()
+                async with asyncio.timeout(None) as limit:
+                    _body_reads[limit] = (loop, end_after_grace)
+                    if _stopping:  # A part that the server already has is read even with no time left.
+                        end_after_grace()
+                    try:
+                        got = await receive()
+                    finally:
+                        del _body_reads[limit]
+            except TimeoutError:
+                if not limit.expired():
+                    raise
+                got = {"type": "http.disconnect"}
+            complete = got["type"] == "http.request" and not got.get("more_body", False)
+            # uvicorn 0.43 and 0.44 end the read themselves at a stop.
+            cut = _stopping and got["type"] == "http.disconnect"
+            return got
 
         async def answer(message: Any) -> None:
             nonlocal started

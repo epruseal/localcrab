@@ -14,11 +14,11 @@ REST 서버는 실행 중인 REST 요청을 시한 없이 기다렸다(#933). �
 
 `/mcp` 라우터를 싣는 두 앱(`create_app`, `apps/api`)의 lifespan이 `mcp_shutdown_scope`(`opencrab/mcp/http_app.py`)를 쓴다. 이 범위는 기동 단계까지 감싼다. 저장소 부트스트랩도 `write.lock`을 기다릴 수 있기 때문이다.
 
-1. SIGTERM이나 SIGINT가 오면 `_begin_shutdown`이 표시 두 개를 세우고 uvicorn의 처리기를 부른다. 신호 처리기 안에서는 잠금을 쓰지 않는다. 그래서 표시는 `threading.Event`가 아니라 속성이다. uvicorn은 요청이 끝난 뒤에야 lifespan 종료를 보낸다. 그래서 lifespan 종료에서 표시를 세우면 늦다. 범위에 들어가기 전에 온 신호는 uvicorn 서버의 `should_exit`로 알아내 표시를 세운다.
+1. SIGTERM이나 SIGINT가 오면 `_begin_shutdown`이 표시를 세우고, 본문을 기다리는 읽기에 시한을 걸도록 이벤트 루프를 깨우고, uvicorn의 처리기를 부른다. 신호 처리기 안에서는 잠금을 쓰지 않는다. 그래서 표시는 `threading.Event`가 아니라 속성이다. uvicorn은 요청이 끝난 뒤에야 lifespan 종료를 보낸다. 그래서 lifespan 종료에서 표시를 세우면 늦다. 범위에 들어가기 전에 온 신호는 uvicorn 서버의 `should_exit`로 알아내 표시를 세운다.
 2. 다른 프로세스가 쥔 `write.lock`을 기다리던 쓰기는 다음 확인에서 `WriteLockWaitCancelledError`로 끝난다. 아무것도 쓰기 전이다. 도구 응답은 `isError: true`다. 쓰기의 임베딩은 이 대기 앞에서 돈다(#331). 기동 단계의 대기도 같은 방식으로 끝나고 기동은 실패한다. 단일 SQLite 파일의 수명 잠금 대기는 `LifetimeLockWaitCancelledError`로 끝난다(4절).
 3. 풀의 대기열에 있던 단일 도구 호출은 실행하지 않는다. 503과 `Retry-After`로 답한다.
 4. 일괄 요청은 항목 사이에서 멈춘다. 남은 항목은 실행하지 않았다는 JSON-RPC 오류를 받는다. `id`가 없는 항목은 응답 없이 버린다.
-5. 본문이 아직 다 오지 않은 요청은 신호 뒤 `_BODY_GRACE_SECONDS`까지만 기다린다. 이 유예는 `MCP_HTTP_SHUTDOWN_TIMEOUT`의 4분의 1을 넘지 않는다. 그 안에 다 오지 않으면 읽기를 끝내고 503과 `Retry-After`로 답한다. 아무것도 실행하기 전이다(`EndBodyReadAtStop`, #1282). uvicorn 0.43과 0.44는 스스로 읽기를 끝내므로 유예 없이 503이다. 실행 중인 호출과 REST 요청은 `MCP_HTTP_SHUTDOWN_TIMEOUT`까지 기다린다. 이 값은 uvicorn의 `timeout_graceful_shutdown`이다. `opencrab serve`와 `python -m apps.api.main`이 이 값을 준다.
+5. 본문이 아직 다 오지 않은 요청은 신호 뒤 `_BODY_GRACE_SECONDS`까지만 기다린다. 이 유예는 `MCP_HTTP_SHUTDOWN_TIMEOUT`의 4분의 1을 넘지 않는다. 그 안에 다 오지 않으면 읽기를 끝내고 503과 `Retry-After`로 답한다. REST의 처리기도 도구도 실행하기 전이다(`EndBodyReadAtStop`, #1282). `/mcp`의 토큰 확인이 유예 뒤에 끝나면 서버가 이미 받아 둔 본문만 읽는다. 큰 본문은 503이 될 수 있다. uvicorn 0.43과 0.44는 스스로 읽기를 끝내므로 유예 없이 503이다. 실행 중인 호출과 REST 요청은 `MCP_HTTP_SHUTDOWN_TIMEOUT`까지 기다린다. 이 값은 uvicorn의 `timeout_graceful_shutdown`이다. `opencrab serve`와 `python -m apps.api.main`이 이 값을 준다.
 6. 실행 중인 호출도 REST 요청도 없으면 BM25 워커를 멈추고, 워커가 끝난 뒤에 도구 저장소를 닫는다. REST 앱은 그 앞에서 자기 컨텍스트를 같은 순서로 닫는다. 하나라도 남았으면 두 컨텍스트를 모두 열어 둔다. 토큰 저장소는 닫지 않는다. 인증 워커(`mcp-auth`)가 읽기만 하고, 요청이 끝난 뒤에도 조회가 남을 수 있기 때문이다(#580). 서버가 정리를 기다리는 시간의 상한은 `_CLEANUP_SECONDS`다. 배경의 데우기(#959)도 실행 중인 호출로 센다. 5번은 그것을 기다리지 않으므로, 데우는 도중에 멈추면 저장소를 닫지 않고 `warm start`를 이름으로 남긴다. 그 스레드가 다음 확인까지 쉬는 동안(#1253)은 세지 않으므로 저장소를 닫는다.
 7. uvicorn이 받은 신호를 다시 올려 프로세스가 끝난다.
 
@@ -118,6 +118,6 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 
 ## 7. 재현
 
-`"<워크트리>/.venv/bin/python" -m pytest tests/test_issue932_http_shutdown.py tests/test_issue933_rest_shutdown.py -q`
+`"<워크트리>/.venv/bin/python" -m pytest tests/test_issue932_http_shutdown.py tests/test_issue933_rest_shutdown.py tests/test_issue1282_body_read_stop.py -q`
 
-두 파일의 앞부분은 실제 서버를 띄우고 SIGTERM을 보낸다.
+세 파일의 앞부분은 실제 서버를 띄우고 SIGTERM을 보낸다.

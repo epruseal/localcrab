@@ -62,7 +62,6 @@ def test_the_other_middlewares_see_the_503():
 
 @pytest.fixture
 def grace(clean_state, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(http_mod, "_STOP_CHECK_SECONDS", 0.02)
     monkeypatch.setattr(http_mod, "_BODY_GRACE_SECONDS", 0.3)
 
 
@@ -116,7 +115,7 @@ def test_a_body_that_ends_within_the_grace_is_served(grace):
 
 
 def test_a_client_that_keeps_sending_small_parts_does_not_delay_the_stop(grace):
-    """조각이 확인 간격보다 자주 와도 유예는 한 번뿐이다."""
+    """유예는 신호부터 잰다. 조각마다 다시 시작하지 않는다."""
     statuses, bodies, seconds = _serve_one(_chunks(0.005, 100_000))
     assert (statuses, bodies) == ([503], [])
     assert 0.3 <= seconds < 10
@@ -129,6 +128,82 @@ def test_a_read_that_the_server_ends_is_a_503_only_at_a_stop(grace, stop, status
         return {"type": "http.disconnect"}
 
     assert _serve_one(receive, stop=stop)[0] == [status]
+
+
+@pytest.mark.parametrize("pause", [0.35, 0.5])
+def test_a_last_part_after_the_grace_is_too_late(grace, pause):
+    statuses, bodies, seconds = _serve_one(_chunks(pause, 1))
+    assert (statuses, bodies) == ([503], [])
+    assert 0.3 <= seconds < pause + 5
+
+
+def test_a_body_that_the_server_already_has_is_served_after_the_grace(grace, monkeypatch):
+    """토큰 확인이 늦게 끝나 유예 뒤에 처음 읽는 요청이다."""
+    monkeypatch.setattr(http_mod, "_BODY_GRACE_SECONDS", 0.0)
+
+    async def receive():
+        return {"type": "http.request", "body": b"x", "more_body": False}
+
+    assert _serve_one(receive)[:2] == ([200], [b"x"])
+
+
+def test_more_stop_signals_do_not_give_more_time(grace):
+    async def receive():
+        while True:
+            await asyncio.sleep(0.1)
+            http_mod._begin_shutdown()
+
+    statuses, _, seconds = _serve_one(receive)
+    assert statuses == [503] and seconds < 5
+
+
+def test_a_signal_during_the_cleanup_of_a_cut_read_is_harmless(grace):
+    errors = []
+
+    async def receive():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _, context: errors.append(context))
+        try:
+            await asyncio.sleep(_WAIT)
+        finally:
+            http_mod._begin_shutdown()
+            await asyncio.sleep(0.05)
+
+    assert _serve_one(receive)[0] == [503]
+    assert errors == []
+
+
+def test_a_stop_reaches_a_read_that_waits(grace):
+    """신호가 오기 전부터 기다리던 읽기다."""
+    async def receive():
+        asyncio.get_running_loop().call_later(0.1, http_mod._begin_shutdown)
+        await asyncio.sleep(_WAIT * 2)
+
+    statuses, _, seconds = _serve_one(receive, stop=False)
+    assert statuses == [503] and 0.4 <= seconds < 5
+    assert http_mod._body_reads == {}
+
+
+def test_an_answer_that_started_before_the_cut_goes_on(grace):
+    sent = []
+
+    async def receive():
+        await asyncio.sleep(_WAIT)
+
+    async def inner(scope, receive, send):  # noqa: ARG001
+        await send("start")
+        assert await receive() == {"type": "http.disconnect"}
+        await send("end")
+
+    async def send(message):
+        sent.append(message)
+
+    async def run() -> None:
+        http_mod._begin_shutdown()
+        await http_mod.EndBodyReadAtStop(inner)({"type": "http"}, receive, send)
+
+    asyncio.run(run())
+    assert sent == ["start", "end"]
 
 
 def test_a_slow_body_is_read_to_its_end_without_a_stop(grace):
@@ -166,25 +241,36 @@ def test_a_request_whose_body_is_complete_keeps_its_own_wait(grace):
     assert sent == [200] and seconds >= 0.6
 
 
-def test_a_cancelled_read_ends_the_read_below_it(grace):
-    ended = []
+@pytest.mark.parametrize("ended_by", ["cancel", "grace"])
+def test_the_read_below_cleans_up_before_the_request_goes_on(grace, ended_by):
+    steps = []
 
     async def receive():
         try:
             await asyncio.sleep(_WAIT)
         finally:
-            ended.append(True)
+            await asyncio.sleep(0.05)
+            steps.append("clean")
 
     async def inner(scope, receive, send):  # noqa: ARG001
-        await receive()
+        try:
+            await receive()
+        finally:
+            steps.append("request")
+
+    async def send(message):
+        pass
 
     async def run() -> None:
-        request = asyncio.create_task(http_mod.EndBodyReadAtStop(inner)({"type": "http"}, receive, None))
-        await asyncio.wait([request], timeout=0.1)
-        request.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await request
-        await asyncio.sleep(0.05)
-        assert ended == [True]  # 루프가 끝나며 하는 취소보다 앞이다
+        request = asyncio.create_task(http_mod.EndBodyReadAtStop(inner)({"type": "http"}, receive, send))
+        await asyncio.wait([request], timeout=0.05)
+        if ended_by == "cancel":
+            request.cancel()
+        else:
+            http_mod._begin_shutdown()
+        await asyncio.wait([request])
+        assert request.cancelled() is (ended_by == "cancel")
 
     asyncio.run(run())
+    assert steps == ["clean", "request"]
+    assert http_mod._body_reads == {}
