@@ -1590,14 +1590,20 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 - 모델 검증 오류의 응답 `detail`은 오류 목록이다. 항목에 `input`이 없다. FastAPI의 기본 응답은 보낸
   값을 `input`에 되돌려 쓰는데, 그 값에 인증 정보가 있을 수 있고, 고립 서러게이트나 유한하지 않은 수가
   있으면 응답을 만들지 못해 500이 된다.
-- 토큰 검사가 이 규칙보다 먼저다. JSON으로 해석하지 못한 본문만 토큰 검사 전에 거부된다. 문법 오류는
-  422와 오류 목록이고, UTF-8이 아닌 본문은 400이며 `detail`이 문자열이다.
+- 토큰 검사가 본문 읽기보다 먼저다(#1285). `TokenFirstRoute`(`apps/api/main.py`)가 `require_auth`에 기대는
+  경로에서 그 함수를 먼저 부르고, 경로의 `Depends(require_auth)`는 그 답을 쓴다. 그래서 토큰이 없거나 틀린
+  요청은 본문이 무엇이든 401이고 서버는 본문을 읽지 않는다. 확인은 요청마다 한 번이므로, 본문을 보내는
+  동안 폐기한 토큰은 다음 요청부터 거부된다.
+- 본문은 32MiB까지다. `/mcp`도 같다. 값은 `opencrab/mcp/http_app.py`의 `MAX_BODY_BYTES`다. `Content-Length`가
+  넘으면 읽기 전에, 길이를 알리지 않은 본문은 받은 바이트가 넘는 때에 413으로 끝난다.
+- JSON 문법 오류는 422와 오류 목록이고, UTF-8이 아닌 본문은 400이며 `detail`이 문자열이다.
 - 질의 매개변수를 받는 GET 경로는 `/api/manifest` 하나다. `space`나 `relation`에 문법에 없는 이름을 주면 422이고
   `detail`은 `error`(`unknown_grammar_name`), `detail`, `allowed`가 있는 객체다(#1089). 다른 GET 경로는 받지 않는다. 모르는
   매개변수는 무시한다.
 
 ```bash
-.venv/bin/pytest tests/test_issue644_rest_request_input.py tests/test_issue1010_rest_refusals.py -q
+.venv/bin/pytest tests/test_issue644_rest_request_input.py tests/test_issue1010_rest_refusals.py \
+  tests/test_issue1285_auth_before_body.py -q
 ```
 
 ## 17. 질의 도중 읽기 범위가 줄어드는 경우 (#826)

@@ -26,18 +26,16 @@ from tests.test_issue932_http_shutdown import (  # noqa: F401 -- fixtures
 from tests.test_issue933_rest_shutdown import _CUT, _REPO_ROOT, _REST_ENTRY
 
 
-@pytest.mark.parametrize(("app", "path", "token", "timeout"), [
-    ("cli", "/mcp", True, "20"), ("rest", "/mcp", True, "20"),
-    ("rest", "/api/ingest", True, "20"), ("rest", "/api/ingest", False, "20"),
-    ("cli", "/mcp", True, "0.5"), ("rest", "/api/ingest", False, "0.5"),  # 유예보다 짧은 종료 시한
+@pytest.mark.parametrize(("app", "path", "timeout"), [
+    ("cli", "/mcp", "20"), ("rest", "/mcp", "20"), ("rest", "/api/ingest", "20"),
+    ("cli", "/mcp", "0.5"), ("rest", "/api/ingest", "0.5"),  # 유예보다 짧은 종료 시한
 ])
-def test_half_a_body_does_not_delay_the_stop(serve, app, path, token, timeout):  # noqa: F811
+def test_half_a_body_does_not_delay_the_stop(serve, app, path, timeout):  # noqa: F811
     options = {"entry": _REST_ENTRY, "PYTHONPATH": str(_REPO_ROOT)} if app == "rest" else {}
     server = serve(MCP_HTTP_SHUTDOWN_TIMEOUT=timeout, **options)
     assert server.post(_node(0))[0] == 200  # 도구 저장소를 연다
-    head = [f"POST {path} HTTP/1.1", "host: localhost", "content-type: application/json", "content-length: 100"]
-    if token:
-        head.append(f"authorization: Bearer {server.secret}")
+    head = [f"POST {path} HTTP/1.1", "host: localhost", "content-type: application/json", "content-length: 100",
+            f"authorization: Bearer {server.secret}"]
     with contextlib.closing(socket.create_connection(("127.0.0.1", server.port), _WAIT)) as conn:
         conn.sendall("\r\n".join([*head, "", '{"text"']).encode())
         time.sleep(1.0)  # 앱이 본문을 기다리기 시작한다
@@ -54,7 +52,7 @@ def test_half_a_body_does_not_delay_the_stop(serve, app, path, token, timeout): 
 
 def test_the_other_middlewares_see_the_503():
     for app in (http_mod.create_app(), api.app):
-        assert app.user_middleware[-1].cls is http_mod.AnswerCutBodyAtStop
+        assert app.user_middleware[-1].cls is http_mod.BodyReadRules
 
 
 @pytest.mark.parametrize("name", ["cli", "rest"])
@@ -102,7 +100,7 @@ def grace(clean_state, monkeypatch):  # noqa: F811
 
 
 def _both(inner):
-    return http_mod.EndBodyReadAtStop(http_mod.AnswerCutBodyAtStop(inner))
+    return http_mod.EndBodyReadAtStop(http_mod.BodyReadRules(inner))
 
 
 def _serve_one(receive, *, stop: bool = True):
@@ -131,7 +129,7 @@ def _serve_one(receive, *, stop: bool = True):
         started = time.monotonic()
         if stop:
             http_mod._begin_shutdown()
-        scope = {"type": "http", "method": "POST", "path": "/"}
+        scope = {"type": "http", "method": "POST", "path": "/", "headers": []}
         await asyncio.wait_for(_both(inner)(scope, receive, send), _WAIT)
         return time.monotonic() - started
 
@@ -239,7 +237,7 @@ def test_an_answer_that_started_before_the_cut_goes_on(grace):
 
     async def run() -> None:
         http_mod._begin_shutdown()
-        await _both(inner)({"type": "http"}, receive, send)
+        await _both(inner)({"type": "http", "headers": []}, receive, send)
 
     asyncio.run(run())
     assert sent == ["start", "end"]
@@ -273,7 +271,7 @@ def test_a_request_whose_body_is_complete_keeps_its_own_wait(grace):
             sent.append(message["status"])
 
         started = time.monotonic()
-        await _both(inner)({"type": "http"}, receive, send)
+        await _both(inner)({"type": "http", "headers": []}, receive, send)
         return sent, time.monotonic() - started
 
     sent, seconds = asyncio.run(run())
@@ -301,7 +299,7 @@ def test_the_read_below_cleans_up_before_the_request_goes_on(grace, ended_by):
         pass
 
     async def run() -> None:
-        request = asyncio.create_task(_both(inner)({"type": "http"}, receive, send))
+        request = asyncio.create_task(_both(inner)({"type": "http", "headers": []}, receive, send))
         await asyncio.wait([request], timeout=0.05)
         if ended_by == "cancel":
             request.cancel()
