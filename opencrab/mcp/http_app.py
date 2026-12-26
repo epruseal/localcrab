@@ -77,6 +77,7 @@ import contextvars
 import logging
 import queue
 import random
+import re
 import signal
 import threading
 import time
@@ -140,6 +141,8 @@ __all__ = [
 _TOKEN_PARAM = "token"
 _TOKEN_MASK = "***"
 _REDACTED_LOGGERS = ("uvicorn.access", "uvicorn.asgi", "uvicorn.error")
+# A parameter in a path: a separator, the name, and ``=``. Each can be percent-encoded.
+_PATH_PARAMETER = re.compile(r"(?:[?&]|%3F|%26)((?:(?!%3F|%26|%3D)[^?&=])+)(?:=|%3D)", re.IGNORECASE)
 
 
 def _redact_query(query: str) -> str:
@@ -157,9 +160,21 @@ def _redact_query(query: str) -> str:
     return "&".join(parts)
 
 
+def _redact_path(path: str) -> str:
+    """Mask a ``token`` parameter in a path (#1290).
+
+    A client can encode the ``?`` of its URL, and then the query is a part of the
+    path. The end of the value is unknown there, so the mask covers the rest of the path.
+    """
+    for parameter in _PATH_PARAMETER.finditer(path):
+        if unquote(parameter[1]) == _TOKEN_PARAM:
+            return path[: parameter.end()] + _TOKEN_MASK
+    return path
+
+
 def _redact_target(target: str) -> str:
     path, sep, query = target.partition("?")
-    return f"{path}?{_redact_query(query)}" if sep else target
+    return f"{_redact_path(path)}{sep}{_redact_query(query)}"
 
 
 def _scrub_log_arg(arg: Any) -> Any:
@@ -170,6 +185,9 @@ def _scrub_log_arg(arg: Any) -> Any:
         # scope the app reads is never touched.
         scrubbed = dict(arg)
         scrubbed["query_string"] = _redact_query(arg["query_string"].decode("latin-1")).encode("latin-1")
+        scrubbed["path"] = _redact_path(arg["path"])
+        if arg.get("raw_path") is not None:  # optional in ASGI
+            scrubbed["raw_path"] = _redact_path(arg["raw_path"].decode("latin-1")).encode("latin-1")
         return scrubbed
     return arg
 
