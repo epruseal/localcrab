@@ -28,12 +28,6 @@ def _boom(*_args, **_kwargs):
     raise RuntimeError(f"{MARK} {QUESTION}")
 
 
-@pytest.fixture
-def quiet(monkeypatch):
-    """느린 장치의 지연 경고는 이 시험의 대상이 아니다."""
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-
-
 def _world(mode, tmp_path, monkeypatch):
     dep = Deployment(tmp_path / "store", monkeypatch, mode)
     try:
@@ -45,12 +39,12 @@ def _world(mode, tmp_path, monkeypatch):
 
 
 @pytest.fixture(params=MODES)
-def world(request, tmp_path, monkeypatch, quiet):
+def world(request, tmp_path, monkeypatch):
     yield from _world(request.param, tmp_path, monkeypatch)
 
 
 @pytest.fixture(params=SQLITE_MODES)
-def sqlite_world(request, tmp_path, monkeypatch, quiet):
+def sqlite_world(request, tmp_path, monkeypatch):
     yield from _world(request.param, tmp_path, monkeypatch)
 
 
@@ -285,7 +279,7 @@ def test_an_answer_without_a_failure_is_as_before(world, monkeypatch):
 
 
 @pytest.fixture
-def versions(tmp_path, monkeypatch, quiet):
+def versions(tmp_path, monkeypatch):
     env = SearchEnv(tmp_path / "s", monkeypatch)
     yield env
     env.close()

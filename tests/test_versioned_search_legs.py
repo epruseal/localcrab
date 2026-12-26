@@ -153,7 +153,6 @@ def _bm25_ids(env, version, k):
 def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, caplog, mode, wide_part):
     """H-T01 BM25: DB 전체 계산과 가지치기의 두 후보 입구(#1215) 모두 오라클과 같다."""
     monkeypatch.setattr("opencrab.stores._node_bm25_scope.WIDE_PART", wide_part)
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
     monkeypatch.setenv("OPENCRAB_BM25_CACHE", "0")
     selected = {"n": 0}
     if mode == "prune":
@@ -188,7 +187,6 @@ def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, caplog
 def test_node_bm25_score_does_not_depend_on_coordinates(env, monkeypatch):
     """H-T17: 좌표만 다른 두 질의가 같은 개정본 문서를 내면 그 점수가 같다(10.1절)."""
     monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "0")
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
     specs = [("old", "2020-01-01", "2025-01-01", "alpha shared words"),
              ("new", "2025-01-01", None, "alpha other words")]
     ids = crowded(env, specs=specs)
@@ -296,7 +294,6 @@ def test_memory_bm25_path_drops_revisions_and_warns(env, monkeypatch, case):
 
 def test_memory_bm25_db_index_keeps_current_revision_past_the_window(env, monkeypatch):
     """H-T01b: DB 색인이 있으면 창을 넘겨 쓴 현재 판본이 BM25 결과에 있고 오라클과 같다."""
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
     ids = _window_env(env, monkeypatch)
     _ready(env)
     scope = env.scope()
@@ -365,9 +362,8 @@ def _two_spaces(env):
     return s_ids, t_ids
 
 
-def test_space_filter_keeps_accepted_revisions_of_the_space_in_every_leg(env, monkeypatch):
+def test_space_filter_keeps_accepted_revisions_of_the_space_in_every_leg(env):
     """H-T19: ``spaces=[S]``이면 S의 수용 개정본이 벡터, FTS, BM25에 나오고 T의 개정본은 어디에도 없다."""
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
     s_ids, t_ids = _two_spaces(env)
     scope = env.scope()
     content = env.content_of()

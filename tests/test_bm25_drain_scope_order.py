@@ -31,12 +31,6 @@ _WORDS = ["beam", "column", "load", "steel", "frame", "joint"]
 _WHEN = "2026-05-01T00:00:00+00:00"
 
 
-@pytest.fixture(autouse=True)
-def _no_latency_warning(monkeypatch):
-    """Keep wall-clock time out of the warning comparisons."""
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-
-
 class _NoBudgetClock:
     """``time`` for the store module: the drain deadline has passed at every check."""
 

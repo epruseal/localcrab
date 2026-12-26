@@ -39,9 +39,8 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True)
-def _no_latency_warning(monkeypatch):
-    """Keep wall-clock time and the caller's cache switch out of every test of this file."""
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
+def _no_cache_switch(monkeypatch):
+    """Keep the caller's cache switch out of every test of this file."""
     monkeypatch.delenv(cmod.SWITCH, raising=False)
 
 
