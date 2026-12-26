@@ -10,10 +10,13 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from opencrab.observability.url_text import redacted_url
 from opencrab.stores._pg_data_dir import pack_write
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import URL
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +57,7 @@ def write_lock_for_store(
     another process could race). Uses ``sqlalchemy.engine.url.make_url``
     rather than manual string-slicing so it also handles
     ``sqlite+pysqlite://``, a query string, or a relative path correctly —
-    not just the exact ``sqlite:///<dir>/opencrab.db`` shape
-    ``Settings.sqlite_url`` happens to produce today.
+    not just the URL that ``sqlite_file_url`` makes.
 
     ``own_file=True`` locks a name derived from *sql_store*'s own db
     filename (e.g. ``billing.db.lock``) instead of the shared
@@ -68,8 +70,8 @@ def write_lock_for_store(
     processes racing the same billing.db CREATE TABLE, without coupling to
     write.lock's holders.
 
-    Requires a genuine ``str`` for ``sql_store._url`` and for the parsed
-    database path (issue #329). A test double that only fakes
+    Requires a genuine ``str`` or ``URL`` for ``sql_store._url`` and a genuine
+    ``str`` for the database path (issue #329). A test double that only fakes
     ``_is_sqlite`` (e.g. a bare ``unittest.mock.MagicMock``) auto-vivifies
     every other attribute it is asked for, including ``_url``. Python's
     ``os.fspath()`` gives ``MagicMock`` a default ``__fspath__`` that
@@ -78,17 +80,17 @@ def write_lock_for_store(
     ``os.path.abspath()`` below turns that into a real absolute path and
     ``write_lock()``/``file_lock()`` create a stray directory (and a lock
     file inside it) under the current working directory. A real
-    ``SQLStore`` always stores a plain ``str`` in ``_url`` and
+    ``SQLStore`` always stores a ``str`` or a ``URL`` in ``_url`` and
     ``sqlalchemy.engine.make_url().database`` is always ``str | None``, so
     this guard changes nothing for real stores.
     """
     if not getattr(sql_store, "_is_sqlite", False):
         return contextlib.nullcontext()
-    url = getattr(sql_store, "_url", None)
-    if not isinstance(url, str):
-        return contextlib.nullcontext()
-    from sqlalchemy.engine import make_url
+    from sqlalchemy.engine import URL, make_url
 
+    url = getattr(sql_store, "_url", None)
+    if not isinstance(url, (str, URL)):
+        return contextlib.nullcontext()
     db_path = make_url(url).database
     if not isinstance(db_path, str) or not db_path or db_path == ":memory:":
         return contextlib.nullcontext()
@@ -103,6 +105,17 @@ def write_lock_for_store(
     from opencrab.locking import write_lock
 
     return write_lock(directory)
+
+
+def sqlite_file_url(path: str | os.PathLike[str]) -> URL:
+    """파일 경로의 SQLAlchemy 주소. ``SQLStore``와 ``create_engine``에 문자열로 바꾸지 않고 그대로 넘긴다(#1279).
+
+    문자열 주소는 다시 해석된다. 그때 ``?`` 뒤가 질의가 되고 SQLAlchemy 2.1은 ``%XX``를 풀어, 경로를 그대로 여는
+    다른 저장소와 다른 파일을 연다.
+    """
+    from sqlalchemy.engine import URL
+
+    return URL.create("sqlite", database=os.fspath(path))
 
 
 @contextlib.contextmanager
@@ -370,7 +383,7 @@ class SQLStore:
 
     def __init__(
         self,
-        url: str,
+        url: str | URL,
         *,
         create_tables: bool = True,
         shared: Any = None,
@@ -397,7 +410,7 @@ class SQLStore:
         self._shared_registered = False
         self._engine: Any = None
         self._available = False
-        self._is_sqlite = url.startswith("sqlite")
+        self._is_sqlite = (url if isinstance(url, str) else url.drivername).startswith("sqlite")
         # #671: 보호 검사가 판정하지 못한 파일의 거부 기록. 있으면 `_connect`가 파일을 열지 않고 비가용이 된다.
         self._open_refusal: BaseException | None = None
         self._refusal_db_path: str | None = None

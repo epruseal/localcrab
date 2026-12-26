@@ -62,11 +62,11 @@ class HashEmbedding:
 def _stores(root: Path):
     from opencrab.stores.local_graph_store import LocalGraphStore
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-    from opencrab.stores.sql_store import SQLStore
+    from opencrab.stores.sql_store import SQLStore, sqlite_file_url
     from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
     return (
-        SQLStore(f"sqlite:///{root / 'registry.db'}"),
+        SQLStore(sqlite_file_url(root / "registry.db")),
         LocalGraphStore(str(root / "graph.db")),
         LocalSQLDocStore(str(root / "doc.db")),
         SqliteVecStore(

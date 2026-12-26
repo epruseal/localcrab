@@ -321,14 +321,9 @@ def test_a_name_that_cannot_be_inspected_counts_as_data(new) -> None:
     assert code == 0 and "single.db" not in names(new), said
 
 
-def test_a_platform_or_path_without_one_file_starts_with_separate_files(new, monkeypatch) -> None:
+def test_a_platform_without_one_file_starts_with_separate_files(new, monkeypatch) -> None:
     from opencrab.stores.single_create import starts_as_one_file
 
-    real = new.parent / "a?b"
-    real.mkdir()
-    link = new.parent / "link"
-    link.symlink_to(real)
-    assert not starts_as_one_file(settings_for(link))
     assert starts_as_one_file(settings_for(new))
     monkeypatch.delattr(os, "O_DIRECTORY")
     assert not starts_as_one_file(settings_for(new))
@@ -350,14 +345,18 @@ def test_a_file_system_without_hard_links_starts_with_separate_files(new, monkey
 
 
 def test_the_work_folder_does_not_depend_on_the_temporary_folder(new, monkeypatch) -> None:
-    """SQLite URL은 ``?``에서 끊긴다. 시스템의 임시 폴더에 만들면 다른 DB를 연다."""
-    outside = new.parent / "t?x"
-    outside.mkdir()
-    (new.parent / "t").write_bytes(b"")
-    monkeypatch.setattr("tempfile.tempdir", str(outside))
+    """시스템의 임시 폴더는 다른 파일 시스템일 수 있어 하드 링크로 옮기지 못한다."""
+    real_link, linked = os.link, []
+
+    def link(old, *args, **options):
+        linked.append(Path(old))
+        real_link(old, *args, **options)
+
+    monkeypatch.setattr(os, "link", link)
     code, said = init()
     assert code == 0, said
-    assert names(new) == ROOT_FILES and (new.parent / "t").read_bytes() == b""
+    assert names(new) == ROOT_FILES
+    assert linked and all(path.is_relative_to(new) for path in linked)
 
 
 @pytest.mark.parametrize("name", ["write.lock", "bootstrap.lock"])

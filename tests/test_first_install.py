@@ -136,8 +136,8 @@ def test_old_data_behind_a_missing_folder_is_refused(tmp_path) -> None:
     assert not (tmp_path / "missing").exists()
 
 
-@pytest.mark.parametrize("value", ["", "  ", "a/b?c/d"], ids=["empty", "blank", "question_mark"])
-def test_a_folder_that_sqlite_would_not_use_is_refused(tmp_path, value) -> None:
+@pytest.mark.parametrize("value", ["", "  "], ids=["empty", "blank"])
+def test_a_blank_folder_is_refused(tmp_path, value) -> None:
     done = _run(tmp_path, "init", LOCAL_DATA_DIR=value)
     assert done.returncode == 1
     assert "LOCAL_DATA_DIR must be a folder path" in " ".join(done.stderr.split())

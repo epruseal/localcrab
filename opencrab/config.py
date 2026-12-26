@@ -11,10 +11,13 @@ import os
 import threading
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import URL
 
 logger = logging.getLogger(__name__)
 
@@ -83,8 +86,7 @@ def resolve_data_folder(value: str | Path) -> str:
 
     SQLite는 링크를 푼 뒤 ``..``를 처리하고 SQLAlchemy는 ``..``를 글자로 먼저 지운다. ``..``가 없으면
     저장소, 잠금, 검사가 같은 폴더를 본다. 두 방식이 다른 폴더를 가리키는 값은 거부한다. 한쪽을 고르면
-    다른 폴더에 있던 사용자와 토큰이 조용히 바뀐다. 링크의 이름은 남긴다. 링크가 가리키는 폴더의 이름에
-    ``?``가 있으면 SQLite URL이 그 자리에서 끊긴다.
+    다른 폴더에 있던 사용자와 토큰이 조용히 바뀐다. 링크의 이름은 남긴다.
     """
     folder = os.path.abspath(value)
     known = True
@@ -499,8 +501,10 @@ class Settings(BaseSettings):
         return self.vector_backend or ("pgvector" if self.storage_mode == "pg" else "sqlite-vec")
 
     @property
-    def sqlite_url(self) -> str:
-        return f"sqlite:///{self.local_data_dir}/opencrab.db"
+    def sqlite_url(self) -> URL:
+        from opencrab.stores.sql_store import sqlite_file_url
+
+        return sqlite_file_url(f"{self.local_data_dir}/opencrab.db")
 
 
 @lru_cache(maxsize=1)

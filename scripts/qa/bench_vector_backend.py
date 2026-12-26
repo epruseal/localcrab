@@ -30,6 +30,7 @@ import os
 import random
 import statistics
 import time
+from pathlib import Path
 
 
 def pctl(xs: list[float], p: float) -> float:
@@ -65,7 +66,7 @@ def bench_binary(args: argparse.Namespace) -> int:
     coarse_ks = [int(x) for x in args.coarse_ks.split(",") if x.strip()]
 
     # raw read-only connection for sampling + exact baseline
-    conn = sqlite3.connect(f"file:{args.src_db}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{Path(args.src_db).resolve().as_uri()}?mode=ro", uri=True)
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
     conn.enable_load_extension(False)
@@ -246,7 +247,7 @@ def bench_pg(args: argparse.Namespace) -> int:
     table = args.table
     pg_table = f"bench_pg_{int(time.time())}"
 
-    conn = sqlite3.connect(f"file:{args.src_db}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{Path(args.src_db).resolve().as_uri()}?mode=ro", uri=True)
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
     conn.enable_load_extension(False)

@@ -203,14 +203,6 @@ def test_a_setting_that_cannot_use_one_file_is_refused(lost, bad):
     assert rc == 1 and not lost.folder.exists(), said
 
 
-def test_a_path_that_sqlite_urls_cut_is_refused(lost, monkeypatch):
-    real = lost.folder.parent / "data?old"
-    real.mkdir()
-    lost.folder.symlink_to(real)
-    rc, said = restore(lost.set_dir, settings_for(lost.folder))
-    assert rc == 1 and "'?'" in said and os.listdir(real) == []
-
-
 def test_a_damaged_set_leaves_the_folder_new(lost):
     with open(lost.set_dir / "billing.db", "ab") as handle:
         handle.write(b"x")

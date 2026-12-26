@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 
@@ -33,8 +33,10 @@ class UnparseableDatabaseURLError(ArgumentError, ValueError):
     """
 
 
-def _parse(url: str) -> Any:
+def _parse(url: str | URL) -> Any:
     """Parse ``url`` with ``make_url``. A failure raises an error without the input text.
+
+    A ``URL`` has its parts already and is returned as is (#1279).
 
     A string that cannot be encoded as UTF-8 (a surrogate escape from bytes
     that are not UTF-8) is refused too: the driver would fail later with a
@@ -43,6 +45,8 @@ def _parse(url: str) -> Any:
     The new error is raised outside the ``except`` block, so it has no
     ``__context__`` that a traceback could print.
     """
+    if isinstance(url, URL):
+        return url
     try:
         url.encode("utf-8")
         return make_url(url)
@@ -81,7 +85,7 @@ def _check_libpq_conninfo(parsed: Any) -> None:
     raise UnparseableDatabaseURLError("database URL could not be parsed (value withheld)")
 
 
-def normalize_pg_url(url: str) -> str:
+def normalize_pg_url(url: str | URL) -> str | URL:
     """Return ``url`` with an explicit psycopg2 driver for bare PostgreSQL URLs.
 
     A URL that already names a driver (``postgresql+psycopg2://``,
@@ -118,7 +122,7 @@ def application_name() -> str:
     return f"opencrab/{__version__}"
 
 
-def pg_connect_args(url: str) -> dict[str, str]:
+def pg_connect_args(url: str | URL) -> dict[str, str]:
     """PostgreSQL URL이면 접속 이름을 담은 ``create_engine`` ``connect_args``. 그 밖은 빈 사전이다.
 
     ``connect_args``는 URL 질의의 같은 키보다 우선한다. 그래서 DSN에 다른 이름을 적어도 이 이름이 된다.

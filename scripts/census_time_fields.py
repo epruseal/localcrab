@@ -19,6 +19,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter
+from pathlib import Path
 
 TIME_KEY = re.compile(
     r"((^|_)date|(^|_)time|_at$|^at$|timestamp|publish|effective|enforce|promulg|valid|year|month|"
@@ -69,7 +70,7 @@ VERSION_TABLES = ("record_clock", "record_tx", "logical_targets", "versions", "c
 
 
 def query(path: str, sql: str):
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=5)
     try:
         conn.execute("PRAGMA query_only=ON")
         return conn.execute(sql).fetchall()

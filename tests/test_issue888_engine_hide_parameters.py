@@ -239,7 +239,7 @@ def local_stack(tmp_path, mock_embedding):
         conn.execute(text("INSERT INTO users (user_id, display_name, is_local) VALUES ('u888', 'u888', 0)"))
     try:
         yield {"sql": sql, "graph": graph, "docs": docs, "vec": vec, "hybrid": hybrid, "user": "u888",
-               "dir": tmp_path, "sqlite_path": settings.sqlite_url.removeprefix("sqlite:///")}
+               "dir": tmp_path, "sqlite_path": settings.sqlite_url.database}
     finally:
         worker = hybrid._bm25_worker
         hybrid.shutdown_bm25()

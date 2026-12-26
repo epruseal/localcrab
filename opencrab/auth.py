@@ -855,11 +855,9 @@ def maybe_bootstrap_on_empty() -> Principal | None:
     G1-G4 (§3.1) gate every side effect: opt-in must be exactly "1"
     (``bootstrap_on_empty_requested``), storage mode must be "sqlite" (the
     plugin contract only ever pins a local sqlite store),
-    ``LOCAL_DATA_DIR`` must be explicitly set and non-blank, must not
-    contain "?" (sqlalchemy's sqlite URL parsing truncates there, splitting
-    the checked/locked path from the connected one), and must already
-    exist as a directory (this function never creates one -- PLUGIN_DATA's
-    existence is the client's contract).
+    ``LOCAL_DATA_DIR`` must be explicitly set and non-blank, and must
+    already exist as a directory (this function never creates one --
+    PLUGIN_DATA's existence is the client's contract).
 
     Step 0 (§3.2): before ever taking the lock, mirror
     ``require_local_principal``'s own no-create precaution (the same
@@ -912,7 +910,7 @@ def _find_before_lock(settings: Any) -> Any:
             "the plugin's own local SQLite store."
         )
 
-    # G3: LOCAL_DATA_DIR must be an explicit, non-blank, '?'-free source.
+    # G3: LOCAL_DATA_DIR must be an explicit, non-blank source.
     if "local_data_dir" not in settings.model_fields_set:
         raise RuntimeError(
             "OPENCRAB_BOOTSTRAP_ON_EMPTY requires LOCAL_DATA_DIR to be set "
@@ -923,12 +921,6 @@ def _find_before_lock(settings: Any) -> Any:
     if not data_dir.strip():
         raise RuntimeError(
             "OPENCRAB_BOOTSTRAP_ON_EMPTY requires a non-blank LOCAL_DATA_DIR."
-        )
-    if "?" in data_dir:
-        raise RuntimeError(
-            f"LOCAL_DATA_DIR ({data_dir!r}) contains '?', which SQLAlchemy's "
-            "sqlite URL parsing truncates at -- refusing to auto-bootstrap "
-            "into an ambiguous path."
         )
 
     # SINGLE_SQLITE_FILE 없이 단일 root를 받았거나 폴더를 살펴볼 수 없으면 거부한다(B11, #700). ``is_dir``은

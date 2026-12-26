@@ -51,8 +51,8 @@ class TestMakeBillingSqlStoreRouting:
         billing_store = make_billing_sql_store(settings, sql)
 
         assert billing_store is not sql
-        assert billing_store._url == f"sqlite:///{tmp_path / 'billing.db'}"
-        assert sql._url == f"sqlite:///{tmp_path / 'opencrab.db'}"
+        assert billing_store._url.database == str(tmp_path / "billing.db")
+        assert sql._url.database == str(tmp_path / "opencrab.db")
 
     def test_billing_db_holds_only_billing_events_not_the_generic_sql_schema(self, tmp_path):
         """Verifier follow-up: SQLStore normally also creates ontology_nodes/

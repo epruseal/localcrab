@@ -866,29 +866,6 @@ class TestBootstrapDataDirGate:
             maybe_bootstrap_on_empty()
         assert not Path("/opencrab.db").exists(), "F3 split must never reach the root create"
 
-    def test_question_mark_path_refuses_and_leaves_the_truncated_target_untouched(
-        self, monkeypatch, tmp_path
-    ):
-        """AC3 (G3, round-2 finding 1 counterexample): ``sqlite:///{dir}/opencrab.db``
-        truncates at ``?``, so a real ``a?b`` directory (checked/locked) and its
-        truncated sibling ``a`` (what would actually get connected to) must
-        BOTH remain untouched by the refusal."""
-        real_dir = tmp_path / "a?b"
-        real_dir.mkdir()
-        truncated = tmp_path / "a"
-        monkeypatch.setenv("OPENCRAB_BOOTSTRAP_ON_EMPTY", "1")
-        monkeypatch.setenv("STORAGE_MODE", "sqlite")
-        monkeypatch.setenv("LOCAL_DATA_DIR", str(real_dir))
-        from opencrab.config import get_settings
-
-        get_settings.cache_clear()
-        from opencrab.auth import maybe_bootstrap_on_empty
-
-        with pytest.raises(RuntimeError, match=r"contains '\?'"):
-            maybe_bootstrap_on_empty()
-        assert sorted(os.listdir(real_dir)) == []
-        assert not truncated.exists()
-
 
 class TestBootstrapDirectoryMustExist:
     """G4 (design §3.1): a missing directory refuses rather than being

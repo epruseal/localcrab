@@ -60,8 +60,25 @@ def _parse(url: object) -> Any:
     return parsed
 
 
+def _file_url_text(url: Any) -> str:
+    """해석된 ``URL``은 파일 경로로 만든 SQLite 주소만 보인다(#1279).
+
+    문자열을 해석해 얻은 그 밖의 ``URL``은 비밀번호의 일부가 이미 다른 칸에 있을 수 있어 가린다.
+    """
+    text = f"sqlite:///{url.database}"
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return HIDDEN_URL
+    return text if url == type(url).create("sqlite", database=url.database) else HIDDEN_URL
+
+
 def redacted_url(url: object) -> str:
     """출력용 URL. 비밀번호는 ``***``이고 질의 문자열은 있었다는 표시만 남는다. 가려야 하면 고정 문구다."""
+    from sqlalchemy.engine import URL
+
+    if isinstance(url, URL):
+        return _file_url_text(url)
     parsed = _parse(url)
     if parsed is None:
         return HIDDEN_URL
