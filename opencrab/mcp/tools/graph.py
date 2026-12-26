@@ -500,25 +500,24 @@ def ontology_add_edge(
 _SOURCE_UNREAD = "docs: the source with this node_id could not be read; the response does not tell if there is one"
 
 
-def _source_fields(docs: Any, node_id: str, props: dict[str, Any]) -> dict[str, Any]:
-    """The response fields for the stored source that has the id and the pack of this node (#1296).
+def _source_fields(docs: Any, node_id: str, packs: list[str], props: dict[str, Any]) -> dict[str, Any]:
+    """The response fields for the stored source that has this id in one of ``packs`` (#1296).
 
-    An evidence node or a version revision often keeps its text only there. Only the pack of
-    the node is in the scope of the read, so a source of another pack stays in the store.
+    An evidence node or a version revision often keeps its text only there. ``props`` are the
+    properties that the response already shows.
     """
     reader = getattr(docs, "get_source_scoped_exact", None)
-    pack_id = props.get("pack_id")
-    if not callable(reader) or not isinstance(pack_id, str) or props.get("property_decode_error"):
+    if not callable(reader):
         return {}
     try:
-        row = reader(node_id, [pack_id])
-    except Exception as exc:  # The node is still a good answer. The store text must not go out.
+        row = reader(node_id, packs)
+    except Exception as exc:  # The rest is still a good answer. The store text must not go out.
         logger.warning("Source read for ontology_get_node failed: %s", type(exc).__name__)
         return {"warnings": [_SOURCE_UNREAD]}
-    proven = validate_source_row_payload(row, permitted_packs=[pack_id], expected_source_id=node_id)
+    proven = validate_source_row_payload(row, permitted_packs=packs, expected_source_id=node_id)
     if proven is None or not proven[2]:
         return {}
-    _source_id, _pack_id, text, digest = proven
+    _source_id, pack_id, text, digest = proven
     source: dict[str, Any] = {
         "total_chars": len(text),
         "source_locator": result_caps.source_locator(node_id, pack_id, digest),
@@ -559,6 +558,8 @@ def _source_fields(docs: Any, node_id: str, props: dict[str, Any]) -> dict[str, 
         "ontology_get_source_range to read the text. When the text is cut, next_offset_bytes is "
         "where the rest starts. When a property of the node holds the same text, source has no "
         "text. A warnings line tells that the source could not be read. (#1296) "
+        "found tells only if there is a node. An id that has a stored source and no node gives "
+        "found=false with that source. (#1312) "
         "For a version revision id the response adds version_ref: the version, its "
         "logical target, epoch, known_seq, the latest recorded state that used this "
         "revision, current_use and closed_by. For a logical target id it adds "
@@ -616,8 +617,10 @@ def _read_node(ctx: dict[str, Any], node_id: str, scope: frozenset[str]) -> dict
     # invariant 7). There is no second branch here to tell the two cases
     # apart, which is the point -- a distinct "not permitted" path would be
     # free to drift into a distinguishable one.
+    # #1312: a source with this id can still be in a readable pack. The caller can read it
+    # either way, so it tells nothing about a node outside the scope.
     if result is None:
-        return {"found": False, "node_id": node_id}
+        return {"found": False, "node_id": node_id, **_source_fields(ctx.get("docs"), node_id, sorted(scope), {})}
     # #55: the same normalised fields as a row of ontology_list_nodes. #1068: the
     # old "node" key held the same properties a second time and is gone.
     result = public_properties(result)
@@ -638,7 +641,11 @@ def _read_node(ctx: dict[str, Any], node_id: str, scope: frozenset[str]) -> dict
     # target id gets ``version_axis``. Both appear only when version rows
     # exist, so other responses keep their keys and shape.
     response.update(version_fields)
-    response.update(_source_fields(ctx.get("docs"), node_id, result))
+    # Only the pack of the node is in the scope of this read, so a source of another pack
+    # does not look like the text of this node. Properties that did not decode have no pack_id.
+    pack_id = result.get("pack_id")
+    if isinstance(pack_id, str):
+        response.update(_source_fields(ctx.get("docs"), node_id, [pack_id], result))
     return response
 
 
