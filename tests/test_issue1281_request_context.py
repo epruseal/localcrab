@@ -90,19 +90,23 @@ def test_the_app_starts_with_no_context_variable_of_the_server(app):
     assert seen == {"queued": None, "sink": None, "stack": (), "meta": {}, "request": None, "other": None}
 
 
-def test_a_value_of_the_request_does_not_reach_the_server(app):
+def test_a_value_of_the_request_reaches_neither_the_server_nor_the_next_request(app):
     app, install = app
+    seen: list[str | None] = []
 
     async def inner(scope, receive, send):  # noqa: ARG001
+        seen.append(_OTHER.get())
         _OTHER.set("this request")
 
     install(inner)
 
-    async def run() -> str | None:
+    async def run() -> None:
         await _call(app)
-        return _OTHER.get()
+        await _call(app)
+        seen.append(_OTHER.get())
 
-    assert asyncio.run(run()) is None
+    asyncio.run(run())
+    assert seen == [None, None, None]
 
 
 @pytest.mark.parametrize("cancelled_by", ["server", "end of the loop"])
@@ -124,8 +128,8 @@ def test_a_cancelled_request_ends_only_after_its_own_cleanup(app, cancelled_by):
 
     async def run() -> None:
         request = asyncio.create_task(_call(app))
-        while not steps:
-            await asyncio.sleep(0)
+        await asyncio.wait([request], timeout=0.05)  # 요청은 끝나지 않고 기다린다
+        assert steps == ["start"]
         request.add_done_callback(lambda task: steps.append("ended" if task.cancelled() else "wrong end"))
         if cancelled_by == "server":
             request.cancel()
@@ -135,12 +139,21 @@ def test_a_cancelled_request_ends_only_after_its_own_cleanup(app, cancelled_by):
     assert steps == ["start", "cancelled", "clean", "ended"]
 
 
-def test_an_error_of_the_request_reaches_the_server(app):
+@pytest.mark.parametrize("kind", [RuntimeError, SystemExit, KeyboardInterrupt])
+def test_an_error_of_the_request_reaches_the_server_and_not_the_loop(app, kind):
     app, install = app
+    error = kind("sentinel1281")
 
     async def inner(scope, receive, send):
-        raise RuntimeError("sentinel1281")
+        raise error
 
     install(inner)
-    with pytest.raises(RuntimeError, match="sentinel1281"):
-        asyncio.run(_call(app))
+
+    async def run() -> str:
+        with pytest.raises(kind) as caught:
+            await _call(app)
+        assert caught.value is error
+        await asyncio.sleep(0)
+        return "the loop goes on"
+
+    assert asyncio.run(run()) == "the loop goes on"

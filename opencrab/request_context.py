@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import FastAPI
@@ -28,5 +29,17 @@ class RequestContextApp(FastAPI):
         if scope["type"] == "lifespan":
             await super().__call__(scope, receive, send)
             return
-        request = super().__call__(scope, receive, send)
-        await asyncio.create_task(request, context=contextvars.Context())
+        exit_error = await asyncio.create_task(
+            _run(super().__call__, scope, receive, send), context=contextvars.Context()
+        )
+        if exit_error is not None:
+            raise exit_error
+
+
+async def _run(app: Callable[..., Awaitable[None]], *args: Any) -> BaseException | None:
+    """Return an error that asyncio would raise in the event loop, past the caller of the task."""
+    try:
+        await app(*args)
+    except (SystemExit, KeyboardInterrupt) as exc:
+        return exc
+    return None
