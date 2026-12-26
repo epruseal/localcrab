@@ -61,7 +61,8 @@ header, a blank token) stay 401 and never enter the queue. See
 ``docs/issue-580-auth-unavailable.md``.
 
 SHUTDOWN (#932, #590). A stop signal ends every wait for a busy write.lock and
-refuses tool calls that have not started. A running call gets until
+refuses tool calls that have not started. A request body that does not arrive soon
+after the signal gets a 503 (#1282). A running call gets until
 ``MCP_HTTP_SHUTDOWN_TIMEOUT``. Then ``mcp_shutdown_scope`` stops the BM25 worker
 and closes the stores. See ``docs/issue-932-http-shutdown.md``.
 
@@ -88,6 +89,7 @@ from urllib.parse import unquote
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.middleware import Middleware
 
 from opencrab.auth import (
     TOKEN_STORE_RETRY_AFTER,
@@ -335,6 +337,7 @@ def _pool(name: str) -> ThreadPoolExecutor:
 # router writes the route into the scope after the request starts. `_cut` holds
 # the entries of the requests that ended by the cancellation of a stopping server.
 _stopping = False
+_stopping_since = 0.0  # ``time.monotonic()`` of the first stop signal
 _running: dict[object, tuple[str | dict[str, Any], float]] = {}
 _cut: list[tuple[str | dict[str, Any], float]] = []
 _RUNNING_LOCK = threading.Lock()
@@ -342,6 +345,11 @@ _RUNNING_LOCK = threading.Lock()
 # the BM25 worker wait (2 seconds plus tools.CONTEXT_CLOSE_SECONDS) and the
 # store closes. In the REST app it covers the cleanup of both contexts (#933).
 _CLEANUP_SECONDS = 10.0
+# #1282: how long a request body can still arrive after a stop signal. A short graceful
+# timeout shortens it. `_body_reads` holds the reads that wait for a part of a body. The
+# signal handler puts the callback of each one on its loop, and that sets the time limit.
+_BODY_GRACE_SECONDS = 1.0
+_body_reads: dict[asyncio.Timeout, tuple[asyncio.AbstractEventLoop, Callable[[], None]]] = {}
 
 
 class _ServerStoppingError(Exception):
@@ -349,13 +357,22 @@ class _ServerStoppingError(Exception):
 
 
 def _begin_shutdown() -> None:
-    """Refuse calls that have not started and end write.lock waits.
+    """Refuse calls that have not started, end write.lock waits and limit body reads.
 
-    A signal handler calls this. It only sets two flags.
+    A signal handler calls this. It takes no lock: it sets flags and wakes the loop.
+    A second signal does not give the body reads more time.
     """
-    global _stopping
+    global _stopping, _stopping_since
+    if not _stopping:
+        _stopping_since = time.monotonic()
     _stopping = True
     cancel_write_lock_waits()
+    for loop, end_after_grace in list(_body_reads.values()):
+        loop.call_soon_threadsafe(end_after_grace)
+
+
+def _grace_left(grace: float) -> float:
+    return max(0.0, _stopping_since + grace - time.monotonic())
 
 
 def _run_call(label: str, fn: Callable[..., Any], *args: Any) -> Any:
@@ -402,6 +419,116 @@ class RunningRequests:
                 entry = _running.pop(key)
                 if cut:
                     _cut.append(entry)
+
+
+class EndBodyReadAtStop:
+    """ASGI middleware that does not let a request body in transit delay a stop (#1282).
+
+    A client can send a part of a body and then nothing. Most uvicorn versions wait
+    for the rest until the graceful timeout. ``_BODY_GRACE_SECONDS`` after a stop
+    signal the read ends as if the client had left. ``AnswerCutBodyAtStop`` then
+    answers. A request whose body is complete runs as before.
+
+    It must be the outermost middleware. The ``receive()`` of the server returns a part
+    that it already has without a pause, so a late limit cannot cancel that read. The
+    ``receive()`` of an ``http`` middleware pauses after it has the part.
+    """
+
+    def __init__(self, app: Any) -> None:
+        from opencrab.config import get_settings
+
+        self.app = app
+        # The 503 must leave before the server cancels the request.
+        self.grace = min(_BODY_GRACE_SECONDS, get_settings().mcp_http_shutdown_timeout / 4)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        complete = False
+
+        async def read() -> Any:
+            nonlocal complete
+            if complete:
+                return await receive()
+            loop = asyncio.get_running_loop()
+
+            def end_after_grace() -> None:
+                if limit in _body_reads and not limit.expired():
+                    limit.reschedule(loop.time() + _grace_left(self.grace))
+
+            try:
+                async with asyncio.timeout(None) as limit:
+                    _body_reads[limit] = (loop, end_after_grace)
+                    if _stopping:  # A part that the server already has is read even with no time left.
+                        end_after_grace()
+                    try:
+                        got = await receive()
+                    finally:
+                        del _body_reads[limit]
+            except TimeoutError:
+                if not limit.expired():
+                    raise
+                got = {"type": "http.disconnect"}
+            complete = _ends_body(got)
+            return got
+
+        await self.app(scope, read, send)
+
+
+class AnswerCutBodyAtStop:
+    """ASGI middleware that answers 503 when a stop cut the request body (#1282).
+
+    The app answers a cut body with 400, but the client did nothing wrong. No REST
+    handler and no tool ran yet: both need the whole body. So the client can send the
+    request again. It must be the innermost middleware, so that the others see the 503.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        complete = cut = started = False
+
+        async def read() -> Any:
+            nonlocal complete, cut
+            got = await receive()
+            if not complete:
+                complete = _ends_body(got)
+                # uvicorn 0.43 and 0.44 end the read themselves at a stop.
+                cut = _stopping and got["type"] == "http.disconnect"
+            return got
+
+        async def answer(message: Any) -> None:
+            nonlocal started
+            if not cut or started:
+                started = True
+                await send(message)
+
+        await self.app(scope, read, answer)
+        if cut and not started:
+            stopping = JSONResponse(
+                {"detail": "Server is stopping; this request was not run"},
+                status_code=503,
+                headers={"Retry-After": TOKEN_STORE_RETRY_AFTER, **_NO_STORE},
+            )
+            await stopping(scope, receive, send)
+
+
+def _ends_body(message: Any) -> bool:
+    return message["type"] == "http.request" and not message.get("more_body", False)
+
+
+def install_body_read_stop(app: FastAPI) -> None:
+    """Add the two body middlewares of #1282, one inside and one outside all others.
+
+    Call it on both apps that mount ``mcp_router``, after every other install.
+    """
+    app.user_middleware.append(Middleware(AnswerCutBodyAtStop))
+    app.add_middleware(EndBodyReadAtStop)
 
 
 def _running_label(call: str | dict[str, Any]) -> str:
@@ -1444,6 +1571,7 @@ def create_app(*, allow_query_token: bool = False) -> FastAPI:
     # outer middleware, and no-store must wrap the guard's 403 responses.
     install_mcp_origin_guard(app)
     install_mcp_no_store(app)
+    install_body_read_stop(app)
 
     @app.get("/healthz")
     async def healthz():  # auth-exempt: lets cloudflared / monitoring probe freely

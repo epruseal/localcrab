@@ -1722,6 +1722,7 @@ def set_pack_visibility(
 
 from opencrab.mcp.http_app import (  # noqa: E402
     RunningRequests,
+    install_body_read_stop,
     install_mcp_no_store,
     install_mcp_origin_guard,
     mcp_router,
@@ -1736,8 +1737,9 @@ app.include_router(mcp_router())
 # wrap the guard's 403 responses too.
 install_mcp_origin_guard(app)
 install_mcp_no_store(app)
-# #933: outermost, so that it sees the whole request. It changes no response.
+# #933: outside the others, so that it sees the whole request. It changes no response.
 app.add_middleware(RunningRequests)
+install_body_read_stop(app)
 
 
 if __name__ == "__main__":
