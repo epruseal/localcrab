@@ -4,6 +4,8 @@ A server can start a request in a context that an earlier request of the same
 connection filled. uvicorn 0.45 and later do this, and so do the versions before
 0.39. ``current_principal()`` must fail in code that no ``principal_scope()``
 surrounds (#143), so a value of an earlier request must not reach the next one.
+
+The apps also turn off the spans and the logs that FastAPI writes by itself (#1280).
 """
 
 from __future__ import annotations
@@ -23,7 +25,15 @@ class RequestContextApp(FastAPI):
     context variable, for example a trace parent, sets it in the new context. A
     cancellation of the outer task goes to the inner one, and the outer task ends
     only after the inner one ended.
+
+    FastAPI 0.142 and later write a span and a log record for a request when the process
+    has an OpenTelemetry provider. The span holds the query string, so a ``?token=``
+    leaves the server (#427). The record of an unhandled error holds the error text,
+    which #892 removes from the other logs. Earlier versions ignore the argument.
     """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(telemetry={"tracing": False, "logs": False}, **kwargs)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":
