@@ -1183,8 +1183,8 @@ class OntologyBuilder:
 
 
         # #148: an edge may not straddle packs. export_edges_scoped needs BOTH
-        # endpoints in scope, so a cross-pack edge is a row its own pack's
-        # readers can never see -- refuse it instead of writing it.
+        # endpoints in scope, so a reader of only the edge's own pack can never
+        # see a cross-pack edge -- refuse it instead of writing it.
         # Unattributed endpoints pass (legacy data predates pack attribution).
         #
         # Check the RESOLVED typed rows, not a guessed type-agnostic result.
