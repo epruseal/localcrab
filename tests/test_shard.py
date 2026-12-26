@@ -23,12 +23,15 @@ def _records(*ran: list[str]) -> list[dict]:
 def test_every_file_belongs_to_exactly_one_shard(shards):
     """시간표에 없는 새 파일도 한 조각에 들고, 새 파일들이 한 조각에 몰리지 않는다."""
     plugins = [_shard._Shard(f"{shard}/{shards}", None, _REPO_ROOT) for shard in range(1, shards + 1)]
-    timed = list(json.loads(_shard.DURATIONS.read_text(encoding="utf-8")))
+    timed = json.loads(_shard.DURATIONS.read_text(encoding="utf-8"))
     new = [f"tests/새 폴더/test_new_{i}.py" for i in range(100)]
-    for file in timed + new:
+    for file in [*timed, *new]:
         assert sum(plugin.owns(_REPO_ROOT / file) for plugin in plugins) == 1, file
     for plugin in plugins:
         assert any(plugin.owns(_REPO_ROOT / file) for file in new)
+    # 시간표에 있는 파일은 시간으로 고르게 나눈 조각에 든다.
+    for plugin, group in zip(plugins, _shard.split(timed, shards), strict=True):
+        assert all(plugin.owns(_REPO_ROOT / file) for file in group)
 
 
 def test_split_balances_by_duration():

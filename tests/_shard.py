@@ -77,7 +77,7 @@ class _Shard:
 
     def owns(self, path: Path) -> bool:
         file = Path(os.path.relpath(path, self.root)).as_posix()
-        return self.timed.get(file, zlib.crc32(file.encode()) % self.shards + 1) == self.shard
+        return self.timed.get(file, zlib.crc32(os.fsencode(file)) % self.shards + 1) == self.shard
 
     def pytest_ignore_collect(self, collection_path) -> bool | None:
         """남의 파일은 import하지 않는다. 파일을 모두 import하는 데 드는 시간이 묶음마다 되풀이됐다."""
