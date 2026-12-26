@@ -51,6 +51,25 @@ def test_check_accepts_a_complete_run_and_names_each_gap():
     assert _shard.problems([], _records([], [])) == ["전체 목록이 비었다"]
 
 
+def test_uneven_shards_are_reported_but_do_not_fail(tmp_path, capsys):
+    """#1259: 시간표가 낡으면 CI가 경고로 알린다."""
+    listing = tmp_path / "suite.txt"
+    listing.write_text("a::1\nb::1\nc::1\n", encoding="utf-8")
+
+    def check(*seconds: float) -> str:
+        records = _records(["a::1"], ["b::1"], ["c::1"])
+        paths = []
+        for record, spent in zip(records, seconds, strict=True):
+            record["seconds"] = {"file": spent}
+            paths.append(tmp_path / f"{record['shard']}.json")
+            paths[-1].write_text(json.dumps(record), encoding="utf-8")
+        assert _shard.main(["check", str(listing), *map(str, paths)]) == 0
+        return capsys.readouterr().out
+
+    assert "::warning" not in check(100, 100, 130)
+    assert "가장 긴 조각 131초가 가운데 조각 100초의 1.3배" in check(131, 100, 100)
+
+
 @pytest.fixture
 def suite(tmp_path):
     """작은 스위트의 폴더와, 거기서 pytest를 새 프로세스로 돌리는 함수."""

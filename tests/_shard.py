@@ -27,12 +27,15 @@ import sys
 import zlib
 from collections import Counter
 from pathlib import Path
+from statistics import median
 
 import pytest
 
 DURATIONS = Path(__file__).with_name("durations.json")
 # 시간표에 적는 가장 짧은 시간(초)이다.
 SHORT = 1.0
+# 가장 긴 조각이 가운데 조각의 이 배수를 넘으면 시간표가 낡은 것으로 본다(이슈 #1259).
+UNEVEN = 1.3
 
 
 def split(durations: dict[str, float], shards: int) -> list[list[str]]:
@@ -60,6 +63,16 @@ def problems(suite: list[str], records: list[dict]) -> list[str]:
         if tests:
             found.append(f"{label} {tests.total()}건: {sorted(tests)[:20]}")
     return found
+
+
+def uneven(records: list[dict]) -> str | None:
+    """조각의 시간이 크게 벌어졌으면 알릴 문장을 만든다. 실패로 보지 않는다. 실행기의 속도에 따라 달라진다."""
+    loads = [sum(record["seconds"].values()) for record in records]
+    longest, middle = max(loads), median(loads)
+    if longest <= UNEVEN * middle:
+        return None
+    return (f"가장 긴 조각 {longest:.0f}초가 가운데 조각 {middle:.0f}초의 {UNEVEN}배를 넘는다. 되풀이되면 "
+            "tests/durations.json을 이 실행의 기록으로 다시 쓴다(docs/gate-recipes.md 4절)")
 
 
 class _Shard:
@@ -144,6 +157,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"조각 {record['shard']}/{record['shards']}: 시험 {len(record['ran'])}건, "
               f"{sum(record['seconds'].values()):.0f}초")
     print(f"전체 시험 {len(suite)}건을 모두 한 번씩 돌렸다")
+    if message := uneven(records):
+        print(f"::warning title=시험의 조각이 고르지 않다::{message}")
     return 0
 
 
