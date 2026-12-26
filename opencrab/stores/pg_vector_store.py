@@ -62,6 +62,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -655,6 +656,32 @@ class PgVectorStore:
         if not isinstance(meta, dict):
             meta = json.loads(meta) if meta else {}
         return {"id": row.node_id, "document": row.document, "metadata": meta, "distance": float(row.distance)}
+
+    def distances_of(
+        self, vector: list[float], ids: list[str], pack_ids: list[str], *, version: Any = None,
+    ) -> list[dict[str, Any]]:
+        """``pack_ids``가 가진 행 ``ids``와 ``vector``의 코사인 거리(#1258). SqliteVecStore와 같은 계약이다.
+
+        기본 키로 읽으므로 색인의 근사가 끼지 않는다. ``version``(호출 좌표의 ``VersionScope``)이 있으면
+        ``_version_query``처럼 그 스냅숏에서 그래프 스키마의 표를 읽는다."""
+        self._require_available()
+        if not ids or not pack_ids:
+            return []
+        from sqlalchemy import text
+
+        in_ids, id_array = POSTGRES.in_string_array("node_id", ":row_ids")
+        in_packs, pack_array = POSTGRES.in_string_array("pack_id", ":packs")
+        table = self._table if version is None else version.table(self._table)
+        with self._pg_connection() if version is None else version.pg_snapshot() as conn:
+            rows = conn.execute(
+                text(f"SELECT node_id, metadata, embedding <=> (:qvec)::vector AS distance FROM {table} "  # noqa: S608
+                     f"WHERE {in_ids} AND {in_packs}"),
+                {"qvec": _to_pgvector_literal(vector), "row_ids": id_array(list(ids)),
+                 "packs": pack_array(list(pack_ids))},
+            ).fetchall()
+        return [{"id": row.node_id, "distance": float(row.distance),
+                 "metadata": (row.metadata if isinstance(row.metadata, dict) else json.loads(row.metadata or "{}"))}
+                for row in rows if row.distance is not None and math.isfinite(row.distance)]
 
     def get_by_id(self, doc_id: str) -> dict[str, Any] | None:
         self._require_available()

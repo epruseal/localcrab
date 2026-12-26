@@ -1215,6 +1215,41 @@ class SqliteVecStore(_SqliteConnMixin):
 
         return self._post_filter(rows, predicate, n_results)
 
+    def distances_of(
+        self, vector: list[float], ids: list[str], pack_ids: list[str], *, version: Any = None,
+    ) -> list[dict[str, Any]]:
+        """The rows ``ids`` that ``pack_ids`` own, with their cosine distance to ``vector`` (#1258).
+
+        The keys are id/metadata/distance, and the distance is the one that ``query`` gives. A row
+        without a distance is not in the answer. It embeds nothing. The outer loop of the join gives
+        one id at a time, so each row is one read by its key, as in ``_ann_refine_exact``. A KNN with
+        an id condition (``_knn_distances``) reads every vector of the table. ``+`` keeps the pack
+        condition out of the plan of ``vec0``, so SQLite tests it before it reads the vector.
+        ``version`` (an ``opencrab.versions.search.VersionScope``) makes the read check the record
+        line in its own snapshot, as each leg does.
+        """
+        self._require_available()
+        if not ids or not pack_ids:
+            return []
+        conn = self._conn
+        snapshot_opened = version is not None and not conn.in_transaction
+        try:
+            if snapshot_opened:
+                self._open_snapshot()
+            rows = conn.execute(
+                "SELECT v.node_id, v.metadata, vec_distance_cosine(v.embedding, ?)"
+                f" FROM json_each(?) AS wanted CROSS JOIN {self._table} AS v ON v.node_id = wanted.value"  # noqa: S608
+                " WHERE +v.pack_id IN (SELECT value FROM json_each(?))",
+                (self._serialize(vector), json.dumps(list(dict.fromkeys(ids))), json.dumps(list(pack_ids))),
+            ).fetchall()
+            if version is not None:
+                version.check_epoch(conn)
+        finally:
+            if snapshot_opened:
+                conn.rollback()
+        return [{"id": row[0], "metadata": _decode_metadata(row[1]), "distance": float(row[2])}
+                for row in rows if row[2] is not None]  # SQLite gives NULL for NaN.
+
     def warm(self) -> bool:
         """Load the ANN cache that the first query over many packs needs (#959).
 

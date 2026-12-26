@@ -445,7 +445,9 @@ class Legs:
     """
 
     SITES = (("vector", "vector", "query"), ("bm25", "docs", "node_bm25_search"),
-             ("fts", "docs", "keyword_search"), ("graph", "graph", "find_neighbors"))
+             ("fts", "docs", "keyword_search"), ("graph", "graph", "find_neighbors"),
+             # 레그는 아니다. 실패하면 제품은 유사도 없는 순위로 답하고 알리지 않는다(#1258). 두 순위를 섞지 않게 본다.
+             ("similarity", "vector", "distances_of"))
     PIECES = {"vector": ("row", "id", "document"), "fts": ("source", "source_id", "text")}
 
     def __init__(self, ctx: dict[str, Any]) -> None:
