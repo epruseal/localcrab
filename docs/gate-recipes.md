@@ -171,14 +171,14 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   돌린다. 조각 수는 `ci.yml`의 `matrix.shard`가 정본이다. 조각 안에서도 시험 파일을
   묶음으로 나눠 프로세스 여럿으로 동시에 돌린다(이슈 #1035). 묶음마다 데이터베이스,
   `TMPDIR`과 커버리지 파일이 따로 있고 작업 트리는 함께 쓴다.
-  묶음 하나를 로컬에서 돌리는 명령은 아래와 같다(`2/20`은 묶음 스물 가운데 둘째다. CI의 묶음 번호는 `Test` 단계의 로그에 있다). 환경 변수 셋은 CI와 같은 시험을 같은 설치로 돌리는 데 필요하다.
+  묶음 하나를 로컬에서 돌리는 명령은 아래와 같다(`2/24`는 묶음 스물넷 가운데 둘째다. CI의 묶음 번호는 `Test` 단계의 로그에 있다). 환경 변수 셋은 CI와 같은 시험을 같은 설치로 돌리는 데 필요하다.
   전용 시험 데이터베이스인지 먼저 확인한다:
 
   ```bash
   cd "<워크트리>"
   OPENCRAB_PG_TEST_URL=<Makefile test-pg 타깃의 값> OPENCRAB_ISSUE80_SERVICE_APPLY=1 \
     OPENCRAB_SMOKE_BIN_DIR="<워크트리>/.venv/bin" \
-    .venv/bin/python -m pytest -o addopts='' -p tests._shard --shard 2/20 tests/
+    .venv/bin/python -m pytest -o addopts='' -p tests._shard --shard 2/24 tests/
   ```
 
   묶음은 `tests/durations.json`의 파일별 시간으로 고르게 나눈다. 거기 없는 새 파일은 이름의
