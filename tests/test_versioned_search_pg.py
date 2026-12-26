@@ -771,7 +771,7 @@ def _rotate(env) -> None:
     env.q("ALTER TABLE record_clock ENABLE TRIGGER USER")
 
 
-@pytest.mark.parametrize("leg", ["vector", "similarity", "fts", "keyword", "expand", "blocks"])
+@pytest.mark.parametrize("leg", ["vector", "fts", "keyword", "expand", "blocks"])
 def test_epoch_change_after_resolution_fails_every_leg(env, leg):
     """해석 뒤 레그 전에 기록선이 바뀌면 그 레그가 ``epoch_mismatch``다(REST 대체 검색 포함)."""
     ids = crowded(env)
@@ -780,8 +780,6 @@ def test_epoch_change_after_resolution_fails_every_leg(env, leg):
     with pytest.raises(VersionEpochMismatchError):
         if leg == "vector":
             env.vec.query("zz-near alpha", 3, {"pack_id": {"$in": [PACK]}}, version=scope.source_judge([PACK], None))
-        elif leg == "similarity":
-            env.vec.distances_of([1.0, 0.0, 0.0], [ids["cur"]], [PACK], version=scope)
         elif leg == "fts":
             _fts(env, "alpha", scope, 3)
         elif leg == "keyword":

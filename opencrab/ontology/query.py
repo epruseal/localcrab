@@ -1793,9 +1793,12 @@ class HybridQuery:
             # below, so it counts folded results.
             merged = reranker.rerank(question, result_lists, top_k=None)
             if vector_searched:
-                merged = mix_similarity(merged, self._similarities(
+                similar = self._similarities(
                     question, merged, vector_hits, fts_hits, pack_ids=pack_ids, spaces=spaces, version=version,
-                ))
+                )
+                merged = mix_similarity(merged, similar)
+                if similar and not vector_hits and embed_trace.last_from_fallback:
+                    warnings.append(_EMBED_FALLBACK_WARNING)  # #709: without a vector hit the line above is not there.
             rerank_cap: int | None = profile.rerank_limit
         else:
             rerank_cap = None
@@ -2707,11 +2710,11 @@ class HybridQuery:
         """The cosine similarity of each candidate to the question, by node id (#1258).
 
         A hit of the vector leg keeps the score that it has. For the others the store reads the row
-        with the id of the node and the source rows that the FTS leg found. Such a row counts only
-        when the vector leg could have given it for this candidate: it stands for this node, its
-        pack is the pack of the candidate, and it is in ``spaces``. The legs judged the candidate
-        itself, so a row of a revision needs no other test. The nearest row counts. A candidate
-        without such a row is not in the answer. The answer is empty, and the ranking then stays as
+        with the id of the node and the source rows that the FTS leg found. A hit or a row counts only
+        for the candidate that it stands for, and only when its pack is the pack of the candidate:
+        packs can hold the same node id. A row must also be in ``spaces``, as a hit is. The legs
+        judged the candidate itself, so a row of a revision needs no other test. The nearest one
+        counts. A candidate without one is not in the answer. The answer is empty, and the ranking then stays as
         it is, when the store cannot read the rows or the read fails. This embeds nothing: it uses
         the vector that the vector leg asked for.
         """
@@ -2719,12 +2722,13 @@ class HybridQuery:
         vector = _prepared_embeddings.known(self._vector, question) if callable(read) else None
         if vector is None:
             return {}
+        packs = {item["node_id"]: scope_pack_id(item) for item in items}
         found: dict[str, float] = {}
         for hit in vector_hits:
-            if hit.node_id:
+            if hit.node_id in packs and scope_pack_id({"metadata": hit.metadata}) == packs[hit.node_id]:
                 found[hit.node_id] = max(found.get(hit.node_id, 0.0), hit.score)
-        packs = {node_id: scope_pack_id(item) for item in items if (node_id := item["node_id"]) not in found}
-        wanted = {*packs, *(hit["source_id"] for hit in fts_hits if hit.get("source_id") and hit.get("node_id") in packs)}
+        left = {node_id for node_id in packs if node_id not in found and isinstance(node_id, str)}
+        wanted = {*left, *(hit["source_id"] for hit in fts_hits if hit.get("source_id") and hit.get("node_id") in left)}
         if not wanted:
             return found
         try:
@@ -2737,7 +2741,8 @@ class HybridQuery:
             return {}
         for row in rows:
             node_id, metadata = node_of(row), row["metadata"]
-            if node_id not in packs or scope_pack_id(row) != packs[node_id]:
+            # Metadata can hold any JSON value.
+            if not isinstance(node_id, str) or node_id not in left or scope_pack_id(row) != packs[node_id]:
                 continue
             if spaces and metadata.get("space") not in spaces and not (version is not None and is_revision(row["id"])):
                 continue

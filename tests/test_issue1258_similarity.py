@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import sqlite3
 from collections import Counter
@@ -16,12 +17,13 @@ from _vec_helpers import build_vector_store
 
 from opencrab.ontology import query as query_module
 from opencrab.ontology import reranker
-from opencrab.ontology.query import _MODEL_FAILED, HybridQuery
+from opencrab.ontology.query import _EMBED_FALLBACK_WARNING, _MODEL_FAILED, HybridQuery
 from opencrab.ontology.rerank_server import RerankFailedError
 from opencrab.ontology.reranker import _CROSS_CHARS, Reranker, mix_similarity
+from opencrab.stores import _prepared_embeddings, resilient_embedding
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from opencrab.versions.search import VersionEpochMismatchError
-from tests._version_env import batch, law_item
+from tests._version_env import PACK, batch, law_item
 from tests._version_pg_env import PG_URL
 from tests._version_search_env import SearchEnv
 from tests.test_vector_store_parity import _drop_pg_table
@@ -184,6 +186,11 @@ def test_a_result_without_a_vector_counts_as_one_in_the_middle():
     assert [i["rerank_score"] for i in items] == [0.8, 0.7, 0.6, 0.5], "받은 것을 고치지 않는다"
 
 
+def test_a_similarity_of_zero_is_a_similarity():
+    items = [{"node_id": n, "rerank_score": 0.5} for n in "abc"]
+    assert [i["rerank_score"] for i in mix_similarity(items, {"a": 0.4, "b": 0.0, "c": 0.6})] == [0.55, 0.45, 0.25]
+
+
 def test_equal_means_keep_the_order_and_no_similarity_changes_nothing():
     items = [{"node_id": "a", "rerank_score": 0.5}, {"node_id": "b", "rerank_score": 0.25}]
     assert [i["node_id"] for i in mix_similarity(items, {"a": 0.25, "b": 0.5})] == ["a", "b"]
@@ -210,9 +217,9 @@ def test_the_row_that_the_keyword_search_found_is_read(env):
     assert far.score == pytest.approx((_rank_score(env, "far") + 0.32) / 2, abs=1e-3)
 
 
-def _rank_score(env: _Env, node: str) -> float:
+def _rank_score(env: _Env, node: str, **kw: Any) -> float:
     env.vec.distances_of = None  # 읽지 못하는 저장소의 점수는 지금의 점수다
-    return next(r.score for r in env.ask(limit=8).results if r.node_id == node)
+    return next(r.score for r in env.ask(limit=8, **kw).results if r.node_id == node)
 
 
 @pytest.mark.parametrize(("other", "kw"), [
@@ -220,7 +227,8 @@ def _rank_score(env: _Env, node: str) -> float:
     ({"pack": "b"}, {"packs": ("a", "b")}),                     # 찾는 팩이지만 후보의 팩이 아니다
     ({"space": "claim"}, {"spaces": ["evidence"]}),             # 의미 검색이 거르는 공간이다
     ({"stands_for": "someone-else"}, {}),                       # id는 같지만 다른 노드의 조각이다
-], ids=["private", "pack", "space", "node"])
+    ({"stands_for": ["far"]}, {}),                              # 메타데이터에는 어떤 JSON 값도 들어간다
+], ids=["private", "pack", "space", "node", "malformed"])
 def test_a_row_that_is_not_of_the_candidate_is_as_no_row(env, other, kw):
     """같은 id의 벡터가 그 후보의 것이 아니면 답은 그 행이 없을 때와 같다."""
     env.add(*NEAR)
@@ -233,6 +241,35 @@ def test_a_row_that_is_not_of_the_candidate_is_as_no_row(env, other, kw):
     env.vec.delete(["far"])
     env.add("far", FAR[1], 0.49, doc="")
     assert _shape(env.ask(limit=8, **kw)) != _shape(without), "후보의 행이면 점수가 바뀐다"
+
+
+@pytest.mark.parametrize("cosine", [0.95, 0.9])
+def test_a_hit_of_another_pack_is_not_the_similarity_of_the_candidate(env, cosine):
+    """두 팩이 같은 노드 id를 가지면 병합한 후보의 팩은 하나다. 의미 검색이 찾은 다른 팩의 행은 그 점수를 바꾸지 않는다."""
+    env.add(*NEAR)
+    env.add("far", "다른 팩의 글", cosine, pack="b", row="far-of-b", doc="")
+    env.add("far", FAR[1], None)
+    [far] = [r for r in env.ask(limit=8, packs=("a", "b")).results if r.node_id == "far"]
+    assert far.metadata["pack_id"] == "a"
+    assert far.score == pytest.approx((_rank_score(env, "far", packs=("a", "b")) + NEAR[2]) / 2, abs=1e-3), "벡터가 없는 후보다"
+
+
+def test_the_nearest_hit_counts_and_a_similarity_is_never_negative(env):
+    env.add("near", "멀리 있는 조각", 0.3, row="near-2", doc="")
+    env.add(*NEAR)
+    env.add("back", "이사할 때의 다른 이야기", -0.4)
+    got = {r.node_id: r.score for r in env.ask(limit=8).results}
+    assert got["near"] == pytest.approx((_rank_score(env, "near") + NEAR[2]) / 2, abs=1e-3)
+    assert got["back"] == pytest.approx(_rank_score(env, "back") / 2, abs=1e-3)
+
+
+def test_a_row_far_behind_the_question_is_as_far_as_one_at_a_right_angle(env):
+    env.add(*NEAR)
+    env.add_crowd()
+    env.add("back", "이사할 때의 다른 이야기", -0.4)
+    got = {r.node_id: r.score for r in env.ask(limit=8).results}
+    assert env.reads == [(["back"], ["a"])]
+    assert got["back"] == pytest.approx(_rank_score(env, "back") / 2, abs=1e-3)
 
 
 # ───────────────────── 섞지 않는 질의 ─────────────────────
@@ -343,6 +380,44 @@ def test_a_search_that_failed_after_the_embedding_leaves_the_ranking(seeded, unm
     assert _shape(got) == _shape(plain) and _ids(got)[0] == "far" and seeded.reads == []
 
 
+def test_an_open_table_of_the_caller_is_used(seeded):
+    with _prepared_embeddings.reused():
+        seeded.vec._embed([QUESTION])
+        got = seeded.ask()
+        assert not seeded.embed.asked
+    assert _shape(got) == _shape(seeded.ask()) and _ids(got)[0] == "near" and seeded.embed.asked == {QUESTION: 1}
+
+
+def test_the_fallback_model_is_told_when_only_the_similarity_uses_it(seeded, monkeypatch):
+    """의미 검색의 결과가 비어도 대체 모델의 벡터가 순위에 들면 알린다."""
+    find = seeded.vec.query
+
+    def empty(*args: Any, **kw: Any) -> list[Any]:
+        find(*args, **kw)
+        resilient_embedding._record_backend(True)
+        return []
+
+    monkeypatch.setattr(seeded.vec, "query", empty)
+    got = seeded.ask()
+    assert got.warnings.count(_EMBED_FALLBACK_WARNING) == 1
+    seeded.vec.distances_of = None
+    plain = seeded.ask()
+    assert _shape(got)[0] != _shape(plain)[0] and _EMBED_FALLBACK_WARNING not in plain.warnings
+
+
+def test_the_fallback_model_is_told_once(seeded, monkeypatch):
+    find = seeded.vec.query
+
+    def by_the_fallback(*args: Any, **kw: Any) -> list[Any]:
+        hits = find(*args, **kw)
+        resilient_embedding._record_backend(True)
+        return hits
+
+    monkeypatch.setattr(seeded.vec, "query", by_the_fallback)
+    got = seeded.ask()
+    assert seeded.reads and got.warnings.count(_EMBED_FALLBACK_WARNING) == 1
+
+
 def test_nothing_is_embedded_or_read_without_the_vector_of_the_question(seeded):
     seeded.embed.asked.clear()
     assert seeded.hybrid._similarities(QUESTION, [{"node_id": "far"}], [], [], pack_ids=["a"], spaces=None, version=None) == {}
@@ -438,6 +513,17 @@ def test_a_revision_has_the_similarity_of_its_nearest_source(versions, monkeypat
     answer = versions.query("zz-near alpha", spaces=spaces)
     assert revision in [r["node_id"] for r in answer["results"]], answer
     assert seen[0][revision] == pytest.approx(0.8, abs=1e-5) and seen[0]["plain"] == pytest.approx(0.98, abs=1e-3)
+
+
+def test_the_read_checks_the_record_line(versions):
+    """읽는 스냅숏의 기록선이 해석한 값과 다르면 다른 레그처럼 질의를 끝낸다."""
+    revision = versions.record(batch(law_item(body="zz-far 본문", chunks=["zz-mid 조각"])))["items"][0]["content_id"]
+    store, scope = versions.vec, versions.scope()
+    vector = store._ef(["zz-near"])[0]
+    assert [row["id"] for row in store.distances_of(vector, [revision], [PACK], version=scope)] == [revision]
+    with pytest.raises(VersionEpochMismatchError):
+        store.distances_of(vector, [revision], [PACK], version=dataclasses.replace(scope, epoch="other"))
+    assert not getattr(getattr(store, "_conn", None), "in_transaction", False), "스냅숏을 닫는다"
 
 
 # ───────────────────── 저장소의 읽기 ─────────────────────

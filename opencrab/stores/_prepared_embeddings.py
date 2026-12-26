@@ -209,11 +209,14 @@ def reused(*, renew: bool = False) -> Iterator[Callable[[], None]]:
     """질의 하나가 같은 글로 두 번 찾을 때 임베딩을 한 번만 요청하게 한다(#1205).
 
     ``renew``이면 요청하는 때와 수를 바꾸지 않고 벡터를 ``known``에 남기기만 한다(#1258). 한 번 찾는 질의는 저장소의
-    조회가 실패하면 질문을 다시 임베딩하고, 두 요청을 다른 모델이 처리할 수 있다.
+    조회가 실패하면 질문을 다시 임베딩하고, 두 요청을 다른 모델이 처리할 수 있다. 바깥에 열린 표가 있으면 그 표를 쓴다.
 
     첫 검색에서는 실패한 글을 다시 요청할 수 있다. 내준 함수를 부른 뒤에는 요청하지 않고 앞의 예외를 올린다.
     그래서 임베딩 서버가 멈춰도 두 번 찾는 질의가 한 번 찾는 질의보다 더 기다리지 않는다.
     """
+    if renew and _current.get() is not None:
+        yield lambda: None
+        return
     table = _Table(preparing=True, retry=True, renew=renew)
 
     def embed_no_more() -> None:
