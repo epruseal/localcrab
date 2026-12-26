@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -85,3 +86,29 @@ def test_completed_run_writes_everything_without_orphans(tmp_path, layout):
     assert result["child_returncode"] == 0
     assert result["vec_rows"] == result["doc_rows"] == result["expected_rows"]
     assert all(result[k] == 0 for k in ORPHAN_KEYS)
+
+
+def test_the_reused_empty_single_file_equals_a_new_one(tmp_path, monkeypatch):
+    """#1259: 두 번째부터는 만들어 둔 내용을 쓴다. 차원이나 컬렉션 이름이 다르면 새로 만든다."""
+    from scripts import probe_single_db_crash as probe
+
+    monkeypatch.setattr(probe, "_BUILT", {})
+
+    def build(name: str, **kw) -> Path:
+        (tmp_path / name).mkdir()
+        return probe._supported_single_fixture(tmp_path / name, **{"dim": 4, **kw})
+
+    def schema(path: Path) -> list[tuple]:
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").fetchall()
+        finally:
+            conn.close()
+
+    first, reused = build("first"), build("reused")
+    assert reused.read_bytes() == first.read_bytes()
+    assert not (tmp_path / "reused" / "fixture-source").exists()
+    built = [schema(first), schema(build("dim", dim=8)), schema(build("name", collection_name="other_vectors"))]
+    assert len(set(map(str, built))) == 3
+    probe._BUILT.clear()
+    assert schema(build("rebuilt")) == schema(reused)

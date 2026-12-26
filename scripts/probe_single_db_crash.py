@@ -65,9 +65,15 @@ def _paths(layout: str, d: Path) -> tuple[Path, Path]:
     return d / "doc_store.db", d / "vectors.db"
 
 
+_BUILT: dict[tuple[int, str], bytes] = {}
+
+
 def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str = "vectors_kure",
                               legacy_ddl: dict[str, str] | None = None) -> Path:
     """실제 이관기가 만든 빈 단일 DB를 합성 시험에 제공한다.
+
+    지원 스키마의 파일은 프로세스마다 한 번 만들고 그 뒤에는 같은 내용을 쓴다(#1259). 이관기는 시각이나
+    임의 값을 파일에 넣지 않으므로 새로 만든 것과 같다.
 
     legacy_ddl이 없으면 지원 스키마다. legacy_ddl은 원본 파일 이름(예: opencrab.db)과 SQL 스크립트의 짝이다.
     값을 주면 저장소를 열기 전에 그 원본 파일에 그 스크립트를 먼저 실행한다. 저장소의 CREATE TABLE IF NOT EXISTS는 그 표를
@@ -80,6 +86,12 @@ def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str
     from opencrab.stores.sqlite_vec_store import SqliteVecStore
     from scripts.merge_sqlite_stores import FILES, finalize, merge, plan
 
+    output = directory / "single.db"
+    key = (dim, collection_name)
+    if legacy_ddl is None and key in _BUILT:
+        with output.open("xb") as out:
+            out.write(_BUILT[key])
+        return output
     source = directory / "fixture-source"
     source.mkdir()
     for filename, ddl in (legacy_ddl or {}).items():
@@ -98,12 +110,13 @@ def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str
     ]
     for store in reversed(stores):
         store.close()
-    output = directory / "single.db"
     layout = plan(source, FILES, immutable=True)
     assert not layout["collisions"]
     result = merge(source, output, FILES, layout, immutable=True, cache_kib=1024,
                    min_free_gib=0, log=lambda _: None)
     finalize(Path(result["partial"]), output)
+    if legacy_ddl is None:
+        _BUILT[key] = output.read_bytes()
     return output
 
 
