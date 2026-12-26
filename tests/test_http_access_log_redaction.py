@@ -92,6 +92,29 @@ def test_masks_a_token_behind_an_encoded_question_mark(path, logged):
     assert _access_path(path) == logged
 
 
+@pytest.mark.parametrize(("path", "logged"), [
+    ("/mcp?token%3DSECRETVALUE", "/mcp?token%3D***"),
+    ("/mcp?token%3dSECRETVALUE&y=2", "/mcp?token%3d***&y=2"),
+    ("/mcp?%74oken%3DSECRETVALUE", "/mcp?%74oken%3D***"),
+    ("/mcp?x=1%26token%3DSECRETVALUE&y=2", "/mcp?x=1%26token%3D***&y=2"),
+    ("/mcp?x=1%26token=SECRETVALUE", "/mcp?x=1%26token=***"),
+    ("/mcp?next=%2Fmcp%3Ftoken%3DSECRETVALUE&token=OTHER", "/mcp?next=%2Fmcp%3Ftoken%3D***&token=***"),
+    ("/mcp?token=SECRET%26x%3DVALUE&y=2", "/mcp?token=***&y=2"),
+    ("/mcp?token=", "/mcp?token=***"),
+])
+def test_masks_a_token_behind_an_encoded_separator_of_the_query(path, logged):
+    """#1310: the server does not accept these forms, but the value is a usable token."""
+    assert _access_path(path) == logged
+
+
+@pytest.mark.parametrize("query", [
+    "", "&&", "a=1&b=2", "token", "x=token&y", "x%3Dtoken", "access_token%3Dkeep", "x=1%26Token%3Dkeep",
+    "to+ken%3Dkeep", "+token=keep", "a%3Dtoken=keep", "flag&=token&==",
+])
+def test_a_query_without_a_token_parameter_is_untouched(query):
+    assert _access_path(f"/mcp?{query}") == f"/mcp?{query}"
+
+
 def test_unexpected_args_shapes_pass_through():
     f = AccessLogTokenRedactor()
     rec = _record()
@@ -267,6 +290,8 @@ def test_query_token_never_reaches_server_logs(served):
     # The same with the question mark encoded (#1290). The server answers 404.
     assert _get(f"{base}/mcp%3Ftoken={secret}") == 404
     assert _get(f"{base}/mcp%3ftoken%3d{secret}") == 404
+    # The same with only the equals sign encoded (#1310).
+    assert _get(f"{base}/mcp?token%3D{secret}", method="POST", data=b"{}") == 401
     # Control: header auth. Control: no token at all.
     _get(f"{base}/mcp?marker=header", headers={"Authorization": f"Bearer {secret}"}, method="POST", data=b"{}")
     _get(f"{base}/mcp?marker=anon", method="POST", data=b"{}")
@@ -285,6 +310,7 @@ def test_query_token_never_reaches_server_logs(served):
         # Positive control for the uvicorn.asgi channel.
         assert "Started scope" in stderr
         assert "token=***" in stderr
+        assert "'query_string': b'token%3D***'" in stderr
         assert "'path': '/mcp?token=***'" in stderr
         assert "'raw_path': b'/mcp%3Ftoken=***'" in stderr
     for text in (stdout, stderr):
