@@ -209,11 +209,16 @@ def test_a_cancelled_rest_request_keeps_every_store_open_while_its_thread_runs(r
 
 
 @pytest.mark.parametrize("stopping", [True, False])
-def test_a_request_that_ends_by_cancellation_counts_only_while_the_server_stops(stopping, running, caplog):
+def test_a_request_that_ends_by_cancellation_counts_only_while_the_server_stops(
+    stopping, running, monkeypatch, caplog
+):
     """No thread runs here: the body never came. A stopping server cancels only at its timeout.
 
     The next server of this process closes its stores in both cases.
     """
+    # The app reads the body only after the token check (#1285).
+    monkeypatch.setitem(api.app.dependency_overrides, api.require_auth, lambda: None)
+
     async def run() -> None:
         async with api.lifespan(SimpleNamespace(state=SimpleNamespace())):
             reading = asyncio.Event()

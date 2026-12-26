@@ -351,6 +351,8 @@ _CLEANUP_SECONDS = 10.0
 # signal handler puts the callback of each one on its loop, and that sets the time limit.
 _BODY_GRACE_SECONDS = 1.0
 _body_reads: dict[asyncio.Timeout, tuple[asyncio.AbstractEventLoop, Callable[[], None]]] = {}
+# #1285: the largest request body of both apps, REST and MCP.
+MAX_BODY_BYTES = 32 * 1024 * 1024
 
 
 class _ServerStoppingError(Exception):
@@ -427,7 +429,7 @@ class EndBodyReadAtStop:
 
     A client can send a part of a body and then nothing. Most uvicorn versions wait
     for the rest until the graceful timeout. ``_BODY_GRACE_SECONDS`` after a stop
-    signal the read ends as if the client had left. ``AnswerCutBodyAtStop`` then
+    signal the read ends as if the client had left. ``BodyReadRules`` then
     answers. A request whose body is complete runs as before.
 
     It must be the outermost middleware. The ``receive()`` of the server returns a part
@@ -477,12 +479,19 @@ class EndBodyReadAtStop:
         await self.app(scope, read, send)
 
 
-class AnswerCutBodyAtStop:
-    """ASGI middleware that answers 503 when a stop cut the request body (#1282).
+class BodyReadRules:
+    """ASGI middleware that answers 413 to a large body (#1285) and 503 to a cut one (#1282).
 
-    The app answers a cut body with 400, but the client did nothing wrong. No REST
-    handler and no tool ran yet: both need the whole body. So the client can send the
-    request again. It must be the innermost middleware, so that the others see the 503.
+    Both apps check the token before they read the body, so a request without a valid
+    token gets 401 for a body of any size. The body is large when its ``Content-Length``
+    or the bytes that came so far are over ``MAX_BODY_BYTES``. The read then raises, and
+    FastAPI answers. The server drops the rest of the body.
+
+    A stop can cut the body. The app answers a cut body with 400, but the client did
+    nothing wrong. No REST handler and no tool ran yet: both need the whole body. So the
+    client can send the request again.
+
+    It must be the innermost middleware, so that the others see the 503.
     """
 
     def __init__(self, app: Any) -> None:
@@ -493,11 +502,20 @@ class AnswerCutBodyAtStop:
             await self.app(scope, receive, send)
             return
         complete = cut = started = False
+        # A server refuses a length that is not a number.
+        length = dict(scope["headers"]).get(b"content-length", b"")
+        size = int(length) if length.isdigit() else 0
+        came = 0
 
         async def read() -> Any:
-            nonlocal complete, cut
+            nonlocal complete, cut, came
+            if size > MAX_BODY_BYTES:
+                raise _body_too_large()
             got = await receive()
             if not complete:
+                came += len(got.get("body", b""))
+                if came > MAX_BODY_BYTES:
+                    raise _body_too_large()
                 complete = _ends_body(got)
                 # uvicorn 0.43 and 0.44 end the read themselves at a stop.
                 cut = _stopping and got["type"] == "http.disconnect"
@@ -519,16 +537,20 @@ class AnswerCutBodyAtStop:
             await stopping(scope, receive, send)
 
 
+def _body_too_large() -> HTTPException:
+    return HTTPException(status_code=413, detail=f"Request body is larger than {MAX_BODY_BYTES} bytes")
+
+
 def _ends_body(message: Any) -> bool:
     return message["type"] == "http.request" and not message.get("more_body", False)
 
 
-def install_body_read_stop(app: FastAPI) -> None:
-    """Add the two body middlewares of #1282, one inside and one outside all others.
+def install_body_read_rules(app: FastAPI) -> None:
+    """Add the two body middlewares of #1282 and #1285, one inside and one outside all others.
 
     Call it on both apps that mount ``mcp_router``, after every other install.
     """
-    app.user_middleware.append(Middleware(AnswerCutBodyAtStop))
+    app.user_middleware.append(Middleware(BodyReadRules))
     app.add_middleware(EndBodyReadAtStop)
 
 
@@ -1201,6 +1223,8 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
         with principal_scope(principal):
             try:
                 body = await request.json()
+            except HTTPException:
+                raise  # The body is too large (#1285).
             except Exception:
                 return _jsonrpc_response(
                     {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
@@ -1560,7 +1584,7 @@ def create_app(*, allow_query_token: bool = False) -> FastAPI:
     # outer middleware, and no-store must wrap the guard's 403 responses.
     install_mcp_origin_guard(app)
     install_mcp_no_store(app)
-    install_body_read_stop(app)
+    install_body_read_rules(app)
 
     @app.get("/healthz")
     async def healthz():  # auth-exempt: lets cloudflared / monitoring probe freely
