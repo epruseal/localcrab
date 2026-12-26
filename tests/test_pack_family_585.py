@@ -269,10 +269,6 @@ class TestMcpFamilyQuery:
         # The selection (pack_filter), the results with their order and scores, and
         # the warnings do not depend on someone else's private pack. #781: the BM25
         # statistics come from the searched packs, not from the whole index.
-        # #827: the latency warning follows the wall clock only; keep it out.
-        from opencrab.stores import _node_bm25_sqlite as nbm
-
-        monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
         # The one pack that alice can read with OTHER_TERM is "other". The foreign pack has more of it.
         for i in range(3):
             _node(world, FOREIGN_PRIVATE, f"n-secret-{i}", f"body {OTHER_TERM}")

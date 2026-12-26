@@ -31,11 +31,6 @@ _WORDS = ["beam", "column", "load", "steel", "건축", "설계"]
 _QUESTIONS = ["qxrare steel", "steel beam load", "건축"]
 
 
-@pytest.fixture(autouse=True)
-def _no_latency_warning(monkeypatch):
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-
-
 @pytest.fixture(params=["pruned", "full"])
 def path(request, monkeypatch):
     """가지치기를 늘 거치는 경로와 전체 계산만 하는 경로."""

@@ -13,7 +13,6 @@ from tests.test_issue1128_leg_failures import (  # noqa: F401
     _empty_bm25,
     ask,
     cli,
-    quiet,
     rest,
     world,
 )

@@ -25,6 +25,11 @@ pytestmark = pytest.mark.skipif(
 LEG_TEXT = "BM25 latency over budget: the search took longer than 500 ms"
 
 
+@pytest.fixture(autouse=True)
+def _product_budget(monkeypatch, bm25_leg_budget):
+    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", bm25_leg_budget)
+
+
 def test_the_budget_follows_the_latency_requirement():
     """docs/issue-542-search-baseline.md 4.3: BM25 leg 500 ms."""
     assert nbm.LEG_BUDGET_MS == 500.0

@@ -18,7 +18,6 @@ from tests.test_issue914_node_bm25_bounds import (  # noqa: F401
     _PACKS,
     _QUESTIONS,
     _corpus,
-    _no_latency_warning,
     _node,
     _search,
     _write,

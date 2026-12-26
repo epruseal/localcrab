@@ -861,20 +861,11 @@ def test_hybrid_fts_leg_ignores_an_out_of_scope_pack(twins):
         hq_without.shutdown_bm25()
 
 
-def _no_latency_warning(monkeypatch):
-    """#827: the node BM25 latency warning follows the wall clock only, so a stalled
-    search on one side would differ. The comparisons below keep the clock out."""
-    from opencrab.stores import _node_bm25_sqlite as nbm
-
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", 1e9)
-
-
 def test_mcp_auto_pack_ignores_a_foreign_private_pack(tmp_path, monkeypatch):
     """MCP ``ontology_query`` with ``auto_pack``: the preferred pack, the results
     and the warnings do not depend on another user's private sources, with the
     FTS leg on and off."""
     pytest.importorskip("fastapi")
-    _no_latency_warning(monkeypatch)
     from unittest.mock import patch
 
     from opencrab.auth import Principal, create_user, principal_scope
