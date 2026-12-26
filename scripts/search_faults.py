@@ -534,9 +534,14 @@ class Child:
         try:
             self.rc = self.p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            self.p.kill()
-            self.p.wait()
-            self.rc = None
+            # The same signal as the alarm of the child: the child writes its stacks and ends (issue 1185).
+            self.p.send_signal(signal.SIGALRM)
+            try:
+                self.rc = self.p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+                self.rc = None
         self.ended = time.monotonic()
         for t in self._readers:
             t.join(timeout=10)
@@ -2531,10 +2536,11 @@ def cmd_actor(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     # The D1b outer child outlives its inner child by the copy back.
-    limit = max(1, int(args.timeout)) + (60 if args.role == "enospc" else 0)
-    signal.alarm(limit)
-    # The parent waits as long as the alarm and can kill first, so the stacks come well before both (issue 1185).
-    faulthandler.dump_traceback_later(limit * 0.9)
+    signal.alarm(max(1, int(args.timeout)) + (60 if args.role == "enospc" else 0))
+    # Issue 1185: SIGALRM comes from this alarm or from the parent at its own limit. It writes the stack of every
+    # thread to stderr and then ends the process as before (rc -14).
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    faulthandler.register(signal.SIGALRM, chain=True)
     if args.fsize_limit:
         resource.setrlimit(resource.RLIMIT_FSIZE, (args.fsize_limit, args.fsize_limit))
     directory = Path(args.dir)

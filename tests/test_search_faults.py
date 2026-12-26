@@ -7,8 +7,10 @@ Design: docs/issue-542-fault-injection.md, section 7.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,15 +36,22 @@ def test_the_groups_cover_every_scenario_once_and_each_has_a_test_file():
         assert f'check_group(tmp_path, "{group}")' in (REPO_ROOT / f"tests/test_search_faults_{group}.py").read_text("utf-8")
 
 
-def test_a_child_that_stops_making_progress_names_its_place(tmp_path):
+@pytest.mark.parametrize("ended_by", ["alarm", "parent"])
+def test_a_child_that_stops_making_progress_names_its_place(tmp_path, ended_by):
     """#1185: 시간 제한에 걸린 자식은 몇 번째이고 어떤 인자로 떴으며 어느 함수에서 멈췄는지를 실패 문장에 남긴다."""
     empty = tmp_path / "empty.env"
     empty.write_text("", encoding="utf-8")
-    ctx = SimpleNamespace(root=tmp_path, corpus=tmp_path, empty_env=empty, child_timeout=8.0)
+    ctx = SimpleNamespace(root=tmp_path, corpus=tmp_path, empty_env=empty, child_timeout=120.0)
     sc = faults.Scenario(ctx, "C3")
     sc.dir.mkdir()
     child = sc.spawn("backfill", "--batch", "7", "--wait-go", stdin=True)
-    with pytest.raises(faults.NotInjectedError, match=r"C3: child 1 backfill --batch 7 --wait-go timed out") as failed:
+    assert child.wait_tag("opened", 120), child.stderr_text()
+    time.sleep(1)  # the child goes on from the tag to the wait
+    if ended_by == "alarm":
+        child.signal(signal.SIGALRM)
+    else:
+        ctx.child_timeout = 0.1
+    with pytest.raises(faults.NotInjectedError, match=r"C3: child 1 backfill --batch 7 --wait-go timed out \(rc=-14\)") as failed:
         sc.finish(child)
     assert "in _wait_go" in str(failed.value)
 
