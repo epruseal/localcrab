@@ -20,6 +20,7 @@ from collections.abc import Container
 from dataclasses import dataclass, field
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
 from opencrab.grammar.validator import validate_node
 from opencrab.pack.fork_remap import leftover_ids, remap_id
 from opencrab.pack.ownership import record_pack_write
@@ -52,7 +53,7 @@ class VersionForkError(Exception):
         self.detail = detail
 
     def response(self) -> dict[str, Any]:
-        return {"error": self.error, "detail": self.detail}
+        return {"error": ErrorName(self.error), "detail": self.detail}
 
 
 def _unresolved(detail: str) -> VersionForkError:

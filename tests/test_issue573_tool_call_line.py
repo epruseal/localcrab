@@ -34,7 +34,7 @@ needs_fts = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
                                reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
 MARK = "표지낱말573"
 LINE = re.compile(
-    r"tool_call id=\d+ at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ tool=\S+ seconds=\d+\.\d{3} "
+    r"(?:error=[a-z_]+ )?tool_call id=\d+ at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ tool=\S+ seconds=\d+\.\d{3} "
     r"status=(ok|tool_error|rejected|cancelled|exception) results=(\d+|-) warnings=\d+ phases=\S+"
 )
 
@@ -58,7 +58,7 @@ def lines(caplog):
     def read() -> list[dict[str, str]]:
         found = [r.getMessage() for r in caplog.records if r.name == tool_calls.logger.name]
         assert all(LINE.fullmatch(line) for line in found), found
-        return [dict(part.split("=", 1) for part in line.split()[1:]) for line in found]
+        return [dict(part.split("=", 1) for part in line.split() if part != "tool_call") for line in found]
 
     return read
 
@@ -282,6 +282,29 @@ def test_the_http_server_writes_the_line_and_the_reader_reads_it(serve, capsys):
     assert sorted(row.split()[:2] for row in printed[1:]) == [["ontology_list_nodes", "1"], ["unknown", "1"]]
 
 
+@needs_fts
+@pytest.mark.parametrize("era", ["legacy", "modern"])
+def test_the_line_names_an_error_that_the_code_named(env, lines, caplog, era):
+    """이름은 줄에 남고, 문장으로 된 오류는 남지 않는다. 답의 글은 그대로다(#1261)."""
+    def answer(tool: str, arguments: dict[str, Any]) -> str:
+        return _send(env, era, tool, arguments)["result"]["content"][0]["text"]
+
+    bad = {"source_locator": {MARK: 1}, "offset_bytes": 0, "length_bytes": 1}
+    assert json.loads(answer("ontology_get_source_range", bad)) == {"error": "invalid_source_locator"}
+    assert json.loads(answer("ontology_versions", {}))["error"] == "mode_required"
+    assert "error" in json.loads(answer("ontology_query", {"question": " "}))
+    assert [(line["status"], line.get("error")) for line in lines()] == [
+        ("tool_error", "invalid_source_locator"), ("tool_error", "mode_required"), ("tool_error", None),
+    ]
+    # 앞 판의 읽는 도구(#573)도 이름이 붙은 줄을 읽는다.
+    old = re.compile(
+        r"(?:^|[\s:])tool_call id=\d+ at=(?P<at>\S+) tool=(?P<tool>\S+) seconds=(?P<seconds>\d+\.\d{3}) "
+        r"status=(?P<status>\S+) results=\S+ warnings=\d+ phases=\S+\n"
+    )
+    raw = [r.getMessage() + "\n" for r in caplog.records if r.name == tool_calls.logger.name]
+    assert len(raw) == 3 and all(old.search(line) for line in raw)
+
+
 def _line(at: str, tool: str, seconds: float, phases: str = "-", status: str = "ok") -> str:
     return (f"INFO:opencrab.observability.tool_calls:tool_call id=1 at={at} tool={tool} seconds={seconds:.3f} "
             f"status={status} results=1 warnings=0 phases={phases}\n")
@@ -295,13 +318,15 @@ def test_the_reader_shows_each_tool(tmp_path, capsys):
         _line(early, "a", 9.0) + "INFO:other:tool_call\n"
         + "".join(_line(late, "a", n / 10, slow) for n in range(1, 21))
         + _line(late, "b", 0.5, status="tool_error") + _line(late, "b", 0.0, status="rejected")
+        + _line(late, "b", 0.5, status="tool_error").replace("tool_call id", "error=not_here tool_call id")
+        + _line(late, "b", 0.5).replace("tool_call id", "later=1 tool_call id")
         + _line(late, "c", 0.0, status="rejected") + _line(late, "b", 0.1, slow).rstrip("\n"),
         encoding="utf-8",
     )
     assert tool_call_times.main([str(log), "--since", "2026-01-01T09:00:00+00:00"]) == 0
     rows = [row.split() for row in capsys.readouterr().out.splitlines()[1:]]
     assert rows == [["a", "20", "1.050", "1.900", "query.vector", "0.500"],
-                    ["b", "2", "0.500", "0.500", "-", "rejected=1", "tool_error=1"],
+                    ["b", "4", "0.500", "0.500", "-", "rejected=1", "tool_error=1", "tool_error(not_here)=1"],
                     ["c", "1", "-", "-", "-", "rejected=1"]]
     assert tool_call_times.main([str(log), "--since", "2027-01-01"]) == 1
     with pytest.raises(SystemExit) as refused:

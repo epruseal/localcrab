@@ -11,6 +11,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
+
 _SOURCE_INTEGRITY_VERSION = 1
 _HEX_DIGEST_LENGTH = 64
 _UNSET = object()
@@ -326,7 +328,7 @@ def _invalid_range(raw: bytes, start: int, end: int, offset_bytes: int) -> dict[
     ``offset_bytes`` and ``length_bytes`` give the nearest range on character boundaries. The end
     moves back to a character start, but the range keeps at least one character.
     """
-    error: dict[str, Any] = {"error": "invalid_source_range", "total_bytes": len(raw)}
+    error: dict[str, Any] = {"error": ErrorName("invalid_source_range"), "total_bytes": len(raw)}
     if not raw:
         return {**error, "message": "the source text is empty"}
     if offset_bytes >= len(raw):
@@ -359,20 +361,20 @@ def source_range_from_record(
     range on character boundaries (#1148).
     """
     if not isinstance(record, Mapping):
-        return {"error": "source_not_found"}
+        return {"error": ErrorName("source_not_found")}
     metadata = record.get("metadata")
     if not isinstance(metadata, Mapping) or metadata.get("pack_id") != locator["pack_id"]:
-        return {"error": "source_not_found"}
+        return {"error": ErrorName("source_not_found")}
     validated = validate_source_row_payload(
         record,
         permitted_packs=set(scope) & {locator["pack_id"]},
         expected_source_id=locator["source_id"],
     )
     if validated is None:
-        return {"error": "full_text_unavailable"}
+        return {"error": ErrorName("full_text_unavailable")}
     source_id, _pack_id, text, digest = validated
     if digest != locator["source_digest"]:
-        return {"error": "stale_source_locator"}
+        return {"error": ErrorName("stale_source_locator")}
     raw = text.encode("utf-8")
     end = min(len(raw), offset_bytes + length_bytes)
     start = _character_start(raw, min(offset_bytes, len(raw) - 1))

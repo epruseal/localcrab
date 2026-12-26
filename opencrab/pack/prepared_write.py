@@ -19,6 +19,7 @@ from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
 from opencrab.pack.ownership import (
     PackForbiddenError,
     PackNotFoundError,
@@ -48,7 +49,7 @@ class StoresNotOpenedError(Exception):
 
 # MCP가 낼 오류 객체. 판본 쓰기 입구가 같은 거부에 쓰는 이름과 같다.
 PACK_REPLACED = {
-    "error": "pack_write_rejected",
+    "error": ErrorName("pack_write_rejected"),
     "detail": "the pack changed during the write; read it again and retry",
 }
 

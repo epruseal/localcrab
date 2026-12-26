@@ -23,6 +23,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
 from opencrab.common.json_transport import serialize_tool_result
 from opencrab.common.provenance import KEY as PROVENANCE_KEY
 from opencrab.pack.write_gate import public_properties
@@ -73,7 +74,7 @@ RESPONSE_TOO_LARGE_MESSAGE = (
 
 def response_too_large_error() -> dict[str, str]:
     """The fixed error body. It names neither a result count nor a cause."""
-    return {"error": "response_too_large", "message": RESPONSE_TOO_LARGE_MESSAGE}
+    return {"error": ErrorName("response_too_large"), "message": RESPONSE_TOO_LARGE_MESSAGE}
 
 
 def _cap(

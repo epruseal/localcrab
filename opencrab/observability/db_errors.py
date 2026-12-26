@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import sqlite3
 import sys
 import threading
 import traceback
@@ -91,14 +92,17 @@ def safe_error_text(exc: BaseException) -> str:
     """식별자만으로 예외를 적는다. 드라이버와 서버의 문장은 싣지 않는다.
 
     SQLAlchemy가 감싼 예외는 ``orig``(드라이버 예외)의 형 이름을 쓴다. psycopg2 ``diag``가 있으면 SQLSTATE,
-    제약, 표, 열 이름을 더한다. 예: ``CheckViolation [23514] constraint=c pg_table=t``.
+    제약, 표, 열 이름을 더한다. 예: ``CheckViolation [23514] constraint=c pg_table=t``. SQLite 오류는 종류의
+    상수 이름을 더한다(#1261). 예: ``OperationalError [SQLITE_BUSY]``.
 
     예외를 올리지 않는다. 속성 읽기가 실패하면 ``exc``의 형 이름만 돌려준다. 실패 처리 경로의 기록 인자를
     만드는 함수이므로, 이 함수의 오류가 원래 실패 처리(영수증 반환, 예외 변환)를 바꾸면 안 된다(#906).
     """
     try:
         orig = getattr(exc, "orig", None) or exc
-        return " ".join([type(orig).__name__, *_diag_parts(getattr(orig, "diag", None))])
+        kind = getattr(orig, "sqlite_errorname", None) if isinstance(orig, sqlite3.Error) else None
+        parts = [f"[{kind}]"] if kind else _diag_parts(getattr(orig, "diag", None))
+        return " ".join([type(orig).__name__, *parts])
     except Exception:  # noqa: BLE001 - a log argument must not change the failure path
         return type(exc).__name__
 

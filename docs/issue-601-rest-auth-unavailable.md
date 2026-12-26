@@ -53,7 +53,7 @@ git grep -n "Depends(require_auth)" -- apps
 - 리스코프: 함수는 본문 그대로 이동하므로 기존 호출자의 입력과 반환이 같다. `require_auth`의 반환형(`AuthContext`)과 401 예외는 그대로다.
 - 인터페이스 분리: 분류 함수는 예외 하나만 받는다. 요청 객체나 저장소를 받지 않는다.
 - 의존 역전: 시험이 `opencrab.auth`의 `verify_token`과 분류 함수를 바꿔 끼운다. 구현이 하나뿐이므로 인터페이스 타입을 만들지 않는다.
-- 로그 제한 상태(사유별 마지막 시각과 잠금)를 MCP와 공유하지 않는다. MCP의 `_UNAVAILABLE_LOGGED`는 `tests/test_mcp_auth_unavailable.py`가 모듈 속성으로 바꿔 끼우고 로그 문구도 MCP 전용이다. 공유하려면 #580의 시험 fixture를 고쳐야 하므로 이 변경에서는 REST 쪽에 같은 크기의 제한을 따로 둔다. 판정을 보류한 항목이 아니라 범위를 지킨 선택이다.
+- 로그 제한 상태(사유별 마지막 시각과 잠금)를 MCP와 공유하지 않는다. MCP의 `_UNAVAILABLE_LOGGED`는 `tests/test_mcp_auth_unavailable.py`가 모듈 속성으로 바꿔 끼우고 로그 문구도 MCP 전용이다. 공유하려면 #580의 시험 fixture를 고쳐야 하므로 이 변경에서는 REST 쪽에 같은 크기의 제한을 따로 둔다. 판정을 보류한 항목이 아니라 범위를 지킨 선택이다. #1256이 이 제한을 `opencrab/observability/auth_log.py`의 클래스 하나로 합쳤다. 상태는 서버마다 따로다.
 
 ## 시험과 역변이 대응표
 

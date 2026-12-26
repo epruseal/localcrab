@@ -5,7 +5,8 @@
 파일을 읽기만 한다. ``--since``는 그 시각이나 그 뒤에 시작한 호출만 센다. 시간대가 없으면
 이 장치의 시간대로 읽는다. ``calls``는 거부된 호출까지 센 수이고, 시간은 거부된 호출을 빼고 낸다. 도구가
 돌지 않아 거의 0초이기 때문이다. ``largest``는 호출 하나에 평균으로 가장 오래 걸린 단계다. 다른
-단계를 품는 단계(``query``는 ``query.vector`` 등을 품는다)는 뺀다. 줄의 뜻은
+단계를 품는 단계(``query``는 ``query.vector`` 등을 품는다)는 뺀다. 도구가 고정 이름으로 답한 오류는
+``tool_error(<이름>)``으로 나눠 센다. 줄의 뜻은
 ``docs/observability-rules.md``의 "도구 호출의 경계"에 있다.
 """
 from __future__ import annotations
@@ -23,7 +24,8 @@ from opencrab.config import user_path
 
 _PHASE = r"[^\s:,]+:\d+\.\d{3}x\d+"
 _LINE = re.compile(
-    r"(?:^|[\s:])tool_call id=\d+ at=(?P<at>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) tool=(?P<tool>\S+) "
+    r"(?:^|[\s:])(?:error=(?P<error>[a-z_]+) )?"
+    r"tool_call id=\d+ at=(?P<at>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) tool=(?P<tool>\S+) "
     r"seconds=(?P<seconds>\d+\.\d{3}) "
     rf"status=(?P<status>\S+) results=\S+ warnings=\d+ phases=(?P<phases>-|{_PHASE}(?:,{_PHASE})*)\n"
 )
@@ -35,6 +37,7 @@ class Call:
     tool: str
     seconds: float
     status: str
+    error: str | None
     phases: dict[str, float]
 
 
@@ -50,7 +53,7 @@ def read_calls(lines: Iterable[str]) -> Iterator[Call]:
                 name, _, spent = part.rpartition(":")
                 phases[name] = float(spent.partition("x")[0])
         yield Call(datetime.fromisoformat(match["at"]), match["tool"], float(match["seconds"]),
-                   match["status"], phases)
+                   match["status"], match["error"], phases)
 
 
 def summary(calls: Iterable[Call]) -> list[str]:
@@ -68,7 +71,8 @@ def summary(calls: Iterable[Call]) -> list[str]:
         inner = {name: total for name, total in spent.items()
                  if not any(other.startswith(f"{name}.") for other in spent)}
         largest = max(inner, key=inner.__getitem__, default=None)
-        states = Counter(call.status for call in own if call.status != "ok")
+        states = Counter(call.status if call.error is None else f"{call.status}({call.error})"
+                         for call in own if call.status != "ok")
         rows.append(
             f"{tool:<32} {len(own):>6} "
             + (f"{statistics.median(seconds):>8.3f} {seconds[math.ceil(len(seconds) * 0.95) - 1]:>8.3f}  "

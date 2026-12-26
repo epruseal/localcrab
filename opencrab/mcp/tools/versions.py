@@ -11,6 +11,8 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
+
 from ._registry import AccessTier, tool
 
 logger = logging.getLogger(__name__)
@@ -107,7 +109,7 @@ def ontology_versions(
     except ReadError as exc:
         return exc.payload()
     except Exception as exc:  # noqa: BLE001 -- 저장소 오류의 원문을 응답에 싣지 않는다
-        return {"error": "version_read_failed", "detail": safe_tool_error("ontology_versions", exc)}
+        return {"error": ErrorName("version_read_failed"), "detail": safe_tool_error("ontology_versions", exc)}
 
 
 WRITE_DESCRIPTION = (

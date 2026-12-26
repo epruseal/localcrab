@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
 from opencrab.grammar import causal
 from opencrab.grammar.manifest import node_space
 from opencrab.stores._graph_common import decode_properties
@@ -421,7 +422,7 @@ def _finish(ctx: Ctx, mode: str, page: list[tuple[list[Any], dict[str, Any]]], m
             hi = mid - 1
     if lo == 0:
         # 오류 모양은 이 도구의 다른 오류와 같다(13절).
-        return {"error": "response_too_large", "detail": "one row does not fit the response budget"}
+        return {"error": ErrorName("response_too_large"), "detail": "one row does not fit the response budget"}
     sink(lo)
     return build(lo, True)
 

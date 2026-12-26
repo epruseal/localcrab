@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
+
 # DB 트리거가 RAISE로 내는 이름이다. 쓰기 함수는 sqlite3 오류 문장에서 이 이름을 찾아 오류로 바꾼다.
 TRIGGER_ERRORS = (
     "reserved_id",
@@ -27,7 +29,7 @@ class VersionWriteError(Exception):
         self.state = state
 
     def payload(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"error": self.error, "item": self.item, "version_id": self.version_id,
+        out: dict[str, Any] = {"error": ErrorName(self.error), "item": self.item, "version_id": self.version_id,
                                "detail": self.detail}
         if self.state is not None:
             out["state"] = self.state

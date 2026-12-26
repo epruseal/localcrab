@@ -92,7 +92,7 @@ def env(tmp_path, monkeypatch):
     _point_at(tmp_path, monkeypatch)
     # The worker belongs to the process (see http_app). Give this test its own.
     monkeypatch.setattr(http_mod, "_POOLS", {}, raising=False)
-    monkeypatch.setattr(http_mod, "_UNAVAILABLE_LOGGED", {}, raising=False)
+    monkeypatch.setattr(http_mod._AUTH_LOG, "seen", {})
     try:
         yield _Env(tmp_path, secret, user_id)
     finally:
@@ -500,7 +500,7 @@ def test_repeated_abandonment_cannot_grow_the_queue(env, monkeypatch):
     assert all(r.status_code == 503 for r in answers)
     assert max(sizes) == 3, f"queue sizes {sizes}"
     assert gate.calls == 1
-    assert {"deadline", "queue-full"} <= set(http_mod._UNAVAILABLE_LOGGED)
+    assert {"deadline", "queue-full"} <= set(http_mod._AUTH_LOG.seen)
 
 
 # ---------------------------------------------------------------------------
