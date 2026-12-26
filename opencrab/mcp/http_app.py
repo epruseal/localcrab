@@ -141,40 +141,35 @@ __all__ = [
 _TOKEN_PARAM = "token"
 _TOKEN_MASK = "***"
 _REDACTED_LOGGERS = ("uvicorn.access", "uvicorn.asgi", "uvicorn.error")
-# A parameter in a path: a separator, the name, and ``=``. Each can be percent-encoded.
-_PATH_PARAMETER = re.compile(r"(?:[?&]|%3F|%26)((?:(?!%3F|%26|%3D)[^?&=])+)(?:=|%3D)", re.IGNORECASE)
+# A separator, the name of a parameter, and ``=``. Each can be percent-encoded.
+_PARAMETER = re.compile(r"(?:[?&]|%3F|%26)((?:(?!%3F|%26|%3D)[^?&=])+)(?:=|%3D)", re.IGNORECASE)
 
 
-def _redact_query(query: str) -> str:
-    """Mask the value of every ``token`` parameter in a raw query string.
+def _mask_token(text: str) -> str:
+    """Mask a ``token`` parameter and all that follows it in ``text``.
+
+    ``text`` is a path, or one parameter of a query with its ``&``. A client can encode
+    the ``?``, ``&`` or ``=`` of its URL (#1290, #1310). The end of the value is
+    unknown then.
 
     This function decodes the name before it compares, because Starlette
     decodes the name before lookup. ``?%74oken=`` authenticates like
     ``?token=``. Starlette decodes ``+`` to a space, so ``to+ken`` is not an alias.
     """
-    parts = query.split("&")
-    for i, part in enumerate(parts):
-        name, sep, _value = part.partition("=")
-        if sep and unquote(name.replace("+", " ")) == _TOKEN_PARAM:
-            parts[i] = f"{name}={_TOKEN_MASK}"
-    return "&".join(parts)
-
-
-def _redact_path(path: str) -> str:
-    """Mask a ``token`` parameter in a path (#1290).
-
-    A client can encode the ``?`` of its URL, and then the query is a part of the
-    path. The end of the value is unknown there, so the mask covers the rest of the path.
-    """
-    for parameter in _PATH_PARAMETER.finditer(path):
+    for parameter in _PARAMETER.finditer(text):
         if unquote(parameter[1]) == _TOKEN_PARAM:
-            return path[: parameter.end()] + _TOKEN_MASK
-    return path
+            return text[: parameter.end()] + _TOKEN_MASK
+    return text
+
+
+def _redact_query(query: str) -> str:
+    """Mask the value of every ``token`` parameter in a raw query string."""
+    return "&".join(_mask_token(f"&{part}")[1:] for part in query.split("&"))
 
 
 def _redact_target(target: str) -> str:
     path, sep, query = target.partition("?")
-    return f"{_redact_path(path)}{sep}{_redact_query(query)}"
+    return f"{_mask_token(path)}{sep}{_redact_query(query)}"
 
 
 def _scrub_log_arg(arg: Any) -> Any:
@@ -185,9 +180,9 @@ def _scrub_log_arg(arg: Any) -> Any:
         # scope the app reads is never touched.
         scrubbed = dict(arg)
         scrubbed["query_string"] = _redact_query(arg["query_string"].decode("latin-1")).encode("latin-1")
-        scrubbed["path"] = _redact_path(arg["path"])
+        scrubbed["path"] = _mask_token(arg["path"])
         if arg.get("raw_path") is not None:  # optional in ASGI
-            scrubbed["raw_path"] = _redact_path(arg["raw_path"].decode("latin-1")).encode("latin-1")
+            scrubbed["raw_path"] = _mask_token(arg["raw_path"].decode("latin-1")).encode("latin-1")
         return scrubbed
     return arg
 
