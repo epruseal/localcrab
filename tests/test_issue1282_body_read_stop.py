@@ -1,0 +1,190 @@
+"""#1282: 본문을 다 보내지 않은 요청이 서버의 정지를 늦추지 않는다.
+
+앞부분은 실제 서버에 본문을 반만 보내고 SIGTERM을 보낸다. 뒷부분은 미들웨어를 직접 부른다.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import socket
+import time
+
+import pytest
+
+from apps.api import main as api
+from opencrab.mcp import http_app as http_mod
+from tests.test_issue932_http_shutdown import (  # noqa: F401 -- fixtures
+    _CLOSED,
+    _WAIT,
+    _node,
+    clean_state,
+    embedding,
+    serve,
+)
+from tests.test_issue933_rest_shutdown import _CUT, _REPO_ROOT, _REST_ENTRY
+
+
+@pytest.mark.parametrize(("app", "path", "token", "timeout"), [
+    ("cli", "/mcp", True, "20"), ("rest", "/mcp", True, "20"),
+    ("rest", "/api/ingest", True, "20"), ("rest", "/api/ingest", False, "20"),
+    ("cli", "/mcp", True, "0.5"), ("rest", "/api/ingest", False, "0.5"),  # 유예보다 짧은 종료 시한
+])
+def test_half_a_body_does_not_delay_the_stop(serve, app, path, token, timeout):  # noqa: F811
+    options = {"entry": _REST_ENTRY, "PYTHONPATH": str(_REPO_ROOT)} if app == "rest" else {}
+    server = serve(MCP_HTTP_SHUTDOWN_TIMEOUT=timeout, **options)
+    assert server.post(_node(0))[0] == 200  # 도구 저장소를 연다
+    head = [f"POST {path} HTTP/1.1", "host: localhost", "content-type: application/json", "content-length: 100"]
+    if token:
+        head.append(f"authorization: Bearer {server.secret}")
+    with contextlib.closing(socket.create_connection(("127.0.0.1", server.port), _WAIT)) as conn:
+        conn.sendall("\r\n".join([*head, "", '{"text"']).encode())
+        time.sleep(1.0)  # 앱이 본문을 기다리기 시작한다
+        seconds = server.stop()
+        answer = b"".join(iter(lambda: conn.recv(65536), b"")).lower()
+
+    log = server.text()
+    assert seconds < 15, log[-3000:]
+    assert answer.startswith(b"http/1.1 503 ") and b"\r\nretry-after: " in answer, answer
+    assert b"\r\ncache-control: no-store\r\n" in answer
+    assert _CUT not in log and "timeout graceful shutdown exceeded" not in log, log[-3000:]
+    assert _CLOSED in log, log[-3000:]
+
+
+def test_the_other_middlewares_see_the_503():
+    for app in (http_mod.create_app(), api.app):
+        assert app.user_middleware[-1].cls is http_mod.EndBodyReadAtStop
+
+
+# ---------------------------------------------------------------------------
+# 미들웨어 하나
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def grace(clean_state, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(http_mod, "_STOP_CHECK_SECONDS", 0.02)
+    monkeypatch.setattr(http_mod, "_BODY_GRACE_SECONDS", 0.3)
+
+
+def _serve_one(receive, *, stop: bool = True):
+    """본문을 끝까지 읽고 200으로 답하는 앱에 요청 하나를 보낸다."""
+    sent, bodies = [], []
+
+    async def inner(scope, receive, send):  # noqa: ARG001
+        body = b""
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                await send({"type": "http.response.start", "status": 400, "headers": []})
+                await send({"type": "http.response.body", "body": b"cut"})
+                return
+            body += message["body"]
+            if not message["more_body"]:
+                break
+        bodies.append(body)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def send(message):
+        sent.append(message)
+
+    async def run() -> float:
+        started = time.monotonic()
+        if stop:
+            http_mod._begin_shutdown()
+        scope = {"type": "http", "method": "POST", "path": "/"}
+        await asyncio.wait_for(http_mod.EndBodyReadAtStop(inner)(scope, receive, send), _WAIT)
+        return time.monotonic() - started
+
+    seconds = asyncio.run(run())
+    return [m["status"] for m in sent if "status" in m], bodies, seconds
+
+
+def _chunks(pause: float, count: int):
+    left = iter(range(count))
+
+    async def receive():
+        await asyncio.sleep(pause)
+        n = next(left)
+        return {"type": "http.request", "body": b"x", "more_body": n < count - 1}
+
+    return receive
+
+
+def test_a_body_that_ends_within_the_grace_is_served(grace):
+    assert _serve_one(_chunks(0.05, 3))[:2] == ([200], [b"xxx"])
+
+
+def test_a_client_that_keeps_sending_small_parts_does_not_delay_the_stop(grace):
+    """조각이 확인 간격보다 자주 와도 유예는 한 번뿐이다."""
+    statuses, bodies, seconds = _serve_one(_chunks(0.005, 100_000))
+    assert (statuses, bodies) == ([503], [])
+    assert 0.3 <= seconds < 10
+
+
+@pytest.mark.parametrize(("stop", "status"), [(True, 503), (False, 400)])
+def test_a_read_that_the_server_ends_is_a_503_only_at_a_stop(grace, stop, status):
+    """uvicorn 0.43과 0.44는 정지할 때 스스로 읽기를 끝낸다. 정지가 아니면 떠난 클라이언트다."""
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    assert _serve_one(receive, stop=stop)[0] == [status]
+
+
+def test_a_slow_body_is_read_to_its_end_without_a_stop(grace):
+    assert _serve_one(_chunks(0.2, 3), stop=False)[:2] == ([200], [b"xxx"])
+
+
+def test_a_request_whose_body_is_complete_keeps_its_own_wait(grace):
+    """본문을 다 읽은 처리기가 기다리는 receive()는 연결 끊김을 보는 것이므로 끝내지 않는다."""
+    calls = []
+
+    async def receive():
+        calls.append(time.monotonic())
+        if len(calls) == 1:
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+        await asyncio.sleep(0.6)
+        return {"type": "http.disconnect"}
+
+    async def inner(scope, receive, send):  # noqa: ARG001
+        await receive()
+        http_mod._begin_shutdown()
+        assert await receive() == {"type": "http.disconnect"}
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    async def run():
+        sent = []
+
+        async def send(message):
+            sent.append(message["status"])
+
+        started = time.monotonic()
+        await http_mod.EndBodyReadAtStop(inner)({"type": "http"}, receive, send)
+        return sent, time.monotonic() - started
+
+    sent, seconds = asyncio.run(run())
+    assert sent == [200] and seconds >= 0.6
+
+
+def test_a_cancelled_read_ends_the_read_below_it(grace):
+    ended = []
+
+    async def receive():
+        try:
+            await asyncio.sleep(_WAIT)
+        finally:
+            ended.append(True)
+
+    async def inner(scope, receive, send):  # noqa: ARG001
+        await receive()
+
+    async def run() -> None:
+        request = asyncio.create_task(http_mod.EndBodyReadAtStop(inner)({"type": "http"}, receive, None))
+        await asyncio.wait([request], timeout=0.1)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        await asyncio.sleep(0.05)
+        assert ended == [True]  # 루프가 끝나며 하는 취소보다 앞이다
+
+    asyncio.run(run())

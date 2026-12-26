@@ -88,6 +88,7 @@ from urllib.parse import unquote
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.middleware import Middleware
 
 from opencrab.auth import (
     TOKEN_STORE_RETRY_AFTER,
@@ -335,6 +336,7 @@ def _pool(name: str) -> ThreadPoolExecutor:
 # router writes the route into the scope after the request starts. `_cut` holds
 # the entries of the requests that ended by the cancellation of a stopping server.
 _stopping = False
+_stopping_since = 0.0  # ``time.monotonic()`` of the stop signal
 _running: dict[object, tuple[str | dict[str, Any], float]] = {}
 _cut: list[tuple[str | dict[str, Any], float]] = []
 _RUNNING_LOCK = threading.Lock()
@@ -342,6 +344,10 @@ _RUNNING_LOCK = threading.Lock()
 # the BM25 worker wait (2 seconds plus tools.CONTEXT_CLOSE_SECONDS) and the
 # store closes. In the REST app it covers the cleanup of both contexts (#933).
 _CLEANUP_SECONDS = 10.0
+# #1282: how long a request body can still arrive after a stop signal, and how often
+# a read that waits for it looks at `_stopping`. A short graceful timeout shortens both.
+_BODY_GRACE_SECONDS = 1.0
+_STOP_CHECK_SECONDS = 0.1
 
 
 class _ServerStoppingError(Exception):
@@ -351,9 +357,10 @@ class _ServerStoppingError(Exception):
 def _begin_shutdown() -> None:
     """Refuse calls that have not started and end write.lock waits.
 
-    A signal handler calls this. It only sets two flags.
+    A signal handler calls this. It only sets flags.
     """
-    global _stopping
+    global _stopping, _stopping_since
+    _stopping_since = time.monotonic()
     _stopping = True
     cancel_write_lock_waits()
 
@@ -402,6 +409,69 @@ class RunningRequests:
                 entry = _running.pop(key)
                 if cut:
                     _cut.append(entry)
+
+
+class EndBodyReadAtStop:
+    """ASGI middleware that does not let a request body in transit delay a stop (#1282).
+
+    A client can send a part of a body and then nothing. Most uvicorn versions wait
+    for the rest until the graceful timeout. ``_BODY_GRACE_SECONDS`` after a stop
+    signal the read ends as if the client had left, and the client gets a 503 in
+    place of the answer to a cut body. No handler or tool ran yet. A request whose
+    body is complete runs as before.
+
+    It must be the innermost middleware, so that the others see the 503.
+    """
+
+    def __init__(self, app: Any) -> None:
+        from opencrab.config import get_settings
+
+        self.app = app
+        # The 503 must leave before the server cancels the request.
+        self.grace = min(_BODY_GRACE_SECONDS, get_settings().mcp_http_shutdown_timeout / 4)
+        self.check = min(_STOP_CHECK_SECONDS, self.grace)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        complete = cut = started = False
+
+        async def read() -> Any:
+            nonlocal complete, cut
+            if complete:
+                return await receive()
+            message = asyncio.ensure_future(receive())
+            try:
+                while True:
+                    await asyncio.wait({message}, timeout=self.check)
+                    if message.done():
+                        got = message.result()
+                        complete = got["type"] == "http.request" and not got.get("more_body", False)
+                        # uvicorn 0.43 and 0.44 end the read themselves at a stop.
+                        cut = cut or _stopping and got["type"] == "http.disconnect"
+                    if not complete and _stopping and time.monotonic() >= _stopping_since + self.grace:
+                        cut = True
+                        return {"type": "http.disconnect"}
+                    if message.done():
+                        return got
+            finally:
+                message.cancel()
+
+        async def answer(message: Any) -> None:
+            nonlocal started
+            if not cut or started:
+                started = True
+                await send(message)
+
+        await self.app(scope, read, answer)
+        if cut and not started:
+            stopping = JSONResponse(
+                {"detail": "Server is stopping; this request was not run"},
+                status_code=503,
+                headers={"Retry-After": TOKEN_STORE_RETRY_AFTER, **_NO_STORE},
+            )
+            await stopping(scope, receive, send)
 
 
 def _running_label(call: str | dict[str, Any]) -> str:
@@ -1438,7 +1508,9 @@ def create_app(*, allow_query_token: bool = False) -> FastAPI:
             "See docs/mcp-client-auth.md."
         )
 
-    app = RequestContextApp(docs_url=None, redoc_url=None, lifespan=_startup_registry_check)
+    app = RequestContextApp(
+        docs_url=None, redoc_url=None, lifespan=_startup_registry_check, middleware=[Middleware(EndBodyReadAtStop)]
+    )
     app.include_router(mcp_router(allow_query_token=allow_query_token))
     # #136: guard first, no_store second -- the later registration is the
     # outer middleware, and no-store must wrap the guard's 403 responses.

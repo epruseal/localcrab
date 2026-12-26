@@ -18,7 +18,7 @@ REST 서버는 실행 중인 REST 요청을 시한 없이 기다렸다(#933). �
 2. 다른 프로세스가 쥔 `write.lock`을 기다리던 쓰기는 다음 확인에서 `WriteLockWaitCancelledError`로 끝난다. 아무것도 쓰기 전이다. 도구 응답은 `isError: true`다. 쓰기의 임베딩은 이 대기 앞에서 돈다(#331). 기동 단계의 대기도 같은 방식으로 끝나고 기동은 실패한다. 단일 SQLite 파일의 수명 잠금 대기는 `LifetimeLockWaitCancelledError`로 끝난다(4절).
 3. 풀의 대기열에 있던 단일 도구 호출은 실행하지 않는다. 503과 `Retry-After`로 답한다.
 4. 일괄 요청은 항목 사이에서 멈춘다. 남은 항목은 실행하지 않았다는 JSON-RPC 오류를 받는다. `id`가 없는 항목은 응답 없이 버린다.
-5. 실행 중인 호출과 REST 요청은 `MCP_HTTP_SHUTDOWN_TIMEOUT`까지 기다린다. 이 값은 uvicorn의 `timeout_graceful_shutdown`이다. `opencrab serve`와 `python -m apps.api.main`이 이 값을 준다.
+5. 본문이 아직 다 오지 않은 요청은 신호 뒤 `_BODY_GRACE_SECONDS`까지만 기다린다. 이 유예는 `MCP_HTTP_SHUTDOWN_TIMEOUT`의 4분의 1을 넘지 않는다. 그 안에 다 오지 않으면 읽기를 끝내고 503과 `Retry-After`로 답한다. 아무것도 실행하기 전이다(`EndBodyReadAtStop`, #1282). uvicorn 0.43과 0.44는 스스로 읽기를 끝내므로 유예 없이 503이다. 실행 중인 호출과 REST 요청은 `MCP_HTTP_SHUTDOWN_TIMEOUT`까지 기다린다. 이 값은 uvicorn의 `timeout_graceful_shutdown`이다. `opencrab serve`와 `python -m apps.api.main`이 이 값을 준다.
 6. 실행 중인 호출도 REST 요청도 없으면 BM25 워커를 멈추고, 워커가 끝난 뒤에 도구 저장소를 닫는다. REST 앱은 그 앞에서 자기 컨텍스트를 같은 순서로 닫는다. 하나라도 남았으면 두 컨텍스트를 모두 열어 둔다. 토큰 저장소는 닫지 않는다. 인증 워커(`mcp-auth`)가 읽기만 하고, 요청이 끝난 뒤에도 조회가 남을 수 있기 때문이다(#580). 서버가 정리를 기다리는 시간의 상한은 `_CLEANUP_SECONDS`다. 배경의 데우기(#959)도 실행 중인 호출로 센다. 5번은 그것을 기다리지 않으므로, 데우는 도중에 멈추면 저장소를 닫지 않고 `warm start`를 이름으로 남긴다. 그 스레드가 다음 확인까지 쉬는 동안(#1253)은 세지 않으므로 저장소를 닫는다.
 7. uvicorn이 받은 신호를 다시 올려 프로세스가 끝난다.
 
@@ -30,7 +30,7 @@ uvicorn CLI로 띄운 REST 앱(`uvicorn apps.api.main:app`, `apps/api/Dockerfile
 uvicorn apps.api.main:app --timeout-graceful-shutdown 70 --ws none
 ```
 
-이 값은 정수다. 5번의 규칙은 같다. 컨테이너의 정지 시한은 systemd와 다르고 기본값이 더 짧다(`docker stop --time`, compose의 `stop_grace_period`). 그 시한을 늘리거나 이 값을 줄인다.
+이 값은 정수다. 5번의 규칙은 같다. 앱은 이 값을 모르므로, 2초보다 짧게 주면 `MCP_HTTP_SHUTDOWN_TIMEOUT`도 같은 값으로 준다. 컨테이너의 정지 시한은 systemd와 다르고 기본값이 더 짧다(`docker stop --time`, compose의 `stop_grace_period`). 그 시한을 늘리거나 이 값을 줄인다.
 
 | 상황 | 로그 |
 |---|---|
@@ -112,9 +112,8 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 - 두 번째 SIGINT는 uvicorn의 강제 종료다. 요청을 기다리지 않으며 정리의 실행을 보장하지 않는다.
 - 시한을 넘긴 호출이나 REST 요청이 있는 상태에서 SIGINT로 멈추면 인터프리터가 그 스레드의 종료를 기다린다. SIGTERM에서는 신호가 프로세스를 바로 끝낸다.
 - 컨테이너에서 서버가 PID 1이면 SIGTERM도 같다. 커널이 PID 1에는 기본 처리의 신호를 전달하지 않기 때문이다. 정리와 로그는 그대로 실행된다. 컨테이너를 `docker run --init`이나 compose의 `init: true`로 띄우면 서버가 PID 1이 아니다.
-- 신호 처리기는 메인 스레드에서만 연결할 수 있다. 다른 스레드에서 도는 서버에는 2번부터 4번까지가 없다. 정리(6번)는 그대로 실행한다.
+- 신호 처리기는 메인 스레드에서만 연결할 수 있다. 다른 스레드에서 도는 서버에는 2번부터 4번까지와 5번의 유예가 없다. 본문이 다 오지 않은 요청도 5번의 시한까지 기다린다. 정리(6번)는 그대로 실행한다.
 - 4절에 없는 잠금의 대기는 취소하지 않는다. 실행 중인 호출의 `billing.db.lock`은 5번의 시한까지 기다린다.
-- 본문을 다 보내지 않은 요청은 uvicorn의 판에 따라 다르다. 0.43과 0.44는 정지 신호에서 그 읽기를 끝내므로 요청이 400으로 바로 끝난다. 그 밖의 판은 읽기를 끝내지 않아 5번의 시한까지 기다린다(#1282). 이때 `/mcp`의 요청은 도구 호출이 아니므로 로그에 uvicorn의 취소 줄만 남고, REST 요청은 시한을 넘긴 요청으로 센다.
 - uvicorn은 0.29 이상이어야 한다. 0.28은 받은 신호를 다시 올리지 않아, 시한을 넘긴 호출이 있으면 인터프리터가 그 스레드를 기다린다.
 
 ## 7. 재현

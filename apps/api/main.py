@@ -31,6 +31,7 @@ from pydantic import (
 )
 from pydantic.functional_validators import ModelWrapValidatorHandler
 from pydantic_core import to_jsonable_python
+from starlette.middleware import Middleware
 
 from opencrab.auth import TOKEN_STORE_RETRY_AFTER, Principal
 from opencrab.common.graph_identity import (
@@ -44,6 +45,7 @@ from opencrab.config import get_settings
 from opencrab.grammar.meanings import GrammarNameError
 from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import WriteLockBusyError, close_quietly, write_lock
+from opencrab.mcp.http_app import EndBodyReadAtStop
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
 from opencrab.observability.error_origin import OperatorActionError, type_or_action
@@ -650,6 +652,7 @@ app = RequestContextApp(
     title="OpenCrab SaaS API",
     version="2.0.0",
     lifespan=lifespan,
+    middleware=[Middleware(EndBodyReadAtStop)],
 )
 
 cors_origins = [
