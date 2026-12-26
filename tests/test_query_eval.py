@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -733,6 +734,67 @@ def test_result_names_the_pieces_it_shows(world):
         assert identity.result(forged, {(pack, "src1"): {source: "x"}}) == {"seen": [], "of": []}
         folded = _item(world, "src1", "source text one", members=[_item(world, "n1", "node one")])
         assert identity.result(folded, {(pack, "src1"): {source: "source text one"}})["seen"] == [[node], [source]]
+
+
+@contextmanager
+def _writes(ctx, pack):
+    from opencrab.stores.sql_store import shared_write_unit
+
+    shared = ctx["graph"]._shared
+    with shared_write_unit(ctx["sql"]):
+        shared.validate_pack_writes({pack: shared.pack_incarnation(pack)})
+        shared._uow.requested_pack = pack
+        yield
+
+
+def test_a_source_that_only_the_product_added_is_a_shown_piece(world):
+    """BM25만 찾은 근거 노드다. 제품은 같은 id의 원문을 결과의 글로 쓰지만 어느 검색도 그 원문을 돌려주지 않는다(#1277)."""
+    _prepare(world)
+    root, _ = qe._check_copy(world.copy)
+    pack, body = world.pack, "ferries leave the pier at nine. " * 200  # 응답에서는 잘린다
+    node, source = (pack, "node", "ev1"), (pack, "source", "ev1")
+    with qe._store(root, None) as ctx, _writes(ctx, pack):
+        props = {"pack_id": pack, "title": "harbor timetable"}
+        ctx["graph"].upsert_node("TextUnit", "ev1", props, "evidence")
+        ctx["docs"].upsert_node_doc("evidence", "TextUnit", "ev1", props)
+        ctx["docs"].upsert_source("ev1", body, {"pack_id": pack, "space": "evidence", "document_id": "guide"})
+    rows = [{**_q(name), "question": "harbor timetable", "args": args, "status": "answered",
+             "answers": [{"grade": 2, "ids": [_id("ev1", "source", pack)]}, {"grade": 1, "ids": [_id("ev1", pack=pack)]}]}
+            for name, args in (("all", {}), ("space", {"spaces": ["evidence"]}))]
+    _write(world.questions, rows)
+    assert qe.main(_args(world, "run", "run.json")) == 0
+    for answer in json.loads((world.tmp / "run.json").read_text())["results"]:
+        assert {"seen": [[list(source)]], "of": [[pack, "document", "guide"], list(node)]} in answer["results"]
+    assert qe.score(world.questions, [world.tmp / "run.json"])["runs"][0]["all"]["hit@10"]["value"] == 1
+
+
+def test_an_added_source_counts_only_when_the_result_shows_all_of_it(world):
+    _prepare(world)
+    root, _ = qe._check_copy(world.copy)
+    pack, body = world.pack, "a" * 300 + " and the rest"
+    node, source, row = (pack, "node", "n1"), (pack, "source", "n1"), (pack, "row", "n1")
+    chunk = {"pack_id": pack, "node_id": "n1"}
+    index = {**chunk, "source": pack, "space": "evidence"}  # 노드의 색인용 글을 담은 행의 모양이다(#1068)
+
+    def store(text):
+        with _writes(ctx, pack):
+            ctx["docs"].upsert_source("n1", text, {"pack_id": pack})
+
+    def seen(text, found=None, meta=None, owner=pack):
+        ctx["vector"].get_by_id = lambda _id: found and {"document": found, "metadata": meta}
+        pieces = {(owner, "n1"): {row: found}} if found else {}
+        return qe.Identity(ctx).result(_item(world, "n1", text, pack_id=owner), pieces)["seen"]
+
+    with qe._store(root, None) as ctx:
+        store("")
+        assert seen(body) == [[node]]
+        store(f"\n{body}\n")
+        assert seen(f"\n{body}\n\nname: node one") == seen(body) == [[source]]
+        assert seen(body[:300]) == seen("node one") == seen(None) == [[node]]  # 앞부분만 보이거나 보이지 않는다
+        assert seen(body, owner="other") == []  # 원문은 다른 팩의 것이다
+        assert seen(body, "text of the row", chunk) == [[node]]  # 원문의 조각을 찾았으면 그 조각만 본다
+        assert seen(body, "text of the row", index) == [[node, row], [source]]
+        assert seen(body, body, index) == [[node, row]]  # 모양은 색인용 행이지만 글이 원문이다. 이미 찾은 조각이다
 
 
 def test_chunk_of_a_node_is_pooled_with_its_text_and_scored(world):
