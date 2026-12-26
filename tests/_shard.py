@@ -1,12 +1,12 @@
 """시험을 여러 작업으로 나누고, 나눈 실행이 전체를 정확히 한 번 돌렸는지 확인한다(이슈 #971).
 
-pytest 플러그인으로 쓴다. 조각마다 파일 목록을 먼저 나누고 자기 몫의 파일만 읽는다(이슈 #1259)::
+pytest 플러그인으로 쓴다. pytest가 폴더에서 찾은 파일 가운데 남의 몫은 import하기 전에 거른다(이슈 #1259)::
 
     python -m pytest -p tests._shard --shard 2/5 --shard-record=records/2.json tests/
 
-나누는 단위는 시험 파일이다. ``durations.json``의 시간으로 고르게 나눈다. 거기 없는 파일은 짧은 파일로
-보고 나누므로 새 파일도 반드시 한 조각에 든다. 오래된 시간표는 균형만 흐트러뜨린다. ``-k``와 ``--ignore``는
-나눈 뒤에 듣는다. 그런 실행도 고른 시험을 한 번씩 돌리지만 조각이 고르지 않거나 빌 수 있다.
+나누는 단위는 시험 파일이다. ``durations.json``에 있는 파일은 그 시간으로 고르게 나누고, 없는 파일은 이름의
+해시로 정한다. 어느 파일이든 이름만으로 조각이 정해지므로 새 파일도 반드시 한 조각에 든다. 오래된 시간표는
+균형만 흐트러뜨린다. 시험 몇 개만 고른 실행은 조각이 고르지 않거나 빌 수 있다.
 
 명령으로도 쓴다::
 
@@ -24,25 +24,25 @@ import argparse
 import json
 import os
 import sys
+import zlib
 from collections import Counter
-from fnmatch import fnmatch
 from pathlib import Path
 
 import pytest
 
 DURATIONS = Path(__file__).with_name("durations.json")
-# 시간표에 적는 가장 짧은 시간(초)이다. 시간표에 없는 파일은 이만큼 걸린다고 본다.
+# 시간표에 적는 가장 짧은 시간(초)이다.
 SHORT = 1.0
 
 
-def split(files: list[str], durations: dict[str, float], shards: int) -> list[list[str]]:
+def split(durations: dict[str, float], shards: int) -> list[list[str]]:
     """긴 파일부터 지금 가장 가벼운 조각에 넣는다. 같은 입력은 늘 같은 결과를 낸다."""
     groups: list[list[str]] = [[] for _ in range(shards)]
     loads = [0.0] * shards
-    for file in sorted(set(files), key=lambda name: (-durations.get(name, SHORT), name)):
+    for file in sorted(durations, key=lambda name: (-durations[name], name)):
         lightest = loads.index(min(loads))
         groups[lightest].append(file)
-        loads[lightest] += durations.get(file, SHORT)
+        loads[lightest] += durations[file]
     return groups
 
 
@@ -63,29 +63,30 @@ def problems(suite: list[str], records: list[dict]) -> list[str]:
 
 
 class _Shard:
-    def __init__(self, spec: str, record: str | None) -> None:
+    def __init__(self, spec: str, record: str | None, root: Path) -> None:
         index, _, shards = spec.partition("/")
         self.shard, self.shards = int(index), int(shards)
         if not 1 <= self.shard <= self.shards:
             raise ValueError(spec)
         self.record = Path(record).resolve() if record else None
-        self.mine: set[Path] = set()
+        self.root = root
+        durations = json.loads(DURATIONS.read_text(encoding="utf-8"))
+        self.timed = {file: shard for shard, group in enumerate(split(durations, self.shards), 1) for file in group}
         self.ran: list[str] = []
         self.seconds: Counter[str] = Counter()
 
-    def pytest_sessionstart(self, session) -> None:
-        files = {os.path.relpath(path, session.config.rootpath): path for path in _test_files(session.config)}
-        durations = json.loads(DURATIONS.read_text(encoding="utf-8"))
-        self.mine = {files[name] for name in split(list(files), durations, self.shards)[self.shard - 1]}
+    def owns(self, path: Path) -> bool:
+        file = Path(os.path.relpath(path, self.root)).as_posix()
+        return self.timed.get(file, zlib.crc32(file.encode()) % self.shards + 1) == self.shard
 
     def pytest_ignore_collect(self, collection_path) -> bool | None:
         """남의 파일은 import하지 않는다. 파일을 모두 import하는 데 드는 시간이 묶음마다 되풀이됐다."""
-        return True if collection_path.is_file() and collection_path not in self.mine else None
+        return True if collection_path.is_file() and not self.owns(collection_path) else None
 
     def pytest_collection_modifyitems(self, config, items) -> None:
         """명령에 이름을 적은 파일은 위에서 거르지 못하므로(pytest가 묻지 않는다) 모은 뒤에 뺀다."""
-        config.hook.pytest_deselected(items=[item for item in items if item.path not in self.mine])
-        items[:] = [item for item in items if item.path in self.mine]
+        config.hook.pytest_deselected(items=[item for item in items if not self.owns(item.path)])
+        items[:] = [item for item in items if self.owns(item.path)]
 
     def pytest_runtest_logreport(self, report) -> None:
         self.seconds[_file(report.nodeid)] += report.duration
@@ -98,19 +99,6 @@ class _Shard:
             self.record.parent.mkdir(parents=True, exist_ok=True)
             record = {"shard": self.shard, "shards": self.shards, "ran": self.ran, "seconds": self.seconds}
             self.record.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
-
-
-def _test_files(config) -> set[Path]:
-    """pytest가 이 명령에서 볼 시험 파일. 모든 조각이 같은 명령에서 같은 목록을 얻어야 한다."""
-    patterns = config.getini("python_files")
-    found = set()
-    for arg in config.args:
-        path = Path(os.path.abspath(config.invocation_params.dir / arg.split("::", 1)[0]))
-        if path.is_dir():
-            found.update(file for file in path.rglob("*.py") if any(fnmatch(file.name, p) for p in patterns))
-        else:
-            found.add(path)
-    return found
 
 
 def _file(nodeid: str) -> str:
@@ -128,7 +116,7 @@ def pytest_configure(config) -> None:
     if spec is None:
         return
     try:
-        config.pluginmanager.register(_Shard(spec, config.getoption("--shard-record")), "opencrab-shard")
+        config.pluginmanager.register(_Shard(spec, config.getoption("--shard-record"), config.rootpath), "opencrab-shard")
     except ValueError as exc:
         raise pytest.UsageError(f"--shard는 1/N부터 N/N까지다: {spec!r}") from exc
 
