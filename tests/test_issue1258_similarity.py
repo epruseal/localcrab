@@ -17,7 +17,7 @@ from _vec_helpers import build_vector_store
 
 from opencrab.ontology import query as query_module
 from opencrab.ontology import reranker
-from opencrab.ontology.query import _EMBED_FALLBACK_WARNING, _MODEL_FAILED, HybridQuery
+from opencrab.ontology.query import _EMBED_FALLBACK_WARNING, _MODEL_FAILED, HybridQuery, QueryResult
 from opencrab.ontology.rerank_server import RerankFailedError
 from opencrab.ontology.reranker import _CROSS_CHARS, Reranker, mix_similarity
 from opencrab.stores import _prepared_embeddings, resilient_embedding
@@ -252,6 +252,19 @@ def test_a_hit_of_another_pack_is_not_the_similarity_of_the_candidate(env, cosin
     [far] = [r for r in env.ask(limit=8, packs=("a", "b")).results if r.node_id == "far"]
     assert far.metadata["pack_id"] == "a"
     assert far.score == pytest.approx((_rank_score(env, "far", packs=("a", "b")) + NEAR[2]) / 2, abs=1e-3), "벡터가 없는 후보다"
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["vector-first", "vector-last"])
+@pytest.mark.parametrize("pack", [None, "", "missing", "7", 7])
+def test_a_leg_without_a_pack_keeps_the_similarity_of_the_hit(seeded, first, pack):
+    """의미 검색의 적중에는 늘 팩이 있다. 병합은 빈 값으로 덮지 않으므로, 다른 레그에 팩이 없어도 후보의 팩은 적중의 팩이다."""
+    hit = QueryResult(source="vector", node_id="n", score=0.8, text="글", metadata={"pack_id": "7"})
+    other = {"node_id": "n", "text": "글", "source": "bm25", "score": 1.0, "metadata": {} if pack == "missing" else {"pack_id": pack}}
+    ranked = Reranker().rerank(QUESTION, [[hit.to_dict()], [other]] if first else [[other], [hit.to_dict()]], top_k=None)
+    with _prepared_embeddings.reused():
+        seeded.vec._embed([QUESTION])
+        found = seeded.hybrid._similarities(QUESTION, ranked, [hit], [], pack_ids=["7"], spaces=None, version=None)
+    assert found == {"n": 0.8} and seeded.reads == []
 
 
 def test_the_nearest_hit_counts_and_a_similarity_is_never_negative(env):
