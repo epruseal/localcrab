@@ -1167,3 +1167,13 @@ sqlite3 -readonly <벡터 파일> 'PRAGMA auto_vacuum; PRAGMA integrity_check;'
 다른 1024차원 모델을 쓰면서 원격이 멈춘 동안 저장한 글이 있으면 그 벡터는 KURE-v1의 것일 수 있다. 저장된 자료로는 가릴 수 없으므로 그 기간의 자료를 다시 적재한다.
 
 재현 명령: `pytest tests/test_issue1241_other_model_fallback.py -q`.
+
+## 30. 이름과 본문이 빠진 벡터
+
+`opencrab packs audit`가 `vector_text_incomplete`를 더 센다(#1268). 노드의 벡터에 저장된 글에 그 노드의 이름이나 본문이 없는 것이다. 이름을 나중에 채우고 벡터를 다시 쓰지 않은 옛 도구의 자료에 있을 수 있다. 그런 노드는 뜻으로 찾는 검색에 나오지 않는다. 판정은 경고이고 종료 코드는 바뀌지 않는다.
+
+- `fields`에 빠진 속성의 이름과 노드 수가 있다. 0이면 할 일이 없다.
+- 단일 SQLite에서는 `opencrab packs repair-rows`로 고친다([절차](pack-contract-layer.md#어긋난-행의-수리-951-305)). 벡터만 다시 쓴다. 임베딩 서버를 다른 일과 같이 쓰면 `--pause`로 묶음 사이를 쉰다. 다섯 파일에서는 그 팩의 파일을 `load_nodes`로 전량 적재한다. 증분 적재로는 낫지 않는다. PostgreSQL에는 이런 노드를 세는 명령이 없다.
+- 롤백: 데이터 형식은 바뀌지 않는다. 고친 벡터는 옛 코드도 그대로 읽는다.
+
+재현 명령: `pytest tests/test_pack_audit.py tests/test_pack_repair_rows.py -q`.

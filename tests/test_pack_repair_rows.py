@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import struct
 from types import SimpleNamespace
 from typing import Any
 
@@ -21,6 +22,7 @@ from tests._version_env import batch, law_item
 from tests.test_factory_single_file import (
     _fresh_single_registry as single_registry,  # noqa: F401  (autouse 고정물)
 )
+from tests.test_factory_single_file import _hash_embed
 from tests.test_pack_audit import (
     DEFECTS,
     RAW,
@@ -36,6 +38,7 @@ from tests.test_pack_audit import (
     _edge_owner,
     _graph_missing,
     _hits,
+    _name_node,
     _property_space,
     _title_anchor,
     _tree,
@@ -257,6 +260,206 @@ def test_healed_vector_is_found_and_can_be_rewritten_by_its_pack(world, axis):
     assert not found and rewrite.startswith("error")
     assert _apply(world, _plan(world, A))["ok"]
     assert state() == (True, "ok")
+
+
+# ---------------------------------------------------------------------------
+# 이름과 본문이 빠진 벡터 (#1268)
+# ---------------------------------------------------------------------------
+
+NAMED = [f"{A}-e{i}" for i in range(4)]
+
+
+def _lose_names(world: World, *node_ids: str) -> None:
+    """노드를 쓴 뒤 이름을 채웠고 벡터는 다시 쓰지 않은 상태. 색인은 문서와 맞다."""
+    for node_id in node_ids or (NODE,):
+        _name_node(world, node_id, name=f"연장근로 가산 {node_id[-1]}", statement="추가 근무 수당")
+    _reindex(world)
+
+
+def _embedding(world: World, node_id: str) -> tuple:
+    [row] = world.run("graph", f"SELECT * FROM {VEC} WHERE node_id = ?", (node_id,))
+    return row
+
+
+def _watch(monkeypatch, *, fails=lambda texts, call: False, seen=lambda: None) -> list[list[str]]:
+    """임베딩 요청마다 글을 적는다. ``fails``가 참이면 그 요청이 실패한다."""
+    from opencrab.stores.sqlite_vec_store import SqliteVecStore
+
+    calls: list[list[str]] = []
+    real = SqliteVecStore.prepare_upsert_vectors
+
+    def prepare(self, texts):
+        calls.append(list(texts))
+        seen()
+        if fails(texts, len(calls)):
+            raise RuntimeError(SECRET)
+        return real(self, texts)
+
+    monkeypatch.setattr(SqliteVecStore, "prepare_upsert_vectors", prepare)
+    return calls
+
+
+def test_a_vector_without_the_name_is_written_again_and_nothing_else(world):
+    """벡터만 노드의 글로 다시 쓴다. 그래프, 문서, 색인, 엣지, 원문은 바이트까지 그대로다."""
+    _lose_names(world)
+    tables = ("graph_nodes", "graph_edges", "doc_nodes", "doc_sources", bm25.DOCS, f"{bm25.FTS}_data", f"{bm25.FTS}_docsize")
+
+    def rows() -> dict[str, list[tuple]]:
+        return {table: world.run("graph", f"SELECT rowid, * FROM {table} ORDER BY rowid") for table in tables}
+
+    before, others = rows(), _dump(world, without=NODE)
+    plan = _plan(world)
+    [action] = plan.public()["repairs"]
+    assert (action["id"], action["classes"], action["writes"]) == (NODE, ["vector_text_incomplete"], ["vector"])
+    assert _apply(world, plan)["ok"]
+    assert rows() == before and _dump(world, without=NODE) == others
+    [(text, meta)] = world.run("graph", f"SELECT document, metadata FROM {VEC} WHERE node_id = ?", (NODE,))
+    assert "연장근로 가산 3" in text and text.startswith(f"{A} e3 Entity")
+    assert json.loads(meta) == {"pack_id": A, "source": A, "node_id": NODE, "space": "concept"}
+    assert _hits(world.audit()) == {} and _plan(world).actions == []
+
+
+def test_the_repaired_node_is_found_by_its_meaning(world, monkeypatch):
+    """낱말이 다른 질문은 수리 뒤에만 그 노드를 찾는다. 가짜 임베딩은 두 말을 같은 뜻으로 본다."""
+    from opencrab.stores.sqlite_vec_store import SqliteVecStore
+
+    def meaning(self, texts):
+        return [[1.0, 0.0, 0.0, 0.0] if "연장근로" in text or "시간외" in text else [0.0, 1.0, 0.0, 0.0] for text in texts]
+
+    monkeypatch.setattr(SqliteVecStore, "_embed", meaning)
+    _lose_names(world)
+
+    def found() -> bool:
+        world.open()
+        out = world.call("ontology_query", question="시간외 근무", pack_ids=[A], limit=3, use_bm25=False, use_fts=False,
+                         use_rerank=False)
+        world.close()
+        return NODE == out["results"][0]["node_id"]
+
+    # 앞의 도구가 이름 없이 임베딩한 벡터로 바꾼다.
+    world.run("graph", f"UPDATE {VEC} SET embedding = ? WHERE node_id = ?", (struct.pack("4f", 0, 1, 0, 0), NODE))
+    assert not found()
+    assert _apply(world, _plan(world))["ok"]
+    assert found()
+
+
+def test_a_restored_node_gets_a_vector_with_its_name(world):
+    """그래프에 없는 노드의 벡터에도 이름이 없으면 되살리면서 함께 쓴다."""
+    _lose_names(world)
+    _graph_missing(world)
+    [action] = _plan(world).public()["repairs"]
+    assert (action["classes"], action["writes"]) == (["graph_missing"], ["graph", "vector"])
+    assert _apply(world, _plan(world))["ok"]
+    assert _hits(world.audit()) == {}
+
+
+def test_embeddings_are_made_in_batches_before_the_lock(world, monkeypatch, caplog):
+    """묶음마다 요청 하나이고 그동안 쓰기 잠금이 없다. 쉬는 것은 요청과 요청 사이뿐이다."""
+    monkeypatch.setattr(repair, "_EMBED_BATCH", 2)
+    _lose_names(world, *NAMED[:3])
+    plan = _plan(world)
+    naps: list[float] = []
+    calls = _watch(monkeypatch, seen=lambda: world.run("graph", "UPDATE packs SET status = status"))
+    monkeypatch.setattr(repair.time, "sleep", naps.append)
+    with caplog.at_level(logging.INFO):
+        out = _apply(world, plan, pause=1.5)
+    assert out["ok"] and out["repaired"] == NAMED[:3]
+    assert ([len(texts) for texts in calls], naps) == ([2, 1], [1.5])
+    for node_id in NAMED[:3]:  # 벡터가 다른 행의 것과 바뀌지 않는다.
+        [(raw, text)] = world.run("graph", f"SELECT embedding, document FROM {VEC} WHERE node_id = ?", (node_id,))
+        assert struct.unpack("4f", raw) == pytest.approx(_hash_embed([text])[0])
+    assert [(event["phase"], event["repaired"]) for event in _events(caplog)] == [
+        ("start", 0), ("batch", 2), ("batch", 3), ("completed", 3)]
+
+
+def test_rows_without_an_embedding_do_not_ask_the_server(world, monkeypatch):
+    """임베딩이 필요 없는 수리는 요청도 쉼도 없다."""
+    monkeypatch.setattr(repair, "_EMBED_BATCH", 1)
+    _document_space(world)
+    _reindex(world)
+    _lose_names(world, NAMED[0])
+    calls, naps = _watch(monkeypatch), []
+    monkeypatch.setattr(repair.time, "sleep", naps.append)
+    assert _apply(world, _plan(world), pause=1)["ok"]
+    assert (len(calls), naps) == (1, [])
+
+
+def test_one_text_that_cannot_be_embedded_leaves_only_its_row(world, monkeypatch):
+    """묶음이 실패하면 한 건씩 다시 한다. 안 되는 행은 옛 벡터가 남고, 다시 실행하면 그 행만 한다."""
+    _lose_names(world, *NAMED)
+    bad, plan = NAMED[1], _plan(world)
+    before = _embedding(world, bad)
+    with monkeypatch.context() as patched:
+        _watch(patched, fails=lambda texts, _call: any("가산 1" in text for text in texts))
+        out = _apply(world, plan)
+    assert (out["ok"], out["failed"]) == (False, [{"id": bad, "reason": "error: RuntimeError"}])
+    assert out["repaired"] == [NAMED[0], *NAMED[2:]] and out["remaining"] == [bad]
+    assert _embedding(world, bad) == before and SECRET not in json.dumps(out)
+    calls = _watch(monkeypatch)
+    out = _apply(world, _plan(world))
+    assert (out["ok"], out["repaired"], [len(texts) for texts in calls]) == (True, [bad], [1])
+
+
+def test_a_refused_text_does_not_stop_the_other_rows_of_a_single_server(world, monkeypatch):
+    """원격 하나이고 폴백이 없는 배치. 거부된 글 뒤에 서버를 건너뛰는 기간이 다른 행을 막지 않는다."""
+    from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
+
+    asked: list[int] = []
+
+    def server(texts):
+        asked.append(len(texts))
+        if any("가산 1" in text for text in texts):
+            raise RuntimeError(SECRET)
+        return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    def no_fallback(texts):
+        raise RuntimeError("no fallback")
+
+    monkeypatch.setattr(repair, "_EMBED_BATCH", 3)
+    _lose_names(world, *NAMED)
+    plan = _plan(world)
+    world.open()
+    graph, docs, vec, sql = world.stores
+    vec._ef = ResilientEmbeddingFunction(primary=[server], fallback=no_fallback, health_ttl=1000)
+    out = repair.apply(world.settings, world.principal, SimpleNamespace(graph=graph, doc=docs, vector=vec, sql=sql),
+                       plan, plan_sha256=plan.sha256, backup_to=str(world.backups))
+    world.close()
+    assert out["failed"] == [{"id": NAMED[1], "reason": "error: RuntimeError"}]
+    assert out["repaired"] == [NAMED[0], *NAMED[2:]]
+    assert asked == [3, 1, 1, 1, 1, 1, 1], "묶음, 확인, 한 건씩 셋과 거부된 뒤의 확인, 다음 묶음"
+
+
+def test_a_server_that_stops_between_single_texts_is_not_asked_again(world, monkeypatch):
+    """한 건씩 다시 하는 중에 멈추면 남은 글마다 시간 초과를 기다리지 않는다. 앞의 벡터는 쓴다."""
+    _lose_names(world, *NAMED)
+    plan = _plan(world)
+    with monkeypatch.context() as patched:
+        calls = _watch(patched, fails=lambda _texts, call: call not in (2, 3))
+        out = _apply(world, plan)
+    assert out["repaired"] == NAMED[:1]
+    assert out["failed"] == [{"id": node_id, "reason": "embedding_unavailable"} for node_id in NAMED[1:]]
+    assert [len(texts) for texts in calls] == [4, 1, 1, 1, 1], "묶음, 확인, 한 건씩 둘, 확인"
+
+
+def test_a_server_that_stops_is_not_asked_for_every_row(world, monkeypatch):
+    """서버가 멈추면 앞의 행은 고쳐져 있고 남은 행은 그대로다. 임베딩이 필요 없는 수리는 끝까지 한다."""
+    monkeypatch.setattr(repair, "_EMBED_BATCH", 1)
+    _lose_names(world, *NAMED[:3])
+    _document_space(world)  # NAMED[3]은 문서만 지운다.
+    _reindex(world)
+    plan = _plan(world)
+    left = NAMED[1:3]
+    before = {node_id: _embedding(world, node_id) for node_id in left}
+    with monkeypatch.context() as patched:
+        calls = _watch(patched, fails=lambda _texts, call: call > 1)
+        out = _apply(world, plan)
+    assert out["repaired"] == [NAMED[0], NAMED[3]] and out["remaining"] == left
+    assert out["failed"] == [{"id": node_id, "reason": "embedding_unavailable"} for node_id in left]
+    assert len(calls) == 3, "실패한 요청과 서버가 답하는지 본 요청까지다"
+    assert {node_id: _embedding(world, node_id) for node_id in left} == before
+    out = _apply(world, _plan(world))
+    assert (out["ok"], out["repaired"]) == (True, left)
+    assert _hits(world.audit()) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -708,7 +911,7 @@ def _source_without_vector(world: World) -> None:
 _SIDE = "UPDATE {} SET {} WHERE node_id = ?"
 FAILURES = {
     "graph_side_effect": (_document_lost, _after("document", _SIDE.format(
-        "graph_nodes", "properties = json_set(properties, '$.name', 'x')"), NODE), "graph_changed"),
+        "graph_nodes", "properties = json_set(properties, '$.note', 'x')"), NODE), "graph_changed"),
     "edge_side_effect": (_document_lost, _after("document", "UPDATE graph_edges SET to_id = ? WHERE from_id = ?",
                                                 NODE, f"{A}-e0"), "other_rows_changed"),
     "vector_side_effect": (_document_lost, _after("document", f"DELETE FROM {VEC} WHERE node_id = ?", NODE),
@@ -834,8 +1037,8 @@ def test_rows_left_after_the_apply_are_not_a_success(world, monkeypatch):
     late, plan = f"{A}-e0", _plan(world)
     real = repair._apply_all
 
-    def then_break(settings, principal, stores, approved, out):
-        real(settings, principal, stores, approved, out)
+    def then_break(settings, principal, stores, *args):
+        real(settings, principal, stores, *args)
         with shared_write_unit(stores.sql) as conn:
             conn.execute(f"UPDATE {VEC} SET document = 'x' WHERE node_id = ?", (late,))
 
@@ -877,7 +1080,7 @@ def test_events_share_one_run_id(world, monkeypatch, caplog):
         out = _apply(world, _plan(world))
     assert out["repaired"] == [NODE]
     assert {event["run_id"] for event in _events(caplog)} == {out["run_id"]}
-    assert [event["phase"] for event in _events(caplog)] == ["start", "completed"]
+    assert [event["phase"] for event in _events(caplog)] == ["start", "batch", "completed"]
     assert NODE not in caplog.text
     caplog.clear()
     sets = sorted(world.backups.iterdir())
@@ -916,6 +1119,18 @@ def test_cli_plans_then_applies_the_approved_plan(world):
     assert json.loads(done.stdout)["repaired"] == [NODE] and SECRET not in done.output
     assert json.loads(done.stdout)["remaining"] == []
     assert _hits(world.audit()) == {}
+
+
+def test_cli_passes_the_pause(world, monkeypatch):
+    monkeypatch.setattr(repair, "_EMBED_BATCH", 1)
+    _lose_names(world, *NAMED[:2])
+    naps: list[float] = []
+    monkeypatch.setattr(repair.time, "sleep", naps.append)
+    for value in ("nan", "-1", "0.5"):
+        assert _cli(world, "--all", "--pause", value).exit_code == 2
+    done = _cli(world, "--all", "--apply", "--plan-sha256", _plan(world).sha256, "--backup-to", str(world.backups),
+                "--pause", "7")
+    assert (done.exit_code, naps) == (0, [7]), done.output
 
 
 def test_cli_refuses_incomplete_options_and_other_layouts(world):

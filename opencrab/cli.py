@@ -2828,8 +2828,10 @@ def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool,
 @click.option("--apply", "apply_changes", is_flag=True, help="계획을 적용한다. 없으면 계획만 낸다.")
 @click.option("--plan-sha256", default=None, help="승인한 계획의 plan_sha256이다.")
 @click.option("--backup-to", type=_PathArg(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
+@click.option("--pause", type=click.IntRange(min=0, max=3600), default=0, show_default=True, metavar="SECONDS",
+              help="임베딩 묶음(32건) 사이에 쉴 초. 임베딩 서버를 다른 일과 같이 쓸 때 준다.")
 def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...], apply_changes: bool,
-                      plan_sha256: str | None, backup_to: str | None) -> None:
+                      plan_sha256: str | None, backup_to: str | None, pause: int) -> None:
     """어긋난 노드 행을 고친다(#951, #305). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
 
     있는 그래프 노드와 엣지는 바꾸지 않는다. 절차는 docs/pack-contract-layer.md의 "어긋난 행의 수리"
@@ -2853,7 +2855,7 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
         if apply_changes:
             stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True)
             result = repair.apply(cfg, principal, stores, plan, plan_sha256=str(plan_sha256),
-                                  backup_to=str(backup_to))
+                                  backup_to=str(backup_to), pause=pause)
     except AdminError as exc:
         click.echo(json.dumps(exc.payload(), ensure_ascii=False, default=str))
         raise SystemExit(exc.rc) from exc
