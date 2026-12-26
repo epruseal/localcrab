@@ -15,6 +15,7 @@ import time
 
 import pytest
 import uvicorn
+from fastapi.testclient import TestClient
 
 import opencrab.auth as auth_mod
 from apps.api import main as api
@@ -75,12 +76,13 @@ def _send(port, path, *parts, token=None, length=None, method="POST"):
 
 @pytest.fixture
 def lookups(monkeypatch):
-    """REST가 토큰 저장소에 물은 토큰. 이벤트 루프를 막지 않는 조회만 적는다."""
+    """REST가 토큰 저장소에 물은 토큰. 이벤트 루프를 막은 조회는 따로 표시한다."""
     asked, real = [], auth_mod.verify_token
 
     def verify(store, presented):
         try:
             asyncio.get_running_loop()
+            asked.append("blocked the loop")
         except RuntimeError:
             asked.append(presented)
         return real(store, presented)
@@ -128,6 +130,19 @@ def test_a_good_token_is_looked_up_once_and_only_for_its_own_request(rest, looku
         assert lookups == [rest.secret] * 2
         assert _send(port, "/api/manifest", length=0, method="GET")[::2] == (401, _REFUSED)
         assert _send(port, "/api/ingest", b"{" * 20, token="junk", length=20)[::2] == (401, _REFUSED)
+
+
+def test_the_answer_of_one_request_never_serves_another(rest):  # noqa: F811
+    """상태를 요청마다 복사하지 않는 서버에서도 앞 요청의 토큰이 다음 요청을 통과시키지 않는다."""
+    shared = {}
+
+    async def app(scope, receive, send):
+        scope["state"] = shared
+        await api.app(scope, receive, send)
+
+    client = TestClient(app)
+    assert client.get("/api/manifest", headers=rest.headers).status_code == 200
+    assert client.get("/api/manifest").status_code == 401
 
 
 # ---------------------------------------------------------------------------

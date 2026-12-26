@@ -649,6 +649,10 @@ async def lifespan(app: FastAPI) -> Any:
             ctx.records.abandon()
 
 
+# Not ``request.state``: a server that does not copy the state for each request would share it.
+_AUTH_KEY = "opencrab.auth"
+
+
 class TokenFirstRoute(APIRoute):
     """Check the token before FastAPI reads the request body (#1285).
 
@@ -665,7 +669,7 @@ class TokenFirstRoute(APIRoute):
         async def token_first(request: Request) -> Response:
             # Only tests replace a dependency. FastAPI solves the replacement.
             if not app.dependency_overrides:
-                request.state.auth = await run_in_threadpool(
+                request.scope[_AUTH_KEY] = await run_in_threadpool(
                     require_auth, request, await security(request), get_context()
                 )
             return await handle(request)
@@ -742,7 +746,7 @@ def require_auth(
     """
     from opencrab.auth import token_store_unavailable_reason, verify_token
 
-    checked = getattr(request.state, "auth", None)
+    checked = request.scope.get(_AUTH_KEY)
     if checked is not None:  # TokenFirstRoute called this function before (#1285).
         return checked
     presented = (
