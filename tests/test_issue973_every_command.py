@@ -174,14 +174,14 @@ def test_a_link_that_cannot_be_read_does_not_choose_a_folder(tmp_path, before) -
 
 
 def test_a_link_to_a_folder_with_a_question_mark_still_works(tmp_path) -> None:
-    """SQLite URL은 ``?``에서 끊긴다. 링크를 풀면 링크 이름에 없던 ``?``가 나타나 다른 파일이 열린다."""
+    """링크를 풀면 링크 이름에 없던 ``?``가 나타난다. 그래도 그 폴더의 파일을 연다(#1279)."""
     (tmp_path / "data?old").mkdir()
     (tmp_path / "link").symlink_to(tmp_path / "data?old")
     for args in (("init",), ("status",), ("packs", "list")):
         code, text = _command(tmp_path / "home", tmp_path / "link", *args)
         assert code == 0, text[-3000:]
     assert sorted(p.name for p in tmp_path.iterdir()) == [".env", "data?old", "home", "link"]
-    assert {"opencrab.db", "graph.db", "doc_store.db", "write.lock"} <= set(_files(tmp_path / "data?old"))
+    assert {"single.db", "billing.db", "write.lock"} <= set(_files(tmp_path / "data?old"))
 
 
 def test_a_folder_argument_with_two_meanings_is_refused(tmp_path) -> None:

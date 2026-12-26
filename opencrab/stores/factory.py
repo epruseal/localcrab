@@ -452,12 +452,12 @@ def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
 
 def make_sql_store(settings: Settings) -> Any:
     """sqlite는 SQLite를 쓰고 pg는 공유 PostgreSQL 엔진을 쓴다."""
-    from opencrab.stores.sql_store import SQLStore
+    from opencrab.stores.sql_store import SQLStore, sqlite_file_url
 
     if getattr(settings, "single_sqlite_file", ""):
         path = _single_mode_checks(settings)
         with _reserved_single_file(path) as shared:
-            return _build_on_single_file(shared, lambda: SQLStore(url=f"sqlite:///{path}", shared=shared))
+            return _build_on_single_file(shared, lambda: SQLStore(url=sqlite_file_url(path), shared=shared))
     url = settings.postgres_url if settings.storage_mode == "pg" else settings.sqlite_url
     engine = _get_pg_engine(url) if settings.storage_mode == "pg" else None
     return SQLStore(url=url, engine=engine)
@@ -505,7 +505,7 @@ def make_auth_sql_store(settings: Settings) -> Any:
 
     from opencrab.observability.db_errors import safe_error_text
     from opencrab.stores._single_file import SingleFileUnavailableError, sqlite_busy_or_locked
-    from opencrab.stores.sql_store import SQLStore
+    from opencrab.stores.sql_store import SQLStore, sqlite_file_url
 
     if getattr(settings, "single_sqlite_file", ""):
         # 프로그램 오류는 아래 변환(503)에 가려지지 않게 변환 try 앞에서 거부한다.
@@ -514,7 +514,7 @@ def make_auth_sql_store(settings: Settings) -> Any:
             path = _single_mode_checks(settings)
             with _reserved_single_file(path) as shared:
                 store = _build_on_single_file(
-                    shared, lambda: SQLStore(url=f"sqlite:///{path}", create_tables=False, shared=shared)
+                    shared, lambda: SQLStore(url=sqlite_file_url(path), create_tables=False, shared=shared)
                 )
             if not getattr(store, "available", False):
                 store.close()
@@ -584,11 +584,11 @@ def make_billing_sql_store(settings: Settings, sql_store: Any) -> Any:
             bound = _SINGLE_FILES.get(path)
         if shared is None or shared is not bound or shared._closed:
             raise RuntimeError("single SQLite billing requires the bound SQL store")
-        from opencrab.stores.sql_store import SQLStore
+        from opencrab.stores.sql_store import SQLStore, sqlite_file_url
 
         # billing.db는 root 안 파일이다. 공유 객체 없이 여는 이 한 호출만 root 검사를 건너뛴다(B11).
         return SQLStore(
-            url=f"sqlite:///{os.path.dirname(path)}/billing.db", create_tables=False, allow_single_root=True
+            url=sqlite_file_url(f"{os.path.dirname(path)}/billing.db"), create_tables=False, allow_single_root=True
         )
 
     if settings.storage_mode == "pg":
@@ -596,7 +596,7 @@ def make_billing_sql_store(settings: Settings, sql_store: Any) -> Any:
 
     from pathlib import Path
 
-    from opencrab.stores.sql_store import SQLStore
+    from opencrab.stores.sql_store import SQLStore, sqlite_file_url
 
     db_path = Path(settings.local_data_dir) / "billing.db"
-    return SQLStore(url=f"sqlite:///{db_path}", create_tables=False)
+    return SQLStore(url=sqlite_file_url(db_path), create_tables=False)

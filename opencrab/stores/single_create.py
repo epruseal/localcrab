@@ -36,13 +36,13 @@ _NO_LINKS = {errno.EPERM, errno.EACCES, errno.ENOSYS, errno.ENOTSUP, errno.EOPNO
 def starts_as_one_file(settings: Settings) -> bool:
     """이 설정과 폴더의 새 설치를 단일 파일로 시작하면 참이다. 아니면 다섯 파일로 시작한다.
 
-    단일 파일을 쓸 수 없는 플랫폼과 벡터 저장소, SQLite URL이 끊기는 경로, 다섯 파일이 이미 있는 폴더가
-    거짓이다. 이 제품의 것이 아닌 파일은 함께 있어도 된다. 이 제품의 다른 이름만 남은 폴더는 거부한다.
+    단일 파일을 쓸 수 없는 플랫폼과 벡터 저장소, 다섯 파일이 이미 있는 폴더가 거짓이다. 이 제품의 것이 아닌 파일은
+    함께 있어도 된다. 이 제품의 다른 이름만 남은 폴더는 거부한다.
     """
     if settings.storage_mode != "sqlite" or settings.single_sqlite_file or settings.vector_backend_resolved != "sqlite-vec":
         return False
     root = os.path.realpath(settings.local_data_dir)
-    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")) or "?" in root:
+    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
         return False
     found = layout.data_names(Path(root), settings.vector_db_file)
     if found and not layout.has_separate_files(found):

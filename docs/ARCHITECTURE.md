@@ -86,7 +86,7 @@ make_vector_store(settings)
 
 make_sql_store(settings)
     STORAGE_MODE=pg      SQLStore(url=POSTGRES_URL, engine=_get_pg_engine(POSTGRES_URL))
-    else                 SQLStore(url="sqlite:///<LOCAL_DATA_DIR>/opencrab.db")
+    else                 SQLStore(url=sqlite_file_url("<LOCAL_DATA_DIR>/opencrab.db"))
 ```
 
 `LOCAL_DATA_DIR` 기본값: `~/.local/share/localcrab` (실행 사용자의 HOME 에서

@@ -33,6 +33,8 @@
 27. [`auto_pack`의 뜻과 기본값](#27-auto_pack의-뜻과-기본값)
 28. [벡터 파일의 쪽 지도](#28-벡터-파일의-쪽-지도)
 29. [임베딩 모델의 검사](#29-임베딩-모델의-검사)
+30. [이름과 본문이 빠진 벡터](#30-이름과-본문이-빠진-벡터)
+31. [`%XX`나 `?`가 있는 데이터 폴더](#31-xx나-가-있는-데이터-폴더)
 
 ## 1. 버전 규칙
 
@@ -973,7 +975,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 | 이 제품의 DB 파일이 없다. `.env`나 `packs/` 같은 다른 파일은 있어도 된다 | `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`과 로컬 사용자를 만든다 |
 | `graph.db`, `doc_store.db`, `opencrab.db` 가운데 하나라도 있다 | 전처럼 다섯 파일을 쓴다 |
 | 그 셋은 없고 `billing.db`, `VECTOR_DB_FILE`의 파일, `manifest.json`, `marker.json`, DB의 곁파일, `delete-pack-journals/`의 저널 가운데 하나라도 있다 | 유실로 보고 거부한다. 백업에서 되돌리거나, 내용이 필요 없으면 그 파일을 치운 뒤 다시 한다 |
-| `VECTOR_BACKEND=pgvector`, `STORAGE_MODE=pg`, Windows, `?`가 있는 경로, 하드 링크가 없는 파일 시스템 | 전과 같다 |
+| `VECTOR_BACKEND=pgvector`, `STORAGE_MODE=pg`, Windows, 하드 링크가 없는 파일 시스템 | 전과 같다 |
 | 앞의 `init`이나 복원이 파일을 놓다 끊겼다 | 남은 파일을 마저 놓는다. 다른 파일이 끼어들었거나 내용이 바뀌었으면 거부한다 |
 
 - **`init` 전의 다른 명령은 새 폴더에 파일을 만들지 않는다.** `status`, `user add`, `user list`, `token list`, `packs repair-registry`, `packs repair-anchors`, `extract --dry-run`은 전에 빈 DB를 만들었다. 이제 `extract --dry-run`은 저장소를 열지 않고 미리보기를 하고, 나머지는 종료 코드 1로 끝난다. 위 표에서 전과 같은 설정은 그대로다.
@@ -1177,3 +1179,16 @@ sqlite3 -readonly <벡터 파일> 'PRAGMA auto_vacuum; PRAGMA integrity_check;'
 - 롤백: 데이터 형식은 바뀌지 않는다. 고친 벡터는 옛 코드도 그대로 읽는다.
 
 재현 명령: `pytest tests/test_pack_audit.py tests/test_pack_repair_rows.py -q`.
+
+## 31. `%XX`나 `?`가 있는 데이터 폴더
+
+SQL 저장소가 `LOCAL_DATA_DIR`을 문자열 주소로 바꾸지 않고 그대로 연다(#1279). 경로에 `%`와 16진수 두 글자(`a%20b`)도 `?`도 없으면 바뀌는 것이 없다.
+
+- 전에는 SQLAlchemy 2.1에서 `a%20b`의 `opencrab.db`와 `billing.db`를 `a b`에서 열었다. `a b`가 없으면 시작하지 못했고, 있으면 그 폴더에 만들었다. `graph.db`, `doc_store.db`, `vectors.db`는 `a%20b`에 있다. SQLAlchemy 2.0은 해당하지 않는다.
+- 그렇게 갈린 폴더는 `graph.db`나 `doc_store.db`가 있는데 `opencrab.db`가 없으므로 [19절](#19-덜-갖춰진-데이터-폴더의-거부)의 셋째 상태로 거부된다. 서비스를 멈추고 두 폴더를 백업한 뒤, 푼 이름의 폴더에서 `opencrab.db`와 `billing.db`를 곁파일(`-wal`, `-journal`)까지 `LOCAL_DATA_DIR`로 옮긴다. 푼 이름의 폴더를 다른 설치가 쓰고 있으면 두 설치가 등록부 하나를 함께 쓴 것이므로 옮기지 말고 복사한다.
+- 경로에 `?`가 있는 폴더도 쓸 수 있다. 전에는 `init`과 첫 시작, `storage import`, 새 폴더로 하는 복원이 거부했다.
+- `Settings.sqlite_url`은 문자열이 아니라 SQLAlchemy의 `URL`이다. `SQLStore`와 `create_engine`에는 그대로 넘긴다. 파일 경로는 `.database`로 읽는다. `SQLStore`에 직접 적어 넘기는 문자열 주소는 전처럼 SQLAlchemy의 규칙을 따르므로, 경로로 주소를 만들 때는 `opencrab.stores.sql_store.sqlite_file_url`을 쓴다.
+- `POSTGRES_URL`의 데이터베이스 이름도 SQLAlchemy 2.1에서는 `%XX`가 풀린다. 2.1을 쓰고 이름에 `%`가 있으면 `%25`로 적는다.
+- 롤백: 데이터 형식은 바뀌지 않는다. 옛 코드로 돌아가면 이 이름의 폴더를 다시 잘못 연다. 먼저 폴더의 이름을 바꾼다. 단일 파일 폴더의 이름을 바꾸려면 백업에서 새 폴더로 복원한다.
+
+재현 명령: `pytest tests/test_issue1279_path_url.py -q`.

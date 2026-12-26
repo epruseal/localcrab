@@ -503,9 +503,8 @@ def _refuse_init_settings(cfg: Settings) -> None:
     if cfg.single_sqlite_file and not cfg.single_file_detected:
         raise RuntimeError(_INIT_SINGLE_REFUSAL)
     if cfg.is_local:
-        # SQLite URL은 "?" 뒤를 경로로 읽지 않는다. 사용자가 다른 폴더에 생겨 serve가 찾지 못한다.
-        if not cfg.local_data_dir.strip() or "?" in cfg.local_data_dir:
-            raise RuntimeError("LOCAL_DATA_DIR must be a folder path that is not blank and has no '?'.")
+        if not cfg.local_data_dir.strip():
+            raise RuntimeError("LOCAL_DATA_DIR must be a folder path that is not blank.")
     refuse_unmigrated_setup(cfg)
 
 

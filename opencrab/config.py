@@ -11,10 +11,13 @@ import os
 import threading
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import URL
 
 logger = logging.getLogger(__name__)
 
@@ -499,8 +502,10 @@ class Settings(BaseSettings):
         return self.vector_backend or ("pgvector" if self.storage_mode == "pg" else "sqlite-vec")
 
     @property
-    def sqlite_url(self) -> str:
-        return f"sqlite:///{self.local_data_dir}/opencrab.db"
+    def sqlite_url(self) -> URL:
+        from opencrab.stores.sql_store import sqlite_file_url
+
+        return sqlite_file_url(f"{self.local_data_dir}/opencrab.db")
 
 
 @lru_cache(maxsize=1)

@@ -97,7 +97,7 @@ def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str
 def _build_single_file(directory: Path, dim: int, collection_name: str, legacy_ddl: dict[str, str]) -> Path:
     from opencrab.stores.local_graph_store import LocalGraphStore
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-    from opencrab.stores.sql_store import SQLStore
+    from opencrab.stores.sql_store import SQLStore, sqlite_file_url
     from opencrab.stores.sqlite_vec_store import SqliteVecStore
     from scripts.merge_sqlite_stores import FILES, finalize, merge, plan
 
@@ -114,8 +114,8 @@ def _build_single_file(directory: Path, dim: int, collection_name: str, legacy_d
         LocalSQLDocStore(str(source / "doc_store.db")),
         SqliteVecStore(str(source / "vectors.db"), embedding_function=_embed, dim=dim,
                        collection_name=collection_name),
-        SQLStore(f"sqlite:///{source / 'opencrab.db'}"),
-        SQLStore(f"sqlite:///{source / 'billing.db'}"),
+        SQLStore(sqlite_file_url(source / "opencrab.db")),
+        SQLStore(sqlite_file_url(source / "billing.db")),
     ]
     for store in reversed(stores):
         store.close()
@@ -136,7 +136,7 @@ def child(args: argparse.Namespace) -> int:
     from opencrab.pack import load as pack_load
     from opencrab.pack.ownership import create_pack
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-    from opencrab.stores.sql_store import SQLStore
+    from opencrab.stores.sql_store import SQLStore, sqlite_file_url
     from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
     doc_path, vec_path = _paths(args.layout, d)
@@ -150,7 +150,7 @@ def child(args: argparse.Namespace) -> int:
     docs = LocalSQLDocStore(str(doc_path), **kw)
     vec = SqliteVecStore(str(vec_path), embedding_function=_embed, dim=DIM, **kw)
     sql_path = doc_path if shared is not None else d / "opencrab.db"
-    sql = SQLStore(f"sqlite:///{sql_path}", **kw)
+    sql = SQLStore(sqlite_file_url(sql_path), **kw)
     user_id = create_user(sql, "crash-owner", is_local=True)
     create_pack(sql, user_id, PACK)
 

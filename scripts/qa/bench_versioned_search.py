@@ -87,7 +87,7 @@ def _words(rng: np.random.Generator, n: int) -> list[str]:
 def _fixture(directory: Path, *, ann: bool) -> Path:
     from opencrab.stores.local_graph_store import LocalGraphStore
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-    from opencrab.stores.sql_store import SQLStore
+    from opencrab.stores.sql_store import SQLStore, sqlite_file_url
     from opencrab.stores.sqlite_vec_store import SqliteVecStore
     from scripts.merge_sqlite_stores import FILES, finalize, merge, plan
 
@@ -97,7 +97,7 @@ def _fixture(directory: Path, *, ann: bool) -> Path:
     stores = [LocalGraphStore(str(source / "graph.db")), LocalSQLDocStore(str(source / "doc_store.db")),
               SqliteVecStore(str(source / "vectors.db"), embedding_function=embed, dim=DIM,
                              collection_name="vectors_kure", **extra),
-              SQLStore(f"sqlite:///{source / 'opencrab.db'}"), SQLStore(f"sqlite:///{source / 'billing.db'}")]
+              SQLStore(sqlite_file_url(source / "opencrab.db")), SQLStore(sqlite_file_url(source / "billing.db"))]
     for store in reversed(stores):
         store.close()
     output = directory / "single.db"
@@ -114,7 +114,7 @@ class World:
         from opencrab.stores._single_file import SharedSqliteFile, reject_published_root
         from opencrab.stores.local_graph_store import LocalGraphStore
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-        from opencrab.stores.sql_store import SQLStore
+        from opencrab.stores.sql_store import SQLStore, sqlite_file_url
         from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
         reject_published_root(path)
@@ -125,7 +125,7 @@ class World:
         self.docs = LocalSQLDocStore(str(path), **kw)
         self.vec = SqliteVecStore(str(path), embedding_function=embed, dim=DIM, **kw,
                                   **({"ann": "binary"} if ann else {}))
-        self.sql = SQLStore(f"sqlite:///{path}", **kw)
+        self.sql = SQLStore(sqlite_file_url(path), **kw)
         self.hybrid = HybridQuery(self.vec, self.graph, doc_store=self.docs)
 
     def close(self) -> None:

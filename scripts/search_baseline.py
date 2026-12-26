@@ -636,7 +636,7 @@ def expected_state(corpus: Path) -> dict[str, Any]:
 
 
 def _ro(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
 
 
 def observed_state(directory: Path) -> tuple[dict[str, Any], list[str]]:
@@ -732,10 +732,10 @@ def _register_packs(sql: Any, packs: dict[str, dict[str, Any]]) -> None:
 
 def _open_stores(directory: Path) -> tuple[Any, Any, Any]:
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-    from opencrab.stores.sql_store import SQLStore
+    from opencrab.stores.sql_store import SQLStore, sqlite_file_url
     from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
-    sql = SQLStore(f"sqlite:///{directory / 'sql.db'}")
+    sql = SQLStore(sqlite_file_url(directory / "sql.db"))
     docs = LocalSQLDocStore(str(directory / "doc.db"))
     vec = SqliteVecStore(str(directory / "vectors.db"), embedding_function=HashEmbedding(),
                          dim=EMBED_DIM, collection_name=VECTOR_TABLE)

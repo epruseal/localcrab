@@ -389,8 +389,6 @@ def _new_root_folder(settings: Any) -> Path:
     if not settings.local_data_dir.strip():
         raise _RefusedError("LOCAL_DATA_DIR이 비어 있다")
     root = os.path.realpath(settings.local_data_dir)
-    if "?" in root:
-        raise _RefusedError("SQLite URL이 '?'에서 끊기므로 경로에 '?'가 있는 폴더에는 만들 수 없다")
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
         raise _RefusedError("이 플랫폼에서는 단일 SQLite 파일을 쓸 수 없다")
     wanted = settings.model_copy(update={"single_sqlite_file": settings.single_sqlite_file or os.path.join(root, _SINGLE)})
