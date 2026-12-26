@@ -26,10 +26,11 @@ class RequestContextApp(FastAPI):
     cancellation of the outer task goes to the inner one, and the outer task ends
     only after the inner one ended.
 
-    FastAPI 0.142 and later write a span and a log record for a request when the process
-    has an OpenTelemetry provider. The span holds the query string, so a ``?token=``
-    leaves the server (#427). The record of an unhandled error holds the error text,
-    which #892 removes from the other logs. Earlier versions ignore the argument.
+    When the process has an OpenTelemetry provider, FastAPI 0.142 and later write a span
+    for each request and a log record for each unhandled error. The span holds the query
+    string, so a ``?token=`` leaves the server (#427). The record holds the error text,
+    and the redaction of PostgreSQL errors (#892) does not reach it. Earlier versions
+    ignore the argument.
     """
 
     def __init__(self, **kwargs: Any) -> None:

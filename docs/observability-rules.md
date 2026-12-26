@@ -157,7 +157,7 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
   - 진단: 고정 메시지가 실패 자리를, 형 연쇄가 원인 종류를 보인다. 프레임이 더 필요하면 같은 입력으로 재현한다. 단일 SQLite 인증 저장소 열기 실패는 HTTP 기록에 형 이름, SQLite 오류의 종류와 `reason`만 남는다. 작성된 안내(미승인, 결속 불일치)는 같은 설정으로 CLI를 실행해 본다. 올리는 `SingleFileUnavailableError`의 문장이 그 안내를 담는다.
   - 범위 밖: 다른 저장소 쓰기 실패 경고, 위 세 자리 밖의 저장소 초기화 경고(로컬 그래프와 문서 저장소, PostgreSQL 저장소), 청크 적재와 검색의 경고는 #909에서 정한다.
   - 시험: `tests/test_issue906_prepare_warning_redaction.py`.
-- fastapi의 자체 기록(#1280): fastapi 0.142부터는 프로세스에 OpenTelemetry 공급자가 있으면 요청마다 span과 예외 기록을 스스로 남긴다. span은 질의 문자열(`?token=`)을, 예외 기록은 정제하지 않은 문장과 추적을 담는다. 두 앱이 쓰는 `RequestContextApp`(`opencrab/request_context.py`)이 둘을 끈다. 측정값(metrics)은 메서드, 방식(scheme), HTTP 판, 라우트의 틀, 상태 코드와 예외의 형 이름만 담으므로 그대로 둔다. 운영자가 따로 거는 계측(Starlette나 `opentelemetry-instrumentation-fastapi`의 미들웨어)은 이 경계 밖이다. 새 HTTP 앱도 이 클래스로 만든다. 시험: `tests/test_issue1280_telemetry.py`.
+- fastapi의 자체 기록(#1280): fastapi 0.142부터는 프로세스에 OpenTelemetry 공급자가 있으면 요청마다 span을, 검증 실패와 처리하지 않은 예외마다 기록을 스스로 남긴다. span은 질의 문자열(`?token=`)을, 예외 기록은 정제하지 않은 문장과 추적을 담는다. 두 앱이 쓰는 `RequestContextApp`(`opencrab/request_context.py`)이 둘을 끈다. 측정값(metrics)은 메서드, 방식(scheme), HTTP 판, 라우트의 틀, 상태 코드와 예외의 형 이름만 담으므로 그대로 둔다. 운영자가 따로 거는 계측(Starlette나 `opentelemetry-instrumentation-fastapi`의 미들웨어)은 이 경계 밖이다. 새 HTTP 앱도 이 클래스로 만든다. 시험: `tests/test_issue1280_telemetry.py`.
 - 이벤트와 표본의 용량을 제한한다. 초과나 누락이 발생하면 incomplete로 표시한다. 일부만 남은 기록을 완전한 기록으로 게시하거나 재생하지 않는다.
 - 기록 게시, 정리 또는 무결성 검증에 실패하면 관측 결과를 성공으로 보고하지 않는다. 원래 제품 작업의 실패와 관측 게시 실패를 구분한다.
 - 회전과 보존은 별도 승인된 정책을 따른다. 현재 합성 검색 trace 묶음에 logrotate 적용이 완료됐다고 가정하지 않는다.

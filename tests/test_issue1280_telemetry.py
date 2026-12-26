@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+SECRET = "sentinel1280"  # _telemetry_probe의 값
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -23,6 +24,9 @@ def test_no_token_and_no_error_text_leaves_the_apps(tmp_path):
     seen = json.loads(done.stdout.splitlines()[-1])
     # 끄지 않은 앱에서는 값이 잡힌다. 그래야 아래의 빈 목록에 뜻이 있다.
     assert seen["plain"]["status"] == [404, 404, 404, 500]
-    assert len(seen["plain"]["spans"]) == 3 and len(seen["plain"]["logs"]) == 1, seen["plain"]
+    assert sum(SECRET in span for span in seen["plain"]["spans"]) == 3, seen["plain"]
+    assert sum(SECRET in log for log in seen["plain"]["logs"]) == 1, seen["plain"]
     for app in ("cli", "rest"):
-        assert seen[app] == {"status": [401, 401, 404, 500], "spans": [], "logs": [], "metrics": 4, "labels": []}
+        labels = seen[app].pop("labels")
+        assert seen[app] == {"status": [401, 401, 404, 500], "spans": [], "logs": []}
+        assert labels and not any(SECRET in label for label in labels)  # 측정값은 그대로 나간다

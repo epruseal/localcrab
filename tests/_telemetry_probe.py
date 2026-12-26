@@ -56,9 +56,17 @@ class _Histogram(metrics.NoOpHistogram):
         _labels.append(repr(attributes))
 
 
+class _Counter(metrics.NoOpUpDownCounter):
+    def add(self, amount: Any, attributes: Any = None, *args: Any, **kwargs: Any) -> None:
+        _labels.append(repr(attributes))
+
+
 class _Meter(metrics.NoOpMeter):
     def create_histogram(self, name: str, *args: Any, **kwargs: Any) -> metrics.Histogram:
         return _Histogram(name)
+
+    def create_up_down_counter(self, name: str, *args: Any, **kwargs: Any) -> metrics.UpDownCounter:
+        return _Counter(name)
 
 
 class _MeterProvider(metrics.MeterProvider):
@@ -78,8 +86,7 @@ def _ask(app: FastAPI) -> dict[str, Any]:
     paths = (f"/mcp?token={SECRET}", f"/mcp?%74oken={SECRET}", f"/mcp%3Ftoken={SECRET}", "/boom")
     return {"status": [client.post(path, json={}).status_code for path in paths[:3]]
             + [client.get(paths[3]).status_code],
-            "spans": [span for span in _spans if SECRET in span], "logs": [log for log in _logs_seen if SECRET in log],
-            "metrics": len(_labels), "labels": [label for label in _labels if SECRET in label]}
+            "spans": [*_spans], "logs": [*_logs_seen], "labels": [*_labels]}
 
 
 if __name__ == "__main__":
