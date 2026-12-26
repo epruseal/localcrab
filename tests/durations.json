@@ -196,7 +196,7 @@
  "tests/test_rest_doc_store_568.py": 3.0,
  "tests/test_schema_packs_1088.py": 15.2,
  "tests/test_search_baseline.py": 15.4,
- "tests/test_search_faults.py": 13.4,
+ "tests/test_search_faults.py": 2.4,
  "tests/test_search_faults_disk_index.py": 59.0,
  "tests/test_search_faults_resume_restart.py": 55.6,
  "tests/test_search_faults_signals.py": 113.0,

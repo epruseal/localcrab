@@ -183,12 +183,13 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
 
   묶음은 `tests/durations.json`의 파일별 시간으로 고르게 나눈다. 거기 없는 새 파일은 이름의
   해시로 한 묶음에 들어가므로 시험을 더할 때 이 파일을 고칠 필요가 없다. 가장 긴 묶음이
-  가운데 묶음의 1.3배를 넘으면 `whole-suite` 작업이 경고를 남긴다. 한 번은 실행기의 속도 때문일 수 있다.
-  되풀이되면 CI 실행의 기록으로 시간표를 다시 쓴다:
+  가운데 묶음의 1.3배를 넘으면 `whole-suite` 작업이 경고를 남긴다. 실행기마다 속도가 두 배
+  가까이 달라서 한 번은 속도 때문일 수 있다. 여러 PR에서 되풀이되면 시간표를 다시 쓴다. 최근 PR 실행 셋
+  이상의 기록을 함께 주면 파일마다 가운데값을 쓴다. main의 실행은 Python 판이 달라 쓰지 않는다:
 
   ```bash
-  gh run download <CI 실행 번호> --pattern 'shard-*' --dir <임시 루트>/shards
-  .venv/bin/python -m tests._shard durations <임시 루트>/shards/*/record-*.json
+  gh run download <CI 실행 번호> --pattern 'shard-*' --dir <임시 루트>/shards/<CI 실행 번호>  # 실행마다 한 번
+  .venv/bin/python -m tests._shard durations <임시 루트>/shards/*/*/record-*.json
   ```
 
   pytest가 폴더에서 찾은 파일 가운데 다른 묶음의 것은 import하지 않는다(이슈 #1259). 다른 시험 파일이

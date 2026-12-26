@@ -66,8 +66,20 @@ def test_uneven_shards_are_reported_but_do_not_fail(tmp_path, capsys):
         assert _shard.main(["check", str(listing), *map(str, paths)]) == 0
         return capsys.readouterr().out
 
-    assert "::warning" not in check(100, 100, 130)
-    assert "가장 긴 조각 131초가 가운데 조각 100초의 1.3배" in check(131, 100, 100)
+    assert "::warning" not in check(90, 100, 130)
+    warned = check(131, 100, 90)
+    assert "\n::warning title=" in warned and "가장 긴 묶음 131초가 가운데 묶음 100초의 1.3배" in warned
+
+
+def test_durations_takes_the_median_of_the_runs(tmp_path, monkeypatch):
+    """실행기마다 속도가 달라 실행 하나의 시간만 쓰면 균형이 틀어진다."""
+    monkeypatch.setattr(_shard, "DURATIONS", tmp_path / "durations.json")
+    paths = []
+    for run, seconds in enumerate([{"b": 10.0, "a": 0.5}, {"b": 30.0, "a": 0.6}, {"b": 12.04, "new": 3.0}]):
+        paths.append(tmp_path / f"{run}.json")
+        paths[-1].write_text(json.dumps({"shard": 1, "shards": 1, "ran": [], "seconds": seconds}), encoding="utf-8")
+    assert _shard.main(["durations", *map(str, paths)]) == 0
+    assert json.loads(_shard.DURATIONS.read_text(encoding="utf-8")) == {"b": 12.0, "new": 3.0}
 
 
 @pytest.fixture
