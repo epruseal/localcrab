@@ -24,6 +24,8 @@ from opencrab.grammar.manifest import SPACES, node_space
 from opencrab.ontology.claim_status import CLAIM, NEXT, STALE
 from opencrab.pack.request_items import item_problem
 from opencrab.pack.write_gate import public_properties
+from opencrab.services import result_caps
+from opencrab.stores._source_integrity import validate_source_row_payload
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
@@ -495,6 +497,41 @@ def ontology_add_edge(
 # ---------------------------------------------------------------------------
 
 
+_SOURCE_UNREAD = "docs: the source with this node_id could not be read; the response does not tell if there is one"
+
+
+def _source_fields(docs: Any, node_id: str, props: dict[str, Any]) -> dict[str, Any]:
+    """The response fields for the stored source that has the id and the pack of this node (#1296).
+
+    An evidence node or a version revision often keeps its text only there. Only the pack of
+    the node is in the scope of the read, so a source of another pack stays in the store.
+    """
+    reader = getattr(docs, "get_source_scoped_exact", None)
+    pack_id = props.get("pack_id")
+    if not callable(reader) or not isinstance(pack_id, str) or props.get("property_decode_error"):
+        return {}
+    try:
+        row = reader(node_id, [pack_id])
+    except Exception as exc:  # The node is still a good answer. The store text must not go out.
+        logger.warning("Source read for ontology_get_node failed: %s", type(exc).__name__)
+        return {"warnings": [_SOURCE_UNREAD]}
+    proven = validate_source_row_payload(row, permitted_packs=[pack_id], expected_source_id=node_id)
+    if proven is None or not proven[2]:
+        return {}
+    _source_id, _pack_id, text, digest = proven
+    source: dict[str, Any] = {
+        "total_chars": len(text),
+        "source_locator": result_caps.source_locator(node_id, pack_id, digest),
+    }
+    if text not in props.values():
+        shown = text[:result_caps.QUERY_FIELD_CHAR_LIMIT]
+        source["text"] = shown
+        if len(shown) < len(text):
+            source["next_offset_bytes"] = len(shown.encode("utf-8"))
+            source["full_text_tool"] = result_caps.FULL_TEXT_TOOL
+    return {"source": source}
+
+
 @tool(
     "ontology_get_node",
     {
@@ -517,6 +554,11 @@ def ontology_add_edge(
         "property_decode_error=true at the top level. Its properties are not "
         "trustworthy. For a row so broken that its ownership cannot be read, "
         "the tool answers found=false, as for an absent node. (#428) "
+        "When a stored source has the id and the pack of the node, the response adds source: "
+        "text (its first 4000 characters), total_chars and source_locator. Pass that locator to "
+        "ontology_get_source_range to read the text. When the text is cut, next_offset_bytes is "
+        "where the rest starts. When a property of the node holds the same text, source has no "
+        "text. A warnings line tells that the source could not be read. (#1296) "
         "For a version revision id the response adds version_ref: the version, its "
         "logical target, epoch, known_seq, the latest recorded state that used this "
         "revision, current_use and closed_by. For a logical target id it adds "
@@ -539,15 +581,28 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
     query runs in one version read transaction with the version fields, so
     the node and its ``version_ref``/``version_axis`` come from one snapshot.
     Otherwise the plain lookup runs and the response is as before.
+
+    #1296: ``source`` gives the stored text and the locator to read the rest. It is a
+    second read, so a pack that leaves the scope between the two discards the answer.
     """
     from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
-    from opencrab.versions import read
+    from opencrab.services.settled_scope import settle
+    from opencrab.versions.coords import ReadError
 
     ctx = _get_context()
-    graph = ctx["graph"]
     node_id = _clean_str(node_id)
+    try:
+        return settle(lambda: _current_read_scope(ctx), lambda scope: _read_node(ctx, node_id, scope))
+    except ReadError as exc:
+        return exc.payload()
+
+
+def _read_node(ctx: dict[str, Any], node_id: str, scope: frozenset[str]) -> dict[str, Any]:
+    """The answer of ``ontology_get_node`` for one read scope."""
+    from opencrab.versions import read
+
+    graph = ctx["graph"]
     # #147: scope at the store, not after the lookup result has been chosen.
-    scope = _current_read_scope(ctx)
     snapshot = read.node_snapshot(node_id, sorted(scope), graph=graph, docs=ctx.get("docs"),
                                   vec=ctx.get("vector"), sql=ctx.get("sql"))
     if snapshot is None:
@@ -583,6 +638,7 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
     # target id gets ``version_axis``. Both appear only when version rows
     # exist, so other responses keep their keys and shape.
     response.update(version_fields)
+    response.update(_source_fields(ctx.get("docs"), node_id, result))
     return response
 
 

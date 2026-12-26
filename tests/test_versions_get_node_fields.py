@@ -84,7 +84,10 @@ def test_revision_id_gets_version_ref_for_the_open_state(env):
     cid = out["content_id"]
     assert cid.startswith(CONTENT_PREFIX)
     got = _get(env, cid)
-    assert got["found"] is True and set(got) == PLAIN_KEYS | {"version_ref"}
+    # #1296: the body of a revision is the source with the id of the revision.
+    assert got["found"] is True and set(got) == PLAIN_KEYS | {"version_ref", "source"}
+    assert got["source"]["text"] == "current text"
+    assert got["source"]["source_locator"]["source_id"] == cid
     ref = got["version_ref"]
     assert ref["version_id"] == out["version_id"]
     assert (ref["logical_id"], ref["jurisdiction"], ref["source_key"], ref["version_key"]) == (
