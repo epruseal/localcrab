@@ -14,6 +14,9 @@ Two rules the implementation must never break:
 2. Additive only. Existing keys (``node_id``, ``metadata``, ``graph_context``
    and its ``anchor_id``/``relation_type``) are left byte-identical; this
    module only adds ``canonical`` and ``graph_context["edge"]``.
+
+``canonical["document_dates"]`` holds the dates that the document tells about itself (#1295).
+A pack can put the time of a conversation on its document only.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from opencrab.ontology.result_text import dates
 from opencrab.services.result_caps import ROW_DOCUMENT_ID
 
 logger = logging.getLogger(__name__)
@@ -112,6 +116,13 @@ def _canonical_for(resolver: _Resolver, item: dict[str, Any]) -> dict[str, Any]:
 
     document_id = _document_id(resolver, props, item)
     canonical["document_id"] = document_id
+    # The dates of the node itself are in the metadata of the result. A document of another pack
+    # with that id can be another version of the document.
+    document = resolver.props(document_id) if document_id and document_id != node_id else None
+    metadata = item.get("metadata")
+    if document and document.get("pack_id") == (metadata.get("pack_id") if isinstance(metadata, dict) else None):
+        if told := dates(document):
+            canonical["document_dates"] = told
     unresolved = [] if document_id else ["document_id"]
     if canonical["pack_id"] is None:
         unresolved.append("pack_id")

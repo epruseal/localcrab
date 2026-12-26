@@ -13,6 +13,7 @@ Approach:
   - Final score = alpha * rrf_score + (1-alpha) * bm25_cross_score
   - Similarity (#1258): ``mix_similarity`` then takes the mean of that score and
     the cosine similarity of each result to the question.
+  - Name (#1292): ``raise_named`` then raises the result whose name is nearly the question.
 
 RRF constant k=60 (standard, prevents high-rank docs dominating).
 """
@@ -20,6 +21,7 @@ RRF constant k=60 (standard, prevents high-rank docs dominating).
 from __future__ import annotations
 
 import logging
+import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from statistics import median
@@ -42,6 +44,12 @@ _B = 0.75
 # #1257: the cross score reads only this many first characters of a text. The time to tokenise
 # follows the length, and the texts of a query have no limit. The answer keeps the whole text.
 _CROSS_CHARS = 4000
+# #1292: a name must be more alike to the question than this to raise its result.
+_ALIKE = 0.5
+# #1292: this many results of one pack with one name are records of one thing, not the thing itself.
+_COMMON_NAME = 3
+_NOT_LETTERS = re.compile(r"[\W_]+")
+_LAST_BRACKETS = re.compile(r"\([^()]*\)\s*$")
 
 
 _SOURCE_WEIGHTS = {
@@ -308,3 +316,56 @@ def mix_similarity(items: list[dict[str, Any]], similarity: Mapping[str, float])
     mixed = [((item["rerank_score"] + similarity.get(item["node_id"], middle)) / 2, item) for item in items]
     mixed.sort(key=lambda pair: pair[0], reverse=True)
     return [{**item, "rerank_score": round(score, 4)} for score, item in mixed]
+
+
+def _letter_pairs(text: str) -> Counter[str]:
+    return Counter(first + second for first, second in zip(text, text[1:]))
+
+
+def raise_named(
+    items: list[dict[str, Any]], question: str, bm25_hits: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Raise the result whose name is nearly the question (#1292).
+
+    The ranks of the legs do not tell a clear first hit of BM25 from a narrow one, and the
+    text of a source does not hold its title. So a question that is the name of a node can
+    leave that node behind. The likeness is the Dice coefficient of the letter pairs, without spaces
+    and signs. The names are ``name`` and ``title`` of the BM25 hits, each with or without a last
+    part in brackets: the form that is more alike. Only the most alike result gets ``2 * (likeness - 0.5)``: the names of the
+    neighbour articles differ by one number, and they are alike too. A name that three results
+    of one pack have does not count, and their other names do. Equal scores keep their order.
+    Without such a name the items come back as they are. A score can be more than 1.
+    """
+    asked = _letter_pairs(_NOT_LETTERS.sub("", question.lower()))
+    size = asked.total()
+
+    def likeness(name: str) -> float:
+        own = len(name) - 1  # the number of its pairs
+        if own >= 3 * size or size >= 3 * own:
+            return 0.0  # The lengths alone say that it is 0.5 or less. A name has no limit of length.
+        return 2 * (_letter_pairs(name) & asked).total() / (size + own)
+
+    def best(name: str) -> str:
+        return max((_NOT_LETTERS.sub("", each.lower()) for each in (name, _LAST_BRACKETS.sub("", name))), key=likeness)
+
+    named: dict[str, set[tuple[Any, str]]] = {}
+    for hit in bm25_hits:
+        props = hit.get("properties") or {}
+        pack = hit.get("pack_id") or props.get("pack_id")
+        names = {(pack, best(name)) for name in (props.get("name"), props.get("title")) if isinstance(name, str)}
+        if names:
+            named.setdefault(hit["node_id"], names)
+    shared = Counter(name for names in named.values() for name in names)
+    alike = {
+        node_id: max((likeness(name[1]) for name in names if shared[name] < _COMMON_NAME), default=0.0)
+        for node_id, names in named.items()
+    }
+    top = max(alike.values(), default=0.0)
+    if top <= _ALIKE:
+        return items
+    raised = [
+        {**item, "rerank_score": round(item["rerank_score"] + 2 * (top - _ALIKE), 4)}
+        if alike.get(item["node_id"]) == top else item
+        for item in items
+    ]
+    return sorted(raised, key=lambda item: item["rerank_score"], reverse=True)

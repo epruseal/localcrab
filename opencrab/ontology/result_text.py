@@ -5,7 +5,7 @@ properties, the pack, the owner. The ranking, the fold and the source proof use
 that text. ``HybridQuery.query`` replaces it here after all of them are done.
 A result that only source rows found keeps its text and its proof. For an evidence node
 that no source row found, ``HybridQuery.query`` first adds the stored body (#1149), so a
-result does not depend on the leg that found it.
+result does not depend on the leg that found it. The dates of a node go to the metadata (#1295).
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from opencrab.common import provenance
@@ -33,6 +34,8 @@ _NODE_VECTOR_KEYS = frozenset({"pack_id", "source", "node_id", "space"})
 _REPEAT_MIN_CHARS = 40
 # A fingerprint, with or without a name such as ``sha256:`` in front (#1116).
 _DIGEST = re.compile(r"(?:[\w-]+:)?[0-9a-fA-F]{32,}")
+# A calendar day, alone or with a time after it (#1295). A year or eight digits can be another number.
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ].+)?")
 
 
 @dataclass
@@ -94,6 +97,8 @@ class ShownText:
     node_has_rest: bool
     # The properties of the node, when they were read or a leg gave them.
     props: dict[str, Any] | None = None
+    # The dates of the node that belong into the metadata of the result. ``text`` does not have them.
+    dates: dict[str, str] = field(default_factory=dict)
 
 
 def is_node_document(row_id: Any, metadata: Mapping[str, Any]) -> bool:
@@ -117,6 +122,38 @@ def is_node_document(row_id: Any, metadata: Mapping[str, Any]) -> bool:
 
 def _is_digest(value: Any) -> bool:
     return isinstance(value, str) and _DIGEST.fullmatch(value.strip()) is not None
+
+
+def _is_date(value: Any) -> bool:
+    if not isinstance(value, str) or not _DAY.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def dates(props: Mapping[str, Any] | None) -> dict[str, str]:
+    """The properties of a node that tell a day or a time, with the names of the pack (#1295).
+
+    The value decides, because each pack has its own names. The body properties are not here:
+    the text shows them without their names.
+    """
+    return {
+        name: value for name, value in provenance.text_properties(props or {}).items()
+        if name not in _STRUCTURE_KEYS and name not in _TEXT_FIELDS and name != provenance.KEY and _is_date(value)
+    }
+
+
+def missing_dates(metadata: Mapping[str, Any], parts: ResultParts, props: Mapping[str, Any] | None) -> dict[str, str]:
+    """The dates of the node for which ``metadata`` has no value.
+
+    A source row of another pack can name the same node id, and the dates tell nothing about its text.
+    """
+    if props is None or not parts.of_pack(props.get("pack_id") or metadata.get("pack_id")):
+        return {}
+    return {name: value for name, value in dates(props).items() if provenance.is_empty(metadata.get(name))}
 
 
 def _value_text(value: Any) -> str:
@@ -203,12 +240,14 @@ def show(
     read_node: Callable[[], dict[str, Any] | None],
     limit: int,
     canonical: bool = False,
+    dates_apart: bool = False,
 ) -> ShownText:
     """Build the text of a result that a node leg found.
 
     ``read_node`` reads the node from the graph. ``limit`` is the length at which
     the response cuts a text. ``canonical`` says that the response names the document
-    of the node in its own block. Source text stays first and unchanged. When it fills
+    of the node in its own block. ``dates_apart`` says that the caller puts the ``dates`` of
+    the answer into ``metadata``. Source text stays first and unchanged. When it fills
     the limit, no node text follows it, so its proof still holds.
     """
     bodies = parts.shown_bodies()
@@ -216,15 +255,15 @@ def show(
     pieces: list[str] = []
     incomplete = readable = False
     props = parts.props
-    if source_length < limit:
-        if props is None:
-            props = read_node()
-            readable = props is not None
-            # The index text is all that is left of the node. It is not for a reader,
-            # and it holds the id of the owner.
-            incomplete = props is None and not bodies
-        if props is not None:
-            pieces = _node_pieces(node_id, dict(provenance.text_properties(props)), metadata, bodies, canonical)
+    if source_length < limit and props is None:
+        props = read_node()
+        readable = props is not None
+        # The index text is all that is left of the node. It is not for a reader,
+        # and it holds the id of the owner.
+        incomplete = props is None and not bodies
+    told = missing_dates(metadata, parts, props) if dates_apart else {}
+    if source_length < limit and props is not None:
+        pieces = _node_pieces(node_id, dict(provenance.text_properties(props)), metadata | told, bodies, canonical)
     text = "\n".join([*bodies, *pieces])
     proof = None
     if len(bodies) == 1 and not pieces:
@@ -235,4 +274,4 @@ def show(
     # The keyword index can have a node that the graph lost. When the node is there, the
     # tool gives its properties of now, also when the index is older.
     node_has_rest = bool(pieces) and len(text) > limit and (readable or read_node() is not None)
-    return ShownText(text, proof, incomplete, node_has_rest, props)
+    return ShownText(text, proof, incomplete, node_has_rest, props, told)

@@ -343,7 +343,12 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   적지 않았으면 키가 없다(#1092, [출처 필드](pack-contract-layer.md#출처-필드-1092)). 같은 근거의 출처는 제목으로 물어도 본문 문장으로 물어도
   같다(#1149).
 - `canonical.document_id`는 읽을 수 있는 노드가 있는 값만 준다. 없으면 `null`이고 `unresolved_fields`에 적는다(#1150).
+- 노드에 적힌 날짜와 시각은 `metadata`에 팩이 쓴 이름으로 있고, 그 문서에 적힌 것은 `canonical.document_dates`에 있다. 새 기록이라고 앞에 오지는 않는다(#1295).
 - 읽기 도구의 응답에는 소유자의 id가 없다. `ontology_get_node`는 속성을 `properties` 하나로 준다.
+- `ontology_get_node`는 노드와 id와 팩이 같은 원문이 저장돼 있으면 `source`를 더한다(#1296). 엣지로 만난 근거의 글은 이렇게 읽는다.
+  `source.text`는 앞 4,000자, `total_chars`는 전체 글자 수다. `source_locator`를 `ontology_get_source_range`에 그대로 넘기면 원문을
+  읽는다. 글이 잘렸으면 `next_offset_bytes`가 남은 글의 시작이다. 노드의 속성에 같은 글이 있으면 `text`를 되풀이하지 않는다. 원문이 없거나
+  온전하지 않으면 `source`가 없고, 원문 저장소를 읽지 못했으면 `warnings`로 알린다. `stale_source_locator`를 받으면 여기서 새 위치자를 얻는다.
 
 규칙의 전체는 [ARCHITECTURE 11절](ARCHITECTURE.md#11-질의-응답-크기-처리-511)에 있다.
 

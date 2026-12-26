@@ -149,6 +149,9 @@ logger = logging.getLogger(__name__)
         "Hybrid vector + BM25 + graph search with RRF reranking. "
         "The text of a node result is its body properties, then its other properties as "
         "name: value lines. Stored source text comes first and is not changed. (#1068) "
+        "The dates and times that the node tells about itself are in the metadata of the "
+        "result, with the property names of the pack. canonical.document_dates holds those of "
+        "its document. A newer record does not rank higher for them. (#1295) "
         "A string inside a result's text, metadata or graph_context is cut only "
         "when it is longer than 4000 characters; a `truncation` key with the cut "
         "paths and original lengths appears only on a result with a cut or a "
@@ -323,7 +326,8 @@ def ontology_query(
     use_bm25:
         Include BM25 keyword results (default True).
     use_rerank:
-        Apply RRF + BM25 cross-score reranking and mix in the similarity to the question (default True).
+        Apply RRF + BM25 cross-score reranking, mix in the similarity to the question and raise the
+        result whose name is nearly the question (#1292). The default is True.
     pack_ids:
         Optional list of pack_ids to scope retrieval. Takes precedence over
         auto_pack.

@@ -45,7 +45,7 @@ from opencrab.ontology.builder import node_vector_metadata
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.rerank_server import RerankFailedError, RerankServer
-from opencrab.ontology.reranker import _RRF_K, mix_similarity
+from opencrab.ontology.reranker import _RRF_K, mix_similarity, raise_named
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RARE_NAME, query_terms, tokenize
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
@@ -1535,8 +1535,9 @@ class HybridQuery:
         use_bm25:
             Include BM25 keyword results in the merge (default True).
         use_rerank:
-            Apply RRF + BM25 cross-score reranking and mix in the similarity
-            to the question (#1258). The default is True. With a
+            Apply RRF + BM25 cross-score reranking, mix in the similarity
+            to the question (#1258) and raise the result whose name is nearly
+            the question (#1292). The default is True. With a
             ``rerank_server`` the server then reads the first results and
             half of the rank comes from it (#663, docs/issue-663-rerank.md).
         canonical_ids:
@@ -1822,6 +1823,7 @@ class HybridQuery:
                 merged = mix_similarity(merged, similar)
                 if similar and not vector_hits and embed_trace.last_from_fallback:
                     warnings.append(_EMBED_FALLBACK_WARNING)  # #709: without a vector hit the line above is not there.
+            merged = raise_named(merged, question, bm25_hits)
             rerank_cap: int | None = profile.rerank_limit
         else:
             rerank_cap = None
@@ -1937,7 +1939,7 @@ class HybridQuery:
 
         unread: set[str] = set()  # The revisions whose node gave no answer about its origin.
 
-        def text_of(item: dict[str, Any], canonical: bool) -> tuple[Any, ...]:
+        def text_of(item: dict[str, Any], canonical: bool, dates_apart: bool = True) -> tuple[Any, ...]:
             """The text that a result shows, and what the other fields of the result need from it."""
             metadata = dict(item.get("metadata") or {})
             # #1092: the merged metadata can hold the origin of another row, so the shown rows give it below.
@@ -1971,18 +1973,19 @@ class HybridQuery:
                     )
                 # #1068: the ranking text of a node is not for a reader.
                 shown_text = _result_text.show(
-                    node_id, parts, metadata, read_node, QUERY_FIELD_CHAR_LIMIT, canonical,
+                    node_id, parts, metadata, read_node, QUERY_FIELD_CHAR_LIMIT, canonical, dates_apart,
                 )
                 text, provenance = shown_text.text, shown_text.proof
                 transformed, node_has_rest = shown_text.incomplete, shown_text.node_has_rest
                 invalidated, source_chars = False, None
                 node_props = shown_text.props
+                metadata |= shown_text.dates
             return text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest, source_chars
 
         relevance: list[float] = []
         if model is not None:
-            # Every entry asks with the same text, whatever its ``canonical_ids`` is.
-            ranked = self._ranked_by_model(model, question, merged, lambda item: text_of(item, True)[0])
+            # Every entry asks with the same text, whatever its ``canonical_ids`` is. The dates stay in it.
+            ranked = self._ranked_by_model(model, question, merged, lambda item: text_of(item, True, False)[0])
             if ranked is None:
                 return None
             relevance = [item[_RELEVANCE] for item in ranked if item.get(_RELEVANCE) is not None]
@@ -2002,16 +2005,17 @@ class HybridQuery:
             if parts is None:
                 origin = _row_origin(item)
             else:
-                if (
-                    node_props is None and (revision or parts.all_proven())
-                    and not _provenance.tells_address(parts.visible_origins(QUERY_FIELD_CHAR_LIMIT))
-                ):
-                    # #1120, #1149: the source rows tell no address. The node with the id of the result can.
-                    node_props = read_node()
-                    if node_props is None and revision:
-                        unread.add(node_id)
-                    elif node_props and spaces and not revision and node_props.get("space") not in spaces:
-                        node_props = None
+                if node_props is None and (revision or parts.all_proven()):
+                    stored = read_node()
+                    if stored and spaces and not revision and stored.get("space") not in spaces:
+                        stored = None
+                    # #1295: a result tells the dates of its node, whatever leg found it.
+                    metadata |= _result_text.missing_dates(metadata, parts, stored)
+                    if not _provenance.tells_address(parts.visible_origins(QUERY_FIELD_CHAR_LIMIT)):
+                        # #1120, #1149: the source rows tell no address. The node with the id of the result can.
+                        node_props = stored
+                        if node_props is None and revision:
+                            unread.add(node_id)
                 pack_id = metadata.get("pack_id")
                 if node_props is not None and not parts.of_pack(node_props.get("pack_id") or pack_id):
                     node_props = None
