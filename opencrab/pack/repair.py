@@ -25,6 +25,7 @@ import sys
 import time
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,8 +47,11 @@ logger = logging.getLogger(__name__)
 SCHEMA = "localcrab.pack-repair/v1"
 # 이 명령이 고치는 검사. 나머지 검사는 건수만 보고한다.
 REPAIRABLE = ("graph_missing", "document_missing", "document_type_differs", "document_space_differs",
-              "document_owner_differs", "vector_owner_differs", "vector_text_differs", "vector_missing")
+              "document_owner_differs", "vector_owner_differs", "vector_text_differs", "vector_text_incomplete",
+              "vector_missing")
 _MATCH_TERMS = 50
+_EMBED_BATCH = 32  # 임베딩 요청 하나에 싣는 id의 수
+_PROBE = "opencrab"  # 임베딩 서버가 답하는지 보는 글
 
 
 class _SkipError(Exception):
@@ -196,8 +200,12 @@ def _state(rows: _Rows) -> audit.NodeState:
         title_anchor=title_anchor,
     )
     if rows.vector is not None:
+        state.vector_text = rows.vector[1] or ""
         state.vector_text_differs = audit.other_text(
-            rows.node_id, state, rows.vector[1] or "", rows.source[0] if rows.source else None)
+            rows.node_id, state, state.vector_text, rows.source[0] if rows.source else None)
+        if rows.graph is not None and audit.owns_node_vector(state):
+            state.lost_fields = audit.missing_fields(
+                rows.node_id, state.vector_text, _object(rows.graph[2]))
     elif rows.source is not None:
         audit.note_missing_vector(rows.node_id, state, rows.source[0])
     return state
@@ -304,8 +312,8 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
 
 
 def _vector_differs(action: _Action, text: str, meta: dict[str, Any]) -> bool:
-    """있는 벡터를 다시 써야 하는가. 소유 팩, 공간과, 다른 쪽의 글이 남았는지를 본다(#1165). 문서를 새로 쓸
-    때는 옛 문서로 만든 본문도 바꾼다."""
+    """있는 벡터를 다시 써야 하는가. 소유 팩, 공간과, 다른 쪽의 글이 남았는지(#1165), 노드의 본문이 빠졌는지(#1268)를
+    본다. 문서를 새로 쓸 때는 옛 문서로 만든 본문도 바꾼다."""
     partition, document, raw, _ = action.rows.vector  # type: ignore[misc]
     stored, source = _object(raw), action.rows.source
     if partition != action.owner or audit._owner(stored.get("pack_id")) != action.owner:
@@ -315,6 +323,8 @@ def _vector_differs(action: _Action, text: str, meta: dict[str, Any]) -> bool:
         return True
     if source is not None:
         return False
+    if audit.missing_fields(action.rows.node_id, document or "", action.props):
+        return True
     return stored.get("space") != meta["space"] or ("document" in action.writes and document != text)
 
 
@@ -387,18 +397,18 @@ def plan(settings: Any, principal: Any, pack: str | None, *, accept: frozenset[s
             raise AdminError("bm25_not_ready", "run opencrab packs bm25-index rebuild first")
         report = audit.audit_store(audit._Store(conn, conn, conn, vectors), pack, limit=sys.maxsize)
         found = {name: check for name, check in report["checks"].items() if check["count"]}
-        ids = dict.fromkeys(node_id for name in REPAIRABLE for node_id in found.get(name, {"samples": []})["samples"])
+        broken = {name: set(found[name]["samples"]) for name in REPAIRABLE if name in found}
         packs = _pack_states(conn, principal.user_id)
         spaces = _all_spaces(conn)
         actions, skipped = [], []
-        for node_id in sorted(ids):
+        for node_id in sorted(set().union(*broken.values())):
             rows = None
             try:
                 rows = _read(conn, table, node_id, spaces)
                 actions.append(_decide(rows, packs, principal, node_id in accept))
             except _SkipError as exc:
                 entry = {"id": node_id, "reason": str(exc),
-                         "classes": [name for name in REPAIRABLE if node_id in found.get(name, {"samples": []})["samples"]]}
+                         "classes": [name for name, ids in broken.items() if node_id in ids]}
                 if rows is not None and str(exc) == "no_owner_basis":
                     entry["evidence"] = _evidence(rows)
                 skipped.append(entry)
@@ -465,11 +475,47 @@ def _confirm(action: _Action, after: _Rows) -> None:
         raise _RowFailedError("vector_not_written")
 
 
-def _apply_one(action: _Action, fingerprint: str, stores: Any, principal: Any, table: str, accepted: bool) -> None:
+def _ask(store: Any, texts: list[str]) -> list[list[float]]:
+    """임베딩 요청 하나. 앞 요청의 실패로 건너뛰는 중인 서버에도 다시 묻는다. 글 하나의 실패가 뒤의 글을 막지 않게 한다."""
+    if (retry_now := getattr(store._ef, "retry_now", None)) is not None:
+        retry_now()
+    return list(store.prepare_upsert_vectors(texts))
+
+
+def _answers(store: Any) -> bool:
+    try:
+        _ask(store, [_PROBE])
+    except Exception:  # noqa: BLE001 -- 까닭은 임베딩 체인이 기록한다.
+        return False
+    return True
+
+
+def _embed(store: Any, texts: list[str]) -> tuple[list[list[float] | Exception], bool]:
+    """앞에서부터 글마다 벡터나 예외, 그리고 서버가 답하는지. 답하지 않으면 거기서 멈춘다.
+
+    실패하면 짧은 글 하나로 서버가 답하는지 본다. 답하면 묶음을 한 건씩 다시 한다. 임베딩할 수 없는 글 하나가 묶음을
+    막지 않고, 멈춘 서버에 행마다 시간 초과를 기다리지도 않는다.
+    """
+    try:
+        return [*_ask(store, texts)], True
+    except Exception:  # noqa: BLE001 -- 실패한 까닭은 아래에서 글마다 가린다.
+        if not _answers(store):
+            return [], False
+    made: list[list[float] | Exception] = []
+    for text in texts:
+        try:
+            made += _ask(store, [text])
+        except Exception as exc:  # noqa: BLE001 -- 이 글의 행만 실패로 적는다.
+            if not _answers(store):
+                return made, False
+            made.append(exc)
+    return made, True
+
+
+def _apply_one(action: _Action, fingerprint: str, stores: Any, principal: Any, table: str, accepted: bool,
+               vectors: list[list[float]] | None) -> None:
     from opencrab.stores.sql_store import shared_write_unit
 
-    # 임베딩은 오래 걸릴 수 있으므로 잠금 밖에서 만든다.
-    vectors = stores.vector.prepare_upsert_vectors([action.vector[0]]) if action.vector is not None else None
     shared = stores.sql.shared_file
     with shared_write_unit(stores.sql, safe_log=True) as conn:
         shared.require_write_layout(node_indexes=True, docs=stores.doc, graph=stores.graph, vec=stores.vector)
@@ -501,8 +547,8 @@ def _event(run_id: str, phase: str, started: float, out: dict[str, Any]) -> None
 
 
 def apply(settings: Any, principal: Any, stores: Any, approved: Plan, *, plan_sha256: str,
-          backup_to: str) -> dict[str, Any]:
-    """승인한 계획을 적용한다. ``approved``는 방금 다시 만든 계획이다."""
+          backup_to: str, pause: float = 0) -> dict[str, Any]:
+    """승인한 계획을 적용한다. ``approved``는 방금 다시 만든 계획이다. ``pause``는 임베딩 묶음 사이에 쉴 초다."""
     if approved.sha256 != plan_sha256:
         raise AdminError("plan_changed", "the plan is not the approved one; review a new plan")
     started = time.monotonic()
@@ -513,7 +559,8 @@ def apply(settings: Any, principal: Any, stores: Any, approved: Plan, *, plan_sh
     try:
         if approved.actions:  # 고칠 것이 없으면 백업도 만들지 않는다. 실행 기록은 남긴다.
             out["backup"] = _backup(settings, backup_to)
-            _apply_all(settings, principal, stores, approved, out)
+            _apply_all(settings, principal, stores, approved, out, pause,
+                       lambda: _event(run_id, "batch", started, out))
             out["remaining"] = _remaining(settings, principal, approved.pack)
     except BaseException as exc:
         _event(run_id, "failed" if isinstance(exc, Exception) else "cancelled", started, out)
@@ -541,15 +588,36 @@ def _backup(settings: Any, backup_to: str) -> str:
     return str(outcome.set_dir)
 
 
-def _apply_all(settings: Any, principal: Any, stores: Any, approved: Plan, out: dict[str, Any]) -> None:
-    for action, fingerprint in zip(approved.actions, approved.fingerprints, strict=True):
-        node_id = action.rows.node_id
-        try:
-            _apply_one(action, fingerprint, stores, principal, settings.vector_collection,
-                       node_id in approved.accepted)
-        except _RowFailedError as exc:
-            out["failed"].append({"id": node_id, "reason": str(exc)})
-        except Exception as exc:  # noqa: BLE001 -- 한 id의 실패가 다른 id를 막지 않는다. 문장은 싣지 않는다.
-            out["failed"].append({"id": node_id, "reason": f"error: {type(exc).__name__}"})
-        else:
-            out["repaired"].append(node_id)
+def _apply_all(settings: Any, principal: Any, stores: Any, approved: Plan, out: dict[str, Any], pause: float,
+               batch_done: Callable[[], None]) -> None:
+    pairs = list(zip(approved.actions, approved.fingerprints, strict=True))
+    asked, down = False, False
+    for start in range(0, len(pairs), _EMBED_BATCH):
+        batch = pairs[start:start + _EMBED_BATCH]
+        texts = {action.rows.node_id: action.vector[0] for action, _ in batch if action.vector is not None}
+        made: dict[str, list[float] | Exception] = {}
+        if texts and not down:
+            if asked and pause:
+                time.sleep(pause)
+            asked = True
+            # 임베딩은 오래 걸릴 수 있으므로 잠금 밖에서 만든다.
+            vectors, answers = _embed(stores.vector, list(texts.values()))
+            down = not answers
+            made = dict(zip(texts, vectors, strict=False))
+        for action, fingerprint in batch:
+            node_id = action.rows.node_id
+            try:
+                if action.vector is not None and node_id not in made:
+                    raise _RowFailedError("embedding_unavailable")
+                vector = made.get(node_id)
+                if isinstance(vector, Exception):
+                    raise vector
+                _apply_one(action, fingerprint, stores, principal, settings.vector_collection,
+                           node_id in approved.accepted, None if vector is None else [vector])
+            except _RowFailedError as exc:
+                out["failed"].append({"id": node_id, "reason": str(exc)})
+            except Exception as exc:  # noqa: BLE001 -- 한 id의 실패가 다른 id를 막지 않는다. 문장은 싣지 않는다.
+                out["failed"].append({"id": node_id, "reason": f"error: {type(exc).__name__}"})
+            else:
+                out["repaired"].append(node_id)
+        batch_done()

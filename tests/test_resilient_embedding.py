@@ -798,3 +798,14 @@ def test_fallback_log_names_budget_exhaustion_only_when_budget_cut_the_call(
     reasons = fallback_reasons()
     assert len(reasons) == 1
     assert "모든 primary 장애" in reasons[0]
+
+
+def test_retry_now_asks_again_and_keeps_the_attempt_budget() -> None:
+    """건너뛰는 기한만 지운다. 실패한 적이 있는 primary 의 시도 예산은 그대로다(#1268)."""
+    ef, clk, led, prims, _ = _build(3, health_ttl=1000.0)
+    _call(ef, clk, led, gap=121.0)
+    _call(ef, clk, led, gap=1.0)
+    assert [len(p.attempts) for p in prims] == [1, 1, 1], "모두 건너뛰는 중이다"
+    ef.retry_now()
+    _call(ef, clk, led, gap=0.0)
+    assert [len(p.attempts) for p in prims] == [2, 2, 1], "예산에 걸린 셋째는 다음 차례다"

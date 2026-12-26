@@ -38,6 +38,7 @@ A, B = "alpha", "beta"
 SECRET = "sekret-body-marker"
 # 노드 id로 쓸 수 없게 긴 원문 id. 제품은 이런 원문의 그래프 노드를 만들지 않는다.
 RAW = f"{A}-raw-" + "x" * 600
+NODE = f"{A}-e3"
 _FILES = {"graph": "graph.db", "docs": "doc_store.db", "sql": "opencrab.db", "vec": "vectors.db"}
 VEC = "vectors_kure"
 
@@ -403,6 +404,13 @@ def _vector_text(w, node_id: str = f"{A}-src", text: str = "지운 글"):
     w.run("vec", f"UPDATE {VEC} SET document = ? WHERE node_id = ?", (text, node_id))
 
 
+def _name_node(w, node_id: str = f"{A}-e3", **props: Any) -> None:
+    """그래프와 문서의 속성을 나중에 채운다. 벡터는 그대로다(#1268)."""
+    for role, table in (("graph", "graph_nodes"), ("docs", "doc_nodes")):
+        w.run(role, f"UPDATE {table} SET properties = json_patch(properties, ?) WHERE node_id = ?",
+              (json.dumps(props), node_id))
+
+
 def _drop_vector(w, node_id: str = f"{A}-src"):
     w.run("vec", f"DELETE FROM {VEC} WHERE node_id = ?", (node_id,))
 
@@ -469,6 +477,7 @@ DEFECTS = {
     "vector_owner_differs": (_vector_owner, "fail", f"{A}-e3", {A, B}),
     "vector_orphan": (_vector_orphan, "fail", RAW, {A}),
     "vector_text_differs": (_vector_text, "fail", f"{A}-src", {A}),
+    "vector_text_incomplete": (lambda w: _name_node(w, name="연장근로 가산"), "warn", f"{A}-e3", {A}),
     "vector_missing": (_drop_vector, "warn", f"{A}-src", {A}),
     "source_node_missing": (_source_node, "warn", f"{A}-src", {A}),
     "node_type_unknown": (lambda w: _set_type(w, f"{A}-e3", "OntologyAxis"), "warn", f"{A}-e3", {A}),
@@ -540,7 +549,7 @@ def test_vector_metadata_owner_is_checked(world, node_id, pack):
 
 @pytest.mark.parametrize("node_id, text, hits", [
     (f"{A}-e3", "지운 글", 1),
-    (f"{A}-e3", f"{A} e3 Entity 옛 속성", 0),  # 노드의 글은 id로 시작한다. 속성은 견주지 않는다.
+    (f"{A}-e3", f"{A} e3 Entity 옛 속성", 0),  # 노드의 글은 id로 시작한다. 이름(`alpha e3`)이 들어 있다.
     (f"{A}-src", f"{A} src TextUnit", 1),  # 원문이 있는 id에 노드의 글이 들어 있다.
     (RAW, "", 1),
 ])
@@ -562,6 +571,116 @@ def test_a_forked_node_keeps_the_text_of_the_original_id(world):
                                (fork,))
     _vector_text(world, source_id)
     assert _hits(world.audit(fork)) == {"vector_text_differs": 1}
+
+
+_NAME = {"name": "연장근로 가산", "label": "연장근로 가산"}
+
+
+@pytest.mark.parametrize("props, text, lost", [
+    (_NAME, "Entity pack id alpha pack alpha degree 0", ["name", "label"]),
+    (_NAME, "", ["name", "label"]),
+    (_NAME | {"description": "둘째"}, "Entity 연장근로 가산", ["description"]),
+    # 뜻이 같은 글. 차례가 다르거나, 저장소가 더한 키가 있거나, 같은 값이 다른 이름의 속성으로 들어 있다.
+    (_NAME, "Entity degree 0 연장근로 가산", []),
+    (_NAME, "Entity 연장근로 가산 연장근로 가산 id alpha-e3 space concept", []),
+    (_NAME | {"statement": "연장근로 가산"}, "Entity statement 연장근로 가산", []),
+    ({"name": "", "label": None, "degree": 3}, "Entity degree 0", []),  # 본문 속성이 없다
+    # 목록과 사전은 지금의 꼴이나 풀어 쓴 옛 꼴이다.
+    ({"heading_path": ["제1장", "총칙"]}, "Entity ['제1장', '총칙']", []),
+    ({"heading_path": ["제1장", "총칙"]}, "Entity heading path 제1장 총칙", []),
+    ({"heading_path": ["제1장", "총칙"]}, "Entity heading path 제1장", ["heading_path"]),
+    ({"evidence": {"law_id": "근로기준법"}}, "Entity evidence law id 근로기준법", []),
+    # 사전은 키의 차례와 상관없다. 그래프는 차례만 다른 노드를 같은 것으로 본다.
+    ({"evidence": {"source_id": "doc", "page": 2}}, "Entity {'page': 2, 'source_id': 'doc'}", []),
+    ({"evidence": {"source_id": "doc", "page": 2}}, "Entity {'page': 3, 'source_id': 'doc'}", ["evidence"]),
+    ({"evidence": {"b": "줄\n'바꿈'", "a": [{"c": None}, True]}}, "Entity " + str({"a": [{"c": None}, True], "b": "줄\n'바꿈'"}), []),
+    # 최상위 글은 글자 그대로 견준다. 줄 바꿈과, 역슬래시와 n은 다른 글이다.
+    ({"name": "보고서\n2026", "source": "보고서\\n2026"}, "Entity 보고서\\n2026", ["name"]),
+    ({"name": "보고서\n2026"}, "Entity 보고서\n2026", []),
+    ({"evidence": [[[["깊은 값"]]]]}, "Entity evidence", ["evidence"]),
+    ({"risk": 0, "limitation": False, "law": [None], "standard": 7}, "Entity", ["standard"]),
+    ({"rationale": "가" * 1300}, "Entity rationale " + "가" * 1200, []),
+    ({"evidence": {"note": "가" * 1300}}, "Entity evidence note " + "가" * 1200, []),
+    ({"rationale": "가" * 1300}, "Entity rationale " + "가" * 1199, ["rationale"]),
+    ({"text": "본문", "provenance": {"method": "x"}}, "Entity 본문", []),
+])
+def test_a_vector_text_without_the_body_of_its_node_is_counted(world, props, text, lost):
+    """값이 있는 본문 속성이 벡터의 글 어디에도 없는 노드를 센다(#1268). 글 전체가 같은지는 보지 않는다."""
+    _name_node(world, **({"name": None} | props))
+    _vector_text(world, NODE, f"{A} e3 {text}".rstrip())
+    for scope in (None, A):
+        out = world.audit(scope)
+        assert _hits(out) == ({"vector_text_incomplete": 1} if lost else {})
+        assert out["checks"]["vector_text_incomplete"]["fields"] == dict.fromkeys(lost, 1)
+    assert _hits(world.audit(B)) == {}
+
+
+def test_only_the_vector_of_the_node_itself_is_compared_with_its_body(world):
+    """다른 쪽의 글, 다른 팩의 벡터와 원문의 칸은 다른 검사의 몫이다. 한 id를 두 검사가 함께 세지 않는다."""
+    _name_node(world, name="연장근로 가산")
+    _vector_text(world, NODE, "지운 글")
+    assert _hits(world.audit()) == {"vector_text_differs": 1}
+    _vector_text(world, NODE, f"{A} e3 Entity")
+    _vector_owner(world)
+    assert _hits(world.audit()) == {"vector_owner_differs": 1}
+    _drop_vector(world, NODE)
+    assert _hits(world.audit()) == {}
+    # 원문의 글이 우연히 그 id로 시작해도 원문의 칸이다.
+    world.run("docs", "UPDATE doc_sources SET text = ? WHERE source_id = ?", (f"{A} src 원문", f"{A}-src"))
+    _vector_text(world, f"{A}-src", f"{A} src 원문")
+    _name_node(world, f"{A}-src", name="없는 이름")
+    assert _hits(world.audit()) == {}
+
+
+@pytest.mark.parametrize("raw", [b"{", b'{"pack_id": "alpha", "name": "\xff"}', b'{"name": "a", "name": "b"}'])
+def test_damaged_properties_do_not_stop_the_comparison(raw):
+    """손상된 속성은 견주지 않는다. 같은 묶음의 다른 노드는 판정한다."""
+    import sqlite3
+    from types import SimpleNamespace
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE graph_nodes(node_id TEXT, properties TEXT)")
+    conn.execute("INSERT INTO graph_nodes VALUES ('n1', CAST(? AS TEXT)), ('n2', '{\"name\": \"이름\"}')", (raw,))
+    states = {node_id: audit.NodeState(graph=(A, "Entity", "concept"), has_vector=True, vector=A,
+                                       vector_text=f"{node_id} Entity") for node_id in ("n1", "n2")}
+    audit._Store.read_lost_fields(SimpleNamespace(nodes=SimpleNamespace(conn=conn)), states)
+    assert (states["n1"].lost_fields, states["n2"].lost_fields) == ((), ("name",))
+
+
+def test_a_vector_table_without_texts_skips_both_text_checks(world, monkeypatch):
+    """글 열이 없는 벡터 표에서는 글을 보는 두 검사를 하지 않았다고 적는다."""
+    from opencrab.stores import sqlite_vec_store
+
+    _name_node(world, name="연장근로 가산")
+    monkeypatch.setattr(sqlite_vec_store, "vec0_auxiliary", lambda *args: None)
+    out = world.audit()
+    names = {"vector_text_differs", "vector_text_incomplete"}
+    assert _hits(out) == {} and not names & set(out["checks"])
+    assert {item["name"] for item in out["not_checked"] if item["reason"] == "no_document_column"} == names
+
+
+def test_the_body_of_a_node_is_read_once(world, monkeypatch):
+    """한 노드는 문서와 벡터의 표에도 나온다. 속성은 한 번만 견준다."""
+    seen: list[str] = []
+    real = audit.missing_fields
+    monkeypatch.setattr(audit, "missing_fields", lambda node_id, *args: seen.append(node_id) or real(node_id, *args))
+    for scope in (None, A):
+        seen.clear()
+        world.audit(scope)
+        assert NODE in seen and len(seen) == len(set(seen))
+
+
+def test_a_forked_vector_without_the_name_is_counted_after_it_is_written_again(world):
+    """포크가 복사한 글은 원본의 값이므로 보지 않는다. 포크의 id로 다시 쓴 글은 본다."""
+    _name_node(world, f"{B}-e3", name="연장근로 가산")
+    world.open()
+    fork = world.call("pack_fork", pack_id=B, title="fork")["pack_id"]
+    world.close()
+    assert _hits(world.audit()) == {"vector_text_incomplete": 1} == _hits(world.audit(B))
+    assert _hits(world.audit(fork)) == {}
+    [(node_id,)] = world.run("graph", "SELECT node_id FROM graph_nodes WHERE node_id LIKE ?", (f"{B}-e3~%",))
+    _vector_text(world, node_id, f"{node_id.replace('-', ' ')} Entity")
+    assert _hits(world.audit(fork)) == {"vector_text_incomplete": 1}
 
 
 def test_the_ids_before_the_forks_of_a_node():

@@ -456,6 +456,13 @@ class ResilientEmbeddingFunction:
             failures,
         )
 
+    def retry_now(self) -> None:
+        """건너뛰는 중인 primary 를 다음 호출이 다시 시도하게 한다(#1268). 요청은 보내지 않는다. 연속 실패 횟수와
+        시도 예산은 그대로다. 글마다 실패를 가려야 하는 수리 명령이 쓴다."""
+        with self._state_lock:
+            now = self._clock()
+            self._unhealthy_until = [min(until, now) for until in self._unhealthy_until]
+
     def force_check(self) -> bool:
         """모든 primary 를 핑해 성공한 것의 TTL 을 해제한다(선택). 운영
         스크립트에서 사용 가능. 하나라도 healthy 해지면 True 반환."""

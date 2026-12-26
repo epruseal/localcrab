@@ -22,7 +22,7 @@ import struct
 import time
 import types
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import chain, islice
 from pathlib import Path
@@ -32,7 +32,7 @@ from opencrab.common.provenance import Coverage
 from opencrab.grammar import causal
 from opencrab.grammar.manifest import NODE_TYPE_SPACE, SPACES, node_space
 from opencrab.grammar.validator import validate_edge
-from opencrab.ontology.bm25 import _node_text
+from opencrab.ontology.bm25 import _MAX_PROPERTY_TEXT, _TEXT_FIELDS, _node_text
 from opencrab.ontology.claim_status import CLAIM, PROMOTED
 from opencrab.pack import delete_rows
 from opencrab.pack.fork_remap import ids_before_forks
@@ -77,6 +77,7 @@ CHECKS: dict[str, str] = {
     "vector_owner_differs": FAIL,
     "vector_orphan": FAIL,
     "vector_text_differs": FAIL,
+    "vector_text_incomplete": WARN,
     "vector_missing": WARN,
     "source_node_missing": WARN,
     "node_type_unknown": WARN,
@@ -84,7 +85,9 @@ CHECKS: dict[str, str] = {
     "rows_without_pack": WARN,
     "json_not_standard": FAIL,
 }
-_VECTOR_CHECKS = ("vector_owner_differs", "vector_orphan", "vector_text_differs", "vector_missing")
+# 벡터의 글을 읽는 검사. 글 열이 없는 벡터 표에서는 하지 않는다.
+_TEXT_CHECKS = ("vector_text_differs", "vector_text_incomplete")
+_VECTOR_CHECKS = ("vector_owner_differs", "vector_orphan", *_TEXT_CHECKS, "vector_missing")
 # 이 명령이 보지 않는 것. pass를 "모두 맞다"로 읽지 않게 결과에 싣는다.
 _NEVER_CHECKED = (
     {"name": "source_coverage", "reason": "no_manifest"},
@@ -114,6 +117,8 @@ class NodeState:
     vector: Owner = None  # 파티션
     vector_meta: Owner = None  # 메타데이터의 pack_id. 파티션과 다른 벡터는 팩으로 한정한 검색에 나오지 않는다.
     vector_text_differs: bool = False  # 벡터의 글이 그 id의 원문이나 노드의 글이 아니다(#1165).
+    vector_text: str | None = None  # 벡터의 글
+    lost_fields: tuple[str, ...] = ()  # 값이 벡터의 글에 없는 노드의 본문 속성(#1268).
     has_source: bool = False
     source: Owner = None
     title_anchor: bool = False  # 제목 백필이 만든 앵커. 문서 행을 만들지 않는다.
@@ -140,6 +145,44 @@ def text_differs(node_id: str, vector: str, source: str | None) -> bool:
     return not any(vector == head or vector.startswith(head + " ") for head in heads)
 
 
+def _has_value(vector: str, value: Any) -> bool:
+    """본문 속성의 값이 글에 있는가. 목록과 사전은 안의 값이 모두 있으면 된다. 키의 이름과 차례는 보지 않는다.
+
+    글에는 목록과 사전이 ``str`` 꼴로 들어 있다. 본문 속성의 목록이 짧던 때의 글에는 풀려 있고 긴 값이 잘려 있다.
+    """
+    if isinstance(value, str):
+        return value[:_MAX_PROPERTY_TEXT] in vector
+    if str(value) in vector:
+        return True
+    rest = [value]
+    while rest:
+        item = rest.pop()
+        if isinstance(item, (dict, list)):
+            rest.extend(item.values() if isinstance(item, dict) else item)
+        elif item is not None and str(item)[:_MAX_PROPERTY_TEXT] not in vector and (
+                not isinstance(item, str) or repr(item)[1:-1] not in vector):  # str 꼴은 줄 바꿈과 따옴표를 바꿔 적는다.
+            return False
+    return True
+
+
+def missing_fields(node_id: str, vector: str, props: Mapping[str, Any]) -> tuple[str, ...]:
+    """노드의 본문 속성 가운데 값이 벡터의 글 어디에도 없는 것의 이름(#1268).
+
+    글 전체가 같은지는 보지 않는다. 속성의 차례가 다르거나 같은 값이 다른 이름의 속성으로 들어 있으면 뜻이 같다.
+    fork가 복사한 글은 원본의 값으로 만든 것이므로 보지 않는다. 빈 값은 ``_node_text``도 넣지 않는다.
+    """
+    head = _node_text({"node_id": node_id})
+    if vector != head and not vector.startswith(head + " "):
+        return ()
+    return tuple(name for name in _TEXT_FIELDS if (value := props.get(name)) and not _has_value(vector, value))
+
+
+def owns_node_vector(state: NodeState) -> bool:
+    """벡터의 칸이 이 그래프 노드의 것인가. 원문이 있으면 원문의 칸이고, 소유 팩이 다르면 다른 검사가 센다."""
+    return (state.graph is not None and not state.has_source and state.vector_text is not None
+            and state.graph[0] is not None and state.graph[0] == state.vector)
+
+
 def other_text(node_id: str, state: NodeState, vector: str, source: str | None) -> bool:
     """벡터에 다른 쪽의 글이 있는가. 칸의 주인과 벡터의 소유 팩이 다르면 다른 검사가 센다."""
     owner = state.source if state.has_source else state.graph[0] if state.graph else None
@@ -158,6 +201,8 @@ def judge(state: NodeState) -> dict[str, set[Owner]]:
     found: dict[str, set[Owner]] = defaultdict(set)
     if state.vector_text_differs:
         found["vector_text_differs"].add(state.vector)
+    if state.lost_fields:
+        found["vector_text_incomplete"].add(state.vector)
     if state.vector_missing:
         found["vector_missing"].add(state.source)
     if state.node_missing:
@@ -445,6 +490,7 @@ class _Store:
                 state = out[node_id]
                 state.has_vector, state.vector, state.vector_meta = True, owner, meta_owner
                 if self.vectors.has_text:
+                    state.vector_text = text
                     state.vector_text_differs = other_text(node_id, state, text, texts.get(node_id))
             for node_id, text in texts.items():
                 note_missing_vector(node_id, out[node_id], text)
@@ -461,6 +507,19 @@ class _Store:
                 owner = out[node_id].graph[0]
                 out[node_id].title_anchor = owner is not None and node_id == anchor_node_id(owner)
         return out
+
+    def read_lost_fields(self, states: Mapping[str, NodeState]) -> None:
+        """노드의 속성을 읽어 벡터의 글에 없는 본문 속성을 ``states``에 적는다. 손상된 속성은 견주지 않는다."""
+        ids = json.dumps([node_id for node_id, state in states.items() if owns_node_vector(state)])
+        # 바이트로 읽는다. UTF-8이 아닌 값이 진단을 멈추지 않게 한다.
+        for node_id, raw in self.nodes.conn.execute(
+                f"SELECT node_id, CAST(properties AS BLOB) FROM graph_nodes WHERE {_in('node_id')}", (ids,)):
+            try:
+                props, _corrupted = decode_properties(raw.decode("utf-8", "surrogatepass"))
+            except (AttributeError, UnicodeDecodeError):
+                continue
+            state = states[node_id]
+            state.lost_fields = missing_fields(node_id, state.vector_text or "", props)
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +538,7 @@ class _Audit:
         self.unknown_types: Counter[str] = Counter()
         self.other_spaces: Counter[tuple[str, str | None]] = Counter()
         self.bare_nodes: Counter[str] = Counter()
+        self.lost_fields: Counter[str] = Counter()
         self._endpoints: dict[str, tuple[str, Owner, str | None]] = {}
         self.requirements = RequirementCount(limit)
         self.basis = causal.BasisCount(limit)
@@ -497,7 +557,10 @@ class _Audit:
 
     def _judge(self, table: str, ids: dict[str, str | None]) -> None:
         bare: dict[str, str] = {}
-        for node_id, state in self.store.states(list(ids), self.pack).items():
+        states = self.store.states(list(ids), self.pack)
+        if table == "graph_nodes":  # 범위의 그래프 노드는 이 차례에서만 판정한다.
+            self.store.read_lost_fields(states)
+        for node_id, state in states.items():
             if table != "graph_nodes" and self._judged_before(table, ids[node_id], state):
                 continue
             if state.source_only and self.pack in (None, state.source):
@@ -513,6 +576,7 @@ class _Audit:
                 if self.store.vectors is not None and not (
                         state.has_vector or state.has_source or node_id == anchor_node_id(owner or "")):
                     bare[node_id] = node_type
+            self.lost_fields.update(state.lost_fields)
             for check, owners in judge(state).items():
                 self.found.add(check, owners, node_id)
         if bare:  # 판본의 노드는 일부러 벡터 없이 쓴다.
@@ -687,6 +751,8 @@ def _report(audit: _Audit, *, unowned: dict[str, dict[str, int]] | None, skipped
         checks[name] = {"gate": severity if count else PASS, "count": count, "samples": list(found.samples[name])}
     checks["relation_requirement"]["requirements"] = audit.requirements.report()
     checks["causal_basis_missing"]["relations"] = audit.basis.report()
+    if "vector_text_incomplete" in checks:
+        checks["vector_text_incomplete"]["fields"] = dict(audit.lost_fields.most_common())
     checks["node_type_unknown"]["types"] = dict(audit.unknown_types.most_common(_NAMES))
     checks["node_space_differs"]["spaces"] = [
         {"node_type": node_type, "space": space, "expected": audit.types[node_type], "count": count}
@@ -734,7 +800,7 @@ def audit_store(store: _Store, pack: str | None, *, limit: int = DEFAULT_LIMIT,
     audit.packs(registered)
     skipped = [] if store.vectors is not None else [{"name": "vectors", "reason": vectors_reason or "unavailable"}]
     if store.vectors is not None and not store.vectors.has_text:
-        skipped.append({"name": "vector_text_differs", "reason": "no_document_column"})
+        skipped += [{"name": name, "reason": "no_document_column"} for name in _TEXT_CHECKS]
     unowned = None
     if pack is None:
         unowned = audit.rows_without_pack()
