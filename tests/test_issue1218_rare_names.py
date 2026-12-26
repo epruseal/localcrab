@@ -99,7 +99,7 @@ def test_a_marked_hit_whose_group_is_passed_over_gives_the_line():
     """고른 팩이 묶음의 다른 노드를 먼저 실으면 그 묶음은 건너뛴다(#1205). 알림 없이 사라지지는 않는다."""
     got = _take_turns(_found("w0", "gold", folded={"gold": "same"}, tops=["gold"]), _found("same"), 10)
     assert [i["node_id"] for i in got.items] == ["w0", "same"]
-    assert got.warnings == ["fusion: 1 leg top hit(s) fall outside the returned results"]
+    assert got.warnings == ["fusion: 1 top keyword hit(s) fall outside the returned results; a larger limit can show them"]
 
 
 @pytest.mark.parametrize("leg", ["bm25", "fts"])
@@ -145,20 +145,20 @@ def test_a_rare_top_hit_stays_without_a_second_ranking(monkeypatch, limit, cause
     assert _ids(got) == [*DECOYS[:limit - 1], "gold"] and _fusion(got) == []
     assert (_PREFERRED_PACK_FAILED in got.warnings) is (cause == "failed")
     # 한 칸이면 지킬 자리가 없고, 그것을 알린다.
-    assert _fusion(_ask(hq, limit=1)) == ["fusion: 1 leg top hit(s) fall outside the returned results"]
+    assert _fusion(_ask(hq, limit=1)) == ["fusion: 1 top keyword hit(s) fall outside the returned results; a larger limit can show them"]
 
 
 def test_the_place_of_the_mark_gives_the_order_of_the_kept_hits():
     """BM25의 1위에 표시가 없어도 2위가 1위의 차례를 받지 않는다. 지킬 자리는 하나다."""
     got = _ask(_legs(bm25=[("common", False), ("second", True)], fts=[("first", True)]), limit=2)
     assert _ids(got) == [DECOYS[0], "first"]
-    assert _fusion(got) == ["fusion: 1 leg top hit(s) fall outside the returned results"]
+    assert _fusion(got) == ["fusion: 1 top keyword hit(s) fall outside the returned results; a larger limit can show them"]
 
 
 def test_a_top_hit_that_has_no_place_gives_one_line():
     """창의 절반까지만 지킨다. 한 칸이면 지킬 자리가 없다."""
     got = _ask(_legs(bm25=[("gold", True)]), limit=1)
-    assert _ids(got) == DECOYS[:1] and _fusion(got) == ["fusion: 1 leg top hit(s) fall outside the returned results"]
+    assert _ids(got) == DECOYS[:1] and _fusion(got) == ["fusion: 1 top keyword hit(s) fall outside the returned results; a larger limit can show them"]
 
 
 def test_the_mark_does_not_change_a_query_that_prefers_no_pack():

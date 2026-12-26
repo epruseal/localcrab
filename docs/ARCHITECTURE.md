@@ -1103,10 +1103,11 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - 반환 창은 원래 점수 순서의 부분열이다. 결과는 계속 점수 내림차순이다. 이
   단계는 결과를 더하거나 빼지 않고 결과 객체를 고치지 않는다.
 - vector 레그와 graph 레그의 1위는 옮기지 않는다.
-- 새 창 밖에 남은 레그 상위(옮기지 못한 BM25와 FTS 상위 2, 창 밖의 vector와
-  graph 1위)가 있으면 `warnings`에 `fusion: {n} leg top hit(s) fall outside the
-  returned results`를 더한다.
-- `auto_pack`이 두 번 찾는 질의에서는 드문 식별자를 담은 어휘 레그 상위만 지키고, 위의 `fusion:` 줄도 그것만 센다. vector와 graph의 1위는 세지 않는다("앞세운
+- BM25나 FTS의 **1위**가 새 창 밖에 남으면 `warnings`에 `fusion: {n} top keyword hit(s) fall outside the
+  returned results; a larger limit can show them`을 더한다. 창이 4칸 이상이면 두 1위가 늘 창 안이므로 이 줄은 `limit`이
+  1에서 3일 때만 붙는다. 어휘 레그 2위와 vector, graph의 1위는 세지 않는다. 그것이 창 밖에 남는 일은 흔하고, 부르는 쪽이 할
+  일이 없는 줄이 늘 붙으면 다른 경고가 묻힌다(#1275).
+- `auto_pack`이 두 번 찾는 질의에서는 드문 식별자를 담은 어휘 레그 상위만 지키고, 위의 `fusion:` 줄도 그 상위(2위까지)만 센다("앞세운
   팩" 아래의 "섞은 답의 레그 상위", #1218 #1238). `auto_pack`을 끈 답과 팩 하나에서 찾은 답은 이 절 그대로다.
 - 어휘 레그 3위 이하와 vector, graph 레그 2위 이하는 이 단계가 다루지 않는다.
   결합 점수의 순서(위의 "결합 점수")와 평면 병합의 순서가 정한다.

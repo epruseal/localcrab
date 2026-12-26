@@ -48,7 +48,7 @@ BM25 latency over budget: the search took longer than {budget} ms
 | `BM25 coverage unavailable` | 없음 | 없다. 요청 팩 수가 SQLite 변수 한도 경계일 때 범위 밖 문서 유무가 실패 여부를 가르던 것은 #914에서 없앴다 | #914(해소) |
 | `auto_pack_probe_slow` | 없음 | 탐침 지연 경고를 따른다 | 이 설계로 해소 |
 | `auto_pack_probe_coverage` | 없음 | 탐침의 pending과 메모리 coverage 경고를 따른다 | pending 쪽은 #913에서 해소, 메모리 쪽은 #815 |
-| `fusion: {outside} leg top hit(s) ...` | 레그 상위 결과 수 | 레그 결과가 범위 안이다 | 해당 없음 |
+| `fusion: {n} top keyword hit(s) ...` | 어휘 레그 상위 결과 수 | 레그 결과가 범위 안이다 | 해당 없음 |
 
 ## 6. 남는 차이
 

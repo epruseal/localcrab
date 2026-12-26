@@ -457,7 +457,7 @@ _RELEVANCE = "_model_relevance"
 # query passes to _reserve_leg_tops as candidates. The contract is in
 # docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
 _LEXICAL_TOP_DEPTH = 2
-_FUSION_WARNING = "fusion: {} leg top hit(s) fall outside the returned results"
+_FUSION_WARNING = "fusion: {} top keyword hit(s) fall outside the returned results; a larger limit can show them"
 _FOLD_METADATA_KEY = "folded_duplicates"
 _PRIVATE_PROVENANCE = "_query_provenance"
 _PRIVATE_PROVENANCE_INVALIDATED = "_query_provenance_invalidated"
@@ -703,7 +703,7 @@ class _Found:
     arrivals: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     most: int | None = None                                   # the rerank cap
     tops: list[str] = field(default_factory=list)             # the lexical top hits that the window keeps (#1218)
-    leg_tops: list[str] = field(default_factory=list)         # the ranked top hits of every leg, for the fusion line
+    leg_tops: list[str] = field(default_factory=list)         # the ranked first hits of the lexical legs, for the fusion line
 
 
 def _held(item: dict[str, Any]) -> list[dict[str, Any]]:
@@ -784,20 +784,26 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
         top = min(top, max([score(item), *(best[node_id] for node_id in ids)]))
         out.items.append({**item, "score": top, "rerank_score": top})  # the reader of an item takes a zero for a missing score
         out.parts.update({node_id: found.parts[node_id] for node_id in ids if node_id in found.parts})
-    out.items = _reserve_leg_tops(out.items, whole.tops, [], most)[0][:width]
-    # A group that was passed over is not in the list at all, so the count comes from the answer.
-    if lost := len({*whole.tops} - {node_id for item in out.items for node_id in _held_ids(item)}):
-        out.warnings.append(_FUSION_WARNING.format(lost))
+    out.items = _reserve_leg_tops(out.items, whole.tops, most)[:width]
+    out.warnings += _fusion_line(whole.tops, out.items)
     return out
+
+
+def _fusion_line(tops: list[str], answer: list[dict[str, Any]]) -> list[str]:
+    """The warning about the ``tops`` that ``answer`` does not hold, or nothing (#556, #1275).
+
+    A group that was passed over is not in any list, so the count comes from the answer.
+    """
+    lost = len({*tops} - {node_id for item in answer for node_id in _held_ids(item)})
+    return [_FUSION_WARNING.format(lost)] if lost else []
 
 
 @observed("reserve")
 def _reserve_leg_tops(
     items: list[dict[str, Any]],
     place_ids: list[str],
-    warn_ids: list[str],
     window: int,
-) -> tuple[list[dict[str, Any]], int]:
+) -> list[dict[str, Any]]:
     """Keep the lexical leg top hits inside the returned window (#556, #571).
 
     ``items`` is the folded result list in final score order. ``place_ids``
@@ -805,10 +811,7 @@ def _reserve_leg_tops(
     walks ``place_ids`` in order and protects the group of each candidate
     that is in ``items``, until it protects ``window // 2`` groups. It fills
     the other places of the first ``window`` items in score order, so an
-    unprotected candidate can also be inside. ``warn_ids`` are the vector and
-    graph top hits. This function does not move them. The second
-    return value counts the ids of both lists that are in ``items`` but
-    outside the new window. The count skips an id that is not in ``items``.
+    unprotected candidate can also be inside.
     This function changes only the order and keeps the same result objects.
     Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
     """
@@ -837,12 +840,7 @@ def _reserve_leg_tops(
             fill -= 1
 
     order = sorted(chosen) + [i for i in range(len(items)) if i not in chosen]
-    outside = sum(
-        1
-        for node_id in [*place_ids, *warn_ids]
-        if node_id in position and position[node_id] not in chosen
-    )
-    return [items[i] for i in order], outside
+    return [items[i] for i in order]
 
 
 def _build_where(
@@ -1634,9 +1632,7 @@ class HybridQuery:
             wide = replace(wide, warnings=[*wide.warnings], parts={**wide.parts}, arrivals={**wide.arrivals})
             if not joins:  # ``_take_turns`` counted for this width already.
                 wide.warnings = [w for w in wide.warnings if "fusion: " not in w]
-                held = {node_id for item in wide.items[:width] for node_id in _held_ids(item)}
-                if lost := sum(node_id not in held for node_id in wide.leg_tops):
-                    wide.warnings.append(_FUSION_WARNING.format(lost))
+                wide.warnings += _fusion_line(wide.leg_tops, wide.items[:width])
             try:
                 outcome = show(wide, model=self._rerank_server)
             except RerankFailedError:
@@ -1881,26 +1877,18 @@ class HybridQuery:
         leg_tops: list[str] = []
         if limit >= 1:
             window = limit if rerank_cap is None else min(limit, rerank_cap)
-            warn_ids: list[str] = []
             # BM25 1st, FTS 1st, BM25 2nd, FTS 2nd: the window cap keeps the
             # first hits before any second hit.
             lexical = chain.from_iterable(zip_longest(*(
                 [h.get("node_id") if h.get(RARE_NAME) or not rare_tops_only else None for h in hits[:_LEXICAL_TOP_DEPTH]]
                 for hits in (bm25_hits, fts_hits)
             )))
-            for hits, target in (
-                (list(lexical), place_ids),
-                ([h.node_id for h in vector_hits[:1]], warn_ids),
-                ([h.node_id for h in graph_results[:1]], warn_ids),
-            ):
-                for node_id in hits:
-                    if node_id and node_id not in place_ids and node_id not in warn_ids:
-                        target.append(node_id)
+            place_ids = [*dict.fromkeys(node_id for node_id in lexical if node_id)]
+            merged = _reserve_leg_tops(merged, place_ids, window)
+            # #1275: only a first hit of a lexical leg counts. The caller can do nothing about the others.
             ranked = {node_id for item in merged for node_id in _held_ids(item)}
-            leg_tops = [node_id for node_id in (*place_ids, *warn_ids) if node_id in ranked]
-            merged, outside = _reserve_leg_tops(merged, place_ids, warn_ids, window)
-            if outside:
-                warnings.append(_FUSION_WARNING.format(outside))
+            leg_tops = [node_id for hits in (bm25_hits, fts_hits) if hits and (node_id := hits[0].get("node_id")) in ranked]
+            warnings += _fusion_line(leg_tops, merged[:window])
         if rerank_cap is not None:
             # A search leg can stop at the same number, so the full list does not tell whether more match.
             if limit > rerank_cap and len(merged) >= rerank_cap:

@@ -306,18 +306,32 @@ def test_a_top_hit_that_the_model_read_is_not_counted_as_outside(prefer):
 def test_a_top_hit_after_the_texts_of_the_model_is_counted():
     from opencrab.ontology.query import QueryResult
 
-    hq, lexical = _legs(), [f"d{n:02d}" for n in range(25)]
-    hq._vector_search = lambda *_, **__: [
-        QueryResult(source="vector", node_id="v1", score=0.9, text="글", metadata={"pack_id": "a"})]
-    for leg in ("bm25", "fts"):
-        setattr(hq, f"_{leg}_search", lambda *_, leg=leg, **__: [
-            {"source": "keyword", "node_id": node, "score": 50.0 - n, "text": f"글 {node}", "metadata": {"pack_id": "a"}}
-            for n, node in enumerate(lexical)])
-    assert _fusion(_ask_legs(hq, prefer=False, limit=1)) == ["fusion: 2 leg top hit(s) fall outside the returned results"]
+    nodes = [f"d{n:02d}" for n in range(25)]
+
+    def legs(top: str) -> HybridQuery:
+        """``top``은 BM25만 1위로 찾는다. 나머지는 세 레그가 모두 찾아 ``top``이 스물 뒤에 온다."""
+        hq = _legs()
+        hq._vector_search = lambda *_, **__: [
+            QueryResult(source="vector", node_id=n, score=0.9 - i / 100, text=f"글 {n}", metadata={"pack_id": "a"})
+            for i, n in enumerate([*nodes, "v1"] if top == "d00" else nodes)]
+        for leg, found in (("bm25", [*dict.fromkeys([top, *nodes])]), ("fts", nodes)):
+            setattr(hq, f"_{leg}_search", lambda *_, leg=leg, found=found, **__: [
+                {"source": leg, "node_id": n, "score": 50.0 - i, "text": f"글 {n}", "metadata": {"pack_id": "a"}}
+                for i, n in enumerate(found)])
+        return hq
+
+    line = "fusion: 1 top keyword hit(s) fall outside the returned results; a larger limit can show them"
+    hq = legs("gold")
+    assert _fusion(_ask_legs(hq, prefer=False, limit=1)) == [line]
     hq._rerank_server = _Model()
-    got = _ask_legs(hq, prefer=False, limit=1)
-    assert len(hq._rerank_server.asked[0][1]) == 20 and "글" not in hq._rerank_server.asked[0][1]
-    assert _fusion(got) == ["fusion: 1 leg top hit(s) fall outside the returned results"]
+    assert _fusion(_ask_legs(hq, prefer=False, limit=1)) == [line]
+    assert len(hq._rerank_server.asked[0][1]) == 20 and "글 gold" not in hq._rerank_server.asked[0][1]
+    # 자리가 둘이면 1위는 모델이 읽는 글에 든다.
+    assert _fusion(_ask_legs(hq, prefer=False, limit=4)) == [] and "글 gold" in hq._rerank_server.asked[1][1]
+    # 의미 검색의 결과가 스물 뒤에 있는 것은 세지 않는다(#1275).
+    hq = legs("d00")
+    hq._rerank_server = _Model()
+    assert _fusion(_ask_legs(hq, prefer=False, limit=1)) == [] and "글 v1" not in hq._rerank_server.asked[0][1]
 
 
 def test_a_low_relevance_gives_a_line_only_below_the_threshold():
