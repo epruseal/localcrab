@@ -48,6 +48,7 @@ class _Table:
     failures: dict[tuple[int, int, str], Exception] = field(default_factory=dict)
     preparing: bool = False
     retry: bool = False
+    renew: bool = False
     locked: bool = False
     seconds: float = 0.0
     reason: str = MISMATCH
@@ -82,7 +83,7 @@ def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[fl
     found = {}
     missing = []
     for key in dict.fromkeys(keys):
-        if key in table.vectors:
+        if key in table.vectors and not table.renew:
             found[key] = table.vectors[key]
             continue
         if table.load is not None and key in table.load.vectors:
@@ -115,6 +116,13 @@ def ready(store: Any, text: str) -> bool:
     """열린 표에 이 글의 벡터가 있는가. 있으면 쓰기가 임베딩 서버를 부르지 않는다."""
     table = _current.get()
     return table is not None and _key(store, text) in table.vectors
+
+
+def known(store: Any, text: str) -> list[float] | None:
+    """열린 표에 있는 이 글의 벡터. 마지막으로 성공한 요청의 것이고, 없어도 만들지 않는다(#1258)."""
+    table = _current.get()
+    vector = None if table is None else table.vectors.get(_key(store, text))
+    return None if vector is None else list(vector)
 
 
 def prepare(
@@ -197,13 +205,19 @@ def request_scope(label: str) -> Iterator[None]:
 
 
 @contextmanager
-def reused() -> Iterator[Callable[[], None]]:
+def reused(*, renew: bool = False) -> Iterator[Callable[[], None]]:
     """질의 하나가 같은 글로 두 번 찾을 때 임베딩을 한 번만 요청하게 한다(#1205).
+
+    ``renew``이면 요청하는 때와 수를 바꾸지 않고 벡터를 ``known``에 남기기만 한다(#1258). 한 번 찾는 질의는 저장소의
+    조회가 실패하면 질문을 다시 임베딩하고, 두 요청을 다른 모델이 처리할 수 있다. 바깥에 열린 표가 있으면 그 표를 쓴다.
 
     첫 검색에서는 실패한 글을 다시 요청할 수 있다. 내준 함수를 부른 뒤에는 요청하지 않고 앞의 예외를 올린다.
     그래서 임베딩 서버가 멈춰도 두 번 찾는 질의가 한 번 찾는 질의보다 더 기다리지 않는다.
     """
-    table = _Table(preparing=True, retry=True)
+    if renew and _current.get() is not None:
+        yield lambda: None
+        return
+    table = _Table(preparing=True, retry=True, renew=renew)
 
     def embed_no_more() -> None:
         table.retry = False
