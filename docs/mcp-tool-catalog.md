@@ -148,14 +148,14 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - `ontology_query`의 결과에서 `graph_context`가 `null`이면 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 관계가 없다는 뜻이 아니다. 엣지가 더 있으면 `more_edges`가 그 수다(#1151).
 - `ontology_query`의 `warnings`에 `question: no returned result contains 제99조의5`가 있으면 질문한 조문이나 별표가 돌려준 결과에 없다는 뜻이다. 옆 조문을 근거로 답하지 말고 다시 찾거나 없다고 알린다(#664). 결과의 `relevance`는 재정렬 서버가 준 관련도이고 서버가 있을 때만 있다(#663, `docs/issue-663-rerank.md`).
 - `ontology_query`에 `spaces`를 주면 관계 탐색도 그 공간 안에서만 한다(#52). 두 공간 사이의 관계가 필요하면 둘을 함께 준다.
-- `ontology_list_nodes`와 `ontology_list_edges`에 준 `pack_id`를 쓸 수 없으면 0건과 함께 `warnings`가 온다. 없는 팩과 읽을 수 없는 팩은 같은 문장이다(#1148).
+- `ontology_list_nodes`와 `ontology_list_edges`에 준 `pack_id`를 쓸 수 없으면 `warnings`가 오고 그 팩의 것은 0건이다. `pack_family`를 함께 주었으면 계열의 것은 나온다. 없는 팩과 읽을 수 없는 팩은 같은 문장이다(#1148).
 - 순서는 모두 코드 포인트 순서이고 SQLite와 PostgreSQL이 같다.
 - `ontology_impact`의 `affected_spaces`에는 `affected_nodes`에 나오지 않은 이웃의 공간도 들 수 있다.
 - `ontology_list_edges`에 팩을 주면 그 팩에 속한 엣지를 준다(#1297). 엣지는 자기 `pack_id`의 팩에 속하고, 없으면 출발
   노드의 팩에 속한다. 그래서 다른 팩의 노드로 가는 엣지도 나온다. 두 끝의 팩은 `source_props`와 `target_props`의
   `pack_id`로 안다. 다른 팩이 이 팩의 노드로 이은 엣지는 그 팩의 목록에 있다. 두 끝과 엣지의 팩 가운데 하나라도 읽을
   수 없으면 엣지는 나오지 않고, 그런 엣지가 있다는 것도 알리지 않는다. `pack_family`도 같다.
-- `ontology_list_edges`는 읽을 수 없는 행을 빼기 전에 잘림을 정한다. 그래서 `total`이 `limit`보다 작아도
+- `ontology_list_edges`는 속성을 해독하지 못한 행을 빼기 전에 잘림을 정한다. 그래서 `total`이 `limit`보다 작아도
   `truncated`가 있을 수 있다. 뺀 수는 `property_decode_error_count`다.
 - `ontology_impact`와 `ontology_lever_simulate`는 그래프를 읽지 못하면 `graph_error`를 넣는다. 이때 빈
   목록은 이웃이 없다는 뜻이 아니다. 없는 노드와 읽을 수 없는 노드는 같은 응답이고 `graph_error`가 없다.

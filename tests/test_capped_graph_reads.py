@@ -110,10 +110,10 @@ def _related(rows: list[dict]) -> list[tuple]:
 
 def _use_route(monkeypatch, route: str) -> None:
     """Make a small store take the route that a large one takes."""
+    monkeypatch.setattr(base, "_LEAST_ID_PAGE", 3)
     if route == "one_statement_size":
         return
     monkeypatch.setattr(base, "_SMALL_SCOPE", 0)
-    monkeypatch.setattr(base, "_LEAST_ID_PAGE", 3)
     monkeypatch.setattr(base, "_WALK_ROWS", 10_000 if route == "walk" else 2)
 
 
@@ -321,6 +321,13 @@ class TestDamagedAndOldRows:
         owned = local.export_edges_scoped(["p"], 5, owner_packs=["p"])
         assert _edge_keys(owned) == [("n0", "r", "n1"), ("n2", "r", "n3")]
         assert any("ORDER BY e.from_id" in sql for sql, _params, _rows in ran)
+
+    @pytest.mark.parametrize("limit", [2**63 - 1, 2**63])
+    def test_the_largest_limit_reads_all_edges_without_the_pack_index(self, store, limit):
+        """#1297: the tool asks for one edge more than its limit, and SQL has no such integer."""
+        _seed(store, [("a", "p", "s"), ("b", "p", "s")], [("a", "r", "b", "p")])
+        for owners in (None, ["p"]):
+            assert _edge_keys(store.export_edges_scoped(["p"], limit, owner_packs=owners)) == [("a", "r", "b")]
 
     def test_an_edge_with_a_false_pack_belongs_to_the_pack_of_its_source(self, store):
         """#1297: the scope rule reads such a value as no pack."""

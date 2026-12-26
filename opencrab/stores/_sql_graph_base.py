@@ -4132,7 +4132,7 @@ class _SqlGraphStoreBase(abc.ABC):
                 ORDER BY {order}
                 LIMIT :lim
             """
-            params = {"sc_packs": transform(packs_sorted), "lim": limit}
+            params = {"sc_packs": transform(packs_sorted), "lim": min(limit, 2**63 - 1)}
             if owners:
                 params["owners"] = transform(owners)
             return sql, params

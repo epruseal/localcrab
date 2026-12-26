@@ -960,8 +960,8 @@ def _basis_missing(edge: dict[str, Any]) -> list[str]:
     details=(
         "List edges, optionally filtered by pack_id. "
         "The filter keeps the edges that belong to the pack: the edge's own pack_id, or the pack of its "
-        "source node when it has none. The other end can be in another readable pack, so compare "
-        "source_props.pack_id with target_props.pack_id (#1297). "
+        "source node when it has none. An end of the edge can be in another readable pack: see "
+        "source_props.pack_id and target_props.pack_id (#1297). "
         "Useful for inspecting graph relationships after ingest. "
         "Edges are ordered by source id, relation and target id. total is the number of "
         "returned edges; truncated is true when more edges exist. "
