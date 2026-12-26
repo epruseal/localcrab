@@ -45,7 +45,7 @@ from opencrab.ontology.builder import node_vector_metadata
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.rerank_server import RerankFailedError, RerankServer
-from opencrab.ontology.reranker import _RRF_K, mix_similarity
+from opencrab.ontology.reranker import _RRF_K, mix_similarity, raise_named
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
 from opencrab.ontology.text_cues import RARE_NAME, query_terms, tokenize
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
@@ -1535,8 +1535,9 @@ class HybridQuery:
         use_bm25:
             Include BM25 keyword results in the merge (default True).
         use_rerank:
-            Apply RRF + BM25 cross-score reranking and mix in the similarity
-            to the question (#1258). The default is True. With a
+            Apply RRF + BM25 cross-score reranking, mix in the similarity
+            to the question (#1258) and raise the result whose name is nearly
+            the question (#1292). The default is True. With a
             ``rerank_server`` the server then reads the first results and
             half of the rank comes from it (#663, docs/issue-663-rerank.md).
         canonical_ids:
@@ -1822,6 +1823,7 @@ class HybridQuery:
                 merged = mix_similarity(merged, similar)
                 if similar and not vector_hits and embed_trace.last_from_fallback:
                     warnings.append(_EMBED_FALLBACK_WARNING)  # #709: without a vector hit the line above is not there.
+            merged = raise_named(merged, question, bm25_hits)
             rerank_cap: int | None = profile.rerank_limit
         else:
             rerank_cap = None
