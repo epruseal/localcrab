@@ -617,19 +617,54 @@ class SQLStore:
             self._available = False
 
     def _create_tables(self) -> None:
-        """Create all tables if they do not exist."""
+        """Create the missing tables and columns.
+
+        SQLite runs every step in one transaction (#1259). The driver does not open a transaction for DDL,
+        so each statement would commit and sync the file by itself, and a process that stops midway would
+        leave a part of the schema. A file with every table and index gets the same steps without the
+        transaction. A complete file then opens while another process holds the write lock. An engine that the
+        caller supplies also gets them without the transaction, because its settings are not known here.
+        PostgreSQL keeps one transaction for each step.
+        """
+        steps = (self._create_missing_tables, self._migrate_packs_is_default,
+                 self._migrate_packs_status, self._migrate_packs_ingested_at)
+        if self._is_sqlite:
+            with self._engine.begin() as conn:
+                if self._owns_engine and self._lacks_schema_parts(conn):
+                    conn.exec_driver_sql("BEGIN IMMEDIATE")
+                for step in steps:
+                    step(conn)
+        else:
+            for step in steps:
+                with self._engine.begin() as conn:
+                    step(conn)
+        logger.debug("SQL tables ensured.")
+
+    @staticmethod
+    def _lacks_schema_parts(conn: Any) -> bool:
+        """Return True if the SQLite file lacks a table or an index that :meth:`_create_tables` makes.
+
+        It compares names only, as ``IF NOT EXISTS`` does. :meth:`_current_schema_state` also compares the text
+        of each index, so it can refuse a file that no step changes. It does not look at the ``packs`` columns:
+        without ``is_default`` or ``status`` the index on that column is missing too, and a file that lacks only
+        ``ingested_at`` needs one statement.
+        """
+        from opencrab.stores._single_file import ascii_identifier
+        from opencrab.stores._sqlite_base import _BOOTSTRAP_HEAD
+
+        found = {(kind, ascii_identifier(name))
+                 for kind, name in conn.exec_driver_sql("SELECT type, name FROM main.sqlite_master")}
+        heads = map(_BOOTSTRAP_HEAD.match,
+                    [*_TABLES_SQL_SQLITE, _PACKS_ONE_DEFAULT_INDEX_SQLITE, _PACKS_STATUS_INDEX])
+        return not all(head is not None and (head[2].lower(), ascii_identifier(head[3])) in found for head in heads)
+
+    def _create_missing_tables(self, conn: Any) -> None:
         from sqlalchemy import text
 
-        tables = _TABLES_SQL_SQLITE if self._is_sqlite else _TABLES_SQL
-        with self._engine.begin() as conn:
-            for ddl in tables:
-                conn.execute(text(ddl))
-        logger.debug("SQL tables ensured.")
-        self._migrate_packs_is_default()
-        self._migrate_packs_status()
-        self._migrate_packs_ingested_at()
+        for ddl in _TABLES_SQL_SQLITE if self._is_sqlite else _TABLES_SQL:
+            conn.execute(text(ddl))
 
-    def _migrate_packs_is_default(self) -> None:
+    def _migrate_packs_is_default(self, conn: Any) -> None:
         """Additive migration for pre-#148 ``packs`` tables that predate the
         ``is_default`` column (the CREATE TABLE above only fires for a
         brand-new table -- IF NOT EXISTS is a no-op against an existing
@@ -647,80 +682,79 @@ class SQLStore:
         from sqlalchemy import text
         from sqlalchemy.exc import DBAPIError
 
-        with self._engine.begin() as conn:
-            if self._is_sqlite:
-                cols = {row[1] for row in conn.execute(text("PRAGMA table_info(packs)"))}
-            else:
-                cols = {
-                    row[0]
-                    for row in conn.execute(
-                        text(
-                            # Scoped to the active schema, like the table
-                            # introspection later in this module. Unscoped, a
-                            # `packs.is_default` visible in ANOTHER schema
-                            # makes this skip the ALTER while the unqualified
-                            # CREATE INDEX below still targets the active
-                            # schema's legacy table -- which then fails and
-                            # takes the whole SQL store down.
-                            "SELECT column_name FROM information_schema.columns "
-                            "WHERE table_name = 'packs' "
-                            "AND table_schema = current_schema()"
-                        )
-                    )
-                }
-            if "is_default" not in cols:
-                # SQLite has no `ADD COLUMN IF NOT EXISTS` (measured: "near
-                # "EXISTS": syntax error") so the existence check above is
-                # the only guard -- and it's a TOCTOU: two processes racing
-                # to open the same DB can both see the column missing and
-                # both ALTER. The try/except absorbs the loser's "duplicate
-                # column" error as success rather than crashing it.
-                # The ALTER runs inside a SAVEPOINT. On PostgreSQL, catching
-                # the loser's error is not enough: the failed statement leaves
-                # the whole transaction aborted, so the CREATE INDEX below
-                # would raise InFailedSqlTransaction and this replica's SQL
-                # store would be marked unavailable. Rolling back to the
-                # savepoint restores a usable transaction. SQLite does not need
-                # this but tolerates it, so there is one code path.
-                try:
-                    with conn.begin_nested():
-                        if self._is_sqlite:
-                            conn.execute(
-                                text(
-                                    "ALTER TABLE packs ADD COLUMN is_default INTEGER "
-                                    "NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1))"
-                                )
-                            )
-                        else:
-                            conn.execute(
-                                text(
-                                    "ALTER TABLE packs ADD COLUMN is_default BOOLEAN "
-                                    "NOT NULL DEFAULT FALSE"
-                                )
-                            )
-                except DBAPIError as exc:
-                    message = str(getattr(exc, "orig", exc)).lower()
-                    if "duplicate column" not in message and "already exists" not in message:
-                        logger.error("packs.is_default migration failed: %s", exc)
-                        raise
-
-            # The ON CONFLICT target in ownership.ensure_default_pack must
-            # name this index's predicate LITERALLY (measured: an
-            # "ON CONFLICT (owner_id) WHERE is_default" shorthand fails
-            # with "does not match any PRIMARY KEY or UNIQUE constraint";
-            # only the fully-written `= 1` / `= TRUE` form matches) -- keep
-            # the two in sync if this predicate ever changes.
-            if self._is_sqlite:
-                conn.execute(text(_PACKS_ONE_DEFAULT_INDEX_SQLITE))
-            else:
-                conn.execute(
+        if self._is_sqlite:
+            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(packs)"))}
+        else:
+            cols = {
+                row[0]
+                for row in conn.execute(
                     text(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_packs_one_default "
-                        "ON packs (owner_id) WHERE is_default = TRUE"
+                        # Scoped to the active schema, like the table
+                        # introspection later in this module. Unscoped, a
+                        # `packs.is_default` visible in ANOTHER schema
+                        # makes this skip the ALTER while the unqualified
+                        # CREATE INDEX below still targets the active
+                        # schema's legacy table -- which then fails and
+                        # takes the whole SQL store down.
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_name = 'packs' "
+                        "AND table_schema = current_schema()"
                     )
                 )
+            }
+        if "is_default" not in cols:
+            # SQLite has no `ADD COLUMN IF NOT EXISTS` (measured: "near
+            # "EXISTS": syntax error") so the existence check above is
+            # the only guard -- and it's a TOCTOU: two processes racing
+            # to open the same DB can both see the column missing and
+            # both ALTER. The try/except absorbs the loser's "duplicate
+            # column" error as success rather than crashing it.
+            # The ALTER runs inside a SAVEPOINT. On PostgreSQL, catching
+            # the loser's error is not enough: the failed statement leaves
+            # the whole transaction aborted, so the CREATE INDEX below
+            # would raise InFailedSqlTransaction and this replica's SQL
+            # store would be marked unavailable. Rolling back to the
+            # savepoint restores a usable transaction. SQLite does not need
+            # this but tolerates it, so there is one code path.
+            try:
+                with conn.begin_nested():
+                    if self._is_sqlite:
+                        conn.execute(
+                            text(
+                                "ALTER TABLE packs ADD COLUMN is_default INTEGER "
+                                "NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1))"
+                            )
+                        )
+                    else:
+                        conn.execute(
+                            text(
+                                "ALTER TABLE packs ADD COLUMN is_default BOOLEAN "
+                                "NOT NULL DEFAULT FALSE"
+                            )
+                        )
+            except DBAPIError as exc:
+                message = str(getattr(exc, "orig", exc)).lower()
+                if "duplicate column" not in message and "already exists" not in message:
+                    logger.error("packs.is_default migration failed: %s", exc)
+                    raise
 
-    def _migrate_packs_status(self) -> None:
+        # The ON CONFLICT target in ownership.ensure_default_pack must
+        # name this index's predicate LITERALLY (measured: an
+        # "ON CONFLICT (owner_id) WHERE is_default" shorthand fails
+        # with "does not match any PRIMARY KEY or UNIQUE constraint";
+        # only the fully-written `= 1` / `= TRUE` form matches) -- keep
+        # the two in sync if this predicate ever changes.
+        if self._is_sqlite:
+            conn.execute(text(_PACKS_ONE_DEFAULT_INDEX_SQLITE))
+        else:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_packs_one_default "
+                    "ON packs (owner_id) WHERE is_default = TRUE"
+                )
+            )
+
+    def _migrate_packs_status(self, conn: Any) -> None:
         """Additive migration for pre-#170 ``packs`` tables that predate the
         ``status`` column, run right after :meth:`_migrate_packs_is_default`
         for the same reason that one runs after the static DDL loop: a
@@ -819,59 +853,58 @@ class SQLStore:
         from sqlalchemy import text
         from sqlalchemy.exc import DBAPIError
 
-        with self._engine.begin() as conn:
-            if self._is_sqlite:
-                cols = {row[1] for row in conn.execute(text("PRAGMA table_info(packs)"))}
-            else:
-                cols = {
-                    row[0]
-                    for row in conn.execute(
-                        text(
-                            # Scoped to the active schema for the same reason
-                            # as the is_default migration's equivalent query
-                            # above: unscoped, a packs.status visible in
-                            # ANOTHER schema makes this skip the ALTER while
-                            # the unqualified CREATE INDEX below still
-                            # targets the active schema's legacy table.
-                            "SELECT column_name FROM information_schema.columns "
-                            "WHERE table_name = 'packs' "
-                            "AND table_schema = current_schema()"
-                        )
+        if self._is_sqlite:
+            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(packs)"))}
+        else:
+            cols = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        # Scoped to the active schema for the same reason
+                        # as the is_default migration's equivalent query
+                        # above: unscoped, a packs.status visible in
+                        # ANOTHER schema makes this skip the ALTER while
+                        # the unqualified CREATE INDEX below still
+                        # targets the active schema's legacy table.
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_name = 'packs' "
+                        "AND table_schema = current_schema()"
                     )
-                }
-            if "status" not in cols:
-                # Same TOCTOU/SAVEPOINT rationale as the is_default ALTER
-                # above: two processes can race to open the same DB and both
-                # see the column missing, so the loser's "duplicate column"
-                # is absorbed rather than crashing it, and the SAVEPOINT
-                # keeps PostgreSQL's transaction usable afterwards either way.
-                try:
-                    with conn.begin_nested():
-                        if self._is_sqlite:
-                            conn.execute(
-                                text(
-                                    "ALTER TABLE packs ADD COLUMN status TEXT "
-                                    "NOT NULL DEFAULT 'ready' "
-                                    "CHECK (status IN ('creating', 'partial', 'ready'))"
-                                )
+                )
+            }
+        if "status" not in cols:
+            # Same TOCTOU/SAVEPOINT rationale as the is_default ALTER
+            # above: two processes can race to open the same DB and both
+            # see the column missing, so the loser's "duplicate column"
+            # is absorbed rather than crashing it, and the SAVEPOINT
+            # keeps PostgreSQL's transaction usable afterwards either way.
+            try:
+                with conn.begin_nested():
+                    if self._is_sqlite:
+                        conn.execute(
+                            text(
+                                "ALTER TABLE packs ADD COLUMN status TEXT "
+                                "NOT NULL DEFAULT 'ready' "
+                                "CHECK (status IN ('creating', 'partial', 'ready'))"
                             )
-                        else:
-                            conn.execute(
-                                text(
-                                    "ALTER TABLE packs ADD COLUMN status VARCHAR(32) "
-                                    "NOT NULL DEFAULT 'ready' "
-                                    "CHECK (status IN ('creating', 'partial', 'ready'))"
-                                )
+                        )
+                    else:
+                        conn.execute(
+                            text(
+                                "ALTER TABLE packs ADD COLUMN status VARCHAR(32) "
+                                "NOT NULL DEFAULT 'ready' "
+                                "CHECK (status IN ('creating', 'partial', 'ready'))"
                             )
-                except DBAPIError as exc:
-                    message = str(getattr(exc, "orig", exc)).lower()
-                    if "duplicate column" not in message and "already exists" not in message:
-                        logger.error("packs.status migration failed: %s", exc)
-                        raise
+                        )
+            except DBAPIError as exc:
+                message = str(getattr(exc, "orig", exc)).lower()
+                if "duplicate column" not in message and "already exists" not in message:
+                    logger.error("packs.status migration failed: %s", exc)
+                    raise
 
-            conn.execute(text(_PACKS_STATUS_INDEX))
+        conn.execute(text(_PACKS_STATUS_INDEX))
 
-    def _migrate_packs_ingested_at(self) -> None:
+    def _migrate_packs_ingested_at(self, conn: Any) -> None:
         """Add ``packs.ingested_at`` to a table that predates it (#504).
 
         The value of an existing row stays NULL: the time of its last content write is
@@ -883,25 +916,24 @@ class SQLStore:
         from sqlalchemy import text
         from sqlalchemy.exc import DBAPIError
 
-        with self._engine.begin() as conn:
-            if self._is_sqlite:
-                cols = {row[1] for row in conn.execute(text("PRAGMA table_info(packs)"))}
-            else:
-                cols = set(conn.execute(text(
-                    "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_name = 'packs' AND table_schema = current_schema()"
-                )).scalars())
-            if "ingested_at" in cols:
-                return
-            kind = "TEXT" if self._is_sqlite else "TIMESTAMPTZ"
-            try:
-                with conn.begin_nested():
-                    conn.execute(text(f"ALTER TABLE packs ADD COLUMN ingested_at {kind}"))
-            except DBAPIError as exc:
-                message = str(getattr(exc, "orig", exc)).lower()
-                if "duplicate column" not in message and "already exists" not in message:
-                    logger.error("packs.ingested_at migration failed: %s", exc)
-                    raise
+        if self._is_sqlite:
+            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(packs)"))}
+        else:
+            cols = set(conn.execute(text(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'packs' AND table_schema = current_schema()"
+            )).scalars())
+        if "ingested_at" in cols:
+            return
+        kind = "TEXT" if self._is_sqlite else "TIMESTAMPTZ"
+        try:
+            with conn.begin_nested():
+                conn.execute(text(f"ALTER TABLE packs ADD COLUMN ingested_at {kind}"))
+        except DBAPIError as exc:
+            message = str(getattr(exc, "orig", exc)).lower()
+            if "duplicate column" not in message and "already exists" not in message:
+                logger.error("packs.ingested_at migration failed: %s", exc)
+                raise
 
     @contextlib.contextmanager
     def _pg_connection(self, *, write: bool = False):
