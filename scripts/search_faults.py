@@ -16,7 +16,6 @@ own copy of the load directory. The load directory is read only.
 from __future__ import annotations
 
 import argparse
-import faulthandler
 import functools
 import gc
 import hashlib
@@ -47,7 +46,6 @@ REPO_ROOT = SCRIPT.parents[1]
 RUN_BUDGET = {True: 900.0, False: 7200.0}  # key: smoke scale
 CHILD_TIMEOUT = {True: 120.0, False: 900.0}
 POLL = 0.02
-STDERR_TAIL = 6000  # holds the stacks that a timed-out child writes (cmd_actor)
 
 HARD_CLASSES = ("leak", "dup", "scope_error", "warning_dropped")
 # Worst first. "unavailable" is outside the order (D1b only, design 3.6).
@@ -534,14 +532,9 @@ class Child:
         try:
             self.rc = self.p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            # The same signal as the alarm of the child: the child writes its stacks and ends (issue 1185).
-            self.p.send_signal(signal.SIGALRM)
-            try:
-                self.rc = self.p.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.p.kill()
-                self.p.wait()
-                self.rc = None
+            self.p.kill()
+            self.p.wait()
+            self.rc = None
         self.ended = time.monotonic()
         for t in self._readers:
             t.join(timeout=10)
@@ -855,14 +848,12 @@ class Scenario:
     def finish(self, child: Child) -> int | None:
         """Reap ``child``; a timeout makes the scenario ``not_injected`` (design 5.3)."""
         child.finish(self.ctx.child_timeout)
-        entry = next(entry for entry in self.children if entry["pid"] == child.p.pid)
-        entry["rc"] = child.rc
-        entry["elapsed_s"] = round((child.ended or 0) - child.started, 3)
+        for entry in self.children:
+            if entry["pid"] == child.p.pid:
+                entry["rc"] = child.rc
+                entry["elapsed_s"] = round((child.ended or 0) - child.started, 3)
         if child.rc is None or child.rc == -signal.SIGALRM:
-            # The log stays on the runner, so the message carries the place where the child stopped (issue 1185).
-            raise NotInjectedError(
-                f"{self.sid}: child {entry['n']} {child.role} {' '.join(entry['args'])} timed out (rc={child.rc}); "
-                f"log {child.log}; stderr {child.stderr_text()[-STDERR_TAIL:]}")
+            raise NotInjectedError(f"{self.sid}: child {child.role} timed out (rc={child.rc}); log {child.log}")
         return child.rc
 
     def run_child(self, role: str, *args: str, **kw: Any) -> Child:
@@ -2537,10 +2528,6 @@ def cmd_actor(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     # The D1b outer child outlives its inner child by the copy back.
     signal.alarm(max(1, int(args.timeout)) + (60 if args.role == "enospc" else 0))
-    # Issue 1185: SIGALRM comes from this alarm or from the parent at its own limit. It writes the stack of every
-    # thread to stderr and then ends the process as before (rc -14).
-    signal.signal(signal.SIGALRM, signal.SIG_DFL)
-    faulthandler.register(signal.SIGALRM, chain=True)
     if args.fsize_limit:
         resource.setrlimit(resource.RLIMIT_FSIZE, (args.fsize_limit, args.fsize_limit))
     directory = Path(args.dir)
