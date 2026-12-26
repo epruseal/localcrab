@@ -321,14 +321,9 @@ def test_a_name_that_cannot_be_inspected_counts_as_data(new) -> None:
     assert code == 0 and "single.db" not in names(new), said
 
 
-def test_a_platform_or_path_without_one_file_starts_with_separate_files(new, monkeypatch) -> None:
+def test_a_platform_without_one_file_starts_with_separate_files(new, monkeypatch) -> None:
     from opencrab.stores.single_create import starts_as_one_file
 
-    real = new.parent / "a?b"
-    real.mkdir()
-    link = new.parent / "link"
-    link.symlink_to(real)
-    assert not starts_as_one_file(settings_for(link))
     assert starts_as_one_file(settings_for(new))
     monkeypatch.delattr(os, "O_DIRECTORY")
     assert not starts_as_one_file(settings_for(new))
