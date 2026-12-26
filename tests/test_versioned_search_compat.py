@@ -141,7 +141,7 @@ def test_first_version_written_between_resolution_and_legs_is_not_returned(tmp_p
     try:
         for i in range(2):
             e.seed_node(f"plain:{i}", props={"summary": f"omega plain {i}"})
-        real = e.hybrid._vector_search
+        real = e.hybrid._bm25_search_with_warnings
         written: dict = {}
 
         def inject(*a, **k):
@@ -150,11 +150,11 @@ def test_first_version_written_between_resolution_and_legs_is_not_returned(tmp_p
                 written["cid"] = out["items"][0]["content_id"]
             return real(*a, **k)
 
-        e.hybrid._vector_search = inject
+        e.hybrid._bm25_search_with_warnings = inject
         resp = e.query("zz-near omega", limit=10)
         assert written and "error" not in resp
         assert not any(str(i["node_id"]).startswith("vrev:") for i in resp["results"])
-        e.hybrid._vector_search = real
+        e.hybrid._bm25_search_with_warnings = real
         assert written["cid"] in {i["node_id"] for i in e.query("zz-near omega", limit=10)["results"]}
     finally:
         e.close()

@@ -210,8 +210,8 @@ def withdraw_at(env, monkeypatch, owner, name: str, how: str, *, before: bool) -
 # 첫 범위 조회 직후, 첫 레그가 읽기 전, 첫 레그가 읽은 뒤, 마지막 레그가 읽은 뒤.
 POINTS = {
     "after the scope": (vsearch, "resolve", True),
-    "before the first leg": (HybridQuery, "_vector_search", True),
-    "after the first leg": (HybridQuery, "_vector_search", False),
+    "before the first leg": (HybridQuery, "_bm25_search_with_warnings", True),
+    "after the first leg": (HybridQuery, "_bm25_search_with_warnings", False),
     "after the last leg": (HybridQuery, "_graph_expand", False),
 }
 

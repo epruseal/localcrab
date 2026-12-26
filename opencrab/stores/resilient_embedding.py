@@ -21,6 +21,8 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
     다음 primary 로 계속. 로그는 인덱스 라벨(primary[i]), 예외 형 이름과 HTTP
     상태 코드만 싣는다. 엔드포인트 URL과 예외 문장은 싣지 않는다(#593). 이름과 차원만 담는
     EmbeddingAnswerError 의 문장은 싣는다(#1233).
+  - 질의의 질문(``question()``)은 0.3초 안에 답이 없을 때 다음 primary 에도 같은 글을 보내고 먼저 온 답을 쓴다.
+    모델을 내려놓은 서버가 깨어나는 몇 초를 기다리지 않는다. 쓰기와 적재는 차례로만 보낸다(#1254).
   - 모든 primary 가 unhealthy 이거나 전부 실패 → fallback 호출.
   - health_ttl(기본 15s) 동안 해당 primary 장애 캐시 → 불필요한 재시도 방지.
     연속 실패하면 건너뜀 간격을 두 배씩 늘려 max_backoff(기본 120s)까지 키운다
@@ -36,20 +38,22 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
 대안:
   - Circuit breaker 패턴: health_ttl 대신 실패 횟수 기반.
     구현 복잡도 대비 이득이 적어 TTL 방식 채택.
-  - primary 를 동시(병렬) 호출 후 first-success 채택: 불필요한 API 사용량
+  - primary 를 늘 동시(병렬) 호출 후 first-success 채택: 불필요한 API 사용량
     증가(모든 요청이 N배) 및 레이스 컨디션 복잡도 대비 이득이 적어 제외.
     순차 시도가 대부분의 장애(서버 다운)에서 충분히 빠르다(ping 실패는
-    보통 즉시 커넥션 에러).
+    보통 즉시 커넥션 에러). 질문의 답이 늦을 때만 다음 primary 에도 묻는다(#1254).
   - 프로세스 재시작 시 헬스 캐시 초기화됨 → primary 가 살아있으면
     다음 호출에서 바로 복귀.
 """
 
 import logging
 import os
+import queue
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
@@ -99,6 +103,7 @@ def fallback_trace() -> Iterator[FallbackTrace]:
 
 
 def _record_backend(from_fallback: bool) -> None:
+    """이 스레드의 구간에 적는다. 다른 스레드에서 만든 벡터를 넘겨받은 쪽도 부른다(#1254)."""
     trace = getattr(_trace_local, "current", None)
     if trace is not None:
         trace.last_from_fallback = from_fallback
@@ -225,6 +230,24 @@ def _split_windows(text: str) -> list[str]:
 # 실패 기록은 복구 뒤에도 지워지지 않는다. 근거: docs/issue-657-fallback-long-input.md
 _FAILURE_MEMORY_SECONDS = 600.0
 
+# 질문의 답이 이 시간(초) 안에 오지 않으면 다음 primary 에도 같은 글을 보낸다(#1254). 깨어 있는 서버는 그 안에
+# 답한다. 모델을 내려놓은 서버는 다시 올리는 데 몇 초가 걸린다.
+_ASK_NEXT_AFTER = 0.3
+_is_question: ContextVar[bool] = ContextVar("embedding_is_question", default=False)
+
+
+@contextmanager
+def question() -> Iterator[None]:
+    """이 블록의 임베딩은 사람이 답을 기다리는 질문이다. 늦으면 다음 primary 에도 묻는다(#1254).
+
+    받은 글의 수로는 가리지 못한다. 적재의 묶음도 같은 글을 하나로 합치면 글 하나가 된다.
+    """
+    token = _is_question.set(True)
+    try:
+        yield
+    finally:
+        _is_question.reset(token)
+
 
 class ResilientEmbeddingFunction:
     """primary EF(들) 장애 시 fallback EF 로 자동 전환.
@@ -280,6 +303,8 @@ class ResilientEmbeddingFunction:
         self._unhealthy_until: list[float] = [0.0] * len(self._primaries)
         # primary 별 연속 실패 횟수(성공하면 0). 건너뜀 간격 계산에 쓴다.
         self._failures: list[int] = [0] * len(self._primaries)
+        # primary 별로 지금까지 센 실패의 수. 성공해도 줄지 않는다. 함께 기다린 요청들의 실패를 가린다(#1254).
+        self._outages: list[int] = [0] * len(self._primaries)
         # primary 별 마지막 실패가 응답의 거부였으면 그 문장(#1233). 그 밖에는 빈 글이다. 폴백까지 온 호출만 읽고,
         # 그때 모든 primary 의 마지막 시도는 실패다. 그래서 성공이 지우지 않는다. 지우면 함께 도는 호출이 까닭을 잃는다.
         self._refused: list[str] = [""] * len(self._primaries)
@@ -310,50 +335,18 @@ class ResilientEmbeddingFunction:
         if not input:
             return [], False
 
-        count = len(self._primaries)
-        t0 = self._clock()
+        skipped: list[int] = []
+        turns = self._turns(skipped)
+        ask = self._ask_together if _is_question.get() and len(self._primaries) > 1 else self._ask_in_turn
+        out = ask(input, turns)
+        first_skipped = skipped[0] if skipped else None
         with self._state_lock:
-            start = self._resume
-        attempted = False
-        first_skipped: int | None = None
-        for k in range(count):
-            i = (start + k) % count
-            ef = self._primaries[i]
-            if not self._is_healthy(i):
-                continue
-            if (
-                attempted
-                and self._attempt_budget is not None
-                and self._clock() - t0 >= self._attempt_budget
-                and self._is_retry_target(i)
-            ):
-                if first_skipped is None:
-                    first_skipped = i
-                continue
-            attempted = True
-            try:
-                out = ef(input)
-            except Exception as exc:
-                logger.warning(
-                    "임베딩 primary 실패 (%s): %s → 다음 엔드포인트 시도",
-                    _label(i),
-                    _failure_summary(exc),
-                )
-                for usage in self._usages:
-                    usage.primary_failed()
-                self._mark_unhealthy(i, str(exc) if isinstance(exc, EmbeddingAnswerError) else "")
-                continue
+            # 건너뛴 재시도 대상이 있으면 성공해도 그 차례를 남긴다.
+            self._resume = 0 if first_skipped is None else first_skipped
+        if out is not None:
             for usage in self._usages:
                 usage.primary_succeeded()
-            with self._state_lock:
-                self._failures[i] = 0
-                self._unhealthy_until[i] = 0.0
-                # 건너뛴 재시도 대상이 있으면 성공해도 그 차례를 남긴다.
-                self._resume = 0 if first_skipped is None else first_skipped
             return out, False
-
-        with self._state_lock:
-            self._resume = 0 if first_skipped is None else first_skipped
 
         # 모든 primary 가 unhealthy 이거나 실패 → fallback 경로
         if first_skipped is not None:
@@ -380,6 +373,94 @@ class ResilientEmbeddingFunction:
         for usage in self._usages:
             usage.fallback_succeeded()
         return out, True
+
+    def _turns(self, skipped: list[int]) -> Iterator[int]:
+        """시도할 primary 의 번호를 차례로 낸다. 건너뜀 기한과 예산은 그 차례가 왔을 때 본다. 예산에 걸려 건너뛴
+        번호는 ``skipped`` 에 적는다."""
+        count = len(self._primaries)
+        t0 = self._clock()
+        with self._state_lock:
+            start = self._resume
+        attempted = False
+        for k in range(count):
+            i = (start + k) % count
+            if not self._is_healthy(i):
+                continue
+            if (
+                attempted
+                and self._attempt_budget is not None
+                and self._clock() - t0 >= self._attempt_budget
+                and self._is_retry_target(i)
+            ):
+                skipped.append(i)
+                continue
+            attempted = True
+            yield i
+
+    def _try(self, index: int, input: list[str]) -> list[list[float]] | None:
+        """primary 하나를 부른다. 실패하면 기록하고 건너뛰게 한 뒤 None 이다."""
+        with self._state_lock:
+            outage = self._outages[index]
+        try:
+            out = self._primaries[index](input)
+        except Exception as exc:
+            logger.warning(
+                "임베딩 primary 실패 (%s): %s → 다음 엔드포인트 시도",
+                _label(index),
+                _failure_summary(exc),
+            )
+            for usage in self._usages:
+                usage.primary_failed()
+            self._mark_unhealthy(index, str(exc) if isinstance(exc, EmbeddingAnswerError) else "", outage)
+            return None
+        with self._state_lock:
+            self._failures[index] = 0
+            self._unhealthy_until[index] = 0.0
+        return out
+
+    def _ask_in_turn(self, input: list[str], turns: Iterator[int]) -> list[list[float]] | None:
+        for i in turns:
+            if (out := self._try(i, input)) is not None:
+                return out
+        return None
+
+    def _ask_together(self, input: list[str], turns: Iterator[int]) -> list[list[float]] | None:
+        """질문을 묻고, 답이 늦으면 다음 primary 에도 물어 먼저 온 답을 쓴다(#1254).
+
+        기다리는 요청이 모두 실패하면 바로 다음으로 간다. 늦게 온 답은 버린다. 성공이면 그 서버의 실패 기록만 지우고
+        사용 집계에 넣지 않으며, 예외이면 다른 실패와 같이 센다. 요청은 취소하지 않는다. 그 요청이 서버의 모델을
+        올려 다음 질의가 빨라진다. 스레드는 프로세스의 끝을 막지 않게 데몬이다.
+        """
+        answers: queue.SimpleQueue[list[list[float]] | BaseException | None] = queue.SimpleQueue()
+
+        def ask(index: int) -> None:
+            try:
+                answers.put(self._try(index, input))
+            except BaseException as exc:  # noqa: BLE001 -- 취소처럼 실패로 세지 않는 예외다. 부른 스레드가 올린다.
+                answers.put(exc)
+
+        def take(timeout: float | None = None) -> list[list[float]] | None:
+            out = answers.get(timeout=timeout)
+            if isinstance(out, BaseException):
+                raise out
+            return out
+
+        waiting = 0
+        for i in turns:
+            try:
+                threading.Thread(target=ask, args=(i,), name="embedding-primary", daemon=True).start()
+            except RuntimeError:  # 스레드를 더 만들 수 없다. 여기서 묻는다.
+                ask(i)
+            waiting += 1
+            with suppress(queue.Empty):
+                while waiting:
+                    if (out := take(_ASK_NEXT_AFTER)) is not None:
+                        return out
+                    waiting -= 1
+        for _ in range(waiting):
+            if (out := take()) is not None:
+                return out
+        return None
 
     @property
     def fallback_calls(self) -> int:
@@ -438,12 +519,18 @@ class ResilientEmbeddingFunction:
                 and self._clock() < self._unhealthy_until[index] + _FAILURE_MEMORY_SECONDS
             )
 
-    def _mark_unhealthy(self, index: int, refused: str) -> None:
+    def _mark_unhealthy(self, index: int, refused: str, outage: int) -> None:
         """연속 실패 횟수를 올리고 건너뜀 기한을 정한다. 간격은 health_ttl 에서
         시작해 실패마다 두 배가 되며 max(max_backoff, health_ttl) 에서 멈춘다.
-        지수는 20 에서 자른다(큰 횟수에서 부동소수 넘침 방지)."""
+        지수는 20 에서 자른다(큰 횟수에서 부동소수 넘침 방지).
+
+        ``outage`` 는 요청을 보낼 때 읽은 ``_outages`` 다. 그 뒤에 다른 요청의 실패를 이미 셌으면 다시 세지 않는다. 서버가
+        멈추면 질문 여럿이 그 답을 함께 기다리다 차례로 실패한다. 장애는 하나다(#1254)."""
         with self._state_lock:
             self._refused[index] = refused
+            if outage != self._outages[index]:
+                return
+            self._outages[index] += 1
             self._failures[index] += 1
             failures = self._failures[index]
             cap = max(self._max_backoff, self._health_ttl)

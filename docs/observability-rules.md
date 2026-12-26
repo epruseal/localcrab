@@ -49,7 +49,7 @@ tool_call id=12 at=2026-01-01T00:00:00Z tool=ontology_query seconds=1.234 status
 - `tool`은 등록된 도구 이름이다. 등록되지 않은 이름은 외부 입력이므로 `unknown`으로 적는다. REST의 질의는 `rest.query`다.
 - `status`는 다섯이다. `ok`, 도구가 `error`를 답한 `tool_error`, 도구 함수에 닿기 전에 거부한 `rejected`(모르는 도구, 인자 거부), 서버의 정지로 `write.lock`을 기다리다 그만둔 쓰기와 멈춤 신호인 `cancelled`, 그 밖의 예외인 `exception`이다. REST에서는 500 앞의 상태 코드가 `rejected`이고 그 뒤가 `tool_error`다. 일부만 저장한 적재는 `error`가 없으므로 `ok`다.
 - `results`는 답의 `results`, `nodes`, `edges`, `packs` 가운데 처음 나온 목록의 길이다. 목록이 없으면 `-`다. `warnings`는 답의 `warnings` 목록의 길이다.
-- `phases`는 검색 trace의 단계 이름마다 시간의 합과 횟수다. 바깥 단계는 안쪽 단계를 품으므로 합이 `seconds`보다 클 수 있다. `query.vector:0.410x2`는 벡터 검색이 두 번 돌아 모두 0.41초를 썼다는 뜻이다. 단계가 없거나 하나라도 재지 못했으면 `-`다.
+- `phases`는 검색 trace의 단계 이름마다 시간의 합과 횟수다. 바깥 단계는 안쪽 단계를 품으므로 합이 `seconds`보다 클 수 있다. `query.vector:0.410x2`는 벡터 검색이 두 번 돌아 모두 0.41초를 썼다는 뜻이다. 질문의 임베딩은 `query.bm25`와 `query.fts`가 도는 동안 다른 스레드에서 먼저 시작하므로(#1254), `query.vector`는 임베딩의 온 시간이 아니라 그 두 단계 뒤에 남은 기다림만 담는다. 단계가 없거나 하나라도 재지 못했으면 `-`다.
 
 질의, 팩 이름, 노드 id, 사용자, 인자와 예외 문장은 적지 않는다. 기록 실패는 답과 예외, 취소를 바꾸지 않는다. 줄은 서버의 기존 기록에 섞이고 따로 모으거나 지우지 않는다.
 

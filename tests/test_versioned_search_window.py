@@ -305,6 +305,27 @@ def test_epoch_change_between_resolution_and_legs_fails_the_whole_call(env):
     assert "results" not in resp
 
 
+def test_epoch_change_before_a_failed_vector_search_fails_the_whole_call(env):
+    """낱말 검색이 먼저 읽고(#1254), 그 뒤에 기록선이 바뀌고, 의미 검색은 임베딩이 없어 아무것도 읽지 못한다."""
+    seed(env)
+    env.seed_source("doc:kappa", "kappa plain words", node_id="plain:kappa")
+    real, env.vec._ef = env.hybrid._vector_search, _no_embedding
+    before = env.query("kappa", limit=5)
+    assert [r["node_id"] for r in before["results"]] == ["plain:kappa"]
+
+    def inject(*a, **k):
+        rotate(env)
+        return real(*a, **k)
+
+    env.hybrid._vector_search = inject
+    resp = env.query("kappa", limit=5)
+    assert resp == {"error": "epoch_mismatch", "detail": resp["detail"]}
+
+
+def _no_embedding(texts):
+    raise RuntimeError("no embedding server")
+
+
 def test_epoch_change_during_the_first_search_fails_the_whole_call(env):
     seed(env)
     real = env.docs.node_bm25_search
