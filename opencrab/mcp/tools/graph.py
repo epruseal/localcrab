@@ -966,6 +966,9 @@ def _basis_missing(edge: dict[str, Any]) -> list[str]:
     },
     details=(
         "List edges, optionally filtered by pack_id. "
+        "The filter keeps the edges that belong to the pack: the edge's own pack_id, or the pack of its "
+        "source node when it has none. An end of the edge can be in another readable pack: see "
+        "source_props.pack_id and target_props.pack_id (#1297). "
         "Useful for inspecting graph relationships after ingest. "
         "Edges are ordered by source id, relation and target id. total is the number of "
         "returned edges; truncated is true when more edges exist. "
@@ -991,6 +994,10 @@ def ontology_list_edges(
     of the endpoints' ``pack_id``/``source`` or the edge's own ``pack_id``
     matches. A caller can write ``source``, so that match is not an access
     decision.
+
+    #1297: the whole readable scope decides which edges the caller may see. The named
+    packs only choose among them. If they were the scope, an edge to a node of another
+    readable pack would be missing without a word.
 
     #995: one edge more than ``limit`` is read, so ``truncated`` needs no count of
     all edges. It is decided before the rows that do not decode are removed, so it
@@ -1020,7 +1027,8 @@ def ontology_list_edges(
     # is a wiring defect and must surface as one, so AttributeError is
     # re-raised rather than folded into the operational-error branch below.
     try:
-        rows = graph.export_edges_scoped(effective, limit=limit + 1)
+        named = bool(pack_id) or pack_family is not None
+        rows = graph.export_edges_scoped(sorted(scope), limit=limit + 1, owner_packs=effective if named else None)
         edges, decode_errors = _drop_decode_errors(rows[:limit])
         hidden = ("source_props", "target_props", "rel_props")
         edges = [

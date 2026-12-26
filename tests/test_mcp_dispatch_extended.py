@@ -543,9 +543,7 @@ class TestOntologyListEdgesWideShapeContract:
             "source_props", "source_labels", "target_props", "target_labels",
             "rel_props", "relation",
         }
-        # #147: ontology_list_edges now forwards the narrowed effective
-        # scope (a concrete list) positionally, not pack_id= by keyword —
-        # the backend owns the a/b/r x pack_id filter
-        # widening, not this dispatch function.
+        # #147, #1297: the readable scope is the first argument. The named pack
+        # only chooses the edges that belong to it.
         # #995: one more than the default limit, to tell whether more edges exist.
-        graph.export_edges_scoped.assert_called_once_with(["pack-a"], limit=201)
+        graph.export_edges_scoped.assert_called_once_with(["pack-a"], limit=201, owner_packs=["pack-a"])

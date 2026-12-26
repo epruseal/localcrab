@@ -110,10 +110,10 @@ def _related(rows: list[dict]) -> list[tuple]:
 
 def _use_route(monkeypatch, route: str) -> None:
     """Make a small store take the route that a large one takes."""
+    monkeypatch.setattr(base, "_LEAST_ID_PAGE", 3)
     if route == "one_statement_size":
         return
     monkeypatch.setattr(base, "_SMALL_SCOPE", 0)
-    monkeypatch.setattr(base, "_LEAST_ID_PAGE", 3)
     monkeypatch.setattr(base, "_WALK_ROWS", 10_000 if route == "walk" else 2)
 
 
@@ -131,8 +131,10 @@ def _want_nodes(nodes, packs, space=None):
     return sorted(i for i, p, s in nodes if p in packs and not i.startswith("vrev:") and space in (None, s))
 
 
-def _want_edges(nodes, edges, packs, revisions=False):
+def _want_edges(nodes, edges, packs, revisions=False, owners=None):
     pack = {i: p for i, p, _s in nodes}
+    if owners is not None:
+        edges = [e for e in edges if (e[3] or pack[e[0]]) in owners]
     return sorted(
         (a, r, b) for a, r, b, p in edges
         if pack[a] in packs and pack[b] in packs and (p is None or p in packs)
@@ -144,6 +146,9 @@ class TestOrder:
     @pytest.mark.parametrize("route", ROUTES)
     def test_lists_match_the_oracle(self, store, monkeypatch, route):
         _use_route(monkeypatch, route)
+        if store._dialect.name == "sqlite":
+            # The first write of the store API makes it, and _seed does not use that API.
+            store._ensure_edge_pack_index(store._conn)
         rng = random.Random(995)
         for _round in range(12):
             _raw(store, f"DELETE FROM {store._table('graph_edges')}")
@@ -160,6 +165,11 @@ class TestOrder:
                     assert _edge_keys(store.export_edges_scoped(packs, limit)) == keys[:limit]
                     keys = _want_edges(nodes, edges, packs, revisions=True)
                     assert _edge_keys(store.export_edges_scoped(packs, limit, include_revisions=True)) == keys[:limit]
+                    for owners in (["p"], ["r", "q"], ["none"], []):  # #1297
+                        for revisions in (False, True):
+                            got = store.export_edges_scoped(packs, limit, include_revisions=revisions, owner_packs=owners)
+                            keys = _want_edges(nodes, edges, packs, revisions, owners)
+                            assert _edge_keys(got) == keys[:limit]
 
     def test_relation_lookups_match_the_oracle(self, store):
         rng = random.Random(994)
@@ -307,6 +317,28 @@ class TestDamagedAndOldRows:
         assert _edge_keys(rows) == [("n0", "r", "n1"), ("n2", "r", "n3")]
         assert [r.get("property_decode_error", False) for r in rows] == [True, False]
         assert not any("ORDER BY e.from_id" in sql for sql, _params, _rows in ran)
+        # The source ids of a pack's edges come from the missing index (#1297).
+        owned = local.export_edges_scoped(["p"], 5, owner_packs=["p"])
+        assert _edge_keys(owned) == [("n0", "r", "n1"), ("n2", "r", "n3")]
+        assert any("ORDER BY e.from_id" in sql for sql, _params, _rows in ran)
+
+    @pytest.mark.parametrize("limit", [2**63 - 1, 2**63])
+    def test_the_largest_limit_reads_all_edges_without_the_pack_index(self, store, limit):
+        """#1297: the tool asks for one edge more than its limit, and SQL has no such integer."""
+        _seed(store, [("a", "p", "s"), ("b", "p", "s")], [("a", "r", "b", "p")])
+        for owners in (None, ["p"]):
+            assert _edge_keys(store.export_edges_scoped(["p"], limit, owner_packs=owners)) == [("a", "r", "b")]
+
+    def test_an_edge_with_a_false_pack_belongs_to_the_pack_of_its_source(self, store):
+        """#1297: the scope rule reads such a value as no pack."""
+        _seed(store, [("a", "p", "s"), ("b", "q", "s")],
+              [("a", f"r{i}", "b", pack) for i, pack in enumerate(["", 0, False, "q", "p"])])
+
+        def listed(*owners):
+            return [k[1] for k in _edge_keys(store.export_edges_scoped(["p", "q"], 9, owner_packs=list(owners)))]
+
+        assert (listed("p"), listed("q")) == (["r0", "r1", "r2", "r4"], ["r3"])
+        assert (listed(""), listed("0"), listed("false")) == ([], [], [])
 
 
 def _spy(store, monkeypatch) -> list:
@@ -364,6 +396,30 @@ class TestCost:
         local.export_nodes_scoped(["late"], 5)
         bounds = [params["after"] for sql, params, _rows in ran if "LIMIT :size" in sql]
         assert bounds == [f"a{10 * page - 1:04d}"]
+
+    @pytest.mark.parametrize("small", [True, False])
+    def test_the_edges_of_one_pack_are_found_from_indexes(self, local, monkeypatch, small):
+        """#1297: the pack is a small part of the readable scope. Its own edges also start
+        at nodes of another pack, and those nodes are not on the first page."""
+        monkeypatch.setattr(base, "_SMALL_SCOPE", 500 if small else 0)
+        self._wide(local)
+        _seed(local, [(f"y{i}", "tiny", "s") for i in range(3)],
+              [("y0", "r", "a0000", "tiny"), ("y1", "r", "y2", None), ("z1400", "r", "y0", "tiny")])
+        local._ensure_edge_pack_index(local._conn)
+        ran = _spy(local, monkeypatch)
+
+        readable = ["early", "late", "tiny"]
+        rows = local.export_edges_scoped(readable, 5, owner_packs=["tiny"])
+
+        assert _edge_keys(rows) == [("y0", "r", "a0000"), ("y1", "r", "y2"), ("z1400", "r", "y0")]
+        assert max(len(found) for sql, _params, found in ran if "e.properties" in sql) <= 5
+        assert any("DISTINCT from_id" in sql for sql, _params, _rows in ran) is not small
+        for sql, params, _rows in ran:
+            for row in local._conn.execute("EXPLAIN QUERY PLAN " + sql, params):
+                step = row[3]
+                assert "INDEX" in step or not step.startswith(("SCAN graph_", "SCAN e", "SCAN a", "SCAN b")), step
+                # The walk follows the source index, so it can stop when a page is full.
+                assert "DISTINCT from_id" not in sql or "TEMP B-TREE" not in step, step
 
     def test_a_small_scope_does_not_walk_the_table(self, local, monkeypatch):
         self._wide(local)

@@ -72,6 +72,9 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "export_edges_scoped"): (
         "exclude", "ontology_list_edges, REST graph view, fork read-back, pack export",
     ),
+    ("opencrab/stores/_sql_graph_base.py", "_edge_source_ids"): (
+        "exclude", "candidate sources of ontology_list_edges with a pack (#1297)",
+    ),
     ("opencrab/stores/_sql_graph_base.py", "count_exported_edges_scoped"): (
         "exclude", "edge count with the export_edges_scoped predicate",
     ),

@@ -524,17 +524,18 @@ def test_a_family_lists_the_nodes_of_its_members(world):
     assert both["pack_id_filter"] == "other"
 
 
-def test_a_family_lists_the_edges_between_its_members(world):
+def test_a_family_lists_the_edges_of_its_members(world):
     _edges(world)
-    whole = world.graph.export_edges_scoped(MEMBERS, limit=100)
-    assert len(whole) == len(MEMBERS) ** 2
+    readable = [*MEMBERS, *OTHERS]
+    whole = world.graph.export_edges_scoped(readable, limit=100, owner_packs=MEMBERS)
+    assert len(whole) == len(MEMBERS) * len(readable)  # to other packs too, but not to the pack of Bob (#1297)
     for limit in (1, 4, len(whole) - 1, len(whole), 100):
         answer = world.call("ontology_list_edges", pack_family=FAMILY, limit=limit)
         assert answer["edges"] == whole[:limit], limit
         assert answer.get("truncated", False) == (limit < len(whole)), limit
         assert answer["pack_family_filter"] == FAMILY and "warnings" not in answer
     joined = world.call("ontology_list_edges", pack_family=FAMILY, pack_id="other", limit=100)
-    assert joined["edges"] == world.graph.export_edges_scoped([*MEMBERS, "other"], limit=100)
+    assert joined["edges"] == world.graph.export_edges_scoped(readable, limit=100, owner_packs=[*MEMBERS, "other"])
 
 
 def test_an_empty_family_never_reads_the_whole_scope(world):
@@ -550,7 +551,7 @@ def test_an_empty_family_never_reads_the_whole_scope(world):
         assert answers[0] == answers[1]
         # The named pack is still read.
         named = world.call(name, pack_family=absent, pack_id="other")
-        assert named["total"] == 1 and named["warnings"] == empty
+        assert named[key] == world.call(name, pack_id="other")[key] != [] and named["warnings"] == empty
         outside = world.call(name, pack_family=FAMILY, pack_id=unreadable)
         assert outside["warnings"] == ["one or more requested pack_ids are unavailable"]
         assert outside["total"] == world.call(name, pack_family=FAMILY)["total"]
