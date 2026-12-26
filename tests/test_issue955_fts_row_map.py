@@ -638,7 +638,7 @@ def test_an_early_search_with_the_newer_snapshot_puts_its_map(store, path):
         conn.execute("BEGIN")
         now = changes.position(conn)
         cache.bind(now, 0).row_map(conn, PACK_EXPR, frank._whole_totals(conn, committed=True))
-    assert cache._map.token == now and cache._map.stamp == 0
+    assert cache._map.token == now
     assert _counts(store) == (1, 1)
 
 

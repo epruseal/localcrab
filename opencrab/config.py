@@ -444,7 +444,8 @@ class Settings(BaseSettings):
     # timeout of the service manager (systemd: TimeoutStopSec, 90 seconds by default).
     mcp_http_shutdown_timeout: float = Field(default=70.0, gt=0, allow_inf_nan=False, alias="MCP_HTTP_SHUTDOWN_TIMEOUT")
     # #959: `serve --transport http` loads the search caches in the background when it
-    # starts, so that the first query does not wait for them. 0 turns it off.
+    # starts, so that the first query does not wait for them. It builds the cache of the
+    # source search again after many sources changed (#1253). 0 turns both off.
     warm_start: bool = Field(default=True, alias="OPENCRAB_WARM_START")
     # #136: dual-era protocol gates. MCP_PROTOCOL_VERSIONS restricts the
     # built-in supported set (comma-separated; subset only -- an unknown

@@ -61,7 +61,7 @@ from tests.test_issue959_warm_start import (  # noqa: F401 -- fixtures
     builds,
 )
 
-_AGAIN = "MCP warm start: sources built again in"
+_AGAIN = "MCP warm start: sources up to date in"
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +176,50 @@ def test_a_look_and_a_build_hold_no_snapshot_afterwards(docs, path, monkeypatch)
     finally:
         go.set()
         thread.join(_WAIT)
+
+
+def test_a_later_search_of_an_older_snapshot_does_not_replace_the_new_map(docs, path, monkeypatch):
+    """뒤 작업이 먼저 시작했지만 스냅숏은 나중에 잡았다. 그 사이에 시작한 질의는 옛 스냅숏을 오래 쥔다."""
+    monkeypatch.setattr(frank, "REPAIR_FLOOR", 5)
+    opener, totals = docs._fts_cache_opener, frank._whole_totals
+    warm_began, warm_go, query_pinned, query_go = (threading.Event() for _ in range(4))
+
+    def open_later(conn):
+        found = opener(conn)
+        if threading.current_thread() is warm:
+            warm_began.set()
+            assert warm_go.wait(_WAIT)
+        return found
+
+    def hold(conn, **kw):
+        found = totals(conn, **kw)
+        if threading.current_thread() is query:
+            query_pinned.set()
+            assert query_go.wait(_WAIT)
+        return found
+
+    monkeypatch.setattr(docs, "_fts_cache_opener", open_later)
+    monkeypatch.setattr(frank, "_whole_totals", hold)
+    hits = []
+    warm = threading.Thread(target=docs.warm)
+    query = threading.Thread(target=lambda: hits.append(docs.keyword_search("alpha", pack_ids=["p"], limit=500)))
+    _fill(docs, 1)  # 질의의 스냅숏도 첫 지도와 다르다.
+    warm.start()
+    assert warm_began.wait(_WAIT)
+    query.start()
+    assert query_pinned.wait(_WAIT)
+    _other_process_writes(path, 20)
+    warm_go.set()
+    warm.join(_WAIT)
+    built = docs._fts_scope_cache._map
+    query_go.set()
+    query.join(_WAIT)
+    assert len(hits[0]) == 20  # 늦은 질의는 자기 스냅숏의 답을 낸다.
+    assert docs._fts_scope_cache._map is built
+    assert docs.row_map_behind() is None
+    before = _counts(docs)
+    assert len(docs.keyword_search("alpha", pack_ids=["p"], limit=500)) == 40
+    assert _counts(docs) == before
 
 
 def test_a_store_without_a_map_or_a_log(docs, path, monkeypatch):
@@ -350,11 +394,11 @@ def test_stores_that_did_not_open_are_tried_again(monkeypatch, quick, caplog):
     assert "a lock file path" not in caplog.text
 
 
-def test_a_store_without_a_row_map_ends_the_thread(monkeypatch, quick):
-    monkeypatch.setattr(tools_mod, "_context", {"docs": SimpleNamespace(warm=lambda: pytest.fail("warm"))})
-    cancel = _Cancel(5)
-    _follow(cancel)
-    assert len(cancel.pauses) == 1 and not http_mod._running
+def test_a_warm_that_has_nothing_to_do_is_not_logged(monkeypatch, quick, caplog):
+    _fake_docs(monkeypatch, lambda: 7, lambda: False)
+    with caplog.at_level(logging.INFO):
+        _follow(_Cancel(4))
+    assert _AGAIN not in caplog.text
 
 
 def test_the_postgresql_store_has_no_row_map():
@@ -382,6 +426,24 @@ def test_only_the_sqlite_side_of_a_mixed_deployment_is_warmed(app_scope, monkeyp
         _serve_once(app_scope, lambda: _until(lambda: seen.count("look") > 2, "some looks"))
         assert seen.count("warm") == 1
     _until(lambda: not _warm_threads(), "the end of the thread")
+
+
+def test_a_postgresql_source_store_is_opened_early_only_once(app_scope, monkeypatch, quick):  # noqa: F811
+    """시작의 열기가 실패해도 되풀이하지 않는다. 되풀이하면 PostgreSQL 저장소의 초기화도 되풀이된다."""
+    calls = []
+
+    def refused(*, early):
+        calls.append(early)
+        raise TimeoutError
+
+    monkeypatch.setenv("STORAGE_MODE", "pg")
+    monkeypatch.setenv("VECTOR_BACKEND", "sqlite-vec")
+    get_settings.cache_clear()
+    monkeypatch.setattr(tools_mod, "_get_context", refused)
+    monkeypatch.setattr(tools_mod, "close_context", lambda timeout: None)
+    monkeypatch.setattr(http_mod, "WARM_BUSY_SECONDS", 0.01)
+    _serve_once(app_scope, lambda: _until(lambda: calls and not _warm_threads(), "the end of the thread"))
+    assert calls == [True]
 
 
 def test_no_look_starts_after_the_stop(monkeypatch, quick):
@@ -515,9 +577,10 @@ def test_the_first_query_after_a_load_builds_no_row_map(app, builds):  # noqa: F
         server.load(20)
         _until(lambda: server.docs.row_map_behind() is None, "the row map of the new sources")
         # ``builds``는 캐시를 거치지 않는 구축도 센다.
-        before = _counts(server.docs), builds.count
+        # 적재 도중에 만들었으면 남은 몇 행은 질의가 고친다. 처음부터 만들지는 않는다.
+        before = _counts(server.docs)[0], builds.count
         got = server.call("ontology_query", question="alpha late7")
-        assert (_counts(server.docs), builds.count) == before
+        assert (_counts(server.docs)[0], builds.count) == before
         assert "alpha late7" in _sources(got)
         server.docs._fts_scope_cache.clear()
         assert _sources(server.call("ontology_query", question="alpha late7")) == _sources(got)
@@ -639,9 +702,17 @@ def test_a_stop_closes_the_stores_under_a_pause_and_not_under_a_build(
 
 
 _QUICK_SERVER = """
-import sys
+import sys, threading
 from opencrab.mcp import http_app
+from opencrab.stores import _source_fts_rank as frank
 http_app.WARM_CHECK_SECONDS = 0.05
+real = frank._all_rows
+
+def all_rows(*args):
+    print("row map built by", threading.current_thread().name, flush=True)
+    return real(*args)
+
+frank._all_rows = all_rows
 from opencrab.cli import main
 main(sys.argv[1:])
 """
@@ -661,6 +732,11 @@ def test_the_real_server_follows_another_process_and_closes(serve):  # noqa: F81
     before = server.text().count(_AGAIN)
     _other_process_writes(server.data / "doc_store.db", frank.REPAIR_FLOOR + 20, "p1253")
     server.until(lambda: server.text().count(_AGAIN) > before, "the build after the load")
+    built = [line for line in server.text().splitlines() if line.startswith("row map built by")]
+    assert built[-1] == "row map built by mcp-warm"
     assert "alpha late70" in call("ontology_query", question="alpha late70")
+    others = [line for line in server.text().splitlines()
+              if line.startswith("row map built by") and not line.endswith("mcp-warm")]
+    assert others == [line for line in built if not line.endswith("mcp-warm")]
     server.stop()
     assert _CLOSED in server.text()

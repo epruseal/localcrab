@@ -1319,7 +1319,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 return None
             position = _changes.position(conn)
             if position is not None:
-                return cache.bind(position, stamp)
+                return cache.bind(position, stamp, token_source.read()[1])
             return cache.bind(pre, stamp) if token_source() == pre else None
 
         return open_cache

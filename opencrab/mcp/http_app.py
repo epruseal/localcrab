@@ -538,7 +538,8 @@ def _start_warm() -> Callable[[], None]:
         finally:
             with _RUNNING_LOCK:
                 del _running[key]
-        _follow_sources(cancelled.wait, stopped)
+        if cfg.is_local:  # The source store of PostgreSQL has no row map.
+            _follow_sources(cancelled.wait, stopped)
 
     with _RUNNING_LOCK:
         _running[key] = ("warm start", time.monotonic())
@@ -635,15 +636,11 @@ def _follow_sources(pause: Callable[[float], bool], stopped: Callable[[], bool])
                 if not _warm_stores(stopped):
                     seconds = WARM_BUSY_SECONDS
                 continue
-            docs = ctx["docs"]
-            behind = getattr(docs, "row_map_behind", None)
-            if behind is None:  # PostgreSQL has no row map
-                return
-            why = times.due(behind(), time.monotonic())
-            if why and not stopped():
-                started = time.monotonic()
-                docs.warm()
-                logger.info("MCP warm start: sources built again in %.1fs (%s)", time.monotonic() - started, why)
+            docs, started = ctx["docs"], time.monotonic()
+            why = times.due(docs.row_map_behind(), started)
+            # A query can build the map first. ``warm`` then waits for it and finds it.
+            if why and not stopped() and docs.warm():
+                logger.info("MCP warm start: sources up to date in %.1fs (%s)", time.monotonic() - started, why)
         except Exception as exc:  # noqa: BLE001 -- the next query does the same work and reports it
             logger.warning("MCP warm start: sources failed: %s", db_errors.safe_error_text(exc))
             seconds = WARM_BUSY_SECONDS

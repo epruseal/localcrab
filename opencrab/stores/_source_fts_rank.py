@@ -141,14 +141,14 @@ class RowMap:
     ``token`` is the change log position or the ``data_version`` token of that
     snapshot. ``drift`` is the row count and the token total of the FTS5 averages
     record minus those of ``rows``. It is (0, 0) unless the index is damaged.
-    ``stamp`` is the number of ``bind``: a search that began later has a larger one.
+    ``pinned`` is a number of the token source from after the snapshot was taken.
     """
 
     pack_expr: str
     token: Hashable
     rows: ScopeRows
     drift: tuple[int, int]
-    stamp: int = 0
+    pinned: int = 0
 
 
 @dataclass(frozen=True)
@@ -218,7 +218,8 @@ class ScopeCache:
         # Totals over the life of the cache, without the phrases. Tests read them.
         self.counts = {"hits": 0, "stores": 0, "builds": 0, "repairs": 0}
 
-    def bind(self, token: Hashable | None, stamp: int) -> _Bound | None:
+    def bind(self, token: Hashable | None, stamp: int, pinned: int = 0) -> _Bound | None:
+        """``stamp`` is a number of the token source from before the snapshot, ``pinned`` one from after it."""
         if token is None:
             return None
         with self._lock:
@@ -228,7 +229,7 @@ class ScopeCache:
                     return None
                 self._token, self._stamp = token, stamp
                 self._drop_entries()
-        return _Bound(self, token, stamp)
+        return _Bound(self, token, stamp, pinned)
 
     def clear(self) -> None:
         """Drop every value. The next query builds them again."""
@@ -246,15 +247,16 @@ class ScopeCache:
             found = self._map
             return found if found is not None and found.pack_expr == pack_expr else None
 
-    def _put_map(self, new: RowMap, *, repaired: bool) -> None:
+    def _put_map(self, new: RowMap, *, began: int, repaired: bool) -> None:
         with self._lock:
             old = self._map
             if isinstance(new.token, _changes.Position):
                 # A map carries its own position, so an older one is not wrong. But the next
                 # search then repairs it or builds again. So a slow search does not replace the
-                # map of a later one (#1253). The position alone does not decide: when the log
-                # starts again at a small seq, it would refuse every new map.
-                if (old is not None and isinstance(old.token, _changes.Position) and old.stamp > new.stamp
+                # map of a newer snapshot (#1253). The position alone does not decide: when the
+                # log starts again at a small seq, it would refuse every new map. A search that
+                # began after the snapshot of ``old`` has a newer one, whatever its position is.
+                if (old is not None and isinstance(old.token, _changes.Position) and old.pinned > began
                         and (old.token.schema_version, old.token.seq) > (new.token.schema_version, new.token.seq)):
                     return
             elif new.token != self._token:
@@ -303,10 +305,11 @@ class ScopeCache:
 class _Bound:
     """A cache bound to one confirmed version token."""
 
-    def __init__(self, cache: ScopeCache, token: Hashable, stamp: int) -> None:
+    def __init__(self, cache: ScopeCache, token: Hashable, began: int, pinned: int) -> None:
         self._cache = cache
         self._token = token
-        self._stamp = stamp
+        self._began = began
+        self._pinned = pinned
 
     def get(self, key: tuple) -> Any:
         return self._cache._get(self._token, key)
@@ -339,8 +342,8 @@ class _Bound:
             repaired = rows is not None and _drift(whole, rows) == known.drift
             if not repaired:
                 rows = _all_rows(conn, pack_expr)
-            self._cache._put_map(RowMap(pack_expr, self._token, rows, _drift(whole, rows), self._stamp),
-                                 repaired=repaired)
+            self._cache._put_map(RowMap(pack_expr, self._token, rows, _drift(whole, rows), self._pinned),
+                                 began=self._began, repaired=repaired)
             return rows
 
 
