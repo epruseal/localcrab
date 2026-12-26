@@ -26,6 +26,7 @@ from apps.api import main as api
 from opencrab.auth import bootstrap_local_user
 from opencrab.config import get_settings
 from opencrab.mcp import http_app as http_mod
+from opencrab.observability import auth_log
 from opencrab.stores.sql_store import SQLStore
 from tests.test_mcp_auth_unavailable import (
     _busy_error,
@@ -77,7 +78,7 @@ def env(tmp_path, monkeypatch):
         impact=MagicMock(),
     )
     monkeypatch.setattr(api.app.state, "context", ctx, raising=False)
-    monkeypatch.setattr(api, "_UNAVAILABLE_LOGGED", {}, raising=False)
+    monkeypatch.setattr(api._AUTH_LOG, "seen", {})
     try:
         yield _Env(sql, tmp_path / "opencrab.db", secret)
     finally:
@@ -306,7 +307,7 @@ def test_log_limit_is_per_reason_and_expires(env, monkeypatch, caplog):
     from types import SimpleNamespace
 
     clock = [1000.0]
-    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(auth_log, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     def lines() -> list[str]:
         return [
@@ -323,7 +324,7 @@ def test_log_limit_is_per_reason_and_expires(env, monkeypatch, caplog):
         _manifest(env, env.headers)  # same reason inside the interval: not logged
         assert len(lines()) == 2
 
-        clock[0] += api._UNAVAILABLE_LOG_INTERVAL + 0.5
+        clock[0] += auth_log.UNAVAILABLE_INTERVAL + 0.5
         _manifest(env, env.headers)  # interval over: logged again
     assert len(lines()) == 3
     assert "store-unavailable" in lines()[-1]
@@ -338,16 +339,16 @@ def test_log_limit_reads_the_clock_and_logs_inside_its_lock(env, monkeypatch):
     held_at_log: list[bool] = []
 
     def clock() -> float:
-        held_at_clock.append(api._UNAVAILABLE_LOG_LOCK.locked())
+        held_at_clock.append(api._AUTH_LOG._lock.locked())
         return 1000.0
 
     class _Probe(logging.Handler):
         def emit(self, record: logging.LogRecord) -> None:
-            held_at_log.append(api._UNAVAILABLE_LOG_LOCK.locked())
+            held_at_log.append(api._AUTH_LOG._lock.locked())
 
     probe = _Probe(level=logging.WARNING)
     logger = logging.getLogger("opencrab.api")
-    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(auth_log, "time", SimpleNamespace(monotonic=clock))
     monkeypatch.setattr(auth_mod, "verify_token", _raiser(_busy_error()))
     logger.addHandler(probe)
     try:

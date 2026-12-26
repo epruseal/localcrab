@@ -5,7 +5,8 @@ PostgreSQL 서버는 오류 문장에 값을 싣는다. 제약 위반의 ``DETAI
 엔진의 ``hide_parameters=True``(#888)로는 이 값을 막지 못한다.
 
 문장을 읽고 안전한 부분만 고르는 방식은 쓰지 않는다. ``scripts/_migration_tables.py``의 선례가 세 번 새었다.
-그래서 이 모듈은 문장 대신 식별자만 낸다. 식별자는 예외 형 이름, SQLSTATE, 제약, 표, 열 이름이다.
+그래서 이 모듈은 문장 대신 식별자만 낸다. 식별자는 예외 형 이름, SQLSTATE, 제약, 표, 열 이름과
+SQLite 오류의 종류 이름이다.
 
 :func:`install`은 ``opencrab`` 패키지 import 때 한 번 돈다. ``logging``의 기록 factory를 감싼다. 기록이
 만들어질 때 예외 연쇄에 psycopg2 오류가 있으면 아래를 바꾼다. 그 밖의 기록은 바꾸지 않는다.
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import sqlite3
 import sys
 import threading
 import traceback
@@ -91,14 +93,17 @@ def safe_error_text(exc: BaseException) -> str:
     """식별자만으로 예외를 적는다. 드라이버와 서버의 문장은 싣지 않는다.
 
     SQLAlchemy가 감싼 예외는 ``orig``(드라이버 예외)의 형 이름을 쓴다. psycopg2 ``diag``가 있으면 SQLSTATE,
-    제약, 표, 열 이름을 더한다. 예: ``CheckViolation [23514] constraint=c pg_table=t``.
+    제약, 표, 열 이름을 더한다. 예: ``CheckViolation [23514] constraint=c pg_table=t``. SQLite 오류는 종류의
+    상수 이름을 더한다(#1261). 예: ``OperationalError [SQLITE_BUSY]``.
 
     예외를 올리지 않는다. 속성 읽기가 실패하면 ``exc``의 형 이름만 돌려준다. 실패 처리 경로의 기록 인자를
     만드는 함수이므로, 이 함수의 오류가 원래 실패 처리(영수증 반환, 예외 변환)를 바꾸면 안 된다(#906).
     """
     try:
         orig = getattr(exc, "orig", None) or exc
-        return " ".join([type(orig).__name__, *_diag_parts(getattr(orig, "diag", None))])
+        kind = getattr(orig, "sqlite_errorname", None) if isinstance(orig, sqlite3.Error) else None
+        parts = [f"[{kind}]"] if kind else _diag_parts(getattr(orig, "diag", None))
+        return " ".join([type(orig).__name__, *parts])
     except Exception:  # noqa: BLE001 - a log argument must not change the failure path
         return type(exc).__name__
 

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
 from opencrab.versions import timevalue as tv
 from opencrab.versions.errors import VersionWriteError
 
@@ -29,7 +30,7 @@ class ReadError(Exception):
         self.detail = detail
 
     def payload(self) -> dict[str, Any]:
-        return {"error": self.error, "detail": self.detail}
+        return {"error": ErrorName(self.error), "detail": self.detail}
 
 
 @dataclass(frozen=True)

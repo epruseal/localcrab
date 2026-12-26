@@ -27,6 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
 from opencrab.versions import schema as vschema
 
 RC_OK = 0
@@ -66,7 +67,7 @@ class AdminError(Exception):
         self.extra = extra
 
     def payload(self) -> dict[str, Any]:
-        return {"error": self.error, "detail": self.detail, **self.extra}
+        return {"error": ErrorName(self.error), "detail": self.detail, **self.extra}
 
 
 @contextlib.contextmanager
@@ -896,7 +897,7 @@ def _range_result(docs: Any, scope: list[str], loc: dict[str, Any], offset: Any,
 
     locator = {k: loc.get(k) for k in ("version", "source_id", "pack_id", "source_digest")}
     if not all(isinstance(v, str) for v in locator.values()):
-        return {"error": "invalid_source_locator"}
+        return {"error": ErrorName("invalid_source_locator")}
     record = docs.get_source_scoped_exact(locator["source_id"], scope) if scope else None
     if offset is None or length is None:
         # 원문 전체. 끝은 원문 길이에서 잘리므로 시작 0과 아주 큰 길이 하나로 읽는다(첫 글자가 여러 바이트여도 된다).

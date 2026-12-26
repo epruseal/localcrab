@@ -5,7 +5,6 @@ import inspect
 import json
 import logging
 import threading
-import time
 from collections import Counter, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -46,6 +45,7 @@ from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import WriteLockBusyError, close_quietly, write_lock
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
+from opencrab.observability.auth_log import AuthLog, credential_fault
 from opencrab.observability.error_origin import OperatorActionError, type_or_action
 from opencrab.observability.tool_calls import timed_call
 from opencrab.ontology.builder import (
@@ -694,27 +694,11 @@ def get_context() -> ApiContext:
     return app.state.context
 
 
-_UNAVAILABLE_LOG_INTERVAL = 10.0
-_UNAVAILABLE_LOGGED: dict[str, float] = {}
-_UNAVAILABLE_LOG_LOCK = threading.Lock()
-
-
-def _log_auth_unavailable(reason: str) -> None:
-    """Log one WARNING per reason per interval. Log only the fixed reason code:
-    exception text carries SQL and parameters. ``require_auth`` runs in the
-    thread pool. Read the clock, compare, update the table and log inside one
-    lock, so the table order is the log order. A log handler never takes this
-    lock."""
-    with _UNAVAILABLE_LOG_LOCK:
-        now = time.monotonic()
-        last = _UNAVAILABLE_LOGGED.get(reason)
-        if last is not None and now - last < _UNAVAILABLE_LOG_INTERVAL:
-            return
-        _UNAVAILABLE_LOGGED[reason] = now
-        logger.warning("REST token check unavailable (%s); answering 503", reason)
+_AUTH_LOG = AuthLog(logger, "REST")
 
 
 def require_auth(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(security),
     ctx: ApiContext = Depends(get_context),
 ) -> AuthContext:
@@ -745,13 +729,15 @@ def require_auth(
         reason = token_store_unavailable_reason(exc)
         if reason is None:
             raise
-        _log_auth_unavailable(reason)
+        _AUTH_LOG.unavailable(reason)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Authentication temporarily unavailable",
             headers={"Retry-After": TOKEN_STORE_RETRY_AFTER, "Cache-Control": "no-store"},
         ) from None
     if principal is None:
+        # #1256: only the log line names the reason.
+        _AUTH_LOG.refused("unknown_token" if presented else credential_fault(request.headers.get("authorization")))
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing bearer token.",

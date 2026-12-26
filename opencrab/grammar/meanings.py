@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
 from opencrab.grammar.manifest import GRAMMAR_VERSION, META_EDGES, SPACES, all_relations
 
 PREFIXES: dict[str, str] = {
@@ -350,7 +351,7 @@ class GrammarNameError(ValueError):
         super().__init__(" ".join(f"Unknown {arg}. Use one of: {', '.join(names)}." for arg, names in allowed.items()))
 
     def payload(self) -> dict[str, Any]:
-        return {"error": self.code, "detail": str(self), "allowed": self.allowed}
+        return {"error": ErrorName(self.code), "detail": str(self), "allowed": self.allowed}
 
 
 def _terms(value: Any) -> Iterator[str]:

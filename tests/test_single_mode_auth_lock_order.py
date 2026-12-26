@@ -121,7 +121,7 @@ def http_env(monkeypatch):
     from opencrab.mcp import http_app as http_mod
 
     monkeypatch.setattr(http_mod, "_POOLS", {}, raising=False)
-    monkeypatch.setattr(http_mod, "_UNAVAILABLE_LOGGED", {}, raising=False)
+    monkeypatch.setattr(http_mod._AUTH_LOG, "seen", {})
     try:
         yield http_mod
     finally:
@@ -283,7 +283,7 @@ def test_t12_e3_http_503_contract(tmp_path, monkeypatch, http_env, single_regist
     assert resp.status_code == 503, resp.status_code
     assert resp.headers["retry-after"] == "5"
     assert "www-authenticate" not in resp.headers
-    assert set(http_env._UNAVAILABLE_LOGGED) == {_E3_CASES[case]}
+    assert set(http_env._AUTH_LOG.seen) == {_E3_CASES[case]}
     assert _open_entries(single_registry) == []
 
 
@@ -486,7 +486,7 @@ def test_t12_g7_unavailable_store_is_closed(tmp_path, monkeypatch, http_env, sin
     first, owners, second = _http_run(go)
     assert SQLStore._connect is real_connect
     assert first.status_code == 503
-    assert set(http_env._UNAVAILABLE_LOGGED) == {"store-unavailable"}
+    assert set(http_env._AUTH_LOG.seen) == {"store-unavailable"}
     assert owners == []
     assert second.status_code == 200
 

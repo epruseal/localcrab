@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from opencrab.common import provenance
+from opencrab.common.error_name import ErrorName
 from opencrab.common.json_transport import serialize_tool_result
 from opencrab.grammar.manifest import SPACES
 from opencrab.ontology.impact import CHANGE_TYPES, LEVER_DIRECTIONS
@@ -707,10 +708,10 @@ def ontology_lever_simulate(
         return {"error": safe_tool_error("ontology_lever_simulate", exc)}
 
 
-_RANGE_INVALID_LOCATOR = {"error": "invalid_source_locator"}
-_RANGE_NOT_FOUND = {"error": "source_not_found"}
-_RANGE_UNAVAILABLE = {"error": "full_text_unavailable"}
-_RANGE_INVALID = {"error": "invalid_source_range"}
+_RANGE_INVALID_LOCATOR = {"error": ErrorName("invalid_source_locator")}
+_RANGE_NOT_FOUND = {"error": ErrorName("source_not_found")}
+_RANGE_UNAVAILABLE = {"error": ErrorName("full_text_unavailable")}
+_RANGE_INVALID = {"error": ErrorName("invalid_source_range")}
 
 
 def _strict_utf8(value: Any) -> bytes | None:
@@ -750,7 +751,7 @@ _RANGE_TOO_LARGE_MESSAGE = (
 
 def _range_response(value: dict[str, Any]) -> dict[str, Any]:
     if result_caps._wire_length(value) > result_caps.QUERY_RESPONSE_CHAR_BUDGET:
-        return {"error": "response_too_large", "message": _RANGE_TOO_LARGE_MESSAGE}
+        return {"error": ErrorName("response_too_large"), "message": _RANGE_TOO_LARGE_MESSAGE}
     return value
 
 

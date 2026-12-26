@@ -10,7 +10,7 @@ REST의 `require_auth`(`apps/api/main.py`)는 `verify_token(ctx.sql, presented)`
 2. 분류 규칙은 `opencrab/auth.py`의 `token_store_unavailable_reason(exc)` 한 곳에 둔다. #580이 `http_app.py`에 둔 `_unavailable_reason`과 `_RETRYABLE_SQLSTATES`를 그대로 옮긴다(본문 변경 없음). `http_app.py`는 이 함수를 가져다 쓴다. REST는 `require_auth` 안에서 호출 시점에 `opencrab.auth`에서 가져온다. 재시도 권고 간격(`TOKEN_STORE_RETRY_AFTER`)도 같은 모듈에 두고 두 경로가 공유한다.
 3. 분류하지 않은 오류는 종전처럼 `require_auth` 밖으로 그대로 올라간다(500). MCP 경로는 같은 오류를 `None`, 곧 401로 바꾸지만(#580이 종전 동작으로 둔 것) REST는 종전에 401이 아니라 500이었다. 이 이슈의 받아들임 기준은 "기존 REST 인증 성공과 실패 응답은 바뀌지 않는다"이므로 REST는 종전 동작을 지킨다.
 4. `ctx.sql.available`을 보지 않는다. MCP의 `_lookup`은 `available == False` 저장소를 503으로 올리지만, MCP 인증 저장소는 요청마다 연결을 다시 시도하려고 `available == False`인 저장소를 캐시하지 않는다. REST의 `ctx.sql`은 시작 때 한 번 만들고 계속 쓴다. 시작 때 연결 검사나 테이블 생성이 잠금에 걸려 `available == False`가 된 저장소도 엔진은 만들어져 있어서(`SQLStore._connect`는 `create_engine` 뒤에 연결을 검사한다) 오늘 `verify_token`은 그 엔진으로 조회하고 성공한다. 플래그를 조건으로 걸면 이 성공이 503으로 바뀌므로 걸지 않는다. 엔진 자체가 없는 경우(`_engine is None`)는 종전처럼 분류하지 않은 `AttributeError`로 올라간다.
-5. 503마다 `opencrab.api` 로거에 WARNING 한 줄을 남긴다. 내용은 고정 사유 코드(`store-busy`, `store-unavailable`)뿐이다. 같은 사유는 10초에 한 번만 남긴다. 단조 시계 읽기, 마지막 기록 시각과의 비교, 갱신, 로그 호출을 같은 잠금 하나 안에서 한다. 시계를 잠금 밖에서 읽으면 잠금을 기다린 스레드가 더 오래된 시각을 저장하고, 로그 호출을 잠금 밖에서 하면 갱신 순서와 기록 순서가 갈린다. 둘 다 같은 사유가 간격 안에 다시 기록되는 경로다(구현 검증 1회차와 설계 검증 3회차 지적). 로그 핸들러는 이 잠금을 쥐지 않으므로 잠금 순환이 없다. 이 잠금은 503 경로에서만 잡힌다. 종전에는 처리되지 않은 예외의 트레이스백이 로그에 남았으므로 로그를 두지 않으면 잠금이 운영자에게 안 보이게 된다.
+5. 503마다 `opencrab.api` 로거에 WARNING 한 줄을 남긴다. 내용은 고정 사유 코드(`store-busy`, `store-unavailable`)뿐이다. 같은 사유는 10초에 한 번만 남긴다. 단조 시계 읽기, 마지막 기록 시각과의 비교, 갱신, 로그 호출을 같은 잠금 하나 안에서 한다. 시계를 잠금 밖에서 읽으면 잠금을 기다린 스레드가 더 오래된 시각을 저장하고, 로그 호출을 잠금 밖에서 하면 갱신 순서와 기록 순서가 갈린다. 둘 다 같은 사유가 간격 안에 다시 기록되는 경로다(구현 검증 1회차와 설계 검증 3회차 지적). 로그 핸들러는 이 잠금을 쥐지 않으므로 잠금 순환이 없다. 이 잠금은 503과 401 경로에서만 잡힌다(401은 #1256). 종전에는 처리되지 않은 예외의 트레이스백이 로그에 남았으므로 로그를 두지 않으면 잠금이 운영자에게 안 보이게 된다.
 
 ## 하지 않는 일
 
@@ -53,7 +53,7 @@ git grep -n "Depends(require_auth)" -- apps
 - 리스코프: 함수는 본문 그대로 이동하므로 기존 호출자의 입력과 반환이 같다. `require_auth`의 반환형(`AuthContext`)과 401 예외는 그대로다.
 - 인터페이스 분리: 분류 함수는 예외 하나만 받는다. 요청 객체나 저장소를 받지 않는다.
 - 의존 역전: 시험이 `opencrab.auth`의 `verify_token`과 분류 함수를 바꿔 끼운다. 구현이 하나뿐이므로 인터페이스 타입을 만들지 않는다.
-- 로그 제한 상태(사유별 마지막 시각과 잠금)를 MCP와 공유하지 않는다. MCP의 `_UNAVAILABLE_LOGGED`는 `tests/test_mcp_auth_unavailable.py`가 모듈 속성으로 바꿔 끼우고 로그 문구도 MCP 전용이다. 공유하려면 #580의 시험 fixture를 고쳐야 하므로 이 변경에서는 REST 쪽에 같은 크기의 제한을 따로 둔다. 판정을 보류한 항목이 아니라 범위를 지킨 선택이다.
+- 로그 제한 상태(사유별 마지막 시각과 잠금)를 MCP와 공유하지 않는다. MCP의 `_UNAVAILABLE_LOGGED`는 `tests/test_mcp_auth_unavailable.py`가 모듈 속성으로 바꿔 끼우고 로그 문구도 MCP 전용이다. 공유하려면 #580의 시험 fixture를 고쳐야 하므로 이 변경에서는 REST 쪽에 같은 크기의 제한을 따로 둔다. 판정을 보류한 항목이 아니라 범위를 지킨 선택이다. #1256이 이 제한을 `opencrab/observability/auth_log.py`의 클래스 하나로 합쳤다. 상태는 서버마다 따로다.
 
 ## 시험과 역변이 대응표
 

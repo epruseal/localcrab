@@ -106,6 +106,7 @@ from opencrab.mcp import tools as tools_pkg
 from opencrab.mcp.server import INTERNAL_ERROR, MCPServer
 from opencrab.mcp.tools import tool_pool_kind
 from opencrab.observability import db_errors
+from opencrab.observability.auth_log import AuthLog, credential_fault
 from opencrab.request_context import RequestContextApp
 from opencrab.stores.resilient_embedding import PROCESS_USAGE
 
@@ -790,28 +791,14 @@ def _follow_sources(pause: Callable[[float], bool], stopped: Callable[[], bool])
 # the deadline first. Both answer 503.
 _AUTH_DEADLINE_SECONDS = 8.0
 _AUTH_QUEUE_LIMIT = 16
-_UNAVAILABLE_LOG_INTERVAL = 10.0
-_UNAVAILABLE_LOGGED: dict[str, float] = {}
-_UNAVAILABLE_LOG_LOCK = threading.Lock()
+_AUTH_LOG = AuthLog(logger, "MCP")
 _STOP = object()
-
-
-def _log_unavailable(reason: str) -> None:
-    """One WARNING per reason per interval. Only the fixed reason code is
-    logged: exception text carries SQL and parameters."""
-    now = time.monotonic()
-    with _UNAVAILABLE_LOG_LOCK:
-        last = _UNAVAILABLE_LOGGED.get(reason)
-        if last is not None and now - last < _UNAVAILABLE_LOG_INTERVAL:
-            return
-        _UNAVAILABLE_LOGGED[reason] = now
-    logger.warning("MCP token check unavailable (%s); answering 503", reason)
 
 
 def _unavailable(reason: str) -> HTTPException:
     """503 for a token check that could not finish. No ``WWW-Authenticate``: a
     401 challenge starts an OAuth flow this server does not offer."""
-    _log_unavailable(reason)
+    _AUTH_LOG.unavailable(reason)
     return HTTPException(
         status_code=503,
         detail="Authentication temporarily unavailable",
@@ -994,7 +981,9 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
     server = MCPServer()  # constructed once; tool stores lazy-init on first call
     bearer = HTTPBearer(auto_error=False)
 
-    def _unauthorized() -> HTTPException:
+    def _unauthorized(reason: str, error: str | None = None) -> HTTPException:
+        """The one 401 of this router. Only the log line names the reason (#1256)."""
+        _AUTH_LOG.refused(reason, error)
         return HTTPException(
             status_code=401,
             detail="Unauthorized",
@@ -1051,11 +1040,11 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
             auth_sql.append(store)
         return auth_sql[0]
 
-    def _lookup(presented: str) -> Principal | None:
+    def _lookup(presented: str) -> Principal | tuple[str, str | None]:
         """Look the token up. Runs on the ``mcp-auth`` worker thread.
 
-        Returns a Principal for a valid token. Returns None when the answer is
-        "not authenticated". Three cases give None. First, the store confirmed
+        Returns a Principal for a valid token. Returns the reason and the error for
+        the log when the answer is "not authenticated" (401). Three cases do that. First, the store confirmed
         that the token is not valid. Second, there is nothing to look up.
         Third, the lookup failed and the code does not classify the failure as
         temporary (a missing table, an unclassified driver error). The third case keeps
@@ -1071,28 +1060,28 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
             # (no exception here); the lookup below answers 503 for it. This clause still covers the single-mode
             # open failure that make_auth_sql_store reports with a reason. Anything the code does not classify,
             # such as the single-mode refusal, propagates as before. This try covers only the store lookup; the verify_token try below
-            # keeps its own answer (None, then 401) for an unclassified error.
+            # keeps its own answer (401) for an unclassified error.
             reason = token_store_unavailable_reason(exc)
             if reason is None:
                 raise
             raise _unavailable(reason) from None
         if store is None:
-            return None
+            return "no_store", None
         if not getattr(store, "available", False):
             raise _unavailable("store-unavailable")
         # verify_token does a hash-equality lookup (opencrab/auth.py), not a
         # string compare, so there is no separate timing side-channel to defend
         # with hmac.compare_digest here (unlike the deleted shared-secret path).
         try:
-            return verify_token(store, presented)
+            return verify_token(store, presented) or ("unknown_token", None)
         except Exception as exc:  # noqa: BLE001
             reason = token_store_unavailable_reason(exc)
             if reason is not None:
                 raise _unavailable(reason) from None
             # No users table yet, or another failure a retry does not fix.
             # Either way the caller is not authenticated, and the answer stays
-            # the 401 it was before #580. The driver error is not logged here.
-            return None
+            # the 401 it was before #580. The log names the type of the error.
+            return "lookup_failed", db_errors.safe_error_text(exc)
 
     def _presented(request: Request, creds: HTTPAuthorizationCredentials | None) -> str | None:
         """The token the request offers, or None when it offers none.
@@ -1150,7 +1139,7 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
         # and never queue it (a full queue must not turn it into a 503).
         presented = _presented(request, creds)
         if presented is None or not presented.strip():
-            raise _unauthorized()
+            raise _unauthorized(credential_fault(request.headers.get("authorization"), presented))
         # The token lookup is a database read; a write committing on the same
         # file in this process could make it wait. Run it on the one auth
         # thread so the loop never waits on the database (and see the #302
@@ -1177,10 +1166,10 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
             job.abandon()
             future.cancel()
             raise _unavailable("deadline")
-        principal = future.result()  # may raise the 503 from _lookup
-        if principal is None:
-            raise _unauthorized()
-        return principal
+        answer = future.result()  # may raise the 503 from _lookup
+        if isinstance(answer, tuple):
+            raise _unauthorized(*answer)
+        return answer
 
     def _handle_batch(items: list[Any]) -> list[Any]:
         return [r for r in (server.handle_request(item) for item in items) if r is not None]

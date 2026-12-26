@@ -1,7 +1,7 @@
 """도구 호출마다 INFO 한 줄로 걸린 시간과 단계별 합을 남긴다(#573).
 
-줄에는 등록된 도구 이름, 수와 시간만 적는다. 질의, 팩 이름, 노드 id, 사용자와 예외 문장은
-적지 않는다. 기록이 실패해도 호출의 답과 예외는 그대로다. 줄의 뜻은
+줄에는 등록된 도구 이름, 수와 시간, 도구가 답한 오류의 고정 이름(#1261)만 적는다. 질의, 팩 이름,
+노드 id, 사용자와 예외 문장은 적지 않는다. 기록이 실패해도 호출의 답과 예외는 그대로다. 줄의 뜻은
 ``docs/observability-rules.md``의 "도구 호출의 경계"에 있다. 읽는 도구는
 ``scripts/tool_call_times.py``다.
 """
@@ -16,6 +16,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
 from opencrab.locking import LifetimeLockWaitCancelledError, WriteLockWaitCancelledError
 from opencrab.observability.search_trace import active, observe
 
@@ -98,9 +99,12 @@ def _write(
         warnings = answer.get("warnings")
         # 단계 하나라도 놓쳤으면 나머지의 합도 적지 않는다.
         totals = {} if phases.failed else phases.totals
+        error = answer.get("error")
+        # 새 칸은 ``tool_call`` 앞에 둔다. 앞 판의 읽는 도구는 뒤에 칸이 더 있는 줄을 읽지 못한다.
+        name = f"error={error} " if isinstance(error, ErrorName) else ""
         logger.info(
-            "tool_call id=%d at=%s tool=%s seconds=%.3f status=%s results=%s warnings=%d phases=%s",
-            number, at.strftime("%Y-%m-%dT%H:%M:%SZ"), tool, seconds, status,
+            "%stool_call id=%d at=%s tool=%s seconds=%.3f status=%s results=%s warnings=%d phases=%s",
+            name, number, at.strftime("%Y-%m-%dT%H:%M:%SZ"), tool, seconds, status,
             "-" if found is None else len(found), len(warnings) if isinstance(warnings, list) else 0,
             ",".join(f"{name}:{total:.3f}x{count}" for name, (total, count) in totals.items()) or "-",
         )

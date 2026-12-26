@@ -11,6 +11,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from opencrab.common.error_name import ErrorName
 from opencrab.observability.error_origin import request_error, type_or_action
 from opencrab.versions.errors import VersionWriteError
 
@@ -67,7 +68,7 @@ def refusal(exc: BaseException) -> Refusal | None:
     if isinstance(exc, PackForbiddenError):
         return Refusal(FORBIDDEN, {"error": PACK_NOT_WRITABLE, "item": None, "version_id": None, "detail": ""})
     if isinstance(exc, PackWriteRejectedError):
-        return Refusal(CONFLICT, {"error": "pack_write_rejected", "item": None, "version_id": None,
+        return Refusal(CONFLICT, {"error": ErrorName("pack_write_rejected"), "item": None, "version_id": None,
                                   "detail": "the pack changed during the write; read it again and retry"})
     return None
 
@@ -83,7 +84,7 @@ def failure(channel: str, exc: BaseException) -> dict[str, Any]:
         logger.warning("version write failed: channel=%s error_type=%s", channel, name)
     except Exception:  # 관측 실패가 원래 오류를 바꾸지 않는다.
         pass
-    return {"error": "version_write_failed", "item": None, "version_id": None,
+    return {"error": ErrorName("version_write_failed"), "item": None, "version_id": None,
             "detail": f"version write failed ({name})"}
 
 
