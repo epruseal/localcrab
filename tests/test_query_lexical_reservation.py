@@ -8,14 +8,19 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
+from opencrab.ontology import query as query_module
 from opencrab.ontology.query import (
     _FOLDED_MEMBERS,
     HybridQuery,
     QueryResult,
+    _fusion_line,
     _reserve_leg_tops,
 )
 
 FUSION = "fusion:"
+LINE = "fusion: {} top keyword hit(s) fall outside the returned results; a larger limit can show them"
 
 
 def _hybrid(vector=(), bm25=(), fts=()):
@@ -84,7 +89,7 @@ def test_unchanged_when_every_leg_top_is_inside_the_window(monkeypatch):
     outcome = _hybrid(**legs).query("q", pack_ids=["pack-a"], limit=10)
     monkeypatch.setattr(
         "opencrab.ontology.query._reserve_leg_tops",
-        lambda items, place_ids, warn_ids, window: (items, 0),
+        lambda items, place_ids, window: items,
     )
     plain = _hybrid(**legs).query("q", pack_ids=["pack-a"], limit=10)
     assert [r.node_id for r in outcome.results] == [r.node_id for r in plain.results]
@@ -97,17 +102,18 @@ def _items(*ids):
 
 def test_window_four_keeps_a_lexical_top_that_was_already_inside():
     items = _items("A", "B", "C", "F", "M")
-    out, outside = _reserve_leg_tops(items, ["M", "F"], [], 4)
+    out = _reserve_leg_tops(items, ["M", "F"], 4)
     assert [i["node_id"] for i in out] == ["A", "B", "F", "M", "C"]
-    assert outside == 0
     assert len(out) == len(items)
     assert {id(x) for x in out} == {id(x) for x in items}
 
 
-def test_window_two_moves_one_top_and_counts_the_displaced_one():
-    out, outside = _reserve_leg_tops(_items("A", "F", "M"), ["M", "F"], [], 2)
-    assert [i["node_id"] for i in out[:2]] == ["A", "M"]
-    assert outside == 1
+def test_window_two_moves_one_top_and_warns_for_the_displaced_one():
+    assert [i["node_id"] for i in _reserve_leg_tops(_items("A", "F", "M"), ["M", "F"], 2)] == ["A", "M", "F"]
+    hybrid = _flat_hybrid(vector=[("A", 1.0, "va", {}), ("F", 0.9, "vf", {}), ("M", 0.05, "vm", {})], bm25=["M"], fts=["F"])
+    outcome = hybrid.query("q", pack_ids=["pack-a"], limit=2, use_rerank=False)
+    assert [r.node_id for r in outcome.results] == ["A", "M"]
+    assert _fusion(outcome.warnings) == [LINE.format(1)]
 
 
 def test_window_one_moves_nothing_and_counts_the_top():
@@ -121,28 +127,51 @@ def test_window_one_moves_nothing_and_counts_the_top():
     assert len(_fusion(outcome.warnings)) == 1
 
 
-def test_vector_top_outside_the_window_is_warned_not_moved():
-    out, outside = _reserve_leg_tops(_items("A", "B", "C", "V"), [], ["V"], 2)
-    assert [i["node_id"] for i in out] == ["A", "B", "C", "V"]
-    assert outside == 1
+def _with_neighbour(hybrid):
+    hybrid._graph_expand = MagicMock(return_value=[QueryResult(source="graph", node_id="G", score=0.01, text="g")])
+    return hybrid
+
+
+@pytest.mark.parametrize("limit", [1, 2, 4, 10])
+def test_a_vector_or_graph_top_outside_the_window_gives_no_line(limit):
+    """부르는 쪽이 할 일이 없다. 어휘 1위는 어느 창에도 있다(#1275)."""
+    words = _decoys(12)
+    hybrid = _with_neighbour(_hybrid(vector=[("V", 0.05)], bm25=[(d, 50.0 - i) for i, d in enumerate(words)],
+                                     fts=[(d, 30.0 - i) for i, d in enumerate(words)]))
+    full = [r.node_id for r in hybrid.query("q", pack_ids=["pack-a"], limit=50).results]
+    assert full[:10] == words[:10] and {"V", "G"} <= {*full[10:]}
+    outcome = hybrid.query("q", pack_ids=["pack-a"], limit=limit)
+    assert [r.node_id for r in outcome.results] == words[:limit]
+    assert _fusion(outcome.warnings) == []
+
+
+def test_a_graph_top_outside_the_window_of_the_flat_merge_gives_no_line():
+    hybrid = _with_neighbour(_flat_hybrid(vector=[("V", 0.9, "v", {})], bm25=["M"]))
+    outcome = hybrid.query("q", pack_ids=["pack-a"], limit=2, use_rerank=False)
+    assert [r.node_id for r in outcome.results] == ["V", "M"]
+    assert _fusion(outcome.warnings) == []
 
 
 def test_folded_member_top_moves_its_group_once():
     rep = {"node_id": "R", _FOLDED_MEMBERS: [{"node_id": "M1"}, {"node_id": "M2"}]}
     items = [*_items("A", "B", "C", "D"), rep]
-    out, outside = _reserve_leg_tops(items, ["M1", "M2"], [], 4)
+    out = _reserve_leg_tops(items, ["M1", "M2"], 4)
     assert [i["node_id"] for i in out[:4]] == ["A", "B", "C", "R"]
-    assert outside == 0
+    assert _fusion_line(["M1", "M2"], out[:4]) == [] and _fusion_line(["M1", "M2"], out[:3]) == [LINE.format(2)]
     flat = [x["node_id"] for i in out for x in [i, *i.get(_FOLDED_MEMBERS, [])]]
     assert len(flat) == len(set(flat))
 
 
-def test_top_that_is_not_in_the_results_is_neither_moved_nor_counted():
-    items = _items("A", "B", "C", "F", "V")
-    out, outside = _reserve_leg_tops(items, ["gone", "F"], ["missing", "V"], 2)
-    # "gone" takes no protected place, so "F" gets it. Only "V" is counted.
-    assert [i["node_id"] for i in out] == ["A", "F", "B", "C", "V"]
-    assert outside == 1
+def test_top_that_is_not_in_the_results_takes_no_place():
+    out = _reserve_leg_tops(_items("A", "B", "C", "F"), ["gone", "F"], 2)
+    assert [i["node_id"] for i in out] == ["A", "F", "B", "C"]
+
+
+def test_a_first_hit_that_the_ranking_dropped_is_not_counted(monkeypatch):
+    real = query_module._fold_identical_bodies
+    monkeypatch.setattr(query_module, "_fold_identical_bodies", lambda items: [i for i in real(items) if i["node_id"] != "M"])
+    outcome = _flat_hybrid(vector=[("A", 1.0, "va", {})], bm25=["M"]).query("q", pack_ids=["pack-a"], limit=1, use_rerank=False)
+    assert [r.node_id for r in outcome.results] == ["A"] and _fusion(outcome.warnings) == []
 
 
 def test_limit_zero_and_negative_keep_the_old_slice():
@@ -254,15 +283,20 @@ def _ladder(limit):
 def test_window_four_keeps_both_first_hits_before_a_second_hit():
     outcome = _ladder(4)
     assert [r.node_id for r in outcome.results] == ["A", "B", "M1", "F1"]
-    assert len(_fusion(outcome.warnings)) == 1
+    assert _fusion(outcome.warnings) == []
 
 
-def test_window_five_warns_for_the_second_hit_past_the_cap():
+def test_window_five_gives_no_line_for_the_second_hit_past_the_cap():
     outcome = _ladder(5)
     assert [r.node_id for r in outcome.results] == ["A", "B", "C", "M1", "F1"]
-    assert _fusion(outcome.warnings) == [
-        "fusion: 1 leg top hit(s) fall outside the returned results"
-    ]
+    assert _fusion(outcome.warnings) == []
+
+
+@pytest.mark.parametrize(("limit", "shown", "lost"), [(1, ["A"], 2), (2, ["A", "M1"], 1), (3, ["A", "B", "M1"], 1)])
+def test_a_small_window_warns_only_for_the_first_hits(limit, shown, lost):
+    outcome = _ladder(limit)
+    assert [r.node_id for r in outcome.results] == shown
+    assert _fusion(outcome.warnings) == [LINE.format(lost)]
 
 
 def test_window_eight_keeps_every_lexical_second_hit():
