@@ -24,6 +24,9 @@ contextvars 는 코루틴 실행 컨텍스트를 따라가기 때문이다. 하�
 ``contextvars.copy_context()`` 로 컨텍스트를 복사해 ``ctx.run`` 으로 실행한다.
 다른 실행 경로에 이 모듈을 연결할 때도 principal 을 인자로 명시적으로 넘기거나
 같은 방식으로 복사해야 한다.
+
+서버는 같은 연결의 다음 요청을 앞 요청의 컨텍스트에서 시작할 수 있다. 그래서 두 HTTP 앱은
+요청마다 빈 컨텍스트에서 돈다(``opencrab/request_context.py``, #1281).
 """
 
 from __future__ import annotations

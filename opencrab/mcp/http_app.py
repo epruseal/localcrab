@@ -104,6 +104,7 @@ from opencrab.mcp import tools as tools_pkg
 from opencrab.mcp.server import INTERNAL_ERROR, MCPServer
 from opencrab.mcp.tools import tool_pool_kind
 from opencrab.observability import db_errors
+from opencrab.request_context import RequestContextApp
 from opencrab.stores.resilient_embedding import PROCESS_USAGE
 
 logger = logging.getLogger(__name__)
@@ -1437,7 +1438,7 @@ def create_app(*, allow_query_token: bool = False) -> FastAPI:
             "See docs/mcp-client-auth.md."
         )
 
-    app = FastAPI(docs_url=None, redoc_url=None, lifespan=_startup_registry_check)
+    app = RequestContextApp(docs_url=None, redoc_url=None, lifespan=_startup_registry_check)
     app.include_router(mcp_router(allow_query_token=allow_query_token))
     # #136: guard first, no_store second -- the later registration is the
     # outer middleware, and no-store must wrap the guard's 403 responses.
