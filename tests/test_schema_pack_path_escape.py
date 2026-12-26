@@ -630,7 +630,7 @@ class TestSafeSchemaName:
 class TestReservedFilenameRules:
     """Deterministic coverage of the reserved sets, run on every Python.
 
-    The CPython parity test below skips on 3.11, which is the required CI, and
+    The CPython parity test below skips on 3.11, which is the CI of main, and
     a random sample would not reliably kill the deletion of one entry. These
     assertions target ``_is_reserved_filename`` directly rather than
     ``safe_schema_name`` because ":", "/" and "\\" would still be refused by

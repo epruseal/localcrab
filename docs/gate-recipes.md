@@ -872,7 +872,7 @@ find . -name '__pycache__' -type d -prune -exec rm -rf {} +
 | 설치 | `dev-install` 타깃(`[dev]`) | `uv.lock`의 `[dev,pg]`(1번) | 게이트는 `[dev,pg]`로 직접 설치. `agent-plugin.yml`은 `[dev]`만 설치하는데 그쪽은 패키징 검증이 목적이라 별개 |
 | 테스트 | `test` 타깃 | `Test` 단계(묶음마다 `--shard`) | 4번 참고, 회귀 대사는 `--cov` 없이 |
 | 커버리지 | `coverage` 타깃 | `whole-suite` 작업의 `coverage report` | 게이트 값(`fail_under`)은 동일하게 발효, 로컬/CI 전용 구분 아님. CI는 묶음을 합친 데이터에 적용한다 |
-| 인터프리터 | venv의 `python --version`으로 확인 | `ci.yml`의 `python-version` 설정으로 확인 | 결과 불일치 시 우선 의심 축 |
+| 인터프리터 | venv의 `python --version`으로 확인 | `ci.yml`의 `PYTHON`으로 확인 | 결과 불일치 시 우선 의심 축. PR은 커버리지 측정이 빠른 판으로, main은 지원하는 가장 낮은 판으로 전체를 돌린다(이슈 #1259) |
 
 CI는 pytest의 느린 시험 목록을 로그에 남긴다. `Upload test results` 단계는
 묶음마다의 JUnit XML, 돌린 시험의 기록과 커버리지 데이터를 조각별 `shard-<번호>` 아티팩트로 수집한다. XML이 없거나

@@ -8,14 +8,17 @@ inputs:
   extras:
     description: uv sync의 --extra 인자
     default: --extra dev --extra pg
+  python-version:
+    description: .venv의 Python 판
+    default: "3.11"
 
 runs:
   using: composite
   steps:
-    - name: Set up Python 3.11
+    - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: "3.11"
+        python-version: ${{ inputs.python-version }}
 
     - name: Install locked dependencies
       shell: bash
