@@ -100,6 +100,7 @@ def test_masks_a_token_behind_an_encoded_question_mark(path, logged):
     ("/mcp?x=1%26token=SECRETVALUE", "/mcp?x=1%26token=***"),
     ("/mcp?next=%2Fmcp%3Ftoken%3DSECRETVALUE&token=OTHER", "/mcp?next=%2Fmcp%3Ftoken%3D***&token=***"),
     ("/mcp?token=SECRET%26x%3DVALUE&y=2", "/mcp?token=***&y=2"),
+    ("/mcp?x=1%26token%3DSECRETVALUE%26token%3DSECRETVALUE", "/mcp?x=1%26token%3D***"),
     ("/mcp?token=", "/mcp?token=***"),
 ])
 def test_masks_a_token_behind_an_encoded_separator_of_the_query(path, logged):
@@ -290,8 +291,9 @@ def test_query_token_never_reaches_server_logs(served):
     # The same with the question mark encoded (#1290). The server answers 404.
     assert _get(f"{base}/mcp%3Ftoken={secret}") == 404
     assert _get(f"{base}/mcp%3ftoken%3d{secret}") == 404
-    # The same with only the equals sign encoded (#1310).
+    # The same with the equals sign, or also the ampersand, encoded (#1310).
     assert _get(f"{base}/mcp?token%3D{secret}", method="POST", data=b"{}") == 401
+    assert _get(f"{base}/mcp?x=1%26token%3D{secret}", method="POST", data=b"{}") == 401
     # Control: header auth. Control: no token at all.
     _get(f"{base}/mcp?marker=header", headers={"Authorization": f"Bearer {secret}"}, method="POST", data=b"{}")
     _get(f"{base}/mcp?marker=anon", method="POST", data=b"{}")
