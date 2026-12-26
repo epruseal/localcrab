@@ -47,6 +47,7 @@ REPO_ROOT = SCRIPT.parents[1]
 RUN_BUDGET = {True: 900.0, False: 7200.0}  # key: smoke scale
 CHILD_TIMEOUT = {True: 120.0, False: 900.0}
 POLL = 0.02
+ALARM_GRACE = 10.0  # seconds for a timed-out child to write its stacks and end
 STDERR_TAIL = 6000  # holds the stacks that a timed-out child writes (cmd_actor)
 
 HARD_CLASSES = ("leak", "dup", "scope_error", "warning_dropped")
@@ -538,7 +539,7 @@ class Child:
             # The time is over, so the exit status does not count, not even that of a child that ends just now.
             self.p.send_signal(signal.SIGALRM)
             try:
-                self.p.wait(timeout=10)
+                self.p.wait(timeout=ALARM_GRACE)
             except subprocess.TimeoutExpired:
                 self.p.kill()
                 self.p.wait()
