@@ -38,15 +38,15 @@ MCP HTTP 인증(`opencrab/mcp/http_app.py`)에서 토큰 조회가 저장소 오
 - 연결 풀 대기 초과(`sqlalchemy.exc.TimeoutError`).
 - `_auth_store`가 `available == False` 저장소를 돌려준 경우.
 
-그 밖의 예외는 이전처럼 `None`(401)이다. 해당하는 예: SQLite의 비잠금 `OperationalError`(테이블 부재, 열 부재, 파일 열기 실패, 입출력 오류), 연결 이후 질의 단계의 PostgreSQL 오류(`28P01`, 디스크 가득 참, 질의 취소, 교착), 서버형 `ProgrammingError`. 로컬 모드에서 DB 파일이 없으면 `_auth_store`가 `None`을 돌려주므로 이전처럼 401이다.
+그 밖의 예외는 이전처럼 401이다. 해당하는 예: SQLite의 비잠금 `OperationalError`(테이블 부재, 열 부재, 파일 열기 실패, 입출력 오류), 연결 이후 질의 단계의 PostgreSQL 오류(`28P01`, 디스크 가득 참, 질의 취소, 교착), 서버형 `ProgrammingError`. 로컬 모드에서 DB 파일이 없으면 `_auth_store`가 `None`을 돌려주므로 이전처럼 401이다.
 
 ## 구조
 
 ### 추출과 조회의 분리
 
 - `_presented(request, creds)`: 현재 `_check`의 분기 규칙을 그대로 옮긴다. 헤더가 있으면 헤더가 요청을 결정하고(Bearer 형식이면 그 토큰, 아니면 없음), 헤더가 없고 `allow_query_token`이면 쿼리 `token`을 쓴다. 후보가 없으면 `None`이다. 입출력이 없어 이벤트 루프에서 돈다.
-- `_check_off_loop`: 후보가 `None`이거나 공백뿐이면 풀에 넣지 않고 401이다. 후보가 있으면 `_lookup(presented)`를 워커에 제출한다. 결과 `None`은 401, `Principal`은 반환이다.
-- `_lookup`: 종전 `_verify`를 대신한다. 분류에 따라 `None`을 돌려주거나 503 `HTTPException`을 올린다.
+- `_check_off_loop`: 후보가 `None`이거나 공백뿐이면 풀에 넣지 않고 401이다. 후보가 있으면 `_lookup(presented)`를 워커에 제출한다. 결과 `Principal`은 반환하고, 까닭은 기록하고 401이다(#1256).
+- `_lookup`: 종전 `_verify`를 대신한다. 분류에 따라 401의 까닭을 돌려주거나(#1256) 503 `HTTPException`을 올린다.
 - 바뀌는 부작용 하나: 공백뿐인 쿼리 토큰은 이전에 401을 내기 전에 인증 저장소를 열고 `auth_sql`에 캐시했다. 이제 열지 않는다. 응답은 같다.
 
 ### 인증 워커(`_AuthWorker`)
@@ -67,7 +67,7 @@ MCP HTTP 인증(`opencrab/mcp/http_app.py`)에서 토큰 조회가 저장소 오
 
 ### 로그
 
-503마다 WARNING 한 줄을 남긴다. 내용은 고정 사유 코드(`store-busy`, `store-unavailable`, `deadline`, `queue-full`)뿐이다. 같은 사유는 10초에 한 번만 남긴다. 예외 원문, SQL, 토큰 해시를 싣지 않는다. `docs/observability-rules.md` 판정: 새 사용자 작업 경계나 trace를 만들지 않고 기존 `logger`에 고정 코드만 기록한다. 이 로그는 상시 수집과 집계가 아니다.
+503마다 WARNING 한 줄을 남긴다. 내용은 고정 사유 코드(`store-busy`, `store-unavailable`, `deadline`, `queue-full`)뿐이다. 같은 사유는 10초에 한 번만 남기고 줄인 횟수를 다음 줄에 붙인다. 401의 까닭도 같은 기록기가 남긴다(#1256). 예외 원문, SQL, 토큰 해시를 싣지 않는다. `docs/observability-rules.md` 판정: 새 사용자 작업 경계나 trace를 만들지 않고 기존 `logger`에 고정 코드만 기록한다. 이 로그는 상시 수집과 집계가 아니다.
 
 ### SOLID 판정
 

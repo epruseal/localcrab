@@ -5,7 +5,8 @@ PostgreSQL 서버는 오류 문장에 값을 싣는다. 제약 위반의 ``DETAI
 엔진의 ``hide_parameters=True``(#888)로는 이 값을 막지 못한다.
 
 문장을 읽고 안전한 부분만 고르는 방식은 쓰지 않는다. ``scripts/_migration_tables.py``의 선례가 세 번 새었다.
-그래서 이 모듈은 문장 대신 식별자만 낸다. 식별자는 예외 형 이름, SQLSTATE, 제약, 표, 열 이름이다.
+그래서 이 모듈은 문장 대신 식별자만 낸다. 식별자는 예외 형 이름, SQLSTATE, 제약, 표, 열 이름과
+SQLite 오류의 종류 이름이다.
 
 :func:`install`은 ``opencrab`` 패키지 import 때 한 번 돈다. ``logging``의 기록 factory를 감싼다. 기록이
 만들어질 때 예외 연쇄에 psycopg2 오류가 있으면 아래를 바꾼다. 그 밖의 기록은 바꾸지 않는다.

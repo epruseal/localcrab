@@ -1139,8 +1139,7 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
         # and never queue it (a full queue must not turn it into a 503).
         presented = _presented(request, creds)
         if presented is None or not presented.strip():
-            query_token = request.query_params.get("token") if allow_query_token else None
-            raise _unauthorized(credential_fault(request.headers.get("authorization"), query_token))
+            raise _unauthorized(credential_fault(request.headers.get("authorization"), presented))
         # The token lookup is a database read; a write committing on the same
         # file in this process could make it wait. Run it on the one auth
         # thread so the loop never waits on the database (and see the #302

@@ -49,7 +49,7 @@ tool_call id=12 at=2026-01-01T00:00:00Z tool=ontology_query seconds=1.234 status
 - `tool`은 등록된 도구 이름이다. 등록되지 않은 이름은 외부 입력이므로 `unknown`으로 적는다. REST의 질의는 `rest.query`다.
 - `status`는 다섯이다. `ok`, 도구가 `error`를 답한 `tool_error`, 도구 함수에 닿기 전에 거부한 `rejected`(모르는 도구, 인자 거부), 서버의 정지로 `write.lock`을 기다리다 그만둔 쓰기와 멈춤 신호인 `cancelled`, 그 밖의 예외인 `exception`이다. REST에서는 500 앞의 상태 코드가 `rejected`이고 그 뒤가 `tool_error`다. 일부만 저장한 적재는 `error`가 없으므로 `ok`다.
 - `results`는 답의 `results`, `nodes`, `edges`, `packs` 가운데 처음 나온 목록의 길이다. 목록이 없으면 `-`다. `warnings`는 답의 `warnings` 목록의 길이다.
-- `error=<이름> `은 도구가 코드가 정한 이름으로 오류를 답했을 때만 `tool_call` 앞에 붙는다(#1261). 예: `error=stale_source_locator tool_call id=13 ...`. 이름은 `ErrorName`(`opencrab/common/error_name.py`)으로 감싼 것만이다. 문장으로 된 오류는 값이 섞일 수 있어 적지 않고 `status=tool_error`만 남는다. 새 칸은 모두 `tool_call` 앞에 둔다. 앞 판의 읽는 도구는 `phases` 뒤에 칸이 더 있는 줄을 읽지 못하고, 앞에 있는 칸은 건너뛴다.
+- `error=<이름> `은 도구가 코드가 정한 이름으로 오류를 답했을 때만 `tool_call` 앞에 붙는다(#1261). 예: `error=stale_source_locator tool_call id=13 ...`. 이름은 `ErrorName`(`opencrab/common/error_name.py`)으로 감싼 것만이다. 문장으로 된 오류는 값이 섞일 수 있어 적지 않고 `status=tool_error`만 남는다. 새 칸은 모두 줄의 맨 앞, `error=`보다 앞에 둔다. 앞 판의 읽는 도구는 `phases` 뒤에 칸이 더 있는 줄을 읽지 못하고, 앞에 있는 칸은 건너뛴다.
 - `phases`는 검색 trace의 단계 이름마다 시간의 합과 횟수다. 바깥 단계는 안쪽 단계를 품으므로 합이 `seconds`보다 클 수 있다. `query.vector:0.410x2`는 벡터 검색이 두 번 돌아 모두 0.41초를 썼다는 뜻이다. 질문의 임베딩은 `query.bm25`와 `query.fts`가 도는 동안 다른 스레드에서 먼저 시작하므로(#1254), `query.vector`는 임베딩의 온 시간이 아니라 그 두 단계 뒤에 남은 기다림만 담는다. 단계가 없거나 하나라도 재지 못했으면 `-`다.
 
 질의, 팩 이름, 노드 id, 사용자, 인자와 예외 문장은 적지 않는다. 기록 실패는 답과 예외, 취소를 바꾸지 않는다. 줄은 서버의 기존 기록에 섞이고 따로 모으거나 지우지 않는다.
@@ -58,7 +58,7 @@ tool_call id=12 at=2026-01-01T00:00:00Z tool=ontology_query seconds=1.234 status
 
 `LOG_LEVEL`이 INFO보다 높으면 줄이 없고 재지도 않는다. stdio 서버의 기록 수준은 WARNING이라 줄이 나오지 않는다.
 
-`python scripts/tool_call_times.py <기록 파일> --since <시각>`은 도구마다 횟수, 중앙값, p95와 가장 오래 걸린 단계를 보인다. 거부된 호출은 횟수에만 센다. 오류는 이름마다 `tool_error(<이름>)`으로 센다.
+`python scripts/tool_call_times.py <기록 파일> --since <시각>`은 도구마다 횟수, 중앙값, p95와 가장 오래 걸린 단계를 보인다. 거부된 호출은 횟수에만 센다. 이름이 있는 오류는 `<상태>(<이름>)`으로 나눠 센다. 예: `tool_error(stale_source_locator)=3`.
 
 시험: `tests/test_issue573_tool_call_line.py`.
 
@@ -77,7 +77,7 @@ MCP token refused (unknown_token); answering 401; 37 more since the last line
 | `bad_header` | `Bearer`가 아닌 방식이다 | 헤더의 모양을 고친다 |
 | `unknown_token` | 모르는 토큰, 거둬들인 토큰, 정지된 사용자의 토큰이다. 셋은 나누지 않는다 | `opencrab token list`로 토큰을 살피고 다시 발급한다 |
 | `no_store` | 볼 인증 저장소가 없다(MCP만) | 서버의 자료 폴더와 설정을 본다 |
-| `lookup_failed: <오류>` | 다시 해도 풀리지 않는 조회 실패다(MCP만). 오류는 `safe_error_text`의 글이다 | 서버를 고친다 |
+| `lookup_failed: <오류>` | 다시 해도 풀리지 않는 조회 실패다(MCP만). 오류는 `safe_error_text`의 글이고, 오류가 달라도 한 까닭으로 센다 | 서버를 고친다 |
 
 - `no_store`와 `lookup_failed`는 WARNING이고 나머지는 INFO다. REST는 이 둘을 401로 답하지 않는다. 분류하지 않은 조회 오류는 500이다.
 - 503은 `token check unavailable (<까닭>); answering 503`이고 WARNING이다. 까닭은 [issue-580-auth-unavailable.md](./issue-580-auth-unavailable.md)에 있다.
@@ -98,7 +98,7 @@ HTTP 서버의 데우기(#959)는 실행마다 INFO 한 줄을 남긴다. 끝났
 
 ## REST 감사와 사용량 기록의 경계
 
-REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`나 `ApiContext.records`의 대기열(#949)을 거친다(#945). 기록하지 못하면 WARNING을 기록 하나에 한 줄 남기고, 응답은 바꾸지 않는다. 줄에는 이벤트 종류, 사용량 기록의 고정 경로와 오류 식별자(`safe_error_text`)만 적는다. 식별자는 오류 형 이름이고, PostgreSQL 오류에는 SQLSTATE와 제약, 표, 열 이름이 붙는다. 오류 자리의 고정 값은 셋이다. `unavailable`은 문서 저장소가 사용 불가인 경우, `queue full`은 대기 중인 기록이 상한(`_RECORD_LIMIT`)에 이르러 새 기록을 버린 경우, `server stopped`는 서버가 끝날 때까지 쓰기를 시작하지 못한 경우다. 이때 이벤트와 경로가 같은 기록은 한 줄로 묶고 수를 `count=<수>`로 붙인다. 정리 상한 뒤에 적는 줄이므로 로그의 속도가 종료를 늦추지 않게 하기 위해서다. 질문, 사용자 id, 토큰과 예외 원문은 적지 않는다. 노드와 엣지 쓰기의 `node_upsert`, `edge_upsert` 감사는 빌더가 남긴다. 그 실패는 영수증의 `audit`나 `docs` 상태가 알리므로 이 경계 밖이다. 프로세스 강제 종료로 빠진 기록도 이 경계 밖이다. 이때 대기열에 있던 기록은 응답이 이미 나갔어도 경고 없이 빠진다. 수는 `_RECORD_LIMIT`까지다.
+REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`나 `ApiContext.records`의 대기열(#949)을 거친다(#945). 기록하지 못하면 WARNING을 기록 하나에 한 줄 남기고, 응답은 바꾸지 않는다. 줄에는 이벤트 종류, 사용량 기록의 고정 경로와 오류 식별자(`safe_error_text`)만 적는다. 식별자는 오류 형 이름이고, PostgreSQL 오류에는 SQLSTATE와 제약, 표, 열 이름이, SQLite 오류에는 종류의 이름(`SQLITE_BUSY` 등)이 붙는다. 오류 자리의 고정 값은 셋이다. `unavailable`은 문서 저장소가 사용 불가인 경우, `queue full`은 대기 중인 기록이 상한(`_RECORD_LIMIT`)에 이르러 새 기록을 버린 경우, `server stopped`는 서버가 끝날 때까지 쓰기를 시작하지 못한 경우다. 이때 이벤트와 경로가 같은 기록은 한 줄로 묶고 수를 `count=<수>`로 붙인다. 정리 상한 뒤에 적는 줄이므로 로그의 속도가 종료를 늦추지 않게 하기 위해서다. 질문, 사용자 id, 토큰과 예외 원문은 적지 않는다. 노드와 엣지 쓰기의 `node_upsert`, `edge_upsert` 감사는 빌더가 남긴다. 그 실패는 영수증의 `audit`나 `docs` 상태가 알리므로 이 경계 밖이다. 프로세스 강제 종료로 빠진 기록도 이 경계 밖이다. 이때 대기열에 있던 기록은 응답이 이미 나갔어도 경고 없이 빠진다. 수는 `_RECORD_LIMIT`까지다.
 
 서버가 끝날 때 쓰는 중이던 기록은 저장됐는지 모른다. 이 기록은 `lost`가 아니라 WARNING `REST audit record not confirmed: event=<종류> endpoint=<경로>`로 한 줄 남기고, 그 뒤의 성공이나 실패는 적지 않는다.
 
@@ -154,7 +154,7 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
   - 초기화 실패: `SqliteVecStore`, 단일 SQLite 인증 저장소 열기의 경고는 #713과 같이 `db_errors.safe_error_text`를 싣는다.
   - 두 요약 함수는 예외를 올리지 않는다. 예외의 속성 읽기가 실패하면 형 이름만 돌려준다. 그래서 요약이 실패 영수증 반환과 예외 변환을 바꾸지 않는다.
   - GGUF 자동 다운로드 실패의 `RuntimeError`는 하위 예외의 형 이름과 수동 안내만 문장에 담는다. 원인은 `from exc` 연쇄로 남는다. 이 예외는 이 패키지가 올리므로 #895 판정이 문장을 응답에 실을 수 있다.
-  - 진단: 고정 메시지가 실패 자리를, 형 연쇄가 원인 종류를 보인다. 프레임이 더 필요하면 같은 입력으로 재현한다. 단일 SQLite 인증 저장소 열기 실패는 HTTP 기록에 형 이름과 `reason`만 남는다. 작성된 안내(미승인, 결속 불일치)는 같은 설정으로 CLI를 실행해 본다. 올리는 `SingleFileUnavailableError`의 문장이 그 안내를 담는다.
+  - 진단: 고정 메시지가 실패 자리를, 형 연쇄가 원인 종류를 보인다. 프레임이 더 필요하면 같은 입력으로 재현한다. 단일 SQLite 인증 저장소 열기 실패는 HTTP 기록에 형 이름, SQLite 오류의 종류와 `reason`만 남는다. 작성된 안내(미승인, 결속 불일치)는 같은 설정으로 CLI를 실행해 본다. 올리는 `SingleFileUnavailableError`의 문장이 그 안내를 담는다.
   - 범위 밖: 다른 저장소 쓰기 실패 경고, 위 세 자리 밖의 저장소 초기화 경고(로컬 그래프와 문서 저장소, PostgreSQL 저장소), 청크 적재와 검색의 경고는 #909에서 정한다.
   - 시험: `tests/test_issue906_prepare_warning_redaction.py`.
 - 이벤트와 표본의 용량을 제한한다. 초과나 누락이 발생하면 incomplete로 표시한다. 일부만 남은 기록을 완전한 기록으로 게시하거나 재생하지 않는다.

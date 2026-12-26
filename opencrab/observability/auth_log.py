@@ -17,13 +17,13 @@ REFUSED_INTERVAL = 60.0
 _SERVER_FAULTS = ("no_store", "lookup_failed")
 
 
-def credential_fault(header: str | None, query_token: str | None = None) -> str:
+def credential_fault(header: str | None, presented: str | None = None) -> str:
     """쓸 토큰이 없는 요청의 까닭. ``header``는 ``Authorization`` 헤더의 값이다.
 
-    ``query_token``은 쿼리 토큰을 켠 서버만 준다. 헤더가 있으면 헤더가 정한다.
+    ``presented``는 헤더가 없을 때 쿼리로 온 빈 토큰이다. 쿼리 토큰을 켠 서버만 준다. 헤더가 있으면 헤더가 정한다.
     """
     if header is None:
-        return "no_credential" if query_token is None else "empty_token"
+        return "no_credential" if presented is None else "empty_token"
     scheme = header.partition(" ")[0].lower()
     return "empty_token" if scheme in ("", "bearer") else "bad_header"
 

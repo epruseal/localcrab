@@ -108,16 +108,15 @@ def test_a_401_that_the_server_must_fix_is_a_warning(mcp, tmp_path, monkeypatch,
 def test_a_repeated_reason_is_one_line_with_a_count(mcp, monkeypatch, caplog):  # noqa: F811
     now = [1000.0]
     monkeypatch.setattr(auth_log, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    for _ in range(5):
-        _refused_by_mcp({})
     _refused_by_mcp({"Authorization": "Basic x"})  # 다른 까닭은 따로 센다
-    now[0] += auth_log.REFUSED_INTERVAL
-    for _ in range(2):
+    for seconds in (0, 20, 59.9, 60, 60, 130):
+        now[0] = 1000.0 + seconds
         _refused_by_mcp({})
     assert [line for _, line in _lines(caplog)] == [
-        "MCP token refused (no_credential); answering 401",
         "MCP token refused (bad_header); answering 401",
-        "MCP token refused (no_credential); answering 401; 4 more since the last line",
+        "MCP token refused (no_credential); answering 401",
+        "MCP token refused (no_credential); answering 401; 2 more since the last line",
+        "MCP token refused (no_credential); answering 401; 1 more since the last line",
     ]
 
 
