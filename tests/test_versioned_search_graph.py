@@ -11,7 +11,7 @@ import sqlite3
 import pytest
 
 from opencrab.stores.sql_store import shared_write_unit
-from tests._version_env import PACK, batch, event_item, law_item
+from tests._version_env import OTHER, PACK, batch, event_item, law_item
 from tests._version_search_env import SearchEnv
 
 pytestmark = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0),
@@ -157,6 +157,31 @@ def test_revision_anchor_expands_one_step_only(env, world):
     res = env.hybrid._graph_expand([world["anchor"]], 2, 20, pack_ids=[PACK], version=env.scope(), arrivals={})
     assert {r.graph_context["depth"] for r in res} == {1}
     assert "plain-a" not in {r.node_id for r in res}
+
+
+def test_the_answer_has_the_arrivals_of_both_searches(env, world, monkeypatch):
+    """#1249: 앞세운 팩의 검색만 닿은 앵커의 해석이 답에 있고, 두 검색이 다 준 해석은 한 번만 있다."""
+    from opencrab.versions.search import VersionScope
+
+    second = env.record(batch(law_item("law:X:2", "x2", valid_from="2025-01-01", body="zz-near omega anchor two",
+                                       edges=[{"relation": "cites", "to_id": "law:T:2"}])))["items"][0]["content_id"]
+    expand_all, searches = VersionScope.expand, []
+
+    def fewer(self, anchors, *, packs, **kw):
+        """팩이 여럿인 검색은 앵커의 몫이 모자라 둘째 앵커에 닿지 못한다."""
+        searches.append("own" if len(packs) == 1 else "all")
+        return expand_all(self, [a for a in anchors if len(packs) == 1 or a != second], packs=packs, **kw)
+
+    def arrivals(**kw):
+        searches.clear()
+        found = {i["node_id"]: i for i in env.query("zz-near omega", limit=20, **kw)["results"]}
+        return [(a["from_content_id"], a["arrival_jurisdiction"]) for a in found["law:T:2"]["arrivals"]]
+
+    monkeypatch.setattr(VersionScope, "expand", fewer)
+    first = [(world["anchor"], "KR"), (world["anchor"], "US")]
+    assert arrivals(pack_ids=[PACK, OTHER]) == first and searches == ["all"]
+    got = arrivals(pack_ids=None, auto_pack=True)
+    assert searches == ["all", "own"] and got == [*first, (second, "KR"), (second, "US")]
 
 
 def test_query_attaches_arrivals_after_the_merge(env, world):

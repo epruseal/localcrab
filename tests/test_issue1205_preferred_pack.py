@@ -207,3 +207,13 @@ def test_the_rerank_cap_holds():
     got = _ask(_Hq(_rows("ab" * 90)), limit=100, use_rerank=True)
     assert len(got.results) == 80 and Counter(r.node_id[0] for r in got.results)["a"] > 40
     assert sum("returns at most 80" in w for w in got.warnings) == 1
+
+
+def test_the_arrivals_of_both_rankings_are_joined_by_node():
+    """#1249: 전체 검색의 해석이 먼저다. 같은 해석은 한 번만 두고, 받은 목록은 바꾸지 않는다."""
+    a, b, c, d = ({"from_content_id": name} for name in "abcd")
+    whole, own = _found(("x", 0.9)), _found(("x", 0.8))
+    whole.arrivals, own.arrivals = {"x": [a, b], "only whole": [a]}, {"x": [dict(b), c], "only own": [d]}
+    joined = _take_turns(whole, own, 10).arrivals
+    assert joined == {"x": [a, b, c], "only whole": [a], "only own": [d]}
+    assert whole.arrivals["x"] == [a, b] and own.arrivals["x"] == [b, c]
