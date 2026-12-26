@@ -159,7 +159,8 @@ def test_other_errors_of_the_second_search_end_the_query(error):
 def _found(*rows: tuple[str, float], warnings: tuple[str, ...] = (), **folded: str) -> _Found:
     """(노드, 점수)의 순위. ``folded``는 대표 노드에 접힌 노드다."""
     return _Found([{"node_id": node, "score": score, "metadata": {"pack_id": "a"},
-                    **({"_folded_members": [{"node_id": folded[node], "score": score}]} if node in folded else {})}
+                    **({"_fold_bodies": frozenset("S"), "_folded_members": [{"node_id": folded[node], "score": score, "_fold_bodies": frozenset("S")}]}
+                       if node in folded else {})}
                    for node, score in rows], list(warnings))
 
 
@@ -180,7 +181,10 @@ def test_a_member_of_a_shown_group_is_not_shown_again():
     """접힌 노드가 다른 쪽에서 대표로, 또는 다른 묶음의 구성원으로 나와도 같은 결과다."""
     whole = _found(("x", 0.9), ("y", 0.5), x="m")
     assert [n for n, _ in _shown(_take_turns(whole, _found(("m", 0.8), ("p", 0.4)), 10))] == ["x", "p", "y"]
-    assert [n for n, _ in _shown(_take_turns(whole, _found(("q", 0.8), ("p", 0.4), q="m"), 10))] == ["x", "p", "y"]
+    own = _found(("q", 0.8), ("p", 0.4), q="m")
+    joined = _take_turns(whole, own, 10)
+    assert [n for n, _ in _shown(joined)] == ["x", "p", "y"]
+    assert [m["node_id"] for m in joined.items[0]["_folded_members"]] == ["m", "q"]
 
 
 def test_a_line_of_the_second_search_alone_says_so():

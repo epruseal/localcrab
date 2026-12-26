@@ -982,8 +982,24 @@ class _SqlDocStoreBase(abc.ABC):
             self._source_state_join(f"s.source_id=:source_id AND ({predicate})"),
             {"source_id": source_id, "sc_packs": scope.bind_value(transform)},
         )
-        if row is None:
-            return None
+        return None if row is None else self._exact_source(row, scope)
+
+    def get_sources_scoped_exact(self, source_ids: Collection[str], pack_ids: Collection[str]) -> dict[str, dict[str, Any]]:
+        """What ``get_source_scoped_exact`` gives for each id, in one statement (#1301). An id without a row has no entry."""
+        self._require_available()
+        scope = PackScope(pack_ids)
+        if not scope or not source_ids:
+            return {}
+        predicate, transform = _json_str_in(self._dialect, "s.metadata", "pack_id", ":sc_packs")
+        member, bind = self._dialect.in_string_array("s.source_id", ":ids")
+        rows = self._fetch_all(
+            self._source_state_join(f"{member} AND ({predicate})"),
+            {"ids": bind(sorted(set(source_ids))), "sc_packs": scope.bind_value(transform)},
+        )
+        entries = (self._exact_source(row, scope) for row in rows)
+        return {entry["source_id"]: entry for entry in entries if entry is not None}
+
+    def _exact_source(self, row: Any, scope: PackScope) -> dict[str, Any] | None:
         entry = self._row_to_source(row)
         if entry.get("property_decode_error"):
             return None

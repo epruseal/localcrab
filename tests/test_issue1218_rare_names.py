@@ -86,7 +86,7 @@ def test_only_the_mark_of_a_first_or_second_hit_counts():
 
 
 def _found(*nodes: str, folded: dict[str, str] | None = None, **kw: Any) -> _Found:
-    return _Found([{"node_id": n, "score": 1 - i / 100, **({"_folded_members": [{"node_id": (folded or {})[n]}]} if n in (folded or {}) else {})}
+    return _Found([{"node_id": n, "score": 1 - i / 100, **({"_fold_bodies": frozenset("S"), "_folded_members": [{"node_id": (folded or {})[n], "_fold_bodies": frozenset("S")}]} if n in (folded or {}) else {})}
                    for i, n in enumerate(nodes)], [], **kw)
 
 
@@ -95,13 +95,14 @@ def test_the_window_is_the_rerank_limit_when_that_is_smaller():
     assert [i["node_id"] for i in got.items] == ["w0", "o0", "w1", "w3"] and got.warnings == []
 
 
-def test_a_marked_hit_whose_group_is_passed_over_gives_the_line():
-    """고른 팩이 묶음의 다른 노드를 먼저 실으면 그 묶음은 건너뛴다(#1205). 알림 없이 사라지지는 않는다."""
-    got = _take_turns(_found("w0", "gold", folded={"gold": "same"}, tops=["gold"]), _found("same"), 10)
-    assert [i["node_id"] for i in got.items] == ["w0", "same"]
-    # ``limit``을 키워도 나오지 않으므로 그 말을 붙이지 않는다(#1275).
-    assert got.warnings == ["fusion: 1 top keyword hit(s) fall outside the returned results"]
-    got = _take_turns(_found("w0", "gold", "far", folded={"gold": "same"}, tops=["far"]), _found("same"), 1)
+def test_a_marked_hit_whose_copy_came_first_stays_in_the_answer():
+    """고른 팩이 묶음의 다른 노드를 먼저 실으면 표시한 결과는 그 자리의 구성원이다(#1303)."""
+    whole, own = _found("w0", "gold", folded={"gold": "same"}, tops=["gold"]), _found("same")
+    own.items[0]["_fold_bodies"] = frozenset("S")
+    got = _take_turns(whole, own, 10)
+    assert [i["node_id"] for i in got.items] == ["w0", "same"] and got.warnings == []
+    assert [m["node_id"] for m in got.items[1]["_folded_members"]] == ["gold"]
+    got = _take_turns(_found("w0", "far", tops=["far"]), _found("same"), 1)
     assert got.warnings == ["fusion: 1 top keyword hit(s) fall outside the returned results; a larger limit can show them"]
 
 

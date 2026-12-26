@@ -64,7 +64,7 @@
 | space 조건 | 벡터, FTS, PostgreSQL 원문 검색의 `spaces` 조건 | 행 메타데이터의 `space` 키를 읽는다. 키가 없으면 맞지 않는다 | 판본 구성 행의 메타데이터에는 `space`가 없다(#808 계약 7.7절). 그래서 space를 주면 개정본 원문과 벡터가 빠진다. 노드 BM25는 `(space, node_id)` 키라 빠지지 않는다 |
 | 그래프 확장 | `opencrab/ontology/query.py`의 `_graph_expand`, 저장소의 `find_neighbors` | 앵커는 앞 세 레그의 적중이다. 홉마다 팩 조건이 `WHERE`에 있다 | #809 R2가 개정본 노드와 엣지를 빼면 개정본 앵커가 확장되지 않는다 |
 | 결합 | `HybridQuery.query`의 재순위(`opencrab/ontology/reranker.py`의 `rerank`, `_merge_duplicate`)와 평면 병합 | `node_id`가 같은 적중을 하나로 합친다. 재순위 병합은 본문을 이어 붙인다 | 키가 같으면 다른 판본 본문이 한 결과가 된다 |
-| 접기와 레그 상위 | `_fold_identical_bodies`, `_reserve_leg_tops` | 같은 팩, 같은 원문 본문 집합을 하나로 접는다. 구성원은 `folded_duplicates`에 남는다 | 접힌 구성원의 판본 식별자가 응답에 없다 |
+| 접기와 레그 상위 | `_fold_identical_bodies`, `_reserve_leg_tops` | 같은 원문 본문 집합을 하나로 접는다(#1303부터 팩을 보지 않는다). 구성원은 `folded_duplicates`에 남는다 | 접힌 구성원의 판본 식별자가 응답에 없다 |
 | 응답 | `ontology_query`의 `to_cap_item`, `opencrab/services/result_caps.py`의 `cap_query_item`, `apply_response_budget` | 문자열 상한과 응답 예산(#511) | 좌표와 판본 필드가 없다 |
 | 원문 범위 | `ontology_get_source_range`, `_valid_locator` | locator `{version, source_id, pack_id, source_digest}` | 개정본 원문은 불변이라 바뀌지 않는다(#807 모델 8절) |
 
@@ -263,7 +263,7 @@
 
 ### 7.2 접기와 `body_digest`
 
-- `_fold_identical_bodies`는 바꾸지 않는다. 키는 지금처럼 `(팩, 원문 본문 집합)`이다. 같은 키의 결과는 대표 하나와 `folded_duplicates.members`로 접힌다.
+- `_fold_identical_bodies`는 바꾸지 않는다. 키는 원문 본문의 집합이다(이 설계 때는 팩도 들었고 #1303이 뺐다). 같은 키의 결과는 대표 하나와 `folded_duplicates.members`로 접힌다.
 - 접힌 대표와 구성원은 각자의 `version` 블록을 가진다(8.2절). 그래서 본문이 같은 두 판본(같은 내용의 다른 출처, 병행 판본의 같은 청크)이 접혀도 판본 식별자가 응답에 남는다.
 - 접기는 표시 묶음이다. 결과 단위 상태(`selected`의 내용 동일 판정)는 `body_digest`로 6.2절 함수가 정한다(#807 모델 3.1절). 접기는 상태를 바꾸지 않고, 상태는 접기를 바꾸지 않는다. 그래서 둘을 잇는 규칙을 더하지 않는다.
 - 접기 키에 수용되지 않은 판본이 들어갈 수 없다. 6절에서 이미 빠졌기 때문이다.
