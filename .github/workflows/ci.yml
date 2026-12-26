@@ -52,10 +52,6 @@ jobs:
 
       - uses: ./.github/actions/locked-env
 
-      - name: Lint (ruff)
-        if: matrix.shard == 1
-        run: ruff check .
-
       - name: Test
         env:
           SHARD: ${{ matrix.shard }}
@@ -101,8 +97,32 @@ jobs:
           overwrite: true
           if-no-files-found: warn
 
+  # 전체 시험의 목록은 조각을 기다리지 않고 함께 모은다(#1259). whole-suite가 이 목록에 조각의 기록을 견준다.
+  suite-list:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/locked-env
+
+      - name: Collect every test
+        run: |
+          mkdir -p .pytest_cache/shard
+          python -m pytest --collect-only -q --disable-warnings -o addopts='' > .pytest_cache/shard/suite.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-list
+          path: .pytest_cache/shard/
+          include-hidden-files: true
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Lint (ruff)
+        run: ruff check .
+
   whole-suite:
-    needs: test
+    needs: [test, suite-list]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -116,9 +136,7 @@ jobs:
           merge-multiple: true
 
       - name: Every test ran exactly once
-        run: |
-          python -m pytest --collect-only -q --disable-warnings -o addopts='' > .pytest_cache/suite.txt
-          python -m tests._shard check .pytest_cache/suite.txt .pytest_cache/shard/record-*.json
+        run: python -m tests._shard check .pytest_cache/shard/suite.txt .pytest_cache/shard/record-*.json
 
       - name: Coverage of all shards
         # 기록이 있는 묶음의 데이터 파일을 이름으로 적는다. 없는 파일이 있으면 combine이 실패한다.

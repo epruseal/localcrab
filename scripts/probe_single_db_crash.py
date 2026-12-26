@@ -39,6 +39,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import select
@@ -46,6 +47,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -65,6 +67,16 @@ def _paths(layout: str, d: Path) -> tuple[Path, Path]:
     return d / "doc_store.db", d / "vectors.db"
 
 
+@functools.cache
+def _empty_single_file(dim: int, collection_name: str) -> bytes:
+    """지원 스키마의 빈 단일 DB. 차원과 이름마다 프로세스에서 한 번 만든다(#1259).
+
+    팩 행이 없고 게시 전이라 식별자나 시각이 들지 않는다. 그래서 같은 내용을 여러 시험이 써도 된다.
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        return _build_single_file(Path(directory), dim, collection_name, {}).read_bytes()
+
+
 def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str = "vectors_kure",
                               legacy_ddl: dict[str, str] | None = None) -> Path:
     """실제 이관기가 만든 빈 단일 DB를 합성 시험에 제공한다.
@@ -74,6 +86,15 @@ def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str
     다시 만들지 않는다. packs면 SQLStore가 그 DDL에 없는 is_default와 status만 ALTER로 더하고 병합기는
     incarnation을 더한다. 그 DDL에 따라 결과가 지원 스키마가 아닐 수 있다.
     """
+    if legacy_ddl is not None:
+        return _build_single_file(directory, dim, collection_name, legacy_ddl)
+    output = directory / "single.db"
+    with output.open("xb") as out:
+        out.write(_empty_single_file(dim, collection_name))
+    return output
+
+
+def _build_single_file(directory: Path, dim: int, collection_name: str, legacy_ddl: dict[str, str]) -> Path:
     from opencrab.stores.local_graph_store import LocalGraphStore
     from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
     from opencrab.stores.sql_store import SQLStore
@@ -82,7 +103,7 @@ def _supported_single_fixture(directory: Path, *, dim: int, collection_name: str
 
     source = directory / "fixture-source"
     source.mkdir()
-    for filename, ddl in (legacy_ddl or {}).items():
+    for filename, ddl in legacy_ddl.items():
         conn = sqlite3.connect(source / filename)
         try:
             conn.executescript(ddl)

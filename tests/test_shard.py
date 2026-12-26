@@ -20,21 +20,25 @@ def _records(*ran: list[str]) -> list[dict]:
 
 
 @pytest.mark.parametrize("shards", [1, 3, 7])
-def test_split_puts_every_file_in_exactly_one_group(shards):
-    """시간표에 없는 새 파일도 한 조각에 들고, 시간표에만 있는 지운 파일은 들지 않는다."""
-    files = [f"tests/test_{i}.py" for i in range(20)]
-    durations = {file: float(i) for i, file in enumerate(files[:15])} | {"tests/test_gone.py": 99.0}
-    groups = _shard.split(files + files, durations, shards)
-    assert len(groups) == shards
-    assert sorted(file for group in groups for file in group) == sorted(files)
-    assert groups == _shard.split(files[::-1], durations, shards)
+def test_every_file_belongs_to_exactly_one_shard(shards):
+    """시간표에 없는 새 파일도 한 조각에 들고, 새 파일들이 한 조각에 몰리지 않는다."""
+    plugins = [_shard._Shard(f"{shard}/{shards}", None, _REPO_ROOT) for shard in range(1, shards + 1)]
+    timed = json.loads(_shard.DURATIONS.read_text(encoding="utf-8"))
+    new = [f"tests/새 폴더/test_new_{i}.py" for i in range(100)]
+    for file in [*timed, *new]:
+        assert sum(plugin.owns(_REPO_ROOT / file) for plugin in plugins) == 1, file
+    for plugin in plugins:
+        assert any(plugin.owns(_REPO_ROOT / file) for file in new)
+    # 시간표에 있는 파일은 시간으로 고르게 나눈 조각에 든다.
+    for plugin, group in zip(plugins, _shard.split(timed, shards), strict=True):
+        assert all(plugin.owns(_REPO_ROOT / file) for file in group)
 
 
 def test_split_balances_by_duration():
-    durations = {"a": 60.0, "b": 30.0, "c": 20.0, "d": 10.0}
-    assert _shard.split(["a", "b", "c", "d"], durations, 2) == [["a"], ["b", "c", "d"]]
+    durations = {"d": 10.0, "a": 60.0, "b": 30.0, "c": 20.0}
+    assert _shard.split(durations, 2) == [["a"], ["b", "c", "d"]]
     # 시간이 같으면 이름 순이다. 조각마다 다른 프로세스에서 나누므로 순서가 프로세스에 기대면 안 된다.
-    assert _shard.split(list("hgfedcba"), {}, 2) == [list("aceg"), list("bdfh")]
+    assert _shard.split(dict.fromkeys("hgfedcba", 1.0), 2) == [list("aceg"), list("bdfh")]
 
 
 def test_check_accepts_a_complete_run_and_names_each_gap():
@@ -54,16 +58,17 @@ def suite(tmp_path):
     folder.mkdir()
     (folder / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
 
-    def run(*args: object) -> subprocess.CompletedProcess:
+    def run(*args: object, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tests._shard", *map(str, args)],
-            cwd=folder, env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)}, capture_output=True, text=True, timeout=120)
+            cwd=folder, env={**os.environ, "PYTHONPATH": str(_REPO_ROOT), **(env or {})},
+            capture_output=True, text=True, timeout=120)
 
     return folder, run
 
 
-def _check(run, listing: Path, *records: Path) -> subprocess.CompletedProcess:
-    listing.write_text(run("--collect-only", "--disable-warnings").stdout, encoding="utf-8")
+def _check(run, listing: Path, *records: Path, args: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    listing.write_text(run("--collect-only", "--disable-warnings", *args).stdout, encoding="utf-8")
     return subprocess.run([sys.executable, "-m", "tests._shard", "check", str(listing), *map(str, records)],
                           cwd=_REPO_ROOT, capture_output=True, text=True, timeout=120)
 
@@ -107,3 +112,36 @@ def test_check_refuses_a_shard_that_stopped_early_with_exit_code_zero(suite, tmp
     refused = _check(run, tmp_path / "suite.txt", record)
     assert refused.returncode == 1
     assert "돌지 않은 시험 2건" in refused.stderr
+
+
+@pytest.mark.parametrize("args, imported, count", [
+    ((), "abcde", 10),
+    (("test_a.py", "test_b.py::test_one", "sub"), "abcd", 7),
+    (("-k", "two"), "abcde", 5),
+    (("sub", "linked"), "cde", 6),
+])
+def test_shards_run_the_selected_tests_once_and_import_only_their_own_files(suite, tmp_path, args, imported, count):
+    """폴더, 링크한 폴더, 파일, 시험 이름과 ``-k``로 고른 실행도 정확히 한 번씩 돌고, 폴더에서 찾은 남의 파일은
+    import하지 않는다."""
+    folder, run = suite
+    (folder / "sub").mkdir()
+    (tmp_path / "outside").mkdir()
+    (folder / "linked").symlink_to(tmp_path / "outside", target_is_directory=True)
+    for path in ("test_a.py", "test_b.py", "sub/test_c.py", "sub/test_d.py", "linked/test_e.py"):
+        (folder / path).write_text(
+            "import os, pathlib\n\n"
+            "if log := os.environ.get('IMPORT_LOG'):\n"
+            "    with pathlib.Path(log).open('a') as out:\n        out.write(__name__[-1])\n\n"
+            "def test_one():\n    pass\n\ndef test_two():\n    pass\n", encoding="utf-8")
+    records, seen = [tmp_path / "1.json", tmp_path / "2.json"], []
+    for shard, record in enumerate(records, 1):
+        log = tmp_path / f"imported-{shard}"
+        done = run("--shard", f"{shard}/2", f"--shard-record={record}", *args, env={"IMPORT_LOG": str(log)})
+        assert done.returncode == 0, done.stdout + done.stderr
+        seen.append(log.read_text(encoding="utf-8"))
+    checked = _check(run, tmp_path / "suite.txt", *records, args=args)
+    assert checked.returncode == 0, checked.stderr
+    assert f"전체 시험 {count}건을 모두 한 번씩" in checked.stdout
+    # 이름을 적은 파일은 pytest가 거를지 묻지 않으므로 두 조각이 모두 읽는다.
+    named = [arg[5] for arg in args if arg.startswith("test_")]
+    assert sorted(seen[0] + seen[1]) == sorted([*imported, *named])
