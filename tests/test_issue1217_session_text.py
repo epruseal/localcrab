@@ -130,15 +130,17 @@ def test_a_source_that_the_question_leaves_out_is_not_the_text(env, space, shown
     assert [r["node_id"] for r in _query(env, **VECTOR)] == ["s1#text"]
 
 
+@pytest.mark.parametrize("same", [False, True], ids=["another text", "the index text of the record"])
 @pytest.mark.parametrize("asked, shown", [(["evidence"], "s1#text"), (["evidence", "claim"], "s1"), (None, "s1")])
-def test_a_source_of_the_record_that_the_question_leaves_out_is_not_its_text(env, asked, shown):  # noqa: F811
+def test_a_source_of_the_record_that_the_question_leaves_out_is_not_its_text(env, asked, shown, same):  # noqa: F811
     """#1249: 기록과 id가 같은 원문이 질의의 공간 밖에 있으면 결과는 그 원문을 보이지 않는다. 그때는 본문이 나온다."""
     _save(env, "s1", "본문")
-    env.seed_source("s1", "기록의 원문", space="claim", vector=False)
     env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "s1"))
+    own = env.vec.query(query_text="zz-near", n_results=20)[0]["document"] if same else "기록의 원문"
+    env.seed_source("s1", own, space="claim", vector=False)
     [old], [new] = _as_before(env, spaces=asked, **VECTOR), _query(env, spaces=asked, **VECTOR)
     assert old["node_id"] == "s1" and new["node_id"] == shown and _place(new) == _place(old)
-    assert new["text"].startswith("본문") if shown != "s1" else "기록의 원문" in new["text"]
+    assert new["text"].startswith("본문") if shown != "s1" else own in new["text"]
 
 
 def test_a_record_with_an_empty_text_shows_the_text_of_the_session(env):  # noqa: F811

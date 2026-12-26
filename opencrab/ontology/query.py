@@ -1765,9 +1765,14 @@ class HybridQuery:
                     result.text,
                     permitted_packs=proof_packs,
                 )
+                node_row = _result_text.is_node_document(result.source_id, result.metadata)
+                source_space = None if proven is None else proven[1].get("space")
+                if node_row and spaces and source_space and source_space not in spaces:
+                    # The index text of the node is also the text of a source that the question leaves out (#1249).
+                    proven = None
                 if proven is not None:
                     item[_PRIVATE_PROVENANCE], item[_ROW_METADATA] = proven
-                elif _result_text.is_node_document(result.source_id, result.metadata):
+                elif node_row:
                     item[_NODE_DOCUMENT] = True
             result_lists.append(_tag_fold_bodies(vector_items))
 
@@ -2276,7 +2281,8 @@ class HybridQuery:
             """The evidence node of this type in the pack, and the space of the text that a result shows for it.
 
             The space is None without a text. A source row without a space gives "". A result does not
-            show a source row of a space that the question leaves out (``_with_own_source``).
+            show a source row of a space that the question leaves out (``_with_own_source``). A revision
+            shows its row in any space, but no text node can have the id that its place would need.
             """
             node = read_node(node_id) or {}
             if (node.get("space"), node.get("node_type"), node.get("pack_id")) != ("evidence", node_type, pack_id):
