@@ -10,6 +10,8 @@ import socket
 import time
 
 import pytest
+import uvicorn
+from fastapi import Response
 
 from apps.api import main as api
 from opencrab.mcp import http_app as http_mod
@@ -52,17 +54,55 @@ def test_half_a_body_does_not_delay_the_stop(serve, app, path, token, timeout): 
 
 def test_the_other_middlewares_see_the_503():
     for app in (http_mod.create_app(), api.app):
-        assert app.user_middleware[-1].cls is http_mod.EndBodyReadAtStop
+        assert app.user_middleware[-1].cls is http_mod.AnswerCutBodyAtStop
+
+
+@pytest.mark.parametrize("name", ["cli", "rest"])
+def test_a_complete_body_is_served_when_the_app_reads_it_after_the_grace(clean_state, monkeypatch, name):  # noqa: F811
+    """토큰 확인이 유예 뒤에 끝난 요청이다. uvicorn과 앱의 미들웨어를 모두 지나서 읽는다."""
+    app = http_mod.create_app() if name == "cli" else api.app
+    bodies = []
+
+    async def late(scope, receive, send):
+        await asyncio.sleep(0.2)  # 서버가 본문을 다 받는다
+        http_mod._begin_shutdown()
+        bodies.append(await receive())
+        await Response("done")(scope, receive, send)
+
+    monkeypatch.setattr(http_mod, "_BODY_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(app, "router", late)
+    monkeypatch.setattr(app, "middleware_stack", app.build_middleware_stack())
+
+    async def run() -> bytes:
+        server = uvicorn.Server(uvicorn.Config(app, port=0, lifespan="off", ws="none", log_config=None))
+        serving = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.01)
+        reader, writer = await asyncio.open_connection(*server.servers[0].sockets[0].getsockname())
+        writer.write(b"POST /mcp HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-length: 4\r\n\r\nbody")
+        answer = await reader.read()
+        writer.close()
+        server.should_exit = True
+        await serving
+        return answer
+
+    answer = asyncio.run(asyncio.wait_for(run(), _WAIT))
+    assert answer.startswith(b"HTTP/1.1 200 "), answer
+    assert bodies == [{"type": "http.request", "body": b"body", "more_body": False}]
 
 
 # ---------------------------------------------------------------------------
-# 미들웨어 하나
+# 미들웨어 둘만
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture
 def grace(clean_state, monkeypatch):  # noqa: F811
     monkeypatch.setattr(http_mod, "_BODY_GRACE_SECONDS", 0.3)
+
+
+def _both(inner):
+    return http_mod.EndBodyReadAtStop(http_mod.AnswerCutBodyAtStop(inner))
 
 
 def _serve_one(receive, *, stop: bool = True):
@@ -92,7 +132,7 @@ def _serve_one(receive, *, stop: bool = True):
         if stop:
             http_mod._begin_shutdown()
         scope = {"type": "http", "method": "POST", "path": "/"}
-        await asyncio.wait_for(http_mod.EndBodyReadAtStop(inner)(scope, receive, send), _WAIT)
+        await asyncio.wait_for(_both(inner)(scope, receive, send), _WAIT)
         return time.monotonic() - started
 
     seconds = asyncio.run(run())
@@ -138,7 +178,6 @@ def test_a_last_part_after_the_grace_is_too_late(grace, pause):
 
 
 def test_a_body_that_the_server_already_has_is_served_after_the_grace(grace, monkeypatch):
-    """토큰 확인이 늦게 끝나 유예 뒤에 처음 읽는 요청이다."""
     monkeypatch.setattr(http_mod, "_BODY_GRACE_SECONDS", 0.0)
 
     async def receive():
@@ -200,7 +239,7 @@ def test_an_answer_that_started_before_the_cut_goes_on(grace):
 
     async def run() -> None:
         http_mod._begin_shutdown()
-        await http_mod.EndBodyReadAtStop(inner)({"type": "http"}, receive, send)
+        await _both(inner)({"type": "http"}, receive, send)
 
     asyncio.run(run())
     assert sent == ["start", "end"]
@@ -234,7 +273,7 @@ def test_a_request_whose_body_is_complete_keeps_its_own_wait(grace):
             sent.append(message["status"])
 
         started = time.monotonic()
-        await http_mod.EndBodyReadAtStop(inner)({"type": "http"}, receive, send)
+        await _both(inner)({"type": "http"}, receive, send)
         return sent, time.monotonic() - started
 
     sent, seconds = asyncio.run(run())
@@ -262,7 +301,7 @@ def test_the_read_below_cleans_up_before_the_request_goes_on(grace, ended_by):
         pass
 
     async def run() -> None:
-        request = asyncio.create_task(http_mod.EndBodyReadAtStop(inner)({"type": "http"}, receive, send))
+        request = asyncio.create_task(_both(inner)({"type": "http"}, receive, send))
         await asyncio.wait([request], timeout=0.05)
         if ended_by == "cancel":
             request.cancel()

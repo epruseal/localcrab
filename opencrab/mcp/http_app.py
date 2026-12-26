@@ -426,11 +426,12 @@ class EndBodyReadAtStop:
 
     A client can send a part of a body and then nothing. Most uvicorn versions wait
     for the rest until the graceful timeout. ``_BODY_GRACE_SECONDS`` after a stop
-    signal the read ends as if the client had left, and the client gets a 503 in
-    place of the answer to a cut body. No REST handler and no tool ran yet: both need
-    the whole body. A request whose body is complete runs as before.
+    signal the read ends as if the client had left. ``AnswerCutBodyAtStop`` then
+    answers. A request whose body is complete runs as before.
 
-    It must be the innermost middleware, so that the others see the 503.
+    It must be the outermost middleware. The ``receive()`` of the server returns a part
+    that it already has without a pause, so a late limit cannot cancel that read. The
+    ``receive()`` of an ``http`` middleware pauses after it has the part.
     """
 
     def __init__(self, app: Any) -> None:
@@ -444,10 +445,10 @@ class EndBodyReadAtStop:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        complete = cut = started = False
+        complete = False
 
         async def read() -> Any:
-            nonlocal complete, cut
+            nonlocal complete
             if complete:
                 return await receive()
             loop = asyncio.get_running_loop()
@@ -469,9 +470,36 @@ class EndBodyReadAtStop:
                 if not limit.expired():
                     raise
                 got = {"type": "http.disconnect"}
-            complete = got["type"] == "http.request" and not got.get("more_body", False)
-            # uvicorn 0.43 and 0.44 end the read themselves at a stop.
-            cut = _stopping and got["type"] == "http.disconnect"
+            complete = _ends_body(got)
+            return got
+
+        await self.app(scope, read, send)
+
+
+class AnswerCutBodyAtStop:
+    """ASGI middleware that answers 503 when a stop cut the request body (#1282).
+
+    The app answers a cut body with 400, but the client did nothing wrong. No REST
+    handler and no tool ran yet: both need the whole body. So the client can send the
+    request again. It must be the innermost middleware, so that the others see the 503.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        complete = cut = started = False
+
+        async def read() -> Any:
+            nonlocal complete, cut
+            got = await receive()
+            if not complete:
+                complete = _ends_body(got)
+                # uvicorn 0.43 and 0.44 end the read themselves at a stop.
+                cut = _stopping and got["type"] == "http.disconnect"
             return got
 
         async def answer(message: Any) -> None:
@@ -488,6 +516,19 @@ class EndBodyReadAtStop:
                 headers={"Retry-After": TOKEN_STORE_RETRY_AFTER, **_NO_STORE},
             )
             await stopping(scope, receive, send)
+
+
+def _ends_body(message: Any) -> bool:
+    return message["type"] == "http.request" and not message.get("more_body", False)
+
+
+def install_body_read_stop(app: FastAPI) -> None:
+    """Add the two body middlewares of #1282, one inside and one outside all others.
+
+    Call it on both apps that mount ``mcp_router``, after every other install.
+    """
+    app.user_middleware.append(Middleware(AnswerCutBodyAtStop))
+    app.add_middleware(EndBodyReadAtStop)
 
 
 def _running_label(call: str | dict[str, Any]) -> str:
@@ -1524,14 +1565,13 @@ def create_app(*, allow_query_token: bool = False) -> FastAPI:
             "See docs/mcp-client-auth.md."
         )
 
-    app = RequestContextApp(
-        docs_url=None, redoc_url=None, lifespan=_startup_registry_check, middleware=[Middleware(EndBodyReadAtStop)]
-    )
+    app = RequestContextApp(docs_url=None, redoc_url=None, lifespan=_startup_registry_check)
     app.include_router(mcp_router(allow_query_token=allow_query_token))
     # #136: guard first, no_store second -- the later registration is the
     # outer middleware, and no-store must wrap the guard's 403 responses.
     install_mcp_origin_guard(app)
     install_mcp_no_store(app)
+    install_body_read_stop(app)
 
     @app.get("/healthz")
     async def healthz():  # auth-exempt: lets cloudflared / monitoring probe freely

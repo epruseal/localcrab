@@ -31,7 +31,6 @@ from pydantic import (
 )
 from pydantic.functional_validators import ModelWrapValidatorHandler
 from pydantic_core import to_jsonable_python
-from starlette.middleware import Middleware
 
 from opencrab.auth import TOKEN_STORE_RETRY_AFTER, Principal
 from opencrab.common.graph_identity import (
@@ -45,7 +44,6 @@ from opencrab.config import get_settings
 from opencrab.grammar.meanings import GrammarNameError
 from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import WriteLockBusyError, close_quietly, write_lock
-from opencrab.mcp.http_app import EndBodyReadAtStop
 from opencrab.mcp.tools import client_error_text, safe_tool_error
 from opencrab.observability import db_errors
 from opencrab.observability.error_origin import OperatorActionError, type_or_action
@@ -652,7 +650,6 @@ app = RequestContextApp(
     title="OpenCrab SaaS API",
     version="2.0.0",
     lifespan=lifespan,
-    middleware=[Middleware(EndBodyReadAtStop)],
 )
 
 cors_origins = [
@@ -1725,6 +1722,7 @@ def set_pack_visibility(
 
 from opencrab.mcp.http_app import (  # noqa: E402
     RunningRequests,
+    install_body_read_stop,
     install_mcp_no_store,
     install_mcp_origin_guard,
     mcp_router,
@@ -1739,8 +1737,9 @@ app.include_router(mcp_router())
 # wrap the guard's 403 responses too.
 install_mcp_origin_guard(app)
 install_mcp_no_store(app)
-# #933: outermost, so that it sees the whole request. It changes no response.
+# #933: outside the others, so that it sees the whole request. It changes no response.
 app.add_middleware(RunningRequests)
+install_body_read_stop(app)
 
 
 if __name__ == "__main__":
