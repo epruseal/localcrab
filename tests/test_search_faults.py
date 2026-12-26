@@ -7,9 +7,11 @@ Design: docs/issue-542-fault-injection.md, section 7.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,6 +33,36 @@ def test_the_groups_cover_every_scenario_once_and_each_has_a_test_file():
     assert sorted(sid for group in s0.GROUPS for sid in s0.scenarios(group)) == sorted(faults.SCENARIOS)
     for group in s0.GROUPS:
         assert f'check_group(tmp_path, "{group}")' in (REPO_ROOT / f"tests/test_search_faults_{group}.py").read_text("utf-8")
+
+
+@pytest.mark.parametrize("ended_by, rc", [("alarm", -signal.SIGALRM), ("parent", None)])
+def test_a_child_that_stops_making_progress_names_its_place(tmp_path, ended_by, rc):
+    """#1185: 시간 제한에 걸린 자식은 몇 번째이고 어떤 인자로 떴으며 어느 함수에서 멈췄는지를 실패 문장에 남긴다."""
+    empty = tmp_path / "empty.env"
+    empty.write_text("", encoding="utf-8")
+    ctx = SimpleNamespace(root=tmp_path, corpus=tmp_path, empty_env=empty, child_timeout=120.0)
+    sc = faults.Scenario(ctx, "C3")
+    sc.dir.mkdir()
+    child = sc.spawn("backfill", "--batch", "7", "--wait-go", stdin=True)
+    assert child.wait_tag("waiting", 120), child.stderr_text()
+    if ended_by == "alarm":
+        child.signal(signal.SIGALRM)
+    else:
+        ctx.child_timeout = 0.1
+    with pytest.raises(faults.NotInjectedError, match=rf"C3: child 1 backfill --batch 7 --wait-go timed out \(rc={rc}\)") as failed:
+        sc.finish(child)
+    assert "in _wait_go" in str(failed.value)
+
+
+@pytest.mark.parametrize("then", ["sys.exit(0)", "time.sleep(600)"])
+def test_a_child_over_the_limit_has_no_exit_status(tmp_path, then):
+    """#1185: 하네스의 상한이 지난 자식은 신호를 무시하고 정상으로 끝나거나 끝나지 않아도 시간 초과다."""
+    code = f"import signal, sys, time; signal.signal(signal.SIGALRM, lambda *_: {then}); print('@@ up 1', flush=True); time.sleep(600)"
+    popen = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    child = faults.Child(popen, tmp_path / "child.log", "stub")
+    assert child.wait_tag("up", 60), child.stderr_text()
+    assert child.finish(0.1) is None
+    assert popen.returncode == (0 if "exit" in then else -signal.SIGKILL)
 
 
 def _hit(node_id: str, score: float) -> dict:
