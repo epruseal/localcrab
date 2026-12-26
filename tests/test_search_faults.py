@@ -1,20 +1,21 @@
-"""#542 fault injection harness: judge self test and S0 end to end.
+"""#542 fault injection harness: judge self test and the parts of the harness. The S0 end-to-end groups and
+the signal timing tests are in the ``test_search_faults_*.py`` files (#1259).
 
 Design: docs/issue-542-fault-injection.md, section 7.
 """
 
 from __future__ import annotations
 
-import json
 import os
-import signal
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from scripts import search_faults as faults
+from tests import _search_faults_s0 as s0
 from tests._search_memory_guard import skip_if_memory_was_low
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +25,26 @@ def test_judge_detects_every_planted_case():
     results = faults.selftest_cases()
     assert results, "selftest produced no cases"
     assert [(name, actual) for name, expected, actual in results if expected != actual] == []
+
+
+def test_the_groups_cover_every_scenario_once_and_each_has_a_test_file():
+    """#1259: 시나리오를 더했는데 어느 묶음도 돌리지 않으면 실패한다."""
+    assert sorted(sid for group in s0.GROUPS for sid in s0.scenarios(group)) == sorted(faults.SCENARIOS)
+    for group in s0.GROUPS:
+        assert f'check_group(tmp_path, "{group}")' in (REPO_ROOT / f"tests/test_search_faults_{group}.py").read_text("utf-8")
+
+
+def test_a_child_that_stops_making_progress_names_its_place(tmp_path):
+    """#1185: 시간 제한에 걸린 자식은 몇 번째이고 어떤 인자로 떴으며 어느 함수에서 멈췄는지를 실패 문장에 남긴다."""
+    empty = tmp_path / "empty.env"
+    empty.write_text("", encoding="utf-8")
+    ctx = SimpleNamespace(root=tmp_path, corpus=tmp_path, empty_env=empty, child_timeout=8.0)
+    sc = faults.Scenario(ctx, "C3")
+    sc.dir.mkdir()
+    child = sc.spawn("backfill", "--batch", "7", "--wait-go", stdin=True)
+    with pytest.raises(faults.NotInjectedError, match=r"C3: child 1 backfill --batch 7 --wait-go timed out") as failed:
+        sc.finish(child)
+    assert "in _wait_go" in str(failed.value)
 
 
 def _hit(node_id: str, score: float) -> dict:
@@ -50,33 +71,6 @@ def test_db_matches_oracle_judges_hits_and_coverage(name, got, expected):
     assert faults._db_matches_oracle(got, want) is expected, name
 
 
-def _run(args: list[str], tmp_path: Path, script: str) -> subprocess.CompletedProcess:
-    tmp = tmp_path / "tmp"
-    tmp.mkdir(exist_ok=True)
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(tmp))
-    return skip_if_memory_was_low(subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / script), *args],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=1500,
-    ))
-
-
-def _failed_checks(report: dict) -> list[tuple[str, str, str, object]]:
-    """Return the failed checks of each scenario step, so a CI failure names the step that missed its injection."""
-    return [(sc["id"], st["name"], c["name"], c["detail"])
-            for sc in report.get("scenarios", []) for st in sc["steps"] for c in st["checks"] if not c["ok"]]
-
-
-def _prepare_s0(tmp_path: Path) -> tuple[Path, Path]:
-    corpus = tmp_path / "corpus"
-    generated = _run(["generate", "--preset", "S0", "--seed", "542", "--out", str(corpus)],
-                     tmp_path, "search_corpus.py")
-    assert generated.returncode == 0, generated.stdout + generated.stderr
-    work = tmp_path / "work"
-    loaded = _run(["load", "--corpus", str(corpus), "--work", str(work)], tmp_path, "search_baseline.py")
-    assert loaded.returncode == 0, loaded.stdout + loaded.stderr
-    return corpus, work
-
-
 @pytest.mark.parametrize("key,value,skipped", [("MemAvailable", 0, True), ("VmRSS", 1 << 62, False)])
 def test_only_low_memory_skips_an_aborted_harness(tmp_path, key, value, skipped):
     """#563: the guard of the whole machine is not a defect. Every other abort stays a failure."""
@@ -96,25 +90,6 @@ def test_only_low_memory_skips_an_aborted_harness(tmp_path, key, value, skipped)
             assert skip_if_memory_was_low(done) is done
         except pytest.skip.Exception as skip:  # an escaped skip would hide this failure
             pytest.fail(f"skipped another abort: {skip}")
-
-
-def test_s0_fault_run_injects_every_scenario(tmp_path):
-    corpus, work = _prepare_s0(tmp_path)
-
-    report_path = tmp_path / "faults.json"
-    ran = _run(["run", "--corpus", str(corpus), "--work", str(work), "--run-root", str(tmp_path / "faults"),
-                "--out", str(report_path)], tmp_path, "search_faults.py")
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["verdict"] == "COMPLETE", (report.get("reasons"), _failed_checks(report),
-                                             ran.stdout[-3000:], ran.stderr[-3000:])
-    assert ran.returncode == 0
-    values = {s["id"]: s["value"] for s in report["scenarios"]}
-    assert set(values) == set(faults.SCENARIOS)
-    # Product verdicts are observations (design 7); only the injection is asserted.
-    assert all(v != "not_injected" for v in values.values()), values
-    assert all(v != "unavailable" or sid == "D1b" for sid, v in values.items()), values
-    for scenario in report["scenarios"]:
-        assert (tmp_path / "faults" / scenario["id"] / "result.json").exists()
 
 
 _HEAVY = ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000) "
@@ -208,41 +183,3 @@ def test_cancel_slot_reports_a_replaced_connection_that_stays_open(tmp_path):
     old.set_progress_handler(None, 0)
     old.close()
     store.close()
-
-
-def _ignore_signals() -> None:
-    """셸의 ``&``나 nohup처럼 신호를 무시하는 처분을 물려준다(#931)."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-
-
-@pytest.mark.parametrize(("ro_delay", "budget_scale", "scenarios", "before"), [
-    pytest.param("0.5", "1", "C3,K1", None, id="parent_stall"),
-    pytest.param("0", "50", "C3", None, id="fast_runner"),
-    pytest.param("5", "1", "K3", None, id="parent_stall_drain"),
-    pytest.param("0", "1", "C3", _ignore_signals, id="ignoring_parent"),
-])
-def test_signal_injection_does_not_depend_on_runner_speed(tmp_path, ro_delay, budget_scale, scenarios, before):
-    """#596, #597: the C3, K1 and K3 signals land on a live child when the parent stalls or the runner is fast.
-
-    The child script stalls the parent after every progress read by ``ro_delay``
-    seconds and scales the --max-seconds budget by ``budget_scale``. The harness
-    has to confirm the injection of every selected scenario anyway. #931: also when
-    the harness inherits ignored signals (``before``).
-    """
-    corpus, work = _prepare_s0(tmp_path)
-    report_path = tmp_path / "faults.json"
-    tmp = tmp_path / "tmp"
-    tmp.mkdir(exist_ok=True)
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(tmp))
-    ran = skip_if_memory_was_low(subprocess.run(
-        [sys.executable, str(REPO_ROOT / "tests" / "search_faults_timing_child_596.py"), ro_delay, budget_scale,
-         "run", "--corpus", str(corpus), "--work", str(work), "--run-root", str(tmp_path / "faults"),
-         "--out", str(report_path), "--scenarios", scenarios],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=1500, preexec_fn=before))
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["verdict"] == "COMPLETE", (report.get("reasons"), _failed_checks(report),
-                                             ran.stdout[-3000:], ran.stderr[-3000:])
-    values = {s["id"]: s["value"] for s in report["scenarios"]}
-    assert set(values) == set(scenarios.split(","))
-    assert all(v != "not_injected" for v in values.values()), values
