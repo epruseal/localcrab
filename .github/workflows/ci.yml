@@ -10,7 +10,8 @@ on:
   pull_request:
 
 # 새 커밋은 같은 PR이나 main의 앞 실행을 취소한다. main의 뒤 커밋은 앞 커밋의 내용을 모두 담는다. 연달아 병합한
-# 가운데 커밋은 결과가 없으므로, main이 깨지면 PR의 CI나 그 커밋을 다시 돌린 결과로 가린다(#1259).
+# 가운데 커밋은 결과가 없으므로, main이 깨지면 PR의 CI나 그 커밋을 다시 돌린 결과로 가린다. 다시 돌린 실행도 같은
+# 그룹이라 도는 main 실행을 취소하므로, 끝난 뒤에 하나씩 돌린다(#1259).
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -20,7 +21,7 @@ env:
   OPENCRAB_PG_TEST_URL: postgresql://opencrab:opencrab@localhost:5432/opencrab_test
   OPENCRAB_ISSUE80_SERVICE_APPLY: "1"
   # PR은 커버리지 측정이 빠른 3.13(sys.monitoring)으로, main은 지원하는 가장 낮은 판으로 전체를 돌린다(#1259).
-  # PR에서는 suite-list가 3.11로 모든 시험과 제품 모듈을 import한다.
+  # PR에서는 suite-list가 3.11로 모든 시험과 그 시험이 가져오는 제품 모듈을 import한다.
   PYTHON: ${{ github.event_name == 'push' && '3.11' || '3.13' }}
   COVERAGE_CORE: ${{ github.event_name == 'push' && 'ctrace' || 'sysmon' }}
 
@@ -44,7 +45,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U opencrab -d opencrab_test"
+          --health-cmd "pg_isready -h localhost -U opencrab -d opencrab_test"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
@@ -71,11 +72,12 @@ jobs:
           run_part() {
             export OPENCRAB_PG_TEST_URL="${OPENCRAB_PG_TEST_URL%/*}/opencrab_p$1_test"
             export COVERAGE_FILE="$dir/.coverage.$1" TMPDIR="$RUNNER_TEMP/p$1"
+            # 3.13은 시험이 닫지 않은 sqlite 연결마다 경고한다. 묶음마다 수천 줄이라 실패를 찾기 어려워서 거른다.
             # 뒤의 test 셋: 시험이 프로세스를 종료 코드 0으로 끝내면 결과가 없거나 비어 있다. 그대로 통과하면 다시
             # 돌린 조각은 앞 시도의 아티팩트로, 빈 커버리지 데이터는 나머지 묶음의 값으로 판정된다.
             mkdir "$TMPDIR" &&
               psql -q -h localhost -U opencrab -d opencrab_test -c "CREATE DATABASE opencrab_p$1_test" &&
-              python -m pytest -q -o addopts='' -p tests._shard \
+              python -m pytest -q -o addopts='' -W 'ignore:unclosed database:ResourceWarning' -p tests._shard \
                 --shard "$1/$all" --shard-record="$dir/record-$1.json" \
                 --cov=opencrab --cov-report= --cov-fail-under=0 \
                 --durations=15 --junitxml="$dir/pytest-results-$1.xml" &&
