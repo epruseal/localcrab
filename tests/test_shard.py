@@ -54,16 +54,17 @@ def suite(tmp_path):
     folder.mkdir()
     (folder / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
 
-    def run(*args: object) -> subprocess.CompletedProcess:
+    def run(*args: object, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tests._shard", *map(str, args)],
-            cwd=folder, env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)}, capture_output=True, text=True, timeout=120)
+            cwd=folder, env={**os.environ, "PYTHONPATH": str(_REPO_ROOT), **(env or {})},
+            capture_output=True, text=True, timeout=120)
 
     return folder, run
 
 
-def _check(run, listing: Path, *records: Path) -> subprocess.CompletedProcess:
-    listing.write_text(run("--collect-only", "--disable-warnings").stdout, encoding="utf-8")
+def _check(run, listing: Path, *records: Path, args: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    listing.write_text(run("--collect-only", "--disable-warnings", *args).stdout, encoding="utf-8")
     return subprocess.run([sys.executable, "-m", "tests._shard", "check", str(listing), *map(str, records)],
                           cwd=_REPO_ROOT, capture_output=True, text=True, timeout=120)
 
@@ -89,7 +90,7 @@ def test_shards_run_the_whole_suite_once_and_a_dropped_file_fails_the_check(suit
     assert complete.returncode == 0, complete.stderr
     assert "전체 시험 9건을 모두 한 번씩" in complete.stdout
 
-    refused = run_shards_and_check("--ignore=test_b.py")
+    refused = run_shards_and_check("--ignore=test_c.py")
     assert refused.returncode == 1
     assert "돌지 않은 시험 3건" in refused.stderr
 
@@ -107,3 +108,33 @@ def test_check_refuses_a_shard_that_stopped_early_with_exit_code_zero(suite, tmp
     refused = _check(run, tmp_path / "suite.txt", record)
     assert refused.returncode == 1
     assert "돌지 않은 시험 2건" in refused.stderr
+
+
+@pytest.mark.parametrize("args, imported, count", [
+    ((), {"a", "b", "c", "d"}, 8),
+    (("test_a.py", "test_b.py::test_one", "sub"), {"a", "b", "c", "d"}, 7),
+    (("-k", "two"), {"a", "b", "c", "d"}, 4),
+    (("sub",), {"c", "d"}, 4),
+])
+def test_shards_run_the_selected_tests_once_and_import_only_their_own_files(suite, tmp_path, args, imported, count):
+    """폴더, 파일, 시험 이름과 ``-k``로 고른 실행도 정확히 한 번씩 돌고, 폴더에서 찾은 남의 파일은 import하지 않는다."""
+    folder, run = suite
+    (folder / "sub").mkdir()
+    for path in ("test_a.py", "test_b.py", "sub/test_c.py", "sub/test_d.py"):
+        (folder / path).write_text(
+            "import os, pathlib\n\n"
+            "if log := os.environ.get('IMPORT_LOG'):\n"
+            "    with pathlib.Path(log).open('a') as out:\n        out.write(__name__[-1])\n\n"
+            "def test_one():\n    pass\n\ndef test_two():\n    pass\n", encoding="utf-8")
+    records, seen = [tmp_path / "1.json", tmp_path / "2.json"], []
+    for shard, record in enumerate(records, 1):
+        log = tmp_path / f"imported-{shard}"
+        done = run("--shard", f"{shard}/2", f"--shard-record={record}", *args, env={"IMPORT_LOG": str(log)})
+        assert done.returncode == 0, done.stdout + done.stderr
+        seen.append(set(log.read_text(encoding="utf-8")))
+    checked = _check(run, tmp_path / "suite.txt", *records, args=args)
+    assert checked.returncode == 0, checked.stderr
+    assert f"전체 시험 {count}건을 모두 한 번씩" in checked.stdout
+    assert seen[0] | seen[1] == imported
+    # 이름을 적은 파일은 pytest가 거르게 두지 않으므로 두 조각이 모두 읽는다.
+    assert seen[0] & seen[1] == {arg[5] for arg in args if arg.startswith("test_")}

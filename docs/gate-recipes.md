@@ -190,7 +190,8 @@ CI를 깨뜨린다. 고정 값은 `pyproject.toml`이 정본이다. 이 문서�
   .venv/bin/python -m tests._shard durations <임시 루트>/shards/*/record-*.json
   ```
 
-  CI의 `whole-suite` 작업은 전체 목록을 따로 모아 묶음들이 끝낸 시험과 견준다. 모든 시험이
+  묶음은 자기 몫의 파일만 import한다(이슈 #1259). 다른 시험 파일이 import될 때 하는 일에 기대는 시험은
+  실패한다. CI의 `suite-list` 작업이 전체 목록을 따로 모으고, `whole-suite` 작업이 그 목록에 묶음들이 끝낸 시험을 견준다. 모든 시험이
   정확히 한 번 돌았는지 확인하고(`python -m tests._shard check`), 합친 커버리지에 `fail_under`를 적용한다.
 - `--cov` 회피: 로컬 전체 스위트 재실행(회귀 대사용)은 `--cov` 없이 돈다.
   이유는 실행 시간뿐이다. 커버리지 게이트(`pyproject.toml`의
