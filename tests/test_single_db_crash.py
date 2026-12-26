@@ -85,3 +85,18 @@ def test_completed_run_writes_everything_without_orphans(tmp_path, layout):
     assert result["child_returncode"] == 0
     assert result["vec_rows"] == result["doc_rows"] == result["expected_rows"]
     assert all(result[k] == 0 for k in ORPHAN_KEYS)
+
+
+def test_the_reused_empty_single_file_equals_a_new_one(tmp_path):
+    """#1259: 만들어 둔 내용을 여러 시험이 함께 쓴다. 파일마다 달라야 하는 값이 들면 여기서 드러난다."""
+    from scripts import probe_single_db_crash as probe
+
+    def build(name: str, **kw) -> bytes:
+        (tmp_path / name).mkdir()
+        return probe._supported_single_fixture(tmp_path / name, **{"dim": 4, **kw}).read_bytes()
+
+    first = build("first")
+    probe._empty_single_file.cache_clear()
+    assert build("new") == build("reused") == first
+    assert probe._empty_single_file.cache_info().misses == 1
+    assert len({first, build("dim", dim=8), build("name", collection_name="other_vectors")}) == 3
