@@ -216,6 +216,21 @@ def test_a_source_with_nothing_to_add_keeps_its_locator(env):
     assert part["text"] == body
 
 
+@pytest.mark.parametrize("args", [{}, {"spaces": ["resource"]}], ids=str)
+def test_a_chunk_with_the_keys_of_a_node_vector_keeps_its_locator(env, args):
+    """The row looks like the vector of a node. Its source row proves the text when the question asks for its space (#1249)."""
+    body = ("zz-near 신고 기한의 원문이다. " + "긴 본문 " * LIMIT).strip()
+    meta = {"pack_id": PACK, "source": PACK, "space": "resource", "node_id": "chunk"}
+    assert is_node_document("chunk", meta)
+    with shared_write_unit(env.sql):
+        env.shared.validate_pack_writes({PACK: env.shared.pack_incarnation(PACK)})
+        env.shared._uow.requested_pack = PACK
+        env.docs.upsert_source("chunk", body, dict(meta))
+        env.vec.upsert_texts([body], [dict(meta)], ["chunk"])
+    got = _result(_ask(env, use_bm25=False, use_fts=False, **args), "chunk")
+    assert got["text"] == body[:LIMIT] and got["truncation"]["full_text_tool"] == "ontology_get_source_range"
+
+
 @pytest.mark.parametrize("canonical", [True, False])
 def test_a_cut_node_result_names_the_tool_that_returns_the_rest(env, canonical):
     description = "zz-near 신고 기한 " + "길다 " * LIMIT
