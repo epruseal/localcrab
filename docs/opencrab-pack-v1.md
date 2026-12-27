@@ -111,6 +111,7 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
 | `unsupported_format` | Pack v1과 transfer 1이 필요하다. 필수 기능은 sources만 지원한다. |
 | `invalid_archive`, `archive_limit` | 파일이 손상됐거나 행 규칙 또는 한도를 어겼다. |
 | `invalid_pack_id`, `pack_taken` | 유효한 새 이름을 `--pack-id`로 준다. 지우는 중이거나 판본 적재 기록이 남은 이름도 쓸 수 없다. |
+| `unsupported_nul` | PostgreSQL은 U+0000을 저장하지 못한다. 해당 행 수를 센다. 제목과 설명은 합쳐서 한 행이다. |
 | `title_too_long` | PostgreSQL의 제목은 512자까지다. 원본 팩의 제목을 `packs set-title`로 줄이고 다시 내보낸다. |
 | `store_table_missing` | 내용이 있는 저장소에 표나 벡터 파일이 없다. 벡터 표의 이름 설정을 확인하거나 백업에서 되돌린다. |
 | `invalid_id`, `duplicate_id` | 예약된 id이거나 길이 또는 유일성 규칙에 맞지 않는다. |

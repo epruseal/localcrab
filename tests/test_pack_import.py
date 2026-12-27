@@ -510,7 +510,10 @@ def test_verify(tmp_path, monkeypatch):
                 ).fetchone()[0]
                 e.vec.delete([key], pack_id="lost")
 
-        r = importer.import_pack(e.cfg, path, "lost", new_ids=True, apply=True, progress=drop)
+        # 지문 합이 같아도 벡터 수가 다르면 공개하지 않는다.
+        with monkeypatch.context() as patch:
+            patch.setattr(importer, "_digest", lambda _: 0)
+            r = importer.import_pack(e.cfg, path, "lost", new_ids=True, apply=True, progress=drop)
         assert r.get("error") == "verification_failed" and r["status"] == "partial", r
 
         def own(store, table, field):
@@ -802,6 +805,38 @@ def test_new_installation(tmp_path, monkeypatch, layout):
 
 
 @needs_pg
+def test_storage_form_pg(tmp_path, monkeypatch):
+    """JSONB에 저장되는 수로 대조하고, 저장할 수 없는 글은 예약 전에 행마다 한 번 센다."""
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path, monkeypatch, "pg") as e:
+        parts = _parts(e, path)
+        rows = _rows(path)
+        props = [rows[axis][0][field] for axis, field in (
+            ("nodes", "properties"), ("edges", "properties"), ("sources", "metadata")
+        )]
+        for fields in props:
+            fields["extra"] = [1e23, -0.0]
+
+        def write():
+            _zip(path, parts | {FILES[axis]: _lines(items) for axis, items in rows.items()})
+
+        write()
+        assert importer.import_pack(e.cfg, path, "copy", new_ids=True, apply=True)["status"] == "ready"
+        props[0]["extra"] = [{"key\x00": "x\x00"}]
+        props[1]["extra"] = "value\x00"
+        body = "text\x00"
+        rows["sources"][0].update(text=body, text_sha256=hashlib.sha256(body.encode()).hexdigest())
+        m = json.loads(parts[MANIFEST])
+        m["description"] = "description\x00"
+        parts[MANIFEST] = json.dumps(m)
+        write()
+        for apply in (False, True):
+            result = importer.import_pack(e.cfg, path, "next", new_ids=True, apply=apply)
+            assert result["error"] == "unsupported_nul" and result["blockers"] == {"unsupported_nul": 4}
+            assert ownership.get_pack(e.sql, "next") is None
+
+
+@needs_pg
 def test_change_checks_data_directory(tmp_path, monkeypatch):
     """대조 직후 데이터 폴더의 결속을 잃으면 공개와 정리를 모두 멈춘다."""
     from opencrab.stores import _pg_data_dir
@@ -915,6 +950,10 @@ def test_held_name(tmp_path, monkeypatch, holder):
             if holder == "delete":
                 conn.execute(
                     "INSERT INTO pack_delete_operations VALUES('1','held',?,NULL,'pending',NULL,NULL)", ("0" * 32,)
+                )
+                conn.execute(
+                    "INSERT INTO pack_delete_operations VALUES('2','ended',?,NULL,'committed','{}','{}')",
+                    ("1" * 32,),
                 )
             else:
                 conn.execute("CREATE TABLE version_loader_builds(pack_id)")

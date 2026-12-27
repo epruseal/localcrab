@@ -61,7 +61,13 @@ def _fingerprint(axis, row):
     return _digest([*(row[k] for k in fields), props])
 
 
-def _plan(db, src, dst, principal, notes, errors):
+def _plan(db, manifest, dst, principal, notes, errors, blocked, graph_store):
+    from opencrab.common.json_walk import has_nul
+
+    src = manifest["pack_id"]
+    refuses_nul = getattr(graph_store, "refuses_nul", False)
+    form = graph_store.stored_form
+    nul_rows = int(refuses_nul and has_nul((manifest["transfer"]["title"], manifest["description"])))
     ids, nodes = Mapping(db), Mapping(db, "node")
     # The archive can lack the anchor that a property names.
     changed = Mapping(db, "new!=old", ownership.anchor_node_id(src) if src != dst else None)
@@ -70,7 +76,7 @@ def _plan(db, src, dst, principal, notes, errors):
     for rid, axis, old, raw in db.execute("SELECT rowid,axis,old,data FROM items"):
         row = json.loads(raw)
         name = "metadata" if axis == "sources" else "properties"
-        kind = row.get("node_type") or row.get("relation") or "source"
+        kind = row["node_type"] if axis == "nodes" else row["relation"] if axis == "edges" else "source"
         orig = row[name]
         if axis != "sources":
             orig = remap.edge_content(orig) if axis == "edges" else remap.node_content(orig, old)
@@ -103,17 +109,24 @@ def _plan(db, src, dst, principal, notes, errors):
             row["complete"] = bool(row["complete"])
             props["user_id"] = principal.user_id
         notes["leftover_ids"] += remap.leftover_ids(props, changed, old).total()
+        if refuses_nul and has_nul((props, kind, row.get("text") if axis == "sources" else None)):
+            nul_rows += 1
+            continue
         try:
             if axis == "nodes":
                 props = builder.validate_node_input(props, space=row["space"], node_type=kind,
                                                     **stamp)
-                stored = prepare_node(kind, row["id"], props, row["space"])[1]
-                sums["graph"] += _fingerprint("graph", dict(row, properties=stored))
             elif axis == "edges":
                 validate_edge(a, b, rel).raise_if_invalid()
                 props = builder._stamped_edge_properties(props, **stamp)
                 props = normalize_edge_properties(row["from_id"], rel, row["to_id"], props,
                                                   reject_reserved_marker=True)
+            # 지문은 저장소가 돌려줄 값으로 계산한다. 임베딩과 쓰기에는 입력값을 쓴다.
+            stored = form(props)
+            sums[axis] += _fingerprint(axis, {**row, name: stored})
+            if axis == "nodes":
+                node = prepare_node(kind, row["id"], stored, row["space"])[1]
+                sums["graph"] += _fingerprint("graph", dict(row, properties=node))
         except GrammarValidationError as exc:
             if exc.reason[2] == "required":
                 from opencrab.schemas.loader import load_type_schema, required_properties
@@ -125,9 +138,10 @@ def _plan(db, src, dst, principal, notes, errors):
         except ValueError:
             errors.add(kind, "relation" if axis == "edges" else "properties")
         row[name] = props
-        sums[axis] += _fingerprint(axis, row)
         data = json.dumps(row, ensure_ascii=False)
         db.execute("UPDATE items SET data=? WHERE rowid=?", (data, rid))
+    if nul_rows:
+        blocked["unsupported_nul"] = nul_rows
     return sums
 
 
@@ -227,7 +241,11 @@ def _preflight(cfg, db, m, pack, table):
                                     absent=absent))
     if conflicts.total():
         blocked["id_conflict"] = dict(conflicts)
-    sums = _plan(db, m["pack_id"], pack, principal, notes, errors)
+    from opencrab.stores.local_graph_store import LocalGraphStore
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    graph_store = PGGraphStore if cfg.storage_mode == "pg" else LocalGraphStore
+    sums = _plan(db, m, pack, principal, notes, errors, blocked, graph_store)
     if errors:
         blocked["grammar_mismatch"] = [dict(type=k, reason=reason, count=n)
                                        for (k, *reason), n in errors.items()]
@@ -247,7 +265,7 @@ def _nodes(db, table, space, pack, guards):
         yield dict(id=key, node_type=kind, space=name, properties=props)
 
 
-def _verify(cfg, pack, table, sums):
+def _verify(cfg, pack, table, counts, sums):
     from opencrab.stores import pg_vector_store, sqlite_vec_store
 
     issues = Counter()
@@ -261,17 +279,23 @@ def _verify(cfg, pack, table, sums):
             ("edges", export._edges(graph, pack, issues, guards, set(), dict)),
             ("sources", export._sources(docs, pack, issues, guards, dict)),
         ):
-            check(sum(_fingerprint(axis, row) for row in rows) == sums[axis], "verification_failed")
+            number = value = 0
+            for row in rows:
+                number += 1
+                value += _fingerprint(axis, row)
+            planned = counts["nodes" if axis == "graph" else axis]
+            check(number == planned and value == sums[axis], "verification_failed")
         check(not issues.total(), "verification_failed")
         backend = sqlite_vec_store if isinstance(vec, sqlite3.Connection) else pg_vector_store
-        value = 0
+        number = value = 0
         sql = f"SELECT node_id,document,metadata FROM {table} WHERE pack_id=:p"
         for key, body, raw in _query(vec, sql, p=pack):
             fields = backend._metadata_fields(raw)
             check(not fields.get("property_decode_error")
                   and fields["metadata"].get("pack_id") == pack, "verification_failed")
+            number += 1
             value += _digest([key, body])
-        check(value == sums["vectors"], "verification_failed")
+        check(number == counts["embed"] and value == sums["vectors"], "verification_failed")
 
 
 def _batches(db, axis):
@@ -390,7 +414,7 @@ def _apply(cfg, db, m, pack, table, result, principal, sums, st, event):
                 count += len(rows)
                 event(axis, count)
         try:
-            _verify(cfg, pack, table, sums)
+            _verify(cfg, pack, table, result, sums)
             event("verified", result["embed"])
         except AdminError:
             raise
