@@ -353,7 +353,8 @@ def source_range_from_record(
     """Judge one exact scoped source row and cut one UTF-8 byte range.
 
     ``ontology_get_source_range`` and ``opencrab versions verify`` share this
-    judgment (#811 8.4). ``locator`` is already shape-checked, and the two
+    judgment (#811 8.4). The tool first moves both ends to the start of their characters
+    (#1274), and this function does not move them. ``locator`` is already shape-checked, and the two
     integers are already range-checked. The result is the range object
     without the response size cap, or an error object whose ``error`` is
     ``source_not_found``, ``full_text_unavailable``, ``stale_source_locator``

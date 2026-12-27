@@ -857,14 +857,8 @@ def _read_source(stack, locator: dict[str, Any], step: int = 3000) -> str:
     collected = b""
     offset = 0
     while True:
-        length = step
-        while True:
-            with patch.object(tools, "_get_context", return_value=stack["ctx"]):
-                chunk = tools.ontology_get_source_range(locator, offset, length)
-            if chunk.get("error") == "invalid_source_range" and length > 1:
-                length -= 1  # a cut inside a code point: shorten to a boundary
-                continue
-            break
+        with patch.object(tools, "_get_context", return_value=stack["ctx"]):
+            chunk = tools.ontology_get_source_range(locator, offset, step)
         assert "error" not in chunk, chunk
         collected += chunk["text"].encode("utf-8")
         offset += chunk["length_bytes"]

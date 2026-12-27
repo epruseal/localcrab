@@ -7,6 +7,7 @@ real handler against a real doc store.
 
 from __future__ import annotations
 
+import random
 from typing import Any
 from unittest.mock import patch
 
@@ -72,13 +73,7 @@ def test_utf8_byte_roundtrip_from_actual_query(stack, case, mode):
     collected = b""
     offset = 0
     while True:
-        length = 2500
-        while True:
-            chunk = _range(stack, locator, offset, length)
-            if chunk.get("error") == "invalid_source_range" and length > 1:
-                length -= 1  # the cut fell inside a code point
-                continue
-            break
+        chunk = _range(stack, locator, offset, 2500)
         assert "error" not in chunk, chunk
         assert chunk["source_id"] == source_id and chunk["offset_bytes"] == offset
         assert chunk["total_bytes"] == len(raw)
@@ -106,11 +101,53 @@ def _one_source(stack, source_id: str = "src:one", text: str = "한글 range tex
     }
 
 
+def test_range_rounds_both_ends_down(stack):
+    """한글의 모든 바이트 위치에서 요청한 양끝을 각각 내린다."""
+    text = "가나다"
+    raw = text.encode()
+    locator = _one_source(stack, text=text)
+    for offset in range(len(raw)):
+        start = offset // 3 * 3
+        for end in range(offset + 1, len(raw) + 2):
+            stop = min(end, len(raw)) // 3 * 3
+            chunk = _range(stack, locator, offset, end - offset)
+            if start == stop:
+                assert chunk["error"] == "invalid_source_range" and chunk["message"]
+                assert (chunk["offset_bytes"], chunk["length_bytes"]) == (start, 3)
+                continue
+            assert "error" not in chunk, (offset, end, chunk)
+            assert (chunk["offset_bytes"], chunk["length_bytes"]) == (start, stop - start)
+            assert chunk["text"].encode() == raw[start:stop]
+            if stop < len(raw):
+                assert chunk["next_offset_bytes"] == stop
+            else:
+                assert "next_offset_bytes" not in chunk
+
+
+def test_adjacent_random_byte_ranges_reassemble_source(stack):
+    """응답과 무관하게 나눈 구간을 이으면 결합 문자와 줄바꿈까지 보존한다."""
+    text = "한글🙂e\u0301\r\nA" * 12
+    raw = text.encode()
+    locator = _one_source(stack, text=text)
+    rng = random.Random(1274)
+    pieces = []
+    offset = 0
+    while offset < len(raw):
+        length = rng.randint(4, 17)  # 양끝을 내려도 구간이 비지 않는다.
+        chunk = _range(stack, locator, offset, length)
+        assert "error" not in chunk, (offset, length, chunk)
+        pieces.append(chunk["text"])
+        offset += length
+        # 원문에서 요청 끝에 걸친 글자만 빼고 견준다.
+        assert "".join(pieces) == raw[:offset].decode("utf-8", errors="ignore")
+    assert "".join(pieces) == text
+
+
 @pytest.mark.parametrize(
     "case",
     [
         "bad-locator-shape", "bad-version", "bool-offset", "bool-length", "negative-offset",
-        "zero-length", "past-end", "inside-code-point", "end-inside-code-point",
+        "zero-length", "past-end", "end-inside-code-point",
         "missing-source", "other-pack", "stale-digest",
     ],
 )
@@ -134,8 +171,6 @@ def test_range_rejects_scope_stale_and_invalid_bounds(stack, case):
         length, expected = 0, "invalid_source_range"
     elif case == "past-end":
         offset, expected = 10_000, "invalid_source_range"
-    elif case == "inside-code-point":
-        offset, expected = 1, "invalid_source_range"  # byte 1 of the first Korean letter
     elif case == "end-inside-code-point":
         length, expected = 1, "invalid_source_range"
     elif case == "missing-source":
@@ -148,7 +183,7 @@ def test_range_rejects_scope_stale_and_invalid_bounds(stack, case):
         locator = {**locator, "source_digest": "f" * 64}
         expected = "stale_source_locator"
     answer = _range(stack, locator, offset, length)
-    if case in ("past-end", "inside-code-point", "end-inside-code-point"):  # #1148: the text is known, so it tells more.
+    if case in ("past-end", "end-inside-code-point"):  # #1148: the text is known, so it tells more.
         assert set(answer) == {"error", "message", "total_bytes", "offset_bytes", "length_bytes"}
         answer = {"error": answer["error"]}
     assert answer == {"error": expected}
