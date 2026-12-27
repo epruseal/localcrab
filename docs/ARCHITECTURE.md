@@ -1249,7 +1249,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - 구간은 다음 조건을 모두 만족할 때만 돌려준다. locator의 모양이 유효하다. offset은 0 이상 정수이고 length는 양의 정수이다. 현재 source row가 `validate_source_row_payload`를 통과한다. locator의 digest가 현재 source digest와 같다. 시작점과 끝점이 UTF-8 코드포인트 경계이다. 구간 응답이 응답 예산 이하이다.
 - 응답에는 private 증거(`_query_provenance` 계열 키, `source_integrity`, `_source_classification`)가 어느 깊이에도 실리지 않는다. 모든 공개 cap(결과 항목, 접힌 member, `selected_packs`, REST keyword fallback)은 같은 재귀 sanitizer를 거친다.
 - 앞 4000자만 남은 경우의 `original_chars`(source 전체 길이)는 병합이 만든 값이며 cap은 그 값과 저장 원문의 관계를 따로 인증하지 않는다.
-- `ontology_get_node(node_id)`는 노드와 id와 팩이 같은 원문 행이 `validate_source_row_payload`를 통과하면 `source`에 글의 앞 4000자, 전체 글자 수, `source_locator`를 싣는다(#1296). 원문은 그 노드의 팩 하나만 범위로 읽는다. 노드가 없으면 읽을 수 있는 팩 전체로 읽고, 있으면 `found: false`에 `source`를 더한다(#1312). 노드가 읽을 수 없는 팩에 있을 때와 어디에도 없을 때의 답이 같다. 개정본의 본문도 id가 같은 원문이라 같은 규칙이다. 빈 원문은 싣지 않고, 노드의 속성에 같은 글이 있으면 글을 빼고 글자 수와 locator만 싣는다. 노드의 속성은 자르지 않는다. 이 도구는 locator를 받지 않는다. 구간은 `ontology_get_source_range`가 읽는다.
+- `ontology_get_node(node_id)`는 노드와 id와 팩이 같은 원문 행이 `validate_source_row_payload`를 통과하면 `source`에 글의 앞 4000자, 전체 글자 수, `source_locator`를 싣는다(#1296). 원문은 그 노드의 팩 하나만 범위로 읽는다. 노드가 없으면 읽을 수 있는 팩 전체로 읽고, 온전한 원문이 있으면 `found: false`에 `source`를 더한다(#1312). 노드가 읽을 수 없는 팩에 있을 때와 어디에도 없을 때의 답이 같다. 개정본의 본문도 id가 같은 원문이라 같은 규칙이다. 빈 원문은 싣지 않고, 노드의 속성에 같은 글이 있으면 글을 빼고 글자 수와 locator만 싣는다. 노드의 속성은 자르지 않는다. 이 도구는 locator를 받지 않는다. 구간은 `ontology_get_source_range`가 읽는다.
 - REST `/api/query` 응답도 같은 조건에서 `source_locator`와 `full_text_tool`을 싣는다(#568, #545). REST와 MCP의 질의 객체가 같은 문서 저장소를 연결하기 때문이다. REST에는 locator를 읽는 경로가 없다. 읽는 길은 MCP 도구 `ontology_get_source_range`뿐이고, 같은 원문 저장소에 접근할 수 있어야 하며 호출 주체가 해당 팩의 읽기 권한을 가져야 한다. 설계: `docs/issue-568-rest-doc-store.md`.
 
 ### 응답 예산
@@ -1332,7 +1332,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### 직접 읽기의 판본 필드
 
 `ontology_get_node`는 id를 직접 받으므로 개정본도 찾는다. 대신 판본 필드를 더해
-호출자가 그 행이 판본의 일부임을 알게 한다(#809 설계 10.2절).
+호출자가 그 행이 판본의 일부임을 알게 한다(#809 설계 10.2절). 개정본의 조각(`개정본 id#번호`)은
+노드가 없는 원문이라 판본 필드 없이 `source`만 온다(#1312). 판본은 `#` 앞의 id로 읽는다.
 
 - 개정본 id는 `version_ref`를 더한다. 판본 식별 키(`version_id`, `logical_id`,
   `jurisdiction`, `source_key`, `parallel_key`, `version_key`), `epoch`,

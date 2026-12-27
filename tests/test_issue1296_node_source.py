@@ -196,6 +196,23 @@ def test_the_source_of_another_pack_is_not_shown(tmp_path, monkeypatch):
 
 
 @SQLITE
+def test_an_old_node_with_the_name_of_the_decode_marker_keeps_its_answer(tmp_path, monkeypatch):
+    """#402 전에는 이 이름의 속성을 저장할 수 있었다. 그런 노드의 속성은 믿지 못하므로 원문을 잇지 않는다."""
+    env = SearchEnv(tmp_path / "store", monkeypatch, install=False)
+    try:
+        env.seed_node("ev-1", pack=PACK, space="evidence", node_type="TextUnit")
+        env.seed_source("ev-1", SHORT, pack=PACK, space="evidence")
+        context = {"graph": env.graph, "docs": env.docs, "vector": env.vec, "sql": env.sql}
+        node = env.graph.get_node_by_id_scoped("ev-1", [PACK])
+        monkeypatch.setattr(version_read, "node_snapshot", lambda *_a, **_k: ({**node, "property_decode_error": True}, {}))
+        with mock.patch.object(tools, "_get_context", lambda: context), principal_scope(env.principal):
+            found = tools.dispatch_tool("ontology_get_node", {"node_id": "ev-1"})
+    finally:
+        env.close()
+    assert set(found) == PLAIN | {"property_decode_error"}
+
+
+@SQLITE
 def test_a_node_of_an_unreadable_pack_leaves_no_trace_beside_a_readable_source(tmp_path, monkeypatch):
     """#1312: 원문의 답은 그 id의 노드가 다른 사용자의 팩에 있을 때와 어디에도 없을 때가 같다."""
     env = SearchEnv(tmp_path / "store", monkeypatch, install=False)

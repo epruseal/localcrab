@@ -642,9 +642,9 @@ def _read_node(ctx: dict[str, Any], node_id: str, scope: frozenset[str]) -> dict
     # exist, so other responses keep their keys and shape.
     response.update(version_fields)
     # Only the pack of the node is in the scope of this read, so a source of another pack
-    # does not look like the text of this node. Properties that did not decode have no pack_id.
+    # does not look like the text of this node.
     pack_id = result.get("pack_id")
-    if isinstance(pack_id, str):
+    if isinstance(pack_id, str) and not result.get("property_decode_error"):
         response.update(_source_fields(ctx.get("docs"), node_id, [pack_id], result))
     return response
 
