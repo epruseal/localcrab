@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from opencrab.versions import admin
-from tests._cli_run_log import run_cli
+from tests._cli_run_log import BROKEN, FULL, run_cli
 from tests._version_env import PACK, law_item
 from tests._versions_admin_env import AdminWorld
 from tests.test_versions_migration import build
@@ -72,9 +72,12 @@ def test_command_writes_run_to_stderr(tmp_path, monkeypatch, command):
 @pytest.mark.parametrize("level,setup,visible", [
     ("WARNING", "", False),
     ("invalid", "", True),
+    ("NOTSET", "", True),
     ("INFO", "logging.basicConfig(level=logging.WARNING)", False),
     ("INFO", "logging.getLogger('opencrab.pack.repair').info = lambda *a: 1 / 0", False),
-    ("INFO", "logging.StreamHandler.format = lambda *a: 1 / 0", False),
+    ("INFO", "logging.Handler.format = lambda *a: 1 / 0", False),
+    ("INFO", BROKEN, False),
+    ("INFO", FULL, False),
 ])
 def test_log_settings_preserve_result(tmp_path, monkeypatch, level, setup, visible):
     root, args = _command(tmp_path, monkeypatch, "repair-rows")
@@ -85,3 +88,41 @@ def test_log_settings_preserve_result(tmp_path, monkeypatch, level, setup, visib
         assert report["run_id"] in result.stderr
     else:
         assert not result.stderr
+
+
+@pytest.mark.parametrize("command,closed", [("load", BROKEN), ("load", FULL), ("migrate", BROKEN), ("migrate", FULL)])
+def test_a_closed_or_full_stderr_does_not_change_the_versions_commands(tmp_path, monkeypatch, command, closed):
+    root, args = _command(tmp_path, monkeypatch, command)
+    result = run_cli(root, *args, setup=closed)
+    assert json.loads(result.stdout)["run_id"] and not result.stderr
+
+
+@pytest.mark.parametrize("error,end", [("KeyboardInterrupt", "cancelled"), ("RuntimeError", "failed")])
+def test_a_load_that_stops_in_its_input_writes_one_end(tmp_path, monkeypatch, error, end):
+    root, args = _command(tmp_path, monkeypatch, "load")
+    setup = f"""
+from opencrab.pack import load_versions
+def stop(path):
+    raise {error}("private-error")
+load_versions._read_lines = stop
+"""
+    lines = [line for line in run_cli(root, *args, setup=setup, code=1).stderr.splitlines()
+             if line.startswith("versions load")]
+    assert len(lines) == 1 and f"versions load {end} run=" in lines[0] and " line=0 " in lines[0]
+    assert "private-" not in lines[0]
+
+
+def test_an_unexpected_migration_error_is_named_by_its_type(tmp_path, monkeypatch):
+    """예외의 ``error``에 입력의 글이 있어도 기록하지 않는다."""
+    root, args = _command(tmp_path, monkeypatch, "migrate")
+    setup = """
+class BackendFailure(RuntimeError):
+    error = property(lambda self: self.args[0])
+def fail(texts):
+    raise BackendFailure(texts[0])
+factory._make_kure_embedding_function = lambda settings: fail
+"""
+    lines = run_cli(root, *args, setup=setup, code=1).stderr.splitlines()
+    assert "private-body" not in "\n".join(lines)
+    assert [line.split()[2] for line in lines if line.startswith("versions migrate")] == ["start", "failed"]
+    assert any(" error=BackendFailure " in line for line in lines)

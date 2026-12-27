@@ -17,6 +17,7 @@ import contextlib
 import json
 import logging
 import os
+import select
 import shutil
 import sqlite3
 import sys
@@ -52,9 +53,23 @@ console = Console(emoji=False)  # A value can have a :name: code (#911).
 err_console = Console(stderr=True, emoji=False)
 
 
-class _RunHandler(logging.StreamHandler):
-    def handleError(self, record: logging.LogRecord) -> None:  # noqa: N802 - logging calls this method by name.
-        """Keep stream errors and their tracebacks out of the command output."""
+class _RunHandler(logging.Handler):
+    """Write each event to stderr. An event that cannot be written is dropped.
+
+    Do not use the buffer of ``sys.stderr``: text that stays there makes Python exit with 120. Do not wait
+    for a full pipe: a command can hold the write lock here.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        with contextlib.suppress(Exception):
+            line = self.format(record) + "\n"
+            try:
+                fd = sys.stderr.fileno()
+            except OSError:  # The stream has no file, for example in a test.
+                sys.stderr.write(line)
+                return
+            if os.name == "nt" or select.select([], [fd], [], 0)[1]:
+                os.write(fd, line.encode())
 
 
 def _show_run_log(name: str) -> None:
@@ -65,9 +80,9 @@ def _show_run_log(name: str) -> None:
         logger = logging.getLogger(name)
         if logger.hasHandlers():
             return
-        level = logging.getLevelNamesMapping().get(get_settings().log_level.upper(), logging.INFO)
+        level = logging.getLevelNamesMapping().get(get_settings().log_level.upper(), logging.INFO) or logging.DEBUG
         previous = logger.level
-        handler = _RunHandler(sys.stderr)
+        handler = _RunHandler()
 
         def restore() -> None:
             with contextlib.suppress(Exception):

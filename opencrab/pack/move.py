@@ -40,7 +40,7 @@ def _event(operation_id, start, phase, mode, **counts):
     try:
         logger.info(json.dumps({"schema": 1, "operation_id": operation_id, "phase": phase,
                                 "mode": mode, "elapsed": time.monotonic() - start, **counts}))
-    except BaseException:
+    except Exception:
         pass
 
 

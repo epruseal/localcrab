@@ -14,6 +14,24 @@ from tests._version_env import embed
 factory._make_kure_embedding_function = lambda settings: embed
 """
 
+# 표준 오류를 읽는 쪽이 끊긴 파이프와, 읽지 않아 가득 찬 파이프.
+BROKEN = """
+import os
+read, write = os.pipe()
+os.dup2(write, 2)
+os.close(read)
+"""
+FULL = """
+import contextlib, os
+read, write = os.pipe()
+os.set_blocking(write, False)
+with contextlib.suppress(BlockingIOError):
+    while True:
+        os.write(write, b"x" * 4096)
+os.set_blocking(write, True)
+os.dup2(write, 2)
+"""
+
 
 def run_cli(root, *args, setup="", level="INFO", code=0):
     """임베딩은 글자에서 만든 고정 벡터를 쓴다. 결함은 명령을 부르기 직전에 넣는다."""

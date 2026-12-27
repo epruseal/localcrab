@@ -23,7 +23,7 @@ from opencrab.locking import file_lock
 from opencrab.pack import audit_prune
 from opencrab.stores._sql_doc_base import DOCUMENT_INDEXES
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-from tests._cli_run_log import events_for, run_cli
+from tests._cli_run_log import BROKEN, FULL, events_for, run_cli
 from tests._version_pg_env import PG_URL
 from tests.test_issue1033_incoming_edge_index import root as root  # noqa: PLC0414  (고정물이다)
 from tests.test_store_bootstrap_lock_timeout_578 import _Holder
@@ -474,11 +474,13 @@ def test_prune_refusal_and_plan(tmp_path):
     assert json.loads(result.stdout) == {**json.loads(plan.stdout), "run_id": last["run_id"]}
 
 
-def test_prune_log_error_preserves_result(tmp_path):
+@pytest.mark.parametrize("setup", [
+    "logging.getLogger('opencrab.pack.audit_prune').info = lambda *args: 1 / 0", BROKEN, FULL,
+])
+def test_prune_log_error_preserves_result(tmp_path, setup):
     _seed_prune(tmp_path)
     baseline = json.loads(run_cli(tmp_path, *_PRUNE, "--apply").stdout)
     _seed_prune(tmp_path)
-    setup = "logging.getLogger('opencrab.pack.audit_prune').info = lambda *args: 1 / 0"
     result = run_cli(tmp_path, *_PRUNE, "--apply", setup=setup)
     report = json.loads(result.stdout)
     assert not result.stderr and report["deleted"] == 3

@@ -17,7 +17,7 @@
 
 `packs move-nodes`, `packs repair-rows`, `packs delete`, `packs prune-audit`, `storage import`, `versions load`, `versions migrate`는 아래 경계에서 실행 기록을 표준 오류로 보낸다. 각 명령은 기록을 쓰는 모듈의 logger만 설정한다. 호출자가 이미 처리기를 두었으면 그 설정을 따른다.
 
-기본 수준은 `INFO`다. `LOG_LEVEL`을 대소문자 구별 없이 읽고 모르는 값이면 `INFO`를 쓴다. `WARNING`으로 올리면 진행 기록은 빠지고 판본 적재와 이관의 경고는 남는다. 판본 기록의 `run`은 결과의 `run_id`다. 팩 이동은 `operation_id`를 쓴다. 원장 영수증, 화면의 진행 수와 오류 안내도 표준 오류에 나올 수 있다. 이들은 실행 기록과 별개다.
+기본 수준은 `INFO`다. `LOG_LEVEL`을 대소문자 구별 없이 읽고 모르는 값이면 `INFO`를 쓴다. `WARNING`으로 올리면 진행 기록은 빠지고 판본 적재와 이관의 경고는 남는다. 판본 기록의 `run`은 결과의 `run_id`다. 표준 오류가 막히거나 끊겨 쓰지 못한 줄은 버리고 명령은 계속한다. 그때는 끝 기록이 없어도 표준 출력과 종료 코드로 결과를 본다. `versions load`는 입력을 모두 읽은 뒤에 시작을 적는다. 그 앞에서 끝나면 `line=0`의 끝 기록만 있다. 팩 이동은 `operation_id`를 쓴다. 원장 영수증, 화면의 진행 수와 오류 안내도 표준 오류에 나올 수 있다. 이들은 실행 기록과 별개다.
 
 하위 프로세스에서 두 출력을 따로 확인하려면 `pytest tests/test_issue1262_cli_run_log.py tests/test_issue1197_prune_audit.py tests/test_issue973_import.py`를 실행한다.
 
