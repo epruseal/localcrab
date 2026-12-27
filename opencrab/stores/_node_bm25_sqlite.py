@@ -163,7 +163,7 @@ def _respelled(
     also meet the SQL condition ``accepted``. The last value is true when they are too many to read.
     """
     from opencrab.ontology.bm25 import MOST_RESPELLED, Respelled, _node_text
-    from opencrab.ontology.text_cues import code_phrases
+    from opencrab.ontology.text_cues import code_phrases, tokenize
 
     found = Respelled(question, q_terms)
     ends = code_phrases(question)
@@ -178,21 +178,24 @@ def _respelled(
         return found, {}, False
     member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
     rows = conn.execute(
-        f"SELECT d.updated_at, d.space, d.node_id, (1{accepted}) FROM {FTS} f CROSS JOIN {DOCS} d ON d.doc_key = f.rowid "
+        f"SELECT d.doc_key, d.updated_at, (1{accepted}) FROM {FTS} f CROSS JOIN {DOCS} d ON d.doc_key = f.rowid "
         f"WHERE {FTS} MATCH ? AND {member} LIMIT {MOST_RESPELLED + 1}",
         [*accepted_params, " OR ".join(map(_prune.match_phrase, phrases)), packs],
     ).fetchall()
     if len(rows) > MOST_RESPELLED:
         return found, {}, True
     updated = {}
-    for upd, space, node_id, ok in rows:
-        row = conn.execute(
-            f"SELECT {_NODE_COLUMNS} FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
-        if row is not None:
-            node = row_to_node(row)
-            found.add((space, node_id), node_terms(node, max_text_chars), _node_text(node)[:max_text_chars], fts_term)
-            if ok:
-                updated[space, node_id] = upd
+    held = {doc_key: (upd, ok) for doc_key, upd, ok in rows}
+    for row in conn.execute(
+        f"SELECT d.doc_key, {', '.join('n.' + column.strip() for column in _NODE_COLUMNS.split(','))} FROM json_each(?) j "
+        f"CROSS JOIN {DOCS} d ON d.doc_key = j.value CROSS JOIN doc_nodes n ON n.space = d.space AND n.node_id = d.node_id",
+        (json.dumps(list(held)),),
+    ):
+        node, (upd, ok) = row_to_node(row), held[row["doc_key"]]
+        text = _node_text(node)[:max_text_chars]
+        found.add(key := (row["space"], row["node_id"]), [fts_term(term) for term in tokenize(text)], text, fts_term)
+        if ok:
+            updated[key] = upd
     return found, updated, False
 
 

@@ -15,8 +15,10 @@ from opencrab.ontology import bm25
 from opencrab.ontology.code_spell import as_asked, codes, split_names
 from opencrab.ontology.reranker import _cross_scores
 from opencrab.ontology.text_cues import (
+    JOINED_WEIGHT,
     RARE_NAME,
     SURE_NAMES,
+    Form,
     Word,
     code_phrases,
     names_before_endings,
@@ -48,7 +50,7 @@ NEAR = {"next": "KT-4418 표시는 전원이 꺼진 것이다", "apart": "KT 부
     ("YZXR1", {("yzx", "r1"), ("yzxr", "1"), ("yz", "xr1"), ("yz", "xr", "1"), ("yzx", "r", "1")}),
     ("YZ-X12", {("yzx12",), ("yzx", "12"), ("yz", "x", "12")}),
     ("AB-12-34", {("ab12", "34")}),                     # 숫자와 숫자 사이는 늘 나눈다.
-    ("QX2.1", {("qx", "2", "1")}),                      # 점도 늘 나눈다.
+    ("QX2.1", {("qx", "2", "1")}), ("QX.21", set()),    # 점도 늘 나눈다.
     ("DR-Z 400", {("dr", "z400"), ("drz", "400"), ("drz400",)}),
 ])
 def test_the_forms_of_a_code(question, forms):
@@ -104,6 +106,12 @@ def test_the_end_of_a_code_before_hangul(question, endings, words):
 ])
 def test_the_words_of_the_source_search(question, want):
     assert phrases(question) == want
+
+
+def test_the_number_of_a_code_before_hangul_is_a_form_of_the_word():
+    terms, forms = query_terms("KT-4417급")
+    assert forms["4417"] == forms["4417은"] == Form("4417급", JOINED_WEIGHT, True, other=True)
+    assert [t for t in terms if t not in forms] == ["kt"]
 
 
 def test_the_node_search_looks_for_the_last_word_with_particles():
@@ -175,11 +183,11 @@ def test_the_ways_to_search_the_nodes_agree(make, monkeypatch, caplog, spaces): 
 
 
 def test_another_form_takes_no_score_from_a_document(make):  # noqa: F811
-    """글을 질문의 꼴로 읽으면 "KT"가 없어지지만, 그 글은 본디의 점수를 잃지 않는다."""
+    """글을 질문의 꼴로 읽으면 "KT"와 "4417"이 없어지지만, 그 글은 본디의 점수를 잃지 않는다."""
     hq = make({**OTHER, "right": "KT-4417"})
-    [before] = [h["score"] for h in _nodes(hq, "KT 부품")]
-    [after] = [h["score"] for h in _nodes(hq, "KT 부품 KT4417")]
-    assert after >= before > 0
+    [before] = [h["score"] for h in _nodes(hq, "KT, 4417")]
+    [after] = [h["score"] for h in _nodes(hq, "KT, 4417, KT4417")]
+    assert after == before > 0
 
 
 @pytest.mark.parametrize("memory", [False, True])

@@ -262,7 +262,8 @@ class Respelled:
         self._said: dict[Any, set[str]] = {}
 
     def add(self, key: Any, terms: list[str], text: str, stored: Callable[[str], str] = str) -> None:
-        own, read = Counter(terms), Counter(map(stored, _tokenize(as_asked(self._question, text))))
+        own, asked = Counter(terms), as_asked(self._question, text)
+        read = own if asked == text else Counter(map(stored, _tokenize(asked)))
         names = {code.name for code in codes(self._question) if code.name in self._names and code.pattern.search(text)}
         self.df.update((read.keys() & self._q_terms) - own.keys())
         self.df.update(names)
