@@ -110,6 +110,11 @@ from opencrab.stores._source_integrity import (
     decode_integrity_value,
     unknown_integrity,
 )
+from opencrab.stores.pg_vector_store import (
+    PgVectorStore,
+    PgVectorTableMismatchError,
+    check_vector_table,
+)
 from opencrab.stores.sqlite_vec_store import _is_vec0
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -807,6 +812,7 @@ def _migrate_vector(
                 f"embedding vector({dim}) NOT NULL, document TEXT, metadata JSONB)"
             )
         )
+        check_vector_table(conn, dst_table, dim)
         conn.execute(
             text(f"CREATE INDEX IF NOT EXISTS {dst_table}_pack_id_idx ON {dst_table} (pack_id)")
         )
@@ -858,8 +864,6 @@ def _migrate_vector(
     # ---- NOW build the HNSW index (post-load) via PgVectorStore ensure-schema ----
     def _unused_ef(_texts: list[str]) -> list[list[float]]:
         raise RuntimeError("embedding_function should not be invoked during migration.")
-
-    from opencrab.stores.pg_vector_store import PgVectorStore
 
     store = PgVectorStore(
         engine,
@@ -1095,6 +1099,9 @@ def _main(cleanup: contextlib.ExitStack) -> int:
                 args.limit,
                 args.dry_run,
             )
+    except PgVectorTableMismatchError as exc:
+        print(f"! {exc}")
+        return 1
     except mt.TargetOnlyAuthError as exc:
         # Same exit code as the #144 guard: both refuse before doing any work,
         # and both need an operator decision rather than a bug report.

@@ -340,6 +340,11 @@ opencrab serve
   (sqlite-vec의 "LIMIT 이후 Python 후처리 필터" 같은 2단계가 구조적으로 없다).
 - **설치**: `pip install ".[pg]"`(pgvector 파이썬 패키지 — Postgres 확장 자체는
   `CREATE EXTENSION vector`를 스토어 ensure-schema가 최초 사용 시 idempotent하게 실행).
+- 저장소를 열 때 `EMBED_COLLECTION` 표에서 `node_id` 하나가 기본 키인지 확인한다.
+  `embedding`은 `EMBED_DIM`과 같은 차원을 지정한 `vector(n)`이어야 한다.
+  둘 중 하나라도 다르면 색인을 만들기 전에 `PgVectorTableMismatchError`로 거부한다.
+  오류에 나온 표 이름과 현재 형을 확인한다. 기존 모델과 차원에 설정을 맞추거나 새 표에 다시 적재한다.
+  기존 표를 자동으로 바꾸지 않는다. 다른 열과 색인의 정의는 검사하지 않는다.
 - **이관**: 기존 SQLite(doc_store.db/opencrab.db/vectors.db) → PG는
   `scripts/migrate_sqlite_to_pg.py --only doc,sql,vector`로 1:1 복사한다(재임베딩 불필요. sqlite-vec 표준이
   이미 KURE 1024d이므로 벡터는 raw float 그대로 옮긴다). graph.db는 이 스크립트로 옮기지 못한다
@@ -808,10 +813,9 @@ OPENCRAB_PG_TEST_URL=postgresql://.../opencrab_test PYTHONPATH=. \
 - **위 두 배치 검사가 실제로 발화하는 조건.** 스토어가 스스로 선언한 정규 스키마가 유지되는
   인스턴스에서는 두 백엔드의 `export_pack_vectors` 로 중복 id 나 차원 혼재가 나오지 않는다.
   sqlite-vec 은 vec0 선언이, pgvector 는 PK 와
-  `vector(n)` 이 강제하기 때문이다. 도달 경로는 세 가지다. 두 메서드만 요구하는 duck-typed
-  스토어, 테스트의 export monkeypatch, 그리고 **기존 객체의 스키마를 시동 시 대사하지 않아
-  생긴 비정규 스키마**(pgvector 의 기존 테이블, sqlite-vec 의 동명 객체 선점)다. 마지막 축은
-  이슈 #232 가 소유한다. 또한 어느 백엔드도 export 순서를 약속하지 않는다(어느 export
+  `vector(n)` 이 강제하기 때문이다. pgvector는 열 때 기본 키와 차원을 확인한다(#232).
+  별도 구현이나 시험 대역이 중복 id나 여러 차원을 내보낼 수 있어 배치 검사는 유지한다.
+  어느 백엔드도 export 순서를 약속하지 않는다(어느 export
   질의에도 `ORDER BY` 가 없다). 따라서 "같은 팩을 두 번 fork 하면 같은 벡터가 복사된다"는
   성질을 이 계약은 약속하지 않는다. 지금 상태를 직접 확인하려면
   `grep -n "ORDER BY" opencrab/stores/*_store.py` 와 각 스토어의 스키마 생성 함수를 보라.

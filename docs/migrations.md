@@ -288,6 +288,11 @@ python scripts/migrate_chroma_to_sqlite_vec.py
 
 두 배치 모두 사용량(`billing.db`)과 노드 별칭, 승인 대기, 실행 기록 표는 옮기지 않는다.
 
+실제 복사에서는 대상 벡터 표의 행 수를 세기 전에 그 표의 정의를 확인한다.
+`node_id` 하나가 기본 키여야 하고 `embedding`은 `EMBED_DIM` 차원의 `vector(n)`이어야 한다.
+다르면 벡터를 한 건도 쓰지 않고 멈춘다. 앞서 복사한 문서와 SQL 행은 남는다.
+`--dry-run`은 대상에 접속하지 않으므로 이 검사를 하지 않는다.
+
 옮긴 뒤의 설정은 두 배치가 같다. `STORAGE_MODE=pg`와 `POSTGRES_URL`을 적는다. `SINGLE_SQLITE_FILE`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY`는 지운다. 둘 다 SQLite에서만 쓴다. `VECTOR_BACKEND`는 지우거나 `pgvector`로 바꾼다. `sqlite-vec`이 남아 있으면 PostgreSQL이 아니라 원본의 벡터를 찾고, 단일 파일이면 거부한다. `LOCAL_DATA_DIR`은 그대로 쓸 수 있다. 그 폴더에 옛 Kuzu나 Chroma 데이터가 있으면 비어 있는 PostgreSQL 저장소로 시작하지 않는다([8절](#8-지운-백엔드에서-sqlite로)).
 
 - 한계: 그래프 저장소(`graph.db`)는 이 스크립트로 옮기지 못한다. 그래프 적용은 거부되고(`graph apply is fixture-only`) `--dry-run`만 된다. 지원하는 범위는 `--only doc,sql,vector`다. 그래프가 필요한 운영은 [팩을 다시 적재한다](#그래프는-옮기지-않고-팩을-다시-적재한다).

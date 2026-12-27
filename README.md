@@ -75,6 +75,9 @@ opencrab serve
 `PgVectorStore`(pgvector HNSW), SQLAlchemy 공유 엔진과 MVCC 다중 라이터. 설치:
 `pip install ".[pg]"`. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend).
 
+시작할 때 PostgreSQL 연결이나 그래프 카탈로그 조회에 실패하면 `opencrab status`가 그래프를 `UNAVAILABLE`로 표시합니다.
+연결을 복구한 뒤 저장소를 다시 엽니다. 서비스는 다시 시작합니다.
+
 `docker compose up`으로 PostgreSQL과 REST 앱을 함께 띄울 때는 먼저 `.env`에 `COMPOSE_STORAGE_MODE=pg`를 적습니다.
 정하지 않으면 REST 앱이 시작을 거부합니다. 옛 docker 모드의 데이터가 있으면 [마이그레이션 8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로)을 먼저 따릅니다.
 

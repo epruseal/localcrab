@@ -441,10 +441,11 @@ class TestBadPercentThroughEntryPoints:
         assert proc.stdout.count("site ") == 8, proc.stdout + proc.stderr
         assert "Traceback" in proc.stderr
         if name == "bad_percent":
-            # The URL parses. The connection fails, and a print site shows the driver text.
+            # 그래프에 연결할 수 없으면 등록부 대사를 건너뛴다(#908).
             assert "site make_sql_store returned False" in proc.stdout
-            assert "site registry printed OperationalError" in proc.stdout
-            assert "connection to server" in proc.stdout
+            assert "site make_graph_store returned False" in proc.stdout
+            assert "site registry returned None" in proc.stdout
+            assert "connection to server" not in proc.stdout
         else:
             # The nested DSN is refused before an engine exists, with no value in the text.
             refused = "printed UnparseableDatabaseURLError database URL could not be parsed (value withheld)"
@@ -468,6 +469,7 @@ class TestBadPercentThroughEntryPoints:
         assert_no_secret(proc.stdout + proc.stderr)
         if name == "bad_percent":
             assert "UNAVAILABLE" in proc.stdout, proc.stdout + proc.stderr
+            assert "CONNECTED" not in proc.stdout
         else:
             # The pg factory refuses the URL, as for any unparseable POSTGRES_URL. The traceback has no value.
             assert proc.returncode != 0
