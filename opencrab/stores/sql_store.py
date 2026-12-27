@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from opencrab.observability.url_text import redacted_url
@@ -128,6 +129,8 @@ def shared_write_unit(sql_store: Any, *, outcome: dict | None = None, safe_log: 
     try:
         with lock:
             entered_lock = True
+            if outcome is not None:
+                outcome["lock_acquired_at"] = monotonic()
             try:
                 with shared.unit_of_work(outcome=outcome, safe_log=safe_log) as conn:
                     yield conn

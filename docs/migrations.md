@@ -605,6 +605,7 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
 | 파이썬 인자와 함수 | `ImpactEngine(sql=)`, `SQLStore`의 `save_impact`, `get_impacts`, `save_simulation` | `ImpactEngine(graph)`. 분석은 저장하지 않는다(#1072) |
 | 응답 값 | 노드, 엣지와 원문을 쓴 답의 `stores.sql`이 내던 `ok`와 실패 상태 | `skipped (registry not written)` 하나. 노드와 엣지가 저장됐는지는 `stores.graph`로, 원문은 `stores.documents`로 본다. 노드와 엣지의 등록부에 쓰지 않는다([까닭](./pack-contract-layer.md#노드와-엣지의-등록부에는-쓰지-않는다-635)). 표와 이미 있는 행은 지우지 않는다 |
+| 기록 | 단일 SQLite 증분 마감에서 노드와 함께 지운 엣지의 건별 경고 | `confirmed_node_cascade`는 묶음별로 확인한 합계를 정보 한 줄로 남긴다(#1347). `missing_or_owner_conflict`는 건마다 경고한다 |
 | 응답 키 | `packs audit`의 `registry_missing`, `registry_type_differs` | 없음. 등록부를 보지 않는다(#635) |
 | 응답 값 | `packs audit`의 `not_checked`에 있던 `vector_presence` | 없음. 검사 `vector_missing`과 `nodes_without_vector`의 수가 대신한다(#1129) |
 | 응답 키 | `ontology_lever_simulate`의 `confidence` | 없음. 준 크기만으로 만든 수였고 근거가 없었다(#1072) |
