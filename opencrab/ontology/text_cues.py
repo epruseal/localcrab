@@ -78,6 +78,8 @@ _ASCII_PART_RE = re.compile(r"(?<![^\W가-힣])(?=[0-9_]*[a-z])[a-z0-9_]{2,}(?![
 # 적은 문서가 질의의 나머지 낱말이 맞는 문서를 이긴다.
 FRAGMENTS_WEIGHT = 0.5
 JOINED_WEIGHT = 0.7
+# "PB라면"이라고 적은 글이 있을 때 이름 "PB"의 몫(#1379). 짧은 글은 길이 보정을 더 받으므로 낮게 둔다. "PB라면"의 글도 받는다.
+OTHER_WEIGHT = 0.35
 # 문서가 이름 뒤에 흔히 붙이는 조사. 질의의 조사와 달라도 같은 이름이다.
 _COMMON_PARTICLES = ("은", "는", "이", "가", "을", "를", "의", "에", "로", "으로", "와", "과", "도", "만", "에서",
                      "에는", "에서는", "까지", "부터", "처럼", "보다", "라는", "이라는", "이란", "란", "이나", "나")
@@ -312,6 +314,7 @@ class Form(NamedTuple):
     weight: float
     joined: bool     # the name with a particle, or the ASCII part of the word; False is a fragment
     reading: bool = False  # the word without a particle
+    other: bool = False    # "250kg은" for "250kg이면": it counts when no document has the written word (#1379, ``bm25.query_idf``)
 
 
 def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
@@ -325,8 +328,9 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     or three characters is a fragment itself and needs only the joined form
     that the question has.
 
-    A name with another ending ("250kg이면", #1379) and the written word count as two words, because
-    the ending can be a part of the word ("A4면"). The name then has the same forms as before a particle.
+    A name with another ending ("250kg이면", #1379) stays one word, because the ending can be a part of it
+    ("A4면"). It is a form of itself, not one of ``tokens``, because a document with it gets a share for the name too.
+    The joined forms of the name are forms of that word when no document has the word itself.
 
     A name without a particle gets the joined forms too, when the question has
     Hangul (#1063). In a question without Hangul only a sure name gets them
@@ -354,22 +358,33 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     forms: dict[str, Form] = {}
     korean = HANGUL_RE.search(text)
     ended = names_before_endings(text)
+    named = {name or token for token, name in words_and_names(text)}  # These bring their own forms.
 
     def add(term: str, form: Form) -> None:
         other = forms.setdefault(term, form)
         if other.name != form.name:
             forms[term] = Form(term, max(other.weight, form.weight), False)
 
+    def add_ended(token: str, name: str) -> None:
+        """Add the word of a name and an ending, the word with a particle, and the name with one (#1379)."""
+        add(token, Form(token, 1 + OTHER_WEIGHT, False))  # A document with the word has the name too.
+        if len(token) > 3:
+            stem = _stems(token)[-1]  # "10kw용" for "10kw용은"
+            for particle in _COMMON_PARTICLES:
+                add(stem + particle, Form(token, JOINED_WEIGHT, True))
+        if len(name) > 3 and name not in named:
+            for particle in (*_COMMON_PARTICLES, *_name_endings(name)):
+                add(name + particle, Form(token, JOINED_WEIGHT, True, other=True))
+        named.add(name)
+
     for token, name in words_and_names(text):
-        if name is None and token in ended:  # Two words: the token as written, and the name with its own forms (#1379).
-            name = ended[token]
-            tokens.append(token)
-            for stem in _stems(token)[1:]:
-                add(stem, Form(token, JOINED_WEIGHT, True, reading=True))
         if name is None:
             words = tokenize(token)
             parts = _ASCII_PART_RE.findall(token) if HANGUL_RE.search(token) else []
-            tokens.append(token)
+            if token in ended:
+                add_ended(token, ended[token])
+            else:
+                tokens.append(token)
             for part in parts:
                 add(part, Form(token, JOINED_WEIGHT, True))
             pieces = {w for w in words if len(w) == 2 or len(w) == 3 and not HANGUL_RE.search(w)}

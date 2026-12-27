@@ -11,10 +11,15 @@ from typing import Any
 import pytest
 
 from opencrab.ontology import bm25, text_cues
+from opencrab.ontology.bm25 import query_idf
 from opencrab.ontology.text_cues import (
+    _COMMON_PARTICLES,
     _NAME_ENDINGS,
+    JOINED_WEIGHT,
+    OTHER_WEIGHT,
     RARE_NAME,
     SURE_NAMES,
+    Form,
     Word,
     names_before_endings,
     query_terms,
@@ -62,10 +67,6 @@ def store(request, make, tmp_path, monkeypatch):  # noqa: F811
         env.close()
 
 
-def _told(hits: Any) -> Any:
-    return [(h["node_id"], h["score"], h.get(RARE_NAME), h.get(SURE_NAMES)) for h in hits], hits.absent_names, hits.common_names
-
-
 def _ids(hits: Any) -> list[str]:
     return [h["node_id"] for h in hits]
 
@@ -100,11 +101,31 @@ def test_the_source_search_adds_the_name_once(question, added):
     assert phrases(question) == [*question_words(question), *(Word(name, (name,)) for name in added)]
 
 
-def test_the_node_search_adds_the_name_and_keeps_the_written_word():
+def test_the_node_search_keeps_one_word_and_adds_the_forms_of_the_name():
     terms, forms = query_terms("250kg이면 몇 명")
-    plain, plain_forms = query_terms("250kg은 몇 명")
-    assert [t for t in terms if t not in forms] == ["250kg이면", *(t for t in plain if t not in plain_forms)]
-    assert {k: v for k, v in plain_forms.items() if k != "250kg이면"} == forms
+    assert [t for t in terms if t not in forms] == ["몇", "명"]
+    assert forms["250kg이면"] == Form("250kg이면", 1 + OTHER_WEIGHT, False)
+    assert forms["250kg"] == Form("250kg이면", JOINED_WEIGHT, True) == forms["250kg이면은"]
+    for end in (*_COMMON_PARTICLES, *_NAME_ENDINGS):
+        assert end == "이면" or forms["250kg" + end] == Form("250kg이면", JOINED_WEIGHT, True, other=True), end
+    assert {"25", "0k", "kg", "이면"} <= {t for t, form in forms.items() if form.name == "250kg이면" and not form.joined}
+
+
+def test_the_documents_choose_between_the_word_and_the_name():
+    """적힌 꼴이 조사까지 붙어서라도 어느 글에 있으면 그것은 낱말이다. 그때 조사가 붙은 이름은 더 세지 않는다."""
+    terms, forms = query_terms("250kg이면")
+    assert "250kg은" in query_idf(9, {"250kg은": 1, "kg": 3}, forms)
+    for written in ("250kg이면", "250kg이면은"):
+        assert set(query_idf(9, {"250kg은": 1, written: 1}, forms)) == {written}
+        assert set(query_idf(9, {"250kg은": 1}, forms, {written})) == set()
+    assert "250kg은" in query_idf(9, {"250kg은": 1, "250kg": 1, "이면": 2}, forms, {"250kg", "이면"})
+
+
+@pytest.mark.parametrize("question", ["KT4425용 필터를 KT4425에", "KT4425에 KT4425용 필터를", "KT4425이면 KT4425용", "KT4425용 KT4425"])
+def test_the_name_counts_once(question):
+    terms, forms = query_terms(question)
+    assert terms.count("kt4425") == 1 and len(terms) == len(set(terms))
+    assert sum("kt4425" in (stem.lower() for stem in word.stems) for word in phrases(question)) == 1
 
 
 # ───────────────────── 두 검색의 답 ─────────────────────
@@ -122,17 +143,17 @@ def test_an_ending_finds_what_a_particle_finds(store, where, ends, particle, res
     assert _ids(want)[0] == right and want[0][RARE_NAME] and want.absent_names == frozenset()
     for word in ends:
         got = search(f"{word.replace(' 때', '')} {rest}")
-        assert _told(got) == _told(want), word
+        assert _ids(got)[0] == right and got[0][RARE_NAME] and got.absent_names == frozenset() == got.common_names, word
         assert _ids(search(f"{word} {rest}"))[0] == right, word
 
 
 @pytest.mark.parametrize("where", ["source", "node"])
 def test_a_name_that_no_text_has_is_told(store, where):
-    rows = {**FEED, "right": "KT4425는 배관 여과기다", "part": "ZX90R용 필터를 간다"}
+    rows = {**FEED, "right": "KT4425는 배관 여과기다", "part": "ZX90R용 필터를 간다", "use": "QX70R용으로 쓴다"}
     of_sources, of_nodes, ask = store({}, rows) if where == "source" else store(rows, {})
     search = of_sources if where == "source" else of_nodes
     for question, absent in (("KT4418용", {"kt4418"}), ("KT4418인데 왜", {"kt4418"}), ("KT4425인데", set()),
-                             ("ZX90R용", set()), ("ZX90R용은", set()), ("ZX90R용은 ZX90R이면", set())):
+                             ("ZX90R용", set()), ("ZX90R용은", set()), ("ZX90R용은 ZX90R이면", set()), ("QX70R용", set())):
         assert search(question).absent_names == absent, question
         lines = [line for line in ask(question).warnings if line.startswith("question: ")]
         assert len(lines) == len(absent) and all("KT4418" in line for line in lines), question
@@ -155,11 +176,59 @@ def test_the_text_with_the_written_word_comes_first(store, where, question, righ
     assert ask(question).results[0].node_id == right
 
 
+GUIDE = {
+    **FEED, "noodles": "PB라면은 한 봉지에 천 원이다. 국내에서 재배한 밀로 만든다.", "brand": "PB 상표",
+    "filter": "KT4425용 필터는 전원을 끄고 빼서 물로 씻는다. 햇볕에 두지 말고 그늘에서 말린다. 물이 다 빠질 때까지 기다렸다가 본체에 끼운다.",
+    "body": "KT4425는 본체다.", "guide": "250kg이면 근로자가 직접 들면 안 된다. 창고 우측의 지게차를 써서 발판에 올려야 한다. "
+    "운전자는 안전모를 착용하고 관리자의 신호에 따라야 한다.", "scale": "250kg은 영점이다.",
+    "motor": "10kW용 차단기에는 과전류 방지 장치를 반드시 설치해야 한다.", "power": "10kW 발전기",
+}
+
+
 @pytest.mark.parametrize("where", ["source", "node"])
-def test_many_written_words_do_not_make_the_name_common(store, where):
-    """'KT4425용'이 든 글은 많고 'KT4425'가 든 글은 하나다. 그 하나만 드문 이름의 글이다."""
-    rows = {**FEED, "right": "KT4425 점검", **{f"part{i:02d}": f"KT4425용 부품 {i}" for i in range(12)}}
+@pytest.mark.parametrize(("question", "right"), [
+    ("PB라면", "noodles"), ("250kg이면", "guide"), ("250kg이면 어떻게 하나", "guide"), ("10kW용", "motor"), ("KT4425용 필터", "filter"), ("KT4425용", "filter"),
+])
+def test_a_long_text_with_the_written_word_stays_before_a_short_one_with_the_name(store, where, question, right):
+    """이름만 든 짧은 글은 길이 보정을 더 받는다. 떼는 말이 낱말의 한 부분일 수도 있으므로(PB라면) 이름의 몫을 낮춘다."""
+    of_sources, of_nodes, ask = store({}, GUIDE) if where == "source" else store(GUIDE, {})
+    hits = (of_sources if where == "source" else of_nodes)(question)
+    if (where, question) == ("source", "KT4425용"):  # 확실한 식별자는 #1335부터 이름만 든 글도 온전한 몫을 받는다.
+        assert set(_ids(hits)[:2]) == {"filter", "body"}
+        return
+    assert _ids(hits)[0] == right and ask(question).results[0].node_id == right
+
+
+def test_the_name_has_its_whole_share_when_no_text_has_the_written_word(store):
+    of_sources, _, _ = store({}, {**FEED, "scale": "PB 상표"})
+    [hit], [same] = of_sources("PB라면"), of_sources("PB는")
+    assert hit["score"] == same["score"]
+    of_sources, _, _ = store({}, {**FEED, "scale": "PB 상표", "noodles": "PB라면은 천 원이다"})
+    scores = {h["node_id"]: h["score"] for h in of_sources("PB라면")}
+    [same] = of_sources("PB는")
+    assert scores["noodles"] > 2 * scores["scale"] and 0 < scores["scale"] < OTHER_WEIGHT * same["score"]
+
+
+@pytest.mark.parametrize("where", ["source", "node"])
+def test_a_second_mention_of_the_name_does_not_lift_the_texts_with_the_name_alone(store, where):
+    rows = {**FEED, "bare": "KT4425 배관", "part": "KT4425용 필터를 간다", "asked": "KT8899용 필터",
+            **{f"f{i}": f"공기 필터를 청소한다 {i}" for i in range(8)}}
+    of_sources, of_nodes, ask = store({}, rows) if where == "source" else store(rows, {})
+    for question in ("KT4425용 필터를 써도 되나", "KT4425용 필터를 KT4425에 써도 되나"):
+        assert _ids((of_sources if where == "source" else of_nodes)(question))[:2] == ["part", "bare"], question
+        assert ask(question).results[0].node_id == "part", question
+
+
+@pytest.mark.parametrize("where", ["source", "node"])
+@pytest.mark.parametrize(("written", "rare"), [(9, True), (10, False)])
+@pytest.mark.parametrize("end", ["용", "이면"])
+def test_the_texts_with_the_written_word_count_as_texts_with_the_name(store, where, written, rare, end):
+    """이름이 드문지는 두 꼴의 글을 함께 세어 정한다. 그래서 상한 밖에서 더 싣는 글도 이름마다 10개를 넘지 않는다."""
+    rows = {**FEED, "right": "KT4425 점검", **{f"part{i:02d}": f"KT4425{end} 부품 {i}" for i in range(written)}}
     of_sources, of_nodes, _ = store({}, rows) if where == "source" else store(rows, {})
-    hits = (of_sources if where == "source" else of_nodes)("KT4425용은", 20)
-    assert {h["node_id"] for h in hits if RARE_NAME in h} == {"right"} and len(hits) >= 13
-    assert hits.common_names == frozenset() == hits.absent_names
+    search = of_sources if where == "source" else of_nodes
+    hits = search(f"KT4425{end}", 20)
+    marked = {h["node_id"] for h in hits if RARE_NAME in h and h[SURE_NAMES] == ("kt4425",)}
+    assert marked == ({k for k in rows if k not in FEED} if rare else set())
+    assert hits.common_names == (frozenset() if rare else {"kt4425"}) and hits.absent_names == frozenset()
+    assert len(search(f"KT4425{end}", 1).more) == (written if rare else 0)

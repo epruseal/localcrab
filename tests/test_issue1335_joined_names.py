@@ -129,7 +129,7 @@ def test_a_name_written_together_with_hangul_is_still_found(make, question):  # 
 
 @pytest.mark.parametrize("sources", [{}, OTHER], ids=["nodes", "both"])
 @pytest.mark.parametrize(("text", "end"), [
-    ("KT4417은 붉은 등이다. KT4417을 본다", "이야"), ("KT4417은 붉은 등이다", "이라던데"), ("KT4417용 부품 상자", "용")])
+    ("KT4417은 붉은 등이다. KT4417을 본다", "이야"), ("KT4417은 붉은 등이다", "이라던데"), ("KT4417급 부품 상자", "급")])
 def test_a_name_that_only_a_node_outside_the_answer_holds_is_not_told_as_absent(make, sources, text, end):  # noqa: F811
     """노드 검색은 ``KT4417은``을 ``KT4417이야``의 이름으로 세지 않는다. 원문 검색까지 없다고 하면 거짓 경고가 나온다."""
     rest = "벨트가 멈추면 담당자는 전원을 켜나"
@@ -140,9 +140,9 @@ def test_a_name_that_only_a_node_outside_the_answer_holds_is_not_told_as_absent(
 
 
 def test_the_joined_word_does_not_make_the_name_common(make):  # noqa: F811
-    """``KT4417용``이 든 원문은 많고 ``KT4417``이 든 원문은 하나다. 조사가 붙은 질문처럼 그 하나가 드문 이름의 글이다."""
-    hq = make({}, {**OTHER, "right": "KT4417 점검", **{f"part{i}": f"KT4417용 부품 {i}" for i in range(12)}})
-    for question in ("KT4417은", "KT4417용"):
+    """``KT4417급``이 든 원문은 많고 ``KT4417``이 든 원문은 하나다. 조사가 붙은 질문처럼 그 하나가 드문 이름의 글이다."""
+    hq = make({}, {**OTHER, "right": "KT4417 점검", **{f"part{i}": f"KT4417급 부품 {i}" for i in range(12)}})
+    for question in ("KT4417은", "KT4417급"):
         hits = _source_hits(hq, question, 20)
         assert {h["node_id"]: h[SURE_NAMES] for h in hits if SURE_NAMES in h} == {"right": ("kt4417",)}
         assert hits.common_names == frozenset() == hits.absent_names

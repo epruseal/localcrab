@@ -183,8 +183,8 @@ def _cross_scores(query: str, texts: Mapping[str, str], counts: WordCounts) -> d
     if not terms:
         return dict.fromkeys(texts, 0.0)
     documents, df = counts
-    idf = query_idf(documents, {term: df.get(term, 0) for term in terms}, forms)
     words = {key: _tokenize(text[:_CROSS_CHARS]) for key, text in texts.items()}
+    idf = query_idf(documents, {term: df.get(term, 0) for term in terms}, forms, set().union(*words.values()))
     mean = sum(map(len, words.values())) / max(len(words), 1)
     slots = name_slots(forms)
     scores = {key: bm25_score(terms, Counter(own), idf, len(own), mean, slots) for key, own in words.items()}
