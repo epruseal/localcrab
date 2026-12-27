@@ -23,6 +23,7 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
     모델과 차원이 다르면 가린 모델 이름과 조치 또는 차원 안내를 남긴다(#1233).
   - 질의의 질문(``question()``)은 0.3초 안에 답이 없을 때 다음 primary 에도 같은 글을 보내고 먼저 온 답을 쓴다.
     모델을 내려놓은 서버가 깨어나는 몇 초를 기다리지 않는다. 쓰기와 적재는 차례로만 보낸다(#1254).
+    답이 없는 서버가 모두 최근에 실패한 것이면 더 기다리지 않고 fallback 을 쓴다(#1428).
   - 모든 primary 가 unhealthy 이거나 전부 실패 → fallback 호출. ``remote_only()`` 안에서는 부르지 않고
     예외를 낸다(#967).
   - health_ttl(기본 15s) 동안 해당 primary 장애 캐시 → 불필요한 재시도 방지.
@@ -363,8 +364,12 @@ class ResilientEmbeddingFunction:
 
         skipped: list[int] = []
         turns = self._turns(skipped)
-        ask = self._ask_together if _is_question.get() and len(self._primaries) > 1 else self._ask_in_turn
-        out = ask(input, turns)
+        rest = None
+        # 서버가 하나이고 최근에 실패하지 않았으면 함께 기다릴 것이 없다.
+        if _is_question.get() and (len(self._primaries) > 1 or self._is_retry_target(0)):
+            out, rest = self._ask_together(input, turns)
+        else:
+            out = self._ask_in_turn(input, turns)
         first_skipped = skipped[0] if skipped else None
         with self._state_lock:
             # 건너뛴 재시도 대상이 있으면 성공해도 그 차례를 남긴다.
@@ -377,19 +382,24 @@ class ResilientEmbeddingFunction:
         if _is_remote_only.get():
             raise RemoteUnavailableError("no remote embedding server answered")
 
-        # 모든 primary 가 unhealthy 이거나 실패 → fallback 경로
+        # 모든 primary 가 unhealthy 이거나 실패했거나, 최근에 실패한 것의 답만 남았다 → fallback 경로
         if first_skipped is not None:
             logger.info(
                 "임베딩 폴백: 로컬 GGUF (시도 예산 %.0fs 소진, 재시도 대상 primary 미시도)",
                 self._attempt_budget,
             )
         else:
-            logger.info("임베딩 폴백: 로컬 GGUF (모든 primary 장애 또는 unhealthy)")
+            logger.info("임베딩 폴백: 로컬 GGUF (모든 primary 장애, unhealthy 또는 최근에 실패해 답을 기다리지 않음)")
         try:
             out = self._fallback(input)
         except Exception as exc:
             for usage in self._usages:
                 usage.fallback_failed()
+            # 폴백이 답하지 못하면 기다리지 않고 둔 요청의 답이 남은 길이다(#1428).
+            if rest is not None and (out := rest()) is not None:
+                for usage in self._usages:
+                    usage.primary_succeeded()
+                return out, False
             if isinstance(exc, (LocalModelUnavailableError, EmbeddingAnswerError)):
                 logger.warning("임베딩 폴백을 쓸 수 없다: %s", _failure_summary(exc))
             if isinstance(exc, LocalModelUnavailableError):
@@ -453,43 +463,55 @@ class ResilientEmbeddingFunction:
                 return out
         return None
 
-    def _ask_together(self, input: list[str], turns: Iterator[int]) -> list[list[float]] | None:
+    def _ask_together(
+        self, input: list[str], turns: Iterator[int],
+    ) -> tuple[list[list[float]] | None, Callable[[], list[list[float]] | None]]:
         """질문을 묻고, 답이 늦으면 다음 primary 에도 물어 먼저 온 답을 쓴다(#1254).
 
         기다리는 요청이 모두 실패하면 바로 다음으로 간다. 늦게 온 답은 버린다. 성공이면 그 서버의 실패 기록만 지우고
         사용 집계에 넣지 않으며, 예외이면 다른 실패와 같이 센다. 요청은 취소하지 않는다. 그 요청이 서버의 모델을
         올려 다음 질의가 빨라진다. 스레드는 프로세스의 끝을 막지 않게 데몬이다.
+
+        답이 없는 primary 가 모두 최근에 실패한 것이면 더 기다리지 않는다(#1428). 살아났는지 확인하는 시간을 질문이 내지
+        않는다. 뒤에서 끝난 요청이 성공하면 다음 질문부터 그 primary 를 쓴다. ``remote_only()``는 끝까지 기다린다.
+        둘째 값은 남은 답을 기다리는 함수다. 폴백도 답하지 못한 호출이 부른다.
         """
-        answers: queue.SimpleQueue[list[list[float]] | BaseException | None] = queue.SimpleQueue()
+        answers: queue.SimpleQueue[tuple[int, list[list[float]] | BaseException | None]] = queue.SimpleQueue()
+        waiting: set[int] = set()
 
         def ask(index: int) -> None:
             try:
-                answers.put(self._try(index, input))
+                answers.put((index, self._try(index, input)))
             except BaseException as exc:  # noqa: BLE001 -- 취소처럼 실패로 세지 않는 예외다. 부른 스레드가 올린다.
-                answers.put(exc)
+                answers.put((index, exc))
 
         def take(timeout: float | None = None) -> list[list[float]] | None:
-            out = answers.get(timeout=timeout)
+            index, out = answers.get(timeout=timeout)
+            waiting.discard(index)
             if isinstance(out, BaseException):
                 raise out
             return out
 
-        waiting = 0
+        def rest() -> list[list[float]] | None:
+            while waiting:
+                if (out := take()) is not None:
+                    return out
+            return None
+
         for i in turns:
+            waiting.add(i)
             try:
                 threading.Thread(target=ask, args=(i,), name="embedding-primary", daemon=True).start()
             except RuntimeError:  # 스레드를 더 만들 수 없다. 여기서 묻는다.
                 ask(i)
-            waiting += 1
             with suppress(queue.Empty):
                 while waiting:
                     if (out := take(_ASK_NEXT_AFTER)) is not None:
-                        return out
-                    waiting -= 1
-        for _ in range(waiting):
+                        return out, rest
+        while waiting and (_is_remote_only.get() or not all(map(self._is_retry_target, waiting))):
             if (out := take()) is not None:
-                return out
-        return None
+                return out, rest
+        return None, rest
 
     @property
     def remotes(self) -> list[Any]:
