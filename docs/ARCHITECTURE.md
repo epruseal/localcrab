@@ -1073,8 +1073,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 
 - 구성원의 글 전체가 대표의 글 안에 줄 단위로 있고, 그 자리가 응답에 보일 앞부분(`QUERY_FIELD_CHAR_LIMIT`)에 있다(`pressure: 10`은 `pressure: 100`에 있는 것이 아니다). 구성원에만 있는
   줄이 있으면 글을 모두 싣는다.
-- 구성원의 글이 상한에서 잘리면, 대표의 `truncation`이 나머지를 읽는 길(원문 위치자나 `ontology_get_node`)을 준다. 병합이 구성원의 글을 이미 잘랐으면
-  나머지를 견줄 수 없으므로 글을 싣는다.
+- 구성원의 글이 상한에서 잘리면, 대표의 `truncation`이 나머지를 읽는 길(원문 위치자나 `ontology_get_node`)을 준다.
 
 글을 뺀 항목에는 글의 `truncation`과 위치자도 없다. `metadata`, `canonical`, 점수, 판본 블록은 그대로다. 노드를 읽지
 못해 글이 빈 구성원은 `text`를 지킨다. 서버 안의 `QueryResult`는 글을 지니므로 조문 경고(#664)는 바뀌지 않는다.

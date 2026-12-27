@@ -2504,8 +2504,8 @@ class HybridQuery:
     ) -> Iterator[str]:
         """All that the results say, with the whole stored texts behind them (#664).
 
-        The reranker cuts a text that it joined from source rows, and the cut can end inside a
-        number. So the rows come in the place of such a text. A folded version shows its id only,
+        A text that only joins source rows says no more than the rows, so the rows come in its
+        place. A folded version shows its id only,
         and its text counts too, also when no leg found it. The node counts because the MCP entry
         adds its document id later.
         """

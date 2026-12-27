@@ -306,8 +306,8 @@ def ontology_query(
     the ``graph_context`` keys ``anchor_id``, ``edge_endpoints`` and ``edge``, the
     ``relations`` keys ``from_id`` and ``to_id``,
     ``selected_packs[i].pack_id``) and object keys are not cut.
-    ``truncation.source_locator`` appears only when the ``text`` is cut, the
-    shown text is one proven source text. Read the whole source with
+    ``truncation.source_locator`` appears only when the ``text`` is cut and
+    the text before the cut is one proven source text. Read the whole source with
     ``ontology_get_source_range(source_locator, offset_bytes, length_bytes)``.
     For multiple source rows, pass each entry of ``truncation.source_locators`` to that tool.
     The list holds up to five locators. ``more_source_locators`` indicates further locators.

@@ -903,8 +903,8 @@ class TestRealStores:
         assert node["found"] is True and node["properties"]["text"] == BIG
 
     def test_default_args_graph_node_source_gets_prefix_locator(self, stack):
-        # A source with a graph node: the BM25 leg adds the node text, and the
-        # merge slice keeps exactly the first 4000 characters of the vector body.
+        # A source with a graph node: the BM25 leg finds the node too. The source text
+        # fills the limit, so no node text follows it and its proof holds.
         _write(stack, BIG, "src:big")
         response = _ask_defaults(stack, "alpha beta")
         item = _by_id(response, "src:big")
