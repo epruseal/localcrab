@@ -917,14 +917,19 @@ def _build_where(
     return {"$and": clauses}
 
 
+def _word_counts(bm25_hits: list[dict[str, Any]]) -> _bm25_mod.WordCounts:
+    """The document counts of a node BM25 search, or none for a search that did not tell them (#1305)."""
+    return getattr(bm25_hits, "counts", _bm25_mod.ScopeHits.counts)
+
+
 def _without_fork_sources(question: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """BM25 hits without the anchors of old forks that match only by the name of the source pack (#1171).
 
     The index still has the text of such an anchor as it was written. An anchor that also
-    matches another word stays, without the name.
+    matches another word stays, without the name. The document counts stay (#1305).
     """
-    kept = []
-    terms, _forms = query_terms(question, one_share=True)  # As the index searches.
+    kept = _bm25_mod.ScopeHits([], _word_counts(hits))
+    terms, _forms = query_terms(question)  # As the index searches.
     for hit in hits:
         shown = without_fork_source(hit.get("properties") or {})
         if len(shown) != len(hit.get("properties") or {}):
@@ -1855,7 +1860,7 @@ class HybridQuery:
             reranker = _get_reranker()()
             # #482: no cut here. The rerank cap applies after the fold
             # below, so it counts folded results.
-            merged = reranker.rerank(question, result_lists, top_k=None)
+            merged = reranker.rerank(question, result_lists, top_k=None, counts=_word_counts(bm25_hits))
             if vector_searched:
                 similar = self._similarities(
                     question, merged, vector_hits, fts_hits, pack_ids=pack_ids, spaces=spaces, version=version,

@@ -20,7 +20,7 @@ from opencrab.ontology.pack_registry import (
     score_pack,
     score_packs,
 )
-from opencrab.ontology.reranker import Reranker, _bm25_cross_score
+from opencrab.ontology.reranker import Reranker, _cross_scores
 from opencrab.ontology.text_cues import (
     FRAGMENTS_WEIGHT,
     JOINED_WEIGHT,
@@ -271,16 +271,14 @@ def test_the_reranker_keeps_the_right_document_first(case):
 def test_the_cross_score_gives_a_name_one_share(case):
     """재정렬의 순서는 레그의 순위와 섞이므로 교차 점수만 따로 본다."""
     texts, question = CASES[case]
-    terms, forms = query_terms(question)
-    score = {k: _bm25_cross_score(terms, tokenize(t), 12.0, forms) for k, t in texts.items()}
+    score = _cross_scores(question, texts, _index(texts).search(question, pack_ids=["p"]).counts)
     assert score["right"] > max(s for k, s in score.items() if k.startswith("s"))
 
 
 def test_the_cross_score_does_not_add_up_the_joined_forms():
     """길이가 같으면, 붙은 꼴이 셋인 글도 하나인 글과 같은 몫을 받는다."""
-    terms, forms = query_terms("Docker에서")
-    one, three = ["docker는", "바다", "사과"], ["docker는", "docker를", "docker의"]
-    assert _bm25_cross_score(terms, one, 3.0, forms) == _bm25_cross_score(terms, three, 3.0, forms) > 0
+    score = _cross_scores("Docker에서", {"one": "Docker는 바다 사과", "three": "Docker는 Docker를 Docker의"}, (0, {}))
+    assert score["one"] == score["three"] == 1
 
 
 def _ranked(hits: list[dict]) -> list[tuple[str, float]]:

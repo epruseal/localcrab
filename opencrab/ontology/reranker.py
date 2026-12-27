@@ -29,18 +29,15 @@ from typing import Any
 
 from opencrab.common.provenance import text_properties
 from opencrab.observability.search_trace import observed
-from opencrab.ontology.bm25 import add_up, name_slots
+from opencrab.ontology.bm25 import WordCounts, bm25_score, name_slots, query_idf
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
-from opencrab.ontology.text_cues import Form
 from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
 logger = logging.getLogger(__name__)
 
 _RRF_K = 60
-_ALPHA = 0.7   # weight for RRF vs BM25 cross-score
-_K1 = 1.5
-_B = 0.75
+_ALPHA = 0.5   # weight for RRF vs BM25 cross-score (#1305)
 # #1257: the cross score reads only this many first characters of a text. The time to tokenise
 # follows the length, and the texts of a query have no limit. The answer keeps the whole text.
 _CROSS_CHARS = 4000
@@ -169,24 +166,23 @@ def _merge_duplicate(existing: dict[str, Any], item: dict[str, Any]) -> None:
         existing["graph_context"] = item["graph_context"]
 
 
-def _bm25_cross_score(
-    query_tokens: list[str], doc_tokens: list[str], avgdl: float, forms: dict[str, Form]
-) -> float:
-    """BM25 score for a single (query, doc) pair."""
-    if not query_tokens or not doc_tokens:
-        return 0.0
-    dl = len(doc_tokens)
-    tf_map = Counter(doc_tokens)
-    parts = []
-    for term in query_tokens:
-        tf = tf_map.get(term, 0)
-        if tf == 0:
-            continue
-        idf = forms[term].weight if term in forms else 1.0  # flat IDF since we can't compute corpus DF here
-        num = tf * (_K1 + 1)
-        den = tf + _K1 * (1 - _B + _B * dl / max(avgdl, 1))
-        parts.append((term, idf * (num / den)))
-    return add_up(parts, name_slots(forms))
+def _cross_scores(query: str, texts: Mapping[str, str], counts: WordCounts) -> dict[str, float]:
+    """How well the words of each text match the question, as a part of the best text (#1305).
+
+    The function is the one of the node BM25 search, so a rare name counts more than a common
+    word, and a word counts once whatever number of its pieces the text has. ``counts`` comes
+    from that search. A word that no node has gets the largest weight: a source can have it.
+    Without counts each word has the same weight. The mean length is that of ``texts``.
+    """
+    terms, forms = _query_terms(query)
+    documents, df = counts
+    idf = query_idf(documents, {term: df.get(term, 0) for term in terms}, forms)
+    words = {key: _tokenize(text[:_CROSS_CHARS]) for key, text in texts.items()}
+    mean = sum(map(len, words.values())) / max(len(words), 1)
+    slots = name_slots(forms)
+    scores = {key: bm25_score(terms, Counter(own), idf, len(own), mean, slots) for key, own in words.items()}
+    best = max(scores.values(), default=0.0) or 1.0
+    return {key: score / best for key, score in scores.items()}
 
 
 class Reranker:
@@ -204,6 +200,7 @@ class Reranker:
         result_lists: list[list[dict[str, Any]]],
         top_k: int | None = 10,
         use_bm25_cross: bool = True,
+        counts: WordCounts = (0, {}),
     ) -> list[dict[str, Any]]:
         """
         Merge multiple result lists and rerank using RRF + BM25.
@@ -222,6 +219,9 @@ class Reranker:
         use_bm25_cross:
             If True, supplement RRF with a BM25 cross-score over the first
             ``_CROSS_CHARS`` characters of the result texts.
+        counts:
+            The document counts of the node BM25 search (``ScopeHits.counts``), for the
+            weights of the words in that cross-score.
 
         Returns
         -------
@@ -257,31 +257,16 @@ class Reranker:
             max_rrf = 1.0
 
         # BM25 cross-score (query vs each result's text)
-        q_tokens, forms = _query_terms(query)
         bm25_cross: dict[str, float] = {}
-
-        if use_bm25_cross and q_tokens:
-            doc_texts = {
-                nid: _tokenize((item.get("text") or "")[:_CROSS_CHARS])
-                for nid, item in all_results.items()
-            }
-            avg_dl = sum(len(t) for t in doc_texts.values()) / max(len(doc_texts), 1)
-            raw_bm25 = {
-                nid: _bm25_cross_score(q_tokens, toks, avg_dl, forms)
-                for nid, toks in doc_texts.items()
-            }
-            max_bm25 = max(raw_bm25.values()) if raw_bm25 else 1.0
-            if max_bm25 == 0:
-                max_bm25 = 1.0
-            bm25_cross = {nid: s / max_bm25 for nid, s in raw_bm25.items()}
+        if use_bm25_cross:
+            bm25_cross = _cross_scores(query, {nid: item.get("text") or "" for nid, item in all_results.items()}, counts)
 
         # Final score fusion
         final: list[tuple[str, float]] = []
         for nid in all_results:
             rrf = rrf_scores.get(nid, 0.0) / max_rrf
-            bm25 = bm25_cross.get(nid, 0.0) if use_bm25_cross else 0.0
             if use_bm25_cross:
-                score = _ALPHA * rrf + (1 - _ALPHA) * bm25
+                score = _ALPHA * rrf + (1 - _ALPHA) * bm25_cross[nid]
             else:
                 score = rrf
             source_count = len(all_results[nid].get("sources") or [])

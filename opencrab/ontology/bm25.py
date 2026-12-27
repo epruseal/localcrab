@@ -99,6 +99,24 @@ def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> 
     return {term for terms in said.values() if sum(df[t] for t in terms) <= RARE_NAME_DOCS for term in terms}
 
 
+WordCounts = tuple[int, Mapping[str, int]]
+
+
+class ScopeHits(list[dict[str, Any]]):
+    """The hits of a node BM25 search, with the document counts of the searched packs (#1305).
+
+    ``counts`` is ``(documents, {term of the question: documents with it})``. A term that no
+    document has can be absent. The reranker weighs the words of the question with it. A plain
+    list has no counts, so each word then has the same weight.
+    """
+
+    counts: WordCounts = (0, {})
+
+    def __init__(self, hits: Iterable[dict[str, Any]], counts: WordCounts) -> None:
+        super().__init__(hits)
+        self.counts = counts
+
+
 def query_idf(n: int, df: dict[str, int], forms: dict[str, Form]) -> dict[str, float]:
     """Return the IDF of each term in ``df``. ``forms`` comes from ``query_terms`` (#1062, #1154).
 
@@ -368,18 +386,21 @@ class BM25Index:
             cut comes after the exclusion, so an excluded document never takes
             the place of another hit.
         """
-        scored, rare = self._scored(query, spaces, pack_ids, exclude_prefix)
-        return [{**self._hit(i, score), **({RARE_NAME: True} if rare and not rare.isdisjoint(self._tokens[i]) else {})}
-                for i, score in scored[:limit]]
+        scored, rare, counts = self._scored(query, spaces, pack_ids, exclude_prefix)
+        return ScopeHits(({**self._hit(i, score), **({RARE_NAME: True} if rare and not rare.isdisjoint(self._tokens[i]) else {})}
+                          for i, score in scored[:limit]), counts)
 
     def _scored(
         self, query: str, spaces: list[str] | None, pack_ids: list[str],
         exclude_prefix: str | None = None,
-    ) -> tuple[list[tuple[int, float]], set[str]]:
-        """``(position, score)`` of each match, best first, ties by position. Also the rare names (#1218)."""
-        q_tokens, forms = _query_terms(query, one_share=True)
+    ) -> tuple[list[tuple[int, float]], set[str], WordCounts]:
+        """``(position, score)`` of each match, best first, ties by position.
+
+        Also the rare names (#1218) and the document counts (#1305).
+        """
+        q_tokens, forms = _query_terms(query)
         if not q_tokens or not self._docs:
-            return [], set()
+            return [], set(), (0, {})
 
         # #147: an empty scope means "nothing is readable", never "no filter".
         # include_unpackaged is accepted for signature compatibility but is
@@ -420,7 +441,7 @@ class BM25Index:
                     candidates.append((i, tf, len(toks)))
 
         if not n_docs:
-            return [], set()
+            return [], set(), (0, {})
         avgdl = total_len / n_docs
         idf = query_idf(n_docs, df, forms)
         slots = name_slots(forms)
@@ -433,7 +454,7 @@ class BM25Index:
         # Ties keep ascending document position, as the old stable
         # reverse-sort over a position-ordered scan did.
         scores.sort(key=lambda x: (-x[1], x[0]))
-        return scores, rare_names(query, df, forms)
+        return scores, rare_names(query, df, forms), (n_docs, df)
 
     def _hit(self, idx: int, score: float) -> dict[str, Any]:
         doc = self._docs[idx]
