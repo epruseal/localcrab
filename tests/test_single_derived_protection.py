@@ -734,7 +734,8 @@ def test_capability_probe_safe_log_preserves_result(guarded_docs, caplog, probe,
 
     assert getattr(docs, probe)(conn, safe_log=safe_log) is True
     assert getattr(docs, probe)(_ConnectionProbe(conn, fail), safe_log=safe_log) is False
-    assert ("capability-private-sentinel" in caplog.text) is (not safe_log)
+    assert "capability-private-sentinel" not in caplog.text
+    assert ("capability_probe_failed" if safe_log else "OperationalError") in caplog.text
 
 
 def test_guarded_safe_log_keeps_general_bm25_savepoint_contract(guarded_docs, monkeypatch, caplog):

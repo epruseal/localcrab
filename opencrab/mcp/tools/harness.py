@@ -362,7 +362,7 @@ def harness_promotion_apply(
             # package.
             logger.warning(
                 "on_harness_apply billing event failed to persist (package_id=%s): %s",
-                promo.package_id, billing_result.get("error"),
+                promo.package_id, billing_result.get("error_summary", "billing_write_failed"),
             )
 
     response = {

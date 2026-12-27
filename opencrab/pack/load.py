@@ -869,25 +869,9 @@ def _safe_type_name(obj) -> str:
 
 
 def _safe_str(obj) -> str:
-    """`str(obj)` 를 안전하게 얻는다. `%s` 포맷과 같은 의미(`str()`)를 유지한다
-    — 여기서 `repr()` 로 바꾸면 정상 경로의 기존 로그 문구가 바뀐다(적대 검증
-    지적 #2: 예외 메시지가 "message" 에서 "RuntimeError('message')" 형태로
-    달라져 이 변경이 "로그 인자 표현만 바꾼다"는 전제와 어긋난다).
-
-    실패(예외, 또는 `str` 이 아닌 반환값) 시 타입명으로 대체한다. 로그 인자로
-    원시 객체를 그대로 넘기면 포맷 **단계**(핸들러 emit 시점의 `msg % args`)
-    에서 그 객체의 `__str__`이 돌고, 거기서 예외가 나면 `logging` 이 레코드를
-    통째로 버려 경고 자체가 사라진다(#165 이 다른 자리에서 고친 것과 같은
-    클래스). 이 함수는 인자 **평가** 시점에 미리 안전한 문자열로 바꿔 그
-    실패를 여기서 흡수한다.
-
-    연쇄에 PostgreSQL 오류가 있는 예외는 문장 대신 식별자 요약을 돌려준다(#892).
-    미리 만든 문자열은 기록 정제기가 알아보지 못하기 때문이다.
-    """
+    """예외는 문장 없는 연쇄로 바꾼다. 그 밖의 객체는 문자열 변환이 실패하면 형 이름을 쓴다."""
     if isinstance(obj, BaseException):
-        redacted = db_errors.redacted_text_or_none(obj)
-        if redacted is not None:
-            return redacted
+        return db_errors.redacted_chain_text(obj)
     try:
         s = str(obj)
     except Exception:
@@ -3147,7 +3131,15 @@ class _SkippedNode(tuple):
 
 
 def _failure_text(failures: list[tuple[str, str]]) -> str:
-    return "; ".join(f"{store}: {status}" for store, status in failures)
+    """영수증의 예외 안내를 다시 기록하지 않는다. 저장소별 경고에 형과 코드가 남는다."""
+    def reason(status: str) -> str:
+        if status.startswith("unavailable (endpoint type lookup failed:"):
+            return "endpoint_lookup_failed"
+        if status.startswith("error:") and status != "error: rolled back":
+            return "store_write_failed"
+        return status
+
+    return "; ".join(f"{store}: {reason(status)}" for store, status in failures)
 
 
 def _only_blocked_by_skipped_node(res, failures, *endpoints: tuple[str, tuple[str, str]]) -> bool:
@@ -3404,7 +3396,7 @@ def load_nodes(
             skip += 1
             id_map[node_id] = _SkippedNode(id_map[node_id])
             grammar_reasons[exc.reason] += 1
-            log.debug("노드 문법위반 skip %s (%s/%s): %s", node_id, space, node_type, exc)
+            log.debug("노드 문법위반 skip %s (%s/%s) reason=%s", node_id, space, node_type, exc.reason)
         except IdentityUnverifiableError as exc:
             err += 1
             log.warning("노드 신원 확인 실패 %s: %s", node_id, exc)
@@ -4208,7 +4200,7 @@ def load_nodes_incremental(
             if shared is not None:
                 log.debug("노드 검증 %s/%s/%s reason=grammar_rejected", space, node_type, node_id)
             else:
-                log.debug("노드 문법위반 skip %s (%s/%s): %s", node_id, space, node_type, exc)
+                log.debug("노드 문법위반 skip %s (%s/%s) reason=%s", node_id, space, node_type, exc.reason)
         except IdentityUnverifiableError as exc:
             # 저장된 행의 소유를 읽지 못했다. 입력의 거부가 아니라 저장소의 실패다(#1023).
             ingest_err += 1

@@ -1524,8 +1524,8 @@ def _fork_pack_inner(
             # #168: this is a broad `except Exception`, not a narrow catch of
             # one already-reviewed type -- str(exc) here would put whatever
             # `validate_import_records` (or anything it calls) attaches to
-            # its message straight into the pack_fork response. Full detail
-            # goes to the operator log; the caller gets only the type name.
+            # its message straight into the pack_fork response. Log the redacted traceback.
+            # Return only the type name.
             logger.error(
                 "pack_fork: vector batch decomposition failed re-validation "
                 "for src_pack_id=%s: %s", src_pack_id, exc, exc_info=True,
@@ -1625,8 +1625,8 @@ def _fork_pack_inner(
     except Exception as exc:
         # #168: this is the same "pack registration failed" leak pattern
         # pack.py's pack_create closes -- str(exc) here would put backend
-        # registry text straight into an MCP response. Full detail stays on
-        # the operator log; the caller gets only the exception's type name.
+        # registry text straight into an MCP response. Log the redacted traceback.
+        # Return only the exception's type name.
         logger.error(
             "pack_fork: begin_pack_creation failed for requested_slug=%s: %s",
             requested_slug, exc, exc_info=True,
@@ -1846,8 +1846,7 @@ def _fork_pack_inner(
         # checks -- `{exc!r}` here would put whatever those checks' own
         # inputs or a library exception attaches to its repr straight into
         # the pack_fork response via `_compensate_reservation`/`_reject`.
-        # Full detail goes to the operator log; the caller gets only the
-        # type name.
+        # Log the redacted traceback. Return only the type name.
         logger.error(
             "pack_fork: pre-write check raised for pack_id=%s: %s",
             dst, exc, exc_info=True,
@@ -1966,8 +1965,8 @@ def _fork_pack_inner(
             # residual-list computation -- repr(exc) here would put
             # whatever this computation's own inputs or a library
             # exception attaches to its message straight into the
-            # pack_fork response's "errors"."sources" field. Full detail
-            # goes to the operator log; the caller gets only the type name.
+            # pack_fork response's "errors"."sources" field. Log the redacted traceback.
+            # Return only the type name.
             logger.error(
                 "pack_fork: sources_without_vectors computation failed for "
                 "pack_id=%s: %s", dst, exc, exc_info=True,
@@ -2050,7 +2049,7 @@ def _fork_pack_inner(
                         )
                     unverified_refs.update(vfork.leftover_references(vcol, group, old_ids))
             except VersionWriteError as exc:
-                logger.error("pack_fork: version write failed for dst pack_id=%s: %s", dst, exc, exc_info=True)
+                logger.error("pack_fork: version write failed for dst pack_id=%s reason=%s", dst, exc.error, exc_info=True)
                 tier2_failure = f"version write failed ({exc.error})"
             if written_versions and hybrid is not None:
                 try:
@@ -2335,8 +2334,8 @@ def _fork_pack_inner(
     except Exception as exc:
         # #168: same rationale as the write phase's equivalent catch --
         # repr(exc) here would put a backend's own error text straight
-        # into the pack_fork response via `_demote()`. Full detail goes to
-        # the operator log; the caller gets only the type name.
+        # into the pack_fork response via `_demote()`. Log the redacted traceback.
+        # Return only the type name.
         logger.error(
             "pack_fork: verdict phase raised for pack_id=%s: %s",
             dst, exc, exc_info=True,
@@ -2417,8 +2416,7 @@ def _vector_record_invalid(record: dict[str, Any], *, pack_id: str) -> str | Non
         # itself is breaking, not a per-record data defect (see docstring).
         # repr(exc) here would put whatever that failure attaches to its
         # message into the _reject() response the caller receives
-        # directly. Full detail goes to the operator log; the caller gets
-        # only the type name.
+        # directly. Log the redacted traceback. Return only the type name.
         logger.error(
             "pack_fork: vector record validation raised unexpectedly for "
             "pack_id=%s: %s", pack_id, exc, exc_info=True,

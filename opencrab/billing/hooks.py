@@ -209,11 +209,7 @@ class BillingHooks:
         -------
         On success: ``{"ok": True, "event_id": ..., "event_type": ..., "tenant_id": ...,
         "count": ..., "created_at": ...}``.
-        On failure (never raises): ``{"ok": False, "error": str(exc)}`` — no
-        ``event_id`` is included since no row was persisted. Callers that only
-        care about "did billing not crash my write" can ignore the return
-        value entirely (this method never raises); callers that need to know
-        whether the event was actually recorded must check ``ok``.
+        On failure, return ``ok=False``, ``error`` for the CLI and ``error_summary`` for logs.
         """
         import json
 
@@ -266,9 +262,12 @@ class BillingHooks:
                 "subject_id=%s at=%s error=%s",
                 event_id, event_type, tenant_id, subject_id, now_iso(), exc,
             )
-            # #892: 호출자가 이 문자열을 다시 기록하고 응답에 싣는다. PostgreSQL 오류 문장은 행 값을 담으므로
-            # 식별자 요약만 돌려준다.
-            return {"ok": False, "error": db_errors.log_safe_text(exc)}
+            # Callers log this field again. The record factory cannot inspect a string.
+            return {
+                "ok": False,
+                "error": db_errors.log_safe_text(exc),
+                "error_summary": db_errors.redacted_chain_text(exc),
+            }
 
         return {
             "ok": True,

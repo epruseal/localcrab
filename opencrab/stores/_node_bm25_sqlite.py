@@ -999,7 +999,7 @@ def _search(
             )
             return render(pruned, strict=True), warnings
         except _prune.PruneFallbackError as exc:
-            logger.warning("node BM25 pruned search fell back to the full scan: %s", exc)
+            logger.warning("node BM25 pruned search fell back to the full scan: %s", exc.reason)
     return render(full_scored(), strict=False), warnings
 
 

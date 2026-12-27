@@ -20,7 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from opencrab.observability.error_origin import OperatorActionError
+from opencrab.observability.error_origin import DiagnosticError, OperatorActionError
 
 logger = logging.getLogger(__name__)
 
@@ -430,10 +430,16 @@ def reject_single_root(directory: str) -> None:
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as exc:
-            raise UnreadableFolderError(f"{_UNREADABLE_FOLDER} ({exc.strerror})") from exc
+            raise UnreadableFolderError(
+                f"{_UNREADABLE_FOLDER} ({exc.strerror})", log_reason="Check data folder permissions.",
+            ) from exc
         from opencrab.stores._single_layout import refusal_advice
 
-        raise RuntimeError(f"{_SINGLE_ROOT_MESSAGE}: {directory}. {refusal_advice(directory)}".rstrip(". "))
+        advice = refusal_advice(directory)
+        raise DiagnosticError(
+            f"{_SINGLE_ROOT_MESSAGE}: {directory}. {advice}".rstrip(". "),
+            log_reason=f"{_SINGLE_ROOT_MESSAGE}. {advice}".rstrip(". "),
+        )
 
 
 def reject_published_root(db_path: str | os.PathLike[str]) -> None:

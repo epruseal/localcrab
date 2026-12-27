@@ -48,7 +48,8 @@ def starts_as_one_file(settings: Settings) -> bool:
     if found and not layout.has_separate_files(found):
         raise MissingStoreFileError(
             f"{', '.join(found)} is in LOCAL_DATA_DIR, but the databases that belong to it are missing. Restore them from a "
-            "backup (docs/live-backup.md). To start without that content, move the named files away first."
+            "backup (docs/live-backup.md). To start without that content, move the named files away first.",
+            log_reason="Missing databases. Restore them from a backup.",
         )
     return not found
 

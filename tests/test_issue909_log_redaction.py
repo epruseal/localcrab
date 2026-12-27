@@ -1,0 +1,465 @@
+"""운영 기록에 예외 문장과 소스 줄을 남기지 않는다(#909)."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import errno
+import io
+import logging
+import sqlite3
+from contextlib import closing, contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+from opencrab.observability import db_errors
+
+_MARKER = "private-detail-909"
+
+
+@contextmanager
+def _output(name, formatter=None):
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(formatter)
+    logger = logging.getLogger(name)
+    level = logger.level
+    logger.setLevel(logging.DEBUG)
+    logger.addHandler(handler)
+    try:
+        yield stream
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+        handler.close()
+
+
+class _BrokenError(Exception):
+    def __str__(self):
+        raise ValueError(_MARKER)
+
+    def __repr__(self):
+        raise ValueError(_MARKER)
+
+
+def test_record_values():
+    logger = logging.getLogger("sample.worker")
+    for exc in (RuntimeError(_MARKER), _BrokenError(), KeyboardInterrupt(_MARKER)):
+        with _output(logger.name) as stream:
+            logger.error(exc)
+            logger.warning("%s %r", exc, exc)
+            logger.info("%(failure)s", {"failure": exc})
+        name = type(exc).__name__
+        assert stream.getvalue().splitlines() == [name, f"{name} {name!r}", name]
+
+
+def test_trace_frames():
+    logger = logging.getLogger("sample.trace")
+    with _output(logger.name) as stream:
+        try:
+            raise RuntimeError("private-detail-909")
+        except RuntimeError as exc:
+            exc.add_note(_MARKER)
+            line = exc.__traceback__.tb_lineno
+            logger.exception("write failed")
+    text = stream.getvalue()
+    assert _MARKER not in text and "raise RuntimeError" not in text
+    assert str(Path(__file__).parent) not in text
+    assert f'File "{Path(__file__).name}", line {line}, in test_trace_frames' in text
+    assert "Redacted exception chain: RuntimeError" in text
+
+
+def test_sqlite_chain():
+    logger = logging.getLogger("sample.sqlite")
+    with closing(sqlite3.connect(":memory:")) as conn, _output(logger.name) as stream:
+        try:
+            conn.execute('SELECT * FROM "private-detail-909"')
+        except sqlite3.OperationalError as exc:
+            wrapped = RuntimeError(_MARKER)
+            wrapped.__cause__ = exc
+            logger.warning("query: %s", wrapped, exc_info=wrapped)
+    out = stream.getvalue()
+    assert _MARKER not in out
+    assert out.count("RuntimeError <- OperationalError [SQLITE_ERROR]") == 2
+
+
+def test_console_and_hook_keep_their_condition():
+    exc = OSError(errno.EACCES, _MARKER)
+    assert db_errors.safe_error_text(exc) == "PermissionError"
+    assert _MARKER in db_errors.log_safe_text(exc)
+    previous = Mock()
+    db_errors._wrap_excepthook(previous)(type(exc), exc, None)
+    previous.assert_called_once_with(type(exc), exc, None)
+
+
+def test_tool_response_and_trace():
+    from opencrab.mcp.tools import _registry
+
+    with _output(_registry.logger.name) as stream:
+        try:
+            raise _BrokenError()
+        except _BrokenError as exc:
+            assert _registry.safe_tool_error("sample", exc) == "sample failed (_BrokenError)"
+    out = stream.getvalue()
+    assert "sample failed" in out and "test_tool_response_and_trace" in out
+    assert "Redacted exception chain: _BrokenError" in out
+    assert _MARKER not in out and "str() failed" not in out
+
+
+def test_store_startup():
+    from opencrab.stores import local_graph_store as graph
+
+    store = Mock()
+    store._lock_free_bootstrap.return_value = False
+    store._bootstrap_lock.side_effect = OSError(errno.EACCES, _MARKER)
+    with _output(graph.logger.name) as stream:
+        graph.LocalGraphStore._init_db(store)
+    assert stream.getvalue().strip() == "LocalGraphStore init failed: PermissionError [EACCES]"
+
+
+def test_search_retry():
+    from opencrab.ontology import query
+
+    vector = Mock(available=True)
+    vector.query.side_effect = [_BrokenError(), RuntimeError(_MARKER)]
+    with _output(query.logger.name) as stream:
+        try:
+            query.HybridQuery._vector_search(SimpleNamespace(_vector=vector), "q", None, 1, pack_ids=["p"])
+        except query.LegFailedError:
+            pass
+        else:
+            raise AssertionError("재시도 실패가 사라졌다.")
+    assert vector.query.call_count == 2
+    out = stream.getvalue()
+    assert "Vector search failed (_BrokenError)" in out
+    assert "Vector search error: RuntimeError" in out and _MARKER not in out
+
+
+def test_preformatted_errors():
+    from opencrab.billing.hooks import BillingHooks
+    from opencrab.mcp.tools import graph
+    from opencrab.pack.load import _safe_str
+
+    with (
+        patch.object(BillingHooks, "_ensure_tables"),
+        patch("opencrab.stores.sql_store.write_lock_for_store", side_effect=RuntimeError(_MARKER)),
+    ):
+        hooks = BillingHooks(Mock())
+        result = hooks.emit("query")
+    assert result["ok"] is False and result["error"] == _MARKER
+    assert result["error_summary"] == "RuntimeError"
+    billing = Mock()
+    billing.on_edge_write.return_value = result
+    with _output(graph.logger.name) as stream:
+        graph._bill_edge({"billing": billing}, "sample", "links")
+    assert "RuntimeError" in stream.getvalue() and _MARKER not in stream.getvalue()
+    assert _safe_str(RuntimeError(_MARKER)) == "RuntimeError"
+
+
+def test_schema_reasons():
+    from opencrab.grammar import requirements
+    from opencrab.schemas import pack_registry
+
+    section = {"relations": [{_MARKER: True}, {"relation": "x", "direction": "wrong"}]}
+    with patch("opencrab.schemas.loader.load_type_schema", return_value=section), _output(requirements.logger.name) as stream:
+        assert requirements.requirements_of("Document") == ()
+    out = stream.getvalue()
+    assert "unknown key" in out and "direction must be in or out" in out and _MARKER not in out
+    with patch.object(pack_registry, "_PACKS_DIR") as folder, _output(pack_registry.logger.name) as stream:
+        folder.glob.return_value = [Path("sample.yaml")]
+        with patch.object(pack_registry.yaml, "safe_load", return_value={"name": "sample", "types": ["/" + _MARKER]}):
+            assert pack_registry.list_packs() == []
+    assert "sample.yaml" in stream.getvalue() and "unusable type name" in stream.getvalue()
+    assert _MARKER not in stream.getvalue()
+
+
+def test_embedding_reasons():
+    from opencrab.stores import resilient_embedding as embedding
+    from opencrab.stores._embedding_utils import (
+        EmbeddingAnswerError,
+        LocalModelUnavailableError,
+        require_dim,
+    )
+
+    def remote(texts):
+        return require_dim([[float(len(t))] for t in texts], 2, "sample")
+
+    with patch.object(embedding, "PROCESS_USAGE", embedding.EmbeddingUsage()):
+        chain = embedding.ResilientEmbeddingFunction(remote, Mock(side_effect=LocalModelUnavailableError(_MARKER)))
+    with _output(embedding.logger.name) as stream:
+        try:
+            chain(["sample"])
+        except EmbeddingAnswerError as exc:
+            assert "returned 1 dimensions" in str(exc)
+        else:
+            raise AssertionError("차원 불일치가 사라졌다.")
+    out = stream.getvalue()
+    assert "dimension_mismatch" in out and "LocalModelUnavailableError" in out and _MARKER not in out
+    assert _MARKER not in embedding._failure_summary(EmbeddingAnswerError(_MARKER))
+
+
+def test_uvicorn_access_and_bind():
+    """실제 서버의 시작 경로를 쓰되 소켓을 열지 않는다."""
+    from uvicorn import Config, Server
+    from uvicorn.logging import AccessFormatter
+
+    fmt = AccessFormatter('%(client_addr)s "%(request_line)s" %(status_code)s', use_colors=False)
+    with _output("uvicorn.access", fmt) as stream:
+        logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "sample", "GET", "/items", "1.1", 200)
+    assert stream.getvalue().strip() == 'sample "GET /items HTTP/1.1" 200 OK'
+
+    async def start():
+        server = Server(Config(app=Mock(), log_config=None))
+        server.config.ssl = None
+        server.lifespan = SimpleNamespace(startup=AsyncMock(), shutdown=AsyncMock(), should_exit=False)
+        error = OSError(errno.EADDRINUSE, _MARKER)
+        with patch.object(asyncio.get_running_loop(), "create_server", side_effect=error):
+            try:
+                await server.startup()
+            except SystemExit as exc:
+                assert exc.code == 1
+            else:
+                raise AssertionError("서버가 포트 충돌을 무시했다.")
+
+    with _output("uvicorn.error") as stream:
+        asyncio.run(start())
+    assert stream.getvalue().strip() == "OSError [EADDRINUSE]"
+
+
+_LOG_METHODS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log"}
+
+
+def _unsafe_lines(source: str) -> list[int]:
+    """잡은 예외나 예외 인자를 문자열로 만들어 기록하는 호출을 찾는다."""
+    errors: set[str] = set()
+    strings: set[str] = set()
+    lines = []
+
+    def raw(node):
+        return isinstance(node, ast.Name) and node.id in errors
+
+    def converted(node):
+        if isinstance(node, ast.FormattedValue):
+            return raw(node.value)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            values = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+            return any(raw(value) for value in values)
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if name in {"format_exc", "format_exception"}:
+                return True
+            if name in {"str", "repr", "ascii", "format", "log_safe_text"}:
+                return any(raw(a) for a in node.args) or any(raw(k.value) for k in node.keywords)
+        return False
+
+    class Check(ast.NodeVisitor):
+        def visit_FunctionDef(self, node):
+            nonlocal errors, strings
+            previous = errors, strings
+            errors = {a.arg for a in (*node.args.args, *node.args.kwonlyargs)
+                      if a.annotation and ast.unparse(a.annotation).endswith(("Exception", "Error"))}
+            strings = set()
+            self.generic_visit(node)
+            errors, strings = previous
+
+        def visit_AsyncFunctionDef(self, node):
+            self.visit_FunctionDef(node)
+
+        def visit_ExceptHandler(self, node):
+            nonlocal errors
+            previous = errors
+            if node.name:
+                errors = errors | {node.name}
+            self.generic_visit(node)
+            errors = previous
+
+        def visit_Assign(self, node):
+            if errors and any(converted(n) for n in ast.walk(node.value)):
+                strings.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            self.generic_visit(node)
+
+        def visit_Call(self, node):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _LOG_METHODS:
+                if any(converted(n) or isinstance(n, ast.Name) and n.id in strings for n in ast.walk(node)):
+                    lines.append(node.lineno)
+            self.generic_visit(node)
+
+    Check().visit(ast.parse(source))
+    return lines
+
+
+def test_no_exception_formatting_before_logging():
+    for value in ("str(fault)", "repr(fault)", 'f"{fault!r}"', '"%s" % fault', '"{}".format(fault)',
+                  'str(fault).splitlines()[0]', "traceback.format_exc()", "log_safe_text(fault)"):
+        assert _unsafe_lines(f"try: run()\nexcept Exception as fault: log.error({value})") == [2]
+    assert _unsafe_lines("try: run()\nexcept Exception as exc:\n    text = str(exc)\n    logger.info(text)") == [4]
+    assert not _unsafe_lines('try: run()\nexcept Exception as fault: log.error("%s", fault, exc_info=True)')
+    root = Path(__file__).resolve().parents[1]
+    bad = []
+    for folder in ("opencrab", "apps", "scripts", "crabharness/crabharness"):
+        for path in (root / folder).rglob("*.py"):
+            source = path.read_text(encoding="utf-8")
+            if "log" in source and any(f".{method}(" in source for method in _LOG_METHODS):
+                bad.extend((str(path.relative_to(root)), line) for line in _unsafe_lines(source))
+    assert not bad, bad
+
+
+def test_lifespan_error():
+    """Starlette가 먼저 문자열로 만든 예외도 uvicorn 기록에 남지 않는다."""
+    from contextlib import asynccontextmanager
+
+    from uvicorn import Config
+    from uvicorn.lifespan.on import LifespanOn
+
+    from opencrab.request_context import RequestContextApp
+
+    @asynccontextmanager
+    async def lifespan(app):
+        raise OSError(errno.EACCES, _MARKER)
+        yield
+
+    app = RequestContextApp(lifespan=lifespan)
+    with _output("uvicorn.error") as stream:
+        server = LifespanOn(Config(app, lifespan="on", log_config=None))
+        asyncio.run(server.startup())
+    assert server.startup_failed
+    out = stream.getvalue()
+    assert _MARKER not in out and "PermissionError [EACCES]" in out
+    assert "in lifespan" in out and str(Path(__file__).parent) not in out
+
+
+def test_source_write():
+    from opencrab.pack import source_writer
+
+    docs = Mock(available=True)
+    docs.upsert_source.side_effect = _BrokenError()
+    with _output(source_writer.logger.name) as stream:
+        receipt = source_writer._write_source_legs(
+            None, None, docs, None, graph=None, text="sample", source_id="row", meta={},
+            pack_id="p", pack_row={}, origin="server", fork_copy=True, create_load=False,
+            write_vector=False, write_graph=False, source_copy_state=None, _atomic_inner=False,
+            _precomputed_vectors=None, _expected_pack_incarnation=None,
+        )
+    assert receipt["stores"]["documents"] == "error: _BrokenError"
+    assert "upsert_source failed for source_id=row: _BrokenError" in stream.getvalue()
+    assert "in _write_source_legs" in stream.getvalue() and _MARKER not in stream.getvalue()
+
+
+def test_batch_and_single_warnings():
+    from opencrab.pack import load
+
+    docs = SimpleNamespace(available=False, foreign_node_ids=lambda *a, **kw: set())
+    vec = SimpleNamespace(available=True, upsert_texts=Mock(side_effect=[RuntimeError(_MARKER), _BrokenError()]))
+    with (
+        patch.object(load, "require_live_data"),
+        patch.object(load, "_require_bound_principal"),
+        patch.object(load, "authorize"),
+        patch.object(load, "check_data_dir"),
+        patch.object(load, "_iter_input", return_value=[{"id": "row", "text": "sample"}]),
+        _output(load.log.name) as stream,
+    ):
+        assert load.load_chunks("p", Path("chunks.jsonl"), vec, docs, sql=Mock(spec=[])) == (0, 1)
+    assert vec.upsert_texts.call_count == 2
+    out = stream.getvalue()
+    assert "청크 배치 오류(p), 건별 재시도: RuntimeError" in out
+    assert "청크 개별 오류(p) row: _BrokenError" in out and _MARKER not in out
+
+
+def test_node_grammar_reason():
+    from opencrab.grammar.validator import GrammarValidationError
+    from opencrab.pack import load
+
+    reason = ("property", "label", "str", "int")
+    add = Mock(side_effect=GrammarValidationError(_MARKER, reason=reason))
+    builder = SimpleNamespace(_sql=Mock(spec=[]), _docs=None, _vec=None, _graph=None, add_node=add)
+    with (
+        patch.object(load, "require_live_data"),
+        patch.object(load, "_require_bound_principal"),
+        patch.object(load, "check_data_dir"),
+        patch.object(load, "_iter_input", return_value=[{"id": "row", "node_type": "Concept"}]),
+        _output(load.log.name) as stream,
+    ):
+        assert load.load_nodes("p", Path("nodes.jsonl"), builder, {}) == (0, 1, 0)
+    assert "label" in stream.getvalue() and _MARKER not in stream.getvalue()
+
+
+def test_prune_reason():
+    """일관성 검사에서 그만둔 까닭은 전체 검색으로 넘어가는 경고에 남는다."""
+    from opencrab.stores import _node_bm25_prune as prune
+    from opencrab.stores import _node_bm25_sqlite as index
+
+    conn = Mock()
+    conn.execute.side_effect = [
+        Mock(fetchone=lambda: (1,)), Mock(fetchone=lambda: (1, 1)), [("sample", 1, 1)], [], [],
+    ]
+    with (
+        patch.dict("os.environ", OPENCRAB_BM25_PRUNE="1"),
+        patch.object(index, "is_ready", return_value=True),
+        patch.object(index, "pending_count", return_value=0),
+        patch.object(index, "serving_fault", return_value=None),
+        patch.object(index, "_scope_statistics", return_value=(1, 1, {"sample": 1}, None)),
+        patch.object(prune, "eligible", return_value=True),
+        patch.object(prune, "select", side_effect=prune.PruneFallbackError("match count")),
+        _output(index.logger.name) as stream,
+    ):
+        index._search(conn, Mock(), "sample", pack_ids=["p"], spaces=None, limit=1)
+    assert "fell back to the full scan: match count" in stream.getvalue()
+
+
+def test_startup_advice():
+    from opencrab.stores import _data_folder
+
+    settings = SimpleNamespace(is_local=True, single_sqlite_file="", local_data_dir=_MARKER)
+    with patch.object(_data_folder, "_known_empty", return_value=True):
+        try:
+            _data_folder.refuse_folder_without_user(settings)
+        except _data_folder.UninitialisedFolderError as exc:
+            assert _MARKER in str(exc)
+            text = db_errors.redacted_traceback(exc)
+            assert "Run 'opencrab init'" in text and _MARKER not in text
+        else:
+            raise AssertionError("사용자가 없는 폴더를 허용했다.")
+
+
+def test_startup_recovery_reasons():
+    """기동 거부의 조치는 보이지만 설정값과 팩 이름은 보이지 않는다."""
+    from opencrab import auth
+    from opencrab.pack import read_scope
+    from opencrab.stores import _pg_data_dir
+
+    def check(call, advice):
+        try:
+            call()
+        except RuntimeError as exc:
+            text = db_errors.redacted_traceback(exc)
+            assert advice in text and _MARKER not in text
+        else:
+            raise AssertionError("시작 거부가 사라졌다.")
+
+    with patch.dict("os.environ", LOCALCRAB_MCP_TOKEN=_MARKER):
+        check(auth.refuse_stale_shared_secret_env, "LOCALCRAB_MCP_TOKEN")
+    sql = MagicMock()
+    connection = sql._engine.connect.return_value.__enter__.return_value
+    connection.execute.return_value.fetchall.return_value = []
+    graph = Mock(available=True)
+    graph.list_pack_ids.return_value = {_MARKER}
+    check(lambda: read_scope.assert_registry_covers_graph(sql, graph), "opencrab packs register")
+    assert "claim-data-dir" in db_errors.redacted_chain_text(_pg_data_dir.DataDirMismatchError())
+    exc = _pg_data_dir.DataDirFileError(PermissionError(errno.EACCES, _MARKER))
+    assert "data-dir-id" in db_errors.redacted_chain_text(exc)
+    assert _MARKER not in db_errors.redacted_chain_text(exc)
+
+
+def test_loader_receipt_summary():
+    """영수증을 다시 기록할 때 응답용 문장을 빼고 실패 단계를 남긴다."""
+    from opencrab.pack.load import _failure_text
+
+    text = _failure_text([
+        ("graph", f"unavailable (endpoint type lookup failed: {_MARKER})"),
+        ("docs", f"error: MissingStoreFileError: {_MARKER}"),
+        ("vector", "error: rolled back"),
+    ])
+    assert _MARKER not in text
+    assert "graph: endpoint_lookup_failed" in text and "docs: store_write_failed" in text
+    assert "vector: error: rolled back" in text

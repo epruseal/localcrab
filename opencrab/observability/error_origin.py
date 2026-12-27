@@ -19,17 +19,25 @@ import os
 from pathlib import Path
 
 __all__ = [
-    "NotStartedError", "OperatorActionError", "authored_text", "raised_in_package", "receipt_text",
+    "DiagnosticError", "NotStartedError", "OperatorActionError", "authored_text", "raised_in_package", "receipt_text",
     "request_error", "type_or_action",
 ]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
 
-class OperatorActionError(RuntimeError):
+class DiagnosticError(RuntimeError):
+    """예외 문장과 별도로 운영자가 볼 고정 사유를 받는다."""
+
+    def __init__(self, message: str, *, log_reason: str = "") -> None:
+        super().__init__(message)
+        self.log_reason = log_reason
+
+
+class OperatorActionError(DiagnosticError):
     """원인과 운영자의 조치를 고정 문장으로 적은 예외(#947).
 
-    문장에 경로, 호스트 이름, 팩 이름과 저장된 값을 넣지 않는다. 그래서 예외를 형 이름으로 줄이는 응답과 기록도 이
+    문장에 경로, 호스트 이름, 팩 이름과 저장된 값을 넣지 않는다. 그래서 예외를 형 이름으로 줄이는 응답과 영수증도 이
     문장은 그대로 싣는다(:func:`type_or_action`).
     """
 

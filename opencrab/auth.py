@@ -42,6 +42,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from opencrab.observability.error_origin import DiagnosticError
+
 _TOKEN_PREFIX = "lc_"
 
 # Pre-#145 shared-secret env vars. None of them configure anything anymore --
@@ -66,7 +68,7 @@ def refuse_stale_shared_secret_env() -> None:
     """
     stale = [name for name in _STALE_SECRET_ENV_VARS if os.environ.get(name, "").strip()]
     if stale:
-        raise RuntimeError(
+        raise DiagnosticError(
             "Refusing to start: stale shared-secret env var(s) set: "
             f"{', '.join(stale)}. These no longer configure authentication "
             "(the shared-secret model was deleted in #145) -- per-user "
@@ -77,7 +79,8 @@ def refuse_stale_shared_secret_env() -> None:
             "environment: entry, a systemd unit's Environment=, a wrapper "
             "script). No entry point reads a .env file into the environment "
             "(#88), so a value left only in a .env file is not what "
-            "triggered this."
+            "triggered this.",
+            log_reason=f"Remove obsolete authentication settings: {', '.join(stale)}",
         )
 
 

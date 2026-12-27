@@ -39,7 +39,7 @@ from typing import Any
 import yaml
 
 from opencrab.grammar.manifest import SPACES
-from opencrab.grammar.requirements import parse_requirement
+from opencrab.grammar.requirements import SchemaItemError, parse_requirement
 from opencrab.schemas import loader
 from opencrab.schemas.loader import (
     TYPE_NAME_LIMIT,
@@ -60,12 +60,13 @@ _SPEC_KEYS = {"space", "required", "optional", "relations"}
 def _check_manifest(name: str, data: Any) -> dict[str, Any]:
     """Return the manifest with each type listed once, or raise ValueError with the reason."""
     if not isinstance(data, dict) or data.get("name") != name:
-        raise ValueError(f"Pack '{name}' manifest must declare the name of its file.")
+        raise SchemaItemError("manifest name mismatch", f"Pack '{name}' manifest must declare the name of its file.")
     types, specs = data.get("types"), data.get("type_specs")
     if not isinstance(types, list) or not types:
-        raise ValueError(f"Pack '{name}' manifest must list its types.")
+        raise SchemaItemError("missing type list", f"Pack '{name}' manifest must list its types.")
     if rejected := [t for t in types if not usable_type_name(t)]:
-        raise ValueError(
+        raise SchemaItemError(
+            "unusable type name",
             f"Pack '{name}' manifest has unusable type name(s): {rejected!r}. A type name has letters, digits and "
             f"underscores, at most {TYPE_NAME_LIMIT} characters, and is neither a type of the grammar nor a "
             "file name that Windows reserves."
@@ -75,19 +76,19 @@ def _check_manifest(name: str, data: Any) -> dict[str, Any]:
         logger.warning("Pack '%s': manifest lists a type more than once; each is processed once.", name)
 
     if isinstance(specs, dict) and (unlisted := [t for t in specs if t not in unique]):
-        raise ValueError(f"Pack '{name}' type_specs has type(s) that types does not list: {unlisted!r}.")
+        raise SchemaItemError("unlisted type", f"Pack '{name}' type_specs has type(s) that types does not list: {unlisted!r}.")
 
     checked: dict[str, dict[str, Any]] = {}
     for node_type in unique:
         spec = specs.get(node_type) if isinstance(specs, dict) else None
         if not isinstance(spec, dict) or spec.get("space") not in tuple(SPACES):
-            raise ValueError(f"Pack '{name}' type '{node_type}' must declare a space of the grammar in type_specs.")
+            raise SchemaItemError("missing or invalid space", f"Pack '{name}' type '{node_type}' must declare a space of the grammar in type_specs.")
         if unknown := sorted(str(key) for key in spec.keys() - _SPEC_KEYS):
-            raise ValueError(f"Pack '{name}' type '{node_type}' has unknown key(s) in type_specs: {', '.join(unknown)}.")
+            raise SchemaItemError("unknown type_specs key", f"Pack '{name}' type '{node_type}' has unknown key(s) in type_specs: {', '.join(unknown)}.")
         fields = {"required": spec.get("required", ["name"]), "optional": spec.get("optional", ["description", "status"])}
         for key, value in fields.items():
             if not isinstance(value, list) or not all(isinstance(field, str) and field for field in value):
-                raise ValueError(f"Pack '{name}' type '{node_type}': {key} must be a list of property names.")
+                raise SchemaItemError(f"invalid {key} list", f"Pack '{name}' type '{node_type}': {key} must be a list of property names.")
         if overlap := sorted(set(fields["required"]) & set(fields["optional"])):
             logger.warning(
                 "Pack '%s': type '%s' lists %r in both required and optional; required wins.", name, node_type, overlap
@@ -95,12 +96,13 @@ def _check_manifest(name: str, data: Any) -> dict[str, Any]:
         checked[node_type] = {"space": spec["space"], **fields}
         if "relations" in spec:
             if not isinstance(relations := spec["relations"], list):
-                raise ValueError(f"Pack '{name}' type '{node_type}': relations must be a list.")
+                raise SchemaItemError("invalid relations list", f"Pack '{name}' type '{node_type}': relations must be a list.")
             for number, item in enumerate(relations, 1):
                 try:
                     parse_requirement(spec["space"], item)
                 except ValueError as exc:
-                    raise ValueError(f"Pack '{name}' type '{node_type}': relations item {number}: {exc}.") from None
+                    reason = exc.reason if isinstance(exc, SchemaItemError) else "invalid relation"
+                    raise SchemaItemError(reason, f"Pack '{name}' type '{node_type}': relations item {number}: {exc}.") from None
             checked[node_type]["relations"] = relations
     return {
         "name": name,
@@ -125,7 +127,7 @@ def get_pack(name: str) -> dict[str, Any] | None:
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise ValueError(f"Pack '{name}' manifest cannot be read ({type(exc).__name__}).") from exc
+        raise SchemaItemError(f"manifest read failed ({type(exc).__name__})", f"Pack '{name}' manifest cannot be read ({type(exc).__name__}).") from exc
     return _check_manifest(name, data)
 
 
@@ -136,7 +138,8 @@ def list_packs() -> list[dict[str, Any]]:
         try:
             pack = get_pack(path.stem)
         except ValueError as exc:
-            logger.warning("Skipping pack manifest %s: %s", path.name, exc)
+            reason = exc.reason if isinstance(exc, SchemaItemError) else type(exc).__name__
+            logger.warning("Skipping pack manifest %s: %s", path.name, reason)
             continue
         if pack is None:
             continue

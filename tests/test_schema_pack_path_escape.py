@@ -380,11 +380,7 @@ class TestListingAndLookupAgree:
         assert [p["name"] for p in pack_registry.list_packs()] == ["ok"]
 
     def test_a_refused_manifest_is_named_in_the_warning(self, packs_env, caplog):
-        """Hiding it from the listing must not hide WHY -- the log carries both.
-
-        Checked per record, not against the whole caplog text: the filename and
-        the offending type names have to travel together to be useful.
-        """
+        """파일 이름과 거부 사유는 남긴다. 잘못된 입력값은 적지 않는다."""
         tmp_root, types_dir, packs_dir = packs_env
         write_manifest(packs_dir, "bad", ["../escape"])
 
@@ -392,9 +388,10 @@ class TestListingAndLookupAgree:
             pack_registry.list_packs()
 
         assert any(
-            "bad.yaml" in r.getMessage() and "../escape" in r.getMessage()
+            "bad.yaml" in r.getMessage() and "unusable type name" in r.getMessage()
             for r in caplog.records
         ), [r.getMessage() for r in caplog.records]
+        assert "../escape" not in caplog.text
 
     def test_a_hidden_pack_can_still_be_asked_about_directly(self, packs_env):
         """Omitted from the listing, but a direct install still explains itself."""

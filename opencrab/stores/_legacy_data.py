@@ -31,7 +31,8 @@ def _refusal(what: str, store: str, section: int) -> UnmigratedDataError:
     return UnmigratedDataError(
         f"LOCAL_DATA_DIR holds {what}, which this version cannot read, and the {store} store is empty. "
         f"Read docs/migrations.md section {section} before you start the service. "
-        "To start with an empty store, rename the old file or directory first."
+        "To start with an empty store, rename the old file or directory first.",
+        log_reason=f"unmigrated {store} data. Read docs/migrations.md section {section}",
     )
 
 

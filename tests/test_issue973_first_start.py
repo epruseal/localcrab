@@ -125,7 +125,8 @@ def test_a_folder_without_a_user_stops_every_server(tmp_path, entry, folder) -> 
     before = _files(data)
     code, text = _start(entry, tmp_path)
     assert code not in (0, None), text[-3000:]
-    assert "Run 'opencrab init'" in text and str(data) in text
+    assert "Run 'opencrab init'" in text
+    assert (str(data) in text) is (entry != "rest")
     assert "no such table" not in text and "backup" not in text
     assert _files(data) == before
     if entry != "rest":  # Starlette는 lifespan의 거부에 traceback을 붙인다.

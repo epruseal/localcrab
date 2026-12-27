@@ -90,7 +90,7 @@ def test_the_other_model_moves_the_call_to_the_fallback_and_the_log_tells_why(se
     with caplog.at_level(logging.INFO):
         assert chain(["a"]) == [[0.0, 1.0]]
     [failed] = [r.getMessage() for r in caplog.records if "primary 실패" in r.getMessage()]
-    assert "answered with model kure-a, not kure-b" in failed
+    assert "reason=model_mismatch requested=kure-b answered=kure-a" in failed
     assert "secret-host" not in caplog.text and "user:pass" not in caplog.text
 
 
@@ -245,7 +245,7 @@ def test_the_refusal_comes_up_only_when_the_local_model_is_not_available(server,
     assert server.asked.count("embeddings") == 1
     if raised is EmbeddingAnswerError:
         assert "answered with model kure-a" in str(caught.value) and caught.value.__cause__ is error
-        assert "로컬 모델이 없다" in caplog.text
+        assert "LocalModelUnavailableError" in caplog.text and "로컬 모델이 없다" not in caplog.text
     # 서버의 마지막 실패가 다른 것이면 로컬의 오류가 그대로 올라온다.
     server.now += 100
     server.down = True
@@ -281,7 +281,7 @@ def test_the_local_model_has_the_same_check_in_each_window(server, monkeypatch, 
     server.down = True
     with pytest.raises(EmbeddingAnswerError, match=f"local GGUF model returned {wrong} dimensions, but EMBED_DIM is 2"):
         ResilientEmbeddingFunction(_remote(), local)([text])
-    assert f"returned {wrong} dimensions" in caplog.text
+    assert f"reason=dimension_mismatch expected=2 actual={wrong}" in caplog.text
 
 
 def test_another_call_that_succeeds_does_not_take_the_reason_away(server):
@@ -326,5 +326,5 @@ def test_the_folder_of_a_model_file_is_not_written(server, caplog, path):
     server.listed = ["KURE-v3", path]
     with pytest.raises(EmbeddingAnswerError, match="answered with model kure-v3.gguf, not") as error:
         ResilientEmbeddingFunction(_remote("KURE-v3"), local)(["a"])
-    assert "EmbeddingAnswerError: the embedding server answered with model kure-v3.gguf" in caplog.text
+    assert "reason=model_mismatch requested=KURE-v3 answered=kure-v3.gguf" in caplog.text
     assert not any(folder in caplog.text + str(error.value) for folder in ("someone", "models/", ":\\"))

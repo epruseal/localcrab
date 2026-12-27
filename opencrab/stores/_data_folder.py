@@ -16,7 +16,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from opencrab.observability.error_origin import OperatorActionError
+from opencrab.observability.error_origin import DiagnosticError, OperatorActionError
 from opencrab.stores._legacy_data import _connect_read_only, _known_empty
 
 if TYPE_CHECKING:
@@ -36,7 +36,7 @@ class MissingStoreFileError(OperatorActionError):
     """내용이 있던 폴더에서 저장소 파일이 없어졌다."""
 
 
-class UninitialisedFolderError(RuntimeError):
+class UninitialisedFolderError(DiagnosticError):
     """데이터 폴더에 사용자가 없다. 문장에 폴더 경로가 있으므로 원격 응답에 싣지 않는다."""
 
 
@@ -91,7 +91,8 @@ def _content_was_stored(path: str) -> bool:
     except sqlite3.OperationalError as exc:
         raise MissingStoreFileError(
             f"A store file is missing from LOCAL_DATA_DIR, and {os.path.basename(path)} cannot be read to see whether this "
-            "folder had content. Stop the other processes that use the folder and check the file permissions, then try again."
+            "folder had content. Stop the other processes that use the folder and check the file permissions, then try again.",
+            log_reason="missing file, cannot check the other stores",
         ) from exc
     except sqlite3.DatabaseError:
         return False  # 저장소를 여는 쪽이 손상을 알린다.
@@ -114,7 +115,8 @@ def refuse_missing_store_files(settings: Settings, *, at_start: bool = False) ->
         raise MissingStoreFileError(
             f"{' and '.join(missing)} missing from LOCAL_DATA_DIR, but the other files show that this folder had content. "
             "No store was opened, so no empty file hides the loss. Restore the missing file from a backup "
-            "(docs/live-backup.md). To continue without that content, create an empty file with that name first."
+            "(docs/live-backup.md). To continue without that content, create an empty file with that name first.",
+            log_reason=f"{' and '.join(missing)} missing from LOCAL_DATA_DIR. Restore the missing file from a backup.",
         )
 
 
@@ -128,7 +130,7 @@ def refuse_missing_registry(settings: Settings) -> None:
         and not os.path.exists(_path(settings, _REGISTRY))
         and any(os.path.exists(_path(settings, name)) for name in _CONTENT_TABLES)
     ):
-        raise MissingStoreFileError(LOST_REGISTRY)
+        raise MissingStoreFileError(LOST_REGISTRY, log_reason="missing opencrab.db, restore it from a backup")
 
 
 def refuse_folder_without_registry(settings: Settings) -> None:
@@ -139,7 +141,8 @@ def refuse_folder_without_registry(settings: Settings) -> None:
     if _separate_files(settings) and not os.path.exists(_path(settings, _REGISTRY)):
         raise MissingStoreFileError(
             "No database exists in LOCAL_DATA_DIR, so no store was opened. Run 'opencrab init' with the same "
-            "LOCAL_DATA_DIR, or set LOCAL_DATA_DIR to the folder that you initialised."
+            "LOCAL_DATA_DIR, or set LOCAL_DATA_DIR to the folder that you initialised.",
+            log_reason="No database exists. Check LOCAL_DATA_DIR before you run 'opencrab init'.",
         )
 
 
@@ -163,7 +166,9 @@ def refuse_folder_without_user(settings: Settings) -> None:
     로컬 사용자로 한정하지 않는다. HTTP와 REST는 어느 사용자의 토큰이든 받는다.
     """
     if _separate_files(settings) and _known_empty(_path(settings, _REGISTRY), "users"):
+        advice = lost_registry_advice(settings)
         raise UninitialisedFolderError(
-            f"{lost_registry_advice(settings)}No user exists in the data folder {settings.local_data_dir!r}. Run "
-            "'opencrab init' with the same LOCAL_DATA_DIR, or set LOCAL_DATA_DIR to the folder that you initialised."
+            f"{advice}No user exists in the data folder {settings.local_data_dir!r}. Run "
+            "'opencrab init' with the same LOCAL_DATA_DIR, or set LOCAL_DATA_DIR to the folder that you initialised.",
+            log_reason=advice + "No user exists. Run 'opencrab init' with the same LOCAL_DATA_DIR.",
         )

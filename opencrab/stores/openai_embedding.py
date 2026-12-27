@@ -187,7 +187,9 @@ class OpenAIEmbeddingFunction:
             return
         refusal = EmbeddingAnswerError(
             f"the embedding server answered with model {_shown(answered)}, not {_shown(self._model)}; "
-            "if they are the same model, set OPENAI_EMBED_MODEL to the name in the answer")
+            "if they are the same model, set OPENAI_EMBED_MODEL to the name in the answer",
+            reason=f"model_mismatch requested={_shown(self._model)} answered={_shown(answered)}",
+        )
         if len({kure_version(self._model), kure_version(answered)} - {None}) > 1:
             raise refusal
         # 한 스레드만 읽고 나머지는 기다린다. 늦게 온 앞의 목록이 새 목록을 덮지 않는다.

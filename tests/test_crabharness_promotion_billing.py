@@ -231,7 +231,7 @@ class TestApplyPromotionPackageBilling:
         graph, docs, sql, builder_instance, billing_instance = _patch_factories(
             {"receipt_id": "r1", "receipt_ts": "t1", "stores": {"graph": "ok"}}
         )
-        billing_instance.on_harness_apply.return_value = {"ok": False, "error": "database is locked"}
+        billing_instance.on_harness_apply.return_value = {"ok": False, "error": "database is locked", "error_summary": "OperationalError [SQLITE_BUSY]"}
         package_path = _write_package(tmp_path, _VALID_PACKAGE)
         with (
             _principal_ctx,
@@ -255,7 +255,7 @@ class TestApplyPromotionPackageBilling:
         assert result["billing"] == {
             "billed_node_count": 1, "ok": False, "error": "database is locked",
         }
-        assert any("harness_apply" in rec.message and "database is locked" in rec.message
+        assert any("harness_apply" in rec.message and "[SQLITE_BUSY]" in rec.message and "database is locked" not in rec.message
                     for rec in caplog.records)
 
     def test_error_graph_write_failure_does_not_bill(self, tmp_path, monkeypatch):

@@ -619,8 +619,8 @@ def _write_source_legs(
         except Exception as exc:  # noqa: BLE001 -- reported, not raised (#158)
             # #168: this receipt's stores map flows straight into an MCP
             # response (pack.py's legacy ingest path) -- str(exc) here would
-            # put a doc-store backend's own error text there. Full detail
-            # goes to the operator log; the caller gets only the type name.
+            # put a doc-store backend's own error text there. Log the redacted traceback.
+            # Return only the type name.
             logger.warning(
                 "doc-store upsert_source failed for source_id=%s: %s",
                 source_id, exc, exc_info=True,

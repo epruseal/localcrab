@@ -50,7 +50,8 @@ class DataDirMismatchError(OperatorActionError):
             "not readable. "
             "Writers with different directories do not see each other's write.lock or stopped pack "
             "deletions. Set LOCAL_DATA_DIR to the bound directory, or stop every process that uses "
-            "it and run 'opencrab claim-data-dir' to bind this one"
+            "it and run 'opencrab claim-data-dir' to bind this one",
+            log_reason="Check LOCAL_DATA_DIR and data-dir-id before you use opencrab claim-data-dir.",
         )
 
 
@@ -61,7 +62,8 @@ class DataDirFileError(OperatorActionError):
         super().__init__(
             f"the data-dir-id file could not be written in the data directory ({type(cause).__name__}). "
             "Make sure that LOCAL_DATA_DIR is a directory that this user can write, and that "
-            "data-dir-id is not a directory"
+            "data-dir-id is not a directory",
+            log_reason="Cannot write data-dir-id. Check LOCAL_DATA_DIR permissions.",
         )
 
 
