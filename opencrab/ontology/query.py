@@ -520,6 +520,10 @@ _RELEVANCE = "_model_relevance"
 _LEXICAL_TOP_DEPTH = 2
 _FUSION_WARNING = "fusion: {} top keyword hit(s) fall outside the returned results"
 _LARGER_LIMIT = "; a larger limit can show them"
+# #1365: a search reads a fixed number of rows, and rows of one node join into one result.
+_RERANK_LIMIT = "limit: a query with reranking returns at most {} results; more can match"
+_ROWS_LIMIT = "limit: the search stopped before it had {} results; "
+_FIND_MORE = {True: "a larger limit or a narrower question can find more", False: "more can match, so ask a narrower question"}
 _FOLD_METADATA_KEY = "folded_duplicates"
 _PRIVATE_PROVENANCE = "_query_provenance"
 _PRIVATE_NODE_UNREAD = "_query_node_unread"
@@ -912,6 +916,7 @@ class _Found:
     most: int | None = None                                   # the rerank cap
     tops: list[str] = field(default_factory=list)             # the lexical top hits that the window keeps (#1218)
     leg_tops: list[str] = field(default_factory=list)         # the ranked first hits of the lexical legs, for the fusion line
+    grows: bool | None = None                                 # a search stopped at its rows: a larger limit reads more, or not (#1365)
     absent_names: frozenset[str] = frozenset()                # the names of the question that both lexical legs counted in no document (#1302)
 
 
@@ -1042,7 +1047,8 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
     only_own = [f"{_IN_PREFERRED_PACK}{w}" for w in own.warnings if w not in whole.warnings]
     out = _Found([], [w for w in [*whole.warnings, *only_own] if "fusion: " not in w],
                  arrivals={node_id: _join_arrivals(whole.arrivals.get(node_id, []), own.arrivals.get(node_id, []))
-                           for node_id in {**whole.arrivals, **own.arrivals}}, most=whole.most, absent_names=whole.absent_names)
+                           for node_id in {**whole.arrivals, **own.arrivals}}, most=whole.most, absent_names=whole.absent_names,
+                 grows=whole.grows if own.grows is None else own.grows or bool(whole.grows))
     fold = _Fold()
     seen: set[str] = set()
     shown: dict[str, int] = {}  # The place that the node represents.
@@ -1985,6 +1991,9 @@ class HybridQuery:
         if outcome is None:
             outcome = show(found)
         outcome.selected_packs = [chosen] if chosen is not None else []
+        told = _RERANK_LIMIT.partition("{")[0]
+        if found.grows is not None and len(outcome.results) < limit and not any(told in w for w in outcome.warnings):
+            outcome.warnings.append(_ROWS_LIMIT.format(limit) + _FIND_MORE[found.grows])
         outcome.tell_unread(unread)
         return outcome
 
@@ -2076,6 +2085,10 @@ class HybridQuery:
         counted = [getattr(hits, "absent_names", None) for hits in (bm25_hits, fts_hits)]
         absent = frozenset() if None in counted else counted[0] & counted[1]
 
+        most = _profile_for_query(question, 10**6, graph_depth)
+        # #1365: for each search that gave all the rows it may read, whether a larger limit reads more.
+        stopped = [profile.bm25_limit < most.bm25_limit for hits in (bm25_hits, fts_hits) if len(hits) >= profile.bm25_limit]
+
         # Keep the hits until their result ids are known (#1322, #1343).
         word_counts = _word_counts(bm25_hits)
         named_hits: list[dict[str, Any]] = []
@@ -2106,6 +2119,9 @@ class HybridQuery:
                 if version is not None:
                     # The word legs read before the wait, and this leg read nothing (#1254).
                     version.check_epoch_now()
+        if len(vector_hits) >= profile.vector_limit:
+            stopped.append(profile.vector_limit < most.vector_limit)
+        grows = any(stopped) if stopped else None
         if vector_hits and embed_trace.last_from_fallback:
             warnings.append(_EMBED_FALLBACK_WARNING)
         changed = targets.resolve(vector_hits, fts_hits, bm25_hits, version)
@@ -2260,9 +2276,9 @@ class HybridQuery:
         if rerank_cap is not None:
             # A search leg can stop at the same number, so the full list does not tell whether more match.
             if limit > rerank_cap and len(merged) >= rerank_cap:
-                warnings.append(f"limit: a query with reranking returns at most {rerank_cap} results; more can match")
+                warnings.append(_RERANK_LIMIT.format(rerank_cap))
             merged = merged[:rerank_cap]
-        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap, place_ids, leg_tops, absent)
+        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap, place_ids, leg_tops, grows, absent)
 
     def _shown(
         self,
