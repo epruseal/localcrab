@@ -155,11 +155,11 @@ logger = logging.getLogger(__name__)
         "The dates and times that the node tells about itself are in the metadata of the "
         "result, with the property names of the pack. canonical.document_dates holds those of "
         "its document. A newer record does not rank higher for them. (#1295) "
-        "A string inside a result's text, metadata or graph_context is cut only "
+        "A string inside a result's text, metadata, graph_context or relations is cut only "
         "when it is longer than 4000 characters; a `truncation` key with the cut "
         "paths and original lengths appears only on a result with a cut or a "
         "transformed text. Identifier places (a result's "
-        "node_id and canonical, graph_context anchor_id, edge_endpoints and edge) "
+        "node_id and canonical, graph_context anchor_id, edge_endpoints and edge, relations from_id and to_id) "
         "and object keys are not cut. A cut source result has a source locator only "
         "when its current scoped source row proves that it retains the full text. "
         "Use ontology_get_source_range to read that source by UTF-8 byte range. "
@@ -189,6 +189,11 @@ logger = logging.getLogger(__name__)
         "query. null means that no edge to another result was found. It does not mean that the "
         "node has no relations: read them with ontology_list_edges. A version result (vrev:) "
         "takes no part in this. (#1151) "
+        "A result that is not evidence or a resource has relations: up to 5 stored relations of its "
+        "node inside pack_ids and spaces. name is the name of the other node, or null. more_relations "
+        "is true when there are more: ontology_impact lists more of its neighbours, and "
+        "ontology_list_edges the edges of a pack. No relations key means that "
+        "no relation was found there. (#1151) "
         "Results with one body take one place, and metadata.folded_duplicates.members has the "
         "others. A member without a text key has a text that is in the text of the result. (#1323) "
         "A session record without a text (LogEntry) gives its place to the stored text of the "
@@ -291,12 +296,13 @@ def ontology_query(
     same query input and limit with ``next_offset`` to resume an over-budget page.
 
     Response size (#511): the cap cuts a string inside a result's ``text``,
-    ``metadata`` or ``graph_context`` (and inside ``selected_packs``) only when
+    ``metadata``, ``graph_context`` or ``relations`` (and inside ``selected_packs``) only when
     it is longer than ``QUERY_FIELD_CHAR_LIMIT``. An item's ``truncation`` key
     appears only when a string was cut (by the cap, or by the merge that kept the
     first 4000 characters of a longer proven text) or its ``text`` was
     transformed. Identifier places (a result's ``node_id`` and ``canonical``,
-    the ``graph_context`` keys ``anchor_id``, ``edge_endpoints`` and ``edge``,
+    the ``graph_context`` keys ``anchor_id``, ``edge_endpoints`` and ``edge``, the
+    ``relations`` keys ``from_id`` and ``to_id``,
     ``selected_packs[i].pack_id``) and object keys are not cut.
     ``truncation.source_locator`` appears only when the ``text`` is cut, the
     shown text is the proven source text or its exact first 4000 characters,

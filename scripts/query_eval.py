@@ -454,6 +454,7 @@ class Legs:
         self.calls: Counter[str] = Counter()
         self.errors: Counter[str] = Counter()
         self.anchors = False
+        self.ranked = False
         self.pieces: dict[tuple[str, str], dict[Ident, str]] = {}
         self.outcome: Any = None
         for leg, store, method in self.SITES:
@@ -467,11 +468,24 @@ class Legs:
             return self.outcome
 
         ctx["hybrid"].query = observed
+        relations = ctx["hybrid"]._add_relations
+
+        @functools.wraps(relations)
+        def after_the_rank(*args: Any, **kwargs: Any) -> None:
+            """결과의 관계(#1151)도 이웃을 읽지만 그래프 레그가 아니다. 실패만 센다."""
+            self.ranked = True
+            try:
+                relations(*args, **kwargs)
+            finally:
+                self.ranked = False
+
+        ctx["hybrid"]._add_relations = after_the_rank
 
     def _watch(self, leg: str, call: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(call)
         def watched(*args: Any, **kwargs: Any) -> Any:
-            self.calls[leg] += 1
+            if not self.ranked:
+                self.calls[leg] += 1
             try:
                 found = call(*args, **kwargs)
             except BaseException:
