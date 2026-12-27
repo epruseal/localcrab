@@ -346,3 +346,16 @@ def test_close_context_does_not_wait_without_a_worker(world, monkeypatch):
     closer.start()
     closer.join(WAIT)
     assert not closer.is_alive()
+
+
+def test_rest_query_expands_to_requested_depth(world, monkeypatch):
+    """REST가 받은 깊이만큼 연결을 따라간다. 네 번째 이웃은 깊이 4에서만 보인다."""
+    graph = world["graph"]
+    chain = ["n-rare", "north", "east", "south", "west"]
+    for start, end in zip(chain, chain[1:]):
+        graph.upsert_node("Document", end, {"pack_id": PACK, "title": end}, space_id="resource")
+        graph.upsert_edge("Document", start, "mentions", "Document", end, {"pack_id": PACK})
+    for depth in range(1, 5):
+        ctx = _rest_ctx(world, monkeypatch)
+        response = _rest_ask(ctx, world, RARE, pack_ids=[PACK], graph_depth=depth)
+        assert {r["node_id"] for r in response["results"]} == set(chain[:depth + 1])

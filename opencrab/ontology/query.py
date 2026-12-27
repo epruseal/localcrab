@@ -384,6 +384,7 @@ class Bm25CacheState:
 _VECTOR_LIMIT_MAX = 80
 _VECTOR_OVERFETCH = 4
 _VECTOR_FETCH_MAX = _VECTOR_LIMIT_MAX * _VECTOR_OVERFETCH
+MAX_GRAPH_DEPTH = 4
 
 
 def _memory_exclusion(version: Any) -> dict[str, Any]:
@@ -445,7 +446,7 @@ def _profile_for_query(question: str, limit: int, graph_depth: int) -> _QueryPro
     """Use higher recall for relationship and multi-hop questions."""
     relation_intent = _contains_any(question, _RELATION_QUERY_CUES)
     multihop_intent = _contains_any(question, _MULTIHOP_QUERY_CUES)
-    depth = graph_depth
+    depth = min(graph_depth, MAX_GRAPH_DEPTH)
     if relation_intent:
         depth = max(depth, 2)
     if multihop_intent:
@@ -456,12 +457,12 @@ def _profile_for_query(question: str, limit: int, graph_depth: int) -> _QueryPro
         vector_limit=min(max(limit * multiplier, 24), _VECTOR_LIMIT_MAX),
         bm25_limit=min(max(limit * (multiplier + 2), 40), 180),
         graph_limit=min(max(limit * (multiplier + 2), 50), 220),
-        graph_depth=min(depth, 3),
+        graph_depth=depth,
         anchor_limit=12 if relation_intent or multihop_intent else 6,
         rerank_limit=min(max(limit * 4, 20), 80),
         # The budget follows the final depth, not the question type, because
         # callers may pass a depth of 2 or more for a plain question (#59).
-        max_expand_anchors=3 if min(depth, 3) > 1 else 5,
+        max_expand_anchors=3 if depth > 1 else 5,
     )
 
 
