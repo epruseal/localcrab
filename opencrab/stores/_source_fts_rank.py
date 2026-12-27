@@ -43,7 +43,7 @@ from opencrab.ontology.text_cues import (
 )
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
-from opencrab.stores._source_fts_sqlite import CONTENT, FTS
+from opencrab.stores._source_fts_sqlite import CONTENT, FTS, index_text
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions.judge import RESERVED_REVISION_PREFIX as REVISION_PREFIX
 
@@ -360,7 +360,7 @@ class _Bound:
             if known is not None and known.token == self._token:
                 return known.rows
             rows = _repaired(conn, known, self._token) if known is not None else None
-            # The log does not name a write that changes only the FTS table.
+            # Direct SQL can change the FTS table without a log entry.
             repaired = rows is not None and _drift(whole, rows) == known.drift
             if not repaired:
                 rows = _all_rows(conn, pack_expr)
@@ -390,9 +390,10 @@ def phrases(query: str) -> list[Word]:
     Then come the sure names that are no word of their own (#1335). In "KT4417인데" the end is no particle, so
     the word has no reading that a document has. The word stays, because "MP3플레이어" can be the written name.
     """
-    words = question_words(query or "")
+    query = index_text(query or "")
+    words = question_words(query)
     own = {name.lower() for word in words if (name := _own_name(word))}
-    return words + [Word(name, (name,)) for name in sorted(sure_names(query or "") - own)]
+    return words + [Word(name, (name,)) for name in sorted(sure_names(query) - own)]
 
 
 def _own_name(word: Word) -> str | None:

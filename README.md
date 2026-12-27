@@ -204,6 +204,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs document-indexes [INDEX]...` | 팩 하나의 문서 조회와 사용자 하나의 사용량 집계를 빠르게 하는 문서 저장소 색인의 상태를 낸다. `--apply`로 만들고 `--drop --apply`로 지운다. 이름을 적으면 그 색인만 다룬다. 로컬 SQLite만 받는다([절차](./docs/migrations.md#16-문서-저장소의-선택-색인)) |
 | `opencrab packs prune-audit --before TIME` | 노드와 엣지마다 남은 옛 감사 행을 지운다. 기본은 지울 수와 크기만 내고 `--apply`로 지운다. 질의와 사용량의 기록은 지우지 않는다. 모든 배치가 받는다([절차](./docs/migrations.md#26-옛-감사-행의-정리)) |
 | `opencrab packs source-fts-orphans` | `doc_sources` 행이 없는 소스 FTS 행을 보고하고 `--apply`로 지움. 단일 SQLite도 받는다([issue-642](./docs/issue-642-source-fts-lookup.md)) |
+| `opencrab packs source-fts-refresh` | 법령의 가운뎃점(U+318D)으로 이은 낱말이 나뉘지 않은 옛 원문 색인 행의 수를 낸다. `--apply`로 저장한 원문에서 색인만 다시 만든다. 로컬 SQLite만 받는다([절차](./docs/migrations.md#34-u318d로-이은-낱말의-원문-색인)) |
 | `opencrab packs repair-registry` | 생성이 끝나지 않은 팩 등록부 행을 판정·해소 (`--older-than`, `--promote`, `--apply`)[^repair] |
 | `opencrab packs repair-anchors` | `ready` 팩이 잃어버린 graph 앵커를 다시 만듦 (`--pack-id`, `--apply`)[^anchors] |
 | `opencrab versions record --input PATH` | 단일 SQLite 또는 판본을 설치한 PostgreSQL 저장소에 판본 묶음 하나를 기록한다(#882). `-`는 표준 입력이다. `--dry-run`은 쓰지 않고 예상 결과를 낸다 |

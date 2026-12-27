@@ -49,7 +49,7 @@
 | 팩 삭제 | `delete_pack`(단일 파일 원자 경로와 저널 경로, 분리 저장소 경로) | 팩의 모든 행 삭제 | 판본 표 행의 삭제 순서와 허용 조건이 없음 |
 | 팩 이동 | `opencrab/pack/move.py`의 `MoveNodes`, CLI `packs move-nodes` | 배치마다 행의 `pack_id` 변경 | 판본 단위 일부만 옮김 |
 | fork | `opencrab/pack/fork.py`, MCP `pack_fork` | 새 id로 복사(PostgreSQL), 단일 파일은 거부(#844 전) | 판본 표 없이 개정본 노드와 원문만 복사 |
-| 운영 CLI | `packs backfill-pack-id`, `repair-registry`, `repair-anchors`, `bm25-index backfill`과 `drop`과 `rebuild`, `source-fts-orphans` | 메타데이터 재작성, 색인 재구축 | 보호 행의 메타데이터 변경 |
+| 운영 CLI | `packs backfill-pack-id`, `repair-registry`, `repair-anchors`, `bm25-index backfill`과 `drop`과 `rebuild`, `source-fts-orphans`, `source-fts-refresh` | 메타데이터 재작성, 색인 재구축 | 보호 행의 메타데이터 변경 |
 | 운영 스크립트 | `scripts/`의 백필, 이관, 병합, 정리, 복구 도구(`ALLOWED` 표의 스크립트 항목, 삭제를 하는 `cleanup_*`, `repair_*`, `recover_*`) | 직접 쓰기와 삭제 | 보호 행 변경과 판본 표를 모르는 복사 |
 | 저장소 밖 증분 적재 호출자 | 이 저장소의 `incremental_finalize`를 부르는 외부 적재기 | 위 증분 적재와 마감 | 전량 교체 방식이 입력에서 빠진 세션 기록을 지움 |
 

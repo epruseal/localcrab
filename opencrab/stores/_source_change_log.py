@@ -16,7 +16,7 @@ FTS5의 그림자 표에는 트리거를 두지 않는다. 방어 모드(``SQLIT
 단일 SQLite의 쓰기 검사(``_single_file``)는 정의가 같은 트리거를 받아들인다. 정의를 바꾸면 앞서 배포한
 코드가 새 트리거를 거부하므로, 받아들이는 코드를 먼저 배포한다.
 
-FTS 표만 고치는 SQL은 기록되지 않는다. 그래서 위치에 FTS5의 레코드를 함께 두고(``Position``), 고친 지도의
+FTS 표만 고치는 SQL은 트리거가 기록하지 않는다. 그래서 위치에 FTS5의 레코드를 함께 두고(``Position``), 고친 지도의
 행 수와 토큰 합을 FTS5의 값과 맞춰 본다(``_source_fts_rank``). ``rebuild`` 명령은 그 레코드를 처음 값으로
 되돌리므로 앞의 값과 같아질 수 있다. 이 명령은 ``%_data`` 표도 통째로 비운다. 그래서 FTS5가 쓰지 않는 id의
 표지 행을 그 표에 둔다(``_fts_rowid_guard``의 인증과 같은 성질). 표지가 없으면 기록을 쓰지 않고, 다음 원문
@@ -35,6 +35,7 @@ TABLE = "doc_source_changes"
 KEPT = 16384
 
 TABLE_DDL = f"CREATE TABLE {TABLE} (seq INTEGER PRIMARY KEY, tag INTEGER NOT NULL, source_id TEXT)"
+_TRIM = f"DELETE FROM {TABLE} WHERE seq <= (SELECT max(seq) FROM {TABLE}) - {KEPT}"
 
 
 def _trigger(name: str, event: str, *values: str) -> str:
@@ -45,7 +46,15 @@ def _trigger(name: str, event: str, *values: str) -> str:
     """
     rows = "".join(f"INSERT INTO {TABLE}(tag, source_id) SELECT random(), {value}; " for value in values)
     return (f"CREATE TRIGGER {name} AFTER {event} ON doc_sources BEGIN {rows}"
-            f"DELETE FROM {TABLE} WHERE seq <= (SELECT max(seq) FROM {TABLE}) - {KEPT}; END")
+            f"{_TRIM}; END")
+
+
+def record_refresh(conn: sqlite3.Connection, source_ids: list[str]) -> None:
+    """원문 트리거를 거치지 않은 색인 변경을 같은 트랜잭션에 적는다."""
+    if source_ids and installed(conn):
+        conn.executemany(f"INSERT INTO main.{TABLE}(tag, source_id) VALUES (random(), ?)",
+                         ((sid,) for sid in source_ids))
+        conn.execute(_TRIM)
 
 
 TRIGGERS: dict[str, str] = {

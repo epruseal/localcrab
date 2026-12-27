@@ -280,7 +280,9 @@ ctx["hybrid"].invalidate_bm25_cache()  # → epoch를 올려 재빌드 후 atomi
 > 벡터·BM25·그래프에 더해 **키워드 레그**(`_fts_search`)를 추가한다 — doc store가
 > `supports_keyword` capability를 노출할 때만 `keyword_search(...)`를 호출(미지원 시 폴백).
 > `LocalSQLDocStore`는 `doc_sources` 본문을 SQLite **FTS5**(`doc_sources_fts`,
-> `unicode61` 한+영)로 색인한다. 원문을 다시 쓰거나 지울 때는 FTS5 content 표의 `source_id`
+> `unicode61` 한+영)로 색인한다. SQLite 원문 색인에 넣는 글과 이 색인에 물을 질문에서만 U+318D를 공백 한 칸으로 바꾼다(#1367).
+> 저장한 원문과 검색 결과의 글은 그대로이며, 옛 색인은 `opencrab packs source-fts-refresh --apply`로 고친다.
+> 원문을 다시 쓰거나 지울 때는 FTS5 content 표의 `source_id`
 > 색인(`idx_doc_sources_fts_source_id`)으로 FTS 행을 찾아 rowid로 지운다. 원문이 없는 FTS 행은
 > `opencrab packs source-fts-orphans`가 보고하고 `--apply`가 지운다(#642,
 > `docs/issue-642-source-fts-lookup.md`). 순위는 FTS5 bm25 식을 요청 팩 범위의 통계로
