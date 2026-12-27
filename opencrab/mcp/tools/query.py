@@ -853,12 +853,12 @@ def ontology_get_source_range(
 
     It returns one of: a range (``source_id``, ``offset_bytes``,
     ``length_bytes``, ``total_bytes``, ``source_digest``, ``text`` and
-    ``next_offset_bytes`` when more bytes follow), or an error object whose
+    ``next_offset_bytes`` when more bytes follow, ``provenance`` when the source tells one), or an error object whose
     ``error`` is ``invalid_source_locator``, ``invalid_source_range``,
     ``source_not_found``, ``full_text_unavailable``, ``stale_source_locator``
     or ``response_too_large``. An ``invalid_source_range`` about the text also has
-    ``message``, ``total_bytes`` and the nearest ``offset_bytes`` and ``length_bytes`` on
-    character boundaries. That range can still be larger than the response budget.
+    ``message`` and ``total_bytes``, and for a text that is not empty the nearest
+    ``offset_bytes`` and ``length_bytes`` on character boundaries. That range can still be larger than the response budget.
     """
     from opencrab.mcp.tools import _current_read_scope, _get_context
 
