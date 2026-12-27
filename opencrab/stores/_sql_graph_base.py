@@ -4106,8 +4106,10 @@ class _SqlGraphStoreBase(abc.ABC):
         edge's own ``pack_id``, or the pack of its source when it has none. It never
         widens ``pack_ids``, so an edge to a node outside the scope stays out.
 
-        #1340: ``node_id`` keeps only the edges with this node at one end or at both
-        (``_edges_of_node``). ``offset`` skips rows that pass all the conditions."""
+        #1340: ``node_id`` keeps only the edges with this node at one end or at both. One
+        statement starts at the indexes on the two ends, so it reads no edge of another
+        node, and its cost follows the number of edges of this node. ``offset`` skips rows
+        that pass all the conditions."""
         self._require_available()
         if not pack_ids or limit <= 0 or owner_packs == []:
             return []
@@ -4125,9 +4127,16 @@ class _SqlGraphStoreBase(abc.ABC):
             order = ", ".join(map(
                 self._dialect.code_point_order, ("e.from_id", "e.relation", "e.to_id", "e.from_type", "e.to_type")
             ))
+            source = edges
+            if node_id is not None:
+                # An edge of the node to itself is in the first part only.
+                source = (
+                    f"(SELECT * FROM {edges} WHERE from_id = :node UNION ALL"
+                    f" SELECT * FROM {edges} WHERE to_id = :node AND from_id <> :node)"
+                )
             sql = f"""
-                SELECT {_EDGE_COLUMNS}
-                FROM {edges} e
+                SELECT {_EDGE_COLUMNS}, e.from_id, e.to_id
+                FROM {source} e
                 JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id
                 JOIN {nodes} b ON e.to_type=b.node_type   AND e.to_id=b.node_id
                 WHERE {where}
@@ -4136,22 +4145,21 @@ class _SqlGraphStoreBase(abc.ABC):
                 LIMIT :lim OFFSET :skip
             """
             params = {"sc_packs": transform(packs_sorted), "lim": min(limit, 2**63 - 1), "skip": offset}
+            if node_id is not None:
+                params["node"] = node_id
             if owners:
                 params["owners"] = transform(owners)
             return sql, params
 
-        rows: list[Any] | None
-        if node_id is not None:
-            keys = self._edge_keys_of_node(node_id, include_revisions)
-            rows = self._edge_rows([keys], packs_sorted, limit, owners, offset)
-        else:
+        rows = None
+        if node_id is None:
             rows = self._in_one_snapshot(
                 lambda: self._edges_by_id_pages(packs_sorted, limit, include_revisions, owners, offset))
         if rows is None:
             rows = self._fetch_all_json_safe(build)
         entries = [self._edge_entry(row) for row in rows]
         if node_id is not None:
-            # An old node can have no id in its properties. ``_edge_rows`` gives the keys.
+            # An old node can have no id in its properties.
             for entry, row in zip(entries, rows, strict=True):
                 entry["source_props"]["id"], entry["target_props"]["id"] = row[8], row[9]
         return entries
@@ -4232,69 +4240,46 @@ class _SqlGraphStoreBase(abc.ABC):
         """The rows of ``export_edges_scoped`` from ``_scope_id_pages``.
 
         An edge sorts by its source first. So the edge keys of one page of sources
-        are read and sorted, and ``_edge_rows`` reads the rows.
+        are read and sorted, and then the endpoints and the properties are read for
+        about as many edges as the limit still needs. ``offset`` skips edges in scope (#1340).
 
         An edge of ``owners`` (#1297) starts at a node of these packs, or it has one of
         them as its own pack. The second kind needs the pack index of the edges."""
-        edges = self._table("graph_edges")
+        nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
         pages = self._scope_id_pages(owners or packs, limit + offset, include_revisions=include_revisions)
+        own: dict[str, Any] = {}
+        where, transform = self._scoped_edge_where("packs", safe_edge=True, owners=bool(owners))
         if owners:
             if not self._fetch_one(
                 "SELECT 1 FROM sqlite_master WHERE type='index' AND name=:name", {"name": EDGE_PACK_INDEX.name}
             ):
                 return None
+            own["owners"] = transform(owners)
             both = heapq.merge(chain.from_iterable(pages), self._edge_source_ids(owners, include_revisions))
             sources = (node_id for node_id, _ in groupby(both))
             # Small pages: a source that is not needed can cost a walk of an index.
             pages = iter(lambda: list(islice(sources, _LEAST_ID_PAGE)), [])
         from_page, bind = self._dialect.in_string_array("from_id", ":ids")
         to_kept = "" if include_revisions else f" AND {not_content_sql('to_id')}"
-        return self._edge_rows((sorted(map(tuple, self._fetch_all(
-            f"SELECT from_id, relation, to_id FROM {edges} WHERE {from_page}{to_kept}", {"ids": bind(page)}
-        ))) for page in pages), packs, limit, owners, offset)
-
-    def _edge_keys_of_node(self, node_id: str, include_revisions: bool) -> list[tuple[str, str, str]]:
-        """The keys of all edges at ``node_id``, in key order (#1340). An edge of the node to itself comes once.
-
-        Each branch starts at an index on that end, and no row of another node is read. One
-        statement with ``OR`` and the scope condition could start at the pack index."""
-        table = self._table("graph_edges")
-        kept = "" if include_revisions else f" AND {not_content_sql('from_id')} AND {not_content_sql('to_id')}"
-        return sorted({tuple(row) for row in self._fetch_all(
-            f"SELECT from_id, relation, to_id FROM {table} WHERE from_id = :id{kept} UNION ALL "
-            f"SELECT from_id, relation, to_id FROM {table} WHERE to_id = :id AND from_id <> :id{kept}",
-            {"id": node_id},
-        )})
-
-    def _edge_rows(
-        self, key_pages: Iterable[list[tuple[str, str, str]]], packs: list[str], limit: int, owners: list[str], offset: int
-    ) -> list[Any]:
-        """The rows of ``export_edges_scoped`` for edge keys that come in key order.
-
-        The endpoints and the properties are read for about as many edges as the
-        limit still needs. ``offset`` skips rows that pass the scope condition."""
-        nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
         rows: list[Any] = []
-        for keys in key_pages:
+        for page in pages:
+            keys = sorted(map(tuple, self._fetch_all(
+                f"SELECT from_id, relation, to_id FROM {edges} WHERE {from_page}{to_kept}", {"ids": bind(page)}
+            )))
             start = 0
             while start < len(keys):
                 batch = keys[start:start + min(max(limit + offset - len(rows), 50), _NEIGHBOR_CHUNK)]
                 start += len(batch)
                 values = ", ".join(f"(:f{i}, :r{i}, :t{i})" for i in range(len(batch)))
                 params = {f"{name}{i}": part for i, key in enumerate(batch) for name, part in zip("frt", key, strict=True)}
-
-                def build(safe: bool, values: str = values, params: dict[str, Any] = params) -> tuple[str, dict[str, Any]]:
-                    where, transform = self._scoped_edge_where("packs", safe=safe, safe_edge=True, owners=bool(owners))
-                    own = {"owners": transform(owners)} if owners else {}
-                    return (
-                        f"SELECT {_EDGE_COLUMNS}, e.from_id, e.to_id FROM {edges} e"
-                        f" JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id"
-                        f" JOIN {nodes} b ON e.to_type=b.node_type AND e.to_id=b.node_id"
-                        f" WHERE (e.from_id, e.relation, e.to_id) IN (VALUES {values}) AND {where}",
-                        {**params, **own, "packs": transform(packs)},
-                    )
-
-                rows += sorted(self._fetch_all_json_safe(build), key=lambda row: (row[8], row[5], row[9], row[0], row[2]))
+                found = self._fetch_all(
+                    f"SELECT {_EDGE_COLUMNS}, e.from_id, e.to_id FROM {edges} e"
+                    f" JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id"
+                    f" JOIN {nodes} b ON e.to_type=b.node_type AND e.to_id=b.node_id"
+                    f" WHERE (e.from_id, e.relation, e.to_id) IN (VALUES {values}) AND {where}",
+                    {**params, **own, "packs": transform(packs)},
+                )
+                rows += sorted(found, key=lambda row: (row[8], row[5], row[9]))
                 skipped = min(offset, len(rows))
                 del rows[:skipped]
                 offset -= skipped

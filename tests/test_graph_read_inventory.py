@@ -102,12 +102,6 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "_edges_by_id_pages"): (
         "exclude", "edges of the sources that _scope_id_pages gave",
     ),
-    ("opencrab/stores/_sql_graph_base.py", "_edge_keys_of_node"): (
-        "exclude", "edge keys of one node for ontology_list_edges (#1340)",
-    ),
-    ("opencrab/stores/_sql_graph_base.py", "_edge_rows"): (
-        "exclude", "rows of the edge keys that the two readers above gave",
-    ),
     ("opencrab/stores/_sql_graph_base.py", "find_path"): (
         "exclude", "path traversal, same family as find_neighbors",
     ),

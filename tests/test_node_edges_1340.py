@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import json
 import random
+import sqlite3
 
 import pytest
 
 from opencrab.stores import _sql_graph_base as base
+from opencrab.stores.local_graph_store import LocalGraphStore
 from tests.test_capped_graph_reads import (  # noqa: F401 -- fixtures
     ROUTES,
     _edge_keys,
@@ -66,24 +68,51 @@ def test_the_edges_of_a_node_and_the_pages_match_the_oracle(store, monkeypatch, 
                             assert _edge_keys(got) == want[offset:offset + limit], (node_id, limit, offset)
 
 
-def test_only_the_edges_of_the_node_are_read(local, monkeypatch):  # noqa: F811
-    """다른 노드의 엣지가 많아도 그 노드의 엣지만 색인으로 찾고, 속성은 한 쪽만큼 읽는다."""
+@pytest.mark.parametrize("analyzed", [False, True])
+def test_only_the_edges_of_the_node_are_read(local, monkeypatch, analyzed):  # noqa: F811
+    """한 문장으로 읽는다. 다른 노드의 엣지가 많아도, 이웃이 그 관계로 가는 곳이 많아도 이 노드의 엣지만 색인으로 찾는다."""
     names = [f"n{i:04d}" for i in range(1500)]
     _seed(local, [("hub", "p", "s"), *((name, "p", "s") for name in names)],
-          [(a, "r", b, "p") for a, b in zip(names, names[1:])] + [(name, "r", "hub", "p") for name in names[:400]]
-          + [("hub", "r", name, "p") for name in names[:300]])
+          [("n0000", "r", name, "p") for name in names[1:]] + [(name, "r", "hub", "p") for name in names[:40]]
+          + [("hub", "r", name, "p") for name in names[:30]])
     local._ensure_edge_pack_index(local._conn)
+    if analyzed:
+        _raw(local, "ANALYZE")
     for owners in (None, ["p"]):
         ran = _spy(local, monkeypatch)
-        assert len(local.export_edges_scoped(["p"], 10, owner_packs=owners, node_id="hub")) == 10
-        keys, *rows = [len(found) for _sql, _params, found in ran]
-        assert keys == 700 and sum(rows) <= 50
-        for sql, params, _found in ran:
-            steps = [row[3] for row in local._conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
-            assert not [step for step in steps if step.startswith("SCAN") and "CONSTANT" not in step
-                        and any(name in step.split() for name in ("graph_edges", "graph_nodes", "e", "a", "b"))], steps
-            if "UNION ALL" in sql:
-                assert any("from_id=?" in step for step in steps) and any("to_id=?" in step for step in steps), steps
+        assert len(local.export_edges_scoped(["p"], 10, owner_packs=owners, node_id="hub", offset=65)) == 5
+        [(sql, params, _found)] = ran
+        steps = [row[3] for row in local._conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
+        assert not [step for step in steps if step.startswith("SCAN")
+                    and {"graph_edges", "graph_nodes", "a", "b"} & set(step.split())], steps
+        edges = [step for step in steps if step.startswith("SEARCH graph_edges")]
+        assert len(edges) == 2 and "(from_id=?)" in edges[0] and "(to_id=?" in edges[1], steps
+        assert all(any(step.startswith(f"SEARCH {end} ") and "node_id=?" in step for step in steps) for end in "ab"), steps
+
+
+def test_a_hidden_edge_of_the_old_key_leaves_no_trace(tmp_path):
+    """옛 복합 키에서는 유형만 다른 두 엣지가 있을 수 있다. 읽을 수 없는 쪽은 중복으로도, 더 있다는 표시로도 나오지 않는다."""
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE graph_nodes (node_type TEXT, node_id TEXT, space_id TEXT, properties TEXT,"
+                     " PRIMARY KEY (node_type, node_id))")
+        conn.execute("CREATE TABLE graph_edges (from_type TEXT, from_id TEXT, relation TEXT, to_type TEXT, to_id TEXT,"
+                     " properties TEXT, PRIMARY KEY (from_type, from_id, relation, to_type, to_id))")
+        for kind, pack in {"L": "secret", "M": "p", "Z": "secret"}.items():
+            conn.executemany("INSERT INTO graph_nodes VALUES (?, ?, NULL, ?)",
+                             [(kind, name, json.dumps({"id": name, "pack_id": pack})) for name in ("n1", "n2")])
+            conn.execute("INSERT INTO graph_edges VALUES (?, 'n1', 'r', ?, 'n2', ?)", (kind, kind, json.dumps({"pack_id": pack})))
+    old = LocalGraphStore(str(path))
+    try:
+        for node_id in ("n1", "n2"):
+            for owners in (None, ["p"]):
+                rows = old.export_edges_scoped(["p"], 10, owner_packs=owners, node_id=node_id)
+                assert [(row["source_labels"], row["target_labels"]) for row in rows] == [(["M"], ["M"])]
+                assert rows == old.export_edges_scoped(["p"], 10, owner_packs=owners)
+                assert old.export_edges_scoped(["p"], 10, owner_packs=owners, node_id=node_id, offset=1) == []
+        assert len(old.export_edges_scoped(["p", "secret"], 10, node_id="n1")) == 3
+    finally:
+        old.close()
 
 
 def test_the_pages_of_the_whole_list_keep_the_order_of_a_large_scope(local, monkeypatch):  # noqa: F811
