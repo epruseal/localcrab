@@ -101,7 +101,7 @@ logger = logging.getLogger(__name__)
                 },
                 "include_pack_provenance": {
                     "type": "boolean",
-                    "description": "Embed selected_packs / pack_filter / metadata.pack_id in the response.",
+                    "description": "Embed selected_packs and pack_filter in the response.",
                     "default": True,
                 },
                 "include_canonical_ids": {
@@ -347,7 +347,7 @@ def ontology_query(
         could still do is widen a scope past what the principal may read.
         Passing True adds a warning to the response instead.
     include_pack_provenance:
-        Embed ``metadata.pack_id`` and ``selected_packs``/``pack_filter`` in
+        Embed ``selected_packs`` and ``pack_filter`` in
         the response (default True). Set to False for the bare legacy shape.
     include_canonical_ids:
         Resolve every result against the graph with an exact ``node_id``
@@ -524,10 +524,13 @@ def ontology_query(
             "results": result_dicts,
         }
         # 질의의 경고는 spaces 필터 밖의 것(BM25 커버리지, 지연)도 싣는다. 내용에 맞는 이름은
-        # `warnings`이고, 기존 소비자를 위해 옛 키도 같은 목록으로 남긴다(#667).
+        # `warnings`이고, 기존 소비자를 위해 질의의 경고는 옛 키에도 남긴다(#667).
         if warnings := [*outcome.warnings, *result_caps.window_warnings(offset, limit)]:
             response["spaces_filter_warnings"] = warnings
             response["warnings"] = list(warnings)
+        # #1299: the reason for an empty answer stays when the caller leaves pack_filter out.
+        if pack_filter_warnings:
+            response["warnings"] = [*pack_filter_warnings, *warnings]
         if include_pack_provenance:
             response["selected_packs"] = [
                 result_caps.cap_selected_pack(

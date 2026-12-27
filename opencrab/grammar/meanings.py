@@ -348,7 +348,10 @@ class GrammarNameError(ValueError):
 
     def __init__(self, allowed: dict[str, list[str]]) -> None:
         self.allowed = allowed
-        super().__init__(" ".join(f"Unknown {arg}. Use one of: {', '.join(names)}." for arg, names in allowed.items()))
+        super().__init__(" ".join([
+            *(f"Unknown {arg}. Use one of: {', '.join(names)}." for arg, names in allowed.items()),
+            "Data stored with an older grammar can have a name that is not in this list.",
+        ]))
 
     def payload(self) -> dict[str, Any]:
         return {"error": ErrorName(self.code), "detail": str(self), "allowed": self.allowed}

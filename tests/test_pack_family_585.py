@@ -321,6 +321,26 @@ class TestMcpFamilyQuery:
             )
         ]
 
+    @pytest.mark.parametrize("provenance", [True, False])
+    @pytest.mark.parametrize(("kwargs", "codes"), [
+        ({"pack_family": "nosuchfamily"}, [pack_selection.PACK_FAMILY_EMPTY]),
+        ({"pack_ids": ["conv", "nosuchpack"]}, [pack_selection.PACK_IDS_OUT_OF_SCOPE]),
+        ({"pack_ids": ["conv", FOREIGN_PRIVATE]}, [pack_selection.PACK_IDS_OUT_OF_SCOPE]),
+        ({"pack_ids": ["nosuchpack"], "pack_family": "nosuchfamily"},
+         [pack_selection.PACK_IDS_OUT_OF_SCOPE, pack_selection.PACK_FAMILY_EMPTY]),
+        ({"pack_ids": ["nosuchpack"], "limit": 5, "offset": 5}, [pack_selection.PACK_IDS_OUT_OF_SCOPE]),
+        ({"pack_ids": ["conv"]}, []), ({"pack_family": FAMILY}, []), ({}, []),
+    ])
+    def test_a_wrong_pack_is_told_without_the_pack_filter(self, world, monkeypatch, provenance, kwargs, codes):
+        """#1299: 0건의 까닭은 ``pack_filter``를 빼도 남는다. 질의의 경고는 옛 키와 그대로 같다."""
+        ctx = _mcp_ctx(world, monkeypatch)
+        resp = _mcp_ask(ctx, world["alice"], TERM, include_pack_provenance=provenance, **kwargs)
+        told = [pack_selection.mcp_warning_text(pack_selection.PackWarning(code)) for code in codes]
+        assert resp.get("warnings", []) == told + resp.get("spaces_filter_warnings", [])
+        assert ("pack_filter" in resp) is provenance
+        if provenance:
+            assert resp["pack_filter"].get("warnings", []) == told
+
     def test_explicit_null_reads_like_omission(self, world, monkeypatch):
         ctx = _mcp_ctx(world, monkeypatch)
         omitted = _mcp_ask(ctx, world["alice"], TERM)

@@ -22,11 +22,18 @@ import json
 import logging
 import re
 import threading
+from bisect import bisect_left
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from opencrab.ontology.text_cues import question_words, without_particles, words_and_names
+from opencrab.ontology.text_cues import (
+    can_follow,
+    question_words,
+    without_particles,
+    words_and_names,
+)
 from opencrab.pack.ownership import registry_title
 
 logger = logging.getLogger(__name__)
@@ -285,6 +292,50 @@ def _pack_words(pack: PackInfo, description: bool = True) -> set[str]:
                        (word.lower() for word in (*pack.keywords, *pack.tags)))
 
 
+# A word between characters that are not a letter, a digit or a mark on a letter. ``_WHOLE_TOKEN_RE`` also ends a word
+# before a full-width letter or a Chinese character.
+_FULL_WORD_RE = re.compile(r"(?:[^\W_][\u0300-\u036f]*)+")
+
+
+def _joined_words(words: Iterable[str], text: str) -> set[str]:
+    """The ``words`` that whole words of ``text`` make without the spaces between them (#1298).
+
+    The last word can have particles: "별자리 이야기" and "별자리이야기를" hold "별자리이야기". "하늘 길" does not
+    hold "늘길", and "서울시 청소년" does not hold "서울시청". A word of one or two letters is not looked for:
+    ``_tokens`` has the fragments of two and three letters.
+    """
+    pieces = text.lower().split()
+    joined = "".join(pieces)
+    held = {word for word in words if len(word) >= 3 and word in joined}
+    if not held:
+        return held
+    starts, ends, offset = [], [], 0  # The places in ``joined`` where a word of ``text`` starts and ends.
+    for piece in pieces:
+        for match in _FULL_WORD_RE.finditer(piece):
+            starts.append(offset + match.start())
+            ends.append(offset + match.end())
+        offset += len(piece)
+
+    def whole(word: str) -> bool:
+        at = joined.find(word)
+        while at >= 0:
+            start = bisect_left(starts, at)
+            if start < len(starts) and starts[start] == at:
+                after = at + len(word)
+                if can_follow(word, joined[after:ends[bisect_left(ends, after)]]):
+                    return True
+                start += 1
+            at = joined.find(word, starts[start]) if start < len(starts) else -1
+        return False
+
+    return set(filter(whole, held))
+
+
+def _written(words: set[str], text: str) -> set[str]:
+    """The ``words`` that ``text`` holds as they are, with no space inside and no particle."""
+    return words.intersection(_FULL_WORD_RE.findall(text.lower())) if words else words
+
+
 def _named_texts(question: str, pack: PackInfo) -> list[tuple[float, str, str]]:
     """``(points, mark, text)`` of the id, the title and the source label that the question holds whole."""
     # pack_id/source_label 보너스는 순서 보존 연속 부분열 비교를 쓴다(대체
@@ -323,11 +374,7 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     if not q_lower:
         return 0.0, []
 
-    # #400: 게이트 — 질의의 whole 토큰이 팩 어딘가에 리터럴로 존재하는가.
     q_whole = _whole_tokens(question)
-    if q_whole.isdisjoint(_pack_words(pack)):
-        return 0.0, []
-
     # #406: 약한 겹침 가점(title/description/keywords/tags) 네 곳의 질의
     # 집합은 whole-token 중 길이 2 이상만 쓴다. query n-gram 조각은
     # 애초에 q_whole에 없으므로 "한의학 경락"의 "의학"/"한의"가 무관 팩을
@@ -338,41 +385,35 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     # token은 길이만 충족하면 이 집합에 남는다.
     q_long = {token for token in q_whole if len(token) >= 2}
 
-    matched: list[str] = []
-    score = 0.0
+    # #1298: the words that the title and the description hold without their spaces.
+    full = q_long.intersection(_FULL_WORD_RE.findall(q_lower))
+    in_title, in_description = _joined_words(full, pack.title), _joined_words(full, pack.description)
+
+    # #400: 게이트 — 질의의 whole 토큰이 팩 어딘가에 리터럴로 존재하는가. #1298: 빈칸을 뺀 글에 있어도 된다.
+    if not in_title and not in_description and q_whole.isdisjoint(_pack_words(pack)):
+        return 0.0, []
 
     named = _named_texts(question, pack)
-    score += sum(points for points, _mark, _text in named)
-    matched += [mark for _points, mark, _text in named]
+    score = sum((points for points, _mark, _text in named), 0.0)
+    matched = [mark for _points, mark, _text in named]
 
-    title_tokens = _tokens(pack.title)
-    if pack.id_is_title:
-        title_tokens |= _tokens(pack.pack_id)
-    overlap_title = q_long & title_tokens
-    if overlap_title:
-        score += 5.0 * len(overlap_title)
-        matched.extend(sorted(overlap_title))
+    # ``_tokens`` cuts a word of letters and digits ("제3조"), so such a word that is written alike comes from the second set.
+    places = (
+        (5.0, _tokens(pack.title) | _written(in_title, pack.title) | (_tokens(pack.pack_id) if pack.id_is_title else set())),
+        (3.0, _tokens(pack.description) | _written(in_description, pack.description)),
+        (5.0, {word.lower() for word in pack.keywords}),
+        (4.0, {word.lower() for word in pack.tags}),
+    )
+    for points, words in places:
+        overlap = sorted(q_long & words)
+        score += points * len(overlap)
+        matched.extend(overlap)
+    for word in sorted(in_title | in_description):  # Below the word as it is written, and only what it did not get above.
+        score += max((4.5 if word in in_title else 2.5) - sum(points for points, words in places if word in words), 0.0)
+        matched.append(word)
 
-    desc_tokens = _tokens(pack.description)
-    overlap_desc = q_long & desc_tokens
-    if overlap_desc:
-        score += 3.0 * len(overlap_desc)
-        matched.extend(sorted(overlap_desc))
-
-    kw_tokens = {k.lower() for k in pack.keywords}
-    overlap_kw = q_long & kw_tokens
-    if overlap_kw:
-        score += 5.0 * len(overlap_kw)
-        matched.extend(sorted(overlap_kw))
-
-    tag_tokens = {t.lower() for t in pack.tags}
-    overlap_tags = q_long & tag_tokens
-    if overlap_tags:
-        score += 4.0 * len(overlap_tags)
-        matched.extend(sorted(overlap_tags))
-
+    counted = in_title.union(in_description, *(words for _points, words in places), *(_tokens(text) for _points, _mark, text in named))
     # #1153: a word that only the id holds finds the pack, below a word of any other text.
-    counted = set().union(title_tokens, desc_tokens, kw_tokens, tag_tokens, *(_tokens(text) for _points, _mark, text in named))
     overlap_id = (q_long & _tokens(pack.pack_id)) - counted
     if overlap_id:
         score += 1.0 * len(overlap_id)
@@ -388,27 +429,53 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     return score, unique_matched
 
 
-def _known_words(question: str, packs: list[PackInfo]) -> str:
-    """Return ``question`` with the particle off each Hangul word that no pack has as a name (#1153).
+def _letters(text: str) -> set[str]:
+    """The names of one letter. The end of "what's" is a part of the word, and "I" is a pronoun."""
+    words = _FULL_WORD_RE.findall(re.sub(r"(?<=[a-z])['’][a-z]+", "", text.lower()))
+    return {word for word in words if len(word) == 1 and word.isalpha() and word != "i"} & _whole_tokens(text)
+
+
+def _score_letters(question: str, pack: PackInfo) -> tuple[float, list[str]]:
+    """The score of the one-letter words that are names in ``pack``, always below a score of ``score_pack`` (#1298).
+
+    ``score_pack`` does not count such words, because their sum put a wrong pack first (#406).
+    """
+    names = _letters(f"{pack.title} {pack.pack_id if pack.id_is_title else ''}")
+    names.update(word.lower() for word in (*pack.keywords, *pack.tags))
+    letters = sorted(_letters(question) & names)
+    return min(len(letters), 9) / 10, letters
+
+
+def _known_words(question: str, packs: list[PackInfo]) -> tuple[str, str]:
+    """``question`` with the particle off each Hangul word that no pack has as a name (#1153).
 
     "농장을" becomes "농장" when a pack holds "농장". The longest reading that a pack holds wins. A word in the
     id, the title, the source label, a keyword or a tag of a pack stays, so "고양이" does not become "고양" next
     to a pack with that title. A description is prose with particles, so a word that only it holds does not stay.
+    The second reading also takes a stem that a title or a description holds only without its spaces (#1298).
     """
     # A name has one stem. ``score_packs`` takes the particle off it by another rule (#1062).
     # The words of a pack end at "_", so the words of the question do too.
     readings = [word.stems if len(word.stems) > 1 else () for word in question_words(question.replace("_", " "))]
     if not any(readings):
-        return question
+        return question, question
     known = set().union(*map(_pack_words, packs))
     names = set().union(*(_pack_words(pack, description=False) for pack in packs))
-    each = iter(readings)
+    stems = {stem.lower() for reading in readings for stem in reading[1:]}
+    spaced = set().union(*(_joined_words(stems, text) for pack in packs for text in (pack.title, pack.description)))
 
-    def read(match: re.Match[str]) -> str:
-        word, stems = match.group(), next(each)
-        return word if word.lower() in names else next((stem for stem in stems[1:] if stem.lower() in known), word)
+    def read(*groups: set[str]) -> str:
+        each = iter(readings)
 
-    return re.sub(r"[^\W_]+", read, question)
+        def stem_of(match: re.Match[str]) -> str:
+            word, reading = match.group(), next(each)
+            if word.lower() in names:
+                return word
+            return next((stem for group in groups for stem in reading[1:] if stem.lower() in group), word)
+
+        return re.sub(r"[^\W_]+", stem_of, question)
+
+    return read(known), read(known, spaced)
 
 
 def score_packs(question: str, packs: list[PackInfo]) -> list[tuple[PackInfo, float, list[str]]]:
@@ -421,16 +488,22 @@ def score_packs(question: str, packs: list[PackInfo]) -> list[tuple[PackInfo, fl
     happen when the question names a pack that has such a word in its own name:
     in "AI와 건강" the particle is a part of the title, and a pack "AI" must not win.
     The question without the particles of its Hangul words (``_known_words``, #1153) is one more reading.
+    A pack that no reading finds can still match by a name of one letter (``_score_letters``, #1298).
     """
     question = question or ""
-    asked = [question, _known_words(question, packs)]
+    known, spaced = _known_words(question, packs)
+    asked = [question, known]
     joined = {part for token, name in words_and_names(question) if name for part in _ordered_whole_tokens(token)[-1:]}
-    if joined and not any(
+    # #1298: ``spaced`` only adds a reading. It does not decide here, so no pack loses a reading that it had.
+    particle_off = joined and not any(
         joined & _whole_tokens(text) for one in asked for pack in packs for _points, _mark, text in _named_texts(one, pack)
-    ):
-        asked = [*asked, *map(without_particles, asked)]
+    )
+    asked.append(spaced)
+    if particle_off:
+        asked += list(map(without_particles, asked))
     readings = list(dict.fromkeys(asked))
     scored = [(pack, *max((score_pack(one, pack) for one in readings), key=lambda found: found[0])) for pack in packs]
+    scored = [entry if entry[1] else (entry[0], *_score_letters(question, entry[0])) for entry in scored]
     return sorted((entry for entry in scored if entry[1] > 0.0), key=lambda e: (-e[1], e[0].pack_id))
 
 

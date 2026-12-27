@@ -656,8 +656,8 @@ def _whole(limit: Any) -> Any:
 
 def _checked_limit(limit: Any) -> int:
     limit = _whole(limit)
-    if not isinstance(limit, int):
-        raise ValueError("limit must be an integer")
+    if not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit must be an integer >= 0")
     return limit
 
 
@@ -764,8 +764,8 @@ def _pack_choice_fields(pack_family: str | None, warnings: list[Any]) -> dict[st
         "limit": (
             "Maximum number of `nodes` rows returned (default 100). Does NOT cap "
             "`total`, which is the full match count regardless of `limit`, whether "
-            "or not pack_id is given. 0 or negative values are not an error -- they "
-            "return an empty `nodes` page (issue #120)."
+            "or not pack_id is given. 0 returns an empty `nodes` page (issue #120). "
+            "A negative value is an error (#1299)."
         ),
     },
     order=5,
@@ -835,7 +835,7 @@ def ontology_list_nodes(
     version of the same #54 bug in a different subsystem. The rows come in
     ``node_id`` code point order (#995).
 
-    ``limit <= 0`` (issue #120): ``export_nodes_scoped`` returns ``[]`` for
+    ``limit=0`` (issue #120): ``export_nodes_scoped`` returns ``[]`` for
     the page, but ``total`` is UNAFFECTED -- ``count_exported_nodes_scoped``
     takes no ``limit`` argument at all, so it still reports the true match
     count even when the caller asked for zero rows back.
@@ -955,7 +955,7 @@ def _basis_missing(edge: dict[str, Any]) -> list[str]:
                 "limit": {
                     "type": "integer",
                     "description": (
-                        "Maximum results (default 200). 0 or a negative value returns an "
+                        "Maximum results, 0 or more (default 200). 0 returns an "
                         "empty page without truncated."
                     ),
                     "default": 200,

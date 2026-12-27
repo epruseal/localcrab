@@ -667,6 +667,8 @@ opencrab status
 - 인자의 값도 도구의 `inputSchema`와 대조한다(#1148). 글자 자리의 수, 참거짓 자리의 0과 1이나 `"true"`, 목록 자리의 글자, 허용 값에 없는 공간 이름과 `change_type`은 실행하기 전에 오류다. 예전에는 글자로 바꿔 쓰거나 0건, 다른 답을 주었다. 5.0 같은 정수는 그대로 받는다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#toolscall-인자-검증-627-1148)에 있다.
 - 공백뿐인 `question`은 오류다. `offset`이 `limit` 이상이거나 80보다 큰 `limit`으로 재순위의 상한 80건이 차면 `ontology_query`의 `warnings`가 알린다. `ontology_list_nodes`와 `ontology_list_edges`에 쓸 수 없는 `pack_id`를 주면 `warnings`가 있다(#1148).
 - `ontology_list_edges`에 `pack_id`나 `pack_family`를 주면 전보다 엣지가 더 나올 수 있다(#1297). 고른 팩에 속한 엣지 가운데 읽을 수 있는 다른 팩의 노드로 이은 것이 더해진다. 전에는 두 끝이 모두 고른 팩이어야 했고, 빠진 것을 알리지 않았다. 두 끝이 모두 고른 팩이라고 믿던 코드는 `source_props`와 `target_props`의 `pack_id`를 각각 고른 팩과 견준다. 두 끝끼리 견주면 모자란다. 이 팩의 엣지가 다른 팩의 노드 둘을 이을 수도 있다. 전에 나오던 엣지와 차례는 그대로이므로 `limit`에서 잘리는 자리만 앞당겨질 수 있다.
+- `ontology_list_nodes`, `ontology_list_edges`, `content_pack_list`의 음수 `limit`은 오류다(#1299). 전에는 앞의 둘이 빈 쪽을, `content_pack_list`가 전부를 주었다. 전부가 필요하면 `query` 없이 `limit`을 빼고 부른다. `ontology_query`의 최상위 `warnings`에 팩 고르기의 경고가 더 있다. 전에는 `pack_filter.warnings`에만 있었다. `ontology_manifest`의 모르는 이름 오류의 글에 한 문장이 더 있다. `allowed`는 그대로다.
+- `content_pack_list`의 `query`가 전보다 팩을 더 찾는다(#1298). 띄어쓰기가 다른 이름, 설명에서 조사와 붙은 긴 이름, 한 글자 이름이다. `score`에 소수가 있을 수 있다.
 - 선택 인자의 `null`은 생략과 같다(#1177). `ontology_query`의 `use_bm25`, `use_fts`, `use_rerank`, `include_pack_provenance`, `include_canonical_ids`와 `pack_create`, `pack_ingest`의 `text_as_node`는 기본값이 참인데 예전에는 `null`을 거짓으로 읽었다. 끄려면 `false`를 보낸다. `limit`과 `offset`의 `null`은 오류였고 이제 기본값이다.
 - `pack_ingest`와 `pack_create`는 `nodes`와 `edges`의 항목에서 모르는 키, 빠진 키, 글자가 아닌 id, 유한하지 않은 수, 짝이 없는 서로게이트를 거부하고 자리와 까닭을 알린다(#1166). 예전에는 `properties` 밖의 속성을 버리고 성공으로 답했고, `null`인 id를 `None`으로, 서로게이트를 물음표로 바꿔 저장했다. `pack_ingest`는 나머지 항목을 저장하고 `reject_codes`에 `invalid_item`을 준다. `ontology_add_node`, `ontology_add_edge`, `harness_promotion_apply`, `crabharness promotion-apply`도 같다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#항목의-모양-1166)에 있다.
 - 노드의 `properties.space`가 노드의 `space`와 다르면 거부한다(#1169). 예약된 이름을 거부하는 문장이 바뀌었다. `reserved graph property`와 정확히 같은지 보던 코드는 앞부분만 본다. 뒤에 이름과 할 일이 붙는다. `packs audit`에 경고 `property_space_differs`가 더 있다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#그래프가-쓰는-속성-이름-1169)에 있다.
@@ -706,7 +708,7 @@ opencrab status
 - 공간을 지정한 질의의 `warnings`에 백필을 기다리라는 두 줄이 없다(#1191). 원문을 적재할 때 공간을 적지 않으면 `evidence`로 저장한다. 공간이 없는 행은 전처럼 공간을 지정한 질의에 나오지 않는다. 공간 이름이 틀렸다는 줄은 그대로다.
 - `pack_fork`의 `unverified_refs`가 세는 것이 바뀌었다(#1171). 복사한 노드와 엣지의 속성에 남은 원본의 옛 id만 센다. 도구가 적은 `source`, 팩 밖의 참조와 섞인 글은 세지 않고, `parent_id`처럼 다른 이름의 속성과 목록이나 객체의 안은 센다. 속성 이름마다의 수인 `unverified_refs_by_property`가 더 있다. 거부의 오류에는 빠지는 것의 앞 셋과 까닭이 붙는다.
 - 포크한 팩의 앵커 노드에 `forked_from`이 없다(#1171). 이미 저장된 것도 읽기 응답에서 빠진다. 소유자는 `content_pack_list`, `GET /api/packs`와 `packs list`의 `forked_from`을 읽는다. 저장된 행과 색인은 고치지 않으므로 할 일이 없다. 사본에 원본의 이름이 남을 수 있는 자리는 [계약 문서](pack-contract-layer.md#포크가-남기는-것-1171)에 있다.
-- `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
+- `canonical`이 `metadata`와 되풀이하는 값과, `warnings`에 이미 있는 줄의 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
 ### 팩을 다시 적재하면 바뀌는 것
 

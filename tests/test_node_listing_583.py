@@ -224,7 +224,7 @@ def test_pages_join_to_the_whole_and_keep_the_total(world):
             assert page["total"] == len(want), (kw, offset)
             joined += [n["node_id"] for n in page["nodes"]]
         assert joined == want, kw
-        for empty in ({"limit": 0}, {"limit": -1}, {"offset": 10**6}, {"offset": INT64 - 1}):
+        for empty in ({"limit": 0}, {"offset": 10**6}, {"offset": INT64 - 1}):
             page = world.list(**{"limit": 5, **kw, **empty})
             assert (page["nodes"], page["total"]) == ([], len(want)), (kw, empty)
 

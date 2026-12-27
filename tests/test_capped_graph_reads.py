@@ -651,10 +651,10 @@ class TestListTools:
             whole = list_edges(limit=limit)
             assert "truncated" not in whole and whole["total"] == 4
 
-    @pytest.mark.parametrize("limit", [0, -1])
-    def test_a_limit_of_zero_or_less_is_an_empty_page(self, local, list_edges, limit):
+    def test_a_limit_of_zero_is_an_empty_page_and_a_negative_one_is_refused(self, local, list_edges):
         self._seed(local, readable=2)
-        assert list_edges(limit=limit) == {"edges": [], "total": 0, "pack_id_filter": None}
+        assert list_edges(limit=0) == {"edges": [], "total": 0, "pack_id_filter": None}
+        assert list_edges(limit=-1) == {"error": "limit must be an integer >= 0"}
 
     def test_a_whole_float_is_a_limit(self, local, list_edges):
         """JSON Schema lets a client send 2.0 for an integer."""

@@ -91,6 +91,7 @@ _AFTER_ANY = ("은", "는", "도", "만", "만을", "의", "나", "이나", "까
 _AFTER_MOST = (*_AFTER_ANY, "이", "가", "을", "를", "로", "으로", "로는", "으로는", "에", "에는")
 _STACKS = {**dict.fromkeys(("로", "으로", "로서", "으로서", "로써", "으로써", "와", "과", "랑", "이랑"), _AFTER_ANY),
            **dict.fromkeys(("에", "에서", "에게", "에게서", "까지", "부터", "만", "처럼", "보다", "마다", "라고", "이라고"), _AFTER_MOST)}
+_ENDINGS = frozenset((*PARTICLES, *(first + second for first, after in _STACKS.items() for second in after)))
 
 
 def _fits(stem: str, particle: str) -> bool:
@@ -117,6 +118,14 @@ def word_forms(stem: str) -> list[str]:
 def stacked_forms(stem: str) -> set[str]:
     """``stem`` with two particles, where the second one can follow the first."""
     return {stem + first + second for first, after in _STACKS.items() if _fits(stem, first) for second in after}
+
+
+def can_follow(stem: str, ending: str) -> bool:
+    """Tell if ``ending`` makes a form of ``stem``: nothing, one particle, or two."""
+    if ending not in _ENDINGS:
+        return not ending
+    return (ending in PARTICLES and _fits(stem, ending)) or any(
+        ending.startswith(first) and ending[len(first):] in after and _fits(stem, first) for first, after in _STACKS.items())
 
 
 class Word(NamedTuple):

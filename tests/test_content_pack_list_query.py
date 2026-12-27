@@ -423,3 +423,24 @@ def test_list_packs_for_called_with_real_principal_and_sql():
             result = content_pack_list()
     mock_list_for.assert_called_once_with(sql_sentinel, _PRINCIPAL)
     assert result["packs"] == []
+
+
+@pytest.mark.parametrize("tool", ["content_pack_list", "ontology_list_nodes", "ontology_list_edges"])
+def test_a_negative_limit_is_refused_before_a_store_is_read(tool):
+    """#1299: 같은 값이 도구마다 전부와 0건을 뜻했다."""
+    from opencrab.mcp import tools
+
+    with patch.object(tools, "_get_context") as context, principal_scope(_PRINCIPAL):
+        for limit in (-1, -1.0, -(2**70)):
+            assert tools.dispatch_tool(tool, {"limit": limit}) == {"error": "limit must be an integer >= 0"}
+    context.assert_not_called()
+
+
+@pytest.mark.parametrize("query", [None, "커피"])
+def test_a_limit_of_zero_is_an_empty_page(query):
+    rows = [_reg(f"p{i}", "커피") for i in range(3)]
+    for limit in (0, 0.0):
+        result = _call(rows, limit=limit, query=query)
+        assert (result["packs"], result["total"], result["truncated"]) == ([], 0, True)
+    assert len(_call(rows, limit=None, query=query)["packs"]) == 3
+

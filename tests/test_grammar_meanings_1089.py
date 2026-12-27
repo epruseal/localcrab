@@ -144,6 +144,7 @@ def test_an_unknown_name_is_refused_with_the_known_names(api, args):  # noqa: F8
     assert _mcp(args, _meta=MODERN_META) == (refused, True)
     assert refused == {"error": "unknown_grammar_name", "detail": refused["detail"], "allowed": wrong}
     assert all(name in refused["detail"] for names in wrong.values() for name in names)
+    assert refused["detail"].count("older grammar") == 1  # #1299: 저장된 옛 이름은 다른 도구에 나온다.
     response = _get(api, args)
     assert (response.status_code, response.json()) == (422, {"detail": refused})
     result = _cli(args)
