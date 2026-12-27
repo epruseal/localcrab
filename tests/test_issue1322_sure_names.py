@@ -302,7 +302,7 @@ def test_each_search_gives_two_texts_and_the_common_name_of_either_does_not_coun
     fts = WordHits([_hit("g", "x1"), _hit("a", "x1"), _hit("h", "x1")], more=[_hit("i", "x1")], common_names=frozenset({"y2"}))
     wider, same, named = _with_sure_names(bm25, fts)
     assert [h["node_id"] for h in wider] == ["a", "b", "c", "e"] and same == list(fts)
-    assert named == ["a", "g", "e", "a"]
+    assert [hit["node_id"] for hit in named] == ["a", "g", "e", "a"]
     assert _with_sure_names([_hit("a")], []) == ([_hit("a")], [], [])
 
 
