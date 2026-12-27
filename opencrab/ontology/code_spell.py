@@ -13,9 +13,6 @@ from collections.abc import Iterator
 from functools import lru_cache
 from typing import NamedTuple
 
-# A split code is a sure name too (``Code.sure``).
-SPLIT_IS_SURE = True
-
 # The first part before a space: "RTX 5090". Only letters, and a digit must come next.
 BEFORE_SPACE = r"(?:[A-Za-z]{2,8}(?:-[A-Za-z]{1,4})? (?=[0-9]))?"
 _CODE_RE = re.compile(rf"(?<!\w)(?<![A-Za-z0-9_][.-]){BEFORE_SPACE}[A-Za-z0-9]+(?:[-_.\u2010-\u2013][A-Za-z0-9]+)*(?![A-Za-z0-9_])")
@@ -63,7 +60,8 @@ def _is_code(text: str, match: re.Match[str]) -> tuple[bool, bool]:
     if re.match(r"[%‰℃℉°]|[.,][0-9]", text[match.end():match.end() + 2]) or not alone:
         return False, False
     if word and space:
-        if (word.lower() in _WORDS and not (len(word) > 1 and word.isupper())) or (len(word) == 1 and word.islower()):
+        if (word.lower() in _WORDS and not (len(word) > 1 and word.isupper())) or (
+                re.fullmatch(r"[a-z]\s[0-9]+", match[0])):  # "k 1200 r" is a code.
             return False, False
         if re.search(r"\w['\u2019]$", text[max(0, match.start() - 2):match.start()]):
             return False, False
@@ -81,6 +79,8 @@ class Code(NamedTuple):
     source_forms: list[tuple[str, ...]]
     pattern: re.Pattern[str]             # any form in a text
     sure: bool                           # a split code that no common words look like (#1322)
+    digits: tuple[str, ...]              # each number of it, which every form has
+    is_loose: bool                       # with a space it looks like common words: "A100" and "a 100 percent"
 
     def found(self, text: str) -> Iterator[re.Match[str]]:
         """Each place of ``text`` that writes the code in any form."""
@@ -92,6 +92,8 @@ class Code(NamedTuple):
 
     def read(self, text: str) -> str:
         """``text`` with the form of the question in the place of each form."""
+        if not all(number in text for number in self.digits):  # Much faster than the pattern.
+            return text
         return self.pattern.sub(lambda match: self.asked if _is_code(text, match)[0] else match[0], text)
 
 
@@ -134,11 +136,12 @@ def _code(asked: str) -> Code:
         pattern += ("" if i == 0 else _GAPS[ways[i - 1]]) + f"(?:{'|'.join([part, *cut])})"
     node_words, source_words = tuple(re.findall(r"\w+", text)), tuple(re.findall(r"[a-z0-9]+", text))
     capitals = re.match("[A-Z]{2}", asked) and re.match("[A-Za-z]*", asked)[0].isupper()  # type: ignore[index]
-    sure = (SPLIT_IS_SURE and len(node_words) > 1 and "." not in asked and (" " not in asked or bool(capitals))
-            and not re.search(r"(?<![0-9])(?:19|20)[0-9]{2}$", asked))  # "ABS 2007" has a year.
+    sure = (len(node_words) > 1 and "." not in asked and (" " not in asked or bool(capitals))
+            and not re.search(r"(?<![0-9])(?:19|20)[0-9]{2}$| [0-9]$", asked))  # "ABS 2007" has a year, "PC 2" a count.
     return Code(asked, name, node_words, source_words,
                 sorted((forms | {("_".join(form),) for form in forms}) - {node_words}), sorted(forms - {source_words}),
-                re.compile(rf"(?<!\w){pattern}(?![A-Za-z0-9_])", re.IGNORECASE), sure)
+                re.compile(rf"(?<!\w){pattern}(?![A-Za-z0-9_])", re.IGNORECASE), sure,
+                tuple(part for part in parts if part.isdigit()), len(parts) == 2 and (len(parts[0]) == 1 or parts[0] in _WORDS))
 
 
 def _places(question: str) -> Iterator[tuple[str, bool]]:

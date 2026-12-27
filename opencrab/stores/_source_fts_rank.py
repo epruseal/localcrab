@@ -825,12 +825,15 @@ class _Forms:
         where, counts = self._add_up([np.repeat(where, counts.astype(np.int64)), *others])
         return where, counts, len(where)
 
-    def code_rows(self, code: Code, forms: list[tuple[str, ...]]) -> list[tuple[tuple[str, ...], np.ndarray]]:
+    def code_rows(self, code: Code, forms: list[tuple[str, ...]]) -> tuple[list[tuple[tuple[str, ...], np.ndarray]], int]:
         """The rows in scope of each occurrence of ``code`` in ``forms``, where a particle or an ending can follow (#1332).
+
+        The second value is the number of rows that were left out because nobody read them.
 
         A phrase with a word that the index does not have costs a search and finds nothing. A phrase does not see
         what is between the words ("KT, 4417") or that "a 730" is no code, so the text of a row decides. More rows
-        than ``MOST_RESPELLED`` are not read: such a code is common, and one row more or less changes little.
+        than ``MOST_RESPELLED`` are not read: such a code is common, and one row more or less changes little. But
+        most of them can be other words when the code is loose ("a 100 percent"), so only its joined form counts then.
         """
         found = [(*before, end) for *before, last in forms for end in code_ends(last)]
         if self._listed:
@@ -842,13 +845,15 @@ class _Forms:
                 for phrase, (where, counts) in ((phrase, self.rows(" ".join(phrase))) for phrase in found) if len(where)]
         split = [where for phrase, where in rows if len(phrase) > 1]
         read = np.unique(np.concatenate(split)) if split else np.zeros(0, dtype=np.int64)
+        if len(read) > MOST_RESPELLED and code.is_loose:
+            return [(phrase, where) for phrase, where in rows if len(phrase) == 1], len(read)
         if not 0 < len(read) <= MOST_RESPELLED:
-            return rows
+            return rows, 0
         texts = dict(self._execute(f"SELECT id, c1 FROM {CONTENT} WHERE id IN (SELECT value FROM json_each(?))",
                                    (json.dumps(self._in_scope.rowids[read].tolist()),)))
         said = read[[code.said(texts.get(rowid) or "") for rowid in self._in_scope.rowids[read].tolist()]]
         rows = [(phrase, where if len(phrase) == 1 else where[np.isin(where, said)]) for phrase, where in rows]
-        return [(phrase, where) for phrase, where in rows if len(where)]
+        return [(phrase, where) for phrase, where in rows if len(where)], 0
 
     def with_code(self, word_rows: WordRows, word: str, others: list[tuple[tuple[str, ...], np.ndarray]]) -> WordRows:
         """``word_rows`` with the rows that write the code of ``word`` in another form. ``others`` is from ``code_rows``."""
@@ -951,16 +956,16 @@ def rank(
     said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
     for code in codes(query):
         last = code.source_words[-1]
-        others = forms.code_rows(code, code.source_forms)
+        others, _unread = forms.code_rows(code, code.source_forms)
         # ``word_rows`` has no "4417입니다" for a number.
-        same = forms.code_rows(code, [code.source_words]) if code.sure or last.isdecimal() else []
+        same, unread = forms.code_rows(code, [code.source_words]) if code.sure or last.isdecimal() else ([], 0)
         for word in rows_of:
             if (own_word := (word.stems or (word.token,))[-1].lower()) in {*code.source_words, *code.node_words}:
                 rows_of[word] = forms.with_code(rows_of[word], own_word, [*others, *same])
         if code.sure:
             found = [rows for _phrase, rows in (*others, *same)]
             holding = np.unique(np.concatenate(found)) if found else np.zeros(0, dtype=np.int64)
-            said[code.name] = [(holding, len(holding))]
+            said[code.name] = [(holding, len(holding) + unread)]
     sure = sure_names(query)
     less: set[Word] = set()
     before = {token: name.lower() for token, name in names_before_words(query).items()}
