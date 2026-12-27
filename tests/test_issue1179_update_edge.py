@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,7 +15,7 @@ from opencrab.auth import Principal, create_user, principal_scope
 from opencrab.common.graph_identity import GraphSchemaMigrationRequired
 from opencrab.grammar import causal
 from opencrab.mcp.tools import ToolArgumentError
-from opencrab.ontology import builder
+from opencrab.ontology import builder, property_patch
 from opencrab.ontology.builder import OntologyBuilder
 from opencrab.pack.load import load_edges
 from opencrab.pack.ownership import create_pack, set_visibility
@@ -24,7 +26,7 @@ from tests import test_issue1091_causal_basis as basis
 from tests._pack_dates_env import raw_write, store_edge
 from tests._version_env import OTHER, PACK
 from tests.issue80_migration import FixtureHandle
-from tests.test_issue1090_claim_status import _rest
+from tests.test_issue1090_claim_status import _rest, sqlite_only
 from tests.test_issue1091_causal_basis import BOTH, _item, every_store
 from tests.test_pack_labels_1114 import _edge
 from tests.test_relation_requirements_1093 import _audited
@@ -54,6 +56,14 @@ def _change(dep, entry, **fields):
 
 def _stored(dep):
     return dep.graph.get_edge("Lever", "a", "raises", "Outcome", "b")
+
+
+def _graph_sql(dep, statement, args=()):
+    if dep.mode == "single":
+        with shared_write_unit(dep.sql) as conn:
+            return conn.execute(statement, args).rowcount
+    with closing(sqlite3.connect(dep.folder / "graph.db")) as conn, conn:
+        return conn.execute(statement, args).rowcount
 
 
 def _missing(dep):
@@ -151,6 +161,7 @@ def test_private_edges_and_either_hidden_endpoint_look_absent(dep, entry):
     for a, b in (("hidden-a", "b"), ("a", "hidden-b")):
         store_edge(dep, ("Lever", a), "raises", ("Outcome", b), {"pack_id": PACK})
     store_edge(dep, ("Lever", "a"), "lowers", ("Outcome", "b"), {"pack_id": "hidden"})
+    store_edge(dep, ("Lever", "a"), "raises", ("Outcome", "shown-b"), {"pack_id": PACK})
 
     def ask(a, b):
         return _change(dep, entry, from_id=a, to_id=b, set={"note": "new"})
@@ -165,6 +176,9 @@ def test_private_edges_and_either_hidden_endpoint_look_absent(dep, entry):
     assert shown["error"] == "PACK_NOT_WRITABLE: not the pack owner" and shown.get("code", 403) == 403
     assert _change(dep, entry, from_id="shown-a", to_id="shown-b", unset=["absent"]) == shown
     assert "note" not in dep.graph.get_edge("Lever", "shown-a", "raises", "Outcome", "shown-b")
+    cross = ask("a", "shown-b")
+    assert "different pack" in cross["error"] and cross.get("code", 422) == 422
+    assert _change(dep, entry, to_id="shown-b", unset=["absent"]) == cross
     assert ask("a", "b")["stores"]["graph"] == "ok"
 
 
@@ -197,11 +211,43 @@ def test_a_concurrent_change_or_deletion_wins(dep, entry, winner, monkeypatch):
         assert _stored(dep)["note"] == "winner" and "method" not in _stored(dep)
 
 
+@sqlite_only
+@entries
+@pytest.mark.parametrize("winner", ["move", "delete"])
+def test_endpoint_change_after_read_is_stale(dep, entry, winner):
+    _add(dep)
+    read = dep.graph.get_edges_with_endpoints
+
+    def race(keys, **options):
+        before = read(keys, **options)
+        if winner == "move":
+            for table in ("graph_nodes", "graph_edges"):
+                _graph_sql(dep, f"UPDATE {table} SET properties=json_set(properties, '$.pack_id', ?)", (OTHER,))
+        else:
+            assert _graph_sql(dep, "DELETE FROM graph_nodes WHERE node_id='b'") == 1
+        return before
+
+    with patch.object(dep.graph, "get_edges_with_endpoints", race):
+        out = _change(dep, entry, set=BOTH)
+    assert out["error"] == "The edge changed. Please read it again and retry." and out.get("code", 409) == 409, out
+    assert "method" not in _stored(dep)
+
+
+@sqlite_only
+def test_edge_outside_grammar_requires_audit_even_without_changes(dep):
+    _add(dep)
+    store_edge(dep, ("Lever", "a"), "predicts", ("Outcome", "b"), {"pack_id": PACK})
+    for fields in ({"unset": ["absent"]}, {"set": BOTH}):
+        rest = _change(dep, "rest", relation="predicts", **fields)
+        assert rest == {"code": 422, "error": property_patch.INCONSISTENT_EDGE}, rest
+        assert _change(dep, "mcp", relation="predicts", **fields) == {"error": rest["error"]}
+    assert "method" not in dep.graph.get_edge("Lever", "a", "predicts", "Outcome", "b")
+
+
 @one_store
 def test_inconsistent_edge_type_requires_audit(dep):
     _add(dep)
-    with shared_write_unit(dep.sql) as conn:
-        assert conn.execute("UPDATE graph_edges SET from_type = 'Concept' WHERE from_id = 'a'").rowcount == 1
+    assert _graph_sql(dep, "UPDATE graph_edges SET from_type = 'Concept' WHERE from_id = 'a'") == 1
     before = dep.rows("SELECT * FROM graph_edges")
     message = (
         "The stored edge and its endpoints have inconsistent types or spaces. "
@@ -210,6 +256,9 @@ def test_inconsistent_edge_type_requires_audit(dep):
     assert _change(dep, "mcp", set=BOTH) == {"error": message}
     assert _change(dep, "rest", set=BOTH) == {"code": 422, "error": message}
     assert dep.rows("SELECT * FROM graph_edges") == before
+    # 두 유형이 같고 저장된 공간의 조합이 맞으면 노드 유형의 기본 공간이 달라도 쓸 수 있다.
+    assert _graph_sql(dep, "UPDATE graph_nodes SET node_type = 'Concept' WHERE node_id = 'a'") == 1
+    assert _change(dep, "rest", set=BOTH)["stores"]["graph"] == "ok"
 
 
 @one_store
@@ -223,8 +272,73 @@ def test_both_entries_refuse_the_same_invalid_changes(dep):
     for fields in invalid:
         rest = _change(dep, "rest", **fields)
         assert rest["code"] == 422 and rest["error"] == _change(dep, "mcp", **fields)["error"], fields
+    mixed = {"set": {"to_id": "b", "note": "private"}, "unset": ["edge_digest", "pack", "pack_id"]}
+    rest = _change(dep, "rest", **mixed)
+    assert rest["code"] == 422 and rest["error"] == _change(dep, "mcp", **mixed)["error"]
+    assert "'edge_digest', 'pack', 'pack_id', 'to_id'" in rest["error"], rest
+    assert "put your value under another name" in rest["error"] and "private" not in rest["error"]
     assert "property 'bad'" in _change(dep, "mcp", set={"bad": float("inf")})["error"]
     assert _stored(dep) == old
+
+
+@sqlite_only
+def test_patch_serializes_deep_previous_value(dep):
+    from fastapi.testclient import TestClient
+
+    from tests.test_issue1010_rest_refusals import _nest
+
+    _add(dep)
+    deep = _nest(268)
+    with principal_scope(dep.principal):
+        dep.builder.add_edge(**EDGE, origin="server", replace_own=True, properties={"deep": deep})
+    assert _stored(dep)["deep"] == deep
+
+    def send(api, auth, ctx):
+        with patch.dict(api.app.dependency_overrides, {api.require_auth: lambda: auth, api.get_context: lambda: ctx}):
+            client = TestClient(api.app, raise_server_exceptions=False)
+            return client.patch("/api/edges", json=KEY | {"unset": ["deep"]})
+
+    response = _rest(dep, send)
+    assert response.status_code == 200, response.status_code
+    assert response.json()["changed"] == {"deep": deep}
+    assert "deep" not in _stored(dep)
+
+
+@every_store
+@pytest.mark.parametrize("alias", [PACK, "old"])
+def test_patch_removes_legacy_pack_only_on_change(dep, alias):
+    _add(dep)
+    store_edge(dep, ("Lever", "a"), "lowers", ("Outcome", "b"), {"pack_id": PACK, "pack": alias, "n": 1})
+    before = dep.docs.get_audit_log(limit=100)
+    assert _change(dep, "mcp", relation="lowers", set={"n": 1})["unchanged"]
+    assert dep.graph.get_edge("Lever", "a", "lowers", "Outcome", "b")["pack"] == alias
+    assert dep.docs.get_audit_log(limit=100) == before
+    out = _change(dep, "rest", relation="lowers", set={"n": 2})
+    assert out.get("changed") == {"n": 1, "pack": alias}, out
+    stored = dep.graph.get_edge("Lever", "a", "lowers", "Outcome", "b")
+    assert stored["pack_id"] == PACK and stored["n"] == 2 and "pack" not in stored
+    [event] = [e for e in dep.docs.get_audit_log(limit=100) if "changed" in e["details"]]
+    assert event["details"]["changed"] == ["n", "pack"]
+
+
+@sqlite_only
+@pytest.mark.parametrize("missing", [False, True])
+def test_unavailable_graph_refuses_patch(dep, missing):
+    _add(dep)
+    graph = None if missing else dep.graph
+    with (
+        patch.object(dep.graph, "_available", False),
+        patch.object(dep, "graph", graph),
+        patch.object(dep.builder, "_graph", graph),
+    ):
+        rest = _change(dep, "rest", set=BOTH)
+        mcp = _change(dep, "mcp", set=BOTH)
+    assert rest["code"] == 503, rest
+    assert rest["error"]["stores"] == mcp["stores"] == {
+        "graph": "unavailable", "docs": "skipped (graph unavailable)", "sql": builder.REGISTRY_NOT_WRITTEN,
+    }
+    assert mcp["error"] == rest["error"]["error"] and "from" not in mcp and "to" not in mcp
+    assert "method" not in _stored(dep)
 
 
 @one_store

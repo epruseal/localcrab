@@ -33,7 +33,7 @@ from opencrab.common.graph_identity import (
     normalize_edge_properties,
     prepare_node,
 )
-from opencrab.common.pack_tags import canonicalize_pack_alias
+from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, canonicalize_pack_alias
 from opencrab.common.timefmt import now_iso
 from opencrab.grammar import causal
 from opencrab.grammar.manifest import node_space
@@ -141,6 +141,10 @@ def _edge_receipt(from_space: str, from_id: str, relation: str, to_space: str, t
         "receipt_ts": now_iso(),
         "stores": {},
     }
+
+
+def _unavailable_edge_stores() -> dict[str, str]:
+    return {"graph": "unavailable", "docs": "skipped (graph unavailable)", "sql": REGISTRY_NOT_WRITTEN}
 
 
 def _stamped_edge_properties(
@@ -970,6 +974,8 @@ class OntologyBuilder:
         key = (from_id, relation, to_id)
         if any(text_problem(part) or not part for part in key):
             raise ValueError("from_id, relation and to_id must be nonempty strings")
+        if self._graph is None or not self._graph.available:
+            return {"stores": _unavailable_edge_stores()}
         principal = current_principal()
         scope = read_scope(self._sql, principal)
         edges, nodes = self._graph.get_edges_with_endpoints([key], read_only=True)
@@ -983,9 +989,15 @@ class OntologyBuilder:
                 raise property_patch.EdgeNotFoundError(property_patch.NO_EDGE)
         pack_id = stored["pack_id"]
         authorize(self._sql, principal, pack_id)
+        for endpoint_id, endpoint in ((from_id, source), (to_id, target)):
+            if endpoint[1]["pack_id"] != pack_id:
+                raise identity_rejection("endpoint", endpoint_id, CONFLICT_FOREIGN)
         from_space = node_space(source[1].get("space"), source[0])
         to_space = node_space(target[1].get("space"), target[0])
-        if not from_space or not to_space or (from_type, to_type) != (source[0], target[0]):
+        if (
+            not from_space or not to_space or (from_type, to_type) != (source[0], target[0])
+            or not validate_edge(from_space, to_space, relation)
+        ):
             raise ValueError(property_patch.INCONSISTENT_EDGE)
         item = {"from_id": from_id, "relation": relation, "to_id": to_id,
                 "from_space": from_space, "to_space": to_space}
@@ -997,6 +1009,8 @@ class OntologyBuilder:
             receipt["stores"] = {"graph": "ok", "docs": AUDIT_EDGE_UNCHANGED, "sql": REGISTRY_NOT_WRITTEN}
             receipt["unchanged"] = True
         else:
+            if LEGACY_PACK_ALIAS_KEY in updated:
+                changed[LEGACY_PACK_ALIAS_KEY] = updated.pop(LEGACY_PACK_ALIAS_KEY)
             receipt = self.add_edge(
                 from_space, from_id, relation, to_space, to_id, updated, pack_id=pack_id, origin="server", replace_own=True,
                 _expected_current_digest=digest, _audit_details={"changed": sorted(changed)},
@@ -1160,11 +1174,7 @@ class OntologyBuilder:
         # See add_node: graph down means the whole write is refused, not
         # fanned out to the optional stores (#146 follow-up).
         if self._graph is None or not self._graph.available:
-            output["stores"] = {
-                "graph": "unavailable",
-                "docs": "skipped (graph unavailable)",
-                "sql": REGISTRY_NOT_WRITTEN,
-            }
+            output["stores"] = _unavailable_edge_stores()
             return output
 
         # Resolve real node types from whichever graph store is available.
@@ -1248,7 +1258,8 @@ class OntologyBuilder:
             )
             if ntype is None
         ]
-
+        if missing and _expected_current_digest is not None:
+            raise EdgeIdentityConflict(property_patch.STALE_EDGE)
 
         # #148: an edge may not straddle packs. export_edges_scoped needs BOTH
         # endpoints in scope, so a reader of only the edge's own pack can never
@@ -1267,6 +1278,10 @@ class OntologyBuilder:
             owners = []
             for endpoint_type, endpoint_id in ((from_type, from_id), (to_type, to_id)):
                 reason, row = resolved_endpoint(self._graph, endpoint_type, endpoint_id, pack_id)
+                if _expected_current_digest is not None and (
+                    reason == CONFLICT_FOREIGN or (reason is None and (row or {}).get("pack_id") != pack_id)
+                ):
+                    raise EdgeIdentityConflict(property_patch.STALE_EDGE)
                 if reason:
                     raise identity_rejection("endpoint", endpoint_id, reason)
                 spaces.append(node_space((row or {}).get("space"), endpoint_type))

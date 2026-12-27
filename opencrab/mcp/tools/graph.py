@@ -506,8 +506,9 @@ def _bill_edge(ctx: dict[str, Any], subject_id: str, relation: str) -> None:
         },
     },
     details=(
-        "Change an existing edge in your pack. Give set, unset or both with distinct names. "
-        "Only the named properties change. Do not supply pack, pack_id, identity fields or graph keys. "
+        "Change an existing edge in your pack. Give at least one name in set or unset. Do not repeat a name across them. "
+        "Do not supply pack, pack_id, identity fields or graph keys. "
+        "A change also removes the retired alias 'pack' and includes its previous value in changed. "
         "For a causal edge, set method and evidence_ids. The response warns if the edge still lacks either. "
         "changed maps each changed name to its previous value, or null for a new name. "
         "An unchanged request writes nothing. If another writer changes the edge, read it again before retrying. "

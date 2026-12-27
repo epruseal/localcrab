@@ -1459,7 +1459,7 @@ def update_edge_properties(
         raise _write_raised("update_edge_properties", exc) from None
     if not landed:
         raise _write_not_confirmed(response)
-    return response
+    return _with_stored_rows(response)
 
 
 @app.post("/api/edges")

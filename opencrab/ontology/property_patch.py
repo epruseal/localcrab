@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from opencrab.common.graph_identity import canonical_json_bytes
+from opencrab.common.graph_identity import GraphPropertyValidationError, canonical_json_bytes
 from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY
 from opencrab.pack.request_items import item_problem, text_problem
 from opencrab.pack.write_gate import BOUNDARY_REJECTED, reject_boundary_identity
@@ -33,8 +33,11 @@ def check_patch(values: dict[str, Any], remove: list[str], reserved: set[str]) -
     if any(text_problem(name) or not name.strip() for name in (*values, *remove)):
         raise ValueError("property names must be nonempty strings")
     reject_boundary_identity({"properties": values})
-    if (values.keys() | set(remove)) & (_RESERVED | reserved):
+    blocked = (values.keys() | set(remove)) & (_RESERVED | reserved)
+    if blocked.intersection(BOUNDARY_REJECTED):
         raise ValueError("set and unset cannot change identity or reserved properties")
+    if blocked:
+        raise GraphPropertyValidationError("reserved graph property", names=sorted(blocked))
     if not values.keys().isdisjoint(remove):
         raise ValueError("a property cannot appear in both set and unset")
 
