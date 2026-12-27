@@ -14,6 +14,7 @@ VECTOR_FALLBACK = "vector: the initial search failed; fallback results may be in
 BM25_FAILED = "bm25: the keyword search failed; results have no keyword matches"
 FTS_FAILED = "fts: the source text search failed; results have no source text matches"
 LINKS_FAILED = "graph: the relations between the results could not be read; graph_context may be missing"
+FOLD_FAILED = "fold: the texts of some results could not be compared; results with the same text may take more than one place"
 GRAPH_UNAVAILABLE = "graph: the store is not available; related nodes are missing"
 FALLBACK_FAILED = "graph: the wider keyword search failed; keyword_fallback may be missing matches"
 

@@ -2234,7 +2234,8 @@ class HybridQuery:
 
         # --- Stage 5: Fold identical stored bodies (#482) and versions of a session (#1152) ---
         # Contract: docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기".
-        self._tag_shown_bodies(merged, parts_by_node, pack_ids, source_rows, proof_packs, spaces, version)
+        if self._tag_shown_bodies(merged, parts_by_node, pack_ids, source_rows, proof_packs, spaces, version):
+            warnings.append(_leg_failure.FOLD_FAILED)
         self._tag_sessions(merged, read_node)
         merged = _fold_identical_bodies(merged)
 
@@ -2654,7 +2655,7 @@ class HybridQuery:
     def _tag_shown_bodies(
         self, items: list[dict[str, Any]], parts_by_node: Mapping[str, _result_text.ResultParts], pack_ids: list[str],
         source_rows: _SourceRows, proof_packs: PackScope, spaces: list[str] | None, version: Any,
-    ) -> None:
+    ) -> bool:
         """Give a result that no source row found the body that the answer shows for it as the fold key (#1301).
 
         That is the source row of the node (``_with_own_source``), or else the ``text`` of the node, or
@@ -2662,8 +2663,9 @@ class HybridQuery:
         gets no key: two nodes with the same title can be different things, and the index text does not
         tell ``a-1`` from ``a_1``. Neither does a session record without a text. Its place shows the text of
         the session (#1217), and two sessions with one title have different texts. The rows are read in one statement, and so are the nodes that came
-        without properties.
+        without properties. True when such a read failed, so equal texts can stay in two places (#1395).
         """
+        failed = False
         alone = {
             node_id: (item, parts) for item in items
             if not item.get(_FOLD_BODIES) and (parts := parts_by_node.get(node_id := item.get("node_id"))) is not None
@@ -2689,9 +2691,12 @@ class HybridQuery:
                     bodies[node_id] = _result_text.fold_key(node_id, node)
         except Exception as exc:
             logger.debug("Read for the fold failed: %s", type(exc).__name__)
+            # A closed store has its own lines already.
+            failed = getattr(self._doc_store, "available", True) is not False
         for node_id, body in bodies.items():
             if body:
                 alone[node_id][0][_FOLD_BODIES] = frozenset((body,))
+        return failed
 
     def _tag_sessions(
         self, items: list[dict[str, Any]], read_node: Callable[[str, list[str]], dict[str, Any] | None],
