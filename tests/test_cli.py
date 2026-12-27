@@ -1053,12 +1053,24 @@ class TestPacksBackfillPackId:
         ).fetchone()
         assert "pack_id" not in json.loads(row[0])
 
-    def test_apply_persists_inferred_pack_id(self, cli_env, runner):
+    @pytest.mark.parametrize("registry", ["empty", "absent", "unreadable"])
+    def test_apply_persists_inferred_pack_id(self, cli_env, runner, registry):
         db_path = cli_env / "graph.db"
         _seed_graph(db_path)
+        path = cli_env / "opencrab.db"
+        if registry == "absent":
+            path.unlink()
+        elif registry == "unreadable":
+            path.write_bytes(b"not a database")
 
         result = runner.invoke(main, ["packs", "backfill-pack-id", "--apply"])
-        assert result.exit_code == 0
+        if registry == "unreadable":
+            assert result.exit_code == 1 and "등록부를 확인하지 못해" in result.output
+            assert "pack_id" not in _node_props(db_path, "n-inferable")
+            return
+        if registry == "absent":
+            assert not path.exists()
+        assert result.exit_code == 0, result.output
         summary = json.loads(result.output.strip())
         assert summary["dry_run"] is False
 

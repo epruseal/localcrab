@@ -14,14 +14,12 @@ short-lived connection/transaction -- no ORM session to thread through
 call sites, same as every other ``opencrab.auth`` function.
 
 **``status == 'ready'`` is NOT proof an anchor exists (#170).**
-``ready`` has two different producers with two different meanings:
-a pack that went through the ``creating`` -> ``ready`` (or ``partial`` ->
-``ready``) lifecycle really does have a graph anchor node, but a pack
-registered by ``ensure_default_pack`` (the default pack) or by
-``opencrab packs register`` never goes through that lifecycle at all -- it
-is inserted straight into ``ready`` because those registrations have no
-anchor concept to begin with (see each of those two functions' own
-docstrings). No code anywhere may treat ``status == 'ready'`` as "this
+Several operations set ``ready``.
+An import can finish without an anchor. A pack that the server creates
+starts with a graph anchor node. The server registers a pack directly
+with ``ensure_default_pack`` (the default pack) or by
+``opencrab packs register``. These registrations need no anchor.
+No code anywhere may treat ``status == 'ready'`` as "this
 pack's anchor node is in the graph".
 """
 
@@ -187,6 +185,23 @@ def registry_title(row: dict[str, Any]) -> str:
     return "" if title == row["pack_id"] else title
 
 
+IMPORT_PREFIX = ":import:"
+
+
+def is_import_tag(value: str | None) -> bool:
+    """불러오기 예약 표식만 구별한다. 같은 접두사의 옛 팩 이름도 있다."""
+    return bool(value and re.fullmatch(IMPORT_PREFIX + "[0-9a-f]{32}", value))
+
+
+def fork_source(row: Mapping[str, Any]) -> str | None:
+    """The source pack of a fork. The mark of an open import is not one."""
+    value = row.get("forked_from")
+    # 불러오기는 ready로 바꿀 때 표식을 지운다. 완료 뒤 남은 값은 옛 팩의 실제 이름이다.
+    if row.get("status") == PACK_STATUS_READY:
+        return value
+    return None if is_import_tag(value) else value
+
+
 def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
     """Return the owner flag and the three times that every pack list shows (#504).
 
@@ -203,7 +218,7 @@ def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
         "created_at": utc_seconds(row["created_at"]),
         "ingested_at": utc_seconds(row["ingested_at"]),
         "updated_at": utc_seconds(row["updated_at"]),
-        **({"forked_from": row["forked_from"]} if is_owner and row.get("forked_from") else {}),
+        **({"forked_from": row["forked_from"]} if is_owner and fork_source(row) else {}),
     }
 
 
@@ -738,7 +753,7 @@ def _deletion_pending(sql: Any, pack_id: str) -> bool:
     ).fetchone() is not None
 
 
-def _delete_journal_exists(pack_id: str) -> bool:
+def _delete_journal_exists(pack_id: str, data_dir: str | None = None) -> bool:
     """Did ``delete_pack`` start on this pack and not end (#434)?
 
     The five-file stores keep this record in a file, and
@@ -750,7 +765,7 @@ def _delete_journal_exists(pack_id: str) -> bool:
     from opencrab.pack.delete_journal import journal_path
 
     try:
-        journal_path(write_lock_data_dir(), pack_id).lstat()
+        journal_path(data_dir or write_lock_data_dir(), pack_id).lstat()
     except FileNotFoundError:
         return False
     return True

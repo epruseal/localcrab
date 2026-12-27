@@ -271,7 +271,7 @@ def plan(settings: Any, principal: Principal, pack_id: str, *, unregistered: boo
         else:
             row = _authorize(conn, principal, pack_id)
             pack = {"status": row["status"], "visibility": row["visibility"], "is_default": bool(row["is_default"]),
-                    "is_fork": row["forked_from"] is not None}
+                    "is_fork": ownership.fork_source(row) is not None}
         early = _unfinished_deletion(conn, path, pack_id)
         try:
             rows = delete_rows.find(conn, pack_id)

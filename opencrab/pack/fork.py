@@ -91,8 +91,10 @@ from opencrab.observability.error_origin import type_or_action
 from opencrab.pack.fork_remap import (
     REFERENCE_KEYS,
     build_mapping,
+    edge_content,
     leftover_ids,
     new_salt,
+    node_content,
     own_text_root,
     remap_evidence_ids,
     remap_id,
@@ -1007,12 +1009,7 @@ def _fork_pack_inner(
         # A stored row can carry identity fields among its properties. Pass
         # only writer-safe properties downstream; the graph writer stamps the
         # identity columns itself.
-        props = {
-            key: value
-            for key, value in raw_props.items()
-            if key not in {"node_type", "node_digest"}
-            and not (key == "node_id" and value == node_id)
-        }
+        props = node_content(raw_props, node_id)
         record = dict(record)
         record["props"] = props
         labels = record.get("labels") or []
@@ -1151,11 +1148,7 @@ def _fork_pack_inner(
         # them and fail ``normalize_edge_properties``.  Keep only user-owned
         # edge properties for the remap/write path, just as the node axis
         # removes its storage identity fields above.
-        rel_props = {
-            key: value
-            for key, value in (record.get("rel_props") or {}).items()
-            if key not in {"from_id", "relation", "to_id", "edge_key", "from_type", "to_type", "edge_digest"}
-        }
+        rel_props = edge_content(record.get("rel_props") or {})
         try:
             canonicalize_pack_alias(rel_props)
         except ValueError:

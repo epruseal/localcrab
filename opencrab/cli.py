@@ -1915,34 +1915,69 @@ def packs() -> None:
     """Inspect and maintain local OpenCrab packs."""
 
 
+@contextlib.contextmanager
+def _pack_termination():
+    """Let the first SIGTERM unwind the transfer. Ignore repeats during cleanup."""
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def terminate(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(143)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@packs.command("import")
+@click.argument("file", type=_PathArg(), metavar="FILE.zip")
+@click.option("--pack-id", metavar="NAME", help="새 팩 이름을 지정한다.")
+@click.option("--new-ids", is_flag=True, help="복제 규칙으로 콘텐츠 id를 바꾼다.")
+@click.option("--apply", is_flag=True, help="확인을 마친 뒤 새 비공개 팩에 쓴다.")
+def packs_import(file: str, pack_id: str | None, new_ids: bool, apply: bool) -> None:
+    """내보낸 팩을 확인한다. 기본은 쓰지 않는다."""
+    from opencrab.config import get_settings
+    from opencrab.pack import export, importer
+    from opencrab.versions.admin import AdminError
+
+    _show_run_log(importer.__name__)
+    try:
+        with _pack_termination():
+            result = importer.import_pack(get_settings(), Path(file), pack_id,
+                                          new_ids=new_ids, apply=apply)
+    except AdminError as exc:
+        result = exc.payload()
+    except Exception as exc:
+        result = AdminError("io_error", export.error_detail(exc)).payload()
+    click.echo(json.dumps(result, ensure_ascii=False))
+    if "error" in result:
+        raise SystemExit(1)
+
+
 @packs.command("export")
 @click.argument("pack")
 @click.option("-o", "--output", required=True, type=_PathArg(), metavar="FILE.zip", help="새 ZIP 파일을 지정한다.")
 def packs_export(pack: str, output: str) -> None:
     """읽을 수 있는 팩 하나의 그래프와 원문을 Pack v1 ZIP으로 내보낸다."""
-    import signal
-    import threading
-
     from opencrab.config import get_settings
     from opencrab.pack import export
     from opencrab.versions.admin import AdminError
 
-    def terminate(signum, frame):
-        raise SystemExit(143)
-
     _show_run_log(export.__name__)
-    main_thread = threading.current_thread() is threading.main_thread()
-    if main_thread:
-        previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        result = export.export_pack(get_settings(), pack, Path(output))
+        with _pack_termination():
+            result = export.export_pack(get_settings(), pack, Path(output))
     except AdminError as exc:
         result = exc.payload()
     except Exception as exc:
         result = AdminError(export.error_name(exc), export.error_detail(exc)).payload()
-    finally:
-        if main_thread:
-            signal.signal(signal.SIGTERM, previous)
     click.echo(json.dumps(result, ensure_ascii=False))
     if "error" in result:
         raise SystemExit(1)
@@ -2248,7 +2283,9 @@ def packs_backfill_pack_id(
     holder message on timeout. Other writers wait for this command in turn.
     A dry run does not take write.lock.
 
-    The command writes the graph only. With ``SINGLE_SQLITE_FILE`` it writes
+    The command writes the graph only. In a five-file layout, --apply refuses
+    changes to an incomplete import (``incomplete_import``).
+    With ``SINGLE_SQLITE_FILE`` it writes
     nothing and exits 1 when a changed row belongs to a pack that cannot take
     writes (``refused_packs``), when the plan makes a cross-pack edge
     (``new_cross_pack_edges``), or when a document, source or vector of a node
@@ -2310,8 +2347,15 @@ def _backfill_five_files(cfg: Any, plan: dict[str, Any]) -> dict[str, Any]:
     """Write one ``backfill-pack-id`` plan to graph.db. The caller holds write.lock."""
     from dataclasses import asdict
 
+    from opencrab.pack.provenance_backfill import touches_import
     from opencrab.stores.factory import make_graph_store
 
+    registry = Path(cfg.local_data_dir) / "opencrab.db"
+    try:
+        if touches_import(registry, plan["records"]):
+            raise click.ClickException("incomplete_import: 미완료 불러오기에 속한 행이 있어 아무것도 쓰지 않았습니다.")
+    except (OSError, sqlite3.Error) as exc:
+        raise click.ClickException("등록부를 확인하지 못해 아무것도 쓰지 않았습니다.") from exc
     graph = make_graph_store(cfg)
     try:
         if not graph.available:
