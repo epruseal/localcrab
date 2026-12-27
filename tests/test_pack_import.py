@@ -955,7 +955,7 @@ def test_change_checks_data_directory(tmp_path, monkeypatch):
 
 
 @needs_pg
-def test_new_installation_pg(tmp_path, monkeypatch):
+def test_schema_and_title_pg(tmp_path, monkeypatch):
     """확인과 쓰기가 같은 스키마의 표를 본다. 긴 제목은 확인에서 거부한다."""
     path = tmp_path / "pack.zip"
     with _target(tmp_path / "pg", monkeypatch, "pg") as e:
@@ -976,8 +976,63 @@ def test_new_installation_pg(tmp_path, monkeypatch):
             e._pg.q(f"DROP TABLE public.{other}")
         with pytest.raises(AdminError, match="store_table_missing"):
             importer.import_pack(e.cfg, path, "copy", new_ids=True)
-        e._pg.q(f"DROP TABLE graph_nodes,graph_edges,doc_nodes,doc_sources,{table} CASCADE")
-        assert importer.import_pack(e.cfg, path, "copy")["status"] == "checked"
+
+
+@needs_pg
+@pytest.mark.parametrize("apply", [False, True])
+def test_lost_content_pg(tmp_path, monkeypatch, apply):
+    """적재 시각이 남았으면 내용 표가 모두 없어도 새 설치가 아니다."""
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path, monkeypatch, "pg") as e:
+        _parts(e, path)
+        pg = e._pg
+        assert pg.q("SELECT 1 FROM packs WHERE ingested_at IS NOT NULL")
+        pg.q(f"DROP TABLE graph_nodes,graph_edges,doc_nodes,doc_sources,{e.cfg.embed_collection} CASCADE")
+
+        def snapshot():
+            return (pg.q("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() ORDER BY 1"),
+                    pg.q("SELECT * FROM packs ORDER BY pack_id"))
+
+        before = snapshot()
+        monkeypatch.setattr(cli, "_make_stores", lambda *a, **kw: pytest.fail("저장소 생성을 시도했다"))
+        with pytest.raises(AdminError, match="store_table_missing"):
+            importer.import_pack(e.cfg, path, "copy", apply=apply)
+        assert snapshot() == before
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_source_vector_user(tmp_path, monkeypatch, layout):
+    """원문 벡터의 사용자만 바뀐 팩은 공개하지 않는다."""
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path, monkeypatch, layout) as e:
+        _parts(e, path)
+        changed = []
+
+        def change(axis, count):
+            if axis != "edges":
+                return
+            table = e.vec._table
+            if layout == "pg":
+                rows = e._pg.q(f"UPDATE {table} SET metadata=jsonb_set(metadata,'{{user_id}}',to_jsonb('other'::text)) "
+                               "WHERE pack_id='copy' AND metadata ? 'user_id' RETURNING node_id")
+                changed.extend(rows)
+            else:
+                from opencrab.stores.sqlite_vec_store import replace_vector_metadata
+
+                conn = e.vec._conn
+                rows = conn.execute(f"SELECT node_id,metadata FROM {table} WHERE pack_id='copy'").fetchall()
+                for key, raw in rows:
+                    meta = json.loads(raw)
+                    if "user_id" in meta:
+                        meta["user_id"] = "other"
+                        assert replace_vector_metadata(conn, table, key, "copy", json.dumps(meta))
+                        changed.append(key)
+                conn.commit()
+
+        result = importer.import_pack(e.cfg, path, "copy", new_ids=True, apply=True, progress=change)
+        assert len(changed) == 1
+        assert result["status"] == "partial" and result["error"] == "verification_failed"
+        assert "copy" not in read_scope(e.sql, e.principal)
 
 
 def test_fork_rules(tmp_path, monkeypatch):
