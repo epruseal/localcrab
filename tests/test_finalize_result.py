@@ -159,13 +159,14 @@ def test_finalize_skips_empty_delete_units(single):
 
 
 @pytest.mark.parametrize("elapsed, outer, pauses", [
-    (0.5, False, [1, 2]),
-    (0.25, False, [2]),
-    (0.125, False, []),
-    (0.5, True, []),
+    ((0.5, 0.5, 0.5), False, [1, 2]),
+    ((0.25, 0.25, 0.25), False, [2]),
+    ((0.5, 0.125, 0.125), False, [1]),
+    ((0.125, 0.125, 0.125), False, []),
+    ((0.5, 0.5, 0.5), True, []),
 ])
 def test_finalize_yields_between_units(env, monkeypatch, elapsed, outer, pauses):
-    """잠금을 쥔 시간을 모은다. 다음 단위가 있고 잠금을 놓았을 때만 쉰다."""
+    """잠금을 쥔 시간을 모은다. 다음 단위가 있고 잠금을 놓았을 때만 쉬고, 쉬면 처음부터 다시 모은다."""
     live = _live(env)
     now = 0.0
     deleted = 0
@@ -174,7 +175,7 @@ def test_finalize_yields_between_units(env, monkeypatch, elapsed, outer, pauses)
 
     def timed_delete(*args, **kwargs):
         nonlocal now, deleted
-        now += elapsed
+        now += elapsed[deleted]
         deleted += 1
         return delete(*args, **kwargs)
 
