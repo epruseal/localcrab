@@ -56,6 +56,11 @@ _LONGEST_LINE = 40
 
 # A name like "QX1400R". "50kg" and "24V" are quantities, so a letter comes first.
 _MODEL = re.compile(r"_*[a-z][a-z_]*[0-9][a-z0-9_]*")
+# #1370: in "100 m2" the last word is a unit. The bolt size "M3" looks the same, so it gives no line either.
+_AREA_OR_VOLUME = re.compile(r"(?:[mck]?m|ft|in|yd)[23]")
+# "CO₂" and "CO²" are the name "CO2". A small digit after another digit ("KT4425²", "CO₂¹") is a footnote mark.
+# Only the names use this: "제3조²" has such a mark after the number.
+_SMALL_DIGITS = re.compile(r"(?<=[a-z])(?:[₀-₉]+|[⁰¹²³⁴-⁹]+)")
 
 # ("조", "99", "5") for 제99조의5. The last one is "" without a branch number.
 Number = tuple[str, str, str]
@@ -164,7 +169,9 @@ def missing(question: str, texts: Iterable[str], names: Iterable[str] = ()) -> l
         wanted = {written: numbers for written, numbers in wanted.items() if held.isdisjoint(numbers)}
         if left:
             lowered = text.lower()
-            left = {name: pattern for name, pattern in left.items() if not pattern.search(lowered)}
+            # The text as it is counts too: in "KT4425R²" the digit is a footnote mark.
+            plain = _SMALL_DIGITS.sub(lambda run: unicodedata.normalize("NFKC", run[0]), lowered)
+            left = {name: pattern for name, pattern in left.items() if not (pattern.search(lowered) or pattern.search(plain))}
     return [*wanted, *left]
 
 
@@ -226,8 +233,8 @@ def of_other_laws(question: str, results: Iterable[Iterable[str]]) -> list[str]:
 
 
 def model_names(question: str, absent: Collection[str]) -> list[str]:
-    """The names with a letter and then a digit among ``absent``, as the question writes them (#1302)."""
+    """The names with a letter and then a digit among ``absent``, as the question writes them (#1302). A unit is no name."""
     found: dict[str, str] = {}
     for word in re.findall(r"[A-Za-z0-9_]+", question):
         found.setdefault(word.lower(), word)
-    return [found[name] for name in found if name in absent and _MODEL.fullmatch(name)]
+    return [found[name] for name in found if name in absent and _MODEL.fullmatch(name) and not _AREA_OR_VOLUME.fullmatch(name)]
