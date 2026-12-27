@@ -44,59 +44,53 @@ logger = logging.getLogger(__name__)
                 "spaces": {
                     "type": "array",
                     "items": {"type": "string", "enum": list(SPACES)},
-                    "description": "Optional list of spaces to filter results and related nodes.",
+                    "description": "Filter results and related nodes.",
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Maximum number of results (default 10).",
+                    "description": "Result limit.",
                     "default": 10,
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": (
-                        "Position inside the window of the first `limit` results (default 0). Keep "
-                        "the same limit for the next page."
-                    ),
+                    "description": "Position within limit. Keep limit fixed across pages.",
                     "default": 0,
                 },
                 "use_bm25": {
                     "type": "boolean",
-                    "description": "Include BM25 keyword results (default true).",
+                    "description": "Include BM25 results.",
                     "default": True,
                 },
                 "use_fts": {
                     "type": "boolean",
-                    "description": "Include FTS5 doc-body keyword results when the doc store supports it (default true).",
+                    "description": "Search document text with FTS5 if available.",
                     "default": True,
                 },
                 "use_rerank": {
                     "type": "boolean",
-                    "description": "Rerank by RRF, BM25 and similarity (default true).",
+                    "description": "Rerank by RRF, BM25 and similarity.",
                     "default": True,
                 },
                 "pack_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Restrict retrieval to one or more pack_ids. Wins over auto_pack.",
+                    "description": "Filter by pack IDs. Overrides auto_pack.",
                 },
                 "pack_family": {
                     # null is the same as omission (#585).
                     "type": ["string", "null"],
-                    "description": (
-                        "One value for a family of packs: the pack with this id and ids that "
-                        "start with it plus '-', '.' or '_'."
-                    ),
+                    "description": "Match this ID and IDs starting with it plus '-', '.' or '_'. Omit the separator.",
                 },
                 "auto_pack": {
                     "type": "boolean",
-                    "description": "Also search the best-fitting pack and mix its results in. On by default when no pack is named; false is faster.",
+                    "description": "Mix in results from the best pack. On by default without a pack filter.",
                     "default": AUTO_PACK_DEFAULT,
                 },
                 "include_unpackaged": {
                     "type": "boolean",
-                    "description": "IGNORED (#147). Only packs that you can read are searched.",
+                    "description": "IGNORED. Only readable packs qualify.",
                     "default": False,
                 },
                 "include_pack_provenance": {
@@ -106,7 +100,7 @@ logger = logging.getLogger(__name__)
                 },
                 "include_canonical_ids": {
                     "type": "boolean",
-                    "description": "Look up each result in the graph and attach its canonical ids.",
+                    "description": "Attach canonical graph IDs.",
                     "default": True,
                 },
                 "valid_at": {
@@ -219,6 +213,10 @@ logger = logging.getLogger(__name__)
         "answers time arguments with version_read_unavailable. (#810)"
     ),
     argument_details={
+        "use_bm25": "Include BM25 keyword results by default.",
+        "use_fts": "Include FTS5 keyword results from document bodies by default when the store supports FTS5.",
+        "use_rerank": "Rerank by RRF, BM25 and similarity by default.",
+        "pack_ids": "Restrict retrieval to one or more pack IDs. This filter overrides auto_pack.",
         "spaces": (
             "Optional list of spaces to filter results. The relation search also stays inside "
             "these spaces (#52): to see relations between two spaces, give both."

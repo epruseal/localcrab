@@ -17,7 +17,7 @@ a drop-in replacement for capability checks.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Protocol, runtime_checkable
 
 from opencrab.common.graph_identity import (
@@ -384,6 +384,12 @@ class GraphStoreExtended(Protocol):
     Both backends implement every member. ``test_graph_protocol_contract.py``
     checks that on real instances.
     """
+
+    def get_edges_with_endpoints(
+        self, keys: Iterable[tuple[str, str, str]], *, read_only: bool = False,
+    ) -> tuple[dict[tuple[str, str, str], tuple[str, str, dict[str, Any]]], dict[str, tuple[str, dict[str, Any]]]]:
+        """Read edges and their nodes in one query. Both modes require the current schema."""
+        ...
 
     def get_node_by_id(self, node_id: str) -> dict[str, Any] | None:
         """Type-agnostic node lookup by id alone; None if not found.

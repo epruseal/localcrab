@@ -272,6 +272,35 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 이미 있는 엣지를 다시 쓰는 것은 세지 않는다. 선언의 모양과 최소 개수는 [적재 계약](./pack-contract-layer.md#관계의-요구-1093)에 있다.
 
+## 엣지의 속성 변경 (#1179)
+
+`ontology_update_edge(from_id, relation, to_id, set, unset)`와 REST `PATCH /api/edges`는 같은 인자를 받는다.
+다음 요청은 저장된 엣지에 방법과 근거를 적고 임시 메모를 지운다.
+
+```json
+{
+  "from_id": "valve",
+  "relation": "raises",
+  "to_id": "flow",
+  "set": {"method": "experiment", "evidence_ids": ["trial"]},
+  "unset": ["draft_note"]
+}
+```
+
+- 출발 id, 관계, 도착 id가 엣지 하나를 정한다. 공간과 팩은 저장된 행에서 읽는다. 없는 엣지를 만들지 않는다.
+- `set`은 이름마다 값을 통째로 추가하거나 바꾼다. `null`도 값이다. `unset`은 나열한 이름만 지운다.
+  둘 중 하나는 비어 있지 않아야 한다. 같은 이름을 양쪽에 적을 수 없다.
+  `pack_id`, `pack`, 소유자와 작성자 정보, 엣지 키와 유형, 그래프 예약 속성은 바꿀 수 없다.
+- 인과 관계가 아닌 엣지도 고칠 수 있다. 예를 들어 `confidence`나 `evidence_refs`만 채울 수 있다.
+  인과 관계의 방법이나 근거가 여전히 빠져 있으면 `warnings`가 알린다.
+- 영수증의 `changed`는 실제 바뀐 이름과 이전 값을 담는다. 새 이름의 이전 값은 `null`이다.
+  값이 같거나 지울 이름이 없어서 바뀐 것이 없으면 `unchanged`가 참이고 `changed`는 빈 객체다.
+  이때는 저장, 감사, 과금을 생략한다.
+- REST는 엣지나 어느 한 끝점이 없거나 읽히지 않으면 404, 읽기만 가능한 팩이면 403을 준다.
+  잘못된 입력은 422다. 저장된 엣지와 끝점의 유형이나 공간이 맞지 않아도 422다. 이때는 `packs audit`으로 확인한다.
+  서버가 읽은 뒤 엣지가 바뀌거나 사라지면 409다. 다시 읽고 변경할 내용을 정한다.
+- 파일이 원본인 팩은 다음 증분 적재가 파일의 값으로 되돌린다. 변경을 유지하려면 파일도 고친다.
+
 ## 주장의 상태 (#1090)
 
 `Claim` 노드의 `status`는 넷이다. 상태가 없으면 `candidate`다. 저장된 주장의 상태는 다음 입구로만 바꾼다. 셋이 같은
@@ -312,7 +341,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 `raises`, `influences`처럼 하나가 다른 하나를 바꾼다는 뜻의 관계에는 엣지 속성 `method`와 `evidence_ids`를 적는다. 관계의 목록과
 값의 뜻은 `ontology_manifest`에 관계 이름을 주면 나온다. 빠져도 저장하며, 쓰기의 답에 `warnings`가 온다.
 
-- `ontology_add_edge`로 쓸 때 함께 적는다. 같은 엣지를 속성을 더해 다시 쓰면 거부된다.
+- 처음에는 `ontology_add_edge`로 함께 적는다. 빠뜨렸으면 `ontology_update_edge`로 추가한다.
+  `ontology_add_edge`로 같은 엣지에 다른 속성을 보내면 거부된다.
 - `ontology_list_edges`는 빠진 엣지에 `basis_missing`(빠진 속성 이름의 목록)을 싣는다. 없으면 빠진 것이 없거나 인과를 뜻하지
   않는 관계다.
 - `ontology_lever_simulate`의 항목에는 엣지가 적은 `method`와 `evidence_ids`가 있고, 빠졌으면 `basis_missing`이 있다. 빠진 예측이

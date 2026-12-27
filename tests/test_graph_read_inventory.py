@@ -139,7 +139,7 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
         "direct", "every row of one node_id (legacy homonym diagnosis)",
     ),
     ("opencrab/stores/_sql_graph_base.py", "get_edges_with_endpoints"): (
-        "direct", "the edge keys of the loader input and their end nodes (#1078)",
+        "direct", "적재나 속성 변경 요청이 지정한 엣지와 두 끝점만 읽는다(#1078, #1179).",
     ),
     ("opencrab/stores/_sql_graph_base.py", "related_nodes"): (
         "direct", "edges of one end node; the maximum check of the edge write drops revision nodes (#1093)",

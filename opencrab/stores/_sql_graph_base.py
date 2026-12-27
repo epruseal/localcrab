@@ -4654,14 +4654,14 @@ class _SqlGraphStoreBase(abc.ABC):
         return results
 
     def get_edges_with_endpoints(
-        self, keys: Iterable[tuple[str, str, str]]
+        self, keys: Iterable[tuple[str, str, str]], *, read_only: bool = False,
     ) -> tuple[dict[tuple[str, str, str], tuple[str, str, dict[str, Any]]], dict[str, tuple[str, dict[str, Any]]]]:
         """키 ``(from_id, relation, to_id)``의 엣지와 양 끝점 노드를 질의 하나로 읽는다(#1078).
 
         엣지는 키마다 ``(from_type, to_type, properties)``, 노드는 id마다 ``(node_type, properties)``다. 없는 행과
         읽을 수 없는 행(손상된 속성, 유효하지 않은 유형 이름)은 싣지 않는다. 둘을 가려야 하면 단건 조회를 쓴다.
-        질의가 하나라 엣지와 노드가 같은 시점의 것이다. 쓰기와 같은 트랜잭션에서 읽으므로 쓸 수 없는 그래프에서는
-        쓰기처럼 예외다.
+        적재기는 쓰기 트랜잭션에서 읽는다. 팩을 찾는 첫 조회는 read_only로 읽는다.
+        두 경우 모두 옛 복합 키 스키마는 키마다 한 행을 보장하지 못하므로 조회 전에 거부한다.
         """
         self._require_write_available()
         keys = list(dict.fromkeys(keys))
@@ -4672,13 +4672,14 @@ class _SqlGraphStoreBase(abc.ABC):
             rows.append(f"(:f{i}, :r{i}, :t{i})")
             params.update(zip((f"f{i}", f"r{i}", f"t{i}"), key, strict=True))
         # SQLite의 CROSS JOIN은 순서를 고정한다. 키마다 기본 키로 찾는다.
-        found = self._run_mutation_tx(lambda tx: tx.fetchall(
+        sql = (
             f"WITH k(f, r, t) AS (VALUES {', '.join(rows)})"
             " SELECT e.from_id, e.relation, e.to_id, e.from_type, e.to_type, e.properties"
             f" FROM k CROSS JOIN {self._table('graph_edges')} e"
             " WHERE e.from_id = k.f AND e.relation = k.r AND e.to_id = k.t"
             " UNION ALL SELECT n.node_id, NULL, n.space_id, n.node_type, NULL, n.properties"
-            f" FROM {self._table('graph_nodes')} n WHERE n.node_id IN (SELECT f FROM k UNION SELECT t FROM k)", params))
+            f" FROM {self._table('graph_nodes')} n WHERE n.node_id IN (SELECT f FROM k UNION SELECT t FROM k)")
+        found = self._fetch_all(sql, params) if read_only else self._run_mutation_tx(lambda tx: tx.fetchall(sql, params))
         edges, nodes = {}, {}
         for from_id, relation, to_id, from_type, to_type, raw in found:
             props, corrupted = decode_properties(raw)
