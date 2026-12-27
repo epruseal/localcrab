@@ -705,19 +705,30 @@ def _proven_source(
     return {"source_id": proof_source_id, "pack_id": pack_id, "source_digest": digest}, row
 
 
-def _add_provenance(
-    item: dict[str, Any],
-    doc_store: Any,
-    source_id: Any,
-    permitted_packs: PackScope,
-) -> dict[str, Any]:
-    """Attach non-public evidence to a source result without mutating it."""
-    proven = _source_provenance(
-        doc_store, source_id, item.get("text"), permitted_packs=permitted_packs
-    )
-    if proven is None:
-        return item
+def _with_row(
+    item: dict[str, Any], source_rows: _SourceRows, source_id: Any, permitted_packs: PackScope,
+    spaces: list[str] | None, renew: bool,
+) -> dict[str, Any] | None:
+    """The hit of a source row with its private proof, or None when the row left ``spaces`` (#1371).
+
+    The legs read the store at different times, and a write can be between them. With ``renew`` a hit
+    whose text is not the stored one any more gets the text and the metadata of the stored row, so all
+    legs tell one state. The rank is the one of the old text. The id of the result stays too: the graph
+    and the other legs use it already. Without a stored row the hit stays as it is, without a proof.
+    """
+    proven = _source_provenance(source_rows, source_id, item.get("text"), permitted_packs=permitted_packs)
     out = dict(item)
+    if proven is None:
+        stored = _proven_source(source_rows, source_id, permitted_packs) if renew and not is_revision(source_id) else None
+        if stored is None:
+            return item
+        proof, row = stored
+        if spaces and row["metadata"].get("space") not in spaces:
+            return None
+        old = item.get("metadata") or {}
+        proven = proof, row["metadata"]
+        out["text"] = row["text"]
+        out["metadata"] = {**row["metadata"], **({"node_id": old["node_id"]} if old.get("node_id") else {})}
     out[_PRIVATE_PROVENANCE], out[_ROW_METADATA] = proven
     return out
 
@@ -817,6 +828,28 @@ def _with_own_source(
     ):
         return parts
     return replace(parts, bodies=[(text, proof)], rows={(node_id, text): row_metadata}, node_metadata=metadata)
+
+
+def _with_current_node(
+    node_id: str, parts: _result_text.ResultParts, read_node: Callable[[], dict[str, Any] | None],
+) -> _result_text.ResultParts:
+    """``parts`` without an old text of a node whose source row has the same id (#1371).
+
+    The word search reads a node before the question has its vector, and a write can come before the
+    row is read. So a node whose text is not the one of the row is read once more. When the store still
+    has that text, the two are different things and both stay.
+    """
+    text = (parts.props or {}).get("text")
+    own = next((body for body, proof in parts.bodies if proof and proof["source_id"] == node_id), None)
+    if own is None or not isinstance(text, str) or text.strip() in ("", own.strip()):
+        return parts
+    now = read_node()
+    if now is not None and now.get("text") == text:
+        return parts
+    props = dict(parts.props or {}) if now is None else dict(now)
+    if now is None or str(now.get("text") or "").strip() != own.strip():
+        props.pop("text", None)
+    return replace(parts, props=props)
 
 
 def _tag_fold_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2098,33 +2131,32 @@ class HybridQuery:
         if targets.failed:
             warnings.append("source references: lookup failed, using source ids for the affected rows")
 
+        # #1371: an ordinary row has no history, but a question about a time keeps what the legs found.
+        renew = version is None or not version.given
         if vector_hits:
-            vector_items = [r.to_dict() for r in vector_hits]
-            for result, item in zip(vector_hits, vector_items):
-                item[_ROW_ID] = result.source_id
-                proven = _source_provenance(
-                    source_rows,
-                    result.source_id,
-                    result.text,
-                    permitted_packs=proof_packs,
-                )
+            vector_items = []
+            for result in vector_hits:
+                item = {**result.to_dict(), _ROW_ID: result.source_id}
                 node_row = _result_text.is_node_document(result.source_id, result.metadata)
-                source_space = None if proven is None else proven[1].get("space")
-                if node_row and spaces and source_space and source_space not in spaces:
-                    # The index text of the node is also the text of a source that the question leaves out (#1249).
-                    proven = None
-                if proven is not None:
-                    item[_PRIVATE_PROVENANCE], item[_ROW_METADATA] = proven
-                elif node_row:
-                    item[_NODE_DOCUMENT] = True
-            result_lists.append(_tag_fold_bodies(vector_items))
+                # The index text of a node is never the text of a source with its id (#1249).
+                found = _with_row(item, source_rows, result.source_id, proof_packs, spaces, renew and not node_row)
+                source_space = (found or {}).get(_ROW_METADATA, {}).get("space")
+                if node_row and (
+                    found is None or _PRIVATE_PROVENANCE not in found
+                    # That text can also be the one of a source that the question leaves out.
+                    or (spaces and source_space and source_space not in spaces)
+                ):
+                    found = {**item, _NODE_DOCUMENT: True}
+                vector_items.append(found)
+            vector_hits = [result for result, item in zip(vector_hits, vector_items) if item is not None]
+            result_lists.append(_tag_fold_bodies([item for item in vector_items if item is not None]))
 
         if bm25_hits:
             result_lists.append(bm25_hits)
         if fts_hits:
             fts_hits = [
-                _add_provenance(hit, source_rows, hit.get("source_id"), proof_packs)
-                for hit in fts_hits
+                found for hit in fts_hits
+                if (found := _with_row(hit, source_rows, hit.get("source_id"), proof_packs, spaces, renew)) is not None
             ]
             result_lists.append(_tag_fold_bodies(fts_hits))
         warnings += word_warnings
@@ -2313,6 +2345,8 @@ class HybridQuery:
                         node_id, parts, metadata, read_node, source_rows, proof_packs,
                         spaces=None if revision else spaces, revision=revision,
                     )
+                if not revision and (version is None or not version.given):
+                    parts = _with_current_node(node_id, parts, read_node)
                 if not ranking:
                     metadata = parts.visible_metadata(metadata, QUERY_FIELD_CHAR_LIMIT)
                 # #1068: the ranking text of a node is not for a reader.
