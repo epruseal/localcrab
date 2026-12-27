@@ -145,7 +145,7 @@ class _Vectors:
         from opencrab.auth import current_principal
 
         self._builder = builder
-        self._graph, _, self._sql, self._vector = stores
+        self._graph, self._docs, self._sql, self._vector = stores
         self._principal, self._pack_id, self._lock = current_principal(), pack_id, lock
         self._pack = _pack_identities(self._sql, [pack_id])
         self._texts: dict[str, str] = {}
@@ -191,8 +191,8 @@ class _Vectors:
                             if old and _vault_node(old, node["node_type"], node_id, node["properties"]["workspace_id"]):
                                 self.digests[node_id] = digest
                     self._texts[node_id] = planned_node(
-                        self._graph, self._principal, self._pack_id, node,
-                        replaces=self.digests.get(node_id) is not None)[0]
+                        self._graph, self._principal, self._pack_id, node, docs=self._docs, vector=self._vector,
+                        replaces=self.digests.get(node_id) is not None, check_vector_hold=False)[0]
             except (ValueError, NodeIdentityConflict):
                 continue  # 쓰기도 여기서 이 항목을 멈추고, 까닭을 적는다.
             if source is not None:

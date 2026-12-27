@@ -411,7 +411,7 @@ def test_the_other_refusals_of_a_visibility_change_stay(single):
     assert _publish(single, single.env.pack_id, "unknown").status_code == 422
 
 
-@pytest.mark.parametrize("which", ["docs", "vec"])
+@pytest.mark.parametrize("which", ["graph", "docs", "vec"])
 @pytest.mark.parametrize("default_pack", [True, False])
 def test_nul_text_stops_before_embedding_and_writes(five, monkeypatch, which, default_pack):
     """벡터만 PostgreSQL이어도 본문을 쓰기 전에 거부한다."""
@@ -439,3 +439,20 @@ def test_nul_properties_are_input_errors(five, monkeypatch, path):
     assert response.status_code == 422, response.text
     assert "properties" in response.json()["detail"] and "U+0000" in response.json()["detail"]
     assert five.tables() == before
+
+
+@pytest.mark.parametrize(("path", "store"), [("/api/nodes", "vec"), ("/api/nodes", "docs"), ("/api/edges", "graph")])
+@pytest.mark.parametrize("existing", [False, True])
+def test_nul_precedes_default_pack_and_embedding(five, monkeypatch, path, store, existing):
+    """끝점이 없어도 속성 오류를 먼저 알린다. 기본 팩도 만들지 않는다."""
+    monkeypatch.setattr(getattr(five, store), "refuses_nul", True, raising=False)
+    embedded = []
+    monkeypatch.setattr(five.vec, "_ef", lambda texts: embedded.extend(texts) or _embed(texts))
+    before = five.tables()
+    body = _rest_body(path, [{"private\x00": "secret"}])
+    if existing:
+        body["pack_id"] = five.env.pack_id
+    response = five.client.post(path, json=body)
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": NUL_REFUSED.replace("metadata", "properties")}
+    assert five.tables() == before and not embedded

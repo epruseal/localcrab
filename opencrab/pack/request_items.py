@@ -125,6 +125,7 @@ class NothingToStoreError(ValueError):
 
 def admit_package(
     package: Any, nodes: dict[int, str], edges: dict[int, str], *, principal: Any, reason: Callable[[Exception], str],
+    graph: Any, docs: Any, vector: Any,
 ) -> Callable[[str], None]:
     """승격 묶음의 ``resolve_write_pack(admit=...)``다. 저장할 항목이 없으면 기본 팩을 만들지 않게 한다(#1169).
 
@@ -134,12 +135,13 @@ def admit_package(
     from opencrab.pack.write_gate import reject_boundary_identity
 
     def check_node(item: Any, pack_id: str) -> None:
-        refuse_new_node(item.space, item.node_type, item.node_id, item.properties, principal=principal, pack_id=pack_id)
+        refuse_new_node(item.space, item.node_type, item.node_id, item.properties, principal=principal, pack_id=pack_id,
+                        graph=graph, docs=docs, vector=vector)
 
     def check_edge(item: Any, pack_id: str) -> None:
         reject_boundary_identity({"properties": item.properties})
         refuse_new_edge(item.from_space, item.from_id, item.relation, item.to_space, item.properties,
-                        principal=principal, pack_id=pack_id)
+                        principal=principal, pack_id=pack_id, graph=graph)
 
     def admit(pack_id: str) -> None:
         found: list[dict[int, str]] = []

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from opencrab.common.graph_identity import GraphPropertyValidationError
+
 # The deepest nesting that a request may have (#1010). The outer object of the request is
 # level 1. A response that repeats the value must stay under the limit of pydantic (255),
 # and the stores and the digests walk the value recursively.
@@ -30,11 +32,22 @@ def nested_deeper_than(value: Any, limit: int) -> bool:
 def has_nul(value: Any) -> bool:
     """True when a string or a key in ``value`` has U+0000. PostgreSQL cannot store one."""
     stack = [value]
+    seen: set[int] = set()
     while stack:
         item = stack.pop()
+        if isinstance(item, (dict, list, tuple)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
         if isinstance(item, str) and "\x00" in item:
             return True
         if isinstance(item, dict):
             stack.extend(item)
         stack.extend(_children(item))
     return False
+
+
+def reject_nul(name: str, value: Any, *stores: Any) -> None:
+    """Reject U+0000 if any destination cannot store it."""
+    if any(getattr(store, "refuses_nul", None) is True for store in stores) and has_nul(value):
+        raise GraphPropertyValidationError(f"{name} must not contain U+0000: PostgreSQL cannot store it")

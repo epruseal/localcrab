@@ -34,6 +34,7 @@ from opencrab.common.graph_identity import (
     normalize_edge_properties,
     prepare_node,
 )
+from opencrab.common.json_walk import reject_nul
 from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, canonicalize_pack_alias
 from opencrab.common.timefmt import now_iso
 from opencrab.grammar import causal
@@ -231,11 +232,13 @@ def validate_node_input(
 
 def refuse_new_node(
     space: str, node_type: str, node_id: str, properties: dict[str, Any] | None, *, principal: Any, pack_id: str,
+    graph: Any, docs: Any, vector: Any,
 ) -> None:
     """새 팩에 쓰는 클라이언트의 노드를 ``add_node``가 저장소를 읽지 않고 거부할 것이면 그 예외를 낸다(#1169).
 
     ``resolve_write_pack``의 ``admit``이 기본 팩을 만들기 전에 부른다.
     """
+    reject_nul("properties", properties, graph, docs, vector)
     reject_reserved(node_id)
     props = validate_node_input(
         properties, space=space, node_type=node_type, principal=principal, pack_id=pack_id, origin="client")
@@ -262,9 +265,10 @@ def refuse_absent_promoted(graph: Any, node_type: str, node_id: str, props: dict
 
 def refuse_new_edge(
     from_space: str, from_id: str, relation: str, to_space: str, properties: dict[str, Any] | None,
-    *, principal: Any, pack_id: str,
+    *, principal: Any, pack_id: str, graph: Any,
 ) -> None:
     """``refuse_new_node``의 엣지 쪽이다. 끝점이 있는지는 보지 않는다."""
+    reject_nul("properties", properties, graph)
     validate_edge(from_space, to_space, relation).raise_if_invalid()
     reject_reserved(from_id)
     _stamped_edge_properties(properties, principal=principal, pack_id=pack_id, origin="client")
@@ -506,6 +510,7 @@ class OntologyBuilder:
             anchor_node_id,
         )
 
+        reject_nul("properties", properties, self._graph, self._docs, self._vec)
         # The gate, in this order and no other (#148). Stamping must run
         # BEFORE canonicalize_pack_alias: that helper rewrites pack tags in
         # place, so a stamp running after it can no longer see what the caller
@@ -607,9 +612,6 @@ class OntologyBuilder:
             raise identity_rejection("node", node_id, reason)
 
         embeds = write_vector and not _atomic_inner and self._vec is not None and self._vec.available
-        if embeds and getattr(self._graph, "refuses_nul", None) is True:
-            # 임베딩 실패가 PostgreSQL의 입력 거부를 가리지 않게 한다.
-            self._graph.stored_form(props)
         if embeds and _expected_current_digest is None and (
             conflict := node_write_conflict(self._graph, node_type, node_id, props, space)
         ):
@@ -1001,6 +1003,7 @@ class OntologyBuilder:
         item = {"node_id": node_id, "node_type": node.node_type, "space": node.space}
         props, changed = property_patch.apply_patch(
             "node", item, node.properties, values, remove, self._graph.stored_form)
+        reject_nul("properties", props, self._graph, self._docs, self._vec)
         if changed and LEGACY_PACK_ALIAS_KEY in props:
             changed[LEGACY_PACK_ALIAS_KEY] = props.pop(LEGACY_PACK_ALIAS_KEY)
         if changed and "node_type" in props:
@@ -1149,6 +1152,7 @@ class OntologyBuilder:
 
         values = {} if set is None else set
         remove = [] if unset is None else unset
+        reject_nul("properties", values, self._graph)
         property_patch.check_patch(values, remove, property_patch.EDGE_FIELDS)
         key = (from_id, relation, to_id)
         if any(text_problem(part) or not part for part in key):
@@ -1290,6 +1294,7 @@ class OntologyBuilder:
             (``RelationLimitError``). With ``warn`` the edge is stored and the
             result has ``warnings``.
         """
+        reject_nul("properties", properties, self._graph)
         edge_result = validate_edge(from_space, to_space, relation)
         edge_result.raise_if_invalid()
         # 예약 id에서 나가는 엣지는 판본 쓰기만 쓴다. 도착이 예약 id인 엣지는 막지 않는다(#808 계약 9.3절).

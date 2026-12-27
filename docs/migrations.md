@@ -758,8 +758,8 @@ opencrab status
 | 본문의 키나 값에 고립 서러게이트가 있다 | 422. 예전에는 자리에 따라 저장되거나 500이었다 | 짝이 없는 서러게이트를 빼거나 U+FFFD로 바꾼다 |
 | `POST /api/ingest`의 `metadata`에 `NaN`이나 `Infinity`가 있다 | 422 | 그 값을 빼거나 `null`이나 문자열로 바꾼다 |
 | 본문이 100단계보다 깊이 중첩됐다 | 422. JSON 해석기가 읽지 못할 만큼 깊으면 400이다. 예전에는 원문과 엣지가 950단계 근처까지 200이었다. 노드는 250단계 근처까지 200이었고, 그보다 깊으면 저장한 뒤 500이었다 | 속성을 얕게 바꾸거나 깊은 값을 JSON 문자열로 넣는다 |
-| 문서나 벡터 저장소가 PostgreSQL이고 `POST /api/ingest`의 `text`나 `metadata`에 NUL(U+0000)이 있다 | 422 | NUL을 뺀다 |
-| 그래프가 PostgreSQL이고 노드나 엣지의 `properties`에 NUL이 있다 | 422 | NUL을 뺀다 |
+| 그래프, 문서, 벡터 중 하나라도 PostgreSQL이고 `POST /api/ingest`의 `text`나 `metadata`(제목 포함)에 NUL(U+0000)이 있다 | 422 | NUL을 뺀다 |
+| 노드를 만들거나 고칠 때 속성에 NUL이 있다. 그래프, 문서, 벡터 중 하나라도 PostgreSQL이면 거부한다. 엣지는 그래프가 PostgreSQL일 때만 거부한다 | 422 | NUL을 뺀다 |
 | `POST /api/nodes`의 `properties.space`가 노드의 `space`와 다르다(#1169). `null`과 빈 글도 다른 값이다 | 422. `detail`이 이름을 알린다. 예전에는 그래프가 노드의 공간으로 덮고 문서와 벡터의 글에는 보낸 값이 남았다 | 그 속성을 빼거나 다른 이름으로 적는다 |
 | `POST /api/ingest`의 `metadata.source_id`가 원문의 id와 다르거나 `metadata.space`가 공간의 이름이 아니다(#1169) | 422. 사용량 한도에 닿았어도 429가 아니라 422다 | 출처는 `metadata.provenance.source_ref`에 적는다. 공간은 이름을 고치거나 뺀다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#그래프가-쓰는-속성-이름-1169)에 있다 |
 | `POST /api/edges`에 적은 공간이 끝점 노드의 실제 공간과 다르다(#1103) | 422. `detail`이 노드의 실제 공간을 알린다. 두 id가 바뀐 것 같으면 그것도 알린다 | 실제 공간으로 고쳐 보낸다. 전에 저장된 틀린 엣지를 같은 내용으로 다시 보내도 422다. 저장된 틀린 엣지는 `opencrab packs audit`의 `edge_not_in_grammar`로 찾는다 |
@@ -847,7 +847,8 @@ opencrab status
 이런 행을 한꺼번에 고치는 도구는 없다. 아래 변화는 그 팩을 증분 적재할 때 한 번 반영되고 두 번째 적재에서는 없다. 엣지는 `load_edges(..., replace_changed=True)`로 적재한다. 이 인자가 없으면 값이 달라진 엣지가 바뀌지 않고 신원 충돌로 요약에 나온다. 이미 있는 팩을 지우지 않고 전체 적재하면 값이 달라진 행이 신원 충돌로 거부된다. 판본으로 옮길 팩은 먼저 증분 적재를 한다. 그러지 않으면 계획이 `preserved_row_changed`, `preserved_edge_changed`, `preserved_edge_missing`이나 `ordinary_addition`을 낸다.
 
 - 노드의 속성 `space`가 노드의 공간과 다르면 그 값을 저장하지 않고 요약이 건수를 알린다(#1169). 전에 문서와 벡터에 남은 값은 같은 파일의 증분 적재로 바뀌지 않는다. `packs audit`의 `property_space_differs`로 찾고, 그 노드의 다른 속성을 바꿔 증분 적재한다. 전량 적재는 그래프의 값이 같은 노드의 문서와 벡터를 다시 쓰므로 같은 파일로도 바뀐다.
-- 엣지 속성의 목록이 목록으로 저장된다(#1108). 전에는 파이썬 표기의 글(`"['a', 'b']"`)이었다. `null`은 노드와 같이 빈 글이다. 전에는 `"None"`이었다. PostgreSQL에서도 큰 실수와 `-0.0`을 그대로 보낼 수 있다. 노드와 엣지 속성의 NUL은 PostgreSQL에서 거부한다. 적재기는 이 행을 `skip`으로 센다.
+- 엣지 속성의 목록이 목록으로 저장된다(#1108). 전에는 파이썬 표기의 글(`"['a', 'b']"`)이었다. `null`은 노드와 같이 빈 글이다. 전에는 `"None"`이었다. PostgreSQL에서도 큰 실수와 `-0.0`을 그대로 보낼 수 있다.
+- 적재기가 속성을 바꾼 뒤에도 U+0000이 남아 있고 받을 저장소 중 하나라도 PostgreSQL이면 그 행을 `skip`으로 센다. 노드는 그래프, 문서, 벡터를 보고 엣지는 그래프만 본다. 객체를 JSON 글로 바꾸면 그 안의 U+0000은 `\u0000`으로 저장된다.
 - 노드와 엣지 속성의 객체와 객체가 든 목록은 JSON 글로 저장된다(#1108). 전에는 파이썬 표기의 글이라 JSON으로 읽을 수 없었다. 이런 값이 있는 노드는 다시 임베딩한다.
 - 전에 건너뛰던 엣지가 저장된다(#1114). `evidence`에서 `resource`로 가는 `LINKS_TO`와 `HAS_ATTACHMENT`는 `cites`이고 속성 `kind`가 `link`나 `attachment`다. 같은 두 노드에 두 라벨이 있으면 둘째 행은 신원 충돌로 요약에 나온다. `opencrab.pack.build`의 빌더는 같은 엣지의 둘째 호출을 알리지 않고 뺀다. 둘 다 남기려면 `CITES` 한 행에 `kind`를 `["attachment", "link"]`로 적는다. `policy`에서 `evidence`로 가는 `SUPPORTED_BY`는 `supports`, `claim`에서 `concept`으로 가는 `ABOUT`은 `describes`, `lever`에서 `outcome`으로 가는 `INFLUENCES`는 `affects`다. `community`에서 `resource`로 가는 `HAS_SESSION`은 `clusters`, `SUMMARIZES`는 `summarizes`다.
 - 세 라벨은 저장되는 관계 이름이 바뀐다(#1114). `concept` 사이의 `DEPENDS_ON`은 `related_to`에서 `depends_on`으로, `policy`에서 `evidence`로 가는 `SUPPORTS`는 `cites`에서 `supports`로, `lever`에서 `outcome`으로 가는 `AFFECTS`는 `optimizes`에서 `affects`로 바뀐다. 옛 이름의 엣지는 증분 적재의 마감이 그래프에서 지운다. 엣지 등록부(`ontology_edges`)의 옛 행은 지금까지처럼 남는다. 마감하지 않으면 두 이름이 함께 남는다. 이 라벨의 행이 저장되지 않으면 옛 엣지가 남고, 그 행은 요약에 나온다. 속성에 옛 관계 이름을 `relation`으로 적은 행과, 같은 두 노드에 `SUPPORTED_BY`나 `INFLUENCES`가 먼저 저장된 행이 그렇다. 앞의 것은 파일에서 그 속성을 지우고, 뒤의 것은 두 행을 하나로 합친 뒤 다시 적재한다.

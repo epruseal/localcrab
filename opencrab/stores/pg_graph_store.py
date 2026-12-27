@@ -35,11 +35,10 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.common.graph_identity import (
-    GraphPropertyValidationError,
     GraphSchemaMigrationRequired,
     _validate_json,
 )
-from opencrab.common.json_walk import has_nul
+from opencrab.common.json_walk import reject_nul
 from opencrab.observability.db_errors import safe_error_text
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._pg_data_dir import pack_write
@@ -117,10 +116,8 @@ class PGGraphStore(_SqlGraphStoreBase):
     @staticmethod
     def stored_form(properties: dict[str, Any]) -> dict[str, Any]:
         _validate_json(properties)
-        stored = _jsonb_value(properties)
-        if has_nul(stored):
-            raise GraphPropertyValidationError("properties must not contain U+0000: PostgreSQL cannot store it")
-        return stored
+        reject_nul("properties", properties, PGGraphStore)
+        return _jsonb_value(properties)
 
     def __init__(self, dsn_or_engine: Any, schema: str = "public", *, pg_uow: Any = None) -> None:
         if pg_uow is not None and pg_uow.active:

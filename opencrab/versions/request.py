@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from opencrab.common.json_walk import reject_nul
 from opencrab.versions import identity as vid
 from opencrab.versions.errors import VersionWriteError
 from opencrab.versions.timevalue import parse, zone
@@ -301,7 +302,7 @@ def _evidence(raw: Any, item: int) -> list[dict[str, Any]]:
     return out
 
 
-def parse_item(raw: Any, index: int, *, stored_form: _StoredForm | None = None) -> Item:
+def parse_item(raw: Any, index: int, *, stored_form: _StoredForm | None = None, stores: tuple[Any, ...] = ()) -> Item:
     if not isinstance(raw, dict):
         raise _bad("item must be an object", index)
     op = raw.get("op")
@@ -310,18 +311,31 @@ def parse_item(raw: Any, index: int, *, stored_form: _StoredForm | None = None) 
     _fields(raw, RECORD_FIELDS if op == "record" else RETRACT_FIELDS, "item", index)
     target = _fields(raw.get("target"), TARGET_FIELDS, "target", index)
     version = _fields(raw.get("version"), VERSION_FIELDS, "version", index)
+    try:
+        reject_nul("target.properties", target.get("properties"), *stores)
+        content = raw.get("content")
+        if isinstance(content, dict):
+            for name in ("body", "chunks", "properties"):
+                reject_nul(f"content.{name}", content.get(name), *stores)
+    except ValueError as exc:
+        raise _bad(str(exc), index) from exc
     axis_kind = target.get("axis_kind")
     if axis_kind is not None and axis_kind not in ("valid", "event"):
         raise _bad("target.axis_kind must be valid or event", index)
     space = _string(target.get("space"), "target.space", index)
     node_type = _string(target.get("node_type"), "target.node_type", index)
-    props = target.get("properties")
-    if props is not None and not isinstance(props, dict):
+    properties = target.get("properties")
+    if properties is not None and not isinstance(properties, dict):
         raise _bad("target.properties must be an object", index)
     # 판본 쓰기가 만드는 논리 대상 노드에도 팩 이름 태그와 정체 키를 넣지 않는다(W-12).
-    reserved = RESERVED_PROPERTIES & set(props or {})
+    reserved = RESERVED_PROPERTIES & set(properties or {})
     if reserved:
         raise _bad("target.properties cannot set identity keys: " + ", ".join(sorted(reserved)), index)
+    if properties is not None and stored_form is not None:
+        try:
+            properties = stored_form(properties)
+        except (TypeError, ValueError) as exc:
+            raise _bad("target.properties must contain canonical JSON values", index) from exc
     source_key = _string(version.get("source_key"), "version.source_key", index)
     vid.check_length("source_key", source_key, vid.KEY_LIMIT, item=index)
     event = "event_key" in target or axis_kind == "event"
@@ -360,7 +374,7 @@ def parse_item(raw: Any, index: int, *, stored_form: _StoredForm | None = None) 
         raise VersionWriteError("version_identity_conflict", item=index, version_id=version_id,
                                 detail="version_id differs from the server-computed id")
     item = Item(index=index, op=op, axis_kind=axis_kind, event=event, logical_id=logical_id, space=space,
-                node_type=node_type, target_properties=dict(props) if props is not None else None,
+                node_type=node_type, target_properties=dict(properties) if properties is not None else None,
                 jurisdiction=jurisdiction, source_key=source_key, parallel_key=parallel,
                 version_key=version_key, unit_zone=unit_zone, version_id=version_id,
                 expected=_expected(raw.get("expected"), index))
@@ -390,7 +404,7 @@ def parse_item(raw: Any, index: int, *, stored_form: _StoredForm | None = None) 
     return item
 
 
-def parse_batch(raw: Any, *, stored_form: _StoredForm | None = None) -> Batch:
+def parse_batch(raw: Any, *, stored_form: _StoredForm | None = None, stores: tuple[Any, ...] = ()) -> Batch:
     """묶음을 검증한다. 기록 축 키는 다른 검사보다 먼저 거부한다(7.5절)."""
     if not isinstance(raw, dict):
         raise _bad("batch must be an object")
@@ -418,7 +432,7 @@ def parse_batch(raw: Any, *, stored_form: _StoredForm | None = None) -> Batch:
     items_raw = raw.get("items")
     if not isinstance(items_raw, list) or not items_raw:
         raise _bad("items must be a non-empty list")
-    items = [parse_item(entry, i, stored_form=stored_form) for i, entry in enumerate(items_raw)]
+    items = [parse_item(entry, i, stored_form=stored_form, stores=stores) for i, entry in enumerate(items_raw)]
     seen: dict[str, int] = {}
     for item in items:
         if item.version_id in seen:

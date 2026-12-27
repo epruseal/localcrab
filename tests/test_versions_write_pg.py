@@ -179,6 +179,8 @@ def test_causal_content_warning_on_postgres(db):
 
 def test_numeric_revision_replay(db):
     """노드와 엣지의 수가 저장된 표기로 돌아와도 같은 개정본이다."""
+    with pytest.raises(VersionWriteError, match="content.body must not contain U[+]0000"):
+        db.record(batch(law_item(body="a\x00")))
     db.record(batch(law_item("article")))
     item = law_item(edges=[{"relation": "cites", "to_id": "article", "properties": {"v": [-0.0, 1e23]}}])
     item["content"]["properties"]["v"] = [1e300, -0.0]

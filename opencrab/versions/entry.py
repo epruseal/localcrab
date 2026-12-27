@@ -132,7 +132,7 @@ def plan_versions(batch: Any, *, graph: Any, docs: Any, vector: Any, sql: Any, p
     from opencrab.versions.request import parse_batch
     from opencrab.versions.write import embedding_texts, require_installed
 
-    parsed = parse_batch(batch, stored_form=getattr(graph, "stored_form", None))
+    parsed = parse_batch(batch, stored_form=getattr(graph, "stored_form", None), stores=(graph, docs, vector))
     if parsed.dry_run or writable_pack(sql, principal, parsed.pack_id) is None:
         return None
     if not pg_delete.applies(graph):  # PostgreSQL은 세대를 읽을 때 설치를 확인한다.

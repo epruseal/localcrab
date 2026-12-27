@@ -49,7 +49,7 @@ from opencrab.common.graph_identity import (
     NodeIdentityConflict,
     prepare_node,
 )
-from opencrab.common.json_walk import has_nul
+from opencrab.common.json_walk import reject_nul
 from opencrab.common.pack_tags import canonicalize_pack_alias
 from opencrab.grammar.manifest import SPACES
 from opencrab.observability.db_errors import redacted_chain_text
@@ -205,13 +205,9 @@ def validate_source_input(
 
 def reject_source_nul(text: str, meta: Mapping[str, Any], *stores: Any) -> None:
     """Reject U+0000 before the first write if a destination cannot store it."""
-    if not any(getattr(store, "refuses_nul", None) is True for store in stores):
-        return
-    if has_nul(text):
-        raise ValueError("text must not contain U+0000: PostgreSQL cannot store it")
-    if has_nul(meta):
-        name = "metadata.title" if has_nul(meta.get("title")) else "metadata"
-        raise ValueError(f"{name} must not contain U+0000: PostgreSQL cannot store it")
+    reject_nul("text", text, *stores)
+    reject_nul("metadata.title", meta.get("title"), *stores)
+    reject_nul("metadata", meta, *stores)
 
 
 def source_write_confirmed(stores: Mapping[str, Any]) -> bool:
@@ -463,7 +459,7 @@ def write_source(
     # alone -- so writing someone else's id silently takes their row.
     meta = check_source(
         docs, vector, text=text, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
-        origin=origin, write_vector=write_vector,
+        origin=origin, write_vector=write_vector, graph=graph if write_graph else None,
     )
 
     required = [sql, graph, docs]
@@ -550,7 +546,7 @@ def write_source(
 def check_source(
     docs: Any, vector: Any, *, text: str, source_id: str, metadata: Mapping[str, Any] | None,
     principal: Any, pack_id: str, origin: Literal["client", "server"] = "client",
-    write_vector: bool = True,
+    write_vector: bool = True, graph: Any = None,
 ) -> dict[str, Any]:
     """임베딩하기 전에 원문을 거부하는 검사 셋이다. 저장할 메타데이터를 돌려준다."""
     reason = source_identity_conflict(docs, vector, source_id=source_id, pack_id=pack_id)
@@ -559,7 +555,7 @@ def check_source(
     meta = validate_source_input(
         metadata, source_id=source_id, principal=principal, pack_id=pack_id, origin=origin,
     )
-    reject_source_nul(text, meta, docs, vector if write_vector else None)
+    reject_source_nul(text, meta, graph, docs, vector if write_vector else None)
     return meta
 
 
@@ -747,7 +743,7 @@ def preflight_source_write(
       an existing node row.
     """
     meta = check_source(
-        docs, vector, text=text, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
+        docs, vector, graph=graph, text=text, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
     )
     rows = _existing_node_rows(graph, source_id)
     if _node_leg_skipped(source_id, rows):

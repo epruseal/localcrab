@@ -1085,3 +1085,45 @@ def test_pack_ownership_contract(env):
 
     with pytest.raises(PackNotFoundError):
         env.record(batch(law_item(), pack="no-such-pack"))
+
+
+@pytest.mark.parametrize("field", ["content.body", "content.chunks", "target.properties", "content.properties"])
+def test_nul_revision_reports_the_field_before_embedding(tmp_path, monkeypatch, field):
+    """계획과 쓰기가 같은 항목과 인자를 알린다."""
+    from opencrab.versions.entry import plan_versions
+
+    env = VersionEnv(tmp_path / "store", monkeypatch)
+    try:
+        monkeypatch.setattr(env.vec, "refuses_nul", True, raising=False)
+        monkeypatch.setattr(env.vec, "_ef", lambda _: pytest.fail("거부할 개정본을 임베딩했다"))
+        item = law_item()
+        section, name = field.split(".")
+        item[section][name] = {"body": "a\x00", "chunks": ["a\x00"], "properties": {"x\x00": 1}}[name]
+        data = batch(item)
+        before = env.counts()
+        for call in (lambda: plan_versions(data, graph=env.graph, docs=env.docs, vector=env.vec,
+                                           sql=env.sql, principal=env.principal), lambda: env.direct(data)):
+            with pytest.raises(VersionWriteError) as info:
+                call()
+            assert info.value.error == "invalid_request" and info.value.item == 0
+            assert info.value.detail == f"{field} must not contain U+0000: PostgreSQL cannot store it"
+            assert env.counts() == before
+    finally:
+        env.close()
+
+
+def test_target_declarations_compare_stored_numbers(tmp_path, monkeypatch):
+    """새 대상의 선언과 기존 대상의 경고를 같은 표기로 견준다."""
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    env = VersionEnv(tmp_path / "store", monkeypatch)
+    try:
+        a, b = law_item(**A), law_item(**B)
+        a["target"]["properties"]["x"] = 1e23
+        b["target"]["properties"]["x"] = 10**23
+        assert _err(env, batch(a, b)).error == "logical_target_mismatch"
+        monkeypatch.setattr(env.graph, "stored_form", PGGraphStore.stored_form)
+        assert not _rec(env, a, b).get("warnings")
+        assert not _rec(env, a).get("warnings")
+    finally:
+        env.close()

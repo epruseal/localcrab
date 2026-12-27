@@ -1741,11 +1741,13 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
   id가 생기므로 채워지지 않는다.
 - `metadata`에 JSON으로 저장할 수 없는 값(`NaN`, `Infinity`)이 있으면 422다. 첫 저장 전에 거부하므로 어느
   저장소의 행도 바뀌지 않는다.
-- 원문을 쓸 문서나 벡터 저장소가 PostgreSQL이면 `text`와 `metadata`의 키와 값에 있는 NUL(U+0000)을
-  첫 쓰기 전에 거부한다. 응답은 422다. 벡터만 PostgreSQL이어도 원문이 어느 저장소에도 남지 않는다.
-  PostgreSQL 그래프에서는 노드와 엣지의 `properties`에 있는 NUL도 422다. SQLite만 쓰면 NUL을 저장한다.
-  벡터만 PostgreSQL일 때 `POST /api/nodes`로 직접 보낸 속성은 이 검사를 거치지 않는다.
-  벡터 쓰기만 실패하면 응답은 200이고 `stores`가 실패를 알린다.
+- 원문을 받을 그래프, 문서, 벡터 저장소 중 하나라도 PostgreSQL이면 `text`와 `metadata`의 키와 값에 있는
+  NUL(U+0000)을 임베딩과 첫 쓰기 전에 거부한다. 제목도 검사한다. 노드를 만들거나 고칠 때는 같은 세 저장소를
+  기준으로 `properties` 전체를 검사한다. 엣지 속성은 그래프만 본다. REST는 422로 답한다.
+  벡터만 PostgreSQL이어도 같다. 포크에서 벡터를 쓰지 않고 원문만 복사할 때는 벡터 저장소를 보지 않는다.
+  SQLite만 쓰면 NUL을 저장한다.
+- PostgreSQL에 쓸 개정본에 NUL이 있으면 `/api/versions`는 400과 `invalid_request`로 답한다.
+  오류는 `content.body`, `content.chunks`, `content.properties`, `target.properties` 중 잘못된 인자를 알린다.
 - PostgreSQL 그래프는 속성의 수를 JSONB가 돌려주는 표기로 쓴다. 절댓값이 `1e16` 이상인 실수는 JSON의
   십진 표기에서 구한 정수로, `-0.0`은 `0.0`으로 쓴다. 개정본의 본문과 내용 지문에도 같은 규칙을 쓴다.
   SQLite의 지문과 저장된 행은 바꾸지 않는다.

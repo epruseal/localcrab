@@ -299,7 +299,7 @@ def seed(pack_id: str | None = None) -> int:
         ingest_ok = 0
         for text, source_id, meta in INGEST_TEXTS:
             plan = partial(
-                plan_source, docs=docs, vector=vector, sql=sql, principal=principal, pack_id=target_pack_id,
+                plan_source, graph=graph, docs=docs, vector=vector, sql=sql, principal=principal, pack_id=target_pack_id,
                 text=text, source_id=source_id, metadata=meta,
             )
             try:

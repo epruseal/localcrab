@@ -808,7 +808,7 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
         raise ValueError(f"unsupported channel: {channel!r}")
     if loader_build is not None and channel != "loader":
         raise ValueError("loader_build is only for the loader channel")
-    parsed = parse_batch(batch, stored_form=getattr(graph, "stored_form", None))
+    parsed = parse_batch(batch, stored_form=getattr(graph, "stored_form", None), stores=(graph, docs, vec))
     if migration is not None and (loader_build is None or parsed.dry_run):
         raise _unavailable("migration requires an approved loader build")
     from opencrab.versions import pg_delete

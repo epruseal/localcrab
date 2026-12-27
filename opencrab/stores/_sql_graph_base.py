@@ -2705,9 +2705,19 @@ class _SqlGraphStoreBase(abc.ABC):
         def body(tx: GraphTx) -> dict[str, Any] | NodeWriteReceipt:
             self._lock_graph_rows(tx, (node_id,))
             select_node = f"SELECT node_type, space_id, properties FROM {nodes} WHERE node_id=:nid"
-            row = tx.fetchone(select_node, {"nid": node_id})
+
+            def current_node() -> tuple[Any, str | None]:
+                row = tx.fetchone(select_node, {"nid": node_id})
+                if row is None:
+                    raise NodeIdentityConflict(f"stale node update: {node_id}")
+                current, digest = self._stored_node(node_id, row)
+                if digest != expected_current_digest:
+                    raise NodeIdentityConflict(f"stale node update: {node_id}")
+                return row, row[1] or current.get("space")
+
+            row, current_space = current_node()
             incident = []
-            if row is not None and (row[0] != new_type or row[1] != space_id):
+            if row[0] != new_type or (current_space and current_space != space_id):
                 incident = tx.fetchall(
                     f"SELECT from_id, relation, to_id, from_type, to_type, properties FROM {edges} WHERE from_id=:nid OR to_id=:nid",
                     {"nid": node_id},
@@ -2717,19 +2727,7 @@ class _SqlGraphStoreBase(abc.ABC):
                     (value for row in incident for value in (row[0], row[2])),
                     ((row[0], row[1], row[2]) for row in incident),
                 )
-                row = tx.fetchone(select_node, {"nid": node_id})
-            if row is None:
-                raise NodeIdentityConflict(f"stale node update: {node_id}")
-            current_props_raw, current_corrupted = decode_properties(row[2])
-            if current_corrupted:
-                raise GraphPropertyCorruptionError(f"node properties corrupted: {node_id}")
-            current_props = _merge_space(current_props_raw, row[1])
-            try:
-                current_digest = canonical_node_digest(row[0], row[1] or current_props.get("space"), current_props)
-            except (TypeError, ValueError):
-                current_digest = ""
-            if current_digest != expected_current_digest:
-                raise NodeIdentityConflict(f"stale node update: {node_id}")
+                row, _ = current_node()
             edge_updates: list[tuple[str, str, str, str, str, str]] = []
             for from_id, relation, to_id, from_type, to_type, raw_properties in incident:
                 try:

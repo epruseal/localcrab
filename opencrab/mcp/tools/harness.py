@@ -235,7 +235,8 @@ def harness_promotion_apply(
     if not 0 < len(promo.nodes) + len(promo.edges) == len(refused_nodes) + len(refused_edges):
         try:
             target_pack_id = resolve_write_pack(ctx["sql"], principal, pack_id, admit=admit_package(
-                promo, refused_nodes, refused_edges, principal=principal, reason=_refusal_text))
+                promo, refused_nodes, refused_edges, principal=principal, reason=_refusal_text,
+                graph=ctx.get("graph"), docs=ctx.get("docs"), vector=ctx.get("vector")))
         except NothingToStoreError as exc:
             bad_nodes, bad_edges = exc.nodes, exc.edges
 

@@ -667,3 +667,70 @@ def test_repeated_texts_keep_their_places():
         assert store.prepare_upsert_vectors(["bb", "a", "bb"]) == [[2.0], [1.0], [2.0]]
     assert calls == [["bb", "a"]]
     assert store.prepare_upsert_vectors(["a", "a"]) == [[1.0], [1.0]] and calls[-1] == ["a", "a"]
+
+
+@pytest.mark.parametrize("entry", ["node", "edge", "promotion", "pack"])
+def test_nul_refuses_only_the_bad_items(five, crabharness, monkeypatch, entry):
+    """거부한 항목을 임베딩하지 않는다. 승격도 기본 팩을 만들지 않는다."""
+    props = {"title": "제목", "extra": [{"private\x00": "secret"}]}
+    node = make_node(properties=props)
+    del node["pack_id"]
+    edge = dict(from_space="resource", from_id="n-1", relation="cites", to_space="resource", to_id="n-2",
+                properties=props)
+    if entry == "pack":
+        from opencrab.pack.lifecycle import ensure_anchor
+
+        ensure_anchor(five.sql, five.builder, five.graph, five.docs, five.vec, PACK, principal=five.principal)
+        five.embedder.calls.clear()
+    else:
+        five.rows("DELETE FROM packs")
+    monkeypatch.setattr(five.vec if entry == "node" else five.graph, "refuses_nul", True, raising=False)
+    before = five.rows("SELECT pack_id FROM packs")
+    reason = "properties must not contain U+0000: PostgreSQL cannot store it"
+    if entry == "pack":
+        out = five.mcp("pack_ingest", pack_id=PACK, nodes=[node, dict(node, node_type="Unknown")], edges=[edge])
+        assert out["status"] == "partial" and out["retryable"] is False and out["reject_codes"] == ["invalid_item"]
+        errors = out["node_errors"] + out["edge_errors"]
+        assert len(errors) == 3
+    elif entry == "promotion":
+        out = five.mcp("harness_promotion_apply", package={**_promotion(), "nodes": [node], "edges": [edge]})
+        errors = [e["error"] for e in out["errors"]]
+        assert len(errors) == 2
+    else:
+        out = five.mcp("ontology_add_" + entry, **(node if entry == "node" else edge))
+        assert out["valid"] is False
+        errors = [out["error"]]
+    assert all(reason in error and "private" not in error for error in errors), out
+    assert five.rows("SELECT pack_id FROM packs") == before and not five.embedder.calls
+    assert not five.node_ids() and not five.docs.get_node_docs_by_id("n-1") and five.vec.get_by_id("n-1") is None
+
+
+@pytest.mark.parametrize("as_node", [False, True])
+def test_vector_nul_does_not_cancel_other_pack_items(five, monkeypatch, as_node):
+    """같은 요청의 옳은 노드와 엣지는 저장한다."""
+    monkeypatch.setattr(five.vec, "refuses_nul", True, raising=False)
+    nodes = _promotion("n-1", "n-2")["nodes"]
+    edge = dict(from_space="resource", from_id="n-1", relation="cites", to_space="resource", to_id="n-2")
+    out = five.mcp("pack_ingest", pack_id="new-pack", create_if_missing=True, nodes=nodes, edges=[edge],
+                   text="private\x00", source_id="s1", text_as_node=as_node)
+    assert five.graph.get_nodes_by_id("dataset:new-pack")
+    assert out["status"] == "partial" and out["retryable"] is False
+    assert out["reject_codes"] == ["invalid_item" if as_node else "invalid_source_input"]
+    assert out["added_nodes"] == 2 and out["added_edges"] == 1
+    assert not five.graph.get_nodes_by_id("s1") and five.docs.get_source("s1") is None and five.vec.get_by_id("s1") is None
+    assert all("private" not in text for texts, _ in five.embedder.calls for text in texts)
+
+
+@pytest.mark.parametrize("kind", ["node", "edge"])
+def test_nul_patch_stops_before_embedding(five, monkeypatch, kind):
+    """노드 변경은 벡터 저장소도 본다. 엣지 변경은 그래프만 본다."""
+    edge = dict(from_space="resource", from_id="n-1", relation="cites", to_space="resource", to_id="n-2")
+    assert five.mcp("pack_ingest", pack_id=PACK, nodes=_promotion("n-1", "n-2")["nodes"], edges=[edge])["status"] == "ok"
+    five.embedder.calls.clear()
+    monkeypatch.setattr(five.vec if kind == "node" else five.graph, "refuses_nul", True, raising=False)
+    key = {"node_id": "n-1"} if kind == "node" else {k: edge[k] for k in ("from_id", "relation", "to_id")}
+    before = five.graph.get_node_digest("n-1"), five.graph.get_edge_digest("n-1", "cites", "n-2")
+    out = five.mcp("ontology_update_" + kind, **key, set={"title": "private\x00"})
+    assert out["error"] == "properties must not contain U+0000: PostgreSQL cannot store it"
+    assert not five.embedder.calls
+    assert before == (five.graph.get_node_digest("n-1"), five.graph.get_edge_digest("n-1", "cites", "n-2"))

@@ -917,7 +917,7 @@ def ingest_text(
         except HTTPException:
             return None  # the write refuses this request under the lock
         return plan_source(
-            docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal,
+            graph=ctx.graph, docs=ctx.docs, vector=ctx.vector, sql=ctx.sql, principal=auth.principal,
             pack_id=None, text=payload.text, source_id=source_id, metadata=metadata,
         )
 
@@ -1350,7 +1350,7 @@ def add_node(
             ctx.sql, auth.principal, payload.pack_id,
             admit=lambda new_pack_id: refuse_new_node(
                 payload.space, payload.node_type, payload.node_id, payload.properties,
-                principal=auth.principal, pack_id=new_pack_id),
+                principal=auth.principal, pack_id=new_pack_id, graph=ctx.graph, docs=ctx.docs, vector=ctx.vector),
         )
 
         def plan() -> WritePlan | None:
@@ -1548,7 +1548,7 @@ def add_edge(
             ctx.sql, auth.principal, payload.pack_id,
             admit=lambda new_pack_id: refuse_new_edge(
                 payload.from_space, payload.from_id, payload.relation, payload.to_space, payload.properties,
-                principal=auth.principal, pack_id=new_pack_id),
+                principal=auth.principal, pack_id=new_pack_id, graph=ctx.graph),
         )
         with principal_scope(auth.principal), write_lock():
             response = builder.add_edge(

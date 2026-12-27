@@ -169,18 +169,19 @@ def writable_pack(sql: Any, principal: Any, requested: str | None) -> str | None
 
 def planned_node(
     graph: Any, principal: Any, pack_id: str, node: Mapping[str, Any], *, origin: str = "client", replaces: bool = False,
-    docs: Any = None,
+    docs: Any = None, vector: Any = None, check_vector_hold: bool = True,
 ) -> tuple[str, str | None]:
     """``OntologyBuilder.add_node``가 이 노드로 임베딩할 글과 그래프가 저장할 지문이다.
 
     ``origin``은 ``add_node``에 넘길 값이다. ``replaces``는 증분 적재가 저장된 행을 읽고 바꾸는 쓰기다. 저장된
     내용과 달라도 거부되지 않는다.
 
-    ``docs``를 주면 같은 팩의 원문이 벡터를 가진 id의 글은 빈 글이다. 쓰기가 그 벡터를 쓰지 않는다(#1165).
+    같은 팩의 원문이 벡터를 가진 id의 글은 빈 글이다. 적재기가 원문 삭제에 대비할 때는 글을 낸다(#1165).
 
     빈 글은 임베딩하지 않는다. 지문은 같은 요청의 노드끼리 견줄 때 쓴다. 구하지 못하면 ``None``이다. 쓰기가 거부할 노드면 같은 형의 예외(``ValueError``, ``NodeIdentityConflict``)를 낸다.
     """
     from opencrab.common.graph_identity import prepare_node
+    from opencrab.common.json_walk import reject_nul
     from opencrab.ontology.bm25 import _node_text
     from opencrab.ontology.builder import (
         node_write_conflict,
@@ -190,6 +191,7 @@ def planned_node(
     )
     from opencrab.versions.owned import reject_reserved
 
+    reject_nul("properties", node.get("properties"), graph, docs, vector)
     space, node_type, node_id = node["space"], node["node_type"], node["node_id"]
     reject_reserved(node_id)
     props = validate_node_input(
@@ -207,18 +209,18 @@ def planned_node(
     except ValueError:
         digest = None
     text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
-    return text if text.strip() and not vector_hold(docs, node_id, pack_id) else "", digest
+    return text if text.strip() and (not check_vector_hold or not vector_hold(docs, node_id, pack_id)) else "", digest
 
 
 def node_texts(
-    graph: Any, principal: Any, pack_id: str, nodes: Iterable[Mapping[str, Any]], *, docs: Any = None
+    graph: Any, principal: Any, pack_id: str, nodes: Iterable[Mapping[str, Any]], *, docs: Any = None, vector: Any = None,
 ) -> Iterator[list[str]]:
     """노드마다 임베딩할 글을 하나씩 낸다. 쓰기가 거부할 노드는 건너뛴다."""
     from opencrab.common.graph_identity import NodeIdentityConflict
 
     for node in nodes:
         try:
-            text, _ = planned_node(graph, principal, pack_id, node, docs=docs)
+            text, _ = planned_node(graph, principal, pack_id, node, docs=docs, vector=vector)
         except (ValueError, NodeIdentityConflict):
             continue
         if text:
@@ -226,12 +228,12 @@ def node_texts(
 
 
 def anchor_texts(
-    graph: Any, principal: Any, pack_id: str, properties: Mapping[str, Any], *, docs: Any = None
+    graph: Any, principal: Any, pack_id: str, properties: Mapping[str, Any], *, docs: Any = None, vector: Any = None,
 ) -> Iterator[list[str]]:
     """팩의 앵커 노드로 임베딩할 글."""
     return node_texts(graph, principal, pack_id, [{
         "space": "resource", "node_type": "Dataset", "node_id": anchor_node_id(pack_id), "properties": properties,
-    }], docs=docs)
+    }], docs=docs, vector=vector)
 
 
 def plan_nodes(
@@ -242,7 +244,8 @@ def plan_nodes(
     target = writable_pack(sql, principal, pack_id)
     if target is None:
         return None
-    return WritePlan(vector, node_texts(graph, principal, target, nodes, docs=docs), read_generation(sql, target))
+    groups = node_texts(graph, principal, target, nodes, docs=docs, vector=vector)
+    return WritePlan(vector, groups, read_generation(sql, target))
 
 
 def plan_node_update(
@@ -269,7 +272,7 @@ def plan_claim_status(builder: Any, *, vector: Any, sql: Any, node_id: str, stat
 
 
 def plan_source(
-    *, docs: Any, vector: Any, sql: Any, principal: Any, pack_id: str | None,
+    *, graph: Any, docs: Any, vector: Any, sql: Any, principal: Any, pack_id: str | None,
     text: str, source_id: str, metadata: Mapping[str, Any] | None, anchor_builder: Any = None,
 ) -> WritePlan | None:
     """원문 쓰기의 계획. 쓰기가 임베딩하기 전에 거부하는 요청은 임베딩하지 않는다.
@@ -288,7 +291,7 @@ def plan_source(
         if anchor_builder:
             yield from lost_anchor_texts(sql, anchor_builder, target)
         check_source(
-            docs, vector, text=text, source_id=source_id, metadata=metadata, principal=principal, pack_id=target,
+            docs, vector, graph=graph, text=text, source_id=source_id, metadata=metadata, principal=principal, pack_id=target,
         )
         yield [text]
 

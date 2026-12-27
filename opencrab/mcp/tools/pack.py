@@ -26,6 +26,7 @@ from opencrab.common.graph_identity import (
     GraphReadCapabilityUnavailable,
     NodeIdentityConflict,
 )
+from opencrab.common.json_walk import reject_nul
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
 from opencrab.grammar.validator import GrammarValidationError
@@ -428,7 +429,7 @@ def _content_texts(
             props = dict(item.get("properties") or {})
             apply_pack_tag(props, pack_id)
             node = {**item, "properties": props}
-            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
+            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"], vector=ctx.get("vector"))
         except (GrammarValidationError, ClaimStatusError):
             refused.add(item["node_id"])
             continue
@@ -470,7 +471,7 @@ def _content_texts(
             "properties": slot_props if slot == source_id else {**slot_props, "source_id": source_id},
         }
         try:
-            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
+            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"], vector=ctx.get("vector"))
         except NodeIdentityConflict:
             return None
         return made if planned.get(slot, digest) == digest else None  # 같은 요청의 노드가 먼저 이 id를 쓴다.
@@ -839,6 +840,7 @@ def _ingest_into_pack(
             continue
         item_space, item_node_type, item_node_id = item["space"], item["node_type"], item["node_id"]
         try:
+            reject_nul("properties", item.get("properties"), ctx.get("graph"), ctx.get("docs"), ctx.get("vector"))
             # Grammar validation BEFORE the probes, not just inside
             # builder.add_node afterwards: no store sees a node_type that the
             # whitelist did not accept. validate_node reads no store, so
@@ -936,6 +938,7 @@ def _ingest_into_pack(
         item_from_space, item_from_id, item_relation = item["from_space"], item["from_id"], item["relation"]
         item_to_space, item_to_id = item["to_space"], item["to_id"]
         try:
+            reject_nul("properties", item.get("properties"), ctx.get("graph"))
             # Same ordering rule as the node loop above: `relation` must clear
             # the whitelist before any store sees it.
             try:
@@ -2375,7 +2378,8 @@ def _creation_plan(
 
     embeddings.expect("pack", pack_id)
     anchor = anchor_texts(
-        ctx["graph"], principal, pack_id, anchor_properties(pack_id, title, description), docs=ctx["docs"])
+        ctx["graph"], principal, pack_id, anchor_properties(pack_id, title, description),
+        docs=ctx["docs"], vector=ctx["vector"])
     groups = chain(anchor, _content_texts(ctx, principal, pack_id, **content))
     if not resumed:
         return WritePlan(ctx["vector"], groups)

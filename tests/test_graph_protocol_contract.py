@@ -753,3 +753,30 @@ def test_jsonb_validation_precedes_conversion():
     assert canonical_json_bytes(PGGraphStore.stored_form(plain)) == canonical_json_bytes(plain)
     sent = {"n": [1e23, -0.0]}
     assert canonical_json_bytes(PGGraphStore.stored_form(sent)) == canonical_json_bytes({"n": [10**23, 0.0]})
+
+
+@pytest.mark.parametrize("space", [None, "concept"])
+def test_old_space_column_does_not_block_property_changes(tmp_path, space):
+    """열이 비면 속성의 공간을 본다. 둘 다 비면 유형이 달라질 때만 엣지를 본다."""
+    import sqlite3
+
+    from opencrab.common.graph_identity import NodeIdentityConflict
+
+    graph = _make_local(tmp_path)
+    try:
+        props = {"pack_id": "mine"}
+        graph.upsert_node("Topic", "topic", props, space)
+        graph.upsert_node("Document", "doc", {"pack_id": "other"}, "resource")
+        graph.upsert_edge("Document", "doc", "mentions", "Topic", "topic", {"pack_id": "other"})
+        with sqlite3.connect(tmp_path / "graph.db") as conn:
+            conn.execute("UPDATE graph_nodes SET space_id=NULL WHERE node_id='topic'")
+        digest = graph.get_node_digest("topic")
+        with pytest.raises(NodeIdentityConflict, match="another pack"):
+            graph.update_node("topic", digest, "Entity", props, "concept")
+        if space:
+            with pytest.raises(NodeIdentityConflict, match="another pack"):
+                graph.update_node("topic", digest, "Topic", props, "evidence")
+        graph.update_node("topic", digest, "Topic", {**props, "v": 1}, "concept")
+        assert graph.get_node("Topic", "topic")["v"] == 1
+    finally:
+        graph.close()

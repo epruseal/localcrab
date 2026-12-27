@@ -131,10 +131,12 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 
 `create_if_missing=true`로 팩을 만든 `pack_ingest` 호출도 같은 적재 경로를 거치므로 이 표를 그대로 따른다(#584). 그 호출이 싣는 `anchor_errors`는 앵커의 선택 저장소 실패를 알릴 뿐이며 `status`, `retryable`, `reject_codes`를 바꾸지 않는다.
 
+U+0000은 그 항목의 임베딩과 쓰기 전에 거부한다. 다른 항목은 저장한다. 원문만 거부하면 `partial`과 `retryable: false`로 답한다. 새 팩의 등록과 앵커도 남는다.
+
 | 경로 | 오류 | 분류 | 코드 |
 |---|---|---|---|
 | 노드 루프, 엣지 루프, 텍스트(두 분기) | 저장소를 읽지 않는 모양 검사가 거부했거나 그래프가 스스로 쓰는 속성 이름을 적음(아래 "항목의 모양") | 최종 | `invalid_item` |
-| 노드와 엣지, 텍스트를 노드로 쓰는 경로 | PostgreSQL이 받지 못하는 U+0000이 `properties`, `text` 또는 `title`에 있음. 오류가 인자를 알린다 | 최종 | `invalid_item` |
+| 노드와 엣지, 텍스트를 노드로 쓰는 경로 | 받을 저장소 중 하나라도 PostgreSQL이고 `properties`, `text`, `metadata`(제목 포함)에 U+0000이 있다. 노드와 원문은 그래프, 문서, 벡터를 보고 엣지는 그래프만 본다. 오류가 인자를 알린다 | 최종 | `invalid_item` |
 | 노드 루프 | 노드 id가 판본 예약 접두사(`vrev:`, `evt:`, `ver:`)를 씀(#808 W-07) | 최종 | `reserved_id` |
 | 노드 루프 | 소유권 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
 | 노드 루프 | 그래프가 노드 식별 충돌로 거부. 이 팩의 노드면 `ontology_add_node`와 같은 문장이 다른 속성의 이름을 알린다(#1170) | 최종 | `node_identity_conflict` |
@@ -158,7 +160,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 | 파생 TextUnit | 파생 id의 소유권 probe가 타 팩 귀속을 확인, 또는 마지막으로 시도한 파생 id가 식별 충돌. `#text`가 소유권 probe를 통과한 다른 노드나 다른 본문을 담고 있으면 마지막 파생 id는 본문 digest id다. 단, digest id가 id 길이 예산을 넘으면 digest id는 시도하지 않고 `#text` 충돌을 이 코드로 보고한다(아래 "이어진 세션의 본문" 절) | 최종 | `derived_id_conflict` |
 | 파생 TextUnit | probe 확인 불능, 저장 실패, 그 밖의 예외 | 재시도 | |
 | legacy 텍스트(`text_as_node` false) | 소스 probe나 노드 쓰기가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
-| legacy 텍스트 | 입력 검사에서 `metadata`를 거부하거나 PostgreSQL에 보낼 `text`, `metadata`(제목 포함)에 U+0000이 있음 | 최종 | `invalid_source_input` |
+| legacy 텍스트 | 입력 검사에서 `metadata`를 거부한다. 그래프, 문서, 벡터 중 하나라도 PostgreSQL이면 `text`와 `metadata`(제목 포함)의 U+0000도 거부한다 | 최종 | `invalid_source_input` |
 | legacy 텍스트 | 어느 저장소에도 원문이 저장되지 않음(#928. `source_id`가 길어 노드를 만들지 않고 문서와 벡터 저장소도 없음) | 재시도 | |
 | legacy 텍스트 | 노드 식별 충돌이고 그 id에 TextUnit이 아닌 노드가 있음 | 최종 | `node_identity_conflict` |
 | legacy 텍스트 | 그 밖의 노드 식별 충돌(원문의 TextUnit을 바꾸는 동안의 경쟁이거나 노드를 읽지 못함), 입력 확인 뒤의 `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |
@@ -229,7 +231,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 - 속성 `space`는 `null`과 빈 글도 거부한다. 전에는 그래프가 노드의 공간으로 덮고, 문서와 벡터의 글에는 받은 값이 남았다.
 - `ontology_get_node`가 준 `properties`에는 `node_type`이 있다. `ontology_add_node`로 다시 보낼 때는 그 이름을 뺀다. `ontology_update_node`에는 바꿀 속성만 보낸다.
 - 팩 파일의 노드는 속성 `space`가 다른 글이나 `null`이어도 거부하지 않는다. 적재기가 그 값을 빼고 요약이 건수를 알린다([규칙](pack-contract-layer.md#요약이-알리는-것-1168)). 객체와 객체가 든 목록은 적재기가 JSON 글로 바꾸므로 글처럼 뺀다. 숫자, 참거짓, 원시값의 목록인 `space`와 다른 이름은 파일에서도 거부한다.
-- 모양이나 문법만으로 거부되는 노드와 엣지는 기본 팩을 만들지 않는다. `ontology_add_node`, `ontology_add_edge`, `/api/nodes`, `/api/edges`와, 모든 항목이 그렇게 거부된 `harness_promotion_apply`와 `crabharness promotion-apply`가 그렇다. 저장소를 읽어야 아는 거부(없는 끝점 등)는 전처럼 기본 팩을 만든 뒤에 난다.
+- 모양, 문법 또는 저장소가 받지 못하는 U+0000 때문에 거부되는 노드와 엣지는 기본 팩을 만들지 않는다. `ontology_add_node`, `ontology_add_edge`, `/api/nodes`, `/api/edges`와, 모든 항목이 그렇게 거부된 `harness_promotion_apply`와 `crabharness promotion-apply`가 그렇다. 저장소를 읽어야 아는 거부(없는 끝점 등)는 전처럼 기본 팩을 만든 뒤에 난다.
 
 REST `/api/ingest`의 `metadata`에는 이름 둘의 규칙이 있다. 어긋나면 422이고 아무것도 쓰지 않는다. 사용량 한도보다 먼저 본다.
 
