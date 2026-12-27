@@ -84,6 +84,7 @@ from typing import Any
 
 from opencrab.auth import Principal
 from opencrab.common.pack_tags import canonicalize_pack_alias, strip_retired_keys
+from opencrab.common.provenance import WRITER_NAMES
 from opencrab.grammar import causal
 from opencrab.grammar.validator import validate_edge, validate_node
 from opencrab.observability.error_origin import type_or_action
@@ -347,7 +348,7 @@ def _h4_scan(obj: dict[str, Any], mapping_keys: set[str], src_pack: str, *, chec
     hits: list[str] = []
     for key in REFERENCE_KEYS:
         value = obj.get(key)
-        if not isinstance(value, str):
+        if not isinstance(value, str) or (key == "source" and value in WRITER_NAMES):
             continue
         if value in mapping_keys:
             hits.append(f"{key}={value!r} (unremapped source-space id)")
@@ -987,8 +988,10 @@ def _fork_pack_inner(
     surviving_node_ids: set[str] = set()
     src_anchor_seen = 0
     seen_node_types: dict[str, str] = {}
-    # #1232: a copied version target keeps the shape of its old id, and so do the texts beside it.
+    # #1232: a tool makes ids for texts only. A copied version target keeps the shape of its old id.
+    # A text beside such a node keeps it too, so that the two stay a pair.
     kept_roots = {None, *(own_text_root(old, src_pack_id) for old in (vcol.targets if vcol is not None else ()))}
+    kept_roots |= {own_text_root(_node_id(row) or "", src_pack_id) for row in nodes if row.get("labels") != ["TextUnit"]}
 
     def made_by_tool(content_id: str) -> bool:
         """Did a tool make this id from the id of the source pack?"""
@@ -2053,9 +2056,14 @@ def _fork_pack_inner(
                     pass
 
         def title_text(old_id: str, old_props: dict[str, Any], props: dict[str, Any]) -> None:
-            """``pack_create`` gave its text the title of the pack. The copy gets the title of the copy (#1232)."""
-            if old_id in own_texts and old_props.get("source") == "pack_create" and "title" in props:
-                props["title"] = fork_title
+            """``pack_create`` gave its text the title of the pack. The copy gets the title of the copy (#1232).
+
+            The name of the tool stays, also when a pack or a node has the same name. The next fork reads it.
+            """
+            if old_id in own_texts and (writer := old_props.get("source")) in WRITER_NAMES:
+                props["source"] = writer
+                if writer == "pack_create" and "title" in props:
+                    props["title"] = fork_title
 
         # step 14: nodes.
         for old_id in surviving_node_ids if tier2_failure is None else ():
@@ -2066,7 +2074,7 @@ def _fork_pack_inner(
             title_text(old_id, record["props"], props)
             node_type = seen_node_types[old_id]
             if node_type == "TextUnit":
-                remap_text_source(old_id, new_id, record["props"].get("source_id"), props)
+                remap_text_source(old_id, new_id, record["props"].get("source_id"), props, mapping)
             receipt = builder.add_node(
                 space=props.get("space"), node_type=node_type, node_id=new_id,
                 properties=props, pack_id=dst, origin="server", fork_copy=True,

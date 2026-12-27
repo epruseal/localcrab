@@ -38,7 +38,7 @@ from opencrab.pack import delete_rows
 from opencrab.pack.fork_remap import ids_before_forks, own_tails_before_forks
 from opencrab.pack.gates.relations import RequirementCount
 from opencrab.pack.load import _json_string_present
-from opencrab.pack.ownership import PACK_ID_BUDGET, anchor_node_id
+from opencrab.pack.ownership import PACK_ID_COLUMN_LIMIT, anchor_node_id
 from opencrab.schemas.loader import installed_types
 from opencrab.stores._graph_common import _valid_space, decode_properties
 from opencrab.stores._sql_dialect import SQLITE, json_valid_expr
@@ -147,7 +147,7 @@ def text_differs(node_id: str, vector: str, source: str | None) -> bool:
     for tail in own_tails_before_forks(node_id):
         pack_id, found, rest = vector.partition(_node_text({"node_id": tail, "node_type": "TextUnit"}))
         # 팩 id에는 쌍점이 없다. 있으면 다른 글의 본문에 이 id가 나온 것이다.
-        if found and 0 < len(pack_id) <= PACK_ID_BUDGET and ":" not in pack_id and (not rest or rest[0] == " "):
+        if found and 0 < len(pack_id) <= PACK_ID_COLUMN_LIMIT and ":" not in pack_id and (not rest or rest[0] == " "):
             return False
     return True
 

@@ -119,12 +119,50 @@ def test_the_title_follows_the_writer_that_the_source_pack_names(dep):  # noqa: 
     """id나 새 팩 id가 도구의 이름과 같으면 참조를 바꾼 뒤의 ``source``로는 가릴 수 없다."""
     _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, text=TEXT, nodes=[_node("pack_create")])
     _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="open", title="자료")
-    [title] = [props["title"] for key, props in _rows(dep, "open")[0].items() if OWN.fullmatch(key)]
-    assert title == "자료"
-    _sent(dep, "pack_create", pack_id="pack_ingest", title=TITLE)
-    _sent(dep, "pack_ingest", pack_id="pack_ingest", text=TEXT, title="내 글")
-    _sent(dep, "pack_fork", pack_id="pack_ingest", new_pack_id="pack_create", title="자료")
-    assert {props["title"] for props in _rows(dep, "pack_create")[0].values()} == {"내 글"}
+    _sent(dep, "pack_fork", pack_id="open", new_pack_id="open2", title="둘")
+    for pack_id, title in (("open", "자료"), ("open2", "둘")):
+        [text] = [props for props in _rows(dep, pack_id)[0].values() if "text" in props]
+        assert (text["title"], text["source"]) == (title, "pack_create")
+
+
+@pytest.mark.parametrize("tool", ["pack_create", "pack_ingest"])
+def test_a_pack_with_the_name_of_a_tool(dep, tool):  # noqa: F811
+    """원본의 팩 id가 ``source``의 도구 이름과 같다. 사본의 사본에서도 누가 쓴 글인지 안다."""
+    more = {"text": TEXT, "text_as_node": False}
+    other = "pack_ingest" if tool == "pack_create" else "pack_create"
+    _sent(dep, "pack_create", pack_id=tool, title=TITLE, **(more if tool == "pack_create" else {}))
+    if tool == "pack_ingest":
+        _sent(dep, "pack_ingest", pack_id=tool, title="내 글", **more)
+    for source, pack_id, title in ((tool, other, "하나"), (other, "open", "둘")):
+        _sent(dep, "pack_fork", pack_id=source, new_pack_id=pack_id, title=title)
+        shown = {(row["title"], row["source"]) for rows in _rows(dep, pack_id) for row in rows.values()}
+        assert shown == {(title if tool == "pack_create" else "내 글", tool)}
+
+
+def test_a_text_that_the_user_put_beside_a_copy(dep):  # noqa: F811
+    """접미사 뒤에 ``#text``를 붙인 id는 도구가 만들지 않는다. 출처의 노드는 바뀐 이름을 쓴다."""
+    _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, text=TEXT)
+    _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="middle", title="하나")
+    [source] = _rows(dep, "middle")[0]
+    beside = {"space": "evidence", "node_type": "TextUnit", "node_id": f"{source}#text",
+              "properties": {"text": "둘째", "source_id": source}}
+    _sent(dep, "pack_ingest", pack_id="middle", nodes=[beside])
+    _sent(dep, "pack_fork", pack_id="middle", new_pack_id="open", title="둘")
+    nodes, _sources, _vectors = _rows(dep, "open")
+    [copy] = [props["source_id"] for props in nodes.values() if props["text"] == "둘째"]
+    assert copy in nodes and copy.startswith("open:doc:")
+
+
+def test_a_node_of_another_type_keeps_its_id(dep):  # noqa: F811
+    mine = f"{SOURCE}:doc:{SALT}"
+    _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, nodes=[
+        _node(mine), {"space": "evidence", "node_type": "TextUnit", "node_id": f"{mine}#text",
+                      "properties": {"text": TEXT, "source_id": mine}}])
+    _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="open", title="자료")
+    nodes, _sources, _vectors = _rows(dep, "open")
+    [salt] = {key[-13:] for key in nodes}
+    assert set(nodes) == {f"{mine}{salt}", f"{mine}#text{salt}"}
+    assert nodes[f"{mine}#text{salt}"]["source_id"] == f"{mine}{salt}"
 
 
 @pytest.mark.parametrize("beside", [False, True])
@@ -278,6 +316,7 @@ def test_only_the_same_made_id_is_the_same_text(tail):
         return text_differs(node_id, _node_text({"node_id": text_id, "node_type": "TextUnit", "properties": {"text": TEXT}}), None)
 
     assert not differs(copy, made) and not differs(f"{copy}~{SALT}", f"{made}~{SALT}") and not differs(copy, copy)
+    assert not differs(copy, made.replace("my-old_pack", "a" * 240))  # 겹친 이름에 붙은 접미사까지의 길이다.
     others = (made.replace("9ab", "9ac"), f"{made}#text", made.replace("my-old_pack", ""), f"{'a' * 300}{made}", "my-old_pack",
               f"x:doc:{SALT[::-1]}")
     assert all(differs(copy, other) for other in others)

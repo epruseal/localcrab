@@ -252,7 +252,10 @@ def rename_own_texts(mapping: dict[str, str], ids: Iterable[str], *, salt: str, 
 
     원본에 ``dst_pack``으로 시작하는 같은 글의 id가 이미 있으면 두 글이 한 이름을 쓰게 된다. 그 id를 돌려준다.
     """
-    there = {root: node_id for node_id in mapping if (root := own_text_root(node_id, dst_pack)) is not None}
+    there = {
+        root: node_id for node_id in mapping for known in (node_id, text_id_source(node_id))
+        if known is not None and (root := own_text_root(known, dst_pack)) is not None
+    }
     for old in ids:
         if (taken := there.get(own_text_root(old, src_pack) or "")) is not None:
             return taken
@@ -335,14 +338,16 @@ def _remap_reference_keys(
     return new_props
 
 
-def remap_text_source(old_id: str, new_id: str, old_source: Any, props: dict[str, Any]) -> None:
+def remap_text_source(
+    old_id: str, new_id: str, old_source: Any, props: dict[str, Any], mapping: Mapping[str, str],
+) -> None:
     """파생 id의 TextUnit이 가리키는 출처를 사본의 id로 바꾼다(#1184).
 
-    출처의 노드는 팩에 없을 수 있다. 문법이 거부한 노드의 본문이 그렇다. 그때는 매핑에 그 id가 없다.
+    출처의 노드는 팩에 없을 수 있다. 문법이 거부한 노드의 본문이 그렇다. 그때는 매핑에 그 id가 없다. 있으면 ``remap_props``가 이미 바꿨다.
     ``old_source``는 원본의 ``source_id``다. 이름이 우연히 같은 노드는 이 값이 다르므로 그대로 둔다.
     """
     source = text_id_source(old_id)
-    if source is not None and old_source == source:
+    if source is not None and old_source == source and source not in mapping:
         props["source_id"] = text_id_source(new_id)
 
 
