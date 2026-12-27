@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 from contextlib import closing
@@ -180,3 +181,60 @@ def test_a_link_to_a_note_of_another_pack_does_not_stop_the_other_links(folder) 
     assert [item["item"] for item in result["failed_items"]] == ["link:x.md-[related_to]->old"], result
     assert result["edge_write_failures"] == 0
     assert _links(folder) == {("x.md", "y.md"), ("y.md", "x.md")}
+
+
+def test_invalid_vault_root_exits_one(folder, monkeypatch, capsys):
+    from scripts.import_obsidian_vault import main
+
+    plain = folder.parent / "plain"
+    plain.write_text("파일", encoding="utf-8")
+    for value in (str(folder.parent / "absent"), str(plain), ""):
+        monkeypatch.setattr(sys, "argv", ["import", "--vault-root", value, "--local-data-dir", str(folder)])
+        with pytest.raises(SystemExit) as stopped:
+            main()
+        output = capsys.readouterr()
+        assert stopped.value.code == 1 and "--vault-root" in output.err and not output.out
+
+
+def test_cli_distinguishes_root_and_subfolder_errors(folder, monkeypatch, capsys):
+    from scripts.import_obsidian_vault import main
+
+    vault = _vault(folder, a="[[missing]]")
+    sub = vault / "sub"
+    sub.mkdir()
+    scan = os.scandir
+
+    def deny(path):
+        if path == str(blocked):
+            raise PermissionError(13, "denied", path)
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", deny)
+    monkeypatch.setattr(sys, "argv", ["import", "--vault-root", str(vault), "--local-data-dir", str(folder)])
+    blocked = vault
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 1 and "--vault-root" in capsys.readouterr().err
+    blocked = sub
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 3
+    out = json.loads(capsys.readouterr().out)
+    assert out["failed_notes"][0]["item"] == "folder:sub" and out["notes"] == out["skipped_links"] == 1
+    assert not _stubs(folder)
+
+
+def test_cli_counts_then_deletes_missing_notes(folder, monkeypatch, capsys):
+    from scripts.import_obsidian_vault import main
+
+    vault = _vault(folder, a="[[b]]", b="본문")
+    argv = ["import", "--vault-root", str(vault), "--local-data-dir", str(folder)]
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    capsys.readouterr()
+    (vault / "a.md").unlink()
+    main()
+    assert json.loads(capsys.readouterr().out)["notes_missing"] == 1 and _links(folder)
+    monkeypatch.setattr(sys, "argv", [*argv, "--prune"])
+    main()
+    assert json.loads(capsys.readouterr().out)["sources_deleted"] == 1 and not _links(folder)

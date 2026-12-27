@@ -134,7 +134,6 @@ hr.gold-line {
   z-index: 9999;
   animation: slideUp 0.2s ease;
 }
-.toast-success { background: #1d3a2a; color: #8ec07c; border: 1px solid #8ec07c; }
 .toast-error   { background: #3a1d1d; color: #fb4934; border: 1px solid #fb4934; }
 
 @keyframes slideUp {

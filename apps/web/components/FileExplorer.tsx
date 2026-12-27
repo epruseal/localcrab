@@ -24,19 +24,17 @@ interface Props {
   nodes: OcNode[]
   selectedId: string | null
   onNodeSelect: (id: string) => void
-  onIngestClick: () => void
   connected: boolean
   // Shows tokenInput (the live-edited value), not the debounced activeToken
   // -- #149 design 4.3.
   authToken: string
   onAuthTokenChange: (token: string) => void
-  // useTokenSession's storage write/delete-failure and dual-key-mismatch
-  // notice (design 4.2), surfaced here next to the token box.
+  // Show storage failures next to the token input.
   storageNotice: string | null
 }
 
 export default function FileExplorer({
-  nodes, selectedId, onNodeSelect, onIngestClick, connected, authToken, onAuthTokenChange, storageNotice,
+  nodes, selectedId, onNodeSelect, connected, authToken, onAuthTokenChange, storageNotice,
 }: Props) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ '03_Resources': true })
   const [showKey, setShowKey] = useState(false)
@@ -107,13 +105,6 @@ export default function FileExplorer({
             {storageNotice}
           </div>
         )}
-      </div>
-
-      {/* Ingest button */}
-      <div style={{ padding: '8px 14px', borderBottom: '1px solid rgba(248,197,55,0.12)' }}>
-        <button className="btn-gold" style={{ width: '100%', fontSize: 12 }} onClick={onIngestClick}>
-          + 인제스트
-        </button>
       </div>
 
       {/* File tree */}

@@ -44,11 +44,7 @@ export function useDataChannel(activeToken: string, hydrated: boolean) {
   const roundIdRef = useRef(0)
   const inFlightRoundRef = useRef<number | null>(null)
   const dataControllersRef = useRef<Set<AbortController>>(new Set())
-  // Separate from dataControllersRef: query/ingest/pack-visibility actions
-  // (#149 F1), not the polled data channel. Kept apart so a mutation
-  // success (notifyMutationSuccess) never aborts an in-flight *action* --
-  // only the epoch-raising paths (abortInFlight below) abort both sets
-  // together.
+  // Keep queries and visibility changes running when notifyMutationSuccess cancels a data request.
   const actionControllersRef = useRef<Set<AbortController>>(new Set())
   const healthInFlightRef = useRef(false)
 
@@ -73,7 +69,7 @@ export function useDataChannel(activeToken: string, hydrated: boolean) {
   }, [])
 
   // 401 judged (design 3.4's "401 판정" row, reused by both the bundle
-  // processor below and RightPanel's onUnauthorized for query/ingest).
+  // processor below and RightPanel's onUnauthorized for queries).
   // graphLoadedAt is deliberately left untouched here -- it is tied to
   // identity (activeToken), not to auth validity (design 3.2), so it is
   // only ever cleared by the activeToken-change effect below.
@@ -227,13 +223,7 @@ export function useDataChannel(activeToken: string, hydrated: boolean) {
     fetchData({ skipInFlightCheck: true })
   }, [fetchData])
 
-  // §3.5/F1: acquired by any action request (query, ingest, pack-visibility
-  // change) -- registers its controller in actionControllersRef (kept apart
-  // from the data channel's dataControllersRef, see the ref declaration
-  // above) and arms a REQUEST_TIMEOUT_MS abort timer. `release` clears the
-  // timer and removes the controller from the set; it is safe to call more
-  // than once (guarded by `released`) since both the success path and a
-  // `finally` block call it.
+  // Each query or visibility change gets its own timer. The caller releases it in finally.
   const acquireRequestController = useCallback((): { signal: AbortSignal; release: () => void } => {
     const ctl = new AbortController()
     actionControllersRef.current.add(ctl)
@@ -262,9 +252,7 @@ export function useDataChannel(activeToken: string, hydrated: boolean) {
       // Order matters: if the token changes in the window between the 401
       // response and this catch, markInvalid-first would let that stale 401
       // lock the NEW valid token as invalid with no natural recovery (§3.4).
-      // Same contract as RightPanel's handleQuery/handleIngest catch; the
-      // intended difference is that RightPanel consumes errors in-place
-      // (toast) while this hook rethrows so PackPanel owns row display.
+      // RightPanel shows query errors directly. Rethrow here so PackPanel can show errors on the affected row.
       if (myEpoch !== authEpochRef.current) return // identity moved on, discard like the success path
       if (err instanceof UnauthorizedError) markInvalid()
       throw err
@@ -311,7 +299,6 @@ export function useDataChannel(activeToken: string, hydrated: boolean) {
     graphLoadedAt,
     connected,
     refresh: fetchData,
-    notifyMutationSuccess,
     changePackVisibility,
     acquireRequestController,
     markInvalid,

@@ -96,7 +96,7 @@ def test_unknown_field_is_refused_by_name(api, path, body):
 
 
 def test_every_unknown_and_missing_field_is_named_and_no_value_returns(api):
-    """웹 적재 화면이 지금 보내는 모양(#217). 옛 응답은 본문 전체를 되돌려 주어 토큰이 실렸다."""
+    """옛 웹 화면의 요청(#217)을 거부할 때 응답에 토큰을 싣지 않는다."""
     body = {"source_type": "github", "access_token": TOKEN, "query": "q", "max_items": 25}
     response = api.post("/api/ingest", body)
     assert response.status_code == 422
