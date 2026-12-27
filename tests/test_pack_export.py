@@ -1005,6 +1005,9 @@ def test_delay_stop_change(monkeypatch, number, call, moment, waiting):
                     if waiting:
                         send(signal.SIGTERM)
         assert caught.type is stops[number] or waiting
+        if call < 3 or moment == "after":  # 되돌리는 호출이 끊긴 때만 처리기가 다음 신호까지 남는다.
+            assert signal.getsignal(signal.SIGTERM) is _terminate
+            assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
         for n, stop in stops.items():
             with pytest.raises(stop):
                 send(n)
