@@ -397,7 +397,7 @@ def _origins(rows, node=None, space="evidence", limit=4000):
     parts = ResultParts(from_node=node is not None, props=node, space=space)
     for row, body, found in rows:
         parts.bodies.append((body, None))
-        parts.origins[row, body] = found
+        parts.rows[row, body] = {"provenance": found}
     return origin("e", parts, node, "p", limit)
 
 
@@ -409,7 +409,8 @@ def test_the_shown_rows_give_the_origin():
     assert _origins([("r1", "글 하나", a), ("r2", "글 둘", {"source_ref": "C.pdf"})], node) is None
     assert _origins([("r1", "글 하나", a), ("r2", "글 둘", None)], node) is None
     # 다른 글에 들어 있어 따로 보이지 않는 글의 행은 보지 않는다.
-    assert _origins([("r1", "글 하나와 둘", a), ("r2", "글 하나", b)], node) == a
+    assert _origins([("r1", "글 하나, 둘", a), ("r2", "글 하나", b)], node) == a
+    assert _origins([("r1", "글 하나와 둘", a), ("r2", "글 하나", b)], node) == {"source_ref": "A.pdf"}
     assert _origins([("r1", "글 하나", None)], node) == {"source_ref": "B.pdf", "location": {"section": "B-2"}}
     assert _origins([], {"section": "B-2"}) == {"location": {"section": "B-2"}}
     assert _origins([], {"section": "B-2"}, space="concept") is None
@@ -420,11 +421,11 @@ def test_the_shown_rows_give_the_origin():
 
 def test_only_the_rows_that_the_text_shows_count():
     a, b, short, long = {"source_ref": "A.pdf"}, {"source_ref": "B.pdf"}, "나사", "가" * 40
-    # 원문 행만 맞으면 병합이 이은 글을 그대로 보인다. 뒤의 글이 앞의 글을 담고 있어도 둘 다 나온다.
-    assert _origins([("r1", short, a), ("r2", "나사 조립", b)]) is None
+    # 온 낱말로 들어 있는 짧은 글은 순서와 관계없이 한 번만 보인다.
+    assert _origins([("r1", short, a), ("r2", "나사 조립", b)]) == b
     assert _origins([("r1", "나사 조립", a), ("r2", short, b)]) == a
     # 상한 뒤로 잘려 보이지 않는 글의 행은 세지 않는다.
-    assert _origins([("r1", long, a), ("r2", "머리말 " + long, b)], limit=40) == a
+    assert _origins([("r1", long, a), ("r2", "머리말 " + long, b)], limit=40) == b
     assert _origins([("r1", long, a), ("r2", "다른 글", b)], limit=40) == a
     assert _origins([("r1", long, a), ("r2", "다른 글", b)], limit=42) is None
     assert _origins([("r1", long, a), ("r2", "다른 글", b)], {"name": "x"}, limit=40) == a
@@ -629,11 +630,17 @@ def test_a_digest_is_not_in_the_text(digest):
 
 @pytest.mark.parametrize("value", [
     SHA[:31], "00000000-0000-4000-8000-000000000000", f"https://example.org/{SHA}", f"{SHA} 뒤", "resource:session:example",
-    "2026-12-23", "제3조", 7, 12345678901234567890123456789012345, [SHA],
+    "제3조", 7, 12345678901234567890123456789012345, [SHA],
 ])
 def test_other_values_stay(value):
     shown = value if isinstance(value, str) else json.dumps(value)
     assert _text({"text": "글", "some_name": value}) == f"글\nsome_name: {shown}"
+
+
+def test_a_day_goes_to_the_metadata():
+    props = {"text": "글", "some_name": "2026-12-23"}
+    shown = show("n:1", ResultParts([], True, props), {}, lambda: props, 4000)
+    assert (shown.text, shown.dates) == ("글", {"some_name": "2026-12-23"})
 
 
 def test_the_document_id_stays_without_the_canonical_block():

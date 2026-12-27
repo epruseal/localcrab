@@ -163,15 +163,15 @@ def test_records_with_the_same_index_text_show_their_own_texts(env):  # noqa: F8
         assert shown["text"].startswith(f"본문 {key}") and [v["node_id"] for v in _versions(shown)] == [key]
 
 
-@pytest.mark.parametrize("rerank, shown", [(True, "s1"), (False, "s1#text")])
-def test_the_text_keeps_what_was_folded_into_the_record(env, rerank, shown):  # noqa: F811
-    """평면 병합은 처음 찾은 기록의 글만 보이지만, 뒤에 찾은 원문의 글로 접힌 구성원이 있다(#1301)."""
+@pytest.mark.parametrize("rerank", [True, False])
+def test_a_record_with_a_found_source_keeps_its_place_and_its_members(env, rerank):  # noqa: F811
+    """기록을 가리키는 원문을 찾았으면 기록에 보일 글이 있다. 재정렬을 꺼도 그 글이 보인다(#1364)."""
     _save(env, "s1", "본문")
     env.seed_source("s1-chunk", "zz-close 조각", space="evidence", node_id="s1")
     env.seed_source("copy", "zz-close 조각", space="evidence", pack=OTHER)
     found = _query(env, **VECTOR, use_rerank=rerank, pack_ids=[PACK, OTHER])
     folded = {r["node_id"]: r["metadata"].get("folded_duplicates", {}).get("members", []) for r in found}
-    assert [m["node_id"] for m in folded[shown]] == ["copy"] and "copy" not in folded
+    assert [m["node_id"] for m in folded["s1"]] == ["copy"] and "copy" not in folded
 
 
 def _own_source(env):  # noqa: F811

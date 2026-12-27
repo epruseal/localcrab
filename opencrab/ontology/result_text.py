@@ -3,7 +3,7 @@
 The search legs carry the text that the indexes hold: id fragments, names of
 properties, the pack, the owner. The ranking, the fold and the source proof use
 that text. ``HybridQuery.query`` replaces it here after all of them are done.
-A result that only source rows found keeps its text and its proof. For an evidence node
+The text, the metadata and the proofs come from the same source rows (#1357). For an evidence node
 that no source row found, ``HybridQuery.query`` first adds the stored body (#1149), so a
 result does not depend on the leg that found it. The dates of a node go to the metadata (#1295).
 """
@@ -39,6 +39,24 @@ _PLACE_FIELDS = frozenset({"source", "heading_path"})
 _DIGEST = re.compile(r"(?:[\w-]+:)?[0-9a-fA-F]{32,}")
 # A calendar day, alone or with a time after it (#1295). A year or eight digits can be another number.
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ].+)?")
+# How many source rows ``metadata.parts`` lists (#1357).
+_PART_LIMIT = 5
+
+
+def _contains(whole: str, part: str, limit: int | None = None) -> bool:
+    """Tell if ``whole`` says ``part``, before ``limit`` when it is given (#1357).
+
+    No letter or digit may touch the ends of ``part``: "up to 10" is not in "up to 100".
+    """
+    start = whole.find(part)
+    while start >= 0:
+        end = start + len(part)
+        if limit is not None and end > limit:
+            return False
+        if (not start or not whole[start - 1].isalnum()) and (end == len(whole) or not whole[end].isalnum()):
+            return True
+        start = whole.find(part, start + 1)
+    return False
 
 
 @dataclass
@@ -49,45 +67,105 @@ class ResultParts:
     bodies: list[tuple[str, dict[str, str] | None]] = field(default_factory=list)
     from_node: bool = False
     props: dict[str, Any] | None = None
-    # (row id, body) -> where that row came from (#1092).
-    origins: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
+    # (row id, body) -> the metadata of that row. Two legs can find one row, and two rows can have one body.
+    rows: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    # What the hits of the node carry as their metadata, without the source rows.
+    node_metadata: dict[str, Any] = field(default_factory=dict)
     node_type: str | None = None
-    # The document id of the first source row that has one. The merged metadata can hold the one of the node.
-    document_id: Any = None
     # The space of the node. A source row with the same id can have another one.
     space: str | None = None
+    # The first body that the source word search found (#1363).
+    keyword_body: str | None = None
 
     def of_pack(self, pack_id: Any) -> bool:
-        """False when a source row is proven to be of another pack."""
-        return all(proof["pack_id"] == pack_id for _body, proof in self.bodies if proof)
+        """False when a source row is of another pack. A row without a proof tells its pack in its metadata."""
+        return (
+            all(proof.get("pack_id") == pack_id for _body, proof in self.bodies if proof)
+            and all(not row.get("pack_id") or row["pack_id"] == pack_id for row in self.rows.values())
+        )
 
     def all_proven(self) -> bool:
         """True when the store proved each source row. Without that, nobody knows what the row tells."""
         return all(proof for _body, proof in self.bodies)
 
-    def shown_bodies(self) -> list[str]:
-        """The bodies that the result shows. A body inside another one is not shown again."""
+    def pieces(self, bodies: list[str]) -> list[str]:
+        """What the text shows of ``bodies``. A join of source rows alone strips the outside spaces."""
+        if self.from_node or len(bodies) < 2:
+            return bodies
+        return [bodies[0].lstrip(), *(body.rstrip() for body in bodies[1:])]
+
+    def shown_bodies(self, limit: int, *, ranking: bool = False) -> list[str]:
+        """The bodies that the result shows. A body inside another one is not shown again.
+
+        The order is the one of the legs. When not all of them fit in ``limit``, the first hit of the
+        source word search comes first (#1363). ``ranking`` keeps the text of the rerank server: any
+        substring is a repeat there, and the order does not change.
+        """
+        contains = str.__contains__ if ranking else _contains
         bodies: list[str] = []
         for body, _proof in self.bodies:
-            if not any(body in other for other in bodies):
-                bodies = [other for other in bodies if other not in body] + [body]
-        return bodies
+            if not any(contains(other, body) for other in bodies):
+                bodies = [other for other in bodies if not contains(body, other)] + [body]
+        hit = self.keyword_body
+        if ranking or not hit or len("\n".join(self.pieces(bodies))) <= limit:
+            return bodies
+        # A longer body can have the hit in the part that the response cuts.
+        for i, body in enumerate(bodies):
+            if body == hit or _contains(body, hit, limit):
+                return [body, *bodies[:i], *bodies[i + 1:]]
+        return [hit, *bodies]
 
     def visible_bodies(self, limit: int) -> list[str]:
         """The bodies with a part before ``limit``, the length at which the response cuts the text."""
-        if self.from_node:
-            bodies = self.shown_bodies()
-        else:  # The text is the one that ``reranker._merge_duplicate`` joined.
-            bodies = []
-            for body, _proof in self.bodies:
-                if body not in "\n".join(bodies):
-                    bodies.append(body)
-        return [body for i, body in enumerate(bodies) if sum(len(other) + 1 for other in bodies[:i]) < limit]
+        bodies = self.shown_bodies(limit)
+        pieces = self.pieces(bodies)
+        return [body for i, body in enumerate(bodies)
+                if pieces[i] and sum(len(piece) + 1 for piece in pieces[:i]) < limit]
+
+    def visible_rows(self, limit: int) -> list[tuple[str, dict[str, Any]]]:
+        """The id and the metadata of each source row of the visible text, in its order."""
+        return [(key, meta) for body in self.visible_bodies(limit)
+                for (key, text), meta in self.rows.items() if text == body]
 
     def visible_origins(self, limit: int) -> list[dict[str, Any] | None]:
         """Where each source row of the visible text came from."""
-        shown = self.visible_bodies(limit)
-        return [origin for (_row, body), origin in self.origins.items() if body in shown]
+        return [provenance.read(meta, meta.get("pack_id"), key) for key, meta in self.visible_rows(limit)]
+
+    def visible_metadata(self, original: dict[str, Any], limit: int) -> dict[str, Any]:
+        """The metadata of the visible rows (#1357, #1362). ``original`` is the merge of all hits, for the ranking.
+
+        A name has the value that every row gives. The node gives a value only for a name that no row tells.
+        The values that differ are in ``parts``, row by row. The provenance of the result comes later.
+        """
+        rows = self.visible_rows(limit)
+        if not rows:
+            return original
+        shared = provenance.same([meta for _, meta in rows])
+        told = {name for _, meta in rows for name, value in meta.items() if not provenance.is_empty(value)}
+        node = self.node_metadata
+        if not self.of_pack(node.get("pack_id") or original.get("pack_id")):
+            node = {}
+        values = {name: value for name, value in node.items() if name not in told}
+        values.update({name: value for name, value in shared.items()
+                       if name not in values or not provenance.is_empty(value)})
+        for name in ("pack_id", "node_id"):
+            if name in original:
+                values[name] = original[name]
+        values.pop(provenance.KEY, None)
+        out = {name: values[name] for name in original if name in values} | values
+        if len(rows) > 1:
+            elsewhere = _STRUCTURE_KEYS | {"source_id"} | shared.keys()
+            out["parts"] = [
+                {"source_id": key, **{
+                    name: value for name, value in meta.items() if name not in elsewhere
+                    # The page of a row can be in its origin only (#1092).
+                    and (isinstance(value, (str, int, float, bool)) or (name == provenance.KEY and provenance.stored(meta)))
+                }} for key, meta in rows[:_PART_LIMIT]
+            ]
+            out.pop("more_parts", None)
+            if len(rows) > _PART_LIMIT:
+                out["more_parts"] = True
+        return out
 
 
 @dataclass(frozen=True)
@@ -102,6 +180,8 @@ class ShownText:
     props: dict[str, Any] | None = None
     # The dates of the node that belong into the metadata of the result. ``text`` does not have them.
     dates: dict[str, str] = field(default_factory=dict)
+    # The proofs of the source rows that ``text`` does not show whole, when it joins several (#1363).
+    cut_proofs: list[dict[str, str]] = field(default_factory=list)
 
 
 def is_node_document(row_id: Any, metadata: Mapping[str, Any]) -> bool:
@@ -149,14 +229,19 @@ def dates(props: Mapping[str, Any] | None) -> dict[str, str]:
     }
 
 
-def missing_dates(metadata: Mapping[str, Any], parts: ResultParts, props: Mapping[str, Any] | None) -> dict[str, str]:
+def missing_dates(
+    metadata: Mapping[str, Any], parts: ResultParts, props: Mapping[str, Any] | None, limit: int,
+) -> dict[str, str]:
     """The dates of the node for which ``metadata`` has no value.
 
     A source row of another pack can name the same node id, and the dates tell nothing about its text.
     """
     if props is None or not parts.of_pack(props.get("pack_id") or metadata.get("pack_id")):
         return {}
-    return {name: value for name, value in dates(props).items() if provenance.is_empty(metadata.get(name))}
+    # A date that differs between rows is absent from the common metadata.
+    return {name: value for name, value in dates(props).items()
+            if provenance.is_empty(metadata.get(name))
+            and all(provenance.is_empty(row.get(name)) for _, row in parts.visible_rows(limit))}
 
 
 def _value_text(value: Any) -> str:
@@ -272,31 +357,36 @@ def show(
     read_node: Callable[[], dict[str, Any] | None],
     limit: int,
     canonical: bool = False,
-    dates_apart: bool = False,
+    *,
+    ranking: bool = False,
 ) -> ShownText:
-    """Build the text of a result that a node leg found.
+    """Build the text of a result from its source rows and its node.
 
     ``read_node`` reads the node from the graph. ``limit`` is the length at which
     the response cuts a text. ``canonical`` says that the response names the document
-    of the node in its own block. ``dates_apart`` says that the caller puts the ``dates`` of
-    the answer into ``metadata``. Source text stays first and unchanged. When it fills
-    the limit, no node text follows it, so its proof still holds.
+    of the node in its own block. The caller puts the ``dates`` of the answer into ``metadata``.
+    Source text comes first. When it fills the limit, no node text follows it, so its proof still
+    holds. ``ranking`` gives the text for the rerank server: the dates stay in it, and what the
+    response needs for its rows does not change it.
     """
-    bodies = parts.shown_bodies()
-    source_length = len("\n".join(bodies))
+    bodies = parts.shown_bodies(limit, ranking=ranking)
+    source_pieces = parts.pieces(bodies)
+    source_length = len("\n".join(source_pieces))
     pieces: list[str] = []
     incomplete = readable = False
     props = parts.props
-    if source_length < limit and props is None:
+    if parts.from_node and source_length < limit and props is None:
         props = read_node()
         readable = props is not None
         # The index text is all that is left of the node. It is not for a reader,
         # and it holds the id of the owner.
         incomplete = props is None and not bodies
-    told = missing_dates(metadata, parts, props) if dates_apart else {}
+    if not ranking and props and not parts.of_pack(props.get("pack_id") or metadata.get("pack_id")):
+        props = None
+    told = {} if ranking else missing_dates(metadata, parts, props, limit)
     if source_length < limit and props is not None:
         pieces = _node_pieces(node_id, dict(provenance.text_properties(props)), metadata | told, bodies, canonical)
-    text = "\n".join([*bodies, *pieces])
+    text = "\n".join([*source_pieces, *pieces])
     proof = None
     if len(bodies) == 1 and not pieces:
         # A body inside this one does not count: the text is this body, and so is its proof.
@@ -306,4 +396,13 @@ def show(
     # The keyword index can have a node that the graph lost. When the node is there, the
     # tool gives its properties of now, also when the index is older.
     node_has_rest = bool(pieces) and len(text) > limit and (readable or read_node() is not None)
-    return ShownText(text, proof, incomplete, node_has_rest, props, told)
+    cut_proofs: list[dict[str, str]] = []
+    if not ranking and proof is None and source_length > limit:
+        end = -1
+        for body, piece in zip(bodies, source_pieces):
+            end += len(piece) + 1
+            if end > limit:
+                for other, evidence in parts.bodies:
+                    if other == body and evidence and evidence not in cut_proofs:
+                        cut_proofs.append(evidence)
+    return ShownText(text, proof, incomplete, node_has_rest, props, told, cut_proofs)

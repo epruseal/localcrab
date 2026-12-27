@@ -118,11 +118,11 @@ def test_document_id_is_the_first_candidate_with_a_node(props, row, want):
     assert results[0]["metadata"] == row
 
 
-def test_the_document_of_the_source_row_comes_after_the_shown_one():
-    """그래프가 찾은 결과의 metadata에는 노드의 값이 있어 원문 행의 값이 따로 온다."""
+def test_the_visible_row_document_comes_first():
+    """첫 조각에 읽을 수 있는 문서가 있으면 노드의 문서보다 앞선다."""
     documents = {f"doc:{i}": {**DOCUMENT, "id": f"doc:{i}"} for i in (1, 2)}
-    graph = FakeGraph({"claude/tdm/abc": {**TEXT_UNIT, "document_id": "key-1", "source_id": "doc:2"}, **documents})
-    results = [{"node_id": "claude/tdm/abc", "metadata": {"document_id": "key-1"}, ROW_DOCUMENT_ID: "doc:1"}]
+    graph = FakeGraph({"claude/tdm/abc": {**TEXT_UNIT, "document_id": "doc:2"}, **documents})
+    results = [{"node_id": "claude/tdm/abc", "metadata": {"document_id": "doc:2"}, ROW_DOCUMENT_ID: "doc:1"}]
     enrich(graph, results, pack_ids=PACK_IDS)
     assert results[0]["canonical"]["document_id"] == "doc:1"
 
