@@ -179,14 +179,28 @@ export LOCALCRAB_ENV_FILE=/dev/null
 
 데이터를 쓰는 명령(판본 기록, 적재, 이관과 MCP 쓰기)은 쓰기 잠금 `write.lock`을 환경변수 `LOCAL_DATA_DIR`의 디렉터리에 둔다. 이 환경변수가 없으면 설정(env 파일 포함)의 `LOCAL_DATA_DIR`을 쓰고, 그것도 없으면 기본 경로(`~/.local/share/localcrab`)를 쓴다. 판본 적재와 이관(`versions load`, `versions migrate`)은 이 환경변수가 실재하는 디렉터리를 가리킬 때만 실행한다. env 파일의 값은 이 검사에 쓰이지 않는다. PostgreSQL 배치도 같다. 같은 저장소에 쓰는 서비스와 같은 디렉터리를 주어야 쓰기가 서로 직렬화된다. PostgreSQL의 `versions install`, `uninstall`, `rotate-epoch` 적용은 이 잠금 대신 DB의 세션 검사와 트랜잭션 잠금을 쓴다. 단일 SQLite의 같은 명령은 root의 수명 잠금과 쓰기 잠금을 쓴다.
 
-읽기 검증 도구의 사용법은 다음과 같다. 토큰은 환경변수나 클라이언트 설정 파일에서만 읽고 출력하지 않는다. 쓰기 호출은 보내지 않는다(`ontology_query`는 billing 행을 쓴다).
+이관 전 체크아웃에는 읽기 검증 도구가 없을 수 있다. 대상 커밋이 있는 체크아웃에서 표준 라이브러리만 쓰는 파일 하나를 꺼낸다. 아래 명령은 빈 작업 디렉터리에서 실행한다. 체크아웃의 작업 트리와 HEAD는 그대로 둔다.
 
 ```bash
-python scripts/check_read_endpoints.py <포트> mcp --token-env <토큰 변수> --save-expected <기준 파일>
-python scripts/check_read_endpoints.py <포트> mcp --token-env <토큰 변수> --expected <기준 파일>
+git -C <체크아웃 경로> show <대상 커밋>:scripts/check_read_endpoints.py > check_read_endpoints.py
+echo $?
 ```
 
-첫 명령은 이관 전 인스턴스의 팩 목록을 기준 파일로 저장한다. 둘째 명령은 이관 뒤 인스턴스에서 `RESULT: PASS`와 `expected_minus_got: []`를 확인한다. REST 앱은 `mcp` 대신 `api`를 쓴다.
+출력이 0이 아니면 멈춘다. 실패해도 빈 파일이 남을 수 있다. 빈 파일을 Python으로 실행하면 검사 없이 종료 코드 0이 나온다.
+
+이관 전에 팩 목록을 새 기준 파일에 저장한다. 토큰은 환경변수나 클라이언트 설정 파일에서만 읽고 출력하지 않는다. REST 앱은 두 명령에서 `mcp` 대신 `api`를 쓴다. 질의는 팩 데이터를 바꾸지 않지만 이벤트를 기록할 수 있다.
+
+```bash
+python check_read_endpoints.py <포트> mcp --token-env <토큰 변수> --save-expected <기준 파일>
+```
+
+종료 코드 0과 `RESULT: PASS`를 확인한 뒤 이관한다. 이관 뒤 같은 작업 디렉터리에서 새 인스턴스를 검사한다.
+
+```bash
+python check_read_endpoints.py <포트> mcp --token-env <토큰 변수> --expected <기준 파일>
+```
+
+종료 코드 0, `RESULT: PASS`와 `expected_minus_got: []`를 확인한다.
 
 ## 4. 0.1.0에서 1.0.0으로 올리기
 
@@ -199,9 +213,11 @@ python scripts/check_read_endpoints.py <포트> mcp --token-env <토큰 변수> 
 git fetch origin --tags
 git merge --ff-only v1.0.0
 python -m pip install -e . --no-deps
+cd <체크아웃 밖의 폴더>
 python -m pip show opencrab
 python -c "import opencrab; print(opencrab.__version__)"
 opencrab --version
+cd -
 ```
 
 - 검증: `pip show`의 `Version`, `opencrab.__version__`, `opencrab --version` 셋이 모두 1.0.0이다. 서비스를 시작해 `opencrab status`가 모든 저장소 `OK`를 낸다. 읽기 검증 도구가 `RESULT: PASS`를 낸다. editable 설치를 쓰면 `pip install -e .`로 재설치하기 전까지 설치 메타데이터의 버전이 옛 값으로 남는다(10절).
@@ -352,6 +368,10 @@ SQLite의 그래프를 PostgreSQL로 옮기는 기능은 만들지 않는다(#71
 
 5. 서비스를 `STORAGE_MODE=pg`로 시작한다. `VECTOR_BACKEND`는 3단계와 같게 둔다. 롤백은 위 절차와 같다.
 
+서비스가 실행 중일 때 CLI 등 다른 프로세스로 팩을 적재했다면 적재가 끝난 뒤 서버를 다시 시작한다.
+PostgreSQL의 노드 BM25 색인은 서버 메모리에 있다. 행 수와 최대 수정 시각이 그대로면 외부 수정을 놓칠 수 있다.
+[메모리 색인의 변경 감지 한계](./ARCHITECTURE.md#2-localsqldocstore-선택-근거)를 참고한다.
+
 ## 8. 지운 백엔드에서 SQLite로
 
 2.0.0부터 `STORAGE_MODE=docker`(Neo4j, MongoDB, Chroma HTTP, PostgreSQL)와 `STORAGE_MODE=kuzu`는 없다. 이 값으로 시작하면 이 절을 가리키는 설정 오류로 거부된다. **설정값만 바꾸면 옛 데이터는 옮겨지지 않는다.** 이관 도구도 저장소에서 빠졌으므로 2.0.0으로 올리기 전의 코드로 옮긴다.
@@ -412,10 +432,13 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 
 | 스크립트 | 용도 | 단일 파일 |
 |---|---|---|
-| `scripts/migrate_graph_identity.py` | SQL 그래프를 전역 노드 식별 방식으로 계획하고 적용한다 | 거부한다. 새 설치와 `storage import`는 새 형식의 그래프만 만든다. 옛 형식의 그래프는 병합하기 전에 다섯 파일에서 이관한다. 이미 합쳤으면 [5절](#이미-합친-단일-파일에-복합-키-그래프가-있을-때)을 따른다 |
+| `scripts/migrate_graph_identity.py` | SQL 그래프를 전역 노드 식별 방식으로 계획하고 적용한다. PostgreSQL에서는 서비스를 멈추고 적용한다 | 거부한다. 새 설치와 `storage import`는 새 형식의 그래프만 만든다. 옛 형식의 그래프는 병합하기 전에 다섯 파일에서 이관한다. 이미 합쳤으면 [5절](#이미-합친-단일-파일에-복합-키-그래프가-있을-때)을 따른다 |
 | `scripts/migrate_add_binary_quantization.py` | 기존 vec0 표에 binary 양자화 벡터를 채운다 | 거부한다. [23절](#23-새-설치의-단일-파일)을 본다 |
 | `scripts/backfill_space.py` | 벡터와 문서 소스 기록에 `space`를 채운다 | 거부한다. 옛 적재가 남긴 다섯 파일의 행만 고친다 |
-| `scripts/reconcile_doc_graph_nodes.py` | 그래프와 문서 저장소의 노드 키 집합을 진단하고 보정한다 | 진단만 한다. 고치는 명령은 `opencrab packs repair-rows --all`이다 |
+| `scripts/reconcile_doc_graph_nodes.py` | 그래프와 문서 저장소의 노드 키 집합을 진단하고 보정한다. PostgreSQL에서는 서비스를 멈추고 실행한다. | 진단만 한다. `opencrab packs repair-rows --all`로 수리 계획을 확인한다. |
+
+`reconcile_doc_graph_nodes.py`는 역채움과 승격 모두 쓰기 직전에 원본을 다시 읽는다.
+재조회와 쓰기 사이에 다른 쓰기가 끼어들 수 있다. 다섯 파일에서도 서비스를 멈추고 다른 쓰기가 끝난 뒤 적용한다.
 
 `migrate_graph_identity.py`는 `--db-path`가 없으면 설정의 `LOCAL_DATA_DIR`에서 `graph.db`를 찾는다. 전에는 환경 변수만 보고, 없으면 현재 폴더의 `opencrab_data`를 찾았다.
 
@@ -457,21 +480,43 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 
 editable 설치(`pip install -e .`)를 쓰는 환경에서는 코드가 체크아웃을 직접 가리킨다. 체크아웃을 새 커밋으로 옮기면 소스의 `opencrab.__version__`은 바로 바뀐다. 설치 메타데이터(`pip show opencrab`의 `Version`과 `opencrab --version`의 출력)는 재설치 전까지 옛 값으로 남는다. 서비스 단위나 모니터링이 이 값을 읽으면 어긋난다.
 
-배포 뒤 아래 세 값이 같은지 확인한다.
+배포에 쓰는 가상환경에서 확인한다. 체크아웃 안에서는 남아 있는 `opencrab.egg-info`를 먼저 읽을 수 있다.
+체크아웃 밖에서 아래 세 판 번호가 같은지 확인한다.
 
 ```bash
+cd <체크아웃 밖의 폴더>
 python -m pip show opencrab
 python -c "import opencrab; print(opencrab.__version__)"
 opencrab --version
 ```
 
-다르면 재설치한다.
+같은 폴더에서 `pyproject.toml`의 기본 의존성과 설치 메타데이터의 `Requires-Dist`를 견준다.
+선택 설치 항목은 뺀다. 이 명령에는 `packaging`이 필요하다.
+
+```bash
+python - <체크아웃 경로>/pyproject.toml <<'PY'
+import importlib.metadata, sys, tomllib
+from packaging.requirements import Requirement
+with open(sys.argv[1], "rb") as source:
+    want = {str(Requirement(x)) for x in tomllib.load(source)["project"]["dependencies"]}
+have = {str(Requirement(x)) for x in importlib.metadata.requires("opencrab") if "extra ==" not in x}
+print(sorted(want ^ have))
+PY
+```
+
+차이가 있으면 서비스를 멈추고 재설치한다. 결과가 `[]`가 아니거나 배포에서 의존성이 바뀌었으면 `--no-deps` 없이 설치한다.
+
+```bash
+python -m pip install -e <체크아웃 경로>
+```
+
+의존성이 그대로이고 판 번호만 다르면 아래 명령으로 설치 메타데이터를 갱신한다.
 
 ```bash
 python -m pip install -e <체크아웃 경로> --no-deps
 ```
 
-`--no-deps`는 의존성을 건드리지 않고 메타데이터만 새로 쓴다. 의존성이 바뀐 배포는 `--no-deps` 없이 설치한다. 재설치는 서비스를 멈춘 구간에 한다.
+재설치 뒤 판 번호 세 값이 같고 의존성 차이가 `[]`인지 다시 확인한다.
 
 FastAPI의 하한은 0.128.1이고 Starlette의 하한은 0.38.3이다(#1311). 보통의 설치에서는 FastAPI가 Starlette 0.40.0 이상을 고른다. 두 하한보다 낮은 판에서는 토큰 앞뒤에 빈칸이 있으면 401로 답하고, 서버를 멈출 때 본문이 덜 온 요청에 503 대신 500으로 답한다. `--no-deps`로 설치하는 환경은 두 판을 먼저 확인한다.
 
@@ -688,8 +733,10 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 
 ```bash
 python -m pip install -e .
+cd <체크아웃 밖의 폴더>
 python -c "import opencrab; print(opencrab.__version__)"
 opencrab --version
+cd -
 opencrab status
 ```
 

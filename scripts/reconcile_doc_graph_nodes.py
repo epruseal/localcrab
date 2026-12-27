@@ -625,7 +625,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--local-data-dir", type=expand_user_path, default=None, metavar="D", help="sqlite 모드 데이터 디렉터리")
     p.add_argument("--pg-url", default=None, metavar="URL", help="pg 모드 접속 문자열")
     p.add_argument("--storage-mode", type=canonical_storage_mode, choices=["sqlite", "pg"], default=None, help="기본값: --pg-url 유무로 판단")
-    p.add_argument("--apply", action="store_true", help="진단만 하지 않고 실제로 치유한다")
+    p.add_argument("--apply", action="store_true", help="진단만 하지 않고 실제로 치유한다. PostgreSQL에서는 서비스를 멈추고 실행한다.")
     p.add_argument("--promote-doc-only", action="store_true", help="문서 전용 노드를 그래프로 승격한다")
     p.add_argument("--backup-to", type=expand_user_path, default=None, metavar="DEST", help="--apply 전 backup_data_dir() 백업 대상 경로")
     p.add_argument("--skip-backup", action="store_true", help="백업을 명시적으로 생략한다")

@@ -228,19 +228,17 @@ fingerprint를 확인하던 비용이 쿼리 hot path에 실려 있었다(코퍼
   `OPENCRAB_BM25_DEBOUNCE`, 기본 1.5s — 연속 ingest를 1회로 합침). 완료되면 새
   인덱스를 **원자적 참조 교체**로 swap-in한다(단일 프로세스/GIL). 쿼리는 그동안
   기존(약간 stale) 인덱스를 즉시 서빙.
-- **쿼리 hot path는 경량 fingerprint만** 확인한다. `doc_store.bm25_fingerprint()`는
-  전체 `doc_nodes`의 행 수와 최신 시각을 읽고 행 본문을 파싱하지 않는다. 별도
-  프로세스가 `invalidate` 없이 doc_nodes에 쓴 out-of-band 변경도 이 probe가 잡아
-  백그라운드 재빌드를 예약한다. 전체 행 수는 BM25 cap 밖 행이 있음을 판정한다.
-  이 hot-path 재검출은 `mark_stale()`을 호출한다(#422) — dirty 표시와 워커
-  wake만 하고 `_epoch`는 올리지 않는다. 같은 변경을 검색이 여러 번 재검출해도
-  이미 예약된 빌드가 현재 내용을 그대로 관측하므로 epoch를 다시 올릴 근거가
-  없다. `_epoch`를 올리는 쪽은 실제 store write 호출부의 `invalidate()`뿐이다
-  — write만 "이미 시작한 빌드의 관측이 이 변경을 놓쳤을 수 있다"는 근거를
-  갖기 때문이다. #422 이전에는 이 hot-path 호출도 `invalidate()`를 써서
-  epoch를 올렸는데, 빌드 주기보다 검색이 빠르게 도착하면 발행 시점 epoch
-  비교가 계속 불일치해 유효한 candidate를 무한히 버리는 livelock이 있었다
-  (`docs/issue-398-bm25-coverage.md`의 "#422 후속" 절 참고).
+- **메모리 색인의 변경 감지(#552)**. 질의는 `doc_store.bm25_fingerprint()`로
+  `doc_nodes` 전체의 행 수와 `MAX(updated_at)`를 읽는다. 둘 중 하나가 색인을 만들 때와 다르면
+  `mark_stale()`이 워커를 깨운다. 같은 변경을 여러 번 감지해도 세대 번호(`_epoch`)를 올리지 않는다.
+  검색이 잦을 때 워커가 새 색인을 게시하지 못하고 계속 버리던 문제를 막는다(#422).
+  같은 프로세스에서 메모리 색인을 명시적으로 무효화하면 지문이 같아도 다시 만든다.
+  다른 프로세스에서 기존 행을 고쳐 두 값이 그대로면 수정을 감지하지 못한다.
+  시계 차이나 늦은 커밋으로 수정 시각이 기존 최댓값보다 이르거나, SQL로 본문만 고치면 생길 수 있다.
+  바뀌지 않은 경우와 구별할 수 없어 이때만 경고할 수 없다.
+  BM25는 옛 낱말로 후보를 고르고 점수를 매겨 새 낱말을 놓칠 수 있다.
+  후보의 소유 팩과 현재 본문은 저장소에서 다시 읽는다.
+  PostgreSQL이나 메모리 색인을 쓰는 SQLite에서 다른 프로세스로 적재한 뒤에는 서버를 다시 시작한다.
 - **재빌드는 쉬어 가며 한다(#506).** 워커는 한 번 관측하고 빌드한 뒤 그 작업에 걸린
   시간의 두 배가 지날 때까지 다음 빌드를 시작하지 않는다. 쓰기가 계속돼도 워커가
   쉬지 않고 전체 창을 다시 토큰화하는 일을 막는다. 회차가 끝나면 워커는 지난
@@ -259,21 +257,8 @@ fingerprint를 확인하던 비용이 쿼리 hot path에 실려 있었다(코퍼
   확인하므로 빌드 뒤에 스코프 밖으로 옮겨진 문서는 반환되지 않는다. 스코프 안으로
   옮겨진 문서는 다음 빌드 전까지 찾지 못한다(토큰 목록과 같은 스냅샷 계약).
 
-```python
-# opencrab/ontology/query.py
-_BM25_NODE_LIMIT = int(os.getenv("OPENCRAB_BM25_NODE_LIMIT", "50000"))
-
-# 쿼리 hot path: 경량 probe만 (불일치 시 백그라운드 재빌드 예약, stale 서빙)
-fp = self._doc_store.bm25_fingerprint(limit=_BM25_NODE_LIMIT)
-if fp != self._bm25_cache.fingerprint:
-    self._bm25.mark_stale()  # → epoch는 그대로, 워커만 깨운다 (#422)
-
-# 실제 write 핸들러 (graph.py, pack.py, ingest 경로)
-ctx["hybrid"].invalidate_bm25_cache()  # → epoch를 올려 재빌드 후 atomic swap
-```
-
-검색 품질(relevance·토크나이저·스코어링·커버리지)은 무변경 — `BM25Index.build/search`
-로직을 건드리지 않는다. freshness만 write-triggered(디바운스 창에서만 stale).
+색인을 다시 만드는 동안에는 이전 색인으로 검색한다. 지문이 그대로인 외부 수정은
+다음 무효화나 지문 변경으로 색인을 다시 만들 때까지 반영되지 않을 수 있다.
 
 > **키워드 FTS 레그(2026-06):** BM25는 그래프 **노드 필드**를 색인하므로 청크 **본문**
 > 속 약어·표준번호(JASO M345, FB/FC)는 놓칠 수 있다. 이를 보완해 `HybridQuery`는
@@ -447,7 +432,7 @@ SQL graph의 정본 키는 `node_id` 하나다. 기존 `(node_type, node_id)` �
 canonical plan bytes를 반환한다. 운영자가 `scripts/migrate_graph_identity.py
 --apply`를 명시적으로 호출할 때만 저장된 plan bytes, plan SHA-256, backup SHA-256,
 request ID를 함께 검증하고 SQLite는 `BEGIN EXCLUSIVE`, PostgreSQL은 advisory lock
-안에서 staging과 cutover를 수행한다.
+안에서 staging과 cutover를 수행한다. PostgreSQL에서는 서비스를 멈추고 실행한다.
 
 dry-run 매핑 파일(`--mapping-file`)은 JSON 객체이며 `mappings`와
 `property_resolutions` 두 리스트 멤버는 모두 선택이다. legacy 노드는 `node_type`과
@@ -570,6 +555,8 @@ WAL 모드 파일은 `write.lock`을 쥔 채 읽기 트랜잭션으로 고정하
 구간의 `write.lock`이 그 어긋남의 폭을 줄여 주지만 이 락을 지키는 writer에
 한해서다. 다섯 파일 모드에서 `billing.db`의 질의 이벤트는 issue #105에 따라 이 락 밖에서
 커밋할 수 있다. 단일 모드는 백업이 `billing.db.lock`도 쥐므로 다르다.
+두 배치에서 질의가 밀린 BM25 파생 색인을 갱신할 때는 `write.lock`을 잡지 않는다.
+WAL 파일의 읽기 시점을 고정한 뒤에 커밋한 갱신은 세트에 들지 않는다.
 락 소유권 맵에도 issue #141이 지적한 구멍이 남아 있다.
 
 배타 획득 직후에는 `write.lock` 파일 자체에 진단용 보유자 레코드
@@ -638,7 +625,8 @@ MCP, REST, CLI의 질의는 검색 직전에 나눠 적은 한글 자모를 완�
 따라서 자모를 나눠 적은 질문으로 완성형 낱말을 찾을 수 있다. 반대로 자모로만 저장한 한글은 같은 꼴로 물어도 낱말 검색에서 놓칠 수 있다.
 한글 자모가 아닌 글자는 그대로 둔다. 글 전체를 NFC로 바꾸면 호환용 한자(U+F900대)와 단위 기호가 다른 글자가 되어, 같은 글자로 저장한 글을 찾지 못한다.
 
-> **#541 이후:** SQLite 문서 저장소의 노드 BM25는 `doc_store.db` 안의 전량 색인을 쓴다. 아래 창과 경고는 PostgreSQL, 색인 `backfill` 상태, 킬 스위치(`OPENCRAB_BM25_DB_INDEX=0`)에서 쓰는 기존 메모리 경로의 설명이다. DB 색인 경로의 경고(`BM25 coverage pending changes`, `BM25 coverage unavailable`)와 운영 절차는 [issue-541-db-bm25.md](./issue-541-db-bm25.md)에 있다. #781 이후 두 경로 모두 점수 통계(N, avgdl, df)를 검색 호출이 요청한 팩 범위로 계산하고, pending 경고도 그 범위의 키만 센다. 남는 차이(SQLite FTS 레그, 메모리 창)는 [issue-781-bm25-scope-stats.md](./issue-781-bm25-scope-stats.md) 4절에 있다.
+> **#541 이후** SQLite 문서 저장소의 노드 BM25는 기본적으로 전량 색인을 쓴다. 단일 파일은 `single.db`, 다섯 파일은 `doc_store.db`에 색인을 둔다. 아래 창과 경고는 PostgreSQL, 색인 `backfill` 상태, 킬 스위치(`OPENCRAB_BM25_DB_INDEX=0`)에서 쓰는 기존 메모리 경로의 설명이다. DB 색인 경로의 경고(`BM25 coverage pending changes`, `BM25 coverage unavailable`)와 운영 절차는 [issue-541-db-bm25.md](./issue-541-db-bm25.md)에 있다. #781 이후 두 경로 모두 점수 통계(N, avgdl, df)를 검색 호출이 요청한 팩 범위로 계산하고, pending 경고도 그 범위의 키만 센다. 남는 차이(SQLite FTS 레그, 메모리 창)는 [issue-781-bm25-scope-stats.md](./issue-781-bm25-scope-stats.md) 4절에 있다.
+> 다른 프로세스의 수정을 놓치는 조건과 재시작 절차는 [2절](#2-localsqldocstore-선택-근거)에 있다(#552).
 
 ### 현재 설정
 
@@ -672,11 +660,11 @@ MCP 응답은 기존 `spaces_filter_warnings`와 같은 목록의 새 키 `warni
 
 ### 조정 방법
 
-```bash
-# 인덱스 한도를 100,000으로 올림 (메모리 및 빌드 시간 증가)
-export OPENCRAB_BM25_NODE_LIMIT=100000
-opencrab serve
-```
+창이 잘리면 다른 팩의 최근 노드가 요청한 팩의 노드를 밀어낼 수 있다.
+이를 피하려면 `OPENCRAB_BM25_NODE_LIMIT`를 `doc_nodes` 전체 행 수보다 크게 잡는다.
+`OPENCRAB_BM25_CHAR_BUDGET`도 전체 `properties` 저장 길이의 합보다 크게 잡거나 0으로 끈다.
+두 값을 설정한 뒤 서버를 다시 시작한다. 더 많은 노드를 담으면 메모리와 색인 생성 시간이 늘어난다.
+[팩 범위와 경고의 한계](./issue-781-bm25-scope-stats.md#4-남는-차이)를 참고한다(#815).
 
 ### 색인 길이와 창의 크기 예산 (#506)
 
@@ -958,13 +946,21 @@ space 없음), 정체성 변경(적용 전 같은 `node_id`가 다른 space나 t
 자체(`upsert_node()`가 `_as_dict()`로 기존 행을 재해석해 충돌을 놓치는
 경로)는 `#317`의 범위 밖이며 `#402`로 이관했다.
 
-**적용과 백업**: 실제 쓰기는 `--apply`가 있어야 한다. `sqlite` 모드는 그 전에
+**적용과 백업**
+
+단일 SQLite 파일에서는 진단만 한다. 백업 옵션을 갖춘 `--apply`도
+저장소를 열기 전에 종료 코드 3으로 거부한다. `opencrab packs repair-rows --all`로 수리 계획을 확인한다.
+
+다섯 파일과 PostgreSQL에서는 `--apply`를 줘야 고친다. 역채움과 승격 모두 재조회와 쓰기 사이에
+다른 쓰기가 끼어들 수 있으므로 서비스를 멈추고 적용한다. 다섯 파일은 그 전에
 `--backup-to <경로>`로 `opencrab/stores/backup.py`의 온라인 백업(#128)을 거치거나
 `--skip-backup`을 명시해야 한다. `pg` 모드는 이 백업이 실제 PostgreSQL 데이터를
 보호하지 못하므로 `--backup-to`를 줘도 `--skip-backup`을 함께 명시해야 적용을
 받는다. 적용 직전에 스키마 상태를 다시 읽어 `target`이 아니면 거부한다.
 
-**실행 기록**: `--apply` 실행은 JSON Lines 실행 기록을 남긴다. 기록 파일 쓰기가
+**실행 기록**
+
+적용을 시작하면 각 행의 결과를 JSON Lines 파일에 남긴다. 기록 파일 쓰기가
 실패해도 이미 끝난 스토어 쓰기는 되돌리지 않는다. 그 실패는 표준 오류로 알리고
 0이 아닌 종료 코드로 끝난다.
 
@@ -1944,6 +1940,12 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
 | `graph: the wider keyword search failed` | REST 대체 검색이 그래프를 쓰지 못했다. `keyword_fallback`에 나올 적중이 빠졌을 수 있다. |
 
+- **`BM25 coverage unavailable`이 계속되면** `opencrab packs bm25-index verify`로 확인한다.
+  색인이 어긋났으면 서비스를 멈춘다. 단일 SQLite에서는 `opencrab packs bm25-index rebuild --yes`를 실행한다.
+  다섯 파일에서는 `opencrab packs bm25-index drop --yes` 뒤에 `opencrab packs bm25-index backfill`을 실행한다.
+  다시 `verify`로 확인한다. [복구 절차](./issue-541-db-bm25.md#55-rollback)를 참고한다.
+- 백업을 복원한 뒤, 색인 형식이나 낱말 분리 규칙을 바꾼 판으로 올린 뒤, 디스크 오류나 강제 종료 뒤에도 `verify`를 실행한다.
+  전체 노드를 읽고 갱신 대기 중인 키를 제외한 색인 항목의 낱말을 다시 나누므로 큰 저장소에서는 오래 걸린다. 정기 실행은 필요 없다.
 - **모두 실패하면 오류다.** 실행한 검색(벡터, 키워드, 원문)이 모두 실패하면 결과가 없다고 답하지 않고 `search_failed`
   오류를 낸다. MCP는 `{"error": "search_failed", "detail": ...}`, REST는 503과 같은 내용의 `detail`, CLI는 종료 코드
   1이다. REST는 이때 키워드 대체 검색을 하지 않고, 사용량도 기록하지 않는다. 그래프는 앞의 셋이 준 앵커에서 시작하므로
