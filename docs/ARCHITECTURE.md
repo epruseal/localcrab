@@ -973,8 +973,15 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   `text` 속성이다. 그래서 원문 행으로 찾은 사본과 노드로 찾은 사본도 접힌다. 원문은 문장
   하나로 읽는다(`get_sources_scoped_exact`). 노드의 속성은 BM25와 그래프 leg의 결과에
   있고, 속성 없이 찾은 노드는 문장 하나로 읽는다(`read_nodes_scoped`). 앞세운 팩을 다시
-  찾으면 읽기도 한 번 더 한다. 둘 다 없는 노드와 읽지 못한 노드는 키가 없어 접히지 않는다.
-  제목만 같은 노드는 서로 다른 것일 수 있다. 이 읽기의 실패는 서버의 기록에만 남는다.
+  찾으면 읽기도 한 번 더 한다. 읽지 못한 노드는 키가 없어 접히지 않는다. 이 읽기의 실패는
+  서버의 기록에만 남는다.
+- 원문도 `text`도 없는 노드의 키는 답에 보이는 그 노드의 글 전체다(#1325,
+  `result_text.whole_text`). 주장은 `statement`에, 개념은 `description`에 본문을 적기 때문이다.
+  날짜와, 찾은 길에 따라 `metadata`로 가는 줄도 넣으므로 찾은 길과 속성의 순서는 키를 바꾸지
+  않는다. 속성 하나나 날짜, 주장의 상태가 다르면 저마다 자리를 지킨다. 키는 `statement`,
+  `description`, `summary`, `content`에 글이 있거나, 낱말이 둘 이상이고 40자가 넘는 글이 다른
+  속성에 있을 때만 준다(`source`와 `heading_path`는 세지 않는다). 이름과 짧은 값만 같은 노드는
+  서로 다른 것일 수 있다.
 - 팩은 보지 않는다(#1303). 두 팩이 같은 법령을 담거나 한 팩이 다른 팩의 포크이면 같은
   글이 팩마다 있다. 접힌 결과는 자기 `metadata.pack_id`를 가지므로 어느 팩들에 있는
   글인지 알 수 있다. 찾은 범위 안의 결과끼리만 접는다. 세션의 판은 한 팩 안에서만 접는다.
@@ -993,7 +1000,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - 대표는 최종 점수 순서에서 그룹의 첫 결과다. 나머지는 대표의
   `metadata.folded_duplicates`에 남는다. 값은 `count`와 `members`다. `members`의
   각 항목은 그 결과가 접히지 않았다면 받았을 결과 항목(`QueryResult.to_dict()`의
-  키와 값)이다.
+  키와 값)이다. 다만 대표의 글에 그대로 있는 `text`는 싣지 않는다(아래 "구성원의 글" 절).
 - 대표 후보 metadata에 folded_duplicates가 이미 있는 그룹은 기존 값 보존을 위해
   접지 않는다.
 - 세션의 판은 아래 "같은 세션의 판" 절의 규칙으로 함께 접고 `versions`에 남긴다.
@@ -1004,6 +1011,18 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   가져오지 않는다. limit이 0 이상이면 결과 수는 limit을 넘지 않는다. rerank 경로의 결과 수는
   `rerank_limit`도 넘지 않는다. 어느 상한이 걸리는지는 `HybridQuery.query`와
   `_profile_for_query`가 정한다.
+
+### 구성원의 글 (#1323)
+
+구성원의 글은 대개 대표의 글과 같다. 그대로 실으면 같은 글이 응답에 구성원마다 되풀이된다. 그래서 다음이 모두
+맞으면 구성원의 항목에 `text` 키가 없다. 읽는 쪽은 대표의 `text`를 읽는다.
+
+- 구성원의 글에서 응답에 보일 앞부분(`QUERY_FIELD_CHAR_LIMIT`)이 대표의 글에서 응답에 보일 앞부분 안에 있다.
+- 구성원의 글 전체가 대표의 글이나 대표의 저장 본문 안에 있다. 구성원에만 있는 줄이 있으면 글을 모두 싣는다.
+- 구성원의 글이 상한에서 잘리면, 대표의 `truncation`이 나머지를 읽는 길(원문 위치자나 `ontology_get_node`)을 준다.
+
+글을 뺀 항목에는 글의 `truncation`과 위치자도 없다. `metadata`, `canonical`, 점수, 판본 블록은 그대로다. 노드를 읽지
+못해 글이 빈 구성원은 `text`를 지킨다. 서버 안의 `QueryResult`는 글을 지니므로 조문 경고(#664)는 바뀌지 않는다.
 
 ### 같은 세션의 판 (#1152)
 
@@ -1049,7 +1068,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 
 | 응답 표면 | 바뀌는 것 | 그대로인 것 |
 | --- | --- | --- |
-| MCP `ontology_query` | 저장 본문이 같거나 같은 세션의 판인 결과가 한 건으로 줄어 `total`과 결과 수가 줄 수 있다. 대표 `metadata.folded_duplicates`가 생긴다. `include_canonical_ids`가 참이면 `members` 항목도 `canonical` 보강을 받는다. | 결과 항목의 최상위 키와 점수 규칙 |
+| MCP `ontology_query` | 저장 본문이 같거나 같은 세션의 판인 결과가 한 건으로 줄어 `total`과 결과 수가 줄 수 있다. 대표 `metadata.folded_duplicates`가 생긴다. 대표와 글이 같은 `members` 항목에는 `text`가 없다. `include_canonical_ids`가 참이면 `members` 항목도 `canonical` 보강을 받는다. | 결과 항목의 최상위 키와 점수 규칙 |
 | CLI `query --json-output` | 같다(결과 수, 대표 metadata). | 결과 항목의 최상위 키와 점수 규칙 |
 | CLI `query --json-envelope` | 같다(결과 수, 대표 metadata). | 결과 항목의 최상위 키와 점수 규칙 |
 | REST `/api/query` | 같다(결과 수, 대표 metadata). | 결과 항목의 최상위 키와 점수 규칙 |

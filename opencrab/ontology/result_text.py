@@ -32,6 +32,9 @@ _NODE_VECTOR_KEYS = frozenset({"pack_id", "source", "node_id", "space"})
 # A long value that is part of a text above it is not shown again. A shorter one can
 # be in that text by chance, so only an equal text hides it.
 _REPEAT_MIN_CHARS = 40
+# The properties with the body of a node that has no ``text`` (#1325), and the ones that only name a place.
+_BODY_FIELDS = frozenset({"statement", "description", "summary", "content"})
+_PLACE_FIELDS = frozenset({"source", "heading_path"})
 # A fingerprint, with or without a name such as ``sha256:`` in front (#1116).
 _DIGEST = re.compile(r"(?:[\w-]+:)?[0-9a-fA-F]{32,}")
 # A calendar day, alone or with a time after it (#1295). A year or eight digits can be another number.
@@ -209,6 +212,25 @@ def _node_pieces(
         return pieces + lines([name for name in listed if says_something(name)])
     # Such a result would have no text at all.
     return lines([name for name in others if says_something(name)]) or lines(others)
+
+
+def whole_text(node_id: str, props: Mapping[str, Any]) -> str | None:
+    """All that a result shows of a node without a source body, or None when that does not identify it (#1325).
+
+    The dates and the lines that the metadata of a result can hold are here, so the leg that found the node
+    changes nothing. Neither does the order of the properties. Two nodes with one name and some short
+    values can be different things: a body property or a long text must be there.
+    """
+    props = dict(sorted(provenance.text_properties(props).items()))
+
+    def identifies(name: str, value: Any) -> bool:
+        if not isinstance(value, str) or name in _STRUCTURE_KEYS or name in _PLACE_FIELDS or value.strip() in ("", node_id):
+            return False
+        return name in _BODY_FIELDS or (len(value.strip()) >= _REPEAT_MIN_CHARS and len(value.split()) > 1)
+
+    if not any(identifies(name, value) for name, value in props.items()):
+        return None
+    return "\n".join(_node_pieces(node_id, props, {}, [], True))
 
 
 def origin(

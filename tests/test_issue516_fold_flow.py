@@ -62,12 +62,13 @@ def test_pre_cap_fold_member_real_flow(stack, monkeypatch, cell):
     flow.assert_public_cell(item, cell)
     members = item["metadata"]["folded_duplicates"]["members"]
     assert len(members) == 1
-    flow.assert_public_cell(members[0], cell)
+    # #1323: the text of the member is the text above, so nothing tells about it here.
+    assert "text" not in members[0] and "truncation" not in members[0]
     assert flow.find_reserved(response) == []
     assert caps._wire_length(response) <= caps.QUERY_RESPONSE_CHAR_BUDGET
 
 
-def test_folded_member_keeps_its_own_locator(stack, monkeypatch):
+def test_the_locator_of_a_fold_is_the_one_of_the_result(stack, monkeypatch):
     big = _caps.BIG
     flow.install_vector_leg(stack["vec"], monkeypatch, PACK, NODES, big)
     flow.seed_source_rows(stack["docs"], PACK, NODES, big)
@@ -79,15 +80,12 @@ def test_folded_member_keeps_its_own_locator(stack, monkeypatch):
     representative = response["results"][0]
     members = representative["metadata"]["folded_duplicates"]["members"]
     assert len(members) == 1
-    seen = set()
-    for item in (representative, members[0]):
-        assert "truncation" in item
-        assert "source_locator" in item["truncation"], item["truncation"]
-        locator = item["truncation"]["source_locator"]
-        assert locator["source_id"] == item["node_id"]
-        assert item["truncation"]["fields"][0]["original_chars"] == len(big)
-        assert _caps._read_source(stack, locator) == big
-        seen.add(locator["source_id"])
-    assert seen == set(NODES)
+    locator = representative["truncation"]["source_locator"]
+    assert locator["source_id"] == representative["node_id"]
+    assert representative["truncation"]["fields"][0]["original_chars"] == len(big)
+    assert _caps._read_source(stack, locator) == big
+    # #1323: the member has the same text, so it neither repeats it nor tells about it.
+    assert "text" not in members[0] and "truncation" not in members[0]
+    assert {representative["node_id"], members[0]["node_id"]} == set(NODES)
     assert flow.find_reserved(response) == []
     assert caps._wire_length(response) <= caps.QUERY_RESPONSE_CHAR_BUDGET

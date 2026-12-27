@@ -148,6 +148,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - `ontology_query`의 `offset`은 처음 `limit`개로 된 창 안의 위치다. `limit` 이상이면 맞는 결과가 더 있어도 0건이고 `warnings`가 알린다. `limit`을 키워야만 더 볼 수 있다. REST와 CLI도 같다(#1148).
 - `ontology_query`의 결과에서 `graph_context`가 `null`이면 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 관계가 없다는 뜻이 아니다. 엣지가 더 있으면 `more_edges`가 그 수다(#1151).
 - `ontology_query`의 `warnings`에 `question: no returned result contains 제99조의5`가 있으면 질문한 조문이나 별표가 돌려준 결과에 없다는 뜻이다. `온실관리법 제9조`처럼 법령 이름까지 적혀 있으면 그 번호가 다른 이름의 법령에만 있다는 뜻이다(줄인 이름으로 물었으면 정식 이름의 그 조문이 맞을 수 있으니 결과의 법령 이름을 확인한다). `QX1400R` 같은 품번이면 다른 품번의 값만 나온 것이다(#1302). 옆 조문이나 다른 품번을 근거로 답하지 말고 다시 찾거나 없다고 알린다(#664). 결과의 `relevance`는 재정렬 서버가 준 관련도이고 서버가 있을 때만 있다(#663, `docs/issue-663-rerank.md`).
+- 질문은 같은 언어로 적힌 글을 가장 잘 찾는다. 서버는 질문을 번역하지 않고, 다른 언어의 글을 놓쳐도 경고가 없다. 답이 다른 언어의 글에 있을 수 있으면 `ontology_query`를 그 언어로 한 번 더 부른다(#1324).
 - `ontology_query`에 `spaces`를 주면 관계 탐색도 그 공간 안에서만 한다(#52). 두 공간 사이의 관계가 필요하면 둘을 함께 준다.
 - `ontology_list_nodes`와 `ontology_list_edges`에 준 `pack_id`를 쓸 수 없으면 `warnings`가 오고 그 팩의 것은 0건이다. `pack_family`를 함께 주었으면 계열의 것은 나온다. 없는 팩과 읽을 수 없는 팩은 같은 문장이다(#1148).
 - 순서는 모두 코드 포인트 순서이고 SQLite와 PostgreSQL이 같다.
@@ -336,8 +337,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - 노드의 글이 잘렸고 그 노드를 읽을 수 있으면 `truncation.full_text_tool`이 `ontology_get_node`다. 결과의 `node_id`를 넘기면 지금 저장된
   속성을 자르지 않고 준다. 원문이 잘렸고 증명이 있으면 `ontology_get_source_range`와 `source_locator`다. 둘 다 아니면
   `full_text_unavailable`이다.
-- 저장 본문이 글자까지 같은 결과(다른 팩의 것도, #1301, #1303)와 한 팩에서 같은 세션의 판(`<id>`, `<id>#text`, `<id>#text-<요약값>`)은 한 결과로 접는다. 나머지는
-  `metadata.folded_duplicates`에 있다. `members`는 본문이 같은 결과이고 저마다 `metadata.pack_id`가 있다. `versions`는 같은 세션의 다른 판의 `node_id`와
+- 본문이 글자까지 같은 결과(다른 팩의 것도, #1301, #1303. `statement`나 `description`에 본문이 있는 노드는 모든 속성이 같을 때, #1325)와 한 팩에서 같은 세션의 판(`<id>`, `<id>#text`, `<id>#text-<요약값>`)은 한 결과로 접는다. 나머지는
+  `metadata.folded_duplicates`에 있다. `members`는 본문이 같은 결과이고 저마다 `metadata.pack_id`가 있다. 글이 대표의 `text`에 그대로 있는 구성원에는 `text`가 없다(#1323). `versions`는 같은 세션의 다른 판의 `node_id`와
   `score`다(#1152, [ARCHITECTURE 10절](ARCHITECTURE.md#10-질의-결과의-동일-본문-접기-482)). 다른 판의 글은 `ontology_get_node`로 읽는다.
 - 본문 없는 세션 기록(LogEntry)이 찾아지면 그 자리에 같은 세션의 본문 노드가 나온다. `node_id`는 본문 노드이고 `score`는 기록의 것이다. 기록은
   `metadata.folded_duplicates.versions`에 있다(#1217, [규칙](ARCHITECTURE.md#본문-없는-세션-기록-1217)).

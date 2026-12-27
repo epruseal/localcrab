@@ -112,7 +112,7 @@ MCP 도구 `ontology_query`는 결과 항목의 본문(`text`)과 `metadata`, `g
 - `limit_chars`는 호출에 쓴 `limit`이다. 운영 호출에서 이 값은 `QUERY_FIELD_CHAR_LIMIT`이다.
 - `fields`는 순회 순서대로 잘린 문자열마다 한 항목이다. `path`는 항목 안에서 그 문자열의 위치다. 경로의 키는 입력 객체 키를 그대로 쓰므로 긴 객체 키가 `path`에 실릴 수 있다.
 - `full_text_tool`은 전체 본문을 읽는 도구 이름이다. 인자는 그 항목의 `node_id`다.
-- 접힌 `members`의 항목은 자기 `truncation`을 가진다.
+- 접힌 `members`의 항목은 자기 `truncation`을 가진다. 글이 대표와 같은 항목은 `text`가 없으므로 글의 `truncation`도 없다(#1323, [ARCHITECTURE 10절](ARCHITECTURE.md#구성원의-글-1323)).
 
 ### 선택 팩 처리 `cap_selected_pack(entry, *, limit)`
 
