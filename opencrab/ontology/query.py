@@ -23,6 +23,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1701,6 +1702,7 @@ class HybridQuery:
         that a revision anchor reached carry ``arrivals``. A leg snapshot with
         another record line raises ``VersionEpochMismatchError`` for the whole call.
         """
+        question = unicodedata.normalize("NFC", question)
         source_rows = _SourceRows(self._doc_store)
         # A locator is private proof of a source row inside the caller's full
         # readable scope AND the searched packs. An absent full scope leaves
@@ -3242,7 +3244,7 @@ class HybridQuery:
         # Python would hide every match past the cap.
         try:
             rows = self._graph.search_nodes(
-                keyword, pack_ids=pack_ids, spaces=spaces, limit=limit,
+                unicodedata.normalize("NFC", keyword), pack_ids=pack_ids, spaces=spaces, limit=limit,
                 **({"version": version} if version is not None else {}),
             )
         except _ENDS_THE_QUERY:

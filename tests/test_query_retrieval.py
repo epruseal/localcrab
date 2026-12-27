@@ -134,3 +134,51 @@ def test_reranker_boosts_consensus_and_relation_evidence() -> None:
 
     assert reranked[0]["node_id"] == "revision-reason"
     assert set(reranked[0]["sources"]) == {"bm25", "graph"}
+
+
+def test_decomposed_query_matches_node_and_source(tmp_path):
+    """자모를 합친 질문과 나눈 질문은 같은 노드와 원문을 같은 점수로 찾는다."""
+    from types import SimpleNamespace
+    from unicodedata import normalize
+
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    word = "구름다리"
+    docs = LocalSQLDocStore(str(tmp_path / "docs.db"))
+    off = SimpleNamespace(available=False)
+    hybrid = HybridQuery(off, off, doc_store=docs)
+    try:
+        docs.upsert_node_doc("resource", "Document", "n", {"pack_id": "p", "title": word})
+        docs.upsert_source("s", word, {"pack_id": "p", "node_id": "m"})
+        expected = hybrid.query(word, pack_ids=["p"])
+        assert {r.source for r in expected} == {"bm25", "keyword"}
+        assert hybrid.query(normalize("NFD", word), pack_ids=["p"]).results == expected.results
+    finally:
+        docs.close()
+
+
+def test_decomposed_keyword_fallback(tmp_path):
+    """REST가 빈 결과 뒤에 찾는 그래프에도 질문을 합쳐서 보낸다."""
+    from unicodedata import normalize
+
+    from opencrab.stores.local_graph_store import LocalGraphStore
+
+    graph = LocalGraphStore(str(tmp_path / "graph.db"))
+    try:
+        graph.upsert_node("Document", "n", {"pack_id": "p", "title": "구름다리"}, space_id="resource")
+        hybrid = HybridQuery(None, graph)
+        assert hybrid.keyword_search(normalize("NFD", "구름다리"), pack_ids=["p"])
+    finally:
+        graph.close()
+
+
+def test_decomposed_pack_title_query():
+    """팩 제목을 자모로 나눠 물어도 점수와 맞은 낱말이 같다."""
+    from unicodedata import normalize
+
+    from opencrab.ontology.pack_registry import PackInfo, score_packs
+
+    packs = [PackInfo("p", title="구름다리")]
+    expected = score_packs("구름다리", packs)
+    assert expected
+    assert score_packs(normalize("NFD", "구름다리"), packs) == expected
