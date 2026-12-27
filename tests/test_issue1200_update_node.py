@@ -21,7 +21,9 @@ from tests.test_issue1092_provenance import MODES
 
 dep = claims.dep
 entries = pytest.mark.parametrize("entry", ["mcp", "rest"])
-atomic = pytest.mark.parametrize("dep", MODES[1:], indirect=True)
+versioned = pytest.mark.parametrize("dep", MODES[1:], indirect=True)
+# 저장소마다 커밋하는 배치. PostgreSQL의 기본 구성도 그렇다.
+separate = pytest.mark.parametrize("dep", [MODES[0], MODES[2]], indirect=True)
 NODE = {"node_id": "topic", "space": "concept", "node_type": "Topic", "pack_id": PACK}
 
 
@@ -90,7 +92,7 @@ def test_rename_refreshes_search_and_audits_names(dep, entry):
 
 
 @entries
-@pytest.mark.parametrize("dep", ["five"], indirect=True)
+@separate
 @pytest.mark.parametrize("store,method", [("docs", "upsert_node_doc"), ("vec", "upsert_texts")])
 def test_retry_repairs_missing_store(dep, entry, store, method):
     _add(dep)
@@ -110,7 +112,7 @@ def test_retry_repairs_missing_store(dep, entry, store, method):
 
 
 @entries
-@atomic
+@one_store
 @pytest.mark.parametrize("failure", ["embedding", "write"])
 def test_atomic_failure_changes_nothing(dep, entry, failure):
     _add(dep)
@@ -220,7 +222,7 @@ def test_anchor_and_claim_status_are_protected(dep):
     assert dep.graph.get_node("Claim", "c")["status"] == "promoted"
 
 
-@atomic
+@versioned
 def test_version_target_and_revision_are_protected(dep):
     item = law_item()
     [done] = dep.mcp("ontology_record_versions", batch=batch(item))["items"]
@@ -311,7 +313,7 @@ def test_cas_checks_the_digest_at_write(dep):
 
 
 @entries
-@pytest.mark.parametrize("dep", ["five"], indirect=True)
+@separate
 def test_embedding_failure_is_partial_and_retry_refreshes_vector(dep, entry):
     _add(dep)
     dep.embedder.calls.clear()
