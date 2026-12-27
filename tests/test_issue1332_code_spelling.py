@@ -322,10 +322,14 @@ def test_a_code_that_is_rare_as_the_question_writes_it_stays_rare(make, asked, o
 
 @pytest.mark.parametrize("where", ["node", "source"])
 def test_a_text_that_counts_with_a_code_does_not_name_it(make, where):  # noqa: F811
-    rows = {**OTHER, "right": "KT-4417 벨트", "unit": "KT-4417호 벨트", "joined": "KT4417호 벨트"}
+    """``both``는 다른 코드 때문에 읽는 글이다. 거기에 적힌 "KT-4417호"도 KT-4417이 아니다."""
+    rows = {**OTHER, "right": "KT-4417 벨트", "unit": "KT-4417호 벨트", "joined": "KT4417호 벨트", "both": "KT-4417호 ZX9054 벨트"}
     hq = make(rows) if where == "node" else make({}, rows)
     hits = _nodes(hq, "KT-4417 벨트") if where == "node" else hq._fts_search("KT-4417 벨트", None, 5, pack_ids=["a"])
     assert [h["node_id"] for h in hits if SURE_NAMES in h] == ["right"]
+    question = "KT-4417 ZX-9054"
+    hits = _nodes(hq, question) if where == "node" else hq._fts_search(question, None, 5, pack_ids=["a"])
+    assert {h["node_id"]: h[SURE_NAMES] for h in hits if SURE_NAMES in h} == {"right": ("kt4417",), "both": ("zx9054",)}
 
 
 def test_the_text_that_the_question_names_stays_before_the_other_forms(make, monkeypatch):  # noqa: F811
