@@ -34,10 +34,12 @@ import numpy as np
 
 from opencrab.ontology.article_refs import index_words
 from opencrab.ontology.text_cues import (
+    OTHER_WEIGHT,
     RARE_NAME_DOCS,
     Word,
     can_follow,
     is_name,
+    names_before_endings,
     question_words,
     stacked_forms,
     sure_names,
@@ -197,6 +199,7 @@ class Ranked:
 _EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), (), np.zeros(0, bool))
 
 
+WordRows = tuple[np.ndarray, np.ndarray, int]  # What ``_Forms.word_rows`` gives for one word.
 PhraseRows = tuple[np.ndarray, np.ndarray]  # The FTS rowids with one phrase and their ``bm25()`` values.
 
 
@@ -389,8 +392,9 @@ def has_word_list(conn: sqlite3.Connection) -> bool:
 def phrases(query: str) -> list[Word]:
     """Return the words of ``query``, in query order. A form of a word cannot hold a quote or an operator.
 
-    Then come the sure names that are no word of their own (#1335). In "KT4417인데" the end is no particle, so
-    the word has no reading that a document has. The word stays, because "MP3플레이어" can be the written name.
+    Then come the names that are no word of their own: the sure ones (#1335) and the ones before an ending
+    (#1379). In "KT4417급" and "250kg이면" the end is no particle, so the word has no reading that a document
+    has. The word stays, because "MP3플레이어" and "A4면" can be the written word.
 
     Last come the articles and annexes that are no word of their own (#1369): "제38조" for "제38조제1항" and the
     phrase "별표 13" for "별표 13의". They count apart from the written word. As one word with it, the article and
@@ -400,7 +404,8 @@ def phrases(query: str) -> list[Word]:
     """
     words = question_words(query or "")
     own = {name.lower() for word in words if (name := _own_name(word))}
-    added = [Word(name, (name,)) for name in sorted(sure_names(query or "") - own)]
+    ended = {name.lower() for name in names_before_endings(query or "").values()}
+    added = [Word(name, (name,)) for name in sorted((sure_names(query or "") | ended) - own)]
     for each in index_words(query or ""):
         if any(each in (word.token, *word.stems) for word in words):
             continue
@@ -776,7 +781,7 @@ class _Forms:
         found = [np.repeat(where, counts.astype(np.int64)) for where, counts in map(self.rows, forms)]
         return None if len(np.unique(np.concatenate([have, *found]))) >= limit else found
 
-    def word_rows(self, word: Word) -> tuple[np.ndarray, np.ndarray, int]:
+    def word_rows(self, word: Word) -> WordRows:
         """The rows in scope with a form of ``word``, the count of its forms in each row, and the number of rows for its weight.
 
         The documents choose the reading: the longest stem with a form in scope that no shorter stem explains.
@@ -851,6 +856,14 @@ def build_position(conn: sqlite3.Connection, pack_expr: str, cache: ScopeCache) 
     return now
 
 
+def _either(first: WordRows, second: WordRows) -> WordRows:
+    """The rows of one of two words that say the same. A row that both have keeps the larger count."""
+    where, slot = np.unique(np.concatenate([first[0], second[0]]), return_inverse=True)
+    counts = np.zeros(len(where))
+    np.maximum.at(counts, slot, np.concatenate([first[1], second[1]]))
+    return where, counts, max(len(where), first[2], second[2])
+
+
 def rank(
     conn: sqlite3.Connection,
     query: str,
@@ -874,9 +887,11 @@ def rank(
     if not words:
         return _EMPTY
     names = {word: name.lower() for word in words if (name := _own_name(word))}
-    # Only these can be absent (#1302). A row or a node can hold an added name (#1335) in a form that no search
-    # counts for it: "MP3" in "MP3플레이어".
-    asked = frozenset(names[word] for word in question_words(query) if word in names)
+    # Only these can be absent (#1302). A row or a node can hold another added name (#1335) in a form that no search
+    # counts for it: "MP3" in "MP3플레이어". The search counts each form of a name before an ending (#1379).
+    ended = {token: name.lower() for token, name in names_before_endings(query).items()}
+    own = {names[word] for word in question_words(query) if word in names}
+    asked = frozenset(own.union(ended.values()))
     # The first read pins the snapshot; the cache opens only after it (#667 rule).
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
     cache = open_cache() if open_cache is not None and committed else None
@@ -896,10 +911,19 @@ def rank(
     avgdl_whole = float(tokens_whole) / float(n_whole)
     forms = _Forms(conn, in_scope, n_whole, avgdl_whole, cache)
     rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
-    grouped = [rows_of[word] for word in words]
+    sure = sure_names(query)
+    less: set[Word] = set()
+    for word in words:  # A row with "KT4417용" has the name KT4417 too (#1379).
+        if (name := ended.get(word.token)) and rows_of[word][2]:
+            for other in (other for other in names if names[other] == name):
+                rows_of[other] = _either(rows_of[other], rows_of[word])
+                # A row shows that "PB라면" is a word here. So a row with only "PB" says less than one with the word.
+                if name not in own | sure:
+                    less.add(other)
+    grouped = [(*rows_of[word], OTHER_WEIGHT if word in less else 1.0) for word in words]
     # A common word has only the rows of its written form, so the number of rows tells about the name (#1302).
     absent = asked - {name for word, name in names.items() if rows_of[word][2]}
-    candidates = np.unique(np.concatenate([where for where, _counts, _n in grouped]))
+    candidates = np.unique(np.concatenate([where for where, *_ in grouped]))
     # The row map holds the space and the revision flag, so only the acceptance of a revision
     # needs SQL (#842, #1307).
     kept = np.ones(len(candidates), dtype=bool) if scope.spaces is None else _in_spaces(
@@ -917,7 +941,6 @@ def rank(
     holders = {name: np.unique(np.concatenate([where for where, _n in found])) for name, found in said.items()}
     # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
     n_holders = {name: max(len(holders[name]), *(n for _where, n in found)) for name, found in said.items()}
-    sure = sure_names(query)
     common = frozenset(name for name in sure if n_holders[name] > RARE_NAME_DOCS)
     if not len(candidates):
         return replace(_EMPTY, absent_names=absent, common_names=common)
@@ -925,12 +948,12 @@ def rank(
     avgdl_scope = float(in_scope.tokens) / float(n_scope)
     norm = 1 - B + B * in_scope.lengths[candidates] / avgdl_scope
     scores = np.zeros(len(candidates))
-    for where, counts, n_rows in grouped:
+    for where, counts, n_rows, weight in grouped:
         freq = np.zeros(len(candidates))
         slot, present = _locate(candidates, where)
         freq[slot[present]] = counts[present]
         # FTS5 operation order: score += idf * ((f * (k1 + 1)) / (f + k1 * norm)).
-        scores = scores + idf(n_scope, n_rows) * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
+        scores = scores + weight * idf(n_scope, n_rows) * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
     holds = {name: np.isin(candidates, rows) for name, rows in holders.items() if 0 < n_holders[name] <= RARE_NAME_DOCS}
     rare = np.any([*holds.values()], axis=0) if holds else np.zeros(len(candidates), dtype=bool)
     rowids = in_scope.rowids[candidates]

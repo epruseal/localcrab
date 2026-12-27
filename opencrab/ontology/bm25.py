@@ -18,19 +18,22 @@ import math
 import os
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Set
+from collections.abc import Callable, Container, Iterable, Mapping, Set
 from typing import Any
 
 from opencrab.common.provenance import without_object
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import (
+    HANGUL_RE,
     RARE_NAME,
     RARE_NAME_DOCS,
     SURE_NAMES,
     Form,
     WordCounts,
     WordHits,
+    names_before_endings,
     question_names,
+    question_words,
     sure_names,
 )
 from opencrab.ontology.text_cues import query_terms as _query_terms
@@ -96,13 +99,16 @@ def bm25_idf(n: int, df: int) -> float:
 def _said_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> dict[str, list[str]]:
     """The terms with a document in ``df`` that say each name of ``question``: the name and its joined forms.
 
-    The fragments of a word say nothing here, because a similar word has them too.
+    The fragments of a word say nothing here, because a similar word has them too. The word of a name
+    and an ending ("KT4417용") says the name, and so do its forms (#1379).
     """
+    ended = names_before_endings(question.lower())
+    whole = {term: ended[token] for token, stems in question_words(question.lower()) if token in ended for term in (token, *stems)}
     said: dict[str, list[str]] = {name: [] for name in question_names(question)}
     for term, count in df.items():
         form = forms.get(term)
         # The ASCII part of "LG전자" is a name of the question and also a form of that word (#1154).
-        name = term if term in said else form.name if form is not None and form.joined else ""
+        name = term if term in said else whole.get(term) or (whole.get(form.name, form.name) if form is not None and form.joined else "")
         if count > 0 and name in said:
             said[name].append(term)
     return said
@@ -137,14 +143,24 @@ def name_marks(terms: Set[str], rare: Mapping[str, set[str]], sure: Set[str]) ->
     return {**({RARE_NAME: True} if held else {}), **({SURE_NAMES: surely} if surely else {})}
 
 
-def query_idf(n: int, df: dict[str, int], forms: dict[str, Form]) -> dict[str, float]:
+def query_idf(n: int, df: dict[str, int], forms: dict[str, Form], present: Container[str] = ()) -> dict[str, float]:
     """Return the IDF of each term in ``df``. ``forms`` comes from ``query_terms`` (#1062, #1154).
 
     A form of a name or a word has the IDF of the name at most, times its weight.
     A form is often rarer than the name, but it does not say more.
+
+    The documents choose what "250kg이면" is (#1379), as they do for a particle. A document with that word, alone or
+    with a particle, shows that it is a word there. Then ``Form.other`` does not count, else a short text with
+    "250kg은" would pass the text with the written word. ``present`` has terms of other documents, which ``df`` does not count.
     """
     idf = {}
+    words = {form.name for form in forms.values() if form.other}
+    says = [*((word, word) for word in words), *((term, form.name) for term, form in forms.items()
+            if form.name in words and form.joined and not form.other and HANGUL_RE.search(term))]
+    written = {word for term, word in says if df.get(term) or term in present}
     for term, count in df.items():
+        if term in forms and forms[term].other and forms[term].name in written:
+            continue
         idf[term] = bm25_idf(n, count)
         if term in forms:
             form = forms[term]

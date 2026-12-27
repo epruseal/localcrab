@@ -67,6 +67,14 @@ def test_a_number_with_a_particle_is_one_word(make, question, token, number):  #
         assert terms.count(number) == 1 and forms[number].reading and forms[number].name == token
 
 
+@pytest.mark.parametrize("words", [("제38조까지는", "제38조는"), ("제38조까지는", "제38조에서만"), ("제38조는", "제38조의")])
+def test_the_order_of_two_words_with_the_article_changes_nothing(words):
+    """두 낱말이 함께 갖는 조문은 어느 쪽의 꼴도 아니다. 앞의 낱말의 꼴로 세면 물은 차례에 따라 점수가 달라진다."""
+    (terms, forms), (turned, turned_forms) = query_terms(" ".join(words)), query_terms(" ".join(words[::-1]))
+    assert sorted(terms) == sorted(turned) and forms == turned_forms
+    assert forms["제38조"].name == "제38조" and terms.count("제38조") == 1
+
+
 def test_an_annex_of_one_digit_is_not_added_to_the_node_question(make):  # noqa: F811
     """색인에는 '별표12'의 조각 '별표1'도 있어, 더하면 다른 별표를 인용한 노드가 앞에 온다."""
     assert "별표1" not in query_terms("별표 1의 기준")[0] and "별표12" in query_terms("별표 12의 기준")[0]

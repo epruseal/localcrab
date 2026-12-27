@@ -61,13 +61,16 @@ def tokenize(text: str) -> list[str]:
 # 그 함수를 고치면 색인을 다시 만들어야 한다. 그래서 질의를 나누는 쪽에서 이름을 더한다.
 # 이름은 하이픈과 점으로 이은 코드까지 한 덩어리로 보고, 영문 글자가 있는 두 글자 이상만 센다. 숫자만 있으면 조사와 단위를
 # 가를 수 없다("3과", "360도", "2024부터").
-_NAME_AND_PARTICLE_RE = re.compile(
+_NAME = (
     r"(?<!\w)(?<![A-Za-z0-9_][.-])(?=[0-9_.-]{0,64}[A-Za-z])(?=[A-Za-z0-9_.-]{2})"
     r"((?:[A-Za-z0-9_]+[.-])*([A-Za-z0-9_]+))"
-    r"(?:에게서|에게|에서|에|으로서|으로써|으로|로서|로써|로|이랑|랑|이나|나|이라는|라는|이라고|라고|이란|란|이며|하고"
-    r"|부터|까지|처럼|보다|마다|와|과|은|는|이|가|을|를|의|도|만|인)"
-    r"(?:부터|까지|는|은|도|만|의|을|이)?(?!\w)"
 )
+_AFTER_NAME = (
+    r"에게서|에게|에서|에|으로서|으로써|으로|로서|로써|로|이랑|랑|이나|나|이라는|라는|이라고|라고|이란|란|이며|하고"
+    r"|부터|까지|처럼|보다|마다|와|과|은|는|이|가|을|를|의|도|만|인"
+)
+_LAST = r"(?:부터|까지|는|은|도|만|의|을|이)?(?!\w)"
+_NAME_AND_PARTICLE_RE = re.compile(rf"{_NAME}(?:{_AFTER_NAME}){_LAST}")
 # 한글과 붙은 영문 낱말. 다른 글자와 붙은 조각("café는"의 "caf")은 낱말이 아니다.
 _ASCII_PART_RE = re.compile(r"(?<![^\W가-힣])(?=[0-9_]*[a-z])[a-z0-9_]{2,}(?![^\W가-힣])")
 # 이름의 다른 꼴이 이름 하나에 견주어 갖는 몫. 조각은 모두 합쳐서 센다. 붙은 꼴은 여럿이어도 큰 것 하나만 센다(``Form``).
@@ -75,16 +78,23 @@ _ASCII_PART_RE = re.compile(r"(?<![^\W가-힣])(?=[0-9_]*[a-z])[a-z0-9_]{2,}(?![
 # 적은 문서가 질의의 나머지 낱말이 맞는 문서를 이긴다.
 FRAGMENTS_WEIGHT = 0.5
 JOINED_WEIGHT = 0.7
+# "PB라면"이라고 적은 글이 있을 때 이름 "PB"의 몫(#1379). 짧은 글은 길이 보정을 더 받으므로 낮게 둔다. "PB라면"의 글도 받는다.
+OTHER_WEIGHT = 0.35
 # 문서가 이름 뒤에 흔히 붙이는 조사. 질의의 조사와 달라도 같은 이름이다.
 _COMMON_PARTICLES = ("은", "는", "이", "가", "을", "를", "의", "에", "로", "으로", "와", "과", "도", "만", "에서",
                      "에는", "에서는", "까지", "부터", "처럼", "보다", "라는", "이라는", "이란", "란", "이나", "나")
 
 
 # "이다"의 꼴(#1368). 영문이 든 줄기에만 붙인다. 한글 뒤에서는 다른 낱말이 되고("피고인"), 수 뒤에서는 뜻이 갈린다("4인", "3면").
-# 질문에서 떼는 조사의 목록(``PARTICLES``)과 다르다. 문서의 꼴을 만들 때만 쓴다. 실제 글에서 흔한 것만 골랐다.
-# "용"은 넣지 않는다. "KT4417용 필터"는 필터의 글이라, 그런 글이 많으면 KT4417을 설명한 글을 밀어낸다.
+# 문서의 꼴을 만들 때와 질문에서 뗄 때(#1379) 함께 쓴다. 한글 낱말에서 떼는 조사(``PARTICLES``)와는 다르다. 실제 글에서 흔한 것만 골랐다.
+# "용"은 넣지 않고 질문에서 떼기만 한다. "KT4417용 필터"는 필터의 글이라, 그런 글이 많으면 KT4417을 설명한 글을 밀어낸다.
 _NAME_ENDINGS = ("이다", "다", "입니다", "인", "이고", "이면", "면", "이므로", "이라", "라", "이었다", "였다", "이지만", "인데",
                  "이라면", "라면")
+
+
+# 질문에서 값이나 이름 뒤에 붙는 말(#1379): "이다"의 꼴, "일 때"의 "일", "용", "짜리". 뒤의 둘에는 조사와 "이다"의 꼴이 또 붙는다.
+_ENDING = "|".join((*_NAME_ENDINGS, "일"))
+_NAME_AND_ENDING_RE = re.compile(rf"{_NAME}(?:(?:용|짜리)(?:{_AFTER_NAME}|{_ENDING})?|{_ENDING}){_LAST}")
 
 
 def _name_endings(stem: str) -> tuple[str, ...]:
@@ -100,6 +110,16 @@ def words_and_names(text: str) -> list[tuple[str, str | None]]:
     """
     names = {m.start(2): m.group(2) for m in _NAME_AND_PARTICLE_RE.finditer(text)}
     return [(m.group(), names.get(m.start())) for m in re.finditer(r"\w+", text)]
+
+
+def names_before_endings(text: str) -> dict[str, str]:
+    """The ``\\w+`` tokens of a QUERY that are a name and an ending which is no particle, with the name (#1379).
+
+    "250kg이면 10kW용은" gives ``{"250kg이면": "250kg", "10kW용은": "10kW"}``. The ending can also be a part of the
+    word ("A4면"), so the caller looks for the token too. A number alone is no name here ("KT-4417인데", "30분이면").
+    """
+    return {text[m.start(2):m.end()]: m[2] for m in _NAME_AND_ENDING_RE.finditer(text)
+            if is_name(m[2]) and re.search(r"[A-Za-z]", m[2]) and not _NAME_AND_PARTICLE_RE.match(text, m.start())}
 
 
 # 원문 키워드 검색이 한 낱말로 보는 끝(#1063). 질의에서 뗄 때와 꼴을 만들 때 같은 목록을 쓴다. "인"은 넣지 않는다.
@@ -294,6 +314,7 @@ class Form(NamedTuple):
     weight: float
     joined: bool     # the name with a particle, or the ASCII part of the word; False is a fragment
     reading: bool = False  # the word without a particle
+    other: bool = False    # "250kg은" for "250kg이면": it counts when no document has the written word (#1379, ``bm25.query_idf``)
 
 
 def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
@@ -306,6 +327,10 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     name, which has some of the fragments, stays below the name. A name of two
     or three characters is a fragment itself and needs only the joined form
     that the question has.
+
+    A name with another ending ("250kg이면", #1379) stays one word, because the ending can be a part of it
+    ("A4면"). It is a form of itself, not one of ``tokens``, because a document with it gets a share for the name too.
+    The joined forms of the name are forms of that word when no document has the word itself.
 
     A name without a particle gets the joined forms too, when the question has
     Hangul (#1063). In a question without Hangul only a sure name gets them
@@ -332,17 +357,34 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     tokens: list[str] = []
     forms: dict[str, Form] = {}
     korean = HANGUL_RE.search(text)
+    ended = names_before_endings(text)
+    named = {name or token for token, name in words_and_names(text)}  # These bring their own forms.
 
     def add(term: str, form: Form) -> None:
         other = forms.setdefault(term, form)
         if other.name != form.name:
             forms[term] = Form(term, max(other.weight, form.weight), False)
 
+    def add_ended(token: str, name: str) -> None:
+        """Add the word of a name and an ending, the word with a particle, and the name with one (#1379)."""
+        add(token, Form(token, 1 + OTHER_WEIGHT, False))  # A document with the word has the name too.
+        if len(token) > 3:
+            stem = _stems(token)[-1]  # "10kw용" for "10kw용은"
+            for particle in _COMMON_PARTICLES:
+                add(stem + particle, Form(token, JOINED_WEIGHT, True))
+        if len(name) > 3 and name not in named:
+            for particle in (*_COMMON_PARTICLES, *_name_endings(name)):
+                add(name + particle, Form(token, JOINED_WEIGHT, True, other=True))
+        named.add(name)
+
     for token, name in words_and_names(text):
         if name is None:
             words = tokenize(token)
             parts = _ASCII_PART_RE.findall(token) if HANGUL_RE.search(token) else []
-            tokens.append(token)
+            if token in ended:
+                add_ended(token, ended[token])
+            else:
+                tokens.append(token)
             for part in parts:
                 add(part, Form(token, JOINED_WEIGHT, True))
             pieces = {w for w in words if len(w) == 2 or len(w) == 3 and not HANGUL_RE.search(w)}
@@ -367,11 +409,10 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     # The article is a word of its own in "제38조제1항" (#1369). In "제38조는" and "제38조의2에서" it is a reading of the word.
     # "별표1" is not added: the index has it as a piece of "별표12" too, so the wrong annexes would get the points.
     for article in (each for each in index_words(text) if " " not in each and (each.startswith("제") or len(each) > 3)):
-        if article in tokens or (article in forms and forms[article].reading):
-            continue
-        if word := next((t for t in tokens if t.startswith(article) and can_follow(article, t[len(article):])), None):
+        words = [t for t in tokens if t.startswith(article) and can_follow(article, t[len(article):])]
+        for word in words:
             add(article, Form(word, JOINED_WEIGHT, True, reading=True))
-        else:
+        if not words:
             tokens.append(article)
     # A word that the question also has on its own is not a form.
     for token in tokens:
