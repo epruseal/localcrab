@@ -30,7 +30,9 @@ from opencrab.ontology.text_cues import (
     Form,
     WordCounts,
     WordHits,
+    names_before_endings,
     question_names,
+    question_words,
     sure_names,
 )
 from opencrab.ontology.text_cues import query_terms as _query_terms
@@ -108,20 +110,35 @@ def _said_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) ->
     return said
 
 
+def _written_names(question: str, df: Mapping[str, int]) -> dict[str, set[str]]:
+    """The words with a document in ``df`` that are a name of ``question`` and an ending, by name (#1379).
+
+    A document with the written "KT4417용" has the name. It does not tell how common the name is.
+    """
+    ended, found = names_before_endings(question.lower()), dict[str, set[str]]()
+    for token, stems in question_words(question.lower()):
+        if token in ended:
+            found.setdefault(ended[token], set()).update(term for term in (token, *stems) if df.get(term))
+    return found
+
+
 def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> dict[str, set[str]]:
     """The rare names of ``question`` that a document has, with the terms of ``df`` that say each (#1218).
 
     ``df`` counts the documents of the requested packs. The counts of a name and its joined
     forms add up, so a document with two of them counts twice and a name in ``RARE_NAME_DOCS``
     documents or fewer can stay without the mark, but a name in more never gets it.
+    The word of a rare name and an ending says the name too, unless that word is common (#1379).
     """
-    said = _said_names(question, df, forms).items()
-    return {name: set(terms) for name, terms in said if terms and sum(df[t] for t in terms) <= RARE_NAME_DOCS}
+    said, written = _said_names(question, df, forms).items(), _written_names(question, df)
+    return {name: {*terms, *(t for t in written.get(name, ()) if sum(df[w] for w in written[name]) <= RARE_NAME_DOCS)}
+            for name, terms in said if terms and sum(df[t] for t in terms) <= RARE_NAME_DOCS}
 
 
 def absent_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> frozenset[str]:
     """The names of ``question`` that no document of the requested packs holds (#1302). ``df`` is as in ``rare_names``."""
-    return frozenset(name for name, terms in _said_names(question, df, forms).items() if not terms)
+    written = _written_names(question, df)
+    return frozenset(name for name, terms in _said_names(question, df, forms).items() if not terms and not written.get(name))
 
 
 def common_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> frozenset[str]:

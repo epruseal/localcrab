@@ -101,7 +101,8 @@ def test_any_end_finds_what_a_particle_finds(make, end):  # noqa: F811
     assert want[1:] == (frozenset(), frozenset())
     assert _told(_source_hits(hq, f"KT4417{end}")) == want
     missing = _source_hits(hq, f"KT4418{end}")
-    assert list(missing) == [] and missing.absent_names == frozenset()
+    # #1379: 질문에서 떼는 말이 붙었으면 없는 이름을 알린다. 다른 한글은 이름의 한 부분일 수 있어 알리지 않는다.
+    assert list(missing) == [] and missing.absent_names == ({"kt4418"} if end in ("인데", "용", "이면") else frozenset())
 
 
 @pytest.mark.parametrize(("question", "text"), [
@@ -128,9 +129,9 @@ def test_a_name_written_together_with_hangul_is_still_found(make, question):  # 
 
 @pytest.mark.parametrize("sources", [{}, OTHER], ids=["nodes", "both"])
 @pytest.mark.parametrize(("text", "end"), [
-    ("KT4417은 붉은 등이다. KT4417을 본다", "인데"), ("KT4417은 붉은 등이다", "이라던데"), ("KT4417용 부품 상자", "용")])
+    ("KT4417은 붉은 등이다. KT4417을 본다", "이야"), ("KT4417은 붉은 등이다", "이라던데"), ("KT4417용 부품 상자", "용")])
 def test_a_name_that_only_a_node_outside_the_answer_holds_is_not_told_as_absent(make, sources, text, end):  # noqa: F811
-    """노드 검색은 ``KT4417은``을 ``KT4417인데``의 이름으로 세지 않는다. 원문 검색까지 없다고 하면 거짓 경고가 나온다."""
+    """노드 검색은 ``KT4417은``을 ``KT4417이야``의 이름으로 세지 않는다. 원문 검색까지 없다고 하면 거짓 경고가 나온다."""
     rest = "벨트가 멈추면 담당자는 전원을 켜나"
     hq = make({**OTHER, "right": text, **{f"near{i}": f"{rest} {i}" for i in range(30)}}, sources)
     outcome = _ask(hq, f"KT4417{end} {rest}", limit=3)
@@ -149,7 +150,7 @@ def test_the_joined_word_does_not_make_the_name_common(make):  # noqa: F811
 
 @pytest.mark.parametrize(("question", "added"), [
     ("KT4417인데 왜 멈춰?", ["kt4417"]), ("ZX90R급 KT4417용", ["kt4417", "zx90r"]), ("KT4417은 KT4417인데", []), ("KT4417 인데", []),
-    ("LG전자 360도 2024년형 API인데 220V용", []), ("KT-4417인데 A-3동 B-101호", []), ("벨트가 멈춤", []), ("", []),
+    ("LG전자 360도 2024년형 API인데 220V용", ["220v", "api"]), ("KT-4417인데 A-3동 B-101호", []), ("벨트가 멈춤", []), ("", []),
 ])
 def test_only_a_sure_name_without_its_own_word_is_added(question, added):
     assert phrases(question) == [*question_words(question), *(Word(name, (name,)) for name in added)]
