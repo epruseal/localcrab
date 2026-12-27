@@ -3571,7 +3571,7 @@ class HybridQuery:
             # response (pack.py's legacy ingest path, via write_source) --
             # str(exc) here would put a vector backend's own error text
             # there. The caller gets only the exception's type name.
-            # #906: 이 쓰기가 임베딩을 하므로 운영 기록에도 예외 형 연쇄만
+            # #906: 이 쓰기가 임베딩을 하므로 운영 기록에도 정제한 연쇄만
             # 싣고 추적은 싣지 않는다.
             logger.warning("Vector write failed: %s", redacted_chain_text(exc))
             result["stores"]["vector"] = f"error: {type_or_action(exc)}"

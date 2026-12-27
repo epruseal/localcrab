@@ -5,21 +5,17 @@ from __future__ import annotations
 import math
 import re
 
-
-class _EmbeddingError(RuntimeError):
-    """Keep the log reason separate from the caller's message."""
-
-    def __init__(self, message: str, *, reason: str = "") -> None:
-        super().__init__(message)
-        self.message = message
-        self.reason = reason
+from opencrab.observability.error_origin import DiagnosticError
 
 
-class EmbeddingAnswerError(_EmbeddingError):
-    """임베딩은 돌아왔지만 설정한 모델의 것이 아니다(#1233)."""
+class EmbeddingAnswerError(DiagnosticError):
+    """모델 이름, 차원과 조치만 담은 안내를 기록에도 쓴다(#1233)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, log_reason=message)
 
 
-class LocalModelUnavailableError(_EmbeddingError):
+class LocalModelUnavailableError(DiagnosticError):
     """로컬 대체 모델을 쓸 수 없다: 설치되지 않았거나, 내려받지 못했거나, 설정한 모델과 다르다(#1241)."""
 
 
@@ -45,8 +41,7 @@ def require_dim(vectors: list[list[float]], dim: int, who: str) -> list[list[flo
     for vector in vectors:
         if len(vector) != dim:
             raise EmbeddingAnswerError(
-                f"{who} returned {len(vector)} dimensions, but EMBED_DIM is {dim}",
-                reason=f"dimension_mismatch expected={dim} actual={len(vector)}",
+                f"{who} returned {len(vector)} dimensions, but EMBED_DIM is {dim}"
             )
     return vectors
 

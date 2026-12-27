@@ -551,7 +551,10 @@ def ontology_update_node(
         ctx["hybrid"].invalidate_bm25_cache()
         billed = ctx["billing"].on_node_write("default", current_principal().user_id, result["space"], result["node_type"])
         if not billed.get("ok"):
-            logger.warning("on_node_write billing event failed to persist (node update): %s", billed.get("error"))
+            logger.warning(
+                "on_node_write billing event failed to persist (node update): %s",
+                billed.get("error_summary", "billing_write_failed"),
+            )
         return result
     except (property_patch.NodeNotFoundError, PackNotFoundError):
         return {"error": property_patch.NO_NODE}

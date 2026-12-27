@@ -430,9 +430,8 @@ def reject_single_root(directory: str) -> None:
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as exc:
-            raise UnreadableFolderError(
-                f"{_UNREADABLE_FOLDER} ({exc.strerror})", log_reason="Check data folder permissions.",
-            ) from exc
+            reason = os.strerror(exc.errno) if exc.errno is not None else type(exc).__name__
+            raise UnreadableFolderError(f"{_UNREADABLE_FOLDER} ({reason})") from exc
         from opencrab.stores._single_layout import refusal_advice
 
         advice = refusal_advice(directory)

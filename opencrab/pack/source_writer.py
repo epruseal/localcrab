@@ -485,7 +485,7 @@ def write_source(
             try:
                 prepared = vector.prepare_upsert_vectors([text])
             except Exception as exc:
-                # #906: 임베딩 백엔드의 문장은 경로, 호스트, URL을 담을 수 있다. 예외 형 연쇄만
+                # #906: 임베딩 백엔드의 문장은 경로, 호스트, URL을 담을 수 있다. 정제한 연쇄만
                 # 싣고 추적은 싣지 않는다.
                 logger.warning("Source embedding preparation failed: %s", redacted_chain_text(exc))
                 return {"source_id": source_id, "metadata": meta, "stores": {
@@ -659,7 +659,7 @@ def _write_source_legs(
             vector_result = hybrid.ingest(text=text, source_id=source_id, metadata=meta)
     except Exception as exc:  # noqa: BLE001 -- store failure, reported (#158)
         # #168: same rationale as the doc-store catch above.
-        # #906: 이 호출이 임베딩을 하므로 기록에는 예외 형 연쇄만 싣고 추적은 싣지 않는다.
+        # #906: 이 호출이 임베딩을 하므로 기록에는 정제한 연쇄만 싣고 추적은 싣지 않는다.
         logger.warning(
             "vector store ingest failed for source_id=%s: %s",
             source_id, redacted_chain_text(exc),

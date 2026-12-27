@@ -152,20 +152,22 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
 
 ## 정보 보호와 용량
 
-- 입력 원문, 예외 원문, 자격증명, 개인정보와 팩 내용을 기록하지 않는다. 필요한 구분은 정제된 식별자, 고정된 상태 코드와 집계값으로 한다. 식별자가 민감 정보를 복원하지 않는지도 확인한다.
+- 입력 원문, 외부 예외 문장, 자격증명, 개인정보와 팩 내용을 기록하지 않는다. 필요한 구분은 정제된 식별자, 고정된 상태 코드와 집계값으로 한다. 식별자가 민감 정보를 복원하지 않는지도 확인한다.
 - 제품과 스크립트가 만드는 SQLAlchemy 엔진은 방언과 무관하게 `hide_parameters=True`로 만든다(#888). 그러면 예외 문장과 엔진 INFO 기록에 바인드 매개변수가 실리지 않는다. `tests/test_issue888_engine_hide_parameters.py`가 생성 지점 전체를 구문 트리로 검사한다. 엔진 INFO 기록에는 자리표시자가 있는 SQL 문장이 남을 수 있다. 예외 기록에는 SQL 문장을 싣지 않는다. 값이 필요하면 DB 사본이나 시험 DB에서 같은 입력으로 재현한다. 엔진의 `echo`도 이 설정에서 매개변수를 숨기므로 우회 수단이 아니다. 다만 `sqlalchemy.engine` DEBUG 수준(`echo="debug"`)은 결과 행을 기록하므로 운영에서 켜지 않는다. DB 서버가 오류 문장에 싣는 값(`DETAIL`의 행 값, 형 변환 오류의 입력값, `LINE` 발췌)과 PostgreSQL 서버 로그는 이 설정으로 막히지 않는다. 아래 두 항목이 그 처리다(#892).
 - 운영 기록의 예외(#909, #892). `opencrab`을 import하면 `opencrab/observability/db_errors.py`가 프로세스의 기록 factory를 감싼다. 모든 logger에 같은 규칙을 적용한다.
-  - 예외는 메시지 객체, 서식 인자 또는 `exc_info`로 넘긴다. 예외를 먼저 문자열로 바꾸지 않는다. factory는 예외 문장 없이 형 이름과 진단 식별자로 연쇄를 요약한다. 원인, 문맥, SQLAlchemy의 `orig`와 예외 묶음의 하위 예외를 따른다.
-  - `exc_info`가 있으면 파일의 기본 이름, 줄 번호와 함수 이름을 `exc_text`에 남기고 `exc_info`를 비운다. 소스 줄, 디렉터리, 지역 변수와 예외 메모는 적지 않는다. 마지막 줄에는 숨긴 원인도 요약한다.
+  - 예외는 메시지 객체, 서식 인자 또는 `exc_info`로 넘긴다. 예외를 먼저 문자열로 바꾸지 않는다. factory는 형 이름과 진단 식별자로 연쇄를 요약한다. 아래에서 허용한 안내만 덧붙인다. 원인, 문맥, SQLAlchemy의 `orig`와 예외 묶음의 하위 예외를 따른다.
+  - `OperatorActionError`의 문장은 고정 사유다. 운영 기록, 응답과 영수증에 그대로 싣는다. 경로, 호스트 이름, 팩 이름과 저장된 값을 넣지 않는다.
+  - `exc_info`가 있으면 경로의 마지막 두 부분(`ontology/query.py` 등), 줄 번호와 함수 이름을 `exc_text`에 남기고 `exc_info`를 비운다. 같은 프레임이 반복되면 표준 추적처럼 접는다. 소스 줄, 상위 경로, 지역 변수와 예외 메모는 적지 않는다. 마지막 줄에는 숨긴 원인도 요약한다.
   - 식별자는 psycopg2의 SQLSTATE, 제약, 표와 열 이름, SQLite의 `sqlite_errorname`, OS의 `errno` 이름이다. 예를 들어 `SQLITE_BUSY`는 SQLite 경합이고 `EADDRINUSE`는 서버 주소를 이미 쓰는 경우다. uvicorn 접속 기록은 기존 서식과 토큰 가림 규칙을 따른다.
-  - 입력값이 섞일 수 있는 예외 문장에서 사유를 추출하지 않는다. 실패를 판정하는 코드가 사유를 별도로 준다.
+  - 입력값이 섞일 수 있는 예외 문장에서 사유를 추출하지 않는다. `DiagnosticError`는 실패를 판정하는 코드가 정한 `log_reason`만 기록에 덧붙인다.
 
     | 자리 | 기록에 남기는 사유 |
     | --- | --- |
     | 노드 BM25 가지치기 | 일관성 검사에서 어긋난 항목을 남긴다. |
     | 관계 요구와 스키마 팩 검사 | 잘못된 규칙을 남긴다. 알 수 없는 키와 잘못된 이름의 값은 뺀다. |
-    | 노드와 엣지 적재, 팩 복제 | 검증기의 속성 규칙과 형 또는 판본 오류 코드를 남긴다. 영수증의 예외 안내는 조회나 쓰기 실패 코드로 바꾼다. |
-    | 임베딩 재시도와 폴백 | 모델이나 차원의 불일치, 로컬 모델을 쓰지 못한 사유를 남긴다. 모델 이름은 기존 가림 규칙을 따른다. |
+    | 노드와 엣지 적재, 팩 복제 | 검증기의 속성 규칙과 형 또는 판본 오류 코드를 남긴다. 영수증의 `error: ` 상태는 보존한다. 끝점 유형 조회 실패의 상세 안내만 `endpoint_lookup_failed`로 바꾼다. |
+    | 임베딩 재시도와 폴백 | `EmbeddingAnswerError`는 모델 이름을 가린 뒤 차원이나 모델 불일치에 관한 안내 전체를 `log_reason`으로 쓴다. `LocalModelUnavailableError`는 짧은 사유 코드만 쓴다. |
+    | 청크와 vault 가져오기 | 다른 팩의 소유, 벡터 메타데이터 손상, 원문 충돌의 고정 안내를 남긴다. |
     | 서버 시작과 저장소 쓰기 | 예전 인증 설정, 미등록 팩과 데이터 폴더 오류의 조치를 남긴다. 설정값, 팩 이름과 경로는 뺀다. |
 
   - 문자열을 미리 만들어야 하는 기록에는 `redacted_chain_text`를 쓴다. 적재기의 `_safe_str`와 과금 결과의 `error_summary`가 그 예다. 과금 결과의 `error`는 CLI용이다. 두 HTTP 앱의 `RequestContextApp`은 Starlette가 시작과 종료 실패에 붙인 추적 문자열을 서버에 보내기 전에 교체한다.
@@ -184,7 +186,7 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
   - 라이브 서버의 설정 변경은 별도 승인 사안이다. 이 저장소의 변경은 compose 파일과 이 문서뿐이다.
   - 시험: compose 인자 고정 시험은 늘 돈다. 일회용 컨테이너로 서버 로그를 확인하는 시험은 docker가 필요하므로 `OPENCRAB_PG_SERVER_LOG_PROBE=1`로 켠다.
 - 원격 호출자가 받는 응답(#168, #895): 넓은 catch가 잡은 예외는 응답에 고정 문구와 예외 형 이름만 싣는다. `opencrab/mcp/tools/_registry.py`의 `safe_tool_error`가 그 문구를 만들고 형 연쇄와 추적을 운영 기록에 남긴다. REST `GET /api/nodes`, `GET /api/edges`의 500 응답도 이 함수를 쓴다. 범위 조회 실패도 같다. REST `POST /api/nodes`, `POST /api/edges`, `POST /api/ingest`의 저장 실패 응답은 고정 문구와 저장소 상태만 싣는다(#927, #948). 원문 영수증의 그래프 거부 상태에는 이 패키지의 예외 문장이 들 수 있으므로 REST는 고정 문구로 바꿔 싣는다. 예외로 끝난 쓰기의 상태에는 형 이름만 적고, 이 함수가 운영 기록에 진단 요약을 남긴다. REST 요청 모델의 검증 오류 응답은 보낸 값(`input`)을 되돌려 쓰지 않는다(#678). REST 사용량 집계의 `detail`은 형 이름이고 원인은 경고 기록 한 줄이다. `GET /api/usage`와 `POST /api/ingest` 응답의 사용량 항목이 이 집계를 쓴다. `log_safe_text`와 기록용 연쇄 요약도 응답에 싣지 않는다. 전자는 일반 예외 문장을, 후자는 데이터에서 만든 제약 이름을 담을 수 있다.
-  - 예외: `OperatorActionError`(`opencrab/observability/error_origin.py`)를 상속한 예외는 원인과 운영자의 조치를 고정 문장으로 적는다. 형 이름만 싣는 응답과 영수증도 `type_or_action`으로 이 문장을 싣는다. 문장에 경로, 호스트 이름, 팩 이름과 저장된 값을 넣지 않는다. 다른 데이터 디렉터리의 PostgreSQL 쓰기 거부(#947)와 저장소 파일 유실이 여기에 속한다.
+  - `type_or_action`(`opencrab/observability/error_origin.py`)은 위 `OperatorActionError` 규칙을 적용한다. 다른 데이터 디렉터리의 PostgreSQL 쓰기 거부(#947)와 저장소 파일 유실이 여기에 속한다.
   - 시작하지 못한 쓰기(#1054): `NotStartedError`(같은 모듈)를 상속한 예외는 형 이름에 다시 보내라는 고정 문장을 붙인다. 예외 문장에는 잠금 파일의 경로가 있으므로 싣지 않는다. 요청 하나가 통째로 끝나는 MCP와 REST의 응답만 `request_error`로 붙인다. 줄마다 저장하는 CLI 적재는 앞줄이 이미 저장됐을 수 있으므로 형 이름만 낸다.
   - 좁은 catch(`ValueError` 계열, `NodeIdentityConflict`, `EdgeIdentityConflict`)의 422와 MCP 도구 오류: 형으로는 작성된 안내와 드라이버가 저장된 값을 읽다 올린 `ValueError`를 가를 수 없다. 그래서 `client_error_text`(같은 모듈)는 추적의 마지막 프레임이 `opencrab` 패키지 안일 때만 예외 문장을 돌려준다. 그 밖이면 `safe_tool_error`의 문구다. 판정은 `opencrab/observability/error_origin.py`에 있다. 파일 이름이 절대 경로가 아니거나(`<string>` 같은 의사 이름, 상대 경로) 추적이 없으면 밖으로 본다. 작업 폴더에 따라 판정이 바뀌지 않게 하려고 이런 이름은 경로로 풀지 않는다. 저장소에 닿는 좁은 catch는 이 함수를 쓴다(REST 422 전부, MCP `ontology_add_node`, `ontology_add_edge`, `harness_promotion_apply`, `pack_publish`, `pack_ingest`의 근거 노드와 원문 쓰기 오류와 엣지 식별 충돌과 끝점 노드의 소유 거부와 공간 불일치, `ontology_lever_simulate`). 순수 입력 검사만 감싸는 catch는 문장을 그대로 싣는다. `harness_promotion_apply`의 실제 적용은 속성 스키마 거부의 문장이 속성 값을 인용하므로, 검증기가 남긴 요약(속성 이름, 규칙, 형 이름)으로 문장을 만든다(#613). 로컬 명령인 `crabharness promotion-apply`는 이 절의 대상이 아니다. 거부한 예외의 문장을 그대로 출력한다.
   - 분석 도구의 그래프 읽기 실패(#994): `opencrab/ontology/impact.py`는 실패를 빈 목록으로 감추지 않는다. `ontology_impact`와 `ontology_lever_simulate`의 `graph_error`에는 고정 문구와 형 이름만 싣고, 예외는 객체로 경고 기록에 넘긴다. 읽을 수 없는 노드는 없는 노드와 같은 응답(`found: false`)이며 이 필드를 만들지 않는다. 시험: `tests/test_capped_graph_reads.py`.
@@ -194,7 +196,7 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
   - 시험: `tests/test_issue895_rest_error_redaction.py`.
 - 연결 문자열과 연결 오류(#713): 데이터베이스 URL을 출력이나 기록에 실을 때는 `opencrab/observability/url_text.py`의 `redacted_url`을 쓴다. 방식, 사용자, 호스트, 포트, DB 이름만 남는다. 비밀번호는 `***`이고 질의 문자열은 값과 키를 싣지 않는다. 해석하지 못하거나 해석기가 비밀번호 일부를 다른 칸으로 읽을 수 있는 입력(인코딩하지 않은 `@`가 둘 이상, `@` 앞의 `?`, `#`, 해석되지 않은 사용자 칸)과 표시 문자열에 비밀번호가 들어가는 입력(사용자 이름이나 DB 이름이 비밀번호와 같은 URL)은 전체를 가린 고정 문구다. 쉼표로 적은 다중 호스트 URL도 해석되지 않아 가려진다. 호스트를 빠뜨린 입력의 한계는 모듈 docstring에 있다.
   - 해석 실패: SQLAlchemy `make_url`의 오류 문장은 입력 일부를 싣는다(호스트를 빠뜨린 URL은 비밀번호를 포트로 읽어 `int()` 오류에 싣는다). `opencrab/stores/_pg_url.py`의 `normalize_pg_url`과 `pg_connect_args`는 해석 실패, UTF-8로 바꿀 수 없는 문자열(UTF-8이 아닌 바이트의 surrogate escape), 재직렬화 실패를 값 없는 `UnparseableDatabaseURLError`(`ArgumentError`와 `ValueError`의 하위 형)로 바꾼다. 새 예외는 `except` 블록 밖에서 올려 원래 예외를 `__context__`에 남기지 않는다. `normalize_pg_url`은 psycopg2 URL 질의의 `dsn=` 값(중첩 연결 문자열)을 엔진이 생기기 전에 libpq로 미리 해석한다. libpq가 해석하지 못하는 값(잘못된 퍼센트 인코딩 등)도 같은 예외로 거부한다. 다른 질의 키는 연결 때 판정한다. libpq는 그 값을 연결 문자열로 해석하지 않고, 모르는 키의 오류는 키 이름만 싣는다. 그대로 두면 첫 연결의 SQLAlchemy 예외가 libpq가 인용한 비밀번호를 담고, `str(exc)`를 찍는 자리(#897)로 나간다.
-  - 연결 오류: 드라이버 문장은 DSN의 일부를 옮긴다(libpq의 잘못된 퍼센트 인코딩 오류). 그래서 연결 실패의 문장은 싣지 않고 `db_errors.safe_error_text`(형 이름과 SQLSTATE 같은 식별자)와 `redacted_url`을 함께 싣는다. 비밀번호만 골라 지우는 방식은 쓰지 않는다. 드라이버가 값을 바꿔 적는 형식(repr 이스케이프, 부분 인용)을 다 알 수 없기 때문이다. SQLAlchemy 엔진이 연결하다 낸 예외 객체는 드라이버 문장을 그대로 담는다. 운영 기록은 모든 예외 문장을 뺀다. 잡히지 않은 예외의 hook은 위 #892 조건을 따른다. 문장을 직접 출력하던 자리는 이 규칙으로 바꿨다.
+  - 연결 오류: 드라이버 문장은 DSN의 일부를 옮긴다(libpq의 잘못된 퍼센트 인코딩 오류). 그래서 연결 실패의 문장은 싣지 않고 `db_errors.safe_error_text`(형 이름과 SQLSTATE 같은 식별자)와 `redacted_url`을 함께 싣는다. 비밀번호만 골라 지우는 방식은 쓰지 않는다. 드라이버가 값을 바꿔 적는 형식(repr 이스케이프, 부분 인용)을 다 알 수 없기 때문이다. SQLAlchemy 엔진이 연결하다 낸 예외 객체는 드라이버 문장을 그대로 담는다. 운영 기록은 드라이버의 예외 문장을 뺀다. 잡히지 않은 예외의 hook은 위 #892 조건을 따른다. 문장을 직접 출력하던 자리는 이 규칙으로 바꿨다.
   - 직접 연결: `scripts/`는 `psycopg2.connect`를 부르지 않는다. 그 오류 문장은 DSN의 일부를 옮긴다. 연결은 `normalize_pg_url`을 거친 `create_engine`으로 연다.
   - 적용 자리: `scripts/migrate_sqlite_to_pg.py`의 머리 줄과 엔진 생성 실패, `scripts/migrate_graph_identity.py`의 진단 줄, `SQLStore`의 연결 기록.
   - 범위 밖: `opencrab token issue`와 `opencrab init`이 새 토큰을 한 번 보여 주는 출력은 의도한 기능이다. 명령줄 인자로 준 비밀번호는 셸 기록과 프로세스 목록에 남는다. 접속 문자열은 환경 변수나 환경 파일로 준다.
@@ -202,8 +204,8 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
 - PostgreSQL 저장소 초기화 실패(#908). 그래프와 문서의 초기화, 벡터의 연결과 스키마 준비가 실패하면 기존 경고에 `safe_error_text`의 식별자만 적는다.
   그래프 카탈로그를 읽지 못하면 초기화 성공을 기록하지 않는다. 벡터 표의 기본 키나 차원이 다르면 경고로 처리하지 않고 생성자가 오류를 올린다(#232).
   `tests/test_pg_env.py`에서 연결 실패와 기록을 검사한다. `tests/test_pg_stores_direct.py`에서 실제 표를 검사한다.
-- 임베딩 준비와 저장소 초기화 실패 경고(#906): 임베딩 백엔드와 저장소 클라이언트의 문장은 경로, 호스트, 요청 URL을 담을 수 있다. 그래서 이 경고는 예외 문장과 추적을 싣지 않는다.
-  - 임베딩 실패: 노드와 원문 쓰기의 임베딩 준비 실패, 공유 단위를 쓰지 않는 경로의 벡터 쓰기 실패(`opencrab/ontology/builder.py`, `opencrab/pack/source_writer.py`, `HybridQuery.ingest`), 로컬 GGUF의 유휴 해제 타이머와 `close()` 실패는 `db_errors.redacted_chain_text`(바깥부터 원인까지 예외 형 이름)를 싣는다. 감싼 예외가 많아 형 연쇄가 진단에 필요하다.
+- 임베딩 준비와 저장소 초기화 실패 경고(#906): 임베딩 백엔드와 저장소 클라이언트의 문장은 경로, 호스트, 요청 URL을 담을 수 있다. 이 경고는 백엔드의 원문과 추적을 싣지 않는다.
+  - 임베딩 실패: 노드와 원문 쓰기의 임베딩 준비 실패, 공유 단위를 쓰지 않는 경로의 벡터 쓰기 실패(`opencrab/ontology/builder.py`, `opencrab/pack/source_writer.py`, `HybridQuery.ingest`), 로컬 GGUF의 유휴 해제 타이머와 `close()` 실패는 `db_errors.redacted_chain_text`(바깥부터 원인까지 예외 형과 위에서 허용한 진단 정보)를 싣는다. 감싼 예외가 많아 형 연쇄가 진단에 필요하다.
   - 초기화 실패: `SqliteVecStore`, 단일 SQLite 인증 저장소 열기의 경고는 #713과 같이 `db_errors.safe_error_text`를 싣는다.
   - 두 요약 함수는 예외를 올리지 않는다. 예외의 속성 읽기가 실패하면 형 이름만 돌려준다. 그래서 요약이 실패 영수증 반환과 예외 변환을 바꾸지 않는다.
   - GGUF 자동 다운로드 실패의 `RuntimeError`는 하위 예외의 형 이름과 수동 안내만 문장에 담는다. 원인은 `from exc` 연쇄로 남는다. 이 예외는 이 패키지가 올리므로 #895 판정이 문장을 응답에 실을 수 있다.

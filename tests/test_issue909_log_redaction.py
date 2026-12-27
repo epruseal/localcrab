@@ -1,4 +1,4 @@
-"""운영 기록에 예외 문장과 소스 줄을 남기지 않는다(#909)."""
+"""운영 기록에 고정 안내를 남기고 외부 예외 문장과 소스 줄을 뺀다(#909)."""
 
 from __future__ import annotations
 
@@ -54,19 +54,79 @@ def test_record_values():
         assert stream.getvalue().splitlines() == [name, f"{name} {name!r}", name]
 
 
-def test_trace_frames():
-    logger = logging.getLogger("sample.trace")
+def test_operator_action():
+    """운영자 안내는 한 번만 정의한다. 잘못된 문자열 변환도 기록을 지우지 않는다."""
+    from opencrab.mcp.tools._registry import safe_tool_error
+    from opencrab.observability.error_origin import OperatorActionError
+
+    class BrokenActionError(OperatorActionError):
+        def __str__(self):
+            raise ValueError(_MARKER)
+
+    logger = logging.getLogger("sample.action")
     with _output(logger.name) as stream:
+        logger.error(OperatorActionError("Restore from backup."))
         try:
+            raise BrokenActionError(_MARKER)
+        except BrokenActionError as exc:
+            logger.error("startup: %s", exc, exc_info=True)
+            assert safe_tool_error("sample", exc) == "sample failed (BrokenActionError)"
+    out = stream.getvalue()
+    assert "OperatorActionError Restore from backup." in out
+    assert "startup: BrokenActionError" in out and "in test_operator_action" in out
+    assert _MARKER not in out
+
+
+def test_operator_action_inputs():
+    """설정한 벡터 파일 경로와 운영체제의 오류 문장을 고정 안내에 붙이지 않는다."""
+    from opencrab.stores import _single_file, single_create
+    from opencrab.stores._data_folder import MissingStoreFileError
+
+    settings = SimpleNamespace(storage_mode="sqlite", single_sqlite_file="", vector_backend_resolved="sqlite-vec",
+                               local_data_dir=".", vector_db_file=f"{_MARKER}/sample.db")
+    with (
+        patch.object(single_create.layout, "platform_supports_single_file", return_value=True),
+        patch.object(single_create.layout, "data_names", return_value=[settings.vector_db_file]),
+    ):
+        try:
+            single_create.starts_as_one_file(settings)
+        except MissingStoreFileError as exc:
+            assert _MARKER not in str(exc) and "VECTOR_DB_FILE" in str(exc)
+        else:
+            raise AssertionError("저장소 파일 유실을 허용했다.")
+    with patch.object(_single_file.os, "lstat", side_effect=PermissionError(errno.EACCES, _MARKER)):
+        try:
+            _single_file.reject_single_root("sample")
+        except _single_file.UnreadableFolderError as exc:
+            assert _MARKER not in str(exc) and "cannot be inspected" in str(exc)
+            assert "EACCES" in db_errors.redacted_chain_text(exc)
+        else:
+            raise AssertionError("읽지 못한 폴더를 허용했다.")
+
+
+def test_trace_frames():
+    """추적은 경로의 마지막 두 부분만 쓰고 반복 프레임을 접는다."""
+    def repeat(depth):
+        if depth:
+            repeat(depth - 1)
+        else:
             raise RuntimeError("private-detail-909")
+
+    logger = logging.getLogger("sample.trace")
+    with _output(logger.name) as stream, patch("linecache.getline", return_value=_MARKER):
+        try:
+            repeat(12)
         except RuntimeError as exc:
             exc.add_note(_MARKER)
             line = exc.__traceback__.tb_lineno
             logger.exception("write failed")
     text = stream.getvalue()
+    short = Path("tests") / Path(__file__).name
     assert _MARKER not in text and "raise RuntimeError" not in text
-    assert str(Path(__file__).parent) not in text
-    assert f'File "{Path(__file__).name}", line {line}, in test_trace_frames' in text
+    assert str(Path(__file__).resolve().parent.parent) not in text
+    assert f'File "{short}", line {line}, in test_trace_frames' in text
+    assert "[Previous line repeated 9 more times]" in text
+    assert text.count("in repeat") == 4
     assert "Redacted exception chain: RuntimeError" in text
 
 
@@ -195,8 +255,22 @@ def test_embedding_reasons():
         else:
             raise AssertionError("차원 불일치가 사라졌다.")
     out = stream.getvalue()
-    assert "dimension_mismatch" in out and "LocalModelUnavailableError" in out and _MARKER not in out
-    assert _MARKER not in embedding._failure_summary(EmbeddingAnswerError(_MARKER))
+    assert "sample returned 1 dimensions" in out and "LocalModelUnavailableError" in out and _MARKER not in out
+    local = LocalModelUnavailableError(_MARKER, log_reason="download_failed")
+    assert "download_failed" in db_errors.redacted_chain_text(local)
+    assert _MARKER not in db_errors.redacted_chain_text(local)
+
+    from opencrab.stores.openai_embedding import OpenAIEmbeddingFunction
+
+    with _output(embedding.logger.name) as stream:
+        try:
+            OpenAIEmbeddingFunction._check_model(SimpleNamespace(_model="KURE-v1"), "KURE-v2")
+        except EmbeddingAnswerError as exc:
+            embedding.logger.warning("answer: %s", exc)
+            assert "set OPENAI_EMBED_MODEL" in embedding._failure_summary(exc)
+        else:
+            raise AssertionError("다른 모델의 벡터를 허용했다.")
+    assert "if they are the same model, set OPENAI_EMBED_MODEL" in stream.getvalue()
 
 
 def test_uvicorn_access_and_bind():
@@ -452,14 +526,51 @@ def test_startup_recovery_reasons():
 
 
 def test_loader_receipt_summary():
-    """영수증을 다시 기록할 때 응답용 문장을 빼고 실패 단계를 남긴다."""
+    """끝점 조회 안내만 가리고 저장소의 형과 고정 조치는 남긴다."""
     from opencrab.pack.load import _failure_text
 
     text = _failure_text([
         ("graph", f"unavailable (endpoint type lookup failed: {_MARKER})"),
-        ("docs", f"error: MissingStoreFileError: {_MARKER}"),
+        ("docs", "error: MissingStoreFileError: Restore from backup."),
+        ("audit", "error: RuntimeError"),
         ("vector", "error: rolled back"),
     ])
     assert _MARKER not in text
-    assert "graph: endpoint_lookup_failed" in text and "docs: store_write_failed" in text
+    assert "graph: endpoint_lookup_failed" in text and "audit: error: RuntimeError" in text
+    assert "docs: error: MissingStoreFileError: Restore from backup." in text
     assert "vector: error: rolled back" in text
+
+
+def test_update_billing_summary():
+    """노드 수정도 과금 오류의 기록용 요약을 쓴다."""
+    from opencrab.mcp.tools import graph
+
+    result = {"space": "concept", "node_type": "Entity", "stores": {"graph": "ok"}}
+    ctx = {"builder": Mock(), "billing": Mock(), "hybrid": Mock()}
+    ctx["builder"].update_node_properties.return_value = result
+    ctx["billing"].on_node_write.return_value = {"ok": False, "error": _MARKER, "error_summary": "TimeoutError"}
+    with (
+        patch("opencrab.mcp.tools._get_context", return_value=ctx),
+        patch("opencrab.auth.current_principal"),
+        _output(graph.logger.name) as stream,
+    ):
+        assert graph.ontology_update_node("row") == result
+    assert "TimeoutError" in stream.getvalue() and _MARKER not in stream.getvalue()
+
+
+def test_loader_refusals():
+    """한 건씩 처리하는 갈래도 소유 거부와 메타데이터 손상을 구별한다."""
+    from opencrab.pack import load
+
+    docs = Mock()
+    docs.foreign_node_ids.return_value = {"row"}
+    vector = Mock()
+    vector.get_by_id.return_value = {"property_decode_error": True}
+    with _output(load.log.name) as stream:
+        for run in (lambda: load._filter_chunk_owners(docs, "p", ["row"]), lambda: load._vector_reader(vector)("row")):
+            try:
+                run()
+            except Exception as exc:
+                load.log.warning("chunk: %s", exc)
+    assert "another pack owns this id" in stream.getvalue()
+    assert "stored vector metadata cannot be decoded" in stream.getvalue()

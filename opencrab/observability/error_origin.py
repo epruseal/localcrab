@@ -27,19 +27,25 @@ _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
 
 class DiagnosticError(RuntimeError):
-    """예외 문장과 별도로 운영자가 볼 고정 사유를 받는다."""
+    """운영 기록에 덧붙일 안전한 사유를 받는다. 생략하면 형 이름만 남긴다."""
 
     def __init__(self, message: str, *, log_reason: str = "") -> None:
         super().__init__(message)
         self.log_reason = log_reason
 
 
-class OperatorActionError(DiagnosticError):
+class OperatorActionError(RuntimeError):
     """원인과 운영자의 조치를 고정 문장으로 적은 예외(#947).
 
-    문장에 경로, 호스트 이름, 팩 이름과 저장된 값을 넣지 않는다. 그래서 예외를 형 이름으로 줄이는 응답과 영수증도 이
-    문장은 그대로 싣는다(:func:`type_or_action`).
+    문장에 경로, 호스트 이름, 팩 이름과 저장된 값을 넣지 않는다. 운영 기록과 응답, 영수증에 이 안내를 그대로 싣는다.
     """
+
+    def action(self) -> str:
+        """문자열 변환이 실패해도 기록과 응답에 형 이름을 남긴다."""
+        try:
+            return str(self)
+        except Exception:  # noqa: BLE001 - 실패 처리 중에 원래 오류를 가리지 않는다.
+            return ""
 
 
 class NotStartedError(Exception):
@@ -54,7 +60,9 @@ class NotStartedError(Exception):
 def type_or_action(exc: BaseException) -> str:
     """응답과 영수증에 실을 예외 표시. 형 이름이고, 운영자가 조치할 예외면 고정 문장을 붙인다."""
     name = type(exc).__name__
-    return f"{name}: {exc}" if isinstance(exc, OperatorActionError) else name
+    if isinstance(exc, OperatorActionError) and (action := exc.action()):
+        return f"{name}: {action}"
+    return name
 
 
 def request_error(exc: BaseException) -> str:

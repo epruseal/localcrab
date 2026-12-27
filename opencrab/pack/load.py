@@ -82,6 +82,7 @@ from opencrab.locking import (
     write_lock_data_dir,
 )
 from opencrab.observability import db_errors
+from opencrab.observability.error_origin import OperatorActionError
 from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.builder import (
     VECTOR_OF_SOURCE,
@@ -996,7 +997,7 @@ def _vector_reader(vec: Any) -> Any:
     def read(item_id: str) -> Any:
         hit = get(item_id)
         if hit and hit.get("property_decode_error"):
-            raise ValueError("the stored vector metadata cannot be decoded")
+            raise OperatorActionError("the stored vector metadata cannot be decoded")
         return hit
 
     return read
@@ -3131,12 +3132,10 @@ class _SkippedNode(tuple):
 
 
 def _failure_text(failures: list[tuple[str, str]]) -> str:
-    """영수증의 예외 안내를 다시 기록하지 않는다. 저장소별 경고에 형과 코드가 남는다."""
+    """끝점 조회의 상세 안내만 가린다. 저장소 오류의 형과 고정 조치는 남긴다."""
     def reason(status: str) -> str:
         if status.startswith("unavailable (endpoint type lookup failed:"):
             return "endpoint_lookup_failed"
-        if status.startswith("error:") and status != "error: rolled back":
-            return "store_write_failed"
         return status
 
     return "; ".join(f"{store}: {reason(status)}" for store, status in failures)
@@ -4668,7 +4667,7 @@ def _filter_chunk_owners(docs, pack_name: str, ids: list[str], *columns: list) -
     if not blocked:
         return blocked
     if not columns:  # 한 건의 쓰기
-        raise ValueError("A node or a source of another pack owns this id.")
+        raise OperatorActionError("A node or a source of another pack owns this id.")
     keep = [i for i, key in enumerate(ids) if key not in blocked]
     for column in (ids, *columns):
         column[:] = [column[i] for i in keep]

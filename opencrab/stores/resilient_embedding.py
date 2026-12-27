@@ -19,8 +19,8 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
   - healthy 한 primary 를 리스트 순서대로 시도. 첫 성공 즉시 반환.
   - 각 primary 에서 예외 발생 → 경고 로그 후 해당 primary 만 unhealthy 마킹,
     다음 primary 로 계속. 로그는 인덱스 라벨(primary[i]), 예외 형 이름과 HTTP
-    상태 코드를 싣는다. 엔드포인트 URL과 예외 문장은 싣지 않는다(#593).
-    모델과 차원이 다르면 별도 사유를 남긴다(#1233).
+    상태 코드를 싣는다. 엔드포인트 URL과 외부 예외 문장은 싣지 않는다(#593).
+    모델과 차원이 다르면 가린 모델 이름과 조치 또는 차원 안내를 남긴다(#1233).
   - 질의의 질문(``question()``)은 0.3초 안에 답이 없을 때 다음 primary 에도 같은 글을 보내고 먼저 온 답을 쓴다.
     모델을 내려놓은 서버가 깨어나는 몇 초를 기다리지 않는다. 쓰기와 적재는 차례로만 보낸다(#1254).
   - 모든 primary 가 unhealthy 이거나 전부 실패 → fallback 호출. ``remote_only()`` 안에서는 부르지 않고
@@ -193,12 +193,14 @@ def _label(index: int) -> str:
 
 def _failure_summary(exc: BaseException) -> str:
     """primary 실패 로그에 싣는 예외 요약(#593). 예외 형 이름과, 예외가 HTTP 응답을
-    가지면 그 상태 코드만 담는다. 예외 문장은 요청 URL 등을 담으므로 싣지 않는다.
+    가지면 그 상태 코드만 담는다. 외부 예외 문장은 요청 URL 등을 담으므로 싣지 않는다.
     상태 코드 읽기가 실패하면 형 이름만 낸다(관측이 폴백 흐름을 바꾸지 않게 한다).
-    모델 거부와 로컬 폴백 실패는 별도 사유를 싣는다."""
+    모델 거부는 조치 안내를 싣고 로컬 폴백 실패는 사유 코드만 싣는다."""
     name = type(exc).__name__
-    if isinstance(exc, (EmbeddingAnswerError, LocalModelUnavailableError)):
-        return f"{name} reason={exc.reason}" if exc.reason else name
+    if isinstance(exc, EmbeddingAnswerError):
+        return f"{name}: {exc.log_reason}"
+    if isinstance(exc, LocalModelUnavailableError):
+        return f"{name} reason={exc.log_reason}" if exc.log_reason else name
     try:
         status = getattr(getattr(exc, "response", None), "status_code", None)
     except Exception:
@@ -438,7 +440,7 @@ class ResilientEmbeddingFunction:
             )
             for usage in self._usages:
                 usage.primary_failed()
-            self._mark_unhealthy(index, exc.message if isinstance(exc, EmbeddingAnswerError) else "", outage)
+            self._mark_unhealthy(index, exc.log_reason if isinstance(exc, EmbeddingAnswerError) else "", outage)
             return None
         with self._state_lock:
             self._failures[index] = 0

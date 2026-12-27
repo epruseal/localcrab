@@ -91,8 +91,7 @@ def _content_was_stored(path: str) -> bool:
     except sqlite3.OperationalError as exc:
         raise MissingStoreFileError(
             f"A store file is missing from LOCAL_DATA_DIR, and {os.path.basename(path)} cannot be read to see whether this "
-            "folder had content. Stop the other processes that use the folder and check the file permissions, then try again.",
-            log_reason="missing file, cannot check the other stores",
+            "folder had content. Stop the other processes that use the folder and check the file permissions, then try again."
         ) from exc
     except sqlite3.DatabaseError:
         return False  # 저장소를 여는 쪽이 손상을 알린다.
@@ -115,8 +114,7 @@ def refuse_missing_store_files(settings: Settings, *, at_start: bool = False) ->
         raise MissingStoreFileError(
             f"{' and '.join(missing)} missing from LOCAL_DATA_DIR, but the other files show that this folder had content. "
             "No store was opened, so no empty file hides the loss. Restore the missing file from a backup "
-            "(docs/live-backup.md). To continue without that content, create an empty file with that name first.",
-            log_reason=f"{' and '.join(missing)} missing from LOCAL_DATA_DIR. Restore the missing file from a backup.",
+            "(docs/live-backup.md). To continue without that content, create an empty file with that name first."
         )
 
 
@@ -130,7 +128,7 @@ def refuse_missing_registry(settings: Settings) -> None:
         and not os.path.exists(_path(settings, _REGISTRY))
         and any(os.path.exists(_path(settings, name)) for name in _CONTENT_TABLES)
     ):
-        raise MissingStoreFileError(LOST_REGISTRY, log_reason="missing opencrab.db, restore it from a backup")
+        raise MissingStoreFileError(LOST_REGISTRY)
 
 
 def refuse_folder_without_registry(settings: Settings) -> None:
@@ -141,8 +139,7 @@ def refuse_folder_without_registry(settings: Settings) -> None:
     if _separate_files(settings) and not os.path.exists(_path(settings, _REGISTRY)):
         raise MissingStoreFileError(
             "No database exists in LOCAL_DATA_DIR, so no store was opened. Run 'opencrab init' with the same "
-            "LOCAL_DATA_DIR, or set LOCAL_DATA_DIR to the folder that you initialised.",
-            log_reason="No database exists. Check LOCAL_DATA_DIR before you run 'opencrab init'.",
+            "LOCAL_DATA_DIR, or set LOCAL_DATA_DIR to the folder that you initialised."
         )
 
 

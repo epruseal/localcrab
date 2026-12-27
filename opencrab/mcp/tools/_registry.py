@@ -486,8 +486,8 @@ def safe_tool_error(source: str, exc: Exception) -> str:
     Return the source and the type name. Include the fixed action or retry advice
     when request_error supplies it (#947, #1054). Never return backend details.
 
-    The record factory keeps the exception types, diagnostic codes and traceback
-    frames. It removes exception messages and source lines (#909).
+    The record factory keeps types, codes, fixed advice and traceback frames.
+    It removes backend messages and source lines (#909).
     Build the response first so a logging failure cannot change it.
     """
     safe_message = f"{source} failed ({request_error(exc)})"

@@ -90,7 +90,7 @@ def test_the_other_model_moves_the_call_to_the_fallback_and_the_log_tells_why(se
     with caplog.at_level(logging.INFO):
         assert chain(["a"]) == [[0.0, 1.0]]
     [failed] = [r.getMessage() for r in caplog.records if "primary 실패" in r.getMessage()]
-    assert "reason=model_mismatch requested=kure-b answered=kure-a" in failed
+    assert "answered with model kure-a, not kure-b" in failed
     assert "secret-host" not in caplog.text and "user:pass" not in caplog.text
 
 
@@ -281,7 +281,7 @@ def test_the_local_model_has_the_same_check_in_each_window(server, monkeypatch, 
     server.down = True
     with pytest.raises(EmbeddingAnswerError, match=f"local GGUF model returned {wrong} dimensions, but EMBED_DIM is 2"):
         ResilientEmbeddingFunction(_remote(), local)([text])
-    assert f"reason=dimension_mismatch expected=2 actual={wrong}" in caplog.text
+    assert f"returned {wrong} dimensions" in caplog.text
 
 
 def test_another_call_that_succeeds_does_not_take_the_reason_away(server):
@@ -326,5 +326,5 @@ def test_the_folder_of_a_model_file_is_not_written(server, caplog, path):
     server.listed = ["KURE-v3", path]
     with pytest.raises(EmbeddingAnswerError, match="answered with model kure-v3.gguf, not") as error:
         ResilientEmbeddingFunction(_remote("KURE-v3"), local)(["a"])
-    assert "reason=model_mismatch requested=KURE-v3 answered=kure-v3.gguf" in caplog.text
+    assert "EmbeddingAnswerError: the embedding server answered with model kure-v3.gguf" in caplog.text
     assert not any(folder in caplog.text + str(error.value) for folder in ("someone", "models/", ":\\"))

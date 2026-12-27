@@ -1,16 +1,16 @@
-"""운영 기록에서 모든 예외 문장을 뺀다(#892, #909).
+"""운영 기록에 예외의 형과 진단 정보만 남긴다(#892, #909).
 
 PostgreSQL 서버는 오류 문장에 값을 싣는다. 제약 위반의 ``DETAIL``은 행 값과 키 값을 담는다. 형 변환 오류의 첫
 줄은 입력값을 담는다. ``LINE 1:`` 발췌도 값을 보인다. psycopg2는 매개변수를 클라이언트에서 문장에 넣어 보내므로
 엔진의 ``hide_parameters=True``(#888)로는 이 값을 막지 못한다.
 
 문장을 읽고 안전한 부분만 고르는 방식은 쓰지 않는다. ``scripts/_migration_tables.py``의 선례가 세 번 새었다.
-그래서 이 모듈은 문장 대신 식별자만 낸다. 식별자는 예외 형 이름, SQLSTATE, 제약, 표, 열 이름과
+이 모듈은 식별자와 이 패키지가 지정한 안전한 안내만 낸다. 식별자는 예외 형 이름, SQLSTATE, 제약, 표, 열 이름과
 SQLite 오류의 종류와 운영체제 오류 번호의 이름이다.
 
 :func:`install`은 ``opencrab`` 패키지 import 때 한 번 돈다. ``logging``의 기록 factory를 감싼다. 모든 logger에 아래 규칙을 적용한다.
 
-- ``exc_info``: 문장 없는 추적(:func:`redacted_traceback`)을 ``exc_text``에 넣고 ``exc_info``를 비운다.
+- ``exc_info``: 정제한 추적(:func:`redacted_traceback`)을 ``exc_text``에 넣고 ``exc_info``를 비운다.
 - ``msg``와 ``args``에 든 예외 객체: 연쇄 요약(:func:`redacted_chain_text`)으로 바꾼다.
 
 잡히지 않은 예외의 세 hook과 CLI용 :func:`log_safe_text`는 :func:`needs_redaction`의 조건을 유지한다.
@@ -32,7 +32,7 @@ import traceback
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-from opencrab.observability.error_origin import DiagnosticError
+from opencrab.observability.error_origin import DiagnosticError, OperatorActionError
 
 try:  # psycopg2는 기본 의존성이다. 없는 설치에서는 정제할 PostgreSQL 오류도 없다.
     import psycopg2
@@ -146,7 +146,9 @@ def _link_name(exc: BaseException) -> str:
 
 
 def _own_diag_parts(exc: BaseException) -> list[str]:
-    """예외 형에 맞는 진단 식별자만 읽는다."""
+    """예외 형에 맞는 진단 식별자와 고정 안내만 읽는다."""
+    if isinstance(exc, OperatorActionError):
+        return [action] if (action := exc.action()) else []
     if isinstance(exc, DiagnosticError) and exc.log_reason:
         return [exc.log_reason]
     if isinstance(exc, sqlite3.Error):
@@ -165,7 +167,7 @@ def _link_line(exc: BaseException) -> str:
 
 
 def redacted_chain_text(exc: BaseException) -> str:
-    """연쇄 요약 한 줄. 바깥 예외부터 원인 순서로 형 이름과 식별자를 ``<-``로 잇는다.
+    """연쇄 요약 한 줄. 바깥 예외부터 원인 순서로 형 이름과 진단 정보를 ``<-``로 잇는다.
 
     예: ``VersionWriteError <- IntegrityError <- CheckViolation [23514] constraint=c pg_table=t``.
 
@@ -183,10 +185,10 @@ def redacted_chain_text(exc: BaseException) -> str:
 
 
 def redacted_traceback(exc: BaseException) -> str:
-    """문장 없는 추적. 표준 추적과 같은 순서로 프레임과 고리마다 형 이름과 식별자 한 줄을 쓴다.
+    """정제한 추적. 표준 추적과 같은 순서로 프레임과 고리마다 형 이름과 진단 정보를 쓴다.
 
-    프레임에는 파일의 기본 이름, 줄 번호와 함수 이름만 쓴다. 예외 문장, 지역 변수와 ``__notes__``는 쓰지 않는다. 예외
-    묶음은 하위 예외를 차례로 적는다. 고리 수가 상한을 넘으면 잘렸다는 줄을 쓰고 멈춘다.
+    프레임에는 경로의 마지막 두 부분, 줄 번호와 함수 이름을 쓴다. 반복 프레임은 접는다.
+    소스 줄, 지역 변수와 ``__notes__``는 쓰지 않는다. 예외 묶음은 하위 예외를 차례로 적는다. 고리 수가 상한을 넘으면 잘렸다는 줄을 쓰고 멈춘다.
     """
     out: list[str] = []
     seen: set[int] = set()
@@ -206,9 +208,13 @@ def redacted_traceback(exc: BaseException) -> str:
             out.append("\nDuring handling of the above exception, another exception occurred:\n\n")
         if link.__traceback__ is not None:
             out.append("Traceback (most recent call last):\n")
+            frames = []
             for frame, line in traceback.walk_tb(link.__traceback__):
                 code = frame.f_code
-                out.append(f'  File "{os.path.basename(code.co_filename)}", line {line}, in {code.co_name}\n')
+                parent, name = os.path.split(code.co_filename)
+                short = os.path.join(os.path.basename(parent), name)
+                frames.append(traceback.FrameSummary(short, line, code.co_name, line=""))
+            out.extend(traceback.format_list(frames))
         out.append(_link_line(link) + "\n")
         subs = link.exceptions if isinstance(link, BaseExceptionGroup) else ()
         for index, sub in enumerate(subs, start=1):

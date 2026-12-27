@@ -46,10 +46,11 @@ def starts_as_one_file(settings: Settings) -> bool:
         return False
     found = layout.data_names(Path(root), settings.vector_db_file)
     if found and not layout.has_separate_files(found):
+        # VECTOR_DB_FILE can point outside the data folder.
+        names = ["VECTOR_DB_FILE" if "/" in name or "\\" in name else name for name in found]
         raise MissingStoreFileError(
-            f"{', '.join(found)} is in LOCAL_DATA_DIR, but the databases that belong to it are missing. Restore them from a "
-            "backup (docs/live-backup.md). To start without that content, move the named files away first.",
-            log_reason="Missing databases. Restore them from a backup.",
+            f"{', '.join(names)} is in LOCAL_DATA_DIR, but the databases that belong to it are missing. Restore them from a "
+            "backup (docs/live-backup.md). To start without that content, move the named files away first."
         )
     return not found
 

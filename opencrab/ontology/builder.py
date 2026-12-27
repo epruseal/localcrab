@@ -100,7 +100,7 @@ def _safe_store_status(exc: Exception) -> str:
 
     Keep the "error: " prefix for store_write_failures().
     Return the type name and any fixed OperatorActionError advice (#947).
-    Independent warnings keep the exception types and diagnostic codes (#909).
+    Independent warnings keep exception types, codes and fixed advice (#909).
     Loader warnings use fixed reason codes.
     """
     return f"error: {type_or_action(exc)}"
@@ -651,7 +651,7 @@ class OntologyBuilder:
                         if _loader_write:
                             logger.warning("노드 쓰기 %s/%s/%s reason=embedding_preparation_failed", space, node_type, node_id)
                         else:
-                            # #906: 임베딩 백엔드의 문장은 경로, 호스트, URL을 담을 수 있다. 예외 형 연쇄만
+                            # #906: 임베딩 백엔드의 문장은 경로, 호스트, URL을 담을 수 있다. 정제한 연쇄만
                             # 싣고 추적은 싣지 않는다.
                             logger.warning("Node embedding preparation failed: %s", redacted_chain_text(exc))
                         return {
@@ -916,7 +916,7 @@ class OntologyBuilder:
                 if _loader_write:
                     logger.warning("노드 쓰기 %s/%s/%s reason=vector_write_failed", space, node_type, node_id)
                 else:
-                    # #906: 이 쓰기가 임베딩을 하므로 임베딩 실패도 여기로 온다. 예외 형 연쇄만 싣는다.
+                    # #906: 이 쓰기가 임베딩을 하므로 임베딩 실패도 여기로 온다. 정제한 연쇄만 싣는다.
                     logger.warning("Vector node write failed for %s: %s", node_id, redacted_chain_text(exc))
                 output["stores"]["vector"] = _safe_store_status(exc)
         else:
