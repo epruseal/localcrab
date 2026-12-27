@@ -21,6 +21,7 @@ from typing import Any
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
 from opencrab.grammar import causal
 from opencrab.grammar.manifest import SPACES, node_space
+from opencrab.ontology import property_patch
 from opencrab.ontology.claim_status import CLAIM, NEXT, STALE
 from opencrab.ontology.impact import node_name
 from opencrab.pack.request_items import item_problem
@@ -351,10 +352,7 @@ def ontology_set_claim_status(node_id: str, status: str) -> dict[str, Any]:
                 "to_id": {"type": "string", "description": "Target node ID."},
                 "properties": {
                     "type": "object",
-                    "description": (
-                        "Optional edge properties. Give a causal relation its method and evidence_ids now. "
-                        "No later write adds them."
-                    ),
+                    "description": "Give causal edges method and evidence_ids. Use ontology_update_edge for later changes.",
                 },
                 "pack_id": {
                     "type": "string",
@@ -422,8 +420,6 @@ def ontology_add_edge(
         return {"error": problem, "valid": False}
     ctx = _get_context()
     principal = current_principal()
-    tenant_id = "default"
-    subject_id = principal.user_id
     try:
         target_pack_id = resolve_write_pack(
             ctx["sql"], principal, _clean_str(pack_id) if pack_id else None,
@@ -453,18 +449,7 @@ def ontology_add_edge(
         # (docs) still bill — the edge exists in the graph either way.
         landed = not graph_write_failed(result.get("stores") or {})
         if landed:
-            billing_result = ctx["billing"].on_edge_write(tenant_id, subject_id, relation)
-            if not billing_result.get("ok"):
-                # #105: emit() is fire-and-forget by design and never raises,
-                # but a failed persist must not vanish with only
-                # BillingHooks' own internal log line — surface it here too
-                # so this handler's own log context (tenant/relation) is
-                # attached. Does not fail the write: the edge write already
-                # succeeded above.
-                logger.warning(
-                    "on_edge_write billing event failed to persist (tenant=%s, relation=%s): %s",
-                    tenant_id, relation, billing_result.get("error"),
-                )
+            _bill_edge(ctx, principal.user_id, relation)
         ctx["hybrid"].invalidate_bm25_cache()
         return result if landed else {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
     except (ValueError, NodeIdentityConflict, EdgeIdentityConflict) as exc:
@@ -491,6 +476,75 @@ def ontology_add_edge(
     except Exception as exc:
         logger.error("ontology_add_edge failed: %s", exc)
         return {"error": safe_tool_error("ontology_add_edge", exc)}
+
+
+def _bill_edge(ctx: dict[str, Any], subject_id: str, relation: str) -> None:
+    # Report billing failures here and keep the edge write successful (#105).
+    billed = ctx["billing"].on_edge_write("default", subject_id, relation)
+    if not billed.get("ok"):
+        logger.warning("on_edge_write billing event failed to persist (tenant=%s, relation=%s): %s",
+                       "default", relation, billed.get("error"))
+
+
+@tool(
+    "ontology_update_edge",
+    {
+        "description": (
+            "Change properties of an existing edge in your pack. Give set or unset with disjoint names. "
+            "Omit identity fields and pack_id. Details: tool_search."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_id": {"type": "string"},
+                "relation": {"type": "string"},
+                "to_id": {"type": "string"},
+                "set": {"type": "object", "description": "Properties to add or replace."},
+                "unset": {"type": "array", "items": {"type": "string"}, "description": "Names to remove."},
+            },
+            "required": ["from_id", "relation", "to_id"],
+        },
+    },
+    details=(
+        "Change an existing edge in your pack. Give at least one name in set or unset. Do not repeat a name across them. "
+        "Do not supply pack, pack_id, identity fields or graph keys. "
+        "A change also removes the retired alias 'pack' and includes its previous value in changed. "
+        "For a causal edge, set method and evidence_ids. The response warns if the edge still lacks either. "
+        "changed maps each changed name to its previous value, or null for a new name. "
+        "An unchanged request writes nothing. If another writer changes the edge, read it again before retrying. "
+        "For packs loaded from files, the next load restores the file values. Edit the files too."
+    ),
+    order=24,
+    access=AccessTier.WRITE,
+    writes=True,
+)
+def ontology_update_edge(
+    from_id: str, relation: str, to_id: str, set: dict[str, Any] | None = None, unset: list[str] | None = None,
+) -> dict[str, Any]:
+    from opencrab.auth import current_principal
+    from opencrab.mcp.tools import _get_context
+    from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
+    from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
+
+    ctx = _get_context()
+    try:
+        result = ctx["builder"].update_edge_properties(from_id, relation, to_id, set, unset)
+        if graph_write_failed(result["stores"]):
+            return {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
+        if not result.get("unchanged"):
+            _bill_edge(ctx, current_principal().user_id, relation)
+            ctx["hybrid"].invalidate_bm25_cache()
+        return result
+    except (property_patch.EdgeNotFoundError, PackNotFoundError):
+        return {"error": property_patch.NO_EDGE}
+    except PackForbiddenError:
+        return {"error": property_patch.NOT_WRITABLE}
+    except EdgeIdentityConflict:
+        return {"error": property_patch.STALE_EDGE}
+    except ValueError as exc:
+        return {"error": client_error_text("ontology_update_edge", exc)}
+    except Exception as exc:
+        return {"error": safe_tool_error("ontology_update_edge", exc)}
 
 
 # ---------------------------------------------------------------------------
@@ -691,30 +745,21 @@ def _pack_choice_fields(pack_family: str | None, warnings: list[Any]) -> dict[st
         "inputSchema": {
             "type": "object",
             "properties": {
-                "space": {"type": "string", "enum": list(SPACES), "description": "Optional MetaOntology space filter."},
-                "pack_id": {"type": "string", "description": "Optional pack_id filter."},
+                "space": {"type": "string", "enum": list(SPACES)},
+                "pack_id": {"type": "string"},
                 "pack_family": {
                     "type": ["string", "null"],
-                    "description": (
-                        "Optional pack family, with the rules of ontology_query. "
-                        "Joined with pack_id (union)."
-                    ),
+                    "description": "Union with pack_id. Use ontology_query family rules.",
                 },
                 "where": {
                     "type": ["object", "null"],
-                    "description": (
-                        "Property names and values that must all be equal: {\"node_type\": "
-                        "\"LogEntry\"}. The type counts: 1 is not \"1\"."
-                    ),
+                    "description": "Match all property values and their types.",
                     "additionalProperties": {"type": ["string", "number", "boolean"]},
                     "maxProperties": 20,
                 },
                 "order_by": {
                     "type": ["string", "null"],
-                    "description": (
-                        "Property to sort by. Text dates need one format. $updated_at is the "
-                        "time of the last write, not of the record."
-                    ),
+                    "description": "Sort by property. Use one date format. $updated_at means last write.",
                 },
                 "direction": {
                     "type": "string",
@@ -730,10 +775,7 @@ def _pack_choice_fields(pack_family: str | None, warnings: list[Any]) -> dict[st
                 },
                 "limit": {
                     "type": "integer",
-                    "description": (
-                        "Maximum number of `nodes` rows returned (default 100). Does not cap "
-                        "`total`."
-                    ),
+                    "description": "Page size. Does not cap total.",
                     "default": 100,
                 },
             },
@@ -759,6 +801,9 @@ def _pack_choice_fields(pack_family: str | None, warnings: list[Any]) -> dict[st
         "before limit: the 10 latest records are order_by plus limit 10. "
     ) + _DECODE_ERROR_NOTE,
     argument_details={
+        "space": "Filter by MetaOntology space. Omit to include all spaces.",
+        "pack_id": "Filter by pack ID. Omit both pack filters to include all readable packs.",
+        "pack_family": "Use the family rules of ontology_query. The filter takes the union with pack_id.",
         "where": (
             "Property names and values that must all be equal, for example "
             "{\"node_type\": \"LogEntry\", \"channel\": \"a\"}. The type counts: "

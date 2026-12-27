@@ -51,6 +51,7 @@ from opencrab.observability import db_errors
 from opencrab.observability.auth_log import AuthLog, credential_fault
 from opencrab.observability.error_origin import OperatorActionError, type_or_action
 from opencrab.observability.tool_calls import timed_call
+from opencrab.ontology import property_patch
 from opencrab.ontology.builder import (
     GRAPH_WRITE_NOT_CONFIRMED,
     OntologyBuilder,
@@ -243,6 +244,14 @@ class ClaimStatusRequest(ApiRequest):
 
 class VisibilityRequest(ApiRequest):
     visibility: str = Field(..., min_length=1, description="One of opencrab.pack.ownership.VISIBILITIES.")
+
+
+class EdgeUpdateRequest(ApiRequest):
+    from_id: str = Field(..., min_length=1)
+    relation: str = Field(..., min_length=1)
+    to_id: str = Field(..., min_length=1)
+    set: dict[str, Any] | None = None
+    unset: list[str] | None = None
 
 
 class EdgeRequest(ApiRequest):
@@ -1416,6 +1425,41 @@ def set_claim_status(
     if not landed:
         raise _write_not_confirmed(response)
     return response
+
+
+@app.patch("/api/edges")
+def update_edge_properties(
+    payload: EdgeUpdateRequest,
+    auth: AuthContext = Depends(require_auth),
+    ctx: ApiContext = Depends(get_context),
+) -> dict[str, Any]:
+    """Change properties of a stored edge. The next load of a file pack restores the file values."""
+    from opencrab.auth import principal_scope
+    from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
+
+    builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
+    try:
+        with principal_scope(auth.principal), write_lock():
+            response = builder.update_edge_properties(
+                payload.from_id, payload.relation, payload.to_id, payload.set, payload.unset)
+            landed = not graph_write_failed(response["stores"])
+            if landed and not response.get("unchanged"):
+                _meter_call(ctx, auth, "/api/edges", in_write_lock=True)
+    except (property_patch.EdgeNotFoundError, PackNotFoundError):
+        raise HTTPException(status_code=404, detail=property_patch.NO_EDGE) from None
+    except PackForbiddenError:
+        raise HTTPException(status_code=403, detail=property_patch.NOT_WRITABLE) from None
+    except EdgeIdentityConflict:
+        raise HTTPException(status_code=409, detail=property_patch.STALE_EDGE) from None
+    except IdentityUnverifiableError as exc:
+        raise _write_raised("update_edge_properties", exc) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=client_error_text("update_edge_properties", exc)) from exc
+    except Exception as exc:
+        raise _write_raised("update_edge_properties", exc) from None
+    if not landed:
+        raise _write_not_confirmed(response)
+    return _with_stored_rows(response)
 
 
 @app.post("/api/edges")

@@ -1439,7 +1439,11 @@ relations:
 
 - 인과를 뜻하는 관계는 문법의 뜻 표(`opencrab/grammar/meanings.py`)에서 `causal`로 표시한 것이다. `ontology_manifest(relation="raises")`의 답에 표시와 두 속성의 뜻이 나온다. `predicts`는 "이른 신호이고 늘 원인은 아니다"라는 뜻이라 표시하지 않는다.
 - 둘 다 선택이고 빠져도 저장한다. `method`가 네 값이 아니거나 `evidence_ids`가 글의 목록이 아니면 없는 것으로 본다. `confidence`는 방법이 아니다.
-- 저장한 엣지에 나중에 더하려면 파일에 적고, 바뀐 엣지를 교체하는 적재(`load_edges(..., replace_changed=True)`)를 한다. 이 인자가 없는 적재와, 속성이 다른 두 번째 단건 쓰기는 식별 충돌로 거부된다(#1179).
+- 저장한 엣지에는 [속성 변경 도구](mcp-tool-catalog.md#엣지의-속성-변경-1179)나 `PATCH /api/edges`로 나중에 더할 수 있다.
+  서버가 읽은 지문으로 `update_edge`만 부르므로 그사이 지워진 엣지가 되살아나지 않는다.
+  옛 복합 키 저장소에서는 같은 출발 id, 관계, 도착 id로 여러 행이 가능하다. 일반 쓰기처럼 이관 전에는 조회 단계에서 거부한다.
+- 파일이 원본이면 파일도 고친다. 다음 증분 적재(`load_edges(..., replace_changed=True)`)가 파일의 속성으로 되돌린다.
+  교체를 끈 적재와 `ontology_add_edge`는 여전히 속성이 다르면 식별 충돌로 거부한다.
 
 | 읽는 곳 | 하는 일 |
 |---|---|

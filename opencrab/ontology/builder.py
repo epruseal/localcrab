@@ -33,16 +33,18 @@ from opencrab.common.graph_identity import (
     normalize_edge_properties,
     prepare_node,
 )
-from opencrab.common.pack_tags import canonicalize_pack_alias
+from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, canonicalize_pack_alias
 from opencrab.common.timefmt import now_iso
 from opencrab.grammar import causal
 from opencrab.grammar.manifest import node_space
 from opencrab.grammar.validator import validate_edge, validate_node
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
-from opencrab.ontology import claim_status
+from opencrab.ontology import claim_status, property_patch
 from opencrab.pack.ownership import in_open_unit, record_pack_write
+from opencrab.pack.request_items import text_problem
 from opencrab.pack.write_gate import (
+    CONFLICT_FOREIGN,
     CONFLICT_UNVERIFIABLE,
     EDGE_STAMPED,
     NODE_STAMPED,
@@ -128,6 +130,21 @@ def vector_hold(docs: Any, node_id: str, pack_id: str) -> str | None:
 def node_vector_metadata(space: str, node_id: str, pack_id: str) -> dict[str, Any]:
     """노드 벡터의 메타데이터. ``space``는 공간으로 거르는 질의가 읽는다(#51)."""
     return {"pack_id": pack_id, "source": pack_id, "node_id": node_id, "space": space}
+
+
+def _edge_receipt(from_space: str, from_id: str, relation: str, to_space: str, to_id: str) -> dict[str, Any]:
+    return {
+        "from": {"space": from_space, "id": from_id},
+        "relation": relation,
+        "to": {"space": to_space, "id": to_id},
+        "receipt_id": f"rcpt_{uuid.uuid4().hex[:12]}",
+        "receipt_ts": now_iso(),
+        "stores": {},
+    }
+
+
+def _unavailable_edge_stores() -> dict[str, str]:
+    return {"graph": "unavailable", "docs": "skipped (graph unavailable)", "sql": REGISTRY_NOT_WRITTEN}
 
 
 def _stamped_edge_properties(
@@ -943,6 +960,68 @@ class OntologyBuilder:
     # Edges
     # ------------------------------------------------------------------
 
+    def update_edge_properties(
+        self, from_id: str, relation: str, to_id: str,
+        set: dict[str, Any] | None = None, unset: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Patch an existing edge under the write lock. Only the caller receives the previous values."""
+        from opencrab.auth import current_principal
+        from opencrab.pack.read_scope import read_scope
+
+        values = {} if set is None else set
+        remove = [] if unset is None else unset
+        property_patch.check_patch(values, remove, property_patch.EDGE_FIELDS)
+        key = (from_id, relation, to_id)
+        if any(text_problem(part) or not part for part in key):
+            raise ValueError("from_id, relation and to_id must be nonempty strings")
+        if self._graph is None or not self._graph.available:
+            return {"stores": _unavailable_edge_stores()}
+        principal = current_principal()
+        scope = read_scope(self._sql, principal)
+        edges, nodes = self._graph.get_edges_with_endpoints([key], read_only=True)
+        if key not in edges or from_id not in nodes or to_id not in nodes:
+            raise property_patch.EdgeNotFoundError(property_patch.NO_EDGE)
+        from_type, to_type, stored = edges[key]
+        source, target = nodes[from_id], nodes[to_id]
+        for props in (stored, source[1], target[1]):
+            owner = props.get("pack_id")
+            if not isinstance(owner, str) or owner not in scope or props.get("property_decode_error"):
+                raise property_patch.EdgeNotFoundError(property_patch.NO_EDGE)
+        pack_id = stored["pack_id"]
+        authorize(self._sql, principal, pack_id)
+        for endpoint_id, endpoint in ((from_id, source), (to_id, target)):
+            if endpoint[1]["pack_id"] != pack_id:
+                raise identity_rejection("endpoint", endpoint_id, CONFLICT_FOREIGN)
+        from_space = node_space(source[1].get("space"), source[0])
+        to_space = node_space(target[1].get("space"), target[0])
+        if (
+            not from_space or not to_space or (from_type, to_type) != (source[0], target[0])
+            or not validate_edge(from_space, to_space, relation)
+        ):
+            raise ValueError(property_patch.INCONSISTENT_EDGE)
+        item = {"from_id": from_id, "relation": relation, "to_id": to_id,
+                "from_space": from_space, "to_space": to_space}
+        before = normalize_edge_properties(*key, stored)
+        updated, changed = property_patch.apply_patch("edge", item, before, values, remove)
+        digest = canonical_edge_digest(*key, from_type, to_type, before)
+        if digest == canonical_edge_digest(*key, from_type, to_type, updated):
+            receipt = _edge_receipt(from_space, from_id, relation, to_space, to_id)
+            receipt["stores"] = {"graph": "ok", "docs": AUDIT_EDGE_UNCHANGED, "sql": REGISTRY_NOT_WRITTEN}
+            receipt["unchanged"] = True
+        else:
+            if LEGACY_PACK_ALIAS_KEY in updated:
+                changed[LEGACY_PACK_ALIAS_KEY] = updated.pop(LEGACY_PACK_ALIAS_KEY)
+            receipt = self.add_edge(
+                from_space, from_id, relation, to_space, to_id, updated, pack_id=pack_id, origin="server", replace_own=True,
+                _expected_current_digest=digest, _audit_details={"changed": sorted(changed)},
+            )
+            if graph_write_failed(receipt["stores"]):
+                return receipt
+        receipt["changed"] = changed
+        if lacking := causal.missing(from_space, relation, to_space, updated):
+            receipt["warnings"] = [causal.warning(from_space, relation, to_space, lacking)]
+        return receipt
+
     def add_edge(
         self,
         from_space: str,
@@ -957,6 +1036,8 @@ class OntologyBuilder:
         fork_copy: bool = False,
         create_load: bool = False,
         replace_own: bool = False,
+        _expected_current_digest: str | None = None,
+        _audit_details: dict[str, Any] | None = None,
         _atomic_inner: bool = False,
         _loader_write: bool = False,
         _row_audit: bool = True,
@@ -997,8 +1078,9 @@ class OntologyBuilder:
         create_load:
             See ``add_node``'s ``create_load`` (#939).
         replace_own:
-            Opt-in for the pack loader's replay (``origin="server"``, not
-            ``fork_copy``). When the edge slot already holds an edge with
+            The loader replays an edge with server origin. A property change
+            supplies ``_expected_current_digest`` and skips insertion entirely.
+            During replay, when the edge slot already holds an edge with
             different properties, ``upsert_edge`` raises
             ``EdgeIdentityConflict``. With ``replace_own`` the builder then
             reads the stored digest and writes the new properties through
@@ -1032,9 +1114,11 @@ class OntologyBuilder:
         edge_result.raise_if_invalid()
         # 예약 id에서 나가는 엣지는 판본 쓰기만 쓴다. 도착이 예약 id인 엣지는 막지 않는다(#808 계약 9.3절).
         reject_reserved(from_id)
+        if _expected_current_digest is not None and not replace_own:
+            raise ValueError("an expected edge digest requires replace_own")
         if replace_own and (origin != "server" or fork_copy or create_load):
             raise ValueError(
-                "replace_own is only for the pack loader's server-origin replay"
+                "replace_own requires a server write outside a fork or pack creation"
             )
 
         from opencrab.auth import current_principal
@@ -1064,15 +1148,14 @@ class OntologyBuilder:
                         from_space, from_id, relation, to_space, to_id, properties,
                         pack_id=pack_id, origin=origin, fork_copy=fork_copy,
                         create_load=create_load, replace_own=replace_own, _atomic_inner=True,
+                        _expected_current_digest=_expected_current_digest, _audit_details=_audit_details,
                         _loader_write=_loader_write, _row_audit=_row_audit,
                     )
                     if not store_write_succeeded(output["stores"], "graph"):
                         (pg_uow if pg_uow is not None else shared).mark_rollback_only()
             except PackWriteRejectedError as exc:
                 return {
-                    "from": {"space": from_space, "id": from_id},
-                    "relation": relation, "to": {"space": to_space, "id": to_id},
-                    "receipt_id": f"rcpt_{uuid.uuid4().hex[:12]}", "receipt_ts": now_iso(),
+                    **_edge_receipt(from_space, from_id, relation, to_space, to_id),
                     "stores": {"graph": "error: rolled back", "docs": "error: rolled back", "sql": REGISTRY_NOT_WRITTEN},
                     **refused_field(exc),
                 }
@@ -1086,26 +1169,12 @@ class OntologyBuilder:
             if not store_write_succeeded(output["stores"], "graph"):
                 output.pop("warnings", None)
             return output
-        receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
-        receipt_ts = now_iso()
-
-        output: dict[str, Any] = {
-            "from": {"space": from_space, "id": from_id},
-            "relation": relation,
-            "to": {"space": to_space, "id": to_id},
-            "receipt_id": receipt_id,
-            "receipt_ts": receipt_ts,
-            "stores": {},
-        }
+        output = _edge_receipt(from_space, from_id, relation, to_space, to_id)
 
         # See add_node: graph down means the whole write is refused, not
         # fanned out to the optional stores (#146 follow-up).
         if self._graph is None or not self._graph.available:
-            output["stores"] = {
-                "graph": "unavailable",
-                "docs": "skipped (graph unavailable)",
-                "sql": REGISTRY_NOT_WRITTEN,
-            }
+            output["stores"] = _unavailable_edge_stores()
             return output
 
         # Resolve real node types from whichever graph store is available.
@@ -1189,7 +1258,8 @@ class OntologyBuilder:
             )
             if ntype is None
         ]
-
+        if missing and _expected_current_digest is not None:
+            raise EdgeIdentityConflict(property_patch.STALE_EDGE)
 
         # #148: an edge may not straddle packs. export_edges_scoped needs BOTH
         # endpoints in scope, so a reader of only the edge's own pack can never
@@ -1208,6 +1278,10 @@ class OntologyBuilder:
             owners = []
             for endpoint_type, endpoint_id in ((from_type, from_id), (to_type, to_id)):
                 reason, row = resolved_endpoint(self._graph, endpoint_type, endpoint_id, pack_id)
+                if _expected_current_digest is not None and (
+                    reason == CONFLICT_FOREIGN or (reason is None and (row or {}).get("pack_id") != pack_id)
+                ):
+                    raise EdgeIdentityConflict(property_patch.STALE_EDGE)
                 if reason:
                     raise identity_rejection("endpoint", endpoint_id, reason)
                 spaces.append(node_space((row or {}).get("space"), endpoint_type))
@@ -1228,6 +1302,8 @@ class OntologyBuilder:
                 self._graph, from_type=from_type, from_id=from_id,
                 relation=relation, to_type=to_type, to_id=to_id, pack_id=pack_id,
             )
+            if reason == CONFLICT_FOREIGN and _expected_current_digest is not None:
+                raise EdgeIdentityConflict(property_patch.STALE_EDGE)
             if reason:
                 raise identity_rejection("edge", from_id, reason)
 
@@ -1254,22 +1330,24 @@ class OntologyBuilder:
             output["missing_nodes"] = missing
         elif self._graph is not None and self._graph.available:
             try:
-                try:
-                    ok = self._graph.upsert_edge(
-                        from_type, from_id, relation, to_type, to_id, props, return_receipt=True)
-                    edge_changed = getattr(ok, "operation", None) != "idempotent"
-                except EdgeIdentityConflict:
-                    if not replace_own:
-                        raise
-                    # The slot holds an edge whose digest differs. Replace it
-                    # only through the CAS write: the digest read here is the
-                    # expected value, and update_edge compares it again inside
-                    # its transaction together with the owner pack.
-                    expected = self._graph.get_edge_digest(
-                        from_id, relation, to_id, from_type=from_type, to_type=to_type,
-                    )
-                    if expected is None:
-                        raise
+                # A patch must never insert an edge that disappeared after the read.
+                expected = _expected_current_digest
+                if expected is None:
+                    try:
+                        ok = self._graph.upsert_edge(
+                            from_type, from_id, relation, to_type, to_id, props, return_receipt=True)
+                        edge_changed = getattr(ok, "operation", None) != "idempotent"
+                    except EdgeIdentityConflict:
+                        if not replace_own:
+                            raise
+                        # Use the conflicting edge's digest as the expected value.
+                        # update_edge checks the digest and owner pack again in its transaction.
+                        expected = self._graph.get_edge_digest(
+                            from_id, relation, to_id, from_type=from_type, to_type=to_type,
+                        )
+                        if expected is None:
+                            raise
+                if expected is not None:
                     ok = self._graph.update_edge(
                         from_type, from_id, relation, to_type, to_id, props,
                         expected_current_digest=expected, owner_pack_id=pack_id,
@@ -1328,6 +1406,7 @@ class OntologyBuilder:
                         "to_space": to_space,
                         "to_id": to_id,
                         "pack_id": pack_id,
+                        **(_audit_details or {}),
                     },
                 )
                 # Deliberately not "ok"-prefixed: store_write_succeeded()

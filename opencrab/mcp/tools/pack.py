@@ -2417,22 +2417,18 @@ def _plan_create(
             "properties": {
                 "title": {
                     "type": "string",
-                    "description": "Human-readable pack title (also used to auto-generate pack_id if not provided).",
+                    "description": "Pack title.",
                 },
                 "pack_id": {
                     "type": "string",
-                    "description": (
-                        "Optional pack_id. Made from title if omitted. Gets a random suffix if "
-                        "the id is not free."
-                    ),
+                    "description": "Defaults to a slug of title. A taken ID gets a random suffix.",
                 },
                 "description": {
                     "type": "string",
-                    "description": "Optional pack description stored on the anchor node.",
+                    "description": "Pack description.",
                 },
                 "nodes": {
                     "type": "array",
-                    "description": "Pre-extracted ontology nodes to add to the pack.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -2446,7 +2442,6 @@ def _plan_create(
                 },
                 "edges": {
                     "type": "array",
-                    "description": "Pre-extracted ontology edges to add to the pack.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -2462,18 +2457,12 @@ def _plan_create(
                 },
                 "text": {
                     "type": "string",
-                    "description": (
-                        "Optional raw text. It is embedded and, by default, stored as an "
-                        "evidence/TextUnit node."
-                    ),
+                    "description": "Store text as an evidence/TextUnit node by default.",
                 },
                 "text_as_node": {
                     "type": "boolean",
                     "default": True,
-                    "description": (
-                        "False adds a doc_sources row and embeds the raw text, unless the request "
-                        "has a node at the id."
-                    ),
+                    "description": "False also saves the source and embeds raw text unless nodes use its ID.",
                 },
             },
             "required": ["title"],
@@ -2501,6 +2490,10 @@ def _plan_create(
         + _NINE_SPACE_HINT
     ),
     argument_details={
+        "title": "The server uses the pack title to generate pack_id if you omit it.",
+        "description": "The server stores the pack description on the anchor node.",
+        "nodes": "Supply the pre-extracted ontology nodes to add to the pack.",
+        "edges": "Supply the pre-extracted ontology edges to add to the pack.",
         "pack_id": (
             "Optional explicit pack_id slug. Auto-slugged from title if omitted. If the id is not "
             "free, the pack gets the id with a random suffix. The response has the id."
@@ -2759,22 +2752,16 @@ def _plan_ingest(
             "properties": {
                 "pack_id": {
                     "type": "string",
-                    "description": "The pack_id to add content into. With create_if_missing=true, also the exact id of a pack to create.",
+                    "description": "Exact destination ID.",
                 },
                 "create_if_missing": {
                     "type": "boolean",
                     "default": False,
-                    "description": (
-                        "Only the boolean true creates a missing pack. It gets exactly pack_id "
-                        "and is private."
-                    ),
+                    "description": "True creates a missing pack as private with this ID.",
                 },
                 "create_title": {
                     "type": "string",
-                    "description": (
-                        "Title of a pack that create_if_missing creates. Defaults to pack_id. An "
-                        "existing pack keeps its title."
-                    ),
+                    "description": "New pack title only. Defaults to pack_id.",
                 },
                 "nodes": {
                     "type": "array",
@@ -2808,26 +2795,20 @@ def _plan_ingest(
                 },
                 "text": {
                     "type": "string",
-                    "description": (
-                        "Optional raw text. It is embedded and, by default, stored as an "
-                        "evidence/TextUnit node."
-                    ),
+                    "description": "Store text as an evidence/TextUnit node by default.",
                 },
                 "text_as_node": {
                     "type": "boolean",
                     "default": True,
-                    "description": (
-                        "False adds a doc_sources row and embeds the raw text, unless the request "
-                        "has a node at the id."
-                    ),
+                    "description": "False also saves the source and embeds raw text unless nodes use its ID.",
                 },
                 "title": {
                     "type": "string",
-                    "description": "Optional document title (stored as metadata).",
+                    "description": "Document title.",
                 },
                 "source_id": {
                     "type": "string",
-                    "description": "Optional stable source identifier for the text document. Auto-generated from title+text hash if omitted.",
+                    "description": "Stable text ID. Defaults to a hash of title and text.",
                 },
             },
             "required": ["pack_id"],
@@ -2868,6 +2849,9 @@ def _plan_ingest(
         + _NINE_SPACE_HINT
     ),
     argument_details={
+        "pack_id": "Use the destination pack ID. With create_if_missing=true a new pack gets exactly this ID.",
+        "title": "The server stores the document title as metadata.",
+        "source_id": "Supply a stable text document ID. If you omit it, the server uses a hash of title and text.",
         "create_if_missing": (
             "Create the pack when it does not exist, then ingest in the same call. "
             "Only the boolean true enables this. "
