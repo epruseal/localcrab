@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import sqlite3
 import struct
+from collections import Counter
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,12 +20,14 @@ from opencrab.pack import repair
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.pack.write_gate import IdentityWriteRejectedError
 from opencrab.stores import _node_bm25_sqlite as bm25
+from opencrab.stores.embedding_reach import TokenizerError
 from opencrab.versions import admin
 from tests._version_env import batch, law_item
 from tests.test_factory_single_file import (
     _fresh_single_registry as single_registry,  # noqa: F401  (autouse 고정물)
 )
 from tests.test_factory_single_file import _hash_embed
+from tests.test_find_truncated_vectors import FakeTokenizer
 from tests.test_pack_audit import (
     DEFECTS,
     RAW,
@@ -52,6 +57,7 @@ NODE = f"{A}-e3"
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(repair, "Tokenizer", FakeTokenizer)
     w = _build("single", tmp_path, monkeypatch)
     w.backups = tmp_path / "backups"
     w.backups.mkdir()
@@ -460,6 +466,448 @@ def test_a_server_that_stops_is_not_asked_for_every_row(world, monkeypatch):
     out = _apply(world, _plan(world))
     assert (out["ok"], out["repaired"]) == (True, left)
     assert _hits(world.audit()) == {}
+
+
+# ---------------------------------------------------------------------------
+# 목록으로 다시 만드는 벡터 (#967)
+# ---------------------------------------------------------------------------
+
+SHARED = f"{A}-src"  # 노드와 원문이 함께 있는 id
+STALE = struct.pack("4f", 0, 1, 0, 0)
+
+
+def _stale(world: World, *node_ids: str) -> dict[str, str]:
+    """글은 그대로이고 임베딩만 나쁜 행. 그 행들의 목록을 돌려준다."""
+    for node_id in node_ids:
+        world.run("graph", f"UPDATE {VEC} SET embedding = ? WHERE node_id = ?", (STALE, node_id))
+    return dict.fromkeys(node_ids, hashlib.sha256(STALE).hexdigest())
+
+
+def _listed(world: World, rebuild: dict[str, str]) -> repair.Plan:
+    return repair.plan(world.settings, world.principal, None, rebuild=rebuild)
+
+
+def _apply_with(world: World, plan: repair.Plan, embed: Any) -> dict[str, Any]:
+    """저장소의 임베딩 함수를 ``embed``로 바꾸고 적용한다."""
+    world.open()
+    graph, docs, vec, sql = world.stores
+    vec._ef = embed
+    try:
+        return repair.apply(world.settings, world.principal, SimpleNamespace(graph=graph, doc=docs, vector=vec, sql=sql),
+                            plan, plan_sha256=plan.sha256, backup_to=str(world.backups))
+    finally:
+        world.close()
+
+
+def test_listed_rows_get_a_new_vector_and_nothing_else_changes(world):
+    """노드, 원문, 둘이 함께 있는 id의 임베딩만 저장된 글로 다시 만든다. 나머지는 바이트까지 그대로다."""
+    healthy = {node_id: _embedding(world, node_id) for node_id in (NODE, RAW, SHARED)}
+    rebuild = _stale(world, *healthy)
+    assert _plan(world).actions == [], "진단은 이 행을 모른다"
+    tables = ("graph_nodes", "graph_edges", "doc_nodes", "doc_sources", bm25.DOCS, f"{bm25.FTS}_data", f"{bm25.FTS}_docsize")
+
+    def rows() -> dict[str, list[tuple]]:
+        out = {table: world.run("graph", f"SELECT rowid, * FROM {table} ORDER BY rowid") for table in tables}
+        out[VEC] = world.run("graph", f"SELECT * FROM {VEC} WHERE node_id NOT IN (?, ?, ?) ORDER BY node_id", tuple(healthy))
+        return out
+
+    before = rows()
+    plan = _listed(world, rebuild)
+    out = plan.public()
+    assert out["scope"] == {"all": True, "rebuild_vectors": 3} and out["skipped"] == []
+    assert {action["id"]: (action["classes"], action["writes"], action["owner"]) for action in out["repairs"]} == dict.fromkeys(
+        rebuild, (["vector_rebuild"], ["vector"], A))
+    out = _apply(world, plan)
+    assert (out["ok"], out["repaired"], out["remaining"]) == (True, sorted(rebuild), []), out
+    assert rows() == before
+    for node_id, old in healthy.items():
+        [(raw, text)] = world.run("graph", f"SELECT embedding, document FROM {VEC} WHERE node_id = ?", (node_id,))
+        assert struct.unpack("4f", raw) == pytest.approx(_hash_embed([text])[0]), node_id
+        assert _parsed({VEC: [_embedding(world, node_id)]}) == _parsed({VEC: [old]}), node_id
+    # 같은 목록으로 다시 하면 할 일이 없다.
+    again = _listed(world, rebuild)
+    assert again.actions == [] and _skipped(again) == dict.fromkeys(rebuild, "vector_changed")
+
+
+def _no_pack(world: World) -> None:
+    world.set_vector_owner(NODE, "")
+    world.set_vector_metadata_owner(NODE, None)
+
+
+def _version_row(world: World) -> None:
+    assert admin.install_apply(world.settings)["result"] == "installed"
+    world.admin.record(batch(law_item(body="body"), pack=A))
+    [row] = world.run("vec", f"SELECT metadata, document, embedding FROM {VEC} WHERE node_id = ?", (NODE,))
+    world.run("vec", f"INSERT INTO {VEC}(node_id, pack_id, metadata, document, embedding) "
+                     "VALUES ('law:L:art3', ?, ?, ?, ?)", (A, *row))
+
+
+LISTED_SKIPS = {
+    "changed": (lambda w: w.run("graph", f"UPDATE {VEC} SET embedding = ? WHERE node_id = ?",
+                                (struct.pack("4f", 0, 0, 1, 0), NODE)), NODE, "vector_changed"),
+    "no_vector": (lambda w: _drop_vector(w, NODE), NODE, "vector_changed"),
+    "unknown_id": (lambda w: None, "nowhere", "vector_changed"),
+    "no_text": (DEFECTS["vector_orphan"][0], RAW, "vector_orphan"),
+    "no_pack": (_no_pack, NODE, "row_without_pack"),
+    "version_owned": (_version_row, "law:L:art3", "version_owned"),
+    "bm25_stale": (lambda w: _document_type(w), NODE, "bm25_stale"),
+}
+
+
+@pytest.mark.parametrize("name", LISTED_SKIPS)
+def test_listed_rows_that_cannot_be_rebuilt_keep_their_vector_and_tell_why(world, name):
+    change, node_id, reason = LISTED_SKIPS[name]
+    good = f"{A}-e0"
+    rebuild = _stale(world, NODE, RAW, good) | {node_id: hashlib.sha256(STALE).hexdigest()}
+    change(world)
+    before = _dump(world, without=good)
+    plan = _listed(world, {key: sha for key, sha in rebuild.items() if key in (node_id, good)})
+    assert _skipped(plan) == {node_id: reason}
+    assert plan.skipped[0]["classes"][-1] == "vector_rebuild"
+    assert _apply(world, plan)["repaired"] == [good]
+    assert _dump(world, without=good) == before
+
+
+@pytest.mark.parametrize("damage, writes", [(_vector_owner, ["vector"]), (_document_space, ["other_space_documents", "vector"])])
+def test_a_listed_row_with_another_damage_is_repaired_at_once(world, damage, writes):
+    """지문이 같으면 벡터도 다시 만든다. 다르면 새로 쓴 벡터를 덮어쓰지 않게 그 id를 통째로 건너뛴다."""
+    rebuild = _stale(world, NODE)
+    damage(world)
+    _reindex(world)
+    [plain] = _plan(world).public()["repairs"]
+    other = _listed(world, {NODE: "0" * 64})
+    assert other.actions == [] and _skipped(other) == {NODE: "vector_changed"}
+    plan = _listed(world, rebuild)
+    [action] = plan.public()["repairs"]
+    assert action == plain | {"classes": [*plain["classes"], "vector_rebuild"], "writes": writes}
+    out = _apply(world, plan)
+    assert out["ok"] and _hits(world.audit()) == {}, out
+    [(raw, text)] = world.run("graph", f"SELECT embedding, document FROM {VEC} WHERE node_id = ?", (NODE,))
+    assert struct.unpack("4f", raw) == pytest.approx(_hash_embed([text])[0])
+
+
+def test_the_local_fallback_never_makes_a_listed_vector(world):
+    """확인한 뒤에 원격이 멈춰도 폴백을 부르지 않는다. 목록을 주지 않은 수리는 앞처럼 폴백으로 끝낸다."""
+    from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
+
+    made: list[int] = []
+    answers = [_hash_embed]
+
+    def remote(texts):
+        if not answers:
+            raise RuntimeError(SECRET)
+        return answers.pop()(texts)
+
+    def fallback(texts):
+        made.append(len(texts))
+        return _hash_embed(texts)
+
+    rebuild = _stale(world, NODE, RAW)
+    before = _dump(world)
+    out = _apply_with(world, _listed(world, rebuild), ResilientEmbeddingFunction(primary=[remote], fallback=fallback))
+    assert out["failed"] == [{"id": node_id, "reason": "embedding_unavailable"} for node_id in sorted(rebuild)]
+    assert (out["ok"], out["repaired"], out["remaining"], made) == (False, [], sorted(rebuild), [])
+    assert _dump(world) == before and SECRET not in json.dumps(out, ensure_ascii=False)
+    _lose_names(world)
+    out = _apply_with(world, _plan(world), ResilientEmbeddingFunction(primary=[remote], fallback=fallback))
+    assert (out["ok"], out["repaired"], made) == (True, [NODE], [1])
+
+
+def _down(_texts):
+    raise RuntimeError(SECRET)
+
+
+@pytest.mark.parametrize("bad", [
+    lambda texts: _hash_embed([text[:5] for text in texts]), lambda texts: [[0.0] * 4 for _ in texts],
+    lambda texts: [[float("nan")] * 4 for _ in texts], _down, lambda texts: [[1.0, 0, 0, 0], [0, 1e-12, 0, 0]]],
+    ids=["cuts", "zero", "nan", "down", "tiny"])
+def test_every_remote_must_read_a_long_text_to_its_end(world, bad):
+    """앞부분만 읽는 원격이 하나라도 있으면 아무것도 바꾸지 않는다. 잘린 벡터를 잘린 벡터로 바꾸게 된다."""
+    from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
+
+    plan = _listed(world, _stale(world, NODE, RAW))
+    before = _dump(world)
+    with pytest.raises(admin.AdminError, match="remote_not_verified") as refused:
+        _apply_with(world, plan, ResilientEmbeddingFunction(primary=[_hash_embed, bad], fallback=_hash_embed))
+    told = json.dumps(refused.value.payload(), ensure_ascii=False)
+    assert "server 1 " in told and SECRET not in told
+    assert _dump(world) == before and list(world.backups.iterdir()) == []
+
+
+@pytest.mark.parametrize("most", [300, 511, 520, None])
+def test_the_text_with_the_most_tokens_is_the_one_that_is_read_to_its_end(world, most):
+    """글자가 가장 많은 글이 아니라 토큰이 가장 많은 글로 본다. 잘린 벡터를 고쳤다고 하지 않고, 옳은 원격은 받는다."""
+    texts = {RAW: "앞 " * 200 + "뒤 " * 600, SHARED: "글자만많은낱말" * 1200}
+    assert len(texts[SHARED]) > len(texts[RAW])
+    for node_id, text in texts.items():
+        world.run("docs", "UPDATE doc_sources SET text = ? WHERE source_id = ?", (text, node_id))
+        world.run("vec", f"UPDATE {VEC} SET document = ? WHERE node_id = ?", (text, node_id))
+    _reindex(world)
+    rebuild = _stale(world, *texts)
+    before = _dump(world)
+
+    def embed(asked):
+        return _word_embed(asked, most)
+
+    if most is None:
+        assert _apply_with(world, _listed(world, rebuild), embed)["repaired"] == sorted(texts)
+        [(raw,)] = world.run("vec", f"SELECT embedding FROM {VEC} WHERE node_id = ?", (RAW,))
+        assert struct.unpack("4f", raw) == pytest.approx(_word_embed([texts[RAW]])[0])
+        return
+    with pytest.raises(admin.AdminError) as refused:
+        _apply_with(world, _listed(world, rebuild), embed)
+    assert refused.value.payload()["error"] == "remote_not_verified" and RAW in json.dumps(refused.value.payload())
+    assert _dump(world) == before and list(world.backups.iterdir()) == []
+
+
+def test_a_row_outside_the_list_is_checked_too(world):
+    """목록에 없는 어긋난 행의 벡터도 이 실행이 원격으로 만든다."""
+    text = "앞 " * 200 + "뒤 " * 600
+    world.run("docs", "UPDATE doc_sources SET text = ? WHERE source_id = ?", (text, RAW))  # 벡터의 글과 다르다.
+    _reindex(world)
+    plan = _listed(world, _stale(world, NODE))
+    assert {row["id"]: row["classes"] for row in plan.public()["repairs"]} == {
+        NODE: ["vector_rebuild"], RAW: ["vector_text_differs"]}
+    before = _dump(world)
+    with pytest.raises(admin.AdminError) as refused:
+        _apply_with(world, plan, lambda texts: _word_embed(texts, 511))
+    assert RAW in json.dumps(refused.value.payload()) and _dump(world) == before
+
+
+def _no_vocabulary(_path):
+    raise TokenizerError("폴백 모델의 어휘를 읽지 못했다")
+
+
+@pytest.mark.parametrize("text, tokenizer", [("앞 " * 4000, FakeTokenizer), ("세지못함", FakeTokenizer), ("앞", _no_vocabulary)],
+                         ids=["over_the_limit", "not_counted", "no_vocabulary"])
+def test_a_text_that_cannot_be_checked_stops_the_repair(world, monkeypatch, text, tokenizer):
+    monkeypatch.setattr(repair, "Tokenizer", tokenizer)
+    monkeypatch.setattr(repair, "REMOTE_LIMIT", 4001)
+    world.run("docs", "UPDATE doc_sources SET text = ? WHERE source_id = ?", (text, RAW))
+    world.run("vec", f"UPDATE {VEC} SET document = ? WHERE node_id = ?", (text, RAW))
+    rebuild = _stale(world, NODE, RAW)
+    before = _dump(world)
+    with pytest.raises(admin.AdminError, match="remote_not_verified"):
+        _apply_with(world, _listed(world, rebuild), lambda _texts: pytest.fail("a server was asked"))
+    assert _dump(world) == before and list(world.backups.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", [0.0, float("nan")])
+def test_one_unusable_window_leaves_the_old_vector(world, monkeypatch, value):
+    """창 하나의 답이 쓸 수 없으면 나머지 창만 담은 벡터를 만들지 않는다."""
+    from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
+
+    monkeypatch.setattr(repair, "REMOTE_LIMIT", 5000)  # 창마다의 토큰은 한도 안이고 글 전체는 넘는다.
+    text = "뒤 " * 600 + "앞 " * 3900 + "뒤 " * 2000
+    world.run("docs", "UPDATE doc_sources SET text = ? WHERE source_id = ?", (text, RAW))
+    world.run("vec", f"UPDATE {VEC} SET document = ? WHERE node_id = ?", (text, RAW))
+    rebuild = _stale(world, NODE, RAW)
+    before = _dump(world, without=NODE)
+
+    def embed(texts):
+        return [[value] * 4 if part == text[9000:] else _word_embed([part])[0] for part in texts]
+
+    out = _apply_with(world, _listed(world, rebuild), ResilientEmbeddingFunction(primary=[embed], fallback=_down))
+    assert (out["repaired"], out["failed"]) == ([NODE], [{"id": RAW, "reason": "unusable_vector"}])
+    assert _dump(world, without=NODE) == before
+
+
+def test_a_plan_without_a_listed_row_does_not_ask_the_remotes(world):
+    _document_space(world)
+    _reindex(world)
+    out = _apply_with(world, _listed(world, {"nowhere": "0" * 64}), _down)
+    assert (out["ok"], out["repaired"]) == (True, [NODE])
+
+
+@pytest.mark.parametrize("value", [0.0, float("nan"), float("inf")])
+def test_a_vector_that_cannot_be_searched_is_not_written(world, monkeypatch, value):
+    rebuild = _stale(world, NODE, RAW)
+    before = _dump(world, without=RAW)
+
+    def embed(texts):
+        return [[value] * 4 if text.startswith(f"{A} e3") else _hash_embed([text])[0] for text in texts]
+
+    plan = _listed(world, rebuild)
+    monkeypatch.setattr(repair, "_require_whole_readers", lambda *_a: None)
+    out = _apply_with(world, plan, embed)
+    assert out["failed"] == [{"id": NODE, "reason": "unusable_vector"}]
+    assert (out["repaired"], out["remaining"]) == ([RAW], [NODE]) and _dump(world, without=RAW) == before
+
+
+def test_an_accepted_row_that_failed_is_still_left(world, monkeypatch):
+    """소유를 확인해 준 id도 실패하면 남은 것으로 나온다. 끝난 id의 확인은 다시 묻지 않는다."""
+    _document_owner(world)
+    world.run("graph", "UPDATE graph_edges SET to_id = ? WHERE from_id = ?", (NODE, f"{B}-e0"))
+    rebuild = _stale(world, NODE)
+    assert _skipped(_plan(world)) == {NODE: "no_owner_basis"}
+
+    def planned() -> repair.Plan:
+        return repair.plan(world.settings, world.principal, None, accept=frozenset({NODE}), rebuild=rebuild)
+
+    with monkeypatch.context() as patched:
+        _watch(patched, fails=lambda _texts, _call: True)
+        out = _apply(world, planned())
+    assert (out["ok"], out["repaired"], out["remaining"]) == (False, [], [NODE])
+    out = _apply(world, planned())
+    assert (out["ok"], out["repaired"], out["remaining"]) == (True, [NODE], [])
+
+
+def test_the_list_is_a_part_of_the_approved_plan(world):
+    """목록이 다르면 할 일이 같아도 지문이 다르다. 목록이 없으면 지문은 앞의 식 그대로다."""
+    _vector_text(world, SHARED)
+    rebuild = _stale(world, NODE)
+    plain, listed = _plan(world), _listed(world, rebuild)
+    more = _listed(world, rebuild | {"nowhere": "0" * 64})
+    assert more.fingerprints == listed.fingerprints
+    assert len({plain.sha256, listed.sha256, more.sha256}) == 3
+    assert plain.sha256 == repair._digest(plain.fingerprints) and plain.public()["scope"] == {"all": True}
+    assert _listed(world, {}).public() == plain.public()
+    with pytest.raises(admin.AdminError, match="plan_changed"):
+        _apply(world, more, sha=listed.sha256)
+
+
+def test_the_same_list_finishes_a_repair_that_stopped(world, monkeypatch):
+    monkeypatch.setattr(repair, "_EMBED_BATCH", 1)
+    rebuild = _stale(world, *NAMED[:3])
+    with monkeypatch.context() as patched:
+        _watch(patched, fails=lambda _texts, call: call > 1)
+        out = _apply(world, _listed(world, rebuild))
+    assert (out["repaired"], out["remaining"]) == (NAMED[:1], NAMED[1:3])
+    with monkeypatch.context() as patched:
+        calls = _watch(patched)
+        out = _apply(world, _listed(world, rebuild))
+    assert (out["ok"], out["repaired"], [len(texts) for texts in calls]) == (True, NAMED[1:3], [1, 1])
+
+
+def test_a_new_vector_that_equals_the_old_one_is_not_left_over(world):
+    """잘리지 않은 행을 목록에 넣어도 끝난 행이 남은 것으로 나오지 않는다. 같은 벡터였다고 알린다."""
+    sha = hashlib.sha256(world.run("graph", f"SELECT embedding FROM {VEC} WHERE node_id = ?", (NODE,))[0][0]).hexdigest()
+    out = _apply(world, _listed(world, {NODE: sha}))
+    assert (out["ok"], out["repaired"], out["remaining"], out["same_vectors"]) == (True, [NODE], [], [NODE])
+    out = _apply(world, _listed(world, _stale(world, NODE)))
+    assert (out["repaired"], out["same_vectors"]) == ([NODE], [])
+    _vector_text(world, NODE)
+    assert "same_vectors" not in _apply(world, _plan(world))
+
+
+def test_a_listed_vector_that_changes_after_the_plan_is_kept(world, monkeypatch):
+    """임베딩하는 동안 다른 쓰기가 벡터를 새로 썼다."""
+    newer = struct.pack("4f", 0, 0, 1, 0)
+    rebuild = _stale(world, NODE)
+    plan = _listed(world, rebuild)
+    _watch(monkeypatch, seen=lambda: world.run("graph", f"UPDATE {VEC} SET embedding = ? WHERE node_id = ?", (newer, NODE)))
+    out = _apply(world, plan)
+    assert (out["failed"], out["remaining"]) == ([{"id": NODE, "reason": "changed"}], [])
+    assert newer in _embedding(world, NODE)
+
+
+def _list_file(world: World, text: str | bytes) -> str:
+    path = world.backups.parent / "cut.jsonl"
+    path.write_bytes(text if isinstance(text, bytes) else text.encode())
+    return str(path)
+
+
+GOOD_LINE = json.dumps({"id": NODE, "vector_sha": "a" * 64})
+
+
+def test_the_list_reads_two_fields_of_each_line(world):
+    lines = [json.dumps({"id": "가\u2028나", "vector_sha": "b" * 64, "class": "cut", "new_vector": 1}, ensure_ascii=False)]
+    path = _list_file(world, "\n".join([GOOD_LINE, "", *lines, GOOD_LINE, "  "]) + "\r\n")
+    assert repair.read_rebuild_list(path) == {NODE: "a" * 64, "가\u2028나": "b" * 64}
+
+
+@pytest.mark.parametrize("bad, line", [
+    ("{", 2), ("[1]", 2), ("1", 2), (json.dumps({"id": SECRET}), 2), (json.dumps({"vector_sha": "a" * 64}), 2),
+    (json.dumps({"id": "", "vector_sha": "a" * 64}), 2), (json.dumps({"id": 3, "vector_sha": "a" * 64}), 2),
+    (json.dumps({"id": SECRET, "vector_sha": "A" * 64}), 2), (json.dumps({"id": SECRET, "vector_sha": "a" * 63}), 2),
+    (json.dumps({"id": SECRET, "vector_sha": "a" * 64 + "\n"}), 2), (json.dumps({"id": SECRET, "vector_sha": None}), 2),
+    (json.dumps({"id": NODE, "vector_sha": "b" * 64}), 2), (json.dumps({"id": SECRET + "\ud800", "vector_sha": "a" * 64}), 2),
+    (GOOD_LINE[:-1] + ', "same": NaN}', 2), (GOOD_LINE[:-1] + ', "same": -Infinity}', 2),
+    (GOOD_LINE[:-1] + ', "vector_sha": "' + "a" * 64 + '"}', 2),
+])
+def test_a_list_with_one_bad_line_is_refused_before_the_store_is_read(world, monkeypatch, bad, line):
+    from opencrab import auth, cli
+
+    monkeypatch.setattr(auth, "require_local_principal", lambda *_a, **_k: pytest.fail("the store was read"))
+    refused = CliRunner().invoke(cli.main, ["packs", "repair-rows", "--all", "--rebuild-vectors",
+                                            _list_file(world, f"{GOOD_LINE}\n{bad}\n{GOOD_LINE}\n")])
+    assert refused.exit_code == 1, refused.output
+    out = json.loads(refused.stdout)
+    assert out["error"] == "invalid_rebuild_list" and f"line {line} " in json.dumps(out)
+    assert SECRET not in json.dumps(out, ensure_ascii=False) and NODE not in json.dumps(out)
+
+
+def test_an_empty_or_unreadable_list_and_a_list_with_one_pack_are_refused(world):
+    for text in ("", "\n \n", b"\xff\xfe"):
+        refused = _cli(world, "--all", "--rebuild-vectors", _list_file(world, text))
+        assert (refused.exit_code, json.loads(refused.stdout)["error"]) == (1, "invalid_rebuild_list"), refused.output
+    path = _list_file(world, GOOD_LINE)
+    assert _cli(world, A, "--rebuild-vectors", path).exit_code == 2
+    assert _cli(world, "--all", "--rebuild-vectors", path + ".none").exit_code == 2
+
+
+def _word_embed(texts: list[str], most: int | None = None) -> list[list[float]]:
+    """낱말마다 고정 벡터를 두고 평균한다. ``most``를 주면 옛 폴백처럼 앞의 낱말만 읽는다."""
+    fixed = {"앞": (1.0, 0.0, 0.0, 0.0), "뒤": (0.0, 1.0, 0.0, 0.0)}
+    vectors = []
+    for text in texts:
+        words = Counter(text.split()[:most])
+        parts = [(count, fixed.get(word) or _hash_embed([word])[0]) for word, count in words.items()]
+        total = [sum(count * vector[axis] for count, vector in parts) for axis in range(4)]
+        norm = sum(value * value for value in total) ** 0.5
+        vectors.append([value / norm for value in total])
+    return vectors
+
+
+def test_the_diagnosis_finds_no_cut_vector_after_the_repair(world, tmp_path, monkeypatch):
+    """진단, 목록, 수리, 진단을 차례로 돌린다(#967). 노드 하나와 원문 하나가 잘려 있다."""
+    from opencrab.pack.source_writer import write_source
+    from opencrab.stores import factory
+    from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
+    from scripts import find_truncated_vectors as tool
+
+    def old(texts):
+        return _word_embed(texts, tool.LIMIT - 1)
+
+    monkeypatch.setattr(factory, "_make_kure_embedding_function", lambda _settings: old)
+    long, source, node = "앞 " * 900 + "뒤 " * 900, f"{A}-long", f"{A}-long-node"
+    world.open()
+    ctx = world.ctx
+    with principal_scope(world.principal):
+        ctx["builder"].add_node("concept", "Entity", node, {"name": "긴 노드", "entity_type": "other", "description": long},
+                                pack_id=A, origin="server")
+        write_source(ctx["sql"], ctx["hybrid"], ctx["docs"], ctx["vector"], graph=ctx["graph"], text=long,
+                     source_id=source, pack_id=A)
+    world.close()
+    for node_id, text in world.run("graph", f"SELECT node_id, document FROM {VEC}"):
+        world.run("graph", f"UPDATE {VEC} SET embedding = ? WHERE node_id = ?", (struct.pack("4f", *old([text])[0]), node_id))
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"x")
+
+    def diagnose(name: str) -> list[dict[str, Any]]:
+        copy = tmp_path / f"{name}.db"
+        with sqlite3.connect(world.path("vec")) as live, sqlite3.connect(copy) as target:
+            live.backup(target)
+        live.close()
+        target.close()
+        source_db = tool.Source(copy, VEC, 4)
+        run = tool.Run(tmp_path / name, tool.binding(source_db, "m", "http://host/v1", str(model)))
+        assert tool.diagnose(source_db, FakeTokenizer(), tool.Remote(_word_embed, 4), run, say=lambda _line: None)
+        run.close()
+        source_db.close()
+        return [json.loads(line) for line in (tmp_path / name / "rows.jsonl").read_text("utf-8").splitlines()]
+
+    found = diagnose("before")
+    assert {row["id"]: row["class"] for row in found} == {node: "cut", source: "cut"}
+    path = _list_file(world, "\n".join(json.dumps(row, ensure_ascii=False) for row in found))
+    monkeypatch.setattr(factory, "_make_kure_embedding_function",
+                        lambda _settings: ResilientEmbeddingFunction(primary=[_word_embed], fallback=old))
+    planned = _cli(world, "--all", "--rebuild-vectors", path)
+    assert planned.exit_code == 0, planned.output
+    done = _cli(world, "--all", "--rebuild-vectors", path, "--apply", "--plan-sha256",
+                json.loads(planned.stdout)["plan_sha256"], "--backup-to", str(world.backups))
+    assert done.exit_code == 0 and json.loads(done.stdout)["repaired"] == sorted([node, source]), done.output
+    assert {row["id"]: row["class"] for row in diagnose("after")} == {node: "normal", source: "normal"}
 
 
 # ---------------------------------------------------------------------------
