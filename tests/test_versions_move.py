@@ -289,6 +289,67 @@ def test_wm04_new_version_on_planned_target_between_batches(env, no_backup):
 # --- W-M05 -------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("change", "violation"), [
+    ("target_doc", "target_doc_node_pack"),
+    ("metadata", "source_vector_mismatch"),
+    ("empty_metadata", "source_vector_mismatch"),
+    ("document", "source_vector_mismatch"),
+    ("missing", "source_vector_missing"),
+])
+def test_pack_checks_agree_on_one_bad_row(raw_env, change, violation):
+    """한 행만 바꾼다. 전체 검증과 해당 묶음의 검증만 같은 위반을 세어야 한다."""
+    env = raw_env
+    env.record(batch(law_item("law:A", chunks=["part"]), law_item("law:B")))
+    sid = env.scalar("SELECT source_id FROM content_sources WHERE role = 'chunk'")
+    with shared_write_unit(env.sql) as conn:
+        if change == "target_doc":
+            conn.execute("DROP TRIGGER ver_trg_docnode_own")
+            conn.execute("UPDATE doc_nodes SET properties = json_set(properties, '$.pack_id', ?) "
+                         "WHERE node_id = 'law:A'", (OTHER,))
+            conn.execute(vschema.expected_triggers()["ver_trg_docnode_own"])
+        elif change == "metadata":
+            conn.execute(f"UPDATE {env.vec._table} SET metadata = json_set(metadata, '$.pack_id', ?) "
+                         "WHERE node_id = ?", (OTHER, sid))
+        elif change == "empty_metadata":
+            conn.execute(f"UPDATE {env.vec._table} SET metadata = '' WHERE node_id = ?", (sid,))
+        elif change == "document":
+            conn.execute(f"UPDATE {env.vec._table} SET document = 'changed' WHERE node_id = ?", (sid,))
+        else:
+            conn.execute(f"DELETE FROM {env.vec._table} WHERE node_id = ?", (sid,))
+    full = env.violations()
+    assert full == {violation: 1}
+    assert vmove.mismatches(env.conn, ["law:A"], env.vec._table) == full
+    assert vmove.mismatches(env.conn, ["law:B"], env.vec._table) == {}
+    assert vmove.mismatches(env.conn, [], env.vec._table) == {}
+
+
+def test_pack_checks_allow_missing_target_doc(env):
+    """논리 대상에는 노드 문서가 없어도 된다."""
+    env.record(batch(law_item("law:A")))
+    with shared_write_unit(env.sql) as conn:
+        assert conn.execute("DELETE FROM doc_nodes WHERE node_id = 'law:A'").rowcount == 1
+    assert env.violations() == vmove.mismatches(env.conn, ["law:A"], env.vec._table) == {}
+
+
+def test_pack_checks_scope_both_ends_of_evidence(raw_env):
+    """근거의 어느 쪽을 고르든 한 번 센다. 다른 대상의 구성 행은 세지 않는다."""
+    env = raw_env
+    env.record(batch(law_item("law:A"), law_item("law:C")))
+    cite(env, "law:B", "law:A", edge=True)
+    with shared_write_unit(env.sql) as conn:
+        conn.execute("UPDATE logical_targets SET pack_id = ? WHERE logical_id = 'law:B'", (OTHER,))
+    full = env.violations()
+    assert full == {
+        "target_node_pack": 1, "target_doc_node_pack": 1, "content_node_pack": 1,
+        "content_doc_node_pack": 1, "content_source_pack": 1, "content_edge_pack": 1,
+        "source_vector_mismatch": 1, "evidence_pack": 1,
+    }
+    assert vmove.mismatches(env.conn, ["law:B"], env.vec._table) == full
+    assert vmove.mismatches(env.conn, ["law:A", "law:B"], env.vec._table) == full
+    assert vmove.mismatches(env.conn, ["law:A"], env.vec._table) == {"evidence_pack": 1}
+    assert vmove.mismatches(env.conn, ["law:C"], env.vec._table) == {}
+
+
 def test_wm05_targets_only_change_is_not_caught_by_triggers(env):
     """대조: 트리거는 logical_targets만 바뀐 상태를 막지 못한다. 그래서 확정 직전 검증이 필요하다."""
     law_with_history(env, "law:A")

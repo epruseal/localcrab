@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from opencrab.versions import owned
+from opencrab.versions.verify import pack_checks
 
 PARTIAL = "version_move_partial_selection"
 CROSSING = "version_move_evidence_crossing"
@@ -211,63 +212,11 @@ def bump_member_gen(conn: sqlite3.Connection, packs: Iterable[str]) -> None:
         raise MoveSelectionError(MISMATCH)
 
 
-_PACK = "json_extract({}, '$.pack_id')"
-
-
 def mismatches(conn: sqlite3.Connection, targets: list[str], vector_table: str) -> dict[str, int]:
     """확정 직전 검증(#808 계약 11.2절, #807 N3). 옮긴 논리 대상마다 판본 팩과 다른 구성 행을 센다."""
     if not targets:
         return {}
-    scope = "(SELECT value FROM json_each(:ids))"
-    versions = f"(SELECT version_id FROM main.versions WHERE logical_id IN {scope})"
-    contents = f"(SELECT content_id FROM main.content_revisions WHERE version_id IN {versions})"
-    vpack = "(SELECT v.pack_id FROM main.content_revisions r JOIN main.versions v ON v.version_id = r.version_id "
-    queries = {
-        "target_node_pack": (
-            "SELECT count(*) FROM main.logical_targets t LEFT JOIN main.graph_nodes n ON n.node_id = t.logical_id "
-            f"WHERE t.logical_id IN {scope} AND (n.node_id IS NULL OR {_PACK.format('n.properties')} IS NOT t.pack_id)"),
-        "version_target_pack": (
-            "SELECT count(*) FROM main.versions v JOIN main.logical_targets t ON t.logical_id = v.logical_id "
-            f"WHERE v.logical_id IN {scope} AND v.pack_id IS NOT t.pack_id"),
-        "content_node_pack": (
-            "SELECT count(*) FROM main.content_revisions r JOIN main.versions v ON v.version_id = r.version_id "
-            "LEFT JOIN main.graph_nodes n ON n.node_id = r.content_id "
-            f"WHERE v.logical_id IN {scope} AND (n.node_id IS NULL OR {_PACK.format('n.properties')} IS NOT v.pack_id)"),
-        "content_doc_node_pack": (
-            "SELECT count(*) FROM main.content_revisions r JOIN main.versions v ON v.version_id = r.version_id "
-            "LEFT JOIN main.doc_nodes d ON d.node_id = r.content_id "
-            f"WHERE v.logical_id IN {scope} AND (d.node_id IS NULL OR {_PACK.format('d.properties')} IS NOT v.pack_id)"),
-        "target_doc_node_pack": (
-            "SELECT count(*) FROM main.logical_targets t JOIN main.doc_nodes d ON d.node_id = t.logical_id "
-            f"WHERE t.logical_id IN {scope} AND {_PACK.format('d.properties')} IS NOT t.pack_id"),
-        "content_source_pack": (
-            "SELECT count(*) FROM main.content_sources cs LEFT JOIN main.doc_sources s ON s.source_id = cs.source_id "
-            f"WHERE cs.content_id IN {contents} AND (s.source_id IS NULL "
-            f"OR {_PACK.format('s.metadata')} IS NOT {vpack}WHERE r.content_id = cs.content_id))"),
-        "content_edge_pack": (
-            "SELECT count(*) FROM main.graph_edges e LEFT JOIN main.graph_nodes n ON n.node_id = e.to_id "
-            f"WHERE e.from_id IN {contents} AND (n.node_id IS NULL "
-            f"OR {_PACK.format('e.properties')} IS NOT {vpack}WHERE r.content_id = e.from_id) "
-            f"OR {_PACK.format('n.properties')} IS NOT {vpack}WHERE r.content_id = e.from_id))"),
-        "evidence_pack": (
-            "SELECT count(*) FROM main.state_evidence e JOIN main.versions sv ON sv.version_id = e.version_id "
-            "JOIN main.content_sources cs ON cs.source_id = e.source_id "
-            "JOIN main.content_revisions r ON r.content_id = cs.content_id "
-            "JOIN main.versions rv ON rv.version_id = r.version_id "
-            f"WHERE (sv.logical_id IN {scope} OR rv.logical_id IN {scope}) AND sv.pack_id IS NOT rv.pack_id"),
-    }
-    params = {"ids": json.dumps(sorted(targets))}
-    out = {name: int(conn.execute(sql, params).fetchone()[0]) for name, sql in queries.items()}
-    vector_bad = 0
-    for source_id, pack in conn.execute(
-            "SELECT cs.source_id, v.pack_id FROM main.content_sources cs "
-            "JOIN main.content_revisions r ON r.content_id = cs.content_id "
-            f"JOIN main.versions v ON v.version_id = r.version_id WHERE v.logical_id IN {scope}", params).fetchall():
-        row = conn.execute(f'SELECT pack_id, metadata FROM main."{vector_table}" WHERE node_id = ?',  # noqa: S608
-                           (source_id,)).fetchone()
-        if row is None or row[0] != pack or json.loads(row[1] or "{}").get("pack_id") != pack:
-            vector_bad += 1
-    out["content_vector_pack"] = vector_bad
+    out = pack_checks(conn, vector_table, targets=targets)
     return {k: v for k, v in out.items() if v}
 
 

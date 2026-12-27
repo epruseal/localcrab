@@ -6,17 +6,23 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Any
+
+from opencrab.stores import _sql_dialect
 
 
 class Dialect:
     """검증 질의의 방언 차이. 질의는 이름 있는 자리표시자(``:name``)로 쓴다."""
 
     name = "sqlite"
+    sql = _sql_dialect.SQLITE
+    prefix = "main."
     ne = "IS NOT"
 
-    def pack(self, col: str) -> str:
-        return f"json_extract({col}, '$.pack_id')"
+    def pack(self, col: str, *, safe: bool = False) -> str:
+        get = self.sql.json_get_safe if safe else self.sql.json_get
+        return get(col, "pack_id")
 
     def rows(self, conn: Any, sql: str, params: dict[str, Any] | None = None) -> list[tuple]:
         return [tuple(r) for r in conn.execute(sql, params or {}).fetchall()]
@@ -30,10 +36,9 @@ class PgDialect(Dialect):
     """PostgreSQL. 호출자가 연결의 검색 경로를 저장소 스키마로 둔다(``pg_schema.bind_path``)."""
 
     name = "postgres"
+    sql = _sql_dialect.POSTGRES
+    prefix = ""
     ne = "IS DISTINCT FROM"
-
-    def pack(self, col: str) -> str:
-        return f"({col} ->> 'pack_id')"
 
     def rows(self, conn: Any, sql: str, params: dict[str, Any] | None = None) -> list[tuple]:
         from sqlalchemy import text
@@ -48,41 +53,88 @@ SQLITE = Dialect()
 POSTGRES = PgDialect()
 
 
+def pack_checks(conn: Any, vector_table: str | None, dialect: Dialect = SQLITE, *,
+                targets: list[str] | None = None) -> dict[str, int]:
+    """구성 행의 팩과 원문 벡터를 검사한다. SQLite 이동만 논리 대상 목록으로 범위를 좁힌다."""
+    db = dialect.prefix
+    pack = dialect.pack
+    ne = dialect.ne
+    params = {}
+    target_scope = version_scope = doc_scope = ""
+    ids = "(SELECT value FROM json_each(:ids))"
+    if targets is not None:
+        from opencrab.stores._sql_doc_base import node_spaces_cte
+
+        params["ids"] = json.dumps(targets)
+        target_scope = f"t.logical_id IN {ids} AND "
+        version_scope = f"v.logical_id IN {ids} AND "
+        doc_scope = f"AND d.space IN ({node_spaces_cte('main.doc_nodes')}SELECT s FROM spaces) "
+
+    def count(sql: str) -> int:
+        return int(dialect.rows(conn, sql, params)[0][0])
+
+    revisions = f"FROM {db}versions v JOIN {db}content_revisions r ON {version_scope}r.version_id = v.version_id "
+    sources = revisions + f"JOIN {db}content_sources cs ON cs.content_id = r.content_id "
+    out = {}
+    out["target_node_pack"] = count(
+        f"SELECT count(*) FROM {db}logical_targets t LEFT JOIN {db}graph_nodes n ON n.node_id = t.logical_id "
+        f"WHERE {target_scope}(n.node_id IS NULL OR {pack('n.properties')} {ne} t.pack_id)")
+    out["target_doc_node_pack"] = count(
+        f"SELECT count(*) FROM {db}logical_targets t JOIN {db}doc_nodes d ON d.node_id = t.logical_id {doc_scope}"
+        f"WHERE {target_scope}{pack('d.properties', safe=True)} {ne} t.pack_id")
+    out["version_target_pack"] = count(
+        f"SELECT count(*) FROM {db}versions v JOIN {db}logical_targets t ON t.logical_id = v.logical_id "
+        f"WHERE {version_scope}v.pack_id {ne} t.pack_id")
+    out["content_node_pack"] = count(
+        f"SELECT count(*) {revisions}LEFT JOIN {db}graph_nodes n ON n.node_id = r.content_id "
+        f"WHERE n.node_id IS NULL OR {pack('n.properties')} {ne} v.pack_id")
+    out["content_doc_node_pack"] = count(
+        f"SELECT count(*) {revisions}LEFT JOIN {db}doc_nodes d ON d.node_id = r.content_id {doc_scope}"
+        f"WHERE d.node_id IS NULL OR {pack('d.properties')} {ne} v.pack_id")
+    out["content_source_pack"] = count(
+        f"SELECT count(*) {sources}LEFT JOIN {db}doc_sources s ON s.source_id = cs.source_id "
+        f"WHERE s.source_id IS NULL OR {pack('s.metadata')} {ne} v.pack_id")
+    out["content_edge_pack"] = count(
+        f"SELECT count(*) {revisions}JOIN {db}graph_edges e ON e.from_id = r.content_id "
+        f"LEFT JOIN {db}graph_nodes n ON n.node_id = e.to_id "
+        f"WHERE n.node_id IS NULL OR {pack('e.properties')} {ne} v.pack_id "
+        f"OR {pack('n.properties')} {ne} v.pack_id")
+    evidence = (
+        f"SELECT count(*) FROM {db}state_evidence e JOIN {db}versions sv ON sv.version_id = e.version_id "
+        f"JOIN {db}content_sources cs ON cs.source_id = e.source_id "
+        f"JOIN {db}content_revisions r ON r.content_id = cs.content_id "
+        f"JOIN {db}versions rv ON rv.version_id = r.version_id WHERE sv.pack_id {ne} rv.pack_id")
+    if targets is None:
+        out["evidence_pack"] = count(evidence)
+    else:
+        # 양쪽의 색인을 따로 쓴다. 두 쪽이 모두 선택 안에 있으면 상태 쪽에서만 센다.
+        out["evidence_pack"] = count(evidence + f" AND sv.logical_id IN {ids}") + count(
+            evidence + f" AND rv.logical_id IN {ids} AND sv.logical_id NOT IN {ids}")
+    if vector_table is not None:
+        table = vector_table.replace('"', '""')
+        metadata_pack = pack("x.metadata", safe=True)
+        missing, mismatched = dialect.rows(conn, (
+            "SELECT count(*) FILTER (WHERE x.node_id IS NULL), "
+            "count(*) FILTER (WHERE x.node_id IS NOT NULL AND ("
+            f"x.document {ne} s.text OR x.pack_id {ne} v.pack_id OR {metadata_pack} {ne} v.pack_id)) "
+            f"{sources}JOIN {db}doc_sources s ON s.source_id = cs.source_id "
+            f'LEFT JOIN {db}"{table}" x ON x.node_id = cs.source_id'), params)[0]
+        out["source_vector_missing"] = missing
+        out["source_vector_mismatch"] = mismatched
+    return out
+
+
 def verify(conn: Any, vector_table: str | None = None, dialect: Dialect = SQLITE) -> dict[str, int]:
     """위반 수를 낸다. 판본 표가 없으면 빈 결과다."""
     if not dialect.has_table(conn, "content_sources"):
         return {}
-    pack_expr = dialect.pack("{}")
 
     def _count(_conn: Any, sql: str, params: dict[str, Any] | None = None) -> int:
         # 질의는 SQLite의 NULL 안전 비교 ``IS NOT``으로 쓴다. 방언의 같은 연산자로 바꾸고 ``IS NOT NULL``은 둔다.
         sql = sql.replace(" IS NOT ", f" {dialect.ne} ").replace(f" {dialect.ne} NULL", " IS NOT NULL")
         return int(dialect.rows(_conn, sql, params)[0][0])
 
-    out: dict[str, int] = {}
-    out["target_node_pack"] = _count(conn, (
-        "SELECT count(*) FROM logical_targets t LEFT JOIN graph_nodes n ON n.node_id = t.logical_id "
-        f"WHERE n.node_id IS NULL OR {pack_expr.format('n.properties')} IS NOT t.pack_id"))
-    out["version_target_pack"] = _count(conn, (
-        "SELECT count(*) FROM versions v JOIN logical_targets t ON t.logical_id = v.logical_id "
-        "WHERE v.pack_id IS NOT t.pack_id"))
-    out["content_node_pack"] = _count(conn, (
-        "SELECT count(*) FROM content_revisions r JOIN versions v ON v.version_id = r.version_id "
-        "LEFT JOIN graph_nodes n ON n.node_id = r.content_id "
-        f"WHERE n.node_id IS NULL OR {pack_expr.format('n.properties')} IS NOT v.pack_id"))
-    out["content_doc_node_pack"] = _count(conn, (
-        "SELECT count(*) FROM content_revisions r JOIN versions v ON v.version_id = r.version_id "
-        "LEFT JOIN doc_nodes d ON d.node_id = r.content_id "
-        f"WHERE d.node_id IS NULL OR {pack_expr.format('d.properties')} IS NOT v.pack_id"))
-    out["content_source_pack"] = _count(conn, (
-        "SELECT count(*) FROM content_sources cs JOIN content_revisions r ON r.content_id = cs.content_id "
-        "JOIN versions v ON v.version_id = r.version_id LEFT JOIN doc_sources s ON s.source_id = cs.source_id "
-        f"WHERE s.source_id IS NULL OR {pack_expr.format('s.metadata')} IS NOT v.pack_id"))
-    out["content_edge_pack"] = _count(conn, (
-        "SELECT count(*) FROM graph_edges e JOIN content_revisions r ON r.content_id = e.from_id "
-        "JOIN versions v ON v.version_id = r.version_id LEFT JOIN graph_nodes n ON n.node_id = e.to_id "
-        f"WHERE n.node_id IS NULL OR {pack_expr.format('e.properties')} IS NOT v.pack_id "
-        f"OR {pack_expr.format('n.properties')} IS NOT v.pack_id"))
+    out = pack_checks(conn, vector_table, dialect)
     out["current_state_count"] = _count(conn, (
         "SELECT count(*) FROM (SELECT version_id FROM version_states WHERE recorded_to_seq IS NULL "
         "GROUP BY version_id HAVING count(*) > 1) dup"))
@@ -90,11 +142,6 @@ def verify(conn: Any, vector_table: str | None = None, dialect: Dialect = SQLITE
         "SELECT count(*) FROM version_states a JOIN version_states b ON a.version_id = b.version_id "
         "AND a.recorded_from_seq < b.recorded_from_seq "
         "WHERE a.recorded_to_seq IS NULL OR a.recorded_to_seq > b.recorded_from_seq"))
-    out["evidence_pack"] = _count(conn, (
-        "SELECT count(*) FROM state_evidence e JOIN versions sv ON sv.version_id = e.version_id "
-        "JOIN content_sources cs ON cs.source_id = e.source_id "
-        "JOIN content_revisions r ON r.content_id = cs.content_id JOIN versions rv ON rv.version_id = r.version_id "
-        "WHERE sv.pack_id IS NOT rv.pack_id"))
     # 같은 팩에 원본 논리 대상과 그 fork 사본이 함께 있다(#808 계약 11.3절, #870).
     out["fork_copy_with_origin"] = _count(conn, (
         "SELECT count(*) FROM logical_targets c JOIN logical_targets o ON o.logical_id = c.forked_from_id "
@@ -122,22 +169,6 @@ def verify(conn: Any, vector_table: str | None = None, dialect: Dialect = SQLITE
         if hashlib.sha256(str(text).encode("utf-8")).hexdigest() != text_digest:
             digest_bad += 1
     out["source_text_digest"] = digest_bad
-    if vector_table is not None:
-        sources = {str(r[0]): (str(r[1]), str(r[2])) for r in dialect.rows(
-            conn, "SELECT cs.source_id, s.text, v.pack_id FROM content_sources cs "
-            "JOIN doc_sources s ON s.source_id = cs.source_id JOIN content_revisions r ON r.content_id = cs.content_id "
-            "JOIN versions v ON v.version_id = r.version_id")}
-        missing = mismatched = 0
-        for source_id, (text, pack) in sources.items():
-            got = dialect.rows(conn, f"SELECT document, pack_id FROM {vector_table} WHERE node_id = :sid",  # noqa: S608
-                               {"sid": source_id})
-            row = got[0] if got else None
-            if row is None:
-                missing += 1
-            elif row[0] != text or row[1] != pack:
-                mismatched += 1
-        out["source_vector_missing"] = missing
-        out["source_vector_mismatch"] = mismatched
     # PostgreSQL 원문 검색은 같은 트랜잭션의 GIN 색인이다(#808 계약 9.1절). 파생 색인 표가 없다.
     if dialect.has_table(conn, "doc_sources_fts"):
         out["fts_missing"] = _count(conn, (
