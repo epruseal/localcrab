@@ -58,6 +58,19 @@ def _stubs(folder):
             "WHERE json_extract(properties, '$.obsidian_kind') = 'wikilink_stub'")}
 
 
+def test_a_bare_name_reaches_the_only_note_with_that_name(folder):
+    """이름만 적은 링크는 그 이름의 노트가 하나일 때만 그 노트로 간다."""
+    from scripts.import_obsidian_vault import import_vault
+
+    vault = _vault(folder, a="[[only]] [[twice]]")
+    for path in ("one/only.md", "one/twice.md", "two/twice.md"):
+        (vault / path).parent.mkdir(exist_ok=True)
+        (vault / path).write_text("본문", encoding="utf-8")
+    assert import_vault(vault, folder)["skipped_links"] == 0
+    assert _links(folder) == {("a.md", "one/only.md"), ("a.md", "twice")}
+    assert _stubs(folder) == {"twice"}
+
+
 def test_unreadable_path_never_redirects_to_a_namesake(folder):
     from scripts.import_obsidian_vault import import_vault
 
