@@ -17,6 +17,7 @@ from opencrab.pack.fork_remap import (
     derive_text_id,
     is_own_text_id,
     own_text_id,
+    remap_text_source,
 )
 from opencrab.pack.ownership import anchor_node_id
 from tests.test_issue1171_fork import _edge, _fork, _node, dep  # noqa: F401 -- dep is a fixture
@@ -83,7 +84,7 @@ def test_another_user_never_reads_the_name_of_the_source(dep, tool, as_node):  #
     more = {"text": TEXT, "text_as_node": as_node}
     _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, **(more if tool == "pack_create" else {}))
     if tool == "pack_ingest":
-        _sent(dep, "pack_ingest", pack_id=SOURCE, **more)
+        _sent(dep, "pack_ingest", pack_id=SOURCE, title="내 글", **more)
     before = _rows(dep, SOURCE)
     forked = _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="open", title="자료", description="")
     assert forked["unverified_refs"] == 0
@@ -91,8 +92,8 @@ def test_another_user_never_reads_the_name_of_the_source(dep, tool, as_node):  #
     nodes, sources, vectors = _rows(dep, "open")
     assert nodes and set(nodes) == set(vectors) and all(map(OWN.fullmatch, [*nodes, *sources]))
     assert (set(sources) == set(nodes)) is not as_node
-    if tool == "pack_create":
-        assert {props["title"] for props in (*nodes.values(), *sources.values())} == {"자료"}
+    titles = {props["title"] for props in (*nodes.values(), *sources.values())}
+    assert titles == {"자료" if tool == "pack_create" else "내 글"}  # pack_ingest의 제목은 사용자가 정했다.
     assert "error" not in dep.mcp("pack_publish", pack_id="open", visibility="public-read")
     for answer in _answers(dep, TEXT):
         shown = json.dumps(answer, ensure_ascii=False, default=str)
@@ -195,6 +196,14 @@ def test_the_shape_of_a_made_id():
     made = own_text_id("p", "0123456789abcdef")
     assert made == "p:doc:0123456789ab" and is_own_text_id(made, "p") and is_own_text_id(f"{derive_text_id(made)}~{SALT}", "p")
     assert not any(is_own_text_id(key, "p") for key in ("p:doc:x", f"{made}0", f"q{made}", f"{made}~x", made.upper()))
+
+
+def test_a_source_that_the_mapping_has_is_not_made_again():
+    """판본의 논리 대상은 이 꼴이어도 판본의 대응표대로 옛 이름을 지닌다."""
+    source = f"p:doc:{SALT}"
+    props = {"source_id": f"{source}~{SALT}"}
+    remap_text_source(f"{source}#text", f"open:doc:{SALT}#text~{SALT}", source, props, {source: f"{source}~{SALT}"})
+    assert props == {"source_id": f"{source}~{SALT}"}
 
 
 @pytest.mark.parametrize("tail", ["", "#text", "#text-0123456789abcdef", "#text#text"])
