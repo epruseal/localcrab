@@ -23,6 +23,7 @@ from opencrab.locking import file_lock
 from opencrab.pack import audit_prune
 from opencrab.stores._sql_doc_base import DOCUMENT_INDEXES
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests._cli_run_log import events_for, run_cli
 from tests._version_pg_env import PG_URL
 from tests.test_issue1033_incoming_edge_index import root as root  # noqa: PLC0414  (고정물이다)
 from tests.test_store_bootstrap_lock_timeout_578 import _Holder
@@ -72,7 +73,7 @@ class _Store:
 
         result = CliRunner().invoke(main, ["packs", "prune-audit", "--before", before, *args])
         assert result.exit_code == code, result.output
-        return json.loads(result.stdout.strip().splitlines()[-1]) if code < 2 else result.output
+        return json.loads(result.stdout) if code < 2 else result.stdout or result.stderr
 
 
 @pytest.fixture(params=["five", "single", pytest.param("pg", marks=pytest.mark.skipif(not PG_URL, reason="no PG"))])
@@ -119,6 +120,7 @@ def test_the_plan_counts_and_changes_nothing(store):
     store.seed()
     before = store.rows()
     got = store.run()
+    assert "run_id" not in got
     assert (got["mode"], got["rows"], got["before"]) == ("plan", 14, BEFORE.isoformat())
     assert list(got["events"]) == ["node_upsert", "edge_upsert"]
     for event in got["events"].values():
@@ -138,7 +140,10 @@ def test_apply_deletes_only_the_old_rows_of_the_two_events(store, monkeypatch, b
     assert (got["mode"], got["deleted"]) == ("apply", 14) and got["notes"] == list(audit_prune.NOTES)
     assert store.rows() == [row for row in before if row[0] in KEPT or row[1] in ("at", "after")]
     assert store.usage() == usage == [9] * len(KEPT)
-    assert store.run()["rows"] == store.run("--apply")["deleted"] == 0
+    assert store.run()["rows"] == 0
+    again = store.run("--apply")
+    assert again["deleted"] == 0
+    assert got["run_id"] and again["run_id"] and got["run_id"] != again["run_id"]
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -163,7 +168,8 @@ def test_a_stopped_run_keeps_its_batches_and_the_next_one_goes_on(store, monkeyp
     monkeypatch.setattr(audit_prune._AuditTable, "delete_rows", real)
     left = 2 if committed else 6
     assert store.run()["rows"] == left
-    assert store.run("--apply")["deleted"] == left
+    resumed = store.run("--apply")
+    assert resumed["deleted"] == left and resumed["run_id"] != got["run_id"]
 
 
 def _sql(store, *statements):
@@ -413,3 +419,80 @@ def test_a_postgresql_mode_with_a_sqlite_url_makes_no_file(tmp_path, monkeypatch
         assert not path.exists()
     finally:
         get_settings.cache_clear()
+
+
+_PRUNE = ("packs", "prune-audit", "--before", BEFORE.isoformat())
+_SMALL = """
+from opencrab.pack import audit_prune
+audit_prune.BATCH = 2
+audit_prune.PAUSE = 0
+"""
+
+
+def _seed_prune(folder):
+    with contextlib.closing(LocalSQLDocStore(str(folder / "doc_store.db"))) as store:
+        for _ in range(3):
+            store.log_event("node_upsert", "private-pack", {"question": "private-body"}, BEFORE - timedelta(days=1))
+
+
+@pytest.mark.parametrize("error,end,deleted,batches", [
+    ("", "completed", 3, 2),
+    ("RuntimeError", "failed", 2, 1),
+    ("KeyboardInterrupt", "cancelled", 2, 1),
+])
+def test_prune_run_log(tmp_path, error, end, deleted, batches):
+    _seed_prune(tmp_path)
+    setup = _SMALL
+    if error:
+        setup += f"""
+original = audit_prune._AuditTable.oldest
+def stop(table, before, since):
+    if since is not None:
+        raise {error}("private-error")
+    return original(table, before, since)
+audit_prune._AuditTable.oldest = stop
+"""
+    result = run_cli(tmp_path, *_PRUNE, "--apply", setup=setup, code=int(bool(error)))
+    report = json.loads(result.stdout)
+    start, last = events_for(result, "audit_prune", ["start", end])
+    assert start["deleted"] == start["batches"] == 0
+    assert last["deleted"] == report["deleted"] == deleted and last["batches"] == batches
+    assert last["run_id"] == report["run_id"]
+    assert "private-" not in result.stderr and str(tmp_path) not in result.stderr
+    if error:
+        assert report["error"] == "private-error"
+    else:
+        assert report["mode"] == "apply"
+
+
+def test_prune_refusal_and_plan(tmp_path):
+    plan = run_cli(tmp_path, *_PRUNE, code=1)
+    assert not plan.stderr and "run_id" not in json.loads(plan.stdout)
+    result = run_cli(tmp_path, *_PRUNE, "--apply", code=1)
+    _, last = events_for(result, "audit_prune", ["start", "failed"])
+    assert last["deleted"] == last["batches"] == 0
+    assert json.loads(result.stdout) == {**json.loads(plan.stdout), "run_id": last["run_id"]}
+
+
+def test_prune_log_error_preserves_result(tmp_path):
+    _seed_prune(tmp_path)
+    baseline = json.loads(run_cli(tmp_path, *_PRUNE, "--apply").stdout)
+    _seed_prune(tmp_path)
+    setup = "logging.getLogger('opencrab.pack.audit_prune').info = lambda *args: 1 / 0"
+    result = run_cli(tmp_path, *_PRUNE, "--apply", setup=setup)
+    report = json.loads(result.stdout)
+    assert not result.stderr and report["deleted"] == 3
+    assert report == {**baseline, "run_id": report["run_id"], "seconds": report["seconds"]}
+
+
+def test_the_next_command_in_the_process_writes_to_its_own_stderr(tmp_path):
+    """한 프로세스에서 명령을 두 번 불러도 앞 명령의 처리기가 남지 않는다."""
+    _seed_prune(tmp_path)
+    setup = f"""
+from click.testing import CliRunner
+first = CliRunner().invoke(main, [*{_PRUNE!r}, "--apply"])
+assert first.exit_code == 0 and '"completed"' in first.stderr, first.output
+"""
+    result = run_cli(tmp_path, *_PRUNE, "--apply", setup=setup)
+    assert json.loads(result.stdout)["deleted"] == 0
+    events_for(result, "audit_prune", ["start", "completed"])

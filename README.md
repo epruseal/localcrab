@@ -461,7 +461,7 @@ opencrab serve
 | `WRITE_LOCK_TIMEOUT` | `120.0` | 이름 있는 파일 잠금(`write.lock` 포함)을 얻으려고 기다리는 상한(초). 호출자가 대기 시간을 정하지 않을 때의 기본값이다. HTTP MCP 서버의 쓰기는 서버의 줄에서 기다린 시간도 여기서 뺀다 |
 | `RERANK_API_BASE` | _(없음 = 끔)_ | 질의의 앞 결과를 다시 매길 교차 인코더 서버. 나머지 `RERANK_*`와 함께 [재정렬 서버](docs/issue-663-rerank.md)에 설명한다 |
 | `QUERY_REFERENCE_WARNING` | `1` | 질문에 적힌 조문이나 별표의 번호, 또는 품번이 결과에 없으면 `warnings`로 알린다. `0`이면 끈다([설명](docs/issue-663-rerank.md)) |
-| `LOG_LEVEL` | `INFO` | `opencrab serve --transport http`와 REST 앱의 로그 수준 |
+| `LOG_LEVEL` | `INFO` | `opencrab serve --transport http`, REST 앱과 표준 오류에 쓰는 [CLI 실행 기록](./docs/observability-rules.md#cli-실행-기록을-읽는-법)의 로그 수준 |
 | `MCP_HTTP_HOST` | `127.0.0.1` | `serve --transport http`의 기본 바인드 주소(`--host`가 덮는다) |
 | `MCP_HTTP_PORT` | `8765` | `serve --transport http`의 기본 포트(`--port`가 덮는다) |
 | `MCP_HTTP_SHUTDOWN_TIMEOUT` | `70.0` | `serve --transport http`와 `python -m apps.api.main`이 정지 신호 뒤 실행 중인 요청을 기다리는 상한(초). uvicorn CLI로 띄우면 `--timeout-graceful-shutdown`을 직접 준다. 그 뒤의 정리(최대 10초)와 더한 값을 서비스 관리자의 정지 시한보다 작게 둔다. [종료 순서](docs/issue-932-http-shutdown.md) |

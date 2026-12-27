@@ -1041,6 +1041,8 @@ opencrab storage import --undo
 opencrab storage import --undo --apply
 ```
 
+`--apply`는 기본으로 표준 오류에 [실행 기록](./observability-rules.md#저장소-가져오기의-경계)을 남긴다. 같은 `run_id`에서 마지막으로 끝난 단계를 찾는다. 끊긴 이동을 마저 할 때도 새 식별자를 쓴다.
+
 | 종료 코드 | 뜻 |
 |---|---|
 | 0 | 끝났다. `--apply`가 없으면 확인을 통과했다는 뜻이다 |
@@ -1069,6 +1071,8 @@ opencrab storage import --undo --apply
 opencrab packs prune-audit --before 2026-12-01           # 지울 수와 비게 될 크기. 아무것도 바꾸지 않는다
 opencrab packs prune-audit --before 2026-12-01 --apply   # 지운다
 ```
+
+`--apply`의 결과 JSON에는 `run_id`가 있다. 표준 오류의 [실행 기록](./observability-rules.md#감사-행-정리의-경계)에서 이 값으로 시작과 끝을 찾는다. 끝에는 지운 행 수와 묶음 수가 있다.
 
 서비스와 같은 환경 변수로 실행한다. 다섯 파일, 단일 파일, PostgreSQL에서 같다. `--before`는 ISO 8601 날짜나 시각이고 시간대가 없으면 UTC다. 그 시각의 행과 그 뒤의 행은 남는다. 미래의 시각은 거부한다. 도는 동안 더 앞선 시각으로 들어온 행은 남을 수 있다. 다시 실행하면 지운다. SQLite에서는 제품이 쓰는 UTC 표기(`2026-12-01T00:00:00+00:00`)의 행만 고른다. 다른 도구가 넣은 다른 표기의 행은 수에도 들지 않고 남는다.
 
