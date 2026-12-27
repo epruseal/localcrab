@@ -20,11 +20,12 @@ import io
 import json
 import sys
 import zipfile
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_exists
-from opencrab.pack.schema import absorb_legacy_top_level
+from opencrab.pack.schema import absorb_legacy_top_level, unread_edge_fields
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -71,9 +72,12 @@ def build_zip(pack_dir: str | Path, out_path: str | Path, pack_id: str = "", tit
     node_ids = {n["id"] for n in graph_nodes}
     graph_edges = []
     skipped_edges = 0
+    unread: Counter[str] = Counter()
     for e in edges:
         src = e.get("source_id") or e.get("from_id") or e.get("from") or e.get("source")
         tgt = e.get("target_id") or e.get("to_id")   or e.get("to")   or e.get("target")
+        aliases = {"from": src, "source": src, "to": tgt, "target": tgt}
+        unread.update(key for key in unread_edge_fields(e) if key not in aliases or e[key] != aliases[key])
         if not src or not tgt:
             skipped_edges += 1
             continue
@@ -163,4 +167,6 @@ def build_zip(pack_dir: str | Path, out_path: str | Path, pack_id: str = "", tit
         zf.writestr("cloud/documents.jsonl",  jsonl_bytes(cloud_documents))
         zf.writestr("cloud/chunks.jsonl",     jsonl_bytes(cloud_chunks))
 
+    if unread:
+        print("ZIP에서 엣지 최상위 필드를 뺐다.", ", ".join(f"{key!r} x{n}" for key, n in unread.most_common()))
     return manifest
