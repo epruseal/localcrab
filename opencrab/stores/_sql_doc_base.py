@@ -418,6 +418,23 @@ class _SqlDocStoreBase(abc.ABC):
             return None
         return self._row_to_node(row)
 
+    def get_node_docs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], dict[str, Any]]:
+        """Read the current nodes for all space and id pairs in one statement."""
+        self._require_available()
+        if not keys:
+            return {}
+        if self._dialect.name == "sqlite":
+            pairs = "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(:keys)"
+        else:
+            pairs = "SELECT value ->> 0, value ->> 1 FROM jsonb_array_elements(CAST(:keys AS jsonb))"
+        rows = self._fetch_all(
+            f"SELECT space, node_id, node_type, properties, updated_at FROM {self._table('doc_nodes')} "
+            f"WHERE (space, node_id) IN ({pairs})",
+            {"keys": json.dumps(list(keys))},
+        )
+        nodes = (self._row_to_node(row) for row in rows)
+        return {(node["space"], node["node_id"]): node for node in nodes}
+
     def get_node_docs_by_id(self, node_id: str) -> list[dict[str, Any]]:
         """``node_id`` 하나에 대해 현재 ``doc_nodes``에 존재하는 모든 (space)
         행을 전부 반환한다 (#317 승격 적용 시점 재확인 -- 진단과 적용 사이의

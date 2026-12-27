@@ -66,14 +66,8 @@ _SCAN_BATCH = 1000
 PENDING_WARNING = "BM25 coverage pending changes: {n} node rows are not indexed yet"
 UNAVAILABLE_WARNING = "BM25 coverage unavailable: node index query failed"
 
-# #569: the response says so when a search runs past the latency requirement of
-# docs/issue-542-search-baseline.md section 4.3. The prefix is not "BM25 coverage", so
-# coverage classification ignores this warning.
-# #827: the text holds only the fixed budget. Index-wide term counts showed terms of
-# packs outside the scope, and the elapsed time changes the response size that the
-# response budget cuts. The server log keeps the elapsed time.
+# Log slow searches without changing the response or its size (#1318).
 LEG_BUDGET_MS = 500.0
-SLOW_WARNING = "BM25 latency over budget: the search took longer than {budget} ms"
 
 
 class IndexFormatMismatchError(RuntimeError):
@@ -730,11 +724,7 @@ def search(
     """Search inside the caller's read snapshot.
 
     Returns ``(hits, warnings)``. Raises ``NotReadyError`` when the snapshot is not a
-    ready index of this format. The hits do not depend on the elapsed time.
-
-    #827: the latency warning depends on the elapsed time only. It reads no index
-    statistics, so documents outside ``pack_ids`` do not change its text, and its
-    text has no elapsed time, so the response size does not follow the clock.
+    ready index of this format. The clock affects only the server log.
     """
     started = time.perf_counter()
     hits, warnings = _search(
@@ -745,7 +735,6 @@ def search(
     if elapsed_ms > LEG_BUDGET_MS:
         logger.info("node BM25 search over budget: %d ms against %d ms",
                     int(elapsed_ms), int(LEG_BUDGET_MS))
-        warnings = [*warnings, SLOW_WARNING.format(budget=int(LEG_BUDGET_MS))]
     return hits, warnings
 
 
@@ -760,7 +749,7 @@ def _search(
     cache_scope: Any | None = None,
     version: Any = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """``search`` without the latency warning.
+    """``search`` without timing.
 
     ``version`` (#810 HS1, design 6.3) is the call's ``VersionScope`` or None.
     Its node row condition joins the pack and space conditions of the full
@@ -835,8 +824,7 @@ def _search(
 
     uniq = list(dict.fromkeys(q_terms))
     # ``dfs`` and ``cfs`` are index-wide. They choose paths and check the MATCH sets of
-    # the pruner. The scores use the scope values below (#781). The latency warning does
-    # not read them (#827).
+    # the pruner. The scores use the scope values below (#781).
     dfs: dict[str, int] = {}
     cfs: dict[str, int] = {}
     # #667: heavy terms come from the cache. The vocabulary read costs time in proportion to

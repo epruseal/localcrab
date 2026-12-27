@@ -47,7 +47,7 @@ def _node_space(node: dict[str, Any]) -> str | None:
     return node_space(node.get("space"), node.get("node_type") or "")
 
 
-def _node_name(props: dict[str, Any]) -> str | None:
+def node_name(props: dict[str, Any]) -> str | None:
     """The first of ``name``, ``title`` and ``label`` that has text, in the order in
     which the text of a search result has them. None when the node has no name.
     A loader can store the id as the name of a node without one. That is not a name."""
@@ -389,7 +389,7 @@ class ImpactEngine:
                     outcomes.append({
                         "node_id": props.get("id", "?"),
                         "node_type": other_type,
-                        "name": _node_name(props),
+                        "name": node_name(props),
                         "relation": rel,
                         "predicted_delta": _predict_delta(direction, rel, magnitude),
                         **_edge_basis(r, space, _node_space({**props, "node_type": other_type})),
@@ -451,7 +451,7 @@ class ImpactEngine:
                 node_type = r.get("node_type") or (r.get("labels") or ["Concept"])[0]
                 space = _node_space({**props, "node_type": node_type})
                 (outcomes if space == "outcome" else others).append({
-                    "node_id": props.get("id", "?"), "node_type": node_type, "name": _node_name(props),
+                    "node_id": props.get("id", "?"), "node_type": node_type, "name": node_name(props),
                     **_edge_basis(r, lever_space, space),
                 })
             if len(rows) < limit or (len(outcomes) > OUTCOME_CAP and len(others) > CONCEPT_CAP):

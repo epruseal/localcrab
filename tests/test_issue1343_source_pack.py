@@ -77,6 +77,34 @@ def test_the_result_opens_the_source_node(dep, tmp_path):  # noqa: F811
     assert (props["pack_id"], props["text"]) == (SECOND, LAST)
 
 
+def test_a_source_of_another_pack_gets_only_its_own_relations(dep, tmp_path):  # noqa: F811
+    """가리킨 노드의 관계는 그 노드의 결과에만 있다. 원문은 같은 id의 노드가 있을 때만 관계를 낸다(#1151)."""
+
+    def node(key, text, pack):
+        out = dep.mcp("ontology_add_node", space="concept", node_type="Concept", node_id=key, pack_id=pack,
+                      properties={"text": text})
+        assert "error" not in out, out
+
+    def edge(start, end, pack):
+        out = dep.mcp("ontology_add_edge", from_space="concept", from_id=start, relation="related_to", to_space="concept",
+                      to_id=end, pack_id=pack)
+        assert "error" not in out, out
+
+    for key, near, text, pack in (("d", "d2", FIRST, PACK), ("u", "u2", LAST, SECOND)):
+        node(key, text, pack)
+        node(near, "neighbour", pack)
+        edge(key, near, pack)
+    _load(dep, tmp_path, SECOND, [_chunk("u", LAST, "d"), _chunk("row", "sunrise daisy", "d")])
+    for packs in ([SECOND], [PACK, SECOND]):
+        for rerank in (False, True):
+            rows = dep.mcp("ontology_query", question="sunrise", pack_ids=packs, limit=10, use_rerank=rerank)["results"]
+            found = {r["node_id"]: r for r in rows}
+            assert "row" in found and found["row"].get("graph_context") is None and "relations" not in found["row"]
+            for key, near in (("u", "u2"), ("d", "d2")) if PACK in packs else (("u", "u2"),):
+                assert [(r["from_id"], r["to_id"]) for r in found[key]["relations"]] == [(key, near)]
+                assert found[key]["graph_context"]["edge_endpoints"] == {"from_id": key, "to_id": near}
+
+
 def test_all_entries_use_the_same_ids(versions):  # noqa: F811
     versions.seed_node("d", props={"text": FIRST, "name": ""}, space="evidence", node_type="TextUnit")
     versions.seed_source("d", FIRST, node_id="d")

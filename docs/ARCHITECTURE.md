@@ -622,6 +622,11 @@ opencrab query "test"
 
 ## 6. BM25 커버리지 경고
 
+MCP, REST, CLI의 질의는 검색 직전에 나눠 적은 한글 자모를 완성형으로 합친다(#1173). REST의 그래프 보충 검색과 팩 목록 검색도 같다.
+응답과 사용량 기록의 질문은 받은 표기를 유지한다. 저장한 글과 색인은 바꾸지 않는다.
+따라서 자모를 나눠 적은 질문으로 완성형 낱말을 찾을 수 있다. 반대로 자모로만 저장한 한글은 같은 꼴로 물어도 낱말 검색에서 놓칠 수 있다.
+한글 자모가 아닌 글자는 그대로 둔다. 글 전체를 NFC로 바꾸면 호환용 한자(U+F900대)와 단위 기호가 다른 글자가 되어, 같은 글자로 저장한 글을 찾지 못한다.
+
 > **#541 이후:** SQLite 문서 저장소의 노드 BM25는 `doc_store.db` 안의 전량 색인을 쓴다. 아래 창과 경고는 PostgreSQL, 색인 `backfill` 상태, 킬 스위치(`OPENCRAB_BM25_DB_INDEX=0`)에서 쓰는 기존 메모리 경로의 설명이다. DB 색인 경로의 경고(`BM25 coverage pending changes`, `BM25 coverage unavailable`)와 운영 절차는 [issue-541-db-bm25.md](./issue-541-db-bm25.md)에 있다. #781 이후 두 경로 모두 점수 통계(N, avgdl, df)를 검색 호출이 요청한 팩 범위로 계산하고, pending 경고도 그 범위의 키만 센다. 남는 차이(SQLite FTS 레그, 메모리 창)는 [issue-781-bm25-scope-stats.md](./issue-781-bm25-scope-stats.md) 4절에 있다.
 
 ### 현재 설정
@@ -1019,7 +1024,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   자리에 든 것은 `limit`에 따라 달라지지 않는다.
 - `members`와 `versions`의 점수는 대표의 점수를 넘지 않게 적는다. 접은 뒤에 대표의 점수가
   내려갈 수 있다(#1205, #663).
-- 접기는 병합 뒤에 한 번 돈다. rerank 경로에서는 rerank 결과
+- 첫 접기는 병합 뒤에 돈다. 본문 없는 세션 기록은 최종 창에서도 접는다. rerank 경로에서는 rerank 결과
   상한(`_profile_for_query`의 `rerank_limit`)을 접기 뒤에 적용한다. 그래서 상한은 접은
   뒤의 결과를 센다. 그다음 limit을 적용한다.
 - 대표는 최종 점수 순서에서 그룹의 첫 결과다. 나머지는 대표의
@@ -1079,16 +1084,24 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   원문도 없는 것이다. 질의가 `spaces`를 주면 그 밖의 공간의 원문은 결과에 보이지 않으므로 없는 것으로 본다(#1249). 자기 글이 있으면 그것을 보인다. 다른 원문이 `node_id`로 기록을 가리켜 찾아진 결과도 그 원문을 보인다.
 - 보일 본문은 접힌 판 가운데 글이 있고 점수가 가장 높은 것이다. 그런 판이 없으면 `derive_text_id(<id>)`의 노드를 읽는다.
   위 절의 판과 같은 조건(같은 팩, evidence의 TextUnit, `source_id`가 `<id>`)을 보고, 저장된 글이 질의의 `spaces`에
-  맞아야 한다. 다른 결과가 이미 보이는 노드는 되풀이하지 않는다.
+  맞아야 한다. 다른 결과가 이미 보이는 노드는 되풀이하지 않고, 기록과 그 결과를 한 자리로 합친다(#1321).
 - `node_id`, `text`, `metadata`, `canonical`은 본문 노드의 것이다. 자리, `score`, `raw_score`, `source`는 기록의 것이고
-  순위를 다시 매기지 않는다. 기록은 `versions`의 첫 항목이고 `count`에 든다.
+  순위를 다시 매기지 않는다. 기록은 `versions`에 있고 `count`에 든다. 기록의 자리를 본문이 받으면 첫 항목이고, 다른 자리의
+  본문과 합치면(#1321) 그 자리에 있던 판의 뒤에 온다.
 - `graph_context`와 `arrivals`는 그 결과를 찾은 까닭이므로 기록의 것을 지킨다. 이때 `edge_endpoints`는 기록을 가리킨다.
   결과 사이의 엣지(#1151)는 기록의 것과 본문 노드의 것을 모두 그 자리의 것으로 본다. 기록의 엣지가 먼저다. 그래서 다른
-  결과의 `graph_context`가 `versions`에 있는 기록의 id를 가리킬 수 있다.
-- 창을 자른 뒤, 응답을 만들기 전에 한다. 앞세운 팩의 결과를 합친 뒤이기도 하다. 후보와 순위를 바꾸지 않으므로 기록을
-  프로젝트 이름이나 세션 id로 찾는 길은 그대로다. 읽지 못한 노드는 바꾸지 않는다.
-- 접은 뒤의 일이라 여기서 보인 본문은 다시 접지 않는다. 본문이 글자까지 같은 두 세션(한 팩과 그 포크 등)의 기록만
-  찾아졌으면 같은 본문이 두 자리에 있을 수 있다.
+  결과의 `graph_context`가 `versions`에 있는 기록의 id를 가리킬 수 있다. 결과 하나는 엣지 하나를 보이므로, 기록과 본문에
+  엣지가 하나씩 있으면 기록의 것만 보인다.
+- 창을 자른 뒤, 응답을 만들기 전에 한다. 앞세운 팩의 결과를 합친 뒤이기도 하다. 후보를 더 찾지 않고 남은 자리의 차례를
+  바꾸지 않으므로 기록을 프로젝트 이름이나 세션 id로 찾는 길은 그대로다. 합친 만큼 자리가 줄어 뒤의 결과가 앞으로 온다.
+  읽지 못한 노드는 바꾸지 않는다.
+- 최종 창에서 기록 대신 보이는 본문이 다른 결과의 본문과 글자까지 같으면 첫 자리에 합친다(#1321). 본문 노드는
+  `members`에, 각 기록은 `versions`에 둔다. 이미 구성원인 본문에는 기록만 더한다. 구성원의 다른 줄은 남긴다.
+  기록과 본문이 따로 순위에 들었으면(고른 팩을 한 번 더 찾은 때 등) 둘 가운데 앞자리에 둔다.
+  자리의 점수는 앞자리의 것이다. 합치기는 자리의 수만 줄인다. 합친 결과는 모두 `members`나 `versions`에 남는다. 기록의
+  엣지와 도착 경로는 그 본문에 붙고, 본문이 `versions`에 있어 id만 보이면 그 자리를 대표하는 판에 붙는다. 같은 자리의 다른
+  결과는 제 것을 지킨다. 기록은 같은 팩의 본문하고만 합친다. 다른 팩의 원문이 같은 `node_id`를 가리켜도 합치지 않는다.
+  앞에서 확인한 판과 원문을 다시 쓴다. 창 밖 후보를 더 읽지 않으므로 결과 수는 요청한 수보다 작을 수 있다.
 
 ### 응답 호환성
 
@@ -1269,6 +1282,29 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - `null`은 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 노드에 관계가 없다는 뜻이 아니다. 읽지 못했을 때는 `warnings`가 알린다.
 - 응답의 크기 예산(11절)이 뒤쪽 결과를 뺄 때 엣지의 상대가 빠질 수 있다. 그 id는 `edge_endpoints`에 남는다.
 
+### 결과 노드의 직접 관계 (#1151)
+
+"무엇이 X를 높이나"처럼 관계로만 답하는 질문에서 X는 대개 결과에 있지만 X와 바로 이어진 상대는 순위에서 밀린다. 그래서 자료가 아닌 노드의 결과에
+그 노드의 관계를 5개까지 싣는다(`_add_relations`).
+
+```json
+"relations": [{"relation": "raises", "from_id": "n1", "to_id": "n2", "name": "상대의 이름"}],
+"more_relations": true
+```
+
+- 노드의 공간이 `evidence`나 `resource`이면 싣지 않는다. 저장된 공간이 없으면 노드 유형의 공간으로 본다. 원문만 있는 결과와 개정본(`vrev:`)에도 싣지
+  않는다. 자료만 있는 답은 이 칸 때문에 길어지지 않는다. 같은 id의 노드가 결과의 글과 다른 팩에 있으면(옛 자료) 그 노드의 관계도 싣지 않는다.
+- `name`은 두 끝 가운데 이 결과가 아닌 쪽의 이름이다. `ontology_impact`와 같은 규칙(`node_name`)이고, 이름이 없으면 `null`이다.
+- 관계가 더 있으면 `more_relations`가 `true`다. 그 노드의 이웃은 `ontology_impact`로, 팩의 모든 엣지는 `ontology_list_edges`로 읽는다.
+  관계를 찾지 못했으면 두 칸이 모두 없다. 자기 자신으로 가는 엣지는 싣지도 세지도 않는다.
+- 그래프 확장과 같은 `find_neighbors`(한 홉, 양쪽 방향)로 읽는다. 팩 범위와 `spaces`의 검사도, 관계와 방향의 갈래마다 하나씩 도는 차례도 같다.
+  `spaces`를 주면 그 밖의 상대는 나오지 않고, `more_relations`도 세지 않는다.
+- `find_neighbors`는 상대마다 엣지 하나만 준다. 그래서 상대가 5개 이하이면 같은 상대와의 다른 관계도 읽어(`edges_among_scoped`) 뒤에 잇는다.
+  상대마다 하나씩 먼저 싣고, 남은 자리에 나머지를 싣는다.
+- 순위와 재정렬 모델이 끝난 뒤에 읽는다. id, 차례, 점수, `graph_context`는 바뀌지 않는다. 접힌 구성원에는 싣지 않는다. 그 관계는 구성원의 id로 읽는다.
+- 상대의 이름은 조문과 품번의 경고(#664, #1302)가 보지 않는다. 그 상대의 글이 답에 없기 때문이다.
+- 노드 하나에 읽기가 두 번까지다. 읽지 못한 노드가 있으면 나머지로 답하고 `warnings`가 그 수를 알린다.
+
 재현 명령:
 
 ```bash
@@ -1335,7 +1371,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 
 ### 항목 상한
 
-결과 항목의 `text`, `metadata`, `graph_context`에 든 문자열은 `QUERY_FIELD_CHAR_LIMIT`(글자 수)을 넘을 때만 `cap_query_item`이 앞부분만 싣는다. 접힌 결과의
+결과 항목의 `text`, `metadata`, `graph_context`, `relations`에 든 문자열은 `QUERY_FIELD_CHAR_LIMIT`(글자 수)을 넘을 때만 `cap_query_item`이 앞부분만 싣는다. 접힌 결과의
 `metadata.folded_duplicates.members`는 각각 결과 항목으로 처리한다.
 `selected_packs[i]`의 문자열도 같은 상한을 받는다. 항목의 `truncation` 키는 문자열이 잘렸거나 `text`가 변형됐을 때만 붙는다. 원문과 노드의 글을 함께 실은 `text`는 잘리지 않았으면 변형으로 치지 않는다(#1068).
 
@@ -1348,7 +1384,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 
 - 출처(`metadata.provenance`)는 자르지 않는다(#1092). 잘린 주소는 아무것도 가리키지 않는다.
 - 식별자 자리(`node_id`, `canonical`, `graph_context`의 `anchor_id`와
-  `edge_endpoints`와 `edge`, `selected_packs[i].pack_id`)와 객체 키는 자르지 않는다.
+  `edge_endpoints`와 `edge`, `relations`의 `from_id`와 `to_id`, `selected_packs[i].pack_id`)와 객체 키는 자르지 않는다.
 - 항목의 `truncation`은 다음 네 모양 중 하나이거나 없다: `limit_chars`와 `fields`만 가진 모양, 그 모양에 `source_locator`와 `full_text_tool`을 더한 모양, 그 모양에 `full_text_tool: "ontology_get_node"`를 더한 모양, 그 모양에 `full_text_unavailable`을 더한 모양.
 - `full_text_tool: "ontology_get_node"`는 잘린 부분이 노드의 글이고 그 노드를 읽을 수 있을 때 붙는다(#1068). 항목의 `node_id`를 넘기면 지금 저장된 속성을 자르지 않고 돌려준다.
 - `source_locator`와 `full_text_tool: "ontology_get_source_range"`는 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. `text`에 변형 표지가 없다. 증명 무효화 표지가 없다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 표시되는 `text`가 source 본문과 바이트 단위로 같거나 증명된 본문의 앞 4000자와 글자 단위로 같다.
@@ -1750,7 +1786,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 - 다섯 파일 배치와 판본을 설치하지 않은 PostgreSQL의 팩 삭제는 내용만 지우고 등록부 행을 남긴다. 삭제 직전에 읽은 행이 그 응답에 남을 수 있다. 호출자가 읽을 수 있는 팩이므로 권한은 어기지 않는다.
 - 다시 계산하면 노드 BM25의 검색 시 소진이 한 번 더 돈다. 남은 팩의 대기 키가 많으면 한 번만 계산한 질의보다 더 많은 행이 색인되어 결과에 들어올 수 있다. 첫 계산이 빠진 팩의 대기 키부터 소진했으면 그만큼 덜 색인된다. 어느 쪽이든 결과에는 남은 팩의 현재 행만 있고 pending 경고가 남은 양을 알린다.
 - `OPENCRAB_BM25_DB_INDEX=0`의 메모리 색인은 팩이 삭제된 뒤에도 뒤에서 다시 만들 때까지 앞서 만든 창을 쓴다. 다시 계산한 질의도 그 창을 쓴다. 빠진 팩의 행은 나오지 않지만, 창에서 밀려난 남은 팩의 행은 새 색인이 나올 때까지 빠진다.
-- 질의 도중 같은 이름으로 삭제되고 다시 만들어진 팩은 빠진 것으로 보이지 않는다. 옛 행이 그 응답에 남을 수 있다.
+- 메모리 색인은 순위 밖의 이름 적중까지 공간과 노드 id로 묶어 한 문장으로 다시 읽는다(#1027). 지웠거나 지금 요청 범위 밖인 행은 뺀다. 소유 팩, 유형과 글은 현재 행을 쓴다. 점수와 순서, 낱말 통계는 색인을 다시 만들 때까지 옛 값이다. `list_nodes`만 있는 옛 저장소(#398)는 다시 읽을 길이 없어 색인의 행을 그대로 낸다.
+- 질의 도중 같은 이름으로 삭제되고 다시 만들어진 팩은 빠진 것으로 보이지 않는다. 삭제 전에 읽은 행은 그 응답에 남을 수 있다.
 
 ### 재현 명령
 
@@ -1840,6 +1877,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `graph: neighbour search failed for N of M anchors` | 앵커 M개 가운데 N개의 이웃을 읽지 못했다. 나머지 앵커의 이웃은 결과에 있다 |
 | `graph: N revision nodes could not be read` | 원문으로만 맞은 개정본 N개의 노드를 읽지 못했다. 결과는 있고 `provenance`가 없다 |
 | `graph: the relations between the results could not be read` | 결과는 모두 있고, 결과끼리의 엣지만 `graph_context`에 없다(#1151) |
+| `graph: the relations of N of M results could not be read` | 결과는 모두 있고, 그 N개에 `relations`가 없다(#1151) |
 | `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
 | `graph: the wider keyword search failed` | REST 대체 검색이 그래프를 쓰지 못했다. `keyword_fallback`에 나올 적중이 빠졌을 수 있다. |
 

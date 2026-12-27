@@ -530,21 +530,22 @@ def test_the_first_texts_of_the_model_are_the_answer_without_it(sessions, limit)
     env.hybrid._rerank_server = None
     assert texts[:limit] == [text for _node, text in ask()]
     if limit == 1:  # s1의 자리에 본문이 들었으므로 그 본문은 다시 나가지 않는다.
-        assert plain[0][0] == "s1#text" and sum("s1의 본문" in text for text in texts) == 1 and len(texts) == 11
+        assert plain[0][0] == "s1#text" and sum("s1의 본문" in text for text in texts) == 1 and len(texts) == 6
 
 
 @needs_fts
 @pytest.mark.parametrize("limit", [1, 3, 5, 10, 25])
-def test_a_record_that_the_model_moves_up_brings_its_text(sessions, limit):
-    """모델이 제목을 앞에 놓고 본문을 답 밖으로 보내도, 답은 제목만 보이지 않는다."""
-    sessions.hybrid._rerank_server = _Model(lambda text: 0.0 if "본문" in text else 1.0)
+def test_the_model_reads_the_text_of_each_session_once(sessions, limit):
+    """기록과 본문이 따로 순위에 들어도 한 자리다. 모델은 제목이 아니라 본문으로 차례를 정한다."""
+    sessions.hybrid._rerank_server = model = _Model(lambda text: 1.0 if "s4의 본문" in text else 0.0)
     got = sessions.hybrid.query("질의", pack_ids=[PACK], limit=limit)
     ids = [r.node_id for r in got]
-    assert len(ids) == len(set(ids)) == min(limit, 12)
-    assert all(f"{node}#text" in ids for node in ids if node in SESSIONS)
-    if limit == 3:  # s4의 제목이 올라온 자리다. 모델은 그 자리에서 본문을 읽지 않았다.
-        assert ids == ["s1#text", "s4#text", "s2#text"] and "s4의 본문" in got[1].text
-        assert [r.relevance for r in got] == [0.0, None, 0.0]
+    [(_question, texts)] = model.asked
+    assert [text.split("의")[0] for text in texts] == SESSIONS
+    assert len(set(ids)) == len(ids) == min(limit, 6) and ids[0] == "s1#text"
+    assert limit == 1 or ids[1] == "s4#text"
+    assert all(r.relevance == (r.node_id == "s4#text") for r in got)
+    assert all(each["score"] for r in got for each in r.metadata["folded_duplicates"]["versions"])
 
 
 @needs_fts
