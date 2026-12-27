@@ -225,8 +225,9 @@ def test_the_model_reads_every_type_and_relation_of_the_grammar():
         LLMExtractor(backend="cli").extract_from_text("본문", source_id="s")
     [prompt] = prompts
     lines = [line.strip() for line in prompt.splitlines()]
+    types = {line.partition(", required properties: ")[0] for line in lines}
     for name, entry in NODE_TYPE_MEANINGS.items():
-        assert f"{name}: {entry['meaning']}" in lines
+        assert f"{name}: {entry['meaning']}" in types
     for source, name, target in TRIPLES:
         [line] = [line for line in lines if line.startswith(f"{source} {name} {target}: ")]
         assert RELATION_MEANINGS[source, target][name]["meaning"] in line

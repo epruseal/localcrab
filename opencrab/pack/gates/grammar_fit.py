@@ -23,6 +23,7 @@ from collections import Counter
 from typing import Any
 
 from opencrab.grammar.validator import validate_edge as _validate_edge
+from opencrab.pack.gates.chunk_bindings import is_ref, split_unusable_nodes
 from opencrab.pack.normalize import resolve_edge, resolve_node_space_type
 from opencrab.pack.schema import ALLOWED
 
@@ -41,12 +42,15 @@ def resolve_effective_space(space: str, node_type: str) -> str:
     return resolve_node_space_type(space, node_type)[0]
 
 
+def _node_space(node) -> str:
+    return resolve_effective_space(node.get("space", "concept"), node.get("node_type", "Concept"))
+
+
 def effective_spaces(nodes) -> dict[str, str]:
     """id -> effective space 맵. 같은 id의 행이 여럿이면 적재기처럼 첫 행을 쓴다(#1168)."""
     spaces: dict[str, str] = {}
     for n in nodes:
-        spaces.setdefault(n["id"], resolve_effective_space(n.get("space", "concept"),
-                                                          n.get("node_type", "Concept")))
+        spaces.setdefault(n["id"], _node_space(n))
     return spaces
 
 
@@ -63,17 +67,28 @@ def fits(label: str, ss: str, ts: str) -> bool:
 def predict_grammar_fit(nodes, edges) -> dict[str, Any]:
     """팩의 nodes/edges 로부터 적재 시 grammar 정합을 예측한다.
 
+    id가 잘못됐거나 적재 공간을 정할 때 TypeError가 나는 행은 skipped_nodes로 센다.
     `missing_endpoint` 는 정합 판정 대상에서 빠진 엣지다 — `total_edges` 에 안 들어가고
     별도로 센다. 둘을 합치면 "정합률"이 endpoint 누락을 희석해 버린다.
     """
-    space = effective_spaces(nodes)
+    usable, invalid = split_unusable_nodes(list(nodes))
+    skipped = len(invalid)
+    space: dict[str, str] = {}
+    for node in usable:
+        try:
+            resolved = _node_space(node)
+        except TypeError:
+            skipped += 1
+            continue
+        space.setdefault(node["id"], resolved)
     total = miss = 0
     bad: Counter = Counter()
     for e in edges:
         s = e.get("source_id") or e.get("from_id")
         t = e.get("target_id") or e.get("to_id")
         lab = e.get("label") or e.get("relation") or ""
-        ss, ts = space.get(s), space.get(t)
+        ss = space[s] if is_ref(s, space) else None
+        ts = space[t] if is_ref(t, space) else None
         if ss is None or ts is None:
             miss += 1
             continue
@@ -90,12 +105,16 @@ def predict_grammar_fit(nodes, edges) -> dict[str, Any]:
         }
         for (lab, ss, ts), n in bad.most_common()
     ]
+    detail = f"엣지 {total}건 중 grammar 미정합 {viol}건, endpoint 누락 {miss}건"
+    if skipped:
+        detail += f", 노드 건너뜀 {skipped}건"
     return {
         "pass": viol == 0 and miss == 0,
         "total_edges": total,
         "violations": viol,
         "missing_endpoint": miss,
+        "skipped_nodes": skipped,
         "top_violations": [f"{c}x {ss}→{ts}:{lab}" for (lab, ss, ts), c in bad.most_common(5)],
         "violations_detail": violations_detail,
-        "detail": f"엣지 {total}건 중 grammar 미정합 {viol}건, endpoint 누락 {miss}건",
+        "detail": detail,
     }

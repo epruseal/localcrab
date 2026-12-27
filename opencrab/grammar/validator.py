@@ -312,6 +312,8 @@ def validate_node_properties(node_type: str, properties: dict[str, Any]) -> Vali
 
 
 def _check_properties(schema: dict[str, Any] | None, properties: dict[str, Any]) -> ValidationResult:
+    from opencrab.schemas.loader import required_properties
+
     if schema is None:
         return ValidationResult(valid=True)
 
@@ -321,11 +323,10 @@ def _check_properties(schema: dict[str, Any] | None, properties: dict[str, Any])
 
     # Required field check: key presence only. An explicit None is judged by
     # the nullable check below, not here.
-    for field, spec in schema_props.items():
-        if spec.get("required", False) and "default" not in spec:
-            if field not in properties:
-                errors.append(f"Required field '{_message_token(field)}' is missing.")
-                reason = reason or ("property", _safe_reason_token(field), "required", "missing")
+    for field in required_properties(schema):
+        if field not in properties:
+            errors.append(f"Required field '{_message_token(field)}' is missing.")
+            reason = reason or ("property", _safe_reason_token(field), "required", "missing")
 
     # Null and enum value check. An explicit None on a non-nullable field is
     # exactly one error for that field; the enum and type checks below do not

@@ -19,7 +19,8 @@ import yaml
 from opencrab.auth import principal_scope
 from opencrab.grammar.manifest import NODE_TYPE_SPACE
 from opencrab.grammar.requirements import parse_requirement, requirements_of
-from opencrab.pack import audit
+from opencrab.pack import audit, load
+from opencrab.pack.build import Pack
 from opencrab.pack.gates.relations import RequirementCount, count_rows
 from opencrab.pack.gates.score import grade_pack
 from opencrab.pack.ownership import in_open_unit
@@ -132,6 +133,40 @@ def _load(env, nodes=NODES, edges=EDGES):
 
 
 @pytest.mark.parametrize("env", ["single", "five"], indirect=True)
+@pytest.mark.parametrize("target", ["e", "d"])
+@pytest.mark.parametrize("edge_first", [True, False])
+def test_policy_contradiction_survives_build_grade_and_load(tmp_path, env, declare, target, edge_first):
+    """반박을 요구하는 시험용 규칙을 더한다. 반박은 정책의 지지 요건을 채우지 않는다."""
+    declare("Policy", {"relation": ["cites", "supports"], "direction": "out", "space": "evidence", "min": 1},
+            {"relation": "contradicts", "direction": "in", "space": "evidence", "min": 1})
+    pack = Pack(PACK, "합성 정책", out_root=tmp_path)
+    pack.node("p", "정책", "Policy", "policy")
+    pack.node("d", "자료", "Document", "resource")
+    if edge_first:
+        pack.edge("p", target, "contradicts")
+    pack.ev("e", "d", "근거", "본문")
+    if not edge_first:
+        pack.edge("p", target, "contradicts")
+    pack.save()
+    expected = {("d", "contains", "e"), ("e", "contradicts", "p")}
+    assert {(e["source_id"], e["label"], e["target_id"]) for e in pack.edges} == expected
+    grade = grade_pack(pack.out)
+    assert grade["counts"] == {"nodes": 3, "edges": 2, "chunks": 1}
+    assert _plain(grade["relations"]) == {
+        ("Policy", "at least 1 contradicts from evidence"): (1, 0, []),
+        ("Policy", "at least 1 cites or supports to evidence"): (1, 1, ["p"]),
+    }
+    before = env.live()["edges"]
+    with principal_scope(env.principal):
+        ids = {}
+        assert load.load_nodes(PACK, pack.out / "nodes.jsonl", env.builder, ids) == (3, 0, 0)
+        assert load.load_edges(PACK, pack.out / "edges.jsonl", env.builder, ids) == (2, 0, 0)
+        assert load.load_chunks(PACK, pack.out / "chunks.jsonl", env.vec, env.docs, sql=env.sql) == (1, 0)
+    assert env.live()["edges"] - before == expected
+    assert _after(env) == _plain(grade["relations"])
+
+
+@pytest.mark.parametrize("env", ["single", "five"], indirect=True)
 def test_the_file_and_the_loaded_pack_give_the_same_nodes(env, declare):
     before = _before(NODES, EDGES)
     assert {node_type: samples for (node_type, _), (_, _, samples) in before.items()} == UNMET
@@ -193,6 +228,7 @@ def test_the_loader_adds_the_owner_before_it_checks_the_type(env, declare):
 
 
 @pytest.mark.parametrize("row,edge", [
+    ({"id": []}, None),
     ({"id": 5}, None),
     ({"id": ""}, None),
     ({"id": "vrev:1"}, None),
@@ -323,6 +359,14 @@ def test_a_row_without_a_space_is_the_concept_that_the_loader_stores(tmp_path, d
     assert _plain(result["relations"]) == _before([row], []) == {
         ("Concept", "at least 1 mentions from evidence"): (1, 1, ["k"])}
     assert "(0/1 = 0%)" in result["report"][3]
+
+
+def test_a_refused_first_row_cannot_supply_evidence(tmp_path):
+    """거부된 id의 둘째 행에 닿는 엣지는 주장의 근거가 아니다."""
+    nodes = [_row("e", "resource", "CrawlRun"), _row("e", "evidence", "Evidence"), _row("c", "claim", "Claim")]
+    grade = _grade(tmp_path, nodes, [_link("e", "supports", "c")])
+    assert grade["sections"]["trace"] == 0
+    assert _plain(grade["relations"]) == {("Claim", "at least 1 supports from evidence"): (1, 1, ["c"])}
 
 
 def test_the_score_counts_what_the_loader_stores(tmp_path):
