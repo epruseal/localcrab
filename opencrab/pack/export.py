@@ -147,7 +147,9 @@ def _snapshot(cfg, pack):
 
             state = PGGraphStore._identity_schema(graph, _PG_SCHEMA)
         if state == "legacy":
-            raise AdminError("legacy_graph_layout", "Run scripts/migrate_graph_identity.py first.")
+            raise AdminError(
+                "legacy_graph_layout",
+                "Migrate the graph first (docs/migrations.md section 2, or section 5 for single.db).")
         if state != "target":
             raise AdminError("snapshot_unavailable")
         for table in ("logical_targets", "versions", "version_loader_builds"):
@@ -444,8 +446,9 @@ def export_pack(cfg, pack: str, output: Path) -> dict:
                 fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
             except FileExistsError:
                 raise AdminError("output_exists") from None
-            created = os.fstat(fd)
+            created = ()  # O_EXCL made this file. Its stat is not known yet.
             with os.fdopen(fd, "w+b") as file:
+                created = os.fstat(fd)
                 with zipfile.ZipFile(file, "w", allowZip64=True) as archive:
                     result = _archive(archive, cfg, pack, snapshot, event)
                 stack.close()
@@ -458,7 +461,7 @@ def export_pack(cfg, pack: str, output: Path) -> dict:
         event("failed" if isinstance(exc, Exception) else "cancelled")
         if created is not None:
             try:
-                if os.path.samestat(created, output.lstat()):
+                if not created or os.path.samestat(created, output.lstat()):
                     output.unlink()
             except FileNotFoundError:
                 pass

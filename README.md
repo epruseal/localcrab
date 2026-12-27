@@ -618,7 +618,7 @@ opencrab packs export garden -o garden.zip
 `notes`는 담은 행에서 확인할 사항을 항목별로 셉니다.
 
 판본이 있는 팩은 내보낼 수 없습니다. 기존 파일은 덮어쓰지 않습니다.
-`legacy_graph_layout`이면 먼저 `scripts/migrate_graph_identity.py`로 옛 그래프를 옮기세요.
+`legacy_graph_layout`이면 먼저 [이관 문서](./docs/migrations.md) 2절대로 옛 그래프를 옮기세요. 단일 파일은 5절을 따르세요.
 원문과 속성에 경로나 민감한 내용이 남을 수 있으니 공유 전에 확인하세요.
 
 `opencrab/pack/`(팩 빌드, 검증, 적재, 내보내기 공용 라이브러리) 모듈 지도와 설계 원칙은 [팩 계약 계층](./docs/pack-contract-layer.md) 참고.

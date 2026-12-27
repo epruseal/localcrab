@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import os
 import re
 import signal
 import sqlite3
@@ -356,7 +357,7 @@ def test_legacy_and_rollback(tmp_path, monkeypatch):
         assert result.exit_code == 1 and not path.exists()
         assert json.loads(result.stdout) == {
             "error": "legacy_graph_layout",
-            "detail": "Run scripts/migrate_graph_identity.py first.",
+            "detail": "Migrate the graph first (docs/migrations.md section 2, or section 5 for single.db).",
         }
         for table in ("nodes", "edges"):
             g.execute(f"DROP TABLE graph_{table}")
@@ -438,6 +439,23 @@ def test_io_detail(tmp_path, monkeypatch):
                 _run(e, path)
             assert caught.value.payload() == {"error": reason, "detail": detail}
             assert not path.exists()
+
+
+def test_stat_failure(tmp_path, monkeypatch):
+    """만든 파일의 상태를 읽지 못해도 그 파일을 지운다."""
+    with store(tmp_path, monkeypatch) as e:
+        path, fstat = tmp_path / "failed.zip", os.fstat
+
+        def fail(fd):
+            if path.exists():
+                raise OSError(errno.EIO, "private")
+            return fstat(fd)
+
+        monkeypatch.setattr(os, "fstat", fail)
+        with pytest.raises(AdminError) as caught:
+            _run(e, path)
+        assert caught.value.payload() == {"error": "io_error", "detail": "EIO"}
+        assert not path.exists()
 
 
 def test_memory(tmp_path, monkeypatch):

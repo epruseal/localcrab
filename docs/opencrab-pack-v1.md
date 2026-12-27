@@ -20,8 +20,9 @@ The ZIP must be useful in two places:
 다섯 파일에서는 그래프와 문서를 고정한 뒤 등록부가 달라졌으면 `snapshot_unavailable`로 끝낸다.
 SQLite가 롤백 저널을 쓰면 내보내는 동안 다른 쓰기가 기다린다.
 팩 색인을 쓰면 읽는 시간은 대체로 팩 크기를 따른다. 색인이 없으면 표 전체를 훑는다.
-복합 키를 쓰는 옛 그래프(`legacy_graph_layout`)는 먼저 `scripts/migrate_graph_identity.py`로 옮긴다.
-SIGINT나 SIGTERM으로 중단하면 표준 출력에 JSON을 쓰지 않는다.
+복합 키를 쓰는 옛 그래프(`legacy_graph_layout`)는 먼저 [이관 문서](./migrations.md) 2절대로 옮긴다. 단일 파일은 5절을 따른다.
+SIGINT나 SIGTERM으로 중단하면 만들던 파일을 지우고 표준 출력에 JSON을 쓰지 않는다.
+SIGKILL이나 지우는 동안의 둘째 신호로 끝나면 파일이 남을 수 있다.
 
 ```json
 {"id":"seed","text":"","metadata":{"pack_id":"garden","user_id":null},"complete":true,"text_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
@@ -43,6 +44,7 @@ SIGINT나 SIGTERM으로 중단하면 표준 출력에 JSON을 쓰지 않는다.
 - `left_out`은 그래프에 없는 문서와 다른 팩에 걸친 엣지 등 빠진 행을 센다.
   조회한 노드, 엣지, 원문 중 속성이나 metadata를 읽지 못하거나 소유가 다르면 `left_out.rows_unreadable`에 센다.
   객체가 아니거나 중복 키나 유한하지 않은 수가 있으면 행을 뺀다. 짝 없는 서로게이트는 해당 행만 이스케이프해 담는다.
+  JSON 문법이 깨진 행은 팩을 알 수 없어 조회되지 않고 세지도 않는다.
   끝 노드가 없거나 그 노드를 읽지 못하면 엣지를 `left_out.edges_without_node`에 센다. 고아 노드 수는 담은 엣지로 계산한다.
   벡터, 색인, 소유자와 공개 설정, 감사 기록, 저장 시각은 담지 않는다.
 
