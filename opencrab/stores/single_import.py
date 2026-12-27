@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import glob
 import json
+import logging
 import os
 import shutil
 import sqlite3
 import stat
 import tempfile
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -35,6 +37,8 @@ from opencrab.stores.single_create import SOURCES, has_links, merge_files, separ
 
 if TYPE_CHECKING:
     from opencrab.config import Settings
+
+logger = logging.getLogger(__name__)
 
 _VECTORS = "vectors.db"
 _LOCK_WAIT = 5.0
@@ -243,7 +247,34 @@ def _drop_caches(root: Path, names: list[str]) -> None:
                 os.unlink(path)
 
 
-def _import(settings: Settings, root: Path) -> None:
+@dataclass
+class _Run:
+    run_id: str
+    started: float
+    mode: str
+
+    def event(self, phase: str, error: BaseException | None = None) -> None:
+        with suppress(Exception):
+            record = {"schema": 1, "event": "storage_import", "run_id": self.run_id, "mode": self.mode,
+                      "phase": phase, "elapsed": round(time.monotonic() - self.started, 3)}
+            if error is not None:
+                record["error_type"] = type(error).__name__
+            logger.info(json.dumps(record))
+
+
+@contextmanager
+def _run(mode: str) -> Iterator[_Run]:
+    run = _Run(uuid.uuid4().hex, time.monotonic(), mode)
+    run.event("start")
+    try:
+        yield run
+    except BaseException as exc:
+        run.event("failed" if isinstance(exc, Exception) else "cancelled", exc)
+        raise
+    run.event("completed")
+
+
+def _import(settings: Settings, root: Path, run: _Run) -> None:
     sources = check_import(settings)  # 잠금을 기다리는 동안 바뀌었을 수 있다.
     layout.discard_staging(root)
     layout.drop_kept_folder(root)
@@ -253,6 +284,7 @@ def _import(settings: Settings, root: Path) -> None:
             raise layout.LayoutError("the file system of the folder has no hard links")
         with _held([item.path for item in sources]) as held:
             merged = _build(settings, held, sources, work)
+            run.event("copy")
             moved = [item.kept for item in sources if item.kept]
             with layout.staged(root) as staging:
                 os.rename(merged, staging / layout.SINGLE)
@@ -264,11 +296,20 @@ def _import(settings: Settings, root: Path) -> None:
                         _fold(item.path, held[item.path])
                 ledger, *rest = layout.new_root_moves(staging)
                 layout.place(root, layout.IMPORT, [ledger, *((name, f"{layout.KEPT}/{name}") for name in moved), *rest])
+                run.event("place")
     _drop_caches(root, moved)
 
 
 def import_folder(settings: Settings) -> str:
     """가져오기를 하거나, 끊긴 가져오기를 마저 한다. 마친 명령의 이름을 돌려준다."""
+    with _run(layout.IMPORT) as run:
+        done = _place_import(settings, run)
+        _open_once(settings)
+        run.event("check")
+        return done
+
+
+def _place_import(settings: Settings, run: _Run) -> str:
     with _one_error():
         root = _refuse_settings(settings)
         with file_lock(layout.LAYOUT_LOCK, str(root), timeout=_LOCK_WAIT):
@@ -276,14 +317,15 @@ def import_folder(settings: Settings) -> str:
                 advice = layout.stopped_undo(root)
                 if advice:
                     raise layout.LayoutError(f"an undo stopped before its end. {advice}")
+                run.mode = "resume"
                 done = layout.finish_stopped(root)
+                run.event("place")
             else:
                 done = layout.IMPORT
                 with write_lock(str(root), timeout=_LOCK_WAIT):
                     settings.detect_single_file()
-                    _import(settings, root)
+                    _import(settings, root, run)
         settings.detect_single_file()
-    _open_once(settings)
     return done
 
 
@@ -322,7 +364,7 @@ def check_undo(settings: Settings) -> list[str]:
         return moved
 
 
-def _undo(settings: Settings, root: Path) -> None:
+def _undo(settings: Settings, root: Path, run: _Run) -> None:
     moved = check_undo(settings)
     aside = f"single-root.undone-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
     single = root / layout.SINGLE
@@ -335,16 +377,19 @@ def _undo(settings: Settings, root: Path) -> None:
             *((f"{layout.KEPT}/{name}", name) for name in moved),
             (ledger, f"{aside}/{ledger}"),
         ])
+        run.event("place")
     _drop_caches(root, [layout.SINGLE])
 
 
 def undo_import(settings: Settings) -> None:
     """옛 파일을 제자리로 되돌리거나, 끊긴 되돌리기를 마저 한다."""
-    with _one_error():
+    with _run(layout.UNDO) as run, _one_error():
         root = _refuse_settings(settings)
         with file_lock(layout.LAYOUT_LOCK, str(root), timeout=_LOCK_WAIT):
             if layout.unfinished(root) and layout.stopped_undo(root):
+                run.mode = "resume"
                 layout.finish_stopped(root)
+                run.event("place")
             else:
                 settings.detect_single_file()
                 check_undo(settings)  # 아래의 잠금은 없는 파일을 만든다.
@@ -356,7 +401,7 @@ def undo_import(settings: Settings) -> None:
                     ) from exc
                 try:
                     with write_lock(str(root), timeout=_LOCK_WAIT):
-                        _undo(settings, root)
+                        _undo(settings, root, run)
                 finally:
                     release_file_lock(lifetime)
         settings.detect_single_file()
