@@ -194,13 +194,17 @@ def _ask_and_weight(env: _Env, **kw: Any) -> tuple[Any, float]:
     return outcome, 1 + 2 * (1 - cover)
 
 
+def _mean(rank: float, cosine: float, weight: float) -> Any:
+    return pytest.approx((rank + weight * cosine) / (1 + weight), abs=1e-3)
+
+
 def test_the_score_is_a_mean_of_the_rank_score_and_the_similarity(seeded, unmixed):
     before = {r.node_id: r.score for r in unmixed(seeded, limit=8).results}
     outcome, weight = _ask_and_weight(seeded, limit=8)
     after = {r.node_id: r.score for r in outcome.results}
     assert {"near", "far", "other"} <= before.keys() & after.keys()
     for node, _, cosine in (NEAR, FAR, OTHER):
-        assert after[node] == pytest.approx((before[node] + weight * cosine) / (1 + weight), abs=1e-3)
+        assert after[node] == _mean(before[node], cosine, weight)
 
 
 def test_a_result_without_a_vector_counts_as_one_in_the_middle():
@@ -238,7 +242,7 @@ def test_the_row_that_the_keyword_search_found_is_read(env):
     got, weight = _ask_and_weight(env, limit=8)
     assert env.reads == [(["far", "far-chunk"], ["a"])]
     [far] = [r for r in got.results if r.node_id == "far"]
-    assert far.score == pytest.approx((_rank_score(env, "far") + weight * 0.32) / (1 + weight), abs=1e-3)
+    assert far.score == _mean(_rank_score(env, "far"), 0.32, weight)
 
 
 def _rank_score(env: _Env, node: str, **kw: Any) -> float:
@@ -288,12 +292,13 @@ def test_a_hit_of_another_pack_is_not_the_similarity_of_the_candidate(env, cosin
     env.add(*NEAR)
     env.add("far", "다른 팩의 글", cosine, pack="b", row="far-of-b", doc="")
     env.add("far", FAR[1], None)
-    rows = env.ask(limit=8, packs=("a", "b")).results
+    outcome, weight = _ask_and_weight(env, limit=8, packs=("a", "b"))
+    rows = outcome.results
     results = {r.node_id: r for r in rows}
     assert len(rows) == len(results) == 3
     assert results["far"].metadata["pack_id"] == "a" and results["far-of-b"].metadata["pack_id"] == "b"
     rank = _rank_score(env, "far", packs=("a", "b"))
-    assert results["far"].score == pytest.approx((rank + (NEAR[2] + cosine) / 2) / 2, abs=1e-3)
+    assert results["far"].score == _mean(rank, (NEAR[2] + cosine) / 2, weight)
 
 
 @pytest.mark.parametrize("first", [True, False], ids=["vector-first", "vector-last"])
@@ -313,18 +318,20 @@ def test_the_nearest_hit_counts_and_a_similarity_is_never_negative(env):
     env.add("near", "멀리 있는 조각", 0.3, row="near-2", doc="")
     env.add(*NEAR)
     env.add("back", "이사할 때의 다른 이야기", -0.4)
-    got = {r.node_id: r.score for r in env.ask(limit=8).results}
-    assert got["near"] == pytest.approx((_rank_score(env, "near") + NEAR[2]) / 2, abs=1e-3)
-    assert got["back"] == pytest.approx(_rank_score(env, "back") / 2, abs=1e-3)
+    outcome, weight = _ask_and_weight(env, limit=8)
+    got = {r.node_id: r.score for r in outcome.results}
+    assert got["near"] == _mean(_rank_score(env, "near"), NEAR[2], weight)
+    assert got["back"] == _mean(_rank_score(env, "back"), 0, weight)
 
 
 def test_a_row_far_behind_the_question_is_as_far_as_one_at_a_right_angle(env):
     env.add(*NEAR)
     env.add_crowd()
     env.add("back", "이사할 때의 다른 이야기", -0.4)
-    got = {r.node_id: r.score for r in env.ask(limit=8).results}
+    outcome, weight = _ask_and_weight(env, limit=8)
+    got = {r.node_id: r.score for r in outcome.results}
     assert env.reads == [(["back"], ["a"])]
-    assert got["back"] == pytest.approx(_rank_score(env, "back") / 2, abs=1e-3)
+    assert got["back"] == _mean(_rank_score(env, "back"), 0, weight)
 
 
 # ───────────────────── 섞지 않는 질의 ─────────────────────
