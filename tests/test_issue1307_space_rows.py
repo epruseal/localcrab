@@ -574,6 +574,9 @@ def test_queries_while_another_thread_reads_the_spaces(world, monkeypatch):
     for thread in threads:
         thread.join(120)
     assert not failed
+    # 겹친 질의는 채우기를 건너뛰므로 세 스레드가 다 채우지 못할 수 있다. 남은 행은 뒤의 질의가 100행씩 채운다.
+    for _ in range(len(cache.spaces) // 100 + 1):
+        world.check(MANY, ["claim"])
     assert cache.spaces.all()
 
 

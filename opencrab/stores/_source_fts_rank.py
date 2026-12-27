@@ -43,7 +43,7 @@ from opencrab.ontology.text_cues import (
 )
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
-from opencrab.stores._source_fts_sqlite import CONTENT, FTS
+from opencrab.stores._source_fts_sqlite import CONTENT, FTS, index_text
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions.judge import RESERVED_REVISION_PREFIX as REVISION_PREFIX
 
@@ -360,7 +360,7 @@ class _Bound:
             if known is not None and known.token == self._token:
                 return known.rows
             rows = _repaired(conn, known, self._token) if known is not None else None
-            # The log does not name a write that changes only the FTS table.
+            # Direct SQL can change the FTS table without a log entry.
             repaired = rows is not None and _drift(whole, rows) == known.drift
             if not repaired:
                 rows = _all_rows(conn, pack_expr)
@@ -852,6 +852,7 @@ def rank(
     ``ScopeCache`` or ``None``; it runs after the first read, which pins the
     snapshot. It is used only when ``committed`` is true.
     """
+    query = index_text(query)  # Every reading of the question below must see the words of the index (#1367).
     words = phrases(query)
     if not words:
         return _EMPTY

@@ -512,9 +512,9 @@ def test_t11_n6_under_root_check_walks_every_ancestor_of_the_target(tmp_path):
 
 
 @pytest.mark.parametrize("apply", [False, True])
-@pytest.mark.parametrize("command", ["backfill-pack-id", "source-fts-orphans"])
+@pytest.mark.parametrize("command", ["backfill-pack-id", "source-fts-orphans", "source-fts-refresh"])
 def test_t11_e23_pack_admin_cli_rejects_before_write_lock(tmp_path, monkeypatch, command, apply):
-    """T11-E23: packs backfill-pack-id와 source-fts-orphans가 write.lock을 잡기 전에 거부한다.
+    """팩 관리 명령이 write.lock을 잡기 전에 거부한다.
 
     표식이 있는 디렉터리에 graph.db와 doc_store.db를 함께 둔 혼합 디렉터리로 시험한다. dry-run도 옛 파일을
     읽어 틀린 보고를 내지 않는다(#686).

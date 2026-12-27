@@ -174,6 +174,14 @@ DOCUMENT_INDEXES = (
 )
 
 
+def node_spaces_cte(table: str) -> str:
+    """Walk the first key of (space, node_id). A filter on node_id alone scans the table."""
+    return (
+        f"WITH RECURSIVE spaces(s) AS (SELECT min(space) FROM {table} UNION ALL "
+        f"SELECT (SELECT min(space) FROM {table} WHERE space > s) FROM spaces WHERE s IS NOT NULL) "
+    )
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """``json.loads(..., object_pairs_hook=...)`` 훅: 중복 키를 감지하면
     거부한다.
@@ -794,10 +802,8 @@ class _SqlDocStoreBase(abc.ABC):
         wanted, bind = self._dialect.in_string_array("node_id", ":ids")
         owner = self._dialect.json_get("properties", "pack_id")
         table = self._table("doc_nodes")
-        # Walk the first key of (space, node_id). A filter on node_id alone scans the table.
         query = (
-            f"WITH RECURSIVE spaces(s) AS (SELECT min(space) FROM {table} UNION ALL "
-            f"SELECT (SELECT min(space) FROM {table} WHERE space > s) FROM spaces WHERE s IS NOT NULL) "
+            f"{node_spaces_cte(table)}"
             f"SELECT node_id, {owner} FROM {table} WHERE space IN (SELECT s FROM spaces) AND {wanted}"
         )
         if graph:
@@ -961,7 +967,7 @@ class _SqlDocStoreBase(abc.ABC):
                 conn.execute(_sfts.delete_sql("= :source_id"), {"source_id": source_id})
                 conn.execute(
                     "INSERT INTO doc_sources_fts(source_id, text) VALUES (:source_id, :text)",
-                    {"source_id": source_id, "text": current.text},
+                    {"source_id": source_id, "text": _sfts.index_text(current.text)},
                 )
         return source_id
 

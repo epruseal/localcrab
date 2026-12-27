@@ -605,9 +605,9 @@ _NAME = {"name": "연장근로 가산", "label": "연장근로 가산"}
     ({"name": "보고서\n2026"}, "Entity 보고서\n2026", []),
     ({"evidence": [[[["깊은 값"]]]]}, "Entity evidence", ["evidence"]),
     ({"risk": 0, "limitation": False, "law": [None], "standard": 7}, "Entity", ["standard"]),
-    ({"rationale": "가" * 1300}, "Entity rationale " + "가" * 1200, []),
-    ({"evidence": {"note": "가" * 1300}}, "Entity evidence note " + "가" * 1200, []),
-    ({"rationale": "가" * 1300}, "Entity rationale " + "가" * 1199, ["rationale"]),
+    ({"rationale": "가" * 1300}, "Entity rationale " + "가" * 1200, ["rationale"]),
+    ({"evidence": {"note": "가" * 1300}}, "Entity evidence note " + "가" * 1200, ["evidence"]),
+    ({"rationale": "가" * 1300}, "Entity rationale " + "가" * 1300, []),
     ({"text": "본문", "provenance": {"method": "x"}}, "Entity 본문", []),
 ])
 def test_a_vector_text_without_the_body_of_its_node_is_counted(world, props, text, lost):
@@ -619,6 +619,14 @@ def test_a_vector_text_without_the_body_of_its_node_is_counted(world, props, tex
         assert _hits(out) == ({"vector_text_incomplete": 1} if lost else {})
         assert out["checks"]["vector_text_incomplete"]["fields"] == dict.fromkeys(lost, 1)
     assert _hits(world.audit(B)) == {}
+
+
+def test_vector_text_check_uses_the_property_limit():
+    """본문 문자열과 객체 안의 문자열 모두 65,536번째 글자까지 견준다."""
+    value = "가" * 65535 + "나다"
+    for name, prop in (("rationale", value), ("evidence", {"note": value})):
+        assert audit.missing_fields("n", "n Entity " + value[:65535], {name: prop}) == (name,)
+        assert audit.missing_fields("n", "n Entity " + value[:65536], {name: prop}) == ()
 
 
 def test_only_the_vector_of_the_node_itself_is_compared_with_its_body(world):

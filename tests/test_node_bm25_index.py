@@ -120,6 +120,56 @@ def test_db_index_equals_the_full_memory_index(tmp_path, monkeypatch, seed):
                     assert warnings == []
 
 
+def test_long_properties_reach_both_indexes_and_the_embedder(tmp_path, monkeypatch):
+    """같은 노드를 다시 쓰면 두 색인과 임베딩에 1,300자 뒤의 낱말이 들어간다."""
+    from tests._version_env import PACK
+    from tests._write_entry_env import Deployment
+
+    monkeypatch.delenv("OPENCRAB_BM25_MAX_NODE_CHARS", raising=False)
+    dep = Deployment(tmp_path, monkeypatch, "five")
+    try:
+        fields = [("Claim", "statement", "sunrise"), ("Concept", "body", "sunset"),
+                  ("Concept", "content", "moonlight")]
+        nodes = [
+            {"space": kind.lower(), "node_type": kind, "node_id": field,
+             "properties": {"name": "기록", field: "앞 " * 650 + word}}
+            for kind, field, word in fields
+        ]
+        with monkeypatch.context() as old:
+            old.setattr(bm25_mod, "_MAX_PROPERTY_TEXT", 1200)
+            assert dep.mcp("pack_ingest", pack_id=PACK, nodes=nodes)["status"] == "ok"
+            assert dep.docs.node_bm25_sync_pending() == 0
+            assert not _db(dep.docs, "sunrise", [PACK])[0]
+        dep.embedder.calls.clear()
+        result = dep.mcp("pack_ingest", pack_id=PACK, nodes=nodes)
+        assert result["status"] == "ok", result
+        for _, field, word in fields:
+            hits, warnings = _db(dep.docs, word, [PACK])
+            assert not warnings
+            assert [hit["node_id"] for hit in hits] == [field]
+            assert _shape(hits) == _shape(_oracle(dep.docs, word, [PACK]))
+            assert any(word in text for texts, _ in dep.embedder.calls for text in texts)
+            assert word in dep.vec.get_by_id(field)["document"]
+    finally:
+        dep.close()
+
+
+@pytest.mark.parametrize("statement, question", [
+    ("저녁 점검은 두 번 한다", "저녁 점검"),
+    ("x" * 1991 + " tailword", "tailword"),
+], ids=["short", "long"])
+def test_long_log_keeps_the_shorter_statement_searchable(tmp_path, monkeypatch, statement, question):
+    """긴 기록이 먼저 와도 두 색인에서 짧은 주장과 2,000자 주장의 끝 낱말을 찾는다."""
+    monkeypatch.delenv("OPENCRAB_BM25_MAX_NODE_CHARS", raising=False)
+    store = _store(tmp_path)
+    props = {"log": "z" * 70000, "statement": statement, "pack_id": "pa"}
+    store.upsert_node_doc("claim", "Claim", "check", props)
+    hits, warnings = _db(store, question, ["pa"])
+    assert not warnings
+    assert [hit["node_id"] for hit in hits] == ["check"]
+    assert _shape(hits) == _shape(_oracle(store, question, ["pa"]))
+
+
 def test_token_round_trip_and_long_token_surrogate(tmp_path):
     store = _store(tmp_path)
     long_a = "가" * 600 + "나"
@@ -548,15 +598,20 @@ def _inject_missing_docsize(store) -> None:
         conn.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id=?", (_doc_key(store, "d1"),))
 
 
-def _inject_consistent_removal(store) -> None:
-    """The DOCS row, the node and the stats share are gone; the FTS rows stay."""
-    key = _doc_key(store, "d1")
+def _inject_consistent_removal(store, node_id="d1") -> None:
+    """노드와 문서, 통계에서 한 건을 빼고 FTS 행만 남긴다."""
+    key = _doc_key(store, node_id)
     with store._tx() as conn:
         dl = conn.execute(f"SELECT dl FROM {nbm.DOCS} WHERE doc_key=?", (key,)).fetchone()[0]
         conn.execute(f"DELETE FROM {nbm.DOCS} WHERE doc_key=?", (key,))
         conn.execute(f"UPDATE {nbm.STATS} SET doc_count=doc_count-1, total_len=total_len-? WHERE id=1", (dl,))
-        conn.execute("DELETE FROM doc_nodes WHERE node_id='d1'")
+        conn.execute("DELETE FROM doc_nodes WHERE node_id=?", (node_id,))
         conn.execute(f"DELETE FROM {nbm.PENDING}")
+
+
+def _inject_two_orphans(store) -> None:
+    _inject_consistent_removal(store, "d1")
+    _inject_consistent_removal(store, "d2")
 
 
 @pytest.mark.parametrize(
@@ -565,6 +620,7 @@ def _inject_consistent_removal(store) -> None:
         (_inject_vocabulary_only_id, 1, 0),
         (_inject_missing_docsize, 0, 1),
         (_inject_consistent_removal, 1, 1),
+        (_inject_two_orphans, 2, 2),
     ],
 )
 def test_verify_reports_fts_vocabulary_and_docsize_orphans(tmp_path, inject, vocab_orphans, docsize_mismatch):

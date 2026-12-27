@@ -204,6 +204,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs document-indexes [INDEX]...` | 팩 하나의 문서 조회와 사용자 하나의 사용량 집계를 빠르게 하는 문서 저장소 색인의 상태를 낸다. `--apply`로 만들고 `--drop --apply`로 지운다. 이름을 적으면 그 색인만 다룬다. 로컬 SQLite만 받는다([절차](./docs/migrations.md#16-문서-저장소의-선택-색인)) |
 | `opencrab packs prune-audit --before TIME` | 노드와 엣지마다 남은 옛 감사 행을 지운다. 기본은 지울 수와 크기만 내고 `--apply`로 지운다. 질의와 사용량의 기록은 지우지 않는다. 모든 배치가 받는다([절차](./docs/migrations.md#26-옛-감사-행의-정리)) |
 | `opencrab packs source-fts-orphans` | `doc_sources` 행이 없는 소스 FTS 행을 보고하고 `--apply`로 지움. 단일 SQLite도 받는다([issue-642](./docs/issue-642-source-fts-lookup.md)) |
+| `opencrab packs source-fts-refresh` | 법령의 가운뎃점(U+318D)으로 이은 낱말이 나뉘지 않은 옛 원문 색인 행의 수를 낸다. `--apply`로 저장한 원문에서 색인만 다시 만든다. 로컬 SQLite만 받는다([절차](./docs/migrations.md#34-u318d로-이은-낱말의-원문-색인)) |
 | `opencrab packs repair-registry` | 생성이 끝나지 않은 팩 등록부 행을 판정·해소 (`--older-than`, `--promote`, `--apply`)[^repair] |
 | `opencrab packs repair-anchors` | `ready` 팩이 잃어버린 graph 앵커를 다시 만듦 (`--pack-id`, `--apply`)[^anchors] |
 | `opencrab versions record --input PATH` | 단일 SQLite 또는 판본을 설치한 PostgreSQL 저장소에 판본 묶음 하나를 기록한다(#882). `-`는 표준 입력이다. `--dry-run`은 쓰지 않고 예상 결과를 낸다 |
@@ -224,7 +225,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 - 개정본 노드(`vrev:`)를 `--node-id`나 `--node-ids-file`로 직접 고르면 논리 대상을 함께 주어도 `version_move_partial_selection`으로 거부한다. 조건 선택은 그 개정본의 논리 대상도 조건이 고를 때만 받는다.
 - 고른 논리 대상과 고르지 않은 논리 대상 사이에 근거 참조가 있으면(과거 상태 포함, 양방향) `version_move_evidence_crossing`으로 거부한다. 함께 고르면 받는다.
 - 이동 뒤 도착 팩에 원본 논리 대상과 그 fork 사본(`forked_from_id`가 원본 id)이 함께 있게 되면 `version_move_fork_lineage_conflict`로 거부한다. 그 팩에서는 원본 대상이 새 판본을 받지 못하기 때문이다. 같은 검사를 배치마다 하므로 재개와 역방향도 같다.
-- 계획 뒤 그 배치가 쓸 노드에 판본이 등록되거나 새 경계 근거가 생기면 그 배치에서 멈춘다. 끝난 배치는 대상 팩, 남은 배치는 원 팩에 그대로 있다. 확정 직전에 구성 행의 팩 불일치를 세고 0이 아니면 그 배치를 되돌린다(`version_move_pack_mismatch`).
+- 계획 뒤 그 배치가 쓸 노드에 판본이 등록되거나 새 경계 근거가 생기면 그 배치에서 멈춘다. 끝난 배치는 대상 팩, 남은 배치는 원 팩에 그대로 있다. 확정 직전에 옮긴 묶음의 팩과 원문 벡터를 `versions verify`와 같은 기준으로 검사한다. 위반이 있으면 그 배치를 되돌린다(`version_move_pack_mismatch`).
 - 판본 행을 옮긴 배치는 두 팩의 `packs.member_gen`을 1 올린다. 그래서 순회 중인 판본 읽기 커서는 `cursor_stale`(`pack_changed`)로 끝난다.
 - 결과의 `logical_targets`는 옮긴 논리 대상 수다. 원문을 옮기면 `locators_invalidated`가 참이고, 이동 전에 받은 원문 locator는 `source_not_found`가 된다. 이때 dry-run과 적용 결과에 `locator_notice`가 함께 나온다.
 - 원장 형식 판은 2다. 판 1 원장의 재개와 역방향은 `manifest_format`으로 거부한다. 판 1로 멈춘 이동은 남은 노드의 새 계획이나 그 실행의 백업으로 정리한다([#811 설계](./docs/issue-811-time-migration.md) 10절).
@@ -294,7 +295,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |
 | | `ontology_get_node` | node_id로 단일 노드 조회. 판본 개정본 id는 `version_ref`, 논리 대상 id는 `version_axis`를 더한다(#841). 같은 id의 원문이 있으면 그 글의 앞부분과 이어 읽을 위치자를 `source`로 준다(#1296) |
 | | `ontology_list_nodes` | 노드 목록 (space·pack_id·pack_family 필터, 속성 조건 `where`, 정렬 `order_by`, `offset`). 판본 개정본 노드(`vrev:`)는 행과 `total`에서 빠진다(#841) |
-| | `ontology_list_edges` | 엣지 목록 (pack_id·pack_family 필터). 끝점 하나라도 개정본인 엣지는 빠진다(#841). 상한에서 잘리면 `truncated`로 알린다 |
+| | `ontology_list_edges` | 엣지 목록 (pack_id·pack_family·node_id 필터, offset으로 이어 읽기). 끝점 하나라도 개정본인 엣지는 빠진다(#841). 상한에서 잘리면 `truncated`로 알린다 |
 | | `ontology_get_source_range` | 정확한 소스 위치(locator)의 UTF-8 바이트 구간 읽기 |
 | | `ontology_record_versions` | 판본과 사건을 묶음으로 기록하거나 철회한다. [입구와 적재기](docs/mcp-tool-catalog.md#ontology_record_versions와-판본-쓰기-입구-848-808-u2) |
 | | `ontology_versions` | 판본 읽기: 시점 조회(`as_of`), 전체 이력(`history`), 시계열(`timeline`). "그 기간에 유효함"만 판정하고 법적 적용 가능성은 판정하지 않는다. 판본 표가 있는 단일 SQLite 저장소와 판본 표와 등록부가 같은 PostgreSQL DB에서 읽는다 ([도구 카탈로그](docs/mcp-tool-catalog.md#ontology_versions-840-809-r1), #840) |
@@ -496,7 +497,7 @@ opencrab serve
 | `OPENCRAB_TIER` | `free` | REST 앱의 등급(`free` \| `pro` \| `api`, 그 밖의 값은 `free`). `free`는 벡터와 소스 수에 상한을 둔다 |
 | `PORT` | `8001` | `python -m apps.api.main`으로 띄운 REST 앱의 포트(`0.0.0.0`에 바인드한다. 루프백만 열려면 `uvicorn apps.api.main:app --host 127.0.0.1 --ws none`을 쓴다. `--ws none`이 없으면 DEBUG 로그에 WebSocket 요청의 `Authorization` 헤더가 남는다) |
 | `JSONL_SHARD_LIMIT` | `41943040` (40 MiB) | Pack JSONL 샤드 하나의 바이트 상한 |
-| `EMBED_WINDOW_CHARS` | `9000` | 임베딩 입력이 이 글자 수를 넘으면 윈도우로 나눠 임베딩한 뒤 평균 풀링한다 |
+| `EMBED_WINDOW_CHARS` | `9000` | 임베딩할 글을 이 길이로 나누고 창별 벡터를 평균한다. 마지막 창이 1,500자 미만이면 앞 창에 합친다. |
 | `OPENCRAB_BM25_DB_INDEX` | `1` | `0`이면 영속 노드 BM25 색인을 쓰지 않는다([issue-541](./docs/issue-541-db-bm25.md)) |
 | `OPENCRAB_BM25_CACHE` | `1` | `0`이면 BM25 게시 목록 캐시를 만들지 않는다. 스토어를 만들 때 한 번 읽는다([issue-667](./docs/issue-667-bm25-posting-cache.md)) |
 | `OPENCRAB_BACKUP_LOCK_TIMEOUT` | `60` | 백업이 `write.lock`을 기다리는 상한(초). `--lock-timeout`이 우선한다. 유한한 0 이상의 숫자가 아니면 거부한다 |
@@ -508,6 +509,11 @@ opencrab serve
 | `OPENCRAB_BM25_DEBOUNCE` | `1.5` | BM25 백그라운드 재빌드 디바운스(초) — 연속 ingest를 1회 재빌드로 합침. 상세: [ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
 | `OPENCRAB_BM25_MAX_NODE_CHARS` | `65536` | BM25가 노드마다 토큰화하는 평문(`_node_text`)의 앞 글자 수. 노드는 색인에서 빠지지 않고 뒷부분 단어만 BM25로 찾지 못한다(0 이하이면 자르지 않는다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
 | `OPENCRAB_BM25_CHAR_BUDGET` | `200_000_000` | BM25 창을 최신 노드부터 채울 때, 담은 노드의 `properties` 저장 길이 합이 이 값 이상이 되면 멈춘다(0 이하이면 끈다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
+
+노드 BM25와 임베딩은 지정 속성 밖의 문자열을 값마다 65,536자까지 쓴다.
+앞 1,200자는 제자리에 두고 나머지는 글 끝에 짧은 순으로 붙인다. 노드 상한을 넘으면 나머지부터 BM25 색인에서 빠진다.
+목록은 50개, 객체는 80개, 깊이는 2까지 읽는다. 파일로 적재한 중첩 객체는 JSON 글 하나라 문자열 상한을 따른다.
+옛 색인은 [33절](./docs/migrations.md#33-긴-속성이-잘린-노드)을 따른다.
 
 ---
 

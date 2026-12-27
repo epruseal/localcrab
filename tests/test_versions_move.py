@@ -289,6 +289,114 @@ def test_wm04_new_version_on_planned_target_between_batches(env, no_backup):
 # --- W-M05 -------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("change", "violation"), [
+    ("target_doc", "target_doc_node_pack"),
+    ("metadata", "source_vector_mismatch"),
+    ("empty_metadata", "source_vector_mismatch"),
+    ("partition", "source_vector_mismatch"),
+    ("document", "source_vector_mismatch"),
+    ("missing", "source_vector_missing"),
+    ("edge", "content_edge_pack"),
+])
+def test_pack_checks_agree_on_one_bad_row(raw_env, change, violation):
+    """한 행만 바꾼다. 전체 검증과 해당 묶음의 검증만 같은 위반을 세어야 한다."""
+    env = raw_env
+    env.record(batch(law_item("law:B")))
+    env.record(batch(law_item("law:A", chunks=["part"], edges=[{"relation": "cites", "to_id": "law:B"}])))
+    sid, content = env.conn.execute("SELECT source_id, content_id FROM content_sources WHERE role = 'chunk'").fetchone()
+    guarded = {
+        "target_doc": ("ver_trg_docnode_own", "UPDATE doc_nodes SET properties = json_set(properties, '$.pack_id', ?) "
+                                              "WHERE node_id = ?", (OTHER, "law:A")),
+        "edge": ("ver_trg_edge_own", "UPDATE graph_edges SET properties = json_set(properties, '$.pack_id', ?) "
+                                     "WHERE from_id = ?", (OTHER, content)),
+    }
+    with shared_write_unit(env.sql) as conn:
+        if change in guarded:
+            trigger, sql, params = guarded[change]
+            conn.execute(f"DROP TRIGGER {trigger}")
+            assert conn.execute(sql, params).rowcount == 1
+            conn.execute(vschema.expected_triggers()[trigger])
+        elif change == "metadata":
+            conn.execute(f"UPDATE {env.vec._table} SET metadata = json_set(metadata, '$.pack_id', ?) "
+                         "WHERE node_id = ?", (OTHER, sid))
+        elif change == "empty_metadata":
+            conn.execute(f"UPDATE {env.vec._table} SET metadata = '' WHERE node_id = ?", (sid,))
+        elif change == "partition":
+            # vec0은 파티션 열을 고치지 못한다. 같은 행을 다른 파티션에 다시 넣는다.
+            kept = "embedding, document, metadata"
+            row = conn.execute(f"SELECT {kept} FROM {env.vec._table} WHERE node_id = ?", (sid,)).fetchone()
+            conn.execute(f"DELETE FROM {env.vec._table} WHERE node_id = ?", (sid,))
+            conn.execute(f"INSERT INTO {env.vec._table} (node_id, pack_id, {kept}) VALUES (?, ?, ?, ?, ?)",
+                         (sid, OTHER, *row))
+        elif change == "document":
+            conn.execute(f"UPDATE {env.vec._table} SET document = 'changed' WHERE node_id = ?", (sid,))
+        else:
+            conn.execute(f"DELETE FROM {env.vec._table} WHERE node_id = ?", (sid,))
+    full = env.violations()
+    assert full == {violation: 1}
+    assert vmove.mismatches(env.conn, ["law:A"], env.vec._table) == full
+    assert vmove.mismatches(env.conn, ["law:B"], env.vec._table) == {}
+    assert vmove.mismatches(env.conn, [], env.vec._table) == {}
+
+
+def test_pack_checks_want_the_node_doc_of_a_revision_only(raw_env):
+    """노드 문서는 논리 대상에는 없어도 되고, 개정본에는 있어야 한다."""
+    env = raw_env
+    env.record(batch(law_item("law:A")))
+    with shared_write_unit(env.sql) as conn:
+        assert conn.execute("DELETE FROM doc_nodes WHERE node_id = 'law:A'").rowcount == 1
+    assert env.violations() == vmove.mismatches(env.conn, ["law:A"], env.vec._table) == {}
+    with shared_write_unit(env.sql) as conn:
+        conn.execute("DROP TRIGGER ver_trg_docnode_del")
+        assert conn.execute("DELETE FROM doc_nodes").rowcount == 1
+        conn.execute(vschema.expected_triggers()["ver_trg_docnode_del"])
+    assert vmove.mismatches(env.conn, ["law:A"], env.vec._table) == {"content_doc_node_pack": 1}
+
+
+def test_pack_checks_find_node_docs_in_every_space(env):
+    """노드 문서의 공간이 대상마다 달라도 모두 찾는다. 찾지 못하면 정상 이동을 거부하게 된다."""
+    note = law_item("note:B")
+    note["target"].update(space="evidence", node_type="TextUnit")
+    note["content"]["node_type"] = "TextUnit"
+    env.record(batch(law_item("law:A"), note))
+    assert env.scalar("SELECT count(DISTINCT space) FROM doc_nodes") == 2
+    assert vmove.mismatches(env.conn, ["law:A", "note:B"], env.vec._table) == {}
+
+
+def test_pack_checks_scope_both_ends_of_evidence(raw_env):
+    """근거의 어느 쪽을 고르든 한 번 센다. 다른 대상의 구성 행은 세지 않는다."""
+    env = raw_env
+    env.record(batch(law_item("law:A"), law_item("law:C")))
+    cite(env, "law:B", "law:A", edge=True)
+    with shared_write_unit(env.sql) as conn:
+        conn.execute("UPDATE logical_targets SET pack_id = ? WHERE logical_id = 'law:B'", (OTHER,))
+    full = env.violations()
+    assert full == {
+        "target_node_pack": 1, "target_doc_node_pack": 1, "content_node_pack": 1,
+        "content_doc_node_pack": 1, "content_source_pack": 1, "content_edge_pack": 1,
+        "source_vector_mismatch": 1, "evidence_pack": 1,
+    }
+    assert vmove.mismatches(env.conn, ["law:B"], env.vec._table) == full
+    assert vmove.mismatches(env.conn, ["law:A", "law:B"], env.vec._table) == full
+    assert vmove.mismatches(env.conn, ["law:A"], env.vec._table) == {"evidence_pack": 1}
+    assert vmove.mismatches(env.conn, ["law:C"], env.vec._table) == {}
+
+
+def test_pack_checks_read_the_pack_of_the_edge_end(raw_env):
+    """엣지 끝의 노드가 다른 팩이면, 그 엣지를 가진 대상의 검증이 센다."""
+    env = raw_env
+    env.record(batch(law_item("law:A")))
+    cite(env, "law:B", "law:A", edge=True)
+    with shared_write_unit(env.sql) as conn:
+        conn.execute("DROP TRIGGER ver_trg_node_own")
+        conn.execute("UPDATE graph_nodes SET properties = json_set(properties, '$.pack_id', ?) "
+                     "WHERE node_id = 'law:A'", (OTHER,))
+        conn.execute(vschema.expected_triggers()["ver_trg_node_own"])
+    assert env.violations() == {"target_node_pack": 1, "content_edge_pack": 1}
+    assert vmove.mismatches(env.conn, ["law:B"], env.vec._table) == {"content_edge_pack": 1}
+    assert vmove.mismatches(env.conn, ["law:A"], env.vec._table) == {"target_node_pack": 1}
+
+
 def test_wm05_targets_only_change_is_not_caught_by_triggers(env):
     """대조: 트리거는 logical_targets만 바뀐 상태를 막지 못한다. 그래서 확정 직전 검증이 필요하다."""
     law_with_history(env, "law:A")

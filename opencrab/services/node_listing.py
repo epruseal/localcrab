@@ -52,6 +52,13 @@ def _check_name(name: Any, what: str) -> None:
         raise ValueError(f"{what} must not start with '$'. order_by also takes {UPDATED_AT}")
 
 
+def checked_offset(offset: Any) -> int:
+    """``offset`` of a list tool, or ``ValueError`` with its rule."""
+    if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset < _INT64:
+        raise ValueError("offset must be an integer of at least 0 and less than 2**63")
+    return offset
+
+
 def parse_selection(where: Any, order_by: Any, direction: Any, offset: Any) -> NodeSelection:
     """The checked arguments, or ``ValueError`` with the rule that one of them breaks."""
     conditions = {} if where is None else where
@@ -72,9 +79,7 @@ def parse_selection(where: Any, order_by: Any, direction: Any, offset: Any) -> N
         _check_name(order_by, "order_by")
     if direction not in ("desc", "asc"):
         raise ValueError("direction must be 'desc' or 'asc'")
-    if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset < _INT64:
-        raise ValueError("offset must be an integer of at least 0 and less than 2**63")
-    return NodeSelection(dict(conditions), order_by, direction == "desc", offset)
+    return NodeSelection(dict(conditions), order_by, direction == "desc", checked_offset(offset))
 
 
 def _instant(text: str) -> datetime | None:

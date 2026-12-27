@@ -16,8 +16,11 @@ See docs/issue-642-source-fts-lookup.md for the decisions and the tests.
 
 from __future__ import annotations
 
+import contextlib
 import re
 import sqlite3
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +39,8 @@ FTS_DDL = (
     "source_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 0')"
 )
 INDEX_DDL = f"CREATE INDEX IF NOT EXISTS {INDEX} ON {CONTENT}(c0)"
+WORD_SEPARATOR = "\u318d"
+REFRESH_BATCH = 500
 
 _DECLARED_COLUMNS = ["source_id", "text"]
 _CONTENT_COLUMNS = ["id", "c0", "c1"]
@@ -43,6 +48,11 @@ _CONTENT_COLUMNS = ["id", "c0", "c1"]
 # The keyword search joins "doc_sources s ON s.source_id = f.source_id", and
 # FTS5 returns c0 for f.source_id. This condition makes the same comparison.
 ORPHAN_CONDITION = "NOT EXISTS (SELECT 1 FROM doc_sources AS s WHERE s.source_id = c.c0)"
+
+
+def index_text(text: str) -> str:
+    """Split words at U+318D in the SQLite source index and its queries only."""
+    return text.replace(WORD_SEPARATOR, " ")
 
 
 def layout_ok(conn: Any) -> bool:
@@ -166,12 +176,16 @@ def _rowid_occupied(conn: sqlite3.Connection, vocab: str, rowid: int, *, proven:
     ).fetchone() is not None
 
 
-def delete_protected(conn: sqlite3.Connection, source_id: str) -> None:
-    """대상의 모든 FTS 행을 지운 뒤 대상 rowid의 잔여를 거부한다."""
+def delete_protected(conn: sqlite3.Connection, source_id: str, *, only_rowid: int | None = None) -> None:
+    """대상의 FTS 행을 지운 뒤 잔여를 거부한다. 색인 갱신은 지정한 행만 지운다."""
     vocab = _protected_vocab(conn)
     rowids = [row[0] for row in conn.execute(
         f"SELECT id FROM main.{CONTENT} WHERE c0=?", (source_id,)
     )]
+    if only_rowid is not None:
+        if only_rowid not in rowids:
+            raise DerivedRowProtectionError("source FTS row does not belong to this source")
+        rowids = [only_rowid]
     if not rowids:
         return
     certificate = _certificate(conn, vocab)
@@ -213,7 +227,7 @@ def insert_protected(conn: sqlite3.Connection, source_id: str, text: str) -> Non
             raise DerivedRowProtectionError(f"source FTS rowid exhausted: {source_id!r}")
     conn.execute(
         f"INSERT INTO main.{FTS}(rowid, source_id, text) VALUES (?, ?, ?)",
-        (rowid, source_id, text),
+        (rowid, source_id, index_text(text)),
     )
     certificate.wrote(rowid, was_empty=True)
     _rowid_guard.save(conn, certificate)
@@ -272,18 +286,81 @@ def report_consistent(summary: dict[str, Any]) -> bool:
     )
 
 
+@contextlib.contextmanager
+def read_only(db_path: str) -> Iterator[sqlite3.Connection]:
+    """Open one read snapshot without the store bootstrap."""
+    with contextlib.closing(sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        yield conn
+
+
 def read_only_report(db_path: str) -> dict[str, Any]:
     """Report on a doc store file through a read-only connection.
 
     The connection opens the file with ``mode=ro``. It does not run the store
     bootstrap, so it does not create the lookup index.
     """
-    conn = sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True)
-    try:
-        conn.execute("BEGIN")
+    with read_only(db_path) as conn:
         return report(conn)
-    finally:
-        conn.close()
+
+
+_STALE = (f"FROM main.{CONTENT} c JOIN main.doc_sources s ON s.source_id = c.c0 "
+          "WHERE instr(c.c1, ?) > 0")
+
+
+def pending(conn: sqlite3.Connection) -> int:
+    """Count only rows that still have a source."""
+    return conn.execute("SELECT count(*) " + _STALE, (WORD_SEPARATOR,)).fetchone()[0]
+
+
+def refresh_batches(
+    snapshot: Callable[[], contextlib.AbstractContextManager[sqlite3.Connection]], pause: float,
+) -> Iterator[list[int]]:
+    """Scan by rowid outside write.lock. Close each snapshot before the write.
+
+    Rest for ``pause`` seconds after the write of a full batch. A writer that waits tries again each 0.1 s, so a
+    shorter rest gives it no turn.
+    """
+    with snapshot() as conn:
+        first, last = conn.execute(
+            f"SELECT (SELECT min(id) FROM {CONTENT}), (SELECT max(id) FROM {CONTENT})"
+        ).fetchone()
+    while first is not None and first <= last:
+        with snapshot() as conn:
+            ids = [r[0] for r in conn.execute(
+                f"SELECT c.id {_STALE} AND c.id BETWEEN ? AND ? ORDER BY c.id LIMIT ?",
+                (WORD_SEPARATOR, first, last, REFRESH_BATCH),
+            )]
+        if ids:
+            yield ids
+        if len(ids) < REFRESH_BATCH:
+            return
+        time.sleep(pause)
+        first = ids[-1] + 1
+
+
+def refresh_batch(conn: sqlite3.Connection, ids: list[int], *, protected: bool) -> int:
+    """Recheck each candidate and read the current source under BEGIN IMMEDIATE."""
+    from opencrab.stores import _source_change_log as changes
+
+    refreshed = []
+    for rowid in ids:
+        row = conn.execute(
+            f"SELECT s.source_id, s.text {_STALE} AND c.id = ?",
+            (WORD_SEPARATOR, rowid),
+        ).fetchone()
+        if row is None:
+            continue
+        source_id, text = row
+        if protected:
+            delete_protected(conn, source_id, only_rowid=rowid)
+            insert_protected(conn, source_id, text)
+        else:
+            conn.execute(f"DELETE FROM {FTS} WHERE rowid = ?", (rowid,))
+            conn.execute(f"INSERT INTO {FTS}(source_id, text) VALUES (?, ?)", (source_id, index_text(text)))
+        refreshed.append(source_id)
+    changes.record_refresh(conn, refreshed)
+    return len(refreshed)
 
 
 def prune_orphans(conn: sqlite3.Connection) -> dict[str, Any]:

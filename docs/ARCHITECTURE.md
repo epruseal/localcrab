@@ -280,7 +280,9 @@ ctx["hybrid"].invalidate_bm25_cache()  # → epoch를 올려 재빌드 후 atomi
 > 벡터·BM25·그래프에 더해 **키워드 레그**(`_fts_search`)를 추가한다 — doc store가
 > `supports_keyword` capability를 노출할 때만 `keyword_search(...)`를 호출(미지원 시 폴백).
 > `LocalSQLDocStore`는 `doc_sources` 본문을 SQLite **FTS5**(`doc_sources_fts`,
-> `unicode61` 한+영)로 색인한다. 원문을 다시 쓰거나 지울 때는 FTS5 content 표의 `source_id`
+> `unicode61` 한+영)로 색인한다. SQLite 원문 색인에 넣는 글과 이 색인에 물을 질문에서만 U+318D를 공백 한 칸으로 바꾼다(#1367).
+> 저장한 원문과 검색 결과의 글은 그대로이며, 옛 색인은 `opencrab packs source-fts-refresh --apply`로 고친다.
+> 원문을 다시 쓰거나 지울 때는 FTS5 content 표의 `source_id`
 > 색인(`idx_doc_sources_fts_source_id`)으로 FTS 행을 찾아 rowid로 지운다. 원문이 없는 FTS 행은
 > `opencrab packs source-fts-orphans`가 보고하고 `--apply`가 지운다(#642,
 > `docs/issue-642-source-fts-lookup.md`). 순위는 FTS5 bm25 식을 요청 팩 범위의 통계로
@@ -675,8 +677,7 @@ opencrab serve
 정본이다. 길이는 스토어가 저장한 `properties` 텍스트의 길이다.
 `OPENCRAB_BM25_MAX_NODE_CHARS`(기본 65536)는 노드마다 `_node_text`의 앞 글자 수만
 토큰화한다. 노드는 인덱스에서 빠지지 않는다. 평문이 그보다 긴 노드에서는 그 길이 뒤의
-단어를 BM25로 찾지 못한다. 벡터 경로와 그래프 경로는 바뀌지 않는다. 두 값이 0
-이하이면 해당 규칙을 끈다.
+단어를 BM25로 찾지 못한다. 각 설정은 0 이하이면 해당 규칙을 끈다.
 
 SQL 스토어는 이 선택을 `list_nodes_within_budget()` 한 질의로 수행한다. 이 질의는
 윈도 함수를 쓰므로 SQLite 3.25 이상이 필요하다. 질의가 실패하거나 스토어가 이
@@ -685,6 +686,20 @@ SQL 스토어는 이 선택을 `list_nodes_within_budget()` 한 질의로 수행
 한도를 올리기 전에 인덱스 빌드 시간을 측정해야 한다. `LocalSQLDocStore`로 전환하면
 `list_nodes(limit=N)` 호출 자체의 지연은 N에 무관하게 유지되지만, BM25 인덱스
 빌드(`BM25Index.build(nodes)`)는 여전히 노드 수에 비례한 CPU 비용이 발생한다.
+
+노드 BM25와 임베딩은 `_node_text`로 글을 만든다(#1172). 노드 id와 유형, `_TEXT_FIELDS`의 값,
+나머지 속성의 이름과 값을 차례로 잇는다. 객체인 `provenance`는 뺀다.
+지정 속성 밖에서는 문자열마다 앞 65,536자, 목록 50개, 객체 80개, 깊이 2까지 읽는다(속성 값은 깊이 0).
+파일로 적재한 중첩 객체는 JSON 글 하나로 저장하므로 문자열 상한을 따른다.
+
+지정 속성 밖의 문자열은 앞 1,200자를 제자리에 둔다. 나머지는 노드 글 끝에 짧은 순으로 붙인다.
+길이가 같으면 원래 순서를 지킨다. 경계에 걸친 낱말은 최대 64자 앞부터 다시 넣는다.
+노드 상한(기본 65,536자)을 넘으면 뒤에 붙인 나머지부터 BM25 색인에서 빠진다.
+
+임베딩은 BM25가 자르기 전의 글을 쓴다. SQLite와 PostgreSQL 모두 `EMBED_WINDOW_CHARS`
+(기본 9,000자)로 나누고 끝 창이 1,500자 미만이면 앞 창에 합친다. 창별 벡터를 평균한 뒤 정규화한다.
+기본 설정에서 한 창은 최대 10,499자다. 원격 모델의 토큰 한도를 넘으면 서버가 자르거나 거부할 수 있다.
+로컬 GGUF 폴백은 각 창을 토큰 수에 맞춰 다시 나눈다.
 
 ---
 
@@ -1276,7 +1291,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   가중치는 `query.py`의 `_EDGE_WEIGHTS`다. 그래프 확장이 이웃의 점수에도 쓰지만, 재정렬은 그 점수가 아니라 저장소가 준 차례를
   쓴다. 그래서 가중치가 이웃의 순위를 바꾸는 것은 재정렬을 끈(`use_rerank=false`) 질의뿐이다(#1221).
 - 그 노드와 이 질의의 다른 결과를 잇는 엣지가 더 있으면 그 수를 `more_edges`에 적는다. 그래프 확장이 만든 `graph_context`에도 적는다. 그래서
-  어느 결과도 보여 주지 않은 엣지가 있으면 두 끝의 결과가 모두 수로 알린다. 나머지는 `ontology_list_edges`로 읽는다.
+  어느 결과도 보여 주지 않은 엣지가 있으면 두 끝의 결과가 모두 수로 알린다. 나머지는 `ontology_list_edges`에 `node_id`를 주어 읽는다(#1340).
 - 칸은 그래프 확장의 것과 같다. `anchor_id`는 엣지의 다른 끝이고 `depth`는 1이다. 방향은 `edge_endpoints`에 있다.
 - 이미 있는 `graph_context`의 값은 바꾸지 않는다. 순위와 점수도 바뀌지 않는다. 재순위가 `graph_context`의 글을 읽으므로 그 앞에서 붙이면 안 된다.
 - `null`은 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 노드에 관계가 없다는 뜻이 아니다. 읽지 못했을 때는 `warnings`가 알린다.
@@ -1295,7 +1310,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - 노드의 공간이 `evidence`나 `resource`이면 싣지 않는다. 저장된 공간이 없으면 노드 유형의 공간으로 본다. 원문만 있는 결과와 개정본(`vrev:`)에도 싣지
   않는다. 자료만 있는 답은 이 칸 때문에 길어지지 않는다. 같은 id의 노드가 결과의 글과 다른 팩에 있으면(옛 자료) 그 노드의 관계도 싣지 않는다.
 - `name`은 두 끝 가운데 이 결과가 아닌 쪽의 이름이다. `ontology_impact`와 같은 규칙(`node_name`)이고, 이름이 없으면 `null`이다.
-- 관계가 더 있으면 `more_relations`가 `true`다. 그 노드의 이웃은 `ontology_impact`로, 팩의 모든 엣지는 `ontology_list_edges`로 읽는다.
+- 관계가 더 있으면 `more_relations`가 `true`다. 그 노드의 모든 관계는 `ontology_list_edges`에 `node_id`를 주어 읽는다(#1340).
   관계를 찾지 못했으면 두 칸이 모두 없다. 자기 자신으로 가는 엣지는 싣지도 세지도 않는다.
 - 그래프 확장과 같은 `find_neighbors`(한 홉, 양쪽 방향)로 읽는다. 팩 범위와 `spaces`의 검사도, 관계와 방향의 갈래마다 하나씩 도는 차례도 같다.
   `spaces`를 주면 그 밖의 상대는 나오지 않고, `more_relations`도 세지 않는다.

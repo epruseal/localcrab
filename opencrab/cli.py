@@ -2731,6 +2731,69 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
         raise SystemExit(3)
 
 
+@packs.command("source-fts-refresh")
+@click.option("--apply", "apply_changes", is_flag=True, help="Refresh the source index in batches.")
+def packs_source_fts_refresh(apply_changes: bool) -> None:
+    """Count SQLite source index rows that still join words at U+318D.
+
+    With --apply, release write.lock after each batch and rest, so other writers get it. Run again after an
+    interruption. A failed run also gives the count of the refreshed rows.
+    Exit 1 on refusal or write failure. Exit 3 for an unavailable index or a failed final check.
+    """
+    from opencrab.config import get_settings
+    from opencrab.locking import close_quietly, write_lock
+    from opencrab.observability.db_errors import log_safe_text
+    from opencrab.pack.audit_prune import PAUSE
+    from opencrab.stores import _source_fts_sqlite as sfts
+    from opencrab.stores._single_file import reject_single_root
+    from opencrab.stores.factory import make_doc_store
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    cfg = get_settings()
+    if not cfg.is_local:
+        raise click.ClickException("source-fts-refresh supports the local SQLite doc store only.")
+    with _pack_file(cfg, "doc_store.db", None) as (path, shared), contextlib.ExitStack() as stack:
+        def snapshot() -> contextlib.AbstractContextManager[sqlite3.Connection]:
+            return shared.read_transaction() if shared is not None else sfts.read_only(str(path))
+
+        refreshed = 0
+        try:
+            with snapshot() as conn:
+                if not sfts.layout_ok(conn):
+                    click.echo(json.dumps({"dry_run": not apply_changes, "error": "source FTS unavailable"}))
+                    raise SystemExit(3)
+                if not apply_changes:
+                    click.echo(json.dumps({"dry_run": True, "pending": sfts.pending(conn)}))
+                    return
+            docs = None
+            for ids in sfts.refresh_batches(snapshot, PAUSE):
+                with write_lock(cfg.local_data_dir, purpose="packs source-fts-refresh"):
+                    if shared is None:
+                        reject_single_root(cfg.local_data_dir)
+                    if docs is None:
+                        docs = (LocalSQLDocStore(str(path), create=False) if shared is None
+                                else make_doc_store(cfg, create=False))
+                        stack.callback(close_quietly, docs, "doc store")
+                        if not docs.supports_keyword:
+                            click.echo(json.dumps({"dry_run": False, "error": "source FTS unavailable"}))
+                            raise SystemExit(3)
+                    refreshed += docs.refresh_source_fts(ids)
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 -- the earlier batches are committed
+            failure = {"error": log_safe_text(exc) or type(exc).__name__}
+            click.echo(json.dumps({"dry_run": not apply_changes, **({"refreshed": refreshed} if apply_changes else {}), **failure}))
+            raise SystemExit(1) from exc
+
+        out: dict[str, Any] = {"dry_run": False, "refreshed": refreshed, "after": {}}
+        try:
+            with snapshot() as conn:
+                out.update(pending=sfts.pending(conn), after=sfts.report(conn))
+        except Exception as exc:
+            err_console.print("The final source index check failed.", _console_error_text(exc, "red"))
+        click.echo(json.dumps(out))
+        if out.get("pending") != 0 or not sfts.report_consistent(out["after"]):
+            raise SystemExit(3)
+
+
 @packs.command("incoming-edge-index")
 @click.option("--drop", is_flag=True, help="색인을 지운다. 없으면 만든다.")
 @click.option("--apply", "apply_changes", is_flag=True, help="실행한다. 없으면 지금 상태만 낸다.")

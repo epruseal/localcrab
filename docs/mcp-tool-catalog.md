@@ -136,7 +136,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 | 도구 | 상한 | 순서 | 더 있을 때 |
 |---|---|---|---|
 | `ontology_list_nodes` | `limit`(기본 100) | 노드 id. `order_by`를 주면 아래 절의 순서 | `total`이 전체 수다 |
-| `ontology_list_edges` | `limit`(기본 200) | 출발 id, 관계, 도착 id | `truncated: true`. `total`은 돌려준 수다 |
+| `ontology_list_edges` | `limit`(기본 200) | 출발 id, 관계, 도착 id | `truncated: true`. `total`은 돌려준 수다. `offset`으로 이어 읽는다 |
 | `content_pack_list` | `limit`(기본은 `query`를 주면 10, 아니면 없음) | `query`를 주면 점수, 아니면 노드 수. 같으면 팩 id | `truncated: true`. `total`은 돌려준 수다 |
 | `ontology_query` | `limit`(기본 10). 재순위를 하면 80 | 점수 | 더 큰 `limit`으로 80건이 차면 `warnings`가 알린다(#1148) |
 | `ontology_impact` | `affected_nodes` 20개 | 두 방향과 여러 관계를 번갈아(#937) | `affected_nodes_truncated: true` |
@@ -147,7 +147,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - `ontology_query`는 팩 고르기의 경고(읽을 수 없거나 없는 팩, 빈 계열 등)를 최상위 `warnings`에 싣는다(#1299). `include_pack_provenance`가 `false`여도 남는다. `pack_filter.warnings`에도 그대로 있다.
 - `ontology_query`의 `offset`은 처음 `limit`개로 된 창 안의 위치다. `limit` 이상이면 맞는 결과가 더 있어도 0건이고 `warnings`가 알린다. `limit`을 키워야만 더 볼 수 있다. REST와 CLI도 같다(#1148).
 - `ontology_query`의 결과에서 `graph_context`가 `null`이면 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 관계가 없다는 뜻이 아니다. 엣지가 더 있으면 `more_edges`가 그 수다(#1151).
-- `ontology_query`의 결과가 자료(`evidence`, `resource`)가 아닌 노드이면 `relations`에 그 노드의 직접 관계가 5개까지 있다. `name`은 상대의 이름이다. 같은 상대와 관계가 여럿이면 저마다 센다. `more_relations`가 `true`이면 더 있다. 그 노드의 이웃은 `ontology_impact`로 더 읽는다(#1151).
+- `ontology_query`의 결과가 자료(`evidence`, `resource`)가 아닌 노드이면 `relations`에 그 노드의 직접 관계가 5개까지 있다. `name`은 상대의 이름이다. 같은 상대와 관계가 여럿이면 저마다 센다. `more_relations`가 `true`이면 더 있다. 모두 읽으려면 `ontology_list_edges`에 `node_id`를 준다(#1151, #1340).
 - `ontology_query`의 `warnings`에 `question: no returned result contains 제99조의5`가 있으면 질문한 조문이나 별표가 돌려준 결과에 없다는 뜻이다. `온실관리법 제9조`처럼 법령 이름까지 적혀 있으면 그 번호가 다른 이름의 법령에만 있다는 뜻이다(줄인 이름으로 물었으면 정식 이름의 그 조문이 맞을 수 있으니 결과의 법령 이름을 확인한다). `QX1400R` 같은 품번이면 다른 품번의 값만 나온 것이다(#1302). 옆 조문이나 다른 품번을 근거로 답하지 말고 다시 찾거나 없다고 알린다(#664). 결과의 `relevance`는 재정렬 서버가 준 관련도이고 서버가 있을 때만 있다(#663, `docs/issue-663-rerank.md`).
 - 질문은 같은 언어로 적힌 글을 가장 잘 찾는다. 서버는 질문을 번역하지 않고, 다른 언어의 글을 놓쳐도 경고가 없다. 답이 다른 언어의 글에 있을 수 있으면 `ontology_query`를 그 언어로 한 번 더 부른다(#1324).
 - `ontology_query`에 `spaces`를 주면 관계 탐색도 그 공간 안에서만 한다(#52). 두 공간 사이의 관계가 필요하면 둘을 함께 준다.
@@ -158,6 +158,12 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   노드의 팩에 속한다. 그래서 다른 팩의 노드로 가는 엣지도 나온다. 두 끝의 팩은 `source_props`와 `target_props`의
   `pack_id`로 안다. 다른 팩이 이 팩의 노드로 이은 엣지는 그 팩의 목록에 있다. 두 끝과 엣지의 팩 가운데 하나라도 읽을
   수 없으면 엣지는 나오지 않고, 그런 엣지가 있다는 것도 알리지 않는다. `pack_family`도 같다.
+- `ontology_list_edges`에 `node_id`를 주면 그 노드에서 나가거나 들어오는 엣지를 모두 준다(#1340). 자기 자신으로 가는 엣지는
+  한 번 나온다. 팩을 함께 주면 둘 다 맞는 것이다. 두 끝의 `source_props`와 `target_props`에는 `id`, `name`, `space`, `pack_id`만
+  있다. 나머지 속성은 `ontology_get_node`로 읽는다. `name`은 이름이 없으면 `null`이다. 엣지의 속성은 모두 있다. 없는 노드, 읽을 수
+  없는 노드, 관계가 없는 노드는 같은 빈 목록이다. 물은 id는 `node_id_filter`에 있다.
+- `ontology_list_edges`를 이어 읽을 때는 `offset`에 `limit`을 더한다. `total`을 더하면 해독하지 못해 뺀 행만큼 겹친다. `offset`은
+  조건에 맞는 행을 읽으며 세므로 뒤쪽일수록 느리다. `node_id`를 주면 쪽마다 그 노드의 엣지를 모두 읽으므로 비슷하다. 쪽 사이에 엣지를 쓰거나 지우면 겹치거나 빠질 수 있다.
 - `ontology_list_edges`는 속성을 해독하지 못한 행을 빼기 전에 잘림을 정한다. 그래서 `total`이 `limit`보다 작아도
   `truncated`가 있을 수 있다. 뺀 수는 `property_decode_error_count`다.
 - `ontology_impact`와 `ontology_lever_simulate`는 그래프를 읽지 못하면 `graph_error`를 넣는다. 이때 빈
@@ -222,7 +228,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   팩의 노드에는 없다(#1155). 전에 적재한 노드에는 0이 저장되어 있을 수 있다. 이웃이 없다는 뜻이 아니므로 읽기
   응답은 0을 내지 않는다. `where`와 `order_by`는 저장된 값을 본다. 그래서 `{"degree": 0}`은 이런 노드를 고르고,
   정렬은 0의 자리에 놓는다. `ontology_query`는 그래프로 닿은 결과의 `metadata`에만 노드의 속성을 싣는다. 벡터나 색인이
-  찾은 결과에는 이 값이 없다. 이웃을 보려면 `ontology_impact`나 `ontology_list_edges`를 쓴다.
+  찾은 결과에는 이 값이 없다. 이웃을 보려면 `ontology_impact`나 `ontology_list_edges`(`node_id`)를 쓴다.
 - **시각 속성.** 문자열로 견준다. 그래서 한 형식(예: UTC의 ISO 8601)으로 적힌 속성만 시간 순서가 된다.
   `2024. 3. 5.`처럼 자릿수를 채우지 않은 날짜는 시간 순서가 아니다.
 - **`$updated_at`.** 이 저장소가 그 노드의 문서를 마지막으로 쓴 시각이다. 기록의 시각이 아니다. 노드를 다시 쓰면
