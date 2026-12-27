@@ -83,6 +83,7 @@ class TestBm25WorkerNormal:
         doc_store = MagicMock()
         doc_store.available = True
         doc_store.list_nodes = MagicMock(return_value=[_node("a"), _node("b")])
+        doc_store.get_node_docs.return_value = {("claim", key): _node(key) for key in ("a", "b")}
         doc_store.bm25_fingerprint = MagicMock(return_value=(2, ""))
         hybrid = _hybrid_with_doc_store(doc_store)
         try:

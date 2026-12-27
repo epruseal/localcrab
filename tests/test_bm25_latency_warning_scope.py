@@ -1,29 +1,7 @@
-"""#827: the latency warning does not depend on packs outside the search scope.
-
-Design: docs/issue-827-bm25-latency-warning-scope.md. The budgets are forced to end,
-so every search is over its budget. The same caller's same query must get the same
-results, scores, order and warnings whether or not another user's private pack
-exists.
-
-The private pack holds out-of-scope data for two separate causes:
-
-- ``HIDDEN`` occurs only in the private pack. ``BASE`` is common with and without
-  the private pack. Before #827 the warning for ``BASE HIDDEN`` counted ``HIDDEN``
-  as an indexed query term: only the denominator differed ("1 of 2" against
-  "1 of 1").
-- Many documents with ``LOCAL`` make that term common in the whole index while it
-  is rare in the scope. Before #827 this added a latency warning that the store
-  without the private pack did not give.
-
-Each comparison runs twice. The first one drops an elapsed time from the text, so
-on the old text it fails for the scope reason only. The second one compares the
-text as it is: the elapsed time changed the response size that the response
-budget cuts. The new text has no elapsed time, so the first step does not touch it.
-"""
+"""범위 밖 팩은 예산을 넘긴 검색의 결과와 경고를 바꾸지 않는다(#827, #1318)."""
 
 from __future__ import annotations
 
-import re
 import sqlite3
 
 import pytest
@@ -44,8 +22,6 @@ IN_SCOPE = ["pa", "pb"]
 SECRET = "secret-x"
 QUESTIONS = [f"{BASE} {HIDDEN}", LOCAL, f"{LOCAL} {HIDDEN}", HIDDEN, BASE]
 SCOPES = [IN_SCOPE, ["pa"]]
-SLOW = "BM25 latency over budget: the search took longer than -1 ms"
-_ELAPSED = re.compile(r"^(BM25 latency over budget: )-?\d+( ms)")
 
 
 @pytest.fixture(autouse=True)
@@ -69,15 +45,6 @@ def _fill(store, *, secret: bool) -> None:
     assert store.node_bm25_sync_pending() == 0
 
 
-def _without_elapsed(warnings: list[str]) -> list[str]:
-    return [_ELAPSED.sub(r"\1N\2", w) for w in warnings]
-
-
-def _same_warnings(got: list[str], want: list[str], case) -> None:
-    assert _without_elapsed(got) == _without_elapsed(want), case
-    assert got == want, case
-
-
 def _latency(warnings: list[str]) -> list[str]:
     return [w for w in warnings if w.startswith("BM25 latency over budget")]
 
@@ -98,9 +65,7 @@ def test_the_db_search_warning_ignores_an_out_of_scope_pack(twins, q):
         want, want_w = without.node_bm25_search(q, pack_ids=scope, spaces=None, limit=10)
         case = (q, scope)
         assert _shape(got) == _shape(want), case
-        _same_warnings(got_w, want_w, case)
-        # Every search is over the forced budget, so each one warns once.
-        assert got_w == [SLOW], case
+        assert got_w == want_w == [], case
 
 
 @pytest.mark.parametrize("q", QUESTIONS)
@@ -117,8 +82,8 @@ def test_hybrid_query_warnings_ignore_an_out_of_scope_pack(twins, monkeypatch, q
                 case = (q, scope, rerank)
                 assert [r.to_dict() for r in got.results] == \
                     [r.to_dict() for r in want.results], case
-                _same_warnings(got.warnings, want.warnings, case)
-                assert _latency(got.warnings) == [SLOW], case
+                assert got.warnings == want.warnings, case
+                assert _latency(got.warnings) == [], case
     finally:
         hq_with.shutdown_bm25()
         hq_without.shutdown_bm25()
@@ -200,8 +165,8 @@ def test_mcp_query_warnings_ignore_an_out_of_scope_pack(worlds, monkeypatch):
             case = (q, kwargs)
             try:
                 assert got["results"] == want["results"], case
-                _same_warnings(got.get("warnings") or [], want.get("warnings") or [], case)
-                assert _latency(got.get("warnings") or []) == [SLOW], case
+                assert got.get("warnings") == want.get("warnings"), case
+                assert _latency(got.get("warnings") or []) == [], case
                 assert _pack_filter(got) == _pack_filter(want), case
             except AssertionError as exc:
                 failures.append(str(exc).splitlines()[0])

@@ -124,21 +124,6 @@ def _pg_data_dir_check_off():
 
 
 @pytest.fixture(scope="session", autouse=True)
-def bm25_leg_budget():
-    """검색이 오래 걸렸다는 경고를 끄고, 제품의 상한(ms)을 돌려준다(이슈 #1188).
-
-    이 경고는 벽시계만 따른다. 실행기가 다른 일에 밀리면 응답을 견주는 시험이 드물게 갈렸다.
-    경고 자체를 보는 시험은 상한을 스스로 정한다. 하위 프로세스에는 닿지 않는다.
-    """
-    from opencrab.stores import _node_bm25_sqlite
-
-    with pytest.MonkeyPatch.context() as patch:
-        budget = _node_bm25_sqlite.LEG_BUDGET_MS
-        patch.setattr(_node_bm25_sqlite, "LEG_BUDGET_MS", 1e9)
-        yield budget
-
-
-@pytest.fixture(scope="session", autouse=True)
 def _no_second_embedding_server():
     """답이 늦어서 다음 임베딩 서버에도 묻는 일이 없게 한다(#1254).
 
