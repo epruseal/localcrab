@@ -10,6 +10,9 @@
 검증 없이 게시하므로 운영에서는 ``--verify``를 함께 준다. 중단되면 ``.partial``이 남는다.
 다음 실행은 그것을 거부한다. 중단된 산출물은 보존하고 새 경로에서 다시 실행한다.
 
+계획에서 graph.db의 복합 키와 알 수 없는 그래프 형식을 거부한다. 복합 키는 먼저
+``scripts/migrate_graph_identity.py``로 옮긴다. 이미 합친 파일은 docs/migrations.md 5절을 따른다.
+
 WAL 모드 원본을 읽기 전용으로 열어도 SQLite가 원본 옆에 빈 ``-wal``과 ``-shm`` 곁파일을
 만들 수 있다. 원본 데이터는 바뀌지 않는다. ``--immutable-source``를 주면 곁파일도 만들지
 않지만 WAL이 남은 원본에서는 오래된 내용을 읽으므로 WAL이 없는 정지된 스냅숏에만 쓴다.
@@ -924,10 +927,28 @@ def _module_of(sql: str) -> str | None:
     return match.group(1).lower() if match else None
 
 
+def check_graph_schema(conn: sqlite3.Connection) -> None:
+    """단일 파일은 그래프 이관 도구로 고칠 수 없다. 빈 DB는 그대로 받는다."""
+    from opencrab.stores.local_graph_store import LocalGraphStore
+
+    problems: list[str] = []
+    state = LocalGraphStore._classify_schema(conn, problems=problems)
+    if state == "legacy":
+        raise MergeError("graph.db uses the old (node_type, node_id) key. "
+                         "Run scripts/migrate_graph_identity.py first (docs/migrations.md section 2).")
+    if state not in ("fresh", "target"):
+        raise MergeError("graph.db has an unknown graph schema. " + " ".join(problems))
+
+
 def inspect_source(path: Path, *, immutable: bool,
                    source_fds: dict[str, int] | None = None,
                    work: _PublicationWork | None = None) -> dict[str, Any]:
     """원본 하나의 객체 목록을 분류한다. 읽기 전용 연결만 연다."""
+    if path.name == "graph.db" and not immutable and source_fds is None:
+        # 닫힌 WAL 모드 원본에 곁파일을 남기지 않는다. 저널이나 WAL이 있으면 평소처럼 mode=ro로 읽는다.
+        from opencrab.stores._legacy_data import has_sqlite_journal
+
+        immutable = not has_sqlite_journal(path.resolve())
     conn = _connect(path, mode="ro", immutable=immutable, source_fds=source_fds, work=work)
     try:
         rows = conn.execute(
@@ -935,6 +956,8 @@ def inspect_source(path: Path, *, immutable: bool,
         ).fetchall()
         if any(typ == "table" and name == "pack_delete_operations" for typ, name, _tbl, _sql in rows):
             raise MergeError("single SQLite source requires authorized access")
+        if path.name == "graph.db":
+            check_graph_schema(conn)
         page_size = conn.execute("PRAGMA page_size").fetchone()[0]
         page_count = conn.execute("PRAGMA page_count").fetchone()[0]
         freelist = conn.execute("PRAGMA freelist_count").fetchone()[0]

@@ -23,6 +23,8 @@ import pytest
 import sqlite_vec
 
 from opencrab.stores import single_merge as merge_mod
+from opencrab.stores._sql_dialect import SQLITE
+from opencrab.stores._sql_graph_base import GRAPH_STORE_SCHEMA
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._document_indexes import NAMES, drop_document_indexes, present
 
@@ -140,7 +142,6 @@ def _conn(path: Path) -> sqlite3.Connection:
 
 
 _REQUIRED_BY_FILE = {
-    "graph.db": ("graph_edges",),
     "doc_store.db": ("doc_nodes", "audit_log"),
     "opencrab.db": ("ontology_nodes", "ontology_edges", "impact_records", "lever_simulations",
                     "rebac_policies", "users", "api_tokens"),
@@ -158,10 +159,10 @@ def source_dir(tmp_path):
     d = tmp_path / "src"
     d.mkdir()
     g = _conn(d / "graph.db")
-    g.execute("CREATE TABLE graph_nodes (node_id TEXT PRIMARY KEY, props TEXT)")
-    g.execute("CREATE INDEX idx_nodes_props ON graph_nodes(props)")
-    g.executemany("INSERT INTO graph_nodes VALUES (?, ?)", [(f"n{i}", f"p{i % 3}") for i in range(30)])
-    _add_required_tables(g, "graph.db")
+    for ddl in SQLITE.render_ddl(GRAPH_STORE_SCHEMA):
+        g.execute(ddl)
+    g.executemany("INSERT INTO graph_nodes(node_type, node_id, space_id) VALUES ('Entity', ?, ?)",
+                  [(f"n{i}", f"p{i % 3}") for i in range(30)])
     g.commit()
     g.execute("ANALYZE")  # 실제 스냅숏에 sqlite_stat1이 있었다: 예약 이름이라 DDL로 만들 수 없다
     g.close()
@@ -207,6 +208,54 @@ def test_plan_only_creates_no_output_file(source_dir, tmp_path, capsys):
     assert not out.with_name("merged.db.partial").exists()
     plan = json.loads(capsys.readouterr().out)
     assert plan["collisions"] == []
+
+
+def test_merge_accepts_an_empty_graph_file(source_dir, tmp_path):
+    (source_dir / "graph.db").write_bytes(b"")
+    out = tmp_path / "merged.db"
+    assert merge_mod.main(["--source-dir", str(source_dir), "--out", str(out),
+                           "--apply", "--verify", "--min-free-gib", "0"]) == 0
+    assert out.is_file()
+
+
+def test_merge_rechecks_the_graph_before_creating_a_partial_file(source_dir, tmp_path):
+    files = list(merge_mod.FILES)
+    plan = merge_mod.plan(source_dir, files, immutable=False)
+    with contextlib.closing(sqlite3.connect(source_dir / "graph.db")) as conn:
+        conn.execute("DROP INDEX idx_nodes_pack")
+    out = tmp_path / "merged.db"
+    with pytest.raises(merge_mod.MergeError, match="indexes"):
+        merge_mod.merge(source_dir, out, files, plan, immutable=False, cache_kib=4096, min_free_gib=0, log=lambda _: None)
+    assert not out.exists() and not (tmp_path / "merged.db.partial").exists()
+
+
+def test_graph_check_uses_the_merge_wal_policy(source_dir):
+    """색인을 지운 기록은 WAL에만 있다. 불변 사본으로 열면 본체의 색인이 보인다."""
+    path = source_dir / "graph.db"
+    with contextlib.closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("DROP INDEX idx_nodes_pack")
+        # SQLite가 첫 읽기에서 -shm에 남기는 표시까지 기존 읽기와 대조한다.
+        with contextlib.closing(merge_mod._connect(path, mode="ro")) as reader:
+            reader.execute("SELECT name FROM sqlite_master").fetchall()
+        before = _source_tree(source_dir)
+        merge_mod.inspect_source(path, immutable=True)
+        with pytest.raises(merge_mod.MergeError, match="indexes"):
+            merge_mod.inspect_source(path, immutable=False)
+        assert _source_tree(source_dir) == before
+
+
+def test_publication_refuses_a_legacy_graph_before_staging(source_dir, tmp_path, capsys):
+    from tests.issue80_migration import FixtureHandle
+
+    with FixtureHandle.create() as fixture:
+        shutil.copyfile(fixture.create_legacy(), source_dir / "graph.db")
+    ctx = _ready_setup(source_dir, tmp_path)
+    before = _source_tree(source_dir)
+    assert merge_mod.main(ctx.args) == 2
+    assert "scripts/migrate_graph_identity.py" in capsys.readouterr().err
+    assert not any(path.exists() for path in (ctx.root, ctx.staging, ctx.intent, ctx.intent_tmp, ctx.lock_root))
+    assert _source_tree(source_dir) == before
 
 
 @pytest.mark.parametrize("name", ["single_file_metadata", "pack_delete_active"])
@@ -2569,7 +2618,7 @@ def test_merge_copies_every_table_and_queries_agree(source_dir, tmp_path):
     assert merged.execute("SELECT count(*) FROM seq_t").fetchone()[0] == 36
     # 삭제된 행 때문에 시퀀스가 행 수보다 크다. 병합이 원본의 시퀀스를 유지해야 새 id가 겹치지 않는다.
     assert merged.execute("SELECT seq FROM sqlite_sequence WHERE name='seq_t'").fetchone()[0] == 41
-    assert merged.execute("SELECT 1 FROM sqlite_master WHERE name='idx_nodes_props'").fetchone()
+    assert merged.execute("SELECT 1 FROM sqlite_master WHERE name='idx_nodes_space'").fetchone()
     src_g = _conn(source_dir / "graph.db")
     stat = "SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx"
     assert merged.execute(stat).fetchall() == src_g.execute(stat).fetchall() != []
@@ -4651,7 +4700,7 @@ def _ready_setup(source_dir, tmp_path):
 
 
 _REQUIRED_CASES = [(name, table) for name, tables in _REQUIRED_BY_FILE.items() for table in tables] + [
-    ("graph.db", "graph_nodes"), ("doc_store.db", "doc_sources"), ("opencrab.db", "packs")]
+    ("graph.db", "graph_nodes"), ("graph.db", "graph_edges"), ("doc_store.db", "doc_sources"), ("opencrab.db", "packs")]
 
 
 def test_required_cases_cover_the_list():
@@ -4670,7 +4719,10 @@ def test_publication_refuses_a_source_without_a_required_table(source_dir, tmp_p
     before = _source_tree(ctx.src)
     assert merge_mod.main(args) == 2
     err = capsys.readouterr().err
-    assert f"source files lost required tables: {table};" in err
+    if name == "graph.db":
+        assert f"Missing table: {table}." in err
+    else:
+        assert f"source files lost required tables: {table};" in err
     assert not any(os.path.lexists(path) for path in (ctx.root, ctx.staging, ctx.intent, ctx.intent_tmp,
                                                       ctx.lock_root))
     assert _source_tree(ctx.src) == before
@@ -4681,6 +4733,17 @@ def test_publication_names_every_missing_table_of_an_empty_file(source_dir, tmp_
     with contextlib.closing(sqlite3.connect(source_dir / "graph.db")) as conn, conn:
         # 같은 이름의 뷰는 표가 아니다. 새 파일의 페이지 크기는 다른 원본과 같다.
         conn.execute("CREATE VIEW graph_nodes AS SELECT 1 AS node_id")
+    ctx = _ready_setup(source_dir, tmp_path)
+    assert merge_mod.main(ctx.args) == 2
+    assert "missing tables: graph_nodes, graph_edges." in capsys.readouterr().err
+    assert not ctx.root.exists() and not ctx.staging.exists()
+
+
+def test_publication_refuses_a_graph_file_without_both_tables(source_dir, tmp_path, capsys):
+    """두 표가 함께 없으면 그래프 확인은 빈 파일로 본다. 게시는 표의 유실로 거부한다."""
+    with contextlib.closing(sqlite3.connect(source_dir / "graph.db")) as conn, conn:
+        conn.execute("DROP TABLE graph_nodes")
+        conn.execute("DROP TABLE graph_edges")
     ctx = _ready_setup(source_dir, tmp_path)
     assert merge_mod.main(ctx.args) == 2
     assert "source files lost required tables: graph_nodes, graph_edges;" in capsys.readouterr().err
@@ -5330,7 +5393,7 @@ def _variant_hook(ctx, variant, monkeypatch=None):
         "verify-metadata-rows": lambda: rewrite_db(_SECOND_METADATA_ROW),
         "metadata-two-rows": lambda: rewrite_db(_SECOND_METADATA_ROW),
         "metadata-zero-rows": lambda: rewrite_db("DELETE FROM single_file_metadata"),
-        "verify-tables": lambda: rewrite_db("INSERT INTO graph_nodes VALUES ('extra-node', 'p')"),
+        "verify-tables": lambda: rewrite_db("INSERT INTO graph_nodes(node_type, node_id) VALUES ('Entity', 'extra-node')"),
         "verify-billing": billing, "verify-identity": identity, "verify-source-changed": source_changed,
         "fifo-manifest": fifo_manifest, "symlink-marker": symlink_marker, "symlink-lifetime-lock": symlink_lock,
         "verify-vec-load": vec_load,

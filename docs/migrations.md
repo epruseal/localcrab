@@ -105,7 +105,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 | 다섯 파일과 sqlite-vec | 하드 링크를 지원하는 파일 시스템에서 [25절](#25-있는-폴더를-그-자리에서-단일-파일로)의 `opencrab storage import`로 확인하고 `opencrab storage import --apply`로 합친다. 하드 링크를 쓸 수 없으면 먼저 지원하는 곳에 백업을 복원한다 | `opencrab storage import --undo`로 확인하고 `opencrab storage import --undo --apply`로 옛 파일을 되돌린다 |
 | `STORAGE_MODE=sqlite`, `VECTOR_BACKEND=pgvector` | 새 PostgreSQL을 가리키도록 `POSTGRES_URL`을 바꾼다. `python scripts/migrate_sqlite_to_pg.py --only sql --dry-run`으로 확인하고 `--dry-run`을 `--verify`로 바꿔 등록부를 복사한다. [7절](#그래프는-옮기지-않고-팩을-다시-적재한다)에 따라 팩 원본에서 그래프, 문서와 벡터를 다시 만든다. 원본이 없는 자료는 이 방법으로 옮길 수 없다 | 원래 `POSTGRES_URL`과 데이터 폴더를 복원하고 `STORAGE_MODE=sqlite VECTOR_BACKEND=pgvector opencrab status`로 확인한다 |
 | `STORAGE_MODE=pg`, `VECTOR_BACKEND=sqlite-vec` | `LOCAL_DATA_DIR`에 `VECTOR_DB_FILE`이 있으면 아래 명령으로 벡터만 복사한다. 다른 DB 파일은 필요 없다. 벡터를 쓴 적이 없으면 `VECTOR_BACKEND=pgvector`로 바꾼다. 있던 파일이 없어졌으면 백업부터 확인한다 | 같은 폴더에서 `VECTOR_BACKEND=sqlite-vec`로 되돌리고 `opencrab status`로 확인한다 |
-| 노드 키가 `(node_type, node_id)`인 SQLite 또는 PostgreSQL 그래프 | 3.0.0에서 읽기도 끝난다. 아래 그래프 이관을 다른 이관보다 먼저 한다. 이관 스크립트는 3.0.0에도 남는다 | 역변환 명령은 없다. 아래 절차로 백업을 복원한다 |
+| 노드 키가 `(node_type, node_id)`인 SQLite 또는 PostgreSQL 그래프 | 3.0.0에서 읽기도 끝난다. 이미 단일 파일이면 [5절](#이미-합친-단일-파일에-복합-키-그래프가-있을-때)을 따른다. 그 밖에는 아래 그래프 이관을 다른 이관보다 먼저 한다. 이관 스크립트는 3.0.0에도 남는다 | 역변환 명령은 없다. 아래 절차로 백업을 복원한다 |
 
 #### PostgreSQL에 벡터만 추가하기
 
@@ -210,6 +210,8 @@ opencrab --version
 
 ## 5. 다섯 파일에서 단일 파일로
 
+`scripts/merge_sqlite_stores.py`와 `opencrab storage import`는 합치기 전에 `graph.db`를 확인한다. 노드 키가 `(node_type, node_id)`이면 [복합 키 그래프 이관](#복합-키-그래프-이관)을 먼저 한다. 그래프 형식을 알 수 없으면 안내에 나온 표, 키나 색인을 백업과 대조하고 원본을 복구한다.
+
 운영 데이터 디렉터리를 root 하나로 바꾼다. 멈춘 동안 같은 폴더에서 바꿔도 되면 [25절](#25-있는-폴더를-그-자리에서-단일-파일로)의 명령이 더 짧다. 실행표 전체는 `docs/issue-671-single-db-conversion.md` 8.9절에 있다. 아래는 이 색인의 틀에 맞춘 요약이다.
 
 - 사전 조건: 서비스 매니저로 모든 쓰기 주체를 멈출 수 있다. 데이터 디렉터리와 그 부모가 같은 파일시스템이고 마운트 지점이 아니다. 디스크 여유가 다섯 DB 크기 합의 5.3배에 30 GiB를 더한 값 이상이다. 독립 검증 PASS와 사본 시험 PASS 두 파일이 있다(8.8절). 병합이 쓰는 임시 디렉터리가 tmpfs가 아니다. 전환 전에 운영 데이터의 일관된 사본으로 같은 표를 끝까지 한 번 돌려 사본 시험 PASS를 만든다.
@@ -219,6 +221,15 @@ opencrab --version
 - 검증: 3단계 `--verify` 출력의 행 수 일치와 FTS, 벡터 조회 일치, 4단계 `authorize applied` 줄의 해시가 PASS 해시와 같음, 6단계 임시 인스턴스의 `RESULT: PASS`, 9단계 개방 직후 `RESULT: PASS`.
 - 원본 표: 옮길 DB에 원본 표가 없으면 단일 파일을 여는 코드가 표 이름을 알리고 거부한다(#954, `docs/issue-671-single-db-conversion.md` 7.1절). 게시 도구도 계획과 `--apply`에서 늘 있어야 하는 표를 확인하고, 빠졌으면 산출물을 만들기 전에 표 이름을 알리고 rc 2로 끝난다(#963). 원본을 고친 뒤 다시 게시한다.
 - 롤백: 쓰기 개방 전에는 8.9절의 갈래 B로 이름을 되돌린다. 쓰기 개방 뒤에는 갈래 D로 롤백 지점 세트(`python -m opencrab.stores.single_restore`)나 다섯 파일 복귀를 고른다. 개방 뒤의 쓰기는 다섯 파일 복귀에서 사라진다.
+
+### 이미 합친 단일 파일에 복합 키 그래프가 있을 때
+
+2.1.0에서 서버를 시작하거나 `opencrab status`를 실행하면 복합 키 그래프의 지원 종료를 한 번 알린다. `scripts/migrate_graph_identity.py`는 단일 파일을 받지 않는다. 서비스를 멈추고 기존 폴더와 설정을 백업한다. `SINGLE_SQLITE_FILE`을 해제하고 하드 링크를 지원하는 파일 시스템에 새 폴더를 준비한다.
+
+- 옛 다섯 파일이 있으면 같은 시점의 다섯 파일을 새 폴더에 복원한다. `LOCAL_DATA_DIR`을 새 폴더로 바꾼다. [2절](#복합-키-그래프-이관)에 따라 `python scripts/migrate_graph_identity.py --backend sqlite --plan-out graph.plan`으로 계획을 만든다. 계획을 확인하고 같은 절의 `--apply` 명령을 실행한다. [25절](#25-있는-폴더를-그-자리에서-단일-파일로)에 따라 `opencrab storage import`로 확인하고 `opencrab storage import --apply`로 다시 합친다. 옛 파일을 보관한 뒤에 쓴 내용은 따로 옮긴다.
+- 옛 다섯 파일이 없으면 `LOCAL_DATA_DIR`을 빈 새 폴더로 바꾼다. [23절](#23-새-설치의-단일-파일)에 따라 임베딩을 준비하고 `opencrab init`을 실행한다. 처음 쓴 적재 방법으로 원본을 다시 넣는다. 예를 들어 글 파일은 `opencrab ingest note.txt`로 넣는다. 새 설치는 기존 사용자와 토큰을 복원하지 않는다. 원본이 없는 자료는 다시 만들 수 없다.
+
+새 폴더에서 `opencrab status`로 연결 상태와 예고가 사라졌는지 확인한다. 노드, 엣지와 검색 결과를 대조한 뒤 서비스가 새 폴더를 쓰게 한다. 빠진 자료가 있으면 기존 폴더와 설정을 보존하고 2.x에서 확인한다.
 
 ## 6. Chroma에서 sqlite-vec로
 
@@ -401,7 +412,7 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 
 | 스크립트 | 용도 | 단일 파일 |
 |---|---|---|
-| `scripts/migrate_graph_identity.py` | SQL 그래프를 전역 노드 식별 방식으로 계획하고 적용한다 | 거부한다. 새 설치와 `storage import`는 새 형식의 그래프만 만든다. 옛 형식의 그래프는 병합하기 전에 다섯 파일에서 이관한다 |
+| `scripts/migrate_graph_identity.py` | SQL 그래프를 전역 노드 식별 방식으로 계획하고 적용한다 | 거부한다. 새 설치와 `storage import`는 새 형식의 그래프만 만든다. 옛 형식의 그래프는 병합하기 전에 다섯 파일에서 이관한다. 이미 합쳤으면 [5절](#이미-합친-단일-파일에-복합-키-그래프가-있을-때)을 따른다 |
 | `scripts/migrate_add_binary_quantization.py` | 기존 vec0 표에 binary 양자화 벡터를 채운다 | 거부한다. [23절](#23-새-설치의-단일-파일)을 본다 |
 | `scripts/backfill_space.py` | 벡터와 문서 소스 기록에 `space`를 채운다 | 거부한다. 옛 적재가 남긴 다섯 파일의 행만 고친다 |
 | `scripts/reconcile_doc_graph_nodes.py` | 그래프와 문서 저장소의 노드 키 집합을 진단하고 보정한다 | 진단만 한다. 고치는 명령은 `opencrab packs repair-rows --all`이다 |
@@ -1171,7 +1182,7 @@ opencrab storage import --undo --apply
 - 끊긴 사이에 옮길 파일이 바뀌었으면 다시 실행해도 옮기지 않고 종료 코드 2로 끝난다. 그때는 서비스를 멈춘 채 손으로 다섯 파일로 돌린다. `single.db`는 `single-root.undone-<시각>/`이나 `single-root.new/`에만 있어야 한다. 보존 폴더의 파일과 같은 이름이 제자리에도 있으면 링크가 둘인 같은 파일이다. 그때는 보존 폴더의 것을 지운다.
   - 가져오기: `five-files.before-import/`의 파일을 제자리로 옮긴다. 그다음 `manifest.json`, `marker.json`, `single.db.lifetime.lock`, `single-root.new/`, `ledger.json`을 지운다. 새 DB는 아직 아무도 쓰지 않았다.
   - 되돌리기: `five-files.before-import/`에 남은 파일을 제자리로 옮긴다. 그다음 `single-root.new/`를 지우고 `ledger.json`을 `single-root.undone-<시각>/`으로 옮긴다.
-- 거부하는 폴더: 이미 단일 파일이다, `SINGLE_SQLITE_FILE`을 적었다, DB 파일이 없어졌거나 사용자가 없다([19절](#19-덜-갖춰진-데이터-폴더의-거부)), DB 파일이 링크이거나 링크 수가 둘 이상이다, `delete-pack-journals/`에 저널이 있다, 두 DB에 이름이 같은 객체가 있다, 벡터 표가 `EMBED_DIM`이나 `VECTOR_COLLECTION`과 다르다, 그래프가 옛 형식이다(`scripts/migrate_graph_identity.py`를 먼저 실행한다), 원본 표가 없다, 소유 팩이 빠진 행이 있거나 벡터 소유를 셀 수 없다(`--accept-unowned`를 주지 않았을 때), 보존 폴더에 파일이 있다, 단일 파일 배치의 이름(`manifest.json` 등)이나 설정이 쓰지 않는 `vectors.db`가 있다, 폴더 안의 벡터 DB가 다른 파일 시스템에 있다.
+- 거부하는 폴더: 이미 단일 파일이다, `SINGLE_SQLITE_FILE`을 적었다, DB 파일이 없어졌거나 사용자가 없다([19절](#19-덜-갖춰진-데이터-폴더의-거부)), DB 파일이 링크이거나 링크 수가 둘 이상이다, `delete-pack-journals/`에 저널이 있다, 두 DB에 이름이 같은 객체가 있다, 벡터 표가 `EMBED_DIM`이나 `VECTOR_COLLECTION`과 다르다, 그래프가 옛 형식이다(`scripts/migrate_graph_identity.py`를 먼저 실행한다), 그래프가 알 수 없는 형식이다(출력한 이유의 표, 색인, 뷰를 본다), 원본 표가 없다, 소유 팩이 빠진 행이 있거나 벡터 소유를 셀 수 없다(`--accept-unowned`를 주지 않았을 때), 보존 폴더에 파일이 있다, 단일 파일 배치의 이름(`manifest.json` 등)이나 설정이 쓰지 않는 `vectors.db`가 있다, 폴더 안의 벡터 DB가 다른 파일 시스템에 있다.
 - 새 파일의 권한은 소유자만 읽고 쓰는 0600이다. 다른 사용자가 폴더를 함께 쓰고 있었으면 가져온 뒤 권한을 맞춘다.
 - `VECTOR_DB_FILE`이 데이터 폴더 밖이면 내용만 복사하고 그 파일은 제자리에 둔다. 가져온 뒤의 코드는 그 파일을 읽지 않는다. 되돌리면 다시 읽는다.
 - 되돌리기는 이 명령이 만든 단일 파일과 보존 폴더의 옛 파일이 모두 있을 때만 된다. `opencrab init`이나 `scripts/merge_sqlite_stores.py`가 만든 root는 거부한다.

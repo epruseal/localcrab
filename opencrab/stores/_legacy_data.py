@@ -54,6 +54,11 @@ def _present(path: str | Path) -> bool:
     return True
 
 
+def has_sqlite_journal(path: str | Path) -> bool:
+    """링크를 푼 DB 경로 옆에 SQLite가 읽어야 할 저널이나 WAL이 있는지 본다."""
+    return any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-journal"))
+
+
 def _connect_read_only(path: str | Path) -> sqlite3.Connection:
     """SQLite 파일을 만들거나 고치지 않고 연다.
 
@@ -61,7 +66,7 @@ def _connect_read_only(path: str | Path) -> sqlite3.Connection:
     생기는 -shm과 -wal이 남지 않는다. 파일이 링크이면 SQLite는 곁파일을 링크가 가리키는 파일 옆에 둔다.
     """
     path = os.path.realpath(path)
-    in_use = any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-journal"))
+    in_use = has_sqlite_journal(path)
     return sqlite3.connect(f"{Path(path).absolute().as_uri()}?{'mode=ro' if in_use else 'immutable=1'}", uri=True)
 
 

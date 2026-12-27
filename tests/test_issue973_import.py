@@ -285,6 +285,13 @@ def _wrong_copy(_folder, patch):
 
 
 def _old_graph(folder, _patch):
+    from tests.issue80_migration import FixtureHandle
+
+    with FixtureHandle.create() as fixture:
+        shutil.copyfile(fixture.create_legacy(), folder / "graph.db")
+
+
+def _unknown_graph(folder, _patch):
     with closing(sqlite3.connect(folder / "graph.db")) as conn:
         conn.executescript(
             "DROP TABLE graph_edges; DROP TABLE graph_nodes;"
@@ -293,6 +300,28 @@ def _old_graph(folder, _patch):
             "CREATE TABLE graph_edges (from_type TEXT, from_id TEXT, relation TEXT, to_type TEXT, to_id TEXT, properties TEXT,"
             " PRIMARY KEY (from_type, from_id, relation, to_type, to_id));"
         )
+
+
+@pytest.mark.parametrize("change,reason", [(_old_graph, "scripts/migrate_graph_identity.py"), (_unknown_graph, "columns")])
+def test_merge_and_import_refuse_the_same_graph(five, tmp_path, capsys, change, reason):
+    """계획과 적용은 같은 이유로 거부한다. 원본을 바꾸거나 결과를 만들지 않는다."""
+    from opencrab.stores import single_import, single_merge
+    from opencrab.stores._single_layout import LayoutError
+
+    change(five.folder, None)
+    before = snapshot(five.folder)
+    with pytest.raises(LayoutError) as error:
+        single_import.check_import(settings_for(five.folder))
+    assert reason in str(error.value)
+    if change is _unknown_graph:
+        assert "migrate_graph_identity.py" not in str(error.value)
+    out = tmp_path / "merged.db"
+    for options in ([], ["--apply", "--verify"]):
+        assert single_merge.main(["--source-dir", str(five.folder), "--out", str(out),
+                                  "--min-free-gib", "0", *options]) == 2
+        assert str(error.value) in capsys.readouterr().err
+        assert not out.exists() and not (tmp_path / "merged.db.partial").exists()
+        assert snapshot(five.folder) == before
 
 
 def _no_links(_folder, patch):
@@ -340,6 +369,7 @@ def _without_user(folder, _patch):
     (_journal, "Run the pack deletion"), (_lost_graph, "graph.db"), (_kept_file, KEPT), (_hard_link, "graph.db"),
     (_linked_vectors, "vectors.db"), (_no_space, "bytes free"), (_full_disk, "No space left"), (_no_links, "hard links"),
     (_wrong_copy, "differs from its sources"), (_old_graph, "migrate_graph_identity.py"),
+    (_unknown_graph, "columns"),
     (_staging_of_another, "single-root.new"), (_without_user, "opencrab init"),
     *((_file(name), name) for name in ("manifest.json", "single.db.lifetime.lock", "single.db-wal", KEPT)),
     (_linked_billing, "billing.db"), (_other_file_system, "another file system"),

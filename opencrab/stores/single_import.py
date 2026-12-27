@@ -34,7 +34,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from opencrab.locking import acquire_file_lock, file_lock, release_file_lock, write_lock
 from opencrab.stores import _single_layout as layout
 from opencrab.stores.single_create import (
-    OLD_GRAPH,
     SOURCES,
     has_links,
     merge_files,
@@ -156,7 +155,6 @@ def _reading(path: Path, held: dict[Path, sqlite3.Connection] | None = None,
 def check_import(settings: Settings, *, notices: list[str] | None = None) -> list[Source]:
     """가져올 수 있는 폴더인지 보고 원본을 돌려준다. DB는 읽기 전용으로 연다."""
     from opencrab.stores.factory import refuse_unready_folder
-    from opencrab.stores.local_graph_store import LocalGraphStore
 
     with _one_error():
         root = _refuse_settings(settings)
@@ -180,9 +178,9 @@ def check_import(settings: Settings, *, notices: list[str] | None = None) -> lis
                 continue
             try:
                 with _reading(item.path, action="check the graph schema") as conn:
-                    # 빈 DB의 표는 적용할 때 사본에 만든다.
-                    if LocalGraphStore._classify_schema(conn) not in ("fresh", "target"):
-                        raise layout.LayoutError(OLD_GRAPH)
+                    from opencrab.stores.single_merge import check_graph_schema
+
+                    check_graph_schema(conn)
             except RollbackNeeded as exc:
                 # 적용은 잠근 원본의 사본에서 형식을 다시 확인한다.
                 if notices is not None:
