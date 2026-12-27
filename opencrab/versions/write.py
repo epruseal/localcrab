@@ -238,7 +238,7 @@ class _Planner:
             if it.op == "record" and it.unit_zone is not None:
                 self.batch_zones.setdefault((it.logical_id, it.jurisdiction), it.unit_zone)
         # 같은 묶음의 기록 항목이 등록할 논리 대상 id. 내용 엣지의 도착이 될 수 있다.
-        self.batch_targets = {it.logical_id: it.space for it in batch.items if it.op == "record"}
+        self.batch_targets = {it.logical_id: it for it in batch.items if it.op == "record"}
         self.causal_warnings: list[tuple[str, str]] = []
         # fork 사본 재입력 검사를 마친 논리 대상 id.
         self.fork_checked: set[str] = set()
@@ -439,7 +439,8 @@ class _Planner:
         for relation, to_id, props in content.edges:
             if relation not in causal.CAUSAL_NAMES:
                 continue
-            space = self.batch_targets.get(to_id)
+            target = self.batch_targets.get(to_id)
+            space = target.space if target else None
             if space is None and to_id in self.inline:
                 space = self.inline[to_id][0].space
             if space is None:
@@ -535,21 +536,24 @@ class _Stores:
     sql: Any
 
 
+def _check_node(stores: _Stores, item: Item, pack: str, node_type: str, node_id: str) -> None:
+    from opencrab.pack.write_gate import identity_reject_message, node_identity_conflict
+
+    reason = node_identity_conflict(stores.graph, stores.docs, stores.vec, space=item.space,
+                                    node_type=node_type, node_id=node_id, pack_id=pack)
+    if reason:
+        raise VersionWriteError("version_owner_mismatch", item=item.index, version_id=item.version_id,
+                                detail=identity_reject_message("node", node_id, reason))
+
+
 def _write_target(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: str,
                   props: dict[str, Any] | None, seq: int, *, forked_from_id: str | None = None) -> None:
     """논리 대상 노드와 ``logical_targets`` 행. fork 사본은 ``forked_from_id``에 최초 원자료 id를 받는다."""
-    from opencrab.pack.write_gate import identity_reject_message, node_identity_conflict
-
     item = p.item
     exists = conn.execute("SELECT 1 FROM graph_nodes WHERE node_id = ?", (item.logical_id,)).fetchone()
     if exists is None:
         assert props is not None
-        # 새 논리 대상도 다른 팩이 같은 id로 쥔 문서와 벡터 슬롯을 받지 않는다(#807 모델 10.1절).
-        reason = node_identity_conflict(stores.graph, stores.docs, stores.vec, space=item.space,
-                                        node_type=item.node_type, node_id=item.logical_id, pack_id=pack)
-        if reason:
-            raise VersionWriteError("version_owner_mismatch", item=item.index, version_id=item.version_id,
-                                    detail=identity_reject_message("node", item.logical_id, reason))
+        _check_node(stores, item, pack, item.node_type, item.logical_id)
         stores.graph.upsert_node(item.node_type, item.logical_id, props, item.space)
         # 색인 실패를 묶음 전체의 되돌림으로 전파하는 문서 쓰기다(9.1절).
         stores.docs.write_version_node_doc(item.space, item.node_type, item.logical_id, props)
@@ -594,31 +598,43 @@ def _recompute_digest(conn: sqlite3.Connection, content: InlineContent) -> str:
 
 def _write_content_node(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: str) -> None:
     """개정본 노드와 그 노드 문서. 묶음의 모든 개정본 노드를 엣지보다 먼저 쓴다."""
-    from opencrab.pack.write_gate import identity_reject_message, node_identity_conflict
-
     item, content = p.item, p.item.content
     assert content is not None
     cid = content.content_id
-    reason = node_identity_conflict(stores.graph, stores.docs, stores.vec, space=item.space,
-                                    node_type=content.node_type, node_id=cid, pack_id=pack)
-    if reason:
-        raise VersionWriteError("version_owner_mismatch", item=item.index, version_id=item.version_id,
-                                detail=identity_reject_message("node", cid, reason))
+    _check_node(stores, item, pack, content.node_type, cid)
     props = dict(content.properties)
     props["pack_id"] = pack
     stores.graph.upsert_node(content.node_type, cid, props, item.space)
     stores.docs.write_version_node_doc(item.space, content.node_type, cid, props)
 
 
+def _check_edge(stores: _Stores, item: Item, pack: str, relation: str, to_type: str, to_id: str) -> None:
+    from opencrab.pack.write_gate import edge_identity_conflict, identity_reject_message
+
+    content = item.content
+    assert content is not None
+    cid = content.content_id
+    reason = edge_identity_conflict(stores.graph, from_type=content.node_type, from_id=cid, relation=relation,
+                                    to_type=to_type, to_id=to_id, pack_id=pack)
+    if reason:
+        raise VersionWriteError("version_owner_mismatch", item=item.index, version_id=item.version_id,
+                                detail=identity_reject_message("edge", f"{cid}->{to_id}", reason))
+
+
+def _check_sources(stores: _Stores, item: Item, pack: str, ids: list[str]) -> None:
+    from opencrab.pack.write_gate import identity_reject_message, source_identity_conflict
+
+    for source_id in ids:
+        reason = source_identity_conflict(stores.docs, stores.vec, source_id=source_id, pack_id=pack)
+        if reason:
+            raise VersionWriteError("version_owner_mismatch", item=item.index, version_id=item.version_id,
+                                    detail=identity_reject_message("source", source_id, reason))
+
+
 def _write_content(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: str, seq: int,
                    vectors: list[list[float]]) -> None:
     """개정본의 엣지, 벡터, 원문과 판본 구성 행."""
     from opencrab.grammar.validator import validate_edge
-    from opencrab.pack.write_gate import (
-        edge_identity_conflict,
-        identity_reject_message,
-        source_identity_conflict,
-    )
 
     item, content = p.item, p.item.content
     assert content is not None
@@ -629,18 +645,10 @@ def _write_content(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: 
         if not result.valid:
             raise VersionWriteError("invalid_request", item=item.index, version_id=item.version_id,
                                     detail=f"edge relation {relation!r} is not valid for the grammar")
-        reason = edge_identity_conflict(stores.graph, from_type=content.node_type, from_id=cid, relation=relation,
-                                        to_type=to_type, to_id=to_id, pack_id=pack)
-        if reason:
-            raise VersionWriteError("version_owner_mismatch", item=item.index, version_id=item.version_id,
-                                    detail=identity_reject_message("edge", f"{cid}->{to_id}", reason))
+        _check_edge(stores, item, pack, relation, to_type, to_id)
         stores.graph.upsert_edge(content.node_type, cid, relation, to_type, to_id, {**eprops, "pack_id": pack})
     ids, texts = content.source_ids(), content.texts()
-    for source_id in ids:
-        reason = source_identity_conflict(stores.docs, stores.vec, source_id=source_id, pack_id=pack)
-        if reason:
-            raise VersionWriteError("version_owner_mismatch", item=item.index, version_id=item.version_id,
-                                    detail=identity_reject_message("source", source_id, reason))
+    _check_sources(stores, item, pack, ids)
     metas = [{"pack_id": pack, "content_id": cid, "role": "body" if n == 0 else "chunk", "ordinal": n}
              for n in range(len(ids))]
     # A fork and a migration copy stored vectors. A new vector was checked when it was made.
@@ -739,13 +747,39 @@ def _embed(batch: Batch, vec: Any, copies: dict[str, list[float]] | None = None)
     return out
 
 
-def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any, channel: str = "loader") -> dict[str, Any]:
+def _preview_owners(planner: _Planner, stores: _Stores, p: Planned) -> None:
+    """실제로 새로 쓸 노드와 엣지, 원문만 대조한다."""
+    item, pack = p.item, planner.pack
+    if p.new_target and item.logical_id in planner.target_props:
+        _check_node(stores, item, pack, item.node_type, item.logical_id)
+    if not p.new_content:
+        return
+    content = item.content
+    assert content is not None
+    _check_node(stores, item, pack, content.node_type, content.content_id)
+    for relation, to_id, _ in sorted(content.edges, key=lambda e: (e[0].encode(), e[1].encode())):
+        # 쓰기는 묶음의 노드를 모두 만든 뒤에 엣지를 쓴다.
+        if to_id in planner.batch_targets:
+            to_type = planner.batch_targets[to_id].node_type
+        elif to_id in planner.inline:
+            to_type = planner.inline[to_id][1].node_type
+        else:
+            to_type, _ = _endpoint(planner.conn, to_id, pack, item)
+        _check_edge(stores, item, pack, relation, to_type, to_id)
+    _check_sources(stores, item, pack, content.source_ids())
+
+
+def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any, channel: str = "loader",
+             *, stores: _Stores | None = None) -> dict[str, Any]:
+    """이관은 옛 행의 소유를 따로 검사하므로 저장소를 넘기지 않는다."""
     planner = _Planner(conn, batch, principal, channel)
     items = []
     for item in batch.items:
         entry: dict[str, Any] = {"item": item.index, "version_id": item.version_id, "content_id": item.content_id}
         try:
             planned = planner.plan(item)
+            if stores is not None and planned.result not in (*REFUSALS, "unchanged"):
+                _preview_owners(planner, stores, planned)
             entry["state"] = public_state(planned.state)
             entry["result"] = planned.result
         except VersionWriteError as exc:
@@ -755,6 +789,8 @@ def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any, channel: st
                 entry["state"] = public_state(read_state(conn, item.version_id, planner.epoch))
             entry["result"] = exc.error
             entry["detail"] = exc.detail
+            if stores is not None and exc.error == "version_owner_mismatch":
+                entry.update(exc.payload())
         items.append(entry)
     return {"dry_run": True, "epoch": planner.epoch, "items": items, **_warned(planner)}
 
@@ -842,7 +878,8 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
         if loader_build is not None:
             loader_builds.check(snapshot, parsed.pack_id, loader_build)
         if parsed.dry_run:
-            return _dry_run(snapshot, parsed, principal, channel)
+            views = _Stores(graph.read_view(snapshot), docs.read_view(snapshot), vec.read_view(snapshot), sql)
+            return _dry_run(snapshot, parsed, principal, channel, stores=views)
         copies = None
         if migration:
             old = migration.check(snapshot, parsed, principal)

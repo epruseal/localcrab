@@ -36,13 +36,14 @@ INTER-COPY DIFFERENCE: sqlite_vec_store.py's ``_new_conn()`` additionally
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import os
 import re
 import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 if TYPE_CHECKING:
     from opencrab.stores._sql_dialect import IndexSpec
@@ -154,6 +155,7 @@ class _SqliteConnMixin:
     _all_conns: list[Any]
     _lock: threading.Lock
     _shared: Any = None  # #671: 공유 파일 객체(기본 없음)
+    _read_connection: sqlite3.Connection | None = None
     # #671: 보호 검사가 판정하지 못한 파일의 거부 기록. 있으면 `_new_conn`이 파일을 열지 않고 거부한다.
     _open_refusal: BaseException | None = None
 
@@ -256,10 +258,18 @@ class _SqliteConnMixin:
             self._all_conns.append(conn)
         return conn
 
+    def read_view(self, snapshot: sqlite3.Connection) -> Self:
+        """읽기 트랜잭션 안에서만 쓰는 조회용 사본이다. 원래 저장소의 연결은 바꾸지 않는다."""
+        view = copy.copy(self)
+        view._read_connection = snapshot
+        return view
+
     @property
     def _conn(self) -> sqlite3.Connection | None:
         """현재 스레드의 커넥션(없으면 생성). 기존 메서드들이 self._conn.X 형태로
         그대로 쓰도록 property로 노출한다."""
+        if self._read_connection is not None:
+            return self._read_connection
         if self._shared is not None:
             return self._shared.connection()
         conn = getattr(self._local, "conn", None)
