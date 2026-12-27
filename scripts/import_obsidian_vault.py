@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
 import sys
 from collections import defaultdict
@@ -26,7 +27,8 @@ from opencrab.ontology.builder import (
     store_write_succeeded_for,
 )
 from opencrab.ontology.query import HybridQuery
-from opencrab.pack.load import _pack_identities
+from opencrab.pack.load import _pack_identities, _version_owned_now
+from opencrab.pack.ownership import assert_writable, record_pack_write
 from opencrab.pack.prepared_write import (
     PackReplacedError,
     WritePlan,
@@ -127,23 +129,25 @@ class _Vectors:
     """벡터를 write.lock 밖에서 만들고, 잠금 안에서는 만들어 둔 것만 쓴다(#1212).
 
     만들지 못한 벡터는 쓰기를 막지 않는다. 그 행은 벡터 없이 저장하고 수를 센다. 다시 가져오면 채워진다.
-    같은 글의 벡터가 저장돼 있으면 다시 만들지 않는다. 잠금을 쥘 때마다 처음에 정한 팩 그대로인지 본다.
+    글과 제목과 태그가 같으면 다시 만들지 않는다. 잠금을 쥘 때마다 처음에 정한 팩 그대로인지 본다.
     """
 
-    def __init__(self, stores: tuple[Any, ...], pack_id: str, lock: Callable[[], Any]) -> None:
+    def __init__(self, builder: OntologyBuilder, stores: list[Any], pack_id: str, lock: Callable[[], Any]) -> None:
         from opencrab.auth import current_principal
 
-        self._graph, self._sql, self._vector = stores
+        self._builder = builder
+        self._graph, _, self._sql, self._vector = stores
         self._principal, self._pack_id, self._lock = current_principal(), pack_id, lock
         self._pack = _pack_identities(self._sql, [pack_id])
         self._texts: dict[str, str] = {}
+        self._sources: dict[str, NoteRecord] = {}
         self.digests: dict[str, str | None] = {}  # 임베딩하기 전에 읽은 저장된 노드의 지문.
         self._failures = 0
         self._stopped = False
 
     @contextmanager
-    def locked(self, items: Sequence[tuple[list[dict[str, Any]], tuple[str, str] | None]] = ()) -> Iterator[None]:
-        """``items``(노드들과, 있으면 원문의 id와 글)의 벡터를 만든 뒤 write.lock을 잡고 블록을 실행한다."""
+    def locked(self, items: Sequence[tuple[list[dict[str, Any]], NoteRecord | None]] = ()) -> Iterator[None]:
+        """노드와 원문의 벡터를 만든 뒤 write.lock을 잡고 블록을 실행한다."""
         with prepared_write("vault import", lambda: self._plan(items), self._same_pack):
             yield
 
@@ -154,22 +158,37 @@ class _Vectors:
                 raise PackReplacedError
             yield
 
-    def _plan(self, items: Sequence[tuple[list[dict[str, Any]], tuple[str, str] | None]]) -> WritePlan:
-        self._texts, self.digests = {}, {}
+    @contextmanager
+    def delete_unit(self) -> Iterator[dict[str, Any]]:
+        """쓰기 잠금 안에서 팩을 다시 확인한다. 단일 파일과 PostgreSQL은 삭제를 한 단위로 묶는다."""
+        identity = self._pack.get(self._pack_id)
+        incarnation = identity[1] if identity else None
+        with self._builder._edge_write_unit(self._pack_id, incarnation, safe_log=True):
+            if _pack_identities(self._sql, [self._pack_id]) != self._pack:
+                raise PackReplacedError
+            yield assert_writable(self._sql, self._principal, self._pack_id)
+
+    def _plan(self, items: Sequence[tuple[list[dict[str, Any]], NoteRecord | None]]) -> WritePlan:
+        self._texts, self.digests, self._sources = {}, {}, {}
         writable_pack(self._sql, self._principal, self._pack_id)
         for nodes, source in items:
             try:
                 for node in nodes:
                     node_id = node["node_id"]
                     with suppress(Exception):  # 읽지 못한 노드는 새 노드로 쓴다. 저장된 것과 다르면 거부된다.
-                        self.digests[node_id] = self._graph.get_node_digest(node_id, node_type=node["node_type"])
+                        digest = self._graph.get_node_digest(node_id, node_type=node["node_type"])
+                        if digest is not None:
+                            old = self._graph.get_node(node["node_type"], node_id)
+                            if old and _vault_node(old, node["node_type"], node_id, node["properties"]["workspace_id"]):
+                                self.digests[node_id] = digest
                     self._texts[node_id] = planned_node(
                         self._graph, self._principal, self._pack_id, node,
                         replaces=self.digests.get(node_id) is not None)[0]
             except (ValueError, NodeIdentityConflict):
                 continue  # 쓰기도 여기서 이 항목을 멈추고, 까닭을 적는다.
             if source is not None:
-                self._texts.update([source])
+                self._sources[source.source_id] = source
+                self._texts[source.source_id] = source.text
         return WritePlan(self._vector, self._groups())
 
     def _groups(self) -> Iterator[list[str]]:
@@ -192,12 +211,30 @@ class _Vectors:
         if not self._vector.available:
             return False
         row = self._vector.get_by_id(item_id)
-        return bool(row) and row["document"] == text and (row["metadata"] or {}).get("pack_id") == self._pack_id
+        if not row or row["document"] != text:
+            return False
+        meta = row["metadata"] or {}
+        note = self._sources.get(item_id)
+        # SQLite는 목록을 문자열로 저장한다. PostgreSQL은 목록을 그대로 둔다.
+        return meta.get("pack_id") == self._pack_id and (
+            note is None or (meta.get("title") == note.title and meta.get("tags") in (note.tags, str(note.tags))))
 
-    def write(self, item_id: str, put: Callable[[bool], dict[str, Any]]) -> tuple[dict[str, Any], bool]:
+    def write(self, item_id: str, put: Callable[[bool], dict[str, Any]], *,
+              source: tuple[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         """``put(벡터도 쓸지)``의 영수증과, 쓴 뒤에 그 행의 벡터가 없는지를 낸다."""
         text = self._texts.get(item_id)
-        if text is not None and (not text.strip() or self._stored(item_id, text)):
+        if text is not None and not text.strip():
+            with self.delete_unit() as pack:
+                receipt = put(False)
+                stores = receipt.get("stores", {})
+                saved = source_write_confirmed(stores) if source else store_write_succeeded_for(stores, "node")
+                if saved and self._vector.available:
+                    row = self._vector.get_by_id(item_id)
+                    if row and _owned_vector(row, self._pack_id, item_id, source):
+                        self._vector.delete([item_id], pack_id=self._pack_id)
+                        record_pack_write(self._sql, self._pack_id, ingested=False, row=pack)
+            return receipt, saved and not self._vector.available
+        if text is not None and self._stored(item_id, text):
             return put(False), False
         receipt = put(text is not None and embeddings.ready(self._vector, text))
         return receipt, not store_write_succeeded(receipt.get("stores"), "vector")
@@ -280,6 +317,13 @@ def normalize_wikilink(link: str) -> str:
     return core
 
 
+_NOTE_PREFIX = {"Document": "doc-obsidian", "TextUnit": "text-obsidian", "Topic": "topic-note"}
+
+
+def _note_id(workspace: str, path: str, kind: str) -> str:
+    return sha_id(_NOTE_PREFIX[kind], f"{workspace}::{path}")
+
+
 def build_note_record(root: Path, path: Path) -> NoteRecord:
     raw, _ = read_text_file(path)
     modified_at = int(path.stat().st_mtime)  # 쓰는 동안에는 파일을 다시 보지 않는다(#342).
@@ -301,9 +345,9 @@ def build_note_record(root: Path, path: Path) -> NoteRecord:
         path=path,
         rel_path=rel_path,
         title=title,
-        note_doc_id=sha_id("doc-obsidian", f"{workspace_id}::{rel_path}"),
-        note_text_id=sha_id("text-obsidian", f"{workspace_id}::{rel_path}"),
-        note_topic_id=sha_id("topic-note", f"{workspace_id}::{rel_path}"),
+        note_doc_id=_note_id(workspace_id, rel_path, "Document"),
+        note_text_id=_note_id(workspace_id, rel_path, "TextUnit"),
+        note_topic_id=_note_id(workspace_id, rel_path, "Topic"),
         text=body.strip(),
         frontmatter=frontmatter,
         tags=tags,
@@ -368,14 +412,27 @@ def excerpt(text: str, limit: int = 1200) -> str:
     return compact[:limit]
 
 
+class _VaultRootError(ValueError):
+    pass
+
+
 def _collect_notes(vault_root: Path) -> tuple[list[NoteRecord], list[dict[str, str]]]:
     """Read and parse the vault without holding the shared write lock.
 
-    파일을 열거나 글로 읽지 못하면 그 파일만 건너뛴다(#190, #236). 그 외 예외는 그대로 전파한다.
+    읽지 못한 파일과 하위 폴더는 건너뛴다. 루트 폴더를 열지 못하면 중단한다.
     """
+    def fail_scan(error: OSError) -> None:
+        folder = Path(error.filename) if error.filename else vault_root
+        if folder == vault_root:
+            raise _VaultRootError("--vault-root must be a readable directory") from error
+        rel = folder.relative_to(vault_root).as_posix()
+        failed.append({"item": f"folder:{rel}", "error": type(error).__name__})
+
     notes: list[NoteRecord] = []
     failed: list[dict[str, str]] = []
-    for path in sorted(vault_root.rglob("*.md")):
+    paths = (Path(folder) / name for folder, _, names in os.walk(vault_root, onerror=fail_scan)
+             for name in names if name.endswith(".md"))
+    for path in sorted(paths):
         rel = path.relative_to(vault_root).as_posix()
         with _isolate_item_error(f"note:{rel}", failed, isolate=_COLLECT_ISOLATE):
             notes.append(build_note_record(vault_root, path))
@@ -385,6 +442,7 @@ def _collect_notes(vault_root: Path) -> tuple[list[NoteRecord], list[dict[str, s
 def _import_vault_unlocked(
     vault_root: Path, local_data_dir: Path, notes: list[NoteRecord] | None = None, pack_id: str | None = None,
     lock: Callable[[], Any] = nullcontext, collect_failures: Sequence[dict[str, str]] = (),
+    *, prune: bool = False,
 ) -> dict[str, Any]:
     """저장소를 열고 가져온다. 쓰는 동안에만 ``lock``을 잡는다. 주지 않으면 호출자가 잠금을 맡는다."""
     settings = get_settings().at_folder(local_data_dir)
@@ -392,7 +450,7 @@ def _import_vault_unlocked(
     try:
         for make in (make_graph_store, make_doc_store, make_sql_store, make_vector_store):
             stores.append(make(settings))
-        return _write_vault(vault_root, stores, notes, pack_id, lock, collect_failures)
+        return _write_vault(vault_root, stores, notes, pack_id, lock, collect_failures, prune=prune)
     finally:
         for store in reversed(stores):  # #985: 거부와 실패로 끝나도 닫는다.
             close_quietly(store, "vault import store")
@@ -460,14 +518,211 @@ def _note_nodes(note: NoteRecord, vault_root: Path) -> list[dict[str, Any]]:
     ]
 
 
+def _vault_node(props: dict[str, Any], kind: str, node_id: str, workspace: str) -> str | None:
+    """표지와 경로에서 다시 만든 id가 모두 맞으면 노트의 경로나 주제의 이름을 낸다."""
+    if props.get("source") != "obsidian" or props.get("workspace_id") != workspace:
+        return None
+    rel = props.get("obsidian_rel_path")
+    if isinstance(rel, str) and rel.endswith(".md") and not Path(rel).is_absolute() and ".." not in Path(rel).parts:
+        if kind == "Topic":
+            if props.get("obsidian_kind") != "note":
+                return None
+        elif props.get("source_path") != rel:
+            return None
+        if kind in _NOTE_PREFIX and node_id == _note_id(workspace, rel, kind):
+            return rel
+    if kind == "Topic":
+        if props.get("obsidian_kind") == "tag":
+            value, make_id = props.get("name"), tag_topic_id
+        elif props.get("obsidian_kind") == "wikilink_stub":
+            value, make_id = props.get("obsidian_target"), unresolved_link_topic_id
+        else:
+            value, make_id = props.get("obsidian_path"), folder_topic_id
+        if isinstance(value, str) and value and node_id == make_id(workspace, value):
+            return value
+    return None
+
+
+def _owned_vector(row: dict[str, Any], pack_id: str, item_id: str, source: tuple[str, str] | None) -> bool:
+    meta = row["metadata"] or {}
+    if meta.get("pack_id") != pack_id:
+        return False
+    if source:
+        workspace, rel = source
+        return (meta.get("source") == "obsidian" and meta.get("source_id") == item_id
+                and meta.get("workspace_id", workspace) == workspace and meta.get("relative_path", rel) == rel)
+    return meta.get("node_id") == item_id and meta.get("source") == pack_id
+
+
+class _Cleanup:
+    """현재 노트의 관계를 맞춘다. 사라진 노트와 쓰지 않는 주제는 요청이 있을 때만 지운다."""
+
+    def __init__(self, root: Path, stores: list[Any], pack_id: str) -> None:
+        self.root, self.workspace = root.resolve(), vault_workspace_id(root)
+        self.graph, self.docs, _, self.vector = stores
+        self.pack_id = pack_id
+        self.versioned: set[str] = set()
+        self.edges = self.nodes = self.sources = self.blocked = self.unverified = 0
+
+    def remove_edges(self, origin: str, relation: str, path: str, keep: set[str | None]) -> None:
+        source_path = None if relation == "part_of" else path
+        for key, (props, kind, target) in self.graph.related_nodes(origin, [relation], out=True).items():
+            other = key[2]
+            if other in keep or props.get("pack_id") != self.pack_id:
+                continue
+            if props.get("source") != "obsidian":
+                self.unverified += not props.get("source")
+                continue
+            name = _vault_node(target, kind, other, self.workspace)
+            if (props.get("workspace_id") != self.workspace or props.get("source_path") != source_path
+                    or target.get("pack_id") != self.pack_id or not name
+                    or not self._matches_target(relation, path, other, name)):
+                self.unverified += 1
+                continue
+            if self.graph.delete_edge(*key, owner_pack_id=self.pack_id):
+                self.edges += 1
+
+    def _matches_target(self, relation: str, path: str, other: str, name: str) -> bool:
+        if relation == "mentions":
+            return other == tag_topic_id(self.workspace, name)
+        if relation == "related_to":
+            return other in (_note_id(self.workspace, name, "Topic"), unresolved_link_topic_id(self.workspace, name))
+        if relation == "contains":
+            return other == _note_id(self.workspace, path, "TextUnit")
+        if relation == "describes":
+            return (other == _note_id(self.workspace, path, "Topic")
+                    or (path.startswith(name + "/") and other == folder_topic_id(self.workspace, name)))
+        return relation == "part_of" and name == path.rpartition("/")[0] and other == folder_topic_id(self.workspace, name)
+
+    def _remove_node(self, node_id: str, kind: str, space: str, *, source: tuple[str, str] | None = None) -> None:
+        # delete_node는 다른 팩의 엣지와 수동 엣지까지 지운다. 양쪽 방향으로 어떤 관계도 남지 않아야 한다.
+        if node_id in self.versioned or self.graph._fetch_one(
+            f"SELECT 1 FROM {self.graph._table('graph_edges')} WHERE from_id=:id OR to_id=:id LIMIT 1",
+            {"id": node_id},
+        ):
+            self.blocked += 1
+            return
+        doc = self.docs.get_node_doc(space, node_id)
+        if doc:
+            props = doc["properties"]
+            if (doc["node_type"] != kind or props.get("pack_id") != self.pack_id or props.get("source") != "obsidian"
+                    or (not source and not _vault_node(props, kind, node_id, self.workspace))):
+                self.unverified += 1
+                return
+        row = self.vector.get_by_id(node_id)
+        if row:
+            if _owned_vector(row, self.pack_id, node_id, source):
+                self.vector.delete([node_id], pack_id=self.pack_id)
+            else:
+                self.unverified += 1
+        if doc:
+            self.docs.delete_node_doc(space, node_id)
+        if self.graph.delete_node(kind, node_id):
+            self.nodes += 1
+        if source:
+            self.sources += self.docs.delete_sources_with_state([node_id])
+
+    def source_matches(self, source_id: str, rel: str | None, row: dict[str, Any] | None) -> bool:
+        # 같은 파일을 다른 경로로 가져올 수 있다. 지울 때만 원문 행의 폴더와 경로까지 대조한다.
+        if row is not None:
+            meta = row["metadata"]
+            if meta.get("pack_id") != self.pack_id or meta.get("source") != "obsidian":
+                return False
+            if rel is not None and (meta.get("workspace_id") != self.workspace or meta.get("relative_path") != rel):
+                return False
+        return all(node.get("node_type") == "TextUnit" and node.get("source") == "obsidian"
+                   and node.get("pack_id") == self.pack_id and node.get("space") == "evidence"
+                   and node.get("workspace_id", self.workspace) == self.workspace
+                   for node in self.graph.get_nodes_by_id(source_id))
+
+    def _remove_source(self, rel: str, live_sources: set[str]) -> bool:
+        """이 경로에서 더 지울 원문이 없으면 참을 낸다."""
+        source_id = str(self.root / rel)
+        if source_id in live_sources:
+            return True
+        row = self.docs.get_source(source_id)
+        if row:
+            if not self.source_matches(source_id, rel, row):
+                self.unverified += 1
+                return False
+            self._remove_node(source_id, "TextUnit", "evidence", source=(self.workspace, rel))
+            if self.docs.get_source(source_id):
+                return False
+        if (self.graph.get_nodes_by_id(source_id) or self.docs.get_node_doc("evidence", source_id)
+                or self.vector.get_by_id(source_id)):
+            self.unverified += not row
+            return False
+        return True
+
+    def finish(self, notes: list[NoteRecord], unreadable: set[str], unreadable_dirs: tuple[str, ...],
+               topics: set[str], *, prune: bool, skipped: bool) -> dict[str, Any]:
+        live = topics | {i for n in notes for i in (n.note_doc_id, n.note_text_id, n.note_topic_id)}
+        by_path: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+        unused: list[tuple[str, str, str]] = []
+        folders: dict[str, str] = {}
+        keys = self.graph.list_node_keys_scoped([self.pack_id], where={"workspace_id": self.workspace})
+        for owner, space, node_id, kind in keys:
+            if owner != self.pack_id or node_id in live or (kind == "TextUnit" and Path(node_id).is_absolute()):
+                continue
+            props = self.graph.get_node(kind, node_id)
+            name = _vault_node(props, kind, node_id, self.workspace) if props else None
+            if not name or not space or not props:
+                self.unverified += 1
+            elif props.get("obsidian_rel_path"):
+                if name in unreadable or name.startswith(unreadable_dirs):
+                    continue
+                by_path[name].append((node_id, kind, space))
+            else:
+                unused.append((node_id, kind, space))
+                if props.get("obsidian_path"):
+                    folders[node_id] = name
+
+        # 수집 뒤에 생긴 파일과 링크 폴더 안의 파일은 남긴다. 대소문자만 바꾼 옛 이름은 지운다.
+        collected = {n.rel_path.casefold() for n in notes}
+        missing = {rel: rows for rel, rows in by_path.items()
+                   if rel.casefold() in collected or not os.path.lexists(self.root / rel)}
+        if prune and not skipped:
+            candidates = {node_id for rows in missing.values() for node_id, _, _ in rows}
+            candidates.update(str(self.root / rel) for rel in missing)
+            candidates.update(node_id for node_id, _, _ in unused)
+            self.versioned = _version_owned_now(self.graph, candidates)
+            # 먼저 이 가져오기가 만든 엣지만 끊는다. 다른 엣지가 남은 노드는 그대로 둔다.
+            for rel, rows in missing.items():
+                for node_id, kind, _ in rows:
+                    for relation in {"Document": ["contains"], "TextUnit": ["describes", "mentions"],
+                                     "Topic": ["related_to"]}[kind]:
+                        self.remove_edges(node_id, relation, rel, set())
+            for node_id, folder in folders.items():
+                self.remove_edges(node_id, "part_of", folder, set())
+            live_sources = {n.source_id for n in notes}
+            for rel, rows in missing.items():
+                removed = self._remove_source(rel, live_sources)
+                # 다섯 파일은 한꺼번에 되돌릴 수 없다. 재실행에서 경로를 찾도록 문서 노드를 마지막에 지운다.
+                for row in sorted(rows, key=lambda item: item[1] == "Document"):
+                    if row[1] == "Document" and not removed:
+                        continue
+                    self._remove_node(*row)
+            for row in unused:
+                self._remove_node(*row)
+
+        return {
+            "notes_missing": len(missing), "topics_unused": len(unused), "cleanup_skipped": skipped,
+            "edges_deleted": self.edges, "nodes_deleted": self.nodes, "sources_deleted": self.sources,
+            "nodes_blocked": self.blocked, "unverified_items": self.unverified,
+        }
+
+
 def _write_vault(
     vault_root: Path, stores: list[Any], notes: list[NoteRecord] | None, pack_id: str | None, lock: Callable[[], Any],
-    collect_failures: Sequence[dict[str, str]] = (),
+    collect_failures: Sequence[dict[str, str]] = (), *, prune: bool = False,
 ) -> dict[str, Any]:
     if notes is None:
         notes, collect_failures = _collect_notes(vault_root)
     failed_notes = list(collect_failures)
-    unreadable_names = {Path(item["item"].removeprefix("note:")).stem for item in collect_failures}
+    unreadable = {item["item"].removeprefix("note:") for item in collect_failures if item["item"].startswith("note:")}
+    unreadable_dirs = tuple(item["item"].removeprefix("folder:") + "/" for item in collect_failures
+                            if item["item"].startswith("folder:"))
+    unreadable_names = {Path(path).stem for path in unreadable}
     workspace_id = vault_workspace_id(vault_root)
 
     note_by_rel = {note.rel_path[:-3] if note.rel_path.endswith(".md") else note.rel_path: note for note in notes}
@@ -488,7 +743,8 @@ def _write_vault(
 
     with lock():
         target_pack_id = resolve_write_pack(sql, current_principal(), pack_id)
-        vectors = _Vectors((graph, sql, vector), target_pack_id, lock)
+        vectors = _Vectors(builder, stores, target_pack_id, lock)
+        cleanup = _Cleanup(vault_root, stores, target_pack_id)
 
     nodes = _WriteTally("node")
     edges = _WriteTally("edge")
@@ -521,7 +777,7 @@ def _write_vault(
         if link in note_by_rel:
             return note_by_rel[link].note_topic_id
         name = Path(link).name
-        if name in unreadable_names:
+        if unreadable_dirs or name in unreadable_names:
             return None
         matches = note_by_basename.get(name, [])
         if len(matches) == 1:
@@ -578,15 +834,19 @@ def _write_vault(
 
     written: list[NoteRecord] = []
 
-    def stored_text(note: NoteRecord) -> str | None:
+    def stored_text(note: NoteRecord, *, check_owner: bool = False) -> str | None:
         row = docs.get_source(note.source_id)
+        if check_owner and not cleanup.source_matches(note.source_id, None, row):
+            raise ValueError("Another tool such as opencrab ingest already used this source path. "
+                             "Import into another pack or remove the earlier source and try again.")
         return None if row is None else row["text"]
 
     def write_note(note: NoteRecord, note_nodes: list[dict[str, Any]], before: str | None) -> None:
         nonlocal notes_without_vector
         with _isolate_item_error(f"note:{note.rel_path}", failed_notes, isolate=_WRITE_ISOLATE):
-            if stored_text(note) != before:
+            if stored_text(note, check_owner=True) != before:
                 raise ValueError("the stored text changed while the note was embedded; import the vault again")
+            failures = nodes.failed, edges.failed
             for node in note_nodes:
                 add_node(node, note.rel_path)
 
@@ -602,7 +862,7 @@ def _write_vault(
                     "wikilinks": note.wikilinks,
                 },
                 pack_id=target_pack_id, write_vector=embed,
-            ))
+            ), source=(workspace_id, note.rel_path))
             if not source_write_confirmed(receipt["stores"]):
                 # 저장소가 쓰지 못하는 상태다. 다음 노트도 같으므로 멈춘다(#190).
                 raise RuntimeError(f"note text not stored: {'; '.join(store_write_failures(receipt['stores']))}")
@@ -662,11 +922,12 @@ def _write_vault(
                     f"{note.rel_path}-[mentions]->{tag}",
                 )
 
-            written.append(note)
+            if failures == (nodes.failed, edges.failed):
+                written.append(note)
 
     for start in range(0, len(notes), _BATCH):
         batch_notes = [(note, _note_nodes(note, vault_root), stored_text(note)) for note in notes[start:start + _BATCH]]
-        with vectors.locked([(note_nodes, (note.source_id, note.text)) for note, note_nodes, _ in batch_notes]):
+        with vectors.locked([(note_nodes, note) for note, note_nodes, _ in batch_notes]):
             for note, note_nodes, before in batch_notes:
                 write_note(note, note_nodes, before)
 
@@ -694,7 +955,22 @@ def _write_vault(
                         label,
                     )
 
+        with vectors.delete_unit() as pack:
+            for note in written:
+                cleanup.remove_edges(note.note_text_id, "mentions", note.rel_path,
+                                     {tag_topic_id(workspace_id, tag) for tag in note.tags})
+                # 읽지 못한 이름은 전에 어느 노트나 임시 주제로 풀렸는지 알 수 없다.
+                if not collect_failures:
+                    cleanup.remove_edges(note.note_topic_id, "related_to", note.rel_path,
+                                         {link_targets[link] for link in note.wikilinks})
+            skipped = bool(not notes or failed_notes or failed_items or nodes.failed or edges.failed
+                           or nodes_without_vector or notes_without_vector or not vector.available)
+            result = cleanup.finish(notes, unreadable, unreadable_dirs, set(unique), prune=prune, skipped=skipped)
+            if cleanup.edges or cleanup.nodes or cleanup.sources:
+                record_pack_write(sql, target_pack_id, ingested=False, row=pack)
+
     return {
+        **result,
         "notes": len(notes),
         "nodes_written": nodes.written,
         "edges_written": edges.written,
@@ -712,8 +988,10 @@ def _write_vault(
     }
 
 
-def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = None) -> dict[str, Any]:
-    """Import a vault and count links skipped because their targets could not be read."""
+def import_vault(
+    vault_root: Path, local_data_dir: Path, pack_id: str | None = None, *, prune: bool = False,
+) -> dict[str, Any]:
+    """Import a vault. Set prune to remove missing notes and unused topics."""
     from opencrab.auth import principal_scope, require_local_principal
     from opencrab.config import resolve_data_folder
     from opencrab.stores._single_file import reject_single_root
@@ -737,13 +1015,17 @@ def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = N
     with hold_single_file(settings), principal_scope(principal):
         return _import_vault_unlocked(
             vault_root, local_data_dir, notes, pack_id=pack_id, lock=lambda: write_lock(str(local_data_dir)),
-            collect_failures=collect_failures,
+            collect_failures=collect_failures, prune=prune,
         )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Import an Obsidian vault into the OpenCrab ontology.")
+    parser = argparse.ArgumentParser(description="Import an Obsidian vault into the OpenCrab ontology.", allow_abbrev=False)
     parser.add_argument("--vault-root", type=expand_user_path, required=True)
+    parser.add_argument(
+        "--prune", action="store_true",
+        help="Delete missing notes and unused topics from this vault. By default, report only their counts.",
+    )
     parser.add_argument("--local-data-dir", type=expand_user_path, default=None, help="Defaults to LOCAL_DATA_DIR.")
     parser.add_argument(
         "--pack-id",
@@ -753,11 +1035,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    result = import_vault(
-        vault_root=Path(args.vault_root),
-        local_data_dir=Path(args.local_data_dir or get_settings().local_data_dir),
-        pack_id=args.pack_id,
-    )
+    if not args.vault_root:
+        parser.exit(1, "--vault-root requires a non-empty directory path\n")
+    try:
+        result = import_vault(
+            vault_root=Path(args.vault_root),
+            local_data_dir=Path(args.local_data_dir or get_settings().local_data_dir),
+            pack_id=args.pack_id, prune=args.prune,
+        )
+    except _VaultRootError as exc:
+        parser.exit(1, f"{exc}\n")
     print(json.dumps(result, ensure_ascii=False))
     if result["node_write_failures"] or result["edge_write_failures"]:
         print(

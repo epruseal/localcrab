@@ -404,6 +404,7 @@ def _run_import(tmp_path, monkeypatch, *, add_node_receipt, add_edge_receipt):
     monkeypatch.setattr(import_mod, "make_doc_store", MagicMock(return_value=docs))
     monkeypatch.setattr(import_mod, "make_sql_store", MagicMock())
     monkeypatch.setattr(import_mod, "_pack_identities", lambda sql, names: {})
+    monkeypatch.setattr(import_mod, "assert_writable", lambda sql, principal, pack_id: {"pack_id": pack_id})
     monkeypatch.setattr(import_mod, "make_vector_store", MagicMock())
     monkeypatch.setattr(import_mod, "write_source", MagicMock(return_value={"stores": {"documents": "ok"}}))
 
