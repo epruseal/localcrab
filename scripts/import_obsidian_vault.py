@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import re
 import sys
@@ -383,7 +384,7 @@ def _collect_notes(vault_root: Path) -> tuple[list[NoteRecord], list[dict[str, s
 
 def _import_vault_unlocked(
     vault_root: Path, local_data_dir: Path, notes: list[NoteRecord] | None = None, pack_id: str | None = None,
-    lock: Callable[[], Any] = nullcontext,
+    lock: Callable[[], Any] = nullcontext, collect_failures: Sequence[dict[str, str]] = (),
 ) -> dict[str, Any]:
     """저장소를 열고 가져온다. 쓰는 동안에만 ``lock``을 잡는다. 주지 않으면 호출자가 잠금을 맡는다."""
     settings = get_settings().at_folder(local_data_dir)
@@ -391,7 +392,7 @@ def _import_vault_unlocked(
     try:
         for make in (make_graph_store, make_doc_store, make_sql_store, make_vector_store):
             stores.append(make(settings))
-        return _write_vault(vault_root, stores, notes, pack_id, lock)
+        return _write_vault(vault_root, stores, notes, pack_id, lock, collect_failures)
     finally:
         for store in reversed(stores):  # #985: 거부와 실패로 끝나도 닫는다.
             close_quietly(store, "vault import store")
@@ -461,10 +462,12 @@ def _note_nodes(note: NoteRecord, vault_root: Path) -> list[dict[str, Any]]:
 
 def _write_vault(
     vault_root: Path, stores: list[Any], notes: list[NoteRecord] | None, pack_id: str | None, lock: Callable[[], Any],
+    collect_failures: Sequence[dict[str, str]] = (),
 ) -> dict[str, Any]:
-    failed_notes: list[dict[str, str]] = []
     if notes is None:
-        notes, failed_notes = _collect_notes(vault_root)
+        notes, collect_failures = _collect_notes(vault_root)
+    failed_notes = list(collect_failures)
+    unreadable_names = {Path(item["item"].removeprefix("note:")).stem for item in collect_failures}
     workspace_id = vault_workspace_id(vault_root)
 
     note_by_rel = {note.rel_path[:-3] if note.rel_path.endswith(".md") else note.rel_path: note for note in notes}
@@ -509,16 +512,30 @@ def _write_vault(
 
     folder_paths = set()
     tag_names = set()
-    unresolved_links = set()
+    unresolved_links: set[str] = set()
+    link_targets: dict[str, str | None] = {}
+    skipped_links = 0
+
+    def link_target(link: str) -> str | None:
+        """읽은 노트의 경로가 맞으면 그 노트를 쓴다. 읽지 못한 이름은 추측하지 않는다."""
+        if link in note_by_rel:
+            return note_by_rel[link].note_topic_id
+        name = Path(link).name
+        if name in unreadable_names:
+            return None
+        matches = note_by_basename.get(name, [])
+        if len(matches) == 1:
+            return matches[0].note_topic_id
+        unresolved_links.add(link)
+        return unresolved_link_topic_id(workspace_id, link)
 
     for note in notes:
         for depth in range(1, len(note.folders) + 1):
             folder_paths.add("/".join(note.folders[:depth]))
         tag_names.update(note.tags)
         for link in note.wikilinks:
-            target = note_by_rel.get(link)
-            if target is None and len(note_by_basename.get(Path(link).name, [])) != 1:
-                unresolved_links.add(link)
+            if link not in link_targets:
+                link_targets[link] = link_target(link)
 
     # 폴더의 부모는 이름 순서로 앞에 있으므로 part_of 엣지의 끝 노드가 먼저 저장된다.
     named: list[tuple[str, str, dict[str, Any], str | None]] = [
@@ -658,14 +675,12 @@ def _write_vault(
     with vectors.locked():
         for note in written:
             for link in note.wikilinks:
+                target_topic_id = link_targets[link]
+                if target_topic_id is None:
+                    skipped_links += 1
+                    continue
                 label = f"{note.rel_path}-[related_to]->{link}"
                 with _isolate_item_error(f"link:{label}", failed_items, isolate=_WRITE_ISOLATE):
-                    target = note_by_rel.get(link)
-                    if target is None:
-                        basename_matches = note_by_basename.get(Path(link).name, [])
-                        target_topic_id = basename_matches[0].note_topic_id if len(basename_matches) == 1 else unresolved_link_topic_id(workspace_id, link)
-                    else:
-                        target_topic_id = target.note_topic_id
                     edges.record(
                         builder.add_edge(
                             "concept",
@@ -690,6 +705,7 @@ def _write_vault(
         "folder_topics": len(folder_paths),
         "tag_topics": len(tag_names),
         "unresolved_link_topics": len(unresolved_links),
+        "skipped_links": skipped_links,
         "failed_items": failed_items,
         "failed_notes": failed_notes,
         "notes_failed": len(failed_notes),
@@ -697,7 +713,7 @@ def _write_vault(
 
 
 def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = None) -> dict[str, Any]:
-    """Import one vault under the same cross-process write boundary as APIs."""
+    """Import a vault and count links skipped because their targets could not be read."""
     from opencrab.auth import principal_scope, require_local_principal
     from opencrab.config import resolve_data_folder
     from opencrab.stores._single_file import reject_single_root
@@ -719,12 +735,10 @@ def import_vault(vault_root: Path, local_data_dir: Path, pack_id: str | None = N
     # The user is the one of the folder that takes the notes (#973).
     principal = require_local_principal(settings)
     with hold_single_file(settings), principal_scope(principal):
-        result = _import_vault_unlocked(
+        return _import_vault_unlocked(
             vault_root, local_data_dir, notes, pack_id=pack_id, lock=lambda: write_lock(str(local_data_dir)),
+            collect_failures=collect_failures,
         )
-    result["failed_notes"] = collect_failures + result.get("failed_notes", [])
-    result["notes_failed"] = len(result["failed_notes"])
-    return result
 
 
 def main() -> None:
@@ -744,7 +758,7 @@ def main() -> None:
         local_data_dir=Path(args.local_data_dir or get_settings().local_data_dir),
         pack_id=args.pack_id,
     )
-    print(result)
+    print(json.dumps(result, ensure_ascii=False))
     if result["node_write_failures"] or result["edge_write_failures"]:
         print(
             f"WARNING: {result['node_write_failures']} node and "

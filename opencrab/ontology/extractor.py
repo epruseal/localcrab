@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import re
-import textwrap
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,10 +50,7 @@ def _inside_character(text: str, pos: int, start: int) -> bool:
 
 
 _CLOSE = r"""["'\u2019\u201d)\]}\u3009\u300b\u300d\u300f\u3011\uff09]*+"""
-_BREAK = re.compile(
-    rf"\n|[\u3002\uff01\uff1f]{_CLOSE}|[.!?]{_CLOSE}(?=\s|\Z)"
-    rf"|(?<=[가-힣\u3400-\u4dbf\u4e00-\u9fff])[.!?]{_CLOSE}(?![A-Za-z0-9])|(?P<space>\s)"
-)
+_BREAK = re.compile(rf"\n|[\u3002\uff01\uff1f]{_CLOSE}|[.!?]{_CLOSE}(?=\s|\Z)|(?P<space>\s)")
 
 
 def _cut(text: str, start: int, limit: int) -> int:
@@ -66,12 +62,17 @@ def _cut(text: str, start: int, limit: int) -> int:
         pos = match.end()
         if pos > end or _inside_character(text, pos, start):
             continue
-        if match["space"] and match.start() != preferred:
+        # Keep spaces after punctuation, but leave indentation on the next line.
+        if match["space"] and (match.start() != preferred or text[match.start() - 1] == "\n"):
             space = pos
         else:
             preferred = pos
-    if cut := preferred or space:
-        return cut
+    if preferred:
+        return preferred
+    # Keep indentation with the first word even when that word exceeds the limit.
+    line_start = start == 0 or text[start - 1] == "\n"
+    if space and not (line_start and text[start:space].isspace()):
+        return space
     while end > start and _inside_character(text, end, start):
         end -= 1
     if end <= start:
@@ -239,13 +240,15 @@ class LLMExtractor:
     # ------------------------------------------------------------------
 
     def _split(self, text: str) -> list[str]:
-        """Pack paragraphs and split any paragraph that exceeds the limit."""
+        """Pack paragraphs, split long ones and omit whitespace-only chunks."""
         if self.chunk_size < 1:
             raise ValueError("chunk_size must be positive")
         chunks: list[str] = []
         current = ""
         stripped = text.strip()
-        paragraphs = re.split(r"\n{2,}", stripped) if stripped else [text]
+        if not stripped:
+            return [] if text else [""]
+        paragraphs = re.split(r"\n{2,}", stripped)
         for para in paragraphs:
             if current and len(current) + 2 + len(para) > self.chunk_size:
                 chunks.append(current)
@@ -258,7 +261,7 @@ class LLMExtractor:
             current = current + "\n\n" + para if current else para[start:]
         if current:
             chunks.append(current)
-        return chunks or [""]
+        return [chunk for chunk in chunks if chunk.strip()]
 
     def _call_llm(self, prompt: str) -> str:
         """Dispatch prompt to the configured LLM backend and return raw text."""
@@ -292,8 +295,8 @@ class LLMExtractor:
     def _extract_chunk(
         self, chunk: str, source_id: str, chunk_index: int
     ) -> tuple[list[ExtractedNode], list[ExtractedEdge]]:
-        """Call Claude to extract nodes and edges from one chunk."""
-        prompt = textwrap.dedent(f"""
+        """Send one chunk to Claude without changing its whitespace."""
+        prompt = f"""
             You are an expert knowledge graph builder using the MetaOntology OS grammar.
 
             {_grammar_text()}
@@ -325,7 +328,7 @@ class LLMExtractor:
                 {{"from_space": "subject", "from_id": "example_agent", "relation": "owns", "to_space": "resource", "to_id": "example_project", "properties": {{}}}}
               ]
             }}
-        """).strip()
+        """.strip()
 
         raw = self._call_llm(prompt)
 
