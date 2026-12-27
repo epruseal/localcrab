@@ -23,7 +23,8 @@ SQLite가 롤백 저널을 쓰면 내보내는 동안 다른 쓰기가 기다린
 팩 색인을 쓰면 읽는 시간은 대체로 팩 크기를 따른다. 색인이 없으면 표 전체를 훑는다.
 복합 키를 쓰는 옛 그래프(`legacy_graph_layout`)는 먼저 [이관 문서](./migrations.md) 2절대로 옮긴다. 단일 파일은 5절을 따른다.
 SIGINT나 SIGTERM으로 중단하면 만들던 파일을 지우고 표준 출력에 JSON을 쓰지 않는다.
-SIGKILL이나 지우는 동안의 SIGINT로 끝나면 파일이 남을 수 있다.
+SIGKILL이나 정리하는 동안 온 신호로 끝나면 만들던 파일이 남을 수 있다.
+ZIP을 다 쓴 뒤 결과를 출력하기 전에 중단하면 완성한 파일이 남을 수 있다.
 
 ```json
 {"id":"seed","text":"","metadata":{"pack_id":"garden","user_id":null},"complete":true,"text_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
