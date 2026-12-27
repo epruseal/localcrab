@@ -111,9 +111,12 @@ def test_a_word_that_no_node_has_gets_the_largest_weight(make, seen):
     assert _cross_scores("가온 먼저", asked, (documents, df))["name"] == 1 > _cross_scores("가온 먼저", asked, (documents, df))["word"]
 
 
-def test_a_search_without_a_hit_tells_the_counts(make, seen):
+@pytest.mark.parametrize("memory", [False, True])
+def test_a_search_without_a_hit_tells_the_counts(make, seen, memory):
     """찾는 공간에 노드가 없어도 원문은 답이 된다. 빈도는 공간으로 좁히지 않는다."""
     hq = make(_common())
+    if memory:
+        hq._node_index_store = lambda: None  # type: ignore[method-assign]
     hq._doc_store.upsert_source("s", RIGHT, {"pack_id": "a", "space": "resource"})
     assert _ask(hq, spaces=["resource"]).results
     assert seen[0][0] == 80 and seen[0][1]["먼저"] == 40
