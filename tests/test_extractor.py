@@ -66,8 +66,7 @@ class TestSplitNormal:
 
         chunks = ext._split(text)
 
-        # p1+p2 (10+5=15, does not exceed 20) pack into one chunk; p3 (15)
-        # alone would push the running total to 30 > 20, so it starts a new chunk.
+        # 줄바꿈까지 세면 앞 두 문단은 17자다. 셋째 문단은 다음 조각에 들어간다.
         assert chunks == [f"{p1}\n\n{p2}", p3]
 
     def test_single_paragraph_stays_whole(self):
@@ -80,20 +79,22 @@ class TestSplitNormal:
 # ===========================================================================
 
 class TestSplitErrors:
-    def test_max_chars_smaller_than_every_paragraph_keeps_paragraphs_atomic(self):
-        """When chunk_size is smaller than any single paragraph, _split does
-        not further sub-split a paragraph — paragraph boundaries are the only
-        split points (per docstring: 'Split text into chunks at paragraph
-        boundaries'). Each paragraph becomes its own (oversized) chunk rather
-        than raising or silently truncating content."""
+    def test_splits_each_oversized_paragraph(self):
         ext = LLMExtractor(backend="cli", chunk_size=3)
         chunks = ext._split("aaaa\n\nbbbb\n\ncccc")
-        assert chunks == ["aaaa", "bbbb", "cccc"]
+        assert chunks == ["aaa", "a", "bbb", "b", "ccc", "c"]
 
-    def test_oversized_single_paragraph_is_not_split(self):
+    def test_splits_without_punctuation_at_limit(self):
         ext = LLMExtractor(backend="cli", chunk_size=20)
-        oversized = "Z" * 50
-        assert ext._split(oversized) == [oversized]
+        assert ext._split("Z" * 50) == ["Z" * 20, "Z" * 20, "Z" * 10]
+
+    @pytest.mark.parametrize("size", [0, 1])
+    def test_unsplittable_character_reports_error(self, size):
+        ext = LLMExtractor(backend="cli", chunk_size=size)
+        ext._call_llm = MagicMock(return_value="{}")
+        result = ext.extract_from_text("e\u0301", "sample")
+        assert result.errors and "chunk_size" in result.errors[0]
+        ext._call_llm.assert_not_called()
 
 
 # ===========================================================================
@@ -112,12 +113,78 @@ class TestSplitEdges:
         ext = LLMExtractor(backend="cli", chunk_size=100)
         assert ext._split("x") == ["x"]
 
-    def test_exact_boundary_tie_packs_together_not_split(self):
-        """Sum of two paragraph lengths (separator excluded) exactly equal to
-        chunk_size does not trigger a split — the condition is strict '>'."""
+    def test_limit_includes_paragraph_separator(self):
         ext = LLMExtractor(backend="cli", chunk_size=10)
-        chunks = ext._split("11111\n\n66666")
-        assert chunks == ["11111\n\n66666"]
+        assert ext._split("11111\n\n66666") == ["11111", "66666"]
+        assert ext._split("1111\n\n6666") == ["1111\n\n6666"]
+
+    @pytest.mark.parametrize("end", [". ", "! ", "? ", "\n", "\u3002"])
+    def test_prefers_sentence_or_line_end(self, end):
+        ext = LLMExtractor(backend="cli", chunk_size=7)
+        first = "앞" + end + "뒤" + end
+        assert ext._split(first + "마지막문장") == [first, "마지막문장"]
+
+    @pytest.mark.parametrize(("size", "expected"), [
+        (16, ["주소는 ", "example.com/a?b=", "1 이다 그리고 더"]),
+        (10, ["파일은 ", "cli.py 확인"]),
+        (6, ["보기는 ", "e.g 문장"]),
+        (9, ["가나다. ", "v1.2.3 ", "마바사"]),
+        (5, ["값은 ", "3.14다"]),
+        (6, ["했다.", "그리고 다음"]),
+        (9, ['"Done!" ', "Next word"]),
+        (8, ['그는 "OK!"', " 그랬다"]),
+        (7, ["앞 ", "(A!)B 뒤"]),
+        (8, ["(끝?)", "다음 문장이다"]),
+        (7, ["앞 ", "한글.py 뒤"]),
+        (6, ["前!\u201d", "다음 글이다"]),
+        (6, ["Go\uff1f", "Next 글"]),
+    ])
+    def test_cut_prefers_sentence_then_space_then_character(self, size, expected):
+        text = "".join(expected)
+        chunks = LLMExtractor(backend="cli", chunk_size=size)._split(text)
+        assert chunks == expected
+        assert "".join(chunks) == text
+        assert all(0 < len(chunk) <= size for chunk in chunks)
+
+    @pytest.mark.parametrize("unit", [
+        "e\u0301", "!\ufe0f", "👍🏽", "👩\u200d💻", "🇰🇷", "1\ufe0f\u20e3", "각",
+    ])
+    def test_keeps_combining_marks_and_emoji(self, unit):
+        ext = LLMExtractor(backend="cli", chunk_size=5)
+        for cut in range(1, len(unit)):
+            prefix = "a" * (5 - cut)
+            assert ext._split(prefix + unit + "z") == [prefix, unit + "z"]
+
+
+@pytest.mark.parametrize("paragraphs", [
+    [f"{i:03}" + "가" * 195 for i in range(40)],
+    [" ".join(f"w{i:05}" for i in range(1500))],
+], ids=["paragraphs", "long"])
+def test_prompts_cover_all_text(paragraphs):
+    """모델에 실제로 보낸 글을 이으면 문단과 낱말이 순서대로 모두 남는다."""
+    ext = LLMExtractor(backend="cli")
+    ext._call_llm = MagicMock(return_value="{}")
+    result = ext.extract_from_text("\n\n".join(paragraphs), "sample")
+    assert not result.errors
+    chunks = [
+        call.args[0].split("Text:\n            ---\n            ")[1].split("\n            ---")[0]
+        for call in ext._call_llm.call_args_list
+    ]
+    assert all(0 < len(chunk) <= ext.chunk_size for chunk in chunks)
+    assert ("\n\n" if len(paragraphs) > 1 else "").join(chunks) == "\n\n".join(paragraphs)
+
+
+@pytest.mark.parametrize(("text", "expected_body"), [
+    ("  처음\n\n\n끝  ", "처음\n\n끝"), ("\n\n", "\n\n"), ("가" * 2386, "가" * 2386),
+], ids=["paragraphs", "blank", "short"])
+def test_short_prompt_preserves_paragraph_format(text, expected_body):
+    ext = LLMExtractor(backend="cli")
+    ext._call_llm = MagicMock(return_value="{}")
+    ext._extract_chunk(expected_body, "sample", 0)
+    expected = ext._call_llm.call_args
+    ext._call_llm.reset_mock()
+    ext.extract_from_text(text, "sample")
+    ext._call_llm.assert_called_once_with(*expected.args)
 
 
 # ===========================================================================

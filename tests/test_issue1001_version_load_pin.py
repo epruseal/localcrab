@@ -204,17 +204,17 @@ def command(e, monkeypatch, folder, *args: str):
 
 @pytest.mark.parametrize("change", [False, True])
 def test_ingest_keeps_the_rest_of_the_files_out_of_the_new_pack(single, monkeypatch, tmp_path, change):
-    real, seen = Path.read_text, []
+    real, seen = Path.read_bytes, []
 
-    def read_text(self, *args, **kwargs):
-        """The command reads a file before it takes write.lock."""
+    def read_bytes(self, *args, **kwargs):
+        """명령은 write.lock을 잡기 전에 파일을 읽는다."""
         if self.parent == tmp_path / "in":
             if change and len(seen) == 1:
                 remake(single)
             seen.append(self.name)
         return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
     got = command(single, monkeypatch, tmp_path / "in", "ingest")
     stored = single.names("SELECT source_id FROM doc_sources")
     if change:

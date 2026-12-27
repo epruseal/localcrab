@@ -14,6 +14,7 @@ from typing import Any
 
 from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityConflict
 from opencrab.common.ids import stable_id
+from opencrab.common.text import TextFileError, read_text_file
 from opencrab.common.text import slugify as _common_slugify
 from opencrab.config import expand_user_path, get_settings
 from opencrab.locking import close_quietly, write_lock
@@ -55,9 +56,8 @@ _BATCH = 50
 # 서버가 확인에는 답해도 임베딩이 이만큼 잇달아 실패하면 남은 글은 임베딩하지 않는다.
 _GIVE_UP_AFTER = 10
 
-# _collect_notes 전용 화이트리스트: 파일 1건을 못 읽는 것(OSError)만 그 파일
-# 국소 문제로 본다.
-_COLLECT_ISOLATE: tuple[type[BaseException], ...] = (OSError,)
+# 수집할 때는 파일 하나를 열거나 글로 읽지 못한 경우만 격리한다.
+_COLLECT_ISOLATE: tuple[type[BaseException], ...] = (OSError, TextFileError)
 
 # 쓰기 루프(노트/폴더/태그/미해결링크) 전용 화이트리스트. 같은 OSError 라도
 # 여기서는 스토어 자체의 쓰기 불가(디스크 용량 부족 등, 전역 장애)를 뜻할 수
@@ -280,7 +280,7 @@ def normalize_wikilink(link: str) -> str:
 
 
 def build_note_record(root: Path, path: Path) -> NoteRecord:
-    raw = path.read_text(encoding="utf-8", errors="ignore")
+    raw, _ = read_text_file(path)
     modified_at = int(path.stat().st_mtime)  # 쓰는 동안에는 파일을 다시 보지 않는다(#342).
     frontmatter, body = parse_frontmatter(raw)
     rel_path = path.relative_to(root).as_posix()
@@ -370,8 +370,7 @@ def excerpt(text: str, limit: int = 1200) -> str:
 def _collect_notes(vault_root: Path) -> tuple[list[NoteRecord], list[dict[str, str]]]:
     """Read and parse the vault without holding the shared write lock.
 
-    한 파일을 못 읽는 ``OSError``(권한, 깨진 심볼릭 링크 등)는 그 파일만
-    건너뛰고 나머지 파일은 계속 수집한다(#190). 그 외 예외는 그대로 전파된다.
+    파일을 열거나 글로 읽지 못하면 그 파일만 건너뛴다(#190, #236). 그 외 예외는 그대로 전파한다.
     """
     notes: list[NoteRecord] = []
     failed: list[dict[str, str]] = []
@@ -463,10 +462,9 @@ def _note_nodes(note: NoteRecord, vault_root: Path) -> list[dict[str, Any]]:
 def _write_vault(
     vault_root: Path, stores: list[Any], notes: list[NoteRecord] | None, pack_id: str | None, lock: Callable[[], Any],
 ) -> dict[str, Any]:
-    # notes=None 분기는 실제 호출자가 없는 죽은 코드다(테스트 편의용 시그니처로
-    # 남겨둔다 -- #190 범위 밖). 도달할 경우에 대비해 튜플 언패킹만 안전하게
-    # 고치고, 그 경로의 수집 실패는 버려진다(도달 불가능하므로 무해).
-    notes = notes if notes is not None else _collect_notes(vault_root)[0]
+    failed_notes: list[dict[str, str]] = []
+    if notes is None:
+        notes, failed_notes = _collect_notes(vault_root)
     workspace_id = vault_workspace_id(vault_root)
 
     note_by_rel = {note.rel_path[:-3] if note.rel_path.endswith(".md") else note.rel_path: note for note in notes}
@@ -503,7 +501,6 @@ def _write_vault(
             nodes_without_vector += 1
 
     failed_items: list[dict[str, str]] = []
-    failed_notes: list[dict[str, str]] = []
     edge_props = {
         "source": "obsidian",
         "workspace_id": workspace_id,
