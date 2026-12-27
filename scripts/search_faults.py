@@ -48,6 +48,7 @@ RUN_BUDGET = {True: 900.0, False: 7200.0}  # key: smoke scale
 CHILD_TIMEOUT = {True: 120.0, False: 900.0}
 POLL = 0.02
 ALARM_GRACE = 10.0  # seconds for a timed-out child to write its stacks and end
+HOLD_NAP = 0.05  # seconds of one sleep of a child that waits for a signal
 STDERR_TAIL = 6000  # holds the stacks that a timed-out child writes (cmd_actor)
 
 HARD_CLASSES = ("leak", "dup", "scope_error", "warning_dropped")
@@ -473,6 +474,19 @@ def make_pending(directory: Path, keys: list[tuple[str, str]]) -> int:
 def _tag(name: str, data: Any) -> None:
     sys.stdout.write(f"@@ {name} {json.dumps(data, ensure_ascii=False, default=str)}\n")
     sys.stdout.flush()
+
+
+def _stop_here(name: str, data: Any, seconds: float) -> None:
+    """Announce that this child stops here, and wait for the signal of the parent.
+
+    The parent sends its signal as soon as it reads the tag. Python runs a signal handler between bytecodes, so a
+    SIGINT that comes just before the system call of a sleep waits until that sleep ends. The sleeps are therefore
+    short (issue 1185).
+    """
+    _tag(name, data)
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        time.sleep(HOLD_NAP)
 
 
 class Child:
@@ -2329,8 +2343,7 @@ def _actor_cli(role: str, directory: Path, args: argparse.Namespace) -> int:
             original_index(conn, row_to_node, space, node_id, meta)
             indexed["n"] += 1
             if indexed["n"] >= args.hold_at_docs:
-                _tag("held", {"docs": indexed["n"]})
-                time.sleep(args.timeout + 60)
+                _stop_here("held", {"docs": indexed["n"]}, args.timeout + 60)
 
         nbm.reindex_key = hold
     commands = {"backfill": cli.packs_bm25_index_backfill, "verify": cli.packs_bm25_index_verify,
@@ -2408,8 +2421,7 @@ def _actor_writer(directory: Path, args: argparse.Namespace) -> int:
 
         def paused(*a: Any, **kw: Any) -> None:
             if current["n"] == args.pause_at:
-                _tag("inside", {"n": current["n"]})
-                time.sleep(args.timeout + 60)
+                _stop_here("inside", {"n": current["n"]}, args.timeout + 60)
             original(*a, **kw)
 
         nbm.reindex_key = paused
@@ -2460,8 +2472,7 @@ def _actor_search(directory: Path, args: argparse.Namespace) -> int:
             if done > 0:
                 drains["n"] += 1
                 if drains["n"] >= args.hold_at_drain:
-                    _tag("held", {"drain": drains["n"], "done": done})
-                    time.sleep(args.timeout + 60)
+                    _stop_here("held", {"drain": drains["n"], "done": done}, args.timeout + 60)
             return done
 
         def hold_drain(conn: Any, row_to_node: Any, max_rows: int, **kwargs: Any) -> int:
