@@ -1246,6 +1246,25 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - `null`은 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 노드에 관계가 없다는 뜻이 아니다. 읽지 못했을 때는 `warnings`가 알린다.
 - 응답의 크기 예산(11절)이 뒤쪽 결과를 뺄 때 엣지의 상대가 빠질 수 있다. 그 id는 `edge_endpoints`에 남는다.
 
+### 결과 노드의 직접 관계 (#1151)
+
+"무엇이 X를 높이나"처럼 관계로만 답하는 질문에서 X는 대개 결과에 있지만 X와 바로 이어진 상대는 순위에서 밀린다. 그래서 자료가 아닌 노드의 결과에
+그 노드의 관계를 5개까지 싣는다(`_add_relations`).
+
+```json
+"relations": [{"relation": "raises", "from_id": "n1", "to_id": "n2", "name": "상대의 이름"}],
+"more_relations": true
+```
+
+- 노드의 공간이 `evidence`나 `resource`이면 싣지 않는다. 저장된 공간이 없으면 노드 유형의 공간으로 본다. 원문만 있는 결과와 개정본(`vrev:`)에도 싣지
+  않는다. 자료만 있는 답은 이 칸 때문에 길어지지 않는다.
+- `name`은 두 끝 가운데 이 결과가 아닌 쪽의 이름이다. `ontology_impact`와 같은 규칙(`node_name`)이고, 이름이 없으면 `null`이다.
+- 관계가 더 있으면 `more_relations`가 `true`이고 나머지는 `ontology_list_edges`로 읽는다. 관계를 찾지 못했으면 두 칸이 모두 없다.
+- 그래프 확장과 같은 `find_neighbors`(한 홉, 양쪽 방향)로 읽는다. 팩 범위와 `spaces`의 검사도, 관계와 방향의 갈래마다 하나씩 도는 차례도 같다.
+  `spaces`를 주면 그 밖의 상대는 나오지 않고, `more_relations`도 세지 않는다.
+- 순위와 재정렬 모델이 끝난 뒤에 읽는다. id, 차례, 점수, `graph_context`는 바뀌지 않는다. 접힌 구성원에는 싣지 않는다. 그 관계는 구성원의 id로 읽는다.
+- 노드 하나에 읽기가 한 번이다. 읽지 못한 노드가 있으면 나머지로 답하고 `warnings`가 그 수를 알린다.
+
 재현 명령:
 
 ```bash
@@ -1309,7 +1328,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 
 ### 항목 상한
 
-결과 항목의 `text`, `metadata`, `graph_context`에 든 문자열은 `QUERY_FIELD_CHAR_LIMIT`(글자 수)을 넘을 때만 `cap_query_item`이 앞부분만 싣는다. 접힌 결과의
+결과 항목의 `text`, `metadata`, `graph_context`, `relations`에 든 문자열은 `QUERY_FIELD_CHAR_LIMIT`(글자 수)을 넘을 때만 `cap_query_item`이 앞부분만 싣는다. 접힌 결과의
 `metadata.folded_duplicates.members`는 각각 결과 항목으로 처리한다.
 `selected_packs[i]`의 문자열도 같은 상한을 받는다. 항목의 `truncation` 키는 문자열이 잘렸거나 `text`가 변형됐을 때만 붙는다. 원문과 노드의 글을 함께 실은 `text`는 잘리지 않았으면 변형으로 치지 않는다(#1068).
 
@@ -1322,7 +1341,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 
 - 출처(`metadata.provenance`)는 자르지 않는다(#1092). 잘린 주소는 아무것도 가리키지 않는다.
 - 식별자 자리(`node_id`, `canonical`, `graph_context`의 `anchor_id`와
-  `edge_endpoints`와 `edge`, `selected_packs[i].pack_id`)와 객체 키는 자르지 않는다.
+  `edge_endpoints`와 `edge`, `relations`의 `from_id`와 `to_id`, `selected_packs[i].pack_id`)와 객체 키는 자르지 않는다.
 - 항목의 `truncation`은 다음 네 모양 중 하나이거나 없다: `limit_chars`와 `fields`만 가진 모양, 그 모양에 `source_locator`와 `full_text_tool`을 더한 모양, 그 모양에 `full_text_tool: "ontology_get_node"`를 더한 모양, 그 모양에 `full_text_unavailable`을 더한 모양.
 - `full_text_tool: "ontology_get_node"`는 잘린 부분이 노드의 글이고 그 노드를 읽을 수 있을 때 붙는다(#1068). 항목의 `node_id`를 넘기면 지금 저장된 속성을 자르지 않고 돌려준다.
 - `source_locator`와 `full_text_tool: "ontology_get_source_range"`는 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. `text`에 변형 표지가 없다. 증명 무효화 표지가 없다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 표시되는 `text`가 source 본문과 바이트 단위로 같거나 증명된 본문의 앞 4000자와 글자 단위로 같다.
@@ -1810,6 +1829,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `graph: neighbour search failed for N of M anchors` | 앵커 M개 가운데 N개의 이웃을 읽지 못했다. 나머지 앵커의 이웃은 결과에 있다 |
 | `graph: N revision nodes could not be read` | 원문으로만 맞은 개정본 N개의 노드를 읽지 못했다. 결과는 있고 `provenance`가 없다 |
 | `graph: the relations between the results could not be read` | 결과는 모두 있고, 결과끼리의 엣지만 `graph_context`에 없다(#1151) |
+| `graph: the relations of N of M results could not be read` | 결과는 모두 있고, 그 N개에 `relations`가 없다(#1151) |
 | `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
 
 - **모두 실패하면 오류다.** 실행한 검색(벡터, 키워드, 원문)이 모두 실패하면 결과가 없다고 답하지 않고 `search_failed`

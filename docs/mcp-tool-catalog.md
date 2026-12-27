@@ -147,6 +147,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - `ontology_query`는 팩 고르기의 경고(읽을 수 없거나 없는 팩, 빈 계열 등)를 최상위 `warnings`에 싣는다(#1299). `include_pack_provenance`가 `false`여도 남는다. `pack_filter.warnings`에도 그대로 있다.
 - `ontology_query`의 `offset`은 처음 `limit`개로 된 창 안의 위치다. `limit` 이상이면 맞는 결과가 더 있어도 0건이고 `warnings`가 알린다. `limit`을 키워야만 더 볼 수 있다. REST와 CLI도 같다(#1148).
 - `ontology_query`의 결과에서 `graph_context`가 `null`이면 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 관계가 없다는 뜻이 아니다. 엣지가 더 있으면 `more_edges`가 그 수다(#1151).
+- `ontology_query`의 결과가 자료(`evidence`, `resource`)가 아닌 노드이면 `relations`에 그 노드의 직접 관계가 5개까지 있다. `name`은 상대의 이름이다. `more_relations`가 `true`이면 나머지를 `ontology_list_edges`로 읽는다(#1151).
 - `ontology_query`의 `warnings`에 `question: no returned result contains 제99조의5`가 있으면 질문한 조문이나 별표가 돌려준 결과에 없다는 뜻이다. `온실관리법 제9조`처럼 법령 이름까지 적혀 있으면 그 번호가 다른 이름의 법령에만 있다는 뜻이다(줄인 이름으로 물었으면 정식 이름의 그 조문이 맞을 수 있으니 결과의 법령 이름을 확인한다). `QX1400R` 같은 품번이면 다른 품번의 값만 나온 것이다(#1302). 옆 조문이나 다른 품번을 근거로 답하지 말고 다시 찾거나 없다고 알린다(#664). 결과의 `relevance`는 재정렬 서버가 준 관련도이고 서버가 있을 때만 있다(#663, `docs/issue-663-rerank.md`).
 - 질문은 같은 언어로 적힌 글을 가장 잘 찾는다. 서버는 질문을 번역하지 않고, 다른 언어의 글을 놓쳐도 경고가 없다. 답이 다른 언어의 글에 있을 수 있으면 `ontology_query`를 그 언어로 한 번 더 부른다(#1324).
 - `ontology_query`에 `spaces`를 주면 관계 탐색도 그 공간 안에서만 한다(#52). 두 공간 사이의 관계가 필요하면 둘을 함께 준다.

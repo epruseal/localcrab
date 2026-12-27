@@ -32,6 +32,7 @@ MCP 도구 `ontology_query`는 결과 항목의 본문(`text`)과 `metadata`, `g
 | `metadata` (그래프 leg) | 이웃 노드의 속성 전체(`metadata=props`). `TextUnit` 이웃이면 `text` 속성에 본문 전체가 든다 | 없음 |
 | `metadata.folded_duplicates.members[i]` | 접힌 결과의 `to_dict()` 전체 | 없음 |
 | `graph_context` | `anchor_id`, `labels`, `relation_type`, `relationship_types`, `depth`, `edge_endpoints`(식별자 둘), 보강이 더하는 `edge`(정규 노드 참조 둘과 `relation`) | 없음 |
+| `relations[i]` (#1151) | `relation`, `from_id`, `to_id`, 상대 노드의 `name` | 없음 |
 | `selected_packs[i].matched` | 팩 선택이 만든 문자열 목록. 팩 메타데이터에서 나온 `source:<source_label>` 항목이 있다. `score_pack` 경로와 내용 검색 대체 경로가 만든다 | 없음 |
 | `spaces_filter_warnings`, `pack_filter.warnings` | 고정 문구, 팩 id를 이어 붙인 문자열(`_coverage_warnings`), 예외 유형명 | 없음 |
 | `subject_id`, `pack_filter.pack_ids` | 호출 주체와 팩 id 목록 | 없음 |
@@ -40,7 +41,7 @@ MCP 도구 `ontology_query`는 결과 항목의 본문(`text`)과 `metadata`, `g
 
 항목 상한의 대상이 아닌 자리와 근거:
 
-- 식별자 자리: 최상위 `node_id`, `canonical`(노드 참조와 `document_id`), `graph_context`의 `anchor_id`, `edge_endpoints`, `edge`, `selected_packs[i].pack_id`, `subject_id`, `pack_filter.pack_ids`. 식별자를 자르면 다른 대상을 가리키는 값이 되고 `resolved`는 참으로 남는다(`opencrab/services/canonical_ids.py`의 규칙: 비슷한 id로 대체하지 않는다). 그래프 스키마는 `node_id`의 길이를 검사하지 않는다.
+- 식별자 자리: 최상위 `node_id`, `canonical`(노드 참조와 `document_id`), `graph_context`의 `anchor_id`, `edge_endpoints`, `edge`, `relations[i]`의 `from_id`와 `to_id`, `selected_packs[i].pack_id`, `subject_id`, `pack_filter.pack_ids`. 식별자를 자르면 다른 대상을 가리키는 값이 되고 `resolved`는 참으로 남는다(`opencrab/services/canonical_ids.py`의 규칙: 비슷한 id로 대체하지 않는다). 그래프 스키마는 `node_id`의 길이를 검사하지 않는다.
 - 경고 문자열, 객체 키, `truncation`의 `fields[].path`, 숫자와 불리언.
 - 호출자 입력의 되돌림(`question`, `spaces_filter`).
 
@@ -81,6 +82,7 @@ MCP 도구 `ontology_query`는 결과 항목의 본문(`text`)과 `metadata`, `g
 
 - `text`, `metadata`. `folded`가 참이면 `metadata`의 최상위 키 `folded_duplicates`는 `skip_keys`에 둔다.
 - `graph_context`. 최상위 키 `anchor_id`, `edge_endpoints`, `edge`는 `skip_keys`에 둔다.
+- `relations`의 각 항목. 최상위 키 `from_id`, `to_id`는 `skip_keys`에 둔다(#1151).
 - 경로의 첫 원소는 그 키 이름이다. `node_id`, `canonical`, `score`, `raw_score`, `source`는 순회하지 않는다.
 
 `folded`가 참이면 `metadata["folded_duplicates"]["members"]`의 각 항목에 `cap_query_item(member, limit=limit, folded=False)`를 적용한다. 구성원의 `node_id`와 `canonical`은 구성원 항목의 최상위 자리이므로 순회 대상이 아니다.

@@ -13,6 +13,7 @@ import pytest
 
 from opencrab.ontology import leg_failure
 from opencrab.ontology.query import HybridQuery, QueryResult
+from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, cap_query_item
 from tests.test_capped_graph_reads import _raw, _seed, store  # noqa: F401
 
 A, B = "pack-a", "pack-b"
@@ -256,3 +257,131 @@ def test_a_failed_read_keeps_the_results_and_says_so(store, monkeypatch):  # noq
     outcome = _ask(store, [_hit("n1", 0.9), _hit("n2", 0.8)])
     assert _context(outcome) == {"n1": None, "n2": None}
     assert outcome.warnings == [leg_failure.LINKS_FAILED] and "secret-mark" not in leg_failure.LINKS_FAILED
+
+
+# --- 결과 노드의 직접 관계 ------------------------------------------------------
+
+
+def _star(graph, near, space="concept", **more):
+    """``hub``와 바로 이어진 노드 ``near``개."""
+    ids = [f"p{n}" for n in range(near)]
+    _seed(graph, [("hub", A, space), *((i, A, "concept") for i in ids)], [("hub", "about", i, A) for i in ids])
+
+
+def _name(graph, node_id, name, pack=A):
+    _set_props(graph, "graph_nodes", f"node_id='{node_id}'", f'{{"id": "{node_id}", "pack_id": "{pack}", "name": "{name}"}}')
+
+
+def _relations(outcome):
+    return {r.node_id: r.to_dict().get("relations") for r in outcome.results}
+
+
+@pytest.mark.parametrize("rerank", [True, False])
+def test_a_result_shows_the_relations_of_its_node(store, monkeypatch, rerank):  # noqa: F811
+    _seed(store, [("hub", A, "concept"), ("up", A, "claim"), ("down", A, "evidence"), ("alone", A, "concept")],
+          [("up", "raises", "hub", A), ("hub", "about", "down", A)])
+    _name(store, "up", "거름망 청소")
+    _name(store, "down", "down")  # 적재기가 이름 대신 넣은 id다.
+    outcome = _ask(store, [_hit("hub", 0.9), _hit("alone", 0.8)], rerank=rerank, limit=2)
+    found = _relations(outcome)
+    assert sorted(found["hub"], key=lambda r: r["from_id"]) == [
+        {"relation": "about", "from_id": "hub", "to_id": "down", "name": None},
+        {"relation": "raises", "from_id": "up", "to_id": "hub", "name": "거름망 청소"}]
+    assert "relations" not in outcome.results[1].to_dict() and outcome.warnings == []
+    assert not any("more_relations" in r.to_dict() for r in outcome.results)
+    # 다른 칸과 차례는 관계를 읽지 않을 때와 같다.
+    monkeypatch.setattr(HybridQuery, "_add_relations", lambda *_a: None)
+    without = _ask(store, [_hit("hub", 0.9), _hit("alone", 0.8)], rerank=rerank, limit=2)
+    assert [{k: v for k, v in r.to_dict().items() if k != "relations"} for r in outcome.results] == [
+        r.to_dict() for r in without.results]
+
+
+@pytest.mark.parametrize("near", [4, 5, 6, 9])
+def test_five_relations_are_shown_and_more_are_told(store, near):  # noqa: F811
+    _star(store, near)
+    [hub] = [r.to_dict() for r in _ask(store, [_hit("hub", 0.9)], limit=1).results]
+    assert len({r["to_id"] for r in hub["relations"]}) == len(hub["relations"]) == min(near, 5)
+    assert hub.get("more_relations") == (True if near > 5 else None)
+
+
+@pytest.mark.parametrize(("space", "shown"), [
+    ("evidence", False), ("resource", False), ("claim", True), ("lever", True), ("outcome", True), (None, True)])
+def test_a_source_node_shows_no_relations(store, space, shown):  # noqa: F811
+    _star(store, 7, space)
+    [hub] = _ask(store, [_hit("hub", 0.9)], limit=1).results
+    assert ("relations" in hub.to_dict()) == ("more_relations" in hub.to_dict()) == shown
+
+
+def test_an_old_node_without_a_space_has_the_space_of_its_type(store):  # noqa: F811
+    _star(store, 2, None)
+    _raw(store, f"UPDATE {store._table('graph_nodes')} SET node_type='TextUnit' WHERE node_id='hub'")
+    _raw(store, f"UPDATE {store._table('graph_edges')} SET from_type='TextUnit'")
+    assert _relations(_ask(store, [_hit("hub", 0.9)], limit=1)) == {"hub": None}
+
+
+def test_relations_stay_inside_the_packs_and_the_spaces(store):  # noqa: F811
+    _seed(store, [("hub", A, "concept"), ("in", A, "concept"), ("claim", A, "claim"), ("other", B, "concept"), ("loose", None, "concept"),
+                  ("behind", A, "concept")],
+          [("hub", "about", "in", A), ("hub", "about", "claim", A), ("hub", "about", "other", A), ("hub", "about", "loose", A),
+           ("hub", "about", "behind", B)])
+
+    def ends(**args):
+        [hub] = [r.to_dict() for r in _ask(store, [_hit("hub", 0.9)], limit=1, **args).results]
+        assert "more_relations" not in hub
+        return {r["to_id"] for r in hub.get("relations", [])}
+
+    assert ends() == {"in", "claim"}
+    assert ends(spaces=["concept"]) == {"in"}
+    assert ends(spaces=["claim"]) == set()
+
+
+def test_only_the_returned_places_read_their_relations(store, monkeypatch):  # noqa: F811
+    _seed(store, [(i, A, "concept") for i in ("n1", "n2", "n3", "x")] + [("doc", A, "evidence")],
+          [(i, "about", "x", A) for i in ("n1", "n2", "n3", "doc")])
+    asked = []
+    real = type(store).find_neighbors
+    monkeypatch.setattr(HybridQuery, "_graph_expand", lambda *_a, **_k: [])
+    monkeypatch.setattr(type(store), "find_neighbors", lambda self, **kw: asked.append(kw["node_id"]) or real(self, **kw))
+    hits = [_hit("n1", 0.9, "same"), _hit("n2", 0.8, "same"), _hit("doc", 0.7), _hit("raw", 0.6), _hit("n3", 0.5)]
+    outcome = _ask(store, hits, limit=3)
+    assert [r.node_id for r in outcome.results] == ["n1", "doc", "raw"] and asked == ["n1"]
+    [member] = outcome.results[0].metadata["folded_duplicates"]["members"]
+    assert member["node_id"] == "n2" and "relations" not in member
+
+
+def test_a_failed_relation_read_keeps_the_others_and_says_so(store, monkeypatch):  # noqa: F811
+    _seed(store, [("n1", A, "concept"), ("n2", A, "concept"), ("x", A, "concept")], [("n1", "about", "x", A), ("n2", "about", "x", A)])
+    real = type(store).find_neighbors
+
+    def broken(self, **kw):
+        if kw["node_id"] == "n1":
+            raise RuntimeError("secret-mark")
+        return real(self, **kw)
+
+    monkeypatch.setattr(HybridQuery, "_graph_expand", lambda *_a, **_k: [])
+    monkeypatch.setattr(type(store), "find_neighbors", broken)
+    outcome = _ask(store, [_hit("n1", 0.9), _hit("n2", 0.8)])
+    found = _relations(outcome)
+    assert found["n1"] is None and [r["to_id"] for r in found["n2"]] == ["x"]
+    assert outcome.warnings == [leg_failure.relations_failed(1, 2)] and "secret-mark" not in outcome.warnings[0]
+
+
+def test_an_article_in_the_name_of_a_related_node_is_shown(store):  # noqa: F811
+    """조문 경고(#664)는 답에 보이는 글을 모두 센다."""
+    _seed(store, [("hub", A, "concept"), ("law", A, "concept")], [("hub", "about", "law", A)])
+    _name(store, "law", "온실관리법 제9조")
+    result = QueryResult(source="vector", node_id="hub", score=1.0, text="글", relations=[
+        {"relation": "about", "from_id": "hub", "to_id": "law", "name": "온실관리법 제9조"}])
+    texts = HybridQuery._stored_texts([], [result], {}, lambda _i: None, lambda _i: None)
+    assert "온실관리법 제9조" in list(texts)
+
+
+def test_a_long_name_is_cut_and_the_ids_are_not():
+    long = "가" * (QUERY_FIELD_CHAR_LIMIT + 1)
+    relations = [{"relation": "about", "from_id": long, "to_id": "n2", "name": "짧다"},
+                 {"relation": "about", "from_id": "n1", "to_id": long, "name": long}]
+    item = QueryResult(source="vector", node_id="n1", score=1.0, text="글", relations=relations, more_relations=True).to_cap_item()
+    capped = cap_query_item(item)
+    assert capped["relations"] == [relations[0], {**relations[1], "name": long[:-1]}] and capped["more_relations"] is True
+    assert capped["truncation"]["fields"] == [{"path": ["relations", 1, "name"], "original_chars": len(long)}]
+    assert item["relations"][1]["name"] == long  # 넣은 값은 바뀌지 않는다.
