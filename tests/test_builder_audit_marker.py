@@ -64,6 +64,7 @@ class TestDocsAndAuditMarkers:
         # #148: the identity guard probes the doc slot; a bare MagicMock
         # answers with another MagicMock, which is fail-closed.
         docs.get_node_doc.return_value = None
+        docs.get_source.return_value = None
         docs.log_event.return_value = "ev-1"
         builder, pack_id = _make_builder(docs)
 
@@ -79,6 +80,7 @@ class TestDocsAndAuditMarkers:
         # #148: the identity guard probes the doc slot; a bare MagicMock
         # answers with another MagicMock, which is fail-closed.
         docs.get_node_doc.return_value = None
+        docs.get_source.return_value = None
         docs.log_event.side_effect = RuntimeError("insert failed")
         builder, pack_id = _make_builder(docs)
 
@@ -107,6 +109,7 @@ class TestDocsAndAuditMarkers:
         # #148: the identity guard probes the doc slot; a bare MagicMock
         # answers with another MagicMock, which is fail-closed.
         docs.get_node_doc.return_value = None
+        docs.get_source.return_value = None
         docs.upsert_node_doc.return_value = "node-doc-1"
         docs.log_event.return_value = "ev-2"
         builder, pack_id = _make_builder(docs)
@@ -129,6 +132,7 @@ class TestDocsAndAuditMarkers:
         # keep reporting success; only "audit" carries the failure.
         docs = MagicMock(available=True)
         docs.get_node_doc.return_value = None
+        docs.get_source.return_value = None
         docs.upsert_node_doc.return_value = "node-doc-2"
         docs.log_event.side_effect = RuntimeError("audit_log insert failed")
         builder, pack_id = _make_builder(docs)
@@ -150,6 +154,7 @@ class TestDocsAndAuditMarkers:
         # from a genuine audit failure.
         docs = MagicMock(available=True)
         docs.get_node_doc.return_value = None
+        docs.get_source.return_value = None
         docs.upsert_node_doc.side_effect = RuntimeError("nodes collection write failed")
         builder, pack_id = _make_builder(docs)
 
