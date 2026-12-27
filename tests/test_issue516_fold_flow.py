@@ -3,7 +3,7 @@
 Only two storage legs are controlled: the vector store ``query`` result and the
 rows of a real doc store. ``HybridQuery.query``, the real ``Reranker``, the real
 fold, the ``QueryResult`` conversion and the MCP handler run unchanged. No case
-sets ``text_transformed`` or builds a ``QueryResult`` by hand.
+sets ``node_unread`` or builds a ``QueryResult`` by hand.
 """
 
 from __future__ import annotations

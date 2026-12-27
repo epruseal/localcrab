@@ -319,9 +319,9 @@ class TestItemHandling:
         assert cap_selected_pack(entry, limit=LIMIT) is entry
         assert _json(entry) == before
 
-    def test_invalidated_proof_marks_cut_text_unavailable(self):
-        """B8-CUT. A valid proof alone gives a locator for cut text. The same item marked
-        invalidated gives no locator and is reported unavailable."""
+    def test_a_cut_text_without_a_proof_is_unavailable(self):
+        """B8-CUT. A valid proof gives a locator for cut text. The same item without it
+        gives no locator and is reported unavailable."""
         from opencrab.stores._source_integrity import strict_utf8_digest
 
         text = "y" * (LIMIT + 50)
@@ -329,14 +329,28 @@ class TestItemHandling:
         valid = cap_query_item(_item(text=text, _query_provenance=dict(proof)))
         assert valid["truncation"]["source_locator"]["source_id"] == "s1"
         assert valid["truncation"]["full_text_tool"] == "ontology_get_source_range"
-        invalid = cap_query_item(
-            _item(text=text, _query_provenance=dict(proof), _query_provenance_invalidated=True)
-        )
+        invalid = cap_query_item(_item(text=text))
         assert len(invalid["text"]) == LIMIT
         assert invalid["truncation"].get("full_text_unavailable") is True
         assert "source_locator" not in invalid["truncation"]
         assert "full_text_tool" not in invalid["truncation"]
         assert flow.find_reserved(invalid) == []
+
+    def test_a_whole_text_beside_a_cut_property_names_no_source(self):
+        """The locator reads the rest of the text, and here the text has no rest."""
+        proof = {"source_id": "s1", "pack_id": PACK, "source_digest": "0" * 64}
+        out = cap_query_item(_item(text="whole", metadata={"note": "n" * (LIMIT + 1)}, _query_provenance=proof))
+        assert out["truncation"] == {
+            "limit_chars": LIMIT, "fields": [{"path": ["metadata", "note"], "original_chars": LIMIT + 1}]}
+
+    def test_a_member_whose_node_could_not_be_read_tells_it(self):
+        """The block of the representative loses its private keys before the members are cut."""
+        item = self._folded("short", "", count=1)
+        item["metadata"]["folded_duplicates"]["members"][0]["_query_node_unread"] = True
+        out = cap_query_item(item, folded=True)
+        [member] = out["metadata"]["folded_duplicates"]["members"]
+        assert member["truncation"] == {"limit_chars": LIMIT, "fields": [], "full_text_unavailable": True}
+        assert "truncation" not in out and flow.find_reserved(out) == []
 
 
 # ---------------------------------------------------------------------------
@@ -889,8 +903,8 @@ class TestRealStores:
         assert node["found"] is True and node["properties"]["text"] == BIG
 
     def test_default_args_graph_node_source_gets_prefix_locator(self, stack):
-        # A source with a graph node: the BM25 leg adds the node text, and the
-        # merge slice keeps exactly the first 4000 characters of the vector body.
+        # A source with a graph node: the BM25 leg finds the node too. The source text
+        # fills the limit, so no node text follows it and its proof holds.
         _write(stack, BIG, "src:big")
         response = _ask_defaults(stack, "alpha beta")
         item = _by_id(response, "src:big")
@@ -1045,7 +1059,7 @@ def _private_tree() -> dict[str, Any]:
         "keep": "public",
         "nested": {"_source_classification": {"complete": True}, "deep": [
             {"_query_text_transformed": True, "_query_text_source_chars": 4001, "ok": 1},
-            ({"_query_provenance_invalidated": True, "ok": 2},),
+            ({"_query_provenance_invalidated": True, "_query_node_unread": True, "ok": 2},),
         ]},
     }
 
@@ -1072,11 +1086,3 @@ def test_all_public_cap_paths_share_recursive_sanitizer(path):
     assert public["nested"]["deep"][0] == {"ok": 1}
     assert public["nested"]["deep"][1] == ({"ok": 2},)
     assert private["nested"]["deep"][0]["_query_text_transformed"] is True  # input untouched
-
-
-def test_pre_cap_concat_below_limit_marks_unavailable():
-    flow.assert_merge_cap_cell("concat-below")
-
-
-def test_pre_cap_concat_at_limit_marks_unavailable():
-    flow.assert_merge_cap_cell("concat-at")

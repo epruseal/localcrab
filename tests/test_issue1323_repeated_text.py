@@ -245,14 +245,9 @@ def _result(text: str | None, **kw: Any) -> QueryResult:
     (_result(LONG, provenance=PROOF), _result(LONG), False),
     (_result(LONG), _result(LONG, provenance=PROOF), True),
     (_result(LONG), _result(LONG, node_has_rest=True), True),
-    (_result(LONG), _result(LONG, provenance=PROOF, provenance_invalidated=True), False),
-    (_result(LONG), _result(LONG, provenance=PROOF, text_transformed=True), False),
     (_result(CUT), _result(f"{CUT}\n끝줄", node_has_rest=True), True),
     (_result(CUT), _result(LONG), False),  # 줄 가운데에서 끊긴 글이다.
-    (_result(CUT, source_chars=len(LONG), provenance=PROOF), _result(CUT), False),
-    # 병합이 글을 앞 4,000자로 줄였으면 나머지가 같은지 알 수 없다.
-    (_result(CUT, source_chars=len(LONG)), _result(CUT, source_chars=len(LONG), provenance=PROOF), False),
-    (_result(LONG), _result(CUT, source_chars=len(LONG), provenance=PROOF), False),
+    (_result(LONG), _result(CUT, provenance=PROOF), False),
     (_result(LONG + "10"), _result(LONG + "100", provenance=PROOF), False),
     # 대표에서는 그 글의 끝이 4,000자 뒤에 있어 보이지 않는다.
     (_result(CUT), _result(f"앞줄\n{CUT}\n끝줄", node_has_rest=True), False),
@@ -277,7 +272,7 @@ def test_a_cut_member_keeps_its_text_and_its_locator(tmp_path, monkeypatch):
 
 
 def test_an_item_without_its_text_tells_nothing_about_it():
-    kept = {"provenance": PROOF, "provenance_invalidated": True, "text_transformed": True, "source_chars": 9000, "node_has_rest": True}
+    kept = {"provenance": PROOF, "node_unread": True, "node_has_rest": True}
     result = _result(BODY, metadata={"pack_id": "p", "note": LONG}, row_document_id="d1", text_repeated=True, **kept)
     item = result.to_cap_item()
     assert item == {**result.to_dict(), ROW_DOCUMENT_ID: "d1"} and "text" not in item
