@@ -98,6 +98,16 @@ def test_same_request_keeps_node(dep, same):  # noqa: F811
         assert stored(dep, "note#text")["source_id"] == "note"
 
 
+@pytest.mark.parametrize("as_node", [True, False])
+@pytest.mark.parametrize("extra", [{}, {"author": "lee"}])
+def test_a_node_that_already_is_the_text_counts_once(one, extra, as_node):  # noqa: F811
+    node = {"space": "evidence", "node_type": "TextUnit", "node_id": "note",
+            "properties": {"text": "reed", "source": "pack_ingest", **extra}}
+    answer = ingest(one, nodes=[node], text="reed", source_id="note", text_as_node=as_node)
+    assert (answer["status"], answer["added_nodes"], answer["evidence_node"]) == ("ok", 1, "note")
+    assert stored(one, "note").items() >= extra.items()
+
+
 def test_resume_creation_with_derived_text(one):  # noqa: F811
     key = pack._text_source_id("reed", "morning", "daffodil")
     node = {"space": "evidence", "node_type": "TextUnit", "node_id": key, "properties": {"text": "buttercup"}}

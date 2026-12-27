@@ -172,6 +172,30 @@ def test_foreign_node_without_vector(dep, tmp_path, incremental, monkeypatch):  
     assert _load(dep, tmp_path / "own", rows[::2], incremental) == (2, 0)
 
 
+@pytest.mark.parametrize("space", ["resource", "concept"])
+def test_metadata_update_checks_the_node_owner(dep, tmp_path, space):  # noqa: F811
+    """글은 같고 메타데이터만 바뀐 청크도 다른 팩의 노드가 가진 id면 거부한다."""
+    from opencrab.pack.ownership import create_pack
+    from tests.test_prepared_load import _Loads
+
+    loads, other = _Loads(dep), create_pack(dep.sql, dep.user_id, "moss")
+
+    def put(mark):
+        rows = [{"id": key, "text": key, "metadata": {"mark": mark}} for key in ("leaf", "free")]
+        return loads([], rows, pack=other, prepared=False)[1][:5]
+
+    assert put(1) == (2, 0, 0, 0, 0)
+    with loads.raw():
+        if space == "resource":
+            dep.graph.upsert_node("Document", "leaf", {"pack_id": PACK, "title": "fern"}, space)
+        else:
+            dep.docs.upsert_node_doc(space, "Topic", "leaf", {"pack_id": PACK, "name": "fern"})
+    assert put(2) == (0, 0, 1, 0, 1)
+    for key, mark in (("leaf", 1), ("free", 2)):
+        assert dep.docs.get_source(key)["metadata"]["mark"] == mark
+        assert dep.vec.get_by_id(key)["metadata"]["mark"] == mark
+
+
 def test_source_checks_other_spaces(dep, monkeypatch):  # noqa: F811
     from opencrab.pack.ownership import create_pack
     from tests.test_issue1090_claim_status import _rest

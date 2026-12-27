@@ -4537,7 +4537,7 @@ def _filter_chunk_owners(docs, pack_name: str, ids: list[str], *columns: list) -
     blocked = docs.foreign_node_ids(ids, pack_name, graph=True)
     if not blocked:
         return 0
-    if not columns:  # 건별 재시도
+    if not columns:  # 한 건의 쓰기
         raise ValueError("A node of another pack owns this id.")
     keep = [i for i, key in enumerate(ids) if key not in blocked]
     for column in (ids, *columns):
@@ -5037,6 +5037,7 @@ def load_chunks_incremental(
             elif strip_retired_keys(live[1]) != meta:
                 try:
                     with (write_unit() if atomic else contextlib.nullcontext()):
+                        _filter_chunk_owners(docs, pack_name, [chunk_id])
                         updated = _vec_meta_update(vec, chunk_id, meta, pack_name)
                         if updated:
                             ingested()  # 원자 단위가 아니면 아래 원문 쓰기가 실패해도 벡터는 이미 바뀌었다.

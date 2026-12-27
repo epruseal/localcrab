@@ -1165,7 +1165,7 @@ def _ingest_into_pack(
                         stores["evidence_node"] = "; ".join(failures)
                     else:
                         evidence_node = source_id
-                        added_nodes += 1
+                        added_nodes += source_id not in landed_ids
                         stores["evidence_node"] = "ok"
                     if store_write_succeeded(evidence_stores or {}, "graph"):
                         billable_write = True
@@ -1215,9 +1215,9 @@ def _ingest_into_pack(
                     # #1184: a slot that a node of this request still needs is not in ``slots``.
                     slot, slot_props = stored or (slots[0], node_props)
                     settled = len(final_rejections)
-                    kept_as_is = stored is not None and any(
+                    kept_as_is = stored is not None and (slot in landed_ids or any(
                         slot_props.get(key) != node_props.get(key) for key in ("title", "source")
-                    )
+                    ))
                     outcome, receipt = _store_text_under_derived_id(
                         ctx, pack_id, source_id, slot, slot_props,
                         node_errors, stores, final_rejections, defer_conflict=True, create_load=create_load,
@@ -2471,8 +2471,8 @@ def _plan_create(
                     "type": "boolean",
                     "default": True,
                     "description": (
-                        "False adds a doc_sources row and embeds the raw text. It makes no node "
-                        "for a too long source id."
+                        "False adds a doc_sources row and embeds the raw text, unless the request "
+                        "has a node at the id."
                     ),
                 },
             },
@@ -2817,8 +2817,8 @@ def _plan_ingest(
                     "type": "boolean",
                     "default": True,
                     "description": (
-                        "False adds a doc_sources row and embeds the raw text. It makes no node "
-                        "for a too long source id."
+                        "False adds a doc_sources row and embeds the raw text, unless the request "
+                        "has a node at the id."
                     ),
                 },
                 "title": {
