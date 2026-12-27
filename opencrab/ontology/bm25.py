@@ -209,7 +209,7 @@ def bm25_score(
     q_tokens: list[str],
     tf_map: Any,
     idf: dict[str, float],
-    dl: int,
+    dl: float,
     avgdl: float,
     slots: Slots | None = None,
 ) -> float:

@@ -11,8 +11,8 @@ Approach:
   - BM25 cross-score: when the original query text is available, additionally
     scores each result's text against the query using in-memory BM25.
   - Final score = alpha * rrf_score + (1-alpha) * bm25_cross_score
-  - Similarity (#1258): ``mix_similarity`` then takes the mean of that score and
-    the cosine similarity of each result to the question.
+  - Similarity (#1258): ``mix_similarity`` then takes a weighted mean of that score and the cosine
+    similarity of each result to the question. The similarity weight rises from 1 to 3 as word coverage falls (#1338).
   - Language (#1314): ``by_similarity`` then places the Korean texts for a question without Hangul.
   - Name (#1292): ``raise_named`` then raises the result whose name is nearly the question.
   - Identifier (#1322): ``raise_sure`` then raises the results that hold a rare sure name of the question.
@@ -44,6 +44,8 @@ _ALPHA = 0.5   # weight for RRF vs BM25 cross-score (#1305)
 # #1257: the cross score reads only this many first characters of a text. The time to tokenise
 # follows the length, and the texts of a query have no limit. The answer keeps the whole text.
 _CROSS_CHARS = 4000
+# #1338: the similarity weighs this much more than 1 when no text has a word of the question.
+_NO_WORDS = 2
 # #1292: a name must be more alike to the question than this to raise its result.
 _ALIKE = 0.5
 # #1292: this many results of one pack with one name are records of one thing, not the thing itself.
@@ -145,25 +147,48 @@ def _merge_duplicate(existing: dict[str, Any], item: dict[str, Any]) -> None:
         existing["graph_context"] = item["graph_context"]
 
 
-def _cross_scores(query: str, texts: Mapping[str, str], counts: WordCounts) -> dict[str, float]:
+class _CrossScores(dict[str, float]):
+    """The word score of each text, and the ``cover`` of the question by the best one (#1338)."""
+
+    cover = 0.0
+
+
+class Ranked(list[dict[str, Any]]):
+    """The results of ``Reranker.rerank``.
+
+    ``cover`` tells how much of the words of the question the best text has, from 0 to 1 (#1338).
+    It is 1 when nobody measured it.
+    """
+
+    cover = 1.0
+
+
+def _cross_scores(query: str, texts: Mapping[str, str], counts: WordCounts) -> _CrossScores:
     """How well the words of each text match the question, as a part of the best text (#1305).
 
     The function is the one of the node BM25 search, so a rare name counts more than a common
     word, and a word counts once whatever number of its pieces the text has. ``counts`` comes
     from that search. A word that no node has gets the largest weight: a source can have it.
     Without counts each word has the same weight. The mean length is that of ``texts``.
+
+    A part of the best text does not tell whether that text is good: a text with one common word
+    can be the best one. ``cover`` tells it (#1338). It is the score of the best text as a part of the
+    score of a text of the mean length that has each word of the question.
     """
     terms, forms = _query_terms(query)
     if not terms:
-        return dict.fromkeys(texts, 0.0)
+        return _CrossScores(dict.fromkeys(texts, 0.0))
     documents, df = counts
     words = {key: _tokenize(text[:_CROSS_CHARS]) for key, text in texts.items()}
     idf = query_idf(documents, {term: df.get(term, 0) for term in terms}, forms, set().union(*words.values()))
     mean = sum(map(len, words.values())) / max(len(words), 1)
     slots = name_slots(forms)
     scores = {key: bm25_score(terms, Counter(own), idf, len(own), mean, slots) for key, own in words.items()}
-    best = max(scores.values(), default=0.0) or 1.0
-    return {key: score / best for key, score in scores.items()}
+    best = max(scores.values(), default=0.0)
+    cross = _CrossScores({key: score / (best or 1.0) for key, score in scores.items()})
+    ideal = bm25_score(terms, Counter(terms), idf, mean, mean, slots)
+    cross.cover = min(1.0, best / ideal) if ideal else 0.0
+    return cross
 
 
 class Reranker:
@@ -182,7 +207,7 @@ class Reranker:
         top_k: int | None = 10,
         use_bm25_cross: bool = True,
         counts: WordCounts = (0, {}),
-    ) -> list[dict[str, Any]]:
+    ) -> Ranked:
         """
         Merge multiple result lists and rerank using RRF + BM25.
 
@@ -206,7 +231,7 @@ class Reranker:
 
         Returns
         -------
-        Reranked list of result dicts with added 'rerank_score' field.
+        Reranked list of result dicts with added 'rerank_score' field, and the ``cover`` of the question.
         """
         # Collect all unique results keyed by node_id
         all_results: dict[str, dict[str, Any]] = {}
@@ -222,7 +247,7 @@ class Reranker:
                     _merge_duplicate(all_results[nid], item)
 
         if not all_results:
-            return []
+            return Ranked()
 
         # RRF: accumulate reciprocal rank from each source list
         rrf_scores: dict[str, float] = defaultdict(float)
@@ -238,7 +263,7 @@ class Reranker:
             max_rrf = 1.0
 
         # BM25 cross-score (query vs each result's text)
-        bm25_cross: dict[str, float] = {}
+        bm25_cross = _CrossScores()
         if use_bm25_cross:
             bm25_cross = _cross_scores(query, {nid: item.get("text") or "" for nid, item in all_results.items()}, counts)
 
@@ -258,7 +283,9 @@ class Reranker:
 
         final.sort(key=lambda x: x[1], reverse=True)
 
-        output = []
+        output = Ranked()
+        if use_bm25_cross:
+            output.cover = bm25_cross.cover
         for nid, score in final[:top_k]:
             item = dict(all_results[nid])
             item["rerank_score"] = score
@@ -267,19 +294,25 @@ class Reranker:
         return output
 
 
-def mix_similarity(items: list[dict[str, Any]], similarity: Mapping[str, float]) -> list[dict[str, Any]]:
-    """Rank the results of ``Reranker.rerank`` again by the mean of their score and their similarity (#1258).
+def mix_similarity(
+    items: list[dict[str, Any]], similarity: Mapping[str, float], cover: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Rank the results of ``Reranker.rerank`` again by a mean of their score and their similarity (#1258).
 
     The ranks of the legs do not tell a result that the vector search nearly found from one that
     is far from the question. ``similarity`` is the cosine similarity to the question by
     ``node_id``. A result without one counts as one in the middle: it gets the median of the others.
     Equal means keep their order. Without any similarity the items come back as they are.
+
+    #1338: ``cover`` (``Ranked.cover``) sets the weight of the similarity. The score weighs 1.
+    The similarity weighs 1 at full coverage and 3 at zero coverage.
     """
     known = [similarity[item["node_id"]] for item in items if item["node_id"] in similarity]
     if not known:
         return items
     middle = median(known)
-    mixed = [((item["rerank_score"] + similarity.get(item["node_id"], middle)) / 2, item) for item in items]
+    weight = 1 + _NO_WORDS * (1 - cover)
+    mixed = [((item["rerank_score"] + weight * similarity.get(item["node_id"], middle)) / (1 + weight), item) for item in items]
     mixed.sort(key=lambda pair: pair[0], reverse=True)
     return [{**item, "rerank_score": round(score, 4)} for score, item in mixed]
 
