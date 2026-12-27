@@ -200,11 +200,6 @@ def question_names(text: str) -> set[str]:
     return {word for word in found if is_name(word)}
 
 
-def ascii_words(token: str) -> list[str]:
-    """The words of ASCII letters, digits and ``_`` in one word of a question, in lower case ("LG전자" gives "lg")."""
-    return _ASCII_PART_RE.findall(token.lower())
-
-
 # The key of a BM25 or FTS hit that holds a rare sure name of the question (``sure_names``), with the names (#1322).
 # As ``RARE_NAME``, it is absent when the search cannot tell and it never reaches a QueryResult.
 SURE_NAMES = "_sure_names"

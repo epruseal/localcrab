@@ -35,7 +35,6 @@ import numpy as np
 from opencrab.ontology.text_cues import (
     RARE_NAME_DOCS,
     Word,
-    ascii_words,
     is_name,
     question_words,
     stacked_forms,
@@ -827,6 +826,9 @@ def rank(
     if not words:
         return _EMPTY
     names = {word: name.lower() for word in words if (name := _own_name(word))}
+    # Only these can be absent (#1302). A row or a node can hold an added name (#1335) in a form that no search
+    # counts for it: "MP3" in "MP3플레이어".
+    asked = frozenset(names[word] for word in question_words(query) if word in names)
     # The first read pins the snapshot; the cache opens only after it (#667 rule).
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
     cache = open_cache() if open_cache is not None and committed else None
@@ -841,18 +843,14 @@ def rank(
             cache.put(("rows", scope.key), in_scope)
     n_scope = len(in_scope.rowids)
     if n_whole <= 0 or tokens_whole <= 0 or n_scope <= 0 or in_scope.tokens <= 0:
-        return replace(_EMPTY, absent_names=frozenset(names.values()))
+        return replace(_EMPTY, absent_names=asked)
 
     avgdl_whole = float(tokens_whole) / float(n_whole)
     forms = _Forms(conn, in_scope, n_whole, avgdl_whole, cache)
     rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
     grouped = [rows_of[word] for word in words]
     # A common word has only the rows of its written form, so the number of rows tells about the name (#1302).
-    absent = frozenset(names.values()) - {name for word, name in names.items() if rows_of[word][2]}
-    sure = sure_names(query)
-    # A document with only "MP3플레이어" has the name "MP3" too (#1335). But such rows do not tell how rare the name
-    # is: a question with a particle ("MP3는") does not count them.
-    absent -= {part for word in rows_of.keys() - names.keys() if rows_of[word][2] for part in ascii_words(word.token) if part in sure}
+    absent = asked - {name for word, name in names.items() if rows_of[word][2]}
     candidates = np.unique(np.concatenate([where for where, _counts, _n in grouped]))
     if scope.exclude_revisions:
         # #842: the version scope has no version (prefix test only). The row map flags
@@ -870,6 +868,7 @@ def rank(
     holders = {name: np.unique(np.concatenate([where for where, _n in found])) for name, found in said.items()}
     # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
     n_holders = {name: max(len(holders[name]), *(n for _where, n in found)) for name, found in said.items()}
+    sure = sure_names(query)
     common = frozenset(name for name in sure if n_holders[name] > RARE_NAME_DOCS)
     if not len(candidates):
         return replace(_EMPTY, absent_names=absent, common_names=common)
