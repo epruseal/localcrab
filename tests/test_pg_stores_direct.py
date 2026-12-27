@@ -23,9 +23,11 @@ pytestmark = pytest.mark.skipif(
 if PG_URL:
     from sqlalchemy import create_engine, text
 
+    from opencrab.common.graph_identity import GraphSchemaMigrationRequired
     from opencrab.stores.pg_doc_store import PgDocStore
     from opencrab.stores.pg_graph_store import PGGraphStore
     from opencrab.stores.pg_vector_store import PgVectorStore, _build_where_sql
+    from opencrab.stores.sqlite_vec_store import VectorTableMismatchError
 
 
 @pytest.fixture
@@ -38,6 +40,23 @@ def pg_engine():
 def _drop_schema(pg_engine, schema: str) -> None:
     with pg_engine.begin() as conn:
         conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+
+
+def test_graph_partial_schema_remains_readable(pg_engine):
+    """표 하나만 있으면 읽기는 허용하고 쓰기는 이행을 요구한다."""
+    schema = f"t{uuid.uuid4().hex[:12]}_partial"
+    try:
+        with pg_engine.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            conn.execute(text(f'CREATE TABLE "{schema}".graph_nodes (node_id text)'))
+        store = PGGraphStore(pg_engine, schema=schema)
+        assert store.available
+        assert store.graph_schema_state() == "partial"
+        assert store.count_nodes() == 0
+        with pytest.raises(GraphSchemaMigrationRequired):
+            store.upsert_node("Item", "a", {})
+    finally:
+        _drop_schema(pg_engine, schema)
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +405,102 @@ def test_pg_shared_uow_commit_and_rollback(pg_engine, monkeypatch) -> None:
 
 
 class TestPgVectorStoreDirect:
+    @pytest.mark.parametrize(("column", "key", "actual"), [
+        ("embedding vector(3)", ", PRIMARY KEY (node_id)", "vector(3)"),
+        ("embedding vector", ", PRIMARY KEY (node_id)", "vector"),
+        ("embedding text", ", PRIMARY KEY (node_id)", "text"),
+        ("embedding bit(4)", ", PRIMARY KEY (node_id)", "bit"),
+        ("document text", ", PRIMARY KEY (node_id)", "없음"),
+        ("embedding vector(4)", "", "vector(4)"),
+        ("embedding vector(4)", ", PRIMARY KEY (pack_id)", "vector(4)"),
+        ("embedding vector(4)", ", PRIMARY KEY (node_id, pack_id)", "vector(4)"),
+        ("embedding vector(4)", ", UNIQUE (node_id)", "vector(4)"),
+    ])
+    def test_rejects_wrong_table(self, pg_engine, column, key, actual):
+        """기본 키나 차원이 다르면 표를 열지 않는다."""
+        table = f"t{uuid.uuid4().hex[:12]}_wrong"
+        try:
+            with pg_engine.begin() as conn:
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+                conn.execute(text(f"CREATE TABLE {table} (node_id text, pack_id text, {column}{key})"))
+            with pytest.raises(VectorTableMismatchError) as caught:
+                PgVectorStore(pg_engine, _fake_embed(4), dim=4, collection_name=table)
+            message = str(caught.value)
+            assert table in message and f"embedding={actual}." in message and "EMBED_DIM=4" in message
+            if actual == "vector(4)":
+                assert "PRIMARY KEY (node_id)" in message
+        finally:
+            with pg_engine.begin() as conn:
+                conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+
+    def test_rejects_vector_type_of_another_extension(self, pg_engine):
+        """다른 확장이 만든 같은 이름의 형은 차원이 같아도 받지 않는다."""
+        name = f"t{uuid.uuid4().hex[:12]}"
+        with pg_engine.connect() as conn:
+            if not conn.execute(text("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")).scalar():
+                pytest.skip("C 함수로 형을 만들려면 슈퍼유저가 필요하다.")
+        try:
+            with pg_engine.begin() as conn:
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+                conn.execute(text(f"CREATE SCHEMA {name}"))
+                conn.execute(text(f"CREATE TYPE {name}.vector"))
+                for args, result, call in (
+                    ("cstring, oid, integer", f"{name}.vector", "vector_in"),
+                    (f"{name}.vector", "cstring", "vector_out"),
+                    ("cstring[]", "integer", "vector_typmod_in"),
+                ):
+                    conn.execute(text(f"CREATE FUNCTION {name}.{call}({args}) RETURNS {result} "
+                                      f"AS '$libdir/vector', '{call}' LANGUAGE C IMMUTABLE STRICT"))
+                conn.execute(text(f"CREATE TYPE {name}.vector (INPUT={name}.vector_in, OUTPUT={name}.vector_out, "
+                                  f"TYPMOD_IN={name}.vector_typmod_in, STORAGE=external)"))
+                conn.execute(text(f"CREATE TABLE {name} (node_id text PRIMARY KEY, embedding {name}.vector(4))"))
+            with pytest.raises(VectorTableMismatchError) as caught:
+                PgVectorStore(pg_engine, _fake_embed(4), dim=4, collection_name=name)
+            assert caught.value.reason == "kind" and f"embedding={name}.vector." in str(caught.value)
+        finally:
+            with pg_engine.begin() as conn:
+                conn.execute(text(f"DROP TABLE IF EXISTS {name}"))
+                conn.execute(text(f"DROP SCHEMA IF EXISTS {name} CASCADE"))
+
+    def test_reopens_mixed_case_collection(self, pg_engine):
+        """제품이 만든 표를 다시 연다. 설정 이름의 대문자는 SQL의 소문자 규칙을 따른다."""
+        table = f"Samples_{uuid.uuid4().hex[:12]}"
+        try:
+            for _ in range(2):
+                store = PgVectorStore(pg_engine, _fake_embed(4), dim=4, collection_name=table)
+                assert store.available
+                store.close()
+        finally:
+            with pg_engine.begin() as conn:
+                conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+
+    def test_migration_checks_before_copy(self, pg_engine, monkeypatch):
+        """차원이 없는 표에는 첫 배치도 쓰지 않는다."""
+        import sqlite3
+        from contextlib import closing
+        from pathlib import Path
+
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+        from scripts import migrate_sqlite_to_pg as migration
+
+        table = f"t{uuid.uuid4().hex[:12]}_copy"
+        try:
+            with pg_engine.begin() as conn:
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+                conn.execute(text(f"CREATE TABLE {table} (node_id text PRIMARY KEY, pack_id text, "
+                                  "embedding vector, document text, metadata jsonb)"))
+            with closing(sqlite3.connect(":memory:")) as src:
+                src.row_factory = sqlite3.Row
+                src.execute("CREATE TABLE samples (node_id, pack_id, embedding, document, metadata)")
+                src.execute("INSERT INTO samples VALUES ('a', 'p', zeroblob(16), 'text', '{}')")
+                with pytest.raises(VectorTableMismatchError):
+                    migration._migrate_vector(src, pg_engine, "samples", table, 4, 10, 1, None, False)
+            with pg_engine.connect() as conn:
+                assert conn.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 0
+        finally:
+            with pg_engine.begin() as conn:
+                conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+
     def test_invalid_collection_name_rejected(self, pg_engine) -> None:
         with pytest.raises(ValueError, match="Unsafe collection_name"):
             PgVectorStore(

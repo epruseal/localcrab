@@ -44,6 +44,7 @@ import re
 from contextlib import contextmanager
 from typing import Any
 
+from opencrab.observability.db_errors import safe_error_text
 from opencrab.ontology.text_cues import without_particles, words_and_names
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._graph_common import decode_properties
@@ -246,7 +247,7 @@ class PgDocStore(_SqlDocStoreBase):
             self._available = True
             logger.info("PgDocStore initialised (schema=%s)", self._schema)
         except Exception as exc:
-            logger.warning("PgDocStore init failed: %s", exc)
+            logger.warning("PgDocStore init failed: %s", safe_error_text(exc))
             self._available = False
             return
 

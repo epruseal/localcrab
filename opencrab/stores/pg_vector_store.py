@@ -65,6 +65,7 @@ import math
 from collections.abc import Callable
 from typing import Any
 
+from opencrab.observability.db_errors import safe_error_text
 from opencrab.stores import _prepared_embeddings
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
 from opencrab.stores._graph_common import decode_properties
@@ -84,8 +85,58 @@ from opencrab.stores._vector_base import (
     validate_vector_values,
     where_terms,
 )
+from opencrab.stores.sqlite_vec_store import VectorTableMismatchError
 
 logger = logging.getLogger(__name__)
+
+
+class PgVectorTableMismatchError(VectorTableMismatchError):
+    """PostgreSQL 벡터 표의 기본 키나 임베딩 형이 설정과 다르다.
+
+    ``reason``은 ``primary_key``, ``kind``, ``dim`` 중 하나다.
+    """
+
+    def __init__(self, table: str, dim: int, has_key: bool, kind: str | None, typmod: int) -> None:
+        self.table = table
+        self.expected_dim = dim
+        actual_dim = typmod if kind == "vector" and typmod > 0 else None
+        self.found = [(table, actual_dim)]
+        self.reason = "dim" if kind == "vector" else "kind"
+        if not has_key:
+            self.reason = "primary_key"
+        actual = f"vector({actual_dim})" if actual_dim else kind or "없음"
+        key = "" if has_key else " PRIMARY KEY (node_id)가 없다."
+        RuntimeError.__init__(
+            self,
+            f"PostgreSQL 벡터 표({table})를 열 수 없다.{key} 현재 embedding={actual}. "
+            f"설정은 EMBED_DIM={dim}이다. EMBED_COLLECTION과 표 정의를 확인한다.",
+        )
+
+
+def check_vector_table(conn: Any, table: str, dim: int) -> None:
+    """색인 생성과 일괄 복사 전에 실제로 쓰는 표의 기본 키와 차원을 확인한다."""
+    from sqlalchemy import text
+
+    # 다른 확장도 `vector`라는 형을 둘 수 있다. pgvector의 스키마 밖의 형은 스키마를 붙여 읽는다.
+    rows = conn.execute(text(
+        "SELECT a.attname, CASE WHEN t.typnamespace IN ('pg_catalog'::regnamespace, "
+        "(SELECT extnamespace FROM pg_extension WHERE extname = 'vector')) THEN t.typname::text "
+        "ELSE t.typnamespace::regnamespace::text || '.' || t.typname::text END, a.atttypmod, EXISTS ("
+        "SELECT 1 FROM pg_constraint k WHERE k.conrelid = a.attrelid "
+        "AND k.contype = 'p' AND k.conkey = ARRAY[a.attnum]) "
+        "FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid "
+        "WHERE a.attrelid = to_regclass(:table) AND a.attnum > 0 AND NOT a.attisdropped "
+        "AND a.attname IN ('node_id', 'embedding')"
+    ), {"table": table})
+    has_key = False
+    kind, typmod = None, -1
+    for name, type_name, modifier, primary in rows:
+        if name == "node_id":
+            has_key = primary
+        elif name == "embedding":
+            kind, typmod = type_name, modifier
+    if not has_key or kind != "vector" or typmod <= 0 or typmod != dim:
+        raise PgVectorTableMismatchError(table, dim, has_key, kind, typmod)
 
 
 def _metadata_fields(raw: Any) -> dict[str, Any]:
@@ -252,7 +303,7 @@ class PgVectorStore:
                 conn.execute(text("SELECT 1"))
             self._available = True
         except Exception as exc:  # pragma: no cover - init failure path
-            logger.warning("PgVectorStore connect failed: %s", exc)
+            logger.warning("PgVectorStore connect failed: %s", safe_error_text(exc))
             self._available = False
 
     def _ensure_schema(self) -> None:
@@ -273,6 +324,7 @@ class PgVectorStore:
                         ")"
                     )
                 )
+                check_vector_table(conn, self._table, self._dim)
                 conn.execute(
                     text(
                         f"CREATE INDEX IF NOT EXISTS {self._table}_pack_id_idx "
@@ -299,8 +351,11 @@ class PgVectorStore:
                 self._dim,
                 self._ef_search,
             )
+        except PgVectorTableMismatchError:
+            self.close()
+            raise
         except Exception as exc:  # pragma: no cover - schema init failure path
-            logger.warning("PgVectorStore schema init failed: %s", exc)
+            logger.warning("PgVectorStore schema init failed: %s", safe_error_text(exc))
             self._available = False
 
     @property

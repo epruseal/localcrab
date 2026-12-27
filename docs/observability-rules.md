@@ -185,13 +185,16 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
   - 적용 자리: `scripts/migrate_sqlite_to_pg.py`의 머리 줄과 엔진 생성 실패, `scripts/migrate_graph_identity.py`의 진단 줄, `SQLStore`의 연결 기록.
   - 범위 밖: `opencrab token issue`와 `opencrab init`이 새 토큰을 한 번 보여 주는 출력은 의도한 기능이다. 명령줄 인자로 준 비밀번호는 셸 기록과 프로세스 목록에 남는다. 접속 문자열은 환경 변수나 환경 파일로 준다.
   - 시험: `tests/test_issue713_url_redaction.py`. 합성 표식으로 비밀번호 있는 URL, 없는 URL, 키-값 DSN, 해석 실패 입력과 해석기 반례를 넣고 출력에 표식이 0번인지 본다. 같은 파일의 대조군이 옛 경로의 누출을 보인다. 잘못된 퍼센트 인코딩(질의의 `dsn=`에 넣은 중첩 DSN 포함)은 `migrate_sqlite_to_pg.py`의 실제 진입점(dry-run 포함), pg 모드 저장소 생성, `opencrab status`, 잡히지 않은 traceback까지 하위 프로세스로 돌려 stdout, stderr와 DEBUG 기록을 함께 검사한다.
+- PostgreSQL 저장소 초기화 실패(#908). 그래프와 문서의 초기화, 벡터의 연결과 스키마 준비가 실패하면 기존 경고에 `safe_error_text`의 식별자만 적는다.
+  그래프 카탈로그를 읽지 못하면 초기화 성공을 기록하지 않는다. 벡터 표의 기본 키나 차원이 다르면 경고로 처리하지 않고 생성자가 오류를 올린다(#232).
+  `tests/test_pg_env.py`에서 연결 실패와 기록을 검사한다. `tests/test_pg_stores_direct.py`에서 실제 표를 검사한다.
 - 임베딩 준비와 저장소 초기화 실패 경고(#906): 임베딩 백엔드와 저장소 클라이언트의 문장은 경로, 호스트, 요청 URL을 담을 수 있다. 그래서 이 경고는 예외 문장과 추적을 싣지 않는다.
   - 임베딩 실패: 노드와 원문 쓰기의 임베딩 준비 실패, 공유 단위를 쓰지 않는 경로의 벡터 쓰기 실패(`opencrab/ontology/builder.py`, `opencrab/pack/source_writer.py`, `HybridQuery.ingest`), 로컬 GGUF의 유휴 해제 타이머와 `close()` 실패는 `db_errors.redacted_chain_text`(바깥부터 원인까지 예외 형 이름)를 싣는다. 감싼 예외가 많아 형 연쇄가 진단에 필요하다.
   - 초기화 실패: `SqliteVecStore`, 단일 SQLite 인증 저장소 열기의 경고는 #713과 같이 `db_errors.safe_error_text`를 싣는다.
   - 두 요약 함수는 예외를 올리지 않는다. 예외의 속성 읽기가 실패하면 형 이름만 돌려준다. 그래서 요약이 실패 영수증 반환과 예외 변환을 바꾸지 않는다.
   - GGUF 자동 다운로드 실패의 `RuntimeError`는 하위 예외의 형 이름과 수동 안내만 문장에 담는다. 원인은 `from exc` 연쇄로 남는다. 이 예외는 이 패키지가 올리므로 #895 판정이 문장을 응답에 실을 수 있다.
   - 진단: 고정 메시지가 실패 자리를, 형 연쇄가 원인 종류를 보인다. 프레임이 더 필요하면 같은 입력으로 재현한다. 단일 SQLite 인증 저장소 열기 실패는 HTTP 기록에 형 이름, SQLite 오류의 종류와 `reason`만 남는다. 작성된 안내(미승인, 결속 불일치)는 같은 설정으로 CLI를 실행해 본다. 올리는 `SingleFileUnavailableError`의 문장이 그 안내를 담는다.
-  - 범위 밖: 다른 저장소 쓰기 실패 경고, 위 세 자리 밖의 저장소 초기화 경고(로컬 그래프와 문서 저장소, PostgreSQL 저장소), 청크 적재와 검색의 경고는 #909에서 정한다.
+  - 범위 밖: 다른 저장소 쓰기 실패 경고, 로컬 그래프와 문서 저장소의 초기화 경고, 청크 적재와 검색의 경고는 #909에서 정한다.
   - 시험: `tests/test_issue906_prepare_warning_redaction.py`.
 - fastapi의 자체 기록(#1280): fastapi 0.142부터는 프로세스에 OpenTelemetry 공급자가 있으면 요청마다 span을, 검증 실패와 처리하지 않은 예외마다 기록을 스스로 남긴다. span은 질의 문자열(`?token=`)을, 예외 기록은 정제하지 않은 문장과 추적을 담는다. 두 앱이 쓰는 `RequestContextApp`(`opencrab/request_context.py`)이 둘을 끈다. 측정값(metrics)은 메서드, 방식(scheme), HTTP 판, 라우트의 틀, 상태 코드와 예외의 형 이름만 담으므로 그대로 둔다. 운영자가 따로 거는 계측(Starlette나 `opentelemetry-instrumentation-fastapi`의 미들웨어)은 이 경계 밖이다. 새 HTTP 앱도 이 클래스로 만든다. 시험: `tests/test_issue1280_telemetry.py`.
 - 이벤트와 표본의 용량을 제한한다. 초과나 누락이 발생하면 incomplete로 표시한다. 일부만 남은 기록을 완전한 기록으로 게시하거나 재생하지 않는다.

@@ -29,11 +29,12 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
 from opencrab.common.graph_identity import GraphSchemaMigrationRequired
+from opencrab.observability.db_errors import safe_error_text
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._pg_data_dir import pack_write
 from opencrab.stores._sql_dialect import POSTGRES
@@ -263,113 +264,106 @@ class PGGraphStore(_SqlGraphStoreBase):
                     if state_after_lock == "target":
                         return
                     if state_after_lock != "fresh":
-                        raise RuntimeError("graph schema is unavailable: migration required")
+                        raise GraphSchemaMigrationRequired("graph schema is unavailable: migration required")
                     if self._schema != "public":
                         tx.execute(f'CREATE SCHEMA IF NOT EXISTS "{self._schema}"')
                     for ddl in POSTGRES.render_ddl(GRAPH_STORE_SCHEMA, schema_name=self._schema):
                         tx.execute(ddl)
                     if self._classify_schema(tx) != "target":
-                        raise RuntimeError("graph schema is unavailable: migration required")
+                        raise GraphSchemaMigrationRequired("graph schema is unavailable: migration required")
                 self._run_graph_tx(bootstrap)
                 state = self._classify_schema()
             self._schema_state = "target" if state == "target" else ("legacy_migration_required" if state == "legacy" else "partial_or_unknown")
             self._available = state in {"target", "legacy", "partial"}
             logger.info("PGGraphStore initialised (schema=%s)", self._schema)
         except Exception as exc:
-            self._schema_state = "partial_or_unknown"
-            logger.warning("PGGraphStore init failed: %s", exc)
             self._available = False
+            self._schema_state = (
+                "partial_or_unknown" if isinstance(exc, GraphSchemaMigrationRequired) else "unavailable"
+            )
+            logger.warning("PGGraphStore init failed: %s", safe_error_text(exc))
 
     def _classify_schema(self, connection: Any | None = None) -> str:
         """Read-only startup classification of graph-owned objects."""
-        try:
-            tx_adapter = _CatalogTxAdapter(connection) if isinstance(connection, GraphTx) else None
-            cm = None if connection is not None else self._engine.connect()
-            conn = tx_adapter or connection or cm
-            if cm is not None:
-                conn = cm.__enter__()
-            try:
-                rows = conn.execute(self._text("SELECT table_name FROM information_schema.tables WHERE table_schema=:schema AND (table_name IN ('graph_nodes','graph_edges') OR table_name LIKE 'graph_nodes\\_%' OR table_name LIKE 'graph_edges\\_%')"), {"schema": self._schema}).fetchall()
-                tables = {r[0] for r in rows}
-                if any(name not in {"graph_nodes", "graph_edges"} for name in tables):
-                    return "partial"
-                if not tables:
-                    return "fresh"
-                if tables != {"graph_nodes", "graph_edges"}:
-                    return "partial"
-                cols = {}
-                for table in tables:
-                    cols[table] = conn.execute(self._text("SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema=:schema AND table_name=:table ORDER BY ordinal_position"), {"schema": self._schema, "table": table}).fetchall()
-                n_pk = tuple(r[0] for r in conn.execute(self._text("SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=:schema AND tc.table_name='graph_nodes' AND tc.constraint_type='PRIMARY KEY' ORDER BY kcu.ordinal_position"), {"schema": self._schema}).fetchall())
-                e_pk = tuple(r[0] for r in conn.execute(self._text("SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=:schema AND tc.table_name='graph_edges' AND tc.constraint_type='PRIMARY KEY' ORDER BY kcu.ordinal_position"), {"schema": self._schema}).fetchall())
-                target_meta_n = [(c.name, "text", "NO" if c.not_null else "YES") for c in GRAPH_STORE_SCHEMA.tables[0].columns]
-                target_meta_e = [(c.name, "text", "NO") for c in GRAPH_STORE_SCHEMA.tables[1].columns]
-                actual_n = [(r[0], r[1], r[2]) for r in cols["graph_nodes"]]
-                actual_e = [(r[0], "jsonb" if r[1] in ("json", "jsonb") else r[1], r[2]) for r in cols["graph_edges"]]
-                # PostgreSQL reports JSONB as ``jsonb`` and all text columns
-                # as ``text`` through information_schema.
-                target_meta_n[-1] = ("properties", "jsonb", "NO")
-                target_meta_e[-1] = ("properties", "jsonb", "NO")
-                if actual_n != target_meta_n or actual_e != target_meta_e:
-                    legacy_n = [("node_type", "text", "NO"), ("node_id", "text", "NO"), ("space_id", "text", "YES"), ("properties", "jsonb", "NO")]
-                    legacy_e = [("from_type", "text", "NO"), ("from_id", "text", "NO"), ("relation", "text", "NO"), ("to_type", "text", "NO"), ("to_id", "text", "NO"), ("properties", "jsonb", "NO")]
-                    if actual_n != legacy_n or actual_e != legacy_e:
-                        return "partial"
-
-                indexes = conn.execute(self._text("SELECT indexname, indexdef FROM pg_indexes WHERE schemaname=:schema AND tablename IN ('graph_nodes','graph_edges')"), {"schema": self._schema}).fetchall()
-                secondary = []
-                primary = 0
-                for name, definition in indexes:
-                    # #822, #1033: an optional index may be present or absent. Another
-                    # definition under its name is refused.
-                    if name in _OPTIONAL_INDEX_KEYS:
-                        if not _is_optional_definition(name, definition):
-                            return "partial"
-                        continue
-                    normalized = "".join((definition or "").lower().split())
-                    if "_pkey" in str(name).lower() or "primarykey" in normalized:
-                        primary += 1
-                    else:
-                        secondary.append(normalized)
-                if primary != 2 or len(secondary) != 4:
-                    return "partial"
-                required_fragments = ("graph_nodes", "graph_nodes", "graph_edges", "graph_edges")
-                if not all(any(table in definition for definition in secondary) for table in required_fragments):
-                    return "partial"
-                if not any("pack_id" in definition and "properties" in definition for definition in secondary):
-                    return "partial"
-                if not any("space_id" in definition for definition in secondary):
-                    return "partial"
-                if not any("from_id" in definition for definition in secondary):
-                    return "partial"
-                if not any("to_id" in definition for definition in secondary):
-                    return "partial"
-                # 판본 표가 남았는데 모든 그래프 보호 트리거가 사라진 경우도 거부한다.
-                from opencrab.versions import pg_schema
-
-                if not pg_schema.graph_triggers_ok(conn, self._schema):
-                    return "partial"
-                if conn.execute(self._text("SELECT 1 FROM pg_constraint c JOIN pg_class r ON r.oid=c.conrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=:schema AND r.relname IN ('graph_nodes','graph_edges') AND c.contype NOT IN ('p','n') LIMIT 1"), {"schema": self._schema}).fetchone():
-                    return "partial"
-                if conn.execute(self._text("SELECT 1 FROM pg_policies WHERE schemaname=:schema AND tablename IN ('graph_nodes','graph_edges') LIMIT 1"), {"schema": self._schema}).fetchone():
-                    return "partial"
-                if conn.execute(self._text("SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=:schema AND c.relname IN ('graph_nodes','graph_edges') AND (c.relrowsecurity OR c.relforcerowsecurity) LIMIT 1"), {"schema": self._schema}).fetchone():
-                    return "partial"
-                # A view depends on a table through its rewrite rule.  Join
-                # pg_depend's referenced object (refobjid), not the view's
-                # own objid, so a harmless view mentioning graph_nodes is
-                # classified as partial instead of slipping through.
-                if conn.execute(self._text("SELECT 1 FROM pg_class v JOIN pg_namespace vn ON vn.oid=v.relnamespace JOIN pg_rewrite rw ON rw.ev_class=v.oid JOIN pg_depend d ON d.objid=rw.oid JOIN pg_class dep ON dep.oid=d.refobjid JOIN pg_namespace dn ON dn.oid=dep.relnamespace WHERE vn.nspname=:schema AND dn.nspname=:schema AND dep.relname IN ('graph_nodes','graph_edges') AND v.relkind IN ('v','m') AND v.relname NOT IN ('graph_nodes','graph_edges') LIMIT 1"), {"schema": self._schema}).fetchone():
-                    return "partial"
-                if n_pk == ("node_id",) and e_pk == ("from_id", "relation", "to_id"):
-                    return "target"
-                if n_pk == ("node_type", "node_id") and e_pk == ("from_type", "from_id", "relation", "to_type", "to_id"):
-                    return "legacy"
+        if isinstance(connection, GraphTx):
+            connection = _CatalogTxAdapter(connection)
+        with self._engine.connect() if connection is None else nullcontext(connection) as conn:
+            rows = conn.execute(self._text("SELECT table_name FROM information_schema.tables WHERE table_schema=:schema AND (table_name IN ('graph_nodes','graph_edges') OR table_name LIKE 'graph_nodes\\_%' OR table_name LIKE 'graph_edges\\_%')"), {"schema": self._schema}).fetchall()
+            tables = {r[0] for r in rows}
+            if any(name not in {"graph_nodes", "graph_edges"} for name in tables):
                 return "partial"
-            finally:
-                if cm is not None:
-                    cm.__exit__(None, None, None)
-        except Exception:
+            if not tables:
+                return "fresh"
+            if tables != {"graph_nodes", "graph_edges"}:
+                return "partial"
+            cols = {}
+            for table in tables:
+                cols[table] = conn.execute(self._text("SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema=:schema AND table_name=:table ORDER BY ordinal_position"), {"schema": self._schema, "table": table}).fetchall()
+            n_pk = tuple(r[0] for r in conn.execute(self._text("SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=:schema AND tc.table_name='graph_nodes' AND tc.constraint_type='PRIMARY KEY' ORDER BY kcu.ordinal_position"), {"schema": self._schema}).fetchall())
+            e_pk = tuple(r[0] for r in conn.execute(self._text("SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=:schema AND tc.table_name='graph_edges' AND tc.constraint_type='PRIMARY KEY' ORDER BY kcu.ordinal_position"), {"schema": self._schema}).fetchall())
+            target_meta_n = [(c.name, "text", "NO" if c.not_null else "YES") for c in GRAPH_STORE_SCHEMA.tables[0].columns]
+            target_meta_e = [(c.name, "text", "NO") for c in GRAPH_STORE_SCHEMA.tables[1].columns]
+            actual_n = [(r[0], r[1], r[2]) for r in cols["graph_nodes"]]
+            actual_e = [(r[0], "jsonb" if r[1] in ("json", "jsonb") else r[1], r[2]) for r in cols["graph_edges"]]
+            # PostgreSQL reports JSONB as ``jsonb`` and all text columns
+            # as ``text`` through information_schema.
+            target_meta_n[-1] = ("properties", "jsonb", "NO")
+            target_meta_e[-1] = ("properties", "jsonb", "NO")
+            if actual_n != target_meta_n or actual_e != target_meta_e:
+                legacy_n = [("node_type", "text", "NO"), ("node_id", "text", "NO"), ("space_id", "text", "YES"), ("properties", "jsonb", "NO")]
+                legacy_e = [("from_type", "text", "NO"), ("from_id", "text", "NO"), ("relation", "text", "NO"), ("to_type", "text", "NO"), ("to_id", "text", "NO"), ("properties", "jsonb", "NO")]
+                if actual_n != legacy_n or actual_e != legacy_e:
+                    return "partial"
+
+            indexes = conn.execute(self._text("SELECT indexname, indexdef FROM pg_indexes WHERE schemaname=:schema AND tablename IN ('graph_nodes','graph_edges')"), {"schema": self._schema}).fetchall()
+            secondary = []
+            primary = 0
+            for name, definition in indexes:
+                # #822, #1033: an optional index may be present or absent. Another
+                # definition under its name is refused.
+                if name in _OPTIONAL_INDEX_KEYS:
+                    if not _is_optional_definition(name, definition):
+                        return "partial"
+                    continue
+                normalized = "".join((definition or "").lower().split())
+                if "_pkey" in str(name).lower() or "primarykey" in normalized:
+                    primary += 1
+                else:
+                    secondary.append(normalized)
+            if primary != 2 or len(secondary) != 4:
+                return "partial"
+            required_fragments = ("graph_nodes", "graph_nodes", "graph_edges", "graph_edges")
+            if not all(any(table in definition for definition in secondary) for table in required_fragments):
+                return "partial"
+            if not any("pack_id" in definition and "properties" in definition for definition in secondary):
+                return "partial"
+            if not any("space_id" in definition for definition in secondary):
+                return "partial"
+            if not any("from_id" in definition for definition in secondary):
+                return "partial"
+            if not any("to_id" in definition for definition in secondary):
+                return "partial"
+            # 판본 표가 남았는데 모든 그래프 보호 트리거가 사라진 경우도 거부한다.
+            from opencrab.versions import pg_schema
+
+            if not pg_schema.graph_triggers_ok(conn, self._schema):
+                return "partial"
+            if conn.execute(self._text("SELECT 1 FROM pg_constraint c JOIN pg_class r ON r.oid=c.conrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=:schema AND r.relname IN ('graph_nodes','graph_edges') AND c.contype NOT IN ('p','n') LIMIT 1"), {"schema": self._schema}).fetchone():
+                return "partial"
+            if conn.execute(self._text("SELECT 1 FROM pg_policies WHERE schemaname=:schema AND tablename IN ('graph_nodes','graph_edges') LIMIT 1"), {"schema": self._schema}).fetchone():
+                return "partial"
+            if conn.execute(self._text("SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=:schema AND c.relname IN ('graph_nodes','graph_edges') AND (c.relrowsecurity OR c.relforcerowsecurity) LIMIT 1"), {"schema": self._schema}).fetchone():
+                return "partial"
+            # A view depends on a table through its rewrite rule.  Join
+            # pg_depend's referenced object (refobjid), not the view's
+            # own objid, so a harmless view mentioning graph_nodes is
+            # classified as partial instead of slipping through.
+            if conn.execute(self._text("SELECT 1 FROM pg_class v JOIN pg_namespace vn ON vn.oid=v.relnamespace JOIN pg_rewrite rw ON rw.ev_class=v.oid JOIN pg_depend d ON d.objid=rw.oid JOIN pg_class dep ON dep.oid=d.refobjid JOIN pg_namespace dn ON dn.oid=dep.relnamespace WHERE vn.nspname=:schema AND dn.nspname=:schema AND dep.relname IN ('graph_nodes','graph_edges') AND v.relkind IN ('v','m') AND v.relname NOT IN ('graph_nodes','graph_edges') LIMIT 1"), {"schema": self._schema}).fetchone():
+                return "partial"
+            if n_pk == ("node_id",) and e_pk == ("from_id", "relation", "to_id"):
+                return "target"
+            if n_pk == ("node_type", "node_id") and e_pk == ("from_type", "from_id", "relation", "to_type", "to_id"):
+                return "legacy"
             return "partial"
 
     @property

@@ -161,10 +161,10 @@ def refuse_empty_vector_table(settings: Settings, open_vectors: Callable[[Settin
 def refuse_unmigrated_graph(settings: Settings, graph: Any) -> None:
     """옛 Kuzu 그래프가 있고 새 그래프 저장소가 비었으면 거부한다.
 
-    연결하지 못한 저장소는 0건이 아니라 모르는 상태이므로 비었다고 판정하지 않는다. 건수를 읽다가 난
-    연결 오류는 그대로 올린다. 옛 데이터가 있는 폴더에서는 확인하지 못한 채 시작하지 않는다.
+    열지 못한 저장소는 0건이 아니라 모르는 상태이므로 비었다고 판정하지 않는다. ``count_nodes``가 내는
+    오류를 그대로 올린다. 옛 데이터가 있는 폴더에서는 확인하지 못한 채 시작하지 않는다.
     """
-    if _has_kuzu_graph(settings) and graph.available and graph.count_nodes() == 0:
+    if _has_kuzu_graph(settings) and graph.count_nodes() == 0:
         raise _kuzu_refusal()
 
 
