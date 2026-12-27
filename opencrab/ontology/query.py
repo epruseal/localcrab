@@ -24,7 +24,7 @@ import re
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
 from typing import Any
@@ -45,9 +45,23 @@ from opencrab.ontology.builder import node_vector_metadata
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.rerank_server import RerankFailedError, RerankServer
-from opencrab.ontology.reranker import _RRF_K, mix_similarity, raise_named
+from opencrab.ontology.reranker import (
+    _RRF_K,
+    by_similarity,
+    mix_similarity,
+    raise_named,
+    raise_sure,
+)
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
-from opencrab.ontology.text_cues import RARE_NAME, WordCounts, WordHits, query_terms, tokenize
+from opencrab.ontology.text_cues import (
+    RARE_NAME,
+    SURE_NAME_HITS,
+    SURE_NAMES,
+    WordCounts,
+    WordHits,
+    query_terms,
+    tokenize,
+)
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
 from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, derive_text_id, text_id_source
 from opencrab.pack.write_gate import public_properties
@@ -929,18 +943,47 @@ def _without_fork_sources(question: str, hits: list[dict[str, Any]]) -> list[dic
     The index still has the text of such an anchor as it was written. An anchor that also
     matches another word stays, without the name. What the search counted stays (#1302, #1305).
     """
-    kept = WordHits((), _word_counts(hits), getattr(hits, "absent_names", None))
     terms, _forms = query_terms(question)  # As the index searches.
-    for hit in hits:
-        shown = without_fork_source(hit.get("properties") or {})
-        if len(shown) != len(hit.get("properties") or {}):
-            text = _bm25_mod._node_text({**hit, "properties": shown})
-            if set(terms).isdisjoint(tokenize(text)):
-                continue
-            hit = {**hit, "properties": shown, "text": text}
-            hit.pop(RARE_NAME, None)
-        kept.append(hit)
-    return kept
+
+    def without(hits: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        kept = []
+        for hit in hits:
+            shown = without_fork_source(hit.get("properties") or {})
+            if len(shown) != len(hit.get("properties") or {}):
+                text = _bm25_mod._node_text({**hit, "properties": shown})
+                if set(terms).isdisjoint(tokenize(text)):
+                    continue
+                hit = {**hit, "properties": shown, "text": text}
+                hit.pop(RARE_NAME, None)
+                hit.pop(SURE_NAMES, None)
+            kept.append(hit)
+        return kept
+
+    return hits.changed(without) if isinstance(hits, WordHits) else without(hits)
+
+
+def _with_sure_names(
+    bm25_hits: list[dict[str, Any]], fts_hits: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Both word searches with the hits that hold a rare sure name of the question (#1322).
+
+    A name that one of the searches finds in many documents is common, also when the other one
+    finds it in few. A search that has fewer than ``SURE_NAME_HITS`` hits with a rare name gets
+    more of them at its end. The last value has the first such nodes of each search, the ones
+    that go up. Contract: docs/ARCHITECTURE.md, "결합 점수".
+    """
+    common = getattr(bm25_hits, "common_names", frozenset()) | getattr(fts_hits, "common_names", frozenset())
+
+    def named(hits: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [hit for hit in hits if set(hit.get(SURE_NAMES, ())) - common]
+
+    wider, firsts = [], []
+    for hits in (bm25_hits, fts_hits):
+        held = named(hits)
+        added = named(getattr(hits, "more", ()))[:max(0, SURE_NAME_HITS - len(held))]
+        wider.append([*hits, *added])
+        firsts.append([hit.get("node_id") for hit in [*held, *added][:SURE_NAME_HITS]])
+    return wider[0], wider[1], [node for pair in zip_longest(*firsts) for node in pair if node]
 
 
 def _property_text(props: dict[str, Any], relation_type: str = "") -> str:
@@ -1445,7 +1488,7 @@ class HybridQuery:
         if result is None:
             return None
         hits, warnings = result
-        for hit in hits:
+        for hit in (*hits, *getattr(hits, "more", ())):
             hit["source"] = "bm25"
         return hits, list(warnings)
 
@@ -1780,6 +1823,11 @@ class HybridQuery:
         counted = [getattr(hits, "absent_names", None) for hits in (bm25_hits, fts_hits)]
         absent = frozenset() if None in counted else counted[0] & counted[1]
 
+        # #1322: a query without reranking does not change.
+        word_counts, named = _word_counts(bm25_hits), []
+        if use_rerank:
+            bm25_hits, fts_hits, named = _with_sure_names(bm25_hits, fts_hits)
+
         # --- Stage 2: Vector similarity search ---
         # #709: the store asks for the vector of the question in this thread, and a vector that
         # another thread made (#1254) is recorded here when the store takes it. So the
@@ -1864,15 +1912,16 @@ class HybridQuery:
             reranker = _get_reranker()()
             # #482: no cut here. The rerank cap applies after the fold
             # below, so it counts folded results.
-            merged = reranker.rerank(question, result_lists, top_k=None, counts=_word_counts(bm25_hits))
+            merged = reranker.rerank(question, result_lists, top_k=None, counts=word_counts)
             if vector_searched:
                 similar = self._similarities(
                     question, merged, vector_hits, fts_hits, pack_ids=pack_ids, spaces=spaces, version=version,
                 )
-                merged = mix_similarity(merged, similar)
+                merged = by_similarity(mix_similarity(merged, similar), question, similar)
                 if similar and not vector_hits and embed_trace.last_from_fallback:
                     warnings.append(_EMBED_FALLBACK_WARNING)  # #709: without a vector hit the line above is not there.
             merged = raise_named(merged, question, bm25_hits)
+            merged = raise_sure(merged, named)
             rerank_cap: int | None = profile.rerank_limit
         else:
             rerank_cap = None
@@ -1940,7 +1989,7 @@ class HybridQuery:
                 [h.get("node_id") if h.get(RARE_NAME) or not rare_tops_only else None for h in hits[:_LEXICAL_TOP_DEPTH]]
                 for hits in (bm25_hits, fts_hits)
             )))
-            place_ids = [*dict.fromkeys(node_id for node_id in lexical if node_id)]
+            place_ids = [*dict.fromkeys(node_id for node_id in (*named, *lexical) if node_id)]
             merged = _reserve_leg_tops(merged, place_ids, window)
             # #1275: only a first hit of a lexical leg counts. The caller can do nothing about the others.
             ranked = {node_id for item in merged for node_id in _held_ids(item)}
@@ -2575,12 +2624,12 @@ class HybridQuery:
                 include_unpackaged=include_unpackaged,
                 **exclude,
             )
-            for hit in hits:
+            for hit in (*hits, *getattr(hits, "more", ())):
                 hit["source"] = "bm25"
             if state.total_rows is None or state.indexed_rows < state.total_rows:
                 # The rows of other packs decide which nodes the index window holds, so the
                 # counts of a cut window must not reach the scores (#781, #1305).
-                hits = list(hits)
+                hits = [{key: value for key, value in hit.items() if key != SURE_NAMES} for hit in hits]
             return hits, self._coverage_warnings(state, pack_ids) + degraded
         except Exception as exc:
             logger.warning("BM25 search error: %s", exc)
@@ -2678,24 +2727,25 @@ class HybridQuery:
                 spaces=spaces,
                 **({"version": version} if version is not None else {}),
             )
-            key = _merge_keys(version, hits)
+            key = _merge_keys(version, [*hits, *getattr(hits, "more", ())])
         except _ENDS_THE_QUERY:
             raise
         except Exception as exc:
             logger.warning("FTS keyword search error: %s", exc)
             raise LegFailedError(_leg_failure.FTS_FAILED) from None
-        out = WordHits(absent_names=getattr(hits, "absent_names", None))
-        for h in hits:
-            out.append({
+
+        def items(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [{
                 "source": "keyword",
                 "source_id": h.get("source_id"),
                 "node_id": key(h),
                 "score": h.get("score", 0.0),
                 "text": h.get("text"),
                 "metadata": h.get("metadata") or {},
-                **({RARE_NAME: True} if h.get(RARE_NAME) else {}),
-            })
-        return out
+                **{mark: h[mark] for mark in (RARE_NAME, SURE_NAMES) if h.get(mark)},
+            } for h in rows]
+
+        return hits.changed(items) if isinstance(hits, WordHits) else items(hits)
 
     @observed("query.vector")
     def _vector_search(
