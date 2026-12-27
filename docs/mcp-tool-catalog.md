@@ -138,7 +138,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 | `ontology_list_nodes` | `limit`(기본 100) | 노드 id. `order_by`를 주면 아래 절의 순서 | `total`이 전체 수다 |
 | `ontology_list_edges` | `limit`(기본 200) | 출발 id, 관계, 도착 id | `truncated: true`. `total`은 돌려준 수다. `offset`으로 이어 읽는다 |
 | `content_pack_list` | `limit`(기본은 `query`를 주면 10, 아니면 없음) | `query`를 주면 점수, 아니면 노드 수. 같으면 팩 id | `truncated: true`. `total`은 돌려준 수다 |
-| `ontology_query` | `limit`(기본 10). 재순위를 하면 80 | 점수 | 더 큰 `limit`으로 80건이 차면 `warnings`가 알린다(#1148) |
+| `ontology_query` | `limit`(기본 10). 재순위를 하면 80. 검색마다 읽는 행의 상한이 따로 있다 | 점수 | 더 큰 `limit`으로 80건이 차거나, 행의 상한에 닿아 결과가 `limit`보다 적으면 `warnings`가 알린다(#1148, #1365) |
 | `ontology_impact` | `affected_nodes` 20개 | 두 방향과 여러 관계를 번갈아(#937) | `affected_nodes_truncated: true` |
 | 같음 | `affected_spaces`와 영향 분류는 이웃 50개 | 같음 | `affected_spaces_truncated: true` |
 | `ontology_lever_simulate` | 결과 관계 20개, 방향을 모르는 결과 20개, 개념 10개 | 관계, 노드 id | `predicted_outcome_changes_truncated: true`, `affected_outcomes_truncated: true`, `affected_concepts_truncated: true` |
@@ -146,6 +146,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - `ontology_list_nodes`와 `ontology_list_edges`의 `limit`이 0이면 빈 쪽이다. 이때는 `truncated`를 넣지 않는다. 두 도구와 `content_pack_list`는 음수를, `ontology_query`는 1보다 작은 값을 거부한다(#1299).
 - `ontology_query`는 팩 고르기의 경고(읽을 수 없거나 없는 팩, 빈 계열 등)를 최상위 `warnings`에 싣는다(#1299). `include_pack_provenance`가 `false`여도 남는다. `pack_filter.warnings`에도 그대로 있다.
 - `ontology_query`의 `offset`은 처음 `limit`개로 된 창 안의 위치다. `limit` 이상이면 맞는 결과가 더 있어도 0건이고 `warnings`가 알린다. `limit`을 키워야만 더 볼 수 있다. REST와 CLI도 같다(#1148).
+- `ontology_query`는 재순위와 상관없이 검색마다 정해진 수의 행만 읽는다. 기본 `limit` 10이면 의미 검색 40행, 노드와 원문의 낱말 검색 60행씩이고(관계를 묻는 질문은 더 읽는다), 가장 크면 80행과 180행씩이다. 한 노드의 행은 결과 하나가 되므로, 맞는 조각이 많은 문서 하나가 행을 다 쓰면 다른 문서가 빠진다. 어느 검색이 그 수만큼 읽었는데 결과가 `limit`보다 적으면 `warnings`에 `limit: the search stopped before it had 10 results; ...`가 온다. `limit`을 키우거나 질문을 좁힌다. 이미 가장 큰 상한이면 질문을 좁히라고만 말한다. 상한에 닿았다는 뜻이므로 빠진 것이 없을 때도 붙을 수 있다. REST와 CLI도 같다. CLI는 stderr에 쓴다(#1365).
 - `ontology_query`의 결과에서 `graph_context`가 `null`이면 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 관계가 없다는 뜻이 아니다. 엣지가 더 있으면 `more_edges`가 그 수다(#1151).
 - `ontology_query`의 결과가 자료(`evidence`, `resource`)가 아닌 노드이면 `relations`에 그 노드의 직접 관계가 5개까지 있다. `name`은 상대의 이름이다. 같은 상대와 관계가 여럿이면 저마다 센다. `more_relations`가 `true`이면 더 있다. 모두 읽으려면 `ontology_list_edges`에 `node_id`를 준다(#1151, #1340).
 - `ontology_query`의 `warnings`에 `question: no returned result contains 제99조의5`가 있으면 질문한 조문이나 별표가 돌려준 결과에 없다는 뜻이다. `온실관리법 제9조`처럼 법령 이름까지 적혀 있으면 그 번호가 다른 이름의 법령에만 있다는 뜻이다(줄인 이름으로 물었으면 정식 이름의 그 조문이 맞을 수 있으니 결과의 법령 이름을 확인한다). `QX1400R` 같은 품번이면 다른 품번의 값만 나온 것이다(#1302). 옆 조문이나 다른 품번을 근거로 답하지 말고 다시 찾거나 없다고 알린다(#664). 결과의 `relevance`는 재정렬 서버가 준 관련도이고 서버가 있을 때만 있다(#663, `docs/issue-663-rerank.md`).
