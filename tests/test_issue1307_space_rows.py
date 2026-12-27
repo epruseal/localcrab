@@ -304,7 +304,7 @@ def test_the_word_space_elsewhere_in_the_metadata(world):
 @both
 def test_rows_whose_metadata_names_another_pack(world):
     """vec0의 칸은 이 팩인데 메타데이터의 팩이 다른 행은 답이 아니다. 그 행이 답할 행의 자리를 차지하지 않는다."""
-    world.write({"n0": (1, "claim", world.q), "n1": (1, "claim", world.q), "n2": ("1", "claim", world.q)})
+    world.write({"n0": (1, "claim", world.q), "n1": (1, "claim", world.q), "n2": ("1", "claim", np.roll(world.q, 1))})
     world.warm()
     for n in (1, 3):
         assert [hit["id"] for hit in world.ask(["1"], ["claim"], n)] == ["n2"]
@@ -616,7 +616,7 @@ def test_a_common_space_keeps_the_knn_of_the_pack(world, monkeypatch):
     assert first and not any(first)
 
 
-def test_a_filter_that_the_array_cannot_decide(world):
+def test_a_filter_that_the_array_cannot_decide(world, monkeypatch):
     """다른 칸을 보는 조건과 글자가 아닌 공간은 배열이 가리지 않는다."""
     scope = {"pack_id": {"$in": MANY}}
     assert vs._space_filter({"$and": [scope, {"space": "claim"}]}, None).codes
@@ -626,11 +626,19 @@ def test_a_filter_that_the_array_cannot_decide(world):
         assert vs._space_filter(where, None) is None
     world.warm()
     # 팩의 조건이 둘이면 둘 다 맞아야 한다.
+    def ask(packs):
+        return world.vec.query("q", 10, {"$and": [{"pack_id": {"$in": packs}}, {"pack_id": {"$ne": "big"}},
+                                                  {"space": {"$in": ["claim"]}}]})
+
     for packs in (MANY, FEW):
-        got = world.vec.query("q", 10, {"$and": [{"pack_id": {"$in": packs}}, {"pack_id": {"$ne": "big"}},
-                                                 {"space": {"$in": ["claim"]}}]})
         want = world.expected([p for p in packs if p != "big"], ["claim"])
-        assert [round(h["distance"], 5) for h in got] == pytest.approx([d for d, _ in want], abs=2e-5)
+        assert [round(h["distance"], 5) for h in ask(packs)] == pytest.approx([d for d, _ in want], abs=2e-5)
+    # 맞지 않는 행이 후보의 자리를 차지하지도 않는다.
+    monkeypatch.setattr(vs, "_VEC0_K_MAX", 16)
+    world.vec._ann_coarse_k = 16
+    fast = [h["id"] for h in ask(MANY)]
+    monkeypatch.setattr(world.vec, "_fill_ann_spaces", lambda *_: False)
+    assert len(fast) == 10 and [h["id"] for h in ask(MANY)] == fast
 
 
 # -- 시점 판본(#810) ------------------------------------------------------------

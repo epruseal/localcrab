@@ -1810,7 +1810,7 @@ class SqliteVecStore(_SqliteConnMixin):
         """
         import numpy as np
 
-        if self._ann != "binary" or (self._ann_cache is None and self._ann_base is None):
+        if self._ann != "binary":
             return None
         state = None
         if not self._conn.in_transaction and (state := self._data_version()) is None:
