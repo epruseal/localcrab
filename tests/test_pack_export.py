@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -971,26 +972,81 @@ def test_delay_stop():
             raise AdminError("output_exists")
 
 
+@pytest.mark.parametrize("waiting", [False, True])
+@pytest.mark.parametrize("moment", ["before", "after"])
 @pytest.mark.parametrize("call", range(1, 5))
 @pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
-def test_delay_stop_change(monkeypatch, number, call):
-    """처리기를 바꾸거나 되돌린 직후에 신호가 와도 신호를 잃지 않고 처리기를 되돌린다."""
-    change, calls = signal.signal, []
+def test_delay_stop_change(monkeypatch, number, call, moment, waiting):
+    """처리기를 바꾸거나 되돌리는 도중에 신호가 와도 멈추고, 다음 신호도 원래 처리기에 간다."""
+    change, send, calls, sent = signal.signal, signal.raise_signal, [], []
+    stops = {signal.SIGINT: KeyboardInterrupt, signal.SIGTERM: SystemExit}
 
     def changing(n, handler):
-        previous = change(n, handler)
         calls.append(n)
-        if len(calls) == call:
-            signal.raise_signal(number)
+        now = len(calls) == call
+        if now and moment == "before":
+            send(number)
+        previous = change(n, handler)
+        if now and moment == "after":
+            send(number)
         return previous
+
+    def resending(n):
+        sent.append(n)
+        assert len(sent) < 9, "미룬 신호를 끝없이 다시 보낸다"
+        send(n)
 
     with _handlers(signal.default_int_handler, _terminate):
         with monkeypatch.context() as scoped:
             scoped.setattr(signal, "signal", changing)
-            with pytest.raises((KeyboardInterrupt, SystemExit)) as caught:
+            scoped.setattr(signal, "raise_signal", resending)
+            with pytest.raises(tuple(stops.values())) as caught:
                 with export._delay_stop():
-                    pass
-        assert caught.type is (KeyboardInterrupt if number == signal.SIGINT else SystemExit)
+                    if waiting:
+                        send(signal.SIGTERM)
+        assert caught.type is stops[number] or waiting
+        for n, stop in stops.items():
+            with pytest.raises(stop):
+                send(n)
+
+
+def test_two_stops(tmp_path, monkeypatch):
+    """미룬 SIGTERM이 있을 때 처리기를 되돌리는 도중에 SIGINT가 와도 끝나고 파일을 지운다."""
+    from opencrab.cli import main
+
+    with store(tmp_path, monkeypatch) as e:
+        path, sent = tmp_path / "twice.zip", []
+        create, change, send = os.open, signal.signal, signal.raise_signal
+
+        def opening(target, *args, **kw):
+            fd = create(target, *args, **kw)
+            if target == path:
+                sent.append(signal.SIGTERM)
+                send(signal.SIGTERM)
+            return fd
+
+        def changing(n, handler):
+            back = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            if len(sent) == 1 and n == signal.SIGTERM and back:
+                sent.append(signal.SIGINT)
+                send(signal.SIGINT)
+            return change(n, handler)
+
+        def resending(n):
+            sent.append(n)
+            assert len(sent) < 9, "미룬 신호를 끝없이 다시 보낸다"
+            send(n)
+
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        with _handlers(signal.default_int_handler, signal.SIG_IGN), monkeypatch.context() as scoped:
+            scoped.setattr(os, "open", opening)
+            scoped.setattr(signal, "signal", changing)
+            scoped.setattr(signal, "raise_signal", resending)
+            result = CliRunner().invoke(main, ["packs", "export", PACK, "-o", str(path)])
+        assert sent[:2] == [signal.SIGTERM, signal.SIGINT]
+        assert (result.exit_code, result.stdout) == (143, "")
+        assert not path.exists()
+        assert _run(e, path)["nodes"] == 3
 
 
 @pytest.mark.parametrize("cause", [signal.SIGINT, signal.SIGTERM, None])
@@ -1009,9 +1065,12 @@ def test_open_member(tmp_path, monkeypatch, cause):
             return member
 
         monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        monkeypatch.setattr(logging.getLogger(export.__name__), "propagate", False)
         with monkeypatch.context() as scoped, _handlers(signal.default_int_handler, signal.SIG_IGN):
             scoped.setattr(zipfile.ZipFile, "open", stop)
             result = CliRunner().invoke(main, ["packs", "export", PACK, "-o", str(path)])
+        phases = [json.loads(x)["phase"] for x in result.stderr.splitlines() if x.startswith("{")]
+        assert phases[-1] == ("cancelled" if cause else "failed")
         if cause is None:
             assert result.exit_code == 1
             assert json.loads(result.stdout) == {"error": "snapshot_unavailable", "detail": "ValueError"}
