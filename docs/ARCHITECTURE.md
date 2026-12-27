@@ -1697,6 +1697,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 질의는 호출자가 읽을 수 있는 팩의 집합을 한 번 구하고, 그 집합으로 팩을 고르고 레그를 차례로 돌린다. 그 사이에 팩이 비공개로 바뀌거나 삭제되면 앞서 구한 집합은 낡는다. MCP `ontology_query`, REST `/api/query`, CLI `query`와 영향 분석(`ontology_impact`, `ontology_lever_simulate`, REST `/api/impact`. #1072), 노드와 원문을 차례로 읽는 `ontology_get_node`(#1296)는 계산이 끝난 뒤 집합을 다시 구해 이 경우를 거른다. 코드는 `opencrab/services/settled_scope.py`의 `settle`이다.
 
+노드와 엣지 목록도 같은 검사를 한다(#1316). MCP의 `ontology_list_nodes`, `ontology_list_edges`와 REST의 `GET /api/nodes`, `GET /api/edges`가 대상이다. 팩을 지정해도 전체 읽기 범위를 확인한다. 범위가 줄면 목록과 건수, 화면에 보이는 연결 수를 함께 다시 계산한다.
+
 - 계산에 쓴 팩이 모두 남아 있으면 그 응답을 보낸다. 팩이 늘어난 것은 다시 계산할 이유가 아니다.
 - 하나라도 빠졌으면 응답을 버리고 새 집합으로 처음부터 다시 계산한다. 후보, BM25 통계와 캐시 키, pending 경고, 앞세운 팩, 표준 식별자가 모두 새 집합만 쓴다. 요청 팩만이 아니라 읽기 범위 전체를 비교한다. 표준 식별자는 요청하지 않은 팩도 읽기 때문이다.
 - 계산이 오류로 끝나도 같은 확인을 한다. 팩이 빠졌으면 그 오류를 버리고 다시 계산한다. `epoch_mismatch`도 같다. 새 계산은 좌표부터 다시 해석하므로 옛 기록선의 값과 섞이지 않는다.
@@ -1717,7 +1719,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### 재현 명령
 
 ```bash
-.venv/bin/pytest tests/test_query_scope_withdrawal.py -q
+.venv/bin/pytest tests/test_query_scope_withdrawal.py tests/test_issue1316_list_scope.py -q
 ```
 
 ## 18. REST 사용량 집계 (#960)

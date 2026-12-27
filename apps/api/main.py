@@ -1581,6 +1581,21 @@ def _viz_type(labels: list[str] | None, props: dict[str, Any]) -> str:
     return (labels or [None])[0] or props.get("node_type") or "Node"
 
 
+def _settled_view(
+    auth: AuthContext, ctx: ApiContext, name: str, compute: Callable[[list[str]], dict[str, Any]],
+) -> dict[str, Any]:
+    from opencrab.services.settled_scope import SCOPE_CHANGED, settle
+    from opencrab.versions.coords import ReadError
+
+    try:
+        return settle(lambda: read_scope(ctx.sql, auth.principal), lambda scope: compute(sorted(scope)))
+    except Exception as exc:
+        if isinstance(exc, ReadError) and exc.error == SCOPE_CHANGED:
+            raise HTTPException(status_code=503, detail=exc.payload()) from exc
+        # #895: keep store errors out of the response, including errors from either scope read.
+        raise HTTPException(status_code=500, detail=safe_tool_error(name, exc)) from None
+
+
 @app.get("/api/nodes")
 def list_nodes(
     auth: AuthContext = Depends(require_auth),
@@ -1603,10 +1618,7 @@ def list_nodes(
     # -- the plain export_* methods also match on source (and source_id for
     # nodes), which a caller can write, so they would let a node outside the
     # caller's scope through (#147). Every backend implements the _scoped pair.
-    try:
-        # #895: the scope read is a store read too, so its failure gets the
-        # same safe 500 body as the graph reads below (as in list_edges).
-        scope_list = sorted(read_scope(ctx.sql, auth.principal))
+    def compute(scope_list: list[str]) -> dict[str, Any]:
         raw = ctx.graph.export_nodes_scoped(scope_list, limit=NODE_VIZ_LIMIT + 1) or []
 
         # Computed from the same edge set the graph view renders, so the two
@@ -1635,9 +1647,8 @@ def list_nodes(
             })
         cut = {"truncated": True} if len(raw) > NODE_VIZ_LIMIT else {}
         return _with_stored_rows({"nodes": nodes, "total": len(nodes), **cut})
-    except Exception as exc:
-        # #895: 응답에는 고정 문구와 형 이름만 싣는다(#168). 원인과 추적은 safe_tool_error가 운영 기록에 남긴다.
-        raise HTTPException(status_code=500, detail=safe_tool_error("list_nodes", exc)) from None
+
+    return _settled_view(auth, ctx, "list_nodes", compute)
 
 
 @app.get("/api/edges")
@@ -1647,8 +1658,8 @@ def list_edges(
 ) -> dict[str, Any]:
     """Return at most ``EDGE_VIZ_LIMIT`` edges for graph visualization. ``truncated``
     is present and true when the scope has more (#995)."""
-    try:
-        scope_list = sorted(read_scope(ctx.sql, auth.principal))
+
+    def compute(scope_list: list[str]) -> dict[str, Any]:
         raw = ctx.graph.export_edges_scoped(scope_list, limit=EDGE_VIZ_LIMIT + 1) or []
         edges = []
         for item in raw[:EDGE_VIZ_LIMIT]:
@@ -1666,9 +1677,8 @@ def list_edges(
             })
         cut = {"truncated": True} if len(raw) > EDGE_VIZ_LIMIT else {}
         return {"edges": edges, "total": len(edges), **cut}
-    except Exception as exc:
-        # #895: list_nodes와 같은 응답 규칙이다.
-        raise HTTPException(status_code=500, detail=safe_tool_error("list_edges", exc)) from None
+
+    return _settled_view(auth, ctx, "list_edges", compute)
 
 
 def _pack_view(row: dict[str, Any], user_id: str, title: str) -> dict[str, Any]:
