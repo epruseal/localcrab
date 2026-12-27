@@ -533,6 +533,25 @@ def test_startup_advice():
             raise AssertionError("사용자가 없는 폴더를 허용했다.")
 
 
+def test_registry_mismatch_keeps_the_action():
+    """등록되지 않은 팩이 여럿이어도 조치까지 기록한다."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+
+    from opencrab.pack.read_scope import RegistryGraphMismatchError, assert_registry_covers_graph
+
+    engine = create_engine("sqlite://", poolclass=StaticPool, hide_parameters=True)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE packs (pack_id TEXT)")
+    graph = SimpleNamespace(available=True, list_pack_ids=lambda: {f"{i:02d}-{'sample' * 16}" for i in range(12)})
+    try:
+        assert_registry_covers_graph(SimpleNamespace(_engine=engine), graph)
+    except RegistryGraphMismatchError as exc:
+        assert db_errors.redacted_chain_text(exc).endswith("opencrab packs delete PACK_ID --unregistered")
+    else:
+        raise AssertionError("등록되지 않은 팩을 허용했다.")
+
+
 def test_startup_recovery_reasons():
     """거부한 팩 이름과 조치는 남기고 인증 값은 가린다."""
     from opencrab import auth
@@ -658,7 +677,7 @@ def test_package_chain():
     with patch.object(db_errors, "raised_in_package", wraps=db_errors.raised_in_package) as origin:
         logging.getLogger("sample.chain").warning("%s %s", outer, outer, exc_info=outer)
         assert origin.call_count == 2
-    assert summary(inside(RuntimeError("a" * 501))) == "RuntimeError " + "a" * 500
+    assert summary(inside(RuntimeError("a" * 2001))) == "RuntimeError " + "a" * 2000
     assert summary(inside(BrokenRuntimeError())) == "BrokenRuntimeError"
 
     class MixedError(RuntimeError, ValueError):

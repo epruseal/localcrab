@@ -166,7 +166,7 @@ def _own_diag_parts(exc: BaseException, show_text: bool) -> list[str]:
         with contextlib.suppress(Exception):
             reason = str(exc)
     if isinstance(reason, str):
-        text = " ".join(reason.split())[:500]
+        text = " ".join(reason.split())[:2000]
         return [text] if text else []
     if isinstance(exc, sqlite3.Error):
         kind = getattr(exc, "sqlite_errorname", None)
