@@ -777,6 +777,42 @@ def _held_ids(item: dict[str, Any]) -> set[str]:
     return {node_id for each in _held(item) if (node_id := each.get("node_id"))}
 
 
+def _fold_session_texts(items: list[dict[str, Any]], records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fold the bodies that took the place of records in the final window (#1321)."""
+    if not records and not any(_RECORD in item for item in items):
+        return items
+    out: list[dict[str, Any]] = []
+    homes: dict[frozenset[str], int] = {}
+    for item in items:
+        if records:
+            # The text can already be a member. Keep its record with it for the links.
+            group = [item, *item.get(_FOLDED_MEMBERS, ())]
+            versions = list(item.get(_FOLDED_VERSIONS, ()))
+            for i, text in enumerate(group):
+                if record := records.get(text.get("node_id", "")):
+                    versions.extend([record, *record.get(_FOLDED_VERSIONS, ())])
+                    context = text.get("graph_context") or record.get("graph_context")
+                    group[i] = {**text, _RECORD: record, "graph_context": context}
+            item = {**group[0], _FOLDED_MEMBERS: group[1:], _FOLDED_VERSIONS: versions}
+        bodies = item.get(_FOLD_BODIES)
+        if not bodies or _FOLD_METADATA_KEY in (item.get("metadata") or {}):
+            out.append(item)
+            continue
+        place = homes.setdefault(bodies, len(out))
+        if place == len(out) or not (_RECORD in item or _RECORD in out[place]):
+            out.append(item)
+            continue
+        home = out[place]
+        # The response has one level of members and versions. Keep both groups flat.
+        member = {k: v for k, v in item.items() if k not in (_FOLDED_MEMBERS, _FOLDED_VERSIONS)}
+        out[place] = {
+            **home,
+            _FOLDED_MEMBERS: [*home.get(_FOLDED_MEMBERS, ()), member, *item.get(_FOLDED_MEMBERS, ())],
+            _FOLDED_VERSIONS: [*home.get(_FOLDED_VERSIONS, ()), *item.get(_FOLDED_VERSIONS, ())],
+        }
+    return out
+
+
 @observed("vote")
 def _vote(items: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The pack that the first results point to, or None without results (#1205).
@@ -2298,8 +2334,9 @@ class HybridQuery:
         counts the other edges of the node to results of this query. A session record that gave
         its place to a text (#1217) still stands in that place with its edges.
         """
-        records = {item["node_id"]: record for item in shown if (record := item.get(_RECORD))}
-        items = [each for item in shown for each in (item, *(item.get(_FOLDED_MEMBERS) or []))] + list(records.values())
+        items = [each for item in shown for each in (item, *(item.get(_FOLDED_MEMBERS) or []))]
+        records = {item["node_id"]: record for item in items if (record := item.get(_RECORD))}
+        items.extend(records.values())
         ranks: dict[str, int] = {}
         for item in items:
             node_id = item.get("node_id")
@@ -2440,7 +2477,7 @@ class HybridQuery:
         spaces: list[str] | None,
         width: int = 0,
     ) -> list[dict[str, Any]]:
-        """The first ``limit`` items. A session record without a text gives its place to the text (#1217).
+        """Show session texts in the first ``limit`` places (#1217). Fold equal bodies after the final cut (#1321).
 
         A client writes the record of a session as an evidence/LogEntry node ``<id>``. The text
         that it sends with the same id gets its own node (#470). The record has a title and dates
@@ -2454,6 +2491,13 @@ class HybridQuery:
         """
         shown = found.items[:limit]
         taken = {node_id for item in shown for node_id in _held_ids(item)}
+        # Only a proven session can claim a text that another place already shows.
+        displayed = {
+            text["node_id"]: text.get(_FOLD_SESSION)
+            for item in shown if _FOLD_METADATA_KEY not in (item.get("metadata") or {})
+            for text in (item, *item.get(_FOLDED_MEMBERS, ())) if text.get(_FOLD_SESSION) and text.get(_FOLD_BODIES)
+        }
+        records: dict[str, dict[str, Any]] = {}
 
         def stored(node_id: str, pack_id: str, node_type: str) -> tuple[dict[str, Any], str | None] | None:
             """The evidence node of this type in the pack, and the space of the text that a result shows for it.
@@ -2485,14 +2529,21 @@ class HybridQuery:
                     return version
             text_id = derive_text_id(record_id)
             # Another result can show this node already. A version here has no text to show.
-            node = text_node(text_id, record_id, pack_id) if text_id not in taken else None
+            if not text_id or text_id in taken:
+                return None
+            node = text_node(text_id, record_id, pack_id)
             if node is None:
                 return None
             found.parts[text_id] = _result_text.ResultParts(
                 from_node=True, props=node, node_type="TextUnit", space="evidence")
-            return {"node_id": text_id, "metadata": node_vector_metadata("evidence", text_id, pack_id)}
+            metadata = node_vector_metadata("evidence", text_id, pack_id)
+            own = _with_own_source(
+                text_id, found.parts[text_id], metadata, dict, source_rows, proof_packs, spaces=spaces, revision=False)
+            body = own.bodies[0][0] if own.bodies else node.get("text")
+            bodies = frozenset((body,)) if isinstance(body, str) and body.strip() else None
+            return {"node_id": text_id, "metadata": metadata, _FOLD_BODIES: bodies}
 
-        def with_text(item: dict[str, Any]) -> dict[str, Any]:
+        def with_text(item: dict[str, Any]) -> dict[str, Any] | None:
             record_id, pack_id = item.get("node_id"), scope_pack_id(item)
             parts = found.parts.get(record_id) if isinstance(record_id, str) else None
             if (
@@ -2505,12 +2556,19 @@ class HybridQuery:
                 return item
             versions = item.get(_FOLDED_VERSIONS) or []
             text = text_item(record_id, pack_id, versions)
-            # A value that a caller wrote under the name of the fold is not overwritten.
-            if text is None or _FOLD_METADATA_KEY in (text.get("metadata") or {}):
+            if text is None:
+                text_id = derive_text_id(record_id)
+                if width or not text_id or displayed.get(text_id) != (pack_id, record_id) or item.get(_FOLDED_MEMBERS):
+                    return item
+            elif _FOLD_METADATA_KEY in (text.get("metadata") or {}):
                 return item
-            text_id = text["node_id"]
+            else:
+                text_id = text["node_id"]
             if record_id in found.arrivals:
                 found.arrivals[text_id] = _join_arrivals(found.arrivals[record_id], found.arrivals.get(text_id, []))
+            if text is None:
+                records[text_id] = item
+                return None
             return {
                 **text,
                 **{key: value for key, value in item.items() if key in _PLACE_KEYS},
@@ -2519,12 +2577,14 @@ class HybridQuery:
                 _FOLDED_VERSIONS: [item, *(version for version in versions if version is not text)],
             }
 
-        out = [with_text(item) for item in shown]
+        out = [text for item in shown if (text := with_text(item)) is not None]
+        if not width:
+            return _fold_session_texts(out, records)
         if rest := found.items[limit:width]:
             moved = {node_id for item in out for node_id in _held_ids(item)} - taken
             rest = [item for item in rest if moved.isdisjoint(_held_ids(item))]
             taken |= moved.union(*map(_held_ids, rest))
-            out += [with_text(item) for item in rest]
+            out += [text for item in rest if (text := with_text(item)) is not None]
         return out
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:

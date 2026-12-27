@@ -350,3 +350,66 @@ def test_a_forked_session_shows_the_text_of_the_fork(env):  # noqa: F811
     [old] = _as_before(env, pack_ids=[fork], limit=1, **VECTOR)
     assert old["node_id"].startswith("s1~") and new["node_id"] == f"s1#text{old['node_id'][2:]}"
     assert new["text"].startswith("본문") and new["metadata"]["pack_id"] == fork
+
+
+@pytest.mark.parametrize("args", [FLAT, VECTOR, {}])
+def test_identical_sessions_share_one_place(env, args):  # noqa: F811
+    """이미 접힌 판과 기록 대신 보인 판 모두 같은 본문이면 한 자리에 든다."""
+    for key in ("s1", "s2"):
+        _save(env, key, "같은 본문 zz-near", record=_record(key, title="zz-mid") if args == FLAT else None)
+    first = _as_before(env, **args)[0]
+    [shown] = _query(env, **args)
+    assert _place(shown) == _place(first)
+    assert shown["text"].startswith("같은 본문")
+    fold = shown["metadata"]["folded_duplicates"]
+    assert fold["count"] == 3
+    assert {v["node_id"] for v in fold["versions"]} == {"s1", "s2"}
+    member, = fold["members"]
+    assert {member["node_id"], shown["node_id"]} == {"s1#text", "s2#text"}
+    assert member["text"].startswith("같은 본문")  # source_id가 다르므로 구성원의 글을 남긴다.
+
+
+@pytest.mark.parametrize("source", [False, True])
+def test_only_records_fold_by_complete_text(env, monkeypatch, source):  # noqa: F811
+    """기록만 찾으면 잘린 앞부분이 같은 다른 글은 따로 보인다."""
+    for key in SESSIONS:
+        body = _body("same") + ("다른 끝" if key == "s3" else "")
+        _save(env, key, f"노드의 글 {key}" if source else body)
+        if source:
+            env.seed_source(f"{key}#text", body, space="evidence", vector=False)
+    monkeypatch.setattr(env.vec, "query", _only(env.vec, *SESSIONS))
+    results = _query(env, **VECTOR)
+    assert len(results) == 2
+    assert "s3#text" in {r["node_id"] for r in results}
+    same = next(r for r in results if r["node_id"] != "s3#text")
+    assert {v["node_id"] for v in _versions(same)} == {"s1", "s2"}
+    member, = same["metadata"]["folded_duplicates"]["members"]
+    if source:
+        assert "text" not in member and "truncation" not in member
+
+
+def test_forked_session_shares_only_a_readable_place(env):  # noqa: F811
+    """읽을 수 있는 사본만 구성원과 판에 남는다."""
+    _save(env, "s1", "같은 본문")
+    fork = _fork(env, PACK)
+    [result] = _query(env, pack_ids=[PACK, fork], **VECTOR)
+    member, = result["metadata"]["folded_duplicates"]["members"]
+    assert {r["metadata"]["pack_id"] for r in (result, member)} == {PACK, fork}
+    assert len(_versions(result)) == 2
+    [public] = _query(env, principal=env.reader, pack_ids=None, **VECTOR)
+    assert [v["node_id"] for v in _versions(public)] == ["s1"]
+    assert fork not in json.dumps(public, ensure_ascii=False)
+
+
+def test_record_of_a_folded_text_keeps_its_arrivals(env):  # noqa: F811
+    """이미 구성원인 본문도 기록의 도착 경로와 엣지를 받는다."""
+    _save(env, "s1", "본문")
+    edge = {"anchor_id": "anchor"}
+    record = {"node_id": "s1", "metadata": {"pack_id": PACK}, "graph_context": edge}
+    member = {"node_id": "s1#text", "_fold_session": (PACK, "s1"), "_fold_bodies": frozenset({"본문"})}
+    home = {"node_id": "other", "_fold_bodies": member["_fold_bodies"], "_folded_members": [member]}
+    found = _Found([home, record], [], parts={"s1": ResultParts(from_node=True)}, arrivals={"s1": [edge]})
+    [shown] = env.hybrid._with_session_texts(
+        found, 2, lambda key: env.graph.get_node_by_id_scoped(key, [PACK]), _SourceRows(env.docs), {PACK}, None)
+    assert shown["_folded_members"][0]["graph_context"] == edge
+    assert found.arrivals["s1#text"] == [edge]
