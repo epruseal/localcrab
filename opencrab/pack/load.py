@@ -48,10 +48,12 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -60,6 +62,7 @@ from itertools import islice
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, NamedTuple
+from weakref import WeakKeyDictionary
 
 from opencrab.common.graph_identity import (
     GraphMigrationConflict,
@@ -85,6 +88,8 @@ from opencrab.ontology.builder import (
     OntologyBuilder,
     load_write_failures,
     node_vector_metadata,
+    store_write_succeeded,
+    vector_hold,
 )
 from opencrab.pack import delete_journal, delete_rows
 from opencrab.pack.delete_rows import ALL_ROWS
@@ -1000,7 +1005,7 @@ def _live_vec_ids(
 def _live_vec_ids_or_unconfirmed(
     vec, pack_name: str
 ) -> tuple[set[str] | None, bool]:
-    """증분 적재 두 축(노드, 청크)이 공유하는 열거 진입점(#425).
+    """노드와 청크 적재가 공유하는 벡터 열거 진입점(#425).
 
     반환 `(vec_set, enum_failed)`. `_live_vec_ids` 가 백엔드 오류로 던지면
     "벡터 상태 미확인"으로 접어 `(None, True)` 를 돌려주고 경고를 남긴다.
@@ -3257,13 +3262,99 @@ def _node_with_zero_degree(write, props: dict):
         return write({**props, "degree": 0})
 
 
+@dataclass
+class _DeferredSlots:
+    """같은 등록부와 팩으로 이어서 부르는 청크 적재기에 넘길 노드다."""
+
+    graph: Any
+    docs: Any
+    vec: Any
+    incarnation: str | None
+    ids: set[str]
+
+    def publish(self, sql, pack_name: str) -> None:
+        """노드 적재가 끝난 뒤에만 청크 적재기에 넘긴다."""
+        if self.ids:
+            _pending_slots(sql, create=True)[pack_name] = self
+
+
+@dataclass
+class _SourcePlan:
+    builder: OntologyBuilder
+    upcoming: dict[tuple[str, str, bool], Callable[[], set[str]]]
+    pending: dict[str, _DeferredSlots]
+
+    def ids(self, pack_name, nodes_file, incremental, fallback=None) -> set[str]:
+        read = self.upcoming.get((pack_name, os.path.abspath(nodes_file), incremental))
+        return read() if read is not None else fallback or set()
+
+
+_prepared_sources: ContextVar[_SourcePlan | None] = ContextVar("prepared_sources", default=None)
+# 청크 적재기는 빌더를 받지 않는다. 등록부로 두 호출을 잇고 등록부와 함께 중단된 호출의 id도 놓는다.
+_direct_slots: WeakKeyDictionary[Any, dict[str, _DeferredSlots]] = WeakKeyDictionary()
+
+
+def _pending_slots(sql, *, create=False) -> dict[str, _DeferredSlots]:
+    plan = _prepared_sources.get()
+    if plan is not None and plan.builder._sql is sql:
+        return plan.pending
+    if create:
+        return _direct_slots.setdefault(sql, {})
+    return _direct_slots.get(sql, {}) if _direct_slots else {}
+
+
+def _slot_deferred(receipt) -> bool:
+    """그래프를 다시 읽어 저장을 확인하면 문서 쓰기가 성공할 수 있다(#495). 공유 단위의 롤백은 뺀다."""
+    stores = receipt["stores"]
+    return stores.get("vector") == VECTOR_OF_SOURCE and (
+        store_write_succeeded(stores, "graph") or store_write_succeeded(stores, "docs"))
+
+
+def _take_node_slots(sql, pack_name: str) -> _DeferredSlots | None:
+    """호출이 도중에 멈춰도 다음 호출에 미룬 칸이 남지 않게 한다."""
+    return _pending_slots(sql).pop(pack_name, None)
+
+
+def _node_slots(builder, pack_name, nodes_file, incremental, upcoming, incarnation) -> tuple[set[str], _DeferredSlots]:
+    """준비한 입력이 일치하면 호출자가 준 id보다 먼저 쓴다.
+
+    ``prepared_load`` 안에서는 같은 팩의 여러 노드 파일이 미룬 칸을 모은다. 직접 부르면 새로 시작한다. 앞 호출이
+    청크 단계 앞에서 멈췄으면 그 칸의 노드가 이번 입력에 없을 수 있다.
+    """
+    slots = _take_node_slots(builder._sql, pack_name)
+    plan = _prepared_sources.get()
+    if plan is not None and builder is plan.builder:
+        upcoming = plan.ids(pack_name, nodes_file, incremental, upcoming)
+    else:
+        slots = None
+    if not upcoming or not getattr(builder._vec, "available", False):
+        upcoming = set()
+    if slots is None or slots.incarnation != incarnation:
+        slots = _DeferredSlots(builder._graph, builder._docs, builder._vec, incarnation, set())
+    return upcoming, slots
+
+
+def _can_defer_node(row, upcoming, vec_set) -> bool:
+    """빈 칸만 미룬다. 그래프가 덧쓰는 속성은 저장한 뒤에는 원래 글로 되돌릴 수 없다."""
+    node_id = row["id"]
+    if node_id not in upcoming or not _vector_lost(vec_set, node_id):
+        return False
+    props = row.get("properties") or {}
+    return "space" not in props and "id" not in props
+
+
 def load_nodes(
     pack_name: str,
     nodes_file: Path,
     builder: OntologyBuilder,
     id_map: dict[str, tuple[str, str]],
+    *,
+    upcoming_source_ids: set[str] | None = None,
 ) -> tuple[int, int, int]:
     """노드 적재. id_map에 추가. 반환: (ok, skip, err)
+
+    같은 잠금 안에서 이어서 실을 원문의 id를 ``upcoming_source_ids``로 주면 빈 칸의 노드 벡터만 미룬다.
+    청크 적재를 마칠 때 저장되지 않은 원문의 칸을 노드의 글로 채운다.
 
     단일 SQLite에서 도중에 팩이 다시 만들어지면 남은 행은 저장되지 않고 err로 센다(#732). 문법이나 식별 검증에
     걸린 행은 그때도 skip이다. 쓸 수 없는 팩이면 첫 행 전에 ``PackNotFoundError``나 ``PackForbiddenError``로
@@ -3281,6 +3372,12 @@ def load_nodes(
     principal = _require_bound_principal()
     started = _start_incarnation(builder, principal, pack_name)
     check_data_dir(builder._sql, builder._graph, builder._docs, builder._vec)
+    upcoming, pending = _node_slots(
+        builder, pack_name, nodes_file, False, upcoming_source_ids, started.get("_expected_pack_incarnation"))
+    if upcoming and not started:
+        # 빌더를 부르기 전에 원문을 읽는다. 단일 파일은 시작 세대를 읽을 때 인가했다.
+        authorize(builder._sql, principal, pack_name)
+    vec_set = _live_vec_ids_or_unconfirmed(builder._vec, pack_name)[0] if upcoming else None
     finished = _audit_load(builder._docs, principal, pack_name, "nodes")
     for row in _iter_input(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
         space, node_type, node_id, props = transform_node(pack_name, row)
@@ -3295,9 +3392,17 @@ def load_nodes(
             changed_types[str(given), node_type] += 1
 
         try:
+            options = started
+            defer = False
+            if _can_defer_node(row, upcoming, vec_set):
+                hold = vector_hold(builder._docs, node_id, pack_name)
+                defer = hold is None
+                options = {**started, "_vector_hold": hold or VECTOR_OF_SOURCE}
             res = _node_with_zero_degree(
                 lambda given, key=(space, node_type, node_id): builder.add_node(
-                    *key, properties=given, pack_id=pack_name, origin="server", _row_audit=False, **started), props)
+                    *key, properties=given, pack_id=pack_name, origin="server", _row_audit=False, **options), props)
+            if defer and _slot_deferred(res):
+                pending.ids.add(node_id)
             # **영수증을 본다.** `add_node`는 스토어 실패를 예외로 올리지 않고 반환
             # dict에 적는다. `load_write_failures()`가 비어 있을 때만
             # 저장된 것이다. 모르는 상태와 빠진 키도 실패다(#1023).
@@ -3337,6 +3442,7 @@ def load_nodes(
     first_rows.report(pack_name, "노드")
     _print_changed_types(pack_name, changed_types)
     finished(stored=ok, skipped=skip, failed=err)
+    pending.publish(builder._sql, pack_name)
     return ok, skip, err
 
 
@@ -3663,8 +3769,11 @@ def load_nodes_incremental(
     vec=None,
     sql: Any = None,
     recover_vectors: bool = False,
+    upcoming_source_ids: set[str] | None = None,
 ) -> tuple[int, int, int, int, int, set, int]:
     """노드 증분 적재. 라이브와 동일한 행은 완전 스킵(어떤 스토어도 미접촉).
+
+    ``upcoming_source_ids``는 전량 적재와 같다. 벡터 유실과 변경은 미루기 전에 판정한다.
 
     "동일"은 그래프 행과 문서 행 양쪽이 파일과 같다는 뜻이다(#374). 문서 행의
     `node_type` 과 properties(무시 키 제외)가 다르면 same 으로 세지 않고 chg 로
@@ -3859,6 +3968,7 @@ def load_nodes_incremental(
                                   docs=docs, graph=graph, vec=vec, node_indexes=True)
 
     finished = _audit_load(docs, principal, pack_name, "nodes")
+    upcoming, pending = _node_slots(builder, pack_name, nodes_file, True, upcoming_source_ids, incarnation)
 
     # 판본 소유 id(#808 계약 10.2절). 이종 공간 정리와 구 타입 행 정리가 건너뛴다.
     version_owned = version_owned_ids(graph, pack_name)["nodes"]
@@ -4038,11 +4148,14 @@ def load_nodes_incremental(
                         raise RuntimeError("graph store cannot CAS-reclassify a node")
                     if not expected_current_digest:
                         raise RuntimeError(f"current node digest unavailable: {node_id}")
+            defer = not shared_source and _can_defer_node(row, upcoming, vec_set)
             res = builder.add_node(space, node_type, node_id, properties=props,
                                      pack_id=pack_name, origin="server", _row_audit=False,
-                                     _vector_hold=VECTOR_OF_SOURCE if shared_source else "",
+                                     _vector_hold=VECTOR_OF_SOURCE if shared_source or defer else "",
                                      _expected_current_digest=expected_current_digest,
                                      **({"_expected_pack_incarnation": incarnation, "_loader_write": True} if shared is not None else {}))
+            if defer and _slot_deferred(res):
+                pending.ids.add(node_id)
             # **영수증을 본다.** `add_node` 는 스토어 실패를 예외로 올리지 않고 반환
             # dict 에 적는다. `load_write_failures()` 가 비어 있을 때만
             # 저장된 것이다. 모르는 상태와 빠진 키도 실패다(#1023).
@@ -4236,6 +4349,7 @@ def load_nodes_incremental(
     _print_changed_types(pack_name, changed_types)
     err = ingest_err + cleanup_err
     finished(new=n_new, changed=n_chg, same=n_same, skipped=skip, failed=err)
+    pending.publish(builder._sql, pack_name)
     return NodeIncrementalResult(
         (n_new, n_chg, n_same, skip, err, bypack_ids, vec_unrecovered),
         ingest_err=ingest_err,
@@ -4548,18 +4662,32 @@ def load_edges(
 
 
 
-def _filter_chunk_owners(docs, pack_name: str, ids: list[str], *columns: list) -> int:
+class _ChunkRows(_FirstRows):
+    """첫 행의 오류는 id마다 한 번, 내용이 다른 뒤 행은 행마다 센다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed: set[str] = set()
+
+    def errors(self) -> int:
+        return len(self.failed) + len(self.other)
+
+    def absent(self, ids: set[str]) -> int:
+        return sum(key not in self._first for key in ids)
+
+
+def _filter_chunk_owners(docs, pack_name: str, ids: list[str], *columns: list) -> set[str]:
     """한 번에 소유를 확인한다. 거부한 행은 벡터와 변경 종류도 같은 자리에서 뺀다."""
     blocked = docs.foreign_node_ids(ids, pack_name, graph=True)
     if not blocked:
-        return 0
+        return blocked
     if not columns:  # 한 건의 쓰기
         raise ValueError("A node of another pack owns this id.")
     keep = [i for i, key in enumerate(ids) if key not in blocked]
     for column in (ids, *columns):
         column[:] = [column[i] for i in keep]
     log.warning("청크 거부(%s) %d reason=foreign_pack_identity", pack_name, len(blocked))
-    return len(blocked)
+    return blocked
 
 
 @_loader_write_boundary
@@ -4575,6 +4703,7 @@ def load_chunks(
     """청크 적재. 반환: (ok, err)
 
     id마다 첫 행만 쓴다. 글과 메타데이터가 같은 뒤 행은 세지 않고, 다른 뒤 행은 err로 센다(#1168).
+    미룬 노드 벡터를 채우지 못한 id는 청크 오류와 합쳐 한 번만 센다(#1252).
 
     `sql`(등록부 스토어)은 **키워드 전용 필수 인자**다(#205). 기본값을 주는 순간
     "주어지면 인가한다" 가 되는데, 그건 #204 에서 신원 축에서 되돌린 fail-open 과
@@ -4598,13 +4727,14 @@ def load_chunks(
     `RuntimeError`. 전부 첫 쓰기 이전에 난다.
     """
     require_live_data("load_chunks")
+    slots = _take_node_slots(sql, pack_name)
     principal = _require_bound_principal()
     # 소유자 검사는 `vec.available` 단락보다 **앞**이다. 뒤에 두면 벡터 없는
     # 배포에서 비소유자 호출이 거부 대신 "0건 성공" 으로 보인다 — 거부 여부가
     # 배포 형태에 좌우돼선 안 된다.
     pack_row = authorize(sql, principal, pack_name)
     check_data_dir(sql, docs, vec)
-    ok = err = 0
+    ok = 0
     # #671: 벡터와 doc 저장소가 같은 SharedSqliteFile을 나눠 쓰면 한 트랜잭션으로 쓴다.
     # 아니면(기본) 아래 기존 경로가 한 줄도 달라지지 않는다.
     sqlite_shared = is_single_file(vec, docs, sql)
@@ -4631,7 +4761,7 @@ def load_chunks(
     def ingested():
         record_pack_write(sql, pack_name, ingested=True, row=pack_row)
 
-    first_rows = _FirstRows()
+    first_rows = _ChunkRows()
     unread: Counter = Counter()
     unknown_spaces: Counter = Counter()
     b_texts: list[str]  = []
@@ -4647,7 +4777,7 @@ def load_chunks(
         이제 doc 쓰기 실패는 err 로 세고 청크 ID 와 함께 경고를 남긴다 — 그
         청크는 doc_sources 기준선이 안 움직이므로 다음 증분이 재시도한다.
         """
-        nonlocal ok, err
+        nonlocal ok
         if atomic:
             # #671: 한 건의 벡터와 doc을 한 트랜잭션에 넣는다. 실패하면 둘 다 남지 않는다.
             try:
@@ -4659,7 +4789,7 @@ def load_chunks(
                     docs.upsert_source(sid, txt, meta)
                     ingested()
             except Exception as exc_unit:
-                err += 1
+                first_rows.failed.add(sid)
                 if shared is not None:
                     log.warning("청크 개별 오류(%s) %s reason=chunk_write_failed", pack_name, sid)
                 else:
@@ -4672,20 +4802,20 @@ def load_chunks(
             vec.upsert_texts(texts=[txt], ids=[sid], metadatas=[meta])
             ingested()
         except Exception as exc2:
-            err += 1
+            first_rows.failed.add(sid)
             log.warning("청크 개별 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc2)
             return False
         try:
             docs.upsert_source(sid, txt, meta)
         except Exception as exc3:
-            err += 1
+            first_rows.failed.add(sid)
             log.warning("청크 doc 쓰기 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc3)
             return False
         ok += 1
         return True
 
     def flush() -> None:
-        nonlocal ok, err
+        nonlocal ok
         if not b_texts:
             return
         if atomic:
@@ -4703,7 +4833,7 @@ def load_chunks(
                 if shared is not None:
                     for sid in b_ids:
                         log.warning("청크 준비 오류(%s) %s reason=embedding_preparation_failed", pack_name, sid)
-                    err += len(b_ids)
+                    first_rows.failed.update(b_ids)
                     b_texts.clear()
                     b_ids.clear()
                     b_metas.clear()
@@ -4713,7 +4843,8 @@ def load_chunks(
                 if vectors is None:
                     raise RuntimeError("chunk batch preparation failed")
                 with write_unit():
-                    err += _filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas, vectors)
+                    blocked = _filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas, vectors)
+                    first_rows.failed.update(blocked)
                     if not b_ids:
                         return
                     vec.upsert_precomputed(b_texts, b_metas, b_ids, vectors)
@@ -4733,7 +4864,7 @@ def load_chunks(
                 ok += len(b_texts)
         else:
             try:
-                err += _filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas)
+                first_rows.failed.update(_filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas))
                 if not b_ids:
                     return
                 vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
@@ -4746,15 +4877,14 @@ def load_chunks(
             else:
                 # [Δ r11 P2] doc 쓰기 실패를 더 이상 삼키지 않는다 — flush_single 과
                 # 같은 계약(벡터 성공 + doc 성공이어야 ok).
-                doc_failed = 0
                 for sid, txt, meta in zip(b_ids, b_texts, b_metas):
                     try:
                         docs.upsert_source(sid, txt, meta)
                     except Exception as exc3:
-                        doc_failed += 1
-                        err += 1
+                        first_rows.failed.add(sid)
                         log.warning("청크 doc 쓰기 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc3)
-                ok += len(b_texts) - doc_failed
+                    else:
+                        ok += 1
         b_texts.clear()
         b_ids.clear()
         b_metas.clear()
@@ -4771,12 +4901,11 @@ def load_chunks(
             with_chunk_space(meta, resolve_chunk_space(row))
             if repeated := first_rows.repeats(chunk_id, (row["text"], meta)):
                 if repeated == "other":
-                    err += 1
                     log.warning("청크(%s) %s reason=duplicate_id", pack_name, _safe_summary_token(str(chunk_id)))
                 continue
             if is_reserved_id(chunk_id):
                 # 판본 소유 id의 접두사는 판본 쓰기만 쓴다. 쓰기 전에 거부한다(#808 계약 W-07).
-                err += 1
+                first_rows.failed.add(chunk_id)
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
             b_texts.append(row["text"])
@@ -4786,6 +4915,8 @@ def load_chunks(
                 flush()
 
     flush()
+    err = first_rows.errors()
+    err += _finish_node_slots(sql, pack_name, docs, vec, slots, chunks=first_rows)
     _print_unread_fields(pack_name, "청크", "metadata", unread)
     _print_unknown_spaces(pack_name, unknown_spaces)
     first_rows.report(pack_name, "청크")
@@ -4810,6 +4941,7 @@ def load_chunks_incremental(
     반환: (c_new, c_txt, c_meta, c_same, err, bypack_ids, vec_unrecovered)
     - c_meta: 텍스트 불변·메타 변경 행 중 `rewrite_source_metadata` 가 정상 반환한 행만 센다.
     - err: 처리하지 못한 청크 수. 앞에 나온 id를 되풀이했고 글이나 메타데이터가 다른 행도 센다(#1168).
+      미룬 노드 벡터를 채우지 못한 id는 청크 오류와 합쳐 한 번만 센다(#1252).
 
     열거 실패(#425): 시작 열거가 백엔드 오류로 실패하면 `_live_vec_ids_or_unconfirmed`
     가 "벡터 상태 미확인"으로 접는다. 적재는 끝까지 가고, 열거 결과로 존재를
@@ -4846,10 +4978,11 @@ def load_chunks_incremental(
     change).
     """
     require_live_data("load_chunks_incremental")
+    slots = _take_node_slots(sql, pack_name)
     principal = _require_bound_principal()
     pack_row = authorize(sql, principal, pack_name)
     check_data_dir(sql, docs, vec)
-    c_new = c_txt = c_meta = c_same = err = 0
+    c_new = c_txt = c_meta = c_same = 0
     reserved_skips = 0  # #808 계약 10.3절: 예약 id 청크는 쓰지 않고 센다
     vec_unrecovered = 0  # #332: 열거 불가 백엔드에서 존재를 확인 못 한 c_same 후보 수
     pg_uow = common_pg_uow(vec, docs, sql)
@@ -4871,7 +5004,7 @@ def load_chunks_incremental(
     def ingested():
         record_pack_write(sql, pack_name, ingested=True, row=pack_row)
 
-    first_rows = _FirstRows()
+    first_rows = _ChunkRows()
     unread: Counter = Counter()
     unknown_spaces: Counter = Counter()
     bypack_ids: set[str] = set()
@@ -4900,7 +5033,7 @@ def load_chunks_incremental(
     def flush_single(sid: str, txt: str, meta: dict, kind: str, vector: Any = None) -> None:
         """청크 1건 upsert(재임베딩). doc 쓰기까지 성공해야 kind 에 따라
         c_new/c_txt 반영한다(불변식 ①, [Δ r11 P2] — 형제 `flush()` 와 동일)."""
-        nonlocal c_new, c_txt, err
+        nonlocal c_new, c_txt
         if atomic:
             try:
                 if vector is None:
@@ -4911,7 +5044,7 @@ def load_chunks_incremental(
                     docs.upsert_source(sid, txt, meta)
                     ingested()
             except Exception as exc:
-                err += 1
+                first_rows.failed.add(sid)
                 if shared is not None:
                     log.warning("증분 청크 오류(%s) %s reason=chunk_write_failed", pack_name, sid)
                 else:
@@ -4927,13 +5060,13 @@ def load_chunks_incremental(
             vec.upsert_texts(texts=[txt], ids=[sid], metadatas=[meta])
             ingested()
         except Exception as exc2:
-            err += 1
+            first_rows.failed.add(sid)
             log.warning("청크 개별 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc2)
             return
         try:
             docs.upsert_source(sid, txt, meta)
         except Exception as exc3:
-            err += 1
+            first_rows.failed.add(sid)
             log.warning("청크 doc 쓰기 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc3)
             return
         if kind == "new":
@@ -4942,7 +5075,7 @@ def load_chunks_incremental(
             c_txt += 1
 
     def flush() -> None:
-        nonlocal c_new, c_txt, err
+        nonlocal c_new, c_txt
         if not b_texts:
             return
         if atomic:
@@ -4957,7 +5090,7 @@ def load_chunks_incremental(
                 if shared is not None:
                     for sid in b_ids:
                         log.warning("청크 준비 오류(%s) %s reason=embedding_preparation_failed", pack_name, sid)
-                    err += len(b_ids)
+                    first_rows.failed.update(b_ids)
                     b_texts.clear()
                     b_ids.clear()
                     b_metas.clear()
@@ -4968,7 +5101,8 @@ def load_chunks_incremental(
                 if vectors is None:
                     raise RuntimeError("chunk batch preparation failed")
                 with write_unit():
-                    err += _filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas, b_kinds, vectors)
+                    blocked = _filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas, b_kinds, vectors)
+                    first_rows.failed.update(blocked)
                     if not b_ids:
                         return
                     vec.upsert_precomputed(b_texts, b_metas, b_ids, vectors)
@@ -4993,7 +5127,7 @@ def load_chunks_incremental(
             b_kinds.clear()
             return
         try:
-            err += _filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas, b_kinds)
+            first_rows.failed.update(_filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas, b_kinds))
             if not b_ids:
                 return
             vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
@@ -5009,7 +5143,7 @@ def load_chunks_incremental(
                 try:
                     docs.upsert_source(sid, txt, meta)
                 except Exception as exc3:
-                    err += 1
+                    first_rows.failed.add(sid)
                     log.warning("청크 doc 쓰기 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc3)
                     continue
                 if kind == "new":
@@ -5034,7 +5168,6 @@ def load_chunks_incremental(
             with_chunk_space(meta, resolve_chunk_space(row, live[1] if live is not None else None))
             if repeated := first_rows.repeats(chunk_id, (row["text"], meta)):
                 if repeated == "other":
-                    err += 1
                     log.warning("청크(%s) %s reason=duplicate_id", pack_name, _safe_summary_token(str(chunk_id)))
                 continue
             if is_reserved_id(chunk_id):
@@ -5071,7 +5204,7 @@ def load_chunks_incremental(
                         b_kinds.append("txt")
                         continue
                 except Exception as exc:
-                    err += 1
+                    first_rows.failed.add(chunk_id)
                     if shared is not None:
                         log.warning("청크 메타갱신 오류(%s) %s reason=metadata_write_failed", pack_name, chunk_id)
                     else:
@@ -5132,6 +5265,8 @@ def load_chunks_incremental(
                 flush()
 
     flush()
+    err = first_rows.errors()
+    err += _finish_node_slots(sql, pack_name, docs, vec, slots, chunks=first_rows)
     _print_unread_fields(pack_name, "청크", "metadata", unread)
     _print_unknown_spaces(pack_name, unknown_spaces)
     first_rows.report(pack_name, "청크")
@@ -5186,6 +5321,8 @@ def prepared_load(
     임베딩하는 동안 다른 쓰기가 기다리지 않게 하려는 것이다. 저장 결과를 바꾸지 않는다. 적재기는 잠금 안에서
     저장소를 다시 읽고 판정하며, 준비가 빗나간 글만 그 자리에서 임베딩한다.
 
+    - 두 파일을 함께 주면 청크 id를 미리 읽는다. 빈 칸이고 저장한 행에서 글을 복원할 수 있으면 노드 벡터를 미룬다.
+      원문을 저장하지 못하면 잠금을 놓기 전에 노드의 글을 임베딩한다. 예외로 중단하면 다시 적재한다.
     - 저장소는 이 함수를 부르기 전에 열고 블록 안에서 그대로 쓴다. 다시 열면 준비한 벡터를 쓰지 못한다.
     - 열린 쓰기 단위 안에서 부르지 않는다. 임베딩하는 동안 그 단위의 잠금을 쥐게 된다.
     - 팩은 미리 등록한다. 쓸 수 없는 팩은 준비하지 않는다. 오류는 적재기가 낸다.
@@ -5202,6 +5339,11 @@ def prepared_load(
     sql = builder._sql
     names = sorted({item.pack_name for item in inputs})
     before = _pack_identities(sql, names)
+    # 준비 용량을 먼저 다 써도 뒤 팩의 노드를 쓸 때는 id를 읽을 수 있다.
+    sources = _SourcePlan(builder, {
+        (item.pack_name, os.path.abspath(item.nodes_file), item.incremental): cache(partial(_upcoming_sources, item.chunks_file))
+        for item in inputs if item.nodes_file is not None
+    }, {})
 
     @contextlib.contextmanager
     def locked() -> Iterator[None]:
@@ -5212,10 +5354,19 @@ def prepared_load(
             yield
 
     def plan() -> WritePlan:
-        return WritePlan(builder._vec, _load_texts(inputs, builder, principal), max_bytes=max_bytes)
+        return WritePlan(builder._vec, _load_texts(inputs, builder, principal, sources), max_bytes=max_bytes)
 
     with prepared_write("pack load", plan, locked):
-        yield
+        token = _prepared_sources.set(sources)
+        try:
+            yield
+            # 청크 함수를 부르지 않고 정상 종료한 팩도 잠금을 놓기 전에 채운다.
+            failed = sum(_finish_node_slots(sql, name, builder._docs, builder._vec, slots)
+                         for name, slots in sources.pending.items())
+            if failed:
+                raise RuntimeError("deferred node vector write failed")
+        finally:
+            _prepared_sources.reset(token)
 
 
 def _pack_identities(sql, names) -> dict[str, tuple[Any, Any] | None]:
@@ -5239,18 +5390,28 @@ def _pack_identities(sql, names) -> dict[str, tuple[Any, Any] | None]:
     }
 
 
-def _load_texts(inputs, builder, principal) -> Iterator[list[str]]:
+def _upcoming_sources(path: Path | None) -> set[str]:
+    if path is None:
+        return set()
+    try:
+        return {row["id"] for row in iter_jsonl(path) if not is_reserved_id(row["id"])}
+    except Exception:  # noqa: BLE001 -- 청크가 잘려도 앞서 쓸 노드는 준비한다. 청크 단계가 오류를 낸다.
+        return set()
+
+
+def _load_texts(inputs, builder, principal, sources) -> Iterator[list[str]]:
     """적재기가 임베딩할 글을 같은 묶음으로 낸다. 팩 하나를 준비하지 못해도 다음 팩으로 간다."""
     for item in inputs:
         try:
             assert_writable(builder._sql, principal, item.pack_name)
-            yield from _pack_texts(item, builder, principal)
+            upcoming = sources.ids(item.pack_name, item.nodes_file, item.incremental)
+            yield from _pack_texts(item, builder, principal, upcoming)
         except Exception as exc:  # noqa: BLE001 -- 준비는 추측이다. 같은 오류를 적재기가 자기 자리에서 낸다.
             embeddings.note_reason(embeddings.PREPARE_FAILED)
             log.warning("적재 임베딩 준비 중단(%s): %s", item.pack_name, type(exc).__name__)
 
 
-def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
+def _pack_texts(item, builder, principal, upcoming) -> Iterator[list[str]]:
     graph, docs, vec = builder._graph, builder._docs, builder._vec
     pack_name = item.pack_name
     live = {"nodes": {}, "chunks": {}, "doc_node_spaces": {}}
@@ -5259,6 +5420,8 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
         live = live_pack_state(pack_name, graph, docs, vec)
         doc_fps = _doc_node_fingerprints(docs, pack_name) if item.nodes_file is not None else None
         vec_set = live["vec_ids"] if live["vec_ids_confirmed"] else None
+    elif upcoming:
+        vec_set, _ = _live_vec_ids_or_unconfirmed(vec, pack_name)
     changed: dict[str, str] = {}  # 청크가 칸을 가진 노드의 새 글. 그 청크를 지우면 칸에 쓴다(#1165).
 
     written: set = set()
@@ -5269,6 +5432,8 @@ def _pack_texts(item, builder, principal) -> Iterator[list[str]]:
         if node_id in written:
             return ""  # 적재기는 id마다 첫 행만 쓴다(#1168).
         written.add(node_id)
+        if _can_defer_node(row, upcoming, vec_set):
+            return ""
         stored = live["nodes"].get(node_id)
         if item.incremental:
             if stored is not None:
@@ -5329,19 +5494,64 @@ def _stored_node_text(node_id: str, node_type: str, props: Mapping) -> str:
                        "properties": {key: value for key, value in props.items() if key not in ("id", "space")}})
 
 
-def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written) -> tuple[int, int]:
-    """지운 청크의 칸을 남은 노드의 글로 다시 쓴다(#1165). 반환은 쓴 수와 쓰지 못한 수다.
+@_loader_write_boundary
+def _finish_node_slots(
+    sql, pack_name, docs, vec, slots: _DeferredSlots | None, *, chunks: _ChunkRows | None = None,
+) -> int:
+    """실제 원문이 없는 칸을 채우고 청크 오류로 세지 않은 실패 수를 돌려준다."""
+    if slots is None or not slots.ids:
+        return 0
+    if slots.docs is not docs or slots.vec is not vec:
+        raise ValueError("node and chunk loaders must use the same stores")
+    require_live_data("_finish_node_slots")
+    principal = _require_bound_principal()
+    row = authorize(sql, principal, pack_name)
+    graph = slots.graph
+    check_data_dir(sql, graph, docs, vec)
+    # 다섯 파일은 원문보다 벡터를 먼저 쓴다. 벡터가 있어도 원문 저장이 실패했을 수 있다.
+    try:
+        missing = slots.ids - _current_source_ids(docs, slots.ids, pack_name)
+    except PackReplacedError:
+        raise
+    except Exception as exc:
+        if _read_failure_voids_writes(docs):
+            raise
+        log.warning("미룬 칸의 원문 판독 실패(%s) %d건 reason=source_read_failed error=%s",
+                    pack_name, len(slots.ids), type(exc).__name__)
+        # 첫 행은 성공이나 실패로 이미 셌다. 원문을 확인하지 못하면 입력에서 빠진 칸만 더한다.
+        return chunks.absent(slots.ids) if chunks is not None else len(slots.ids)
+    if not missing:
+        return 0
+    shared, incarnation = _loader_shared_entry(
+        sql, principal, pack_name, docs=docs, graph=graph, vec=vec, node_indexes=True)
+    if slots.incarnation != incarnation:
+        return 0  # 다시 만들기 전의 팩에서 미룬 칸이다. 지금 팩의 노드가 아니다.
 
-    칸은 이미 비어 있다. 쓰지 못한 칸은 빈 채로 남는다. 다음 증분 적재가 입력에 있는 노드의 빈 칸을 채운다.
+    def write_unit():
+        return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
+                                  docs=docs, graph=graph, vec=vec, node_indexes=True,
+                                  pg_uow=common_pg_uow(graph, docs, vec, sql))
+
+    _, failed = _rewrite_node_slots(graph, vec, pack_name, missing, write_unit,
+                                    lambda: record_pack_write(sql, pack_name, ingested=True, row=row),
+                                    counted=chunks.failed if chunks is not None else None)
+    return failed
+
+
+def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written, *,
+                        counted: set[str] | None = None) -> tuple[int, int]:
+    """원문이 없는 칸을 남은 노드의 글로 쓴다(#1165, #1252). 쓴 수와 새로 센 실패 수를 돌려준다.
+
+    다음 증분 적재가 입력에 있는 노드의 빈 칸을 채운다.
     """
     nodes: dict[str, tuple[str, dict]] = {}
     done = failed = 0
 
-    def fail(count: int, reason: str, error: str = "-") -> None:
+    def fail(keys: list[str], reason: str, error: str = "-") -> None:
         nonlocal failed
-        failed += count
-        log.warning("지운 청크의 칸을 노드의 글로 쓰지 못함(%s) %d건 reason=%s error=%s",
-                    pack_name, count, reason, error)
+        failed += len(keys) if counted is None else sum(key not in counted for key in keys)
+        log.warning("원문이 없는 칸을 노드의 글로 쓰지 못함(%s) %d건 reason=%s error=%s",
+                    pack_name, len(keys), reason, error)
 
     def write_slots(batch: list[tuple[str, tuple[str, dict]]]) -> None:
         nonlocal done
@@ -5358,13 +5568,13 @@ def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written) ->
             rows = graph._fetch_all(
                 f"SELECT node_type, node_id, space_id, properties FROM {graph._table('graph_nodes')} "
                 f"WHERE node_id IN ({names})", params)
-        except Exception as exc:  # noqa: BLE001 -- 청크는 이미 지웠다. 실패로 세고 마감을 끝낸다.
-            fail(len(ids_batch), "node_read_failed", type(exc).__name__)
+        except Exception as exc:  # noqa: BLE001 -- 실패로 세고 나머지 칸을 채운다.
+            fail(ids_batch, "node_read_failed", type(exc).__name__)
             continue
         for node_type, node_id, space, raw in rows:
             props = _readable_props(raw)
             if props is None:
-                fail(1, "props_unreadable")
+                fail([node_id], "props_unreadable")
             elif props.get("pack_id") == pack_name:
                 nodes[node_id] = (_stored_node_text(node_id, node_type, props),
                                   node_vector_metadata(props.get("space") or space, node_id, pack_name))
@@ -5376,7 +5586,7 @@ def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written) ->
                 try:
                     write_slots([item])
                 except Exception as exc:  # noqa: BLE001
-                    fail(1, "node_vector_write_failed", type(exc).__name__)
+                    fail([item[0]], "node_vector_write_failed", type(exc).__name__)
     return done, failed
 
 
@@ -5476,14 +5686,15 @@ def _unreadable_incident_edges(graph, ids) -> set[str]:
     return found
 
 
-def _current_source_ids(docs, ids) -> set[str]:
-    """`ids` 가운데 현재 청크 원본 행(`doc_sources`)이 있는 id 를 낸다. 팩 술어를 걸지 않는다."""
+def _current_source_ids(docs, ids, pack_name=None) -> set[str]:
+    """현재 원문이 있는 id를 낸다. 팩을 주면 그 팩의 원문만 센다."""
     found: set[str] = set()
+    owner = "" if pack_name is None else f" AND {_doc_owner_pred(docs._dialect)}"
     for batch in _batched(sorted(ids)):
         names, params = _in_names("sid", batch)
         for row in docs._fetch_all(
-            f"SELECT source_id FROM {docs._table('doc_sources')} WHERE source_id IN ({names})",
-            params,
+            f"SELECT source_id FROM {docs._table('doc_sources')} WHERE source_id IN ({names}){owner}",
+            params if pack_name is None else {**params, "pack": pack_name},
         ):
             found.add(docs._row_get(row, "source_id"))
     return found
@@ -5709,7 +5920,8 @@ def incremental_finalize(
            "doc_orphan_del":…, "delete_failed":…, "delete_deferred":…}. 앞의 다섯은 지운 수다.
            `vec_orphan_del`은 성공한 고아 정리 호출이 보고한 삭제 행 수의 합이고, 보고하지 않은 호출이
            있으면 `None`(미확인)이다. `delete_failed`는 예외로 끝난 삭제의 수다(doc 행, 벡터 id, 노드, 청크
-           원본, 엣지를 하나씩 센다). `delete_deferred`는 앞 단계 때문에 시도하지 않고 남긴 삭제의 수고(남긴 노드나
+           원본, 엣지를 하나씩 센다). 지운 청크의 칸이나 미룬 칸을 마감에서 채우지 못한 수도 더한다.
+           `delete_deferred`는 앞 단계 때문에 시도하지 않고 남긴 삭제의 수고(남긴 노드나
            원본과 id가 같은 벡터는 따로 세지 않는다),
            스냅숏이 벡터 id를 열거하지 못했으면 `None`(미확인)이다. 둘 다 0이면 이 실행이 하려던 정리가
            끝났다. 지우면 안 되는 행을 남긴 보호와 보류는 어느 쪽에도 들지 않는다.
@@ -5901,6 +6113,7 @@ def incremental_finalize(
 
     # 안전핀이 멈춘 호출은 아무것도 지우지 않으므로 시작한 줄도 남기지 않는다.
     finished = _audit_load(docs, principal, pack_name, "finalize")
+    delete_failed += _finish_node_slots(sql, pack_name, docs, vec, _take_node_slots(sql, pack_name))
 
     # ── 현재 상태 재판정: 첫 데이터 삭제 전에 지우지 않을 id 를 정한다(#724, #725, #728) ──
     # 후보는 스냅샷(`live`)으로 정했다. 스냅샷 뒤 앵커가 되거나 타입이나 소유가 바뀐 노드,
