@@ -17,7 +17,8 @@ near-duplicates that predate this extraction: the query-side list had
 from __future__ import annotations
 
 import re
-from typing import NamedTuple
+from collections.abc import Iterable, Mapping
+from typing import Any, NamedTuple
 
 HANGUL_RE = re.compile(r"[가-힣]")
 
@@ -199,6 +200,24 @@ def question_names(text: str) -> set[str]:
     return {word for word in found if is_name(word)}
 
 
+WordCounts = tuple[int, Mapping[str, int]]
+
+
+class WordHits(list[Any]):
+    """The hits of a word search, with what the search counted in the requested packs (#1305).
+
+    ``counts`` is ``(documents, {term of the question: documents with it})``. A term that no
+    document has can be absent. The reranker weighs the words of the question with it. A plain
+    list has no counts, so each word then has the same weight.
+    """
+
+    counts: WordCounts = (0, {})
+
+    def __init__(self, hits: Iterable[Any] = (), counts: WordCounts = (0, {})) -> None:
+        super().__init__(hits)
+        self.counts = counts
+
+
 class Form(NamedTuple):
     """Another form of a name (#1062) or of a Hangul word (#1154) of the question.
 
@@ -213,7 +232,7 @@ class Form(NamedTuple):
     reading: bool = False  # the word without a particle
 
 
-def query_terms(text: str, one_share: bool = False) -> tuple[list[str], dict[str, Form]]:
+def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     """``tokenize`` for a QUERY. The second value holds the terms that are other forms of a name or a word.
 
     A name with a particle ("ZX90R에서") counts as the name, as it does without
@@ -228,22 +247,17 @@ def query_terms(text: str, one_share: bool = False) -> tuple[list[str], dict[str
     Hangul (#1063). An English question keeps the ``tokenize`` output. Else each
     of its words would cost a search for each particle.
 
-    Hangul that is not a particle can be a part of the name ("LG전자"). Such a
-    token keeps the ``tokenize`` output, and its ASCII words are added.
-
-    ``one_share`` is for the node BM25 search (#1154). ``tokenize`` counts each
-    piece of a Hangul word as a word, so one common verb has the weight of four
-    to six words. With ``one_share`` these are other forms of the token: its
-    readings without a particle (``_stems``), its ASCII words, and its pieces of
-    two characters. A document with a piece of three characters has the two in
-    it too, except in a number, which has no pieces in the index. So the same
-    documents are found. One piece weighs ``2 * FRAGMENTS_WEIGHT / (pieces + 1)``,
-    which is one part in as many as the word has characters, unless a piece repeats.
-    So all the pieces together stay below the word. A form that two words or names have is a form of neither: it counts
-    on its own, with the larger weight. Else the order of the words in the
-    question would change the ranking. The reranker does not use ``one_share``:
-    it has no document frequency, and its document length counts the pieces, so
-    the share of one word would be too small there.
+    ``tokenize`` counts each piece of a Hangul word as a word, so one common
+    verb would have the weight of four to six words (#1154). Here the pieces are
+    other forms of the word: its readings without a particle (``_stems``), its
+    ASCII words ("LG전자"), and its pieces of two characters. A document with a
+    piece of three characters has the two in it too, except in a number, which
+    has no pieces in the index. So the same documents are found. One piece
+    weighs ``2 * FRAGMENTS_WEIGHT / (pieces + 1)``, which is one part in as many
+    as the word has characters, unless a piece repeats. So all the pieces
+    together stay below the word. A form that two words or names have is a form
+    of neither: it counts on its own, with the larger weight. Else the order of
+    the words in the question would change the ranking.
 
     Never use this function for documents: the stored index holds ``tokenize``
     output.
@@ -255,25 +269,22 @@ def query_terms(text: str, one_share: bool = False) -> tuple[list[str], dict[str
 
     def add(term: str, form: Form) -> None:
         other = forms.setdefault(term, form)
-        if one_share and other.name != form.name:
+        if other.name != form.name:
             forms[term] = Form(term, max(other.weight, form.weight), False)
 
     for token, name in words_and_names(text):
         if name is None:
             words = tokenize(token)
             parts = _ASCII_PART_RE.findall(token) if HANGUL_RE.search(token) else []
-            if one_share:
-                tokens.append(token)
-                for part in parts:
-                    add(part, Form(token, JOINED_WEIGHT, True))
-                pieces = {w for w in words if len(w) == 2 or len(w) == 3 and not HANGUL_RE.search(w)}
-                if pieces:
-                    for stem in _stems(token)[1:]:
-                        add(stem, Form(token, JOINED_WEIGHT, True, reading=True))
-                for piece in pieces:
-                    add(piece, Form(token, 2 * FRAGMENTS_WEIGHT / (len(pieces) + 1), False))
-            else:
-                tokens += words + parts
+            tokens.append(token)
+            for part in parts:
+                add(part, Form(token, JOINED_WEIGHT, True))
+            pieces = {w for w in words if len(w) == 2 or len(w) == 3 and not HANGUL_RE.search(w)}
+            if pieces:
+                for stem in _stems(token)[1:]:
+                    add(stem, Form(token, JOINED_WEIGHT, True, reading=True))
+            for piece in pieces:
+                add(piece, Form(token, 2 * FRAGMENTS_WEIGHT / (len(pieces) + 1), False))
             if korean and len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
                 # Documents can hold the name only with a particle ("JSON을").
                 for particle in _COMMON_PARTICLES:

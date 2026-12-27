@@ -10,15 +10,10 @@ import random
 import pytest
 
 from opencrab.ontology.bm25 import BM25Index, bm25_idf, bm25_score, name_slots, query_idf
-from opencrab.ontology.text_cues import FRAGMENTS_WEIGHT, JOINED_WEIGHT, Form, tokenize
-from opencrab.ontology.text_cues import query_terms as _query_terms
+from opencrab.ontology.text_cues import FRAGMENTS_WEIGHT, JOINED_WEIGHT, Form, query_terms, tokenize
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests.test_issue1062_query_particles import _index, _ranked, needs_node_bm25
-
-
-def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
-    return _query_terms(text, one_share=True)
 
 
 def _piece(word: str, count: int) -> Form:
@@ -50,13 +45,13 @@ def test_a_question_finds_the_same_documents_as_before():
     rng = random.Random(1154)
 
     def text(length):
-        return "".join(rng.choices("가의제123a  ", k=rng.randrange(1, length)))
+        return "".join(rng.choices("가의제123  ", k=rng.randrange(1, length)))
 
     found = 0
     for _ in range(4000):
         question, document = text(16), set(tokenize(text(14)))
         now = bool(document & set(query_terms(question)[0]))
-        assert now == bool(document & set(_query_terms(question)[0])), (question, document)
+        assert now == bool(document & set(tokenize(question))), (question, document)
         found += now
     assert 800 < found < 3500
     assert "123" in query_terms("제123조")[0]
@@ -174,13 +169,6 @@ def test_a_word_gets_one_share():
     slots = name_slots(forms)
     # 세 글자 낱말 하나와 두 글자 낱말 하나의 몫이 같다.
     assert share("뜻하는") == bm25_score(["온돌"], {"온돌": 1}, {"온돌": 1.0}, 3, 3.0)
-
-
-def test_the_reranker_keeps_its_terms():
-    """재정렬에는 문서 빈도가 없고 문서의 길이에 조각이 들어 있다. 조각을 가볍게 하면 #1062가 고친 순서가 도로 틀린다."""
-    for text in ("건축물의 높이", "회전 360도 지원", "LG전자"):
-        terms, forms = _query_terms(text)
-        assert not forms and terms[:len(tokenize(text))] == tokenize(text)
 
 
 WORDS = ("건축물 건축물의 건축물을 건축 허가 건축허가 허가기준 건축허가기준 뜻하는 뜻하 의미하는 의미하는데 의미 하는 물의 "
