@@ -295,6 +295,50 @@ def test_vector_slot_owned_elsewhere_is_rejected():
     assert _node_conflict(vector=vector) == "foreign"
 
 
+class _Sources(_Slot):
+    """docs double: no node document, and one source."""
+
+    def get_node_doc(self, space, node_id):  # noqa: ARG002
+        return None
+
+
+@pytest.mark.parametrize(("metadata", "expected"), [
+    ({"pack_id": "pack-b"}, "foreign"),
+    ({"source": "pack-b"}, "foreign"),
+    ({"pack_id": "", "source": "pack-b"}, "foreign"),
+    ({"pack_id": "pack-a", "source": "pack-b"}, None),
+    ({"source": "pack-a"}, None),
+    ({}, None),
+    (None, None),
+])
+def test_the_source_with_this_id_owns_its_empty_vector_slot(metadata, expected):
+    from opencrab.pack.write_gate import source_identity_conflict
+
+    docs = _Sources({"metadata": metadata})
+    docs.foreign_node_ids = lambda ids, pack_id, *, graph: set()
+    assert _node_conflict(docs=docs) == expected
+    assert source_identity_conflict(docs, _Slot(), source_id="u1", pack_id="pack-a") == expected
+
+
+def test_a_new_node_is_unverifiable_when_the_source_cannot_be_read():
+    assert _node_conflict(docs=_Sources({"property_decode_error": True, "metadata": {}})) == "unverifiable"
+    docs = _Sources()
+    docs.get_source = None
+    assert _node_conflict(docs=docs) == "unverifiable"
+
+
+def test_a_node_of_this_pack_is_written_again_without_a_source_read():
+    docs = _Sources()
+    docs.get_source = None
+    own = {"pack_id": "pack-a"}
+    assert _node_conflict(graph=_Graph(exact=own, by_id=[own]), docs=docs) is None
+    # The type can change. The exact slot is then empty.
+    assert _node_conflict(graph=_Graph(by_id=[own]), docs=docs) is None
+    # A row without an owner proves nothing about the source.
+    docs = _Sources({"metadata": {"pack_id": "pack-b"}})
+    assert _node_conflict(graph=_Graph(exact={"pack_id": None}, by_id=[{"pack_id": None}]), docs=docs) == "foreign"
+
+
 def test_by_id_axis_rejects_a_foreign_row_under_another_type():
     assert _node_conflict(graph=_Graph(by_id=[{"pack_id": "pack-b"}])) == "foreign"
 

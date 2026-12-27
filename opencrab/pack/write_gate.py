@@ -473,31 +473,45 @@ def _check_probe(pack_id: str, probe: _Probe) -> tuple[str | None, Any]:
     return None, result
 
 
-def _check_by_id_axis(graph: Any, node_id: str, pack_id: str) -> str | None:
-    """The type-agnostic axis, over ALL rows sharing ``node_id``.
+def _check_source(docs: Any, source_id: str, pack_id: str) -> str | None:
+    """The conflict with the source that has this id. It fails closed like ``_check_probe`` (#1401).
+
+    An old row can name its pack only in ``source``, so the owner follows ``ownership.source_owner``.
+    """
+    from opencrab.pack.ownership import source_owner
+
+    reason, row = _check_probe(pack_id, (docs, "get_source", (source_id,), ("metadata", "pack_id")))
+    if reason or row is None:
+        return reason
+    owner = source_owner(row.get("metadata") or {})
+    return CONFLICT_FOREIGN if owner and owner != pack_id else None
+
+
+def _check_by_id_axis(graph: Any, node_id: str, pack_id: str) -> tuple[str | None, bool]:
+    """The type-agnostic axis, over ALL rows sharing ``node_id``. Also tells if this pack has the node.
 
     Deliberately NOT ``get_node_by_id``: the plural probe can detect duplicate
     rows left by a legacy or externally corrupted graph, while a single-row
     lookup cannot. Qualified targets normally return exactly one row.
     """
     if graph is None or not getattr(graph, "available", False):
-        return None
+        return None, False
     method = getattr(graph, "get_nodes_by_id", None)
     if method is None:
-        return CONFLICT_UNVERIFIABLE
+        return CONFLICT_UNVERIFIABLE, False
     try:
         rows = method(node_id)
     except Exception:  # noqa: BLE001
-        return CONFLICT_UNVERIFIABLE
+        return CONFLICT_UNVERIFIABLE, False
     try:
         verdict = classify_by_id_rows(rows, pack_id)
     except TypeError:
-        return CONFLICT_UNVERIFIABLE
+        return CONFLICT_UNVERIFIABLE, False
     if verdict == "foreign":
-        return CONFLICT_FOREIGN
+        return CONFLICT_FOREIGN, False
     if verdict == "unverifiable":
-        return CONFLICT_UNVERIFIABLE
-    return None
+        return CONFLICT_UNVERIFIABLE, False
+    return None, verdict == "own"
 
 
 def node_identity_conflict(
@@ -506,18 +520,25 @@ def node_identity_conflict(
 ) -> str | None:
     """Would writing this node take a slot attributed to another pack?
 
-    Four slots, all mandatory. The exact ``(node_type, node_id)`` graph slot
+    Five slots, all mandatory. The exact ``(node_type, node_id)`` graph slot
     keeps the strict rule; the type-agnostic axis also checks all rows for
     legacy/corrupt data. Knowing the graph slot is ours proves nothing about the
     doc and vector slots -- the builder overwrites those in the same call,
     keyed by ``(space, node_id)`` and by ``node_id`` alone.
+
+    A source owns the vector slot of its id also while that slot is empty. A new node must
+    not take it (#1401). A node that this pack already has takes nothing, so its rewrite
+    does not read the source, also when the type changes.
     """
     reason = _check_probes(pack_id, [
         (graph, "get_node", (node_type, node_id), ("pack_id",)),
         (docs, "get_node_doc", (space, node_id), ("properties", "pack_id")),
         (vector, "get_by_id", (node_id,), ("metadata", "pack_id")),
     ])
-    return reason or _check_by_id_axis(graph, node_id, pack_id)
+    if reason:
+        return reason
+    reason, own = _check_by_id_axis(graph, node_id, pack_id)
+    return reason if reason or own else _check_source(docs, node_id, pack_id)
 
 
 def edge_identity_conflict(
@@ -539,8 +560,7 @@ def source_identity_conflict(
     The builder checks the graph but only checks its own document space.
     A document in another space can still own the id without a vector (#1345).
     """
-    reason = _check_probes(pack_id, [
-        (docs, "get_source", (source_id,), ("metadata", "pack_id")),
+    reason = _check_source(docs, source_id, pack_id) or _check_probes(pack_id, [
         (vector, "get_by_id", (source_id,), ("metadata", "pack_id")),
     ])
     if reason or not getattr(docs, "available", False):

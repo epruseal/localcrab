@@ -317,7 +317,7 @@ def test_a_full_load_that_fails_on_the_chunk_keeps_the_vector_of_the_source(load
     assert slots(loads) == before
 
 
-def test_a_node_without_a_source_gets_its_vector_after_one_read(loads, monkeypatch):
+def test_a_node_without_a_source_gets_its_vector(loads, monkeypatch):
     dep, asked, real = loads.dep, [], loads.dep.docs.get_source
     full(loads, [], [SHARED])
     monkeypatch.setattr(dep.docs, "get_source", lambda source_id: asked.append(source_id) or real(source_id))
@@ -325,16 +325,22 @@ def test_a_node_without_a_source_gets_its_vector_after_one_read(loads, monkeypat
         for node_id, status in (("alone", "ok"), ("c1", VECTOR_OF_SOURCE)):
             stores = dep.builder.add_node("resource", "Document", node_id, {"title": "제목"}, pack_id=PACK)["stores"]
             assert stores["vector"] == status
-    assert asked == ["alone", "c1"]
+    # 새 노드는 원문의 소유 팩을 먼저 확인한다(#1401). 단일 파일은 임베딩한 뒤 거래 안에서 다시 확인한다.
+    again = 1 if dep.mode == "single" else 0
+    assert asked == ["alone"] * (2 + again) + ["c1"] * (2 + again), asked
     asked.clear()
-    # 증분 적재기는 스스로 확인하므로 노드의 쓰기가 다시 읽지 않는다.
+    # 증분 적재기는 벡터를 쓸지 스스로 확인하므로 노드의 쓰기는 새 노드의 소유 팩만 확인한다.
     assert loads([_node("n5"), _node("c1", label="제목", properties={"degree": 3})], [], prepared=False)[0][4] == 0
-    assert asked == ["n5", "c1"]
+    assert asked == ["n5"] * (2 + again) + ["c1"], asked
 
 
-def test_a_source_that_cannot_be_read_stops_only_the_vector(loads, monkeypatch):
+@pytest.mark.parametrize("stored", [True, False])
+def test_a_source_that_cannot_be_read_stops_the_vector_or_a_new_node(loads, monkeypatch, stored):
+    """이미 있는 노드는 벡터만 쓰지 않는다. 새 노드는 id의 소유 팩을 모르므로 쓰지 않는다(#1401)."""
     dep = loads.dep
     full(loads, [], [SHARED])
+    if stored:
+        assert dep.mcp("ontology_add_node", pack_id=PACK, **NODE)["stores"]["graph"] == "ok"
     before = slots(loads)
 
     def broken(_source_id):
@@ -343,12 +349,17 @@ def test_a_source_that_cannot_be_read_stops_only_the_vector(loads, monkeypatch):
     dep.embedder.calls.clear()
     with monkeypatch.context() as patch:
         patch.setattr(dep.docs, "get_source", broken)
-        stores = dep.mcp("ontology_add_node", pack_id=PACK, **NODE)["stores"]
-    assert stores.pop("vector") == "error: RuntimeError"
-    assert stores.pop("sql") == REGISTRY_NOT_WRITTEN
-    assert all(status.startswith("ok") for status in stores.values()), stores
+        out = dep.mcp("ontology_add_node", pack_id=PACK, **NODE)
     assert dep.embedder.calls == [] and slots(loads) == before
-    assert dep.graph.get_node("Document", "c1")["title"] == "노드 제목"
+    if stored:
+        stores = out["stores"]
+        assert stores.pop("vector") == "error: RuntimeError"
+        assert stores.pop("sql") == REGISTRY_NOT_WRITTEN
+        assert all(status.startswith("ok") for status in stores.values()), stores
+        assert dep.graph.get_node("Document", "c1")["title"] == "노드 제목"
+    else:
+        assert "cannot verify existing ownership" in out["error"] and "private" not in out["error"]
+        assert not dep.graph.get_nodes_by_id("c1") and dep.docs.get_node_doc("resource", "c1") is None
     # 다시 보내면 끝난다.
     assert dep.mcp("ontology_add_node", pack_id=PACK, **NODE)["stores"]["vector"] == VECTOR_OF_SOURCE
 

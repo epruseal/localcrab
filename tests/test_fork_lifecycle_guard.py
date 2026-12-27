@@ -113,6 +113,9 @@ class FakeDocs:
     def get_node_doc(self, space, node_id):  # noqa: ARG002
         return None
 
+    def get_source(self, source_id):  # noqa: ARG002
+        return None
+
 
 class FakeVector:
     available = True
