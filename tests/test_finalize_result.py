@@ -61,6 +61,16 @@ def five(tmp_path, monkeypatch):
         env.close()
 
 
+@pytest.fixture
+def single(tmp_path, monkeypatch):
+    env = _Env("single", tmp_path / "single", monkeypatch)
+    try:
+        env.run(*_FIRST, env.d / "initial")
+        yield env
+    finally:
+        env.close()
+
+
 def _fail_when(monkeypatch, store, name, hit):
     """`hit(args)`가 참인 호출만 실패시킨다. 나머지는 실제 메서드로 간다."""
     real = getattr(store, name)
@@ -95,6 +105,193 @@ _AXES = {
     "edge": ("graph", "delete_edge", lambda a: a[:3] == ("n4", "cites", "n5"),
              (2, 2, 0, 4, 2, 1, 0), (2, 2, 0, 4, 2, 1, 0)),
 }
+
+
+@pytest.mark.parametrize("axis", ["doc", "node", "edge"])
+def test_finalize_retries_the_whole_batch(single, monkeypatch, caplog, axis):
+    """둘째 행을 지운 직후 실패한다. 되돌린 첫 행도 다시 지우고 마지막 행까지 처리한다."""
+    env = single
+    live = _live(env)
+    nodes = set(live["nodes"]) - {"n6", "n7", "n8"}
+    store, name, *_ = _AXES[axis]
+    real = getattr(getattr(env, store), name)
+    calls = []
+
+    def fail_second(*args, **kwargs):
+        calls.append(args)
+        result = real(*args, **kwargs)
+        if len(calls) >= 2 and args == calls[1]:
+            raise RuntimeError("둘째 행 삭제 실패")
+        return result
+
+    monkeypatch.setattr(getattr(env, store), name, fail_second)
+    # 새 입력에만 있는 관계가 하나다. 옛 관계 셋은 모두 삭제 대상이다.
+    res = _finalize(env, live, nodes, live["chunks"], edges={("n4", "cites", "n1")})
+    assert len(calls) == 5 and calls[:2] == calls[2:4] and len(set(calls)) == 3, calls
+    assert caplog.text.count(f"reason={axis}_delete_failed") == 1
+    assert _counts(res) == {
+        "doc": (2, 0, 3, 3, 2, 1, 1),
+        "node": (2, 0, 3, 3, 3, 1, 0),
+        "edge": (3, 0, 2, 3, 3, 1, 0),
+    }[axis]
+    after = _live(env)
+    kept = set() if axis == "edge" else {calls[1][1]}
+    assert set(after["nodes"]) == nodes | kept
+    assert set(after["doc_node_spaces"]) == (nodes | kept if axis == "doc" else nodes)
+    assert after["edges"] == ({calls[1]} if axis == "edge" else set())
+
+
+@pytest.mark.parametrize("elapsed", [0, 0.25])
+def test_finalize_limits_units_by_count_and_time(single, monkeypatch, elapsed):
+    """한 묶음에 세 건까지 넣는다. 한 건에 0.25초가 걸리면 두 건에서 끝낸다."""
+    env = single
+    live = _live(env)
+    monkeypatch.setattr(pack_load, "_FINALIZE_BATCH", 3)
+    now = 0.0
+    monkeypatch.setattr(pack_load, "monotonic", lambda: now)
+    units = []
+    pending = 0
+    real = env.graph.delete_node
+
+    def committed():
+        nonlocal pending
+        units.append(pending)
+        pending = 0
+
+    def observe(*args):
+        nonlocal now, pending
+        if not pending:
+            env.shared.after_commit(committed)
+        pending += 1
+        now += elapsed
+        return real(*args)
+
+    monkeypatch.setattr(env.graph, "delete_node", observe)
+    res = _finalize(env, live, {"n1", "n2"}, live["chunks"])
+    assert res["node_del"] == 6
+    assert units == ([3, 3] if not elapsed else [2, 2, 2])
+
+
+def test_finalize_resumes_after_interrupted_batch(single, monkeypatch):
+    """첫 묶음은 남고 둘째 묶음은 전부 되돌아간다. 새 스냅숏으로 나머지를 지운다."""
+    env = single
+    live = _live(env)
+    nodes = {"n1", "n2", "n3"}
+    real = env.graph.delete_node
+    calls = []
+
+    def interrupt(kind, key):
+        calls.append(key)
+        result = real(kind, key)
+        if len(calls) == 4:
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(pack_load, "_FINALIZE_BATCH", 2)
+    monkeypatch.setattr(env.graph, "delete_node", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _finalize(env, live, nodes, live["chunks"])
+    after = _live(env)
+    assert set(after["nodes"]) == set(live["nodes"]) - set(calls[:2])
+    assert set(after["doc_node_spaces"]) == nodes
+    assert _counts(_finalize(env, after, nodes, live["chunks"])) == (3, 0, 0, 0, 0, 0, 0)
+    assert set(_live(env)["nodes"]) == nodes
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_finalize_checks_cascades_together(single, monkeypatch, caplog, restore):
+    """원문을 지울 때 되살아난 관계만 다시 지운다. 연쇄 삭제는 한 줄로 알린다."""
+    env = single
+    live = _live(env)
+    conn = env.shared.connection()
+    key = ("n1", "cites", "n2")
+    row = conn.execute("SELECT * FROM graph_edges WHERE from_id=? AND relation=? AND to_id=?", key).fetchone()
+    real_sources = env.docs.delete_sources_with_state
+
+    def restore_edge(ids):
+        result = real_sources(ids)
+        conn.execute(f"INSERT INTO graph_edges VALUES ({','.join('?' * len(row))})", tuple(row))
+        return result
+
+    if restore:
+        monkeypatch.setattr(env.docs, "delete_sources_with_state", restore_edge)
+    calls = []
+    real_edge = env.graph.delete_edge
+
+    def observe(*args, **kwargs):
+        calls.append(args)
+        return real_edge(*args, **kwargs)
+
+    monkeypatch.setattr(env.graph, "delete_edge", observe)
+    caplog.set_level(logging.INFO, logger=pack_load.log.name)
+    reads = []
+
+    def trace(statement):
+        if "FROM main.graph_edges" in statement and "IN (VALUES" in statement:
+            reads.append((env.shared.in_unit_of_work, conn.in_transaction))
+
+    conn.set_trace_callback(trace)
+    try:
+        res = _finalize(env, live, set(live["nodes"]) - {"n2"}, set(live["chunks"]) - {"c1"},
+                        edges={("n4", "cites", "n5")})
+    finally:
+        conn.set_trace_callback(None)
+    assert calls == ([key] if restore else [])
+    assert reads == [(True, True)]
+    assert res["edge_del"] == int(restore) and res["delete_failed"] == 0
+    assert _live(env)["edges"] == {("n4", "cites", "n5")}
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    messages = [r.getMessage() for r in caplog.records if "confirmed_node_cascade" in r.getMessage()]
+    assert len(messages) == 1 and f"count={2 - int(restore)} " in messages[0]
+
+
+def test_finalize_counts_false_edges_once_after_retry(single, monkeypatch, caplog, capsys):
+    """한 건의 False가 다음 건을 막지 않는다. 되돌린 시도는 경고나 진행 건수에 넣지 않는다."""
+    env = single
+    live = _live(env)
+    monkeypatch.setattr(pack_load, "_FINALIZE_PROGRESS", 4)
+    real = env.graph.delete_edge
+    calls = []
+
+    def delete(*key, **kwargs):
+        calls.append(key)
+        if key == calls[0]:
+            return False
+        if len(calls) == 2:
+            raise RuntimeError("한 번만 실패")
+        return real(*key, **kwargs)
+
+    monkeypatch.setattr(env.graph, "delete_edge", delete)
+    res = _finalize(env, live, set(live["nodes"]) - {"n6", "n7", "n8"}, live["chunks"],
+                    edges={("n4", "cites", "n1")})
+    assert _counts(res) == (3, 0, 2, 3, 3, 0, 0)
+    assert _live(env)["edges"] == {calls[0]}
+    assert caplog.text.count("reason=missing_or_owner_conflict") == 1
+    assert [line for line in capsys.readouterr().out.splitlines() if "…삭제" in line] == [
+        "    …삭제(증분) 4", "    …삭제(증분) 8"]
+
+
+def test_finalize_batch_preserves_version_rows(tmp_path, monkeypatch, caplog):
+    """일반 노드만 묶어 지운다. 판본의 노드, 원문과 벡터는 모두 남는다."""
+    from tests._version_env import VersionEnv, batch, event_item
+
+    env = VersionEnv(tmp_path / "store", monkeypatch)
+    try:
+        for key in ("n1", "n2", "n3"):
+            env.seed_node(key)
+        env.record(batch(event_item("event")))
+        live = _live(env)
+        owned = live["version_owned"]
+        assert owned["nodes"] and owned["sources"]
+        caplog.set_level(logging.INFO, logger=pack_load.log.name)
+        res = _finalize(env, live, {"n1"}, set())
+        assert _counts(res) == (2, 0, 0, 0, 2, 0, 0)
+        assert set(res["version_targets_absent"]) == owned["targets"]
+        assert "reason=version_owned" in caplog.text
+        assert _live(env)["version_owned"] == owned
+        assert env.violations() == {}
+    finally:
+        env.close()
 
 
 def _finalize_without(env, *, live=None, vec=None):
