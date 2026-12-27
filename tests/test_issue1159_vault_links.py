@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import sys
 from contextlib import closing
 
 import pytest
@@ -42,9 +44,96 @@ def _links(folder) -> set[tuple[str, str]]:
     name = "single.db" if (folder / "single.db").exists() else "graph.db"
     with closing(sqlite3.connect(folder / name)) as conn:
         titles = {node_id: json_name for node_id, json_name in conn.execute(
-            "SELECT node_id, json_extract(properties, '$.obsidian_rel_path') FROM graph_nodes WHERE node_type = 'Topic'")}
+            "SELECT node_id, coalesce(json_extract(properties, '$.obsidian_rel_path'), "
+            "json_extract(properties, '$.obsidian_target')) FROM graph_nodes WHERE node_type = 'Topic'")}
         return {(titles[a], titles[b]) for a, b in conn.execute(
             "SELECT from_id, to_id FROM graph_edges WHERE relation = 'related_to'")}
+
+
+def _stubs(folder):
+    name = "single.db" if (folder / "single.db").exists() else "graph.db"
+    with closing(sqlite3.connect(folder / name)) as conn:
+        return {target for target, in conn.execute(
+            "SELECT json_extract(properties, '$.obsidian_target') FROM graph_nodes "
+            "WHERE json_extract(properties, '$.obsidian_kind') = 'wikilink_stub'")}
+
+
+def test_a_bare_name_reaches_the_only_note_with_that_name(folder):
+    """이름만 적은 링크는 그 이름의 노트가 하나일 때만 그 노트로 간다."""
+    from scripts.import_obsidian_vault import import_vault
+
+    vault = _vault(folder, a="[[only]] [[twice]]")
+    for path in ("one/only.md", "one/twice.md", "two/twice.md"):
+        (vault / path).parent.mkdir(exist_ok=True)
+        (vault / path).write_text("본문", encoding="utf-8")
+    assert import_vault(vault, folder)["skipped_links"] == 0
+    assert _links(folder) == {("a.md", "one/only.md"), ("a.md", "twice")}
+    assert _stubs(folder) == {"twice"}
+
+
+def test_unreadable_path_never_redirects_to_a_namesake(folder):
+    from scripts.import_obsidian_vault import import_vault
+
+    vault = _vault(folder, a="[[one/index.md#절]]", b="[[two/index]]")
+    for sub in ("one", "two"):
+        (vault / sub).mkdir()
+    bad = vault / "one/index.md"
+    bad.write_bytes(b"\xff")
+    (vault / "two/index.md").write_text("둘", encoding="utf-8")
+    result = import_vault(vault, folder)
+    assert _links(folder) == {("b.md", "two/index.md")}
+    assert _stubs(folder) == set()
+    assert result["notes_failed"] == result["skipped_links"] == 1
+
+    bad.write_text("하나", encoding="utf-8")
+    result = import_vault(vault, folder)
+    assert result["notes_failed"] == result["skipped_links"] == 0
+    assert _links(folder) == {("a.md", "one/index.md"), ("b.md", "two/index.md")}
+    assert _stubs(folder) == set()
+
+
+def test_unreadable_basename_blocks_fallback_and_stubs(folder, monkeypatch, capsys):
+    from scripts.import_obsidian_vault import main
+
+    vault = _vault(folder, a="[[index]] [[other/index]] [[missing]]")
+    for sub in ("one", "two"):
+        (vault / sub).mkdir()
+    (vault / "one/index.md").write_bytes(b"\x00")
+    (vault / "two/index.md").write_text("둘", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["import", "--vault-root", str(vault), "--local-data-dir", str(folder)])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 3
+    result = json.loads(capsys.readouterr().out)
+    assert _links(folder) == {("a.md", "missing")}
+    assert _stubs(folder) == {"missing"}
+    assert result["skipped_links"] == 2
+
+
+def test_permission_error_skips_each_link_and_keeps_old_edges(folder, monkeypatch):
+    from scripts import import_obsidian_vault as script
+
+    vault = _vault(folder, a="[[only]] [[only|별칭]]", only="본문")
+    read = script.read_text_file
+
+    def deny(path):
+        if path.name == "only.md":
+            raise PermissionError("denied")
+        return read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(script, "read_text_file", deny)
+        result = script.import_vault(vault, folder)
+    assert _stubs(folder) == _links(folder) == set()
+    assert result["notes_failed"] == 1 and result["skipped_links"] == 2
+
+    result = script.import_vault(vault, folder)
+    assert result["notes_failed"] == result["skipped_links"] == 0
+    assert _links(folder) == {("a.md", "only.md")}
+    monkeypatch.setattr(script, "read_text_file", deny)
+    assert script.import_vault(vault, folder)["skipped_links"] == 2
+    assert _links(folder) == {("a.md", "only.md")}
+    assert _stubs(folder) == set()
 
 
 def test_notes_that_link_to_each_other_are_stored_in_one_import(folder) -> None:

@@ -1471,6 +1471,9 @@ relations:
 ```
 
 - 다섯 필드는 모두 선택이다. 뜻과 표준 용어는 `opencrab manifest --space evidence`가 보여 준다.
+- `opencrab ingest`는 BOM을 빼고 줄바꿈을 바꾸기 전 파일의 SHA-256을 `metadata.provenance.source_version.sha256`에 적는다.
+  같은 팩에 같은 경로의 파일을 다시 적재하면 기존 `source_id`의 원문이 바뀐다. 앞 판이 저장한 첫 BOM도 이때 빠진다.
+  질의는 파일 지문이 달라도 저장한 본문이 같으면 한 결과로 접는다. 대표와 `metadata.folded_duplicates.members`의 각 항목에 자기 파일의 지문이 남는다.
 - `location`은 정한 네 이름 밖의 것도 받는다. 법령의 조와 항, 표의 칸처럼 분야마다 다른 위치를 이름 그대로 적는다. `char_start`와 `char_end`는 원본의 글에서 센 유니코드 글자 자리이고 끝은 들지 않는다.
 - `Pack.ev(..., provenance=...)`가 청크와 근거 노드에 같은 값을 적는다. 모양이 틀리면 `PackSchemaError`다. `metadata`의 `char_start: 0`과 `char_end`(청크 자신의 길이)는 더 적지 않는다. 그래서 새 함수로 다시 만든 팩은 다음 증분 적재에서 청크의 속성이 한 번 다시 쓰인다. 본문이 같으면 다시 임베딩하지 않는다.
 - 적재기는 객체인 `provenance`를 그대로 저장한다. 다른 중첩 값은 전처럼 문자열이 된다. 출처가 없는 행의 저장 결과는 바뀌지 않는다.
