@@ -9,15 +9,18 @@ from unittest.mock import patch
 import pytest
 
 from opencrab.auth import Principal, create_user, principal_scope
+from opencrab.ontology.builder import VECTOR_OF_SOURCE
 from opencrab.pack.ownership import anchor_node_id, create_pack, set_visibility
 from opencrab.pack.write_gate import BOUNDARY_REJECTED
 from opencrab.schemas import loader, pack_registry
+from opencrab.stores._sql_graph_base import GraphTx
 from tests import test_issue1090_claim_status as claims
-from tests._pack_dates_env import raw_write
+from tests._pack_dates_env import old_edge, raw_write
 from tests._version_env import PACK, batch, law_item
 from tests.test_issue74_ingest_graph_parity import _settled_bm25
 from tests.test_issue1090_claim_status import _rest, every_store, one_store, sqlite_only
 from tests.test_issue1092_provenance import MODES
+from tests.test_relation_requirements_1093 import _row
 
 dep = claims.dep
 entries = pytest.mark.parametrize("entry", ["mcp", "rest"])
@@ -128,15 +131,16 @@ def test_atomic_failure_changes_nothing(dep, entry, failure):
 @entries
 @every_store
 def test_source_controls_its_fields_and_vector(dep, entry):
-    dep.mcp("pack_ingest", pack_id=PACK, source_id="mirror", text="original", text_as_node=False)
+    dep.mcp("pack_ingest", pack_id=PACK, source_id="mirror", text="original", title="mirror", text_as_node=False)
     before = dep.vec.get_by_id("mirror")
     assert dep.docs.get_source("mirror")["text"] == "original"
     assert "original" in before["document"]
     dep.embedder.calls.clear()
-    for field in ("text", "title", "source", "provenance"):
+    for field in ("text", "title", "source"):
         for fields in ({"set": {field: "another"}}, {"unset": [field]}):
             out = _change(dep, entry, "mirror", **fields)
             assert "pack_ingest" in out.get("error", "") and out.get("code", 422) == 422, (fields, out)
+    assert _change(dep, entry, "mirror", set={"provenance": {}})["changed"] == {"provenance": None}
     out = _change(dep, entry, "mirror", set={"note": "extra"})
     assert out["changed"] == {"note": None} and "partial" not in out
     assert dep.graph.get_node("TextUnit", "mirror")["note"] == "extra"
@@ -214,7 +218,8 @@ def test_anchor_and_claim_status_are_protected(dep):
     with principal_scope(dep.principal):
         dep.builder.add_node("resource", "Dataset", key, {"name": "example"}, pack_id=PACK,
                              pack_anchor=True, _allow_ready_anchor=True)
-    assert "registry" in _change(dep, "mcp", key, set={"name": "other"})["error"]
+    error = _change(dep, "mcp", key, set={"name": "other"})["error"]
+    assert "registry" in error and "packs set-title" in error and "file" in error
     claims.load(dep, [claims.claim("c", "promoted")])
     for fields in ({"unset": ["status"]}, {"set": {"status": "candidate"}}):
         assert "ontology_set_claim_status" in _change(dep, "rest", "c", **fields)["error"]
@@ -228,7 +233,7 @@ def test_version_target_and_revision_are_protected(dep):
     [done] = dep.mcp("ontology_record_versions", batch=batch(item))["items"]
     for key in (item["target"]["logical_id"], done["content_id"]):
         out = _change(dep, "rest", key, set={"title": "replacement"})
-        assert out["code"] == 422, out
+        assert out["code"] == 422 and "ontology_record_versions" in out["error"], out
         assert dep.graph.get_node("Document", key)["title"] != "replacement"
 
 
@@ -335,3 +340,154 @@ def test_incremental_load_restores_file_values(dep):
     assert _change(dep, "mcp", "c", set={"confidence": 0.9})["changed"] == {"confidence": 0.5}
     assert dep.world.load(pack, incremental=True)[0][:3] == (0, 1, 0)
     assert dep.graph.get_node("Claim", "c")["confidence"] == 0.5
+
+
+@every_store
+def test_rename_and_incremental_load_leave_foreign_edges_alone(dep):
+    """유형을 유지하면 다른 팩의 옛 엣지를 읽거나 잠그거나 고치지 않는다(#1400)."""
+    row = _row("doc", "resource", "Document", properties={"name": "first"})
+    claims.load(dep, [row])
+    create_pack(dep.sql, dep.user_id, "other")
+    raw_write(dep.sql, lambda: dep.graph.upsert_node("Document", "remote", {"pack_id": "other"}, "resource"), "other")
+    # 한 행은 끝점의 유형까지 어긋난 옛 자료다.
+    for relation, target in (("cites", "Document"), ("mentions", "Topic")):
+        props = {"pack_id": "other", "note": "keep"}
+        if dep.mode == "pg":
+            dep.env.q("INSERT INTO graph_edges(from_type, from_id, relation, to_type, to_id, properties) "
+                      "VALUES ('Document', 'remote', :rel, :target, 'doc', CAST(:props AS jsonb))",
+                      rel=relation, target=target, props=json.dumps(props))
+        else:
+            conn = dep.env.conn if dep.mode == "single" else dep.graph._conn
+            with conn:
+                old_edge(conn, ("Document", "remote"), relation, (target, "doc"), props)
+
+    def edges():
+        return [tuple(r) for r in dep.graph._fetch_all(
+            "SELECT from_type, to_type, CAST(properties AS TEXT) FROM graph_edges ORDER BY relation", {})]
+
+    before = edges()
+    assert len(before) == 2
+    statements = []
+    execute = GraphTx.execute
+
+    def trace(tx, sql, *args, **kwargs):
+        statements.append(sql)
+        return execute(tx, sql, *args, **kwargs)
+
+    with patch.object(GraphTx, "execute", trace):
+        assert _change(dep, "mcp", "doc", set={"name": "second"})["changed"] == {"name": "first"}
+    assert not any("graph_edges" in sql for sql in statements)
+    assert dep.graph.get_node("Document", "doc")["name"] == "second" and edges() == before
+    row["properties"]["name"] = "third"
+    pack = SimpleNamespace(nodes=[row], chunks=[])
+    assert dep.world.load(pack, incremental=True)[0][:5] == (0, 1, 0, 0, 0)
+    assert dep.graph.get_node("Document", "doc")["name"] == "third" and edges() == before
+
+
+@every_store
+def test_audit_failure_rolls_back_or_reports_lost_names(dep):
+    _add(dep)
+    before = _state(dep)
+    with patch.object(dep.docs, "log_event", side_effect=RuntimeError("private-value")):
+        out = _change(dep, "rest", set={"name": "newlime"})
+    assert "private-value" not in json.dumps(out)
+    if dep.mode == "single":
+        assert out["code"] == 500 and out["error"]["stores"]["graph"] == "error: rolled back"
+        assert _state(dep) == before
+        return
+    graph, doc, vec, audit = _state(dep)
+    assert graph["name"] == doc["properties"]["name"] == "newlime" and "newlime" in vec["document"]
+    assert audit == before[3] and out["partial"]
+    assert "audit" in out["retry"] and "cannot recover" in out["retry"]
+    assert _change(dep, "rest", set={"name": "newlime"})["unchanged"]
+    assert [e["details"]["changed"] for e in _state(dep)[3] if "changed" in e["details"]] == [[]]
+
+
+@sqlite_only
+def test_patch_preserves_missing_and_old_owner(dep):
+    for key, owner in (("absent", {}), ("old", {"owner_id": "previous"})):
+        props = {"pack_id": PACK, "name": "first", **owner}
+        raw_write(dep.sql, lambda: dep.graph.upsert_node("Topic", key, props, "concept"), PACK)
+        raw_write(dep.sql, lambda: dep.docs.upsert_node_doc("concept", "Topic", key, props), PACK)
+        for name in ("first", "second"):
+            out = _change(dep, "mcp", key, set={"name": name})
+            assert out["changed"] == ({} if name == "first" else {"name": "first"})
+            for stored in (dep.graph.get_node("Topic", key), dep.docs.get_node_doc("concept", key)["properties"]):
+                assert ("owner_id" in stored) == bool(owner)
+                assert stored.get("owner_id") == owner.get("owner_id")
+
+
+@sqlite_only
+def test_shared_chunk_keeps_vector_and_allows_node_fields(dep):
+    pairs = [("ev", "evidence", "Evidence"), ("doc", "resource", "Document"), ("unit", "evidence", "TextUnit")]
+    nodes = [_row(key, space, kind, properties={"title": "first", "text": "node" if kind == "TextUnit" else "chunk"})
+             for key, space, kind in pairs]
+    claims.load(dep, nodes, [{"id": key, "text": "chunk", "metadata": {"title": "chunk title"}} for key, _, _ in pairs])
+    dep.embedder.calls.clear()
+    for key, space, kind in pairs:
+        source, vector = dep.docs.get_source(key), dep.vec.get_by_id(key)
+        assert source["text"] == "chunk" and "chunk" in vector["document"]
+        out = _change(dep, "rest", key, set={"title": "second", "text": "new", "source": "ref", "provenance": {}})
+        assert out["stores"]["vector"] == VECTOR_OF_SOURCE and "partial" not in out
+        for props in (dep.graph.get_node(kind, key), dep.docs.get_node_doc(space, key)["properties"]):
+            assert props["title"] == "second" and props["text"] == "new"
+        assert dep.docs.get_source(key) == source and dep.vec.get_by_id(key) == vector
+    assert not dep.embedder.calls
+
+
+@sqlite_only
+def test_source_change_between_plan_and_lock_is_stale(dep):
+    import apps.api.main as api
+
+    _add(dep)
+    before = _state(dep)
+    lock = api.write_lock
+
+    def create():
+        dep.docs.upsert_source("topic", "chunk", {"pack_id": PACK})
+
+    def remove():
+        assert dep.docs.delete_sources_with_state(["topic"]) == 1
+
+    for action in (create, remove):
+        def race():
+            raw_write(dep.sql, action, PACK)
+            return lock()
+
+        dep.embedder.calls.clear()
+        with patch.object(api, "write_lock", race):
+            out = _change(dep, "rest", set={"name": "newlime"})
+        dep.embedder.assert_outside(1 if action is create else 0)
+        assert out["code"] == 409 and "read it again" in out["error"]
+        assert _state(dep) == before
+
+
+@one_store
+def test_missing_prepared_vector_never_embeds_under_lock(dep):
+    _add(dep)
+    before = _state(dep)
+    dep.embedder.calls.clear()
+    with patch("opencrab.stores._prepared_embeddings.prepare", return_value=None):
+        out = _change(dep, "rest", set={"name": "newlime"})
+    assert out["code"] == 409 and not dep.embedder.calls
+    assert _state(dep) == before
+
+
+@sqlite_only
+def test_claim_errors_and_legacy_type_property(dep):
+    claims.load(dep, [claims.claim("c", "candidate")])
+    with patch.object(dep.docs, "_available", False):
+        assert claims.change(dep, "mcp", "c", "validated") == {"error": "ontology_set_claim_status failed (RuntimeError)"}
+        out = claims.change(dep, "rest", "c", "validated")
+        assert out["code"] == 500 and out["error"]["stores"] == {"graph": "error: RuntimeError"}
+
+    conn = dep.env.conn if dep.mode == "single" else dep.graph._conn
+    with conn:
+        conn.execute("UPDATE graph_nodes SET properties=json_set(properties, '$.node_type', 'old') WHERE node_id='c'")
+    out = claims.change(dep, "rest", "c", "validated")
+    assert out["code"] == 422 and "reserved graph property 'node_type'" in out["error"]
+    unchanged = _change(dep, "rest", "c", set={"confidence": 0.5})
+    assert unchanged["code"] == 422 and "node_type" in unchanged["error"]
+    out = _change(dep, "rest", "c", set={"confidence": 0.9})
+    assert out["changed"] == {"confidence": 0.5, "node_type": "old"}
+    assert "node_type" not in dep.graph.get_node("Claim", "c")

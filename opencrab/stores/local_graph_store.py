@@ -145,14 +145,14 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
             ).fetchone()
             if marker is not None:
                 owners = [new_properties.get("pack_id") if isinstance(new_properties, dict) else None]
-                rows = conn.execute(
-                    "SELECT properties FROM graph_nodes WHERE node_id=? "
-                    "UNION ALL SELECT properties FROM graph_edges WHERE from_id=? OR to_id=?",
-                    (node_id, node_id, node_id),
-                ).fetchall()
-                for row in rows:
-                    properties, corrupt = self._single_properties(row[0])
-                    owners.append(None if corrupt else properties.get("pack_id"))
+                node = conn.execute("SELECT node_type, properties FROM graph_nodes WHERE node_id=?", (node_id,)).fetchone()
+                if node is not None:
+                    owners.append(self._single_properties(node[1])[0].get("pack_id"))
+                    if node[0] != new_type:
+                        for (raw,) in conn.execute(
+                            "SELECT properties FROM graph_edges WHERE from_id=? OR to_id=?", (node_id, node_id)
+                        ):
+                            owners.append(self._single_properties(raw)[0].get("pack_id"))
                 requested_owner = self._requested_owner(owners[0])
                 validated = self._shared._uow.validated_packs
                 if (not isinstance(requested_owner, str) or requested_owner not in validated

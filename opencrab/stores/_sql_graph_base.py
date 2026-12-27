@@ -2691,16 +2691,20 @@ class _SqlGraphStoreBase(abc.ABC):
         nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
         def body(tx: GraphTx) -> dict[str, Any] | NodeWriteReceipt:
             self._lock_graph_rows(tx, (node_id,))
-            incident = tx.fetchall(
-                f"SELECT from_id, relation, to_id, from_type, to_type, properties FROM {edges} WHERE from_id=:nid OR to_id=:nid",
-                {"nid": node_id},
-            )
-            self._lock_graph_rows(
-                tx,
-                (value for row in incident for value in (row[0], row[2])),
-                ((row[0], row[1], row[2]) for row in incident),
-            )
-            row = tx.fetchone(f"SELECT node_type, space_id, properties FROM {nodes} WHERE node_id=:nid", {"nid": node_id})
+            select_node = f"SELECT node_type, space_id, properties FROM {nodes} WHERE node_id=:nid"
+            row = tx.fetchone(select_node, {"nid": node_id})
+            incident = []
+            if row is not None and row[0] != new_type:
+                incident = tx.fetchall(
+                    f"SELECT from_id, relation, to_id, from_type, to_type, properties FROM {edges} WHERE from_id=:nid OR to_id=:nid",
+                    {"nid": node_id},
+                )
+                self._lock_graph_rows(
+                    tx,
+                    (value for row in incident for value in (row[0], row[2])),
+                    ((row[0], row[1], row[2]) for row in incident),
+                )
+                row = tx.fetchone(select_node, {"nid": node_id})
             if row is None:
                 raise NodeIdentityConflict(f"stale node update: {node_id}")
             current_props_raw, current_corrupted = decode_properties(row[2])

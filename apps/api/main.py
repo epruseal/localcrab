@@ -1442,7 +1442,10 @@ def update_node_properties(
     auth: AuthContext = Depends(require_auth),
     ctx: ApiContext = Depends(get_context),
 ) -> dict[str, Any]:
-    """Change properties of a stored node. The next load of a file pack restores the file values."""
+    """Change properties of a stored node. An incremental load restores file values.
+
+    A full load reports a conflict and keeps the edited node.
+    """
     from opencrab.auth import principal_scope
     from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
 

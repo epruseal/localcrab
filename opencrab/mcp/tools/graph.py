@@ -513,17 +513,22 @@ def _plan_node_update(get_context: Callable[[], dict[str, Any]], **fields: Any) 
         "Change one node in your pack. Give at least one name in set or unset. "
         "changed maps each changed name to its previous value, or null for a new name. "
         "Unlike an unchanged edge, an unchanged node still refreshes the other stores. "
-        "For partial, send the same request again. For a concurrent change, read the node again before retrying. "
-        "For packs loaded from files, the next load restores the file values. Edit the files too."
+        "For partial, check retry. After a concurrent change, read the node again before retrying. "
+        "The next incremental load restores file values. A full load reports a conflict and keeps the edited node."
     ),
     argument_details={
-        "node_id": "Use a stored node in your pack. The registry controls anchors. Versions control their targets and revisions.",
+        "node_id": (
+            "Use a stored node in your pack. Use opencrab packs set-title for the registry title and description. "
+            "To change the anchor text, edit the pack file and run an incremental load. "
+            "Version targets and revisions are protected. Use ontology_record_versions for a new revision."
+        ),
         "set": (
             "Replace whole top-level values. Omit identity fields, pack, pack_id and server keys. "
-            "Use ontology_set_claim_status for Claim status. Send the source again with pack_ingest "
-            "for text, title, source or provenance on a source node."
+            "Use ontology_set_claim_status for Claim status. An evidence/TextUnit mirrors a source in the same pack "
+            "when both id and text match. Use pack_ingest for text and any title, source or provenance from that source. "
+            "Resending the source removes extra properties."
         ),
-        "unset": "Remove optional properties only. The same restrictions apply as for set. A change also removes the old pack alias.",
+        "unset": "Remove optional properties only. The same restrictions apply as for set. A change also removes legacy pack and node_type properties.",
     },
     order=25,
     access=AccessTier.WRITE,

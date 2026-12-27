@@ -63,7 +63,7 @@ from opencrab.pack.write_gate import (
 )
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._pg_uow import common_pg_uow
-from opencrab.stores._prepared_embeddings import embedded_first
+from opencrab.stores._prepared_embeddings import embedded_first, missing_under_lock
 from opencrab.stores._single_file import (
     PackWriteRejectedError,
     RollbackOnlyError,
@@ -191,7 +191,7 @@ def validate_node_input(
     # what the caller asked for and a forged pack_id would pass silently.
     # `stamp` returns a NEW dict, so the caller's properties stay unchanged.
     props = stamp(
-        properties, principal=principal, pack_id=pack_id, keys=NODE_STAMPED,
+        properties, principal=principal, pack_id=pack_id, keys=("pack_id",) if patch else NODE_STAMPED,
         origin=origin,
     )
 
@@ -306,10 +306,14 @@ class NodePropertyChange(StoredNode):
     source: bool
 
 
+def _node_copies_saved(stores: dict[str, Any]) -> bool:
+    return store_write_succeeded(stores, "docs") and (
+        stores.get("vector") == VECTOR_OF_SOURCE or store_write_succeeded(stores, "vector"))
+
+
 def _missed_node_store(stores: dict[str, Any]) -> bool:
     """An unavailable store also needs a retry."""
-    return bool(store_write_failures(stores)) or not store_write_succeeded(stores, "docs") or (
-        stores.get("vector") != VECTOR_OF_SOURCE and not store_write_succeeded(stores, "vector"))
+    return bool(store_write_failures(stores)) or not _node_copies_saved(stores)
 
 
 class OntologyBuilder:
@@ -613,6 +617,8 @@ class OntologyBuilder:
             _vector_hold = vector_hold(self._docs, node_id, pack_id)
         if _vector_hold:
             write_vector = embeds = False
+        if _patch and embeds and text.strip() and missing_under_lock(self._vec, text):
+            raise NodeIdentityConflict(property_patch.STALE_NODE)
 
         required = [self._graph, self._docs, self._sql]
         if self._vec is not None:
@@ -671,6 +677,8 @@ class OntologyBuilder:
                     )
                     stores = output["stores"]
                     mandatory = ["graph", "docs"]
+                    if _patch:
+                        mandatory.append("audit")
                     if self._vec is not None and write_vector:
                         mandatory.append("vector")
                     if any(not store_write_succeeded(stores, key) and not (
@@ -904,7 +912,7 @@ class OntologyBuilder:
         logger.info("Node added: %s/%s (%s)", space, node_id, node_type)
         return output
 
-    def _stored_node(self, node_id: str, *, claim: bool = False, expected: str | None = None) -> StoredNode:
+    def _stored_node(self, node_id: str, *, expected: str | None = None) -> StoredNode:
         """Read one visible node and retain only the identity fields that the writer supplied."""
         from opencrab.auth import current_principal
         from opencrab.pack.read_scope import read_scope
@@ -914,25 +922,24 @@ class OntologyBuilder:
         if row is None:
             if expected is not None:
                 raise NodeIdentityConflict(property_patch.STALE_NODE)
-            if claim:
-                raise claim_status.ClaimNotFoundError("no claim with this node_id")
             raise property_patch.NodeNotFoundError(property_patch.NO_NODE)
         if row.get("property_decode_error"):
             raise ValueError("cannot change unreadable node properties")
         node_type = row["node_type"]
-        if claim:
-            if is_reserved(node_id):
-                raise claim_status.ClaimStatusError("a recorded revision does not change")
-            if node_type != claim_status.CLAIM:
-                raise claim_status.ClaimStatusError("only a node of the type Claim has this status")
         pack_id = str(row.get("pack_id") or "")
-        scoped = {k: v for k, v in row.items() if k != "node_type"}
-        digest = canonical_node_digest(node_type, row.get("space"), scoped)
-        if expected is not None and digest != expected:
-            raise NodeIdentityConflict(property_patch.STALE_NODE)
         authorize(self._sql, principal, pack_id)
-        if digest != self._graph.get_node_digest(node_id):
+        scoped = {k: v for k, v in row.items() if k != "node_type"}
+        digest = self._graph.get_node_digest(node_id)
+        if not digest or (expected is not None and digest != expected):
             raise NodeIdentityConflict(property_patch.STALE_NODE)
+        if digest != canonical_node_digest(node_type, row.get("space"), scoped):
+            # The scoped read hides a legacy property behind the type column.
+            raw = self._graph.get_node(node_type, node_id)
+            if raw is None or "node_type" not in raw:
+                raise NodeIdentityConflict(property_patch.STALE_NODE)
+            scoped["node_type"] = raw["node_type"]
+            if digest != canonical_node_digest(node_type, row.get("space"), scoped):
+                raise NodeIdentityConflict(property_patch.STALE_NODE)
         space = node_space(scoped.get("space"), node_type)
         if not space:
             raise ValueError("cannot determine the stored node space")
@@ -946,12 +953,13 @@ class OntologyBuilder:
         return StoredNode(node_id, node_type, space, pack_id, properties, digest)
 
     def node_property_change(
-        self, node_id: str, values: dict[str, Any] | None, remove: list[str] | None, *, expected: str | None = None,
+        self, node_id: str, values: dict[str, Any] | None, remove: list[str] | None, *,
+        expected: str | None = None, expected_source: bool | None = None,
     ) -> NodePropertyChange:
         """Check the complete result before preparing the embedding and again under the write lock."""
         from opencrab.auth import current_principal
-        from opencrab.pack.ownership import anchor_node_id, same_pack_source
-        from opencrab.pack.source_writer import SOURCE_NODE_FIELDS
+        from opencrab.pack.ownership import anchor_node_id, same_pack_source_record
+        from opencrab.pack.source_writer import source_node_fields
 
         values = {} if values is None else values
         remove = [] if remove is None else remove
@@ -961,24 +969,37 @@ class OntologyBuilder:
         if self._graph is None or not self._graph.available:
             raise GraphWriteUnavailable("node update requires the graph store")
         node = self._stored_node(node_id, expected=expected)
-        reject_reserved(node_id)
+        if node_id.startswith("vrev:"):
+            raise ValueError("A recorded revision cannot change. Use ontology_record_versions to record a new revision.")
+        if is_reserved(node_id):
+            raise ValueError("You cannot edit this version-owned node.")
         if node_id == anchor_node_id(node.pack_id):
-            raise ValueError("The pack registry controls the name and description of the anchor node.")
+            raise ValueError(
+                "Use opencrab packs set-title for the registry title and description. "
+                "To change the anchor text, edit the pack file and run an incremental load."
+            )
         if version_owned_now(self._graph, {node_id}):
             raise ValueError("A version owns this node. Use ontology_record_versions.")
         names = values.keys() | set(remove)
         if node.node_type == claim_status.CLAIM and "status" in names:
             raise ValueError("Use ontology_set_claim_status to change the status of a Claim.")
         try:
-            source = same_pack_source(self._docs, node_id, node.pack_id)
+            record = same_pack_source_record(self._docs, node_id, node.pack_id)
+            if record is not None and not isinstance(record.get("text"), str):
+                raise ValueError("unreadable source text")
         except Exception as exc:
             raise IdentityUnverifiableError("Cannot verify the source of the stored node.") from exc
-        if source and names & SOURCE_NODE_FIELDS:
+        source = record is not None
+        if expected_source is not None and source != expected_source:
+            raise NodeIdentityConflict(property_patch.STALE_NODE)
+        if record is not None and names & source_node_fields(record, node.pack_id, node.space, node.node_type, node.properties):
             raise ValueError("The source controls these properties. Send the source again with pack_ingest.")
         item = {"node_id": node_id, "node_type": node.node_type, "space": node.space}
         props, changed = property_patch.apply_patch("node", item, node.properties, values, remove)
         if changed and LEGACY_PACK_ALIAS_KEY in props:
             changed[LEGACY_PACK_ALIAS_KEY] = props.pop(LEGACY_PACK_ALIAS_KEY)
+        if changed and "node_type" in props:
+            changed["node_type"] = props.pop("node_type")
         if problem := item_problem("node", {**item, "properties": props}):
             raise ValueError(problem)
         props = validate_node_input(
@@ -991,10 +1012,13 @@ class OntologyBuilder:
         self, node_id: str, set: dict[str, Any] | None = None, unset: list[str] | None = None,
     ) -> dict[str, Any]:
         """Compare the first digest and write all stores again, even for an unchanged retry."""
-        from opencrab.pack.prepared_write import planned_node_digest
+        from opencrab.pack.prepared_write import planned_node_update
 
         try:
-            change = self.node_property_change(node_id, set, unset, expected=planned_node_digest())
+            plan = planned_node_update()
+            change = self.node_property_change(
+                node_id, set, unset, expected=plan.digest if plan else None, expected_source=plan.source if plan else None,
+            )
         except GraphWriteUnavailable:
             return {"stores": _unavailable_node_stores()}
         receipt = self.add_node(
@@ -1010,18 +1034,51 @@ class OntologyBuilder:
         if not change.changed:
             result["unchanged"] = True
         if _missed_node_store(receipt["stores"]):
-            result.update(partial=True, retry="Not every store has the new properties. Send the same request again.")
+            retry = "Not every store has the new properties. Send the same request again."
+            if _node_copies_saved(receipt["stores"]) and not store_write_succeeded(receipt["stores"], "audit"):
+                retry = "All properties were saved, but the audit entry failed. A retry cannot recover the original changed names."
+            result.update(partial=True, retry=retry)
         return result
 
     def claim_status_change(self, node_id: str, status: str) -> ClaimStatusChange:
-        """Read a stored claim. The promotion check needs the write lock."""
+        """Read a stored claim and check the change of its status (#1090). It writes nothing.
+
+        ``set_claim_status`` checks the evidence of a promotion, because that check needs the
+        write lock. The digest is read before the properties: when the node changes after
+        that, the write finds another digest and refuses.
+        """
+        from opencrab.auth import current_principal
+        from opencrab.pack.read_scope import read_scope
+
         claim_status.check_name(status)
-        node = self._stored_node(node_id, claim=True)
-        before = claim_status.status_of(node.properties)
+        principal = current_principal()
+        # A node of a pack that the caller cannot read gives the answer of an absent node.
+        row = self._graph.get_node_by_id_scoped(node_id, sorted(read_scope(self._sql, principal)))
+        if row is None:
+            raise claim_status.ClaimNotFoundError("no claim with this node_id")
+        if is_reserved(node_id):
+            raise claim_status.ClaimStatusError("a recorded revision does not change")
+        if row["node_type"] != claim_status.CLAIM:
+            raise claim_status.ClaimStatusError("only a node of the type Claim has this status")
+        authorize(self._sql, principal, str(row.get("pack_id") or ""))
+        digest = self._graph.get_node_digest(node_id)
+        stored = self._graph.get_node(claim_status.CLAIM, node_id)
+        if stored is None or not digest:
+            raise claim_status.ClaimStatusConflictError("the stored claim cannot be read; read it again and retry")
+        pack_id = str(stored.get("pack_id") or "")
+        before = claim_status.status_of(stored)
         claim_status.check_change(before, status)
+        space = stored.get("space") or "claim"
+        # The graph adds the id and the space to the properties. The document has them only when the writer gave them.
+        row = self._docs.get_node_doc(space, node_id) or {}
+        given = row.get("properties") or {}
+        properties = {key: value for key, value in stored.items() if key not in ("id", "space") or key in given}
         if before != status:
-            node.properties["status"] = status
-        return ClaimStatusChange(node_id, node.node_type, node.space, node.pack_id, node.properties, node.digest, before, status)
+            properties["status"] = status
+        return ClaimStatusChange(
+            node_id=node_id, node_type=claim_status.CLAIM, before=before, after=status, space=space, pack_id=pack_id,
+            properties=properties, digest=digest,
+        )
 
     def set_claim_status(self, node_id: str, status: str) -> dict[str, Any]:
         """Change the status of a stored claim, and nothing else of it (#1090).

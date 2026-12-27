@@ -108,19 +108,18 @@ class NodeUpdatePlan(WritePlan):
     """첫 읽기의 지문이나 거부를 잠금 안까지 보존한다. 노드 변경은 새 값에 다시 적용하면 안 된다."""
 
     digest: str | None = None
+    source: bool = False
     refusal: Exception | None = None
 
 
 _node_plan: ContextVar[NodeUpdatePlan | None] = ContextVar("node_plan", default=None)
 
 
-def planned_node_digest() -> str | None:
+def planned_node_update() -> NodeUpdatePlan | None:
     plan = _node_plan.get()
-    if plan is None:
-        return None
-    if plan.refusal is not None:
+    if plan is not None and plan.refusal is not None:
         raise plan.refusal
-    return plan.digest
+    return plan
 
 
 @contextmanager
@@ -253,7 +252,7 @@ def plan_node_update(
         change = builder.node_property_change(node_id, set, unset)
         text = "" if change.source else change.text()
         return NodeUpdatePlan(vector, [[text]] if text.strip() else [], read_generation(sql, change.pack_id),
-                              digest=change.digest)
+                              digest=change.digest, source=change.source)
     except Exception as exc:
         return NodeUpdatePlan(vector, refusal=exc)
 
