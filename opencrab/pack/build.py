@@ -303,11 +303,15 @@ class Pack:
 
 
     def validate(self, strict=None):
-        """빌드 결과 정합성 검증(build-time QA gate). 기본은 경고+요약 출력만 하고 빌드를 막지 않는다.
-        strict=True 또는 env PACK_LIB_STRICT=1 이면 (a)grammar 위반·(c)dangling 참조에서 예외 발생.
-        (b)evidence_refs 누락·(d)9-space 커버리지는 항상 경고(빌드 차단 안 함).
-        먼저 뒤에 생긴 근거로 대상이 바뀌는 엣지를 다시 놓는다(_settle). 그 밖에는 self.nodes/edges/chunks 를
-        변경하지 않는다."""
+        """먼저 _settle로 뒤늦게 생긴 근거에 맞춰 엣지를 다시 놓는다. 그 뒤에는 팩을 바꾸지 않는다.
+
+        (e) 노드 최상위의 비구조 키가 있으면 항상 ValueError를 낸다.
+        strict=True이면 (a) 문법 위반, (c) 끊어진 참조, (f) node_type 때문에 적재할 때
+        공간이 바뀌는 노드도 ValueError로 거부한다. strict=False이면 이 셋은 경고만 한다.
+        strict가 None이면 PACK_LIB_STRICT=1일 때만 엄격하게 검사한다.
+        (b) 근거 연결이 없는 claim과 concept, (d) 빈 공간, (g) 뜻이 바뀐 라벨은
+        경고만 한다. 문법에 맞춰 정규화한 엣지 수는 알림으로 출력한다.
+        """
         self._settle()
         if strict is None:
             strict = os.environ.get('PACK_LIB_STRICT') == '1'
@@ -356,7 +360,7 @@ class Pack:
                 print(f'      {c:4}  {ss}→{tt}  {lab}')
             if strict:
                 errors.append(msg)
-        # 뜻이 바뀐 라벨(#1167). 결과는 그대로 두고 센다.
+        # (g) 뜻이 바뀐 라벨(#1167). 결과는 그대로 두고 센다.
         changed = Counter()
         for (ss, tt, raw, rel), n in fixed.items():
             evidence_label = _means_evidence(raw, ss)
@@ -394,7 +398,7 @@ class Pack:
         if empty:
             print(f'  ⚠ 9-space 비어있음: {empty}')
 
-        # (e) 로더 node_type remap 함정 — 선언 space와 로더 NODE_TYPE_OVERRIDE 후 space 불일치.
+        # (f) 로더가 node_type에 따라 선언한 공간을 바꾸는지 검사한다.
         #     적재 시 로더가 노드 space를 바꿔 연결 엣지가 대량 skip된다(예: evidence 노드에
         #     node_type='Law' → 로더가 resource로 remap → 엣지 grammar 위반 skip).
         #

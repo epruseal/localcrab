@@ -46,10 +46,10 @@ BM25 latency over budget: the search took longer than {budget} ms
 | 경고 | 문구의 수치 | 범위 밖 의존 | 처리 |
 |---|---|---|---|
 | `BM25 coverage pending changes: {n}` | 범위 pending 키 수(#781) | 예산이 끝난 검색에서 검색 시 소진의 보장 묶음이 pending 표 키 순서로 고르므로 범위 밖 pending 키가 범위 안 키 처리량과 결과를 바꿀 수 있었다 | #913에서 해소: 보장 묶음이 찾은 범위 키를 건너뛴다(#781 문서 3.2절) |
-| 메모리 경로 `BM25 coverage partial rows`, `total unknown`, `missing requested pack ids` | 없음 | 유무가 저장소 전체 행 수와 창 절단을 따른다 | #815 |
+| 메모리 경로 `BM25 coverage partial rows`, `total unknown`, `missing requested pack ids` | 없음 | 유무가 저장소 전체 행 수와 창 절단을 따른다 | 공용 창을 유지한다. [이유와 피하는 방법](./issue-781-bm25-scope-stats.md#4-남는-차이)을 참고한다(#815). |
 | `BM25 coverage unavailable` | 없음 | 없다. 요청 팩 수가 SQLite 변수 한도 경계일 때 범위 밖 문서 유무가 실패 여부를 가르던 것은 #914에서 없앴다 | #914(해소) |
 | `auto_pack_probe_slow` | 없음 | 탐침 지연 경고를 따른다 | 이 설계로 해소 |
-| `auto_pack_probe_coverage` | 없음 | 탐침의 pending과 메모리 coverage 경고를 따른다 | pending 쪽은 #913에서 해소, 메모리 쪽은 #815 |
+| `auto_pack_probe_coverage` | 없음 | 탐침의 pending과 메모리 coverage 경고를 따른다 | pending 쪽은 #913에서 해소했다. 메모리 쪽은 [공용 창의 한계](./issue-781-bm25-scope-stats.md#4-남는-차이)가 남는다(#815). |
 | `fusion: {n} top keyword hit(s) ...` | 어휘 레그 상위 결과 수 | 레그 결과가 범위 안이다 | 해당 없음 |
 
 ## 6. 남는 차이

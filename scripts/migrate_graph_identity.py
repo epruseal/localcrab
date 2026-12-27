@@ -99,7 +99,7 @@ def _parser() -> argparse.ArgumentParser:
         "--plan-out", type=user_path,
         help="Write exact canonical dry-run plan bytes to this file.",
     )
-    parser.add_argument("--apply", action="store_true", help="Apply an exact saved plan.")
+    parser.add_argument("--apply", action="store_true", help="Apply an exact saved plan. Stop the services first for a PostgreSQL backend.")
     parser.add_argument("--request-id", help="Unique apply request ID.")
     parser.add_argument("--plan-file", type=user_path, help="Exact canonical plan bytes for apply.")
     parser.add_argument("--plan-sha256", default=None)
