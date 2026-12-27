@@ -114,9 +114,9 @@ def pack_checks(conn: Any, vector_table: str | None, dialect: Dialect = SQLITE, 
         table = vector_table.replace('"', '""')
         metadata_pack = pack("x.metadata", safe=True)
         missing, mismatched = dialect.rows(conn, (
-            "SELECT count(*) FILTER (WHERE x.node_id IS NULL), "
-            "count(*) FILTER (WHERE x.node_id IS NOT NULL AND ("
-            f"x.document {ne} s.text OR x.pack_id {ne} v.pack_id OR {metadata_pack} {ne} v.pack_id)) "
+            "SELECT count(CASE WHEN x.node_id IS NULL THEN 1 END), "
+            "count(CASE WHEN x.node_id IS NOT NULL AND ("
+            f"x.document {ne} s.text OR x.pack_id {ne} v.pack_id OR {metadata_pack} {ne} v.pack_id) THEN 1 END) "
             f"{sources}JOIN {db}doc_sources s ON s.source_id = cs.source_id "
             f'LEFT JOIN {db}"{table}" x ON x.node_id = cs.source_id'), params)[0]
         out["source_vector_missing"] = missing

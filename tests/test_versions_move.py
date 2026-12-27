@@ -296,18 +296,26 @@ def test_wm04_new_version_on_planned_target_between_batches(env, no_backup):
     ("partition", "source_vector_mismatch"),
     ("document", "source_vector_mismatch"),
     ("missing", "source_vector_missing"),
+    ("edge", "content_edge_pack"),
 ])
 def test_pack_checks_agree_on_one_bad_row(raw_env, change, violation):
     """한 행만 바꾼다. 전체 검증과 해당 묶음의 검증만 같은 위반을 세어야 한다."""
     env = raw_env
-    env.record(batch(law_item("law:A", chunks=["part"]), law_item("law:B")))
-    sid = env.scalar("SELECT source_id FROM content_sources WHERE role = 'chunk'")
+    env.record(batch(law_item("law:B")))
+    env.record(batch(law_item("law:A", chunks=["part"], edges=[{"relation": "cites", "to_id": "law:B"}])))
+    sid, content = env.conn.execute("SELECT source_id, content_id FROM content_sources WHERE role = 'chunk'").fetchone()
+    guarded = {
+        "target_doc": ("ver_trg_docnode_own", "UPDATE doc_nodes SET properties = json_set(properties, '$.pack_id', ?) "
+                                              "WHERE node_id = ?", (OTHER, "law:A")),
+        "edge": ("ver_trg_edge_own", "UPDATE graph_edges SET properties = json_set(properties, '$.pack_id', ?) "
+                                     "WHERE from_id = ?", (OTHER, content)),
+    }
     with shared_write_unit(env.sql) as conn:
-        if change == "target_doc":
-            conn.execute("DROP TRIGGER ver_trg_docnode_own")
-            conn.execute("UPDATE doc_nodes SET properties = json_set(properties, '$.pack_id', ?) "
-                         "WHERE node_id = 'law:A'", (OTHER,))
-            conn.execute(vschema.expected_triggers()["ver_trg_docnode_own"])
+        if change in guarded:
+            trigger, sql, params = guarded[change]
+            conn.execute(f"DROP TRIGGER {trigger}")
+            assert conn.execute(sql, params).rowcount == 1
+            conn.execute(vschema.expected_triggers()[trigger])
         elif change == "metadata":
             conn.execute(f"UPDATE {env.vec._table} SET metadata = json_set(metadata, '$.pack_id', ?) "
                          "WHERE node_id = ?", (OTHER, sid))
@@ -331,12 +339,28 @@ def test_pack_checks_agree_on_one_bad_row(raw_env, change, violation):
     assert vmove.mismatches(env.conn, [], env.vec._table) == {}
 
 
-def test_pack_checks_allow_missing_target_doc(env):
-    """논리 대상에는 노드 문서가 없어도 된다."""
+def test_pack_checks_want_the_node_doc_of_a_revision_only(raw_env):
+    """노드 문서는 논리 대상에는 없어도 되고, 개정본에는 있어야 한다."""
+    env = raw_env
     env.record(batch(law_item("law:A")))
     with shared_write_unit(env.sql) as conn:
         assert conn.execute("DELETE FROM doc_nodes WHERE node_id = 'law:A'").rowcount == 1
     assert env.violations() == vmove.mismatches(env.conn, ["law:A"], env.vec._table) == {}
+    with shared_write_unit(env.sql) as conn:
+        conn.execute("DROP TRIGGER ver_trg_docnode_del")
+        assert conn.execute("DELETE FROM doc_nodes").rowcount == 1
+        conn.execute(vschema.expected_triggers()["ver_trg_docnode_del"])
+    assert vmove.mismatches(env.conn, ["law:A"], env.vec._table) == {"content_doc_node_pack": 1}
+
+
+def test_pack_checks_find_node_docs_in_every_space(env):
+    """노드 문서의 공간이 대상마다 달라도 모두 찾는다. 찾지 못하면 정상 이동을 거부하게 된다."""
+    note = law_item("note:B")
+    note["target"].update(space="evidence", node_type="TextUnit")
+    note["content"]["node_type"] = "TextUnit"
+    env.record(batch(law_item("law:A"), note))
+    assert env.scalar("SELECT count(DISTINCT space) FROM doc_nodes") == 2
+    assert vmove.mismatches(env.conn, ["law:A", "note:B"], env.vec._table) == {}
 
 
 def test_pack_checks_scope_both_ends_of_evidence(raw_env):

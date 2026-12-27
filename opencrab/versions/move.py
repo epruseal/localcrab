@@ -213,7 +213,10 @@ def bump_member_gen(conn: sqlite3.Connection, packs: Iterable[str]) -> None:
 
 
 def mismatches(conn: sqlite3.Connection, targets: list[str], vector_table: str) -> dict[str, int]:
-    """확정 직전 검증(#808 계약 11.2절, #807 N3). 옮긴 논리 대상마다 판본 팩과 다른 구성 행을 센다."""
+    """확정 직전 검증(#808 계약 11.2절, #807 N3). 옮긴 논리 대상마다 판본 팩과 다른 구성 행을 센다.
+
+    원문의 벡터는 없거나 글이 원문과 다를 때도 센다(``pack_checks``).
+    """
     if not targets:
         return {}
     out = pack_checks(conn, vector_table, targets=targets)
