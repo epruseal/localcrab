@@ -175,6 +175,8 @@ def _cross_scores(query: str, texts: Mapping[str, str], counts: WordCounts) -> d
     Without counts each word has the same weight. The mean length is that of ``texts``.
     """
     terms, forms = _query_terms(query)
+    if not terms:
+        return dict.fromkeys(texts, 0.0)
     documents, df = counts
     idf = query_idf(documents, {term: df.get(term, 0) for term in terms}, forms)
     words = {key: _tokenize(text[:_CROSS_CHARS]) for key, text in texts.items()}

@@ -2567,6 +2567,10 @@ class HybridQuery:
             )
             for hit in hits:
                 hit["source"] = "bm25"
+            if state.total_rows is None or state.indexed_rows < state.total_rows:
+                # The rows of other packs decide which nodes the index window holds, so the
+                # counts of a cut window must not reach the scores (#781, #1305).
+                hits = list(hits)
             return hits, self._coverage_warnings(state, pack_ids) + degraded
         except Exception as exc:
             logger.warning("BM25 search error: %s", exc)

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from opencrab.ontology import query as query_module
 from opencrab.ontology.bm25 import BM25Index
 from opencrab.ontology.leg_failure import BM25_FAILED
 from opencrab.ontology.query import HybridQuery, _without_fork_sources, _word_counts
@@ -166,6 +167,23 @@ def test_a_pack_outside_the_scope_does_not_change_the_answer(make, seen, memory)
     assert answers[0] == answers[1] and seen[0] == seen[1] and seen[0][0] == 83
 
 
+def test_a_cut_memory_index_tells_no_counts(make, seen, monkeypatch):
+    """상한에 걸린 메모리 색인에 어느 노드가 남는지는 다른 팩의 행이 바꾼다. 그 빈도는 원문의 차례를 바꾸지 못한다."""
+    monkeypatch.setattr(query_module, "_BM25_NODE_LIMIT", 4)
+    answers = []
+    for name in ("alone", "beside"):
+        hq = make({f"n{i}": word for i, word in enumerate(("앞글", "가온", "먼저", "다른", "공통"))}, name=name)
+        hq._node_index_store = lambda: None  # type: ignore[method-assign]
+        for word in ("먼저", "가온"):
+            hq._doc_store.upsert_source(word, word, {"pack_id": "a", "space": "resource"})
+        if name == "beside":
+            hq._doc_store.upsert_node_doc("evidence", "Evidence", "secret", {"text": "무관", "pack_id": "secret"})
+        outcome = _ask(hq, "가온 먼저", spaces=["resource"])
+        assert any("partial rows" in line for line in outcome.warnings)
+        answers.append(_shape(outcome))
+    assert answers[0] == answers[1] and len(answers[0]) == 2 and seen == [(0, {})] * 2
+
+
 def test_each_search_of_auto_pack_uses_its_own_counts(make, seen):
     hq = make({**_common(), **TEXTS}, TEXTS)
     for i in range(7):
@@ -195,3 +213,7 @@ def test_the_hits_without_an_old_fork_anchor_keep_the_counts():
     assert _word_counts(_without_fork_sources("사과", hits)) == hits.counts == (1, {"사과": 1})
     assert index.search("사과", pack_ids=["b"]).counts == (0, {})
     assert _word_counts([]) == (0, {})
+
+
+def test_a_question_without_a_word_gives_no_word_score():
+    assert _cross_scores("!!!", TEXTS, (3, {})) == dict.fromkeys(TEXTS, 0.0) and _cross_scores("가온", {}, (0, {})) == {}
