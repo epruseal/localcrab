@@ -234,7 +234,8 @@ def test_no_place_is_left_for_the_text(one):  # noqa: F811
 def test_another_item_that_is_stored_decides(one):  # noqa: F811
     wrong, right = REFUSED["type"]
     answer = ingest(one, nodes=[wrong, right], text_as_node=False, **SENT)
-    final(answer, "grammar_rejected", "node_identity_conflict")
+    final(answer, "grammar_rejected")
+    assert answer["evidence_node"] == f"{ID}#text" and stored(one, ID)["node_type"] == "LogEntry"
     answer = ingest(one, nodes=[right, wrong], **SENT)
     assert answer["evidence_node"] == f"{ID}#text" and stored(one, ID)["node_type"] == "LogEntry"
 

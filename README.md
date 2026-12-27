@@ -193,7 +193,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs list` | 등록부에서 읽을 수 있는 팩 목록. 판, 노드와 엣지 수, 경로는 `<LOCAL_DATA_DIR>/packs/` 아래의 매니페스트에서 읽고 없으면 빈칸이다. 표 뒤에 팩마다 소유 여부와 만든 때, 마지막 주입, 마지막 변경 시각을 한 줄씩 낸다([뜻](./docs/pack-contract-layer.md#팩의-소유-여부와-세-시각-504)) |
 | `opencrab packs show <pack_id>` | 읽을 수 있는 팩 하나의 제목, 설명과 매니페스트 값. 매니페스트가 없으면 그 값은 `null`이다 |
 | `opencrab packs audit PACK_ID\|--all` | 팩의 그래프, 노드 문서, 원문, 벡터가 서로 맞는지 읽기 전용으로 진단한다(`--limit`, `--json-values`, `--file <세트>/single.db`, [검사 표](./docs/pack-contract-layer.md#팩-정합성-진단-237)) |
-| `opencrab packs repair-rows PACK_ID\|--all` | 진단이 찾은 어긋난 노드 행을 고친다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. 단일 SQLite 배치만 받는다 |
+| `opencrab packs repair-rows PACK_ID\|--all` | 진단이 찾은 어긋난 노드 행을 고친다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. `--rebuild-vectors FILE`은 목록의 벡터를 다시 만든다(#967). 단일 SQLite 배치만 받는다 |
 | `opencrab packs delete PACK_ID` | 팩 하나를 모든 저장소와 등록부에서 지운다. 기본은 계획만 내고, `--apply --plan-sha256 HEX --backup-to DIR`로 적용한다. 이미 만든 세트가 있으면 `--backup-to` 대신 `--use-backup SET`을 준다. `--unregistered`는 등록 행 없이 남은 내용을 지운다. 단일 SQLite 배치만 받는다([절차](./docs/pack-contract-layer.md#팩-삭제-명령-178-179)) |
 | `opencrab packs register PACK_ID` | 등록부에 없는 팩 id 하나를 로컬 사용자의 비공개 팩으로 등록한다. 기본은 계획만 내고 `--apply`로 적용한다. 모든 배치가 받는다([절차와 거부](./docs/pack-contract-layer.md#등록부-밖-팩-id의-등록-1044)) |
 | `opencrab packs set-title PACK_ID` | 팩의 제목(`--title`)과 설명(`--description`)을 등록부에서 바꾼다. 팩 목록이 이 제목을 보이고 목록 검색이 이 글로 점수를 매긴다. 기본은 계획만 내고 `--apply`로 적용한다. 모든 배치가 받는다([순서와 거부](./docs/pack-contract-layer.md#팩의-제목과-설명-1119)) |
@@ -215,7 +215,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab versions verify` | 판본 무결성, 예약 접두사, digest, 기록선, tzdata 재계산 대상을 읽기 전용으로 낸다 (`--pack`, `--file <세트>/single.db`, `--as <사용자>`, PostgreSQL 전용 `--export-snapshot`, 어긋남은 종료 코드 1, 읽지 못한 저장소는 2, [#811 8.4절](./docs/issue-811-time-migration.md)) |
 | `opencrab versions rotate-epoch` | 판본 기록선의 `epoch`를 새 값으로 바꾼다. 기본은 계획이고 `--apply`로 적용한다. 단일 root 복원은 게시 전에 같은 갱신을 한다([#811 8.1절](./docs/issue-811-time-migration.md)) |
 
-`packs move-nodes`는 같은 로컬 소유자의 ready 팩 사이에서만 동작한다. `--from <원-팩> --to <목적-팩> --node-id <노드-id>`로 대상을 고른다. `--node-id`는 반복하거나 `--node-ids-file <파일>`로 줄마다 지정한다. 조건 선택에는 `--node-type`, `--space`, `--where KEY=VALUE`를 쓴다. `--node-type`과 `--space`의 빈 문자열은 거부한다. 공백 문자열은 자르지 않고 실제 값과 비교한다.
+`packs move-nodes`는 같은 로컬 소유자의 ready 팩 사이에서만 동작한다. `--from <원-팩> --to <목적-팩> --node-id <노드-id>`로 대상을 고른다. `--node-id`는 반복하거나 `--node-ids-file <파일>`로 줄마다 지정한다. 파일에서는 줄바꿈만 빼고 빈 줄을 건너뛴다. 앞뒤 공백과 공백만 있는 줄도 id에 포함한다. 조건 선택에는 `--node-type`, `--space`, `--where KEY=VALUE`를 쓴다. `--node-type`과 `--space`의 빈 문자열은 거부한다. 공백 문자열은 자르지 않고 실제 값과 비교한다.
 
 명시 id와 조건 선택은 함께 지정하지 않는다. `--where`는 키가 존재하고 값의 문자열이 같을 때만 선택한다. 경계 간선이 있으면 거부하며 `--with-neighbors`는 원 팩의 이웃까지 선택을 확장한다.
 

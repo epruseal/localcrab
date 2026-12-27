@@ -1086,7 +1086,7 @@ class _RecordingVec:
         """
         return [[0.0] for _ in texts]
 
-    def upsert_precomputed(self, texts, metadatas, ids, vectors):
+    def upsert_precomputed(self, texts, metadatas, ids, vectors, *, copied=False):
         """미리 계산한 벡터로 쓰는 경로(#671). 길이 검증과 기록은 `upsert_texts` 와 같다."""
         if len(vectors) != len(texts):
             raise ValueError("precomputed vectors do not match texts or dimension")
@@ -3312,9 +3312,10 @@ def _write_jsonl_chunks_tmp(rows):
 
 
 class _NullDocs:
-    """`docs.upsert_source` 만 흉내내는 무해 더블 — `load_chunks_incremental` 은
-    이 호출을 `try/except: pass` 로 감싸므로 존재만 하면 충분하다(R1 통합 게이트는
-    벡터 축만 본다)."""
+    """벡터 회수 시험에서 노드가 없는 문서 저장소를 대신한다."""
+
+    def foreign_node_ids(self, ids, pack_id, *, graph):
+        return set()
 
     def upsert_source(self, *a, **kw):
         pass

@@ -9,6 +9,9 @@
 
 계획(``plan``)은 읽기만 한다. 적용(``apply``)은 다시 만든 계획의 지문이 승인한 지문과 같을 때만 쓴다. id마다
 트랜잭션 하나이고, 잠금 안에서 그 id의 행을 다시 읽어 계획과 비교하며, 확정하기 전에 결과를 다시 읽어 확인한다.
+벡터 행의 지문을 적은 목록(``read_rebuild_list``)을 주면, 그 벡터가 그대로인 행의 벡터를 원격 임베딩으로 다시
+만든다(#967). 다른 어긋남이 없어도 된다.
+
 원장은 없다. 중간에 끝나면 끝난 id는 온전하고 나머지는 그대로다. 되돌리기는 백업 세트의 복원이다.
 
 결과와 로그에는 id, 고정된 이유와 예외의 형 이름만 싣는다.
@@ -20,12 +23,13 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,7 +41,15 @@ from opencrab.pack import audit, write_gate
 from opencrab.pack.ownership import record_pack_write
 from opencrab.stores import _node_bm25_sqlite as bm25
 from opencrab.stores._fts_rowid_guard import size_total
-from opencrab.stores._vector_base import sanitize_metadata
+from opencrab.stores._vector_base import InvalidEmbeddingError, sanitize_metadata
+from opencrab.stores.embedding_reach import (
+    REMOTE_LIMIT,
+    Tokenizer,
+    TokenizerError,
+    fallback_model_path,
+    reads_to_the_end,
+)
+from opencrab.stores.resilient_embedding import _split_windows, remote_only
 from opencrab.versions import admin
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
 from opencrab.versions.owned import is_reserved, owned_node_ids, owned_source_ids
@@ -49,6 +61,7 @@ SCHEMA = "localcrab.pack-repair/v1"
 REPAIRABLE = ("graph_missing", "document_missing", "document_type_differs", "document_space_differs",
               "document_owner_differs", "vector_owner_differs", "vector_text_differs", "vector_text_incomplete",
               "vector_missing")
+REBUILD = "vector_rebuild"  # 진단의 검사가 아니다. 목록이 시킨 벡터를 다시 만드는 일이다.
 _MATCH_TERMS = 50
 _EMBED_BATCH = 32  # 임베딩 요청 하나에 싣는 id의 수
 _PROBE = "opencrab"  # 임베딩 서버가 답하는지 보는 글
@@ -234,14 +247,22 @@ def _edge_basis(rows: _Rows, owner: str, accepted: bool) -> str:
     raise _SkipError("no_owner_basis")
 
 
-def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, accepted: bool) -> _Action:
-    """id 하나를 어떻게 고칠지 정한다. 근거가 없으면 ``_SkipError``다."""
+def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, accepted: bool,
+            listed: str | None = None) -> _Action:
+    """id 하나를 어떻게 고칠지 정한다. 근거가 없으면 ``_SkipError``다. ``listed``는 목록에 적힌 벡터의 지문이다."""
     if rows.version_owned:
         raise _SkipError("version_owned")
+    if listed is not None and (rows.vector is None or rows.vector[3] != listed):
+        # 목록을 만든 뒤에 누가 벡터를 새로 썼다. 다른 어긋남이 있어도 그 벡터를 덮어쓰지 않는다.
+        raise _SkipError("vector_changed")
     state = _state(rows)
     if state.has_source and state.source is None:
         raise _SkipError("source_without_pack_id")
     classes = [name for name in REPAIRABLE if name in audit.judge(state)]
+    if listed is not None:
+        if not (rows.graph or rows.docs or rows.source):
+            raise _SkipError("vector_orphan")
+        classes.append(REBUILD)
     if not classes:
         raise _SkipError("nothing_to_repair")
     doc_owners = {owner for owner, _, _ in state.docs}
@@ -300,7 +321,7 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
     text, meta = _vector_content(action)
     # 새로 만드는 벡터는 제품의 쓰기와 같이 글이 있을 때만 만든다. 노드만 있는 id의 빈칸은 일부러 비운 것일
     # 수 있으므로 그 노드를 쓸 때만 채운다(#1129).
-    if _vector_differs(action, text, meta) if state.has_vector else (
+    if (listed is not None or _vector_differs(action, text, meta)) if state.has_vector else (
             state.vector_missing or (text.strip() and {"graph", "document"} & set(action.writes))):
         action.vector = (text, meta)
         action.writes.append("vector")
@@ -364,13 +385,16 @@ class Plan:
     not_repaired: dict[str, int]
     pack: str | None
     accepted: frozenset[str]
+    rebuild: dict[str, str] = field(default_factory=dict)  # 목록의 id마다 다시 만들 벡터의 지문
 
     @property
     def sha256(self) -> str:
-        return _digest(self.fingerprints)
+        return _digest([self.fingerprints, self.rebuild] if self.rebuild else self.fingerprints)
 
     def public(self) -> dict[str, Any]:
-        return {"schema": SCHEMA, "mode": "plan", "scope": {"pack_id": self.pack} if self.pack else {"all": True},
+        scope: dict[str, Any] = {"pack_id": self.pack} if self.pack else {"all": True}
+        scope |= {"rebuild_vectors": len(self.rebuild)} if self.rebuild else {}
+        return {"schema": SCHEMA, "mode": "plan", "scope": scope,
                 "plan_sha256": self.sha256, "repairs": [action.public() for action in self.actions],
                 "skipped": self.skipped, "not_repaired": self.not_repaired}
 
@@ -382,9 +406,55 @@ def _evidence(rows: _Rows) -> dict[str, Any]:
             "source": state.source, "vector": state.vector, "edges": dict(sorted(rows.edges.items()))}
 
 
+def read_rebuild_list(path: str) -> dict[str, str]:
+    """벡터를 다시 만들 행의 목록(JSON Lines)을 id마다의 벡터 지문으로 읽는다(#967).
+
+    줄마다 ``id``와 ``vector_sha``만 본다. ``scripts/find_truncated_vectors.py``의 ``rows.jsonl``이 이 꼴이다. 한 줄이라도
+    틀리면 전부 거부한다. 줄의 내용은 싣지 않는다.
+    """
+    def refuse(reason: str) -> AdminError:
+        return AdminError("invalid_rebuild_list", reason)
+
+    def one_value(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        row = dict(pairs)
+        if len(row) != len(pairs):
+            raise ValueError("a key is there twice")
+        return row
+
+    def not_json(_name: str) -> None:
+        raise ValueError("NaN and Infinity are not JSON")
+
+    listed: dict[str, str] = {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8").split("\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise refuse(f"the list cannot be read: {type(exc).__name__}") from None
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line, object_pairs_hook=one_value, parse_constant=not_json)
+            node_id, sha = row["id"], row["vector_sha"]
+            node_id.encode()  # 짝이 없는 서로게이트는 저장소에 물을 수 없다.
+        except (ValueError, RecursionError, LookupError, TypeError, AttributeError):
+            node_id = sha = None
+        if not (node_id and isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha)):
+            raise refuse(f"line {number} is not a JSON object with id and vector_sha")
+        if listed.setdefault(node_id, sha) != sha:
+            raise refuse(f"line {number} gives another vector_sha for an id that is already in the list")
+    if not listed:
+        raise refuse("the list has no row")
+    return listed
+
+
 @admin.readable_store()
-def plan(settings: Any, principal: Any, pack: str | None, *, accept: frozenset[str] = frozenset()) -> Plan:
-    """고칠 행의 계획을 만든다. 읽기만 한다."""
+def plan(settings: Any, principal: Any, pack: str | None, *, accept: frozenset[str] = frozenset(),
+         rebuild: Mapping[str, str] | None = None, strict: bool = True) -> Plan:
+    """고칠 행의 계획을 만든다. 읽기만 한다. ``rebuild``는 ``read_rebuild_list``의 목록이다.
+
+    ``strict``가 거짓이면 소유가 다투지 않는 ``accept``를 거부하지 않는다. 적용 뒤의 확인이 쓴다.
+    """
+    rebuild = dict(rebuild or {})
     # 단일 SQLite 배치가 아니면 bound_store가 unsupported_backend로 거부한다.
     table = settings.vector_collection
     with admin.bound_store(settings) as (path, _ident), contextlib.closing(
@@ -401,23 +471,24 @@ def plan(settings: Any, principal: Any, pack: str | None, *, accept: frozenset[s
         packs = _pack_states(conn, principal.user_id)
         spaces = _all_spaces(conn)
         actions, skipped = [], []
-        for node_id in sorted(set().union(*broken.values())):
+        for node_id in sorted(set(rebuild).union(*broken.values())):
             rows = None
             try:
                 rows = _read(conn, table, node_id, spaces)
-                actions.append(_decide(rows, packs, principal, node_id in accept))
+                actions.append(_decide(rows, packs, principal, node_id in accept, rebuild.get(node_id)))
             except _SkipError as exc:
                 entry = {"id": node_id, "reason": str(exc),
-                         "classes": [name for name, ids in broken.items() if node_id in ids]}
+                         "classes": [name for name, ids in broken.items() if node_id in ids]
+                         + [REBUILD] * (node_id in rebuild)}
                 if rows is not None and str(exc) == "no_owner_basis":
                     entry["evidence"] = _evidence(rows)
                 skipped.append(entry)
     used = {action.rows.node_id for action in actions if action.basis == "accepted"}
     unknown = accept - used - {entry["id"] for entry in skipped}  # 다른 이유로 건너뛴 id는 그 이유를 알린다.
-    if unknown:
+    if unknown and strict:
         raise AdminError("accept_not_applicable", f"--accept-graph-owner ids without an owner conflict: {sorted(unknown)}")
     return Plan(actions, [_fingerprint(action, packs) for action in actions], skipped,
-                {name: check["count"] for name, check in found.items() if name not in REPAIRABLE}, pack, accept)
+                {name: check["count"] for name, check in found.items() if name not in REPAIRABLE}, pack, accept, rebuild)
 
 
 # ---------------------------------------------------------------------------
@@ -482,6 +553,36 @@ def _ask(store: Any, texts: list[str]) -> list[list[float]]:
     return list(store.prepare_upsert_vectors(texts))
 
 
+def _require_whole_readers(settings: Any, store: Any, approved: Plan) -> None:
+    """목록을 준 실행의 벡터를 만들 원격이 모두 긴 글을 끝까지 읽는지 본다(#967). 아니면 잘린 벡터를 잘린 벡터로 바꾼다.
+
+    목록에 없는 행의 벡터도 이 실행이 만들면 함께 본다. 토큰이 가장 많은 창으로 본다. 답하지 않는 원격도 받지 않는다.
+    실행하는 동안 살아나 확인하지 않은 벡터를 만들 수 있다.
+    """
+    def refuse(reason: str) -> AdminError:
+        return AdminError("remote_not_verified", f"no row was changed: {reason}")
+
+    windows = [(action.rows.node_id, window) for action in approved.actions if action.vector
+               for window in _split_windows(action.vector[0])]
+    if not (approved.rebuild and windows):
+        return
+    try:
+        tokenizer = Tokenizer(fallback_model_path(settings))
+        size, node_id, window = max((tokenizer.count(window), node_id, window) for node_id, window in windows)
+    except (TokenizerError, ValueError) as exc:
+        # 두 예외 모두 고정된 문장이다. 라이브러리의 문장은 글이나 경로를 담는다.
+        raise refuse(f"the tokens of the texts cannot be counted: {exc}") from None
+    if size > REMOTE_LIMIT:
+        raise refuse(f"a part of the text of {node_id} has more than {REMOTE_LIMIT} tokens, and no server reads it to its end")
+    for index, remote in enumerate(getattr(store._ef, "remotes", [store._ef])):
+        try:
+            whole = reads_to_the_end(remote, tokenizer, window)
+        except Exception as exc:
+            raise refuse(f"embedding server {index} did not answer: {type(exc).__name__}") from None
+        if not whole:
+            raise refuse(f"embedding server {index} does not read the text of {node_id} to its end")
+
+
 def _answers(store: Any) -> bool:
     try:
         _ask(store, [_PROBE])
@@ -498,6 +599,8 @@ def _embed(store: Any, texts: list[str]) -> tuple[list[list[float] | Exception],
     """
     try:
         return [*_ask(store, texts)], True
+    except InvalidEmbeddingError:  # 서버는 답했다. 잘못된 벡터의 글만 아래에서 가린다.
+        pass
     except Exception:  # noqa: BLE001 -- 실패한 까닭은 아래에서 글마다 가린다.
         if not _answers(store):
             return [], False
@@ -505,6 +608,8 @@ def _embed(store: Any, texts: list[str]) -> tuple[list[list[float] | Exception],
     for text in texts:
         try:
             made += _ask(store, [text])
+        except InvalidEmbeddingError as exc:
+            made.append(exc)
         except Exception as exc:  # noqa: BLE001 -- 이 글의 행만 실패로 적는다.
             if not _answers(store):
                 return made, False
@@ -513,7 +618,8 @@ def _embed(store: Any, texts: list[str]) -> tuple[list[list[float] | Exception],
 
 
 def _apply_one(action: _Action, fingerprint: str, stores: Any, principal: Any, table: str, accepted: bool,
-               vectors: list[list[float]] | None) -> None:
+               listed: str | None, vectors: list[list[float]] | None) -> bool:
+    """id 하나를 고친다. 벡터를 다시 만들었는데 앞의 것과 바이트까지 같으면 참이다."""
     from opencrab.stores.sql_store import shared_write_unit
 
     shared = stores.sql.shared_file
@@ -522,7 +628,7 @@ def _apply_one(action: _Action, fingerprint: str, stores: Any, principal: Any, t
         packs = _pack_states(conn, principal.user_id)
         spaces = _all_spaces(conn)
         try:
-            now = _decide(_read(conn, table, action.rows.node_id, spaces), packs, principal, accepted)
+            now = _decide(_read(conn, table, action.rows.node_id, spaces), packs, principal, accepted, listed)
         except _SkipError as exc:
             raise _RowFailedError("changed") from exc
         if _fingerprint(now, packs) != fingerprint:
@@ -532,10 +638,12 @@ def _apply_one(action: _Action, fingerprint: str, stores: Any, principal: Any, t
             write_gate.authorize(stores.sql, principal, pack)
         shared.validate_pack_writes({pack: packs[pack][0] for pack in concerned})
         _write(action, stores, vectors)
-        _confirm(action, _read(conn, table, action.rows.node_id, spaces))
+        after = _read(conn, table, action.rows.node_id, spaces)
+        _confirm(action, after)
         # 수리는 있던 내용을 맞출 뿐 새로 넣지 않는다(#504).
         for pack in sorted(concerned):
             record_pack_write(stores.sql, pack, ingested=False)
+    return listed is not None and after.vector is not None and after.vector[3] == listed
 
 
 def _event(run_id: str, phase: str, started: float, out: dict[str, Any]) -> None:
@@ -555,13 +663,18 @@ def apply(settings: Any, principal: Any, stores: Any, approved: Plan, *, plan_sh
     run_id = uuid.uuid4().hex
     out: dict[str, Any] = approved.public() | {"mode": "apply", "run_id": run_id, "backup": None, "repaired": [],
                                                "failed": [], "remaining": []}
+    if approved.rebuild:
+        out["same_vectors"] = []
     _event(run_id, "start", started, out)
     try:
+        _require_whole_readers(settings, stores.vector, approved)
         if approved.actions:  # 고칠 것이 없으면 백업도 만들지 않는다. 실행 기록은 남긴다.
             out["backup"] = _backup(settings, backup_to)
-            _apply_all(settings, principal, stores, approved, out, pause,
-                       lambda: _event(run_id, "batch", started, out))
-            out["remaining"] = _remaining(settings, principal, approved.pack)
+            # 폴백의 벡터로 바꾸면 다시 고쳐야 한다(#967).
+            with remote_only() if approved.rebuild else contextlib.nullcontext():
+                _apply_all(settings, principal, stores, approved, out, pause,
+                           lambda: _event(run_id, "batch", started, out))
+            out["remaining"] = _remaining(settings, principal, approved, set(out["repaired"]))
     except BaseException as exc:
         _event(run_id, "failed" if isinstance(exc, Exception) else "cancelled", started, out)
         raise
@@ -569,10 +682,12 @@ def apply(settings: Any, principal: Any, stores: Any, approved: Plan, *, plan_sh
     return out | {"ok": not out["failed"] and out["remaining"] == []}
 
 
-def _remaining(settings: Any, principal: Any, pack: str | None) -> list[str] | None:
-    """적용 뒤 같은 범위를 다시 계획해 남은 id를 돌려준다. 계획하지 못하면 ``None``이고 성공이 아니다."""
+def _remaining(settings: Any, principal: Any, approved: Plan, done: set[str]) -> list[str] | None:
+    """적용 뒤 같은 범위, 목록과 소유 승인에서 끝난 id를 빼고 다시 계획해 남은 id를 돌려준다. 계획하지 못하면 ``None``이고 성공이 아니다."""
     try:
-        return [action.rows.node_id for action in plan(settings, principal, pack).actions]
+        left = plan(settings, principal, approved.pack, accept=approved.accepted - done, strict=False,
+                    rebuild={node_id: sha for node_id, sha in approved.rebuild.items() if node_id not in done})
+        return [action.rows.node_id for action in left.actions]
     except AdminError:  # 이미 쓴 결과와 백업 위치를 잃지 않게 거부로 끝내지 않는다.
         return None
 
@@ -610,14 +725,18 @@ def _apply_all(settings: Any, principal: Any, stores: Any, approved: Plan, out: 
                 if action.vector is not None and node_id not in made:
                     raise _RowFailedError("embedding_unavailable")
                 vector = made.get(node_id)
+                if isinstance(vector, InvalidEmbeddingError):
+                    raise _RowFailedError("unusable_vector")
                 if isinstance(vector, Exception):
                     raise vector
-                _apply_one(action, fingerprint, stores, principal, settings.vector_collection,
-                           node_id in approved.accepted, None if vector is None else [vector])
+                same = _apply_one(action, fingerprint, stores, principal, settings.vector_collection,
+                           node_id in approved.accepted, approved.rebuild.get(node_id), None if vector is None else [vector])
             except _RowFailedError as exc:
                 out["failed"].append({"id": node_id, "reason": str(exc)})
             except Exception as exc:  # noqa: BLE001 -- 한 id의 실패가 다른 id를 막지 않는다. 문장은 싣지 않는다.
                 out["failed"].append({"id": node_id, "reason": f"error: {type(exc).__name__}"})
             else:
                 out["repaired"].append(node_id)
+                if same:
+                    out["same_vectors"].append(node_id)
         batch_done()

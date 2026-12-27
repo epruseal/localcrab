@@ -349,6 +349,7 @@ def test_pg_chunk_short_embedding_batch_retries_missing_vectors(tmp_path, monkey
     engine = MagicMock()
     uow = PgUnitOfWork(engine)
     vec, docs, sql = MagicMock(), MagicMock(), MagicMock()
+    docs.foreign_node_ids.return_value = set()
     for store in (vec, docs, sql):
         store._pg_uow = uow
     vec.available = True
@@ -431,6 +432,7 @@ def test_pg_chunk_fallback_begin_failure_after_confirmed_rollback(tmp_path, monk
     engine.begin.side_effect = [manager, failure]
     uow = PgUnitOfWork(engine)
     vec, docs, sql = MagicMock(), MagicMock(), MagicMock()
+    docs.foreign_node_ids.return_value = set()
     for store in (vec, docs, sql):
         store._pg_uow = uow
     vec.available = True
@@ -465,6 +467,7 @@ def test_pg_chunk_metadata_uncertain_does_not_return_or_retry(tmp_path, monkeypa
     manager.__exit__.side_effect = RuntimeError(f"{failure} failure")
     uow = PgUnitOfWork(engine)
     vec, docs, sql = MagicMock(), MagicMock(), MagicMock()
+    docs.foreign_node_ids.return_value = set()
     for store in (vec, docs, sql):
         store._pg_uow = uow
     vec.available = True

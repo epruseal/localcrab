@@ -12,7 +12,12 @@ import logging
 import pytest
 
 from opencrab.config import Settings
-from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
+from opencrab.stores.resilient_embedding import (
+    RemoteUnavailableError,
+    ResilientEmbeddingFunction,
+    question,
+    remote_only,
+)
 
 # ----------------------------------------------------------------------
 # config.py: openai_api_bases comma parsing
@@ -809,3 +814,45 @@ def test_retry_now_asks_again_and_keeps_the_attempt_budget() -> None:
     ef.retry_now()
     _call(ef, clk, led, gap=0.0)
     assert [len(p.attempts) for p in prims] == [2, 2, 1], "예산에 걸린 셋째는 다음 차례다"
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_remote_only_raises_instead_of_using_the_fallback(asked) -> None:
+    """블록 안에서만 폴백을 부르지 않는다(#967). 질문으로 물어도 같다. 원격이 답하면 다른 점이 없다."""
+    p1, p2, fallback = _MockEF("one", fail=True), _MockEF("two", fail=True), _MockFallback()
+    ef = ResilientEmbeddingFunction(primary=[p1, p2], fallback=fallback, health_ttl=0.0)
+
+    def ask() -> list[list[float]]:
+        if not asked:
+            return ef(["글"])
+        with question():
+            return ef(["글"])
+
+    with remote_only():
+        with pytest.raises(RemoteUnavailableError):
+            ask()
+        p2.fail = False
+        assert ask() == [[1.0, 0.0]]
+    assert fallback.calls == [] and ef.fallback_calls == 0
+    p2.fail = True
+    assert ask() == [[0.0, 1.0]]
+
+
+def test_remote_only_ends_when_the_block_raises() -> None:
+    ef = ResilientEmbeddingFunction(primary=_MockEF("one", fail=True), fallback=_MockFallback())
+    with pytest.raises(RemoteUnavailableError), remote_only():
+        ef(["글"])
+    assert ef(["글"]) == [[0.0, 1.0]]
+
+
+def test_remote_only_gives_an_unusable_window_instead_of_a_part_of_the_text() -> None:
+    """합치면 나머지 창만 담은 벡터가 된다(#967). 블록 밖의 임베딩은 바꾸지 않는다."""
+    text = "a" * 9000 + "b" * 9000
+
+    def remote(texts: list[str]) -> list[list[float]]:
+        return [[0.0, 0.0] if part[0] == "b" else [1.0, 0.0] for part in texts]
+
+    ef = ResilientEmbeddingFunction(primary=remote, fallback=_MockFallback())
+    assert ef([text, "a"]) == [[1.0, 0.0], [1.0, 0.0]]
+    with remote_only():
+        assert ef([text, "a"]) == [[0.0, 0.0], [1.0, 0.0]]

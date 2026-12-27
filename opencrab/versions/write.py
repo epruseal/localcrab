@@ -643,7 +643,8 @@ def _write_content(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: 
                                     detail=identity_reject_message("source", source_id, reason))
     metas = [{"pack_id": pack, "content_id": cid, "role": "body" if n == 0 else "chunk", "ordinal": n}
              for n in range(len(ids))]
-    stores.vec.upsert_precomputed(texts, metas, ids, vectors)
+    # A fork and a migration copy stored vectors. A new vector was checked when it was made.
+    stores.vec.upsert_precomputed(texts, metas, ids, vectors, copied=True)
     for source_id, text, meta in zip(ids, texts, metas):
         stores.docs.upsert_source(source_id, text, meta)
     if _recompute_digest(conn, content) != content.content_digest:

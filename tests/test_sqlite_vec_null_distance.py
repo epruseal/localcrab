@@ -38,12 +38,11 @@ def opened(tmp_path):
         data = list(rows)
         if zeros:
             data = [("zero0", "P0", "far", ZERO), *data, ("zero1", "P1", "far", ZERO)]
-        store.upsert_precomputed(
-            [rid for rid, _p, _s, _v in data],
-            [{"pack_id": pack, "space": space} for _r, pack, space, _v in data],
-            [rid for rid, _p, _s, _v in data],
-            [vec for _r, _p, _s, vec in data],
-        )
+        # 옛 파일의 영벡터와 행 순서를 재현한다.
+        with store._tx() as conn:
+            for rid, pack, space, vec in data:
+                params = store._insert_params(rid, rid, {"pack_id": pack, "space": space}, vec)
+                conn.execute(store._insert_sql(), params)
         return store
 
     yield make
@@ -76,9 +75,10 @@ def test_null_rows_preserve_residual_fallback(opened, monkeypatch, mode, large_s
 @pytest.mark.parametrize("mode", ["five", "single"])
 @pytest.mark.parametrize("ann", ["", "binary"])
 @pytest.mark.parametrize("where", [None, {"pack_id": "P0"}, {"space": "far"}])
-def test_zero_query_returns_no_results(opened, mode, ann, where):
+def test_zero_query_fails(opened, mode, ann, where):
     store = opened("mixed", mode, ann, zeros=True)
-    assert store.query("zero", 4, where) == []
+    with pytest.raises(ValueError, match="float32"):
+        store.query("zero", 4, where)
     assert not store._conn.in_transaction
 
 

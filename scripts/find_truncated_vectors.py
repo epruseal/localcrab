@@ -34,17 +34,20 @@ from typing import Any
 import numpy as np
 
 from opencrab.config import expand_user_path, user_path
-from opencrab.stores import resilient_embedding
+from opencrab.stores import embedding_reach, resilient_embedding
 from opencrab.stores._graph_common import IDENT_RE
+from opencrab.stores.embedding_reach import (
+    REMOTE_LIMIT,
+    SAME,
+    TAIL_CHARS,
+    Tokenizer,
+    TokenizerError,
+)
 from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
 
 VERSION = 1
 # 옛 폴백이 읽은 토큰 수. 시작 토큰은 들어가고 끝 토큰은 잘렸다.
 LIMIT = 512
-# 원격 모델(KURE-v1)의 한도. 넘는 창은 원격도 자르므로 비교하지 않는다.
-REMOTE_LIMIT = 8192
-# 글 전체의 벡터와 이만큼 가까우면 앞부분과 견주지 않고 정상으로 센다.
-SAME = 0.999
 # 전체와 앞부분 가운데 한쪽이 이만큼 더 가까워야 가른다.
 MARGIN = 0.01
 # 앞부분과 이만큼 가까워야 잘림으로 확정한다. #657 뒤에 창으로 나눠 합친 정상 벡터도 앞부분 쪽에 가까울 수 있다.
@@ -55,8 +58,6 @@ NEAR = 0.9
 CONTROL_ROWS = 50
 CONTROL_SAME = 0.99
 CONTROL_SHARE = 0.95
-# 원격이 긴 입력을 스스로 자르는지 볼 때 가장 긴 창의 끝에 덧붙이는 글자 수.
-TAIL_CHARS = 1000
 
 CUT, NORMAL, HOLD = "cut", "normal", "hold"
 REPORT_SECONDS = 60.0
@@ -75,29 +76,6 @@ class RemoteError(StopRunError):
 # ---------------------------------------------------------------------------
 
 
-class Tokenizer:
-    """폴백 모델의 토크나이저. 어휘만 올리고 가중치는 읽지 않는다."""
-
-    def __init__(self, model_path: str) -> None:
-        from llama_cpp import Llama
-
-        if not model_path or not os.path.isfile(model_path):
-            raise StopRunError("폴백 모델 파일이 없다(LOCAL_GGUF_PATH 또는 --model)")
-        try:
-            self._llm = Llama(model_path=model_path, vocab_only=True, n_ctx=64, n_batch=64, verbose=False)
-        except Exception:
-            # 라이브러리의 예외 문장은 경로를 담는다.
-            raise StopRunError("폴백 모델의 어휘를 읽지 못했다") from None
-
-    def count(self, text: str) -> int:
-        """시작과 끝 토큰을 넣은 토큰 수. 옛 폴백이 센 방법과 같다."""
-        try:
-            return len(self._llm.tokenize(text.encode("utf-8")))
-        except (RuntimeError, UnicodeEncodeError):
-            # 라이브러리의 예외 문장은 글을 담는다.
-            raise ValueError("토큰을 세지 못했다") from None
-
-
 def may_exceed(text: str) -> bool:
     """토큰을 세지 않고 거르는 검사. 조각 하나는 글자 하나보다 짧지 않다. 토크나이저가 정규화를 어디까지
     하는지에 기대지 않게 정규화 앞뒤의 글자 수 가운데 큰 쪽을 쓴다. 앞에 붙는 빈칸, 시작과 끝 토큰까지 더해도
@@ -106,16 +84,8 @@ def may_exceed(text: str) -> bool:
 
 
 def head(tokenizer: Any, text: str, most: int = LIMIT + 1) -> str:
-    """``most`` 토큰(시작과 끝 토큰을 넣어 센 수) 안에 드는 가장 긴 앞부분. 옛 폴백은 끝 토큰 없이 512개를
-    읽었으므로 기본값이 하나 크다."""
-    low, high = 0, len(text)
-    while low < high:
-        middle = (low + high + 1) // 2
-        if tokenizer.count(text[:middle]) <= most:
-            low = middle
-        else:
-            high = middle - 1
-    return text[:low]
+    """``most`` 토큰 안에 드는 가장 긴 앞부분. 옛 폴백은 끝 토큰 없이 512개를 읽었으므로 기본값이 하나 크다."""
+    return embedding_reach.head(tokenizer, text, most)
 
 
 # ---------------------------------------------------------------------------
@@ -420,13 +390,9 @@ def check_control(source: Source, remote: Remote, ids: list[str]) -> dict[str, A
 
 
 def reads_to_the_end(source: Source, tokenizer: Any, remote: Remote, node_id: str) -> bool:
-    """원격이 가장 긴 창을 끝까지 읽는지 본다. 끝에 다른 글자를 덧붙여도 벡터가 그대로면 그 앞에서 자른 것이다.
-    그런 원격과 견주면 잘린 벡터가 정상으로 나온다."""
+    """원격이 가장 긴 창을 끝까지 읽는지 본다. 아닌 원격과 견주면 잘린 벡터가 정상으로 나온다."""
     window = max(resilient_embedding._split_windows(source.row(node_id)["text"]), key=tokenizer.count)
-    # 덧붙인 뒤에도 원격 모델의 한도 안에 들게 한다.
-    base = head(tokenizer, window, REMOTE_LIMIT - TAIL_CHARS - 1)
-    alone, longer = remote.parts([base, f"{base} {base[:TAIL_CHARS][::-1]}"])
-    return cosine(alone, longer) < SAME
+    return embedding_reach.reads_to_the_end(remote.parts, tokenizer, window)
 
 
 def examine(source: Source, tokenizer: Any, remote: Remote, node_id: str) -> dict[str, Any]:
@@ -446,7 +412,7 @@ def examine(source: Source, tokenizer: Any, remote: Remote, node_id: str) -> dic
     record = {**row["record"], "class": kind, "reason": reason, "windows": len(windows), "same": round(same, 6),
               "cut": None if cut is None else round(cut, 6), "unsplit": None if unsplit is None else round(unsplit, 6)}
     if reason == "head":
-        # 고치기가 원격을 다시 부르지 않게 새 벡터를 함께 둔다.
+        # 판단의 근거로 새 벡터를 함께 둔다. 고치기(repair-rows --rebuild-vectors)는 지금의 글로 다시 만든다.
         blob = whole.astype("<f4").tobytes()
         record.update(new_vector=base64.b64encode(blob).decode("ascii"), new_vector_sha=_sha(blob))
     return record
@@ -536,7 +502,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     from opencrab.config import get_settings
-    from opencrab.stores.llamacpp_embedding import _HF_FILENAME, _default_gguf_dir
     from opencrab.stores.openai_embedding import OpenAIEmbeddingFunction
 
     settings = get_settings()
@@ -546,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
         if not 0 <= args.remote_index < len(endpoints):
             raise StopRunError("그 순서의 원격이 설정에 없다")
         endpoint = endpoints[args.remote_index]
-        model_path = args.model or settings.local_gguf_path or os.path.join(_default_gguf_dir(), _HF_FILENAME)
+        model_path = args.model or embedding_reach.fallback_model_path(settings)
         source = Source(args.db, settings.vector_collection, settings.embed_dim)
         tokenizer = Tokenizer(model_path)
         run = Run(args.run_dir, binding(source, settings.openai_embed_model, endpoint, model_path))
@@ -555,9 +520,9 @@ def main(argv: list[str] | None = None) -> int:
             timeout=settings.openai_timeout, api_key=settings.openai_api_key), settings.embed_dim)
         return 0 if diagnose(source, tokenizer, remote, run, max_seconds=args.max_seconds,
                              say=lambda line: print(line, flush=True)) else 3
-    except (StopRunError, sqlite3.Error) as exc:
+    except (StopRunError, TokenizerError, sqlite3.Error) as exc:
         # SQLite의 문장은 경로나 글을 담을 수 있어 형 이름만 낸다.
-        print(f"멈춤: {exc if isinstance(exc, StopRunError) else type(exc).__name__}", file=sys.stderr)
+        print(f"멈춤: {type(exc).__name__ if isinstance(exc, sqlite3.Error) else exc}", file=sys.stderr)
         return 1
     finally:
         if run is not None:

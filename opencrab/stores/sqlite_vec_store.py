@@ -133,6 +133,7 @@ from opencrab.stores._vector_base import (
     slot_owner,
     validate_import_records,
     validate_lengths,
+    validate_vector_values,
 )
 
 logger = logging.getLogger(__name__)
@@ -908,12 +909,15 @@ class SqliteVecStore(_SqliteConnMixin):
 
     def upsert_precomputed(
         self, texts: list[str], metadatas: list[dict[str, Any]], ids: list[str],
-        vectors: list[list[float]],
+        vectors: list[list[float]], *, copied: bool = False,
     ) -> list[str]:
+        """``copied``: the vectors come from a store. An old one can be zero, and the copy keeps it (#1345)."""
         self._require_available()
         validate_lengths(texts, metadatas, ids)
         if len(vectors) != len(texts) or any(len(vec) != self._dim for vec in vectors):
             raise ValueError("precomputed vectors do not match texts or dimension")
+        if not copied:
+            validate_vector_values(vectors)
         reject_batch_pack_conflicts(ids, metadatas)
         clean_meta = [sanitize_metadata(m) for m in metadatas]
         insert_sql = self._insert_sql()
