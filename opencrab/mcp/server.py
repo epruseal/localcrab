@@ -690,6 +690,7 @@ def main() -> None:
         make_graph_store,
         make_sql_store,
         refuse_unready_folder,
+        warn_storage,
     )
 
     cfg = get_settings()
@@ -704,6 +705,7 @@ def main() -> None:
         startup_sql = make_sql_store(cfg)
         startup_graph = make_graph_store(cfg)
         assert_registry_covers_graph(startup_sql, startup_graph)
+        warn_storage(cfg, startup_graph)
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1) from exc

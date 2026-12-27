@@ -40,9 +40,9 @@ source object but carries no digest::
     }
 
 A target additionally accepts optional ``space_id`` and ``pack_id``, and a
-merge needs at least two sources; the store rejects a shorter one.  Node
-digests come from a prior dry-run receipt or from the graph inventory, and the
-store rejects a mapping whose digest no longer matches the stored row.  Read
+merge needs at least two sources; the store rejects a shorter one.
+For duplicate IDs, the dry-run prints each source and its digest to stderr.
+The store rejects a mapping whose digest no longer matches the stored row.  Read
 the digests out of a receipt rather than pasting its mappings in: a receipt
 reports the sources of a mapping flattened to ``node_type``, ``node_id`` and
 ``digest``, which is not the shape this file accepts.
@@ -53,7 +53,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -64,12 +64,14 @@ from opencrab.common.graph_identity import (
     ExplicitRename,
     FrozenDict,
     LegacyNodeKey,
+    LegacyNodeRow,
     PropertyResolution,
     canonical_json_bytes,
     plan_sha256,
     thaw_json,
 )
 from opencrab.config import canonical_storage_mode, expand_user_path, user_path
+from opencrab.observability.stderr import write_stderr
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -180,6 +182,15 @@ def _mapping_file(path: Path) -> tuple[tuple[ExplicitRename | ExplicitMerge, ...
     return tuple(mappings), tuple(resolutions)
 
 
+def _report_duplicate_nodes(nodes: tuple[LegacyNodeRow, ...]) -> None:
+    """Show each source that needs a mapping, even when the plan fails."""
+    counts = Counter(row.key.node_id for row in nodes)
+    for row in nodes:
+        if counts[row.key.node_id] > 1:
+            source = {"node_type": row.key.node_type, "node_id": row.key.node_id}
+            write_stderr("# duplicate_node=" + json.dumps({"source": source, "source_digest": row.digest}))
+
+
 def _report_dangling_edges(store: Any) -> None:
     """Report edges whose endpoint snapshot resolves to no node row (#84).
 
@@ -197,12 +208,12 @@ def _report_dangling_edges(store: Any) -> None:
     if counter is None:
         return
     try:
-        print(f"# dangling_edges={counter()}", file=sys.stderr)
+        write_stderr(f"# dangling_edges={counter()}")
     except Exception as exc:  # noqa: BLE001 - diagnostic only, never fatal
         # #713: a connection error can quote the DSN. Identifiers only.
         from opencrab.observability.db_errors import safe_error_text
 
-        print(f"# dangling_edges=unavailable ({safe_error_text(exc)})", file=sys.stderr)
+        write_stderr(f"# dangling_edges=unavailable ({safe_error_text(exc)})")
 
 
 def _store(args: argparse.Namespace) -> Any:
@@ -280,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
             ))
         else:
             inventory = store.inspect_graph_identity()
+            _report_duplicate_nodes(inventory.nodes)
             _report_dangling_edges(store)
             source_fingerprint = args.source_fingerprint or inventory.source_fingerprint
             mappings, resolutions = _mapping_file(args.mapping_file) if args.mapping_file else ((), ())

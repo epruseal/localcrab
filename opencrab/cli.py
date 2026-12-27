@@ -35,6 +35,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from opencrab.observability.stderr import write_stderr
+
 if TYPE_CHECKING:
     from opencrab.config import Settings
 
@@ -57,13 +59,7 @@ class _RunHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         with contextlib.suppress(Exception):
-            line = self.format(record) + "\n"
-            try:
-                sys.stderr.write(line)
-                sys.stderr.flush()
-            except OSError:
-                # The text stays in the buffer. Without this, the flush at exit fails again and Python exits with 120.
-                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
+            write_stderr(self.format(record))
 
 
 def _show_run_log(name: str) -> None:
@@ -421,6 +417,7 @@ def init(force: bool) -> None:
         err_console.print(f"[red]{_INIT_SINGLE_REFUSAL}[/red]")
         raise SystemExit(1)
     from opencrab.stores._single_layout import made_meanwhile
+    from opencrab.stores.factory import warn_storage
 
     here = Path.cwd()
     src = here / ".env.example"
@@ -470,6 +467,8 @@ def init(force: bool) -> None:
         )
 
         _bootstrap_local_user(cfg)
+        if cfg.is_local and not cfg.single_sqlite_file:
+            warn_storage(cfg, None)
 
 
 @contextlib.contextmanager
@@ -722,6 +721,7 @@ def serve(
             make_graph_store,
             make_sql_store,
             refuse_unready_folder,
+            warn_storage,
         )
 
         cfg = get_settings()
@@ -736,6 +736,7 @@ def serve(
             startup_sql = make_sql_store(cfg)
             startup_graph = make_graph_store(cfg)
             assert_registry_covers_graph(startup_sql, startup_graph)
+            warn_storage(cfg, startup_graph)
         except RuntimeError as exc:
             err_console.print(_console_error_text(exc, "red"), soft_wrap=True)
             raise SystemExit(1) from exc
@@ -813,6 +814,7 @@ def status() -> None:
     from opencrab.config import get_settings
     from opencrab.observability.error_origin import OperatorActionError
     from opencrab.observability.url_text import redacted_url
+    from opencrab.stores.factory import warn_storage
 
     cfg = get_settings()
     try:
@@ -835,6 +837,8 @@ def status() -> None:
     # the health of graph/sql (sibling to repair-anchors P2).
     sql = _make_stores(cfg, sql=True).sql
     graph = _optional_store(cfg, "graph")
+    if graph is not None:
+        warn_storage(cfg, graph)
     vector = _optional_store(cfg, "vector")
     docs = _optional_store(cfg, "doc")
 

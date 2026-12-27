@@ -22,7 +22,7 @@ def _state(conn: sqlite3.Connection) -> dict[str, Any]:
     from opencrab.stores.local_graph_store import LocalGraphStore
 
     # 판정은 저장소 객체의 상태를 쓰지 않는다. 저장소를 열지 않으므로 이 읽기는 아무것도 만들지 않는다.
-    state = LocalGraphStore._classify_schema(None, conn)  # type: ignore[arg-type]
+    state = LocalGraphStore._classify_schema(conn)
     if state != "target":
         raise AdminError("unsupported_layout", "the graph schema is not current", RC_UNSUPPORTED)
     present = conn.execute(

@@ -61,7 +61,7 @@ silently doing nothing:
 
 A directory with none of this product's database files gets one SQLite file,
 `single.db`, with `billing.db` and four small files that describe them. A
-directory that already has separate files keeps them.
+directory that already has separate files keeps them. Support for this layout ends in 3.0.0.
 
 **Set up embeddings before the first tool call.** The single file stores a node
 or a source together with its vector, so a write is refused while no embedding

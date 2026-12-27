@@ -33,7 +33,13 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from opencrab.locking import acquire_file_lock, file_lock, release_file_lock, write_lock
 from opencrab.stores import _single_layout as layout
-from opencrab.stores.single_create import SOURCES, has_links, merge_files, separate_stores
+from opencrab.stores.single_create import (
+    OLD_GRAPH,
+    SOURCES,
+    has_links,
+    merge_files,
+    separate_stores,
+)
 
 if TYPE_CHECKING:
     from opencrab.config import Settings
@@ -80,7 +86,7 @@ def _refuse_settings(settings: Settings) -> Path:
     if settings.single_sqlite_file and not settings.single_file_detected:
         raise layout.LayoutError("SINGLE_SQLITE_FILE is set. Remove it. The product finds the single database in LOCAL_DATA_DIR")
     root = _root(settings)
-    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
+    if not layout.platform_supports_single_file():
         raise layout.LayoutError("one file is not available on this platform")
     return root
 
@@ -126,7 +132,9 @@ def _sources(settings: Settings, root: Path) -> list[Source]:
 
 def check_import(settings: Settings) -> list[Source]:
     """가져올 수 있는 폴더인지 보고 원본을 돌려준다. 파일을 만들지 않는다."""
+    from opencrab.stores._legacy_data import _connect_read_only
     from opencrab.stores.factory import refuse_unready_folder
+    from opencrab.stores.local_graph_store import LocalGraphStore
 
     with _one_error():
         root = _refuse_settings(settings)
@@ -145,6 +153,13 @@ def check_import(settings: Settings) -> list[Source]:
             raise layout.LayoutError(f"{layout.KEPT} is there from an earlier import. Move it away")
         sources = _sources(settings, root)
         layout.refuse_intruders(root, layout.IMPORT, layout.side_files(layout.BILLING, *(item.kept for item in sources if item.kept)))
+        for item in sources:
+            if item.name != "graph.db":
+                continue
+            with closing(_connect_read_only(item.path)) as conn:
+                # 빈 DB의 표는 적용할 때 사본에 만든다.
+                if LocalGraphStore._classify_schema(conn) not in ("fresh", "target"):
+                    raise layout.LayoutError(OLD_GRAPH)
         need = 2 * sum(item.size for item in sources) + _SPARE
         free = shutil.disk_usage(root).free
         if free < need:

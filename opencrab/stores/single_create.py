@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 COMMAND = "init"
 SOURCES = ["graph.db", "doc_store.db", "opencrab.db"]
+OLD_GRAPH = "graph.db has an old schema. Run scripts/migrate_graph_identity.py on it first (docs/migrations.md section 9)"
 _NO_LINKS = {errno.EPERM, errno.EACCES, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}
 
 
@@ -42,7 +43,7 @@ def starts_as_one_file(settings: Settings) -> bool:
     if settings.storage_mode != "sqlite" or settings.single_sqlite_file or settings.vector_backend_resolved != "sqlite-vec":
         return False
     root = os.path.realpath(settings.local_data_dir)
-    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
+    if not layout.platform_supports_single_file():
         return False
     found = layout.data_names(Path(root), settings.vector_db_file)
     if found and not layout.has_separate_files(found):
@@ -122,9 +123,7 @@ def separate_stores(settings: Settings) -> Iterator[Any]:
         if not all(store.available for store in stores) or not BillingHooks(stores[-1]).tables_ready:
             raise layout.LayoutError("the stores that become the single database could not be opened")
         if stores[1].schema_state != "target":  # 합친 뒤에는 이관 도구가 단일 파일을 받지 않는다.
-            raise layout.LayoutError(
-                "graph.db has an old schema. Run scripts/migrate_graph_identity.py on it first (docs/migrations.md section 9)"
-            )
+            raise layout.LayoutError(OLD_GRAPH)
         yield stores[0]
     finally:
         for store in reversed(stores):

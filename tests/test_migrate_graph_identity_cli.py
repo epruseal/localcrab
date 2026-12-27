@@ -122,6 +122,21 @@ def _cli_plan_bytes(graph: _Graph, mapping: Path, tmp_path: Path) -> bytes:
     return plan_out.read_bytes()
 
 
+def test_duplicate_report_supplies_the_mapping(graph: _Graph, tmp_path: Path, capsys) -> None:
+    """첫 계획이 실패해도 표준 오류만 보고 겹친 노드를 모두 매핑할 수 있다."""
+    with pytest.raises(GraphMigrationConflict, match="duplicate bare node id requires explicit mapping: a"):
+        cli.main(["--db-path", str(graph.db_path)])
+    output = capsys.readouterr()
+    assert not output.out
+    prefix = "# duplicate_node="
+    sources = [json.loads(line.removeprefix(prefix)) for line in output.err.splitlines() if line.startswith(prefix)]
+    assert len(sources) == 2
+    assert {item["source"]["node_type"] for item in sources} == {"Agent", "Person"}
+    merge = {"kind": "merge", "sources": sources, "target": _key_json(PERSON_A)}
+    plan = _cli_plan_bytes(graph, _write(tmp_path, {"mappings": [merge]}), tmp_path)
+    assert plan == graph.plan_bytes((graph.merge(),))
+
+
 def test_merge_mapping_file_is_equivalent_to_in_process_request(
     graph: _Graph, tmp_path: Path
 ) -> None:

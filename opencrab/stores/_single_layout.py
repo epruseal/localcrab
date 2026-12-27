@@ -61,6 +61,11 @@ class StartedError(LayoutError):
     """첫 파일을 놓은 뒤에 실패했다."""
 
 
+def platform_supports_single_file() -> bool:
+    """이 OS에서 단일 파일의 결속을 확인할 수 있으면 참이다."""
+    return hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+
+
 def detected_single_file(folder: str) -> str:
     """``folder``가 인가된 단일 root이면 ``single.db``의 실제 경로를, 아니면 빈 글을 돌려준다. 읽기만 한다.
 
