@@ -11,7 +11,7 @@ import signal
 import sqlite3
 import tracemalloc
 import zipfile
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from types import SimpleNamespace
 
 import pytest
@@ -857,6 +857,75 @@ def test_sigterm(tmp_path, monkeypatch):
             assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
         finally:
             signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.parametrize(
+    ("point", "swap"),
+    [("exists", False), *((p, s) for p in ("created", "before_stat", "after_stat") for s in (False, True))],
+)
+@pytest.mark.parametrize(("number", "code"), [(signal.SIGINT, 1), (signal.SIGTERM, 143)])
+def test_interrupted_creation(tmp_path, monkeypatch, number, code, point, swap):
+    """파일을 만드는 동안 첫 중단 신호가 와도 이 실행이 만든 파일만 지운다."""
+    from opencrab.cli import main
+
+    with store(tmp_path, monkeypatch) as e:
+        path, other = tmp_path / "stopped.zip", tmp_path / "other"
+        other.write_bytes(b"keep")
+        if point == "exists":
+            os.replace(other, path)
+        create, stat = os.open, os.fstat
+        made, sent = {}, []
+
+        def stop(now):
+            if now == point:
+                sent.append(now)
+                if swap:
+                    os.replace(other, path)
+                signal.raise_signal(number)
+
+        def opening(target, *args, **kw):
+            if target != path:
+                return create(target, *args, **kw)
+            stop("exists")
+            fd = create(target, *args, **kw)
+            made[fd] = stat(fd)
+            stop("created")
+            return fd
+
+        def reading(fd):
+            if fd not in made or sent:
+                return stat(fd)
+            stop("before_stat")
+            info = stat(fd)
+            stop("after_stat")
+            return info
+
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        command = ["packs", "export", PACK, "-o", str(path)]
+        handlers = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_IGN}
+        previous = {n: signal.signal(n, h) for n, h in handlers.items()}
+        try:
+            with monkeypatch.context() as scoped:
+                scoped.setattr(os, "open", opening)
+                scoped.setattr(os, "fstat", reading)
+                result = CliRunner().invoke(main, command)
+            assert sent == [point]
+            assert (result.exit_code, result.stdout) == (code, "")
+            assert {n: signal.getsignal(n) for n in handlers} == handlers
+        finally:
+            for n, h in previous.items():
+                signal.signal(n, h)
+        if swap or point == "exists":
+            assert path.read_bytes() == b"keep"
+            path.unlink()
+        assert not path.exists()
+        for fd, info in made.items():
+            with suppress(OSError):
+                assert not os.path.samestat(stat(fd), info)
+        result = CliRunner().invoke(main, command)
+        assert result.exit_code == 0 and json.loads(result.stdout)["nodes"] == 3
+        with zipfile.ZipFile(path) as z:
+            assert z.testzip() is None and len(_rows(z, "graph/nodes.jsonl")) == 3
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
