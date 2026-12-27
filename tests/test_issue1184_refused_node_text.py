@@ -183,14 +183,15 @@ def test_a_derived_id_of_another_pack_refuses_the_text(dep, nodes):  # noqa: F81
     assert answer["node_errors"][1] == told
 
 
-def test_an_owner_that_cannot_be_read_leaves_the_id_to_the_node(one, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("earlier", [0, 1])  # 임베딩을 준비할 때의 읽기와 쓸 때의 읽기
+def test_an_owner_that_cannot_be_read_leaves_the_id_to_the_node(one, monkeypatch, earlier):  # noqa: F811
     second = {**LOG, "node_id": f"{ID}#text"}
-    real, left = one.graph.get_node, [1]
+    real, left = one.graph.get_node, [False] * earlier + [True]
 
     def fail_once(node_type, node_id, *args, **kw):
         if (node_type, node_id) == ("TextUnit", second["node_id"]) and left:
-            left.pop()
-            raise RuntimeError("down")
+            if left.pop(0):
+                raise RuntimeError("down")
         return real(node_type, node_id, *args, **kw)
 
     monkeypatch.setattr(one.graph, "get_node", fail_once)
