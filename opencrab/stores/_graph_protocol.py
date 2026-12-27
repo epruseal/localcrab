@@ -730,6 +730,14 @@ class GraphStoreExtended(Protocol):
         """
         ...
 
+    def read_nodes_scoped(self, node_ids: list[str], pack_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """The nodes of ``node_ids`` in ``pack_ids`` by id, read in one statement (#1301).
+
+        A value is what ``get_node_by_id_scoped`` returns for the id. An id without a
+        readable node, an id of two nodes, and a node with corrupted properties have no entry.
+        """
+        ...
+
     def edges_among_scoped(
         self, node_ids: list[str], pack_ids: list[str], spaces: list[str] | None = None
     ) -> list[dict[str, Any]]:

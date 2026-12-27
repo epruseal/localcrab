@@ -90,7 +90,8 @@ def test_rest_and_cli_give_the_same_fold(env):  # noqa: F811
 
 
 def test_other_sessions_packs_and_look_alikes_keep_their_places(env):  # noqa: F811
-    first, second = _session(env, "s1", 2), _session(env, "s2", 2)
+    first = _session(env, "s1", 2)
+    second = [_ingest(env, f"zz-near turn {n} of another session", "s2")["evidence_node"] for n in range(2)]
     _node(env, "s3", {"text": "zz-near turn in this pack"}, "evidence", "TextUnit")
     _node(env, "s3#text", {"text": "zz-near turn in another pack", "source_id": "s3"}, "evidence", "TextUnit",
           pack=OTHER)
@@ -156,10 +157,15 @@ def test_a_forked_session_folds_in_the_fork(env):  # noqa: F811
     fork = _fork(env, PACK)
     cells = [r for r in _query(env, pack_ids=[PACK, fork], limit=20) if r["node_id"].startswith("s1")]
     assert sorted(r["metadata"]["pack_id"] for r in cells) == sorted([PACK, fork])
-    for cell in cells:
-        ids = [v["node_id"] for v in _folded(cell)["versions"]]
-        assert len(ids) == 3 and len({key.rpartition("~")[2] for key in ids if "~" in key}) == (
-            1 if cell["metadata"]["pack_id"] == fork else 0)
+    # 첫 자리는 자기 팩의 네 판과, 대표와 글이 같은 다른 팩의 판을 담는다(#1303). 나머지 세 판이 한 자리다.
+    first, second = cells
+    [copy] = _folded(first)["members"]
+    assert copy["metadata"]["pack_id"] == second["metadata"]["pack_id"]
+    assert copy["text"].count(" of the session") == first["text"].count(" of the session") > 0
+    assert _folded(second)["members"] == []
+    for cell, count in ((first, 3), (second, 2)):
+        ids = [cell["node_id"], *(v["node_id"] for v in _folded(cell)["versions"])]
+        assert len(ids) == count + 1 and {"~" in key for key in ids} == {cell["metadata"]["pack_id"] == fork}
 
 
 def test_the_next_page_repeats_and_skips_nothing(env, monkeypatch):  # noqa: F811

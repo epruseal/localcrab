@@ -139,7 +139,9 @@ def _rest_ask(ctx, principal, question, **kw):
 
 
 def _ids(response) -> list[str]:
-    return [r["node_id"] for r in response["results"]]
+    """결과와, 글이 같아 접힌 구성원(#1303)."""
+    return [each["node_id"] for r in response["results"]
+            for each in (r, *r["metadata"].get("folded_duplicates", {}).get("members", []))]
 
 
 def _readable_members(world) -> list[str]:

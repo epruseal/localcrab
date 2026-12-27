@@ -149,17 +149,27 @@ def test_a_record_with_an_empty_text_shows_the_text_of_the_session(env):  # noqa
     assert [r["node_id"] for r in _query(env, **VECTOR)] == ["s1#text"]
 
 
-def test_records_with_the_same_index_text_keep_their_fold(env):  # noqa: F811
-    """색인 글은 id의 구분자를 지우므로 두 기록의 글이 같을 수 있다(#482의 접기)."""
+def test_records_with_the_same_index_text_show_their_own_texts(env):  # noqa: F811
+    """색인 글은 id의 구분자를 지우므로 두 기록의 글이 같을 수 있다. 본문은 다르므로 접지 않는다(#1301)."""
     for key in ("a-1", "a_1"):
         _save(env, key, f"본문 {key}", record={**_record("x"), "node_id": key})
     env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "a-1", "a_1"))
-    [old], [new] = _as_before(env, **VECTOR), _query(env, **VECTOR)
-    [member] = old["metadata"]["folded_duplicates"]["members"]
-    assert new["node_id"] == f"{old['node_id']}#text" and new["text"].startswith(f"본문 {old['node_id']}")
-    folded = new["metadata"]["folded_duplicates"]
-    assert folded["count"] == 2 and [v["node_id"] for v in folded["versions"]] == [old["node_id"]]
-    assert [m["node_id"] for m in folded["members"]] == [member["node_id"]]
+    new = {r["node_id"]: r for r in _query(env, **VECTOR)}
+    assert set(new) == {"a-1#text", "a_1#text"}
+    for key in ("a-1", "a_1"):
+        shown = new[f"{key}#text"]
+        assert shown["text"].startswith(f"본문 {key}") and [v["node_id"] for v in _versions(shown)] == [key]
+
+
+@pytest.mark.parametrize("rerank, shown", [(True, "s1"), (False, "s1#text")])
+def test_the_text_keeps_what_was_folded_into_the_record(env, rerank, shown):  # noqa: F811
+    """평면 병합은 처음 찾은 기록의 글만 보이지만, 뒤에 찾은 원문의 글로 접힌 구성원이 있다(#1301)."""
+    _save(env, "s1", "본문")
+    env.seed_source("s1-chunk", "zz-close 조각", space="evidence", node_id="s1")
+    env.seed_source("copy", "zz-close 조각", space="evidence", pack=OTHER)
+    found = _query(env, **VECTOR, use_rerank=rerank, pack_ids=[PACK, OTHER])
+    folded = {r["node_id"]: r["metadata"].get("folded_duplicates", {}).get("members", []) for r in found}
+    assert [m["node_id"] for m in folded[shown]] == ["copy"] and "copy" not in folded
 
 
 def _own_source(env):  # noqa: F811

@@ -125,6 +125,9 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/_sql_graph_base.py", "get_node_by_id_scoped"): (
         "direct", "ontology_get_node; #809 10.2 returns a revision with version_ref",
     ),
+    ("opencrab/stores/_sql_graph_base.py", "read_nodes_scoped"): (
+        "direct", "the nodes of the results that a query already has (#1301)",
+    ),
     ("opencrab/stores/_sql_graph_base.py", "scoped_node_query"): (
         "direct", "the one-id query of get_node_by_id_scoped; the get_node version read runs it in its snapshot",
     ),

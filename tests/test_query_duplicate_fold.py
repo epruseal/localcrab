@@ -49,9 +49,17 @@ def test_same_pack_same_body_folds_into_first():
     assert _ids(out[0]["_folded_members"]) == ["b"]
 
 
-def test_different_pack_does_not_fold():
-    items = _tag_fold_bodies([_item("a", "S", pack="p1"), _item("b", "S", pack="p2")])
+def test_the_same_body_of_another_pack_folds():
+    """#1303. The member says which pack it is of. A session key names its pack, so it does not cross packs."""
+    [out] = _fold_identical_bodies(_tag_fold_bodies([_item("a", "S", pack="p1"), _item("b", "S", pack="p2")]))
+    assert [m["metadata"]["pack_id"] for m in out["_folded_members"]] == ["p2"]
+    items = [_item(node, None, pack=pack, _fold_session=(pack, "s")) for node, pack in (("a", "p1"), ("b", "p2"))]
     assert _ids(_fold_identical_bodies(items)) == ["a", "b"]
+
+
+def test_the_index_text_of_a_node_is_no_stored_body():
+    items = _tag_fold_bodies([_item("a", "S"), _item("b", "S", _node_document=True)])
+    assert "_fold_bodies" in items[0] and "_fold_bodies" not in items[1]
 
 
 def test_partial_body_overlap_does_not_fold():

@@ -271,8 +271,8 @@ def ontology_query(
     Run a hybrid vector + BM25 + graph query against the ontology.
 
     Pipeline: vector similarity → BM25 keyword → graph expansion → RRF
-    reranking. Results of one pack with the same stored bodies, or with
-    versions of one session's text, can be folded into one result;
+    reranking. Results with the same stored bodies, also in different packs, and
+    versions of one session's text can be folded into one result;
     ``metadata.folded_duplicates`` keeps the others. A session record without
     a text shows the text of its session (#1217). The rules and the
     exceptions are in docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기". The

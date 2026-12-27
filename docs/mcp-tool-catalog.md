@@ -336,8 +336,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - 노드의 글이 잘렸고 그 노드를 읽을 수 있으면 `truncation.full_text_tool`이 `ontology_get_node`다. 결과의 `node_id`를 넘기면 지금 저장된
   속성을 자르지 않고 준다. 원문이 잘렸고 증명이 있으면 `ontology_get_source_range`와 `source_locator`다. 둘 다 아니면
   `full_text_unavailable`이다.
-- 한 팩에서 저장 본문이 같은 결과와 같은 세션의 판(`<id>`, `<id>#text`, `<id>#text-<요약값>`)은 한 결과로 접는다. 나머지는
-  `metadata.folded_duplicates`에 있다. `members`는 본문이 같은 결과이고, `versions`는 같은 세션의 다른 판의 `node_id`와
+- 저장 본문이 글자까지 같은 결과(다른 팩의 것도, #1301, #1303)와 한 팩에서 같은 세션의 판(`<id>`, `<id>#text`, `<id>#text-<요약값>`)은 한 결과로 접는다. 나머지는
+  `metadata.folded_duplicates`에 있다. `members`는 본문이 같은 결과이고 저마다 `metadata.pack_id`가 있다. `versions`는 같은 세션의 다른 판의 `node_id`와
   `score`다(#1152, [ARCHITECTURE 10절](ARCHITECTURE.md#10-질의-결과의-동일-본문-접기-482)). 다른 판의 글은 `ontology_get_node`로 읽는다.
 - 본문 없는 세션 기록(LogEntry)이 찾아지면 그 자리에 같은 세션의 본문 노드가 나온다. `node_id`는 본문 노드이고 `score`는 기록의 것이다. 기록은
   `metadata.folded_duplicates.versions`에 있다(#1217, [규칙](ARCHITECTURE.md#본문-없는-세션-기록-1217)).
