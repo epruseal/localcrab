@@ -27,7 +27,7 @@ from opencrab.ontology.builder import (
     store_write_succeeded_for,
 )
 from opencrab.ontology.query import HybridQuery
-from opencrab.pack.load import _pack_identities, _version_owned_now
+from opencrab.pack.load import _pack_identities
 from opencrab.pack.ownership import assert_writable, record_pack_write
 from opencrab.pack.prepared_write import (
     PackReplacedError,
@@ -44,6 +44,7 @@ from opencrab.stores.factory import (
     make_sql_store,
     make_vector_store,
 )
+from opencrab.versions.owned import version_owned_now
 
 logger = logging.getLogger(__name__)
 
@@ -685,7 +686,7 @@ class _Cleanup:
             candidates = {node_id for rows in missing.values() for node_id, _, _ in rows}
             candidates.update(str(self.root / rel) for rel in missing)
             candidates.update(node_id for node_id, _, _ in unused)
-            self.versioned = _version_owned_now(self.graph, candidates)
+            self.versioned = version_owned_now(self.graph, candidates)
             # 먼저 이 가져오기가 만든 엣지만 끊는다. 다른 엣지가 남은 노드는 그대로 둔다.
             for rel, rows in missing.items():
                 for node_id, kind, _ in rows:
