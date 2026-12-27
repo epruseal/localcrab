@@ -993,6 +993,34 @@ def test_delay_stop_change(monkeypatch, number, call):
         assert caught.type is (KeyboardInterrupt if number == signal.SIGINT else SystemExit)
 
 
+@pytest.mark.parametrize("cause", [signal.SIGINT, signal.SIGTERM, None])
+def test_open_member(tmp_path, monkeypatch, cause):
+    """ZIP 항목을 연 직후에 멈추면 닫기 오류가 중단을 덮지 않는다. 중단이 없으면 오류로 끝난다."""
+    from opencrab.cli import main
+
+    with store(tmp_path, monkeypatch) as e:
+        path, opening = tmp_path / "member.zip", zipfile.ZipFile.open
+
+        def stop(*args, **kw):
+            member = opening(*args, **kw)
+            if cause is None:
+                raise ValueError("private")
+            signal.raise_signal(cause)
+            return member
+
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        with monkeypatch.context() as scoped, _handlers(signal.default_int_handler, signal.SIG_IGN):
+            scoped.setattr(zipfile.ZipFile, "open", stop)
+            result = CliRunner().invoke(main, ["packs", "export", PACK, "-o", str(path)])
+        if cause is None:
+            assert result.exit_code == 1
+            assert json.loads(result.stdout) == {"error": "snapshot_unavailable", "detail": "ValueError"}
+        else:
+            assert (result.exit_code, result.stdout) == ({signal.SIGINT: 1, signal.SIGTERM: 143}[cause], "")
+        assert not path.exists()
+        assert _run(e, path)["nodes"] == 3
+
+
 def test_export_in_thread(tmp_path, monkeypatch):
     """처리기를 바꿀 수 없는 스레드에서도 내보낸다."""
     with store(tmp_path, monkeypatch) as e, ThreadPoolExecutor(1) as pool:
