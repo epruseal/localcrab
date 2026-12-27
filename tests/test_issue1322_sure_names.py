@@ -182,7 +182,7 @@ def test_the_texts_with_the_identifier_do_not_take_every_place(make):
     same = {f"same{i}": RIGHT + " 참고" * i for i in range(10)}
     hq = make({**BASE, **same}, {**NEAR, **same})
     got = [node for node, _ in _shape(_ask(hq))]
-    assert got[:2] == ["same0", "same1"] and len(got) == 10 and not any(node.startswith("same") for node in got[2:])
+    assert got[:2] == ["same0", "same1"] and sum(node.startswith("near") for node in got) == 8
 
 
 @pytest.mark.parametrize("memory", [False, True])

@@ -60,6 +60,12 @@ def test_a_question_in_the_words_of_a_text_still_finds_that_text(ask):
     assert ask(COPIED, even=True)[0][0] == ask(COPIED)[0][0] == "umbrella"
 
 
+def test_an_unmatched_identifier_does_not_restore_equal_weights(ask):
+    question = f"{SPOKEN} ZX90R"
+    assert ask(question, even=True)[0][0] == "umbrella"
+    assert ask(question)[0][0] == "parking"
+
+
 def test_a_question_without_a_word_follows_the_similarity(ask):
     assert [node for node, _ in ask("?!")] == ["parking", "locker", "umbrella"]
 
@@ -91,6 +97,13 @@ def test_a_rare_word_counts_more_for_the_cover():
     assert 0 < common < 0.5 < rare < 1
 
 
+def test_zero_reference_score_gives_no_cover(monkeypatch):
+    """정상적인 문서 빈도에서는 기준 점수가 양수다. 가중치가 모두 빠진 경우도 0으로 나누지 않는다."""
+    monkeypatch.setattr("opencrab.ontology.reranker.query_idf", lambda *args: {})
+    ranked = _ranked("사과", "사과")
+    assert ranked.cover == 0 and ranked[0]["rerank_score"] == 0.5
+
+
 def test_the_cover_of_nothing_and_of_no_word_score():
     assert _ranked("!!!", "사과").cover == 0 and _ranked("사과", "").cover == 0
     assert _ranked("사과", "감자", use_bm25_cross=False).cover == 1 and Reranker().rerank("사과", []).cover == 1
@@ -101,13 +114,14 @@ ITEMS = [{"node_id": n, "rerank_score": s} for n, s in (("word", 1.0), ("bare", 
 
 
 @pytest.mark.parametrize(("cover", "want"), [
-    (1.0, [("word", 0.65), ("near", 0.55), ("bare", 0.55)]),        # 몫 1
+    (1.0, [("word", 0.65), ("bare", 0.55), ("near", 0.55)]),        # 몫 1
     (0.5, [("near", 0.6), ("word", 0.5333), ("bare", 0.5333)]),     # 몫 2
     (0.0, [("near", 0.625), ("bare", 0.525), ("word", 0.475)]),     # 몫 3
 ])
 def test_the_fewer_words_the_more_the_similarity_weighs(cover, want):
     similarity = {"word": 0.3, "near": 0.7}
     mixed = mix_similarity(ITEMS, similarity, cover)
-    assert sorted((i["node_id"], i["rerank_score"]) for i in mixed) == sorted(want) and mixed[0]["node_id"] == want[0][0]
+    assert [(i["node_id"], i["rerank_score"]) for i in mixed] == want
+    assert mix_similarity(ITEMS, {}, cover) is ITEMS
     if cover == 1:
         assert mixed == mix_similarity(ITEMS, similarity)

@@ -12,8 +12,7 @@ Approach:
     scores each result's text against the query using in-memory BM25.
   - Final score = alpha * rrf_score + (1-alpha) * bm25_cross_score
   - Similarity (#1258): ``mix_similarity`` then takes a weighted mean of that score and the cosine
-    similarity of each result to the question. The similarity weighs 1 when a text has all the
-    words of the question, and up to 3 when no text has them (#1338).
+    similarity of each result to the question. The similarity weight rises from 1 to 3 as word coverage falls (#1338).
   - Language (#1314): ``by_similarity`` then places the Korean texts for a question without Hangul.
   - Name (#1292): ``raise_named`` then raises the result whose name is nearly the question.
   - Identifier (#1322): ``raise_sure`` then raises the results that hold a rare sure name of the question.
@@ -305,9 +304,8 @@ def mix_similarity(
     ``node_id``. A result without one counts as one in the middle: it gets the median of the others.
     Equal means keep their order. Without any similarity the items come back as they are.
 
-    #1338: ``cover`` (``Ranked.cover``) sets the weight of the similarity. The score weighs 1. When a text has all
-    the words of the question, the similarity weighs 1 too. The fewer of them the best text has, the
-    less the word search tells, and the more the similarity weighs.
+    #1338: ``cover`` (``Ranked.cover``) sets the weight of the similarity. The score weighs 1.
+    The similarity weighs 1 at full coverage and 3 at zero coverage.
     """
     known = [similarity[item["node_id"]] for item in items if item["node_id"] in similarity]
     if not known:

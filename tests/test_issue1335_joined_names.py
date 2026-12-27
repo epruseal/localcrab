@@ -58,7 +58,7 @@ def test_an_english_question_without_a_sure_name_stays_the_same(text):
 def last(monkeypatch):
     """의미 검색에서 정답이 맨 뒤에 온다."""
     def embed(texts: list[str]) -> list[list[float]]:
-        near = [0.3 if "장력" in text else 0.7 if "사료" in text else 1.0 for text in texts]
+        near = [0.1 if "장력" in text else 0.7 if "사료" in text else 1.0 for text in texts]
         return [[c, math.sqrt(1 - c * c)] for c in near]
 
     monkeypatch.setattr(sure_tests, "_embed", embed)

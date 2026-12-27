@@ -2196,7 +2196,9 @@ class HybridQuery:
                 similar = self._similarities(
                     question, merged, vector_hits, fts_hits, pack_ids=pack_ids, spaces=spaces, version=version, changed=changed,
                 )
-                merged = by_similarity(mix_similarity(merged, similar, merged.cover), question, similar)
+                # 드문 식별자를 찾았으면 낮은 유사도가 그 단서를 밀어내지 않게 기존 평균을 쓴다(#1322, #1335).
+                cover = 1.0 if named else merged.cover
+                merged = by_similarity(mix_similarity(merged, similar, cover), question, similar)
                 if similar and not vector_hits and embed_trace.last_from_fallback:
                     warnings.append(_EMBED_FALLBACK_WARNING)  # #709: without a vector hit the line above is not there.
             merged = raise_named(merged, question, bm25_hits)
