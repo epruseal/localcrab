@@ -574,7 +574,7 @@ def test_exact_limits(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("layout", ["single", pytest.param("pg", marks=needs_pg)])
 def test_owner_type_and_incoming(tmp_path, monkeypatch, layout):
-    """수와 글을 구별한다. 두 끝이 닿는 외부 엣지도 한 번만 센다."""
+    """수와 글을 구별한다. 두 끝이 닿는 외부 엣지도, 속성이 객체가 아닌 엣지도 한 번만 센다."""
     with store(tmp_path, monkeypatch, layout) as e:
         assert create_pack(e.sql, e.user_id, "5") == "5"
         tag = "CAST(:tag AS jsonb)" if layout == "pg" else ":tag"
@@ -608,12 +608,21 @@ def test_owner_type_and_incoming(tmp_path, monkeypatch, layout):
                 b=b,
                 tag=json.dumps({"pack_id": owner}),
             )
+        for a, b, tag_value in (("leaf", "bud", "[1]"), ("other", "leaf", "3"), ("other", "other", "[2]")):
+            _registry(
+                e,
+                f"INSERT INTO graph_edges VALUES ('Document',:a,'reads','Document',:b,{tag})",
+                a=a,
+                b=b,
+                tag=tag_value,
+            )
         path = tmp_path / "number.zip"
         result = _run(e, path, "5")
         assert result["nodes"] == 2 and result["edges"] == 1
         assert result["left_out"] == dict.fromkeys(LEFT, 0) | {
             "incoming_from_other_packs": 4,
             "edges_to_other_packs": 1,
+            "rows_unreadable": 2,
         }
         with zipfile.ZipFile(path) as z:
             assert json.loads(z.read("quality/report.json"))["counts"]["orphan_nodes"] == 0
@@ -706,7 +715,8 @@ def test_display_and_privacy(tmp_path, monkeypatch, layout):
             pack=OTHER,
         )
         path = tmp_path / "display.zip"
-        assert _run(e, path)["left_out"]["rows_unreadable"] == 1
+        # 다른 팩의 원문은 `source`에 이 팩의 이름이 있어도 이 팩의 행이 아니다.
+        assert _run(e, path)["left_out"]["rows_unreadable"] == 0
         with zipfile.ZipFile(path) as z:
             payload = b"".join(z.read(name) for name in z.namelist())
             for value in (e.user_id, tag["user_id"], "hidden-origin", "foreign-body"):
@@ -802,7 +812,10 @@ def test_unindexed(tmp_path, monkeypatch):
             db.execute("INSERT INTO graph_edges VALUES ('Document','o1','r','Document','a','bad')")
             db.execute("INSERT INTO doc_sources VALUES ('bad','outside','bad',CURRENT_TIMESTAMP)")
             db.commit()
-        assert read("after.zip") == expected
+        left, *rest = read("after.zip")
+        assert rest == list(expected[1:])
+        # 깨진 엣지가 이 팩의 노드에 닿아 있다.
+        assert left == expected[0] | {"rows_unreadable": expected[0]["rows_unreadable"] + 1}
 
 
 def test_registry_change(tmp_path, monkeypatch):

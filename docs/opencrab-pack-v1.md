@@ -16,8 +16,9 @@ The ZIP must be useful in two places:
 기존 그래프 판독기는 원문 파일과 manifest의 `transfer`를 건너뛸 수 있다.
 내보내기는 문법 검사나 게시 승인을 뜻하지 않는다.
 
-다섯 파일과 PostgreSQL에서는 데이터 폴더에 잠금 파일을 쓸 수 있어야 한다.
+데이터 폴더에 잠금 파일을 쓸 수 있어야 한다.
 다섯 파일에서는 그래프와 문서를 고정한 뒤 등록부가 달라졌으면 `snapshot_unavailable`로 끝낸다.
+다섯 파일에서는 적재가 끝난 뒤에 내보낸다. 적재하는 동안에는 그래프와 문서의 시점이 갈릴 수 있다.
 SQLite가 롤백 저널을 쓰면 내보내는 동안 다른 쓰기가 기다린다.
 팩 색인을 쓰면 읽는 시간은 대체로 팩 크기를 따른다. 색인이 없으면 표 전체를 훑는다.
 복합 키를 쓰는 옛 그래프(`legacy_graph_layout`)는 먼저 [이관 문서](./migrations.md) 2절대로 옮긴다. 단일 파일은 5절을 따른다.
@@ -42,9 +43,11 @@ SIGKILL이나 지우는 동안의 둘째 신호로 끝나면 파일이 남을 �
   옛 포크 앵커의 `forked_from`은 빼고 `pack_id`는 유지한다. 다른 값은 익명화하지 않는다.
   `notes.local_paths`는 id나 원문 metadata 값에 절대 경로가 보이는 행을 한 번씩 센다.
 - `left_out`은 그래프에 없는 문서와 다른 팩에 걸친 엣지 등 빠진 행을 센다.
-  조회한 노드, 엣지, 원문 중 속성이나 metadata를 읽지 못하거나 소유가 다르면 `left_out.rows_unreadable`에 센다.
-  객체가 아니거나 중복 키나 유한하지 않은 수가 있으면 행을 뺀다. 짝 없는 서로게이트는 해당 행만 이스케이프해 담는다.
-  JSON 문법이 깨진 행은 팩을 알 수 없어 조회되지 않고 세지도 않는다.
+  이 팩의 노드, 엣지, 원문에 중복 키나 유한하지 않은 수가 있으면 행을 빼고 `left_out.rows_unreadable`에 센다.
+  JSON이 깨졌거나 객체가 아니면 어느 팩의 행인지 알 수 없다. 이런 엣지가 이 팩의 노드에 닿으면 `left_out.rows_unreadable`에 센다.
+  이런 노드는 다른 팩의 노드로, 이런 노드 문서는 없는 문서로 본다. 이런 원문은 세지 않는다.
+  `opencrab packs audit --all`의 `rows_without_pack`이 이런 행을 알린다.
+  짝 없는 서로게이트는 해당 행만 이스케이프해 담는다.
   끝 노드가 없거나 그 노드를 읽지 못하면 엣지를 `left_out.edges_without_node`에 센다. 고아 노드 수는 담은 엣지로 계산한다.
   벡터, 색인, 소유자와 공개 설정, 감사 기록, 저장 시각은 담지 않는다.
 
@@ -355,6 +358,8 @@ Those JSONL files are the canonical SaaS-ingestible graph.
 
 This file is the normalized graph export extracted from Neo4j after
 `neo4j/import.cypher` has been applied and checked.
+
+`opencrab packs export`는 Neo4j를 거치지 않고 저장된 노드와 엣지를 같은 꼴로 쓴다.
 
 It is not merely a copy of `graph/nodes.jsonl` and `graph/edges.jsonl`.
 It records the graph state that actually passed Neo4j import/check, including

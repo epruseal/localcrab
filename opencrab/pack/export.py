@@ -160,13 +160,11 @@ def _snapshot(cfg, pack):
         yield graph, docs, info[0]
 
 
-def _properties(raw, pack, *, source=False):
+def _properties(raw):
     try:
-        props = parse_properties_object(raw, _allow_surrogates=True)
+        return parse_properties_object(raw, _allow_surrogates=True)
     except (ValueError, RecursionError):
         return None
-    owner = ownership.source_owner(props) if source else props.get("pack_id")
-    return props if owner == pack else None
 
 
 def _mask(props):
@@ -246,14 +244,14 @@ def _nodes(graph, docs, pack, counts, guards, unreadable):
         matched = doc if doc and tuple(doc[:2]) == (key, space) else None
         if matched:
             doc = next(records, None)
-        props = _properties(raw, pack)
+        props = _properties(raw)
         if props is None:
             unreadable.add(key)
             counts["rows_unreadable"] += 1
             continue
         props = _content(props)
         if matched:
-            stored = _properties(matched[3], pack)
+            stored = _properties(matched[3])
             if stored is None:
                 counts["documents_unreadable"] += 1
             else:
@@ -270,17 +268,21 @@ def _nodes(graph, docs, pack, counts, guards, unreadable):
     counts["documents_without_node"] += int(doc is not None) + sum(1 for _ in records)
 
 
-def _incoming(graph, pack, guards):
+def _other_edges(graph, pack, guards):
+    """Count the edges at the nodes of this pack that name another pack, and those that can name none."""
     # UNION counts each edge once when both ends belong to the pack.
     node = _in_pack(graph, "n.", safe=guards["graph_nodes"])
     edge = _in_pack(graph, "e.", safe=guards["graph_edges"])
-    valid = json_valid_expr("e.properties") if guards["graph_edges"] else "TRUE"
+    kind = "json_type" if _dialect(graph) is SQLITE else "jsonb_typeof"
+    readable = f"{kind}(e.properties)='object'"
+    if guards["graph_edges"]:
+        readable = f"CASE WHEN {json_valid_expr('e.properties')} THEN {readable} ELSE FALSE END"
     hits = " UNION ".join(
-        "SELECT e.from_id,e.relation,e.to_id FROM graph_nodes n "
-        f"JOIN graph_edges e ON e.{end}=n.node_id "
-        f"WHERE {node} AND {valid} AND NOT COALESCE({edge}, FALSE)"
+        f"SELECT e.from_id,e.relation,e.to_id,({readable}) AS readable FROM graph_nodes n "
+        f"JOIN graph_edges e ON e.{end}=n.node_id WHERE {node} AND NOT COALESCE({edge}, FALSE)"
         for end in ("from_id", "to_id"))
-    return _query(graph, f"SELECT count(*) FROM ({hits}) AS hits", p=pack).fetchone()[0]
+    return _query(graph, "SELECT count(*) FILTER (WHERE readable),count(*) FILTER (WHERE NOT readable) "
+                  f"FROM ({hits}) AS hits", p=pack).fetchone()
 
 
 def _edges(graph, pack, counts, guards, unreadable):
@@ -293,7 +295,7 @@ def _edges(graph, pack, counts, guards, unreadable):
            "LEFT JOIN graph_nodes b ON b.node_id=e.to_id "
            f"WHERE {where}" + _order(graph, "e.from_id", "e.relation", "e.to_id"))
     for a, b, sa, sb, rel, raw, x, y, first, last, ta, tb in _query(graph, sql, p=pack):
-        props = _properties(raw, pack)
+        props = _properties(raw)
         if props is None:
             counts["rows_unreadable"] += 1
         elif first is None or last is None or a in unreadable or b in unreadable:
@@ -318,10 +320,12 @@ def _sources(docs, pack, counts, guards):
     field = dialect.json_get_safe if guards["doc_sources"] else dialect.json_get
     sql += " WHERE " + " OR ".join(f"{field('s.metadata', k)}=:p" for k in ("pack_id", "source"))
     for key, body, raw, helper, state in _query(docs, sql + _order(docs, "s.source_id"), p=pack):
-        meta = _properties(raw, pack, source=True)
+        meta = _properties(raw)
         if meta is None:
             counts["rows_unreadable"] += 1
             continue
+        if ownership.source_owner(meta) != pack:
+            continue  # Another pack owns this row. Only its `source` has the name of this pack.
         counts["sources_without_pack_id"] += int(meta.get("pack_id") != pack)
         state = decode_integrity_value(state, encoded_json=isinstance(docs, sqlite3.Connection))
         flags = {"helper_present": helper is not None, "legacy_complete": False}
@@ -396,7 +400,8 @@ def _archive(archive, cfg, pack, snapshot, event):
     _write(archive, files, "evidence/index.jsonl", ())
     _write(archive, files, "neo4j/opencrab_ingest.jsonl", ingest())
     nodes, edges = stats["nodes"], stats["edges"]
-    counts["incoming_from_other_packs"] = _incoming(graph, pack, guards)
+    counts["incoming_from_other_packs"], unowned = _other_edges(graph, pack, guards)
+    counts["rows_unreadable"] += unowned
     report = assembler.quality_report(
         edges, nodes - len(endpoints), 0, counts["nodes"], counts["nodes"],
         counts["edges"], counts["edges"], counts["with_edges"])
