@@ -119,6 +119,11 @@ def _said_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) ->
     return said
 
 
+def _unread_names(question: str) -> set[str]:
+    """Each word of the codes of ``question``, and each code in one word: what the documents with another form say (#1332)."""
+    return {word for code in codes(question) for word in (code.name, *code.node_words)}
+
+
 def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form], too_many: bool = False) -> dict[str, set[str]]:
     """The rare names of ``question`` that a document has, with the terms of ``df`` that say each (#1218).
 
@@ -130,7 +135,7 @@ def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form], too
     them, so no word of a code is rare then (#1332).
     """
     said = _said_names(question, df, forms).items()
-    unread = {word for code in codes(question) for word in (code.name, *code.node_words)} if too_many else set()
+    unread = _unread_names(question) if too_many else set()
     return {name: set(terms) for name, terms in said if terms and name not in unread and sum(df[t] for t in terms) <= RARE_NAME_DOCS}
 
 
@@ -145,7 +150,7 @@ def common_names(question: str, df: Mapping[str, int], forms: dict[str, Form], t
     With two codes nobody knows which one has the many documents, so neither is common for that reason.
     """
     said, sure = _said_names(question, df, forms).items(), sure_names(question)
-    many = {code.name for code in codes(question)} if too_many and len(codes(question)) == 1 else set()
+    many = _unread_names(question) if too_many and len(codes(question)) == 1 else set()
     return frozenset(name for name, terms in said if name in sure and (name in many or sum(df[t] for t in terms) > RARE_NAME_DOCS))
 
 

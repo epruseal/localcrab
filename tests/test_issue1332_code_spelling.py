@@ -363,7 +363,7 @@ def test_the_form_in_a_text_does_not_change_the_share_of_the_similarity(make, mo
         assert all(answer == answers[0] for answer in answers[1:]), ending
         cover, used, results = answers[0]
         assert 0 < cover < 1
-        sure = "KT4417" in question or split_is_sure and "_" not in question
+        sure = split_is_sure or asked in ("KT4417", "kt_4417")  # 한 낱말로 적은 코드는 전부터 확실한 이름이다(#1322).
         assert used == (1.0 if sure else cover)
         if sure:
             assert results[0][0] == "right"
@@ -378,14 +378,14 @@ def test_a_code_has_the_words_that_the_question_writes(split_is_sure):
 
 
 @pytest.mark.parametrize("memory", [False, True])
-@pytest.mark.parametrize(("asked", "other"), [("KT4417", "KT-4417"), ("KT-4417", "KT4417")])
+@pytest.mark.parametrize(("asked", "other"), [("KT4417", "KT-4417"), ("KT-4417", "KT4417"), ("KT_4417", "KT4417")])
 def test_a_code_that_too_many_documents_write_in_another_form_is_not_rare(make, monkeypatch, asked, other, memory):  # noqa: F811
     """다른 꼴의 글이 상한을 넘어 읽지 않아도, 질문의 꼴로 적은 글 하나가 드문 식별자의 몫을 받지 않는다."""
     monkeypatch.setattr(bm25, "MOST_RESPELLED", 11)
     many = {f"many{i:02d}": f"{other} 점검 일지 {i}" for i in range(12)}
     hq = make({**OTHER, **many, "one": f"{asked} 표시", "rare": "ZX90R 표시"}, memory=memory)
     hits = _nodes(hq, f"{asked} 표시")
-    assert hits.common_names == {"kt4417"} and not any(SURE_NAMES in h or RARE_NAME in h for h in hits) and "one" in {h["node_id"] for h in hits}
+    assert hits.common_names == {"kt_4417" if "_" in asked else "kt4417"} and not any(SURE_NAMES in h or RARE_NAME in h for h in hits) and "one" in {h["node_id"] for h in hits}
     cover, used, _ = _weighed(hq, f"What does {asked} mean?")
     assert used == cover < 1
     both = _nodes(hq, f"{asked} ZX90R")
