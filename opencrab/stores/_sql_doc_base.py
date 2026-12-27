@@ -30,7 +30,7 @@ ADOPTION CONTRACT — a subclass must:
          Row needs ``row._mapping[name]``)
        - ``_require_available() -> None``        raise if store unavailable
   3. Override ``keyword_search`` entirely — FTS5 bm25() (SQLite) vs
-     tsvector/ts_rank + pg_trgm ILIKE fallback (PG) are too divergent for a
+     tsvector/ts_rank (PG) are too divergent for a
      shared fragment (see the two stores' module docstrings). This base
      does not implement it at all (no default, no abstractmethod stub
      needed beyond the class not defining it).

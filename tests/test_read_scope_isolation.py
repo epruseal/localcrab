@@ -956,12 +956,12 @@ class TestPgDocStorePredicateIsPresent:
     without a server, so mutation testing showed this predicate could be
     deleted with the suite green. Asserting on the SQL text is much weaker
     than running it: it cannot show the clause is CORRECT, only that a
-    clause is still applied in each of the two branches. That is the
+    clause is still applied to the rows and to the choice of a reading. That is the
     specific failure -- silent disappearance -- this pin is for, and it is
     not a substitute for running the query against PostgreSQL.
     """
 
-    def test_both_query_branches_carry_the_pack_clause(self):
+    def test_the_rows_and_the_readings_carry_the_pack_clause(self):
         import inspect
 
         from opencrab.stores.pg_doc_store import PgDocStore
@@ -969,11 +969,9 @@ class TestPgDocStorePredicateIsPresent:
         src = inspect.getsource(PgDocStore.keyword_search)
         # Count the APPLIED clause, not the identifier: `pack_frag` also
         # appears where it is built, so a `>= 2` count on the bare name
-        # stayed satisfied with one branch's clause deleted.
-        assert src.count("AND {pack_frag}") == 2, (
-            "expected the pack clause in both the tsvector branch and the "
-            "short-token ILIKE fallback"
-        )
+        # stayed satisfied with one clause deleted.
+        assert src.count("asked.shown) AND {pack_frag}") == 1, "the choice of a reading has no pack clause"
+        assert src.count("WHERE {pack_frag}") == 1, "the search of the rows has no pack clause"
         assert "if not pack_ids" in src
 
 

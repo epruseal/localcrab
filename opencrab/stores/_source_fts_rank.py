@@ -41,9 +41,8 @@ from opencrab.ontology.text_cues import (
     is_name,
     names_before_endings,
     question_words,
-    stacked_forms,
+    readings,
     sure_names,
-    word_forms,
 )
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
@@ -807,15 +806,11 @@ class _Forms:
         read = self._listed_rows if self._listed and _PLAIN_RE.fullmatch(token) else self._searched_rows
         none = np.zeros(0, dtype=np.int64)
         unclear: list[str] = []
-        for i, stem in enumerate(stems):
-            shorter = {form for other in stems[i + 1:] for form in word_forms(other)}
-            stacked = {form for other in stems[i + 1:] for form in stacked_forms(other)}
-            own = [form for form in word_forms(stem) if form not in shorter]  # ``token`` is in ``shorter``.
-            shown = [form for form in own if form not in stacked]
-            if not shorter or (shown and read(shown, none, 1) is None):
+        for i, reading in enumerate(readings(stems), 1):
+            if i == len(stems) or (reading.shown and read(reading.shown, none, 1) is None):
                 break
-            unclear += [form for form in own if form in stacked]
-        others = read([form for form in dict.fromkeys((*word_forms(stem), *unclear)) if form not in written], where, self._limit)
+            unclear += reading.unclear
+        others = read([form for form in dict.fromkeys((*reading.forms, *unclear)) if form not in written], where, self._limit)
         if others is None:
             return where, counts, max(self._limit, len(where))
         if not others:
