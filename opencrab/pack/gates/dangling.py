@@ -30,6 +30,7 @@ from typing import Any
 
 from opencrab.pack.gates.chunk_bindings import (
     blank_unusable_spaces,
+    check_rows,
     chunk_binding_violations,
     count_distinct_ids,
     evidence_node_violations,
@@ -57,7 +58,8 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
     if not (jsonl_exists(nfile) and jsonl_exists(efile)):
         return None
 
-    rows, unusable_spaces = blank_unusable_spaces(list(iter_jsonl(nfile)))
+    extra: list[str] = []
+    rows, unusable_spaces = blank_unusable_spaces(list(check_rows("node", iter_jsonl(nfile), extra)))
     # 노드 수와 evidence 수는 base처럼 입력 행으로 센다. 잘못된 행은 참조 판정에서만 빠진다.
     n_nodes = count_distinct_ids(rows)
     n_ev = sum(1 for row in rows if isinstance(row, dict) and row.get("space") == "evidence")
@@ -66,15 +68,15 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
     ids = {row[NODE_ID] for row in nodes}
     n_edge = dangling = 0
     unread: Counter = Counter()
-    for e in iter_jsonl(efile):
+    for e in check_rows("edge", iter_jsonl(efile), extra):
         n_edge += 1
         if isinstance(e, dict):
             unread.update(("엣지", "properties", name) for name in unread_edge_fields(e))
         # 객체가 아닌 행과 문자열이 아닌 참조는 어떤 노드에도 닿지 않으므로 dangling이다.
-        # 참조 키가 없으면 종전처럼 KeyError다(추측 키를 받지 않는다).
-        if not isinstance(e, dict) or not is_ref(e[EDGE_SRC], ids) or not is_ref(e[EDGE_TGT], ids):
+        if (not isinstance(e, dict) or not is_ref(e.get(EDGE_SRC) or e.get("from_id"), ids)
+                or not is_ref(e.get(EDGE_TGT) or e.get("to_id"), ids)):
             dangling += 1
-    chunks = list(iter_jsonl(cfile, missing_ok=True))
+    chunks = list(check_rows("chunk", iter_jsonl(cfile, missing_ok=True), extra, relaxed=ev_lt_ok))
     n_chunk = len(chunks)
     for chunk in chunks:
         if isinstance(chunk, dict):
@@ -91,11 +93,13 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
         # 개수 사유는 결속 위반의 요약이므로 결속과 무관한 타입 오류로는 붙이지 않는다.
         if bindings and n_ev != n_chunk:
             reasons.append("evidence==chunks 위반")
-        reasons.extend(bindings + node_type_violations(rows))
+        reasons.extend(bindings)
+    reasons.extend(node_type_violations(rows))
     for (kind, home, name), count in sorted(unread.items()):
         alias = EDGE_KEY_ALIASES.get(name) if kind == "엣지" else None
         remedy = f"{alias!r}의 값과 다르다. 하나만 남긴다" if alias else f"{home}에 넣는다"
         reasons.append(f"{kind} 행 {count}줄의 최상위 필드 {name!r}은 저장되지 않는다. {remedy}")
+    reasons.extend(extra)
     return {
         "ok": not reasons,
         "nodes": n_nodes,

@@ -23,8 +23,8 @@ from collections import Counter
 from typing import Any
 
 from opencrab.grammar.validator import validate_edge as _validate_edge
-from opencrab.pack.gates.chunk_bindings import is_ref, split_unusable_nodes
-from opencrab.pack.normalize import resolve_edge, resolve_node_space_type
+from opencrab.pack.gates.chunk_bindings import is_ref
+from opencrab.pack.normalize import RowError, resolve_edge, resolve_node_space_type, row_error
 from opencrab.pack.schema import ALLOWED
 
 
@@ -67,23 +67,24 @@ def fits(label: str, ss: str, ts: str) -> bool:
 def predict_grammar_fit(nodes, edges) -> dict[str, Any]:
     """팩의 nodes/edges 로부터 적재 시 grammar 정합을 예측한다.
 
-    id가 잘못됐거나 적재 공간을 정할 때 TypeError가 나는 행은 skipped_nodes로 센다.
+    읽을 수 없는 행은 skipped_nodes와 skipped_edges로 따로 센다.
     `missing_endpoint` 는 정합 판정 대상에서 빠진 엣지다 — `total_edges` 에 안 들어가고
     별도로 센다. 둘을 합치면 "정합률"이 endpoint 누락을 희석해 버린다.
     """
-    usable, invalid = split_unusable_nodes(list(nodes))
-    skipped = len(invalid)
+    skipped = skipped_edges = 0
     space: dict[str, str] = {}
-    for node in usable:
-        try:
-            resolved = _node_space(node)
-        except TypeError:
+    for node in nodes:
+        if row_error("node", node) not in (None, RowError.PROPERTIES):
             skipped += 1
             continue
-        space.setdefault(node["id"], resolved)
+        space.setdefault(node["id"], _node_space(node))
     total = miss = 0
     bad: Counter = Counter()
     for e in edges:
+        reason = row_error("edge", e)
+        if reason == RowError.OBJECT:
+            skipped_edges += 1
+            continue
         s = e.get("source_id") or e.get("from_id")
         t = e.get("target_id") or e.get("to_id")
         lab = e.get("label") or e.get("relation") or ""
@@ -91,6 +92,10 @@ def predict_grammar_fit(nodes, edges) -> dict[str, Any]:
         ts = space[t] if is_ref(t, space) else None
         if ss is None or ts is None:
             miss += 1
+            continue
+        # 0과 빈 목록은 종전처럼 빈 라벨로 문법을 판정한다.
+        if lab and reason == RowError.LABEL:
+            skipped_edges += 1
             continue
         total += 1
         if fits(lab, ss, ts):
@@ -108,12 +113,15 @@ def predict_grammar_fit(nodes, edges) -> dict[str, Any]:
     detail = f"엣지 {total}건 중 grammar 미정합 {viol}건, endpoint 누락 {miss}건"
     if skipped:
         detail += f", 노드 건너뜀 {skipped}건"
+    if skipped_edges:
+        detail += f", 엣지 건너뜀 {skipped_edges}건"
     return {
         "pass": viol == 0 and miss == 0,
         "total_edges": total,
         "violations": viol,
         "missing_endpoint": miss,
         "skipped_nodes": skipped,
+        "skipped_edges": skipped_edges,
         "top_violations": [f"{c}x {ss}→{ts}:{lab}" for (lab, ss, ts), c in bad.most_common(5)],
         "violations_detail": violations_detail,
         "detail": detail,

@@ -86,7 +86,7 @@ def test_an_edge_to_an_ordinary_node_that_left_the_input_goes_with_the_node(load
     assert "gone" not in load.live()["nodes"]
 
 
-@pytest.mark.parametrize("target", ["absent", "", "x\x00y"])
+@pytest.mark.parametrize("target", ["absent", "x\x00y"])
 def test_an_edge_to_a_node_that_is_nowhere_is_skipped(load, target):  # noqa: F811
     assert load.nodes([_node("a1"), _node("a2")]) == (2, 0, 0)
     assert load.edges([_edge("e1", "a1", target), _edge("e2", "a1", "a2")]) == (1, 1, 0)

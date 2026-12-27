@@ -941,6 +941,27 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 재현: `pytest tests/test_load_receipts.py -q`.
 
+#### 쓰기 전 파일 검사 (#1353)
+
+전량과 증분 적재기는 한 번에 한 파일의 모든 조각을 검사한다. 벡터 저장소가 없어 청크를 건너뛸 때도 먼저 검사한다.
+파일을 거부하면 그 파일의 데이터와 감사 행을 쓰지 않는다.
+`PackSchemaError`에 전체 오류 행 수와 처음 다섯 행의 위치와 사유를 담는다.
+예를 들어 `edges.01.jsonl:3 label이 문자열이 아니다`는 둘째 조각에서 빈 줄까지 센 셋째 줄을 가리킨다.
+먼저 적재한 다른 파일의 쓰기는 남는다. 입력을 고쳐 다시 적재한다. 예외가 난 실행은 증분 마감을 하지 않는다.
+
+- 각 줄은 JSON 객체다. 빈 줄은 건너뛴다. 노드와 청크의 `id`, 엣지의 두 끝점 id는 비어 있지 않은 문자열이다.
+- 노드의 공간과 유형은 적재기가 해석할 수 있어야 한다. 노드와 엣지의 `properties`, 청크의 `metadata`는 생략하거나 객체 또는 `null`로 쓴다.
+  이 필드에 빈 목록, 빈 문자열, `0`, `false`를 쓰면 빈 객체로 읽는다.
+- 엣지 라벨은 문자열로 쓴다. 끝점 id가 빠지면 마감이 기존 엣지를 지울 수 있어 파일을 거부한다.
+  두 id를 읽었지만 저장소와 노드 입력에 끝점이 없으면 그 엣지만 `skip`이다. 끝점을 정한 뒤 저장에 실패하면 마감이 그 키를 보존한다.
+- 청크에 `text` 키가 없거나 `metadata`가 잘못되면 파일을 거부한다. `text` 값만 문자열이 아니면 그 행만 `err`로 세고 나머지를 임베딩한다.
+  증분 마감은 그 id의 기존 원문을 남긴다.
+
+`prepared_load`는 원문 id와 임베딩할 글을 읽을 때 함께 검사한다. 준비가 끝까지 읽지 못했거나 조각이 바뀌면 적재기가 다시 검사한다.
+검사부터 적재가 끝날 때까지 파일을 바꾸지 않는다. 입력 파일을 잠그지는 않는다.
+
+`pytest tests/test_load_rows_1353.py -q`로 확인한다.
+
 #### 요약이 알리는 것 (#1168)
 
 쓰지 않은 행과 필드가 있을 때만 줄이 나온다.
@@ -1001,7 +1022,7 @@ JSON 원본, 깊은 원본 메타데이터, 대조군). 실제 PostgreSQL 의 JS
 
 | 이벤트 | 언제 | `details` |
 |---|---|---|
-| `pack_load_start` | 인가와 배치 확인 뒤, 첫 쓰기 전 | `pack_id`, `step`, `load_id` |
+| `pack_load_start` | 인가, 배치 확인과 입력 검사 뒤, 첫 쓰기 전 | `pack_id`, `step`, `load_id` |
 | `pack_load_end` | 함수가 답을 돌려주기 직전 | 위의 셋과 답의 수 |
 
 | `step` | 함수 | 끝난 줄의 수 |
@@ -1501,17 +1522,18 @@ relations:
 
 시험: `pytest tests/test_issue1092_provenance.py -q`.
 
-## 엣지 문법 예측 (#1137)
+## 엣지 문법 예측 (#1137, #1353)
 
-`gates.grammar_fit.predict_grammar_fit(nodes, edges)`는 건너뛴 노드 행 수를 `skipped_nodes`로 돌려준다.
-노드 행은 객체여야 하고 id는 비어 있지 않은 문자열이어야 한다. 이 조건을 어기거나 적재 공간을 정할 때 `TypeError`가 나면 그 행을 뺀다.
+`gates.grammar_fit.predict_grammar_fit(nodes, edges)`는 읽을 수 없는 노드와 엣지의 수를 각각 `skipped_nodes`와 `skipped_edges`로 돌려준다.
+노드의 id나 공간, 유형을 해석할 수 없으면 그 노드를 건너뛴다. 노드와 엣지의 `properties`만 틀렸으면 문법을 검사한다.
+객체가 아닌 엣지와 두 끝점을 찾은 뒤에도 라벨을 문자열로 읽을 수 없는 엣지는 `skipped_edges`로 센다.
+예측은 `0`과 빈 목록을 전처럼 빈 라벨로 판정한다. 적재기는 이 두 라벨을 쓰기 전에 거부한다.
 `space`가 목록이나 객체여도 적재기가 `TextEvidence`를 `evidence`로 재분류하면 그 행을 쓴다.
 `node_type`이 `null`이나 정수이면 공간의 기본 유형을 쓴다. `space`와 `node_type`의 기본값은 각각 `concept`과 `Concept`이다.
 
-건너뛴 수가 0보다 클 때만 `detail`에 덧붙인다. 노드 행을 건너뛴 것만으로는 `pass`가 바뀌지 않는다.
-남은 노드에서 끝점을 찾지 못하거나 끝점 id가 목록이면 그 엣지를 `missing_endpoint`로 센다.
+건너뛴 수가 0보다 클 때만 `detail`에 덧붙인다. 행을 건너뛴 것만으로는 `pass`가 바뀌지 않으므로 두 수도 확인한다.
+끝점 id가 없거나 문자열이 아니거나 남은 노드에서 찾을 수 없으면 `missing_endpoint`로 센다. 라벨보다 끝점을 먼저 확인한다.
 이 엣지는 `total_edges`에서 뺀다. 끝점 누락이나 문법 위반이 하나라도 있으면 `pass`는 거짓이다.
-엣지가 없는 노드의 `node_type`이 목록이면 `check_pack(ev_lt_ok=True)`와 문법 예측을 모두 통과해도 적재기가 멈추므로 `skipped_nodes`도 확인한다.
 
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 
@@ -1556,8 +1578,9 @@ claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
 청크 `document_id`는 종전처럼 `gates.score`만 검사한다. 값이 문자열 resource id가 아니면 위반이다.
 `gates.score`는 숫자가 아닌 `evidence_index`가 섞이면 불연속으로 센다. 목록 같은 문자열 아닌 `source`는 없는 값으로 본다.
 `gates.dangling`은 적재기가 저장하지 않는 최상위 필드가 엣지나 청크 행에 있으면 `ev_lt_ok` 모드에서도 위반으로 답한다(#1168). 필드의 이름과 줄 수를 사유에 적는다.
-엣지 참조 키가 없을 때의 처리는 종전과 같다. `gates.dangling`은 추측 키(`source`/`target`)만 있는 엣지에서 `KeyError`를 낸다.
-`gates.score`는 `from_id`/`to_id`를 정본 키로 복원하고, 두 형식의 키가 모두 없으면 `KeyError`를 낸다.
+두 게이트는 엣지의 `from_id`와 `to_id`도 읽는다. 추측 키인 `source`와 `target`만 있으면 끝점 누락으로 센다.
+노드와 엣지의 `properties`, 엣지 라벨, 청크의 `metadata`와 `text` 오류에는 빈 줄을 뺀 행 번호를 적는다.
+`gates.score`는 참조 무결성에서 감점한다. `ev_lt_ok=True`도 행의 모양은 검사한다.
 
 evidence 노드 쪽 판정은 `gates.dangling` 기본 경로만 한다. 종전 개수 등식이 맡던 판정이기 때문이다.
 evidence 노드는 같은 id의 청크를 가져야 하고, 같은 id의 evidence 행은 내용이 같아도 한 줄만 허용한다.

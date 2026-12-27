@@ -22,6 +22,7 @@ from opencrab.common import ids
 from opencrab.locking import write_lock
 from opencrab.pack import load as pack_load
 from opencrab.pack.ownership import PackNotFoundError
+from opencrab.pack.schema import PackSchemaError
 from tests.test_load_receipts import _open, load  # noqa: F401 -- fixture
 from tests.test_single_incremental_load import OTHER, PACK, _edge, _node, _write_jsonl
 
@@ -240,13 +241,13 @@ def test_an_interrupted_load_leaves_only_the_start(load, monkeypatch, error):  #
     assert [event for event, _ in _load_rows(env, before)] == ["pack_load_start", "pack_load_start", "pack_load_end"]
 
 
-def test_an_input_that_ends_in_the_middle_leaves_only_the_start(load):  # noqa: F811
+def test_an_input_that_ends_in_the_middle_leaves_no_start(load):  # noqa: F811
     env, before = load.env, len(_load_rows(load.env))
     path = load._file([_edge("e1", "a1", "a2")])
     path.write_text(path.read_text(encoding="utf-8") + "{\n", encoding="utf-8")
-    with principal_scope(env.principal), pytest.raises(ValueError):
+    with principal_scope(env.principal), pytest.raises(PackSchemaError, match=r"\.jsonl:2 .*JSON"):
         pack_load.load_edges(PACK, path, env.builder, {})
-    assert [event for event, _ in _load_rows(env, before)] == ["pack_load_start"]
+    assert _load_rows(env, before) == []
 
 
 def _die(paths, single, user_id, nodes):

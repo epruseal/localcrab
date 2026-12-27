@@ -25,6 +25,7 @@ from opencrab.pack.jsonl_io import count_jsonl, seal_jsonl
 from opencrab.pack.load import LoadInput, prepared_load
 from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError, create_pack, get_pack
 from opencrab.pack.prepared_write import PackReplacedError
+from opencrab.pack.schema import PackSchemaError
 from opencrab.stores import _prepared_embeddings as embeddings
 from opencrab.stores.sql_store import shared_write_unit
 from tests._version_env import DIM, PACK
@@ -305,10 +306,11 @@ def test_an_interrupted_direct_load_does_not_charge_the_next_call(world, increme
         seal_jsonl(files[1])
         files[1].write_text("", encoding="utf-8")
     with principal_scope(dep.principal), loads.lock():
-        with pytest.raises(KeyError if step == "nodes" else RuntimeError,
+        with pytest.raises(PackSchemaError if step == "nodes" else RuntimeError,
                            match="id" if step == "nodes" else "완결 표지와 파일이 다르다"):
             loads.plain(PACK, files, incremental, upcoming_source_ids={"c1"})
-        assert dep.vec.get_by_id("c1") is None and dep.graph.get_nodes_by_id("c1")
+        assert dep.vec.get_by_id("c1") is None
+        assert bool(dep.graph.get_nodes_by_id("c1")) == (step == "chunks")
         _fail(loads, lambda *_: True)
         if incremental:
             result = pack_load.load_chunks_incremental(PACK, loads.file([]), dep.vec, dep.docs, {}, sql=dep.sql)
@@ -320,7 +322,8 @@ def test_an_interrupted_direct_load_does_not_charge_the_next_call(world, increme
         assert [end["failed"] for end in ends] == [0]
         assert dep.embedder.calls == []
     _fail(loads, lambda *_: False)
-    assert loads(nodes, [], prepared=True)[0][:5] == (0, 1, 0, 0, 0)
+    expected = (1, 0, 0, 0, 0) if step == "nodes" else (0, 1, 0, 0, 0)
+    assert loads(nodes, [], prepared=True)[0][:5] == expected
     assert "노드 c1" in loads.rows()["vectors"]["c1"][0]
 
 

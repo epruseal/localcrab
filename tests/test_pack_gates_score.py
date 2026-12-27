@@ -134,7 +134,7 @@ class TestRubricSumsToOneHundred:
         ev_iter = iter(ids["evidence"])
         for rid in ids["resource"]:
             for j in range(ev_per_res):
-                chunks.append({"id": next(ev_iter), "document_id": rid, "source": rid,
+                chunks.append({"id": next(ev_iter), "text": "본문", "document_id": rid, "source": rid,
                                 "metadata": {"evidence_index": j + 1}})
         assert len(chunks) == 150
 
@@ -357,7 +357,7 @@ def _fx_balance_over_threshold():
 def _fx_coverage_over_one():
     """소스 6 > 기대 3. `min(1.0, ...)` 이 없으면 s3=40 이 되어 총점이 100 을 넘는다."""
     nodes = _base(resource=3, evidence=6)
-    chunks = [{"id": f"evidence{i}", "document_id": "resource0", "source": f"src{i}",
+    chunks = [{"id": f"evidence{i}", "text": "본문", "document_id": "resource0", "source": f"src{i}",
                "metadata": {"evidence_index": 1}} for i in range(6)]
     return nodes, [], chunks
 
@@ -365,7 +365,7 @@ def _fx_coverage_over_one():
 def _fx_coverage_round_half():
     """cov=7/8 -> 20*0.875 = 17.5. `round` 면 18, `int` 면 17."""
     nodes = _base(resource=8, evidence=8)
-    chunks = [{"id": f"evidence{i}", "document_id": f"resource{i}", "source": f"resource{i}",
+    chunks = [{"id": f"evidence{i}", "text": "본문", "document_id": f"resource{i}", "source": f"resource{i}",
                "metadata": {"evidence_index": 1}} for i in range(7)]
     return nodes, [], chunks
 
@@ -425,28 +425,28 @@ def _fx_dangling_source():
 
 def _fx_chunk_anchor_violations():
     """document_id 가 resource 아님 + id 가 evidence 아님 = 2건."""
-    chunks = [{"id": "notevidence", "document_id": "notaresource", "source": "s",
+    chunks = [{"id": "notevidence", "text": "본문", "document_id": "notaresource", "source": "s",
                "metadata": {"evidence_index": 1}}]
     return _base(), [], chunks
 
 
 def _fx_index_zero_based():
     """0-based 는 불연속으로 잡혀야 한다(1건)."""
-    chunks = [{"id": f"evidence{i}", "document_id": "resource0", "source": "s",
+    chunks = [{"id": f"evidence{i}", "text": "본문", "document_id": "resource0", "source": "s",
                "metadata": {"evidence_index": i}} for i in range(2)]
     return _base(), [], chunks
 
 
 def _fx_index_missing_three():
     """미부여 3건이지만 감점은 **팩당 1건**. 건당이면 s5 가 6 이 된다."""
-    chunks = [{"id": f"evidence{i}", "document_id": "resource0", "source": "s"}
+    chunks = [{"id": f"evidence{i}", "text": "본문", "document_id": "resource0", "source": "s"}
               for i in range(3)]
     return _base(), [], chunks
 
 
 def _fx_index_out_of_order():
     """도착 순서가 뒤집혀도 **집합이 연속이면** 위반이 아니다(`sorted` 가 하는 일)."""
-    chunks = [{"id": f"evidence{i}", "document_id": "resource0", "source": "s",
+    chunks = [{"id": f"evidence{i}", "text": "본문", "document_id": "resource0", "source": "s",
                "metadata": {"evidence_index": 2 - i}} for i in range(2)]
     return _base(), [], chunks
 
@@ -474,7 +474,7 @@ def _fx_six_violations():
 def _fx_one_resource_covered():
     """resource 1개를 청크가 덮음. 기대 소스 하한이 2 면 커버리지가 절반이 된다."""
     nodes = _base(resource=1)
-    chunks = [{"id": "evidence0", "document_id": "resource0", "source": "resource0",
+    chunks = [{"id": "evidence0", "text": "본문", "document_id": "resource0", "source": "resource0",
                "metadata": {"evidence_index": 1}}]
     return nodes, [], chunks
 
@@ -1339,11 +1339,11 @@ class TestBindingCounterexamples716:
         result = grade_pack(_pack(tmp_path, *_reference_case(fault)))
         assert (result["sections"]["integrity"] < 15) is violates
 
-    def test_missing_edge_key_keeps_the_guessed_key_error(self, tmp_path):
-        """엣지 참조 키가 없으면 종전처럼 KeyError다. 추측 키를 조용히 받지 않는 기존 계약이다."""
+    def test_missing_edge_key_counts_as_one_missing_reference(self, tmp_path):
         d = _pack(tmp_path, *_reference_case("edge-missing-ref"))
-        with pytest.raises(KeyError):
-            grade_pack(d)
+        result = grade_pack(d)
+        assert result["sections"]["integrity"] == 12
+        assert any("edge src 미존재" in gap for gap in result["gaps"])
 
     def test_report_keeps_distinct_node_type_values(self, tmp_path):
         """보고서는 JSON 값 1과 "1"을 base처럼 따로 센다."""

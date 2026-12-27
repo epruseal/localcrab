@@ -25,6 +25,7 @@ from opencrab.common.provenance import Coverage
 from opencrab.ontology.claim_status import CLAIM
 from opencrab.pack.gates.chunk_bindings import (
     blank_unusable_spaces,
+    check_rows,
     chunk_binding_violations,
     count_distinct_ids,
     is_hashable,
@@ -63,12 +64,14 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     """
     d = Path(pack_dir)
 
-    def load(name):
-        return list(iter_jsonl(d / name, missing_ok=True))  # shard-aware
+    extra: list[str] = []
 
-    nodes = load("nodes.jsonl")
-    edges = load("edges.jsonl")
-    chunks = load("chunks.jsonl")
+    def load(kind):
+        return list(check_rows(kind, iter_jsonl(d / f"{kind}s.jsonl", missing_ok=True), extra))
+
+    nodes = load("node")
+    edges = load("edge")
+    chunks = load("chunk")
     if not nodes:
         return None
     # counts와 규모 항목은 base처럼 입력 행 수를 쓴다. 아래에서 떼어 내는 행도 센다.
@@ -190,10 +193,10 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
     details = unusable_nodes + unusable_spaces + unusable_edges + unusable_chunks + node_type_violations(object_nodes)
     viol = len(details)
     for e in edges:
-        if not is_ref(e["source_id"], nid):
+        if not is_ref(e.get("source_id"), nid):
             viol += 1
             details.append(f"edge src 미존재 {str(e.get('id'))[:8]}")
-        if not is_ref(e["target_id"], nid):
+        if not is_ref(e.get("target_id"), nid):
             viol += 1
             details.append(f"edge tgt 미존재 {str(e.get('id'))[:8]}")
     for c in chunks:
@@ -253,6 +256,8 @@ def grade_pack(pack_dir: Path | str, expected_sources: int | None = None) -> dic
         for k in n:
             if k not in struct_keys:
                 stray_keys[k] += 1
+    details.extend(extra)
+    viol += len(extra)
     s5 = max(0, 15 - viol * 3)
     # 감점하지 않고 경고만 한다. 감점하면 -3이 pack_gate의 SCORE_THRESHOLD(90)를 넘겨
     # 통과하던 팩 일부를 신규 FAIL로 만들고, gate_check_packs가 그 팩들을 적재 대상에서
