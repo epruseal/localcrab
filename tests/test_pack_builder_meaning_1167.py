@@ -38,13 +38,14 @@ def _saved(pack, capsys) -> str:
 
 @pytest.mark.parametrize("label", ["contradicts", "CONTRADICTS", "Contradicts"])
 @pytest.mark.parametrize("target", ["e", "d"])
-def test_a_contradiction_is_stored_as_one(load, pack, label, target):  # noqa: F811
+@pytest.mark.parametrize("source", ["c", "p"])
+def test_a_contradiction_is_stored_as_one(load, pack, label, target, source):  # noqa: F811
     pack.ev("e", "d", "근거", "본문")
-    pack.edge("c", target, label)
+    pack.edge(source, target, label)
     pack.validate(strict=True)
-    assert _written(pack) == {("e", "contradicts", "c")}
+    assert _written(pack) == {("e", "contradicts", source)}
     assert load.nodes(pack.nodes) == (6, 0, 0) and load.edges(pack.edges) == (2, 0, 0)
-    assert {key for key in _stored(load) if "c" in key} == {("e", "contradicts", "c")}
+    assert {key for key in _stored(load) if source in key} == {("e", "contradicts", source)}
 
 
 @pytest.mark.parametrize("label", ["EVIDENCED_BY", "supports", "cites", "SUPPORTED_BY", "AUTHORED", "COMPLIES_WITH"])
@@ -66,6 +67,7 @@ def test_a_contradiction_without_evidence_is_dropped_with_the_pair_of_the_caller
 
 # 정책이 자료를 가리키는 라벨과, 근거가 있을 때와 없을 때 파일에 적히는 관계.
 POLICY = {
+    "contradicts": (("e", "contradicts", "p"), None),
     "classifies": (("p", "classifies", "d"), ("p", "classifies", "d")),
     "restricts": (("p", "restricts", "d"), ("p", "restricts", "d")),
     "PROTECTS": (("p", "protects", "d"), ("p", "protects", "d")),
@@ -122,6 +124,26 @@ def test_two_moved_edges_with_one_target_become_one(pack):
     pack.ev("e", "d", "근거", "본문")
     pack.validate()
     assert [(e["label"], e["target_id"]) for e in pack.edges] == [("cites", "e"), ("constrains", "l"), ("contains", "e")]
+    assert not pack._eskip
+
+
+@pytest.mark.parametrize("source", ["p", "c"])
+def test_contradiction_can_name_evidence_before_node_registration(pack, source):
+    pack.edge(source, "e", "contradicts")
+    pack.node("e", "근거", "Evidence", "evidence")
+    assert _written(pack) == {("e", "contradicts", source)}
+
+
+@pytest.mark.parametrize("source", ["p", "c"])
+def test_late_contradictions_keep_only_the_first_call(pack, source):
+    """같은 반박을 근거와 자료에 각각 적어도 첫 호출의 속성만 남는다."""
+    pack.edge(source, "e", "CONTRADICTS", {"note": "첫째"})
+    pack.edge(source, "d", "contradicts", {"note": "둘째"})
+    pack.ev("e", "d", "근거", "본문")
+    pack.validate(strict=True)
+    [edge] = [e for e in pack.edges if e["label"] != "contains"]
+    assert (edge["source_id"], edge["label"], edge["target_id"]) == ("e", "contradicts", source)
+    assert edge["properties"] == {"note": "첫째", "source_label": "CONTRADICTS"}
     assert not pack._eskip
 
 

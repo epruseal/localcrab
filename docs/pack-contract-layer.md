@@ -60,6 +60,10 @@ This table excludes JSONL readers, test fixtures, logs, and writers for non-JSON
 
 교차 참조는 0건이다 — 통합하지 않는다.
 
+`cloud.build_zip`은 입력 엣지의 최상위 필드 중 버린 필드의 이름과 건수를 표준 출력에 적는다(#1192).
+끝점이 없어 건너뛴 행도 검사한다. `from`, `source`, `to`, `target`은 선택한 끝점과 값이 다를 때만 알린다.
+`confidence` 같은 속성을 남기려면 `properties`에 넣는다. 알림은 ZIP과 반환하는 manifest에 넣지 않는다.
+
 ## 패키지 경계
 
 이 계층은 호출자(어느 리포에서 이 패키지를 쓰든)의 저장 디렉터리 레이아웃이나 보유한 팩 목록을 모른다. 파일 경로는 항상 호출자가 인자로 넘긴다. `opencrab/pack/__init__.py`는 이 원칙에 따라 가벼운 모듈(`assembler`, `cloud`, `neo4j_export`)만 재노출하고, 스토어·임베딩 의존이 무거운 `load`/`gates`는 최상위로 끌어오지 않는다 — 필요한 쪽이 하위 모듈을 직접 import한다.
@@ -1312,6 +1316,14 @@ relations:
 - 지금 선언은 넷이다. `Claim`은 들어오는 `supports`, `Policy`는 나가는 `cites`나 `supports`, `Outcome`과 `Lever`는 나가는 `evidenced_by`가 `evidence`와 하나 이상 있어야 한다. 모두 경고다.
 
 세는 규칙은 하나다(`opencrab.pack.gates.relations.RequirementCount`). 서로 다른 엣지를 세고, 엣지와 양 끝 노드가 같은 팩일 때만 센다. 개정본 노드(예약 id)와 앵커(id가 `dataset:`으로 시작하는 `Dataset`)는 세지 않고 판정하지도 않는다.
+
+적재 전 관계 검사는 노드 id마다 첫 행만 본다(#1192). 첫 행이 거부되면 같은 id의 뒤 행과 그 id에 닿는 엣지도 세지 않는다.
+`grade_pack`의 입력 행 수와 추적성 분모는 그대로다.
+
+`Pack.edge`로 주장이나 정책에서 근거를 향해 `contradicts`를 적으면 빌더가 방향을 뒤집는다.
+자료를 가리키면 그 자료의 첫 근거를 쓴다. 근거가 없으면 엣지를 빼고 `save()`가 알린다.
+`ev()`를 나중에 불러도 `validate()`와 `save()`가 방향을 맞춘다. 직접 가리킨 근거는 `node()`로 등록해도 된다.
+반박은 `Claim`과 `Policy`의 기본 근거 요구를 채우지 않는다.
 
 | 읽는 곳 | 보는 것 |
 |---|---|
