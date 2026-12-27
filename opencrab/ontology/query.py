@@ -778,41 +778,43 @@ def _held_ids(item: dict[str, Any]) -> set[str]:
     return {node_id for each in _held(item) if (node_id := each.get("node_id"))}
 
 
+def _pack_and_id(item: dict[str, Any]) -> tuple[str | None, Any]:
+    """A source row can name a node of another pack, so an id alone does not tell whose text a result shows."""
+    return scope_pack_id(item), item.get("node_id")
+
+
 def _fold_session_texts(items: list[dict[str, Any]], texts: dict[str, str]) -> list[dict[str, Any]]:
     """Give one place to each text that took the place of a session record (#1321).
 
-    ``texts`` names the text of a record that another place already holds. The two join in the earlier
-    place, and the later one goes away. Then a place that shows the text of a record folds with the
-    places that have the same bodies.
+    ``texts`` names the text of a record that another place already holds, in the pack of the record. The two
+    join in the earlier place, and the later one goes away. Then a place that shows the text of a record folds
+    with the places that have the same bodies. Only the number of places goes down: each result stays, as a
+    member or a version, and the edge of the record goes to its text and to no other result of the place.
     """
     if not texts and not any(_RECORD in item for item in items):
         return items
-    at = {node_id: i for i, item in enumerate(items) for node_id in _held_ids(item)}
+    at = {_pack_and_id(each): i for i, item in enumerate(items) for each in _held(item)}
     places = list(items)
     gone: set[int] = set()
     for i, record in enumerate(items):
         if (text_id := texts.get(record.get("node_id", ""))) is None:
             continue
-        home = at[text_id]
+        home = at[scope_pack_id(record), text_id]
         held, first = places[home], min(i, home)
-        context = record.get("graph_context")
-        # A version of the session shows its own id only, so the place itself gets the record.
-        group = [
-            {**text, _RECORD: record, "graph_context": text.get("graph_context") or context}
-            if text.get("node_id") == text_id else text for text in (held, *held.get(_FOLDED_MEMBERS, ()))
-        ]
-        if not any(text.get(_RECORD) is record for text in group):
-            group[0] = {**held, _RECORD: record, "graph_context": held.get("graph_context") or context}
+        group = [held, *held.get(_FOLDED_MEMBERS, ())]
+        # A version shows its own id only, so the version that stands for the place gets the record.
+        n = next((n for n, text in enumerate(group) if text.get("node_id") == text_id), 0)
+        context = record.get("graph_context") or group[n].get("graph_context")
+        group[n] = {**group[n], _RECORD: record, "graph_context": context}
         joined = {
             **group[0], _FOLDED_MEMBERS: group[1:],
             _FOLDED_VERSIONS: [*held.get(_FOLDED_VERSIONS, ()), record, *record.get(_FOLDED_VERSIONS, ())],
         }
         if i < home:
             joined |= {key: value for key, value in record.items() if key in _PLACE_KEYS and key != _FOLDED_MEMBERS}
-            joined["graph_context"] = context or joined.get("graph_context")
         places[first] = joined
         gone.add(max(i, home))
-        at = {node_id: first if place in (i, home) else place for node_id, place in at.items()}
+        at = {key: first if place in (i, home) else place for key, place in at.items()}
     items = [item for place, item in enumerate(places) if place not in gone]
     out: list[dict[str, Any]] = []
     homes: dict[frozenset[str], int] = {}
@@ -2173,7 +2175,10 @@ class HybridQuery:
             if ranked is None:
                 return None
             relevance = [item[_RELEVANCE] for item in ranked if item.get(_RELEVANCE) is not None]
-            merged = ranked[:limit]
+            # A record can stay beside a text that it could not join. The new order can leave that text outside
+            # the answer, and then the text takes the place of the record. The model read the record there.
+            merged = self._with_session_texts(
+                replace(found, items=ranked), limit, read_shown, source_rows, proof_packs, spaces)
         links = self._result_links(merged, pack_ids, spaces, warnings)
 
         def to_result(item: dict[str, Any], most: float = math.inf) -> QueryResult:
@@ -2363,7 +2368,9 @@ class HybridQuery:
             if isinstance(node_id, str) and node_id and not is_revision(node_id):
                 ranks.setdefault(node_id, len(ranks))
         for text_id, record in records.items():
-            ranks[record["node_id"]] = ranks[text_id]
+            # An id with the prefix of a revision has no rank and no edge here.
+            if text_id in ranks:
+                ranks[record["node_id"]] = ranks[text_id]
         if len(ranks) < 2 or not self._graph.available:
             return {}
         try:
@@ -2512,9 +2519,9 @@ class HybridQuery:
         shown = found.items[:limit]
         taken = {node_id for item in shown for node_id in _held_ids(item)}
         # The places that can take a record: a value that a caller wrote under the name of the fold stays.
-        open_ids = {
-            node_id for item in found.items[:max(limit, width)]
-            if _FOLD_METADATA_KEY not in (item.get("metadata") or {}) for node_id in _held_ids(item)
+        open_places = {
+            _pack_and_id(each) for item in found.items[:max(limit, width)]
+            if _FOLD_METADATA_KEY not in (item.get("metadata") or {}) for each in _held(item)
         }
         texts: dict[str, str] = {}
 
@@ -2578,18 +2585,13 @@ class HybridQuery:
             if text is None:
                 text_id = derive_text_id(record_id)
                 if (
-                    text_id not in open_ids or item.get(_FOLDED_MEMBERS)
+                    (pack_id, text_id) not in open_places or item.get(_FOLDED_MEMBERS)
                     or _FOLD_METADATA_KEY in (item.get("metadata") or {}) or not text_node(text_id, record_id, pack_id)
                 ):
                     return item
-            elif _FOLD_METADATA_KEY in (text.get("metadata") or {}):
-                return item
-            else:
-                text_id = text["node_id"]
-            if record_id in found.arrivals:
-                found.arrivals[text_id] = _join_arrivals(found.arrivals[record_id], found.arrivals.get(text_id, []))
-            if text is None:
                 texts[record_id] = text_id
+                return item
+            if _FOLD_METADATA_KEY in (text.get("metadata") or {}):
                 return item
             return {
                 **text,
@@ -2605,7 +2607,12 @@ class HybridQuery:
             rest = [item for item in rest if moved.isdisjoint(_held_ids(item))]
             taken |= moved.union(*map(_held_ids, rest))
             out += [with_text(item) for item in rest]
-        return _fold_session_texts(out, texts)
+        out = _fold_session_texts(out, texts)
+        for text in (each for item in out for each in (item, *(item.get(_FOLDED_MEMBERS) or ()))):
+            if (record_id := text.get(_RECORD, {}).get("node_id")) in found.arrivals:
+                text_id = text["node_id"]
+                found.arrivals[text_id] = _join_arrivals(found.arrivals[record_id], found.arrivals.get(text_id, []))
+        return out
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
         """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""

@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from opencrab.ontology import query as query_module
 from opencrab.ontology.query import HybridQuery, _fold_session_texts, _Found, _SourceRows
 from opencrab.ontology.result_text import ResultParts
 from opencrab.services import result_caps
@@ -445,8 +447,8 @@ def test_a_record_and_its_text_take_the_earlier_place(env, held, record_first): 
     texts = [shown[0], *shown[0]["_folded_members"]]
     assert [t["node_id"] for t in texts if (t.get("_session_record") or {}).get("node_id") == "s1"] == [
         "s1#text" if held != "version" else head]
-    if record_first or held != "member":
-        assert shown[0]["graph_context"] == edge
+    # 기록의 엣지는 그 본문의 것이다. 자리를 대표하는 다른 결과는 그 엣지를 얻지 않는다.
+    assert [t["node_id"] for t in texts if t.get("graph_context") == edge] == ["s1#text" if held != "version" else head]
 
 
 def test_a_node_with_the_id_of_the_text_but_another_source_does_not_take_the_record(env):  # noqa: F811
@@ -503,10 +505,88 @@ def test_record_of_a_folded_text_keeps_its_arrivals(env):  # noqa: F811
     _save(env, "s1", "본문")
     edge = {"anchor_id": "anchor"}
     record = {"node_id": "s1", "metadata": {"pack_id": PACK}, "graph_context": edge}
-    member = {"node_id": "s1#text", "_fold_session": (PACK, "s1"), "_fold_bodies": frozenset({"본문"})}
-    home = {"node_id": "other", "_fold_bodies": member["_fold_bodies"], "_folded_members": [member]}
+    member = {"node_id": "s1#text", "metadata": {"pack_id": PACK}, "_fold_session": (PACK, "s1"), "_fold_bodies": frozenset({"본문"})}
+    home = {"node_id": "other", "metadata": {"pack_id": PACK}, "_fold_bodies": member["_fold_bodies"], "_folded_members": [member]}
     found = _Found([home, record], [], parts={"s1": ResultParts(from_node=True)}, arrivals={"s1": [edge]})
     [shown] = env.hybrid._with_session_texts(
         found, 2, lambda key: env.graph.get_node_by_id_scoped(key, [PACK]), _SourceRows(env.docs), {PACK}, None)
     assert shown["_folded_members"][0]["graph_context"] == edge
     assert found.arrivals["s1#text"] == [edge]
+
+
+def _edge_of(key):
+    return {"anchor_id": "z", "relation_type": "found", "edge_endpoints": {"from_id": key, "to_id": "z"}}
+
+
+def _answer(items, limit=10, scores=None):
+    """손으로 만든 창의 답. ``s1``과 ``vrev:s1``은 PACK에 있는 기록이고 본문과 뒤의 판이 있다."""
+    nodes = {"plain": {"node_type": "TextUnit", "text": "다른 글"}}
+    for key in ("s1", "vrev:s1"):
+        nodes[key] = {"node_type": "LogEntry", "title": f"제목 {key}"}
+        for text in (f"{key}#text", f"{key}#text-0123456789abcdef"):
+            nodes[text] = {"node_type": "TextUnit", "source_id": key, "text": f"글 {text}"}
+    for key, node in nodes.items():
+        node |= {"node_id": key, "space": "evidence", "pack_id": PACK}
+    graph = SimpleNamespace(available=True, edges_among_scoped=lambda *_a: [])
+    held = [each for item in items for each in query_module._held(item)]
+    # 다른 팩의 원문은 같은 node_id를 가리킬 수 있다.
+    foreign = {each["node_id"] for each in held if each["metadata"]["pack_id"] == OTHER}
+    parts = {key: ResultParts(bodies=[("다른 팩의 글", None)]) if key in foreign else ResultParts(from_node=True)
+             for key in {*nodes, *(each["node_id"] for each in held)}}
+    arrivals = {each["node_id"]: [{"relation": each["node_id"]}] for each in held}
+    return HybridQuery(None, graph, reference_warning=False)._shown(
+        _Found(items, [], parts=parts, arrivals=arrivals), question="물음", pack_ids=[PACK, OTHER], spaces=None, limit=limit,
+        version=None, canonical_ids=True, source_rows=_SourceRows(None), proof_packs={PACK, OTHER}, read_shown=nodes.get,
+        model=SimpleNamespace(scores=lambda _q, texts: scores[:len(texts)]) if scores else None).results
+
+
+def _shown_of(results):
+    """답에 나온 id, 결과마다의 엣지, 도착 경로."""
+    each = [one for result in results for one in (result, *result.folded_members)]
+    versions = [v["node_id"] for one in each for v in one.metadata.get("folded_duplicates", {}).get("versions", [])]
+    return (
+        sorted([one.node_id for one in each] + versions),
+        sorted(one.graph_context["edge_endpoints"]["from_id"] for one in each if one.graph_context),
+        {a["relation"] for one in each for a in one.arrivals or ()},
+    )
+
+
+WINDOWS = {
+    "its text": (1, lambda: [_item("s1", graph_context=_edge_of("s1")), _item("s1#text")]),
+    "a source of another pack": (2, lambda: [_item("s1"), {**_item("s1#text"), "metadata": {"pack_id": OTHER}}]),
+    "a version": (1, lambda: [
+        _item("s1#text-0123456789abcdef", _folded_versions=[_item("s1#text")]), _item("s1", graph_context=_edge_of("s1"))]),
+    "a member": (1, lambda: [
+        _item("s1", graph_context=_edge_of("s1")),
+        _item("copy", _folded_members=[_item("s1#text")], graph_context=_edge_of("copy"))]),
+    "the prefix of a revision": (1, lambda: [_item("vrev:s1"), _item("vrev:s1#text")]),
+}
+
+
+@pytest.mark.parametrize("name", WINDOWS)
+def test_joining_lowers_only_the_number_of_places(monkeypatch, name):
+    """합치기 앞뒤에서 답에 나오는 결과, 엣지, 도착 경로가 같다. 다른 팩의 원문은 기록과 한 자리에 들지 않는다."""
+    places, items = WINDOWS[name]
+    joined = _answer(items())
+    monkeypatch.setattr(query_module, "_fold_session_texts", lambda items, _texts: items)
+    apart = _answer(items())
+    assert (len(joined), len(apart)) == (places, 2)
+    assert _shown_of(joined) == _shown_of(apart)
+    if name == "a member":  # 엣지는 제 결과에 남는다.
+        [member] = joined[0].folded_members
+        assert [r.graph_context["edge_endpoints"]["from_id"] for r in (joined[0], member)] == ["copy", "s1"]
+
+
+def test_a_record_alone_with_the_prefix_of_a_revision_shows_its_text():
+    """판본이 아닌 행도 그런 id를 쓸 수 있다. 결과 사이의 엣지를 찾다가 멈추지 않는다."""
+    assert [r.node_id for r in _answer([_item("vrev:s1")])] == ["vrev:s1#text"]
+
+
+def test_the_model_leaves_no_title_when_the_text_falls_out_of_the_answer():
+    """호출자가 쓴 값이 있는 본문의 자리는 기록을 받지 않는다. 모델이 그 본문을 답 밖으로 보내면 기록이 본문을 보인다."""
+    text = _item("s1#text")
+    text["metadata"]["folded_duplicates"] = "mine"
+    items = [_item("plain", score=0.9), text, _item("s1", score=0.1)]
+    shown = _answer(items, 2, [1.0, 0.0, 2.0])
+    assert sorted(r.node_id for r in shown) == ["plain", "s1#text"]
+    assert "글 s1#text" in next(r for r in shown if r.node_id == "s1#text").text
