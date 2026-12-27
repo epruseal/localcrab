@@ -342,7 +342,9 @@ def _change(sql, pack, user, tag, inc, status):
     args = dict(p=pack, u=user, tag=tag, status=status)
     ok = ownership._guarded_pack_change(sql, pack, statement, args, incarnation=inc)
     if ok is None:
-        with sql._engine.begin() as conn:
+        from opencrab.stores._pg_data_dir import pack_write
+
+        with pack_write(sql._engine) as conn:
             ok = conn.execute(text(statement), args).rowcount == 1
     return ok
 

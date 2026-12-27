@@ -802,6 +802,30 @@ def test_new_installation(tmp_path, monkeypatch, layout):
 
 
 @needs_pg
+def test_change_checks_data_directory(tmp_path, monkeypatch):
+    """대조 직후 데이터 폴더의 결속을 잃으면 공개와 정리를 모두 멈춘다."""
+    from opencrab.stores import _pg_data_dir
+
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path, monkeypatch, "pg") as e:
+        _parts(e, path)
+        verify = importer._verify
+
+        def mismatch(conn, names):
+            raise _pg_data_dir.DataDirMismatchError
+
+        def lose_binding(*args):
+            verify(*args)
+            monkeypatch.setattr(_pg_data_dir, "_compare", mismatch)
+
+        monkeypatch.setattr(importer, "_verify", lose_binding)
+        result = importer.import_pack(e.cfg, path, "copy", new_ids=True, apply=True)
+        assert result["status"] == "creating"
+        assert result["detail"] == result["cleanup_error"] == "DataDirMismatchError"
+        assert ownership.get_pack(e.sql, "copy")["status"] == "creating"
+
+
+@needs_pg
 def test_new_installation_pg(tmp_path, monkeypatch):
     """확인과 쓰기가 같은 스키마의 표를 본다. 긴 제목은 확인에서 거부한다."""
     path = tmp_path / "pack.zip"
