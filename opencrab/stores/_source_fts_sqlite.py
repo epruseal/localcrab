@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import re
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -312,8 +313,14 @@ def pending(conn: sqlite3.Connection) -> int:
     return conn.execute("SELECT count(*) " + _STALE, (WORD_SEPARATOR,)).fetchone()[0]
 
 
-def refresh_batches(snapshot: Callable[[], contextlib.AbstractContextManager[sqlite3.Connection]]) -> Iterator[list[int]]:
-    """Scan by rowid outside write.lock. Close each snapshot before the write."""
+def refresh_batches(
+    snapshot: Callable[[], contextlib.AbstractContextManager[sqlite3.Connection]], pause: float,
+) -> Iterator[list[int]]:
+    """Scan by rowid outside write.lock. Close each snapshot before the write.
+
+    Rest for ``pause`` seconds after the write of a full batch. A writer that waits tries again each 0.1 s, so a
+    shorter rest gives it no turn.
+    """
     with snapshot() as conn:
         first, last = conn.execute(
             f"SELECT (SELECT min(id) FROM {CONTENT}), (SELECT max(id) FROM {CONTENT})"
@@ -324,9 +331,11 @@ def refresh_batches(snapshot: Callable[[], contextlib.AbstractContextManager[sql
                 f"SELECT c.id {_STALE} AND c.id BETWEEN ? AND ? ORDER BY c.id LIMIT ?",
                 (WORD_SEPARATOR, first, last, REFRESH_BATCH),
             )]
-        if not ids:
+        if ids:
+            yield ids
+        if len(ids) < REFRESH_BATCH:
             return
-        yield ids
+        time.sleep(pause)
         first = ids[-1] + 1
 
 

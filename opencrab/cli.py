@@ -2736,11 +2736,14 @@ def packs_source_fts_orphans(apply_changes: bool) -> None:
 def packs_source_fts_refresh(apply_changes: bool) -> None:
     """Count SQLite source index rows that still join words at U+318D.
 
-    With --apply, release write.lock after each batch. Run again after an interruption.
+    With --apply, release write.lock after each batch and rest, so other writers get it. Run again after an
+    interruption. A failed run also gives the count of the refreshed rows.
     Exit 1 on refusal or write failure. Exit 3 for an unavailable index or a failed final check.
     """
     from opencrab.config import get_settings
     from opencrab.locking import close_quietly, write_lock
+    from opencrab.observability.db_errors import log_safe_text
+    from opencrab.pack.audit_prune import PAUSE
     from opencrab.stores import _source_fts_sqlite as sfts
     from opencrab.stores._single_file import reject_single_root
     from opencrab.stores.factory import make_doc_store
@@ -2763,7 +2766,7 @@ def packs_source_fts_refresh(apply_changes: bool) -> None:
                     click.echo(json.dumps({"dry_run": True, "pending": sfts.pending(conn)}))
                     return
             docs = None
-            for ids in sfts.refresh_batches(snapshot):
+            for ids in sfts.refresh_batches(snapshot, PAUSE):
                 with write_lock(cfg.local_data_dir, purpose="packs source-fts-refresh"):
                     if shared is None:
                         reject_single_root(cfg.local_data_dir)
@@ -2775,8 +2778,9 @@ def packs_source_fts_refresh(apply_changes: bool) -> None:
                             click.echo(json.dumps({"dry_run": False, "error": "source FTS unavailable"}))
                             raise SystemExit(3)
                     refreshed += docs.refresh_source_fts(ids)
-        except Exception as exc:
-            err_console.print(_console_error_text(exc, "red"))
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 -- the earlier batches are committed
+            failure = {"error": log_safe_text(exc) or type(exc).__name__}
+            click.echo(json.dumps({"dry_run": not apply_changes, **({"refreshed": refreshed} if apply_changes else {}), **failure}))
             raise SystemExit(1) from exc
 
         out: dict[str, Any] = {"dry_run": False, "refreshed": refreshed, "after": {}}

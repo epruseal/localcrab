@@ -454,7 +454,10 @@ def _renumber(conn):
 
 @pytest.mark.parametrize("text", ["alpha word3", "!!!"], ids=["words", "no-token"])
 def test_product_writes_of_the_index_alone_are_seen(store, path, text):
-    """원문을 쓰지 않고 FTS 표만 고치는 제품 경로는 고아 행 정리와 빈 색인 채우기 둘이다. 둘 다 행 수를 바꾼다."""
+    """원문을 쓰지 않고 FTS 표만 고치면서 기록도 남기지 않는 제품 경로는 고아 행 정리와 빈 색인 채우기 둘이다.
+
+    둘 다 행 수를 바꾼다. 색인 갱신(#1367)은 기록을 남기므로 ``test_issue1367_source_fts.py``가 본다.
+    """
     _fill(store, 10)
     for i in range(3):
         store.upsert_source(f"q{i}", text, {"pack_id": "q"})

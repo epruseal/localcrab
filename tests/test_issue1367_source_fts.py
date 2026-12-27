@@ -17,6 +17,7 @@ from opencrab.ontology import article_refs
 from opencrab.ontology.query import HybridQuery, _source_provenance
 from opencrab.ontology.reranker import Reranker
 from opencrab.ontology.text_cues import SURE_NAMES, question_words
+from opencrab.pack.audit_prune import PAUSE
 from opencrab.stores import _fts_rowid_guard as guard
 from opencrab.stores import _source_change_log as changes
 from opencrab.stores import _source_fts_rank as rank
@@ -51,7 +52,7 @@ def _cli(*, apply=False, code=0):
     result = CliRunner().invoke(main, args)
     assert result.exit_code == code, (result.output, result.exception)
     assert result.exception is None or isinstance(result.exception, SystemExit)
-    return json.loads(result.stdout) if code != 1 else {}
+    return json.loads(result.stdout)
 
 
 def _indexed(conn, sid="law"):
@@ -231,7 +232,7 @@ def test_single_protected_writes_and_refresh(single):
         assert vectors and vec.export_pack_vectors(pack) == vectors
         _old(docs._conn)
         with patch.object(sfts, "insert_protected", side_effect=RuntimeError("중단")):
-            _cli(apply=True, code=1)
+            assert _cli(apply=True, code=1) == {"dry_run": False, "refreshed": 0, "error": "중단"}
         assert _indexed(docs._conn) == TEXT
         docs._conn.execute("INSERT INTO doc_sources_fts VALUES ('law', ?)", (INDEXED,))
         docs._conn.commit()
@@ -322,8 +323,22 @@ def test_refresh_stops_when_the_folder_becomes_a_single_root(store, tmp_path, mo
         store.upsert_source(sid, TEXT, {"pack_id": "p"})
         _old(store._conn, sid)
     with _before_the_lock(lambda: None, (tmp_path / "ledger.json").touch):
-        _cli(apply=True, code=1)
+        assert _cli(apply=True, code=1)["refreshed"] == 1
     assert [_indexed(store._conn, sid) for sid in "ab"] == [INDEXED, TEXT]
+
+
+@pytest.mark.parametrize("rows,rests", [(4, 2), (5, 2), (1, 0)])
+def test_other_writers_get_the_lock_between_the_batches(store, monkeypatch, rows, rests):
+    """기다리는 쓰기는 0.1초마다 다시 시도한다. 그보다 오래, 잠금 밖에서 쉬어야 차례가 온다."""
+    monkeypatch.setattr(sfts, "REFRESH_BATCH", 2)
+    for i in range(rows):
+        store.upsert_source(f"r{i}", TEXT, {"pack_id": "p"})
+        _old(store._conn, f"r{i}")
+    rested = []
+    with patch.object(sfts.time, "sleep", lambda seconds: rested.append((seconds, locking.held_write_lock_dir()))):
+        assert _cli(apply=True)["refreshed"] == rows
+    assert [row for row in rested if row[0] == PAUSE] == [(PAUSE, None)] * rests
+    assert PAUSE > locking.LOCK_POLL_SECONDS
 
 
 def test_opening_without_create_does_not_make_a_file(tmp_path):
@@ -332,7 +347,8 @@ def test_opening_without_create_does_not_make_a_file(tmp_path):
     assert not any(tmp_path.iterdir())
 
 
-def test_refresh_commits_batches_and_rechecks_after_lock(store, monkeypatch):
+@pytest.mark.parametrize("error", [sqlite3.OperationalError("중단"), KeyboardInterrupt()])
+def test_refresh_commits_batches_and_rechecks_after_lock(store, monkeypatch, error):
     """첫 묶음은 남는다. 사이에 다른 쓰기가 고친 행은 다시 쓰지 않는다."""
     monkeypatch.setattr(sfts, "REFRESH_BATCH", 1)
     for sid in ("a", "b", "c"):
@@ -359,12 +375,13 @@ def test_refresh_commits_batches_and_rechecks_after_lock(store, monkeypatch):
         assert conn.in_transaction and locking.held_write_lock_dir()
         n = original(conn, ids, **kwargs)
         if calls > 1 and n:
-            raise sqlite3.OperationalError("중단")
+            raise error
         return n
 
     original = sfts.refresh_batch
     with patch.object(locking, "write_lock", between), patch.object(sfts, "refresh_batch", fail):
-        _cli(apply=True, code=1)
+        out = _cli(apply=True, code=1)
+    assert out == {"dry_run": False, "refreshed": 1, "error": str(error) or "KeyboardInterrupt"}
     assert [_indexed(store._conn, sid) for sid in "abc"] == [INDEXED, "다시 쓴 글", TEXT]
     assert changes.position(store._conn).seq == seq + 2
     assert _cli()["pending"] == _cli(apply=True)["refreshed"] == 1
