@@ -966,7 +966,6 @@ def test_schema_and_title_pg(tmp_path, monkeypatch):
         with pytest.raises(AdminError, match="title_too_long"):
             importer.import_pack(e.cfg, path, "copy", new_ids=True)
         _zip(path, parts)
-        table = e.cfg.embed_collection
         e.cfg.embed_collection = other = "t1396_" + e._pg.schema
         e._pg.q(f"CREATE TABLE public.{other} (node_id TEXT, pack_id TEXT)")
         try:
