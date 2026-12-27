@@ -2232,3 +2232,16 @@ def test_clean_deployment_never_takes_the_retry_path(caplog):
             call(store)
     warnings = [r for r in caplog.records if "retrying once via json_get_safe" in r.message]
     assert warnings == [], f"clean deployment must never take the retry path: {warnings}"
+
+
+def test_unscoped_relation_distinguishes_missing_and_corrupt_anchor():
+    """기준 노드가 없을 때만 손상 검사에서 그 노드를 뺀다."""
+    store = _SqliteGraphStoreDouble()
+    for key in ("a", "b"):
+        store.upsert_node("Item", key, {"name": key})
+    store.upsert_edge("Item", "a", "cites", "Item", "b", {})
+    store._exec_write("UPDATE graph_nodes SET properties='null' WHERE node_id='a'", {})
+    assert store.find_by_relations("a", ["cites"]) == []
+    store._exec_write("DELETE FROM graph_nodes WHERE node_id='a'", {})
+    rows = store.find_by_relations("a", ["cites"])
+    assert [row["properties"]["name"] for row in rows] == ["b"]

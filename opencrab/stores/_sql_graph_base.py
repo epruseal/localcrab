@@ -4475,7 +4475,9 @@ class _SqlGraphStoreBase(abc.ABC):
                 parts.append(
                     f"SELECT * FROM (SELECT {i} AS branch, e.{other}_id AS other_id, e.{other}_type AS other_type,"
                     f" e.{own}_type AS own_type, other.space_id AS other_space, other.properties AS other_props,"
-                    f" e.properties AS edge_props, anchor.properties AS anchor_props FROM {edges} e"
+                    " e.properties AS edge_props,"
+                    " CASE WHEN anchor.node_id IS NULL THEN '{}' ELSE anchor.properties END AS anchor_props"
+                    f" FROM {edges} e"
                     f" {anchor_join} {nodes} anchor ON anchor.node_type=e.{own}_type AND anchor.node_id=e.{own}_id"
                     f" JOIN {nodes} other ON other.node_type=e.{other}_type AND other.node_id=e.{other}_id"
                     f" WHERE e.{own}_id=:nid AND e.relation=:rel{i} AND {not_content_sql(f'e.{other}_id')}{scope}"
