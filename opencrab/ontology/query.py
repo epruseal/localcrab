@@ -1488,7 +1488,7 @@ class HybridQuery:
         if result is None:
             return None
         hits, warnings = result
-        for hit in hits:
+        for hit in (*hits, *getattr(hits, "more", ())):
             hit["source"] = "bm25"
         return hits, list(warnings)
 
@@ -2624,7 +2624,7 @@ class HybridQuery:
                 include_unpackaged=include_unpackaged,
                 **exclude,
             )
-            for hit in hits:
+            for hit in (*hits, *getattr(hits, "more", ())):
                 hit["source"] = "bm25"
             if state.total_rows is None or state.indexed_rows < state.total_rows:
                 # The rows of other packs decide which nodes the index window holds, so the

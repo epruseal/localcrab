@@ -328,17 +328,17 @@ def by_similarity(items: list[dict[str, Any]], question: str, similarity: Mappin
     if HANGUL_RE.search(question):
         return items
     korean = {item["node_id"] for item in items if item["node_id"] in similarity and _is_korean(item.get("text") or "")}
-    others = [item for item in items if item["node_id"] in similarity and item["node_id"] not in korean]
+    others = [(place, item) for place, item in enumerate(items) if item["node_id"] in similarity and item["node_id"] not in korean]
     placed = []
-    for item in items:
-        node_id, score = item["node_id"], item["rerank_score"]
-        if node_id in korean:
-            passed = next((each["rerank_score"] for each in others if similarity[each["node_id"]] <= similarity[node_id]), None)
-            if passed is not None and passed >= score:
-                placed.append(((passed, True, similarity[node_id]), {**item, "rerank_score": passed}))
+    for place, item in enumerate(items):
+        if (node_id := item["node_id"]) in korean:
+            alike = similarity[node_id]
+            passed = next(((at, each) for at, each in others if similarity[each["node_id"]] <= alike), None)
+            if passed is not None and passed[0] < place:
+                placed.append(((passed[0], 0, -alike), {**item, "rerank_score": passed[1]["rerank_score"]}))
                 continue
-        placed.append(((score, False, 0.0), item))
-    placed.sort(key=lambda pair: pair[0], reverse=True)
+        placed.append(((place, 1, 0.0), item))
+    placed.sort(key=lambda pair: pair[0])
     return [item for _place, item in placed]
 
 

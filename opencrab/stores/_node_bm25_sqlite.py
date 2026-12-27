@@ -782,7 +782,6 @@ def _search(
     from opencrab.ontology.pack_provenance import scope_pack_id
     from opencrab.ontology.text_cues import (
         WordHits,
-        few_named,
         query_terms,
         sure_names,
     )
@@ -911,15 +910,15 @@ def _search(
                 scored.append((score, upd, space, node_id))
         return in_order(scored)
 
-    def named(names: set[str], hits: list[dict[str, Any]]) -> list[tuple]:
-        """The scored documents with one of the ``names`` that are not in ``hits`` (#1322). A rare name has few."""
+    def named(hits: list[dict[str, Any]]) -> list[tuple]:
+        """The scored documents with a rare sure name that are not in ``hits`` (#1322). A rare name has few."""
         seen = {(hit["space"], hit["node_id"]) for hit in hits}
         scored = []
         for dl, upd, space, node_id in conn.execute(
             f"SELECT DISTINCT d.dl, d.updated_at, d.space, d.node_id "
             f"FROM {VINST} v CROSS JOIN {DOCS} d ON d.doc_key = v.doc "
             f"WHERE v.term IN (SELECT value FROM json_each(?)) AND {member}{space_sql}",
-            [json.dumps(sorted(term for name in names for term in rare[name])), packs, *space_params],
+            [json.dumps(sorted(term for name in sure for term in rare[name])), packs, *space_params],
         ).fetchall():
             row = conn.execute(
                 f"SELECT {_NODE_COLUMNS} FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
@@ -990,8 +989,7 @@ def _search(
         # that slice meaning, so every candidate is checked first.
         want = limit if limit > 0 else None
         hits = checked(scored, want, strict=strict)
-        few = few_named(hits, sure) if want is not None and len(hits) == want else set()
-        more = checked(named(few, hits), None, strict=strict) if few else []
+        more = checked(named(hits), None, strict=strict) if sure and len(hits) == want else []
         return WordHits(hits if want is not None else hits[:limit], counts, absent, more, common)
 
     # #567: exact top-k pruning when the snapshot has no pending row (design 6.1).

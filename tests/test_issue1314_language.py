@@ -116,6 +116,14 @@ def test_a_korean_text_goes_before_the_first_text_that_is_not_more_similar():
     assert _placed(items, {**alike, "k1": 0.9, "k2": 0.9}, "까닭 why") == [(i["node_id"], i["rerank_score"]) for i in items]
 
 
+def test_texts_with_one_score_keep_their_order():
+    """점수가 같아도 유사도가 더 높거나 모르는 앞의 글을 넘지 않는다."""
+    items = _items(("e1", 0.7, EN), ("e2", 0.7, EN), ("k1", 0.7, KO), ("k2", 0.4, KO))
+    want = [("e1", 0.7), ("k2", 0.7), ("k1", 0.7), ("e2", 0.7)]
+    assert _placed(items, {"e1": 0.8, "e2": 0.5, "k1": 0.55, "k2": 0.6}) == want
+    assert _placed(items, {"e2": 0.5, "k1": 0.55, "k2": 0.6}) == want
+
+
 def test_a_better_place_and_an_unknown_similarity_stay():
     items = _items(("k1", 0.9, KO), ("e1", 0.7, EN), ("e2", 0.5, EN), ("k2", 0.4, KO), ("k3", 0.3, KO))
     # k1은 e2의 앞이 제자리보다 낮다. e1과 k2는 유사도를 모른다.

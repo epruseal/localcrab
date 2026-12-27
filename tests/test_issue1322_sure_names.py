@@ -19,7 +19,7 @@ from opencrab.common.pack_anchor import CREATOR, FORK_CREATOR, FORK_SOURCE
 from opencrab.ontology import query as query_module
 from opencrab.ontology.query import HybridQuery, _with_sure_names
 from opencrab.ontology.reranker import raise_sure
-from opencrab.ontology.text_cues import RARE_NAME, SURE_NAMES, WordHits, few_named, sure_names
+from opencrab.ontology.text_cues import RARE_NAME, SURE_NAMES, WordHits, sure_names
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._version_env import batch, law_item
@@ -96,7 +96,8 @@ def _without_the_rule(monkeypatch: Any, ask: Any) -> Any:
     ("KT4417 때문에", {"kt4417"}), ("M8x40을 조인다", {"m8x40"}), ("lantern_sync가 멈춤", {"lantern_sync"}),
     ("lanternSync는", {"lanternsync"}), ("KT4417 or ZQ9", {"kt4417", "zq9"}),
     ("API query 2024 Lantern HTTP", set()), ("_private 1_000 _9", set()), ("벨트가 멈춤", set()),
-    ("220V 10kg 24h 1080p 20mAh", set()), ("2SC1815와 10x20", {"2sc1815", "10x20"}), ("KT4417" + "_" * 8000, set()),
+    ("220V 10kg 24h 1080p 20mAh", set()), ("16GB 3.5kHz 60fps 300DPI 4K", set()),
+    ("2SC1815와 10x20", {"2sc1815", "10x20"}), ("7Zip 2FA 3dPrinter", {"7zip", "2fa", "3dprinter"}), ("KT4417" + "_" * 8000, set()),
 ])
 def test_only_a_name_that_no_common_word_looks_like_is_sure(text, names):
     assert sure_names(text) == names
@@ -123,6 +124,42 @@ def test_an_identifier_that_one_search_finds_often_changes_nothing(make, monkeyp
     many = {f"many{i}": f"KT4417 점검 일지 {i}" for i in range(11)}
     hq = make({**BASE, **(many if common == "node" else few)}, {**NEAR, **(few if common == "node" else many)})
     assert _shape(_ask(hq)) == _shape(_without_the_rule(monkeypatch, lambda: _ask(hq)))
+
+
+@pytest.mark.parametrize("memory", [False, True])
+@pytest.mark.parametrize("asked", ["KT4417인데", "KT4417이면", "KT4417고장", "KT4417이", "KT4417 인데"])
+def test_the_source_search_counts_an_identifier_joined_to_any_hangul(make, monkeypatch, asked, memory):
+    """원문 검색은 조사가 아닌 말이 붙은 이름을 찾지 못한다. 노드 검색은 찾으므로 원문에서 흔한지도 알아야 한다."""
+    many = {f"many{i}": f"KT4417 점검 일지 {i}" for i in range(11)}
+    hq = make({**NEAR, "few": RIGHT}, {**NEAR, **many}, memory=memory)
+    ask = lambda: _ask(hq, f"{asked} {QUESTION.replace('KT4417', '')}")  # noqa: E731
+    assert _shape(ask()) == _shape(_without_the_rule(monkeypatch, ask))
+    beside = make({**NEAR, "few": RIGHT}, {**NEAR, "many": many["many0"]}, memory=memory)
+    assert "few" in dict(_shape(_ask(beside, f"{asked} {QUESTION.replace('KT4417', '')}"))), "원문에서도 드물면 규칙이 듣는다"
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_a_text_that_the_node_search_adds_is_one_of_its_hits(make, memory):
+    """더 찾은 글도 본래의 결과와 같은 출처와 점수를 받는다. 관계를 묻는 질문은 노드 검색의 결과에 무게를 더 준다(#404)."""
+    hq = make({**BASE, "right": RIGHT}, memory=memory)
+    question = f"{QUESTION} 이유"
+    hits, _ = hq._bm25_search_with_warnings(question, pack_ids=["a"], spaces=None, limit=10)
+    every, _ = hq._bm25_search_with_warnings(question, pack_ids=["a"], spaces=None, limit=200)
+    assert [*hits.more] == [hit for hit in every if hit["node_id"] == "right"] and hits.more[0]["source"] == "bm25"
+    [right] = [r for r in _ask(hq, question).results if r.node_id == "right"]
+    assert right.source == "bm25"
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_an_old_fork_anchor_takes_no_place_of_an_identifier(make, memory):
+    """원본 팩 id로만 표시가 붙은 옛 분기 닻은 결과에서 빠지거나 표시를 잃는다. 그 자리를 다음 글이 채운다(#1171)."""
+    hq = make({**BASE, "right": RIGHT, "asked": QUESTION})
+    hq._doc_store.upsert_node_doc("evidence", "Evidence", "anchor", {
+        "text": QUESTION.replace("KT4417", ""), "pack_id": "a", FORK_SOURCE: "KT4417", CREATOR: FORK_CREATOR})
+    assert hq._doc_store.node_bm25_sync_pending() == 0
+    if memory:
+        hq._node_index_store = lambda: None  # type: ignore[method-assign]
+    assert "right" in dict(_shape(_ask(hq)))
 
 
 @pytest.mark.parametrize("sources", [NEAR, {}])
@@ -193,10 +230,9 @@ def test_every_way_to_search_finds_and_marks_the_same_texts(make, monkeypatch, c
     (first, more), common = cut
     assert common == {"qw77e"} and [mark for mark in more if mark[1] is None] == []
     held = {node: names for node, names, _ in first + more if names}
-    assert held["zjoin"] == ("kt4417", "zx90r") and {"z", "zjoin"} <= held.keys()
+    assert held["zjoin"] == ("kt4417", "zx90r") and held.keys() == {"top", "k1", "k2", "z", "zjoin"}
     (all_hits, nothing), _ = everything
-    assert nothing == [] and {node: names for node, names, _ in all_hits if names} == {**held, **{
-        node: ("kt4417",) for node in ("top", "k1", "k2")}}
+    assert nothing == [] and {node: names for node, names, _ in all_hits if names} == held
 
 
 @pytest.mark.parametrize("limit", [1, 2, 3])
@@ -204,7 +240,7 @@ def test_the_source_search_gives_the_other_texts_behind_the_limit(make, limit):
     hq = make({}, {"k1": RIGHT, "k2": f"{RIGHT} 둘째", "k3": f"{RIGHT} 셋째 글", "z": "나사 하나"})
     hits = hq._fts_search("KT4417 나사", None, limit, pack_ids=["a"])
     assert [h["node_id"] for h in hits] == ["k1", "k2", "k3"][:limit]
-    assert [h["node_id"] for h in hits.more] == (["k2", "k3"] if limit == 1 else [])
+    assert [h["node_id"] for h in hits.more] == ["k1", "k2", "k3"][limit:]
 
 
 def test_a_node_that_waits_for_the_index_is_not_added(make, monkeypatch):
@@ -268,7 +304,6 @@ def test_each_search_gives_two_texts_and_the_common_name_of_either_does_not_coun
     assert [h["node_id"] for h in wider] == ["a", "b", "c", "e"] and same == list(fts)
     assert named == ["a", "g", "e", "a"]
     assert _with_sure_names([_hit("a")], []) == ([_hit("a")], [], [])
-    assert few_named(bm25, {"x1", "y2", "z3"}) == {"x1", "y2", "z3"} and few_named(fts, {"x1"}) == set()
 
 
 def test_a_raised_text_gets_its_share_once_and_equal_scores_keep_their_order():

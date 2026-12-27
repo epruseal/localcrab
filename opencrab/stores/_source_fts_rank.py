@@ -34,7 +34,6 @@ import numpy as np
 
 from opencrab.ontology.text_cues import (
     RARE_NAME_DOCS,
-    SURE_NAME_HITS,
     Word,
     is_name,
     question_words,
@@ -178,9 +177,9 @@ class Ranked:
         return [self._hit(i) for i in range(min(limit, len(self.rowids)))]
 
     def more(self, limit: int) -> list[Hit]:
-        """The rows behind ``limit`` with a rare sure name that few rows before it hold (#1322)."""
-        few = [rows for rows in self.sure_rows.values() if rows[:limit].sum() < SURE_NAME_HITS]
-        return [self._hit(int(i)) for i in np.flatnonzero(np.any(few, axis=0)) if i >= limit] if few else []
+        """The rows behind ``limit`` with a rare sure name (#1322)."""
+        found = np.flatnonzero(np.any([*self.sure_rows.values()], axis=0)) if self.sure_rows else ()
+        return [self._hit(int(i)) for i in found if i >= limit]
 
     def _hit(self, i: int) -> Hit:
         return Hit(int(self.rowids[i]), float(self.scores[i]),
@@ -856,7 +855,9 @@ def rank(
     # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
     n_holders = {name: max(len(holders[name]), *(n for _where, n in found)) for name, found in said.items()}
     sure = sure_names(query)
-    common = frozenset(name for name in sure if n_holders.get(name, 0) > RARE_NAME_DOCS)
+    # The name in "KT4417인데" is no word of this search, but the node search finds it. So this counts it too.
+    n_holders |= {name: forms.word_rows(Word(name, (name,)))[2] for name in sure - n_holders.keys()}
+    common = frozenset(name for name in sure if n_holders[name] > RARE_NAME_DOCS)
     if not len(candidates):
         return replace(_EMPTY, absent_names=absent, common_names=common)
 

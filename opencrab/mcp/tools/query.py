@@ -326,7 +326,8 @@ def ontology_query(
     use_bm25:
         Include BM25 keyword results (default True).
     use_rerank:
-        Apply RRF + BM25 cross-score reranking, mix in the similarity to the question, and raise the
+        Apply RRF + BM25 cross-score reranking, mix in the similarity to the question, place the
+        Korean texts by it when the question has no Hangul (#1314), and raise the
         result whose name is nearly the question (#1292) and the ones with a rare identifier of
         it (#1322). The default is True.
     pack_ids:

@@ -29,7 +29,6 @@ from opencrab.ontology.text_cues import (
     Form,
     WordCounts,
     WordHits,
-    few_named,
     question_names,
     sure_names,
 )
@@ -410,8 +409,8 @@ class BM25Index:
             return [{**self._hit(i, score), **marks.get(i, {})} for i, score in found]
 
         hits, behind = shown(scored[:limit]), []
-        if limit > 0 and (few := few_named(hits, {name for held in marks.values() for name in held.get(SURE_NAMES, ())})):
-            behind = shown([(i, score) for i, score in scored[limit:] if not few.isdisjoint(marks.get(i, {}).get(SURE_NAMES, ()))])
+        if limit > 0:
+            behind = shown([(i, score) for i, score in scored[limit:] if SURE_NAMES in marks.get(i, {})])
         return WordHits(hits, counts, more=behind, common_names=common)
 
     def _scored(

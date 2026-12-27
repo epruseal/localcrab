@@ -17,7 +17,6 @@ near-duplicates that predate this extraction: the query-side list had
 from __future__ import annotations
 
 import re
-from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
 
@@ -207,7 +206,11 @@ SURE_NAMES = "_sure_names"
 # #1322: so many hits of each word search with such a name are raised, and are found for it.
 SURE_NAME_HITS = 2
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
-_SURE_NAME_RE = re.compile(r"(?![0-9]+[A-Za-z]*$)(?=.*[A-Za-z])(?:.*[0-9]|.*[^_]_+[^_]|.*[a-z][A-Z])")
+_SURE_NAME_RE = re.compile(r"(?=.*[A-Za-z])(?:.*[0-9]|.*[^_]_+[^_]|.*[a-z][A-Z])")
+# A number with one of these is a measure, as a number joined to Hangul is ("2024년"). The list is closed: "7Zip" and "2FA" are names.
+_MEASURE_RE = re.compile(
+    r"[0-9]+(?:[mk]?v|m?ah?|[mk]?w|k?wh|k?va|[kmg]?hz|[mk]?g|[kmcnu]?m|m?l|[mnu]?s|h|hrs?|min|[kmgt]i?b|[kmg]?bps"
+    r"|k?n|[kmh]?pa|bar|psi|db|lm|lx|k?cal|k?j|[fr]pm|fps|dpi|px|pt|r?em|[cfkpix])", re.IGNORECASE)
 
 
 def sure_names(text: str) -> set[str]:
@@ -218,7 +221,7 @@ def sure_names(text: str) -> set[str]:
     one with a unit ("220V"), are not sure.
     """
     names = question_names(text)
-    return {word.lower() for word in _WORD_RE.findall(text) if word.lower() in names and _SURE_NAME_RE.match(word)}
+    return {word.lower() for word in _WORD_RE.findall(text) if word.lower() in names and _SURE_NAME_RE.match(word) and not _MEASURE_RE.fullmatch(word)}
 
 
 WordCounts = tuple[int, Mapping[str, int]]
@@ -235,8 +238,7 @@ class WordHits(list[Any]):
     in a form that the search counts (#1302). It is None when the search cannot tell. A search
     without a hit can still have counted the names.
 
-    #1322: ``more`` has the hits behind the limit with a rare sure name that too few hits hold,
-    best first. ``common_names`` has the sure names that are not rare in the requested packs.
+    #1322: ``more`` has the hits behind the limit with a rare sure name, best first. ``common_names`` has the sure names that are not rare in the requested packs.
     A search that cannot count has neither.
     """
 
@@ -255,12 +257,6 @@ class WordHits(list[Any]):
     def changed(self, change: Callable[[Sequence[Any]], list[Any]]) -> WordHits:
         """The same search after ``change`` of its hits and of ``more``."""
         return WordHits(change(self), self.counts, self.absent_names, change(self.more), self.common_names)
-
-
-def few_named(hits: Iterable[Any], names: Iterable[str]) -> set[str]:
-    """The ``names`` that fewer than ``SURE_NAME_HITS`` of the ``hits`` hold (#1322)."""
-    held = Counter(name for hit in hits for name in hit.get(SURE_NAMES, ()))
-    return {name for name in names if held[name] < SURE_NAME_HITS}
 
 
 class Form(NamedTuple):
