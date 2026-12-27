@@ -262,16 +262,17 @@ UTF-8로 풀 수 없거나 NUL이 있으면 그 파일을 실패로 세고 다�
 오류에 나오는 바이트 위치는 BOM을 포함한 파일 처음부터 0으로 센다. 다른 인코딩의 파일은 먼저 UTF-8로 변환한다.
 `ingest`와 `extract`는 빈 파일과 공백뿐인 파일을 건너뛰고 이유를 알린다. Obsidian은 빈 노트도 보존한다.
 Obsidian은 읽은 노트의 경로가 링크와 일치하면 그 노트에 연결한다.
-경로가 일치하지 않고 같은 이름의 노트를 하나라도 읽지 못했으면 그 링크를 건너뛴다.
+경로가 일치하지 않고 같은 이름의 노트나 하위 폴더를 하나라도 읽지 못했으면 그 링크를 건너뛴다.
 다른 노트에 연결하거나 임시 노드를 만들지 않는다. 기존 엣지는 유지한다.
 결과 JSON의 `skipped_links`는 이렇게 건너뛴 링크의 수다. 파일을 고친 뒤 다시 가져오면 링크를 다시 확인한다.
 
 같은 vault를 다시 가져오면 노트에서 없어진 태그와 링크의 엣지를 기본으로 지운다.
 사라진 노트와 쓰지 않는 주제는 수만 알린다. 함께 지우려면 `--prune`을 붙인다.
+팩을 나누려면 먼저 MCP 도구 `pack_create`로 팩을 만들고 반환된 id를 `--pack-id`로 지정한다.
 자세한 내용은 [이관 문서](docs/migrations.md#obsidian-vault-다시-가져오기)를 참고한다.
 
 ```bash
-python scripts/import_obsidian_vault.py --vault-root ./notes --pack-id notebook
+python scripts/import_obsidian_vault.py --vault-root ./notes
 ```
 
 `ingest`는 원본 파일의 SHA-256을 [출처 필드](docs/pack-contract-layer.md#출처-필드-1092)에 적는다.

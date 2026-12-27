@@ -27,7 +27,7 @@ from opencrab.ontology.builder import (
     store_write_succeeded_for,
 )
 from opencrab.ontology.query import HybridQuery
-from opencrab.pack.load import _pack_identities
+from opencrab.pack.load import _pack_identities, _version_owned_now
 from opencrab.pack.ownership import assert_writable, record_pack_write
 from opencrab.pack.prepared_write import (
     PackReplacedError,
@@ -219,14 +219,14 @@ class _Vectors:
         return meta.get("pack_id") == self._pack_id and (
             note is None or (meta.get("title") == note.title and meta.get("tags") in (note.tags, str(note.tags))))
 
-    def write(self, item_id: str, put: Callable[[bool], dict[str, Any]]) -> tuple[dict[str, Any], bool]:
+    def write(self, item_id: str, put: Callable[[bool], dict[str, Any]], *,
+              source: tuple[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         """``put(벡터도 쓸지)``의 영수증과, 쓴 뒤에 그 행의 벡터가 없는지를 낸다."""
         text = self._texts.get(item_id)
         if text is not None and not text.strip():
             with self.delete_unit() as pack:
                 receipt = put(False)
                 stores = receipt.get("stores", {})
-                source = item_id in self._sources
                 saved = source_write_confirmed(stores) if source else store_write_succeeded_for(stores, "node")
                 if saved and self._vector.available:
                     row = self._vector.get_by_id(item_id)
@@ -543,12 +543,14 @@ def _vault_node(props: dict[str, Any], kind: str, node_id: str, workspace: str) 
     return None
 
 
-def _owned_vector(row: dict[str, Any], pack_id: str, item_id: str, source: bool) -> bool:
+def _owned_vector(row: dict[str, Any], pack_id: str, item_id: str, source: tuple[str, str] | None) -> bool:
     meta = row["metadata"] or {}
     if meta.get("pack_id") != pack_id:
         return False
     if source:
-        return meta.get("source") == "obsidian" and meta.get("source_id") == item_id
+        workspace, rel = source
+        return (meta.get("source") == "obsidian" and meta.get("source_id") == item_id
+                and meta.get("workspace_id", workspace) == workspace and meta.get("relative_path", rel) == rel)
     return meta.get("node_id") == item_id and meta.get("source") == pack_id
 
 
@@ -559,6 +561,7 @@ class _Cleanup:
         self.root, self.workspace = root.resolve(), vault_workspace_id(root)
         self.graph, self.docs, _, self.vector = stores
         self.pack_id = pack_id
+        self.versioned: set[str] = set()
         self.edges = self.nodes = self.sources = self.blocked = self.unverified = 0
 
     def remove_edges(self, origin: str, relation: str, path: str, keep: set[str | None]) -> None:
@@ -591,9 +594,9 @@ class _Cleanup:
                     or (path.startswith(name + "/") and other == folder_topic_id(self.workspace, name)))
         return relation == "part_of" and name == path.rpartition("/")[0] and other == folder_topic_id(self.workspace, name)
 
-    def _remove_node(self, node_id: str, kind: str, space: str, *, source: bool = False) -> None:
+    def _remove_node(self, node_id: str, kind: str, space: str, *, source: tuple[str, str] | None = None) -> None:
         # delete_node는 다른 팩의 엣지와 수동 엣지까지 지운다. 양쪽 방향으로 어떤 관계도 남지 않아야 한다.
-        if self.graph._fetch_one(
+        if node_id in self.versioned or self.graph._fetch_one(
             f"SELECT 1 FROM {self.graph._table('graph_edges')} WHERE from_id=:id OR to_id=:id LIMIT 1",
             {"id": node_id},
         ):
@@ -619,34 +622,42 @@ class _Cleanup:
         if source:
             self.sources += self.docs.delete_sources_with_state([node_id])
 
-    def source_matches(self, source_id: str, rel: str, row: dict[str, Any] | None) -> bool:
-        # 원문 노드에는 workspace_id가 없다. 이 값은 원문 행에서 확인한다.
+    def source_matches(self, source_id: str, rel: str | None, row: dict[str, Any] | None) -> bool:
+        # 같은 파일을 다른 경로로 가져올 수 있다. 지울 때만 원문 행의 폴더와 경로까지 대조한다.
         if row is not None:
             meta = row["metadata"]
-            if (meta.get("pack_id") != self.pack_id or meta.get("source") != "obsidian"
-                    or meta.get("workspace_id") != self.workspace or meta.get("relative_path") != rel):
+            if meta.get("pack_id") != self.pack_id or meta.get("source") != "obsidian":
+                return False
+            if rel is not None and (meta.get("workspace_id") != self.workspace or meta.get("relative_path") != rel):
                 return False
         return all(node.get("node_type") == "TextUnit" and node.get("source") == "obsidian"
                    and node.get("pack_id") == self.pack_id and node.get("space") == "evidence"
+                   and node.get("workspace_id", self.workspace) == self.workspace
                    for node in self.graph.get_nodes_by_id(source_id))
 
-    def _remove_source(self, rel: str, live_sources: set[str]) -> None:
+    def _remove_source(self, rel: str, live_sources: set[str]) -> bool:
+        """이 경로에서 더 지울 원문이 없으면 참을 낸다."""
         source_id = str(self.root / rel)
         if source_id in live_sources:
-            return
+            return True
         row = self.docs.get_source(source_id)
-        if not row:
-            self.unverified += bool(self.graph.get_nodes_by_id(source_id))
-            return
-        if not self.source_matches(source_id, rel, row):
-            self.unverified += 1
-            return
-        self._remove_node(source_id, "TextUnit", "evidence", source=True)
+        if row:
+            if not self.source_matches(source_id, rel, row):
+                self.unverified += 1
+                return False
+            self._remove_node(source_id, "TextUnit", "evidence", source=(self.workspace, rel))
+            if self.docs.get_source(source_id):
+                return False
+        if (self.graph.get_nodes_by_id(source_id) or self.docs.get_node_doc("evidence", source_id)
+                or self.vector.get_by_id(source_id)):
+            self.unverified += not row
+            return False
+        return True
 
     def finish(self, notes: list[NoteRecord], unreadable: set[str], unreadable_dirs: tuple[str, ...],
                topics: set[str], *, prune: bool, skipped: bool) -> dict[str, Any]:
         live = topics | {i for n in notes for i in (n.note_doc_id, n.note_text_id, n.note_topic_id)}
-        missing: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+        by_path: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
         unused: list[tuple[str, str, str]] = []
         folders: dict[str, str] = {}
         keys = self.graph.list_node_keys_scoped([self.pack_id], where={"workspace_id": self.workspace})
@@ -658,14 +669,23 @@ class _Cleanup:
             if not name or not space or not props:
                 self.unverified += 1
             elif props.get("obsidian_rel_path"):
-                if name not in unreadable and not name.startswith(unreadable_dirs):
-                    missing[name].append((node_id, kind, space))
+                if name in unreadable or name.startswith(unreadable_dirs):
+                    continue
+                by_path[name].append((node_id, kind, space))
             else:
                 unused.append((node_id, kind, space))
                 if props.get("obsidian_path"):
                     folders[node_id] = name
 
+        # 수집 뒤에 생긴 파일과 링크 폴더 안의 파일은 남긴다. 대소문자만 바꾼 옛 이름은 지운다.
+        collected = {n.rel_path.casefold() for n in notes}
+        missing = {rel: rows for rel, rows in by_path.items()
+                   if rel.casefold() in collected or not os.path.lexists(self.root / rel)}
         if prune and not skipped:
+            candidates = {node_id for rows in missing.values() for node_id, _, _ in rows}
+            candidates.update(str(self.root / rel) for rel in missing)
+            candidates.update(node_id for node_id, _, _ in unused)
+            self.versioned = _version_owned_now(self.graph, candidates)
             # 먼저 이 가져오기가 만든 엣지만 끊는다. 다른 엣지가 남은 노드는 그대로 둔다.
             for rel, rows in missing.items():
                 for node_id, kind, _ in rows:
@@ -676,9 +696,11 @@ class _Cleanup:
                 self.remove_edges(node_id, "part_of", folder, set())
             live_sources = {n.source_id for n in notes}
             for rel, rows in missing.items():
-                self._remove_source(rel, live_sources)
+                removed = self._remove_source(rel, live_sources)
                 # 다섯 파일은 한꺼번에 되돌릴 수 없다. 재실행에서 경로를 찾도록 문서 노드를 마지막에 지운다.
                 for row in sorted(rows, key=lambda item: item[1] == "Document"):
+                    if row[1] == "Document" and not removed:
+                        continue
                     self._remove_node(*row)
             for row in unused:
                 self._remove_node(*row)
@@ -755,13 +777,11 @@ def _write_vault(
         if link in note_by_rel:
             return note_by_rel[link].note_topic_id
         name = Path(link).name
-        if name in unreadable_names:
+        if unreadable_dirs or name in unreadable_names:
             return None
         matches = note_by_basename.get(name, [])
         if len(matches) == 1:
             return matches[0].note_topic_id
-        if unreadable_dirs:
-            return None
         unresolved_links.add(link)
         return unresolved_link_topic_id(workspace_id, link)
 
@@ -816,8 +836,9 @@ def _write_vault(
 
     def stored_text(note: NoteRecord, *, check_owner: bool = False) -> str | None:
         row = docs.get_source(note.source_id)
-        if check_owner and not cleanup.source_matches(note.source_id, note.rel_path, row):
-            raise ValueError("another source or node uses the note path")
+        if check_owner and not cleanup.source_matches(note.source_id, None, row):
+            raise ValueError("Another tool such as opencrab ingest already used this source path. "
+                             "Import into another pack or remove the earlier source and try again.")
         return None if row is None else row["text"]
 
     def write_note(note: NoteRecord, note_nodes: list[dict[str, Any]], before: str | None) -> None:
@@ -841,7 +862,7 @@ def _write_vault(
                     "wikilinks": note.wikilinks,
                 },
                 pack_id=target_pack_id, write_vector=embed,
-            ))
+            ), source=(workspace_id, note.rel_path))
             if not source_write_confirmed(receipt["stores"]):
                 # 저장소가 쓰지 못하는 상태다. 다음 노트도 같으므로 멈춘다(#190).
                 raise RuntimeError(f"note text not stored: {'; '.join(store_write_failures(receipt['stores']))}")

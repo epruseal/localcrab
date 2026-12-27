@@ -566,7 +566,10 @@ def test_same_pack_collisions_do_not_transfer_ownership(dep):
         dep.builder.add_node("resource", "Document", a.note_doc_id, {"title": "수동"}, pack_id=PACK, write_vector=False)
         write_source(dep.sql, dep.hybrid, dep.docs, dep.vec, graph=dep.graph, text="외부 원문",
                      source_id=b.source_id, metadata={"source": "manual"}, pack_id=PACK, write_vector=False)
-    assert _import(dep)["notes_failed"] == 2
+    out = _import(dep)
+    assert out["notes_failed"] == 2
+    error = next(item["error"] for item in out["failed_notes"] if item["item"] == "note:b.md")
+    assert "opencrab ingest" in error and "another pack" in error
     a.path.unlink()
     b.path.unlink()
     _import(dep, prune=True)
@@ -598,6 +601,7 @@ def test_unreadable_folder_keeps_old_links_and_imports_other_notes(dep, monkeypa
     _import(dep)
     before = _imported(dep)
     old_edges = _edges(dep)
+    (dep.vault / "sub/deep/a.md").unlink()  # 폴더를 읽을 수 없으면 파일이 보이지 않아도 남긴다.
     (dep.vault / "sub2/gone.md").unlink()
     _write(dep.vault, {"b": "수정 [[a]] [[missing]] [[c]] [[other/d]]", "c": "셋", "other/d": "넷"})
     scan = os.scandir
@@ -617,3 +621,229 @@ def test_unreadable_folder_keeps_old_links_and_imports_other_notes(dep, monkeypa
     assert dep.docs.get_source(b.source_id)["text"] == b.text
     links = {(b.note_topic_id, "related_to", _note(dep, name).note_topic_id) for name in ("c", "other/d")}
     assert old_edges | links <= _edges(dep)
+
+
+def test_prune_rechecks_files_after_collection(dep):
+    """목록을 읽은 뒤 다른 실행이 저장한 노트는 지우지 않는다."""
+    _write(dep.vault, {"a": "처음"})
+    notes, _ = script._collect_notes(dep.vault)
+    _write(dep.vault, {"late": "나중 #새글"})
+    _import(dep)
+    before = _imported(dep), _edges(dep)
+    out = _import(dep, collected=notes, prune=True)
+    assert out["notes_missing"] == 0
+    assert (_imported(dep), _edges(dep)) == before
+    assert dep.docs.get_source(_source(dep, "late"))["text"] == "나중 #새글"
+
+
+def test_prune_keeps_notes_under_linked_folder(dep):
+    _write(dep.vault, {"sub/a": "원래 글", "b": "남는 글"})
+    _import(dep)
+    before = _imported(dep), _edges(dep)
+    sub = dep.vault / "sub"
+    moved = sub.rename(dep.vault.parent / "moved")
+    sub.symlink_to(moved, target_is_directory=True)
+    assert _import(dep)["notes_missing"] == 0
+    out = _import(dep, prune=True)
+    assert out["notes"] == 1 and out["notes_missing"] == 0
+    assert (_imported(dep), _edges(dep)) == before
+
+
+def test_prune_counts_case_only_rename(dep, monkeypatch):
+    """옛 이름으로도 파일이 열리는 파일 시스템을 흉내 낸다."""
+    _write(dep.vault, {"old": "글"})
+    _import(dep)
+    old = _note(dep, "old")
+    old.path.rename(dep.vault / "Old.md")
+    exists = os.path.lexists
+    monkeypatch.setattr(os.path, "lexists", lambda path: path == old.path or exists(path))
+    assert _import(dep, prune=True)["notes_missing"] == 1
+    assert not dep.graph.get_nodes_by_id(old.note_doc_id)
+    assert dep.docs.get_source(_source(dep, "Old"))["text"] == "글"
+
+
+def test_prune_retries_blocked_source(dep):
+    """원문에 닿은 수동 엣지를 없앤 뒤 원문과 벡터까지 지운다."""
+    _write(dep.vault, {"a": "옛 글", "b": "남는 글"})
+    _import(dep)
+    a, b = _note(dep, "a"), _note(dep, "b")
+    with principal_scope(dep.principal):
+        dep.builder.add_edge("evidence", a.source_id, "mentions", "concept", b.note_topic_id,
+                             {"source": "manual"}, pack_id=PACK)
+    a.path.unlink()
+    for _ in range(2):
+        out = _import(dep, prune=True)
+        assert out["nodes_blocked"] == out["notes_missing"] == 1
+        assert dep.graph.get_nodes_by_id(a.note_doc_id) and dep.docs.get_source(a.source_id)
+        assert a.source_id in _semantic(dep, a.text)
+    with principal_scope(dep.principal):
+        stores = [dep.graph, dep.docs, dep.sql, dep.vec]
+        with script._Vectors(dep.builder, stores, PACK, nullcontext).delete_unit():
+            assert dep.graph.delete_edge(a.source_id, "mentions", b.note_topic_id, owner_pack_id=PACK)
+    out = _import(dep, prune=True)
+    assert out["notes_missing"] == out["sources_deleted"] == 1
+    assert not dep.docs.get_source(a.source_id) and a.source_id not in _semantic(dep, a.text)
+    for key in (a.note_doc_id, a.source_id):
+        assert not dep.graph.get_nodes_by_id(key) and not dep.docs.get_node_docs_by_id(key) and not dep.vec.get_by_id(key)
+    assert _import(dep, prune=True)["notes_missing"] == 0
+
+
+def test_source_node_from_another_vault_blocks_import(dep):
+    _write(dep.vault, {"a": "새 글"})
+    a = _note(dep, "a")
+    with principal_scope(dep.principal):
+        dep.builder.add_node("evidence", "TextUnit", a.source_id, {
+            "source": "obsidian", "workspace_id": "other", "text": "다른 글",
+        }, pack_id=PACK, write_vector=False)
+    out = _import(dep)
+    assert out["notes_failed"] == 1 and not dep.docs.get_source(a.source_id)
+    assert dep.graph.get_node("TextUnit", a.source_id)["text"] == "다른 글"
+
+
+def test_foreign_source_vectors_survive_prune_and_empty_body(dep):
+    """벡터에 다른 폴더나 경로가 적혀 있으면 남긴다. 다음 실행도 그 노트를 찾는다."""
+    _write(dep.vault, {"a": "첫 글", "b": "둘째 글", "c": "셋째 글"})
+    _import(dep)
+    a, b, c = (_note(dep, name) for name in ("a", "b", "c"))
+    vectors = dep.embedder([a.text, b.text, c.text])
+    with principal_scope(dep.principal):
+        stores = [dep.graph, dep.docs, dep.sql, dep.vec]
+        with script._Vectors(dep.builder, stores, PACK, nullcontext).delete_unit():
+            keys = ("workspace_id", "relative_path", "workspace_id")
+            for note, key, vector in zip((a, b, c), keys, vectors, strict=True):
+                meta = dep.vec.get_by_id(note.source_id)["metadata"]
+                meta[key] = "other"
+                dep.vec.upsert_precomputed([note.text], [meta], [note.source_id], [vector])
+    a.path.unlink()
+    b.path.unlink()
+    _write(dep.vault, {"c": ""})
+    for _ in range(2):
+        out = _import(dep, prune=True)
+        assert out["notes_missing"] == 2 and out["unverified_items"] >= 2
+        for note in (a, b, c):
+            assert dep.vec.get_by_id(note.source_id)["document"] == note.text
+            assert dep.graph.get_nodes_by_id(note.note_doc_id)
+
+
+def test_unreadable_folder_blocks_basename_fallback(dep):
+    _write(dep.vault, {"a": "[[one/index]] [[index]]", "b": "[[two/index]]", "two/index": "둘"})
+    notes, _ = script._collect_notes(dep.vault)
+    out = _import(dep, collected=notes, collect_failures=[{"item": "folder:one", "error": "PermissionError"}])
+    a, b, two = (_note(dep, name) for name in ("a", "b", "two/index"))
+    assert out["skipped_links"] == 2 and out["unresolved_link_topics"] == 0
+    assert (a.note_topic_id, "related_to", two.note_topic_id) not in _edges(dep)
+    assert (b.note_topic_id, "related_to", two.note_topic_id) in _edges(dep)
+    _write(dep.vault, {"one/index": "하나"})
+    assert _import(dep)["skipped_links"] == 0
+    assert (a.note_topic_id, "related_to", _note(dep, "one/index").note_topic_id) in _edges(dep)
+
+
+def test_reimport_linked_note(dep):
+    _write(dep.vault, {"a": "원문"})
+    (dep.vault / "x.md").symlink_to(dep.vault / "a.md")
+    _import(dep)
+    out = _import(dep)
+    assert out["notes"] == 2 and out["notes_failed"] == 0
+    assert dep.docs.get_source(_source(dep, "a"))["metadata"]["relative_path"] == "x.md"
+
+
+def test_reimport_after_removing_note_link(dep):
+    """앞선 가져오기가 링크 이름으로 저장한 원문도 고칠 수 있다."""
+    _write(dep.vault, {"a": "옛 글 #old"})
+    link = dep.vault / "x.md"
+    link.symlink_to(dep.vault / "a.md")
+    _import(dep, collected=[_note(dep, "x")])
+    link.unlink()
+    _write(dep.vault, {"a": "새 글"})
+    assert _import(dep)["notes_failed"] == 0
+    assert dep.docs.get_source(_source(dep, "a"))["text"] == "새 글"
+
+
+def test_prune_removed_note_link_keeps_real_source(dep):
+    _write(dep.vault, {"a": "원문"})
+    link = dep.vault / "x.md"
+    link.symlink_to(dep.vault / "a.md")
+    _import(dep)
+    _import(dep)
+    x = _note(dep, "x")
+    link.unlink()
+    out = _import(dep, prune=True)
+    assert out["notes_missing"] == 1 and not out["cleanup_skipped"]
+    assert not dep.graph.get_nodes_by_id(x.note_doc_id)
+    assert dep.docs.get_source(x.source_id)["text"] == "원문"
+    assert dep.vec.get_by_id(x.source_id)["document"] == "원문"
+
+
+def test_reimport_after_vault_alias(dep):
+    root = dep.vault
+    _write(root, {"a": "첫 글"})
+    dep.vault = root.parent / "alias"
+    dep.vault.symlink_to(root, target_is_directory=True)
+    assert _import(dep)["notes_failed"] == 0
+    dep.vault = root
+    _write(root, {"a": "새 글"})
+    assert _import(dep)["notes_failed"] == 0
+    assert dep.docs.get_source(_source(dep, "a"))["text"] == "새 글"
+
+
+def test_reimport_nested_vault(dep):
+    _write(dep.vault, {"sub/a": "첫 글"})
+    assert _import(dep)["notes_failed"] == 0
+    dep.vault = dep.vault / "sub"
+    _write(dep.vault, {"a": "새 글"})
+    assert _import(dep)["notes_failed"] == 0
+    assert dep.docs.get_source(_source(dep, "a"))["metadata"]["relative_path"] == "a.md"
+
+
+@pytest.mark.parametrize("dep", ["single"], indirect=True)
+def test_prune_preserves_versioned_document(dep):
+    """판본이 없는 다른 노트는 함께 사라져도 지운다."""
+    from tests._version_env import batch, law_item
+
+    _write(dep.vault, {"a": "규정", "b": "옛 글", "c": "남는 글"})
+    _import(dep)
+    a, b = _note(dep, "a"), _note(dep, "b")
+    result = dep.mcp("ontology_record_versions", batch=batch(law_item(a.note_doc_id, body="고친 규정")))
+    assert result["items"][0]["result"] == "recorded", result
+    a.path.unlink()
+    b.path.unlink()
+    out = _import(dep, prune=True)
+    assert out["notes_missing"] == 2 and out["nodes_blocked"] == 1
+    assert dep.graph.get_nodes_by_id(a.note_doc_id)
+    assert not dep.graph.get_nodes_by_id(b.note_doc_id) and not dep.docs.get_source(b.source_id)
+    assert b.source_id not in _semantic(dep, b.text)
+
+
+def test_prune_retries_unverified_source(dep):
+    """같은 팩의 원문도 다른 상대 경로로 저장했으면 지우지 않는다."""
+    _write(dep.vault, {"a": "첫 글", "b": "남는 글"})
+    _import(dep)
+    a = _note(dep, "a")
+    meta = dep.docs.get_source(a.source_id)["metadata"]
+    with principal_scope(dep.principal):
+        stores = [dep.graph, dep.docs, dep.sql, dep.vec]
+        with script._Vectors(dep.builder, stores, PACK, nullcontext).delete_unit():
+            dep.docs.upsert_source(a.source_id, a.text, {**meta, "relative_path": "other.md"})
+    a.path.unlink()
+    for _ in range(2):
+        out = _import(dep, prune=True)
+        assert out["notes_missing"] == out["unverified_items"] == 1
+        assert dep.docs.get_source(a.source_id) and dep.graph.get_nodes_by_id(a.note_doc_id)
+
+
+@pytest.mark.parametrize("dep", ["single"], indirect=True)
+def test_prune_preserves_versioned_source(dep):
+    from tests._version_env import batch, law_item
+
+    _write(dep.vault, {"a": "규정", "b": "남는 글"})
+    _import(dep)
+    a = _note(dep, "a")
+    item = law_item(a.source_id, body="고친 규정")
+    item["target"].update(space="evidence", node_type="TextUnit")
+    item["content"]["node_type"] = "TextUnit"
+    result = dep.mcp("ontology_record_versions", batch=batch(item))
+    assert result["items"][0]["result"] == "recorded", result
+    a.path.unlink()
+    out = _import(dep, prune=True)
+    assert out["nodes_blocked"] == 1 and dep.graph.get_nodes_by_id(a.note_doc_id)
+    assert dep.docs.get_source(a.source_id) and dep.vec.get_by_id(a.source_id)
