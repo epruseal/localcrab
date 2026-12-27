@@ -45,8 +45,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/pack/load.py', '_vec_meta_update', 'vector_meta'): ('a645e36b5f73c9fb', 'checked: owned_source_ids로 판본 행을 건너뛴 뒤에 부른다(#1307).'),
     ('opencrab/pack/load.py', '_vec_meta_update', 'vector_sql'): ('ea2f41273ffb0f8f', 'checked: PostgreSQL은 _vector_write_connection에서 보호 트리거를 확인한다. SQLite는 replace_vector_metadata가 쓴다.'),
     ('opencrab/pack/load.py', 'write_slots', 'vector_method'): ('5e48e1c29c94c710', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/pack/load.py', '_undo_chunk_vector', 'vector_method'): (
+        '071ce53f62f0ad20',
+        'checked: calls a vector store method that runs _require_version_free',
+    ),
     ('opencrab/pack/load.py', 'delete_vectors', 'vector_method'): ('0334d4f00eac8c76', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/pack/load.py', 'flush', 'vector_method'): ('532eea4d159fae27', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/ontology/builder.py', 'discard_failed_vector', 'vector_method'): (
+        '4d8a9ebbc30a92f7',
+        'checked: calls a vector store method that runs _require_version_free',
+    ),
     ('opencrab/pack/load.py', 'flush_single', 'vector_method'): ('532eea4d159fae27', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/pack/load.py', 'incremental_finalize', 'vector_method'): ('0334d4f00eac8c76', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/pack/load.py', 'load_chunks_incremental', 'vector_meta'): ('1b753286bd6ec189', 'checked: reserved ids are skipped first, and _vec_meta_update skips version-owned ids'),

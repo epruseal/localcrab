@@ -69,6 +69,7 @@ ALLOWED: dict[tuple[str, str], str] = {
     # tests/test_pack_load_chunk_authz.py refuses a non-owner behaviourally.
     ("opencrab/pack/load.py", "flush"): "writer 3 -- gate runs at loader entry",
     ("opencrab/pack/load.py", "flush_single"): "writer 3 -- gate runs at loader entry",
+    ("opencrab/pack/load.py", "_undo_chunk_vector"): "writer 3 -- 두 청크 적재기의 실패 처리만 부른다. 적재기가 진입에서 인가한다.",
     ("opencrab/pack/load.py", "write_slots"): "incremental_finalize와 _finish_node_slots가 칸을 쓰기 전에 인가한다.",
     # --- writer 4: the version write function (#839, #808 contract 9.1) ---
     # record_versions authorizes the pack at entry and runs every write in one

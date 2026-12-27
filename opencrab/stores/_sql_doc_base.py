@@ -796,8 +796,12 @@ class _SqlDocStoreBase(abc.ABC):
     # Source ingestion
     # ------------------------------------------------------------------
 
-    def foreign_node_ids(self, ids: list[str], pack_id: str, *, graph: bool) -> set[str]:
-        """Find other owners in every document space and, for chunks, in the graph."""
+    def foreign_node_ids(self, ids: list[str], pack_id: str, *, graph: bool, sources: bool = False) -> set[str]:
+        """Find other owners in every document space and, for chunks, in the graph.
+
+        ``sources`` also checks the source with the same id. A source can lose its node and its
+        vector and still belong to its pack (#1358). Its owner follows ``ownership.source_owner``.
+        """
         self._require_available()
         wanted, bind = self._dialect.in_string_array("node_id", ":ids")
         owner = self._dialect.json_get("properties", "pack_id")
@@ -808,6 +812,11 @@ class _SqlDocStoreBase(abc.ABC):
         )
         if graph:
             query += f" UNION ALL SELECT node_id, {owner} FROM {self._table('graph_nodes')} WHERE {wanted}"
+        if sources:
+            wanted, _ = self._dialect.in_string_array("source_id", ":ids")
+            tag, fallback = self._dialect.json_truthy_text("metadata", "pack_id"), self._dialect.json_get_safe("metadata", "source")
+            query += (f" UNION ALL SELECT source_id, COALESCE({tag}, {fallback})"
+                      f" FROM {self._table('doc_sources')} WHERE {wanted}")
         return {key for key, tag in self._fetch_all(query, {"ids": bind(ids)}) if tag and tag != pack_id}
 
     def _source_upsert_sql(self) -> str:

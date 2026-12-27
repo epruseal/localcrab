@@ -151,6 +151,7 @@ Settings와 factory 연결은 시제품에 넣지 않았다. 3단계에서 넣�
 ## 6. 재현 명령
 
 - 병합 계획: `python scripts/merge_sqlite_stores.py --source-dir <디렉터리> --out <새 파일>`. `--apply --verify`를 붙이면 병합하고 검증한다.
+- 계획에서 `graph.db`의 복합 키나 알 수 없는 그래프 형식을 거부하면 게시하지 않는다. [이관 문서 5절](./migrations.md#5-다섯-파일에서-단일-파일로)에 따라 다섯 파일을 고친 뒤 새 백업 세트를 만든다.
 - 강제 중단 시험: `python -m pytest tests/test_single_db_crash.py`.
 - 예외 주입 시험: `python -m pytest tests/test_load_chunks_single_file.py`.
 - 공유 연결 시험: `python -m pytest tests/test_single_file_store.py`.
@@ -556,7 +557,7 @@ mkdir <TMP>
 <HEAVY> <PY> <REPO>/scripts/merge_sqlite_stores.py --source-dir <DATA_PARENT>/<SETC> --publication-root <ROOT> --evidence-file <DATA_PARENT>/evidence.json
 ```
 
-- 합격: `publication mode is not ready`와 rc 2다. 계획 모드의 정상 출력이다. `source files lost required tables`가 나오면 원본에 7.1절의 늘 있어야 하는 표가 없다(#963). 종료 코드는 같으므로 문장으로 가른다. 게시하지 않고 갈래 E로 간다. 원본 세트 경로와 게시 root가 위 값과 같은지 읽는다.
+- 합격: `publication mode is not ready`와 rc 2다. 계획 모드의 정상 출력이다. `source files lost required tables`가 나오면 원본에 7.1절의 늘 있어야 하는 표가 없다(#963). `graph.db uses the old`나 `graph.db has an unknown graph schema`가 나오면 그래프가 지금 형식이 아니다(#1394). 종료 코드는 모두 같으므로 문장으로 가른다. 이 문장들이 나오면 게시하지 않고 갈래 E로 간다. 원본 세트 경로와 게시 root가 위 값과 같은지 읽는다.
 
 ```bash
 env SQLITE_TMPDIR=<TMP> <HEAVY> <PY> <REPO>/scripts/merge_sqlite_stores.py --source-dir <DATA_PARENT>/<SETC> --publication-root <ROOT> --evidence-file <DATA_PARENT>/evidence.json --apply --verify --immutable-source > <RUN>/3-merge.out 2>&1

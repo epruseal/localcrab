@@ -151,6 +151,32 @@ def test_legacy_graph_before_import(monkeypatch):
             assert snapshot(fixture.root) == before and graph.count_nodes() == 0
 
 
+def test_single_legacy_graph_notice_uses_the_open_store(new):  # noqa: F811
+    """이미 합친 옛 그래프는 읽을 수 있다. 예고는 SQL을 실행하지 않는다."""
+    assert CliRunner().invoke(main, ["init"]).exit_code == 0
+    with FixtureHandle.create() as fixture, closing(sqlite3.connect(fixture.create_legacy())) as old:
+        with closing(sqlite3.connect(new / "single.db")) as conn:
+            conn.executescript("DROP TABLE graph_nodes; DROP TABLE graph_edges;")
+            conn.executescript("\n".join(old.iterdump()))
+    get_settings.cache_clear()
+    cfg = get_settings()
+    assert cfg.single_sqlite_file
+    with closing(factory.make_graph_store(cfg)) as graph:
+        assert graph.graph_schema_state() == "legacy" and graph.count_nodes() == 0
+        statements = []
+        graph._conn.set_trace_callback(statements.append)
+        try:
+            line = notice(factory.storage_notice(cfg, graph), new)
+        finally:
+            graph._conn.set_trace_callback(None)
+        assert not statements
+        assert "복합 키 그래프" in line and "docs/migrations.md 5절" in line
+        assert IMPORT not in line and GRAPH not in line and "다섯 파일 배치" not in line
+    result = CliRunner().invoke(main, ["status"])
+    assert result.exit_code == 0 and END not in result.stdout
+    assert notice(result.stderr, new) == line
+
+
 def test_pg_legacy_graph(tmp_path):
     from tests.test_issue80_sql_graph import _pg_runtime
 
