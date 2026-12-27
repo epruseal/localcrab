@@ -107,7 +107,7 @@ def test_retry_repairs_missing_store(dep, entry, store, method):
     if store == "docs":
         assert doc["properties"]["name"] == "oldlime"
     else:
-        assert "oldlime" in vec["document"]
+        assert vec is None  # 옛 글의 벡터는 새 글과 맞지 않으므로 지운다 (#1358).
     again = _change(dep, entry, set={"name": "newlime"})
     assert again["unchanged"] and again["changed"] == {} and "partial" not in again
     graph, doc, vec, _ = _state(dep)
