@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -167,7 +168,9 @@ def test_rows_of_two_packs_with_one_distance_keep_their_order(tmp_path, monkeypa
     world.write({f"block{i}": ("p01", "evidence", world.q) for i in range(64)})
     world.warm()
     for n in (1, 2, 30):
-        fast = [h["id"] for h in world.ask(["p02", "p01"], ["lever"], n)]
+        with monkeypatch.context() as patch:
+            patch.setattr(world.vec, "_knn_matching", None)  # 거리가 같아도 모든 행을 읽지는 않는다.
+            fast = [h["id"] for h in world.ask(["p02", "p01"], ["lever"], n)]
         with monkeypatch.context() as patch:
             patch.setattr(world.vec, "_space_rows", lambda *_: None)
             assert [h["id"] for h in world.ask(["p02", "p01"], ["lever"], n)] == fast
@@ -190,6 +193,41 @@ def test_the_candidates_of_many_packs_are_those_of_the_path_that_reads_each_row(
             patch.setattr(world.vec, "_fill_ann_spaces", lambda *_: False)
             assert [h["id"] for h in world.ask(MANY, [name])] == fast
         assert seen[-1] == seen[-2] and seen[-1]
+
+
+def test_the_candidates_are_the_nearest_rows_of_the_space(world):
+    """거리가 한 바이트를 넘는 차원에서도 가까운 행부터 고른다."""
+    world.warm()
+    cache = world.vec._ann_cache
+    ham = np.random.default_rng(5).permutation(len(cache.ids))
+    where = _build_where(spaces=["claim"], pack_ids=MANY)
+    got = world.vec._scoped_candidates(cache, ham, frozenset(MANY), vs._build_predicate(where), 8, pack_only=False,
+                                       by_space=vs._space_filter(where, None))
+    of_space = [i for i, row in enumerate(cache.ids) if world.rows[row][1] == "claim"]
+    assert len(got) >= 8 and sorted(got) == sorted(sorted(of_space, key=ham.__getitem__)[:len(got)])
+
+
+def test_the_knn_of_one_pack_reads_the_vectors_of_that_pack(world, monkeypatch):
+    """팩의 조건이 없으면 sqlite-vec이 모든 팩의 벡터 조각을 읽는다. 답은 같으므로 문장을 본다."""
+    world.warm()
+    statements = []
+    world.vec._conn.set_trace_callback(statements.append)
+    world.check(["big"], ["claim"])
+    monkeypatch.setattr(world.vec, "_space_rows", lambda *_: None)
+    monkeypatch.setattr(vs, "_VEC0_K_MAX", 16)
+    world.check(["big"], [NAMES[5]])
+    world.vec._conn.set_trace_callback(None)
+    by_ids = [s for s in statements if "embedding MATCH" in s and "node_id IN" in s]
+    assert len(by_ids) == 2 and all("pack_id = 'big'" in s for s in by_ids)
+
+
+def test_a_revision_row_is_read_whatever_its_metadata_says(world):
+    """개정본을 받을지는 메타데이터의 공간이 아니라 판본이 정한다."""
+    world.write({"x": ("p01", "claim", world.q)})
+    world.sql("UPDATE vectors_kure_rowids SET id = 'vrev:x' WHERE id = 'x'")
+    world.warm()
+    cache = world.vec._ann_cache
+    assert cache.spaces[cache.ids.index("vrev:x")] == vs._SPACE_READ
 
 
 @pytest.mark.parametrize("packs", [MANY, ["big"], ["p02", "p11"]])
@@ -345,7 +383,7 @@ def test_the_row_stays_when_the_space_does_not_change(world):
 
 @both
 def test_a_failed_rewrite_keeps_the_old_row(world, monkeypatch):
-    node = next(i for i, row in world.rows.items() if row[:2] == ("big", "evidence"))
+    node = world.expected(["big"], ["evidence"])[0][1]
     conn = world.vec._conn
 
     class Broken:
@@ -398,6 +436,9 @@ def test_queries_while_another_thread_reads_the_spaces(world, monkeypatch):
     cache = world.vec._get_ann_cache()
     world.vec._conn.rollback()
     with world.vec._ann_space_lock:
+        start = time.monotonic()
+        world.check(MANY, ["claim"])
+        assert time.monotonic() - start < 2.5
         world.check_all()
         assert not cache.spaces.any()
     monkeypatch.setattr(vs, "_ANN_BLOCK_MAX", 100)  # 질의 한 번이 100행씩 채운다.
@@ -441,6 +482,7 @@ def test_a_query_of_few_packs_does_not_build_the_cache(world):
     world.rows["late"] = ("big", "lever", world.q)
     world.check(FEW, ["lever"])  # 바뀐 행만 갱신한다.
     assert world.vec._ann_cache.ids[-1] == "late"
+    assert world.vec._ann_cache.spaces.all()  # 다른 팩에서 읽어 둔 공간도 남는다.
 
 
 def test_a_common_space_keeps_the_knn_of_the_pack(world, monkeypatch):
@@ -448,12 +490,14 @@ def test_a_common_space_keeps_the_knn_of_the_pack(world, monkeypatch):
     monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 10)
     monkeypatch.setattr(vs, "_VEC0_K_MAX", 16)
     world.warm()
-    seen = _judged(monkeypatch)
+    seen, first, real = _judged(monkeypatch), [], world.vec._knn_of_space
+    monkeypatch.setattr(world.vec, "_knn_of_space", lambda *a, each: first.append(each) or real(*a, each=each))
     for packs in SCOPES[1:]:
         for name in NAMES[:4]:
             seen.clear()
             world.check(packs, [name], n=12)
             assert len(seen) < 200
+    assert first and not any(first)
 
 
 def test_a_filter_that_the_array_cannot_decide(world):

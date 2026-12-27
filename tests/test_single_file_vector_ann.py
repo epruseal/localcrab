@@ -557,7 +557,7 @@ def test_identity_candidate_filter_still_returns_only_scoped_rows(tmp_path, monk
     vec = _open(path, shared)
     called = []
 
-    def identity(cache, ham, pack_scope, predicate, budget, *, pack_only):
+    def identity(cache, ham, pack_scope, predicate, budget, *, pack_only, by_space):
         """No candidate judgement: every cached row is a candidate."""
         import numpy as np
 

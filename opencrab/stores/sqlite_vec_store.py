@@ -1853,11 +1853,11 @@ class SqliteVecStore(_SqliteConnMixin):
                    for pack, rows in matching.by_pack.items()}
             if not each and len(ids) > 1:
                 ids = {None: [node_id for wanted in ids.values() for node_id in wanted]}
-            # One more row than asked shows a tie at the cut.
             found = [(row["distance"], pack, row) for pack, wanted in ids.items()
-                     for row in self._knn_of_ids(qvec, wanted, n_results + (len(ids) > 1), pack)]
+                     for row in self._knn_of_ids(qvec, wanted, n_results, pack)]
             found.sort(key=lambda hit: hit[0])
             reason = None
+            # The row after the cut shows a tie there: when it is of another pack, its KNN gave it.
             if any(a[0] == b[0] and a[1] != b[1] for a, b in itertools.pairwise(found[:n_results + 1])):
                 reason = "tie"
             elif matching.state is not None and matching.state != self._data_version():
