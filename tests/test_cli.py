@@ -578,14 +578,14 @@ class TestIngest:
         (src_dir / "ok.txt").write_text("good content")
         (src_dir / "bad.txt").write_text("unreadable content")
 
-        real_read_text = Path.read_text
+        real_read_bytes = Path.read_bytes
 
-        def flaky_read_text(self, *args, **kwargs):
+        def flaky_read_bytes(self, *args, **kwargs):
             if self.name == "bad.txt":
                 raise OSError("simulated read failure")
-            return real_read_text(self, *args, **kwargs)
+            return real_read_bytes(self, *args, **kwargs)
 
-        with patch.object(Path, "read_text", flaky_read_text):
+        with patch.object(Path, "read_bytes", flaky_read_bytes):
             result = runner.invoke(main, ["ingest", str(src_dir), "-e", ".txt"])
 
         assert result.exit_code != 0
@@ -616,16 +616,14 @@ class TestIngest:
     def test_ingest_empty_files_only_still_exits_zero(
         self, bootstrapped, cli_env, src_dir, runner, mock_vector_store
     ):
-        """Regression guard: an empty file is silently skipped (not a
-        failure) since before #189 -- the exit-code fix must not reclassify
-        that skip as a failure. Only the `except` branch may raise the
-        process's exit code."""
+        """빈 파일은 건너뛴 까닭을 알리고 실패로 세지 않는다."""
         (src_dir / "empty.txt").write_text("")
 
         result = runner.invoke(main, ["ingest", str(src_dir), "-e", ".txt"])
 
         assert result.exit_code == 0
         assert "Ingested 0/1 files." in result.output
+        assert "Skipped empty file: empty.txt" in result.output
 
     # --- Data directory guard (#520) ---
     def test_ingest_skips_files_under_data_dir(
