@@ -158,6 +158,7 @@ def test_query_thread_and_worker_first_wake_share_one_cold_build(monkeypatch) ->
     doc_store = MagicMock()
     doc_store.available = True
     doc_store.list_nodes = MagicMock(return_value=[_node("a", pack_id="A")])
+    doc_store.get_node_docs.return_value = {("claim", "a"): _node("a", pack_id="A")}
     doc_store.bm25_fingerprint = MagicMock(return_value=(1, ""))
 
     hybrid = _hybrid(doc_store)

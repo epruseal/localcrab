@@ -44,6 +44,9 @@ def test_hybrid_query_expands_graph_from_bm25_anchor_for_relation_intent() -> No
         available = False
 
     class FakeDocStore:
+        def get_node_docs(self, keys):
+            return {("claim", "rock-panel"): self.list_nodes(limit=50000)[0]}
+
         def list_nodes(self, limit: int = 100):
             assert limit >= 50000
             return [

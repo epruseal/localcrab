@@ -90,6 +90,8 @@ def test_t8_bm25_include_unpackaged_passes_legacy() -> None:
 
 
 def _hybrid(doc_store) -> HybridQuery:
+    if isinstance(doc_store, MagicMock):
+        doc_store.get_node_docs.side_effect = lambda keys: {key: _node(key[1], pack_id="A") for key in keys}
     vector = MagicMock()
     vector.available = False
     graph = MagicMock()
@@ -514,6 +516,9 @@ def test_398_legacy_build_reads_nodes_once_and_reports_unknown_total() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
+        def get_node_docs(self, keys):
+            return {(n["space"], n["node_id"]): n for n in nodes}
+
         def list_nodes(self, limit):
             self.calls += 1
             return nodes
@@ -634,7 +639,7 @@ def test_398_search_keeps_hits_and_warnings_from_one_state(monkeypatch) -> None:
 
     def search_then_swap(*args, **kwargs):
         hybrid._bm25.state = second_state
-        return [{"node_id": "first"}]
+        return [_node("first", pack_id="A")]
 
     first_index.search.side_effect = search_then_swap
     monkeypatch.setattr(hybrid._bm25, "_native_probe", lambda _store: None)
@@ -684,6 +689,9 @@ def test_398_ready_legacy_hot_path_detects_change_via_fallback_marker() -> None:
     class LegacyStore:
         def __init__(self, nodes):
             self.nodes = nodes
+
+        def get_node_docs(self, keys):
+            return {(n["space"], n["node_id"]): n for n in self.nodes}
 
         def list_nodes(self, limit):
             return self.nodes
@@ -782,7 +790,7 @@ def test_398_probe_failure_racing_worker_publish_keeps_hits_and_warnings_from_on
         # already holds this call's local ``state`` variable (S1), so it is
         # unaffected -- the mixing mutation below targets this exact spot.
         hybrid._bm25.state = s2
-        return [{"node_id": "s1-hit"}]
+        return [_node("s1-hit", pack_id="A")]
 
     s1_index = MagicMock()
     s1_index.search = MagicMock(side_effect=s1_search_then_second_publish)
@@ -814,7 +822,7 @@ def test_398_probe_failure_racing_worker_publish_keeps_hits_and_warnings_from_on
         )
         # This test's probe always fails, so correct code deterministically
         # re-fetches S1 (no scheduler-luck race to arbitrate).
-        assert hits == [{"node_id": "s1-hit", "source": "bm25"}]
+        assert [(h["node_id"], h["source"]) for h in hits] == [("s1-hit", "bm25")]
         # S1: total=2, indexed=1 -> partial. S2: total=2, indexed=2 -> no
         # partial. That sign difference is what the mixing mutation flips.
         assert any("partial rows" in w for w in warnings)
@@ -1013,6 +1021,9 @@ def test_422_search_restale_during_inflight_build_does_not_discard_candidate(
         def __init__(self, nodes: list[dict]) -> None:
             self.nodes = nodes
 
+        def get_node_docs(self, keys):
+            return {(n["space"], n["node_id"]): n for n in self.nodes}
+
         def list_nodes(self, limit: int) -> list[dict]:
             return self.nodes
 
@@ -1113,6 +1124,9 @@ def test_422_late_external_write_during_build_needs_one_more_cycle_then_converge
     class LegacyStore:
         def __init__(self, nodes: list[dict]) -> None:
             self.nodes = nodes
+
+        def get_node_docs(self, keys):
+            return {(n["space"], n["node_id"]): n for n in self.nodes}
 
         def list_nodes(self, limit: int) -> list[dict]:
             return self.nodes
@@ -1245,6 +1259,9 @@ def test_422_slow_build_with_hammering_search_converges_within_bounded_time() ->
     class LegacyStore:
         def __init__(self, nodes: list[dict]) -> None:
             self.nodes = nodes
+
+        def get_node_docs(self, keys):
+            return {(n["space"], n["node_id"]): n for n in self.nodes}
 
         def list_nodes(self, limit: int) -> list[dict]:
             return self.nodes

@@ -2622,6 +2622,31 @@ class HybridQuery:
                 self._bm25.mark_stale()
         return self._bm25.state
 
+    def _current_bm25_hits(self, hits: list[dict[str, Any]], pack_ids: list[str]) -> list[dict[str, Any]]:
+        """Keep the memory index scores, but read the current owners and content once (#1027)."""
+        keys = {(h["space"], h["node_id"]) for h in chain(hits, getattr(hits, "more", ()))}
+        if not keys:
+            return hits
+        rows = self._doc_store.get_node_docs(keys)
+        allowed = set(pack_ids)
+
+        def current(batch: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+            kept = []
+            for hit in batch:
+                node = rows.get((hit["space"], hit["node_id"]))
+                if not in_pack_scope(node, allowed):
+                    continue
+                text = _bm25_mod._node_text(node)
+                if text != hit.get("text"):
+                    hit.pop(RARE_NAME, None)
+                    hit.pop(SURE_NAMES, None)
+                hit.update(source="bm25", text=text, pack_id=scope_pack_id(node),
+                           node_type=node["node_type"], properties=node["properties"])
+                kept.append(hit)
+            return kept
+
+        return hits.changed(current) if isinstance(hits, WordHits) else current(hits)
+
     def _bm25_search_state(
         self,
         question: str,
@@ -2661,8 +2686,7 @@ class HybridQuery:
                 include_unpackaged=include_unpackaged,
                 **exclude,
             )
-            for hit in (*hits, *getattr(hits, "more", ())):
-                hit["source"] = "bm25"
+            hits = self._current_bm25_hits(hits, pack_ids)
             if state.total_rows is None or state.indexed_rows < state.total_rows:
                 # The rows of other packs decide which nodes the index window holds, so the
                 # counts of a cut window must not reach the scores (#781, #1305).
