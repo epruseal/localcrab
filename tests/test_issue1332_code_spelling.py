@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import sqlite3
 from collections import Counter
 from typing import Any
@@ -105,7 +106,7 @@ def test_a_word_and_a_number_are_not_always_a_code(question):
 
 
 @pytest.mark.parametrize(("question", "sure"), [
-    ("KT 4417로", True), ("KT 4417급", True), ("KT-4417도", True), ("KT-4417인", True), ("IS 300", True), ("KT\u20114417", True), ("B-101호", False)])
+    ("KT 4417로", True), ("KT 4417급", True), ("KT-4417도", True), ("KT-4417인", True), ("IS 300", True), ("PC 2 설정", False), ("AI 3 대 강국", False), ("PC-2 설정", True), ("PC 12", True), ("KT\u20114417", True), ("B-101호", False)])
 def test_the_word_after_a_code_tells_whether_it_is_sure(question, sure):
     [code] = codes(question)
     assert code.sure == sure
@@ -116,9 +117,19 @@ def test_the_word_after_a_code_tells_whether_it_is_sure(question, sure):
     ("S47", "The company's 47 stores. COMPANY\u2019S 47. size s 47 S 47", "The company's 47 stores. COMPANY\u2019S 47. size s 47 S47"),
     ("NO47", "No 47 no 47 No.47 NO 47 no-47", "No 47 no 47 No.47 NO47 NO47"),
     ("CPU90", "CPU 90도 CPU 90% CPU 90.5 CPU 90은 CPU-90도", "CPU 90도 CPU 90% CPU 90.5 CPU90은 CPU90도"),
+    ("K1200R", "k 1200 r, K 1200R", "K1200R, K1200R"),
     ("KT4417", "KT 4417개 KT 4417급 kt 4417, KT, 4417", "KT 4417개 KT4417급 KT4417, KT, 4417")])
 def test_a_text_has_a_code_only_where_a_reader_sees_one(question, text, read):
     assert as_asked(question, text) == read
+
+
+def test_a_text_without_each_number_of_a_code_costs_no_pattern():
+    """숫자는 어느 꼴에서도 나뉘지 않는다. 그래서 숫자가 하나라도 없는 글은 정규식 없이 그대로다."""
+    [code] = codes("QX7-R20")
+    for text in ("", "숫자가 없는 글", "QX7만 있다", "R20만 있다", "7과 20", "QX 7 R20, qx7r20", "QX77 R200"):
+        assert code.read(text) == code._replace(digits=()).read(text), text
+    unread = code._replace(pattern=None)
+    assert [unread.read(text) for text in ("숫자가 없는 글", "QX7만 있다", "R20만 있다")] == ["숫자가 없는 글", "QX7만 있다", "R20만 있다"]
 
 
 @pytest.mark.parametrize(("question", "names"), [
@@ -189,7 +200,7 @@ def test_the_node_search_looks_for_the_last_word_with_particles():
 # ───────────────────── 두 검색의 답 ─────────────────────
 
 WRITTEN = ["KT-4417 표시는", "KT4417 표시는", "KT 4417을 보면", "KT4417은", "KT_4417 표시는", "KT-4417입니다"]
-ASKED = ["KT4417 뜻", "KT4417", "KT-4417 뜻", "KT 4417로 멈춤", "KT-4417인데", "KT-4417급", "KT4417급", "KT4417인데", "KT-4417 error"]
+ASKED = ["KT4417 뜻", "KT4417", "KT-4417 뜻", "KT 4417로 멈춤", "KT 4417급", "KT 4417인데", "KT-4417인데", "KT-4417급", "KT4417급", "KT4417인데", "KT-4417 error"]
 
 
 def _lines(outcome: Any) -> list[str]:
@@ -209,6 +220,24 @@ def test_every_form_finds_every_form(store, monkeypatch, where, written):  # noq
         assert all(SURE_NAMES not in hits[near] for near in NEAR if near in hits), question
         outcome = ask(question)
         assert outcome.results[0].node_id == "right" and _lines(outcome) == [], question
+
+
+@pytest.mark.parametrize("where", ["source", "node"])
+@pytest.mark.parametrize(("forms", "near"), [
+    (["LMNO-512", "LMNO512", "LMNO 512", "lmno_512"], ["LMNO-513 표시", "LMNO 상자에 512 개"]),
+    (["QX7-R20", "QX7R20", "QX-7R20", "QX-7-R20", "QX 7R20"], ["QX7-R21 표시", "R20 부품 상자", "QX 부품"]),
+    (["ZT-12", "ZT12", "ZT 12", "zt_12"], ["ZT-13 표시", "ZT 상자에 12 개"])])
+def test_a_code_of_another_shape_is_found_in_every_form(store, where, forms, near):  # noqa: F811
+    """글자가 넷인 코드, 조각이 넷인 코드, 숫자가 둘인 코드도 같다. ``QX7``과 ``R20``은 저마다도 확실한 이름이다."""
+    for written in forms:
+        rows = {**OTHER, **{f"near{i}": text for i, text in enumerate(near)}, "right": f"{written} 이송 벨트의 장력이 풀린 것이다"}
+        of_sources, of_nodes, ask = store({}, rows) if where == "source" else store(rows, {})
+        for asked in forms:
+            name = asked.lower() if "_" in asked else re.sub(r"\W", "", asked).lower()
+            hits = (of_sources if where == "source" else of_nodes)(f"{asked} 뜻")
+            assert [hit["node_id"] for hit in hits if name in hit.get(SURE_NAMES, ())] == ["right"], (written, asked)
+            outcome = ask(f"{asked} 뜻")
+            assert outcome.results[0].node_id == "right" and _lines(outcome) == [], (written, asked)
 
 
 def _told(hits: Any) -> Any:
@@ -361,6 +390,37 @@ def test_a_measure_after_a_word_marks_no_text(store, where, question, right, wro
     assert ask(question).results[0].node_id == "right"
 
 
+LOOKS = {  # 코드로 보이기만 하는 질문과, 답이 될 글. 뒤의 셋은 코드이지만 글에는 적힌 꼴만 있다.
+    "CPU 90도 넘으면": "CPU 90도 이상은 위험하다", "TV 100만 원 이하": "TV 100만 원 이하 제품을 추천한다", "USD 100만 이상": "USD 100만 넘게 보낸다",
+    "GPU 8장으로": "GPU 8장을 꽂는다", "API 3개": "API 3개를 연다", "CPU 90도": "CPU 90도 경고", "VIP 100인": "VIP 100인 초대", "PDF 12면": "PDF 12면을 연다",
+    "HTTP 30초": "HTTP 30초 제한", "MT 100인 이상": "MT 100인 버스", "CPU 90% 넘으면": "CPU 90% 경고", "SSD 512GB는": "SSD 512GB를 단다",
+    "from 110 to 730 volts": "It runs from 110 to 730 volts", "It's 300": "It's 300 now",
+    "A100 GPU 메모리": "A100 GPU 메모리 용량", "S24 배터리": "S24 배터리 용량", "TO730 사료": "TO730 사료 봉투"}
+
+
+@pytest.mark.parametrize("question", LOOKS)
+def test_a_question_that_only_looks_like_a_code_keeps_its_answer(store, monkeypatch, question):  # noqa: F811
+    """코드를 모를 때와 두 검색의 결과, 최종 답과 경고, 고른 팩이 모두 같다."""
+    near = ["a 100 percent cotton shirt", "The men's 24 shops", "TV 100 화면", "CPU는 90 넘게", "GPU, 8", "PDF 1 2", "She wrote a 730 page book", "It goes to 730"]
+    rows = {**OTHER, **{f"near{i}": text for i, text in enumerate(near)}, "right": LOOKS[question]}
+    of_sources, of_nodes, ask = store(rows, rows)
+    packs = [PackInfo(pack_id=f"p{i}", title=title) for i, title in enumerate(("명산 100 안내", "90 모음", "8 기 동문", "3 대 이야기", "12 간지", "300 용사", "512 마을"))]
+
+    def answer() -> Any:
+        outcome = ask(question)
+        return (_told(of_sources(question)), of_sources(question).absent_names, _told(of_nodes(question)), of_nodes(question).absent_names,
+                [(r.node_id, r.score) for r in outcome.results], outcome.warnings, score_packs(question, packs))
+
+    now = answer()
+    monkeypatch.setattr(code_spell, "_CODE_RE", re.compile("(?!)"))
+    codes.cache_clear()
+    try:
+        assert now == answer()
+    finally:
+        codes.cache_clear()
+    assert now[4][0][0] == "right" or not re.search("[가-힣]", question)  # 한글이 없는 질문은 유사도가 정한다(#1314).
+
+
 def test_a_measure_after_a_word_chooses_no_pack():
     packs = [PackInfo(pack_id="hills", title="명산 100 안내")]
     assert score_packs("TV 100만 원 이하 추천", packs) == []
@@ -409,6 +469,25 @@ def test_too_many_sources_are_not_read(make, monkeypatch):  # noqa: F811
     assert found == [{"one"}, {"one", "two"}]
 
 
+@pytest.mark.parametrize(("question", "text"), [("A100", "a 100 percent cotton shirt"), ("S240", "The men's 240 shops"), ("TO730", "It goes from 110 to 730 volts")])
+def test_too_many_sources_with_only_the_words_of_a_code_are_left_out(make, monkeypatch, question, text):  # noqa: F811
+    """빈칸이 들면 보통 말로 보이는 코드는 상한을 넘으면 붙여 적은 꼴만 센다. 읽지 않은 행이 많은 이름은 드문 이름이 아니다."""
+    split = f"{question[:-3]}-{question[-3:]}"
+    hq = make({}, {**OTHER, **{f"many{i:02d}": f"{text} {i}" for i in range(12)}, "right": f"{question} 부품", "under": f"{split.replace('-', '_')} 부품"})
+    monkeypatch.setattr(source_rank, "MOST_RESPELLED", 11)
+    hits = hq._fts_search(question, None, 50, pack_ids=["a"])
+    assert {hit["node_id"] for hit in hits} == {"right"} and hits[0][SURE_NAMES] == (question.lower(),)
+    apart = hq._fts_search(split, None, 50, pack_ids=["a"])
+    assert "right" in {hit["node_id"] for hit in apart} and apart.common_names == {question.lower()} and not any(SURE_NAMES in hit for hit in apart)
+
+
+def test_too_many_sources_with_a_longer_code_are_all_taken(make, monkeypatch):  # noqa: F811
+    """조각이 셋이면 앞 조각이 한 글자여도 보통 말로 보이지 않는다."""
+    hq = make({}, {**OTHER, **{f"many{i:02d}": f"K-1200-R 점검 {i}" for i in range(12)}})
+    monkeypatch.setattr(source_rank, "MOST_RESPELLED", 11)
+    assert len(hq._fts_search("K1200R", None, 50, pack_ids=["a"])) == 12
+
+
 @pytest.mark.parametrize("question", ["kt_4417 뜻", "KT-4417 뜻", "KT 4417 뜻", "QX1-R20 뜻"])
 def test_the_source_search_counts_a_code_once(make, monkeypatch, question):  # noqa: F811
     """낱말의 꼴로 이미 센 자리를 코드의 꼴로 또 세지 않는다. 다른 꼴을 찾지 않을 때와 점수가 같다."""
@@ -419,7 +498,7 @@ def test_the_source_search_counts_a_code_once(make, monkeypatch, question):  # n
         return hit["score"]
 
     found = {ending: score(ending) for ending in ("", "은", "이다")}
-    monkeypatch.setattr(source_rank._Forms, "code_rows", lambda *_a: [])
+    monkeypatch.setattr(source_rank._Forms, "code_rows", lambda *_a: ([], 0))
     assert set(found.values()) == {score("은")}
 
 
@@ -458,15 +537,6 @@ def test_a_question_without_a_code_reads_nothing_more(make, monkeypatch, questio
 # ───────────────────── 유사도의 몫 (#1338) ─────────────────────
 
 
-@pytest.fixture(params=[True, False], ids=["split-is-sure", "split-is-not-sure"])
-def split_is_sure(request, monkeypatch):
-    monkeypatch.setattr(code_spell, "SPLIT_IS_SURE", request.param)
-    codes.cache_clear()
-    yield request.param
-    monkeypatch.undo()
-    codes.cache_clear()
-
-
 def _weighed(hq: Any, question: str) -> tuple[float, float, list[tuple[str | None, float]]]:
     """잰 덮은 정도, 섞을 때 쓴 덮은 정도, 답을 준다. 드문 식별자의 예외가 걸리면 둘째가 1이다."""
     with patch.object(query_module, "mix_similarity", wraps=query_module.mix_similarity) as mix:
@@ -477,7 +547,7 @@ def _weighed(hq: Any, question: str) -> tuple[float, float, list[tuple[str | Non
 
 @pytest.mark.parametrize("where", ["node", "source"])
 @pytest.mark.parametrize("question", ["What does KT4417 mean?", "What does KT-4417 mean?", "What does KT 4417 mean?", "what does kt_4417 mean?"])
-def test_the_form_in_a_text_does_not_change_the_share_of_the_similarity(make, monkeypatch, split_is_sure, question, where):  # noqa: F811
+def test_the_form_in_a_text_does_not_change_the_share_of_the_similarity(make, monkeypatch, question, where):  # noqa: F811
     """글이 코드를 어느 꼴로 적었든 덮은 정도, 드문 식별자의 예외, 차례와 점수가 질문의 꼴로 적은 글과 같다."""
     monkeypatch.setattr(sure_tests, "_embed", lambda texts: [[c, math.sqrt(1 - c * c)] for c in (
         0.1 if "장력" in text else 0.7 if "사료" in text else 1.0 for text in texts)])
@@ -490,13 +560,10 @@ def test_the_form_in_a_text_does_not_change_the_share_of_the_similarity(make, mo
         assert all(answer == answers[0] for answer in answers[1:]), ending
         cover, used, results = answers[0]
         assert 0 < cover < 1
-        sure = split_is_sure or asked in ("KT4417", "kt_4417")  # 한 낱말로 적은 코드는 전부터 확실한 이름이다(#1322).
-        assert used == (1.0 if sure else cover)
-        if sure:
-            assert results[0][0] == "right"
+        assert used == 1.0 and results[0][0] == "right"
 
 
-def test_a_code_has_the_words_that_the_question_writes(split_is_sure):
+def test_a_code_has_the_words_that_the_question_writes():
     """덮은 정도에서 나눠 적은 코드는 두 낱말, 붙여 적은 코드는 한 낱말이다."""
     covers = {question: {_cross_scores(question, {"only": text}, (0, {})).cover for text in ("KT4417", "KT-4417", "KT 4417", "KT_4417")}
               for question in ("KT4417 error", "KT-4417 error", "KT 4417 error", "KT_4417 error")}
