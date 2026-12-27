@@ -206,16 +206,19 @@ def question_names(text: str) -> set[str]:
 SURE_NAMES = "_sure_names"
 # #1322: so many hits of each word search with such a name are raised, and are found for it.
 SURE_NAME_HITS = 2
-_SURE_NAME_RE = re.compile(r"(?=.*[A-Za-z])(?=.*[0-9])|[^_]_+[^_]|[a-z][A-Z]")
+_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_SURE_NAME_RE = re.compile(r"(?![0-9]+[A-Za-z]*$)(?=.*[A-Za-z])(?:.*[0-9]|.*[^_]_+[^_]|.*[a-z][A-Z])")
 
 
 def sure_names(text: str) -> set[str]:
     """The names of a QUESTION that no common word looks like, in lower case (#1322).
 
     Such a name has letters and digits ("KT4417"), an underscore inside ("lantern_sync") or a
-    capital after a small letter ("lanternSync"). An acronym and an English word are not sure.
+    capital after a small letter ("lanternSync"). An acronym, an English word and a number, also
+    one with a unit ("220V"), are not sure.
     """
-    return question_names(text) & {word.lower() for word in _NAME_RE.findall(text) if _SURE_NAME_RE.search(word)}
+    names = question_names(text)
+    return {word.lower() for word in _WORD_RE.findall(text) if word.lower() in names and _SURE_NAME_RE.match(word)}
 
 
 WordCounts = tuple[int, Mapping[str, int]]

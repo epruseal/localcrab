@@ -95,7 +95,8 @@ def _without_the_rule(monkeypatch: Any, ask: Any) -> Any:
 @pytest.mark.parametrize("text, names", [
     ("KT4417 때문에", {"kt4417"}), ("M8x40을 조인다", {"m8x40"}), ("lantern_sync가 멈춤", {"lantern_sync"}),
     ("lanternSync는", {"lanternsync"}), ("KT4417 or ZQ9", {"kt4417", "zq9"}),
-    ("API query 2024 Lantern HTTP", set()), ("_private 1_000", {"1_000"}), ("벨트가 멈춤", set()),
+    ("API query 2024 Lantern HTTP", set()), ("_private 1_000 _9", set()), ("벨트가 멈춤", set()),
+    ("220V 10kg 24h 1080p 20mAh", set()), ("2SC1815와 10x20", {"2sc1815", "10x20"}), ("KT4417" + "_" * 8000, set()),
 ])
 def test_only_a_name_that_no_common_word_looks_like_is_sure(text, names):
     assert sure_names(text) == names
@@ -132,7 +133,7 @@ def test_an_identifier_common_in_another_space_is_common(make, monkeypatch, sour
     assert _shape(_ask(hq, spaces=["evidence"])) == _shape(_without_the_rule(monkeypatch, lambda: _ask(hq, spaces=["evidence"])))
 
 
-@pytest.mark.parametrize("word", ["API", "query", "2024"])
+@pytest.mark.parametrize("word", ["API", "query", "2024", "220V"])
 def test_a_word_that_is_not_sure_changes_nothing(make, monkeypatch, word):
     nodes = {**BASE, "right": RIGHT.replace("KT4417", word)}
     hq = make(nodes, nodes)
