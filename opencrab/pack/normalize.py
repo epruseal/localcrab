@@ -373,8 +373,9 @@ def row_error(kind: str, row: object) -> RowError | None:
         if not valid_id(row.get("target_id") or row.get("to_id")):
             return RowError.TARGET
         label = row.get("label")
-        if not label and "relation" in row:
-            label = row["relation"]
+        relation = row.get("relation")
+        if not label and relation is not None and relation != "":
+            label = relation
         if label is not None and not isinstance(label, str):
             return RowError.LABEL
     if row.get("properties") and not isinstance(row["properties"], dict):

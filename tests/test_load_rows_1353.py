@@ -10,11 +10,13 @@ from opencrab.pack import load as loader
 from opencrab.pack.gates.dangling import check_pack
 from opencrab.pack.gates.grammar_fit import predict_grammar_fit
 from opencrab.pack.gates.score import grade_pack
+from opencrab.pack.jsonl_io import seal_jsonl
+from opencrab.pack.normalize import RowError, row_error
 from opencrab.pack.schema import PackSchemaError
 from tests.test_issue1197_load_audit import _incremental, _load_rows
 from tests.test_load_receipts import load, mode  # noqa: F401
 from tests.test_pack_gates_score import _base, _ge
-from tests.test_single_incremental_load import PACK, _chunk, _edge, _node, _write_jsonl
+from tests.test_single_incremental_load import OTHER, PACK, _chunk, _edge, _node, _write_jsonl
 
 EDGE = _edge("link", "a", "b")
 CHUNK = dict(_chunk(11), document_id="a", metadata={"evidence_index": 1})
@@ -85,6 +87,46 @@ def test_prediction_keeps_readable_rows_with_bad_properties():
     result = predict_grammar_fit(nodes, edges)
     assert (result["skipped_nodes"], result["skipped_edges"], result["missing_endpoint"]) == (0, 0, 0)
     assert (result["total_edges"], result["violations"], result["pass"]) == (2, 1, False)
+
+
+def test_empty_alias_cannot_hide_a_bad_label(load):  # noqa: F811
+    nodes = [_node("a"), _node("b"), _node("c")]
+    sibling = _edge("other", "a", "c")
+    _incremental(load, nodes, [EDGE, sibling], [CHUNK])
+    live = load.live()
+    with pytest.raises(PackSchemaError, match="label"):
+        _incremental(load, nodes, [dict(EDGE, label=[], relation=None), sibling], [CHUNK])
+    for value in ([], {}, 0, False):
+        for alias in ({}, {"relation": None}, {"relation": ""}):
+            bad = dict(EDGE, label=value, **alias)
+            assert row_error("edge", bad) == RowError.LABEL
+            with pytest.raises(PackSchemaError, match="label"):
+                load.edges([bad, sibling], replace_changed=True)
+        for label in ("", None):
+            assert row_error("edge", dict(EDGE, label=label, relation=value)) == RowError.LABEL
+        assert load.edges([dict(EDGE, label=value, relation="CITES")]) == (1, 0, 0)
+    assert load.live() == live
+
+
+def test_absent_or_blank_labels_still_skip(load):  # noqa: F811
+    assert load.nodes([_node("a"), _node("b")]) == (2, 0, 0)
+    bare = {"source_id": "a", "target_id": "b"}
+    edges = [{**bare, **label, **alias} for label in ({}, {"label": None}, {"label": ""})
+             for alias in ({}, {"relation": None}, {"relation": ""})]
+    assert load.edges(edges) == (0, len(edges), 0)
+
+
+def test_present_endpoint_takes_precedence_over_alias(tmp_path):
+    _write_jsonl(tmp_path / "nodes.jsonl", [_node("a"), _node("b")])
+    path = tmp_path / "edges.jsonl"
+    alias = {"from_id": "a", "to_id": "b", "label": "CITES"}
+    _write_jsonl(path, [alias])
+    assert check_pack(tmp_path)["ok"]
+    for key in ("source_id", "target_id"):
+        for value in ("", None, [], False, 0):
+            _write_jsonl(path, [{**alias, key: value}])
+            assert check_pack(tmp_path)["reasons"] == ["dangling>0"]
+            assert grade_pack(tmp_path)["sections"]["integrity"] == 12
 
 
 def test_empty_values_match_empty_objects_in_both_gates(tmp_path):
@@ -190,6 +232,20 @@ def test_one_error_shows_only_the_first_five_locations(load):  # noqa: F811
     assert "총 7건" in message and ".jsonl:5" in message and ".jsonl:6" not in message
 
 
+def test_deep_json_counts_with_other_row_errors(load):  # noqa: F811
+    live, audit = load.live(), _load_rows(load.env)
+    path = load._file([_node("first")])
+    depth = 10_000
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("[" * depth + "]" * depth + "\n{}\n")
+    with principal_scope(load.env.principal), pytest.raises(PackSchemaError) as caught:
+        loader.load_nodes(PACK, path, load.env.builder, {})
+    message = str(caught.value)
+    assert "총 2건" in message and f"{path.name}:2 JSON을 읽을 수 없다" in message
+    assert f"{path.name}:3 id" in message
+    assert load.live() == live and _load_rows(load.env) == audit
+
+
 @pytest.mark.parametrize("changed", [True, False])
 def test_prepared_load_checks_the_tail_and_changed_files(load, changed):  # noqa: F811
     good = [_node("first"), _node("last")]
@@ -204,13 +260,94 @@ def test_prepared_load_checks_the_tail_and_changed_files(load, changed):  # noqa
     assert "first" not in load.live()["nodes"]
 
 
-def test_prepared_load_rejects_bad_source_ids_before_nodes(load):  # noqa: F811
+def _load_nodes(load, item):  # noqa: F811
     env = load.env
-    item = loader.LoadInput(PACK, load._file([_node("first")]), load._file([CHUNK, {}]), incremental=False)
-    with principal_scope(env.principal), pytest.raises(PackSchemaError, match=r"\.jsonl:2 id"):
-        with loader.prepared_load([item], builder=env.builder, lock=nullcontext):
-            pytest.fail("준비에서 거부한 입력으로 쓰기 블록을 열었다.")
-    assert "first" not in load.live()["nodes"]
+    if not item.incremental:
+        return loader.load_nodes(item.pack_name, item.nodes_file, env.builder, {})
+    live = load.live()
+    return loader.load_nodes_incremental(item.pack_name, item.nodes_file, env.builder, {}, live["nodes"],
+                                         env.graph, env.docs, live["doc_node_spaces"], vec=env.vec, sql=env.sql)
+
+
+@pytest.mark.parametrize("case", ["invalid", "changed", "interrupted"])
+def test_prepared_load_rejects_bad_source_ids_before_nodes(load, mode, monkeypatch, case):  # noqa: F811
+    env, live, audit = load.env, load.live(), _load_rows(load.env)
+    part = load.folder / "chunks.00.jsonl"
+    chunks = load.folder / "chunks.jsonl"
+    _write_jsonl(part, [CHUNK] if case == "changed" else [CHUNK, {}])
+    seal_jsonl(chunks)
+    item = loader.LoadInput(PACK, load._file([_node("first")]), chunks, mode == "incremental")
+    read = loader.numbered_lines
+    calls = []
+
+    def lines(path):
+        if path == chunks:
+            calls.append(path)
+        for line in read(path):
+            yield line
+            if path == chunks and case == "interrupted" and len(calls) == 1:
+                raise OSError("처음 읽기를 중단했다.")
+
+    def early_write(*args, **kwargs):
+        pytest.fail("짝인 청크를 검사하기 전에 쓰기를 준비했다.")
+
+    monkeypatch.setattr(loader, "numbered_lines", lines)
+    with principal_scope(env.principal), loader.prepared_load([item], builder=env.builder, lock=nullcontext):
+        if case == "changed":
+            _write_jsonl(part, [CHUNK, {}])
+            seal_jsonl(chunks)
+        monkeypatch.setattr(loader, "check_data_dir", early_write)
+        monkeypatch.setattr(loader, "_loader_shared_entry", early_write)
+        with pytest.raises(PackSchemaError, match=r"chunks\.00\.jsonl:2 id"):
+            _load_nodes(load, item)
+    assert len(calls) == (1 if case == "invalid" else 2)
+    assert load.live() == live and _load_rows(env) == audit
+
+
+def test_changed_pair_uses_new_source_ids(load, mode):  # noqa: F811
+    env = load.env
+    nodes = load._file([_node("c11"), _node("c12")])
+    chunks = load._file([CHUNK])
+    item = loader.LoadInput(PACK, nodes, chunks, mode == "incremental")
+    with principal_scope(env.principal), loader.prepared_load([item], builder=env.builder, lock=nullcontext):
+        _write_jsonl(chunks, [_chunk(12)])
+        _load_nodes(load, item)
+        assert env.vec.get_by_id("c11") is not None
+        assert env.vec.get_by_id("c12") is None
+
+
+@pytest.mark.parametrize("kind", ["nodes", "chunks", "paired"])
+@pytest.mark.parametrize("budget", [1, 100_000])
+def test_prepared_errors_belong_to_one_pack(load, kind, budget):  # noqa: F811
+    env, live = load.env, load.live()
+    good = loader.LoadInput(OTHER, load._file([_node("good")]), incremental=False)
+    nodes = None if kind == "chunks" else load._file([_node("bad")] + ([{}] if kind == "nodes" else []))
+    chunks = None if kind == "nodes" else load._file([CHUNK, {}])
+    bad = loader.LoadInput(PACK, nodes, chunks, False)
+    with principal_scope(env.principal), loader.prepared_load(
+            [good, bad], builder=env.builder, lock=nullcontext, max_bytes=budget):
+        assert _load_nodes(load, good) == (1, 0, 0)
+        audit = _load_rows(env)
+        with pytest.raises(PackSchemaError, match=r"\.jsonl:2 id"):
+            if nodes is None:
+                loader.load_chunks(PACK, chunks, env.vec, env.docs, sql=env.sql)
+            else:
+                _load_nodes(load, bad)
+    assert "good" in loader.live_pack_state(OTHER, env.graph, env.docs, env.vec)["nodes"]
+    assert load.live() == live and _load_rows(env) == audit
+
+
+def test_unreadable_pair_fails_at_chunk_load(load):  # noqa: F811
+    env = load.env
+    chunks = load._file([CHUNK])
+    seal_jsonl(chunks)
+    chunks.write_text("", encoding="utf-8")
+    item = loader.LoadInput(PACK, load._file([_node("first")]), chunks, False)
+    with principal_scope(env.principal), loader.prepared_load([item], builder=env.builder, lock=nullcontext):
+        assert _load_nodes(load, item) == (1, 0, 0)
+        with pytest.raises(RuntimeError, match="완결 표지와 파일이 다르다"):
+            loader.load_chunks(PACK, chunks, env.vec, env.docs, sql=env.sql)
+    assert "first" in load.live()["nodes"]
 
 
 def test_preparation_checks_each_unchanged_file_once(load, monkeypatch):  # noqa: F811

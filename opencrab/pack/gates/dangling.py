@@ -73,8 +73,8 @@ def check_pack(pack_dir: Path | str, *, ev_lt_ok: bool = False) -> dict[str, Any
         if isinstance(e, dict):
             unread.update(("엣지", "properties", name) for name in unread_edge_fields(e))
         # 객체가 아닌 행과 문자열이 아닌 참조는 어떤 노드에도 닿지 않으므로 dangling이다.
-        if (not isinstance(e, dict) or not is_ref(e.get(EDGE_SRC) or e.get("from_id"), ids)
-                or not is_ref(e.get(EDGE_TGT) or e.get("to_id"), ids)):
+        if (not isinstance(e, dict) or not is_ref(e.get(EDGE_SRC, e.get("from_id")), ids)
+                or not is_ref(e.get(EDGE_TGT, e.get("to_id")), ids)):
             dangling += 1
     chunks = list(check_rows("chunk", iter_jsonl(cfile, missing_ok=True), extra, relaxed=ev_lt_ok))
     n_chunk = len(chunks)
