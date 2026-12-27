@@ -1422,7 +1422,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 
 결과 항목의 `text`, `metadata`, `graph_context`, `relations`에 든 문자열은 `QUERY_FIELD_CHAR_LIMIT`(글자 수)을 넘을 때만 `cap_query_item`이 앞부분만 싣는다. 접힌 결과의
 `metadata.folded_duplicates.members`는 각각 결과 항목으로 처리한다.
-`selected_packs[i]`의 문자열도 같은 상한을 받는다. 항목의 `truncation` 키는 문자열이 잘렸거나 `text`가 변형됐을 때만 붙는다. 원문과 노드의 글을 함께 실은 `text`는 잘리지 않았으면 변형으로 치지 않는다(#1068).
+`selected_packs[i]`의 문자열도 같은 상한을 받는다. 항목의 `truncation` 키는 문자열이 잘렸거나 노드를 읽지 못해 `text`를 비웠을 때만 붙는다. 원문과 노드의 글을 함께 실었다는 이유로는 붙지 않는다(#1068).
 
 ```json
 {"limit_chars": 4000,
@@ -1440,9 +1440,8 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   목록이 있으면 `full_text_tool`은 `ontology_get_source_range`다. 각 항목을 그대로 `source_locator` 인자로 넘긴다.
   원문을 모두 보였으면 이어 붙였다는 이유로 잘림 표시를 하지 않는다.
 - `full_text_tool: "ontology_get_node"`는 잘린 부분이 노드의 글이고 그 노드를 읽을 수 있을 때 붙는다(#1068). 항목의 `node_id`를 넘기면 지금 저장된 속성을 자르지 않고 돌려준다.
-- `source_locator`와 `full_text_tool: "ontology_get_source_range"`는 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. `text`에 변형 표지가 없다. 증명 무효화 표지가 없다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 표시되는 `text`가 source 본문과 바이트 단위로 같거나 증명된 본문의 앞 4000자와 글자 단위로 같다.
-- `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator도 노드를 읽는 도구도 붙지 않았을 때만 붙는다.
-- 노드를 읽지 못해 색인용 글을 비웠을 때도 `full_text_unavailable`을 붙인다.
+- `source_locator`와 `full_text_tool: "ontology_get_source_range"`는 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 자르기 전의 `text`가 그 source 본문 하나와 글자까지 같다.
+- `full_text_unavailable`은 `text`가 잘렸거나 노드를 읽지 못한 항목에서 locator도 노드를 읽는 도구도 붙지 않았을 때만 붙는다.
 - `opencrab/stores/_source_integrity.py`의 `validate_source_row_payload`가 병합 전의 글과 저장된 본문이 같은지 판정한다.
   표시할 글은 그 행들로 다시 만들고, 잘리는 위치는 줄바꿈을 포함해 센다.
 - `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 원문의 UTF-8 바이트 구간을 읽는다.

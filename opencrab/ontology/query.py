@@ -211,11 +211,8 @@ class QueryResult:
     # pipeline only through ``to_cap_item`` and never through ``to_dict``.
     provenance: dict[str, str] | None = field(default=None, repr=False)
     cut_proofs: list[dict[str, str] | None] = field(default_factory=list, repr=False)
-    provenance_invalidated: bool = field(default=False, repr=False)
-    text_transformed: bool = field(default=False, repr=False)
-    # Length of the proven source text when ``text`` is its exact 4000 character
-    # prefix left by a merge. None otherwise.
-    source_chars: int | None = field(default=None, repr=False)
+    # The node could not be read, so ``text`` does not have its content.
+    node_unread: bool = field(default=False, repr=False)
     folded_members: list[QueryResult] = field(default_factory=list, repr=False)
     source_id: str | None = field(default=None, repr=False)
     # #1068: ontology_get_node returns what a cut of ``text`` takes away.
@@ -282,12 +279,8 @@ class QueryResult:
             item[_PRIVATE_PROVENANCE] = dict(self.provenance)
         if self.cut_proofs:
             item[CUT_PROOFS] = self.cut_proofs
-        if self.provenance_invalidated:
-            item[_PRIVATE_PROVENANCE_INVALIDATED] = True
-        if self.text_transformed:
-            item[_PRIVATE_TRANSFORMED] = True
-        if self.source_chars is not None:
-            item[_PRIVATE_SOURCE_CHARS] = self.source_chars
+        if self.node_unread:
+            item[_PRIVATE_NODE_UNREAD] = True
         if self.node_has_rest:
             item[_PRIVATE_NODE_HAS_REST] = True
         return item
@@ -297,15 +290,15 @@ def _repeats(member: QueryResult, home: QueryResult) -> bool:
     """Tell if the answer shows the text of ``member`` in ``home``, the result that it is folded into (#1323).
 
     The lines must be whole, because "pressure: 10" is a part of "pressure: 100" and says another thing.
-    When the answer cuts the text of ``member``, ``home`` must tell where the rest is. A text that a merge
-    cut has a rest that nobody can compare here, and a node that could not be read has an empty text.
+    When the answer cuts the text of ``member``, ``home`` must tell where the rest is. A node that could not
+    be read has an empty text.
     """
-    if not member.text or not home.text or member.source_chars is not None:
+    if not member.text or not home.text:
         return False
     at = f"\n{home.text}\n".find(f"\n{member.text}\n")
     if at < 0 or at + min(len(member.text), QUERY_FIELD_CHAR_LIMIT) > QUERY_FIELD_CHAR_LIMIT:
         return False
-    readable = home.node_has_rest or (home.provenance is not None and not home.provenance_invalidated and not home.text_transformed)
+    readable = home.node_has_rest or home.provenance is not None
     readable = readable or (bool(home.cut_proofs) and None not in home.cut_proofs)
     return readable or len(member.text) <= QUERY_FIELD_CHAR_LIMIT
 
@@ -529,9 +522,7 @@ _FUSION_WARNING = "fusion: {} top keyword hit(s) fall outside the returned resul
 _LARGER_LIMIT = "; a larger limit can show them"
 _FOLD_METADATA_KEY = "folded_duplicates"
 _PRIVATE_PROVENANCE = "_query_provenance"
-_PRIVATE_PROVENANCE_INVALIDATED = "_query_provenance_invalidated"
-_PRIVATE_TRANSFORMED = "_query_text_transformed"
-_PRIVATE_SOURCE_CHARS = "_query_text_source_chars"
+_PRIVATE_NODE_UNREAD = "_query_node_unread"
 _PRIVATE_NODE_HAS_REST = "_query_node_has_rest"
 # #1068: marks a vector hit whose document is the index text of a node.
 _NODE_DOCUMENT = "_node_document"
@@ -2326,14 +2317,9 @@ class HybridQuery:
                 pid = scope_pack_id(item)
                 if pid:
                     metadata["pack_id"] = pid
-            provenance = item.get(_PRIVATE_PROVENANCE)
-            source_chars = item.get(_PRIVATE_SOURCE_CHARS)
-            if isinstance(source_chars, bool) or not isinstance(source_chars, int):
-                source_chars = None
-            text = item.get("text")
-            invalidated = bool(item.get(_PRIVATE_PROVENANCE_INVALIDATED))
-            transformed = bool(item.get(_PRIVATE_TRANSFORMED))
-            node_has_rest = False
+            # Without a node or the text of a row, the merged text is empty.
+            text, provenance = item.get("text"), item.get(_PRIVATE_PROVENANCE)
+            node_unread = node_has_rest = False
             cut_proofs: list[dict[str, str] | None] = []
             node_id = item.get("node_id")
             parts = parts_by_node.get(node_id) if node_id else None
@@ -2356,12 +2342,11 @@ class HybridQuery:
                     ranking=ranking,
                 )
                 text, provenance = shown_text.text, shown_text.proof
-                transformed, node_has_rest = shown_text.incomplete, shown_text.node_has_rest
-                invalidated, source_chars = False, None
+                node_unread, node_has_rest = shown_text.incomplete, shown_text.node_has_rest
                 cut_proofs = shown_text.cut_proofs
                 node_props = shown_text.props
                 metadata |= shown_text.dates
-            return text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest, source_chars, cut_proofs
+            return text, metadata, parts, node_props, provenance, node_unread, node_has_rest, cut_proofs
 
         relevance: list[float] = []
         if model is not None:
@@ -2379,8 +2364,8 @@ class HybridQuery:
         def to_result(item: dict[str, Any], most: float = math.inf, *, member: bool = False) -> QueryResult:
             # The score of a place can go down after the fold (#1205, #663), and what it holds goes with it.
             score = min(most, item.get("rerank_score") or item.get("score", 0.0))
-            (text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest,
-             source_chars, cut_proofs) = text_of(item, canonical_ids, current=not member)
+            text, metadata, parts, node_props, provenance, node_unread, node_has_rest, cut_proofs = text_of(
+                item, canonical_ids, current=not member)
             node_id = item.get("node_id")
             revision = node_id in blocks
             read_node = functools.partial(read_shown, node_id)
@@ -2433,9 +2418,7 @@ class HybridQuery:
                 raw_score=item.get("raw_score"),
                 folded_count=len(members) + len(versions),
                 provenance=dict(provenance) if isinstance(provenance, dict) else None,
-                provenance_invalidated=invalidated,
-                text_transformed=transformed,
-                source_chars=source_chars,
+                node_unread=node_unread,
                 node_has_rest=node_has_rest,
                 folded_members=member_results,
                 source_id=item.get("source_id"),

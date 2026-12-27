@@ -3,7 +3,7 @@
 The cells control only the storage legs: the vector store's ``query`` result and
 the rows of a real doc store. ``HybridQuery.query``, the real ``Reranker``, the
 real fold, ``QueryResult`` conversion and every surface run unchanged. No cell
-sets ``text_transformed`` or builds a ``QueryResult``.
+sets ``node_unread`` or builds a ``QueryResult``.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ RESERVED_KEYS = (
     "_query_provenance_invalidated",
     "_query_text_transformed",
     "_query_text_source_chars",
+    "_query_node_unread",
     "source_integrity",
     "_source_classification",
 )
@@ -94,14 +95,14 @@ def assert_pre_surface(outcome: Any, cell: str, *, folded: bool) -> None:
     if cell.startswith("strip"):
         assert result.text == result.text.strip()
         assert spec["vector"] != result.text and spec["source"] != result.text
-    assert not result.text_transformed, cell
+    assert not result.node_unread, cell
     # Only a text that is one stored text has a proof, on both sides of the limit.
     assert (result.provenance is None) == spec["transformed"], cell
     if folded:
         assert result.folded_count == 1, cell
         member = result.folded_members[0]
         assert member.text == spec["expected"], cell
-        assert not member.text_transformed, cell
+        assert not member.node_unread, cell
         assert member.node_id != result.node_id
     else:
         assert result.folded_count == 0, cell
@@ -200,43 +201,3 @@ def hand_locator(pack: str, source_id: str, text: str) -> dict[str, str]:
     from opencrab.stores._source_integrity import strict_utf8_digest
 
     return {"version": "1", "source_id": source_id, "pack_id": pack, "source_digest": strict_utf8_digest(text)}
-
-
-def merge_then_cap(cell: str, pack: str = "p1") -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Run the real ``_merge_duplicate`` and ``cap_query_item`` on one cell (no marker is set by hand)."""
-    from opencrab.ontology.reranker import _merge_duplicate
-    from opencrab.services.result_caps import cap_query_item
-
-    spec = cell_spec(cell)
-    proof = {"source_id": "s1", "pack_id": pack, "source_digest": "d1"}
-
-    def hit(source: str, text: str) -> dict[str, Any]:
-        return {
-            "source": source, "node_id": "n1", "score": 1.0, "text": text,
-            "metadata": {"pack_id": pack}, "graph_context": None, "raw_score": 1.0,
-            "_query_provenance": dict(proof),
-        }
-
-    existing = hit("vector", spec["vector"])
-    _merge_duplicate(existing, hit("bm25", spec["source"]))
-    return spec, existing, cap_query_item(existing)
-
-
-def assert_merge_cap_cell(cell: str) -> None:
-    spec, merged, capped = merge_then_cap(cell)
-    assert merged["text"] == spec["expected"], cell
-    assert len(merged["text"]) == spec["total"], cell
-    assert (len(merged["text"]) < LIMIT) == cell.endswith("below"), cell
-    if cell.startswith("strip"):
-        assert merged["text"] == merged["text"].strip(), cell
-    assert merged.get("_query_text_transformed", False) is spec["transformed"], cell
-    assert capped["text"] == spec["expected"], cell
-    assert find_reserved(capped) == [], cell
-    if spec["transformed"]:
-        truncation = capped["truncation"]
-        assert truncation["full_text_unavailable"] is True, cell
-        assert "source_locator" not in truncation, cell
-        assert "full_text_tool" not in truncation, cell
-    else:
-        # The same body from two legs is not a transformation: nothing is cut, nothing is hidden.
-        assert "truncation" not in capped, cell

@@ -48,9 +48,7 @@ _RELATION_SKIP = ("from_id", "to_id")
 _VERSION_SKIP = ("logical_id", "version_id", "content_id", "jurisdiction", "source_key",
                  "parallel_key", "version_key", "time_zone")
 _PRIVATE_PROVENANCE = "_query_provenance"
-_PRIVATE_PROVENANCE_INVALIDATED = "_query_provenance_invalidated"
-_PRIVATE_TRANSFORMED = "_query_text_transformed"
-_PRIVATE_SOURCE_CHARS = "_query_text_source_chars"
+_PRIVATE_NODE_UNREAD = "_query_node_unread"
 # #1068: the cut part of the text is node text, so ontology_get_node returns it.
 _PRIVATE_NODE_HAS_REST = "_query_node_has_rest"
 # The document id of the source row (#1150). ``canonical_ids`` reads it.
@@ -61,10 +59,12 @@ _PRIVATE_KEYS = (
     ROW_DOCUMENT_ID,
     CUT_PROOFS,
     _PRIVATE_PROVENANCE,
-    _PRIVATE_PROVENANCE_INVALIDATED,
-    _PRIVATE_TRANSFORMED,
-    _PRIVATE_SOURCE_CHARS,
+    _PRIVATE_NODE_UNREAD,
     _PRIVATE_NODE_HAS_REST,
+    # Names of older versions (#1381). No code writes them, but a stored value can have them.
+    "_query_provenance_invalidated",
+    "_query_text_transformed",
+    "_query_text_source_chars",
     "source_integrity",
     "_source_classification",
 )
@@ -153,13 +153,13 @@ def _sanitize_public(value: Any) -> tuple[Any, bool]:
     return value, False
 
 
-_Evidence = tuple[Any, bool, bool, Any, bool, Any, tuple[Any, ...]]
+_Evidence = tuple[Any, bool, bool, Any, tuple[Any, ...]]
 
 
 def _capture_evidence(item: Any, *, folded: bool) -> _Evidence:
     """Consume cap-local proof from a private item before it is sanitized."""
     if not isinstance(item, dict):
-        return None, False, False, None, False, None, ()
+        return None, False, False, None, ()
     members: tuple[Any, ...] = ()
     if folded:
         metadata = item.get("metadata")
@@ -169,9 +169,7 @@ def _capture_evidence(item: Any, *, folded: bool) -> _Evidence:
             members = tuple(_capture_evidence(member, folded=False) for member in raw_members)
     return (
         item.get(_PRIVATE_PROVENANCE),
-        bool(item.get(_PRIVATE_PROVENANCE_INVALIDATED)),
-        bool(item.get(_PRIVATE_TRANSFORMED)),
-        item.get(_PRIVATE_SOURCE_CHARS),
+        bool(item.get(_PRIVATE_NODE_UNREAD)),
         bool(item.get(_PRIVATE_NODE_HAS_REST)),
         item.get(CUT_PROOFS),
         members,
@@ -223,35 +221,16 @@ def cap_query_item(
     """
     if evidence is None:
         evidence = _capture_evidence(item, folded=folded)
-    provenance, invalidated, transformed, source_chars, node_has_rest, cut_proofs, member_evidence = evidence
+    provenance, node_unread, node_has_rest, cut_proofs, member_evidence = evidence
     public_item, private_present = _sanitize_public(item)
     cuts: list[dict[str, Any]] = []
     updates: dict[str, Any] = {}
 
     text_changed = False
     if "text" in public_item:
-        shown = public_item["text"]
-        new_text, text_changed = _cap(shown, ["text"], limit, cuts)
+        new_text, text_changed = _cap(public_item["text"], ["text"], limit, cuts)
         if text_changed:
             updates["text"] = new_text
-        if (
-            isinstance(shown, str)
-            and isinstance(source_chars, int)
-            and not isinstance(source_chars, bool)
-            and len(shown) < source_chars
-            and _valid_locator(provenance) is not None
-            and not invalidated
-            and not transformed
-        ):
-            # A merge left exactly the first characters of the proven source text.
-            # Report the cut against the whole source and let the locator apply.
-            for cut in cuts:
-                if cut["path"] == ["text"]:
-                    cut["original_chars"] = source_chars
-                    break
-            else:
-                cuts.append({"path": ["text"], "original_chars": source_chars})
-            text_changed = True
 
     metadata = public_item.get("metadata")
     # #1092: a cut address or place points nowhere, so the origin is whole or absent.
@@ -311,17 +290,13 @@ def cap_query_item(
                     _FOLD_KEY: {**block, "members": new_members},
                 }
 
-    if not cuts and not members_changed and not private_present and not transformed:
+    if not cuts and not members_changed and not private_present and not node_unread:
         return item
     out = dict(public_item)
     out.update(updates)
-    if cuts or transformed:
+    if cuts or node_unread:
         truncation: dict[str, Any] = {"limit_chars": limit, "fields": cuts}
-        locator = (
-            _valid_locator(provenance)
-            if text_changed and not invalidated and not transformed
-            else None
-        )
+        locator = _valid_locator(provenance) if text_changed else None
         locators = []
         if text_changed and isinstance(cut_proofs, list):
             locators = [loc for proof in cut_proofs if (loc := _valid_locator(proof)) is not None]
@@ -333,7 +308,7 @@ def cap_query_item(
         elif locator is not None:
             truncation["source_locator"] = locator
             truncation["full_text_tool"] = FULL_TEXT_TOOL
-        elif text_changed or transformed:
+        elif text_changed or node_unread:
             if node_has_rest:
                 truncation["full_text_tool"] = _FULL_NODE_TOOL
             else:

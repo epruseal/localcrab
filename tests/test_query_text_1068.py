@@ -313,6 +313,35 @@ def test_a_source_that_starts_with_its_own_id_stays_as_stored(env, proof):
     assert got["text"] == body and "truncation" not in got
 
 
+@pytest.mark.parametrize("use_rerank", [True, False])
+@pytest.mark.parametrize("vector", [True, False])
+def test_every_text_of_a_result_comes_from_the_stored_parts(env, vector, use_rerank):
+    """The merge joins the texts of the hits for the ranking, and no mark tells about it (#1381).
+
+    So a leg whose hits give no stored part must not have a text. Its result would show the joined text.
+    Without the vector leg, each of the other legs is the only one that finds its result.
+    """
+    made: set[str] = set()
+
+    def record(*args: Any, **kw: Any):
+        got = show(*args, **kw)
+        if not kw.get("ranking"):
+            made.add(got.text)
+        return got
+
+    env.monkeypatch.setattr(query_mod._result_text, "show", record)
+    _node(env, "lever:a", LEVER)
+    _node(env, "concept:c", {"name": "이웃", "summary": "다른 말"}, "concept", "Concept")
+    _edge(env, "lever", "lever:a", "affects", "concept", "concept:c")
+    _source(env, "src:0", "zz-near 신고 기한 원문", "ev:0")
+    if not vector:
+        env.monkeypatch.setattr(env.vec, "query", lambda **_kw: [])
+    legs = LEGS["vector"] if vector else {}
+    shown = {r["node_id"]: r["text"] for r in _ask(env, use_rerank=use_rerank, **legs)["results"]}
+    assert shown.keys() >= {"lever:a", "concept:c", "ev:0"} and all(shown.values())
+    assert set(shown.values()) <= made
+
+
 def test_no_read_response_carries_the_id_of_another_user(env):
     _node(env, "lever:a", LEVER)
     _node(env, "concept:c", {"name": "신고", "summary": "기한"}, "concept", "Concept")
