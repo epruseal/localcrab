@@ -116,20 +116,23 @@ def test_empty_values_load_and_survive_incremental_finalize(load):  # noqa: F811
     env = load.env
     with principal_scope(env.principal):
         assert loader.load_chunks(PACK, load._file(chunks), env.vec, env.docs, sql=env.sql) == (4, 0)
-    live = load.live()
-    stored, linked, texts, final = _incremental(load, nodes, edges, chunks)
+    # PostgreSQL의 준비 자료에는 이 파일에 없는 행이 있다. 첫 마감이 그 행만 지운다.
+    stored, linked, texts, _ = _incremental(load, nodes, edges, chunks)
     assert stored[:5] == (0, 0, 5, 0, 0) and linked == (4, 0, 0)
     assert texts[:5] == (0, 0, 0, 4, 0)
+    live = load.live()
+    assert [len(live[name]) for name in ("nodes", "edges", "chunks")] == [5, 4, 4]
+    final = _incremental(load, nodes, edges, chunks)[3]
     assert final["node_del"] == final["edge_del"] == final["chunk_del"] == 0
     assert load.live() == live
 
 
 def test_invalid_text_does_not_hide_bad_metadata(load):  # noqa: F811
     env = load.env
-    path = load._file([CHUNK, dict(_chunk(12), text=7, metadata=["표식"])])
+    path, live = load._file([CHUNK, dict(_chunk(12), text=7, metadata=["표식"])]), load.live()
     with principal_scope(env.principal), pytest.raises(PackSchemaError, match=r"\.jsonl:2 metadata"):
         loader.load_chunks(PACK, path, env.vec, env.docs, batch_size=1, sql=env.sql)
-    assert not load.live()["chunks"]
+    assert load.live() == live
 
 
 @pytest.mark.parametrize("kind", BAD)
