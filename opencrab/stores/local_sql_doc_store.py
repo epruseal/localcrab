@@ -1131,8 +1131,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     def refresh_source_fts(self, ids: list[int]) -> int:
         """Refresh one batch of source index rows under the operator's write.lock."""
         with self._source_fts_write() as conn:
-            if self._shared is None:
-                _sfts.require_definitions(conn)
             return _sfts.refresh_batch(conn, ids, protected=self._shared is not None)
 
     @contextlib.contextmanager

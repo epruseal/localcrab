@@ -16,7 +16,7 @@ from opencrab.config import get_settings
 from opencrab.ontology import article_refs
 from opencrab.ontology.query import HybridQuery, _source_provenance
 from opencrab.ontology.reranker import Reranker
-from opencrab.ontology.text_cues import question_words
+from opencrab.ontology.text_cues import SURE_NAMES, question_words
 from opencrab.stores import _fts_rowid_guard as guard
 from opencrab.stores import _source_change_log as changes
 from opencrab.stores import _source_fts_rank as rank
@@ -103,10 +103,33 @@ def test_hybrid_keeps_the_question_and_source_proof(store, tmp_path):
             search.shutdown_bm25()
 
 
-def test_only_source_phrases_split_the_letter(store):
+def test_names_joined_by_the_letter_are_read_as_two_names(store):
+    """찾는 낱말, 없는 이름, 흔한 이름, 뒤에 더하는 드문 이름이 모두 같은 질문을 읽는다."""
+    words = "창고 이송 벨트가 때문에 멈추면 담당자는 점검표에 기록하고 전원과 안전문을 순서대로 다시".split()
+    rows = {f"f{i}": f"구름 사료 {i}번 봉투를 햇볕에 말린다" for i in range(150)}
+    rows |= {f"near{i}": " ".join(words[(i + k * 5) % 12] for k in range(5)) + f" 안내 {i}" for i in range(80)}
+    rows["right"] = "KT4417 표시는 장력이 풀린 것이다. 나사를 두 바퀴 조인다."
+
+    def add(rows):
+        for sid, text in rows.items():
+            store.upsert_source(sid, text, {"pack_id": "p"})
+
+    def ask(separator):
+        hits = store.keyword_search(f"KT4417{separator}KT4418 " + " ".join(words), pack_ids=["p"], limit=10)
+        return list(hits), list(hits.more), hits.absent_names, hits.common_names
+
+    add(rows)
+    hits, more, absent, common = ask(" ")
+    assert len(hits) == 10 and [(h["source_id"], h[SURE_NAMES]) for h in more] == [("right", ("kt4417",))]
+    assert (absent, common) == ({"kt4418"}, frozenset())
+    assert ask(DOT) == (hits, more, absent, common)
+    add({f"common{i}": f"KT4417 안내 {i}" for i in range(11)})
+    assert ask(DOT) == ask(" ") and ask(DOT)[3] == {"kt4417"}
+
+
+def test_only_the_letter_is_split(store):
     text = "한\u119e글, 보급\u00b7촉진  가_나"
-    assert rank.phrases(TEXT) == question_words(INDEXED)
-    assert rank.phrases(text) == question_words(text)
+    assert (sfts.index_text(TEXT), sfts.index_text(text)) == (INDEXED, text)
     assert question_words(TEXT)[0].token == f"시장{DOT}군수는"
     store.upsert_source("law", text, {"pack_id": "p"})
     assert _indexed(store._conn) == text
@@ -263,6 +286,50 @@ def test_refresh_does_not_create_a_missing_lookup_index(store):
     assert "error" in _cli(apply=True, code=3)
     assert _indexed(store._conn) == TEXT
     assert not sfts.report(store._conn)["index_present"]
+
+
+def _before_the_lock(*actions):
+    """새 명령이 묶음마다 쓰기 잠금을 기다리는 동안 ``actions``를 차례로 하나씩 한다."""
+    real, waiting = locking.write_lock, [*actions]
+
+    @contextmanager
+    def lock(*args, **kwargs):
+        if kwargs.get("purpose") == "packs source-fts-refresh" and waiting:
+            waiting.pop(0)()
+        with real(*args, **kwargs):
+            yield
+
+    return patch.object(locking, "write_lock", lock)
+
+
+def test_refresh_leaves_a_row_that_was_written_during_the_wait(store):
+    """마지막 행을 다시 쓰면 같은 rowid를 다시 쓴다. id만 보면 이미 고친 행을 또 고쳤다고 센다."""
+    store.upsert_source("law", TEXT, {"pack_id": "p"})
+    _old(store._conn)
+    [(rowid,)] = store._conn.execute("SELECT rowid FROM doc_sources_fts")
+    seq = changes.position(store._conn).seq
+    with _before_the_lock(lambda: store.upsert_source("law", TEXT, {"pack_id": "p"})):
+        out = _cli(apply=True)
+    assert (out["refreshed"], out["pending"]) == (0, 0) and _indexed(store._conn) == INDEXED
+    assert [r[0] for r in store._conn.execute("SELECT rowid FROM doc_sources_fts")] == [rowid]
+    assert changes.position(store._conn).seq == seq + 1
+
+
+def test_refresh_stops_when_the_folder_becomes_a_single_root(store, tmp_path, monkeypatch):
+    """첫 묶음 뒤에는 저장소가 이미 열려 있으므로 묶음마다 폴더를 다시 본다."""
+    monkeypatch.setattr(sfts, "REFRESH_BATCH", 1)
+    for sid in ("a", "b"):
+        store.upsert_source(sid, TEXT, {"pack_id": "p"})
+        _old(store._conn, sid)
+    with _before_the_lock(lambda: None, (tmp_path / "ledger.json").touch):
+        _cli(apply=True, code=1)
+    assert [_indexed(store._conn, sid) for sid in "ab"] == [INDEXED, TEXT]
+
+
+def test_opening_without_create_does_not_make_a_file(tmp_path):
+    with pytest.raises(ValueError, match="existing SQLite file"):
+        LocalSQLDocStore(str(tmp_path / "none.db"), create=False)
+    assert not any(tmp_path.iterdir())
 
 
 def test_refresh_commits_batches_and_rechecks_after_lock(store, monkeypatch):

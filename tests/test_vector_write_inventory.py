@@ -75,7 +75,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/local_sql_doc_store.py', '_exec_write', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
     ('opencrab/stores/local_sql_doc_store.py', '_fetch_all', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
     ('opencrab/stores/local_sql_doc_store.py', '_fetch_one', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),
-    ('opencrab/stores/local_sql_doc_store.py', '_init_db', 'vector_sql'): ('cff755013b7c1bbc', 'untouched: document table statement; DB triggers guard version-owned document rows'),
+    ('opencrab/stores/local_sql_doc_store.py', '_init_db', 'vector_sql'): ('8ca2bcb9db74317d', 'untouched: document table statement; DB triggers guard version-owned document rows'),
     ('opencrab/stores/_sqlite_base.py', '_own_tx', 'vector_sql'): ('b3bfbdfd23d20cb6', 'untouched: opens the read transaction of a graph or document read, or one drain batch of the node BM25 index (#832)'),
     ('opencrab/stores/local_sql_doc_store.py', '_short_busy_timeout', 'vector_sql'): ('6dbd296942360d78', 'untouched: lowers the lock wait of the search-time drain of the node BM25 index (#832)'),
     ('opencrab/stores/local_sql_doc_store.py', '_ensure_source_change_log', 'vector_sql'): ('930a777039908789', 'untouched: opens the write transaction that creates the source change log (#955)'),

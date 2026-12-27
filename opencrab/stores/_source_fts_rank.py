@@ -390,10 +390,9 @@ def phrases(query: str) -> list[Word]:
     Then come the sure names that are no word of their own (#1335). In "KT4417인데" the end is no particle, so
     the word has no reading that a document has. The word stays, because "MP3플레이어" can be the written name.
     """
-    query = index_text(query or "")
-    words = question_words(query)
+    words = question_words(query or "")
     own = {name.lower() for word in words if (name := _own_name(word))}
-    return words + [Word(name, (name,)) for name in sorted(sure_names(query) - own)]
+    return words + [Word(name, (name,)) for name in sorted(sure_names(query or "") - own)]
 
 
 def _own_name(word: Word) -> str | None:
@@ -853,6 +852,7 @@ def rank(
     ``ScopeCache`` or ``None``; it runs after the first read, which pins the
     snapshot. It is used only when ``committed`` is true.
     """
+    query = index_text(query)  # Every reading of the question below must see the words of the index (#1367).
     words = phrases(query)
     if not words:
         return _EMPTY
