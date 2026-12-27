@@ -84,7 +84,7 @@ def test_one_zero_vector_in_a_batch(dep):  # noqa: F811
 
 
 def _zero(vec, pack):
-    """팩에 저장된 벡터를 모두 앞 판이 받던 영벡터로 바꾼다."""
+    """단일 SQLite의 팩에 저장된 벡터를 모두 앞 판이 받던 영벡터로 바꾼다. 판본의 벡터는 저장소의 쓰기로 바꿀 수 없다."""
     rows = vec.export_pack_vectors(pack)
     for row in rows:
         vec._conn.execute(f"DELETE FROM {vec._table} WHERE node_id = ?", (row["id"],))  # noqa: S608
@@ -101,8 +101,14 @@ def _only_zeros(vec, pack):
 
 
 def test_a_fork_copies_a_stored_zero_vector(dep):  # noqa: F811
+    from tests.test_prepared_load import _Loads
+
     assert dep.mcp("pack_ingest", pack_id=PACK, text="reed", source_id="a", text_as_node=False)["status"] == "ok"
-    _zero(dep.vec, PACK)
+    rows = dep.vec.export_pack_vectors(PACK)
+    with _Loads(dep).raw():
+        dep.vec.upsert_precomputed([row["document"] for row in rows], [row["metadata"] for row in rows],
+                                   [row["id"] for row in rows], [[0.0] * dep.vec._dim for _ in rows], copied=True)
+    assert _only_zeros(dep.vec, PACK)
     answer = dep.mcp("pack_fork", pack_id=PACK, new_pack_id="moss", title="moss", description="")
     assert answer["status"] == "ok", answer
     assert _only_zeros(dep.vec, "moss")
