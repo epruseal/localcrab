@@ -441,6 +441,8 @@ def _content_texts(
         if reason := _node_probe_conflict(ctx, node["space"], node["node_type"], node["node_id"], pack_id):
             if reason == CONFLICT_UNVERIFIABLE:
                 unsettled.add(node["node_id"])
+                if made:
+                    yield [made]
             continue
         if node["node_id"] not in planned:
             planned[node["node_id"]] = digest
@@ -493,7 +495,7 @@ def _content_texts(
 
     slots: list[tuple[str, dict[str, Any]]] = next_slots() if keeps_id else [(source_id, props)]
     for slot, slot_props in slots:
-        if _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id):
+        if _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id) not in (None, CONFLICT_UNVERIFIABLE):
             return
         try:
             made = made_at(slot, slot_props)
@@ -3370,7 +3372,7 @@ def _plan_pack_fork(
         return None
     ctx = get_context()
     return plan_fork(
-        ctx["sql"], ctx["graph"], ctx["vector"], principal=current_principal(),
+        ctx["sql"], ctx["graph"], ctx["vector"], docs=ctx["docs"], principal=current_principal(),
         **_fork_arguments(pack_id, new_pack_id, title, description),
     )
 

@@ -350,7 +350,9 @@ def test_a_source_that_cannot_be_read_stops_the_vector_or_a_new_node(loads, monk
     with monkeypatch.context() as patch:
         patch.setattr(dep.docs, "get_source", broken)
         out = dep.mcp("ontology_add_node", pack_id=PACK, **NODE)
-    assert dep.embedder.calls == [] and slots(loads) == before
+    # 소유를 읽지 못한 계획은 글을 준비하고, 쓰기가 원문을 보호한다(#1412).
+    dep.embedder.assert_outside(1)
+    assert slots(loads) == before
     if stored:
         stores = out["stores"]
         assert stores.pop("vector") == "error: RuntimeError"
