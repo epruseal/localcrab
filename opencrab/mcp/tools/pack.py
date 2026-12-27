@@ -1394,7 +1394,7 @@ def _ingest_into_pack(
             # (already-succeeded) ingest.
             logger.warning(
                 "on_ingest billing event failed to persist (pack_id=%s): %s",
-                pack_id, billing_result.get("error"),
+                pack_id, billing_result.get("error_summary", "billing_write_failed"),
             )
     ctx["hybrid"].invalidate_bm25_cache()
 
@@ -1779,8 +1779,7 @@ def _write_reserved_anchor(
         # this branch keeps storing the exception object itself rather than
         # a pre-formatted string. The caller-facing text is built from it
         # further down (see the `write_detail` assignment) via the type
-        # name only -- never str(exc). Full detail goes to the operator log
-        # here, at the point it is caught.
+        # name only -- never str(exc). Log the redacted traceback here.
         logger.error(
             tool_name + ": anchor node write raised for pack_id=%s: %s",
             slug, exc, exc_info=True,
@@ -1941,7 +1940,7 @@ def _promote_loaded_pack(
             row = get_pack(ctx["sql"], slug)
         except Exception as exc:
             # #168: str(exc) here would put a registry-read backend error
-            # straight into an MCP response. Full detail on the operator log.
+            # straight into an MCP response. Log the redacted traceback.
             logger.error(
                 tool_name + ": get_pack failed while reconciling pack_id=%s "
                 "after an anchor write: %s", slug, exc, exc_info=True,
@@ -2618,7 +2617,7 @@ def pack_create(
     except Exception as exc:
         # #168: str(exc) here would put backend registry text straight into
         # an MCP response (same pattern pack/fork.py's begin_pack_creation
-        # call closes). Full detail stays on the operator log.
+        # call closes). Log the redacted traceback.
         logger.error(
             "pack_create: begin_pack_creation failed for pack_id=%s: %s",
             slug, exc, exc_info=True,

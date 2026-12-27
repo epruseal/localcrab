@@ -20,14 +20,16 @@ from opencrab.common.text import TextFileError, read_text_file
 from opencrab.common.text import slugify as _common_slugify
 from opencrab.config import expand_user_path, get_settings
 from opencrab.locking import close_quietly, write_lock
+from opencrab.observability.error_origin import OperatorActionError
 from opencrab.ontology.builder import (
     OntologyBuilder,
+    store_failure_pairs,
     store_write_failures,
     store_write_succeeded,
     store_write_succeeded_for,
 )
 from opencrab.ontology.query import HybridQuery
-from opencrab.pack.load import _pack_identities
+from opencrab.pack.load import _failure_text, _pack_identities
 from opencrab.pack.ownership import assert_writable, record_pack_write
 from opencrab.pack.prepared_write import (
     PackReplacedError,
@@ -63,12 +65,18 @@ _GIVE_UP_AFTER = 10
 # 수집할 때는 파일 하나를 열거나 글로 읽지 못한 경우만 격리한다.
 _COLLECT_ISOLATE: tuple[type[BaseException], ...] = (OSError, TextFileError)
 
+
+class NoteConflictError(OperatorActionError):
+    """다른 쓰기와 충돌한 노트만 건너뛴다."""
+
+
 # 쓰기 루프(노트/폴더/태그/미해결링크) 전용 화이트리스트. 같은 OSError 라도
 # 여기서는 스토어 자체의 쓰기 불가(디스크 용량 부족 등, 전역 장애)를 뜻할 수
 # 있으므로 수집 루프와 공유하지 않는다(#190 설계검증 2차 지적).
 _WRITE_ISOLATE: tuple[type[BaseException], ...] = (
     NodeIdentityConflict,
     EdgeIdentityConflict,
+    NoteConflictError,
     ValueError,
 )
 
@@ -114,7 +122,7 @@ class _WriteTally:
             self.written += 1
             return True
         self.failed += 1
-        detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
+        detail = _failure_text(store_failure_pairs(stores)) or "no store confirmed the write"
         logger.warning("%s %s not stored: %s", self.kind, label, detail)
         return False
 
@@ -841,15 +849,17 @@ def _write_vault(
     def stored_text(note: NoteRecord, *, check_owner: bool = False) -> str | None:
         row = docs.get_source(note.source_id)
         if check_owner and not cleanup.source_matches(note.source_id, None, row):
-            raise ValueError("Another tool such as opencrab ingest already used this source path. "
-                             "Import into another pack or remove the earlier source and try again.")
+            raise NoteConflictError(
+                "Another tool such as opencrab ingest already used this source path. "
+                "Import into another pack or remove the earlier source and try again."
+            )
         return None if row is None else row["text"]
 
     def write_note(note: NoteRecord, note_nodes: list[dict[str, Any]], before: str | None) -> None:
         nonlocal notes_without_vector
         with _isolate_item_error(f"note:{note.rel_path}", failed_notes, isolate=_WRITE_ISOLATE):
             if stored_text(note, check_owner=True) != before:
-                raise ValueError("the stored text changed while the note was embedded; import the vault again")
+                raise NoteConflictError("the stored text changed while the note was embedded; import the vault again")
             failures = nodes.failed, edges.failed
             for node in note_nodes:
                 add_node(node, note.rel_path)

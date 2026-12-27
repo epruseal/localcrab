@@ -420,7 +420,7 @@ class TestToolDispatch:
             builder = MagicMock()
             billing = MagicMock()
             builder.add_edge.return_value = {"relation": "owns", "stores": {"graph": "ok"}}
-            billing.on_edge_write.return_value = {"ok": False, "error": "database is locked"}
+            billing.on_edge_write.return_value = {"ok": False, "error": "database is locked", "error_summary": "OperationalError [SQLITE_BUSY]"}
             mock_ctx.return_value = {
                 "builder": builder,
                 "impact": MagicMock(), "hybrid": MagicMock(), "docs": MagicMock(),
@@ -433,7 +433,7 @@ class TestToolDispatch:
                     "to_space": "resource", "to_id": "doc1",
                 })
         assert result["relation"] == "owns"  # write itself still succeeded
-        assert any("on_edge_write" in rec.message and "database is locked" in rec.message
+        assert any("on_edge_write" in rec.message and "[SQLITE_BUSY]" in rec.message and "database is locked" not in rec.message
                     for rec in caplog.records)
 
     def test_ontology_add_edge_failure_does_not_bill(self):

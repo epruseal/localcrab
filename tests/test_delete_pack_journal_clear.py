@@ -141,7 +141,8 @@ class TestCompletedDeleteClearsJournal:
         assert _live_node_ids(graph, ["a1"]) == set()
         journal = delete_journal.load_journal(tmp_path, "p")
         assert journal is not None and delete_journal.is_complete(journal)
-        assert "injected unlink failure" in caplog.text
+        assert "삭제 저널 정리 실패(p): OSError" in caplog.text
+        assert "injected unlink failure" not in caplog.text
         monkeypatch.setattr(delete_journal, "clear_journal", original)
         with pytest.raises(delete_journal.DeletePackJournalPending):
             _delete("p", graph, docs, _NoVec(), sql=_registry(tmp_path))

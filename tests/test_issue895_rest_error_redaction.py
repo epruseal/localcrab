@@ -1,7 +1,7 @@
 """REST 응답은 저장소 예외 문장을 싣지 않는다(#895).
 
-#168 규칙: 응답에는 고정 문구와 예외 형 이름만 싣는다. 원인은 운영 기록으로 간다. 운영 기록의 PostgreSQL
-문장은 #892의 기록 정제기가 뺀다. 이 시험은 HTTP 응답 본문을 직렬화된 그대로 읽는다. 인증과 문맥은 FastAPI
+#168 규칙: 응답에는 고정 문구와 예외 형 이름만 싣는다. 운영 기록에도 예외 문장을 싣지 않는다(#909).
+이 시험은 HTTP 응답 본문을 직렬화된 그대로 읽는다. 인증과 문맥은 FastAPI
 의존성 override로 주입하고 lifespan은 돌리지 않는다.
 """
 
@@ -119,13 +119,10 @@ def test_graph_view_500_carries_type_name_not_exception_text(client, caplog, pat
         assert secret not in response.text
         assert "LINE" not in response.text and "SELECT" not in response.text
         assert response.json() == {"detail": f"{source} failed ({type_name})"}
-        # 원인은 운영 기록에 남는다. PostgreSQL 문장은 #892 정제기가 뺀다.
         assert f"{source} failed" in caplog.text and type_name in caplog.text
+        assert secret not in caplog.text
         if isinstance(exc, sa_exc.DataError):
-            assert secret not in caplog.text
             assert "InvalidTextRepresentation" in caplog.text
-        else:
-            assert secret in caplog.text
 
 
 @pytest.mark.parametrize("path, source", [("/api/nodes", "list_nodes"), ("/api/edges", "list_edges")])
@@ -179,11 +176,9 @@ def test_usage_detail_is_type_name_only(client, caplog):
         for key in ("nodes", "vectors", "sources", "queries"):
             assert usage[key] == {"value": 0, "status": expected_status, "detail": type_name}, key
         assert "usage count failed" in caplog.text and type_name in caplog.text
+        assert secret not in caplog.text
         if isinstance(exc, sa_exc.DataError):
-            assert secret not in caplog.text
             assert "InvalidTextRepresentation" in caplog.text
-        else:
-            assert secret in caplog.text
 
 
 def test_classify_count_exc_survives_broken_str():
@@ -279,7 +274,7 @@ def test_422_registry_value_error_carries_type_name(write_client, caplog, path, 
     assert response.status_code == 422
     assert secret not in response.text and "out of range" not in response.text
     assert response.json() == {"detail": f"{source} failed (ValueError)"}
-    assert secret in caplog.text  # 원인은 운영 기록에 남는다
+    assert secret not in caplog.text and f"{source} failed: ValueError" in caplog.text
 
 
 def test_422_ingest_registry_value_error_carries_type_name(write_client, monkeypatch):

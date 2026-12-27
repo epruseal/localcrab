@@ -241,7 +241,7 @@ def ontology_add_node(
                 # already succeeded above.
                 logger.warning(
                     "on_node_write billing event failed to persist (tenant=%s, space=%s, node_type=%s): %s",
-                    tenant_id, space, node_type, billing_result.get("error"),
+                    tenant_id, space, node_type, billing_result.get("error_summary", "billing_write_failed"),
                 )
         ctx["hybrid"].invalidate_bm25_cache()
         return result if landed else {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
@@ -321,7 +321,7 @@ def ontology_set_claim_status(node_id: str, status: str) -> dict[str, Any]:
             return {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
         billed = ctx["billing"].on_node_write("default", current_principal().user_id, "claim", CLAIM)
         if not billed.get("ok"):
-            logger.warning("on_node_write billing event failed to persist (claim status): %s", billed.get("error"))
+            logger.warning("on_node_write billing event failed to persist (claim status): %s", billed.get("error_summary", "billing_write_failed"))
         ctx["hybrid"].invalidate_bm25_cache()
         return result
     except NodeIdentityConflict:
@@ -483,7 +483,7 @@ def _bill_edge(ctx: dict[str, Any], subject_id: str, relation: str) -> None:
     billed = ctx["billing"].on_edge_write("default", subject_id, relation)
     if not billed.get("ok"):
         logger.warning("on_edge_write billing event failed to persist (tenant=%s, relation=%s): %s",
-                       "default", relation, billed.get("error"))
+                       "default", relation, billed.get("error_summary", "billing_write_failed"))
 
 
 def _plan_node_update(get_context: Callable[[], dict[str, Any]], **fields: Any) -> Any:
@@ -551,7 +551,10 @@ def ontology_update_node(
         ctx["hybrid"].invalidate_bm25_cache()
         billed = ctx["billing"].on_node_write("default", current_principal().user_id, result["space"], result["node_type"])
         if not billed.get("ok"):
-            logger.warning("on_node_write billing event failed to persist (node update): %s", billed.get("error"))
+            logger.warning(
+                "on_node_write billing event failed to persist (node update): %s",
+                billed.get("error_summary", "billing_write_failed"),
+            )
         return result
     except (property_patch.NodeNotFoundError, PackNotFoundError):
         return {"error": property_patch.NO_NODE}

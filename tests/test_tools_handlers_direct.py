@@ -1694,7 +1694,7 @@ class TestPackIngestErrors:
         builder = MagicMock()
         builder.add_node.return_value = {"stores": {"graph": "ok"}}
         billing = MagicMock()
-        billing.on_ingest.return_value = {"ok": False, "error": "database is locked"}
+        billing.on_ingest.return_value = {"ok": False, "error": "database is locked", "error_summary": "OperationalError [SQLITE_BUSY]"}
         with patch("opencrab.mcp.tools._get_context") as mock_ctx:
             mock_ctx.return_value = _writable_ctx("existing-pack", builder=builder, billing=billing)
             with caplog.at_level(logging.WARNING):
@@ -1703,7 +1703,7 @@ class TestPackIngestErrors:
                     nodes=[{"space": "concept", "node_type": "Entity", "node_id": "e1"}],
                 )
         assert result["status"] == "ok"
-        assert any("on_ingest" in rec.message and "database is locked" in rec.message
+        assert any("on_ingest" in rec.message and "[SQLITE_BUSY]" in rec.message and "database is locked" not in rec.message
                     for rec in caplog.records)
 
 
@@ -1887,7 +1887,7 @@ class TestHarnessPromotionApply:
         builder = MagicMock()
         billing = MagicMock()
         builder.add_node.return_value = {"receipt_id": "r1", "receipt_ts": "t1", "stores": {"graph": "ok"}}
-        billing.on_harness_apply.return_value = {"ok": False, "error": "database is locked"}
+        billing.on_harness_apply.return_value = {"ok": False, "error": "database is locked", "error_summary": "OperationalError [SQLITE_BUSY]"}
         from tests._pack_fixtures import ensure_test_user
 
         sql = SQLStore("sqlite:///:memory:")
@@ -1899,7 +1899,7 @@ class TestHarnessPromotionApply:
             with caplog.at_level(logging.WARNING):
                 result = harness_promotion_apply(_VALID_PACKAGE, dry_run=False)
         assert result["summary"]["errors"] == 0
-        assert any("on_harness_apply" in rec.message and "database is locked" in rec.message
+        assert any("on_harness_apply" in rec.message and "[SQLITE_BUSY]" in rec.message and "database is locked" not in rec.message
                     for rec in caplog.records)
 
     def test_normal_dry_run_does_not_bill(self):

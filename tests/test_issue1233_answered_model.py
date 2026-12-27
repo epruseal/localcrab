@@ -245,7 +245,7 @@ def test_the_refusal_comes_up_only_when_the_local_model_is_not_available(server,
     assert server.asked.count("embeddings") == 1
     if raised is EmbeddingAnswerError:
         assert "answered with model kure-a" in str(caught.value) and caught.value.__cause__ is error
-        assert "로컬 모델이 없다" in caplog.text
+        assert "LocalModelUnavailableError" in caplog.text and "로컬 모델이 없다" not in caplog.text
     # 서버의 마지막 실패가 다른 것이면 로컬의 오류가 그대로 올라온다.
     server.now += 100
     server.down = True

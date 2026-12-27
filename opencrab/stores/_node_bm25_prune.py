@@ -42,7 +42,11 @@ SEEN_KEYS = 64_000_000   # from this document key on, no array has a place for e
 
 
 class PruneFallbackError(Exception):
-    """The index disagrees with an assumption; use the full computation."""
+    """A fixed reason identifies the check that failed."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 RowToNode = Callable[[Any], dict[str, Any]]

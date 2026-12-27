@@ -66,6 +66,7 @@ from collections.abc import Callable
 from typing import Any
 
 from opencrab.observability.db_errors import safe_error_text
+from opencrab.observability.error_origin import with_log_reason
 from opencrab.stores import _prepared_embeddings
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
 from opencrab.stores._graph_common import decode_properties
@@ -80,6 +81,7 @@ from opencrab.stores._vector_base import (
     reject_batch_pack_conflicts,
     reject_foreign_slot_writes,
     slot_owner,
+    slot_owner_changed,
     validate_import_records,
     validate_lengths,
     validate_vector_values,
@@ -222,7 +224,9 @@ class PgVectorStore:
         if embedding_function is None:
             raise ValueError("PgVectorStore requires an embedding_function.")
         if not _IDENT_RE.match(collection_name):
-            raise ValueError(f"Unsafe collection_name: {collection_name!r}")
+            raise with_log_reason(
+                ValueError(f"Unsafe collection_name: {collection_name!r}"), "EMBED_COLLECTION must be a SQL identifier."
+            )
         self._ef = embedding_function
         self._dim = int(dim)
         self._table = collection_name
@@ -540,12 +544,7 @@ class PgVectorStore:
                     # 층 2. 선검사를 지나친 경쟁만 여기 온다 — 같은 예외 형태로
                     # 감싸 호출자가 층을 구분하지 않게 한다. 이 예외는
                     # `engine.begin()` 안이라 배치 전체를 롤백시킨다.
-                    raise ValueError(
-                        "upsert_texts: refusing to take over a slot already "
-                        f"attributed to a different pack ({_id!r}); the row "
-                        "changed attribution between the ownership check and "
-                        "this write"
-                    )
+                    raise slot_owner_changed(_id)
         return ids
 
     def _slot_owners(self, conn, ids: list[str]) -> dict[str, str]:

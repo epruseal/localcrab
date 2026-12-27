@@ -524,7 +524,7 @@ def ontology_query(
             # query already succeeded above.
             logger.warning(
                 "on_query billing event failed to persist (tenant=%s, subject=%s): %s",
-                tenant_id, principal.user_id, billing_result.get("error"),
+                tenant_id, principal.user_id, billing_result.get("error_summary", "billing_write_failed"),
             )
         # #511: cut long strings after the enrichment, so a folded member
         # keeps its canonical block and identifier places stay whole.

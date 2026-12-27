@@ -1349,7 +1349,8 @@ def test_independent_builder_generation_does_not_enable_loader_layout(tmp_path, 
                                        _expected_pack_incarnation=env.sql.shared_file.pack_incarnation(PACK))
         assert checks == []
         assert receipt["stores"]["docs"].startswith("error:")
-        assert sentinel in caplog.text
+        assert sentinel not in caplog.text
+        assert "Document node write failed for n1: RuntimeError" in caplog.text
     finally:
         graph.close()
         env.close()
@@ -1464,13 +1465,9 @@ def test_checkpoint_internal_logs_follow_safe_selection(tmp_path, monkeypatch, c
             assert matches[0].levelno == level
             assert type(store).__name__ in matches[0].getMessage()
             assert not matches[0].exc_info
-        if mode == "loader":
-            assert str(error) not in caplog.text
-            assert "private-checkpoint-close-sentinel" not in caplog.text
-        else:
-            assert str(error) in caplog.text
-            if boundary == "close":
-                assert "private-checkpoint-close-sentinel" in caplog.text
+            assert ("RuntimeError" in matches[0].getMessage()) is (mode != "loader")
+        assert str(error) not in caplog.text
+        assert "private-checkpoint-close-sentinel" not in caplog.text
         if mode == "loader":
             assert shared.safe_log_active is False
         if boundary in {"restore", "close"}:

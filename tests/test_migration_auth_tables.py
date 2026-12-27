@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import psycopg2
 import pytest
 
 SCRIPTS_DIR = Path(__file__).parent.parent / "scripts"
@@ -453,7 +454,7 @@ class _StubDiag:
     context = SECRET_HASH
 
 
-class _StubOrigError(Exception):
+class _StubOrigError(psycopg2.Error):
     diag = _StubDiag()
 
 
@@ -513,7 +514,7 @@ class TestSafeErrorText:
         _Diag.column_name = column
         _Diag.constraint_name = None
 
-        class _OrigError(Exception):
+        class _OrigError(_StubOrigError):
             diag = _Diag()
 
         class _WrappedError(Exception):
@@ -540,7 +541,7 @@ class TestSafeErrorText:
         class _Diag(_StubDiag):
             constraint_name = "idx_users_single_local"
 
-        class _OrigError(Exception):
+        class _OrigError(_StubOrigError):
             diag = _Diag()
 
         class _WrappedError(Exception):

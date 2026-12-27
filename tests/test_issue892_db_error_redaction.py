@@ -178,8 +178,8 @@ def test_exception_group_through_mcp_handler(records):
     assert "InvalidTextRepresentation" in out and "sub-exception" in out
 
 
-def test_non_postgres_exceptions_are_untouched(records):
-    """psycopg2 오류가 없는 기록은 그대로다. SQLite 오류 문장은 진단에 필요하다."""
+def test_non_postgres_exceptions_also_lose_the_message(records):
+    """SQLite 오류와 일반 예외도 문장을 빼고 형을 남긴다."""
     import sqlite3
 
     plain = _secret("plain")
@@ -189,10 +189,10 @@ def test_non_postgres_exceptions_are_untouched(records):
     except RuntimeError as caught:
         log.error("plain: %s", caught, exc_info=True)
     log.warning("sqlite: %s", sqlite3.OperationalError("no such table: t892"))
-    assert records[0].exc_info is not None
+    assert records[0].exc_info is None and records[0].exc_text
     out = _text(records)
-    assert out.count(plain) >= 2
-    assert "no such table: t892" in out
+    assert plain not in out and "plain: RuntimeError" in out
+    assert "no such table: t892" not in out and "sqlite: OperationalError" in out
 
 
 def test_redaction_failure_fails_closed(records, monkeypatch):
@@ -231,12 +231,12 @@ def test_install_is_idempotent_and_wraps_previous_factory(monkeypatch):
 
 
 def test_load_safe_str_redacts_postgres_errors():
-    """미리 문자열로 만드는 자리(``pack/load.py``)는 같은 규칙을 쓴다. 일반 예외는 그대로다."""
+    """미리 문자열로 만드는 자리(``pack/load.py``)는 같은 규칙을 쓴다. 일반 예외도 형으로 적는다."""
     from opencrab.pack import load
 
     secret = _secret()
     assert secret not in load._safe_str(_pg_error(secret))
-    assert load._safe_str(RuntimeError(secret)) == secret
+    assert load._safe_str(RuntimeError(secret)) == "RuntimeError"
 
 
 def test_script_safe_error_text_uses_product_rule():
@@ -634,7 +634,7 @@ def test_billing_failure_result_has_no_postgres_text(tmp_path, monkeypatch, reco
 
         monkeypatch.setattr(store._engine, "begin", failing_begin)
         result = hooks.on_query("tenant", "subject", secret)
-        logging.getLogger("opencrab.t892").warning("caller re-logs: %s", result.get("error"))
+        logging.getLogger("opencrab.t892").warning("caller re-logs: %s", result["error_summary"])
     finally:
         store._engine.dispose()
     assert result["ok"] is False
@@ -672,7 +672,7 @@ def _chain(length: int) -> BaseException:
 
 
 def test_chain_cap_fails_closed_only_beyond_limit(records):
-    """상한 안의 일반 연쇄와 큰 예외 묶음은 바뀌지 않는다. 상한을 넘는 연쇄는 정제한다(fail closed)."""
+    """콘솔과 hook의 판정은 상한을 따른다. 기록의 긴 연쇄에는 생략 표시가 붙는다."""
     long_chain = _chain(db_errors._MAX_CHAIN + 5)
     assert db_errors.needs_redaction(long_chain)
     assert not db_errors.needs_redaction(_chain(40))

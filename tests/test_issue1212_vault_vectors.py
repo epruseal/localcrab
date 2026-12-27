@@ -688,7 +688,7 @@ def test_prune_retries_blocked_source(dep):
     assert _import(dep, prune=True)["notes_missing"] == 0
 
 
-def test_source_node_from_another_vault_blocks_import(dep):
+def test_source_node_from_another_vault_blocks_import(dep, caplog):
     _write(dep.vault, {"a": "새 글"})
     a = _note(dep, "a")
     with principal_scope(dep.principal):
@@ -697,6 +697,7 @@ def test_source_node_from_another_vault_blocks_import(dep):
         }, pack_id=PACK, write_vector=False)
     out = _import(dep)
     assert out["notes_failed"] == 1 and not dep.docs.get_source(a.source_id)
+    assert "Import into another pack" in caplog.text
     assert dep.graph.get_node("TextUnit", a.source_id)["text"] == "다른 글"
 
 

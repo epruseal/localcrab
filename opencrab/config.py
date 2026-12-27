@@ -13,8 +13,17 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from opencrab.observability.error_origin import with_log_reason
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import URL
@@ -100,11 +109,11 @@ def resolve_data_folder(value: str | Path) -> str:
             except OSError:
                 known = False  # 살펴볼 수 없는 구간은 링크여도 글자로 풀린다. 어느 폴더인지 알 수 없다.
     if not known or os.path.realpath(folder) != os.path.realpath(value):
-        raise ValueError(
+        raise with_log_reason(ValueError(
             "The data folder path has '..' after a symbolic link or after a folder that cannot be read, so it can mean "
             "two folders, and earlier versions used both. Read docs/migrations.md section 19, then use the absolute path "
             "of one folder."
-        )
+        ))
     return folder
 
 
@@ -177,7 +186,20 @@ class Settings(BaseSettings):
         무력해진다. 호출자가 _env_file 을 명시하면 그것을 그대로 존중한다.
         """
         kwargs.setdefault("_env_file", _default_env_files())
-        super().__init__(**kwargs)
+        try:
+            super().__init__(**kwargs)
+        except ValidationError as exc:
+            # Pydantic wraps our ValueError. Its own messages name the rule but not the input.
+            reasons = []
+            for error in exc.errors(include_input=False):
+                reason = getattr(error.get("ctx", {}).get("error"), "log_reason", None)
+                if reason:
+                    reasons.append(reason)
+                elif error["type"] not in ("value_error", "assertion_error") and error["loc"]:
+                    reasons.append(f"{str(error['loc'][0]).upper()}: {error['msg']}")
+            if reasons:
+                with_log_reason(exc, " ".join(reasons))
+            raise
 
     # ------------------------------------------------------------------
     # Storage mode:
@@ -288,7 +310,7 @@ class Settings(BaseSettings):
         alias = cls.model_fields[str(info.field_name)].alias or ""
         reason = _REMOVED_VALUES[alias].get(v) if isinstance(v, str) else None
         if reason:
-            raise ValueError(f"{alias}={v} was removed: {reason}. {_REMOVED_VALUE_HELP[alias]}")
+            raise with_log_reason(ValueError(f"{alias}={v} was removed: {reason}. {_REMOVED_VALUE_HELP[alias]}"))
         return canonical_storage_mode(v) if alias == "STORAGE_MODE" and isinstance(v, str) else v
 
     @field_validator(*_PATH_LIKE_FIELDS, mode="after")

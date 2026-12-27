@@ -1,38 +1,38 @@
-"""PostgreSQL 오류 문장을 운영 기록에서 뺀다(#892).
+"""운영 기록에 예외의 형과 진단 정보만 남긴다(#892, #909).
 
 PostgreSQL 서버는 오류 문장에 값을 싣는다. 제약 위반의 ``DETAIL``은 행 값과 키 값을 담는다. 형 변환 오류의 첫
 줄은 입력값을 담는다. ``LINE 1:`` 발췌도 값을 보인다. psycopg2는 매개변수를 클라이언트에서 문장에 넣어 보내므로
 엔진의 ``hide_parameters=True``(#888)로는 이 값을 막지 못한다.
 
 문장을 읽고 안전한 부분만 고르는 방식은 쓰지 않는다. ``scripts/_migration_tables.py``의 선례가 세 번 새었다.
-그래서 이 모듈은 문장 대신 식별자만 낸다. 식별자는 예외 형 이름, SQLSTATE, 제약, 표, 열 이름과
-SQLite 오류의 종류 이름이다.
+진단 식별자와 별도 사유를 남긴다. 연쇄 전체가 이 패키지에서 직접 올린 RuntimeError 계열이면 문장도 남긴다.
 
-:func:`install`은 ``opencrab`` 패키지 import 때 한 번 돈다. ``logging``의 기록 factory를 감싼다. 기록이
-만들어질 때 예외 연쇄에 psycopg2 오류가 있으면 아래를 바꾼다. 그 밖의 기록은 바꾸지 않는다.
+:func:`install`은 ``opencrab`` 패키지 import 때 한 번 돈다. ``logging``의 기록 factory를 감싼다. 모든 logger에 아래 규칙을 적용한다.
 
-- ``exc_info``: 문장 없는 추적(:func:`redacted_traceback`)을 ``exc_text``에 넣고 ``exc_info``를 비운다.
+- ``exc_info``: 정제한 추적(:func:`redacted_traceback`)을 ``exc_text``에 넣고 ``exc_info``를 비운다.
 - ``msg``와 ``args``에 든 예외 객체: 연쇄 요약(:func:`redacted_chain_text`)으로 바꾼다.
 
-잡히지 않은 예외의 hook 세 개(``sys.excepthook``, ``threading.excepthook``, ``sys.unraisablehook``)도 같은
-규칙으로 감싼다.
+잡히지 않은 예외의 세 hook과 CLI용 :func:`log_safe_text`는 :func:`needs_redaction`의 조건을 유지한다.
 
-한계: 예외를 미리 문자열로 바꿔 넘긴 기록은 알아보지 못한다. 그런 자리는 :func:`log_safe_text`나
-:func:`redacted_error`를 쓴다. ``extra``는 factory 호출 뒤에 붙으므로 예외 객체를 ``extra``로 넘기지 않는다.
-설치 뒤 다른 코드가 factory나 hook을 감싸지 않고 바꾸면 이 정제는 빠진다. psycopg2 밖의 PostgreSQL 드라이버는
-대상이 아니다. 데이터에서 만든 제약 이름은 그대로 나온다.
+미리 문자열로 바꾼 예외는 알아보지 못한다. 기록에 넣을 요약은 :func:`redacted_chain_text`로 만든다.
+``extra``는 factory 호출 뒤에 붙으므로 예외 객체를 ``extra``로 넘기지 않는다.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
+import os
 import sqlite3
 import sys
 import threading
 import traceback
 from collections.abc import Iterator, Mapping
+from itertools import chain
 from typing import Any
+
+from opencrab.observability.error_origin import OperatorActionError, raised_in_package
 
 try:  # psycopg2는 기본 의존성이다. 없는 설치에서는 정제할 PostgreSQL 오류도 없다.
     import psycopg2
@@ -86,7 +86,7 @@ def _diag_parts(diag: Any) -> list[str]:
 def pg_diag(exc: BaseException) -> Any:
     """``exc``나 그 ``orig``(SQLAlchemy가 감싼 드라이버 예외)의 psycopg2 ``diag``. 없으면 ``None``."""
     orig = getattr(exc, "orig", None) or exc
-    return getattr(orig, "diag", None)
+    return getattr(orig, "diag", None) if isinstance(orig, _PG_ERRORS) else None
 
 
 def safe_error_text(exc: BaseException) -> str:
@@ -102,7 +102,9 @@ def safe_error_text(exc: BaseException) -> str:
     try:
         orig = getattr(exc, "orig", None) or exc
         kind = getattr(orig, "sqlite_errorname", None) if isinstance(orig, sqlite3.Error) else None
-        parts = [f"[{kind}]"] if kind else _diag_parts(getattr(orig, "diag", None))
+        parts = [f"[{kind}]"] if kind else []
+        if isinstance(orig, _PG_ERRORS):
+            parts = _diag_parts(getattr(orig, "diag", None))
         return " ".join([type(orig).__name__, *parts])
     except Exception:  # noqa: BLE001 - a log argument must not change the failure path
         return type(exc).__name__
@@ -116,19 +118,21 @@ def _links(exc: BaseException) -> tuple[list[BaseException], bool]:
     """
     seen: set[int] = set()
     links: list[BaseException] = []
-    stack: list[BaseException] = [exc]
+    stack: list[Iterator[BaseException]] = [iter((exc,))]
     while stack:
-        link = stack.pop()
+        link = next(stack[-1], None)
+        if link is None:
+            stack.pop()
+            continue
         if id(link) in seen:
             continue
         if len(links) >= _MAX_CHAIN:
             return links, True
         seen.add(id(link))
         links.append(link)
-        nexts: list[Any] = [getattr(link, "orig", None), link.__cause__, link.__context__]
-        if isinstance(link, BaseExceptionGroup):
-            nexts.extend(link.exceptions)
-        stack.extend(n for n in reversed(nexts) if isinstance(n, BaseException))
+        nexts = (getattr(link, "orig", None), link.__cause__, link.__context__)
+        subs = link.exceptions if isinstance(link, BaseExceptionGroup) else ()
+        stack.append(n for n in chain(nexts, subs) if isinstance(n, BaseException))
     return links, False
 
 
@@ -145,19 +149,67 @@ def _link_name(exc: BaseException) -> str:
     return name if module in ("builtins", "__main__") else f"{module}.{name}"
 
 
-def _own_diag_parts(exc: BaseException) -> list[str]:
-    """psycopg2 오류 자신의 ``diag`` 식별자. 다른 예외의 ``diag`` 속성은 내용을 알 수 없으므로 읽지 않는다."""
+def _package_failure(exc: BaseException) -> bool:
+    cls = type(exc)
+    return (
+        isinstance(exc, RuntimeError)
+        and not isinstance(exc, (ValueError, TypeError, LookupError))
+        and (cls is RuntimeError or cls.__module__.split(".")[0] == "opencrab")
+        and raised_in_package(exc)
+    )
+
+
+def _withheld(exc: BaseException) -> bool:
+    """문장에서 뺀 글이 있는가. 있으면 이 예외를 감싼 문장이 그 글을 옮겨 담았을 수 있다."""
+    reason = getattr(exc, "log_reason", None)
+    if reason is None:
+        return False
+    try:
+        return reason != str(exc)
+    except Exception:  # noqa: BLE001 - 읽지 못한 문장은 뺀 것으로 본다.
+        return True
+
+
+def _own_diag_parts(exc: BaseException, show_text: bool) -> list[str]:
+    """명시한 사유를 먼저 쓴다. 외부 오류를 감싼 문장은 쓰지 않는다."""
+    reason = exc.action() if isinstance(exc, OperatorActionError) else getattr(exc, "log_reason", None)
+    if reason is None and show_text:
+        with contextlib.suppress(Exception):
+            reason = str(exc)
+    if isinstance(reason, str):
+        text = " ".join(reason.split())
+        if len(text) > 2000:
+            text = text[:2000] + "..."
+        return [text] if text else []
+    if isinstance(exc, sqlite3.Error):
+        kind = getattr(exc, "sqlite_errorname", None)
+        return [f"[{kind}]"] if kind else []
+    if isinstance(exc, OSError):
+        if type(exc).__module__ == "builtins":
+            code = errno.errorcode.get(exc.errno)
+            return [f"[{code}]"] if code else []
+        if type(exc).__module__ == "ssl":
+            name = getattr(exc, "reason", None)
+            if isinstance(name, str) and name.isascii() and name.isidentifier() and name.isupper():
+                return [f"[{name}]"]
+        return []
     if not isinstance(exc, _PG_ERRORS):
         return []
     return _diag_parts(getattr(exc, "diag", None))
 
 
-def _link_line(exc: BaseException) -> str:
-    return " ".join([_link_name(exc), *_own_diag_parts(exc)])
+def _chain_summary(exc: BaseException) -> tuple[str, dict[int, list[str]], bool]:
+    links, truncated = _links(exc)
+    show_text = not truncated and all(_package_failure(link) and not _withheld(link) for link in links)
+    parts = {id(link): _own_diag_parts(link, show_text) for link in links}
+    names = [" ".join([type(link).__name__, *parts[id(link)]]) for link in links]
+    if truncated:
+        names.append("...")
+    return " <- ".join(names), parts, truncated
 
 
 def redacted_chain_text(exc: BaseException) -> str:
-    """연쇄 요약 한 줄. 바깥 예외부터 원인 순서로 형 이름과 식별자를 ``<-``로 잇는다.
+    """연쇄 요약 한 줄. 바깥 예외부터 원인 순서로 형 이름과 진단 정보를 ``<-``로 잇는다.
 
     예: ``VersionWriteError <- IntegrityError <- CheckViolation [23514] constraint=c pg_table=t``.
 
@@ -165,29 +217,25 @@ def redacted_chain_text(exc: BaseException) -> str:
     돌려준다. 이유는 :func:`safe_error_text`와 같다(#906).
     """
     try:
-        links, truncated = _links(exc)
-        names = [" ".join([type(link).__name__, *_own_diag_parts(link)]) for link in links]
+        return _chain_summary(exc)[0]
     except Exception:  # noqa: BLE001 - a log argument must not change the failure path
         return type(exc).__name__
-    if truncated:
-        names.append("...")
-    return " <- ".join(names)
 
 
-def redacted_traceback(exc: BaseException) -> str:
-    """문장 없는 추적. 표준 추적과 같은 순서로 프레임과 고리마다 형 이름과 식별자 한 줄을 쓴다.
+def redacted_traceback(exc: BaseException, *, _summaries: dict[int, str] | None = None) -> str:
+    """정제한 추적. 표준 추적과 같은 순서로 프레임과 고리마다 형 이름과 진단 정보를 쓴다.
 
-    프레임은 파일, 줄, 함수와 그 줄의 소스 코드다. 예외 문장, 지역 변수와 ``__notes__``는 쓰지 않는다. 예외
-    묶음은 하위 예외를 차례로 적는다. 고리 수가 상한을 넘으면 잘렸다는 줄을 쓰고 멈춘다.
+    프레임에는 경로의 마지막 두 부분, 줄 번호와 함수 이름을 쓴다. 반복 프레임은 접는다.
+    소스 줄, 지역 변수와 ``__notes__``는 쓰지 않는다. 예외 묶음은 하위 예외를 차례로 적는다. 고리 수가 상한을 넘으면 잘렸다는 줄을 쓰고 멈춘다.
     """
+    summary, parts, truncated = _chain_summary(exc)
+    if _summaries is not None:
+        _summaries[id(exc)] = summary
     out: list[str] = []
     seen: set[int] = set()
 
     def walk(link: BaseException) -> None:
-        if id(link) in seen:
-            return
-        if len(seen) >= _MAX_CHAIN:
-            out.append("<exception chain truncated>\n")
+        if id(link) in seen or id(link) not in parts:
             return
         seen.add(id(link))
         if link.__cause__ is not None:
@@ -198,17 +246,29 @@ def redacted_traceback(exc: BaseException) -> str:
             out.append("\nDuring handling of the above exception, another exception occurred:\n\n")
         if link.__traceback__ is not None:
             out.append("Traceback (most recent call last):\n")
-            out.extend(traceback.format_list(traceback.extract_tb(link.__traceback__)))
-        out.append(_link_line(link) + "\n")
+            frames = []
+            for frame, line in traceback.walk_tb(link.__traceback__):
+                code = frame.f_code
+                parent, name = os.path.split(code.co_filename)
+                short = os.path.join(os.path.basename(parent), name)
+                frames.append(traceback.FrameSummary(short, line, code.co_name, line=""))
+            out.extend(traceback.format_list(frames))
+        out.append(" ".join([_link_name(link), *parts[id(link)]]) + "\n")
         subs = link.exceptions if isinstance(link, BaseExceptionGroup) else ()
         for index, sub in enumerate(subs, start=1):
+            if id(sub) not in parts:
+                break
+            if id(sub) in seen:
+                continue
             out.append(f"+---------------- sub-exception {index} ----------------\n")
             walk(sub)
 
     walk(exc)
+    if truncated:
+        out.append("<exception chain truncated>\n")
     # 표준 추적은 ``orig``와 ``from None``으로 숨긴 고리를 적지 않는다. 그 고리의 SQLSTATE와 제약 이름도
     # 진단에 필요하므로 연쇄 요약을 마지막 줄로 더한다.
-    out.append(f"Redacted exception chain: {redacted_chain_text(exc)}\n")
+    out.append(f"Redacted exception chain: {summary}\n")
     return "".join(out).rstrip("\n")
 
 
@@ -223,9 +283,9 @@ def redacted_text_or_none(exc: BaseException) -> str | None:
 
 
 def log_safe_text(exc: BaseException) -> str:
-    """기록이나 결과에 넣을 예외 문자열을 미리 만드는 자리용. 정제 대상이면 연쇄 요약, 아니면 ``str(exc)``다.
+    """CLI와 결과에 넣을 예외 문자열을 만드는 함수다. 정제 대상이면 연쇄 요약, 아니면 ``str(exc)``다.
 
-    ``str(exc)``가 실패하면 형 이름을 쓴다. 기록 단계에서 ``__str__``이 실패해 기록이 버려지는 일을 막는다.
+    ``str(exc)``가 실패하면 형 이름을 쓴다. 운영 기록에 넣을 때는 ``redacted_chain_text``를 쓴다.
     """
     redacted = redacted_text_or_none(exc)
     if redacted is not None:
@@ -237,10 +297,12 @@ def log_safe_text(exc: BaseException) -> str:
     return text if type(text) is str else f"<{type(exc).__name__} (str failed)>"
 
 
-def _redact_value(value: Any) -> Any:
-    if isinstance(value, BaseException) and needs_redaction(value):
-        return redacted_chain_text(value)
-    return value
+def _redact_value(value: Any, summaries: dict[int, str]) -> Any:
+    if not isinstance(value, BaseException):
+        return value
+    if id(value) not in summaries:
+        summaries[id(value)] = redacted_chain_text(value)
+    return summaries[id(value)]
 
 
 def redact_record(record: logging.LogRecord) -> None:
@@ -249,19 +311,20 @@ def redact_record(record: logging.LogRecord) -> None:
     내부 오류가 나면 메시지를 :data:`REDACTION_FAILED`로 바꾸고 인자와 예외 정보를 비운다.
     """
     try:
+        # exc_info와 서식 인자에 같은 예외를 넘겨도 연쇄마다 한 번만 판정한다.
+        summaries: dict[int, str] = {}
         exc_info = record.exc_info
         if isinstance(exc_info, tuple) and len(exc_info) == 3 and isinstance(exc_info[1], BaseException):
-            if needs_redaction(exc_info[1]):
-                record.exc_text = redacted_traceback(exc_info[1])
-                record.exc_info = None
-        record.msg = _redact_value(record.msg)
+            record.exc_text = redacted_traceback(exc_info[1], _summaries=summaries)
+            record.exc_info = None
+        record.msg = _redact_value(record.msg, summaries)
         args = record.args
         if isinstance(args, tuple):
             if any(isinstance(a, BaseException) for a in args):
-                record.args = tuple(_redact_value(a) for a in args)
+                record.args = tuple(_redact_value(a, summaries) for a in args)
         elif isinstance(args, Mapping):
             if any(isinstance(v, BaseException) for v in args.values()):
-                record.args = {k: _redact_value(v) for k, v in args.items()}
+                record.args = {k: _redact_value(v, summaries) for k, v in args.items()}
     except Exception:  # noqa: BLE001 - fail closed; logging must not raise here
         record.msg = REDACTION_FAILED
         record.args = ()

@@ -98,16 +98,10 @@ VECTOR_OF_SOURCE = "skipped (the source with this id owns the vector)"
 def _safe_store_status(exc: Exception) -> str:
     """Per-store write-failure marker for the `stores` receipt map.
 
-    Never embeds `str(exc)` -- only the exception's type name, a static
-    Python identifier, never backend/driver text, a path, or an object
-    repr. Keeps the literal `"error: "` prefix (colon included) the OLD
-    `f"error: {exc}"` shape used: `store_write_failures()` (this module)
-    detects a per-store failure via `status.startswith("error:")`, and
-    changing that prefix would silently stop this new failure shape from
-    being recognized there. 독립 호출의 경고는 기존 예외 정보를 유지한다.
-    예외: 임베딩 준비 실패와 벡터 쓰기 실패의 경고는 예외 형 연쇄만 싣는다(#906).
-    로더 내부 표식이 켜진 경로는 고정 사유 코드만 기록한다.
-    ``OperatorActionError``는 이 저장소가 쓴 고정 문장이므로 형 이름 뒤에 싣는다(#947).
+    Keep the "error: " prefix for store_write_failures().
+    Return the type name and any fixed OperatorActionError advice (#947).
+    The log factory selects diagnostic details separately (#909).
+    Loader warnings use fixed reason codes.
     """
     return f"error: {type_or_action(exc)}"
 
@@ -125,7 +119,7 @@ def vector_hold(docs: Any, node_id: str, pack_id: str) -> str | None:
     try:
         return VECTOR_OF_SOURCE if same_pack_source(docs, node_id, pack_id) else None
     except Exception as exc:  # noqa: BLE001 -- 원문이 없다고 볼 수 없다.
-        logger.warning("node vector not written, source read failed: %s", type_or_action(exc))
+        logger.warning("node vector not written, source read failed: %s", exc)
         return _safe_store_status(exc)
 
 
@@ -260,7 +254,7 @@ def refuse_absent_promoted(graph: Any, node_type: str, node_id: str, props: dict
     try:
         stored = graph.get_node_by_id_scoped(node_id, [pack_id]) is not None
     except Exception as exc:  # noqa: BLE001 -- the write is refused, so nothing is lost
-        logger.warning("graph node read failed for %s: %s", node_id, type_or_action(exc))
+        logger.warning("graph node read failed for %s: %s", node_id, exc)
         raise identity_rejection("node", node_id, CONFLICT_UNVERIFIABLE) from None
     if not stored:
         claim_status.refuse_new_promoted(node_type, props)
@@ -346,14 +340,6 @@ class OntologyBuilder:
         self._docs = docs
         self._sql = sql
         self._vec = vec  # Optional vector store — if provided, add_node embeds each node
-
-    @staticmethod
-    def _raise_graph_gate(exc: RuntimeError) -> None:
-        if str(exc) in {
-            "graph schema requires issue80 migration before writes",
-            "graph schema is unavailable: migration required",
-        }:
-            raise exc
 
     # ------------------------------------------------------------------
     # Nodes
@@ -657,7 +643,7 @@ class OntologyBuilder:
                         if _loader_write:
                             logger.warning("노드 쓰기 %s/%s/%s reason=embedding_preparation_failed", space, node_type, node_id)
                         else:
-                            # #906: 임베딩 백엔드의 문장은 경로, 호스트, URL을 담을 수 있다. 예외 형 연쇄만
+                            # #906: 임베딩 백엔드의 문장은 경로, 호스트, URL을 담을 수 있다. 정제한 연쇄만
                             # 싣고 추적은 싣지 않는다.
                             logger.warning("Node embedding preparation failed: %s", redacted_chain_text(exc))
                         return {
@@ -810,13 +796,6 @@ class OntologyBuilder:
                 GraphPropertyValidationError,
             ):
                 raise
-            except RuntimeError as exc:
-                self._raise_graph_gate(exc)
-                if _loader_write:
-                    logger.warning("노드 쓰기 %s/%s/%s reason=graph_write_failed", space, node_type, node_id)
-                else:
-                    logger.warning("Graph node write failed for %s: %s", node_id, exc)
-                output["stores"]["graph"] = _safe_store_status(exc)
             except Exception as exc:
                 if _loader_write:
                     logger.warning("노드 쓰기 %s/%s/%s reason=graph_write_failed", space, node_type, node_id)
@@ -922,7 +901,7 @@ class OntologyBuilder:
                 if _loader_write:
                     logger.warning("노드 쓰기 %s/%s/%s reason=vector_write_failed", space, node_type, node_id)
                 else:
-                    # #906: 이 쓰기가 임베딩을 하므로 임베딩 실패도 여기로 온다. 예외 형 연쇄만 싣는다.
+                    # #906: 이 쓰기가 임베딩을 하므로 임베딩 실패도 여기로 온다. 정제한 연쇄만 싣는다.
                     logger.warning("Vector node write failed for %s: %s", node_id, redacted_chain_text(exc))
                 output["stores"]["vector"] = _safe_store_status(exc)
         else:
@@ -1424,8 +1403,8 @@ class OntologyBuilder:
             # case -- an untyped exception (a driver-internal error, a
             # malformed row a backend didn't wrap) is not one of the three
             # documented states, and letting it propagate raw would put
-            # backend/driver text straight into an MCP response. Full detail
-            # goes to the operator log; the caller gets only the same
+            # backend/driver text straight into an MCP response. Log the redacted traceback.
+            # The caller gets only the same
             # curated `GraphReadCapabilityUnavailable` shape this function
             # already uses for its documented "cannot tell" case.
             if _loader_write:
@@ -1556,13 +1535,6 @@ class OntologyBuilder:
                 GraphPropertyValidationError,
             ):
                 raise
-            except RuntimeError as exc:
-                self._raise_graph_gate(exc)
-                if _loader_write:
-                    logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=graph_write_failed", from_space, from_id, relation, to_space, to_id)
-                else:
-                    logger.warning("Graph edge write failed: %s", exc)
-                output["stores"]["graph"] = _safe_store_status(exc)
             except Exception as exc:
                 if _loader_write:
                     logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=graph_write_failed", from_space, from_id, relation, to_space, to_id)
@@ -1753,14 +1725,19 @@ def store_write_failures(stores: dict[str, Any]) -> list[str]:
     negative-list shape being fail-open (see ``graph_write_failed``'s history
     in git blame, and pack.py's legacy text-ingest gate, both now converted).
     """
+    return [f"{store}: {status}" for store, status in store_failure_pairs(stores)]
+
+
+def store_failure_pairs(stores: dict[str, Any]) -> list[tuple[str, str]]:
+    """Keep each status separate so logs can omit endpoint lookup details."""
     failures = []
     for store, status in stores.items():
         if not isinstance(status, str):
             continue
         if status.startswith("error:") or status.startswith("no match"):
-            failures.append(f"{store}: {status}")
+            failures.append((store, status))
         elif store == "graph" and (status == "unavailable" or status.startswith("unavailable (")):
-            failures.append(f"{store}: {status}")
+            failures.append((store, status))
     return failures
 
 

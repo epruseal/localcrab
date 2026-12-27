@@ -30,6 +30,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from opencrab.observability.error_origin import with_log_reason
+
 SHARD_LIMIT = int(os.environ.get("JSONL_SHARD_LIMIT", 40 * 1024 * 1024))
 _MAX_SHARDS = 100  # 2자리 zero-pad — 논리 파일당 최대 ~4GB(40MB×100)
 
@@ -197,11 +199,12 @@ def _check_seal(path: Path, found: list[Path]) -> None:
         raise RuntimeError(f"완결 표지를 읽을 수 없다: {seal}") from exc
     have = [[p.name, p.stat().st_size] for p in found]
     if not have or have != want:
-        raise RuntimeError(
-            f"완결 표지와 파일이 다르다: {path}\n"
-            f"  표지: {want}\n  지금: {have}\n"
+        reason = f"완결 표지와 파일이 다르다: {path}"
+        advice = (
             "잘렸거나 조각이 빠졌거나 다시 쓰기가 끝나지 않았다. 원본을 되찾거나 다시 만든다. 일부러 고친 파일이면 전량인지 "
-            "확인한 뒤 seal_jsonl 로 표지를 다시 만든다. 확인 없이 다시 만들면 손상을 승인하게 된다.")
+            "확인한 뒤 seal_jsonl 로 표지를 다시 만든다. 확인 없이 다시 만들면 손상을 승인하게 된다."
+        )
+        raise with_log_reason(RuntimeError(f"{reason}\n  표지: {want}\n  지금: {have}\n{advice}"), f"{reason} {advice}")
 
 
 def seal_jsonl(path: Path | str) -> Path:

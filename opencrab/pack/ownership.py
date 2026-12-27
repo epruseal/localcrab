@@ -36,6 +36,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from opencrab.common.timefmt import utc_seconds
+from opencrab.observability.error_origin import with_log_reason
 from opencrab.pack.fork_remap import NODE_ID_COLUMN_LIMIT
 from opencrab.stores._pg_data_dir import pack_write
 
@@ -982,7 +983,8 @@ def _ensure_default_pack_shared(sql: Any, owner_id: str, conn: Any) -> str:
                 continue
             raise
         return candidate
-    raise RuntimeError(f"could not allocate a unique default pack_id for owner {owner_id!r}")
+    reason = "could not allocate a unique default pack_id"
+    raise with_log_reason(RuntimeError(f"{reason} for owner {owner_id!r}"), reason)
 
 
 def ensure_default_pack(sql: Any, owner_id: str, *, conn: Any = None) -> str:
@@ -1117,7 +1119,8 @@ def _ensure_default_pack_on(sql: Any, owner_id: str, conn: Any) -> str:
         row = conn.execute(select_existing, {"oid": owner_id, "is_default": True}).fetchone()
         assert row is not None  # the DO NOTHING branch means one must exist
         return row[0]
-    raise RuntimeError(f"could not allocate a unique default pack_id for owner {owner_id!r}")
+    reason = "could not allocate a unique default pack_id"
+    raise with_log_reason(RuntimeError(f"{reason} for owner {owner_id!r}"), reason)
 
 
 def resolve_write_pack(

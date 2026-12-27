@@ -274,18 +274,26 @@ def _open(path: str) -> int | None:
         return None
 
 
+class AnnFileError(ValueError):
+    """Use a fixed reason for a rejected row file."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 def _read_header(fd: int) -> tuple[int, int, int, AnnLineage, dict[str, int]]:
     """``(dimension, rows, capacity, lineage, CRC per region)`` of an open file."""
     if not stat.S_ISREG(os.fstat(fd).st_mode):
-        raise ValueError("not_regular")
+        raise AnnFileError("not_regular")
     head = os.pread(fd, _HEADER.size + _HEADER_CRC.size, 0)
     if len(head) < _HEADER.size + _HEADER_CRC.size:
-        raise ValueError("short_header")
+        raise AnnFileError("short_header")
     magic, version, dim, rows, capacity, inode, sequence, schema, *crc = _HEADER.unpack_from(head)
     if magic != _MAGIC or version != _VERSION:
-        raise ValueError("format")
+        raise AnnFileError("format")
     if _HEADER_CRC.unpack_from(head, _HEADER.size)[0] != zlib.crc32(head[: _HEADER.size]):
-        raise ValueError("header_crc")
+        raise AnnFileError("header_crc")
     return dim, rows, capacity, AnnLineage(inode, sequence, schema), dict(zip(_REGIONS, crc, strict=True))
 
 
@@ -296,7 +304,7 @@ def _region_crc(fd: int, offset: int, length: int) -> int:
     while length:
         block = os.pread(fd, min(length, _READ_BYTES), offset)
         if not block:
-            raise ValueError("size")
+            raise AnnFileError("size")
         crc = zlib.crc32(block, crc)
         offset, length = offset + len(block), length - len(block)
     return crc
@@ -305,7 +313,7 @@ def _region_crc(fd: int, offset: int, length: int) -> int:
 def ann_file_lineage(path: str) -> AnnLineage | None:
     """The lineage in the header of ``path``, or None when there is no file.
 
-    Raises ``ValueError`` with a fixed reason for a file that is not a row file of this version.
+    Raises ``AnnFileError`` with a fixed reason for a file that is not a row file of this version.
     """
     fd = _open(path)
     if fd is None:
@@ -322,7 +330,7 @@ def open_ann_file(
     """The row file at ``path`` as ``(buffer, rowids)``, or None when there is no file.
 
     ``continues`` tells whether the current DB continues the state in the header. Raises
-    ``ValueError`` with a fixed reason when the file must not be used, and ``OSError`` when it
+    ``AnnFileError`` with a fixed reason when the file must not be used, and ``OSError`` when it
     cannot be read. Every check and the mapping use one open file, so a concurrent replacement of
     the name does not mix two files.
     """
@@ -332,15 +340,15 @@ def open_ann_file(
     try:
         file_dim, rows, capacity, lineage, crc = _read_header(fd)
         if file_dim != dim:
-            raise ValueError("dimension")
+            raise AnnFileError("dimension")
         offsets, size = _regions(capacity, dim)
         if not 0 < rows <= capacity or os.fstat(fd).st_size != size:
-            raise ValueError("size")
+            raise AnnFileError("size")
         if not continues(lineage):
-            raise ValueError("lineage")
+            raise AnnFileError("lineage")
         for name, width in _widths(dim).items():
             if _region_crc(fd, offsets[name], rows * width) != crc[name]:
-                raise ValueError("region_crc")
+                raise AnnFileError("region_crc")
         return _map(fd, dim, rows, capacity)
     finally:
         os.close(fd)
