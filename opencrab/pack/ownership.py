@@ -1437,6 +1437,9 @@ def list_incomplete_packs(sql: Any) -> list[dict[str, Any]]:
     return [_row_to_dict(r) for r in rows]
 
 
+READABLE_PACK = "status = 'ready' AND (owner_id = :uid OR visibility != 'private')"
+
+
 def readable_pack_ids(sql: Any, principal: Principal) -> set[str]:
     """``{status = 'ready'} ∩ ({owner_id = principal} ∪ {visibility != 'private'})``
     (#143 invariant 3, narrowed by #170). Always a concrete set -- there is
@@ -1458,7 +1461,7 @@ def readable_pack_ids(sql: Any, principal: Principal) -> set[str]:
         rows = conn.execute(
             text(
                 "SELECT pack_id FROM packs "
-                "WHERE status = 'ready' AND (owner_id = :uid OR visibility != 'private')"
+                f"WHERE {READABLE_PACK}"
             ),
             {"uid": principal.user_id},
         ).fetchall()
@@ -1480,7 +1483,7 @@ def list_packs_for(sql: Any, principal: Principal) -> list[dict[str, Any]]:
         rows = conn.execute(
             text(
                 f"SELECT {_SELECT_COLS} FROM packs "  # noqa: S608
-                "WHERE status = 'ready' AND (owner_id = :uid OR visibility != 'private')"
+                f"WHERE {READABLE_PACK}"
             ),
             {"uid": principal.user_id},
         ).fetchall()

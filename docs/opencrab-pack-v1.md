@@ -9,6 +9,47 @@ The ZIP must be useful in two places:
 - Hosted ingestion: OpenCrab SaaS can read the normalized graph and evidence
   index without depending on private LocalCrab internals.
 
+## LocalCrab에서 적재한 팩 내보내기
+
+`opencrab packs export garden -o garden.zip`은 한 시점의 팩을 읽는다.
+아래 필수 파일에 `sources/index.jsonl`을 더한다. 원문이 없어도 빈 파일을 쓴다.
+기존 그래프 판독기는 이 파일과 manifest의 `transfer`를 건너뛸 수 있다.
+내보내기는 문법 검사나 게시 승인을 뜻하지 않는다.
+
+```json
+{"id":"seed","text":"","metadata":{"pack_id":"garden","user_id":null},"complete":true,"text_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+```
+
+- 원문은 노드 유무와 관계없이 소유 팩으로 고른다. 옛 행은 `source`가 팩 이름일 수 있다.
+  `text_sha256`은 저장한 본문을 UTF-8로 인코딩해 계산한다. 빈 글도 해시한다.
+  `complete`는 온전함 표시와 해시가 맞으면 `true`, 저장된 상태가 `unknown`이면 `false`다.
+  표시가 없거나 잘못됐으면 `null`이다. 해시가 다를 때도 `null`로 쓰고 `source_integrity_differs`에 센다.
+- 노드의 공간과 유형은 그래프 열을 쓴다. 같은 팩, 공간과 id의 문서가 있으면 그 속성과 키 순서를 쓴다.
+  없으면 그래프 속성에서 `id`와 `space`를 뺀다. 표시용 필드는 속성에 합치지 않는다.
+- 엣지는 소유 팩이 같고 두 끝이 모두 팩 안에 있을 때만 담는다. 관계의 대소문자와
+  엣지에 저장된 `from_type`, `to_type`을 보존한다. id는 속성의 `id`, `edge_id`, `uuid` 순으로 찾는다.
+  없으면 출발 id, 관계, 도착 id를 잇는다. 앞의 두 값에는 글자 수와 구분자를 붙인다.
+- 노드와 엣지 속성의 `owner_id`, 원문 metadata의 `user_id`와 `owner_id`는 있으면 `null`로 바꾼다.
+  없는 키는 더하지 않는다. `pack_id`는 유지한다. 다른 값은 익명화하지 않는다.
+  `local_paths`는 id나 원문 metadata 값에 절대 경로가 보이는 행을 한 번씩 센다.
+- 그래프에 없는 문서, 다른 팩에 걸친 엣지와 끝이 없는 엣지는 빼고 `left_out`에 센다.
+  벡터, 색인, 소유자와 공개 설정, 감사 기록, 저장 시각은 담지 않는다. 판본이 있으면 거부한다.
+
+manifest의 `artifacts.sources`는 `sources/index.jsonl`이다. `counts.chunks`는 원문 행 수다.
+`description`과 `transfer.title`은 등록부의 값이다. `null`과 빈 글을 구별한다.
+등록부 제목이 `null`이면 v1의 `title`에는 팩 id를 쓴다.
+
+| transfer 필드 | 뜻 |
+| --- | --- |
+| `version` | 확장 판은 1이다. |
+| `requires` | 필수 기능 목록은 `["sources"]`다. 모르는 필수 기능이 있으면 완전한 복원을 보장할 수 없다. |
+| `embedding` | 설정의 `model`과 `dimension`이다. 경로나 주소로 보이는 이름은 `null`이다. |
+| `files` | manifest를 제외한 파일 이름마다 압축 전 `bytes`와 `sha256`을 적는다. JSONL에는 `rows`도 적는다. |
+
+ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지다.
+압축 전 한 파일은 8 GiB까지다. manifest를 포함한 전체는 16 GiB까지다.
+명령의 `bytes`와 `sha256`은 닫은 ZIP 전체를 가리킨다. 생성 시각에 따라 ZIP의 해시는 달라진다.
+
 ## Packaging Pipeline
 
 ```text
