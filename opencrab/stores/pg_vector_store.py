@@ -81,6 +81,7 @@ from opencrab.stores._vector_base import (
     slot_owner,
     validate_import_records,
     validate_lengths,
+    validate_vector_values,
 )
 
 logger = logging.getLogger(__name__)
@@ -420,18 +421,21 @@ class PgVectorStore:
 
     def upsert_precomputed(
         self, texts: list[str], metadatas: list[dict[str, Any]], ids: list[str],
-        vectors: list[list[float]],
+        vectors: list[list[float]], *, copied: bool = False,
     ) -> list[str]:
-        return self._upsert_vectors(texts, metadatas, ids, vectors)
+        """``copied``: the vectors come from a store. An old one can be zero, and the copy keeps it (#1345)."""
+        return self._upsert_vectors(texts, metadatas, ids, vectors, copied=copied)
 
     def _upsert_vectors(
         self, texts: list[str], metadatas: list[dict[str, Any]], ids: list[str],
-        vectors: list[list[float]],
+        vectors: list[list[float]], *, copied: bool = False,
     ) -> list[str]:
         self._require_available()
         validate_lengths(texts, metadatas, ids)
         if len(vectors) != len(texts) or any(len(vec) != self._dim for vec in vectors):
             raise ValueError("precomputed vectors do not match texts or dimension")
+        if not copied:
+            validate_vector_values(vectors)
         reject_batch_pack_conflicts(ids, metadatas)
         serialized_metadata = [dump_props(meta) for meta in metadatas]
 

@@ -479,7 +479,7 @@ def test_a_foreign_vector_row_alone_rejects_an_id_past_the_node_budget():
         )
 
 
-@pytest.mark.parametrize("probe", ["get_source", "get_node_doc"])
+@pytest.mark.parametrize("probe", ["get_source", "foreign_node_ids", "get_node_doc"])
 def test_an_unverifiable_ownership_probe_rejects_without_creating_a_default_pack(
     rest, data_dir, monkeypatch, probe,
 ):
@@ -519,20 +519,20 @@ def test_an_untagged_text_unit_row_with_a_healthy_digest_is_still_accepted(rest,
     assert len(_packs_of(ctx.sql, legacy_id)) == 1
 
 
-def test_an_id_past_the_node_budget_is_not_over_rejected_by_the_admission(rest, data_dir):
-    """예산을 넘는 id는 그래프 노드를 만들지 않으므로 doc_nodes의 남의 행은 보지 않는다.
-
-    `write_source`의 이 우회로를 사전 검사가 따르지 않으면, 정상 요청이 거부된다.
-    """
+def test_a_foreign_node_document_rejects_a_long_id_before_pack_creation(rest, data_dir):
+    """긴 id도 다른 팩의 노드 문서에 속하면 기본 팩을 만들기 전에 거부한다."""
     client, ctx = rest
     over = "G" * (SOURCE_NODE_ID_BUDGET + 1)
     ctx.docs.upsert_node_doc("evidence", "TextUnit", over, {"pack_id": "pack-b", "text": "남의 것"})
     legacy_id, headers = _legacy_user(ctx.sql, "legacy")
+    before = _all_rows(data_dir)
 
     resp = _ingest(client, headers, source_id=over)
 
-    assert resp.status_code == 200, resp.text
-    assert len(_packs_of(ctx.sql, legacy_id)) == 1
+    assert resp.status_code == 422, resp.text
+    assert _FOREIGN_SOURCE_DETAIL in resp.json()["detail"]
+    assert _packs_of(ctx.sql, legacy_id) == []
+    assert _changed(before, _all_rows(data_dir)) == []
 
 
 def test_validate_node_input_refuses_a_pack_alias_that_disagrees_with_the_pack_id():
@@ -816,6 +816,8 @@ def _docs_with_a_foreign_node_row():
 
     return SimpleNamespace(
         available=True, get_source=lambda _id: None,
+        # 원문 검사 뒤 노드 검사에서만 충돌을 돌려준다.
+        foreign_node_ids=lambda *_a, **_kw: set(),
         get_node_doc=lambda *_a: {"properties": {"pack_id": "pack-b"}},
     )
 

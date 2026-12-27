@@ -771,6 +771,22 @@ class _SqlDocStoreBase(abc.ABC):
     # Source ingestion
     # ------------------------------------------------------------------
 
+    def foreign_node_ids(self, ids: list[str], pack_id: str, *, graph: bool) -> set[str]:
+        """Find other owners in every document space and, for chunks, in the graph."""
+        self._require_available()
+        wanted, bind = self._dialect.in_string_array("node_id", ":ids")
+        owner = self._dialect.json_get("properties", "pack_id")
+        table = self._table("doc_nodes")
+        # Walk the first key of (space, node_id). A filter on node_id alone scans the table.
+        query = (
+            f"WITH RECURSIVE spaces(s) AS (SELECT min(space) FROM {table} UNION ALL "
+            f"SELECT (SELECT min(space) FROM {table} WHERE space > s) FROM spaces WHERE s IS NOT NULL) "
+            f"SELECT node_id, {owner} FROM {table} WHERE space IN (SELECT s FROM spaces) AND {wanted}"
+        )
+        if graph:
+            query += f" UNION ALL SELECT node_id, {owner} FROM {self._table('graph_nodes')} WHERE {wanted}"
+        return {key for key, tag in self._fetch_all(query, {"ids": bind(ids)}) if tag and tag != pack_id}
+
     def _source_upsert_sql(self) -> str:
         return self._dialect.upsert(
             self._table("doc_sources"),
