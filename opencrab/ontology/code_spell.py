@@ -86,9 +86,9 @@ class Code(NamedTuple):
         """Each place of ``text`` that writes the code in any form."""
         return (match for match in self.pattern.finditer(text) if _is_code(text, match)[0])
 
-    def said(self, text: str) -> bool:
-        """Whether ``text`` names the code: "KT-4417" and "KT-4417은", not "KT-4417호"."""
-        return any(all(_is_code(text, match)) for match in self.pattern.finditer(text))
+    def said(self, text: str) -> set[str]:
+        """The forms, in lower case, in which ``text`` names the code: "KT-4417" and "KT-4417은", not "KT-4417호"."""
+        return {match[0].lower() for match in self.pattern.finditer(text) if all(_is_code(text, match))}
 
     def read(self, text: str) -> str:
         """``text`` with the form of the question in the place of each form."""

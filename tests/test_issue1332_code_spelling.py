@@ -37,7 +37,9 @@ from opencrab.ontology.text_cues import (
     words_and_names,
 )
 from opencrab.stores import _node_bm25_prune as prune
+from opencrab.stores import _node_bm25_sqlite as node_index
 from opencrab.stores import _source_fts_rank as source_rank
+from opencrab.stores._fts_words import known_words
 from opencrab.stores._source_fts_rank import phrases
 from tests import test_issue1322_sure_names as sure_tests
 from tests.test_issue1322_sure_names import _add, _ask
@@ -286,7 +288,7 @@ def test_another_form_takes_no_score_from_a_document(make):  # noqa: F811
 
 @pytest.mark.parametrize("memory", [False, True])
 def test_a_document_counts_in_any_form(make, memory):  # noqa: F811
-    """문서 빈도는 어느 꼴이든 그 코드가 든 글의 수다. 열한 글이면 드문 이름이 아니다."""
+    """문서 빈도는 어느 꼴이든 그 코드가 든 글의 수다. 열한 글이면 질문의 꼴로 적은 글만 드문 이름을 가진 글이다."""
     forms = ["KT-4417", "KT4417", "KT 4417"]
     rows = {f"r{i}": f"{forms[i % 3]} 벨트 {i}" for i in range(10)}
     hq = make({**OTHER, **rows}, {**OTHER, **rows}, memory=memory)
@@ -295,10 +297,49 @@ def test_a_document_counts_in_any_form(make, memory):  # noqa: F811
     _add(hq, {"last": "KT 4417 끝"}, {"last": "KT 4417 끝"})
     if not memory:
         assert hq._doc_store.node_bm25_sync_pending() == 0
-    for question in ("KT4417", "KT-4417"):
-        if not memory:
-            assert _nodes(hq, question, 20).common_names == {"kt4417"}
-        assert hq._fts_search(question, None, 20, pack_ids=["a"]).common_names == {"kt4417"}
+    for question, own in (("KT4417", {"r1", "r4", "r7"}), ("KT-4417", {"r0", "r3", "r6", "r9"})):
+        for hits in ([] if memory else [_nodes(hq, question, 20)]) + [hq._fts_search(question, None, 20, pack_ids=["a"])]:
+            assert {h["node_id"] for h in hits if SURE_NAMES in h} == own and len(hits) == 11 and hits.common_names == set()
+
+
+@pytest.mark.parametrize("where", ["node", "memory", "source"])
+@pytest.mark.parametrize(("asked", "other"), [("KT4417", "KT-4417"), ("KT4417", "KT_4417"), ("KT-4417", "KT4417"), ("KT-4417", "KT 4417"), ("KT4417용", "KT-4417")])
+@pytest.mark.parametrize(("own", "others"), [(3, 12), (3, 7), (11, 0), (11, 5), (0, 12)])
+def test_a_code_that_is_rare_as_the_question_writes_it_stays_rare(make, asked, other, own, others, where):  # noqa: F811
+    """모든 꼴을 더하면 흔해도 질문의 꼴로 적은 글이 드물면, 그 글만 드문 이름을 가진 글이다. 상한 뒤에 더하는 글도 같다."""
+    code = asked.removesuffix("용").upper()
+    rows = {**OTHER, **{f"own{i:02d}": f"{code if i % 2 else code.lower()} 벨트 점검 {'장력 ' * i}" for i in range(own)},
+            **{f"way{i:02d}": f"{other} 벨트 {i}" for i in range(others)}}
+    hq = make(rows if where != "source" else {}, rows if where == "source" else {}, memory=where == "memory")
+    marked = {f"own{i:02d}" for i in range(own)} | {f"way{i:02d}" for i in range(others)} if own + others <= 10 else {
+        f"own{i:02d}" for i in range(own)} if 0 < own <= 10 else set()
+    for limit in (1, 50):
+        hits = hq._fts_search(f"{asked} 벨트", None, limit, pack_ids=["a"]) if where == "source" else _nodes(hq, f"{asked} 벨트", limit)
+        for mark in (RARE_NAME, SURE_NAMES):
+            assert {h["node_id"] for h in (*hits, *hits.more) if mark in h} == marked, (limit, mark)
+        assert hits.common_names == (set() if marked else {"kt4417"})
+
+
+def test_the_text_that_the_question_names_stays_before_the_other_forms(make, monkeypatch):  # noqa: F811
+    """다른 꼴의 글이 많아 코드가 흔해져도, 유사도만 높은 상관없는 글이 앞에 오지 않는다."""
+    monkeypatch.setattr(sure_tests, "_embed", lambda texts: [[c, math.sqrt(1 - c * c)] for c in (
+        0.1 if "KT" in text and "?" not in text else 1.0 for text in texts)])
+    rows = {**OTHER, "right": "KT4417 표시는 장력이 풀린 것이다", **{f"way{i:02d}": f"KT-4417 점검 일지 {i}" for i in range(12)}}
+    for hq in (make(rows), make(OTHER, rows)):
+        assert _ask(hq, "What does KT4417 mean?").results[0].node_id == "right"
+
+
+def test_the_words_of_an_index_are_the_same_in_one_read_and_one_by_one(make):  # noqa: F811
+    """끝의 한글만 다른 낱말을 한 번에 읽어도 하나씩 찾은 것과 같다. 색인에 없는 앞부분의 구문을 빼도 찾는 글이 같다."""
+    texts = ["KT4417은", "KT4417이다", "kt4417힣", "KT44170은", "KT_4417", "KT_4417인", "KT-4417", "4417은 4417입니다", "KT44 17", "YZX R1은", "YZX-R2", "yz xr1"]
+    hq = make({**OTHER, **{f"r{i}": text for i, text in enumerate(texts)}}, {f"r{i}": text for i, text in enumerate(texts)})
+    words = {word for question in ("KT4417", "KT-4417", "YZXR1") for end, before in code_phrases(question).items() for word in (end, *(w for each in before for w in each))}
+    for conn, table in ((hq._doc_store._conn, node_index.VROW), (hq._doc_store._fts_read_conn(), f"temp.{source_rank.WORD_LIST}")):
+        have = {word for word, in conn.execute(f"SELECT DISTINCT term FROM {table}")}
+        assert known_words(conn.execute, table, words) == words & have and len(words & have) > 6
+    for question, want in (("KT4417", {"r0", "r1", "r4", "r5", "r6"}), ("YZXR1", {"r9", "r11"})):
+        for hits in (_nodes(hq, question, 50), hq._fts_search(question, None, 50, pack_ids=["a"])):
+            assert {h["node_id"] for h in hits} - {"r2"} == want, question
 
 
 def test_a_pack_outside_the_scope_changes_nothing(make):  # noqa: F811
@@ -498,7 +539,7 @@ def test_the_source_search_counts_a_code_once(make, monkeypatch, question):  # n
         return hit["score"]
 
     found = {ending: score(ending) for ending in ("", "은", "이다")}
-    monkeypatch.setattr(source_rank._Forms, "code_rows", lambda *_a: ([], 0))
+    monkeypatch.setattr(source_rank._Forms, "code_rows", lambda *_a: ([], source_rank.np.zeros(0, dtype="int64"), 0))
     assert set(found.values()) == {score("은")}
 
 
@@ -574,14 +615,21 @@ def test_a_code_has_the_words_that_the_question_writes():
 @pytest.mark.parametrize("memory", [False, True])
 @pytest.mark.parametrize(("asked", "other"), [("KT4417", "KT-4417"), ("KT-4417", "KT4417"), ("KT_4417", "KT4417")])
 def test_a_code_that_too_many_documents_write_in_another_form_is_not_rare(make, monkeypatch, asked, other, memory):  # noqa: F811
-    """다른 꼴의 글이 상한을 넘어 읽지 않아도, 질문의 꼴로 적은 글 하나가 드문 식별자의 몫을 받지 않는다."""
+    """다른 꼴의 글이 상한을 넘으면 읽지 않으므로, 나눠 적은 코드는 질문의 꼴로 적은 글이 몇인지도 모른다."""
     monkeypatch.setattr(bm25, "MOST_RESPELLED", 11)
     many = {f"many{i:02d}": f"{other} 점검 일지 {i}" for i in range(12)}
     hq = make({**OTHER, **many, "one": f"{asked} 표시", "rare": "ZX90R 표시"}, memory=memory)
     hits = _nodes(hq, f"{asked} 표시")
-    assert hits.common_names == {"kt_4417" if "_" in asked else "kt4417"} and not any(SURE_NAMES in h or RARE_NAME in h for h in hits) and "one" in {h["node_id"] for h in hits}
     cover, used, _ = _weighed(hq, f"What does {asked} mean?")
-    assert used == cover < 1
     both = _nodes(hq, f"{asked} ZX90R")
-    assert both.common_names == set() and not any(SURE_NAMES in h for h in both), "어느 코드의 글이 많은지 모른다"
+    if asked != "KT-4417":  # 붙여 쓴 꼴의 글은 색인이 센다. 다른 꼴을 읽지 않아도 전처럼 드문 이름이다.
+        name = asked.lower()
+        for found in (hits, both):
+            assert [h["node_id"] for h in found if name in h.get(SURE_NAMES, ())] == ["one"] and found.common_names == set()
+        assert used == 1.0 > cover
+        return
+    assert hits.common_names == {"kt4417"} and not any(SURE_NAMES in h for h in hits) and "one" in {h["node_id"] for h in hits}
+    assert used == cover < 1
+    assert both.common_names == set(), "어느 코드의 글이 많은지 모른다"
+    assert [(h["node_id"], h[SURE_NAMES]) for h in both if SURE_NAMES in h] == [("rare", ("zx90r",))]
     assert _nodes(hq, "ZX90R")[0][SURE_NAMES] == ("zx90r",)

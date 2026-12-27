@@ -52,6 +52,7 @@ from opencrab.ontology.text_cues import (
 )
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
+from opencrab.stores._fts_words import known_words
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS, index_text
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions.judge import RESERVED_REVISION_PREFIX as REVISION_PREFIX
@@ -825,35 +826,37 @@ class _Forms:
         where, counts = self._add_up([np.repeat(where, counts.astype(np.int64)), *others])
         return where, counts, len(where)
 
-    def code_rows(self, code: Code, forms: list[tuple[str, ...]]) -> tuple[list[tuple[tuple[str, ...], np.ndarray]], int]:
-        """The rows in scope of each occurrence of ``code`` in ``forms``, where a particle or an ending can follow (#1332).
+    def known(self, words: set[str]) -> set[str]:
+        """The ones of ``words`` that the index can have: all of them without the word list."""
+        return known_words(self._execute, f"temp.{WORD_LIST}", words) if self._listed and words else words
 
-        The second value is the number of rows that were left out because nobody read them.
+    def code_rows(
+        self, code: Code, phrases: list[tuple[str, ...]],
+    ) -> tuple[list[tuple[tuple[str, ...], np.ndarray]], np.ndarray, int]:
+        """The rows in scope of each occurrence of ``code`` in ``phrases`` (#1332).
 
-        A phrase with a word that the index does not have costs a search and finds nothing. A phrase does not see
-        what is between the words ("KT, 4417") or that "a 730" is no code, so the text of a row decides. More rows
-        than ``MOST_RESPELLED`` are not read: such a code is common, and one row more or less changes little. But
-        most of them can be other words when the code is loose ("a 100 percent"), so only its joined form counts then.
+        The second value has the rows with the form of the question. The last one is the number of rows that were
+        left out because nobody read them.
+
+        A phrase does not see what is between the words ("KT, 4417") or that "a 730" is no code, so the text of a
+        row decides. More rows than ``MOST_RESPELLED`` are not read: such a code is common, and one row more or less
+        changes little. But most of them can be other words when the code is loose ("a 100 percent"), so only its
+        joined form counts then.
         """
-        found = [(*before, end) for *before, last in forms for end in code_ends(last)]
-        if self._listed:
-            known = {word for word, in self._execute(
-                f"SELECT value FROM json_each(?) WHERE EXISTS (SELECT 1 FROM temp.{WORD_LIST} WHERE term = value)",
-                (json.dumps(sorted({word for phrase in found for word in phrase})),))}
-            found = [phrase for phrase in found if known.issuperset(phrase)]
         rows = [(phrase, np.repeat(where, counts.astype(np.int64)))
-                for phrase, (where, counts) in ((phrase, self.rows(" ".join(phrase))) for phrase in found) if len(where)]
+                for phrase, (where, counts) in ((phrase, self.rows(" ".join(phrase))) for phrase in phrases) if len(where)]
         split = [where for phrase, where in rows if len(phrase) > 1]
         read = np.unique(np.concatenate(split)) if split else np.zeros(0, dtype=np.int64)
         if len(read) > MOST_RESPELLED and code.is_loose:
-            return [(phrase, where) for phrase, where in rows if len(phrase) == 1], len(read)
+            return [(phrase, where) for phrase, where in rows if len(phrase) == 1], read[:0], len(read)
         if not 0 < len(read) <= MOST_RESPELLED:
-            return rows, 0
+            return rows, read, 0
         texts = dict(self._execute(f"SELECT id, c1 FROM {CONTENT} WHERE id IN (SELECT value FROM json_each(?))",
                                    (json.dumps(self._in_scope.rowids[read].tolist()),)))
-        said = read[[code.said(texts.get(rowid) or "") for rowid in self._in_scope.rowids[read].tolist()]]
+        ways = [code.said(texts.get(rowid) or "") for rowid in self._in_scope.rowids[read].tolist()]
+        said, as_asked = read[[bool(each) for each in ways]], read[[code.asked.lower() in each for each in ways]]
         rows = [(phrase, where if len(phrase) == 1 else where[np.isin(where, said)]) for phrase, where in rows]
-        return [(phrase, where) for phrase, where in rows if len(where)], 0
+        return [(phrase, where) for phrase, where in rows if len(where)], as_asked, 0
 
     def with_code(self, word_rows: WordRows, word: str, others: list[tuple[tuple[str, ...], np.ndarray]]) -> WordRows:
         """``word_rows`` with the rows that write the code of ``word`` in another form. ``others`` is from ``code_rows``."""
@@ -896,6 +899,12 @@ def build_position(conn: sqlite3.Connection, pack_expr: str, cache: ScopeCache) 
     if known is not None and (known.token == now or _repairable(conn, known, now)):
         return None
     return now
+
+
+def _holding(found: list[tuple[np.ndarray, int]]) -> tuple[np.ndarray, int]:
+    """The rows of all of ``found`` and their number. A common word has only the rows of its written form, but its number tells."""
+    rows = np.unique(np.concatenate([where for where, _n in found]))
+    return rows, max(len(rows), *(n for _where, n in found))
 
 
 def _either(first: WordRows, second: WordRows) -> WordRows:
@@ -953,12 +962,17 @@ def rank(
     avgdl_whole = float(tokens_whole) / float(n_whole)
     forms = _Forms(conn, in_scope, n_whole, avgdl_whole, cache)
     rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
+    as_asked = dict(rows_of)  # without the other forms of a code
     said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
-    for code in codes(query):
-        last = code.source_words[-1]
-        others, _unread = forms.code_rows(code, code.source_forms)
-        # ``word_rows`` has no "4417입니다" for a number.
-        same, unread = forms.code_rows(code, [code.source_words]) if code.sure or last.isdecimal() else ([], 0)
+    own_said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the same for ``as_asked``
+    # Each form of a code, where a particle or an ending can follow. ``word_rows`` has no "4417입니다" for a number.
+    written_codes = [(code, [[(*before, end) for *before, last in written for end in code_ends(last)] for written in (
+        code.source_forms, [code.source_words] if code.sure or code.source_words[-1].isdecimal() else [])]) for code in codes(query)]
+    # A phrase with a word that the index does not have costs a search and finds nothing.
+    known = forms.known({word for _code, both in written_codes for each in both for phrase in each for word in phrase})
+    for code, both in written_codes:
+        (others, _own, _unread), (same, own_rows, unread) = (
+            forms.code_rows(code, [phrase for phrase in each if known.issuperset(phrase)]) for each in both)
         for word in rows_of:
             if (own_word := (word.stems or (word.token,))[-1].lower()) in {*code.source_words, *code.node_words}:
                 rows_of[word] = forms.with_code(rows_of[word], own_word, [*others, *same])
@@ -966,6 +980,7 @@ def rank(
             found = [rows for _phrase, rows in (*others, *same)]
             holding = np.unique(np.concatenate(found)) if found else np.zeros(0, dtype=np.int64)
             said[code.name] = [(holding, len(holding) + unread)]
+            own_said[code.name] = [(own_rows, len(own_rows) + unread)]
     sure = sure_names(query)
     less: set[Word] = set()
     before = {token: name.lower() for token, name in names_before_words(query).items()}
@@ -974,6 +989,7 @@ def rank(
             for other in (other for other in names if names[other] == name):
                 if word.token in ended:  # A row with "KT4417용" has the name KT4417 too (#1379).
                     rows_of[other] = _either(rows_of[other], rows_of[word])
+                    as_asked[other] = _either(as_asked[other], as_asked[word])
                 # A row shows that "PB라면" is a word here. So a row with only "PB" says less than one with the word.
                 if name not in own | sure:
                     less.add(other)
@@ -994,10 +1010,11 @@ def rank(
     for word, name in names.items():
         where, _counts, n_rows = rows_of[word]
         said.setdefault(name, []).append((where, n_rows))
-    holders = {name: np.unique(np.concatenate([where for where, _n in found])) for name, found in said.items()}
-    # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
-    n_holders = {name: max(len(holders[name]), *(n for _where, n in found)) for name, found in said.items()}
-    common = frozenset(name for name in sure if n_holders[name] > RARE_NAME_DOCS)
+        own_said.setdefault(name, []).append((as_asked[word][0], as_asked[word][2]))
+    holders = {name: _holding(found) for name, found in said.items()}
+    if written_codes:  # A name that is rare in the form of the question stays rare, but only for the rows with it.
+        holders |= {name: own for name, (_rows, n) in holders.items() if n > RARE_NAME_DOCS and 0 < (own := _holding(own_said[name]))[1] <= RARE_NAME_DOCS}
+    common = frozenset(name for name in sure if holders[name][1] > RARE_NAME_DOCS)
     if not len(candidates):
         return replace(_EMPTY, absent_names=absent, common_names=common)
 
@@ -1010,7 +1027,7 @@ def rank(
         freq[slot[present]] = counts[present]
         # FTS5 operation order: score += idf * ((f * (k1 + 1)) / (f + k1 * norm)).
         scores = scores + weight * idf(n_scope, n_rows) * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
-    holds = {name: np.isin(candidates, rows) for name, rows in holders.items() if 0 < n_holders[name] <= RARE_NAME_DOCS}
+    holds = {name: np.isin(candidates, rows) for name, (rows, n) in holders.items() if 0 < n <= RARE_NAME_DOCS}
     rare = np.any([*holds.values()], axis=0) if holds else np.zeros(len(candidates), dtype=bool)
     rowids = in_scope.rowids[candidates]
     order = np.lexsort((rowids, -scores))

@@ -28,6 +28,7 @@ from opencrab.stores import _fts_rowid_guard as _rowid_guard
 from opencrab.stores import _node_bm25_cache as _cache
 from opencrab.stores import _node_bm25_prune as _prune
 from opencrab.stores import _node_bm25_scope as _scope
+from opencrab.stores._fts_words import known_words
 from opencrab.stores._source_fts_sqlite import DerivedRowProtectionError
 
 if TYPE_CHECKING:
@@ -172,9 +173,12 @@ def _respelled(
         return found, {}, False
     # A phrase with a word that the index does not have costs a search and finds nothing.
     words = {*ends, *(word for each in ends.values() for before in each for word in before)}
-    known = {term for term, in conn.execute(
-        f"SELECT term FROM {VROW} WHERE term IN (SELECT value FROM json_each(?))", (json.dumps(sorted(words)),))}
-    phrases = sorted(" ".join((*before, end)) for end in ends.keys() & known for before in ends[end] if known.issuperset(before))
+    known = known_words(conn.execute, VROW, words)
+    possible = [(before, end) for end in ends.keys() & known for before in ends[end] if known.issuperset(before)]
+    # The words before the last one are the same for each of its endings, so one search can drop all these phrases.
+    absent = {before for before in {before for before, _end in possible if len(before) > 1} if conn.execute(
+        f"SELECT 1 FROM {FTS} WHERE {FTS} MATCH ? LIMIT 1", (_prune.match_phrase(" ".join(before)),)).fetchone() is None}
+    phrases = sorted(" ".join((*before, end)) for before, end in possible if before not in absent)
     if not phrases:
         return found, {}, False
     member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
@@ -822,6 +826,7 @@ def _search(
     )
     from opencrab.ontology.pack_provenance import scope_pack_id
     from opencrab.ontology.text_cues import (
+        SURE_NAMES,
         WordHits,
         query_terms,
         sure_names,
@@ -912,19 +917,20 @@ def _search(
         space_sql += f" AND {row_cond}"
     respelled, updated, too_many = _respelled(
         conn, row_to_node, question, q_terms, pack_set, space_sql, space_params, max_text_chars)
+    own_df = {**scope_df, **respelled.own_df}
     if respelled.df:
         scope_df = dict(Counter(scope_df) + respelled.df)
     idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
     # The index has no document with the other terms. ``respelled`` has the documents that they count.
     indexed = {term: value for term, value in idf.items() if term in dfs}
-    rare = rare_names(question, scope_df, forms, too_many)
+    rare = rare_names(question, scope_df, forms, own_df, too_many)
     # #1302: a row that waits for the index can hold a name that the index does not have.
     absent = None if n_seen else absent_names(question, scope_df, forms)
     if absent and too_many:
         absent -= unread_names(question)  # One of them has these documents.
     rare_terms = {term for terms in rare.values() for term in terms}
     sure = sure_names(question) & rare.keys()
-    common = common_names(question, scope_df, forms, too_many)
+    common = common_names(question, scope_df, forms, rare, too_many)
     counts = n_scope, {token: scope_df.get(term, 0) for token, term in zip(tokens, q_terms)}
     member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
 
@@ -969,7 +975,7 @@ def _search(
         seen = {(hit["space"], hit["node_id"]) for hit in hits}
         said = {term for name in sure for term in rare[name]}
         scored = [(respelled.score(key, q_terms, idf, avgdl, slots), upd, *key) for key, upd in updated.items()
-                  if key not in seen and not said.isdisjoint(respelled.held(key))]
+                  if key not in seen and SURE_NAMES in name_marks(respelled.held(key), rare, sure, respelled.as_asked(key))]
         seen.update(updated)
         for dl, upd, space, node_id in conn.execute(
             f"SELECT DISTINCT d.dl, d.updated_at, d.space, d.node_id "
@@ -1028,7 +1034,7 @@ def _search(
             # The cheap test comes first: few documents hold a rare name, and a text can be long.
             marks = {}
             if (key := (node["space"], node["node_id"])) in updated:
-                marks = name_marks(respelled.held(key), rare, sure)
+                marks = name_marks(respelled.held(key), rare, sure, respelled.as_asked(key))
             elif any(term in text.lower() for term in rare_terms):
                 marks = name_marks(set(node_terms(node, max_text_chars)), rare, sure)
             out.append({
