@@ -157,7 +157,12 @@ def planned_node(
     """
     from opencrab.common.graph_identity import prepare_node
     from opencrab.ontology.bm25 import _node_text
-    from opencrab.ontology.builder import node_write_conflict, validate_node_input, vector_hold
+    from opencrab.ontology.builder import (
+        node_write_conflict,
+        refuse_absent_promoted,
+        validate_node_input,
+        vector_hold,
+    )
     from opencrab.versions.owned import reject_reserved
 
     space, node_type, node_id = node["space"], node["node_type"], node["node_id"]
@@ -166,6 +171,8 @@ def planned_node(
         node.get("properties"), space=space, node_type=node_type,
         principal=principal, pack_id=pack_id, origin=origin,
     )
+    if origin == "client":
+        refuse_absent_promoted(graph, node_type, node_id, props, pack_id)
     if not replaces and (conflict := node_write_conflict(graph, node_type, node_id, props, space)):
         raise conflict
     try:

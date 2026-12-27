@@ -95,6 +95,7 @@ from opencrab.pack.fork_remap import (
     remap_evidence_ids,
     remap_id,
     remap_props,
+    remap_text_source,
     remap_vector_metadata,
     surviving_source_ids,
 )
@@ -2033,6 +2034,8 @@ def _fork_pack_inner(
             props = remap_props(record["props"], mapping, src_pack=src_pack_id, dst_pack=dst)
             props["id"] = new_id
             node_type = seen_node_types[old_id]
+            if node_type == "TextUnit":
+                remap_text_source(old_id, new_id, record["props"].get("source_id"), props)
             receipt = builder.add_node(
                 space=props.get("space"), node_type=node_type, node_id=new_id,
                 properties=props, pack_id=dst, origin="server", fork_copy=True,
