@@ -196,6 +196,9 @@ def is_import_tag(value: str | None) -> bool:
 def fork_source(row: Mapping[str, Any]) -> str | None:
     """The source pack of a fork. The mark of an open import is not one."""
     value = row.get("forked_from")
+    # 불러오기는 ready로 바꿀 때 표식을 지운다. 완료 뒤 남은 값은 옛 팩의 실제 이름이다.
+    if row.get("status") == PACK_STATUS_READY:
+        return value
     return None if is_import_tag(value) else value
 
 

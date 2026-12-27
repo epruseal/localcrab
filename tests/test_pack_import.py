@@ -480,6 +480,33 @@ def test_concurrent(tmp_path, monkeypatch):
             assert not e.docs.get_source("s1~" + "b" * 12)
 
 
+def test_ready_fork_source_matches_import_tag(tmp_path, monkeypatch):
+    """불러오기 표식과 같은 옛 이름을 등록하고 복제해도 소유자와 삭제 계획은 출처를 안다."""
+    from opencrab.locking import write_lock
+    from opencrab.pack import fork, register
+    from opencrab.stores.sql_store import shared_write_unit
+
+    with _target(tmp_path, monkeypatch, "single") as e:
+        name = ":import:" + "a1" * 16
+        with principal_scope(e.principal), write_lock(e.cfg.local_data_dir):
+            with shared_write_unit(e.sql) as conn:
+                conn.execute(
+                    "INSERT INTO doc_sources(source_id,text,metadata,ingested_at) VALUES(?,?,?,CURRENT_TIMESTAMP)",
+                    ("older", "text", json.dumps({"pack_id": name})),
+                )
+            assert register.register(_opened(e), e.principal, name, data_dir=e.cfg.local_data_dir,
+                                     apply=True)["registered"]
+            result = fork.fork_pack(e.sql, e.graph, e.docs, e.vec, e._hybrid, e.builder,
+                                    principal=e.principal, src_pack_id=name, new_pack_id="copy")
+            assert result["status"] == "ok"
+        row = ownership.get_pack(e.sql, "copy")
+        assert row["status"] == "ready" and row["forked_from"] == name
+        assert "forked_from" not in ownership.origin_fields(row, "other")
+        origin = ownership.origin_fields(row, e.user_id).get("forked_from")
+        plan = delete_plan.plan(e.cfg, e.principal, "copy")
+        assert (origin, plan.public()["pack"]["is_fork"]) == (name, True)
+
+
 @pytest.mark.parametrize("axis", ["sources", "nodes"])
 def test_recovery(tmp_path, monkeypatch, axis):
     """강제 종료와 처리한 실패 뒤에 수리, 백업, 삭제와 재시도를 마친다."""
