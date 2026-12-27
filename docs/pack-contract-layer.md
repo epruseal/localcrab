@@ -1462,9 +1462,11 @@ relations:
 청크 id는 비어 있지 않은 문자열이고 팩 안에서 유일하며 같은 팩 입력의 노드 id다.
 evidence 청크의 `metadata.node_id`가 자기 id와 다르면 같은 팩 입력의 노드 id여야 한다(#1343).
 다른 팩의 노드와 노드가 없는 문서 이름은 모두 결속 위반으로 센다.
-전량 적재기와 증분 적재기는 저장된 노드 문서에서 같은 팩의 id를 찾지 못한 청크 수를
-`reason=chunk_node_not_in_pack`으로 알린다. 확인에 실패하면 `reason=chunk_node_read_failed`를 남긴다.
-두 경고 모두 적재를 막지 않는다. 그래프와 노드 문서가 다르면 `packs audit`으로 확인한다.
+전량 적재기와 증분 적재기는 모든 공간의 노드 문서와 그래프에서 참조한 id의 소유 팩을 확인한다.
+입력에서 다른 팩의 노드를 가리키는 청크 수를 `reason=chunk_names_foreign_node`로 알린다.
+중복 행과 예약 id를 제외한 뒤 센다. 이후 쓰기에서 거부된 행도 포함한다.
+노드가 없는 이름은 세지 않는다. 결속 게이트와 `packs audit`의 `source_node_missing`으로 확인한다.
+참조 확인에 실패하면 `reason=chunk_node_read_failed`를 남긴다. 두 경고 모두 적재를 막지 않는다.
 
 claim과 policy 노드도 같은 id의 본문 청크를 가질 수 있다.
 이 청크는 metadata의 `space`가 노드 공간과 같아야 한다.

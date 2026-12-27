@@ -118,16 +118,24 @@ def test_two_packs_cannot_share_a_missing_name(dep, tmp_path):  # noqa: F811
 
 
 @pytest.mark.parametrize("incremental", [False, True])
-def test_load_warns_but_keeps_the_row(dep, tmp_path, caplog, incremental):  # noqa: F811
+@pytest.mark.parametrize("graph_only", [False, True])
+def test_load_warns_but_keeps_the_row(dep, tmp_path, caplog, incremental, graph_only):  # noqa: F811
+    """같은 외부 노드를 가리킨 두 행을 센다. 노드가 없는 문서 이름은 빼고 센다."""
+    from tests.test_prepared_load import _Loads
+
     _node(dep, "d", {"text": FIRST})
+    if graph_only:
+        with _Loads(dep).raw():
+            dep.docs.delete_node_doc("evidence", "d")
+        assert dep.docs.get_node_doc("evidence", "d") is None
     _node(dep, "u", {"text": LAST}, SECOND)
-    rows = [_chunk("u", LAST, "u"), _chunk("part", FIRST, "u"), _chunk("other", LAST, "d")]
-    _load(dep, tmp_path, SECOND, rows, incremental)
-    if incremental:
+    rows = [_chunk("u", LAST, "u"), _chunk("part", FIRST, "u"), _chunk("missing", LAST, "report"),
+            _chunk("other", LAST, "d"), _chunk("another", FIRST, "d")]
+    for _ in range(2 if incremental else 1):
         caplog.clear()
-        _load(dep, tmp_path, SECOND, rows, True)
-    assert dep.docs.get_source("other")["metadata"]["node_id"] == "d"
-    assert sum("reason=chunk_node_not_in_pack count=1" in line for line in caplog.messages) == 1
+        _load(dep, tmp_path, SECOND, rows, incremental)
+        assert dep.docs.get_source("other")["metadata"]["node_id"] == "d"
+        assert sum("reason=chunk_names_foreign_node count=2" in line for line in caplog.messages) == 1
 
 
 def test_evidence_can_name_only_a_node_in_the_file(tmp_path):
@@ -143,8 +151,8 @@ def test_evidence_can_name_only_a_node_in_the_file(tmp_path):
     _write(tmp_path / "nodes.jsonl", nodes)
     _write(tmp_path / "edges.jsonl", [])
     _write(tmp_path / "chunks.jsonl", rows)
-    [reason] = chunk_binding_violations(nodes, rows)
-    assert reason == "chunk metadata node_id 팩에 없음 c"
+    reason = "chunk metadata node_id 팩에 없음 c"
+    assert chunk_binding_violations(nodes, rows) == [reason]
     assert check_pack(tmp_path)["reasons"] == [reason]
     assert any(reason in line for line in grade_pack(tmp_path)["gaps"])
 
@@ -170,7 +178,7 @@ def test_the_reserved_place_and_distance_follow_the_source(dep, tmp_path):  # no
         search(**kw)
         return []
 
-    extra = {"source_id": "u", "node_id": "d", "text": LAST, "metadata": {"pack_id": SECOND},
+    extra = {"source_id": "u", "node_id": "d", "text": LAST, "metadata": {"pack_id": SECOND, "node_id": "d"},
              SURE_NAMES: ["qx7"], "score": 1.0}
     with (
         patch.object(dep.vec, "query", miss),

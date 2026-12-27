@@ -4547,26 +4547,28 @@ def _filter_chunk_owners(docs, pack_name: str, ids: list[str], *columns: list) -
     return len(blocked)
 
 
+def _note_chunk_target(targets: Counter, row: dict) -> None:
+    """입력에서 다른 id를 가리키는 참조를 센다. 변환 전의 문자열만 쓴다."""
+    meta = row.get("metadata")
+    target = meta.get("node_id") if isinstance(meta, dict) else None
+    if isinstance(target, str) and target and target != row["id"]:
+        targets[target] += 1
+
+
 def _warn_chunk_targets(pack_name: str, docs, targets: Counter) -> None:
-    """청크 적재기에 있는 노드 문서로 다른 id를 가리키는 행을 한 번에 대조한다."""
+    """다른 팩의 노드를 가리키는 청크 수를 알린다."""
     if not targets:
         return
     try:
-        member, bind = docs._dialect.in_string_array("node_id", ":ids")
-        owner = _json_str_eq(docs._dialect, "properties", "pack_id", "pack")
-        rows = docs._fetch_all(
-            f"SELECT node_id FROM {docs._table('doc_nodes')} WHERE {member} AND {owner}",
-            {"ids": bind(list(targets)), "pack": pack_name},
-        )
-        for row in rows:
-            targets.pop(docs._row_get(row, "node_id"), None)
+        foreign = docs.foreign_node_ids(list(targets), pack_name, graph=True)
+        count = sum(targets[key] for key in foreign)
     except Exception as exc:
         log.warning("청크 결속 확인 실패(%s) reason=chunk_node_read_failed error=%s",
                     _safe_summary_token(pack_name), type(exc).__name__)
         return
-    if targets:
-        log.warning("청크 metadata.node_id가 팩의 노드에 없음(%s) reason=chunk_node_not_in_pack count=%d",
-                    _safe_summary_token(pack_name), sum(targets.values()))
+    if count:
+        log.warning("청크 metadata.node_id가 다른 팩의 노드를 가리킴(%s) reason=chunk_names_foreign_node count=%d",
+                    _safe_summary_token(pack_name), count)
 
 
 @_loader_write_boundary
@@ -4787,8 +4789,7 @@ def load_chunks(
                 err += 1
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
-            if (target := meta.get("node_id")) and target != chunk_id:
-                targets[target] += 1
+            _note_chunk_target(targets, row)
             b_texts.append(row["text"])
             b_ids.append(chunk_id)
             b_metas.append(meta)
@@ -5054,8 +5055,7 @@ def load_chunks_incremental(
                 reserved_skips += 1
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
-            if (target := meta.get("node_id")) and target != chunk_id:
-                targets[target] += 1
+            _note_chunk_target(targets, row)
             bypack_ids.add(chunk_id)  # 중복 제외 후
 
             change = _chunk_text_change(live, row["text"])
