@@ -39,7 +39,6 @@ export default function DashboardPage() {
     searchTerm: '',
     hiddenSpaces: [],
   })
-  const [showIngest, setShowIngest] = useState(false)
 
   // §149 F2: shared with RightPanel's own (equivalent) actionsBlocked calc --
   // both read authState/tokenPending, computed once here for PackPanel since
@@ -80,7 +79,6 @@ export default function DashboardPage() {
           nodes={visibleNodes}
           selectedId={selectedId}
           onNodeSelect={id => setSelectedId(id)}
-          onIngestClick={() => setShowIngest(true)}
           connected={dataChannel.connected}
           authToken={tokenSession.tokenInput}
           onAuthTokenChange={tokenSession.onTokenInputChange}
@@ -175,8 +173,7 @@ export default function DashboardPage() {
           ))}
         </div>
 
-        {/* missing/invalid/checking guidance — covers the canvas, above the
-            top bar & legend, below the ingest modal (design 4.2). */}
+        {/* Token guidance covers the graph, top bar and legend. */}
         {(overlay === 'missing' || overlay === 'invalid' || overlay === 'checking') && (
           <div style={{
             position: 'absolute', inset: 0, zIndex: 50,
@@ -225,33 +222,7 @@ export default function DashboardPage() {
         authEpochRef={dataChannel.authEpochRef}
         acquireRequestController={dataChannel.acquireRequestController}
         onUnauthorized={dataChannel.markInvalid}
-        onMutationSuccess={dataChannel.notifyMutationSuccess}
       />
-
-      {/* Ingest Modal */}
-      {showIngest && (
-        <div
-          style={{
-            position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100,
-          }}
-          onClick={() => setShowIngest(false)}
-        >
-          <div
-            style={{
-              background: '#1a1a1a', border: '1px solid rgba(248,197,55,0.3)',
-              borderRadius: 8, padding: 24, width: 480, maxWidth: '90vw',
-            }}
-            onClick={e => e.stopPropagation()}
-          >
-            <div style={{ color: '#f8c537', fontWeight: 700, marginBottom: 16 }}>데이터 인제스트</div>
-            <p style={{ color: '#7c6f64', fontSize: 12, marginBottom: 16 }}>
-              오른쪽 패널의 인제스트 탭을 사용하거나 여기서 빠르게 추가할 수 있어.
-            </p>
-            <button className="btn-gold" onClick={() => setShowIngest(false)}>닫기</button>
-          </div>
-        </div>
-      )}
     </div>
   )
 }

@@ -92,6 +92,13 @@ opencrab serve
 
 ### 4. 적재 & 질의
 
+웹 대시보드에서는 그래프를 보고 질의하거나 내 팩의 공개 범위를 바꿀 수 있습니다.
+글은 CLI의 `opencrab ingest`, MCP의 `pack_ingest` 또는 REST의 `POST /api/ingest`로 적재합니다.
+
+왼쪽에 사용자 토큰을 입력하면 브라우저가 `oc_user_token`에 저장합니다.
+대시보드를 열면 옛 키 `oc_api_key`는 읽지 않고 삭제를 시도합니다.
+옛 키에만 토큰을 저장했다면 사용자 토큰을 다시 입력하세요.
+
 ```bash
 # 파일 인제스트 (벡터 + 문서 스토어)
 opencrab ingest ./docs --recursive --extension .md,.txt   # 파일을 UTF-8 텍스트로 읽는다. PDF 같은 이진 형식은 지원하지 않는다

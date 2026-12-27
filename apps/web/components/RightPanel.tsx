@@ -2,8 +2,8 @@
 
 import { useEffect, useState } from 'react'
 import type { MutableRefObject } from 'react'
-import type { OcNode, SourceType } from '../lib/api'
-import { query, ingestSource, UnauthorizedError, ApiError } from '../lib/api'
+import type { OcNode } from '../lib/api'
+import { query, UnauthorizedError, ApiError } from '../lib/api'
 import type { AuthState } from '../hooks/useDataChannel'
 
 const SPACES = ['subject','resource','concept','evidence','outcome','lever','policy','claim','community']
@@ -46,33 +46,20 @@ interface Props {
   // response from an identity that has since changed is discarded (design
   // 4.4: "모든 응답 처리에 epoch가드를 건다").
   authEpochRef: MutableRefObject<number>
-  // §149 F1: acquires a 10s-timeout AbortController for one action request
-  // (query or ingest), registered in useDataChannel's actionControllersRef
-  // so an epoch rise aborts it too. Stable identity (useCallback in the
-  // hook).
+  // The data channel cancels the query on timeout or identity change.
   acquireRequestController: () => { signal: AbortSignal; release: () => void }
-  // §3.4's "401 판정" transition, reached here the same way a data-channel
-  // 401 reaches it, since query/ingest are outside that bundle.
   onUnauthorized: () => void
-  // §3.7's mutation-success procedure (seq++, abort+release, requery) --
-  // NOT a plain refetch, so a successful ingest cannot be raced by a
-  // response the graph poll had already sent before the ingest landed.
-  onMutationSuccess: () => void
 }
 
 export default function RightPanel({
   selectedNode, controls, onControlChange,
-  authToken, authState, tokenPending, authEpochRef, acquireRequestController, onUnauthorized, onMutationSuccess,
+  authToken, authState, tokenPending, authEpochRef, acquireRequestController, onUnauthorized,
 }: Props) {
-  const [tab, setTab] = useState<'detail' | 'query' | 'ingest'>('detail')
+  const [tab, setTab] = useState<'detail' | 'query'>('detail')
   const [queryText, setQueryText] = useState('')
   const [queryResults, setQueryResults] = useState<{ node_id: string; score: number; text: string }[]>([])
   const [querying, setQuerying] = useState(false)
-  const [ingestSourceType, setIngestSourceType] = useState<SourceType>('obsidian')
-  const [ingestToken, setIngestToken] = useState('')
-  const [ingestQuery, setIngestQuery] = useState('')
-  const [ingesting, setIngesting] = useState(false)
-  const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null)
+  const [toast, setToast] = useState<string | null>(null)
 
   const actionsBlocked = authState !== 'ok' || tokenPending
 
@@ -80,8 +67,8 @@ export default function RightPanel({
   useEffect(() => { setQueryResults([]) }, [authToken])
   useEffect(() => { if (authState === 'invalid') setQueryResults([]) }, [authState])
 
-  function showToast(msg: string, type: 'success' | 'error' = 'success') {
-    setToast({ msg, type })
+  function showError(msg: string) {
+    setToast(msg)
     setTimeout(() => setToast(null), 3000)
   }
 
@@ -98,29 +85,9 @@ export default function RightPanel({
     } catch (e) {
       if (myEpoch !== authEpochRef.current) return
       if (e instanceof UnauthorizedError) { onUnauthorized(); return }
-      if (isAbortError(e)) { showToast('요청 시간 초과 또는 취소', 'error'); return }
-      showToast(String(e), 'error')
+      if (isAbortError(e)) { showError('요청 시간 초과 또는 취소'); return }
+      showError(String(e))
     } finally { setQuerying(false); release() }
-  }
-
-  async function handleIngest() {
-    if (!ingestToken.trim() || actionsBlocked) return
-    const myEpoch = authEpochRef.current
-    const { signal, release } = acquireRequestController()
-    setIngesting(true)
-    try {
-      await ingestSource(authToken, ingestSourceType, ingestToken, { query: ingestQuery || undefined }, signal)
-      if (myEpoch !== authEpochRef.current) return
-      showToast('인제스트 완료!')
-      setIngestToken('')
-      setIngestQuery('')
-      onMutationSuccess()
-    } catch (e) {
-      if (myEpoch !== authEpochRef.current) return
-      if (e instanceof UnauthorizedError) { onUnauthorized(); return }
-      if (isAbortError(e)) { showToast('요청 시간 초과 또는 취소', 'error'); return }
-      showToast(String(e), 'error')
-    } finally { setIngesting(false); release() }
   }
 
   function toggleSpace(space: string) {
@@ -155,10 +122,10 @@ export default function RightPanel({
     }}>
       {/* Tabs */}
       <div style={{ display: 'flex', borderBottom: '1px solid rgba(248,197,55,0.15)' }}>
-        {(['detail','query','ingest'] as const).map(t => (
+        {(['detail','query'] as const).map(t => (
           <button key={t} className={`tab ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}
             style={{ flex: 1, fontSize: 11 }}>
-            {t === 'detail' ? '노드' : t === 'query' ? '쿼리' : '인제스트'}
+            {t === 'detail' ? '노드' : '쿼리'}
           </button>
         ))}
       </div>
@@ -230,49 +197,6 @@ export default function RightPanel({
           </div>
         )}
 
-        {/* INGEST TAB */}
-        {tab === 'ingest' && (
-          <div>
-            <div style={{ marginBottom: 8 }}>
-              <label style={{ fontSize: 11, color: '#7c6f64', display: 'block', marginBottom: 4 }}>소스 타입</label>
-              <select className="input-dark" value={ingestSourceType}
-                onChange={e => setIngestSourceType(e.target.value as SourceType)}
-                style={{ fontSize: 12 }}>
-                <option value="obsidian">📓 Obsidian</option>
-                <option value="notion">📝 Notion</option>
-                <option value="gdrive">📂 Google Drive</option>
-                <option value="github">🐙 GitHub</option>
-              </select>
-            </div>
-            <div style={{ marginBottom: 8 }}>
-              <label style={{ fontSize: 11, color: '#7c6f64', display: 'block', marginBottom: 4 }}>
-                액세스 토큰 {ingestSourceType === 'obsidian' && '(Obsidian Sync API Key)'}
-              </label>
-              <input className="input-dark mono" value={ingestToken}
-                onChange={e => setIngestToken(e.target.value)}
-                placeholder="API 토큰 입력…"
-                type="password"
-                style={{ fontSize: 11 }}
-              />
-            </div>
-            <div style={{ marginBottom: 8 }}>
-              <label style={{ fontSize: 11, color: '#7c6f64', display: 'block', marginBottom: 4 }}>검색어 (선택)</label>
-              <input className="input-dark" value={ingestQuery}
-                onChange={e => setIngestQuery(e.target.value)}
-                placeholder="가져올 데이터 검색어…"
-                style={{ fontSize: 11 }}
-              />
-            </div>
-            <button className="btn-gold" style={{ width: '100%' }}
-              onClick={handleIngest} disabled={ingesting || !ingestToken.trim() || actionsBlocked}>
-              {ingesting ? '처리 중…' : '데이터 가져오기'}
-            </button>
-            <div style={{ marginTop: 8, fontSize: 10, color: '#555', lineHeight: 1.5 }}>
-              선택한 소스의 데이터를 GraphRAG 온톨로지로 변환해 저장해
-            </div>
-          </div>
-        )}
-
         {/* Graph Controls — always visible below */}
         <hr className="gold-line" style={{ marginTop: 16 }} />
         <div style={{ fontSize: 10, color: '#555', letterSpacing: '0.08em', marginBottom: 10 }}>그래프 설정</div>
@@ -312,7 +236,7 @@ export default function RightPanel({
       </div>
 
       {toast && (
-        <div className={`toast toast-${toast.type}`}>{toast.msg}</div>
+        <div className="toast toast-error">{toast}</div>
       )}
     </div>
   )
