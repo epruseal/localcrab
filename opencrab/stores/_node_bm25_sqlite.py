@@ -19,7 +19,7 @@ import logging
 import os
 import sqlite3
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from typing import Any
 
@@ -773,12 +773,19 @@ def _search(
         _node_text,
         absent_names,
         bm25_score,
+        common_names,
+        name_marks,
         name_slots,
         query_idf,
         rare_names,
     )
     from opencrab.ontology.pack_provenance import scope_pack_id
-    from opencrab.ontology.text_cues import RARE_NAME, WordHits, query_terms
+    from opencrab.ontology.text_cues import (
+        WordHits,
+        few_named,
+        query_terms,
+        sure_names,
+    )
 
     # Design 4.5: another process may have dropped the index after the entry
     # check. An absent meta table means "not ready", not "unavailable".
@@ -860,18 +867,29 @@ def _search(
     rare = rare_names(question, scope_df, forms)
     # #1302: a row that waits for the index can hold a name that the index does not have.
     absent = None if n_seen else absent_names(question, scope_df, forms)
+    rare_terms = {term for terms in rare.values() for term in terms}
+    sure = sure_names(question) & rare.keys()
+    common = common_names(question, scope_df, forms)
     counts = n_scope, {token: scope_df.get(term, 0) for token, term in zip(tokens, q_terms)}
     max_text_chars = _decode_chars(_meta(conn).get("max_text_chars"))
 
+    space_sql = ""
+    space_params: list[str] = []
+    if spaces:
+        space_sql = f" AND d.space IN ({_placeholders(len(spaces))})"
+        space_params = list(spaces)
+    if row_cond is not None:
+        space_sql += f" AND {row_cond}"
+    member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
+
+    def in_order(scored: list[tuple]) -> list[tuple]:
+        # (-score, updated_at DESC, space, node_id): stable sorts, last key first.
+        scored.sort(key=lambda c: (c[2], c[3]))
+        scored.sort(key=lambda c: c[1], reverse=True)
+        scored.sort(key=lambda c: -c[0])
+        return scored
+
     def full_scored() -> list[tuple]:
-        space_sql = ""
-        space_params: list[str] = []
-        if spaces:
-            space_sql = f" AND d.space IN ({_placeholders(len(spaces))})"
-            space_params = list(spaces)
-        if row_cond is not None:
-            space_sql += f" AND {row_cond}"
-        member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
         tf_by_doc: dict[int, dict[str, int]] = defaultdict(dict)
         info: dict[int, tuple[int, str, str, str]] = {}
         for term in idf:
@@ -891,11 +909,24 @@ def _search(
             score = bm25_score(q_terms, tf_map, idf, dl, avgdl, slots)
             if score > 0:
                 scored.append((score, upd, space, node_id))
-        # (-score, updated_at DESC, space, node_id): stable sorts, last key first.
-        scored.sort(key=lambda c: (c[2], c[3]))
-        scored.sort(key=lambda c: c[1], reverse=True)
-        scored.sort(key=lambda c: -c[0])
-        return scored
+        return in_order(scored)
+
+    def named(names: set[str], hits: list[dict[str, Any]]) -> list[tuple]:
+        """The scored documents with one of the ``names`` that are not in ``hits`` (#1322). A rare name has few."""
+        seen = {(hit["space"], hit["node_id"]) for hit in hits}
+        scored = []
+        for dl, upd, space, node_id in conn.execute(
+            f"SELECT DISTINCT d.dl, d.updated_at, d.space, d.node_id "
+            f"FROM {VINST} v CROSS JOIN {DOCS} d ON d.doc_key = v.doc "
+            f"WHERE v.term IN (SELECT value FROM json_each(?)) AND {member}{space_sql}",
+            [json.dumps(sorted(term for name in names for term in rare[name])), packs, *space_params],
+        ).fetchall():
+            row = conn.execute(
+                f"SELECT {_NODE_COLUMNS} FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
+            if row is not None and (space, node_id) not in seen:
+                tf_map = Counter(node_terms(row_to_node(row), max_text_chars))
+                scored.append((bm25_score(q_terms, tf_map, idf, int(dl), avgdl, slots), upd, space, node_id))
+        return in_order(scored)
 
     allowed = set(pack_set)
 
@@ -939,7 +970,9 @@ def _search(
                 continue
             text = _node_text(node)
             # The cheap test comes first: few documents hold a rare name, and a text can be long.
-            held = any(name in text.lower() for name in rare) and not rare.isdisjoint(node_terms(node, max_text_chars))
+            marks = {}
+            if any(term in text.lower() for term in rare_terms):
+                marks = name_marks(set(node_terms(node, max_text_chars)), rare, sure)
             out.append({
                 "node_id": node.get("node_id"),
                 "space": node.get("space"),
@@ -948,7 +981,7 @@ def _search(
                 "properties": node.get("properties") or {},
                 "text": text,
                 "pack_id": cur_pid,
-                **({RARE_NAME: True} if held else {}),
+                **marks,
             })
         return out
 
@@ -957,7 +990,9 @@ def _search(
         # that slice meaning, so every candidate is checked first.
         want = limit if limit > 0 else None
         hits = checked(scored, want, strict=strict)
-        return WordHits(hits if limit > 0 else hits[:limit], counts, absent)
+        few = few_named(hits, sure) if want is not None and len(hits) == want else set()
+        more = checked(named(few, hits), None, strict=strict) if few else []
+        return WordHits(hits if want is not None else hits[:limit], counts, absent, more, common)
 
     # #567: exact top-k pruning when the snapshot has no pending row (design 6.1).
     if (

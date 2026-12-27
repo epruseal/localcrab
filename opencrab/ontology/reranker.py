@@ -13,7 +13,9 @@ Approach:
   - Final score = alpha * rrf_score + (1-alpha) * bm25_cross_score
   - Similarity (#1258): ``mix_similarity`` then takes the mean of that score and
     the cosine similarity of each result to the question.
+  - Language (#1314): ``by_similarity`` then places the Korean texts for a question without Hangul.
   - Name (#1292): ``raise_named`` then raises the result whose name is nearly the question.
+  - Identifier (#1322): ``raise_sure`` then raises the results that hold a rare sure name of the question.
 
 RRF constant k=60 (standard, prevents high-rank docs dominating).
 """
@@ -23,15 +25,15 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from statistics import median
 from typing import Any
 
 from opencrab.common.provenance import text_properties
 from opencrab.observability.search_trace import observed
 from opencrab.ontology.bm25 import bm25_score, name_slots, query_idf
+from opencrab.ontology.text_cues import HANGUL_RE, WordCounts
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
-from opencrab.ontology.text_cues import WordCounts
 from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
@@ -46,6 +48,8 @@ _CROSS_CHARS = 4000
 _ALIKE = 0.5
 # #1292: this many results of one pack with one name are records of one thing, not the thing itself.
 _COMMON_NAME = 3
+# #1322: a result with a rare sure name of the question gets this much more.
+_SURE_NAME = 0.3
 _NOT_LETTERS = re.compile(r"[\W_]+")
 _LAST_BRACKETS = re.compile(r"\([^()]*\)\s*$")
 
@@ -304,6 +308,47 @@ def mix_similarity(items: list[dict[str, Any]], similarity: Mapping[str, float])
     mixed = [((item["rerank_score"] + similarity.get(item["node_id"], middle)) / 2, item) for item in items]
     mixed.sort(key=lambda pair: pair[0], reverse=True)
     return [{**item, "rerank_score": round(score, 4)} for score, item in mixed]
+
+
+def _is_korean(text: str) -> bool:
+    """Whether more than half of the Hangul and Latin letters in the first part of the text are Hangul."""
+    hangul, latin = (len(re.findall(letters, text[:_CROSS_CHARS])) for letters in ("[가-힣]", "[A-Za-z]"))
+    return hangul > latin
+
+
+def by_similarity(items: list[dict[str, Any]], question: str, similarity: Mapping[str, float]) -> list[dict[str, Any]]:
+    """Give the Korean texts the place of their similarity, for a question without Hangul (#1314).
+
+    No word of such a question can be in a Korean text, so a missing word says nothing about it.
+    A Korean text goes just before the first of the other texts that are not more similar to the
+    question, and takes its score. It keeps its own place when that is better. Korean texts at
+    one place are in the order of their similarity. A text without a known similarity neither
+    moves nor counts. The items are in the order of their ``rerank_score``.
+    """
+    if HANGUL_RE.search(question):
+        return items
+    korean = {item["node_id"] for item in items if item["node_id"] in similarity and _is_korean(item.get("text") or "")}
+    others = [item for item in items if item["node_id"] in similarity and item["node_id"] not in korean]
+    placed = []
+    for item in items:
+        node_id, score = item["node_id"], item["rerank_score"]
+        if node_id in korean:
+            passed = next((each["rerank_score"] for each in others if similarity[each["node_id"]] <= similarity[node_id]), None)
+            if passed is not None and passed >= score:
+                placed.append(((passed, True, similarity[node_id]), {**item, "rerank_score": passed}))
+                continue
+        placed.append(((score, False, 0.0), item))
+    placed.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _place, item in placed]
+
+
+def raise_sure(items: list[dict[str, Any]], node_ids: Collection[str]) -> list[dict[str, Any]]:
+    """Raise the results that hold a rare sure name of the question by ``_SURE_NAME`` (#1322). Equal scores keep their order."""
+    if not node_ids:
+        return items
+    raised = [{**item, "rerank_score": round(item["rerank_score"] + _SURE_NAME, 4)} if item["node_id"] in node_ids else item
+              for item in items]
+    return sorted(raised, key=lambda item: item["rerank_score"], reverse=True)
 
 
 def _letter_pairs(text: str) -> Counter[str]:

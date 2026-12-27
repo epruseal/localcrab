@@ -17,7 +17,7 @@ import logging
 import math
 import os
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Set
 from typing import Any
 
 from opencrab.common.provenance import without_object
@@ -25,10 +25,13 @@ from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import (
     RARE_NAME,
     RARE_NAME_DOCS,
+    SURE_NAMES,
     Form,
     WordCounts,
     WordHits,
+    few_named,
     question_names,
+    sure_names,
 )
 from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
@@ -103,20 +106,33 @@ def _said_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) ->
     return said
 
 
-def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> set[str]:
-    """The terms of ``df`` that say a rare name of ``question`` (#1218).
+def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> dict[str, set[str]]:
+    """The rare names of ``question`` that a document has, with the terms of ``df`` that say each (#1218).
 
     ``df`` counts the documents of the requested packs. The counts of a name and its joined
     forms add up, so a document with two of them counts twice and a name in ``RARE_NAME_DOCS``
     documents or fewer can stay without the mark, but a name in more never gets it.
     """
-    said = _said_names(question, df, forms).values()
-    return {term for terms in said if sum(df[t] for t in terms) <= RARE_NAME_DOCS for term in terms}
+    said = _said_names(question, df, forms).items()
+    return {name: set(terms) for name, terms in said if terms and sum(df[t] for t in terms) <= RARE_NAME_DOCS}
 
 
 def absent_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> frozenset[str]:
     """The names of ``question`` that no document of the requested packs holds (#1302). ``df`` is as in ``rare_names``."""
     return frozenset(name for name, terms in _said_names(question, df, forms).items() if not terms)
+
+
+def common_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> frozenset[str]:
+    """The sure names of ``question`` that are not rare (#1322). ``df`` is as in ``rare_names``."""
+    said, sure = _said_names(question, df, forms).items(), sure_names(question)
+    return frozenset(name for name, terms in said if name in sure and sum(df[t] for t in terms) > RARE_NAME_DOCS)
+
+
+def name_marks(terms: Set[str], rare: Mapping[str, set[str]], sure: Set[str]) -> dict[str, Any]:
+    """The marks of a hit whose document has ``terms`` (#1218, #1322). ``rare`` comes from ``rare_names``."""
+    held = sorted(name for name, said in rare.items() if not said.isdisjoint(terms))
+    surely = tuple(name for name in held if name in sure)
+    return {**({RARE_NAME: True} if held else {}), **({SURE_NAMES: surely} if surely else {})}
 
 
 def query_idf(n: int, df: dict[str, int], forms: dict[str, Form]) -> dict[str, float]:
@@ -388,21 +404,28 @@ class BM25Index:
             cut comes after the exclusion, so an excluded document never takes
             the place of another hit.
         """
-        scored, rare, counts = self._scored(query, spaces, pack_ids, exclude_prefix)
-        return WordHits(({**self._hit(i, score), **({RARE_NAME: True} if rare and not rare.isdisjoint(self._tokens[i]) else {})}
-                         for i, score in scored[:limit]), counts)
+        scored, marks, counts, common = self._scored(query, spaces, pack_ids, exclude_prefix)
+
+        def shown(found: list[tuple[int, float]]) -> list[dict[str, Any]]:
+            return [{**self._hit(i, score), **marks.get(i, {})} for i, score in found]
+
+        hits, behind = shown(scored[:limit]), []
+        if limit > 0 and (few := few_named(hits, {name for held in marks.values() for name in held.get(SURE_NAMES, ())})):
+            behind = shown([(i, score) for i, score in scored[limit:] if not few.isdisjoint(marks.get(i, {}).get(SURE_NAMES, ()))])
+        return WordHits(hits, counts, more=behind, common_names=common)
 
     def _scored(
         self, query: str, spaces: list[str] | None, pack_ids: list[str],
         exclude_prefix: str | None = None,
-    ) -> tuple[list[tuple[int, float]], set[str], WordCounts]:
+    ) -> tuple[list[tuple[int, float]], dict[int, dict[str, Any]], WordCounts, frozenset[str]]:
         """``(position, score)`` of each match, best first, ties by position.
 
-        Also the rare names (#1218) and the document counts (#1305).
+        Also the name marks by position (``name_marks``), the document counts (#1305) and the
+        common sure names (#1322).
         """
         q_tokens, forms = _query_terms(query)
         if not q_tokens or not self._docs:
-            return [], set(), (0, {})
+            return [], {}, (0, {}), frozenset()
 
         # #147: an empty scope means "nothing is readable", never "no filter".
         # include_unpackaged is accepted for signature compatibility but is
@@ -443,7 +466,7 @@ class BM25Index:
                     candidates.append((i, tf, len(toks)))
 
         if not n_docs:
-            return [], set(), (0, {})
+            return [], {}, (0, {}), frozenset()
         avgdl = total_len / n_docs
         idf = query_idf(n_docs, df, forms)
         slots = name_slots(forms)
@@ -456,7 +479,11 @@ class BM25Index:
         # Ties keep ascending document position, as the old stable
         # reverse-sort over a position-ordered scan did.
         scores.sort(key=lambda x: (-x[1], x[0]))
-        return scores, rare_names(query, df, forms), (n_docs, df)
+        marks: dict[int, dict[str, Any]] = {}
+        if rare := rare_names(query, df, forms):
+            sure = sure_names(query)
+            marks = {i: mark for i, tf, _dl in candidates if (mark := name_marks(tf.keys(), rare, sure))}
+        return scores, marks, (n_docs, df), common_names(query, df, forms)
 
     def _hit(self, idx: int, score: float) -> dict[str, Any]:
         doc = self._docs[idx]
