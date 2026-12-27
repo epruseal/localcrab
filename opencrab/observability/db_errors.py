@@ -159,6 +159,17 @@ def _package_failure(exc: BaseException) -> bool:
     )
 
 
+def _withheld(exc: BaseException) -> bool:
+    """문장에서 뺀 글이 있는가. 있으면 이 예외를 감싼 문장이 그 글을 옮겨 담았을 수 있다."""
+    reason = getattr(exc, "log_reason", None)
+    if reason is None:
+        return False
+    try:
+        return reason != str(exc)
+    except Exception:  # noqa: BLE001 - 읽지 못한 문장은 뺀 것으로 본다.
+        return True
+
+
 def _own_diag_parts(exc: BaseException, show_text: bool) -> list[str]:
     """명시한 사유를 먼저 쓴다. 외부 오류를 감싼 문장은 쓰지 않는다."""
     reason = exc.action() if isinstance(exc, OperatorActionError) else getattr(exc, "log_reason", None)
@@ -166,7 +177,9 @@ def _own_diag_parts(exc: BaseException, show_text: bool) -> list[str]:
         with contextlib.suppress(Exception):
             reason = str(exc)
     if isinstance(reason, str):
-        text = " ".join(reason.split())[:2000]
+        text = " ".join(reason.split())
+        if len(text) > 2000:
+            text = text[:2000] + "..."
         return [text] if text else []
     if isinstance(exc, sqlite3.Error):
         kind = getattr(exc, "sqlite_errorname", None)
@@ -187,7 +200,7 @@ def _own_diag_parts(exc: BaseException, show_text: bool) -> list[str]:
 
 def _chain_summary(exc: BaseException) -> tuple[str, dict[int, list[str]], bool]:
     links, truncated = _links(exc)
-    show_text = not truncated and all(_package_failure(link) for link in links)
+    show_text = not truncated and all(_package_failure(link) and not _withheld(link) for link in links)
     parts = {id(link): _own_diag_parts(link, show_text) for link in links}
     names = [" ".join([type(link).__name__, *parts[id(link)]]) for link in links]
     if truncated:

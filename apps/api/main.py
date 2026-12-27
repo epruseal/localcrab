@@ -338,7 +338,7 @@ def _is_timeout_exc(exc: BaseException) -> bool:
 
 def _classify_count_exc(exc: BaseException) -> CountResult:
     # #895: 응답의 detail에는 예외 형 이름만 싣는다(#168). 저장소 예외 문장은 행 값이나 SQL 문장을 담는다.
-    # 기록 factory가 예외에서 형과 진단 식별자만 남긴다(#909).
+    # 기록 factory가 밖에서 온 예외의 문장을 뺀다(#909).
     name = type(exc).__name__
     status = "timeout" if _is_timeout_exc(exc) else "error"
     try:

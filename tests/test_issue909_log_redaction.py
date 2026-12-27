@@ -649,7 +649,7 @@ def test_loader_refusals():
 
 def test_package_chain():
     """모든 고리의 형과 발생 위치를 확인한다. 숨긴 문맥도 검사한다."""
-    from opencrab.observability.error_origin import OperatorActionError
+    from opencrab.observability.error_origin import OperatorActionError, with_log_reason
 
     def inside(error):
         try:
@@ -677,7 +677,11 @@ def test_package_chain():
     with patch.object(db_errors, "raised_in_package", wraps=db_errors.raised_in_package) as origin:
         logging.getLogger("sample.chain").warning("%s %s", outer, outer, exc_info=outer)
         assert origin.call_count == 2
-    assert summary(inside(RuntimeError("a" * 2001))) == "RuntimeError " + "a" * 2000
+    assert summary(inside(RuntimeError("a" * 2000))) == "RuntimeError " + "a" * 2000
+    assert summary(inside(RuntimeError("a" * 2001))) == "RuntimeError " + "a" * 2000 + "..."
+    wrapped = inside(RuntimeError(f"wrapped {_MARKER}"))
+    wrapped.__cause__ = with_log_reason(inside(RuntimeError(_MARKER)), "reason")
+    assert summary(wrapped) == "RuntimeError <- RuntimeError reason"
     assert summary(inside(BrokenRuntimeError())) == "BrokenRuntimeError"
 
     class MixedError(RuntimeError, ValueError):
