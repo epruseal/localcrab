@@ -79,6 +79,12 @@ def test_the_cover_is_the_part_of_the_words_that_the_best_text_has(texts, cover)
     assert 0.5 < _ranked("사과 배포", "사과 배포 " + "감자 고추 " * 40, "사과").cover < 1, "긴 글의 낱말은 덜 센다"
 
 
+@pytest.mark.parametrize("question", ["ZX90R에서 창고 열쇠", "창고에서 열쇠를"])
+def test_a_text_that_is_the_question_covers_it(question):
+    """이름과 조사가 붙은 낱말은 여러 꼴로 나뉘어도 한 낱말로 센다."""
+    assert _ranked(question, question).cover == pytest.approx(1)
+
+
 def test_a_rare_word_counts_more_for_the_cover():
     texts, counts = {"rare": "가온", "common": "먼저"}, (100, {"가온": 1, "먼저": 60})
     rare, common = (_cross_scores("가온 먼저", {key: texts[key]}, counts).cover for key in texts)
