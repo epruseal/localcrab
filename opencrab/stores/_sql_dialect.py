@@ -387,6 +387,13 @@ class SqlDialect:
         and in UTF-8 the "C" collation compares bytes, which is code point order."""
         return expr if self.name == "sqlite" else f'{expr} COLLATE "C"'
 
+    def rare(self, condition: str) -> str:
+        """``condition`` with a hint that few rows match it (#1340). SQLite keeps only the mean
+        number of rows of a value. In a table where one node has most of the edges it then
+        reads the whole table for a node that has one edge. PostgreSQL also keeps the
+        common values, and has no such hint."""
+        return f"likelihood({condition}, 0.000001)" if self.name == "sqlite" else condition
+
     def in_string_array(
         self, expr: str, placeholder: str
     ) -> tuple[str, Callable[[list[str]], Any]]:
