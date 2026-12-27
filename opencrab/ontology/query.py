@@ -404,15 +404,20 @@ _ENDS_THE_QUERY = (MemoryError, RecursionError, VersionEpochMismatchError)
 def _merge_keys(version: Any, hits: list[dict[str, Any]]) -> Any:
     """#810 HS1 (design 7.1): the merge key function of one leg result.
 
-    Outside a version store the key is the hit's ``node_id`` as before. In a
+    A missing or non-text node id falls back to the source id. In a
     version store a revision source row maps to its revision id through
     ``content_sources``, and any other row whose metadata ``node_id`` has a
     reserved prefix keeps its own row id.
     """
-    if version is None:
-        return lambda h: h.get("node_id")
-    content = version.content_ids(h.get("source_id") for h in hits)
-    return lambda h: version.merge_key(h.get("source_id"), h.get("node_id"), content)
+    content = version.content_ids(h.get("source_id") for h in hits) if version is not None else {}
+
+    def key(hit: dict[str, Any]) -> Any:
+        row, name = hit.get("source_id"), hit.get("node_id")
+        if not isinstance(name, str) or not name:
+            name = row
+        return version.merge_key(row, name, content) if version is not None else name
+
+    return key
 
 
 def _vector_row_node(version: Any, rows: list[dict[str, Any]]) -> Callable[[dict[str, Any]], str | None]:
@@ -421,8 +426,6 @@ def _vector_row_node(version: Any, rows: list[dict[str, Any]]) -> Callable[[dict
 
     def node_of(row: dict[str, Any]) -> str | None:
         node_id = (row.get("metadata") or {}).get("node_id")
-        if version is None:
-            return node_id or row.get("id")
         return key({"source_id": row.get("id"), "node_id": node_id})
 
     return node_of
@@ -511,6 +514,94 @@ _NODE_DOCUMENT = "_node_document"
 _ROW_ID = "_source_row_id"
 # #1092: the metadata of the stored source row that proves the text of a hit.
 _ROW_METADATA = "_source_row_metadata"
+
+
+class _SourceTargets:
+    """Resolve source names once for both rankings of a query (#1343).
+
+    Check ownership in all readable packs. Only nodes in the searched packs can supply text.
+    """
+
+    def __init__(self, graph: GraphStoreExtended, docs: Any, pack_ids: list[str], full_scope: set[str] | None) -> None:
+        self.graph, self.pack_ids = graph, set(pack_ids)
+        self.scope = sorted(full_scope) if full_scope is not None else pack_ids
+        self.read_sources = getattr(docs, "get_sources_scoped_exact", None)
+        self.nodes: dict[str, dict[str, Any] | None] = {}
+        self.node_packs: dict[str, str] = {}
+        self.row_packs: dict[str, str] = {}
+        self.groups: dict[str, dict[str, str]] = {}
+        self.failed: set[str] = set()
+
+    def _read(self, names: set[str]) -> None:
+        unread = names - self.node_packs.keys() - self.nodes.keys()
+        if not unread or self.graph is None or not self.graph.available:
+            return
+        try:
+            found = self.graph.read_nodes_scoped(sorted(unread), self.scope)
+            for name in unread:
+                props = found.get(name)
+                self.nodes[name] = None
+                if props and props.get("pack_id"):
+                    owner = self.node_packs[name] = str(props["pack_id"])
+                    if owner in self.pack_ids and not props.get("property_decode_error"):
+                        self.nodes[name] = props
+            unread = unread - self.node_packs.keys() - self.row_packs.keys()
+            if unread and callable(self.read_sources):
+                for name, row in self.read_sources(sorted(unread), self.scope).items():
+                    if pack := scope_pack_id(row):
+                        self.row_packs[name] = pack
+        except _ENDS_THE_QUERY:
+            raise
+        except Exception as exc:
+            logger.debug("Source target read failed: %s", type(exc).__name__)
+            self.failed.update(unread)
+            self.nodes.update(dict.fromkeys(unread))
+
+    def resolve(
+        self, vectors: list[QueryResult], keywords: list[dict[str, Any]], nodes: list[dict[str, Any]], version: Any,
+    ) -> dict[tuple[str, str, str], str]:
+        """Set the result ids before graph expansion. Keep the same choices for later vector reads."""
+        aliases: list[tuple[QueryResult | dict[str, Any], str, str, str]] = []
+        hits: Iterable[QueryResult | dict[str, Any]] = chain(vectors, keywords)
+        for hit in hits:
+            if isinstance(hit, QueryResult):
+                row, name, pack = hit.source_id, hit.node_id, scope_pack_id({"metadata": hit.metadata})
+            else:
+                row, name, pack = hit.get("source_id"), hit.get("node_id"), scope_pack_id(hit)
+            if not row or not isinstance(name, str) or not name or not pack:
+                continue
+            self.row_packs[row] = pack
+            if row != name and (version is None or not is_revision(row)):
+                aliases.append((hit, row, name, pack))
+                self.groups.setdefault(name, {}).setdefault(pack, row)
+        for node in nodes:
+            if (name := node.get("node_id")) and (pack := scope_pack_id(node)):
+                self.node_packs[name] = pack
+        if not aliases:
+            return {}
+        # One row in another pack takes its own id either way. For two, only a real node splits them.
+        self._read({
+            name for _, row, name, pack in aliases
+            if name not in self.row_packs or (self.row_packs[name] != pack and self.groups[name][pack] != row)
+        })
+
+        changed = {}
+        for hit, row, name, pack in aliases:
+            owner = self.node_packs.get(name)
+            source_pack = self.row_packs.get(name)
+            if name in self.failed or (owner is not None and owner != pack):
+                result_id = row
+            elif owner is None and source_pack != pack and (source_pack is not None or len(self.groups[name]) > 1):
+                # With no node, keep the chunks of one pack together under their first source id.
+                result_id = self.groups[name][pack]
+            else:
+                continue
+            changed[row, name, pack] = result_id
+            if isinstance(hit, QueryResult):
+                hit.node_id = result_id
+            else:
+                hit["node_id"] = result_id
+        return changed
 
 
 class _SourceRows:
@@ -1050,13 +1141,13 @@ def _without_fork_sources(question: str, hits: list[dict[str, Any]]) -> list[dic
 
 def _with_sure_names(
     bm25_hits: list[dict[str, Any]], fts_hits: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Both word searches with the hits that hold a rare sure name of the question (#1322).
 
     A name that one of the searches finds in many documents is common, also when the other one
     finds it in few. A search that has fewer than ``SURE_NAME_HITS`` hits with a rare name gets
-    more of them at its end. The last value has the first such nodes of each search, the ones
-    that go up. Contract: docs/ARCHITECTURE.md, "결합 점수".
+    more of them at its end. Keep the first such hits of each search until their ids are known.
+    See docs/ARCHITECTURE.md, "결합 점수".
     """
     common = getattr(bm25_hits, "common_names", frozenset()) | getattr(fts_hits, "common_names", frozenset())
 
@@ -1068,8 +1159,8 @@ def _with_sure_names(
         held = named(hits)
         added = named(getattr(hits, "more", ()))[:max(0, SURE_NAME_HITS - len(held))]
         wider.append([*hits, *added])
-        firsts.append([hit.get("node_id") for hit in [*held, *added][:SURE_NAME_HITS]])
-    return wider[0], wider[1], [node for pair in zip_longest(*firsts) for node in pair if node]
+        firsts.append([*held, *added][:SURE_NAME_HITS])
+    return wider[0], wider[1], [hit for pair in zip_longest(*firsts) for hit in pair if hit and hit.get("node_id")]
 
 
 def _property_text(props: dict[str, Any], relation_type: str = "") -> str:
@@ -1734,6 +1825,9 @@ class HybridQuery:
             the parameter could still do was widen a scope past what the
             principal may read. The legs keep their own parameter for
             non-authorization callers; this method passes False.
+        full_scope:
+            All packs the caller can read. Check source references in these packs.
+            If omitted, use only the searched packs.
         prefer_pack:
             Also search in the one pack that the results of ``pack_ids`` point to
             (``_vote``), and give the results of the two searches in turn
@@ -1765,13 +1859,14 @@ class HybridQuery:
         """
         question = join_jamo(question)
         source_rows = _SourceRows(self._doc_store)
+        targets = _SourceTargets(self._graph, self._doc_store, pack_ids, full_scope)
         # A locator is private proof of a source row inside the caller's full
         # readable scope AND the searched packs. An absent full scope leaves
         # the searched packs as the only bound.
         proof_packs = PackScope(set(pack_ids) & (full_scope if full_scope is not None else set(pack_ids)))
         joins = prefer_pack and limit >= 1 and len(set(pack_ids)) > 1
         search = functools.partial(
-            self._search, question, source_rows=source_rows, proof_packs=proof_packs, spaces=spaces,
+            self._search, question, source_rows=source_rows, targets=targets, proof_packs=proof_packs, spaces=spaces,
             limit=max(limit, _VOTERS) if joins else limit,
             graph_depth=graph_depth, use_bm25=use_bm25, use_rerank=use_rerank, use_fts=use_fts, version=version,
             rare_tops_only=joins,
@@ -1806,7 +1901,9 @@ class HybridQuery:
             self._shown, question=question, pack_ids=pack_ids, spaces=spaces, limit=limit, version=version,
             canonical_ids=canonical_ids, source_rows=source_rows, proof_packs=proof_packs,
             # Two steps can need the same node, and so can the answer after a failed model. Each node is read once.
-            read_shown=functools.cache(lambda node_id: self._read_node(node_id, pack_ids)),
+            read_shown=functools.cache(
+                lambda key: targets.nodes[key] if key in targets.nodes else self._read_node(key, pack_ids)
+            ),
         )
         outcome = None
         if asks_model:
@@ -1830,6 +1927,7 @@ class HybridQuery:
         pack_ids: list[str],
         *,
         source_rows: _SourceRows,
+        targets: _SourceTargets,
         proof_packs: PackScope,
         spaces: list[str] | None,
         limit: int,
@@ -1910,10 +2008,11 @@ class HybridQuery:
         counted = [getattr(hits, "absent_names", None) for hits in (bm25_hits, fts_hits)]
         absent = frozenset() if None in counted else counted[0] & counted[1]
 
-        # #1322: a query without reranking does not change.
-        word_counts, named = _word_counts(bm25_hits), []
+        # Keep the hits until their result ids are known (#1322, #1343).
+        word_counts = _word_counts(bm25_hits)
+        named_hits: list[dict[str, Any]] = []
         if use_rerank:
-            bm25_hits, fts_hits, named = _with_sure_names(bm25_hits, fts_hits)
+            bm25_hits, fts_hits, named_hits = _with_sure_names(bm25_hits, fts_hits)
 
         # --- Stage 2: Vector similarity search ---
         # #709: the store asks for the vector of the question in this thread, and a vector that
@@ -1941,6 +2040,11 @@ class HybridQuery:
                     version.check_epoch_now()
         if vector_hits and embed_trace.last_from_fallback:
             warnings.append(_EMBED_FALLBACK_WARNING)
+        changed = targets.resolve(vector_hits, fts_hits, bm25_hits, version)
+        named = [hit["node_id"] for hit in named_hits]
+        if targets.failed:
+            warnings.append("source references: lookup failed, using source ids for the affected rows")
+
         if vector_hits:
             vector_items = [r.to_dict() for r in vector_hits]
             for result, item in zip(vector_hits, vector_items):
@@ -2002,7 +2106,7 @@ class HybridQuery:
             merged = reranker.rerank(question, result_lists, top_k=None, counts=word_counts)
             if vector_searched:
                 similar = self._similarities(
-                    question, merged, vector_hits, fts_hits, pack_ids=pack_ids, spaces=spaces, version=version,
+                    question, merged, vector_hits, fts_hits, pack_ids=pack_ids, spaces=spaces, version=version, changed=changed,
                 )
                 merged = by_similarity(mix_similarity(merged, similar), question, similar)
                 if similar and not vector_hits and embed_trace.last_from_fallback:
@@ -3029,17 +3133,18 @@ class HybridQuery:
         pack_ids: list[str],
         spaces: list[str] | None,
         version: Any,
+        changed: dict[tuple[str, str, str], str] | None = None,
     ) -> dict[str, float]:
         """The cosine similarity of each candidate to the question, by node id (#1258).
 
         A hit of the vector leg keeps the score that it has. For the others the store reads the row
-        with the id of the node and the source rows that the FTS leg found. A hit or a row counts only
-        for the candidate that it stands for, and only when its pack is the pack of the candidate:
-        packs can hold the same node id. A row must also be in ``spaces``, as a hit is. The legs
+        with the id of the node and the source rows that the FTS leg found. A hit or a row must
+        match both the result id and the pack of the candidate. A row must also be in ``spaces``, as a hit is. The legs
         judged the candidate itself, so a row of a revision needs no other test. The nearest one
         counts. A candidate without one is not in the answer. The answer is empty, and the ranking then stays as
         it is, when the store cannot read the rows or the read fails. This embeds nothing: it uses
-        the vector that the vector leg asked for.
+        the vector that the vector leg asked for. ``changed`` maps the original row, target and pack
+        to the result id that the source search chose.
         """
         read = getattr(self._vector, "distances_of", None)
         vector = _prepared_embeddings.known(self._vector, question) if callable(read) else None
@@ -3065,7 +3170,12 @@ class HybridQuery:
         for row in rows:
             node_id, metadata = node_of(row), row["metadata"]
             # Metadata can hold any JSON value.
-            if not isinstance(node_id, str) or node_id not in left or scope_pack_id(row) != packs[node_id]:
+            if not isinstance(node_id, str):
+                continue
+            pack = scope_pack_id(row)
+            if changed and pack:
+                node_id = changed.get((row["id"], node_id, pack), node_id)
+            if node_id not in left or pack != packs[node_id]:
                 continue
             if spaces and metadata.get("space") not in spaces and not (version is not None and is_revision(row["id"])):
                 continue

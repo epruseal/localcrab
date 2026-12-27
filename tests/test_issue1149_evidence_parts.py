@@ -263,15 +263,17 @@ def test_the_row_and_the_node_of_another_pack_are_not_joined(tmp_path, monkeypat
 
 
 @SQLITE
-def test_two_rows_of_two_packs_do_not_get_the_origin_of_a_node_of_one(tmp_path, monkeypatch):
+def test_only_the_row_in_the_nodes_pack_gets_its_origin(tmp_path, monkeypatch):
     env = SearchEnv(tmp_path / "store", monkeypatch, install=False)
     try:
         env.seed_node("ev-1", space="evidence", node_type="TextUnit", props={"name": "x", "provenance": FROM_NODE})
         env.seed_source("row-a", "zz-near omega alpha", node_id="ev-1", space="evidence")
         env.seed_source("row-b", "zz-near omega beta", node_id="ev-1", space="evidence", pack=OTHER)
-        for packs, want in (([PACK], FROM_NODE), ([PACK, OTHER], None)):
-            [found] = _only("source", lambda packs=packs, **legs: env.query("omega", limit=20, pack_ids=packs, **legs))["results"]
-            assert found["metadata"].get("provenance") == want, packs
+        for packs in ([PACK], [PACK, OTHER]):
+            rows = _only("source", lambda packs=packs, **legs: env.query("omega", limit=20, pack_ids=packs, **legs))["results"]
+            want = {"ev-1": FROM_NODE, "row-b": None} if OTHER in packs else {"ev-1": FROM_NODE}
+            assert len(rows) == len(want)
+            assert {r["node_id"]: r["metadata"].get("provenance") for r in rows} == want
     finally:
         env.close()
 

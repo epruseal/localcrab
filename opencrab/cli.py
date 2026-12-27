@@ -909,6 +909,8 @@ def _require_same_pack(started: dict[str, Any], builder: Any, principal: Any, pa
 def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> None:
     """Ingest files from PATH into the ontology vector store."""
     from opencrab.auth import principal_scope, require_local_principal
+    from opencrab.common import provenance
+    from opencrab.common.text import read_text_file
     from opencrab.config import get_settings
     from opencrab.locking import write_lock
     from opencrab.ontology.builder import OntologyBuilder
@@ -961,13 +963,15 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
     started: dict[str, Any] = {}
     for file in files:
         try:
-            text = file.read_text(encoding="utf-8", errors="ignore")
+            text, digest = read_text_file(file)
             if not text.strip():
+                _say(("  Skipped empty file: ", "yellow"), file.name)
                 continue
             source_id = str(file.resolve())
             meta = {
                 "source_path": str(file),
                 "extension": file.suffix,
+                provenance.KEY: {"source_version": {"sha256": digest}},
             }
 
             # write_source requires a non-optional pack_id (#143 invariant 5:
@@ -1231,6 +1235,9 @@ def extract(
                 # The extraction takes long, so the first read of the incarnation comes before it.
                 _require_same_pack(started, builder, principal, target_pack_id)
             result = extractor.extract_from_file(file)
+            if getattr(result, "skipped_empty", False):
+                _say(("  Skipped empty file", "yellow"))
+                continue
             console.print(f"  nodes={len(result.nodes)} edges={len(result.edges)}", end="")
             if result.errors:
                 console.print(f" [yellow]warn={len(result.errors)}[/yellow]")
