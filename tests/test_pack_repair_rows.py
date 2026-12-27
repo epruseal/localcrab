@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import struct
@@ -20,7 +21,7 @@ from opencrab.pack import repair
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.pack.write_gate import IdentityWriteRejectedError
 from opencrab.stores import _node_bm25_sqlite as bm25
-from opencrab.stores.embedding_reach import TokenizerError
+from opencrab.stores.embedding_reach import TokenizerError, reads_to_the_end
 from opencrab.versions import admin
 from tests._version_env import batch, law_item
 from tests.test_factory_single_file import (
@@ -55,8 +56,20 @@ from tests.test_pack_audit import (
 NODE = f"{A}-e3"
 
 
+def _embed(texts: list[str]) -> list[list[float]]:
+    """앞의 두 값은 글의 해시, 뒤의 두 값은 글의 길이가 정하는 단위원의 점이다.
+
+    ``reads_to_the_end``는 글에 꼬리를 덧붙여 벡터가 그대로면 잘린 것으로 본다. 해시만으로는 다른 두 글이 우연히 가깝다(#1422).
+    꼬리는 길이를 두 배로 하거나 1,001자 늘리므로, 기본 설정의 창(10,499자까지)에서는 각이 0.09 넘게 벌어진다. 해시의 두 값이 1 이하라
+    코사인은 ``1 - (1 - cos(각)) / 3`` 이하이고, 글이 무엇이든 0.999보다 작다.
+    """
+    angles = [math.log(1 + len(text)) for text in texts]
+    return [[*vector[:2], math.cos(angle), math.sin(angle)] for vector, angle in zip(_hash_embed(texts), angles, strict=True)]
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
+    monkeypatch.setattr("tests.test_factory_single_file._hash_embed", _embed)  # 저장소를 만들 때 이 이름을 읽는다.
     monkeypatch.setattr(repair, "Tokenizer", FakeTokenizer)
     w = _build("single", tmp_path, monkeypatch)
     w.backups = tmp_path / "backups"
@@ -373,7 +386,7 @@ def test_embeddings_are_made_in_batches_before_the_lock(world, monkeypatch, capl
     assert ([len(texts) for texts in calls], naps) == ([2, 1], [1.5])
     for node_id in NAMED[:3]:  # 벡터가 다른 행의 것과 바뀌지 않는다.
         [(raw, text)] = world.run("graph", f"SELECT embedding, document FROM {VEC} WHERE node_id = ?", (node_id,))
-        assert struct.unpack("4f", raw) == pytest.approx(_hash_embed([text])[0])
+        assert struct.unpack("4f", raw) == pytest.approx(_embed([text])[0])
     assert [(event["phase"], event["repaired"]) for event in _events(caplog)] == [
         ("start", 0), ("batch", 2), ("batch", 3), ("completed", 3)]
 
@@ -522,7 +535,7 @@ def test_listed_rows_get_a_new_vector_and_nothing_else_changes(world):
     assert rows() == before
     for node_id, old in healthy.items():
         [(raw, text)] = world.run("graph", f"SELECT embedding, document FROM {VEC} WHERE node_id = ?", (node_id,))
-        assert struct.unpack("4f", raw) == pytest.approx(_hash_embed([text])[0]), node_id
+        assert struct.unpack("4f", raw) == pytest.approx(_embed([text])[0]), node_id
         assert _parsed({VEC: [_embedding(world, node_id)]}) == _parsed({VEC: [old]}), node_id
     # 같은 목록으로 다시 하면 할 일이 없다.
     again = _listed(world, rebuild)
@@ -583,7 +596,7 @@ def test_a_listed_row_with_another_damage_is_repaired_at_once(world, damage, wri
     out = _apply(world, plan)
     assert out["ok"] and _hits(world.audit()) == {}, out
     [(raw, text)] = world.run("graph", f"SELECT embedding, document FROM {VEC} WHERE node_id = ?", (NODE,))
-    assert struct.unpack("4f", raw) == pytest.approx(_hash_embed([text])[0])
+    assert struct.unpack("4f", raw) == pytest.approx(_embed([text])[0])
 
 
 def test_the_local_fallback_never_makes_a_listed_vector(world):
@@ -591,7 +604,7 @@ def test_the_local_fallback_never_makes_a_listed_vector(world):
     from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
 
     made: list[int] = []
-    answers = [_hash_embed]
+    answers = [_embed]
 
     def remote(texts):
         if not answers:
@@ -600,7 +613,7 @@ def test_the_local_fallback_never_makes_a_listed_vector(world):
 
     def fallback(texts):
         made.append(len(texts))
-        return _hash_embed(texts)
+        return _embed(texts)
 
     rebuild = _stale(world, NODE, RAW)
     before = _dump(world)
@@ -613,12 +626,20 @@ def test_the_local_fallback_never_makes_a_listed_vector(world):
     assert (out["ok"], out["repaired"], made) == (True, [NODE], [1])
 
 
+def test_the_embedding_of_these_tests_always_moves_with_the_tail():
+    """소유자 id는 실행마다 새로 생긴다. 어느 id여도 글을 끝까지 읽는 서버를 자르는 서버로 보지 않는다(#1422)."""
+    texts = [f"pa e0 Entity 가산 0 owner id user_{i:012x}" for i in range(20_000)]
+    texts += [("가" * size) for size in (1, 2, 999, 1000, 1001, 5000, 9000, 10_499)]
+    assert [text for text in texts if not reads_to_the_end(_embed, FakeTokenizer(), text)] == []
+    assert not all(reads_to_the_end(_hash_embed, FakeTokenizer(), text) for text in texts), "해시만으로는 뒤집히는 id가 있다"
+
+
 def _down(_texts):
     raise RuntimeError(SECRET)
 
 
 @pytest.mark.parametrize("bad", [
-    lambda texts: _hash_embed([text[:5] for text in texts]), lambda texts: [[0.0] * 4 for _ in texts],
+    lambda texts: _embed([text[:5] for text in texts]), lambda texts: [[0.0] * 4 for _ in texts],
     lambda texts: [[float("nan")] * 4 for _ in texts], _down, lambda texts: [[1.0, 0, 0, 0], [0, 1e-12, 0, 0]]],
     ids=["cuts", "zero", "nan", "down", "tiny"])
 def test_every_remote_must_read_a_long_text_to_its_end(world, bad):
@@ -628,7 +649,7 @@ def test_every_remote_must_read_a_long_text_to_its_end(world, bad):
     plan = _listed(world, _stale(world, NODE, RAW))
     before = _dump(world)
     with pytest.raises(admin.AdminError, match="remote_not_verified") as refused:
-        _apply_with(world, plan, ResilientEmbeddingFunction(primary=[_hash_embed, bad], fallback=_hash_embed))
+        _apply_with(world, plan, ResilientEmbeddingFunction(primary=[_embed, bad], fallback=_embed))
     told = json.dumps(refused.value.payload(), ensure_ascii=False)
     assert "server 1 " in told and SECRET not in told
     assert _dump(world) == before and list(world.backups.iterdir()) == []
@@ -725,7 +746,7 @@ def test_a_vector_that_cannot_be_searched_is_not_written(world, monkeypatch, val
     before = _dump(world, without=RAW)
 
     def embed(texts):
-        return [[value] * 4 if text.startswith(f"{A} e3") else _hash_embed([text])[0] for text in texts]
+        return [[value] * 4 if text.startswith(f"{A} e3") else _embed([text])[0] for text in texts]
 
     plan = _listed(world, rebuild)
     monkeypatch.setattr(repair, "_require_whole_readers", lambda *_a: None)
