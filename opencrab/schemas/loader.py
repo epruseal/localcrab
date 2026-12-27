@@ -242,18 +242,28 @@ def installed_schema(node_type: Any) -> dict[str, Any] | None:
     return None
 
 
+def required_properties(schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return the fields that a write must supply."""
+    return {key: spec for key, spec in schema.get("properties", {}).items()
+            if spec.get("required") and "default" not in spec}
+
+
+def installed_schemas() -> dict[str, dict[str, Any]]:
+    """Return the usable schemas from installed packs."""
+    return {path.stem: schema for path in sorted(installed_dir().glob("*.yaml"))
+            if (schema := installed_schema(path.stem)) is not None}
+
+
 def installed_types(space: str | None = None) -> dict[str, dict[str, Any]]:
     """Return the installed types by name, with the space, the pack and the required properties."""
-    found = ((path.stem, installed_schema(path.stem)) for path in sorted(installed_dir().glob("*.yaml")))
     return {
         name: {
             "space": schema["space"],
             "pack": schema.get("pack"),
-            "required": [key for key, spec in schema["properties"].items()
-                         if spec.get("required") and "default" not in spec],
+            "required": list(required_properties(schema)),
         }
-        for name, schema in found
-        if schema is not None and space in (None, schema["space"])
+        for name, schema in installed_schemas().items()
+        if space in (None, schema["space"])
     }
 
 
