@@ -611,6 +611,9 @@ class _Cleanup:
                 self.unverified += 1
                 return
         row = self.vector.get_by_id(node_id)
+        if row and row.get("property_decode_error"):
+            self.unverified += 1
+            return
         if row:
             if _owned_vector(row, self.pack_id, node_id, source):
                 self.vector.delete([node_id], pack_id=self.pack_id)

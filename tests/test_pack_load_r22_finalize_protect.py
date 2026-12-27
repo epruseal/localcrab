@@ -1353,6 +1353,7 @@ def test_source_hold_reads_pg_jsonb_types_with_the_owner_predicate():
 
     JSONB 문자열 스칼라는 드라이버가 `str` 로 넘겨 해석기는 객체로 읽지만 술어는 비소유로 본다.
     `1e-400` 은 드라이버 값이 0.0 이라 해석기는 `source` 로 대체하지만 술어는 0 이 아닌 수로 본다.
+    JSONB `null` 은 손상이라 소유를 읽을 수 없다(#760).
     """
     import os
     import uuid
@@ -1382,7 +1383,7 @@ def test_source_hold_reads_pg_jsonb_types_with_the_owner_predicate():
                     "VALUES (:sid, '', CAST(:meta AS jsonb), now())"), {"sid": source_id, "meta": metadata})
         hold, kept = pack_load._finalize_source_hold(store, PACK, set(rows), {"s_ok", "s_other"})
         assert hold == {"s_str": "owner_unreadable", "s_num": "owner_unreadable",
-                        "s_null": "owner_conflict", "s_other": "owner_conflict"}
+                        "s_null": "owner_unreadable", "s_other": "owner_conflict"}
         assert kept == set(hold)
     finally:
         store.close()

@@ -108,11 +108,11 @@ def test_short_restricted_result_can_exclude_null_rows(opened, monkeypatch, capl
     assert "code=exact_filter_fallback_failed" not in caplog.text
 
 
-def test_null_row_predicate_error_does_not_hide_valid_match(opened, monkeypatch, caplog):
+def test_null_row_with_bad_metadata_does_not_hide_valid_match(opened, monkeypatch, caplog):
     monkeypatch.setattr(f"{VEC_MODULE}._VEC0_K_MAX", 2)
     rows = [("near0", "P0", "near", Q), ("near1", "P0", "near", Q), ROWS[-1]]
     store = opened("mixed", zeros=True, rows=rows)
-    # JSON null을 읽은 뒤 공간 조건을 평가할 때만 오류가 난다.
+    # 거리가 NULL인 두 행에 JSON null도 넣는다.
     store._conn.executemany(
         f"UPDATE {store._table} SET metadata = 'null' WHERE node_id = ?",
         [("zero0",), ("zero1",)],
@@ -180,25 +180,25 @@ def test_l2_zero_row_does_not_become_a_cosine_null_exclusion(opened, temporary, 
         store._ann_refine_exact(Q, ["zero"])
     store._conn.execute(f"UPDATE {store._table} SET metadata = ? WHERE node_id = ?", ["{", "zero"])
     store._conn.commit()
-    with pytest.raises(json.JSONDecodeError):
-        store._knn_matching(Q, lambda metadata: True, 1, None)
-    with pytest.raises(json.JSONDecodeError):
+    hit = store._knn_matching(Q, lambda metadata: True, 1, None)[0]
+    assert hit["distance"] == 1.0 and hit["property_decode_error"] is True
+    with pytest.raises(TypeError):
         store._ann_refine_exact(Q, ["zero"])
 
 
-def test_metadata_error_keeps_original_exception_when_null_check_fails(opened, monkeypatch):
+def test_metadata_error_needs_no_distance_probe(opened, monkeypatch):
     store = opened("metadata")
     store._conn.execute(
         f"UPDATE {store._table} SET metadata = ? WHERE node_id = ?", ["{", "near"],
     )
     store._conn.commit()
 
-    def unreadable(*_args):
-        raise sqlite3.OperationalError("unreadable")
+    def unexpected(*_args):
+        pytest.fail("메타데이터 손상 때문에 거리를 다시 읽었다.")
 
-    monkeypatch.setattr(store, "_knn_distances", unreadable)
-    with pytest.raises(json.JSONDecodeError):
-        store._knn_matching(Q, lambda metadata: True, 1, None)
+    monkeypatch.setattr(store, "_knn_distances", unexpected)
+    hit = store._knn_matching(Q, lambda metadata: True, 1, None)[0]
+    assert hit["id"] == "near" and hit["property_decode_error"] is True
 
 
 @pytest.mark.parametrize("temporary", [False, True])
@@ -293,12 +293,12 @@ def test_ann_null_pool_preserves_exact_fallback_error(opened, monkeypatch):
     assert caught.value is error
 
 
-def test_predicate_errors_probe_a_block_without_evaluating_later_rows(opened, monkeypatch):
+def test_first_predicate_error_stops_without_a_distance_probe(opened, monkeypatch):
     monkeypatch.setattr(f"{VEC_MODULE}._VEC0_K_MAX", 4)
     rows = [(f"z{i}", "P0", "far", ZERO) for i in range(3)] + [ROWS[-1], ROWS[0]]
     store = opened("errors", rows=rows)
     evaluated = []
-    error = ValueError("first nonnull error")
+    error = ValueError("first error")
     original = store._knn_distances
     probes = []
 
@@ -318,16 +318,15 @@ def test_predicate_errors_probe_a_block_without_evaluating_later_rows(opened, mo
     with pytest.raises(ValueError) as caught:
         store._knn_matching(Q, predicate, 1, None)
     assert caught.value is error
-    assert evaluated == [0, 1, 2, 3]
-    assert len(probes) == 1
-    assert len(probes[0]) == 4
+    assert evaluated == [0]
+    assert probes == []
 
 
-def test_valid_distance_metadata_error_is_not_suppressed(opened):
+def test_valid_distance_with_bad_metadata_keeps_marker(opened):
     store = opened("metadata")
     store._conn.execute(
         f"UPDATE {store._table} SET metadata = ? WHERE node_id = ?", ["{", "near"],
     )
     store._conn.commit()
-    with pytest.raises(json.JSONDecodeError):
-        store._knn_matching(Q, lambda metadata: True, 1, None)
+    hit = store._ann_refine_exact(Q, ["near"])[0]
+    assert hit["distance"] == 0.0 and hit["property_decode_error"] is True
