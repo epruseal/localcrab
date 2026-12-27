@@ -8,7 +8,9 @@ import json
 import logging
 import os
 import re
+import signal
 import sqlite3
+import threading
 import time
 import uuid
 import zipfile
@@ -461,6 +463,28 @@ def _archive(archive, cfg, pack, snapshot, event):
     return stats
 
 
+@contextmanager
+def _delay_stop():
+    """Hold SIGINT and SIGTERM, then send them again to their own handlers in order."""
+    if threading.current_thread() is not threading.main_thread():
+        yield  # Python runs the handlers in the main thread only.
+        return
+    held = []
+
+    def resend():
+        for number in held:
+            signal.raise_signal(number)
+
+    with ExitStack() as undo:  # Each step runs even if a signal stops the one before it.
+        undo.callback(resend)
+        for number in (signal.SIGTERM, signal.SIGINT):
+            handler = signal.getsignal(number)
+            if callable(handler):  # An ignored or default signal cannot raise here.
+                undo.callback(signal.signal, number, handler)
+                signal.signal(number, lambda received, _: held.append(received))
+        yield
+
+
 def export_pack(cfg, pack: str, output: Path) -> dict:
     """Read one snapshot. Remove only the file that this run creates on failure."""
     run, start = uuid.uuid4().hex, time.monotonic()
@@ -474,22 +498,23 @@ def export_pack(cfg, pack: str, output: Path) -> dict:
     event("started")
     created = None
     try:
-        with ExitStack() as stack:
+        with ExitStack() as stack, ExitStack() as files:
             snapshot = stack.enter_context(_snapshot(cfg, pack))
             event("snapshot")
-            try:
-                fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            except FileExistsError:
-                raise AdminError("output_exists") from None
-            created = ()  # O_EXCL made this file. Its stat is not known yet.
-            with os.fdopen(fd, "w+b") as file:
+            with _delay_stop():  # A stop between these lines would lose the new file.
+                try:
+                    fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                except FileExistsError:
+                    raise AdminError("output_exists") from None
+                created = ()  # O_EXCL made this file. Its stat is not known yet.
+                file = files.enter_context(os.fdopen(fd, "w+b"))
                 created = os.fstat(fd)
-                with zipfile.ZipFile(file, "w", allowZip64=True) as archive:
-                    result = _archive(archive, cfg, pack, snapshot, event)
-                stack.close()
-                result["bytes"] = file.tell()
-                file.seek(0)
-                result["sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
+            with zipfile.ZipFile(file, "w", allowZip64=True) as archive:
+                result = _archive(archive, cfg, pack, snapshot, event)
+            stack.close()
+            result["bytes"] = file.tell()
+            file.seek(0)
+            result["sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
         event("completed")
         return result
     except BaseException as exc:

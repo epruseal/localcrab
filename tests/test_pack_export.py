@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import tracemalloc
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from types import SimpleNamespace
 
@@ -926,6 +927,76 @@ def test_interrupted_creation(tmp_path, monkeypatch, number, code, point, swap):
         assert result.exit_code == 0 and json.loads(result.stdout)["nodes"] == 3
         with zipfile.ZipFile(path) as z:
             assert z.testzip() is None and len(_rows(z, "graph/nodes.jsonl")) == 3
+
+
+@contextmanager
+def _handlers(interrupt, terminate):
+    """두 신호의 처리기를 바꾼다. 확인이 끝나면 되돌린다."""
+    wanted = {signal.SIGINT: interrupt, signal.SIGTERM: terminate}
+    previous = {n: signal.signal(n, h) for n, h in wanted.items()}
+    try:
+        yield
+        assert {n: signal.getsignal(n) for n in wanted} == wanted
+    finally:
+        for n, h in previous.items():
+            signal.signal(n, h)
+
+
+def _terminate(*args):
+    raise SystemExit(143)
+
+
+def test_delay_stop():
+    """미룬 신호는 온 차례대로 원래 처리기에 간다. 무시하던 신호가 다른 신호를 가리지 않는다."""
+    both, seen = (signal.SIGINT, signal.SIGTERM), []
+
+    def note(number, _):
+        seen.append(number)
+
+    with _handlers(note, note), export._delay_stop():
+        for n in both:
+            signal.raise_signal(n)
+        assert seen == []
+    assert seen == list(both)
+    with _handlers(signal.SIG_IGN, _terminate), pytest.raises(SystemExit):
+        with export._delay_stop():
+            for n in both:
+                signal.raise_signal(n)
+            seen.append("registered")
+    assert seen[2:] == ["registered"]
+    # 구간 안의 오류보다 중단이 먼저다.
+    with _handlers(signal.default_int_handler, _terminate), pytest.raises(KeyboardInterrupt):
+        with export._delay_stop():
+            signal.raise_signal(signal.SIGINT)
+            raise AdminError("output_exists")
+
+
+@pytest.mark.parametrize("call", range(1, 5))
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_delay_stop_change(monkeypatch, number, call):
+    """처리기를 바꾸거나 되돌린 직후에 신호가 와도 신호를 잃지 않고 처리기를 되돌린다."""
+    change, calls = signal.signal, []
+
+    def changing(n, handler):
+        previous = change(n, handler)
+        calls.append(n)
+        if len(calls) == call:
+            signal.raise_signal(number)
+        return previous
+
+    with _handlers(signal.default_int_handler, _terminate):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(signal, "signal", changing)
+            with pytest.raises((KeyboardInterrupt, SystemExit)) as caught:
+                with export._delay_stop():
+                    pass
+        assert caught.type is (KeyboardInterrupt if number == signal.SIGINT else SystemExit)
+
+
+def test_export_in_thread(tmp_path, monkeypatch):
+    """처리기를 바꿀 수 없는 스레드에서도 내보낸다."""
+    with store(tmp_path, monkeypatch) as e, ThreadPoolExecutor(1) as pool:
+        assert pool.submit(_run, e, tmp_path / "thread.zip").result()["nodes"] == 3
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
