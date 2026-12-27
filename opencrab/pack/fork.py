@@ -481,6 +481,9 @@ def _h4_verify(
 
     if written_vectors:
         for row in vector.export_pack_vectors(dst):
+            if row.get("property_decode_error"):
+                hits.append("unreadable vector metadata")
+                continue
             metadata = row.get("metadata") or {}
             hits.extend(_h4_scan(metadata, mapping_keys, src_pack_id, check_pack_id=True))
 
@@ -1349,10 +1352,9 @@ def _fork_pack_inner(
     skipped_vector_invalid = 0
     import_batch: list[dict[str, Any]] = []
     for rec in exported_vectors:
-        # design §12-2: shape check BEFORE any field access -- pgvector's
-        # export can hand back non-dict metadata (see the mistagged check
-        # below), and a non-dict RECORD itself, however unlikely, must not
-        # crash this loop with an AttributeError on `.get`.
+        # design §12-2: shape check BEFORE any field access. A non-dict RECORD,
+        # however unlikely, must not crash this loop with an AttributeError
+        # on `.get`.
         if not isinstance(rec, dict):
             skipped_vector_invalid += 1
             vector_errors.append(
@@ -1369,10 +1371,11 @@ def _fork_pack_inner(
         meta = rec.get("metadata")
         # design §12-2: KEY EXISTENCE, not truthiness -- the real validator's
         # own rule is "a present pack_id of None is DIFFERENT, not absent".
-        # The `isinstance` guard is load-bearing: a non-dict metadata (str,
-        # int -- reachable via pgvector's json.loads of stored jsonb) must
-        # not raise from `"pack_id" in meta` / `meta["pack_id"]` here, this
-        # loop is still pre-reservation and nothing downstream catches it.
+        # The stores return an object for every row. A row that they cannot
+        # decode has an empty one and a mark (#759), and the validator below
+        # refuses the mark. The `isinstance` guard keeps another shape from
+        # raising here: this loop is still pre-reservation and nothing
+        # downstream catches it.
         if isinstance(meta, dict) and "pack_id" in meta and meta["pack_id"] != src_pack_id:
             skipped_vector_mistagged += 1
             continue

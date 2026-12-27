@@ -142,10 +142,10 @@ class TestDecodeProperties:
         assert props is d
         assert corrupted is False
 
-    def test_none_is_legitimate_absence_not_corrupted(self):
+    def test_jsonb_null_is_corrupted(self):
         props, corrupted = decode_properties(None)
         assert props == {}
-        assert corrupted is False
+        assert corrupted is True
 
     def test_valid_json_string_decodes_not_corrupted(self):
         props, corrupted = decode_properties('{"a": 1}')

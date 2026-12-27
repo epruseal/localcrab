@@ -466,3 +466,33 @@ def test_add_texts_duplicate_id_raises(tmp_path):
         store.add_texts(texts=["b"], metadatas=[{"pack_id": "p"}], ids=["x"])
     assert store.count() == 1
     store.close()
+
+
+@pytest.mark.parametrize("method", ["add_texts", "upsert_texts"])
+@pytest.mark.parametrize("bad", [
+    {"document_id": [float("nan")]},
+    {"provenance": {"location": {"page": float("nan")}}},
+    {"extra": ({"weight": float("inf")},)},
+    {"extra": {1: "a", "1": "b"}},
+    {1: "a", "1": "b"},
+    {float("nan"): "a"},
+])
+def test_nested_metadata_rejected_before_embedding(store, monkeypatch, method, bad):
+    """배치 끝의 중첩값이나 키가 잘못되면 앞의 글도 임베딩하거나 쓰지 않는다."""
+    embed = Mock(wraps=store._embed)
+    monkeypatch.setattr(store, "_embed", embed)
+    with pytest.raises(ValueError):
+        getattr(store, method)(["first", "last"], [{}, bad], ["a", "b"])
+    embed.assert_not_called()
+    assert store.count() == 0
+
+
+def test_sqlite_nested_metadata_shape(tmp_path):
+    """출처는 객체로 남기고 나머지 중첩값은 문자열로 바꾼다."""
+    store = build_vector_store("sqlite-vec", tmp_path)
+    meta = {"provenance": {"location": {"page": 3}}, "extra": [{"x": [1]}]}
+    try:
+        store.upsert_texts(["sample"], [meta], ["a"])
+        assert store.get_by_id("a")["metadata"] == {**meta, "extra": str(meta["extra"])}
+    finally:
+        store.close()

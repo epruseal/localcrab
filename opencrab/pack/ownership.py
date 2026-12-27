@@ -1602,7 +1602,12 @@ def set_visibility(sql: Any, principal: Principal, pack_id: str, visibility: str
 
 
 def same_pack_source(docs: Any, source_id: str, pack_name: str) -> bool:
-    """Return whether `source_id` names this pack's authoritative source.
+    """Return whether `source_id` names this pack's authoritative source."""
+    return same_pack_source_record(docs, source_id, pack_name) is not None
+
+
+def same_pack_source_record(docs: Any, source_id: str, pack_name: str) -> dict[str, Any] | None:
+    """Return this pack's authoritative source, if present.
 
     This mirrors `_doc_owner_pred`: a non-empty string `pack_id` is the
     owner. Only missing/null/false/numeric-zero/empty-string scalar values
@@ -1614,13 +1619,13 @@ def same_pack_source(docs: Any, source_id: str, pack_name: str) -> bool:
         raise RuntimeError("doc store cannot read a source for vector collision protection")
     record = getter(source_id)
     if record is None:
-        return False
+        return None
     if not isinstance(record, dict) or record.get("property_decode_error"):
         raise RuntimeError("doc source is malformed for vector collision protection")
     metadata = record.get("metadata")
     if not isinstance(metadata, dict):
         raise RuntimeError("doc source metadata is malformed for vector collision protection")
-    return source_owner(metadata) == pack_name
+    return record if source_owner(metadata) == pack_name else None
 
 
 def source_owner(metadata: Mapping[str, Any]) -> str | None:

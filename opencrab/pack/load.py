@@ -133,6 +133,7 @@ from opencrab.stores._sql_dialect import SQLITE, SqlDialect, json_valid_expr
 from opencrab.stores._vector_base import InvalidEmbeddingError, slot_owner
 from opencrab.stores.sqlite_vec_store import pack_rows_from
 from opencrab.versions.owned import is_reserved as is_reserved_id
+from opencrab.versions.owned import version_owned_now
 
 # 로거 이름은 `__name__` 이다. 이관 전에는 호출자 스크립트 파일명으로 고정돼 있었는데
 # 그 이름에 의존하는 곳은 정의 자신뿐이었다(전수 grep 1건).
@@ -999,6 +1000,21 @@ def _live_vec_ids(
                         type(vec).__name__)
         return None
     return vec_ids
+
+
+def _vector_reader(vec: Any) -> Any:
+    """벡터 한 줄을 읽는 함수, 없으면 None. 메타데이터를 읽지 못한 행은 소유를 알 수 없어 조회 실패로 다룬다(#759)."""
+    get = getattr(vec, "get_by_id", None)
+    if not callable(get):
+        return None
+
+    def read(item_id: str) -> Any:
+        hit = get(item_id)
+        if hit and hit.get("property_decode_error"):
+            raise ValueError("the stored vector metadata cannot be decoded")
+        return hit
+
+    return read
 
 
 def _live_vec_ids_or_unconfirmed(
@@ -2955,20 +2971,6 @@ def _merge_owned(*parts: dict[str, set] | None) -> dict[str, set]:
     return merged
 
 
-def _version_owned_now(graph, ids: set[str]) -> set[str]:
-    """`ids` 가운데 지금 판본 소유인 id(논리 대상, 개정본, 원문). 판본 표가 없으면 빈 집합이다."""
-    from opencrab.versions import pg_delete
-    from opencrab.versions.owned import owned_node_ids, owned_source_ids
-
-    if pg_delete.applies(graph):
-        return pg_delete.owned_now(graph, ids)
-    shared = getattr(graph, "shared_file", None)
-    if shared is None or not ids:
-        return set()
-    conn = shared.connection()
-    return owned_node_ids(conn, ids) | owned_source_ids(conn, ids)
-
-
 def _require_bound_principal():
     """바인딩된 principal 을 돌려준다. 이 로더들은 principal 을 **스스로
     바인딩하지 않는다**(#148).
@@ -3988,11 +3990,7 @@ def load_nodes_incremental(
     # #377: vec_set 이 None(열거 불가)이어도 백엔드가 단건 조회를 지원하면
     # recover_vectors=True 로 그 수단을 켠다. `available` 을 확인 안 하면
     # "확인 안 됨"(백엔드 비활성)을 "확인된 부재"로 격상시킬 위험이 있다.
-    vec_get_by_id = None
-    if recover_vectors and getattr(vec, "available", False):
-        _cand = getattr(vec, "get_by_id", None)
-        if callable(_cand):
-            vec_get_by_id = _cand
+    vec_get_by_id = _vector_reader(vec) if recover_vectors and getattr(vec, "available", False) else None
 
     for row in input_rows:
         space, node_type, node_id, props = transform_node(pack_name, row)
@@ -5051,11 +5049,7 @@ def load_chunks_incremental(
     # 호출당 1회만 판정한다. `available` 을 확인 안 하면 "확인 안 됨"(백엔드
     # 비활성)을 "확인된 부재"로 격상시킬 위험이 있다(`_live_vec_ids` else 분기와
     # 같은 구분).
-    vec_get_by_id = None
-    if recover_vectors and getattr(vec, "available", False):
-        _cand = getattr(vec, "get_by_id", None)
-        if callable(_cand):
-            vec_get_by_id = _cand
+    vec_get_by_id = _vector_reader(vec) if recover_vectors and getattr(vec, "available", False) else None
 
     def flush_single(sid: str, txt: str, meta: dict, kind: str, vector: Any = None) -> None:
         """청크 1건 upsert(재임베딩). doc 쓰기까지 성공해야 kind 에 따라
@@ -6183,7 +6177,7 @@ def incremental_finalize(
     # 재판정 시점에 판본 소유인 id(#808 계약 10.2절). 스냅숏 뒤 판본 쓰기가 기존 노드를 논리 대상으로
     # 등록한 경우를 잡는다. 노드와 doc 축 후보는 사유 `version_owned`로 보호하고, 청크 후보와
     # 벡터 고아는 남는 id에 넣어 원문 삭제와 두 벡터 삭제에서 뺀다.
-    version_now = _version_owned_now(
+    version_now = version_owned_now(
         graph, node_del_candidates | doc_del_candidates | chunk_del_candidates | vec_orphan_candidates)
     for node_id in version_now & (node_del_candidates | doc_del_candidates):
         if node_id in live_nodes:

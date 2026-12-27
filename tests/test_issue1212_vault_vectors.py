@@ -847,3 +847,22 @@ def test_prune_preserves_versioned_source(dep):
     out = _import(dep, prune=True)
     assert out["nodes_blocked"] == 1 and dep.graph.get_nodes_by_id(a.note_doc_id)
     assert dep.docs.get_source(a.source_id) and dep.vec.get_by_id(a.source_id)
+
+
+@pytest.mark.parametrize("field", ["source_id", "note_text_id"])
+def test_prune_keeps_a_node_with_an_unreadable_vector(dep, monkeypatch, field):
+    """메타데이터를 읽지 못한 벡터는 누구의 것인지 알 수 없다. 그 글을 남기고, 읽히면 다음 실행이 지운다(#759)."""
+    _write(dep.vault, {"a": "없어질 글", "b": "남는 글"})
+    _import(dep)
+    note = _note(dep, "a")
+    broken, real = getattr(note, field), dep.vec.get_by_id
+    note.path.unlink()
+    with monkeypatch.context() as patch:
+        patch.setattr(dep.vec, "get_by_id", lambda item: {**real(item), "metadata": {}, "property_decode_error": True}
+                      if item == broken else real(item))
+        out = _import(dep, prune=True)
+    assert out["unverified_items"] == 1 and out["sources_deleted"] == (field != "source_id")
+    assert dep.graph.get_nodes_by_id(broken) and real(broken)
+    assert (dep.docs.get_source(note.source_id) is None) == (field != "source_id")
+    assert _import(dep, prune=True)["unverified_items"] == 0
+    assert not dep.graph.get_nodes_by_id(broken) and not real(broken)

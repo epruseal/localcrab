@@ -247,8 +247,8 @@ class TestMcpApply:
         assert bad_type["node_id"] == "x613" and "NoSuchType" in bad_type["error"]
         assert node_conflict == {
             "node_id": "a613", "index": 1,
-            "error": "a613: this pack already has this node; these properties differ: 'title'; this item was not written, "
-                     "because a node write does not change a stored node",
+            "error": "a613: this pack already has this node; these properties differ: 'title'; this item was not written. "
+                     "Use ontology_update_node to change editable properties.",
         }
         assert "no_such_relation" in bad_relation["error"]
         assert edge_conflict == {
