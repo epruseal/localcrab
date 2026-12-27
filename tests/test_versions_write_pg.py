@@ -163,3 +163,15 @@ def test_deleted_and_recreated_during_embedding(db, monkeypatch):
     assert generations[0] and generations[1] and generations[0] != generations[1]
     assert db.q('SELECT last_seq FROM record_clock') == [(0,)]
     assert not db.q('SELECT 1 FROM graph_nodes')
+
+
+def test_causal_content_warning_on_postgres(db):
+    from tests.test_issue1091_causal_basis import _concept, _influences
+
+    db.record(batch(_concept("b")))
+    data = batch(_concept("a", _influences("b")))
+    first = _public(db, "mcp", data)
+    again = _public(db, "rest", data)
+    assert first["seq"] is not None and again["seq"] is None
+    assert first["warnings"] == again["warnings"]
+    assert "no valid method and no valid evidence_ids" in first["warnings"][0]

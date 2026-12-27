@@ -520,3 +520,39 @@ def test_the_stored_edges_do_not_change(load):  # noqa: F811
     before = _stored(load)
     assert load.edges([_edge("l", "o", "RAISES")]) == (1, 0, 0) and _stored(load) == before
     assert not {"method", "evidence_ids"} & set(before["l", "raises", "o"])
+
+
+@pytest.mark.parametrize("entry", ["mcp", "rest", "cli"])
+def test_version_warnings_cover_the_batch_and_repeat(versioned, entry):
+    from tests._version_entry import ADAPTERS
+
+    env = versioned
+    env.record(batch(_concept("stored")))
+    data = batch(_concept("a", _influences("later"), _influences("stored")), _concept("later"))
+    before = env.counts()
+    preview = ADAPTERS[entry](env, {**data, "dry_run": True})
+    assert env.counts() == before
+    first = ADAPTERS[entry](env, data)
+    after = env.counts()
+    assert after["graph_edges"] == before["graph_edges"] + 2
+    repeated = ADAPTERS[entry](env, data)
+    assert repeated["seq"] is None and env.counts() == after
+    source = first["items"][0]["content_id"]
+    edge = causal.edge_text(source, "influences", "later")
+    message = causal.warning("concept", "influences", "concept", ["method", "evidence_ids"])
+    assert preview["warnings"] == first["warnings"] == repeated["warnings"] == [f"{edge}: {message} (2 edges)"]
+    assert "warnings" not in env.direct(data, channel="loader")
+    assert "warnings" not in env.direct(batch({**data["items"][0], "content": {"content_id": source}}), channel=entry)
+
+
+def test_version_edge_to_an_inline_revision_and_edges_without_warnings(versioned):
+    env = versioned
+    target = _concept("b")
+    revision = env.direct(batch(target, dry_run=True))["items"][0]["content_id"]
+    data = batch(_concept("a", _influences(revision, method="experiment")), target)
+    answer = env.direct(data, channel="mcp")
+    [warning] = answer["warnings"]
+    assert revision in warning and "no valid evidence_ids" in warning and "no valid method" not in warning
+    other = {"relation": "related_to", "to_id": "b", "properties": {}}
+    clean = batch(_concept("c", _influences("b", **BOTH), other))
+    assert "warnings" not in env.direct(clean, channel="rest")
