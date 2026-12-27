@@ -4739,6 +4739,17 @@ def test_publication_names_every_missing_table_of_an_empty_file(source_dir, tmp_
     assert not ctx.root.exists() and not ctx.staging.exists()
 
 
+def test_publication_refuses_a_graph_file_without_both_tables(source_dir, tmp_path, capsys):
+    """두 표가 함께 없으면 그래프 확인은 빈 파일로 본다. 게시는 표의 유실로 거부한다."""
+    with contextlib.closing(sqlite3.connect(source_dir / "graph.db")) as conn, conn:
+        conn.execute("DROP TABLE graph_nodes")
+        conn.execute("DROP TABLE graph_edges")
+    ctx = _ready_setup(source_dir, tmp_path)
+    assert merge_mod.main(ctx.args) == 2
+    assert "source files lost required tables: graph_nodes, graph_edges;" in capsys.readouterr().err
+    assert not ctx.root.exists() and not ctx.staging.exists()
+
+
 def test_prototype_merge_still_accepts_a_partial_source(source_dir, tmp_path):
     with contextlib.closing(sqlite3.connect(source_dir / "doc_store.db")) as conn, conn:
         conn.execute("DROP TABLE doc_nodes")

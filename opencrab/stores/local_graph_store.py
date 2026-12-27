@@ -437,8 +437,9 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         # residue, never a fresh database.  This also catches a graph-owned
         # table that is present without either canonical table.
         graph_prefixes = ("graph_nodes__", "graph_edges__", "graph_nodes_", "graph_edges_")
-        if any(name.startswith(graph_prefixes) for name in table_names):
-            return partial("Extra tables have the graph_nodes_ or graph_edges_ prefix.")
+        extra = sorted(name for name in table_names if name.startswith(graph_prefixes))
+        if extra:
+            return partial(f"Extra tables have the graph_nodes_ or graph_edges_ prefix: {', '.join(extra)}.")
         if not (table_names & graph_tables):
             graph_sql = " ".join((r[3] or "").lower() for r in all_objects if r[0] in ("trigger", "view"))
             if "graph_nodes" in graph_sql or "graph_edges" in graph_sql:
