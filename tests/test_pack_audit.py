@@ -1282,7 +1282,9 @@ def test_memory_does_not_follow_the_number_of_ids(world):
                        "SELECT 'Entity', 'bare-' || i, 'concept', json_object('pack_id', 'beta') FROM n")
     hits = dict.fromkeys(("document_missing", "vector_missing", "source_node_missing"), 30_000)
     for scope, small in before.items():
-        assert peak(scope, hits) < small + 2_000_000, scope  # id 하나에 약 130바이트를 쥐면 4 MB 가까이 는다
+        # 파이썬이 이름을 모아 두는 표가 재는 도중에 커지면 꼭대기가 한 번 4 MB 가까이 뛴다. 넘으면 한 번 더 잰다.
+        # id 하나에 약 130바이트를 쥐면 두 번 모두 4 MB 가까이 는다.
+        assert any(peak(scope, hits) < small + 2_000_000 for _ in range(2)), scope
 
 
 def test_missing_pack_index_scans_once_and_says_so(world):
