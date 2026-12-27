@@ -16,7 +16,7 @@ LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니�
 - **한국어 검색 품질**: OpenAI 호환 임베딩 서버(LM Studio 등) + 로컬 GGUF 폴백으로 KURE-v1 등 한국어 특화 모델 지원.
 - **MCP 서버**: Claude Code·IDE·원격 클라이언트에 stdio 또는 직접 Streamable HTTP(`serve --transport http`)로 연결.
 - **팩 내보내기** (선택): 구축한 그래프를 OpenCrab Pack v1 ZIP으로 내보내기 가능.
-- **단일 파일 배치** (새 설치의 기본): 그래프, 문서, 벡터, SQL을 데이터 폴더의 `single.db` 하나에 둔다. 다섯 파일로 쓰던 폴더는 그대로 쓸 수 있고, `opencrab storage import`로 합칠 수 있다([절차](./docs/migrations.md#25-있는-폴더를-그-자리에서-단일-파일로)).
+- **단일 파일 배치**가 새 설치의 기본이다. 그래프, 문서, 벡터, SQL을 데이터 폴더의 `single.db` 하나에 둔다. 다섯 파일 배치는 3.0.0에서 지원이 끝난다. [이관 절차](./docs/migrations.md#25-있는-폴더를-그-자리에서-단일-파일로)를 따라 준비한다.
 
 버전 2.0.0. 버전 규칙은 [Semantic Versioning 2.0.0](https://semver.org/)이고, 공개 API 범위와 버전별 저장소 배치는 [docs/migrations.md](./docs/migrations.md)에 있다.
 
@@ -59,7 +59,12 @@ opencrab serve
 | SQL | SQLStore (SQLite) | `single.db` | `opencrab.db` |
 | 사용량 | SQLStore (SQLite) | `billing.db` | `billing.db` |
 
-`opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`의 첫 시작은 데이터 폴더에 이 제품의 DB 파일이 없으면 단일 파일로 시작한다. 이미 다섯 파일이 있는 폴더는 그대로 쓴다. `opencrab storage import`가 그 폴더를 단일 파일로 바꾼다. `VECTOR_BACKEND=pgvector`처럼 단일 파일을 쓸 수 없는 설정은 다섯 파일로 시작한다. 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없다. 저장소 전체를 PostgreSQL로 옮기는 절차는 [docs/migrations.md](./docs/migrations.md) 7절에 있다.
+`STORAGE_MODE=sqlite`에서 `opencrab init`과 `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`은 새 폴더에 단일 파일을 만든다. Windows, 하드 링크를 지원하지 않는 파일 시스템, `VECTOR_BACKEND=pgvector`에서는 다섯 파일로 시작한다. 단일 파일에서는 pgvector를 켤 수 없다.
+
+**3.0.0에서 다섯 파일, 두 혼합 구성, 옛 복합 키 그래프 읽기와 Windows 직접 실행의 지원이 끝난다.** 2.1.0은 서버 시작과 `opencrab status`에서 한 번 예고한다. 다섯 파일로 시작한 `opencrab init`도 알린다. 예고 때문에 시작을 막거나 자료를 자동으로 옮기거나 지우지 않는다.
+
+- 다섯 파일과 sqlite-vec을 쓰면 서비스를 멈추고 백업한다. `opencrab storage import`로 확인하고 `opencrab storage import --apply`로 합친다. `opencrab storage import --undo --apply`는 보존한 옛 파일을 되돌린다. 이관 뒤의 쓰기는 따라가지 않는다. 하드 링크가 가능한 파일 시스템이 필요하다. Windows에서는 PostgreSQL로 옮기거나 다른 OS를 쓴다.
+- 벡터만 SQLite에 두었다면 `python scripts/migrate_sqlite_to_pg.py --only vector --verify`로 복사한다. 반대 구성은 새 PostgreSQL에 등록부를 옮기고 팩을 다시 적재한다. 노드 키가 `(node_type, node_id)`이면 먼저 `python scripts/migrate_graph_identity.py --backend sqlite`로 계획을 확인한다. PostgreSQL에서는 `--backend pg`를 쓴다. [구성별 준비와 복구](./docs/migrations.md#300에서-지원이-끝나는-배치)를 먼저 읽는다.
 
 **단일 파일 배치:** graph, doc, vector, sql 저장소가 한 SQLite 파일을 나눠 쓴다. `LOCAL_DATA_DIR`이 단일 root이면 스스로 알아보므로 `SINGLE_SQLITE_FILE`은 비워 두어도 된다. root에는 `single.db`, `billing.db`, `ledger.json`, `manifest.json`, `marker.json`, `single.db.lifetime.lock`이 있고 `STORAGE_MODE=sqlite`, sqlite-vec 벡터 백엔드, `LOCAL_DATA_DIR`=root가 전제다. 다섯 파일 디렉터리를 root로 바꾸는 절차와 도구는 [마이그레이션](#마이그레이션)을 본다. 지원 스키마의 단일 모드는 팩 증분 노드, 청크와 마감 삭제를 처리한다. 운영자 `delete_pack`은 콘텐츠와 등록부 및 팩 세대를 한 트랜잭션으로 삭제하며 외부 저널을 만들지 않는다. 명령은 `opencrab packs delete`이고 MCP와 REST 삭제 도구는 없다. 로더는 진입과 실제 쓰기 단위에서 필요한 구성을 확인한다. 노드 빌더는 임베딩 뒤 실제 단위에서 구성과 시작 세대 및 요청 팩을 재검증하고 재인가한다. 직접 청크는 미사용 노드 등록부와 BM25를 요구하지 않는다. 행별 소유 충돌은 해당 행을 보존하고 전체 요청 키와 고정 사유 코드로 경고한다. 설계와 지원하지 않는 기능은 [docs/issue-671-single-db-conversion.md](./docs/issue-671-single-db-conversion.md)에 있다.
 
@@ -416,8 +421,8 @@ curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
 **`pgvector`** (`STORAGE_MODE=pg`에서 자동 선택): PostgreSQL 확장. HNSW 인덱스
 (`m=16, ef_construction=64`, 쿼리 시 `hnsw.ef_search=PG_EF_SEARCH` 기본 500)로
 전역 검색도 약 18만 벡터 전량 실측 p95 24.61ms — sqlite-vec의 binary 2단계 같은 별도 가속이 불필요.
-`pip install ".[pg]"` 필요. `STORAGE_MODE!=pg`에서도 `VECTOR_BACKEND=pgvector`를
-명시하면 벡터만 PG로 보낼 수 있습니다. 설계와 실측: `docs/vector-backends.md` pgvector 절.
+`pip install ".[pg]"`가 필요합니다. 벡터만 PostgreSQL에 두는 구성은 2.x까지만 지원합니다.
+[벡터 백엔드 조합](./docs/vector-backends.md#3-조합-매트릭스)을 참고하세요.
 
 | 환경변수 | 기본값 | 설명 |
 |----------|--------|------|

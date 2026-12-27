@@ -42,7 +42,7 @@ def starts_as_one_file(settings: Settings) -> bool:
     if settings.storage_mode != "sqlite" or settings.single_sqlite_file or settings.vector_backend_resolved != "sqlite-vec":
         return False
     root = os.path.realpath(settings.local_data_dir)
-    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
+    if not layout.platform_supports_single_file():
         return False
     found = layout.data_names(Path(root), settings.vector_db_file)
     if found and not layout.has_separate_files(found):

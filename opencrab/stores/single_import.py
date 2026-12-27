@@ -80,7 +80,7 @@ def _refuse_settings(settings: Settings) -> Path:
     if settings.single_sqlite_file and not settings.single_file_detected:
         raise layout.LayoutError("SINGLE_SQLITE_FILE is set. Remove it. The product finds the single database in LOCAL_DATA_DIR")
     root = _root(settings)
-    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
+    if not layout.platform_supports_single_file():
         raise layout.LayoutError("one file is not available on this platform")
     return root
 

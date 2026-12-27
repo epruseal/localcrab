@@ -101,6 +101,7 @@ from opencrab.stores.factory import (
     make_sql_store,
     make_vector_store,
     refuse_unready_folder,
+    warn_storage,
 )
 
 logger = logging.getLogger("opencrab.api")
@@ -650,6 +651,7 @@ async def lifespan(app: FastAPI) -> Any:
                 # refuse_stale_shared_secret_env() does -- there is nothing to check
                 # against yet at that point.
                 assert_registry_covers_graph(app.state.context.sql, app.state.context.graph)
+                warn_storage(get_settings(), app.state.context.graph, log=logger)
             yield
     finally:
         # #949: a request that still runs, or a cleanup over its limit, leaves rows here.

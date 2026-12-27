@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import sys
 import threading
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from opencrab.config import Settings
+    from opencrab.stores._graph_protocol import GraphStore
 
 logger = logging.getLogger(__name__)
 
@@ -281,6 +283,59 @@ def refuse_unready_folder(settings: Settings, *, need_user: bool = True) -> None
     refuse_missing_store_files(settings, at_start=True)
     if need_user:
         refuse_folder_without_user(settings)
+
+
+def storage_notice(settings: Settings, graph: GraphStore | None) -> str:
+    """설정과 이미 연 그래프의 판정만 읽는다. 그래프를 열지 않는 init은 배치만 알린다."""
+    from opencrab.stores._single_layout import platform_supports_single_file
+
+    if settings.single_sqlite_file:
+        return ""
+    ending = []
+    steps = []
+    if graph is not None:
+        try:
+            state = graph.graph_schema_state()
+        except Exception:  # 판정을 못 해도 시작과 진단을 계속한다.
+            return ""
+        if state == "legacy":
+            ending.append("복합 키 그래프")
+            steps.append(f"'python scripts/migrate_graph_identity.py --backend {settings.storage_mode}'로 그래프 이관을 계획")
+        elif state != "target":
+            return ""
+
+    if settings.is_local:
+        mixed = settings.vector_backend_resolved == "pgvector"
+        ending.append("다섯 파일 배치" + ("(SQLite와 pgvector)" if mixed else ""))
+        if mixed:
+            steps.append("docs/migrations.md 7절에 따라 'python scripts/migrate_sqlite_to_pg.py --only sql --dry-run'으로 "
+                         "새 PostgreSQL 이관과 팩 재적재를 준비")
+        elif not platform_supports_single_file():
+            steps.append("Windows에서 다른 OS로 옮기거나 'python scripts/migrate_sqlite_to_pg.py --only sql --dry-run'으로 "
+                         "새 PostgreSQL 이관을 준비")
+        else:
+            steps.append("하드 링크를 지원하는 파일 시스템에서 'opencrab storage import'로 단일 파일 이관을 확인")
+    elif settings.vector_backend_resolved == "sqlite-vec":
+        ending.append("PostgreSQL과 sqlite-vec 조합")
+        steps.append("'python scripts/migrate_sqlite_to_pg.py --only vector --dry-run'으로 pgvector 이관을 확인")
+
+    if not ending:
+        return ""
+    return f"3.0.0에서 {', '.join(ending)} 지원이 끝나므로 {'하고 '.join(steps)}하세요."
+
+
+def warn_storage(settings: Settings, graph: GraphStore | None, *, log: logging.Logger | None = None) -> None:
+    """시작마다 한 번만 알린다. stdio의 표준 출력은 JSON-RPC가 쓴다."""
+    try:
+        line = storage_notice(settings, graph)
+        if not line:
+            return
+        if log is None:
+            print(line, file=sys.stderr)
+        else:
+            log.warning(line)
+    except Exception:
+        pass  # 기록 실패로 시작을 막지 않는다.
 
 
 def embedding_fallback_off(settings: Settings) -> str:

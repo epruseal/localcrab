@@ -429,3 +429,44 @@ def test_the_quantization_script_says_why_it_refuses(five, capsys, monkeypatch) 
     monkeypatch.setattr(sys, "argv", ["migrate_add_binary_quantization.py", "--dry-run"])
     assert script.main() == 3
     assert "five-file layout only" in capsys.readouterr().out
+
+
+@pytest.fixture
+def vector_only(new, monkeypatch):  # noqa: F811
+    """본문은 PostgreSQL에 두고 로컬에는 벡터 파일만 둔다."""
+    from opencrab.config import get_settings
+    from opencrab.stores import factory
+
+    monkeypatch.setenv("STORAGE_MODE", "pg")
+    monkeypatch.setenv("VECTOR_BACKEND", "sqlite-vec")
+    monkeypatch.setenv("EMBED_COLLECTION", f"vectors_{uuid.uuid4().hex}")
+    get_settings.cache_clear()
+    cfg = get_settings()
+    with closing(factory.make_vector_store(cfg)) as store:
+        store.upsert_texts(["vector text"], metadatas=[{"pack_id": "sample"}], ids=["v1"])
+    path = new / cfg.vector_db_file
+    assert list(new.glob("*.db")) == [path]
+    return path
+
+
+def test_vector_only_plan(vector_only, monkeypatch, no_target, capsys):
+    assert migrate(monkeypatch, "--only", "vector", "--dry-run") == 0
+    assert "rows: 1 (dim=4)" in capsys.readouterr().out
+    assert list(vector_only.parent.glob("*.db")) == [vector_only]
+
+
+def test_vector_only_copy(vector_only, database, monkeypatch):
+    from opencrab.config import get_settings
+
+    schema, dsn = database()
+    monkeypatch.setenv("POSTGRES_URL", dsn)
+    cfg = get_settings()
+    with closing(to_pg._vec_sqlite_conn(str(vector_only))) as conn:
+        [(stored,)] = conn.execute(f"SELECT embedding FROM {cfg.vector_collection}")
+    assert migrate(monkeypatch, "--only", "vector", "--verify", "--pg-schema", schema) == 0
+    [(node, pack, doc, meta, embedding)] = database.run(
+        f'SELECT node_id, pack_id, document, metadata, embedding::text FROM "{schema}"."{cfg.embed_collection}"'
+    )
+    assert (node, pack, doc, meta["pack_id"]) == ("v1", "sample", "vector text", "sample")
+    assert struct.pack("4f", *map(float, embedding.strip("[]").split(","))) == stored
+    assert list(vector_only.parent.glob("*.db")) == [vector_only]

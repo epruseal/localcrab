@@ -1547,6 +1547,7 @@ async def _startup_registry_check(app: FastAPI) -> Any:
         make_graph_store,
         make_sql_store,
         refuse_unready_folder,
+        warn_storage,
     )
 
     cfg = get_settings()
@@ -1564,6 +1565,7 @@ async def _startup_registry_check(app: FastAPI) -> Any:
                 startup_sql = make_sql_store(cfg)
                 startup_graph = make_graph_store(cfg)
                 assert_registry_covers_graph(startup_sql, startup_graph)
+                warn_storage(cfg, startup_graph, log=logger)
         finally:
             for store in (startup_sql, startup_graph):
                 close = getattr(store, "close", None)
