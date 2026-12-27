@@ -9,15 +9,32 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 
-from opencrab.pack.normalize import resolve_node_space_type, scalar_meta
+from opencrab.pack.normalize import (
+    RowError,
+    is_hashable,
+    resolve_node_space_type,
+    row_error,
+    scalar_meta,
+)
+from opencrab.pack.normalize import valid_id as _valid_id
 
 # 튜플은 해시할 수 없는 space 값도 예외 없이 비교한다.
 RULE_SPACES = ("claim", "policy")
 BOUND_SPACES = (*RULE_SPACES, "evidence")
+_EXTRA_ERRORS = frozenset({
+    RowError.PROPERTIES, RowError.LABEL, RowError.METADATA, RowError.MISSING_TEXT, RowError.TEXT,
+})
 
 
-def _valid_id(ident) -> bool:
-    return isinstance(ident, str) and bool(ident)
+def check_rows(kind: str, rows, extra: list[str], *, relaxed: bool = False):
+    """입력 순서대로 행을 내고 기존 참조 검사와 결속 검사가 세지 않는 사유만 더한다."""
+    for number, row in enumerate(rows, 1):
+        reason = row_error(kind, row)
+        if reason in _EXTRA_ERRORS:
+            extra.append(f"{kind} {number}행 {reason}")
+        elif relaxed and kind == "chunk" and reason in (RowError.OBJECT, RowError.ID):
+            extra.append(f"chunk id 문자열 아님 {_short(_chunk_id(row))}")
+        yield row
 
 
 def _short(ident) -> str:
@@ -26,14 +43,6 @@ def _short(ident) -> str:
 
 def _chunk_id(chunk):
     return chunk.get("id") if isinstance(chunk, dict) else None
-
-
-def is_hashable(value) -> bool:
-    try:
-        hash(value)
-    except TypeError:
-        return False
-    return True
 
 
 def node_type_violations(nodes: list) -> list[str]:

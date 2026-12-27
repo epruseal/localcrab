@@ -93,14 +93,16 @@ from opencrab.ontology.builder import (
 )
 from opencrab.pack import delete_journal, delete_rows
 from opencrab.pack.delete_rows import ALL_ROWS
-from opencrab.pack.jsonl_io import iter_jsonl, jsonl_sealed, shard_paths
+from opencrab.pack.jsonl_io import iter_jsonl, jsonl_sealed, numbered_lines, shard_paths
 from opencrab.pack.live_data import require_live_data
 from opencrab.pack.normalize import (
     FORMER_RELATION,
+    RowError,
     dropped_node_space,
     edge_properties,
     resolve_chunk_space,
     resolve_edge,
+    row_error,
     transform_chunk_meta,
     transform_node,
     unknown_chunk_space,
@@ -112,6 +114,7 @@ from opencrab.pack.ownership import source_owner as _source_owner
 from opencrab.pack.prepared_write import PackReplacedError, WritePlan, planned_node, prepared_write
 from opencrab.pack.schema import (
     EDGE_KEY_ALIASES,
+    PackSchemaError,
     has_unknown_degree,
     unread_chunk_fields,
     unread_edge_fields,
@@ -3235,17 +3238,70 @@ def _only_blocked_by_skipped_node(res, failures, *endpoints: tuple[str, tuple[st
     return any(isinstance(info, _SkippedNode) and f"{info[0]}/{node_id}" in missing for node_id, info in endpoints)
 
 
-def _input_sealed(path) -> bool:
-    """적재 입력에 완결 표지가 있는가. 없으면 잘림을 확인할 수 없으므로 그 사실을 남긴다(#1022)."""
-    if jsonl_sealed(path):
+@dataclass
+class _InputCheck:
+    stamp: tuple
+    error: str | None
+    source_ids: set[str] | None = None
+
+    def current(self, path) -> bool:
+        """같은 조각에서 찾은 오류는 그 파일을 적재할 때 낸다."""
+        if self.stamp != _input_stamp(path):
+            return False
+        if self.error:
+            raise PackSchemaError(self.error)
         return True
-    log.info("적재 입력의 완결을 확인하지 못했다 file=%s reason=input_unsealed", Path(path).name)
-    return False
 
 
-def _iter_input(path):
-    """적재 입력을 읽는다. 완결 표지와 다른 입력은 첫 행을 내기 전에 `RuntimeError` 다(#1022)."""
-    _input_sealed(path)
+def _input_stamp(path) -> tuple:
+    """준비 뒤에 조각이 바뀌었으면 다시 검사한다."""
+    parts = []
+    for part in shard_paths(path):
+        stat = part.stat()
+        parts.append((part.absolute(), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return tuple(parts)
+
+
+def _checked_rows(path, kind, checked=None):
+    """준비가 끝까지 읽은 파일만 검사 결과를 재사용한다."""
+    stamp = _input_stamp(path) if checked is not None else ()
+    count = 0
+    samples = []
+    for part, number, line in numbered_lines(path):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            reason = "JSON을 읽을 수 없다"
+        else:
+            reason = row_error(kind, row)
+            if reason == RowError.TEXT:
+                # 본문 오류만 있으면 id를 마감에 넘긴다. 뒤의 metadata 오류도 확인한다.
+                reason = row_error(kind, {**row, "text": ""})
+            if reason is None:
+                yield row
+                continue
+        count += 1
+        if len(samples) < 5:
+            samples.append(f"{part.name}:{number} {reason}")
+    error = f"적재 입력 오류 총 {count}건. " + ", ".join(samples) if count else None
+    if checked is not None:
+        checked[kind, Path(path)] = _InputCheck(stamp, error)
+    if error:
+        raise PackSchemaError(error)
+
+
+def _iter_input(path, kind):
+    """감사 시작과 첫 쓰기 전에 모든 조각을 검사한다."""
+    if not jsonl_sealed(path):
+        log.info("적재 입력의 완결을 확인하지 못했다 file=%s reason=input_unsealed", Path(path).name)
+    plan = _prepared_sources.get()
+    checked = plan.checked if plan else None
+    prior = checked.get((kind, Path(path))) if checked is not None else None
+    if prior is None or not prior.current(path):
+        for _ in _checked_rows(path, kind, checked):
+            pass
     return iter_jsonl(path)
 
 
@@ -3281,12 +3337,17 @@ class _DeferredSlots:
 @dataclass
 class _SourcePlan:
     builder: OntologyBuilder
-    upcoming: dict[tuple[str, str, bool], Callable[[], set[str]]]
+    upcoming: dict[tuple[str, str, bool], Path | None]
     pending: dict[str, _DeferredSlots]
+    checked: dict[tuple[str, Path], _InputCheck]
 
     def ids(self, pack_name, nodes_file, incremental, fallback=None) -> set[str]:
-        read = self.upcoming.get((pack_name, os.path.abspath(nodes_file), incremental))
-        return read() if read is not None else fallback or set()
+        if nodes_file is None:
+            return set()
+        key = (pack_name, os.path.abspath(nodes_file), incremental)
+        if key not in self.upcoming:
+            return fallback or set()
+        return _upcoming_sources(self.upcoming[key], self.checked)
 
 
 _prepared_sources: ContextVar[_SourcePlan | None] = ContextVar("prepared_sources", default=None)
@@ -3315,23 +3376,24 @@ def _take_node_slots(sql, pack_name: str) -> _DeferredSlots | None:
     return _pending_slots(sql).pop(pack_name, None)
 
 
-def _node_slots(builder, pack_name, nodes_file, incremental, upcoming, incarnation) -> tuple[set[str], _DeferredSlots]:
-    """준비한 입력이 일치하면 호출자가 준 id보다 먼저 쓴다.
-
-    ``prepared_load`` 안에서는 같은 팩의 여러 노드 파일이 미룬 칸을 모은다. 직접 부르면 새로 시작한다. 앞 호출이
-    청크 단계 앞에서 멈췄으면 그 칸의 노드가 이번 입력에 없을 수 있다.
-    """
-    slots = _take_node_slots(builder._sql, pack_name)
+def _node_sources(builder, pack_name, nodes_file, incremental, upcoming) -> set[str]:
+    """쓰기 준비 전에 짝인 청크를 확인한다. 준비한 입력은 호출자가 준 id보다 먼저 쓴다."""
     plan = _prepared_sources.get()
     if plan is not None and builder is plan.builder:
         upcoming = plan.ids(pack_name, nodes_file, incremental, upcoming)
-    else:
-        slots = None
-    if not upcoming or not getattr(builder._vec, "available", False):
-        upcoming = set()
-    if slots is None or slots.incarnation != incarnation:
-        slots = _DeferredSlots(builder._graph, builder._docs, builder._vec, incarnation, set())
-    return upcoming, slots
+    return upcoming if upcoming and getattr(builder._vec, "available", False) else set()
+
+
+def _node_slots(builder, pack_name, incarnation) -> _DeferredSlots:
+    """같은 팩의 여러 노드 파일이 미룬 칸을 모은다.
+
+    직접 부르면 새로 시작한다. 앞 호출이 청크 단계 앞에서 멈췄으면 그 칸의 노드가 이번 입력에 없을 수 있다.
+    """
+    slots = _take_node_slots(builder._sql, pack_name)
+    plan = _prepared_sources.get()
+    if plan is not None and builder is plan.builder and slots is not None and slots.incarnation == incarnation:
+        return slots
+    return _DeferredSlots(builder._graph, builder._docs, builder._vec, incarnation, set())
 
 
 def _can_defer_node(row, upcoming, vec_set) -> bool:
@@ -3371,15 +3433,16 @@ def load_nodes(
 
     principal = _require_bound_principal()
     started = _start_incarnation(builder, principal, pack_name)
+    input_rows = _iter_input(nodes_file, "node")
+    upcoming = _node_sources(builder, pack_name, nodes_file, False, upcoming_source_ids)
     check_data_dir(builder._sql, builder._graph, builder._docs, builder._vec)
-    upcoming, pending = _node_slots(
-        builder, pack_name, nodes_file, False, upcoming_source_ids, started.get("_expected_pack_incarnation"))
+    pending = _node_slots(builder, pack_name, started.get("_expected_pack_incarnation"))
     if upcoming and not started:
         # 빌더를 부르기 전에 원문을 읽는다. 단일 파일은 시작 세대를 읽을 때 인가했다.
         authorize(builder._sql, principal, pack_name)
     vec_set = _live_vec_ids_or_unconfirmed(builder._vec, pack_name)[0] if upcoming else None
     finished = _audit_load(builder._docs, principal, pack_name, "nodes")
-    for row in _iter_input(nodes_file):  # shard-aware 논리 스트림(단일/분할 투명)
+    for row in input_rows:
         space, node_type, node_id, props = transform_node(pack_name, row)
         if repeated := first_rows.repeats(node_id, _node_content(space, node_type, node_id, props)):
             if repeated == "other":
@@ -3956,6 +4019,8 @@ def load_nodes_incremental(
         raise ValueError(
             "load_nodes_incremental: sql은 필수다(팩 소유권 인가, #424)")
     pack_row = authorize(sql, principal, pack_name)
+    input_rows = _iter_input(nodes_file, "node")
+    upcoming = _node_sources(builder, pack_name, nodes_file, True, upcoming_source_ids)
     check_data_dir(sql, graph, docs, vec)
     required = [graph, docs, sql]
     if vec is not None:
@@ -3967,8 +4032,8 @@ def load_nodes_incremental(
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
                                   docs=docs, graph=graph, vec=vec, node_indexes=True)
 
+    pending = _node_slots(builder, pack_name, incarnation)
     finished = _audit_load(docs, principal, pack_name, "nodes")
-    upcoming, pending = _node_slots(builder, pack_name, nodes_file, True, upcoming_source_ids, incarnation)
 
     # 판본 소유 id(#808 계약 10.2절). 이종 공간 정리와 구 타입 행 정리가 건너뛴다.
     version_owned = version_owned_ids(graph, pack_name)["nodes"]
@@ -4008,7 +4073,7 @@ def load_nodes_incremental(
         if callable(_cand):
             vec_get_by_id = _cand
 
-    for row in _iter_input(nodes_file):  # shard-aware 논리 스트림
+    for row in input_rows:
         space, node_type, node_id, props = transform_node(pack_name, row)
         if repeated := first_rows.repeats(node_id, _node_content(space, node_type, node_id, props)):
             # 뒤 행을 쓰면 적재할 때마다 첫 행과 서로를 바꾼다(#1168).
@@ -4457,7 +4522,7 @@ def load_edges(
     호출자는 마감을 돌리지 않는다(#1048).
 
     저장된 것과 같은 엣지는 `add_edge`로 보내지 않고 ok 로 센다(#1078). 입력을 `EDGE_BATCH` 행씩 모아 한 번에
-    가린다. 그래서 입력을 읽다가 예외로 끝나면 그 묶음의 앞 행도 저장되지 않는다. 가려낸 행은 그때 저장되어 있던
+    가린다. 행의 모양이 틀리면 첫 묶음 전에 파일을 거부한다. 가려낸 행은 그때 저장되어 있던
     것이다. 같은 묶음을 쓰는 동안 팩이 다시 만들어져도 `ok`로 남고, 쓰려던 행은 err다.
 
     `counters`는 출력 인자다(`applied`, `reasons`와 같은 관용). 교체한 행 수를
@@ -4481,6 +4546,7 @@ def load_edges(
     shared_edges = getattr(builder._graph, "shared_file", None) is not None
     principal = _require_bound_principal()
     started = _start_incarnation(builder, principal, pack_name)
+    input_rows = _iter_input(edges_file, "edge")
     check_data_dir(builder._sql, builder._graph, builder._docs)
     finished = _audit_load(builder._docs, principal, pack_name, "edges")
     endpoint = _endpoint_reader(builder._graph, id_map)
@@ -4564,7 +4630,7 @@ def load_edges(
 
     rows: list[tuple] = []
     unread: Counter = Counter()
-    for row in _iter_input(edges_file):  # shard-aware 논리 스트림
+    for row in input_rows:
         unread.update(unread_edge_fields(row))
         raw_label = row.get("label") or row.get("relation") or ""
         src_id    = row.get("source_id") or row.get("from_id") or ""
@@ -4672,6 +4738,14 @@ class _ChunkRows(_FirstRows):
     def errors(self) -> int:
         return len(self.failed) + len(self.other)
 
+    def reject_text(self, row: dict) -> bool:
+        """본문 오류로 같은 묶음의 다른 글까지 임베딩에 실패하지 않게 한다."""
+        if row_error("chunk", row) != RowError.TEXT:
+            return False
+        self.failed.add(row["id"])
+        log.warning("청크 %s reason=invalid_text", _safe_summary_token(row["id"]))
+        return True
+
     def absent(self, ids: set[str]) -> int:
         return sum(key not in self._first for key in ids)
 
@@ -4757,14 +4831,13 @@ def load_chunks(
     # 배포에서 비소유자 호출이 거부 대신 "0건 성공" 으로 보인다 — 거부 여부가
     # 배포 형태에 좌우돼선 안 된다.
     pack_row = authorize(sql, principal, pack_name)
-    check_data_dir(sql, docs, vec)
     ok = 0
     # #671: 벡터와 doc 저장소가 같은 SharedSqliteFile을 나눠 쓰면 한 트랜잭션으로 쓴다.
     # 아니면(기본) 아래 기존 경로가 한 줄도 달라지지 않는다.
     sqlite_shared = is_single_file(vec, docs, sql)
     if not sqlite_shared and not vec.available:
-        if _input_sealed(chunks_file):
-            shard_paths(chunks_file)  # 잘린 입력은 건너뛴 0건이 아니라 오류다(#1022).
+        _iter_input(chunks_file, "chunk")
+        check_data_dir(sql, docs, vec)
         print(f"  [{pack_name}] 벡터 저장소 미가용 -> 청크 skip", flush=True)
         return 0, 0
     pg_uow = common_pg_uow(vec, docs, sql)
@@ -4774,6 +4847,8 @@ def load_chunks(
     shared = sql.shared_file if sqlite_shared else None
     if (pg_uow is not None and pg_uow.active) or (shared is not None and (shared.in_unit_of_work or shared.connection().in_transaction)):
         raise RuntimeError("chunk loader cannot run inside a shared unit of work")
+    input_rows = _iter_input(chunks_file, "chunk")
+    check_data_dir(sql, docs, vec)
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, vec=vec, incremental=False)
     finished = _audit_load(docs, principal, pack_name, "chunks")
@@ -4914,7 +4989,7 @@ def load_chunks(
         b_ids.clear()
         b_metas.clear()
 
-    for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
+    for row in input_rows:
             chunk_id = row["id"]
             unread.update(unread_chunk_fields(row))
             if (named := unknown_chunk_space(row)) is not None:
@@ -4934,6 +5009,8 @@ def load_chunks(
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
             _note_chunk_target(targets, row)
+            if first_rows.reject_text(row):
+                continue
             b_texts.append(row["text"])
             b_ids.append(chunk_id)
             b_metas.append(meta)
@@ -5008,7 +5085,6 @@ def load_chunks_incremental(
     slots = _take_node_slots(sql, pack_name)
     principal = _require_bound_principal()
     pack_row = authorize(sql, principal, pack_name)
-    check_data_dir(sql, docs, vec)
     c_new = c_txt = c_meta = c_same = 0
     reserved_skips = 0  # #808 계약 10.3절: 예약 id 청크는 쓰지 않고 센다
     vec_unrecovered = 0  # #332: 열거 불가 백엔드에서 존재를 확인 못 한 c_same 후보 수
@@ -5020,6 +5096,8 @@ def load_chunks_incremental(
     shared = sql.shared_file if sqlite_shared else None
     if (pg_uow is not None and pg_uow.active) or (shared is not None and (shared.in_unit_of_work or shared.connection().in_transaction)):
         raise RuntimeError("chunk loader cannot run inside a shared unit of work")
+    input_rows = _iter_input(chunks_file, "chunk")
+    check_data_dir(sql, docs, vec)
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, vec=vec, incremental=True)
     finished = _audit_load(docs, principal, pack_name, "chunks")
@@ -5183,7 +5261,7 @@ def load_chunks_incremental(
         b_metas.clear()
         b_kinds.clear()
 
-    for row in _iter_input(chunks_file):  # shard-aware 논리 스트림
+    for row in input_rows:
             chunk_id = row["id"]
             unread.update(unread_chunk_fields(row))
             if (named := unknown_chunk_space(row)) is not None:
@@ -5205,6 +5283,8 @@ def load_chunks_incremental(
                 continue
             _note_chunk_target(targets, row)
             bypack_ids.add(chunk_id)  # 중복 제외 후
+            if first_rows.reject_text(row):
+                continue
 
             change = _chunk_text_change(live, row["text"])
             if change is not None:
@@ -5353,6 +5433,8 @@ def prepared_load(
 
     - 두 파일을 함께 주면 청크 id를 미리 읽는다. 빈 칸이고 저장한 행에서 글을 복원할 수 있으면 노드 벡터를 미룬다.
       원문을 저장하지 못하면 잠금을 놓기 전에 노드의 글을 임베딩한다. 예외로 중단하면 다시 적재한다.
+    - 행 오류는 블록 안에서 해당 팩을 적재할 때 낸다. 노드 적재기는 쓰기 전에 짝인 청크도 확인한다.
+      준비가 끝까지 읽지 못했거나 조각이 바뀌었으면 id를 다시 모은다. 읽기 자체가 실패하면 청크 적재기가 오류를 낸다.
     - 저장소는 이 함수를 부르기 전에 열고 블록 안에서 그대로 쓴다. 다시 열면 준비한 벡터를 쓰지 못한다.
     - 열린 쓰기 단위 안에서 부르지 않는다. 임베딩하는 동안 그 단위의 잠금을 쥐게 된다.
     - 팩은 미리 등록한다. 쓸 수 없는 팩은 준비하지 않는다. 오류는 적재기가 낸다.
@@ -5370,10 +5452,11 @@ def prepared_load(
     names = sorted({item.pack_name for item in inputs})
     before = _pack_identities(sql, names)
     # 준비 용량을 먼저 다 써도 뒤 팩의 노드를 쓸 때는 id를 읽을 수 있다.
+    checked: dict[tuple[str, Path], _InputCheck] = {}
     sources = _SourcePlan(builder, {
-        (item.pack_name, os.path.abspath(item.nodes_file), item.incremental): cache(partial(_upcoming_sources, item.chunks_file))
+        (item.pack_name, os.path.abspath(item.nodes_file), item.incremental): item.chunks_file
         for item in inputs if item.nodes_file is not None
-    }, {})
+    }, {}, checked)
 
     @contextlib.contextmanager
     def locked() -> Iterator[None]:
@@ -5420,12 +5503,21 @@ def _pack_identities(sql, names) -> dict[str, tuple[Any, Any] | None]:
     }
 
 
-def _upcoming_sources(path: Path | None) -> set[str]:
+def _upcoming_sources(path: Path | None, checked) -> set[str]:
     if path is None:
         return set()
+    key = ("chunk", Path(path))
+    prior = checked.get(key)
     try:
-        return {row["id"] for row in iter_jsonl(path) if not is_reserved_id(row["id"])}
-    except Exception:  # noqa: BLE001 -- 청크가 잘려도 앞서 쓸 노드는 준비한다. 청크 단계가 오류를 낸다.
+        if prior is not None and prior.current(path) and prior.source_ids is not None:
+            return prior.source_ids
+        ids = {row["id"] for row in _checked_rows(path, "chunk", checked) if not is_reserved_id(row["id"])}
+        checked[key].source_ids = ids
+        return ids
+    except (OSError, RuntimeError, UnicodeDecodeError):
+        # 읽을 수 없는 파일은 청크 적재기가 거부한다. 이미 미루기로 한 칸은 그대로 둔다.
+        if prior is not None and prior.source_ids is not None:
+            return prior.source_ids
         return set()
 
 
@@ -5435,13 +5527,13 @@ def _load_texts(inputs, builder, principal, sources) -> Iterator[list[str]]:
         try:
             assert_writable(builder._sql, principal, item.pack_name)
             upcoming = sources.ids(item.pack_name, item.nodes_file, item.incremental)
-            yield from _pack_texts(item, builder, principal, upcoming)
+            yield from _pack_texts(item, builder, principal, upcoming, sources.checked)
         except Exception as exc:  # noqa: BLE001 -- 준비는 추측이다. 같은 오류를 적재기가 자기 자리에서 낸다.
             embeddings.note_reason(embeddings.PREPARE_FAILED)
             log.warning("적재 임베딩 준비 중단(%s): %s", item.pack_name, type(exc).__name__)
 
 
-def _pack_texts(item, builder, principal, upcoming) -> Iterator[list[str]]:
+def _pack_texts(item, builder, principal, upcoming, checked) -> Iterator[list[str]]:
     graph, docs, vec = builder._graph, builder._docs, builder._vec
     pack_name = item.pack_name
     live = {"nodes": {}, "chunks": {}, "doc_node_spaces": {}}
@@ -5484,7 +5576,7 @@ def _pack_texts(item, builder, principal, upcoming) -> Iterator[list[str]]:
         return text
 
     file_nodes: set[str] = set()
-    for row in iter_jsonl(item.nodes_file) if item.nodes_file is not None else ():
+    for row in _checked_rows(item.nodes_file, "node", checked) if item.nodes_file is not None else ():
         file_nodes.add(row.get("id"))
         try:
             text = node_text(row)
@@ -5493,13 +5585,20 @@ def _pack_texts(item, builder, principal, upcoming) -> Iterator[list[str]]:
         if text:
             yield [text]
 
+    if item.chunks_file is None:
+        return
+    # 노드 파일이 있으면 원문 id를 모을 때 이미 검사했다.
+    chunks = (iter_jsonl(item.chunks_file) if item.nodes_file is not None
+              else _checked_rows(item.chunks_file, "chunk", checked))
     seen: set[str] = set()
     texts: list[str] = []
-    for row in iter_jsonl(item.chunks_file) if item.chunks_file is not None else ():
+    for row in chunks:
         chunk_id = row["id"]
         if chunk_id in seen or is_reserved_id(chunk_id):
             continue
         seen.add(chunk_id)
+        if row_error("chunk", row) == RowError.TEXT:
+            continue
         if _chunk_text_change(live["chunks"].get(chunk_id), row["text"]) or _vector_lost(vec_set, chunk_id):
             texts.append(row["text"])
         if len(texts) >= CHUNK_BATCH:
@@ -5507,8 +5606,6 @@ def _pack_texts(item, builder, principal, upcoming) -> Iterator[list[str]]:
             texts = []
     if texts:
         yield texts
-    if item.chunks_file is None:
-        return
     # 마감이 파일에서 빠진 청크를 지우고 그 id의 노드가 남으면 칸을 노드의 글로 다시 쓴다(#1165).
     dropped = [node_id for node_id in sorted(live["chunks"].keys() - seen) if node_id in changed or (
         node_id in live["nodes"] and (

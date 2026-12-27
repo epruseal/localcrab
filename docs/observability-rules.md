@@ -21,6 +21,12 @@
 
 하위 프로세스에서 두 출력을 따로 확인하려면 `pytest tests/test_issue1262_cli_run_log.py tests/test_issue1197_prune_audit.py tests/test_issue973_import.py`를 실행한다.
 
+## 팩 파일 적재의 경계
+
+적재기가 파일을 거부하면 시작과 종료 감사 행을 남기지 않는다(#1353). `PackSchemaError`에는 파일 이름, 줄 번호와 고정 사유만 예시로 싣는다.
+본문 형 오류로 건너뛴 청크는 `reason=invalid_text`와 id를 경고로 남기고 종료 감사 행의 `failed`에 센다.
+감사 행의 필드와 확인 명령은 [팩 계약](pack-contract-layer.md#적재의-감사-기록-1197)에 있다.
+
 ## 팩 이동 CLI의 경계
 
 `packs move-nodes`는 기존 Python logger를 사용한다. 적용과 재개 및 역방향의 실행마다 새 작업 식별자를 부여한다. 시작, 커밋한 배치, 완료, 실패와 취소는 같은 식별자와 단조 경과 시간을 기록한다. 배치 이벤트는 배치당 하나이며 노드별 이벤트를 만들지 않는다. 이벤트는 고정 단계와 실행 모드, 집계만 담는다. 원장 검증 전에 거부된 호출과 프로세스 강제 종료는 이 경계 밖이다.

@@ -18,6 +18,7 @@ import pytest
 from opencrab import locking
 from opencrab.auth import principal_scope
 from opencrab.pack import load as pack_load
+from opencrab.pack.schema import PackSchemaError
 from opencrab.stores import sql_store
 from tests.test_pack_load_r22_finalize_protect import (
     _LAYOUTS,
@@ -805,22 +806,21 @@ def test_graph_batch_with_an_empty_identity_writes_no_row(five, field):
 @pytest.mark.parametrize("field", sorted(_EMPTY))
 @pytest.mark.parametrize("path", ["full", "incremental"])
 def test_loaders_never_store_an_empty_identity(env, tmp_path, field, path):
-    """빈 id는 거부하고 센다. 빈 유형은 변환이 공간의 기본 유형으로 바꾼다. 같은 파일의 정상 행은 적재한다."""
+    """빈 id가 있는 파일은 쓰기 전에 거부한다(#1353). 빈 유형은 변환이 공간의 기본 유형으로 바꾼다."""
     graph, doc, vectors = _rows(env)
     node_type, node_id = _EMPTY[field]
-    rows = [_node(node_id, node_type=node_type, label="빈 식별자"), _node("good")]
+    rows = [_node("good"), _node(node_id, node_type=node_type, label="빈 식별자")]
     nodes = _write_jsonl(tmp_path / "nodes.jsonl", rows)
     live = _live(env)
-    with principal_scope(env.principal):
+    refused = pytest.raises(PackSchemaError, match=r"nodes\.jsonl:2 id") if field == "id" else nullcontext()
+    with principal_scope(env.principal), refused:
         if path == "full":
-            res = pack_load.load_nodes(PACK, nodes, env.builder, {})
-            refused = res[1] + res[2]
+            res = pack_load.load_nodes(PACK, nodes, env.builder, {})[1:]
         else:
             res = pack_load.load_nodes_incremental(PACK, nodes, env.builder, {}, live["nodes"], env.graph, env.docs,
-                                                   live["doc_node_spaces"], vec=env.vec, sql=env.sql)
-            refused = res[3] + res[4]
-    stored = {"good"} if field == "id" else {"good", node_id}
-    assert refused == (1 if field == "id" else 0), res
+                                                   live["doc_node_spaces"], vec=env.vec, sql=env.sql)[3:5]
+        assert res == (0, 0)
+    stored = set() if field == "id" else {"good", node_id}
     after_graph, after_doc, after_vectors = _rows(env)
     assert after_graph - graph == after_doc - doc == {("Document", ident) for ident in stored}
     assert after_vectors - vectors == stored

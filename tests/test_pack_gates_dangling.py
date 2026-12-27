@@ -43,12 +43,10 @@ class TestCanonicalKeys:
         assert (EDGE_SRC, EDGE_TGT, NODE_ID) == ("source_id", "target_id", "id")
 
     def test_guessed_keys_are_not_used(self, tmp_path):
-        """`source`/`target` 로 쓴 엣지는 **키가 없어서** 터져야 한다 — 조용히 통과하면
-        추측 키를 관용하는 것이고, 그것이 전 엣지 오탐 사고의 형태였다."""
+        """추측 키는 끝점으로 읽지 않는다."""
         d = _pack(tmp_path, [_n("a"), _n("b")],
                   [{"id": "e", "source": "a", "target": "b", "label": "cites"}])
-        with pytest.raises(KeyError):
-            check_pack(d)
+        assert check_pack(d)["dangling"] == 1
 
 
 class TestBothAxesReachTheVerdict:
@@ -79,7 +77,7 @@ class TestBothAxesReachTheVerdict:
         양방향으로 풀면 선언 하나로 이 축이 통째로 사라진다.
         """
         under = _pack(tmp_path, [_n("a", space="evidence")], [_e("a", "a")],
-                      chunks=[{"id": "c1"}, {"id": "c2"}])
+                      chunks=[{"id": "c1", "text": "가"}, {"id": "c2", "text": "나"}])
         assert check_pack(under, ev_lt_ok=True)["ok"] is True
         assert check_pack(under, ev_lt_ok=False)["ok"] is False
 
@@ -442,11 +440,9 @@ class TestBindingCounterexamples716:
             if checked and (ev_lt_ok is False or both_modes):
                 assert result["ok"] is not violates, (fault, ev_lt_ok, result["reasons"])
 
-    def test_missing_edge_key_keeps_the_guessed_key_error(self, tmp_path):
-        """엣지 참조 키가 없으면 종전처럼 KeyError다. 추측 키를 조용히 받지 않는 기존 계약이다."""
+    def test_missing_edge_key_counts_as_dangling(self, tmp_path):
         d = _pack(tmp_path, *_reference_case("edge-missing-ref"))
-        with pytest.raises(KeyError):
-            check_pack(d)
+        assert check_pack(d)["reasons"] == ["dangling>0"]
 
     def test_unrelated_violation_does_not_add_the_count_reason(self, tmp_path):
         """결속 위반이 없으면 다른 위반이 있어도 evidence==chunks 사유를 붙이지 않는다."""

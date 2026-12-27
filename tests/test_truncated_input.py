@@ -529,7 +529,7 @@ def test_an_unsealed_input_leaves_a_record(env, caplog, name):
 
 
 def test_skipping_chunks_without_a_vector_store_still_checks_the_input(tmp_path, monkeypatch, caplog):
-    """벡터 저장소가 없으면 청크를 건너뛰고 0건을 돌려준다. 잘린 입력까지 0건 성공이 되면 안 된다."""
+    """벡터 저장소가 없으면 청크를 건너뛰고 0건을 돌려준다. 틀린 입력까지 0건 성공이 되면 안 된다."""
     env = _Env("five", tmp_path / "five", monkeypatch)
     down = SimpleNamespace(available=False)
     caplog.set_level(logging.INFO, logger=pack_load.log.name)
@@ -546,10 +546,13 @@ def test_skipping_chunks_without_a_vector_store_still_checks_the_input(tmp_path,
         path.write_bytes(b"".join(lines[:-1]))
         with pytest.raises(RuntimeError, match="완결 표지와 파일이 다르다"):
             skipped()
-        # 표지가 없으면 종전과 같다. 배치가 잘못된 입력도 읽지 않고 건너뛴다. 확인하지 못했다는 기록만 는다.
+        # 표지가 없으면 잘림은 알 수 없다. 확인하지 못했다는 기록만 는다.
         path.with_name(path.name + ".seal").unlink()
-        path.with_name("chunks.03.jsonl").write_text("{}\n", encoding="utf-8")
         assert skipped() == (0, 0)
         assert "file=chunks.jsonl reason=input_unsealed" in caplog.text
+        # 표지가 없어도 배치가 잘못된 입력은 거부한다(#1353).
+        path.with_name("chunks.03.jsonl").write_text("{}\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="base와 shard가 동시에 존재"):
+            skipped()
     finally:
         env.close()

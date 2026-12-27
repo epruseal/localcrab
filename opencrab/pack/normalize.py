@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from enum import StrEnum
 from types import MappingProxyType
 
 from opencrab.common import provenance
@@ -314,6 +315,72 @@ def resolve_node_space_type(space: str, node_type: str) -> tuple[str, str]:
     if space_for_node_type(node_type) != space:
         return SPACE_DEFAULT_TYPE.get(space, (space, node_type))
     return space, node_type
+
+
+class RowError(StrEnum):
+    OBJECT = "행이 객체가 아니다"
+    ID = "id에 비어 있지 않은 문자열이 필요하다"
+    TYPE = "node_type을 해석할 수 없다"
+    SPACE = "space를 해석할 수 없다"
+    SOURCE = "source_id에 비어 있지 않은 문자열이 필요하다"
+    TARGET = "target_id에 비어 있지 않은 문자열이 필요하다"
+    LABEL = "label이 문자열이 아니다"
+    PROPERTIES = "properties가 객체가 아니다"
+    METADATA = "metadata가 객체가 아니다"
+    MISSING_TEXT = "text가 없다"
+    TEXT = "text가 문자열이 아니다"
+
+
+def valid_id(value) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def is_hashable(value) -> bool:
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
+def row_error(kind: str, row: object) -> RowError | None:
+    """적재할 수 없는 행의 첫 사유를 돌려준다. 입력값은 싣지 않는다."""
+    if not isinstance(row, dict):
+        return RowError.OBJECT
+    if kind != "edge" and not valid_id(row.get("id")):
+        return RowError.ID
+    if kind == "chunk":
+        if "text" not in row:
+            return RowError.MISSING_TEXT
+        if not isinstance(row["text"], str):
+            return RowError.TEXT
+        if row.get("metadata") and not isinstance(row["metadata"], dict):
+            return RowError.METADATA
+        return None
+    if kind == "node":
+        node_type = row.get("node_type", "Concept")
+        if not is_hashable(node_type):
+            return RowError.TYPE
+        if not is_hashable(row.get("space")):
+            # 일부 유형은 원래 공간을 쓰지 않고 재분류한다(#1168).
+            try:
+                resolve_node_space_type(row["space"], node_type)
+            except TypeError:
+                return RowError.SPACE
+    elif kind == "edge":
+        if not valid_id(row.get("source_id") or row.get("from_id")):
+            return RowError.SOURCE
+        if not valid_id(row.get("target_id") or row.get("to_id")):
+            return RowError.TARGET
+        label = row.get("label")
+        relation = row.get("relation")
+        if not label and relation is not None and relation != "":
+            label = relation
+        if label is not None and not isinstance(label, str):
+            return RowError.LABEL
+    if row.get("properties") and not isinstance(row["properties"], dict):
+        return RowError.PROPERTIES
+    return None
 
 
 def resolve_edge(

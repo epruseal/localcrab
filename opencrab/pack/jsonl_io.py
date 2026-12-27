@@ -254,13 +254,19 @@ def iter_jsonl_lines(path: Path | str, missing_ok: bool = False) -> Iterator[str
     """파싱 없는 raw 라인 스트림(개행 제거, 빈 줄 포함): 자체 파싱/오류집계 소비자용.
 
     `newline="\\n"` 로 열어 레코드 경계를 LF 하나로 고정한다(#382, count_jsonl 참고)."""
+    for _, _, line in numbered_lines(path, missing_ok):
+        yield line
+
+
+def numbered_lines(path: Path | str, missing_ok: bool = False) -> Iterator[tuple[Path, int, str]]:
+    """실제 파일과 그 안의 줄 번호를 함께 낸다. 빈 줄도 센다."""
     paths = shard_paths(path)
     if not paths and not missing_ok:
         raise FileNotFoundError(f"jsonl 없음(단일/분할 모두): {path}")
     for p in paths:
         with open(p, encoding="utf-8", newline="\n") as f:
-            for line in f:
-                yield line.rstrip("\n")
+            for number, line in enumerate(f, 1):
+                yield p, number, line.rstrip("\n")
 
 
 def iter_jsonl(path: Path | str, missing_ok: bool = False) -> Iterator[dict]:
