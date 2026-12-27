@@ -58,7 +58,7 @@ from decimal import Decimal
 from functools import cache, partial, wraps
 from itertools import islice
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, NamedTuple
 
 from opencrab.common.graph_identity import (
@@ -71,7 +71,13 @@ from opencrab.common.ids import time_ordered_id
 from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
 from opencrab.grammar.manifest import SPACES, space_for_node_type
 from opencrab.grammar.validator import GrammarValidationError, validate_edge
-from opencrab.locking import file_lock, lock_data_dir, write_lock_data_dir
+from opencrab.locking import (
+    LOCK_POLL_SECONDS,
+    file_lock,
+    held_write_lock_dir,
+    lock_data_dir,
+    write_lock_data_dir,
+)
 from opencrab.observability import db_errors
 from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.builder import (
@@ -130,6 +136,7 @@ CHUNK_BATCH = 256
 EDGE_BATCH = 256
 _FINALIZE_BATCH = 256
 _FINALIZE_SECONDS = 0.5
+_FINALIZE_PAUSE = LOCK_POLL_SECONDS * 1.2
 _FINALIZE_PROGRESS = 2_000
 
 
@@ -263,7 +270,8 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
         yield
         return
     try:
-        with _chunk_transaction(pg_uow, shared, sql):
+        with _chunk_transaction(pg_uow, shared, sql) as outcome:
+            locked_at = outcome.pop("lock_acquired_at", None)
             if pg_uow is not None:
                 # 청크도 소유 확인 뒤 다른 팩이 같은 id에 노드를 쓰지 못하게 한다.
                 from opencrab.stores.pg_graph_store import PGGraphStore
@@ -274,7 +282,7 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
                 shared.validate_pack_writes({pack_name: incarnation})
                 shared._uow.requested_pack = pack_name
                 authorize(sql, principal, pack_name)
-            yield
+            yield locked_at
     except _ChunkTransactionStartError as exc:
         if pg_uow is not None:
             raise _LoaderWriteAbort(exc.original) from exc
@@ -5769,9 +5777,25 @@ def incremental_finalize(
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, graph=graph, vec=vec, node_indexes=True)
 
+    can_pause = shared is not None and held_write_lock_dir() is None
+    held_seconds = 0.0
+
+    @contextlib.contextmanager
     def write_unit():
-        return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
-                                  docs=docs, graph=graph, vec=vec, node_indexes=True)
+        nonlocal held_seconds
+        if can_pause and held_seconds >= _FINALIZE_SECONDS:
+            # 잠금을 기다리는 쓰기가 한 번은 다시 시도할 수 있게 한다.
+            sleep(_FINALIZE_PAUSE)
+            held_seconds = 0.0
+        locked_at = None
+        try:
+            with _loader_write_unit(shared, sql, principal, pack_name, incarnation,
+                                    docs=docs, graph=graph, vec=vec, node_indexes=True) as locked_at:
+                yield locked_at
+        finally:
+            # 되돌린 묶음도 잠금을 쥐고 있었다.
+            if locked_at is not None:
+                held_seconds += monotonic() - locked_at
 
     def removed(count):
         # None은 저장소가 지운 수를 알리지 않은 것이다. 지웠을 수 있으므로 남긴다.
@@ -5949,11 +5973,10 @@ def incremental_finalize(
 
         def run(batch):
             results = []
-            with write_unit():
-                deadline = monotonic() + _FINALIZE_SECONDS if shared is not None else None
+            with write_unit() as locked_at:
                 for result in delete_batch(batch):
                     results.append(result)
-                    if deadline is not None and monotonic() >= deadline:
+                    if locked_at is not None and monotonic() - locked_at >= _FINALIZE_SECONDS:
                         break
                 if record:
                     removed(any(row.deleted for row in results))
