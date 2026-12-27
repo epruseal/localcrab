@@ -256,7 +256,9 @@ def test_a_failed_read_keeps_the_results_and_says_so(store, monkeypatch):  # noq
     monkeypatch.setattr(type(store), "edges_among_scoped", boom)
     outcome = _ask(store, [_hit("n1", 0.9), _hit("n2", 0.8)])
     assert _context(outcome) == {"n1": None, "n2": None}
-    assert outcome.warnings == [leg_failure.LINKS_FAILED] and "secret-mark" not in leg_failure.LINKS_FAILED
+    # The relations of each result need the same read.
+    assert outcome.warnings == [leg_failure.LINKS_FAILED, leg_failure.relations_failed(2, 2)]
+    assert "secret-mark" not in "".join(outcome.warnings)
 
 
 # --- 결과 노드의 직접 관계 ------------------------------------------------------
