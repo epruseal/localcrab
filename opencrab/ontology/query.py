@@ -210,7 +210,7 @@ class QueryResult:
     # Private evidence is kept outside public metadata. It crosses the query
     # pipeline only through ``to_cap_item`` and never through ``to_dict``.
     provenance: dict[str, str] | None = field(default=None, repr=False)
-    cut_proofs: list[dict[str, str]] = field(default_factory=list, repr=False)
+    cut_proofs: list[dict[str, str] | None] = field(default_factory=list, repr=False)
     provenance_invalidated: bool = field(default=False, repr=False)
     text_transformed: bool = field(default=False, repr=False)
     # Length of the proven source text when ``text`` is its exact 4000 character
@@ -306,6 +306,7 @@ def _repeats(member: QueryResult, home: QueryResult) -> bool:
     if at < 0 or at + min(len(member.text), QUERY_FIELD_CHAR_LIMIT) > QUERY_FIELD_CHAR_LIMIT:
         return False
     readable = home.node_has_rest or (home.provenance is not None and not home.provenance_invalidated and not home.text_transformed)
+    readable = readable or (bool(home.cut_proofs) and None not in home.cut_proofs)
     return readable or len(member.text) <= QUERY_FIELD_CHAR_LIMIT
 
 
@@ -750,8 +751,8 @@ def _collect_parts(
                     row = (item.get(_ROW_ID) or item.get("source_id") or node_id, text)
                     stored = item.get(_ROW_METADATA) if proof else None
                     parts.rows.setdefault(row, stored or item.get("metadata") or {})
-                    if source == "keyword" and parts.keyword_body is None:
-                        parts.keyword_body = text
+                    if source == "keyword" and parts.keyword_row is None:
+                        parts.keyword_row = row
                 continue
             parts.from_node = True
             for name, value in (item.get("metadata") or {}).items():
@@ -2272,7 +2273,7 @@ class HybridQuery:
             invalidated = bool(item.get(_PRIVATE_PROVENANCE_INVALIDATED))
             transformed = bool(item.get(_PRIVATE_TRANSFORMED))
             node_has_rest = False
-            cut_proofs: list[dict[str, str]] = []
+            cut_proofs: list[dict[str, str] | None] = []
             node_id = item.get("node_id")
             parts = parts_by_node.get(node_id) if node_id else None
             node_props: dict[str, Any] | None = None
@@ -2477,6 +2478,7 @@ class HybridQuery:
             if (parts := parts_by_node.get(node_id)) is not None:
                 yield node_id
                 yield from (body for body, _proof in parts.bodies)
+                yield from _article_refs.strings([public_properties(dict(row)) for row in parts.rows.values()])
                 if not parts.bodies and (source := read_source(node_id)) is not None:
                     yield from _article_refs.strings([source[1]["text"], source[1]["metadata"]])
                 yield from _article_refs.strings(public_properties(dict(parts.props or {})))

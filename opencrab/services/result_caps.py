@@ -103,7 +103,8 @@ def _cap(
         rebuilt: dict[Any, Any] = {}
         changed = False
         for key, child in value.items():
-            if key in skip_keys:
+            # #1092, #1357: the origin of one row, as the one of the result.
+            if key in skip_keys or (key == PROVENANCE_KEY and path[:-1] == ["metadata", "parts"]):
                 rebuilt[key] = child
                 continue
             new_child, child_changed = _cap(child, path + [key], limit, cuts)

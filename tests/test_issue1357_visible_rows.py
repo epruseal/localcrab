@@ -43,19 +43,21 @@ def test_title_keeps_the_row_values(dep, tmp_path, monkeypatch, rerank):
     assert result["text"].startswith("덮개를 바꿨다.") and "issued: 2024-01-01" in result["text"]
 
 
-def test_graph_cannot_replace_the_page(env):
+@pytest.mark.parametrize("place", [{"page": 47}, {"provenance": {"location": {"page": 47}}}])
+def test_graph_cannot_replace_the_page(env, place):
+    """쪽을 ``provenance``에만 적은 행에도 노드의 옛 이름 ``page``가 결과의 쪽이 되지 않는다."""
     env.seed_node("seed", props={"name": "기준점"})
-    _evidence(env, "manual", {"name": "설명서", "revision": "초판", "page": 212, "issued": "2020-01-01"})
+    _evidence(env, "manual", {"name": "설명서", "revision": "초판", "page": 212, "issued": "2020-01-01", "speaker": "가람"})
     _edge(env, "resource", "seed", "contains", "evidence", "manual")
-    _row(env, "leaf", "나사 교체", node_id="manual", page=47, revision="4판", issued="")
+    _row(env, "leaf", "나사 교체", node_id="manual", revision="4판", issued="", speaker="", **place)
     env.monkeypatch.setattr(env.vec, "query", lambda **kw: [])
     # 원문도 찾은 노드가 확장의 시작점이면 그래프가 다시 찾지 않는다.
     expand = env.hybrid._graph_expand
     env.monkeypatch.setattr(env.hybrid, "_graph_expand", lambda anchors, *a, **kw: expand(["seed"], *a, **kw))
     r = _result(env.query("기준점 나사"), "manual")
     m = r["metadata"]
-    assert m["page"] == m["provenance"]["location"]["page"] == 47
-    assert m["revision"] == "4판" and m["issued"] == "2020-01-01"
+    assert m.get("page") == place.get("page") and m["provenance"]["location"]["page"] == 47
+    assert m["revision"] == "4판" and m["issued"] == "2020-01-01" and m["speaker"] == "가람"
     assert {"page: 212", "revision: 초판"} <= set(r["text"].splitlines())
 
 
@@ -116,7 +118,7 @@ def test_exact_limit_and_unproven_tail():
     parts = _collect_parts([[first], [last]], first_only=False)["book"]
     assert show("book", parts, {}, dict, LIMIT).text == first["text"] + "\n정답"
     cut = show("book", parts, {}, dict, LIMIT - 1)
-    assert cut.text == "정답\n" + first["text"] and not cut.cut_proofs
+    assert cut.text == "정답\n" + first["text"] and cut.cut_proofs == [None]
 
 
 def test_keyword_inside_a_hidden_tail():
@@ -125,6 +127,41 @@ def test_keyword_inside_a_hidden_tail():
     last = {"source": "keyword", "node_id": "book", "text": "정답"}
     parts = _collect_parts([[first], [last]], first_only=False)["book"]
     assert show("book", parts, {}, dict, LIMIT).text[:LIMIT] == "정답\n" + "가" * (LIMIT - 3)
+
+
+def test_a_repeat_after_the_cut_hides_nothing(env):
+    """짧은 조각을 담은 긴 조각이 있어도, 담은 자리가 잘려 나가면 짧은 조각을 보인다."""
+    for key, text in (("a", "독립규정"), ("b", "가" * (LIMIT + 30) + "\n독립규정"), ("c", "토크 12")):
+        _row(env, key, text, node_id="book")
+    env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "a"))
+    r = _result(env.query("토크 독립규정"), "book")
+    assert {"토크 12", "독립규정"} <= set(r["text"].splitlines())
+    assert {p["source_id"] for p in r["truncation"]["source_locators"]} == {"b"}
+
+
+def test_the_found_row_leads_the_rows_with_its_body():
+    """본문이 같은 두 행 가운데 원문 낱말 검색이 찾은 행의 문서가 앞이다. 다 보이면 검색의 차례 그대로다."""
+    def hit(source, key, text):
+        return {"source": source, "node_id": "book", "source_id": key, "text": text, "metadata": {"document_id": key}}
+    for size, first in ((LIMIT, ["r0", "r1", "v"]), (9, ["v", "r1", "r0"])):
+        legs = [[hit("vector", "v", "가" * size), hit("vector", "r1", "토크 12")], [hit("keyword", "r0", "토크 12")]]
+        parts = _collect_parts(legs, first_only=False)["book"]
+        assert [key for key, _meta in parts.visible_rows(LIMIT)] == first
+
+
+def test_the_spaces_around_a_body_say_nothing():
+    texts = ("유의 사항\n", "유의 사항\n필터 교체", "유의 사항\n필터 교체\n")
+    for order in (texts, texts[::-1]):
+        rows = [{"source": "vector", "node_id": "book", "text": text} for text in order]
+        parts = _collect_parts([rows], first_only=False)["book"]
+        assert show("book", parts, {}, dict, LIMIT).text.strip() == "유의 사항\n필터 교체"
+
+
+def test_true_is_not_one(env):
+    _evidence(env, "manual", {"name": "zz-near", "weight": True, "count": 1})
+    _row(env, "leaf", "본문", node_id="manual", weight=1, count=1)
+    r = _result(env.query("zz-near 본문"), "manual")
+    assert r["metadata"]["weight"] == 1 and "weight: true" in r["text"].splitlines() and "count" not in r["text"]
 
 
 def test_short_source_join_keeps_spaces():
@@ -168,6 +205,15 @@ def test_a_title_cut_from_the_body_is_not_repeated(env):
     assert _result(env.query("zz-near"), "leaf")["text"] == body
 
 
+def test_the_node_gives_no_value_for_a_name_that_differs():
+    """행마다 쪽이 다르면 결과의 쪽은 없다. 노드의 쪽이 그 자리에 오지 않는다."""
+    rows = [{"source": "vector", "node_id": "book", "source_id": key, "text": key, "metadata": {"page": n}}
+            for n, key in enumerate(("앞", "뒤"), 1)]
+    node = {"source": "graph", "node_id": "book", "metadata": {"page": 3, "speaker": "솔"}}
+    m = _collect_parts([rows, [node]], first_only=False)["book"].visible_metadata({"page": 3}, LIMIT)
+    assert "page" not in m and m["speaker"] == "솔" and [p["page"] for p in m["parts"]] == [1, 2]
+
+
 def test_an_empty_value_of_the_graph_hides_no_value():
     legs = [[{"source": "bm25", "node_id": "book", "metadata": {"pack_id": PACK, "label": "안내"}}],
             [{"source": "graph", "node_id": "book", "metadata": {"pack_id": "", "label": ""}}]]
@@ -208,6 +254,22 @@ def test_cut_moves_only_the_keyword_hit_and_keeps_the_model_input(env):
     assert read["text"] == body[:8]
 
 
+@pytest.mark.parametrize("proven", [True, False])
+def test_a_folded_result_does_not_repeat_a_cut_text(env, proven):
+    """대표가 잘린 조각의 위치자를 모두 주면 구성원은 같은 글을 싣지 않는다(#1323). 증명이 없는 조각이 있으면 싣는다."""
+    for key in ("one", "two"):
+        for n in range(3):
+            _row(env, f"{key}{n}", f"도면 {n} " + "가" * 1500, node_id=key)
+    if not proven:
+        env.monkeypatch.setattr("opencrab.ontology.query._source_provenance", lambda *_args, **_kw: None)
+    [r] = env.query("도면", use_bm25=False)["results"]
+    [member] = r["metadata"]["folded_duplicates"]["members"]
+    assert len(r["text"]) == LIMIT and ("text" in member) is not proven
+    assert "_query" not in json.dumps(r)
+    if proven:  # 벡터와 낱말 검색이 함께 찾은 조각도 위치자는 하나다.
+        assert len(r["truncation"]["source_locators"]) == 1 and "more_source_locators" not in r["truncation"]
+
+
 def test_hidden_rows_and_locator_limit(env):
     env.seed_node("book", props={"name": "안내서"})
     env.seed_node("d0", props={"day": "2025-01-01"})
@@ -221,6 +283,24 @@ def test_hidden_rows_and_locator_limit(env):
     assert len(m["note"]) == LIMIT and {"path": ["metadata", "note"], "original_chars": LIMIT + 1} in cut["fields"]
     assert cut["source_locators"][0]["source_id"] == "r0"
     assert len(cut["source_locators"]) == 5 and cut["more_source_locators"] is True
+
+
+def test_a_long_address_in_parts_is_whole(env):
+    """잘린 주소는 다른 곳을 가리킨다. 조각의 출처도 결과의 출처처럼 자르지 않는다(#1092)."""
+    address = "https://example.org/" + "a" * LIMIT
+    for n in (1, 2):
+        _row(env, f"leaf{n}", f"도면 {n}", node_id="book", provenance={"source_ref": f"{address}{n}"})
+    m = _result(env.query("도면"), "book")["metadata"]
+    assert {p["provenance"]["source_ref"] for p in m["parts"]} == {f"{address}1", f"{address}2"}
+
+
+def test_an_article_of_a_hidden_row_is_found(env):
+    """글에 보이지 않는 행이 적은 조문도 찾은 것이다. 못 찾았다고 알리지 않는다(#664)."""
+    _row(env, "long", "zz-near " + "가" * LIMIT, node_id="book")
+    _row(env, "leaf", "다음 글", node_id="book", section="제9조")
+    answer = env.query("zz-near 제9조", use_fts=False)
+    assert "제9조" not in json.dumps(answer["results"], ensure_ascii=False)
+    assert not [w for w in answer.get("warnings", []) if w.startswith("question:")]
 
 
 def test_folded_rows_keep_their_own_pages(env):
@@ -280,7 +360,7 @@ def test_the_result_keeps_its_own_node_id(env):
 
 
 def test_a_source_of_another_pack_is_not_the_body_of_the_node():
-    node = {"source": "bm25", "node_id": "book", "metadata": {"pack_id": PACK}}
+    node = {"source": "bm25", "node_id": "book", "metadata": {"pack_id": PACK, "speaker": "가람"}}
     row = {"source": "keyword", "node_id": "book", "source_id": "leaf", "text": "남의 글", "metadata": {"pack_id": "other"}}
     assert _collect_parts([[node], [row]], first_only=True)["book"].bodies == []
     parts = _collect_parts([[node], [row]], first_only=False)["book"]

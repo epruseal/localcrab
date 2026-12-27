@@ -10,6 +10,7 @@ result does not depend on the leg that found it. The dates of a node go to the m
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -43,20 +44,26 @@ _DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ].+)?")
 _PART_LIMIT = 5
 
 
-def _contains(whole: str, part: str, limit: int | None = None) -> bool:
-    """Tell if ``whole`` says ``part``, before ``limit`` when it is given (#1357).
+def _place(whole: str, part: str) -> int:
+    """Where ``whole`` first says ``part``, or -1 (#1357).
 
-    No letter or digit may touch the ends of ``part``: "up to 10" is not in "up to 100".
+    No letter or digit may touch the ends of ``part``: "up to 10" is not in "up to 100". The spaces around
+    ``part`` say nothing.
     """
+    part = part.strip()
     start = whole.find(part)
     while start >= 0:
         end = start + len(part)
-        if limit is not None and end > limit:
-            return False
         if (not start or not whole[start - 1].isalnum()) and (end == len(whole) or not whole[end].isalnum()):
-            return True
+            return start
         start = whole.find(part, start + 1)
-    return False
+    return -1
+
+
+def _is_repeat(bodies: list[str], at: int, other: int) -> bool:
+    """True when the body at ``other`` says the one at ``at``. Of two equal bodies the first one stays."""
+    size, whole = len(bodies[at].strip()), len(bodies[other].strip())
+    return at != other and (size < whole or (size == whole and other < at)) and _place(bodies[other], bodies[at]) >= 0
 
 
 @dataclass
@@ -74,8 +81,9 @@ class ResultParts:
     node_type: str | None = None
     # The space of the node. A source row with the same id can have another one.
     space: str | None = None
-    # The first body that the source word search found (#1363).
-    keyword_body: str | None = None
+    # The row id and the body of the first hit of the source word search (#1363).
+    keyword_row: tuple[str, str] | None = None
+    _shown: dict[tuple[int, bool], list[str]] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def of_pack(self, pack_id: Any) -> bool:
         """False when a source row is of another pack. A row without a proof tells its pack in its metadata."""
@@ -98,34 +106,76 @@ class ResultParts:
         """The bodies that the result shows. A body inside another one is not shown again.
 
         The order is the one of the legs. When not all of them fit in ``limit``, the first hit of the
-        source word search comes first (#1363). ``ranking`` keeps the text of the rerank server: any
-        substring is a repeat there, and the order does not change.
+        source word search comes first (#1363), and only what the response shows before the cut hides a
+        body. ``ranking`` keeps the text of the rerank server: any substring is a repeat there, and the
+        order does not change. Nothing changes the bodies after the first call.
         """
-        contains = str.__contains__ if ranking else _contains
+        if (limit, ranking) not in self._shown:
+            self._shown[limit, ranking] = self._bodies_for_ranking() if ranking else self._bodies_to_show(limit)
+        return self._shown[limit, ranking]
+
+    def _bodies_for_ranking(self) -> list[str]:
         bodies: list[str] = []
         for body, _proof in self.bodies:
-            if not any(contains(other, body) for other in bodies):
-                bodies = [other for other in bodies if not contains(body, other)] + [body]
-        hit = self.keyword_body
-        if ranking or not hit or len("\n".join(self.pieces(bodies))) <= limit:
+            if not any(body in other for other in bodies):
+                bodies = [other for other in bodies if other not in body] + [body]
+        return bodies
+
+    def _bodies_to_show(self, limit: int) -> list[str]:
+        found = list(dict.fromkeys(body for body, _proof in self.bodies))
+        every = range(len(found))
+        bodies = [found[at] for at in every if not any(_is_repeat(found, at, other) for other in every)]
+        if not self.cuts(bodies, limit):
             return bodies
-        # A longer body can have the hit in the part that the response cuts.
-        for i, body in enumerate(bodies):
-            if body == hit or _contains(body, hit, limit):
-                return [body, *bodies[:i], *bodies[i + 1:]]
-        return [hit, *bodies]
+        bodies = found
+        if self.keyword_row:
+            hit = self.keyword_row[1]
+            first = next(body for body in bodies
+                         if body == hit or 0 <= _place(body, hit) <= limit - len(hit.strip()))
+            bodies = [first, *(body for body in bodies if body != first)]
+        at = 0
+        while at < len(bodies):
+            if self._shown_elsewhere(bodies, at, limit):
+                del bodies[at]
+                at = 0  # The bodies after it moved to the front.
+            else:
+                at += 1
+        return bodies
+
+    def _shown_elsewhere(self, bodies: list[str], at: int, limit: int) -> bool:
+        """True when another body shows the one at ``at`` before the cut, as far as its own place would."""
+        pieces = self.pieces(bodies)
+        size = len(pieces[at]) + 1
+        starts = [0, *itertools.accumulate(len(piece) + 1 for piece in pieces)]
+        seen = min(len(bodies[at].strip()), limit - starts[at])
+        return any(
+            _is_repeat(bodies, at, other)
+            and (seen <= 0 or starts[other] - (size if other > at else 0) + _place(pieces[other], bodies[at]) + seen <= limit)
+            for other in range(len(bodies))
+        )
+
+    def cuts(self, bodies: list[str], limit: int) -> bool:
+        return len("\n".join(self.pieces(bodies))) > limit
 
     def visible_bodies(self, limit: int) -> list[str]:
         """The bodies with a part before ``limit``, the length at which the response cuts the text."""
-        bodies = self.shown_bodies(limit)
-        pieces = self.pieces(bodies)
-        return [body for i, body in enumerate(bodies)
-                if pieces[i] and sum(len(piece) + 1 for piece in pieces[:i]) < limit]
+        bodies, start = self.shown_bodies(limit), 0
+        out = []
+        for body, piece in zip(bodies, self.pieces(bodies)):
+            if piece and start < limit:
+                out.append(body)
+            start += len(piece) + 1
+        return out
 
     def visible_rows(self, limit: int) -> list[tuple[str, dict[str, Any]]]:
-        """The id and the metadata of each source row of the visible text, in its order."""
-        return [(key, meta) for body in self.visible_bodies(limit)
-                for (key, text), meta in self.rows.items() if text == body]
+        """The id and the metadata of each source row of the visible text, in its order.
+
+        Rows can have one body. The row that the source word search found comes first where its body does.
+        """
+        rows = list(self.rows.items())
+        if self.keyword_row and self.cuts(self.shown_bodies(limit), limit):
+            rows.sort(key=lambda row: row[0] != self.keyword_row)
+        return [(key, meta) for body in self.visible_bodies(limit) for (key, text), meta in rows if text == body]
 
     def visible_origins(self, limit: int) -> list[dict[str, Any] | None]:
         """Where each source row of the visible text came from."""
@@ -134,7 +184,8 @@ class ResultParts:
     def visible_metadata(self, original: dict[str, Any], limit: int) -> dict[str, Any]:
         """The metadata of the visible rows (#1357, #1362). ``original`` is the merge of all hits, for the ranking.
 
-        A name has the value that every row gives. The node gives a value only for a name that no row tells.
+        A name has the value that every row gives. The node gives a value only for a name that no row tells,
+        in the row itself or in its ``provenance``.
         The values that differ are in ``parts``, row by row. The provenance of the result comes later.
         """
         rows = self.visible_rows(limit)
@@ -145,7 +196,9 @@ class ResultParts:
         node = self.node_metadata
         if not self.of_pack(node.get("pack_id") or original.get("pack_id")):
             node = {}
-        values = {name: value for name, value in node.items() if name not in told}
+        origins = [provenance.stored(meta) for _, meta in rows]
+        values = {name: value for name, value in node.items() if name not in told
+                  and all(provenance.is_empty(provenance.new_place(name, origin)) for origin in origins)}
         values.update({name: value for name, value in shared.items()
                        if name not in values or not provenance.is_empty(value)})
         for name in ("pack_id", "node_id"):
@@ -181,7 +234,8 @@ class ShownText:
     # The dates of the node that belong into the metadata of the result. ``text`` does not have them.
     dates: dict[str, str] = field(default_factory=dict)
     # The proofs of the source rows that ``text`` does not show whole, when it joins several (#1363).
-    cut_proofs: list[dict[str, str]] = field(default_factory=list)
+    # None stands for a body without a proof: nothing tells where its rest is.
+    cut_proofs: list[dict[str, str] | None] = field(default_factory=list)
 
 
 def is_node_document(row_id: Any, metadata: Mapping[str, Any]) -> bool:
@@ -385,7 +439,11 @@ def show(
         props = None
     told = {} if ranking else missing_dates(metadata, parts, props, limit)
     if source_length < limit and props is not None:
-        pieces = _node_pieces(node_id, dict(provenance.text_properties(props)), metadata | told, bodies, canonical)
+        known = metadata | told
+        if not ranking:  # True is not 1.
+            known = {name: value for name, value in known.items()
+                     if isinstance(value, bool) == isinstance(props.get(name), bool)}
+        pieces = _node_pieces(node_id, dict(provenance.text_properties(props)), known, bodies, canonical)
     text = "\n".join([*source_pieces, *pieces])
     proof = None
     if len(bodies) == 1 and not pieces:
@@ -396,13 +454,12 @@ def show(
     # The keyword index can have a node that the graph lost. When the node is there, the
     # tool gives its properties of now, also when the index is older.
     node_has_rest = bool(pieces) and len(text) > limit and (readable or read_node() is not None)
-    cut_proofs: list[dict[str, str]] = []
+    cut_proofs: list[dict[str, str] | None] = []
     if not ranking and proof is None and source_length > limit:
         end = -1
         for body, piece in zip(bodies, source_pieces):
             end += len(piece) + 1
             if end > limit:
-                for other, evidence in parts.bodies:
-                    if other == body and evidence and evidence not in cut_proofs:
-                        cut_proofs.append(evidence)
+                proofs = [evidence for other, evidence in parts.bodies if other == body and evidence]
+                cut_proofs += [evidence for i, evidence in enumerate(proofs or [None]) if evidence not in proofs[:i]]
     return ShownText(text, proof, incomplete, node_has_rest, props, told, cut_proofs)

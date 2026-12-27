@@ -425,7 +425,9 @@ def test_only_the_rows_that_the_text_shows_count():
     assert _origins([("r1", short, a), ("r2", "나사 조립", b)]) == b
     assert _origins([("r1", "나사 조립", a), ("r2", short, b)]) == a
     # 상한 뒤로 잘려 보이지 않는 글의 행은 세지 않는다.
-    assert _origins([("r1", long, a), ("r2", "머리말 " + long, b)], limit=40) == b
+    assert _origins([("r1", long, a), ("r2", long + " 꼬리말", b)], limit=40) == b
+    # 긴 글이 짧은 글을 다 보이지 못하고 잘리면 짧은 글을 보인다(#1357).
+    assert _origins([("r1", long, a), ("r2", "머리말 " + long, b)], limit=40) == a
     assert _origins([("r1", long, a), ("r2", "다른 글", b)], limit=40) == a
     assert _origins([("r1", long, a), ("r2", "다른 글", b)], limit=42) is None
     assert _origins([("r1", long, a), ("r2", "다른 글", b)], {"name": "x"}, limit=40) == a
@@ -464,7 +466,8 @@ def test_a_node_with_the_same_id_does_not_change_the_origin_of_the_text(world, t
                           lambda self, _anchors, *args, **options: expand(self, [doc], *args, **options))
             found = world.results("보기 설명서 설치 절 나사를 푼다", use_rerank=rerank)["ev-full"]
         # 재정렬하면 그래프가 찾은 노드의 속성이 합쳐지고, 하지 않으면 먼저 찾은 것만 남는다.
-        assert found.get("section") == ("B-2" if rerank else None), found
+        # 원문 행이 ``provenance``에 절을 적었으면 노드의 절은 결과의 값이 아니다(#1362).
+        assert found.get("section") == ("B-2" if rerank and stored is None else None), found
         assert found["provenance"] == (stored or {"source_ref": "https://example.org/chunk"})
     # 원문 행에 출처가 없으면 함께 맞은 노드의 것이다.
     del chunk["metadata"]["url" if stored is None else "provenance"]
