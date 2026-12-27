@@ -23,9 +23,9 @@ _COUNTED = (
 )
 # "제23조의1항" is paragraph 1 of 제23조, and "제1조의2호" is item 2.
 _BRANCH = r"(?P<joint>\s*의\s*)(?P<branch>[0-9]{1,5})(?![0-9]|[항호]|목(?!적))"
-# "이제 3조" and "세액공제 5조 원" are other words before a number. "제1조합" is a union.
+# "이제 3조" and "세액공제 5조 원" are other words before a number. "제1조합" is a union, and "세액공제3조원" is money.
 _ARTICLE = re.compile(
-    rf"(?P<named>제|(?<![가-힣])제\s+)?(?<![0-9])(?P<main>[0-9]{{1,5}})\s*조(?!합)(?:{_BRANCH}{_COUNTED})?"
+    rf"(?P<named>제|(?<![가-힣])제\s+)?(?<![0-9])(?P<main>[0-9]{{1,5}})\s*조(?!합|원|\s*[0-9][0-9,.]*\s*[십백천만]*\s*억)(?:{_BRANCH}{_COUNTED})?"
 )
 # "별표 제3호" is annex 3, or item 3 of the only annex.
 _ANNEX = re.compile(
@@ -56,6 +56,11 @@ _LONGEST_LINE = 40
 
 # A name like "QX1400R". "50kg" and "24V" are quantities, so a letter comes first.
 _MODEL = re.compile(r"_*[a-z][a-z_]*[0-9][a-z0-9_]*")
+# #1370: in "100 m2" the last word is a unit. The bolt size "M3" looks the same, so it gives no line either.
+_AREA_OR_VOLUME = re.compile(r"(?:[mck]?m|ft|in|yd)[23]")
+# "CO₂" and "CO²" are the name "CO2". A small digit after another digit ("KT4425²", "CO₂¹") is a footnote mark.
+# Only the names use this: "제3조²" has such a mark after the number.
+_SMALL_DIGITS = re.compile(r"(?<=[a-z])(?:[₀-₉]+|[⁰¹²³⁴-⁹]+)")
 
 # ("조", "99", "5") for 제99조의5. The last one is "" without a branch number.
 Number = tuple[str, str, str]
@@ -99,6 +104,20 @@ def asked(question: str) -> dict[str, list[Number]]:
     for _match, written, numbers in _asked(question):
         out.setdefault(written, numbers)
     return out
+
+
+def index_words(question: str) -> list[str]:
+    """The articles and annexes of the question as the words and phrases of a text, for the word searches (#1369).
+
+    The question can join a number to the next word ("제38조제1항") or to a particle ("별표 13의").
+    An annex has two forms, because a text writes it with a space or without one.
+    """
+    found: dict[str, None] = {}
+    for match, _written, numbers in _asked(question):
+        for kind, main, branch in numbers[-1:] if match["counted"] else numbers:  # "제3조의 2가지 요건" asks for 제3조.
+            tail = f"의{branch}" if branch else ""
+            found.update(dict.fromkeys([f"제{main}조{tail}"] if kind == "조" else [f"별표 {main}{tail}", f"별표{main}{tail}"]))
+    return list(found)
 
 
 def _is_law(word: str) -> bool:
@@ -150,7 +169,9 @@ def missing(question: str, texts: Iterable[str], names: Iterable[str] = ()) -> l
         wanted = {written: numbers for written, numbers in wanted.items() if held.isdisjoint(numbers)}
         if left:
             lowered = text.lower()
-            left = {name: pattern for name, pattern in left.items() if not pattern.search(lowered)}
+            # The text as it is counts too: in "KT4425R²" the digit is a footnote mark.
+            plain = _SMALL_DIGITS.sub(lambda run: unicodedata.normalize("NFKC", run[0]), lowered)
+            left = {name: pattern for name, pattern in left.items() if not (pattern.search(lowered) or pattern.search(plain))}
     return [*wanted, *left]
 
 
@@ -212,8 +233,8 @@ def of_other_laws(question: str, results: Iterable[Iterable[str]]) -> list[str]:
 
 
 def model_names(question: str, absent: Collection[str]) -> list[str]:
-    """The names with a letter and then a digit among ``absent``, as the question writes them (#1302)."""
+    """The names with a letter and then a digit among ``absent``, as the question writes them (#1302). A unit is no name."""
     found: dict[str, str] = {}
     for word in re.findall(r"[A-Za-z0-9_]+", question):
         found.setdefault(word.lower(), word)
-    return [found[name] for name in found if name in absent and _MODEL.fullmatch(name)]
+    return [found[name] for name in found if name in absent and _MODEL.fullmatch(name) and not _AREA_OR_VOLUME.fullmatch(name)]

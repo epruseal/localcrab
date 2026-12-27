@@ -32,9 +32,11 @@ from typing import Any
 
 import numpy as np
 
+from opencrab.ontology.article_refs import index_words
 from opencrab.ontology.text_cues import (
     RARE_NAME_DOCS,
     Word,
+    can_follow,
     is_name,
     question_words,
     stacked_forms,
@@ -389,10 +391,25 @@ def phrases(query: str) -> list[Word]:
 
     Then come the sure names that are no word of their own (#1335). In "KT4417인데" the end is no particle, so
     the word has no reading that a document has. The word stays, because "MP3플레이어" can be the written name.
+
+    Last come the articles and annexes that are no word of their own (#1369): "제38조" for "제38조제1항" and the
+    phrase "별표 13" for "별표 13의". They count apart from the written word. As one word with it, the article and
+    each article that cites "제38조제1항" would have the same score. A number with only a particle after it
+    ("별표13의") is that word already, so the word gets the number as its reading. Else a text with "별표13의"
+    would count twice.
     """
     words = question_words(query or "")
     own = {name.lower() for word in words if (name := _own_name(word))}
-    return words + [Word(name, (name,)) for name in sorted(sure_names(query or "") - own)]
+    added = [Word(name, (name,)) for name in sorted(sure_names(query or "") - own)]
+    for each in index_words(query or ""):
+        if any(each in (word.token, *word.stems) for word in words):
+            continue
+        joined = [i for i, (token, _stems) in enumerate(words) if token.startswith(each) and can_follow(each, token[len(each):])]
+        for i in joined:
+            words[i] = Word(words[i].token, (each,))
+        if not joined:
+            added.append(Word(each, () if " " in each else (each,)))
+    return words + added
 
 
 def _own_name(word: Word) -> str | None:
