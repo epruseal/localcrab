@@ -420,7 +420,8 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
 
         return bool(self._set_optional_indexes((EDGE_IN_INDEX,), present, check))
 
-    def _classify_schema(self, conn: sqlite3.Connection) -> str:
+    @staticmethod
+    def _classify_schema(conn: sqlite3.Connection) -> str:
         all_objects = conn.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_master "
             "WHERE type IN ('table','index','trigger','view')"

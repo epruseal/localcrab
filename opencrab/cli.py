@@ -35,6 +35,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from opencrab.observability.stderr import write_stderr
+
 if TYPE_CHECKING:
     from opencrab.config import Settings
 
@@ -57,13 +59,7 @@ class _RunHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         with contextlib.suppress(Exception):
-            line = self.format(record) + "\n"
-            try:
-                sys.stderr.write(line)
-                sys.stderr.flush()
-            except OSError:
-                # The text stays in the buffer. Without this, the flush at exit fails again and Python exits with 120.
-                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
+            write_stderr(self.format(record))
 
 
 def _show_run_log(name: str) -> None:
@@ -471,7 +467,7 @@ def init(force: bool) -> None:
         )
 
         _bootstrap_local_user(cfg)
-        if cfg.is_local:
+        if cfg.is_local and not cfg.single_sqlite_file:
             warn_storage(cfg, None)
 
 

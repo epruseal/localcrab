@@ -321,7 +321,7 @@ def _other_file_system(folder, patch):
 
 
 # 사본을 만들어 보아야 아는 것
-LATE = (_old_graph, _full_disk, _wrong_copy, _no_links, {"EMBED_DIM": "8"}, {"VECTOR_COLLECTION": "other"})
+LATE = (_full_disk, _wrong_copy, _no_links, {"EMBED_DIM": "8"}, {"VECTOR_COLLECTION": "other"})
 
 
 def _staging_of_another(folder, _patch):

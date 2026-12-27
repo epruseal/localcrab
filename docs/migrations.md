@@ -96,7 +96,7 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 
 2.1.0은 서버 시작과 `opencrab status`에서 해당 배치를 한 문장으로 예고한다. 다섯 파일로 시작한 `opencrab init`도 배치를 알린다. stdio와 CLI는 표준 오류를 쓰고 HTTP와 REST는 경고를 기록한다. 예고는 시작을 막지 않는다. 자료를 자동으로 옮기거나 지우지 않는다.
 
-3.0.0에서는 단일 SQLite와 PostgreSQL 통합 구성을 지원한다. 다섯 파일 폴더를 서비스에서 열 수 없어도 `opencrab storage import`와 옛 백업 세트 검증은 남는다. Windows 직접 실행은 지원이 끝난다. PostgreSQL로 옮기거나 다른 OS를 쓴다.
+3.0.0에서는 단일 SQLite와 PostgreSQL 통합 구성을 지원한다. 다섯 파일 폴더를 서비스에서 열 수 없어도 `opencrab storage import`와 옛 백업 세트 검증은 남는다. 저장소와 관계없이 Windows 직접 실행 지원이 끝난다. WSL의 Linux 등 다른 OS에서 실행한다.
 
 먼저 서비스를 멈춘다. 원본과 설정을 모두 백업한다. 두 저장소를 섞어 쓰면 양쪽을 같은 시점에 백업한다. 되돌릴 때는 2.x를 쓴다. 원본에 없는 이관 뒤의 쓰기는 따로 보존한다.
 
@@ -104,12 +104,12 @@ grep -rnI --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=tests -e '
 |---|---|---|
 | 다섯 파일과 sqlite-vec | 하드 링크를 지원하는 파일 시스템에서 [25절](#25-있는-폴더를-그-자리에서-단일-파일로)의 `opencrab storage import`로 확인하고 `opencrab storage import --apply`로 합친다. 하드 링크를 쓸 수 없으면 먼저 지원하는 곳에 백업을 복원한다 | `opencrab storage import --undo`로 확인하고 `opencrab storage import --undo --apply`로 옛 파일을 되돌린다 |
 | `STORAGE_MODE=sqlite`, `VECTOR_BACKEND=pgvector` | 새 PostgreSQL을 가리키도록 `POSTGRES_URL`을 바꾼다. `python scripts/migrate_sqlite_to_pg.py --only sql --dry-run`으로 확인하고 `--dry-run`을 `--verify`로 바꿔 등록부를 복사한다. [7절](#그래프는-옮기지-않고-팩을-다시-적재한다)에 따라 팩 원본에서 그래프, 문서와 벡터를 다시 만든다. 원본이 없는 자료는 이 방법으로 옮길 수 없다 | 원래 `POSTGRES_URL`과 데이터 폴더를 복원하고 `STORAGE_MODE=sqlite VECTOR_BACKEND=pgvector opencrab status`로 확인한다 |
-| `STORAGE_MODE=pg`, `VECTOR_BACKEND=sqlite-vec` | 아래 명령으로 벡터만 복사한다. 다른 DB 파일은 필요 없다 | 같은 폴더에서 `VECTOR_BACKEND=sqlite-vec`로 되돌리고 `opencrab status`로 확인한다 |
+| `STORAGE_MODE=pg`, `VECTOR_BACKEND=sqlite-vec` | `LOCAL_DATA_DIR`에 `VECTOR_DB_FILE`이 있으면 아래 명령으로 벡터만 복사한다. 다른 DB 파일은 필요 없다. 벡터를 쓴 적이 없으면 `VECTOR_BACKEND=pgvector`로 바꾼다. 있던 파일이 없어졌으면 백업부터 확인한다 | 같은 폴더에서 `VECTOR_BACKEND=sqlite-vec`로 되돌리고 `opencrab status`로 확인한다 |
 | 노드 키가 `(node_type, node_id)`인 SQLite 또는 PostgreSQL 그래프 | 3.0.0에서 읽기도 끝난다. 아래 그래프 이관을 다른 이관보다 먼저 한다. 이관 스크립트는 3.0.0에도 남는다 | 역변환 명령은 없다. 아래 절차로 백업을 복원한다 |
 
 #### PostgreSQL에 벡터만 추가하기
 
-기존 `POSTGRES_URL`과 `LOCAL_DATA_DIR`을 유지한다. pgvector 확장이 필요하다. 판본 표가 있는 대상은 이 도구가 거부한다. `EMBED_COLLECTION`은 새 표 이름을 쓴다. 기존 표와 원본의 행 수가 같으면 복사를 건너뛰기 때문이다.
+기존 `POSTGRES_URL`과 `LOCAL_DATA_DIR`을 유지한다. pgvector 확장이 필요하다. 판본 표가 있는 대상은 이 도구가 거부한다. `EMBED_COLLECTION`은 새 표 이름을 쓴다. 기존 표와 원본의 행 수가 같고 0보다 크면 복사를 건너뛴다. 서비스 설정의 `EMBED_COLLECTION`에도 이관 명령과 같은 이름을 적는다. 셸에서만 바꾸면 서비스가 기본 이름의 빈 표를 열 수 있다.
 
 ```bash
 python scripts/migrate_sqlite_to_pg.py --only vector --dry-run
@@ -120,13 +120,15 @@ python scripts/migrate_sqlite_to_pg.py --only vector --verify
 
 #### 복합 키 그래프 이관
 
-아래 예의 `backend`는 SQLite면 `sqlite`, PostgreSQL이면 `pg`다. PostgreSQL은 환경 변수 `POSTGRES_URL`을 설정한다. 계획의 충돌과 손실을 확인한다. 매핑이 필요하면 [매핑 형식](./ARCHITECTURE.md#41-전역-노드-id-이관)에 따라 `--mapping-file`을 주고 계획을 다시 만든다.
+아래 예의 `backend`는 SQLite면 `sqlite`, PostgreSQL이면 `pg`다. PostgreSQL은 환경 변수 `POSTGRES_URL`을 설정한다. 먼저 계획을 만든다.
 
 ```bash
 python scripts/migrate_graph_identity.py --backend "$backend" --plan-out graph.plan
 ```
 
-계획에 나온 `source_fingerprint`를 `fingerprint`에 넣는다. 새 요청 이름을 `request_id`에 넣는다. 검증한 백업 파일 경로를 `backup`에, 그 파일의 SHA-256을 `digest`에 넣는다.
+`duplicate bare node id requires explicit mapping`으로 멈추면 표준 오류의 `# duplicate_node=` 뒤에 나온 JSON을 확인한다. 각 줄에 `source`의 `node_type`과 `node_id`, 그리고 `source_digest`가 있다. [매핑 형식](./ARCHITECTURE.md#41-전역-노드-id-이관)에 따라 같은 id를 쓰는 노드를 **모두** 매핑 파일에 적는다. `--mapping-file mapping.json`을 위 명령에 추가해 계획을 다시 만든다.
+
+계획의 충돌과 손실을 확인한다. 계획에 나온 `source_fingerprint`를 `fingerprint`에 넣는다. 새 요청 이름을 `request_id`에 넣는다. 검증한 백업 파일 경로를 `backup`에, 그 파일의 SHA-256을 `digest`에 넣는다.
 
 ```bash
 python scripts/migrate_graph_identity.py --backend "$backend" --apply \
@@ -1079,7 +1081,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 
 `opencrab storage import`는 다섯 파일 폴더를 같은 자리에서 단일 파일로 바꾼다(#973). 설정은 바꾸지 않는다. 새 폴더에 게시하고 증거 파일로 승인하는 절차가 필요하면 [5절](#5-다섯-파일에서-단일-파일로)을 쓴다.
 
-- 사전 조건: 백업이 있다. `STORAGE_MODE=sqlite`와 sqlite-vec이다. 데이터 폴더의 파일 시스템에 원본 DB 크기 합의 두 배와 64 MiB가 비어 있고 하드 링크를 만들 수 있다. Windows에서는 쓸 수 없다. 단일 파일은 임베딩하지 못한 노드와 원문의 쓰기를 거부하므로 임베딩을 준비한다([23절](#23-새-설치의-단일-파일)).
+- 사전 조건: 백업이 있다. `STORAGE_MODE=sqlite`와 sqlite-vec이다. 데이터 폴더의 파일 시스템에 원본 DB 크기 합의 두 배와 64 MiB가 비어 있고 하드 링크를 만들 수 있다. Windows에서는 쓸 수 없다. 먼저 데이터 폴더를 WSL의 Linux 등 다른 OS로 옮기고 거기서 실행한다. 단일 파일은 임베딩하지 못한 노드와 원문의 쓰기를 거부하므로 임베딩을 준비한다([23절](#23-새-설치의-단일-파일)).
 - 정지 범위: 데이터 폴더를 쓰는 모든 서비스, 타이머, 명령. 명령은 `graph.db`, `doc_store.db`, 벡터 DB를 연 프로세스를 찾으면 거부한다. **`opencrab.db`만 연 채 쉬는 2.0.0 이하의 프로세스는 찾지 못한다.** 그런 프로세스가 남아 있으면 그 뒤의 쓰기가 실패하고, 새 연결이 빈 `opencrab.db`를 만들어 폴더 전체가 거부된다. 그때는 그 프로세스를 끝내고 빈 파일을 치운다.
 - 명령: 첫 줄은 확인만 하고 아무것도 바꾸지 않는다. 옮길 DB를 출력한다. 서비스가 쓰는 `VECTOR_DB_FILE`과 같은 값으로 실행한다. 벡터 DB가 없으면 그 경로를 알린다.
 
@@ -1088,7 +1090,7 @@ opencrab storage import
 opencrab storage import --apply
 ```
 
-- 검증: `opencrab status`의 저장소가 모두 연결되고, `opencrab user list`와 질의가 전과 같은 결과를 낸다. 확인 단계는 원본을 복사하지 않으므로 벡터 표의 차원, 그래프의 형식, 원본 표의 유무는 `--apply`가 옮기기 전에 본다. 명령은 옮기기 전에 표마다 행 수, 무결성, 벡터 표본을 원본의 사본과 대조하고, 옮긴 뒤 새 DB를 한 번 연다.
+- 검증: `opencrab status`의 저장소가 모두 연결되고, `opencrab user list`와 질의가 전과 같은 결과를 낸다. 확인 단계에서도 그래프의 형식을 검사한다. `--apply`는 옮기기 전에 잠근 원본의 사본에서 그래프 형식을 다시 검사하고 벡터 표의 차원과 원본 표의 유무를 확인한다. 명령은 옮기기 전에 표마다 행 수, 무결성, 벡터 표본을 원본의 사본과 대조하고, 옮긴 뒤 새 DB를 한 번 연다.
 - 롤백: 서비스를 멈추고 아래 명령을 실행한다. 가져온 뒤에 쓴 내용은 다섯 파일로 돌아가지 않는다. `single-root.undone-<시각>/`의 `single.db`에만 남는다. 사용량(`billing.db`)은 두 방향 모두 제자리에 있으므로 이어진다.
 
 ```bash

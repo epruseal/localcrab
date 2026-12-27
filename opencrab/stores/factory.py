@@ -14,11 +14,11 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import sys
 import threading
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from opencrab.observability.stderr import write_stderr
 from opencrab.stores._data_folder import (
     refuse_folder_without_user,
     refuse_missing_registry,
@@ -286,23 +286,33 @@ def refuse_unready_folder(settings: Settings, *, need_user: bool = True) -> None
 
 
 def storage_notice(settings: Settings, graph: GraphStore | None) -> str:
-    """설정과 이미 연 그래프의 판정만 읽는다. 그래프를 열지 않는 init은 배치만 알린다."""
+    """설정, 벡터 파일의 유무와 이미 연 그래프의 판정을 본다. init은 그래프를 열지 않는다."""
     from opencrab.stores._single_layout import platform_supports_single_file
 
+    windows = not platform_supports_single_file()
+    ending: list[str] = []
+    steps: list[str] = []
+
+    def message() -> str:
+        if not ending:
+            return ""
+        return f"3.0.0에서 {', '.join(ending)} 지원이 끝나므로 {'하고 '.join(steps)}하세요."
+
+    if windows:
+        ending.append("Windows 직접 실행")
+        steps.append("WSL의 Linux 등 다른 OS로 실행 환경을 이전")
     if settings.single_sqlite_file:
-        return ""
-    ending = []
-    steps = []
+        return message()
     if graph is not None:
         try:
             state = graph.graph_schema_state()
         except Exception:  # 판정을 못 해도 시작과 진단을 계속한다.
-            return ""
+            return message()
         if state == "legacy":
             ending.append("복합 키 그래프")
             steps.append(f"'python scripts/migrate_graph_identity.py --backend {settings.storage_mode}'로 그래프 이관을 계획")
         elif state != "target":
-            return ""
+            return message()
 
     if settings.is_local:
         mixed = settings.vector_backend_resolved == "pgvector"
@@ -310,18 +320,17 @@ def storage_notice(settings: Settings, graph: GraphStore | None) -> str:
         if mixed:
             steps.append("docs/migrations.md 7절에 따라 'python scripts/migrate_sqlite_to_pg.py --only sql --dry-run'으로 "
                          "새 PostgreSQL 이관과 팩 재적재를 준비")
-        elif not platform_supports_single_file():
-            steps.append("Windows에서 다른 OS로 옮기거나 'python scripts/migrate_sqlite_to_pg.py --only sql --dry-run'으로 "
-                         "새 PostgreSQL 이관을 준비")
         else:
-            steps.append("하드 링크를 지원하는 파일 시스템에서 'opencrab storage import'로 단일 파일 이관을 확인")
+            move = "데이터 폴더를 그쪽으로 옮긴 뒤 " if windows else ""
+            steps.append(move + "하드 링크를 지원하는 파일 시스템에서 'opencrab storage import'로 단일 파일 이관을 확인")
     elif settings.vector_backend_resolved == "sqlite-vec":
         ending.append("PostgreSQL과 sqlite-vec 조합")
-        steps.append("'python scripts/migrate_sqlite_to_pg.py --only vector --dry-run'으로 pgvector 이관을 확인")
+        if os.path.isfile(os.path.join(settings.local_data_dir, settings.vector_db_file)):
+            steps.append("'python scripts/migrate_sqlite_to_pg.py --only vector --dry-run'으로 pgvector 이관을 확인")
+        else:
+            steps.append("벡터를 쓴 적이 없으면 VECTOR_BACKEND=pgvector로 바꾸고, 있던 파일이 없어졌으면 백업부터 확인")
 
-    if not ending:
-        return ""
-    return f"3.0.0에서 {', '.join(ending)} 지원이 끝나므로 {'하고 '.join(steps)}하세요."
+    return message()
 
 
 def warn_storage(settings: Settings, graph: GraphStore | None, *, log: logging.Logger | None = None) -> None:
@@ -331,7 +340,7 @@ def warn_storage(settings: Settings, graph: GraphStore | None, *, log: logging.L
         if not line:
             return
         if log is None:
-            print(line, file=sys.stderr)
+            write_stderr(line)
         else:
             log.warning(line)
     except Exception:

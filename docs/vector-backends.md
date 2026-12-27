@@ -41,9 +41,9 @@
 
 3.0.0에서 두 혼합 구성과 다섯 파일 배치의 지원이 끝난다. 2.1.0은 예고만 한다. 자료를 자동으로 옮기거나 지우지 않는다. 서비스를 멈추고 양쪽을 백업한 뒤 [구성별 이관 절차](./migrations.md#300에서-지원이-끝나는-배치)를 따른다.
 
-- 벡터만 SQLite에 있으면 새 대상 표를 정한다. `python scripts/migrate_sqlite_to_pg.py --only vector --dry-run`으로 확인한다. `--dry-run`을 `--verify`로 바꿔 실행하고 `VECTOR_BACKEND=pgvector`로 전환한다. 되돌릴 때는 원본 파일을 두고 `VECTOR_BACKEND=sqlite-vec`로 바꾼다.
+- 벡터만 SQLite에 두고 파일이 있으면 새 대상 표를 정한다. 이관 명령과 서비스의 `EMBED_COLLECTION`에 같은 이름을 쓴다. `python scripts/migrate_sqlite_to_pg.py --only vector --dry-run`으로 확인한다. `--dry-run`을 `--verify`로 바꿔 실행하고 `VECTOR_BACKEND=pgvector`로 전환한다. 되돌릴 때는 원본 파일을 두고 `VECTOR_BACKEND=sqlite-vec`로 바꾼다.
 - 벡터만 PostgreSQL에 있으면 새 PostgreSQL에 `python scripts/migrate_sqlite_to_pg.py --only sql --verify`로 등록부를 복사한다. 팩 원본으로 그래프, 문서와 벡터를 다시 만든다. 되돌릴 때는 원래 접속 설정과 `STORAGE_MODE=sqlite`, `VECTOR_BACKEND=pgvector`를 복원한다.
-- 다섯 파일과 sqlite-vec을 쓰면 하드 링크가 가능한 파일 시스템에서 `opencrab storage import --apply`로 합친다. `opencrab storage import --undo --apply`로 옛 파일을 되돌린다. Windows에서는 PostgreSQL로 옮기거나 다른 OS를 쓴다.
+- 다섯 파일과 sqlite-vec을 쓰면 하드 링크가 가능한 파일 시스템에서 `opencrab storage import --apply`로 합친다. `opencrab storage import --undo --apply`로 옛 파일을 되돌린다. Windows 사용자는 저장소와 관계없이 WSL의 Linux 등 다른 OS에서 실행한다. 그쪽에 데이터 폴더를 옮긴 뒤 합친다.
 
 되돌릴 때는 2.x에서 `opencrab status`와 실제 검색 결과를 확인한다. 전환 뒤 새 저장소에 쓴 값은 원본에 없다.
 

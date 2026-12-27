@@ -6,8 +6,10 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from contextlib import closing, redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +19,7 @@ from fastapi.testclient import TestClient
 from opencrab.cli import main
 from opencrab.config import get_settings
 from opencrab.stores import factory
+from tests._cli_run_log import BROKEN, NO_SPACE, run_cli
 from tests.issue80_migration import FixtureHandle
 from tests.test_issue627_tool_argument_validation import _app
 from tests.test_issue973_import import five  # noqa: F401
@@ -69,10 +72,34 @@ def test_new_install(new, monkeypatch, case):  # noqa: F811
     if case == "pgvector":
         assert "pgvector" in line and f"{COPY} sql" in line and IMPORT not in line
     elif case == "windows":
-        assert "Windows" in line and "PostgreSQL" in line and "다른 OS" in line
-        assert f"{COPY} sql" in line and IMPORT not in line
+        assert "Windows 직접 실행" in line and "PostgreSQL" not in line
+        assert line.index("WSL") < line.index("데이터 폴더") < line.index(IMPORT)
     else:
         assert "하드 링크" in line and IMPORT in line
+
+
+@pytest.mark.parametrize("setup", [BROKEN, NO_SPACE], ids=["broken", "full"])
+def test_status_survives_stderr_failure(five, setup):  # noqa: F811
+    result = run_cli(five.folder, "status", setup=setup)
+    assert "Billing" in result.stdout and END not in result.stdout
+
+
+@pytest.mark.parametrize("module", ["opencrab.cli", "opencrab.mcp.server"])
+def test_closed_stderr_keeps_stdout_clean(five, module):  # noqa: F811
+    """파이썬을 시작하기 전에 표준 오류를 닫는다."""
+    args = ["status"] if module == "opencrab.cli" else []
+    result = subprocess.run(
+        ["sh", "-c", 'exec "$@" 2>&-', "sh", sys.executable, "-B", "-m", module, *args],
+        cwd=Path(__file__).resolve().parents[1], input=json.dumps(REQUEST) + "\n",
+        env={"PATH": os.environ["PATH"], "LOCALCRAB_ENV_FILE": os.devnull, "LOCAL_DATA_DIR": str(five.folder),
+             "EMBED_DIM": "4", "OPENBLAS_NUM_THREADS": "1"},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0 and END not in result.stdout
+    if args:
+        assert "Billing" in result.stdout
+    else:
+        assert json.loads(result.stdout)["result"]["tools"]
 
 
 @pytest.mark.parametrize("entry", ["serve", "module"])
@@ -132,18 +159,28 @@ def test_pg_legacy_graph(tmp_path):
         assert f"{GRAPH} pg" in line and IMPORT not in line
 
 
-def test_pg_layouts(tmp_path):
+def test_pg_layouts(tmp_path, monkeypatch):
     graph = Mock()
     graph.graph_schema_state.return_value = "target"
     cfg = settings_for(tmp_path, STORAGE_MODE="pg")
     assert not factory.storage_notice(cfg, graph)
-    mixed = settings_for(tmp_path, STORAGE_MODE="pg", VECTOR_BACKEND="sqlite-vec")
+    with monkeypatch.context() as patch:
+        patch.delattr(os, "O_DIRECTORY")
+        line = notice(factory.storage_notice(cfg, graph), tmp_path)
+        assert "Windows 직접 실행" in line and "WSL" in line and IMPORT not in line
+
+    mixed = settings_for(tmp_path, STORAGE_MODE="pg", VECTOR_BACKEND="sqlite-vec", VECTOR_DB_FILE="sample.db")
+    line = notice(factory.storage_notice(mixed, graph), tmp_path)
+    assert "쓴 적이 없으면 VECTOR_BACKEND=pgvector" in line and "없어졌으면 백업" in line and COPY not in line
+    assert not list(tmp_path.iterdir())
+    vectors = tmp_path / "sample.db"
+    vectors.touch()
     line = notice(factory.storage_notice(mixed, graph), tmp_path)
     assert "sqlite-vec" in line and f"{COPY} vector" in line and IMPORT not in line
     graph.graph_schema_state.return_value = "legacy"
     line = notice(factory.storage_notice(mixed, graph), tmp_path)
     assert f"{GRAPH} pg" in line and f"{COPY} vector" in line
-    assert not list(tmp_path.iterdir())
+    assert list(tmp_path.iterdir()) == [vectors] and vectors.stat().st_size == 0
 
 
 def test_partial_schema_and_failed_log(tmp_path):
