@@ -219,14 +219,15 @@ def _result(text: str | None, **kw: Any) -> QueryResult:
     (_result(LONG), _result(LONG, node_has_rest=True), (), True),
     (_result(LONG), _result(LONG, provenance=PROOF, provenance_invalidated=True), (), False),
     (_result(LONG), _result(LONG, provenance=PROOF, text_transformed=True), (), False),
-    (_result(CUT), _result(LONG), (), True),
+    (_result(CUT), _result(f"{CUT}\n끝줄", node_has_rest=True), (), True),
+    (_result(CUT), _result(LONG), (), False),  # 줄 가운데에서 끊긴 글이다.
     (_result(CUT, source_chars=len(LONG), provenance=PROOF), _result(CUT), (), False),
     (_result(CUT, source_chars=len(LONG)), _result(CUT, source_chars=len(LONG), provenance=PROOF), (), True),
     # 병합이 대표의 글을 앞 4,000자로 줄였다. 저장 본문이 같으면 같은 글이다.
     (_result(LONG), _result(CUT, source_chars=len(LONG), provenance=PROOF), (LONG,), True),
     (_result(LONG), _result(CUT, source_chars=len(LONG), provenance=PROOF), (), False),
     # 대표에서는 그 글의 끝이 4,000자 뒤에 있어 보이지 않는다.
-    (_result(CUT), _result(f"앞줄\n{LONG}", node_has_rest=True), (), False),
+    (_result(CUT), _result(f"앞줄\n{CUT}\n끝줄", node_has_rest=True), (), False),
 ])
 def test_the_text_goes_away_only_when_the_place_shows_it(member, home, bodies, repeated):
     assert _repeats(member, home, bodies) is repeated

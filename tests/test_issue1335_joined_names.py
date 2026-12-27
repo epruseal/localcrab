@@ -76,7 +76,8 @@ def test_a_node_with_only_the_joined_form_is_found(last, make, question, memory)
     assert hit[RARE_NAME] and hit[SURE_NAMES] == ("kt4417",)
     assert "kt4417" not in (hits.absent_names or ())
     missing = _ask(hq, question.replace("KT4417", "KT4418"))
-    assert [line for line in missing.warnings if "KT4418" in line], "정말 없는 이름은 전처럼 알린다"
+    # 정말 없는 이름은 전처럼 알린다. 메모리 색인은 셀 수 없어 알리지 않는다(#1302).
+    assert bool([line for line in missing.warnings if "KT4418" in line]) is not memory
 
 
 # ───────────────────── 조사가 아닌 말이 붙은 질문 (#1335) ─────────────────────
