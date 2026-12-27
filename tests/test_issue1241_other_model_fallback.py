@@ -81,7 +81,7 @@ def test_another_model_has_no_local_fallback(local, caplog, tmp_path, model):
     finally:
         store.close()
     assert local.opened == [] and local.downloads == 0
-    assert "임베딩 폴백을 쓸 수 없다: 로컬 대체 모델은 KURE-v1인데" in caplog.text
+    assert "임베딩 폴백을 쓸 수 없다: LocalModelUnavailableError reason=local_model_mismatch" in caplog.text
 
 
 @pytest.mark.parametrize("model", ["text-embedding-kure-v1", "nlpai-lab/KURE-v1", "kure"])

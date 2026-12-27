@@ -183,7 +183,7 @@ class TestP2DocWriteFailurePropagates:
         assert docs._conn.execute(
             "SELECT 1 FROM doc_sources WHERE source_id=?", ("c2",)).fetchone() is not None
         msgs = [r.getMessage() for r in caplog.records]
-        assert any("주입된 doc 쓰기 실패" in m and "c1" in m for m in msgs), msgs
+        assert any("RuntimeError" in m and "c1" in m for m in msgs), msgs
 
     def test_load_chunks_flush_single_path_after_batch_vec_fallback_propagates_doc_failure(
             self, live, tmp_path, monkeypatch, pack_sql):

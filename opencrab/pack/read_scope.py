@@ -139,9 +139,11 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
     applies the same truthiness rule as ``_node_pack_id``/``scope_pack_id``,
     so the set compared here is exactly the set scoped reads can resolve.
 
-    Skipped entirely when the graph store is unavailable: the pack_id set
+    Skipped entirely when a local graph store is unavailable: the pack_id set
     cannot be enumerated, so the check cannot run. Skipping does not widen
     anyone's read scope -- that stays the registry-derived set either way.
+    An unavailable PostgreSQL graph store refuses the start (#232). It stays
+    unavailable after the connection returns, so only a new start can use it.
 
     Cost: a ``SELECT DISTINCT`` over the node table and another over the
     edge table (or their per-backend equivalents), once per process (or per one-shot CLI command), not per request. It is
@@ -149,6 +151,10 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
     over 250k rows.
     """
     if not getattr(graph, "available", False):
+        if getattr(getattr(graph, "_dialect", None), "name", None) == "postgres":
+            raise RuntimeError(
+                "The PostgreSQL graph store is not available. Restore the connection, then start again."
+            )
         logger.info(
             "Pack registry/graph reconciliation skipped: graph store unavailable, "
             "so its pack_ids cannot be enumerated. Read scope is unaffected "

@@ -4785,7 +4785,7 @@ def test_single_source_real_decode_depth_and_original_error(supported_stores, tm
         assert docs.get_source(source_id)["metadata"] == {"pack_id": "p"}
     original = RecursionError(f"{failure} recursion")
     if failure == "validator":
-        def reject(_value):
+        def reject(_value, **_options):
             raise original
         monkeypatch.setattr(graph_identity, "_validate_json", reject)
     elif failure == "getter":

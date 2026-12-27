@@ -2693,13 +2693,10 @@ def _vec_line(capsys):
 class TestSafeLogFormatHelpers:
     """이슈 #196 — `_safe_type_name`/`_safe_str` 단위 테스트. 정상·오류·엣지 3종."""
 
-    def test_normal_path_matches_existing_wording(self):
-        """정상 — 기존 `%s`(=`str()`)와 동치, `_safe_type_name`은 인스턴스의 타입명.
-
-        `_safe_type_name(int)`는 `type(int).__name__ == "type"`이 정답이라 여기서는
-        쓰지 않는다 — 인스턴스로 확인한다.
-        """
-        assert pack_load._safe_str(RuntimeError("x")) == "x"
+    def test_exception_summary_and_type_name(self):
+        """예외는 형을 남긴다. 그 밖의 값은 기존 문자열을 쓴다."""
+        assert pack_load._safe_str(RuntimeError("x")) == "RuntimeError"
+        assert pack_load._safe_str("x") == "x"
         assert pack_load._safe_type_name(1) == "int"
 
     def test_hostile_str_only_object_falls_back_without_raising(self):
@@ -4656,7 +4653,8 @@ class TestLoadLogsInsteadOfSwallowing:
         assert result.cleanup_err == 1
         assert (n_new, n_chg, n_same, skip, err) == (0, 1, 0, 0, 1), (
             n_new, n_chg, n_same, skip, err)
-        assert any("주입된 doc 삭제 실패" in r.getMessage() for r in caplog.records), (
+        assert "주입된 doc 삭제 실패" not in caplog.text
+        assert any("구 타입 노드 doc 삭제 실패" in r.getMessage() and "RuntimeError" in r.getMessage() for r in caplog.records), (
             "타입 변경 구 doc 삭제 실패가 로그에 안 남았다: "
             f"{[r.getMessage() for r in caplog.records]}")
 
@@ -4682,7 +4680,8 @@ class TestLoadLogsInsteadOfSwallowing:
         assert res["node_del"] == 0, (
             "노드 삭제가 예외를 던졌는데 node_del 을 세었다 — "
             f"실제로는 안 지워졌는데 지웠다고 보고한다: {res}")
-        assert any("주입된 노드 삭제 실패" in r.getMessage() for r in caplog.records), (
+        assert "주입된 노드 삭제 실패" not in caplog.text
+        assert any("노드 삭제 오류" in r.getMessage() and "RuntimeError" in r.getMessage() for r in caplog.records), (
             "노드 삭제 실패가 로그에 안 남았다: "
             f"{[r.getMessage() for r in caplog.records]}")
 

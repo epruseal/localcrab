@@ -1,8 +1,7 @@
 """제품 엔진의 예외 문장과 로그에 바인드 매개변수가 실리지 않는다(#888).
 
-SQLAlchemy는 ``hide_parameters`` 없이 만든 엔진의 예외 문장에 ``[parameters: ...]``를 붙인다. fork와 예약의
-포괄 처리기는 예외를 ``exc_info``와 함께 운영 로그에 남기므로, 그 매개변수에 든 원문과 노드 속성이 로그에
-실린다. 이 파일은 이슈의 재현 조건(대상 표 트리거로 일반 fork를 실패시킨다)을 PostgreSQL과 SQLite 양쪽에서
+SQLAlchemy는 ``hide_parameters`` 없이 만든 엔진의 예외 문장에 ``[parameters: ...]``를 붙인다. #909 정제기는
+예외 문장을 통째로 뺀다. 엔진 INFO 기록은 매개변수 숨김 설정이 보호한다. 이 파일은 이슈의 재현 조건(대상 표 트리거로 일반 fork를 실패시킨다)을 PostgreSQL과 SQLite 양쪽에서
 고정한다. 값은 시험마다 만든 무작위 문자열이고, 시험은 그 문자열이 응답과 로그에 있는지만 본다.
 """
 
@@ -268,8 +267,8 @@ def test_sqlite_fork_source_failure_keeps_content_out_of_log(local_stack, caplog
     out, log, warned = _fork(s, pack, secrets, caplog)
     assert out.get("status") == "partial", out
     assert "write failed" in out.get("error", ""), out
-    # 원시 sqlite3 경로: 예외 문장은 트리거 문구뿐이고 매개변수 자리가 없다.
-    assert "upsert_source failed" in warned and "blocked" in warned
+    assert "upsert_source failed" in warned and "[SQLITE_CONSTRAINT_TRIGGER]" in warned
+    assert "blocked" not in warned
     assert secrets.found_in(repr(out)) == []
     assert secrets.found_in(log) == []
 
@@ -284,8 +283,9 @@ def test_sqlite_fork_reservation_failure_keeps_description_out_of_log(local_stac
     out, log, warned = _fork(s, pack, secrets, caplog)
     assert out.get("status") is None and out.get("error", "").startswith("pack registration failed ("), out
     assert secrets.found_in(repr(out)) == []
-    assert "INSERT INTO packs" in warned and "blocked" in warned
-    assert HIDDEN in warned
+    assert "begin_pack_creation failed" in warned and "[SQLITE_CONSTRAINT_TRIGGER]" in warned
+    assert "INSERT INTO packs" not in warned and "blocked" not in warned
+    assert HIDDEN in log
     assert secrets.found_in(log) == []
 
 

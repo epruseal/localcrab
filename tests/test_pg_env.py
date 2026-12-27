@@ -8,11 +8,125 @@ OPENCRAB_PG_TEST_URL 이 실제로 연결 가능한 pgvector 인스턴스를 가
 
 from __future__ import annotations
 
+import logging
 import os
+from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy.engine import Engine
+
+from opencrab.common.graph_identity import GraphSchemaMigrationRequired
+from opencrab.stores.pg_graph_store import PGGraphStore
+from opencrab.stores.pg_vector_store import PgVectorStore
+from opencrab.stores.sql_store import SQLStore
+from opencrab.stores.sqlite_vec_store import VectorTableMismatchError
 
 PG_URL = os.environ.get("OPENCRAB_PG_TEST_URL")
+_SAMPLE_URL = "postgresql://sample_user:sample_password@sample.invalid/sample_db"
+
+
+def _embed(texts):
+    return [[float(len(t))] * 4 for t in texts]
+
+
+def test_pg_connect_failure_hides_url(caplog):
+    """네 저장소가 같은 연결 실패를 사용 불가로 처리하고 기록에 주소와 인증 정보를 남기지 않는다."""
+    from opencrab.stores.pg_doc_store import PgDocStore
+
+    with patch("psycopg2.connect", side_effect=ConnectionError(_SAMPLE_URL)):
+        stores = [
+            PGGraphStore(_SAMPLE_URL), PgDocStore(_SAMPLE_URL),
+            PgVectorStore(_SAMPLE_URL, _embed, dim=4), SQLStore(_SAMPLE_URL),
+        ]
+    try:
+        assert all(not store.available for store in stores)
+        for store in stores:
+            records = [r for r in caplog.records if r.name == type(store).__module__]
+            assert len(records) == 1
+            assert "ConnectionError" in records[0].getMessage()
+            assert not records[0].exc_info
+        for word in ("sample_user", "sample_password", "sample.invalid", "sample_db"):
+            assert word not in caplog.text
+    finally:
+        for store in stores:
+            store.close()
+
+
+@pytest.mark.parametrize("failure", ["connect", "catalog"])
+def test_graph_startup_failure_is_unavailable(caplog, failure):
+    """연결이나 조회가 실패하면 접속 정보를 숨긴다. 연결이 돌아와도 초기화가 끝나지 않은 저장소는 쓰지 않는다."""
+    from sqlalchemy.exc import OperationalError
+
+    engine = MagicMock(spec=Engine)
+    conn = engine.connect.return_value.__enter__.return_value
+    operation = engine.connect if failure == "connect" else conn.execute
+    operation.side_effect = OperationalError(None, None, ConnectionError(f"connection to server {_SAMPLE_URL}"))
+    with caplog.at_level(logging.INFO, logger=PGGraphStore.__module__):
+        store = PGGraphStore(engine)
+    assert not store.available
+    assert store.schema_state == "unavailable"
+    assert [r.getMessage() for r in caplog.records if r.name == PGGraphStore.__module__] == [
+        "PGGraphStore init failed: ConnectionError"
+    ]
+    assert not store.ping()
+    operation.side_effect = None
+    assert store.ping()
+    assert str(conn.execute.call_args.args[0]) == "SELECT 1"
+    assert not store.available
+    engine.connect.reset_mock()
+    for call in (
+        lambda: store.get_node("Item", "a"),
+        lambda: store.upsert_node("Item", "a", {}),
+        lambda: store.upsert_nodes_batch([]),
+        lambda: store.upsert_edges_batch([]),
+    ):
+        with pytest.raises(RuntimeError) as caught:
+            call()
+        assert not isinstance(caught.value, GraphSchemaMigrationRequired)
+        assert str(caught.value) == "PGGraphStore is not available."
+    engine.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("states", [("fresh", "partial"), ("fresh", "fresh", "partial")])
+def test_graph_bootstrap_refuses_partial_schema(states):
+    """잠금을 얻은 뒤나 표를 만든 뒤에 확인한 부분 스키마는 이행이 필요하다."""
+    with patch.object(PGGraphStore, "_classify_schema", side_effect=states):
+        store = PGGraphStore(MagicMock(spec=Engine))
+    assert not store.available
+    assert store.schema_state == "partial_or_unknown"
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_vector_refusal_precedes_indexes_and_hides_url(shared):
+    """색인을 만들기 전에 거부한다. 자체 엔진만 닫고 오류에 접속 정보를 싣지 않는다."""
+    engine = MagicMock(spec=Engine)
+    conn = engine.begin.return_value.__enter__.return_value
+    conn.execute.return_value = [("node_id", "text", -1, True), ("embedding", "vector", 3, False)]
+    with patch("sqlalchemy.create_engine", return_value=engine), pytest.raises(VectorTableMismatchError) as caught:
+        PgVectorStore(engine if shared else _SAMPLE_URL, _embed, dim=4, collection_name="Samples")
+    message = str(caught.value)
+    for word in ("Samples", "vector(3)", "EMBED_DIM=4"):
+        assert word in message
+    for word in ("sample_user", "sample_password", "sample.invalid", "sample_db", "vec0", "VECTOR_DB_FILE"):
+        assert word not in message
+    assert not any("CREATE INDEX" in str(call.args[0]) for call in conn.execute.call_args_list)
+    assert engine.dispose.call_count == (0 if shared else 1)
+
+
+def test_vector_catalog_error_is_unavailable(caplog):
+    """카탈로그 조회 실패를 표 불일치로 오인하지 않는다."""
+    engine = MagicMock(spec=Engine)
+
+    def execute(statement, *args):
+        if "pg_attribute" in str(statement):
+            raise ConnectionError(_SAMPLE_URL)
+
+    engine.begin.return_value.__enter__.return_value.execute.side_effect = execute
+    store = PgVectorStore(engine, _embed, dim=4)
+    assert not store.available
+    assert [r.getMessage() for r in caplog.records if r.name == PgVectorStore.__module__] == [
+        "PgVectorStore schema init failed: ConnectionError"
+    ]
 
 
 # ---------------------------------------------------------------------------

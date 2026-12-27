@@ -2197,7 +2197,10 @@ class HybridQuery:
                 similar = self._similarities(
                     question, merged, vector_hits, fts_hits, pack_ids=pack_ids, spaces=spaces, version=version, changed=changed,
                 )
-                merged = by_similarity(mix_similarity(merged, similar), question, similar)
+                # 드문 식별자를 찾았으면 낮은 유사도가 그 단서를 밀어내지 않게 기존 평균을 쓴다(#1322, #1335).
+                has_identifier = bool(named) and any(item["node_id"] in named for item in merged)
+                cover = 1.0 if has_identifier else merged.cover
+                merged = by_similarity(mix_similarity(merged, similar, cover), question, similar)
                 if similar and not vector_hits and embed_trace.last_from_fallback:
                     warnings.append(_EMBED_FALLBACK_WARNING)  # #709: without a vector hit the line above is not there.
             merged = raise_named(merged, question, bm25_hits)
@@ -3573,7 +3576,7 @@ class HybridQuery:
             # response (pack.py's legacy ingest path, via write_source) --
             # str(exc) here would put a vector backend's own error text
             # there. The caller gets only the exception's type name.
-            # #906: 이 쓰기가 임베딩을 하므로 운영 기록에도 예외 형 연쇄만
+            # #906: 이 쓰기가 임베딩을 하므로 운영 기록에도 정제한 연쇄만
             # 싣고 추적은 싣지 않는다.
             logger.warning("Vector write failed: %s", redacted_chain_text(exc))
             result["stores"]["vector"] = f"error: {type_or_action(exc)}"

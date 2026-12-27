@@ -272,7 +272,8 @@ class LlamaCppEmbeddingFunction:
             if not self._download:
                 raise LocalModelUnavailableError(
                     "로컬 대체 모델은 KURE-v1인데 OPENAI_EMBED_MODEL은 다른 모델이라 대신 쓸 수 없습니다. "
-                    "LOCAL_GGUF_PATH에 같은 모델의 GGUF 파일이 있어야 합니다. 지금은 비어 있거나 그 파일이 없습니다."
+                    "LOCAL_GGUF_PATH에 같은 모델의 GGUF 파일이 있어야 합니다. 지금은 비어 있거나 그 파일이 없습니다.",
+                    log_reason="local_model_mismatch",
                 )
             self._gguf_path = _ensure_local_gguf(self._gguf_path)
 
@@ -281,7 +282,8 @@ class LlamaCppEmbeddingFunction:
         except ImportError as exc:
             raise LocalModelUnavailableError(
                 "llama-cpp-python 이 설치되지 않았습니다. "
-                "pip install llama-cpp-python 으로 설치하세요."
+                "pip install llama-cpp-python 으로 설치하세요.",
+                log_reason="llama_cpp_missing",
             ) from exc
         logger.info("로컬 GGUF 로드 중: %s", self._gguf_path)
         llm = Llama(
@@ -323,7 +325,7 @@ class LlamaCppEmbeddingFunction:
         try:
             self.release_if_idle(from_timer=True)
         except Exception as exc:
-            # #906: 예외 형 연쇄만 싣는다. 예외 문장과 추적은 싣지 않는다.
+            # #906: 정제한 연쇄만 싣는다. 외부 예외 문장과 추적은 싣지 않는다.
             logger.warning("로컬 GGUF 유휴 해제 타이머 실패: %s", redacted_chain_text(exc))
         finally:
             with self._state_lock:
@@ -363,7 +365,7 @@ class LlamaCppEmbeddingFunction:
                         close()
                 except Exception as exc:
                     self.release_error_count += 1
-                    # #906: 예외 형 연쇄만 싣는다. 예외 문장과 추적은 싣지 않는다.
+                    # #906: 정제한 연쇄만 싣는다. 외부 예외 문장과 추적은 싣지 않는다.
                     logger.warning("로컬 GGUF 해제 중 close() 실패: %s", redacted_chain_text(exc))
                     llm = None
                     _trim_heap()
@@ -474,7 +476,8 @@ def _ensure_local_gguf(requested_path: str) -> str:
             f"KURE GGUF 자동 다운로드 실패: huggingface_hub 미설치.\n"
             f"  pip install huggingface_hub 후 재시도하거나\n"
             f"  huggingface-cli download {_HF_REPO} {_HF_FILENAME} "
-            f"--local-dir {gguf_dir} 로 수동 다운로드하세요."
+            f"--local-dir {gguf_dir} 로 수동 다운로드하세요.",
+            log_reason="huggingface_hub_missing",
         ) from exc
 
     try:
@@ -496,5 +499,6 @@ def _ensure_local_gguf(requested_path: str) -> str:
             f"  수동 다운로드:\n"
             f"    huggingface-cli download {_HF_REPO} {_HF_FILENAME} "
             f"--local-dir {gguf_dir}\n"
-            f"  또는 LOCAL_GGUF_PATH 환경변수에 기존 경로를 지정하세요."
+            f"  또는 LOCAL_GGUF_PATH 환경변수에 기존 경로를 지정하세요.",
+            log_reason="download_failed",
         ) from exc

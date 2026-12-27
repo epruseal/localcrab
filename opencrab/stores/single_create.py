@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from opencrab.observability.error_origin import with_log_reason
 from opencrab.stores import _single_layout as layout
 from opencrab.stores._data_folder import MissingStoreFileError
 from opencrab.stores._source_tables import VECTOR_TABLE_PENDING
@@ -46,8 +47,11 @@ def starts_as_one_file(settings: Settings) -> bool:
         return False
     found = layout.data_names(Path(root), settings.vector_db_file)
     if found and not layout.has_separate_files(found):
+        # VECTOR_DB_FILE can point outside the data folder. The message then names the setting, not the path.
+        names = dict.fromkeys(
+            "VECTOR_DB_FILE" if os.path.isabs(name) or ".." in Path(name).parts else name for name in found)
         raise MissingStoreFileError(
-            f"{', '.join(found)} is in LOCAL_DATA_DIR, but the databases that belong to it are missing. Restore them from a "
+            f"{', '.join(names)} is in LOCAL_DATA_DIR, but the databases that belong to it are missing. Restore them from a "
             "backup (docs/live-backup.md). To start without that content, move the named files away first."
         )
     return not found
@@ -149,7 +153,8 @@ def merge_files(source: Path, merged: Path, files: list[str], *, vectors: bool, 
     partial = Path(report["partial"])
     found = verify(source, partial, files, checked, report, immutable=False, cache_kib=cache_kib, log=quiet)
     if not found["ok"]:
-        raise layout.LayoutError(f"the merged database differs from its sources: {found}")
+        reason = "the merged database differs from its sources"
+        raise with_log_reason(layout.LayoutError(f"{reason}: {found}"), reason)
     if not vectors:
         with closing(sqlite3.connect(partial)) as conn:
             conn.execute(f"CREATE TABLE {VECTOR_TABLE_PENDING} (note TEXT)")

@@ -352,6 +352,7 @@ class TestBillingNotBlockedByWriteLockHolder:
 
         assert result["ok"] is False
         assert "locked" in result["error"].lower()
+        assert "[SQLITE_BUSY]" in result["error_summary"]
 
 
 # ---------------------------------------------------------------------------

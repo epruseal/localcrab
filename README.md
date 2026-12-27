@@ -75,6 +75,9 @@ opencrab serve
 `PgVectorStore`(pgvector HNSW), SQLAlchemy 공유 엔진과 MVCC 다중 라이터. 설치:
 `pip install ".[pg]"`. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend).
 
+시작할 때 PostgreSQL 연결이나 그래프 카탈로그 조회에 실패하면 서버는 시작을 거부하고 `opencrab status`는 그래프를 `UNAVAILABLE`로 표시합니다.
+연결을 복구한 뒤 다시 시작합니다.
+
 `docker compose up`으로 PostgreSQL과 REST 앱을 함께 띄울 때는 먼저 `.env`에 `COMPOSE_STORAGE_MODE=pg`를 적습니다.
 정하지 않으면 REST 앱이 시작을 거부합니다. 옛 docker 모드의 데이터가 있으면 [마이그레이션 8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로)을 먼저 따릅니다.
 
@@ -200,6 +203,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab manifest` | MetaOntology 전체 문법 출력 (`--json-output`). `--space`나 `--relation`을 주면 그 이름의 뜻을 출력한다 |
 | `opencrab ocr <path>` | 이미지/문서 OCR (easyocr/tesseract/metadata 백엔드, `--backend`, `--lang`, `-o/--output`)[^media] |
 | `opencrab image-context <path>` | 이미지 CLIP 스타일 증거 컨텍스트 빌드 (`--backend`, `--model-name`, `-o/--output`)[^media] |
+| `opencrab packs export PACK -o FILE.zip` | 읽을 수 있는 팩 하나의 그래프와 원문을 새 Pack v1 ZIP으로 저장한다. |
 | `opencrab export-neo4j-pack` | 그래프 스냅샷을 OpenCrab Pack v1 JSONL로 내보내기 (`--output` 필수, `--pack-id`, `--node-limit`, `--edge-limit`). 상한을 주지 않으면 전부 내보낸다. 상한 때문에 빠진 행이 있으면 결과에 `truncated: true`와 전체 수가 있다 |
 | `opencrab assemble-pack-v1 <dir>` | 스테이징 디렉토리에서 Pack v1 ZIP 조립 (`--output`과 `--pack-id` 필수, `--title`) |
 | `opencrab claim-data-dir` | PostgreSQL에 팩을 쓰는 데이터 디렉터리를 지금 `LOCAL_DATA_DIR`로 바꾼다. 기본은 읽기 전용이고 `--apply`로 적용한다([절차](./docs/pack-contract-layer.md#8-한-postgresql의-팩에-쓰는-데이터-디렉터리는-하나다-947)) |
@@ -604,23 +608,18 @@ opencrab manifest --space evidence --json-output
 
 ## 팩 내보내기 (선택 기능)
 
-구축한 그래프를 **OpenCrab Pack v1 ZIP**으로 내보낼 수 있습니다.
+로컬 사용자가 읽을 수 있는 팩 하나를 [OpenCrab Pack v1 ZIP](./docs/opencrab-pack-v1.md)으로 저장합니다.
 
-```text
-manifest.json
-graph/nodes.jsonl
-graph/edges.jsonl
-evidence/index.jsonl
-quality/report.json
-neo4j/import.cypher
-neo4j/opencrab_ingest.jsonl
-neo4j/export_status.json
-README.md
-sample_queries.json
-community_reports.json
+```bash
+opencrab packs export garden -o garden.zip
 ```
 
-포맷 상세: [OpenCrab Pack v1 ZIP 형식](./docs/opencrab-pack-v1.md)
+`left_out`은 담지 못한 행을 사유별로 셉니다.
+`notes`는 담은 행에서 확인할 사항을 항목별로 셉니다.
+
+판본이 있는 팩은 내보낼 수 없습니다. 기존 파일은 덮어쓰지 않습니다.
+`legacy_graph_layout`이면 먼저 [이관 문서](./docs/migrations.md) 2절대로 옛 그래프를 옮기세요. 단일 파일은 5절을 따르세요.
+원문과 속성에 경로나 민감한 내용이 남을 수 있으니 공유 전에 확인하세요.
 
 `opencrab/pack/`(팩 빌드, 검증, 적재, 내보내기 공용 라이브러리) 모듈 지도와 설계 원칙은 [팩 계약 계층](./docs/pack-contract-layer.md) 참고.
 

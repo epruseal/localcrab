@@ -50,7 +50,7 @@ def _payload(response):
 
 
 def _error_or_traceback_records(caplog):
-    return [r for r in caplog.records if r.levelno >= logging.ERROR or r.exc_info]
+    return [r for r in caplog.records if r.levelno >= logging.ERROR or r.exc_info or r.exc_text]
 
 
 def _registry_warnings(caplog):
@@ -166,9 +166,10 @@ class TestNormal:
         logged = [
             r
             for r in caplog.records
-            if r.levelno >= logging.ERROR and r.exc_info and r.exc_info[1] is exc
+            if r.levelno >= logging.ERROR and r.exc_text and exc_type.__name__ in r.exc_text
         ]
-        assert len(logged) == 1
+        assert len(logged) == 1 and logged[0].exc_info is None
+        assert "Traceback" in logged[0].exc_text and "handler internal failure" not in caplog.text
         assert _registry_warnings(caplog) == []
 
 

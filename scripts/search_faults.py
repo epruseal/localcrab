@@ -1666,7 +1666,7 @@ def sc_d3(sc: Scenario) -> None:
                          "--debug-drain")
     err = child.stderr_text()
     sc.inject(st, "drain skipped on a write error",
-              "search-time drain skipped" in err and "disk I/O error" in err, err[-800:])
+              "search-time drain skipped" in err and "SQLITE_IOERR" in err, err[-800:])
     results = child.tags("result")
     sc.check(st, "surface", "every query answered", len(results) == len(ctx.queries), len(results))
     svc = sc.open_svc()

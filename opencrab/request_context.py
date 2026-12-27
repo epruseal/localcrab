@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import sys
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import FastAPI
+
+from opencrab.observability import db_errors
 
 
 class RequestContextApp(FastAPI):
@@ -38,7 +41,19 @@ class RequestContextApp(FastAPI):
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":
-            await super().__call__(scope, receive, send)
+            async def report(message: dict[str, Any]) -> None:
+                # Starlette sends a formatted traceback while it handles the exception.
+                # Replace it before the server logs the string.
+                if message["type"] in ("lifespan.startup.failed", "lifespan.shutdown.failed"):
+                    exc = sys.exception()
+                    try:
+                        text = db_errors.redacted_traceback(exc) if exc is not None else message["type"]
+                    except Exception:
+                        text = db_errors.REDACTION_FAILED
+                    message = {**message, "message": text}
+                await send(message)
+
+            await super().__call__(scope, receive, report)
             return
         exit_error = await asyncio.create_task(
             _run(super().__call__, scope, receive, send), context=contextvars.Context()

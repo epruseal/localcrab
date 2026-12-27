@@ -5,15 +5,17 @@ from __future__ import annotations
 import math
 import re
 
-
-class EmbeddingAnswerError(RuntimeError):
-    """임베딩은 돌아왔지만 설정한 모델의 것이 아니다(#1233).
-
-    문장에는 모델의 이름과 차원만 담는다. 주소를 담지 않으므로 기록에 그대로 적는다(#593).
-    """
+from opencrab.observability.error_origin import DiagnosticError
 
 
-class LocalModelUnavailableError(RuntimeError):
+class EmbeddingAnswerError(DiagnosticError):
+    """모델 이름, 차원과 조치만 담은 안내를 기록에도 쓴다(#1233)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, log_reason=message)
+
+
+class LocalModelUnavailableError(DiagnosticError):
     """로컬 대체 모델을 쓸 수 없다: 설치되지 않았거나, 내려받지 못했거나, 설정한 모델과 다르다(#1241)."""
 
 
@@ -38,7 +40,9 @@ def require_dim(vectors: list[list[float]], dim: int, who: str) -> list[list[flo
     """``vectors``의 차원이 설정과 같으면 그대로 돌려준다. 다르면 ``EmbeddingAnswerError``다."""
     for vector in vectors:
         if len(vector) != dim:
-            raise EmbeddingAnswerError(f"{who} returned {len(vector)} dimensions, but EMBED_DIM is {dim}")
+            raise EmbeddingAnswerError(
+                f"{who} returned {len(vector)} dimensions, but EMBED_DIM is {dim}"
+            )
     return vectors
 
 

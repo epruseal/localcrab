@@ -331,7 +331,7 @@ def apply_promotion_package(
                     billing_status["error"] = billing_result.get("error")
                     logger.warning(
                         "harness_apply billing event failed to persist (package_id=%s): %s",
-                        package.package_id, billing_result.get("error"),
+                        package.package_id, billing_result.get("error_summary", "billing_write_failed"),
                     )
         except Exception as exc:  # noqa: BLE001 — billing is fire-and-forget, never blocks apply
             billing_status["ok"] = False

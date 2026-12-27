@@ -9,7 +9,7 @@
 (fail closed). 상대 경로와 의사 이름을 경로로 풀면 프로세스의 작업 폴더에 따라 판정이 바뀌므로 풀지 않는다.
 
 한계: 이 패키지 코드가 저장된 값에 내장 함수(``int()`` 등)를 직접 불러 난 예외는 이 패키지가 올린 것으로 본다.
-그래서 이 패키지의 예외 문장에는 저장된 값을 넣지 않는다. 다른 경로에서 컴파일한 ``.pyc``만 배포하면 모든 프레임이
+그래서 응답에 실을 예외 문장에는 저장된 값을 넣지 않는다. 다른 경로에서 컴파일한 ``.pyc``만 배포하면 모든 프레임이
 밖으로 판정되어 안내 문장 대신 형 이름이 나간다. 누출은 없다.
 """
 
@@ -17,21 +17,51 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import TypeVar
 
 __all__ = [
-    "NotStartedError", "OperatorActionError", "authored_text", "raised_in_package", "receipt_text",
-    "request_error", "type_or_action",
+    "DiagnosticError", "NotStartedError", "OperatorActionError", "authored_text", "raised_in_package", "receipt_text",
+    "request_error", "type_or_action", "with_log_reason",
 ]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
 
+_Error = TypeVar("_Error", bound=BaseException)
+
+
+def with_log_reason(exc: _Error, reason: str | None = None) -> _Error:
+    """형을 유지하고 운영 기록용 사유를 붙인다. 생략하면 예외 문장을 쓴다."""
+    if reason is None:
+        try:
+            reason = str(exc)
+        except Exception:  # noqa: BLE001 - 원래 실패를 가리지 않는다.
+            reason = ""
+    exc.log_reason = reason  # type: ignore[attr-defined]
+    return exc
+
+
+class DiagnosticError(RuntimeError):
+    """운영 기록에 덧붙일 안전한 사유를 받는다. 생략하면 형 이름만 남긴다."""
+
+    def __init__(self, message: str, *, log_reason: str = "") -> None:
+        super().__init__(message)
+        self.log_reason = log_reason
+
+
 class OperatorActionError(RuntimeError):
     """원인과 운영자의 조치를 고정 문장으로 적은 예외(#947).
 
-    문장에 경로, 호스트 이름, 팩 이름과 저장된 값을 넣지 않는다. 그래서 예외를 형 이름으로 줄이는 응답과 기록도 이
-    문장은 그대로 싣는다(:func:`type_or_action`).
+    문장에 외부 경로, 호스트 이름, 팩 이름, 설정값과 저장된 내용을 넣지 않는다. 데이터 폴더 안의 상대 파일 이름은 허용한다.
+    운영 기록과 응답, 영수증에 이 안내를 싣는다.
     """
+
+    def action(self) -> str:
+        """문자열 변환이 실패해도 기록과 응답에 형 이름을 남긴다."""
+        try:
+            return str(self)
+        except Exception:  # noqa: BLE001 - 실패 처리 중에 원래 오류를 가리지 않는다.
+            return ""
 
 
 class NotStartedError(Exception):
@@ -46,7 +76,9 @@ class NotStartedError(Exception):
 def type_or_action(exc: BaseException) -> str:
     """응답과 영수증에 실을 예외 표시. 형 이름이고, 운영자가 조치할 예외면 고정 문장을 붙인다."""
     name = type(exc).__name__
-    return f"{name}: {exc}" if isinstance(exc, OperatorActionError) else name
+    if isinstance(exc, OperatorActionError) and (action := exc.action()):
+        return f"{name}: {action}"
+    return name
 
 
 def request_error(exc: BaseException) -> str:

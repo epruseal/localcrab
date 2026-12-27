@@ -128,6 +128,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from opencrab.observability.error_origin import with_log_reason
+
 __all__ = [
     "MANIFEST_NAME",
     "BackupDurabilityError",
@@ -212,6 +214,7 @@ class BackupDurabilityError(BackupError):
     def __init__(self, message: str, set_dir: Path) -> None:
         super().__init__(message)
         self.set_dir = set_dir
+        self.log_reason = "The backup set was published but the destination directory could not be flushed."
 
 
 class _CallbackError(Exception):
@@ -579,7 +582,8 @@ def verify_sqlite(path: Path) -> None:
         # answered with a foreign exception type.
         raise BackupError(f"backup {path} does not open as a SQLite database: {exc}") from exc
     if not result or result[0] != "ok":
-        raise BackupError(f"backup {path} failed integrity_check: {result}")
+        reason = f"backup {path} failed integrity_check"
+        raise with_log_reason(BackupError(f"{reason}: {result}"), reason)
 
 
 # ---------------------------------------------------------------------------
@@ -746,7 +750,8 @@ def _present(source: Path) -> bool:
         gone = isinstance(exc, (FileNotFoundError, NotADirectoryError))
         if gone and not any(path.is_symlink() and not path.exists() for path in (source, *source.parents)):
             return False
-        raise BackupError(f"backup target {source} exists but cannot be examined ({exc})") from exc
+        reason = f"backup target {source} exists but cannot be examined"
+        raise with_log_reason(BackupError(f"{reason} ({exc})"), reason) from exc
     return True
 
 
@@ -896,7 +901,8 @@ def _readonly_integrity(path: Path) -> None:
     except (sqlite3.Error, OSError) as exc:
         raise BackupError(f"{path.name} does not open as a SQLite database: {exc}") from exc
     if not result or result[0] != "ok":
-        raise BackupError(f"{path.name} failed integrity_check: {result}")
+        reason = f"{path.name} failed integrity_check"
+        raise with_log_reason(BackupError(f"{reason}: {result}"), reason)
 
 
 def _stat_mark(path: Path) -> tuple[int, ...]:
@@ -1064,10 +1070,9 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
     except (OSError, ValueError) as exc:
         raise BackupError(f"{MANIFEST_NAME} in {root.name} cannot be read: {exc}") from exc
     if not isinstance(manifest, dict) or manifest.get("format") != _MANIFEST_FORMAT:
-        raise BackupError(
-            f"{MANIFEST_NAME} in {root.name} has an unsupported format: "
-            f"{manifest.get('format') if isinstance(manifest, dict) else type(manifest).__name__}"
-        )
+        reason = f"{MANIFEST_NAME} in {root.name} has an unsupported format"
+        found = manifest.get("format") if isinstance(manifest, dict) else type(manifest).__name__
+        raise with_log_reason(BackupError(f"{reason}: {found}"), reason)
     files = manifest.get("files")
     entries = manifest.get("entries")
     if not isinstance(files, dict) or not isinstance(entries, list):
@@ -1132,7 +1137,8 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
         and p.name != MANIFEST_NAME
     )
     if problems:
-        raise BackupError(f"backup set {root.name} failed verification: " + "; ".join(problems))
+        reason = f"backup set {root.name} failed verification"
+        raise with_log_reason(BackupError(f"{reason}: " + "; ".join(problems)), f"{reason} ({len(problems)} problems)")
     if "single_db_recovery" in manifest:
         _verify_single_db_recovery(root, manifest, intact, check)
         if unlisted:
@@ -1159,7 +1165,8 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
     try:
         changed = [rel for rel in sorted(intact) if _stat_mark(root / rel) != marks[rel]]
     except OSError as exc:
-        raise BackupError(f"backup set {root.name} changed during the verification: {exc}") from exc
+        reason = f"backup set {root.name} changed during the verification"
+        raise with_log_reason(BackupError(f"{reason}: {exc}"), reason) from exc
     if changed:
         raise BackupError(f"backup set {root.name} changed during the verification: {', '.join(changed)}")
     return {
@@ -1318,9 +1325,8 @@ def _resolve_timeout(explicit: float | None) -> float:
             f"{origin} must be a number of seconds, got {candidate!r}"
         ) from exc
     if not math.isfinite(value) or value < 0:
-        raise BackupError(
-            f"{origin} must be a finite, non-negative number of seconds, got {candidate!r}"
-        )
+        reason = f"{origin} must be a finite, non-negative number of seconds"
+        raise with_log_reason(BackupError(f"{reason}, got {candidate!r}"), reason)
     return value
 
 
@@ -1482,9 +1488,9 @@ def backup_data_dir(
         wanted = set(exclude)
         unknown = wanted - {t.label for t in targets}
         if unknown:
-            raise BackupError(
-                f"unknown --exclude label(s) {sorted(unknown)}; "
-                f"valid labels: {sorted(t.label for t in targets)}"
+            labels = f"valid labels: {sorted(t.label for t in targets)}"
+            raise with_log_reason(
+                BackupError(f"unknown --exclude label(s) {sorted(unknown)}; {labels}"), f"unknown --exclude label(s). {labels}"
             )
         targets = [
             replace(t, kind="excluded", reason="excluded by the operator (--exclude)")

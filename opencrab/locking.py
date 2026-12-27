@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from time import monotonic, sleep
 from typing import BinaryIO
 
-from opencrab.observability.error_origin import NotStartedError
+from opencrab.observability.error_origin import NotStartedError, with_log_reason
 
 if os.name == "nt":
     import msvcrt
@@ -117,9 +117,8 @@ def default_lock_wait_timeout() -> float:
 
     value = get_settings().write_lock_timeout
     if not math.isfinite(value) or value < 0:
-        raise ValueError(
-            f"WRITE_LOCK_TIMEOUT must be a finite, non-negative number of seconds, got {value!r}"
-        )
+        reason = "WRITE_LOCK_TIMEOUT must be a finite, non-negative number of seconds"
+        raise with_log_reason(ValueError(f"{reason}, got {value!r}"), reason)
     bound = getattr(_held, "wait_bound", None)
     return value if bound is None else min(value, bound)
 
@@ -144,9 +143,8 @@ def _resolve_timeout(timeout: float | None) -> float:
     if timeout is None:
         return default_lock_wait_timeout()
     if not math.isfinite(timeout) or timeout < 0:
-        raise ValueError(
-            f"lock timeout must be a finite, non-negative number of seconds, got {timeout!r}"
-        )
+        reason = "lock timeout must be a finite, non-negative number of seconds"
+        raise with_log_reason(ValueError(f"{reason}, got {timeout!r}"), reason)
     return timeout
 
 
@@ -234,22 +232,15 @@ def _read_holder_record(lock_path: str) -> dict[str, object] | None:
     return record
 
 
-def write_lock_busy_message(lock_path: str, timeout: float) -> str:
-    """Operator-facing text for a write.lock acquisition that timed out.
+def _holder_text(lock_path: str) -> str:
+    """Name the holder of write.lock from its record, without the lock path (#352, #909).
 
-    Appends pid/start time/purpose when a readable holder record exists
-    (#352). The record is diagnostic: it may be absent, stale, or from a
-    process that has since exited. That does not change the fact this
-    message reports: the acquisition timed out.
+    The record is diagnostic: it may be absent, stale, or from a process that
+    has since exited.
     """
-    base = (
-        f"timed out after {timeout}s waiting for {lock_path}. Another process "
-        "holds write.lock while writing to the local stores. Wait for it to "
-        "finish, or stop it if it is stuck, then run this again."
-    )
     record = _read_holder_record(lock_path)
     if record is None:
-        return base + " Holder: unknown (no readable record)."
+        return "Holder: unknown (no readable record)."
     parts = []
     pid = record.get("pid")
     started_at = record.get("started_at")
@@ -261,8 +252,22 @@ def write_lock_busy_message(lock_path: str, timeout: float) -> str:
     if isinstance(purpose, str):
         parts.append(f"purpose={purpose}")
     if not parts:
-        return base + " Holder: unknown (record present but unrecognized)."
-    return base + " Holder: " + ", ".join(parts) + "."
+        return "Holder: unknown (record present but unrecognized)."
+    return "Holder: " + ", ".join(parts) + "."
+
+
+def write_lock_busy_message(lock_path: str, timeout: float, holder: str | None = None) -> str:
+    """Operator-facing text for a write.lock acquisition that timed out.
+
+    The text ends with *holder*, or with the text of the record at *lock_path*.
+    A stale record does not change the fact this message reports: the
+    acquisition timed out.
+    """
+    return (
+        f"timed out after {timeout}s waiting for {lock_path}. Another process "
+        "holds write.lock while writing to the local stores. Wait for it to "
+        f"finish, or stop it if it is stuck, then run this again. {holder or _holder_text(lock_path)}"
+    )
 
 
 def close_quietly(obj: object, what: str, *, log: object = None) -> None:
@@ -712,8 +717,10 @@ def write_lock(
             raise  # not a timeout: keep its own message
         except TimeoutError as exc:
             resolved = timeout if timeout is not None else default_lock_wait_timeout()
-            failure = TimeoutError if held else WriteLockBusyError
-            raise failure(write_lock_busy_message(path, resolved)) from exc
+            holder = _holder_text(path)
+            failure = (TimeoutError if held else WriteLockBusyError)(write_lock_busy_message(path, resolved, holder))
+            # The message names the lock file. The log gets the holder without the path (#909).
+            raise with_log_reason(failure, f"timed out after {resolved}s. {holder}") from exc
         finally:
             _held.pending_purpose = None
         yield

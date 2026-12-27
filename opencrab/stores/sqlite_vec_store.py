@@ -110,9 +110,11 @@ from typing import Any, NamedTuple
 from opencrab.grammar.manifest import SPACES
 from opencrab.locking import StoreBootstrapLockTimeoutError
 from opencrab.observability.db_errors import safe_error_text
+from opencrab.observability.error_origin import with_log_reason
 from opencrab.stores import _prepared_embeddings
 from opencrab.stores._ann_rows import (
     AnnBuffer,
+    AnnFileError,
     AnnFileWriter,
     AnnLineage,
     ann_file_lineage,
@@ -134,6 +136,7 @@ from opencrab.stores._vector_base import (
     reject_foreign_slot_writes,
     sanitize_metadata,
     slot_owner,
+    slot_owner_changed,
     validate_import_records,
     validate_lengths,
     validate_vector_values,
@@ -554,9 +557,13 @@ class SqliteVecStore(_SqliteConnMixin):
         if embedding_function is None:
             raise ValueError("SqliteVecStore requires an embedding_function.")
         if not _IDENT_RE.match(collection_name):
-            raise ValueError(f"Unsafe collection_name: {collection_name!r}")
+            raise with_log_reason(
+                ValueError(f"Unsafe collection_name: {collection_name!r}"), "VECTOR_COLLECTION must be a SQL identifier."
+            )
         if ann not in ("", "binary"):
-            raise ValueError(f"Unknown ann mode: {ann!r} (valid: '', 'binary')")
+            raise with_log_reason(
+                ValueError(f"Unknown ann mode: {ann!r} (valid: '', 'binary')"), "Unknown ann mode (valid: '', 'binary')"
+            )
         self._ef = embedding_function
         self._dim = int(dim)
         self._table = collection_name
@@ -1016,12 +1023,7 @@ class SqliteVecStore(_SqliteConnMixin):
                         # 써 보는 것만으로 남의 팩 이름을 알아낼 수 있다
                         # (`pack/write_gate.py` 의 `identity_reject_message` 가 graph
                         # 층에 세운 같은 불변식).
-                        raise ValueError(
-                            "upsert_texts: refusing to take over a slot already "
-                            f"attributed to a different pack ({_id!r}); the row "
-                            "changed attribution between the ownership check and "
-                            "this write"
-                        ) from exc
+                        raise slot_owner_changed(_id) from exc
                     raise
         self._invalidate_ann_after_write()  # in-process write: invalidate ANN cache
         return ids
@@ -2139,9 +2141,9 @@ class SqliteVecStore(_SqliteConnMixin):
                 return
             current = self._ann_lineage(self._conn)
             reason = None if self._continues(saved, current) else "lineage"
-        except ValueError as exc:
-            reason = str(exc)
-        except (OSError, sqlite3.Error) as exc:
+        except AnnFileError as exc:
+            reason = exc.reason
+        except (ValueError, OSError, sqlite3.Error) as exc:
             reason = type(exc).__name__
         if reason is not None:
             self._drop_ann_file(path, reason)
@@ -2175,8 +2177,9 @@ class SqliteVecStore(_SqliteConnMixin):
                     path, self._dim, lambda saved: self._continues(saved, self._ann_lineage(conn))
                 )
             except ValueError as exc:
-                if str(exc) != "lineage":
-                    self._drop_ann_file(path, str(exc))
+                reason = exc.reason if isinstance(exc, AnnFileError) else type(exc).__name__
+                if reason != "lineage":
+                    self._drop_ann_file(path, reason)
                 # Else the file can be newer than the snapshot of this query: another process has
                 # just written it. The check at open has removed the file of another history.
                 return None

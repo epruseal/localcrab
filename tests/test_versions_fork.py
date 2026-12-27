@@ -479,7 +479,7 @@ def test_plain_fork_vector_import_failure_lands_no_vector(env):
         hybrid.shutdown_bm25()
 
 
-def test_version_batch_rejected_by_the_reserved_id_trigger_leaves_no_row(env, monkeypatch):
+def test_version_batch_rejected_by_the_reserved_id_trigger_leaves_no_row(env, monkeypatch, caplog):
     env.record(batch(law_item("law:A", "rev1"), law_item("law:B", "rev1")))
     monkeypatch.setattr(vfork, "BATCH_VERSIONS", 1)
     before = source_state(env, PACK)
@@ -502,6 +502,7 @@ def test_version_batch_rejected_by_the_reserved_id_trigger_leaves_no_row(env, mo
     out = fork(env, PACK)
     dst = out["pack_id"]
     assert out["status"] == "partial" and out["error"] == "version write failed (reserved_id)", out
+    assert f"version write failed for dst pack_id={dst} reason=reserved_id" in caplog.text
     assert out["copied"]["versions"] == 1
     kept = [r[1] for r in current(env, dst)]
     assert len(kept) == 1

@@ -20,6 +20,7 @@ from opencrab.common.text import read_text_file
 from opencrab.grammar import causal
 from opencrab.grammar.manifest import SPACES
 from opencrab.grammar.meanings import NODE_TYPE_MEANINGS, describe_meanings
+from opencrab.observability.error_origin import with_log_reason
 from opencrab.schemas.loader import installed_schemas, load_type_schema, required_properties
 
 logger = logging.getLogger(__name__)
@@ -287,9 +288,8 @@ class LLMExtractor:
             timeout=120,
         )
         if result.returncode != 0:
-            raise RuntimeError(
-                f"claude CLI exited {result.returncode}: {result.stderr[:300]}"
-            )
+            reason = f"claude CLI exited {result.returncode}"
+            raise with_log_reason(RuntimeError(f"{reason}: {result.stderr[:300]}"), reason)
         return result.stdout.strip()
 
     def _extract_chunk(
