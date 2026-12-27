@@ -148,7 +148,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/versions/admin_pg.py', 'verify', 'vector_sql'): ('f7b83bf063d9c33d', 'untouched: 읽기 전용 스냅숏을 내보낸다.'),
     ('opencrab/versions/move.py', '_rows', 'vector_sql'): ('839badf9f2739198', 'untouched: dynamic SELECT of version tables'),
     ('opencrab/versions/move.py', 'bump_member_gen', 'vector_sql'): ('94253394d60aade9', 'untouched: registry, journal or non-vector table statement'),
-    ('opencrab/versions/move.py', 'mismatches', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: dynamic SELECT of version tables and vector rows'),
     ('opencrab/versions/move.py', 'move_protected_vector', 'vector_sql'): ('5b2c8b194dced5c8', 'checked: the protected vector move itself; it requires the version pack to be the new partition and the same embedding and document (#843)'),
     ('opencrab/versions/move.py', 'move_targets', 'vector_sql'): ('8ee2c71fa984a06b', 'untouched: updates logical_targets, not vector rows; the CASCADE moves versions'),
     ('opencrab/versions/owned.py', '_subset', 'vector_sql'): ('8a3836f8f2cd8c28', 'untouched: dynamic SELECT of version tables'),

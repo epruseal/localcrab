@@ -115,14 +115,6 @@ def pack_versions_of_targets(conn: sqlite3.Connection, pack_id: str, logical_ids
     return sorted(found)
 
 
-def pack_has_versions(conn: sqlite3.Connection, pack_id: str) -> bool:
-    if not tables_present(conn):
-        return False
-    return conn.execute(
-        "SELECT 1 FROM main.logical_targets WHERE pack_id = ? LIMIT 1", (pack_id,)
-    ).fetchone() is not None
-
-
 def check_vector_write(conn: sqlite3.Connection, ids: Iterable[Any], *, inserting: bool = True) -> None:
     """``vec0`` 쓰기 함수의 보호(#807 모델 8.1절). ``vec0``는 트리거를 받지 않는다.
 

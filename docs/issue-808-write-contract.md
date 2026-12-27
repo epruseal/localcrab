@@ -395,9 +395,10 @@
 - 순서: 배치 트랜잭션 안에서 `logical_targets.pack_id`를 먼저 바꾼다. `ON UPDATE CASCADE`가 `versions.pack_id`를 따라 바꾼다. 그다음 기존 이동 경로가 논리 대상 노드, 개정본 노드, 노드 문서, 원문, 엣지의 `pack_id`를 바꾼다. 이 표들은 제자리 `UPDATE`이므로 예약 id의 INSERT 검사(9.3절)에 걸리지 않고, 8.1절 트리거는 판본 팩으로의 변경만 받는다. 벡터는 다르다. 지금 이동은 `vec0`의 partition key인 `pack_id`를 바꾸려고 벡터 행을 지우고 다시 넣는다. 판본 소유 벡터의 삭제와 예약 id 삽입은 벡터 쓰기 함수가 거부하므로, 이동은 전용 벡터 함수(가칭 `move_protected_vectors`)를 쓴다. 이 함수는 같은 트랜잭션에서 각 id의 판본 팩이 이미 대상 팩인지 확인하고, 같은 임베딩과 문서로 대상 팩 partition에 다시 넣는다. 다른 값의 재삽입은 거부한다.
 - `_retag`: 판본 구성 행에는 `source` 키가 없으므로(W-12) `_retag`가 바꾸는 키는 `pack_id`뿐이다. 판본 구성 행에 `source` 키가 있으면 그것은 무결성 위반이다. 보호 트리거가 그 변경을 거부하고 배치가 되돌아간다.
 - 확정 직전 검증(#807 N3): 배치가 옮긴 논리 대상마다 아래 불일치를 센다. 하나라도 0이 아니면 배치를 되돌리고 `version_move_pack_mismatch`로 멈춘다.
-  - 논리 대상 노드와 `logical_targets`의 `pack_id`.
+  - 논리 대상 노드의 팩은 `logical_targets.pack_id`와 같아야 한다. 논리 대상의 노드 문서가 있으면 그 문서의 팩도 확인한다.
   - `versions.pack_id`와 `logical_targets.pack_id`.
-  - 개정본 노드, 노드 문서, `content_sources`의 원문, 같은 id 벡터의 `pack_id`와 판본 팩.
+  - 개정본 노드와 노드 문서, `content_sources`에 등록한 원문의 팩은 판본 팩과 같아야 한다.
+  - 원문과 같은 id의 벡터가 있어야 한다. 벡터 문서는 원문과 같아야 한다. 벡터의 파티션과 메타데이터의 `pack_id`가 모두 판본 팩과 같아야 한다.
   - 개정본에서 나가는 엣지의 `pack_id`와 도착 노드의 팩.
   - `state_evidence`의 근거 원문 판본 팩과 상태의 판본 팩.
 - 이 검증이 필요한 이유는 S-15의 팩 일치 트리거가 구성 행이 바뀔 때만 돈다는 점이다. `logical_targets`만 바꾸고 확정하는 경로를 트리거가 잡지 못한다.

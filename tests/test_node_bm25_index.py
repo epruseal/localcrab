@@ -598,15 +598,20 @@ def _inject_missing_docsize(store) -> None:
         conn.execute(f"DELETE FROM {nbm.FTS}_docsize WHERE id=?", (_doc_key(store, "d1"),))
 
 
-def _inject_consistent_removal(store) -> None:
-    """The DOCS row, the node and the stats share are gone; the FTS rows stay."""
-    key = _doc_key(store, "d1")
+def _inject_consistent_removal(store, node_id="d1") -> None:
+    """노드와 문서, 통계에서 한 건을 빼고 FTS 행만 남긴다."""
+    key = _doc_key(store, node_id)
     with store._tx() as conn:
         dl = conn.execute(f"SELECT dl FROM {nbm.DOCS} WHERE doc_key=?", (key,)).fetchone()[0]
         conn.execute(f"DELETE FROM {nbm.DOCS} WHERE doc_key=?", (key,))
         conn.execute(f"UPDATE {nbm.STATS} SET doc_count=doc_count-1, total_len=total_len-? WHERE id=1", (dl,))
-        conn.execute("DELETE FROM doc_nodes WHERE node_id='d1'")
+        conn.execute("DELETE FROM doc_nodes WHERE node_id=?", (node_id,))
         conn.execute(f"DELETE FROM {nbm.PENDING}")
+
+
+def _inject_two_orphans(store) -> None:
+    _inject_consistent_removal(store, "d1")
+    _inject_consistent_removal(store, "d2")
 
 
 @pytest.mark.parametrize(
@@ -615,6 +620,7 @@ def _inject_consistent_removal(store) -> None:
         (_inject_vocabulary_only_id, 1, 0),
         (_inject_missing_docsize, 0, 1),
         (_inject_consistent_removal, 1, 1),
+        (_inject_two_orphans, 2, 2),
     ],
 )
 def test_verify_reports_fts_vocabulary_and_docsize_orphans(tmp_path, inject, vocab_orphans, docsize_mismatch):
