@@ -280,14 +280,15 @@ class QueryResult:
 def _repeats(member: QueryResult, home: QueryResult, bodies: Iterable[str]) -> bool:
     """Tell if the answer shows the text of ``member`` in ``home``, the result that it is folded into (#1323).
 
-    ``bodies`` are the stored bodies that both have: a merge can cut the text of ``home``. When the
+    ``bodies`` are the stored bodies that both have: a merge can cut the text of ``home``. The lines must
+    be whole, because "pressure: 10" is a part of "pressure: 100" and says another thing. When the
     answer cuts the text of ``member``, ``home`` must tell where the rest is. A node that could not be
     read has an empty text, which repeats nothing.
     """
     limit = QUERY_FIELD_CHAR_LIMIT
     if not member.text or not home.text or member.text[:limit] not in home.text[:limit]:
         return False
-    if not any(member.text in whole for whole in (home.text, *bodies)):
+    if not any(f"\n{member.text}\n" in f"\n{whole}\n" for whole in (home.text, *bodies)):
         return False
     readable = home.node_has_rest or (home.provenance is not None and not home.provenance_invalidated and not home.text_transformed)
     return readable or (len(member.text) <= limit and member.source_chars is None)
@@ -2357,7 +2358,8 @@ class HybridQuery:
         That is the source row of the node (``_with_own_source``), or else the ``text`` of the node, or
         else all that the result shows of it (``result_text.whole_text``, #1325). A node with only a title
         gets no key: two nodes with the same title can be different things, and the index text does not
-        tell ``a-1`` from ``a_1``. The rows are read in one statement, and so are the nodes that came
+        tell ``a-1`` from ``a_1``. Neither does a session record without a text. Its place shows the text of
+        the session (#1217), and two sessions with one title have different texts. The rows are read in one statement, and so are the nodes that came
         without properties.
         """
         alone = {
@@ -2379,7 +2381,10 @@ class HybridQuery:
                     node_id, replace(parts, space=spaces_of[node_id]), {"pack_id": scope_pack_id(item)}, dict, source_rows,
                     proof_packs, spaces=None if revision else spaces, revision=revision)
                 text = own.bodies[0][0] if own.bodies else node.get("text")
-                bodies[node_id] = text if isinstance(text, str) and text.strip() else _result_text.whole_text(node_id, node)
+                if isinstance(text, str) and text.strip():
+                    bodies[node_id] = text
+                elif (parts.node_type or node.get("node_type")) != "LogEntry":
+                    bodies[node_id] = _result_text.whole_text(node_id, node)
         except Exception as exc:
             logger.debug("Read for the fold failed: %s", type(exc).__name__)
         for node_id, body in bodies.items():

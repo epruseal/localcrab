@@ -826,12 +826,7 @@ def rank(
     words = phrases(query)
     if not words:
         return _EMPTY
-    sure = sure_names(query)
-    # Each name with the words that say it. A document with only "MP3플레이어" says "MP3" too (#1335).
-    names: dict[str, list[Word]] = {}
-    for word in dict.fromkeys(words):
-        for name in [own.lower()] if (own := _own_name(word)) else [part for part in ascii_words(word.token) if part in sure]:
-            names.setdefault(name, []).append(word)
+    names = {word: name.lower() for word in words if (name := _own_name(word))}
     # The first read pins the snapshot; the cache opens only after it (#667 rule).
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
     cache = open_cache() if open_cache is not None and committed else None
@@ -846,14 +841,18 @@ def rank(
             cache.put(("rows", scope.key), in_scope)
     n_scope = len(in_scope.rowids)
     if n_whole <= 0 or tokens_whole <= 0 or n_scope <= 0 or in_scope.tokens <= 0:
-        return replace(_EMPTY, absent_names=frozenset(names))
+        return replace(_EMPTY, absent_names=frozenset(names.values()))
 
     avgdl_whole = float(tokens_whole) / float(n_whole)
     forms = _Forms(conn, in_scope, n_whole, avgdl_whole, cache)
     rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
     grouped = [rows_of[word] for word in words]
     # A common word has only the rows of its written form, so the number of rows tells about the name (#1302).
-    absent = frozenset(name for name, said in names.items() if not any(rows_of[word][2] for word in said))
+    absent = frozenset(names.values()) - {name for word, name in names.items() if rows_of[word][2]}
+    sure = sure_names(query)
+    # A document with only "MP3플레이어" has the name "MP3" too (#1335). But such rows do not tell how rare the name
+    # is: a question with a particle ("MP3는") does not count them.
+    absent -= {part for word in rows_of.keys() - names.keys() if rows_of[word][2] for part in ascii_words(word.token) if part in sure}
     candidates = np.unique(np.concatenate([where for where, _counts, _n in grouped]))
     if scope.exclude_revisions:
         # #842: the version scope has no version (prefix test only). The row map flags
@@ -864,9 +863,13 @@ def rank(
         candidates = candidates[~in_scope.revision[candidates]]
     elif scope.space_cond is not None:
         candidates = candidates[_space_filter(conn, scope, in_scope.rowids[candidates])]
-    holders = {name: np.unique(np.concatenate([rows_of[word][0] for word in said])) for name, said in names.items()}
+    said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
+    for word, name in names.items():
+        where, _counts, n_rows = rows_of[word]
+        said.setdefault(name, []).append((where, n_rows))
+    holders = {name: np.unique(np.concatenate([where for where, _n in found])) for name, found in said.items()}
     # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
-    n_holders = {name: max(len(holders[name]), *(rows_of[word][2] for word in said)) for name, said in names.items()}
+    n_holders = {name: max(len(holders[name]), *(n for _where, n in found)) for name, found in said.items()}
     common = frozenset(name for name in sure if n_holders[name] > RARE_NAME_DOCS)
     if not len(candidates):
         return replace(_EMPTY, absent_names=absent, common_names=common)

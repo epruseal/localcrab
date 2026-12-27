@@ -981,7 +981,8 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   않는다. 속성 하나나 날짜, 주장의 상태가 다르면 저마다 자리를 지킨다. 키는 `statement`,
   `description`, `summary`, `content`에 글이 있거나, 낱말이 둘 이상이고 40자가 넘는 글이 다른
   속성에 있을 때만 준다(`source`와 `heading_path`는 세지 않는다). 이름과 짧은 값만 같은 노드는
-  서로 다른 것일 수 있다.
+  서로 다른 것일 수 있다. 본문 없는 세션 기록(LogEntry)에도 주지 않는다. 그 자리에는 세션의 본문이
+  보이는데(#1217) 제목이 같은 두 세션의 본문은 다르기 때문이다.
 - 팩은 보지 않는다(#1303). 두 팩이 같은 법령을 담거나 한 팩이 다른 팩의 포크이면 같은
   글이 팩마다 있다. 접힌 결과는 자기 `metadata.pack_id`를 가지므로 어느 팩들에 있는
   글인지 알 수 있다. 찾은 범위 안의 결과끼리만 접는다. 세션의 판은 한 팩 안에서만 접는다.
@@ -1018,7 +1019,8 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 맞으면 구성원의 항목에 `text` 키가 없다. 읽는 쪽은 대표의 `text`를 읽는다.
 
 - 구성원의 글에서 응답에 보일 앞부분(`QUERY_FIELD_CHAR_LIMIT`)이 대표의 글에서 응답에 보일 앞부분 안에 있다.
-- 구성원의 글 전체가 대표의 글이나 대표의 저장 본문 안에 있다. 구성원에만 있는 줄이 있으면 글을 모두 싣는다.
+- 구성원의 글 전체가 대표의 글이나 대표의 저장 본문 안에 줄 단위로 있다(`pressure: 10`은 `pressure: 100`에 있는 것이 아니다). 구성원에만 있는
+  줄이 있으면 글을 모두 싣는다.
 - 구성원의 글이 상한에서 잘리면, 대표의 `truncation`이 나머지를 읽는 길(원문 위치자나 `ontology_get_node`)을 준다.
 
 글을 뺀 항목에는 글의 `truncation`과 위치자도 없다. `metadata`, `canonical`, 점수, 판본 블록은 그대로다. 노드를 읽지

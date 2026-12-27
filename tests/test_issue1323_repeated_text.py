@@ -88,6 +88,18 @@ def test_nodes_with_a_difference_keep_their_places(dep, monkeypatch, way):  # no
     assert {r["node_id"] for r in results} == set(nodes) and not any(_members(r) for r in results)
 
 
+@pytest.mark.parametrize("way", WAYS)
+def test_session_records_with_one_title_keep_their_texts(dep, monkeypatch, way):  # noqa: F811
+    """본문 없는 기록의 자리에는 세션의 본문이 보인다(#1217). 기록을 접으면 다른 세션의 본문이 사라진다."""
+    title = f"{NAME} 압력이 낮을 때 무엇을 먼저 볼지 정하려고 담당자 둘이 나눈 이야기"
+    texts = {"s1": "거름망을 씻기로 정했다", "s2": "회전 날개를 바꾸기로 정했다"}
+    for key, text in texts.items():
+        _add(dep, key, {"title": title, "ended": "2026-01-01"}, space="evidence", kind="LogEntry")
+        _node(dep, f"{key}#text", {"text": text, "source_id": key})
+    found = {r["node_id"]: r["text"] for r in _both(dep, way, monkeypatch) if r["node_id"][:2] in texts}
+    assert {key.split("#")[0]: text.split("\n")[0] for key, text in found.items()} == texts
+
+
 def test_a_failed_read_folds_nothing(dep, monkeypatch):  # noqa: F811
     for node_id in ("c1", "c2"):
         _add(dep, node_id, {"name": NAME, "description": BODY})
@@ -144,7 +156,7 @@ def test_a_member_does_not_repeat_the_text(dep, body, node):  # noqa: F811
         _row(dep, "r2", body, SECOND)
     [found] = _ask(dep, pack_ids=[PACK, SECOND], auto_pack=False)
     [member] = found["metadata"]["folded_duplicates"]["members"]
-    assert found["text"] == body[:QUERY_FIELD_CHAR_LIMIT] and "text" not in member and "truncation" not in member
+    assert found["text"].startswith(body[:QUERY_FIELD_CHAR_LIMIT]) and "text" not in member and "truncation" not in member
     assert {member["metadata"]["pack_id"], found["metadata"]["pack_id"]} == {PACK, SECOND}
     assert member["score"] <= found["score"] and "canonical" in member and body[:50] not in json.dumps(member["canonical"], ensure_ascii=False)
     if len(body) > QUERY_FIELD_CHAR_LIMIT:
@@ -194,6 +206,10 @@ def _result(text: str | None, **kw: Any) -> QueryResult:
     (_result(BODY), _result(f"{BODY}\npage: 1"), (), True),
     (_result(f"{BODY}\npage: 1"), _result(BODY), (), False),
     (_result(BODY), _result("다른 글"), (BODY,), False),
+    # 앞부분이 같은 다른 값이다.
+    (_result(f"{BODY}\npressure: 10"), _result(f"{BODY}\npressure: 100"), (), False),
+    (_result("10"), _result("110"), (), False),
+    (_result(f"{BODY}\npressure: 10"), _result(f"{BODY}\npressure: 10\nstate: on"), (), True),
     (_result(""), _result(BODY), (), False),
     (_result(None), _result(BODY), (), False),
     (_result(BODY), _result(None), (), False),

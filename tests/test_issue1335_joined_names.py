@@ -73,7 +73,8 @@ def test_a_node_with_only_the_joined_form_is_found(last, make, question, memory)
     assert not [line for line in outcome.warnings if line.startswith("question: ")]
     hits, _ = hq._bm25_search_with_warnings(question, pack_ids=["a"], spaces=None, limit=5)
     [hit] = [h for h in hits if h["node_id"] == "right"]
-    assert hit[RARE_NAME] and hit[SURE_NAMES] == ("kt4417",) and hits.absent_names == frozenset()
+    assert hit[RARE_NAME] and hit[SURE_NAMES] == ("kt4417",)
+    assert "kt4417" not in (hits.absent_names or ())
     missing = _ask(hq, question.replace("KT4417", "KT4418"))
     assert [line for line in missing.warnings if "KT4418" in line], "정말 없는 이름은 전처럼 알린다"
 
@@ -91,6 +92,7 @@ def _told(hits: Any) -> Any:
 
 @pytest.mark.parametrize("end", ["인데", "이야", "인가요", "이라던데", "이에요", "급", "용", "고장", "이면"])
 def test_any_end_finds_what_a_particle_finds(make, end):  # noqa: F811
+    """재정렬의 낱말 점수는 노드 검색이 센 수만 쓰므로(``_word_counts``, #1305) 여기서 더한 낱말은 그 수를 바꾸지 않는다."""
     hq = make({}, {**OTHER, "right": MARKED, "joined": "벨트를 KT4417로 멈춘다"})
     want = _told(_source_hits(hq, "KT4417은"))
     assert {node for node, *_ in want[0]} == {"right", "joined"} and all(row[2:] == (True, ("kt4417",)) for row in want[0])
@@ -115,16 +117,23 @@ def test_a_name_written_together_with_hangul_is_still_found(make, question):  # 
     """붙여 쓴 이름만 적힌 원문도 그 식별자를 담은 원문이다. 없다고 세면 거짓 경고가 나온다(#1302)."""
     hq = make({}, {**OTHER, "right": "MP3플레이어를 끈다"})
     hits = _source_hits(hq, question)
-    assert [(h["node_id"], h[RARE_NAME], h[SURE_NAMES]) for h in hits] == [("right", True, ("mp3",))]
-    assert hits.absent_names == frozenset()
+    assert [h["node_id"] for h in hits] == ["right"] and hits.absent_names == frozenset()
     _add(hq, {}, {"apart": "MP3 파일을 옮긴다"})
-    assert {h["node_id"] for h in _source_hits(hq, question)} == {"right", "apart"}
+    assert {h["node_id"]: h.get(SURE_NAMES) for h in _source_hits(hq, question)} == {"right": None, "apart": ("mp3",)}
+    assert _source_hits(make({}, OTHER), question).absent_names == {"mp3"}
 
 
-def test_the_words_joined_to_hangul_count_for_a_common_name(make):  # noqa: F811
-    many = {f"many{i}": f"MP3플레이어 점검 일지 {i}" for i in range(11)}
-    hits = _source_hits(make({}, {**OTHER, **many}), "MP3플레이어")
-    assert hits.common_names == {"mp3"} and not any(SURE_NAMES in h or RARE_NAME in h for h in hits)
+def test_a_name_that_is_not_sure_is_still_told_as_absent(make):  # noqa: F811
+    assert _source_hits(make({}, {**OTHER, "right": "LG전자 서비스"}), "LG전자 LG").absent_names == {"lg"}
+
+
+def test_the_joined_word_does_not_make_the_name_common(make):  # noqa: F811
+    """``KT4417용``이 든 원문은 많고 ``KT4417``이 든 원문은 하나다. 조사가 붙은 질문처럼 그 하나가 드문 이름의 글이다."""
+    hq = make({}, {**OTHER, "right": "KT4417 점검", **{f"part{i}": f"KT4417용 부품 {i}" for i in range(12)}})
+    for question in ("KT4417은", "KT4417용"):
+        hits = _source_hits(hq, question, 20)
+        assert {h["node_id"]: h[SURE_NAMES] for h in hits if SURE_NAMES in h} == {"right": ("kt4417",)}
+        assert hits.common_names == frozenset() == hits.absent_names
 
 
 @pytest.mark.parametrize(("question", "added"), [
