@@ -523,12 +523,20 @@ def test_the_stored_edges_do_not_change(load):  # noqa: F811
 
 
 @pytest.mark.parametrize("entry", ["mcp", "rest", "cli"])
-def test_version_warnings_cover_the_batch_and_repeat(versioned, entry):
+@pytest.mark.parametrize("start, relation, end", [("concept", "influences", "concept"), ("lever", "raises", "outcome")])
+def test_version_warnings_cover_the_batch_and_repeat(versioned, entry, start, relation, end):
     from tests._version_entry import ADAPTERS
 
+    def node(key, space, *edges):
+        item = _concept(key, *edges, space=space, node_type=TYPES[space])
+        for part in ("target", "content"):
+            item[part]["properties"]["name"] = key
+        return item
+
     env = versioned
-    env.record(batch(_concept("stored")))
-    data = batch(_concept("a", _influences("later"), _influences("stored")), _concept("later"))
+    env.record(batch(node("stored", end)))
+    edges = [{"relation": relation, "to_id": key, "properties": {}} for key in ("later", "stored")]
+    data = batch(node("a", start, *edges), node("later", end))
     before = env.counts()
     preview = ADAPTERS[entry](env, {**data, "dry_run": True})
     assert env.counts() == before
@@ -538,8 +546,8 @@ def test_version_warnings_cover_the_batch_and_repeat(versioned, entry):
     repeated = ADAPTERS[entry](env, data)
     assert repeated["seq"] is None and env.counts() == after
     source = first["items"][0]["content_id"]
-    edge = causal.edge_text(source, "influences", "later")
-    message = causal.warning("concept", "influences", "concept", ["method", "evidence_ids"])
+    edge = causal.edge_text(source, relation, "later")
+    message = causal.warning(start, relation, end, ["method", "evidence_ids"])
     assert preview["warnings"] == first["warnings"] == repeated["warnings"] == [f"{edge}: {message} (2 edges)"]
     assert "warnings" not in env.direct(data, channel="loader")
     assert "warnings" not in env.direct(batch({**data["items"][0], "content": {"content_id": source}}), channel=entry)

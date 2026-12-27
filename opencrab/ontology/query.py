@@ -2199,8 +2199,10 @@ class HybridQuery:
         # The best of all that the model read, so a small ``limit`` changes nothing.
         if self._min_relevance is not None and relevance and max(relevance) < self._min_relevance:
             warnings.append(_LOW_RELEVANCE)
-        # A result without a text can hide a number, for example when the graph gave no answer.
-        if self._reference_warning and limit >= _article_refs.MIN_WINDOW and results and all(r.text for r in results):
+        # An unreadable node can hide a number. _stored_texts checks even the properties we omit from the text.
+        if self._reference_warning and limit >= _article_refs.MIN_WINDOW and results and all(
+            r.text or (r.node_id and read_shown(r.node_id) is not None) for r in results
+        ):
             def stored(items: list[dict[str, Any]], shown: list[QueryResult]) -> Iterator[str]:
                 return self._stored_texts(
                     items, shown, parts_by_node, read_shown,

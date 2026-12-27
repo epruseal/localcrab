@@ -656,7 +656,7 @@ opencrab status
 
 첫째 거부를 200으로 받던 호출자는 그 쓰기가 저장되지 않았으므로 다시 보낸다. 소유자를 읽을 수 없는 거부의 `detail`을 문자열로 읽던 호출자는 `detail.error`를 읽는다. `Retry-After`가 있는 503은 그 시간 뒤에 같은 요청을 다시 보내면 된다.
 
-`POST /api/impact`의 응답은 아래 `ontology_impact`와 같이 바뀐다. 계산하는 동안 읽을 수 있는 팩이 계속 줄면 503이고 `detail.error`가 `read_scope_changed`다.
+`POST /api/impact`의 응답은 아래 `ontology_impact`와 같이 바뀐다. 계산하는 동안 읽을 수 있는 팩이 계속 줄면 503이고 `detail.error`가 `read_scope_changed`다. `GET /api/nodes`와 `GET /api/edges`도 같다(#1316).
 
 `POST /api/query`는 실행한 검색이 모두 실패하면 503이고 `detail.error`가 `search_failed`다(#1128). 예전에는 200과 빈 결과였다. 일부만 실패하면 200이고 `warnings`에 실패한 단계의 줄이 있다.
 
@@ -702,14 +702,14 @@ opencrab status
 - 문법에 `claim`에서 `concept`으로 가는 `describes`, `community`에서 `resource`로 가는 `clusters`와 `summarizes`, `lever`에서 `outcome`으로 가는 `affects`가 더 있다(#1114). `ontology_lever_simulate`의 응답에 `affected_outcomes`가 더 있다. `affects`로 이은 결과이고 방향을 모르므로 예측 수치가 없다. `affected_concepts`에는 결과 노드가 들지 않는다.
 - 문법이 1.4.0이 되면서 인과를 뜻하는 관계에 `causal` 표시가 있다(#1091). 이런 엣지에 `method`와 `evidence_ids`가 없으면 쓰기의 답에 `warnings`가, `ontology_list_edges`와 `ontology_lever_simulate`의 항목에 `basis_missing`이 있다. 저장과 건수는 그대로다. 기존 팩은 `packs audit`에서 경고가 는다. 고치려면 파일에 두 속성을 적고, 바뀐 엣지를 교체하는 적재를 한다. `opencrab extract`가 `method`를 적으므로, 앞 판의 `extract`가 저장한 인과 엣지를 같은 글에서 다시 뽑으면 그 엣지는 식별 충돌로 거부되고 종료 코드가 0이 아니다(#1179). 저장된 엣지는 그대로다. 규칙은 [팩 계약 문서](pack-contract-layer.md#인과-관계의-방법과-근거-1091)에 있다.
 - 검색 결과의 `metadata`와 `ontology_get_source_range`의 응답에 `provenance`가 있을 수 있다(#1092). 옛 이름의 값은 그대로 있다.
-- `ontology_get_node`의 응답에 `source`가 있을 수 있다(#1296). 같은 id의 원문의 앞부분과 `ontology_get_source_range`에 넘길 `source_locator`다. 노드가 없고 원문만 있는 id는 `found: false`에 `source`가 함께 온다(#1312). 원문을 읽지 못했으면 `warnings`가 있다. 부르는 도중에 팩이 거듭 읽기 범위에서 빠지면 `read_scope_changed` 오류다([모양](mcp-tool-catalog.md#ontology_query-결과의-글과-팩-범위-1068)).
+- `ontology_get_node`의 응답에 `source`가 있을 수 있다(#1296). 같은 id의 원문의 앞부분과 `ontology_get_source_range`에 넘길 `source_locator`다. 노드가 없고 원문만 있는 id는 `found: false`에 `source`가 함께 온다(#1312). 원문을 읽지 못했으면 `warnings`가 있다. 부르는 도중에 팩이 거듭 읽기 범위에서 빠지면 `read_scope_changed` 오류다([모양](mcp-tool-catalog.md#ontology_query-결과의-글과-팩-범위-1068)). `ontology_list_nodes`와 `ontology_list_edges`도 이 오류를 낸다(#1316).
 - `ontology_query`는 실행한 검색이 모두 실패하면 빈 결과 대신 `{"error": "search_failed", ...}`로 답한다(#1128). 일부만 실패하면 `warnings`에 실패한 단계의 줄이 있다. CLI `query`는 모두 실패하면 종료 코드가 1이고, 일부만 실패하면 표준 오류에 `warning:` 줄을 쓴다. 줄의 뜻은 [ARCHITECTURE 20절](ARCHITECTURE.md#20-검색-단계의-실패-1128)에 있다.
 - 노드가 맞은 질의 결과의 `text`에 지문(16진수 32자 이상)인 속성을 적지 않는다. MCP가 `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다(#1116). 값은 `ontology_get_node`에 있고, 그 id의 노드가 있으면 `canonical`에도 있다.
 - `canonical.document_id`는 읽을 수 있는 노드가 있는 값만 준다(#1150). 전에는 노드에 적힌 `source_id`를 확인 없이 주었다. 노드가 없으면 `null`이고 `unresolved_fields`에 적는다.
 - 제목만 맞은 근거의 `text`가 저장된 본문으로 시작하고, `metadata`에 그 본문의 `provenance`와 `document_id`가 있다(#1149). 본문이 항목 상한보다 길면 제목은 `text`에 없다. 본문만 맞은 근거에도 같은 id의 노드에 적힌 출처가 있다.
 - `provenance.source_ref`에 `doi:`, `pmid:`, `pmcid:`로 시작하는 값이 있을 수 있다(#1156).
 - 이 팩에 이미 있는 노드를 다른 내용으로 쓴 요청의 거부 문장이 바뀌었다(#1170). `<노드 id>: this pack already has this node; ...`로 시작하고 다른 속성의 이름과, 공간이나 유형이 다르면 저장된 것을 적는다. MCP, REST, `pack_ingest`, 승격이 같은 문장을 쓴다. `node identity conflict`나 `node id already names a different node`를 찾던 코드는 `reject_codes`의 `node_identity_conflict`나 이 문장을 본다. 다른 팩의 노드와 `pack_id`가 없는 노드의 문장은 그대로다.
-- 판본 쓰기의 응답에 `warnings`가 있을 수 있다(#1170). 저장된 논리 대상의 속성이 보낸 `target.properties`와 다를 때다.
+- 판본 쓰기의 응답에 `warnings`가 있을 수 있다. 저장된 논리 대상의 속성이 보낸 `target.properties`와 다르거나(#1170) 인과 엣지에 유효한 방법(`method`)이나 근거(`evidence_ids`)가 없을 때다(#1186).
 - 공간을 지정한 질의의 `warnings`에 백필을 기다리라는 두 줄이 없다(#1191). 원문을 적재할 때 공간을 적지 않으면 `evidence`로 저장한다. 공간이 없는 행은 전처럼 공간을 지정한 질의에 나오지 않는다. 공간 이름이 틀렸다는 줄은 그대로다.
 - `pack_fork`의 `unverified_refs`가 세는 것이 바뀌었다(#1171). 복사한 노드와 엣지의 속성에 남은 원본의 옛 id만 센다. 도구가 적은 `source`, 팩 밖의 참조와 섞인 글은 세지 않고, `parent_id`처럼 다른 이름의 속성과 목록이나 객체의 안은 센다. 속성 이름마다의 수인 `unverified_refs_by_property`가 더 있다. 거부의 오류에는 빠지는 것의 앞 셋과 까닭이 붙는다.
 - 포크한 팩의 앵커 노드에 `forked_from`이 없다(#1171). 이미 저장된 것도 읽기 응답에서 빠진다. 소유자는 `content_pack_list`, `GET /api/packs`와 `packs list`의 `forked_from`을 읽는다. 저장된 행과 색인은 고치지 않으므로 할 일이 없다. 사본에 원본의 이름이 남을 수 있는 자리는 [계약 문서](pack-contract-layer.md#포크가-남기는-것-1171)에 있다.
