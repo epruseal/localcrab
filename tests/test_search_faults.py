@@ -95,13 +95,13 @@ def _hit(node_id: str, score: float) -> dict:
 
 @pytest.mark.parametrize("name,got,expected", [
     ("same hits and order", ([_hit("x", 2.0), _hit("y", 1.0)], []), True),
-    ("latency warning leaves the hits",
-     ([_hit("x", 2.0), _hit("y", 1.0)], ["BM25 latency over budget: the search took longer than 500 ms"]), True),
+    ("다른 경고는 적중을 바꾸지 않는다",
+     ([_hit("x", 2.0), _hit("y", 1.0)], ["other warning"]), True),
     ("no hits", ([], []), False),
     ("no result", None, False),
     ("coverage warning", ([_hit("x", 2.0), _hit("y", 1.0)], ["BM25 coverage pending changes: 1"]), False),
     ("coverage among other warnings",
-     ([_hit("x", 2.0), _hit("y", 1.0)], ["BM25 latency over budget: the search took longer than 500 ms", "BM25 coverage x"]), False),
+     ([_hit("x", 2.0), _hit("y", 1.0)], ["other warning", "BM25 coverage x"]), False),
     ("other order", ([_hit("y", 1.0), _hit("x", 2.0)], []), False),
     ("other score", ([_hit("x", 2.5), _hit("y", 1.0)], []), False),
     ("missing hit", ([_hit("x", 2.0)], []), False),

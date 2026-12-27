@@ -17,10 +17,20 @@ near-duplicates that predate this extraction: the query-side list had
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 HANGUL_RE = re.compile(r"[가-힣]")
+_JAMO_RE = re.compile(r"[가-힣]?[\u1100-\u11ff]+")
+
+
+def join_jamo(text: str) -> str:
+    """자모로 나눠 적은 한글을 완성형으로 합친다(#1173).
+
+    글 전체를 NFC로 바꾸지 않는다. 호환용 한자(U+F900대)와 단위 기호가 다른 글자가 되어, 같은 글자로 적힌 글을 찾지 못한다.
+    """
+    return _JAMO_RE.sub(lambda run: unicodedata.normalize("NFC", run[0]), text)
 
 
 def tokenize(text: str) -> list[str]:

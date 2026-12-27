@@ -1858,7 +1858,7 @@ opencrab packs delete PACK_ID --apply --plan-sha256 HEX --backup-to DIR
 opencrab packs delete PACK_ID --apply --plan-sha256 HEX --use-backup SET   # 이미 만든 세트를 되돌릴 자리로 쓴다
 ```
 
-쓰는 서비스를 멈추고 적용한다. 삭제 자체는 서비스가 열려 있어도 한 트랜잭션이고 읽기에서 바로 사라진다. 그러나 삭제 앞에서 시작한 검색이 메모리의 BM25 색인을 채우는 경합이 남아 있다(#1027).
+쓰는 서비스를 멈추고 적용한다. 삭제 자체는 서비스가 열려 있어도 한 트랜잭션이고 읽기에서 바로 사라진다. 메모리 BM25는 팩 id를 다시 쓴 뒤 시작한 검색에 현재 행만 보인다(#1027). 색인을 갱신하기 전까지는 옛 글의 점수로 현재 글을 찾을 수 있다.
 
 1. 계획의 `deletes`, `other_packs_edges`, `forks`, `blocked`를 읽는다.
 2. 그 계획의 `plan_sha256`과 같은 선택지를 `--apply`에 준다. 지문은 지울 행의 키와 내용, 팩의 등록 행, fork 목록, 판본 행과 막는 상태를 담는다.

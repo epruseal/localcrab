@@ -64,7 +64,7 @@ from opencrab.ontology.claim_status import (
     ClaimStatusConflictError,
 )
 from opencrab.ontology.impact import CHANGE_TYPES, ImpactEngine, check_change_type
-from opencrab.ontology.query import HybridQuery, query_options
+from opencrab.ontology.query import MAX_GRAPH_DEPTH, HybridQuery, query_options
 from opencrab.pack.prepared_write import (
     WritePlan,
     plan_claim_status,
@@ -173,7 +173,7 @@ class QueryRequest(ApiRequest):
         default=0, ge=0,
         description="Position inside the window of the first `limit` results. Keep the same limit for the next page.",
     )
-    graph_depth: int = Field(default=1, ge=1, le=4, description="Neighborhood expansion depth.")
+    graph_depth: int = Field(default=1, ge=1, le=MAX_GRAPH_DEPTH, description="Neighborhood expansion depth.")
     pack_ids: list[str] | None = Field(default=None, description="Restrict search to these content packs.")
     pack_family: StrictStr | None = Field(
         default=None,
