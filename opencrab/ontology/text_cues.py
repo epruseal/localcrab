@@ -285,8 +285,9 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     that the question has.
 
     A name without a particle gets the joined forms too, when the question has
-    Hangul (#1063). An English question keeps the ``tokenize`` output. Else each
-    of its words would cost a search for each particle.
+    Hangul (#1063). In a question without Hangul only a sure name gets them
+    (``sure_names``, #1331): "KT4417 error" finds "KT4417은". Its other words stay
+    as ``tokenize`` gives them. Else each would cost a search for each particle.
 
     ``tokenize`` counts each piece of a Hangul word as a word, so one common
     verb would have the weight of four to six words (#1154). Here the pieces are
@@ -303,6 +304,7 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     Never use this function for documents: the stored index holds ``tokenize``
     output.
     """
+    sure = sure_names(text)  # A capital can make a name sure.
     text = text.lower()
     tokens: list[str] = []
     forms: dict[str, Form] = {}
@@ -326,7 +328,7 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
                     add(stem, Form(token, JOINED_WEIGHT, True, reading=True))
             for piece in pieces:
                 add(piece, Form(token, 2 * FRAGMENTS_WEIGHT / (len(pieces) + 1), False))
-            if korean and len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
+            if (korean or token in sure) and len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
                 # Documents can hold the name only with a particle ("JSON을").
                 for particle in _COMMON_PARTICLES:
                     add(token + particle, Form(token, JOINED_WEIGHT, True))

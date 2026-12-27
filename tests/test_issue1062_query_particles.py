@@ -95,7 +95,7 @@ def test_the_index_side_does_not_change():
     assert "zx90r" not in " ".join(nbm.node_terms(node, None)).split()
 
 
-@pytest.mark.parametrize("text", ["건축 설계의 변경 이유", "ZX90R manual page 3", "제23조의2 2026년 개정", "혈자리를 찾는다", ""])
+@pytest.mark.parametrize("text", ["건축 설계의 변경 이유", "JSON manual page 3", "제23조의2 2026년 개정", "혈자리를 찾는다", ""])
 def test_queries_without_a_joined_word_count_each_word_once(text):
     """한글 낱말의 다른 꼴은 조각과 조사를 뗀 꼴뿐이다(#1154)."""
     terms, forms = query_terms(text)
