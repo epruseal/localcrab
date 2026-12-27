@@ -58,7 +58,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from functools import cache, partial, wraps
+from itertools import islice
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any, NamedTuple
 from weakref import WeakKeyDictionary
 
@@ -72,7 +74,13 @@ from opencrab.common.ids import time_ordered_id
 from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
 from opencrab.grammar.manifest import SPACES, space_for_node_type
 from opencrab.grammar.validator import GrammarValidationError, validate_edge
-from opencrab.locking import file_lock, lock_data_dir, write_lock_data_dir
+from opencrab.locking import (
+    LOCK_POLL_SECONDS,
+    file_lock,
+    held_write_lock_dir,
+    lock_data_dir,
+    write_lock_data_dir,
+)
 from opencrab.observability import db_errors
 from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.builder import (
@@ -131,6 +139,10 @@ log = logging.getLogger(__name__)
 CHUNK_BATCH = 256
 # 엣지 적재가 그대로인 엣지를 한 번에 가려내는 행 수(#1078).
 EDGE_BATCH = 256
+_FINALIZE_BATCH = 256
+_FINALIZE_SECONDS = 0.5
+_FINALIZE_PAUSE = LOCK_POLL_SECONDS * 1.2
+_FINALIZE_PROGRESS = 2_000
 
 
 class ChunkTransactionUncertainError(RuntimeError):
@@ -263,7 +275,8 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
         yield
         return
     try:
-        with _chunk_transaction(pg_uow, shared, sql):
+        with _chunk_transaction(pg_uow, shared, sql) as outcome:
+            locked_at = outcome.pop("lock_acquired_at", None)
             if pg_uow is not None:
                 # 청크도 소유 확인 뒤 다른 팩이 같은 id에 노드를 쓰지 못하게 한다.
                 from opencrab.stores.pg_graph_store import PGGraphStore
@@ -274,7 +287,7 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
                 shared.validate_pack_writes({pack_name: incarnation})
                 shared._uow.requested_pack = pack_name
                 authorize(sql, principal, pack_name)
-            yield
+            yield locked_at
     except _ChunkTransactionStartError as exc:
         if pg_uow is not None:
             raise _LoaderWriteAbort(exc.original) from exc
@@ -370,13 +383,15 @@ def _read_for_times(sql, read, otherwise):
         return otherwise
 
 
-def _delete_graph_node(graph, sql, pack_row, node_type, node_id) -> bool:
-    """노드와 닿는 엣지를 지우고, 내용이 줄어든 팩마다 시각을 남긴다(#504)."""
+def _delete_graph_node(graph, sql, pack_row, node_type, node_id, *, record_owner=True) -> bool:
+    """노드와 닿는 엣지를 지운다. 묶음 삭제에서는 호출자가 요청 팩의 시각을 남긴다(#504)."""
     others = _read_for_times(sql, lambda: _pack_rows(
         sql, _other_owners(graph, None, {(None, node_id)}, pack_row["pack_id"])), [])
     deleted = graph.delete_node(node_type, node_id)
     if deleted:
-        for row in (pack_row, *others):
+        if record_owner:
+            record_pack_write(sql, pack_row["pack_id"], ingested=False, row=pack_row)
+        for row in others:
             record_pack_write(sql, row["pack_id"], ingested=False, row=row)
     return deleted
 
@@ -5873,6 +5888,14 @@ def _finalize_version_report(graph, pack_name: str, owned_live: dict, version_no
     return version_owned, absent_targets, absent_versions
 
 
+class _FinalizeDelete(NamedTuple):
+    key: Any
+    deleted: bool = False
+    incident: tuple[tuple[str, str, str], ...] = ()
+    cascade: bool = False
+    error: Exception | None = None
+
+
 @_loader_write_boundary
 def incremental_finalize(
     pack_name: str,
@@ -5921,8 +5944,8 @@ def incremental_finalize(
     `PackNotFoundError`/`PackForbiddenError` 로 아무것도 지우지 않고 끝난다. 청크 축
     비공유 모드는 호출당 1회 검사한다. 단일 SQLite 모드는 지원 삭제 저널, 그래프,
     BM25, 원본 FTS와 벡터를 진입에서 확인한다. 활성 UOW와 원시 트랜잭션은 거부한다.
-    직접 삭제 단위마다 시작 세대와 요청 팩을 검증하고 재인가한다. 확인된 rollback 뒤
-    벡터와 원본 배치만 건별로 복구한다. 시작, 미확인 결과, rollback_only와 정리 오류는
+    삭제 단위마다 시작 세대와 요청 팩을 검증하고 재인가한다. rollback을 확인하면 실패한
+    묶음 전체를 건별로 다시 시도한다. 시작 실패, 미확인 결과, rollback_only와 정리 오류는
     실행 전체를 중단한다. 이미 커밋된 단위는 유지한다. 호출 사이 원자성은 보장하지 않는다.
     호출자는 증분 적재에 넘긴 것과 같은 등록부 `SQLStore`를 넘긴다.
 
@@ -5966,9 +5989,25 @@ def incremental_finalize(
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, graph=graph, vec=vec, node_indexes=True)
 
+    can_pause = shared is not None and held_write_lock_dir() is None
+    held_seconds = 0.0
+
+    @contextlib.contextmanager
     def write_unit():
-        return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
-                                  docs=docs, graph=graph, vec=vec, node_indexes=True)
+        nonlocal held_seconds
+        if can_pause and held_seconds >= _FINALIZE_SECONDS:
+            # 잠금을 기다리는 쓰기가 한 번은 다시 시도할 수 있게 한다.
+            sleep(_FINALIZE_PAUSE)
+            held_seconds = 0.0
+        locked_at = None
+        try:
+            with _loader_write_unit(shared, sql, principal, pack_name, incarnation,
+                                    docs=docs, graph=graph, vec=vec, node_indexes=True) as locked_at:
+                yield locked_at
+        finally:
+            # 되돌린 묶음도 잠금을 쥐고 있었다.
+            if locked_at is not None:
+                held_seconds += monotonic() - locked_at
 
     def removed(count):
         # None은 저장소가 지운 수를 알리지 않은 것이다. 지웠을 수 있으므로 남긴다.
@@ -6139,23 +6178,73 @@ def incremental_finalize(
     # 없었다는 뜻이라 실패가 아니다. 이 순서에서 멈추면 doc 행 없는 그래프 노드가 남을 수
     # 있다. 그 노드는 다음 증분의 live_pack_state 가 다시 읽어 같은 입력이면 다시 후보로
     # 잡는다. 저널은 두지 않는다. 후보를 매 실행 입력과 라이브의 차이로 다시 정하기 때문이다.
-    doc_failed: set[str] = set()
-    for node_id in doc_del_candidates:
-        for space in doc_node_spaces[node_id]:
+    processed = 0
+
+    def delete_in_units(items, delete_batch, *, record=True):
+        """쓰기 단위가 끝난 뒤에만 결과를 넘긴다. 중단 예외는 벡터 삭제처럼 그대로 올린다."""
+        nonlocal processed
+
+        def run(batch):
+            results = []
+            with write_unit() as locked_at:
+                for result in delete_batch(batch):
+                    results.append(result)
+                    if locked_at is not None and monotonic() - locked_at >= _FINALIZE_SECONDS:
+                        break
+                if record:
+                    removed(any(row.deleted for row in results))
+            return results
+
+        def singles(keys):
+            for key in keys:
+                try:
+                    row, = run([key])
+                except Exception as exc:
+                    row = _FinalizeDelete(key, error=exc)
+                yield row
+
+        if shared is None:
+            # 다른 배치는 저장소가 한 건씩 커밋하므로 묶거나 재시도하지 않는다.
+            yield from singles(items)
+            return
+
+        pending = iter(items)
+        batch = []
+        while True:
+            batch.extend(islice(pending, _FINALIZE_BATCH - len(batch)))
+            if not batch:
+                return
             try:
-                with write_unit():
-                    ok_del = docs.delete_node_doc(space, node_id)
-                    removed(ok_del)
-            except Exception as exc:
-                doc_failed.add(node_id)
-                delete_failed += 1
-                if shared is not None:
-                    log.warning("doc 고아 삭제 오류(%s) %s/%s reason=doc_delete_failed", pack_name, space, node_id)
-                else:
-                    log.warning("doc 고아 삭제 오류(%s) %s space=%s: %s", pack_name, node_id, space, exc)
-                continue
-            if ok_del:
-                doc_orphan_del += 1
+                results = run(batch)
+            except Exception:
+                # 아직 시도하지 않은 뒷부분도 한 건씩 처리한다.
+                results = singles(batch)
+                batch = []
+            else:
+                del batch[:len(results)]
+            for row in results:
+                yield row
+                processed += 1
+                if processed % _FINALIZE_PROGRESS == 0:
+                    print(f"    …삭제(증분) {processed}", flush=True)
+
+    def delete_docs(batch):
+        for key in batch:
+            yield _FinalizeDelete(key, docs.delete_node_doc(*key))
+
+    doc_failed: set[str] = set()
+    doc_keys = ((space, node_id) for node_id in doc_del_candidates for space in doc_node_spaces[node_id])
+    for result in delete_in_units(doc_keys, delete_docs):
+        if result.error is not None:
+            space, node_id = result.key
+            doc_failed.add(node_id)
+            delete_failed += 1
+            if shared is not None:
+                log.warning("doc 고아 삭제 오류(%s) %s/%s reason=doc_delete_failed", pack_name, space, node_id)
+            else:
+                log.warning("doc 고아 삭제 오류(%s) %s space=%s: %s", pack_name, node_id, space, result.error)
+        elif result.deleted:
+            doc_orphan_del += 1
 
     # ── 벡터 정리: 그래프 노드와 청크 원본보다 먼저 지운다(#640) ─────────────
     # 예전에는 이 두 호출이 그래프 노드와 청크 원본 삭제 뒤에 있었다. 그래서 그 사이에서
@@ -6267,37 +6356,35 @@ def incremental_finalize(
     # doc 삭제는 여기서 하지 않는다. 위 doc 축 정리(doc_del_candidates)가 이 node_id 의
     # 모든 space 를 한 번에 지운다. 예전엔 여기서 live_nodes 의 space_id 하나만 지워서
     # 다른 space 의 행을 놓쳤다(F4-d, 2026-08-11 설계 지적).
+    def delete_nodes(batch):
+        for node_id in batch:
+            incident = ()
+            if shared is not None:
+                incident = tuple(tuple(row) for row in shared.connection().execute(
+                    "SELECT from_id, relation, to_id FROM main.graph_edges WHERE from_id=? OR to_id=?",
+                    (node_id, node_id)))
+            deleted = _delete_graph_node(graph, sql, pack_row, live_nodes[node_id][0], node_id,
+                                         record_owner=shared is None)
+            yield _FinalizeDelete(node_id, deleted, incident)
+
     cascaded_edges = set()
     deleted_nodes = set()
-    node_deferred = node_vec_deferred = 0
-    for node_id in node_del_candidates:
-        if node_id in doc_failed:
-            node_deferred += 1
-            continue
-        if keep_owners or node_id in vec_failed:
-            node_vec_deferred += 1
-            continue
-        node_type, _space_id, _props = live_nodes[node_id]
-        try:
-            with write_unit():
-                incident = set()
-                if shared is not None:
-                    incident = {tuple(row) for row in shared.connection().execute(
-                        "SELECT from_id, relation, to_id FROM main.graph_edges WHERE from_id=? OR to_id=?",
-                        (node_id, node_id))}
-                deleted = _delete_graph_node(graph, sql, pack_row, node_type, node_id)
-            if deleted and shared is not None:
-                cascaded_edges.update(incident)
-        except Exception as exc:
+    node_deferred = len(node_del_candidates & doc_failed)
+    node_keys = [i for i in node_del_candidates if i not in doc_failed and not (keep_owners or i in vec_failed)]
+    node_vec_deferred = len(node_del_candidates) - node_deferred - len(node_keys)
+    for result in delete_in_units(node_keys, delete_nodes, record=shared is not None):
+        node_id = result.key
+        if result.error is not None:
+            node_type = live_nodes[node_id][0]
             delete_failed += 1
             if shared is not None:
                 log.warning("노드 삭제 오류(%s) %s/%s reason=node_delete_failed", pack_name, node_type, node_id)
             else:
-                log.warning("노드 삭제 오류(%s) %s type=%s: %s", pack_name, node_id, node_type, exc)
-            continue
-        if deleted:
+                log.warning("노드 삭제 오류(%s) %s type=%s: %s", pack_name, node_id, node_type, result.error)
+        elif result.deleted:
             node_del += 1
             deleted_nodes.add(node_id)
+            cascaded_edges.update(result.incident)
     if node_deferred:
         log.warning(
             "그래프 노드 삭제 보류(%s): %d건. doc 행 삭제가 실패한 노드는 그래프에 남기고 "
@@ -6367,30 +6454,41 @@ def incremental_finalize(
                                if f_id not in deleted_nodes and t_id not in deleted_nodes)
     else:
         stale_edges = live_edges - applied_edges
-    # per-edge `_exec_write` 유지(집합화 안 함) — 스테일 엣지는 평시 소량이고,
-    # 아래 rowcount 이중 계상 방지 계약이 행 단위 카운트에 걸려 있다. 대량
-    # 스테일 시 row-value IN 배치가 업그레이드 경로다(한계, 별건 — v6 검수).
-    for (f_id, r, t_id) in stale_edges:
-        try:
-            # Ownership-scoped public mutation.  It also handles a cascade
-            # that already removed the row without double-counting it.
-            with write_unit():
-                deleted_edge = graph.delete_edge(f_id, r, t_id, owner_pack_id=pack_name)
-                removed(deleted_edge)
-                if shared is not None and not deleted_edge:
-                    absent = shared.connection().execute(
-                        "SELECT 1 FROM main.graph_edges WHERE from_id=? AND relation=? AND to_id=?",
-                        (f_id, r, t_id)).fetchone() is None
-                    cascade = absent and (f_id, r, t_id) in cascaded_edges
-                    log.warning("엣지 삭제 반환 False(%s) %s-%s->%s reason=%s", pack_name,
-                                f_id, r, t_id, "confirmed_node_cascade" if cascade else "missing_or_owner_conflict")
-            edge_del += int(deleted_edge)
-        except Exception as exc:
+
+    def delete_edges(batch):
+        absent = cascaded_edges.intersection(batch)
+        if absent:
+            # 같은 쓰기 단위의 공유 연결로 읽어 확인과 삭제 사이에 다른 쓰기가 끼지 못하게 한다.
+            values = ",".join(["(?,?,?)"] * len(absent))
+            present = shared.connection().execute(
+                "SELECT from_id, relation, to_id FROM main.graph_edges "
+                f"WHERE (from_id, relation, to_id) IN (VALUES {values})",
+                [part for key in absent for part in key])
+            absent.difference_update(map(tuple, present))
+        for key in batch:
+            if key in absent:
+                yield _FinalizeDelete(key, cascade=True)
+            else:
+                yield _FinalizeDelete(key, graph.delete_edge(*key, owner_pack_id=pack_name))
+
+    confirmed = 0
+    for result in delete_in_units(stale_edges, delete_edges):
+        f_id, r, t_id = result.key
+        if result.error is not None:
             delete_failed += 1
             if shared is not None:
                 log.warning("엣지 삭제 오류(%s) %s-%s->%s reason=edge_delete_failed", pack_name, f_id, r, t_id)
             else:
-                log.warning("엣지 삭제 오류(%s) %s-%s->%s: %s", pack_name, f_id[:8], r, t_id[:8], exc)
+                log.warning("엣지 삭제 오류(%s) %s-%s->%s: %s", pack_name, f_id[:8], r, t_id[:8], result.error)
+        elif result.cascade:
+            confirmed += 1
+        elif result.deleted:
+            edge_del += 1
+        elif shared is not None:
+            log.warning("엣지 삭제 반환 False(%s) %s-%s->%s reason=missing_or_owner_conflict",
+                        pack_name, f_id, r, t_id)
+    if confirmed:
+        log.info("노드와 함께 지운 엣지(%s) count=%d reason=confirmed_node_cascade", pack_name, confirmed)
 
     if vec_mode != "absent" and not live.get("vec_ids_confirmed", True):
         # 스냅숏이 벡터 id 를 열거하지 못했다. 남은 고아가 있는지조차 모르므로 수를 내지 않는다.

@@ -25,6 +25,8 @@ else:
 
 logger = logging.getLogger(__name__)
 
+LOCK_POLL_SECONDS = 0.1
+
 _process_locks: dict[str, threading.RLock] = {}
 _process_locks_guard = threading.Lock()
 _held = threading.local()
@@ -65,16 +67,21 @@ def lock_data_dir() -> str:
     return data_dir
 
 
+def held_write_lock_dir() -> str | None:
+    """Return the directory of the last write.lock this thread holds, if any."""
+    for path in reversed(getattr(_held, "locks", {})):
+        if os.path.basename(path) == "write.lock":
+            return os.path.dirname(path)
+    return None
+
+
 def write_lock_data_dir() -> str:
     """The data directory whose ``write.lock`` this thread holds, else ``lock_data_dir()`` (#947).
 
     Some callers name the directory of the lock. The directory that a write is checked
     against must be the one whose lock excludes the other writers.
     """
-    for path in reversed(getattr(_held, "locks", {})):
-        if os.path.basename(path) == "write.lock":
-            return os.path.dirname(path)
-    return lock_data_dir()
+    return held_write_lock_dir() or lock_data_dir()
 
 
 @contextmanager
@@ -485,7 +492,7 @@ def _acquire(
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise TimeoutError("timed out waiting for file lock") from exc
-                sleep(min(0.1, remaining))
+                sleep(min(LOCK_POLL_SECONDS, remaining))
 
     # msvcrt has no reader/writer lock.  A shared request is therefore an
     # exclusive lock on Windows; callers must use a timeout so a second MCP
@@ -508,9 +515,8 @@ def _acquire(
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise TimeoutError("timed out waiting for Windows file lock") from exc
-            # Same clamp as the POSIX branch: a flat sleep(0.1) would make a
-            # timeout smaller than the poll interval overshoot by up to 100ms.
-            sleep(min(0.1, remaining))
+            # Keep the last wait within the timeout, as on POSIX.
+            sleep(min(LOCK_POLL_SECONDS, remaining))
 
 
 def _release(fh: BinaryIO) -> None:
