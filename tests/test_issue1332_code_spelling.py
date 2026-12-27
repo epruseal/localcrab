@@ -1,0 +1,297 @@
+"""#1332: 코드를 질문과 다른 꼴로 적은 글도 질문의 꼴로 적은 것처럼 찾고 센다.
+
+저장소는 실제이고 임베딩만 가짜다. 자료는 지어낸 것이다.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+import pytest
+
+from opencrab.common.pack_anchor import CREATOR, FORK_CREATOR, FORK_SOURCE
+from opencrab.ontology import bm25
+from opencrab.ontology.code_spell import as_asked, codes, split_names
+from opencrab.ontology.reranker import _cross_scores
+from opencrab.ontology.text_cues import (
+    RARE_NAME,
+    SURE_NAMES,
+    Word,
+    code_phrases,
+    names_before_endings,
+    names_before_words,
+    query_terms,
+    question_words,
+    sure_names,
+)
+from opencrab.stores import _node_bm25_prune as prune
+from opencrab.stores import _source_fts_rank as source_rank
+from opencrab.stores._source_fts_rank import phrases
+from tests import test_issue1322_sure_names as sure_tests
+from tests.test_issue1322_sure_names import _add, _ask
+from tests.test_issue1322_sure_names import make as make  # noqa: F401 -- fixture
+from tests.test_issue1379_question_endings import store as store  # noqa: F401 -- fixture
+
+pytestmark = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0), reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
+
+OTHER = {f"other{i:03d}": f"고양이 사료 {i}번 봉투를 햇볕에 말린다" for i in range(40)}
+NEAR = {"next": "KT-4418 표시는 전원이 꺼진 것이다", "apart": "KT 부품 상자에 4417 개를 센다"}
+
+
+# ───────────────────── 코드로 읽는 것 ─────────────────────
+
+
+@pytest.mark.parametrize(("question", "forms"), [
+    ("KT4417 뜻", {("kt", "4417")}), ("KT-4417은", {("kt4417",)}), ("KT 4417", {("kt4417",)}), ("kt_4417", {("kt4417",)}),
+    ("신형 KT4417급", {("kt", "4417")}),
+    ("YZXR1", {("yzx", "r1"), ("yzxr", "1"), ("yz", "xr1"), ("yz", "xr", "1"), ("yzx", "r", "1")}),
+    ("YZ-X12", {("yzx12",), ("yzx", "12"), ("yz", "x", "12")}),
+    ("AB-12-34", {("ab12", "34")}),                     # 숫자와 숫자 사이는 늘 나눈다.
+    ("QX2.1", {("qx", "2", "1")}),                      # 점도 늘 나눈다.
+    ("DR-Z 400", {("dr", "z400"), ("drz", "400"), ("drz400",)}),
+])
+def test_the_forms_of_a_code(question, forms):
+    [code] = codes(question)
+    assert set(code.source_forms) == forms
+    assert set(code.node_forms) | {code.node_words} == {*forms, code.source_words, *(("_".join(form),) for form in (*forms, code.source_words))}
+
+
+@pytest.mark.parametrize("question", [
+    "", "이송 벨트가 멈추면", "lantern_sync error", "lanternSync", "API HTTP error", "2024년 12월 3일", "2024-12-03", "220V 5G 10kW용", "30분이면",
+    "3.5", "M4", "A-3동", "A4면", "LG전자", "7Zip", "신형KT4417", "KT-4417 KT4417", "KT 4417은 kt-4417이다", "a1b2c3d4", "ABCDEFGHIJKLMNOPQRSTUVW123",
+])
+def test_no_code(question):
+    """한 코드를 두 꼴로 적은 질문은 두 꼴을 이미 찾는다. 단위가 붙은 숫자와 너무 짧은 것은 코드가 아니다."""
+    assert codes(question) == () and code_phrases(question) == {} and as_asked(question, "KT-4417 A 3") == "KT-4417 A 3"
+
+
+def test_many_forms_leave_out_the_place_inside_the_letters():
+    assert len(codes("ABCD1-EFGH2-IJKL3")[0].source_forms) == 2 ** 5 - 1
+
+
+@pytest.mark.parametrize(("question", "names"), [
+    ("KT-4417", {"kt4417"}), ("kt-4417인데", {"kt4417"}), ("KT 4417로", {"kt4417"}), ("DR-Z 400", {"drz400"}), ("KT_4417", {"kt4417"}),
+    ("kt 4417", set()), ("Kt 4417", set()), ("KT4417", set()),    # 붙여 쓴 것은 전부터 확실한 이름이다.
+    ("ABS 2007", set()), ("ABS-2007", set()), ("ABS-12007", {"abs12007"}), ("QX2.1", set()),
+])
+def test_a_split_code_can_be_a_sure_name(question, names):
+    assert split_names(question) == names <= sure_names(question)
+
+
+def test_a_text_reads_in_the_form_of_the_question():
+    text = "yzx-r1은 kt 4417, KT\u20134417급 kt_4417이다. KT-44170 XKT-4417 KT4417a KT.4417 KT, 4417 KT--4417"
+    assert as_asked("KT4417 YZXR1", text) == "YZXR1은 KT4417, KT4417급 KT4417이다. KT-44170 XKT-4417 KT4417a KT.4417 KT, 4417 KT--4417"
+    assert as_asked(r"QX-2.1", "qx2.1 QX 2 1 QX21") == "QX-2.1 QX-2.1 QX21"
+
+
+# ───────────────────── 뒤에 붙은 한글 ─────────────────────
+
+
+@pytest.mark.parametrize(("question", "endings", "words"), [
+    ("KT-4417인데", {"4417인데": "4417"}, {}), ("KT-4417급", {}, {"4417급": "4417"}), ("KT4417급", {}, {"KT4417급": "KT4417"}),
+    ("B-101호", {}, {"101호": "101"}), ("KT 4417급", {}, {"4417급": "4417"}), ("KT 4417이면", {"4417이면": "4417"}, {}),
+    ("HTTP 30분이면", {}, {}), ("A-3동", {}, {}), ("A-3인데", {}, {}), ("KT-4417은", {}, {}), ("lanternSync모듈", {}, {}),
+])
+def test_the_end_of_a_code_before_hangul(question, endings, words):
+    assert names_before_endings(question) == endings and names_before_words(question) == {**endings, **words}
+
+
+@pytest.mark.parametrize(("question", "want"), [
+    ("KT 4417로", [Word("KT", ("KT",)), Word("4417로", ("4417",))]),
+    ("KT-4417급", [Word("KT", ("KT",)), Word("4417급", ("4417급",)), Word("4417", ("4417",))]),
+    ("A-3동", question_words("A-3동")), ("KT-4417", [Word("KT", ("KT",)), Word("4417", ("4417",))]),
+])
+def test_the_words_of_the_source_search(question, want):
+    assert phrases(question) == want
+
+
+def test_the_node_search_looks_for_the_last_word_with_particles():
+    terms, forms = query_terms("What is KT-4417?")
+    assert [t for t in terms if t not in forms] == ["what", "is", "kt", "4417"] and forms["4417은"].name == "4417"
+    assert not {"4417만", "4417도", "4417과", "kt은"} & forms.keys()  # "4417도"는 온도일 수 있다.
+
+
+# ───────────────────── 두 검색의 답 ─────────────────────
+
+WRITTEN = ["KT-4417 표시는", "KT4417 표시는", "KT 4417을 보면", "KT4417은", "KT_4417 표시는", "KT-4417입니다"]
+ASKED = ["KT4417 뜻", "KT4417", "KT-4417 뜻", "KT 4417로 멈춤", "KT-4417인데", "KT-4417급", "KT4417급", "KT4417인데", "KT-4417 error"]
+
+
+def _lines(outcome: Any) -> list[str]:
+    return [line for line in outcome.warnings if line.startswith("question: ")]
+
+
+@pytest.mark.parametrize("where", ["source", "node"])
+@pytest.mark.parametrize("written", WRITTEN)
+def test_every_form_finds_every_form(store, monkeypatch, where, written):  # noqa: F811
+    rows = {**OTHER, **NEAR, "right": f"{written} 이송 벨트의 장력이 풀린 것이다"}
+    of_sources, of_nodes, ask = store({}, rows) if where == "source" else store(rows, {})
+    search = of_sources if where == "source" else of_nodes
+    for question in ASKED:
+        hits = {h["node_id"]: h for h in search(question)}
+        assert hits["right"][SURE_NAMES] == ("kt4417",) and hits["right"][RARE_NAME], question
+        assert search(question).absent_names.isdisjoint({"kt4417"}), question
+        assert all(SURE_NAMES not in hits[near] for near in NEAR if near in hits), question
+        outcome = ask(question)
+        assert outcome.results[0].node_id == "right" and _lines(outcome) == [], question
+
+
+def _told(hits: Any) -> Any:
+    return [[(h["node_id"], h["score"], h.get(RARE_NAME), h.get(SURE_NAMES)) for h in part] for part in (hits, hits.more)], hits.common_names
+
+
+def _nodes(hq: Any, question: str, limit: int = 5, **kw: Any) -> Any:
+    return hq._bm25_search_with_warnings(question, pack_ids=["a"], spaces=kw.pop("spaces", None), limit=limit)[0]
+
+
+@pytest.mark.parametrize("spaces", [None, ["evidence"]])
+def test_the_ways_to_search_the_nodes_agree(make, monkeypatch, caplog, spaces):  # noqa: F811
+    """가지치기, 전체 계산, 메모리 색인의 답이 같다. 찾는 범위 밖의 글은 답에 없고, 다른 공간의 글은 문서 빈도에 든다."""
+    rows = {f"r{i}": f"{written} 벨트 {'참고 ' * i}" for i, written in enumerate(WRITTEN)}
+    hq = make({**OTHER, **NEAR, **rows, "mixed": "KT 부품 KT4417 상자", "z": "ZX90R과 YZX-R1"})
+    _add(hq, {"away": "KT 4417 다른 공간"}, space="resource")
+    _add(hq, {f"secret{i}": f"KT 4417 다른 팩 {i}" for i in range(20)}, pack="secret")
+    questions = [*ASKED, "KT 부품 KT4417", "kt 4417 벨트", "ZX-90R yzxr1", "KT4417 ZX90R YZXR1", "벨트 참고"]
+    pruned: list[int] = []
+    select = prune.select
+    monkeypatch.setattr(prune, "select", lambda *a, **kw: pruned.append(1) or select(*a, **kw))
+    for limit in (1, 3, 50):
+        for question in questions:
+            with monkeypatch.context() as patch:
+                patch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
+                cut = _told(_nodes(hq, question, limit, spaces=spaces))
+            with monkeypatch.context() as patch:
+                patch.setenv("OPENCRAB_BM25_PRUNE", "0")
+                whole = _told(_nodes(hq, question, limit, spaces=spaces))
+            with monkeypatch.context() as patch:
+                patch.setattr(hq, "_node_index_store", lambda: None)
+                memory = _told(_nodes(hq, question, limit, spaces=spaces))
+            assert cut == whole == memory, (question, limit)
+            found = {node for part in cut[0] for node, *_ in part}
+            assert not any(node.startswith("secret") for node in found) and ("away" in found) <= (spaces is None)
+    assert len(pruned) == 3 * len(questions) and "fell back" not in caplog.text
+
+
+def test_another_form_takes_no_score_from_a_document(make):  # noqa: F811
+    """글을 질문의 꼴로 읽으면 "KT"가 없어지지만, 그 글은 본디의 점수를 잃지 않는다."""
+    hq = make({**OTHER, "right": "KT-4417"})
+    [before] = [h["score"] for h in _nodes(hq, "KT 부품")]
+    [after] = [h["score"] for h in _nodes(hq, "KT 부품 KT4417")]
+    assert after >= before > 0
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_a_document_counts_in_any_form(make, memory):  # noqa: F811
+    """문서 빈도는 어느 꼴이든 그 코드가 든 글의 수다. 열한 글이면 드문 이름이 아니다."""
+    forms = ["KT-4417", "KT4417", "KT 4417"]
+    rows = {f"r{i}": f"{forms[i % 3]} 벨트 {i}" for i in range(10)}
+    hq = make({**OTHER, **rows}, {**OTHER, **rows}, memory=memory)
+    for question in ("KT4417", "KT-4417"):
+        assert all(h[SURE_NAMES] == ("kt4417",) for hits in (_nodes(hq, question, 20), hq._fts_search(question, None, 20, pack_ids=["a"])) for h in hits)
+    _add(hq, {"last": "KT 4417 끝"}, {"last": "KT 4417 끝"})
+    if not memory:
+        assert hq._doc_store.node_bm25_sync_pending() == 0
+    for question in ("KT4417", "KT-4417"):
+        if not memory:
+            assert _nodes(hq, question, 20).common_names == {"kt4417"}
+        assert hq._fts_search(question, None, 20, pack_ids=["a"]).common_names == {"kt4417"}
+
+
+def test_a_pack_outside_the_scope_changes_nothing(make):  # noqa: F811
+    rows = {**OTHER, "right": "KT-4417 벨트"}
+    alone, beside = make(rows, rows), make(rows, rows)
+    secret = {f"secret{i}": text for i in range(12) for text in [f"KT4417 KT 4417 KT4499 {i}"]}
+    _add(beside, secret, secret, pack="secret")
+    for question in ("KT4417 벨트", "KT 4417", "KT4499", "KT-4499", "KT4499급"):
+        for search in (_nodes, lambda hq, q: hq._fts_search(q, None, 5, pack_ids=["a"])):
+            one, two = search(alone, question), search(beside, question)
+            assert _told(one) == _told(two) and one.absent_names == two.absent_names
+        assert _lines(_ask(alone, question)) == _lines(_ask(beside, question))
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_too_many_documents_are_left_as_they_are(make, monkeypatch, memory):  # noqa: F811
+    hq = make({**OTHER, "one": "KT-4417 벨트", "two": "KT 4417 상자"}, memory=memory)
+    monkeypatch.setattr(bm25, "MOST_RESPELLED", 2)
+    assert {h["node_id"] for h in _nodes(hq, "KT4417")} == {"one", "two"}
+    monkeypatch.setattr(bm25, "MOST_RESPELLED", 1)
+    hits = _nodes(hq, "KT4417")
+    assert list(hits) == [] and not hits.absent_names, "읽지 않은 글에 있으므로 없다고 하지 않는다"
+    if not memory:
+        assert _nodes(hq, "KT4418").absent_names == {"kt4418"}
+
+
+@pytest.mark.parametrize("where", ["source", "node"])
+def test_a_missing_code_is_told_and_a_found_one_is_not(store, where):  # noqa: F811
+    rows = {**OTHER, "right": "KT-4417 표시", "other": "KT4425 표시"}
+    _, _, ask = store({}, rows) if where == "source" else store(rows, {})
+    for question, told in (("KT4418 뜻", True), ("KT4418인데", True), ("KT4418급", False), ("KT4417 뜻", False), ("KT-4425 뜻", False)):
+        lines = _lines(ask(question))
+        assert len(lines) == told and all("KT4418" in line for line in lines), question
+
+
+def test_a_result_with_another_form_stops_the_warning(make, monkeypatch):  # noqa: F811
+    """두 검색이 세지 못한 글이라도 답에 그 코드가 다른 꼴로 있으면 없다고 하지 않는다."""
+    hq = make({**OTHER, "right": "KT-4417 표시"})
+    for name in ("_bm25_search_with_warnings", "_fts_search"):
+        search = getattr(hq, name)
+        empty = sure_tests.WordHits(absent_names=frozenset({"kt4417", "kt4418"}))
+        monkeypatch.setattr(hq, name, lambda *a, _pair=search.__name__.startswith("_bm25"), _empty=empty, **kw: (_empty, []) if _pair else _empty)
+    assert _lines(_ask(hq, "KT4417 뜻", limit=50)) == []
+    assert len(_lines(_ask(hq, "KT4418 뜻", limit=50))) == 1
+
+
+@pytest.mark.parametrize("question", ["B-101호", "A-3동"])
+def test_a_unit_after_a_code_is_still_found_alone(make, question):  # noqa: F811
+    rows = {**OTHER, "room": f"{question.split('-')[1]}에서 만난다", "whole": f"{question}에서 만난다"}
+    for hq, search in ((make(rows), _nodes), (make({}, rows), lambda hq, q: hq._fts_search(q, None, 5, pack_ids=["a"]))):
+        assert [h["node_id"] for h in search(hq, question)] == ["whole", "room"]
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_the_written_word_with_a_code_is_still_found(make, memory):  # noqa: F811
+    hq = make({**OTHER, "joined": "MP3플레이어를 끈다"}, memory=memory)
+    for question in ("MP3플레이어", "MP3플레이어를"):
+        assert _nodes(hq, question)[0]["node_id"] == "joined"
+
+
+def test_an_old_fork_anchor_with_another_form_stays(make):  # noqa: F811
+    """원본 팩 id를 뺀 글이 코드를 다른 꼴로 담고 있으면 그 닻은 맞은 글이다(#1171)."""
+    hq = make(OTHER)
+    hq._doc_store.upsert_node_doc("evidence", "Evidence", "anchor", {
+        "text": "KT-4417 표시", "pack_id": "a", FORK_SOURCE: "원본", CREATOR: FORK_CREATOR})
+    assert hq._doc_store.node_bm25_sync_pending() == 0
+    assert "anchor" in [r.node_id for r in _ask(hq, "KT4417").results]
+
+
+def test_the_cross_score_reads_the_form_of_the_question():
+    texts = {"same": "KT4417 벨트 장력", "split": "KT-4417 벨트 장력", "next": "KT-4418 벨트 장력"}
+    scores = _cross_scores("KT4417 장력", texts, (0, {}))
+    assert scores["same"] == scores["split"] == 1.0 > scores["next"] > 0
+
+
+# ───────────────────── 코드가 없는 질문 ─────────────────────
+
+
+@pytest.mark.parametrize("question", ["이송 벨트가 멈추면", "lantern_sync error", "250kg이면", "A-3동 LG전자", "제38조제1항 별표 13의", "신형KT4417"])
+def test_a_question_without_a_code_reads_nothing_more(make, monkeypatch, question):  # noqa: F811
+    hq = make({**OTHER, **NEAR}, {**OTHER, **NEAR})
+    def never(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("코드가 없는 질문이 다른 꼴을 찾았다")
+
+    monkeypatch.setattr(source_rank._Forms, "code_rows", never)
+    monkeypatch.setattr(bm25.Respelled, "add", never)
+    monkeypatch.setattr(bm25, "says_phrase", never)
+    conn = hq._doc_store._conn
+    seen: list[str] = []
+    _nodes(hq, question)
+    conn.set_trace_callback(seen.append)
+    try:
+        _nodes(hq, question)
+    finally:
+        conn.set_trace_callback(None)
+    assert seen and not [sql for sql in seen if " OR " in sql and "MATCH" in sql]
+    assert hq._fts_search(question, None, 5, pack_ids=["a"]) is not None
+    monkeypatch.setattr(hq, "_node_index_store", lambda: None)
+    _nodes(hq, question)

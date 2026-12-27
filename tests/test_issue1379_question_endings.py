@@ -82,7 +82,7 @@ def test_each_ending_shows_the_name(name):
 
 
 @pytest.mark.parametrize("question", [
-    "30분이면 되나", "2026년이면", "30이면", "KT-4417인데", "a이면", "MP3플레이어", "LG전자", "25mm인 볼트", "250kg은", "250kg 이면",
+    "30분이면 되나", "2026년이면", "30이면", "a이면", "MP3플레이어", "LG전자", "25mm인 볼트", "250kg은", "250kg 이면",
     "250kg", "신형KT4417이면", "KT4417고장", "café용", "피고인이면", "제3조이면", "A4면에 찍는다", "",
 ])
 def test_another_word_shows_none_and_the_question_stays_the_same(monkeypatch, question):
