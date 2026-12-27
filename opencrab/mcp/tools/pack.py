@@ -319,10 +319,14 @@ def _free_text_ids(
     """The derived ids that can be built and that no unstored node of the request ``needed`` (#1184).
 
     An id that another pack has stays: no node of the request can get it, and the write refuses the text there.
+    When the owner cannot be read, the id is left to the node.
     """
     return [
         slot for slot in _derived_text_ids(source_id, text)
-        if slot is not None and (slot not in needed or _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id))
+        if slot is not None and (
+            slot not in needed
+            or _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id) not in (None, CONFLICT_UNVERIFIABLE)
+        )
     ]
 
 
@@ -378,19 +382,6 @@ def _same_text_node(
     if found is None and unread:
         raise _TextUnreadableError(source_id)
     return found
-
-
-def _text_is_beside(ctx: dict[str, Any], pack_id: str, source_id: str, node_props: dict[str, Any]) -> bool:
-    """Does a derived id already have this text (#1184)?
-
-    A request whose node was refused put it there. The same text without that node then stays there.
-    A read that cannot tell gives False.
-    """
-    try:
-        stored = _same_text_node(ctx, pack_id, source_id, node_props)
-    except _TextUnreadableError:
-        return False
-    return stored is not None and stored[0] != source_id
 
 
 class _PlannedRows:
@@ -476,7 +467,6 @@ def _content_texts(
         return made if planned.get(slot, digest) == digest else None  # 같은 요청의 노드가 먼저 이 id를 쓴다.
 
     view = {**ctx, "graph": seen}
-    keeps_id = keeps_id or _text_is_beside(view, pack_id, source_id, props)
 
     def next_slots() -> list[tuple[str, dict[str, Any]]]:
         """원문 id를 쓰지 못할 때의 자리. 쓰기와 같은 함수로 정한다."""
@@ -1134,8 +1124,7 @@ def _ingest_into_pack(
                     text_rejected = True
                     if reason != CONFLICT_UNVERIFIABLE:
                         final_rejections.append(REJECT_FOREIGN_PACK)
-                elif keeps_id or _text_is_beside(ctx, pack_id, source_id, node_props):
-                    keeps_id = True
+                elif keeps_id:
                     raise NodeIdentityConflict("the text does not take the id")
                 else:
                     embeddings.decide("text", source_id)

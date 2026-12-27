@@ -2033,8 +2033,9 @@ def _fork_pack_inner(
             new_id = mapping[old_id]
             props = remap_props(record["props"], mapping, src_pack=src_pack_id, dst_pack=dst)
             props["id"] = new_id
-            remap_text_source(old_id, new_id, props)
             node_type = seen_node_types[old_id]
+            if node_type == "TextUnit":
+                remap_text_source(old_id, new_id, record["props"].get("source_id"), props)
             receipt = builder.add_node(
                 space=props.get("space"), node_type=node_type, node_id=new_id,
                 properties=props, pack_id=dst, origin="server", fork_copy=True,
@@ -2121,7 +2122,6 @@ def _fork_pack_inner(
                     rec.get("metadata") or {}, mapping,
                     src_pack=src_pack_id, dst_pack=dst, owner_id=owner_id,
                 )
-                remap_text_source(rec["id"], new_id, meta)
                 new_rec = dict(rec)
                 new_rec["id"] = new_id
                 new_rec["metadata"] = meta

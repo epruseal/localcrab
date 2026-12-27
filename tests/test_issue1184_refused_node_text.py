@@ -183,29 +183,41 @@ def test_a_derived_id_of_another_pack_refuses_the_text(dep, nodes):  # noqa: F81
     assert answer["node_errors"][1] == told
 
 
-def test_the_same_text_without_the_node_stays_where_it_is(one):  # noqa: F811
-    wrong, right = REFUSED["type"]
-    ingest(one, nodes=[wrong], **SENT)
-    one.embedder.calls.clear()
-    for title in ("세션", "다른 제목"):
-        answer = ingest(one, **{**SENT, "title": title})
-        assert (answer["status"], answer["evidence_node"]) == ("ok", f"{ID}#text") and nodes_of(one) == {f"{ID}#text"}
-    assert not any(held for _texts, held in one.embedder.calls)
-    assert ingest(one, nodes=[right], **SENT)["status"] == "ok" and nodes_of(one) == {ID, f"{ID}#text"}
+def test_an_owner_that_cannot_be_read_leaves_the_id_to_the_node(one, monkeypatch):  # noqa: F811
+    second = {**LOG, "node_id": f"{ID}#text"}
+    real, left = one.graph.get_node, [1]
+
+    def fail_once(node_type, node_id, *args, **kw):
+        if (node_type, node_id) == ("TextUnit", second["node_id"]) and left:
+            left.pop()
+            raise RuntimeError("down")
+        return real(node_type, node_id, *args, **kw)
+
+    monkeypatch.setattr(one.graph, "get_node", fail_once)
+    answer = ingest(one, nodes=[LOG, {**second, "node_type": "NoSuchType"}], **SENT)
+    assert not left and answer["evidence_node"].startswith(f"{ID}#text-")
+    assert ingest(one, nodes=[LOG, second], **SENT)["status"] == "ok"
 
 
-def test_a_fork_keeps_the_source_of_the_text(one):  # noqa: F811
+def test_a_fork_keeps_the_source_of_the_text(dep):  # noqa: F811
     """거부된 노드는 팩에 없으므로 포크의 id 매핑에도 없다."""
-    ingest(one, nodes=[REFUSED["type"][0]], **SENT)
-    ingest(one, nodes=[{**LOG, "node_id": "x", "node_type": "LogEntry", "properties": {"source_id": ID}}])
-    made = one.mcp("pack_fork", pack_id=PACK)
+    ingest(dep, nodes=[REFUSED["type"][0]], **SENT)
+    others = [
+        {**LOG, "node_id": "x", "properties": {"source_id": ID}},
+        {**LOG, "node_id": "other#text", "properties": {"source_id": "other"}},  # 본문이 아니다.
+        {**LOG, "node_id": "dest#text", "node_type": "TextUnit", "properties": {"text": "글", "source_id": PACK}},
+    ]
+    assert ingest(dep, nodes=others)["status"] == "ok"
+    made = dep.mcp("pack_fork", pack_id=PACK, new_pack_id="dest")
     assert made["status"] == "ok", made
-    copies = {row["props"]["id"]: row["props"] for row in one.graph.export_nodes_scoped([made["pack_id"]], 100)}
-    [text_id] = [key for key in copies if "#text" in key]
+    copies = {row["props"]["id"]: row["props"] for row in dep.graph.export_nodes_scoped(["dest"], 100)}
+    [text_id] = [key for key in copies if key.startswith(f"{ID}#text")]
     salt = text_id.removeprefix(f"{ID}#text")
-    assert copies[text_id]["source_id"] == f"{ID}{salt}" and copies[f"x{salt}"]["source_id"] == ID
+    expected = {text_id: f"{ID}{salt}", f"x{salt}": ID, f"other#text{salt}": "other", f"dest#text{salt}": "dest"}
+    assert {key: copies[key]["source_id"] for key in expected} == expected
+    assert not any("source_id" in row["metadata"] for row in dep.vec.export_pack_vectors("dest"))  # 벡터에는 이 속성이 없다.
     right = {**LOG, "node_id": f"{ID}{salt}"}
-    answer = one.mcp("pack_ingest", pack_id=made["pack_id"], nodes=[right], **{**SENT, "source_id": f"{ID}{salt}"})
+    answer = dep.mcp("pack_ingest", pack_id="dest", nodes=[right], **{**SENT, "source_id": f"{ID}{salt}"})
     assert answer["status"] == "ok" and answer["evidence_node"] == text_id
 
 
