@@ -446,7 +446,7 @@ def examine(source: Source, tokenizer: Any, remote: Remote, node_id: str) -> dic
     record = {**row["record"], "class": kind, "reason": reason, "windows": len(windows), "same": round(same, 6),
               "cut": None if cut is None else round(cut, 6), "unsplit": None if unsplit is None else round(unsplit, 6)}
     if reason == "head":
-        # 고치기가 원격을 다시 부르지 않게 새 벡터를 함께 둔다.
+        # 판단의 근거로 새 벡터를 함께 둔다. 고치기(repair-rows --rebuild-vectors)는 지금의 글로 다시 만든다.
         blob = whole.astype("<f4").tobytes()
         record.update(new_vector=base64.b64encode(blob).decode("ascii"), new_vector_sha=_sha(blob))
     return record
