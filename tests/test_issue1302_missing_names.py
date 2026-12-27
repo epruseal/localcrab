@@ -39,7 +39,7 @@ RULE = "온실관리 업무처리규칙 제9조 점검"
 ])
 def test_the_law_that_a_question_names(question, written):
     """이름이 있는 결과와 다른 법령의 번호를 함께 주면, 질문에서 이름으로 읽은 것이 모두 나온다."""
-    names = "온실관리법 시행령 재배관리법 민법 안전조례 운영규정 검사세칙 업무처리규칙"
+    names = "온실관리법 시행령 재배관리법 민법 안전조례 운영규정 검사세칙 업무처리규칙 동법 방법 관계법령 이행명령 법률"
     assert refs.of_other_laws(question, [[names], ["다른관리법 제9조와 별표 3"]]) == written
 
 
@@ -49,7 +49,7 @@ def test_the_law_that_a_question_names(question, written):
     ([*LAW, RULE, ["제9조", "온실관리법"]], False),  # 이름은 노드의 다른 값에 있다.
     ([*LAW, ["제9조", "온실관리 업무처리규칙"]], True),
     ([*LAW, "제9조 점검"], False),  # 어느 법령인지 적지 않은 조문
-    ([*LAW, "제9조 「산림보호법」에 따른 점검 방법"], False), ([*LAW, "업무처리규칙제9조"], True),
+    ([*LAW, "제9조 「산림보호법」에 따른 점검 방법"], False), ([*LAW, "제9조 이행명령, 방법"], False), ([*LAW, "업무처리규칙제9조"], True),
     ([RULE], False),  # 줄인 이름일 수 있다.
     (LAW, False),  # 번호가 아예 없다. ``missing``이 말한다.
     (["온실관리법 제9조의2", RULE], True),
@@ -57,6 +57,12 @@ def test_the_law_that_a_question_names(question, written):
 def test_a_number_counts_only_with_its_law(results, absent):
     texts = [[text] if isinstance(text, str) else text for text in results]
     assert refs.of_other_laws("온실관리법 제9조 점검", texts) == (["온실관리법 제9조"] if absent else [])
+
+
+def test_every_name_before_the_number_counts():
+    results = [["온실관리법 시행령 제1조"], ["재배관리법 시행령 제9조"], ["온실관리법 제9조"]]
+    assert refs.of_other_laws("온실관리법 시행령 제9조", results) == ["온실관리법 시행령 제9조"]
+    assert refs.of_other_laws("온실관리법 시행령 제9조", [*results, ["온실관리법 시행령 제9조"]]) == []
 
 
 def test_the_results_are_read_only_for_a_number_with_a_law():
@@ -90,6 +96,7 @@ def env(tmp_path, monkeypatch):
         e.seed_source(f"model:{name}", f"{name} 최대 토크 {torque} Nm", node_id=name)
     e.seed_node("only-node", props={"name": "QX5000R", "summary": "최대 토크"})
     e.seed_source("only-particle", "ZX7700은 최대 토크를 적지 않았다", node_id="only-particle")
+    e.seed_source("joined", "ZX8800용 최대 토크", node_id="joined")  # 두 검색은 이 꼴을 세지 않는다.
     yield e
     e.close()
 
@@ -99,7 +106,7 @@ def env(tmp_path, monkeypatch):
     ("QX1400R의 최대 토크는?", "QX1400R"), ("QX1400R", "QX1400R"), ("QX1400R max torque", "QX1400R"),
     ("온실관리법 제9조와 제8조, qx1400r", "제8조, qx1400r, 온실관리법 제9조"),
     ("온실관리법 제3조 점검", None), ("업무처리규칙 제9조", None), ("온실법 제9조", None), ("제9조 점검", None),
-    ("QX1300R 최대 토크", None), ("qx1300r", None), ("QX5000R 최대 토크", None), ("ZX7700 최대 토크", None),
+    ("QX1300R 최대 토크", None), ("qx1300r", None), ("QX5000R 최대 토크", None), ("ZX7700 최대 토크", None), ("zx8800 최대 토크", None),
     ("50kg 최대 토크", None),
 ])
 def test_the_three_entries_tell_what_is_not_stored(env, question, written):
@@ -133,7 +140,9 @@ def test_a_common_name_that_only_other_words_hide_is_stored(env):
 def test_a_name_outside_the_asked_space_or_pack(env):
     """공간은 문서 수를 줄이지 않으므로 말하지 않는다. 다른 팩에만 있는 이름은 찾는 팩에 없다."""
     env.seed_source("other-space", "AB1400X 규격", node_id="c1", space="claim")
-    assert _lines(_outcome(env, "AB1400X 최대 토크", spaces=["resource"])) == []
+    env.seed_node("c2", space="claim", node_type="Claim", props={"name": "AB1500X"})
+    for name in ("AB1400X", "AB1500X"):
+        assert _lines(_outcome(env, f"{name} 최대 토크", spaces=["resource"])) == []
     env.seed_source("other-pack", "CD1400X 규격", pack=OTHER, vector=False)
     assert _lines(_outcome(env, "CD1400X 최대 토크")) == [_line("CD1400X")]
 
@@ -144,7 +153,7 @@ def _outcome(env: SearchEnv, question: str, **kw: Any) -> Any:
 
 def test_no_line_without_two_whole_searches(env, monkeypatch):
     question = "QX1400R 최대 토크"
-    assert _lines(_outcome(env, question)) == [_line("QX1400R")] == _lines(_outcome(env, question, prefer_pack=True))
+    assert _lines(_outcome(env, question)) == [_line("QX1400R")]
     assert _lines(_outcome(env, question, use_bm25=False)) == _lines(_outcome(env, question, use_fts=False)) == []
 
     def fails(*_: Any, **__: Any) -> Any:
@@ -160,6 +169,17 @@ def test_no_line_without_two_whole_searches(env, monkeypatch):
     with monkeypatch.context() as m:  # 메모리 색인은 늦을 수 있다.
         m.setenv("OPENCRAB_BM25_DB_INDEX", "0")
         assert _lines(_outcome(env, question)) == []
+
+
+def test_the_search_over_all_packs_decides_with_a_preferred_pack(env):
+    env.seed_source("far", "AB1400X 규격", pack=OTHER, vector=False)
+    env.seed_source("near", "최대 토크 표", pack=OTHER, vector=False)
+
+    def ask(question: str) -> Any:
+        return env.hybrid.query(question, pack_ids=[PACK, OTHER], limit=5, prefer_pack=True)
+
+    assert ask("QX1400R 최대 토크").selected_packs[0]["pack_id"] == PACK
+    assert _lines(ask("QX1400R 최대 토크")) == [_line("QX1400R")] and _lines(ask("AB1400X 최대 토크")) == []
 
 
 def test_a_node_that_waits_for_the_index_stops_the_line(env, monkeypatch):
