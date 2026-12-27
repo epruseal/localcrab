@@ -1280,7 +1280,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 ```
 
 - 노드의 공간이 `evidence`나 `resource`이면 싣지 않는다. 저장된 공간이 없으면 노드 유형의 공간으로 본다. 원문만 있는 결과와 개정본(`vrev:`)에도 싣지
-  않는다. 자료만 있는 답은 이 칸 때문에 길어지지 않는다.
+  않는다. 자료만 있는 답은 이 칸 때문에 길어지지 않는다. 같은 id의 노드가 결과의 글과 다른 팩에 있으면(옛 자료) 그 노드의 관계도 싣지 않는다.
 - `name`은 두 끝 가운데 이 결과가 아닌 쪽의 이름이다. `ontology_impact`와 같은 규칙(`node_name`)이고, 이름이 없으면 `null`이다.
 - 관계가 더 있으면 `more_relations`가 `true`다. 그 노드의 이웃은 `ontology_impact`로, 팩의 모든 엣지는 `ontology_list_edges`로 읽는다.
   관계를 찾지 못했으면 두 칸이 모두 없다. 자기 자신으로 가는 엣지는 싣지도 세지도 않는다.

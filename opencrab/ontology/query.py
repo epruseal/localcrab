@@ -2485,6 +2485,8 @@ class HybridQuery:
             node = read_shown(node_id) if node_id and not is_revision(node_id) else None
             if node is None or node_space(node.get("space"), node.get("node_type") or "") in _SOURCE_SPACES:
                 continue
+            if (result.metadata.get("pack_id") or node.get("pack_id")) != node.get("pack_id"):
+                continue  # The text is of a source row in another pack, so this is not its node (#1343).
             tried += 1
             try:
                 near = self._graph.find_neighbors(
