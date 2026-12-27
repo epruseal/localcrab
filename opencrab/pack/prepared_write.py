@@ -169,21 +169,24 @@ def writable_pack(sql: Any, principal: Any, requested: str | None) -> str | None
 
 def planned_node(
     graph: Any, principal: Any, pack_id: str, node: Mapping[str, Any], *, origin: str = "client", replaces: bool = False,
-    docs: Any = None, vector: Any = None, check_vector_hold: bool = True,
+    docs: Any = None, vector: Any = None, check_vector_hold: bool = True, stored_digest: str | None = None,
 ) -> tuple[str, str | None]:
     """``OntologyBuilder.add_node``가 이 노드로 임베딩할 글과 그래프가 저장할 지문이다.
 
-    ``origin``은 ``add_node``에 넘길 값이다. ``replaces``는 증분 적재가 저장된 행을 읽고 바꾸는 쓰기다. 저장된
-    내용과 달라도 거부되지 않는다.
+    ``origin``은 ``add_node``에 넘길 값이다. ``replaces``는 저장된 행을 읽고 바꾸는 쓰기다. 저장된 내용과 달라도
+    거부되지 않는다.
 
     같은 팩의 원문이 벡터를 가진 id의 글은 빈 글이다. 적재기가 원문 삭제에 대비할 때는 글을 낸다(#1165).
 
+    적재기는 노드마다 읽지 않는다. 저장된 행을 묶음으로 읽고, 견줄 지문이 있으면 ``stored_digest``로 넘긴다(#1412).
+
     빈 글은 임베딩하지 않는다. 지문은 같은 요청의 노드끼리 견줄 때 쓴다. 구하지 못하면 ``None``이다. 쓰기가 거부할 노드면 같은 형의 예외(``ValueError``, ``NodeIdentityConflict``)를 낸다.
     """
-    from opencrab.common.graph_identity import prepare_node
+    from opencrab.common.graph_identity import NodeIdentityConflict, prepare_node
     from opencrab.common.json_walk import reject_nul
     from opencrab.ontology.bm25 import _node_text
     from opencrab.ontology.builder import (
+        VECTOR_OF_SOURCE,
         node_write_conflict,
         refuse_absent_promoted,
         validate_node_input,
@@ -208,27 +211,34 @@ def planned_node(
         digest = prepare_node(node_type, node_id, stored, space)[3]
     except ValueError:
         digest = None
+    if stored_digest is not None and stored_digest != digest:
+        raise NodeIdentityConflict(node_id)
     text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
-    return text if text.strip() and (not check_vector_hold or not vector_hold(docs, node_id, pack_id)) else "", digest
+    held = check_vector_hold and vector_hold(docs, node_id, pack_id) == VECTOR_OF_SOURCE
+    return text if text.strip() and not held else "", digest
 
 
 def node_texts(
-    graph: Any, principal: Any, pack_id: str, nodes: Iterable[Mapping[str, Any]], *, docs: Any = None, vector: Any = None,
+    graph: Any, principal: Any, pack_id: str, nodes: Iterable[Mapping[str, Any]], *, docs: Any, vector: Any,
 ) -> Iterator[list[str]]:
     """노드마다 임베딩할 글을 하나씩 낸다. 쓰기가 거부할 노드는 건너뛴다."""
     from opencrab.common.graph_identity import NodeIdentityConflict
+    from opencrab.pack.write_gate import CONFLICT_FOREIGN, node_identity_conflict
 
     for node in nodes:
         try:
             text, _ = planned_node(graph, principal, pack_id, node, docs=docs, vector=vector)
         except (ValueError, NodeIdentityConflict):
             continue
-        if text:
+        if text and node_identity_conflict(
+            graph, docs, vector, space=node["space"], node_type=node["node_type"],
+            node_id=node["node_id"], pack_id=pack_id,
+        ) != CONFLICT_FOREIGN:
             yield [text]
 
 
 def anchor_texts(
-    graph: Any, principal: Any, pack_id: str, properties: Mapping[str, Any], *, docs: Any = None, vector: Any = None,
+    graph: Any, principal: Any, pack_id: str, properties: Mapping[str, Any], *, docs: Any, vector: Any,
 ) -> Iterator[list[str]]:
     """팩의 앵커 노드로 임베딩할 글."""
     return node_texts(graph, principal, pack_id, [{

@@ -680,14 +680,13 @@ def _requested_slug(src_pack_id: str, new_pack_id: str | None) -> str:
 
 
 def plan_fork(
-    sql: Any, graph: Any, vector: Any, *, principal: Any, src_pack_id: str,
+    sql: Any, graph: Any, vector: Any, *, docs: Any, principal: Any, src_pack_id: str,
     new_pack_id: str | None, title: str | None, description: str | None,
 ) -> Any:
     """The one embedding of a fork, its anchor, for ``prepared_write`` (#331).
 
-    A fork copies the other vectors. The plan reads only the registry, the
-    manifest and the anchor of the source, for the title and the description. The content
-    checks of the fork run under the lock as before.
+    A fork copies the other vectors. The plan reads the source labels and checks the new anchor.
+    The fork checks the content under the lock.
     """
     from opencrab.pack.prepared_write import WritePlan, anchor_texts
 
@@ -704,7 +703,7 @@ def plan_fork(
     embeddings.expect("pack", dst)
     return WritePlan(vector, anchor_texts(graph, principal, dst, anchor_properties(
         dst, *_fork_labels(src, title, description, graph), is_fork=True,
-    ), vector=vector))
+    ), docs=docs, vector=vector))
 
 
 def _fork_labels(src: dict[str, Any], title: str | None, description: str | None, graph: Any) -> tuple[str, str]:

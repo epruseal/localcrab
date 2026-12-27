@@ -56,7 +56,7 @@ from __future__ import annotations
 
 import abc
 import json
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -796,11 +796,15 @@ class _SqlDocStoreBase(abc.ABC):
     # Source ingestion
     # ------------------------------------------------------------------
 
-    def foreign_node_ids(self, ids: list[str], pack_id: str, *, graph: bool, sources: bool = False) -> set[str]:
+    def foreign_node_ids(
+        self, ids: list[str], pack_id: str, *, graph: bool, sources: bool = False, spaces: Mapping[str, str] | None = None,
+    ) -> set[str]:
         """Find other owners in every document space and, for chunks, in the graph.
 
         ``sources`` also checks the source with the same id. A source can lose its node and its
         vector and still belong to its pack (#1358). Its owner follows ``ownership.source_owner``.
+        ``spaces`` has the space of each id. A node write reads only the document of that space,
+        so the documents of the other spaces do not count then (#1412).
         """
         self._require_available()
         wanted, bind = self._dialect.in_string_array("node_id", ":ids")
@@ -808,16 +812,24 @@ class _SqlDocStoreBase(abc.ABC):
         table = self._table("doc_nodes")
         query = (
             f"{node_spaces_cte(table)}"
-            f"SELECT node_id, {owner} FROM {table} WHERE space IN (SELECT s FROM spaces) AND {wanted}"
+            f"SELECT node_id, {owner}, space FROM {table} WHERE space IN (SELECT s FROM spaces) AND {wanted}"
         )
         if graph:
-            query += f" UNION ALL SELECT node_id, {owner} FROM {self._table('graph_nodes')} WHERE {wanted}"
+            query += f" UNION ALL SELECT node_id, {owner}, NULL FROM {self._table('graph_nodes')} WHERE {wanted}"
+        params = {"ids": bind(ids)}
         if sources:
             wanted, _ = self._dialect.in_string_array("source_id", ":ids")
-            tag, fallback = self._dialect.json_truthy_text("metadata", "pack_id"), self._dialect.json_get_safe("metadata", "source")
-            query += (f" UNION ALL SELECT source_id, COALESCE({tag}, {fallback})"
+            tag = self._dialect.json_truthy_text("metadata", "pack_id")
+            if spaces is None:
+                fallback = self._dialect.json_get_safe("metadata", "source")
+            else:
+                # 노드 쓰기는 문자열인 source만 옛 소유자로 본다. 청크의 기존 보호 규칙은 그대로 둔다.
+                fallback = self._dialect.json_field("metadata", ":source_key", safe=True).text
+                params["source_key"] = self._dialect.json_field_key("source")
+            query += (f" UNION ALL SELECT source_id, COALESCE({tag}, {fallback}), NULL"
                       f" FROM {self._table('doc_sources')} WHERE {wanted}")
-        return {key for key, tag in self._fetch_all(query, {"ids": bind(ids)}) if tag and tag != pack_id}
+        return {key for key, tag, space in self._fetch_all(query, params)
+                if tag and tag != pack_id and (space is None or spaces is None or spaces.get(key) == space)}
 
     def _source_upsert_sql(self) -> str:
         return self._dialect.upsert(
