@@ -66,6 +66,35 @@ def test_an_unmatched_identifier_does_not_restore_equal_weights(ask):
     assert ask(question)[0][0] == "parking"
 
 
+def test_an_identifier_that_left_the_space_cannot_change_the_weight(tmp_path, monkeypatch):
+    """낱말 검색에서 찾았지만 원문 확인 때 빠진 식별자는 남은 글의 차례를 바꾸지 않는다(#1371)."""
+    env = _Env(tmp_path)
+    question = f"{SPOKEN} ZX90R"
+    env.embed.cosine[question] = 1.0
+
+    def results():
+        answer = env.hybrid.query(question, pack_ids=["a"], spaces=["evidence"], limit=3)
+        return [(r.node_id, r.score) for r in answer.results]
+
+    try:
+        for node, (text, cosine, _) in TEXTS.items():
+            env.add(node, text, cosine, doc="both")
+        expected = results()
+        assert expected[0][0] == "parking"
+        env.add("moving", "ZX90R", None)
+        search = env.vec.query
+
+        def move_then_search(**kwargs):
+            env.add("moving", "ZX90R", None, space="concept")
+            return search(**kwargs)
+
+        monkeypatch.setattr(env.vec, "query", move_then_search)
+        assert results() == expected
+    finally:
+        env.close()
+        env.vec.close()
+
+
 def test_a_question_without_a_word_follows_the_similarity(ask):
     assert [node for node, _ in ask("?!")] == ["parking", "locker", "umbrella"]
 
@@ -89,6 +118,17 @@ def test_the_cover_is_the_part_of_the_words_that_the_best_text_has(texts, cover)
 def test_a_text_that_is_the_question_covers_it(question):
     """이름과 조사가 붙은 낱말은 여러 꼴로 나뉘어도 한 낱말로 센다."""
     assert _ranked(question, question).cover == pytest.approx(1)
+
+
+def test_the_reference_text_repeats_the_words_of_the_question():
+    assert _ranked("apple apple", "apple").cover == pytest.approx(14 / 17)
+
+
+def test_a_high_median_also_helps_a_text_without_a_vector():
+    similarity = {"word": 0.8, "near": 1.0}
+    scores = [next(i["rerank_score"] for i in mix_similarity(ITEMS, similarity, cover) if i["node_id"] == "bare")
+              for cover in (1.0, 0.0)]
+    assert scores == [0.75, 0.825]
 
 
 def test_a_rare_word_counts_more_for_the_cover():
