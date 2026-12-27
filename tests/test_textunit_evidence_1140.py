@@ -6,7 +6,6 @@ import contextlib
 import json
 import sqlite3
 
-import pytest
 from sqlalchemy import text
 
 from opencrab.grammar.manifest import SPACES
@@ -161,16 +160,20 @@ def test_an_edge_that_only_the_concept_allowed(load, monkeypatch):  # noqa: F811
 
 
 def test_an_edge_of_another_pack_at_the_node(load, monkeypatch):  # noqa: F811
-    """옛 저장소에 있는 다른 팩의 엣지. 단일 파일은 노드를 바꾸지 않고, 다섯 파일은 바꾸고 엣지를 남긴다."""
-    if not hasattr(load.env, "paths"):
-        pytest.skip("SQLite 파일에 옛 행을 바로 쓴다")
+    """옛 저장소에 있는 다른 팩의 엣지가 닿으면 노드와 엣지를 모두 보존한다."""
     _old_round(load, monkeypatch, EDGES)
-    with contextlib.closing(sqlite3.connect(load.env.paths["graph"])) as conn, conn:
-        conn.execute("INSERT INTO graph_edges(from_type, from_id, relation, to_type, to_id, properties) "
-                     "VALUES ('Document', 'o1', 'mentions', 'Topic', 't1', ?)", (json.dumps({"pack_id": OTHER}),))
-    single = load.env.shared is not None
-    assert load.nodes(NODES, mode="incremental") == (len(NODES) - single, 0, int(single))
-    node_type = "Topic" if single else "TextUnit"
-    assert load.live()["nodes"]["t1"][0] == node_type
-    assert load.env.graph.get_edge("Document", "o1", "mentions", node_type, "t1") is not None
-    assert ("edge_not_in_grammar" in _failures(load, OTHER)) is not single
+    graph = load.env.graph
+    insert = ("INSERT INTO graph_edges(from_type, from_id, relation, to_type, to_id, properties) "
+              "VALUES ('Document', 'o1', 'mentions', 'Topic', 't1', ")
+    props = json.dumps({"pack_id": OTHER})
+    if hasattr(load.env, "paths"):
+        with contextlib.closing(sqlite3.connect(load.env.paths["graph"])) as conn, conn:
+            conn.execute(insert + "?)", (props,))
+    else:
+        load.env.q(insert + "CAST(:props AS JSONB))", props=props)
+    before = _stored(load), graph.get_node_digest("t1"), graph.get_edge_digest("o1", "mentions", "t1")
+    assert before[1] and before[2]
+    assert load.nodes(NODES, mode="incremental") == (len(NODES) - 1, 0, 1)
+    assert (_stored(load), graph.get_node_digest("t1"), graph.get_edge_digest("o1", "mentions", "t1")) == before
+    if hasattr(load.env, "paths"):
+        assert "edge_not_in_grammar" not in _failures(load, OTHER)

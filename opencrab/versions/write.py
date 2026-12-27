@@ -808,7 +808,7 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
         raise ValueError(f"unsupported channel: {channel!r}")
     if loader_build is not None and channel != "loader":
         raise ValueError("loader_build is only for the loader channel")
-    parsed = parse_batch(batch)
+    parsed = parse_batch(batch, stored_form=getattr(graph, "stored_form", None), stores=(graph, docs, vec))
     if migration is not None and (loader_build is None or parsed.dry_run):
         raise _unavailable("migration requires an approved loader build")
     from opencrab.versions import pg_delete
@@ -819,7 +819,7 @@ def record_versions(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, pr
             raise _unavailable("version migration needs the single SQLite store")
         from opencrab.versions import pg_write
 
-        return pg_write.record(batch, graph=graph, docs=docs, vec=vec, sql=sql, principal=principal,
+        return pg_write.record(parsed, graph=graph, docs=docs, vec=vec, sql=sql, principal=principal,
                                channel=channel, hybrid=hybrid, loader_build=loader_build,
                                expected_incarnation=expected_incarnation)
     shared = _shared_file(graph, docs, vec, sql)

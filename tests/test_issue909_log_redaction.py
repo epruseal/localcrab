@@ -483,7 +483,8 @@ def test_node_grammar_reason():
 
     reason = ("property", "label", "str", "int")
     add = Mock(side_effect=GrammarValidationError(_MARKER, reason=reason))
-    builder = SimpleNamespace(_sql=Mock(spec=[]), _docs=None, _vec=None, _graph=None, add_node=add)
+    graph = SimpleNamespace(stored_form=dict)
+    builder = SimpleNamespace(_sql=Mock(spec=[]), _docs=None, _vec=None, _graph=graph, add_node=add)
     with (
         patch.object(load, "require_live_data"),
         patch.object(load, "_require_bound_principal"),

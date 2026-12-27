@@ -216,7 +216,8 @@ def apply_promotion_package(
         if not 0 < len(package.nodes) + len(package.edges) == len(refused_nodes) + len(refused_edges):
             try:
                 target_pack_id = resolve_write_pack(sql, principal, pack_id, admit=admit_package(
-                    package, refused_nodes, refused_edges, principal=principal, reason=str))
+                    package, refused_nodes, refused_edges, principal=principal, reason=str,
+                    graph=graph, docs=docs, vector=None))
             except NothingToStoreError as exc:
                 bad_nodes, bad_edges = exc.nodes, exc.edges
 

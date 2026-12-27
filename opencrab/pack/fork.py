@@ -702,7 +702,7 @@ def plan_fork(
     embeddings.expect("pack", dst)
     return WritePlan(vector, anchor_texts(graph, principal, dst, anchor_properties(
         dst, *_fork_labels(src, title, description, graph), is_fork=True,
-    )))
+    ), vector=vector))
 
 
 def _fork_labels(src: dict[str, Any], title: str | None, description: str | None, graph: Any) -> tuple[str, str]:
