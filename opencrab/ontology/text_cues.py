@@ -17,7 +17,8 @@ near-duplicates that predate this extraction: the query-side list had
 from __future__ import annotations
 
 import re
-from typing import NamedTuple
+from collections.abc import Iterable
+from typing import Any, NamedTuple
 
 HANGUL_RE = re.compile(r"[가-힣]")
 
@@ -197,6 +198,18 @@ def question_names(text: str) -> set[str]:
     for token, name in words_and_names(text.lower()):
         found.update([name] if name else _ASCII_PART_RE.findall(token) if HANGUL_RE.search(token) else [token])
     return {word for word in found if is_name(word)}
+
+
+class WordHits(list[Any]):
+    """The hits of a BM25 or FTS search, with the names of the question that the searched packs do not hold (#1302).
+
+    ``absent_names`` has the names in lower case that no document has, alone or in a form that the search
+    counts. It is None when the search cannot tell. A search without a hit can still have counted the name.
+    """
+
+    def __init__(self, hits: Iterable[Any] = (), absent_names: frozenset[str] | None = None) -> None:
+        super().__init__(hits)
+        self.absent_names = absent_names
 
 
 class Form(NamedTuple):

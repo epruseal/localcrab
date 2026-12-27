@@ -27,7 +27,7 @@ import threading
 from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -153,13 +153,18 @@ class RowMap:
 
 @dataclass(frozen=True)
 class Ranked:
-    """The ranked rows of one call: score descending, then rowid ascending."""
+    """The ranked rows of one call: score descending, then rowid ascending.
+
+    ``absent_names`` has the names of the question that no row in the pack scope holds (#1302), or None when
+    the call did not count them.
+    """
 
     rowids: np.ndarray
     scores: np.ndarray
     pack_index: np.ndarray
     packs: tuple[str, ...]
     rare_name: np.ndarray
+    absent_names: frozenset[str] | None = None
 
     def top(self, limit: int) -> list[Hit]:
         """The first ``limit`` rows."""
@@ -797,6 +802,7 @@ def rank(
     words = phrases(query)
     if not words:
         return _EMPTY
+    names = {word: name.lower() for word in words if (name := next(filter(is_name, (word.token, *word.stems)), None))}
     # The first read pins the snapshot; the cache opens only after it (#667 rule).
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
     cache = open_cache() if open_cache is not None and committed else None
@@ -811,12 +817,14 @@ def rank(
             cache.put(("rows", scope.key), in_scope)
     n_scope = len(in_scope.rowids)
     if n_whole <= 0 or tokens_whole <= 0 or n_scope <= 0 or in_scope.tokens <= 0:
-        return _EMPTY
+        return replace(_EMPTY, absent_names=frozenset(names.values()))
 
     avgdl_whole = float(tokens_whole) / float(n_whole)
     forms = _Forms(conn, in_scope, n_whole, avgdl_whole, cache)
     rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
     grouped = [rows_of[word] for word in words]
+    # A common word has only the rows of its written form, so the number of rows tells about the name (#1302).
+    absent = frozenset(names.values()) - {name for word, name in names.items() if rows_of[word][2]}
     candidates = np.unique(np.concatenate([where for where, _counts, _n in grouped]))
     if scope.exclude_revisions:
         # #842: the version scope has no version (prefix test only). The row map flags
@@ -828,7 +836,7 @@ def rank(
     elif scope.space_cond is not None:
         candidates = candidates[_space_filter(conn, scope, in_scope.rowids[candidates])]
     if not len(candidates):
-        return _EMPTY
+        return replace(_EMPTY, absent_names=absent)
 
     avgdl_scope = float(in_scope.tokens) / float(n_scope)
     norm = 1 - B + B * in_scope.lengths[candidates] / avgdl_scope
@@ -841,10 +849,9 @@ def rank(
         scores = scores + idf(n_scope, n_rows) * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
     rare = np.zeros(len(candidates), dtype=bool)
     said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
-    for (token, stems), (where, _counts, n_rows) in rows_of.items():
-        name = next((word for word in (token, *stems) if is_name(word)), None)
-        if name is not None:
-            said.setdefault(name.lower(), []).append((where, n_rows))
+    for word, name in names.items():
+        where, _counts, n_rows = rows_of[word]
+        said.setdefault(name, []).append((where, n_rows))
     for found in said.values():
         holders = np.unique(np.concatenate([where for where, _n in found]))
         # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
@@ -853,4 +860,4 @@ def rank(
     rowids = in_scope.rowids[candidates]
     order = np.lexsort((rowids, -scores))
     return Ranked(rowids[order], scores[order], in_scope.pack_index[candidates][order],
-                  in_scope.packs, rare[order])
+                  in_scope.packs, rare[order], absent)

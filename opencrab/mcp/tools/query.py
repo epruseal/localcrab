@@ -279,8 +279,8 @@ def ontology_query(
     caller's readable packs limit the results. No other access filter runs (#1083).
 
     With a rerank server (#663) the first results get a new order, and ``relevance`` is its score for
-    a result. A ``question:`` warning names an article number of the question that no result has
-    (#664): the results are then neighbours, not the asked article. docs/issue-663-rerank.md.
+    a result. A ``question:`` warning names an article number (#664) or a name like "QX1400R" (#1302) of
+    the question that no result has: the results are then neighbours. docs/issue-663-rerank.md.
 
     ``offset`` starts a page inside the fixed ``limit`` result window. Reuse the
     same query input and limit with ``next_offset`` to resume an over-budget page.

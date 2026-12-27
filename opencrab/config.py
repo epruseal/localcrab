@@ -253,7 +253,7 @@ class Settings(BaseSettings):
     # 모델이 읽은 글의 가장 높은 relevance가 이보다 낮으면 질의가 경고한다. 폭은 모델과 서버마다 달라 기본값이 없다.
     rerank_min_relevance: float | None = Field(default=None, allow_inf_nan=False, alias="RERANK_MIN_RELEVANCE")
 
-    # 질문에 적힌 조문과 별표의 번호가 어느 결과에도 없으면 질의가 경고한다(#664).
+    # 질문에 적힌 조문과 별표의 번호나 품번이 어느 결과에도 없으면 질의가 경고한다(#664, #1302).
     query_reference_warning: bool = Field(default=True, alias="QUERY_REFERENCE_WARNING")
 
     # 이름 있는 파일락(write.lock 포함) 획득 대기 상한(초), 호출자가 timeout 을

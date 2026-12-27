@@ -769,9 +769,16 @@ def _search(
     check reads the condition again, and the search checks the record line of
     its snapshot.
     """
-    from opencrab.ontology.bm25 import _node_text, bm25_score, name_slots, query_idf, rare_names
+    from opencrab.ontology.bm25 import (
+        _node_text,
+        absent_names,
+        bm25_score,
+        name_slots,
+        query_idf,
+        rare_names,
+    )
     from opencrab.ontology.pack_provenance import scope_pack_id
-    from opencrab.ontology.text_cues import RARE_NAME, query_terms
+    from opencrab.ontology.text_cues import RARE_NAME, WordHits, query_terms
 
     # Design 4.5: another process may have dropped the index after the entry
     # check. An absent meta table means "not ready", not "unavailable".
@@ -795,6 +802,7 @@ def _search(
     # whole table still chooses the serving check and the pruning entry below; both keep the
     # result the same.
     n_pending = pending_count(conn)
+    n_seen = 0
     if n_pending:
         n_seen = len(scope_pending_keys(conn, row_to_node, pack_set))
         if n_seen:
@@ -817,7 +825,7 @@ def _search(
     stats = conn.execute(f"SELECT doc_count, total_len FROM {STATS} WHERE id=1").fetchone()
     n_docs = int(stats[0]) if stats else 0
     if n_docs <= 0:
-        return [], warnings
+        return WordHits((), None if n_seen else absent_names(question, {}, forms)), warnings
 
     uniq = list(dict.fromkeys(q_terms))
     # ``dfs`` and ``cfs`` are index-wide. They choose paths and check the MATCH sets of
@@ -846,10 +854,12 @@ def _search(
     # packs, so documents of other packs do not change the scores or the order.
     n_scope, len_scope, scope_df, scope = _scope_statistics(conn, session, pack_set, n_docs, dfs, cfs)
     if n_scope <= 0:
-        return [], warnings
+        return WordHits((), None if n_seen else absent_names(question, {}, forms)), warnings
     avgdl = len_scope / n_scope
     idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
     rare = rare_names(question, scope_df, forms)
+    # #1302: a row that waits for the index can hold a name that the index does not have.
+    absent = None if n_seen else absent_names(question, scope_df, forms)
     max_text_chars = _decode_chars(_meta(conn).get("max_text_chars"))
 
     def full_scored() -> list[tuple]:
@@ -941,12 +951,12 @@ def _search(
             })
         return out
 
-    def render(scored: list[tuple], strict: bool) -> list[dict[str, Any]]:
+    def render(scored: list[tuple], strict: bool) -> WordHits:
         # BM25Index.search applies ``scores[:limit]``; a non-positive limit keeps
         # that slice meaning, so every candidate is checked first.
         want = limit if limit > 0 else None
         hits = checked(scored, want, strict=strict)
-        return hits if limit > 0 else hits[:limit]
+        return WordHits(hits if limit > 0 else hits[:limit], absent)
 
     # #567: exact top-k pruning when the snapshot has no pending row (design 6.1).
     if (
