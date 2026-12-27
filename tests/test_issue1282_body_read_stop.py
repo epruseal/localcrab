@@ -8,10 +8,12 @@ import asyncio
 import contextlib
 import socket
 import time
+import tomllib
 
 import pytest
 import uvicorn
 from fastapi import Response
+from packaging.requirements import Requirement
 
 from apps.api import main as api
 from opencrab.mcp import http_app as http_mod
@@ -24,6 +26,20 @@ from tests.test_issue932_http_shutdown import (  # noqa: F401 -- fixtures
     serve,
 )
 from tests.test_issue933_rest_shutdown import _CUT, _REPO_ROOT, _REST_ENTRY
+
+
+@pytest.mark.parametrize(("name", "low", "floor"), [
+    ("starlette", "0.38.2", "0.38.3"),  # HTTP 미들웨어가 두 겹이면 정지 때 503 대신 500을 보낸다.
+    ("fastapi", "0.128.0", "0.128.1"),  # 토큰 앞뒤의 빈칸을 지우지 않아 맞는 토큰에 401로 답한다.
+])
+def test_the_floors_refuse_versions_with_a_different_answer(name, low, floor):
+    """#1311: CI는 하한의 판을 돌리지 않으므로 하한을 되돌려도 다른 시험은 통과한다."""
+    with (_REPO_ROOT / "pyproject.toml").open("rb") as source:
+        dependencies = tomllib.load(source)["project"]["dependencies"]
+    [found] = [req for req in map(Requirement, dependencies) if req.name.lower() == name]
+    assert found.marker is None
+    assert low not in found.specifier
+    assert floor in found.specifier
 
 
 @pytest.mark.parametrize(("app", "path", "timeout"), [
