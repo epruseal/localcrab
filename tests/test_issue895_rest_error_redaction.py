@@ -11,6 +11,7 @@ import logging
 import uuid
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import psycopg2
 import pytest
@@ -128,20 +129,37 @@ def test_graph_view_500_carries_type_name_not_exception_text(client, caplog, pat
 
 
 @pytest.mark.parametrize("path, source", [("/api/nodes", "list_nodes"), ("/api/edges", "list_edges")])
-def test_graph_view_scope_failure_carries_type_name(client, monkeypatch, path, source):
-    """범위 조회(``read_scope``)도 저장소 읽기다. 그 실패도 같은 500 본문이다."""
+@pytest.mark.parametrize("recheck", [False, True])
+def test_graph_view_scope_failure_carries_type_name(client, monkeypatch, path, source, recheck):
+    """목록을 읽기 전이나 읽은 뒤에 범위 조회가 실패해도 500 응답에 예외 문장을 싣지 않는다."""
     test_client, holder = client
-    holder["ctx"] = _ctx(graph=_RaisingGraph(RuntimeError("graph must not be reached")))
+    graph = Mock()
+    graph.export_nodes_scoped.return_value = graph.export_edges_scoped.return_value = []
+    holder["ctx"] = _ctx(graph=graph)
     for secret, exc, type_name in _errors():
-
-        def boom(_sql: Any, _principal: Any, _exc: BaseException = exc) -> Any:
-            raise _exc
-
-        monkeypatch.setattr(api, "read_scope", boom)
+        monkeypatch.setattr(api, "read_scope", Mock(side_effect=[{"pack-a"}, exc] if recheck else [exc]))
         response = test_client.get(path)
         assert response.status_code == 500
         assert secret not in response.text and "LINE" not in response.text
         assert response.json() == {"detail": f"{source} failed ({type_name})"}
+
+
+def test_unexpected_fallback_error_still_returns_500(client):
+    """대체 검색에서 LegFailedError가 아닌 예외가 나면 경고로 바꾸지 않는다."""
+    from opencrab.ontology.query import QueryOutcome
+
+    test_client, holder = client
+    ctx = holder["ctx"] = _ctx()
+    ctx.hybrid = Mock()
+    ctx.hybrid.query.return_value = QueryOutcome([])
+    ctx.records = Mock()
+    secret = _secret()
+    ctx.hybrid.keyword_search.side_effect = [[], RuntimeError(secret)]
+    request = {"question": "거름망 점검", "pack_ids": ["pack-a"]}
+    assert test_client.post("/api/query", json=request).status_code == 200
+    response = test_client.post("/api/query", json=request)
+    assert ctx.hybrid.keyword_search.call_count == 2
+    assert response.status_code == 500 and secret not in response.text
 
 
 def test_usage_detail_is_type_name_only(client, caplog):

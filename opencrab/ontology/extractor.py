@@ -19,21 +19,37 @@ from typing import Any
 from opencrab.grammar import causal
 from opencrab.grammar.manifest import SPACES
 from opencrab.grammar.meanings import NODE_TYPE_MEANINGS, describe_meanings
-from opencrab.schemas.loader import installed_types
+from opencrab.schemas.loader import installed_schemas, load_type_schema, required_properties
 
 logger = logging.getLogger(__name__)
 
 
+def _required_hint(schema: dict[str, Any] | None) -> str:
+    """Show the required keys, their allowed values and any non-string types."""
+    fields = []
+    for key, spec in required_properties(schema or {}).items():
+        details = []
+        kind = spec.get("type")
+        if kind and kind != "string":
+            details.append(str(kind))
+        if isinstance(values := spec.get("enum"), list):
+            details.extend(map(str, values))
+        fields.append(f"{key} ({', '.join(details)})" if details else key)
+    return f", required properties: {', '.join(fields)}" if fields else ""
+
+
 def _grammar_text() -> str:
     """The grammar for the extraction prompt: the canonical tables and the installed types (#1135)."""
-    installed = installed_types()
+    installed = installed_schemas()
     lines = ["Spaces and their node types:"]
     for space, spec in SPACES.items():
         lines.append(f"{space}: {spec['description']}")
-        lines.extend(f"  {name}: {NODE_TYPE_MEANINGS[name]['meaning']}" for name in spec["node_types"])
         lines.extend(
-            f"  {name}: type of the schema pack {own['pack'] or '(no name)'}"
-            + (f", required properties: {', '.join(own['required'])}" if own["required"] else "")
+            f"  {name}: {NODE_TYPE_MEANINGS[name]['meaning']}" + _required_hint(load_type_schema(name))
+            for name in spec["node_types"]
+        )
+        lines.extend(
+            f"  {name}: type of the schema pack {own.get('pack') or '(no name)'}" + _required_hint(own)
             for name, own in installed.items() if own["space"] == space
         )
     lines += ["", "Relations, written as: from_space relation to_space: meaning"]
