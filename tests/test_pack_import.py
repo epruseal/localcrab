@@ -385,6 +385,42 @@ def test_embedding(tmp_path, monkeypatch):
         assert "--new-ids" in r["retry"]
 
 
+def test_backfill_after_verify(tmp_path, monkeypatch):
+    """대조와 공개 사이에 실제 보충 명령을 실행해도 새 팩의 행 수는 바뀌지 않는다."""
+    with _target(tmp_path, monkeypatch) as e:
+        path = tmp_path / "pack.zip"
+        _parts(e, path)
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        verify = importer._verify
+        outcomes = []
+
+        def loose(key, pack):
+            e.graph.upsert_node("Document", key, {"title": key, "source_path": f"/packs/{pack}/input"},
+                                space_id="resource")
+
+        def interleave(*args):
+            assert held_write_lock_dir() is None
+            verify(*args)
+            assert ownership.get_pack(e.sql, "copy")["status"] == "creating"
+            assert "copy" not in read_scope(e.sql, e.principal)
+            result = CliRunner().invoke(cli.main, ["packs", "backfill-pack-id", "--apply"])
+            outcomes.append((result.exit_code, "incomplete_import" in result.output))
+            try:
+                verify(*args)
+            except AdminError as exc:
+                outcomes.append(exc.error)
+
+        loose("older", "copy")
+        loose("unrelated", PACK)
+        monkeypatch.setattr(importer, "_verify", interleave)
+        result = importer.import_pack(e.cfg, path, "copy", new_ids=True, apply=True)
+        assert result["status"] == "ready" and "copy" in read_scope(e.sql, e.principal)
+        actual = export.export_pack(e.cfg, "copy", tmp_path / "again.zip")["nodes"]
+        assert (actual, outcomes) == (result["nodes"], [(1, True)])
+        assert not e.graph.get_node("Document", "older").get("pack_id")
+        assert not e.graph.get_node("Document", "unrelated").get("pack_id")
+
+
 def test_concurrent(tmp_path, monkeypatch):
     """다른 연결이 원문을 선점하거나 예약을 바꾸면 멈춘다."""
     with _target(tmp_path, monkeypatch) as e:
