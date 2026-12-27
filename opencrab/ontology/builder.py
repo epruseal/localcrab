@@ -999,7 +999,8 @@ class OntologyBuilder:
         if record is not None and names & source_node_fields(record, node.pack_id, node.space, node.node_type, node.properties):
             raise ValueError("The source controls these properties. Send the source again with pack_ingest.")
         item = {"node_id": node_id, "node_type": node.node_type, "space": node.space}
-        props, changed = property_patch.apply_patch("node", item, node.properties, values, remove)
+        props, changed = property_patch.apply_patch(
+            "node", item, node.properties, values, remove, self._graph.stored_form)
         if changed and LEGACY_PACK_ALIAS_KEY in props:
             changed[LEGACY_PACK_ALIAS_KEY] = props.pop(LEGACY_PACK_ALIAS_KEY)
         if changed and "node_type" in props:
@@ -1180,9 +1181,10 @@ class OntologyBuilder:
         item = {"from_id": from_id, "relation": relation, "to_id": to_id,
                 "from_space": from_space, "to_space": to_space}
         before = normalize_edge_properties(*key, stored)
-        updated, changed = property_patch.apply_patch("edge", item, before, values, remove)
+        updated, changed = property_patch.apply_patch(
+            "edge", item, before, values, remove, self._graph.stored_form)
         digest = canonical_edge_digest(*key, from_type, to_type, before)
-        if digest == canonical_edge_digest(*key, from_type, to_type, self._graph.stored_form(updated)):
+        if digest == canonical_edge_digest(*key, from_type, to_type, updated):
             receipt = _edge_receipt(from_space, from_id, relation, to_space, to_id)
             receipt["stores"] = {"graph": "ok", "docs": AUDIT_EDGE_UNCHANGED, "sql": REGISTRY_NOT_WRITTEN}
             receipt["unchanged"] = True
