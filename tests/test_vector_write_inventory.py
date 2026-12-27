@@ -31,6 +31,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/pack/fork.py', '__init__', 'vector_sql'): ('399d1ca472e905e7', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/pack/fork.py', '_import_vectors', 'vector_method'): ('3c31869b7455c87c', 'checked: calls a vector store method that runs _require_version_free; version vectors are written by the version path (#844)'),
     ('opencrab/pack/fork.py', 'close', 'vector_sql'): ('587fa628a9fe4642', 'untouched: connection setup, schema read or read snapshot statement'),
+    ('opencrab/pack/importer.py', '_change', 'vector_sql'): (
+        '0bbe9249d626a6ad', 'untouched: 예약한 팩의 등록 행만 바꾼다.',
+    ),
+    ('opencrab/pack/importer.py', '_plan', 'vector_sql'): (
+        '9ebaee75bc0d2f19', 'untouched: 임시 SQLite의 items만 바꾼다.',
+    ),
+    ('opencrab/pack/importer.py', '_write', 'vector_method'): (
+        '0fddf83550353800',
+        'checked: 예약 id를 거부하고 잠금 안에서 빈 자리를 확인한 뒤 upsert_precomputed를 부른다.',
+    ),
     ('opencrab/pack/load.py', '_apply_single_file_delete', 'vector_sql'): ('02be58b7993d1fec', 'checked: delete_pack_versions removes the pack version rows first in the same transaction'),
     ('opencrab/pack/load.py', '_independent_single_file_delete_keys', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: 삭제할 범위를 읽는 SELECT다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/load.py', '_single_file_delete_scope', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: 삭제할 범위를 읽는 SELECT다. 벡터 행을 쓰지 않는다.'),
@@ -62,6 +72,9 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/pack/move.py', '_snapshot', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/pack/move.py', '_validate_manifest', 'vector_sql'): ('73ae57b098d38d48', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/pack/move.py', '_write', 'vector_sql'): ('8e6533a5c8200091', 'checked: version-owned vectors go to versions.move.move_protected_vector; the batch re-checks the version closure and runs the pre-commit check (#843)'),
+    ('opencrab/pack/provenance_backfill.py', 'touches_import', 'vector_sql'): (
+        'b000c7c6d0c4dbbc', 'untouched: 읽기 전용 등록부에서 packs의 열과 불러오기 상태만 확인한다.',
+    ),
     ('opencrab/pack/repair.py', '_write', 'vector_method'): ('38d41eaa4a4ad5ac', 'checked: 판본 소유 id는 계획과 잠금 안에서 거른다(version_owned). 벡터 저장소 메서드도 _require_version_free를 거친다.'),
     ('opencrab/pack/repair.py', 'one', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: 계획과 잠금 안의 확인에 쓰는 SELECT와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/repair.py', 'plan', 'vector_sql'): ('a8402858d4f1e1d2', 'untouched: 계획과 잠금 안의 확인에 쓰는 SELECT와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),

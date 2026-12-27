@@ -1798,6 +1798,8 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 
 이 명령은 그래프만 쓴다. 같은 id의 문서와 벡터는 이어서 맞춘다.
 
+다섯 파일의 `--apply`는 쓰기 잠금 안에서 바뀔 행의 대상 팩을 확인한다. 불러오기가 `creating`이나 `partial`로 남은 팩이 대상이면 `incomplete_import`로 계획 전체를 거부한다. 바뀌지 않는 행은 다른 팩의 보충을 막지 않는다. 등록부가 없는 옛 배치에서는 이전처럼 보충한다.
+
 1. `opencrab packs backfill-pack-id`로 계획을 보고, `--apply`로 적용한다.
 2. `opencrab packs audit --all`로 남은 불일치를 본다.
 3. 다섯 파일에서는 그 행을 원래의 적재로 다시 쓴다. 단일 SQLite에서는 [`packs repair-rows`](#어긋난-행의-수리-951-305)로 고친다.

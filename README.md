@@ -606,16 +606,36 @@ opencrab manifest --space evidence --json-output
 
 ---
 
-## 팩 내보내기 (선택 기능)
+## 팩 내보내기와 불러오기 (선택 기능)
 
 로컬 사용자가 읽을 수 있는 팩 하나를 [OpenCrab Pack v1 ZIP](./docs/opencrab-pack-v1.md)으로 저장합니다.
 
 ```bash
 opencrab packs export garden -o garden.zip
+opencrab packs import garden.zip --apply
 ```
 
 `left_out`은 담지 못한 행을 사유별로 셉니다.
 `notes`는 담은 행에서 확인할 사항을 항목별로 셉니다.
+
+받는 쪽에서 먼저 `--apply`를 빼고 실행하면 저장하거나 임베딩하지 않고 확인만 합니다.
+공간이 없는 노드 등 문법에 맞지 않는 행은 유형과 사유별로 셉니다.
+이름이 겹치면 `--pack-id pond`를, 콘텐츠 id가 겹치면 `--new-ids`를 붙입니다.
+두 옵션을 함께 쓸 수 있습니다. 기존 팩에는 쓰지 않습니다.
+불러온 팩은 로컬 사용자의 비공개 팩입니다. 사용자는 옮기지 않습니다.
+벡터는 새로 만듭니다. 판본, 공개 범위와 다른 팩을 잇는 엣지는 옮기지 않습니다.
+소유자 id가 같아도 점수가 비슷한 검색 결과의 순서가 바뀔 수 있습니다.
+불러올 때 노드에 소유자 키를 넣고 옛 별칭 `pack`을 빼서 검색에 쓰는 글이 조금 달라지기 때문입니다.
+글이 같은 원문이 둘 이상이면 답에 나오는 원문이 원본과 다를 수 있습니다.
+
+중단된 팩은 검색에 나오지 않습니다. 예약 뒤 SIGTERM을 받으면 `partial`로 남깁니다.
+강제로 끝났거나 정리할 때 다른 작업이 잠금을 쥐고 있으면 `creating`으로 남습니다.
+단일 파일에서는 작업이 끝났는지 확인한 뒤 `opencrab packs repair-registry --apply`로 `partial`로 바꿉니다.
+이 명령은 마지막 쓰기에서 3,600초가 지난 예약만 고칩니다. 기다리거나 `--older-than`으로 초를 줄입니다.
+`partial`이면 [팩 삭제 절차](./docs/pack-contract-layer.md)에 따라 `opencrab packs delete`로
+백업하고 지운 뒤 다시 불러옵니다. 다섯 파일과 PostgreSQL에서는
+`--pack-id pond --new-ids`로 새 이름을 씁니다. 노드 id가 243자보다 길면 `--new-ids`를 쓸 수 없습니다.
+그때는 [남은 내용을 지운 뒤](./docs/pack-contract-layer.md) `--pack-id pond`로 다시 넣습니다.
 
 판본이 있는 팩은 내보낼 수 없습니다. 기존 파일은 덮어쓰지 않습니다.
 `legacy_graph_layout`이면 먼저 [이관 문서](./docs/migrations.md) 2절대로 옛 그래프를 옮기세요. 단일 파일은 5절을 따르세요.

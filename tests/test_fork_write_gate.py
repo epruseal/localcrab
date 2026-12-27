@@ -490,15 +490,17 @@ class TestSourceWriterOrigin:
 #
 # `opencrab/pack/fork.py` (the orchestrator) landed with #201. The tests
 # below therefore pin the exact list of caller files instead of "at most
-# one". The only file that passes fork_copy=True is opencrab/pack/fork.py.
+# one". #1396 adds opencrab/pack/importer.py: it copies the rows of an archive
+# into its own `creating` pack, checks its reservation before each batch, and
+# prepares the vectors itself. No client reaches these flags through it.
 #
 # #74 adds a SECOND, structurally different caller of `write_vector=False`:
 # `source_writer._graph_leg` passes it on every `write_source` call (fork or
 # not) to keep the node's own vector leg from re-embedding the id that
 # `hybrid.ingest` is about to embed with the source's own metadata -- not an
 # opt-in a client can reach, and not the fork abuse door this contract
-# guards. `fork_copy=True` gets no such second caller: nothing outside the
-# fork orchestrator ever needs to widen the `creating`-pack gate.
+# guards. `fork_copy=True` has no caller but the fork and the import: only a
+# module that made the `creating` pack itself needs to widen that gate.
 # ---------------------------------------------------------------------------
 
 
@@ -529,29 +531,27 @@ def _caller_files(keyword: str, value: bool) -> list[str]:
     return files
 
 
-def test_fork_copy_true_is_passed_only_by_the_fork_module():
-    """T22 (strengthened): the orchestrator has landed, so "at most one"
-    tightens to "exactly one, and it is opencrab/pack/fork.py"."""
+def test_fork_copy_true_is_passed_only_by_the_fork_and_the_import():
+    """T22: the list of the callers is exact. The import joined it with #1396."""
     files = _caller_files("fork_copy", True)
-    assert files == ["opencrab/pack/fork.py"], (
-        f"fork_copy=True must be used from exactly one file (the pack_fork "
-        f"orchestrator): {files}"
+    assert files == ["opencrab/pack/fork.py", "opencrab/pack/importer.py"], (
+        f"fork_copy=True must be used only by the pack_fork orchestrator and "
+        f"the pack import: {files}"
     )
 
 
-def test_write_vector_false_is_passed_only_by_fork_and_source_writer():
-    """T22 (strengthened once, widened once more by #74).
+def test_write_vector_false_is_passed_only_by_the_known_callers():
+    """T22: the list of the callers is exact.
 
-    The orchestrator landed, tightening "at most one" to "exactly one, and
-    it is opencrab/pack/fork.py" -- and then #74 added `source_writer.py`'s
-    own internal use (see the block comment above): the node leg of every
-    source write must not re-embed the id the source's own vector leg is
-    about to embed. That is not the fork-only abuse door this test guards,
-    so two files is the new, correct ceiling -- not a regression to chase
-    back down to one.
+    #74 added `source_writer.py` (see the block comment above): the node leg
+    of a source write must not re-embed the id that the source's own vector
+    leg is about to embed. #1396 added the import, which prepares the vectors
+    outside the lock and stores them itself.
     """
     files = _caller_files("write_vector", False)
-    assert files == ["opencrab/pack/fork.py", "opencrab/pack/source_writer.py"], (
-        f"write_vector=False must be used from exactly these two files (the "
-        f"pack_fork orchestrator and source_writer's own node leg): {files}"
+    assert files == [
+        "opencrab/pack/fork.py", "opencrab/pack/importer.py", "opencrab/pack/source_writer.py",
+    ], (
+        f"write_vector=False must be used only by the pack_fork orchestrator, "
+        f"the pack import and source_writer's own node leg: {files}"
     )

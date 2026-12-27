@@ -129,6 +129,10 @@ REFERENCE_KEYS = ("node_id", "source_id", "document_id", "source", "id")
 # 다시 만질 필요가 없다(source/node properties 는 이 목록의 대상이 아니다).
 OWNER_KEYS = ("user_id", "owner_id")
 
+# 저장소가 따로 적는 신원 필드. 옛 행은 속성에도 둔다. 속성으로 다시 쓰면 저장소가 거부한다.
+_NODE_FIELDS = frozenset({"node_type", "node_digest"})
+_EDGE_FIELDS = frozenset({"from_id", "relation", "to_id", "edge_key", "from_type", "to_type", "edge_digest"})
+
 # 적재기가 이름 없는 노드의 id를 대신 적는 자리(`normalize.py`).
 _NAME_KEYS = ("name", "title", "statement")
 
@@ -360,6 +364,19 @@ def remap_props(
 ) -> dict[str, Any]:
     """노드/엣지/소스 properties 에 규칙 3 을 적용한 사본을 돌려준다."""
     return _remap_reference_keys(props, mapping, src_pack=src_pack, dst_pack=dst_pack)
+
+
+def node_content(props: Mapping[str, Any], node_id: str) -> dict[str, Any]:
+    """저장소의 신원 필드를 뺀 노드의 속성."""
+    return {
+        key: value for key, value in props.items()
+        if key not in _NODE_FIELDS and not (key == "node_id" and value == node_id)
+    }
+
+
+def edge_content(props: Mapping[str, Any]) -> dict[str, Any]:
+    """저장소의 신원 필드를 뺀 엣지의 속성."""
+    return {key: value for key, value in props.items() if key not in _EDGE_FIELDS}
 
 
 def leftover_ids(props: Mapping[str, Any], old_ids: Container[str], own_id: str | None = None) -> Counter[str]:
