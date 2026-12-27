@@ -13,6 +13,7 @@ import pytest
 
 from opencrab.ontology.text_cues import (
     _COMMON_PARTICLES,
+    _NAME_ENDINGS,
     JOINED_WEIGHT,
     RARE_NAME,
     SURE_NAMES,
@@ -44,7 +45,7 @@ MARKED = "KT4417 표시는 이송 벨트의 장력이 풀렸다는 뜻이다"
 ])
 def test_an_english_question_looks_for_a_sure_name_with_particles(text, names):
     terms, forms = query_terms(text)
-    assert forms == {name + particle: Form(name, JOINED_WEIGHT, True) for name in names for particle in _COMMON_PARTICLES}
+    assert forms == {name + particle: Form(name, JOINED_WEIGHT, True) for name in names for particle in (*_COMMON_PARTICLES, *_NAME_ENDINGS)}
     assert [term for term in terms if term not in forms] == tokenize(text)
 
 

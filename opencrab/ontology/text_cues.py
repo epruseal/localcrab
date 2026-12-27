@@ -78,6 +78,17 @@ _COMMON_PARTICLES = ("은", "는", "이", "가", "을", "를", "의", "에", "�
                      "에는", "에서는", "까지", "부터", "처럼", "보다", "라는", "이라는", "이란", "란", "이나", "나")
 
 
+# "이다"의 꼴(#1368). 영문이 든 줄기에만 붙인다. 한글 뒤에서는 다른 낱말이 되고("피고인"), 수 뒤에서는 뜻이 갈린다("4인", "3면").
+# 질문에서 떼는 조사의 목록(``PARTICLES``)과 다르다. 문서의 꼴을 만들 때만 쓴다. 실제 글에서 흔한 것만 골랐다.
+# "용"은 넣지 않는다. "KT4417용 필터"는 필터의 글이라, 그런 글이 많으면 KT4417을 설명한 글을 밀어낸다.
+_NAME_ENDINGS = ("이다", "다", "입니다", "인", "이고", "이면", "면", "이므로", "이라", "라", "이었다", "였다", "이지만", "인데",
+                 "이라면", "라면")
+
+
+def _name_endings(stem: str) -> tuple[str, ...]:
+    return _NAME_ENDINGS if re.search(r"[A-Za-z0-9]$", stem) and re.search(r"[A-Za-z]", stem) else ()
+
+
 def words_and_names(text: str) -> list[tuple[str, str | None]]:
     """Return each ``\\w+`` token of a QUERY, with the ASCII name in it when a Korean particle follows the name.
 
@@ -122,8 +133,8 @@ def _fits(stem: str, particle: str) -> bool:
 
 
 def word_forms(stem: str) -> list[str]:
-    """``stem`` alone and with each particle that can follow it."""
-    return [stem, *(stem + particle for particle in PARTICLES if _fits(stem, particle))]
+    """``stem`` alone and with each particle that can follow it. A stem with a Latin letter also gets ``_NAME_ENDINGS``."""
+    return [stem, *(stem + particle for particle in PARTICLES if _fits(stem, particle)), *(stem + end for end in _name_endings(stem))]
 
 
 def stacked_forms(stem: str) -> set[str]:
@@ -288,7 +299,7 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
 
     A name with a particle ("ZX90R에서") counts as the name, as it does without
     the particle. Its other forms find the documents that write the name only
-    with Hangul after it: the name with each common particle, and the fragments
+    with Hangul after it: the name with each common particle or ending, and the fragments
     of the name. They count less than the name (``query_idf``), so a similar
     name, which has some of the fragments, stays below the name. A name of two
     or three characters is a fragment itself and needs only the joined form
@@ -340,13 +351,13 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
                 add(piece, Form(token, 2 * FRAGMENTS_WEIGHT / (len(pieces) + 1), False))
             if (korean or token in sure) and len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
                 # Documents can hold the name only with a particle ("JSON을").
-                for particle in _COMMON_PARTICLES:
+                for particle in (*_COMMON_PARTICLES, *_name_endings(token)):
                     add(token + particle, Form(token, JOINED_WEIGHT, True))
             continue
         tokens.append(name)
         add(token, Form(name, JOINED_WEIGHT, True))
         if len(name) > 3:
-            for particle in _COMMON_PARTICLES:
+            for particle in (*_COMMON_PARTICLES, *_name_endings(name)):
                 add(name + particle, Form(name, JOINED_WEIGHT, True))
             fragments = {name[i:i + n] for n in (2, 3) for i in range(len(name) - n + 1)}
             for fragment in fragments:
