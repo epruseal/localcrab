@@ -34,7 +34,8 @@ from typing import Any
 import numpy as np
 
 from opencrab.ontology.article_refs import index_words
-from opencrab.ontology.code_spell import codes, split_names
+from opencrab.ontology.bm25 import MOST_RESPELLED
+from opencrab.ontology.code_spell import Code, codes, split_names
 from opencrab.ontology.text_cues import (
     OTHER_WEIGHT,
     RARE_NAME_DOCS,
@@ -824,10 +825,12 @@ class _Forms:
         where, counts = self._add_up([np.repeat(where, counts.astype(np.int64)), *others])
         return where, counts, len(where)
 
-    def code_rows(self, forms: list[tuple[str, ...]]) -> list[tuple[tuple[str, ...], np.ndarray]]:
-        """The rows in scope of each occurrence of a code in ``forms``, where a particle or an ending can follow (#1332).
+    def code_rows(self, code: Code, forms: list[tuple[str, ...]]) -> list[tuple[tuple[str, ...], np.ndarray]]:
+        """The rows in scope of each occurrence of ``code`` in ``forms``, where a particle or an ending can follow (#1332).
 
-        A phrase with a word that the index does not have costs a search and finds nothing.
+        A phrase with a word that the index does not have costs a search and finds nothing. A phrase does not see
+        what is between the words ("KT, 4417") or that "a 730" is no code, so the text of a row decides. More rows
+        than ``MOST_RESPELLED`` are not read: such a code is common, and one row more or less changes little.
         """
         found = [(*before, end) for *before, last in forms for end in code_ends(last)]
         if self._listed:
@@ -835,12 +838,22 @@ class _Forms:
                 f"SELECT value FROM json_each(?) WHERE EXISTS (SELECT 1 FROM temp.{WORD_LIST} WHERE term = value)",
                 (json.dumps(sorted({word for phrase in found for word in phrase})),))}
             found = [phrase for phrase in found if known.issuperset(phrase)]
-        rows = [(phrase, *self.rows(" ".join(phrase))) for phrase in found]
-        return [(phrase, np.repeat(where, counts.astype(np.int64))) for phrase, where, counts in rows if len(where)]
+        rows = [(phrase, np.repeat(where, counts.astype(np.int64)))
+                for phrase, (where, counts) in ((phrase, self.rows(" ".join(phrase))) for phrase in found) if len(where)]
+        split = [where for phrase, where in rows if len(phrase) > 1]
+        read = np.unique(np.concatenate(split)) if split else np.zeros(0, dtype=np.int64)
+        if not 0 < len(read) <= MOST_RESPELLED:
+            return rows
+        texts = dict(self._execute(f"SELECT id, c1 FROM {CONTENT} WHERE id IN (SELECT value FROM json_each(?))",
+                                   (json.dumps(self._in_scope.rowids[read].tolist()),)))
+        said = read[[code.said(texts.get(rowid) or "") for rowid in self._in_scope.rowids[read].tolist()]]
+        rows = [(phrase, where if len(phrase) == 1 else where[np.isin(where, said)]) for phrase, where in rows]
+        return [(phrase, where) for phrase, where in rows if len(where)]
 
     def with_code(self, word_rows: WordRows, word: str, others: list[tuple[tuple[str, ...], np.ndarray]]) -> WordRows:
         """``word_rows`` with the rows that write the code of ``word`` in another form. ``others`` is from ``code_rows``."""
-        more = [rows for phrase, rows in others if word not in phrase]  # Else the row has the word already.
+        forms = {word, *word_forms(word)}  # A row with one of these has the word already.
+        more = [rows for phrase, rows in others if forms.isdisjoint((*phrase, "_".join(phrase)))]
         if not more:
             return word_rows
         where, counts, n_rows = word_rows
@@ -938,13 +951,12 @@ def rank(
     said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
     for code in codes(query):
         last = code.source_words[-1]
-        others = forms.code_rows(code.source_forms)
-        same = forms.code_rows([code.source_words]) if code.sure or last.isdecimal() else []
-        counted = word_forms(last)  # ``word_rows`` has no "4417입니다" for a number.
-        more = [*others, *(each for each in same if each[0][-1] not in counted)]
+        others = forms.code_rows(code, code.source_forms)
+        # ``word_rows`` has no "4417입니다" for a number.
+        same = forms.code_rows(code, [code.source_words]) if code.sure or last.isdecimal() else []
         for word in rows_of:
             if (own_word := (word.stems or (word.token,))[-1].lower()) in {*code.source_words, *code.node_words}:
-                rows_of[word] = forms.with_code(rows_of[word], own_word, more)
+                rows_of[word] = forms.with_code(rows_of[word], own_word, [*others, *same])
         if code.sure:
             found = [rows for _phrase, rows in (*others, *same)]
             holding = np.unique(np.concatenate(found)) if found else np.zeros(0, dtype=np.int64)

@@ -119,7 +119,7 @@ def _said_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) ->
     return said
 
 
-def _unread_names(question: str) -> set[str]:
+def unread_names(question: str) -> set[str]:
     """Each word of the codes of ``question``, and each code in one word: what the documents with another form say (#1332)."""
     return {word for code in codes(question) for word in (code.name, *code.node_words)}
 
@@ -135,7 +135,7 @@ def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form], too
     them, so no word of a code is rare then (#1332).
     """
     said = _said_names(question, df, forms).items()
-    unread = _unread_names(question) if too_many else set()
+    unread = unread_names(question) if too_many else set()
     return {name: set(terms) for name, terms in said if terms and name not in unread and sum(df[t] for t in terms) <= RARE_NAME_DOCS}
 
 
@@ -150,7 +150,7 @@ def common_names(question: str, df: Mapping[str, int], forms: dict[str, Form], t
     With two codes nobody knows which one has the many documents, so neither is common for that reason.
     """
     said, sure = _said_names(question, df, forms).items(), sure_names(question)
-    many = _unread_names(question) if too_many and len(codes(question)) == 1 else set()
+    many = unread_names(question) if too_many and len(codes(question)) == 1 else set()
     return frozenset(name for name, terms in said if name in sure and (name in many or sum(df[t] for t in terms) > RARE_NAME_DOCS))
 
 
@@ -279,12 +279,12 @@ class Respelled:
 
     def add(self, key: Any, terms: list[str], text: str, stored: Callable[[str], str] = str) -> None:
         own = read = Counter(terms)
-        names = {code.name for code in codes(self._question) if code.name in self._names and code.pattern.search(text)}
+        names = {code.name for code in codes(self._question) if code.name in self._names and code.said(text)}
         for code in codes(self._question):
             # Only the words of the code change, so the other words of a long text are not split again.
             lost: list[str] = []
             got: list[str] = []
-            for match in code.pattern.finditer(text):
+            for match in code.found(text):
                 end = _REST_OF_WORD.match(text, match.end())[0]  # type: ignore[index]
                 lost += _tokenize(match[0] + end)
                 got += _tokenize(code.asked + end)

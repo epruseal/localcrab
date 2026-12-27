@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from opencrab.ontology.article_refs import index_words
-from opencrab.ontology.code_spell import BEFORE_SPACE, codes, split_names
+from opencrab.ontology.code_spell import BEFORE_SPACE, codes, spaced_codes, split_names
 
 HANGUL_RE = re.compile(r"[가-힣]")
 _JAMO_RE = re.compile(r"[가-힣]?[\u1100-\u11ff]+")
@@ -103,6 +103,12 @@ def _name_endings(stem: str) -> tuple[str, ...]:
     return _NAME_ENDINGS if re.search(r"[A-Za-z0-9]$", stem) and re.search(r"[A-Za-z]", stem) else ()
 
 
+def _has_name(match: re.Match[str], text: str) -> bool:
+    """Whether the name of ``match`` is one. A number after a word and a space is one only in a code: not in "CPU 90도" (#1332)."""
+    number = match[1].rpartition(" ")[2]
+    return number == match[1] or match[1] in spaced_codes(text) or re.search(r"[A-Za-z]", number) is not None
+
+
 def words_and_names(text: str) -> list[tuple[str, str | None]]:
     """Return each ``\\w+`` token of a QUERY, with the ASCII name in it when a Korean particle follows the name.
 
@@ -110,7 +116,7 @@ def words_and_names(text: str) -> list[tuple[str, str | None]]:
     ``("측정", None)``. Hangul that is not a particle can be a part of the name,
     so "LG전자" has no name. A number alone has none either.
     """
-    names = {m.start(2): m.group(2) for m in _NAME_AND_PARTICLE_RE.finditer(text)}
+    names = {m.start(2): m.group(2) for m in _NAME_AND_PARTICLE_RE.finditer(text) if _has_name(m, text)}
     return [(m.group(), names.get(m.start())) for m in re.finditer(r"\w+", text)]
 
 
@@ -130,12 +136,11 @@ def names_before_words(text: str) -> dict[str, str]:
     """``names_before_endings``, also with the end of each code before any other Hangul (#1332).
 
     "KT-4417급 KT4418급" gives ``{"4417급": "4417", "KT4418급": "KT4418"}``. A document can write such a name
-    in a form that no search counts ("MP3" in "MP3플레이어"), so its absence says nothing (#1335). After a space
-    the number mostly has a counter ("HTTP 30분"), so only "급" ends a code there ("KT 4417급").
+    in a form that no search counts ("MP3" in "MP3플레이어"), so its absence says nothing (#1335).
     """
     asked = {code.asked for code in codes(text)}
     return {text[m.start(2):m.end()]: m[2] for m in _NAME_AND_WORD_RE.finditer(text)
-            if m[1] in asked and (" " not in m[1] or text[m.end(2)] == "급") and is_name(m[2]) and not _NAME_AND_PARTICLE_RE.match(text, m.start())} | names_before_endings(text)
+            if m[1] in asked and is_name(m[2]) and not _NAME_AND_PARTICLE_RE.match(text, m.start())} | names_before_endings(text)
 
 
 # 원문 키워드 검색이 한 낱말로 보는 끝(#1063). 질의에서 뗄 때와 꼴을 만들 때 같은 목록을 쓴다. "인"은 넣지 않는다.
@@ -243,7 +248,8 @@ def readings(stems: tuple[str, ...]) -> Iterator[Reading]:
 def question_words(text: str) -> list[Word]:
     """Return each ``\\w+`` token of a QUERY with its readings, in query order (#1063)."""
     out: list[Word] = []
-    for unit in _UNIT_RE.findall(text):
+    spaced = tuple(spaced_codes(text))
+    for unit in (unit for found in _UNIT_RE.findall(text) for unit in ([found] if found.startswith(spaced) else found.split(" "))):
         out += [Word(token, (name,) if name else _stems(token)) for token, name in words_and_names(unit)]
         number = out[-1].token
         if number != unit and number.isdecimal() and re.search(r"[A-Za-z]", unit):
@@ -253,7 +259,7 @@ def question_words(text: str) -> list[Word]:
 
 def without_particles(text: str) -> str:
     """Return ``text`` without the particles that ``words_and_names`` finds."""
-    return _NAME_AND_PARTICLE_RE.sub(r"\1", text)
+    return _NAME_AND_PARTICLE_RE.sub(lambda match: match[1] if _has_name(match, text) else match[0], text)
 
 
 # #1218: a name that this many documents of the searched packs hold, or fewer, points to its documents.
@@ -298,6 +304,11 @@ _MEASURE_RE = re.compile(
     r"|k?n|[kmh]?pa|bar|psi|db|lm|lx|k?cal|k?j|[fr]pm|fps|dpi|px|pt|r?em|[cfkpix])", re.IGNORECASE)
 
 
+def is_measure(word: str) -> bool:
+    """Whether ``word`` is a number with a unit ("220V")."""
+    return _MEASURE_RE.fullmatch(word) is not None
+
+
 def sure_names(text: str) -> set[str]:
     """The names of a QUESTION that no common word looks like, in lower case (#1322).
 
@@ -307,7 +318,7 @@ def sure_names(text: str) -> set[str]:
     """
     names = question_names(text)
     return {word.lower() for word in _WORD_RE.findall(text) if word.lower() in names and _SURE_NAME_RE.match(word)
-            and not _MEASURE_RE.fullmatch(word)} | split_names(text)
+            and not is_measure(word)} | split_names(text)
 
 
 WordCounts = tuple[int, Mapping[str, int]]

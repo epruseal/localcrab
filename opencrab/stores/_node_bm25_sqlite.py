@@ -818,8 +818,8 @@ def _search(
         name_slots,
         query_idf,
         rare_names,
+        unread_names,
     )
-    from opencrab.ontology.code_spell import codes
     from opencrab.ontology.pack_provenance import scope_pack_id
     from opencrab.ontology.text_cues import (
         WordHits,
@@ -921,7 +921,7 @@ def _search(
     # #1302: a row that waits for the index can hold a name that the index does not have.
     absent = None if n_seen else absent_names(question, scope_df, forms)
     if absent and too_many:
-        absent -= {code.name for code in codes(question)}  # One of them has these documents.
+        absent -= unread_names(question)  # One of them has these documents.
     rare_terms = {term for terms in rare.values() for term in terms}
     sure = sure_names(question) & rare.keys()
     common = common_names(question, scope_df, forms, too_many)

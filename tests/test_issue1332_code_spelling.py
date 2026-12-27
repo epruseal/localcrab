@@ -18,6 +18,7 @@ from opencrab.common.pack_anchor import CREATOR, FORK_CREATOR, FORK_SOURCE
 from opencrab.ontology import bm25, code_spell
 from opencrab.ontology import query as query_module
 from opencrab.ontology.code_spell import as_asked, codes, split_names
+from opencrab.ontology.pack_registry import PackInfo, score_packs
 from opencrab.ontology.reranker import _cross_scores
 from opencrab.ontology.text_cues import (
     JOINED_WEIGHT,
@@ -32,6 +33,7 @@ from opencrab.ontology.text_cues import (
     question_words,
     sure_names,
     tokenize,
+    words_and_names,
 )
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _source_fts_rank as source_rank
@@ -74,8 +76,39 @@ def test_no_code(question):
     assert codes(question) == () and code_phrases(question) == {} and as_asked(question, "KT-4417 A 3") == "KT-4417 A 3"
 
 
-def test_many_forms_leave_out_the_place_inside_the_letters():
-    assert len(codes("ABCD1-EFGH2-IJKL3")[0].source_forms) == 2 ** 5 - 1
+def test_a_code_with_many_places_splits_only_where_the_question_splits_it():
+    """꼴이 너무 많아지지 않게, 나눌 자리가 넷을 넘으면 질문이 나눈 자리에서만 잇거나 나눈다."""
+    assert codes("AB12-CD34-E5")[0].source_forms == [("ab12", "cd34e5"), ("ab12cd34", "e5"), ("ab12cd34e5",)]
+    assert len(codes("QX1-R20")[0].source_forms) == 2 ** 3 - 1
+    assert len(codes("ABCDE1-FGHIJ1")[0].source_forms) == 2 ** 3 - 1, "영문의 안쪽 자리까지 나누면 너무 많다"
+    assert [code.name for code in codes("the 3M1234")] == ["3m1234"]
+
+
+@pytest.mark.parametrize("question", [
+    "CPU 90도 넘으면 위험해?", "TV 100만 원 이하", "GPU 8장", "API 30초", "MT 100인 이상", "CPU 90% 넘으면", "SSD 512GB", "SSD 512GB는",
+    "in 2024", "from 110 to 730 volts", "The 300 a 730", "It's 300"])
+def test_a_word_and_a_number_are_not_always_a_code(question):
+    """빈칸 뒤의 숫자에 세는 말이나 단위가 붙거나 앞이 영어의 짧은 기능어이면 코드가 아니다. 낱말도 코드가 없을 때처럼 나눈다."""
+    assert codes(question) == () and split_names(question) == set()
+    assert not {name for _token, name in words_and_names(question) if name and name.isdecimal()}
+    assert not [word for word in question_words(question) if word.token.isdecimal() and word.stems]
+
+
+@pytest.mark.parametrize(("question", "sure"), [
+    ("KT 4417로", True), ("KT 4417급", True), ("KT-4417도", True), ("KT-4417인", True), ("IS 300", True), ("KT\u20114417", True), ("B-101호", False)])
+def test_the_word_after_a_code_tells_whether_it_is_sure(question, sure):
+    [code] = codes(question)
+    assert code.sure == sure
+
+
+@pytest.mark.parametrize(("question", "text", "read"), [
+    ("A730", "a 730 page. A 730 page. A-730은 A730", "a 730 page. A 730 page. A730은 A730"),
+    ("S47", "The company's 47 stores. COMPANY\u2019S 47. size s 47 S 47", "The company's 47 stores. COMPANY\u2019S 47. size s 47 S47"),
+    ("NO47", "No 47 no 47 No.47 NO 47 no-47", "No 47 no 47 No.47 NO47 NO47"),
+    ("CPU90", "CPU 90도 CPU 90% CPU 90.5 CPU 90은 CPU-90도", "CPU 90도 CPU 90% CPU 90.5 CPU90은 CPU90도"),
+    ("KT4417", "KT 4417개 KT 4417급 kt 4417, KT, 4417", "KT 4417개 KT4417급 KT4417, KT, 4417")])
+def test_a_text_has_a_code_only_where_a_reader_sees_one(question, text, read):
+    assert as_asked(question, text) == read
 
 
 @pytest.mark.parametrize(("question", "names"), [
@@ -302,10 +335,94 @@ def test_the_cross_score_reads_the_form_of_the_question():
     assert scores["same"] == scores["split"] == 1.0 > scores["next"] > 0
 
 
+# ───────────────────── 코드로 보이기만 하는 글 ─────────────────────
+
+
+@pytest.mark.parametrize("where", ["source", "node"])
+@pytest.mark.parametrize(("question", "right", "wrong"), [
+    ("CPU 90도 넘으면 위험해?", "CPU 90도 이상은 위험하다. 냉각을 점검한다", "CPU 90% 사용률 경고를 보낸다"),
+    ("TV 100만 원 이하 추천", "TV 100만 원 이하 제품을 추천한다", "TV 100 인치 제품 목록이다")])
+def test_a_measure_after_a_word_marks_no_text(store, where, question, right, wrong):  # noqa: F811
+    """질문과 똑같이 적은 글을 두고 숫자만 같은 글이 드문 식별자의 몫을 받지 않는다."""
+    rows = {**OTHER, "right": right, "wrong": wrong}
+    of_sources, of_nodes, ask = store({}, rows) if where == "source" else store(rows, {})
+    hits = (of_sources if where == "source" else of_nodes)(question)
+    assert hits[0]["node_id"] == "right" and not any(SURE_NAMES in hit for hit in hits)
+    assert ask(question).results[0].node_id == "right"
+
+
+def test_a_measure_after_a_word_chooses_no_pack():
+    packs = [PackInfo(pack_id="hills", title="명산 100 안내")]
+    assert score_packs("TV 100만 원 이하 추천", packs) == []
+
+
+@pytest.mark.parametrize("where", ["source", "node"])
+@pytest.mark.parametrize(("question", "text"), [
+    ("S47 사료", "The company's 47 stores sell furniture"), ("A730 사료", "She wrote a 730 page book"), ("TO730 사료", "It runs from 110 to 730 volts"),
+    ("KT4417 사료", "부품은 KT, 4417 개를 센다"), ("NO47 사료", "No.47 펌프를 점검한다"), ("CPU90 사료", "CPU 90도 이상은 위험하다")])
+def test_a_text_that_only_has_the_words_of_a_code_does_not_hide_that_it_is_absent(store, where, question, text):  # noqa: F811
+    rows = {**OTHER, "near": text}
+    of_sources, of_nodes, ask = store({}, rows) if where == "source" else store(rows, {})
+    name = question.split()[0]
+    hits = (of_sources if where == "source" else of_nodes)(question)
+    assert not any(SURE_NAMES in hit for hit in hits) and name.lower() in hits.absent_names
+    assert [name in line for line in _lines(ask(question))] == [True]
+
+
+@pytest.mark.parametrize("where", ["source", "node"])
+@pytest.mark.parametrize(("question", "text"), [("TO-730 사료", "It runs from 110 to 730 volts"), ("KT-4417 사료", "부품은 KT, 4417 개를 센다")])
+def test_a_text_with_the_words_of_a_split_code_is_not_marked(store, where, question, text):  # noqa: F811
+    rows = {**OTHER, "near": text}
+    of_sources, of_nodes, _ = store({}, rows) if where == "source" else store(rows, {})
+    hits = (of_sources if where == "source" else of_nodes)(question, 50)
+    assert "near" in {hit["node_id"] for hit in hits} and not any(SURE_NAMES in hit for hit in hits)
+
+
+@pytest.mark.parametrize("where", ["source", "node"])
+def test_other_texts_with_the_words_of_a_code_do_not_make_it_common(store, where):  # noqa: F811
+    rows = {**OTHER, **{f"page{i:02d}": f"She wrote a 730 page book about region {i}" for i in range(12)}, "right": "A-730 가격은 비싸다"}
+    of_sources, of_nodes, ask = store({}, rows) if where == "source" else store(rows, {})
+    hits = (of_sources if where == "source" else of_nodes)("A730 가격")
+    assert [hit["node_id"] for hit in hits if SURE_NAMES in hit] == ["right"] and hits.common_names == frozenset()
+    assert ask("A730 가격").results[0].node_id == "right"
+
+
+def test_too_many_sources_are_not_read(make, monkeypatch):  # noqa: F811
+    """원문이 상한을 넘으면 글을 읽지 않고 구문이 맞은 행을 모두 받는다. 그 코드가 없다고 하지 않는다."""
+    hq = make({}, {**OTHER, "one": "KT-4417 벨트", "two": "KT, 4417 상자"})
+    found = []
+    for most in (2, 1):
+        monkeypatch.setattr(source_rank, "MOST_RESPELLED", most)
+        hits = hq._fts_search("KT4417", None, 5, pack_ids=["a"])
+        found.append({hit["node_id"] for hit in hits})
+        assert not hits.absent_names
+    assert found == [{"one"}, {"one", "two"}]
+
+
+@pytest.mark.parametrize("question", ["kt_4417 뜻", "KT-4417 뜻", "KT 4417 뜻", "QX1-R20 뜻"])
+def test_the_source_search_counts_a_code_once(make, monkeypatch, question):  # noqa: F811
+    """낱말의 꼴로 이미 센 자리를 코드의 꼴로 또 세지 않는다. 다른 꼴을 찾지 않을 때와 점수가 같다."""
+    asked = question.split(" 뜻")[0]
+
+    def score(ending: str) -> float:
+        [hit] = make({}, {**OTHER, "right": f"{asked}{ending} 부품"})._fts_search(question, None, 5, pack_ids=["a"])
+        return hit["score"]
+
+    found = {ending: score(ending) for ending in ("", "은", "이다")}
+    monkeypatch.setattr(source_rank._Forms, "code_rows", lambda *_a: [])
+    assert set(found.values()) == {score("은")}
+
+
+def test_a_part_of_a_code_in_too_many_documents_is_not_told_as_absent(make, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(bm25, "MOST_RESPELLED", 1)
+    hq = make({**OTHER, "one": "QX1R20 벨트", "two": "QX1R20 상자"})
+    assert _nodes(hq, "QX1-R20 사양").absent_names == frozenset()
+
+
 # ───────────────────── 코드가 없는 질문 ─────────────────────
 
 
-@pytest.mark.parametrize("question", ["이송 벨트가 멈추면", "lantern_sync error", "250kg이면", "A-3동 LG전자", "제38조제1항 별표 13의", "신형KT4417"])
+@pytest.mark.parametrize("question", ["이송 벨트가 멈추면", "lantern_sync error", "250kg이면", "CPU 90도 넘으면", "in 2024", "A-3동 LG전자", "제38조제1항 별표 13의", "신형KT4417"])
 def test_a_question_without_a_code_reads_nothing_more(make, monkeypatch, question):  # noqa: F811
     hq = make({**OTHER, **NEAR}, {**OTHER, **NEAR})
     def never(*_a: Any, **_kw: Any) -> Any:
@@ -334,10 +451,12 @@ def test_a_question_without_a_code_reads_nothing_more(make, monkeypatch, questio
 @pytest.fixture(params=[True, False], ids=["split-is-sure", "split-is-not-sure"])
 def split_is_sure(request, monkeypatch):
     monkeypatch.setattr(code_spell, "SPLIT_IS_SURE", request.param)
-    codes.cache_clear()
+    for cached in (codes, code_spell._all_codes):
+        cached.cache_clear()
     yield request.param
     monkeypatch.undo()
-    codes.cache_clear()
+    for cached in (codes, code_spell._all_codes):
+        cached.cache_clear()
 
 
 def _weighed(hq: Any, question: str) -> tuple[float, float, list[tuple[str | None, float]]]:
