@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 from pathlib import Path
 
@@ -547,10 +548,10 @@ def test_a_word_with_its_particle_in_a_description_does_not_hide_the_title() -> 
 
 
 def test_each_pack_keeps_the_better_of_the_two_readings() -> None:
-    """네 글자가 넘는 줄기는 설명의 조각이 아니다. 줄기로만 물으면 둘째 팩이 빠진다."""
+    """네 글자가 넘는 줄기는 설명의 조각이 아니다. 조사까지 같은 꼴이 줄기로 찾은 것보다 앞이다(#1298)."""
     packs = [PackInfo(pack_id="a", title="물류센터"), PackInfo(pack_id="b", description="물류센터는 넓다")]
     assert _found("물류센터는", packs) == [("a", 55.0), ("b", 3.0)]
-    assert _found("물류센터", packs) == [("a", 55.0)]
+    assert _found("물류센터", packs) == [("a", 55.0), ("b", 2.5)]
 
 
 def test_a_word_that_ends_like_a_particle_stays_when_a_pack_has_it_as_a_name() -> None:
@@ -582,3 +583,76 @@ def test_every_pack_that_shows_its_id_scores_alike(tmp_path: Path) -> None:
     assert _found("official prompts", load_candidates([{"pack_id": ids[3], "title": "Human words"}], tmp_path)) == [(ids[3], 2.0)]
     # 그래프를 읽지 못해도 제목이 없는 팩은 id로 보이고 id로 찾는다.
     assert [pack.id_is_title for pack in load_candidates(rows, tmp_path)] == [True] * 5 + [False]
+
+
+# ---------------------------------------------------------------------------
+# #1298: 붙여 쓴 제목, 설명에서 조사와 붙은 긴 이름, 한 글자 이름.
+# ---------------------------------------------------------------------------
+
+_NAMES = [PackInfo(pack_id="stars", title="별자리 이야기"), PackInfo(pack_id="soil", title="정원, 흙"),
+          PackInfo(pack_id="air", description="하늘길법과 관제 절차의 전문을 담은 팩")]
+
+
+@pytest.mark.parametrize(("question", "pack_id", "score"), [
+    ("별자리 이야기", "stars", 60.0), ("별자리이야기", "stars", 4.5), ("별자리이야기를 읽고 싶다", "stars", 4.5),
+    ("관제", "air", 3.0), ("하늘길법", "air", 2.5), ("하늘길법 제3조", "air", 2.5), ("하늘길법에서", "air", 2.5),
+    ("정원", "soil", 5.0), ("흙", "soil", 0.1), ("흙 고르는 법", "soil", 0.1),
+])
+def test_a_name_finds_its_pack_in_each_way_to_write_it(question, pack_id, score) -> None:
+    assert _found(question, _NAMES) == [(pack_id, score)]
+
+
+@pytest.mark.parametrize(("question", "text", "found"), [
+    ("자리이야기", "별자리 이야기", False),  # 낱말의 가운데에서 시작한다.
+    ("이야기정원", "이야기, 정원", False),  # 문장부호는 빈칸이 아니다.
+    ("별자리이야기", "별 자리\n이야기와 책", True), ("별자리이야기", "별자리 이야기책", False),
+    ("서울시청", "서울시 청소년 시설", False), ("서울시청", "서울시청소년", False), ("서울시청", "서울시청에서는", True),
+    ("zx90", "ZX90R", False), ("90r", "ZX90R", False), ("zx90r", "ZX 90 R", True), ("zx90", "zx90의 규격", True),
+    ("k2관세", "K2 관세의 세율", True), ("관세2024", "관세 20245", False),
+])
+def test_a_word_is_held_only_from_the_first_letter_of_a_word(question, text, found) -> None:
+    for pack in (PackInfo(pack_id="p", title=text), PackInfo(pack_id="p", description=text)):
+        assert (score_pack(question, pack)[0] > 0) is found
+
+
+def test_a_word_as_it_is_written_is_before_the_same_word_with_spaces() -> None:
+    packs = [PackInfo(pack_id="a", title="별자리 이야기"), PackInfo(pack_id="b", title="별자리이야기 모음"),
+             PackInfo(pack_id="c", description="별자리 이야기"), PackInfo(pack_id="d", description="별자리이야기 모음"),
+             PackInfo(pack_id="e", title="별자리 이야기", keywords=["별자리이야기"])]
+    assert _found("별자리이야기", packs) == [("b", 5.0), ("e", 5.0), ("a", 4.5), ("d", 3.0), ("c", 2.5)]
+
+
+def test_a_stem_that_a_title_holds_without_its_spaces_does_not_lower_another_pack() -> None:
+    """앞의 해석을 버리면 설명에 조사까지 같은 꼴로 적은 팩의 점수가 내려간다."""
+    packs = [PackInfo(pack_id="a", title="증명서 발급 안내", description="서울시청에서 신청"),
+             PackInfo(pack_id="b", title="우편 발급 안내", description="발급 절차"), PackInfo(pack_id="c", title="서울 시청")]
+    assert _found("서울시청에서 발급을", packs) == [("a", 8.0), ("b", 8.0), ("c", 4.5)]
+
+
+def test_a_word_in_the_title_and_the_description_counts_once_without_spaces() -> None:
+    assert score_pack("별자리이야기", PackInfo(pack_id="p", title="별자리 이야기", description="별자리 이야기")) == (4.5, ["별자리이야기"])
+
+
+def test_a_one_letter_name_counts_only_where_no_longer_word_matches() -> None:
+    packs = [PackInfo(pack_id="letters", title="맥, 혈", keywords=["침"], tags=["뜸"]), PackInfo(pack_id="long", description="고혈압 안내"),
+             PackInfo(pack_id="prose", description="혈 맥"), PackInfo(pack_id="number", title="3 권")]
+    assert _found("고혈압 혈 맥 침 뜸", packs) == [("long", 3.0), ("letters", 0.4)]
+    assert _found("3", packs) == []
+    many = "가나다라마바사아자차카타파하"
+    words = " ".join(set(many) - {"가"})  # "가"는 조사라 세지 않는다.
+    assert _found(words, [PackInfo(pack_id="p", title="x " + words)]) == [("p", 0.9)]
+    assert _found("흙", [PackInfo(pack_id="흙-기록", id_is_title=True)]) == [("흙-기록", 0.1)]
+
+
+def test_a_title_that_led_for_its_own_words_still_leads() -> None:
+    """지어낸 이름의 팩에서 제목의 낱말로 묻는다. 띄어 쓴 팩이 똑같이 적은 팩을 밀어내지 않는다."""
+    parts = "하늘 길 별자리 이야기 관제 절차 정원 흙 농장 사과 물류 센터 기록 안내 법 규칙 고속 도로 지도 바다".split()
+    rng = random.Random(1298)
+    for _round in range(20):
+        titles = sorted({"".join(rng.choice(["", " ", ", "]) + rng.choice(parts) for _ in range(rng.randrange(1, 5))).strip(" ,")
+                         for _ in range(25)})
+        packs = [PackInfo(pack_id=f"p{i:02}", title=title) for i, title in enumerate(titles)]
+        for pack in packs:
+            for word in re.findall(r"\w{4,}", pack.title):
+                assert word in re.findall(r"\w+", score_packs(word, packs)[0][0].title)
+

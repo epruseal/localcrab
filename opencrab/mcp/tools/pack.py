@@ -1421,7 +1421,8 @@ def content_pack_list(
         ``load_candidates`` (#91), and packs scoring zero are dropped.
         Ordering is ``(score desc, pack_id asc)``.
     limit:
-        Cap on returned packs. Defaults to 10 when ``query`` is given.
+        Cap on returned packs. Defaults to 10 when ``query`` is given. A negative
+        number is an error (#1299).
 
     NOTE: pack_ingest calls this with NO arguments on purpose — its pack_id
     existence check is an exact membership test against the FULL list a
@@ -1433,6 +1434,14 @@ def content_pack_list(
     from opencrab.mcp.tools import _clean_str, _get_context
     from opencrab.ontology.pack_registry import candidate_titles, load_candidates
     from opencrab.pack.ownership import list_packs_for, origin_fields
+
+    from .graph import _checked_limit
+
+    if limit is not None:
+        try:
+            limit = _checked_limit(limit)
+        except ValueError as exc:
+            return {"error": str(exc)}
 
     ctx = _get_context()
     graph = ctx["graph"]
@@ -1494,7 +1503,7 @@ def content_pack_list(
             "min_nodes_applied": min_nodes_applied,
             "packs": packs,
         }
-        if limit is not None and limit >= 0 and total > limit:
+        if limit is not None and total > limit:
             response["total"] = limit
             response["packs"] = packs[:limit]
             response["truncated"] = True
@@ -1503,7 +1512,7 @@ def content_pack_list(
     scanned = len(enriched)
     ranked = _rank_packs(query, enriched, candidates or [])
     effective_limit = _QUERY_DEFAULT_LIMIT if limit is None else limit
-    truncated = effective_limit >= 0 and len(ranked) > effective_limit
+    truncated = len(ranked) > effective_limit
     if truncated:
         ranked = ranked[:effective_limit]
     response = {
