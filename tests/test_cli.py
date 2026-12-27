@@ -766,7 +766,7 @@ class TestQuery:
         )
         assert stores.doc.supports_keyword
         flow.seed_source_rows(stores.doc, "pack-a", ["fx:1"], spec["source"])
-        flow.install_vector_leg(mock_vector_store, monkeypatch, "pack-a", ["fx:1"], spec["vector"])
+        flow.install_vector_leg(mock_vector_store, monkeypatch, "pack-a", ["fx:1"], spec["vector"], lost_row=spec["transformed"])
 
         recorded = []
         original = HybridQuery.query

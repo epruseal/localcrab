@@ -1395,6 +1395,14 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - 이 보충은 순위와 접기가 끝난 뒤에 돌려줄 결과와 접힌 구성원에만 한다. id, 순서, 점수는 그대로다. 접기는 보충할 본문을 미리
   보므로 그 본문이 같은 결과는 이미 접혀 있다(#1301).
 - 원문이 항목 상한에 닿으면 노드의 글을 붙이지 않는다.
+- 고쳐 쓰는 사이에 물어도 결과 하나가 한 때의 글과 값을 내게 한다(#1371). 검색 갈래는 저장소를 서로 다른 때에 읽는다. 찾은 원문은 지금
+  저장된 행의 글과 값으로 보이고, 벡터만 옛 글로 남은 행(#1358)도 같다. 저장된 행의 공간이 `spaces`에 없으면 그 적중을 뺀다. 저장된 행이
+  없으면 찾은 글을 증명 없이 그대로 둔다. 앞세운 팩을 다시 찾을 때(#1205)는 글이 앞에서 읽은 행과 다른 적중의 행만 한 번 더 읽는다.
+  낱말 검색이 찾은 노드는 지금 저장된 속성으로 보인다. 관계를 붙일 때(#1151)와 같은 읽기를 쓰므로 읽는 수는 늘지 않는다. 노드의 `text`가 id가 같은
+  원문과 본디 다르면 둘 다 보인다. 찾은 뒤에 바뀌었는데 원문과 다르거나, 원문과 다른데 다시 읽지 못하면 `text`만 뺀다. 시각을 정한 질의(`valid_at` 등)는
+  찾은 글을 그대로 둔다. 결과 id는 그래프 확장과 다른 갈래가 이미 쓰므로 바꾸지 않는다. 한계: 순위, 드문 이름의 표시(#1302), 재정렬 서버에
+  보내는 글과 접힌 구성원의 노드는 찾을 때의 것이다. 원문 행을 읽은 뒤(앞세운 팩의 검색이나 재정렬 서버를 기다리는 사이)에 쓰면 노드에만 있는
+  제목과 날짜가 원문보다 새것일 수 있다. 다섯 파일 저장소는 노드와 원문을 따로 커밋하므로 그 사이에 물으면 두 글이 함께 보일 수 있다.
 - 벡터 행이 노드의 색인용 글인지는 글이 아니라 메타데이터의 키로 가른다(`is_node_document`). 포크는 옛 id가 든 글을 그대로 복사하고,
   원문도 자기 id로 시작할 수 있기 때문이다. 한계: 팩 파일의 청크가 `document_id` 없이 `metadata`에 자기 id와 같은 `node_id`만 가지면
   키가 노드와 같다. 이런 청크는 벡터만 찾았고 원문의 증명도 읽지 못했을 때 노드로 보인다.
@@ -1931,6 +1939,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `graph: N revision nodes could not be read` | 원문으로만 맞은 개정본 N개의 노드를 읽지 못했다. 결과는 있고 `provenance`가 없다 |
 | `graph: the relations between the results could not be read` | 결과는 모두 있고, 결과끼리의 엣지만 `graph_context`에 없다(#1151) |
 | `graph: the relations of N of M results could not be read` | 결과는 모두 있고, 그 N개에 `relations`가 없다(#1151) |
+| `lookup: the node or the source row of N ids could not be read` | 결과를 꾸미려고 읽은 노드나 원문 행 가운데 N개의 id를 읽지 못했다. 결과는 있고 날짜, 출처, 원문의 위치자, `canonical`이 빠졌을 수 있다. 개정본의 줄이 센 id는 세지 않는다(#1372) |
 | `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
 | `graph: the wider keyword search failed` | REST 대체 검색이 그래프를 쓰지 못했다. `keyword_fallback`에 나올 적중이 빠졌을 수 있다. |
 

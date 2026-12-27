@@ -14,7 +14,7 @@ from opencrab import locking
 from opencrab.cli import main
 from opencrab.config import get_settings
 from opencrab.ontology import article_refs
-from opencrab.ontology.query import HybridQuery, _source_provenance
+from opencrab.ontology.query import HybridQuery, _proven_source
 from opencrab.ontology.reranker import Reranker
 from opencrab.ontology.text_cues import SURE_NAMES, question_words
 from opencrab.pack.audit_prune import PAUSE
@@ -156,7 +156,8 @@ def test_write_metadata_and_first_index_agree(store):
 def _evidence(docs, pack):
     from opencrab.mcp import tools
 
-    proof, metadata = _source_provenance(docs, "law", TEXT, permitted_packs=[pack])
+    proof, row = _proven_source(docs, "law", [pack])
+    metadata = row["metadata"]
     with patch.object(tools, "_get_context", return_value={"docs": docs}), \
             patch.object(tools, "_current_read_scope", return_value={pack}):
         part = tools.ontology_get_source_range({"version": "1", **proof}, 0, len(TEXT.encode()))

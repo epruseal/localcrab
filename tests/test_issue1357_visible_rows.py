@@ -296,7 +296,7 @@ def test_a_folded_result_does_not_repeat_a_cut_text(env, proven):
         for n in range(3):
             _row(env, f"{key}{n}", f"도면 {n} " + "가" * 1500, node_id=key)
     if not proven:
-        env.monkeypatch.setattr("opencrab.ontology.query._source_provenance", lambda *_args, **_kw: None)
+        env.monkeypatch.setattr("opencrab.ontology.query._proven_source", lambda *_args, **_kw: None)
     [r] = env.query("도면", use_bm25=False)["results"]
     [member] = r["metadata"]["folded_duplicates"]["members"]
     assert len(r["text"]) == LIMIT and ("text" in member) is not proven

@@ -267,8 +267,45 @@ def test_store_exception_degrades_to_unresolved():
     graph.available = True
     graph.get_node_by_id_scoped.side_effect = RuntimeError("store down")
     results = [{"node_id": "claude/tdm/abc"}]
-    enrich(graph, results, pack_ids=PACK_IDS)
-    assert results[0]["canonical"]["reason"] == "node_not_found"
+    failed: set[str] = set()
+    enrich(graph, results, pack_ids=PACK_IDS, failed=failed)
+    assert results[0]["canonical"] == {
+        "resolved": False, "reason": "lookup_failed", "requested_node_id": "claude/tdm/abc"}
+    assert failed == {"claude/tdm/abc"}
+
+
+class HalfGraph(FakeGraph):
+    """``broken``의 id는 읽다가 실패한다."""
+
+    broken = "broken"
+
+    def get_node_by_id_scoped(self, node_id, pack_ids):
+        found = super().get_node_by_id_scoped(node_id, pack_ids)
+        if node_id == self.broken:
+            raise RuntimeError("disk")
+        return found
+
+
+def test_only_the_failed_id_is_unknown():
+    """읽지 못한 노드와 없는 노드를 가른다. 실패한 id는 결과마다 다시 읽지 않는다(#1372)."""
+    graph = HalfGraph({"claude/tdm/abc": TEXT_UNIT})
+    items = [_graph_result(1, {"from_id": other, "to_id": "claude/tdm/abc"}) for other in ("broken", "ghost", "broken")]
+    items += [{"node_id": "broken"}, {"node_id": "ghost"}, _graph_result(1, {"from_id": "claude/tdm/abc", "to_id": "broken"})]
+    failed: set[str] = set()
+    enrich(graph, items, pack_ids=PACK_IDS, failed=failed)
+    assert [item["graph_context"]["edge"]["reason"] for item in items[:3]] == ["lookup_failed", "endpoint_not_found", "lookup_failed"]
+    assert [item["canonical"]["reason"] for item in items[3:5]] == ["lookup_failed", "node_not_found"]
+    assert items[5]["graph_context"]["edge"]["reason"] == "lookup_failed"
+    assert failed == {"broken"} and graph.calls.count("broken") == 1
+
+
+def test_an_unread_document_is_not_replaced_by_another_one():
+    """앞 후보를 읽지 못하면 뒤 후보를 문서로 알리지 않는다. 뒤 후보는 다른 문서일 수 있다(#1372)."""
+    graph = HalfGraph({"n": {**TEXT_UNIT, "document_id": "resource:session:1"}, "resource:session:1": DOCUMENT})
+    for row, want in (("broken", None), ("ghost", "resource:session:1")):
+        items = [{"node_id": "n", ROW_DOCUMENT_ID: row}]
+        enrich(graph, items, pack_ids=PACK_IDS)
+        assert items[0]["canonical"]["document_id"] == want
 
 
 # ---------------------------------------------------------------------------

@@ -260,7 +260,7 @@ def test_query_and_range_require_same_scalar_source_id(case):
         row["source_id"] = "s2"
         row["_source_classification"]["source_id"] = "s2"
     reader = rows_mod._Reader(row)
-    proof = query_mod._source_provenance(reader, "s1", rows_mod.TEXT, permitted_packs={rows_mod.PACK})
+    proof = query_mod._proven_source(reader, "s1", {rows_mod.PACK})
     response = rows_mod._range(reader)
     if case == "scalar":
         assert proof is not None and response["text"] == rows_mod.TEXT

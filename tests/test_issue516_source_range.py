@@ -92,9 +92,7 @@ CASES = [
 @pytest.mark.parametrize(("row", "allowed"), CASES)
 def test_query_range_row_payload_agree(row, allowed):
     reader = _Reader(row)
-    proof = query_mod._source_provenance(
-        reader, "s1", TEXT, permitted_packs={PACK}
-    )
+    proof = query_mod._proven_source(reader, "s1", {PACK})
     response = _range(reader)
     assert (proof is not None) is allowed
     if allowed:
@@ -102,7 +100,7 @@ def test_query_range_row_payload_agree(row, allowed):
             "source_id": "s1",
             "pack_id": PACK,
             "source_digest": strict_utf8_digest(TEXT),
-        }, row["metadata"])
+        }, row)
         assert response["text"] == TEXT
     else:
         assert response == {"error": "full_text_unavailable"}
@@ -110,10 +108,10 @@ def test_query_range_row_payload_agree(row, allowed):
 
 def test_query_provenance_rejects_a_changed_result_body():
     # The row is valid, but the result body differs from the stored body.
-    reader = _Reader(_row())
-    assert query_mod._source_provenance(
-        reader, "s1", TEXT + " cut", permitted_packs={PACK}
-    ) is None
+    rows = query_mod._SourceRows(_Reader(_row()))
+    for text, proven in ((TEXT, True), (TEXT + " cut", False)):
+        hit = query_mod._with_row({"text": text}, rows, "s1", query_mod.PackScope({PACK}), None, False)
+        assert hit["text"] == text and ("_query_provenance" in hit) is proven
 
 
 def test_range_reports_a_changed_digest_as_stale():
@@ -134,7 +132,7 @@ def test_query_and_range_use_the_shared_validator(monkeypatch):
     # 범위 도구는 공유 모듈의 source_range_from_record를 거쳐 같은 검사 함수를 부른다(#845).
     monkeypatch.setattr(shared, "validate_source_row_payload", recording)
     reader = _Reader(_row())
-    assert query_mod._source_provenance(reader, "s1", TEXT, permitted_packs={PACK})
+    assert query_mod._proven_source(reader, "s1", {PACK})
     assert _range(reader)["text"] == TEXT
     assert calls == ["s1", "s1"]
 

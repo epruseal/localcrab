@@ -345,7 +345,7 @@ def test_mcp_enriches_members_and_leaves_caller_metadata_alone():
     hybrid.query = MagicMock(return_value=outcome)
     ctx = _stub_context(hybrid, sql=_real_sql_with_owned_pack(PACK))
 
-    def fake_enrich(graph, results, pack_ids):
+    def fake_enrich(graph, results, pack_ids, failed):
         for item in results:
             item["canonical"] = {"node_id": item["node_id"]}
         return results
