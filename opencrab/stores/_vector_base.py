@@ -343,18 +343,20 @@ class InvalidEmbeddingError(ValueError):
 
 
 def validate_vector_values(vectors: list[list[float]]) -> None:
-    """Check the batch in the precision that both stores use."""
+    """Refuse a batch with a vector that has no usable cosine distance in float32, the precision of both stores.
+
+    The squares of a very short or very long vector leave the range of float32. Such a
+    vector gets a wrong distance to every question. A stored vector that is copied is not checked.
+    """
     if not len(vectors):
         return
     import numpy as np
 
-    # A wide sum cannot overflow on finite float32 values. Opposite signs can cancel,
-    # so check for zero rows separately.
     try:
         with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-            rows = np.asarray(vectors, dtype=np.float32)
-            if math.isfinite(rows.sum(dtype=np.float64)) and rows.any(axis=1).all():
-                return
+            lengths = np.linalg.norm(np.asarray(vectors, dtype=np.float32).astype(np.float64), axis=1)
+        if ((lengths > 1e-9) & (lengths < 1e18)).all():
+            return
     except (OverflowError, ValueError, TypeError):
         pass
     raise InvalidEmbeddingError("Each embedding must be finite and nonzero in float32.")
@@ -573,5 +575,4 @@ def validate_import_records(
         }
         normalised.append(entry)
 
-    validate_vector_values([row["embedding"] for row in normalised])
     return normalised

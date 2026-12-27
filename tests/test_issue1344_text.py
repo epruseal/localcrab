@@ -34,6 +34,31 @@ def test_legacy_title_and_text_must_match(one, as_node):  # noqa: F811
     assert other != old and "#text" not in other and stored(one, old)["text"] == "acus"
 
 
+def test_two_titled_texts_with_the_same_letters(dep):  # noqa: F811
+    first = ingest(dep, title="ab", text="acus", text_as_node=False)["evidence_node"]
+    second = ingest(dep, title="a", text="bacus", text_as_node=False)["evidence_node"]
+    assert first != second
+    assert {r["source_id"]: r["text"] for r in dep.docs.list_sources_scoped([PACK], 3)} == {
+        first: "acus", second: "bacus"}
+
+
+@pytest.mark.parametrize("as_node", [True, False])
+@pytest.mark.parametrize("again", [True, False])
+def test_legacy_text_beside_a_node_is_not_stored_twice(dep, again, as_node):  # noqa: F811
+    """옛 id를 노드가 차지해 앞 판이 파생 id에 둔 글도, 다시 보내면 그 자리를 쓴다."""
+    old = own_text_id(PACK, hashlib.sha1(b"abacus").hexdigest())
+    node = {"space": "evidence", "node_type": "TextUnit", "node_id": old, "properties": {"text": "buttercup"}}
+    ingest(dep, nodes=[node])
+    first = ingest(dep, source_id=old, title="ab", text="acus")["evidence_node"]
+    assert first and first != old and first.startswith(old)
+    answer = ingest(dep, nodes=[node] if again else None, title="ab", text="acus", text_as_node=as_node)
+    assert answer["status"] == "ok" and answer["evidence_node"] == first
+    assert stored(dep, old)["text"] == "buttercup"
+    nodes = {r["props"]["id"] for r in dep.graph.export_nodes_scoped([PACK], 9) if r["props"].get("text") == "acus"}
+    sources = {r["source_id"] for r in dep.docs.list_sources_scoped([PACK], 9) if r["text"] == "acus"}
+    assert nodes | sources == {first}
+
+
 @pytest.mark.parametrize(("title", "text"), [("other", "acus"), ("ab", "other")])
 def test_legacy_id_with_one_different_field(one, title, text):  # noqa: F811
     old = own_text_id(PACK, hashlib.sha1(b"abacus").hexdigest())

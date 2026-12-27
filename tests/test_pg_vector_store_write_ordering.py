@@ -158,13 +158,13 @@ class TestImportVectorsValidatesBeforeAnyInsert:
             {
                 "id": "a",
                 "document": "d1",
-                "embedding": [1.0] * 4,
+                "embedding": [0.0] * 4,
                 "metadata": {"score": 1.0},
             },
             {
                 "id": "b",
                 "document": "d2",
-                "embedding": [1.0] * 4,
+                "embedding": [0.0] * 4,
                 "metadata": {"score": float("nan")},
             },
         ]
@@ -178,13 +178,13 @@ class TestImportVectorsValidatesBeforeAnyInsert:
             {
                 "id": "a",
                 "document": "d1",
-                "embedding": [1.0] * 4,
+                "embedding": [0.0] * 4,
                 "metadata": {"score": 1.0},
             },
             {
                 "id": "b",
                 "document": "d2",
-                "embedding": [1.0] * 4,
+                "embedding": [0.0] * 4,
                 "metadata": {"score": 2.0},
             },
         ]

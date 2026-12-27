@@ -2108,16 +2108,26 @@ _CREATE_PARTIAL_ERROR = (
 )
 
 
-def _has_titled_text(ctx: dict[str, Any], source_id: str, pack_id: str, title: str, text: str) -> bool:
-    """Does the id from before #1344 hold this title and this text?"""
+def _titled_text_id(ctx: dict[str, Any], old: str, pack_id: str, title: str, text: str) -> str | None:
+    """The id from before #1344 that holds this title and this text: ``old`` or an id derived from it."""
     docs = ctx.get("docs")
-    source = docs.get_source_scoped_exact(source_id, [pack_id]) if getattr(docs, "available", False) else None
-    if source:
-        return (source["metadata"].get("title"), source["text"]) == (title, text)
-    # The default path stores only a TextUnit.
-    node = ctx["graph"].get_node_by_id_scoped(source_id, [pack_id]) or {}
-    return (node.get("space"), node.get("node_type"), node.get("title"), node.get("text")) == (
-        "evidence", "TextUnit", title, text)
+    for key in (old, *_derived_text_ids(old, text)):
+        if key is None:
+            continue
+        source = docs.get_source_scoped_exact(key, [pack_id]) if getattr(docs, "available", False) else None
+        # The default path stores only a TextUnit.
+        node = {} if source else ctx["graph"].get_node_by_id_scoped(key, [pack_id]) or {}
+        if source:
+            held = source["metadata"].get("title"), source["text"]
+        elif (node.get("space"), node.get("node_type")) == ("evidence", "TextUnit"):
+            held = node.get("title"), node.get("text")
+        elif key == old and not node:
+            return None
+        else:
+            continue
+        if held == (title, text):
+            return key
+    return None
 
 
 def _text_source_id(
@@ -2133,8 +2143,8 @@ def _text_source_id(
     if not title:
         return old
     try:
-        if ctx is not None and _has_titled_text(ctx, old, pack_id, title, text):
-            return old
+        if ctx is not None and (held := _titled_text_id(ctx, old, pack_id, title, text)):
+            return held
     except Exception as exc:  # noqa: BLE001
         # The write checks the owner of its id again. A new id can repeat a text, but it cannot replace one.
         logger.warning("legacy text id not checked error_type=%s", type(exc).__name__)

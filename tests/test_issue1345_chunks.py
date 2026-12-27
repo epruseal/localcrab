@@ -7,6 +7,7 @@ import pytest
 from opencrab.auth import principal_scope
 from opencrab.ontology.leg_failure import VECTOR_FAILED
 from opencrab.pack import load
+from opencrab.pack.ownership import anchor_node_id
 from tests._version_env import PACK
 from tests.test_issue1166_item_shapes import dep  # noqa: F401
 
@@ -47,7 +48,7 @@ def test_bad_middle_vector(dep, tmp_path, incremental):  # noqa: F811
     assert {r["id"] for r in dep.vec.query("clover", 3, {"pack_id": PACK})} == {"a", "b", "c"}
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1e40, 0.0, 1e-60])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1e40, 0.0, 1e-60, 1e-23, 1e20])
 def test_bad_vector_before_write_and_query(dep, value):  # noqa: F811
     vector = [value] * dep.vec._dim
     calls = []
@@ -61,13 +62,81 @@ def test_bad_vector_before_write_and_query(dep, value):  # noqa: F811
         dep.vec.upsert_precomputed(["pine"], [{"pack_id": PACK}], ["a"], [vector])
     with pytest.raises(ValueError, match="float32"):
         dep.vec.add_texts(["pine"], [{"pack_id": PACK}], ["a"])
-    with pytest.raises(ValueError, match="float32"):
-        dep.vec.import_vectors([{"id": "a", "embedding": vector}], pack_id=PACK)
     assert dep.vec.get_by_id("a") is None
     calls.clear()
     outcome = dep.hybrid.query("pine", pack_ids=[PACK], use_rerank=False)
     assert calls == ["pine"]
     assert VECTOR_FAILED in outcome.warnings
+
+
+def test_one_zero_vector_in_a_batch(dep):  # noqa: F811
+    """크기가 같은 두 방향의 합이 0이어도 옳은 벡터다. 정상 벡터 사이의 영벡터 하나는 묶음을 거부하게 한다."""
+    from tests.test_prepared_load import _Loads
+
+    good = [1.0, -1.0] + [0.0] * (dep.vec._dim - 2)
+    metas, ids = [{"pack_id": PACK}] * 2, ["a", "b"]
+    with pytest.raises(ValueError, match="float32"):
+        dep.vec.upsert_precomputed(["pine", "reed"], metas, ids, [good, [0.0] * dep.vec._dim])
+    assert dep.vec.get_by_id("a") is None and dep.vec.get_by_id("b") is None
+    with _Loads(dep).raw():
+        dep.vec.upsert_precomputed(["pine", "reed"], metas, ids, [good, good])
+    assert dep.vec.get_by_id("a") and dep.vec.get_by_id("b")
+
+
+def _zero(vec, pack):
+    """팩에 저장된 벡터를 모두 앞 판이 받던 영벡터로 바꾼다."""
+    rows = vec.export_pack_vectors(pack)
+    for row in rows:
+        vec._conn.execute(f"DELETE FROM {vec._table} WHERE node_id = ?", (row["id"],))  # noqa: S608
+        vec._conn.execute(vec._insert_sql(), vec._insert_params(
+            row["id"], row["document"], row["metadata"], [0.0] * vec._dim))
+    vec._conn.commit()
+    assert _only_zeros(vec, pack)
+
+
+def _only_zeros(vec, pack):
+    """앵커 밖의 벡터가 있고 모두 영벡터인가. 사본의 앵커는 새로 임베딩한다."""
+    rows = [row["embedding"] for row in vec.export_pack_vectors(pack) if row["id"] != anchor_node_id(pack)]
+    return bool(rows) and not any(any(row) for row in rows)
+
+
+def test_a_fork_copies_a_stored_zero_vector(dep):  # noqa: F811
+    assert dep.mcp("pack_ingest", pack_id=PACK, text="reed", source_id="a", text_as_node=False)["status"] == "ok"
+    _zero(dep.vec, PACK)
+    answer = dep.mcp("pack_fork", pack_id=PACK, new_pack_id="moss", title="moss", description="")
+    assert answer["status"] == "ok", answer
+    assert _only_zeros(dep.vec, "moss")
+
+
+def test_a_version_fork_copies_a_stored_zero_vector(tmp_path, monkeypatch):
+    from tests import test_versions_fork as versions
+    from tests._version_read_env import ReadEnv
+
+    env = ReadEnv(tmp_path / "store", monkeypatch)
+    try:
+        versions.history(env)
+        _zero(env.vec, PACK)
+        out = versions.fork(env, PACK, new_pack_id="moss", title="moss")
+        assert out["copied"]["versions"] == 2 and _only_zeros(env.vec, "moss")
+    finally:
+        env.shutdown()
+
+
+def test_a_migration_copies_a_stored_zero_vector(tmp_path, monkeypatch):
+    from tests import test_versions_migration as migration
+    from tests._version_read_env import ReadEnv
+
+    env = ReadEnv(tmp_path / "store", monkeypatch)
+    try:
+        item = migration.legacy(env)
+        _zero(env.vec, PACK)
+        path = migration.build(env, item)
+        approved = migration.plan(env, path)
+        assert approved["ok"], approved
+        assert migration.apply(env, path, approved)["ok"]
+        assert env.docs.get_source("x") is None and _only_zeros(env.vec, PACK)
+    finally:
+        env.close()
 
 
 @pytest.mark.parametrize("incremental", [False, True])
