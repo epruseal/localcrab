@@ -4130,9 +4130,10 @@ class _SqlGraphStoreBase(abc.ABC):
             source = edges
             if node_id is not None:
                 # An edge of the node to itself is in the first part only.
+                leaves, enters = map(self._dialect.rare, ("from_id = :node", "to_id = :node"))
                 source = (
-                    f"(SELECT * FROM {edges} WHERE from_id = :node UNION ALL"
-                    f" SELECT * FROM {edges} WHERE to_id = :node AND from_id <> :node)"
+                    f"(SELECT * FROM {edges} WHERE {leaves} UNION ALL"
+                    f" SELECT * FROM {edges} WHERE {enters} AND from_id <> :node)"
                 )
             sql = f"""
                 SELECT {_EDGE_COLUMNS}, e.from_id, e.to_id

@@ -78,9 +78,27 @@ def test_only_the_edges_of_the_node_are_read(local, monkeypatch, analyzed):  # n
     local._ensure_edge_pack_index(local._conn)
     if analyzed:
         _raw(local, "ANALYZE")
+    assert len(_by_index(local, monkeypatch, "hub", offset=65)) == 5
+
+
+@pytest.mark.parametrize("analyzed", [False, True])
+@pytest.mark.parametrize("entering", [False, True])
+def test_a_node_beside_a_hub_reads_its_own_edge_only(local, monkeypatch, entering, analyzed):  # noqa: F811
+    """모든 엣지가 한 노드에 모여 있으면 통계의 평균이 표의 크기와 같다. 그래도 표를 훑지 않는다."""
+    names = [f"n{i:04d}" for i in range(1500)]
+    _seed(local, [("hub", "p", "s"), *((name, "p", "s") for name in names)],
+          [(name, "r", "hub", "p") if entering else ("hub", "r", name, "p") for name in names])
+    local._ensure_edge_pack_index(local._conn)
+    if analyzed:
+        _raw(local, "ANALYZE")
+    assert len(_by_index(local, monkeypatch, "n0007")) == 1
+
+
+def _by_index(local, monkeypatch, node_id, **kw):  # noqa: F811
+    """한 노드의 엣지. 한 문장이 두 쪽의 엣지와 두 끝의 노드를 모두 색인으로 찾는지도 본다."""
     for owners in (None, ["p"]):
         ran = _spy(local, monkeypatch)
-        assert len(local.export_edges_scoped(["p"], 10, owner_packs=owners, node_id="hub", offset=65)) == 5
+        found = local.export_edges_scoped(["p"], 10, owner_packs=owners, node_id=node_id, **kw)
         [(sql, params, _found)] = ran
         steps = [row[3] for row in local._conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
         assert not [step for step in steps if step.startswith("SCAN")
@@ -88,6 +106,7 @@ def test_only_the_edges_of_the_node_are_read(local, monkeypatch, analyzed):  # n
         edges = [step for step in steps if step.startswith("SEARCH graph_edges")]
         assert len(edges) == 2 and "(from_id=?)" in edges[0] and "(to_id=?" in edges[1], steps
         assert all(any(step.startswith(f"SEARCH {end} ") and "node_id=?" in step for step in steps) for end in "ab"), steps
+    return found
 
 
 def test_a_hidden_edge_of_the_old_key_leaves_no_trace(tmp_path):
@@ -102,15 +121,19 @@ def test_a_hidden_edge_of_the_old_key_leaves_no_trace(tmp_path):
             conn.executemany("INSERT INTO graph_nodes VALUES (?, ?, NULL, ?)",
                              [(kind, name, json.dumps({"id": name, "pack_id": pack})) for name in ("n1", "n2")])
             conn.execute("INSERT INTO graph_edges VALUES (?, 'n1', 'r', ?, 'n2', ?)", (kind, kind, json.dumps({"pack_id": pack})))
+        # 해독할 수 없는 속성은 안전한 문장으로 다시 읽는다. 자리는 그대로다.
+        conn.execute("INSERT INTO graph_edges VALUES ('M', 'n1', 's', 'M', 'n2', '{bad')")
     old = LocalGraphStore(str(path))
     try:
         for node_id in ("n1", "n2"):
             for owners in (None, ["p"]):
                 rows = old.export_edges_scoped(["p"], 10, owner_packs=owners, node_id=node_id)
-                assert [(row["source_labels"], row["target_labels"]) for row in rows] == [(["M"], ["M"])]
+                assert [(row["source_labels"], row["relation"], row["target_labels"]) for row in rows] == [
+                    (["M"], "r", ["M"]), (["M"], "s", ["M"])]
                 assert rows == old.export_edges_scoped(["p"], 10, owner_packs=owners)
-                assert old.export_edges_scoped(["p"], 10, owner_packs=owners, node_id=node_id, offset=1) == []
-        assert len(old.export_edges_scoped(["p", "secret"], 10, node_id="n1")) == 3
+                for offset in (1, 2):
+                    assert old.export_edges_scoped(["p"], 10, owner_packs=owners, node_id=node_id, offset=offset) == rows[offset:]
+        assert len(old.export_edges_scoped(["p", "secret"], 10, node_id="n1")) == 4
     finally:
         old.close()
 

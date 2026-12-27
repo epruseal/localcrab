@@ -163,7 +163,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   있다. 나머지 속성은 `ontology_get_node`로 읽는다. `name`은 이름이 없으면 `null`이다. 엣지의 속성은 모두 있다. 없는 노드, 읽을 수
   없는 노드, 관계가 없는 노드는 같은 빈 목록이다. 물은 id는 `node_id_filter`에 있다.
 - `ontology_list_edges`를 이어 읽을 때는 `offset`에 `limit`을 더한다. `total`을 더하면 해독하지 못해 뺀 행만큼 겹친다. `offset`은
-  조건에 맞는 행을 읽으며 세므로 뒤쪽일수록 느리다. 쪽 사이에 엣지를 쓰거나 지우면 겹치거나 빠질 수 있다.
+  조건에 맞는 행을 읽으며 세므로 뒤쪽일수록 느리다. `node_id`를 주면 쪽마다 그 노드의 엣지를 모두 읽으므로 비슷하다. 쪽 사이에 엣지를 쓰거나 지우면 겹치거나 빠질 수 있다.
 - `ontology_list_edges`는 속성을 해독하지 못한 행을 빼기 전에 잘림을 정한다. 그래서 `total`이 `limit`보다 작아도
   `truncated`가 있을 수 있다. 뺀 수는 `property_decode_error_count`다.
 - `ontology_impact`와 `ontology_lever_simulate`는 그래프를 읽지 못하면 `graph_error`를 넣는다. 이때 빈
