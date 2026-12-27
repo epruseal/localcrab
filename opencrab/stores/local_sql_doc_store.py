@@ -1143,10 +1143,10 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         filters the results but not the statistics. Equal scores keep FTS
         rowid order.
 
-        ``spaces`` (issue #52): strict space-membership filter. Since #814 it
-        is a SQL condition (``self._dialect.json_get_safe`` on
-        ``s.metadata``, '$.space') on the matched in-scope rows, before the
-        ``limit`` cut.
+        ``spaces`` (issue #52): strict space-membership filter on the matched
+        in-scope rows, before the ``limit`` cut. Since #1307 the row map has
+        the space of each source (``self._dialect.json_get_safe`` on
+        ``s.metadata``, '$.space').
 
         PACK FILTER (issue #147 §3.6; #814 moved it into the row map): a row
         is in scope when ``json_truthy_text(s.metadata, 'pack_id')`` equals a

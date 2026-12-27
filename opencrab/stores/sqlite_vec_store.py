@@ -1806,7 +1806,7 @@ class SqliteVecStore(_SqliteConnMixin):
         """The rows of ``packs`` that can pass ``by_space``, or None when the ANN cache cannot tell.
 
         Only a cache that is there, or one that needs the changed rows only, is used: a query with
-        few packs does not need the cache, so it does not start a full build.
+        few packs does not need the cache, so it does not start a full build or wait for another one.
         """
         import numpy as np
 
@@ -1816,7 +1816,7 @@ class SqliteVecStore(_SqliteConnMixin):
         if not self._conn.in_transaction and (state := self._data_version()) is None:
             return None
         try:
-            cache = self._get_ann_cache()
+            cache = self._get_ann_cache(full=False)
             if cache is None or cache.packs is None:
                 return None
             code = {name: i for i, name in enumerate(cache.pack_names)}
@@ -1844,7 +1844,8 @@ class SqliteVecStore(_SqliteConnMixin):
 
         ``each`` runs one KNN for each pack, which reads the vectors of these packs only. It gives
         no answer when rows of two packs have the same distance, because their order comes from the
-        KNNs of ``_exact_filtered``. Five-file mode also gives no answer when another connection
+        KNNs of ``_exact_filtered``. It gives no answer when a row does not pass ``predicate`` either:
+        the pack in its metadata can differ from its partition. Five-file mode also gives no answer when another connection
         committed since the rows were found (see ``_exact_filtered``).
         """
         cache = matching.cache
@@ -1862,6 +1863,8 @@ class SqliteVecStore(_SqliteConnMixin):
                 reason = "tie"
             elif matching.state is not None and matching.state != self._data_version():
                 reason = "state_changed"
+            elif not all(_matches(predicate, row["metadata"], row["id"]) for _distance, _pack, row in found):
+                reason = "not_matching"
         except Exception as exc:
             reason = type(exc).__name__
         if reason is None:
@@ -2495,14 +2498,14 @@ class SqliteVecStore(_SqliteConnMixin):
             self._ann_cache = None
             self._ann_epoch += 1
 
-    def _get_ann_cache(self) -> _AnnCache | None:
+    def _get_ann_cache(self, *, full: bool = True) -> _AnnCache | None:
         # The epoch must be read before any database read of this query's snapshot:
         # `_ann_cache_fresh` (cache present) or `_build_ann_cache` (cache absent) pins it.
         # The install count is read here too (#707): it is not a database read.
         epoch = self._ann_epoch
         installs = self._ann_installs
         try:
-            return self._obtain_ann_cache(epoch, installs)
+            return self._obtain_ann_cache(epoch, installs, full)
         except Exception:
             # A failure gives no cache or base to trust, so the next build reads every row (#820).
             # A cache installed by another query since this one started stays. The epoch does not
@@ -2513,11 +2516,15 @@ class SqliteVecStore(_SqliteConnMixin):
                     self._ann_base = None
             raise
 
-    def _obtain_ann_cache(self, epoch: int, installs: int) -> _AnnCache | None:
-        """The body of ``_get_ann_cache`` after it read ``epoch`` and ``installs``."""
+    def _obtain_ann_cache(self, epoch: int, installs: int, full: bool) -> _AnnCache | None:
+        """The body of ``_get_ann_cache`` after it read ``epoch`` and ``installs``.
+
+        Without ``full`` it returns None where it would wait, load the row file or build (#1307)."""
         cache = self._ann_cache
         if cache is not None and self._ann_cache_fresh(cache):
             return cache
+        if not full and self._ann_cache_lock.locked():
+            return None
         with self._ann_cache_lock:
             cache = self._ann_cache
             if cache is not None and self._ann_cache_fresh(cache):
@@ -2564,6 +2571,8 @@ class SqliteVecStore(_SqliteConnMixin):
                     base = None
                     with self._ann_epoch_lock:
                         self._ann_base = None
+                    if not full:
+                        return None
                     cache = self._load_ann_cache()
                     loaded = cache is not None
                     if not loaded:
@@ -3178,11 +3187,11 @@ def _is_pack_only(where: dict[str, Any] | None) -> bool:
 def _space_sql(column: str) -> str:
     """SQL of the space in the metadata JSON ``column``, or NULL when each row must be read (#1307).
 
-    Python keeps the last one of two equal keys and SQLite the first one. So text with a second
-    ``"space"`` gives NULL too.
+    Python keeps the last one of two equal keys and SQLite the first one. So two of them give NULL,
+    also when one has an escape.
     """
-    second = f"instr(substr({column}, instr({column}, '\"space\"') + 7), '\"space\"')"
-    return f"CASE WHEN {second} = 0 THEN {SQLITE.json_get_safe(column, 'space')} END"
+    return (f"(SELECT CASE count(*) WHEN 1 THEN max(value) END FROM"
+            f" json_each(CASE WHEN json_valid({column}) THEN {column} END) WHERE key = 'space')")
 
 
 def _is_revision(row_id: Any) -> bool:
@@ -3220,31 +3229,51 @@ def replace_vector_metadata(conn: Any, table: str, node_id: str, pack_id: str, m
 
     The row stays, except when the metadata moves it out of a space of the grammar. Then the row is
     written again with its own vector and gets a new rowid. So a rowid with a space of the grammar
-    keeps it, and the ANN cache of each process sees the change as a new row (#1307). The caller
-    checks the owner and commits.
+    keeps it, and the ANN cache of each process sees the change as a new row (#1307). The read and
+    the write are in one write transaction. The caller checks the owner and commits.
     """
+    began = not conn.in_transaction
+    conn.execute("BEGIN IMMEDIATE" if began else "SAVEPOINT vector_metadata")
+    try:
+        changed = _replace_vector_metadata(conn, table, (node_id, pack_id), metadata)
+    except BaseException:
+        if began:
+            conn.rollback()
+        else:
+            # A failed ROLLBACK TO must not reach RELEASE, which would keep the DELETE.
+            conn.execute("ROLLBACK TO vector_metadata")
+            conn.execute("RELEASE vector_metadata")
+        raise
+    if not began:
+        conn.execute("RELEASE vector_metadata")
+    return changed
+
+
+def _replace_vector_metadata(conn: Any, table: str, key: tuple[str, str], metadata: str) -> bool:
     where = f"{table} WHERE node_id = ? AND pack_id = ?"
-    row = conn.execute(f"SELECT {_space_sql('metadata')} FROM {where}", (node_id, pack_id)).fetchone()  # noqa: S608
-    if row is None:
-        return False
-    if row[0] not in _SPACE_CODES or json.loads(metadata).get("space") == row[0]:
-        return bool(conn.execute(f"UPDATE {table} SET metadata = ?"  # noqa: S608
-                                 " WHERE node_id = ? AND pack_id = ?", (metadata, node_id, pack_id)).rowcount)
     columns = [name for name in ("node_id", "pack_id", "embedding", "embedding_bit", "document")
                if name in {found[1] for found in conn.execute(f"PRAGMA table_info({table})")}]
-    stored = conn.execute(f"SELECT {', '.join(columns)} FROM {where}", (node_id, pack_id)).fetchone()  # noqa: S608
+    stored = conn.execute(f"SELECT {', '.join(columns)}, metadata FROM {where}", key).fetchone()  # noqa: S608
+    if stored is None:
+        return False
+    space = _metadata_space(stored[-1])
+    if space not in SPACES or space == _metadata_space(metadata):
+        conn.execute(f"UPDATE {table} SET metadata = ? WHERE node_id = ? AND pack_id = ?", (metadata, *key))  # noqa: S608
+        return True
     marks = ["vec_bit(?)" if name == "embedding_bit" else "?" for name in columns]
-    conn.execute("SAVEPOINT vector_metadata")
-    try:
-        conn.execute(f"DELETE FROM {where}", (node_id, pack_id))  # noqa: S608
-        conn.execute(f"INSERT INTO {table}({', '.join(columns)}, metadata)"  # noqa: S608
-                     f" VALUES ({', '.join(marks)}, ?)", (*stored, metadata))
-    except BaseException:
-        conn.execute("ROLLBACK TO vector_metadata")
-        raise
-    finally:
-        conn.execute("RELEASE vector_metadata")
+    conn.execute(f"DELETE FROM {where}", key)  # noqa: S608
+    conn.execute(f"INSERT INTO {table}({', '.join(columns)}, metadata)"  # noqa: S608
+                 f" VALUES ({', '.join(marks)}, ?)", (*stored[:-1], metadata))
     return True
+
+
+def _metadata_space(raw: Any) -> Any:
+    """The space that a filter sees in the metadata ``raw``, or None."""
+    try:
+        space = json.loads(raw).get("space")
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return space if isinstance(space, str) else None
 
 
 def _build_predicate(

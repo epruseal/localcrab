@@ -248,7 +248,7 @@ def test_the_rows_read_do_not_follow_the_size_of_the_store(world, monkeypatch, p
 
 @both
 def test_a_query_of_one_pack_does_not_read_the_metadata_of_the_others(world, monkeypatch):
-    """배열이 없어도(근사를 끈 저장소) 다른 팩의 메타데이터를 읽지 않는다. 읽으면 깨진 값에서 정확한 검색을 잃는다."""
+    """배열이 없어도(근사를 끈 저장소) 다른 팩의 메타데이터를 읽지 않는다."""
     world.sql("UPDATE vectors_kure_auxiliary SET value01 = '{broken' WHERE rowid IN (SELECT r.rowid FROM"
               " vectors_kure_rowids r JOIN vectors_kure_chunks c USING (chunk_id) WHERE c.partition00 = 'p07')")
     monkeypatch.setattr(vs, "_VEC0_K_MAX", 16)  # 첫 KNN이 드문 공간의 행에 닿지 못하게 한다.
@@ -258,6 +258,12 @@ def test_a_query_of_one_pack_does_not_read_the_metadata_of_the_others(world, mon
         for name in NAMES:
             world.check(["big"], [name], store=store)
             world.check(["p01", "p02", "p03"], [name], store=store)
+    statements = []
+    exact._conn.set_trace_callback(statements.append)
+    world.check(["p01"], [NAMES[5]], store=exact)
+    exact._conn.set_trace_callback(None)
+    (walk,) = [s for s in statements if "_auxiliary a" in s]
+    assert len(exact._conn.execute(walk).fetchall()) == sum(pack == "p01" for pack, *_ in world.rows.values())
 
 
 @both
@@ -273,14 +279,56 @@ def test_a_row_whose_metadata_is_not_json_does_not_hide_the_others(world):
 
 
 @both
-def test_metadata_with_two_space_keys(world):
+@pytest.mark.parametrize("second", ["space", "sp\\u0061ce"])
+def test_metadata_with_two_space_keys(world, second):
     """Python은 뒤의 값을, SQLite는 앞의 값을 읽는다. 이런 행은 읽어서 판정한다."""
     node = world.expected(["big"], ["evidence"])[0][1]
     world.sql("UPDATE vectors_kure SET metadata = ? WHERE node_id = ? AND pack_id = ?",
-              '{"pack_id": "big", "space": "evidence", "space": "claim"}', node, "big")
+              f'{{"pack_id": "big", "space": "evidence", "{second}": "claim"}}', node, "big")
     world.rows[node] = ("big", "claim", world.rows[node][2])
     world.warm()
     world.check_all()
+
+
+@both
+def test_the_word_space_elsewhere_in_the_metadata(world):
+    """값이나 안쪽 키가 "space"인 행도 공간을 안다. 이런 행을 읽어서 판정하면 흔한 제목 하나로 모든 행을 읽는다."""
+    node = world.expected(["big"], ["evidence"])[0][1]
+    world.sql("UPDATE vectors_kure SET metadata = ? WHERE node_id = ? AND pack_id = ?",
+              json.dumps({"title": "space", "from": {"space": "claim"}, "pack_id": "big", "space": "evidence"}), node, "big")
+    world.warm()
+    cache = world.vec._ann_cache
+    assert cache.spaces[cache.ids.index(node)] == vs._SPACE_CODES["evidence"]
+
+
+@both
+def test_rows_whose_metadata_names_another_pack(world):
+    """vec0의 칸은 이 팩인데 메타데이터의 팩이 다른 행은 답이 아니다. 그 행이 답할 행의 자리를 차지하지 않는다."""
+    world.write({"n0": (1, "claim", world.q), "n1": (1, "claim", world.q), "n2": ("1", "claim", world.q)})
+    world.warm()
+    for n in (1, 3):
+        assert [hit["id"] for hit in world.ask(["1"], ["claim"], n)] == ["n2"]
+
+
+@both
+def test_a_query_of_few_packs_does_not_build_or_wait(world, monkeypatch):
+    """배열이 있던 뒤에도 전체 구축을 시작하지 않고, 다른 스레드의 구축을 기다리지 않는다."""
+    world.write({"newest": ("p01", "claim", world.q)})
+    world.warm()
+    world.vec.delete(["newest"])  # 가장 큰 행 번호가 없어지면 바뀐 행만 고칠 수 없다.
+    with monkeypatch.context() as patch:
+        built = []
+        patch.setattr(world.vec, "_build_ann_cache", lambda: built.append("build"))
+        patch.setattr(world.vec, "_load_ann_cache", lambda: built.append("load"))
+        with world.vec._ann_cache_lock:
+            start = time.monotonic()
+            world.check(["big"], ["claim"])
+            assert time.monotonic() - start < 2.5
+        world.check(["big"], ["claim"])
+        assert not built
+    world.check(MANY, ["claim"])
+    assert world.vec._ann_cache is not None
+    world.check(["big"], ["claim"])
 
 
 @both
@@ -372,6 +420,51 @@ def test_a_load_that_changes_only_the_metadata(world, old, new):
 
 
 @both
+def test_two_metadata_updates_in_a_row(world):
+    """첫 갱신이 메타데이터의 다른 곳에 "space"를 넣어도, 다음 갱신이 공간을 바꾼 것을 캐시가 안다."""
+    for extra in ({"kind": "space"}, {"origin": {"space": "claim"}}):
+        world.warm()
+        node = world.expected(["big"], ["evidence"])[0][1]
+        for space in ("evidence", "claim"):
+            assert _vec_meta_update(world.vec, node, {"pack_id": "big", "space": space, **extra}, "big")
+        world.rows[node] = ("big", "claim", world.rows[node][2])
+        world.check_all()
+
+
+@pytest.mark.parametrize("new", ["claim", "evidence"])
+def test_no_other_process_writes_during_the_update(tmp_path, monkeypatch, new):
+    """읽은 뒤에 다른 프로세스가 그 행을 지우거나 새로 쓰면, 다시 쓴 행이 그것을 되돌린다. 그래서 읽을 때부터 막는다."""
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    world = World(tmp_path / "v.db", "five")
+    try:
+        world.warm()
+        other = sqlite3.connect(world.path, timeout=0)
+        node = world.expected(["big"], ["evidence"])[0][1]
+        blocked = []
+
+        def race(statement):
+            if "BEGIN" in statement or blocked or "vectors_kure " not in statement:
+                return
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+                blocked.append(False)
+            except sqlite3.OperationalError:
+                blocked.append(True)
+
+        world.vec._conn.set_trace_callback(race)
+        assert _vec_meta_update(world.vec, node, {"pack_id": "big", "space": new}, "big")
+        world.vec._conn.set_trace_callback(None)
+        assert blocked == [True]
+        other.execute("BEGIN IMMEDIATE")  # 끝나면 놓는다.
+        other.close()
+        world.rows[node] = ("big", new, world.rows[node][2])
+        world.check_all()
+    finally:
+        world.close()
+
+
+@both
 def test_the_row_stays_when_the_space_does_not_change(world):
     """공간이 그대로인 메타데이터 갱신은 행 번호를 바꾸지 않는다. 바꾸면 적재마다 벡터를 다시 쓴다."""
     rowid = "SELECT rowid FROM vectors_kure_rowids WHERE id = ?"
@@ -381,20 +474,43 @@ def test_the_row_stays_when_the_space_does_not_change(world):
     assert world.vec._conn.execute(rowid, (node,)).fetchone()[0] == before
 
 
+@pytest.mark.parametrize("fails", [("INSERT",), ("INSERT", "ROLLBACK TO")])
+@pytest.mark.parametrize("outer", [False, True])
 @both
-def test_a_failed_rewrite_keeps_the_old_row(world, monkeypatch):
-    node = world.expected(["big"], ["evidence"])[0][1]
+def test_a_failed_rewrite_keeps_the_old_row(world, fails, outer):
+    """부르는 쪽의 트랜잭션 안에서는 앞선 쓰기도 남는다. 저장점으로 되돌리지 못하면 지운 것을 확정하지 않는다."""
+    node, before = [i for _, i in world.expected(["big"], ["evidence"], 2)]
     conn = world.vec._conn
+    title = "SELECT metadata FROM vectors_kure WHERE node_id = ?"
 
     class Broken:
         def execute(self, sql, *args):
-            if sql.startswith("INSERT"):
+            if sql.startswith(fails):
                 raise sqlite3.OperationalError("disk full")
             return conn.execute(sql, *args)
 
+        def __getattr__(self, name):
+            return getattr(conn, name)
+
+    if outer:
+        conn.execute("BEGIN")
+        assert vs.replace_vector_metadata(conn, "vectors_kure", before, "big", '{"pack_id": "big", "space": "evidence", "t": 1}')
     with pytest.raises(sqlite3.OperationalError):
         vs.replace_vector_metadata(Broken(), "vectors_kure", node, "big", json.dumps({"space": "claim"}))
-    assert not conn.in_transaction
+    assert conn.in_transaction is outer
+    if outer and len(fails) == 1:
+        conn.commit()
+    else:
+        conn.rollback()
+    assert ('"t"' in conn.execute(title, (before,)).fetchone()[0]) is (outer and len(fails) == 1)
+    world.check_all()
+
+
+@both
+def test_the_caller_commits_the_new_metadata(world):
+    node = world.expected(["big"], ["evidence"])[0][1]
+    assert vs.replace_vector_metadata(world.vec._conn, "vectors_kure", node, "big", '{"pack_id": "big", "space": "claim"}')
+    world.vec._conn.rollback()
     world.check_all()
 
 
