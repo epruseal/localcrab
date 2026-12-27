@@ -4490,6 +4490,25 @@ class _SqlGraphStoreBase(abc.ABC):
                 return results[:limit]
             most *= 4
 
+    def read_nodes_scoped(self, node_ids: list[str], pack_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """The nodes of ``node_ids`` in ``pack_ids`` by id, each as ``get_node_by_id_scoped`` gives it (#1301).
+
+        The pack check runs on the rows of the ids, so no index on the pack can start the
+        read. A corrupted row has no pack, so it is left out. A database from before the global
+        node identity can have two nodes with one id. Such an id is left out too."""
+        self._require_available()
+        pack_set, ids = set(pack_ids), sorted(set(node_ids))
+        if not pack_set or not ids:
+            return {}
+        member, bind = self._dialect.in_string_array("node_id", ":ids")
+        found: dict[str, dict[str, Any] | None] = {}
+        for node_id, *row in self._fetch_all(
+            f"SELECT node_id, node_type, properties, space_id FROM {self._table('graph_nodes')} WHERE {member}",
+            {"ids": bind(ids)},
+        ):
+            found[node_id] = None if node_id in found else self.scoped_node_props(row)
+        return {node_id: props for node_id, props in found.items() if props and _node_passes(props, pack_set, False)}
+
     def edges_among_scoped(
         self, node_ids: list[str], pack_ids: list[str], spaces: list[str] | None = None
     ) -> list[dict[str, Any]]:

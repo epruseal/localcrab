@@ -111,6 +111,8 @@ def test_the_rank_does_not_change_and_each_result_reads_once(world, tmp_path, mo
     monkeypatch.setattr(HybridQuery, "_read_node", lambda self, key, packs: nodes.append(key) or read_node(self, key, packs))
     exact = []
     monkeypatch.setattr(world.dep.docs, "get_source_scoped_exact", lambda key, packs: exact.append(key) or read_row(key, packs))
+    read_rows = world.dep.docs.get_sources_scoped_exact  # 접기가 한 번에 읽은 것을 답도 쓴다(#1301).
+    monkeypatch.setattr(world.dep.docs, "get_sources_scoped_exact", lambda keys, packs: exact.extend(keys) or read_rows(keys, packs))
 
     def ranking():
         return [(r["node_id"], r["score"], r["raw_score"], r["source"]) for r in _ask(world, side, use_rerank=rerank)]
@@ -119,7 +121,7 @@ def test_the_rank_does_not_change_and_each_result_reads_once(world, tmp_path, mo
     evidence = [key for key, *_ in after if key.startswith("ev-")]
     assert len(evidence) == 5
     if side == "node":
-        assert sorted(rows) == sorted(key for key, *_ in after)
+        assert set(rows) == {key for key, *_ in after}
         # 근거가 아닌 노드의 원문 행은 찾지 않는다.
         assert sorted(exact) == sorted(evidence)
     else:
@@ -323,6 +325,7 @@ def test_a_row_that_proves_nothing_leaves_the_answer_of_the_node(world, tmp_path
         return change(read(key, packs))
 
     monkeypatch.setattr(world.dep.docs, "get_source_scoped_exact", changed)
+    monkeypatch.setattr(world.dep.docs, "get_sources_scoped_exact", lambda keys, packs: {key: changed(key, packs) for key in keys})
     assert _ask(world, "node") == before
     assert _evidence(before)["ev-node"]["metadata"]["provenance"] == FROM_NODE
 

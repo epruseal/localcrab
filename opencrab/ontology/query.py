@@ -24,7 +24,7 @@ import re
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Mapping, Set
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import chain, zip_longest
 from typing import Any
@@ -481,7 +481,15 @@ class _SourceRows:
 
     def __init__(self, doc_store: Any) -> None:
         self._read = getattr(doc_store, "get_source_scoped_exact", None)
+        self._read_many = getattr(doc_store, "get_sources_scoped_exact", None)
         self._rows: dict[str, Any] = {}
+
+    def read_ahead(self, source_ids: Iterable[str], pack_ids: Collection[str]) -> None:
+        """Read the rows that were not asked for yet in one statement (#1301)."""
+        new = [source_id for source_id in source_ids if source_id not in self._rows]
+        if new and callable(self._read_many):
+            rows = self._read_many(new, pack_ids)
+            self._rows.update((source_id, rows.get(source_id)) for source_id in new)
 
     def get_source_scoped_exact(self, source_id: str, pack_ids: Collection[str]) -> Any:
         if source_id not in self._rows:
@@ -641,23 +649,55 @@ def _with_own_source(
 
 
 def _tag_fold_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Mark each item of a leg that returns a stored body (vector, FTS).
+    """Mark each item of a leg that returns a stored source body (vector, FTS).
 
     The key is the stored body itself, not the text that a later merge
-    builds. An item with no non-empty str text gets no key here. It can
-    still get a key when a merge joins it with a tagged item of the same
-    node_id.
+    builds. The index text of a node is no stored body (#1301), and an item with
+    no non-empty str text has none. Such an item can still get a key when a merge joins it with a
+    tagged item of the same node_id, or from ``_tag_shown_bodies``.
     """
     for item in items:
         text = item.get("text")
-        if isinstance(text, str) and text:
+        if isinstance(text, str) and text and not item.get(_NODE_DOCUMENT):
             item[_FOLD_BODIES] = frozenset((text,))
     return items
 
 
+class _Fold:
+    """The places of a ranking. ``add`` gets its items in the order of the ranking."""
+
+    def __init__(self) -> None:
+        self.items: list[dict[str, Any]] = []
+        self._first: dict[tuple[str, Any], int] = {}  # The place of each group's representative.
+
+    def add(self, item: dict[str, Any]) -> None:
+        """Fold the item into the first place with one of its keys, or give it a new place."""
+        bodies = item.get(_FOLD_BODIES)
+        keys = [
+            key for key in (("session", item.get(_FOLD_SESSION)), ("bodies", bodies or None)) if key[1] is not None
+        ]
+        home = next((
+            self._first[key] for key in keys
+            if key in self._first and _FOLD_METADATA_KEY not in (self.items[self._first[key]].get("metadata") or {})
+        ), None)
+        if home is None:
+            for key in keys:
+                self._first.setdefault(key, len(self.items))
+            self.items.append(item)
+            return
+        same = bool(bodies) and self.items[home].get(_FOLD_BODIES) == bodies
+        kind = _FOLDED_MEMBERS if same else _FOLDED_VERSIONS
+        self.items[home] = {**self.items[home], kind: [*self.items[home].get(kind, ()), item]}
+
+    def stands_for(self, home: int, session: Any) -> None:
+        """Another ranking showed that the representative of ``home`` is a version of ``session``."""
+        if session is not None:
+            self._first.setdefault(("session", session), home)
+
+
 @observed("fold")
 def _fold_identical_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Fold results of one pack that have the same stored bodies or are versions of one session.
+    """Fold results that have the same stored bodies, in any pack (#1303), or are versions of one session.
 
     ``items`` is in final score order, so the first item of a group is its
     representative. An item with the same set of stored bodies moves,
@@ -669,29 +709,10 @@ def _fold_identical_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     overwritten. Items without a key stay as they are. The input dicts are
     not changed.
     """
-    output: list[dict[str, Any]] = []
-    first: dict[tuple[str, Any], int] = {}  # The place of each group's representative in ``output``.
+    fold = _Fold()
     for item in items:
-        bodies = item.get(_FOLD_BODIES)
-        keys = [
-            key for key in (
-                ("session", item.get(_FOLD_SESSION)),
-                ("bodies", (scope_pack_id(item), bodies) if bodies else None),
-            ) if key[1] is not None
-        ]
-        home = next((
-            first[key] for key in keys
-            if key in first and _FOLD_METADATA_KEY not in (output[first[key]].get("metadata") or {})
-        ), None)
-        if home is None:
-            for key in keys:
-                first.setdefault(key, len(output))
-            output.append(item)
-            continue
-        same = bool(bodies) and output[home].get(_FOLD_BODIES) == bodies
-        kind = _FOLDED_MEMBERS if same else _FOLDED_VERSIONS
-        output[home] = {**output[home], kind: [*output[home].get(kind, ()), item]}
-    return output
+        fold.add(item)
+    return fold.items
 
 
 @dataclass
@@ -746,7 +767,10 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
 
     The two give one result each in turn, and the ranking over all packs starts. A result
     that is already in the list, also as a folded one, is passed over for the next one of the
-    same ranking. So the first place stays, and the first half of both rankings is in the
+    same ranking. So is a result that the rules of ``_fold_identical_bodies`` fold into a listed one
+    (#1303). Both rankings are read to their ends before the cut, so what a place holds does not
+    depend on ``limit``, and a version (#1152) of a passed-over result can take a place. So the first
+    place stays, and the first half of both rankings is in the
     answer, but for the places that the kept hits below take. A sum of ``1 / (60 + rank)`` does not do this: a tenth place in both rankings is
     above a first place in one. The score of a result is the higher one of its two scores,
     and never above the score before it. The first hits of the BM25 and FTS legs over all packs
@@ -762,8 +786,9 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
 
     best: dict[str, float] = {}
     for item in (*whole.items, *own.items):
-        for node_id in _held_ids(item):
-            best[node_id] = max(best.get(node_id, 0.0), score(item))
+        for each in _held(item):
+            if node_id := each.get("node_id"):
+                best[node_id] = max(best.get(node_id, 0.0), score(each))
 
     most, width = (n if whole.most is None else min(n, whole.most) for n in (limit, max(limit, width or 0)))
     # A line of the second search alone does not speak of all the results.
@@ -771,36 +796,51 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
     out = _Found([], [w for w in [*whole.warnings, *only_own] if "fusion: " not in w],
                  arrivals={node_id: _join_arrivals(whole.arrivals.get(node_id, []), own.arrivals.get(node_id, []))
                            for node_id in {**whole.arrivals, **own.arrivals}}, most=whole.most)
-    taken: set[str] = set()
+    fold = _Fold()
+    seen: set[str] = set()
+    shown: dict[str, int] = {}  # The place that the node represents.
     top = math.inf
+
+    def takes_place(item: dict[str, Any], found: _Found) -> bool:
+        """Put the nodes of the item that are not in the list yet. Whether one of them took a new place."""
+        for each in _held(item):
+            if (home := shown.get(each.get("node_id"))) is not None:
+                fold.stands_for(home, each.get(_FOLD_SESSION))
+        before = len(fold.items)
+        for each in _held(item):
+            node_id = each.get("node_id")
+            if node_id in seen:
+                continue
+            if node_id:
+                seen.add(node_id)
+                if node_id in found.parts:
+                    out.parts[node_id] = found.parts[node_id]
+            place = len(fold.items)
+            fold.add({key: value for key, value in each.items() if key not in (_FOLDED_MEMBERS, _FOLDED_VERSIONS)})
+            if node_id and len(fold.items) > place:
+                shown[node_id] = place
+        return len(fold.items) > before
+
     turns = [(whole, iter(whole.items)), (own, iter(own.items))]
-    while turns and (whole.tops or len(out.items) < width):
+    while turns:
         found, rest = turn = turns.pop(0)
-        item = next((each for each in rest if not _held_ids(each) & taken), None)
-        if item is None:
+        before = len(fold.items)
+        if not any(takes_place(each, found) for each in rest):
             continue
         turns.append(turn)
-        ids = _held_ids(item)
-        taken |= ids
-        top = min(top, max([score(item), *(best[node_id] for node_id in ids)]))
-        out.items.append({**item, "score": top, "rerank_score": top})  # the reader of an item takes a zero for a missing score
-        out.parts.update({node_id: found.parts[node_id] for node_id in ids if node_id in found.parts})
-    # A group that was passed over is not in the list at all, and no limit brings it back.
-    passed_over = _missing(whole.tops, out.items)
-    out.items = _reserve_leg_tops(out.items, whole.tops, most)[:width]
-    out.warnings += _fusion_line(whole.tops, out.items, passed_over)
+        for place in range(before, len(fold.items)):
+            item = fold.items[place]
+            top = min(top, max([score(item), *(best[node_id] for node_id in _held_ids(item))]))
+            fold.items[place] = {**item, "score": top, "rerank_score": top}  # the reader of an item takes a zero for a missing score
+    out.items = _reserve_leg_tops(fold.items, whole.tops, most)[:width]
+    out.warnings += _fusion_line(whole.tops, out.items)
     return out
 
 
-def _missing(tops: list[str], items: list[dict[str, Any]]) -> set[str]:
-    return {*tops} - {node_id for item in items for node_id in _held_ids(item)}
-
-
-def _fusion_line(tops: list[str], answer: list[dict[str, Any]], passed_over: Set[str] = frozenset()) -> list[str]:
+def _fusion_line(tops: list[str], answer: list[dict[str, Any]]) -> list[str]:
     """The warning about the ``tops`` that ``answer`` does not hold, or nothing (#556, #1275)."""
-    if not (lost := _missing(tops, answer)):
-        return []
-    return [_FUSION_WARNING.format(len(lost)) + ("" if lost & passed_over else _LARGER_LIMIT)]
+    lost = {*tops} - {node_id for item in answer for node_id in _held_ids(item)}
+    return [_FUSION_WARNING.format(len(lost)) + _LARGER_LIMIT] if lost else []
 
 
 @observed("reserve")
@@ -1572,7 +1612,7 @@ class HybridQuery:
         QueryOutcome — ``.results`` (list[QueryResult], descending score) plus
         ``.warnings`` (list[str]). Acts like the old bare list[QueryResult] for
         iteration/len/indexing (see QueryOutcome docstring), so existing callers
-        that only care about results are unaffected. Results of one pack with the
+        that only care about results are unaffected. Results with the
         same stored bodies, or with versions of one session's text, can be folded
         into one. The rules
         and the exceptions are in docs/ARCHITECTURE.md, "질의 결과의 동일
@@ -1875,6 +1915,7 @@ class HybridQuery:
 
         # --- Stage 5: Fold identical stored bodies (#482) and versions of a session (#1152) ---
         # Contract: docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기".
+        self._tag_shown_bodies(merged, parts_by_node, pack_ids, source_rows, proof_packs, spaces, version)
         self._tag_sessions(merged)
         merged = _fold_identical_bodies(merged)
 
@@ -1995,7 +2036,9 @@ class HybridQuery:
                 replace(found, items=ranked), limit, read_shown, source_rows, proof_packs, spaces)
         links = self._result_links(merged, pack_ids, spaces, warnings)
 
-        def to_result(item: dict[str, Any]) -> QueryResult:
+        def to_result(item: dict[str, Any], most: float = math.inf) -> QueryResult:
+            # The score of a place can go down after the fold (#1205, #663), and what it holds goes with it.
+            score = min(most, item.get("rerank_score") or item.get("score", 0.0))
             (text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest,
              source_chars) = text_of(item, canonical_ids)
             node_id = item.get("node_id")
@@ -2025,10 +2068,10 @@ class HybridQuery:
             node_type = (parts.node_type if parts is not None else None) or (node_props or {}).get("node_type")
             _claim_status.show_status(metadata, node_type, node_props)  # #1090
             members = item.get(_FOLDED_MEMBERS) or []
-            member_results = [to_result(member) for member in members]
+            member_results = [to_result(member, score) for member in members]
             # #1152: the versions share most of their text, so only the ids are given.
             versions = [
-                {"node_id": other["node_id"], "score": other.get("rerank_score") or other.get("score", 0.0)}
+                {"node_id": other["node_id"], "score": min(score, other.get("rerank_score") or other.get("score", 0.0))}
                 for other in item.get(_FOLDED_VERSIONS) or []
             ]
             if members or versions:
@@ -2040,7 +2083,7 @@ class HybridQuery:
             return QueryResult(
                 source=item.get("source", "hybrid"),
                 node_id=node_id,
-                score=item.get("rerank_score") or item.get("score", 0.0),
+                score=score,
                 text=text,
                 metadata=metadata,
                 graph_context=(
@@ -2213,6 +2256,43 @@ class HybridQuery:
             more = sum(entry[0] != key for entry in own)
             links[node_id] = {**context, "more_edges": more} if more else context
         return links
+
+    @observed("query.node_texts")
+    def _tag_shown_bodies(
+        self, items: list[dict[str, Any]], parts_by_node: Mapping[str, _result_text.ResultParts], pack_ids: list[str],
+        source_rows: _SourceRows, proof_packs: PackScope, spaces: list[str] | None, version: Any,
+    ) -> None:
+        """Give a result that no source row found the body that the answer shows for it as the fold key (#1301).
+
+        That is the source row of the node (``_with_own_source``), or else the ``text`` of the node. A
+        node without both gets no key: two nodes with the same title can be different things, and the
+        index text does not tell ``a-1`` from ``a_1``. The rows are read in one statement, and so are
+        the nodes that came without properties.
+        """
+        alone = {
+            node_id: (item, parts) for item in items
+            if not item.get(_FOLD_BODIES) and (parts := parts_by_node.get(node_id := item.get("node_id"))) is not None
+        }
+        revisions = {node_id for node_id in alone if is_revision(node_id)} if version is not None and version.present else set()
+        bodies: dict[str, Any] = {}
+        nodes = {node_id: parts.props for node_id, (_, parts) in alone.items() if parts.props is not None}
+        try:
+            if (unread := [node_id for node_id in alone if node_id not in nodes]) and self._graph.available:
+                nodes |= self._graph.read_nodes_scoped(unread, pack_ids)
+            spaces_of = {node_id: parts.space or nodes.get(node_id, {}).get("space") for node_id, (_, parts) in alone.items()}
+            source_rows.read_ahead(
+                (node_id for node_id in alone if spaces_of[node_id] == "evidence" or node_id in revisions), proof_packs)
+            for node_id, (item, parts) in alone.items():
+                node, revision = nodes.get(node_id, {}), node_id in revisions
+                own = _with_own_source(
+                    node_id, replace(parts, space=spaces_of[node_id]), {"pack_id": scope_pack_id(item)}, dict, source_rows,
+                    proof_packs, spaces=None if revision else spaces, revision=revision)
+                bodies[node_id] = own.bodies[0][0] if own.bodies else node.get("text")
+        except Exception as exc:
+            logger.debug("Read for the fold failed: %s", type(exc).__name__)
+        for node_id, body in bodies.items():
+            if isinstance(body, str) and body.strip():
+                alone[node_id][0][_FOLD_BODIES] = frozenset((body,))
 
     def _tag_sessions(self, items: list[dict[str, Any]]) -> None:
         """Mark the results that hold versions of one session's text (#1152).
