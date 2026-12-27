@@ -967,7 +967,7 @@ class _SqlDocStoreBase(abc.ABC):
                 conn.execute(_sfts.delete_sql("= :source_id"), {"source_id": source_id})
                 conn.execute(
                     "INSERT INTO doc_sources_fts(source_id, text) VALUES (:source_id, :text)",
-                    {"source_id": source_id, "text": current.text},
+                    {"source_id": source_id, "text": _sfts.index_text(current.text)},
                 )
         return source_id
 

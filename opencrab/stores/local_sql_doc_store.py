@@ -150,10 +150,10 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
              corrupts even reads. A threading.Lock serialises writers so only one
              per-thread connection writes the WAL file at a time (avoids
              SQLITE_BUSY); reads take no lock and run concurrently under WAL.
-        ``create=False`` (#942): 공유 단일 파일을 열기만 한다. 빠진 표와 색인을 만들거나 채우지 않는다.
+        ``create=False`` (#942, #1367): 기존 파일을 열기만 한다. 빠진 표와 색인을 만들거나 채우지 않는다.
         """
-        if not create and shared is None:
-            raise ValueError("create=False needs a shared single SQLite file")
+        if not create and shared is None and not Path(db_path).is_file():
+            raise ValueError("create=False needs an existing SQLite file")
         self._create = create
         self._available = False
         self._fts_ok = False  # SQLite FTS5 키워드 색인 가용 여부(capability)
@@ -299,7 +299,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                         if n_fts == 0 and n_src > 0:
                             cur.execute(
                                 "INSERT INTO doc_sources_fts(source_id, text) "
-                                "SELECT source_id, text FROM doc_sources"
+                                "SELECT source_id, replace(text, ?, ' ') FROM doc_sources",
+                                (_sfts.WORD_SEPARATOR,),
                             )
                             logger.info("doc_sources_fts migrated %d rows", n_src)
                     self._fts_ok = True
@@ -971,7 +972,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                     (_sfts.delete_sql("= :source_id"), {"source_id": source_id}),
                     (
                         "INSERT INTO doc_sources_fts(source_id, text) VALUES (:source_id, :text)",
-                        {"source_id": source_id, "text": text},
+                        {"source_id": source_id, "text": _sfts.index_text(text)},
                     ),
                 ]
             )
@@ -1124,6 +1125,17 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         write.lock. An orphan row has no pack, so the single SQLite file opens
         the unit of work itself, as ``node_bm25_rebuild`` does (#686).
         """
+        with self._source_fts_write() as conn:
+            return _sfts.prune_orphans(conn)
+
+    def refresh_source_fts(self, ids: list[int]) -> int:
+        """Refresh one batch of source index rows under the operator's write.lock."""
+        with self._source_fts_write() as conn:
+            return _sfts.refresh_batch(conn, ids, protected=self._shared is not None)
+
+    @contextlib.contextmanager
+    def _source_fts_write(self) -> Iterator[sqlite3.Connection]:
+        """Open a maintenance transaction for the source index only."""
         self._require_available()
         if not self._fts_ok:
             raise RuntimeError("the source FTS index is not available")
@@ -1133,7 +1145,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             if shared is not None:
                 shared._require_unshadowed_storage(conn)
                 _sfts.require_definitions(conn)
-            return _sfts.prune_orphans(conn)
+            yield conn
 
     def keyword_search(
         self,
