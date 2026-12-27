@@ -421,7 +421,12 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         return bool(self._set_optional_indexes((EDGE_IN_INDEX,), present, check))
 
     @staticmethod
-    def _classify_schema(conn: sqlite3.Connection) -> str:
+    def _classify_schema(conn: sqlite3.Connection, *, problems: list[str] | None = None) -> str:
+        def partial(reason: str) -> str:
+            if problems is not None:
+                problems.append(reason)
+            return "partial"
+
         all_objects = conn.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_master "
             "WHERE type IN ('table','index','trigger','view')"
@@ -433,14 +438,15 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         # table that is present without either canonical table.
         graph_prefixes = ("graph_nodes__", "graph_edges__", "graph_nodes_", "graph_edges_")
         if any(name.startswith(graph_prefixes) for name in table_names):
-            return "partial"
+            return partial("Extra tables have the graph_nodes_ or graph_edges_ prefix.")
         if not (table_names & graph_tables):
             graph_sql = " ".join((r[3] or "").lower() for r in all_objects if r[0] in ("trigger", "view"))
             if "graph_nodes" in graph_sql or "graph_edges" in graph_sql:
-                return "partial"
+                return partial("A view or trigger refers to missing tables: graph_nodes, graph_edges.")
             return "fresh"
         if table_names & graph_tables != graph_tables:
-            return "partial"
+            [missing] = graph_tables - table_names
+            return partial(f"Missing table: {missing}.")
 
         def table_info(name: str) -> tuple[tuple[tuple[Any, ...], ...], str]:
             rows = conn.execute(f"PRAGMA table_xinfo({name})").fetchall()
@@ -488,9 +494,9 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
             return any(token in upper for token in ("CHECK", "REFERENCES", " UNIQUE", "WITHOUT ROWID", "STRICT"))
 
         if has_forbidden_table_objects(node_sql) or has_forbidden_table_objects(edge_sql):
-            return "partial"
+            return partial("The graph tables have unsupported constraints or table options.")
         if conn.execute("PRAGMA foreign_key_list(graph_nodes)").fetchall() or conn.execute("PRAGMA foreign_key_list(graph_edges)").fetchall():
-            return "partial"
+            return partial("The graph tables have foreign keys.")
 
         def indexes_match() -> bool:
             expected = {"idx_nodes_pack", "idx_nodes_space", "idx_edges_from", "idx_edges_to"}
@@ -575,17 +581,15 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
                 continue
             text = dependency_tokens(sql or "").lower()
             if tbl_name in graph_tables or any(re.search(rf"\b{table}\b", text) for table in graph_tables):
-                return "partial"
+                return partial("An unsupported trigger or view refers to the graph tables.")
 
-        target = node_meta == target_node and edge_meta == target_edge and indexes_match()
-        if target:
-            return "target"
+        target = node_meta == target_node and edge_meta == target_edge
         legacy = node_meta == legacy_node and edge_meta == legacy_edge
-        # Legacy databases use the same four secondary indexes.  The primary
-        # key is intentionally the only semantic distinction here.
-        if legacy and indexes_match():
-            return "legacy"
-        return "partial"
+        if not (target or legacy):
+            return partial("The columns or primary keys of graph_nodes and graph_edges do not match a supported schema.")
+        if not indexes_match():
+            return partial("The indexes on graph_nodes or graph_edges do not match the expected definitions.")
+        return "target" if target else "legacy"
 
     @property
     def schema_state(self) -> str:

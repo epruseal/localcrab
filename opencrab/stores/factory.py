@@ -301,8 +301,6 @@ def storage_notice(settings: Settings, graph: GraphStore | None) -> str:
     if windows:
         ending.append("Windows 직접 실행")
         steps.append("WSL의 Linux 등 다른 OS로 실행 환경을 이전")
-    if settings.single_sqlite_file:
-        return message()
     if graph is not None:
         try:
             state = graph.graph_schema_state()
@@ -310,10 +308,15 @@ def storage_notice(settings: Settings, graph: GraphStore | None) -> str:
             return message()
         if state == "legacy":
             ending.append("복합 키 그래프")
+            if settings.single_sqlite_file:
+                steps.append("docs/migrations.md 5절에 따라 새 폴더에 단일 파일을 다시 준비")
+                return message()
             steps.append(f"'python scripts/migrate_graph_identity.py --backend {settings.storage_mode}'로 그래프 이관을 계획")
         elif state != "target":
             return message()
 
+    if settings.single_sqlite_file:
+        return message()
     if settings.is_local:
         mixed = settings.vector_backend_resolved == "pgvector"
         ending.append("다섯 파일 배치" + ("(SQLite와 pgvector)" if mixed else ""))
