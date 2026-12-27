@@ -19,7 +19,7 @@ from opencrab.stores._pg_uow import PgUnitOfWork, common_pg_uow, lock_graph
 from opencrab.versions import admin_pg, pg_schema, write
 from opencrab.versions.errors import TRIGGER_ERRORS, VersionWriteError
 from opencrab.versions.loader_build import LoaderBuild, check_order
-from opencrab.versions.request import parse_batch
+from opencrab.versions.request import Batch
 
 
 class Statements:
@@ -171,13 +171,12 @@ def trigger_name(exc: BaseException) -> str | None:
     return None
 
 
-def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
+def record(parsed: Batch, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: Any,
            channel: str, hybrid: Any = None, loader_build: LoaderBuild | None = None,
            expected_incarnation: str | int | None = None) -> dict[str, Any]:
     """판본 한 묶음을 기록한다. 공개 입구는 ``write.record_versions``를 거쳐 여기 온다."""
     if channel not in write.CHANNELS or (loader_build is not None and channel != 'loader'):
         raise ValueError('invalid version write channel')
-    parsed = parse_batch(batch)
     stores = stores_for_call(graph, docs, vec, sql)
     pack = parsed.pack_id
     with transaction(stores, preview=True) as db:
@@ -187,7 +186,7 @@ def record(batch: Any, *, graph: Any, docs: Any, vec: Any, sql: Any, principal: 
         if loader_build is not None:
             _build(db, graph._schema, pack, loader_build, preview=True)
         if parsed.dry_run:
-            return write._dry_run(db, parsed, principal, channel)
+            return write._dry_run(db, parsed, principal, channel, stores=stores, savepoint=db.conn.begin_nested)
     vectors = write._embed(parsed, vec)
     current: list[Any] = [None]
     try:

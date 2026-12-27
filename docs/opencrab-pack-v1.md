@@ -23,7 +23,7 @@ SQLite가 롤백 저널을 쓰면 내보내는 동안 다른 쓰기가 기다린
 팩 색인을 쓰면 읽는 시간은 대체로 팩 크기를 따른다. 색인이 없으면 표 전체를 훑는다.
 복합 키를 쓰는 옛 그래프(`legacy_graph_layout`)는 먼저 [이관 문서](./migrations.md) 2절대로 옮긴다. 단일 파일은 5절을 따른다.
 SIGINT나 SIGTERM으로 중단하면 만들던 파일을 지우고 표준 출력에 JSON을 쓰지 않는다.
-SIGKILL이나 지우는 동안의 둘째 신호로 끝나면 파일이 남을 수 있다.
+SIGKILL이나 지우는 동안의 SIGINT로 끝나면 파일이 남을 수 있다.
 
 ```json
 {"id":"seed","text":"","metadata":{"pack_id":"garden","user_id":null},"complete":true,"text_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
@@ -65,6 +65,65 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
 압축 전 한 파일은 8 GiB까지다. manifest를 포함한 전체는 16 GiB까지다.
 `archive_limit`의 `detail`은 한도를 넘긴 ZIP 내부 파일 이름이다.
 명령의 `bytes`와 `sha256`은 닫은 ZIP 전체를 가리킨다. 생성 시각에 따라 ZIP의 해시는 달라진다.
+
+## LocalCrab에 새 팩으로 불러오기
+
+`opencrab packs import garden.zip [--pack-id pond] [--new-ids] [--apply]`로 확인한다.
+기본은 확인만 한다. `nodes`, `edges`, `sources`와 임베딩할 수인 `embed`를 보고한다.
+확인만 하면 저장소의 행은 바뀌지 않는다. 닫힌 WAL 데이터베이스를 읽으면 SQLite가 `-wal`과 `-shm`을 남길 수 있다.
+`blockers`에 충돌과 문법 오류를 모은다. 거부하면 종료 코드는 1이다.
+문법 오류는 100가지까지 나눈다. 나머지는 `type`이 `null`이고 `reason`이 `more`인 항목 하나로 센다.
+`notes.promoted_claims`는 승격된 주장 수다. `notes.leftover_ids`는 속성에 남은 옛 id 수다.
+`init`만 한 새 설치에도 불러올 수 있다. 아직 만들지 않은 표는 빈 표로 본다.
+
+- 항목은 64개까지다. 무압축과 DEFLATE만 받는다. 암호화는 받지 않는다.
+  `manifest.json`은 1 MiB까지다. 이 파일과 `graph/nodes.jsonl`, `graph/edges.jsonl`,
+  `sources/index.jsonl`만 각각 한 번 연다. 각 이름은 하나씩 있어야 한다.
+  위 크기 한도를 적용하고 CRC와 JSONL의 크기, 행 수, SHA-256을 확인한다.
+  해시는 보낸 사람의 신원을 보증하지 않는다.
+- UTF-8 JSONL은 빈 줄 없이 LF로 끝낸다. 중복 키, 유한하지 않은 수와 단독 서로게이트를 거부한다.
+  표시용 `label`, `quality`, `evidence_refs`, `confidence`는 쓰지 않는다. 속성 안의 값은 유지한다.
+  엣지는 표시용 id 대신 출발 id, 관계, 도착 id로 구별한다. 옛 파일에서 표시용 id가 겹쳐도 된다.
+  관리 키 `owner_id`와 `user_id`는 없거나 `null`이어야 한다. 받는 쪽의 로컬 사용자가 소유한다.
+  원문의 `complete`가 `null`이거나 `false`이면 `unknown`으로 저장한다.
+- 확인한 행과 id 매핑을 임시 SQLite 파일 하나에 둔다. `TMPDIR`이 없으면 데이터 폴더를 쓴다.
+  소유자만 읽고 쓸 수 있게 만들고 열자마자 이름을 지운다. 열린 파일을 지울 수 없으면 닫은 뒤 지운다.
+  `--pack-id`는 팩 이름과 앵커 참조를 바꾼다. `--new-ids`는 팩 복제 규칙으로 id와 참조를 바꾼다.
+  임의의 중첩 속성이나 본문을 찾아 바꾸지 않는다. 그래프 노드가 있는 id만 변경 전후 모두 256자 이내여야 한다.
+  노드가 없는 원문의 id는 길이를 막지 않는다. `--pack-id`를 주면 원본 팩의 이름은 형식을 보지 않는다.
+  옛 별칭 `pack`과 속성에 남은 신원 필드(`node_type`, `from_type` 등)는 팩 복제와 같이 뺀다.
+- `--apply`는 확인을 다시 한다. 비공개 팩을 `creating`으로 예약한다.
+  원문, 노드, 엣지 순으로 쓴다. 원문과 노드가 같은 id를 쓰면 원문만 임베딩한다.
+  적재기와 같이 빈 원문도 임베딩한다. 노드의 검색 글에는 id와 유형이 들어간다.
+  행 수와 지문, 소유자, 벡터에 저장한 글과 사용자 정보를 대조한 뒤 `ready`로 바꾼다.
+  PostgreSQL은 등록부에 적재 시각이 남아 있으면 내용 표가 모두 없어도 새 설치로 보지 않는다.
+  이때 확인과 적용은 모두 표를 만들기 전에 `store_table_missing`으로 거부한다.
+  다섯 파일의 `packs backfill-pack-id --apply`는 미완료 불러오기의 행을 바꾸거나 그 팩에 행을 더하는 계획을 `incomplete_import`로 거부한다.
+  `creating`과 `partial`은 읽기 범위에 들지 않는다. 수리로 불러오기를 승격할 수 없다.
+  예약 뒤 SIGTERM을 받으면 `partial`로 바꾸고 표준 출력 없이 종료 코드 143으로 끝낸다.
+  강제로 끝났거나 정리할 때 다른 작업이 잠금을 쥐고 있으면 `creating`으로 남는다. 답의 `retry`가 다음 할 일이다.
+  `packs repair-registry --apply`는 기본으로 3,600초가 지난 예약만 `partial`로 바꾼다. `--older-than`으로 줄인다.
+
+| 거부 이름 | 뜻 |
+| --- | --- |
+| `local_principal_required`, `local_principal_disabled` | 활성 로컬 사용자가 필요하다. |
+| `unsupported_backend` | 같은 PostgreSQL 배치나 로컬 SQLite 벡터가 필요하다. |
+| `legacy_graph_layout` | 먼저 [이관 문서](./migrations.md) 2절대로 옛 복합 키를 옮긴다. 단일 파일은 5절을 따른다. |
+| `snapshot_unavailable` | 읽기 시점을 고정할 수 없거나 고정 중에 등록부가 바뀌었다. |
+| `unsupported_format` | Pack v1과 transfer 1이 필요하다. 필수 기능은 sources만 지원한다. |
+| `invalid_archive`, `archive_limit` | 파일이 손상됐거나 행 규칙 또는 한도를 어겼다. |
+| `invalid_pack_id`, `pack_taken` | 유효한 새 이름을 `--pack-id`로 준다. 지우는 중이거나 판본 적재 기록이 남은 이름도 쓸 수 없다. |
+| `unsupported_nul` | PostgreSQL은 U+0000을 저장하지 못한다. 해당 행 수를 센다. 제목과 설명은 합쳐서 한 행이다. |
+| `title_too_long` | PostgreSQL의 제목은 512자까지다. 원본 팩의 제목을 `packs set-title`로 줄이고 다시 내보낸다. |
+| `store_table_missing` | 내용이 있는 저장소에 표나 벡터 파일이 없다. 벡터 표의 이름 설정을 확인하거나 백업에서 되돌린다. |
+| `invalid_id`, `duplicate_id` | 예약된 id이거나 길이 또는 유일성 규칙에 맞지 않는다. |
+| `invalid_endpoint`, `invalid_anchor`, `ambiguous_id` | 끝점이나 앵커가 맞지 않거나, 원본이나 새 팩의 이름이 콘텐츠 id와 같다. |
+| `id_conflict` | 노드, 문서, 원문 또는 벡터가 있는 id다. `--new-ids`를 쓴다. |
+| `grammar_mismatch` | 공간이 `null`인 노드 등 받는 쪽의 문법과 설치한 스키마에 맞지 않는 행을 유형과 사유별로 센다. |
+| `reservation_lost` | 예약이나 쓸 자리가 바뀌었다. |
+| `embedding_failed` | 잠금 밖에서 두 번 더 시도해도 실패했다. `detail`에는 예외 형이나 운영체제 오류 이름만 쓴다. |
+| `write_failed`, `verification_failed` | 저장 또는 대조를 끝내지 못했다. |
+| `io_error` | 파일이나 저장소를 읽거나 열지 못했다. |
 
 ## Packaging Pipeline
 

@@ -211,7 +211,8 @@ def ontology_add_node(
         target_pack_id = resolve_write_pack(
             ctx["sql"], principal, _clean_str(pack_id) if pack_id else None,
             admit=lambda new_pack_id: refuse_new_node(
-                space, node_type, node_id, properties, principal=principal, pack_id=new_pack_id),
+                space, node_type, node_id, properties, principal=principal, pack_id=new_pack_id,
+                graph=ctx.get("graph"), docs=ctx.get("docs"), vector=ctx.get("vector")),
         )
     except ValueError as exc:
         return {"error": client_error_text("ontology_add_node", exc), "valid": False}
@@ -424,7 +425,8 @@ def ontology_add_edge(
         target_pack_id = resolve_write_pack(
             ctx["sql"], principal, _clean_str(pack_id) if pack_id else None,
             admit=lambda new_pack_id: refuse_new_edge(
-                from_space, from_id, relation, to_space, properties, principal=principal, pack_id=new_pack_id),
+                from_space, from_id, relation, to_space, properties, principal=principal, pack_id=new_pack_id,
+                graph=ctx.get("graph")),
         )
     except ValueError as exc:
         return {"error": client_error_text("ontology_add_edge", exc), "valid": False}

@@ -369,3 +369,30 @@ def test_a_node_whose_graph_write_failed_leaves_no_audit_row(five, monkeypatch):
     assert stores["audit"] == builder_module.AUDIT_GRAPH_UNCONFIRMED
     assert len(_audit(env, "node_upsert")) == 1
     assert add()["audit"] == "ok" and len(_audit(env, "node_upsert")) == 2
+
+
+def test_numeric_edges_are_not_sent_again(load, monkeypatch):  # noqa: F811
+    """새 엣지와 교체한 엣지 모두 두 번째 적재에서는 쓰기를 건너뛴다."""
+    assert load.nodes([_node("left"), _node("right")]) == (2, 0, 0)
+    assert load.edges([_row("left", "right", v="old")]) == (1, 0, 0)
+    values = [1e22, 1e16, -0.0, 1e23]
+    rows = [_row(a, b, large=1e22, boundary=1e16, zero=-0.0, v=values)
+            for a, b in (("left", "right"), ("right", "left"))]
+    counters = Counter()
+    assert load.edges(rows, replace_changed=True, counters=counters) == (2, 0, 0)
+    assert counters["replaced"] == 1
+    before = _edges(load.env)
+    sent = _calls(monkeypatch, load.env.builder, "add_edge")
+    counters.clear()
+    assert load.edges(rows, replace_changed=True, counters=counters) == (2, 0, 0)
+    assert counters["same"] == 2 and counters["replaced"] == 0 and not sent
+    assert _edges(load.env) == before
+
+
+def test_numeric_node_is_not_sent_again(load, monkeypatch):  # noqa: F811
+    """십진 표기의 정수와 이진 실수가 다른 경우에도 같은 노드를 다시 쓰지 않는다."""
+    rows = [_node("decimal", properties={"v": [1e23, 1e300, -0.0]})]
+    assert load.nodes(rows) == (1, 0, 0)
+    sent = _calls(monkeypatch, load.env.builder, "add_node")
+    assert load.nodes(rows, mode="incremental") == (1, 0, 0)
+    assert sent == []

@@ -173,7 +173,7 @@ def _expected(nodes, packs, *, space=None, where=None, order_by=None, direction=
 def _seed_values(world):
     values = VALUES
     if world.graph._dialect.name == "postgres":
-        # jsonb gives 1e300 back as an integer, and the first write of such a float is refused.
+        # 목록의 대조군도 저장된 정수와 같은 값으로 만든다.
         values = [int(v) if isinstance(v, float) and abs(v) >= 1e16 else v for v in VALUES]
     rng = random.Random(583)
     names = [f"{rng.choice(['a', 'B', 'é', '가', '-', 'z'])}{k}" for k in range(len(values) + 6)]

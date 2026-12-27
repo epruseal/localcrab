@@ -32,6 +32,28 @@ def read_plan(source: str | Path | sqlite3.Connection, assume_pack_id: str | Non
         }
 
 
+def touches_import(registry: Path, records: tuple[dict[str, Any], ...]) -> bool:
+    """다섯 파일의 쓰기 잠금 안에서 바뀔 행의 대상 팩만 확인한다."""
+    from opencrab.pack.ownership import PACK_STATUS_CREATING, PACK_STATUS_PARTIAL, is_import_tag
+
+    targets = {r["proposed_pack_id"] for r in records if any(r["allowed_properties_delta"].values())}
+    if not targets:
+        return False
+    try:
+        registry.stat()
+    except FileNotFoundError:
+        return False  # 등록부가 없는 옛 배치에는 불러오기 예약도 없다.
+    with pack_provenance.graph_reader(registry) as cursor:
+        columns = {r[1] for r in cursor.execute("PRAGMA table_info(packs)")}
+        if not {"status", "forked_from"} <= columns:
+            return False
+        for pack in targets:
+            row = cursor.execute("SELECT status, forked_from FROM packs WHERE pack_id=?", (pack,)).fetchone()
+            if row and row[0] in (PACK_STATUS_CREATING, PACK_STATUS_PARTIAL) and is_import_tag(row[1]):
+                return True
+    return False
+
+
 @dataclass(frozen=True)
 class SinglePlan:
     """단일 파일의 계획. ``summary``는 명령의 출력이고 나머지는 적용에 쓴다."""

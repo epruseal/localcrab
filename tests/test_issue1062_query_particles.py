@@ -386,7 +386,7 @@ def sources(request, tmp_path):
     store.close()
 
 
-# 짧은 낱말이 있으면 PostgreSQL은 ILIKE로 찾는다. 없으면 모든 낱말을 요구하는 tsquery로 찾는다.
+# 짧은 낱말이 있어도 없어도 같은 규칙으로 찾는다(#1113).
 @pytest.mark.parametrize("tail", ["각 문자가", "표기해설 시험자료"])
 @pytest.mark.parametrize("name", ["ZX90R", "QNTAL", "ABC-1234"])
 def test_source_search_finds_the_named_source(sources, name, tail):
@@ -399,13 +399,13 @@ def test_source_search_finds_the_named_source(sources, name, tail):
     assert set(found.values()) == {"right"}
 
 
-def test_the_strict_postgresql_query_keeps_the_joined_form(pg_store):
-    """이름이 붙은 꼴로만 적힌 원문은 전처럼 찾는다. 나머지 낱말은 여전히 모두 맞아야 한다."""
+def test_the_postgresql_search_puts_the_sources_with_every_word_first(pg_store):
+    """이름이 붙은 꼴로만 적힌 원문도 이름이 적힌 원문과 같다. 일부만 맞는 원문은 그 뒤에 온다(#1113)."""
     pg_store.upsert_source("joined", "ZX90R에서 측정값 확인", {"pack_id": "p"})
     pg_store.upsert_source("apart", "ZX90R 장치의 측정값", {"pack_id": "p"})
     pg_store.upsert_source("partial", "ZX90R 장치의 온도계", {"pack_id": "p"})
-    hits = pg_store.keyword_search("ZX90R에서 측정값", pack_ids=["p"], limit=10)
-    assert {h["source_id"] for h in hits} == {"joined", "apart"}
+    hits = [h["source_id"] for h in pg_store.keyword_search("ZX90R에서 측정값", pack_ids=["p"], limit=10)]
+    assert set(hits[:2]) == {"joined", "apart"} and hits[2:] == ["partial"]
 
 
 def test_the_source_index_counts_a_name_once(tmp_path):
