@@ -14,7 +14,7 @@ from opencrab.pack import load, write_gate
 from opencrab.pack.live_data import require_live_data
 from opencrab.pack.load_versions import _elapsed_ms, _event
 from opencrab.versions import admin, legacy, loader_build, schema, write
-from opencrab.versions.errors import VersionWriteError
+from opencrab.versions.errors import VersionOwnedRowError, VersionWriteError
 from opencrab.versions.legacy import canonical, digest
 from opencrab.versions.migration_build import Build, source_snapshot
 
@@ -289,5 +289,6 @@ def apply_plan(pack, folder, approved, *, graph, docs, vec, sql, restart=False, 
     except BaseException as exc:
         _event(logging.WARNING, 'versions migrate %s run=%s committed=%d error=%s elapsed_ms=%d',
                'failed' if isinstance(exc, Exception) else 'cancelled', run, committed,
-               getattr(exc, 'error', type(exc).__name__), _elapsed_ms(start))
+               exc.error if isinstance(exc, (VersionWriteError, VersionOwnedRowError)) else type(exc).__name__,
+               _elapsed_ms(start))
         raise

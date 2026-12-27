@@ -800,6 +800,9 @@ def _node_origin(ctx: Mapping[str, Any], source_id: str, node_id: Any, pack_id: 
         if found is None:
             owner = node_id if isinstance(node_id, str) and node_id and not search.is_revision(node_id) else source_id
             node = ctx["graph"].get_node_by_id_scoped(owner, [pack_id])
+            if not node and owner != source_id:
+                owner = source_id
+                node = ctx["graph"].get_node_by_id_scoped(owner, [pack_id])
             found = (owner, node) if node else None
     except Exception as exc:  # The origin must not stop the read of the text.
         logger.warning("Node read for the origin of a source range failed: %s", type(exc).__name__)

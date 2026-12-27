@@ -188,6 +188,9 @@ def load_versions(
         _event(logging.WARNING, "versions load refused run=%s line=%d error=%s elapsed_ms=%d",
                        run_id, exc.line, exc.error, _elapsed_ms(started))
         raise
+    except (KeyboardInterrupt, SystemExit):
+        _event(logging.WARNING, "versions load cancelled run=%s line=0 elapsed_ms=%d", run_id, _elapsed_ms(started))
+        raise
     except Exception as exc:
         _event(logging.WARNING, "versions load failed run=%s line=0 error_type=%s elapsed_ms=%d",
                        run_id, type(exc).__name__, _elapsed_ms(started))

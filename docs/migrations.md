@@ -35,6 +35,7 @@
 29. [임베딩 모델의 검사](#29-임베딩-모델의-검사)
 30. [이름과 본문이 빠진 벡터](#30-이름과-본문이-빠진-벡터)
 31. [`%XX`나 `?`가 있는 데이터 폴더](#31-xx나-가-있는-데이터-폴더)
+32. [노드 BM25 지연 기록](#32-노드-bm25-지연-기록)
 
 ## 1. 버전 규칙
 
@@ -605,6 +606,7 @@ DROP INDEX IF EXISTS public.idx_edges_pack;
 | 파이썬 인자 | `OntologyBuilder(neo4j=, mongo=)`, `HybridQuery(chroma=, neo4j=)`, `ImpactEngine(neo4j=)` | `graph=`, `docs=`, `vector=`. 위치 인자의 순서는 같다 |
 | 파이썬 인자와 함수 | `ImpactEngine(sql=)`, `SQLStore`의 `save_impact`, `get_impacts`, `save_simulation` | `ImpactEngine(graph)`. 분석은 저장하지 않는다(#1072) |
 | 응답 값 | 노드, 엣지와 원문을 쓴 답의 `stores.sql`이 내던 `ok`와 실패 상태 | `skipped (registry not written)` 하나. 노드와 엣지가 저장됐는지는 `stores.graph`로, 원문은 `stores.documents`로 본다. 노드와 엣지의 등록부에 쓰지 않는다([까닭](./pack-contract-layer.md#노드와-엣지의-등록부에는-쓰지-않는다-635)). 표와 이미 있는 행은 지우지 않는다 |
+| 기록 | 단일 SQLite 증분 마감에서 노드와 함께 지운 엣지의 건별 경고 | `confirmed_node_cascade`는 묶음별로 확인한 합계를 정보 한 줄로 남긴다(#1347). `missing_or_owner_conflict`는 건마다 경고한다 |
 | 응답 키 | `packs audit`의 `registry_missing`, `registry_type_differs` | 없음. 등록부를 보지 않는다(#635) |
 | 응답 값 | `packs audit`의 `not_checked`에 있던 `vector_presence` | 없음. 검사 `vector_missing`과 `nodes_without_vector`의 수가 대신한다(#1129) |
 | 응답 키 | `ontology_lever_simulate`의 `confidence` | 없음. 준 크기만으로 만든 수였고 근거가 없었다(#1072) |
@@ -1043,6 +1045,8 @@ opencrab storage import --undo
 opencrab storage import --undo --apply
 ```
 
+`--apply`는 기본으로 표준 오류에 [실행 기록](./observability-rules.md#저장소-가져오기의-경계)을 남긴다. 같은 `run_id`에서 마지막으로 끝난 단계를 찾는다. 끊긴 이동을 마저 할 때도 새 식별자를 쓴다.
+
 | 종료 코드 | 뜻 |
 |---|---|
 | 0 | 끝났다. `--apply`가 없으면 확인을 통과했다는 뜻이다 |
@@ -1071,6 +1075,8 @@ opencrab storage import --undo --apply
 opencrab packs prune-audit --before 2026-12-01           # 지울 수와 비게 될 크기. 아무것도 바꾸지 않는다
 opencrab packs prune-audit --before 2026-12-01 --apply   # 지운다
 ```
+
+`--apply`의 결과 JSON에는 `run_id`가 있다. 표준 오류의 [실행 기록](./observability-rules.md#감사-행-정리의-경계)에서 이 값으로 시작과 끝을 찾는다. 끝에는 지운 행 수와 묶음 수가 있다.
 
 서비스와 같은 환경 변수로 실행한다. 다섯 파일, 단일 파일, PostgreSQL에서 같다. `--before`는 ISO 8601 날짜나 시각이고 시간대가 없으면 UTC다. 그 시각의 행과 그 뒤의 행은 남는다. 미래의 시각은 거부한다. 도는 동안 더 앞선 시각으로 들어온 행은 남을 수 있다. 다시 실행하면 지운다. SQLite에서는 제품이 쓰는 UTC 표기(`2026-12-01T00:00:00+00:00`)의 행만 고른다. 다른 도구가 넣은 다른 표기의 행은 수에도 들지 않고 남는다.
 
@@ -1211,3 +1217,8 @@ SQL 저장소가 `LOCAL_DATA_DIR`을 문자열 주소로 바꾸지 않고 그대
 - 롤백: 데이터 형식은 바뀌지 않는다. 옛 코드로 돌아가면 이 이름의 폴더를 다시 잘못 연다. 먼저 폴더의 이름을 바꾼다. 단일 파일 폴더의 이름을 바꾸려면 백업에서 새 폴더로 복원한다.
 
 재현 명령: `pytest tests/test_issue1279_path_url.py -q`.
+
+## 32. 노드 BM25 지연 기록
+
+#1318부터 MCP, REST, CLI 응답에는 노드 BM25의 지연 경고가 없다. 이 경고로 느린 질의를 세던 곳은 서버 기록의 도구 호출 줄에서 `phases`의 `query.bm25`를 읽는다. 한 호출에서 여러 번 검색하면 시간의 합과 횟수가 나온다.
+SQLite 검색이 예산을 넘으면 기존 INFO 기록에 걸린 시간과 예산이 남는다. 저장소 이관은 필요 없다.

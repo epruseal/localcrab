@@ -22,6 +22,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
@@ -49,6 +50,43 @@ console = Console(emoji=False)  # A value can have a :name: code (#911).
 # JSON-RPC traffic; `serve`'s own normal (non-rejection) output and every
 # other command keep using `console`.
 err_console = Console(stderr=True, emoji=False)
+
+
+class _RunHandler(logging.Handler):
+    """Write each event to the current ``sys.stderr``. An event that fails does not change the command."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        with contextlib.suppress(Exception):
+            line = self.format(record) + "\n"
+            try:
+                sys.stderr.write(line)
+                sys.stderr.flush()
+            except OSError:
+                # The text stays in the buffer. Without this, the flush at exit fails again and Python exits with 120.
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
+
+
+def _show_run_log(name: str) -> None:
+    """Send one module's events to stderr until this command ends."""
+    from opencrab.config import get_settings
+
+    with contextlib.suppress(Exception):
+        logger = logging.getLogger(name)
+        if logger.hasHandlers():
+            return
+        level = logging.getLevelNamesMapping().get(get_settings().log_level.upper(), logging.INFO) or logging.DEBUG
+        previous = logger.level
+        handler = _RunHandler()
+
+        def restore() -> None:
+            with contextlib.suppress(Exception):
+                logger.removeHandler(handler)
+                logger.setLevel(previous)
+                handler.close()
+
+        click.get_current_context().call_on_close(restore)
+        logger.addHandler(handler)
+        logger.setLevel(level)
 
 
 def _console_error_text(exc: BaseException, style: str = "") -> Text:
@@ -909,6 +947,8 @@ def _require_same_pack(started: dict[str, Any], builder: Any, principal: Any, pa
 def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> None:
     """Ingest files from PATH into the ontology vector store."""
     from opencrab.auth import principal_scope, require_local_principal
+    from opencrab.common import provenance
+    from opencrab.common.text import read_text_file
     from opencrab.config import get_settings
     from opencrab.locking import write_lock
     from opencrab.ontology.builder import OntologyBuilder
@@ -961,13 +1001,15 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
     started: dict[str, Any] = {}
     for file in files:
         try:
-            text = file.read_text(encoding="utf-8", errors="ignore")
+            text, digest = read_text_file(file)
             if not text.strip():
+                _say(("  Skipped empty file: ", "yellow"), file.name)
                 continue
             source_id = str(file.resolve())
             meta = {
                 "source_path": str(file),
                 "extension": file.suffix,
+                provenance.KEY: {"source_version": {"sha256": digest}},
             }
 
             # write_source requires a non-optional pack_id (#143 invariant 5:
@@ -1231,6 +1273,9 @@ def extract(
                 # The extraction takes long, so the first read of the incarnation comes before it.
                 _require_same_pack(started, builder, principal, target_pack_id)
             result = extractor.extract_from_file(file)
+            if getattr(result, "skipped_empty", False):
+                _say(("  Skipped empty file", "yellow"))
+                continue
             console.print(f"  nodes={len(result.nodes)} edges={len(result.edges)}", end="")
             if result.errors:
                 console.print(f" [yellow]warn={len(result.errors)}[/yellow]")
@@ -1929,6 +1974,7 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
         principal = require_local_principal()
         stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
         mover = MoveNodes(stores.doc._shared, stores.graph, stores.doc, stores.vector, principal, settings=cfg)
+        _show_run_log("opencrab.pack.move")
         if replay:
             result = mover.resume(manifest, manifest_sha256=manifest_sha256, backup_to=backup_to, reverse=reverse)
             result["mode"] = "reverse" if reverse else "resume"
@@ -2765,24 +2811,35 @@ def packs_prune_audit(before_text: str, apply_changes: bool) -> None:
     except (ValueError, OverflowError) as exc:
         raise click.BadParameter(f"{before_text!r}: 지금보다 앞선 ISO 8601 시각을 적는다.", param_hint="--before") from exc
     cfg = get_settings()
-    started, deleted = time.monotonic(), 0
+    started, deleted, batches = time.monotonic(), 0, 0
+    if apply_changes:
+        _show_run_log(audit_prune.__name__)
+        run_id = uuid.uuid4().hex
+        audit_prune.event(run_id, "start", started, deleted, batches)
     try:
         if not apply_changes:
             result = {"mode": "plan", **audit_prune.plan(cfg, before)}
         else:
-            for batch, deleted in enumerate(audit_prune.prune(cfg, before), 1):
-                if batch % 100 == 0:
+            for batches, deleted in enumerate(audit_prune.prune(cfg, before), 1):
+                if batches % 100 == 0:
                     click.echo(f"지금까지 {deleted}행을 지웠다.", err=True)
-            result = {"mode": "apply", "before": before.isoformat(), "deleted": deleted,
+            result = {"mode": "apply", "run_id": run_id, "before": before.isoformat(), "deleted": deleted,
                       "seconds": round(time.monotonic() - started, 2)}
+            audit_prune.event(run_id, "completed", started, deleted, batches)
     except AdminError as exc:
-        click.echo(json.dumps(exc.payload(), ensure_ascii=False))
+        failure = exc.payload()
+        if apply_changes:
+            audit_prune.event(run_id, "failed", started, deleted, batches)
+            failure["run_id"] = run_id
+        click.echo(json.dumps(failure, ensure_ascii=False))
         raise SystemExit(exc.rc) from exc
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 -- 앞 묶음은 커밋됐다. 지운 수와 원인을 내고 실패로 끝난다.
         failure = {"error": log_safe_text(exc) or type(exc).__name__}
         if apply_changes:  # 커밋과 셈 사이에 끊길 수 있다.
-            failure |= {"deleted": deleted, "next": "끊길 때의 한 묶음은 deleted에 빠졌을 수 있다. "
-                                                    "같은 명령을 다시 실행하면 남은 행부터 지운다."}
+            phase = "cancelled" if isinstance(exc, KeyboardInterrupt) else "failed"
+            audit_prune.event(run_id, phase, started, deleted, batches)
+            failure |= {"run_id": run_id, "deleted": deleted,
+                        "next": "끊길 때의 한 묶음은 deleted에 빠졌을 수 있다. 같은 명령을 다시 실행하면 남은 행부터 지운다."}
         click.echo(json.dumps(failure, ensure_ascii=False))
         raise SystemExit(1) from exc
     click.echo(json.dumps({**result, "notes": audit_prune.NOTES}, ensure_ascii=False))
@@ -2862,6 +2919,7 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
         plan = repair.plan(cfg, principal, pack_id, accept=frozenset(accept), rebuild=rebuild)
         result = plan.public()
         if apply_changes:
+            _show_run_log(repair.__name__)
             stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True)
             result = repair.apply(cfg, principal, stores, plan, plan_sha256=str(plan_sha256),
                                   backup_to=str(backup_to), pause=pause)
@@ -2986,6 +3044,7 @@ def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_u
                                 accept_untagged=accept_untagged, as_user=as_user)
         result = plan.public()
         if apply_changes:
+            _show_run_log(delete_plan.__name__)
             stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True)
             result = delete_plan.apply(cfg, stores, plan, plan_sha256=str(plan_sha256),
                                        backup_to=str(backup_to) if backup_to else None,
@@ -3182,6 +3241,7 @@ def versions_migrate(pack_id: str, folder: str, plan_path: str, apply_changes: b
         with admin.bound_store(get_settings()):
             principal = _versions_principal()
             stores = _versions_write_stores()
+            _show_run_log("opencrab.pack.load_versions")
             with principal_scope(principal), write_lock():
                 report = entry.migrate(pack_id, folder, approved, stores=stores, restart=restart)
     except Exception as exc:
@@ -3255,6 +3315,7 @@ def versions_load(pack_id: str, input_path: str, fill_expected: bool, dry_run: b
     try:
         principal = _versions_principal()
         stores = _versions_write_stores()
+        _show_run_log("opencrab.pack.load_versions")
         with principal_scope(principal):
             report = load_versions(pack_id, input_path, graph=stores.graph, docs=stores.doc, vec=stores.vector,
                                    sql=stores.sql, fill_expected=fill_expected, dry_run=dry_run)
@@ -3460,6 +3521,8 @@ def storage_import(undo: bool, apply_changes: bool) -> None:
 
     cfg = get_settings()
     said: list[str] = []
+    if apply_changes:
+        _show_run_log(single_import.__name__)
     try:
         if apply_changes and undo:
             single_import.undo_import(cfg)

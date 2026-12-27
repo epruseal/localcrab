@@ -162,10 +162,10 @@ def _hit(node_id, score, text=None):
             "metadata": {"node_id": node_id, "pack_id": A}}
 
 
-def _ask(graph, hits, *, rerank=True, limit=10, **args):
+def _ask(graph, hits, *, packs=(A,), rerank=True, limit=10, **args):
     hybrid = HybridQuery(MagicMock(available=True), graph)
     hybrid._vector_search = lambda *_a, **_k: [QueryResult(**hit) for hit in hits]
-    return hybrid.query("question", pack_ids=[A], use_bm25=False, use_rerank=rerank, limit=limit, **args)
+    return hybrid.query("question", pack_ids=list(packs), use_bm25=False, use_rerank=rerank, limit=limit, **args)
 
 
 def _context(outcome):
@@ -335,6 +335,15 @@ def test_relations_stay_inside_the_packs_and_the_spaces(store):  # noqa: F811
     assert ends() == {"in", "claim"}
     assert ends(spaces=["concept"]) == {"in"}
     assert ends(spaces=["claim"]) == set()
+
+
+def test_a_text_of_another_pack_does_not_show_the_relations_of_the_node(store):  # noqa: F811
+    """노드와 원문이 같은 id로 다른 팩에 있는 옛 자료다. 지금의 쓰기는 이것을 거부한다."""
+    _star(store, 2)
+    for pack, shown in ((A, True), (B, False)):
+        hit = {**_hit("hub", 0.9), "metadata": {"pack_id": pack}}
+        [hub] = [r.to_dict() for r in _ask(store, [hit], packs=[A, B], limit=1).results]
+        assert hub["metadata"]["pack_id"] == pack and ("relations" in hub) == shown
 
 
 def test_a_failed_second_read_is_a_failed_relation_read(store, monkeypatch):  # noqa: F811

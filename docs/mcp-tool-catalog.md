@@ -337,6 +337,8 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 ## ontology_query 결과의 글과 팩 범위 (#1068)
 
+- 원문이 읽을 수 있는 다른 팩의 노드를 가리키면 결과의 `node_id`는 원문 id다(#1343).
+  `ontology_get_node`로 이어 읽을 때는 결과의 `node_id`를 쓴다. `metadata.node_id`에는 원래 참조가 남을 수 있다.
 - 노드 결과의 `text`는 본문 속성, 그 뒤에 나머지 속성의 `이름: 값`이다. 근거 노드의 원문은 제목만 맞았어도 맨 앞에 저장된 그대로 나온다(#1149). 색인용 글과 노드 id
   조각은 나오지 않는다.
 - 값 전체가 지문(16진수 32자 이상, 앞에 `sha256:` 같은 이름이 있어도 같다)인 속성과, `canonical`에 있는 `document_id`는 `text`에 붙이지

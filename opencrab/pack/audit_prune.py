@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import logging
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
@@ -19,6 +21,8 @@ from opencrab.locking import write_lock
 from opencrab.pack.incoming_edge_index import store_file
 from opencrab.stores._sql_dialect import POSTGRES, SQLITE, SqlDialect
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
+
+logger = logging.getLogger(__name__)
 
 EVENTS = ("node_upsert", "edge_upsert")
 BATCH = 1000
@@ -152,6 +156,13 @@ def plan(settings: Any, before: datetime) -> dict[str, Any]:
     return {"before": before.isoformat(), "events": events,
             "rows": sum(event["rows"] for event in events.values()),
             "approx_bytes": sum(event["approx_bytes"] for event in events.values())}
+
+
+def event(run_id: str, phase: str, started: float, deleted: int, batches: int) -> None:
+    """실행의 시작과 끝에만 기록한다. 마지막으로 보고한 묶음까지 센다."""
+    with contextlib.suppress(Exception):
+        logger.info(json.dumps({"schema": 1, "event": "audit_prune", "run_id": run_id, "phase": phase,
+                                "elapsed": round(time.monotonic() - started, 3), "deleted": deleted, "batches": batches}))
 
 
 def prune(settings: Any, before: datetime) -> Iterator[int]:

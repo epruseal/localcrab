@@ -38,11 +38,14 @@ store.close()
 """
 
 
-def _locks(path) -> list[list[str]]:
-    """이 프로세스가 ``path``에 쥔 잠금."""
+def _locks(path) -> list[tuple[str, ...]]:
+    """이 프로세스가 ``path``에 쥔 잠금.
+
+    읽는 동안 다른 프로세스의 잠금이 바뀌면 같은 줄이 두 번 나올 수 있어 겹친 줄을 하나로 본다.
+    """
     end, me = f":{os.stat(path).st_ino}", str(os.getpid())
     rows = [line.split() for line in Path("/proc/locks").read_text().splitlines()]
-    return sorted(row[1:4] + row[6:] for row in rows if row[4] == me and row[5].endswith(end))
+    return sorted({(*row[1:4], *row[6:]) for row in rows if row[4] == me and row[5].endswith(end)})
 
 
 def _holds(path) -> list[int]:

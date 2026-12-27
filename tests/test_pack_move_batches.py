@@ -135,6 +135,23 @@ def test_log_failure_preserves_exception_and_resume_attempt_id(env, monkeypatch)
     assert result["verified"] and result["operation_id"] != error.operation_id
 
 
+def test_an_interrupt_during_an_event_stops_the_move(env, monkeypatch):
+    """기록을 쓰는 동안의 Ctrl-C를 삼키면 이동이 끝까지 간다."""
+    import opencrab.pack.move as move
+
+    plan = _connected(env)
+
+    def info(message):
+        if json.loads(message)["phase"] == "start":
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(move.logger, "info", info)
+    before = [tuple(row) for row in env.conn.execute("SELECT * FROM graph_nodes ORDER BY node_id")]
+    with pytest.raises(KeyboardInterrupt):
+        _apply(env, plan)
+    assert [tuple(row) for row in env.conn.execute("SELECT * FROM graph_nodes ORDER BY node_id")] == before
+
+
 def test_backup_failure_has_correlated_failure_event(env, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="opencrab.pack.move")
     error = RuntimeError("private backup failure")
