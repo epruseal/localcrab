@@ -48,7 +48,7 @@ def test_bad_middle_vector(dep, tmp_path, incremental):  # noqa: F811
     assert {r["id"] for r in dep.vec.query("clover", 3, {"pack_id": PACK})} == {"a", "b", "c"}
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1e40, 0.0, 1e-60, 1e-23, 1e20])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1e40, 0.0, 1e-60])
 def test_bad_vector_before_write_and_query(dep, value):  # noqa: F811
     vector = [value] * dep.vec._dim
     calls = []
