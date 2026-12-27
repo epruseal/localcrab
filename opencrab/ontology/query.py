@@ -47,7 +47,7 @@ from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.rerank_server import RerankFailedError, RerankServer
 from opencrab.ontology.reranker import _RRF_K, mix_similarity, raise_named
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
-from opencrab.ontology.text_cues import RARE_NAME, query_terms, tokenize
+from opencrab.ontology.text_cues import RARE_NAME, WordCounts, WordHits, query_terms, tokenize
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
 from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, derive_text_id, text_id_source
 from opencrab.pack.write_gate import public_properties
@@ -917,9 +917,9 @@ def _build_where(
     return {"$and": clauses}
 
 
-def _word_counts(bm25_hits: list[dict[str, Any]]) -> _bm25_mod.WordCounts:
+def _word_counts(bm25_hits: list[dict[str, Any]]) -> WordCounts:
     """The document counts of a node BM25 search, or none for a search that did not tell them (#1305)."""
-    return getattr(bm25_hits, "counts", _bm25_mod.ScopeHits.counts)
+    return getattr(bm25_hits, "counts", WordHits.counts)
 
 
 def _without_fork_sources(question: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -928,7 +928,7 @@ def _without_fork_sources(question: str, hits: list[dict[str, Any]]) -> list[dic
     The index still has the text of such an anchor as it was written. An anchor that also
     matches another word stays, without the name. The document counts stay (#1305).
     """
-    kept = _bm25_mod.ScopeHits([], _word_counts(hits))
+    kept = WordHits((), _word_counts(hits))
     terms, _forms = query_terms(question)  # As the index searches.
     for hit in hits:
         shown = without_fork_source(hit.get("properties") or {})

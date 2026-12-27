@@ -29,8 +29,9 @@ from typing import Any
 
 from opencrab.common.provenance import text_properties
 from opencrab.observability.search_trace import observed
-from opencrab.ontology.bm25 import WordCounts, bm25_score, name_slots, query_idf
+from opencrab.ontology.bm25 import bm25_score, name_slots, query_idf
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
+from opencrab.ontology.text_cues import WordCounts
 from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
@@ -222,7 +223,7 @@ class Reranker:
             If True, supplement RRF with a BM25 cross-score over the first
             ``_CROSS_CHARS`` characters of the result texts.
         counts:
-            The document counts of the node BM25 search (``ScopeHits.counts``), for the
+            The document counts of the node BM25 search (``WordHits.counts``), for the
             weights of the words in that cross-score.
 
         Returns

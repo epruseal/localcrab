@@ -770,7 +770,6 @@ def _search(
     its snapshot.
     """
     from opencrab.ontology.bm25 import (
-        ScopeHits,
         _node_text,
         bm25_score,
         name_slots,
@@ -778,7 +777,7 @@ def _search(
         rare_names,
     )
     from opencrab.ontology.pack_provenance import scope_pack_id
-    from opencrab.ontology.text_cues import RARE_NAME, query_terms
+    from opencrab.ontology.text_cues import RARE_NAME, WordHits, query_terms
 
     # Design 4.5: another process may have dropped the index after the entry
     # check. An absent meta table means "not ready", not "unavailable".
@@ -954,7 +953,7 @@ def _search(
         # that slice meaning, so every candidate is checked first.
         want = limit if limit > 0 else None
         hits = checked(scored, want, strict=strict)
-        return ScopeHits(hits if limit > 0 else hits[:limit], counts)
+        return WordHits(hits if limit > 0 else hits[:limit], counts)
 
     # #567: exact top-k pruning when the snapshot has no pending row (design 6.1).
     if (

@@ -17,7 +17,8 @@ near-duplicates that predate this extraction: the query-side list had
 from __future__ import annotations
 
 import re
-from typing import NamedTuple
+from collections.abc import Iterable, Mapping
+from typing import Any, NamedTuple
 
 HANGUL_RE = re.compile(r"[가-힣]")
 
@@ -197,6 +198,24 @@ def question_names(text: str) -> set[str]:
     for token, name in words_and_names(text.lower()):
         found.update([name] if name else _ASCII_PART_RE.findall(token) if HANGUL_RE.search(token) else [token])
     return {word for word in found if is_name(word)}
+
+
+WordCounts = tuple[int, Mapping[str, int]]
+
+
+class WordHits(list[Any]):
+    """The hits of a word search, with what the search counted in the requested packs (#1305).
+
+    ``counts`` is ``(documents, {term of the question: documents with it})``. A term that no
+    document has can be absent. The reranker weighs the words of the question with it. A plain
+    list has no counts, so each word then has the same weight.
+    """
+
+    counts: WordCounts = (0, {})
+
+    def __init__(self, hits: Iterable[Any] = (), counts: WordCounts = (0, {})) -> None:
+        super().__init__(hits)
+        self.counts = counts
 
 
 class Form(NamedTuple):

@@ -22,7 +22,14 @@ from typing import Any
 
 from opencrab.common.provenance import without_object
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
-from opencrab.ontology.text_cues import RARE_NAME, RARE_NAME_DOCS, Form, question_names
+from opencrab.ontology.text_cues import (
+    RARE_NAME,
+    RARE_NAME_DOCS,
+    Form,
+    WordCounts,
+    WordHits,
+    question_names,
+)
 from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
 
@@ -97,24 +104,6 @@ def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> 
         if count > 0 and name in said:
             said[name].append(term)
     return {term for terms in said.values() if sum(df[t] for t in terms) <= RARE_NAME_DOCS for term in terms}
-
-
-WordCounts = tuple[int, Mapping[str, int]]
-
-
-class ScopeHits(list[dict[str, Any]]):
-    """The hits of a node BM25 search, with the document counts of the searched packs (#1305).
-
-    ``counts`` is ``(documents, {term of the question: documents with it})``. A term that no
-    document has can be absent. The reranker weighs the words of the question with it. A plain
-    list has no counts, so each word then has the same weight.
-    """
-
-    counts: WordCounts = (0, {})
-
-    def __init__(self, hits: Iterable[dict[str, Any]], counts: WordCounts) -> None:
-        super().__init__(hits)
-        self.counts = counts
 
 
 def query_idf(n: int, df: dict[str, int], forms: dict[str, Form]) -> dict[str, float]:
@@ -387,8 +376,8 @@ class BM25Index:
             the place of another hit.
         """
         scored, rare, counts = self._scored(query, spaces, pack_ids, exclude_prefix)
-        return ScopeHits(({**self._hit(i, score), **({RARE_NAME: True} if rare and not rare.isdisjoint(self._tokens[i]) else {})}
-                          for i, score in scored[:limit]), counts)
+        return WordHits(({**self._hit(i, score), **({RARE_NAME: True} if rare and not rare.isdisjoint(self._tokens[i]) else {})}
+                         for i, score in scored[:limit]), counts)
 
     def _scored(
         self, query: str, spaces: list[str] | None, pack_ids: list[str],
