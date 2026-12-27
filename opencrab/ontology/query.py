@@ -69,6 +69,7 @@ from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_I
 from opencrab.stores import _prepared_embeddings
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._source_integrity import PackScope, validate_source_row_payload
+from opencrab.stores._vector_base import InvalidEmbeddingError
 from opencrab.stores.resilient_embedding import fallback_trace
 from opencrab.versions.coords import ReadError
 from opencrab.versions.search import DEGRADED_WARNING as _VERSION_DEGRADED_WARNING
@@ -2832,7 +2833,7 @@ class HybridQuery:
                     where=where,
                     **store_kw(),
                 )
-            except VersionEpochMismatchError:
+            except (VersionEpochMismatchError, InvalidEmbeddingError):
                 raise
             except Exception as exc:
                 # 제한 창 뒤의 사후 필터는 정답을 놓칠 수 있으므로 팩 조건은 유지한다.

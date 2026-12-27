@@ -10,7 +10,7 @@ import math
 import sqlite3
 from collections import Counter
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from _vec_helpers import build_vector_store
@@ -581,9 +581,9 @@ def test_the_distances_are_those_of_a_search(store):
 
 
 def test_a_zero_vector_has_no_distance(store):
-    real = store._ef
-    store._ef = lambda texts: [[0.0] * 8 if t == "빈 벡터" else real([t])[0] for t in texts]
-    store.upsert_texts(["빈 벡터", "글"], [{"pack_id": "a"}] * 2, ["zero", "text"])
+    with patch("opencrab.stores._vector_base.validate_vector_values"):  # 옛 영벡터를 재현한다.
+        store.import_vectors([{"id": "zero", "embedding": [0.0] * 8}], pack_id="a")
+    store.upsert_texts(["글"], [{"pack_id": "a"}], ["text"])
     assert _near(store, ["zero", "text"], ["a"]).keys() == {"text"}
 
 

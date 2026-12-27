@@ -81,6 +81,7 @@ from opencrab.stores._vector_base import (
     slot_owner,
     validate_import_records,
     validate_lengths,
+    validate_vector_values,
 )
 
 logger = logging.getLogger(__name__)
@@ -432,6 +433,7 @@ class PgVectorStore:
         validate_lengths(texts, metadatas, ids)
         if len(vectors) != len(texts) or any(len(vec) != self._dim for vec in vectors):
             raise ValueError("precomputed vectors do not match texts or dimension")
+        validate_vector_values(vectors)
         reject_batch_pack_conflicts(ids, metadatas)
         serialized_metadata = [dump_props(meta) for meta in metadatas]
 

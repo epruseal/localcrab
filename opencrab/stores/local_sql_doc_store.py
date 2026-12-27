@@ -51,6 +51,7 @@ import time
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
@@ -895,6 +896,21 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 raise RuntimeError("stored owner differs from request pack")
         except Exception as exc:
             self._reject_derived(identity, exc)
+
+    def foreign_node_ids(self, ids: list[str], pack_id: str, *, graph: bool) -> set[str]:
+        if self._private_db:
+            return super().foreign_node_ids(ids, pack_id, graph=False)
+        if self._shared is not None or not graph:
+            return super().foreign_node_ids(ids, pack_id, graph=graph)
+        # The five-file layout keeps the graph in a separate database under the write lock.
+        blocked = super().foreign_node_ids(ids, pack_id, graph=False)
+        path = Path(self._db_path).with_name("graph.db")
+        if path.exists():
+            wanted, bind = SQLITE.in_string_array("node_id", ":ids")
+            query = f"SELECT node_id, json_extract(properties, '$.pack_id') FROM graph_nodes WHERE {wanted}"
+            with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+                blocked.update(key for key, tag in conn.execute(query, {"ids": bind(ids)}) if tag and tag != pack_id)
+        return blocked
 
     def _source_guard(self, conn: Any, source_id: str, metadata: Any = None, *, writing: bool = False) -> bool:
         """동일 쓰기 단위에서 소유와 기반 행 없는 파생 행을 확인한다."""

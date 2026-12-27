@@ -338,12 +338,34 @@ def reject_foreign_slot_writes(
         )
 
 
+class InvalidEmbeddingError(ValueError):
+    """A vector cannot take part in a cosine search."""
+
+
+def validate_vector_values(vectors: list[list[float]]) -> None:
+    """Check the batch in the precision that both stores use."""
+    if not len(vectors):
+        return
+    import numpy as np
+
+    # A wide sum cannot overflow on finite float32 values. Opposite signs can cancel,
+    # so check for zero rows separately.
+    try:
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            rows = np.asarray(vectors, dtype=np.float32)
+            if math.isfinite(rows.sum(dtype=np.float64)) and rows.any(axis=1).all():
+                return
+    except (OverflowError, ValueError, TypeError):
+        pass
+    raise InvalidEmbeddingError("Each embedding must be finite and nonzero in float32.")
+
+
 def embed_and_validate(
     embedding_function: Callable[[list[str]], list[list[float]]],
     dim: int,
     texts: list[str],
 ) -> list[list[float]]:
-    """Embed ``texts``. Raise RuntimeError when the result does not fit them.
+    """Embed ``texts``. Raise RuntimeError for a shape mismatch and InvalidEmbeddingError for invalid values.
 
     One vector of length ``dim`` for each text fits. The writers pair the texts with the
     vectors, so a missing vector left out a row that the caller counted as saved (#948).
@@ -354,6 +376,7 @@ def embed_and_validate(
     for vec in vectors:
         if len(vec) != dim:
             raise RuntimeError(f"Embedding dim {len(vec)} != table dim {dim}.")
+    validate_vector_values(vectors)
     return vectors
 
 
@@ -550,4 +573,5 @@ def validate_import_records(
         }
         normalised.append(entry)
 
+    validate_vector_values([row["embedding"] for row in normalised])
     return normalised

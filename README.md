@@ -215,7 +215,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab versions verify` | 판본 무결성, 예약 접두사, digest, 기록선, tzdata 재계산 대상을 읽기 전용으로 낸다 (`--pack`, `--file <세트>/single.db`, `--as <사용자>`, PostgreSQL 전용 `--export-snapshot`, 어긋남은 종료 코드 1, 읽지 못한 저장소는 2, [#811 8.4절](./docs/issue-811-time-migration.md)) |
 | `opencrab versions rotate-epoch` | 판본 기록선의 `epoch`를 새 값으로 바꾼다. 기본은 계획이고 `--apply`로 적용한다. 단일 root 복원은 게시 전에 같은 갱신을 한다([#811 8.1절](./docs/issue-811-time-migration.md)) |
 
-`packs move-nodes`는 같은 로컬 소유자의 ready 팩 사이에서만 동작한다. `--from <원-팩> --to <목적-팩> --node-id <노드-id>`로 대상을 고른다. `--node-id`는 반복하거나 `--node-ids-file <파일>`로 줄마다 지정한다. 조건 선택에는 `--node-type`, `--space`, `--where KEY=VALUE`를 쓴다. `--node-type`과 `--space`의 빈 문자열은 거부한다. 공백 문자열은 자르지 않고 실제 값과 비교한다.
+`packs move-nodes`는 같은 로컬 소유자의 ready 팩 사이에서만 동작한다. `--from <원-팩> --to <목적-팩> --node-id <노드-id>`로 대상을 고른다. `--node-id`는 반복하거나 `--node-ids-file <파일>`로 줄마다 지정한다. 파일에서는 줄바꿈만 빼고 빈 줄을 건너뛴다. 앞뒤 공백과 공백만 있는 줄도 id에 포함한다. 조건 선택에는 `--node-type`, `--space`, `--where KEY=VALUE`를 쓴다. `--node-type`과 `--space`의 빈 문자열은 거부한다. 공백 문자열은 자르지 않고 실제 값과 비교한다.
 
 명시 id와 조건 선택은 함께 지정하지 않는다. `--where`는 키가 존재하고 값의 문자열이 같을 때만 선택한다. 경계 간선이 있으면 거부하며 `--with-neighbors`는 원 팩의 이웃까지 선택을 확장한다.
 

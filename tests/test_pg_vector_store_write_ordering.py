@@ -37,7 +37,7 @@ class _SpyEmbed:
 
     def __call__(self, texts: list[str]) -> list[list[float]]:
         self.calls += 1
-        return [[0.0] * self.dim for _ in texts]
+        return [[1.0] * self.dim for _ in texts]
 
 
 def _make_store(dim: int = 4) -> tuple[PgVectorStore, MagicMock]:
@@ -131,18 +131,24 @@ def test_a_write_needs_one_vector_for_each_text(vectors, method) -> None:
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), True])
 @pytest.mark.parametrize("method", ["add", "upsert", "precomputed"])
-def test_vector_values_reach_pg_as_before(value, method) -> None:
+def test_bad_vectors_stop_before_sql(value, method) -> None:
     store, conn = _make_store()
     vector = [value, 0.0, 0.0, 0.0]
     store._ef = lambda texts: [vector for _ in texts]
-    if method == "add":
-        store.add_texts(["a"], [{"pack_id": "p"}], ["x"])
-    elif method == "upsert":
-        store.upsert_texts(["a"], [{"pack_id": "p"}], ["x"])
+
+    def write():
+        args = (["a"], [{"pack_id": "p"}], ["x"])
+        if method == "precomputed":
+            return store.upsert_precomputed(*args, [vector])
+        return getattr(store, f"{method}_texts")(*args)
+
+    if isinstance(value, bool):
+        assert write() == ["x"]
+        assert conn.execute.call_args.args[1]["embedding"].startswith("[1.0,")
     else:
-        store.upsert_precomputed(["a"], [{"pack_id": "p"}], ["x"], [vector])
-    params = conn.execute.call_args.args[1]
-    assert params["embedding"].startswith(f"[{float(value)!r},")
+        with pytest.raises(ValueError, match="float32"):
+            write()
+        conn.execute.assert_not_called()
 
 
 class TestImportVectorsValidatesBeforeAnyInsert:
@@ -152,13 +158,13 @@ class TestImportVectorsValidatesBeforeAnyInsert:
             {
                 "id": "a",
                 "document": "d1",
-                "embedding": [0.0] * 4,
+                "embedding": [1.0] * 4,
                 "metadata": {"score": 1.0},
             },
             {
                 "id": "b",
                 "document": "d2",
-                "embedding": [0.0] * 4,
+                "embedding": [1.0] * 4,
                 "metadata": {"score": float("nan")},
             },
         ]
@@ -172,13 +178,13 @@ class TestImportVectorsValidatesBeforeAnyInsert:
             {
                 "id": "a",
                 "document": "d1",
-                "embedding": [0.0] * 4,
+                "embedding": [1.0] * 4,
                 "metadata": {"score": 1.0},
             },
             {
                 "id": "b",
                 "document": "d2",
-                "embedding": [0.0] * 4,
+                "embedding": [1.0] * 4,
                 "metadata": {"score": 2.0},
             },
         ]
