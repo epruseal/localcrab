@@ -31,7 +31,6 @@ from typing import Any
 
 from opencrab.common.graph_identity import GraphSchemaMigrationRequired
 from opencrab.locking import StoreBootstrapLockTimeoutError
-from opencrab.stores._json import parse_props  # noqa: F401 — re-exported for tests/callers
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sql_graph_base import (
     EDGE_IN_INDEX,

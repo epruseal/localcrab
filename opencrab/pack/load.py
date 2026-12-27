@@ -1003,6 +1003,21 @@ def _live_vec_ids(
     return vec_ids
 
 
+def _vector_reader(vec: Any) -> Any:
+    """벡터 한 줄을 읽는 함수, 없으면 None. 메타데이터를 읽지 못한 행은 소유를 알 수 없어 조회 실패로 다룬다(#759)."""
+    get = getattr(vec, "get_by_id", None)
+    if not callable(get):
+        return None
+
+    def read(item_id: str) -> Any:
+        hit = get(item_id)
+        if hit and hit.get("property_decode_error"):
+            raise ValueError("the stored vector metadata cannot be decoded")
+        return hit
+
+    return read
+
+
 def _live_vec_ids_or_unconfirmed(
     vec, pack_name: str
 ) -> tuple[set[str] | None, bool]:
@@ -3976,11 +3991,7 @@ def load_nodes_incremental(
     # #377: vec_set 이 None(열거 불가)이어도 백엔드가 단건 조회를 지원하면
     # recover_vectors=True 로 그 수단을 켠다. `available` 을 확인 안 하면
     # "확인 안 됨"(백엔드 비활성)을 "확인된 부재"로 격상시킬 위험이 있다.
-    vec_get_by_id = None
-    if recover_vectors and getattr(vec, "available", False):
-        _cand = getattr(vec, "get_by_id", None)
-        if callable(_cand):
-            vec_get_by_id = _cand
+    vec_get_by_id = _vector_reader(vec) if recover_vectors and getattr(vec, "available", False) else None
 
     for row in input_rows:
         space, node_type, node_id, props = transform_node(pack_name, row)
@@ -5063,11 +5074,7 @@ def load_chunks_incremental(
     # 호출당 1회만 판정한다. `available` 을 확인 안 하면 "확인 안 됨"(백엔드
     # 비활성)을 "확인된 부재"로 격상시킬 위험이 있다(`_live_vec_ids` else 분기와
     # 같은 구분).
-    vec_get_by_id = None
-    if recover_vectors and getattr(vec, "available", False):
-        _cand = getattr(vec, "get_by_id", None)
-        if callable(_cand):
-            vec_get_by_id = _cand
+    vec_get_by_id = _vector_reader(vec) if recover_vectors and getattr(vec, "available", False) else None
 
     def flush_single(sid: str, txt: str, meta: dict, kind: str, vector: Any = None) -> None:
         """청크 1건 upsert(재임베딩). doc 쓰기까지 성공해야 kind 에 따라

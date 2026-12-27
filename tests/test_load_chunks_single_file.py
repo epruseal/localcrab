@@ -1573,3 +1573,13 @@ def test_public_loader_layout_rejects_before_data_change(tmp_path, monkeypatch, 
     finally:
         graph.close()
         env.close()
+
+
+def test_incremental_bad_document_id_leaves_no_vector(env):
+    """중첩된 비유한 수를 거부하면 어느 배치에서도 벡터만 남지 않는다."""
+    row = {"id": "bad", "text": "sample", "document_id": [float("nan")], "metadata": {}}
+    env.chunks.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    with principal_scope(Principal(user_id=env.user_id, is_local=True, disabled=False)):
+        result = pack_load.load_chunks_incremental(PACK, env.chunks, env.vec, env.docs, {}, sql=env.sql)
+    assert result[:5] == (0, 0, 0, 0, 1)
+    assert env.ids() == (set(), set())

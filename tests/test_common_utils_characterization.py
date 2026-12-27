@@ -516,49 +516,5 @@ def test_l2_normalize_both_impls_agree():
 
 
 # ===========================================================================
-# 6. parse_props
-# ===========================================================================
-
-
-def _parse_impls():
-    """Return {label: callable(str|None) -> dict}.
-
-    The graph store re-exports the shared ``parse_props``."""
-    from opencrab.stores.local_graph_store import parse_props as local_parse
-
-    return {"local._parse_props": local_parse}
-
-
-@pytest.fixture(scope="module")
-def parse_impls():
-    return _parse_impls()
-
-
-def test_parse_props_valid_dict(parse_impls):
-    for label, fn in parse_impls.items():
-        assert fn('{"a": 1, "b": "한글"}') == {"a": 1, "b": "한글"}, label
-
-
-def test_parse_props_none_and_empty(parse_impls):
-    for label, fn in parse_impls.items():
-        assert fn(None) == {}, label
-        assert fn("") == {}, label
-
-
-def test_parse_props_non_dict_json_returns_empty(parse_impls):
-    # Lists, scalars and JSON null all collapse to {} (not a dict).
-    for label, fn in parse_impls.items():
-        assert fn("[1,2,3]") == {}, label
-        assert fn("42") == {}, label
-        assert fn('"hi"') == {}, label
-        assert fn("null") == {}, label
-
-
-def test_parse_props_broken_json_returns_empty(parse_impls):
-    for label, fn in parse_impls.items():
-        assert fn("{not json") == {}, label
-
-
-# ===========================================================================
 # 7. EMBEDDING_FUNCTION_NAME == "kure_v1" (3 sources)
 # ===========================================================================

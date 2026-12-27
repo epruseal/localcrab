@@ -307,3 +307,19 @@ class TestLookupExceptionLogsTheErrorBranchNotTheOtherTwo:
         assert "조회 오류" in msg, msg
         assert "지원하지 않거나" not in msg, f"둘째 분기 문구가 새어 들어갔다: {msg}"
         assert "켤 수 있다" not in msg, f"첫째 분기 문구가 새어 들어갔다: {msg}"
+
+
+def test_unreadable_vector_is_unconfirmed(live, tmp_path, pack_sql, caplog):
+    """메타데이터를 읽지 못한 행은 소유를 알 수 없다. 조회 실패로 세고 덮어쓰지 않는다(#759)."""
+    _b, _g, docs = live
+    f = _write_jsonl(tmp_path / "c.jsonl", [_chunk_row("c1")])
+    vec = _UnenumerableVecWithLookup()
+    pack_load.load_chunks("pack-1", f, vec, docs, sql=pack_sql)
+    live_chunks = _live_chunks_from_docs(docs)
+    vec.rows["c1"] = corrupt = {"metadata": {}, "property_decode_error": True}
+    vec.calls.clear()
+    c_new, c_txt, c_meta, c_same, err, _ids, unconfirmed = pack_load.load_chunks_incremental(
+        "pack-1", f, vec, docs, live_chunks, sql=pack_sql, recover_vectors=True)
+    assert (c_new, c_txt, c_meta, c_same, err, unconfirmed) == (0, 0, 0, 1, 0, 1)
+    assert vec.rows["c1"] is corrupt and vec.calls == []
+    assert len(_summary_records(caplog)) == 1

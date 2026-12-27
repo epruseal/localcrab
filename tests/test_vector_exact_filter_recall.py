@@ -213,17 +213,18 @@ def test_request_above_the_k_cap_keeps_the_prior_path(opened, monkeypatch):
     assert fallback == []
 
 
-@pytest.mark.parametrize("metadata_text", ["{", "[]"])
-def test_bad_metadata_outside_the_first_knn_returns_the_prior_result(opened, caplog, metadata_text):
-    """첫 KNN 밖의 행 메타데이터를 판정하지 못하면 대체 질의를 버리고 기존 결과를 낸다."""
+@pytest.mark.parametrize("metadata_text", ["{", "null", "[]"])
+def test_bad_metadata_outside_the_first_knn_keeps_exact_matches(opened, caplog, metadata_text):
+    """대체 질의는 첫 KNN 밖의 손상 행을 기록하고 정상 행으로 결과를 채운다."""
     rows = _rows(["P0", "P1"])
     path, store = opened("five", "", rows)
     _raw_insert(path, store._table, "bad", "P0", _at(85, 5), metadata_text)
     where = _build_where(spaces=["far"], pack_ids=None)
     with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
         hits = store.query("Q", n_results=4, where=where)
-    assert hits == []  # 첫 KNN(near 행 8개)에는 맞는 행이 없다: 수정 전과 같은 결과
-    assert "code=exact_filter_fallback_failed" in caplog.text
+    assert _ids(hits) == _reference(rows, where, 4)
+    assert "cannot read vector metadata: code=vector_metadata_corrupt rows=1" in caplog.messages
+    assert "code=exact_filter_fallback_failed" not in caplog.text
 
 
 def test_missing_layout_returns_the_prior_result(opened, monkeypatch, caplog):
@@ -436,11 +437,18 @@ def test_ignored_data_version_returns_the_first_result(opened, caplog):
 
 
 def test_failing_retry_returns_the_first_result(opened, monkeypatch, caplog):
-    """다시 읽기가 예외를 내면(다른 연결이 그 사이에 깨진 메타데이터 행을 넣음) 첫 시도의 결과를 낸다."""
+    """다시 읽기가 실패하면 첫 시도의 결과를 낸다."""
     rows = _rows(["P0", "P1"]) + [MID]
     path, store = opened("five", "", rows)
-    _once_before(monkeypatch, store, "_knn_matching",
-                 lambda: _raw_insert(path, store._table, "broken", "P0", _at(0.5, 6), "{"))
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("retry failed")
+
+    def change():
+        _other_conn(path, f"DELETE FROM {store._table} WHERE node_id = 'mid'")
+        monkeypatch.setattr(store, "_knn", fail)
+
+    _once_before(monkeypatch, store, "_knn_matching", change)
     where = _build_where(spaces=["far"], pack_ids=None)
     with caplog.at_level(logging.WARNING, logger=VEC_MODULE):
         assert _ids(store.query("Q", n_results=4, where=where)) == ["mid"]
@@ -463,11 +471,19 @@ def _after_first_knn(monkeypatch, store, action):
 
 
 def test_retry_rows_that_break_the_post_filter_return_the_first_result(opened, monkeypatch):
-    """재시도가 읽은 행의 메타데이터가 객체가 아니면(다른 연결이 그 사이에 넣음) 첫 시도의 결과를 낸다."""
+    """재시도에서 새로 읽은 행의 후필터가 실패하면 첫 시도의 결과를 낸다."""
     rows = [("kept", "P0", "s", _at(10, 1))] + [(f"x{i}", "P0", "t", _at(20 + i, 2 + i)) for i in range(3)]
     path, store = opened("five", "", rows)
     _after_first_knn(monkeypatch, store,
-                     lambda: _raw_insert(path, store._table, "listmeta", "P0", _at(0.5, 6), "[]"))
+                     lambda: _raw_insert(path, store._table, "new", "P0", _at(0.5, 6), '{"space":"s"}'))
+    original = store._post_filter
+
+    def post_filter(hits, predicate, n):
+        if "new" in _ids(hits):
+            raise ValueError("post-filter failed")
+        return original(hits, predicate, n)
+
+    monkeypatch.setattr(store, "_post_filter", post_filter)
     assert _ids(store.query("Q", n_results=2, where={"space": "s"})) == ["kept"]
 
 
@@ -480,7 +496,7 @@ def test_failing_fallback_on_retry_returns_the_first_result(opened, monkeypatch)
     def push():
         _raw_insert(path, store._table, "n_new", "P0", _at(0.5, 11),
                     json.dumps({"pack_id": "P0", "space": "t"}))
-        _raw_insert(path, store._table, "broken", "P0", _at(170, 12), "{")
+        monkeypatch.setattr(store, "_knn_matching", lambda *args: None)
 
     _once_before(monkeypatch, store, "_knn_matching", push)
     assert _ids(store.query("Q", n_results=2, where={"space": "s"})) == ["kept"]
@@ -569,3 +585,104 @@ def test_no_matching_rows_returns_nothing(opened, mode):
     rows = _rows(["P0", "P1"])
     _path, store = opened(mode, "", rows)
     assert store.query("Q", n_results=4, where={"space": "nosuch"}) == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("raw", ["{", "null", "[]"])
+def test_corrupt_nearest_keeps_scoped_order(opened, monkeypatch, caplog, mode, raw):
+    """손상된 첫 행이 팩 조건의 자리를 차지하거나 공간 색인을 막지 않는다."""
+    from opencrab.stores.sqlite_vec_store import _SPACE_READ, _metadata_space
+
+    rows = [("bad", "P0", "resource", _at(1, 1)), ("other", "P2", "resource", _at(2, 2)),
+            ("first", "P1", "resource", _at(3, 3)), ("second", "P0", "concept", _at(4, 4)),
+            ("third", "P0", "resource", _at(5, 5)), ("last", "P0", "resource", _at(6, 6))]
+    _, store = opened(mode, "binary", rows)
+    with store._tx() as conn:
+        conn.execute(f"UPDATE {store._table} SET metadata=? WHERE node_id='bad'", (raw,))
+    assert store.warm()
+    warning = "cannot read vector metadata: code=vector_metadata_corrupt rows=1"
+    cache = store._get_ann_cache()
+    assert cache.spaces[list(cache.ids).index("bad")] == _SPACE_READ
+    assert _ids(store.query("Q", 2, {"pack_id": "P0"})) == ["second", "third"]
+    monkeypatch.setattr(f"{VEC_MODULE}._PACK_KNN_MAX", 1)
+    refine = _calls(monkeypatch, store, "_ann_refine_exact")
+    packs = ["P0", "P1"]
+    assert _ids(store.query("Q", 3, {"pack_id": {"$in": packs}})) == ["first", "second", "third"]
+    where = _build_where(spaces=["resource"], pack_ids=packs)
+    assert _ids(store.query("Q", 3, where)) == ["first", "third", "last"]
+    assert len(refine) == 2
+    assert caplog.messages.count(warning) == 3
+    assert _metadata_space(raw) is None
+    assert "code=ann_scope_candidates_failed" not in caplog.text
+    assert "code=exact_filter_fallback_failed" not in caplog.text
+
+
+@pytest.mark.parametrize("raw", ["{", "null", "[]", None,
+                                 pytest.param('{"a":' + "[" * 100_000 + "]" * 100_000 + "}", id="too-deep")])
+def test_corrupt_vector_reads_are_marked(opened, caplog, raw):
+    """각 읽기 입구에서 손상 표식을 유지한다. 쓰기 검사는 소유를 추정하지 않는다."""
+    from opencrab.pack.write_gate import CONFLICT_UNVERIFIABLE, source_identity_conflict
+
+    path, store = opened("five", "", [])
+    _raw_insert(path, store._table, "bad", "P0", _at(1, 1), raw)
+    record = store.export_pack_vectors("P0")[0]
+    for hit in (record, store.get_by_id("bad"), store.distances_of(Q.tolist(), ["bad"], ["P0"])[0],
+                store.query("Q", 1)[0], store._ann_refine_exact(Q.tolist(), ["bad"])[0]):
+        assert hit["id"] == "bad"
+        assert hit["metadata"] == {}
+        assert hit["property_decode_error"] is True
+    assert [msg for msg in caplog.messages if "code=vector_metadata_corrupt" in msg] == [
+        "cannot read vector metadata: code=vector_metadata_corrupt rows=1"
+    ] * 5
+    assert source_identity_conflict(None, store, source_id="bad", pack_id="P0") == CONFLICT_UNVERIFIABLE
+
+
+def test_vector_search_skips_marked_hits():
+    """혼합 검색은 팩 열로 고른 손상 행을 노출하지 않는다."""
+    from unittest.mock import Mock
+
+    from opencrab.ontology.query import HybridQuery
+
+    query = HybridQuery.__new__(HybridQuery)
+    query._vector = Mock(available=True)
+    query._vector.query.return_value = [
+        {"id": "bad", "metadata": {}, "property_decode_error": True},
+        {"id": "good", "metadata": {"pack_id": "P0"}},
+    ]
+    assert [hit.source_id for hit in query._vector_search("Q", None, 2, pack_ids=["P0"])] == ["good"]
+
+
+@pytest.mark.parametrize("ann", ["", "binary"])
+def test_corrupt_metadata_warning_counts_rows_once(opened, monkeypatch, caplog, ann):
+    """같은 손상 행을 여러 번 읽어도 질의마다 한 줄에 행 수만 남긴다."""
+    rows = [(f"bad{i}", "P0", "resource", _at(i + 1, 1)) for i in range(50)]
+    rows.append(("good", "P1", "resource", _at(60, 2)))
+    _, store = opened("five", ann, rows)
+    with store._tx() as conn:
+        conn.executemany(
+            f"UPDATE {store._table} SET metadata='broken' WHERE node_id=?",
+            [(f"bad{i}",) for i in range(50)],
+        )
+    monkeypatch.setattr(f"{VEC_MODULE}._PACK_KNN_MAX", 1)
+    monkeypatch.setattr(store, "_ann_coarse_k", K_CAP)
+    where = _build_where(spaces=["resource"], pack_ids=["P0", "P1"])
+    assert _ids(store.query("Q", 1, where)) == ["good"]
+    assert [msg for msg in caplog.messages if "code=vector_metadata_corrupt" in msg] == [
+        "cannot read vector metadata: code=vector_metadata_corrupt rows=50"
+    ]
+    assert "code=ann_scope_candidates_failed" not in caplog.text
+
+
+def test_uncertain_spaces_do_not_warn_about_corruption(opened, caplog):
+    """공간 키가 없거나 둘인 객체는 손상으로 세지 않는다."""
+    rows = [("missing", "P0", "resource", _at(1, 1)), ("twice", "P0", "resource", _at(2, 2))]
+    _, store = opened("five", "binary", rows)
+    with store._tx() as conn:
+        conn.executemany(
+            f"UPDATE {store._table} SET metadata=? WHERE node_id=?",
+            [('{"pack_id":"P0"}', "missing"), ('{"pack_id":"P0","space":"concept","space":"resource"}', "twice")],
+        )
+    assert store.warm()
+    where = _build_where(spaces=["resource"], pack_ids=["P0"])
+    assert _ids(store.query("Q", 2, where)) == ["twice"]
+    assert "code=vector_metadata_corrupt" not in caplog.text
