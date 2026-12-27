@@ -1,8 +1,8 @@
 # LocalCrab
 
-LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니다. 문서·데이터를 9-space MetaOntology 그래프로 적재하고, 벡터·BM25·그래프를 결합한 하이브리드 검색을 MCP 인터페이스로 제공합니다. Docker 없이 SQLite(sqlite-vec 벡터 백엔드 포함)만으로 단일 머신에서 동작합니다.
+LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니다. 문서와 데이터를 9-space MetaOntology 그래프로 적재하고, 벡터, BM25, 그래프를 결합한 하이브리드 검색을 MCP 인터페이스로 제공합니다. Docker 없이 SQLite(sqlite-vec 벡터 백엔드 포함)만으로 단일 머신에서 동작합니다.
 
-[AlexAI-MCP/OpenCrab](https://github.com/AlexAI-MCP/OpenCrab)을 기반으로 한 로컬 배포판 fork입니다. 파이썬 패키지명·엔트리포인트는 upstream 머지 충돌을 줄이기 위해 `opencrab`을 유지합니다.
+[AlexAI-MCP/OpenCrab](https://github.com/AlexAI-MCP/OpenCrab)을 기반으로 한 로컬 배포판 fork입니다. 파이썬 패키지명과 엔트리포인트는 upstream 머지 충돌을 줄이기 위해 `opencrab`을 유지합니다.
 
 호스팅 SaaS인 **[OpenCrab](https://opencrab.sh)**은 별도 서비스입니다. LocalCrab과의 관계는 [관계 문서](./docs/localcrab-opencrab-relationship.md)를 참고하세요.
 
@@ -10,11 +10,11 @@ LocalCrab은 **로컬에서 실행하는 온톨로지 지식 서비스**입니�
 
 ## 핵심 기능
 
-- **로컬 우선**: Docker 불필요 — SQLite 그래프·문서·벡터(sqlite-vec) 스토어를 쓴다.
-- **9-space MetaOntology 그래프**: 문법 검증 기반 노드·엣지 적재.
+- **로컬 우선**: Docker가 필요 없다. SQLite 그래프, 문서, 벡터(sqlite-vec) 스토어를 쓴다.
+- **9-space MetaOntology 그래프**: 문법 검증 기반 노드와 엣지 적재.
 - **하이브리드 검색**: 벡터(semantic) + BM25(키워드) + 그래프 이웃 탐색을 RRF로 통합.
 - **한국어 검색 품질**: OpenAI 호환 임베딩 서버(LM Studio 등) + 로컬 GGUF 폴백으로 KURE-v1 등 한국어 특화 모델 지원.
-- **MCP 서버**: Claude Code·IDE·원격 클라이언트에 stdio 또는 직접 Streamable HTTP(`serve --transport http`)로 연결.
+- **MCP 서버**: Claude Code, IDE, 원격 클라이언트에 stdio 또는 직접 Streamable HTTP(`serve --transport http`)로 연결.
 - **팩 내보내기** (선택): 구축한 그래프를 OpenCrab Pack v1 ZIP으로 내보내기 가능.
 - **단일 파일 배치**가 새 설치의 기본이다. 그래프, 문서, 벡터, SQL을 데이터 폴더의 `single.db` 하나에 둔다. 다섯 파일 배치는 3.0.0에서 지원이 끝난다. [이관 절차](./docs/migrations.md#25-있는-폴더를-그-자리에서-단일-파일로)를 따라 준비한다.
 
@@ -46,7 +46,7 @@ opencrab init
 
 ```bash
 opencrab serve
-# STORAGE_MODE=sqlite (기본) — SQLite(그래프·문서·벡터)
+# STORAGE_MODE=sqlite (기본) SQLite(그래프, 문서, 벡터)
 ```
 
 **SQLite 모드 스토어 구성:**
@@ -71,17 +71,17 @@ opencrab serve
 > 벡터 백엔드는 정하지 않으면 `STORAGE_MODE`를 따릅니다. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend), [벡터 백엔드 매트릭스](./docs/vector-backends.md).
 
 `STORAGE_MODE=pg`로 실행하면 4스토어(graph/doc/sql/vector) 전부가 PostgreSQL 한
-서버(`POSTGRES_URL`)로 통합됩니다 — `PGGraphStore`/`PgDocStore`/`SQLStore(PG)`/
-`PgVectorStore`(pgvector HNSW), SQLAlchemy 공유 엔진·MVCC 다중 라이터. 설치:
+서버(`POSTGRES_URL`)로 통합됩니다. `PGGraphStore`/`PgDocStore`/`SQLStore(PG)`/
+`PgVectorStore`(pgvector HNSW), SQLAlchemy 공유 엔진과 MVCC 다중 라이터. 설치:
 `pip install ".[pg]"`. 상세: [벡터 스토어 백엔드 섹션](#벡터-스토어-백엔드-vector_backend).
 
 `docker compose up`으로 PostgreSQL과 REST 앱을 함께 띄울 때는 먼저 `.env`에 `COMPOSE_STORAGE_MODE=pg`를 적습니다.
 정하지 않으면 REST 앱이 시작을 거부합니다. 옛 docker 모드의 데이터가 있으면 [마이그레이션 8절](./docs/migrations.md#8-지운-백엔드에서-sqlite로)을 먼저 따릅니다.
 
-> **운영 권장**: 기본은 `STORAGE_MODE=sqlite` — graph/doc/sql/vector(sqlite-vec)를
-> 전부 SQLite 한 규율로 통일해 백업 디렉터리 1개·정합성 관리 대상 1개로 운영합니다.
+> **운영 권장**: 기본은 `STORAGE_MODE=sqlite`입니다. graph/doc/sql/vector(sqlite-vec)를
+> 전부 SQLite 한 규율로 통일해 백업 디렉터리 1개와 정합성 관리 대상 1개로 운영합니다.
 > 실시간 동시 write(MCP 서빙 중 백그라운드 로더)가 확정 요구이거나 벡터가 수백만
-> 스케일로 커지면 `STORAGE_MODE=pg`(PostgreSQL 단일 통합, 4스토어 전부 PG·MVCC 다중
+> 스케일로 커지면 `STORAGE_MODE=pg`(PostgreSQL 단일 통합, 4스토어 전부 PG, MVCC 다중
 > 라이터, `pip install ".[pg]"`, [벡터 백엔드 매트릭스](./docs/vector-backends.md)의
 > pgvector 절)로 이행하세요. 기존 SQLite에서 PG로 옮기는 데이터 이관(문서, SQL, 벡터는 1:1 복사이며 재임베딩이 없다.
 > 그래프는 아직 이 스크립트로 옮기지 못한다)은 [마이그레이션](#마이그레이션)을 보세요.
@@ -135,11 +135,11 @@ claude mcp add localcrab -- opencrab serve
 }
 ```
 
-**원격 접근 (직접 Streamable HTTP, Tailscale·cloudflared 등):**
+**원격 접근 (직접 Streamable HTTP, Tailscale, cloudflared 등):**
 
 `serve --transport http`가 `/mcp` 엔드포인트를 직접 노출한다(supergateway 불필요).
 
-**프로토콜은 dual-era 다(#136).** 2026-07-28 modern 계약(요청별 `_meta`, `server/discover`, 표준 헤더 검증, Origin guard)과 legacy initialize handshake 를 같은 엔드포인트에서 함께 서빙한다. era 판정 규칙·클라이언트 호환성 매트릭스·`MCP_PROTOCOL_VERSIONS`/`MCP_ALLOWED_ORIGINS` 설정은 [docs/mcp-protocol-compat.md](docs/mcp-protocol-compat.md) 를 본다.
+**프로토콜은 dual-era 다(#136).** 2026-07-28 modern 계약(요청별 `_meta`, `server/discover`, 표준 헤더 검증, Origin guard)과 legacy initialize handshake 를 같은 엔드포인트에서 함께 서빙한다. era 판정 규칙, 클라이언트 호환성 매트릭스, `MCP_PROTOCOL_VERSIONS`/`MCP_ALLOWED_ORIGINS` 설정은 [docs/mcp-protocol-compat.md](docs/mcp-protocol-compat.md) 를 본다.
 
 **인증은 사용자별 토큰뿐이다(#145).** 무인증 모드와 공유 비밀(`--auth-token-file`, `LOCALCRAB_MCP_TOKEN`, `LOCALCRAB_MCP_TOKEN_FILE`, `OPENCRAB_API_KEY`)은 삭제됐다. 그 환경변수가 남아 있으면 **기동을 거부**한다(효력 없는 변수를 보고 보호받는다고 믿는 상태가 가장 위험하다).
 
@@ -174,11 +174,11 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 >
 > **어느 클라이언트가 어느 방식을 지원하는지는 [`docs/mcp-client-auth.md`](docs/mcp-client-auth.md) 를 본다.** 특히 **claude.ai 웹은 커스텀 헤더를 설정할 수 없어 쿼리 파라미터가 유일한 수단**이다. 인증 메커니즘을 제거하거나 기본값을 바꾸기 전에 그 표에서 사용 중인 클라이언트가 없는지 먼저 확인할 것.
 >
-> 헤더와 쿼리 토큰이 함께 오면 **헤더가 결정한다.** 헤더가 있는데 무효면 쿼리로 폴백하지 않고 401 이다 — 폴백하면 쓰레기 헤더를 붙여 `--allow-query-token` 제한을 우회할 수 있다.
+> 헤더와 쿼리 토큰이 함께 오면 **헤더가 결정한다.** 헤더가 있는데 무효면 쿼리로 폴백하지 않고 401이다. 폴백하면 쓰레기 헤더를 붙여 `--allow-query-token` 제한을 우회할 수 있다.
 >
 > `/mcp`는 `Origin` 헤더가 있는 요청을 loopback 출처이거나 `MCP_ALLOWED_ORIGINS`에 적힌 출처일 때만 받는다. 브라우저에 직접 노출하는 배포는 `MCP_ALLOWED_ORIGINS`에 `http(s)://host[:port]` 형태 항목을 쉼표로 이어 **허용 목록을 명시**한다(경로, 쿼리, `null`, 빈 항목은 기동을 거부한다). 설정하지 않으면 loopback 출처만 통과한다. REST 앱(`apps/api`)의 CORS는 별개이며 `OPENCRAB_CORS_ORIGINS`로 정한다([기타 환경변수](#기타-환경변수)).
 
-> **uvicorn 단일 워커**로 실행된다(serve가 강제). 저장소의 제약은 아니다. 프로세스마다 메모리에 두는 BM25 색인과 임베딩 모델을 하나로 유지하려고 1로 둔다. `/mcp` 의 POST·GET·DELETE 모두 인증을 요구한다(`/healthz` 는 예외).
+> **uvicorn 단일 워커**로 실행된다(serve가 강제). 저장소의 제약은 아니다. 프로세스마다 메모리에 두는 BM25 색인과 임베딩 모델을 하나로 유지하려고 1로 둔다. `/mcp` 의 POST, GET, DELETE 모두 인증을 요구한다(`/healthz` 는 예외).
 
 ---
 
@@ -218,7 +218,7 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 | `opencrab packs prune-audit --before TIME` | 노드와 엣지마다 남은 옛 감사 행을 지운다. 기본은 지울 수와 크기만 내고 `--apply`로 지운다. 질의와 사용량의 기록은 지우지 않는다. 모든 배치가 받는다([절차](./docs/migrations.md#26-옛-감사-행의-정리)) |
 | `opencrab packs source-fts-orphans` | `doc_sources` 행이 없는 소스 FTS 행을 보고하고 `--apply`로 지움. 단일 SQLite도 받는다([issue-642](./docs/issue-642-source-fts-lookup.md)) |
 | `opencrab packs source-fts-refresh` | 법령의 가운뎃점(U+318D)으로 이은 낱말이 나뉘지 않은 옛 원문 색인 행의 수를 낸다. `--apply`로 저장한 원문에서 색인만 다시 만든다. 로컬 SQLite만 받는다([절차](./docs/migrations.md#34-u318d로-이은-낱말의-원문-색인)) |
-| `opencrab packs repair-registry` | 생성이 끝나지 않은 팩 등록부 행을 판정·해소 (`--older-than`, `--promote`, `--apply`)[^repair] |
+| `opencrab packs repair-registry` | 생성이 끝나지 않은 팩 등록부 행을 판정하고 해소 (`--older-than`, `--promote`, `--apply`)[^repair] |
 | `opencrab packs repair-anchors` | `ready` 팩이 잃어버린 graph 앵커를 다시 만듦 (`--pack-id`, `--apply`)[^anchors] |
 | `opencrab versions record --input PATH` | 단일 SQLite 또는 판본을 설치한 PostgreSQL 저장소에 판본 묶음 하나를 기록한다(#882). `-`는 표준 입력이다. `--dry-run`은 쓰지 않고 예상 결과를 낸다 |
 | `opencrab versions load --pack PACK --input PATH` | 빌드가 만든 판본 입력을 단일 SQLite 또는 판본을 설치한 PostgreSQL 저장소에 줄마다 적재한다. [판본 쓰기 켜기](docs/migrations.md#11-판본-쓰기-켜기)에서 적재 기록 표를 확인한다 |
@@ -294,9 +294,9 @@ Obsidian의 `--vault-root` 값이 비었거나 지정한 폴더를 열 수 없�
 
 `ingest`/`extract`는 해석한 경로가 데이터 디렉터리(`LOCAL_DATA_DIR`) 아래인 파일을 건너뛴다(#520). 그 아래는 스토어와 적재 파이프라인의 중간 산출물 자리이고, `ingest`는 파일의 절대경로를 문서 id로 쓰기 때문이다. 건너뛴 파일은 건수와 함께 한 줄로 알리며 처리 대상에서 빠진다. 건너뛴 파일만 있으면 종료 코드는 `0`이다. 적재할 원본은 데이터 디렉터리 밖에 둔다.
 
-[^repair]: 등록부 행과 팩 콘텐츠는 한 트랜잭션이 아니라, 그 사이에서 프로세스가 죽으면 `ready` 에 도달하지 못한 행이 남습니다. 이 명령은 오래된 `creating` 행을 `partial` 로 강등하고, graph 스토어를 조회할 수 없으면 아무것도 하지 않습니다. 앵커가 있어도 `ready` 로 승격하지 않습니다. 생성은 앵커를 먼저 쓰고 내용을 나중에 쓰므로 앵커가 내용의 완전함을 증명하지 않기 때문입니다(#939). SQLite에서는 강등하기 전이면 소유자가 같은 생성 요청을 다시 보내 이어서 끝낼 수 있습니다. 이어 가기와 지우기는 `docs/pack-contract-layer.md` 의 "끊긴 팩 생성" 절에 있습니다. **어떤 경우에도 등록부 행을 지우지 않습니다** — 콘텐츠가 실제로 안착한 팩의 행을 지우면 `assert_registry_covers_graph` 가 다음 기동을 거부하기 때문입니다. `--apply` 없이는 계획만 출력합니다. `partial` 행은 자동으로 손대지 않고, 운영자가 `--promote <pack_id> --apply` 로 지목해야 승격하며 이때도 graph 앵커가 확인될 때만 승격합니다. 같은 실행에서 방금 강등한 행은 승격하지 않습니다. 승격한 팩은 내용이 빠졌을 수 있으므로 소유자가 `pack_ingest` 로 내용을 다시 보내야 합니다.
+[^repair]: 등록부 행과 팩 콘텐츠는 한 트랜잭션이 아니라, 그 사이에서 프로세스가 죽으면 `ready` 에 도달하지 못한 행이 남습니다. 이 명령은 오래된 `creating` 행을 `partial` 로 강등하고, graph 스토어를 조회할 수 없으면 아무것도 하지 않습니다. 앵커가 있어도 `ready` 로 승격하지 않습니다. 생성은 앵커를 먼저 쓰고 내용을 나중에 쓰므로 앵커가 내용의 완전함을 증명하지 않기 때문입니다(#939). SQLite에서는 강등하기 전이면 소유자가 같은 생성 요청을 다시 보내 이어서 끝낼 수 있습니다. 이어 가기와 지우기는 `docs/pack-contract-layer.md` 의 "끊긴 팩 생성" 절에 있습니다. **어떤 경우에도 등록부 행을 지우지 않습니다.** 콘텐츠가 실제로 안착한 팩의 행을 지우면 `assert_registry_covers_graph` 가 다음 기동을 거부하기 때문입니다. `--apply` 없이는 계획만 출력합니다. `partial` 행은 자동으로 손대지 않고, 운영자가 `--promote <pack_id> --apply` 로 지목해야 승격하며 이때도 graph 앵커가 확인될 때만 승격합니다. 같은 실행에서 방금 강등한 행은 승격하지 않습니다. 승격한 팩은 내용이 빠졌을 수 있으므로 소유자가 `pack_ingest` 로 내용을 다시 보내야 합니다.
 
-[^anchors]: `repair-registry` 의 형제 명령이되 대상이 반대입니다. 저쪽이 `creating`·`partial` 행을 다루는 반면 이쪽은 이미 `ready` 인 팩에서 `dataset:{pack_id}` 앵커만 사라진 경우를 고칩니다(옛 마이그레이션 팩, 수동 삭제, 앵커가 애초에 없던 덤프). 등록부의 title·description 으로 앵커를 다시 만들며, fork 로 생긴 팩이면 그 출처 표식도 함께 되살립니다. 멱등이라 앵커가 이미 있으면 아무것도 하지 않고, **등록부 행의 상태는 어느 경우에도 바꾸지 않습니다.** `--apply` 없이는 계획만 출력하고, `--pack-id` 로 한 팩만 지목할 수 있습니다. **결과의 `blocked` 는 실패가 아닙니다** — 앵커 슬롯을 이 명령이 가져갈 수 없다는 종결 상태이고, 쓰기를 시도했다가 안 된 `failed` 와 다릅니다. dry-run 과 `--apply` 가 같은 판정을 내므로 계획에 `blocked` 로 나온 팩은 `--apply` 해도 그대로입니다. 이유는 `reason` 이 갈라 줍니다. `foreign` 은 그 슬롯을 다른 팩이 점유한 것이라 재시도해도 같고 팩 id 를 바꾸거나 점유자를 정리해야 합니다. `unverifiable` 은 스토어가 가용하다고 해 놓고 슬롯을 답하지 못한 것이라 스토어 상태 문제일 수 있고 재시도로 풀릴 수 있습니다.
+[^anchors]: `repair-registry` 의 형제 명령이되 대상이 반대입니다. 저쪽이 `creating`과 `partial` 행을 다루는 반면 이쪽은 이미 `ready` 인 팩에서 `dataset:{pack_id}` 앵커만 사라진 경우를 고칩니다(옛 마이그레이션 팩, 수동 삭제, 앵커가 애초에 없던 덤프). 등록부의 title과 description으로 앵커를 다시 만들며, fork 로 생긴 팩이면 그 출처 표식도 함께 되살립니다. 멱등이라 앵커가 이미 있으면 아무것도 하지 않고, **등록부 행의 상태는 어느 경우에도 바꾸지 않습니다.** `--apply` 없이는 계획만 출력하고, `--pack-id` 로 한 팩만 지목할 수 있습니다. **결과의 `blocked` 는 실패가 아닙니다.** 앵커 슬롯을 이 명령이 가져갈 수 없다는 종결 상태이고, 쓰기를 시도했다가 안 된 `failed` 와 다릅니다. dry-run 과 `--apply` 가 같은 판정을 내므로 계획에 `blocked` 로 나온 팩은 `--apply` 해도 그대로입니다. 이유는 `reason` 이 갈라 줍니다. `foreign` 은 그 슬롯을 다른 팩이 점유한 것이라 재시도해도 같고 팩 id 를 바꾸거나 점유자를 정리해야 합니다. `unverifiable` 은 스토어가 가용하다고 해 놓고 슬롯을 답하지 못한 것이라 스토어 상태 문제일 수 있고 재시도로 풀릴 수 있습니다.
 
 [^media]: easyocr/torch는 기본 pip extra에 포함되지 않습니다. 별도 설치 필요: `pip install -r requirements/localcrab-media.txt`.
 
@@ -315,7 +315,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 
 | 그룹 | 툴 | 설명 |
 |------|----|------|
-| **문법·노드** | `ontology_manifest` | MetaOntology OS 전체 문법 반환. `space`나 `relation`을 주면 그 이름의 뜻과 방향, 표준 용어를 반환 |
+| **문법과 노드** | `ontology_manifest` | MetaOntology OS 전체 문법 반환. `space`나 `relation`을 주면 그 이름의 뜻과 방향, 표준 용어를 반환 |
 | | `ontology_add_node` | 문법 검증 후 노드 추가. 같은 내용을 다시 보내면 성공이고, 저장된 노드의 속성은 바꾸지 않는다 |
 | | `ontology_update_node` | [저장된 노드의 속성](docs/mcp-tool-catalog.md#노드의-속성-변경-1200)을 추가하거나 바꾸거나 지운다. REST는 `PATCH /api/nodes`다. 파일이 원본이면 다음 증분 적재가 파일의 값으로 되돌린다. |
 | | `ontology_set_claim_status` | 저장된 주장(`Claim`)의 상태만 바꾼다. `promoted`에는 같은 팩의 근거가 있어야 한다([주장의 상태](docs/mcp-tool-catalog.md#주장의-상태-1090)) |
@@ -323,19 +323,19 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | | `ontology_update_edge` | [저장된 엣지의 속성](docs/mcp-tool-catalog.md#엣지의-속성-변경-1179)을 추가하거나 바꾸거나 지운다. REST는 `PATCH /api/edges`다. |
 | **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |
 | | `ontology_get_node` | node_id로 단일 노드 조회. 판본 개정본 id는 `version_ref`, 논리 대상 id는 `version_axis`를 더한다(#841). 같은 id의 원문이 있으면 그 글의 앞부분과 이어 읽을 위치자를 `source`로 준다(#1296) |
-| | `ontology_list_nodes` | 노드 목록 (space·pack_id·pack_family 필터, 속성 조건 `where`, 정렬 `order_by`, `offset`). 판본 개정본 노드(`vrev:`)는 행과 `total`에서 빠진다(#841) |
-| | `ontology_list_edges` | 엣지 목록 (pack_id·pack_family·node_id 필터, offset으로 이어 읽기). 끝점 하나라도 개정본인 엣지는 빠진다(#841). 상한에서 잘리면 `truncated`로 알린다 |
+| | `ontology_list_nodes` | 노드 목록 (space, pack_id, pack_family 필터, 속성 조건 `where`, 정렬 `order_by`, `offset`). 판본 개정본 노드(`vrev:`)는 행과 `total`에서 빠진다(#841) |
+| | `ontology_list_edges` | 엣지 목록 (pack_id, pack_family, node_id 필터, offset으로 이어 읽기). 끝점 하나라도 개정본인 엣지는 빠진다(#841). 상한에서 잘리면 `truncated`로 알린다 |
 | | `ontology_get_source_range` | 정확한 소스 위치(locator)의 UTF-8 바이트 구간 읽기 |
 | | `ontology_record_versions` | 판본과 사건을 묶음으로 기록하거나 철회한다. [입구와 적재기](docs/mcp-tool-catalog.md#ontology_record_versions와-판본-쓰기-입구-848-808-u2) |
 | | `ontology_versions` | 판본 읽기: 시점 조회(`as_of`), 전체 이력(`history`), 시계열(`timeline`). "그 기간에 유효함"만 판정하고 법적 적용 가능성은 판정하지 않는다. 판본 표가 있는 단일 SQLite 저장소와 판본 표와 등록부가 같은 PostgreSQL DB에서 읽는다 ([도구 카탈로그](docs/mcp-tool-catalog.md#ontology_versions-840-809-r1), #840) |
-| **분석** | `ontology_impact` | I1–I7 임팩트 분석. 저장하지 않는다. 영향받는 노드는 20개까지이고 더 있으면 알린다 |
+| **분석** | `ontology_impact` | I1부터 I7까지 임팩트 분석. 저장하지 않는다. 영향받는 노드는 20개까지이고 더 있으면 알린다 |
 | | `ontology_lever_simulate` | 레버 조정 시 하위 outcome 변화의 방향과 상대 크기. 저장하지 않는다 |
 | **콘텐츠 팩** | `content_pack_list` | 적재된 팩 목록 (노드 수, 타이틀, 소유 여부, 만든 때와 마지막 주입, 변경 시각). `query`를 주면 팩의 id, 제목, 설명과 manifest의 낱말로 점수를 매겨 그 순서로 보인다 |
-| | `pack_create` | 팩 신규 생성 + 노드·엣지·텍스트 인제스트. 내용 적재가 끝난 뒤에만 읽힌다. 도중에 끊기면 같은 요청으로 잇는다(PostgreSQL은 운영자가 지운 뒤 다시 만든다). 요청한 `pack_id`가 쓰이고 있거나 그 id의 내용이 어느 저장소에든 남아 있으면 임의 접미사를 붙인 id로 만든다. 저장소를 읽지 못해 이를 확인할 수 없으면 만들지 않는다 |
+| | `pack_create` | 팩 신규 생성 + 노드, 엣지, 텍스트 인제스트. 내용 적재가 끝난 뒤에만 읽힌다. 도중에 끊기면 같은 요청으로 잇는다(PostgreSQL은 운영자가 지운 뒤 다시 만든다). 요청한 `pack_id`가 쓰이고 있거나 그 id의 내용이 어느 저장소에든 남아 있으면 임의 접미사를 붙인 id로 만든다. 저장소를 읽지 못해 이를 확인할 수 없으면 만들지 않는다 |
 | | `pack_ingest` | 기존 팩에 노드, 엣지, 텍스트 추가. `create_if_missing=true`이면 없는 팩을 요청한 `pack_id` 그대로 비공개로 만들고 같은 호출에서 적재. 자기 ready 팩이 이미 있으면 그 팩에 적재하고, 내용 없이 부르면 `no content provided`. 다른 소유자의 팩(삭제 대기 포함), 미완성 팩(같은 요청으로 끊긴 자기 팩은 이어서 끝낸다. PostgreSQL 제외), 등록되지 않은 내용이 남은 id, 잘못된 id, 유효한 내용 없이 없는 팩을 요청한 호출에는 팩을 만들지 않고 아무것도 쓰지 않으며 플래그 없는 호출과 같은 오류(not-found, 다른 소유자의 공개 ready 팩은 `PACK_NOT_WRITABLE`)를 준다. 모양이 틀린 항목이 있으면 `node_errors`와 `edge_errors`가 더해진다 |
 | | `pack_publish` | 팩 가시성 설정 (소유자 전용: private / public-read / public-fork) |
-| | `pack_fork` | 공개-fork 팩의 노드·엣지·소스·벡터를 재임베딩 없이 새 팩으로 복사. 단일 SQLite와 판본을 설치한 PostgreSQL(#882)의 판본 팩은 판본마다 현재 상태와 그 개정본·원문·벡터를 새 순번으로 복사하고 `copied.versions`로 센다. 과거 상태와 과거 개정본은 복사하지 않는다. 풀리지 않는 판본 참조는 쓰기 전에 `version_fork_unresolved_reference`로 거부한다 (#844) |
-| | `pack_diagnose_residue` | 읽기 전용 진단: `content_pack_list`의 `node_count=0`이 데이터 유실 잔재인지 무해한 등록부 흔적인지 그래프·문서·벡터 5축을 세어 4분류로 판정 (#407) |
+| | `pack_fork` | 공개-fork 팩의 노드, 엣지, 소스, 벡터를 재임베딩 없이 새 팩으로 복사. 단일 SQLite와 판본을 설치한 PostgreSQL(#882)의 판본 팩은 판본마다 현재 상태와 그 개정본, 원문, 벡터를 새 순번으로 복사하고 `copied.versions`로 센다. 과거 상태와 과거 개정본은 복사하지 않는다. 풀리지 않는 판본 참조는 쓰기 전에 `version_fork_unresolved_reference`로 거부한다 (#844) |
+| | `pack_diagnose_residue` | 읽기 전용 진단: `content_pack_list`의 `node_count=0`이 데이터 유실 잔재인지 무해한 등록부 흔적인지 그래프, 문서, 벡터 5축을 세어 4분류로 판정 (#407) |
 | **스키마 팩** | `schema_pack_list` | 사용 가능한 스키마 팩 목록 (설치 여부) |
 | | `schema_pack_install` | 도메인 스키마 팩 설치. 그 팩의 노드 유형을 선언한 공간에 쓸 수 있게 된다 |
 | | `schema_pack_uninstall` | 스키마 팩 제거. 그 유형의 노드가 저장돼 있으면 수를 알리고 멈춘다 |
@@ -344,7 +344,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 
 > ReBAC/identity/promotion_promote/billing_get_usage 등 MCP 툴은 실사용 이력이 없어 죽은 코드로 삭제됐습니다(git history에 보존, 필요 시 복원). 그 뒤에 남아 있던 ReBAC, identity, 정규화, 승인, 워크플로 엔진도 지웠습니다(#1083). 읽을 수 있는 팩은 준비가 끝난(`ready`) 팩 가운데 자기 것과 공개된 것입니다. `opencrab/mcp/tools.py`는 더 이상 존재하지 않으며, 핸들러는 `opencrab/mcp/tools/`(graph.py/query.py/pack.py/schema.py/harness.py/catalog.py) 아래로 물리 분할됐습니다. 참고로 과금 자체(`opencrab.billing.hooks.BillingHooks`, `billing_events` 테이블)는 별개로 계속 살아 있고 `ontology_add_node`/`ontology_update_node`/`ontology_add_edge`/`ontology_update_edge`/`ontology_query`/`pack_create`/`pack_ingest`/`harness_promotion_apply`/`ontology_set_claim_status`에서 배선되어 있습니다. 삭제된 것은 `billing_get_usage` 같은 조회용 MCP 툴 노출뿐입니다.
 
-> **사용자별 노출 (#150).** 위 표는 로컬 principal(stdio/CLI) 기준입니다. 원격(토큰 인증) principal은 `schema_pack_install` / `schema_pack_uninstall` / `harness_promotion_apply`(관리 등급, 호스트 파일시스템 또는 팩 경계 밖 쓰기) 3개가 `tools/list`에서 빠지고 `tools/call`로 직접 호출해도 거부됩니다. 등급은 `users.role` 컬럼이 아니라 `Principal.is_local`에서 유도합니다 — 로컬 사용자는 어차피 그 파일들을 직접 편집할 수 있는 주체라 나눌 실익이 있는 경계가 로컬 대 원격이기 때문입니다. 원격 관리자가 둘 이상 필요해지면 그때 역할 컬럼을 도입합니다. 자세한 내용은 `opencrab/mcp/tools/_registry.py`의 `AccessTier`/`allowed_access_tiers`를 참고하세요.
+> **사용자별 노출 (#150).** 위 표는 로컬 principal(stdio/CLI) 기준입니다. 원격(토큰 인증) principal은 `schema_pack_install` / `schema_pack_uninstall` / `harness_promotion_apply`(관리 등급, 호스트 파일시스템 또는 팩 경계 밖 쓰기) 3개가 `tools/list`에서 빠지고 `tools/call`로 직접 호출해도 거부됩니다. 등급은 `users.role` 컬럼이 아니라 `Principal.is_local`에서 유도합니다. 로컬 사용자는 어차피 그 파일들을 직접 편집할 수 있는 주체라 나눌 실익이 있는 경계가 로컬 대 원격이기 때문입니다. 원격 관리자가 둘 이상 필요해지면 그때 역할 컬럼을 도입합니다. 자세한 내용은 `opencrab/mcp/tools/_registry.py`의 `AccessTier`/`allowed_access_tiers`를 참고하세요.
 
 ---
 
@@ -352,16 +352,16 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 
 **`openai`**(유일한 값): OpenAI 호환 임베딩 서버(LM Studio, Ollama 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction` 구조입니다. KURE-v1(한국어 특화, 1024d)이 기본 모델입니다. GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선)을 자동 다운로드하며, 외부 서버 없이도 완전 로컬로 동작할 수 있습니다(`pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요). 저사양 환경은 `LOCAL_GGUF_PATH`로 Q4_K_M(438MB) 등 다른 양자화를 지정할 수 있습니다. 폴백이 적재한 모델은 마지막 사용 뒤 일정 시간(생성자 인자 `idle_unload_seconds`, 기본 120초)이 지나면 내려놓습니다(`Llama.close()` 뒤에 glibc에서는 `malloc_trim`으로 힙 반환을 시도합니다). 다음 폴백 호출이 모델을 다시 올립니다(설계: `docs/issue-508-gguf-fallback-release.md`). 폴백은 512토큰을 넘는 입력을 창으로 나눠 임베딩하고 벡터 하나로 합치므로 긴 문서는 길이에 비례해 오래 걸립니다(설계: `docs/issue-657-fallback-long-input.md`).
 
-| 모델 | top-1 (5건) | MRR | 정답−무관 마진 | 건당 속도 |
+| 모델 | top-1 (5건) | MRR | 정답-무관 마진 | 건당 속도 |
 |------|-------------|-----|----------------|-----------|
 | KURE-v1 LM Studio (기본, 1024d) | **5/5** | **1.000** | **+0.447** | ~0.06s GPU |
 | KURE-v1 로컬 GGUF (폴백, 1024d) | **5/5** | **1.000** | **+0.446** | ~1.07s CPU |
 
-벡터 일치도(LM Studio ↔ 로컬 GGUF): cosine 평균 0.999853 — 폴백 전환 시에도 같은 컬렉션 그대로 사용.
+벡터 일치도(LM Studio와 로컬 GGUF): cosine 평균 0.999853. 폴백으로 전환해도 같은 컬렉션을 그대로 사용합니다.
 
 > **참고**: `openai`는 *모델*이 아니라 *백엔드(전송 방식)* 입니다. OpenAI 호환 `/v1/embeddings`
-> API면 무엇이든 쓸 수 있습니다 — 실제 OpenAI 클라우드 모델(`text-embedding-3-small`/`-large`)도,
-> 자체호스팅 서버(LM Studio·Ollama·vLLM·HF TEI)에 올린 모델도 가능. 모델은 `OPENAI_EMBED_MODEL`,
+> API면 무엇이든 쓸 수 있습니다. 실제 OpenAI 클라우드 모델(`text-embedding-3-small`/`-large`)도,
+> 자체호스팅 서버(LM Studio, Ollama, vLLM, HF TEI)에 올린 모델도 가능. 모델은 `OPENAI_EMBED_MODEL`,
 > 차원은 `EMBED_DIM`으로 맞춥니다. **한국어 검색에는 KURE-v1을 추천**합니다(번들 GGUF 폴백도 KURE라
 > turnkey). 단 **한 컬렉션 = 한 모델** 원칙으로, 모델을 바꾸면 새 `EMBED_COLLECTION` + 전량 재색인이
 > 필요합니다(서로 다른 모델 벡터를 한 컬렉션에 섞지 말 것).
@@ -379,7 +379,7 @@ CPU 자원이 부족하면 한국어 경량 임베딩 [`BM-K/KoSimCSE-roberta`](
 | 환경변수 | 기본값 | 설명 |
 |----------|--------|------|
 | `EMBEDDING_BACKEND` | `openai` | OpenAI 호환 서버(+GGUF 폴백). 다른 값은 없다 |
-| `OPENAI_API_BASE` | `http://localhost:1234/v1` | OpenAI 호환 서버 주소. 콤마 구분으로 여러 URL 지정 시 순서대로 시도하는 체인(첫 서버 장애 → 다음 서버 → 전부 장애 시 GGUF 폴백) |
+| `OPENAI_API_BASE` | `http://localhost:1234/v1` | OpenAI 호환 서버 주소. 콤마 구분으로 여러 URL 지정 시 순서대로 시도하는 체인(첫 서버 장애 시 다음 서버를 시도하고 모두 실패하면 GGUF로 폴백) |
 | `OPENAI_EMBED_MODEL` | `text-embedding-kure-v1` | 서버에 로드된 모델 id |
 | `OPENAI_API_KEY` | _(없음)_ | 임베딩 서버가 인증을 요구할 때의 Bearer 토큰 (아웃바운드 자격증명) |
 | `EMBED_DIM` | `1024` | 임베딩 차원 (모델에 맞게 설정) |
@@ -427,23 +427,23 @@ curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
 
 벡터를 어디에 저장하고 검색할지 고릅니다. 명시하지 않으면 저장소 모드를 따릅니다.
 
-- `STORAGE_MODE=sqlite` → **`sqlite-vec`**
-- `STORAGE_MODE=pg` → **`pgvector`** (4스토어 PG 통합의 벡터 축)
+- `STORAGE_MODE=sqlite`이면 **`sqlite-vec`**을 씁니다.
+- `STORAGE_MODE=pg`이면 **`pgvector`**를 씁니다(4스토어 PG 통합의 벡터 축).
 - `VECTOR_BACKEND`를 명시하면 항상 그 값이 우선합니다.
 
-모드×옵션 조합 전체 매트릭스와 백엔드별 장단점 상세는 [벡터 스토어 백엔드 매트릭스](./docs/vector-backends.md) 참고.
+모드와 옵션의 조합 전체 매트릭스와 백엔드별 장단점 상세는 [벡터 스토어 백엔드 매트릭스](./docs/vector-backends.md) 참고.
 
 **`sqlite-vec` (`STORAGE_MODE=sqlite` 기본)**: sqlite-vec(vec0). 벡터를 graph/doc/sql 과 **같은 SQLite WAL 규율**로
 저장합니다. 앱이 직접 임베딩한 뒤 `vec0` 테이블에 INSERT합니다. 벡터는 단일 파일에서 `single.db`에, 다섯 파일 배치에서 `vectors.db`에 있습니다.
 설계와 트레이드오프: `docs/vector-backends.md` sqlite-vec 절.
 
 > 특성: pack-scoped 검색은 매우 빠르나(수 ms), 전역(pack 미지정) 검색은 기본 브루트포스라 대규모에서 느립니다.
-> 전역 고속화는 `VECTOR_ANN=binary`(binary 2단계 양자화, 기본 off) 옵트인으로 제공 —
-> 상세·마이그레이션·롤백은 [벡터 백엔드 매트릭스 §4.1](./docs/vector-backends.md) 참고. 기본 경로는 정확 검색(exact)입니다.
+> 전역 고속화는 `VECTOR_ANN=binary`(binary 2단계 양자화, 기본 off) 옵트인으로 제공합니다.
+> 상세, 마이그레이션, 롤백은 [벡터 백엔드 매트릭스 4.1절](./docs/vector-backends.md) 참고. 기본 경로는 정확 검색(exact)입니다.
 
 **`pgvector`** (`STORAGE_MODE=pg`에서 자동 선택): PostgreSQL 확장. HNSW 인덱스
 (`m=16, ef_construction=64`, 쿼리 시 `hnsw.ef_search=PG_EF_SEARCH` 기본 500)로
-전역 검색도 약 18만 벡터 전량 실측 p95 24.61ms — sqlite-vec의 binary 2단계 같은 별도 가속이 불필요.
+전역 검색도 약 18만 벡터 전량 실측 p95 24.61ms(sqlite-vec의 binary 2단계 같은 별도 가속이 불필요).
 `pip install ".[pg]"`가 필요합니다. 벡터만 PostgreSQL에 두는 구성은 2.x까지만 지원합니다.
 [벡터 백엔드 조합](./docs/vector-backends.md#3-조합-매트릭스)을 참고하세요.
 
@@ -461,7 +461,7 @@ Chroma 컬렉션을 쓰던 배포는 올리기 전에 옛 버전의 도구로 �
 > **무중단 적재(sqlite-vec)**: **적재 시 게이트웨이/서비스를 중단할 필요가 없다.** 벡터를 포함한 4스토어가 모두 SQLite WAL이라 로더/reingest 쓰기와 serve 읽기가 동시 진행되고, 라이터는 `write.lock`/SQLite `busy_timeout(5s)`로 직렬화된다.
 
 ```bash
-# STORAGE_MODE=pg — 4스토어(graph/doc/sql/vector) 전부 PostgreSQL 한 서버로 통합
+# STORAGE_MODE=pg (4스토어(graph/doc/sql/vector) 전부 PostgreSQL 한 서버로 통합)
 pip install ".[pg]"
 export STORAGE_MODE=pg
 export POSTGRES_URL=postgresql://opencrab:opencrab@localhost:5432/opencrab
@@ -535,8 +535,8 @@ opencrab serve
 | `PACK_OUT_ROOT` | _(없음)_ | 팩 빌드 라이브러리(`opencrab.pack.build.Pack`)의 출력 루트. `out_root` 인자가 우선하고, 둘 다 없으면 호스트가 `DEFAULT_OUT_ROOT`를 주입하지 않은 한 `ValueError`로 거부한다 |
 | `PACK_LIB_STRICT` | _(꺼짐)_ | `Pack.validate`의 `strict`가 `None`일 때 쓴다. `1`이면 문법 위반, 끊어진 참조, 적재할 때 `node_type` 때문에 공간이 바뀌는 노드를 `ValueError`로 거부한다. 그 밖의 값에서는 이 셋에 경고만 낸다. 노드 최상위의 비구조 키는 항상 `ValueError`로 거부한다. |
 | `ANTHROPIC_API_KEY` | _(없음)_ | `opencrab extract`의 `--api-key` 미지정 시 폴백(Claude 모델 호출용) |
-| `OPENCRAB_BM25_NODE_LIMIT` | `50000` | BM25 인덱스가 doc 스토어에서 로드하는 노드 상한(인덱스 빌드 시간·메모리 제한). 상세: [ARCHITECTURE.md §6](./docs/ARCHITECTURE.md) |
-| `OPENCRAB_BM25_DEBOUNCE` | `1.5` | BM25 백그라운드 재빌드 디바운스(초) — 연속 ingest를 1회 재빌드로 합침. 상세: [ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
+| `OPENCRAB_BM25_NODE_LIMIT` | `50000` | BM25 인덱스가 doc 스토어에서 로드하는 노드 상한(인덱스 빌드 시간과 메모리 제한). 상세: [ARCHITECTURE.md 6절](./docs/ARCHITECTURE.md) |
+| `OPENCRAB_BM25_DEBOUNCE` | `1.5` | BM25 백그라운드 재빌드 디바운스(초). 연속 ingest를 1회 재빌드로 합친다. 상세: [ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
 | `OPENCRAB_BM25_MAX_NODE_CHARS` | `65536` | BM25가 노드마다 토큰화하는 평문(`_node_text`)의 앞 글자 수. 노드는 색인에서 빠지지 않고 뒷부분 단어만 BM25로 찾지 못한다(0 이하이면 자르지 않는다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
 | `OPENCRAB_BM25_CHAR_BUDGET` | `200_000_000` | BM25 창을 최신 노드부터 채울 때, 담은 노드의 `properties` 저장 길이 합이 이 값 이상이 되면 멈춘다(0 이하이면 끈다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
 
@@ -553,15 +553,15 @@ opencrab serve
 
 | Space | 역할 |
 |-------|------|
-| `subject` | 주체 — identity·agency·역할·권한을 가진 행위자 |
-| `resource` | 자원 — 문서·데이터셋·도구·API·파일·프로젝트 |
-| `evidence` | 증거 — 원시 관측·로그·텍스트 단위·OCR 출력·실증 기록 |
-| `concept` | 개념 — 엔티티·주제·클래스·도메인 추상 |
-| `claim` | 주장 — 증거에 근거한 파생 단언 |
-| `community` | 커뮤니티 — 연관 개념 또는 행위자의 클러스터·요약 |
-| `outcome` | 결과 — KPI·리스크·임팩트·측정 가능한 결과 |
-| `lever` | 레버 — outcome·concept에 영향을 주는 조정 가능한 제어값 |
-| `policy` | 정책 — 접근·민감도·승인·거버넌스 규칙 |
+| `subject` | 주체(identity, agency, 역할, 권한을 가진 행위자) |
+| `resource` | 자원(문서, 데이터셋, 도구, API, 파일, 프로젝트) |
+| `evidence` | 증거(원시 관측, 로그, 텍스트 단위, OCR 출력, 실증 기록) |
+| `concept` | 개념(엔티티, 주제, 클래스, 도메인 추상) |
+| `claim` | 주장(증거에 근거한 파생 단언) |
+| `community` | 커뮤니티(연관 개념 또는 행위자의 클러스터와 요약) |
+| `outcome` | 결과(KPI, 리스크, 임팩트, 측정 가능한 결과) |
+| `lever` | 레버(outcome과 concept에 영향을 주는 조정 가능한 제어값) |
+| `policy` | 정책(접근, 민감도, 승인, 거버넌스 규칙) |
 
 규칙과 제어값은 `claim`에서 `lever`로 가는 `parameterized_by`, `policy`에서 `lever`로 가는 `constrains`로 연결합니다. `parameterized_by`는 규칙이 Lever의 값을 판정이나 행동에 쓴다는 뜻입니다. `constrains`는 정책이 Lever의 허용 범위를 정한다는 뜻입니다. `evidence`에서 `policy`로 가는 `contradicts`는 정책을 반박하는 근거를 연결합니다.
 
@@ -626,13 +626,13 @@ community_reports.json
 
 ### CrabHarness
 
-[`crabharness/`](./crabharness/)는 대규모 수집·파싱 작업을 위한 미션 기반 증거 수집 제어판입니다. 크롤 대상·범위·성공 기준을 미션으로 동결하고, 증거 번들을 검증한 뒤 PromotionPackage를 생성합니다. 상세는 [CrabHarness README](./crabharness/README.md) 참고.
+[`crabharness/`](./crabharness/)는 대규모 수집과 파싱 작업을 위한 미션 기반 증거 수집 제어판입니다. 크롤 대상, 범위, 성공 기준을 미션으로 동결하고, 증거 번들을 검증한 뒤 PromotionPackage를 생성합니다. 상세는 [CrabHarness README](./crabharness/README.md) 참고.
 
 `harness_promotion_apply`를 사용하려면 OpenCrab과 같은 가상환경에서 저장소 루트의 `pip install -e crabharness/`를 실행해 CrabHarness를 별도로 설치합니다. 오프라인 환경에서는 설치 전에 CrabHarness의 의존성과 빌드 도구가 준비됐는지 확인합니다.
 
 ### Agent Plugin 패키징 (선택 기능)
 
-LocalCrab을 Agent Plugins 1.0.0 표준 패키지로 빌드해 OpenClaw 같은 클라이언트가 discovery·설정만으로 stdio MCP 서버를 찾게 할 수 있습니다. 빌드: `python scripts/build_agent_plugin.py`. 상세: [docs/agent-plugin-packaging.md](./docs/agent-plugin-packaging.md).
+LocalCrab을 Agent Plugins 1.0.0 표준 패키지로 빌드해 OpenClaw 같은 클라이언트가 discovery와 설정만으로 stdio MCP 서버를 찾게 할 수 있습니다. 빌드: `python scripts/build_agent_plugin.py`. 상세: [docs/agent-plugin-packaging.md](./docs/agent-plugin-packaging.md).
 
 ---
 
