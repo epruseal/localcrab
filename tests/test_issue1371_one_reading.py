@@ -255,7 +255,7 @@ def _between_the_searches(e, write, cut):
 def test_the_second_search_does_not_go_back_to_the_row_of_the_first(env, cut, vector):
     """둘째 검색만의 결과는 새 글과 값이다. 첫 순위에 있던 결과는 그때의 글과 값이다. 어느 쪽도 섞이지 않는다."""
     _both(env, OLD, "안내 1판", **FIRST)
-    _evidence(env, "rule", {"text": "zz-near 이용 규칙이다."})
+    _row(env, "rule", "zz-near 이용 규칙이다.")  # 그대로인 행은 둘째 검색이 찾아도 다시 읽지 않는다.
     _row(env, "far", "zz-near 다른 팩의 글이다.", pack=OTHER)
     options = {"pack_ids": None}
     assert _result(env.query("zz-near 요금", **options), "fee")["metadata"]["page"] == 3
