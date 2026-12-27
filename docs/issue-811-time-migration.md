@@ -377,6 +377,9 @@ opencrab versions verify [--pack <팩 id>] [--file <single.db 경로>] [--export
 
 읽기 전용 운영 CLI다. 건수와 digest만 내고 내용은 내지 않는다. 기존 검사를 다시 만들지 않는다. 파일 무결성은 백업 도구의 `--verify`, 노드 BM25 색인은 `opencrab packs bm25-index verify`(지원하는 배치에서)가 맡고, 이 명령은 판본 검사에 집중한다.
 
+단일 SQLite와 PostgreSQL에서 `integrity.target_doc_node_pack`은 논리 대상과 팩이 다른 노드 문서 수다. 논리 대상에 노드 문서가 없으면 세지 않는다.
+원문 벡터가 없으면 `integrity.source_vector_missing`에 센다. 벡터 문서가 원문과 다르거나 벡터의 `pack_id` 열 또는 메타데이터의 `pack_id`가 판본 팩과 다르면 `integrity.source_vector_mismatch`에 센다. 한 벡터는 한 번만 센다.
+
 | 항목 | 내용 | 합격 |
 |---|---|---|
 | 무결성 | #807 모델 16.2절의 검증 질의(구성 행의 팩 일치, 판본마다 현재 상태 하나 이하, 기록 순번 구간 겹침, 개정본 원문의 벡터 존재와 문서 일치, `text_digest`와 원문 본문 일치, 근거 원문의 팩 일치, 선행 판본의 팩과 논리 대상 일치, 한 팩 안의 원본과 fork 사본 공존)의 건수 | 전부 0 |
