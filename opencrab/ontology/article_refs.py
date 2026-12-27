@@ -23,9 +23,9 @@ _COUNTED = (
 )
 # "제23조의1항" is paragraph 1 of 제23조, and "제1조의2호" is item 2.
 _BRANCH = r"(?P<joint>\s*의\s*)(?P<branch>[0-9]{1,5})(?![0-9]|[항호]|목(?!적))"
-# "이제 3조" and "세액공제 5조 원" are other words before a number. "제1조합" is a union.
+# "이제 3조" and "세액공제 5조 원" are other words before a number. "제1조합" is a union, and "세액공제3조원" is money.
 _ARTICLE = re.compile(
-    rf"(?P<named>제|(?<![가-힣])제\s+)?(?<![0-9])(?P<main>[0-9]{{1,5}})\s*조(?!합)(?:{_BRANCH}{_COUNTED})?"
+    rf"(?P<named>제|(?<![가-힣])제\s+)?(?<![0-9])(?P<main>[0-9]{{1,5}})\s*조(?!합|원|\s*[0-9][0-9,.]*\s*[십백천만]*\s*억)(?:{_BRANCH}{_COUNTED})?"
 )
 # "별표 제3호" is annex 3, or item 3 of the only annex.
 _ANNEX = re.compile(
@@ -99,6 +99,20 @@ def asked(question: str) -> dict[str, list[Number]]:
     for _match, written, numbers in _asked(question):
         out.setdefault(written, numbers)
     return out
+
+
+def index_words(question: str) -> list[str]:
+    """The articles and annexes of the question as the words and phrases of a text, for the word searches (#1369).
+
+    The question can join a number to the next word ("제38조제1항") or to a particle ("별표 13의").
+    An annex has two forms, because a text writes it with a space or without one.
+    """
+    found: dict[str, None] = {}
+    for match, _written, numbers in _asked(question):
+        for kind, main, branch in numbers[-1:] if match["counted"] else numbers:  # "제3조의 2가지 요건" asks for 제3조.
+            tail = f"의{branch}" if branch else ""
+            found.update(dict.fromkeys([f"제{main}조{tail}"] if kind == "조" else [f"별표 {main}{tail}", f"별표{main}{tail}"]))
+    return list(found)
 
 
 def _is_law(word: str) -> bool:
