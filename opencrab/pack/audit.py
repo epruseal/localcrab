@@ -145,8 +145,9 @@ def text_differs(node_id: str, vector: str, source: str | None) -> bool:
     if any(vector == head or vector.startswith(head + " ") for head in heads):
         return False
     for tail in own_tails_before_forks(node_id):
-        pack_id, found, rest = vector.partition(_node_text({"node_id": tail}))
-        if found and 0 < len(pack_id) <= PACK_ID_BUDGET and (not rest or rest[0] == " "):
+        pack_id, found, rest = vector.partition(_node_text({"node_id": tail, "node_type": "TextUnit"}))
+        # 팩 id에는 쌍점이 없다. 있으면 다른 글의 본문에 이 id가 나온 것이다.
+        if found and 0 < len(pack_id) <= PACK_ID_BUDGET and ":" not in pack_id and (not rest or rest[0] == " "):
             return False
     return True
 

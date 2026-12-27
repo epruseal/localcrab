@@ -227,9 +227,9 @@ def text_id_source(node_id: str) -> str | None:
 _OWN_TEXT_MARK = ":doc:"
 OWN_TEXT_DIGEST_CHARS = 12
 _OWN_TEXT_TAIL = re.compile(
-    re.escape(_OWN_TEXT_MARK) + "[0-9a-f]{" + str(OWN_TEXT_DIGEST_CHARS) + "}"
+    "(" + re.escape(_OWN_TEXT_MARK) + "[0-9a-f]{" + str(OWN_TEXT_DIGEST_CHARS) + "})"
     + "(?:" + re.escape(TEXT_ID_SUFFIX) + "(?:-[0-9a-f]{" + str(TEXT_DIGEST_CHARS) + "})?)*"
-    + _FORK_SALTS_TAIL.pattern
+    + "(" + _FORK_SALTS_TAIL.pattern + ")"
 )
 
 
@@ -238,17 +238,26 @@ def own_text_id(pack_id: str, digest: str) -> str:
     return f"{pack_id}{_OWN_TEXT_MARK}{digest[:OWN_TEXT_DIGEST_CHARS]}"
 
 
-def is_own_text_id(node_id: str, pack_id: str) -> bool:
-    """이 팩에서 :func:`own_text_id`로 만든 id인가. 모양이 다르면 사용자가 정한 id다."""
-    return node_id.startswith(pack_id) and _OWN_TEXT_TAIL.fullmatch(node_id, len(pack_id)) is not None
+def own_text_root(node_id: str, pack_id: str) -> str | None:
+    """이 팩에서 :func:`own_text_id`로 만든 id면, 팩 id와 파생 본문의 꼬리를 뺀 나머지. 다른 id는 ``None``이다.
+
+    글과 그 파생 본문은 나머지가 같다. 포크는 이 둘의 이름을 함께 바꾼다.
+    """
+    found = _OWN_TEXT_TAIL.fullmatch(node_id, len(pack_id)) if node_id.startswith(pack_id) else None
+    return found and found[1] + found[2]
 
 
-def rename_own_texts(mapping: dict[str, str], ids: Iterable[str], *, salt: str, src_pack: str, dst_pack: str) -> list[str]:
-    """도구가 만든 id의 앞에 있는 원본의 팩 id를 사본의 것으로 바꾸고, 바꾼 옛 id를 돌려준다(#1232)."""
-    renamed = [old for old in ids if is_own_text_id(old, src_pack)]
-    for old in renamed:
+def rename_own_texts(mapping: dict[str, str], ids: Iterable[str], *, salt: str, src_pack: str, dst_pack: str) -> str | None:
+    """도구가 만든 id의 앞에 있는 원본의 팩 id를 사본의 것으로 바꾼다(#1232). ``ids``는 모두 그런 id다.
+
+    원본에 ``dst_pack``으로 시작하는 같은 글의 id가 이미 있으면 두 글이 한 이름을 쓰게 된다. 그 id를 돌려준다.
+    """
+    there = {root: node_id for node_id in mapping if (root := own_text_root(node_id, dst_pack)) is not None}
+    for old in ids:
+        if (taken := there.get(own_text_root(old, src_pack) or "")) is not None:
+            return taken
         mapping[old] = remap_id(dst_pack + old[len(src_pack):], salt)
-    return renamed
+    return None
 
 
 def own_tails_before_forks(node_id: str) -> list[str]:
@@ -326,16 +335,14 @@ def _remap_reference_keys(
     return new_props
 
 
-def remap_text_source(
-    old_id: str, new_id: str, old_source: Any, props: dict[str, Any], mapping: Mapping[str, str],
-) -> None:
+def remap_text_source(old_id: str, new_id: str, old_source: Any, props: dict[str, Any]) -> None:
     """파생 id의 TextUnit이 가리키는 출처를 사본의 id로 바꾼다(#1184).
 
-    출처의 노드는 팩에 없을 수 있다. 문법이 거부한 노드의 본문이 그렇다. 그때는 매핑에 그 id가 없다. 있으면 ``remap_props``가 이미 바꿨다.
+    출처의 노드는 팩에 없을 수 있다. 문법이 거부한 노드의 본문이 그렇다. 그때는 매핑에 그 id가 없다.
     ``old_source``는 원본의 ``source_id``다. 이름이 우연히 같은 노드는 이 값이 다르므로 그대로 둔다.
     """
     source = text_id_source(old_id)
-    if source is not None and old_source == source and source not in mapping:
+    if source is not None and old_source == source:
         props["source_id"] = text_id_source(new_id)
 
 

@@ -3428,7 +3428,8 @@ def _fork_arguments(
         "title or description, and a name that you wrote in an id or a "
         "text can still show them the name of the source pack. An id that "
         "`pack_ingest` or `pack_create` made from the pack_id "
-        "(`<pack_id>:doc:...`) gets the new pack_id."
+        "(`<pack_id>:doc:...`) gets the new pack_id, but not when the text "
+        "has versions."
     ),
     argument_details={
         "new_pack_id": "Optional explicit pack_id slug for the new pack. Auto-derived from pack_id (as \"{pack_id}-fork\") if omitted. Unlike pack_create, an explicitly supplied value that is too long is rejected rather than truncated.",

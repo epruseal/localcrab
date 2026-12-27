@@ -15,11 +15,12 @@ from opencrab.pack.audit import text_differs
 from opencrab.pack.fork_remap import (
     NODE_ID_COLUMN_LIMIT,
     derive_text_id,
-    is_own_text_id,
     own_text_id,
-    remap_text_source,
+    own_text_root,
 )
 from opencrab.pack.ownership import anchor_node_id
+from tests._version_env import batch, law_item
+from tests._write_entry_env import Deployment
 from tests.test_issue1171_fork import _edge, _fork, _node, dep  # noqa: F401 -- dep is a fixture
 from tests.test_pack_audit import World, _hits
 
@@ -92,7 +93,7 @@ def test_another_user_never_reads_the_name_of_the_source(dep, tool, as_node):  #
     nodes, sources, vectors = _rows(dep, "open")
     assert nodes and set(nodes) == set(vectors) and all(map(OWN.fullmatch, [*nodes, *sources]))
     assert (set(sources) == set(nodes)) is not as_node
-    titles = {props["title"] for props in (*nodes.values(), *sources.values())}
+    titles = {props["title"] for props in (*nodes.values(), *sources.values(), *(vectors.values() if sources else ()))}
     assert titles == {"자료" if tool == "pack_create" else "내 글"}  # pack_ingest의 제목은 사용자가 정했다.
     assert "error" not in dep.mcp("pack_publish", pack_id="open", visibility="public-read")
     for answer in _answers(dep, TEXT):
@@ -112,6 +113,59 @@ def test_an_id_of_the_user_and_its_references_do_not_change(dep):  # noqa: F811
     assert set(nodes) == {f"{key}{salt}" for key in (*theirs, "mine")}
     assert {props["title"] for props in nodes.values()} == {TITLE}
     assert {nodes[f"{key}{salt}"]["source_id"] for key in theirs} == {f"{theirs[0]}{salt}"}
+
+
+def test_the_title_follows_the_writer_that_the_source_pack_names(dep):  # noqa: F811
+    """id나 새 팩 id가 도구의 이름과 같으면 참조를 바꾼 뒤의 ``source``로는 가릴 수 없다."""
+    _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, text=TEXT, nodes=[_node("pack_create")])
+    _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="open", title="자료")
+    [title] = [props["title"] for key, props in _rows(dep, "open")[0].items() if OWN.fullmatch(key)]
+    assert title == "자료"
+    _sent(dep, "pack_create", pack_id="pack_ingest", title=TITLE)
+    _sent(dep, "pack_ingest", pack_id="pack_ingest", text=TEXT, title="내 글")
+    _sent(dep, "pack_fork", pack_id="pack_ingest", new_pack_id="pack_create", title="자료")
+    assert {props["title"] for props in _rows(dep, "pack_create")[0].values()} == {"내 글"}
+
+
+@pytest.mark.parametrize("beside", [False, True])
+def test_two_texts_do_not_get_one_name(dep, beside):  # noqa: F811
+    """원본에 새 팩 id로 시작하는 같은 지문의 id가 있다. ``beside``이면 거부된 노드의 id라 파생 본문만 있다."""
+    made = _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, text=TEXT)["evidence_node"]
+    theirs = made.replace(SOURCE, "open")
+    refused = [{**_node(theirs), "space": "evidence", "node_type": "NoSuchType"}] if beside else []
+    dep.mcp("pack_ingest", pack_id=SOURCE, nodes=refused, text="다른 글", source_id=theirs)
+    assert set(_rows(dep, SOURCE)[0]) == {made, f"{theirs}#text" if beside else theirs}
+    out = _fork(dep, SOURCE, "open")
+    assert out["error"].endswith("choose a different new_pack_id"), out
+    assert dep.rows("SELECT COUNT(*) FROM packs WHERE forked_from IS NOT NULL")[0][0] == 0
+    _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="open2")
+    assert len(_rows(dep, "open2")[0]) == 2
+
+
+@pytest.mark.parametrize("first", ["text", "version"])
+def test_a_text_with_versions_keeps_its_name_with_the_texts_beside_it(tmp_path, monkeypatch, first):
+    """판본의 행은 원본의 이름을 지닌다. 파생 본문의 이름만 바꾸면 둘이 짝을 잃는다."""
+    dep = Deployment(tmp_path / "store", monkeypatch, "single")  # noqa: F811
+    try:
+        made = _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, text=TEXT)["evidence_node"]
+        item = law_item(made, body="고친 글")
+        item["target"] = {"logical_id": made, "space": "evidence", "node_type": "TextUnit"}
+        item["content"].update(node_type="TextUnit", properties={"title": "개정본"})
+        steps = [lambda: dep.mcp("pack_ingest", pack_id=SOURCE, text="이어진 글", source_id=made),
+                 lambda: dep.mcp("ontology_record_versions", batch=batch(item, pack=SOURCE))]
+        for step in steps if first == "text" else reversed(steps):
+            assert "error" not in step()
+        _sent(dep, "pack_ingest", pack_id=SOURCE, text="판본이 없는 글")
+        _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="open", title="자료")
+        nodes, _sources, _vectors = _rows(dep, "open")
+        [beside] = [key for key in nodes if "#text" in key]
+        source = nodes[beside]["source_id"]
+        assert source in nodes and beside == derive_text_id(source) and source.startswith(f"{made}~")
+        assert len([key for key in nodes if OWN.fullmatch(key)]) == 1
+        again = _sent(dep, "pack_ingest", pack_id="open", text="이어진 글", source_id=source)
+        assert again["evidence_node"] == beside and set(_rows(dep, "open")[0]) == set(nodes)
+    finally:
+        dep.close()
 
 
 def test_the_references_of_a_made_id_follow_it(dep):  # noqa: F811
@@ -177,6 +231,23 @@ def test_the_length_of_the_new_id(dep):  # noqa: F811
     assert dep.rows("SELECT COUNT(*) FROM packs WHERE forked_from IS NOT NULL")[0][0] == 0
     assert _fork(dep, SOURCE, "a" * longest)["status"] == "ok"
     assert max(map(len, _rows(dep, "a" * longest)[0])) == NODE_ID_COLUMN_LIMIT
+    # 다시 포크하면 앞의 팩 id가 바뀌므로 지금의 id에 접미사를 더한 길이로 재지 않는다.
+    shorter = longest - len("~" + SALT)
+    assert "choose a shorter new_pack_id" in _fork(dep, "a" * longest, "b" * (shorter + 1))["error"]
+    assert _fork(dep, "a" * longest, "b" * shorter)["status"] == "ok"
+    assert max(map(len, _rows(dep, "b" * shorter)[0])) == NODE_ID_COLUMN_LIMIT
+
+
+def test_an_id_without_a_node_has_no_limit(dep):  # noqa: F811
+    """긴 id의 원문은 노드를 만들지 않는다. 그 id에도 원본의 이름이 남지 않는다."""
+    long_pack = "s" * 235
+    _sent(dep, "pack_create", pack_id=long_pack, title=TITLE, text=TEXT, text_as_node=False)
+    assert _rows(dep, long_pack)[0] == {}
+    _sent(dep, "pack_fork", pack_id=long_pack, new_pack_id="open", title="자료")
+    [(key, meta)] = _rows(dep, "open")[1].items()
+    assert OWN.fullmatch(key) and meta["title"] == "자료"
+    out = _sent(dep, "pack_fork", pack_id=long_pack)
+    assert max(map(len, _rows(dep, out["pack_id"])[1])) > NODE_ID_COLUMN_LIMIT
 
 
 @pytest.mark.parametrize("layout", ["single", "five"])
@@ -194,16 +265,9 @@ def test_the_audit_accepts_the_vector_of_a_copy(tmp_path, monkeypatch, layout):
 
 def test_the_shape_of_a_made_id():
     made = own_text_id("p", "0123456789abcdef")
-    assert made == "p:doc:0123456789ab" and is_own_text_id(made, "p") and is_own_text_id(f"{derive_text_id(made)}~{SALT}", "p")
-    assert not any(is_own_text_id(key, "p") for key in ("p:doc:x", f"{made}0", f"q{made}", f"{made}~x", made.upper()))
-
-
-def test_a_source_that_the_mapping_has_is_not_made_again():
-    """판본의 논리 대상은 이 꼴이어도 판본의 대응표대로 옛 이름을 지닌다."""
-    source = f"p:doc:{SALT}"
-    props = {"source_id": f"{source}~{SALT}"}
-    remap_text_source(f"{source}#text", f"open:doc:{SALT}#text~{SALT}", source, props, {source: f"{source}~{SALT}"})
-    assert props == {"source_id": f"{source}~{SALT}"}
+    assert made == "p:doc:0123456789ab" and own_text_root(made, "p") == own_text_root(f"{made}#text#text", "p") == made[1:]
+    assert own_text_root(f"{derive_text_id(made)}~{SALT}", "p") == f"{made[1:]}~{SALT}"
+    assert not any(own_text_root(key, "p") for key in ("p:doc:x", f"{made}0", f"q{made}", f"{made}~x", made.upper()))
 
 
 @pytest.mark.parametrize("tail", ["", "#text", "#text-0123456789abcdef", "#text#text"])
@@ -214,7 +278,10 @@ def test_only_the_same_made_id_is_the_same_text(tail):
         return text_differs(node_id, _node_text({"node_id": text_id, "node_type": "TextUnit", "properties": {"text": TEXT}}), None)
 
     assert not differs(copy, made) and not differs(f"{copy}~{SALT}", f"{made}~{SALT}") and not differs(copy, copy)
-    assert not text_differs(copy, _node_text({"node_id": made}), None)
-    others = (made.replace("9ab", "9ac"), f"{made}#text", made.replace("my-old_pack", ""), f"{'a' * 300}{made}", "my-old_pack")
+    others = (made.replace("9ab", "9ac"), f"{made}#text", made.replace("my-old_pack", ""), f"{'a' * 300}{made}", "my-old_pack",
+              f"x:doc:{SALT[::-1]}")
     assert all(differs(copy, other) for other in others)
+    mention = {"node_id": "other", "node_type": "TextUnit", "properties": {"text": f"{made} 참조"}}
+    assert text_differs(copy, _node_text(mention), None)  # 다른 노드의 본문이 원본의 id를 말한다.
+    assert text_differs(copy, _node_text({**mention, "node_id": f"q:doc:{SALT[::-1]}", "properties": {"text": f"{made} TextUnit"}}), None)
     assert differs(copy.partition("~")[0], made)  # 포크하지 않은 노드다.

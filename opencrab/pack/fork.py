@@ -92,6 +92,7 @@ from opencrab.pack.fork_remap import (
     build_mapping,
     leftover_ids,
     new_salt,
+    own_text_root,
     remap_evidence_ids,
     remap_id,
     remap_props,
@@ -986,6 +987,13 @@ def _fork_pack_inner(
     surviving_node_ids: set[str] = set()
     src_anchor_seen = 0
     seen_node_types: dict[str, str] = {}
+    # #1232: a copied version target keeps the shape of its old id, and so do the texts beside it.
+    kept_roots = {None, *(own_text_root(old, src_pack_id) for old in (vcol.targets if vcol is not None else ()))}
+
+    def made_by_tool(content_id: str) -> bool:
+        """Did a tool make this id from the id of the source pack?"""
+        return own_text_root(content_id, src_pack_id) not in kept_roots
+
     for record in nodes:
         node_id = _node_id(record)
         if node_id is None:
@@ -1071,8 +1079,9 @@ def _fork_pack_inner(
         # precomputed threshold so a change to the remap shape moves this
         # boundary with it. Checked only for nodes that already survived
         # Tier 1 -- one dropped for grammar or an alias conflict is not
-        # copied, so its length cannot overflow anything.
-        remapped_len = len(remap_id(node_id, salt))
+        # copied, so its length cannot overflow anything. The new id of a text
+        # that a tool named depends on the new pack id: step 10 measures it.
+        remapped_len = 0 if made_by_tool(node_id) else len(remap_id(node_id, salt))
         if remapped_len > _PACK_ID_COLUMN_LIMIT:
             raise _declared_limit_reject(
                 f"node {node_id!r} is {len(node_id)} characters and the fork "
@@ -1714,10 +1723,8 @@ def _fork_pack_inner(
         dst_anchor = anchor_node_id(dst)
         mapping[src_anchor] = dst_anchor
         # #1232: an id that a tool made from the pack id gets the id of the copy, which is known only now.
-        own_texts = set(rename_own_texts(
-            mapping, (surviving_node_ids | surviving_source_ids_set) - version_ids,
-            salt=salt, src_pack=src_pack_id, dst_pack=dst,
-        ))
+        own_texts = {*filter(made_by_tool, surviving_node_ids | surviving_source_ids_set)}
+        taken = rename_own_texts(mapping, own_texts, salt=salt, src_pack=src_pack_id, dst_pack=dst)
 
         # step 10 (cont'd, #844): the row under `dst` must still be this reservation. A row that
         # another actor made under the same pack_id has another incarnation, and the compensation
@@ -1731,6 +1738,11 @@ def _fork_pack_inner(
         if vcol is not None and incarnation is None and reservation is None:
             raise _compensate_reservation("version fork needs the single SQLite pack incarnation")
 
+        if taken is not None:
+            raise _compensate_reservation(
+                f"the source pack has the id {taken!r}, and with the pack id {dst!r} a copied text would get the same "
+                "one; choose a different new_pack_id"
+            )
         if too_long := [mapping[old] for old in own_texts & surviving_node_ids if len(mapping[old]) > _PACK_ID_COLUMN_LIMIT]:
             raise _compensate_reservation(
                 f"the pack id {dst!r} would make the node id {too_long[0]!r} longer than "
@@ -2040,9 +2052,9 @@ def _fork_pack_inner(
                 except Exception:  # noqa: BLE001 -- the next query rebuilds the cache.
                     pass
 
-        def title_text(old_id: str, props: dict[str, Any]) -> None:
+        def title_text(old_id: str, old_props: dict[str, Any], props: dict[str, Any]) -> None:
             """``pack_create`` gave its text the title of the pack. The copy gets the title of the copy (#1232)."""
-            if old_id in own_texts and props.get("source") == "pack_create" and "title" in props:
+            if old_id in own_texts and old_props.get("source") == "pack_create" and "title" in props:
                 props["title"] = fork_title
 
         # step 14: nodes.
@@ -2051,10 +2063,10 @@ def _fork_pack_inner(
             new_id = mapping[old_id]
             props = remap_props(record["props"], mapping, src_pack=src_pack_id, dst_pack=dst)
             props["id"] = new_id
-            title_text(old_id, props)
+            title_text(old_id, record["props"], props)
             node_type = seen_node_types[old_id]
             if node_type == "TextUnit":
-                remap_text_source(old_id, new_id, record["props"].get("source_id"), props, mapping)
+                remap_text_source(old_id, new_id, record["props"].get("source_id"), props)
             receipt = builder.add_node(
                 space=props.get("space"), node_type=node_type, node_id=new_id,
                 properties=props, pack_id=dst, origin="server", fork_copy=True,
@@ -2108,7 +2120,7 @@ def _fork_pack_inner(
                 meta = remap_props(
                     record.get("metadata") or {}, mapping, src_pack=src_pack_id, dst_pack=dst,
                 )
-                title_text(old_id, meta)
+                title_text(old_id, record.get("metadata") or {}, meta)
                 text, source_state, state_failure = source_prepared[old_id]
                 if source_state is None:
                     tier2_failure = f"source {old_id!r} -> {new_id!r} {state_failure}"
@@ -2142,7 +2154,7 @@ def _fork_pack_inner(
                     rec.get("metadata") or {}, mapping,
                     src_pack=src_pack_id, dst_pack=dst, owner_id=owner_id,
                 )
-                title_text(rec["id"], meta)
+                title_text(rec["id"], rec.get("metadata") or {}, meta)
                 new_rec = dict(rec)
                 new_rec["id"] = new_id
                 new_rec["metadata"] = meta
