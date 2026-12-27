@@ -88,13 +88,10 @@ def bm25_idf(n: int, df: int) -> float:
     return math.log((n - df + 0.5) / (df + 0.5) + 1)
 
 
-def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> set[str]:
-    """The terms of ``df`` that say a rare name of ``question`` (#1218).
+def _said_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> dict[str, list[str]]:
+    """The terms with a document in ``df`` that say each name of ``question``: the name and its joined forms.
 
-    ``df`` counts the documents of the requested packs. The counts of a name and its joined
-    forms add up, so a document with two of them counts twice and a name in ``RARE_NAME_DOCS``
-    documents or fewer can stay without the mark, but a name in more never gets it. The
-    fragments of a word say nothing here, because a similar word has them too.
+    The fragments of a word say nothing here, because a similar word has them too.
     """
     said: dict[str, list[str]] = {name: [] for name in question_names(question)}
     for term, count in df.items():
@@ -103,7 +100,23 @@ def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> 
         name = term if term in said else form.name if form is not None and form.joined else ""
         if count > 0 and name in said:
             said[name].append(term)
-    return {term for terms in said.values() if sum(df[t] for t in terms) <= RARE_NAME_DOCS for term in terms}
+    return said
+
+
+def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> set[str]:
+    """The terms of ``df`` that say a rare name of ``question`` (#1218).
+
+    ``df`` counts the documents of the requested packs. The counts of a name and its joined
+    forms add up, so a document with two of them counts twice and a name in ``RARE_NAME_DOCS``
+    documents or fewer can stay without the mark, but a name in more never gets it.
+    """
+    said = _said_names(question, df, forms).values()
+    return {term for terms in said if sum(df[t] for t in terms) <= RARE_NAME_DOCS for term in terms}
+
+
+def absent_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> frozenset[str]:
+    """The names of ``question`` that no document of the requested packs holds (#1302). ``df`` is as in ``rare_names``."""
+    return frozenset(name for name, terms in _said_names(question, df, forms).items() if not terms)
 
 
 def query_idf(n: int, df: dict[str, int], forms: dict[str, Form]) -> dict[str, float]:

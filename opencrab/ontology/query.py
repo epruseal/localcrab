@@ -726,6 +726,7 @@ class _Found:
     most: int | None = None                                   # the rerank cap
     tops: list[str] = field(default_factory=list)             # the lexical top hits that the window keeps (#1218)
     leg_tops: list[str] = field(default_factory=list)         # the ranked first hits of the lexical legs, for the fusion line
+    absent_names: frozenset[str] = frozenset()                # the names of the question that both lexical legs counted in no document (#1302)
 
 
 def _held(item: dict[str, Any]) -> list[dict[str, Any]]:
@@ -795,7 +796,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
     only_own = [f"{_IN_PREFERRED_PACK}{w}" for w in own.warnings if w not in whole.warnings]
     out = _Found([], [w for w in [*whole.warnings, *only_own] if "fusion: " not in w],
                  arrivals={node_id: _join_arrivals(whole.arrivals.get(node_id, []), own.arrivals.get(node_id, []))
-                           for node_id in {**whole.arrivals, **own.arrivals}}, most=whole.most)
+                           for node_id in {**whole.arrivals, **own.arrivals}}, most=whole.most, absent_names=whole.absent_names)
     fold = _Fold()
     seen: set[str] = set()
     shown: dict[str, int] = {}  # The place that the node represents.
@@ -926,9 +927,9 @@ def _without_fork_sources(question: str, hits: list[dict[str, Any]]) -> list[dic
     """BM25 hits without the anchors of old forks that match only by the name of the source pack (#1171).
 
     The index still has the text of such an anchor as it was written. An anchor that also
-    matches another word stays, without the name. The document counts stay (#1305).
+    matches another word stays, without the name. What the search counted stays (#1302, #1305).
     """
-    kept = WordHits((), _word_counts(hits))
+    kept = WordHits((), _word_counts(hits), getattr(hits, "absent_names", None))
     terms, _forms = query_terms(question)  # As the index searches.
     for hit in hits:
         shown = without_fork_source(hit.get("properties") or {})
@@ -1624,8 +1625,8 @@ class HybridQuery:
         본문 접기". A later step can reorder the results to keep some BM25
         and FTS hits in the returned results. That step can also add a
         ``fusion:`` warning. The rules are in docs/ARCHITECTURE.md, "결합
-        결과의 레그 상위". A ``question:`` warning names the article numbers of
-        the question that no result has (#664).
+        결과의 레그 상위". A ``question:`` warning names the article numbers (#664)
+        and the names like "QX1400R" (#1302) of the question that no result has.
 
         ``version`` (#810 HS1) is the ``VersionScope`` that the entry resolved
         once for this call, or None outside a version store. Every leg gets the
@@ -1775,6 +1776,9 @@ class HybridQuery:
             except LegFailedError as exc:
                 word_warnings.append(exc.warning)
                 failed += 1
+        # #1302: a leg that did not run, or that cannot tell, gives None.
+        counted = [getattr(hits, "absent_names", None) for hits in (bm25_hits, fts_hits)]
+        absent = frozenset() if None in counted else counted[0] & counted[1]
 
         # --- Stage 2: Vector similarity search ---
         # #709: the store asks for the vector of the question in this thread, and a vector that
@@ -1947,7 +1951,7 @@ class HybridQuery:
             if limit > rerank_cap and len(merged) >= rerank_cap:
                 warnings.append(f"limit: a query with reranking returns at most {rerank_cap} results; more can match")
             merged = merged[:rerank_cap]
-        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap, place_ids, leg_tops)
+        return _Found(merged, warnings, parts_by_node, arrivals_by_node, rerank_cap, place_ids, leg_tops, absent)
 
     def _shown(
         self,
@@ -2122,11 +2126,17 @@ class HybridQuery:
             warnings.append(_LOW_RELEVANCE)
         # A result without a text can hide a number, for example when the graph gave no answer.
         if self._reference_warning and limit >= _article_refs.MIN_WINDOW and results and all(r.text for r in results):
-            stored = self._stored_texts(
-                merged, results, parts_by_node, read_shown,
-                lambda node_id: _proven_source(source_rows, node_id, proof_packs),
-            )
-            if absent := _article_refs.missing(question, stored):
+            def stored(items: list[dict[str, Any]], shown: list[QueryResult]) -> Iterator[str]:
+                return self._stored_texts(
+                    items, shown, parts_by_node, read_shown,
+                    lambda node_id: _proven_source(source_rows, node_id, proof_packs),
+                )
+
+            absent = _article_refs.missing(
+                question, stored(merged, results), _article_refs.model_names(question, found.absent_names))
+            absent += _article_refs.of_other_laws(
+                question, (stored([item], [result]) for item, result in zip(merged, results)))
+            if absent:
                 named, more = ", ".join(absent[:_REFERENCES_NAMED]), len(absent) - _REFERENCES_NAMED
                 warnings.append(_REFERENCE_MISSING.format(f"{named} and {more} more" if more > 0 else named))
         return QueryOutcome(results=results, warnings=warnings)
@@ -2674,7 +2684,7 @@ class HybridQuery:
         except Exception as exc:
             logger.warning("FTS keyword search error: %s", exc)
             raise LegFailedError(_leg_failure.FTS_FAILED) from None
-        out: list[dict[str, Any]] = []
+        out = WordHits(absent_names=getattr(hits, "absent_names", None))
         for h in hits:
             out.append({
                 "source": "keyword",
