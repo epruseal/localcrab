@@ -133,6 +133,7 @@ from opencrab.stores._sql_dialect import SQLITE, SqlDialect, json_valid_expr
 from opencrab.stores._vector_base import InvalidEmbeddingError, slot_owner
 from opencrab.stores.sqlite_vec_store import pack_rows_from
 from opencrab.versions.owned import is_reserved as is_reserved_id
+from opencrab.versions.owned import version_owned_now
 
 # 로거 이름은 `__name__` 이다. 이관 전에는 호출자 스크립트 파일명으로 고정돼 있었는데
 # 그 이름에 의존하는 곳은 정의 자신뿐이었다(전수 grep 1건).
@@ -2953,20 +2954,6 @@ def _merge_owned(*parts: dict[str, set] | None) -> dict[str, set]:
         for key, ids in (part or {}).items():
             merged.setdefault(key, set()).update(ids)
     return merged
-
-
-def _version_owned_now(graph, ids: set[str]) -> set[str]:
-    """`ids` 가운데 지금 판본 소유인 id(논리 대상, 개정본, 원문). 판본 표가 없으면 빈 집합이다."""
-    from opencrab.versions import pg_delete
-    from opencrab.versions.owned import owned_node_ids, owned_source_ids
-
-    if pg_delete.applies(graph):
-        return pg_delete.owned_now(graph, ids)
-    shared = getattr(graph, "shared_file", None)
-    if shared is None or not ids:
-        return set()
-    conn = shared.connection()
-    return owned_node_ids(conn, ids) | owned_source_ids(conn, ids)
 
 
 def _require_bound_principal():
@@ -6183,7 +6170,7 @@ def incremental_finalize(
     # 재판정 시점에 판본 소유인 id(#808 계약 10.2절). 스냅숏 뒤 판본 쓰기가 기존 노드를 논리 대상으로
     # 등록한 경우를 잡는다. 노드와 doc 축 후보는 사유 `version_owned`로 보호하고, 청크 후보와
     # 벡터 고아는 남는 id에 넣어 원문 삭제와 두 벡터 삭제에서 뺀다.
-    version_now = _version_owned_now(
+    version_now = version_owned_now(
         graph, node_del_candidates | doc_del_candidates | chunk_del_candidates | vec_orphan_candidates)
     for node_id in version_now & (node_del_candidates | doc_del_candidates):
         if node_id in live_nodes:

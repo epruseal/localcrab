@@ -10,6 +10,9 @@ from opencrab.pack.request_items import item_problem, text_problem
 from opencrab.pack.write_gate import BOUNDARY_REJECTED, reject_boundary_identity
 
 NOT_WRITABLE = "PACK_NOT_WRITABLE: not the pack owner"
+NO_NODE = "no node with this node_id"
+STALE_NODE = "The node changed. Please read it again and retry."
+NODE_FIELDS = {"id", "space", "node_type"}
 NO_EDGE = "no edge with these endpoints and relation"
 STALE_EDGE = "The edge changed. Please read it again and retry."
 INCONSISTENT_EDGE = (
@@ -18,6 +21,10 @@ INCONSISTENT_EDGE = (
 )
 _RESERVED = {"pack_id", LEGACY_PACK_ALIAS_KEY, "property_decode_error", *BOUNDARY_REJECTED}
 EDGE_FIELDS = {"from_id", "relation", "to_id", "from_type", "to_type", "edge_key", "edge_digest"}
+
+
+class NodeNotFoundError(ValueError):
+    """The caller cannot read this node."""
 
 
 class EdgeNotFoundError(ValueError):

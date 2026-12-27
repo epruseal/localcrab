@@ -69,6 +69,7 @@ from opencrab.ontology.query import MAX_GRAPH_DEPTH, HybridQuery, query_options
 from opencrab.pack.prepared_write import (
     WritePlan,
     plan_claim_status,
+    plan_node_update,
     plan_nodes,
     plan_source,
     prepared_write,
@@ -245,6 +246,12 @@ class ClaimStatusRequest(ApiRequest):
 
 class VisibilityRequest(ApiRequest):
     visibility: str = Field(..., min_length=1, description="One of opencrab.pack.ownership.VISIBILITIES.")
+
+
+class NodeUpdateRequest(ApiRequest):
+    node_id: str = Field(..., min_length=1)
+    set: dict[str, Any] | None = None
+    unset: list[str] | None = None
 
 
 class EdgeUpdateRequest(ApiRequest):
@@ -1427,6 +1434,46 @@ def set_claim_status(
     if not landed:
         raise _write_not_confirmed(response)
     return response
+
+
+@app.patch("/api/nodes")
+def update_node_properties(
+    payload: NodeUpdateRequest,
+    auth: AuthContext = Depends(require_auth),
+    ctx: ApiContext = Depends(get_context),
+) -> dict[str, Any]:
+    """Change properties of a stored node. The next load of a file pack restores the file values."""
+    from opencrab.auth import principal_scope
+    from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
+
+    builder = OntologyBuilder(ctx.graph, ctx.docs, ctx.sql, vec=ctx.vector)
+
+    def plan() -> WritePlan:
+        return plan_node_update(
+            builder, vector=ctx.vector, sql=ctx.sql, node_id=payload.node_id, set=payload.set, unset=payload.unset)
+
+    try:
+        with principal_scope(auth.principal), prepared_write("rest: update_node_properties", plan, write_lock):
+            response = builder.update_node_properties(payload.node_id, payload.set, payload.unset)
+            landed = not graph_write_failed(response["stores"])
+            if landed:
+                ctx.hybrid.invalidate_bm25_cache()
+                _meter_call(ctx, auth, "/api/nodes", in_write_lock=True)
+    except (property_patch.NodeNotFoundError, PackNotFoundError):
+        raise HTTPException(status_code=404, detail=property_patch.NO_NODE) from None
+    except PackForbiddenError:
+        raise HTTPException(status_code=403, detail=property_patch.NOT_WRITABLE) from None
+    except NodeIdentityConflict:
+        raise HTTPException(status_code=409, detail=property_patch.STALE_NODE) from None
+    except IdentityUnverifiableError as exc:
+        raise _write_raised("update_node_properties", exc) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=client_error_text("update_node_properties", exc)) from exc
+    except Exception as exc:
+        raise _write_raised("update_node_properties", exc) from None
+    if not landed:
+        raise _write_not_confirmed(response)
+    return _with_stored_rows(response)
 
 
 @app.patch("/api/edges")

@@ -30,6 +30,7 @@ from opencrab.common.graph_identity import (
     GraphWriteUnavailable,
     NodeIdentityConflict,
     canonical_edge_digest,
+    canonical_node_digest,
     normalize_edge_properties,
     prepare_node,
 )
@@ -37,17 +38,18 @@ from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, canonicalize_pack_a
 from opencrab.common.timefmt import now_iso
 from opencrab.grammar import causal
 from opencrab.grammar.manifest import node_space
-from opencrab.grammar.validator import validate_edge, validate_node
+from opencrab.grammar.validator import property_refusal, validate_edge, validate_node
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.ontology import claim_status, property_patch
 from opencrab.pack.ownership import in_open_unit, record_pack_write
-from opencrab.pack.request_items import text_problem
+from opencrab.pack.request_items import item_problem, text_problem
 from opencrab.pack.write_gate import (
     CONFLICT_FOREIGN,
     CONFLICT_UNVERIFIABLE,
     EDGE_STAMPED,
     NODE_STAMPED,
+    IdentityUnverifiableError,
     authorize,
     authorize_create_load,
     authorize_fork_copy,
@@ -69,7 +71,7 @@ from opencrab.stores._single_file import (
     refused_field,
 )
 from opencrab.stores.sql_store import SQLStore, shared_write_unit
-from opencrab.versions.owned import is_reserved, reject_reserved
+from opencrab.versions.owned import is_reserved, reject_reserved, version_owned_now
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +145,13 @@ def _edge_receipt(from_space: str, from_id: str, relation: str, to_space: str, t
     }
 
 
+def _unavailable_node_stores() -> dict[str, str]:
+    return {
+        "graph": "unavailable", "docs": "skipped (graph unavailable)", "sql": REGISTRY_NOT_WRITTEN,
+        "vector": "skipped (graph unavailable)", "audit": "skipped (graph unavailable)",
+    }
+
+
 def _unavailable_edge_stores() -> dict[str, str]:
     return {"graph": "unavailable", "docs": "skipped (graph unavailable)", "sql": REGISTRY_NOT_WRITTEN}
 
@@ -167,6 +176,7 @@ def validate_node_input(
     principal: Any,
     pack_id: str,
     origin: str,
+    patch: bool = False,
 ) -> dict[str, Any]:
     """The checks of ``add_node`` that read no store, and the stamped properties (#661).
 
@@ -189,13 +199,23 @@ def validate_node_input(
     # `pack_id` with different values. This is the funnel every graph/doc/vector
     # node write reaches (MCP, REST, pack ingest, pack loader), so the check
     # belongs here rather than in each entry point.
-    canonicalize_pack_alias(props)
+    # Only an unchanged patch can still carry a stored alias.
+    if not patch:
+        canonicalize_pack_alias(props)
 
     # Grammar validation FIRST -- before any probe. `node_type` is
     # caller-controlled on the REST /api/nodes and MCP ontology_add_node
     # paths, so no store may see a value the whitelist did not accept.
     # Validation is pure and cheap; it belongs in front.
-    validate_node(space, node_type, props).raise_node_grammar_error()
+    check = validate_node(space, node_type, props)
+    if patch and not check.valid:
+        # The full grammar error can quote a stored value that the caller did not send.
+        if check.reason and check.reason[0] == "property":
+            if check.reason[2] == "required":
+                raise ValueError(f"Required field '{check.reason[1]}' is missing.")
+            raise ValueError(property_refusal(check.reason))
+        raise ValueError("The stored node type or space is invalid. Check the installed schemas.")
+    check.raise_node_grammar_error()
     return props
 
 
@@ -258,22 +278,38 @@ def node_write_conflict(
 
 
 @dataclass(frozen=True)
-class ClaimStatusChange:
-    """A checked change of the status of one stored claim (#1090)."""
+class StoredNode:
+    """The properties to write and the digest of the original graph row."""
 
     node_id: str
-    before: str
-    after: str
+    node_type: str
     space: str
     pack_id: str
     properties: dict[str, Any]
     digest: str
 
     def text(self) -> str:
-        """The text that the write embeds."""
         from opencrab.ontology.bm25 import _node_text
 
-        return _node_text({"node_id": self.node_id, "node_type": claim_status.CLAIM, "properties": self.properties})
+        return _node_text({"node_id": self.node_id, "node_type": self.node_type, "properties": self.properties})
+
+
+@dataclass(frozen=True)
+class ClaimStatusChange(StoredNode):
+    before: str
+    after: str
+
+
+@dataclass(frozen=True)
+class NodePropertyChange(StoredNode):
+    changed: dict[str, Any]
+    source: bool
+
+
+def _missed_node_store(stores: dict[str, Any]) -> bool:
+    """An unavailable store also needs a retry."""
+    return bool(store_write_failures(stores)) or not store_write_succeeded(stores, "docs") or (
+        stores.get("vector") != VECTOR_OF_SOURCE and not store_write_succeeded(stores, "vector"))
 
 
 class OntologyBuilder:
@@ -325,6 +361,7 @@ class OntologyBuilder:
         _row_audit: bool = True,
         _audit_details: dict[str, Any] | None = None,
         _vector_hold: str | None = None,
+        _patch: bool = False,
     ) -> dict[str, Any]:
         """
         Add a node in all stores.
@@ -544,7 +581,7 @@ class OntologyBuilder:
         reject_reserved(node_id)
         props = validate_node_input(
             properties, space=space, node_type=node_type,
-            principal=principal, pack_id=pack_id, origin=origin,
+            principal=principal, pack_id=pack_id, origin=origin, patch=_patch,
         )
         if origin == "client":
             refuse_absent_promoted(self._graph, node_type, node_id, props, pack_id)
@@ -559,6 +596,8 @@ class OntologyBuilder:
             space=space, node_type=node_type, node_id=node_id, pack_id=pack_id,
         )
         if reason:
+            if _patch and reason == CONFLICT_FOREIGN and self._graph.get_node_digest(node_id) != _expected_current_digest:
+                raise NodeIdentityConflict(property_patch.STALE_NODE)
             raise identity_rejection("node", node_id, reason)
 
         embeds = write_vector and not _atomic_inner and self._vec is not None and self._vec.available
@@ -569,7 +608,8 @@ class OntologyBuilder:
         from opencrab.ontology.bm25 import _node_text
 
         text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
-        if _vector_hold is None and embeds and text.strip():
+        # A patch already checked the source under the write lock, including for empty text.
+        if not _patch and _vector_hold is None and embeds and text.strip():
             _vector_hold = vector_hold(self._docs, node_id, pack_id)
         if _vector_hold:
             write_vector = embeds = False
@@ -622,7 +662,7 @@ class OntologyBuilder:
                     output = self.add_node(
                         space, node_type, node_id, properties, pack_id=pack_id, origin=origin,
                         pack_anchor=pack_anchor, fork_copy=fork_copy, create_load=create_load,
-                        write_vector=write_vector, _vector_hold=_vector_hold,
+                        write_vector=write_vector, _vector_hold=_vector_hold, _patch=_patch,
                         _allow_ready_anchor=_allow_ready_anchor,
                         _expected_current_digest=_expected_current_digest,
                         _atomic_inner=True, _precomputed_vector=prepared,
@@ -661,7 +701,7 @@ class OntologyBuilder:
         with embedded_first(self._vec if embeds else None, [text]):
             return self._write_node_legs(
                 principal, space, node_type, node_id, props, text, pack_id=pack_id, pack_row=pack_row,
-                pack_anchor=pack_anchor, write_vector=write_vector, _vector_hold=_vector_hold,
+                pack_anchor=pack_anchor, write_vector=write_vector, _vector_hold=_vector_hold, _patch=_patch,
                 _expected_current_digest=_expected_current_digest, _atomic_inner=_atomic_inner,
                 _precomputed_vector=_precomputed_vector, _loader_write=_loader_write, _row_audit=_row_audit,
                 _audit_details=_audit_details,
@@ -681,6 +721,7 @@ class OntologyBuilder:
         pack_anchor: bool,
         write_vector: bool,
         _vector_hold: str | None,
+        _patch: bool,
         _expected_current_digest: str | None,
         _atomic_inner: bool,
         _precomputed_vector: Any,
@@ -709,13 +750,7 @@ class OntologyBuilder:
         # rather than raised so the #158 contract ("callers read the receipt")
         # keeps holding.
         if self._graph is None or not self._graph.available:
-            output["stores"] = {
-                "graph": "unavailable",
-                "docs": "skipped (graph unavailable)",
-                "sql": REGISTRY_NOT_WRITTEN,
-                "vector": "skipped (graph unavailable)",
-                "audit": "skipped (graph unavailable)",
-            }
+            output["stores"] = _unavailable_node_stores()
             return output
 
         # --- Graph write ---
@@ -848,6 +883,9 @@ class OntologyBuilder:
                     else:
                         self._vec.upsert_texts(texts=[text], ids=[node_id], metadatas=[meta])
                     output["stores"]["vector"] = "ok"
+                elif _patch:
+                    self._vec.delete([node_id], pack_id=pack_id)
+                    output["stores"]["vector"] = "ok (deleted)"
                 else:
                     output["stores"]["vector"] = "skipped (no text)"
             except Exception as exc:
@@ -866,45 +904,124 @@ class OntologyBuilder:
         logger.info("Node added: %s/%s (%s)", space, node_id, node_type)
         return output
 
-    def claim_status_change(self, node_id: str, status: str) -> ClaimStatusChange:
-        """Read a stored claim and check the change of its status (#1090). It writes nothing.
-
-        ``set_claim_status`` checks the evidence of a promotion, because that check needs the
-        write lock. The digest is read before the properties: when the node changes after
-        that, the write finds another digest and refuses.
-        """
+    def _stored_node(self, node_id: str, *, claim: bool = False, expected: str | None = None) -> StoredNode:
+        """Read one visible node and retain only the identity fields that the writer supplied."""
         from opencrab.auth import current_principal
         from opencrab.pack.read_scope import read_scope
 
-        claim_status.check_name(status)
         principal = current_principal()
-        # A node of a pack that the caller cannot read gives the answer of an absent node.
         row = self._graph.get_node_by_id_scoped(node_id, sorted(read_scope(self._sql, principal)))
         if row is None:
-            raise claim_status.ClaimNotFoundError("no claim with this node_id")
-        if is_reserved(node_id):
-            raise claim_status.ClaimStatusError("a recorded revision does not change")
-        if row["node_type"] != claim_status.CLAIM:
-            raise claim_status.ClaimStatusError("only a node of the type Claim has this status")
-        authorize(self._sql, principal, str(row.get("pack_id") or ""))
-        digest = self._graph.get_node_digest(node_id)
-        stored = self._graph.get_node(claim_status.CLAIM, node_id)
-        if stored is None or not digest:
-            raise claim_status.ClaimStatusConflictError("the stored claim cannot be read; read it again and retry")
-        pack_id = str(stored.get("pack_id") or "")
-        before = claim_status.status_of(stored)
-        claim_status.check_change(before, status)
-        space = stored.get("space") or "claim"
-        # The graph adds the id and the space to the properties. The document has them only when the writer gave them.
-        row = self._docs.get_node_doc(space, node_id) or {}
-        given = row.get("properties") or {}
-        properties = {key: value for key, value in stored.items() if key not in ("id", "space") or key in given}
-        if before != status:
-            properties["status"] = status
-        return ClaimStatusChange(
-            node_id=node_id, before=before, after=status, space=space, pack_id=pack_id,
-            properties=properties, digest=digest,
+            if expected is not None:
+                raise NodeIdentityConflict(property_patch.STALE_NODE)
+            if claim:
+                raise claim_status.ClaimNotFoundError("no claim with this node_id")
+            raise property_patch.NodeNotFoundError(property_patch.NO_NODE)
+        if row.get("property_decode_error"):
+            raise ValueError("cannot change unreadable node properties")
+        node_type = row["node_type"]
+        if claim:
+            if is_reserved(node_id):
+                raise claim_status.ClaimStatusError("a recorded revision does not change")
+            if node_type != claim_status.CLAIM:
+                raise claim_status.ClaimStatusError("only a node of the type Claim has this status")
+        pack_id = str(row.get("pack_id") or "")
+        scoped = {k: v for k, v in row.items() if k != "node_type"}
+        digest = canonical_node_digest(node_type, row.get("space"), scoped)
+        if expected is not None and digest != expected:
+            raise NodeIdentityConflict(property_patch.STALE_NODE)
+        authorize(self._sql, principal, pack_id)
+        if digest != self._graph.get_node_digest(node_id):
+            raise NodeIdentityConflict(property_patch.STALE_NODE)
+        space = node_space(scoped.get("space"), node_type)
+        if not space:
+            raise ValueError("cannot determine the stored node space")
+        if self._docs is None or not self._docs.available:
+            raise IdentityUnverifiableError("Cannot verify the stored node document or source.")
+        doc = self._docs.get_node_doc(space, node_id) or {}
+        if doc.get("property_decode_error"):
+            raise ValueError("cannot change unreadable node properties")
+        given = doc.get("properties") or {}
+        properties = {key: value for key, value in scoped.items() if key not in ("id", "space") or key in given}
+        return StoredNode(node_id, node_type, space, pack_id, properties, digest)
+
+    def node_property_change(
+        self, node_id: str, values: dict[str, Any] | None, remove: list[str] | None, *, expected: str | None = None,
+    ) -> NodePropertyChange:
+        """Check the complete result before preparing the embedding and again under the write lock."""
+        from opencrab.auth import current_principal
+        from opencrab.pack.ownership import anchor_node_id, same_pack_source
+        from opencrab.pack.source_writer import SOURCE_NODE_FIELDS
+
+        values = {} if values is None else values
+        remove = [] if remove is None else remove
+        property_patch.check_patch(values, remove, property_patch.NODE_FIELDS)
+        if text_problem(node_id) or not node_id:
+            raise ValueError("node_id must be a nonempty string")
+        if self._graph is None or not self._graph.available:
+            raise GraphWriteUnavailable("node update requires the graph store")
+        node = self._stored_node(node_id, expected=expected)
+        reject_reserved(node_id)
+        if node_id == anchor_node_id(node.pack_id):
+            raise ValueError("The pack registry controls the name and description of the anchor node.")
+        if version_owned_now(self._graph, {node_id}):
+            raise ValueError("A version owns this node. Use ontology_record_versions.")
+        names = values.keys() | set(remove)
+        if node.node_type == claim_status.CLAIM and "status" in names:
+            raise ValueError("Use ontology_set_claim_status to change the status of a Claim.")
+        try:
+            source = same_pack_source(self._docs, node_id, node.pack_id)
+        except Exception as exc:
+            raise IdentityUnverifiableError("Cannot verify the source of the stored node.") from exc
+        if source and names & SOURCE_NODE_FIELDS:
+            raise ValueError("The source controls these properties. Send the source again with pack_ingest.")
+        item = {"node_id": node_id, "node_type": node.node_type, "space": node.space}
+        props, changed = property_patch.apply_patch("node", item, node.properties, values, remove)
+        if changed and LEGACY_PACK_ALIAS_KEY in props:
+            changed[LEGACY_PACK_ALIAS_KEY] = props.pop(LEGACY_PACK_ALIAS_KEY)
+        if problem := item_problem("node", {**item, "properties": props}):
+            raise ValueError(problem)
+        props = validate_node_input(
+            props, space=node.space, node_type=node.node_type, principal=current_principal(),
+            pack_id=node.pack_id, origin="server", patch=True,
         )
+        return NodePropertyChange(node_id, node.node_type, node.space, node.pack_id, props, node.digest, changed, source)
+
+    def update_node_properties(
+        self, node_id: str, set: dict[str, Any] | None = None, unset: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Compare the first digest and write all stores again, even for an unchanged retry."""
+        from opencrab.pack.prepared_write import planned_node_digest
+
+        try:
+            change = self.node_property_change(node_id, set, unset, expected=planned_node_digest())
+        except GraphWriteUnavailable:
+            return {"stores": _unavailable_node_stores()}
+        receipt = self.add_node(
+            change.space, change.node_type, node_id, change.properties, pack_id=change.pack_id, origin="server",
+            _expected_current_digest=change.digest, _patch=True,
+            _vector_hold=VECTOR_OF_SOURCE if change.source else None,
+            _audit_details={"changed": sorted(change.changed)},
+        )
+        result = {key: value for key, value in receipt.items() if key not in ("properties", "node_data")}
+        if graph_write_failed(receipt["stores"]):
+            return result
+        result.update(pack_id=change.pack_id, changed=change.changed)
+        if not change.changed:
+            result["unchanged"] = True
+        if _missed_node_store(receipt["stores"]):
+            result.update(partial=True, retry="Not every store has the new properties. Send the same request again.")
+        return result
+
+    def claim_status_change(self, node_id: str, status: str) -> ClaimStatusChange:
+        """Read a stored claim. The promotion check needs the write lock."""
+        claim_status.check_name(status)
+        node = self._stored_node(node_id, claim=True)
+        before = claim_status.status_of(node.properties)
+        claim_status.check_change(before, status)
+        if before != status:
+            node.properties["status"] = status
+        return ClaimStatusChange(node_id, node.node_type, node.space, node.pack_id, node.properties, node.digest, before, status)
 
     def set_claim_status(self, node_id: str, status: str) -> dict[str, Any]:
         """Change the status of a stored claim, and nothing else of it (#1090).
@@ -925,9 +1042,7 @@ class OntologyBuilder:
         )
         stores = receipt["stores"]
         landed = not graph_write_failed(stores)
-        # An unavailable store keeps the old status too, so it counts here.
-        missed = store_write_failures(stores) or not store_write_succeeded(stores, "docs") or (
-            stores.get("vector") != VECTOR_OF_SOURCE and not store_write_succeeded(stores, "vector"))
+        missed = _missed_node_store(stores)
         return {
             "node_id": node_id, "pack_id": change.pack_id, "previous_status": change.before,
             "status": change.after if landed else change.before,

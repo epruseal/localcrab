@@ -426,7 +426,7 @@ def node_conflict(
         parts.append(f"it is stored as {_label(stored_space)}/{_label(stored_type)}")
     if names := different_properties(old, new, (old.keys() | new.keys()) - {"space"}):
         parts.append(f"these properties differ: {names}")
-    parts.append("this item was not written, because a node write does not change a stored node")
+    parts.append("this item was not written. Use ontology_update_node to change editable properties.")
     return StoredNodeDiffersError("; ".join(parts))
 
 

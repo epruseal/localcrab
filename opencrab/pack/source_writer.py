@@ -244,6 +244,10 @@ def _node_leg_skipped(source_id: str, rows: list[dict[str, Any]] | None) -> bool
     return len(source_id) > SOURCE_NODE_ID_BUDGET and rows == []
 
 
+_SOURCE_META_FIELDS = ("title", "source")
+SOURCE_NODE_FIELDS = frozenset(("text", *_SOURCE_META_FIELDS, provenance.KEY))
+
+
 def _source_node_props(text: str, meta: Mapping[str, Any], pack_id: str) -> dict[str, Any]:
     """The properties of the ``TextUnit`` node that mirrors a source.
 
@@ -251,7 +255,7 @@ def _source_node_props(text: str, meta: Mapping[str, Any], pack_id: str) -> dict
     preflight judges the same properties that the graph write receives.
     """
     node_props: dict[str, Any] = {"pack_id": pack_id, "text": text}
-    for key in ("title", "source"):
+    for key in _SOURCE_META_FIELDS:
         if meta.get(key):
             node_props[key] = meta[key]
     if origin := provenance.stored(meta):

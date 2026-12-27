@@ -8,7 +8,8 @@ MCP, REST, CLI의 쓰기 입구는 ``prepared_write``로 잠금을 잡는다. �
 4. 쓰기 함수를 부른다. 인가, 신원 확인과 저장은 전과 같이 모두 잠금 안에서 한다.
 
 계획은 추측이다. 계획이 실패하거나 빗나가도 요청을 거부하지 않는다. 빠진 글은 잠금 안에서 임베딩한다.
-그래서 계획 함수의 오류는 응답이 되지 않는다. 같은 오류를 쓰기 함수가 자기 자리에서 낸다.
+보통은 쓰기 함수가 같은 오류를 자기 자리에서 낸다. 노드 속성 변경은 첫 읽기의 지문과 거부를 보존한다.
+새 값을 읽고 변경을 다시 적용하면 그 사이의 쓰기를 덮을 수 있다(#1200).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -101,6 +103,26 @@ class WritePlan:
     max_bytes: int | None = None
 
 
+@dataclass
+class NodeUpdatePlan(WritePlan):
+    """첫 읽기의 지문이나 거부를 잠금 안까지 보존한다. 노드 변경은 새 값에 다시 적용하면 안 된다."""
+
+    digest: str | None = None
+    refusal: Exception | None = None
+
+
+_node_plan: ContextVar[NodeUpdatePlan | None] = ContextVar("node_plan", default=None)
+
+
+def planned_node_digest() -> str | None:
+    plan = _node_plan.get()
+    if plan is None:
+        return None
+    if plan.refusal is not None:
+        raise plan.refusal
+    return plan.digest
+
+
 @contextmanager
 def prepared_write(
     label: str,
@@ -128,7 +150,11 @@ def prepared_write(
         with lock(), embeddings.under_lock():
             if ready is not None:
                 ready.generation.check()
-            yield
+            token = _node_plan.set(ready if isinstance(ready, NodeUpdatePlan) else None)
+            try:
+                yield
+            finally:
+                _node_plan.reset(token)
 
 
 def writable_pack(sql: Any, principal: Any, requested: str | None) -> str | None:
@@ -216,6 +242,20 @@ def plan_nodes(
     if target is None:
         return None
     return WritePlan(vector, node_texts(graph, principal, target, nodes, docs=docs), read_generation(sql, target))
+
+
+def plan_node_update(
+    builder: Any, *, vector: Any, sql: Any, node_id: str,
+    set: dict[str, Any] | None = None, unset: list[str] | None = None,
+) -> NodeUpdatePlan:
+    """노드를 읽고 새 글을 준비한다. 첫 읽기가 실패하면 쓰기 입구가 그 오류를 알린다."""
+    try:
+        change = builder.node_property_change(node_id, set, unset)
+        text = "" if change.source else change.text()
+        return NodeUpdatePlan(vector, [[text]] if text.strip() else [], read_generation(sql, change.pack_id),
+                              digest=change.digest)
+    except Exception as exc:
+        return NodeUpdatePlan(vector, refusal=exc)
 
 
 def plan_claim_status(builder: Any, *, vector: Any, sql: Any, node_id: str, status: str) -> WritePlan:

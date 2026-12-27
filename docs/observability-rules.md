@@ -126,6 +126,10 @@ HTTP 서버의 데우기(#959)는 실행마다 INFO 한 줄을 남긴다. 끝났
 
 ## REST 감사와 사용량 기록의 경계
 
+`ontology_update_node`와 `PATCH /api/nodes`는 `node_upsert`의 `details.changed`에 바뀐 이름만 정렬해 적는다(#1200).
+이전 값은 응답에만 있다. 같은 요청으로 문서와 검색 색인을 복구하면 빈 목록을 적는다.
+그래프가 쓰기를 확인하면 사용량을 기록한다. 재현 명령은 `pytest tests/test_issue1200_update_node.py`다.
+
 `ontology_update_edge`와 `PATCH /api/edges`는 빌더의 기존 `edge_upsert` 감사 행에 `details.changed`를 더한다(#1179).
 실제 바뀐 속성 이름만 정렬해 담는다. 이전 값은 호출자의 응답에만 있다. 거부하거나 달라진 것이 없으면 감사와 사용량을 기록하지 않는다.
 저장 실패는 기존 영수증과 오류 응답 규칙을 따른다. 확인 명령은 `pytest tests/test_issue1179_update_edge.py`다.

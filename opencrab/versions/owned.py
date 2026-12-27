@@ -66,6 +66,19 @@ def owned_source_ids(conn: sqlite3.Connection, ids: Iterable[Any]) -> set[str]:
     return _subset(conn, "SELECT source_id FROM main.content_sources WHERE source_id IN ({marks})", ids)
 
 
+def version_owned_now(graph: Any, ids: set[str]) -> set[str]:
+    """`ids` 가운데 지금 판본 소유인 id(논리 대상, 개정본, 원문). 판본 표가 없으면 빈 집합이다."""
+    from opencrab.versions import pg_delete
+
+    if pg_delete.applies(graph):
+        return pg_delete.owned_now(graph, ids)
+    shared = getattr(graph, "shared_file", None)
+    if shared is None or not ids:
+        return set()
+    conn = shared.connection()
+    return owned_node_ids(conn, ids) | owned_source_ids(conn, ids)
+
+
 def owned_node_ids(conn: sqlite3.Connection, ids: Iterable[Any]) -> set[str]:
     """논리 대상 노드와 개정본 노드 id."""
     if not tables_present(conn):

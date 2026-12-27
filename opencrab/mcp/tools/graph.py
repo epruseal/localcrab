@@ -486,6 +486,80 @@ def _bill_edge(ctx: dict[str, Any], subject_id: str, relation: str) -> None:
                        "default", relation, billed.get("error"))
 
 
+def _plan_node_update(get_context: Callable[[], dict[str, Any]], **fields: Any) -> Any:
+    from opencrab.pack.prepared_write import plan_node_update
+
+    ctx = get_context()
+    return plan_node_update(ctx["builder"], vector=ctx["vector"], sql=ctx["sql"], **fields)
+
+
+@tool(
+    "ontology_update_node",
+    {
+        "description": (
+            "Change properties of an existing node in your pack. Give set or unset with disjoint names. Details: tool_search."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {"type": "string"},
+                "set": {"type": "object", "description": "Properties to add or replace."},
+                "unset": {"type": "array", "items": {"type": "string"}, "description": "Names to remove."},
+            },
+            "required": ["node_id"],
+        },
+    },
+    details=(
+        "Change one node in your pack. Give at least one name in set or unset. "
+        "changed maps each changed name to its previous value, or null for a new name. "
+        "Unlike an unchanged edge, an unchanged node still refreshes the other stores. "
+        "For partial, send the same request again. For a concurrent change, read the node again before retrying. "
+        "For packs loaded from files, the next load restores the file values. Edit the files too."
+    ),
+    argument_details={
+        "node_id": "Use a stored node in your pack. The registry controls anchors. Versions control their targets and revisions.",
+        "set": (
+            "Replace whole top-level values. Omit identity fields, pack, pack_id and server keys. "
+            "Use ontology_set_claim_status for Claim status. Send the source again with pack_ingest "
+            "for text, title, source or provenance on a source node."
+        ),
+        "unset": "Remove optional properties only. The same restrictions apply as for set. A change also removes the old pack alias.",
+    },
+    order=25,
+    access=AccessTier.WRITE,
+    writes=True,
+    plan=_plan_node_update,
+)
+def ontology_update_node(
+    node_id: str, set: dict[str, Any] | None = None, unset: list[str] | None = None,
+) -> dict[str, Any]:
+    from opencrab.auth import current_principal
+    from opencrab.mcp.tools import _get_context
+    from opencrab.ontology.builder import GRAPH_WRITE_NOT_CONFIRMED, graph_write_failed
+    from opencrab.pack.ownership import PackForbiddenError, PackNotFoundError
+
+    ctx = _get_context()
+    try:
+        result = ctx["builder"].update_node_properties(node_id, set, unset)
+        if graph_write_failed(result["stores"]):
+            return {"error": GRAPH_WRITE_NOT_CONFIRMED, **result}
+        ctx["hybrid"].invalidate_bm25_cache()
+        billed = ctx["billing"].on_node_write("default", current_principal().user_id, result["space"], result["node_type"])
+        if not billed.get("ok"):
+            logger.warning("on_node_write billing event failed to persist (node update): %s", billed.get("error"))
+        return result
+    except (property_patch.NodeNotFoundError, PackNotFoundError):
+        return {"error": property_patch.NO_NODE}
+    except PackForbiddenError:
+        return {"error": property_patch.NOT_WRITABLE}
+    except NodeIdentityConflict:
+        return {"error": property_patch.STALE_NODE}
+    except ValueError as exc:
+        return {"error": client_error_text("ontology_update_node", exc)}
+    except Exception as exc:
+        return {"error": safe_tool_error("ontology_update_node", exc)}
+
+
 @tool(
     "ontology_update_edge",
     {

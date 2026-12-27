@@ -272,6 +272,35 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 
 이미 있는 엣지를 다시 쓰는 것은 세지 않는다. 선언의 모양과 최소 개수는 [적재 계약](./pack-contract-layer.md#관계의-요구-1093)에 있다.
 
+## 노드의 속성 변경 (#1200)
+
+`ontology_update_node(node_id, set, unset)`와 REST `PATCH /api/nodes`는 같은 본문을 받는다.
+`ontology_add_node`에 같은 id로 다른 내용을 보내면 `this pack already has this node`로 거부한다.
+거부 문장의 `these properties differ`에서 이름을 확인하고, 고칠 속성만 다음처럼 보낸다.
+
+```json
+{"node_id": "valve", "set": {"name": "급수 밸브", "description": "물을 차단한다."}, "unset": ["draft_note"]}
+```
+
+- 저장된 노드 하나를 고친다. 보내지 않은 속성과 엣지는 그대로다. `set`은 최상위 값을 통째로 바꾼다.
+  `null`도 값이다. `unset`은 나열한 이름을 지운다. 이름을 하나 이상 적고 양쪽에 같은 이름을 쓰지 않는다.
+  바꾼 결과가 유형의 필수 속성 등 처음 저장할 때의 검사를 통과해야 한다.
+- `id`, `space`, `node_type`, `pack_id`, `pack`, 소유자와 작성자 정보, 해독 오류 표시는 바꿀 수 없다.
+  `Claim`의 `status`는 `ontology_set_claim_status`로 바꾼다. 다른 속성을 고칠 때는 승격 근거를 다시 검사하지 않는다.
+- 팩 등록부가 이름과 설명을 정하는 앵커, 판본의 논리 대상과 개정본은 고칠 수 없다.
+  같은 팩의 원문이 이 id를 쓰면 `text`, `title`, `source`, `provenance`는 원문에서 온다.
+  이 값은 `pack_ingest`로 원문을 다시 보낸다. 다른 속성을 바꿔도 원문의 벡터는 그대로다.
+  원문이 있는지 확인할 수 없으면 쓰지 않는다.
+- `changed`에는 실제 바뀐 이름과 이전 값이 있다. 새 이름의 이전 값은 `null`이다.
+  변경할 때 옛 별명 `pack`도 빼고 이전 값을 싣는다. 감사에는 바뀐 이름만 남긴다.
+  달라진 것이 없으면 `unchanged: true`와 `changed: {}`를 준다.
+  변경이 없는 엣지는 쓰기를 생략하지만 노드는 문서와 검색 색인을 복구할 수 있도록 다시 쓴다.
+- 단일 SQLite와 한 거래를 공유하는 PostgreSQL은 임베딩이나 저장이 실패하면 변경을 남기지 않는다.
+  다섯 파일에서 그래프만 바뀌고 문서나 벡터 쓰기가 실패하면 `partial`과 `retry`가 있다. 같은 요청을 다시 보낸다.
+- REST는 없거나 읽을 수 없는 노드에 404, 읽기만 가능한 팩에 403(`PACK_NOT_WRITABLE`), 잘못된 요청에 422를 준다.
+  읽은 뒤 다른 쓰기가 노드를 바꾸거나 지우면 409다. 노드를 다시 읽고 고칠 내용을 정한다. 그래프에 쓸 수 없으면 503이다.
+- 파일이 원본인 팩은 다음 증분 적재가 파일의 값으로 되돌린다. 변경을 유지하려면 파일도 고친다.
+
 ## 엣지의 속성 변경 (#1179)
 
 `ontology_update_edge(from_id, relation, to_id, set, unset)`와 REST `PATCH /api/edges`는 같은 인자를 받는다.

@@ -1894,7 +1894,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | 값 | 답하는 질문 | 무엇에서 나오는가 |
 |---|---|---|
 | `GET /api/usage`의 수 | 지금 저장소에 이 사용자의 것이 얼마나 있는가. 무료 등급 제한의 기준이다 | 저장된 행을 센다. `queries`만 `query` 감사 행의 수다(18절) |
-| `billing_events` | MCP 도구와 `crabharness`의 성공한 쓰기와 검색이 언제 몇 번 있었는가. 추가만 한다 | `ontology_add_node`, `ontology_set_claim_status`, `ontology_add_edge`, 속성이 바뀐 `ontology_update_edge`, `pack_ingest`, 내용이 있는 `pack_create`, `harness_promotion_apply`, `ontology_query`와 `crabharness promotion-apply`. REST와 `opencrab` 명령은 쓰지 않는다 |
+| `billing_events` | MCP 도구와 `crabharness`의 성공한 쓰기와 검색이 언제 몇 번 있었는가. 추가만 한다 | `ontology_add_node`, `ontology_update_node`, `ontology_set_claim_status`, `ontology_add_edge`, 속성이 바뀐 `ontology_update_edge`, `pack_ingest`, 내용이 있는 `pack_create`, `harness_promotion_apply`, `ontology_query`와 `crabharness promotion-apply`. REST와 `opencrab` 명령은 쓰지 않는다 |
 | `api_meter` 감사 행 | `api` 등급의 REST 호출이 언제 있었는가 | 등급이 `api`인 서버에서 성공한 요청. 저장되지 않은 쓰기와 `GET /api/nodes`, `GET /api/edges`, `GET /api/status`는 남기지 않는다. `/api/usage`의 수는 이 행을 세지 않고, `recent_activity`에는 이 행도 나온다 |
 
 - 한 값으로 다른 값을 검산하지 않는다. 같은 일을 다르게 센다. 지우고 다시 쓴 노드는 `/api/usage`에서 하나이고

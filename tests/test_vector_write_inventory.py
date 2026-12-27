@@ -17,7 +17,7 @@ from tests._vector_sink_scan import REPO, call_sites, classify_sql, fingerprint
 
 ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/mcp/http_app.py', 'mcp_delete', 'vector_method'): ('128a110318afe9aa', 'untouched: FastAPI route decorator, not a vector store'),
-    ('opencrab/ontology/builder.py', '_write_node_legs', 'vector_method'): ('f16aef13ed0b2057', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/ontology/builder.py', '_write_node_legs', 'vector_method'): ('0a88fb9dec5261ce', 'checked: 벡터를 쓰거나 지우기 전에 SQLite는 _require_version_free를 거친다. PostgreSQL은 보호 트리거를 확인한다.'),
     ('opencrab/ontology/query.py', 'ingest', 'vector_method'): ('733b8d3b20ca66e2', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/pack/audit.py', '__init__', 'vector_sql'): ('9d06d29c5d3d6ee7', 'untouched: 읽기 전용(mode=ro) 연결의 SELECT, PRAGMA와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
     ('opencrab/pack/audit.py', '_data_versions', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: 읽기 전용(mode=ro) 연결의 SELECT, PRAGMA와 읽기 트랜잭션이다. 벡터 행을 쓰지 않는다.'),
