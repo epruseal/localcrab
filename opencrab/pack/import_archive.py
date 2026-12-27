@@ -60,25 +60,26 @@ def _manifest(archive, pack):
           and isinstance(t.get("requires"), list)
           and all(name == "sources" for name in t["requires"]),
           "unsupported_format")
-    for key in (m["pack_id"], pack if pack is not None else m["pack_id"]):
-        check(isinstance(key, str) and not ownership.validate_pack_id_format(
-            key, max_len=ownership.PACK_ID_COLUMN_LIMIT), "invalid_pack_id")
+    src = m["pack_id"]
+    check(isinstance(src, str) and src.strip() and not ownership.validate_pack_id_format(
+        src if pack is None else pack, max_len=ownership.PACK_ID_COLUMN_LIMIT), "invalid_pack_id")
     check(isinstance(m["title"], str) and isinstance(t["files"], dict))
     for field in (t["title"], m["description"]):
         check(field is None or isinstance(field, str))
     return m
 
 
-def _id(value):
+def _id(value, node=True):
+    # As in a fork, only the id of a node has a length limit.
     check(isinstance(value, str) and value.strip() and "\x00" not in value
-          and len(value) <= remap.NODE_ID_COLUMN_LIMIT and not is_reserved(value), "invalid_id")
+          and not (node and len(value) > remap.NODE_ID_COLUMN_LIMIT) and not is_reserved(value), "invalid_id")
 
 
 def _store(db, axis, row, data):
     # The links table enforces edge identity. Display ids can repeat in older archives.
     key = None if axis == "edges" else row["id"]
     if axis != "edges":
-        _id(key)
+        _id(key, axis == "nodes")
     props = row["metadata" if axis == "sources" else "properties"]
     check(isinstance(props, dict) and all(props.get(k) is None for k in remap.OWNER_KEYS))
     if axis == "sources":
@@ -132,13 +133,13 @@ def _read(db, file, pack):
 
 
 class Mapping:
-    """Look up only references present in the current row."""
+    """Look up only references present in the current row. ``extra`` is one more known id."""
 
-    def __init__(self, db, predicate="1"):
-        self.db, self.predicate = db, predicate
+    def __init__(self, db, predicate="1", extra=None):
+        self.db, self.predicate, self.extra = db, predicate, extra
 
     def __contains__(self, key):
-        return self[key] is not None
+        return key == self.extra or self[key] is not None
 
     def __getitem__(self, key):
         row = self.db.execute(f"SELECT new FROM ids WHERE old=? AND {self.predicate}", (key,))
@@ -153,7 +154,7 @@ def _names(db, src, dst, fresh):
         "WHERE axis!='edges' GROUP BY old"
     ):
         if fresh or src != dst:
-            check(old != src, "ambiguous_id")
+            check(old not in (src, dst), "ambiguous_id")
             if old == anchor:
                 check(not source and space in (None, "resource") and kind == "Dataset",
                       "invalid_anchor")
@@ -161,7 +162,7 @@ def _names(db, src, dst, fresh):
         db.execute("INSERT INTO ids VALUES(?,?,?,?,?,?,?)",
                    (old, None, kind is not None, source, root, kind and kind != "TextUnit",
                     remap.own_text_root(old, dst)))
-    for old, root in db.execute("SELECT old, root FROM ids"):
+    for old, root, node in db.execute("SELECT old, root, node FROM ids"):
         new = old
         if old == anchor:
             new = ownership.anchor_node_id(dst)
@@ -175,7 +176,7 @@ def _names(db, src, dst, fresh):
                 check(not remap.rename_own_texts(others, [old], salt=salt, src_pack=src,
                                                  dst_pack=dst), "duplicate_id")
                 new = others[old]
-        _id(new)
+        _id(new, node)
         db.execute("UPDATE ids SET new=? WHERE old=?", (new, old))
 
 

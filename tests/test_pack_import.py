@@ -23,7 +23,7 @@ from opencrab.pack.import_archive import FILES, MANIFEST
 from opencrab.pack.read_scope import read_scope
 from opencrab.stores import factory
 from opencrab.versions.admin import AdminError
-from tests.test_pack_export import LAYOUTS, PACK, SQLITE, _registry, store
+from tests.test_pack_export import LAYOUTS, PACK, SQLITE, _registry, needs_pg, store
 
 GARDEN = "garden"
 TOOL = own_text_id(GARDEN, "123456789abc")
@@ -248,7 +248,7 @@ def test_archive(tmp_path, monkeypatch):
             reject()
         _zip(path, parts | {node: parts[node] * 2})
         reject("duplicate_id")
-        _zip(path, parts | {src: parts[src].replace(b'"s1"', b'"' + b"j" * 250 + b'"')})
+        _zip(path, parts | {n: parts[n].replace(b'"s1"', b'"' + b"j" * 250 + b'"') for n in (node, src)})
         reject("invalid_id")
         _zip(path, parts | {src: parts[src].replace(b'"s1"', b'"p1"')})
         reject("ambiguous_id")
@@ -442,7 +442,7 @@ def test_recovery(tmp_path, monkeypatch, axis):
             assert ownership.get_pack(e.sql, "copy")["status"] == "creating"
         else:
             r = apply(stop)
-            assert r["status"] == "partial" and "packs delete" in r["retry"]
+            assert r["status"] == "partial" and r["retry"] == "packs delete, packs import"
         assert "copy" not in read_scope(e.sql, e.principal)
         assert "copy" not in {p["pack_id"] for p in ownership.list_packs_for(e.sql, e.principal)}
         scope = list(read_scope(e.sql, e.principal))
@@ -452,6 +452,8 @@ def test_recovery(tmp_path, monkeypatch, axis):
         )
         row = ownership.get_pack(e.sql, "copy")
         assert "forked_from" not in ownership.origin_fields(row, e.user_id)
+        old = dict(row, forked_from=":import:legacy")  # A real pack can have this name.
+        assert ownership.origin_fields(old, e.user_id)["forked_from"] == ":import:legacy"
         _registry(e, "UPDATE packs SET updated_at='2001-02-03 04:05:06' WHERE pack_id='copy'")
         for promote in (None, "copy"):
             lifecycle.repair_incomplete_packs(
@@ -510,6 +512,33 @@ def test_verify(tmp_path, monkeypatch):
 
         r = importer.import_pack(e.cfg, path, "lost", new_ids=True, apply=True, progress=drop)
         assert r.get("error") == "verification_failed" and r["status"] == "partial", r
+
+        def own(store, table, field):
+            column = field.split(".")[0]
+            store._conn.execute(
+                f"UPDATE {table} SET {column}=json_set({column},'$.{field.split('.')[1]}','other') "
+                f"WHERE json_extract({column},'$.pack_id')=?",
+                (name,),
+            )
+            store._conn.commit()
+
+        def text():
+            key, meta = e.vec._conn.execute(
+                f"SELECT node_id,metadata FROM {e.vec._table} WHERE pack_id=?", (name,)
+            ).fetchone()
+            e.vec.upsert_texts(["other"], [json.loads(meta)], [key])
+
+        for name, change in (
+            ("graph", lambda: own(e.graph, "graph_nodes", "properties.owner_id")),
+            ("docs", lambda: own(e.docs, "doc_nodes", "properties.owner_id")),
+            ("texts", lambda: own(e.docs, "doc_sources", "metadata.user_id")),
+            ("words", text),
+        ):
+            r = importer.import_pack(
+                e.cfg, path, name, new_ids=True, apply=True,
+                progress=lambda phase, _, change=change: phase == "edges" and change(),
+            )
+            assert r.get("error") == "verification_failed" and r["status"] == "partial", (name, r)
         r = importer.import_pack(e.cfg, path, "fresh", new_ids=True, apply=True)
         assert r["status"] == "ready"
 
@@ -529,10 +558,10 @@ def test_batches(tmp_path, monkeypatch):
         sizes = []
         original = importer._slots
 
-        def slots(g, d, v, table, keys, *args):
+        def slots(g, d, v, table, keys, *args, **kw):
             if held_write_lock_dir() is None:
                 sizes.append(len(keys))
-            return original(g, d, v, table, keys, *args)
+            return original(g, d, v, table, keys, *args, **kw)
 
         monkeypatch.setattr(importer, "_slots", slots)
         progress = []
@@ -724,3 +753,171 @@ def test_sigterm(tmp_path, monkeypatch):
         assert signals == ["nodes", "partial"]
         assert ownership.get_pack(e.sql, "copy")["status"] == "partial"
         assert "copy" not in read_scope(e.sql, e.principal)
+
+
+def _lines(rows):
+    return b"".join((json.dumps(row, ensure_ascii=False) + "\n").encode() for row in rows)
+
+
+@pytest.mark.parametrize("layout", SQLITE)
+def test_new_installation(tmp_path, monkeypatch, layout):
+    """init만 한 폴더에 처음 불러온다. 내용이 있는데 벡터 표가 없으면 거부한다."""
+    from opencrab.auth import bootstrap_local_user
+    from opencrab.config import Settings
+    from opencrab.stores import single_create
+    from opencrab.stores._data_folder import MissingStoreFileError
+
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path / "first", monkeypatch) as e:
+        _parts(e, path)
+    root = tmp_path / "second"
+    root.mkdir()
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
+    cfg = Settings(
+        _env_file=None, LOCAL_DATA_DIR=str(root), STORAGE_MODE="sqlite", VECTOR_BACKEND="sqlite-vec",
+        VECTOR_DB_FILE="vectors.db", SINGLE_SQLITE_FILE="", EMBED_DIM=4,
+    )
+    if layout == "single":
+        single_create.create_root(cfg, issue_token=False)
+    else:
+        sql = factory.make_sql_store(cfg)
+        bootstrap_local_user(sql, issue_token=False)
+        sql.close()
+        assert not list(root.glob("graph.db*"))
+    assert importer.import_pack(cfg, path)["status"] == "checked"
+    assert importer.import_pack(cfg, path, apply=True)["status"] == "ready"
+    assert importer.import_pack(cfg, path)["blockers"]["id_conflict"]["vectors"] == 3
+    if layout == "single":
+        cfg.vector_collection = "other"
+    else:
+        for file in root.glob("vectors.db*"):
+            file.unlink()
+    with pytest.raises(AdminError, match="store_table_missing"):
+        importer.import_pack(cfg, path, "copy", new_ids=True)
+    if layout == "five":
+        for file in (*root.glob("graph.db*"), *root.glob("doc_store.db*")):
+            file.unlink()
+        with pytest.raises(MissingStoreFileError):
+            importer.import_pack(cfg, path, "copy", new_ids=True)
+
+
+@needs_pg
+def test_new_installation_pg(tmp_path, monkeypatch):
+    """확인과 쓰기가 같은 스키마의 표를 본다. 긴 제목은 확인에서 거부한다."""
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path / "pg", monkeypatch, "pg") as e:
+        parts = _parts(e, path)
+        m = json.loads(parts[MANIFEST])
+        m["transfer"]["title"] = "t" * 513
+        _zip(path, parts | {MANIFEST: json.dumps(m)})
+        with pytest.raises(AdminError, match="title_too_long"):
+            importer.import_pack(e.cfg, path, "copy", new_ids=True)
+        _zip(path, parts)
+        table = e.cfg.embed_collection
+        e.cfg.embed_collection = other = "t1396_" + e._pg.schema
+        e._pg.q(f"CREATE TABLE public.{other} (node_id TEXT, pack_id TEXT)")
+        try:
+            with pytest.raises(ValueError, match="layout mismatch"):
+                importer.import_pack(e.cfg, path, "copy", new_ids=True)
+        finally:
+            e._pg.q(f"DROP TABLE public.{other}")
+        with pytest.raises(AdminError, match="store_table_missing"):
+            importer.import_pack(e.cfg, path, "copy", new_ids=True)
+        e._pg.q(f"DROP TABLE graph_nodes,graph_edges,doc_nodes,doc_sources,{table} CASCADE")
+        assert importer.import_pack(e.cfg, path, "copy")["status"] == "checked"
+
+
+def test_fork_rules(tmp_path, monkeypatch):
+    """옛 별칭과 신원 필드, 긴 원문 id와 이름의 충돌을 복제와 같이 다룬다."""
+    path, again = tmp_path / "pack.zip", tmp_path / "again.zip"
+    old, long = "옛 팩", "j" * 300
+    with _target(tmp_path, monkeypatch) as e:
+        parts = _parts(e, path)
+        rows = _rows(path)
+        m = json.loads(parts[MANIFEST])
+        m["pack_id"] = old
+        for row in rows["nodes"] + rows["edges"]:
+            row["properties"].update(pack_id=old, pack=old)
+        rows["nodes"][0]["properties"].update(node_type="Document", document_id="dataset:" + old)
+        rows["edges"][0]["properties"].update(from_type="Document", user_id=None)
+        source = rows["sources"][0]
+        source["metadata"].update(pack_id=old, pack=old)
+        rows["sources"].append(dict(source, id=long, metadata={"source": old, "pack": "other"}))
+
+        def write():
+            data = {FILES[axis]: _lines(items) for axis, items in rows.items()}
+            _zip(path, data | {MANIFEST: json.dumps(m)})
+
+        write()
+        with pytest.raises(AdminError, match="invalid_pack_id"):
+            importer.import_pack(e.cfg, path)
+        for fresh in (False, True):
+            with pytest.raises(AdminError, match="ambiguous_id"):
+                importer.import_pack(e.cfg, path, "a", new_ids=fresh)
+        result = importer.import_pack(e.cfg, path, "copy", new_ids=True, apply=True)
+        assert result["status"] == "ready" and result["notes"]["leftover_ids"] == 1, result
+        export.export_pack(e.cfg, "copy", again)
+        done = _rows(again)
+        assert any(row["id"].startswith(long) for row in done["sources"])
+        for axis, items in done.items():
+            for row in items:
+                props = row["metadata" if axis == "sources" else "properties"]
+                assert props["pack_id"] == "copy"
+                assert not {"pack", "node_type", "from_type"} & props.keys()
+        rows["nodes"][0]["properties"]["pack"] = "other"
+        rows["edges"][0]["properties"]["pack"] = "other"
+        source["metadata"]["pack"] = "other"
+        write()
+        result = importer.import_pack(e.cfg, path, "next", new_ids=True)
+        assert {
+            (r["type"], *r["reason"], r["count"]) for r in result["blockers"]["grammar_mismatch"]
+        } == {(kind, "pack", 1) for kind in ("Document", "cites", "source")}
+
+
+@pytest.mark.parametrize("holder", ["journal", "delete", "loader"])
+def test_held_name(tmp_path, monkeypatch, holder):
+    """등록 행이 없어도 삭제나 적재 기록이 쥔 이름은 확인에서 거부한다."""
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path, monkeypatch, "five" if holder == "journal" else "single") as e:
+        _parts(e, path)
+        if holder == "journal":
+            from opencrab.pack.delete_journal import journal_path
+
+            journal = journal_path(e.d, "held")
+            journal.parent.mkdir()
+            journal.write_text("{}")
+        else:
+            conn = e.graph._conn
+            if holder == "delete":
+                conn.execute(
+                    "INSERT INTO pack_delete_operations VALUES('1','held',?,NULL,'pending',NULL,NULL)", ("0" * 32,)
+                )
+            else:
+                conn.execute("CREATE TABLE version_loader_builds(pack_id)")
+                conn.execute("INSERT INTO version_loader_builds VALUES('held')")
+            conn.commit()
+        result = importer.import_pack(e.cfg, path, "held", new_ids=True)
+        assert result.get("error") == "pack_taken" and result["detail"] == "--pack-id"
+        assert importer.import_pack(e.cfg, path, "ended", new_ids=True)["status"] == "checked"
+
+
+def test_limits(tmp_path, monkeypatch):
+    """묶음은 UTF-8 바이트로 센다. 문법 오류는 100가지까지만 나눈다."""
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path, monkeypatch) as e:
+        parts = _parts(e, path)
+        rows = _rows(path)
+        body = "가" * 200_000
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        sources = [dict(rows["sources"][0], id=f"k{i}", text=body, text_sha256=digest) for i in range(3)]
+        _zip(path, parts | {FILES["sources"]: _lines(sources)})
+        steps = []
+        result = importer.import_pack(
+            e.cfg, path, "copy", new_ids=True, apply=True, progress=lambda *step: steps.append(step)
+        )
+        assert result["status"] == "ready"
+        assert steps[:3] == [("sources", n) for n in (1, 2, 3)]
+        nodes = [dict(rows["nodes"][0], id=f"n{i}", node_type=f"Kind{i}") for i in range(103)]
+        _zip(path, parts | {FILES["nodes"]: _lines(nodes), FILES["edges"]: b""})
+        kinds = importer.import_pack(e.cfg, path, "next", new_ids=True)["blockers"]["grammar_mismatch"]
+        assert len(kinds) == 101 and kinds[-1] == {"type": None, "reason": ["more"], "count": 3}

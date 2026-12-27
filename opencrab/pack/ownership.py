@@ -189,8 +189,9 @@ IMPORT_PREFIX = ":import:"
 
 
 def fork_source(row: Mapping[str, Any]) -> str | None:
+    """The source pack of a fork. The mark of an open import is not one."""
     value = row.get("forked_from")
-    return None if value and value.startswith(IMPORT_PREFIX) else value
+    return None if value and re.fullmatch(IMPORT_PREFIX + "[0-9a-f]{32}", value) else value
 
 
 def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:
@@ -744,7 +745,7 @@ def _deletion_pending(sql: Any, pack_id: str) -> bool:
     ).fetchone() is not None
 
 
-def _delete_journal_exists(pack_id: str) -> bool:
+def _delete_journal_exists(pack_id: str, data_dir: str | None = None) -> bool:
     """Did ``delete_pack`` start on this pack and not end (#434)?
 
     The five-file stores keep this record in a file, and
@@ -756,7 +757,7 @@ def _delete_journal_exists(pack_id: str) -> bool:
     from opencrab.pack.delete_journal import journal_path
 
     try:
-        journal_path(write_lock_data_dir(), pack_id).lstat()
+        journal_path(data_dir or write_lock_data_dir(), pack_id).lstat()
     except FileNotFoundError:
         return False
     return True

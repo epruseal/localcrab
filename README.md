@@ -625,13 +625,16 @@ opencrab packs import garden.zip --apply
 불러온 팩은 로컬 사용자의 비공개 팩입니다. 사용자는 옮기지 않습니다.
 벡터는 새로 만듭니다. 판본, 공개 범위와 다른 팩을 잇는 엣지는 옮기지 않습니다.
 소유자 id가 달라지면 점수가 비슷한 검색 결과의 순서가 바뀔 수 있습니다.
+글이 같은 원문이 둘 이상이면 답에 나오는 원문이 원본과 다를 수 있습니다.
 
 중단된 팩은 검색에 나오지 않습니다. 예약 뒤 SIGTERM을 받으면 `partial`로 남깁니다.
-강제 종료로 단일 파일에 `creating`이 남으면 작업이 끝났는지 확인한 뒤
-오래된 예약을 `opencrab packs repair-registry --apply`로 수리합니다.
+강제로 끝났거나 정리할 때 다른 작업이 잠금을 쥐고 있으면 `creating`으로 남습니다.
+단일 파일에서는 작업이 끝났는지 확인한 뒤 `opencrab packs repair-registry --apply`로 `partial`로 바꿉니다.
+이 명령은 마지막 쓰기에서 3,600초가 지난 예약만 고칩니다. 기다리거나 `--older-than`으로 초를 줄입니다.
 `partial`이면 [팩 삭제 절차](./docs/pack-contract-layer.md)에 따라 `opencrab packs delete`로
 백업하고 지운 뒤 다시 불러옵니다. 다섯 파일과 PostgreSQL에서는
-`--pack-id pond --new-ids`로 새 이름을 씁니다.
+`--pack-id pond --new-ids`로 새 이름을 씁니다. 노드 id가 243자보다 길면 `--new-ids`를 쓸 수 없습니다.
+그때는 [남은 내용을 지운 뒤](./docs/pack-contract-layer.md) `--pack-id pond`로 다시 넣습니다.
 
 판본이 있는 팩은 내보낼 수 없습니다. 기존 파일은 덮어쓰지 않습니다.
 `legacy_graph_layout`이면 먼저 [이관 문서](./docs/migrations.md) 2절대로 옛 그래프를 옮기세요. 단일 파일은 5절을 따르세요.

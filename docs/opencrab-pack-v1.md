@@ -72,7 +72,9 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
 기본은 확인만 한다. `nodes`, `edges`, `sources`와 임베딩할 수인 `embed`를 보고한다.
 확인만 하면 저장소의 행은 바뀌지 않는다. 닫힌 WAL 데이터베이스를 읽으면 SQLite가 `-wal`과 `-shm`을 남길 수 있다.
 `blockers`에 충돌과 문법 오류를 모은다. 거부하면 종료 코드는 1이다.
+문법 오류는 100가지까지 나눈다. 나머지는 `type`이 `null`이고 `reason`이 `more`인 항목 하나로 센다.
 `notes.promoted_claims`는 승격된 주장 수다. `notes.leftover_ids`는 속성에 남은 옛 id 수다.
+`init`만 한 새 설치에도 불러올 수 있다. 아직 만들지 않은 표는 빈 표로 본다.
 
 - 항목은 64개까지다. 무압축과 DEFLATE만 받는다. 암호화는 받지 않는다.
   `manifest.json`은 1 MiB까지다. 이 파일과 `graph/nodes.jsonl`, `graph/edges.jsonl`,
@@ -87,13 +89,18 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
 - 확인한 행과 id 매핑을 임시 SQLite 파일 하나에 둔다. `TMPDIR`이 없으면 데이터 폴더를 쓴다.
   소유자만 읽고 쓸 수 있게 만들고 열자마자 이름을 지운다. 열린 파일을 지울 수 없으면 닫은 뒤 지운다.
   `--pack-id`는 팩 이름과 앵커 참조를 바꾼다. `--new-ids`는 팩 복제 규칙으로 id와 참조를 바꾼다.
-  임의의 중첩 속성이나 본문을 찾아 바꾸지 않는다. 노드와 원문의 id는 바꾼 뒤에도 256자 이내여야 한다.
+  임의의 중첩 속성이나 본문을 찾아 바꾸지 않는다. 노드의 id는 바꾼 뒤에도 256자 이내여야 한다.
+  노드가 없는 원문의 id는 길이를 막지 않는다. `--pack-id`를 주면 원본 팩의 이름은 형식을 보지 않는다.
+  옛 별칭 `pack`과 속성에 남은 신원 필드(`node_type`, `from_type` 등)는 팩 복제와 같이 뺀다.
 - `--apply`는 확인을 다시 한다. 비공개 팩을 `creating`으로 예약한다.
   원문, 노드, 엣지 순으로 쓴다. 원문과 노드가 같은 id를 쓰면 원문만 임베딩한다.
   적재기와 같이 빈 원문도 임베딩한다. 노드의 검색 글에는 id와 유형이 들어간다.
-  행 수, 지문과 벡터를 대조한 뒤 `ready`로 바꾼다.
+  행 수와 지문, 소유자, 벡터에 저장한 글을 대조한 뒤 `ready`로 바꾼다.
+  다섯 파일에서는 불러오는 동안 `packs backfill-pack-id --apply`로 같은 이름의 팩에 행을 더하지 않는다.
   `creating`과 `partial`은 읽기 범위에 들지 않는다. 수리로 불러오기를 승격할 수 없다.
   예약 뒤 SIGTERM을 받으면 `partial`로 바꾸고 표준 출력 없이 종료 코드 143으로 끝낸다.
+  강제로 끝났거나 정리할 때 다른 작업이 잠금을 쥐고 있으면 `creating`으로 남는다. 답의 `retry`가 다음 할 일이다.
+  `packs repair-registry --apply`는 기본으로 3,600초가 지난 예약만 `partial`로 바꾼다. `--older-than`으로 줄인다.
 
 | 거부 이름 | 뜻 |
 | --- | --- |
@@ -103,9 +110,11 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
 | `snapshot_unavailable` | 읽기 시점을 고정할 수 없거나 고정 중에 등록부가 바뀌었다. |
 | `unsupported_format` | Pack v1과 transfer 1이 필요하다. 필수 기능은 sources만 지원한다. |
 | `invalid_archive`, `archive_limit` | 파일이 손상됐거나 행 규칙 또는 한도를 어겼다. |
-| `invalid_pack_id`, `pack_taken` | 유효한 새 이름을 `--pack-id`로 준다. |
+| `invalid_pack_id`, `pack_taken` | 유효한 새 이름을 `--pack-id`로 준다. 지우는 중이거나 판본 적재 기록이 남은 이름도 쓸 수 없다. |
+| `title_too_long` | PostgreSQL의 제목은 512자까지다. 원본 팩의 제목을 `packs set-title`로 줄이고 다시 내보낸다. |
+| `store_table_missing` | 내용이 있는 저장소에 표나 벡터 파일이 없다. 벡터 표의 이름 설정을 확인하거나 백업에서 되돌린다. |
 | `invalid_id`, `duplicate_id` | 예약된 id이거나 길이 또는 유일성 규칙에 맞지 않는다. |
-| `invalid_endpoint`, `invalid_anchor`, `ambiguous_id` | 끝점이나 앵커가 맞지 않거나 팩 이름과 콘텐츠 id를 구별할 수 없다. |
+| `invalid_endpoint`, `invalid_anchor`, `ambiguous_id` | 끝점이나 앵커가 맞지 않거나, 원본이나 새 팩의 이름이 콘텐츠 id와 같다. |
 | `id_conflict` | 노드, 문서, 원문 또는 벡터가 있는 id다. `--new-ids`를 쓴다. |
 | `grammar_mismatch` | 공간이 `null`인 노드 등 받는 쪽의 문법과 설치한 스키마에 맞지 않는 행을 유형과 사유별로 센다. |
 | `reservation_lost` | 예약이나 쓸 자리가 바뀌었다. |

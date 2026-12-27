@@ -52,7 +52,7 @@ def _query(conn, sql, **params):
     return conn.execute(text(sql), params, execution_options={"yield_per": 16})
 
 
-def _registry(conn, pack, *, target=False):
+def _registry(conn, pack, *, target=None):
     user = _query(conn, "SELECT user_id, disabled FROM users WHERE is_local=TRUE").fetchone()
     if not user:
         raise AdminError("local_principal_required")
@@ -70,28 +70,38 @@ def _registry(conn, pack, *, target=False):
 
 def _has(conn, table):
     if isinstance(conn, sqlite3.Connection):
-        return conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone()
+        return conn.execute("SELECT 1 FROM sqlite_master WHERE name=? COLLATE NOCASE", (table,)).fetchone()
     return conn.execute(text("SELECT to_regclass(:t)"), {"t": table}).scalar()
 
 
-def _pin_pg(conn, directory):
+def _pin_pg(conn, directory, target=None):
+    """Pin the snapshot to one schema. With ``target``, a new installation can lack its content tables."""
     from opencrab.stores._pg_data_dir import read_id, recorded_id
     from opencrab.versions.pg_schema import bind_path
 
     conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-    names = ["users", "packs", "graph_nodes", "graph_edges", "doc_nodes", "doc_sources"]
-    count = conn.execute(text(
-        "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
-        "WHERE n.nspname=:schema AND c.relname=ANY(:names) AND pg_table_is_visible(c.oid)"),
-        {"names": names, "schema": _PG_SCHEMA}).scalar()
+    registry = ("users", "packs")
+    names = [*registry, "graph_nodes", "graph_edges", "doc_nodes", "doc_sources", *([target] if target else ())]
+    # A store makes an absent table in the current schema.
+    found = conn.execute(text(
+        "SELECT t.name, c.oid IS NOT NULL, COALESCE(n.nspname, current_schema()) "
+        "FROM unnest(CAST(:names AS text[])) AS t(name) LEFT JOIN pg_class c ON c.oid=to_regclass(t.name) "
+        "LEFT JOIN pg_namespace n ON n.oid=c.relnamespace"), {"names": names}).fetchall()
+    fits = all(schema == _PG_SCHEMA and (there or target and name not in registry)
+               for name, there, schema in found)
     bound = recorded_id(conn, _PG_SCHEMA)
-    if count != len(names) or (bound and bound != read_id(directory)):
+    if not fits or (bound and bound != read_id(directory)):
         raise ValueError("PostgreSQL storage layout mismatch")
     bind_path(conn, _PG_SCHEMA)
 
 
 def _open(path):
     return closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True))
+
+
+def _open_target(path):
+    """A new installation did not make each file yet. Read an absent one as an empty database."""
+    return _open(path) if path.exists() else closing(sqlite3.connect(":memory:"))
 
 
 def error_name(exc: Exception) -> str:
@@ -105,7 +115,8 @@ def error_detail(exc: Exception) -> str:
 
 
 @contextmanager
-def _snapshot(cfg, pack, *, target=False):
+def _snapshot(cfg, pack, *, target=None):
+    """``target`` names the vector table of an import. The snapshot then has it, and no pack is read."""
     root = Path(cfg.local_data_dir)
     with ExitStack() as stack:
         shared = stack.enter_context(factory.hold_single_file(cfg))
@@ -116,20 +127,23 @@ def _snapshot(cfg, pack, *, target=False):
         elif cfg.storage_mode == "pg":
             graph = docs = stack.enter_context(factory._get_pg_engine(cfg.postgres_url).connect())
             with write_lock(str(root)):
-                _pin_pg(graph, root)
+                _pin_pg(graph, root, target)
             vec = graph
             info = _registry(graph, pack, target=target)
         elif cfg.storage_mode == "sqlite":
             reject_single_root(str(root))
             if not (root / "opencrab.db").is_file():
                 raise AdminError("local_principal_required")
+            if target:
+                factory.refuse_missing_store_files(cfg, at_start=True)
+            opened = _open_target if target else _open
             with write_lock(str(root)):
                 with _open(root / "opencrab.db") as registry:
                     registry.execute("BEGIN")
                     info = _registry(registry, pack, target=target)
-                vec = stack.enter_context(_open(root / cfg.vector_db_file)) if target else None
-                graph = stack.enter_context(_open(root / "graph.db"))
-                docs = stack.enter_context(_open(root / "doc_store.db"))
+                vec = stack.enter_context(opened(root / cfg.vector_db_file)) if target else None
+                graph = stack.enter_context(opened(root / "graph.db"))
+                docs = stack.enter_context(opened(root / "doc_store.db"))
                 for db in (graph, docs, vec):
                     if db is None:
                         continue
@@ -158,7 +172,8 @@ def _snapshot(cfg, pack, *, target=False):
             raise AdminError(
                 "legacy_graph_layout",
                 "Migrate the graph first (docs/migrations.md section 2, or section 5 for single.db).")
-        if state != "target":
+        new = target and not shared and not any(_has(graph, name) for name in ("graph_nodes", "graph_edges"))
+        if state != "target" and not new:
             raise AdminError("snapshot_unavailable")
         if target:
             if isinstance(vec, sqlite3.Connection):
@@ -300,7 +315,7 @@ def _other_edges(graph, pack, guards):
                   f"FROM ({hits}) AS hits", p=pack).fetchone()
 
 
-def _edges(graph, pack, counts, guards, unreadable):
+def _edges(graph, pack, counts, guards, unreadable, mask=_mask):
     where = _in_pack(graph, "e.", safe=guards["graph_edges"])
     left = _in_pack(graph, "a.", safe=guards["graph_nodes"])
     right = _in_pack(graph, "b.", safe=guards["graph_nodes"])
@@ -321,12 +336,12 @@ def _edges(graph, pack, counts, guards, unreadable):
             confidence = props.get("confidence")
             yield {"id": f"edge:{len(a)}:{a}{len(rel)}:{rel}{b}", "from_id": a, "to_id": b,
                    "from_space": sa, "to_space": sb, "from_type": ta, "to_type": tb,
-                   "relation": rel, "properties": _mask(props),
+                   "relation": rel, "properties": mask(props),
                    "confidence": confidence if type(confidence) in (int, float) else None,
                    "evidence_refs": _refs(props)}
 
 
-def _sources(docs, pack, counts, guards):
+def _sources(docs, pack, counts, guards, mask=_mask):
     sql = ("SELECT s.source_id,s.text,s.metadata,i.source_id,i.source_integrity "
            "FROM doc_sources s LEFT JOIN doc_source_integrity i ON i.source_id=s.source_id"
            if _has(docs, "doc_source_integrity") else
@@ -348,7 +363,7 @@ def _sources(docs, pack, counts, guards):
         if not complete and source_state_kind(state, **flags) != "unknown":
             complete = None
             counts["source_integrity_differs"] += int(helper is not None)
-        yield {"id": key, "text": body, "metadata": _mask(meta),
+        yield {"id": key, "text": body, "metadata": mask(meta),
                "complete": complete, "text_sha256": digest}
 
 

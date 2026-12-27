@@ -17,6 +17,7 @@ from sqlalchemy import text
 from opencrab.auth import Principal, get_local_user, principal_scope
 from opencrab.common.graph_identity import normalize_edge_properties, prepare_node
 from opencrab.common.ids import canonical_json
+from opencrab.common.pack_tags import canonicalize_pack_alias, strip_retired_keys
 from opencrab.common.provenance import WRITER_NAMES
 from opencrab.grammar import causal
 from opencrab.grammar.validator import GrammarValidationError, validate_edge
@@ -29,11 +30,24 @@ from opencrab.pack import fork_remap as remap
 from opencrab.pack.export import _query
 from opencrab.pack.fork import _fork_leg_ok
 from opencrab.pack.import_archive import Mapping, check, staged
+from opencrab.pack.register import TITLE_LIMIT
 from opencrab.pack.write_gate import authorize_fork_copy
 from opencrab.stores._source_integrity import SourceCopyState
+from opencrab.stores._source_tables import VECTOR_TABLE_PENDING
 from opencrab.stores._sql_doc_base import node_spaces_cte
 from opencrab.stores.sql_store import shared_write_unit
 from opencrab.versions.admin import AdminError
+
+
+class _Errors(Counter):
+    """Count grammar errors by kind. The kinds after the first 100 share one count."""
+
+    def add(self, *key):
+        self[key if key in self or len(self) < 100 else (None, "more")] += 1
+
+
+def _digest(value):
+    return int.from_bytes(hashlib.sha256(canonical_json(value).encode()).digest(), "big")
 
 
 def _fingerprint(axis, row):
@@ -44,19 +58,27 @@ def _fingerprint(axis, row):
     else:
         fields = ("from_id", "from_type", "from_space", "relation", "to_id", "to_type", "to_space")
         props = row["properties"]
-    clean = {k: v for k, v in props.items() if k not in remap.OWNER_KEYS and k != "pack_id"}
-    value = canonical_json([*(row[k] for k in fields), clean])
-    return int.from_bytes(hashlib.sha256(value.encode()).digest(), "big")
+    return _digest([*(row[k] for k in fields), props])
 
 
 def _plan(db, src, dst, principal, notes, errors):
-    ids, nodes, changed = Mapping(db), Mapping(db, "node"), Mapping(db, "new!=old")
+    ids, nodes = Mapping(db), Mapping(db, "node")
+    # The archive can lack the anchor that a property names.
+    changed = Mapping(db, "new!=old", ownership.anchor_node_id(src) if src != dst else None)
     stamp = dict(pack_id=dst, principal=principal, origin="server")
     sums = Counter()
     for rid, axis, old, raw in db.execute("SELECT rowid,axis,old,data FROM items"):
         row = json.loads(raw)
         name = "metadata" if axis == "sources" else "properties"
+        kind = row.get("node_type") or row.get("relation") or "source"
         orig = row[name]
+        if axis != "sources":
+            orig = remap.edge_content(orig) if axis == "edges" else remap.node_content(orig, old)
+        try:
+            canonicalize_pack_alias(orig)  # The row still has the name of the source pack.
+        except ValueError:
+            errors.add(kind, "pack")
+        orig = strip_retired_keys(orig)
         props = remap.remap_props(orig, ids, src_pack=src, dst_pack=dst)
         props["pack_id"] = dst
         for key in remap.OWNER_KEYS:
@@ -70,8 +92,7 @@ def _plan(db, src, dst, principal, notes, errors):
         if axis == "edges":
             a, b, rel = row["from_space"], row["to_space"], row["relation"]
             for end in ("from_id", "to_id"):
-                check(props.get(end, row[end]) == row[end])
-                props[end] = row[end] = ids[row[end]]
+                row[end] = ids[row[end]]
             if causal.is_causal(a, rel, b):
                 props = remap.remap_evidence_ids(props, ids, nodes)
         elif axis == "nodes":
@@ -82,7 +103,6 @@ def _plan(db, src, dst, principal, notes, errors):
             row["complete"] = bool(row["complete"])
             props["user_id"] = principal.user_id
         notes["leftover_ids"] += remap.leftover_ids(props, changed, old).total()
-        kind = row.get("node_type") if axis == "nodes" else row.get("relation")
         try:
             if axis == "nodes":
                 props = builder.validate_node_input(props, space=row["space"], node_type=kind,
@@ -99,11 +119,11 @@ def _plan(db, src, dst, principal, notes, errors):
                 from opencrab.schemas.loader import load_type_schema, required_properties
 
                 for key in required_properties(load_type_schema(kind)).keys() - props.keys():
-                    errors[(kind, "property", key, "required")] += 1
+                    errors.add(kind, "property", key, "required")
             else:
-                errors[(kind, *exc.reason[:3])] += 1
+                errors.add(kind, *exc.reason[:3])
         except ValueError:
-            errors[(kind, "relation" if axis == "edges" else "properties")] += 1
+            errors.add(kind, "relation" if axis == "edges" else "properties")
         row[name] = props
         sums[axis] += _fingerprint(axis, row)
         data = json.dumps(row, ensure_ascii=False)
@@ -111,18 +131,36 @@ def _plan(db, src, dst, principal, notes, errors):
     return sums
 
 
-def _slots(graph, docs, vec, table, keys, paired=(), pack=None):
+def _absent(graph, docs, vec, table):
+    """Name the tables that a new installation did not make yet. Refuse a lost table."""
+    tables = ((graph, "graph_nodes"), (graph, "graph_edges"), (docs, "doc_nodes"),
+              (docs, "doc_sources"), (vec, table))
+    absent = {name for db, name in tables if not export._has(db, name)}
+    if absent:
+        if docs is graph and isinstance(graph, sqlite3.Connection):
+            new = export._has(graph, VECTOR_TABLE_PENDING)
+        else:
+            new = not any(name not in absent and _query(db, f"SELECT 1 FROM {name} LIMIT 1").fetchone()
+                          for db, name in tables)
+        check(new, "store_table_missing")
+    return absent
+
+
+def _slots(graph, docs, vec, table, keys, paired=(), pack=None, absent=()):
     args = {f"k{i}": key for i, key in enumerate(keys)}
     values = "(" + ",".join(":" + k for k in args) + ")"
     docs_sql = (node_spaces_cte("doc_nodes") + "SELECT node_id FROM doc_nodes "
                 "WHERE space IN (SELECT s FROM spaces) AND node_id IN ")
     counts = Counter()
-    for axis, conn, sql in (
-        ("nodes", graph, "SELECT node_id FROM graph_nodes WHERE node_id IN "),
-        ("documents", docs, docs_sql),
-        ("sources", docs, "SELECT source_id,metadata FROM doc_sources WHERE source_id IN "),
-        ("vectors", vec, f"SELECT node_id,pack_id FROM {table} WHERE node_id IN "),
+    for axis, conn, name, sql in (
+        ("nodes", graph, "graph_nodes", "SELECT node_id FROM graph_nodes WHERE node_id IN "),
+        ("documents", docs, "doc_nodes", docs_sql),
+        ("sources", docs, "doc_sources",
+         "SELECT source_id,metadata FROM doc_sources WHERE source_id IN "),
+        ("vectors", vec, table, f"SELECT node_id,pack_id FROM {table} WHERE node_id IN "),
     ):
+        if name in absent:
+            continue
         if axis == "vectors" and isinstance(vec, sqlite3.Connection):
             # Drive one primary key lookup per id from the batch.
             rows = _query(vec, f"SELECT v.node_id,v.pack_id FROM json_each(:keys) k "
@@ -144,13 +182,27 @@ def _slots(graph, docs, vec, table, keys, paired=(), pack=None):
     return counts
 
 
-def _taken(pack, graph, docs, vec, table):
+def _taken(directory, pack, graph, docs, vec, table, absent):
+    """Answer as ``ownership._id_holder`` does, on the connections of the check."""
+    single = docs is graph and isinstance(graph, sqlite3.Connection)
+    if not single and ownership._delete_journal_exists(pack, directory):
+        return True
+    for name, state in (("pack_delete_operations", " AND state='pending'"),
+                        ("version_loader_builds", "")):
+        if export._has(graph, name) and _query(
+            graph, f"SELECT 1 FROM {name} WHERE pack_id=:p{state} LIMIT 1", p=pack
+        ).fetchone():
+            return True
     for db, name in ((graph, "graph_nodes"), (graph, "graph_edges"),
                      (docs, "doc_nodes"), (vec, table)):
+        if name in absent:
+            continue
         where = "pack_id=:p" if db is vec and name == table else export._in_pack(
             db, safe=export._needs_guard(db, name, pack))
         if _query(db, f"SELECT 1 FROM {name} WHERE {where} LIMIT 1", p=pack).fetchone():
             return True
+    if "doc_sources" in absent:
+        return False
     guards = {"doc_sources": export._needs_guard(docs, "doc_sources", pack)}
     return next(export._sources(docs, pack, Counter(), guards), None) is not None
 
@@ -163,14 +215,16 @@ def _preflight(cfg, db, m, pack, table):
                   embed=db.execute("SELECT count(*) FROM ids").fetchone()[0],
                   notes=notes, blockers={})
     blocked = result["blockers"]
-    conflicts, errors = Counter(), Counter()
-    with export._snapshot(cfg, pack, target=True) as (graph, docs, (uid, taken), vec):
+    conflicts, errors = Counter(), _Errors()
+    with export._snapshot(cfg, pack, target=table) as (graph, docs, (uid, taken), vec):
         principal = Principal(user_id=uid, is_local=True, disabled=False)
-        if taken or _taken(pack, graph, docs, vec, table):
+        absent = _absent(graph, docs, vec, table)
+        if taken or _taken(cfg.local_data_dir, pack, graph, docs, vec, table, absent):
             blocked["pack_taken"] = 1
         cursor = db.execute("SELECT new FROM ids")
         while batch := cursor.fetchmany(256):
-            conflicts.update(_slots(graph, docs, vec, table, [r[0] for r in batch]))
+            conflicts.update(_slots(graph, docs, vec, table, [r[0] for r in batch],
+                                    absent=absent))
     if conflicts.total():
         blocked["id_conflict"] = dict(conflicts)
     sums = _plan(db, m["pack_id"], pack, principal, notes, errors)
@@ -193,38 +247,31 @@ def _nodes(db, table, space, pack, guards):
         yield dict(id=key, node_type=kind, space=name, properties=props)
 
 
-def _verify(cfg, db, pack, table, counts, sums):
+def _verify(cfg, pack, table, sums):
     from opencrab.stores import pg_vector_store, sqlite_vec_store
 
     issues = Counter()
-    with export._snapshot(cfg, pack, target=True) as (graph, docs, _, vec):
+    with export._snapshot(cfg, pack, target=table) as (graph, docs, _, vec):
         guards = {name: export._needs_guard(conn, name, pack) for conn, name in (
             (graph, "graph_nodes"), (graph, "graph_edges"),
             (docs, "doc_nodes"), (docs, "doc_sources"))}
         for axis, rows in (
             ("graph", _nodes(graph, "graph_nodes", "space_id", pack, guards)),
             ("nodes", _nodes(docs, "doc_nodes", "space", pack, guards)),
-            ("edges", export._edges(graph, pack, issues, guards, set())),
-            ("sources", export._sources(docs, pack, issues, guards)),
+            ("edges", export._edges(graph, pack, issues, guards, set(), dict)),
+            ("sources", export._sources(docs, pack, issues, guards, dict)),
         ):
-            number = value = 0
-            for row in rows:
-                number += 1
-                value += _fingerprint(axis, row)
-            planned = counts["nodes" if axis == "graph" else axis]
-            check(number == planned and value == sums[axis], "verification_failed")
+            check(sum(_fingerprint(axis, row) for row in rows) == sums[axis], "verification_failed")
         check(not issues.total(), "verification_failed")
         backend = sqlite_vec_store if isinstance(vec, sqlite3.Connection) else pg_vector_store
-        number = 0
-        sql = f"SELECT node_id,metadata FROM {table} WHERE pack_id=:p"
-        for key, raw in _query(vec, sql, p=pack):
+        value = 0
+        sql = f"SELECT node_id,document,metadata FROM {table} WHERE pack_id=:p"
+        for key, body, raw in _query(vec, sql, p=pack):
             fields = backend._metadata_fields(raw)
             check(not fields.get("property_decode_error")
-                  and fields["metadata"].get("pack_id") == pack
-                  and db.execute("SELECT 1 FROM ids WHERE new=?", (key,)).fetchone(),
-                  "verification_failed")
-            number += 1
-        check(number == counts["embed"], "verification_failed")
+                  and fields["metadata"].get("pack_id") == pack, "verification_failed")
+            value += _digest([key, body])
+        check(value == sums["vectors"], "verification_failed")
 
 
 def _batches(db, axis):
@@ -232,11 +279,12 @@ def _batches(db, axis):
     for data, paired in db.execute(
         "SELECT data,source FROM items LEFT JOIN ids USING(old) WHERE axis=? ORDER BY old", (axis,)
     ):
-        if rows and (len(rows) == 32 or size + len(data) > 1 << 20):
+        more = len(data.encode())
+        if rows and (len(rows) == 32 or size + more > 1 << 20):
             yield rows
             rows, size = [], 0
         rows.append((json.loads(data), paired))
-        size += len(data)
+        size += more
     if rows:
         yield rows
 
@@ -335,10 +383,12 @@ def _apply(cfg, db, m, pack, table, result, principal, sums, st, event):
                     _recheck(st, axis, rows, table, pack)
                     _write(st, axis, rows, pack, inc, prepared)
                     ownership.record_pack_write(sql, pack, ingested=True, fork=(uid, tag))
+                if prepared:
+                    sums["vectors"] += sum(map(_digest, zip(prepared[2], prepared[0])))
                 count += len(rows)
                 event(axis, count)
         try:
-            _verify(cfg, db, pack, table, result, sums)
+            _verify(cfg, pack, table, sums)
             event("verified", result["embed"])
         except AdminError:
             raise
@@ -355,12 +405,14 @@ def _apply(cfg, db, m, pack, table, result, principal, sums, st, event):
         error = exc if isinstance(exc, AdminError) else AdminError(
             "write_failed", export.error_detail(exc))
         result.update(error.payload(), status="creating")
-        result["retry"] = ("packs repair-registry --apply, packs delete, packs import"
+        result["retry"] = ("packs repair-registry --older-than SECONDS --apply, packs delete, packs import"
                            if shared else "packs import --pack-id NAME --new-ids")
         try:
             with write_lock(cfg.local_data_dir):
                 if _change(sql, pack, uid, tag, inc, "partial"):
                     result["status"] = "partial"
+                    if shared:
+                        result["retry"] = "packs delete, packs import"
                 else:
                     result.update(status="reservation_lost", error="reservation_lost", retry=None)
         except Exception as cleanup:
@@ -420,6 +472,7 @@ def _import(cfg, path, pack, new_ids, apply, event):
     table = cfg.embed_collection if pg else cfg.vector_collection
     check(re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", table), "unsupported_backend")
     with staged(cfg, path, pack, new_ids) as (db, m, dst):
+        check(not pg or len(m["transfer"]["title"] or "") <= TITLE_LIMIT, "title_too_long")
         event("staged", sum(m["counts"][k] for k in ("nodes", "edges", "chunks")))
         result, principal, sums = _preflight(cfg, db, m, dst, table)
         event("checked", result["embed"])
