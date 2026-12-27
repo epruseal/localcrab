@@ -609,3 +609,15 @@ def test_the_command_reports_an_unfinished_run(tmp_path, monkeypatch) -> None:
     argv = _command(tmp_path, monkeypatch, {"http://one/v1": FakeRemote()})
     assert tool.main([*argv, "--max-seconds", "0"]) == 3
     assert tool.main(argv) == 0
+
+
+def test_the_longer_text_stays_within_the_limit_of_the_model() -> None:
+    """한도에 가까운 창에 덧붙인 글이 한도를 넘으면 모델이 자르므로 끝까지 읽는 원격도 거부한다."""
+    asked: list[int] = []
+
+    def embed(texts):
+        asked.extend(FakeTokenizer().count(text) for text in texts)
+        return [remote_vector(text) for text in texts]
+
+    assert tool.embedding_reach.reads_to_the_end(embed, FakeTokenizer(), document("w", 8100))
+    assert asked[0] == tool.REMOTE_LIMIT - tool.TAIL_CHARS - 1 and asked[0] < asked[1] <= tool.REMOTE_LIMIT
