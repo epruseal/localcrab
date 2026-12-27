@@ -43,7 +43,7 @@ def test_another_stem_gets_none(stem):
     assert not {stem + end for end in _NAME_ENDINGS} & set(word_forms(stem))
 
 
-@pytest.mark.parametrize("question", ["피고의 항변은 언제 받나", "2024년 3인 이상", "ABC-1234에서 측정", "제38조를 지킨다"])
+@pytest.mark.parametrize("question", ["피고의 항변은 언제 받나", "2024년 3인 이상", "ABC-12에서 측정", "제38조를 지킨다"])
 def test_a_question_without_such_a_name_has_the_same_terms(monkeypatch, question):
     want = query_terms(question)
     monkeypatch.setattr(text_cues, "_NAME_ENDINGS", ("없는꼴",))
