@@ -180,7 +180,8 @@ def test_the_pages_join_to_the_whole_list(linked, choice):
         while more:
             page, answer = _listed(linked, limit=limit, offset=offset, **choice)
             joined += page
-            offset, more = offset + limit, "truncated" in answer
+            assert set(answer) - {"truncated"} == set(_answer), "건너뛴 수는 답에 싣지 않는다"
+            offset, more = offset + limit, "truncated" in answer and offset <= len(whole)
         assert joined == whole and offset - limit < len(whole)
     assert _listed(linked, offset=len(whole), **choice)[1]["edges"] == []
     assert "truncated" not in _listed(linked, offset=2**63 - 1, **choice)[1]

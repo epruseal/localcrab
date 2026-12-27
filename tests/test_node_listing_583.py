@@ -587,9 +587,11 @@ def test_schema_of_the_new_arguments():
         "limit": {"type": "integer", "default": 100},
     }
     assert {k: _shape(v) for k, v in edges["properties"].items()} == {
+        "node_id": {"type": "string"},
         "pack_id": {"type": "string"},
         "pack_family": {"type": ["string", "null"]},
         "limit": {"type": "integer", "default": 200},
+        "offset": {"type": "integer", "minimum": 0, "default": 0},
     }
     assert nodes["required"] == edges["required"] == []
     order_by = _REGISTRY["ontology_list_nodes"].argument_details["order_by"]

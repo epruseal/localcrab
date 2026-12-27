@@ -943,21 +943,21 @@ def _end_props(props: dict[str, Any]) -> dict[str, Any]:
     "ontology_list_edges",
     {
         "description": (
-            "List edges, of one pack or one node if given, ordered by source id, relation and target id. "
+            "List edges, of a pack or a node if given, ordered by source id, relation and target id. "
             "total counts the returned edges. If truncated is true, read on with offset. "
             "Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "node_id": {"type": "string", "description": "Only edges from or to this node."},
+                "node_id": {"type": "string", "description": "Only edges at this node."},
                 "pack_id": {"type": "string", "description": "Optional pack_id filter."},
                 "pack_family": {
                     "type": ["string", "null"],
                     "description": "Pack family (see ontology_query), added to pack_id.",
                 },
                 "limit": {"type": "integer", "description": "Maximum results (default 200).", "default": 200},
-                "offset": {"type": "integer", "description": "Edges to skip.", "default": 0},
+                "offset": {"type": "integer", "minimum": 0, "description": "Edges to skip.", "default": 0},
             },
             "required": [],
         },
