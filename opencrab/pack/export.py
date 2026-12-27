@@ -18,9 +18,12 @@ from pathlib import Path
 
 from sqlalchemy import text
 
+from opencrab.common.graph_identity import parse_properties_object
 from opencrab.common.ids import canonical_json
+from opencrab.common.pack_anchor import without_fork_source
 from opencrab.locking import write_lock
 from opencrab.pack import assembler, ownership
+from opencrab.pack.fork_remap import OWNER_KEYS
 from opencrab.pack.neo4j_export import display_label, evidence_refs
 from opencrab.stores import factory
 from opencrab.stores._single_file import reject_single_root
@@ -29,7 +32,12 @@ from opencrab.stores._source_integrity import (
     decode_integrity_value,
     source_state_kind,
 )
-from opencrab.stores._sql_dialect import POSTGRES, SQLITE, sqlite_json5_valid_supported
+from opencrab.stores._sql_dialect import (
+    POSTGRES,
+    SQLITE,
+    json_valid_expr,
+    sqlite_json5_valid_supported,
+)
 from opencrab.versions.admin import AdminError
 
 MAX_LINE = 16 << 20
@@ -50,11 +58,11 @@ def _registry(conn, pack):
         raise AdminError("local_principal_required")
     if user[1]:
         raise AdminError("local_principal_disabled")
-    row = _query(conn, "SELECT title, description FROM packs WHERE pack_id=:p AND "
+    row = _query(conn, "SELECT title, description, packs.* FROM packs WHERE pack_id=:p AND "
                  + ownership.READABLE_PACK, uid=user[0], p=pack).fetchone()
     if not row:
         raise AdminError("pack_not_found")
-    return tuple(row)
+    return tuple(row[:2]), (user[0], tuple(row[2:]))
 
 
 def _has(conn, table):
@@ -81,6 +89,10 @@ def _pin_pg(conn, directory):
 
 def _open(path):
     return closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True))
+
+
+def error_name(exc: Exception) -> str:
+    return "io_error" if isinstance(exc, OSError) else "snapshot_unavailable"
 
 
 def error_detail(exc: Exception) -> str:
@@ -115,27 +127,56 @@ def _snapshot(cfg, pack):
                 for db in (graph, docs):
                     db.execute("BEGIN")
                     db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                with _open(root / "opencrab.db") as registry:
+                    registry.execute("BEGIN")
+                    try:
+                        current = _registry(registry, pack)
+                    except AdminError:
+                        raise AdminError("snapshot_unavailable") from None
+                    if current != info:
+                        raise AdminError("snapshot_unavailable")
         else:
             raise ValueError("unsupported storage mode")
         if isinstance(graph, sqlite3.Connection):
+            from opencrab.stores.local_graph_store import LocalGraphStore
+
             sqlite_json5_valid_supported(graph)
+            state = LocalGraphStore._classify_schema(graph, identity_only=True)
+        else:
+            from opencrab.stores.pg_graph_store import PGGraphStore
+
+            state = PGGraphStore._identity_schema(graph, _PG_SCHEMA)
+        if state == "legacy":
+            raise AdminError("legacy_graph_layout", "Run scripts/migrate_graph_identity.py first.")
+        if state != "target":
+            raise AdminError("snapshot_unavailable")
         for table in ("logical_targets", "versions", "version_loader_builds"):
             if _has(graph, table) and _query(
                 graph, f"SELECT 1 FROM {table} WHERE pack_id=:p LIMIT 1", p=pack
             ).fetchone():
                 raise AdminError("versioned_pack")
-        yield graph, docs, info
+        yield graph, docs, info[0]
 
 
-def _json(value):
-    return json.loads(value) if isinstance(value, str) else value
+def _properties(raw, pack, *, source=False):
+    try:
+        props = parse_properties_object(raw, _allow_surrogates=True)
+    except (ValueError, RecursionError):
+        return None
+    owner = ownership.source_owner(props) if source else props.get("pack_id")
+    return props if owner == pack else None
 
 
-def _mask(props, *keys):
-    for key in keys:
+def _mask(props):
+    for key in OWNER_KEYS:
         if key in props:
             props[key] = None
     return props
+
+
+def _refs(props):
+    refs = evidence_refs(props)
+    return refs if isinstance(refs, list) else []
 
 
 def _path(value):
@@ -155,21 +196,31 @@ def _dialect(db):
     return SQLITE if isinstance(db, sqlite3.Connection) else POSTGRES
 
 
-def _owner(db, alias=""):
-    dialect = _dialect(db)
-    key = dialect.json_field_key("pack_id")
-    return dialect.json_field(alias + "properties", f"'{key}'").text
+def _needs_guard(db, table, pack):
+    # Probe the indexed expression before a streaming cursor can emit any rows.
+    if _dialect(db) is POSTGRES:
+        return False
+    source = table == "doc_sources"
+    col = "metadata" if source else "properties"
+    try:
+        for key in (("pack_id", "source") if source else ("pack_id",)):
+            match = SQLITE.json_get(col, key)
+            _query(db, f"SELECT count(*) FROM {table} WHERE {match}=:p", p=pack).fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "malformed JSON":
+            raise
+        return True
+    return False
 
 
-def _in_pack(db, alias=""):
+def _in_pack(db, alias="", *, safe=False):
     dialect = _dialect(db)
     col = alias + "properties"
-    # Keep the first expression identical to the pack index.
-    match = dialect.json_get(col, "pack_id")
+    field = dialect.json_get_safe if safe else dialect.json_get
+    match = field(col, "pack_id")
     guard = dialect.json_truthy_text(col, "pack_id")
     where = f"{match}=:p AND {guard} IS NOT NULL"
     if dialect is POSTGRES:
-        # PostgreSQL also returns text for JSON numbers.
         where += f" AND jsonb_typeof({col}->'pack_id')='string'"
     return where
 
@@ -178,93 +229,96 @@ def _content(props):
     return {k: v for k, v in props.items() if k not in ("id", "space")}
 
 
-def _nodes(graph, docs, pack, counts):
+def _nodes(graph, docs, pack, counts, guards, unreadable):
     records = iter(_query(docs, "SELECT node_id,space,node_type,properties FROM doc_nodes "
-                          f"WHERE {_in_pack(docs)}" + _order(docs, "node_id", "space"), p=pack))
+                          f"WHERE {_in_pack(docs, safe=guards['doc_nodes'])}"
+                          + _order(docs, "node_id", "space"), p=pack))
     doc = next(records, None)
-    last = None
     for key, space, kind, raw in _query(
         graph, "SELECT node_id,space_id,node_type,properties FROM graph_nodes "
-        f"WHERE {_in_pack(graph)}" + _order(graph, "node_id"), p=pack
+        f"WHERE {_in_pack(graph, safe=guards['graph_nodes'])}" + _order(graph, "node_id"), p=pack
     ):
-        if key == last:
-            raise AdminError("duplicate_id")
-        last = key
-        props = _content(_json(raw))
         while doc and tuple(doc[:2]) < (key, space or ""):
             counts["documents_without_node"] += 1
             doc = next(records, None)
-        if doc and tuple(doc[:2]) == (key, space):
-            stored = _json(doc[3])
-            if kind != doc[2] or canonical_json(props) != canonical_json(_content(stored)):
-                counts["documents_differ"] += 1
-            props = stored
+        matched = doc if doc and tuple(doc[:2]) == (key, space) else None
+        if matched:
             doc = next(records, None)
+        props = _properties(raw, pack)
+        if props is None:
+            unreadable.add(key)
+            counts["rows_unreadable"] += 1
+            continue
+        props = _content(props)
+        if matched:
+            stored = _properties(matched[3], pack)
+            if stored is None:
+                counts["documents_unreadable"] += 1
+            else:
+                if kind != matched[2] or canonical_json(props) != canonical_json(_content(stored)):
+                    counts["documents_differ"] += 1
+                props = stored
         else:
             counts["nodes_without_document"] += 1
-        yield {"id": key, "label": display_label(props, key), "space": space, "node_type": kind,
-               "properties": _mask(props, "owner_id"), "evidence_refs": evidence_refs(props),
-               "quality": props.get("quality") or {}}
+        props = without_fork_source(_mask(props))
+        label, quality = display_label(props, key), props.get("quality")
+        yield {"id": key, "label": label if isinstance(label, str) else key, "space": space,
+               "node_type": kind, "properties": props, "evidence_refs": _refs(props),
+               "quality": quality if isinstance(quality, dict) else {}}
     counts["documents_without_node"] += int(doc is not None) + sum(1 for _ in records)
 
 
-_JOIN = (" FROM graph_edges e LEFT JOIN graph_nodes a ON a.node_id=e.from_id "
-         "LEFT JOIN graph_nodes b ON b.node_id=e.to_id ")
-
-
-def _incoming(graph, pack):
+def _incoming(graph, pack, guards):
     # UNION counts each edge once when both ends belong to the pack.
+    node = _in_pack(graph, "n.", safe=guards["graph_nodes"])
+    edge = _in_pack(graph, "e.", safe=guards["graph_edges"])
+    valid = json_valid_expr("e.properties") if guards["graph_edges"] else "TRUE"
     hits = " UNION ".join(
         "SELECT e.from_id,e.relation,e.to_id FROM graph_nodes n "
         f"JOIN graph_edges e ON e.{end}=n.node_id "
-        f"WHERE {_in_pack(graph, 'n.')} AND NOT COALESCE({_in_pack(graph, 'e.')}, FALSE)"
+        f"WHERE {node} AND {valid} AND NOT COALESCE({edge}, FALSE)"
         for end in ("from_id", "to_id"))
     return _query(graph, f"SELECT count(*) FROM ({hits}) AS hits", p=pack).fetchone()[0]
 
 
-def _edges(graph, pack, counts):
-    left, right = _owner(graph, "a."), _owner(graph, "b.")
-    # Length prefixes keep triples distinct even when ids contain delimiters.
-    field = _dialect(graph).json_get
-    ids = ", ".join(f"nullif(CAST({field('e.properties', k)} AS text), '')"
-                    for k in ("id", "edge_id", "uuid"))
-    key = (f"coalesce({ids}, 'edge:'||length(e.from_id)||':'||e.from_id||"
-           "length(e.relation)||':'||e.relation||e.to_id)")
-    sql = (f"SELECT {key}, e.from_id,e.to_id,a.space_id,b.space_id,e.relation,e.properties,"
-           f"{left},{right},a.node_id,b.node_id,e.from_type,e.to_type" + _JOIN +
-           f"WHERE {_in_pack(graph, 'e.')}" +
-           _order(graph, key, "e.from_id", "e.relation", "e.to_id"))
-    for row in _query(graph, sql, p=pack):
-        eid, a, b, sa, sb, rel, raw, x, y, first, last, ta, tb = row
-        if first is None or last is None:
+def _edges(graph, pack, counts, guards, unreadable):
+    where = _in_pack(graph, "e.", safe=guards["graph_edges"])
+    left = _in_pack(graph, "a.", safe=guards["graph_nodes"])
+    right = _in_pack(graph, "b.", safe=guards["graph_nodes"])
+    sql = ("SELECT e.from_id,e.to_id,a.space_id,b.space_id,e.relation,e.properties,"
+           f"({left}),({right}),a.node_id,b.node_id,e.from_type,e.to_type "
+           "FROM graph_edges e LEFT JOIN graph_nodes a ON a.node_id=e.from_id "
+           "LEFT JOIN graph_nodes b ON b.node_id=e.to_id "
+           f"WHERE {where}" + _order(graph, "e.from_id", "e.relation", "e.to_id"))
+    for a, b, sa, sb, rel, raw, x, y, first, last, ta, tb in _query(graph, sql, p=pack):
+        props = _properties(raw, pack)
+        if props is None:
+            counts["rows_unreadable"] += 1
+        elif first is None or last is None or a in unreadable or b in unreadable:
             counts["edges_without_node"] += 1
-        elif x != pack or y != pack:
+        elif not x or not y:
             counts["edges_to_other_packs"] += 1
         else:
-            props = _mask(_json(raw), "owner_id")
-            yield {"id": str(eid), "from_id": a, "to_id": b, "from_space": sa, "to_space": sb,
-                   "from_type": ta, "to_type": tb, "relation": rel, "properties": props,
-                   "confidence": props.get("confidence"),
-                   "evidence_refs": evidence_refs(props)}
+            confidence = props.get("confidence")
+            yield {"id": f"edge:{len(a)}:{a}{len(rel)}:{rel}{b}", "from_id": a, "to_id": b,
+                   "from_space": sa, "to_space": sb, "from_type": ta, "to_type": tb,
+                   "relation": rel, "properties": _mask(props),
+                   "confidence": confidence if type(confidence) in (int, float) else None,
+                   "evidence_refs": _refs(props)}
 
 
-def _orphans(graph, pack, nodes):
-    where = (f"WHERE {_in_pack(graph, 'e.')} AND {_owner(graph, 'a.')}=:p "
-             f"AND {_owner(graph, 'b.')}=:p")
-    ends = " UNION ".join("SELECT e." + col + _JOIN + where for col in ("from_id", "to_id"))
-    return nodes - _query(graph, f"SELECT count(*) FROM ({ends}) AS ends", p=pack).fetchone()[0]
-
-
-def _sources(docs, pack, counts):
+def _sources(docs, pack, counts, guards):
     sql = ("SELECT s.source_id,s.text,s.metadata,i.source_id,i.source_integrity "
            "FROM doc_sources s LEFT JOIN doc_source_integrity i ON i.source_id=s.source_id"
            if _has(docs, "doc_source_integrity") else
            "SELECT s.source_id,s.text,s.metadata,NULL,NULL FROM doc_sources s")
-    field = _dialect(docs).json_get
+    dialect = _dialect(docs)
+    field = dialect.json_get_safe if guards["doc_sources"] else dialect.json_get
     sql += " WHERE " + " OR ".join(f"{field('s.metadata', k)}=:p" for k in ("pack_id", "source"))
     for key, body, raw, helper, state in _query(docs, sql + _order(docs, "s.source_id"), p=pack):
-        meta = _json(raw)
-        if ownership.source_owner(meta) != pack:
+        meta = _properties(raw, pack, source=True)
+        if meta is None:
+            counts["rows_unreadable"] += 1
             continue
         counts["sources_without_pack_id"] += int(meta.get("pack_id") != pack)
         state = decode_integrity_value(state, encoded_json=isinstance(docs, sqlite3.Connection))
@@ -273,7 +327,7 @@ def _sources(docs, pack, counts):
         if not complete and source_state_kind(state, **flags) != "unknown":
             complete = None
             counts["source_integrity_differs"] += int(helper is not None)
-        yield {"id": key, "text": body, "metadata": _mask(meta, "user_id", "owner_id"),
+        yield {"id": key, "text": body, "metadata": _mask(meta),
                "complete": complete, "text_sha256": digest}
 
 
@@ -288,7 +342,10 @@ def _write(archive, files, name, rows):
         for number, row in enumerate(rows, 1):
             value = row if isinstance(row, str) else json.dumps(
                 row, ensure_ascii=False, allow_nan=False, indent=None if lines else 2)
-            data = (value + "\n" if lines else value).encode()
+            try:
+                data = (value + "\n" if lines else value).encode()
+            except UnicodeEncodeError:
+                data = (json.dumps(row, ensure_ascii=True, allow_nan=False) + "\n").encode()
             size += len(data)
             if (lines and len(data) > MAX_LINE) or size > MAX_FILE or total + size > MAX_TOTAL:
                 raise AdminError("archive_limit", name)
@@ -302,10 +359,16 @@ def _write(archive, files, name, rows):
 def _archive(archive, cfg, pack, snapshot, event):
     graph, docs, (title, description) = snapshot
     files, counts = {}, Counter()
+    guards = {table: _needs_guard(db, table, pack) for db, table in (
+        (graph, "graph_nodes"), (graph, "graph_edges"), (docs, "doc_nodes"), (docs, "doc_sources"))}
     stats = {"status": "ok", "pack_id": pack}
+    # Both sets together hold at most one id per graph node.
+    unreadable, endpoints = set(), set()
 
     def measure(kind, rows):
         for row in rows:
+            if kind == "edges":
+                endpoints.update((row["from_id"], row["to_id"]))
             counts["local_paths"] += int(_path(row["id"]) or _path(row.get("metadata")))
             refs = row.get("evidence_refs")
             if refs:
@@ -315,15 +378,15 @@ def _archive(archive, cfg, pack, snapshot, event):
 
     def ingest():
         # A ZIP writer can open only one member at a time. Replay the pinned rows.
-        for kind, rows in (("node", _nodes(graph, docs, pack, Counter())),
-                           ("edge", _edges(graph, pack, Counter()))):
+        for kind, rows in (("node", _nodes(graph, docs, pack, Counter(), guards, unreadable)),
+                           ("edge", _edges(graph, pack, Counter(), guards, unreadable))):
             for row in rows:
                 yield {"kind": kind, "payload": row}
 
     for kind, name, rows in (
-        ("nodes", "graph/nodes.jsonl", _nodes(graph, docs, pack, counts)),
-        ("edges", "graph/edges.jsonl", _edges(graph, pack, counts)),
-        ("sources", "sources/index.jsonl", _sources(docs, pack, counts)),
+        ("nodes", "graph/nodes.jsonl", _nodes(graph, docs, pack, counts, guards, unreadable)),
+        ("edges", "graph/edges.jsonl", _edges(graph, pack, counts, guards, unreadable)),
+        ("sources", "sources/index.jsonl", _sources(docs, pack, counts, guards)),
     ):
         _write(archive, files, name, measure(kind, rows))
         stats[kind] = files[name]["rows"]
@@ -331,9 +394,9 @@ def _archive(archive, cfg, pack, snapshot, event):
     _write(archive, files, "evidence/index.jsonl", ())
     _write(archive, files, "neo4j/opencrab_ingest.jsonl", ingest())
     nodes, edges = stats["nodes"], stats["edges"]
-    counts["incoming_from_other_packs"] = _incoming(graph, pack)
+    counts["incoming_from_other_packs"] = _incoming(graph, pack, guards)
     report = assembler.quality_report(
-        edges, _orphans(graph, pack, nodes), 0, counts["nodes"], counts["nodes"],
+        edges, nodes - len(endpoints), 0, counts["nodes"], counts["nodes"],
         counts["edges"], counts["edges"], counts["with_edges"])
     label = pack if title is None else title
     static = assembler.static_artifacts(label, nodes, edges)
@@ -354,10 +417,10 @@ def _archive(archive, cfg, pack, snapshot, event):
     _write(archive, files.copy(), "manifest.json", [manifest])
     stats["left_out"] = {k: counts[k] for k in (
         "documents_without_node", "edges_to_other_packs", "edges_without_node",
-        "incoming_from_other_packs")}
+        "incoming_from_other_packs", "rows_unreadable")}
     stats["notes"] = {k: counts[k] for k in (
         "nodes_without_document", "documents_differ", "sources_without_pack_id",
-        "source_integrity_differs", "local_paths")}
+        "source_integrity_differs", "local_paths", "documents_unreadable")}
     return stats
 
 
@@ -373,12 +436,10 @@ def export_pack(cfg, pack: str, output: Path) -> dict:
 
     event("started")
     created = None
-    error = "snapshot_unavailable"
     try:
         with ExitStack() as stack:
             snapshot = stack.enter_context(_snapshot(cfg, pack))
             event("snapshot")
-            error = "io_error"
             try:
                 fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
             except FileExistsError:
@@ -405,4 +466,4 @@ def export_pack(cfg, pack: str, output: Path) -> dict:
                 raise AdminError("io_error", error_detail(cleanup)) from None
         if isinstance(exc, AdminError) or not isinstance(exc, Exception):
             raise
-        raise AdminError(error, error_detail(exc)) from None
+        raise AdminError(error_name(exc), error_detail(exc)) from None

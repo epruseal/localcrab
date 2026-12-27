@@ -189,7 +189,9 @@ def _check_string(value: Any, *, allow_empty: bool = False) -> str:
     return value
 
 
-def _validate_json(value: Any, *, _seen: set[int] | None = None) -> None:
+def _validate_json(
+    value: Any, *, _seen: set[int] | None = None, _allow_surrogates: bool = False,
+) -> None:
     """Validate the intentionally narrow JSON value grammar.
 
     ``dict`` and ``list`` values can be cyclic in Python even though JSON
@@ -198,7 +200,7 @@ def _validate_json(value: Any, *, _seen: set[int] | None = None) -> None:
     unsupported value instead of recursing until the interpreter raises.
     """
     if value is None or isinstance(value, (bool, str, int)):
-        if isinstance(value, str):
+        if isinstance(value, str) and not _allow_surrogates:
             try:
                 value.encode("utf-8")  # rejects lone surrogates
             except UnicodeError as exc:
@@ -217,18 +219,19 @@ def _validate_json(value: Any, *, _seen: set[int] | None = None) -> None:
         try:
             if isinstance(value, (list, tuple)):
                 for item in value:
-                    _validate_json(item, _seen=seen)
+                    _validate_json(item, _seen=seen, _allow_surrogates=_allow_surrogates)
             else:
                 for key, item in value.items():
                     if not isinstance(key, str):
                         raise GraphPropertyValidationError("graph properties object keys must be strings")
                     try:
-                        key.encode("utf-8")  # rejects lone surrogates
+                        if not _allow_surrogates:
+                            key.encode("utf-8")
                     except UnicodeError as exc:
                         raise GraphPropertyValidationError(
                             "graph properties object keys must not contain lone surrogate code points"
                         ) from exc
-                    _validate_json(item, _seen=seen)
+                    _validate_json(item, _seen=seen, _allow_surrogates=_allow_surrogates)
         finally:
             seen.remove(marker)
         return
@@ -251,10 +254,14 @@ class PropertyDecodeDepthError(GraphPropertyValidationError):
     """JSON 디코더가 중첩 깊이를 처리하지 못했다."""
 
 
-def parse_properties_object(value: Any, *, _classify_decode_depth: bool = False) -> dict[str, Any]:
+def parse_properties_object(
+    value: Any, *, _classify_decode_depth: bool = False, _allow_surrogates: bool = False,
+) -> dict[str, Any]:
     """Decode a stored graph-properties value without accepting duplicate keys.
 
     ``_classify_decode_depth``는 공유 원본 getter의 직접 디코더 오류만 분류한다.
+
+    Only pack export accepts lone surrogates. It escapes them in the archive.
 
     SQLite returns JSON text while PostgreSQL and the native graph drivers
     may already return a mapping.  Provenance plans must observe the same
@@ -268,7 +275,7 @@ def parse_properties_object(value: Any, *, _classify_decode_depth: bool = False)
             raise GraphPropertyValidationError("malformed graph properties") from exc
     if isinstance(value, Mapping):
         obj = thaw_json(value)
-        _validate_json(obj)
+        _validate_json(obj, _allow_surrogates=_allow_surrogates)
         return obj
     if not isinstance(value, str) or not value:
         raise GraphPropertyValidationError("malformed graph properties")
@@ -291,7 +298,7 @@ def parse_properties_object(value: Any, *, _classify_decode_depth: bool = False)
         raise GraphPropertyValidationError("malformed graph properties") from exc
     if not isinstance(parsed, dict):
         raise GraphPropertyValidationError("malformed graph properties")
-    _validate_json(parsed)
+    _validate_json(parsed, _allow_surrogates=_allow_surrogates)
     return parsed
 
 

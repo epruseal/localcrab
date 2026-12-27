@@ -608,22 +608,18 @@ opencrab manifest --space evidence --json-output
 
 ## 팩 내보내기 (선택 기능)
 
-로컬 사용자가 읽을 수 있는 팩 하나를 **OpenCrab Pack v1 ZIP**으로 저장합니다.
+로컬 사용자가 읽을 수 있는 팩 하나를 [OpenCrab Pack v1 ZIP](./docs/opencrab-pack-v1.md)으로 저장합니다.
 
 ```bash
 opencrab packs export garden -o garden.zip
 ```
 
-ZIP을 풀면 그래프와 원문을 JSONL로 살펴보고 파일별 SHA-256으로 내용을 대조할 수 있습니다.
+`left_out`은 담지 못한 행을 사유별로 셉니다.
+`notes`는 담은 행에서 확인할 사항을 항목별로 셉니다.
+
 판본이 있는 팩은 내보낼 수 없습니다. 기존 파일은 덮어쓰지 않습니다.
-결과의 `left_out`은 빠진 행을, `notes`는 담은 행에서 확인할 사항을 셉니다.
+`legacy_graph_layout`이면 먼저 `scripts/migrate_graph_identity.py`로 옛 그래프를 옮기세요.
 원문과 속성에 경로나 민감한 내용이 남을 수 있으니 공유 전에 확인하세요.
-
-`export-neo4j-pack`은 그래프를 JSONL로 내보내고 `assemble-pack-v1`은 준비한 폴더를 ZIP으로 묶습니다.
-
-[OpenCrab Pack v1 ZIP 형식](./docs/opencrab-pack-v1.md)
-
-`opencrab/pack/`(팩 빌드, 검증, 적재, 내보내기 공용 라이브러리) 모듈 지도와 설계 원칙은 [팩 계약 계층](./docs/pack-contract-layer.md) 참고.
 
 ### CrabHarness
 

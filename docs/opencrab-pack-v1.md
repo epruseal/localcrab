@@ -11,33 +11,43 @@ The ZIP must be useful in two places:
 
 ## LocalCrab에서 적재한 팩 내보내기
 
-`opencrab packs export garden -o garden.zip`은 한 시점의 팩을 읽는다.
-아래 필수 파일에 `sources/index.jsonl`을 더한다. 원문이 없어도 빈 파일을 쓴다.
-기존 그래프 판독기는 이 파일과 manifest의 `transfer`를 건너뛸 수 있다.
+`opencrab packs export garden -o garden.zip`은 판본이 없는 팩을 한 시점에서 읽는다.
+필수 파일에 원문 파일 `sources/index.jsonl`을 더한다. 원문이 없으면 빈 파일을 쓴다.
+기존 그래프 판독기는 원문 파일과 manifest의 `transfer`를 건너뛸 수 있다.
 내보내기는 문법 검사나 게시 승인을 뜻하지 않는다.
+
+다섯 파일과 PostgreSQL에서는 데이터 폴더에 잠금 파일을 쓸 수 있어야 한다.
+다섯 파일에서는 그래프와 문서를 고정한 뒤 등록부가 달라졌으면 `snapshot_unavailable`로 끝낸다.
+SQLite가 롤백 저널을 쓰면 내보내는 동안 다른 쓰기가 기다린다.
+팩 색인을 쓰면 읽는 시간은 대체로 팩 크기를 따른다. 색인이 없으면 표 전체를 훑는다.
+복합 키를 쓰는 옛 그래프(`legacy_graph_layout`)는 먼저 `scripts/migrate_graph_identity.py`로 옮긴다.
+SIGINT나 SIGTERM으로 중단하면 표준 출력에 JSON을 쓰지 않는다.
 
 ```json
 {"id":"seed","text":"","metadata":{"pack_id":"garden","user_id":null},"complete":true,"text_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
 ```
 
 - 원문은 노드 유무와 관계없이 소유 팩으로 고른다. 옛 행은 `source`가 팩 이름일 수 있다.
-  `text_sha256`은 저장한 본문을 UTF-8로 인코딩해 계산한다. 빈 글도 해시한다.
-  `complete`는 온전함 표시와 해시가 맞으면 `true`, 저장된 상태가 `unknown`이면 `false`다.
-  표시가 없거나 잘못됐으면 `null`이다. 해시가 다를 때도 `null`로 쓰고 `source_integrity_differs`에 센다.
-- 노드의 공간과 유형은 그래프 열을 쓴다. 같은 팩, 공간과 id의 문서가 있으면 그 속성과 키 순서를 쓴다.
-  없으면 그래프 속성에서 `id`와 `space`를 뺀다. 표시용 필드는 속성에 합치지 않는다.
-- 엣지는 소유 팩이 같고 두 끝이 모두 팩 안에 있을 때만 담는다. 관계의 대소문자와
-  엣지에 저장된 `from_type`, `to_type`을 보존한다. id는 속성의 `id`, `edge_id`, `uuid` 순으로 찾는다.
-  없으면 출발 id, 관계, 도착 id를 잇는다. 앞의 두 값에는 글자 수와 구분자를 붙인다.
-- 노드와 엣지 속성의 `owner_id`, 원문 metadata의 `user_id`와 `owner_id`는 있으면 `null`로 바꾼다.
-  없는 키는 더하지 않는다. `pack_id`는 유지한다. 다른 값은 익명화하지 않는다.
-  `local_paths`는 id나 원문 metadata 값에 절대 경로가 보이는 행을 한 번씩 센다.
-- 그래프에 없는 문서, 다른 팩에 걸친 엣지와 끝이 없는 엣지는 빼고 `left_out`에 센다.
-  벡터, 색인, 소유자와 공개 설정, 감사 기록, 저장 시각은 담지 않는다. 판본이 있으면 거부한다.
+  `text_sha256`은 빈 글을 포함해 저장된 본문의 UTF-8 바이트로 계산한다.
+  `complete`는 온전함 표시와 해시가 맞으면 `true`, `unknown`이면 `false`, 그 밖에는 `null`이다.
+  중복 키가 든 표시는 `unknown`으로 본다. 해시 불일치와 잘못된 표시는 `notes.source_integrity_differs`에 센다.
+- 노드의 공간과 유형은 그래프 열을, 속성과 키 순서는 팩, 공간, id가 같은 문서를 따른다.
+  문서가 없거나(`notes.nodes_without_document`) 읽지 못하면(`notes.documents_unreadable`)
+  그래프 속성에서 `id`와 `space`를 뺀다. 표시용 필드는 속성에 합치지 않는다. 근거 참조는 목록일 때만 표시하고 센다.
+- 엣지와 양쪽 노드가 모두 이 팩에 속해야 담는다. 기본 키인 `from_id`, `relation`, `to_id` 순으로 정렬한다.
+  관계의 대소문자와 `from_type`, `to_type`을 보존한다.
+  엣지의 `id`는 출발 id, 관계, 도착 id로 만들고, 속성의 `id`, `edge_id`, `uuid`는 속성에 그대로 둔다.
+- 노드와 엣지 속성, 원문 metadata에 있는 `user_id`와 `owner_id`만 `null`로 바꾼다.
+  옛 포크 앵커의 `forked_from`은 빼고 `pack_id`는 유지한다. 다른 값은 익명화하지 않는다.
+  `notes.local_paths`는 id나 원문 metadata 값에 절대 경로가 보이는 행을 한 번씩 센다.
+- `left_out`은 그래프에 없는 문서와 다른 팩에 걸친 엣지 등 빠진 행을 센다.
+  조회한 노드, 엣지, 원문 중 속성이나 metadata를 읽지 못하거나 소유가 다르면 `left_out.rows_unreadable`에 센다.
+  객체가 아니거나 중복 키나 유한하지 않은 수가 있으면 행을 뺀다. 짝 없는 서로게이트는 해당 행만 이스케이프해 담는다.
+  끝 노드가 없거나 그 노드를 읽지 못하면 엣지를 `left_out.edges_without_node`에 센다. 고아 노드 수는 담은 엣지로 계산한다.
+  벡터, 색인, 소유자와 공개 설정, 감사 기록, 저장 시각은 담지 않는다.
 
-manifest의 `artifacts.sources`는 `sources/index.jsonl`이다. `counts.chunks`는 원문 행 수다.
-`description`과 `transfer.title`은 등록부의 값이다. `null`과 빈 글을 구별한다.
-등록부 제목이 `null`이면 v1의 `title`에는 팩 id를 쓴다.
+manifest의 `artifacts.sources`는 원문 파일 경로이고 `counts.chunks`는 원문 행 수다.
+`description`과 `transfer.title`은 등록부의 `null`과 빈 글을 구별한다. 제목이 `null`이면 v1의 `title`에는 팩 id를 쓴다.
 
 | transfer 필드 | 뜻 |
 | --- | --- |
@@ -48,6 +58,7 @@ manifest의 `artifacts.sources`는 `sources/index.jsonl`이다. `counts.chunks`�
 
 ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지다.
 압축 전 한 파일은 8 GiB까지다. manifest를 포함한 전체는 16 GiB까지다.
+`archive_limit`의 `detail`은 한도를 넘긴 ZIP 내부 파일 이름이다.
 명령의 `bytes`와 `sha256`은 닫은 ZIP 전체를 가리킨다. 생성 시각에 따라 ZIP의 해시는 달라진다.
 
 ## Packaging Pipeline

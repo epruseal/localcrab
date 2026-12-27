@@ -283,6 +283,30 @@ class PGGraphStore(_SqlGraphStoreBase):
             )
             logger.warning("PGGraphStore init failed: %s", safe_error_text(exc))
 
+    @staticmethod
+    def _identity_schema(conn: Any, schema: str) -> str:
+        """Check graph identity on a pinned connection without opening a store."""
+        from sqlalchemy import text
+
+        def primary_key(table: str) -> tuple[str, ...]:
+            rows = conn.execute(text(
+                "SELECT kcu.column_name FROM information_schema.table_constraints tc "
+                "JOIN information_schema.key_column_usage kcu "
+                "ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema "
+                "AND tc.table_name=kcu.table_name WHERE tc.table_schema=:schema "
+                "AND tc.table_name=:table AND tc.constraint_type='PRIMARY KEY' "
+                "ORDER BY kcu.ordinal_position"
+            ), {"schema": schema, "table": table}).fetchall()
+            return tuple(r[0] for r in rows)
+
+        nodes, edges = primary_key("graph_nodes"), primary_key("graph_edges")
+        if nodes == ("node_id",) and edges == ("from_id", "relation", "to_id"):
+            return "target"
+        legacy = ("from_type", "from_id", "relation", "to_type", "to_id")
+        if nodes == ("node_type", "node_id") and edges == legacy:
+            return "legacy"
+        return "partial"
+
     def _classify_schema(self, connection: Any | None = None) -> str:
         """Read-only startup classification of graph-owned objects."""
         if isinstance(connection, GraphTx):
@@ -299,8 +323,7 @@ class PGGraphStore(_SqlGraphStoreBase):
             cols = {}
             for table in tables:
                 cols[table] = conn.execute(self._text("SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema=:schema AND table_name=:table ORDER BY ordinal_position"), {"schema": self._schema, "table": table}).fetchall()
-            n_pk = tuple(r[0] for r in conn.execute(self._text("SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=:schema AND tc.table_name='graph_nodes' AND tc.constraint_type='PRIMARY KEY' ORDER BY kcu.ordinal_position"), {"schema": self._schema}).fetchall())
-            e_pk = tuple(r[0] for r in conn.execute(self._text("SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=:schema AND tc.table_name='graph_edges' AND tc.constraint_type='PRIMARY KEY' ORDER BY kcu.ordinal_position"), {"schema": self._schema}).fetchall())
+            identity = self._identity_schema(conn, self._schema)
             target_meta_n = [(c.name, "text", "NO" if c.not_null else "YES") for c in GRAPH_STORE_SCHEMA.tables[0].columns]
             target_meta_e = [(c.name, "text", "NO") for c in GRAPH_STORE_SCHEMA.tables[1].columns]
             actual_n = [(r[0], r[1], r[2]) for r in cols["graph_nodes"]]
@@ -360,11 +383,7 @@ class PGGraphStore(_SqlGraphStoreBase):
             # classified as partial instead of slipping through.
             if conn.execute(self._text("SELECT 1 FROM pg_class v JOIN pg_namespace vn ON vn.oid=v.relnamespace JOIN pg_rewrite rw ON rw.ev_class=v.oid JOIN pg_depend d ON d.objid=rw.oid JOIN pg_class dep ON dep.oid=d.refobjid JOIN pg_namespace dn ON dn.oid=dep.relnamespace WHERE vn.nspname=:schema AND dn.nspname=:schema AND dep.relname IN ('graph_nodes','graph_edges') AND v.relkind IN ('v','m') AND v.relname NOT IN ('graph_nodes','graph_edges') LIMIT 1"), {"schema": self._schema}).fetchone():
                 return "partial"
-            if n_pk == ("node_id",) and e_pk == ("from_id", "relation", "to_id"):
-                return "target"
-            if n_pk == ("node_type", "node_id") and e_pk == ("from_type", "from_id", "relation", "to_type", "to_id"):
-                return "legacy"
-            return "partial"
+            return identity
 
     @property
     def schema_state(self) -> str:

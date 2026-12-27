@@ -6,6 +6,7 @@ import errno
 import hashlib
 import json
 import re
+import signal
 import sqlite3
 import tracemalloc
 import zipfile
@@ -22,7 +23,7 @@ from opencrab.locking import held_write_lock_dir, write_lock
 from opencrab.pack import assembler, export
 from opencrab.pack.ownership import create_pack
 from opencrab.versions.admin import AdminError
-from tests._pack_dates_env import DatesEnv
+from tests._pack_dates_env import DatesEnv, store_edge
 from tests._version_env import OTHER, PACK
 from tests._version_pg_env import PG_URL
 from tests.test_single_file_store import _binding_parts
@@ -31,12 +32,14 @@ needs_pg = pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
 SQLITE = ["single", "five"]
 LAYOUTS = [*SQLITE, pytest.param("pg", marks=needs_pg)]
 LEFT = {
+    "rows_unreadable",
     "documents_without_node",
     "edges_to_other_packs",
     "edges_without_node",
     "incoming_from_other_packs",
 }
 NOTES = {
+    "documents_unreadable",
     "nodes_without_document",
     "documents_differ",
     "sources_without_pack_id",
@@ -233,15 +236,15 @@ def test_differences(tmp_path, monkeypatch):
         d.commit()
         path = tmp_path / "old.zip"
         result = _run(e, path)
-        assert result["notes"] == dict.fromkeys(NOTES, 1)
-        assert result["left_out"] == dict.fromkeys(LEFT, 1)
+        assert result["notes"] == dict.fromkeys(NOTES, 1) | {"documents_unreadable": 0}
+        assert result["left_out"] == dict.fromkeys(LEFT, 1) | {"rows_unreadable": 0}
         with zipfile.ZipFile(path) as z:
             a, b, _ = _rows(z, "graph/nodes.jsonl")
             assert a["properties"] == {"pack_id": PACK, "name": "문서"}
             assert a["node_type"] == "Document"
             assert b["properties"] == {"title": "b", "pack_id": PACK, "owner_id": None}
-            edge, _ = _rows(z, "graph/edges.jsonl")
-            assert edge["relation"] == "LINK" and edge["id"] == "A"
+            _, edge = _rows(z, "graph/edges.jsonl")
+            assert edge["relation"] == "LINK" and edge["id"] == "edge:1:b4:LINKa"
             assert edge["properties"] == props | {"owner_id": None}
             old, stale, absent = _rows(z, "sources/index.jsonl")
             assert old["complete"] is False and old["metadata"]["source"] == PACK
@@ -327,20 +330,37 @@ def test_refusals(tmp_path, monkeypatch):
         refused("local_principal_required")
 
 
-def test_duplicate_and_rollback(tmp_path, monkeypatch):
-    """중복 id는 거부한다. 중복을 없앤 뒤 롤백 저널 방식의 파일도 내보낸다."""
+def test_legacy_and_rollback(tmp_path, monkeypatch):
+    """복합 키를 쓰는 그래프는 거부한다. 현행 키를 쓰는 롤백 저널은 읽는다."""
+    from opencrab.cli import main
+
     with store(tmp_path, monkeypatch) as e:
         g = e.graph._conn
-        g.execute("ALTER TABLE graph_nodes RENAME TO old_nodes")
-        g.execute("CREATE TABLE graph_nodes AS SELECT * FROM old_nodes")
-        g.execute("INSERT INTO graph_nodes SELECT * FROM old_nodes WHERE node_id='a'")
-        g.commit()
+        g.executescript("""
+            ALTER TABLE graph_nodes RENAME TO old_nodes;
+            ALTER TABLE graph_edges RENAME TO old_edges;
+            CREATE TABLE graph_nodes(node_type TEXT NOT NULL, node_id TEXT NOT NULL,
+                space_id TEXT, properties TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY(node_type,node_id));
+            CREATE TABLE graph_edges(from_type TEXT NOT NULL, from_id TEXT NOT NULL,
+                relation TEXT NOT NULL, to_type TEXT NOT NULL, to_id TEXT NOT NULL,
+                properties TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY(from_type,from_id,relation,to_type,to_id));
+            INSERT INTO graph_nodes SELECT * FROM old_nodes;
+            INSERT INTO graph_edges SELECT * FROM old_edges;
+            INSERT INTO graph_nodes VALUES ('Entity','a','concept','{"pack_id":"p2"}');
+        """)
         path = tmp_path / "old.zip"
-        with pytest.raises(AdminError, match="duplicate_id"):
-            _run(e, path)
-        assert not path.exists()
-        g.execute("DROP TABLE graph_nodes")
-        g.execute("ALTER TABLE old_nodes RENAME TO graph_nodes")
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        result = CliRunner().invoke(main, ["packs", "export", PACK, "-o", str(path)])
+        assert result.exit_code == 1 and not path.exists()
+        assert json.loads(result.stdout) == {
+            "error": "legacy_graph_layout",
+            "detail": "Run scripts/migrate_graph_identity.py first.",
+        }
+        for table in ("nodes", "edges"):
+            g.execute(f"DROP TABLE graph_{table}")
+            g.execute(f"ALTER TABLE old_{table} RENAME TO graph_{table}")
         g.commit()
         e.graph.close()
         with closing(sqlite3.connect(e._base.paths["graph"])) as db:
@@ -398,16 +418,16 @@ def test_cli(tmp_path, monkeypatch):
             raise PermissionError(errno.EACCES, "absent-pack", str(path))
 
         monkeypatch.setattr("opencrab.config.get_settings", denied)
-        assert invoke(PACK, path, 1) == {"error": "snapshot_unavailable", "detail": "EACCES"}
+        assert invoke(PACK, path, 1) == {"error": "io_error", "detail": "EACCES"}
 
 
 def test_io_detail(tmp_path, monkeypatch):
     """실패한 ZIP을 지운다. 예외 문장과 파일명은 공개하지 않는다."""
     with store(tmp_path, monkeypatch) as e:
         path = tmp_path / "failed.zip"
-        for failure, detail in (
-            (OSError(errno.ENOSPC, "private", str(path)), "ENOSPC"),
-            (RuntimeError(str(path)), "RuntimeError"),
+        for failure, reason, detail in (
+            (OSError(errno.ENOSPC, "private", str(path)), "io_error", "ENOSPC"),
+            (sqlite3.OperationalError(str(path)), "snapshot_unavailable", "OperationalError"),
         ):
 
             def fail(*args):
@@ -416,7 +436,7 @@ def test_io_detail(tmp_path, monkeypatch):
             monkeypatch.setattr(export, "_write", fail)
             with pytest.raises(AdminError) as caught:
                 _run(e, path)
-            assert caught.value.payload() == {"error": "io_error", "detail": detail}
+            assert caught.value.payload() == {"error": reason, "detail": detail}
             assert not path.exists()
 
 
@@ -493,7 +513,7 @@ def test_read_only(tmp_path, monkeypatch, layout):
 
         scoped.setattr(sqlite3, "connect", observe)
         _run(e, tmp_path / "read.zip")
-        assert sum(sql == "BEGIN" for sql, _ in calls) == (1 if layout == "single" else 3)
+        assert sum(sql == "BEGIN" for sql, _ in calls) == (1 if layout == "single" else 4)
         assert all(sql.startswith(("SELECT", "PRAGMA", "BEGIN", "ROLLBACK")) for sql, _ in calls)
         if layout == "single":
             assert all(not held for _, held in calls)
@@ -630,3 +650,203 @@ def test_indexed_reads(tmp_path, monkeypatch):
                     scan = re.match(r"SCAN (?:TABLE )?(\w+)", step)
                     assert not scan or scan[1] not in names, plan
             assert seen == tables
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_display_and_privacy(tmp_path, monkeypatch, layout):
+    """표시용 값은 형을 확인한다. 관리 키와 옛 포크의 출처는 호환 파일에서도 가린다."""
+    with store(tmp_path, monkeypatch, layout) as e:
+        tag = {"pack_id": PACK, "owner_id": e.user_id, "user_id": create_user(e.sql, "peer")}
+        props = {
+            "a": {
+                "created_by": "localcrab-mcp:pack_fork",
+                "forked_from": "hidden-origin",
+                "evidence_refs": 3,
+                "quality": True,
+            },
+            "b": {"evidence_refs": [], "evidence_ids": ["leaf"], "forked_from": "ordinary"},
+        }
+        for key, extra in props.items():
+            e.raw(lambda: e.docs.upsert_node_doc("resource", "Document", key, tag | extra))
+        for rel, refs in (("links", True), ("names", {"leaf": 3}), ("reads", "leaf")):
+            store_edge(
+                e,
+                ("Document", "a"),
+                rel,
+                ("Document", "b"),
+                tag | {"evidence_ids": refs, "confidence": refs},
+            )
+        e.raw(
+            lambda: e.docs.upsert_source(
+                "outside",
+                "foreign-body",
+                {
+                    "source": PACK,
+                    "pack_id": OTHER,
+                },
+            ),
+            pack=OTHER,
+        )
+        path = tmp_path / "display.zip"
+        assert _run(e, path)["left_out"]["rows_unreadable"] == 1
+        with zipfile.ZipFile(path) as z:
+            payload = b"".join(z.read(name) for name in z.namelist())
+            for value in (e.user_id, tag["user_id"], "hidden-origin", "foreign-body"):
+                assert value.encode() not in payload
+            a, b, _ = _rows(z, "graph/nodes.jsonl")
+            assert a["properties"]["evidence_refs"] == 3 and a["properties"]["quality"] is True
+            assert a["evidence_refs"] == [] and a["quality"] == {}
+            assert b["evidence_refs"] == ["leaf"] and b["properties"]["forked_from"] == "ordinary"
+            _, *edges = _rows(z, "graph/edges.jsonl")
+            assert [r["properties"]["evidence_ids"] for r in edges] == [True, {"leaf": 3}, "leaf"]
+            for row in [a, b, *edges]:
+                assert row["properties"]["user_id"] is row["properties"]["owner_id"] is None
+            assert all(r["evidence_refs"] == [] and r["confidence"] is None for r in edges)
+            assert json.loads(z.read("quality/report.json"))["counts"]["missing_evidence_refs"] == 1
+
+
+@pytest.mark.parametrize("layout", SQLITE)
+def test_bad_rows(tmp_path, monkeypatch, layout):
+    """중복 키와 유한하지 않은 수는 걸러 낸다. 짝 없는 서로게이트는 보존한다."""
+    from opencrab.common.graph_identity import parse_properties_object
+
+    with store(tmp_path, monkeypatch, layout) as e:
+        duplicate = '{"pack_id":"p1","pack_id":"p2","title":"private-node"}'
+        bad = '{"pack_id":"p1","bad":1e999}'
+        escaped = r'{"pack_id":"p1","name":"\ud800","\udc00":["\ud800"]}'
+        with pytest.raises(ValueError):
+            parse_properties_object(escaped)
+        with closing(sqlite3.connect(e._base.paths["graph"])) as db:
+            db.execute("UPDATE graph_nodes SET properties=? WHERE node_id='a'", (duplicate,))
+            db.execute("UPDATE graph_nodes SET properties=? WHERE node_id='s1'", (escaped,))
+            db.execute(
+                "INSERT INTO graph_edges VALUES ('Document','b','r','Document','s1',?)", (bad,)
+            )
+            db.commit()
+        with closing(sqlite3.connect(e._base.paths["doc"])) as db:
+            db.execute("UPDATE doc_nodes SET properties=? WHERE node_id='s1'", (escaped,))
+            db.execute(
+                "UPDATE doc_nodes SET properties=? WHERE node_id='b'",
+                ('{"pack_id":"p1","title":"private-doc","title":"bad"}',),
+            )
+            db.execute(
+                "UPDATE doc_sources SET metadata=?,text='private-source' WHERE source_id='s1'",
+                ('{"pack_id":"p2","source":"p1","pack_id":"p1"}',),
+            )
+            db.execute(
+                "INSERT INTO doc_sources VALUES ('empty','',?,CURRENT_TIMESTAMP)", (escaped,)
+            )
+            db.commit()
+        path = tmp_path / "broken.zip"
+        result = _run(e, path)
+        assert result["left_out"] == dict.fromkeys(LEFT, 0) | {
+            "rows_unreadable": 3,
+            "edges_without_node": 1,
+        }
+        assert result["notes"] == dict.fromkeys(NOTES, 0) | {"documents_unreadable": 1}
+        with zipfile.ZipFile(path) as z:
+            assert b"private-" not in b"".join(z.read(name) for name in z.namelist())
+            b, s = _rows(z, "graph/nodes.jsonl")
+            assert b["properties"]["title"] == "b"
+            assert s["properties"] == json.loads(escaped)
+            assert _rows(z, "sources/index.jsonl")[0]["metadata"] == json.loads(escaped)
+            assert _rows(z, "graph/edges.jsonl") == []
+            assert [r["payload"] for r in _rows(z, "neo4j/opencrab_ingest.jsonl")] == [b, s]
+            assert json.loads(z.read("quality/report.json"))["counts"]["orphan_nodes"] == 2
+
+
+def test_unindexed(tmp_path, monkeypatch):
+    """팩 색인이 없고 다른 팩의 행이 깨져도 같은 파일을 만든다."""
+    with store(tmp_path, monkeypatch, "single") as e:
+
+        def read(name):
+            path = tmp_path / name
+            result = _run(e, path)
+            with zipfile.ZipFile(path) as z:
+                return (
+                    result["left_out"],
+                    result["notes"],
+                    json.loads(z.read("manifest.json"))["transfer"]["files"],
+                )
+
+        expected = read("before.zip")
+        with closing(sqlite3.connect(e.cfg.single_sqlite_file)) as db:
+            for table in ("graph_nodes", "graph_edges", "doc_nodes", "doc_sources"):
+                indexes = db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=? "
+                    "AND lower(sql) LIKE '%json_%'",
+                    (table,),
+                ).fetchall()
+                for (name,) in indexes:
+                    db.execute(f'DROP INDEX "{name}"')
+            db.execute("UPDATE graph_nodes SET properties='bad' WHERE node_id='o1'")
+            db.execute("UPDATE doc_nodes SET properties='bad' WHERE node_id='o1'")
+            db.execute("INSERT INTO graph_edges VALUES ('Document','o1','r','Document','a','bad')")
+            db.execute("INSERT INTO doc_sources VALUES ('bad','outside','bad',CURRENT_TIMESTAMP)")
+            db.commit()
+        assert read("after.zip") == expected
+
+
+def test_registry_change(tmp_path, monkeypatch):
+    """다섯 파일에서 첫 인가 뒤에 등록부가 바뀌면 출력을 남기지 않는다."""
+    with store(tmp_path, monkeypatch) as e:
+        original = export._open
+
+        def change(path):
+            if path.name == "graph.db":
+                assert held_write_lock_dir()
+                _registry(e, "UPDATE packs SET visibility='public-read' WHERE pack_id=:p", p=PACK)
+            return original(path)
+
+        monkeypatch.setattr(export, "_open", change)
+        path = tmp_path / "changed.zip"
+        with pytest.raises(AdminError, match="snapshot_unavailable"):
+            _run(e, path)
+        assert not path.exists()
+
+
+def test_sigterm(tmp_path, monkeypatch):
+    """SIGTERM을 받으면 파일을 지우고 처리기를 복구한다. JSON은 쓰지 않는다."""
+    from opencrab.cli import main
+
+    with store(tmp_path, monkeypatch) as e:
+        path = tmp_path / "interrupted.zip"
+
+        def interrupt(*args):
+            assert path.exists()
+            signal.raise_signal(signal.SIGTERM)
+
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        monkeypatch.setattr(export, "_write", interrupt)
+        previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            result = CliRunner().invoke(main, ["packs", "export", PACK, "-o", str(path)])
+            assert result.exit_code == 143 and result.stdout == ""
+            assert not path.exists()
+            assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_edge_ids(tmp_path, monkeypatch, layout):
+    """속성의 id가 서로 겹치거나 다른 엣지의 id와 같아도 원래 값을 보존한다."""
+    with store(tmp_path, monkeypatch, layout) as e:
+        stored = {
+            "first": {"id": "same"},
+            "last": {"edge_id": "same"},
+            "other": {"uuid": "edge:1:a5:citesb"},
+        }
+        for rel, props in stored.items():
+            store_edge(e, ("Document", "a"), rel, ("Document", "b"), {"pack_id": PACK} | props)
+        path = tmp_path / "edges.zip"
+        _run(e, path)
+        with zipfile.ZipFile(path) as z:
+            edges = _rows(z, "graph/edges.jsonl")
+            assert len(edges) == len({row["id"] for row in edges}) == 4
+            for row in edges:
+                rel = row["relation"]
+                assert row["id"] == f"edge:1:a{len(rel)}:{rel}b"
+                assert stored.get(rel, {}).items() <= row["properties"].items()
+            ingest = _rows(z, "neo4j/opencrab_ingest.jsonl")
+            assert [r["payload"] for r in ingest if r["kind"] == "edge"] == edges
