@@ -1,7 +1,7 @@
 """
 MCP 2026-07-28 dual-era protocol constants and pure helpers (#136).
 
-Deliberately dependency-free (no stores, no tools, no FastAPI): both
+This module uses no stores, tools or FastAPI. Both
 ``opencrab.mcp.server`` (era dispatch) and ``opencrab.mcp.http_app``
 (transport validation) import this module, and it must never import back.
 
@@ -19,6 +19,8 @@ import binascii
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
+
+from opencrab.observability.error_origin import with_log_reason
 
 # ---------------------------------------------------------------------------
 # Protocol versions
@@ -108,14 +110,13 @@ def parse_enabled_versions(raw: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
     chosen = [token.strip() for token in raw.split(",") if token.strip()]
     unknown = [version for version in chosen if version not in SUPPORTED_VERSIONS]
     if unknown:
-        raise ValueError(
-            f"MCP_PROTOCOL_VERSIONS names unsupported version(s) {unknown}; "
-            f"this build supports: {list(SUPPORTED_VERSIONS)}"
-        )
+        reason = "MCP_PROTOCOL_VERSIONS names unsupported version(s)"
+        choices = f"this build supports: {list(SUPPORTED_VERSIONS)}"
+        raise with_log_reason(ValueError(f"{reason} {unknown}; {choices}"), f"{reason}. {choices}")
     enabled_modern = tuple(v for v in MODERN_VERSIONS if v in chosen)
     enabled_legacy = tuple(v for v in LEGACY_VERSIONS if v in chosen)
     if not enabled_modern and not enabled_legacy:
-        raise ValueError("MCP_PROTOCOL_VERSIONS selects no supported protocol version")
+        raise with_log_reason(ValueError("MCP_PROTOCOL_VERSIONS selects no supported protocol version"))
     return enabled_modern, enabled_legacy
 
 
@@ -291,15 +292,15 @@ def parse_allowed_origins(raw: Any) -> frozenset[str]:
     for token in raw.split(","):
         token = token.strip()
         if not token:
-            raise ValueError(
+            raise with_log_reason(ValueError(
                 "MCP_ALLOWED_ORIGINS contains an empty entry (stray comma?) -- "
                 "remove it or unset the variable entirely"
-            )
+            ))
         normalized = _normalize_bare_origin(token)
         if normalized is None:
-            raise ValueError(
-                f"MCP_ALLOWED_ORIGINS entry {token!r} is not a bare http(s) origin "
-                "(expected scheme://host[:port] with no path/query/userinfo)"
+            rule = "is not a bare http(s) origin (expected scheme://host[:port] with no path/query/userinfo)"
+            raise with_log_reason(
+                ValueError(f"MCP_ALLOWED_ORIGINS entry {token!r} {rule}"), f"MCP_ALLOWED_ORIGINS entry {rule}"
             )
         allowed.add(normalized[0])
     return frozenset(allowed)

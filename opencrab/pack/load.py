@@ -870,7 +870,7 @@ def _safe_type_name(obj) -> str:
 
 
 def _safe_str(obj) -> str:
-    """예외는 문장 없는 연쇄로 바꾼다. 그 밖의 객체는 문자열 변환이 실패하면 형 이름을 쓴다."""
+    """예외는 운영 기록용 연쇄 요약으로 바꾼다. 그 밖의 객체는 문자열 변환이 실패하면 형 이름을 쓴다."""
     if isinstance(obj, BaseException):
         return db_errors.redacted_chain_text(obj)
     try:

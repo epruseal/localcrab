@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from opencrab.observability.error_origin import with_log_reason
 from opencrab.stores import _single_layout as layout
 from opencrab.stores._data_folder import MissingStoreFileError
 from opencrab.stores._source_tables import VECTOR_TABLE_PENDING
@@ -152,7 +153,8 @@ def merge_files(source: Path, merged: Path, files: list[str], *, vectors: bool, 
     partial = Path(report["partial"])
     found = verify(source, partial, files, checked, report, immutable=False, cache_kib=cache_kib, log=quiet)
     if not found["ok"]:
-        raise layout.LayoutError(f"the merged database differs from its sources: {found}")
+        reason = "the merged database differs from its sources"
+        raise with_log_reason(layout.LayoutError(f"{reason}: {found}"), reason)
     if not vectors:
         with closing(sqlite3.connect(partial)) as conn:
             conn.execute(f"CREATE TABLE {VECTOR_TABLE_PENDING} (note TEXT)")

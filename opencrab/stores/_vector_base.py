@@ -158,6 +158,7 @@ from typing import Any, NamedTuple
 
 from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, strip_retired_keys
 from opencrab.common.provenance import KEY as PROVENANCE_KEY
+from opencrab.observability.error_origin import with_log_reason
 from opencrab.stores._embedding_utils import usable_vector
 from opencrab.stores._json import dump_props
 
@@ -312,12 +313,12 @@ def reject_batch_pack_conflicts(
         owner = slot_owner(metadata)
         previous = owners.setdefault(doc_id, owner)
         if previous != owner:
-            raise ValueError(
+            raise with_log_reason(ValueError(
                 f"upsert_texts: id {doc_id!r} appears twice in one batch under "
                 f"different packs ({previous or '<unowned>'!r} and "
                 f"{owner or '<unowned>'!r}); one batch cannot decide which pack "
                 "owns a slot -- split it per pack"
-            )
+            ))
 
 
 def reject_foreign_slot_writes(
@@ -371,12 +372,22 @@ def reject_foreign_slot_writes(
         if current != slot_owner(metadata):
             conflicts.append(repr(doc_id))
     if conflicts:
-        raise ValueError(
+        raise with_log_reason(ValueError(
             "upsert_texts: refusing to take over a slot already attributed to "
             f"a different pack ({len(conflicts)} of {len(ids)}): "
             + ", ".join(conflicts[:5])
             + (", ..." if len(conflicts) > 5 else "")
-        )
+        ))
+
+
+def slot_owner_changed(doc_id: str) -> ValueError:
+    """Report the race without disclosing the other pack's name."""
+    return with_log_reason(ValueError(
+        "upsert_texts: refusing to take over a slot already "
+        f"attributed to a different pack ({doc_id!r}); the row "
+        "changed attribution between the ownership check and "
+        "this write"
+    ))
 
 
 class InvalidEmbeddingError(ValueError):

@@ -9,6 +9,7 @@ import io
 import logging
 import os
 import sqlite3
+import ssl
 import threading
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
@@ -37,7 +38,7 @@ def _output(name, formatter=None):
         handler.close()
 
 
-class _BrokenError(Exception):
+class _BrokenError(RuntimeError):
     def __str__(self):
         raise ValueError(_MARKER)
 
@@ -527,23 +528,25 @@ def test_startup_advice():
         except _data_folder.UninitialisedFolderError as exc:
             assert _MARKER in str(exc)
             text = db_errors.redacted_traceback(exc)
-            assert "Run 'opencrab init'" in text and _MARKER not in text
+            assert "Run 'opencrab init'" in text and _MARKER in text
         else:
             raise AssertionError("사용자가 없는 폴더를 허용했다.")
 
 
 def test_startup_recovery_reasons():
-    """기동 거부의 조치는 보이지만 설정값과 팩 이름은 보이지 않는다."""
+    """거부한 팩 이름과 조치는 남기고 인증 값은 가린다."""
     from opencrab import auth
     from opencrab.pack import read_scope
     from opencrab.stores import _pg_data_dir
 
-    def check(call, advice):
+    def check(call, advice, *, show_pack=False):
         try:
             call()
         except RuntimeError as exc:
             text = db_errors.redacted_traceback(exc)
-            assert advice in text and _MARKER not in text
+            assert advice in text and (_MARKER in text) == show_pack
+            if not show_pack:
+                assert type(exc) is RuntimeError
         else:
             raise AssertionError("시작 거부가 사라졌다.")
 
@@ -554,7 +557,7 @@ def test_startup_recovery_reasons():
     connection.execute.return_value.fetchall.return_value = []
     graph = Mock(available=True)
     graph.list_pack_ids.return_value = {_MARKER}
-    check(lambda: read_scope.assert_registry_covers_graph(sql, graph), "opencrab packs register")
+    check(lambda: read_scope.assert_registry_covers_graph(sql, graph), "opencrab packs register", show_pack=True)
     assert "claim-data-dir" in db_errors.redacted_chain_text(_pg_data_dir.DataDirMismatchError())
     exc = _pg_data_dir.DataDirFileError(PermissionError(errno.EACCES, _MARKER))
     assert "data-dir-id" in db_errors.redacted_chain_text(exc)
@@ -610,3 +613,273 @@ def test_loader_refusals():
                 load.log.warning("chunk: %s", exc)
     assert "another pack owns this id" in stream.getvalue()
     assert "stored vector metadata cannot be decoded" in stream.getvalue()
+
+    from opencrab.stores import _vector_base
+
+    try:
+        _vector_base.reject_foreign_slot_writes(["row"], [{"pack_id": "p"}], {"row": "q"})
+    except ValueError as exc:
+        assert "different pack" in db_errors.redacted_chain_text(exc)
+    else:
+        raise AssertionError("다른 팩의 벡터를 덮어썼다.")
+    changed = _vector_base.slot_owner_changed("row")
+    changed.__cause__ = sqlite3.IntegrityError(_MARKER)
+    text = db_errors.redacted_chain_text(changed)
+    assert "changed attribution" in text and _MARKER not in text
+
+
+def test_package_chain():
+    """모든 고리의 형과 발생 위치를 확인한다. 숨긴 문맥도 검사한다."""
+    from opencrab.observability.error_origin import OperatorActionError
+
+    def inside(error):
+        try:
+            exec(compile("raise error from None", db_errors.__file__, "exec"), {"error": error})
+        except Exception as exc:
+            return exc
+
+    def summary(error):
+        text = db_errors.redacted_chain_text(error)
+        trace = db_errors.redacted_traceback(error)
+        assert trace.endswith(f"Redacted exception chain: {text}")
+        assert _MARKER not in trace
+        return text
+
+    class ForeignError(RuntimeError):
+        pass
+
+    class BrokenRuntimeError(_BrokenError):
+        __module__ = "opencrab.sample"
+
+    inner = inside(RuntimeError("first\n  reason"))
+    outer = inside(RuntimeError("second"))
+    outer.__cause__ = inner
+    assert summary(outer) == "RuntimeError second <- RuntimeError first reason"
+    with patch.object(db_errors, "raised_in_package", wraps=db_errors.raised_in_package) as origin:
+        logging.getLogger("sample.chain").warning("%s %s", outer, outer, exc_info=outer)
+        assert origin.call_count == 2
+    assert summary(inside(RuntimeError("a" * 501))) == "RuntimeError " + "a" * 500
+    assert summary(inside(BrokenRuntimeError())) == "BrokenRuntimeError"
+
+    class MixedError(RuntimeError, ValueError):
+        __module__ = "opencrab.sample"
+
+    for kind in (ValueError, TypeError, LookupError, ForeignError, MixedError):
+        assert summary(inside(kind(_MARKER))) == kind.__name__
+    try:
+        raise RuntimeError(_MARKER)
+    except RuntimeError as outside:
+        assert summary(outside) == "RuntimeError"
+        wrapped = inside(RuntimeError(_MARKER))
+        assert wrapped.__suppress_context__
+        assert summary(wrapped) == "RuntimeError <- RuntimeError"
+    inner.__cause__ = OSError(_MARKER)
+    assert summary(outer) == "RuntimeError <- RuntimeError <- OSError"
+    for other in (ValueError(_MARKER), ExceptionGroup(_MARKER, [ValueError(_MARKER)])):
+        wrapped = inside(RuntimeError(_MARKER))
+        wrapped.orig = other
+        assert _MARKER not in summary(wrapped)
+    wrapped = inside(RuntimeError(_MARKER))
+    wrapped.__cause__ = OperatorActionError("Restore\n now.")
+    assert summary(wrapped) == "RuntimeError <- OperatorActionError Restore now."
+
+
+def test_diagnostic_names():
+    """드라이버가 아닌 예외의 diag와 SSL 번호를 다른 체계의 이름으로 적지 않는다."""
+    error = RuntimeError(_MARKER)
+    error.diag = SimpleNamespace(sqlstate=_MARKER)
+    assert db_errors.safe_error_text(error) == "RuntimeError"
+    tls = ssl.SSLError(1, _MARKER)
+    tls.reason = "CERTIFICATE_VERIFY_FAILED"
+    assert db_errors.redacted_chain_text(tls) == "SSLError [CERTIFICATE_VERIFY_FAILED]"
+    assert db_errors.redacted_chain_text(ssl.SSLError(1, _MARKER)) == "SSLError"
+
+
+def test_large_group():
+    group = ExceptionGroup("group", [ValueError(_MARKER) for _ in range(600)])
+    text = db_errors.redacted_traceback(group)
+    assert text.count("<exception chain truncated>") == 1
+    assert text.count("sub-exception ") == db_errors._MAX_CHAIN - 1
+    assert _MARKER not in text
+
+
+def test_config_refusals():
+    """설정 검증이 예외를 감싸도 조치만 남긴다."""
+    from opencrab.config import Settings
+    from opencrab.mcp import protocol
+    from opencrab.stores import _pg_url, factory
+
+    cfg = Settings(STORAGE_MODE="sqlite", SINGLE_SQLITE_FILE="", VECTOR_BACKEND="sqlite-vec", VECTOR_ANN="typo")
+    for call, advice in (
+        (lambda: protocol.parse_enabled_versions(_MARKER), "this build supports"),
+        (lambda: protocol.parse_allowed_origins(_MARKER), "bare http(s) origin"),
+        (lambda: _pg_url._parse(_MARKER), "database URL could not be parsed"),
+        (lambda: Settings(VECTOR_BACKEND="chroma"), "Leave VECTOR_BACKEND empty"),
+        (lambda: Settings(VECTOR_BACKEND=_MARKER), "pgvector"),
+        (lambda: Settings(EMBED_DIM=_MARKER), "EMBED_DIM: Input should be a valid integer"),
+        (lambda: factory.make_vector_store(cfg), "binary"),
+        (lambda: factory._single_mode_checks(cfg.model_copy(update={"vector_backend": "pgvector"})), "requires the sqlite-vec"),
+    ):
+        try:
+            call()
+        except (ValueError, RuntimeError) as exc:
+            text = db_errors.redacted_traceback(exc)
+            assert advice in text and _MARKER not in text
+        else:
+            raise AssertionError("잘못된 설정을 허용했다.")
+
+
+def test_first_tool_vector_dimension():
+    """첫 도구 호출의 기록에 설정과 표의 차원을 남긴다. 응답은 형 이름만 쓴다."""
+    from opencrab.auth import Principal, principal_scope
+    from opencrab.mcp import tools
+    from opencrab.mcp.server import MCPServer
+    from opencrab.stores import factory
+    from opencrab.stores.sqlite_vec_store import SqliteVecStore
+
+    def mismatch(settings):
+        sql = "CREATE VIRTUAL TABLE sample USING vec0(embedding float[8])"
+        conn = Mock()
+        conn.execute.side_effect = [[("sample", "table", sql)], [("sample", sql)]]
+        SqliteVecStore._check_existing_table(SimpleNamespace(_table="sample", _dim=16, _shared=None), conn)
+
+    with (
+        principal_scope(Principal("sample", True, False)),
+        patch.object(tools, "_context", {}),
+        patch("opencrab.config.get_settings"),
+        patch.object(factory, "make_graph_store"),
+        patch.object(factory, "make_vector_store", mismatch),
+        _output("opencrab") as stream,
+    ):
+        result = MCPServer().handle_request({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "ontology_impact", "arguments": {"node_id": "sample"}},
+        })
+    assert "VectorTableMismatchError" in str(result) and "EMBED_DIM" not in str(result)
+    assert "EMBED_DIM=16" in stream.getvalue() and "sample(차원 8)" in stream.getvalue()
+
+
+def test_ann_reasons(tmp_path):
+    """DB의 정수 변환 오류와 파일 검사 사유를 구별한다."""
+    from opencrab.stores import sqlite_vec_store as vec
+
+    store = object.__new__(vec.SqliteVecStore)
+    store._db_path = str(tmp_path / "sample.db")
+    Path(store._db_path).touch()
+    store._table, store._dim, store._has_bit_column = "sample", 8, True
+    store._ann_file_path = lambda: str(tmp_path / "sample.ann")
+    store._rowids_autoincrement = store._ann_bit_layout_ok = lambda conn: True
+    with (
+        closing(sqlite3.connect(":memory:")) as conn,
+        patch.object(vec.SqliteVecStore, "_conn", conn),
+        patch.object(vec, "remove_stale_tmp"),
+        patch.object(vec, "discard_ann_file", return_value=True) as discard,
+        _output(vec.logger.name) as stream,
+    ):
+        conn.execute("CREATE TABLE sample_rowids(id INTEGER PRIMARY KEY AUTOINCREMENT)")
+        conn.execute("INSERT INTO sample_rowids DEFAULT VALUES")
+        conn.execute("UPDATE sqlite_sequence SET seq=?", (_MARKER,))
+        saved = vec.AnnLineage(1, 1, 1)
+        with (
+            patch.object(vec, "ann_file_lineage", return_value=saved),
+            patch.object(vec, "open_ann_file", lambda path, dim, check: check(saved)),
+        ):
+            store._discard_foreign_ann_file()
+            assert store._load_ann_cache() is None
+        Path(store._ann_file_path()).touch()
+        store._discard_foreign_ann_file()
+        assert store._load_ann_cache() is None
+    assert discard.call_count == 4 and _MARKER not in stream.getvalue()
+    assert stream.getvalue().count("reason=ValueError") == stream.getvalue().count("reason=short_header") == 2
+
+
+def test_vault_warning():
+    from scripts import import_obsidian_vault as vault
+
+    receipt = {"stores": {"graph": f"unavailable (endpoint type lookup failed: {_MARKER})"}}
+    with _output(vault.logger.name) as stream:
+        assert not vault._WriteTally("edge").record(receipt, "sample")
+    assert "graph: endpoint_lookup_failed" in stream.getvalue() and _MARKER not in stream.getvalue()
+
+
+def test_close_thread():
+    from opencrab.mcp import http_app
+
+    with (
+        patch.object(threading, "excepthook") as hook,
+        patch.object(http_app, "_close_mcp_stores", side_effect=OSError(errno.EIO, _MARKER)),
+        _output(http_app.logger.name) as stream,
+    ):
+        asyncio.run(http_app._close_after_last_call())
+    assert not hook.called
+    assert "OSError [EIO]" in stream.getvalue() and _MARKER not in stream.getvalue()
+
+
+def test_broken_graph_error():
+    from opencrab.ontology import builder
+
+    graph = Mock(available=True)
+    graph.upsert_node.side_effect = _BrokenError()
+    writer = builder.OntologyBuilder(graph, None, None)
+    with patch.object(writer, "_graph_holds_node", return_value=False), _output(builder.logger.name) as stream:
+        result = writer._write_node_legs(
+            None, "resource", "Document", "item", {}, "", pack_id="p", pack_row={}, pack_anchor=False,
+            write_vector=False, _vector_hold=None, _patch=False, _expected_current_digest=None, _atomic_inner=False,
+            _precomputed_vector=None, _loader_write=False, _row_audit=False, _audit_details=None,
+        )
+    assert result["stores"]["graph"] == "error: _BrokenError"
+    assert "_BrokenError" in stream.getvalue() and _MARKER not in stream.getvalue()
+
+
+def test_external_details():
+    """CLI의 표준 오류와 저장된 색인 형식은 원래 예외에만 남긴다."""
+    from opencrab.ontology.extractor import LLMExtractor
+    from opencrab.stores import _node_bm25_sqlite as index
+
+    with patch("subprocess.run", return_value=SimpleNamespace(returncode=7, stderr=_MARKER)):
+        for call, reason in (
+            (lambda: LLMExtractor._call_llm(SimpleNamespace(backend="cli"), "sample"), "claude CLI exited 7"),
+            (lambda: index._require_format({"format": _MARKER}), "BM25 index format"),
+        ):
+            try:
+                call()
+            except RuntimeError as exc:
+                assert _MARKER in str(exc)
+                text = db_errors.redacted_traceback(exc)
+                assert reason in text and _MARKER not in text
+            else:
+                raise AssertionError("외부 오류가 사라졌다.")
+
+
+def test_saved_diagnostics(tmp_path):
+    """파일과 DB에서 읽은 검사 결과를 예외에 옮겨도 기록에는 검사 단계만 남긴다."""
+    from opencrab.pack import jsonl_io
+    from opencrab.stores import backup, single_create, single_merge
+
+    path = tmp_path / "sample.jsonl"
+    path.touch()
+    jsonl_io._seal_path(path).write_text(f'{{"files": ["{_MARKER}"]}}', encoding="utf-8")
+    (tmp_path / backup.MANIFEST_NAME).write_text(f'{{"format": "{_MARKER}"}}', encoding="utf-8")
+    with (
+        patch.object(single_merge, "plan", return_value={"collisions": []}),
+        patch.object(single_merge, "refuse_missing_source_tables"),
+        patch.object(single_merge, "merge", return_value={"partial": "sample"}),
+        patch.object(single_merge, "verify", return_value={"ok": False, "quick_check": [_MARKER]}),
+        patch.object(sqlite3, "connect") as connect,
+    ):
+        connect.return_value.execute.return_value.fetchone.return_value = (_MARKER,)
+        for call, reason in (
+            (lambda: jsonl_io.shard_paths(path), "seal_jsonl"),
+            (lambda: backup.verify_sqlite(path), "failed integrity_check"),
+            (lambda: backup._readonly_integrity(path), "failed integrity_check"),
+            (lambda: backup.verify_backup_set(tmp_path), "unsupported format"),
+            (lambda: single_create.merge_files(tmp_path, tmp_path, [], vectors=False), "differs from its sources"),
+        ):
+            try:
+                call()
+            except RuntimeError as exc:
+                assert _MARKER in str(exc)
+                text = db_errors.redacted_chain_text(exc)
+                assert reason in text and _MARKER not in text
+            else:
+                raise AssertionError("검사 실패를 허용했다.")

@@ -29,8 +29,6 @@ import logging
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
-from opencrab.observability.error_origin import DiagnosticError
-
 if TYPE_CHECKING:
     from opencrab.auth import Principal
 
@@ -88,7 +86,7 @@ def narrow(
     return sorted(kept), len(kept) != len(asked)
 
 
-class RegistryGraphMismatchError(DiagnosticError):
+class RegistryGraphMismatchError(RuntimeError):
     """The graph holds pack_ids the ``packs`` registry has never heard of.
 
     Raised at process start (see ``assert_registry_covers_graph``), never
@@ -183,8 +181,7 @@ def assert_registry_covers_graph(sql: Any, graph: Any) -> None:
             "Decide for each id. To keep its rows as a private pack of the local user, run: "
             "opencrab packs register PACK_ID --apply\n"
             "To delete its rows from a single SQLite file, start with the plan of: "
-            "opencrab packs delete PACK_ID --unregistered",
-            log_reason="Unregistered graph packs. Check each pack before you run opencrab packs register.",
+            "opencrab packs delete PACK_ID --unregistered"
         )
 
     if not registered:

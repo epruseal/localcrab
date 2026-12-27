@@ -23,6 +23,8 @@ from typing import Any
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
+from opencrab.observability.error_origin import with_log_reason
+
 
 class UnparseableDatabaseURLError(ArgumentError, ValueError):
     """The database URL could not be parsed. The message never contains the URL (#713).
@@ -52,7 +54,7 @@ def _parse(url: str | URL) -> Any:
         return make_url(url)
     except Exception:  # noqa: BLE001 -- every parse failure can quote the input
         pass
-    raise UnparseableDatabaseURLError("database URL could not be parsed (value withheld)")
+    raise with_log_reason(UnparseableDatabaseURLError("database URL could not be parsed (value withheld)"))
 
 
 def _check_libpq_conninfo(parsed: Any) -> None:
@@ -82,7 +84,7 @@ def _check_libpq_conninfo(parsed: Any) -> None:
         return
     except Exception:  # noqa: BLE001 -- libpq quotes the token it cannot parse
         pass
-    raise UnparseableDatabaseURLError("database URL could not be parsed (value withheld)")
+    raise with_log_reason(UnparseableDatabaseURLError("database URL could not be parsed (value withheld)"))
 
 
 def normalize_pg_url(url: str | URL) -> str | URL:
@@ -112,7 +114,7 @@ def normalize_pg_url(url: str | URL) -> str | URL:
         )
     except Exception:  # noqa: BLE001 -- the error text can quote the password
         pass
-    raise UnparseableDatabaseURLError("database URL could not be rewritten (value withheld)")
+    raise with_log_reason(UnparseableDatabaseURLError("database URL could not be rewritten (value withheld)"))
 
 
 def application_name() -> str:

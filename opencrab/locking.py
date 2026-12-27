@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from time import monotonic, sleep
 from typing import BinaryIO
 
-from opencrab.observability.error_origin import NotStartedError
+from opencrab.observability.error_origin import NotStartedError, with_log_reason
 
 if os.name == "nt":
     import msvcrt
@@ -117,9 +117,8 @@ def default_lock_wait_timeout() -> float:
 
     value = get_settings().write_lock_timeout
     if not math.isfinite(value) or value < 0:
-        raise ValueError(
-            f"WRITE_LOCK_TIMEOUT must be a finite, non-negative number of seconds, got {value!r}"
-        )
+        reason = "WRITE_LOCK_TIMEOUT must be a finite, non-negative number of seconds"
+        raise with_log_reason(ValueError(f"{reason}, got {value!r}"), reason)
     bound = getattr(_held, "wait_bound", None)
     return value if bound is None else min(value, bound)
 
@@ -144,9 +143,8 @@ def _resolve_timeout(timeout: float | None) -> float:
     if timeout is None:
         return default_lock_wait_timeout()
     if not math.isfinite(timeout) or timeout < 0:
-        raise ValueError(
-            f"lock timeout must be a finite, non-negative number of seconds, got {timeout!r}"
-        )
+        reason = "lock timeout must be a finite, non-negative number of seconds"
+        raise with_log_reason(ValueError(f"{reason}, got {timeout!r}"), reason)
     return timeout
 
 
@@ -722,8 +720,7 @@ def write_lock(
             holder = _holder_text(path)
             failure = (TimeoutError if held else WriteLockBusyError)(write_lock_busy_message(path, resolved, holder))
             # The message names the lock file. The log gets the holder without the path (#909).
-            failure.log_reason = f"timed out after {resolved}s. {holder}"  # type: ignore[attr-defined]
-            raise failure from exc
+            raise with_log_reason(failure, f"timed out after {resolved}s. {holder}") from exc
         finally:
             _held.pending_purpose = None
         yield

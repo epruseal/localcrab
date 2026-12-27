@@ -878,8 +878,7 @@ def _verified_source_copy_state(
     read raised. ``failure`` is ``"state mismatch"`` when the first read is not a
     ``SourceCopyState``, the two reads differ, the state id or text differs from
     the record, or a complete state has a digest that differs from the record
-    text. The response carries the exception type only; the exception text goes
-    to the operator log (#168).
+    text. The response carries only the exception type. The log factory selects diagnostic details (#909).
     """
     reader = getattr(docs, "read_source_state_exact", None)
     if not callable(reader):
@@ -2181,11 +2180,7 @@ def _fork_pack_inner(
                 # #844: the unit rolled back, so no record of the batch is left in the store.
                 tier2_failure = str(exc)
             except Exception as exc:
-                # #168: a real backend vector-store write call -- str(exc)
-                # here would put whatever the store attaches to its message
-                # straight into the pack_fork response via `_demote()`. Full
-                # detail goes to the operator log; the caller gets only the
-                # type name.
+                # Return only the type. The log factory selects diagnostic details (#909).
                 logger.error(
                     "pack_fork: vector import failed for dst pack_id=%s: %s",
                     dst, exc, exc_info=True,
@@ -2231,11 +2226,7 @@ def _fork_pack_inner(
     except _RejectedError:
         raise
     except Exception as exc:
-        # #168: a broad `except Exception` wrapping the entire write span
-        # (steps 13-18) -- repr(exc) here would put a backend's own error
-        # text straight into the pack_fork response via `_demote()`. Full
-        # detail goes to the operator log; the caller gets only the type
-        # name.
+        # Return only the type. The log factory selects diagnostic details (#909).
         logger.error(
             "pack_fork: write phase raised for pack_id=%s: %s",
             dst, exc, exc_info=True,

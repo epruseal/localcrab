@@ -16,7 +16,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from opencrab.observability.error_origin import DiagnosticError, OperatorActionError
+from opencrab.observability.error_origin import OperatorActionError
 from opencrab.stores._legacy_data import _connect_read_only, _known_empty
 
 if TYPE_CHECKING:
@@ -36,7 +36,7 @@ class MissingStoreFileError(OperatorActionError):
     """내용이 있던 폴더에서 저장소 파일이 없어졌다."""
 
 
-class UninitialisedFolderError(DiagnosticError):
+class UninitialisedFolderError(RuntimeError):
     """데이터 폴더에 사용자가 없다. 문장에 폴더 경로가 있으므로 원격 응답에 싣지 않는다."""
 
 
@@ -163,9 +163,7 @@ def refuse_folder_without_user(settings: Settings) -> None:
     로컬 사용자로 한정하지 않는다. HTTP와 REST는 어느 사용자의 토큰이든 받는다.
     """
     if _separate_files(settings) and _known_empty(_path(settings, _REGISTRY), "users"):
-        advice = lost_registry_advice(settings)
         raise UninitialisedFolderError(
-            f"{advice}No user exists in the data folder {settings.local_data_dir!r}. Run "
-            "'opencrab init' with the same LOCAL_DATA_DIR, or set LOCAL_DATA_DIR to the folder that you initialised.",
-            log_reason=advice + "No user exists. Run 'opencrab init' with the same LOCAL_DATA_DIR.",
+            f"{lost_registry_advice(settings)}No user exists in the data folder {settings.local_data_dir!r}. Run "
+            "'opencrab init' with the same LOCAL_DATA_DIR, or set LOCAL_DATA_DIR to the folder that you initialised."
         )

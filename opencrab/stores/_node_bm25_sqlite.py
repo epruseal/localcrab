@@ -23,6 +23,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from typing import Any
 
+from opencrab.observability.error_origin import with_log_reason
 from opencrab.stores import _fts_rowid_guard as _rowid_guard
 from opencrab.stores import _node_bm25_cache as _cache
 from opencrab.stores import _node_bm25_prune as _prune
@@ -241,8 +242,9 @@ def is_ready(conn: sqlite3.Connection) -> bool:
 
 def _require_format(meta: dict[str, str | None]) -> None:
     if meta.get("format") != FORMAT:
-        raise IndexFormatMismatchError(
-            f"node BM25 index format {meta.get('format')!r} is not {FORMAT!r}"
+        raise with_log_reason(
+            IndexFormatMismatchError(f"node BM25 index format {meta.get('format')!r} is not {FORMAT!r}"),
+            f"node BM25 index format mismatch. Expected {FORMAT!r}.",
         )
 
 

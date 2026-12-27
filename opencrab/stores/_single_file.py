@@ -20,7 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from opencrab.observability.error_origin import DiagnosticError, OperatorActionError
+from opencrab.observability.error_origin import OperatorActionError, with_log_reason
 
 logger = logging.getLogger(__name__)
 
@@ -240,7 +240,7 @@ def validate_single_file_binding(root: str, db_path: str, ledger: dict, manifest
 def read_binding_file(directory_fd: int, name: str) -> bytes:
     """결속 파일의 경로와 열린 파일 식별 및 내용을 대조한다."""
     if not isinstance(name, str) or not name or name in (".", "..") or "/" in name:
-        raise ValueError("binding file name is invalid")
+        raise with_log_reason(ValueError("binding file name is invalid"))
     if not hasattr(os, "O_NOFOLLOW"):
         raise RuntimeError("binding file requires O_NOFOLLOW")
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
@@ -300,7 +300,7 @@ def decode_binding_json(raw: bytes) -> dict:
     try:
         value = json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
     except (TypeError, UnicodeError, ValueError) as exc:
-        raise RuntimeError("binding JSON is invalid") from exc
+        raise with_log_reason(RuntimeError("binding JSON is invalid")) from exc
     if not isinstance(value, dict):
         raise RuntimeError("binding JSON is not an object")
     return value
@@ -434,11 +434,7 @@ def reject_single_root(directory: str) -> None:
             raise UnreadableFolderError(f"{_UNREADABLE_FOLDER} ({reason})") from exc
         from opencrab.stores._single_layout import refusal_advice
 
-        advice = refusal_advice(directory)
-        raise DiagnosticError(
-            f"{_SINGLE_ROOT_MESSAGE}: {directory}. {advice}".rstrip(". "),
-            log_reason=f"{_SINGLE_ROOT_MESSAGE}. {advice}".rstrip(". "),
-        )
+        raise RuntimeError(f"{_SINGLE_ROOT_MESSAGE}: {directory}. {refusal_advice(directory)}".rstrip(". "))
 
 
 def reject_published_root(db_path: str | os.PathLike[str]) -> None:
@@ -610,7 +606,7 @@ class SharedSqliteFile:
         if not hasattr(os, "O_NOFOLLOW"):
             raise RuntimeError("checked SQLite file requires O_NOFOLLOW")
         if os.path.realpath(parent) != parent:
-            raise ValueError("SQLite path has a symlinked parent")
+            raise with_log_reason(ValueError("SQLite path has a symlinked parent"))
         initial = os.lstat(self.db_path)
         self._validate_file_stat(initial)
         name = os.path.basename(self.db_path) + ".lifetime.lock"
@@ -630,15 +626,15 @@ class SharedSqliteFile:
             self._validate_file_stat(lock_fd_stat)
             lock_identity = (lock_fd_stat.st_dev, lock_fd_stat.st_ino)
             if (lock_path_stat.st_dev, lock_path_stat.st_ino) != lock_identity:
-                raise ValueError("lifetime lock identity changed")
+                raise with_log_reason(ValueError("lifetime lock identity changed"))
             if lock_initial is not None and (lock_initial.st_dev, lock_initial.st_ino) != lock_identity:
-                raise ValueError("lifetime lock identity changed")
+                raise with_log_reason(ValueError("lifetime lock identity changed"))
             fd = os.open(self.db_path, os.O_RDONLY | os.O_NOFOLLOW)
             current = os.fstat(fd)
             self._validate_file_stat(current)
             self._validate_file_stat(os.lstat(self.db_path))
             if (initial.st_dev, initial.st_ino) != (current.st_dev, current.st_ino):
-                raise ValueError("SQLite file identity changed")
+                raise with_log_reason(ValueError("SQLite file identity changed"))
             self._file_handle = fd
             self._lifetime_lock = lock
             self._check_file_identity()
@@ -653,7 +649,7 @@ class SharedSqliteFile:
     @staticmethod
     def _validate_file_stat(info: os.stat_result) -> None:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("file must be regular and have one link")
+            raise with_log_reason(ValueError("file must be regular and have one link"))
 
     def _check_file_identity(self) -> None:
         if self._file_handle is None:
@@ -665,13 +661,13 @@ class SharedSqliteFile:
         self._validate_file_stat(lock_opened)
         self._validate_file_stat(lock_current)
         if (lock_opened.st_dev, lock_opened.st_ino) != (lock_current.st_dev, lock_current.st_ino):
-            raise ValueError("lifetime lock identity changed")
+            raise with_log_reason(ValueError("lifetime lock identity changed"))
         opened = os.fstat(self._file_handle)
         current = os.lstat(self.db_path)
         self._validate_file_stat(opened)
         self._validate_file_stat(current)
         if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
-            raise ValueError("SQLite file identity changed")
+            raise with_log_reason(ValueError("SQLite file identity changed"))
 
     # ------------------------------------------------------------------
     # 저장소 등록

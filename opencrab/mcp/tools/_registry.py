@@ -486,8 +486,8 @@ def safe_tool_error(source: str, exc: Exception) -> str:
     Return the source and the type name. Include the fixed action or retry advice
     when request_error supplies it (#947, #1054). Never return backend details.
 
-    The record factory keeps types, codes, fixed advice and traceback frames.
-    It removes backend messages and source lines (#909).
+    The log factory keeps types, codes, advice and traceback frames (#909).
+    It includes local RuntimeError messages only when every link qualifies.
     Build the response first so a logging failure cannot change it.
     """
     safe_message = f"{source} failed ({request_error(exc)})"
@@ -512,7 +512,7 @@ def client_error_text(source: str, exc: Exception) -> str:
     ``ValueError``. So the origin decides: when the last traceback frame is
     in the ``opencrab`` package, this codebase raised it and its message is
     returned. Otherwise the text is ``safe_tool_error``'s fixed phrase and
-    type name, and the detail goes to the operator log. An exception with no
+    type name. The log factory selects diagnostic details. An exception with no
     traceback, a pseudo file name, or a ``__str__`` that fails, also gets
     the safe text. The rule lives in ``opencrab.observability.error_origin``.
 

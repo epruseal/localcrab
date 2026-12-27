@@ -42,7 +42,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from opencrab.observability.error_origin import DiagnosticError
+from opencrab.observability.error_origin import with_log_reason
 
 _TOKEN_PREFIX = "lc_"
 
@@ -68,7 +68,7 @@ def refuse_stale_shared_secret_env() -> None:
     """
     stale = [name for name in _STALE_SECRET_ENV_VARS if os.environ.get(name, "").strip()]
     if stale:
-        raise DiagnosticError(
+        raise RuntimeError(
             "Refusing to start: stale shared-secret env var(s) set: "
             f"{', '.join(stale)}. These no longer configure authentication "
             "(the shared-secret model was deleted in #145) -- per-user "
@@ -79,8 +79,7 @@ def refuse_stale_shared_secret_env() -> None:
             "environment: entry, a systemd unit's Environment=, a wrapper "
             "script). No entry point reads a .env file into the environment "
             "(#88), so a value left only in a .env file is not what "
-            "triggered this.",
-            log_reason=f"Remove obsolete authentication settings: {', '.join(stale)}",
+            "triggered this."
         )
 
 
@@ -685,10 +684,10 @@ def require_local_principal(settings: Any = None) -> Principal:
         if principal is None:
             raise not_bootstrapped()
         if principal.disabled:
-            raise LocalPrincipalDisabledError(
+            raise with_log_reason(LocalPrincipalDisabledError(
                 f"The local user ({principal.user_id}) is disabled. Re-enable it "
                 f"with 'opencrab user enable {principal.user_id}'."
-            )
+            ), "The local user is disabled. Run 'opencrab user enable USER_ID'.")
         return principal
     finally:
         # 단일 모드에서 닫지 않으면 공유 파일의 소유자가 남아 수명 잠금을 쥔 채로 둔다.
@@ -738,10 +737,8 @@ def bootstrap_on_empty_requested() -> bool:
         return False
     if raw == "1":
         return True
-    raise RuntimeError(
-        "OPENCRAB_BOOTSTRAP_ON_EMPTY must be unset, \"\", \"0\", or \"1\" -- "
-        f"got {raw!r}."
-    )
+    reason = 'OPENCRAB_BOOTSTRAP_ON_EMPTY must be unset, "", "0", or "1"'
+    raise with_log_reason(RuntimeError(f"{reason} -- got {raw!r}."), reason)
 
 
 def _probe_local_user(sql: Any) -> Principal | None:

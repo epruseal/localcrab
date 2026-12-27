@@ -658,10 +658,13 @@ async def _close_after_last_call(close_app: Callable[[], None] | None = None) ->
     expired = False
 
     def close() -> None:
-        if close_app is not None:
-            close_app()  # the BM25 worker wait of the REST app has no limit
-        if not expired:  # after the limit the next server of this process can use the tool context
-            _close_mcp_stores()
+        try:
+            if close_app is not None:
+                close_app()  # The REST app waits for the BM25 worker without a time limit.
+            if not expired:  # A later server can use the tool context after the limit.
+                _close_mcp_stores()
+        except Exception as exc:
+            logger.warning("MCP shutdown: store cleanup failed", exc_info=exc)
 
     # A close can block, so it runs on a daemon thread with a limit.
     closer = threading.Thread(target=close, name="mcp-close", daemon=True)

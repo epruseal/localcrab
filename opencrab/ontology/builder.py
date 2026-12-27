@@ -100,7 +100,7 @@ def _safe_store_status(exc: Exception) -> str:
 
     Keep the "error: " prefix for store_write_failures().
     Return the type name and any fixed OperatorActionError advice (#947).
-    Independent warnings keep exception types, codes and fixed advice (#909).
+    The log factory selects diagnostic details separately (#909).
     Loader warnings use fixed reason codes.
     """
     return f"error: {type_or_action(exc)}"
@@ -340,14 +340,6 @@ class OntologyBuilder:
         self._docs = docs
         self._sql = sql
         self._vec = vec  # Optional vector store — if provided, add_node embeds each node
-
-    @staticmethod
-    def _raise_graph_gate(exc: RuntimeError) -> None:
-        if str(exc) in {
-            "graph schema requires issue80 migration before writes",
-            "graph schema is unavailable: migration required",
-        }:
-            raise exc
 
     # ------------------------------------------------------------------
     # Nodes
@@ -804,13 +796,6 @@ class OntologyBuilder:
                 GraphPropertyValidationError,
             ):
                 raise
-            except RuntimeError as exc:
-                self._raise_graph_gate(exc)
-                if _loader_write:
-                    logger.warning("노드 쓰기 %s/%s/%s reason=graph_write_failed", space, node_type, node_id)
-                else:
-                    logger.warning("Graph node write failed for %s: %s", node_id, exc)
-                output["stores"]["graph"] = _safe_store_status(exc)
             except Exception as exc:
                 if _loader_write:
                     logger.warning("노드 쓰기 %s/%s/%s reason=graph_write_failed", space, node_type, node_id)
@@ -1550,13 +1535,6 @@ class OntologyBuilder:
                 GraphPropertyValidationError,
             ):
                 raise
-            except RuntimeError as exc:
-                self._raise_graph_gate(exc)
-                if _loader_write:
-                    logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=graph_write_failed", from_space, from_id, relation, to_space, to_id)
-                else:
-                    logger.warning("Graph edge write failed: %s", exc)
-                output["stores"]["graph"] = _safe_store_status(exc)
             except Exception as exc:
                 if _loader_write:
                     logger.warning("엣지 쓰기 %s/%s-%s->%s/%s reason=graph_write_failed", from_space, from_id, relation, to_space, to_id)
@@ -1747,14 +1725,19 @@ def store_write_failures(stores: dict[str, Any]) -> list[str]:
     negative-list shape being fail-open (see ``graph_write_failed``'s history
     in git blame, and pack.py's legacy text-ingest gate, both now converted).
     """
+    return [f"{store}: {status}" for store, status in store_failure_pairs(stores)]
+
+
+def store_failure_pairs(stores: dict[str, Any]) -> list[tuple[str, str]]:
+    """Keep each status separate so logs can omit endpoint lookup details."""
     failures = []
     for store, status in stores.items():
         if not isinstance(status, str):
             continue
         if status.startswith("error:") or status.startswith("no match"):
-            failures.append(f"{store}: {status}")
+            failures.append((store, status))
         elif store == "graph" and (status == "unavailable" or status.startswith("unavailable (")):
-            failures.append(f"{store}: {status}")
+            failures.append((store, status))
     return failures
 
 

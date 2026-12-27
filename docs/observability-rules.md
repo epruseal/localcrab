@@ -155,11 +155,13 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
 - 입력 원문, 외부 예외 문장, 자격증명, 개인정보와 팩 내용을 기록하지 않는다. 필요한 구분은 정제된 식별자, 고정된 상태 코드와 집계값으로 한다. 식별자가 민감 정보를 복원하지 않는지도 확인한다.
 - 제품과 스크립트가 만드는 SQLAlchemy 엔진은 방언과 무관하게 `hide_parameters=True`로 만든다(#888). 그러면 예외 문장과 엔진 INFO 기록에 바인드 매개변수가 실리지 않는다. `tests/test_issue888_engine_hide_parameters.py`가 생성 지점 전체를 구문 트리로 검사한다. 엔진 INFO 기록에는 자리표시자가 있는 SQL 문장이 남을 수 있다. 예외 기록에는 SQL 문장을 싣지 않는다. 값이 필요하면 DB 사본이나 시험 DB에서 같은 입력으로 재현한다. 엔진의 `echo`도 이 설정에서 매개변수를 숨기므로 우회 수단이 아니다. 다만 `sqlalchemy.engine` DEBUG 수준(`echo="debug"`)은 결과 행을 기록하므로 운영에서 켜지 않는다. DB 서버가 오류 문장에 싣는 값(`DETAIL`의 행 값, 형 변환 오류의 입력값, `LINE` 발췌)과 PostgreSQL 서버 로그는 이 설정으로 막히지 않는다. 아래 두 항목이 그 처리다(#892).
 - 운영 기록의 예외(#909, #892). `opencrab`을 import하면 `opencrab/observability/db_errors.py`가 프로세스의 기록 factory를 감싼다. 모든 logger에 같은 규칙을 적용한다.
-  - 예외는 메시지 객체, 서식 인자 또는 `exc_info`로 넘긴다. 예외를 먼저 문자열로 바꾸지 않는다. factory는 형 이름과 진단 식별자로 연쇄를 요약한다. 아래에서 허용한 안내만 덧붙인다. 원인, 문맥, SQLAlchemy의 `orig`와 예외 묶음의 하위 예외를 따른다.
-  - `OperatorActionError`의 문장은 고정 사유다. 운영 기록, 응답과 영수증에 그대로 싣는다. 경로, 호스트 이름, 팩 이름과 저장된 값을 넣지 않는다.
-  - `exc_info`가 있으면 경로의 마지막 두 부분(`ontology/query.py` 등), 줄 번호와 함수 이름을 `exc_text`에 남기고 `exc_info`를 비운다. 같은 프레임이 반복되면 표준 추적처럼 접는다. 소스 줄, 상위 경로, 지역 변수와 예외 메모는 적지 않는다. 마지막 줄에는 숨긴 원인도 요약한다.
-  - 식별자는 psycopg2의 SQLSTATE, 제약, 표와 열 이름, SQLite의 `sqlite_errorname`, OS의 `errno` 이름이다. 예를 들어 `SQLITE_BUSY`는 SQLite 경합이고 `EADDRINUSE`는 서버 주소를 이미 쓰는 경우다. uvicorn 접속 기록은 기존 서식과 토큰 가림 규칙을 따른다.
-  - 입력값이 섞일 수 있는 예외 문장에서 사유를 추출하지 않는다. `DiagnosticError`는 실패를 판정하는 코드가 정한 `log_reason`만 기록에 덧붙인다. 형을 바꾸면 안 되는 예외에는 이 패키지가 같은 이름의 속성을 붙인다.
+  - 예외는 메시지 객체, 서식 인자 또는 `exc_info`로 넘긴다. 미리 문자열로 바꾸지 않는다. factory는 형 이름과 진단 식별자로 연쇄를 요약한다.
+  - 모든 고리가 다음 두 조건을 채울 때만 각 문장을 붙인다. 형은 정확히 `RuntimeError`이거나 `opencrab`에서 정의한 그 하위 형이어야 한다. 마지막 추적 프레임은 이 패키지 안이어야 한다. `ValueError`, `TypeError`, `LookupError` 계열은 제외한다.
+  - 원인, `from None`으로 숨긴 문맥, `orig`와 묶음의 하위 예외까지 확인한다. 바깥 오류가 섞이거나 상한을 넘어 확인을 마치지 못하면 감싼 문장도 뺀다. 노드, 팩과 원문의 id, 표 이름, 개수, 차원과 데이터 폴더 경로는 운영 안내에 쓸 수 있다.
+  - `OperatorActionError`의 고정 안내는 연쇄와 관계없이 기록, 응답과 영수증에 싣는다. 외부 경로, 호스트, 팩 이름, 설정값과 저장된 내용은 넣지 않는다. 데이터 폴더 안의 상대 파일 이름은 허용한다.
+  - `with_log_reason`은 예외의 형을 유지한다. 사유를 생략하면 예외 문장을 사유로 쓴다. `log_reason`이 있으면 연쇄와 관계없이 그 사유를 문장 대신 쓴다. 외부 출력이나 저장된 값이 든 문장은 반드시 별도 사유로 대체한다. 기록에 붙이는 문장과 사유는 공백을 하나로 접고 각각 500자까지만 쓴다. 문자열 변환이 실패하면 형 이름만 쓴다.
+  - `exc_info`가 있으면 경로의 마지막 두 부분(`ontology/query.py` 등), 줄 번호와 함수 이름을 `exc_text`에 쓰고 `exc_info`를 비운다. 반복 프레임은 접는다. 소스 줄, 상위 경로, 지역 변수와 예외 메모는 뺀다. 마지막 줄에는 숨긴 고리도 요약한다.
+  - psycopg2는 SQLSTATE, 제약, 표와 열 이름을 남긴다. SQLite는 `sqlite_errorname`을 남긴다. 내장 운영체제 오류는 `errno` 이름을, SSL 오류는 OpenSSL의 사유 이름을 남긴다. uvicorn 접속 기록은 기존 서식과 토큰 가림 규칙을 따른다.
 
     | 자리 | 기록에 남기는 사유 |
     | --- | --- |
@@ -167,14 +169,17 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
     | 관계 요구와 스키마 팩 검사 | 잘못된 규칙을 남긴다. 알 수 없는 키와 잘못된 이름의 값은 뺀다. |
     | 노드와 엣지 적재, 팩 복제 | 검증기의 속성 규칙과 형 또는 판본 오류 코드를 남긴다. 영수증의 `error: ` 상태는 보존한다. 끝점 유형 조회 실패의 상세 안내만 `endpoint_lookup_failed`로 바꾼다. |
     | 임베딩 재시도와 폴백 | `EmbeddingAnswerError`는 모델 이름을 가린 뒤 차원이나 모델 불일치에 관한 안내 전체를 `log_reason`으로 쓴다. `LocalModelUnavailableError`는 짧은 사유 코드만 쓴다. |
-    | 청크와 vault 가져오기 | 다른 팩의 소유, 벡터 메타데이터 손상, 원문 충돌의 고정 안내를 남긴다. |
-    | 서버 시작과 저장소 쓰기 | 예전 인증 설정, 미등록 팩과 데이터 폴더 오류의 조치를 남긴다. 설정값, 팩 이름과 경로는 뺀다. |
+    | 청크와 vault 가져오기 | 다른 팩의 벡터 칸을 덮으려 한 경우와 소유 확인 뒤 소유자가 바뀐 경우를 구별한다. vault도 끝점 조회에는 적재기와 같은 코드를 쓴다. |
+    | 설정과 파일 열기 | 쓸 수 있는 설정값, 경로 확인 방법과 파일 교체 여부를 알린다. 잘못 입력한 값은 빼고 없앤 값은 대안과 함께 남긴다. |
+    | CLI 추출과 색인 | 하위 프로세스의 종료 코드, BM25의 기대 형식과 ANN 파일의 검사 사유를 남긴다. |
+    | 적재 파일과 백업 검사 | 완결 표지 불일치와 복구 안내, 백업과 병합의 검사 단계를 남긴다. 표지 내용과 DB 검사 원문은 뺀다. |
+    | 로컬 사용자와 기본 팩 | 계정 비활성화와 기본 팩 id 발급 실패를 알린다. 사용자 id는 뺀다. |
     | 쓰기 잠금의 시간 초과 | 기다린 시간과, 잠금을 쥔 프로세스의 pid, 시작 시각, 목적을 남긴다. 잠금 파일의 경로는 뺀다. |
 
   - 문자열을 미리 만들어야 하는 기록에는 `redacted_chain_text`를 쓴다. 적재기의 `_safe_str`와 과금 결과의 `error_summary`가 그 예다. 과금 결과의 `error`는 CLI용이다. 두 HTTP 앱의 `RequestContextApp`은 Starlette가 시작과 종료 실패에 붙인 추적 문자열을 서버에 보내기 전에 교체한다.
   - 잡히지 않은 예외의 세 hook(`sys.excepthook`, `threading.excepthook`, `sys.unraisablehook`)과 `log_safe_text`는 연쇄에 psycopg2 오류가 있거나 고리 수가 상한을 넘을 때 정제한다. 일반 예외의 콘솔 안내는 유지한다.
   - CLI 콘솔(#897)은 운영 기록과 별도다. 타이머와 파이프라인으로 돌릴 때는 콘솔 출력도 보호한다. `opencrab/cli.py`에서 넓게 잡은(`except Exception`) 예외를 콘솔에 쓰는 자리는 `_console_error_text`를 쓴다. 이 도우미는 `log_safe_text`로 만든 문자열을 rich `Text`로 돌려준다. 그래서 예외 문장의 대괄호와 emoji 코드가 표기로 읽히지 않는다. `Text`는 f-string 안에 넣지 않고 `console.print`의 별도 인자로 넘긴다. JSON으로 내는 자리(`packs bm25-index`의 명령들, `_node_index_errors`)와 CLI가 출력하는 결과의 문자열(`ensure_anchor`의 `reason`)은 `log_safe_text`를 쓴다. 좁게 잡은 자리(`RuntimeError`, `TimeoutError`, `ValueError`, `ReadError`, `AdminError`)는 이 저장소가 작성한 안내 문장을 그대로 쓴다. 자리 분류는 이슈 #897에 있다. 시험: `tests/test_issue897_cli_console_db_error_redaction.py`.
-  - factory는 이미 만든 문자열이나 중첩 객체 안의 예외를 알아보지 못한다. `extra`는 factory가 끝난 뒤 붙으므로 예외를 넣지 않는다. 외부 라이브러리가 미리 만든 문자열과 설치 뒤 다른 코드가 교체한 factory나 hook은 이 보호를 받지 않는다. 데이터에서 만든 제약 이름은 그대로 나온다.
+  - factory는 이미 만든 문자열이나 중첩 객체 안의 예외를 알아보지 못한다. `stack_info=True`가 싣는 소스 줄과 경로도 고치지 않는다. `extra`는 factory가 끝난 뒤 붙으므로 예외를 넣지 않는다. 외부 라이브러리가 미리 만든 문자열과 설치 뒤 다른 코드가 교체한 factory나 hook은 이 보호를 받지 않는다. 데이터에서 만든 제약 이름은 그대로 나온다.
   - 진단에는 실패 단계, 형 연쇄, 오류 코드와 프레임을 쓴다. 문장이 필요하면 DB 사본이나 시험 DB에서 같은 입력으로 재현한다.
   - `pytest tests/test_issue909_log_redaction.py tests/test_issue892_db_error_redaction.py -q`로 확인한다. PostgreSQL 시험에는 `OPENCRAB_PG_TEST_URL`이 필요하다.
 - PostgreSQL 서버 로그(#892): 서버는 오류의 첫 줄(형 변환 오류는 입력값을 담는다), `DETAIL`(행 값과 키 값), `STATEMENT`(psycopg2가 값을 리터럴로 넣은 문장)를 서버 로그에 쓴다. 저장소의 `docker-compose.yml`은 postgres를 세 기동 인자로 띄운다.
@@ -192,7 +197,7 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
   - 좁은 catch(`ValueError` 계열, `NodeIdentityConflict`, `EdgeIdentityConflict`)의 422와 MCP 도구 오류: 형으로는 작성된 안내와 드라이버가 저장된 값을 읽다 올린 `ValueError`를 가를 수 없다. 그래서 `client_error_text`(같은 모듈)는 추적의 마지막 프레임이 `opencrab` 패키지 안일 때만 예외 문장을 돌려준다. 그 밖이면 `safe_tool_error`의 문구다. 판정은 `opencrab/observability/error_origin.py`에 있다. 파일 이름이 절대 경로가 아니거나(`<string>` 같은 의사 이름, 상대 경로) 추적이 없으면 밖으로 본다. 작업 폴더에 따라 판정이 바뀌지 않게 하려고 이런 이름은 경로로 풀지 않는다. 저장소에 닿는 좁은 catch는 이 함수를 쓴다(REST 422 전부, MCP `ontology_add_node`, `ontology_add_edge`, `harness_promotion_apply`, `pack_publish`, `pack_ingest`의 근거 노드와 원문 쓰기 오류와 엣지 식별 충돌과 끝점 노드의 소유 거부와 공간 불일치, `ontology_lever_simulate`). 순수 입력 검사만 감싸는 catch는 문장을 그대로 싣는다. `harness_promotion_apply`의 실제 적용은 속성 스키마 거부의 문장이 속성 값을 인용하므로, 검증기가 남긴 요약(속성 이름, 규칙, 형 이름)으로 문장을 만든다(#613). 로컬 명령인 `crabharness promotion-apply`는 이 절의 대상이 아니다. 거부한 예외의 문장을 그대로 출력한다.
   - 분석 도구의 그래프 읽기 실패(#994): `opencrab/ontology/impact.py`는 실패를 빈 목록으로 감추지 않는다. `ontology_impact`와 `ontology_lever_simulate`의 `graph_error`에는 고정 문구와 형 이름만 싣고, 예외는 객체로 경고 기록에 넘긴다. 읽을 수 없는 노드는 없는 노드와 같은 응답(`found: false`)이며 이 필드를 만들지 않는다. 시험: `tests/test_capped_graph_reads.py`.
   - 영수증과 항목 오류 목록: 저장소 예외 문장을 영수증(`stores`)이나 `edge_errors`에 옮기는 자리는 `receipt_text`(같은 판정 모듈)를 쓴다. 이 패키지가 올린 예외면 문장, 아니면 형 이름이다. 엣지 쓰기의 끝점 조회 실패(`opencrab/ontology/builder.py`, `pack_ingest`의 엣지 오류)와 원문 쓰기의 그래프 쓰기 불가(`opencrab/pack/source_writer.py`)가 그 자리다.
-  - 작성된 문장의 규칙: 이 저장소의 예외 문장에는 호출자가 보낸 값과 고정 문구만 넣는다. 저장된 값은 넣지 않는다. 예: `lookup_node_type`은 잘못된 저장 `node_type`의 값 대신 그 형 이름을 싣는다. 이 문장은 엣지 쓰기 영수증으로 응답에 실린다. 예외: 같은 팩의 저장된 노드와 다른 내용을 쓴 거부는 다른 속성의 이름과 저장된 공간, 유형을 싣는다(#1170). 값은 싣지 않고, 이름표 모양이 아닌 공간과 유형은 `(unreadable)`이다. 다른 팩의 노드에는 고정 문장만 쓴다.
+  - 작성된 문장의 규칙: 응답에 쓰는 예외 문장에는 호출자가 보낸 값과 고정 문구만 넣는다. 저장된 값은 넣지 않는다. 예: `lookup_node_type`은 잘못된 저장 `node_type`의 값 대신 그 형 이름을 싣는다. 이 문장은 엣지 쓰기 영수증으로 응답에 실린다. 예외: 같은 팩의 저장된 노드와 다른 내용을 쓴 거부는 다른 속성의 이름과 저장된 공간, 유형을 싣는다(#1170). 값은 싣지 않고, 이름표 모양이 아닌 공간과 유형은 `(unreadable)`이다. 다른 팩의 노드에는 고정 문장만 쓴다.
   - 한계: 이 저장소 코드가 저장된 값에 내장 함수(`int()` 등)를 직접 불러 난 예외는 마지막 프레임이 이 저장소라 문장이 나간다. 다른 경로에서 컴파일한 `.pyc`만 배포하면 모든 프레임이 밖으로 판정되어 안내 문장 대신 형 이름이 나간다. 이 경우 누출은 없다.
   - 시험: `tests/test_issue895_rest_error_redaction.py`.
 - 연결 문자열과 연결 오류(#713): 데이터베이스 URL을 출력이나 기록에 실을 때는 `opencrab/observability/url_text.py`의 `redacted_url`을 쓴다. 방식, 사용자, 호스트, 포트, DB 이름만 남는다. 비밀번호는 `***`이고 질의 문자열은 값과 키를 싣지 않는다. 해석하지 못하거나 해석기가 비밀번호 일부를 다른 칸으로 읽을 수 있는 입력(인코딩하지 않은 `@`가 둘 이상, `@` 앞의 `?`, `#`, 해석되지 않은 사용자 칸)과 표시 문자열에 비밀번호가 들어가는 입력(사용자 이름이나 DB 이름이 비밀번호와 같은 URL)은 전체를 가린 고정 문구다. 쉼표로 적은 다중 호스트 URL도 해석되지 않아 가려진다. 호스트를 빠뜨린 입력의 한계는 모듈 docstring에 있다.

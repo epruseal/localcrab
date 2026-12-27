@@ -23,12 +23,13 @@ from opencrab.locking import close_quietly, write_lock
 from opencrab.observability.error_origin import OperatorActionError
 from opencrab.ontology.builder import (
     OntologyBuilder,
+    store_failure_pairs,
     store_write_failures,
     store_write_succeeded,
     store_write_succeeded_for,
 )
 from opencrab.ontology.query import HybridQuery
-from opencrab.pack.load import _pack_identities
+from opencrab.pack.load import _failure_text, _pack_identities
 from opencrab.pack.ownership import assert_writable, record_pack_write
 from opencrab.pack.prepared_write import (
     PackReplacedError,
@@ -121,7 +122,7 @@ class _WriteTally:
             self.written += 1
             return True
         self.failed += 1
-        detail = "; ".join(store_write_failures(stores)) or "no store confirmed the write"
+        detail = _failure_text(store_failure_pairs(stores)) or "no store confirmed the write"
         logger.warning("%s %s not stored: %s", self.kind, label, detail)
         return False
 

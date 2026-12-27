@@ -18,6 +18,7 @@ import threading
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from opencrab.observability.error_origin import with_log_reason
 from opencrab.observability.stderr import write_stderr
 from opencrab.stores._data_folder import (
     refuse_folder_without_user,
@@ -423,9 +424,9 @@ def make_vector_store(settings: Settings) -> Any:
         # VECTOR_ANN 유효성 검증: ""(off, 기본) / "binary"(2단계 양자화, docs/vector-backends.md §4.1)만 허용.
         # 잘못된 값은 막연한 런타임 오류 대신 기동 시 명확한 설정 오류로 안내.
         if settings.vector_ann not in ("", "binary"):
-            raise ValueError(
-                f"Unknown VECTOR_ANN: {settings.vector_ann!r} "
-                "(유효값: 미설정(off) 또는 'binary')"
+            choices = "(유효값: 미설정(off) 또는 'binary')"
+            raise with_log_reason(
+                ValueError(f"Unknown VECTOR_ANN: {settings.vector_ann!r} {choices}"), f"Unknown VECTOR_ANN {choices}"
             )
         from opencrab.stores.sqlite_vec_store import SqliteVecStore
 
@@ -482,7 +483,9 @@ def make_vector_store(settings: Settings) -> Any:
             ef_search=settings.pg_ef_search,
         )
 
-    raise ValueError(f"Unknown VECTOR_BACKEND: {backend!r}")
+    raise with_log_reason(
+        ValueError(f"Unknown VECTOR_BACKEND: {backend!r}"), "Unknown VECTOR_BACKEND. Use sqlite-vec or pgvector."
+    )
 
 
 def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
