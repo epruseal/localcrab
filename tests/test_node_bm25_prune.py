@@ -305,7 +305,7 @@ def test_old_property_cut_falls_back_to_stored_ranking(tmp_path, monkeypatch, fo
     store = _store(tmp_path)
     with monkeypatch.context() as old:
         old.setattr(bm25_mod, "_MAX_PROPERTY_TEXT", 1200)
-        store.upsert_node_doc("claim", "Claim", "old", {"pack_id": "pa", "statement": "valve " * 220 + "tailword"})
+        store.upsert_node_doc("claim", "Claim", "old", {"pack_id": "pa", "statement": "valve " * 199 + "sundial"})
         assert store.node_bm25_sync_pending() == 0
     store.upsert_node_doc("claim", "Claim", "new", {"pack_id": "pa", "statement": "valve"})
     assert store.node_bm25_sync_pending() == 0

@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Set
 from typing import Any
@@ -73,8 +74,8 @@ _TEXT_FIELDS = (
 # #506: per-node tokenising cut. ``OPENCRAB_BM25_MAX_NODE_CHARS`` <= 0 turns it off.
 _MAX_NODE_CHARS_DEFAULT = 65536
 _MAX_PROPERTY_TEXT = _MAX_NODE_CHARS_DEFAULT
-# Use the old limit to keep short properties searchable when long values expand.
-_DEFER_PROPERTY_CHARS = 1200
+# Keep the old limit for each head so the node text starts with the old text.
+_PROPERTY_HEAD_CHARS = 1200
 
 
 def max_text_chars_setting() -> int | None:
@@ -222,26 +223,34 @@ def bm25_score(
     return add_up(parts, slots or {})
 
 
-def _flatten_property_text(value: Any, depth: int = 0) -> list[str]:
-    """Collect searchable scalar text from nested property values."""
+def _flatten_property_text(value: Any, tails: list[str], depth: int = 0) -> list[str]:
+    """Return the original parts and collect the tails of long strings."""
     if value is None or depth > 2:
         return []
     if isinstance(value, str):
-        return [value[:_MAX_PROPERTY_TEXT]]
+        value = value[:_MAX_PROPERTY_TEXT]
+        head = value[:_PROPERTY_HEAD_CHARS]
+        if len(value) > len(head):
+            start = len(head)
+            # Repeat up to 64 characters of a word that crosses the cut.
+            if re.match(r"\w", value[start]) and (word := re.search(r"\w+\Z", head[-64:])):
+                start -= len(word[0])
+            tails.append(value[start:])
+        return [head]
     if isinstance(value, (int, float, bool)):
         return [str(value)]
     if isinstance(value, list):
         parts: list[str] = []
         for item in value[:50]:
-            parts.extend(_flatten_property_text(item, depth + 1))
+            parts.extend(_flatten_property_text(item, tails, depth + 1))
         return parts
     if isinstance(value, dict):
         parts = []
         for key, item in list(value.items())[:80]:
             parts.append(str(key).replace("_", " "))
-            parts.extend(_flatten_property_text(item, depth + 1))
+            parts.extend(_flatten_property_text(item, tails, depth + 1))
         return parts
-    return [str(value)[:_MAX_PROPERTY_TEXT]]
+    return _flatten_property_text(str(value), tails, depth)
 
 
 def _node_text(node: dict[str, Any]) -> str:
@@ -257,19 +266,13 @@ def _node_text(node: dict[str, Any]) -> str:
         val = props.get(field)
         if val:
             parts.append(str(val))
-    deferred: list[tuple[str, str]] = []
+    tails: list[str] = []
     for key, val in props.items():
         if key in _TEXT_FIELDS:
             continue
-        name = str(key).replace("_", " ")
-        values = _flatten_property_text(val)
-        if any(len(value) > _DEFER_PROPERTY_CHARS for value in values):
-            deferred.append((name, " ".join(values)))
-        else:
-            parts.append(name)
-            parts.extend(values)
-    for name, text in sorted(deferred, key=lambda item: len(item[1])):
-        parts.extend((name, text))
+        parts.append(str(key).replace("_", " "))
+        parts.extend(_flatten_property_text(val, tails))
+    parts.extend(sorted(tails, key=len))
     return " ".join(parts)
 
 
