@@ -156,6 +156,9 @@ def _absent(graph, docs, vec, table):
         else:
             new = not any(name not in absent and _query(db, f"SELECT 1 FROM {name} LIMIT 1").fetchone()
                           for db, name in tables)
+        if new and not isinstance(graph, sqlite3.Connection):
+            # 내용 표가 모두 사라져도 등록부에는 마지막 적재 시각이 남는다.
+            new = not _query(graph, "SELECT 1 FROM packs WHERE ingested_at IS NOT NULL LIMIT 1").fetchone()
         check(new, "store_table_missing")
     return absent
 
@@ -265,6 +268,12 @@ def _nodes(db, table, space, pack, guards):
         yield dict(id=key, node_type=kind, space=name, properties=props)
 
 
+def _vector_digest(key, body, metadata):
+    # 노드 전용 벡터에는 사용자 키가 없다. 원문은 키의 유무와 값도 대조한다.
+    owners = {k: metadata[k] for k in remap.OWNER_KEYS if k in metadata}
+    return _digest([key, body, owners])
+
+
 def _verify(cfg, pack, table, counts, sums):
     from opencrab.stores import pg_vector_store, sqlite_vec_store
 
@@ -294,7 +303,7 @@ def _verify(cfg, pack, table, counts, sums):
             check(not fields.get("property_decode_error")
                   and fields["metadata"].get("pack_id") == pack, "verification_failed")
             number += 1
-            value += _digest([key, body])
+            value += _vector_digest(key, body, fields["metadata"])
         check(number == counts["embed"] and value == sums["vectors"], "verification_failed")
 
 
@@ -410,7 +419,8 @@ def _apply(cfg, db, m, pack, table, result, principal, sums, st, event):
                     _write(st, axis, rows, pack, inc, prepared)
                     ownership.record_pack_write(sql, pack, ingested=True, fork=(uid, tag))
                 if prepared:
-                    sums["vectors"] += sum(map(_digest, zip(prepared[2], prepared[0])))
+                    texts, metadata, keys, _ = prepared
+                    sums["vectors"] += sum(map(_vector_digest, keys, texts, metadata))
                 count += len(rows)
                 event(axis, count)
         try:

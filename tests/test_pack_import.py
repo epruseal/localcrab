@@ -979,6 +979,64 @@ def test_schema_and_title_pg(tmp_path, monkeypatch):
 
 
 @needs_pg
+def test_new_installation_pg(tmp_path, monkeypatch):
+    """등록부만 초기화한 새 스키마에서 확인은 표를 만들지 않고 적용은 새 팩을 완성한다."""
+    import uuid
+    from contextlib import closing
+
+    from sqlalchemy import create_engine, text
+
+    from opencrab.auth import bootstrap_local_user
+    from opencrab.stores._pg_url import normalize_pg_url, pg_connect_args
+    from opencrab.stores.pg_doc_store import PgDocStore
+    from opencrab.stores.pg_graph_store import PGGraphStore
+    from tests._version_pg_env import admin_engine, scoped_url
+
+    path = tmp_path / "pack.zip"
+    with monkeypatch.context() as m, _target(tmp_path / "sender", m) as e:
+        _parts(e, path)
+    schema = "t1396_" + uuid.uuid4().hex[:10]
+    root = tmp_path / "receiver"
+    root.mkdir()
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
+    url = scoped_url(schema)
+    cfg = SimpleNamespace(storage_mode="pg", single_sqlite_file="", is_local=False, postgres_url=url,
+                          local_data_dir=str(root), vector_backend_resolved="pgvector", embed_collection="v_" + schema,
+                          embed_dim=4, openai_embed_model="toy", pg_ef_search=40, write_lock_timeout=5.0)
+    admin = admin_engine()
+    engine = create_engine(normalize_pg_url(url), connect_args=pg_connect_args(url))
+    with admin.begin() as conn:
+        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    try:
+        monkeypatch.setattr(export, "_PG_SCHEMA", schema)
+        monkeypatch.setattr(factory, "_get_pg_engine", lambda _: engine)
+        monkeypatch.setattr(factory, "_make_kure_embedding_function", lambda _: _embed)
+        monkeypatch.setattr(factory, "make_graph_store", lambda _: PGGraphStore(engine, schema=schema))
+        monkeypatch.setattr(factory, "make_doc_store", lambda _: PgDocStore(engine, schema=schema))
+        with closing(factory.make_sql_store(cfg)) as sql:
+            bootstrap_local_user(sql, issue_token=False)
+
+        def tables():
+            with engine.connect() as conn:
+                query = text("SELECT tablename FROM pg_tables WHERE schemaname=current_schema()")
+                return set(conn.execute(query).scalars())
+
+        before = tables()
+        content = {"graph_nodes", "graph_edges", "doc_nodes", "doc_sources", cfg.embed_collection}
+        assert {"users", "packs"} <= before and not content & before
+        plan = importer.import_pack(cfg, path, "copy")
+        assert plan["status"] == "checked" and tables() == before
+        assert importer.import_pack(cfg, path, "copy", apply=True) == dict(plan, status="ready")
+        assert content <= tables()
+        assert export.export_pack(cfg, "copy", tmp_path / "again.zip")["nodes"] == plan["nodes"]
+    finally:
+        engine.dispose()
+        with admin.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        admin.dispose()
+
+
+@needs_pg
 @pytest.mark.parametrize("apply", [False, True])
 def test_lost_content_pg(tmp_path, monkeypatch, apply):
     """적재 시각이 남았으면 내용 표가 모두 없어도 새 설치가 아니다."""
