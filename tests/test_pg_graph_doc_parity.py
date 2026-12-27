@@ -368,6 +368,22 @@ class TestDocParity:
         pg_ids = sorted(pg.iter_node_identities(batch_size=7))
         assert local_ids == pg_ids
 
+    def test_memory_search_rechecks_current_rows(self, doc_pair, monkeypatch):
+        """메모리 색인이 가리키는 행을 두 저장소가 공간과 id로 다시 찾는다."""
+        from opencrab.ontology.query import HybridQuery
+
+        monkeypatch.setenv("OPENCRAB_BM25_DB_INDEX", "0")
+        for store in doc_pair:
+            hybrid = HybridQuery(None, None, doc_store=store)
+            monkeypatch.setattr(hybrid._bm25, "mark_stale", lambda: None)
+            for space in ("s1", "s2"):
+                store.upsert_node_doc(space, "Doc", "same", {"name": "pinebell", "pack_id": "grove"})
+            assert len(hybrid._bm25_search("pinebell", None, 5, pack_ids=["grove"])) == 2
+            store.delete_node_doc("s1", "same")
+            store.upsert_node_doc("s2", "Doc", "same", {"name": "leaf", "pack_id": "grove"})
+            hit, = hybrid._bm25_search("pinebell", None, 5, pack_ids=["grove"])
+            assert hit["space"] == "s2" and hit["properties"]["name"] == "leaf"
+
     def test_get_node_docs_by_id_parity(self, doc_pair):
         """issue #317 승격 적용 시점 재확인: 0건/1건/다건(다른 space에
         같은 node_id) 조회가 두 백엔드에서 같은 결과를 낸다."""

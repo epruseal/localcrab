@@ -189,10 +189,10 @@ def selftest_cases() -> list[tuple[str, Any, Any]]:
     hit = {"node_id": "n", "space": "s", "node_type": "t", "score": 1.0, "pack_id": "p",
            "text": "x", "properties": {}}
     pending = f"{sb.COVERAGE_PREFIX} pending changes: 1"
-    slow = "BM25 latency over budget: the search took longer than 500 ms"
+    other = "other warning"
     cases += [
-        ("oracle match with only a latency warning", True, _db_matches_oracle(([hit], [slow]), [hit])),
-        ("oracle match with a coverage warning", False, _db_matches_oracle(([hit], [pending, slow]), [hit])),
+        ("oracle match with a non-coverage warning", True, _db_matches_oracle(([hit], [other]), [hit])),
+        ("oracle match with a coverage warning", False, _db_matches_oracle(([hit], [pending, other]), [hit])),
         ("oracle match with other hits", False, _db_matches_oracle(([hit], []), [{**hit, "node_id": "m"}])),
         ("oracle match without a result", False, _db_matches_oracle(None, [hit])),
     ]
@@ -658,8 +658,7 @@ def _shape(hits: list[dict[str, Any]]) -> list[tuple]:
 
 
 def _db_matches_oracle(got: Any, want: list[dict[str, Any]]) -> bool:
-    """The DB result has no coverage warning and the oracle's hits. Other warnings, such as the
-    latency warning of #569, leave the hits unchanged and do not count as a mismatch."""
+    """Check the hits and order. Only coverage warnings count as a mismatch."""
     return got is not None and not sb._coverage(got[1]) and _shape(got[0]) == _shape(want)
 
 
