@@ -408,6 +408,67 @@ def test_legacy_fingerprint_comes_from_the_untrimmed_list(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_short_node_text_keeps_order_and_spacing() -> None:
+    props = {"body": "첫  줄", "title": "제목", "name": "이름", "tag_list": ["봄", {"a_b": 2}]}
+    node = {"node_id": "log-a_b", "node_type": "Concept", "properties": props}
+    assert _node_text(node) == "log a b Concept 이름 제목 body 첫  줄 tag list 봄 a b 2"
+
+
+_LOG = "기록 " * 25000
+_HEAD = "기록 " * 400
+_CLAIM = "quickstep " + "주장 " * 430
+_OLD_CLAIM = "quickstep " + "주장 " * 396 + "주장"
+
+
+@pytest.mark.parametrize("props, old", [
+    ({"session": {"log": _LOG, "memo": "quickstep"}}, f"session log {_HEAD} memo quickstep"),
+    ({"notes": [_LOG, "quickstep"]}, f"notes {_HEAD} quickstep"),
+    ({"log": _LOG, "minutes": "quickstep " + "회의 " * 27000},
+     f"log {_HEAD} minutes quickstep " + "회의 " * 396 + "회의"),
+    ({"a": "가 " * 15000, "b": "나 " * 18000, "c": "quickstep " + "다 " * 20000},
+     "a " + "가 " * 600 + " b " + "나 " * 600 + " c quickstep " + "다 " * 595),
+    ({"content": "가 " * 32250, "statement": _CLAIM, "memo": "메모 " * 350},
+     "가 " * 32250 + f" statement {_OLD_CLAIM} memo " + "메모 " * 350),
+    ({"statement": _CLAIM, **{f"part_{i}": "조각 " * 333 for i in range(70)}},
+     f"statement {_OLD_CLAIM}" + "".join(f" part {i} " + "조각 " * 333 for i in range(70))),
+    ({"log": _LOG, "statement": "quickstep"}, f"log {_HEAD} statement quickstep"),
+], ids=["object", "list", "two", "three", "content", "many", "short"])
+def test_node_text_keeps_the_old_prefix(props, old) -> None:
+    """앞 판의 글로 시작하고 노드 상한 안에 표지 낱말이 남는다."""
+    text = _node_text({"properties": props})
+    assert text.startswith(old)
+    assert "quickstep" in tokenize(text[:65536])
+
+
+def test_property_tails_keep_whole_words_and_stable_length_order() -> None:
+    """경계에 걸친 낱말을 복원한다. 나머지가 같은 길이면 나온 순서대로 붙인다."""
+    head = "앞 " * 600
+    node = _node("record")
+    node["properties"].update(log=["앞", "check " * 199 + "sundial"], tags=[head + "zulu", head + "alfa"])
+    assert _node_text(node).endswith(" zulu alfa sundial")
+    index = BM25Index.build([node], max_text_chars=65536)
+    assert [hit["node_id"] for hit in index.search("sundial", pack_ids=["A"])] == ["record"]
+
+
+def test_property_tail_does_not_repeat_a_word_that_ends_at_the_cut() -> None:
+    """앞 1,200자가 낱말의 끝에서 잘리면 그 낱말을 다시 적지 않는다. 두 번 적으면 그 낱말의 수가 는다."""
+    text = _node_text({"properties": {"log": "앞 " * 597 + "valves zulu"}})
+    assert text == "log " + "앞 " * 597 + "valves  zulu"
+
+
+def test_property_limits_apply_to_each_nested_value() -> None:
+    """속성 값의 깊이는 0부터 센다. 깊이 2의 문자열까지 넣는다."""
+    props = {
+        "tags": ["가"] * 49 + ["끝", "초과"],
+        "notes": {f"k{i}": i for i in range(81)},
+        "nested": [{"line": "나" * 65536 + "초과", "deep": ["초과"]}],
+    }
+    text = _node_text({"properties": props})
+    assert "끝" in text and "k79 79" in text
+    assert text.endswith(" " + "나" * (65536 - 1200 + 64))
+    assert "초과" not in text and "k80" not in text
+
+
 def _long_node(node_id: str = "long", pack_id: str = "A") -> dict:
     return {
         "node_id": node_id,

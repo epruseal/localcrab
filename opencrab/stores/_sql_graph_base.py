@@ -4068,7 +4068,7 @@ class _SqlGraphStoreBase(abc.ABC):
 
     def export_edges_scoped(
         self, pack_ids: list[str], limit: int, *, include_revisions: bool = False,
-        owner_packs: list[str] | None = None,
+        owner_packs: list[str] | None = None, node_id: str | None = None, offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Authorization-scoped edge export (issue #147 §3.4(b)) -- AND
         rule, the exact OPPOSITE of ``export_edges``'s 5-way OR:
@@ -4104,7 +4104,12 @@ class _SqlGraphStoreBase(abc.ABC):
 
         #1297: ``owner_packs`` keeps only the edges that belong to these packs: the
         edge's own ``pack_id``, or the pack of its source when it has none. It never
-        widens ``pack_ids``, so an edge to a node outside the scope stays out."""
+        widens ``pack_ids``, so an edge to a node outside the scope stays out.
+
+        #1340: ``node_id`` keeps only the edges with this node at one end or at both. One
+        statement starts at the indexes on the two ends, so it reads no edge of another
+        node, and its cost follows the number of edges of this node. ``offset`` skips rows
+        that pass all the conditions."""
         self._require_available()
         if not pack_ids or limit <= 0 or owner_packs == []:
             return []
@@ -4122,25 +4127,43 @@ class _SqlGraphStoreBase(abc.ABC):
             order = ", ".join(map(
                 self._dialect.code_point_order, ("e.from_id", "e.relation", "e.to_id", "e.from_type", "e.to_type")
             ))
+            source = edges
+            if node_id is not None:
+                # An edge of the node to itself is in the first part only.
+                leaves, enters = map(self._dialect.rare, ("from_id = :node", "to_id = :node"))
+                source = (
+                    f"(SELECT * FROM {edges} WHERE {leaves} UNION ALL"
+                    f" SELECT * FROM {edges} WHERE {enters} AND from_id <> :node)"
+                )
             sql = f"""
-                SELECT {_EDGE_COLUMNS}
-                FROM {edges} e
+                SELECT {_EDGE_COLUMNS}, e.from_id, e.to_id
+                FROM {source} e
                 JOIN {nodes} a ON e.from_type=a.node_type AND e.from_id=a.node_id
                 JOIN {nodes} b ON e.to_type=b.node_type   AND e.to_id=b.node_id
                 WHERE {where}
                   {revision_filter}
                 ORDER BY {order}
-                LIMIT :lim
+                LIMIT :lim OFFSET :skip
             """
-            params = {"sc_packs": transform(packs_sorted), "lim": min(limit, 2**63 - 1)}
+            params = {"sc_packs": transform(packs_sorted), "lim": min(limit, 2**63 - 1), "skip": offset}
+            if node_id is not None:
+                params["node"] = node_id
             if owners:
                 params["owners"] = transform(owners)
             return sql, params
 
-        rows = self._in_one_snapshot(lambda: self._edges_by_id_pages(packs_sorted, limit, include_revisions, owners))
+        rows = None
+        if node_id is None:
+            rows = self._in_one_snapshot(
+                lambda: self._edges_by_id_pages(packs_sorted, limit, include_revisions, owners, offset))
         if rows is None:
             rows = self._fetch_all_json_safe(build)
-        return [self._edge_entry(row) for row in rows]
+        entries = [self._edge_entry(row) for row in rows]
+        if node_id is not None:
+            # An old node can have no id in its properties.
+            for entry, row in zip(entries, rows, strict=True):
+                entry["source_props"]["id"], entry["target_props"]["id"] = row[8], row[9]
+        return entries
 
     def _scoped_edge_where(
         self, bind_name: str, *, safe: bool = False, safe_edge: bool = False, owners: bool = False
@@ -4213,18 +4236,18 @@ class _SqlGraphStoreBase(abc.ABC):
             after, size = ids[-1], size * 4
 
     def _edges_by_id_pages(
-        self, packs: list[str], limit: int, include_revisions: bool, owners: list[str]
+        self, packs: list[str], limit: int, include_revisions: bool, owners: list[str], offset: int = 0
     ) -> list[Any] | None:
         """The rows of ``export_edges_scoped`` from ``_scope_id_pages``.
 
         An edge sorts by its source first. So the edge keys of one page of sources
         are read and sorted, and then the endpoints and the properties are read for
-        about as many edges as the limit still needs.
+        about as many edges as the limit still needs. ``offset`` skips edges in scope (#1340).
 
         An edge of ``owners`` (#1297) starts at a node of these packs, or it has one of
         them as its own pack. The second kind needs the pack index of the edges."""
         nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
-        pages = self._scope_id_pages(owners or packs, limit, include_revisions=include_revisions)
+        pages = self._scope_id_pages(owners or packs, limit + offset, include_revisions=include_revisions)
         own: dict[str, Any] = {}
         where, transform = self._scoped_edge_where("packs", safe_edge=True, owners=bool(owners))
         if owners:
@@ -4246,7 +4269,7 @@ class _SqlGraphStoreBase(abc.ABC):
             )))
             start = 0
             while start < len(keys):
-                batch = keys[start:start + min(max(limit - len(rows), 50), _NEIGHBOR_CHUNK)]
+                batch = keys[start:start + min(max(limit + offset - len(rows), 50), _NEIGHBOR_CHUNK)]
                 start += len(batch)
                 values = ", ".join(f"(:f{i}, :r{i}, :t{i})" for i in range(len(batch)))
                 params = {f"{name}{i}": part for i, key in enumerate(batch) for name, part in zip("frt", key, strict=True)}
@@ -4258,6 +4281,9 @@ class _SqlGraphStoreBase(abc.ABC):
                     {**params, **own, "packs": transform(packs)},
                 )
                 rows += sorted(found, key=lambda row: (row[8], row[5], row[9]))
+                skipped = min(offset, len(rows))
+                del rows[:skipped]
+                offset -= skipped
                 if len(rows) >= limit:
                     return rows[:limit]
         return rows

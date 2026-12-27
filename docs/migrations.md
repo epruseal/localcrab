@@ -36,6 +36,7 @@
 30. [이름과 본문이 빠진 벡터](#30-이름과-본문이-빠진-벡터)
 31. [`%XX`나 `?`가 있는 데이터 폴더](#31-xx나-가-있는-데이터-폴더)
 32. [노드 BM25 지연 기록](#32-노드-bm25-지연-기록)
+33. [긴 속성이 잘린 노드](#33-긴-속성이-잘린-노드)
 
 ## 1. 버전 규칙
 
@@ -669,6 +670,7 @@ opencrab status
 - 인자의 값도 도구의 `inputSchema`와 대조한다(#1148). 글자 자리의 수, 참거짓 자리의 0과 1이나 `"true"`, 목록 자리의 글자, 허용 값에 없는 공간 이름과 `change_type`은 실행하기 전에 오류다. 예전에는 글자로 바꿔 쓰거나 0건, 다른 답을 주었다. 5.0 같은 정수는 그대로 받는다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#toolscall-인자-검증-627-1148)에 있다.
 - 공백뿐인 `question`은 오류다. `offset`이 `limit` 이상이거나 80보다 큰 `limit`으로 재순위의 상한 80건이 차면 `ontology_query`의 `warnings`가 알린다. `ontology_list_nodes`와 `ontology_list_edges`에 쓸 수 없는 `pack_id`를 주면 `warnings`가 있다(#1148).
 - `ontology_list_edges`에 `pack_id`나 `pack_family`를 주면 전보다 엣지가 더 나올 수 있다(#1297). 고른 팩에 속한 엣지 가운데 읽을 수 있는 다른 팩의 노드로 이은 것이 더해진다. 전에는 두 끝이 모두 고른 팩이어야 했고, 빠진 것을 알리지 않았다. 두 끝이 모두 고른 팩이라고 믿던 코드는 `source_props`와 `target_props`의 `pack_id`를 각각 고른 팩과 견준다. 두 끝끼리 견주면 모자란다. 이 팩의 엣지가 다른 팩의 노드 둘을 이을 수도 있다. 전에 나오던 엣지와 차례는 그대로이므로 `limit`에서 잘리는 자리만 앞당겨질 수 있다.
+- `ontology_list_edges`가 `node_id`와 `offset`을 받는다(#1340). `node_id`를 준 답은 두 끝의 속성을 `id`, `name`, `space`, `pack_id`만 싣는다. 주지 않은 답은 그대로다. 그래프 저장소를 직접 만들어 쓰는 코드는 `export_edges_scoped`에 두 인자를 더해야 한다.
 - `ontology_list_nodes`, `ontology_list_edges`, `content_pack_list`의 음수 `limit`은 오류다(#1299). 전에는 앞의 둘이 빈 쪽을, `content_pack_list`가 전부를 주었다. 전부가 필요하면 `query` 없이 `limit`을 빼고 부른다. `ontology_query`의 최상위 `warnings`에 팩 고르기의 경고가 더 있다. 전에는 `pack_filter.warnings`에만 있었다. `ontology_manifest`의 모르는 이름 오류의 글에 한 문장이 더 있다. `allowed`는 그대로다.
 - `content_pack_list`의 `query`가 전보다 팩을 더 찾는다(#1298). 띄어쓰기가 다른 이름, 설명에서 조사와 붙은 긴 이름, 한 글자 이름이다. `score`에 소수가 있을 수 있다.
 - 선택 인자의 `null`은 생략과 같다(#1177). `ontology_query`의 `use_bm25`, `use_fts`, `use_rerank`, `include_pack_provenance`, `include_canonical_ids`와 `pack_create`, `pack_ingest`의 `text_as_node`는 기본값이 참인데 예전에는 `null`을 거짓으로 읽었다. 끄려면 `false`를 보낸다. `limit`과 `offset`의 `null`은 오류였고 이제 기본값이다.
@@ -1221,3 +1223,61 @@ SQL 저장소가 `LOCAL_DATA_DIR`을 문자열 주소로 바꾸지 않고 그대
 
 #1318부터 MCP, REST, CLI 응답에는 노드 BM25의 지연 경고가 없다. 이 경고로 느린 질의를 세던 곳은 서버 기록의 도구 호출 줄에서 `phases`의 `query.bm25`를 읽는다. 한 호출에서 여러 번 검색하면 시간의 합과 횟수가 나온다.
 SQLite 검색이 예산을 넘으면 기존 INFO 기록에 걸린 시간과 예산이 남는다. 저장소 이관은 필요 없다.
+
+## 33. 긴 속성이 잘린 노드
+
+`_TEXT_FIELDS` 밖의 문자열은 1,200자 뒤도 65,536자까지 색인한다(#1172).
+배포해도 색인 형식과 저장된 게시물, 벡터는 그대로다. SQLite에서 새 낱말이 빠진 옛 게시물이 남아 있으면
+`opencrab packs bm25-index verify`의 `ok`가 거짓인 것이 정상이다.
+질의는 저장된 게시물 기준으로 답과 순위가 맞는다. 빠진 낱말은 다시 써야 찾는다.
+낱말 수가 다르면 가지치기를 멈추고 전체를 훑어 느려질 수 있다. 이동은 `bm25_mapping_content`로 거부될 수 있다.
+
+### 대상 찾기
+
+백업 사본에서 `statement`, `body` 등 지정 이름 밖에 1,200자를 넘는 문자열이 있는 노드를 찾는다.
+아래 예는 새 코드로 별도 Python 프로세스에서 실행한다. 단일 SQLite는 `single.db`, 다섯 파일은
+`doc_store.db`를 연다. 같은 문서에서 두 상한으로 만든 글을 견주므로 목록과 깊이 제한 밖의 값은 빠진다.
+
+```python
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from opencrab.ontology import bm25
+
+uri = Path("single.db").resolve().as_uri() + "?mode=ro"
+sql = "SELECT space, node_id, properties FROM doc_nodes WHERE length(properties) > 1200"
+with closing(sqlite3.connect(uri, uri=True)) as db:
+    for space, key, raw in db.execute(sql):
+        props = json.loads(raw)
+        node = {"properties": props}
+        with patch.object(bm25, "_MAX_PROPERTY_TEXT", 1200):
+            old = bm25._node_text(node)
+        if old != bm25._node_text(node):
+            print(json.dumps([props.get("pack_id"), space, key]))
+```
+
+출력은 팩 id, 공간, 노드 id 순이다. 이미 다시 쓴 노드도 나온다.
+배포 전 백업에서 대상을 고른다. 배포 후라면 쓰기 기록과 노드 벡터의 `document`도 확인한다.
+PostgreSQL은 사본의 `doc_nodes.properties`를 JSONB 객체로 읽어 같은 비교를 한다.
+메모리 BM25는 새로 만들 때 새 글을 쓰지만 저장된 벡터는 그대로다.
+
+`packs audit`의 `vector_text_incomplete`는 지정 속성만 검사한다.
+`packs repair-rows`는 노드 BM25가 문서와 다르면 `bm25_stale`로 건너뛴다.
+
+### 대상만 다시 쓰기
+
+1. 백업을 확인하고 대상 팩의 다른 쓰기를 멈춘다. 새 코드로 서버를 실행한다.
+2. 팩 소유자가 MCP `ontology_add_node`에 `pack_id`와 현재 문서의 `space`, `node_type`, `node_id`를 보낸다.
+   현재 저장된 `properties`에서 `owner_id`만 빼고 함께 보낸다. 여러 건이면 `pack_ingest`에 `pack_id`와 대상 `nodes`만 보낸다.
+   포크도 해당 팩에서 따로 쓴다. 같은 팩의 원문과 id를 공유하면 벡터는 원문 것으로 남는다([24절](#24-원문과-노드가-같은-id를-쓰는-벡터)).
+3. 파일의 속성을 그대로 보내면 적재기가 더한 `label`이나 JSON 글로 바꾼 객체 때문에 충돌할 수 있다.
+   파일이 원본이면 `load_nodes`로 전량 적재해도 된다. 증분 적재(`incremental`)는 같은 행을 건너뛰므로 쓰지 않는다.
+   속성에 `created_by`, `user_id`, `tenant_id`, `subject_id`가 있는 노드는 두 도구가 거부한다. 원본 파일로 전량 적재한다.
+   원본 파일이 없는 포크는 [노드 색인을 다시 만들면](issue-541-db-bm25.md) 낱말 검색이 찾는다. 벡터는 옛 글로 남는다.
+4. `stores.docs`와 노드 소유의 `stores.vector`가 `ok`로 시작하는지 본다. `pack_ingest`는 `status`가 `ok`이고
+   `node_errors`가 비었는지 본다. 벡터의 `document`와 검색을 확인한다. SQLite는 위 검사에서 `pending`이 0이고 `ok`가 참이어야 한다.
+
+롤백은 코드만 되돌린다. 저장된 게시물 기준으로 질의와 순위는 맞는다. 백업을 복원하면 배포 뒤의 쓰기를 잃는다.

@@ -294,7 +294,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 | **조회** | `ontology_query` | 벡터+BM25+그래프 하이브리드 검색 (RRF 재랭킹, pack 필터). 결과 문자열 길이 상한과 응답 예산은 [ARCHITECTURE.md 11절](docs/ARCHITECTURE.md#11-질의-응답-크기-처리-511) |
 | | `ontology_get_node` | node_id로 단일 노드 조회. 판본 개정본 id는 `version_ref`, 논리 대상 id는 `version_axis`를 더한다(#841). 같은 id의 원문이 있으면 그 글의 앞부분과 이어 읽을 위치자를 `source`로 준다(#1296) |
 | | `ontology_list_nodes` | 노드 목록 (space·pack_id·pack_family 필터, 속성 조건 `where`, 정렬 `order_by`, `offset`). 판본 개정본 노드(`vrev:`)는 행과 `total`에서 빠진다(#841) |
-| | `ontology_list_edges` | 엣지 목록 (pack_id·pack_family 필터). 끝점 하나라도 개정본인 엣지는 빠진다(#841). 상한에서 잘리면 `truncated`로 알린다 |
+| | `ontology_list_edges` | 엣지 목록 (pack_id·pack_family·node_id 필터, offset으로 이어 읽기). 끝점 하나라도 개정본인 엣지는 빠진다(#841). 상한에서 잘리면 `truncated`로 알린다 |
 | | `ontology_get_source_range` | 정확한 소스 위치(locator)의 UTF-8 바이트 구간 읽기 |
 | | `ontology_record_versions` | 판본과 사건을 묶음으로 기록하거나 철회한다. [입구와 적재기](docs/mcp-tool-catalog.md#ontology_record_versions와-판본-쓰기-입구-848-808-u2) |
 | | `ontology_versions` | 판본 읽기: 시점 조회(`as_of`), 전체 이력(`history`), 시계열(`timeline`). "그 기간에 유효함"만 판정하고 법적 적용 가능성은 판정하지 않는다. 판본 표가 있는 단일 SQLite 저장소와 판본 표와 등록부가 같은 PostgreSQL DB에서 읽는다 ([도구 카탈로그](docs/mcp-tool-catalog.md#ontology_versions-840-809-r1), #840) |
@@ -496,7 +496,7 @@ opencrab serve
 | `OPENCRAB_TIER` | `free` | REST 앱의 등급(`free` \| `pro` \| `api`, 그 밖의 값은 `free`). `free`는 벡터와 소스 수에 상한을 둔다 |
 | `PORT` | `8001` | `python -m apps.api.main`으로 띄운 REST 앱의 포트(`0.0.0.0`에 바인드한다. 루프백만 열려면 `uvicorn apps.api.main:app --host 127.0.0.1 --ws none`을 쓴다. `--ws none`이 없으면 DEBUG 로그에 WebSocket 요청의 `Authorization` 헤더가 남는다) |
 | `JSONL_SHARD_LIMIT` | `41943040` (40 MiB) | Pack JSONL 샤드 하나의 바이트 상한 |
-| `EMBED_WINDOW_CHARS` | `9000` | 임베딩 입력이 이 글자 수를 넘으면 윈도우로 나눠 임베딩한 뒤 평균 풀링한다 |
+| `EMBED_WINDOW_CHARS` | `9000` | 임베딩할 글을 이 길이로 나누고 창별 벡터를 평균한다. 마지막 창이 1,500자 미만이면 앞 창에 합친다. |
 | `OPENCRAB_BM25_DB_INDEX` | `1` | `0`이면 영속 노드 BM25 색인을 쓰지 않는다([issue-541](./docs/issue-541-db-bm25.md)) |
 | `OPENCRAB_BM25_CACHE` | `1` | `0`이면 BM25 게시 목록 캐시를 만들지 않는다. 스토어를 만들 때 한 번 읽는다([issue-667](./docs/issue-667-bm25-posting-cache.md)) |
 | `OPENCRAB_BACKUP_LOCK_TIMEOUT` | `60` | 백업이 `write.lock`을 기다리는 상한(초). `--lock-timeout`이 우선한다. 유한한 0 이상의 숫자가 아니면 거부한다 |
@@ -508,6 +508,11 @@ opencrab serve
 | `OPENCRAB_BM25_DEBOUNCE` | `1.5` | BM25 백그라운드 재빌드 디바운스(초) — 연속 ingest를 1회 재빌드로 합침. 상세: [ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
 | `OPENCRAB_BM25_MAX_NODE_CHARS` | `65536` | BM25가 노드마다 토큰화하는 평문(`_node_text`)의 앞 글자 수. 노드는 색인에서 빠지지 않고 뒷부분 단어만 BM25로 찾지 못한다(0 이하이면 자르지 않는다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
 | `OPENCRAB_BM25_CHAR_BUDGET` | `200_000_000` | BM25 창을 최신 노드부터 채울 때, 담은 노드의 `properties` 저장 길이 합이 이 값 이상이 되면 멈춘다(0 이하이면 끈다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
+
+노드 BM25와 임베딩은 지정 속성 밖의 문자열을 값마다 65,536자까지 쓴다.
+앞 1,200자는 제자리에 두고 나머지는 글 끝에 짧은 순으로 붙인다. 노드 상한을 넘으면 나머지부터 BM25 색인에서 빠진다.
+목록은 50개, 객체는 80개, 깊이는 2까지 읽는다. 파일로 적재한 중첩 객체는 JSON 글 하나라 문자열 상한을 따른다.
+옛 색인은 [33절](./docs/migrations.md#33-긴-속성이-잘린-노드)을 따른다.
 
 ---
 
