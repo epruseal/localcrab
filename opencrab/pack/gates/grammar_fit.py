@@ -23,6 +23,7 @@ from collections import Counter
 from typing import Any
 
 from opencrab.grammar.validator import validate_edge as _validate_edge
+from opencrab.pack.gates.chunk_bindings import is_hashable, is_ref, split_unusable_nodes
 from opencrab.pack.normalize import resolve_edge, resolve_node_space_type
 from opencrab.pack.schema import ALLOWED
 
@@ -63,17 +64,24 @@ def fits(label: str, ss: str, ts: str) -> bool:
 def predict_grammar_fit(nodes, edges) -> dict[str, Any]:
     """팩의 nodes/edges 로부터 적재 시 grammar 정합을 예측한다.
 
+    id가 잘못됐거나 space나 node_type을 해시할 수 없는 행은 skipped_nodes로 센다.
+    이 행의 위반은 score와 dangling이 보고한다.
     `missing_endpoint` 는 정합 판정 대상에서 빠진 엣지다 — `total_edges` 에 안 들어가고
     별도로 센다. 둘을 합치면 "정합률"이 endpoint 누락을 희석해 버린다.
     """
-    space = effective_spaces(nodes)
+    rows = list(nodes)
+    usable, _ = split_unusable_nodes(rows)
+    usable = [n for n in usable if is_hashable(n.get("space")) and is_hashable(n.get("node_type"))]
+    skipped = len(rows) - len(usable)
+    space = effective_spaces(usable)
     total = miss = 0
     bad: Counter = Counter()
     for e in edges:
         s = e.get("source_id") or e.get("from_id")
         t = e.get("target_id") or e.get("to_id")
         lab = e.get("label") or e.get("relation") or ""
-        ss, ts = space.get(s), space.get(t)
+        ss = space[s] if is_ref(s, space) else None
+        ts = space[t] if is_ref(t, space) else None
         if ss is None or ts is None:
             miss += 1
             continue
@@ -90,12 +98,16 @@ def predict_grammar_fit(nodes, edges) -> dict[str, Any]:
         }
         for (lab, ss, ts), n in bad.most_common()
     ]
+    detail = f"엣지 {total}건 중 grammar 미정합 {viol}건, endpoint 누락 {miss}건"
+    if skipped:
+        detail += f", 노드 건너뜀 {skipped}건"
     return {
         "pass": viol == 0 and miss == 0,
         "total_edges": total,
         "violations": viol,
         "missing_endpoint": miss,
+        "skipped_nodes": skipped,
         "top_violations": [f"{c}x {ss}→{ts}:{lab}" for (lab, ss, ts), c in bad.most_common(5)],
         "violations_detail": violations_detail,
-        "detail": f"엣지 {total}건 중 grammar 미정합 {viol}건, endpoint 누락 {miss}건",
+        "detail": detail,
     }

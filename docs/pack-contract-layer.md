@@ -1435,6 +1435,16 @@ relations:
 
 시험: `pytest tests/test_issue1092_provenance.py -q`.
 
+## 엣지 문법 예측 (#1137)
+
+`gates.grammar_fit.predict_grammar_fit(nodes, edges)`는 건너뛴 노드 행 수를 `skipped_nodes`로 돌려준다.
+노드 행은 객체여야 하고 id는 비어 있지 않은 문자열이어야 한다. 이 조건을 어기거나 `space`나 `node_type`을 해시할 수 없으면 그 행을 뺀다.
+`node_type`이 `null`이나 정수이면 공간의 기본 유형을 쓴다. `space`와 `node_type`의 기본값은 각각 `concept`과 `Concept`이다.
+
+건너뛴 수가 0보다 클 때만 `detail`에 덧붙인다. 노드 행을 건너뛴 것만으로는 `pass`가 바뀌지 않는다.
+남은 노드에서 끝점을 찾지 못하거나 끝점 id가 목록이면 그 엣지를 `missing_endpoint`로 센다.
+이 엣지는 `total_edges`에서 뺀다. 끝점 누락이나 문법 위반이 하나라도 있으면 `pass`는 거짓이다.
+
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 
 ### 청크 본문은 evidence와 claim 및 policy 노드에 붙인다
