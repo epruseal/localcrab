@@ -21,7 +21,7 @@ from opencrab.ontology.result_text import node_origin
 from opencrab.services import result_caps
 from opencrab.services.pack_selection import AUTO_PACK_DEFAULT
 from opencrab.services.result_caps import _SOURCE_LOCATOR_VERSION
-from opencrab.stores._source_integrity import source_range_from_record
+from opencrab.stores._source_integrity import _character_start, source_range_from_record
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
 
@@ -769,6 +769,18 @@ def _range_response(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def _aligned_range(record: Any, offset: int, length: int) -> tuple[int, int]:
+    """The offset and the length with both ends moved back to the start of their characters (#1274).
+
+    An empty range, or a start after the text, gets the same error as the range that the caller sent.
+    """
+    raw = _strict_utf8(record.get("text")) if isinstance(record, Mapping) else None
+    if raw is None:
+        return offset, length
+    start = _character_start(raw, offset)
+    return start, _character_start(raw, min(offset + length, len(raw))) - start
+
+
 def _node_origin(ctx: Mapping[str, Any], source_id: str, node_id: Any, pack_id: str) -> dict[str, Any] | None:
     """The origin on the node of a source row that tells no address (#1120, #1149).
 
@@ -795,8 +807,8 @@ def _node_origin(ctx: Mapping[str, Any], source_id: str, node_id: Any, pack_id: 
     "ontology_get_source_range",
     {
         "description": (
-            "Read a UTF-8 byte range from an exact scoped source locator. The range must start and "
-            "end between characters; the invalid_source_range error gives the nearest such range."
+            "Read a UTF-8 byte range from an exact scoped source locator. "
+            "The tool rounds both ends down to character boundaries."
         ),
         "inputSchema": {
             "type": "object",
@@ -836,8 +848,8 @@ def ontology_get_source_range(
 ) -> dict[str, Any]:
     """Read one valid UTF-8 byte range from the current exact source row.
 
-    The row judgment is the shared G1 ``validate_source_row_payload``. This
-    handler only reads the scoped row and assembles the fixed error shapes.
+    Only this tool rounds the requested start and exclusive end down.
+    ``opencrab versions verify`` still checks the exact range.
 
     It returns one of: a range (``source_id``, ``offset_bytes``,
     ``length_bytes``, ``total_bytes``, ``source_digest``, ``text`` and
@@ -873,6 +885,7 @@ def ontology_get_source_range(
     except Exception:  # Store errors must not disclose source identifiers.
         logger.exception("exact source range lookup failed")
         return dict(_RANGE_NOT_FOUND)
+    offset_bytes, length_bytes = _aligned_range(record, offset_bytes, length_bytes)
     response = source_range_from_record(record, locator, scope, offset_bytes, length_bytes)
     if "error" in response:
         return response

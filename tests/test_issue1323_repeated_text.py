@@ -124,7 +124,7 @@ def test_the_leg_that_found_a_node_does_not_change_its_key(dep):  # noqa: F811
 
 def test_the_key_has_every_property_that_a_reader_sees():
     digest = "a" * 64
-    one = fold_key("c1", {"name": "c1", "statement": BODY, "status": "validated", "pack_id": "a", "document_id": "d1", "hash": digest, "note": ""})
+    one = fold_key("c1", {"name": "c1", "statement": BODY, "status": "validated", "pack_id": "a", "document_id": "d1", "hash": digest, "note": "", "url": None})
     two = fold_key("c2", {"status": "validated", "statement": BODY, "name": "c2", "pack_id": "b", "user_id": "me", "provenance": PROOF})
     assert one == two and json.loads(one or "") == {"statement": BODY, "status": "validated"}
     assert one != fold_key("c1", {"statement": BODY, "status": "candidate"})
