@@ -209,9 +209,11 @@ def test_a_closed_document_store_fails_both_of_its_legs(world, monkeypatch):
     monkeypatch.setattr(world.dep.docs, "_available", False)
     found = ask(world)
     lines = [leg_failure.BM25_FAILED, leg_failure.FTS_FAILED]
-    assert found["results"] and found["warnings"] == lines
+    # #1372: the closed store cannot give the source row of a result either, and no other line says that.
+    unread = leg_failure.rows_unread(len(found["results"]))
+    assert found["results"] and found["warnings"] == [*lines, unread]
     done = cli(world, monkeypatch)
-    assert done.exit_code == 0 and all(line in done.stderr for line in lines), done.output
+    assert done.exit_code == 0 and all(line in done.stderr for line in [*lines, unread]), done.output
 
 
 def test_an_empty_leg_that_worked_is_an_answer(world, monkeypatch):

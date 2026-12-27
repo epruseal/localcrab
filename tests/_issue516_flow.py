@@ -51,11 +51,17 @@ def cell_spec(cell: str) -> dict[str, Any]:
     }
 
 
-def install_vector_leg(vector_store: Any, monkeypatch: Any, pack: str, node_ids: list[str], text: str) -> None:
-    """Replace only the vector store's search result with controlled leg hits."""
+def install_vector_leg(
+    vector_store: Any, monkeypatch: Any, pack: str, node_ids: list[str], text: str, *, lost_row: bool = False,
+) -> None:
+    """Replace only the vector store's search result with controlled leg hits.
+
+    With ``lost_row`` each hit is of another row of the node, and the doc store does not have that row. Its
+    text stays as it is and has no proof. A stored row would give its own text and proof (#1371).
+    """
     hits = [
         {
-            "id": node_id,
+            "id": f"{node_id}#lost" if lost_row else node_id,
             "document": text,
             "metadata": {"pack_id": pack, "space": "evidence", "node_id": node_id},
             "distance": 0.1 + index * 0.01,
@@ -89,6 +95,8 @@ def assert_pre_surface(outcome: Any, cell: str, *, folded: bool) -> None:
         assert result.text == result.text.strip()
         assert spec["vector"] != result.text and spec["source"] != result.text
     assert not result.text_transformed, cell
+    # Only a text that is one stored text has a proof, on both sides of the limit.
+    assert (result.provenance is None) == spec["transformed"], cell
     if folded:
         assert result.folded_count == 1, cell
         member = result.folded_members[0]

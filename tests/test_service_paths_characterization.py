@@ -939,7 +939,7 @@ def test_rest_pre_cap_flow_no_private_fields(
     # The same doc-store wiring the MCP and CLI entry points apply.
     ctx.hybrid._doc_store = ctx.docs
     flow.seed_source_rows(ctx.docs, pack_id, ["fx:1"], spec["source"])
-    flow.install_vector_leg(ctx.vector, monkeypatch, pack_id, ["fx:1"], spec["vector"])
+    flow.install_vector_leg(ctx.vector, monkeypatch, pack_id, ["fx:1"], spec["vector"], lost_row=spec["transformed"])
 
     recorded = []
     original = ctx.hybrid.query

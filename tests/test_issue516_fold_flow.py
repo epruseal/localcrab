@@ -49,7 +49,7 @@ def _ask_recorded(stack, monkeypatch, question: str) -> tuple[dict[str, Any], li
 @pytest.mark.parametrize("cell", flow.CELLS)
 def test_pre_cap_fold_member_real_flow(stack, monkeypatch, cell):
     spec = flow.cell_spec(cell)
-    flow.install_vector_leg(stack["vec"], monkeypatch, PACK, NODES, spec["vector"])
+    flow.install_vector_leg(stack["vec"], monkeypatch, PACK, NODES, spec["vector"], lost_row=spec["transformed"])
     flow.seed_source_rows(stack["docs"], PACK, NODES, spec["source"])
 
     response, recorded = _ask_recorded(stack, monkeypatch, flow.NEEDLE)

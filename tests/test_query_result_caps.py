@@ -679,7 +679,7 @@ class TestOntologyQueryHandler:
     @pytest.mark.parametrize("cell", flow.CELLS)
     def test_pre_cap_flow_mcp_shape(self, stack, monkeypatch, cell):
         spec = flow.cell_spec(cell)
-        flow.install_vector_leg(stack["vec"], monkeypatch, PACK, ["fx:1"], spec["vector"])
+        flow.install_vector_leg(stack["vec"], monkeypatch, PACK, ["fx:1"], spec["vector"], lost_row=spec["transformed"])
         flow.seed_source_rows(stack["docs"], PACK, ["fx:1"], spec["source"])
         outcome = stack["hybrid"].query(
             question=flow.NEEDLE, pack_ids=[PACK], full_scope={PACK},

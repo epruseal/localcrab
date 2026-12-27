@@ -116,11 +116,12 @@ def test_the_id_of_the_result_does_not_follow_the_new_row(env):
 def test_a_question_about_a_time_keeps_what_the_searches_found(tmp_path, monkeypatch, given):
     e = SearchEnv(tmp_path / "s", monkeypatch)
     try:
-        _row(e, "fee", OLD)
-        _while_the_question_waits(e, lambda: _row(e, "fee", NEW))
+        _row(e, "fee", OLD, **FIRST)
+        _while_the_question_waits(e, lambda: _row(e, "fee", NEW, **LAST))
         e.monkeypatch.setattr(e.vec, "query", lambda real=e.vec.query, **kw: real(**kw) and [])
         found = e.query("zz-near 요금", **({"valid_at": "2026-01-01T00:00:00+00:00"} if given else {}))
-        assert _result(found, "fee")["text"] == (OLD if given else NEW)
+        r = _result(found, "fee")
+        assert (r["text"], r["metadata"]["page"]) == ((OLD, 3) if given else (NEW, 7))
     finally:
         e.close()
 

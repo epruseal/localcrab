@@ -291,9 +291,9 @@ def test_the_settled_answer_uses_one_pack_set_everywhere(env, monkeypatch):
         statistics.append(list(pack_set))
         return real_stats(conn, session, pack_set, *args)
 
-    def enrich(graph, items, *, pack_ids):
+    def enrich(graph, items, *, pack_ids, failed):
         identities.append(set(pack_ids))
-        return real_enrich(graph, items, pack_ids=pack_ids)
+        return real_enrich(graph, items, pack_ids=pack_ids, failed=failed)
 
     monkeypatch.setattr(nbm, "_scope_statistics", stats)
     monkeypatch.setattr(canonical_ids, "enrich", enrich)
