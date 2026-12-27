@@ -181,6 +181,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('scripts/backfill_space.py', '_write_state_batches', 'vector_sql'): ('8c9c8fd647786ab6', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/backfill_space.py', '_write_state_one_batch', 'vector_sql'): ('11e18ebf413fa76f', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
     ('scripts/backfill_space.py', 'reconcile_state', 'vector_sql'): ('fac471cca0f591b6', 'untouched: the tool refuses a single SQLite root before it opens it; version rows exist only there (S-09)'),
+    ('scripts/import_obsidian_vault.py', '_remove_node', 'vector_method'): ('4fa890f187c1680e', 'checked: calls a vector store method that runs _require_version_free'),
+    ('scripts/import_obsidian_vault.py', 'write', 'vector_method'): ('3454868853dcf981', 'checked: calls a vector store method that runs _require_version_free'),
     ('scripts/find_truncated_vectors.py', '__init__', 'vector_sql'): ('557032bacdb62dd3', 'untouched: opens a backup copy read-only and never writes'),
     ('scripts/find_truncated_vectors.py', '_incarnations', 'vector_sql'): ('b000c7c6d0c4dbbc', 'untouched: opens a backup copy read-only and never writes'),
     ('opencrab/stores/single_merge.py', '_authorize_preflight', 'vector_sql'): ('c21fff1dea8cab2b', 'untouched: refuses a single SQLite source; five-file sources hold no version rows (S-09)'),
