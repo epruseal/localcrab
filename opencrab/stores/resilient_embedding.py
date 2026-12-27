@@ -62,6 +62,7 @@ from opencrab.stores._embedding_utils import (
     EmbeddingAnswerError,
     LocalModelUnavailableError,
     l2_normalize,
+    usable_vector,
 )
 
 logger = logging.getLogger(__name__)
@@ -262,6 +263,7 @@ def remote_only() -> Iterator[None]:
     """이 블록의 임베딩은 폴백을 쓰지 않는다. 모든 primary 가 실패하면 ``RemoteUnavailableError`` 다(#967).
 
     긴 글의 폴백 벡터는 창을 합친 근사다. 원격의 벡터로 바꾸려는 수리가 쓴다. 이 체인을 부르는 임베딩만 막는다.
+    창 하나라도 쓸 수 없는 벡터이면 합치지 않고 그것을 그 글의 답으로 준다.
     요청의 표(``_prepared_embeddings``)에 미리 만들어 둔 벡터는 보지 않는다.
     """
     token = _is_remote_only.set(True)
@@ -521,8 +523,10 @@ class ResilientEmbeddingFunction:
             return vecs
         out: list[list[float]] = []
         for a, b in spans:
-            if b - a == 1:
-                out.append(vecs[a])
+            # 쓸 수 없는 창을 합치면 나머지 창만 담은 벡터가 된다. 수리는 그 창을 그대로 받아 거부한다(#967).
+            bad = [v for v in vecs[a:b] if not usable_vector(v)] if _is_remote_only.get() else []
+            if bad or b - a == 1:
+                out.append(bad[0] if bad else vecs[a])
             else:
                 n = b - a
                 dim = len(vecs[a])

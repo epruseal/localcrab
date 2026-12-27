@@ -557,11 +557,11 @@ def test_the_tokenizer_error_does_not_carry_the_text(tmp_path, monkeypatch) -> N
         tool.Tokenizer(str(model)).count(SECRET)
     assert SECRET not in str(caught.value)
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
-    with pytest.raises(tool.StopRunError):
+    with pytest.raises(tool.TokenizerError):
         tool.Tokenizer(str(tmp_path / "none.gguf"))
     broken = tmp_path / "broken.gguf"
     broken.write_bytes(b"x")
-    with pytest.raises(tool.StopRunError) as caught:
+    with pytest.raises(tool.TokenizerError) as caught:
         tool.Tokenizer(str(broken))
     assert "broken" not in str(caught.value) and caught.value.__suppress_context__
 

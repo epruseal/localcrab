@@ -843,3 +843,16 @@ def test_remote_only_ends_when_the_block_raises() -> None:
     with pytest.raises(RemoteUnavailableError), remote_only():
         ef(["글"])
     assert ef(["글"]) == [[0.0, 1.0]]
+
+
+def test_remote_only_gives_an_unusable_window_instead_of_a_part_of_the_text() -> None:
+    """합치면 나머지 창만 담은 벡터가 된다(#967). 블록 밖의 임베딩은 바꾸지 않는다."""
+    text = "a" * 9000 + "b" * 9000
+
+    def remote(texts: list[str]) -> list[list[float]]:
+        return [[0.0, 0.0] if part[0] == "b" else [1.0, 0.0] for part in texts]
+
+    ef = ResilientEmbeddingFunction(primary=remote, fallback=_MockFallback())
+    assert ef([text, "a"]) == [[1.0, 0.0], [1.0, 0.0]]
+    with remote_only():
+        assert ef([text, "a"]) == [[0.0, 0.0], [1.0, 0.0]]

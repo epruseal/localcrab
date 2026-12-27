@@ -23,8 +23,6 @@ import contextlib
 import hashlib
 import json
 import logging
-import math
-import operator
 import re
 import sqlite3
 import sys
@@ -42,8 +40,16 @@ from opencrab.ontology.builder import validate_node_input
 from opencrab.pack import audit, write_gate
 from opencrab.pack.ownership import record_pack_write
 from opencrab.stores import _node_bm25_sqlite as bm25
+from opencrab.stores._embedding_utils import usable_vector
 from opencrab.stores._fts_rowid_guard import size_total
 from opencrab.stores._vector_base import sanitize_metadata
+from opencrab.stores.embedding_reach import (
+    REMOTE_LIMIT,
+    Tokenizer,
+    TokenizerError,
+    fallback_model_path,
+    reads_to_the_end,
+)
 from opencrab.stores.resilient_embedding import _split_windows, remote_only
 from opencrab.versions import admin
 from opencrab.versions.admin import RC_UNSUPPORTED, AdminError
@@ -60,9 +66,6 @@ REBUILD = "vector_rebuild"  # 진단의 검사가 아니다. 목록이 시킨 �
 _MATCH_TERMS = 50
 _EMBED_BATCH = 32  # 임베딩 요청 하나에 싣는 id의 수
 _PROBE = "opencrab"  # 임베딩 서버가 답하는지 보는 글
-# 원격이 긴 글을 끝까지 읽는지 볼 때 바꾸는 끝의 글자 수와, 읽지 않았다고 보는 유사도. 진단 도구의 값과 같다.
-_TAIL_CHARS = 1000
-_SAME = 0.999
 
 
 class _SkipError(Exception):
@@ -413,6 +416,15 @@ def read_rebuild_list(path: str) -> dict[str, str]:
     def refuse(reason: str) -> AdminError:
         return AdminError("invalid_rebuild_list", reason)
 
+    def one_value(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        row = dict(pairs)
+        if len(row) != len(pairs):
+            raise ValueError("a key is there twice")
+        return row
+
+    def not_json(_name: str) -> None:
+        raise ValueError("NaN and Infinity are not JSON")
+
     listed: dict[str, str] = {}
     try:
         lines = Path(path).read_text(encoding="utf-8").split("\n")
@@ -422,11 +434,12 @@ def read_rebuild_list(path: str) -> dict[str, str]:
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
-            row = None
-        node_id, sha = (row.get("id"), row.get("vector_sha")) if isinstance(row, dict) else (None, None)
-        if not (isinstance(node_id, str) and node_id and isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha)):
+            row = json.loads(line, object_pairs_hook=one_value, parse_constant=not_json)
+            node_id, sha = row["id"], row["vector_sha"]
+            node_id.encode()  # 짝이 없는 서로게이트는 저장소에 물을 수 없다.
+        except (ValueError, RecursionError, LookupError, TypeError, AttributeError):
+            node_id = sha = None
+        if not (node_id and isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha)):
             raise refuse(f"line {number} is not a JSON object with id and vector_sha")
         if listed.setdefault(node_id, sha) != sha:
             raise refuse(f"line {number} gives another vector_sha for an id that is already in the list")
@@ -541,33 +554,32 @@ def _ask(store: Any, texts: list[str]) -> list[list[float]]:
     return list(store.prepare_upsert_vectors(texts))
 
 
-def _require_whole_readers(store: Any, approved: Plan) -> None:
+def _require_whole_readers(settings: Any, store: Any, approved: Plan) -> None:
     """목록의 벡터를 만들 원격이 모두 긴 글을 끝까지 읽는지 본다(#967). 아니면 잘린 벡터를 잘린 벡터로 바꾼다.
 
-    가장 긴 창의 끝을 다른 글자로 바꿔도 벡터가 그대로면 그 앞에서 자른 것이다. 답하지 않는 원격도 받지 않는다.
-    실행하는 동안 살아나 확인하지 않은 벡터를 만들 수 있다.
+    토큰이 가장 많은 창으로 본다. 답하지 않는 원격도 받지 않는다. 실행하는 동안 살아나 확인하지 않은 벡터를 만들 수 있다.
     """
-    texts = [action.vector[0] for action in approved.actions if REBUILD in action.classes and action.vector]
-    if not texts:
+    def refuse(reason: str) -> AdminError:
+        return AdminError("remote_not_verified", f"no row was changed: {reason}")
+
+    windows = [(action.rows.node_id, window) for action in approved.actions if REBUILD in action.classes and action.vector
+               for window in _split_windows(action.vector[0])]
+    if not windows:
         return
-    window = max((part for text in texts for part in _split_windows(text)), key=len)
-    tail = min(_TAIL_CHARS, len(window) // 2)
-    base = window[:len(window) - tail]
+    try:
+        tokenizer = Tokenizer(fallback_model_path(settings))
+        size, node_id, window = max((tokenizer.count(window), node_id, window) for node_id, window in windows)
+    except (TokenizerError, ValueError) as exc:
+        raise refuse(f"the tokens of the listed texts cannot be counted: {exc}") from None
+    if size > REMOTE_LIMIT:
+        raise refuse(f"a part of the text of {node_id} has more than {REMOTE_LIMIT} tokens, and no server reads it to its end")
     for index, remote in enumerate(getattr(store._ef, "remotes", [store._ef])):
         try:
-            alone, longer = remote([base, f"{base} {base[:tail][::-1]}"])
-            usable = _usable(alone) and _usable(longer)
+            whole = reads_to_the_end(remote, tokenizer, window)
         except Exception as exc:
-            raise AdminError("remote_not_verified", f"no row was changed: embedding server {index} did not answer: "
-                                                    f"{type(exc).__name__}") from None
-        if not usable or sum(map(operator.mul, alone, longer)) >= _SAME * math.hypot(*alone) * math.hypot(*longer):
-            raise AdminError("remote_not_verified", f"no row was changed: embedding server {index} does not read a long "
-                                                    "text to its end")
-
-
-def _usable(vector: list[float]) -> bool:
-    """유한하고 크기가 있는 벡터인가. NaN은 어느 비교에도 들지 않는다."""
-    return 1e-9 < math.hypot(*vector) < 1e38
+            raise refuse(f"embedding server {index} did not answer: {type(exc).__name__}") from None
+        if not whole:
+            raise refuse(f"embedding server {index} does not read the text of {node_id} to its end")
 
 
 def _answers(store: Any) -> bool:
@@ -650,7 +662,7 @@ def apply(settings: Any, principal: Any, stores: Any, approved: Plan, *, plan_sh
         out["same_vectors"] = []
     _event(run_id, "start", started, out)
     try:
-        _require_whole_readers(stores.vector, approved)
+        _require_whole_readers(settings, stores.vector, approved)
         if approved.actions:  # 고칠 것이 없으면 백업도 만들지 않는다. 실행 기록은 남긴다.
             out["backup"] = _backup(settings, backup_to)
             # 폴백의 벡터로 바꾸면 다시 고쳐야 한다(#967).
@@ -710,7 +722,7 @@ def _apply_all(settings: Any, principal: Any, stores: Any, approved: Plan, out: 
                 vector = made.get(node_id)
                 if isinstance(vector, Exception):
                     raise vector
-                if vector is not None and not _usable(vector):
+                if vector is not None and not usable_vector(vector):
                     raise _RowFailedError("unusable_vector")
                 same = _apply_one(action, fingerprint, stores, principal, settings.vector_collection,
                            node_id in approved.accepted, approved.rebuild.get(node_id), None if vector is None else [vector])

@@ -76,7 +76,7 @@ opencrab packs repair-rows --all --rebuild-vectors cut.jsonl
 opencrab packs repair-rows --all --rebuild-vectors cut.jsonl --apply --plan-sha256 HEX --backup-to DIR
 ```
 
-`hold`(`head`)는 #657을 배포하기 전의 세트에서 진단했을 때만 넣는다. 저장된 벡터가 진단 때와 같은 행만 고치고 그래프, 문서, 색인과 원문은 바꾸지 않는다. 폴백은 쓰지 않는다. 규칙과 건너뛰는 이유는 [어긋난 행의 수리](pack-contract-layer.md#목록의-벡터를-다시-만들기-967)에 있다.
+`hold`(`head`)는 #657을 배포하기 전의 세트에서 진단했을 때만 넣는다. 목록에서는 저장된 벡터가 진단 때와 같은 행만 고친다. 다른 어긋남이 없는 행은 벡터만 바뀌고 그래프, 문서, 색인과 원문은 그대로다. 이 명령은 `--all`의 수리이므로 `packs audit`이 찾은 어긋난 행도, 목록에 없더라도 함께 고친다. 무엇을 고치는지는 계획의 `repairs`에 모두 있다. 폴백은 쓰지 않는다. 규칙과 건너뛰는 이유는 [어긋난 행의 수리](pack-contract-layer.md#목록의-벡터를-다시-만들기-967)에 있다.
 
 ## 한계
 

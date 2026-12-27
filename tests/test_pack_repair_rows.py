@@ -20,12 +20,14 @@ from opencrab.pack import repair
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.pack.write_gate import IdentityWriteRejectedError
 from opencrab.stores import _node_bm25_sqlite as bm25
+from opencrab.stores.embedding_reach import TokenizerError
 from opencrab.versions import admin
 from tests._version_env import batch, law_item
 from tests.test_factory_single_file import (
     _fresh_single_registry as single_registry,  # noqa: F401  (autouse 고정물)
 )
 from tests.test_factory_single_file import _hash_embed
+from tests.test_find_truncated_vectors import FakeTokenizer
 from tests.test_pack_audit import (
     DEFECTS,
     RAW,
@@ -55,6 +57,7 @@ NODE = f"{A}-e3"
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(repair, "Tokenizer", FakeTokenizer)
     w = _build("single", tmp_path, monkeypatch)
     w.backups = tmp_path / "backups"
     w.backups.mkdir()
@@ -630,6 +633,70 @@ def test_every_remote_must_read_a_long_text_to_its_end(world, bad):
     assert _dump(world) == before and list(world.backups.iterdir()) == []
 
 
+@pytest.mark.parametrize("most", [300, 511, 520, None])
+def test_the_text_with_the_most_tokens_is_the_one_that_is_read_to_its_end(world, most):
+    """글자가 가장 많은 글이 아니라 토큰이 가장 많은 글로 본다. 잘린 벡터를 고쳤다고 하지 않고, 옳은 원격은 받는다."""
+    texts = {RAW: "앞 " * 200 + "뒤 " * 600, SHARED: "글자만많은낱말" * 1200}
+    assert len(texts[SHARED]) > len(texts[RAW])
+    for node_id, text in texts.items():
+        world.run("docs", "UPDATE doc_sources SET text = ? WHERE source_id = ?", (text, node_id))
+        world.run("vec", f"UPDATE {VEC} SET document = ? WHERE node_id = ?", (text, node_id))
+    _reindex(world)
+    rebuild = _stale(world, *texts)
+    before = _dump(world)
+
+    def embed(asked):
+        return _word_embed(asked, most)
+
+    if most is None:
+        assert _apply_with(world, _listed(world, rebuild), embed)["repaired"] == sorted(texts)
+        [(raw,)] = world.run("vec", f"SELECT embedding FROM {VEC} WHERE node_id = ?", (RAW,))
+        assert struct.unpack("4f", raw) == pytest.approx(_word_embed([texts[RAW]])[0])
+        return
+    with pytest.raises(admin.AdminError) as refused:
+        _apply_with(world, _listed(world, rebuild), embed)
+    assert refused.value.payload()["error"] == "remote_not_verified" and RAW in json.dumps(refused.value.payload())
+    assert _dump(world) == before and list(world.backups.iterdir()) == []
+
+
+def _no_vocabulary(_path):
+    raise TokenizerError("폴백 모델의 어휘를 읽지 못했다")
+
+
+@pytest.mark.parametrize("text, tokenizer", [("앞 " * 4000, FakeTokenizer), ("세지못함", FakeTokenizer), ("앞", _no_vocabulary)],
+                         ids=["over_the_limit", "not_counted", "no_vocabulary"])
+def test_a_text_that_cannot_be_checked_stops_the_repair(world, monkeypatch, text, tokenizer):
+    monkeypatch.setattr(repair, "Tokenizer", tokenizer)
+    monkeypatch.setattr(repair, "REMOTE_LIMIT", 4001)
+    world.run("docs", "UPDATE doc_sources SET text = ? WHERE source_id = ?", (text, RAW))
+    world.run("vec", f"UPDATE {VEC} SET document = ? WHERE node_id = ?", (text, RAW))
+    rebuild = _stale(world, NODE, RAW)
+    before = _dump(world)
+    with pytest.raises(admin.AdminError, match="remote_not_verified"):
+        _apply_with(world, _listed(world, rebuild), lambda _texts: pytest.fail("a server was asked"))
+    assert _dump(world) == before and list(world.backups.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", [0.0, float("nan")])
+def test_one_unusable_window_leaves_the_old_vector(world, monkeypatch, value):
+    """창 하나의 답이 쓸 수 없으면 나머지 창만 담은 벡터를 만들지 않는다."""
+    from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
+
+    monkeypatch.setattr(repair, "REMOTE_LIMIT", 5000)  # 창마다의 토큰은 한도 안이고 글 전체는 넘는다.
+    text = "뒤 " * 600 + "앞 " * 3900 + "뒤 " * 2000
+    world.run("docs", "UPDATE doc_sources SET text = ? WHERE source_id = ?", (text, RAW))
+    world.run("vec", f"UPDATE {VEC} SET document = ? WHERE node_id = ?", (text, RAW))
+    rebuild = _stale(world, NODE, RAW)
+    before = _dump(world, without=NODE)
+
+    def embed(texts):
+        return [[value] * 4 if part == text[9000:] else _word_embed([part])[0] for part in texts]
+
+    out = _apply_with(world, _listed(world, rebuild), ResilientEmbeddingFunction(primary=[embed], fallback=_down))
+    assert (out["repaired"], out["failed"]) == ([NODE], [{"id": RAW, "reason": "unusable_vector"}])
+    assert _dump(world, without=NODE) == before
+
+
 def test_a_plan_without_a_listed_row_does_not_ask_the_remotes(world):
     _document_space(world)
     _reindex(world)
@@ -739,7 +806,9 @@ def test_the_list_reads_two_fields_of_each_line(world):
     (json.dumps({"id": "", "vector_sha": "a" * 64}), 2), (json.dumps({"id": 3, "vector_sha": "a" * 64}), 2),
     (json.dumps({"id": SECRET, "vector_sha": "A" * 64}), 2), (json.dumps({"id": SECRET, "vector_sha": "a" * 63}), 2),
     (json.dumps({"id": SECRET, "vector_sha": "a" * 64 + "\n"}), 2), (json.dumps({"id": SECRET, "vector_sha": None}), 2),
-    (json.dumps({"id": NODE, "vector_sha": "b" * 64}), 2),
+    (json.dumps({"id": NODE, "vector_sha": "b" * 64}), 2), (json.dumps({"id": SECRET + "\ud800", "vector_sha": "a" * 64}), 2),
+    (GOOD_LINE[:-1] + ', "same": NaN}', 2), (GOOD_LINE[:-1] + ', "same": -Infinity}', 2),
+    (GOOD_LINE[:-1] + ', "vector_sha": "' + "a" * 64 + '"}', 2),
 ])
 def test_a_list_with_one_bad_line_is_refused_before_the_store_is_read(world, monkeypatch, bad, line):
     from opencrab import auth, cli
@@ -781,7 +850,6 @@ def test_the_diagnosis_finds_no_cut_vector_after_the_repair(world, tmp_path, mon
     from opencrab.stores import factory
     from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
     from scripts import find_truncated_vectors as tool
-    from tests.test_find_truncated_vectors import FakeTokenizer
 
     def old(texts):
         return _word_embed(texts, tool.LIMIT - 1)

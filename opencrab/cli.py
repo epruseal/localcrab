@@ -2834,7 +2834,8 @@ def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool,
               help="임베딩 묶음(32건) 사이에 쉴 초. 임베딩 서버를 다른 일과 같이 쓸 때 준다.")
 @click.option("--rebuild-vectors", "rebuild_list", type=_PathArg(exists=True, dir_okay=False), default=None,
               metavar="JSONL", help="벡터를 원격 임베딩으로 다시 만들 행의 목록. 줄마다 id와 vector_sha를 읽는다. "
-                                    "벡터가 그대로인 행만 고친다. --all과 함께 준다.")
+                                    "목록의 행은 벡터가 그대로일 때만 고친다. 목록에 없는 어긋난 행도 함께 고친다. "
+                                    "--all과 함께 준다.")
 def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...], apply_changes: bool,
                       plan_sha256: str | None, backup_to: str | None, pause: int, rebuild_list: str | None) -> None:
     """어긋난 노드 행을 고친다(#951, #305). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
