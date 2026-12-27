@@ -23,7 +23,8 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
     EmbeddingAnswerError 의 문장은 싣는다(#1233).
   - 질의의 질문(``question()``)은 0.3초 안에 답이 없을 때 다음 primary 에도 같은 글을 보내고 먼저 온 답을 쓴다.
     모델을 내려놓은 서버가 깨어나는 몇 초를 기다리지 않는다. 쓰기와 적재는 차례로만 보낸다(#1254).
-  - 모든 primary 가 unhealthy 이거나 전부 실패 → fallback 호출.
+  - 모든 primary 가 unhealthy 이거나 전부 실패 → fallback 호출. ``remote_only()`` 안에서는 부르지 않고
+    예외를 낸다(#967).
   - health_ttl(기본 15s) 동안 해당 primary 장애 캐시 → 불필요한 재시도 방지.
     연속 실패하면 건너뜀 간격을 두 배씩 늘려 max_backoff(기본 120s)까지 키운다
     (15, 30, 60, 120, 120...). 성공하면 연속 실패 횟수가 0으로 돌아간다.
@@ -61,6 +62,7 @@ from opencrab.stores._embedding_utils import (
     EmbeddingAnswerError,
     LocalModelUnavailableError,
     l2_normalize,
+    usable_vector,
 )
 
 logger = logging.getLogger(__name__)
@@ -249,6 +251,28 @@ def question() -> Iterator[None]:
         _is_question.reset(token)
 
 
+_is_remote_only: ContextVar[bool] = ContextVar("embedding_is_remote_only", default=False)
+
+
+class RemoteUnavailableError(RuntimeError):
+    """``remote_only()`` 안에서 어느 primary 도 벡터를 주지 않았다."""
+
+
+@contextmanager
+def remote_only() -> Iterator[None]:
+    """이 블록의 임베딩은 폴백을 쓰지 않는다. 모든 primary 가 실패하면 ``RemoteUnavailableError`` 다(#967).
+
+    긴 글의 폴백 벡터는 창을 합친 근사다. 원격의 벡터로 바꾸려는 수리가 쓴다. 이 체인을 부르는 임베딩만 막는다.
+    창 하나라도 쓸 수 없는 벡터이면 합치지 않고 그것을 그 글의 답으로 준다.
+    요청의 표(``_prepared_embeddings``)에 미리 만들어 둔 벡터는 보지 않는다.
+    """
+    token = _is_remote_only.set(True)
+    try:
+        yield
+    finally:
+        _is_remote_only.reset(token)
+
+
 class ResilientEmbeddingFunction:
     """primary EF(들) 장애 시 fallback EF 로 자동 전환.
 
@@ -347,6 +371,9 @@ class ResilientEmbeddingFunction:
             for usage in self._usages:
                 usage.primary_succeeded()
             return out, False
+
+        if _is_remote_only.get():
+            raise RemoteUnavailableError("no remote embedding server answered")
 
         # 모든 primary 가 unhealthy 이거나 실패 → fallback 경로
         if first_skipped is not None:
@@ -463,6 +490,11 @@ class ResilientEmbeddingFunction:
         return None
 
     @property
+    def remotes(self) -> list[Any]:
+        """primary 의 목록. 하나씩 물어 볼 때 쓴다."""
+        return list(self._primaries)
+
+    @property
     def fallback_calls(self) -> int:
         """폴백(로컬 GGUF, CPU)으로 처리한 배치 수."""
         return int(self._usage.snapshot()["fallback_calls"] or 0)
@@ -491,8 +523,10 @@ class ResilientEmbeddingFunction:
             return vecs
         out: list[list[float]] = []
         for a, b in spans:
-            if b - a == 1:
-                out.append(vecs[a])
+            # 쓸 수 없는 창을 합치면 나머지 창만 담은 벡터가 된다. 수리는 그 창을 그대로 받아 거부한다(#967).
+            bad = [v for v in vecs[a:b] if not usable_vector(v)] if _is_remote_only.get() else []
+            if bad or b - a == 1:
+                out.append(bad[0] if bad else vecs[a])
             else:
                 n = b - a
                 dim = len(vecs[a])

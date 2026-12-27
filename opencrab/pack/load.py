@@ -1085,7 +1085,8 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
     재시도하고, 충돌이 그대로면 계속 실패한다. 그것이 받아들이는 결과다.
     시끄러운 실패가 조용한 소실보다 낫다.
 
-    두 분기 모두 메타데이터 열만 원자적으로 **치환**한다. 옛 키는 남지 않는다.
+    두 분기 모두 메타데이터 열만 원자적으로 **치환**한다. 옛 키는 남지 않는다. sql 분기는 문법의 space가
+    바뀔 때만 같은 벡터로 행을 다시 쓴다(#1307, `replace_vector_metadata`).
 
     JSON 으로 저장할 수 없는 값(NaN, Infinity, 겹치는 키)은 `dump_props` 가 `ValueError` 로 거부한다(#334).
     이 예외는 False 로 접지 않는다. False 는 "이 백엔드가 못 한다"는 뜻이라 호출자가 재임베딩을 하는데,
@@ -1136,19 +1137,19 @@ def _vec_meta_update(vec, chunk_id: str, meta: dict, pack_id: str) -> bool:
             if owned_source_ids(handle, [chunk_id]):
                 log.warning("벡터 메타 갱신 건너뜀 %s reason=version_owned", chunk_id)
                 return False
-            cur = handle.execute(
-                f"UPDATE {table} SET metadata = ? WHERE node_id = ? AND pack_id = ?",
-                (encoded, chunk_id, pack_id))
+            from opencrab.stores.sqlite_vec_store import replace_vector_metadata
+
+            changed = replace_vector_metadata(handle, table, chunk_id, pack_id, encoded)
             shared = getattr(vec, "shared_file", None)
             if shared is None or not shared.in_unit_of_work:
                 handle.commit()
-            # rowcount == 0이면 UPDATE가 아무 행도 못 건드린 것이다(node_id가 벡터
+            # False이면 아무 행도 못 건드린 것이다(node_id가 벡터
             # 테이블에 없음, 또는 있어도 다른 팩 소유 — #172 재리뷰) — 그런데도
             # True를 돌려주면 호출자가 "메타를 고쳤다"고 믿고 doc 기준을 옮기고,
             # 벡터는 옛 메타 그대로(자기 팩) 또는 남의 메타 그대로(남의 팩) 남아
-            # 다음 증분이 c_same으로 넘어간다(영구 불일치). rowcount를 봐야
+            # 다음 증분이 c_same으로 넘어간다(영구 불일치). 이 값을 봐야
             # 재임베딩 경로로 보낼 수 있다.
-            return bool(cur.rowcount)
+            return changed
         if kind == "sqlalchemy":
             from sqlalchemy import text as _sa_text
             with _vector_write_connection(vec, handle) as _c:
