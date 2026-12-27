@@ -335,6 +335,18 @@ def test_relations_stay_inside_the_packs_and_the_spaces(store):  # noqa: F811
     assert ends(spaces=["claim"]) == set()
 
 
+def test_a_failed_second_read_is_a_failed_relation_read(store, monkeypatch):  # noqa: F811
+    _star(store, 2)
+    monkeypatch.setattr(HybridQuery, "_result_links", lambda *_a: {})
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("secret-mark")
+
+    monkeypatch.setattr(type(store), "edges_among_scoped", boom)
+    outcome = _ask(store, [_hit("hub", 0.9)], limit=1)
+    assert _relations(outcome) == {"hub": None} and outcome.warnings == [leg_failure.relations_failed(1, 1)]
+
+
 def test_only_the_returned_places_read_their_relations(store, monkeypatch):  # noqa: F811
     _seed(store, [(i, A, "concept") for i in ("n1", "n2", "n3", "x")] + [("doc", A, "evidence")],
           [(i, "about", "x", A) for i in ("n1", "n2", "n3", "doc")])
@@ -366,14 +378,51 @@ def test_a_failed_relation_read_keeps_the_others_and_says_so(store, monkeypatch)
     assert outcome.warnings == [leg_failure.relations_failed(1, 2)] and "secret-mark" not in outcome.warnings[0]
 
 
-def test_an_article_in_the_name_of_a_related_node_is_shown(store):  # noqa: F811
-    """조문 경고(#664)는 답에 보이는 글을 모두 센다."""
-    _seed(store, [("hub", A, "concept"), ("law", A, "concept")], [("hub", "about", "law", A)])
-    _name(store, "law", "온실관리법 제9조")
-    result = QueryResult(source="vector", node_id="hub", score=1.0, text="글", relations=[
-        {"relation": "about", "from_id": "hub", "to_id": "law", "name": "온실관리법 제9조"}])
-    texts = HybridQuery._stored_texts([], [result], {}, lambda _i: None, lambda _i: None)
-    assert "온실관리법 제9조" in list(texts)
+def test_every_relation_to_one_neighbour_counts(store):  # noqa: F811
+    """``find_neighbors``는 상대마다 엣지 하나만 준다. 다른 관계가 말없이 빠지면 답이 틀린다."""
+    _seed(store, [("hub", A, "concept"), ("a", A, "concept"), ("b", A, "concept"), ("hid", B, "concept")],
+          [("a", "affects", "hub", A), ("a", "raises", "hub", A), ("hub", "about", "a", A), ("hub", "about", "b", A),
+           ("a", "about", "b", A), ("hub", "about", "hub", A), ("a", "lowers", "hub", B), ("hid", "raises", "hub", A)])
+    _name(store, "a", "온도")
+
+    def ask():
+        [hub] = [r.to_dict() for r in _ask(store, [_hit("hub", 0.9)], limit=1).results]
+        return [(r["from_id"], r["relation"], r["to_id"], r["name"]) for r in hub["relations"]], hub.get("more_relations")
+
+    found, more = ask()
+    assert sorted(found) == [("a", "affects", "hub", "온도"), ("a", "raises", "hub", "온도"), ("hub", "about", "a", "온도"),
+                             ("hub", "about", "b", None)] and more is None
+    assert {name for *_key, name in found[:2]} == {"온도", None}  # 상대마다 하나씩 먼저다.
+    _seed(store, [], [("a", r, "hub", A) for r in ("r1", "r2")])
+    found, more = ask()
+    assert len(set(found)) == 5 and more is True
+
+
+def test_another_relation_to_one_of_five_neighbours_is_told(store):  # noqa: F811
+    _star(store, 5)
+    _seed(store, [], [("p0", "raises", "hub", A)])
+    [hub] = [r.to_dict() for r in _ask(store, [_hit("hub", 0.9)], limit=1).results]
+    assert {end for r in hub["relations"] for end in (r["from_id"], r["to_id"])} == {"hub", *(f"p{n}" for n in range(5))}
+    assert len(hub["relations"]) == 5 and hub["more_relations"] is True
+
+
+def test_the_name_of_a_related_node_does_not_change_the_article_warning(store, monkeypatch):  # noqa: F811
+    """상대의 글은 답에 없다. 이름에 법령이나 번호가 있어도 결과가 그 조문을 담은 것은 아니다(#664, #1302)."""
+    monkeypatch.setattr(HybridQuery, "_graph_expand", lambda *_a, **_k: [])  # 상대가 결과가 되지 않는다.
+
+    def warnings(neighbour):
+        _name(store, "law", neighbour)
+        hits = [_hit("hub", 0.9, "산림보호법 제9조"), _hit("n2", 0.8, "온실관리법"), _hit("n3", 0.7, "신고")]
+        hybrid = HybridQuery(MagicMock(available=True), store, reference_warning=True)
+        hybrid._vector_search = lambda *_a, **_k: [QueryResult(**hit) for hit in hits]
+        outcome = hybrid.query("온실관리법 제9조의 신고", pack_ids=[A], use_bm25=False, limit=3)
+        assert any(r.relations for r in outcome.results)
+        return outcome.warnings
+
+    _seed(store, [(i, A, "concept") for i in ("hub", "n2", "n3", "law")], [("hub", "about", "law", A)])
+    first = warnings("이름")
+    assert [line for line in first if "온실관리법 제9조" in line]
+    assert warnings("온실관리법") == warnings("온실관리법 제9조") == first
 
 
 def test_a_long_name_is_cut_and_the_ids_are_not():

@@ -1259,11 +1259,15 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - 노드의 공간이 `evidence`나 `resource`이면 싣지 않는다. 저장된 공간이 없으면 노드 유형의 공간으로 본다. 원문만 있는 결과와 개정본(`vrev:`)에도 싣지
   않는다. 자료만 있는 답은 이 칸 때문에 길어지지 않는다.
 - `name`은 두 끝 가운데 이 결과가 아닌 쪽의 이름이다. `ontology_impact`와 같은 규칙(`node_name`)이고, 이름이 없으면 `null`이다.
-- 관계가 더 있으면 `more_relations`가 `true`이고 나머지는 `ontology_list_edges`로 읽는다. 관계를 찾지 못했으면 두 칸이 모두 없다.
+- 관계가 더 있으면 `more_relations`가 `true`다. 그 노드의 이웃은 `ontology_impact`로, 팩의 모든 엣지는 `ontology_list_edges`로 읽는다.
+  관계를 찾지 못했으면 두 칸이 모두 없다. 자기 자신으로 가는 엣지는 싣지도 세지도 않는다.
 - 그래프 확장과 같은 `find_neighbors`(한 홉, 양쪽 방향)로 읽는다. 팩 범위와 `spaces`의 검사도, 관계와 방향의 갈래마다 하나씩 도는 차례도 같다.
   `spaces`를 주면 그 밖의 상대는 나오지 않고, `more_relations`도 세지 않는다.
+- `find_neighbors`는 상대마다 엣지 하나만 준다. 그래서 상대가 5개 이하이면 같은 상대와의 다른 관계도 읽어(`edges_among_scoped`) 뒤에 잇는다.
+  상대마다 하나씩 먼저 싣고, 남은 자리에 나머지를 싣는다.
 - 순위와 재정렬 모델이 끝난 뒤에 읽는다. id, 차례, 점수, `graph_context`는 바뀌지 않는다. 접힌 구성원에는 싣지 않는다. 그 관계는 구성원의 id로 읽는다.
-- 노드 하나에 읽기가 한 번이다. 읽지 못한 노드가 있으면 나머지로 답하고 `warnings`가 그 수를 알린다.
+- 상대의 이름은 조문과 품번의 경고(#664, #1302)가 보지 않는다. 그 상대의 글이 답에 없기 때문이다.
+- 노드 하나에 읽기가 두 번까지다. 읽지 못한 노드가 있으면 나머지로 답하고 `warnings`가 그 수를 알린다.
 
 재현 명령:
 

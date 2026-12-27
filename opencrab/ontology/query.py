@@ -2273,7 +2273,7 @@ class HybridQuery:
             fold = _FOLD_METADATA_KEY if result.folded_count else None  # The members come below.
             metadata = {key: value for key, value in result.metadata.items() if key != fold}
             yield from _article_refs.strings([
-                result.node_id, metadata, result.graph_context, result.relations, result.version, result.row_document_id])
+                result.node_id, metadata, result.graph_context, result.version, result.row_document_id])
             parts = parts_by_node.get(result.node_id) if result.node_id else None
             if parts is None or parts.from_node or not parts.bodies:
                 yield from _article_refs.strings(result.text)
@@ -2368,7 +2368,8 @@ class HybridQuery:
 
         A related node seldom comes high enough to be a result, and an answer without it looks as if
         nothing is related. The rank is final here and does not change. The neighbours, their order
-        and their scope are those of the graph leg.
+        and their scope are those of the graph leg. ``find_neighbors`` gives one edge for a neighbour,
+        so the other edges to the same nodes come from a second read, after the first ones.
         """
         tried = failed = 0
         errors: set[str] = set()
@@ -2383,16 +2384,22 @@ class HybridQuery:
                     node_id=node_id, direction="both", depth=1, limit=_RELATIONS_SHOWN + 1,
                     pack_ids=pack_ids, include_unpackaged=False, spaces=spaces,
                 )
-                found = [
-                    {"relation": n["relation_type"], "from_id": n["from_id"], "to_id": n["to_id"], "name": node_name(n["properties"])}
-                    for n in near
-                ]
+                keys = [(n["from_id"], n["relation_type"], n["to_id"]) for n in near]
+                names = {n["to_id"] if n["from_id"] == node_id else n["from_id"]: node_name(n["properties"]) for n in near}
+                if 0 < len(near) <= _RELATIONS_SHOWN:
+                    keys += [
+                        key for edge in self._graph.edges_among_scoped([node_id, *names], pack_ids, spaces)
+                        if (key := (edge["from_id"], edge["relation"], edge["to_id"])) not in keys and node_id in (key[0], key[2])
+                    ]
             except Exception as exc:
                 failed += 1
                 errors.add(type(exc).__name__)
                 continue
-            result.relations = found[:_RELATIONS_SHOWN] or None
-            result.more_relations = len(found) > _RELATIONS_SHOWN
+            result.relations = [
+                {"relation": relation, "from_id": from_id, "to_id": to_id, "name": names[to_id if from_id == node_id else from_id]}
+                for from_id, relation, to_id in keys[:_RELATIONS_SHOWN]
+            ] or None
+            result.more_relations = len(keys) > _RELATIONS_SHOWN
         if failed:
             logger.warning("Reading the relations failed for %d of %d results: %s", failed, tried, sorted(errors))
             warnings.append(_leg_failure.relations_failed(failed, tried))

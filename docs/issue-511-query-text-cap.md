@@ -155,7 +155,7 @@ MCP 도구 `ontology_query`는 결과 항목의 본문(`text`)과 `metadata`, `g
 
 ## 호출 지점
 
-`opencrab/mcp/tools/query.py`의 `ontology_query`가 유일한 호출자다. 순서는 다음과 같다.
+`opencrab/mcp/tools/query.py`의 `ontology_query`가 첫 호출자다. 뒤에 REST `/api/query`와 CLI `query`도 같은 함수를 쓰게 되었다. 순서는 다음과 같다.
 
 1. 정규 id 보강(`enrich_canonical`).
 2. 각 결과에 `cap_query_item`. `include_pack_provenance`일 때 `selected_packs`의 각 항목에 `cap_selected_pack`.
@@ -168,8 +168,8 @@ MCP 도구 `ontology_query`는 결과 항목의 본문(`text`)과 `metadata`, `g
 ## 호출자와 형제 경로
 
 - `QueryResult.to_dict()` 호출자: MCP `ontology_query`(이 변경 대상), CLI `query`, REST `/api/query`, 접기 단계(`to_result`). 접기와 점수 계산은 항목 상한 적용 전의 원본 값을 쓴다. 항목 상한은 응답 직전 한 곳에서 걸린다. 접기 키(저장 본문의 집합)는 항목 상한 적용 전에 정해진다.
-- CLI와 REST는 같은 `to_dict()` 값을 쓰고 이 함수들을 거치지 않는다.
-- `selected_packs`를 만드는 호출자는 `resolve_packs`이고 CLI도 쓴다. 항목 상한은 MCP 응답을 만드는 자리에서만 건다.
+- CLI와 REST도 `to_cap_item()`의 값에 같은 항목 상한과 응답 예산을 건다. 지금의 계약은 `docs/ARCHITECTURE.md` 11절에 있다.
+- `selected_packs`를 만드는 호출자는 `resolve_packs`이고 CLI도 쓴다. `selected_packs`의 항목 상한은 응답을 만드는 자리에서 건다.
 - 서버는 legacy와 modern 도구 호출에서 같은 UTF-8 결과 문자열을 만들고, stdio와 HTTP 전송 경로가 JSON-RPC 봉투를 직렬화한다.
 - 새 오류 응답은 기존 오류 응답과 같은 최상위 키 `error`를 쓰고 값이 문자열이다. modern 경로는 이를 `isError=true`로 표시하고 legacy 경로는 본문에 싣는다(기존 동작).
 
