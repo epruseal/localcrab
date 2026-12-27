@@ -34,6 +34,7 @@ from opencrab.pack.fork_remap import (
     SOURCE_NODE_ID_BUDGET,
     TEXT_DIGEST_CHARS,
     derive_text_id,
+    own_text_id,
 )
 from opencrab.pack.request_items import item_problem, request_problems, text_problem
 from opencrab.pack.write_gate import (
@@ -2110,8 +2111,8 @@ def _text_source_id(pack_id: str, title: str | None, text: str | None) -> str | 
         return None
     digest = hashlib.sha1(
         (_clean_str(title or "") + _clean_str(text)).encode("utf-8", errors="replace")
-    ).hexdigest()[:12]
-    return f"{pack_id}:doc:{digest}"
+    ).hexdigest()
+    return own_text_id(pack_id, digest)
 
 
 def _holds_only_request_content(
@@ -3424,9 +3425,10 @@ def _fork_arguments(
         "copied, and the error gives the first rows and the reasons. "
         "Other users do not get `forked_from`; your own "
         "`content_pack_list` has it. The default `new_pack_id`, a copied "
-        "title or description, and a source id that `pack_ingest` made "
-        "from the pack_id (`<pack_id>:doc:...`) can still show them the "
-        "name of the source pack."
+        "title or description, and a name that you wrote in an id or a "
+        "text can still show them the name of the source pack. An id that "
+        "`pack_ingest` or `pack_create` made from the pack_id "
+        "(`<pack_id>:doc:...`) gets the new pack_id."
     ),
     argument_details={
         "new_pack_id": "Optional explicit pack_id slug for the new pack. Auto-derived from pack_id (as \"{pack_id}-fork\") if omitted. Unlike pack_create, an explicitly supplied value that is too long is rejected rather than truncated.",

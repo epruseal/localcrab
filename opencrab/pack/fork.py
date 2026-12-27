@@ -97,6 +97,7 @@ from opencrab.pack.fork_remap import (
     remap_props,
     remap_text_source,
     remap_vector_metadata,
+    rename_own_texts,
     surviving_source_ids,
 )
 from opencrab.pack.lifecycle import anchor_properties
@@ -1528,7 +1529,8 @@ def _fork_pack_inner(
     # leaving room for both the "-fork" suffix and begin_pack_creation's own
     # collision suffix -- a pack whose only "fault" is a long name must
     # still be forkable via the default path without the caller having to
-    # work around it by hand.
+    # work around it by hand. One exception (#1232): a node whose id a tool made
+    # from the pack id gets the new pack id, so step 10 can refuse a very long one.
     requested_slug = _requested_slug(src_pack_id, new_pack_id)
 
     # ---------------- §5-1 step 8b: completeness floor per axis ----------------
@@ -1711,6 +1713,11 @@ def _fork_pack_inner(
         # a dict assignment), but the boundary itself is what this aligns).
         dst_anchor = anchor_node_id(dst)
         mapping[src_anchor] = dst_anchor
+        # #1232: an id that a tool made from the pack id gets the id of the copy, which is known only now.
+        own_texts = set(rename_own_texts(
+            mapping, (surviving_node_ids | surviving_source_ids_set) - version_ids,
+            salt=salt, src_pack=src_pack_id, dst_pack=dst,
+        ))
 
         # step 10 (cont'd, #844): the row under `dst` must still be this reservation. A row that
         # another actor made under the same pack_id has another incarnation, and the compensation
@@ -1723,6 +1730,12 @@ def _fork_pack_inner(
                 raise _compensate_reservation("pack registry state inconsistent after reservation")
         if vcol is not None and incarnation is None and reservation is None:
             raise _compensate_reservation("version fork needs the single SQLite pack incarnation")
+
+        if too_long := [mapping[old] for old in own_texts & surviving_node_ids if len(mapping[old]) > _PACK_ID_COLUMN_LIMIT]:
+            raise _compensate_reservation(
+                f"the pack id {dst!r} would make the node id {too_long[0]!r} longer than "
+                f"{_PACK_ID_COLUMN_LIMIT} characters; choose a shorter new_pack_id"
+            )
 
         # step 10 (cont'd): the destination half of §14's namespace guard.
         # §5-1 step 6c cleared `src_pack_id`; `dst` could not be checked
@@ -2027,15 +2040,21 @@ def _fork_pack_inner(
                 except Exception:  # noqa: BLE001 -- the next query rebuilds the cache.
                     pass
 
+        def title_text(old_id: str, props: dict[str, Any]) -> None:
+            """``pack_create`` gave its text the title of the pack. The copy gets the title of the copy (#1232)."""
+            if old_id in own_texts and props.get("source") == "pack_create" and "title" in props:
+                props["title"] = fork_title
+
         # step 14: nodes.
         for old_id in surviving_node_ids if tier2_failure is None else ():
             record = surviving_nodes_by_id[old_id]
             new_id = mapping[old_id]
             props = remap_props(record["props"], mapping, src_pack=src_pack_id, dst_pack=dst)
             props["id"] = new_id
+            title_text(old_id, props)
             node_type = seen_node_types[old_id]
             if node_type == "TextUnit":
-                remap_text_source(old_id, new_id, record["props"].get("source_id"), props)
+                remap_text_source(old_id, new_id, record["props"].get("source_id"), props, mapping)
             receipt = builder.add_node(
                 space=props.get("space"), node_type=node_type, node_id=new_id,
                 properties=props, pack_id=dst, origin="server", fork_copy=True,
@@ -2089,6 +2108,7 @@ def _fork_pack_inner(
                 meta = remap_props(
                     record.get("metadata") or {}, mapping, src_pack=src_pack_id, dst_pack=dst,
                 )
+                title_text(old_id, meta)
                 text, source_state, state_failure = source_prepared[old_id]
                 if source_state is None:
                     tier2_failure = f"source {old_id!r} -> {new_id!r} {state_failure}"
@@ -2122,6 +2142,7 @@ def _fork_pack_inner(
                     rec.get("metadata") or {}, mapping,
                     src_pack=src_pack_id, dst_pack=dst, owner_id=owner_id,
                 )
+                title_text(rec["id"], meta)
                 new_rec = dict(rec)
                 new_rec["id"] = new_id
                 new_rec["metadata"] = meta

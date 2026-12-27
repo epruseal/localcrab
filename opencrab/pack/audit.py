@@ -35,10 +35,10 @@ from opencrab.grammar.validator import validate_edge
 from opencrab.ontology.bm25 import _MAX_PROPERTY_TEXT, _TEXT_FIELDS, _node_text
 from opencrab.ontology.claim_status import CLAIM, PROMOTED
 from opencrab.pack import delete_rows
-from opencrab.pack.fork_remap import ids_before_forks
+from opencrab.pack.fork_remap import ids_before_forks, own_tails_before_forks
 from opencrab.pack.gates.relations import RequirementCount
 from opencrab.pack.load import _json_string_present
-from opencrab.pack.ownership import anchor_node_id
+from opencrab.pack.ownership import PACK_ID_BUDGET, anchor_node_id
 from opencrab.schemas.loader import installed_types
 from opencrab.stores._graph_common import _valid_space, decode_properties
 from opencrab.stores._sql_dialect import SQLITE, json_valid_expr
@@ -137,12 +137,18 @@ def text_differs(node_id: str, vector: str, source: str | None) -> bool:
     """벡터의 글이 그 id의 원문의 글이, 원문이 없으면 노드의 글이 아닌가(#1165).
 
     노드의 글은 id로 시작한다(``bm25._node_text``). 그래서 노드의 속성을 읽지 않고 정한다. fork가 복사한 벡터의
-    글에는 원본의 id가 있다.
+    글에는 원본의 id가 있다. 도구가 만든 id는 포크가 앞의 팩 id도 바꾸므로 나머지만 견준다(#1232).
     """
     if source is not None:
         return vector != source
     heads = [_node_text({"node_id": known}) for known in ids_before_forks(node_id)]
-    return not any(vector == head or vector.startswith(head + " ") for head in heads)
+    if any(vector == head or vector.startswith(head + " ") for head in heads):
+        return False
+    for tail in own_tails_before_forks(node_id):
+        pack_id, found, rest = vector.partition(_node_text({"node_id": tail}))
+        if found and 0 < len(pack_id) <= PACK_ID_BUDGET and (not rest or rest[0] == " "):
+            return False
+    return True
 
 
 def _has_value(vector: str, value: Any) -> bool:

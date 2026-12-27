@@ -1,0 +1,211 @@
+"""포크한 사본에서 도구가 만든 글의 id와 제목이 원본의 이름을 말하지 않는다 (#1232)."""
+
+from __future__ import annotations
+
+import json
+import re
+from unittest import mock
+
+import pytest
+
+from opencrab.auth import Principal, create_user, principal_scope
+from opencrab.mcp import tools
+from opencrab.ontology.bm25 import _node_text
+from opencrab.pack.audit import text_differs
+from opencrab.pack.fork_remap import (
+    NODE_ID_COLUMN_LIMIT,
+    derive_text_id,
+    is_own_text_id,
+    own_text_id,
+)
+from opencrab.pack.ownership import anchor_node_id
+from tests.test_issue1171_fork import _edge, _fork, _node, dep  # noqa: F401 -- dep is a fixture
+from tests.test_pack_audit import World, _hits
+
+SOURCE, TITLE, TEXT = "secret-src", "숨길 제목", "밸브를 잠근다"
+SALT = "0123456789ab"
+OWN = re.compile(r"open:doc:[0-9a-f]{12}(#text)?~[0-9a-f]{12}")
+
+
+def _rows(dep, pack_id):  # noqa: F811
+    """팩의 노드, 원문, 벡터의 id와 속성. 앵커는 뺀다."""
+    nodes = {row["props"]["id"]: row["props"] for row in dep.graph.export_nodes_scoped([pack_id], 100)}
+    sources = {row["source_id"]: row["metadata"] for row in dep.docs.list_sources_scoped([pack_id], 100)}
+    vectors = {row["id"]: row["metadata"] for row in dep.vec.export_pack_vectors(pack_id)}
+    for rows in (nodes, vectors):
+        rows.pop(anchor_node_id(pack_id), None)
+    return nodes, sources, vectors
+
+
+def _sent(dep, name, **arguments):  # noqa: F811
+    out = dep.mcp(name, **arguments)
+    assert out.get("status") == "ok", out
+    return out
+
+
+def _answers(dep, question):  # noqa: F811
+    """다른 사용자가 읽는 도구와 REST의 답."""
+    import apps.api.main as api
+
+    reader = Principal(user_id=create_user(dep.sql, "reader", is_local=False), is_local=False, disabled=False)
+
+    def ask(name, **arguments):
+        with mock.patch.object(tools, "_get_context", lambda: dep.context), principal_scope(reader):
+            out = tools.dispatch_tool(name, arguments)
+        assert "error" not in out, out
+        return out
+
+    listed = ask("ontology_list_nodes", pack_id="open")
+    yield listed
+    for node in listed["nodes"]:
+        yield ask("ontology_get_node", node_id=node["node_id"])
+    yield ask("ontology_list_edges", pack_id="open")
+    yield ask("content_pack_list")
+    for more in ({}, {"use_rerank": False}, {"include_canonical_ids": True}):
+        found = ask("ontology_query", question=question, limit=20, **more)
+        assert TEXT in json.dumps(found, ensure_ascii=False), found
+        yield found
+    for name, store in (("graph", dep.graph), ("vector", dep.vec), ("doc", dep.docs), ("sql", dep.sql)):
+        dep.patch.setattr(api, f"make_{name}_store", lambda _settings, store=store: store)
+    dep.patch.setattr(api, "HybridQuery", dep.make_hybrid)
+    ctx = api._build_context()
+    try:
+        auth = api.AuthContext(user_id=reader.user_id, tier="free", principal=reader)
+        yield api.list_nodes(auth, ctx)
+        yield api.query_ontology(api.QueryRequest(question=question), auth, ctx)
+    finally:
+        ctx.records.close()
+
+
+@pytest.mark.parametrize("as_node", [True, False])
+@pytest.mark.parametrize("tool", ["pack_create", "pack_ingest"])
+def test_another_user_never_reads_the_name_of_the_source(dep, tool, as_node):  # noqa: F811
+    more = {"text": TEXT, "text_as_node": as_node}
+    _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, **(more if tool == "pack_create" else {}))
+    if tool == "pack_ingest":
+        _sent(dep, "pack_ingest", pack_id=SOURCE, **more)
+    before = _rows(dep, SOURCE)
+    forked = _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="open", title="자료", description="")
+    assert forked["unverified_refs"] == 0
+    assert _rows(dep, SOURCE) == before
+    nodes, sources, vectors = _rows(dep, "open")
+    assert nodes and set(nodes) == set(vectors) and all(map(OWN.fullmatch, [*nodes, *sources]))
+    assert (set(sources) == set(nodes)) is not as_node
+    if tool == "pack_create":
+        assert {props["title"] for props in (*nodes.values(), *sources.values())} == {"자료"}
+    assert "error" not in dep.mcp("pack_publish", pack_id="open", visibility="public-read")
+    for answer in _answers(dep, TEXT):
+        shown = json.dumps(answer, ensure_ascii=False, default=str)
+        assert SOURCE not in shown and TITLE not in shown, answer
+
+
+def test_an_id_of_the_user_and_its_references_do_not_change(dep):  # noqa: F811
+    theirs = [f"{SOURCE}:doc:manual", f"{SOURCE}:doc:0123456789abc", f"x{SOURCE}:doc:0123456789ab", "a"]
+    _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, nodes=[
+        {**_node(key, source_id=theirs[0]), "properties": {"name": "이름", "title": TITLE, "source": "pack_create",
+                                                           "source_id": theirs[0]}} for key in theirs])
+    _sent(dep, "pack_ingest", pack_id=SOURCE, text=TEXT, source_id="mine", title=TITLE)
+    _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="open", title="자료")
+    nodes, _sources, _vectors = _rows(dep, "open")
+    salt = next(key for key in nodes if key.startswith("a~"))[1:]
+    assert set(nodes) == {f"{key}{salt}" for key in (*theirs, "mine")}
+    assert {props["title"] for props in nodes.values()} == {TITLE}
+    assert {nodes[f"{key}{salt}"]["source_id"] for key in theirs} == {f"{theirs[0]}{salt}"}
+
+
+def test_the_references_of_a_made_id_follow_it(dep):  # noqa: F811
+    made = _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, text=TEXT)["evidence_node"]
+    _sent(dep, "pack_ingest", pack_id=SOURCE, nodes=[
+        _node("a", source_id=made), _node("b"), _node("r", space="lever", node_type="Lever"),
+        _node("o", space="outcome", node_type="Outcome"),
+    ], edges=[
+        {"from_space": "evidence", "from_id": made, "relation": "mentions", "to_space": "concept", "to_id": "a"},
+        _edge("a", "b", source_id=made),
+        {"from_space": "lever", "from_id": "r", "relation": "raises", "to_space": "outcome", "to_id": "o",
+         "properties": {"method": "source_claim", "evidence_ids": [made]}},
+    ])
+    forked = _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="open", title="자료")
+    assert forked["unverified_refs"] == 0 and forked["copied"]["edges"] == 3
+    nodes, _sources, _vectors = _rows(dep, "open")
+    [copy] = filter(OWN.fullmatch, nodes)
+    assert next(props for key, props in nodes.items() if key.startswith("a~"))["source_id"] == copy
+    edges = {row["relation"]: row for row in dep.graph.export_edges_scoped(["open"], 100)}
+    assert edges["mentions"]["source_props"]["id"] == edges["related_to"]["rel_props"]["source_id"] == copy
+    assert edges["raises"]["rel_props"]["evidence_ids"] in ([copy], json.dumps([copy]))
+
+
+def test_a_copy_of_the_copy_and_a_text_beside_a_refused_node(dep):  # noqa: F811
+    first = _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, text=TEXT)["evidence_node"]
+    refused = {**_node(first), "space": "evidence", "node_type": "NoSuchType"}
+    _sent(dep, "pack_create", pack_id="other", title=TITLE)
+    beside = {**refused, "node_id": first.replace(SOURCE, "other")}
+    out = dep.mcp("pack_ingest", pack_id="other", nodes=[beside], text=TEXT, source_id=beside["node_id"])
+    assert out["evidence_node"] == f"{beside['node_id']}#text"
+    for pack_id, tail in ((SOURCE, ""), ("other", "#text")):
+        _sent(dep, "pack_fork", pack_id=pack_id, new_pack_id=f"{pack_id}-1", title="하나")
+        _sent(dep, "pack_fork", pack_id=f"{pack_id}-1", new_pack_id=f"{pack_id}-2", title="둘")
+        [(key, props)] = _rows(dep, f"{pack_id}-2")[0].items()
+        digest = first.rpartition(":")[2]
+        salts = key.removeprefix(f"{pack_id}-2:doc:{digest}{tail}")
+        assert re.fullmatch("(~[0-9a-f]{12}){2}", salts), key
+        if tail:
+            assert props["source_id"] == f"other-2:doc:{digest}{salts}"
+        else:
+            assert props["title"] == "둘"
+
+
+def test_a_text_beside_a_text_beside_a_made_id(dep):  # noqa: F811
+    """이어진 글의 ``source_id``로 파생 id를 다시 보내면 꼬리가 겹친다."""
+    places = [_sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, text=TEXT)["evidence_node"]]
+    for text in ("둘째 글", "셋째 글"):
+        places.append(_sent(dep, "pack_ingest", pack_id=SOURCE, text=text, source_id=places[-1])["evidence_node"])
+    assert places[2] == f"{places[0]}#text#text"
+    _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="open", title="자료")
+    nodes, _sources, _vectors = _rows(dep, "open")
+    first, second, third = sorted(nodes, key=len)
+    salt = first[-13:]
+    assert [first, second, third] == [f"{key.replace(SOURCE, 'open')}{salt}" for key in places]
+    assert (nodes[second]["source_id"], nodes[third]["source_id"]) == (first, second)
+
+
+def test_the_length_of_the_new_id(dep):  # noqa: F811
+    made = _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, text=TEXT)["evidence_node"]
+    longest = NODE_ID_COLUMN_LIMIT - len(made) + len(SOURCE) - len("~" + SALT)
+    out = _fork(dep, SOURCE, "a" * (longest + 1))
+    assert "choose a shorter new_pack_id" in out["error"], out
+    assert dep.rows("SELECT COUNT(*) FROM packs WHERE forked_from IS NOT NULL")[0][0] == 0
+    assert _fork(dep, SOURCE, "a" * longest)["status"] == "ok"
+    assert max(map(len, _rows(dep, "a" * longest)[0])) == NODE_ID_COLUMN_LIMIT
+
+
+@pytest.mark.parametrize("layout", ["single", "five"])
+def test_the_audit_accepts_the_vector_of_a_copy(tmp_path, monkeypatch, layout):
+    world = World(layout, tmp_path, monkeypatch).open()
+    world.call("pack_create", pack_id=SOURCE, title=TITLE, text=TEXT)
+    world.call("pack_ingest", pack_id=SOURCE, text="다른 글")
+    world.call("pack_fork", pack_id=SOURCE, new_pack_id="open", title="자료")
+    world.call("pack_fork", pack_id="open", new_pack_id="open2", title="자료")
+    world.close()
+    for pack_id in ("open", "open2"):
+        out = world.audit(pack_id)
+        assert _hits(out) == {}, out
+
+
+def test_the_shape_of_a_made_id():
+    made = own_text_id("p", "0123456789abcdef")
+    assert made == "p:doc:0123456789ab" and is_own_text_id(made, "p") and is_own_text_id(f"{derive_text_id(made)}~{SALT}", "p")
+    assert not any(is_own_text_id(key, "p") for key in ("p:doc:x", f"{made}0", f"q{made}", f"{made}~x", made.upper()))
+
+
+@pytest.mark.parametrize("tail", ["", "#text", "#text-0123456789abcdef", "#text#text"])
+def test_only_the_same_made_id_is_the_same_text(tail):
+    made, copy = f"my-old_pack:doc:0123456789ab{tail}", f"open:doc:0123456789ab{tail}~{SALT}"
+
+    def differs(node_id, text_id):
+        return text_differs(node_id, _node_text({"node_id": text_id, "node_type": "TextUnit", "properties": {"text": TEXT}}), None)
+
+    assert not differs(copy, made) and not differs(f"{copy}~{SALT}", f"{made}~{SALT}") and not differs(copy, copy)
+    assert not text_differs(copy, _node_text({"node_id": made}), None)
+    others = (made.replace("9ab", "9ac"), f"{made}#text", made.replace("my-old_pack", ""), f"{'a' * 300}{made}", "my-old_pack")
+    assert all(differs(copy, other) for other in others)
+    assert differs(copy.partition("~")[0], made)  # 포크하지 않은 노드다.
