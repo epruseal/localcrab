@@ -641,6 +641,13 @@ class _SourceRows:
         self._read_many = getattr(doc_store, "get_sources_scoped_exact", None)
         self._rows: dict[str, Any] = {}
 
+    def forget_changed(self, hits: Iterable[tuple[Any, Any]]) -> None:
+        """Forget each row that an earlier search read and whose text a hit ``(source id, text)`` does not have (#1371)."""
+        for source_id, text in hits:
+            row = self._rows.get(source_id)
+            if isinstance(row, Mapping) and row.get("text") != text:
+                del self._rows[source_id]
+
     def read_ahead(self, source_ids: Iterable[str], pack_ids: Collection[str]) -> None:
         """Read the rows that were not asked for yet in one statement (#1301)."""
         new = [source_id for source_id in source_ids if source_id not in self._rows]
@@ -660,22 +667,8 @@ class _SourceRows:
         return self._rows[source_id]
 
 
-def _source_provenance(
-    doc_store: Any,
-    source_id: Any,
-    text: Any,
-    *,
-    permitted_packs: Collection[str],
-) -> tuple[dict[str, str], Mapping[str, Any]] | None:
-    """Return private proof and the stored metadata only for one unchanged, scoped source row."""
-    if not isinstance(text, str):
-        return None
-    found = _proven_source(doc_store, source_id, permitted_packs, expected_text=text)
-    return None if found is None else (found[0], found[1]["metadata"])
-
-
 def _proven_source(
-    doc_store: Any, source_id: Any, permitted_packs: Collection[str], **expected: str
+    doc_store: Any, source_id: Any, permitted_packs: Collection[str]
 ) -> tuple[dict[str, str], Mapping[str, Any]] | None:
     """Read one scoped source row. Return its private proof and the row, or None when the row proves nothing.
 
@@ -697,7 +690,6 @@ def _proven_source(
         row,
         permitted_packs=scope,
         expected_source_id=source_id,
-        **expected,
     )
     if validated is None:
         return None
@@ -711,25 +703,25 @@ def _with_row(
 ) -> dict[str, Any] | None:
     """The hit of a source row with its private proof, or None when the row left ``spaces`` (#1371).
 
-    The legs read the store at different times, and a write can be between them. With ``renew`` a hit
-    whose text is not the stored one any more gets the text and the metadata of the stored row, so all
-    legs tell one state. The rank is the one of the old text. The id of the result stays too: the graph
-    and the other legs use it already. Without a stored row the hit stays as it is, without a proof.
+    The legs read the store at different times, and a write can be between them. With ``renew`` the hit
+    gets the space, the text and the metadata that the stored row has now, so all legs tell one state.
+    The rank is the one of the old text. The id of the result stays too: the graph and the other legs
+    use it already. Without a stored row the hit stays as it is, without a proof.
     """
-    proven = _source_provenance(source_rows, source_id, item.get("text"), permitted_packs=permitted_packs)
-    out = dict(item)
-    if proven is None:
-        stored = _proven_source(source_rows, source_id, permitted_packs) if renew and not is_revision(source_id) else None
-        if stored is None:
+    renew = renew and not is_revision(source_id)
+    found = _proven_source(source_rows, source_id, permitted_packs)
+    if found is None:
+        return item
+    proof, row = found
+    if renew and spaces and row["metadata"].get("space") not in spaces:
+        return None
+    out = {**item, _PRIVATE_PROVENANCE: proof, _ROW_METADATA: row["metadata"]}
+    if row["text"] != item.get("text"):
+        if not renew:
             return item
-        proof, row = stored
-        if spaces and row["metadata"].get("space") not in spaces:
-            return None
         old = item.get("metadata") or {}
-        proven = proof, row["metadata"]
         out["text"] = row["text"]
         out["metadata"] = {**row["metadata"], **({"node_id": old["node_id"]} if old.get("node_id") else {})}
-    out[_PRIVATE_PROVENANCE], out[_ROW_METADATA] = proven
     return out
 
 
@@ -833,22 +825,21 @@ def _with_own_source(
 def _with_current_node(
     node_id: str, parts: _result_text.ResultParts, read_node: Callable[[], dict[str, Any] | None],
 ) -> _result_text.ResultParts:
-    """``parts`` without an old text of a node whose source row has the same id (#1371).
+    """``parts`` with the properties that the node has now (#1371).
 
     The word search reads a node before the question has its vector, and a write can come before the
-    row is read. So a node whose text is not the one of the row is read once more. When the store still
-    has that text, the two are different things and both stay.
+    source rows are read. A node can have a text other than its source row, and then both stay. But a
+    text that changed since the search, or that cannot be read again, stays only when it is the one of
+    the row with the id of the node.
     """
-    text = (parts.props or {}).get("text")
+    if parts.props is None:
+        return parts
+    old, now = parts.props, read_node()
+    props = old if now is None else now
     own = next((body for body, proof in parts.bodies if proof and proof["source_id"] == node_id), None)
-    if own is None or not isinstance(text, str) or text.strip() in ("", own.strip()):
-        return parts
-    now = read_node()
-    if now is not None and now.get("text") == text:
-        return parts
-    props = dict(parts.props or {}) if now is None else dict(now)
-    if now is None or str(now.get("text") or "").strip() != own.strip():
-        props.pop("text", None)
+    if own is not None and props.get("text") != own and (now is None or now.get("text") != old.get("text")):
+        # The row can be older than ``now``. The node of the search then belongs to it.
+        props = old if old.get("text") == own else {name: value for name, value in props.items() if name != "text"}
     return replace(parts, props=props)
 
 
@@ -2133,6 +2124,11 @@ class HybridQuery:
 
         # #1371: an ordinary row has no history, but a question about a time keeps what the legs found.
         renew = version is None or not version.given
+        if renew:
+            source_rows.forget_changed(chain(
+                ((hit.source_id, hit.text) for hit in vector_hits if not _result_text.is_node_document(hit.source_id, hit.metadata)),
+                ((hit.get("source_id"), hit.get("text")) for hit in fts_hits),
+            ))
         if vector_hits:
             vector_items = []
             for result in vector_hits:
@@ -2312,8 +2308,13 @@ class HybridQuery:
 
         unread: set[str] = set()  # The revisions whose node gave no answer about its origin.
 
-        def text_of(item: dict[str, Any], canonical: bool, *, ranking: bool = False) -> tuple[Any, ...]:
-            """The text that a result shows, and what the other fields of the result need from it."""
+        def text_of(
+            item: dict[str, Any], canonical: bool, *, ranking: bool = False, current: bool = False,
+        ) -> tuple[Any, ...]:
+            """The text that a result shows, and what the other fields of the result need from it.
+
+            ``current`` reads the node again (#1371). A result has its node read for its relations anyway.
+            """
             metadata = dict(item.get("metadata") or {})
             # #1092: the merged metadata can hold the origin of another row, so the shown rows give it below.
             metadata.pop(_provenance.KEY, None)
@@ -2345,7 +2346,7 @@ class HybridQuery:
                         node_id, parts, metadata, read_node, source_rows, proof_packs,
                         spaces=None if revision else spaces, revision=revision,
                     )
-                if not revision and (version is None or not version.given):
+                if current and not revision and (version is None or not version.given):
                     parts = _with_current_node(node_id, parts, read_node)
                 if not ranking:
                     metadata = parts.visible_metadata(metadata, QUERY_FIELD_CHAR_LIMIT)
@@ -2375,11 +2376,11 @@ class HybridQuery:
                 replace(found, items=ranked), limit, read_shown, source_rows, proof_packs, spaces)
         links = self._result_links(merged, pack_ids, spaces, warnings)
 
-        def to_result(item: dict[str, Any], most: float = math.inf) -> QueryResult:
+        def to_result(item: dict[str, Any], most: float = math.inf, *, member: bool = False) -> QueryResult:
             # The score of a place can go down after the fold (#1205, #663), and what it holds goes with it.
             score = min(most, item.get("rerank_score") or item.get("score", 0.0))
             (text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest,
-             source_chars, cut_proofs) = text_of(item, canonical_ids)
+             source_chars, cut_proofs) = text_of(item, canonical_ids, current=not member)
             node_id = item.get("node_id")
             revision = node_id in blocks
             read_node = functools.partial(read_shown, node_id)
@@ -2411,7 +2412,7 @@ class HybridQuery:
             node_type = (parts.node_type if parts is not None else None) or (node_props or {}).get("node_type")
             _claim_status.show_status(metadata, node_type, node_props)  # #1090
             members = item.get(_FOLDED_MEMBERS) or []
-            member_results = [to_result(member, score) for member in members]
+            member_results = [to_result(each, score, member=True) for each in members]
             # #1152: the versions share most of their text, so only the ids are given.
             versions = [
                 {"node_id": other["node_id"], "score": min(score, other.get("rerank_score") or other.get("score", 0.0))}

@@ -117,8 +117,8 @@ def test_trailing_space_prefix_keeps_a_locator_and_reassembles(stack):
         source_id, text, {"pack_id": _caps.PACK, "space": "evidence"}
     )
     # The real validator accepted the stored row.
-    proof, _row_metadata = query_mod._source_provenance(
-        stack["docs"], source_id, text, permitted_packs={_caps.PACK}
+    proof, _row = query_mod._proven_source(
+        stack["docs"], source_id, {_caps.PACK}
     )
     existing = {
         "source": "vector", "sources": ["vector"], "node_id": source_id, "score": 1.0,
@@ -149,8 +149,8 @@ def test_prefix_cut_below_the_merge_slice_reports_the_source_length(stack):
         source_id, text, {"pack_id": _caps.PACK, "space": "evidence"}
     )
     # The real validator accepted the stored row.
-    proof, _row_metadata = query_mod._source_provenance(
-        stack["docs"], source_id, text, permitted_packs={_caps.PACK}
+    proof, _row = query_mod._proven_source(
+        stack["docs"], source_id, {_caps.PACK}
     )
     existing = {
         "source": "vector", "sources": ["vector"], "node_id": source_id, "score": 1.0,

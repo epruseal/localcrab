@@ -290,11 +290,12 @@ def test_only_the_failed_id_is_unknown():
     """읽지 못한 노드와 없는 노드를 가른다. 실패한 id는 결과마다 다시 읽지 않는다(#1372)."""
     graph = HalfGraph({"claude/tdm/abc": TEXT_UNIT})
     items = [_graph_result(1, {"from_id": other, "to_id": "claude/tdm/abc"}) for other in ("broken", "ghost", "broken")]
-    items += [{"node_id": "broken"}, {"node_id": "ghost"}]
+    items += [{"node_id": "broken"}, {"node_id": "ghost"}, _graph_result(1, {"from_id": "claude/tdm/abc", "to_id": "broken"})]
     failed: set[str] = set()
     enrich(graph, items, pack_ids=PACK_IDS, failed=failed)
     assert [item["graph_context"]["edge"]["reason"] for item in items[:3]] == ["lookup_failed", "endpoint_not_found", "lookup_failed"]
-    assert [item["canonical"]["reason"] for item in items[3:]] == ["lookup_failed", "node_not_found"]
+    assert [item["canonical"]["reason"] for item in items[3:5]] == ["lookup_failed", "node_not_found"]
+    assert items[5]["graph_context"]["edge"]["reason"] == "lookup_failed"
     assert failed == {"broken"} and graph.calls.count("broken") == 1
 
 

@@ -53,6 +53,17 @@ def test_the_node_and_the_row_of_one_id_count_once(env):
         assert _result(answer, "leaf") and _lookup_lines(answer) == [rows_unread(1)]
 
 
+def test_a_document_that_only_the_entry_reads_is_told(env):
+    """질의는 문서의 노드를 읽지 않는다. ``canonical``을 붙이는 입구의 실패도 같은 줄에 센다."""
+    _evidence(env, "leaf", {"name": "zz-near 제목", "document_id": "book"})
+    _evidence(env, "book", {"name": "책"})
+    assert _result(env.query("제목", use_fts=False), "leaf")["canonical"]["document_id"] == "book"
+    env.monkeypatch.setattr(env.vec, "query", lambda real=env.vec.query, **kw: [h for h in real(**kw) if h["id"] == "leaf"])
+    _break(env, env.graph, "get_node_by_id_scoped", "book")
+    answer = env.query("zz-near 제목")
+    assert _result(answer, "leaf")["canonical"]["document_id"] is None and _lookup_lines(answer) == [rows_unread(1)]
+
+
 def test_a_node_of_an_unreadable_pack_looks_absent(env):
     """읽을 수 없는 팩의 노드가 있다는 것을 알리지 않는다. 없는 노드와 답이 같다."""
     from opencrab.services.canonical_ids import enrich

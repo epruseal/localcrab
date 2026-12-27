@@ -36,7 +36,7 @@ def revisions_unread(count: int) -> str:
 
 def rows_unread(count: int) -> str:
     return (f"lookup: the node or the source row of {count} ids could not be read; "
-            "dates, origins, source locators and canonical ids may be missing")
+            "dates, origins, relations, source locators and canonical ids may be missing")
 
 
 def bm25_failure(warnings: Iterable[str]) -> str | None:
