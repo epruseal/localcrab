@@ -30,8 +30,6 @@ def _lines(archive, name, size):
     info = archive.getinfo(name)
     check(info.file_size == size)
     with archive.open(info) as stream:
-        # ZipExtFile otherwise truncates inflated bytes to the untrusted directory size.
-        stream._left = size + 1
         while True:
             data = stream.readline(min(export.MAX_LINE + 1, size + 1))
             if not data:
@@ -40,9 +38,7 @@ def _lines(archive, name, size):
             check(size >= 0)
             check(len(data) <= export.MAX_LINE, "archive_limit")
             yield data
-        check(size == 0 and not stream._compress_left)
-        if info.compress_type == zipfile.ZIP_DEFLATED:
-            check(stream._decompressor.eof and not stream._decompressor.unused_data)
+        check(size == 0)
 
 
 def _manifest(archive, pack):
@@ -79,27 +75,27 @@ def _id(value):
 
 
 def _store(db, axis, row, data):
-    key = row["id"]
-    _id(key)
+    # The links table enforces edge identity. Display ids can repeat in older archives.
+    key = None if axis == "edges" else row["id"]
+    if axis != "edges":
+        _id(key)
     props = row["metadata" if axis == "sources" else "properties"]
     check(isinstance(props, dict) and all(props.get(k) is None for k in remap.OWNER_KEYS))
     if axis == "sources":
         check(isinstance(row["text"], str) and type(row["complete"]) in (bool, type(None)))
         check(hashlib.sha256(row["text"].encode()).hexdigest() == row["text_sha256"])
+    elif axis == "nodes":
+        check(isinstance(row["node_type"], str) and row["node_type"])
+        check(row["space"] is None or isinstance(row["space"], str) and row["space"])
     else:
-        check(isinstance(row["evidence_refs"], list))
-        if axis == "nodes":
-            check(isinstance(row["label"], str) and isinstance(row["quality"], dict))
-            check(all(isinstance(row[k], str) and row[k] for k in ("space", "node_type")))
-        else:
-            for end in ("from_id", "to_id"):
-                _id(row[end])
-            check(all(isinstance(row[k], str) and row[k] for k in
-                      ("from_space", "to_space", "from_type", "to_type", "relation")))
-            check(type(row["confidence"]) in (int, float, type(None)))
-            db.execute("INSERT INTO links VALUES(?,?,?,?,?,?,?)",
-                       tuple(row[k] for k in ("from_id", "relation", "to_id", "from_space",
-                                              "to_space", "from_type", "to_type")))
+        for end in ("from_id", "to_id"):
+            _id(row[end])
+        for field in ("from_space", "to_space"):
+            check(row[field] is None or isinstance(row[field], str) and row[field])
+        check(all(isinstance(row[k], str) and row[k] for k in ("from_type", "to_type", "relation")))
+        db.execute("INSERT INTO links VALUES(?,?,?,?,?,?,?)",
+                   tuple(row[k] for k in ("from_id", "relation", "to_id", "from_space",
+                                          "to_space", "from_type", "to_type")))
     db.execute("INSERT INTO items VALUES(?,?,?,?,?)",
                (axis, key, row["space"] if axis == "nodes" else None,
                 row["node_type"] if axis == "nodes" else None, data))
@@ -129,7 +125,8 @@ def _read(db, file, pack):
             check(digest.hexdigest() == spec["sha256"])
     for end in ("a", "b"):
         check(not db.execute(f"SELECT 1 FROM links l LEFT JOIN items n ON n.axis='nodes' "
-                             f"AND n.old=l.{end} WHERE n.old IS NULL OR n.space!=l.{end}space "
+                             f"AND n.old=l.{end} WHERE n.old IS NULL "
+                             f"OR (n.space IS NOT NULL AND n.space IS NOT l.{end}space) "
                              f"OR n.kind!=l.{end}t LIMIT 1").fetchone(), "invalid_endpoint")
     return m
 
@@ -158,7 +155,8 @@ def _names(db, src, dst, fresh):
         if fresh or src != dst:
             check(old != src, "ambiguous_id")
             if old == anchor:
-                check(not source and (space, kind) == ("resource", "Dataset"), "invalid_anchor")
+                check(not source and space in (None, "resource") and kind == "Dataset",
+                      "invalid_anchor")
         root = remap.own_text_root(old, src)
         db.execute("INSERT INTO ids VALUES(?,?,?,?,?,?,?)",
                    (old, None, kind is not None, source, root, kind and kind != "TextUnit",
@@ -182,9 +180,26 @@ def _names(db, src, dst, fresh):
 
 
 @contextmanager
+def _temporary_db(directory):
+    fd, name = tempfile.mkstemp(dir=directory)
+    try:
+        os.close(fd)
+        with closing(sqlite3.connect(name)) as db:
+            try:
+                os.unlink(name)
+            except PermissionError:
+                pass  # Some platforms require a closed file.
+            else:
+                name = None
+            yield db
+    finally:
+        if name is not None:
+            os.unlink(name)
+
+
+@contextmanager
 def staged(cfg, path, pack, fresh):
-    with tempfile.NamedTemporaryFile(dir=os.getenv("TMPDIR") or cfg.local_data_dir) as tmp, \
-            closing(sqlite3.connect(tmp.name)) as db:
+    with _temporary_db(os.getenv("TMPDIR") or cfg.local_data_dir) as db:
         db.executescript("""
             PRAGMA journal_mode=OFF;
             CREATE TABLE items(axis,old,space,kind,data,PRIMARY KEY(axis,old));

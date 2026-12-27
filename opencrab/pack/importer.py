@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 import sqlite3
+import time
 from collections import Counter
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, suppress
 
 from sqlalchemy import text
 
@@ -29,7 +31,7 @@ from opencrab.pack.fork import _fork_leg_ok
 from opencrab.pack.import_archive import Mapping, check, staged
 from opencrab.pack.write_gate import authorize_fork_copy
 from opencrab.stores._source_integrity import SourceCopyState
-from opencrab.stores._sql_doc_base import node_spaces_cte
+from opencrab.stores._sql_doc_base import _doc_owner_pred_scoped, node_spaces_cte
 from opencrab.stores.sql_store import shared_write_unit
 from opencrab.versions.admin import AdminError
 
@@ -131,10 +133,11 @@ def _slots(graph, docs, vec, table, keys, paired=(), pack=None):
         for row in rows:
             if row[0] in expected:
                 expected.remove(row[0])
-                owner = row[1]
                 if axis == "sources":
-                    owner = ownership.source_owner(export._json(owner))
-                check(owner == pack, "reservation_lost")
+                    check(export._properties(row[1], pack, source=True) is not None,
+                          "reservation_lost")
+                else:
+                    check(row[1] == pack, "reservation_lost")
             else:
                 found.add(row[0])
         check(not expected, "reservation_lost")
@@ -145,10 +148,12 @@ def _slots(graph, docs, vec, table, keys, paired=(), pack=None):
 def _taken(pack, graph, docs, vec, table):
     for db, name in ((graph, "graph_nodes"), (graph, "graph_edges"),
                      (docs, "doc_nodes"), (vec, table)):
-        where = "pack_id=:p" if db is vec and name == table else export._in_pack(db)
+        where = "pack_id=:p" if db is vec and name == table else export._in_pack(
+            db, safe=export._needs_guard(db, name, pack))
         if _query(db, f"SELECT 1 FROM {name} WHERE {where} LIMIT 1", p=pack).fetchone():
             return True
-    return next(export._sources(docs, pack, Counter()), None) is not None
+    guards = {"doc_sources": export._needs_guard(docs, "doc_sources", pack)}
+    return next(export._sources(docs, pack, Counter(), guards), None) is not None
 
 
 def _preflight(cfg, db, m, pack, table):
@@ -180,10 +185,13 @@ def _preflight(cfg, db, m, pack, table):
     return result, principal, sums
 
 
-def _nodes(db, table, space, pack):
-    sql = f"SELECT node_id,node_type,{space},properties FROM {table} WHERE {export._in_pack(db)}"
-    for key, kind, name, props in _query(db, sql, p=pack):
-        yield dict(id=key, node_type=kind, space=name, properties=export._json(props))
+def _nodes(db, table, space, pack, guards):
+    where = export._in_pack(db, safe=guards[table])
+    sql = f"SELECT node_id,node_type,{space},properties FROM {table} WHERE {where}"
+    for key, kind, name, raw in _query(db, sql, p=pack):
+        props = export._properties(raw, pack)
+        check(props is not None, "verification_failed")
+        yield dict(id=key, node_type=kind, space=name, properties=props)
 
 
 def _verify(cfg, db, pack, table, counts, sums):
@@ -191,11 +199,14 @@ def _verify(cfg, db, pack, table, counts, sums):
 
     issues = Counter()
     with export._snapshot(cfg, pack, target=True) as (graph, docs, _, vec):
+        guards = {name: export._needs_guard(conn, name, pack) for conn, name in (
+            (graph, "graph_nodes"), (graph, "graph_edges"),
+            (docs, "doc_nodes"), (docs, "doc_sources"))}
         for axis, rows in (
-            ("graph", _nodes(graph, "graph_nodes", "space_id", pack)),
-            ("nodes", _nodes(docs, "doc_nodes", "space", pack)),
-            ("edges", export._edges(graph, pack, issues)),
-            ("sources", export._sources(docs, pack, issues)),
+            ("graph", _nodes(graph, "graph_nodes", "space_id", pack, guards)),
+            ("nodes", _nodes(docs, "doc_nodes", "space", pack, guards)),
+            ("edges", export._edges(graph, pack, issues, guards, set())),
+            ("sources", export._sources(docs, pack, issues, guards)),
         ):
             number = value = 0
             for row in rows:
@@ -203,7 +214,14 @@ def _verify(cfg, db, pack, table, counts, sums):
                 value += _fingerprint(axis, row)
             planned = counts["nodes" if axis == "graph" else axis]
             check(number == planned and value == sums[axis], "verification_failed")
-        check(not issues.total(), "verification_failed")
+            if axis == "sources" and issues.pop("rows_unreadable", 0):
+                # A different pack can use this name in its source field.
+                where, bind = _doc_owner_pred_scoped(
+                    export._dialect(docs), ":p", safe=guards["doc_sources"])
+                sql = f"SELECT count(*) FROM doc_sources WHERE {where}"
+                check(_query(docs, sql, p=bind([pack])).fetchone()[0] == planned,
+                      "verification_failed")
+            check(not issues.total(), "verification_failed")
         backend = sqlite_vec_store if isinstance(vec, sqlite3.Connection) else pg_vector_store
         number = 0
         sql = f"SELECT node_id,metadata FROM {table} WHERE pack_id=:p"
@@ -231,7 +249,9 @@ def _batches(db, axis):
         yield rows
 
 
-def _prepare(vec, axis, rows, pack):
+def _prepare(vec, axis, rows, pack, event):
+    if axis == "edges":
+        return None
     keys, texts, metadata = [], [], []
     for r, paired in rows:
         key = r["id"]
@@ -248,9 +268,10 @@ def _prepare(vec, axis, rows, pack):
         for attempt in range(3):
             try:
                 return texts, metadata, keys, vec.prepare_upsert_vectors(texts)
-            except Exception:
+            except Exception as exc:
                 if attempt == 2:
-                    raise AdminError("embedding_failed") from None
+                    raise AdminError("embedding_failed", export.error_detail(exc)) from None
+                event("embedding_retry", len(keys), attempt + 1)
 
 
 def _write(st, axis, rows, pack, inc, prepared):
@@ -286,22 +307,26 @@ def _change(sql, pack, user, tag, inc, status):
     return ok
 
 
-def _apply(cfg, db, m, pack, table, result, principal, sums, st, progress):
+def _apply(cfg, db, m, pack, table, result, principal, sums, st, event):
     sql, uid = st.sql, principal.user_id
     shared = getattr(sql, "shared_file", None)
     inc = secrets.token_hex(16) if shared else None
     tag = ownership.IMPORT_PREFIX + secrets.token_hex(16)
     stores = ownership.ContentStores(st.graph, st.doc, st.vector)
-    with write_lock(cfg.local_data_dir):
-        check(get_local_user(sql) == principal, "reservation_lost")
-        if not ownership._claim_pack_id(sql, pack, uid, m["transfer"]["title"], m["description"],
-                                       tag, status="creating", incarnation=inc, stores=stores):
-            raise AdminError("pack_taken", "--pack-id")
+    reserved = False
     try:
+        with write_lock(cfg.local_data_dir):
+            check(get_local_user(sql) == principal, "reservation_lost")
+            reserved = ownership._claim_pack_id(
+                sql, pack, uid, m["transfer"]["title"], m["description"], tag,
+                status="creating", incarnation=inc, stores=stores)
+            if not reserved:
+                raise AdminError("pack_taken", "--pack-id")
+        event("reserved")
         for axis in ("sources", "nodes", "edges"):
             count = 0
             for rows in _batches(db, axis):
-                prepared = _prepare(st.vector, axis, rows, pack)
+                prepared = _prepare(st.vector, axis, rows, pack, event)
                 unit = shared_write_unit(sql) if shared else nullcontext()
                 with write_lock(cfg.local_data_dir), unit:
                     row = ownership.get_pack(sql, pack)
@@ -319,9 +344,10 @@ def _apply(cfg, db, m, pack, table, result, principal, sums, st, progress):
                     _write(st, axis, rows, pack, inc, prepared)
                     ownership.record_pack_write(sql, pack, ingested=True, fork=(uid, tag))
                 count += len(rows)
-                progress(axis, count)
+                event(axis, count)
         try:
             _verify(cfg, db, pack, table, result, sums)
+            event("verified", result["embed"])
         except AdminError:
             raise
         except Exception as exc:
@@ -331,7 +357,9 @@ def _apply(cfg, db, m, pack, table, result, principal, sums, st, progress):
                   "reservation_lost")
         result["status"] = "ready"
         return result
-    except (Exception, KeyboardInterrupt) as exc:
+    except (Exception, KeyboardInterrupt, SystemExit) as exc:
+        if not reserved and isinstance(exc, Exception):
+            raise
         error = exc if isinstance(exc, AdminError) else AdminError(
             "write_failed", export.error_detail(exc))
         result.update(error.payload(), status="creating")
@@ -345,6 +373,10 @@ def _apply(cfg, db, m, pack, table, result, principal, sums, st, progress):
                     result.update(status="reservation_lost", error="reservation_lost", retry=None)
         except Exception as cleanup:
             result["cleanup_error"] = export.error_detail(cleanup)
+        if isinstance(exc, SystemExit):
+            raise
+        if isinstance(exc, KeyboardInterrupt):
+            event("cancelled")
         return result
 
 
@@ -363,6 +395,31 @@ def _recheck(st, axis, rows, table, pack):
 
 
 def import_pack(cfg, path, pack=None, *, new_ids=False, apply=False, progress=lambda *_: None):
+    run, start = secrets.token_hex(16), time.monotonic()
+    cancelled = False
+
+    def event(phase, rows=0, retry=0):
+        nonlocal cancelled
+        cancelled = phase == "cancelled"
+        with suppress(Exception):
+            logging.getLogger(__name__).info(json.dumps({
+                "schema": 1, "event": "pack_import", "run_id": run, "phase": phase,
+                "elapsed": round(time.monotonic() - start, 3), "rows": rows, "retry": retry}))
+        if phase in ("sources", "nodes", "edges"):
+            progress(phase, rows)
+
+    event("started")
+    try:
+        result = _import(cfg, path, pack, new_ids, apply, event)
+    except BaseException as exc:
+        event("failed" if isinstance(exc, Exception) else "cancelled")
+        raise
+    if not cancelled:
+        event("failed" if "error" in result else "completed")
+    return result
+
+
+def _import(cfg, path, pack, new_ids, apply, event):
     from opencrab.cli import _make_stores
 
     pg = cfg.storage_mode == "pg"
@@ -371,10 +428,12 @@ def import_pack(cfg, path, pack=None, *, new_ids=False, apply=False, progress=la
     table = cfg.embed_collection if pg else cfg.vector_collection
     check(re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", table), "unsupported_backend")
     with staged(cfg, path, pack, new_ids) as (db, m, dst):
+        event("staged", sum(m["counts"][k] for k in ("nodes", "edges", "chunks")))
         result, principal, sums = _preflight(cfg, db, m, dst, table)
+        event("checked", result["embed"])
         if not apply or result["blockers"]:
             return result
         with principal_scope(principal), closing(_make_stores(
             cfg, graph=True, doc=True, vector=True, sql=True, json_errors=True
         )) as stores:
-            return _apply(cfg, db, m, dst, table, result, principal, sums, stores, progress)
+            return _apply(cfg, db, m, dst, table, result, principal, sums, stores, event)

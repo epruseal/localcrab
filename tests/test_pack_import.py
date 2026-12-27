@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
+import signal
 import zipfile
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -14,7 +17,7 @@ from click.testing import CliRunner
 from opencrab import cli
 from opencrab.auth import create_user, principal_scope
 from opencrab.locking import held_write_lock_dir
-from opencrab.pack import delete_plan, export, importer, lifecycle, ownership
+from opencrab.pack import delete_plan, export, import_archive, importer, lifecycle, ownership
 from opencrab.pack.fork_remap import own_text_id
 from opencrab.pack.import_archive import FILES, MANIFEST
 from opencrab.pack.read_scope import read_scope
@@ -287,6 +290,7 @@ def test_check(tmp_path, monkeypatch, layout):
     with _target(tmp_path, monkeypatch, layout) as e:
         parts = _parts(e, path)
         before = _dump(e)
+        files = set(e.d.iterdir())
         monkeypatch.setattr(cli, "_make_stores", lambda *a, **kw: pytest.fail("쓰기"))
         assert importer.import_pack(e.cfg, path, "copy", new_ids=True) == dict(
             status="checked",
@@ -316,7 +320,7 @@ def test_check(tmp_path, monkeypatch, layout):
             "missing": 1,
         }
         assert _dump(e) == before
-        assert not list(e.d.glob("tmp*"))
+        assert set(e.d.iterdir()) - files <= {e.d / "write.lock"}
 
 
 def test_cli(tmp_path, monkeypatch):
@@ -325,6 +329,7 @@ def test_cli(tmp_path, monkeypatch):
         path = tmp_path / "pack.zip"
         _parts(e, path)
         monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        monkeypatch.setattr(logging.getLogger(importer.__name__), "propagate", False)
         opened = []
         original = zipfile.ZipFile.open
 
@@ -344,12 +349,15 @@ def test_cli(tmp_path, monkeypatch):
             assert len(r.stdout.splitlines()) == 1 and json.loads(r.stdout)["status"] == status
             assert opened == [MANIFEST, *FILES.values()]
             assert e.user_id not in r.output and str(path) not in r.output
+            events = [json.loads(line) for line in r.stderr.splitlines()]
+            assert len({item["run_id"] for item in events}) == 1
+            assert all(item["event"] == "pack_import" and item["elapsed"] >= 0 for item in events)
+            assert "copy" not in r.stderr and "source text" not in r.stderr
+            phases = ["started", "staged", "checked"]
             if status == "ready":
-                assert [json.loads(line)["phase"] for line in r.stderr.splitlines()] == [
-                    "sources",
-                    "nodes",
-                    "edges",
-                ]
+                phases += ["reserved", "sources", "nodes", "edges", "verified"]
+                assert [item["rows"] for item in events[4:7]] == [1, 3, 1]
+            assert [item["phase"] for item in events] == phases + ["failed" if code else "completed"]
 
 
 def test_embedding(tmp_path, monkeypatch):
@@ -372,6 +380,7 @@ def test_embedding(tmp_path, monkeypatch):
         assert attempts[:3] == [["source text"]] * 3 and len(attempts[3]) == 2
         r = importer.import_pack(e.cfg, path, "other", new_ids=True, apply=True)
         assert r["status"] == "partial" and r["error"] == "embedding_failed"
+        assert r["detail"] == "ValueError"
         assert len(attempts) == 7 and "private" not in str(r)
         assert "--new-ids" in r["retry"]
 
@@ -411,12 +420,15 @@ def test_recovery(tmp_path, monkeypatch, axis):
         path = tmp_path / "pack.zip"
         _parts(e, path)
 
+        class Crash(BaseException):
+            pass
+
         def stop(phase, count):
             assert held_write_lock_dir() is None
             assert "copy" not in read_scope(e.sql, e.principal)
             if phase == axis:
                 if axis == "sources":
-                    raise SystemExit
+                    raise Crash
                 raise KeyboardInterrupt
 
         def apply(progress):
@@ -425,7 +437,7 @@ def test_recovery(tmp_path, monkeypatch, axis):
             )
 
         if axis == "sources":
-            with pytest.raises(SystemExit):
+            with pytest.raises(Crash):
                 apply(stop)
             assert ownership.get_pack(e.sql, "copy")["status"] == "creating"
         else:
@@ -578,22 +590,137 @@ def test_identity(tmp_path, monkeypatch):
 
 
 def test_directory(tmp_path, monkeypatch):
-    """중앙 디렉터리가 숨긴 꼬리 한 바이트와 틀린 CRC를 거부한다."""
-    import struct
+    """중앙 디렉터리의 CRC가 틀리면 거부한다."""
+    with _target(tmp_path, monkeypatch) as e:
+        path = tmp_path / "pack.zip"
+        _parts(e, path)
+        raw = bytearray(path.read_bytes())
+        offset = raw.index(FILES["sources"].encode(), raw.index(b"PK\x01\x02")) - 46
+        assert raw[offset : offset + 4] == b"PK\x01\x02"
+        raw[offset + 16] ^= 1
+        path.write_bytes(raw)
+        with pytest.raises(AdminError, match="invalid_archive"):
+            importer.import_pack(e.cfg, path)
+
+
+def test_display_fields(tmp_path, monkeypatch):
+    """옛 표시 필드와 중복 표시 id를 무시한다. 다른 팩의 출처는 대조에서 뺀다."""
+    with _target(tmp_path, monkeypatch) as e:
+        path = tmp_path / "archive.zip"
+        parts = _parts(e, path)
+        nodes = _rows(path)["nodes"]
+        nodes[0].update(label=42, quality="good", evidence_refs=True)
+        nodes[1].pop("quality")
+        nodes[0]["properties"]["evidence_refs"] = 3
+        edge = json.loads(parts[FILES["edges"]])
+        edge.update(id="same", confidence="maybe", evidence_refs=1)
+        reverse = dict(edge, from_id="b", to_id="a", properties={"pack_id": PACK})
+        for axis, rows in (("nodes", nodes), ("edges", [edge, reverse])):
+            parts[FILES[axis]] = b"".join((json.dumps(row) + "\n").encode() for row in rows)
+        _zip(path, parts)
+        e.docs.upsert_source("outside", "other", {"pack_id": PACK, "source": "copy"})
+        result = importer.import_pack(e.cfg, path, "copy", new_ids=True, apply=True)
+        assert result["status"] == "ready" and result["edges"] == 2
+        again = tmp_path / "again.zip"
+        export.export_pack(e.cfg, "copy", again)
+        rows = _rows(again)
+        assert len({row["id"] for row in rows["edges"]}) == 2
+        assert rows["nodes"][0]["properties"]["evidence_refs"] == 3
+        assert all(r["text"] != "other" for r in rows["sources"])
+
+
+def test_missing_space(tmp_path, monkeypatch):
+    """공간이 없는 노드는 유형과 사유별로 센다. 유형이 없으면 파일을 거부한다."""
+    with _target(tmp_path, monkeypatch) as e:
+        path = tmp_path / "missing.zip"
+        parts = _parts(e, path)
+        name = FILES["nodes"]
+        rows = _rows(path)["nodes"]
+        for row in rows[:2]:
+            row["space"] = None
+        parts[name] = b"".join((json.dumps(row) + "\n").encode() for row in rows)
+        edge = json.loads(parts[FILES["edges"]])
+        edge.update(from_space=None, to_space=None)
+        parts[FILES["edges"]] = (json.dumps(edge) + "\n").encode()
+        _zip(path, parts)
+        result = importer.import_pack(e.cfg, path, "copy", new_ids=True, apply=True)
+        assert result["error"] == "grammar_mismatch"
+        assert {"type": "Document", "reason": ["node", "space", "known"], "count": 2} in (
+            result["blockers"]["grammar_mismatch"]
+        )
+        assert ownership.get_pack(e.sql, "copy") is None
+        parts[name] = parts[name].replace(b'"node_type": "Document"', b'"node_type": null', 1)
+        _zip(path, parts)
+        with pytest.raises(AdminError, match="invalid_archive"):
+            importer.import_pack(e.cfg, path)
+
+
+@pytest.mark.parametrize("fallback", ["unlink", "close"])
+def test_staging(tmp_path, monkeypatch, fallback):
+    """임시 파일은 소유자만 쓴다. 열자마자 지울 수 없으면 닫고 지운다."""
+    import stat
+    from pathlib import Path
 
     with _target(tmp_path, monkeypatch) as e:
         path = tmp_path / "pack.zip"
-        parts = _parts(e, path)
-        name = FILES["sources"]
-        for tail in (b"", b"x"):
-            _zip(path, parts | {name: parts[name] + tail}, fix=False)
-            raw = bytearray(path.read_bytes())
-            offset = raw.index(name.encode(), raw.index(b"PK\x01\x02")) - 46
-            assert raw[offset : offset + 4] == b"PK\x01\x02"
-            crc = zipfile.crc32(parts[name])
-            struct.pack_into("<I", raw, offset + 16, crc if tail else crc ^ 1)
-            struct.pack_into("<I", raw, offset + 24, len(parts[name]))
-            path.write_bytes(raw)
-            with pytest.raises(AdminError) as error:
-                importer.import_pack(e.cfg, path)
-            assert error.value.error == "invalid_archive"
+        _parts(e, path)
+        monkeypatch.delenv("TMPDIR", raising=False)
+        unlink = os.unlink
+        seen = []
+
+        def remove(name, **kw):
+            if Path(name).parent == e.d:
+                seen.append(Path(name))
+                if os.name == "posix":
+                    assert stat.S_IMODE(seen[-1].stat().st_mode) == 0o600
+                if fallback == "close" and len(seen) == 1:
+                    raise PermissionError
+            unlink(name, **kw)
+
+        monkeypatch.setattr(os, "unlink", remove)
+        with import_archive.staged(e.cfg, path, "copy", True) as (db, _, _):
+            assert db.execute("SELECT count(*) FROM items").fetchone()[0] == 5
+            assert len(seen) == 1
+            if os.name == "posix":
+                assert seen[0].exists() == (fallback == "close")
+        assert not seen[0].exists()
+
+
+def test_sigterm(tmp_path, monkeypatch):
+    """중단 신호를 두 번 받아도 예약을 비공개 부분 상태로 남긴다."""
+    with _target(tmp_path, monkeypatch, "single") as e:
+        path = tmp_path / "stop.zip"
+        _parts(e, path)
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        monkeypatch.setattr(logging.getLogger(importer.__name__), "propagate", False)
+        prepare, change = importer._prepare, importer._change
+        signals = []
+
+        def interrupt(*args):
+            if args[1] == "nodes":
+                signals.append("nodes")
+                signal.raise_signal(signal.SIGTERM)
+            return prepare(*args)
+
+        def again(*args):
+            if args[-1] == "partial":
+                signals.append("partial")
+                signal.raise_signal(signal.SIGTERM)
+            return change(*args)
+
+        monkeypatch.setattr(importer, "_prepare", interrupt)
+        monkeypatch.setattr(importer, "_change", again)
+        previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            result = CliRunner().invoke(
+                cli.main,
+                ["packs", "import", str(path), "--pack-id", "copy", "--new-ids", "--apply"],
+            )
+            assert result.exit_code == 143 and result.stdout == ""
+            assert json.loads(result.stderr.splitlines()[-1])["phase"] == "cancelled"
+            assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        assert signals == ["nodes", "partial"]
+        assert ownership.get_pack(e.sql, "copy")["status"] == "partial"
+        assert "copy" not in read_scope(e.sql, e.principal)

@@ -15,7 +15,7 @@
 
 ## CLI 실행 기록을 읽는 법
 
-`packs export`, `packs move-nodes`, `packs repair-rows`, `packs delete`, `packs prune-audit`, `storage import`, `versions load`, `versions migrate`는 아래 경계에서 실행 기록을 표준 오류로 보낸다. 각 명령은 기록을 쓰는 모듈의 logger만 설정한다. 호출자가 이미 처리기를 두었으면 그 설정을 따른다.
+`packs export`, `packs import`, `packs move-nodes`, `packs repair-rows`, `packs delete`, `packs prune-audit`, `storage import`, `versions load`, `versions migrate`는 아래 경계에서 실행 기록을 표준 오류로 보낸다. 각 명령은 기록을 쓰는 모듈의 logger만 설정한다. 호출자가 이미 처리기를 두었으면 그 설정을 따른다.
 
 기본 수준은 `INFO`다. `LOG_LEVEL`을 대소문자 구별 없이 읽고 모르는 값이면 `INFO`를 쓴다. `WARNING`으로 올리면 진행 기록은 빠지고 판본 적재와 이관의 경고는 남는다. 판본 기록의 `run`은 결과의 `run_id`다. 표준 오류가 끊기거나 그 파일의 디스크가 가득 차 기록을 쓰지 못하면, 그 뒤의 표준 오류를 버리고 명령은 계속한다. 그때는 끝 기록이 없어도 표준 출력과 종료 코드로 결과를 본다. 표준 오류를 읽지 않는 파이프가 가득 차면 다른 글처럼 기다린다. `versions load`는 입력을 모두 읽은 뒤에 시작을 적는다. 그 앞에서 끝나면 시작 없이 끝 기록만 있다. 이때 거부한 줄을 알면 `line`이 그 번호이고, 파일이 없거나 빈 경우와 그 밖의 실패, 취소는 `line=0`이다. 팩 이동은 `operation_id`를 쓴다. 원장 영수증, 화면의 진행 수와 오류 안내도 표준 오류에 나올 수 있다. 이들은 실행 기록과 별개다.
 
@@ -30,6 +30,15 @@
 마지막 구간에는 v1 호환 파일 생성과 ZIP 해시 계산이 함께 들어간다. 개별 질의 시간은 재지 않는다.
 기록에는 사용자, 팩과 행의 id, 본문, 경로, SQL과 예외 문장을 쓰지 않는다.
 표준 출력의 성공 JSON에는 요청한 팩 이름과 실제 행 수, 생략과 주의 항목별 수를 쓴다.
+
+## 팩 불러오기 CLI의 경계
+
+`packs import`는 `event=pack_import`의 실행 기록을 진행 표시로 쓴다. `run_id`와 `elapsed`는 내보내기와 같다.
+`phase`는 `started`로 시작하고 성공은 `completed`, 거부와 실패는 `failed`, 중단은 `cancelled`로 끝난다.
+`rows`는 ZIP 확인 뒤(`staged`)에는 전체 행 수, 계획 확인 뒤(`checked`)와 대조 뒤(`verified`)에는 벡터 수다.
+예약(`reserved`) 뒤에는 원문, 노드, 엣지(`sources`, `nodes`, `edges`)마다 묶음을 쓴 누계를 적는다.
+임베딩 재시도(`embedding_retry`)에는 묶음의 글 수와 재시도 순번(`retry`)을 적는다. 해당하지 않는 수는 0이다.
+개별 질의나 임베딩 대기 시간은 따로 재지 않는다. 팩 이름, 파일 경로, 사용자와 행의 id, 본문과 예외 문장은 기록하지 않는다.
 
 ## 팩 파일 적재의 경계
 

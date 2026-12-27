@@ -1915,8 +1915,29 @@ def packs() -> None:
     """Inspect and maintain local OpenCrab packs."""
 
 
+@contextlib.contextmanager
+def _pack_termination():
+    """Let the first SIGTERM unwind the transfer. Ignore repeats during cleanup."""
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def terminate(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(143)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 @packs.command("import")
-@click.argument("file", metavar="FILE.zip")
+@click.argument("file", type=_PathArg(), metavar="FILE.zip")
 @click.option("--pack-id", metavar="NAME", help="새 팩 이름을 지정한다.")
 @click.option("--new-ids", is_flag=True, help="복제 규칙으로 콘텐츠 id를 바꾼다.")
 @click.option("--apply", is_flag=True, help="확인을 마친 뒤 새 비공개 팩에 쓴다.")
@@ -1926,12 +1947,11 @@ def packs_import(file: str, pack_id: str | None, new_ids: bool, apply: bool) -> 
     from opencrab.pack import export, importer
     from opencrab.versions.admin import AdminError
 
-    def progress(phase, count):
-        click.echo(json.dumps({"phase": phase, "rows": count}), err=True)
-
+    _show_run_log(importer.__name__)
     try:
-        result = importer.import_pack(get_settings(), Path(file), pack_id, new_ids=new_ids,
-                                      apply=apply, progress=progress)
+        with _pack_termination():
+            result = importer.import_pack(get_settings(), Path(file), pack_id,
+                                          new_ids=new_ids, apply=apply)
     except AdminError as exc:
         result = exc.payload()
     except Exception as exc:
@@ -1946,29 +1966,18 @@ def packs_import(file: str, pack_id: str | None, new_ids: bool, apply: bool) -> 
 @click.option("-o", "--output", required=True, type=_PathArg(), metavar="FILE.zip", help="새 ZIP 파일을 지정한다.")
 def packs_export(pack: str, output: str) -> None:
     """읽을 수 있는 팩 하나의 그래프와 원문을 Pack v1 ZIP으로 내보낸다."""
-    import signal
-    import threading
-
     from opencrab.config import get_settings
     from opencrab.pack import export
     from opencrab.versions.admin import AdminError
 
-    def terminate(signum, frame):
-        raise SystemExit(143)
-
     _show_run_log(export.__name__)
-    main_thread = threading.current_thread() is threading.main_thread()
-    if main_thread:
-        previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        result = export.export_pack(get_settings(), pack, Path(output))
+        with _pack_termination():
+            result = export.export_pack(get_settings(), pack, Path(output))
     except AdminError as exc:
         result = exc.payload()
     except Exception as exc:
         result = AdminError(export.error_name(exc), export.error_detail(exc)).payload()
-    finally:
-        if main_thread:
-            signal.signal(signal.SIGTERM, previous)
     click.echo(json.dumps(result, ensure_ascii=False))
     if "error" in result:
         raise SystemExit(1)
