@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from opencrab.auth import principal_scope
+from opencrab.ontology import leg_failure
 from opencrab.ontology.query import (
     HybridQuery,
     QueryResult,
@@ -193,19 +194,71 @@ def test_the_sources_of_one_read_are_those_of_single_reads(dep):
     assert dep.docs.get_sources_scoped_exact([], [PACK]) == {}
 
 
-def test_a_failed_read_folds_nothing_and_gives_the_answer(dep, monkeypatch):
+def _fail(*_args: Any) -> Any:
+    raise RuntimeError("private detail")
+
+
+def _fold_lines(dep: Any, **args: Any) -> tuple[list[str], list[str]]:
+    """결과의 id와, 접기의 읽기가 실패했다는 줄(#1395)."""
+    out = dep.mcp("ontology_query", question="zz-near 펌프 고치기", **{"pack_ids": [PACK], "limit": 10, **args})
+    assert "error" not in out and "private detail" not in str(out), out
+    lines = [w for w in out.get("warnings", []) if "fusion: " not in w]
+    return [r["node_id"] for r in out["results"] if not r["node_id"].startswith("dataset:")], lines
+
+
+@pytest.mark.parametrize("rerank", [True, False])
+@pytest.mark.parametrize("store", ["graph", "docs"])
+def test_a_failed_read_folds_nothing_and_tells_it(dep, monkeypatch, store, rerank):
+    """한 번에 읽는 두 읽기의 하나만 실패한다. 하나씩 읽는 것은 성공하므로 다른 줄은 없다."""
     for node_id in sorted(COPIES):
         _node(dep, node_id, {"text": SAME, "document_id": node_id})
-
-    def fail(*_args: Any) -> Any:
-        raise RuntimeError("down")
-
+    if store == "docs":  # 벡터 갈래는 이미 읽은 원문을 쓴다. BM25만 찾게 한다.
+        monkeypatch.setattr(dep.vec, "query", lambda **_kw: [])
+    args = {**(VECTOR if store == "graph" else {}), "use_rerank": rerank}
+    _group(_ask(dep, **args), *COPIES)
     with monkeypatch.context() as patch:
-        patch.setattr(dep.graph, "read_nodes_scoped", fail)
-        assert {r["node_id"] for r in _ask(dep, **VECTOR)} == COPIES
-    monkeypatch.setattr(dep.docs, "get_sources_scoped_exact", fail)
-    monkeypatch.setattr(dep.vec, "query", lambda **_kw: [])  # 벡터 갈래는 이미 읽은 원문을 쓴다.
-    assert {r["node_id"] for r in _ask(dep)} == COPIES
+        patch.setattr(*((dep.graph, "read_nodes_scoped") if store == "graph" else (dep.docs, "get_sources_scoped_exact")), _fail)
+        ids, lines = _fold_lines(dep, **args)
+    assert sorted(ids) == sorted(COPIES) and lines == [leg_failure.FOLD_FAILED]
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_two_searches_tell_a_failed_read_once(dep, monkeypatch, first):
+    """앞세운 팩을 다시 찾는 질의는 접기를 두 번 한다(#1205)."""
+    for node_id in sorted(COPIES):
+        _node(dep, node_id, {"text": SAME, "document_id": node_id})
+    _node(dep, "other", {"text": "zz-near 펌프의 다른 기록"}, SECOND)
+    read, calls = dep.graph.read_nodes_scoped, []
+
+    def broken(ids: list[str], packs: list[str]) -> Any:
+        calls.append(packs)
+        return read(ids, packs) if len(calls) == 1 and not first else _fail()
+
+    monkeypatch.setattr(dep.graph, "read_nodes_scoped", broken)
+    ids, lines = _fold_lines(dep, pack_ids=None, **VECTOR)
+    assert COPIES & set(ids) and [len(packs) > 1 for packs in calls] == [True, False]
+    assert lines == [leg_failure.FOLD_FAILED if first else f"in the preferred pack: {leg_failure.FOLD_FAILED}"]
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_a_closed_store_gets_no_line_of_the_fold(dep, monkeypatch, closed):
+    """닫힌 문서 저장소는 다른 줄이 알린다. 그래프만 찾은 근거 노드의 원문은 접기가 처음 읽는다."""
+    out = dep.mcp("ontology_add_node", space="concept", node_type="Concept", node_id="pump", pack_id=PACK, properties={"name": "zz-near 펌프"})
+    assert "error" not in out, out
+    for node_id in ("t1", "t2"):
+        _node(dep, node_id, {"text": "zz-far 이웃의 글"})
+        out = dep.mcp("ontology_add_edge", from_space="evidence", from_id=node_id, relation="mentions", to_space="concept", to_id="pump", pack_id=PACK)
+        assert "error" not in out, out
+    query = dep.vec.query
+    monkeypatch.setattr(dep.vec, "query", lambda **kw: [hit for hit in query(**kw) if hit["id"] == "pump"])
+    _group(_ask(dep, **VECTOR), "t1", "t2")
+    if closed:
+        monkeypatch.setattr(dep.docs, "_available", False)
+    else:
+        monkeypatch.setattr(dep.docs, "get_sources_scoped_exact", _fail)
+    ids, lines = _fold_lines(dep, **VECTOR)
+    assert set(ids) == {"pump", "t1", "t2"}
+    assert [line.split(":")[0] for line in lines] == (["lookup"] if closed else ["fold"])
 
 
 def test_an_answer_without_copies_is_the_same(dep, monkeypatch):

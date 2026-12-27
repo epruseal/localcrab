@@ -1024,8 +1024,8 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   `text` 속성이다. 그래서 원문 행으로 찾은 사본과 노드로 찾은 사본도 접힌다. 원문은 문장
   하나로 읽는다(`get_sources_scoped_exact`). 노드의 속성은 BM25와 그래프 leg의 결과에
   있고, 속성 없이 찾은 노드는 문장 하나로 읽는다(`read_nodes_scoped`). 앞세운 팩을 다시
-  찾으면 읽기도 한 번 더 한다. 읽지 못한 노드는 키가 없어 접히지 않는다. 이 읽기의 실패는
-  서버의 기록에만 남는다.
+  찾으면 읽기도 한 번 더 한다. 노드가 없으면 키도 없어 접히지 않는다. 읽기가 실패하면 접지 못한 채로
+  답하고 `warnings`에 `fold:` 줄 하나를 남긴다(#1395, 20절).
 - 원문도 `text`도 없는 노드는 속성 이름과 값으로 키를 만든다(#1325,
   `result_text.fold_key`). 주장은 `statement`에, 개념은 `description`에 본문을 적기 때문이다.
   답의 글에서 숨긴 쓰기 도구 이름과 팩 id도 `source` 값이면 키에 남는다(#1336).
@@ -1938,6 +1938,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `graph: the relations between the results could not be read` | 결과는 모두 있고, 결과끼리의 엣지만 `graph_context`에 없다(#1151) |
 | `graph: the relations of N of M results could not be read` | 결과는 모두 있고, 그 N개에 `relations`가 없다(#1151) |
 | `lookup: the node or the source row of N ids could not be read` | 결과를 꾸미려고 읽은 노드나 원문 행 가운데 N개의 id를 읽지 못했다. 결과는 있고 날짜, 출처, 원문의 위치자, `canonical`이 빠졌을 수 있다. 개정본의 줄이 센 id는 세지 않는다(#1372) |
+| `fold: the texts of some results could not be compared` | 접기에 쓸 노드나 원문 행을 읽지 못했다. 결과는 모두 있고, 같은 글이 여러 자리에 있을 수 있다. 문서 저장소가 닫힌 것은 다른 줄이 알리므로 그때는 이 줄이 없다(#1395) |
 | `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
 | `graph: the wider keyword search failed` | REST 대체 검색이 그래프를 쓰지 못했다. `keyword_fallback`에 나올 적중이 빠졌을 수 있다. |
 
