@@ -94,6 +94,20 @@ def test_rename_refreshes_search_and_audits_names(dep, entry):
     assert again["unchanged"] and again["changed"] == {} and "partial" not in again
 
 
+@one_store
+def test_repeat_compares_the_stored_form(dep, monkeypatch):
+    """저장소가 바꿔 적는 수를 같은 값으로 다시 보내면 바뀐 이름이 없다(#1065)."""
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    _add(dep)
+    monkeypatch.setattr(dep.graph, "stored_form", PGGraphStore.stored_form)
+    fields = {"set": {"big": 1e16, "zero": -0.0}}
+    assert _change(dep, "mcp", **fields)["changed"] == {"big": None, "zero": None}
+    again = _change(dep, "mcp", **fields)
+    assert again["unchanged"] and again["changed"] == {}
+    assert _change(dep, "mcp", set={"big": 1e17})["changed"] == {"big": 10**16}
+
+
 @entries
 @separate
 @pytest.mark.parametrize("store,method", [("docs", "upsert_node_doc"), ("vec", "upsert_texts")])

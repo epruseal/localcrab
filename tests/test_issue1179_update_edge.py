@@ -120,6 +120,23 @@ def test_only_a_json_type_changes_on_a_noncausal_edge(dep):
     assert dep.graph.get_edge("Concept", "c", "predicts", "Outcome", "o")["flag"] is True
 
 
+@one_store
+def test_repeat_compares_the_stored_form(dep, monkeypatch):
+    """저장소가 바꿔 적는 수를 같은 값으로 다시 보내면 바뀐 것이 없다(#1065)."""
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    _add(dep, **BOTH)
+    monkeypatch.setattr(dep.graph, "stored_form", PGGraphStore.stored_form)
+    fields = {"set": {"big": 1e16, "zero": -0.0}}
+    assert _change(dep, "mcp", **fields)["changed"] == {"big": None, "zero": None}
+    events = dep.docs.get_audit_log(limit=100)
+    again = _change(dep, "mcp", **fields)
+    assert again["unchanged"] and again["changed"] == {}
+    assert dep.docs.get_audit_log(limit=100) == events
+    out = _change(dep, "mcp", set={"big": 1e17})
+    assert out["changed"] == {"big": 10**16} and "unchanged" not in out
+
+
 @every_store
 def test_typed_changes_audit_only_names_and_skip_repeats(dep):
     _add(dep, n=1, note="before-value")

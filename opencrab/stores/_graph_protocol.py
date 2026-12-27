@@ -385,6 +385,11 @@ class GraphStoreExtended(Protocol):
     checks that on real instances.
     """
 
+    @staticmethod
+    def stored_form(properties: dict[str, Any]) -> dict[str, Any]:
+        """Return the properties as the store reads them back."""
+        ...
+
     def get_edges_with_endpoints(
         self, keys: Iterable[tuple[str, str, str]], *, read_only: bool = False,
     ) -> tuple[dict[tuple[str, str, str], tuple[str, str, dict[str, Any]]], dict[str, tuple[str, dict[str, Any]]]]:

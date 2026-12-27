@@ -430,7 +430,7 @@ FIFO 특성상 항상 레벨(홉) 단위로 진행되므로, 한 홉의 프론�
 |---|---|---|---|
 | 영어 | `clinical trial biomarker` | 44.81ms | 0건(코퍼스에 매치 없음 — sanity, 게이트 아님) |
 | 약어 | `MRR` | 7.07ms | 2건, 내용 타당 |
-| 모델번호 | `KURE-v1` | **2873.17ms** | 10건, 내용 타당하나 지연 큼 — 짧은 토큰(`v1` 등) trigram ILIKE 폴백 경로가 인덱스를 충분히 활용하지 못한 것으로 추정(§ pg_doc_store.py KEYWORD SEARCH 주석 참고, 후속 조사 필요) |
+| 모델번호 | `KURE-v1` | **2873.17ms** | 10건, 내용 타당하나 지연 큼 — 짧은 토큰(`v1` 등) trigram ILIKE 폴백 경로가 인덱스를 충분히 활용하지 못한 것으로 추정(이 경로는 #1113에서 없앴다) |
 
 **pack delete 정합성** (`PgVectorStore.delete`, 소형 팩 하나 삭제):
 

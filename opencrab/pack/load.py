@@ -66,11 +66,13 @@ from weakref import WeakKeyDictionary
 
 from opencrab.common.graph_identity import (
     GraphMigrationConflict,
+    GraphPropertyCorruptionError,
     GraphPropertyValidationError,
     NodeIdentityConflict,
     prepare_node,
 )
 from opencrab.common.ids import time_ordered_id
+from opencrab.common.json_walk import reject_nul
 from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
 from opencrab.grammar.manifest import SPACES, space_for_node_type
 from opencrab.grammar.validator import GrammarValidationError, validate_edge
@@ -104,6 +106,7 @@ from opencrab.pack.normalize import (
     edge_properties,
     resolve_chunk_space,
     resolve_edge,
+    resolve_node_space_type,
     row_error,
     transform_chunk_meta,
     transform_node,
@@ -3079,11 +3082,11 @@ def _print_unknown_spaces(pack_name: str, spaces: Counter) -> None:
         print(f"    [{_safe_summary_token(pack_name)}] 청크 행의 metadata.space가 공간의 이름이 아니다: {_counted(spaces)}", flush=True)
 
 
-def _node_content(space, node_type, node_id, props: dict) -> object:
+def _node_content(graph, space, node_type, node_id, props: dict) -> object:
     """같은 id의 노드 행을 견줄 값. 저장되는 노드의 지문이고, 서버가 채우는 소유자는 뺀다(#1168)."""
     given = {key: value for key, value in props.items() if key != "owner_id"}
     try:
-        return prepare_node(node_type, node_id, given, space_id=space)[3]
+        return prepare_node(node_type, node_id, graph.stored_form(given), space_id=space)[3]
     except (ValueError, RecursionError):
         return space, node_type, given  # 저장이 거부될 행이다.
 
@@ -3359,7 +3362,7 @@ def load_nodes(
     finished = _audit_load(builder._docs, principal, pack_name, "nodes")
     for row in input_rows:
         space, node_type, node_id, props = transform_node(pack_name, row)
-        if repeated := first_rows.repeats(node_id, _node_content(space, node_type, node_id, props)):
+        if repeated := first_rows.repeats(node_id, _node_content(builder._graph, space, node_type, node_id, props)):
             if repeated == "other":
                 err += 1
                 log.warning("노드 %s/%s/%s reason=duplicate_id", space, node_type, _safe_summary_token(str(node_id)))
@@ -3585,7 +3588,7 @@ class _NodeState(NamedTuple):
     doc_unreadable: bool = False
 
 
-def _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps) -> _NodeState:
+def _node_state(graph, node_type, node_id, space, props, live, doc_node_spaces, doc_fps) -> _NodeState:
     """입력 노드가 저장된 그래프 행 ``live``와 문서 행과 같은지 본다. 쓰지 않는다.
 
     증분 적재와 ``prepared_load``(#1058)가 함께 부른다. 둘이 다르게 판정하면 잠금 안에서 다시 임베딩한다.
@@ -3600,6 +3603,9 @@ def _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps
     # 그 경로가 어떤 카운터(skip/chg/err)로 떨어지는지는 이 비교
     # 단계가 정하지 않는다(설계 문서 첫 줄의 비약속 참고).
     try:
+        # 1e23은 JSONB가 돌려주는 10**23과 파이썬에서 같지 않다.
+        if form := getattr(graph, "stored_form", None):
+            props = form(props)
         cmp_node_type, cmp_props, cmp_space, _cmp_digest = prepare_node(
             node_type, node_id, props, space_id=space,
         )
@@ -3986,7 +3992,7 @@ def load_nodes_incremental(
 
     for row in input_rows:
         space, node_type, node_id, props = transform_node(pack_name, row)
-        if repeated := first_rows.repeats(node_id, _node_content(space, node_type, node_id, props)):
+        if repeated := first_rows.repeats(node_id, _node_content(graph, space, node_type, node_id, props)):
             # 뒤 행을 쓰면 적재할 때마다 첫 행과 서로를 바꾼다(#1168).
             if repeated == "other":
                 ingest_err += 1
@@ -4010,7 +4016,7 @@ def load_nodes_incremental(
 
         live = live_nodes.get(node_id)
         if live is not None:
-            state = _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps)
+            state = _node_state(graph, node_type, node_id, space, props, live, doc_node_spaces, doc_fps)
             # 이 행의 나머지 처리(doc 대사, 구 타입 스윕, 쓰기 시도)도 정규화한 공간을 쓴다.
             space = state.space
             if state.same:
@@ -4639,6 +4645,18 @@ def load_edges(
 
 
 
+def _invalid_chunk_text(row: dict, docs, vec) -> bool:
+    """임베딩 계획과 적재에서 같은 행을 뺀다."""
+    if row_error("chunk", row) == RowError.TEXT:
+        return True
+    try:
+        reject_nul("text", row["text"], docs, vec)
+        reject_nul("metadata", row.get("metadata"), docs, vec)
+    except GraphPropertyValidationError:
+        return True
+    return False
+
+
 class _ChunkRows(_FirstRows):
     """첫 행의 오류는 id마다 한 번, 내용이 다른 뒤 행은 행마다 센다."""
 
@@ -4649,9 +4667,9 @@ class _ChunkRows(_FirstRows):
     def errors(self) -> int:
         return len(self.failed) + len(self.other)
 
-    def reject_text(self, row: dict) -> bool:
+    def reject_text(self, row: dict, docs, vec) -> bool:
         """본문 오류로 같은 묶음의 다른 글까지 임베딩에 실패하지 않게 한다."""
-        if row_error("chunk", row) != RowError.TEXT:
+        if not _invalid_chunk_text(row, docs, vec):
             return False
         self.failed.add(row["id"])
         log.warning("청크 %s reason=invalid_text", _safe_summary_token(row["id"]))
@@ -4943,7 +4961,7 @@ def load_chunks(
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
             _note_chunk_target(targets, row)
-            if first_rows.reject_text(row):
+            if first_rows.reject_text(row, docs, vec):
                 continue
             b_texts.append(row["text"])
             b_ids.append(chunk_id)
@@ -5220,7 +5238,7 @@ def load_chunks_incremental(
                 continue
             _note_chunk_target(targets, row)
             bypack_ids.add(chunk_id)  # 중복 제외 후
-            if first_rows.reject_text(row):
+            if first_rows.reject_text(row, docs, vec):
                 continue
 
             change = _chunk_text_change(live, row["text"])
@@ -5470,6 +5488,73 @@ def _load_texts(inputs, builder, principal, sources) -> Iterator[list[str]]:
             log.warning("적재 임베딩 준비 중단(%s): %s", item.pack_name, type(exc).__name__)
 
 
+def _foreign_vector_ids(vec, ids: list[str], pack_name: str) -> set[str]:
+    """다른 팩의 벡터가 있는 id. 한 문장으로 읽고, SQLite도 id마다 키로 찾는다."""
+    kind, handle, table = _vec_backend(vec)
+    owners: dict[str, str] = {}
+    if kind == "sql":
+        owners = dict(handle.execute(
+            f"SELECT v.node_id, v.pack_id FROM json_each(?) wanted CROSS JOIN {table} v ON v.node_id = wanted.value",
+            (json.dumps(ids),),
+        ))
+    elif kind == "sqlalchemy":
+        with vec._pg_connection() as conn:
+            owners = vec._slot_owners(conn, ids)
+    return {key for key, owner in owners.items() if owner and owner != pack_name}
+
+
+def _node_plan_batch(builder, pack_name: str, rows: list[dict], live, incremental: bool) -> tuple[set[str], dict[str, str]]:
+    """미리 임베딩하지 않을 노드의 id와, 저장된 자기 노드의 지문을 묶음으로 읽는다(#1412).
+
+    쓰기가 거부할 노드(``node_identity_conflict``, ``node_write_conflict``)와 원문이 칸을 가진 노드를 뺀다.
+    읽지 못하면 빼지 않는다. 미리 임베딩하고 쓰기가 판정한다. 증분 적재는 ``live``에 없는 노드만 지문을 읽는다.
+    """
+    graph, docs = builder._graph, builder._docs
+    blocked: set[str] = set()
+    digests: dict[str, str] = {}
+    try:
+        spaces: dict[str, str] = {}
+        for row in rows:
+            key = row["id"]
+            if key in spaces:
+                continue
+            try:
+                key.encode("utf-8")
+                reject_nul("id", key, graph, docs, builder._vec)
+            except (UnicodeEncodeError, GraphPropertyValidationError):
+                blocked.add(key)  # 이 id를 바인딩할 수 없어도 나머지 행은 조회한다.
+                continue
+            spaces[key] = resolve_node_space_type(row.get("space", "concept"), row.get("node_type", "Concept"))[0]
+        if not spaces:
+            return blocked, digests
+        if unread := [key for key in spaces if key not in live["nodes"]]:
+            names, params = _in_names("nid", unread)
+            for key, *stored in graph._fetch_all(
+                f"SELECT node_id, node_type, space_id, properties FROM {graph._table('graph_nodes')} "
+                f"WHERE node_id IN ({names})", params,
+            ):
+                try:
+                    props, digest = graph._stored_node(key, stored)
+                except GraphPropertyCorruptionError:
+                    continue  # 손상된 한 행만 쓰기에서 다시 판정한다.
+                if props.get("pack_id") == pack_name:
+                    digests[key] = digest
+                else:
+                    blocked.add(key)  # 소유 팩이 없는 노드도 저장된 것과 달라 거부된다.
+        own = [key for key in spaces if key in digests or key in live["nodes"]]
+        new = [key for key in spaces if key not in digests and key not in live["nodes"]]
+        if own:
+            blocked |= docs.foreign_node_ids(own, pack_name, graph=False, spaces=spaces)
+        if new:  # 자기 노드를 다시 쓰면 다른 팩의 원문은 보지 않는다(#1401).
+            blocked |= docs.foreign_node_ids(new, pack_name, graph=False, sources=True, spaces=spaces)
+        if not incremental:
+            blocked |= _current_source_ids(docs, spaces, pack_name)
+        blocked |= _foreign_vector_ids(builder._vec, list(spaces), pack_name)
+    except Exception:  # noqa: BLE001
+        pass
+    return blocked, digests
+
+
 def _pack_texts(item, builder, principal, upcoming, checked) -> Iterator[list[str]]:
     graph, docs, vec = builder._graph, builder._docs, builder._vec
     pack_name = item.pack_name
@@ -5485,19 +5570,19 @@ def _pack_texts(item, builder, principal, upcoming, checked) -> Iterator[list[st
 
     written: set = set()
 
-    def node_text(row) -> str:
+    def node_text(row, blocked, digests) -> str:
         """이 행을 적재할 때 임베딩할 글. 임베딩하지 않으면 빈 글이다."""
         space, node_type, node_id, props = transform_node(pack_name, row)
         if node_id in written:
             return ""  # 적재기는 id마다 첫 행만 쓴다(#1168).
         written.add(node_id)
-        if _can_defer_node(row, upcoming, vec_set):
+        if node_id in blocked or _can_defer_node(row, upcoming, vec_set):
             return ""
         stored = live["nodes"].get(node_id)
         if item.incremental:
             if stored is not None:
                 state = _node_state(
-                    node_type, node_id, space, props, stored, live["doc_node_spaces"], doc_fps)
+                    graph, node_type, node_id, space, props, stored, live["doc_node_spaces"], doc_fps)
                 space = state.space
                 if (state.same and not state.doc_missing and not state.doc_stale
                         and not _vector_lost(vec_set, node_id)):
@@ -5506,21 +5591,25 @@ def _pack_texts(item, builder, principal, upcoming, checked) -> Iterator[list[st
         text = _node_with_zero_degree(lambda given: planned_node(
             graph, principal, pack_name,
             {"space": space, "node_type": node_type, "node_id": node_id, "properties": given},
-            origin="server", replaces=stored is not None, docs=None if of_chunk else docs)[0], props)
+            origin="server", replaces=True, docs=docs, vector=vec, check_vector_hold=False,
+            stored_digest=digests.get(node_id))[0], props)
         if of_chunk:
             changed[node_id] = text
             return ""
         return text
 
     file_nodes: set[str] = set()
-    for row in _checked_rows(item.nodes_file, "node", checked) if item.nodes_file is not None else ():
-        file_nodes.add(row.get("id"))
-        try:
-            text = node_text(row)
-        except Exception:  # noqa: BLE001 -- 적재기가 건너뛰거나 오류로 셀 행이다.
-            continue
-        if text:
-            yield [text]
+    rows = _checked_rows(item.nodes_file, "node", checked) if item.nodes_file is not None else iter(())
+    while group := list(islice(rows, CHUNK_BATCH)):
+        file_nodes.update(row["id"] for row in group)
+        blocked, digests = _node_plan_batch(builder, pack_name, group, live, item.incremental)
+        for row in group:
+            try:
+                text = node_text(row, blocked, digests)
+            except Exception:  # noqa: BLE001 -- 적재기가 건너뛰거나 오류로 셀 행이다.
+                continue
+            if text:
+                yield [text]
 
     if item.chunks_file is None:
         return
@@ -5534,7 +5623,7 @@ def _pack_texts(item, builder, principal, upcoming, checked) -> Iterator[list[st
         if chunk_id in seen or is_reserved_id(chunk_id):
             continue
         seen.add(chunk_id)
-        if row_error("chunk", row) == RowError.TEXT:
+        if _invalid_chunk_text(row, docs, vec):
             continue
         if _chunk_text_change(live["chunks"].get(chunk_id), row["text"]) or _vector_lost(vec_set, chunk_id):
             texts.append(row["text"])
@@ -5548,8 +5637,15 @@ def _pack_texts(item, builder, principal, upcoming, checked) -> Iterator[list[st
         node_id in live["nodes"] and (
             node_id in file_nodes or _is_anchor_node(node_id, live["nodes"][node_id][2])))]
     for batch in _batched(dropped, CHUNK_BATCH):
-        yield [changed.get(node_id) or _stored_node_text(node_id, live["nodes"][node_id][0], live["nodes"][node_id][2])
-               for node_id in batch]
+        # 마감은 문서가 아니라 벡터만 쓴다. 벡터를 읽지 못해도 글은 준비한다.
+        try:
+            foreign = _foreign_vector_ids(vec, batch, pack_name)
+        except Exception:  # noqa: BLE001
+            foreign = set()
+        texts = [changed.get(node_id) or _stored_node_text(node_id, live["nodes"][node_id][0], live["nodes"][node_id][2])
+                 for node_id in batch if node_id not in foreign]
+        if texts:
+            yield texts
 
 
 def _stored_node_text(node_id: str, node_type: str, props: Mapping) -> str:

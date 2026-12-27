@@ -1044,7 +1044,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
             # comes before them. A later file must not reach a pack made again in that time.
             _require_same_pack(started, builder, principal, target_pack_id)
             plan = partial(
-                plan_source, docs=docs, vector=vector, sql=stores.sql, principal=principal, pack_id=target_pack_id,
+                plan_source, graph=graph, docs=docs, vector=vector, sql=stores.sql, principal=principal, pack_id=target_pack_id,
                 text=text, source_id=source_id, metadata=meta, anchor_builder=builder,
             )
             with principal_scope(principal), prepared_write("cli: ingest", plan, write_lock):

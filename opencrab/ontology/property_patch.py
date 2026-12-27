@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from opencrab.common.graph_identity import GraphPropertyValidationError, canonical_json_bytes
@@ -51,10 +52,15 @@ def check_patch(values: dict[str, Any], remove: list[str], reserved: set[str]) -
 
 def apply_patch(
     kind: str, item: dict[str, Any], stored: dict[str, Any], values: dict[str, Any], remove: list[str],
+    stored_form: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return the new properties and the previous value of each change. A new name has no previous value."""
+    """Return the new properties and the previous value of each change. A new name has no previous value.
+
+    ``stored_form`` is the method of the graph store. The stored values are already in that form.
+    """
     if problem := item_problem(kind, {**item, "properties": values}):
         raise ValueError(problem)
+    values = stored_form(values)
     updated = stored | values
     changed = {
         name: stored.get(name) for name, value in values.items()

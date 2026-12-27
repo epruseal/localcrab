@@ -49,7 +49,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -194,6 +194,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             raise
 
     def close(self) -> None:
+        if self._read_connection is not None:
+            return  # BM25와 FTS 연결은 원래 저장소가 닫는다.
         # #667: ``close`` also runs from inside ``_init_db`` (bootstrap lock timeout), before
         # the token source exists.
         token = getattr(self, "_bm25_token", None)
@@ -898,13 +900,15 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         except Exception as exc:
             self._reject_derived(identity, exc)
 
-    def foreign_node_ids(self, ids: list[str], pack_id: str, *, graph: bool, sources: bool = False) -> set[str]:
+    def foreign_node_ids(
+        self, ids: list[str], pack_id: str, *, graph: bool, sources: bool = False, spaces: Mapping[str, str] | None = None,
+    ) -> set[str]:
         if self._private_db:
-            return super().foreign_node_ids(ids, pack_id, graph=False, sources=sources)
+            return super().foreign_node_ids(ids, pack_id, graph=False, sources=sources, spaces=spaces)
         if self._shared is not None or not graph:
-            return super().foreign_node_ids(ids, pack_id, graph=graph, sources=sources)
+            return super().foreign_node_ids(ids, pack_id, graph=graph, sources=sources, spaces=spaces)
         # The five-file layout keeps the graph in a separate database under the write lock.
-        blocked = super().foreign_node_ids(ids, pack_id, graph=False, sources=sources)
+        blocked = super().foreign_node_ids(ids, pack_id, graph=False, sources=sources, spaces=spaces)
         path = Path(self._db_path).with_name("graph.db")
         if path.exists():
             wanted, bind = SQLITE.in_string_array("node_id", ":ids")

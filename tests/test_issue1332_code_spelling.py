@@ -5,15 +5,18 @@
 
 from __future__ import annotations
 
+import math
 import random
 import sqlite3
 from collections import Counter
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from opencrab.common.pack_anchor import CREATOR, FORK_CREATOR, FORK_SOURCE
-from opencrab.ontology import bm25
+from opencrab.ontology import bm25, code_spell
+from opencrab.ontology import query as query_module
 from opencrab.ontology.code_spell import as_asked, codes, split_names
 from opencrab.ontology.reranker import _cross_scores
 from opencrab.ontology.text_cues import (
@@ -323,3 +326,68 @@ def test_a_question_without_a_code_reads_nothing_more(make, monkeypatch, questio
     assert hq._fts_search(question, None, 5, pack_ids=["a"]) is not None
     monkeypatch.setattr(hq, "_node_index_store", lambda: None)
     _nodes(hq, question)
+
+
+# ───────────────────── 유사도의 몫 (#1338) ─────────────────────
+
+
+@pytest.fixture(params=[True, False], ids=["split-is-sure", "split-is-not-sure"])
+def split_is_sure(request, monkeypatch):
+    monkeypatch.setattr(code_spell, "SPLIT_IS_SURE", request.param)
+    codes.cache_clear()
+    yield request.param
+    monkeypatch.undo()
+    codes.cache_clear()
+
+
+def _weighed(hq: Any, question: str) -> tuple[float, float, list[tuple[str | None, float]]]:
+    """잰 덮은 정도, 섞을 때 쓴 덮은 정도, 답을 준다. 드문 식별자의 예외가 걸리면 둘째가 1이다."""
+    with patch.object(query_module, "mix_similarity", wraps=query_module.mix_similarity) as mix:
+        outcome = _ask(hq, question)
+    items, _similarity, cover = mix.call_args.args
+    return items.cover, cover, [(r.node_id, r.score) for r in outcome.results]
+
+
+@pytest.mark.parametrize("where", ["node", "source"])
+@pytest.mark.parametrize("question", ["What does KT4417 mean?", "What does KT-4417 mean?", "What does KT 4417 mean?", "what does kt_4417 mean?"])
+def test_the_form_in_a_text_does_not_change_the_share_of_the_similarity(make, monkeypatch, split_is_sure, question, where):  # noqa: F811
+    """글이 코드를 어느 꼴로 적었든 덮은 정도, 드문 식별자의 예외, 차례와 점수가 질문의 꼴로 적은 글과 같다."""
+    monkeypatch.setattr(sure_tests, "_embed", lambda texts: [[c, math.sqrt(1 - c * c)] for c in (
+        0.1 if "장력" in text else 0.7 if "사료" in text else 1.0 for text in texts)])
+    asked = codes(question)[0].asked
+    for ending in (" 표시는", "은"):
+        answers = []
+        for written in (asked, "KT4417", "KT-4417", "KT 4417", "KT_4417"):
+            right = {"right": f"{written}{ending} 이송 벨트의 장력이 풀린 것이다"}
+            answers.append(_weighed(make({**OTHER, **right}) if where == "node" else make(OTHER, {**OTHER, **right}), question))
+        assert all(answer == answers[0] for answer in answers[1:]), ending
+        cover, used, results = answers[0]
+        assert 0 < cover < 1
+        sure = "KT4417" in question or split_is_sure and "_" not in question
+        assert used == (1.0 if sure else cover)
+        if sure:
+            assert results[0][0] == "right"
+
+
+def test_a_code_has_the_words_that_the_question_writes(split_is_sure):
+    """덮은 정도에서 나눠 적은 코드는 두 낱말, 붙여 적은 코드는 한 낱말이다."""
+    covers = {question: {_cross_scores(question, {"only": text}, (0, {})).cover for text in ("KT4417", "KT-4417", "KT 4417", "KT_4417")}
+              for question in ("KT4417 error", "KT-4417 error", "KT 4417 error", "KT_4417 error")}
+    assert {question: [round(c, 3) for c in found] for question, found in covers.items()} == {
+        "KT4417 error": [0.5], "KT-4417 error": [0.667], "KT 4417 error": [0.667], "KT_4417 error": [0.5]}
+
+
+@pytest.mark.parametrize("memory", [False, True])
+@pytest.mark.parametrize(("asked", "other"), [("KT4417", "KT-4417"), ("KT-4417", "KT4417")])
+def test_a_code_that_too_many_documents_write_in_another_form_is_not_rare(make, monkeypatch, asked, other, memory):  # noqa: F811
+    """다른 꼴의 글이 상한을 넘어 읽지 않아도, 질문의 꼴로 적은 글 하나가 드문 식별자의 몫을 받지 않는다."""
+    monkeypatch.setattr(bm25, "MOST_RESPELLED", 11)
+    many = {f"many{i:02d}": f"{other} 점검 일지 {i}" for i in range(12)}
+    hq = make({**OTHER, **many, "one": f"{asked} 표시", "rare": "ZX90R 표시"}, memory=memory)
+    hits = _nodes(hq, f"{asked} 표시")
+    assert hits.common_names == {"kt4417"} and not any(SURE_NAMES in h or RARE_NAME in h for h in hits) and "one" in {h["node_id"] for h in hits}
+    cover, used, _ = _weighed(hq, f"What does {asked} mean?")
+    assert used == cover < 1
+    both = _nodes(hq, f"{asked} ZX90R")
+    assert both.common_names == set() and not any(SURE_NAMES in h for h in both), "어느 코드의 글이 많은지 모른다"
+    assert _nodes(hq, "ZX90R")[0][SURE_NAMES] == ("zx90r",)

@@ -577,7 +577,7 @@ class TestPgVectorStoreDirect:
 
 
 # ---------------------------------------------------------------------------
-# PgDocStore — Korean-text keyword_search (tsvector + pg_trgm fallback)
+# PgDocStore: keyword_search of Korean text
 # ---------------------------------------------------------------------------
 
 
@@ -601,22 +601,19 @@ class TestPgDocKoreanKeywordSearch:
         store = PgDocStore(pg_engine, schema=schema)
         try:
             store.upsert_source("kr1", "인공지능 연구", {"node_id": "d1", "pack_id": "p"})
-            store._kw_ok = False  # simulate pg_trgm/index unavailable
+            store._kw_ok = False  # simulate an index that is not available
             assert store.keyword_search("인공지능", pack_ids=["p"], limit=10) == []
         finally:
             store.close()
             _drop_schema(pg_engine, schema)
 
-    def test_edge_short_korean_token_forces_trigram_fallback(self, pg_engine) -> None:
-        """A token under 3 chars ('AI') cannot match a whole tsvector lexeme,
-        forcing the ILIKE + pg_trgm similarity() leg — same contract as the
-        ASCII short-token case in test_pg_graph_doc_parity.py, exercised here
-        with a Korean corpus to confirm the fallback isn't ASCII-only."""
+    def test_edge_short_token_matches_the_whole_word(self, pg_engine) -> None:
+        """A token under 3 chars ("AI") follows the same rule as a longer one (#1113)."""
         schema = f"t{uuid.uuid4().hex[:12]}_krs"
         store = PgDocStore(pg_engine, schema=schema)
         try:
             store.upsert_source("kr1", "AI 인공지능 연구 문서입니다", {"node_id": "d1", "pack_id": "p"})
-            store.upsert_source("kr2", "무관한 다른 내용입니다", {"node_id": "d2", "pack_id": "p"})
+            store.upsert_source("kr2", "MAIN 무관한 다른 내용입니다", {"node_id": "d2", "pack_id": "p"})
             hits = store.keyword_search("AI", pack_ids=["p"], limit=10)
             assert {h["source_id"] for h in hits} == {"kr1"}
         finally:

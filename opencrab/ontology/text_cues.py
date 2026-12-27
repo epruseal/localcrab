@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from opencrab.ontology.article_refs import index_words
@@ -220,6 +220,24 @@ def _stems(token: str) -> tuple[str, ...]:
         return ()
     shorter = {token[:-len(p)] for p in PARTICLES if token.endswith(p) and _fits(token[:-len(p)] or "가", p)}
     return (token, *sorted((s for s in shorter if re.search(r"\w[가-힣]$", s)), key=len, reverse=True))
+
+
+class Reading(NamedTuple):
+    """One stem of a ``Word`` and how the documents can show it (``readings``)."""
+
+    forms: list[str]  # ``word_forms`` of the stem.
+    shown: list[str]  # The forms that no shorter stem explains. One of them in scope chooses this reading.
+    unclear: list[str]  # The forms that are also a shorter stem with two particles ("서울에서만"). They choose nothing.
+
+
+def readings(stems: tuple[str, ...]) -> Iterator[Reading]:
+    """The readings of a word, the longest first. The last one needs no form in the documents."""
+    for i, stem in enumerate(stems):
+        shorter = {form for other in stems[i + 1:] for form in word_forms(other)}
+        stacked = {form for other in stems[i + 1:] for form in stacked_forms(other)}
+        forms = word_forms(stem)
+        own = [form for form in forms if form not in shorter]  # The word as written is in ``shorter``.
+        yield Reading(forms, [form for form in own if form not in stacked], [form for form in own if form in stacked])
 
 
 def question_words(text: str) -> list[Word]:

@@ -917,14 +917,14 @@ def _search(
     idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
     # The index has no document with the other terms. ``respelled`` has the documents that they count.
     indexed = {term: value for term, value in idf.items() if term in dfs}
-    rare = rare_names(question, scope_df, forms)
+    rare = rare_names(question, scope_df, forms, too_many)
     # #1302: a row that waits for the index can hold a name that the index does not have.
     absent = None if n_seen else absent_names(question, scope_df, forms)
     if absent and too_many:
         absent -= {code.name for code in codes(question)}  # One of them has these documents.
     rare_terms = {term for terms in rare.values() for term in terms}
     sure = sure_names(question) & rare.keys()
-    common = common_names(question, scope_df, forms)
+    common = common_names(question, scope_df, forms, too_many)
     counts = n_scope, {token: scope_df.get(term, 0) for token, term in zip(tokens, q_terms)}
     member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
 

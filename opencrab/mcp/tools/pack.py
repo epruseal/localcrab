@@ -26,6 +26,7 @@ from opencrab.common.graph_identity import (
     GraphReadCapabilityUnavailable,
     NodeIdentityConflict,
 )
+from opencrab.common.json_walk import reject_nul
 from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
 from opencrab.grammar.validator import GrammarValidationError
@@ -412,6 +413,7 @@ def _content_texts(
     from opencrab.common.graph_identity import NodeIdentityConflict
     from opencrab.ontology.claim_status import ClaimStatusError
     from opencrab.pack.prepared_write import planned_node
+    from opencrab.pack.source_writer import reject_source_nul
 
     graph = ctx["graph"]
     planned: dict[str, str | None] = {}  # id마다 먼저 쓸 노드의 지문
@@ -427,7 +429,7 @@ def _content_texts(
             props = dict(item.get("properties") or {})
             apply_pack_tag(props, pack_id)
             node = {**item, "properties": props}
-            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
+            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"], vector=ctx.get("vector"))
         except (GrammarValidationError, ClaimStatusError):
             refused.add(item["node_id"])
             continue
@@ -439,6 +441,8 @@ def _content_texts(
         if reason := _node_probe_conflict(ctx, node["space"], node["node_type"], node["node_id"], pack_id):
             if reason == CONFLICT_UNVERIFIABLE:
                 unsettled.add(node["node_id"])
+                if made:
+                    yield [made]
             continue
         if node["node_id"] not in planned:
             planned[node["node_id"]] = digest
@@ -447,6 +451,10 @@ def _content_texts(
             yield [made]
 
     if not (text and source_id) or is_reserved_id(source_id) or _text_errors(text, source_id, metadata):
+        return
+    try:
+        reject_source_nul(text, metadata, graph, ctx.get("docs"), ctx.get("vector"))
+    except ValueError:
         return
     if source_id in (invalid | unsettled) - planned.keys():
         return
@@ -465,7 +473,7 @@ def _content_texts(
             "properties": slot_props if slot == source_id else {**slot_props, "source_id": source_id},
         }
         try:
-            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
+            made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"], vector=ctx.get("vector"))
         except NodeIdentityConflict:
             return None
         return made if planned.get(slot, digest) == digest else None  # 같은 요청의 노드가 먼저 이 id를 쓴다.
@@ -487,7 +495,7 @@ def _content_texts(
 
     slots: list[tuple[str, dict[str, Any]]] = next_slots() if keeps_id else [(source_id, props)]
     for slot, slot_props in slots:
-        if _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id):
+        if _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id) not in (None, CONFLICT_UNVERIFIABLE):
             return
         try:
             made = made_at(slot, slot_props)
@@ -785,6 +793,7 @@ def _ingest_into_pack(
         store_write_succeeded,
     )
     from opencrab.ontology.claim_status import ClaimStatusError
+    from opencrab.pack.source_writer import reject_source_nul
 
     ctx = _get_context()
     added_nodes = 0
@@ -833,6 +842,7 @@ def _ingest_into_pack(
             continue
         item_space, item_node_type, item_node_id = item["space"], item["node_type"], item["node_id"]
         try:
+            reject_nul("properties", item.get("properties"), ctx.get("graph"), ctx.get("docs"), ctx.get("vector"))
             # Grammar validation BEFORE the probes, not just inside
             # builder.add_node afterwards: no store sees a node_type that the
             # whitelist did not accept. validate_node reads no store, so
@@ -901,6 +911,10 @@ def _ingest_into_pack(
             node_errors.append(node_conflict_message(item_node_id, exc))
             final_rejections.append(REJECT_NODE_CONFLICT)
             logger.warning("_ingest_into_pack: node identity conflict for %s", item_node_id)
+        except GraphPropertyValidationError as exc:
+            node_errors.append(f"{item_node_id}: {client_error_text('_ingest_into_pack', exc)}")
+            final_rejections.extend(_final_codes(exc))
+            refused_nodes.setdefault(item_node_id, REJECT_ITEM)
         except ClaimStatusError as exc:
             # #1090: the text is a fixed rule, and a resend gets the same answer.
             node_errors.append(f"{item_node_id}: {exc}")
@@ -926,6 +940,7 @@ def _ingest_into_pack(
         item_from_space, item_from_id, item_relation = item["from_space"], item["from_id"], item["relation"]
         item_to_space, item_to_id = item["to_space"], item["to_id"]
         try:
+            reject_nul("properties", item.get("properties"), ctx.get("graph"))
             # Same ordering rule as the node loop above: `relation` must clear
             # the whitelist before any store sees it.
             try:
@@ -1054,6 +1069,11 @@ def _ingest_into_pack(
     if text and source_id and source_id not in unsettled_ids and not is_reserved_id(source_id):
         keeps_id = refused_nodes.get(source_id) == REJECT_GRAMMAR and _id_is_free(ctx, source_id)
     text_errors = _text_errors(text, source_id, metadata or {}) if text and source_id else []
+    if not text_errors and text and source_id and (text_as_node or source_id in landed_ids):
+        try:
+            reject_source_nul(text, metadata or {}, ctx.get("graph"), ctx.get("docs"), ctx.get("vector"))
+        except ValueError as exc:
+            text_errors.append(client_error_text("_ingest_into_pack", exc))
     if text_errors:
         # #1166: the text is stored as sent or not at all.
         node_errors.append("; ".join(text_errors))
@@ -1303,9 +1323,10 @@ def _ingest_into_pack(
                 try:
                     # #662: write_source runs this check too. It reads no store, so a refusal
                     # here is final. A ValueError after it can come from the stores.
-                    validate_source_input(
+                    checked = validate_source_input(
                         meta, source_id=source_id, principal=current_principal(), pack_id=pack_id
                     )
+                    reject_source_nul(text, checked, ctx["graph"], ctx["docs"], ctx["vector"])
                     invalid_input = False
                     write_result = write_source(
                         ctx["sql"], ctx["hybrid"], ctx["docs"], ctx["vector"],
@@ -2359,7 +2380,8 @@ def _creation_plan(
 
     embeddings.expect("pack", pack_id)
     anchor = anchor_texts(
-        ctx["graph"], principal, pack_id, anchor_properties(pack_id, title, description), docs=ctx["docs"])
+        ctx["graph"], principal, pack_id, anchor_properties(pack_id, title, description),
+        docs=ctx["docs"], vector=ctx["vector"])
     groups = chain(anchor, _content_texts(ctx, principal, pack_id, **content))
     if not resumed:
         return WritePlan(ctx["vector"], groups)
@@ -3350,7 +3372,7 @@ def _plan_pack_fork(
         return None
     ctx = get_context()
     return plan_fork(
-        ctx["sql"], ctx["graph"], ctx["vector"], principal=current_principal(),
+        ctx["sql"], ctx["graph"], ctx["vector"], docs=ctx["docs"], principal=current_principal(),
         **_fork_arguments(pack_id, new_pack_id, title, description),
     )
 

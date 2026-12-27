@@ -394,3 +394,86 @@ def test_an_edge_to_a_revision_that_is_written_later_is_err_until_then(versions,
     _record(versions.env, law_item())
     assert versions.nodes(nodes, mode) == (1, 1, 0)
     assert versions.edges([edge]) == (1, 0, 0)
+
+
+def test_ingest_nul_names_the_argument(load, monkeypatch):
+    """PostgreSQL은 다시 보내지 말라고 알린다. SQLite는 같은 입력을 받는다."""
+    from unittest.mock import MagicMock
+
+    from opencrab.mcp import tools
+    from opencrab.ontology.query import HybridQuery
+
+    env = load.env
+    hybrid = HybridQuery(env.vec, env.graph, doc_store=env.docs)
+    ctx = dict(graph=env.graph, docs=env.docs, sql=env.sql, vector=env.vec, builder=env.builder,
+               hybrid=hybrid, billing=MagicMock())
+    monkeypatch.setattr(tools, "_get_context", lambda: ctx)
+    try:
+        with principal_scope(env.principal):
+            for name, as_node in [("text", False), ("title", False), ("metadata", False),
+                                  ("text", True), ("title", True), ("properties", True)]:
+                key = f"nul-{name}-{int(as_node)}"
+                args = {"text": "본문", "source_id": key, "text_as_node": as_node}
+                if name == "metadata":
+                    result = tools._ingest_into_pack(PACK, **args, metadata={"k": [{"a\x00": 1}]})
+                elif name == "properties":
+                    node = dict(node_id=key, space="resource", node_type="Document",
+                                properties={"title": "제목", "v": [{"k": "a\x00b"}]})
+                    with monkeypatch.context() as checked:
+                        if not hasattr(env, "paths"):
+                            checked.setattr(env.vec, "prepare_upsert_vectors", lambda *_: pytest.fail("거부할 노드를 임베딩했다"))
+                        result = tools.pack_ingest(PACK, nodes=[node])
+                else:
+                    args[name] = "a\x00b"
+                    result = tools.pack_ingest(PACK, **args)
+                if hasattr(env, "paths"):
+                    assert result["status"] == "ok" and "retryable" not in result, result
+                    assert env.graph.get_node_by_id(key) is not None
+                    continue
+                assert result["status"] == "partial" and result.get("retryable") is False, result
+                assert result["reject_codes"] == ["invalid_item" if as_node else "invalid_source_input"]
+                assert any(name in e and "U+0000" in e for e in result["node_errors"]), result
+                assert env.graph.get_node_by_id(key) is None
+                assert env.docs.get_source(key) is None and env.vec.get_by_id(key) is None
+                assert env.docs.get_node_doc("resource" if name == "properties" else "evidence", key) is None
+    finally:
+        hybrid.shutdown_bm25()
+
+
+@pytest.mark.parametrize("store", ["vec", "docs"])
+def test_nul_load_filters_before_planning_and_writing(five, mode, store, monkeypatch, caplog):
+    """본문이나 메타데이터가 잘못된 행만 뺀다. 메타데이터만 바뀌어도 같다."""
+    from tests.test_load_report_1168 import _chunks
+
+    env = five.env
+    old = {"id": "old", "text": "그대로"}
+    assert _chunks(five, [old], "full") == (1, 0, 0)
+    before = env.docs.get_source("old"), env.vec.get_by_id("old")
+    monkeypatch.setattr(getattr(env, store), "refuses_nul", True, raising=False)
+    embedded, embed = [], env.vec._ef
+    monkeypatch.setattr(env.vec, "_ef", lambda texts: embedded.extend(texts) or embed(texts))
+    nodes = [_node("bad", properties={"extra": "숨김\x00"})]
+    chunks = [{"id": "bad-text", "text": "본문\x00"}, {"id": "bad-title", "text": "제목 오류", "metadata": {"title": "a\x00"}},
+              dict(old, metadata={"k": [{"x\x00": 1}]}), {"id": "good", "text": "정상"}]
+    item = pack_load.LoadInput(PACK, five._file(nodes), five._file(chunks), incremental=mode == "incremental")
+    with principal_scope(env.principal):
+        assert list(pack_load._pack_texts(item, env.builder, env.principal, set(), {})) == [["정상"]]
+    assert five.nodes(nodes, mode) == (0, 1, 0)
+    assert not env.graph.get_nodes_by_id("bad") and not env.docs.get_node_docs_by_id("bad")
+    assert _chunks(five, chunks, mode) == (1, 0, 3)
+    assert caplog.text.count("reason=invalid_text") == 3
+    assert embedded == ["정상"] and before == (env.docs.get_source("old"), env.vec.get_by_id("old"))
+    for key in ("bad-text", "bad-title", "bad"):
+        assert env.docs.get_source(key) is None and env.vec.get_by_id(key) is None
+    assert env.docs.get_source("good") and env.vec.get_by_id("good")
+
+
+def test_duplicates_use_stored_numbers(five, mode, monkeypatch):
+    """같은 파일에 수의 표기만 다른 행이 있어도 충돌하지 않는다."""
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    monkeypatch.setattr(five.env.graph, "stored_form", PGGraphStore.stored_form)
+    values = [1e23, 10**23]
+    assert five.nodes([_node("a", properties={"x": x}) for x in values] + [_node("b")], mode) == (2, 0, 0)
+    edges = [dict(_edge("e", "a", "b"), properties={"x": x}) for x in values]
+    assert five.edges(edges, replace_changed=mode == "incremental") == (2, 0, 0)

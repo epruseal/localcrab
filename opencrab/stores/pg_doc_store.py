@@ -19,17 +19,16 @@ SCHEMA: three tables mirror LocalSQLDocStore 1:1 — TEXT JSON columns become
 JSONB, TEXT timestamp columns become TIMESTAMPTZ. DDL is rendered from the
 shared ``DOC_STORE_SCHEMA`` spec via ``POSTGRES.render_ddl(...)``.
 
-KEYWORD SEARCH: LocalSQLDocStore uses SQLite FTS5 + bm25(). PG has no FTS5,
-so keyword_search here uses:
-  - to_tsvector('simple', text) + plainto_tsquery('simple', :q) + ts_rank
-    for the primary full-text leg (GIN index on to_tsvector('simple', text)).
-  - a trigram ILIKE fallback (pg_trgm's similarity() + a GIN
-    (text gin_trgm_ops) index) when the query contains any short token
-    (< 3 chars), since to_tsquery only matches whole normalised lexemes and
-    can't do substring/short-token matching the way FTS5's tokenizer can.
-Score direction: "higher is better" in both branches (ts_rank / similarity
-are already higher-is-better, unlike SQLite's bm25() which is
-lower-is-better and gets sign-flipped in LocalSQLDocStore.keyword_search).
+KEYWORD SEARCH (#1113, #559): PG has no FTS5, so keyword_search uses the GIN
+index on ``to_tsvector('simple', text)``. The words of the question and their
+forms are those of the SQLite search (``text_cues.question_words``). One word
+is enough to find a source. The order is the sum of the weights of the words
+in the source, then ``ts_rank``. A rare word weighs more, so a source with
+every word comes first. ``score`` is higher for a better source, but its
+scale is not the scale of the SQLite score.
+
+The pg_trgm extension and the index ``idx_doc_sources_trgm`` have no reader
+since #1113. They stay, because removing them is a migration.
 
 LIFECYCLE NOTE: close() disposes the engine only when this store created it
 from a DSN string. When an external SQLAlchemy Engine is injected, the
@@ -41,19 +40,76 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import Any
 
 from opencrab.observability.db_errors import safe_error_text
-from opencrab.ontology.text_cues import without_particles, words_and_names
+from opencrab.ontology.text_cues import Word, question_words, readings
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._pg_data_dir import pack_write
+from opencrab.stores._source_fts_sqlite import index_text
 from opencrab.stores._source_integrity import complete_integrity, unknown_integrity
 from opencrab.stores._sql_dialect import POSTGRES
 from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA, _SqlDocStoreBase
 
 logger = logging.getLogger(__name__)
+
+# ``ts_rank`` reads the whole text of a row, so only this many rows get it: the most weight, then the shortest text.
+RANKED_ROWS = 100
+# The parser takes a part between spaces as it is. A quote or a backslash ends the quoted text of ``to_tsquery``.
+_PART_RE = re.compile(r"[^\s'\\\x00\ud800-\udfff]+")
+_JOINED_HANGUL_RE = re.compile(r"(?<=[A-Za-z0-9])[\uac00-\ud7a3]+$")
+# PostgreSQL limits the size of one query. A longer word gets no forms, and a word gets this many letters of joined names.
+_LONG = 200
+
+
+def _any_of(forms: Iterable[str]) -> str:
+    """A ``to_tsquery`` text that matches each of ``forms``. ``_PART_RE`` lets no quote or backslash in."""
+    return " | ".join(f"'{form}'" for form in dict.fromkeys(forms))
+
+
+def _search_words(query: str) -> list[list[tuple[str | None, str]]]:
+    """The readings of each different word of ``question_words``, the longest first.
+
+    A reading is the ``to_tsquery`` text that shows it and the one that finds its documents.
+    The last reading needs nothing to show it.
+    """
+    whole: dict[Word, list[str]] = {}  # Each word, with the parts of the question that it is in, as written.
+    for part in _PART_RE.findall(query):
+        words = question_words(index_text(part))
+        if not words:
+            continue
+        # The parser keeps "TCP/UDP", "/usr/bin" and "-12.5" as one token. It cuts the Hangul after them.
+        names = [part] if part != words[0].token else []
+        if len(words) > 1:
+            names.append(_JOINED_HANGUL_RE.sub("", re.sub(r"\W+$", "", part)))
+        if part[0] in ".~":
+            names += [" " + name for name in names]  # The parser drops this sign after a space ("see ./run.sh").
+        for word in words:
+            whole.setdefault(word, [])
+        if sum(map(len, names)) + max(sum(map(len, whole[word])) for word in words) > _LONG:
+            whole.setdefault(Word(part, ()), []).extend(names)
+        else:
+            for word in words:
+                whole[word] += names
+    found: list[list[tuple[str | None, str]]] = []
+    for (token, stems), names in whole.items():
+        if len(token) > _LONG:
+            stems = ()
+        elif stems and stems[-1].endswith("_"):
+            token, stems = stems[-1], ()  # The parser drops the "_", as FTS5 does.
+        written = [token, *stems[:1], *names]
+        if token.isdecimal():
+            written.append("-" + token)  # "ABC-1234" is "abc" and the number "-1234" for the parser.
+        unclear: list[str] = []
+        choices: list[tuple[str | None, str]] = []
+        for reading in readings(stems):
+            choices.append((_any_of(reading.shown), _any_of((*written, *reading.forms, *unclear))))
+            unclear += reading.unclear
+        found.append([*choices[:-1], (None, choices[-1][1] if choices else _any_of(written))])
+    return found
 
 
 class PgDocStore(_SqlDocStoreBase):
@@ -298,8 +354,8 @@ class PgDocStore(_SqlDocStoreBase):
                 pass
 
     # ------------------------------------------------------------------
-    # Keyword search — PG-specific (tsvector/ts_rank + pg_trgm ILIKE
-    # fallback); not provided by _SqlDocStoreBase, see its class docstring.
+    # Keyword search: PG-specific (tsvector/ts_rank); not provided by
+    # _SqlDocStoreBase, see its class docstring.
     # ------------------------------------------------------------------
 
     def keyword_search(
@@ -317,22 +373,17 @@ class PgDocStore(_SqlDocStoreBase):
 
         VERSIONS (#882, #810 6.4): ``version`` is the call's ``VersionScope``
         or None. With it the space condition is the scope's source row
-        condition on the outer row id ``d.source_id``, in BOTH query branches
-        ahead of ``LIMIT``. The query then runs in the scope's read snapshot,
-        after the record line check.
+        condition on the outer row id ``d.source_id``, ahead of ``LIMIT``. The
+        query then runs in the scope's read snapshot, after the record line
+        check.
 
-        PACK FILTER (issue #147 §3.6, rewritten from a Python post-filter to
-        SQL -- mirrors ``LocalSQLDocStore.keyword_search``'s identical
-        rewrite; see its docstring for the full rationale). The OLD
-        implementation lazily imported ``matches_pack_filter``, applied it
-        AFTER an ``overfetch = max(1, limit) * 5`` rows, and fell back to
-        "no filter" on import failure. Both are gone: the predicate is now
-        ``json_truthy_text(metadata,'pack_id') = ANY(CAST(:packs AS
-        text[]))`` (via ``self._dialect.in_string_array``), pushed into the
-        SAME WHERE clause as ``spaces``, in BOTH query branches below
-        (short-token ILIKE and tsvector), ahead of ``LIMIT`` -- so the ``*
-        5`` overfetch is also gone; every row that reaches ``LIMIT`` already
-        matched every filter.
+        PACK FILTER (issue #147 §3.6): the predicate is
+        ``json_truthy_text(metadata,'pack_id') = ANY(CAST(:packs AS text[]))``
+        (via ``self._dialect.in_string_array``). It is in the search of the
+        rows and in the choice of a reading, so a source of another pack
+        changes neither the answer nor its order. The weights count all the
+        sources of ``pack_ids``. ``spaces`` and ``version`` only take sources
+        out of the answer (#810 H-04).
 
         ``pack_ids`` has NO DEFAULT -- empty ``pack_ids`` returns ``[]``
         WITHOUT querying. ``limit <= 0`` (issue #139, same contract as
@@ -375,75 +426,81 @@ class PgDocStore(_SqlDocStoreBase):
         if not pack_ids or limit <= 0:
             return []
 
-        toks = re.findall(r"\w+", query or "", flags=re.UNICODE)
-        if not toks:
+        words = _search_words(query or "")
+        if not words:
             return []
-
-        # #1062: a name with a particle ("ZX90R에서") also matches as the name alone. The branch and the
-        # rank follow the question without the particle.
-        toks += [name for _token, name in words_and_names(query) if name]
-        bare = without_particles(query)
-        short_token = any(len(t) < 3 for t in toks)
         table = self._table("doc_sources")
 
-        space_where = ""
+        # The rows that the call may give. The weights count all the rows of the packs, so this condition
+        # only takes rows out of the answer (#810 H-04).
+        accepted = "true"
         space_params: dict[str, Any] = {}
         meta_space = None
         if spaces:
             placeholders = ", ".join(f":sp{i}" for i in range(len(spaces)))
             meta_space = f"d.metadata->>'space' IN ({placeholders})"
-            space_where = f" AND {meta_space}"
+            accepted = meta_space
             space_params = {f"sp{i}": s for i, s in enumerate(spaces)}
         if version is not None:
-            space_where = f" AND {version.source_sql('d.source_id', meta_space, spaces)}"
+            accepted = version.source_sql("d.source_id", meta_space, spaces)
 
         pack_expr = self._dialect.json_truthy_text("d.metadata", "pack_id")
         pack_frag, transform = self._dialect.in_string_array(pack_expr, ":packs")
         pack_params = {"packs": transform(sorted(set(pack_ids)))}
 
+        asked = [(w, i, *reading) for w, choices in enumerate(words) for i, reading in enumerate(choices)]
         snapshot = version.pg_snapshot() if version is not None else self._conn()
         with snapshot as conn:
-            if short_token:
-                conditions = " OR ".join(f"d.text ILIKE :t{i}" for i in range(len(toks)))
-                params: dict[str, Any] = {
-                    f"t{i}": f"%{t}%" for i, t in enumerate(toks)
-                }
-                params.update({"qraw": bare, "lim": limit, **space_params, **pack_params})
-                rows = conn.execute(
-                    self._text(
-                        f"""
-                        SELECT d.source_id, d.text, d.metadata, similarity(d.text, :qraw) AS rank
-                        FROM {table} d
-                        WHERE ({conditions}){space_where} AND {pack_frag}
-                        ORDER BY rank DESC
+            # One statement, so the reading of a word and its rows come from the same state of the table.
+            rows = conn.execute(
+                self._text(
+                    f"""
+                    WITH word AS MATERIALIZED (
+                        SELECT DISTINCT ON (w) w, to_tsquery('simple', forms) AS query
+                        FROM unnest(CAST(:w AS int[]), CAST(:i AS int[]), CAST(:shown AS text[]), CAST(:forms AS text[]))
+                             AS asked(w, i, shown, forms)
+                        WHERE shown IS NULL OR EXISTS (
+                            SELECT 1 FROM {table} d
+                            WHERE to_tsvector('simple', d.text) @@ to_tsquery('simple', asked.shown) AND {pack_frag}
+                        )
+                        ORDER BY w, i
+                    ), hit AS MATERIALIZED (
+                        SELECT word.w, d.source_id, octet_length(d.text) AS size, ({accepted}) AS accepted
+                        FROM word JOIN {table} d ON to_tsvector('simple', d.text) @@ word.query
+                        WHERE {pack_frag}
+                    ), weight AS (
+                        SELECT w, ln(1 + (SELECT count(*) FROM (SELECT 1 FROM hit GROUP BY source_id) AS s)::float8 / count(*)) AS weight
+                        FROM hit GROUP BY w
+                    ), found AS MATERIALIZED (
+                        SELECT hit.source_id, round(sum(weight.weight)::numeric, 4)::float8 AS weight,
+                               min(hit.size) AS size, bool_or(hit.accepted) AS accepted
+                        FROM hit JOIN weight USING (w)
+                        GROUP BY hit.source_id
+                    ), ranked AS MATERIALIZED (
+                        SELECT best.*, (SELECT sum(ts_rank(body.words, word.query, 1)) FROM word)::float8 AS rank
+                        FROM (
+                            SELECT * FROM found ORDER BY weight DESC, size, source_id COLLATE "C" LIMIT {RANKED_ROWS}
+                        ) AS best
+                        JOIN {table} d ON d.source_id = best.source_id
+                        CROSS JOIN LATERAL (SELECT to_tsvector('simple', d.text) AS words OFFSET 0) AS body
+                    ), answer AS MATERIALIZED (
+                        SELECT * FROM (
+                            SELECT * FROM ranked
+                            UNION ALL
+                            SELECT *, 0 FROM found WHERE source_id NOT IN (SELECT source_id FROM ranked)
+                        ) AS a
+                        WHERE accepted
+                        ORDER BY weight DESC, rank DESC, size, source_id COLLATE "C"
                         LIMIT :lim
-                        """
-                    ),
-                    params,
-                ).fetchall()
-            else:
-                # plainto_tsquery needs every word, so the two forms of the question are alternatives.
-                # Each one ranks alone: ts_rank of an OR query ignores the distance of the words.
-                tsquery = "plainto_tsquery('simple', :q)"
-                ts_rank = f"ts_rank(to_tsvector('simple', d.text), {tsquery})"
-                bare_params: dict[str, Any] = {}
-                if bare != query:
-                    ts_rank = f"GREATEST({ts_rank}, {ts_rank.replace(':q', ':bare')})"
-                    tsquery = f"({tsquery} || plainto_tsquery('simple', :bare))"
-                    bare_params["bare"] = bare
-                rows = conn.execute(
-                    self._text(
-                        f"""
-                        SELECT d.source_id, d.text, d.metadata,
-                               {ts_rank} AS rank
-                        FROM {table} d
-                        WHERE to_tsvector('simple', d.text) @@ {tsquery}{space_where} AND {pack_frag}
-                        ORDER BY rank DESC
-                        LIMIT :lim
-                        """
-                    ),
-                    {"q": query, **bare_params, "lim": limit, **space_params, **pack_params},
-                ).fetchall()
+                    )
+                    SELECT d.source_id, d.text, d.metadata, answer.weight + 0.0001 * answer.rank / (1 + answer.rank) AS score
+                    FROM answer JOIN {table} d ON d.source_id = answer.source_id
+                    ORDER BY answer.weight DESC, answer.rank DESC, answer.size, d.source_id COLLATE "C"
+                    """
+                ),
+                {**{name: [row[at] for row in asked] for at, name in enumerate(("w", "i", "shown", "forms"))},
+                 "lim": limit, **space_params, **pack_params},
+            ).fetchall()
 
         out: list[dict[str, Any]] = []
         for source_id, text, meta_raw, rank in rows:
