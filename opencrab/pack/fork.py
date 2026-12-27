@@ -481,6 +481,9 @@ def _h4_verify(
 
     if written_vectors:
         for row in vector.export_pack_vectors(dst):
+            if row.get("property_decode_error"):
+                hits.append("unreadable vector metadata")
+                continue
             metadata = row.get("metadata") or {}
             hits.extend(_h4_scan(metadata, mapping_keys, src_pack_id, check_pack_id=True))
 

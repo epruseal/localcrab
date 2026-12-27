@@ -594,3 +594,20 @@ class TestNodeVecAccessGatedByPrincipal:
         finally:
             graph.close()
             docs.close()
+
+
+def test_unreadable_node_vector_is_unconfirmed(live, tmp_path, pack_sql):
+    """메타데이터를 읽지 못한 행은 소유를 알 수 없다. 조회 실패로 세고 덮어쓰지 않는다(#759)."""
+    builder, graph, docs = live
+    builder._vec = vec = _UnenumerableVecWithLookup()
+    f = _write_jsonl(tmp_path / "n.jsonl", [_node(id="n1")])
+    id_map: dict = {}
+    assert pack_load.load_nodes("pack-1", f, builder, id_map) == (1, 0, 0)
+    state = pack_load.live_pack_state("pack-1", graph, docs, vec)
+    vec.rows["n1"] = corrupt = {"metadata": {}, "property_decode_error": True}
+    vec.calls.clear()
+    new, changed, same, skip, err, _ids, unconfirmed = pack_load.load_nodes_incremental(
+        "pack-1", f, builder, id_map, state["nodes"], graph, docs,
+        state["doc_node_spaces"], vec=vec, recover_vectors=True, sql=pack_sql)
+    assert (new, changed, same, skip, err, unconfirmed) == (0, 0, 1, 0, 0, 1)
+    assert vec.rows["n1"] is corrupt and vec.calls == []

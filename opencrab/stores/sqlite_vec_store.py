@@ -1794,7 +1794,6 @@ class SqliteVecStore(_SqliteConnMixin):
             return True
         if cache.meta_column is None or not self._ann_space_lock.acquire(blocking=limit is None):
             return False
-        corrupt: list[str] = []
         try:
             unknown = rows[cache.spaces[rows] == _SPACE_UNKNOWN][:limit]
             for start in range(0, len(unknown), _ANN_BLOCK_MAX):
@@ -1805,13 +1804,11 @@ class SqliteVecStore(_SqliteConnMixin):
                     " WHERE a.rowid IN (SELECT value FROM json_each(?))",
                     (json.dumps(rowids),),
                 ).fetchall())
-                codes = []
-                for row, rowid in zip(block, rowids):
-                    space = spaces.get(rowid)
-                    if space == b"":
-                        corrupt.append(cache.ids[row])
-                    codes.append(_SPACE_READ if _is_revision(cache.ids[row]) else _SPACE_CODES.get(space, _SPACE_READ))
-                cache.spaces[block] = codes
+                cache.spaces[block] = [
+                    _SPACE_READ if _is_revision(cache.ids[row])
+                    else _SPACE_CODES.get(spaces.get(rowid), _SPACE_READ)
+                    for row, rowid in zip(block, rowids)
+                ]
         except sqlite3.Error as exc:
             logger.warning(
                 "the spaces of the vector rows were not read, the metadata of each row decides: "
@@ -1821,7 +1818,6 @@ class SqliteVecStore(_SqliteConnMixin):
             return False
         finally:
             self._ann_space_lock.release()
-        _report_corrupt_ids(corrupt)
         return bool(cache.spaces[rows].all())
 
     @staticmethod
@@ -3205,11 +3201,10 @@ def _space_sql(column: str) -> str:
     """SQL of the space in the metadata JSON ``column``, or NULL when each row must be read (#1307).
 
     Python keeps the last one of two equal keys and SQLite the first one. So two of them give NULL,
-    also when one has an escape. An empty BLOB marks corrupt metadata. JSON cannot produce a BLOB.
+    also when one has an escape.
     """
-    return (f"CASE WHEN json_valid({column}) THEN"
-            f" (SELECT CASE WHEN count(*) = 1 THEN max(value) WHEN json_type({column}) != 'object' THEN x'' END"
-            f" FROM json_each({column}) WHERE key = 'space') ELSE x'' END")
+    return (f"(SELECT CASE count(*) WHEN 1 THEN max(value) END FROM"
+            f" json_each(CASE WHEN json_valid({column}) THEN {column} END) WHERE key = 'space')")
 
 
 def _is_revision(row_id: Any) -> bool:

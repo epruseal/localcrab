@@ -4079,3 +4079,21 @@ def test_fork_counts_corrupt_vector_as_invalid(stack):
     assert result["status"] == "ok", result
     assert result["skipped"]["vector_invalid"] == 1
     assert result["copied"]["vectors"] == 9
+
+
+def test_fork_fails_when_a_copied_vector_is_unreadable(stack, monkeypatch):
+    """방금 쓴 사본의 메타데이터를 읽지 못하면 옛 id가 남았는지 확인할 수 없다. 포크를 확정하지 않는다(#759)."""
+    src = _seed_pack(stack, ALICE, "sample", node_count=2, with_edge=False, with_source=False)
+    vector = stack["vector"]
+    real = vector.import_vectors
+
+    def import_and_break(records, **options):
+        landed = real(records, **options)
+        with vector._tx() as conn:
+            conn.execute(f"UPDATE {vector._table} SET metadata='broken' WHERE node_id=?", (records[0]["id"],))
+        return landed
+
+    monkeypatch.setattr(vector, "import_vectors", import_and_break)
+    result = _fork(stack, principal=ALICE, src_pack_id=src)
+    assert result["status"] == "partial", result
+    assert "unreadable vector metadata" in str(result)

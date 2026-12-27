@@ -601,7 +601,6 @@ def test_corrupt_nearest_keeps_scoped_order(opened, monkeypatch, caplog, mode, r
         conn.execute(f"UPDATE {store._table} SET metadata=? WHERE node_id='bad'", (raw,))
     assert store.warm()
     warning = "cannot read vector metadata: code=vector_metadata_corrupt rows=1"
-    assert caplog.messages.count(warning) == 1
     cache = store._get_ann_cache()
     assert cache.spaces[list(cache.ids).index("bad")] == _SPACE_READ
     assert _ids(store.query("Q", 2, {"pack_id": "P0"})) == ["second", "third"]
@@ -612,7 +611,7 @@ def test_corrupt_nearest_keeps_scoped_order(opened, monkeypatch, caplog, mode, r
     where = _build_where(spaces=["resource"], pack_ids=packs)
     assert _ids(store.query("Q", 3, where)) == ["first", "third", "last"]
     assert len(refine) == 2
-    assert caplog.messages.count(warning) == 4
+    assert caplog.messages.count(warning) == 3
     assert _metadata_space(raw) is None
     assert "code=ann_scope_candidates_failed" not in caplog.text
     assert "code=exact_filter_fallback_failed" not in caplog.text
@@ -674,15 +673,17 @@ def test_corrupt_metadata_warning_counts_rows_once(opened, monkeypatch, caplog, 
 
 
 def test_uncertain_spaces_do_not_warn_about_corruption(opened, caplog):
-    """공간 키가 없거나 둘인 객체는 공간을 다시 읽어도 손상으로 세지 않는다."""
-    rows = [("missing", "P0", "resource", _at(1, 1)), ("twice", "P0", "resource", _at(2, 2))]
+    """공간 키가 없거나 둘인 객체, SQLite가 읽는 깊이를 넘은 객체는 손상으로 세지 않는다."""
+    rows = [("missing", "P0", "resource", _at(1, 1)), ("twice", "P0", "resource", _at(2, 2)),
+            ("deep", "P0", "resource", _at(3, 3))]
     _, store = opened("five", "binary", rows)
     with store._tx() as conn:
         conn.executemany(
             f"UPDATE {store._table} SET metadata=? WHERE node_id=?",
-            [('{"pack_id":"P0"}', "missing"), ('{"pack_id":"P0","space":"concept","space":"resource"}', "twice")],
+            [('{"pack_id":"P0"}', "missing"), ('{"pack_id":"P0","space":"concept","space":"resource"}', "twice"),
+             ('{"pack_id":"P0","space":"resource","provenance":' + "[" * 1001 + "]" * 1001 + "}", "deep")],
         )
     assert store.warm()
     where = _build_where(spaces=["resource"], pack_ids=["P0"])
-    assert _ids(store.query("Q", 1, where)) == ["twice"]
+    assert _ids(store.query("Q", 2, where)) == ["twice", "deep"]
     assert "code=vector_metadata_corrupt" not in caplog.text

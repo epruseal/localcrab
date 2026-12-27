@@ -204,8 +204,9 @@ def where_terms(where: dict[str, Any] | None) -> list[WhereTerm]:
 def sanitize_metadata(meta: dict[str, Any]) -> dict[str, Any]:
     """Convert metadata values to scalars before a write.
 
-    Reject non-finite numbers. Apply the source store's JSON rules to nested
-    values before conversion. The serializer sets the depth limit.
+    Reject non-finite numbers and key names that JSON makes equal. Apply the
+    source store's JSON rules to nested values before conversion. The
+    serializer sets the depth limit. The caller runs this before the embedding.
     Keep the ``provenance`` object intact (#1092). Convert other nested values
     to strings and ``None`` to an empty string.
     """
@@ -221,6 +222,7 @@ def sanitize_metadata(meta: dict[str, Any]) -> dict[str, Any]:
             clean[k] = ""
         else:
             clean[k] = str(v)
+    dump_props(clean)
     return clean
 
 

@@ -474,9 +474,11 @@ def test_add_texts_duplicate_id_raises(tmp_path):
     {"provenance": {"location": {"page": float("nan")}}},
     {"extra": ({"weight": float("inf")},)},
     {"extra": {1: "a", "1": "b"}},
+    {1: "a", "1": "b"},
+    {float("nan"): "a"},
 ])
 def test_nested_metadata_rejected_before_embedding(store, monkeypatch, method, bad):
-    """배치 끝의 중첩값이 잘못되면 앞의 글도 임베딩하거나 쓰지 않는다."""
+    """배치 끝의 중첩값이나 키가 잘못되면 앞의 글도 임베딩하거나 쓰지 않는다."""
     embed = Mock(wraps=store._embed)
     monkeypatch.setattr(store, "_embed", embed)
     with pytest.raises(ValueError):
