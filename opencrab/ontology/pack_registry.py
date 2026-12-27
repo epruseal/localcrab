@@ -292,6 +292,11 @@ def _pack_words(pack: PackInfo, description: bool = True) -> set[str]:
                        (word.lower() for word in (*pack.keywords, *pack.tags)))
 
 
+# A word between characters that are not a letter, a digit or a mark on a letter. ``_WHOLE_TOKEN_RE`` also ends a word
+# before a full-width letter or a Chinese character.
+_FULL_WORD_RE = re.compile(r"(?:[^\W_][\u0300-\u036f]*)+")
+
+
 def _joined_words(words: Iterable[str], text: str) -> set[str]:
     """The ``words`` that whole words of ``text`` make without the spaces between them (#1298).
 
@@ -306,7 +311,7 @@ def _joined_words(words: Iterable[str], text: str) -> set[str]:
         return held
     starts, ends, offset = [], [], 0  # The places in ``joined`` where a word of ``text`` starts and ends.
     for piece in pieces:
-        for match in re.finditer(r"[^\W_]+", piece):
+        for match in _FULL_WORD_RE.finditer(piece):
             starts.append(offset + match.start())
             ends.append(offset + match.end())
         offset += len(piece)
@@ -324,6 +329,11 @@ def _joined_words(words: Iterable[str], text: str) -> set[str]:
         return False
 
     return set(filter(whole, held))
+
+
+def _written(words: set[str], text: str) -> set[str]:
+    """The ``words`` that ``text`` holds as they are, with no space inside and no particle."""
+    return words.intersection(_FULL_WORD_RE.findall(text.lower())) if words else words
 
 
 def _named_texts(question: str, pack: PackInfo) -> list[tuple[float, str, str]]:
@@ -375,24 +385,22 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     # token은 길이만 충족하면 이 집합에 남는다.
     q_long = {token for token in q_whole if len(token) >= 2}
 
-    # #1298: the title or the description holds these words without its spaces. Below the word as it is written.
-    joined: dict[str, float] = {}
-    for points, text in ((5.0, pack.title), (3.0, pack.description)):
-        if found := _joined_words(q_long, text):
-            written = _whole_tokens(text)
-            joined.update((word, max(joined.get(word, 0.0), points if word in written else points - 0.5)) for word in found)
+    # #1298: the words that the title and the description hold without their spaces.
+    full = q_long.intersection(_FULL_WORD_RE.findall(q_lower))
+    in_title, in_description = _joined_words(full, pack.title), _joined_words(full, pack.description)
 
     # #400: 게이트 — 질의의 whole 토큰이 팩 어딘가에 리터럴로 존재하는가. #1298: 빈칸을 뺀 글에 있어도 된다.
-    if not joined and q_whole.isdisjoint(_pack_words(pack)):
+    if not in_title and not in_description and q_whole.isdisjoint(_pack_words(pack)):
         return 0.0, []
 
     named = _named_texts(question, pack)
     score = sum((points for points, _mark, _text in named), 0.0)
     matched = [mark for _points, mark, _text in named]
 
+    # ``_tokens`` cuts a word of letters and digits ("제3조"), so such a word that is written alike comes from the second set.
     places = (
-        (5.0, _tokens(pack.title) | (_tokens(pack.pack_id) if pack.id_is_title else set())),
-        (3.0, _tokens(pack.description)),
+        (5.0, _tokens(pack.title) | _written(in_title, pack.title) | (_tokens(pack.pack_id) if pack.id_is_title else set())),
+        (3.0, _tokens(pack.description) | _written(in_description, pack.description)),
         (5.0, {word.lower() for word in pack.keywords}),
         (4.0, {word.lower() for word in pack.tags}),
     )
@@ -400,11 +408,11 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
         overlap = sorted(q_long & words)
         score += points * len(overlap)
         matched.extend(overlap)
-    for word in sorted(joined):  # The word counts once: only what its other places do not give yet.
-        score += max(joined[word] - sum(points for points, words in places if word in words), 0.0)
+    for word in sorted(in_title | in_description):  # Below the word as it is written, and only what it did not get above.
+        score += max((4.5 if word in in_title else 2.5) - sum(points for points, words in places if word in words), 0.0)
         matched.append(word)
 
-    counted = set(joined).union(*(words for _points, words in places), *(_tokens(text) for _points, _mark, text in named))
+    counted = in_title.union(in_description, *(words for _points, words in places), *(_tokens(text) for _points, _mark, text in named))
     # #1153: a word that only the id holds finds the pack, below a word of any other text.
     overlap_id = (q_long & _tokens(pack.pack_id)) - counted
     if overlap_id:
@@ -421,12 +429,10 @@ def score_pack(question: str, pack: PackInfo) -> tuple[float, list[str]]:
     return score, unique_matched
 
 
-# A name of one letter (#1298). A letter next to an apostrophe is a part of a word ("what's"), and "I" is a pronoun.
-_LETTER_RE = re.compile(r"(?<![^\W_])(?<!['’])[a-hj-z가-힣](?![^\W_])(?!['’])")
-
-
 def _letters(text: str) -> set[str]:
-    return set(_LETTER_RE.findall(text.lower())) - _STOPWORDS
+    """The names of one letter. The end of "what's" is a part of the word, and "I" is a pronoun."""
+    words = _FULL_WORD_RE.findall(re.sub(r"(?<=[a-z])['’][a-z]+", "", text.lower()))
+    return {word for word in words if len(word) == 1 and word.isalpha() and word != "i"} & _whole_tokens(text)
 
 
 def _score_letters(question: str, pack: PackInfo) -> tuple[float, list[str]]:

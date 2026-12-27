@@ -611,6 +611,7 @@ def test_a_name_finds_its_pack_in_each_way_to_write_it(question, pack_id, score)
     ("서울시청", "서울시 청소년 시설", False), ("서울시청", "서울시청소년", False), ("서울시청", "서울시청에서는", True),
     ("서울시청", "서울시청까지만", True), ("서울시청", "서울시청이다", False), ("하늘길", "하늘 길", True),
     ("zx90", "ZX 90\uff32", False), ("하늘길법", "하늘 길법\u1100", False), ("하늘길법", "하늘 길법\u6f22", False),
+    ("하늘길법\u6f22", "하늘 길법", False), ("하늘길법", "\u0130하늘 길법", False), ("하늘\u0130길을", "하늘\u0130 길", False),
     ("하늘길법", "하늘 길법, 하늘 길법책, 하늘길 법", True), ("하늘길법", "하늘 길법책, 하늘 길법", True),
     ("zx90", "ZX90R", False), ("90r", "ZX90R", False), ("zx90r", "ZX 90 R", True), ("zx90", "zx90의 규격", True),
     ("k2관세", "K2 관세의 세율", True), ("관세2024", "관세 20245", False),
@@ -648,7 +649,10 @@ def test_a_word_of_letters_and_digits_as_it_is_written_is_before_the_same_word_w
     spaced = re.sub(r"(?<=\D)(?=\d)|(?<=\d)(?=\D)", " ", word)
     packs = [PackInfo(pack_id="a", title=f"{spaced} 안내"), PackInfo(pack_id="b", title=f"{word} 안내", tags=[word]),
              PackInfo(pack_id="c", description=f"{spaced} 안내"), PackInfo(pack_id="d", description=f"{word} 안내")]
-    assert _found(word, packs) == [("b", 5.0), ("a", 4.5), ("d", 3.0), ("c", 2.5)]
+    assert _found(word, packs) == [("b", 9.0), ("a", 4.5), ("d", 3.0), ("c", 2.5)]
+    # 다른 글자에 붙은 것은 똑같이 적은 것이 아니다.
+    longer = [PackInfo(pack_id="a", title=f"{spaced} ({word}\u6848)"), PackInfo(pack_id="b", title=f"{word} 모음")]
+    assert _found(word, longer) == [("b", 5.0), ("a", 4.5)]
 
 
 def test_the_reading_without_spaces_does_not_take_another_reading_away() -> None:
@@ -669,6 +673,13 @@ def test_a_long_question_costs_no_compile_for_each_word_and_pack() -> None:
     assert found == [] and len(calls) < 10 * len(words) * len(packs)
 
 
+def test_an_ending_that_is_no_particle_is_refused_at_once(monkeypatch) -> None:
+    """앞이 같은 낱말이 되풀이되는 글에서는 후보의 자리가 많다. 조사가 아닌 끝에 받침까지 보면 느리다."""
+    monkeypatch.setattr("opencrab.ontology.text_cues._fits", lambda *_args: pytest.fail("받침을 보았다"))
+    question = " ".join("k" * n for n in range(3, 10))
+    assert _found(question, [PackInfo(pack_id="p", title="달빛", description="kkkkkkkkkk " * 50)]) == []
+
+
 def test_a_one_letter_name_counts_only_where_no_longer_word_matches() -> None:
     packs = [PackInfo(pack_id="letters", title="맥, 혈", keywords=["침"], tags=["뜸"]), PackInfo(pack_id="long", description="고혈압 안내"),
              PackInfo(pack_id="prose", description="혈 맥"), PackInfo(pack_id="number", title="3 권")]
@@ -683,6 +694,7 @@ def test_a_one_letter_name_counts_only_where_no_longer_word_matches() -> None:
     assert _found("C 배우기", [PackInfo(pack_id="lang", title="C 입문")]) == [("lang", 0.1)]
     stories = [PackInfo(pack_id="fables", title="Aesop's fables"), PackInfo(pack_id="war", title="World War I"),
                PackInfo(pack_id="wide", title="\uff21s")]
+    assert _found("\u2018흙\u2019", _NAMES) == _found("'흙'", _NAMES) == [("soil", 0.1)]
     assert _found("what's new, I ask, s", stories) == []  # 아포스트로피 옆, 대명사와 다른 글자에 붙은 글자는 이름이 아니다.
 
 
@@ -719,7 +731,7 @@ def test_no_pack_scores_lower_than_without_the_joined_words(monkeypatch) -> None
                 before = score_packs(question, packs)
             assert all(now[pack.pack_id] >= score for pack, score, _words in before)
             if len(question.split()) == 1 and before and question.lower() in re.findall(r"\w+", before[0][0].title.lower()):
-                assert now[before[0][0].pack_id] == max(now.values())
+                assert score_packs(question, packs)[0][0] is before[0][0]
                 kept += 1
     assert kept > 20
 
