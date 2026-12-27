@@ -1333,8 +1333,18 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator도 노드를 읽는 도구도 붙지 않았을 때만 붙는다.
 - 변형 표지는 병합이 대표 `text`를 바꾼 경우에만 선다.
 - 병합 전 본문과 source 본문의 일치는 `validate_source_row_payload`가 판정하고, 앞 4000자와의 일치는 병합이 증명된 본문에서 값으로 계산한다. source row의 판정은 `opencrab/stores/_source_integrity.py`의 `validate_source_row_payload` 한 곳이 맡는다.
-- `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 다음 중 하나를 돌려준다: `source_id`, `offset_bytes`, `length_bytes`, `total_bytes`, `source_digest`, `text`를 가진 strict UTF-8 구간(남은 바이트가 있으면 `next_offset_bytes`, 출처가 있으면 `provenance`도 가진다), 또는 `error`가 `invalid_source_locator`, `invalid_source_range`, `source_not_found`, `full_text_unavailable`, `stale_source_locator`, `response_too_large` 중 하나인 오류. 원문과 맞지 않는 구간의 `invalid_source_range`는 까닭을 적은 `message`, `total_bytes`와 글자 경계에 맞는 가까운 구간의 `offset_bytes`, `length_bytes`를 함께 준다(#1148).
-- 구간은 다음 조건을 모두 만족할 때만 돌려준다. locator의 모양이 유효하다. offset은 0 이상 정수이고 length는 양의 정수이다. 현재 source row가 `validate_source_row_payload`를 통과한다. locator의 digest가 현재 source digest와 같다. 시작점과 끝점이 UTF-8 코드포인트 경계이다. 구간 응답이 응답 예산 이하이다.
+- `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 원문의 UTF-8 바이트 구간을 읽는다.
+  `offset_bytes`는 0 이상인 정수이고 `length_bytes`는 양의 정수다. locator의 형식이 유효하고 digest가 현재 원문과 일치해야 한다.
+  원문 행은 `validate_source_row_payload`를 통과해야 한다. 응답은 크기 예산을 지킨다.
+- 시작은 `offset_bytes`, 구간에 포함하지 않는 끝은 `offset_bytes + length_bytes`다. 끝이 원문을 넘으면 원문 끝에서 자른다.
+  시작이나 끝이 UTF-8 코드 포인트 중간에 있으면 그 위치를 해당 코드 포인트의 첫 바이트로 내린다(#1274).
+  이어진 요청은 같은 위치에서 만나므로 글자가 겹치거나 빠지지 않는다. `opencrab versions verify`는 위치를 조정하지 않는다.
+- 응답의 `offset_bytes`와 `length_bytes`는 실제 구간의 시작과 길이다. 시작을 내리면 요청보다 길어질 수 있다.
+  `source_id`, `source_digest`, `total_bytes`와 `text`를 함께 준다. 남은 글이 있으면 `next_offset_bytes`에 다음 시작을 적는다.
+  출처가 있으면 응답 예산 안에서 `provenance`로 준다.
+- 오류의 `error`는 `invalid_source_locator`, `invalid_source_range`, `source_not_found`, `full_text_unavailable`,
+  `stale_source_locator`, `response_too_large` 중 하나다. 맞춘 구간이 비거나 시작이 원문 끝 이상이면 `invalid_source_range`다.
+  이때 `message`와 `total_bytes`를 주고, 원문이 비지 않았으면 가까운 구간의 `offset_bytes`와 `length_bytes`도 준다(#1148).
 - 응답에는 private 증거(`_query_provenance` 계열 키, `source_integrity`, `_source_classification`)가 어느 깊이에도 실리지 않는다. 모든 공개 cap(결과 항목, 접힌 member, `selected_packs`, REST keyword fallback)은 같은 재귀 sanitizer를 거친다.
 - 앞 4000자만 남은 경우의 `original_chars`(source 전체 길이)는 병합이 만든 값이며 cap은 그 값과 저장 원문의 관계를 따로 인증하지 않는다.
 - `ontology_get_node(node_id)`는 노드와 id와 팩이 같은 원문 행이 `validate_source_row_payload`를 통과하면 `source`에 글의 앞 4000자, 전체 글자 수, `source_locator`를 싣는다(#1296). 원문은 그 노드의 팩 하나만 범위로 읽는다. 노드가 없으면 읽을 수 있는 팩 전체로 읽고, 온전한 원문이 있으면 `found: false`에 `source`를 더한다(#1312). 노드가 읽을 수 없는 팩에 있을 때와 어디에도 없을 때의 답이 같다. 개정본의 본문도 id가 같은 원문이라 같은 규칙이다. 빈 원문은 싣지 않고, 노드의 속성에 같은 글이 있으면 글을 빼고 글자 수와 locator만 싣는다. 노드의 속성은 자르지 않는다. 이 도구는 locator를 받지 않는다. 구간은 `ontology_get_source_range`가 읽는다.

@@ -60,6 +60,10 @@ This table excludes JSONL readers, test fixtures, logs, and writers for non-JSON
 
 교차 참조는 0건이다 — 통합하지 않는다.
 
+`cloud.build_zip`은 입력 엣지의 최상위 필드 중 버린 필드의 이름과 건수를 표준 출력에 적는다(#1192).
+끝점이 없어 건너뛴 행도 검사한다. `from`, `source`, `to`, `target`은 선택한 끝점과 값이 다를 때만 알린다.
+`confidence` 같은 속성을 남기려면 `properties`에 넣는다. 알림은 ZIP과 반환하는 manifest에 넣지 않는다.
+
 ## 패키지 경계
 
 이 계층은 호출자(어느 리포에서 이 패키지를 쓰든)의 저장 디렉터리 레이아웃이나 보유한 팩 목록을 모른다. 파일 경로는 항상 호출자가 인자로 넘긴다. `opencrab/pack/__init__.py`는 이 원칙에 따라 가벼운 모듈(`assembler`, `cloud`, `neo4j_export`)만 재노출하고, 스토어·임베딩 의존이 무거운 `load`/`gates`는 최상위로 끌어오지 않는다 — 필요한 쪽이 하위 모듈을 직접 import한다.
@@ -1313,6 +1317,14 @@ relations:
 
 세는 규칙은 하나다(`opencrab.pack.gates.relations.RequirementCount`). 서로 다른 엣지를 세고, 엣지와 양 끝 노드가 같은 팩일 때만 센다. 개정본 노드(예약 id)와 앵커(id가 `dataset:`으로 시작하는 `Dataset`)는 세지 않고 판정하지도 않는다.
 
+적재 전 관계 검사는 노드 id마다 첫 행만 본다(#1192). 첫 행이 거부되면 같은 id의 뒤 행과 그 id에 닿는 엣지도 세지 않는다.
+`grade_pack`의 입력 행 수와 추적성 분모는 그대로다.
+
+`Pack.edge`로 주장이나 정책에서 근거를 향해 `contradicts`를 적으면 빌더가 방향을 뒤집는다.
+자료를 가리키면 그 자료의 첫 근거를 쓴다. 근거가 없으면 엣지를 빼고 `save()`가 알린다.
+`ev()`를 나중에 불러도 `validate()`와 `save()`가 방향을 맞춘다. 직접 가리킨 근거는 `node()`로 등록해도 된다.
+반박은 `Claim`과 `Policy`의 기본 근거 요구를 채우지 않는다.
+
 | 읽는 곳 | 보는 것 |
 |---|---|
 | 적재 전 검사(`count_rows`, `grade_pack`의 `relations`) | 적재기가 저장할 노드와 엣지로 `min`과 `max`를 본다. 적재기가 거부할 행은 근거가 아니다 |
@@ -1423,6 +1435,18 @@ relations:
 - 이 필드가 생기기 전에 `provenance` 객체를 단건으로 쓴 노드는 다음에 쓸 때까지 색인용 글에 그 값이 남는다.
 
 시험: `pytest tests/test_issue1092_provenance.py -q`.
+
+## 엣지 문법 예측 (#1137)
+
+`gates.grammar_fit.predict_grammar_fit(nodes, edges)`는 건너뛴 노드 행 수를 `skipped_nodes`로 돌려준다.
+노드 행은 객체여야 하고 id는 비어 있지 않은 문자열이어야 한다. 이 조건을 어기거나 적재 공간을 정할 때 `TypeError`가 나면 그 행을 뺀다.
+`space`가 목록이나 객체여도 적재기가 `TextEvidence`를 `evidence`로 재분류하면 그 행을 쓴다.
+`node_type`이 `null`이나 정수이면 공간의 기본 유형을 쓴다. `space`와 `node_type`의 기본값은 각각 `concept`과 `Concept`이다.
+
+건너뛴 수가 0보다 클 때만 `detail`에 덧붙인다. 노드 행을 건너뛴 것만으로는 `pass`가 바뀌지 않는다.
+남은 노드에서 끝점을 찾지 못하거나 끝점 id가 목록이면 그 엣지를 `missing_endpoint`로 센다.
+이 엣지는 `total_edges`에서 뺀다. 끝점 누락이나 문법 위반이 하나라도 있으면 `pass`는 거짓이다.
+엣지가 없는 노드의 `node_type`이 목록이면 `check_pack(ev_lt_ok=True)`와 문법 예측을 모두 통과해도 적재기가 멈추므로 `skipped_nodes`도 확인한다.
 
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 

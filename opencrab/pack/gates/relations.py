@@ -21,6 +21,7 @@ from opencrab.grammar.causal import BasisCount
 from opencrab.grammar.requirements import Requirement, requirements_of
 from opencrab.ontology.builder import validate_node_input
 from opencrab.ontology.claim_status import is_promoted
+from opencrab.pack.gates.chunk_bindings import is_hashable
 from opencrab.pack.normalize import edge_properties, resolve_edge, transform_node
 from opencrab.pack.ownership import anchor_node_id
 from opencrab.versions.schema import RESERVED_PREFIXES
@@ -145,12 +146,20 @@ def count_rows(nodes: Iterable[Any], edges: Iterable[Any]) -> tuple[RequirementC
     """Count the edges that the loader stores, and return the nodes that it stores by id.
 
     The functions of the loader decide on the names, the directions and the
-    refused rows. The first row of an id counts, and equal edges count once.
+    refused rows. A refused first row also blocks later rows with that id.
+    Equal edges count once.
     """
     stored: dict[str, End] = {}
     count = RequirementCount()
+    seen_ids = set()
     for row in nodes:
-        if (found := _stored_node(row)) is None or found[0][0] in stored:
+        if not isinstance(row, dict):
+            continue
+        node_id = row.get("id")
+        if not is_hashable(node_id) or node_id in seen_ids:
+            continue
+        seen_ids.add(node_id)
+        if (found := _stored_node(row)) is None:
             continue
         node, props = found
         stored[node[0]] = node

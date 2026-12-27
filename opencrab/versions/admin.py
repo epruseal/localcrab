@@ -892,7 +892,10 @@ def _doc_reader(conn: sqlite3.Connection) -> Any:
 
 
 def _range_result(docs: Any, scope: list[str], loc: dict[str, Any], offset: Any, length: Any) -> dict[str, Any]:
-    """``ontology_get_source_range``와 같은 판정으로 범위 하나를 읽은 결과. 본문 대신 바이트 digest를 낸다."""
+    """기록된 범위 하나를 그대로 읽은 결과. 본문 대신 바이트 digest를 낸다.
+
+    ``ontology_get_source_range``와 같은 함수로 판정하지만, 그 도구와 달리 글자 중간의 끝을 옮기지 않는다(#1274).
+    """
     from opencrab.stores._source_integrity import source_range_from_record
 
     locator = {k: loc.get(k) for k in ("version", "source_id", "pack_id", "source_digest")}
@@ -924,8 +927,8 @@ def results_digest(db: Db, reader: Any, docs: Any, user_id: str, pack: str | Non
     논리 대상마다 그 대상과 그 개정본 엣지가 도착하는 대상의 기록 순번(앞, 그 순번, 순번 0)과 유한 유효
     경계(직전, 경계, 직후), 기본 구간 하나로 ``as_of``(``expand='content_edges'``)를 한 행씩 끝까지 읽는다.
     모든 행 경계에서 커서로 재개한다. 응답에서 ``epoch``, 질의 시작 시각, 커서 문자열을 빼고, 실제로 낸
-    행의 정렬 키를 더해 페이지 순서대로 digest한다. locator마다 ``ontology_get_source_range``와 같은
-    판정으로 범위를 읽은 결과를 넣는다. 기록 좌표는 그 파일의 ``epoch``로 묻고 digest에는 넣지 않는다.
+    행의 정렬 키를 더해 페이지 순서대로 digest한다. locator마다 기록된 범위를
+    읽은 결과를 넣는다(``_range_result``). 기록 좌표는 그 파일의 ``epoch``로 묻고 digest에는 넣지 않는다.
     """
     from opencrab.auth import Principal
     from opencrab.versions import read, read_args

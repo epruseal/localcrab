@@ -337,6 +337,9 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - 노드의 글이 잘렸고 그 노드를 읽을 수 있으면 `truncation.full_text_tool`이 `ontology_get_node`다. 결과의 `node_id`를 넘기면 지금 저장된
   속성을 자르지 않고 준다. 원문이 잘렸고 증명이 있으면 `ontology_get_source_range`와 `source_locator`다. 둘 다 아니면
   `full_text_unavailable`이다.
+- `ontology_get_source_range`는 시작이나 끝이 UTF-8 글자 중간에 걸리면 그 위치를 해당 글자의 첫 바이트로 내린다(#1274).
+  응답의 `offset_bytes`와 `length_bytes`는 실제로 읽은 구간을 나타낸다. 이어 읽을 때는 `next_offset_bytes`에서 시작한다.
+  맞춘 구간이 비면 `invalid_source_range`가 온다. 응답에 추천 구간이 있으면 그 구간으로 다시 요청한다.
 - 본문이 글자까지 같은 결과(다른 팩의 것도, #1301, #1303. `statement`나 `description`에 본문이 있는 노드는 모든 속성이 같을 때, #1325)와 한 팩에서 같은 세션의 판(`<id>`, `<id>#text`, `<id>#text-<요약값>`)은 한 결과로 접는다. 나머지는
   `metadata.folded_duplicates`에 있다. `members`는 본문이 같은 결과이고 저마다 `metadata.pack_id`가 있다. 글이 대표의 `text`에 그대로 있는 구성원에는 `text`가 없다(#1323). `versions`는 같은 세션의 다른 판의 `node_id`와
   `score`다(#1152, [ARCHITECTURE 10절](ARCHITECTURE.md#10-질의-결과의-동일-본문-접기-482)). 다른 판의 글은 `ontology_get_node`로 읽는다.
