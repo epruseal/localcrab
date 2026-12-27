@@ -269,15 +269,13 @@ def test_kuzu_data_next_to_a_filled_graph_starts(tmp_path) -> None:
 
 
 def test_kuzu_data_with_an_unreachable_postgres_is_not_judged_empty(tmp_path) -> None:
-    """연결하지 못한 저장소는 빈 저장소가 아니다. 이관 안내가 아니라 연결 실패로 멈춘다."""
-    from sqlalchemy.exc import OperationalError
-
+    """연결하지 못한 저장소는 빈 저장소가 아니다. 이관 안내가 아니라 저장소를 쓸 수 없다는 오류로 멈춘다."""
     from opencrab.config import Settings
     from opencrab.stores.factory import make_graph_store
 
     (tmp_path / "graph.kuzu").write_bytes(b"kuzu")
     settings = Settings(STORAGE_MODE="pg", LOCAL_DATA_DIR=str(tmp_path), POSTGRES_URL=_UNREACHABLE_PG_URL)
-    with pytest.raises(OperationalError):
+    with pytest.raises(RuntimeError, match="PGGraphStore is not available"):
         make_graph_store(settings)
 
 

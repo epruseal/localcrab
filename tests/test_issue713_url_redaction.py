@@ -441,10 +441,10 @@ class TestBadPercentThroughEntryPoints:
         assert proc.stdout.count("site ") == 8, proc.stdout + proc.stderr
         assert "Traceback" in proc.stderr
         if name == "bad_percent":
-            # 그래프에 연결할 수 없으면 등록부 대사를 건너뛴다(#908).
+            # 그래프에 연결할 수 없으면 등록부 대사가 시작을 거부한다(#232).
             assert "site make_sql_store returned False" in proc.stdout
             assert "site make_graph_store returned False" in proc.stdout
-            assert "site registry returned None" in proc.stdout
+            assert "site registry printed RuntimeError The PostgreSQL graph store is not available" in proc.stdout
             assert "connection to server" not in proc.stdout
         else:
             # The nested DSN is refused before an engine exists, with no value in the text.

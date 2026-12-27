@@ -433,6 +433,35 @@ class TestPgVectorStoreDirect:
             with pg_engine.begin() as conn:
                 conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
 
+    def test_rejects_vector_type_of_another_extension(self, pg_engine):
+        """다른 확장이 만든 같은 이름의 형은 차원이 같아도 받지 않는다."""
+        name = f"t{uuid.uuid4().hex[:12]}"
+        with pg_engine.connect() as conn:
+            if not conn.execute(text("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")).scalar():
+                pytest.skip("C 함수로 형을 만들려면 슈퍼유저가 필요하다.")
+        try:
+            with pg_engine.begin() as conn:
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+                conn.execute(text(f"CREATE SCHEMA {name}"))
+                conn.execute(text(f"CREATE TYPE {name}.vector"))
+                for args, result, call in (
+                    ("cstring, oid, integer", f"{name}.vector", "vector_in"),
+                    (f"{name}.vector", "cstring", "vector_out"),
+                    ("cstring[]", "integer", "vector_typmod_in"),
+                ):
+                    conn.execute(text(f"CREATE FUNCTION {name}.{call}({args}) RETURNS {result} "
+                                      f"AS '$libdir/vector', '{call}' LANGUAGE C IMMUTABLE STRICT"))
+                conn.execute(text(f"CREATE TYPE {name}.vector (INPUT={name}.vector_in, OUTPUT={name}.vector_out, "
+                                  f"TYPMOD_IN={name}.vector_typmod_in, STORAGE=external)"))
+                conn.execute(text(f"CREATE TABLE {name} (node_id text PRIMARY KEY, embedding {name}.vector(4))"))
+            with pytest.raises(VectorTableMismatchError) as caught:
+                PgVectorStore(pg_engine, _fake_embed(4), dim=4, collection_name=name)
+            assert caught.value.reason == "kind" and f"embedding={name}.vector." in str(caught.value)
+        finally:
+            with pg_engine.begin() as conn:
+                conn.execute(text(f"DROP TABLE IF EXISTS {name}"))
+                conn.execute(text(f"DROP SCHEMA IF EXISTS {name} CASCADE"))
+
     def test_reopens_mixed_case_collection(self, pg_engine):
         """제품이 만든 표를 다시 연다. 설정 이름의 대문자는 SQL의 소문자 규칙을 따른다."""
         table = f"Samples_{uuid.uuid4().hex[:12]}"

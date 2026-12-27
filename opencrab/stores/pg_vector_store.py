@@ -91,7 +91,10 @@ logger = logging.getLogger(__name__)
 
 
 class PgVectorTableMismatchError(VectorTableMismatchError):
-    """PostgreSQL 벡터 표의 기본 키나 임베딩 형이 설정과 다르다."""
+    """PostgreSQL 벡터 표의 기본 키나 임베딩 형이 설정과 다르다.
+
+    ``reason``은 ``primary_key``, ``kind``, ``dim`` 중 하나다.
+    """
 
     def __init__(self, table: str, dim: int, has_key: bool, kind: str | None, typmod: int) -> None:
         self.table = table
@@ -114,8 +117,11 @@ def check_vector_table(conn: Any, table: str, dim: int) -> None:
     """색인 생성과 일괄 복사 전에 실제로 쓰는 표의 기본 키와 차원을 확인한다."""
     from sqlalchemy import text
 
+    # 다른 확장도 `vector`라는 형을 둘 수 있다. pgvector의 스키마 밖의 형은 스키마를 붙여 읽는다.
     rows = conn.execute(text(
-        "SELECT a.attname, t.typname, a.atttypmod, EXISTS ("
+        "SELECT a.attname, CASE WHEN t.typnamespace IN ('pg_catalog'::regnamespace, "
+        "(SELECT extnamespace FROM pg_extension WHERE extname = 'vector')) THEN t.typname::text "
+        "ELSE t.typnamespace::regnamespace::text || '.' || t.typname::text END, a.atttypmod, EXISTS ("
         "SELECT 1 FROM pg_constraint k WHERE k.conrelid = a.attrelid "
         "AND k.contype = 'p' AND k.conkey = ARRAY[a.attnum]) "
         "FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid "

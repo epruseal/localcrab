@@ -156,6 +156,23 @@ def test_partial_schema_refuses_delete(db):  # noqa: F811
     assert delete_journal.load_journal(db.d, PACK) is None
 
 
+def test_unverified_graph_refuses_delete(db, monkeypatch):  # noqa: F811
+    """열 때 확인하지 못한 그래프를 판본이 없는 저장소로 보고 일부만 지우지 않는다(#232)."""
+    from opencrab.pack import delete_journal
+    from opencrab.pack.load import version_owned_ids
+    from opencrab.versions.owned import version_owned_now
+
+    db.record(batch(law_item()))
+    before = db.snapshot()
+    monkeypatch.setattr(db.graph, '_available', False)
+    for call in (lambda: public_delete(db), lambda: version_owned_ids(db.graph, PACK),
+                 lambda: version_owned_now(db.graph, {'law:X'})):
+        with pytest.raises(RuntimeError, match='PGGraphStore is not available'):
+            call()
+    assert db.snapshot() == before
+    assert delete_journal.load_journal(db.d, PACK) is None
+
+
 def test_recreated_pack_is_kept(db):  # noqa: F811
     """재인가 뒤 잠금 전에 같은 소유자가 같은 이름으로 다시 만든 팩은 지우지 않는다."""
     from sqlalchemy import event

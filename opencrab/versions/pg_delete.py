@@ -12,13 +12,19 @@ from opencrab.versions import pg_schema, pg_write
 
 
 def applies(graph: Any) -> bool:
-    """판본 표를 직접 읽을 수 있는 실제 PostgreSQL 그래프 저장소인가.
+    """판본 표를 둘 수 있는 실제 PostgreSQL 그래프 저장소인가.
 
-    방언 이름만 같은 대역 저장소는 기존 경로를 그대로 탄다.
+    방언 이름만 같은 대역 저장소는 기존 경로를 그대로 탄다. 지금 쓸 수 있는지는 보지 않는다. 열 때 확인하지 못한
+    저장소에는 판본이 있는지 알 수 없으므로 판본을 읽는 아래 함수들이 거부한다(#232).
     """
     from opencrab.stores.pg_graph_store import PGGraphStore
 
-    return isinstance(graph, PGGraphStore) and graph.available
+    return isinstance(graph, PGGraphStore)
+
+
+def _connect(graph: Any) -> Any:
+    graph._require_available()
+    return graph._conn()
 
 
 def prepare(graph: Any, pack: str) -> tuple[str, int | None]:
@@ -26,7 +32,7 @@ def prepare(graph: Any, pack: str) -> tuple[str, int | None]:
 
     호출자는 이 세대를 인가한 팩과 묶는다. 인가 뒤에 같은 이름으로 다시 만든 팩은 다른 세대다.
     """
-    with graph._conn() as conn:
+    with _connect(graph) as conn:
         state = pg_schema.schema_state(conn, graph._schema)
         if state != pg_schema.VersionSchemaState.INSTALLED:
             return state, None
@@ -44,7 +50,7 @@ def pack_owned(graph: Any, pack: str) -> dict[str, set[str]]:
     """증분 마감에서 제외할 과거 판본과 현재 판본의 소유 행을 함께 읽는다."""
     result: dict[str, set[str]] = {key: set() for key in ('targets', 'contents', 'sources', 'nodes')}
     schema = pg_schema.quoted(graph._schema)
-    with graph._conn() as conn:
+    with _connect(graph) as conn:
         if not _present(graph, conn):
             return result
         rows = conn.execute(text(
@@ -65,7 +71,7 @@ def pack_owned(graph: Any, pack: str) -> dict[str, set[str]]:
 def versions_of_targets(graph: Any, pack: str, targets: set[str]) -> set[str]:
     """보고 대상은 같은 팩에 속한 논리 대상의 판본으로 제한한다."""
     schema = pg_schema.quoted(graph._schema)
-    with graph._conn() as conn:
+    with _connect(graph) as conn:
         return set(conn.execute(text(
             f'SELECT version_id FROM {schema}.versions WHERE pack_id=:pack AND logical_id=ANY(:targets)'),  # noqa: S608
             {'pack': pack, 'targets': sorted(targets)}).scalars())
@@ -74,7 +80,7 @@ def versions_of_targets(graph: Any, pack: str, targets: set[str]) -> set[str]:
 def owned_now(graph: Any, ids: set[str]) -> set[str]:
     """마감 직전에 대상 팩과 무관하게 다시 확인한다."""
     schema = pg_schema.quoted(graph._schema)
-    with graph._conn() as conn:
+    with _connect(graph) as conn:
         if not ids or not _present(graph, conn):
             return set()
         return set(conn.execute(text(
