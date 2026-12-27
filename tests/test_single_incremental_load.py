@@ -228,16 +228,6 @@ def _assert_round_logs(env, records):
         if not record.name.startswith("opencrab."):
             continue
         message = record.getMessage()
-        if "reason=confirmed_node_cascade" in message:
-            assert env.shared is not None
-            assert record.args[-1] == "confirmed_node_cascade"
-            _, source, relation, target, _ = record.args
-            with _connection(env.paths["graph"]) as conn:
-                assert conn.execute("SELECT 1 FROM graph_edges WHERE from_id=? AND relation=? AND to_id=?",
-                                    (source, relation, target)).fetchone() is None
-                assert conn.execute("SELECT count(*) FROM graph_nodes WHERE node_id IN (?,?)",
-                                    (source, target)).fetchone()[0] < 2
-            continue
         # 이 경고는 실패가 아니라 실제 문서 복구를 알린다.
         if message.startswith(("doc 행 유실 회수(", "doc 행 값 어긋남 회수(")):
             _, node_id, space = record.args
@@ -687,10 +677,11 @@ def _deletion_setup(env, monkeypatch, site):
         return run
     node_ids = set(state["nodes"]) - {"n3"}
     chunk_ids = set(state["chunks"]) - {"c3"}
-    # The vector stages each have one batch. Their occurrence order identifies them.
+    # 두 배치에서 같은 독립 엣지 하나만 삭제한다. 단일 파일은 연쇄 삭제한 엣지를 다시 지우지 않는다.
+    applied = state["edges"] - {("n1", "cites", "n2")}
     def run():
         return pack_load.incremental_finalize(PACK, env.graph, env.docs, env.vec, state,
-            node_ids, chunk_ids, {("n4", "cites", "n5")}, True, len(node_ids), len(chunk_ids), sql=env.sql)
+            node_ids, chunk_ids, applied, True, len(node_ids), len(chunk_ids), sql=env.sql)
     return run
 
 
@@ -1150,7 +1141,7 @@ def test_existing_audit_and_live_foreign_registry_survive_old_key_registration(t
 
 
 @pytest.mark.parametrize("collision", [False, True])
-def test_finalize_false_edge_warning_distinguishes_committed_cascade_and_owner_conflict(
+def test_finalize_warns_only_for_owner_conflict(
         tmp_path, monkeypatch, caplog, collision):
     env = _Env("single", tmp_path / "single", monkeypatch)
     try:
@@ -1165,17 +1156,20 @@ def test_finalize_false_edge_warning_distinguishes_committed_cascade_and_owner_c
                 props["pack_id"] = OTHER
                 conn.execute("UPDATE graph_edges SET properties=? WHERE from_id='n2' AND to_id='n3'",
                              (json.dumps(props),))
+        caplog.set_level(logging.INFO, logger=pack_load.log.name)
         with principal_scope(env.principal):
             pack_load.incremental_finalize(PACK, env.graph, env.docs, env.vec, live,
                 set(live["nodes"]) - {"n3"}, set(live["chunks"]), {("n4", "cites", "n5")},
                 True, 7, 8, sql=env.sql)
-        assert "n2-cites->n3" in caplog.text
         if collision:
-            assert "missing_or_owner_conflict" in caplog.text
+            assert "n2-cites->n3 reason=missing_or_owner_conflict" in caplog.text
+            assert "reason=owner_conflict" in caplog.text
+            assert "confirmed_node_cascade" not in caplog.text
             assert env.graph.get_node("Document", "n3") is not None
             assert env.graph.get_edge("Document", "n2", "cites", "Document", "n3") is not None
         else:
-            assert "confirmed_node_cascade" in caplog.text
+            assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+            assert "count=1 reason=confirmed_node_cascade" in caplog.text
             assert env.graph.get_node("Document", "n3") is None
             assert env.graph.get_edge("Document", "n2", "cites", "Document", "n3") is None
     finally:
