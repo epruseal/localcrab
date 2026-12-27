@@ -1917,7 +1917,7 @@ def packs() -> None:
 
 @packs.command("export")
 @click.argument("pack")
-@click.option("-o", "--output", required=True, metavar="FILE.zip", help="새 ZIP 파일을 지정한다.")
+@click.option("-o", "--output", required=True, type=_PathArg(), metavar="FILE.zip", help="새 ZIP 파일을 지정한다.")
 def packs_export(pack: str, output: str) -> None:
     """읽을 수 있는 팩 하나의 그래프와 원문을 Pack v1 ZIP으로 내보낸다."""
     from opencrab.config import get_settings
