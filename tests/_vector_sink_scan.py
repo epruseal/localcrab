@@ -30,7 +30,7 @@ VECTOR_METHODS = frozenset({
     "add_texts", "upsert_texts", "upsert_precomputed", "import_vectors", "delete", "reset_collection",
 })
 # 벡터 메타데이터를 직접 바꾸는 함수.
-VECTOR_META_FUNCS = frozenset({"_vec_meta_update"})
+VECTOR_META_FUNCS = frozenset({"_vec_meta_update", "replace_vector_metadata"})
 _VECTOR_STORE_FILES = frozenset({
     "opencrab/stores/sqlite_vec_store.py", "opencrab/stores/pg_vector_store.py",
     "opencrab/stores/_vector_base.py",

@@ -242,7 +242,7 @@ def test_failure_keeps_a_cache_that_another_query_installed(opened, monkeypatch,
     _write(store, NEAR + FAR)
     obtain = store._obtain_ann_cache
 
-    def install_then_fail(epoch, installs):
+    def install_then_fail(epoch, installs, full):
         monkeypatch.setattr(store, "_obtain_ann_cache", obtain)
         other = threading.Thread(target=_far, args=(store,))
         other.start()
