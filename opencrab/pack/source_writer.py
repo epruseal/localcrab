@@ -57,6 +57,7 @@ from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.ontology.builder import (
     REGISTRY_NOT_WRITTEN,
     SKIPPED_GRAPH_WRITE_FAILED,
+    discard_failed_vector,
     store_write_succeeded,
     validate_node_input,
 )
@@ -663,11 +664,15 @@ def _write_source_legs(
             "vector store ingest failed for source_id=%s: %s",
             source_id, redacted_chain_text(exc),
         )
-        receipt["stores"]["vector"] = f"error: {type_or_action(exc)}"
-        return receipt
+        vector_result = {"stores": {"vector": f"error: {type_or_action(exc)}"}}
     receipt["stores"].update(vector_result.get("stores") or {})
     if store_write_succeeded(receipt["stores"], "vector"):
         record_pack_write(sql, pack_id, ingested=True, row=pack_row)
+    elif str(receipt["stores"].get("vector")).startswith("error:") and store_write_succeeded(
+        receipt["stores"], "documents"
+    ):
+        # 원문을 저장하지 못했으면 옛 벡터가 맞다.
+        discard_failed_vector(vector, source_id, pack_id, text)
     if "vector_id" in vector_result:
         receipt["vector_id"] = vector_result["vector_id"]
     return receipt

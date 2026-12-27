@@ -129,6 +129,22 @@ def vector_hold(docs: Any, node_id: str, pack_id: str) -> str | None:
         return _safe_store_status(exc)
 
 
+def discard_failed_vector(vec: Any, node_id: str, pack_id: str, text: str) -> None:
+    """저장한 글이 바뀌었는데 벡터를 쓰지 못한 칸에서 옛 글의 벡터를 지운다(#1358).
+
+    입력 파일에 있는 행은 다음 증분 적재가 채운다. 도구로 쓴 행은 같은 요청을 다시 보내야 채워진다.
+    ``text``를 저장한 뒤에만 부른다. 단일 파일과 한 거래로 쓰는 PostgreSQL은 거래를 되돌리므로 건드리지 않는다.
+    """
+    if is_single_file(vec) or common_pg_uow(vec) is not None:
+        return
+    try:
+        vector = vec.get_by_id(node_id)
+        if vector is not None and vector["document"] != text:
+            vec.delete([node_id], pack_id=pack_id)
+    except Exception:  # noqa: BLE001 -- 원래 쓰기의 오류만 보고한다.
+        pass
+
+
 def node_vector_metadata(space: str, node_id: str, pack_id: str) -> dict[str, Any]:
     """노드 벡터의 메타데이터. ``space``는 공간으로 거르는 질의가 읽는다(#51)."""
     return {"pack_id": pack_id, "source": pack_id, "node_id": node_id, "space": space}
@@ -897,6 +913,12 @@ class OntologyBuilder:
                 else:
                     output["stores"]["vector"] = "skipped (no text)"
             except Exception as exc:
+                # 저장된 노드가 이번에 바뀌었을 때만 옛 벡터가 틀린다. 내용이 같으면 속성의 차례가 다르거나
+                # 포크가 복사한 벡터여서 글자가 달라도 맞는 벡터다.
+                if _expected_current_digest is not None and (
+                    prepare_node(node_type, node_id, props, space)[3] != _expected_current_digest
+                ):
+                    discard_failed_vector(self._vec, node_id, pack_id, text)
                 if _loader_write:
                     logger.warning("노드 쓰기 %s/%s/%s reason=vector_write_failed", space, node_type, node_id)
                 else:

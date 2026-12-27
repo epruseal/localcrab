@@ -898,13 +898,13 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         except Exception as exc:
             self._reject_derived(identity, exc)
 
-    def foreign_node_ids(self, ids: list[str], pack_id: str, *, graph: bool) -> set[str]:
+    def foreign_node_ids(self, ids: list[str], pack_id: str, *, graph: bool, sources: bool = False) -> set[str]:
         if self._private_db:
-            return super().foreign_node_ids(ids, pack_id, graph=False)
+            return super().foreign_node_ids(ids, pack_id, graph=False, sources=sources)
         if self._shared is not None or not graph:
-            return super().foreign_node_ids(ids, pack_id, graph=graph)
+            return super().foreign_node_ids(ids, pack_id, graph=graph, sources=sources)
         # The five-file layout keeps the graph in a separate database under the write lock.
-        blocked = super().foreign_node_ids(ids, pack_id, graph=False)
+        blocked = super().foreign_node_ids(ids, pack_id, graph=False, sources=sources)
         path = Path(self._db_path).with_name("graph.db")
         if path.exists():
             wanted, bind = SQLITE.in_string_array("node_id", ":ids")
