@@ -1283,7 +1283,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
                 # #810 HS1 (design 13): the record line of this snapshot.
                 version.check_epoch(conn)
             rows = self._keyword_rows(conn, scope, ranked.top(limit))
-            return None if rows is None else WordHits(rows, ranked.absent_names)
+            return None if rows is None else WordHits(rows, absent_names=ranked.absent_names)
 
         with self._own_tx(conn) if own else contextlib.nullcontext():
             try:

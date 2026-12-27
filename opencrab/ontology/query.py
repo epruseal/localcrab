@@ -47,7 +47,7 @@ from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.rerank_server import RerankFailedError, RerankServer
 from opencrab.ontology.reranker import _RRF_K, mix_similarity, raise_named
 from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES as _MULTIHOP_QUERY_CUES
-from opencrab.ontology.text_cues import RARE_NAME, WordHits, query_terms, tokenize
+from opencrab.ontology.text_cues import RARE_NAME, WordCounts, WordHits, query_terms, tokenize
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
 from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, derive_text_id, text_id_source
 from opencrab.pack.write_gate import public_properties
@@ -918,14 +918,19 @@ def _build_where(
     return {"$and": clauses}
 
 
+def _word_counts(bm25_hits: list[dict[str, Any]]) -> WordCounts:
+    """The document counts of a node BM25 search, or none for a search that did not tell them (#1305)."""
+    return getattr(bm25_hits, "counts", WordHits.counts)
+
+
 def _without_fork_sources(question: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """BM25 hits without the anchors of old forks that match only by the name of the source pack (#1171).
 
     The index still has the text of such an anchor as it was written. An anchor that also
-    matches another word stays, without the name.
+    matches another word stays, without the name. What the search counted stays (#1302, #1305).
     """
-    kept = []
-    terms, _forms = query_terms(question, one_share=True)  # As the index searches.
+    kept = WordHits((), _word_counts(hits), getattr(hits, "absent_names", None))
+    terms, _forms = query_terms(question)  # As the index searches.
     for hit in hits:
         shown = without_fork_source(hit.get("properties") or {})
         if len(shown) != len(hit.get("properties") or {}):
@@ -1859,7 +1864,7 @@ class HybridQuery:
             reranker = _get_reranker()()
             # #482: no cut here. The rerank cap applies after the fold
             # below, so it counts folded results.
-            merged = reranker.rerank(question, result_lists, top_k=None)
+            merged = reranker.rerank(question, result_lists, top_k=None, counts=_word_counts(bm25_hits))
             if vector_searched:
                 similar = self._similarities(
                     question, merged, vector_hits, fts_hits, pack_ids=pack_ids, spaces=spaces, version=version,
@@ -2572,6 +2577,10 @@ class HybridQuery:
             )
             for hit in hits:
                 hit["source"] = "bm25"
+            if state.total_rows is None or state.indexed_rows < state.total_rows:
+                # The rows of other packs decide which nodes the index window holds, so the
+                # counts of a cut window must not reach the scores (#781, #1305).
+                hits = list(hits)
             return hits, self._coverage_warnings(state, pack_ids) + degraded
         except Exception as exc:
             logger.warning("BM25 search error: %s", exc)
@@ -2606,7 +2615,7 @@ class HybridQuery:
             include_unpackaged=include_unpackaged,
             version=version,
         )
-        return WordHits(_without_fork_sources(question, hits), getattr(hits, "absent_names", None)), warnings
+        return _without_fork_sources(question, hits), warnings
 
     def _bm25_search(
         self,

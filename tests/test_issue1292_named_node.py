@@ -18,6 +18,7 @@ from tests._version_search_env import SearchEnv
 from tests.test_issue1258_similarity import NEAR, QUESTION, _ids, _shape, env, seeded, versions  # noqa: F401
 
 ASKED = "임대차 신고 기준 제3조 전문"
+JOINED = "이사할때 전세금을돌려받는절차"  # QUESTION의 띄어쓰기가 다른 이름. 낱말 점수는 낮고 이름은 똑같다.
 
 
 def _hit(node: str, name: Any = None, pack: str = "a", **props: Any) -> dict[str, Any]:
@@ -160,7 +161,7 @@ def _name(env: Any, node: str, name: str, pack: str = "a") -> None:  # noqa: F81
 @pytest.mark.parametrize("broken", [False, True])
 def test_a_node_that_only_the_names_find_goes_first(seeded, unraised, broken):  # noqa: F811
     """임베딩 서버가 답하지 않아 유사도를 섞지 못한 질의에서도 같다."""
-    _name(seeded, "guide", f"{QUESTION}(안내)")
+    _name(seeded, "guide", f"{JOINED}(안내)")
     seeded.embed.broken = broken
     plain, got = unraised(seeded, limit=8), seeded.ask(limit=8)
     assert _ids(plain)[0] != "guide" and _ids(got) == ["guide", *(n for n in _ids(plain) if n != "guide")]
@@ -203,7 +204,7 @@ def test_the_name_counts_before_the_fold_and_the_cut(seeded, unraised, monkeypat
     """본문이 같은 두 노드에서는 이름이 닮은 쪽이 대표이고, 상한 밖의 노드도 올라온다."""
     seeded.add(*NEAR, doc="both")
     seeded.add("twin", NEAR[1], None)
-    _name(seeded, "twin", QUESTION)
+    _name(seeded, "twin", JOINED)
     plain, got = unraised(seeded, limit=8), seeded.ask(limit=8)
     assert [m.node_id for r in plain.results if r.node_id == "near" for m in r.folded_members] == ["twin"]
     assert _ids(got)[0] == "twin" and [m.node_id for m in got.results[0].folded_members] == ["near"]
