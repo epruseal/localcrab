@@ -4067,3 +4067,15 @@ class TestSourceIntegritySnapshot:
         target = stack["docs"].read_source_state_exact(copied[0]["source_id"])
         assert target is not None and target.complete is True
         assert target.text_digest == strict_utf8_digest(verified_text)
+
+
+def test_fork_counts_corrupt_vector_as_invalid(stack):
+    """손상 표식이 있는 벡터만 복사에서 빼고 누락 사유를 센다."""
+    src = _seed_pack(stack, ALICE, "sample", node_count=10, with_edge=False, with_source=False)
+    vector = stack["vector"]
+    with vector._tx() as conn:
+        conn.execute(f"UPDATE {vector._table} SET metadata='null' WHERE node_id='sample-n0'")
+    result = _fork(stack, principal=ALICE, src_pack_id=src)
+    assert result["status"] == "ok", result
+    assert result["skipped"]["vector_invalid"] == 1
+    assert result["copied"]["vectors"] == 9

@@ -1,12 +1,9 @@
-"""Direct tests for PG-only store internals not exercised by the SQLite<->PG
-parity suite (test_pg_graph_doc_parity.py): PGGraphStore's wide-frontier
-batch helpers, the `_require_available` guard contract, PgVectorStore's
-`_build_where_sql` operator table plus its dim/identifier guards, and
-PgDocStore's Korean-text keyword_search leg (tsvector/pg_trgm).
+"""PostgreSQL 저장소의 전용 경로를 확인한다.
 
-Skips entirely when OPENCRAB_PG_TEST_URL is not set, mirroring
-test_pg_graph_doc_parity.py. Each test gets its own uuid-prefixed
-schema/table (dropped in teardown) for parallel-safe isolation.
+그래프 탐색의 배치 처리와 가용성 검사, 벡터 필터의 SQL 변환과 차원 및 이름 검사를 다룬다.
+문서 저장소의 한국어 키워드 검색도 확인한다.
+
+실서버 설정이 없으면 건너뛴다. 각 시험은 고유한 스키마나 표를 쓰고 끝에 지운다.
 """
 
 from __future__ import annotations
@@ -208,7 +205,7 @@ class TestRequireAvailableGuard:
 
 
 # ---------------------------------------------------------------------------
-# PgVectorStore — _build_where_sql operator table (pure function, no DB needed)
+# _build_where_sql이 각 필드 조건을 SQL로 바꾸는지 확인한다.
 # ---------------------------------------------------------------------------
 
 
@@ -414,7 +411,7 @@ class TestPgVectorStoreDirect:
             with pg_engine.begin() as conn:
                 conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
 
-    @pytest.mark.parametrize("stored", ["[]", "0", "false", "[1]"])
+    @pytest.mark.parametrize("stored", ["null", "[]", "0", "false", "[1]"])
     def test_metadata_that_is_not_an_object_has_no_readable_owner(self, pg_engine, stored) -> None:
         from opencrab.pack.write_gate import CONFLICT_UNVERIFIABLE, source_identity_conflict
 
@@ -1359,3 +1356,24 @@ class TestPgDocSourceIntegritySnapshot:
             assert store.get_source_scoped_exact("source", ["old-pack"]) is None
         finally:
             _drop_schema(pg_engine, schema)
+
+
+@pytest.mark.parametrize("raw", ["null", "[]", '"broken"'])
+def test_pg_corrupt_nearest_does_not_take_a_scoped_place(pg_engine, raw):
+    """팩 열이 일치하는 손상 행이 정상 행을 밀어내지 않는다."""
+    table = f"t{uuid.uuid4().hex[:8]}_rank"
+    store = PgVectorStore(pg_engine, embedding_function=_fake_embed(4), dim=4, collection_name=table)
+    try:
+        store.upsert_precomputed(
+            ["A", "B", "C"], [{"pack_id": "one", "space": "resource"}] * 3, ["bad", "near", "far"],
+            [_fake_embed(4)(["A"])[0], [1, 0, 0, 0], [-1, 0, 0, 0]],
+        )
+        with pg_engine.begin() as conn:
+            conn.execute(text(f"UPDATE {table} SET metadata=CAST(:raw AS jsonb) WHERE node_id='bad'"), {"raw": raw})
+        assert store.get_by_id("bad")["property_decode_error"] is True
+        for where in ({"pack_id": "one"}, {"pack_id": {"$in": ["one", "two"]}}, {"space": "resource"}):
+            assert [hit["id"] for hit in store.query("A", 2, where)] == ["near", "far"]
+    finally:
+        store.close()
+        with pg_engine.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS {table}"))

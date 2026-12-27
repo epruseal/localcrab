@@ -102,7 +102,8 @@ import stat
 import struct
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -120,6 +121,7 @@ from opencrab.stores._ann_rows import (
     remove_stale_tmp,
 )
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
+from opencrab.stores._json import dump_props
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sqlite_base import _SqliteConnMixin
 from opencrab.stores._vector_base import (
@@ -330,17 +332,54 @@ _EXACT_STATE_ATTEMPTS = 3
 _PACK_KNN_MAX = 32
 
 
-def _decode_metadata(raw: Any) -> dict[str, Any]:
-    """Stored metadata as a dict, whatever the column actually holds.
+def _decode_metadata(raw: Any) -> tuple[dict[str, Any], bool]:
+    """Check only the object shape during scans. The writer validates nested values."""
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        decoded = None
+    if isinstance(decoded, dict):
+        return decoded, False
+    return {}, True
 
-    Both an SQL NULL and the JSON text ``null`` are reachable on rows written
-    outside this store, and the contract promises callers a dict they can
-    spread into a new one.
-    """
-    if not raw:
-        return {}
-    decoded = json.loads(raw)
-    return decoded if isinstance(decoded, dict) else {}
+
+def _metadata_fields(raw: Any) -> dict[str, Any]:
+    meta, corrupted = _decode_metadata(raw)
+    if corrupted:
+        return {"metadata": meta, "property_decode_error": True}
+    return {"metadata": meta}
+
+
+_query_corrupt_ids: ContextVar[set[str] | None] = ContextVar("query_corrupt_ids", default=None)
+
+
+def _warn_corrupt_metadata(count: int) -> None:
+    if count:
+        logger.warning("cannot read vector metadata: code=vector_metadata_corrupt rows=%d", count)
+
+
+@contextlib.contextmanager
+def _collect_corrupt_metadata() -> Iterator[None]:
+    """Count each row once across packs, ANN blocks and exact retries of one query."""
+    ids: set[str] = set()
+    token = _query_corrupt_ids.set(ids)
+    try:
+        yield
+    finally:
+        _query_corrupt_ids.reset(token)
+    _warn_corrupt_metadata(len(ids))
+
+
+def _report_corrupt_ids(ids: Iterable[str]) -> None:
+    seen = _query_corrupt_ids.get()
+    if seen is None:
+        _warn_corrupt_metadata(sum(1 for _ in ids))
+    else:
+        seen.update(ids)
+
+
+def _report_corrupt_hits(hits: list[dict[str, Any]]) -> None:
+    _report_corrupt_ids(hit["id"] for hit in hits if hit.get("property_decode_error"))
 
 
 def _sign_bits(vec: list[float]) -> bytes:
@@ -789,6 +828,7 @@ class SqliteVecStore(_SqliteConnMixin):
     def _insert_params(
         self, _id: str, text: str, meta: dict[str, Any], vec: list[float]
     ) -> tuple:
+        metadata = dump_props(meta)
         if self._has_bit_column:
             return (
                 _id,
@@ -796,14 +836,14 @@ class SqliteVecStore(_SqliteConnMixin):
                 self._serialize(vec),
                 _sign_bits(vec),
                 text,
-                json.dumps(meta),
+                metadata,
             )
         return (
             _id,
             slot_owner(meta),
             self._serialize(vec),
             text,
-            json.dumps(meta),
+            metadata,
         )
 
     def _require_version_free(self, conn, ids, *, inserting: bool = True) -> None:
@@ -1108,6 +1148,7 @@ class SqliteVecStore(_SqliteConnMixin):
     # Query operations
     # ------------------------------------------------------------------
 
+    @_collect_corrupt_metadata()
     def query(
         self,
         query_text: str,
@@ -1134,7 +1175,7 @@ class SqliteVecStore(_SqliteConnMixin):
 
         predicate = _predicate(terms)
         pack_values = _pack_values(terms)
-        pack_only = _is_pack_only(terms) and pack_values is not None
+        pack_only = _all_terms_test_pack_id(terms) and pack_values is not None
         row_predicate: _RowPredicate | None = None
         # #810 HS1 design 5.4 (second row): with no version in the scope the condition is the
         # prefix test alone. A pack-only filter then keeps the KNN size and reads of a call
@@ -1292,8 +1333,10 @@ class SqliteVecStore(_SqliteConnMixin):
         finally:
             if snapshot_opened:
                 conn.rollback()
-        return [{"id": row[0], "metadata": _decode_metadata(row[1]), "distance": float(row[2])}
+        hits = [{"id": row[0], **_metadata_fields(row[1]), "distance": float(row[2])}
                 for row in rows if row[2] is not None]  # SQLite gives NULL for NaN.
+        _report_corrupt_hits(hits)
+        return hits
 
     def warm(self) -> bool:
         """Load the ANN cache that the first query over many packs needs (#959).
@@ -1364,6 +1407,7 @@ class SqliteVecStore(_SqliteConnMixin):
         sql += " ORDER BY distance"
         found = self._conn.execute(sql, params).fetchall()
         rows = [self._knn_row(row) for row in found]
+        _report_corrupt_hits(rows)
         if pack is None:
             for row, raw in zip(rows, found):
                 row["partition"] = raw["pack_id"]
@@ -1375,7 +1419,7 @@ class SqliteVecStore(_SqliteConnMixin):
         return {
             "id": row["node_id"],
             "document": row["document"],
-            "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
+            **_metadata_fields(row["metadata"]),
             "distance": float(row["distance"]),
         }
 
@@ -1693,22 +1737,15 @@ class SqliteVecStore(_SqliteConnMixin):
             + ("" if partitions is None else f" WHERE c.{partition_column} IN (SELECT value FROM json_each(?))"),
             () if partitions is None else (json.dumps(partitions),),
         )
+        corrupt: list[str] = []
         while block := cursor.fetchmany(_VEC0_K_MAX):
-            distances = None
             for node_id, raw in block:
-                try:
-                    matches = _matches(predicate, json.loads(raw) if raw else {}, node_id)
-                except Exception:
-                    if distances is None:
-                        try:
-                            distances = self._knn_distances(qvec, [row[0] for row in block])
-                        except Exception:
-                            distances = {}
-                    if node_id in distances and distances[node_id] is None:
-                        continue
-                    raise
-                if matches:
+                meta, failed = _decode_metadata(raw)
+                if failed:
+                    corrupt.append(node_id)
+                if _matches(predicate, meta, node_id):
                     ids.append(node_id)
+        _report_corrupt_ids(corrupt)
         # vec0 then reads the vectors of that pack only. More packs keep one KNN: a KNN for each
         # pack would put rows with the same distance in another order.
         return self._knn_of_ids(qvec, ids, n_results, partitions[0] if partitions and len(partitions) == 1 else None)
@@ -1733,7 +1770,9 @@ class SqliteVecStore(_SqliteConnMixin):
                 k, sum(distance is not None for distance in distances.values()),
             ):
                 raise sqlite3.DatabaseError("restricted KNN returned fewer rows than matched ids")
-        return [self._knn_row(r) for r in found]
+        hits = [self._knn_row(r) for r in found]
+        _report_corrupt_hits(hits)
+        return hits
 
     # ------------------------------------------------------------------
     # The space of each row of the ANN cache (#1307)
@@ -1755,6 +1794,7 @@ class SqliteVecStore(_SqliteConnMixin):
             return True
         if cache.meta_column is None or not self._ann_space_lock.acquire(blocking=limit is None):
             return False
+        corrupt: list[str] = []
         try:
             unknown = rows[cache.spaces[rows] == _SPACE_UNKNOWN][:limit]
             for start in range(0, len(unknown), _ANN_BLOCK_MAX):
@@ -1765,11 +1805,13 @@ class SqliteVecStore(_SqliteConnMixin):
                     " WHERE a.rowid IN (SELECT value FROM json_each(?))",
                     (json.dumps(rowids),),
                 ).fetchall())
-                cache.spaces[block] = [
-                    _SPACE_READ if _is_revision(cache.ids[row])
-                    else _SPACE_CODES.get(spaces.get(rowid), _SPACE_READ)
-                    for row, rowid in zip(block, rowids)
-                ]
+                codes = []
+                for row, rowid in zip(block, rowids):
+                    space = spaces.get(rowid)
+                    if space == b"":
+                        corrupt.append(cache.ids[row])
+                    codes.append(_SPACE_READ if _is_revision(cache.ids[row]) else _SPACE_CODES.get(space, _SPACE_READ))
+                cache.spaces[block] = codes
         except sqlite3.Error as exc:
             logger.warning(
                 "the spaces of the vector rows were not read, the metadata of each row decides: "
@@ -1779,6 +1821,7 @@ class SqliteVecStore(_SqliteConnMixin):
             return False
         finally:
             self._ann_space_lock.release()
+        _report_corrupt_ids(corrupt)
         return bool(cache.spaces[rows].all())
 
     @staticmethod
@@ -2845,12 +2888,18 @@ class SqliteVecStore(_SqliteConnMixin):
         finally:
             if own_snapshot:
                 conn.rollback()
-        return [
-            index
-            for index, rowid in zip(block.tolist(), rowids)
-            if rowid in metadata
-            and _matches(predicate, _decode_metadata(metadata[rowid]), cache.ids[index])
-        ]
+        matched: list[int] = []
+        corrupt: list[str] = []
+        for index, rowid in zip(block.tolist(), rowids):
+            if rowid not in metadata:
+                continue
+            meta, failed = _decode_metadata(metadata[rowid])
+            if failed:
+                corrupt.append(cache.ids[index])
+            if _matches(predicate, meta, cache.ids[index]):
+                matched.append(index)
+        _report_corrupt_ids(corrupt)
+        return matched
 
     def _ann_hamming(self, cache: _AnnCache, qvec: list[float]) -> Any:
         """hamming(sign(qvec), bit matrix) of every cache row via numpy XOR+bitwise_count
@@ -2930,15 +2979,8 @@ class SqliteVecStore(_SqliteConnMixin):
                     null_distance = False
                 if null_distance:
                     continue
-            meta = json.loads(row["metadata"]) if row["metadata"] else {}
-            scored.append(
-                {
-                    "id": row["node_id"],
-                    "document": row["document"],
-                    "metadata": meta,
-                    "distance": float(row["distance"]),
-                }
-            )
+            scored.append(self._knn_row(row))
+        _report_corrupt_hits(scored)
         scored.sort(key=lambda x: x["distance"])
         return scored
 
@@ -2985,13 +3027,10 @@ class SqliteVecStore(_SqliteConnMixin):
                     "id": row["node_id"],
                     "embedding": list(struct.unpack(f"{len(blob) // 4}f", blob)),
                     "document": row["document"],
-                    # NULL metadata is reachable for externally written rows
-                    # (get_by_id/_knn guard it the same way), and so is the
-                    # literal JSON ``null``, which decodes to None rather than
-                    # a dict and would break every caller that spreads this.
-                    "metadata": _decode_metadata(row["metadata"]),
+                    **_metadata_fields(row["metadata"]),
                 }
             )
+        _report_corrupt_hits(records)
         return records
 
     def import_vectors(
@@ -3066,10 +3105,13 @@ class SqliteVecStore(_SqliteConnMixin):
         ).fetchone()
         if row is None:
             return None
+        fields = _metadata_fields(row["metadata"])
+        if fields.get("property_decode_error"):
+            _warn_corrupt_metadata(1)
         return {
             "id": row["node_id"],
             "document": row["document"],
-            "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
+            **fields,
         }
 
     def count(self) -> int:
@@ -3155,7 +3197,7 @@ def _pack_values(terms: list[WhereTerm]) -> list[str] | None:
     return None
 
 
-def _is_pack_only(terms: list[WhereTerm]) -> bool:
+def _all_terms_test_pack_id(terms: list[WhereTerm]) -> bool:
     return all(term.field == "pack_id" for term in terms)
 
 
@@ -3163,10 +3205,11 @@ def _space_sql(column: str) -> str:
     """SQL of the space in the metadata JSON ``column``, or NULL when each row must be read (#1307).
 
     Python keeps the last one of two equal keys and SQLite the first one. So two of them give NULL,
-    also when one has an escape.
+    also when one has an escape. An empty BLOB marks corrupt metadata. JSON cannot produce a BLOB.
     """
-    return (f"(SELECT CASE count(*) WHEN 1 THEN max(value) END FROM"
-            f" json_each(CASE WHEN json_valid({column}) THEN {column} END) WHERE key = 'space')")
+    return (f"CASE WHEN json_valid({column}) THEN"
+            f" (SELECT CASE WHEN count(*) = 1 THEN max(value) WHEN json_type({column}) != 'object' THEN x'' END"
+            f" FROM json_each({column}) WHERE key = 'space') ELSE x'' END")
 
 
 def _is_revision(row_id: Any) -> bool:
@@ -3180,7 +3223,7 @@ def _space_filter(where: dict[str, Any] | None, version: _RowPredicate | None) -
 def _space_filter_for_terms(terms: list[WhereTerm], version: _RowPredicate | None) -> _SpaceFilter | None:
     """Use the space array for one space test and any pack tests (#1307)."""
     if version is not None:
-        if not version.spaces or not _is_pack_only(terms):
+        if not version.spaces or not _all_terms_test_pack_id(terms):
             return None
         pack, spaces = version.base, version.spaces
     else:
@@ -3239,10 +3282,8 @@ def _replace_vector_metadata(conn: Any, table: str, key: tuple[str, str], metada
 
 def _metadata_space(raw: Any) -> Any:
     """The space that a filter sees in the metadata ``raw``, or None."""
-    try:
-        space = json.loads(raw).get("space")
-    except (AttributeError, TypeError, ValueError):
-        return None
+    meta, _ = _decode_metadata(raw)
+    space = meta.get("space")
     return space if isinstance(space, str) else None
 
 
@@ -3257,7 +3298,10 @@ def _predicate(terms: list[WhereTerm]) -> Callable[[dict[str, Any]], bool] | Non
         return None
 
     def match(meta: dict[str, Any]) -> bool:
-        return all(_read_field(meta, term.field) in term.values for term in terms)
+        for term in terms:
+            if _read_field(meta, term.field) not in term.values:
+                return False
+        return True
 
     return match
 
