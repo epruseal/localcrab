@@ -188,10 +188,15 @@ def registry_title(row: dict[str, Any]) -> str:
 IMPORT_PREFIX = ":import:"
 
 
+def is_import_tag(value: str | None) -> bool:
+    """불러오기 예약 표식만 구별한다. 같은 접두사의 옛 팩 이름도 있다."""
+    return bool(value and re.fullmatch(IMPORT_PREFIX + "[0-9a-f]{32}", value))
+
+
 def fork_source(row: Mapping[str, Any]) -> str | None:
     """The source pack of a fork. The mark of an open import is not one."""
     value = row.get("forked_from")
-    return None if value and re.fullmatch(IMPORT_PREFIX + "[0-9a-f]{32}", value) else value
+    return None if is_import_tag(value) else value
 
 
 def origin_fields(row: dict[str, Any], user_id: str) -> dict[str, Any]:

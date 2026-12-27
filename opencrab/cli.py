@@ -2283,7 +2283,9 @@ def packs_backfill_pack_id(
     holder message on timeout. Other writers wait for this command in turn.
     A dry run does not take write.lock.
 
-    The command writes the graph only. With ``SINGLE_SQLITE_FILE`` it writes
+    The command writes the graph only. In a five-file layout, --apply refuses
+    changes to an incomplete import (``incomplete_import``).
+    With ``SINGLE_SQLITE_FILE`` it writes
     nothing and exits 1 when a changed row belongs to a pack that cannot take
     writes (``refused_packs``), when the plan makes a cross-pack edge
     (``new_cross_pack_edges``), or when a document, source or vector of a node
@@ -2345,8 +2347,15 @@ def _backfill_five_files(cfg: Any, plan: dict[str, Any]) -> dict[str, Any]:
     """Write one ``backfill-pack-id`` plan to graph.db. The caller holds write.lock."""
     from dataclasses import asdict
 
+    from opencrab.pack.provenance_backfill import touches_import
     from opencrab.stores.factory import make_graph_store
 
+    registry = Path(cfg.local_data_dir) / "opencrab.db"
+    try:
+        if touches_import(registry, plan["records"]):
+            raise click.ClickException("incomplete_import: 미완료 불러오기에 속한 행이 있어 아무것도 쓰지 않았습니다.")
+    except (OSError, sqlite3.Error) as exc:
+        raise click.ClickException("등록부를 확인하지 못해 아무것도 쓰지 않았습니다.") from exc
     graph = make_graph_store(cfg)
     try:
         if not graph.available:

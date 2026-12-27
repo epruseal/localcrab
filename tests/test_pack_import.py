@@ -421,6 +421,37 @@ def test_backfill_after_verify(tmp_path, monkeypatch):
         assert not e.graph.get_node("Document", "unrelated").get("pack_id")
 
 
+@pytest.mark.parametrize("status", ["creating", "partial"])
+def test_backfill_targets_only_changes(tmp_path, monkeypatch, status):
+    """미완료 팩의 기존 행은 다른 팩의 보충을 막지 않는다. 엣지만 받는 경우도 보호한다."""
+    with _target(tmp_path, monkeypatch) as e:
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        ownership.create_pack(e.sql, e.user_id, "pending")
+        e.node("existing", pack="pending")
+        _registry(e, "UPDATE packs SET status=:s, forked_from=:tag WHERE pack_id='pending'",
+                  s=status, tag=ownership.IMPORT_PREFIX + "a" * 32)
+        e.graph.upsert_node("Document", "older", {"title": "old"}, space_id="resource")
+        command = ["packs", "backfill-pack-id", "--apply", "--assume-pack-id"]
+        runner = CliRunner()
+        assert runner.invoke(cli.main, [*command, PACK]).exit_code == 0
+        assert e.graph.get_node("Document", "older")["pack_id"] == PACK
+        conn = e.graph._conn
+        conn.execute("UPDATE graph_nodes SET properties=json_set(properties,'$.pack','pending') "
+                     "WHERE node_id='existing'")
+        conn.commit()
+        refused = runner.invoke(cli.main, [*command, PACK])
+        assert refused.exit_code == 1 and "incomplete_import" in refused.output
+        assert e.graph.get_node("Document", "existing")["pack"] == "pending"
+        conn.execute("UPDATE graph_nodes SET properties=json_remove(properties,'$.pack') WHERE node_id='existing'")
+        conn.commit()
+        e.graph.upsert_edge("Document", "older", "cites", "Document", "a", {})
+        refused = runner.invoke(cli.main, [*command, "pending"])
+        assert refused.exit_code == 1 and "incomplete_import" in refused.output
+        assert not e.graph.get_edge("Document", "older", "cites", "Document", "a").get("pack_id")
+        _registry(e, "UPDATE packs SET forked_from=':import:legacy' WHERE pack_id='pending'")
+        assert runner.invoke(cli.main, [*command, "pending"]).exit_code == 0
+
+
 def test_concurrent(tmp_path, monkeypatch):
     """다른 연결이 원문을 선점하거나 예약을 바꾸면 멈춘다."""
     with _target(tmp_path, monkeypatch) as e:
