@@ -22,6 +22,7 @@ from opencrab.common.graph_identity import EdgeIdentityConflict, NodeIdentityCon
 from opencrab.grammar import causal
 from opencrab.grammar.manifest import SPACES, node_space
 from opencrab.ontology.claim_status import CLAIM, NEXT, STALE
+from opencrab.ontology.impact import node_name
 from opencrab.pack.request_items import item_problem
 from opencrab.pack.write_gate import public_properties
 from opencrab.services import result_caps
@@ -933,49 +934,65 @@ def _basis_missing(edge: dict[str, Any]) -> list[str]:
     return causal.missing(from_space, edge.get("relation") or "", to_space, edge["rel_props"])
 
 
+def _end_props(props: dict[str, Any]) -> dict[str, Any]:
+    """What an edge list of one node tells about an end of an edge (#1340)."""
+    return {"id": props.get("id"), "name": node_name(props), "space": props.get("space"), "pack_id": props.get("pack_id")}
+
+
 @tool(
     "ontology_list_edges",
     {
         "description": (
-            "List edges, optionally of one pack, ordered by source id, relation and target id. "
-            "total is the number of returned edges; truncated is true when more edges exist. "
+            "List edges, of one pack or one node if given, ordered by source id, relation and target id. "
+            "total counts the returned edges. If truncated is true, read on with offset. "
             "Details: tool_search."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "node_id": {"type": "string", "description": "Only edges from or to this node."},
                 "pack_id": {"type": "string", "description": "Optional pack_id filter."},
                 "pack_family": {
                     "type": ["string", "null"],
-                    "description": (
-                        "Optional pack family, with the rules of ontology_query. "
-                        "Joined with pack_id (union)."
-                    ),
+                    "description": "Pack family (see ontology_query), added to pack_id.",
                 },
-                "limit": {
-                    "type": "integer",
-                    "description": (
-                        "Maximum results, 0 or more (default 200). 0 returns an "
-                        "empty page without truncated."
-                    ),
-                    "default": 200,
-                },
+                "limit": {"type": "integer", "description": "Maximum results (default 200).", "default": 200},
+                "offset": {"type": "integer", "description": "Edges to skip.", "default": 0},
             },
             "required": [],
         },
     },
     details=(
-        "List edges, optionally filtered by pack_id. "
-        "The filter keeps the edges that belong to the pack: the edge's own pack_id, or the pack of its "
+        "List edges, optionally filtered by node_id and pack_id. "
+        "node_id keeps the edges that have this node at one end or at both. source_props and target_props then "
+        "have only id, name (or null), space and pack_id: read the rest with ontology_get_node. "
+        "A node that does not exist, a node that you cannot read and a node without edges give the same "
+        "empty list. (#1340) "
+        "pack_id keeps the edges that belong to the pack: the edge's own pack_id, or the pack of its "
         "source node when it has none. An end of the edge can be in another readable pack: see "
         "source_props.pack_id and target_props.pack_id (#1297). "
         "Useful for inspecting graph relationships after ingest. "
         "Edges are ordered by source id, relation and target id. total is the number of "
-        "returned edges; truncated is true when more edges exist. "
+        "returned edges; truncated is true when more edges exist. To read them, add limit to offset. Do not add "
+        "total: it can be less than limit, because rows are withheld after the page is cut. "
         "An edge with a version revision (vrev:) at either end is left out (#841). "
         "An edge that says that one thing changes another has basis_missing when its method "
         "or its evidence_ids is absent or not valid (#1091). "
     ) + _DECODE_ERROR_NOTE,
+    argument_details={
+        "limit": (
+            "Maximum results, 0 or more (default 200). 0 returns an "
+            "empty page without truncated."
+        ),
+        "offset": (
+            "Number of edges to skip in the order of the list (default 0). Past the end the page is "
+            "empty and has no truncated."
+        ),
+        "pack_family": (
+            "Optional pack family, with the rules of ontology_query. "
+            "Joined with pack_id (union)."
+        ),
+    },
     order=6,
     access=AccessTier.READ,
 )
@@ -983,8 +1000,10 @@ def ontology_list_edges(
     pack_id: str | None = None,
     limit: int = 200,
     pack_family: str | None = None,
+    node_id: str | None = None,
+    offset: int = 0,
 ) -> dict[str, Any]:
-    """List edges, optionally filtered by pack_id or pack_family (#779).
+    """List edges, optionally filtered by pack_id or pack_family (#779), and by node_id (#1340).
 
     #147: routed through ``export_edges_scoped``, not ``export_edges``.
     The scoped predicate requires BOTH endpoints to be in the caller's
@@ -1002,23 +1021,31 @@ def ontology_list_edges(
     #995: one edge more than ``limit`` is read, so ``truncated`` needs no count of
     all edges. It is decided before the rows that do not decode are removed, so it
     is also true when fewer than ``limit`` edges remain.
+
+    #1340: the answer for a ``node_id`` does not tell if the node exists. An edge of it
+    has the short ends of ``_end_props``, because a node can have hundreds of edges.
     """
     from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
+    from opencrab.services.node_listing import checked_offset
     from opencrab.services.pack_selection import narrow_to_named, validate_pack_family
 
     try:
         pack_family = validate_pack_family(pack_family)
         limit = _checked_limit(limit)
+        offset = checked_offset(_whole(offset))
     except ValueError as exc:
         return {"error": str(exc)}
 
     ctx = _get_context()
     graph = ctx["graph"]
     pack_id = _clean_str(pack_id) if pack_id else None
+    chosen: dict[str, Any] = {"node_id": _clean_str(node_id)} if node_id else {}
 
     scope = _current_read_scope(ctx)
     effective, _, warnings = narrow_to_named(scope, [pack_id] if pack_id else None, pack_family)
-    choice = _pack_choice_fields(pack_family, warnings)
+    choice = {f"{name}_filter": value for name, value in chosen.items()} | _pack_choice_fields(pack_family, warnings)
+    if offset:
+        chosen["offset"] = offset
 
     # #147: no hasattr() guard around export_edges_scoped, deliberately. The
     # old guard around export_edges was harmless because its fallback was a
@@ -1028,7 +1055,8 @@ def ontology_list_edges(
     # re-raised rather than folded into the operational-error branch below.
     try:
         named = bool(pack_id) or pack_family is not None
-        rows = graph.export_edges_scoped(sorted(scope), limit=limit + 1, owner_packs=effective if named else None)
+        rows = graph.export_edges_scoped(
+            sorted(scope), limit=limit + 1, owner_packs=effective if named else None, **chosen)
         edges, decode_errors = _drop_decode_errors(rows[:limit])
         hidden = ("source_props", "target_props", "rel_props")
         edges = [
@@ -1038,6 +1066,8 @@ def ontology_list_edges(
         for edge in edges:
             if lacking := _basis_missing(edge):
                 edge["basis_missing"] = lacking
+            if node_id:
+                edge["source_props"], edge["target_props"] = map(_end_props, (edge["source_props"], edge["target_props"]))
         response: dict[str, Any] = {
             "edges": edges, "total": len(edges), "pack_id_filter": pack_id, **choice,
         }

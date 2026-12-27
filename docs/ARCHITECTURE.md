@@ -1240,7 +1240,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   가중치는 `query.py`의 `_EDGE_WEIGHTS`다. 그래프 확장이 이웃의 점수에도 쓰지만, 재정렬은 그 점수가 아니라 저장소가 준 차례를
   쓴다. 그래서 가중치가 이웃의 순위를 바꾸는 것은 재정렬을 끈(`use_rerank=false`) 질의뿐이다(#1221).
 - 그 노드와 이 질의의 다른 결과를 잇는 엣지가 더 있으면 그 수를 `more_edges`에 적는다. 그래프 확장이 만든 `graph_context`에도 적는다. 그래서
-  어느 결과도 보여 주지 않은 엣지가 있으면 두 끝의 결과가 모두 수로 알린다. 나머지는 `ontology_list_edges`로 읽는다.
+  어느 결과도 보여 주지 않은 엣지가 있으면 두 끝의 결과가 모두 수로 알린다. 나머지는 `ontology_list_edges`에 `node_id`를 주어 읽는다(#1340).
 - 칸은 그래프 확장의 것과 같다. `anchor_id`는 엣지의 다른 끝이고 `depth`는 1이다. 방향은 `edge_endpoints`에 있다.
 - 이미 있는 `graph_context`의 값은 바꾸지 않는다. 순위와 점수도 바뀌지 않는다. 재순위가 `graph_context`의 글을 읽으므로 그 앞에서 붙이면 안 된다.
 - `null`은 이 질의의 다른 결과와 이어진 엣지를 찾지 못했다는 뜻이다. 노드에 관계가 없다는 뜻이 아니다. 읽지 못했을 때는 `warnings`가 알린다.
@@ -1259,7 +1259,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - 노드의 공간이 `evidence`나 `resource`이면 싣지 않는다. 저장된 공간이 없으면 노드 유형의 공간으로 본다. 원문만 있는 결과와 개정본(`vrev:`)에도 싣지
   않는다. 자료만 있는 답은 이 칸 때문에 길어지지 않는다.
 - `name`은 두 끝 가운데 이 결과가 아닌 쪽의 이름이다. `ontology_impact`와 같은 규칙(`node_name`)이고, 이름이 없으면 `null`이다.
-- 관계가 더 있으면 `more_relations`가 `true`다. 그 노드의 이웃은 `ontology_impact`로, 팩의 모든 엣지는 `ontology_list_edges`로 읽는다.
+- 관계가 더 있으면 `more_relations`가 `true`다. 그 노드의 모든 관계는 `ontology_list_edges`에 `node_id`를 주어 읽는다(#1340).
   관계를 찾지 못했으면 두 칸이 모두 없다. 자기 자신으로 가는 엣지는 싣지도 세지도 않는다.
 - 그래프 확장과 같은 `find_neighbors`(한 홉, 양쪽 방향)로 읽는다. 팩 범위와 `spaces`의 검사도, 관계와 방향의 갈래마다 하나씩 도는 차례도 같다.
   `spaces`를 주면 그 밖의 상대는 나오지 않고, `more_relations`도 세지 않는다.
