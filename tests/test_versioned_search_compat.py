@@ -247,18 +247,18 @@ def test_first_version_raced_into_the_vector_cut_is_dropped_and_the_cut_is_refil
 
 
 def _fts_calls(e: SearchEnv, version, spaces=None) -> tuple[list[str], int]:
-    """원문 FTS 레그의 결과 원문 id와 그 호출의 SQL space 거르기 횟수."""
+    """원문 FTS 레그의 결과 원문 id와 그 호출이 후보를 SQL로 거른 횟수."""
     from opencrab.stores import _source_fts_rank as frank
 
     filters = {"n": 0}
-    real = frank._space_filter
+    real = frank._revision_filter
 
-    def spy(conn, scope, rowids):
+    def spy(conn, condition, rowids):
         filters["n"] += 1
-        return real(conn, scope, rowids)
+        return real(conn, condition, rowids)
 
     with e.monkeypatch.context() as m:
-        m.setattr(frank, "_space_filter", spy)
+        m.setattr(frank, "_revision_filter", spy)
         hits = e.docs.keyword_search("omega", pack_ids=[PACK], limit=20, spaces=spaces,
                                      **({"version": version} if version is not None else {}))
     return [h["source_id"] for h in hits], filters["n"]
@@ -281,10 +281,10 @@ def test_version_store_without_versions_keeps_the_fts_cost(tmp_path, monkeypatch
         got, filters = _fts_calls(e, scope)
         assert got == plain
         assert filters == 0
-        # space 조건이 있으면 그 조건만 SQL로 거르고 결과는 판본 없는 호출과 같다.
+        # space 조건도 행 지도로 거르고(#1307) 결과는 판본 없는 호출과 같다.
         plain_s, plain_filters = _fts_calls(e, None, ["resource"])
         got_s, got_filters = _fts_calls(e, scope, ["resource"])
-        assert got_s == plain_s and got_filters == plain_filters == 1
+        assert got_s == plain_s and plain_s and got_filters == plain_filters == 0
         # 해석 뒤 생긴 첫 개정본 행은 결과에 없다.
         e.record(batch(law_item("law:Z:1", "z", body="zz-near omega raced", valid_from="2025-01-01")))
         full, _ = _fts_calls(e, None)

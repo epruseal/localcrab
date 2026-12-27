@@ -362,3 +362,38 @@ def test_a_graph_that_the_baseline_turned_off_is_not_a_failure():
     assert hybrid._graph_expand(["a"], 1, 5, pack_ids=[PACK], warnings=lines) == [] and lines == []
     pair = [{"node_id": "a"}, {"node_id": "b"}]  # 결과가 둘이면 서로의 엣지도 읽는다(#1151).
     assert hybrid._result_links(pair, [PACK], None, lines) == {} and lines == []
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_rest_warns_only_if_the_wider_search_fails(world, monkeypatch, caplog, closed):
+    _NO_VECTOR(world, monkeypatch)
+    question = "qqqzzz"
+    normal = rest(world, monkeypatch, question)
+    assert normal["results"] == normal["keyword_fallback"] == [] and "warnings" not in normal
+
+    if closed:
+        monkeypatch.setattr(world.dep.graph, "_available", False)
+    else:
+        monkeypatch.setattr(world.dep.graph, "search_nodes", _boom)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="opencrab.ontology.query"):
+        found = rest(world, monkeypatch, question)
+    assert _without_lines(found) == normal
+    assert found["warnings"] == found["spaces_filter_warnings"] == [leg_failure.FALLBACK_FAILED]
+    for value in (MARK, QUESTION, question, PACK):
+        assert value not in found["warnings"][0]
+    if not closed:
+        lines = [r.getMessage() for r in caplog.records if r.name == "opencrab.ontology.query" and r.levelno >= logging.WARNING]
+        assert lines == ["Graph keyword search failed (RuntimeError)"]
+    hit = rest(world, monkeypatch)
+    assert hit["results"] and leg_failure.FALLBACK_FAILED not in hit.get("warnings", [])
+
+
+@pytest.mark.parametrize("error", [MemoryError, RecursionError, VersionEpochMismatchError])
+def test_wider_search_propagates_query_errors(world, monkeypatch, error):
+    def fail(*args, **kwargs):
+        raise error()
+
+    monkeypatch.setattr(world.dep.graph, "search_nodes", fail)
+    with pytest.raises(error):
+        world.dep.hybrid.keyword_search("qqqzzz", pack_ids=[PACK])

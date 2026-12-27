@@ -42,6 +42,12 @@ def failed_checks(report: dict) -> list[tuple[str, str, str, object]]:
             for sc in report.get("scenarios", []) for st in sc["steps"] for c in st["checks"] if not c["ok"]]
 
 
+def failure(report: dict, ran: subprocess.CompletedProcess) -> str:
+    """실패 문장. 글자열이 아닌 값은 pytest가 짧게 줄여 멈춘 자리의 스택이 CI 기록에 남지 않는다(#1185)."""
+    lines = [f"{sid} / {step} / {name}: {detail}" for sid, step, name, detail in failed_checks(report)]
+    return "\n".join([str(report.get("reasons")), *lines, ran.stdout[-3000:], ran.stderr[-3000:]])
+
+
 def prepare_s0(tmp_path: Path) -> tuple[Path, Path]:
     corpus = tmp_path / "corpus"
     generated = run_script(["generate", "--preset", "S0", "--seed", "542", "--out", str(corpus)],
@@ -60,8 +66,7 @@ def check_group(tmp_path: Path, group: str) -> None:
     ran = run_script(["run", "--corpus", str(corpus), "--work", str(work), "--run-root", str(tmp_path / "faults"),
                       "--out", str(report_path), "--scenarios", ",".join(scenarios(group))], tmp_path, "search_faults.py")
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["verdict"] == "COMPLETE", (report.get("reasons"), failed_checks(report),
-                                             ran.stdout[-3000:], ran.stderr[-3000:])
+    assert report["verdict"] == "COMPLETE", failure(report, ran)
     assert ran.returncode == 0
     values = {s["id"]: s["value"] for s in report["scenarios"]}
     assert set(values) == set(scenarios(group))

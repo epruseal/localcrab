@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from opencrab.pack import export_neo4j_opencrab_ingest
+from tests.test_node_listing_583 import local  # noqa: F401
 
 
 class FakeGraphStore:
@@ -170,3 +171,77 @@ def test_a_node_limit_keeps_only_the_edges_between_written_nodes(tmp_path) -> No
 
     whole = export_neo4j_opencrab_ingest(Shrinking(), out, scope=frozenset({"p"}), node_limit=3, edge_limit=2)
     assert "truncated" not in whole and (whole["nodes"], whole["edges"]) == (3, 2)
+
+
+def test_export_hides_private_fields_after_assigning_ids(tmp_path):
+    """숨기는 속성 외에는 식별자와 파일의 글자가 그대로다."""
+    from opencrab.common.ids import canonical_json, stable_id
+    from opencrab.common.pack_anchor import FORK_CREATOR
+
+    private = {"owner_id": "sample-owner", "user_id": "sample-user"}
+    public = {"name": "sample", "space": "concept", "created_by": FORK_CREATOR, "evidence_ids": ["ev"]}
+    props = {**public, **private, "degree": 0, "forked_from": "old-pack"}
+    rel = {**private, "degree": 0, "confidence": 0.5}
+    node_id = stable_id("neo4j-node", props)
+    node = {"id": node_id, "label": "sample", "space": "concept", "node_type": "Concept",
+            "labels": ["Concept"], "properties": public, "evidence_refs": ["ev"]}
+    edge = {"from_id": node_id, "to_id": "b", "from_space": "concept", "to_space": "concept",
+            "relation": "related_to", "confidence": 0.5, "evidence_refs": [], "properties": rel,
+            "source_labels": [], "target_labels": []}
+    edge["id"] = stable_id("neo4j-edge", edge)
+    edge["properties"] = {"degree": 0, "confidence": 0.5}
+
+    class Graph(FakeGraphStore):
+        def export_nodes_scoped(self, pack_ids, limit):
+            return [{"props": props, "labels": ["Concept"]}]
+
+        def export_edges_scoped(self, pack_ids, limit):
+            return [{"source_props": props, "target_props": {"id": "b", "space": "concept"},
+                     "relation": "RELATED_TO", "rel_props": rel}]
+
+    out = tmp_path / "ingest.jsonl"
+    export_neo4j_opencrab_ingest(Graph(), out, scope=frozenset({"shared"}))
+    for path in (out, tmp_path / "export_status.json"):
+        text = path.read_text(encoding="utf-8")
+        assert all(value not in text for value in (*private.values(), "old-pack"))
+    expected = "".join(canonical_json({"kind": kind, "payload": payload}) + "\n"
+                       for kind, payload in (("node", node), ("edge", edge)))
+    assert out.read_bytes() == expected.encode()
+
+
+def test_exported_graph_loads_with_the_same_names_and_relation(local, tmp_path, monkeypatch):  # noqa: F811
+    """공개 팩을 읽는 두 사용자가 같은 파일을 얻는다. 소유자가 내보낸 파일을 다시 적재한다."""
+    from opencrab.auth import principal_scope
+    from opencrab.pack.assembler import _load_graph_data, _write_jsonl
+    from opencrab.pack.load import load_edges, load_nodes
+    from opencrab.pack.ownership import set_visibility
+    from opencrab.pack.read_scope import read_scope
+    from tests._version_env import PACK
+    from tests._write_entry_env import Deployment
+    from tests.test_node_listing_583 import FOREIGN
+
+    owner = local.bob.user_id
+    for key in ("a", "b"):
+        local.add(FOREIGN, key, "concept", "Concept", name=key, owner_id=owner)
+    local.graph.upsert_edge("Concept", "a", "related_to", "Concept", "b", {"owner_id": owner, "pack_id": FOREIGN})
+    set_visibility(local.sql, local.bob, FOREIGN, "public-read")
+    public = tmp_path / "public" / "ingest.jsonl"
+    export_neo4j_opencrab_ingest(local.graph, public, scope=read_scope(local.sql, local.alice))
+    assert owner not in public.read_text(encoding="utf-8")
+    out = tmp_path / "neo4j" / "opencrab_ingest.jsonl"
+    export_neo4j_opencrab_ingest(local.graph, out, pack_id=FOREIGN, scope=read_scope(local.sql, local.bob))
+    assert out.read_bytes() == public.read_bytes()
+    nodes, edges, *_ = _load_graph_data(tmp_path)
+    _write_jsonl(tmp_path / "nodes.jsonl", nodes)
+    _write_jsonl(tmp_path / "edges.jsonl", edges)
+    dep = Deployment(tmp_path / "target", monkeypatch, "single")
+    try:
+        ids = {}
+        with principal_scope(dep.principal):
+            assert load_nodes(PACK, tmp_path / "nodes.jsonl", dep.builder, ids) == (2, 0, 0)
+            assert load_edges(PACK, tmp_path / "edges.jsonl", dep.builder, ids) == (1, 0, 0)
+        assert sorted(n["props"]["name"] for n in dep.graph.export_nodes_scoped([PACK], 10)) == ["a", "b"]
+        [edge] = dep.graph.export_edges_scoped([PACK], 10)
+        assert (edge["source_props"]["id"], edge["relation"], edge["target_props"]["id"]) == ("a", "related_to", "b")
+    finally:
+        dep.close()

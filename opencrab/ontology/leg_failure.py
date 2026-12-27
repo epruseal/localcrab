@@ -15,6 +15,7 @@ BM25_FAILED = "bm25: the keyword search failed; results have no keyword matches"
 FTS_FAILED = "fts: the source text search failed; results have no source text matches"
 LINKS_FAILED = "graph: the relations between the results could not be read; graph_context may be missing"
 GRAPH_UNAVAILABLE = "graph: the store is not available; related nodes are missing"
+FALLBACK_FAILED = "graph: the wider keyword search failed; keyword_fallback may be missing matches"
 
 # The error name of a query in which no leg could search.
 SEARCH_FAILED = "search_failed"

@@ -225,9 +225,13 @@ class VersionScope:
         general = self.general_sql(expr, meta_space_sql)
         if not self.present:
             return general
-        rev_space = f" AND {self.space_sql(expr, 'source', spaces)}" if spaces else ""
         is_rev = self._sql(f"substr({expr}, 1, {_PREFIX_LEN}) = {_lit(PREFIX)}")
-        return f"({general} OR ({is_rev} AND {self.row_sql(expr, 'source')}{rev_space}))"
+        return f"({general} OR ({is_rev} AND {self.revision_sql(expr, spaces)}))"
+
+    def revision_sql(self, expr: str, spaces: list[str] | None) -> str:
+        """개정본 원문 행만 놓고 보는 조건: 수용과 개정본 노드의 space."""
+        rev_space = f" AND {self.space_sql(expr, 'source', spaces)}" if spaces else ""
+        return f"{self.row_sql(expr, 'source')}{rev_space}"
 
     def check_epoch(self, conn: Any) -> None:
         """레그 스냅숏의 기록선을 해석한 값과 비교한다(13절). 표식이 거짓이면 읽지 않는다."""

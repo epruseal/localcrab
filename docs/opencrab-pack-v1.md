@@ -328,6 +328,10 @@ opencrab export-neo4j-pack \
 The command also writes `neo4j/export_status.json` with exported node and edge
 counts, timestamp, pack filter, and output path.
 
+노드와 엣지 속성에서 `owner_id`와 `user_id`를 뺀다. 옛 포크 앵커의 `forked_from`도 뺀다.
+노드의 `degree`가 0이면 알 수 없는 값이므로 생략한다. 엣지의 0은 그대로 둔다.
+저장된 id가 없으면 속성을 숨기기 전의 값으로 id를 만든다.
+
 The export has all nodes and edges by default. `--node-limit` and `--edge-limit`
 set a limit. When a limit leaves rows out, the status also has these keys, and
 the exit code stays 0:

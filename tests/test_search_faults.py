@@ -54,10 +54,31 @@ def test_a_child_that_stops_making_progress_names_its_place(tmp_path, ended_by, 
     assert "in _wait_go" in str(failed.value)
 
 
+def test_a_child_that_waits_for_a_signal_wakes_up_often(monkeypatch, capsys):
+    """#1185: 잠들기 바로 앞에 온 SIGINT는 그 잠이 끝나야 처리된다. 한 번의 잠이 길면 자식이 끝나지 않는다."""
+    now, naps = [5.0], []
+    monkeypatch.setattr(faults.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(faults.time, "sleep", lambda seconds: (naps.append(seconds), now.__setitem__(0, now[0] + seconds)))
+    faults._stop_here("held", {"docs": 3}, 7)
+    assert capsys.readouterr().out == '@@ held {"docs": 3}\n'
+    assert max(naps) <= 0.1 and sum(naps) == pytest.approx(7, abs=0.1)
+
+
+def test_the_failure_text_keeps_the_place_where_a_child_stopped():
+    """#1185: 멈춘 자식의 스택이 줄마다 그대로 있어야 CI 기록만 보고 까닭을 안다."""
+    stack = "\n".join(f'  File "f{n}.py", line {n} in g{n}' for n in range(60))
+    report = {"reasons": ["not injected: ['C3']"], "scenarios": [{"id": "C3", "steps": [{"name": "injection", "checks": [
+        {"name": "confirmed", "ok": False, "detail": f"timed out; stderr {stack}"}, {"name": "other", "ok": True, "detail": "정상"}]}]}]}
+    text = s0.failure(report, SimpleNamespace(stdout="출력", stderr="오류"))
+    assert isinstance(text, str) and stack in text and "C3 / injection / confirmed: timed out" in text and "정상" not in text
+    assert text.startswith("[\"not injected: ['C3']\"]") and text.endswith("출력\n오류")
+
+
 @pytest.mark.parametrize("then", ["sys.exit(0)", "time.sleep(600)"])
 def test_a_child_over_the_limit_has_no_exit_status(tmp_path, monkeypatch, then):
     """#1185: 하네스의 상한이 지난 자식은 신호를 무시하고 정상으로 끝나거나 끝나지 않아도 시간 초과다."""
-    code = f"import signal, sys, time; signal.signal(signal.SIGALRM, lambda *_: {then}); print('@@ up 1', flush=True); time.sleep(600)"
+    code = (f"import signal, sys, time\nsignal.signal(signal.SIGALRM, lambda *_: {then})\n"
+            "print('@@ up 1', flush=True)\nwhile True:\n    time.sleep(0.05)")  # 긴 잠 하나면 그 앞에 온 신호를 놓친다.
     popen = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     child = faults.Child(popen, tmp_path / "child.log", "stub")
     assert child.wait_tag("up", 60), child.stderr_text()

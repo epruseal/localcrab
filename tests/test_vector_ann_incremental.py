@@ -572,12 +572,12 @@ def test_failure_keeps_a_base_installed_by_another_query(opened, monkeypatch, mo
     _seed(vec)
     newer = _refresh(vec)
 
-    def install_then_fail(epoch, installs):
+    def install_then_fail(epoch, installs, full):
         with vec._ann_epoch_lock:
             vec._ann_installs += 1  # another query installed `newer` meanwhile
         raise sqlite3.OperationalError("injected")
 
-    def fail(epoch, installs):
+    def fail(epoch, installs, full):
         raise sqlite3.OperationalError("injected")
 
     monkeypatch.setattr(vec, "_obtain_ann_cache", install_then_fail)
