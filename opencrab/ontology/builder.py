@@ -43,6 +43,7 @@ from opencrab.observability.error_origin import receipt_text, type_or_action
 from opencrab.ontology import claim_status
 from opencrab.pack.ownership import in_open_unit, record_pack_write
 from opencrab.pack.write_gate import (
+    CONFLICT_UNVERIFIABLE,
     EDGE_STAMPED,
     NODE_STAMPED,
     authorize,
@@ -192,6 +193,24 @@ def refuse_new_node(
     props = validate_node_input(
         properties, space=space, node_type=node_type, principal=principal, pack_id=pack_id, origin="client")
     claim_status.refuse_new_promoted(node_type, props)
+
+
+def refuse_absent_promoted(graph: Any, node_type: str, node_id: str, props: dict[str, Any], pack_id: str) -> None:
+    """Refuse a ``promoted`` claim of a client that this pack does not have (#1090).
+
+    The identity rule decides for a node that this pack has: the same claim again succeeds. A node
+    of another pack gets the answer of an absent one. When the graph cannot be read, the answer is
+    not known, so the exception is the one for an owner that cannot be read (#1184).
+    """
+    if not claim_status.is_promoted(node_type, props):
+        return
+    try:
+        stored = graph.get_node_by_id_scoped(node_id, [pack_id]) is not None
+    except Exception as exc:  # noqa: BLE001 -- the write is refused, so nothing is lost
+        logger.warning("graph node read failed for %s: %s", node_id, type_or_action(exc))
+        raise identity_rejection("node", node_id, CONFLICT_UNVERIFIABLE) from None
+    if not stored:
+        claim_status.refuse_new_promoted(node_type, props)
 
 
 def refuse_new_edge(
@@ -510,10 +529,8 @@ class OntologyBuilder:
             properties, space=space, node_type=node_type,
             principal=principal, pack_id=pack_id, origin=origin,
         )
-        # The identity rule decides for a node that this pack has: the same claim again succeeds (#1090).
-        # A node of another pack gets the answer of an absent one.
-        if origin == "client" and claim_status.is_promoted(node_type, props) and not self._pack_has_node(node_id, pack_id):
-            claim_status.refuse_new_promoted(node_type, props)
+        if origin == "client":
+            refuse_absent_promoted(self._graph, node_type, node_id, props, pack_id)
 
         # Identity slot guard (#146, promoted to the gate in #148). Node
         # identity is not qualified by pack on any backend, so writing an id
@@ -902,14 +919,6 @@ class OntologyBuilder:
             **({"partial": True, "retry": claim_status.SEND_AGAIN} if landed and missed else {}),
             "note": claim_status.FILE_WINS,
         }
-
-    def _pack_has_node(self, node_id: str, pack_id: str) -> bool:
-        """Does the graph have a node with this id in this pack? An unreadable graph gives False."""
-        try:
-            return self._graph.get_node_by_id_scoped(node_id, [pack_id]) is not None
-        except Exception as exc:  # noqa: BLE001 -- the write is refused, so nothing is lost
-            logger.warning("graph node read failed for %s: %s", node_id, type_or_action(exc))
-            return False
 
     def _graph_holds_node(
         self, node_type: str, node_id: str, props: dict[str, Any], space: str, *, _safe_log: bool = False

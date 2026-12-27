@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from itertools import chain
 from typing import Any
 
@@ -29,7 +29,12 @@ from opencrab.common.pack_tags import apply_pack_tag
 from opencrab.common.text import slugify
 from opencrab.grammar.validator import GrammarValidationError
 from opencrab.observability.error_origin import receipt_text, type_or_action
-from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, TEXT_DIGEST_CHARS, derive_text_id
+from opencrab.pack.fork_remap import (
+    DERIVABLE_SOURCE_TYPES,
+    SOURCE_NODE_ID_BUDGET,
+    TEXT_DIGEST_CHARS,
+    derive_text_id,
+)
 from opencrab.pack.request_items import item_problem, request_problems, text_problem
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
@@ -277,10 +282,37 @@ def _other_node_holds(ctx: dict[str, Any], source_id: str) -> bool:
     return isinstance(rows, list) and len(rows) == 1 and rows[0].get("node_type") not in (None, "TextUnit")
 
 
+def _id_is_free(ctx: dict[str, Any], node_id: str) -> bool | None:
+    """Has the graph no node with this id? ``None`` when it cannot tell (#1184)."""
+    try:
+        rows = ctx["graph"].get_nodes_by_id(node_id)
+    except Exception:  # noqa: BLE001 -- cannot tell
+        return None
+    return not rows if isinstance(rows, list) else None
+
+
+def _source_takes_id(source_id: str) -> bool:
+    """``write_source`` makes no node for a longer id, so its text does not take the id of a node."""
+    return len(source_id) <= SOURCE_NODE_ID_BUDGET
+
+
+def _id_is_needed(source_id: str) -> str:
+    """Why a text was not written when a node that this request could not store has its id (#1184)."""
+    return (
+        f"{source_id} (evidence/TextUnit): not written because a node of the same request that was not stored needs "
+        "the id; correct the node, and send the text with a source_id that no node has"
+    )
+
+
 def _derived_text_ids(source_id: str, text: str) -> tuple[str | None, str | None]:
     """The two derived ids for a text whose source id is taken, in the order of use (#470, #483)."""
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:TEXT_DIGEST_CHARS]
     return derive_text_id(source_id), derive_text_id(source_id, digest)
+
+
+def _free_text_ids(source_id: str, text: str, needed: Collection[str | None]) -> list[str]:
+    """The derived ids that can be built and that no unstored node of the request ``needed`` (#1184)."""
+    return [slot for slot in _derived_text_ids(source_id, text) if slot is not None and slot not in needed]
 
 
 def _text_node_props(pack_id: str, text: str, meta: dict[str, Any]) -> dict[str, Any]:
@@ -359,12 +391,14 @@ def _content_texts(
     다른 글을 임베딩할 수 있다.
     """
     from opencrab.common.graph_identity import NodeIdentityConflict
+    from opencrab.ontology.claim_status import ClaimStatusError
     from opencrab.pack.prepared_write import planned_node
 
     graph = ctx["graph"]
     planned: dict[str, str | None] = {}  # id마다 먼저 쓸 노드의 지문
     seen = _PlannedRows(graph)
     invalid: set[str | None] = set()
+    refused: set[str] = set()  # 문법이 거부한 노드의 id
     for item in nodes or []:
         if item_problem("node", item):
             invalid.add(_item_id(item))
@@ -374,6 +408,9 @@ def _content_texts(
             apply_pack_tag(props, pack_id)
             node = {**item, "properties": props}
             made, digest = planned_node(graph, principal, pack_id, node, docs=ctx["docs"])
+        except (GrammarValidationError, ClaimStatusError):
+            refused.add(item["node_id"])
+            continue
         except (ValueError, TypeError, NodeIdentityConflict):
             continue
         if _node_probe_conflict(ctx, node["space"], node["node_type"], node["node_id"], pack_id):
@@ -388,8 +425,10 @@ def _content_texts(
         return
     if source_id in invalid - planned.keys():
         return
+    needed = (invalid | refused) - planned.keys()
+    keeps_id = source_id in needed and _id_is_free(ctx, source_id) is not False
     if not text_as_node:
-        if not _source_probe_conflict(ctx, source_id, pack_id):
+        if not (keeps_id and _source_takes_id(source_id)) and not _source_probe_conflict(ctx, source_id, pack_id):
             yield [text]
         return
     props = _text_node_props(pack_id, text, metadata)
@@ -406,9 +445,23 @@ def _content_texts(
             return None
         return made if planned.get(slot, digest) == digest else None  # 같은 요청의 노드가 먼저 이 id를 쓴다.
 
-    slots: list[tuple[str | None, dict[str, Any]]] = [(source_id, props)]
+    def next_slots() -> list[tuple[str, dict[str, Any]]]:
+        """원문 id를 쓰지 못할 때의 자리. 쓰기와 같은 함수로 정한다."""
+        view = {**ctx, "graph": seen}
+        derivable = keeps_id or _derivable_source(view, source_id, pack_id)
+        if derivable is None:
+            return []
+        try:
+            stored = _same_text_node(view, pack_id, source_id, props)
+        except _TextUnreadableError:
+            return []
+        if stored is not None:
+            return [stored]
+        return [(slot, props) for slot in _free_text_ids(source_id, text, needed)] if derivable else []
+
+    slots: list[tuple[str, dict[str, Any]]] = next_slots() if keeps_id else [(source_id, props)]
     for slot, slot_props in slots:
-        if slot is None or _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id):
+        if _node_probe_conflict(ctx, "evidence", "TextUnit", slot, pack_id):
             return
         try:
             made = made_at(slot, slot_props)
@@ -419,15 +472,8 @@ def _content_texts(
             if made:
                 yield [made]
             return
-        if len(slots) == 1:  # 원문 id가 충돌했다. 쓰기와 같은 함수로 다음 자리를 정한다.
-            view = {**ctx, "graph": seen}
-            if not _derivable_source(view, source_id, pack_id):
-                return
-            try:
-                stored = _same_text_node(view, pack_id, source_id, props)
-            except _TextUnreadableError:
-                return
-            slots += [stored] if stored is not None else [(key, props) for key in _derived_text_ids(source_id, text)]
+        if slot == source_id and len(slots) == 1:  # 원문 id가 충돌했다.
+            slots += next_slots()
 
 
 # The receipt keys that confirm a saved text.
@@ -672,6 +718,15 @@ def _ingest_into_pack(
         A resend that writes the node stores the text by the rules above.
         The text also waits when the shape check refused that node (#1166). That
         refusal is final: the caller corrects the node and sends both again.
+
+        When the grammar refused that node and the graph has no node with the
+        id, the text does not take the id either (#1184). With
+        ``text_as_node=True`` it goes to the derived ids above, so an old client
+        keeps its text. A derived id that an unstored node of the request needs
+        is not used. With False, or when no derived id is left, the text is
+        refused, and the caller sends it with another id. A source that makes no
+        node, because its id is too long, is stored as usual. A corrected node of
+        any type then lands, and a text that is already next to it counts as stored.
 
         A partial result carries ``retryable`` and, when it is False,
         ``reject_codes`` (#480). The table "pack_ingest partial 결과의 retryable
@@ -962,6 +1017,13 @@ def _ingest_into_pack(
 
     text_ingested = False
     text_rejected = False
+    # #1184: the ids that a node of this request still needs. The text does not take one of them.
+    needed = (refused_nodes.keys() | unsettled_ids) - landed_ids
+    # The grammar refused the node with the id of the text, and the graph has no node with it.
+    # ``None``: the graph cannot tell.
+    keeps_id: bool | None = False
+    if text and source_id and source_id not in landed_ids | unsettled_ids and not is_reserved_id(source_id):
+        keeps_id = refused_nodes.get(source_id) == REJECT_GRAMMAR and _id_is_free(ctx, source_id)
     text_errors = _text_errors(text, source_id, metadata or {}) if text and source_id else []
     if text_errors:
         # #1166: the text is stored as sent or not at all.
@@ -978,7 +1040,7 @@ def _ingest_into_pack(
         stores["evidence_node"] = "rejected (node with this id is invalid)"
         text_rejected = True
         final_rejections.append(REJECT_ITEM)
-    elif text and source_id and source_id in unsettled_ids - landed_ids:
+    elif text and source_id and (source_id in unsettled_ids - landed_ids or keeps_id is None):
         # #484: a node of this request with this id did not reach the graph,
         # and a resend can write it. Storing the text now would take the id and
         # make that resend a final identity conflict. The text waits for the
@@ -995,6 +1057,12 @@ def _ingest_into_pack(
         stores["evidence_node"] = msg
         text_rejected = True
         final_rejections.append(REJECT_RESERVED_ID)
+    elif text and source_id and keeps_id and not text_as_node and _source_takes_id(source_id):
+        # #1184: this branch writes a source row and a node, both with the id ``source_id``.
+        node_errors.append(_id_is_needed(source_id))
+        stores["evidence_node"] = "rejected (a refused node needs the id)"
+        text_rejected = True
+        final_rejections.append(REJECT_GRAMMAR)
     elif text and source_id:
         meta = dict(metadata or {})
         _warn_dropped_alias(apply_pack_tag(meta, pack_id), "source", source_id)
@@ -1033,6 +1101,8 @@ def _ingest_into_pack(
                     text_rejected = True
                     if reason != CONFLICT_UNVERIFIABLE:
                         final_rejections.append(REJECT_FOREIGN_PACK)
+                elif keeps_id:
+                    raise NodeIdentityConflict("a node of this request needs the id")
                 else:
                     embeddings.decide("text", source_id)
                     evidence_result = ctx["builder"].add_node(
@@ -1075,13 +1145,22 @@ def _ingest_into_pack(
                 # node is a same-pack LogEntry or TextUnit, this function writes the
                 # text to a new TextUnit under a derived id and leaves that node
                 # unchanged.
-                derivable = _derivable_source(ctx, source_id, pack_id)
+                # #1184: a node of another type can have the text of an earlier request next to it.
+                derivable = keeps_id or _derivable_source(ctx, source_id, pack_id)
                 try:
-                    stored = _same_text_node(ctx, pack_id, source_id, node_props) if derivable else None
+                    stored = None if derivable is None else _same_text_node(ctx, pack_id, source_id, node_props)
                 except _TextUnreadableError:
                     derivable, stored = None, None
-                derived_id, slot2_id = _derived_text_ids(source_id, text) if derivable else (None, None)
-                if stored is None and derived_id is None:
+                blocked = ({source_id} if keeps_id else needed.intersection(_derived_text_ids(source_id, text))) if derivable else set()
+                slots = _free_text_ids(source_id, text, needed) if derivable else []
+                if stored is None and not slots and blocked:
+                    # #1184: the derived id is too long to build, or a node of this request needs it.
+                    node_errors.append(_id_is_needed(source_id))
+                    stores["evidence_node"] = "rejected (a refused node needs the id)"
+                    text_rejected = True
+                    if blocked <= refused_nodes.keys():
+                        final_rejections.append(min(refused_nodes[key] for key in blocked))
+                elif stored is None and not slots:
                     # The marker is fixed. store_write_failures() does not read it
                     # as a failure because it has no "error:" or "no match" prefix.
                     # The caller's id spelling cannot change that.
@@ -1101,7 +1180,8 @@ def _ingest_into_pack(
                     # a final refusal.
                     # #1152: when a node already has the text, that node is written
                     # again as it is. No other slot is tried.
-                    slot, slot_props = stored or (derived_id, node_props)
+                    # #1184: a slot that a node of this request still needs is not in ``slots``.
+                    slot, slot_props = stored or (slots[0], node_props)
                     kept_as_is = stored is not None and any(
                         slot_props.get(key) != node_props.get(key) for key in ("title", "source")
                     )
@@ -1110,7 +1190,7 @@ def _ingest_into_pack(
                         node_errors, stores, final_rejections, defer_conflict=True, create_load=create_load,
                     )
                     if outcome == "occupied" and stored is None:
-                        if slot2_id is None:
+                        if len(slots) < 2:
                             node_errors.append(derived_conflict_message(source_id, slot))
                             stores["evidence_node"] = "rejected (derived id conflict)"
                             logger.warning(
@@ -1119,7 +1199,7 @@ def _ingest_into_pack(
                             final_rejections.append(REJECT_DERIVED_CONFLICT)
                             outcome = "rejected"
                         else:
-                            slot = slot2_id
+                            slot = slots[1]
                             outcome, receipt = _store_text_under_derived_id(
                                 ctx, pack_id, source_id, slot, node_props,
                                 node_errors, stores, final_rejections, create_load=create_load,
@@ -2042,6 +2122,7 @@ def _holds_only_request_content(
     text_ids: list[str | None] = [source_id] if text else []
     if text and source_id and text_as_node:
         text_ids += _derived_text_ids(source_id, text)
+    # A derived id names its source, so the text of another request at that id does not count (#1184).
 
     graph = ctx["graph"]
     # One row more than the request can explain is enough for a "no".
@@ -2053,8 +2134,12 @@ def _holds_only_request_content(
     for text_id in text_ids:
         row = stored_nodes.get(text_id)
         if row is None:
+            if text_id in node_ids:  # A node of the request needs the id and was refused (#1184).
+                continue
             break
-        if row.get("node_type") == "TextUnit" and row["props"].get("text") == text:
+        if row.get("node_type") == "TextUnit" and row["props"].get("text") == text and (
+            text_id == source_id or row["props"].get("source_id") == source_id
+        ):
             unexplained.discard(text_id)
     if unexplained:
         return False
@@ -2352,7 +2437,7 @@ def _plan_create(
             "Optional explicit pack_id slug. Auto-slugged from title if omitted. If the id is not "
             "free, the pack gets the id with a random suffix. The response has the id."
         ),
-        "text": "Optional raw text. With text_as_node=true, write an evidence/TextUnit node. When source_id names a same-pack evidence LogEntry, or a same-pack evidence TextUnit with other content, use the derived id <source_id>#text before any fork suffix. If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then use <source_id>#text-<digest> instead, where the digest is the first 16 hex of the sha256 of the text. If one of these nodes already has the same text with another title, the server adds no node, keeps the stored title and says so in warnings. A node of another pack at <source_id>#text refuses the text. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response returns the id in evidence_node.",
+        "text": "Optional raw text. With text_as_node=true, write an evidence/TextUnit node. When source_id names a same-pack evidence LogEntry, or a same-pack evidence TextUnit with other content, use the derived id <source_id>#text before any fork suffix. If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then use <source_id>#text-<digest> instead, where the digest is the first 16 hex of the sha256 of the text. If one of these nodes already has the same text with another title, the server adds no node, keeps the stored title and says so in warnings. A node of another pack at <source_id>#text refuses the text. When the grammar refuses a node of the request with the id source_id, and no node has that id, the text also gets the derived id, so that you can correct the node and send it again. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response returns the id in evidence_node.",
         "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
     },
     order=13,
@@ -2751,7 +2836,7 @@ def _plan_ingest(
             "and gives the same response as a call without create_if_missing. "
             "The 'title' argument stays the document title."
         ),
-        "text": "Optional raw text. Materialised as a 9-space evidence/TextUnit graph node by default (text_as_node=true). Use to append conversation content to a loaded pack. If source_id already names an evidence LogEntry of the same pack, or an evidence TextUnit of the same pack with other content, the TextUnit gets the derived id <source_id>#text (before any fork suffix). If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then the TextUnit gets <source_id>#text-<digest>, where the digest is the first 16 hex of the sha256 of the text. If one of these nodes already has the same text with another title, the server adds no node, keeps the stored title and says so in warnings. A node of another pack at <source_id>#text refuses the text. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response reports the id in evidence_node.",
+        "text": "Optional raw text. Materialised as a 9-space evidence/TextUnit graph node by default (text_as_node=true). Use to append conversation content to a loaded pack. If source_id already names an evidence LogEntry of the same pack, or an evidence TextUnit of the same pack with other content, the TextUnit gets the derived id <source_id>#text (before any fork suffix). If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then the TextUnit gets <source_id>#text-<digest>, where the digest is the first 16 hex of the sha256 of the text. If one of these nodes already has the same text with another title, the server adds no node, keeps the stored title and says so in warnings. A node of another pack at <source_id>#text refuses the text. When the grammar refuses a node of the request with the id source_id, and no node has that id, the text also gets the derived id, so that you can correct the node and send it again. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response reports the id in evidence_node.",
         "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
     },
     order=14,
@@ -3203,11 +3288,18 @@ def _plan_pack_fork(
     from opencrab.auth import current_principal
     from opencrab.pack.fork import plan_fork
 
+    if _name_problems(new_pack_id=new_pack_id, title=title, description=description):
+        return None
     ctx = get_context()
     return plan_fork(
         ctx["sql"], ctx["graph"], ctx["vector"], principal=current_principal(),
         **_fork_arguments(pack_id, new_pack_id, title, description),
     )
+
+
+def _name_problems(**names: str | None) -> list[str]:
+    """Why a name of the new pack cannot be stored as sent, in the words of ``pack_create`` (#1184)."""
+    return request_problems(None, None, **names).get("node_errors", [])
 
 
 def _fork_arguments(
@@ -3357,6 +3449,8 @@ def pack_fork(
     from opencrab.mcp.tools import _get_context
     from opencrab.pack import fork as _fork
 
+    if problems := _name_problems(new_pack_id=new_pack_id, title=title, description=description):
+        return {"error": "; ".join(problems)}
     principal = current_principal()
     ctx = _get_context()
     return _fork.fork_pack(
