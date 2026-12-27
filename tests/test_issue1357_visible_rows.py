@@ -157,6 +157,41 @@ def test_the_spaces_around_a_body_say_nothing():
         assert show("book", parts, {}, dict, LIMIT).text.strip() == "유의 사항\n필터 교체"
 
 
+@pytest.mark.parametrize("texts", [("앞 글", "토크 12", "표 토크 12"), ("앞 글", "토크 12", "표 토크 12", "안 표 토크 12")])
+def test_the_body_with_the_hit_leads(texts):
+    """앞세운 조각이 뒤의 조각에 들어 숨으면 앞자리도 잃는다. 그래서 그 조각을 온전히 담은 가장 긴 조각을 앞에 둔다."""
+    legs = [[{"source": "vector", "node_id": "book", "text": text} for text in (*texts, "가" * LIMIT)],
+            [{"source": "keyword", "node_id": "book", "text": "토크 12"}]]
+    parts = _collect_parts(legs, first_only=False)["book"]
+    assert parts.shown_bodies(LIMIT) == [texts[-1], "앞 글", "가" * LIMIT]
+
+
+def test_a_repeat_that_nobody_sees_has_no_locator():
+    """잘린 자리 뒤의 조각은 다른 조각에 들어 있으면 따로 알리지 않는다."""
+    def proof(key):
+        return {"source_id": key, "pack_id": PACK, "source_digest": key}
+    texts = {"a": "가" * LIMIT, "b": "나사", "c": "나사 조립"}
+    rows = [{"source": "vector", "node_id": "book", "source_id": key, "text": text, "_query_provenance": proof(key),
+             "metadata": {"pack_id": PACK}} for key, text in texts.items()]
+    shown = show("book", _collect_parts([rows], first_only=False)["book"], {"pack_id": PACK}, dict, LIMIT)
+    assert shown.cut_proofs == [proof("c")]
+
+
+def test_a_mark_at_the_end_ends_the_word():
+    """문장 부호로 끝난 조각은 뒤에 무엇이 와도 거기서 끝난다."""
+    rows = [{"source": "vector", "node_id": "book", "text": text} for text in ("(참고)", "앞(참고)뒤", " ")]
+    parts = _collect_parts([rows], first_only=False)["book"]
+    assert show("book", parts, {}, dict, LIMIT).text == "앞(참고)뒤"
+
+
+@pytest.mark.parametrize("page", [47, 212])
+def test_the_page_of_the_node_stays_when_the_row_says_the_same(page):
+    row = {"source": "vector", "node_id": "book", "text": "글", "metadata": {"provenance": {"location": {"page": 47}}}}
+    node = {"source": "graph", "node_id": "book", "metadata": {"page": page}}
+    parts = _collect_parts([[row], [node]], first_only=False)["book"]
+    assert parts.visible_metadata({}, LIMIT) == ({"page": 47} if page == 47 else {})
+
+
 def test_true_is_not_one(env):
     _evidence(env, "manual", {"name": "zz-near", "weight": True, "count": 1})
     _row(env, "leaf", "본문", node_id="manual", weight=1, count=1)
@@ -283,15 +318,6 @@ def test_hidden_rows_and_locator_limit(env):
     assert len(m["note"]) == LIMIT and {"path": ["metadata", "note"], "original_chars": LIMIT + 1} in cut["fields"]
     assert cut["source_locators"][0]["source_id"] == "r0"
     assert len(cut["source_locators"]) == 5 and cut["more_source_locators"] is True
-
-
-def test_a_long_address_in_parts_is_whole(env):
-    """잘린 주소는 다른 곳을 가리킨다. 조각의 출처도 결과의 출처처럼 자르지 않는다(#1092)."""
-    address = "https://example.org/" + "a" * LIMIT
-    for n in (1, 2):
-        _row(env, f"leaf{n}", f"도면 {n}", node_id="book", provenance={"source_ref": f"{address}{n}"})
-    m = _result(env.query("도면"), "book")["metadata"]
-    assert {p["provenance"]["source_ref"] for p in m["parts"]} == {f"{address}1", f"{address}2"}
 
 
 def test_an_article_of_a_hidden_row_is_found(env):

@@ -47,23 +47,21 @@ _PART_LIMIT = 5
 def _place(whole: str, part: str) -> int:
     """Where ``whole`` first says ``part``, or -1 (#1357).
 
-    No letter or digit may touch the ends of ``part``: "up to 10" is not in "up to 100". The spaces around
-    ``part`` say nothing.
+    A word or a number may not go on past the ends of ``part``: "up to 10" is not in "up to 100". The spaces
+    around ``part`` say nothing.
     """
     part = part.strip()
+    if not part:
+        return 0
     start = whole.find(part)
     while start >= 0:
         end = start + len(part)
-        if (not start or not whole[start - 1].isalnum()) and (end == len(whole) or not whole[end].isalnum()):
+        if not (start and part[0].isalnum() and whole[start - 1].isalnum()) and not (
+            end < len(whole) and part[-1].isalnum() and whole[end].isalnum()
+        ):
             return start
         start = whole.find(part, start + 1)
     return -1
-
-
-def _is_repeat(bodies: list[str], at: int, other: int) -> bool:
-    """True when the body at ``other`` says the one at ``at``. Of two equal bodies the first one stays."""
-    size, whole = len(bodies[at].strip()), len(bodies[other].strip())
-    return at != other and (size < whole or (size == whole and other < at)) and _place(bodies[other], bodies[at]) >= 0
 
 
 @dataclass
@@ -123,35 +121,41 @@ class ResultParts:
 
     def _bodies_to_show(self, limit: int) -> list[str]:
         found = list(dict.fromkeys(body for body, _proof in self.bodies))
-        every = range(len(found))
-        bodies = [found[at] for at in every if not any(_is_repeat(found, at, other) for other in every)]
-        if not self.cuts(bodies, limit):
-            return bodies
-        bodies = found
-        if self.keyword_row:
-            hit = self.keyword_row[1]
-            first = next(body for body in bodies
-                         if body == hit or 0 <= _place(body, hit) <= limit - len(hit.strip()))
-            bodies = [first, *(body for body in bodies if body != first)]
-        at = 0
-        while at < len(bodies):
-            if self._shown_elsewhere(bodies, at, limit):
-                del bodies[at]
-                at = 0  # The bodies after it moved to the front.
-            else:
-                at += 1
-        return bodies
+        sizes = [len(body.strip()) for body in found]
+        # The bodies that say each body. Of two that differ only in the spaces around them, the first one stays.
+        inside = {
+            at: [other for other in range(len(found))
+                 if (size < sizes[other] or (size == sizes[other] and other < at)) and _place(found[other], found[at]) >= 0]
+            for at, size in enumerate(sizes)
+        }
+        order = [at for at in inside if not inside[at]]
+        if self.cuts([found[at] for at in order], limit):
+            order = list(inside)
+            if self.keyword_row:
+                hit = found.index(self.keyword_row[1])
+                # A body that says the hit before the cut stands for it. No other one hides the longest of them.
+                first = max((at for at in inside[hit] if _place(found[at], found[hit]) <= limit - sizes[hit]),
+                            key=sizes.__getitem__, default=hit)
+                order = [first, *(at for at in order if at != first)]
+            position = 0
+            while position < len(order):
+                if self._shown_elsewhere(found, order, position, inside[order[position]], limit):
+                    del order[position]
+                    position = 0  # The bodies after it moved to the front.
+                else:
+                    position += 1
+        return [found[at] for at in order]
 
-    def _shown_elsewhere(self, bodies: list[str], at: int, limit: int) -> bool:
-        """True when another body shows the one at ``at`` before the cut, as far as its own place would."""
-        pieces = self.pieces(bodies)
-        size = len(pieces[at]) + 1
+    def _shown_elsewhere(self, found: list[str], order: list[int], position: int, others: list[int], limit: int) -> bool:
+        """True when one of ``others`` shows a body before the cut, as far as its own ``position`` would."""
+        if not (places := [place for place, at in enumerate(order) if at in others]):
+            return False
+        body, pieces = found[order[position]], self.pieces([found[at] for at in order])
         starts = [0, *itertools.accumulate(len(piece) + 1 for piece in pieces)]
-        seen = min(len(bodies[at].strip()), limit - starts[at])
-        return any(
-            _is_repeat(bodies, at, other)
-            and (seen <= 0 or starts[other] - (size if other > at else 0) + _place(pieces[other], bodies[at]) + seen <= limit)
-            for other in range(len(bodies))
+        size = starts[position + 1] - starts[position]
+        seen = min(len(body.strip()), limit - starts[position])
+        return seen <= 0 or any(
+            starts[place] - (size if place > position else 0) + _place(pieces[place], body) + seen <= limit for place in places
         )
 
     def cuts(self, bodies: list[str], limit: int) -> bool:
@@ -185,7 +189,7 @@ class ResultParts:
         """The metadata of the visible rows (#1357, #1362). ``original`` is the merge of all hits, for the ranking.
 
         A name has the value that every row gives. The node gives a value only for a name that no row tells,
-        in the row itself or in its ``provenance``.
+        in the row itself or in its ``provenance`` with another value.
         The values that differ are in ``parts``, row by row. The provenance of the result comes later.
         """
         rows = self.visible_rows(limit)
@@ -197,8 +201,11 @@ class ResultParts:
         if not self.of_pack(node.get("pack_id") or original.get("pack_id")):
             node = {}
         origins = [provenance.stored(meta) for _, meta in rows]
-        values = {name: value for name, value in node.items() if name not in told
-                  and all(provenance.is_empty(provenance.new_place(name, origin)) for origin in origins)}
+        values = {
+            name: value for name, value in node.items() if name not in told
+            and all(provenance.is_empty(place := provenance.new_place(name, origin))
+                    or provenance.equal(provenance.as_moved(name, value), place) for origin in origins)
+        }
         values.update({name: value for name, value in shared.items()
                        if name not in values or not provenance.is_empty(value)})
         for name in ("pack_id", "node_id"):
@@ -440,9 +447,9 @@ def show(
     told = {} if ranking else missing_dates(metadata, parts, props, limit)
     if source_length < limit and props is not None:
         known = metadata | told
-        if not ranking:  # True is not 1.
+        if not ranking:  # A value of another type, as True for 1, is not told yet.
             known = {name: value for name, value in known.items()
-                     if isinstance(value, bool) == isinstance(props.get(name), bool)}
+                     if name not in props or provenance.equal(value, props[name])}
         pieces = _node_pieces(node_id, dict(provenance.text_properties(props)), known, bodies, canonical)
     text = "\n".join([*source_pieces, *pieces])
     proof = None

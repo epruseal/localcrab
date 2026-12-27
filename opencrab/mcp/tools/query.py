@@ -152,7 +152,7 @@ logger = logging.getLogger(__name__)
         "language. (#1324) "
         "The text of a node result is its body properties, then its other properties as "
         "name: value lines. Stored source text comes first and is not changed. (#1068) "
-        "Visible source rows supply metadata. For several rows, metadata.parts lists source_id and the values that differ "
+        "Visible source rows supply metadata. For several rows, metadata.parts lists source_id (the row id) and the values that differ "
         "in text order for up to five rows. more_parts indicates further rows. "
         "If the joined rows exceed 4000 characters, the first keyword hit comes first. "
         "With reranking off, a node hit can include the first matching source row. "
