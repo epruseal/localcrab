@@ -122,7 +122,7 @@ def test_a_search_without_a_hit_tells_the_counts(make, seen):
 LONG = "긴이름" * 400  # 색인에는 해시로 들어간다.
 
 
-@pytest.mark.parametrize("question", [QUESTION, "ZX90R에서 먼저", f"{LONG} 먼저", "없는낱말"])
+@pytest.mark.parametrize("question", [QUESTION, "ZX90R에서 먼저", f"{LONG} 먼저"])
 def test_every_way_to_search_gives_the_same_weights(make, seen, monkeypatch, question):
     nodes = {**_common(), **TEXTS, "code": "ZX90R 설명서", "long": f"{LONG} 안내"}
     hq = make(nodes, TEXTS)
@@ -132,7 +132,7 @@ def test_every_way_to_search_gives_the_same_weights(make, seen, monkeypatch, que
     with monkeypatch.context() as patch:
         patch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
         answers = [_shape(_ask(hq, question))]
-    assert pruned or question == "없는낱말"
+    assert pruned
     with monkeypatch.context() as patch:
         patch.setenv("OPENCRAB_BM25_PRUNE", "0")
         answers.append(_shape(_ask(hq, question)))

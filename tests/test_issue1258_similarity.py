@@ -152,18 +152,32 @@ def before(unmixed, monkeypatch):
 # ───────────────────── 차례 ─────────────────────
 
 
-def test_the_example_of_the_issue():
+# (문서 수, 낱말마다 그 낱말이 든 문서 수). 때와 절차는 흔하고 먼 글이 맞은 이사할은 드물다. 가까운 글에 가장 불리하다.
+COUNTS = (1000, {"때": 400, "절차": 100, "이사": 30, "이사할": 5, "사할": 5, "전세금을": 5, "전세": 20, "세금": 60, "금을": 100, "돌려받는": 3,
+                 "돌려": 20, "려받": 3, "받는": 80})
+
+
+@pytest.mark.parametrize(("counts", "scores"), [((0, {}), (0.7121, 0.68, 0.5336)), (COUNTS, (0.6893, 0.68, 0.5366))])
+def test_the_example_of_the_issue(counts, scores):
     def leg(source: str, *rows: tuple[str, str, float]) -> list[dict[str, Any]]:
         return [{"node_id": n, "text": t, "metadata": {}, "source": source, "score": 1.0} for n, t, _ in rows]
 
     ranked = Reranker().rerank(QUESTION, [leg("vector", NEAR), leg("bm25", FAR, OTHER, NEAR), leg("keyword", FAR, OTHER)],
-                               top_k=None)
+                               top_k=None, counts=counts)
     assert [i["node_id"] for i in ranked] == ["far", "near", "other"]
     mixed = mix_similarity(ranked, {n: c for n, _, c in (NEAR, FAR, OTHER)})
-    assert [(i["node_id"], i["rerank_score"]) for i in mixed] == [("near", 0.7285), ("far", 0.68), ("other", 0.6217)]
+    assert [(i["node_id"], i["rerank_score"]) for i in mixed] == [*zip(("near", "far", "other"), scores)]
+
+
+def _add_common_word(env: _Env) -> None:
+    """가까운 글에 맞은 낱말(절차)을 흔하게 한다. 그러면 표현이 겹친 먼 글의 낱말 점수가 더 높다(#1305)."""
+    env.add(*NEAR, doc="both")
+    for n in range(6):
+        env.add(f"paper{n}", f"서류 {n} 절차", 0.1, doc="node")
 
 
 def test_a_near_text_goes_before_a_text_that_shares_only_an_expression(seeded, unmixed):
+    _add_common_word(seeded)
     assert _ids(unmixed(seeded))[0] == "far", "섞지 않으면 먼 글이 첫 자리다"
     got = seeded.ask()
     assert _ids(got)[0] == "near"
@@ -440,6 +454,7 @@ def test_nothing_is_embedded_or_read_without_the_vector_of_the_question(seeded):
 @pytest.mark.parametrize("failing", [0, 1])
 def test_one_of_the_two_searches_without_the_similarity(seeded, failing):
     """한 검색만 유사도를 읽지 못해도 번갈아 싣는 차례와 내려가는 점수가 그대로다."""
+    _add_common_word(seeded)
     seeded.add("b0", "다른 팩의 이야기", 0.1, pack="b")
     read, calls = seeded.vec.distances_of, []
 

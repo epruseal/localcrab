@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from opencrab.ontology.bm25 import BM25Index, bm25_idf, name_slots, query_idf
+from opencrab.ontology.bm25 import BM25Index, bm25_idf, bm25_score, name_slots, query_idf
 from opencrab.ontology.pack_registry import (
     PackInfo,
     score_pack,
@@ -96,20 +96,23 @@ def test_the_index_side_does_not_change():
 
 
 @pytest.mark.parametrize("text", ["건축 설계의 변경 이유", "ZX90R manual page 3", "제23조의2 2026년 개정", "혈자리를 찾는다", ""])
-def test_queries_without_a_joined_word_do_not_change(text):
-    assert query_terms(text) == (tokenize(text), {})
+def test_queries_without_a_joined_word_count_each_word_once(text):
+    """한글 낱말의 다른 꼴은 조각과 조사를 뗀 꼴뿐이다(#1154)."""
+    terms, forms = query_terms(text)
+    words = re.findall(r"\w+", text.lower())
+    assert [t for t in terms if t not in forms] == words
+    assert all(form.name in words and (form.reading or not form.joined) for form in forms.values())
     assert [w.token for w in phrases(text)] == re.findall(r"\w+", text)
 
 
 @pytest.mark.parametrize("text,tokens", [
     ("ZX90R에서", ["zx90r"]),
     ("ABC-1234에서 측정", ["abc", "1234", "측정"]),
-    # 조사가 아닌 말이 붙은 낱말은 조각을 그대로 두고 영문 낱말을 한 번 더한다.
-    ("LG전자", [*tokenize("LG전자"), "lg"]),
-    ("신형ZX90R", [*tokenize("신형ZX90R"), "zx90r"]),
-    # 숫자만 있는 부분과 다른 글자와 붙은 조각은 더하지 않는다.
-    ("2026년형LG전자", [*tokenize("2026년형LG전자"), "lg"]),
-    ("2026년 café에서 T맵", tokenize("2026년 café에서 T맵")),
+    # 조사가 아닌 말이 붙은 낱말은 온 낱말이 한 몫이다. 영문 부분과 조각은 그 낱말의 다른 꼴이다(#1154).
+    ("LG전자", ["lg전자"]),
+    ("신형ZX90R", ["신형zx90r"]),
+    ("2026년형LG전자", ["2026년형lg전자"]),
+    ("2026년 café에서 T맵", ["2026년", "café에서", "t맵"]),
 ])
 def test_the_words_that_count_in_full(text, tokens):
     terms, forms = query_terms(text)
@@ -137,7 +140,7 @@ def test_the_other_forms_of_a_name():
     # 같은 글자라도 앞의 낱말에는 이름이 없다.
     assert words_and_names("360도 ABC-360도") == [("360도", None), ("ABC", None), ("360도", "360")]
     terms, forms = query_terms("360도 ABC-360도")
-    assert terms[:len(tokenize("360도"))] == tokenize("360도") and "360" in terms and "360도" not in forms
+    assert terms[0] == "360도" and "360" in terms and "360도" not in forms
 
 
 def test_a_form_never_says_more_than_the_name():
@@ -217,6 +220,9 @@ CASES = {
     "a short similar document": ({"right": "ZX90R 제품 사양 설명서", "similar": "YX90R에서"}, "ZX90R에서"),
     "a longer name": ({"right": "RX7", **{f"s{i}": f"RX7{i}에서" for i in range(4)}, **OTHERS}, "RX7에서"),
     "a noun is a part of the name": ({"right": "Bluetooth장치", "word": "Bluetooth"}, "Bluetooth장치"),
+    "a noun is a part of the name in a sentence": (
+        {key: f"{name} 설정 전원을 껐다가 다시 켜고 목록에서 이름을 고른다" for key, name in (("word", "Bluetooth"), ("right", "Bluetooth장치"))},
+        "Bluetooth장치 설정"),
     "two names": ({"right": "Bluetooth WiFi", **{f"s{i}": "Bluetooth Bluetooth" for i in range(4)}, **OTHERS},
                   "Bluetooth와 WiFi"),
     "the name is beside the point": (
@@ -260,11 +266,13 @@ def test_the_right_document_stays_first(case):
     assert _index(texts).search(question, limit=3, pack_ids=["p"])[0]["node_id"] == "right"
 
 
-@pytest.mark.parametrize("case", set(CASES) - {"a short similar document"})
+# 이름의 일부만 있는 글은 한두 낱말뿐이면 길이가 짧아 앞에 올 수 있다. 문장이면 그렇지 않다.
+@pytest.mark.parametrize("case", sorted(set(CASES) - {"a short similar document", "a noun is a part of the name"}))
 def test_the_reranker_keeps_the_right_document_first(case):
     texts, question = CASES[case]
     results = [{"node_id": k, "text": t, "source": "vector", "score": 0.5} for k, t in texts.items()]
-    assert Reranker().rerank(question, [results], top_k=None)[0]["node_id"] == "right"
+    counts = _index(texts).search(question, pack_ids=["p"]).counts
+    assert Reranker().rerank(question, [results], top_k=None, counts=counts)[0]["node_id"] == "right"
 
 
 @pytest.mark.parametrize("case", ["both forms in every document", "the name alone against many forms"])
@@ -273,12 +281,6 @@ def test_the_cross_score_gives_a_name_one_share(case):
     texts, question = CASES[case]
     score = _cross_scores(question, texts, _index(texts).search(question, pack_ids=["p"]).counts)
     assert score["right"] > max(s for k, s in score.items() if k.startswith("s"))
-
-
-def test_the_cross_score_does_not_add_up_the_joined_forms():
-    """길이가 같으면, 붙은 꼴이 셋인 글도 하나인 글과 같은 몫을 받는다."""
-    score = _cross_scores("Docker에서", {"one": "Docker는 바다 사과", "three": "Docker는 Docker를 Docker의"}, (0, {}))
-    assert score["one"] == score["three"] == 1
 
 
 def _ranked(hits: list[dict]) -> list[tuple[str, float]]:
@@ -366,6 +368,10 @@ def test_a_name_gets_one_share():
     scores = {h["node_id"]: h["score"] for h in index.search("Docker에서", limit=5, pack_ids=["p"])}
     bare = {h["node_id"]: h["score"] for h in index.search("Docker", limit=5, pack_ids=["p"])}
     assert set(scores) == {"alone", "joined", "all"} and set(bare) == {"alone", "all"}
+    terms, forms = query_terms("Docker에서")
+    one, three = ({"docker는": 1}, {"docker는": 1, "docker를": 1, "docker의": 1})
+    idf = query_idf(10, dict.fromkeys(terms, 1), forms)
+    assert bm25_score(terms, one, idf, 3, 3.0, name_slots(forms)) == bm25_score(terms, three, idf, 3, 3.0, name_slots(forms)) > 0
     assert scores["alone"] == bare["alone"]
     assert name_slots(query_terms("Docker에서")[1])["docker"][0] == "docker"
 
