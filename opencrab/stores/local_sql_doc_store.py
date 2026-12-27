@@ -1228,31 +1228,20 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     def _keyword_scope(
         self, pack_ids: list[str], spaces: list[str] | None, version: Any = None
     ) -> _frank.Scope:
-        """Pack and space SQL of one FTS keyword call (#147 pack predicate, #52 spaces).
+        """Packs and spaces of one FTS keyword call (#147 pack predicate, #52 spaces).
 
-        #810 HS1: with ``version`` the space condition is the scope's source row
-        condition on ``s.source_id``, which carries the metadata space test for
-        rows that are not revisions.
+        #810 HS1: with ``version`` a revision row must meet the acceptance condition of the
+        scope and have its revision node in ``spaces``. The spaces of the metadata decide
+        the other rows. #842: with no version in the scope there is no accepted revision.
         """
         packs = tuple(sorted({p for p in pack_ids if p}))
         pack_expr = self._dialect.json_truthy_text("s.metadata", "pack_id")
-        params: dict[str, Any] = {}
-        space_cond = None
-        if spaces:
-            # issue #415: json_get_safe -- one syntactically malformed
-            # metadata row must not crash this whole keyword-search leg.
-            space_expr = self._dialect.json_get_safe("s.metadata", "space")
-            names = [f"space{i}" for i in range(len(spaces))]
-            space_cond = f"{space_expr} IN ({', '.join(':' + n for n in names)})"
-            params.update(zip(names, spaces, strict=True))
-        if version is not None:
-            other_cond = space_cond
-            space_cond = version.source_sql("s.source_id", space_cond, spaces)
-            if not version.present:
-                # #842: no version in the scope, so the condition is the prefix test plus the
-                # metadata space. The rank drops revision rows with the flag of its row map.
-                return _frank.Scope(pack_expr, params, space_cond, packs, other_cond, True)
-        return _frank.Scope(pack_expr, params, space_cond, packs)
+        wanted = tuple(spaces) if spaces else None
+        if version is None:
+            return _frank.Scope(pack_expr, packs, wanted)
+        if not version.present:
+            return _frank.Scope(pack_expr, packs, wanted, exclude_revisions=True)
+        return _frank.Scope(pack_expr, packs, wanted, version.revision_sql("s.source_id", spaces))
 
     def _keyword_ranked(
         self,

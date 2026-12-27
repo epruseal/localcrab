@@ -44,6 +44,7 @@ from opencrab.ontology.text_cues import (
 from opencrab.stores import _source_change_log as _changes
 from opencrab.stores._fts_rowid_guard import size_total, varint
 from opencrab.stores._source_fts_sqlite import CONTENT, FTS
+from opencrab.stores._sql_dialect import SQLITE
 from opencrab.versions.judge import RESERVED_REVISION_PREFIX as REVISION_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -85,21 +86,21 @@ _AVERAGES_ID = 1
 class Scope:
     """What the store gives the rank: the pack and space SQL of one call.
 
-    ``pack_expr`` is the SQL of the text pack id of ``s.metadata``. ``space_cond``
-    is a SQL condition on ``s.metadata`` with the parameters in ``params``
-    (``None`` keeps every row). ``key`` is the sorted requested pack set without
-    duplicates and empty values. A row is in scope when its pack id is in ``key``.
+    ``pack_expr`` is the SQL of the text pack id of ``s.metadata``. ``key`` is the sorted
+    requested pack set without duplicates and empty values. A row is in scope when its pack
+    id is in ``key``. ``spaces`` keeps the rows whose metadata has one of these spaces
+    (``None`` keeps every row). The row map holds the space of each row (#1307).
 
-    #842: ``exclude_revisions`` says that ``space_cond`` is ``other_cond`` plus the test
-    that the source id does not start with ``REVISION_PREFIX``. The rank then applies
-    ``other_cond`` in SQL and drops the revision rows with the flag of the row map.
+    A revision row is one whose source id starts with ``REVISION_PREFIX``.
+    ``exclude_revisions`` drops these rows (#842). ``revision_cond`` is a SQL condition on
+    ``s.source_id`` that decides them in place of ``spaces`` (#810). With neither, a
+    revision row is like any other row.
     """
 
     pack_expr: str
-    params: dict[str, Any]
-    space_cond: str | None
     key: tuple[str, ...]
-    other_cond: str | None = None
+    spaces: tuple[str, ...] | None = None
+    revision_cond: str | None = None
     exclude_revisions: bool = False
 
 
@@ -125,7 +126,9 @@ class ScopeRows:
     ``pack_index`` points into ``packs``. It is -1 for an orphan row, which only the
     row map holds. ``revision`` is true when the source id starts with
     ``REVISION_PREFIX``. ``source`` is ``_source_hash`` of the source id. Only the row
-    map holds it, because only a repair reads it. ``tokens`` is the sum of ``lengths``.
+    map holds it, because only a repair reads it. ``space_index`` points into ``spaces``,
+    the text spaces of the metadata as bytes (#1307). It is -1 for a row without a text
+    space. ``tokens`` is the sum of ``lengths``.
     """
 
     rowids: np.ndarray
@@ -133,7 +136,9 @@ class ScopeRows:
     pack_index: np.ndarray
     revision: np.ndarray
     source: np.ndarray
+    space_index: np.ndarray
     packs: tuple[Any, ...]
+    spaces: tuple[bytes, ...]
     tokens: int
 
 
@@ -469,49 +474,67 @@ def _source_hash(sid: bytes | None) -> int:
 class _RowBuilder:
     """Collect FTS rows one by one. ``_all_rows`` and ``_repaired`` share its rules."""
 
-    def __init__(self, packs: dict[Any, int]) -> None:
+    def __init__(self, packs: dict[Any, int], spaces: dict[bytes, int]) -> None:
         self.packs = packs
-        # Typed arrays keep the peak of a full build low: 33 bytes per row, no objects.
-        self._columns = tuple(array(code) for code in "qdqbq")
+        self.spaces = spaces
+        # Typed arrays keep the peak of a full build low: 37 bytes per row, no objects.
+        self._columns = tuple(array(code) for code in "qdqbqi")
         self._append = tuple(column.append for column in self._columns)
 
-    def add(self, rowid: int, sid: bytes | None, pack: int | None, sz: bytes | None) -> None:
-        """Add one content row. ``pack`` is ``None`` when the row has no source."""
+    def owner(self, pack: Any, space: bytes | None) -> tuple[int, int]:
+        """The numbers of the pack and the space of one source."""
+        return (self.packs.setdefault(pack, len(self.packs)),
+                -1 if space is None else self.spaces.setdefault(space, len(self.spaces)))
+
+    def add(self, rowid: int, sid: bytes | None, owner: tuple[int, int] | None, sz: bytes | None) -> None:
+        """Add one content row. ``owner`` is ``None`` when the row has no source."""
         if sz is None:
-            if pack is None:
+            if owner is None:
                 return  # The averages record does not count this row either.
             raise RuntimeError("source FTS docsize row missing")
         # A full build runs this once per row. One call per column is faster than a loop.
-        rowids, lengths, index, revision, source = self._append
+        rowids, lengths, index, revision, source, space = self._append
         rowids(rowid)
         lengths(size_total(sz))
-        index(-1 if pack is None else pack)
+        index(-1 if owner is None else owner[0])
         revision(sid is not None and sid.startswith(_REVISION_BYTES))
         source(_source_hash(sid))
+        space(-1 if owner is None else owner[1])
 
     def columns(self) -> tuple[np.ndarray, ...]:
         return tuple(np.array(column, dtype=dtype) for column, dtype in
-                     zip(self._columns, (np.int64, np.float64, np.int64, bool, np.int64), strict=True))
+                     zip(self._columns, (np.int64, np.float64, np.int64, bool, np.int64, np.int32), strict=True))
 
 
-def _row_map_rows(columns: tuple[np.ndarray, ...], packs: dict[Any, int]) -> ScopeRows:
-    """The row map of ``columns``. It holds only the packs that a row has, so the pack ids
-    of past metadata do not pile up over many repairs."""
-    rowids, lengths, index, revision, source = columns
-    used = np.zeros(len(packs) + 1, dtype=bool)
-    used[index] = True  # The orphan index -1 marks the extra last slot.
+def _used_names(index: np.ndarray, names: dict[Any, int]) -> tuple[np.ndarray, tuple[Any, ...]]:
+    """``index`` over only the names that a row has, so the names of past metadata do not
+    pile up over many repairs."""
+    used = np.zeros(len(names) + 1, dtype=bool)
+    used[index] = True  # The index -1 (no name) marks the extra last slot.
     used[-1] = False
-    number = np.where(used, np.cumsum(used) - 1, -1)
-    names = tuple(pack for pack, keep in zip(packs, used, strict=False) if keep)
-    return ScopeRows(rowids, lengths, number[index], revision, source, names, int(lengths.sum()))
+    number = np.where(used, np.cumsum(used) - 1, -1).astype(index.dtype)
+    return number[index], tuple(name for name, keep in zip(names, used, strict=False) if keep)
+
+
+def _row_map_rows(columns: tuple[np.ndarray, ...], packs: dict[Any, int], spaces: dict[bytes, int]) -> ScopeRows:
+    """The row map of ``columns``."""
+    rowids, lengths, index, revision, source, space = columns
+    index, pack_names = _used_names(index, packs)
+    space, space_names = _used_names(space, spaces)
+    return ScopeRows(rowids, lengths, index, revision, source, space, pack_names, space_names, int(lengths.sum()))
 
 
 def _drift(whole: tuple[int, int], rows: ScopeRows) -> tuple[int, int]:
     return whole[0] - len(rows.rowids), whole[1] - rows.tokens
 
 
+def _space_sql() -> str:
+    """SQL of the text space of a source as bytes, or NULL. Metadata that is not JSON has none (#415)."""
+    return _key_bytes(SQLITE.json_get_safe("s.metadata", "space"))
+
+
 def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
-    """The row map: every FTS row, with its length and the pack of its source.
+    """The row map: every FTS row, with its length and the pack and the space of its source.
 
     A row has the pack of the source that the keyword search joins to it
     (``doc_sources.source_id = content.c0``): a duplicate FTS row counts once
@@ -526,30 +549,30 @@ def _all_rows(conn: sqlite3.Connection, pack_expr: str) -> ScopeRows:
     pack id outside the scope, then cannot stop the search. A NULL source id
     matches nothing, as in the SQL join; see ``_key_bytes`` for other types.
     """
-    packs: dict[Any, int] = {}
-    source_pack = {
-        sid: packs.setdefault(pack_id, len(packs))
-        for sid, pack_id in conn.execute(
-            f"SELECT {_key_bytes('s.source_id')}, CAST(({pack_expr}) AS BLOB) FROM doc_sources s")
-        if sid is not None
-    }
+    built = _RowBuilder({}, {})
+    owners: dict[tuple[Any, bytes | None], tuple[int, int]] = {}  # One tuple for all sources of a pair.
+    source_owner = {}
+    for sid, *pair in conn.execute(
+            f"SELECT {_key_bytes('s.source_id')}, CAST(({pack_expr}) AS BLOB), {_space_sql()} FROM doc_sources s"):
+        if sid is not None:
+            key = tuple(pair)
+            source_owner[sid] = owners.get(key) or owners.setdefault(key, built.owner(*key))
     sizes = dict(conn.execute(f"SELECT id, sz FROM {DOCSIZE}"))
-    built = _RowBuilder(packs)
     # The cursor closes on an error too, so no open statement keeps the snapshot.
     content = conn.execute(f"SELECT id, {_key_bytes('c0')} FROM {CONTENT} ORDER BY id")
     try:
         for rowid, sid in content:
-            built.add(rowid, sid, source_pack.get(sid) if sid is not None else None,
+            built.add(rowid, sid, source_owner.get(sid) if sid is not None else None,
                       sizes.get(rowid))
     finally:
         content.close()
-    return _row_map_rows(built.columns(), packs)
+    return _row_map_rows(built.columns(), built.packs, built.spaces)
 
 
 def _touched_sql(pack_expr: str) -> str:
     """SQL of the FTS rows ``:ids`` and of the rows of the sources logged after ``:seq`` (#955).
 
-    Every step is a lookup by key: ``CROSS JOIN`` keeps the log as the outer loop. The four
+    Every step is a lookup by key: ``CROSS JOIN`` keeps the log as the outer loop. The five
     values after the id decide the row as ``_all_rows`` does. ``held`` is 0 when the
     row is gone.
     """
@@ -558,7 +581,7 @@ def _touched_sql(pack_expr: str) -> str:
         f"SELECT c.id FROM main.{_changes.TABLE} log CROSS JOIN {CONTENT} c ON c.c0 = log.source_id "
         "WHERE log.seq > :seq) "
         f"SELECT t.id, c.id IS NOT NULL AS held, {_key_bytes('c.c0')}, d.sz, "
-        f"s.source_id IS NOT NULL, CAST(({pack_expr}) AS BLOB) "
+        f"s.source_id IS NOT NULL, CAST(({pack_expr}) AS BLOB), {_space_sql()} "
         f"FROM touched t LEFT JOIN {CONTENT} c ON c.id = t.id "
         f"LEFT JOIN {DOCSIZE} d ON d.id = t.id "
         "LEFT JOIN doc_sources s ON s.source_id = c.c0 AND typeof(c.c0) = 'text'"
@@ -591,23 +614,24 @@ def _repaired(conn: sqlite3.Connection, known: RowMap, now: Hashable) -> ScopeRo
     logged = {_source_hash(sid) for sid, in conn.execute(
         f"SELECT {_key_bytes('source_id')} FROM main.{_changes.TABLE} WHERE seq > ?", (seq,))}
     was = np.isin(old.source, np.fromiter(logged, dtype=np.int64, count=len(logged)))
-    built = _RowBuilder({pack: i for i, pack in enumerate(old.packs)})
+    built = _RowBuilder({pack: i for i, pack in enumerate(old.packs)},
+                        {space: i for i, space in enumerate(old.spaces)})
     touched: list[int] = []
-    for rowid, held, sid, sz, sourced, pack_id in conn.execute(
+    for rowid, held, sid, sz, sourced, pack_id, space in conn.execute(
             _touched_sql(known.pack_expr),
             {"seq": seq, "ids": "[" + ",".join(map(str, old.rowids[was].tolist())) + "]"}).fetchall():
         touched.append(rowid)
         if held:
-            pack = built.packs.setdefault(pack_id, len(built.packs)) if sourced else None
-            built.add(rowid, sid, pack, sz)
+            built.add(rowid, sid, built.owner(pack_id, space) if sourced else None, sz)
     if not touched:
         return old
     keep = ~np.isin(old.rowids, np.asarray(touched, dtype=np.int64))
     columns = tuple(
         np.concatenate([column[keep], new]) for column, new in
-        zip((old.rowids, old.lengths, old.pack_index, old.revision, old.source), built.columns(), strict=True))
+        zip((old.rowids, old.lengths, old.pack_index, old.revision, old.source, old.space_index),
+            built.columns(), strict=True))
     order = np.argsort(columns[0], kind="stable")
-    return _row_map_rows(tuple(c[order] for c in columns), built.packs)
+    return _row_map_rows(tuple(c[order] for c in columns), built.packs, built.spaces)
 
 
 def _key_bytes(column: str) -> str:
@@ -632,17 +656,23 @@ def _select(rows: ScopeRows, key: tuple[str, ...]) -> ScopeRows:
     mask = np.isin(rows.pack_index, chosen)
     lengths = rows.lengths[mask]
     return ScopeRows(rows.rowids[mask], lengths, rows.pack_index[mask], rows.revision[mask],
-                     rows.source[:0], names, int(lengths.sum()))
+                     rows.source[:0], rows.space_index[mask], names, rows.spaces, int(lengths.sum()))
 
 
-def _space_filter(conn: sqlite3.Connection, scope: Scope, rowids: np.ndarray) -> np.ndarray:
-    """The mask of ``rowids`` whose source meets the space condition of ``scope``."""
+def _in_spaces(rows: ScopeRows, at: np.ndarray, spaces: tuple[str, ...]) -> np.ndarray:
+    """The mask of the rows ``at`` whose metadata has one of ``spaces`` (#1307)."""
+    wanted = {space.encode("utf-8", "surrogatepass") for space in spaces}
+    return np.isin(rows.space_index[at], [i for i, name in enumerate(rows.spaces) if name in wanted])
+
+
+def _revision_filter(conn: sqlite3.Connection, condition: str, rowids: np.ndarray) -> np.ndarray:
+    """The mask of the revision rows ``rowids`` whose source meets the SQL ``condition``."""
     if not len(rowids):
         return np.zeros(0, dtype=bool)
     kept = np.fromiter((r[0] for r in conn.execute(
         f"SELECT c.id FROM {CONTENT} c JOIN doc_sources s ON s.source_id = c.c0 "
-        f"WHERE c.id IN (SELECT value FROM json_each(:fts_rowids)) AND {scope.space_cond}",
-        {**scope.params, "fts_rowids": "[" + ",".join(str(int(r)) for r in rowids) + "]"},
+        f"WHERE c.id IN (SELECT value FROM json_each(:fts_rowids)) AND {condition}",
+        {"fts_rowids": "[" + ",".join(str(int(r)) for r in rowids) + "]"},
     )), dtype=np.int64)
     return np.isin(rowids, kept)
 
@@ -852,15 +882,16 @@ def rank(
     # A common word has only the rows of its written form, so the number of rows tells about the name (#1302).
     absent = asked - {name for word, name in names.items() if rows_of[word][2]}
     candidates = np.unique(np.concatenate([where for where, _counts, _n in grouped]))
+    # The row map holds the space and the revision flag, so only the acceptance of a revision
+    # needs SQL (#842, #1307).
+    kept = np.ones(len(candidates), dtype=bool) if scope.spaces is None else _in_spaces(
+        in_scope, candidates, scope.spaces)
     if scope.exclude_revisions:
-        # #842: the version scope has no version (prefix test only). The row map flags
-        # the revision rows, so no SQL per call tests the prefix.
-        if scope.other_cond is not None:
-            other = Scope(scope.pack_expr, scope.params, scope.other_cond, scope.key)
-            candidates = candidates[_space_filter(conn, other, in_scope.rowids[candidates])]
-        candidates = candidates[~in_scope.revision[candidates]]
-    elif scope.space_cond is not None:
-        candidates = candidates[_space_filter(conn, scope, in_scope.rowids[candidates])]
+        kept &= ~in_scope.revision[candidates]
+    elif scope.revision_cond is not None:
+        revisions = in_scope.revision[candidates]
+        kept[revisions] = _revision_filter(conn, scope.revision_cond, in_scope.rowids[candidates[revisions]])
+    candidates = candidates[kept]
     said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
     for word, name in names.items():
         where, _counts, n_rows = rows_of[word]
