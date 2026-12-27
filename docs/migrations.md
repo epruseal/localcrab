@@ -758,7 +758,8 @@ opencrab status
 | 본문의 키나 값에 고립 서러게이트가 있다 | 422. 예전에는 자리에 따라 저장되거나 500이었다 | 짝이 없는 서러게이트를 빼거나 U+FFFD로 바꾼다 |
 | `POST /api/ingest`의 `metadata`에 `NaN`이나 `Infinity`가 있다 | 422 | 그 값을 빼거나 `null`이나 문자열로 바꾼다 |
 | 본문이 100단계보다 깊이 중첩됐다 | 422. JSON 해석기가 읽지 못할 만큼 깊으면 400이다. 예전에는 원문과 엣지가 950단계 근처까지 200이었다. 노드는 250단계 근처까지 200이었고, 그보다 깊으면 저장한 뒤 500이었다 | 속성을 얕게 바꾸거나 깊은 값을 JSON 문자열로 넣는다 |
-| 문서나 벡터 저장소가 PostgreSQL이고 `POST /api/ingest`의 `metadata`에 NUL(U+0000)이 있다 | 422 | NUL을 뺀다 |
+| 문서나 벡터 저장소가 PostgreSQL이고 `POST /api/ingest`의 `text`나 `metadata`에 NUL(U+0000)이 있다 | 422 | NUL을 뺀다 |
+| 그래프가 PostgreSQL이고 노드나 엣지의 `properties`에 NUL이 있다 | 422 | NUL을 뺀다 |
 | `POST /api/nodes`의 `properties.space`가 노드의 `space`와 다르다(#1169). `null`과 빈 글도 다른 값이다 | 422. `detail`이 이름을 알린다. 예전에는 그래프가 노드의 공간으로 덮고 문서와 벡터의 글에는 보낸 값이 남았다 | 그 속성을 빼거나 다른 이름으로 적는다 |
 | `POST /api/ingest`의 `metadata.source_id`가 원문의 id와 다르거나 `metadata.space`가 공간의 이름이 아니다(#1169) | 422. 사용량 한도에 닿았어도 429가 아니라 422다 | 출처는 `metadata.provenance.source_ref`에 적는다. 공간은 이름을 고치거나 뺀다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#그래프가-쓰는-속성-이름-1169)에 있다 |
 | `POST /api/edges`에 적은 공간이 끝점 노드의 실제 공간과 다르다(#1103) | 422. `detail`이 노드의 실제 공간을 알린다. 두 id가 바뀐 것 같으면 그것도 알린다 | 실제 공간으로 고쳐 보낸다. 전에 저장된 틀린 엣지를 같은 내용으로 다시 보내도 422다. 저장된 틀린 엣지는 `opencrab packs audit`의 `edge_not_in_grammar`로 찾는다 |
@@ -846,7 +847,7 @@ opencrab status
 이런 행을 한꺼번에 고치는 도구는 없다. 아래 변화는 그 팩을 증분 적재할 때 한 번 반영되고 두 번째 적재에서는 없다. 엣지는 `load_edges(..., replace_changed=True)`로 적재한다. 이 인자가 없으면 값이 달라진 엣지가 바뀌지 않고 신원 충돌로 요약에 나온다. 이미 있는 팩을 지우지 않고 전체 적재하면 값이 달라진 행이 신원 충돌로 거부된다. 판본으로 옮길 팩은 먼저 증분 적재를 한다. 그러지 않으면 계획이 `preserved_row_changed`, `preserved_edge_changed`, `preserved_edge_missing`이나 `ordinary_addition`을 낸다.
 
 - 노드의 속성 `space`가 노드의 공간과 다르면 그 값을 저장하지 않고 요약이 건수를 알린다(#1169). 전에 문서와 벡터에 남은 값은 같은 파일의 증분 적재로 바뀌지 않는다. `packs audit`의 `property_space_differs`로 찾고, 그 노드의 다른 속성을 바꿔 증분 적재한다. 전량 적재는 그래프의 값이 같은 노드의 문서와 벡터를 다시 쓰므로 같은 파일로도 바뀐다.
-- 엣지 속성의 목록이 목록으로 저장된다(#1108). 전에는 파이썬 표기의 글(`"['a', 'b']"`)이었다. `null`은 노드와 같이 빈 글이다. 전에는 `"None"`이었다. PostgreSQL의 JSONB는 `1e16` 이상의 실수와 `-0.0`을 다르게 적으므로, 이런 수가 든 목록은 새로 저장되지 않거나 적재할 때마다 교체된다. NUL 문자가 든 목록은 거부된다. 원시값 속성과 노드의 목록은 전부터 이렇다. 이런 값은 파일에서 글로 적는다.
+- 엣지 속성의 목록이 목록으로 저장된다(#1108). 전에는 파이썬 표기의 글(`"['a', 'b']"`)이었다. `null`은 노드와 같이 빈 글이다. 전에는 `"None"`이었다. PostgreSQL에서도 큰 실수와 `-0.0`을 그대로 보낼 수 있다. 노드와 엣지 속성의 NUL은 PostgreSQL에서 거부한다. 적재기는 이 행을 `skip`으로 센다.
 - 노드와 엣지 속성의 객체와 객체가 든 목록은 JSON 글로 저장된다(#1108). 전에는 파이썬 표기의 글이라 JSON으로 읽을 수 없었다. 이런 값이 있는 노드는 다시 임베딩한다.
 - 전에 건너뛰던 엣지가 저장된다(#1114). `evidence`에서 `resource`로 가는 `LINKS_TO`와 `HAS_ATTACHMENT`는 `cites`이고 속성 `kind`가 `link`나 `attachment`다. 같은 두 노드에 두 라벨이 있으면 둘째 행은 신원 충돌로 요약에 나온다. `opencrab.pack.build`의 빌더는 같은 엣지의 둘째 호출을 알리지 않고 뺀다. 둘 다 남기려면 `CITES` 한 행에 `kind`를 `["attachment", "link"]`로 적는다. `policy`에서 `evidence`로 가는 `SUPPORTED_BY`는 `supports`, `claim`에서 `concept`으로 가는 `ABOUT`은 `describes`, `lever`에서 `outcome`으로 가는 `INFLUENCES`는 `affects`다. `community`에서 `resource`로 가는 `HAS_SESSION`은 `clusters`, `SUMMARIZES`는 `summarizes`다.
 - 세 라벨은 저장되는 관계 이름이 바뀐다(#1114). `concept` 사이의 `DEPENDS_ON`은 `related_to`에서 `depends_on`으로, `policy`에서 `evidence`로 가는 `SUPPORTS`는 `cites`에서 `supports`로, `lever`에서 `outcome`으로 가는 `AFFECTS`는 `optimizes`에서 `affects`로 바뀐다. 옛 이름의 엣지는 증분 적재의 마감이 그래프에서 지운다. 엣지 등록부(`ontology_edges`)의 옛 행은 지금까지처럼 남는다. 마감하지 않으면 두 이름이 함께 남는다. 이 라벨의 행이 저장되지 않으면 옛 엣지가 남고, 그 행은 요약에 나온다. 속성에 옛 관계 이름을 `relation`으로 적은 행과, 같은 두 노드에 `SUPPORTED_BY`나 `INFLUENCES`가 먼저 저장된 행이 그렇다. 앞의 것은 파일에서 그 속성을 지우고, 뒤의 것은 두 행을 하나로 합친 뒤 다시 적재한다.
@@ -1106,7 +1107,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 - 파일에 그 노드가 더는 없으면 다시 적재해도 바뀌지 않는다. 증분 적재의 마감은 파일에 없는 노드를 지울 후보로 본다. `packs audit`은 이런 노드를 알리지 않는다. 저장된 유형과 공간이 서로 맞기 때문이다. `original_type`으로 찾는다.
 - 노드가 개념일 때만 문법에 맞던 엣지는 이제 저장되지 않고 요약에 문법 위반으로 나온다. 문서에서 이 노드로 가는 `ABOUT`이나 이 노드에서 개념으로 가는 `RELATED_TO`가 그렇다. 전에 저장된 엣지는, 라벨이 다른 관계 이름으로 풀리게 되면(`ABOUT`, `DESCRIBES`, `PART_OF`, `DEPENDS_ON`, `DEFINES`, `TARGETS` 등) 마감이 지우고, 이름이 그대로이면(`RELATED_TO`, 문서의 `MENTIONS`) 문법에 맞지 않은 채 남아 `packs audit`의 `edge_not_in_grammar`에 나온다. 적재 전에 `predict_grammar_fit`이 이런 행을 센다. 근거에 맞는 라벨로 파일을 고치고 적재한다.
 - 노드와 id가 같은 청크가 있으면 노드의 벡터 대신 그 청크의 벡터를 쓴다. 청크의 `metadata.space`가 파일이나 저장소에 `concept`으로 적혀 있으면 청크는 그대로 남는다. `scripts/backfill_space.py`가 옛 청크에 적은 값이 그럴 수 있다. 파일에서 그 청크의 `metadata.space`를 `evidence`로 적고 증분 적재한다.
-- 개정본의 엣지가 가리키는 노드는 바뀌지 않고 `err`로 센다. 다른 팩의 엣지가 닿은 노드도 단일 파일에서는 같다. 다섯 파일과 PostgreSQL에서는 노드가 바뀌고 그 엣지는 남는다. 새 공간에서 문법에 맞지 않으면 그 엣지의 팩에서 `edge_not_in_grammar`로 나온다. `packs audit`은 로컬 SQLite만 읽는다.
+- 개정본의 엣지가 가리키는 노드는 바뀌지 않고 `err`로 센다. 다른 팩의 엣지가 닿은 노드의 유형이나 공간을 바꾸려 해도 `err`로 센다. 세 배치 모두 노드와 엣지를 그대로 둔다.
 - 롤백: 옛 코드로 같은 팩을 증분 적재하면 그 노드는 `Topic`으로 돌아간다. 주장의 `EVIDENCED_BY`로 저장한 `supports`처럼 관계 이름이 달라지는 엣지는 빠지고, 나머지 근거 엣지는 문법에 맞지 않은 채 남는다. 새 코드로 다시 적재하면 돌아온다. 적재하지 않으면 근거로 남는다.
 
 ## 23. 새 설치의 단일 파일

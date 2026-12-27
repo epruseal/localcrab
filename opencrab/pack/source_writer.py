@@ -203,13 +203,15 @@ def validate_source_input(
     return meta
 
 
-def _reject_nul(meta: Mapping[str, Any], *stores: Any) -> None:
-    """Raise ``ValueError`` when one of ``stores`` cannot hold U+0000 in the metadata (#1010).
-
-    The graph node holds no metadata, so it is saved before such a store fails.
-    """
-    if any(getattr(store, "refuses_nul", None) is True for store in stores) and has_nul(meta):
-        raise ValueError("metadata must not contain U+0000: PostgreSQL cannot store it")
+def reject_source_nul(text: str, meta: Mapping[str, Any], *stores: Any) -> None:
+    """Reject U+0000 before the first write if a destination cannot store it."""
+    if not any(getattr(store, "refuses_nul", None) is True for store in stores):
+        return
+    if has_nul(text):
+        raise ValueError("text must not contain U+0000: PostgreSQL cannot store it")
+    if has_nul(meta):
+        name = "metadata.title" if has_nul(meta.get("title")) else "metadata"
+        raise ValueError(f"{name} must not contain U+0000: PostgreSQL cannot store it")
 
 
 def source_write_confirmed(stores: Mapping[str, Any]) -> bool:
@@ -460,7 +462,7 @@ def write_source(
     # source_id with no pack predicate, and every vector store keys on the id
     # alone -- so writing someone else's id silently takes their row.
     meta = check_source(
-        docs, vector, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
+        docs, vector, text=text, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
         origin=origin, write_vector=write_vector,
     )
 
@@ -546,7 +548,7 @@ def write_source(
 
 
 def check_source(
-    docs: Any, vector: Any, *, source_id: str, metadata: Mapping[str, Any] | None,
+    docs: Any, vector: Any, *, text: str, source_id: str, metadata: Mapping[str, Any] | None,
     principal: Any, pack_id: str, origin: Literal["client", "server"] = "client",
     write_vector: bool = True,
 ) -> dict[str, Any]:
@@ -557,7 +559,7 @@ def check_source(
     meta = validate_source_input(
         metadata, source_id=source_id, principal=principal, pack_id=pack_id, origin=origin,
     )
-    _reject_nul(meta, docs, vector if write_vector else None)
+    reject_source_nul(text, meta, docs, vector if write_vector else None)
     return meta
 
 
@@ -745,7 +747,7 @@ def preflight_source_write(
       an existing node row.
     """
     meta = check_source(
-        docs, vector, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
+        docs, vector, text=text, source_id=source_id, metadata=metadata, principal=principal, pack_id=pack_id,
     )
     rows = _existing_node_rows(graph, source_id)
     if _node_leg_skipped(source_id, rows):

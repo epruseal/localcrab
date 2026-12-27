@@ -412,6 +412,7 @@ def _content_texts(
     from opencrab.common.graph_identity import NodeIdentityConflict
     from opencrab.ontology.claim_status import ClaimStatusError
     from opencrab.pack.prepared_write import planned_node
+    from opencrab.pack.source_writer import reject_source_nul
 
     graph = ctx["graph"]
     planned: dict[str, str | None] = {}  # id마다 먼저 쓸 노드의 지문
@@ -447,6 +448,10 @@ def _content_texts(
             yield [made]
 
     if not (text and source_id) or is_reserved_id(source_id) or _text_errors(text, source_id, metadata):
+        return
+    try:
+        reject_source_nul(text, metadata, graph, ctx.get("docs"), ctx.get("vector"))
+    except ValueError:
         return
     if source_id in (invalid | unsettled) - planned.keys():
         return
@@ -785,6 +790,7 @@ def _ingest_into_pack(
         store_write_succeeded,
     )
     from opencrab.ontology.claim_status import ClaimStatusError
+    from opencrab.pack.source_writer import reject_source_nul
 
     ctx = _get_context()
     added_nodes = 0
@@ -901,6 +907,10 @@ def _ingest_into_pack(
             node_errors.append(node_conflict_message(item_node_id, exc))
             final_rejections.append(REJECT_NODE_CONFLICT)
             logger.warning("_ingest_into_pack: node identity conflict for %s", item_node_id)
+        except GraphPropertyValidationError as exc:
+            node_errors.append(f"{item_node_id}: {client_error_text('_ingest_into_pack', exc)}")
+            final_rejections.extend(_final_codes(exc))
+            refused_nodes.setdefault(item_node_id, REJECT_ITEM)
         except ClaimStatusError as exc:
             # #1090: the text is a fixed rule, and a resend gets the same answer.
             node_errors.append(f"{item_node_id}: {exc}")
@@ -1054,6 +1064,11 @@ def _ingest_into_pack(
     if text and source_id and source_id not in unsettled_ids and not is_reserved_id(source_id):
         keeps_id = refused_nodes.get(source_id) == REJECT_GRAMMAR and _id_is_free(ctx, source_id)
     text_errors = _text_errors(text, source_id, metadata or {}) if text and source_id else []
+    if not text_errors and text and source_id and (text_as_node or source_id in landed_ids):
+        try:
+            reject_source_nul(text, metadata or {}, ctx.get("graph"), ctx.get("docs"), ctx.get("vector"))
+        except ValueError as exc:
+            text_errors.append(client_error_text("_ingest_into_pack", exc))
     if text_errors:
         # #1166: the text is stored as sent or not at all.
         node_errors.append("; ".join(text_errors))
@@ -1303,9 +1318,10 @@ def _ingest_into_pack(
                 try:
                     # #662: write_source runs this check too. It reads no store, so a refusal
                     # here is final. A ValueError after it can come from the stores.
-                    validate_source_input(
+                    checked = validate_source_input(
                         meta, source_id=source_id, principal=current_principal(), pack_id=pack_id
                     )
+                    reject_source_nul(text, checked, ctx["graph"], ctx["docs"], ctx["vector"])
                     invalid_input = False
                     write_result = write_source(
                         ctx["sql"], ctx["hybrid"], ctx["docs"], ctx["vector"],

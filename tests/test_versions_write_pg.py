@@ -175,3 +175,15 @@ def test_causal_content_warning_on_postgres(db):
     assert first["seq"] is not None and again["seq"] is None
     assert first["warnings"] == again["warnings"]
     assert "no valid method and no valid evidence_ids" in first["warnings"][0]
+
+
+def test_numeric_revision_replay(db):
+    """노드와 엣지의 수가 저장된 표기로 돌아와도 같은 개정본이다."""
+    db.record(batch(law_item("article")))
+    item = law_item(edges=[{"relation": "cites", "to_id": "article", "properties": {"v": [-0.0, 1e23]}}])
+    item["content"]["properties"]["v"] = [1e300, -0.0]
+    assert db.record(batch(item))["items"][0]["result"] == "recorded"
+    assert db.record(batch(item))["seq"] is None
+    item["content"]["properties"]["v"] = [10**300, 0.0]
+    item["content"]["edges"][0]["properties"]["v"] = [0.0, 10**23]
+    assert db.record(batch(item))["seq"] is None

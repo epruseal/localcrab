@@ -607,6 +607,9 @@ class OntologyBuilder:
             raise identity_rejection("node", node_id, reason)
 
         embeds = write_vector and not _atomic_inner and self._vec is not None and self._vec.available
+        if embeds and getattr(self._graph, "refuses_nul", None) is True:
+            # 임베딩 실패가 PostgreSQL의 입력 거부를 가리지 않게 한다.
+            self._graph.stored_form(props)
         if embeds and _expected_current_digest is None and (
             conflict := node_write_conflict(self._graph, node_type, node_id, props, space)
         ):
@@ -895,7 +898,7 @@ class OntologyBuilder:
                 # 저장된 노드가 이번에 바뀌었을 때만 옛 벡터가 틀린다. 내용이 같으면 속성의 차례가 다르거나
                 # 포크가 복사한 벡터여서 글자가 달라도 맞는 벡터다.
                 if _expected_current_digest is not None and (
-                    prepare_node(node_type, node_id, props, space)[3] != _expected_current_digest
+                    prepare_node(node_type, node_id, self._graph.stored_form(props), space)[3] != _expected_current_digest
                 ):
                     discard_failed_vector(self._vec, node_id, pack_id, text)
                 if _loader_write:
@@ -1120,6 +1123,8 @@ class OntologyBuilder:
         if getter is None or not callable(getter):
             return None
         try:
+            if form := getattr(self._graph, "stored_form", None):
+                props = form(props)
             expected = prepare_node(node_type, node_id, props, space)[3]
             return getter(node_id, node_type=node_type) == expected
         except Exception as exc:  # noqa: BLE001 -- unknown is the answer
@@ -1177,7 +1182,7 @@ class OntologyBuilder:
         before = normalize_edge_properties(*key, stored)
         updated, changed = property_patch.apply_patch("edge", item, before, values, remove)
         digest = canonical_edge_digest(*key, from_type, to_type, before)
-        if digest == canonical_edge_digest(*key, from_type, to_type, updated):
+        if digest == canonical_edge_digest(*key, from_type, to_type, self._graph.stored_form(updated)):
             receipt = _edge_receipt(from_space, from_id, relation, to_space, to_id)
             receipt["stores"] = {"graph": "ok", "docs": AUDIT_EDGE_UNCHANGED, "sql": REGISTRY_NOT_WRITTEN}
             receipt["unchanged"] = True
@@ -1669,6 +1674,7 @@ class OntologyBuilder:
                     from_id, relation, to_id,
                     _stamped_edge_properties(properties, principal=principal, pack_id=pack_id, origin="server"),
                     reject_reserved_marker=True)
+                given = self._graph.stored_form(given)
                 kept = normalize_edge_properties(from_id, relation, to_id, held[2])
                 # 지문에 유형과 소유 팩이 들어 있다. 같으면 그 둘도 같다.
                 return (canonical_edge_digest(from_id, relation, to_id, ends[0][0], ends[1][0], given)

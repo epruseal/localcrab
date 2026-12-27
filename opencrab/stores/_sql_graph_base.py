@@ -708,6 +708,19 @@ class _SqlGraphStoreBase(abc.ABC):
     # Node operations
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def stored_form(properties: dict[str, Any]) -> dict[str, Any]:
+        """Return the properties as the store reads them back."""
+        return properties
+
+    def _edge_for_write(
+        self, from_id: str, relation: str, to_id: str, properties: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        props = normalize_edge_properties(
+            from_id, relation, to_id, properties, reject_reserved_marker=True,
+        )
+        return self.stored_form(props)
+
     def upsert_node(
         self,
         node_type: str,
@@ -718,7 +731,7 @@ class _SqlGraphStoreBase(abc.ABC):
         return_receipt: bool = False,
     ) -> dict[str, Any] | NodeWriteReceipt:
         self._require_write_available()
-        node_type, props, space_id, digest = prepare_node(node_type, node_id, properties, space_id)
+        node_type, props, space_id, digest = prepare_node(node_type, node_id, self.stored_form(properties), space_id)
         table = self._table("graph_nodes")
         insert_sql = self._dialect.insert(
             table, ["node_type", "node_id", "space_id", "properties"], json_columns=["properties"]
@@ -770,7 +783,7 @@ class _SqlGraphStoreBase(abc.ABC):
             f"SELECT node_type, space_id, properties FROM {self._table('graph_nodes')} WHERE node_id=:nid", {"nid": node_id})
         if row is None:
             return None
-        node_type, props, space_id, digest = prepare_node(node_type, node_id, properties, space_id)
+        node_type, props, space_id, digest = prepare_node(node_type, node_id, self.stored_form(properties), space_id)
         stored, stored_digest = self._stored_node(node_id, row)
         if stored_digest == digest:
             return None
@@ -900,7 +913,7 @@ class _SqlGraphStoreBase(abc.ABC):
         for value in (from_type, from_id, relation, to_type, to_id):
             if not isinstance(value, str) or not value:
                 raise ValueError("graph identity fields must be non-empty strings")
-        props = normalize_edge_properties(from_id, relation, to_id, properties, reject_reserved_marker=True)
+        props = self._edge_for_write(from_id, relation, to_id, properties)
         digest = canonical_edge_digest(from_id, relation, to_id, from_type, to_type, props)
         nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
         insert_sql = self._dialect.insert(edges, ["from_type", "from_id", "relation", "to_type", "to_id", "properties"], json_columns=["properties"]) + "\nON CONFLICT (from_id, relation, to_id) DO NOTHING"
@@ -2687,14 +2700,14 @@ class _SqlGraphStoreBase(abc.ABC):
     ) -> dict[str, Any] | NodeWriteReceipt:
         self._require_write_available()
         validate_digest(expected_current_digest)
-        new_type, props, space_id, digest = prepare_node(new_type, node_id, new_properties, new_space_id)
+        new_type, props, space_id, digest = prepare_node(new_type, node_id, self.stored_form(new_properties), new_space_id)
         nodes, edges = self._table("graph_nodes"), self._table("graph_edges")
         def body(tx: GraphTx) -> dict[str, Any] | NodeWriteReceipt:
             self._lock_graph_rows(tx, (node_id,))
             select_node = f"SELECT node_type, space_id, properties FROM {nodes} WHERE node_id=:nid"
             row = tx.fetchone(select_node, {"nid": node_id})
             incident = []
-            if row is not None and row[0] != new_type:
+            if row is not None and (row[0] != new_type or row[1] != space_id):
                 incident = tx.fetchall(
                     f"SELECT from_id, relation, to_id, from_type, to_type, properties FROM {edges} WHERE from_id=:nid OR to_id=:nid",
                     {"nid": node_id},
@@ -2723,6 +2736,11 @@ class _SqlGraphStoreBase(abc.ABC):
                     edge_properties = normalize_edge_properties(
                         from_id, relation, to_id, parse_properties_object(raw_properties)
                     )
+                    owner = edge_properties.get("pack_id")
+                    if owner and owner != props.get("pack_id"):
+                        raise NodeIdentityConflict("an edge of another pack is at the node")
+                    if row[0] == new_type:
+                        continue
                     next_from_type = new_type if from_id == node_id else from_type
                     next_to_type = new_type if to_id == node_id else to_type
                     edge_digest = canonical_edge_digest(
@@ -2790,7 +2808,7 @@ class _SqlGraphStoreBase(abc.ABC):
         validate_digest(expected_current_digest, edge=True)
         if not isinstance(owner_pack_id, str) or not owner_pack_id:
             raise ValueError("graph identity fields must be non-empty strings")
-        props = normalize_edge_properties(from_id, relation, to_id, properties, reject_reserved_marker=True)
+        props = self._edge_for_write(from_id, relation, to_id, properties)
         if props.get("pack_id") != owner_pack_id:
             raise EdgeIdentityConflict(f"stale edge update: ({from_id}, {relation}, {to_id})")
         digest = canonical_edge_digest(from_id, relation, to_id, from_type, to_type, props)
@@ -5012,7 +5030,9 @@ class _SqlGraphStoreBase(abc.ABC):
             if not isinstance(item, dict):
                 raise ValueError("malformed graph batch item")
             try:
-                nt, props, sid, digest = prepare_node(item["node_type"], item["node_id"], item.get("properties", {}), item.get("space_id"))
+                nt, props, sid, digest = prepare_node(
+                    item["node_type"], item["node_id"], self.stored_form(item.get("properties", {})), item.get("space_id"),
+                )
             except KeyError as exc:
                 raise ValueError("malformed graph batch item") from exc
             nid = item["node_id"]
@@ -5079,7 +5099,7 @@ class _SqlGraphStoreBase(abc.ABC):
             props = item.get("new_properties", item.get("properties"))
             if nt is None or props is None:
                 raise ValueError("malformed graph batch item")
-            nt, props, sid, digest = prepare_node(nt, nid, props, item.get("new_space_id", item.get("space_id")))
+            nt, props, sid, digest = prepare_node(nt, nid, self.stored_form(props), item.get("new_space_id", item.get("space_id")))
             prepared.append((nid, expected, nt, props, sid, digest))
         nodes_table, edges_table = self._table("graph_nodes"), self._table("graph_edges")
         def body(tx: GraphTx) -> Any:
@@ -5137,7 +5157,7 @@ class _SqlGraphStoreBase(abc.ABC):
             if key in seen:
                 raise ValueError(f"duplicate global graph key in batch: edge_key={key}")
             seen.add(key)
-            props = normalize_edge_properties(fid, rel, tid, item.get("properties"), reject_reserved_marker=True)
+            props = self._edge_for_write(fid, rel, tid, item.get("properties"))
             prepared.append((ft, fid, rel, tt, tid, props, canonical_edge_digest(fid, rel, tid, ft, tt, props)))
         nodes_table, table = self._table("graph_nodes"), self._table("graph_edges")
         insert_sql = self._dialect.insert(table, ["from_type", "from_id", "relation", "to_type", "to_id", "properties"], json_columns=["properties"]) + "\nON CONFLICT (from_id, relation, to_id) DO NOTHING"
@@ -5204,7 +5224,7 @@ class _SqlGraphStoreBase(abc.ABC):
             owner = item.get("owner_pack_id")
             if not isinstance(owner, str) or not owner:
                 raise ValueError("graph identity fields must be non-empty strings")
-            props = normalize_edge_properties(*key, item.get("properties"), reject_reserved_marker=True)
+            props = self._edge_for_write(*key, item.get("properties"))
             if props.get("pack_id") != owner:
                 raise EdgeIdentityConflict(f"stale edge update: ({key[0]}, {key[1]}, {key[2]})")
             prepared.append((item["from_type"], key[0], key[1], item["to_type"], key[2], props, item["expected_current_digest"], owner))

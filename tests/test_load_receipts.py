@@ -394,3 +394,47 @@ def test_an_edge_to_a_revision_that_is_written_later_is_err_until_then(versions,
     _record(versions.env, law_item())
     assert versions.nodes(nodes, mode) == (1, 1, 0)
     assert versions.edges([edge]) == (1, 0, 0)
+
+
+def test_ingest_nul_names_the_argument(load, monkeypatch):
+    """PostgreSQL은 다시 보내지 말라고 알린다. SQLite는 같은 입력을 받는다."""
+    from unittest.mock import MagicMock
+
+    from opencrab.mcp import tools
+    from opencrab.ontology.query import HybridQuery
+
+    env = load.env
+    hybrid = HybridQuery(env.vec, env.graph, doc_store=env.docs)
+    ctx = dict(graph=env.graph, docs=env.docs, sql=env.sql, vector=env.vec, builder=env.builder,
+               hybrid=hybrid, billing=MagicMock())
+    monkeypatch.setattr(tools, "_get_context", lambda: ctx)
+    try:
+        with principal_scope(env.principal):
+            for name, as_node in [("text", False), ("title", False), ("metadata", False),
+                                  ("text", True), ("title", True), ("properties", True)]:
+                key = f"nul-{name}-{int(as_node)}"
+                args = {"text": "본문", "source_id": key, "text_as_node": as_node}
+                if name == "metadata":
+                    result = tools._ingest_into_pack(PACK, **args, metadata={"k": [{"a\x00": 1}]})
+                elif name == "properties":
+                    node = dict(node_id=key, space="resource", node_type="Document",
+                                properties={"title": "제목", "v": [{"k": "a\x00b"}]})
+                    with monkeypatch.context() as checked:
+                        if not hasattr(env, "paths"):
+                            checked.setattr(env.vec, "prepare_upsert_vectors", lambda *_: pytest.fail("거부할 노드를 임베딩했다"))
+                        result = tools.pack_ingest(PACK, nodes=[node])
+                else:
+                    args[name] = "a\x00b"
+                    result = tools.pack_ingest(PACK, **args)
+                if hasattr(env, "paths"):
+                    assert result["status"] == "ok" and "retryable" not in result, result
+                    assert env.graph.get_node_by_id(key) is not None
+                    continue
+                assert result["status"] == "partial" and result.get("retryable") is False, result
+                assert result["reject_codes"] == ["invalid_item" if as_node else "invalid_source_input"]
+                assert any(name in e and "U+0000" in e for e in result["node_errors"]), result
+                assert env.graph.get_node_by_id(key) is None
+                assert env.docs.get_source(key) is None and env.vec.get_by_id(key) is None
+                assert env.docs.get_node_doc("resource" if name == "properties" else "evidence", key) is None
+    finally:
+        hybrid.shutdown_bm25()

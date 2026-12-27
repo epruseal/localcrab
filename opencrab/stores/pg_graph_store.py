@@ -28,12 +28,18 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from opencrab.common.graph_identity import GraphSchemaMigrationRequired
+from opencrab.common.graph_identity import (
+    GraphPropertyValidationError,
+    GraphSchemaMigrationRequired,
+    _validate_json,
+)
+from opencrab.common.json_walk import has_nul
 from opencrab.observability.db_errors import safe_error_text
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._pg_data_dir import pack_write
@@ -88,10 +94,33 @@ class _CatalogTxAdapter:
         return self._tx.execute(sql, params)
 
 
+def _jsonb_value(value: Any) -> Any:
+    if isinstance(value, float):
+        if abs(value) >= 1e16:
+            # JSONB expands the decimal exponent. int(value) uses the binary value instead.
+            return int(Decimal(repr(value)))
+        if value == 0:
+            return 0.0
+    if isinstance(value, Mapping):
+        return {key: _jsonb_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonb_value(item) for item in value]
+    return value
+
+
 class PGGraphStore(_SqlGraphStoreBase):
     """PostgreSQL-backed graph store with the same interface as LocalGraphStore."""
 
     _dialect = POSTGRES
+    refuses_nul = True
+
+    @staticmethod
+    def stored_form(properties: dict[str, Any]) -> dict[str, Any]:
+        _validate_json(properties)
+        stored = _jsonb_value(properties)
+        if has_nul(stored):
+            raise GraphPropertyValidationError("properties must not contain U+0000: PostgreSQL cannot store it")
+        return stored
 
     def __init__(self, dsn_or_engine: Any, schema: str = "public", *, pg_uow: Any = None) -> None:
         if pg_uow is not None and pg_uow.active:

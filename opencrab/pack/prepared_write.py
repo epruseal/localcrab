@@ -200,8 +200,10 @@ def planned_node(
         refuse_absent_promoted(graph, node_type, node_id, props, pack_id)
     if not replaces and (conflict := node_write_conflict(graph, node_type, node_id, props, space)):
         raise conflict
+    form = getattr(graph, "stored_form", None)
+    stored = form(props) if form else props
     try:
-        digest = prepare_node(node_type, node_id, props, space)[3]
+        digest = prepare_node(node_type, node_id, stored, space)[3]
     except ValueError:
         digest = None
     text = _node_text({"node_id": node_id, "node_type": node_type, "properties": props})
@@ -286,7 +288,7 @@ def plan_source(
         if anchor_builder:
             yield from lost_anchor_texts(sql, anchor_builder, target)
         check_source(
-            docs, vector, source_id=source_id, metadata=metadata, principal=principal, pack_id=target,
+            docs, vector, text=text, source_id=source_id, metadata=metadata, principal=principal, pack_id=target,
         )
         yield [text]
 

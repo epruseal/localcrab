@@ -3585,7 +3585,7 @@ class _NodeState(NamedTuple):
     doc_unreadable: bool = False
 
 
-def _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps) -> _NodeState:
+def _node_state(graph, node_type, node_id, space, props, live, doc_node_spaces, doc_fps) -> _NodeState:
     """입력 노드가 저장된 그래프 행 ``live``와 문서 행과 같은지 본다. 쓰지 않는다.
 
     증분 적재와 ``prepared_load``(#1058)가 함께 부른다. 둘이 다르게 판정하면 잠금 안에서 다시 임베딩한다.
@@ -3600,6 +3600,9 @@ def _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps
     # 그 경로가 어떤 카운터(skip/chg/err)로 떨어지는지는 이 비교
     # 단계가 정하지 않는다(설계 문서 첫 줄의 비약속 참고).
     try:
+        # 1e23은 JSONB가 돌려주는 10**23과 파이썬에서 같지 않다.
+        if form := getattr(graph, "stored_form", None):
+            props = form(props)
         cmp_node_type, cmp_props, cmp_space, _cmp_digest = prepare_node(
             node_type, node_id, props, space_id=space,
         )
@@ -4010,7 +4013,7 @@ def load_nodes_incremental(
 
         live = live_nodes.get(node_id)
         if live is not None:
-            state = _node_state(node_type, node_id, space, props, live, doc_node_spaces, doc_fps)
+            state = _node_state(graph, node_type, node_id, space, props, live, doc_node_spaces, doc_fps)
             # 이 행의 나머지 처리(doc 대사, 구 타입 스윕, 쓰기 시도)도 정규화한 공간을 쓴다.
             space = state.space
             if state.same:
@@ -5497,7 +5500,7 @@ def _pack_texts(item, builder, principal, upcoming, checked) -> Iterator[list[st
         if item.incremental:
             if stored is not None:
                 state = _node_state(
-                    node_type, node_id, space, props, stored, live["doc_node_spaces"], doc_fps)
+                    graph, node_type, node_id, space, props, stored, live["doc_node_spaces"], doc_fps)
                 space = state.space
                 if (state.same and not state.doc_missing and not state.doc_stale
                         and not _vector_lost(vec_set, node_id)):

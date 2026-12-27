@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from opencrab.versions import identity as vid
 from opencrab.versions.errors import VersionWriteError
 from opencrab.versions.timevalue import parse, zone
+
+_StoredForm = Callable[[dict[str, Any]], dict[str, Any]]
 
 # 기록 축 키(#808 계약 7.5절). 묶음과 항목 어디에도 받지 않는다.
 RECORDED_KEYS = frozenset({
@@ -175,7 +178,9 @@ def _expected(value: Any, item: int) -> Any:
     return dict(value)
 
 
-def _content(raw: Any, item: int, space: str, version_id: str) -> tuple[InlineContent | None, str | None]:
+def _content(
+    raw: Any, item: int, space: str, version_id: str, stored_form: _StoredForm | None,
+) -> tuple[InlineContent | None, str | None]:
     obj = _fields(raw, CONTENT_FIELDS, "content", item)
     if set(obj) == {"content_id"}:
         ref = _string(obj["content_id"], "content.content_id", item)
@@ -217,6 +222,9 @@ def _content(raw: Any, item: int, space: str, version_id: str) -> tuple[InlineCo
     except ValueError as exc:
         raise _bad(f"content node is not valid for the grammar: {exc}", item) from exc
     try:
+        if stored_form is not None:
+            props = stored_form(props)
+            edges = [(rel, target, stored_form(values)) for rel, target, values in edges]
         bdigest = vid.body_digest(node_type, props, body)
         cdigest = vid.content_digest(node_type, props, body, chunks, edges)
     except (TypeError, ValueError) as exc:
@@ -293,7 +301,7 @@ def _evidence(raw: Any, item: int) -> list[dict[str, Any]]:
     return out
 
 
-def parse_item(raw: Any, index: int) -> Item:
+def parse_item(raw: Any, index: int, *, stored_form: _StoredForm | None = None) -> Item:
     if not isinstance(raw, dict):
         raise _bad("item must be an object", index)
     op = raw.get("op")
@@ -362,7 +370,7 @@ def parse_item(raw: Any, index: int) -> Item:
         raise _bad("record needs content", index)
     if "time" not in raw:
         raise VersionWriteError("time_boundary_required", item=index, detail="record needs time")
-    item.content, item.content_ref = _content(raw["content"], index, space, version_id)
+    item.content, item.content_ref = _content(raw["content"], index, space, version_id, stored_form)
     item.time = _time(raw["time"], index, event)
     item.source_dates = _source_dates(raw.get("source_dates"), index)
     item.evidence = _evidence(raw.get("evidence"), index)
@@ -382,7 +390,7 @@ def parse_item(raw: Any, index: int) -> Item:
     return item
 
 
-def parse_batch(raw: Any) -> Batch:
+def parse_batch(raw: Any, *, stored_form: _StoredForm | None = None) -> Batch:
     """묶음을 검증한다. 기록 축 키는 다른 검사보다 먼저 거부한다(7.5절)."""
     if not isinstance(raw, dict):
         raise _bad("batch must be an object")
@@ -410,7 +418,7 @@ def parse_batch(raw: Any) -> Batch:
     items_raw = raw.get("items")
     if not isinstance(items_raw, list) or not items_raw:
         raise _bad("items must be a non-empty list")
-    items = [parse_item(entry, i) for i, entry in enumerate(items_raw)]
+    items = [parse_item(entry, i, stored_form=stored_form) for i, entry in enumerate(items_raw)]
     seen: dict[str, int] = {}
     for item in items:
         if item.version_id in seen:

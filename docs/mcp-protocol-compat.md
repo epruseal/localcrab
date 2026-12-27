@@ -134,6 +134,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 | 경로 | 오류 | 분류 | 코드 |
 |---|---|---|---|
 | 노드 루프, 엣지 루프, 텍스트(두 분기) | 저장소를 읽지 않는 모양 검사가 거부했거나 그래프가 스스로 쓰는 속성 이름을 적음(아래 "항목의 모양") | 최종 | `invalid_item` |
+| 노드와 엣지, 텍스트를 노드로 쓰는 경로 | PostgreSQL이 받지 못하는 U+0000이 `properties`, `text` 또는 `title`에 있음. 오류가 인자를 알린다 | 최종 | `invalid_item` |
 | 노드 루프 | 노드 id가 판본 예약 접두사(`vrev:`, `evt:`, `ver:`)를 씀(#808 W-07) | 최종 | `reserved_id` |
 | 노드 루프 | 소유권 probe가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
 | 노드 루프 | 그래프가 노드 식별 충돌로 거부. 이 팩의 노드면 `ontology_add_node`와 같은 문장이 다른 속성의 이름을 알린다(#1170) | 최종 | `node_identity_conflict` |
@@ -157,7 +158,7 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 | 파생 TextUnit | 파생 id의 소유권 probe가 타 팩 귀속을 확인, 또는 마지막으로 시도한 파생 id가 식별 충돌. `#text`가 소유권 probe를 통과한 다른 노드나 다른 본문을 담고 있으면 마지막 파생 id는 본문 digest id다. 단, digest id가 id 길이 예산을 넘으면 digest id는 시도하지 않고 `#text` 충돌을 이 코드로 보고한다(아래 "이어진 세션의 본문" 절) | 최종 | `derived_id_conflict` |
 | 파생 TextUnit | probe 확인 불능, 저장 실패, 그 밖의 예외 | 재시도 | |
 | legacy 텍스트(`text_as_node` false) | 소스 probe나 노드 쓰기가 타 팩 귀속을 확인 | 최종 | `foreign_pack_identity` |
-| legacy 텍스트 | 저장소를 읽지 않는 입력 확인(`validate_source_input`)이 `metadata`를 거부(#662). `pack_ingest`가 넣는 `metadata`는 제목과 출처뿐이라 이 도구의 호출자는 받지 않는다 | 최종 | `invalid_source_input` |
+| legacy 텍스트 | 입력 검사에서 `metadata`를 거부하거나 PostgreSQL에 보낼 `text`, `metadata`(제목 포함)에 U+0000이 있음 | 최종 | `invalid_source_input` |
 | legacy 텍스트 | 어느 저장소에도 원문이 저장되지 않음(#928. `source_id`가 길어 노드를 만들지 않고 문서와 벡터 저장소도 없음) | 재시도 | |
 | legacy 텍스트 | 노드 식별 충돌이고 그 id에 TextUnit이 아닌 노드가 있음 | 최종 | `node_identity_conflict` |
 | legacy 텍스트 | 그 밖의 노드 식별 충돌(원문의 TextUnit을 바꾸는 동안의 경쟁이거나 노드를 읽지 못함), 입력 확인 뒤의 `ValueError`, 그래프 쓰기 불가, 스키마 이전 필요, probe 확인 불능, 저장 실패 | 재시도 | |

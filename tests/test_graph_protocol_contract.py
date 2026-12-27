@@ -647,3 +647,109 @@ class TestEveryNodeReadCarriesSpace:
         row = next(r for r in rows if r["target_props"].get("id") == "s-far")
         assert row["source_props"]["space"] == "resource"
         assert row["target_props"]["space"] == "evidence"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_numeric_graph_writes(backend, batch):
+    """처음 쓸 때, 다시 쓸 때와 조건부 수정 때 모두 저장된 수의 표기로 견준다."""
+    from opencrab.common.graph_identity import (
+        EdgeIdentityConflict,
+        NodeIdentityConflict,
+        canonical_json_bytes,
+        normalize_edge_properties,
+        prepare_node,
+    )
+
+    values = [1e16, 1.5e16, 1e23, 1e300, -1e300, -0.0, 1e15, 0.5, 1e-5, True]
+    stored = [10**16, 15 * 10**15, 10**23, 10**300, -(10**300), 0.0, *values[6:]]
+    props = {"pack_id": "numbers", "v": 1e23, "nested": [{"numbers": tuple(values)}]}
+    original = canonical_json_bytes(props)
+    name, graph = backend
+    numbers = stored if name == "pg" else values
+    expected = {**props, "v": numbers[2], "nested": [{"numbers": numbers}]}
+    nodes = [dict(node_type="Topic", node_id=n, properties=props) for n in ("left", "right")]
+    edges = [dict(from_type="Topic", from_id=a, relation="links", to_type="Topic", to_id=b,
+                  properties=props) for a, b in (("left", "right"), ("right", "left"))]
+
+    def write_nodes(rows):
+        if batch:
+            return graph.upsert_nodes_batch(rows, return_receipt=True)
+        return [graph.upsert_node(**row, return_receipt=True) for row in rows]
+
+    def write_edges(rows):
+        if batch:
+            return graph.upsert_edges_batch(rows, return_receipt=True)
+        return [graph.upsert_edge(**row, return_receipt=True) for row in rows]
+
+    for operation in ("created", "idempotent"):
+        written = write_nodes(nodes)
+        assert len(written) == len(nodes)
+        for receipt in written:
+            assert receipt.operation == operation
+            assert receipt.digest == prepare_node("Topic", receipt.node_id, expected)[3]
+            assert receipt.digest == graph.get_node_digest(receipt.node_id)
+        written = write_edges(edges)
+        assert len(written) == len(edges)
+        for receipt in written:
+            key = receipt.from_id, receipt.relation, receipt.to_id
+            assert receipt.operation == operation
+            assert canonical_json_bytes(receipt.properties) == canonical_json_bytes(normalize_edge_properties(*key, expected))
+            assert receipt.digest == graph.get_edge_digest(*key)
+    assert graph.node_write_conflict(**nodes[0]) is None
+    changed = {**props, "v": 1e300}
+    with pytest.raises(NodeIdentityConflict):
+        write_nodes([{**nodes[0], "properties": changed}])
+    with pytest.raises(EdgeIdentityConflict):
+        write_edges([{**edges[0], "properties": changed}])
+    node_digest = graph.get_node_digest("left")
+    key = ("left", "links", "right")
+    edge = {**edges[0], "properties": changed, "expected_current_digest": graph.get_edge_digest(*key),
+            "owner_pack_id": "numbers"}
+    if batch:
+        node = {**nodes[0], "properties": changed, "expected_current_digest": node_digest}
+        node_receipt, = graph.update_nodes_batch([node], return_receipt=True)
+        edge_receipt, = graph.update_edges_batch([edge], return_receipt=True)
+    else:
+        node_receipt = graph.update_node("left", node_digest, "Topic", changed, return_receipt=True)
+        edge_receipt = graph.update_edge(**edge, return_receipt=True)
+    assert node_receipt.digest == graph.get_node_digest("left") != node_digest
+    assert edge_receipt.digest == graph.get_edge_digest(*key) != edge["expected_current_digest"]
+    assert canonical_json_bytes(props) == original
+
+
+@pytest.mark.parametrize("owner", ["other", "mine", None])
+def test_reclassification_checks_incident_owner(backend, owner):
+    """다른 팩의 엣지는 유형이나 공간을 바꿀 때만 막는다. 소유자가 없는 엣지는 허용한다."""
+    from opencrab.common.graph_identity import NodeIdentityConflict
+
+    _, graph = backend
+    props = {"pack_id": "mine"}
+    graph.upsert_node("Topic", "topic", props, "concept")
+    graph.upsert_node("Document", "doc", props, "resource")
+    graph.upsert_edge("Document", "doc", "mentions", "Topic", "topic", {"pack_id": owner} if owner else {})
+    graph.update_node("topic", graph.get_node_digest("topic"), "Topic", {**props, "v": 1}, "concept")
+    digest = graph.get_node_digest("topic")
+    if owner == "other":
+        for kind, space in (("TextUnit", "evidence"), ("Topic", "evidence"), ("Entity", "concept")):
+            with pytest.raises(NodeIdentityConflict, match="^an edge of another pack is at the node$"):
+                graph.update_node("topic", digest, kind, props, space)
+            assert graph.get_node_digest("topic") == digest
+            assert graph.get_edge("Document", "doc", "mentions", "Topic", "topic")["pack_id"] == owner
+    else:
+        graph.update_node("topic", digest, "TextUnit", props, "evidence")
+        assert graph.get_edge("Document", "doc", "mentions", "TextUnit", "topic") is not None
+
+
+def test_jsonb_validation_precedes_conversion():
+    """순환 값은 변환 전에 거부한다. 보통 수와 이스케이프 글은 그대로 둔다."""
+    from opencrab.common.graph_identity import canonical_json_bytes
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    cycle = {}
+    cycle["v"] = [cycle]
+    with pytest.raises(GraphPropertyValidationError, match="cycles"):
+        PGGraphStore.stored_form(cycle)
+    plain = {"v": [1.0, 1, True, 0.5, 1e-5, 1e15, "\\u0000"]}
+    assert canonical_json_bytes(PGGraphStore.stored_form(plain)) == canonical_json_bytes(plain)
+    sent = {"n": [1e23, -0.0]}
+    assert canonical_json_bytes(PGGraphStore.stored_form(sent)) == canonical_json_bytes({"n": [10**23, 0.0]})

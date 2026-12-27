@@ -409,3 +409,33 @@ def test_the_other_refusals_of_a_visibility_change_stay(single):
     assert _publish(single, private).json() == _publish(single, "missing").json()
     assert _publish(single, public).status_code == 403
     assert _publish(single, single.env.pack_id, "unknown").status_code == 422
+
+
+@pytest.mark.parametrize("which", ["docs", "vec"])
+@pytest.mark.parametrize("default_pack", [True, False])
+def test_nul_text_stops_before_embedding_and_writes(five, monkeypatch, which, default_pack):
+    """벡터만 PostgreSQL이어도 본문을 쓰기 전에 거부한다."""
+    if default_pack:
+        five.default_pack()
+    monkeypatch.setattr(getattr(five, which), "refuses_nul", True, raising=False)
+    embedded = []
+    monkeypatch.setattr(five.vec, "_ef", lambda texts: embedded.append(texts) or _embed(texts))
+    before = five.tables()
+    response = five.ingest(text="앞\x00뒤")
+    assert response.status_code == 422, response.text
+    assert response.json() == {"detail": NUL_REFUSED.replace("metadata", "text")}
+    assert five.tables() == before and embedded == []
+
+
+@pytest.mark.parametrize("path", ["/api/nodes", "/api/edges"])
+def test_nul_properties_are_input_errors(five, monkeypatch, path):
+    """그래프가 거부할 속성은 저장 오류와 구분한다."""
+    from opencrab.stores.pg_graph_store import PGGraphStore
+
+    five.env.seed_endpoints()
+    monkeypatch.setattr(five.graph, "stored_form", PGGraphStore.stored_form)
+    before = five.tables()
+    response = five.post(path, _rest_body(path, [{"key\x00": "value"}]))
+    assert response.status_code == 422, response.text
+    assert "properties" in response.json()["detail"] and "U+0000" in response.json()["detail"]
+    assert five.tables() == before
