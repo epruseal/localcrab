@@ -17,7 +17,7 @@ near-duplicates that predate this extraction: the query-side list had
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 HANGUL_RE = re.compile(r"[가-힣]")
@@ -200,6 +200,30 @@ def question_names(text: str) -> set[str]:
     return {word for word in found if is_name(word)}
 
 
+# The key of a BM25 or FTS hit that holds a rare sure name of the question (``sure_names``), with the names (#1322).
+# As ``RARE_NAME``, it is absent when the search cannot tell and it never reaches a QueryResult.
+SURE_NAMES = "_sure_names"
+# #1322: so many hits of each word search with such a name are raised, and are found for it.
+SURE_NAME_HITS = 2
+_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_SURE_NAME_RE = re.compile(r"(?=.*[A-Za-z])(?:.*[0-9]|.*[^_]_+[^_]|.*[a-z][A-Z])")
+# A number with one of these is a measure, as a number joined to Hangul is ("2024년"). The list is closed: "7Zip" and "2FA" are names.
+_MEASURE_RE = re.compile(
+    r"[0-9]+(?:[mk]?v|m?ah?|[mk]?w|k?wh|k?va|[kmg]?hz|[mk]?g|[kmcnu]?m|m?l|[mnu]?s|h|hrs?|min|[kmgt]i?b|[kmg]?bps"
+    r"|k?n|[kmh]?pa|bar|psi|db|lm|lx|k?cal|k?j|[fr]pm|fps|dpi|px|pt|r?em|[cfkpix])", re.IGNORECASE)
+
+
+def sure_names(text: str) -> set[str]:
+    """The names of a QUESTION that no common word looks like, in lower case (#1322).
+
+    Such a name has letters and digits ("KT4417"), an underscore inside ("lantern_sync") or a
+    capital after a small letter ("lanternSync"). An acronym, an English word and a number, also
+    one with a unit ("220V"), are not sure.
+    """
+    names = question_names(text)
+    return {word.lower() for word in _WORD_RE.findall(text) if word.lower() in names and _SURE_NAME_RE.match(word) and not _MEASURE_RE.fullmatch(word)}
+
+
 WordCounts = tuple[int, Mapping[str, int]]
 
 
@@ -213,17 +237,26 @@ class WordHits(list[Any]):
     ``absent_names`` has the names of the question, in lower case, that no document has, alone or
     in a form that the search counts (#1302). It is None when the search cannot tell. A search
     without a hit can still have counted the names.
+
+    #1322: ``more`` has the hits behind the limit with a rare sure name, best first. ``common_names`` has the sure names that are not rare in the requested packs.
+    A search that cannot count has neither.
     """
 
     counts: WordCounts = (0, {})
     absent_names: frozenset[str] | None = None
+    more: Sequence[Any] = ()
+    common_names: frozenset[str] = frozenset()
 
     def __init__(
         self, hits: Iterable[Any] = (), counts: WordCounts = (0, {}), absent_names: frozenset[str] | None = None,
+        more: Sequence[Any] = (), common_names: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__(hits)
-        self.counts = counts
-        self.absent_names = absent_names
+        self.counts, self.absent_names, self.more, self.common_names = counts, absent_names, more, common_names
+
+    def changed(self, change: Callable[[Sequence[Any]], list[Any]]) -> WordHits:
+        """The same search after ``change`` of its hits and of ``more``."""
+        return WordHits(change(self), self.counts, self.absent_names, change(self.more), self.common_names)
 
 
 class Form(NamedTuple):

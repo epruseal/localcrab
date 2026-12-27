@@ -49,12 +49,12 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Callable, Hashable, Iterable, Iterator
+from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
-from opencrab.ontology.text_cues import RARE_NAME, WordHits
+from opencrab.ontology.text_cues import RARE_NAME, SURE_NAMES, WordHits
 from opencrab.stores import _node_bm25_cache as _ncache
 from opencrab.stores import _node_bm25_sqlite as _nbm
 from opencrab.stores import _source_change_log as _changes
@@ -102,6 +102,7 @@ def _keyword_hit(hit: Any, row: Any, meta: dict[str, Any]) -> dict[str, Any]:
         "metadata": meta,
         "score": hit.score,
         **({RARE_NAME: True} if hit.rare_name else {}),
+        **({SURE_NAMES: hit.sure_names} if hit.sure_names else {}),
     }
 
 
@@ -1210,15 +1211,17 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             return []
         if not self._conn:
             return []
-        rows = self._keyword_ranked(query, pack_ids, spaces, limit, version)
-        out = WordHits(absent_names=rows.absent_names)
+        found = self._keyword_ranked(query, pack_ids, spaces, limit, version)
         skipped = 0
-        for hit, row in rows:
-            meta = _hit_metadata(row["meta"])
-            if meta is None:
-                skipped += 1
-                continue
-            out.append(_keyword_hit(hit, row, meta))
+
+        def shaped(rows: Sequence[tuple[_frank.Hit, Any]]) -> list[dict[str, Any]]:
+            nonlocal skipped
+            read = [(hit, row, _hit_metadata(row["meta"])) for hit, row in rows]
+            hits = [_keyword_hit(hit, row, meta) for hit, row, meta in read if meta is not None]
+            skipped += len(read) - len(hits)
+            return hits
+
+        out = found.changed(shaped)
         _warn_skipped_hits(skipped)
         return out
 
@@ -1261,6 +1264,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
     ) -> WordHits:
         """Rank in one read snapshot and read the rows of the first ``limit`` hits.
 
+        Also the rows behind them with a rare sure name, and the common sure names (#1322).
+
         When the thread connection has no transaction, the store opens the
         read transaction on its own read connection (``_fts_read_conn``). A
         statement that the caller keeps open on the thread connection holds an
@@ -1279,11 +1284,13 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
 
         def attempt(open_cache: Any) -> WordHits | None:
             ranked = _frank.rank(conn, query, scope, committed=own, open_cache=open_cache)
+            hits = ranked.top(limit)
             if version is not None:
                 # #810 HS1 (design 13): the record line of this snapshot.
                 version.check_epoch(conn)
-            rows = self._keyword_rows(conn, scope, ranked.top(limit))
-            return None if rows is None else WordHits(rows, absent_names=ranked.absent_names)
+            rows = self._keyword_rows(conn, scope, [*hits, *ranked.more(limit)])
+            return None if rows is None else WordHits(
+                rows[:len(hits)], absent_names=ranked.absent_names, more=rows[len(hits):], common_names=ranked.common_names)
 
         with self._own_tx(conn) if own else contextlib.nullcontext():
             try:

@@ -286,13 +286,13 @@ def test_an_ascii_part_of_a_hangul_word_is_a_name(tmp_path, leg):
 
 
 @needs_fts
-@pytest.mark.parametrize("question", ["run_query 측정", "측정"])
+@pytest.mark.parametrize("question", ["runner 측정", "측정"])
 def test_a_name_that_only_the_source_search_finds_stays_in_the_answer(tmp_path, question):
     """저장소의 원문 검색이 단 표시가 섞은 답까지 간다."""
     store = LocalSQLDocStore(str(tmp_path / "s.db"))
     for node in DECOYS:
         store.upsert_source(node, f"측정 {node}", {"pack_id": "a"})
-    store.upsert_source("gold", "측정 측정 run_query", {"pack_id": "b"})
+    store.upsert_source("gold", "측정 측정 runner", {"pack_id": "b"})
     hq = _legs()
     del hq._fts_search
     hq._doc_store = store

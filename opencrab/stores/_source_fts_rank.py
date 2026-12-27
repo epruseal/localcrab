@@ -27,7 +27,7 @@ import threading
 from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -38,6 +38,7 @@ from opencrab.ontology.text_cues import (
     is_name,
     question_words,
     stacked_forms,
+    sure_names,
     word_forms,
 )
 from opencrab.stores import _source_change_log as _changes
@@ -107,12 +108,14 @@ class Hit:
     """One ranked FTS row. ``pack_id`` is the text pack id of its source.
 
     ``rare_name`` says that the row holds a name of the question that few rows in scope hold (#1218).
+    ``sure_names`` has the ones of these names that ``text_cues.sure_names`` gives (#1322).
     """
 
     rowid: int
     score: float
     pack_id: str
     rare_name: bool
+    sure_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -156,7 +159,8 @@ class Ranked:
     """The ranked rows of one call: score descending, then rowid ascending.
 
     ``absent_names`` has the names of the question that no row in the pack scope holds (#1302), or None when
-    the call did not count them.
+    the call did not count them. ``sure_rows`` tells for each rare sure name which rows hold it.
+    ``common_names`` has the sure names that more rows in the pack scope hold (#1322).
     """
 
     rowids: np.ndarray
@@ -165,14 +169,22 @@ class Ranked:
     packs: tuple[str, ...]
     rare_name: np.ndarray
     absent_names: frozenset[str] | None = None
+    sure_rows: dict[str, np.ndarray] = field(default_factory=dict)
+    common_names: frozenset[str] = frozenset()
 
     def top(self, limit: int) -> list[Hit]:
         """The first ``limit`` rows."""
         return [self._hit(i) for i in range(min(limit, len(self.rowids)))]
 
+    def more(self, limit: int) -> list[Hit]:
+        """The rows behind ``limit`` with a rare sure name (#1322)."""
+        found = np.flatnonzero(np.any([*self.sure_rows.values()], axis=0)) if self.sure_rows else ()
+        return [self._hit(int(i)) for i in found if i >= limit]
+
     def _hit(self, i: int) -> Hit:
         return Hit(int(self.rowids[i]), float(self.scores[i]),
-                   self.packs[int(self.pack_index[i])], bool(self.rare_name[i]))
+                   self.packs[int(self.pack_index[i])], bool(self.rare_name[i]),
+                   tuple(name for name, rows in sorted(self.sure_rows.items()) if rows[i]))
 
 
 _EMPTY = Ranked(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64), (), np.zeros(0, bool))
@@ -835,8 +847,19 @@ def rank(
         candidates = candidates[~in_scope.revision[candidates]]
     elif scope.space_cond is not None:
         candidates = candidates[_space_filter(conn, scope, in_scope.rowids[candidates])]
+    said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
+    for word, name in names.items():
+        where, _counts, n_rows = rows_of[word]
+        said.setdefault(name, []).append((where, n_rows))
+    holders = {name: np.unique(np.concatenate([where for where, _n in found])) for name, found in said.items()}
+    # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
+    n_holders = {name: max(len(holders[name]), *(n for _where, n in found)) for name, found in said.items()}
+    sure = sure_names(query)
+    # The name in "KT4417인데" is no word of this search, but the node search finds it. So this counts it too.
+    n_holders |= {name: forms.word_rows(Word(name, (name,)))[2] for name in sure - n_holders.keys()}
+    common = frozenset(name for name in sure if n_holders[name] > RARE_NAME_DOCS)
     if not len(candidates):
-        return replace(_EMPTY, absent_names=absent)
+        return replace(_EMPTY, absent_names=absent, common_names=common)
 
     avgdl_scope = float(in_scope.tokens) / float(n_scope)
     norm = 1 - B + B * in_scope.lengths[candidates] / avgdl_scope
@@ -847,17 +870,10 @@ def rank(
         freq[slot[present]] = counts[present]
         # FTS5 operation order: score += idf * ((f * (k1 + 1)) / (f + k1 * norm)).
         scores = scores + idf(n_scope, n_rows) * ((freq * (K1 + 1.0)) / (freq + K1 * norm))
-    rare = np.zeros(len(candidates), dtype=bool)
-    said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
-    for word, name in names.items():
-        where, _counts, n_rows = rows_of[word]
-        said.setdefault(name, []).append((where, n_rows))
-    for found in said.values():
-        holders = np.unique(np.concatenate([where for where, _n in found]))
-        # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
-        if max(len(holders), *(n_rows for _where, n_rows in found)) <= RARE_NAME_DOCS:
-            rare |= np.isin(candidates, holders)
+    holds = {name: np.isin(candidates, rows) for name, rows in holders.items() if 0 < n_holders[name] <= RARE_NAME_DOCS}
+    rare = np.any([*holds.values()], axis=0) if holds else np.zeros(len(candidates), dtype=bool)
     rowids = in_scope.rowids[candidates]
     order = np.lexsort((rowids, -scores))
     return Ranked(rowids[order], scores[order], in_scope.pack_index[candidates][order],
-                  in_scope.packs, rare[order], absent)
+                  in_scope.packs, rare[order], absent,
+                  {name: rows[order] for name, rows in holds.items() if name in sure}, common)
