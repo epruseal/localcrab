@@ -66,6 +66,44 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
 `archive_limit`의 `detail`은 한도를 넘긴 ZIP 내부 파일 이름이다.
 명령의 `bytes`와 `sha256`은 닫은 ZIP 전체를 가리킨다. 생성 시각에 따라 ZIP의 해시는 달라진다.
 
+## LocalCrab에 새 팩으로 불러오기
+
+`opencrab packs import garden.zip [--pack-id pond] [--new-ids] [--apply]`로 확인한다.
+기본은 확인만 한다. `nodes`, `edges`, `sources`와 임베딩할 수인 `embed`를 보고한다.
+`blockers`에 충돌과 문법 오류를 모은다. 거부하면 종료 코드는 1이다.
+`notes.promoted_claims`는 승격된 주장 수다. `notes.leftover_ids`는 속성에 남은 옛 id 수다.
+
+- 항목은 64개까지다. 무압축과 DEFLATE만 받는다. 암호화는 받지 않는다.
+  `manifest.json`은 1 MiB까지다. 이 파일과 `graph/nodes.jsonl`, `graph/edges.jsonl`,
+  `sources/index.jsonl`만 각각 한 번 연다. 각 이름은 하나씩 있어야 한다.
+  위 크기 한도를 적용하고 CRC와 JSONL의 크기, 행 수, SHA-256을 확인한다.
+  해시는 보낸 사람의 신원을 보증하지 않는다.
+- UTF-8 JSONL은 빈 줄 없이 LF로 끝낸다. 중복 키, 유한하지 않은 수와 단독 서로게이트를 거부한다.
+  관리 키 `owner_id`와 `user_id`는 없거나 `null`이어야 한다. 받는 쪽의 로컬 사용자가 소유한다.
+  원문의 `complete`가 `null`이거나 `false`이면 `unknown`으로 저장한다.
+- 확인한 행과 id 매핑을 임시 SQLite 파일 하나에 둔다. `TMPDIR`이 없으면 데이터 폴더를 쓴다.
+  `--pack-id`는 팩 이름과 앵커 참조를 바꾼다. `--new-ids`는 팩 복제 규칙으로 id와 참조를 바꾼다.
+  임의의 중첩 속성이나 본문을 찾아 바꾸지 않는다. id는 바꾼 뒤에도 256자 이내여야 한다.
+- `--apply`는 확인을 다시 한다. 비공개 팩을 `creating`으로 예약한다.
+  원문, 노드, 엣지 순으로 쓴다. 원문과 노드가 같은 id를 쓰면 원문만 임베딩한다.
+  행 수, 지문과 벡터를 대조한 뒤 `ready`로 바꾼다.
+  `creating`과 `partial`은 읽기 범위에 들지 않는다. 수리로 불러오기를 승격할 수 없다.
+
+| 거부 이름 | 뜻 |
+| --- | --- |
+| `local_principal_required`, `local_principal_disabled` | 활성 로컬 사용자가 필요하다. |
+| `unsupported_backend` | 같은 PostgreSQL 배치나 로컬 SQLite 벡터가 필요하다. |
+| `unsupported_format` | Pack v1과 transfer 1이 필요하다. 필수 기능은 sources만 지원한다. |
+| `invalid_archive`, `archive_limit` | 파일이 손상됐거나 행 규칙 또는 한도를 어겼다. |
+| `invalid_pack_id`, `pack_taken` | 유효한 새 이름을 `--pack-id`로 준다. |
+| `invalid_id`, `duplicate_id` | 예약된 id이거나 길이 또는 유일성 규칙에 맞지 않는다. |
+| `invalid_endpoint`, `invalid_anchor`, `ambiguous_id` | 끝점이나 앵커가 맞지 않거나 팩 이름과 콘텐츠 id를 구별할 수 없다. |
+| `id_conflict` | 노드, 문서, 원문 또는 벡터가 있는 id다. `--new-ids`를 쓴다. |
+| `grammar_mismatch` | 받는 쪽의 설치된 스키마를 포함한 문법에 맞지 않는다. |
+| `reservation_lost` | 예약이나 쓸 자리가 바뀌었다. |
+| `embedding_failed`, `write_failed`, `verification_failed` | 임베딩, 저장 또는 대조를 끝내지 못했다. |
+| `io_error` | 파일이나 저장소를 읽거나 열지 못했다. |
+
 ## Packaging Pipeline
 
 ```text

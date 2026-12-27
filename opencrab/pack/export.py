@@ -52,12 +52,15 @@ def _query(conn, sql, **params):
     return conn.execute(text(sql), params, execution_options={"yield_per": 16})
 
 
-def _registry(conn, pack):
+def _registry(conn, pack, *, target=False):
     user = _query(conn, "SELECT user_id, disabled FROM users WHERE is_local=TRUE").fetchone()
     if not user:
         raise AdminError("local_principal_required")
     if user[1]:
         raise AdminError("local_principal_disabled")
+    if target:
+        taken = _query(conn, "SELECT 1 FROM packs WHERE pack_id=:p", p=pack).fetchone()
+        return user[0], bool(taken)
     row = _query(conn, "SELECT title, description, packs.* FROM packs WHERE pack_id=:p AND "
                  + ownership.READABLE_PACK, uid=user[0], p=pack).fetchone()
     if not row:
@@ -102,18 +105,20 @@ def error_detail(exc: Exception) -> str:
 
 
 @contextmanager
-def _snapshot(cfg, pack):
+def _snapshot(cfg, pack, *, target=False):
     root = Path(cfg.local_data_dir)
     with ExitStack() as stack:
         shared = stack.enter_context(factory.hold_single_file(cfg))
         if shared:
             graph = docs = stack.enter_context(shared.read_transaction())
-            info = _registry(graph, pack)
+            vec = graph
+            info = _registry(graph, pack, target=target)
         elif cfg.storage_mode == "pg":
             graph = docs = stack.enter_context(factory._get_pg_engine(cfg.postgres_url).connect())
             with write_lock(str(root)):
                 _pin_pg(graph, root)
-            info = _registry(graph, pack)
+            vec = graph
+            info = _registry(graph, pack, target=target)
         elif cfg.storage_mode == "sqlite":
             reject_single_root(str(root))
             if not (root / "opencrab.db").is_file():
@@ -121,16 +126,19 @@ def _snapshot(cfg, pack):
             with write_lock(str(root)):
                 with _open(root / "opencrab.db") as registry:
                     registry.execute("BEGIN")
-                    info = _registry(registry, pack)
+                    info = _registry(registry, pack, target=target)
+                vec = stack.enter_context(_open(root / cfg.vector_db_file)) if target else None
                 graph = stack.enter_context(_open(root / "graph.db"))
                 docs = stack.enter_context(_open(root / "doc_store.db"))
-                for db in (graph, docs):
+                for db in (graph, docs, vec):
+                    if db is None:
+                        continue
                     db.execute("BEGIN")
                     db.execute("SELECT count(*) FROM sqlite_master").fetchone()
                 with _open(root / "opencrab.db") as registry:
                     registry.execute("BEGIN")
                     try:
-                        current = _registry(registry, pack)
+                        current = _registry(registry, pack, target=target)
                     except AdminError:
                         raise AdminError("snapshot_unavailable") from None
                     if current != info:
@@ -152,6 +160,13 @@ def _snapshot(cfg, pack):
                 "Migrate the graph first (docs/migrations.md section 2, or section 5 for single.db).")
         if state != "target":
             raise AdminError("snapshot_unavailable")
+        if target:
+            if isinstance(vec, sqlite3.Connection):
+                from opencrab.versions.admin import _load_vec
+
+                _load_vec(vec)
+            yield graph, docs, info, vec
+            return
         for table in ("logical_targets", "versions", "version_loader_builds"):
             if _has(graph, table) and _query(
                 graph, f"SELECT 1 FROM {table} WHERE pack_id=:p LIMIT 1", p=pack

@@ -606,16 +606,30 @@ opencrab manifest --space evidence --json-output
 
 ---
 
-## 팩 내보내기 (선택 기능)
+## 팩 내보내기와 불러오기 (선택 기능)
 
 로컬 사용자가 읽을 수 있는 팩 하나를 [OpenCrab Pack v1 ZIP](./docs/opencrab-pack-v1.md)으로 저장합니다.
 
 ```bash
 opencrab packs export garden -o garden.zip
+opencrab packs import garden.zip --apply
 ```
 
 `left_out`은 담지 못한 행을 사유별로 셉니다.
 `notes`는 담은 행에서 확인할 사항을 항목별로 셉니다.
+
+받는 쪽에서 먼저 `--apply`를 빼고 실행하면 저장하거나 임베딩하지 않고 확인만 합니다.
+이름이 겹치면 `--pack-id pond`를, 콘텐츠 id가 겹치면 `--new-ids`를 붙입니다.
+두 옵션을 함께 쓸 수 있습니다. 기존 팩에는 쓰지 않습니다.
+불러온 팩은 로컬 사용자의 비공개 팩입니다. 사용자는 옮기지 않습니다.
+벡터는 새로 만듭니다. 판본, 공개 범위와 다른 팩을 잇는 엣지는 옮기지 않습니다.
+소유자 id가 달라지면 점수가 비슷한 검색 결과의 순서가 바뀔 수 있습니다.
+
+중단된 팩은 검색에 나오지 않습니다. 단일 파일에서 강제 종료했다면 불러오기가 끝났는지 확인한 뒤
+오래된 예약을 `opencrab packs repair-registry --apply`로 수리합니다.
+`partial`이면 [팩 삭제 절차](./docs/pack-contract-layer.md)에 따라 `opencrab packs delete`로
+백업하고 지운 뒤 다시 불러옵니다. 다섯 파일과 PostgreSQL에서는
+`--pack-id pond --new-ids`로 새 이름을 씁니다.
 
 판본이 있는 팩은 내보낼 수 없습니다. 기존 파일은 덮어쓰지 않습니다.
 `legacy_graph_layout`이면 먼저 [이관 문서](./docs/migrations.md) 2절대로 옛 그래프를 옮기세요. 단일 파일은 5절을 따르세요.

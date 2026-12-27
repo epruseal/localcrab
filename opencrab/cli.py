@@ -1915,6 +1915,32 @@ def packs() -> None:
     """Inspect and maintain local OpenCrab packs."""
 
 
+@packs.command("import")
+@click.argument("file", metavar="FILE.zip")
+@click.option("--pack-id", metavar="NAME", help="새 팩 이름을 지정한다.")
+@click.option("--new-ids", is_flag=True, help="복제 규칙으로 콘텐츠 id를 바꾼다.")
+@click.option("--apply", is_flag=True, help="확인을 마친 뒤 새 비공개 팩에 쓴다.")
+def packs_import(file: str, pack_id: str | None, new_ids: bool, apply: bool) -> None:
+    """내보낸 팩을 확인한다. 기본은 쓰지 않는다."""
+    from opencrab.config import get_settings
+    from opencrab.pack import export, importer
+    from opencrab.versions.admin import AdminError
+
+    def progress(phase, count):
+        click.echo(json.dumps({"phase": phase, "rows": count}), err=True)
+
+    try:
+        result = importer.import_pack(get_settings(), Path(file), pack_id, new_ids=new_ids,
+                                      apply=apply, progress=progress)
+    except AdminError as exc:
+        result = exc.payload()
+    except Exception as exc:
+        result = AdminError("io_error", export.error_detail(exc)).payload()
+    click.echo(json.dumps(result, ensure_ascii=False))
+    if "error" in result:
+        raise SystemExit(1)
+
+
 @packs.command("export")
 @click.argument("pack")
 @click.option("-o", "--output", required=True, type=_PathArg(), metavar="FILE.zip", help="새 ZIP 파일을 지정한다.")
