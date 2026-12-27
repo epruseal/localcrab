@@ -317,7 +317,15 @@ def test_a_code_that_is_rare_as_the_question_writes_it_stays_rare(make, asked, o
         hits = hq._fts_search(f"{asked} 벨트", None, limit, pack_ids=["a"]) if where == "source" else _nodes(hq, f"{asked} 벨트", limit)
         for mark in (RARE_NAME, SURE_NAMES):
             assert {h["node_id"] for h in (*hits, *hits.more) if mark in h} == marked, (limit, mark)
-        assert hits.common_names == (set() if marked else {"kt4417"})
+        assert hits.common_names == (set() if marked else {"kt4417"}) and all(SURE_NAMES in h for h in hits.more)
+
+
+@pytest.mark.parametrize("where", ["node", "source"])
+def test_a_text_that_counts_with_a_code_does_not_name_it(make, where):  # noqa: F811
+    rows = {**OTHER, "right": "KT-4417 벨트", "unit": "KT-4417호 벨트", "joined": "KT4417호 벨트"}
+    hq = make(rows) if where == "node" else make({}, rows)
+    hits = _nodes(hq, "KT-4417 벨트") if where == "node" else hq._fts_search("KT-4417 벨트", None, 5, pack_ids=["a"])
+    assert [h["node_id"] for h in hits if SURE_NAMES in h] == ["right"]
 
 
 def test_the_text_that_the_question_names_stays_before_the_other_forms(make, monkeypatch):  # noqa: F811

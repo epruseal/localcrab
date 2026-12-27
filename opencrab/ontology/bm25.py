@@ -130,27 +130,22 @@ class RareNames(dict[str, set[str]]):
     as_asked: frozenset[str] = frozenset()  # The ones that are rare only in the form of the question (#1332).
 
 
-def rare_names(
-    question: str, df: Mapping[str, int], forms: dict[str, Form], as_asked: Mapping[str, int] | None = None, too_many: bool = False,
-) -> RareNames:
+def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form], as_asked: Mapping[str, int]) -> RareNames:
     """The rare names of ``question`` that a document has, with the terms of ``df`` that say each (#1218).
 
     ``df`` counts the documents of the requested packs. The counts of a name and its joined
     forms add up, so a document with two of them counts twice and a name in ``RARE_NAME_DOCS``
     documents or fewer can stay without the mark, but a name in more never gets it.
 
-    ``too_many`` tells that more than ``MOST_RESPELLED`` documents write a code in another form. ``df`` does not have
-    them, so no word of a code is rare then (#1332).
-
-    ``as_asked`` counts only the documents with the form of the question. A name that is rare in it stays rare, but
-    only for these documents. Else many texts with another form would take the place of the text that the question names.
+    ``as_asked`` counts only the documents with the form of the question (#1332). A name that is rare in it stays rare,
+    but only for these documents. Else many texts with another form would hide the text that the question names.
     """
-    def rare(df: Mapping[str, int], unread: Set[str]) -> dict[str, set[str]]:
+    def rare(df: Mapping[str, int]) -> dict[str, set[str]]:
         said = _said_names(question, df, forms).items()
-        return {name: set(terms) for name, terms in said if terms and name not in unread and sum(df[t] for t in terms) <= RARE_NAME_DOCS}
+        return {name: set(terms) for name, terms in said if terms and sum(df[t] for t in terms) <= RARE_NAME_DOCS}
 
-    every = rare(df, unread_names(question) if too_many else set())
-    own = {name: terms for name, terms in rare(as_asked, set()).items() if name not in every} if as_asked is not None else {}
+    every = rare(df)
+    own = {name: terms for name, terms in rare(as_asked).items() if name not in every}
     found = RareNames({**every, **own})
     found.as_asked = frozenset(own)
     return found
@@ -162,9 +157,10 @@ def absent_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -
 
 
 def common_names(question: str, df: Mapping[str, int], forms: dict[str, Form], rare: RareNames, too_many: bool = False) -> frozenset[str]:
-    """The sure names of ``question`` that are not ``rare`` (#1322). ``df`` and ``too_many`` are as in ``rare_names``.
+    """The sure names of ``question`` that are not ``rare`` (#1322). ``df`` is as in ``rare_names``.
 
-    With two codes nobody knows which one has the many documents, so neither is common for that reason.
+    ``too_many`` tells that more than ``MOST_RESPELLED`` documents write a code in another form (#1332). ``df`` does not
+    have them. With two codes nobody knows which one has the many documents, so neither is common for that reason.
     """
     said, sure = _said_names(question, df, forms).items(), sure_names(question) - rare.keys()
     many = unread_names(question) if too_many and len(codes(question)) == 1 else set()
@@ -632,7 +628,7 @@ class BM25Index:
         # reverse-sort over a position-ordered scan did.
         scores.sort(key=lambda x: (-x[1], x[0]))
         marks: dict[int, dict[str, Any]] = {}
-        if rare := rare_names(query, df, forms, own_df, too_many):
+        if rare := rare_names(query, df, forms, own_df):
             sure = sure_names(query)
             marks = {i: mark for i, tf, _dl in candidates if (mark := name_marks(
                 tf.keys(), rare, sure, respelled.as_asked(i) if i in respelled.terms else None))}

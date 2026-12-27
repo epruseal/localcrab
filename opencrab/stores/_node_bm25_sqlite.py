@@ -923,7 +923,7 @@ def _search(
     idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
     # The index has no document with the other terms. ``respelled`` has the documents that they count.
     indexed = {term: value for term, value in idf.items() if term in dfs}
-    rare = rare_names(question, scope_df, forms, own_df, too_many)
+    rare = rare_names(question, scope_df, forms, own_df)
     # #1302: a row that waits for the index can hold a name that the index does not have.
     absent = None if n_seen else absent_names(question, scope_df, forms)
     if absent and too_many:
