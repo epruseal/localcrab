@@ -444,7 +444,7 @@ class TestFieldsWithNoNaturalFixture:
         """
         count = 250
         store.import_vectors(
-            [{"id": f"bulk{i}", "embedding": [(i % 89) / 100.0] * 32,
+            [{"id": f"bulk{i}", "embedding": [(i % 89 + 1) / 100.0] * 32,
               "document": f"doc {i}", "metadata": {"seq": i}}
              for i in range(count)],
             pack_id=SRC_PACK,
