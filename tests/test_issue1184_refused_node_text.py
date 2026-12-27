@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 
 from opencrab.auth import principal_scope
+from opencrab.mcp.tools import pack
 from opencrab.pack import ownership
 from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
 from opencrab.pack.ownership import anchor_node_id
@@ -41,6 +42,10 @@ NEEDED = "needs the id; correct the node, and send the text with a source_id tha
 
 def nodes_of(dep):  # noqa: F811
     return {row["props"]["id"] for row in dep.graph.export_nodes_scoped([PACK], 100)} - {anchor_node_id(PACK)}
+
+
+def embedded(dep):  # noqa: F811
+    return any(TEXT in text for texts, _held in dep.embedder.calls for text in texts)
 
 
 @pytest.mark.parametrize("name", REFUSED)
@@ -74,7 +79,7 @@ def test_a_source_waits_for_the_correction(dep, name):  # noqa: F811
     final(answer, "grammar_rejected")
     assert answer["node_errors"][1].endswith(NEEDED)
     assert (answer["text_ingested"], answer["evidence_node"], dep.docs.get_source(ID)) == (False, None, None)
-    assert nodes_of(dep) == {"a"} and not any(TEXT in text for texts, _ in dep.embedder.calls for text in texts)
+    assert nodes_of(dep) == {"a"} and not embedded(dep)
 
 
 @pytest.mark.parametrize("as_node", [True, False])
@@ -105,6 +110,10 @@ def test_an_id_that_cannot_be_read_is_a_retry(one, monkeypatch, as_node):  # noq
         answer = ingest(one, nodes=[REFUSED["type"][0]], text_as_node=as_node, **SENT)
     assert answer["retryable"] is True and "reject_codes" not in answer
     assert answer["text_ingested"] is False and real(ID) == real(f"{ID}#text") == []
+    # 노드를 볼 때만 읽지 못하고 본문을 쓸 때는 읽힌다. 본문이 id를 차지하면 안 된다.
+    monkeypatch.setattr(pack, "_id_is_free", lambda *_: None)
+    answer = ingest(one, nodes=[REFUSED["type"][0]], text_as_node=as_node, **SENT)
+    assert answer["retryable"] is True and real(ID) == real(f"{ID}#text") == []
 
 
 def test_an_id_too_long_for_a_place_next_to_it(one):  # noqa: F811
@@ -141,7 +150,7 @@ def test_no_place_is_left_for_the_text(one):  # noqa: F811
     nodes = [{**REFUSED["type"][0], "node_id": key} for key in (long_id, f"{long_id}#text")]
     answer = ingest(one, nodes=nodes, **{**SENT, "source_id": long_id})
     final(answer, "grammar_rejected")
-    assert answer["node_errors"][2].endswith(NEEDED) and nodes_of(one) == set()
+    assert answer["node_errors"][2].endswith(NEEDED) and nodes_of(one) == set() and not embedded(one)
 
 
 def test_another_item_that_is_stored_decides(one):  # noqa: F811
@@ -206,9 +215,10 @@ def test_a_stored_promoted_claim_that_cannot_be_read_is_a_retry(dep, monkeypatch
 def test_a_fork_refuses_a_name_that_it_cannot_store(one, name):  # noqa: F811
     ingest(one, nodes=[topic("a")])
     before = one.rows("SELECT pack_id FROM packs")
+    one.embedder.calls.clear()
     answer = one.mcp("pack_fork", pack_id=PACK, **{name: "이름\ud800"})
     assert answer == {"error": f"{name}: must not contain a lone surrogate code point"}
-    assert one.rows("SELECT pack_id FROM packs") == before
+    assert one.rows("SELECT pack_id FROM packs") == before and one.embedder.calls == []
     made = one.mcp("pack_fork", pack_id=PACK, title="새 이름", description="")
     assert made["status"] == "ok"
 

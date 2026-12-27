@@ -1022,7 +1022,7 @@ def _ingest_into_pack(
     # The grammar refused the node with the id of the text, and the graph has no node with it.
     # ``None``: the graph cannot tell.
     keeps_id: bool | None = False
-    if text and source_id and source_id not in landed_ids | unsettled_ids and not is_reserved_id(source_id):
+    if text and source_id and source_id not in unsettled_ids and not is_reserved_id(source_id):
         keeps_id = refused_nodes.get(source_id) == REJECT_GRAMMAR and _id_is_free(ctx, source_id)
     text_errors = _text_errors(text, source_id, metadata or {}) if text and source_id else []
     if text_errors:
