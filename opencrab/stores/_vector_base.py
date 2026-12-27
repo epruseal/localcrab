@@ -158,6 +158,7 @@ from typing import Any
 
 from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, strip_retired_keys
 from opencrab.common.provenance import KEY as PROVENANCE_KEY
+from opencrab.stores._embedding_utils import usable_vector
 
 logger = logging.getLogger(__name__)
 
@@ -343,18 +344,13 @@ class InvalidEmbeddingError(ValueError):
 
 
 def validate_vector_values(vectors: list[list[float]]) -> None:
-    """Check new vectors in float32, the precision of both stores. A stored vector that is copied is not checked."""
-    if not len(vectors):
-        return
-    import numpy as np
+    """Check new vectors. A usable vector is also finite and nonzero in float32, the precision of both stores.
 
-    # A wide sum cannot overflow on finite float32 values. Opposite signs can cancel,
-    # so check for zero rows separately.
+    A stored vector that is copied is not checked.
+    """
     try:
-        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-            rows = np.asarray(vectors, dtype=np.float32)
-            if math.isfinite(rows.sum(dtype=np.float64)) and rows.any(axis=1).all():
-                return
+        if all(usable_vector(vector) for vector in vectors):
+            return
     except (OverflowError, ValueError, TypeError):
         pass
     raise InvalidEmbeddingError("Each embedding must be finite and nonzero in float32.")

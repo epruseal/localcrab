@@ -1086,7 +1086,7 @@ class _RecordingVec:
         """
         return [[0.0] for _ in texts]
 
-    def upsert_precomputed(self, texts, metadatas, ids, vectors):
+    def upsert_precomputed(self, texts, metadatas, ids, vectors, *, copied=False):
         """미리 계산한 벡터로 쓰는 경로(#671). 길이 검증과 기록은 `upsert_texts` 와 같다."""
         if len(vectors) != len(texts):
             raise ValueError("precomputed vectors do not match texts or dimension")
