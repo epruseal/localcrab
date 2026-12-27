@@ -34,7 +34,7 @@ from typing import Any
 import numpy as np
 
 from opencrab.ontology.article_refs import index_words
-from opencrab.ontology.code_spell import Code, codes, split_names
+from opencrab.ontology.code_spell import codes, split_names
 from opencrab.ontology.text_cues import (
     OTHER_WEIGHT,
     RARE_NAME_DOCS,
@@ -828,8 +828,8 @@ class _Forms:
         where, counts = self._add_up([np.repeat(where, counts.astype(np.int64)), *others])
         return where, counts, len(where)
 
-    def code_rows(self, code: Code, forms: list[tuple[str, ...]]) -> list[tuple[tuple[str, ...], np.ndarray]]:
-        """The rows in scope of each occurrence of ``code`` in ``forms``, where a particle or an ending can follow (#1332).
+    def code_rows(self, forms: list[tuple[str, ...]]) -> list[tuple[tuple[str, ...], np.ndarray]]:
+        """The rows in scope of each occurrence of a code in ``forms``, where a particle or an ending can follow (#1332).
 
         A phrase with a word that the index does not have costs a search and finds nothing.
         """
@@ -917,9 +917,9 @@ def rank(
     names = {word: name.lower() for word in words if (name := _own_name(word))}
     # Only these can be absent (#1302). A row or a node can hold another added name (#1335) in a form that no search
     # counts for it: "MP3" in "MP3플레이어". The search counts each form of a name before an ending (#1379).
-    ended = {token: name.lower() for token, name in names_before_words(query).items()}
+    ended = {token: name.lower() for token, name in names_before_endings(query).items()}
     own = {names[word] for word in question_words(query) if word in names}
-    asked = frozenset(own.union(name.lower() for name in names_before_endings(query).values()))
+    asked = frozenset(own.union(ended.values()))
     # The first read pins the snapshot; the cache opens only after it (#667 rule).
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
     cache = open_cache() if open_cache is not None and committed else None
@@ -941,20 +941,26 @@ def rank(
     rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
     said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
     for code in codes(query):
-        others = forms.code_rows(code, code.source_forms)
+        last = code.source_words[-1]
+        others = forms.code_rows(code.source_forms)
+        same = forms.code_rows([code.source_words]) if code.sure or last.isdecimal() else []
+        counted = word_forms(last)  # ``word_rows`` has no "4417입니다" for a number.
+        more = [*others, *(each for each in same if each[0][-1] not in counted)]
         for word in rows_of:
             if (own_word := (word.stems or (word.token,))[-1].lower()) in {*code.source_words, *code.node_words}:
-                rows_of[word] = forms.with_code(rows_of[word], own_word, others)
+                rows_of[word] = forms.with_code(rows_of[word], own_word, more)
         if code.sure:
-            found = [rows for _phrase, rows in (*others, *forms.code_rows(code, [code.source_words]))]
+            found = [rows for _phrase, rows in (*others, *same)]
             holding = np.unique(np.concatenate(found)) if found else np.zeros(0, dtype=np.int64)
             said[code.name] = [(holding, len(holding))]
     sure = sure_names(query)
     less: set[Word] = set()
-    for word in words:  # A row with "KT4417용" has the name KT4417 too (#1379).
-        if (name := ended.get(word.token)) and rows_of[word][2]:
+    before = {token: name.lower() for token, name in names_before_words(query).items()}
+    for word in words:
+        if (name := before.get(word.token)) and rows_of[word][2]:
             for other in (other for other in names if names[other] == name):
-                rows_of[other] = _either(rows_of[other], rows_of[word])
+                if word.token in ended:  # A row with "KT4417용" has the name KT4417 too (#1379).
+                    rows_of[other] = _either(rows_of[other], rows_of[word])
                 # A row shows that "PB라면" is a word here. So a row with only "PB" says less than one with the word.
                 if name not in own | sure:
                     less.add(other)

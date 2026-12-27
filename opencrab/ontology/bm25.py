@@ -33,6 +33,7 @@ from opencrab.ontology.text_cues import (
     WordCounts,
     WordHits,
     code_phrases,
+    names_before_endings,
     names_before_words,
     question_names,
     question_words,
@@ -104,13 +105,15 @@ def _said_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) ->
     The fragments of a word say nothing here, because a similar word has them too. The word of a name
     and an ending ("KT4417용") says the name, and so do its forms (#1379).
     """
-    ended = names_before_words(question.lower())
+    ended, before = names_before_endings(question.lower()), names_before_words(question.lower())
     whole = {term: ended[token] for token, stems in question_words(question.lower()) if token in ended for term in (token, *stems)}
     said: dict[str, list[str]] = {name: [] for name in question_names(question)}
     for term, count in df.items():
         form = forms.get(term)
         # The ASCII part of "LG전자" is a name of the question and also a form of that word (#1154).
-        name = term if term in said else whole.get(term) or (whole.get(form.name, form.name) if form is not None and form.joined else "")
+        name = term if term in said else whole.get(term, "")
+        if not name and form is not None and form.joined:
+            name = before.get(form.name, "") if form.other else whole.get(form.name, form.name)
         if count > 0 and name in said:
             said[name].append(term)
     return said

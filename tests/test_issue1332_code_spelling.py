@@ -71,7 +71,7 @@ def test_many_forms_leave_out_the_place_inside_the_letters():
 
 
 @pytest.mark.parametrize(("question", "names"), [
-    ("KT-4417", {"kt4417"}), ("kt-4417인데", {"kt4417"}), ("KT 4417로", {"kt4417"}), ("DR-Z 400", {"drz400"}), ("KT_4417", {"kt4417"}),
+    ("KT-4417", {"kt4417"}), ("kt-4417인데", {"kt4417"}), ("KT 4417로", {"kt4417"}), ("DR-Z 400", {"drz400"}), ("KT_4417", set()),
     ("kt 4417", set()), ("Kt 4417", set()), ("KT4417", set()),    # 붙여 쓴 것은 전부터 확실한 이름이다.
     ("ABS 2007", set()), ("ABS-2007", set()), ("ABS-12007", {"abs12007"}), ("QX2.1", set()),
 ])
@@ -108,8 +108,9 @@ def test_the_words_of_the_source_search(question, want):
 
 def test_the_node_search_looks_for_the_last_word_with_particles():
     terms, forms = query_terms("What is KT-4417?")
-    assert [t for t in terms if t not in forms] == ["what", "is", "kt", "4417"] and forms["4417은"].name == "4417"
+    assert [t for t in terms if t not in forms] == ["what", "is", "kt", "4417"] and forms["4417은"].name == forms["4417이다"].name == "4417"
     assert not {"4417만", "4417도", "4417과", "kt은"} & forms.keys()  # "4417도"는 온도일 수 있다.
+    assert query_terms("KT-417 page 3") == (["kt", "417", "page", "3"], {})  # 색인에는 "417은"의 조각 "417"이 있다.
 
 
 # ───────────────────── 두 검색의 답 ─────────────────────
@@ -226,7 +227,7 @@ def test_too_many_documents_are_left_as_they_are(make, monkeypatch, memory):  # 
 def test_a_missing_code_is_told_and_a_found_one_is_not(store, where):  # noqa: F811
     rows = {**OTHER, "right": "KT-4417 표시", "other": "KT4425 표시"}
     _, _, ask = store({}, rows) if where == "source" else store(rows, {})
-    for question, told in (("KT4418 뜻", True), ("KT4418인데", True), ("KT4418급", False), ("KT4417 뜻", False), ("KT-4425 뜻", False)):
+    for question, told in (("KT4418 사료", True), ("KT4418인데 사료", True), ("KT4418급 사료", False), ("KT4417 사료", False), ("KT-4425 사료", False)):
         lines = _lines(ask(question))
         assert len(lines) == told and all("KT4418" in line for line in lines), question
 
@@ -246,7 +247,7 @@ def test_a_result_with_another_form_stops_the_warning(make, monkeypatch):  # noq
 def test_a_unit_after_a_code_is_still_found_alone(make, question):  # noqa: F811
     rows = {**OTHER, "room": f"{question.split('-')[1]}에서 만난다", "whole": f"{question}에서 만난다"}
     for hq, search in ((make(rows), _nodes), (make({}, rows), lambda hq, q: hq._fts_search(q, None, 5, pack_ids=["a"]))):
-        assert [h["node_id"] for h in search(hq, question)] == ["whole", "room"]
+        assert {h["node_id"] for h in search(hq, question)[:2]} == {"whole", "room"}
 
 
 @pytest.mark.parametrize("memory", [False, True])

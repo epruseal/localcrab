@@ -171,8 +171,10 @@ def _fits(stem: str, particle: str) -> bool:
 
 
 def _joined(name: str) -> list[str]:
-    """The forms of a name of the question that a document can write with Hangul after it."""
-    return [name + end for end in (*_COMMON_PARTICLES, *_name_endings(name)) if not name.isdecimal() or _fits(name, end)]
+    """The forms of a name of the question that a document can write with Hangul after it. A number here is the end of a code (#1332)."""
+    if name.isdecimal():
+        return [name + end for end in (*_COMMON_PARTICLES, *_NAME_ENDINGS) if _fits(name, end)]
+    return [name + end for end in (*_COMMON_PARTICLES, *_name_endings(name))]
 
 
 def word_forms(stem: str) -> list[str]:
@@ -397,7 +399,7 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     """
     sure = sure_names(text)  # A capital can make a name sure.
     text = text.lower()
-    last = {code.node_words[-1] for code in codes(text)}
+    last = {word for code in codes(text) if len(word := code.node_words[-1]) > 3}  # The index has a shorter one as a piece.
     tokens: list[str] = []
     forms: dict[str, Form] = {}
     korean = HANGUL_RE.search(text)
@@ -418,7 +420,7 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
                 add(stem + particle, Form(token, JOINED_WEIGHT, True))
         if name.isdecimal():  # The number of a code: "4417" in "4417인데".
             add(name, Form(token, JOINED_WEIGHT, True, other=True))
-        if (len(name) > 3 or name in last) and name not in named:
+        if len(name) > 3 and name not in named:
             for form in _joined(name):
                 add(form, Form(token, JOINED_WEIGHT, True, other=True))
         named.add(name)
@@ -446,10 +448,9 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
             continue
         tokens.append(name)
         add(token, Form(name, JOINED_WEIGHT, True))
-        if len(name) > 3 or name in last:
+        if len(name) > 3:
             for form in _joined(name):
                 add(form, Form(name, JOINED_WEIGHT, True))
-        if len(name) > 3:
             fragments = {name[i:i + n] for n in (2, 3) for i in range(len(name) - n + 1)}
             for fragment in fragments:
                 add(fragment, Form(name, FRAGMENTS_WEIGHT / len(fragments), False))
