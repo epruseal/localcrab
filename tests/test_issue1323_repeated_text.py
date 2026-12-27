@@ -18,7 +18,7 @@ from opencrab.ontology.query import (
     _repeats,
     _SourceRows,
 )
-from opencrab.ontology.result_text import whole_text
+from opencrab.ontology.result_text import fold_key
 from opencrab.services.result_caps import (
     QUERY_FIELD_CHAR_LIMIT,
     ROW_DOCUMENT_ID,
@@ -118,18 +118,45 @@ def test_the_leg_that_found_a_node_does_not_change_its_key(dep):  # noqa: F811
     ]
     HybridQuery(dep.vec, dep.graph, doc_store=dep.docs)._tag_shown_bodies(
         hits, _collect_parts([hits], first_only=False), [PACK, SECOND], _SourceRows(dep.docs), PackScope([PACK, SECOND]), None, None)
-    assert hits[0]["_fold_bodies"] == hits[1]["_fold_bodies"] == {f"{NAME}\n{BODY}\nlevel: 3\n작성일: 2026-01-01"}
+    [key] = hits[0]["_fold_bodies"]
+    assert hits[1]["_fold_bodies"] == {key} and all(str(value) in key for value in props.values())
 
 
-def test_the_whole_text_has_what_a_reader_sees():
+def test_the_key_has_every_property_that_a_reader_sees():
     digest = "a" * 64
-    one = whole_text("c1", {"name": "c1", "statement": BODY, "status": "validated", "pack_id": "a", "document_id": "d1", "hash": digest})
-    two = whole_text("c2", {"status": "validated", "statement": BODY, "name": "c2", "pack_id": "b", "user_id": "me"})
-    assert one == two == f"statement: {BODY}\nstatus: validated"
-    assert one != whole_text("c1", {"statement": BODY, "status": "candidate"})
-    assert whole_text("c1", {"statement": "짧다"}) == "statement: 짧다"
+    one = fold_key("c1", {"name": "c1", "statement": BODY, "status": "validated", "pack_id": "a", "document_id": "d1", "hash": digest, "note": ""})
+    two = fold_key("c2", {"status": "validated", "statement": BODY, "name": "c2", "pack_id": "b", "user_id": "me", "provenance": PROOF})
+    assert one == two and json.loads(one or "") == {"statement": BODY, "status": "validated"}
+    assert one != fold_key("c1", {"statement": BODY, "status": "candidate"})
+    assert fold_key("c1", {"statement": "짧다"})
+    # 이름이 아닌 속성은 값이 id여도 글에 보인다.
+    assert fold_key("c1", {"statement": BODY, "code": "c1"}) != fold_key("c2", {"statement": BODY, "code": "c2"})
+    # 서로 다른 속성의 글이 이어져 같아 보이지 않는다.
+    assert fold_key("c1", {"statement": f"{BODY}\nx: 1"}) != fold_key("c1", {"statement": BODY, "x": 1})
     for name in ("name", "title", "label", "finding"):
-        assert BODY in (whole_text("c1", {name: BODY}) or ""), "긴 글이 있는 노드"
+        assert fold_key("c1", {name: BODY}), "긴 글이 있는 노드"
+
+
+@pytest.mark.parametrize("rerank", [True, False])
+def test_a_body_inside_another_property_still_tells_nodes_apart(dep, rerank):  # noqa: F811
+    """답의 글은 앞에 나온 글의 일부를 되풀이하지 않는다. 열쇠에서 빼면 다른 주장이 한 자리로 접힌다."""
+    says = {"c1": f"{BODY} 거름망이 먼저다.", "c2": f"{BODY} 회전 날개가 먼저다."}
+    for node_id, statement in says.items():
+        _add(dep, node_id, {"statement": statement, "name": NAME, "context": " ".join(says.values())}, space="claim", kind="Claim")
+    results = _ask(dep, use_rerank=rerank)
+    assert {r["node_id"] for r in results} == set(says) and not any(_members(r) for r in results)
+
+
+@pytest.mark.parametrize("rerank", [True, False])
+def test_the_text_of_a_member_stays_when_the_place_shows_another_value(dep, rerank):  # noqa: F811
+    """두 노드의 ``text``는 같다. 하나는 그 글을 품은 설명 때문에 다른 값만 보인다."""
+    text = f"{BODY} pressure_kpa: 10"
+    _node(dep, "t1", {"text": text, "description": f"{text}0"})
+    _node(dep, "t2", {"text": text})
+    found = _group(_ask(dep, use_rerank=rerank), "t1", "t2")
+    [member] = found["metadata"]["folded_duplicates"]["members"]
+    texts = {found["node_id"]: found["text"], member["node_id"]: member.get("text")}
+    assert texts == {"t1": f"{text}0", "t2": text}
 
 
 @pytest.mark.parametrize("properties", [
@@ -139,7 +166,7 @@ def test_the_whole_text_has_what_a_reader_sees():
     {"name": "표 1", "description": None}, {"name": "표 1", "pack_id": BODY},
 ])
 def test_a_name_and_short_values_do_not_identify_a_node(properties):
-    assert whole_text("c1", properties) is None
+    assert fold_key("c1", properties) is None
 
 
 # ───────────────────── 구성원의 글 (#1323) ─────────────────────
@@ -201,36 +228,52 @@ def _result(text: str | None, **kw: Any) -> QueryResult:
     return QueryResult(source="vector", node_id="n", score=1.0, text=text, **kw)
 
 
-@pytest.mark.parametrize(("member", "home", "bodies", "repeated"), [
-    (_result(BODY), _result(BODY), (), True),
-    (_result(BODY), _result(f"{BODY}\npage: 1"), (), True),
-    (_result(f"{BODY}\npage: 1"), _result(BODY), (), False),
-    (_result(BODY), _result("다른 글"), (BODY,), False),
+@pytest.mark.parametrize(("member", "home", "repeated"), [
+    (_result(BODY), _result(BODY), True),
+    (_result(BODY), _result(f"{BODY}\npage: 1"), True),
+    (_result(f"{BODY}\npage: 1"), _result(BODY), False),
+    (_result(BODY), _result("다른 글"), False),
     # 앞부분이 같은 다른 값이다.
-    (_result(f"{BODY}\npressure: 10"), _result(f"{BODY}\npressure: 100"), (), False),
-    (_result("10"), _result("110"), (), False),
-    (_result(f"{BODY}\npressure: 10"), _result(f"{BODY}\npressure: 10\nstate: on"), (), True),
-    (_result(""), _result(BODY), (), False),
-    (_result(None), _result(BODY), (), False),
-    (_result(BODY), _result(None), (), False),
+    (_result(f"{BODY}\npressure: 10"), _result(f"{BODY}\npressure: 100"), False),
+    (_result("10"), _result("110"), False),
+    (_result(f"{BODY}\npressure: 10"), _result(f"{BODY}\npressure: 10\nstate: on"), True),
+    (_result(""), _result(BODY), False),
+    (_result(""), _result(f"{BODY}\n\n끝줄"), False),
+    (_result(None), _result(BODY), False),
+    (_result(BODY), _result(None), False),
     # 잘리는 글은 대표가 나머지를 읽는 길을 줄 때만 뺀다.
-    (_result(LONG, provenance=PROOF), _result(LONG), (), False),
-    (_result(LONG), _result(LONG, provenance=PROOF), (), True),
-    (_result(LONG), _result(LONG, node_has_rest=True), (), True),
-    (_result(LONG), _result(LONG, provenance=PROOF, provenance_invalidated=True), (), False),
-    (_result(LONG), _result(LONG, provenance=PROOF, text_transformed=True), (), False),
-    (_result(CUT), _result(f"{CUT}\n끝줄", node_has_rest=True), (), True),
-    (_result(CUT), _result(LONG), (), False),  # 줄 가운데에서 끊긴 글이다.
-    (_result(CUT, source_chars=len(LONG), provenance=PROOF), _result(CUT), (), False),
-    (_result(CUT, source_chars=len(LONG)), _result(CUT, source_chars=len(LONG), provenance=PROOF), (), True),
-    # 병합이 대표의 글을 앞 4,000자로 줄였다. 저장 본문이 같으면 같은 글이다.
-    (_result(LONG), _result(CUT, source_chars=len(LONG), provenance=PROOF), (LONG,), True),
-    (_result(LONG), _result(CUT, source_chars=len(LONG), provenance=PROOF), (), False),
+    (_result(LONG, provenance=PROOF), _result(LONG), False),
+    (_result(LONG), _result(LONG, provenance=PROOF), True),
+    (_result(LONG), _result(LONG, node_has_rest=True), True),
+    (_result(LONG), _result(LONG, provenance=PROOF, provenance_invalidated=True), False),
+    (_result(LONG), _result(LONG, provenance=PROOF, text_transformed=True), False),
+    (_result(CUT), _result(f"{CUT}\n끝줄", node_has_rest=True), True),
+    (_result(CUT), _result(LONG), False),  # 줄 가운데에서 끊긴 글이다.
+    (_result(CUT, source_chars=len(LONG), provenance=PROOF), _result(CUT), False),
+    # 병합이 글을 앞 4,000자로 줄였으면 나머지가 같은지 알 수 없다.
+    (_result(CUT, source_chars=len(LONG)), _result(CUT, source_chars=len(LONG), provenance=PROOF), False),
+    (_result(LONG), _result(CUT, source_chars=len(LONG), provenance=PROOF), False),
+    (_result(LONG + "10"), _result(LONG + "100", provenance=PROOF), False),
     # 대표에서는 그 글의 끝이 4,000자 뒤에 있어 보이지 않는다.
-    (_result(CUT), _result(f"앞줄\n{CUT}\n끝줄", node_has_rest=True), (), False),
+    (_result(CUT), _result(f"앞줄\n{CUT}\n끝줄", node_has_rest=True), False),
 ])
-def test_the_text_goes_away_only_when_the_place_shows_it(member, home, bodies, repeated):
-    assert _repeats(member, home, bodies) is repeated
+def test_the_text_goes_away_only_when_the_place_shows_it(member, home, repeated):
+    assert _repeats(member, home) is repeated
+
+
+def test_a_cut_member_keeps_its_text_and_its_locator(tmp_path, monkeypatch):
+    """두 노드가 끝만 다른 같은 원문 둘을 반대 순서로 가진다. 대표의 위치자로는 구성원의 끝을 읽지 못한다."""
+    env = SearchEnv(tmp_path / "s", monkeypatch, install=False)
+    try:
+        for key, end, node_id in (("s0", "100", "n1"), ("s1", "10", "n1"), ("s2", "10", "n2"), ("s3", "100", "n2")):
+            env.seed_source(key, LONG + end, node_id=node_id)
+        [found] = env.query("zz-near 펌프", use_rerank=False)["results"]
+        [member] = found["metadata"]["folded_duplicates"]["members"]
+        assert member["text"].startswith(BODY)
+        read = {each["truncation"]["source_locator"]["source_id"] for each in (found, member)}
+        assert len(read & {"s0", "s3"}) == len(read & {"s1", "s2"}) == 1
+    finally:
+        env.close()
 
 
 def test_an_item_without_its_text_tells_nothing_about_it():

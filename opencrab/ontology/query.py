@@ -277,21 +277,20 @@ class QueryResult:
         return item
 
 
-def _repeats(member: QueryResult, home: QueryResult, bodies: Iterable[str]) -> bool:
+def _repeats(member: QueryResult, home: QueryResult) -> bool:
     """Tell if the answer shows the text of ``member`` in ``home``, the result that it is folded into (#1323).
 
-    ``bodies`` are the stored bodies that both have: a merge can cut the text of ``home``. The lines must
-    be whole, because "pressure: 10" is a part of "pressure: 100" and says another thing. When the
-    answer cuts the text of ``member``, ``home`` must tell where the rest is. A node that could not be
-    read has an empty text, which repeats nothing.
+    The lines must be whole, because "pressure: 10" is a part of "pressure: 100" and says another thing.
+    When the answer cuts the text of ``member``, ``home`` must tell where the rest is. A text that a merge
+    cut has a rest that nobody can compare here, and a node that could not be read has an empty text.
     """
-    limit = QUERY_FIELD_CHAR_LIMIT
-    if not member.text or not home.text or member.text[:limit] not in home.text[:limit]:
+    if not member.text or not home.text or member.source_chars is not None:
         return False
-    if not any(f"\n{member.text}\n" in f"\n{whole}\n" for whole in (home.text, *bodies)):
+    at = f"\n{home.text}\n".find(f"\n{member.text}\n")
+    if at < 0 or at + min(len(member.text), QUERY_FIELD_CHAR_LIMIT) > QUERY_FIELD_CHAR_LIMIT:
         return False
     readable = home.node_has_rest or (home.provenance is not None and not home.provenance_invalidated and not home.text_transformed)
-    return readable or (len(member.text) <= limit and member.source_chars is None)
+    return readable or len(member.text) <= QUERY_FIELD_CHAR_LIMIT
 
 
 @dataclass
@@ -2184,7 +2183,7 @@ class HybridQuery:
             )
             if members or versions:
                 for member in member_results:
-                    member.text_repeated = _repeats(member, result, item.get(_FOLD_BODIES) or ())
+                    member.text_repeated = _repeats(member, result)
                 metadata[_FOLD_METADATA_KEY] = {
                     "count": len(members) + len(versions),
                     "members": [member.to_dict() for member in member_results],
@@ -2356,7 +2355,7 @@ class HybridQuery:
         """Give a result that no source row found the body that the answer shows for it as the fold key (#1301).
 
         That is the source row of the node (``_with_own_source``), or else the ``text`` of the node, or
-        else all that the result shows of it (``result_text.whole_text``, #1325). A node with only a title
+        else all the properties that it shows (``result_text.fold_key``, #1325). A node with only a title
         gets no key: two nodes with the same title can be different things, and the index text does not
         tell ``a-1`` from ``a_1``. Neither does a session record without a text. Its place shows the text of
         the session (#1217), and two sessions with one title have different texts. The rows are read in one statement, and so are the nodes that came
@@ -2384,7 +2383,7 @@ class HybridQuery:
                 if isinstance(text, str) and text.strip():
                     bodies[node_id] = text
                 elif (parts.node_type or node.get("node_type")) != "LogEntry":
-                    bodies[node_id] = _result_text.whole_text(node_id, node)
+                    bodies[node_id] = _result_text.fold_key(node_id, node)
         except Exception as exc:
             logger.debug("Read for the fold failed: %s", type(exc).__name__)
         for node_id, body in bodies.items():
