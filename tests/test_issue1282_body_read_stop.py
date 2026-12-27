@@ -33,7 +33,7 @@ from tests.test_issue933_rest_shutdown import _CUT, _REPO_ROOT, _REST_ENTRY
     ("fastapi", "0.128.0", "0.128.1"),  # 토큰 앞뒤의 빈칸을 지우지 않아 맞는 토큰에 401로 답한다.
 ])
 def test_the_floors_refuse_versions_with_a_different_answer(name, low, floor):
-    """#1311: CI는 lock의 판만 돌리므로 하한을 되돌려도 다른 시험은 통과한다."""
+    """#1311: CI는 하한의 판을 돌리지 않으므로 하한을 되돌려도 다른 시험은 통과한다."""
     with (_REPO_ROOT / "pyproject.toml").open("rb") as source:
         dependencies = tomllib.load(source)["project"]["dependencies"]
     [found] = [req for req in map(Requirement, dependencies) if req.name.lower() == name]
