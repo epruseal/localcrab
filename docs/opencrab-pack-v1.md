@@ -23,7 +23,7 @@ SQLite가 롤백 저널을 쓰면 내보내는 동안 다른 쓰기가 기다린
 팩 색인을 쓰면 읽는 시간은 대체로 팩 크기를 따른다. 색인이 없으면 표 전체를 훑는다.
 복합 키를 쓰는 옛 그래프(`legacy_graph_layout`)는 먼저 [이관 문서](./migrations.md) 2절대로 옮긴다. 단일 파일은 5절을 따른다.
 SIGINT나 SIGTERM으로 중단하면 만들던 파일을 지우고 표준 출력에 JSON을 쓰지 않는다.
-SIGKILL이나 지우는 동안의 둘째 신호로 끝나면 파일이 남을 수 있다.
+SIGKILL이나 지우는 동안의 SIGINT로 끝나면 파일이 남을 수 있다.
 
 ```json
 {"id":"seed","text":"","metadata":{"pack_id":"garden","user_id":null},"complete":true,"text_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
@@ -99,7 +99,7 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
 | --- | --- |
 | `local_principal_required`, `local_principal_disabled` | 활성 로컬 사용자가 필요하다. |
 | `unsupported_backend` | 같은 PostgreSQL 배치나 로컬 SQLite 벡터가 필요하다. |
-| `legacy_graph_layout` | 먼저 `scripts/migrate_graph_identity.py`로 옛 복합 키를 옮긴다. |
+| `legacy_graph_layout` | 먼저 [이관 문서](./migrations.md) 2절대로 옛 복합 키를 옮긴다. 단일 파일은 5절을 따른다. |
 | `snapshot_unavailable` | 읽기 시점을 고정할 수 없거나 고정 중에 등록부가 바뀌었다. |
 | `unsupported_format` | Pack v1과 transfer 1이 필요하다. 필수 기능은 sources만 지원한다. |
 | `invalid_archive`, `archive_limit` | 파일이 손상됐거나 행 규칙 또는 한도를 어겼다. |

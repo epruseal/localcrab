@@ -31,7 +31,7 @@ from opencrab.pack.fork import _fork_leg_ok
 from opencrab.pack.import_archive import Mapping, check, staged
 from opencrab.pack.write_gate import authorize_fork_copy
 from opencrab.stores._source_integrity import SourceCopyState
-from opencrab.stores._sql_doc_base import _doc_owner_pred_scoped, node_spaces_cte
+from opencrab.stores._sql_doc_base import node_spaces_cte
 from opencrab.stores.sql_store import shared_write_unit
 from opencrab.versions.admin import AdminError
 
@@ -133,11 +133,10 @@ def _slots(graph, docs, vec, table, keys, paired=(), pack=None):
         for row in rows:
             if row[0] in expected:
                 expected.remove(row[0])
+                owner = row[1]
                 if axis == "sources":
-                    check(export._properties(row[1], pack, source=True) is not None,
-                          "reservation_lost")
-                else:
-                    check(row[1] == pack, "reservation_lost")
+                    owner = ownership.source_owner(export._properties(owner) or {})
+                check(owner == pack, "reservation_lost")
             else:
                 found.add(row[0])
         check(not expected, "reservation_lost")
@@ -189,7 +188,7 @@ def _nodes(db, table, space, pack, guards):
     where = export._in_pack(db, safe=guards[table])
     sql = f"SELECT node_id,node_type,{space},properties FROM {table} WHERE {where}"
     for key, kind, name, raw in _query(db, sql, p=pack):
-        props = export._properties(raw, pack)
+        props = export._properties(raw)
         check(props is not None, "verification_failed")
         yield dict(id=key, node_type=kind, space=name, properties=props)
 
@@ -214,14 +213,7 @@ def _verify(cfg, db, pack, table, counts, sums):
                 value += _fingerprint(axis, row)
             planned = counts["nodes" if axis == "graph" else axis]
             check(number == planned and value == sums[axis], "verification_failed")
-            if axis == "sources" and issues.pop("rows_unreadable", 0):
-                # A different pack can use this name in its source field.
-                where, bind = _doc_owner_pred_scoped(
-                    export._dialect(docs), ":p", safe=guards["doc_sources"])
-                sql = f"SELECT count(*) FROM doc_sources WHERE {where}"
-                check(_query(docs, sql, p=bind([pack])).fetchone()[0] == planned,
-                      "verification_failed")
-            check(not issues.total(), "verification_failed")
+        check(not issues.total(), "verification_failed")
         backend = sqlite_vec_store if isinstance(vec, sqlite3.Connection) else pg_vector_store
         number = 0
         sql = f"SELECT node_id,metadata FROM {table} WHERE pack_id=:p"
