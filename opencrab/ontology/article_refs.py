@@ -8,7 +8,6 @@ law before a number counts too, because each law has its own "제9조".
 
 from __future__ import annotations
 
-import functools
 import re
 import unicodedata
 from collections.abc import Collection, Iterable, Iterator
@@ -37,13 +36,23 @@ _WIDE_DIGITS = {0xFF10 + digit: str(digit) for digit in range(10)}
 
 # The name of a law ends with one of these. The two-letter ones are listed, because most such words are not laws.
 _LAW = re.compile(r"[가-힣]*(?:[가-힣]{2}(?:법|령)|[가-힣](?:규칙|규정|조례|세칙))|[민상형헌세]법")
-# Common words with the same endings.
-_NO_LAW = re.compile(r".*(?:방법|기법|수법|용법|문법|요법|불법|위법|입법|사법|법령|명령|연령|수령|발령|통령|점령)")
-# "「산림보호법」" in the text of an article is mostly the law that the article refers to.
-_LAW_WORD = re.compile(r"(?<![가-힣「])[가-힣]+?(?=제\s*[0-9]|[^가-힣」]|$)")
-# The words just before a number, without the marks around a name.
+# Common words with the same endings, and words that point at a law without its name.
+_NO_LAW = re.compile(
+    r".*(?:(?<![예소국])방법|기법|사용법|법령|명령)"
+    r"|(?:현행|관련|관계|해당|기존|종전|개정|상위|하위|같은|[동본당위이])법?(?:법|규칙|규정|조례|세칙|시행령|시행규칙|시행세칙)"
+)
+# These name no law without the law before them.
+_UNDER_A_LAW = frozenset({"시행령", "시행규칙", "시행세칙"})
+# The words before a number, without the marks around a name. "「온실관리법」의" is the name too.
 _BEFORE = re.compile(r"[^\s「」『』〈〉《》()\[\]\"'“”‘’]+")
+_AFTER_MARK = re.compile(r"(?<=[」』〉》)\]\"'”’])\s*의\s*$")
 _LONGEST_NAMES = 80
+# "「산림보호법」 제9조" and "산림보호법 제9조에 따라" mostly refer to an article of another law.
+_CITED = re.compile(r"[」』〉》]\s*(?:의\s*)?$")
+_REFERS = re.compile(r"(?:\s*제\s*[0-9]+\s*[항호])*\s*(?:에|및|또는|와|과|내지|부터)")
+# A line with only a name, as a title or a value of a node has it.
+_NAME_LINE = re.compile(r"\s*(?:[가-힣]+ +){0,6}[가-힣]+\s*")
+_LONGEST_LINE = 40
 
 # A name like "QX1400R". "50kg" and "24V" are quantities, so a letter comes first.
 _MODEL = re.compile(r"_*[a-z][a-z_]*[0-9][a-z0-9_]*")
@@ -97,14 +106,21 @@ def _is_law(word: str) -> bool:
 
 
 def _laws_before(text: str) -> list[str]:
-    """The law names that end ``text``: ["온실관리법", "시행령"] for "점검 온실관리법 시행령 "."""
-    names: list[str] = []
-    for word in reversed(_BEFORE.findall(text[-_LONGEST_NAMES:])):
-        name = word.removesuffix("의") if not names else word
-        if not _is_law(name):
-            break
-        names.insert(0, name)
-    return names
+    """The law name that ends ``text``: ["온실관리법", "시행령"] for "점검 온실관리법 시행령 "."""
+    words = [word.removesuffix("의") for word in _BEFORE.findall(_AFTER_MARK.sub("", text[-_LONGEST_NAMES:]))[-2:]]
+    if not words or not _is_law(words[-1]):
+        return []
+    if words[-1] not in _UNDER_A_LAW:
+        return words[-1:]
+    return words if len(words) > 1 and _is_law(words[0]) else []
+
+
+def _is_name_line(line: str) -> bool:
+    """A short word like "정액법" on a line of its own is often not a law."""
+    if len(line) > _LONGEST_LINE or not _NAME_LINE.fullmatch(line):
+        return False
+    names = _laws_before(line)
+    return len("".join(names)) > 3
 
 
 def strings(value: Any) -> Iterator[str]:
@@ -126,21 +142,48 @@ def missing(question: str, texts: Iterable[str], names: Iterable[str] = ()) -> l
     ``texts`` is read only as far as one is still missing, and not at all without any.
     """
     wanted = asked(question)
-    left = list(names)
+    # "QX1400RX" is another name than "QX1400R". "QX1400R용" and "QX1400R_V2" can be the same one.
+    left = {name: re.compile(rf"(?<![a-z0-9]){re.escape(name.lower())}(?![a-z0-9])") for name in names}
     texts = iter(texts)
     while (wanted or left) and (text := next(texts, None)) is not None:
         held = {number for _match, _kind, numbers in _numbers(text) for number in numbers} if wanted else set()
         wanted = {written: numbers for written, numbers in wanted.items() if held.isdisjoint(numbers)}
-        left = [name for name in left if name.lower() not in text.lower()]
+        if left:
+            lowered = text.lower()
+            left = {name: pattern for name, pattern in left.items() if not pattern.search(lowered)}
     return [*wanted, *left]
+
+
+def _is_of_another_law(
+    texts: list[str], held: list[tuple[re.Match[str], list[Number]]], numbers: list[Number],
+) -> bool | None:
+    """Whether a result without the asked law name has ``numbers`` as an article of another law.
+
+    ``held`` has the numbers of ``texts``. None without the asked ones. The name just before the number tells the law. A number without a
+    name takes it from a heading of the same result, or from a line with only a name. Else its
+    law is not known, and the answer is False.
+    """
+    bare = named = heading = False
+    for match, meant in held:
+        if not set(numbers).isdisjoint(meant):
+            before = match.string[max(0, match.start() - _LONGEST_NAMES):match.start()]
+            if not _laws_before(before):
+                bare = True
+            elif _CITED.search(before) or _REFERS.match(match.string, match.end()):
+                named = True
+            else:
+                heading = True
+    if not (bare or named or heading):
+        return None
+    return heading or not bare or any(_is_name_line(line) for text in texts for line in text.splitlines())
 
 
 def of_other_laws(question: str, results: Iterable[Iterable[str]]) -> list[str]:
     """The numbers of ``question`` with a law name before them that only other laws have (#1302).
 
     ``results`` holds the texts of each result. A result has the article when it has the number and
-    the name. A result with the number and no law name at all can be the article, so it counts too.
-    When no result has the name, the question can have a short form of it, and only the number counts.
+    the name, or when it does not tell the law of the number. When no result has the name, the
+    question can have a short form of it, and only the number counts.
     """
     wanted: dict[str, tuple[list[str], list[Number]]] = {}
     for match, written, numbers in _asked(question):
@@ -148,24 +191,23 @@ def of_other_laws(question: str, results: Iterable[Iterable[str]]) -> list[str]:
             wanted.setdefault(f"{' '.join(names)} {written}", (names, numbers))
     named: set[str] = set()
     elsewhere: set[str] = set()
-    if wanted:
-        for texts in results:
-            held: set[Number] = set()
-            joined, tells_law = [], False
-            for text in map(functools.partial(unicodedata.normalize, "NFC"), texts):
-                held.update(number for _match, _kind, numbers in _numbers(text) for number in numbers)
-                joined.append("".join(text.split()))
-                tells_law = tells_law or any(map(_is_law, _LAW_WORD.findall(text)))
-            for written, (names, numbers) in list(wanted.items()):
-                has_name = all(any(name in text for text in joined) for name in names)
-                if has_name:
-                    named.add(written)
-                if not held.isdisjoint(numbers):
-                    elsewhere.add(written)
-                    if has_name or not tells_law:
-                        del wanted[written]
-            if not wanted:
-                break
+    if not wanted:
+        return []
+    for result in results:
+        texts = [unicodedata.normalize("NFC", text) for text in result]
+        joined = ["".join(text.split()) for text in texts]
+        held = [(match, numbers) for text in texts for match, _kind, numbers in _numbers(text)]
+        for written, (names, numbers) in list(wanted.items()):
+            has_name = all(any(name in text for text in joined) for name in names)
+            if has_name:
+                named.add(written)
+            other = _is_of_another_law(texts, held, numbers)
+            if other and not has_name:
+                elsewhere.add(written)
+            elif other is not None:
+                del wanted[written]
+        if not wanted:
+            break
     return [written for written in wanted if written in named & elsewhere]
 
 
