@@ -222,10 +222,11 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 | 노드 | `id`, `node_id`, `space` | `node_type`, `space_id`, `node_digest`, `property_decode_error` |
 | 엣지 | `from_id`, `relation`, `to_id` | `edge_key`, `from_type`, `to_type`, `edge_digest`, `property_decode_error` |
 
+- `ontology_update_node`와 `PATCH /api/nodes`는 값이 같아도 `id`, `space`, `node_type`, `pack_id`, `pack`과 `property_decode_error`를 거부한다.
 - `ontology_update_edge`와 `PATCH /api/edges`는 항목의 값과 같아도 표의 엣지 속성 이름과 `pack_id`, `pack`을 거부한다.
   조회한 속성을 돌려보낼 때는 이 이름들을 `set`과 `unset`에서 뺀다.
 - 속성 `space`는 `null`과 빈 글도 거부한다. 전에는 그래프가 노드의 공간으로 덮고, 문서와 벡터의 글에는 받은 값이 남았다.
-- `ontology_get_node`가 준 `properties`에는 `node_type`이 있다. 그대로 다시 보내면 거부되므로 그 이름을 빼고 보낸다. 나머지 이름은 값이 같으므로 두어도 된다.
+- `ontology_get_node`가 준 `properties`에는 `node_type`이 있다. `ontology_add_node`로 다시 보낼 때는 그 이름을 뺀다. `ontology_update_node`에는 바꿀 속성만 보낸다.
 - 팩 파일의 노드는 속성 `space`가 다른 글이나 `null`이어도 거부하지 않는다. 적재기가 그 값을 빼고 요약이 건수를 알린다([규칙](pack-contract-layer.md#요약이-알리는-것-1168)). 객체와 객체가 든 목록은 적재기가 JSON 글로 바꾸므로 글처럼 뺀다. 숫자, 참거짓, 원시값의 목록인 `space`와 다른 이름은 파일에서도 거부한다.
 - 모양이나 문법만으로 거부되는 노드와 엣지는 기본 팩을 만들지 않는다. `ontology_add_node`, `ontology_add_edge`, `/api/nodes`, `/api/edges`와, 모든 항목이 그렇게 거부된 `harness_promotion_apply`와 `crabharness promotion-apply`가 그렇다. 저장소를 읽어야 아는 거부(없는 끝점 등)는 전처럼 기본 팩을 만든 뒤에 난다.
 

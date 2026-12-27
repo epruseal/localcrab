@@ -157,6 +157,15 @@ def ready(store: Any, text: str) -> bool:
     return table is not None and _key(store, text) in table.vectors
 
 
+def missing_under_lock(store: Any, text: str) -> bool:
+    """잠금 안에서 새 임베딩이 필요한지 본다. 이미 실패한 글은 저장한 예외를 쓴다."""
+    table = _current.get()
+    if table is None or not table.locked:
+        return False
+    key = _key(store, text)
+    return key not in table.vectors and key not in table.failures
+
+
 def start(store: Any, text: str) -> None:
     """이 질문의 임베딩을 다른 스레드에서 먼저 부른다(#1254). 열린 표에서 이 글을 처음 찾는 ``embed``가 기다려서 쓴다.
 

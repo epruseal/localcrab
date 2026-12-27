@@ -1,9 +1,7 @@
-"""#516 G5: how ``_merge_duplicate`` treats a changed representative text.
+"""How ``_merge_duplicate`` joins the texts of one node for the ranking (#516 G5, #1381).
 
-A merge keeps the private proof only while the displayed text is the proven
-text or its exact first 4000 characters. Any other change is a transformation.
-The unit cases call the module function ``opencrab.ontology.reranker._merge_duplicate``.
-The composed case builds a real proof, merges, caps and reads the ranges back.
+The joined text is for the ranking only. A result shows the texts of its source rows and its node
+(#1068), and their proofs come from the rows. The last test reads a long source through a real query.
 """
 
 from __future__ import annotations
@@ -12,7 +10,6 @@ from typing import Any
 
 import pytest
 
-from opencrab.ontology import query as query_mod
 from opencrab.ontology.reranker import _merge_duplicate
 from opencrab.services import result_caps as caps
 from tests import _issue516_flow as flow
@@ -25,146 +22,54 @@ stack = _caps.stack
 pytestmark = pytest.mark.usefixtures("bind_test_principal")
 
 LIMIT = 4000
-P = {"source_id": "s1", "pack_id": "p1", "source_digest": "d1"}
-Q = {"source_id": "s2", "pack_id": "p1", "source_digest": "d2"}
 X = "alpha beta " + ("한글본문 " * 1200)  # more than 4000 characters
 T = "t" * 300
 
 
-def _hit(source: str, text: str, proof: dict[str, str] | None = None) -> dict[str, Any]:
-    hit: dict[str, Any] = {
-        "source": source, "node_id": "n1", "score": 1.0, "text": text, "metadata": {},
-    }
-    if proof is not None:
-        hit["_query_provenance"] = dict(proof)
-    return hit
+def _hit(source: str, text: str) -> dict[str, Any]:
+    return {"source": source, "node_id": "n1", "score": 1.0, "text": text, "metadata": {}}
 
 
-# name: (existing, [items], expected text, transformed, proof, invalidated, source chars)
+# name: (text, later texts, joined text)
 CASES = {
-    "same-proof-same-text": (
-        _hit("vector", T, P), [_hit("keyword", T, P)], T, False, P, False, None,
-    ),
-    "different-proofs": (
-        _hit("vector", T, P), [_hit("keyword", T, Q)], T, False, None, True, None,
-    ),
-    "large-old-contains-new": (
-        _hit("vector", X, P), [_hit("bm25", X[100:200])], X, False, P, False, None,
-    ),
-    "large-old-graph-appended": (
-        _hit("vector", X, P), [_hit("bm25", "n1 TextUnit " + X)], X[:LIMIT], False, P, False, len(X),
-    ),
-    "prefix-then-same": (
-        _hit("vector", X, P),
-        [_hit("bm25", "n1 TextUnit " + X), _hit("keyword", X, P)],
-        X[:LIMIT], False, P, False, len(X),
-    ),
-    "short-old-concat": (
-        _hit("vector", "o" * 3000, P), [_hit("bm25", "n" * 500)],
-        ("o" * 3000 + "\n" + "n" * 500).strip()[:LIMIT], True, None, True, None,
-    ),
-    "codex-trailing-space": (
-        _hit("vector", "abc ", P), [_hit("bm25", "\t")], "abc", True, None, True, None,
-    ),
-    "leading-space-large-old": (
-        _hit("vector", " " + X, P), [_hit("bm25", "n1 TextUnit " + X)],
-        (" " + X + "\n" + "n1 TextUnit " + X).strip()[:LIMIT], True, None, True, None,
-    ),
-    "large-old-without-proof": (
-        _hit("vector", X), [_hit("bm25", "n1 TextUnit " + X)], X[:LIMIT], True, None, True, None,
-    ),
-    "large-old-conflicting-proof": (
-        _hit("vector", X, P), [_hit("keyword", "n1 TextUnit " + X, Q)],
-        X[:LIMIT], True, None, True, None,
-    ),
-    "exactly-4000-old": (
-        _hit("vector", "a" * LIMIT, P), [_hit("bm25", "graph text")],
-        "a" * LIMIT, False, P, False, None,
-    ),
-    "old-empty": (
-        _hit("vector", ""), [_hit("keyword", "  " + "t" * 5000, P)],
-        ("  " + "t" * 5000).strip()[:LIMIT], True, None, True, None,
-    ),
-    "trailing-space-prefix": (
-        _hit("vector", "a" * LIMIT + " ", P), [_hit("bm25", "\t")],
-        "a" * LIMIT, False, P, False, LIMIT + 1,
-    ),
-    "trailing-space-no-proof": (
-        _hit("vector", "a" * LIMIT + " "), [_hit("bm25", "\t")],
-        "a" * LIMIT, True, None, True, None,
-    ),
+    "same-text": (T, [T], T),
+    "large-old-contains-new": (X, [X[100:200]], X),
+    "large-old-graph-appended": (X, ["n1 TextUnit " + X], X[:LIMIT]),
+    "prefix-then-same": (X, ["n1 TextUnit " + X, X], X[:LIMIT]),
+    "short-old-concat": ("o" * 3000, ["n" * 500], "o" * 3000 + "\n" + "n" * 500),
+    "trailing-space": ("abc ", ["\t"], "abc"),
+    "leading-space-large-old": (" " + X, ["n1 TextUnit " + X], X[:LIMIT]),
+    "exactly-4000-old": ("a" * LIMIT, ["graph text"], "a" * LIMIT),
+    "old-empty": ("", ["  " + "t" * 5000], "t" * LIMIT),
+    "both-empty": ("", [""], ""),
 }
 
 
 @pytest.mark.parametrize("case", list(CASES))
 def test_merge_text_relation(case):
-    existing, items, text, transformed, proof, invalidated, chars = CASES[case]
-    existing = dict(existing)
-    existing["sources"] = [existing["source"]]
-    for item in items:
-        _merge_duplicate(existing, dict(item))
-    assert existing["text"] == text
-    assert bool(existing.get("_query_text_transformed")) is transformed
-    assert existing.get("_query_provenance") == proof
-    assert bool(existing.get("_query_provenance_invalidated")) is invalidated
-    assert existing.get("_query_text_source_chars") == chars
+    text, later, joined = CASES[case]
+    existing = _hit("vector", text)
+    for each in later:
+        _merge_duplicate(existing, _hit("bm25", each))
+    assert existing["text"] == joined
+    assert not {key for key in existing if key.startswith("_")}
 
 
-def test_trailing_space_prefix_keeps_a_locator_and_reassembles(stack):
-    source_id = "src:trail"
+@pytest.mark.parametrize("limit", [LIMIT, 1000])
+def test_a_long_source_that_a_blank_row_joins_keeps_its_length_and_its_locator(stack, monkeypatch, limit):
+    """The ranking keeps 4000 characters of the text. The result tells the length of the whole source."""
     text = "a" * LIMIT + " "
-    stack["docs"].upsert_source(
-        source_id, text, {"pack_id": _caps.PACK, "space": "evidence"}
-    )
-    # The real validator accepted the stored row.
-    proof, _row = query_mod._proven_source(
-        stack["docs"], source_id, {_caps.PACK}
-    )
-    existing = {
-        "source": "vector", "sources": ["vector"], "node_id": source_id, "score": 1.0,
-        "text": text, "metadata": {"pack_id": _caps.PACK}, "_query_provenance": proof,
-    }
-    _merge_duplicate(existing, _hit("keyword", "\t") | {"node_id": source_id})
-    assert existing["text"] == "a" * LIMIT
-    assert "_query_text_transformed" not in existing
-    assert existing["_query_provenance"] == proof
-    assert existing["_query_text_source_chars"] == LIMIT + 1
-
-    item = caps.cap_query_item(existing)
-    assert item["text"] == text[:LIMIT]
-    assert item["truncation"]["fields"][0] == {"path": ["text"], "original_chars": LIMIT + 1}
+    flow.seed_source_rows(stack["docs"], _caps.PACK, ["src:trail"], text)
+    hits = [
+        {"id": key, "document": body, "distance": 0.1, "metadata": {"pack_id": _caps.PACK, "space": "evidence", "node_id": "src:trail"}}
+        for key, body in (("src:trail", text), ("src:trail#lost", "\t"))
+    ]
+    monkeypatch.setattr(stack["vec"], "query", lambda **_kw: [{**hit, "metadata": dict(hit["metadata"])} for hit in hits])
+    [result] = stack["hybrid"].query(
+        question="alpha", pack_ids=[_caps.PACK], full_scope={_caps.PACK}, use_rerank=True, use_bm25=False, limit=5).results
+    item = caps.cap_query_item(result.to_cap_item(), limit=limit)
+    assert item["text"] == text[:limit] and item["truncation"]["limit_chars"] == limit
+    assert item["truncation"]["fields"] == [{"path": ["text"], "original_chars": LIMIT + 1}]
     locator = item["truncation"]["source_locator"]
-    assert locator["source_id"] == source_id
-    assert _caps._read_source(stack, locator) == text
-    assert flow.find_reserved(item) == []
-
-
-def test_prefix_cut_below_the_merge_slice_reports_the_source_length(stack):
-    # A cap limit below the merge slice (4000) makes the cap cut the text itself.
-    # The cut record that the cap makes (original_chars 4000) must then carry the
-    # length of the whole source (4001).
-    source_id = "src:trail-cut"
-    text = "a" * LIMIT + " "
-    stack["docs"].upsert_source(
-        source_id, text, {"pack_id": _caps.PACK, "space": "evidence"}
-    )
-    # The real validator accepted the stored row.
-    proof, _row = query_mod._proven_source(
-        stack["docs"], source_id, {_caps.PACK}
-    )
-    existing = {
-        "source": "vector", "sources": ["vector"], "node_id": source_id, "score": 1.0,
-        "text": text, "metadata": {"pack_id": _caps.PACK}, "_query_provenance": proof,
-    }
-    _merge_duplicate(existing, _hit("keyword", "\t") | {"node_id": source_id})
-    assert existing["text"] == "a" * LIMIT
-    assert existing["_query_text_source_chars"] == LIMIT + 1
-
-    item = caps.cap_query_item(existing, limit=1000)
-    assert item["text"] == text[:1000]
-    assert item["truncation"]["limit_chars"] == 1000
-    assert item["truncation"]["fields"][0] == {"path": ["text"], "original_chars": LIMIT + 1}
-    locator = item["truncation"]["source_locator"]
-    assert locator["source_id"] == source_id
-    assert _caps._read_source(stack, locator) == text
+    assert locator["source_id"] == "src:trail" and _caps._read_source(stack, locator) == text
     assert flow.find_reserved(item) == []

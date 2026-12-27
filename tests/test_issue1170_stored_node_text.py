@@ -25,7 +25,7 @@ from tests.test_issue1090_claim_status import _rest, dep, every_store, one_store
 from tests.test_issue1092_provenance import MODES
 
 SECRET = "비밀값"
-END = "; this item was not written, because a node write does not change a stored node"
+END = "; this item was not written. Use ontology_update_node to change editable properties."
 STORED = {"name": f"옛 {SECRET}", "note": SECRET, "size": 1}
 
 

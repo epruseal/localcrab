@@ -155,8 +155,8 @@ logger = logging.getLogger(__name__)
         "its document. A newer record does not rank higher for them. (#1295) "
         "A string inside a result's text, metadata, graph_context or relations is cut only "
         "when it is longer than 4000 characters; a `truncation` key with the cut "
-        "paths and original lengths appears only on a result with a cut or a "
-        "transformed text. Identifier places (a result's "
+        "paths and original lengths appears only on a result with a cut, or "
+        "whose node could not be read. Identifier places (a result's "
         "node_id and canonical, graph_context anchor_id, edge_endpoints and edge, relations from_id and to_id) "
         "and object keys are not cut. A cut source result has a source locator only "
         "when its current scoped source row proves that it retains the full text. "
@@ -166,8 +166,8 @@ logger = logging.getLogger(__name__)
         "When node text is cut and the node can be read, truncation.full_text_tool is "
         "ontology_get_node: with the node_id of the result it gives the properties "
         "that are stored now. "
-        "full_text_unavailable appears only on a result whose text is cut or "
-        "transformed and that names no full_text_tool. "
+        "full_text_unavailable appears only on a result whose text is cut, or whose node "
+        "could not be read, and that names no full_text_tool. "
         "When the response would pass its size budget, "
         "results are dropped from the tail: `total` is the number of results "
         "returned, `results_truncated` is true, `omitted_results` is the number "
@@ -301,20 +301,18 @@ def ontology_query(
     Response size (#511): the cap cuts a string inside a result's ``text``,
     ``metadata``, ``graph_context`` or ``relations`` (and inside ``selected_packs``) only when
     it is longer than ``QUERY_FIELD_CHAR_LIMIT``. An item's ``truncation`` key
-    appears only when a string was cut (by the cap, or by the merge that kept the
-    first 4000 characters of a longer proven text) or its ``text`` was
-    transformed. Identifier places (a result's ``node_id`` and ``canonical``,
+    appears only when a string was cut or the node of the item could not be read.
+    Identifier places (a result's ``node_id`` and ``canonical``,
     the ``graph_context`` keys ``anchor_id``, ``edge_endpoints`` and ``edge``, the
     ``relations`` keys ``from_id`` and ``to_id``,
     ``selected_packs[i].pack_id``) and object keys are not cut.
-    ``truncation.source_locator`` appears only when the ``text`` is cut, the
-    shown text is the proven source text or its exact first 4000 characters,
-    and the proof is neither missing nor invalidated. Read the whole source with
+    ``truncation.source_locator`` appears only when the ``text`` is cut and
+    the text before the cut is one proven source text. Read the whole source with
     ``ontology_get_source_range(source_locator, offset_bytes, length_bytes)``.
     For multiple source rows, pass each entry of ``truncation.source_locators`` to that tool.
     The list holds up to five locators. ``more_source_locators`` indicates further locators.
     ``truncation.full_text_unavailable`` appears only on an item whose ``text``
-    is cut or transformed and that names no ``full_text_tool``.
+    is cut, or whose node could not be read, and that names no ``full_text_tool``.
     ``ontology_get_node(node_id)`` is that tool when the cut part is node text
     (#1068). It is not the way to read the source text.
 

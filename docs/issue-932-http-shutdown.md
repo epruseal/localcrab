@@ -60,6 +60,7 @@ REST 요청은 `RunningRequests`(`opencrab/mcp/http_app.py`)가 시작부터 끝
 | `pack_ingest` | 노드, 엣지, 원문(문서, 그래프, 벡터) 각각 하나 | 끊긴 항목은 되돌려진다. 앞 항목은 온전히 남고 뒤 항목은 없다. | 나머지가 저장된다. |
 | `harness_promotion_apply` | 노드나 엣지 하나 | `pack_ingest`와 같다. | 나머지가 저장된다. |
 | `ontology_set_claim_status` | 노드 하나 | 온전히 되돌려진다. | 저장됐으면 같은 상태로 다시 쓰고, 아니면 바꾼다. |
+| `ontology_update_node`, `PATCH /api/nodes` | 노드 하나 | 커밋 전이면 되돌려진다. | 같은 요청을 다시 보내면 `unchanged`일 때도 문서와 색인을 다시 쓴다. |
 | `ontology_update_edge`, `PATCH /api/edges` | 엣지 하나 | 커밋 전이면 되돌려진다. | 현재 값을 다시 확인한다. 같은 변경이 이미 반영됐으면 `unchanged`다. |
 | `ontology_record_versions` | 묶음 전체 | 온전히 되돌려진다. | 저장된 항목은 `unchanged`다. |
 | `pack_publish` | 등록부 갱신 하나 | 되돌려진다. | 같은 결과가 된다. |
