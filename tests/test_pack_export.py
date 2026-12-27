@@ -5,13 +5,15 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
 import sqlite3
 import tracemalloc
 import zipfile
-from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, suppress
 from types import SimpleNamespace
 
 import pytest
@@ -857,6 +859,234 @@ def test_sigterm(tmp_path, monkeypatch):
             assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
         finally:
             signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.parametrize(
+    ("point", "swap"),
+    [("exists", False), *((p, s) for p in ("created", "before_stat", "after_stat") for s in (False, True))],
+)
+@pytest.mark.parametrize(("number", "code"), [(signal.SIGINT, 1), (signal.SIGTERM, 143)])
+def test_interrupted_creation(tmp_path, monkeypatch, number, code, point, swap):
+    """파일을 만드는 동안 첫 중단 신호가 와도 이 실행이 만든 파일만 지운다."""
+    from opencrab.cli import main
+
+    with store(tmp_path, monkeypatch) as e:
+        path, other = tmp_path / "stopped.zip", tmp_path / "other"
+        other.write_bytes(b"keep")
+        if point == "exists":
+            os.replace(other, path)
+        create, stat = os.open, os.fstat
+        made, sent = {}, []
+
+        def stop(now):
+            if now == point:
+                sent.append(now)
+                if swap:
+                    os.replace(other, path)
+                signal.raise_signal(number)
+
+        def opening(target, *args, **kw):
+            if target != path:
+                return create(target, *args, **kw)
+            stop("exists")
+            fd = create(target, *args, **kw)
+            made[fd] = stat(fd)
+            stop("created")
+            return fd
+
+        def reading(fd):
+            if fd not in made or sent:
+                return stat(fd)
+            stop("before_stat")
+            info = stat(fd)
+            stop("after_stat")
+            return info
+
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        command = ["packs", "export", PACK, "-o", str(path)]
+        handlers = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_IGN}
+        previous = {n: signal.signal(n, h) for n, h in handlers.items()}
+        try:
+            with monkeypatch.context() as scoped:
+                scoped.setattr(os, "open", opening)
+                scoped.setattr(os, "fstat", reading)
+                result = CliRunner().invoke(main, command)
+            assert sent == [point]
+            assert (result.exit_code, result.stdout) == (code, "")
+            assert {n: signal.getsignal(n) for n in handlers} == handlers
+        finally:
+            for n, h in previous.items():
+                signal.signal(n, h)
+        if swap or point == "exists":
+            assert path.read_bytes() == b"keep"
+            path.unlink()
+        assert not path.exists()
+        for fd, info in made.items():
+            with suppress(OSError):
+                assert not os.path.samestat(stat(fd), info)
+        result = CliRunner().invoke(main, command)
+        assert result.exit_code == 0 and json.loads(result.stdout)["nodes"] == 3
+        with zipfile.ZipFile(path) as z:
+            assert z.testzip() is None and len(_rows(z, "graph/nodes.jsonl")) == 3
+
+
+@contextmanager
+def _handlers(interrupt, terminate):
+    """두 신호의 처리기를 바꾼다. 확인이 끝나면 되돌린다."""
+    wanted = {signal.SIGINT: interrupt, signal.SIGTERM: terminate}
+    previous = {n: signal.signal(n, h) for n, h in wanted.items()}
+    try:
+        yield
+        assert {n: signal.getsignal(n) for n in wanted} == wanted
+    finally:
+        for n, h in previous.items():
+            signal.signal(n, h)
+
+
+def _terminate(*args):
+    raise SystemExit(143)
+
+
+def test_delay_stop():
+    """미룬 신호는 온 차례대로 원래 처리기에 간다. 무시하던 신호가 다른 신호를 가리지 않는다."""
+    both, seen = (signal.SIGINT, signal.SIGTERM), []
+
+    def note(number, _):
+        seen.append(number)
+
+    with _handlers(note, note), export._delay_stop():
+        for n in both:
+            signal.raise_signal(n)
+        assert seen == []
+    assert seen == list(both)
+    with _handlers(signal.SIG_IGN, _terminate), pytest.raises(SystemExit):
+        with export._delay_stop():
+            for n in both:
+                signal.raise_signal(n)
+            seen.append("registered")
+    assert seen[2:] == ["registered"]
+    # 구간 안의 오류보다 중단이 먼저다.
+    with _handlers(signal.default_int_handler, _terminate), pytest.raises(KeyboardInterrupt):
+        with export._delay_stop():
+            signal.raise_signal(signal.SIGINT)
+            raise AdminError("output_exists")
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+@pytest.mark.parametrize("moment", ["before", "after"])
+@pytest.mark.parametrize("call", range(1, 5))
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_delay_stop_change(monkeypatch, number, call, moment, waiting):
+    """처리기를 바꾸거나 되돌리는 도중에 신호가 와도 멈추고, 다음 신호도 원래 처리기에 간다."""
+    change, send, calls, sent = signal.signal, signal.raise_signal, [], []
+    stops = {signal.SIGINT: KeyboardInterrupt, signal.SIGTERM: SystemExit}
+
+    def changing(n, handler):
+        calls.append(n)
+        now = len(calls) == call
+        if now and moment == "before":
+            send(number)
+        previous = change(n, handler)
+        if now and moment == "after":
+            send(number)
+        return previous
+
+    def resending(n):
+        sent.append(n)
+        assert len(sent) < 9, "미룬 신호를 끝없이 다시 보낸다"
+        send(n)
+
+    with _handlers(signal.default_int_handler, _terminate):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(signal, "signal", changing)
+            scoped.setattr(signal, "raise_signal", resending)
+            with pytest.raises(tuple(stops.values())) as caught:
+                with export._delay_stop():
+                    if waiting:
+                        send(signal.SIGTERM)
+        assert caught.type is stops[number] or waiting
+        if call < 3 or moment == "after":  # 되돌리는 호출이 끊긴 때만 처리기가 다음 신호까지 남는다.
+            assert signal.getsignal(signal.SIGTERM) is _terminate
+            assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        for n, stop in stops.items():
+            with pytest.raises(stop):
+                send(n)
+
+
+def test_two_stops(tmp_path, monkeypatch):
+    """미룬 SIGTERM이 있을 때 처리기를 되돌리는 도중에 SIGINT가 와도 끝나고 파일을 지운다."""
+    from opencrab.cli import main
+
+    with store(tmp_path, monkeypatch) as e:
+        path, sent = tmp_path / "twice.zip", []
+        create, change, send = os.open, signal.signal, signal.raise_signal
+
+        def opening(target, *args, **kw):
+            fd = create(target, *args, **kw)
+            if target == path:
+                sent.append(signal.SIGTERM)
+                send(signal.SIGTERM)
+            return fd
+
+        def changing(n, handler):
+            back = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            if len(sent) == 1 and n == signal.SIGTERM and back:
+                sent.append(signal.SIGINT)
+                send(signal.SIGINT)
+            return change(n, handler)
+
+        def resending(n):
+            sent.append(n)
+            assert len(sent) < 9, "미룬 신호를 끝없이 다시 보낸다"
+            send(n)
+
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        with _handlers(signal.default_int_handler, signal.SIG_IGN), monkeypatch.context() as scoped:
+            scoped.setattr(os, "open", opening)
+            scoped.setattr(signal, "signal", changing)
+            scoped.setattr(signal, "raise_signal", resending)
+            result = CliRunner().invoke(main, ["packs", "export", PACK, "-o", str(path)])
+        assert sent[:2] == [signal.SIGTERM, signal.SIGINT]
+        assert (result.exit_code, result.stdout) == (143, "")
+        assert not path.exists()
+        assert _run(e, path)["nodes"] == 3
+
+
+@pytest.mark.parametrize("cause", [signal.SIGINT, signal.SIGTERM, None])
+def test_open_member(tmp_path, monkeypatch, cause):
+    """ZIP 항목을 연 직후에 멈추면 닫기 오류가 중단을 덮지 않는다. 중단이 없으면 오류로 끝난다."""
+    from opencrab.cli import main
+
+    with store(tmp_path, monkeypatch) as e:
+        path, opening = tmp_path / "member.zip", zipfile.ZipFile.open
+
+        def stop(*args, **kw):
+            member = opening(*args, **kw)
+            if cause is None:
+                raise ValueError("private")
+            signal.raise_signal(cause)
+            return member
+
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        monkeypatch.setattr(logging.getLogger(export.__name__), "propagate", False)
+        with monkeypatch.context() as scoped, _handlers(signal.default_int_handler, signal.SIG_IGN):
+            scoped.setattr(zipfile.ZipFile, "open", stop)
+            result = CliRunner().invoke(main, ["packs", "export", PACK, "-o", str(path)])
+        phases = [json.loads(x)["phase"] for x in result.stderr.splitlines() if x.startswith("{")]
+        assert phases[-1] == ("cancelled" if cause else "failed")
+        if cause is None:
+            assert result.exit_code == 1
+            assert json.loads(result.stdout) == {"error": "snapshot_unavailable", "detail": "ValueError"}
+        else:
+            assert (result.exit_code, result.stdout) == ({signal.SIGINT: 1, signal.SIGTERM: 143}[cause], "")
+        assert not path.exists()
+        assert _run(e, path)["nodes"] == 3
+
+
+def test_export_in_thread(tmp_path, monkeypatch):
+    """처리기를 바꿀 수 없는 스레드에서도 내보낸다."""
+    with store(tmp_path, monkeypatch) as e, ThreadPoolExecutor(1) as pool:
+        assert pool.submit(_run, e, tmp_path / "thread.zip").result()["nodes"] == 3
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)

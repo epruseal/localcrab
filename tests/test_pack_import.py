@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import signal
+import tempfile
 import zipfile
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -23,7 +24,16 @@ from opencrab.pack.import_archive import FILES, MANIFEST
 from opencrab.pack.read_scope import read_scope
 from opencrab.stores import factory
 from opencrab.versions.admin import AdminError
-from tests.test_pack_export import LAYOUTS, PACK, SQLITE, _registry, needs_pg, store
+from tests.test_pack_export import (
+    LAYOUTS,
+    PACK,
+    SQLITE,
+    _handlers,
+    _registry,
+    _terminate,
+    needs_pg,
+    store,
+)
 
 GARDEN = "garden"
 TOOL = own_text_id(GARDEN, "123456789abc")
@@ -810,6 +820,35 @@ def test_staging(tmp_path, monkeypatch, fallback):
             if os.name == "posix":
                 assert seen[0].exists() == (fallback == "close")
         assert not seen[0].exists()
+
+
+@pytest.mark.parametrize("point", ["created", "removed"])
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_interrupted_staging(tmp_path, monkeypatch, number, point):
+    """임시 파일을 만들거나 지운 직후에 중단해도 파일이 남지 않고 중단이 그대로 나온다."""
+    create, unlink, made = tempfile.mkstemp, os.unlink, []
+
+    def creating(*args, **kw):
+        made.append(create(*args, **kw)[0])
+        if point == "created":
+            signal.raise_signal(number)
+        return made[0], str(next(tmp_path.iterdir()))
+
+    def removing(name, **kw):
+        unlink(name, **kw)
+        if point == "removed":
+            signal.raise_signal(number)
+
+    monkeypatch.setattr(tempfile, "mkstemp", creating)
+    with _handlers(signal.default_int_handler, _terminate), monkeypatch.context() as scoped:
+        scoped.setattr(os, "unlink", removing)
+        with pytest.raises((KeyboardInterrupt, SystemExit)) as caught:
+            with import_archive._temporary_db(tmp_path):
+                pytest.fail("중단하지 않았다")
+    assert caught.type is (KeyboardInterrupt if number == signal.SIGINT else SystemExit)
+    assert list(tmp_path.iterdir()) == []
+    with pytest.raises(OSError):
+        os.fstat(made[0])
 
 
 def test_sigterm(tmp_path, monkeypatch):
