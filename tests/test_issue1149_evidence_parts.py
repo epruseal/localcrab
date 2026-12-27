@@ -272,6 +272,7 @@ def test_only_the_row_in_the_nodes_pack_gets_its_origin(tmp_path, monkeypatch):
         for packs in ([PACK], [PACK, OTHER]):
             rows = _only("source", lambda packs=packs, **legs: env.query("omega", limit=20, pack_ids=packs, **legs))["results"]
             want = {"ev-1": FROM_NODE, "row-b": None} if OTHER in packs else {"ev-1": FROM_NODE}
+            assert len(rows) == len(want)
             assert {r["node_id"]: r["metadata"].get("provenance") for r in rows} == want
     finally:
         env.close()

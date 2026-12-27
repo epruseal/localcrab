@@ -180,7 +180,9 @@ MCP 도구 `ontology_query`는 결과 항목의 본문(`text`)과 `metadata`, `g
   값이 없거나 빈 문자열이면 원문 id를 쓰므로 받아들인다.
   서버 사본, 팩 적재기가 쓴 청크와 옛 행은 다른 노드를 가리킬 수 있다.
   같은 팩의 다른 노드를 가리키면 `ontology_get_node`는 그 노드를 돌려준다.
-  다른 팩의 노드를 가리키면 검색 결과의 `node_id`는 원문 id다(#1343).
+  읽을 수 있는 다른 팩의 노드를 가리키면 검색 결과의 `node_id`는 원문 id다(#1343).
+  읽기 범위에 노드가 없는 이름은 여러 팩의 적중이 함께 쓰면 팩마다 먼저 맞은 원문 id로 바뀐다.
+  그 이름이 읽을 수 있는 다른 팩의 원문 id일 때도 같다. 자기 팩의 원문 id인 이름은 그대로 쓴다.
   [결과 id 규칙](ARCHITECTURE.md#10-질의-결과의-동일-본문-접기-482)을 따른다.
 - 소스 id가 `SOURCE_NODE_ID_BUDGET`을 넘고 같은 id의 그래프 행이 하나도 없으면 `write_source`는 그래프 노드를 만들지 않고 문서와 벡터만 쓴다(기존 시험이 이 경로를 고정한다). 이 소스는 검색에 걸려도 `ontology_get_node`가 `found=false`로 답한다. 같은 id의 그래프 노드가 이미 있으면 갱신 경로를 타므로 이 예외에 들지 않는다.
 - BM25 leg와 일반 노드 벡터의 `text`는 합성 문자열이다. 원래 값은 `properties`에서 읽는다.
@@ -242,7 +244,8 @@ MCP 도구 `ontology_query`는 결과 항목의 본문(`text`)과 `metadata`, `g
 실제 `LocalGraphStore`, 벡터 스토어, 문서 저장소로 큰 `TextUnit` 본문을 넣고 `limit=1`로 질의한다. 벡터 leg(원문), BM25 leg(합성 문자열), 그래프 leg(`metadata.text`)가 각각 응답에 도달하는 경우를 하나씩 둔다. FTS leg는 지원하는 문서 저장소에서 둔다. 접힌 경로는 같은 본문을 가진 큰 노드 여러 개로 둔다. 각 시험은 해당 leg의 결과가 응답에 있음을 단언하고, 응답의 `results`와 `selected_packs`의 비식별자 문자열 길이를 `limit` 이하로 단언한다(`truncation`의 경로와 객체 키는 제외). 그다음 `ontology_get_node`가 원래 본문 전체를 돌려주는지 확인한다. 다음 경우도 확인한다.
 
 - 긴 id 소스(그래프 행 없음): `found=false`.
-- `metadata.node_id`가 없는 id를 가리키는 소스(서버 사본이나 기존 행): `found=false`.
+- 읽을 수 있는 노드가 없는 문서 이름을 그대로 쓰면 `found=false`다.
+  여러 팩에서 이름이 겹쳐 원문 id를 쓰면 그 id로 노드를 찾는다(#1343).
 - `metadata.node_id`가 같은 팩의 다른 노드를 가리키는 소스는 `found=true`이고 그 노드의 글이 나온다.
 - 기존 그래프 행이 있는 긴 id: 원문을 돌려준다.
 

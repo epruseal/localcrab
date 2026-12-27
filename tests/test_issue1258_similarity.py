@@ -241,8 +241,7 @@ def _rank_score(env: _Env, node: str, **kw: Any) -> float:
     ({"pack": "b"}, {"packs": ("a", "b")}),                     # 찾는 팩이지만 후보의 팩이 아니다
     ({"space": "claim"}, {"spaces": ["evidence"]}),             # 의미 검색이 거르는 공간이다
     ({"stands_for": "someone-else"}, {}),                       # id는 같지만 다른 노드의 조각이다
-    ({"stands_for": ["far"]}, {}),                              # 메타데이터에는 어떤 JSON 값도 들어간다
-], ids=["private", "pack", "space", "node", "malformed"])
+], ids=["private", "pack", "space", "node"])
 def test_a_row_that_is_not_of_the_candidate_is_as_no_row(env, other, kw):
     """같은 id의 벡터가 그 후보의 것이 아니면 답은 그 행이 없을 때와 같다."""
     env.add(*NEAR)
@@ -257,13 +256,31 @@ def test_a_row_that_is_not_of_the_candidate_is_as_no_row(env, other, kw):
     assert _shape(env.ask(limit=8, **kw)) != _shape(without), "후보의 행이면 점수가 바뀐다"
 
 
+def test_non_text_target_keeps_the_distance_of_the_row(seeded):
+    """뒤늦게 읽은 벡터도 노드 id가 목록이면 원문 id를 쓴다."""
+    read = seeded.vec.distances_of
+
+    def old_rows(*args, **kw):
+        rows = read(*args, **kw)
+        for row in rows:
+            row["metadata"]["node_id"] = ["other"]
+        return rows
+
+    expected = seeded.ask()
+    assert seeded.reads == [(["far", "other"], ["a"])]
+    with patch.object(seeded.vec, "distances_of", old_rows):
+        assert _shape(seeded.ask()) == _shape(expected)
+
+
 @pytest.mark.parametrize("cosine", [0.95, 0.9])
 def test_a_hit_of_another_pack_is_not_the_similarity_of_the_candidate(env, cosine):
     """두 팩의 결과가 갈린다. 벡터가 없는 원문은 두 벡터의 가운데 점수를 쓴다."""
     env.add(*NEAR)
     env.add("far", "다른 팩의 글", cosine, pack="b", row="far-of-b", doc="")
     env.add("far", FAR[1], None)
-    results = {r.node_id: r for r in env.ask(limit=8, packs=("a", "b")).results}
+    rows = env.ask(limit=8, packs=("a", "b")).results
+    results = {r.node_id: r for r in rows}
+    assert len(rows) == len(results) == 3
     assert results["far"].metadata["pack_id"] == "a" and results["far-of-b"].metadata["pack_id"] == "b"
     rank = _rank_score(env, "far", packs=("a", "b"))
     assert results["far"].score == pytest.approx((rank + (NEAR[2] + cosine) / 2) / 2, abs=1e-3)
