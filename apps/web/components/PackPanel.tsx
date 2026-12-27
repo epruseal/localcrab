@@ -21,7 +21,7 @@ interface Props {
   packs: OcPack[]
   loading: boolean
   error: string | null
-  // Block visibility changes and queries while the old token is still active.
+  // Block visibility changes until the server accepts the current token.
   mutationsBlocked: boolean
   // v3.4 F-b: the active identity (same value RightPanel receives) -- a
   // token change clears per-row errors below, mirroring RightPanel's

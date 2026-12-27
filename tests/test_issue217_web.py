@@ -61,8 +61,8 @@ def test_token_edits_use_one_key_and_retry_after_failure():
     assert "else localStorage.removeItem(TOKEN_KEY)" in hook
     assert "setStorageNotice(null)" in hook
     assert "setActiveToken(tokenInput)" in hook
-    assert "userEditedRef.current = true" in hook
-    assert "if (storageNotice && userEditedRef.current) persist(tokenInput)" in hook
+    assert "onTokenInputChange: setTokenInput" in hook
+    assert "if (storageNotice) persist(tokenInput)" in hook
 
 
 def test_web_build_only_runs_for_web_pull_requests():

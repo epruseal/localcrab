@@ -13,7 +13,6 @@ export function useTokenSession() {
   const [storageNotice, setStorageNotice] = useState<string | null>(null)
 
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const userEditedRef = useRef(false)
 
   const persist = useCallback((value: string) => {
     try {
@@ -42,7 +41,7 @@ export function useTokenSession() {
     if (!hydrated) return
     if (tokenInput === activeToken) {
       // Retry a failed write or deletion when the user retypes the same value.
-      if (storageNotice && userEditedRef.current) persist(tokenInput)
+      if (storageNotice) persist(tokenInput)
       return
     }
     debounceTimer.current = setTimeout(() => {
@@ -62,9 +61,6 @@ export function useTokenSession() {
     activeToken,
     tokenPending,
     storageNotice,
-    onTokenInputChange: useCallback((value: string) => {
-      userEditedRef.current = true
-      setTokenInput(value)
-    }, []),
+    onTokenInputChange: setTokenInput,
   }
 }

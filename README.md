@@ -94,6 +94,7 @@ opencrab serve
 
 웹 대시보드에서는 그래프를 보고 질의하거나 내 팩의 공개 범위를 바꿀 수 있습니다.
 글은 CLI의 `opencrab ingest`, MCP의 `pack_ingest` 또는 REST의 `POST /api/ingest`로 적재합니다.
+REST 앱의 기본 등급 `free`는 원문 수에 상한이 있습니다(`OPENCRAB_TIER`).
 
 왼쪽에 사용자 토큰을 입력하면 브라우저가 `oc_user_token`에 저장합니다.
 대시보드를 열면 옛 키 `oc_api_key`는 읽지 않고 삭제를 시도합니다.
