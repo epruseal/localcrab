@@ -44,9 +44,6 @@ def test_hybrid_query_expands_graph_from_bm25_anchor_for_relation_intent() -> No
         available = False
 
     class FakeDocStore:
-        def get_node_docs(self, keys):
-            return {("claim", "rock-panel"): self.list_nodes(limit=50000)[0]}
-
         def list_nodes(self, limit: int = 100):
             assert limit >= 50000
             return [
@@ -158,6 +155,18 @@ def test_decomposed_query_matches_node_and_source(tmp_path):
         assert hybrid.query(normalize("NFD", word), pack_ids=["p"]).results == expected.results
     finally:
         docs.close()
+
+
+def test_only_the_jamo_of_the_question_are_joined():
+    """호환용 한자와 단위 기호는 NFC에서 다른 글자가 된다. 저장한 글과 같은 글자로 물은 질문을 바꾸지 않는다."""
+    from unicodedata import normalize
+
+    from opencrab.ontology.text_cues import join_jamo
+
+    kept = "\uf967動産 \u212b 10\u2126 cafe\u0301 ㄱㄴ \u119e"
+    assert normalize("NFC", kept) != kept and join_jamo(kept) == kept
+    assert join_jamo(normalize("NFD", "값과 구름다리") + " \uf967") == "값과 구름다리 \uf967"
+    assert join_jamo("가\u11a8") == "각"
 
 
 def test_decomposed_keyword_fallback(tmp_path):

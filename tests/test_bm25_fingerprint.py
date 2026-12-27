@@ -516,9 +516,6 @@ def test_398_legacy_build_reads_nodes_once_and_reports_unknown_total() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
-        def get_node_docs(self, keys):
-            return {(n["space"], n["node_id"]): n for n in nodes}
-
         def list_nodes(self, limit):
             self.calls += 1
             return nodes
@@ -689,9 +686,6 @@ def test_398_ready_legacy_hot_path_detects_change_via_fallback_marker() -> None:
     class LegacyStore:
         def __init__(self, nodes):
             self.nodes = nodes
-
-        def get_node_docs(self, keys):
-            return {(n["space"], n["node_id"]): n for n in self.nodes}
 
         def list_nodes(self, limit):
             return self.nodes
@@ -1021,9 +1015,6 @@ def test_422_search_restale_during_inflight_build_does_not_discard_candidate(
         def __init__(self, nodes: list[dict]) -> None:
             self.nodes = nodes
 
-        def get_node_docs(self, keys):
-            return {(n["space"], n["node_id"]): n for n in self.nodes}
-
         def list_nodes(self, limit: int) -> list[dict]:
             return self.nodes
 
@@ -1124,9 +1115,6 @@ def test_422_late_external_write_during_build_needs_one_more_cycle_then_converge
     class LegacyStore:
         def __init__(self, nodes: list[dict]) -> None:
             self.nodes = nodes
-
-        def get_node_docs(self, keys):
-            return {(n["space"], n["node_id"]): n for n in self.nodes}
 
         def list_nodes(self, limit: int) -> list[dict]:
             return self.nodes
@@ -1259,9 +1247,6 @@ def test_422_slow_build_with_hammering_search_converges_within_bounded_time() ->
     class LegacyStore:
         def __init__(self, nodes: list[dict]) -> None:
             self.nodes = nodes
-
-        def get_node_docs(self, keys):
-            return {(n["space"], n["node_id"]): n for n in self.nodes}
 
         def list_nodes(self, limit: int) -> list[dict]:
             return self.nodes

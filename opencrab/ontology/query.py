@@ -23,7 +23,6 @@ import os
 import re
 import threading
 import time
-import unicodedata
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -60,6 +59,7 @@ from opencrab.ontology.text_cues import (
     SURE_NAMES,
     WordCounts,
     WordHits,
+    join_jamo,
     query_terms,
     tokenize,
 )
@@ -778,23 +778,45 @@ def _held_ids(item: dict[str, Any]) -> set[str]:
     return {node_id for each in _held(item) if (node_id := each.get("node_id"))}
 
 
-def _fold_session_texts(items: list[dict[str, Any]], records: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    """Fold the bodies that took the place of records in the final window (#1321)."""
-    if not records and not any(_RECORD in item for item in items):
+def _fold_session_texts(items: list[dict[str, Any]], texts: dict[str, str]) -> list[dict[str, Any]]:
+    """Give one place to each text that took the place of a session record (#1321).
+
+    ``texts`` names the text of a record that another place already holds. The two join in the earlier
+    place, and the later one goes away. Then a place that shows the text of a record folds with the
+    places that have the same bodies.
+    """
+    if not texts and not any(_RECORD in item for item in items):
         return items
+    at = {node_id: i for i, item in enumerate(items) for node_id in _held_ids(item)}
+    places = list(items)
+    gone: set[int] = set()
+    for i, record in enumerate(items):
+        if (text_id := texts.get(record.get("node_id", ""))) is None:
+            continue
+        home = at[text_id]
+        held, first = places[home], min(i, home)
+        context = record.get("graph_context")
+        # A version of the session shows its own id only, so the place itself gets the record.
+        group = [
+            {**text, _RECORD: record, "graph_context": text.get("graph_context") or context}
+            if text.get("node_id") == text_id else text for text in (held, *held.get(_FOLDED_MEMBERS, ()))
+        ]
+        if not any(text.get(_RECORD) is record for text in group):
+            group[0] = {**held, _RECORD: record, "graph_context": held.get("graph_context") or context}
+        joined = {
+            **group[0], _FOLDED_MEMBERS: group[1:],
+            _FOLDED_VERSIONS: [*held.get(_FOLDED_VERSIONS, ()), record, *record.get(_FOLDED_VERSIONS, ())],
+        }
+        if i < home:
+            joined |= {key: value for key, value in record.items() if key in _PLACE_KEYS and key != _FOLDED_MEMBERS}
+            joined["graph_context"] = context or joined.get("graph_context")
+        places[first] = joined
+        gone.add(max(i, home))
+        at = {node_id: first if place == home else place for node_id, place in at.items()}
+    items = [item for place, item in enumerate(places) if place not in gone]
     out: list[dict[str, Any]] = []
     homes: dict[frozenset[str], int] = {}
     for item in items:
-        if records:
-            # The text can already be a member. Keep its record with it for the links.
-            group = [item, *item.get(_FOLDED_MEMBERS, ())]
-            versions = list(item.get(_FOLDED_VERSIONS, ()))
-            for i, text in enumerate(group):
-                if record := records.get(text.get("node_id", "")):
-                    versions.extend([record, *record.get(_FOLDED_VERSIONS, ())])
-                    context = text.get("graph_context") or record.get("graph_context")
-                    group[i] = {**text, _RECORD: record, "graph_context": context}
-            item = {**group[0], _FOLDED_MEMBERS: group[1:], _FOLDED_VERSIONS: versions}
         bodies = item.get(_FOLD_BODIES)
         if not bodies or _FOLD_METADATA_KEY in (item.get("metadata") or {}):
             out.append(item)
@@ -1739,7 +1761,7 @@ class HybridQuery:
         that a revision anchor reached carry ``arrivals``. A leg snapshot with
         another record line raises ``VersionEpochMismatchError`` for the whole call.
         """
-        question = unicodedata.normalize("NFC", question)
+        question = join_jamo(question)
         source_rows = _SourceRows(self._doc_store)
         # A locator is private proof of a source row inside the caller's full
         # readable scope AND the searched packs. An absent full scope leaves
@@ -2492,13 +2514,10 @@ class HybridQuery:
         """
         shown = found.items[:limit]
         taken = {node_id for item in shown for node_id in _held_ids(item)}
-        # Only a proven session can claim a text that another place already shows.
-        displayed = {
-            text["node_id"]: text.get(_FOLD_SESSION)
-            for item in shown if _FOLD_METADATA_KEY not in (item.get("metadata") or {})
-            for text in (item, *item.get(_FOLDED_MEMBERS, ())) if text.get(_FOLD_SESSION) and text.get(_FOLD_BODIES)
-        }
-        records: dict[str, dict[str, Any]] = {}
+        # The places that can take a record: a value that a caller wrote under the name of the fold stays.
+        open_ids = {
+            node_id for item in shown if _FOLD_METADATA_KEY not in (item.get("metadata") or {}) for node_id in _held_ids(item)}
+        texts: dict[str, str] = {}
 
         def stored(node_id: str, pack_id: str, node_type: str) -> tuple[dict[str, Any], str | None] | None:
             """The evidence node of this type in the pack, and the space of the text that a result shows for it.
@@ -2544,7 +2563,7 @@ class HybridQuery:
             bodies = frozenset((body,)) if isinstance(body, str) and body.strip() else None
             return {"node_id": text_id, "metadata": metadata, _FOLD_BODIES: bodies}
 
-        def with_text(item: dict[str, Any]) -> dict[str, Any] | None:
+        def with_text(item: dict[str, Any]) -> dict[str, Any]:
             record_id, pack_id = item.get("node_id"), scope_pack_id(item)
             parts = found.parts.get(record_id) if isinstance(record_id, str) else None
             if (
@@ -2559,7 +2578,10 @@ class HybridQuery:
             text = text_item(record_id, pack_id, versions)
             if text is None:
                 text_id = derive_text_id(record_id)
-                if width or not text_id or displayed.get(text_id) != (pack_id, record_id) or item.get(_FOLDED_MEMBERS):
+                if (
+                    width or text_id not in open_ids or item.get(_FOLDED_MEMBERS)
+                    or _FOLD_METADATA_KEY in (item.get("metadata") or {}) or not text_node(text_id, record_id, pack_id)
+                ):
                     return item
             elif _FOLD_METADATA_KEY in (text.get("metadata") or {}):
                 return item
@@ -2568,8 +2590,8 @@ class HybridQuery:
             if record_id in found.arrivals:
                 found.arrivals[text_id] = _join_arrivals(found.arrivals[record_id], found.arrivals.get(text_id, []))
             if text is None:
-                records[text_id] = item
-                return None
+                texts[record_id] = text_id
+                return item
             return {
                 **text,
                 **{key: value for key, value in item.items() if key in _PLACE_KEYS},
@@ -2578,14 +2600,14 @@ class HybridQuery:
                 _FOLDED_VERSIONS: [item, *(version for version in versions if version is not text)],
             }
 
-        out = [text for item in shown if (text := with_text(item)) is not None]
+        out = [with_text(item) for item in shown]
         if not width:
-            return _fold_session_texts(out, records)
+            return _fold_session_texts(out, texts)
         if rest := found.items[limit:width]:
             moved = {node_id for item in out for node_id in _held_ids(item)} - taken
             rest = [item for item in rest if moved.isdisjoint(_held_ids(item))]
             taken |= moved.union(*map(_held_ids, rest))
-            out += [text for item in rest if (text := with_text(item)) is not None]
+            out += [with_text(item) for item in rest]
         return out
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
@@ -2684,11 +2706,17 @@ class HybridQuery:
         return self._bm25.state
 
     def _current_bm25_hits(self, hits: list[dict[str, Any]], pack_ids: list[str]) -> list[dict[str, Any]]:
-        """Keep the memory index scores, but read the current owners and content once (#1027)."""
+        """Keep the memory index scores, but read the current owners and content once (#1027).
+
+        A store with ``list_nodes`` only (#398) cannot read them, so its hits stay as the index has them.
+        """
         keys = {(h["space"], h["node_id"]) for h in chain(hits, getattr(hits, "more", ()))}
-        if not keys:
+        read = getattr(self._doc_store, "get_node_docs", None)
+        if not keys or read is None:
+            for hit in chain(hits, getattr(hits, "more", ())):
+                hit["source"] = "bm25"
             return hits
-        rows = self._doc_store.get_node_docs(keys)
+        rows = read(keys)
         allowed = set(pack_ids)
 
         def current(batch: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -3329,7 +3357,7 @@ class HybridQuery:
         # Python would hide every match past the cap.
         try:
             rows = self._graph.search_nodes(
-                unicodedata.normalize("NFC", keyword), pack_ids=pack_ids, spaces=spaces, limit=limit,
+                join_jamo(keyword), pack_ids=pack_ids, spaces=spaces, limit=limit,
                 **({"version": version} if version is not None else {}),
             )
         except _ENDS_THE_QUERY:

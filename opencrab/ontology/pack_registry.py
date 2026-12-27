@@ -22,7 +22,6 @@ import json
 import logging
 import re
 import threading
-import unicodedata
 from bisect import bisect_left
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -31,6 +30,7 @@ from typing import Any
 
 from opencrab.ontology.text_cues import (
     can_follow,
+    join_jamo,
     question_words,
     without_particles,
     words_and_names,
@@ -491,7 +491,7 @@ def score_packs(question: str, packs: list[PackInfo]) -> list[tuple[PackInfo, fl
     The question without the particles of its Hangul words (``_known_words``, #1153) is one more reading.
     A pack that no reading finds can still match by a name of one letter (``_score_letters``, #1298).
     """
-    question = unicodedata.normalize("NFC", question or "")
+    question = join_jamo(question or "")
     known, spaced = _known_words(question, packs)
     asked = [question, known]
     joined = {part for token, name in words_and_names(question) if name for part in _ordered_whole_tokens(token)[-1:]}
