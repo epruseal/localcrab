@@ -114,6 +114,11 @@ def test_an_id_that_cannot_be_read_is_a_retry(one, monkeypatch, as_node):  # noq
     monkeypatch.setattr(pack, "_id_is_free", lambda *_: None)
     answer = ingest(one, nodes=[REFUSED["type"][0]], text_as_node=as_node, **SENT)
     assert answer["retryable"] is True and real(ID) == real(f"{ID}#text") == []
+    if as_node:  # 그 id는 비어 있고 파생 자리를 읽지 못한다.
+        monkeypatch.setattr(pack, "_id_is_free", lambda *_: True)
+        monkeypatch.setattr(pack, "_same_text_node", mock.Mock(side_effect=pack._TextUnreadableError(ID)))
+        answer = ingest(one, nodes=[REFUSED["type"][0]], **SENT)
+        assert answer["retryable"] is True and answer["node_errors"][1].endswith("could not be read; resend the request")
 
 
 def test_an_id_too_long_for_a_place_next_to_it(one):  # noqa: F811
@@ -123,6 +128,12 @@ def test_an_id_too_long_for_a_place_next_to_it(one):  # noqa: F811
     final(answer, "grammar_rejected")
     assert answer["node_errors"][1].endswith(NEEDED) and answer["text_ingested"] is False and nodes_of(one) == set()
     assert ingest(one, nodes=[{**LOG, "node_id": long_id}])["status"] == "ok"
+
+
+def test_the_longest_id_of_a_source_node(one):  # noqa: F811
+    long_id = "s" * SOURCE_NODE_ID_BUDGET
+    answer = ingest(one, nodes=[{**REFUSED["type"][0], "node_id": long_id}], text=TEXT, source_id=long_id, text_as_node=False)
+    assert answer["node_errors"][1].endswith(NEEDED) and one.docs.get_source(long_id) is None
 
 
 def test_a_source_that_makes_no_node_is_stored(one):  # noqa: F811
@@ -142,6 +153,60 @@ def test_the_text_leaves_the_derived_id_too(one, first):  # noqa: F811
     assert place.startswith(f"{ID}#text-") and stored(one, place)["text"] == TEXT
     answer = ingest(one, nodes=[LOG, second], **SENT)
     assert answer["status"] == "ok" and answer["evidence_node"] == place and nodes_of(one) == {ID, f"{ID}#text", place}
+
+
+def test_a_node_that_waits_for_a_resend_keeps_the_derived_id(one, monkeypatch):  # noqa: F811
+    second = {**LOG, "node_id": f"{ID}#text"}
+    real = one.builder.add_node
+
+    def fail_once(*args, **kw):
+        if kw.get("node_id") == second["node_id"]:
+            raise RuntimeError("down")
+        return real(*args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(one.builder, "add_node", fail_once)
+        answer = ingest(one, nodes=[LOG, second], **SENT)
+    assert answer["retryable"] is True and answer["evidence_node"].startswith(f"{ID}#text-")
+    assert ingest(one, nodes=[LOG, second], **SENT)["status"] == "ok" and stored(one, f"{ID}#text")["node_type"] == "LogEntry"
+
+
+@pytest.mark.parametrize("nodes", [[REFUSED["type"][0]], [LOG, {**LOG, "node_id": f"{ID}#text", "node_type": "NoSuchType"}]])
+def test_a_derived_id_of_another_pack_refuses_the_text(dep, nodes):  # noqa: F811
+    _foreign(dep, topic(f"{ID}#text"))
+    answer = ingest(dep, nodes=nodes, **SENT)
+    final(answer, "derived_id_conflict", "grammar_rejected")
+    assert (answer["text_ingested"], answer["evidence_node"]) == (False, None)
+    told = f"{ID}: identity is already attributed to a different pack"
+    if nodes[0] != LOG:  # 노드가 거부돼 id가 비어 있다. 다른 팩이 쓰는 id와 할 일을 알린다.
+        told += f" (derived id '{ID}#text'); " + NEEDED.partition("; ")[2]
+    assert answer["node_errors"][1] == told
+
+
+def test_the_same_text_without_the_node_stays_where_it_is(one):  # noqa: F811
+    wrong, right = REFUSED["type"]
+    ingest(one, nodes=[wrong], **SENT)
+    one.embedder.calls.clear()
+    for title in ("세션", "다른 제목"):
+        answer = ingest(one, **{**SENT, "title": title})
+        assert (answer["status"], answer["evidence_node"]) == ("ok", f"{ID}#text") and nodes_of(one) == {f"{ID}#text"}
+    assert not any(held for _texts, held in one.embedder.calls)
+    assert ingest(one, nodes=[right], **SENT)["status"] == "ok" and nodes_of(one) == {ID, f"{ID}#text"}
+
+
+def test_a_fork_keeps_the_source_of_the_text(one):  # noqa: F811
+    """거부된 노드는 팩에 없으므로 포크의 id 매핑에도 없다."""
+    ingest(one, nodes=[REFUSED["type"][0]], **SENT)
+    ingest(one, nodes=[{**LOG, "node_id": "x", "node_type": "LogEntry", "properties": {"source_id": ID}}])
+    made = one.mcp("pack_fork", pack_id=PACK)
+    assert made["status"] == "ok", made
+    copies = {row["props"]["id"]: row["props"] for row in one.graph.export_nodes_scoped([made["pack_id"]], 100)}
+    [text_id] = [key for key in copies if "#text" in key]
+    salt = text_id.removeprefix(f"{ID}#text")
+    assert copies[text_id]["source_id"] == f"{ID}{salt}" and copies[f"x{salt}"]["source_id"] == ID
+    right = {**LOG, "node_id": f"{ID}{salt}"}
+    answer = one.mcp("pack_ingest", pack_id=made["pack_id"], nodes=[right], **{**SENT, "source_id": f"{ID}{salt}"})
+    assert answer["status"] == "ok" and answer["evidence_node"] == text_id
 
 
 def test_no_place_is_left_for_the_text(one):  # noqa: F811

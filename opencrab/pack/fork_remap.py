@@ -290,6 +290,17 @@ def _remap_reference_keys(
     return new_props
 
 
+def remap_text_source(old_id: str, new_id: str, props: dict[str, Any]) -> None:
+    """파생 id의 본문이 가리키는 출처를 사본의 id로 바꾼다(#1184).
+
+    출처의 노드는 팩에 없을 수 있다. 문법이 거부한 노드의 본문이 그렇다. 그때는 매핑에 그 id가 없다. 이름이
+    우연히 같은 노드는 ``source_id``가 다르므로 그대로 둔다.
+    """
+    source = text_id_source(old_id)
+    if source is not None and props.get("source_id") == source:
+        props["source_id"] = text_id_source(new_id)
+
+
 def remap_props(
     props: Mapping[str, Any],
     mapping: Mapping[str, str],
