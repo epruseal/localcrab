@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from tests._search_faults_s0 import REPO_ROOT, failed_checks, prepare_s0
+from tests._search_faults_s0 import REPO_ROOT, failure, prepare_s0
 from tests._search_memory_guard import skip_if_memory_was_low
 
 
@@ -45,8 +45,7 @@ def test_signal_injection_does_not_depend_on_runner_speed(tmp_path, ro_delay, bu
          "--out", str(report_path), "--scenarios", scenarios],
         cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=1500, preexec_fn=before))
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["verdict"] == "COMPLETE", (report.get("reasons"), failed_checks(report),
-                                             ran.stdout[-3000:], ran.stderr[-3000:])
+    assert report["verdict"] == "COMPLETE", failure(report, ran)
     values = {s["id"]: s["value"] for s in report["scenarios"]}
     assert set(values) == set(scenarios.split(","))
     assert all(v != "not_injected" for v in values.values()), values
