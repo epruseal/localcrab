@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from opencrab.ontology import pack_registry
 from opencrab.ontology.pack_registry import (
     _STOPWORDS,
     PackInfo,
@@ -607,6 +608,9 @@ def test_a_name_finds_its_pack_in_each_way_to_write_it(question, pack_id, score)
     ("이야기정원", "이야기, 정원", False),  # 문장부호는 빈칸이 아니다.
     ("별자리이야기", "별 자리\n이야기와 책", True), ("별자리이야기", "별자리 이야기책", False),
     ("서울시청", "서울시 청소년 시설", False), ("서울시청", "서울시청소년", False), ("서울시청", "서울시청에서는", True),
+    ("서울시청", "서울시청까지만", True), ("서울시청", "서울시청이다", False), ("하늘길", "하늘 길", True),
+    ("zx90", "ZX 90\uff32", False), ("하늘길법", "하늘 길법\u1100", False), ("하늘길법", "하늘 길법\u6f22", False),
+    ("하늘길법", "하늘 길법, 하늘 길법책, 하늘길 법", True), ("하늘길법", "하늘 길법책, 하늘 길법", True),
     ("zx90", "ZX90R", False), ("90r", "ZX90R", False), ("zx90r", "ZX 90 R", True), ("zx90", "zx90의 규격", True),
     ("k2관세", "K2 관세의 세율", True), ("관세2024", "관세 20245", False),
 ])
@@ -629,8 +633,37 @@ def test_a_stem_that_a_title_holds_without_its_spaces_does_not_lower_another_pac
     assert _found("서울시청에서 발급을", packs) == [("a", 8.0), ("b", 8.0), ("c", 4.5)]
 
 
-def test_a_word_in_the_title_and_the_description_counts_once_without_spaces() -> None:
-    assert score_pack("별자리이야기", PackInfo(pack_id="p", title="별자리 이야기", description="별자리 이야기")) == (4.5, ["별자리이야기"])
+@pytest.mark.parametrize(("pack", "score"), [
+    ({"title": "별자리 이야기", "description": "별자리 이야기"}, 4.5), ({"title": "별자리 이야기", "description": "별자리이야기"}, 4.5),
+    ({"title": "별자리 이야기", "tags": ["별자리이야기"]}, 4.5), ({"description": "별자리 이야기", "tags": ["별자리이야기"]}, 4.0),
+    ({"title": "별자리이야기 모음", "description": "별자리이야기 모음"}, 8.0),
+])
+def test_a_word_without_its_spaces_counts_once_and_never_below_its_best_place(pack, score) -> None:
+    assert score_pack("별자리이야기", PackInfo(pack_id="p", **pack)) == (score, ["별자리이야기"])
+
+
+@pytest.mark.parametrize("word", ["제3조", "K2관세", "실험7호"])
+def test_a_word_of_letters_and_digits_as_it_is_written_is_before_the_same_word_with_spaces(word) -> None:
+    spaced = re.sub(r"(?<=\D)(?=\d)|(?<=\d)(?=\D)", " ", word)
+    packs = [PackInfo(pack_id="a", title=f"{spaced} 안내"), PackInfo(pack_id="b", title=f"{word} 안내", tags=[word]),
+             PackInfo(pack_id="c", description=f"{spaced} 안내"), PackInfo(pack_id="d", description=f"{word} 안내")]
+    assert _found(word, packs) == [("b", 5.0), ("a", 4.5), ("d", 3.0), ("c", 2.5)]
+
+
+def test_the_reading_without_spaces_does_not_take_another_reading_away() -> None:
+    """새 해석이 팩의 제목을 다 담아도, 앞서 하던 대로 영문 이름의 조사를 뗀 해석이 남는다."""
+    packs = [PackInfo(pack_id="a", title="UX3는 \uff21고래사과"), PackInfo(pack_id="b", title="UX3", description="주제")]
+    assert _found("UX3는 \uff21고래사과에서 주제", packs) == [("a", 60.0), ("b", 58.0)]
+
+
+def test_a_word_that_a_pack_does_not_hold_costs_no_check(monkeypatch) -> None:
+    """낱말마다 정규식을 만들던 판은 긴 물음에서 팩 수와 낱말 수의 곱만큼 만들어 수십 초가 걸렸다."""
+    made: list[str] = []
+    monkeypatch.setattr(pack_registry, "can_follow", lambda word, _ending: made.append(word))
+    packs = [PackInfo(pack_id=f"p{i}", title="달빛", description="dream7x 이야기") for i in range(6)]
+    question = " ".join(f"dream{i}" for i in range(600))
+    assert score_packs(question, packs) == []
+    assert set(made) == {"dream7"} and len(made) == len(packs)
 
 
 def test_a_one_letter_name_counts_only_where_no_longer_word_matches() -> None:
@@ -643,7 +676,11 @@ def test_a_one_letter_name_counts_only_where_no_longer_word_matches() -> None:
     many = "가나다라마바사아자차카타파하"
     words = " ".join(set(many) - {"가"})  # "가"는 조사라 세지 않는다.
     assert _found(words, [PackInfo(pack_id="p", title="x " + words)]) == [("p", 0.9)]
-    assert _found("흙", [PackInfo(pack_id="흙-기록", id_is_title=True)]) == [("흙-기록", 0.1)]
+    assert _found("흙", [PackInfo(pack_id="흙_기록", id_is_title=True)]) == [("흙_기록", 0.1)]
+    assert _found("C 배우기", [PackInfo(pack_id="lang", title="C 입문")]) == [("lang", 0.1)]
+    stories = [PackInfo(pack_id="fables", title="Aesop's fables"), PackInfo(pack_id="war", title="World War I"),
+               PackInfo(pack_id="wide", title="\uff21s")]
+    assert _found("what's new, I ask, s", stories) == []  # 아포스트로피 옆, 대명사와 다른 글자에 붙은 글자는 이름이 아니다.
 
 
 def test_a_title_that_led_for_its_own_words_still_leads() -> None:
@@ -657,4 +694,29 @@ def test_a_title_that_led_for_its_own_words_still_leads() -> None:
         for pack in packs:
             for word in re.findall(r"\w{4,}", pack.title):
                 assert word in re.findall(r"\w+", score_packs(word, packs)[0][0].title)
+
+
+def test_no_pack_scores_lower_than_without_the_joined_words(monkeypatch) -> None:
+    """이 기능을 끈 판과 견준다. 점수가 내려가는 팩이 없고, 물음의 낱말을 똑같이 적은 제목이 1위이면 그 팩이 1위로 남는다."""
+    parts = "하늘 길 별자리 이야기 관제 절차 정원 농장 사과 3 조 K2 UX3 7 호 \uff21 \u6f22 AI".split()
+    ends, rng = ["", "는", "에서", "에서만", "와", "을", " 안내"], random.Random(1298)
+
+    def text(most: int) -> str:
+        return "".join(rng.choice(["", " ", ", "]) + rng.choice(parts) + rng.choice(ends[:2] + [""] * 3)
+                       for _ in range(rng.randrange(0, most))).strip(" ,")
+
+    kept = 0
+    for _round in range(60):
+        packs = [PackInfo(pack_id=f"p{i}", title=text(5), description=text(8), tags=[rng.choice(parts).lower()]) for i in range(8)]
+        for question in {(rng.choice(packs).title or "농장") + rng.choice(ends) for _ in range(12)}:
+            question = question.replace(" ", rng.choice(["", " "]))
+            now = {pack.pack_id: score for pack, score, _words in score_packs(question, packs)}
+            with monkeypatch.context() as off:
+                off.setattr(pack_registry, "_joined_words", lambda _words, _text: set())
+                before = score_packs(question, packs)
+            assert all(now[pack.pack_id] >= score for pack, score, _words in before)
+            if len(question.split()) == 1 and before and question.lower() in re.findall(r"\w+", before[0][0].title.lower()):
+                assert now[before[0][0].pack_id] == max(now.values())
+                kept += 1
+    assert kept > 20
 

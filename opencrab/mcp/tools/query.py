@@ -524,7 +524,7 @@ def ontology_query(
             "results": result_dicts,
         }
         # 질의의 경고는 spaces 필터 밖의 것(BM25 커버리지, 지연)도 싣는다. 내용에 맞는 이름은
-        # `warnings`이고, 기존 소비자를 위해 옛 키도 같은 목록으로 남긴다(#667).
+        # `warnings`이고, 기존 소비자를 위해 질의의 경고는 옛 키에도 남긴다(#667).
         if warnings := [*outcome.warnings, *result_caps.window_warnings(offset, limit)]:
             response["spaces_filter_warnings"] = warnings
             response["warnings"] = list(warnings)

@@ -119,6 +119,12 @@ def stacked_forms(stem: str) -> set[str]:
     return {stem + first + second for first, after in _STACKS.items() if _fits(stem, first) for second in after}
 
 
+def can_follow(stem: str, ending: str) -> bool:
+    """Tell if ``ending`` makes a form of ``stem``: nothing, one particle, or two."""
+    return not ending or (ending in PARTICLES and _fits(stem, ending)) or any(
+        ending.startswith(first) and ending[len(first):] in after and _fits(stem, first) for first, after in _STACKS.items())
+
+
 class Word(NamedTuple):
     """A word of a question for the source keyword search (#1063).
 

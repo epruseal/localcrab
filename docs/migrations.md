@@ -707,7 +707,7 @@ opencrab status
 - 공간을 지정한 질의의 `warnings`에 백필을 기다리라는 두 줄이 없다(#1191). 원문을 적재할 때 공간을 적지 않으면 `evidence`로 저장한다. 공간이 없는 행은 전처럼 공간을 지정한 질의에 나오지 않는다. 공간 이름이 틀렸다는 줄은 그대로다.
 - `pack_fork`의 `unverified_refs`가 세는 것이 바뀌었다(#1171). 복사한 노드와 엣지의 속성에 남은 원본의 옛 id만 센다. 도구가 적은 `source`, 팩 밖의 참조와 섞인 글은 세지 않고, `parent_id`처럼 다른 이름의 속성과 목록이나 객체의 안은 센다. 속성 이름마다의 수인 `unverified_refs_by_property`가 더 있다. 거부의 오류에는 빠지는 것의 앞 셋과 까닭이 붙는다.
 - 포크한 팩의 앵커 노드에 `forked_from`이 없다(#1171). 이미 저장된 것도 읽기 응답에서 빠진다. 소유자는 `content_pack_list`, `GET /api/packs`와 `packs list`의 `forked_from`을 읽는다. 저장된 행과 색인은 고치지 않으므로 할 일이 없다. 사본에 원본의 이름이 남을 수 있는 자리는 [계약 문서](pack-contract-layer.md#포크가-남기는-것-1171)에 있다.
-- `canonical`이 `metadata`와 되풀이하는 값과, `warnings`와 같은 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
+- `canonical`이 `metadata`와 되풀이하는 값과, `warnings`에 이미 있는 줄의 목록인 `spaces_filter_warnings`는 남겨 두었다. 다음 주 버전에서 정한다.
 
 ### 팩을 다시 적재하면 바뀌는 것
 

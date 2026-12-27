@@ -1361,6 +1361,10 @@ _QUERY_DEFAULT_LIMIT = 10
     ),
     argument_details={
         "min_nodes": "Only return packs with at least this many nodes, when node counts are known (default 0 -- see node_count_known in the response).",
+        "limit": (
+            "Maximum packs to return, 0 or more. Defaults to 10 when `query` is given, unlimited otherwise. "
+            "A negative value is an error (#1299)."
+        ),
     },
     order=9,
     access=AccessTier.READ,
