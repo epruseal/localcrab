@@ -244,6 +244,15 @@ def _node_leg_skipped(source_id: str, rows: list[dict[str, Any]] | None) -> bool
     return len(source_id) > SOURCE_NODE_ID_BUDGET and rows == []
 
 
+def source_node_fields(
+    record: Mapping[str, Any], pack_id: str, space: str, node_type: str, properties: Mapping[str, Any],
+) -> set[str]:
+    """Return only the fields that this source supplies to its mirror."""
+    if (space, node_type) != (_SOURCE_NODE_SPACE, _SOURCE_NODE_TYPE) or properties.get("text") != record["text"]:
+        return set()
+    return set(_source_node_props(record["text"], record["metadata"], pack_id))
+
+
 def _source_node_props(text: str, meta: Mapping[str, Any], pack_id: str) -> dict[str, Any]:
     """The properties of the ``TextUnit`` node that mirrors a source.
 
