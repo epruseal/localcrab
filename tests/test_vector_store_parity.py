@@ -8,6 +8,8 @@ equivalence test. Uses tmp_path only (no real data) and a deterministic MockEF
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 from _vec_helpers import MockEF, build_vector_store
 
@@ -162,6 +164,71 @@ class TestVectorStoreContract:
         _load(store)
         hits = store.query("anything", n_results=10, where={"pack_id": "DOES_NOT_EXIST"})
         assert hits == []
+
+    def test_where_selects_the_same_rows(self, store):
+        """두 저장소에서 빈 소유자와 중복 조건을 같은 기준으로 판정한다."""
+        _load(store)
+        store.upsert_texts(texts=["untagged"], ids=["free"])
+        cases = [
+            ({}, {"free", "n1", "n2", "n3", "n4", "n5", "n6"}),
+            ({"pack_id": ""}, {"free"}),
+            ({"space": "s2"}, {"n3", "n5"}),
+            ({"$and": [{"space": "s2"}]}, {"n3", "n5"}),
+            ({"pack_id": {"$in": ["", "B", "B"]}}, {"free", "n3", "n4"}),
+            ({"pack_id": {"$in": []}}, set()),
+            ({"space": {"$in": []}}, set()),
+            ({"$and": [{"pack_id": "B"}, {"space": {"$in": ["s1", "s3"]}}]}, {"n4"}),
+            ({"$and": [{"pack_id": {"$in": ["A", "B"]}}, {"pack_id": "B"}]}, {"n3", "n4"}),
+            ({"$and": [{"pack_id": "B"}, {"pack_id": {"$in": []}}]}, set()),
+        ]
+        for where, expected in cases:
+            hits = store.query("fruit", where=where)
+            assert sorted(hit["id"] for hit in hits) == sorted(expected), where
+
+    def test_invalid_where_fails_before_embedding(self, store, monkeypatch):
+        """빈 소유자가 있어도 잘못된 조건은 임베딩 전에 거부한다."""
+        store.upsert_texts(texts=["untagged"], ids=["free"])
+        embed = Mock(wraps=store._embed)
+        monkeypatch.setattr(store, "_embed", embed)
+        invalid = [
+            {"pack_id": {op: "A"}}
+            for op in ("$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$regex")
+        ] + [
+            {"pack_id": {"$ne": None}},
+            {"pack_id": {"$nin": ["A"]}},
+            {"pack_id": {"$nin": [None]}},
+            {"pack_id": {"$gt": 1}},
+            {"pack_id": {"$in": "AB"}},
+            {"pack_id": {"$in": None}},
+            {"pack_id": {"$in": ("A",)}},
+            {"pack_id": {"$in": ["A"], "$ne": "B"}},
+            {"pack_id": {"$in": ["A", None]}},
+            {"pack_id": None},
+            {"space": {"$in": [1]}},
+            {"space": False},
+            {"space": 1},
+            {"space": ["s1"]},
+            {"space": {}},
+            {"$or": [{"space": "s1"}]},
+            {"$unknown": "x"},
+            {"$and": []},
+            {"$and": {"space": "s1"}},
+            {"$and": [{"space": "s1"}, None]},
+            {"$and": [{}]},
+            {"$and": [{"$and": [{"space": "s1"}]}]},
+            {"$and": [{"pack_id": {"$in": []}}, {"space": None}]},
+            {"$and": [{"pack_id": "A"}], "space": "s1"},
+            {"pack_id": "A", "space": "s1"},
+            {"": "A"},
+            {1: "A"},
+            [],
+        ]
+        for where in invalid:
+            with pytest.raises(ValueError):
+                store.query("fruit", where=where)
+        with pytest.raises(ValueError):
+            store.query("fruit", n_results=0, where={"pack_id": None})
+        embed.assert_not_called()
 
     def test_distance_to_score_range(self, store):
         _load(store)

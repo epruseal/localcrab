@@ -619,18 +619,34 @@ def test_a_common_space_keeps_the_knn_of_the_pack(world, monkeypatch):
     assert first and not any(first)
 
 
+def test_space_filter_keeps_all_pack_tests_and_space_codes():
+    """공간 배열은 요청한 공간과 직접 읽어야 하는 행을 남긴다. 팩 조건은 모두 적용한다."""
+    where = {"$and": [
+        {"pack_id": {"$in": ["A", "B"]}},
+        {"space": {"$in": ["claim", "evidence"]}},
+        {"pack_id": {"$in": ["B", "C"]}},
+    ]}
+    by_space = vs._space_filter(where, None)
+    assert by_space is not None
+    assert set(by_space.codes) == {vs._SPACE_READ, vs._SPACE_CODES["claim"], vs._SPACE_CODES["evidence"]}
+    assert [p for p in ("A", "B", "C") if by_space.pack({"pack_id": p})] == ["B"]
+
+
 def test_a_filter_that_the_array_cannot_decide(world, monkeypatch):
-    """다른 칸을 보는 조건과 글자가 아닌 공간은 배열이 가리지 않는다."""
+    """다른 필드가 있거나 공간 조건이 여럿이면 배열로 판정하지 않는다."""
     scope = {"pack_id": {"$in": MANY}}
     assert vs._space_filter({"$and": [scope, {"space": "claim"}]}, None).codes
     for where in (None, scope, {"$and": [scope, {"title": "x"}, {"space": "claim"}]},
-                  {"$and": [scope, {"space": {"$ne": "claim"}}]}, {"$and": [scope, {"space": {"$in": [1]}}]},
-                  {"$or": [scope, {"space": "claim"}]}, {"$and": [{"space": "claim"}, {"space": "policy"}]}):
+                  {"$and": [{"space": "claim"}, {"space": "policy"}]}):
         assert vs._space_filter(where, None) is None
+    for where in ({"$and": [scope, {"space": {"$ne": "claim"}}]},
+                  {"$and": [scope, {"space": {"$in": [1]}}]}, {"$or": [scope, {"space": "claim"}]}):
+        with pytest.raises(ValueError):
+            vs._space_filter(where, None)
     world.warm()
     # 팩의 조건이 둘이면 둘 다 맞아야 한다.
     def ask(packs):
-        return world.vec.query("q", 10, {"$and": [{"pack_id": {"$in": packs}}, {"pack_id": {"$ne": "big"}},
+        return world.vec.query("q", 10, {"$and": [{"pack_id": {"$in": packs}}, {"pack_id": {"$in": MANY[1:]}},
                                                   {"space": {"$in": ["claim"]}}]})
 
     for packs in (MANY, FEW):
