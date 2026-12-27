@@ -153,6 +153,19 @@ def test_a_text_that_the_user_put_beside_a_copy(dep):  # noqa: F811
     assert copy in nodes and copy.startswith("open:doc:")
 
 
+def test_the_source_of_such_a_text_counts_too(dep):  # noqa: F811
+    """출처의 노드가 팩에 없다. 그 이름을 사본의 다른 글이 받으면 이 글이 그것을 가리킨다."""
+    _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, text=TEXT)
+    _sent(dep, "pack_fork", pack_id=SOURCE, new_pack_id="middle", title="하나")
+    [copy] = _rows(dep, "middle")[0]
+    absent = copy.replace("middle", "open")
+    _sent(dep, "pack_ingest", pack_id="middle", nodes=[
+        {"space": "evidence", "node_type": "TextUnit", "node_id": f"{absent}#text",
+         "properties": {"text": "둘째", "source_id": absent}}])
+    assert _fork(dep, "middle", "open")["error"].endswith("choose a different new_pack_id")
+    _sent(dep, "pack_fork", pack_id="middle", new_pack_id="open2")
+
+
 def test_a_node_of_another_type_keeps_its_id(dep):  # noqa: F811
     mine = f"{SOURCE}:doc:{SALT}"
     _sent(dep, "pack_create", pack_id=SOURCE, title=TITLE, nodes=[
