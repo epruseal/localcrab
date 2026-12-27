@@ -32,6 +32,7 @@ from typing import Any
 from opencrab.common.provenance import text_properties
 from opencrab.observability.search_trace import observed
 from opencrab.ontology.bm25 import bm25_score, name_slots, query_idf
+from opencrab.ontology.code_spell import as_asked
 from opencrab.ontology.text_cues import HANGUL_RE, WordCounts
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
 from opencrab.ontology.text_cues import query_terms as _query_terms
@@ -152,12 +153,13 @@ def _cross_scores(query: str, texts: Mapping[str, str], counts: WordCounts) -> d
     word, and a word counts once whatever number of its pieces the text has. ``counts`` comes
     from that search. A word that no node has gets the largest weight: a source can have it.
     Without counts each word has the same weight. The mean length is that of ``texts``.
+    A text with a code in another form reads as if it had the form of the question (#1332).
     """
     terms, forms = _query_terms(query)
     if not terms:
         return dict.fromkeys(texts, 0.0)
     documents, df = counts
-    words = {key: _tokenize(text[:_CROSS_CHARS]) for key, text in texts.items()}
+    words = {key: _tokenize(as_asked(query, text[:_CROSS_CHARS])) for key, text in texts.items()}
     idf = query_idf(documents, {term: df.get(term, 0) for term in terms}, forms, set().union(*words.values()))
     mean = sum(map(len, words.values())) / max(len(words), 1)
     slots = name_slots(forms)

@@ -22,6 +22,7 @@ from collections.abc import Callable, Container, Iterable, Mapping, Set
 from typing import Any
 
 from opencrab.common.provenance import without_object
+from opencrab.ontology.code_spell import as_asked, codes, split_names
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import (
     HANGUL_RE,
@@ -31,7 +32,8 @@ from opencrab.ontology.text_cues import (
     Form,
     WordCounts,
     WordHits,
-    names_before_endings,
+    code_phrases,
+    names_before_words,
     question_names,
     question_words,
     sure_names,
@@ -102,7 +104,7 @@ def _said_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) ->
     The fragments of a word say nothing here, because a similar word has them too. The word of a name
     and an ending ("KT4417용") says the name, and so do its forms (#1379).
     """
-    ended = names_before_endings(question.lower())
+    ended = names_before_words(question.lower())
     whole = {term: ended[token] for token, stems in question_words(question.lower()) if token in ended for term in (token, *stems)}
     said: dict[str, list[str]] = {name: [] for name in question_names(question)}
     for term, count in df.items():
@@ -239,6 +241,47 @@ def bm25_score(
     return add_up(parts, slots or {})
 
 
+# #1332: a code that more documents of the scope write in another form is left as it is, because the search reads each of them again.
+MOST_RESPELLED = 300
+
+
+class Respelled:
+    """The documents that write a code of the question in another form, read in the form of the question (#1332).
+
+    ``add`` takes the terms of a document and its text. ``df`` is then the number of documents that each term
+    gets in addition. It also counts the sure names that the question splits ("kt4417" for "KT-4417").
+    """
+
+    def __init__(self, question: str, q_terms: Iterable[str]) -> None:
+        self._question, self._q_terms, self._names = question, frozenset(q_terms), split_names(question)
+        self.df: Counter[str] = Counter()
+        self.terms: dict[Any, tuple[Counter[str], Counter[str]]] = {}
+        self._said: dict[Any, set[str]] = {}
+
+    def add(self, key: Any, terms: list[str], text: str, stored: Callable[[str], str] = str) -> None:
+        own, read = Counter(terms), Counter(map(stored, _tokenize(as_asked(self._question, text))))
+        names = {code.name for code in codes(self._question) if code.name in self._names and code.pattern.search(text)}
+        self.df.update((read.keys() & self._q_terms) - own.keys())
+        self.df.update(names)
+        self.terms[key], self._said[key] = (own, read), names
+
+    def held(self, key: Any) -> set[str]:
+        """Each term that the document has in one of the two readings, and its split names."""
+        return self._said[key].union(*self.terms[key])
+
+    def score(self, key: Any, q_tokens: list[str], idf: dict[str, float], avgdl: float, slots: Slots) -> float:
+        """The better score of the two readings, so another form never costs a document its place."""
+        return max(bm25_score(q_tokens, tf, idf, tf.total(), avgdl, slots) for tf in self.terms[key])
+
+
+def says_phrase(tokens: list[str], counts: Mapping[str, int], phrases: Mapping[str, Set[tuple[str, ...]]]) -> bool:
+    """Whether ``tokens`` have one of ``phrases`` (``code_phrases``). ``counts`` are their counts."""
+    ends = phrases.keys() & counts.keys()
+    return bool(ends) and any(
+        token in ends and any(tuple(tokens[max(0, at - len(before)):at]) == before for before in phrases[token])
+        for at, token in enumerate(tokens))
+
+
 def _flatten_property_text(value: Any, tails: list[str], depth: int = 0) -> list[str]:
     """Return the original parts and collect the tails of long strings."""
     if value is None or depth > 2:
@@ -322,6 +365,7 @@ class BM25Index:
         # Build-time fingerprint of the source doc set; consumers compare it
         # against the live store fingerprint to decide whether to rebuild.
         self._fingerprint: tuple[int, str] = (0, "")
+        self._max_text_chars: int | None = None
 
     # ------------------------------------------------------------------
     # Build
@@ -359,6 +403,7 @@ class BM25Index:
         """
         idx = cls()
         idx._docs = nodes
+        idx._max_text_chars = max_text_chars
         # #506: one str object per distinct token. A per-document tokenize()
         # result holds a fresh str for every occurrence, which made the token
         # lists most of the index's memory. Sharing leaves scores unchanged.
@@ -468,6 +513,9 @@ class BM25Index:
         total_len = 0
         df: Counter[str] = Counter()
         candidates: list[tuple[int, dict[str, int], int]] = []
+        phrases = code_phrases(query)
+        written: list[int] = []  # The documents with another form of a code, also those that the filters below drop.
+        dropped: set[int] = set()
 
         # #411: walk only the documents of the requested packs. The bucket is
         # a build-time snapshot, so each candidate's pack is re-checked with
@@ -487,20 +535,34 @@ class BM25Index:
                 counts = Counter(toks)
                 tf = {term: counts[term] for term in q_set if term in counts}
                 df.update(tf.keys())
+                if phrases and says_phrase(toks, counts, phrases):
+                    written.append(i)
                 # Space filter
-                if tf and not (spaces and doc.get("space") not in spaces):
-                    if exclude_prefix is not None and str(doc.get("node_id") or "").startswith(exclude_prefix):
-                        continue
+                if (spaces and doc.get("space") not in spaces) or (
+                        exclude_prefix is not None and str(doc.get("node_id") or "").startswith(exclude_prefix)):
+                    dropped.add(i)
+                elif tf:
                     candidates.append((i, tf, len(toks)))
 
         if not n_docs:
             return [], {}, (0, {}), frozenset()
         avgdl = total_len / n_docs
+        respelled = Respelled(query, q_set)
+        if len(written) <= MOST_RESPELLED:
+            for i in written:
+                respelled.add(i, self._tokens[i], _node_text(self._docs[i])[:self._max_text_chars])
+        df.update(respelled.df)
         idf = query_idf(n_docs, df, forms)
         slots = name_slots(forms)
         scores: list[tuple[int, float]] = []
+        candidates = [each for each in candidates if each[0] not in respelled.terms]
+        for i in respelled.terms.keys() - dropped:
+            candidates.append((i, dict.fromkeys(respelled.held(i), 1), 0))
         for i, tf, dl in candidates:
-            score = bm25_score(q_tokens, tf, idf, dl, avgdl, slots)
+            if i in respelled.terms:
+                score = respelled.score(i, q_tokens, idf, avgdl, slots)
+            else:
+                score = bm25_score(q_tokens, tf, idf, dl, avgdl, slots)
             if score > 0:
                 scores.append((i, score))
 

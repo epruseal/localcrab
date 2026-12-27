@@ -19,6 +19,7 @@ transaction: every statement of one search must see one snapshot.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -33,13 +34,16 @@ from typing import Any
 import numpy as np
 
 from opencrab.ontology.article_refs import index_words
+from opencrab.ontology.code_spell import Code, codes, split_names
 from opencrab.ontology.text_cues import (
     OTHER_WEIGHT,
     RARE_NAME_DOCS,
     Word,
     can_follow,
+    code_ends,
     is_name,
     names_before_endings,
+    names_before_words,
     question_words,
     stacked_forms,
     sure_names,
@@ -394,7 +398,7 @@ def phrases(query: str) -> list[Word]:
 
     Then come the names that are no word of their own: the sure ones (#1335) and the ones before an ending
     (#1379). In "KT4417급" and "250kg이면" the end is no particle, so the word has no reading that a document
-    has. The word stays, because "MP3플레이어" and "A4면" can be the written word.
+    has. The word stays, because "MP3플레이어" and "A4면" can be the written word. "KT-4417급" gives the number (#1332).
 
     Last come the articles and annexes that are no word of their own (#1369): "제38조" for "제38조제1항" and the
     phrase "별표 13" for "별표 13의". They count apart from the written word. As one word with it, the article and
@@ -404,8 +408,9 @@ def phrases(query: str) -> list[Word]:
     """
     words = question_words(query or "")
     own = {name.lower() for word in words if (name := _own_name(word))}
-    ended = {name.lower() for name in names_before_endings(query or "").values()}
-    added = [Word(name, (name,)) for name in sorted((sure_names(query or "") | ended) - own)]
+    ended = {name.lower() for name in names_before_words(query or "").values()}
+    one_word = sure_names(query or "") - split_names(query or "")
+    added = [Word(name, (name,)) for name in sorted((one_word | ended) - own)]
     for each in index_words(query or ""):
         if any(each in (word.token, *word.stems) for word in words):
             continue
@@ -823,6 +828,29 @@ class _Forms:
         where, counts = self._add_up([np.repeat(where, counts.astype(np.int64)), *others])
         return where, counts, len(where)
 
+    def code_rows(self, code: Code, forms: list[tuple[str, ...]]) -> list[tuple[tuple[str, ...], np.ndarray]]:
+        """The rows in scope of each occurrence of ``code`` in ``forms``, where a particle or an ending can follow (#1332).
+
+        A phrase with a word that the index does not have costs a search and finds nothing.
+        """
+        found = [(*before, end) for *before, last in forms for end in code_ends(last)]
+        if self._listed:
+            known = {word for word, in self._execute(
+                f"SELECT value FROM json_each(?) WHERE EXISTS (SELECT 1 FROM temp.{WORD_LIST} WHERE term = value)",
+                (json.dumps(sorted({word for phrase in found for word in phrase})),))}
+            found = [phrase for phrase in found if known.issuperset(phrase)]
+        rows = [(phrase, *self.rows(" ".join(phrase))) for phrase in found]
+        return [(phrase, np.repeat(where, counts.astype(np.int64))) for phrase, where, counts in rows if len(where)]
+
+    def with_code(self, word_rows: WordRows, word: str, others: list[tuple[tuple[str, ...], np.ndarray]]) -> WordRows:
+        """``word_rows`` with the rows that write the code of ``word`` in another form. ``others`` is from ``code_rows``."""
+        more = [rows for phrase, rows in others if word not in phrase]  # Else the row has the word already.
+        if not more:
+            return word_rows
+        where, counts, n_rows = word_rows
+        joined, sums = self._add_up([np.repeat(where, counts.astype(np.int64)), *more])
+        return joined, sums, len(joined) if n_rows == len(where) else max(n_rows, len(joined))
+
     @staticmethod
     def _add_up(occurrences: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
         """The different rows of ``occurrences`` and how often each is there."""
@@ -889,9 +917,9 @@ def rank(
     names = {word: name.lower() for word in words if (name := _own_name(word))}
     # Only these can be absent (#1302). A row or a node can hold another added name (#1335) in a form that no search
     # counts for it: "MP3" in "MP3플레이어". The search counts each form of a name before an ending (#1379).
-    ended = {token: name.lower() for token, name in names_before_endings(query).items()}
+    ended = {token: name.lower() for token, name in names_before_words(query).items()}
     own = {names[word] for word in question_words(query) if word in names}
-    asked = frozenset(own.union(ended.values()))
+    asked = frozenset(own.union(name.lower() for name in names_before_endings(query).values()))
     # The first read pins the snapshot; the cache opens only after it (#667 rule).
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
     cache = open_cache() if open_cache is not None and committed else None
@@ -911,6 +939,16 @@ def rank(
     avgdl_whole = float(tokens_whole) / float(n_whole)
     forms = _Forms(conn, in_scope, n_whole, avgdl_whole, cache)
     rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
+    said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
+    for code in codes(query):
+        others = forms.code_rows(code, code.source_forms)
+        for word in rows_of:
+            if (own_word := (word.stems or (word.token,))[-1].lower()) in {*code.source_words, *code.node_words}:
+                rows_of[word] = forms.with_code(rows_of[word], own_word, others)
+        if code.sure:
+            found = [rows for _phrase, rows in (*others, *forms.code_rows(code, [code.source_words]))]
+            holding = np.unique(np.concatenate(found)) if found else np.zeros(0, dtype=np.int64)
+            said[code.name] = [(holding, len(holding))]
     sure = sure_names(query)
     less: set[Word] = set()
     for word in words:  # A row with "KT4417용" has the name KT4417 too (#1379).
@@ -934,7 +972,6 @@ def rank(
         revisions = in_scope.revision[candidates]
         kept[revisions] = _revision_filter(conn, scope.revision_cond, in_scope.rowids[candidates[revisions]])
     candidates = candidates[kept]
-    said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
     for word, name in names.items():
         where, _counts, n_rows = rows_of[word]
         said.setdefault(name, []).append((where, n_rows))

@@ -21,13 +21,16 @@ import sqlite3
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from opencrab.stores import _fts_rowid_guard as _rowid_guard
 from opencrab.stores import _node_bm25_cache as _cache
 from opencrab.stores import _node_bm25_prune as _prune
 from opencrab.stores import _node_bm25_scope as _scope
 from opencrab.stores._source_fts_sqlite import DerivedRowProtectionError
+
+if TYPE_CHECKING:
+    from opencrab.ontology.bm25 import Respelled
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +151,49 @@ def node_terms(node: dict[str, Any], max_text_chars: int | None) -> list[str]:
     from opencrab.ontology.text_cues import tokenize
 
     return [fts_term(t) for t in tokenize(_node_text(node)[:max_text_chars])]
+
+
+def _respelled(
+    conn: sqlite3.Connection, row_to_node: RowToNode, question: str, q_terms: list[str],
+    pack_set: list[str], accepted: str, accepted_params: list[str], max_text_chars: int | None,
+) -> tuple[Respelled, dict[tuple[str, str], str], bool]:
+    """The documents of the packs that write a code of the question in another form (#1332).
+
+    The key of a document is ``(space, node_id)``. The second value has the ``updated_at`` of the ones that
+    also meet the SQL condition ``accepted``. The last value is true when they are too many to read.
+    """
+    from opencrab.ontology.bm25 import MOST_RESPELLED, Respelled, _node_text
+    from opencrab.ontology.text_cues import code_phrases
+
+    found = Respelled(question, q_terms)
+    ends = code_phrases(question)
+    if not ends:
+        return found, {}, False
+    # A phrase with a word that the index does not have costs a search and finds nothing.
+    words = {*ends, *(word for each in ends.values() for before in each for word in before)}
+    known = {term for term, in conn.execute(
+        f"SELECT term FROM {VROW} WHERE term IN (SELECT value FROM json_each(?))", (json.dumps(sorted(words)),))}
+    phrases = sorted(" ".join((*before, end)) for end in ends.keys() & known for before in ends[end] if known.issuperset(before))
+    if not phrases:
+        return found, {}, False
+    member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
+    rows = conn.execute(
+        f"SELECT d.updated_at, d.space, d.node_id, (1{accepted}) FROM {FTS} f CROSS JOIN {DOCS} d ON d.doc_key = f.rowid "
+        f"WHERE {FTS} MATCH ? AND {member} LIMIT {MOST_RESPELLED + 1}",
+        [*accepted_params, " OR ".join(map(_prune.match_phrase, phrases)), packs],
+    ).fetchall()
+    if len(rows) > MOST_RESPELLED:
+        return found, {}, True
+    updated = {}
+    for upd, space, node_id, ok in rows:
+        row = conn.execute(
+            f"SELECT {_NODE_COLUMNS} FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
+        if row is not None:
+            node = row_to_node(row)
+            found.add((space, node_id), node_terms(node, max_text_chars), _node_text(node)[:max_text_chars], fts_term)
+            if ok:
+                updated[space, node_id] = upd
+    return found, updated, False
 
 
 # ---------------------------------------------------------------------------
@@ -768,6 +814,7 @@ def _search(
         query_idf,
         rare_names,
     )
+    from opencrab.ontology.code_spell import codes
     from opencrab.ontology.pack_provenance import scope_pack_id
     from opencrab.ontology.text_cues import (
         WordHits,
@@ -850,16 +897,7 @@ def _search(
     if n_scope <= 0:
         return WordHits(absent_names=None if n_seen else absent_names(question, {}, forms)), warnings
     avgdl = len_scope / n_scope
-    idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
-    rare = rare_names(question, scope_df, forms)
-    # #1302: a row that waits for the index can hold a name that the index does not have.
-    absent = None if n_seen else absent_names(question, scope_df, forms)
-    rare_terms = {term for terms in rare.values() for term in terms}
-    sure = sure_names(question) & rare.keys()
-    common = common_names(question, scope_df, forms)
-    counts = n_scope, {token: scope_df.get(term, 0) for token, term in zip(tokens, q_terms)}
     max_text_chars = _decode_chars(_meta(conn).get("max_text_chars"))
-
     space_sql = ""
     space_params: list[str] = []
     if spaces:
@@ -867,6 +905,22 @@ def _search(
         space_params = list(spaces)
     if row_cond is not None:
         space_sql += f" AND {row_cond}"
+    respelled, updated, too_many = _respelled(
+        conn, row_to_node, question, q_terms, pack_set, space_sql, space_params, max_text_chars)
+    if respelled.df:
+        scope_df = dict(Counter(scope_df) + respelled.df)
+    idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
+    # The index has no document with the other terms. ``respelled`` has the documents that they count.
+    indexed = {term: value for term, value in idf.items() if term in dfs}
+    rare = rare_names(question, scope_df, forms)
+    # #1302: a row that waits for the index can hold a name that the index does not have.
+    absent = None if n_seen else absent_names(question, scope_df, forms)
+    if absent and too_many:
+        absent -= {code.name for code in codes(question)}  # One of them has these documents.
+    rare_terms = {term for terms in rare.values() for term in terms}
+    sure = sure_names(question) & rare.keys()
+    common = common_names(question, scope_df, forms)
+    counts = n_scope, {token: scope_df.get(term, 0) for token, term in zip(tokens, q_terms)}
     member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
 
     def in_order(scored: list[tuple]) -> list[tuple]:
@@ -876,10 +930,17 @@ def _search(
         scored.sort(key=lambda c: -c[0])
         return scored
 
+    def with_respelled(scored: list[tuple]) -> list[tuple]:
+        """``scored`` with the documents of ``respelled`` and their better scores (#1332). No document loses, so the best ones stay."""
+        if not updated:
+            return scored
+        own = [(respelled.score(key, q_terms, idf, avgdl, slots), upd, *key) for key, upd in updated.items()]
+        return in_order([*(each for each in scored if each[2:] not in updated), *(each for each in own if each[0] > 0)])
+
     def full_scored() -> list[tuple]:
         tf_by_doc: dict[int, dict[str, int]] = defaultdict(dict)
         info: dict[int, tuple[int, str, str, str]] = {}
-        for term in idf:
+        for term in indexed:
             # ``CROSS JOIN`` keeps the term's rows as the outer loop (#1193).
             for doc_key, tf, dl, upd, space, node_id in conn.execute(
                 f"SELECT v.doc, COUNT(*), d.dl, d.updated_at, d.space, d.node_id "
@@ -901,12 +962,15 @@ def _search(
     def named(hits: list[dict[str, Any]]) -> list[tuple]:
         """The scored documents with a rare sure name that are not in ``hits`` (#1322). A rare name has few."""
         seen = {(hit["space"], hit["node_id"]) for hit in hits}
-        scored = []
+        said = {term for name in sure for term in rare[name]}
+        scored = [(respelled.score(key, q_terms, idf, avgdl, slots), upd, *key) for key, upd in updated.items()
+                  if key not in seen and not said.isdisjoint(respelled.held(key))]
+        seen.update(updated)
         for dl, upd, space, node_id in conn.execute(
             f"SELECT DISTINCT d.dl, d.updated_at, d.space, d.node_id "
             f"FROM {VINST} v CROSS JOIN {DOCS} d ON d.doc_key = v.doc "
             f"WHERE v.term IN (SELECT value FROM json_each(?)) AND {member}{space_sql}",
-            [json.dumps(sorted(term for name in sure for term in rare[name])), packs, *space_params],
+            [json.dumps(sorted(said)), packs, *space_params],
         ).fetchall():
             row = conn.execute(
                 f"SELECT {_NODE_COLUMNS} FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
@@ -958,7 +1022,9 @@ def _search(
             text = _node_text(node)
             # The cheap test comes first: few documents hold a rare name, and a text can be long.
             marks = {}
-            if any(term in text.lower() for term in rare_terms):
+            if (key := (node["space"], node["node_id"])) in updated:
+                marks = name_marks(respelled.held(key), rare, sure)
+            elif any(term in text.lower() for term in rare_terms):
                 marks = name_marks(set(node_terms(node, max_text_chars)), rare, sure)
             out.append({
                 "node_id": node.get("node_id"),
@@ -983,24 +1049,24 @@ def _search(
     # #567: exact top-k pruning when the snapshot has no pending row (design 6.1).
     if (
         not n_pending
-        and idf
+        and indexed
         and os.getenv("OPENCRAB_BM25_PRUNE", "1") != "0"
-        and _prune.eligible(len(q_terms), sum(cfs.values()), limit, idf)
+        and _prune.eligible(len(q_terms), sum(cfs.values()), limit, indexed)
     ):
         try:
             pruned = _prune.select(
                 conn, row_to_node,
                 names={"fts": FTS, "vinst": VINST, "docs": DOCS},
-                q_terms=q_terms, idf=idf, df=dfs, cf=cfs, avgdl=avgdl,
+                q_terms=q_terms, idf=indexed, df=dfs, cf=cfs, avgdl=avgdl,
                 pack_set=pack_set, spaces=spaces, limit=limit,
                 max_text_chars=max_text_chars,
                 node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=session,
                 row_cond=row_cond, slots=slots, scope=scope,
             )
-            return render(pruned, strict=True), warnings
+            return render(with_respelled(pruned), strict=True), warnings
         except _prune.PruneFallbackError as exc:
             logger.warning("node BM25 pruned search fell back to the full scan: %s", exc)
-    return render(full_scored(), strict=False), warnings
+    return render(with_respelled(full_scored()), strict=False), warnings
 
 
 # ---------------------------------------------------------------------------
