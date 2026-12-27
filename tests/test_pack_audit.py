@@ -420,6 +420,11 @@ def _source_node(w, source_id: str = f"{A}-src"):
                   "WHERE source_id = ?", (source_id,))
 
 
+def _foreign_source_node(w, source_id: str = f"{A}-src"):
+    w.run("docs", "UPDATE doc_sources SET metadata = json_set(metadata, '$.node_id', ?) WHERE source_id = ?",
+          (f"{B}-e1", source_id))
+
+
 def _claim_without_evidence(w):
     w.open()
     w.call("ontology_add_node", space="claim", node_type="Claim", node_id=f"{A}-claim",
@@ -480,6 +485,7 @@ DEFECTS = {
     "vector_text_incomplete": (lambda w: _name_node(w, name="연장근로 가산"), "warn", f"{A}-e3", {A}),
     "vector_missing": (_drop_vector, "warn", f"{A}-src", {A}),
     "source_node_missing": (_source_node, "warn", f"{A}-src", {A}),
+    "source_node_owner_differs": (_foreign_source_node, "warn", f"{A}-src", {A}),
     "node_type_unknown": (lambda w: _set_type(w, f"{A}-e3", "OntologyAxis"), "warn", f"{A}-e3", {A}),
     "node_space_differs": (lambda w: _set_type(w, f"{A}-e3", "Entity", "claim"), "warn", f"{A}-e3", {A}),
     "pack_unregistered": (_unregistered, "fail", A, {A}),
@@ -960,10 +966,10 @@ def test_the_nodes_of_a_version_are_written_without_a_vector(single):
 
 
 @pytest.mark.parametrize("pointed, count", [
-    ("nowhere", 1), (f"{A}-e1", 0), (f"{B}-e1", 0), (RAW, 0), ("", 0), (None, 0), (7, 0), (["x"], 0), ([], 0), ({}, 0),
+    ("nowhere", 1), (f"{A}-e1", 0), (RAW, 0), ("", 0), (None, 0), (7, 0), (["x"], 0), ([], 0), ({}, 0),
     ("\ud800", 1)])
 def test_a_source_names_a_node_of_the_graph(world, pointed, count):
-    """검색은 원문의 ``node_id``를 노드 id로 보인다. 비었거나 저장 키와 같으면 저장 키를 보이는 것과 같다.
+    """원문이 같은 팩의 노드를 가리키거나 저장 키를 쓰면 경고가 없다.
 
     글이 아닌 값은 노드를 가리키지 않는다. UTF-8이 아닌 값도 진단을 멈추지 않는다.
     """
@@ -971,6 +977,14 @@ def test_a_source_names_a_node_of_the_graph(world, pointed, count):
               (json.dumps(pointed), RAW))
     for scope in (None, A):
         assert _hits(world.audit(scope)) == ({"source_node_missing": 1} if count else {})
+    assert _hits(world.audit(B)) == {}
+
+
+def test_a_source_without_its_own_node_points_to_another_pack(world):
+    """가리킨 노드의 팩은 원문을 고칠 수 없다. 원문의 팩에서만 센다."""
+    _foreign_source_node(world, RAW)
+    for scope in (None, A):
+        assert _hits(world.audit(scope)) == {"source_node_owner_differs": 1}
     assert _hits(world.audit(B)) == {}
 
 

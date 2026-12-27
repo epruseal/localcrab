@@ -312,6 +312,32 @@ def test_a_note_removed_after_it_was_read_is_stored(dep):
     assert _counts(out) == (0, 0, 0, 0) and dep.docs.get_source(source_id)["text"] == "가나다"
 
 
+def test_write_vault_counts_errors_when_it_collects_notes(dep):
+    dep.vault.mkdir()
+    (dep.vault / "bad.md").write_bytes(b"a\x00b")
+    with principal_scope(dep.principal):
+        out = script._write_vault(dep.vault, [dep.graph, dep.docs, dep.sql, dep.vec], None, PACK, nullcontext)
+    assert out["notes_failed"] == 1 and out["notes"] == 0
+    assert out["failed_notes"] == [{"item": "note:bad.md", "error": "NUL at byte 1"}]
+
+
+def test_the_script_counts_unreadable_notes(folder, monkeypatch, capsys):  # noqa: F811
+    vault = folder.parent / "vault"
+    _write(vault, {"a": "본문"})
+    bad = vault / "b.md"
+    bad.write_bytes(b"MARK\xff")
+    monkeypatch.setattr("sys.argv", ["import", "--vault-root", str(vault), "--local-data-dir", str(folder)])
+    with pytest.raises(SystemExit) as stopped:
+        script.main()
+    assert stopped.value.code == 3
+    output = capsys.readouterr()
+    assert "note:b.md" in output.out and "UTF-8 at byte 4" in output.out
+    assert "MARK" not in output.out + output.err
+    bad.write_text("고친 글", encoding="utf-8")
+    script.main()
+    assert "WARNING" not in capsys.readouterr().err
+
+
 def test_the_script_tells_what_has_no_vector(folder, monkeypatch, capsys):  # noqa: F811
     """명령 전체를 다섯 파일과 단일 파일에서 실행한다. 고친 뒤의 진단에는 빈칸이 없다."""
     from opencrab.config import get_settings

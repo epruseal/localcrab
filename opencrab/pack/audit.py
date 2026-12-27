@@ -80,6 +80,7 @@ CHECKS: dict[str, str] = {
     "vector_text_incomplete": WARN,
     "vector_missing": WARN,
     "source_node_missing": WARN,
+    "source_node_owner_differs": WARN,
     "node_type_unknown": WARN,
     "node_space_differs": WARN,
     "rows_without_pack": WARN,
@@ -127,6 +128,7 @@ class NodeState:
     vector_missing: bool = False  # 글이 있는 원문인데 벡터가 없다(#1129).
     raw_copy: bool = False  # 벡터가 없는 fork의 원문. fork는 원본에 없는 벡터를 만들지 않는다.
     node_missing: bool = False  # 원문의 ``node_id``가 가리키는 노드가 그래프에 없다.
+    foreign_node: bool = False  # 원문의 ``node_id``가 다른 팩의 노드를 가리킨다.
 
     @property
     def source_only(self) -> bool:
@@ -214,6 +216,8 @@ def judge(state: NodeState) -> dict[str, set[Owner]]:
         found["vector_missing"].add(state.source)
     if state.node_missing:
         found["source_node_missing"].add(state.source)
+    if state.foreign_node:
+        found["source_node_owner_differs"].add(state.source)
     if state.graph is None:
         owners = {owner for owner, _, _ in state.docs}
         if state.docs:
@@ -485,7 +489,7 @@ class _Store:
                 if (owner := self._source_owner(raw, tag)) != pack:
                     out[source_id].has_source, out[source_id].source = True, owner
             mine = json.dumps([node_id for node_id, state in out.items() if not state.has_source])
-        texts, shown = {}, {}  # 원문의 글과, 검색이 원문 대신 보이는 노드 id
+        texts, shown = {}, {}  # 원문의 글과 원문이 가리키는 노드 id
         for source_id, tag, pointed, text, raw in self.sources.lookup(
                 f"{self._source_tag}, {self._source_node}, text", mine):
             out[source_id].has_source, out[source_id].source = True, self._source_owner(raw, tag)
@@ -502,9 +506,13 @@ class _Store:
             for node_id, text in texts.items():
                 note_missing_vector(node_id, out[node_id], text)
         if shown:
-            present = self.in_graph(list(set(shown.values())), None)
+            names = json.dumps(list(set(shown.values())))
+            targets = {key: _owner(raw) for key, raw in self.nodes.lookup_owner(names)}
             for source_id, named in shown.items():
-                out[source_id].node_missing = named not in present
+                state = out[source_id]
+                state.node_missing = named not in targets
+                if state.source and (owner := targets.get(named)):
+                    state.foreign_node = owner != state.source
         bare = [node_id for node_id, state in out.items() if state.graph is not None and not state.docs]
         if bare:
             for (node_id,) in self.nodes.conn.execute(

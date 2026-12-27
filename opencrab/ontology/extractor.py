@@ -11,17 +11,73 @@ import json
 import logging
 import os
 import re
-import textwrap
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from opencrab.common.text import read_text_file
 from opencrab.grammar import causal
 from opencrab.grammar.manifest import SPACES
 from opencrab.grammar.meanings import NODE_TYPE_MEANINGS, describe_meanings
 from opencrab.schemas.loader import installed_schemas, load_type_schema, required_properties
 
 logger = logging.getLogger(__name__)
+
+
+def _inside_character(text: str, pos: int, start: int) -> bool:
+    """Keep marks, Hangul syllables and emoji sequences together at a cut."""
+    left, right = text[pos - 1], text[pos]
+    if (
+        unicodedata.category(right).startswith("M")
+        or "\u200d" in (left, right)
+        or "\U0001f3fb" <= right <= "\U0001f3ff"  # Skin tone
+        or "\U000e0020" <= right <= "\U000e007f"  # Flag tags
+        or (left == "\r" and right == "\n")
+    ):
+        return True
+    if "\U0001f1e6" <= right <= "\U0001f1ff":
+        # Regional indicators form flag pairs from the start of the run.
+        i = pos
+        while i > start and "\U0001f1e6" <= text[i - 1] <= "\U0001f1ff":
+            i -= 1
+        return (pos - i) % 2 == 1
+    if "\u1160" <= right <= "\u11a7":
+        return "\u1100" <= left <= "\u11a7"
+    if "\u11a8" <= right <= "\u11ff":
+        return "\u1160" <= left <= "\u11ff" or "\uac00" <= left <= "\ud7a3"
+    return False
+
+
+_CLOSE = r"""["'\u2019\u201d)\]}\u3009\u300b\u300d\u300f\u3011\uff09]*+"""
+_BREAK = re.compile(rf"\n|[\u3002\uff01\uff1f]{_CLOSE}|[.!?]{_CLOSE}(?=\s|\Z)|(?P<space>\s)")
+
+
+def _cut(text: str, start: int, limit: int) -> int:
+    """Prefer a sentence or line end, then whitespace, then a character boundary."""
+    end = start + limit
+    preferred = space = None
+    # Let the lookahead see the character just past the limit.
+    for match in _BREAK.finditer(text, start, end + 1):
+        pos = match.end()
+        if pos > end or _inside_character(text, pos, start):
+            continue
+        # Keep spaces after punctuation, but leave indentation on the next line.
+        if match["space"] and (match.start() != preferred or text[match.start() - 1] == "\n"):
+            space = pos
+        else:
+            preferred = pos
+    if preferred:
+        return preferred
+    # Keep indentation with the first word even when that word exceeds the limit.
+    line_start = start == 0 or text[start - 1] == "\n"
+    if space and not (line_start and text[start:space].isspace()):
+        return space
+    while end > start and _inside_character(text, end, start):
+        end -= 1
+    if end <= start:
+        raise ValueError("chunk_size is too small for one character")
+    return end
 
 
 def _required_hint(schema: dict[str, Any] | None) -> str:
@@ -83,6 +139,7 @@ class ExtractionResult:
     nodes: list[ExtractedNode]
     edges: list[ExtractedEdge]
     errors: list[str] = field(default_factory=list)
+    skipped_empty: bool = False
 
     @property
     def total(self) -> int:
@@ -101,7 +158,7 @@ class LLMExtractor:
     model:
         Claude model to use for extraction (API backend only).
     chunk_size:
-        Approximate character length per text chunk.
+        Maximum number of code points per text chunk.
     backend:
         'api'  — call Anthropic SDK directly (requires api_key / ANTHROPIC_API_KEY).
         'cli'  — call the locally-installed `claude -p` CLI (uses existing
@@ -137,7 +194,10 @@ class LLMExtractor:
 
     def extract_from_text(self, text: str, source_id: str) -> ExtractionResult:
         """Extract nodes and edges from a single text document."""
-        chunks = self._split(text)
+        try:
+            chunks = self._split(text)
+        except ValueError as exc:
+            return ExtractionResult(source_id, [], [], errors=[str(exc)])
         all_nodes: list[ExtractedNode] = []
         all_edges: list[ExtractedEdge] = []
         errors: list[str] = []
@@ -169,27 +229,39 @@ class LLMExtractor:
     def extract_from_file(self, path: str | Path) -> ExtractionResult:
         """Extract ontology elements from a file."""
         p = Path(path)
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        return self.extract_from_text(text, source_id=str(p.resolve()))
+        text, _ = read_text_file(p)
+        source_id = str(p.resolve())
+        if not text.strip():
+            return ExtractionResult(source_id, [], [], skipped_empty=True)
+        return self.extract_from_text(text, source_id=source_id)
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
     def _split(self, text: str) -> list[str]:
-        """Split text into chunks at paragraph boundaries."""
-        paragraphs = re.split(r"\n{2,}", text)
+        """Pack paragraphs, split long ones and omit whitespace-only chunks."""
+        if self.chunk_size < 1:
+            raise ValueError("chunk_size must be positive")
         chunks: list[str] = []
         current = ""
+        stripped = text.strip()
+        if not stripped:
+            return [] if text else [""]
+        paragraphs = re.split(r"\n{2,}", stripped)
         for para in paragraphs:
-            if len(current) + len(para) > self.chunk_size and current:
-                chunks.append(current.strip())
-                current = para
-            else:
-                current = current + "\n\n" + para if current else para
-        if current.strip():
-            chunks.append(current.strip())
-        return chunks or [text[: self.chunk_size]]
+            if current and len(current) + 2 + len(para) > self.chunk_size:
+                chunks.append(current)
+                current = ""
+            start = 0
+            while len(para) - start > self.chunk_size:
+                end = _cut(para, start, self.chunk_size)
+                chunks.append(para[start:end])
+                start = end
+            current = current + "\n\n" + para if current else para[start:]
+        if current:
+            chunks.append(current)
+        return [chunk for chunk in chunks if chunk.strip()]
 
     def _call_llm(self, prompt: str) -> str:
         """Dispatch prompt to the configured LLM backend and return raw text."""
@@ -223,8 +295,8 @@ class LLMExtractor:
     def _extract_chunk(
         self, chunk: str, source_id: str, chunk_index: int
     ) -> tuple[list[ExtractedNode], list[ExtractedEdge]]:
-        """Call Claude to extract nodes and edges from one chunk."""
-        prompt = textwrap.dedent(f"""
+        """Send one chunk to Claude without changing its whitespace."""
+        prompt = f"""
             You are an expert knowledge graph builder using the MetaOntology OS grammar.
 
             {_grammar_text()}
@@ -244,7 +316,7 @@ class LLMExtractor:
 
             Text:
             ---
-            {chunk[:2500]}
+            {chunk}
             ---
 
             Respond ONLY with valid JSON in this exact format:
@@ -256,7 +328,7 @@ class LLMExtractor:
                 {{"from_space": "subject", "from_id": "example_agent", "relation": "owns", "to_space": "resource", "to_id": "example_project", "properties": {{}}}}
               ]
             }}
-        """).strip()
+        """.strip()
 
         raw = self._call_llm(prompt)
 

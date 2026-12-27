@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._cli_run_log import BROKEN, events_for, run_cli
 from tests.test_factory_single_file import _close_all, _make_four
 from tests.test_factory_single_file import _fresh_single_registry as single_registry  # noqa: F401
 from tests.test_issue973_new_install import init, new  # noqa: F401
@@ -862,4 +863,70 @@ def test_commits_that_are_only_in_the_wal_survive_a_real_kill(five) -> None:
     assert json.loads((folder / "manifest.json").read_text())["moved"] == ["graph.db", "doc_store.db", "opencrab.db", "vectors.db"]
     assert command("--undo", "--apply")[0] == 0
     assert node_ids(folder / "graph.db") == {"n1", "wal"}
+    check_content(five, single=False)
+
+
+_IMPORT = ("storage", "import")
+
+
+def test_import_and_undo_run_log(five):
+    folder = five.folder
+    plan = run_cli(folder, *_IMPORT)
+    assert not plan.stderr and "Nothing was changed" in plan.stdout
+    result = run_cli(folder, *_IMPORT, "--apply")
+    assert "The folder uses one file now" in result.stdout
+    events = events_for(result, "storage_import", ["start", "copy", "place", "check", "completed"])
+    assert {row["mode"] for row in events} == {"import"}
+    assert str(folder) not in result.stderr and five.pack not in result.stderr
+    undo = run_cli(folder, *_IMPORT, "--undo", "--apply")
+    assert "The separate files are back" in undo.stdout
+    back = events_for(undo, "storage_import", ["start", "place", "completed"])
+    assert {row["mode"] for row in back} == {"undo"}
+    assert back[0]["run_id"] != events[0]["run_id"]
+
+
+@pytest.mark.parametrize("error,end", [("LayoutError", "failed"), ("KeyboardInterrupt", "cancelled")])
+@pytest.mark.parametrize("undo", [False, True])
+def test_import_interruption_and_resume(five, error, end, undo):
+    """첫 링크를 걸고 멈춘 뒤 같은 명령을 다시 부른다."""
+    args = [*_IMPORT, "--apply"]
+    if undo:
+        from opencrab.stores.single_import import import_folder
+
+        import_folder(settings_for(five.folder))
+        args.append("--undo")
+    setup = f"""
+from opencrab.config import get_settings
+from opencrab.stores import _single_layout as layout
+from opencrab.stores._single_layout import LayoutError
+sync = layout._fsync
+def stop(*args, **kwargs):
+    sync(*args, **kwargs)
+    if layout.stopped_midway(get_settings().local_data_dir):
+        raise {error}("private-error")
+layout._fsync = stop
+"""
+    result = run_cli(five.folder, *args, setup=setup, code=2)
+    events = events_for(result, "storage_import", ["start", end] if undo else ["start", "copy", end])
+    assert not result.stdout and "private-error" in result.stderr
+    assert events[-1]["error_type"] == ("StartedError" if error == "LayoutError" else error)
+    for marker in (str(five.folder), five.pack, "private-error", "source text one"):
+        assert marker not in json.dumps(events)
+    resumed = run_cli(five.folder, *args)
+    phases = ["start", "place", "completed"] if undo else ["start", "place", "check", "completed"]
+    again = events_for(resumed, "storage_import", phases)
+    assert again[0]["mode"] == ("undo" if undo else "import")
+    assert all(row["mode"] == "resume" for row in again[1:])
+    assert again[-1]["run_id"] != events[-1]["run_id"]
+
+
+@pytest.mark.parametrize("setup", [
+    "logging.getLogger('opencrab.stores.single_import').info = lambda *args: 1 / 0", BROKEN,
+])
+def test_import_log_error_preserves_result(five, setup):
+    result = run_cli(five.folder, *_IMPORT, "--apply", setup=setup)
+    assert not result.stderr and "The folder uses one file now" in result.stdout
+    check_content(five, single=True)
+    undo = run_cli(five.folder, *_IMPORT, "--undo", "--apply", setup=setup)
+    assert not undo.stderr and "The separate files are back" in undo.stdout
     check_content(five, single=False)

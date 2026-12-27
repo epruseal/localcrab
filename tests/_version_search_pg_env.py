@@ -86,6 +86,10 @@ class PgSearchEnv(PgVersionEnv):
         return None if row is None else row[0]
 
     # -- 검색 입구 ----------------------------------------------------------
+    def close(self) -> int:
+        assert self.hybrid.stop_bm25_worker(timeout=10)
+        return super().close()
+
     def context(self) -> dict[str, Any]:
         return {"graph": self.graph, "docs": self.docs, "vector": self.vec, "sql": self.sql,
                 "hybrid": self.hybrid, "billing": self.billing}
