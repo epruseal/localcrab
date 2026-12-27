@@ -232,3 +232,19 @@ def test_the_texts_with_the_written_word_count_as_texts_with_the_name(store, whe
     assert marked == ({k for k in rows if k not in FEED} if rare else set())
     assert hits.common_names == (frozenset() if rare else {"kt4425"}) and hits.absent_names == frozenset()
     assert len(search(f"KT4425{end}", 1).more) == (written if rare else 0)
+
+
+def test_a_text_counts_the_written_word_once_for_the_name(store):
+    """'KT4425이면'은 이름의 꼴이면서 적힌 낱말이다. 두 셈의 행을 합칠 때 더하면 한 번 적힌 이름이 두 번이 된다."""
+    of_sources, _, _ = store({}, {**FEED, "right": "KT4425이면 붉은 등이다"})
+    [asked], [same] = of_sources("KT4425이면"), of_sources("KT4425는")
+    assert asked["score"] == pytest.approx(2 * same["score"])  # 적힌 낱말의 몫 하나와 이름의 몫 하나.
+
+
+def test_a_name_that_the_question_also_has_keeps_its_own_forms(store):
+    """'KT4425는'이 두 낱말의 꼴이 되면 어느 쪽의 꼴도 아니게 되어, 그렇게만 적힌 글이 이름의 글로 세이지 않는다."""
+    _, of_nodes, ask = store({**FEED, "bare": "KT4425는 배관 여과기다"}, {})
+    for question in ("KT4425용 필터를 KT4425에 써도 되나", "KT4425에 KT4425용 필터를 써도 되나"):
+        hits = of_nodes(question)
+        assert hits[0]["node_id"] == "bare" and hits[0][SURE_NAMES] == ("kt4425",) and hits.absent_names == frozenset(), question
+        assert not [line for line in ask(question).warnings if line.startswith("question: ")]
