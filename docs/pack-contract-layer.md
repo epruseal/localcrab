@@ -1706,22 +1706,35 @@ opencrab packs repair-rows --all                                # 계획. 팩 �
 opencrab packs repair-rows --all --accept-graph-owner NODE_ID   # 공유 id의 소유를 확인한 계획
 opencrab packs repair-rows --all --apply --plan-sha256 HEX --backup-to DIR
 opencrab packs repair-rows --all --apply --plan-sha256 HEX --backup-to DIR --pause 5   # 임베딩 묶음 사이에 5초 쉰다
+opencrab packs repair-rows --all --rebuild-vectors cut.jsonl    # 목록의 벡터를 원격으로 다시 만드는 계획(아래)
 opencrab packs audit --all                                      # 수리 뒤 확인
 ```
 
 운영 저장소에는 쓰는 서비스를 멈추고 적용한다. 계획의 `repairs`와 `skipped`를 읽고, 그 계획의 `plan_sha256`과 같은 범위와 `--accept-graph-owner`를 `--apply`에 준다. 그 사이 근거가 바뀌었으면 `plan_changed`로 거부한다. 적용은 먼저 `--backup-to`에 백업 세트를 만들고, 백업이 실패하면 아무 행도 바꾸지 않는다. 되돌리기는 그 세트의 복원이다.
 
-종료 코드 0은 계획했거나 모두 고친 것이다. 1은 거부했거나 고치지 못한 id가 있는 것이고, `failed`에 이유가 있다. 적용은 끝에 같은 범위를 다시 계획한다. 고칠 id가 남으면 `remaining`에 싣고 1로 끝난다. 다시 계획하지 못하면 `remaining`은 `null`이고 역시 1이다. 건너뛴 id는 실패가 아니다. 끝난 id는 다시 실행하면 계획에 나오지 않는다.
+종료 코드 0은 계획했거나 모두 고친 것이다. 1은 거부했거나 고치지 못한 id가 있는 것이고, `failed`에 이유가 있다. 적용은 끝에 같은 범위를 다시 계획한다. 고칠 id가 남으면 `remaining`에 싣고 1로 끝난다. 실패한 id에 준 `--accept-graph-owner`는 이 계획에도 그대로 쓴다. 다시 계획하지 못하면 `remaining`은 `null`이고 역시 1이다. 건너뛴 id는 실패가 아니다. 끝난 id는 다시 실행하면 계획에 나오지 않는다.
 
 ### 고치는 방향
 
 - 그래프에 있는 노드와 엣지는 바꾸지 않는다. 문서와 벡터를 그래프에 맞춘다.
 - 그래프에 없는 노드 문서는 지우지 않는다. 문서의 형, 공간과 속성으로 그래프에 되살린다. 그 문서 행은 바꾸지 않는다.
 - 어긋난 표만 쓴다. 벡터는 소유 팩이나 공간이 다를 때, `vector_text_differs`나 `vector_text_incomplete`일 때, 그리고 문서를 새로 쓰면서 본문이 달라질 때 다시 만든다. 원문에 벡터가 없으면(`vector_missing`) 새로 만든다. 노드에만 벡터가 없는 것은 그 노드의 그래프나 문서를 쓸 때만 채운다. 원문이 있는 id의 벡터는 원문의 본문과 메타데이터로 만들고 소유 팩과 본문만 비교한다. #1169 이전에 REST가 받은 원문의 메타데이터에 다른 `source_id`가 적혀 있으면, 처음에는 벡터에 원문의 id가 적혔고 새 벡터에는 메타데이터의 값이 적힌다. 검색은 이 값으로 원문을 찾지 않고 결과의 메타데이터에 보이기만 한다. 벡터를 다시 만들려면 임베딩 서버가 있어야 한다.
-- 임베딩은 32건씩 묶어 쓰기 잠금 밖에서 먼저 한다(#1268). `--pause SECONDS`는 묶음 사이에 쉰다. 묶음이 실패하면 짧은 글 하나로 서버가 답하는지 본다. 답하면 한 건씩 다시 하고 안 되는 id만 `failed`에 적는다. 앞 요청이 실패한 서버를 잠시 건너뛰는 규칙(`ResilientEmbeddingFunction`)은 이 명령의 요청에 걸리지 않는다. 답하지 않으면 더 요청하지 않고 남은 id를 `embedding_unavailable`로 적는다. 살아 있는 서버인데 이렇게 끝나면 32건을 시간 안에 답하지 못하는 것이다. `OPENAI_TIMEOUT`을 늘린다. 문서나 그래프의 수리도 그 id의 벡터를 함께 써야 하면 임베딩을 기다린다. 임베딩이 필요 없는 수리는 끝까지 한다. 실패한 id에는 옛 벡터가 남는다. 다시 계획하면 남은 id만 나온다.
+- 임베딩은 32건씩 묶어 쓰기 잠금 밖에서 먼저 한다(#1268). `--pause SECONDS`는 묶음 사이에 쉰다. 묶음이 실패하면 짧은 글 하나로 서버가 답하는지 본다. 답하면 한 건씩 다시 하고 안 되는 id만 `failed`에 적는다. 앞 요청이 실패한 서버를 잠시 건너뛰는 규칙(`ResilientEmbeddingFunction`)은 이 명령의 요청에 걸리지 않는다. 답하지 않으면 더 요청하지 않고 남은 id를 `embedding_unavailable`로 적는다. 살아 있는 서버인데 이렇게 끝나면 32건을 시간 안에 답하지 못하는 것이다. `OPENAI_TIMEOUT`을 늘린다. 문서나 그래프의 수리도 그 id의 벡터를 함께 써야 하면 임베딩을 기다린다. 임베딩이 필요 없는 수리는 끝까지 한다. 실패한 id에는 옛 벡터가 남는다. 다시 계획하면 남은 id만 나온다. 받은 벡터가 유한하지 않거나 크기가 0이면 쓰지 않고 `unusable_vector`로 적는다.
 - id마다 트랜잭션 하나다. 쓰기 잠금 안에서 그 id의 행과 팩의 상태를 다시 읽어 계획과 비교한다. 확정하기 전에 고치는 검사 0건, BM25 색인, 벡터의 본문과 소유, 그래프와 엣지와 원문이 그대로인지를 확인한다. 하나라도 어긋나면 그 id를 전부 되돌린다.
 
 고치는 검사는 `graph_missing`, `document_missing`, `document_type_differs`, `document_space_differs`, `document_owner_differs`, `vector_owner_differs`, `vector_text_differs`, `vector_text_incomplete`, `vector_missing`이다. 나머지는 `not_repaired`에 건수만 적는다.
+
+### 목록의 벡터를 다시 만들기 (#967)
+
+`packs audit`은 글과 소유만 본다. 글은 맞는데 벡터가 글의 앞부분만 담은 행은 `scripts/find_truncated_vectors.py`가 찾는다([진단](issue-967-truncated-vectors.md)). `--rebuild-vectors`는 그 목록의 벡터를 다시 만든다. `--all`과 함께 준다. 목록은 할 일을 더할 뿐이고 좁히지 않는다. 목록에 없는 어긋난 행도 위의 규칙으로 함께 고친다.
+
+- 목록은 JSON Lines다. 줄마다 `id`와 `vector_sha`(저장된 벡터 바이트의 SHA-256, 소문자 16진수)를 읽고 다른 칸은 보지 않는다. 한 줄이라도 틀리거나(같은 칸이 두 번 있는 줄과 `NaN`도 틀린 것이다), 같은 id에 지문이 둘이거나, 행이 없으면 저장소를 열기 전에 `invalid_rebuild_list`로 거부한다.
+- 목록의 행은 저장된 벡터의 지문이 목록과 같을 때만 고친다. `classes`에 `vector_rebuild`가 붙는다. 다르거나 벡터가 없으면 다른 어긋남이 있어도 그 id를 `vector_changed`로 건너뛴다. 그 어긋남은 목록 없이 고친다. 그래서 중단한 뒤 같은 목록으로 다시 하면 남은 행만 만든다.
+- 다른 어긋남이 없으면 벡터만 쓴다. 글과 메타데이터는 위의 규칙으로 지금 저장된 원문이나 노드에서 만든다.
+- 로컬 폴백은 쓰지 않는다. 긴 글의 폴백 벡터는 창을 합친 근사이기 때문이다. 적용은 먼저 `OPENAI_API_BASE`의 원격마다 이 실행이 벡터를 만들 글(목록에 없는 행도 넣는다) 가운데 토큰이 가장 많은 창으로 끝까지 읽는지 본다. 방법과 기준은 진단과 같다. 토큰은 폴백 모델 파일(`LOCAL_GGUF_PATH`나 기본 위치)의 어휘로 센다. 하나라도 끝을 읽지 않거나 답하지 않으면 백업도 만들지 않고 `remote_not_verified`로 거부한다. 어휘를 읽지 못할 때와 8192토큰을 넘는 창이 있을 때도 같다. 멈춘 원격이 있으면 살리거나 `OPENAI_API_BASE`에서 빼고 다시 한다. 같은 글자가 되풀이되는 창은 끝까지 읽는 원격도 가리지 못할 수 있다. 오류에 나온 id를 목록에서 빼고 따로 본다. 목록에 없는 id이면 목록 없이 먼저 고친다. 7191토큰을 넘는 창은 그만큼의 앞부분으로 보므로, 한도가 7191과 8192 사이인 원격은 가리지 못한다.
+- `plan_sha256`은 건너뛴 id까지 넣은 목록 전체를 함께 셈한다. 목록이 다르면 할 일이 같아도 승인을 다시 받는다.
+- 새 벡터가 앞의 것과 바이트까지 같으면 `same_vectors`에 적는다. 지금의 원격이 만드는 벡터가 이미 저장돼 있었다는 뜻이다. 완료를 따로 기록하지 않으므로 같은 목록으로 다시 하면 이 행은 또 만든다.
+- 원격이 셋 이상이고 앞의 둘이 시간 초과로 끝나면, 살아 있는 뒤의 원격을 묻기 전에 시도 예산이 끝나 남은 id가 `embedding_unavailable`이 될 수 있다. 바뀐 행은 온전하다. 같은 목록으로 다시 한다.
 
 ### 소유의 근거
 
@@ -1752,6 +1765,8 @@ opencrab packs audit --all                                      # 수리 뒤 확
 | `graph_without_space` | 그래프 노드에 공간이 없다 |
 | `rejected` | 문서의 형, 공간이나 속성을 지금의 노드 쓰기가 받지 않는다 |
 | `bm25_stale` | 문서와 BM25 색인이 이미 어긋났다. `packs bm25-index rebuild`를 먼저 실행한다 |
+| `vector_changed` | 목록을 만든 뒤에 벡터가 바뀌었거나 없어졌다(`--rebuild-vectors`) |
+| `vector_orphan` | 목록의 벡터에 그래프, 문서, 원문이 모두 없다. 만들 글이 없다 |
 | `invalid_json` | 저장된 속성이나 메타데이터가 JSON 객체가 아니거나 같은 키가 둘이다 |
 
 결과와 로그에는 id, 고정된 이유와 예외의 형 이름만 싣는다. 적용은 실행 식별자(`run_id`)를 두고 `pack_repair` 이벤트를 남긴다. 경계는 `docs/observability-rules.md`에 있다. 색인 확인은 용어와 용어 수까지다. 용어별 빈도는 `packs bm25-index verify`가 본다.

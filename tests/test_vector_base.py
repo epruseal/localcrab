@@ -49,10 +49,10 @@ class TestIdGeneration:
 class TestEmbedAndValidateNormal:
     def test_returns_embedding_function_output(self):
         def ef(texts):
-            return [[0.0, 0.0, 0.0] for _ in texts]
+            return [[1.0, -1.0, 0.0] for _ in texts]
 
         result = embed_and_validate(ef, 3, ["a", "b"])
-        assert result == [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        assert result == [[1.0, -1.0, 0.0], [1.0, -1.0, 0.0]]
 
 
 class TestValidateLengthsNormal:

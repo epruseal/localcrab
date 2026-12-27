@@ -538,7 +538,8 @@ def test_no_text_or_address_reaches_the_output_or_the_run_folder(tmp_path, capfd
         assert SECRET not in place and "user:pw" not in place and "z0w" not in place
 
 
-def test_the_tokenizer_error_does_not_carry_the_text(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("error", [RuntimeError, ValueError])
+def test_the_tokenizer_error_does_not_carry_the_text(tmp_path, monkeypatch, error) -> None:
     class Llama:
         def __init__(self, **kwargs):
             assert kwargs["vocab_only"] is True
@@ -546,7 +547,7 @@ def test_the_tokenizer_error_does_not_carry_the_text(tmp_path, monkeypatch) -> N
                 raise ValueError(f"Failed to load model from file: {kwargs['model_path']}")
 
         def tokenize(self, text):
-            raise RuntimeError(f'Failed to tokenize: text="{text!r}"')
+            raise error(f'Failed to tokenize: text="{text!r}"')
 
     fake = types.ModuleType("llama_cpp")
     fake.Llama = Llama
@@ -557,11 +558,11 @@ def test_the_tokenizer_error_does_not_carry_the_text(tmp_path, monkeypatch) -> N
         tool.Tokenizer(str(model)).count(SECRET)
     assert SECRET not in str(caught.value)
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
-    with pytest.raises(tool.StopRunError):
+    with pytest.raises(tool.TokenizerError):
         tool.Tokenizer(str(tmp_path / "none.gguf"))
     broken = tmp_path / "broken.gguf"
     broken.write_bytes(b"x")
-    with pytest.raises(tool.StopRunError) as caught:
+    with pytest.raises(tool.TokenizerError) as caught:
         tool.Tokenizer(str(broken))
     assert "broken" not in str(caught.value) and caught.value.__suppress_context__
 
@@ -609,3 +610,15 @@ def test_the_command_reports_an_unfinished_run(tmp_path, monkeypatch) -> None:
     argv = _command(tmp_path, monkeypatch, {"http://one/v1": FakeRemote()})
     assert tool.main([*argv, "--max-seconds", "0"]) == 3
     assert tool.main(argv) == 0
+
+
+def test_the_longer_text_stays_within_the_limit_of_the_model() -> None:
+    """한도에 가까운 창에 덧붙인 글이 한도를 넘으면 모델이 자르므로 끝까지 읽는 원격도 거부한다."""
+    asked: list[int] = []
+
+    def embed(texts):
+        asked.extend(FakeTokenizer().count(text) for text in texts)
+        return [remote_vector(text) for text in texts]
+
+    assert tool.embedding_reach.reads_to_the_end(embed, FakeTokenizer(), document("w", 8100))
+    assert asked[0] == tool.REMOTE_LIMIT - tool.TAIL_CHARS - 1 and asked[0] < asked[1] <= tool.REMOTE_LIMIT

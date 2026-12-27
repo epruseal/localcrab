@@ -177,6 +177,26 @@ def test_a_stopped_embedding_leaves_no_removed_text_and_the_next_load_fills_the_
     assert "펌프 안내" in slots(loads)["c1"][0]
 
 
+def test_another_pack_cannot_take_a_slot_during_recovery(loads):
+    """마감에서 노드의 벡터를 잃어도 원래 팩이 그 칸을 되찾는다."""
+    from opencrab.pack.ownership import create_pack
+
+    dep = loads.dep
+    other = create_pack(dep.sql, dep.user_id, "moss")
+    node = _node("c1", label="펌프 안내")
+    full(loads, [node], [SHARED, KEEP])
+    fail_on(loads, "펌프")
+    sync(loads, [node], [KEEP])
+    dep.embedder.before = lambda texts: None
+    assert dep.docs.get_source("c1") is None and dep.vec.get_by_id("c1") is None
+    with principal_scope(dep.principal):
+        assert pack_load.load_chunks(other, loads.file([SHARED]), dep.vec, dep.docs, sql=dep.sql) == (0, 1)
+    assert dep.docs.get_source("c1") is None and dep.vec.get_by_id("c1") is None
+    by_node, _, done = sync(loads, [node], [KEEP])
+    assert (by_node, done["delete_failed"]) == ((0, 1, 0, 0, 0), 0)
+    assert "펌프 안내" in slots(loads)["c1"][0]
+
+
 def test_a_source_that_is_not_deleted_does_not_get_the_node_text(loads, monkeypatch):
     """벡터를 먼저 지우므로 여기서 멈춰도 뺀 글은 의미 검색에 없다. 다음 증분이 끝낸다."""
     node = _node("c1", label="펌프 안내")

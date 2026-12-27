@@ -48,3 +48,8 @@ def l2_normalize(v: list[float]) -> list[float]:
     if norm < 1e-9:
         return v
     return [x / norm for x in v]
+
+
+def usable_vector(v: list[float]) -> bool:
+    """유한하고 크기가 있는 벡터인가. NaN은 어느 비교에도 들지 않는다."""
+    return 1e-9 < math.hypot(*v) < 1e38

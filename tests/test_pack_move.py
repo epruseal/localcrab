@@ -451,3 +451,36 @@ def test_cli_real_root_backup_apply_and_reverse(tmp_path, monkeypatch):
     finally:
         for store in (sql, vec, docs, graph):
             store.close()
+
+
+def test_node_file_preserves_spaces(env, tmp_path, monkeypatch):
+    """빈 줄만 건너뛴다. 공백을 포함한 id가 없으면 이동 전에 멈춘다."""
+    from click.testing import CliRunner
+
+    from opencrab import cli
+    from tests.test_factory_single_file import _single_settings
+
+    settings = _single_settings(env.root, EMBED_DIM=env.vec._dim)
+    stores = SimpleNamespace(graph=env.graph, doc=env.docs, vector=env.vec, sql=env.sql)
+    monkeypatch.setattr(cli, "_make_stores", lambda *args, **kw: stores)
+    monkeypatch.setattr("opencrab.config.get_settings", lambda: settings)
+    monkeypatch.setattr("opencrab.auth.require_local_principal", lambda: env.principal)
+    path = tmp_path / "ids"
+    args = ["--from", "alpha", "--to", "destination-long", "--node-ids-file", str(path),
+            "--apply", "--manifest", str(env.manifest), "--backup-to", str(env.backup)]
+    runner = CliRunner()
+    for absent in (" a ", "   "):
+        path.write_text(f"a\n{absent}\n")
+        result = runner.invoke(cli.packs_move_nodes, args)
+        assert result.exit_code == 1 and "invalid_node_selection" in result.output
+        assert not env.backups and not env.manifest.exists()
+    with principal_scope(env.principal):
+        OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec).add_node(
+            "resource", "Document", " a ", {"title": "fern"}, pack_id="alpha")
+    with env.shared.unit_of_work():
+        bm25.drain(env.conn, env.docs._row_to_node, 100)
+    path.write_bytes(b"\r\n a \r\n")
+    result = runner.invoke(cli.packs_move_nodes, args)
+    assert result.exit_code == 0, result.output
+    assert env.graph.get_node_by_id_scoped(" a ", ["destination-long"])
+    assert env.graph.get_node_by_id_scoped("a", ["alpha"])

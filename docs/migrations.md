@@ -676,6 +676,7 @@ opencrab status
 - `pack_ingest`에서 문법이 거부한 노드와 id가 같은 본문은 그 id 대신 `<id>#text`에 저장된다(#1184). 본문의 id는 `evidence_node`로 읽는다. `text_as_node: false`면 저장하지 않고 다른 `source_id`로 보내라고 답한다. 그 id에 이미 노드가 있거나 id가 길어 노드를 만들지 않으면 둘 다 전과 같다. 예전에는 본문이 그 id를 차지해 고친 노드를 저장할 수 없었다. 이미 그렇게 저장된 본문은 그대로다. 그 노드는 다른 id로 보낸다. 규칙은 [MCP 문서](./mcp-protocol-compat.md#거부된-노드와-같은-id의-본문-1184)에 있다.
 - `pack_fork`의 `title`, `description`, `new_pack_id`에 짝이 없는 서로게이트가 있으면 거부한다(#1184). 예전에는 물음표로 바꿔 저장했다.
 - `pack_fork`는 `source_id` 없이 온 글의 id(`<팩 id>:doc:<지문>`)를 사본에서 새 팩 id로 시작하게 하고, `pack_create`의 글에 있던 원본의 제목을 사본의 제목으로 바꾼다(#1232). 판본의 논리 대상인 글은 바꾸지 않는다. 이미 만든 사본은 그대로다. 옛 코드의 `packs audit`는 새 사본의 벡터를 `vector_text_differs`로 센다. 그 벡터는 옳으므로 옛 코드로 되돌린 동안에는 `packs repair-rows`로 고치지 않는다. 규칙은 [팩 계약](./pack-contract-layer.md#포크가-남기는-것-1171)에 있다.
+- #657보다 앞의 판에서 원격 임베딩이 멈춘 동안 쓴 긴 글의 벡터는 앞부분만 담고 있을 수 있다. `scripts/find_truncated_vectors.py`로 찾고 단일 SQLite에서는 `packs repair-rows --all --rebuild-vectors`로 고친다([절차](issue-967-truncated-vectors.md#고치기)).
 - 도구 인자를 100단계보다 깊이 중첩하면 저장하지 않고 이유가 있는 오류를 돌려준다(#1010). 예전에는 950단계 근처까지 저장했다.
 - `pack_ingest`와 `pack_create`의 `text_ingested`는 이제 저장소가 본문을 확인했을 때만 true다(#1011). 1.4.0은 저장을 시도하기만 해도 true였다. 새로 false가 되는 결과는 모두 전에도 `status: "partial"`이었다. 뜻은 [MCP 문서](./mcp-protocol-compat.md#pack_ingest의-text_ingested와-refused)에 있다.
 - `pack_ingest`의 partial 결과에 `refused`가 더 있을 수 있다. `retryable`과 `reject_codes`는 그대로다.

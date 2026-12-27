@@ -114,7 +114,7 @@ from opencrab.stores._pg_data_dir import check_data_dir
 from opencrab.stores._pg_uow import common_pg_uow
 from opencrab.stores._single_file import is_single_file
 from opencrab.stores._sql_dialect import SQLITE, SqlDialect, json_valid_expr
-from opencrab.stores._vector_base import slot_owner
+from opencrab.stores._vector_base import InvalidEmbeddingError, slot_owner
 from opencrab.stores.sqlite_vec_store import pack_rows_from
 from opencrab.versions.owned import is_reserved as is_reserved_id
 
@@ -260,7 +260,10 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
     try:
         with _chunk_transaction(pg_uow, shared, sql):
             if pg_uow is not None:
-                pg_uow.lock_pack(pack_name, graph=graph)
+                # 청크도 소유 확인 뒤 다른 팩이 같은 id에 노드를 쓰지 못하게 한다.
+                from opencrab.stores.pg_graph_store import PGGraphStore
+
+                pg_uow.lock_pack(pack_name, graph=graph if graph is not None else PGGraphStore)
             if shared is not None:
                 shared.require_write_layout(node_indexes=node_indexes, docs=docs, graph=graph, vec=vec)
                 shared.validate_pack_writes({pack_name: incarnation})
@@ -4530,6 +4533,20 @@ def load_edges(
 
 
 
+def _filter_chunk_owners(docs, pack_name: str, ids: list[str], *columns: list) -> int:
+    """한 번에 소유를 확인한다. 거부한 행은 벡터와 변경 종류도 같은 자리에서 뺀다."""
+    blocked = docs.foreign_node_ids(ids, pack_name, graph=True)
+    if not blocked:
+        return 0
+    if not columns:  # 한 건의 쓰기
+        raise ValueError("A node of another pack owns this id.")
+    keep = [i for i, key in enumerate(ids) if key not in blocked]
+    for column in (ids, *columns):
+        column[:] = [column[i] for i in keep]
+    log.warning("청크 거부(%s) %d reason=foreign_pack_identity", pack_name, len(blocked))
+    return len(blocked)
+
+
 @_loader_write_boundary
 def load_chunks(
     pack_name: str,
@@ -4552,7 +4569,7 @@ def load_chunks(
     단일 SQLite 모드는 vec, docs, sql의 공유 구성, 원본 FTS와 벡터 가용성을 검사한다.
     지원 삭제 저널이 없거나 활성 작업 단위 또는 원시 트랜잭션이 있으면 쓰기 전에 거부한다.
     각 단위는 호출 시작 세대와 요청 팩을 검증하고 실제 연결에서 재인가한다.
-    배치 준비의 일반 Exception은 각 id를 err로 세고 배치를 한 번 비운다.
+    벡터 값이 잘못되면 건별로 재시도한다. 그 밖의 준비 오류는 각 id를 err로 세고 배치를 한 번 비운다.
     시작 실패는 원 예외로 중단한다. 결과 미확인은 `ChunkTransactionUncertainError`,
     정상 본문 뒤 rollback_only는 `LoaderRollbackOnlyError`, 정리 실패는
     `LoaderWriteCleanupError`로 중단한다. 확인된 본문 rollback과 정상 정리만 재시도한다.
@@ -4622,6 +4639,7 @@ def load_chunks(
                 if vector is None:
                     vector = vec.prepare_upsert_vectors([txt])[0]
                 with write_unit():
+                    _filter_chunk_owners(docs, pack_name, [sid])
                     vec.upsert_precomputed([txt], [meta], [sid], [vector])
                     docs.upsert_source(sid, txt, meta)
                     ingested()
@@ -4635,6 +4653,7 @@ def load_chunks(
             ok += 1
             return True
         try:
+            _filter_chunk_owners(docs, pack_name, [sid])
             vec.upsert_texts(texts=[txt], ids=[sid], metadatas=[meta])
             ingested()
         except Exception as exc2:
@@ -4663,6 +4682,8 @@ def load_chunks(
                 vectors = vec.prepare_upsert_vectors(b_texts)
                 if shared is not None and len(vectors) != len(b_texts):
                     raise ValueError("embedding result count differs from chunk count")
+            except InvalidEmbeddingError:
+                vectors = None  # 아래 건별 재시도로 잘못된 글만 가려낸다.
             except Exception:
                 if shared is not None:
                     for sid in b_ids:
@@ -4677,12 +4698,17 @@ def load_chunks(
                 if vectors is None:
                     raise RuntimeError("chunk batch preparation failed")
                 with write_unit():
+                    err += _filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas, vectors)
+                    if not b_ids:
+                        return
                     vec.upsert_precomputed(b_texts, b_metas, b_ids, vectors)
                     for sid, txt, meta in zip(b_ids, b_texts, b_metas):
                         docs.upsert_source(sid, txt, meta)
                     ingested()
             except Exception as exc:
-                if shared is not None:
+                if vectors is None:
+                    log.warning("청크 준비 오류(%s), 건별 재시도 reason=embedding_preparation_failed", pack_name)
+                elif shared is not None:
                     log.warning("청크 배치 롤백(%s) reason=batch_write_failed", pack_name)
                 else:
                     log.warning("청크 배치 롤백(%s), 건별 재시도: %s", pack_name, exc)
@@ -4692,6 +4718,9 @@ def load_chunks(
                 ok += len(b_texts)
         else:
             try:
+                err += _filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas)
+                if not b_ids:
+                    return
                 vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
                 ingested()
             except Exception as exc:
@@ -4862,6 +4891,7 @@ def load_chunks_incremental(
                 if vector is None:
                     vector = vec.prepare_upsert_vectors([txt])[0]
                 with write_unit():
+                    _filter_chunk_owners(docs, pack_name, [sid])
                     vec.upsert_precomputed([txt], [meta], [sid], [vector])
                     docs.upsert_source(sid, txt, meta)
                     ingested()
@@ -4878,6 +4908,7 @@ def load_chunks_incremental(
                 c_txt += 1
             return
         try:
+            _filter_chunk_owners(docs, pack_name, [sid])
             vec.upsert_texts(texts=[txt], ids=[sid], metadatas=[meta])
             ingested()
         except Exception as exc2:
@@ -4905,6 +4936,8 @@ def load_chunks_incremental(
                 vectors = vec.prepare_upsert_vectors(b_texts)
                 if shared is not None and len(vectors) != len(b_texts):
                     raise ValueError("embedding result count differs from chunk count")
+            except InvalidEmbeddingError:
+                vectors = None
             except Exception:
                 if shared is not None:
                     for sid in b_ids:
@@ -4920,12 +4953,17 @@ def load_chunks_incremental(
                 if vectors is None:
                     raise RuntimeError("chunk batch preparation failed")
                 with write_unit():
+                    err += _filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas, b_kinds, vectors)
+                    if not b_ids:
+                        return
                     vec.upsert_precomputed(b_texts, b_metas, b_ids, vectors)
                     for sid, txt, meta in zip(b_ids, b_texts, b_metas):
                         docs.upsert_source(sid, txt, meta)
                     ingested()
             except Exception as exc:
-                if shared is not None:
+                if vectors is None:
+                    log.warning("증분 청크 준비 오류(%s), 건별 재시도 reason=embedding_preparation_failed", pack_name)
+                elif shared is not None:
                     log.warning("증분 청크 배치 롤백(%s) reason=batch_write_failed", pack_name)
                 else:
                     log.warning("증분 청크 배치 롤백(%s), 건별 재시도: %s", pack_name, exc)
@@ -4940,6 +4978,9 @@ def load_chunks_incremental(
             b_kinds.clear()
             return
         try:
+            err += _filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas, b_kinds)
+            if not b_ids:
+                return
             vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
             ingested()
         except Exception as exc:
@@ -4997,6 +5038,7 @@ def load_chunks_incremental(
             elif strip_retired_keys(live[1]) != meta:
                 try:
                     with (write_unit() if atomic else contextlib.nullcontext()):
+                        _filter_chunk_owners(docs, pack_name, [chunk_id])
                         updated = _vec_meta_update(vec, chunk_id, meta, pack_name)
                         if updated:
                             ingested()  # 원자 단위가 아니면 아래 원문 쓰기가 실패해도 벡터는 이미 바뀌었다.

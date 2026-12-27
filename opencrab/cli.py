@@ -1935,7 +1935,7 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
         else:
             ids = list(node_ids)
             if node_ids_file:
-                ids.extend(line.strip() for line in Path(node_ids_file).read_text().splitlines() if line.strip())
+                ids.extend(line for line in Path(node_ids_file).read_text().split("\n") if line)
             plan = mover.plan(source, target, node_ids=ids, node_type=node_type, space=space,
                               where=where, with_neighbors=with_neighbors, batch_rows=batch_rows)
             result = {"mode": "apply" if apply_changes else "dry_run", "from": source, "to": target,
@@ -2832,8 +2832,12 @@ def packs_audit(pack_id: str | None, whole: bool, limit: int, json_values: bool,
 @click.option("--backup-to", type=_PathArg(file_okay=False), default=None, help="백업 세트를 만들 폴더다.")
 @click.option("--pause", type=click.IntRange(min=0, max=3600), default=0, show_default=True, metavar="SECONDS",
               help="임베딩 묶음(32건) 사이에 쉴 초. 임베딩 서버를 다른 일과 같이 쓸 때 준다.")
+@click.option("--rebuild-vectors", "rebuild_list", type=_PathArg(exists=True, dir_okay=False), default=None,
+              metavar="JSONL", help="벡터를 원격 임베딩으로 다시 만들 행의 목록. 줄마다 id와 vector_sha를 읽는다. "
+                                    "목록의 행은 벡터가 그대로일 때만 고친다. 목록에 없는 어긋난 행도 함께 고친다. "
+                                    "--all과 함께 준다.")
 def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...], apply_changes: bool,
-                      plan_sha256: str | None, backup_to: str | None, pause: int) -> None:
+                      plan_sha256: str | None, backup_to: str | None, pause: int, rebuild_list: str | None) -> None:
     """어긋난 노드 행을 고친다(#951, #305). 기본은 읽기 전용 계획이다. 단일 SQLite 배치만 받는다.
 
     있는 그래프 노드와 엣지는 바꾸지 않는다. 절차는 docs/pack-contract-layer.md의 "어긋난 행의 수리"
@@ -2843,6 +2847,8 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
         raise click.UsageError("PACK_ID와 --all 가운데 하나만 준다.")
     if apply_changes != bool(plan_sha256 and backup_to) or (not apply_changes and (plan_sha256 or backup_to)):
         raise click.UsageError("--apply, --plan-sha256, --backup-to는 함께 준다.")
+    if rebuild_list and not whole:
+        raise click.UsageError("--rebuild-vectors는 --all과 함께 준다.")
     from opencrab.auth import LocalPrincipalRequiredError, require_local_principal
     from opencrab.config import get_settings
     from opencrab.pack import repair
@@ -2851,8 +2857,9 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
     cfg = get_settings()
     stores = None
     try:
+        rebuild = repair.read_rebuild_list(rebuild_list) if rebuild_list else None
         principal = require_local_principal()
-        plan = repair.plan(cfg, principal, pack_id, accept=frozenset(accept))
+        plan = repair.plan(cfg, principal, pack_id, accept=frozenset(accept), rebuild=rebuild)
         result = plan.public()
         if apply_changes:
             stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, json_errors=True)

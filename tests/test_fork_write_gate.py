@@ -337,6 +337,9 @@ class _SourceDocs:
     def get_source(self, source_id):  # noqa: ARG002
         return self._existing
 
+    def foreign_node_ids(self, ids, pack_id, *, graph):
+        return set()
+
     # #74: `write_source`'s graph leg runs the node-level identity guard
     # against this same `docs` double (its `doc_nodes` row, distinct from
     # `get_source`'s `doc_sources` row). A missing probe method on an
