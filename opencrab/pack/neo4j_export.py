@@ -46,6 +46,14 @@ def _resolve_space(props: dict[str, Any]) -> str:
     return props.get("space") or props.get("ontology_space") or ""
 
 
+def display_label(props: dict[str, Any], node_id: str) -> str:
+    return props.get("label") or props.get("name") or props.get("title") or node_id
+
+
+def evidence_refs(props: dict[str, Any]) -> list[Any]:
+    return props.get("evidence_refs") or props.get("evidence_ids") or []
+
+
 def _normalise_node(row: dict[str, Any]) -> dict[str, Any]:
     """Normalise an ``export_nodes_scoped`` row into OpenCrab Pack v1 shape."""
     props = _clean_props(row.get("props"))
@@ -55,12 +63,12 @@ def _normalise_node(row: dict[str, Any]) -> dict[str, Any]:
         "kind": "node",
         "payload": {
             "id": node_id,
-            "label": props.get("label") or props.get("name") or props.get("title") or node_id,
+            "label": display_label(props, node_id),
             "space": _resolve_space(props),
             "node_type": props.get("node_type") or props.get("type") or (labels[0] if labels else ""),
             "labels": labels,
             "properties": public_properties(props),
-            "evidence_refs": props.get("evidence_refs") or props.get("evidence_ids") or [],
+            "evidence_refs": evidence_refs(props),
         },
     }
 
@@ -78,7 +86,7 @@ def _normalise_edge(row: dict[str, Any]) -> dict[str, Any]:
         "relation": str(row.get("relation") or rel_props.get("relation") or "").lower(),
         "properties": rel_props,
         "confidence": rel_props.get("confidence"),
-        "evidence_refs": rel_props.get("evidence_refs") or rel_props.get("evidence_ids") or [],
+        "evidence_refs": evidence_refs(rel_props),
         "source_labels": row.get("source_labels") or [],
         "target_labels": row.get("target_labels") or [],
     }

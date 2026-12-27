@@ -198,6 +198,7 @@ CLASSIFIED: dict[tuple[str, str], tuple[str, str]] = {
     ("opencrab/stores/pg_graph_store.py", "__init__"): ("maintenance", "store open and schema check"),
     ("opencrab/stores/pg_graph_store.py", "_init_db"): ("maintenance", "schema creation and check"),
     ("opencrab/stores/pg_graph_store.py", "_classify_schema"): ("maintenance", "schema state check"),
+    ("opencrab/stores/pg_graph_store.py", "_identity_schema"): ("maintenance", "schema state check"),
     ("opencrab/stores/_sql_graph_base.py", "count_nodes"): (
         "maintenance", "whole-store node count for operator scripts (seed and benchmark)",
     ),

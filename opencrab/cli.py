@@ -1915,6 +1915,39 @@ def packs() -> None:
     """Inspect and maintain local OpenCrab packs."""
 
 
+@packs.command("export")
+@click.argument("pack")
+@click.option("-o", "--output", required=True, type=_PathArg(), metavar="FILE.zip", help="새 ZIP 파일을 지정한다.")
+def packs_export(pack: str, output: str) -> None:
+    """읽을 수 있는 팩 하나의 그래프와 원문을 Pack v1 ZIP으로 내보낸다."""
+    import signal
+    import threading
+
+    from opencrab.config import get_settings
+    from opencrab.pack import export
+    from opencrab.versions.admin import AdminError
+
+    def terminate(signum, frame):
+        raise SystemExit(143)
+
+    _show_run_log(export.__name__)
+    main_thread = threading.current_thread() is threading.main_thread()
+    if main_thread:
+        previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        result = export.export_pack(get_settings(), pack, Path(output))
+    except AdminError as exc:
+        result = exc.payload()
+    except Exception as exc:
+        result = AdminError(export.error_name(exc), export.error_detail(exc)).payload()
+    finally:
+        if main_thread:
+            signal.signal(signal.SIGTERM, previous)
+    click.echo(json.dumps(result, ensure_ascii=False))
+    if "error" in result:
+        raise SystemExit(1)
+
+
 @packs.command("move-nodes")
 @click.option("--from", "source", default=None, help="원 팩 id를 지정한다.")
 @click.option("--to", "target", default=None, help="목적 팩 id를 지정한다.")

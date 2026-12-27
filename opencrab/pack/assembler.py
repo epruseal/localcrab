@@ -100,13 +100,20 @@ def _quality_report(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], ev
 
     node_ref_total, node_ref_missing, _ = _evidence_ref_stats(nodes, evidence_ids)
     edge_ref_total, edge_ref_missing, edge_with_refs = _evidence_ref_stats(edges, evidence_ids)
-    total_refs = node_ref_total + edge_ref_total
-    total_missing = node_ref_missing + edge_ref_missing
 
     broken_edges = sum(1 for edge in edges if edge.get("from_id") not in node_ids or edge.get("to_id") not in node_ids)
     referenced_ids = {edge.get("from_id") for edge in edges} | {edge.get("to_id") for edge in edges}
     orphan_nodes = sum(1 for node in nodes if node.get("id") not in referenced_ids)
 
+    return quality_report(len(edges), orphan_nodes, broken_edges, node_ref_total, node_ref_missing,
+                          edge_ref_total, edge_ref_missing, edge_with_refs)
+
+
+def quality_report(edge_count: int, orphan_nodes: int, broken_edges: int,
+                   node_ref_total: int, node_ref_missing: int, edge_ref_total: int,
+                   edge_ref_missing: int, edge_with_refs: int) -> dict[str, Any]:
+    total_refs = node_ref_total + edge_ref_total
+    total_missing = node_ref_missing + edge_ref_missing
     status = "pass" if total_missing == 0 and broken_edges == 0 else "warn"
     return {
         "status": status,
@@ -114,8 +121,8 @@ def _quality_report(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], ev
             "evidence_coverage": _ratio(total_refs, total_missing),
             "node_evidence_integrity": _ratio(node_ref_total, node_ref_missing),
             "edge_evidence_integrity": _ratio(edge_ref_total, edge_ref_missing),
-            "relationship_evidence_coverage": round(edge_with_refs / len(edges), 4) if edges else None,
-            "graph_reference_integrity": round((len(edges) - broken_edges) / len(edges), 4) if edges else None,
+            "relationship_evidence_coverage": _ratio(edge_count, edge_count - edge_with_refs),
+            "graph_reference_integrity": _ratio(edge_count, broken_edges),
         },
         "checks": {
             "grammar": "not_run",
@@ -135,12 +142,27 @@ def _quality_report(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], ev
 
 
 def _manifest(pack_id: str, title: str, nodes: list[dict[str, Any]], edges: list[dict[str, Any]], evidence: list[dict[str, Any]], root: Path) -> dict[str, Any]:
-    nodes_path = root / "graph/nodes.jsonl"
-    edges_path = root / "graph/edges.jsonl"
-    evidence_path = root / "evidence/index.jsonl"
-    quality_path = root / "quality/report.json"
-    neo4j_path = root / "neo4j/opencrab_ingest.jsonl"
-    files = [path for path in root.rglob("*") if path.is_file()]
+    files: dict[str, Any] = {
+        path.relative_to(root).as_posix(): {"bytes": path.stat().st_size}
+        for path in root.rglob("*") if path.is_file()
+    }
+    for name in _HASH_FILES.values():
+        files[name]["sha256"] = file_sha256(root / name)
+    quality = json.loads((root / "quality/report.json").read_text(encoding="utf-8"))
+    return manifest(pack_id, title, len(nodes), len(edges), files, quality,
+                    len(evidence), sum(item.get("kind") == "image_context" for item in evidence))
+
+
+_HASH_FILES = {
+    "nodes_sha256": "graph/nodes.jsonl",
+    "edges_sha256": "graph/edges.jsonl",
+    "evidence_sha256": "evidence/index.jsonl",
+    "neo4j_opencrab_ingest_sha256": "neo4j/opencrab_ingest.jsonl",
+}
+
+
+def manifest(pack_id: str, title: str, nodes: int, edges: int, files: dict[str, Any],
+             quality: dict[str, Any], evidence: int = 0, images: int = 0) -> dict[str, Any]:
     return {
         "format_version": "opencrab-pack-v1",
         "pack_id": pack_id,
@@ -154,21 +176,18 @@ def _manifest(pack_id: str, title: str, nodes: list[dict[str, Any]], edges: list
         "counts": {
             "documents": 0,
             "chunks": 0,
-            "images": sum(1 for item in evidence if item.get("kind") == "image_context"),
-            "evidence": len(evidence),
-            "nodes": len(nodes),
-            "edges": len(edges),
+            "images": images,
+            "evidence": evidence,
+            "nodes": nodes,
+            "edges": edges,
             "files": len(files),
-            "bytes": sum(path.stat().st_size for path in files),
+            "bytes": sum(item["bytes"] for item in files.values()),
         },
         "limits": {"split_recommended": False, "staged_ingest_recommended": False, "reason": None},
-        "quality": json.loads(quality_path.read_text(encoding="utf-8"))["summary"],
+        "quality": quality["summary"],
         "retrieval_hints": {"relation_cues": [], "benchmark_focus": ["relationship_questions", "multi_hop", "hallucination_guard"]},
         "hashes": {
-            "nodes_sha256": file_sha256(nodes_path),
-            "edges_sha256": file_sha256(edges_path),
-            "evidence_sha256": file_sha256(evidence_path),
-            "neo4j_opencrab_ingest_sha256": file_sha256(neo4j_path),
+            **{key: files[name]["sha256"] for key, name in _HASH_FILES.items()},
             "pack_sha256": None,
         },
         "artifacts": {
@@ -210,27 +229,26 @@ def _load_graph_data(source: Path) -> tuple[list[dict[str, Any]], list[dict[str,
     return nodes, edges, evidence, ingest_src, ingest_rows
 
 
-def _write_neo4j_artifacts(
-    source: Path,
-    root: Path,
-    ingest_src: Path,
-    ingest_rows: list[dict[str, Any]],
-    nodes: list[dict[str, Any]],
-    edges: list[dict[str, Any]],
-) -> None:
-    if not _copy_if_exists(ingest_src, root / "neo4j/opencrab_ingest.jsonl"):
-        _write_jsonl(root / "neo4j/opencrab_ingest.jsonl", ingest_rows)
-    _copy_if_exists(source / "neo4j/export_status.json", root / "neo4j/export_status.json")
-    if not (root / "neo4j/export_status.json").exists():
-        _write_json(root / "neo4j/export_status.json", {"status": "not_run", "nodes": len(nodes), "edges": len(edges)})
-    if not _copy_if_exists(source / "neo4j/import.cypher", root / "neo4j/import.cypher"):
-        (root / "neo4j/import.cypher").write_text("// Import graph/nodes.jsonl and graph/edges.jsonl into Neo4j before export.\n", encoding="utf-8")
+def static_artifacts(title: str, nodes: int, edges: int) -> dict[str, Any]:
+    return {
+        "neo4j/export_status.json": {"status": "not_run", "nodes": nodes, "edges": edges},
+        "neo4j/import.cypher": (
+            "// Import graph/nodes.jsonl and graph/edges.jsonl into Neo4j before export.\n"
+        ),
+        "sample_queries.json": {"queries": []},
+        "community_reports.json": {"reports": []},
+        "README.md": f"# {title}\n\nOpenCrab Pack v1 artifact assembled by LocalCrab.\n",
+    }
 
 
-def _write_static_artifacts(root: Path, title: str) -> None:
-    _write_json(root / "sample_queries.json", {"queries": []})
-    _write_json(root / "community_reports.json", {"reports": []})
-    (root / "README.md").write_text(f"# {title}\n\nOpenCrab Pack v1 artifact assembled by LocalCrab.\n", encoding="utf-8")
+def _write_static_artifacts(source: Path, root: Path, artifacts: dict[str, Any]) -> None:
+    for name, value in artifacts.items():
+        if name.startswith("neo4j/") and _copy_if_exists(source / name, root / name):
+            continue
+        if isinstance(value, str):
+            (root / name).write_text(value, encoding="utf-8")
+        else:
+            _write_json(root / name, value)
 
 
 def _zip_root(root: Path, output: Path) -> None:
@@ -280,8 +298,9 @@ def assemble_pack_v1(
         _write_jsonl(root / "evidence/index.jsonl", evidence)
         _write_json(root / "quality/report.json", _quality_report(nodes, edges, evidence))
 
-        _write_neo4j_artifacts(source, root, ingest_src, ingest_rows, nodes, edges)
-        _write_static_artifacts(root, title)
+        if not _copy_if_exists(ingest_src, root / "neo4j/opencrab_ingest.jsonl"):
+            _write_jsonl(root / "neo4j/opencrab_ingest.jsonl", ingest_rows)
+        _write_static_artifacts(source, root, static_artifacts(title, len(nodes), len(edges)))
 
         manifest = _manifest(pack_id, title, nodes, edges, evidence, root)
         _write_json(root / "manifest.json", manifest)

@@ -420,7 +420,9 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         return bool(self._set_optional_indexes((EDGE_IN_INDEX,), present, check))
 
     @staticmethod
-    def _classify_schema(conn: sqlite3.Connection, *, problems: list[str] | None = None) -> str:
+    def _classify_schema(
+        conn: sqlite3.Connection, *, identity_only: bool = False, problems: list[str] | None = None,
+    ) -> str:
         def partial(reason: str) -> str:
             if problems is not None:
                 problems.append(reason)
@@ -484,6 +486,14 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
             ("to_id", "TEXT", 1, 5, None, 0),
             ("properties", "TEXT", 1, 0, "'{}'", 0),
         )
+
+        if identity_only:
+            # Export needs unique identities even when optional indexes are absent.
+            if node_meta == target_node and edge_meta == target_edge:
+                return "target"
+            if node_meta == legacy_node and edge_meta == legacy_edge:
+                return "legacy"
+            return "partial"
 
         # SQLite can report a PK column's nullability differently for some
         # historical table declarations.  The target renderer explicitly
