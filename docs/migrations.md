@@ -435,7 +435,7 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
 | `scripts/migrate_graph_identity.py` | SQL 그래프를 전역 노드 식별 방식으로 계획하고 적용한다. PostgreSQL에서는 서비스를 멈추고 적용한다 | 거부한다. 새 설치와 `storage import`는 새 형식의 그래프만 만든다. 옛 형식의 그래프는 병합하기 전에 다섯 파일에서 이관한다. 이미 합쳤으면 [5절](#이미-합친-단일-파일에-복합-키-그래프가-있을-때)을 따른다 |
 | `scripts/migrate_add_binary_quantization.py` | 기존 vec0 표에 binary 양자화 벡터를 채운다 | 거부한다. [23절](#23-새-설치의-단일-파일)을 본다 |
 | `scripts/backfill_space.py` | 벡터와 문서 소스 기록에 `space`를 채운다 | 거부한다. 옛 적재가 남긴 다섯 파일의 행만 고친다 |
-| `scripts/reconcile_doc_graph_nodes.py` | 그래프와 문서 저장소의 노드 키 집합을 진단하고 보정한다. PostgreSQL에서는 서비스를 멈추고 실행한다. | 진단만 한다. `opencrab packs repair-rows --all`로 수리 계획을 확인한다. |
+| `scripts/reconcile_doc_graph_nodes.py` | 그래프와 문서 저장소의 노드 키 집합을 진단하고 보정한다. 적용(`--apply`)은 다섯 파일과 PostgreSQL 모두 서비스를 멈추고 한다. | 진단만 한다. `opencrab packs repair-rows --all`로 수리 계획을 확인한다. |
 
 `reconcile_doc_graph_nodes.py`는 역채움과 승격 모두 쓰기 직전에 원본을 다시 읽는다.
 재조회와 쓰기 사이에 다른 쓰기가 끼어들 수 있다. 다섯 파일에서도 서비스를 멈추고 다른 쓰기가 끝난 뒤 적용한다.
