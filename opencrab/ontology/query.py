@@ -32,7 +32,7 @@ from typing import Any
 from opencrab.common import provenance as _provenance
 from opencrab.common.pack_anchor import without_fork_source
 from opencrab.common.pack_tags import canonicalize_pack_alias
-from opencrab.grammar.manifest import SPACES
+from opencrab.grammar.manifest import SPACES, node_space
 from opencrab.observability.db_errors import redacted_chain_text
 from opencrab.observability.error_origin import type_or_action
 from opencrab.observability.search_trace import observed, span
@@ -42,6 +42,7 @@ from opencrab.ontology import claim_status as _claim_status
 from opencrab.ontology import leg_failure as _leg_failure
 from opencrab.ontology import result_text as _result_text
 from opencrab.ontology.builder import node_vector_metadata
+from opencrab.ontology.impact import node_name
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.rerank_server import RerankFailedError, RerankServer
@@ -117,6 +118,9 @@ _EDGE_WEIGHTS: dict[str, float] = {
     "CONTRADICTS": 0.5,
 }
 _DEFAULT_EDGE_SCORE: float = 0.5
+# #1151: a result shows this many relations of its node, but not when the node is a source.
+_RELATIONS_SHOWN = 5
+_SOURCE_SPACES = frozenset({"evidence", "resource"})
 _BM25_NODE_LIMIT = int(os.getenv("OPENCRAB_BM25_NODE_LIMIT", "50000"))
 
 # #506: OPENCRAB_BM25_CHAR_BUDGET ends the window once the running stored length
@@ -225,6 +229,9 @@ class QueryResult:
     # #663: the score of the rerank server for this question and this text. Servers use different ranges.
     # None, and no key in to_dict(), when no model read the result.
     relevance: float | None = None
+    # #1151: the stored relations of the node (``_add_relations``). None, and no key in to_dict(), without one.
+    relations: list[dict[str, Any]] | None = None
+    more_relations: bool = False
     # #1323: the result that this one is folded into shows this ``text``, so an answer does not give it
     # again. The object keeps it, because the article check (#664) reads it.
     text_repeated: bool = field(default=False, repr=False)
@@ -247,6 +254,10 @@ class QueryResult:
             out["arrivals"] = self.arrivals
         if self.relevance is not None:
             out["relevance"] = self.relevance
+        if self.relations:
+            out["relations"] = self.relations
+        if self.more_relations:
+            out["more_relations"] = True
         return out
 
     def to_cap_item(self) -> dict[str, Any]:
@@ -2362,6 +2373,7 @@ class HybridQuery:
         # Convert back to QueryResult
         with span("result_convert"):
             results = [to_result(item) for item in merged]
+        self._add_relations(results, pack_ids, spaces, read_shown, warnings)
         if unread and self._graph.available:  # A closed store has its own line already.
             warnings.append(_leg_failure.revisions_unread(len(unread)))
         # The best of all that the model read, so a small ``limit`` changes nothing.
@@ -2519,6 +2531,53 @@ class HybridQuery:
             more = sum(entry[0] != key for entry in own)
             links[node_id] = {**context, "more_edges": more} if more else context
         return links
+
+    @observed("query.relations")
+    def _add_relations(
+        self, results: list[QueryResult], pack_ids: list[str], spaces: list[str] | None,
+        read_shown: Callable[[str], dict[str, Any] | None], warnings: list[str],
+    ) -> None:
+        """Give the stored relations of its node to each result that is not a source (#1151).
+
+        A related node seldom comes high enough to be a result, and an answer without it looks as if
+        nothing is related. The rank is final here and does not change. The neighbours, their order
+        and their scope are those of the graph leg. ``find_neighbors`` gives one edge for a neighbour,
+        so the other edges to the same nodes come from a second read, after the first ones.
+        """
+        tried = failed = 0
+        errors: set[str] = set()
+        for result in results:
+            node_id = result.node_id
+            node = read_shown(node_id) if node_id and not is_revision(node_id) else None
+            if node is None or node_space(node.get("space"), node.get("node_type") or "") in _SOURCE_SPACES:
+                continue
+            if (result.metadata.get("pack_id") or node.get("pack_id")) != node.get("pack_id"):
+                continue  # The text is of a source row in another pack, so this is not its node (#1343).
+            tried += 1
+            try:
+                near = self._graph.find_neighbors(
+                    node_id=node_id, direction="both", depth=1, limit=_RELATIONS_SHOWN + 1,
+                    pack_ids=pack_ids, include_unpackaged=False, spaces=spaces,
+                )
+                keys = [(n["from_id"], n["relation_type"], n["to_id"]) for n in near]
+                names = {n["to_id"] if n["from_id"] == node_id else n["from_id"]: node_name(n["properties"]) for n in near}
+                if 0 < len(near) <= _RELATIONS_SHOWN:
+                    keys += [
+                        key for edge in self._graph.edges_among_scoped([node_id, *names], pack_ids, spaces)
+                        if (key := (edge["from_id"], edge["relation"], edge["to_id"])) not in keys and node_id in (key[0], key[2])
+                    ]
+            except Exception as exc:
+                failed += 1
+                errors.add(type(exc).__name__)
+                continue
+            result.relations = [
+                {"relation": relation, "from_id": from_id, "to_id": to_id, "name": names[to_id if from_id == node_id else from_id]}
+                for from_id, relation, to_id in keys[:_RELATIONS_SHOWN]
+            ] or None
+            result.more_relations = len(keys) > _RELATIONS_SHOWN
+        if failed:
+            logger.warning("Reading the relations failed for %d of %d results: %s", failed, tried, sorted(errors))
+            warnings.append(_leg_failure.relations_failed(failed, tried))
 
     @observed("query.node_texts")
     def _tag_shown_bodies(

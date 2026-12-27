@@ -708,6 +708,7 @@ opencrab status
 - `ontology_get_source_range`는 글자 중간에 걸린 시작과 끝을 거부하지 않고 그 글자의 첫 바이트로 내려 답한다(#1274). 그래서 답의 `offset_bytes`가 요청보다 앞일 수 있다. 이어 읽을 때는 답의 `next_offset_bytes`에서 시작한다. 요청한 시작에 답의 `length_bytes`를 더하면 글자가 빠질 수 있다.
 - `ontology_get_node`의 응답에 `source`가 있을 수 있다(#1296). 같은 id의 원문의 앞부분과 `ontology_get_source_range`에 넘길 `source_locator`다. 노드가 없고 원문만 있는 id는 `found: false`에 `source`가 함께 온다(#1312). 원문을 읽지 못했으면 `warnings`가 있다. 부르는 도중에 팩이 거듭 읽기 범위에서 빠지면 `read_scope_changed` 오류다([모양](mcp-tool-catalog.md#ontology_query-결과의-글과-팩-범위-1068)). `ontology_list_nodes`와 `ontology_list_edges`도 이 오류를 낸다(#1316).
 - `ontology_query`는 실행한 검색이 모두 실패하면 빈 결과 대신 `{"error": "search_failed", ...}`로 답한다(#1128). 일부만 실패하면 `warnings`에 실패한 단계의 줄이 있다. CLI `query`는 모두 실패하면 종료 코드가 1이고, 일부만 실패하면 표준 오류에 `warning:` 줄을 쓴다. 줄의 뜻은 [ARCHITECTURE 20절](ARCHITECTURE.md#20-검색-단계의-실패-1128)에 있다.
+- `ontology_query`의 결과가 자료가 아닌 노드이면 `relations`가 있을 수 있다(#1151). 더 있으면 `more_relations`가 `true`다. 그만큼 응답이 길어진다. REST와 CLI도 같다.
 - 노드가 맞은 질의 결과의 `text`에 지문(16진수 32자 이상)인 속성을 적지 않는다. MCP가 `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다(#1116). 값은 `ontology_get_node`에 있고, 그 id의 노드가 있으면 `canonical`에도 있다.
 - `canonical.document_id`는 읽을 수 있는 노드가 있는 값만 준다(#1150). 전에는 노드에 적힌 `source_id`를 확인 없이 주었다. 노드가 없으면 `null`이고 `unresolved_fields`에 적는다.
 - 제목만 맞은 근거의 `text`가 저장된 본문으로 시작하고, `metadata`에 그 본문의 `provenance`와 `document_id`가 있다(#1149). 본문이 항목 상한보다 길면 제목은 `text`에 없다. 본문만 맞은 근거에도 같은 id의 노드에 적힌 출처가 있다.

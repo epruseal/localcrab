@@ -43,6 +43,7 @@ _FULL_NODE_TOOL = "ontology_get_node"
 _SOURCE_LOCATOR_VERSION = "1"
 _FOLD_KEY = "folded_duplicates"
 _GRAPH_CONTEXT_SKIP = ("anchor_id", "edge_endpoints", "edge", "version_ref")
+_RELATION_SKIP = ("from_id", "to_id")
 # #810 HS1 (design 8.2): identifier fields of a version block are not cut.
 _VERSION_SKIP = ("logical_id", "version_id", "content_id", "jurisdiction", "source_key",
                  "parallel_key", "version_key", "time_zone")
@@ -263,6 +264,14 @@ def cap_query_item(
     )
     if context_changed:
         updates["graph_context"] = new_context
+
+    if "relations" in public_item:  # #1151
+        relations = [
+            _cap(entry, ["relations", index], limit, cuts, _RELATION_SKIP)
+            for index, entry in enumerate(public_item["relations"])
+        ]
+        if any(changed for _entry, changed in relations):
+            updates["relations"] = [entry for entry, _changed in relations]
 
     # #810 HS1: the version block and the arrival list. Both are absent outside a
     # version store, so an item there keeps its old shape.
