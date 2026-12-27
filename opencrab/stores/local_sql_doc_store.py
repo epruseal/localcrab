@@ -54,7 +54,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from opencrab.locking import StoreBootstrapLockTimeoutError
-from opencrab.ontology.text_cues import RARE_NAME
+from opencrab.ontology.text_cues import RARE_NAME, WordHits
 from opencrab.stores import _node_bm25_cache as _ncache
 from opencrab.stores import _node_bm25_sqlite as _nbm
 from opencrab.stores import _source_change_log as _changes
@@ -1211,7 +1211,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         if not self._conn:
             return []
         rows = self._keyword_ranked(query, pack_ids, spaces, limit, version)
-        out: list[dict[str, Any]] = []
+        out = WordHits(absent_names=rows.absent_names)
         skipped = 0
         for hit, row in rows:
             meta = _hit_metadata(row["meta"])
@@ -1258,7 +1258,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         spaces: list[str] | None,
         limit: int,
         version: Any = None,
-    ) -> list[tuple[_frank.Hit, Any]]:
+    ) -> WordHits:
         """Rank in one read snapshot and read the rows of the first ``limit`` hits.
 
         When the thread connection has no transaction, the store opens the
@@ -1277,12 +1277,13 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         cache = self._fts_scope_cache
         open_cache = self._fts_cache_opener(conn) if own else None
 
-        def attempt(open_cache: Any) -> list[tuple[_frank.Hit, Any]] | None:
-            hits = _frank.rank(conn, query, scope, committed=own, open_cache=open_cache).top(limit)
+        def attempt(open_cache: Any) -> WordHits | None:
+            ranked = _frank.rank(conn, query, scope, committed=own, open_cache=open_cache)
             if version is not None:
                 # #810 HS1 (design 13): the record line of this snapshot.
                 version.check_epoch(conn)
-            return self._keyword_rows(conn, scope, hits)
+            rows = self._keyword_rows(conn, scope, ranked.top(limit))
+            return None if rows is None else WordHits(rows, absent_names=ranked.absent_names)
 
         with self._own_tx(conn) if own else contextlib.nullcontext():
             try:

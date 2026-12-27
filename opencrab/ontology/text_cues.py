@@ -209,13 +209,21 @@ class WordHits(list[Any]):
     ``counts`` is ``(documents, {term of the question: documents with it})``. A term that no
     document has can be absent. The reranker weighs the words of the question with it. A plain
     list has no counts, so each word then has the same weight.
+
+    ``absent_names`` has the names of the question, in lower case, that no document has, alone or
+    in a form that the search counts (#1302). It is None when the search cannot tell. A search
+    without a hit can still have counted the names.
     """
 
     counts: WordCounts = (0, {})
+    absent_names: frozenset[str] | None = None
 
-    def __init__(self, hits: Iterable[Any] = (), counts: WordCounts = (0, {})) -> None:
+    def __init__(
+        self, hits: Iterable[Any] = (), counts: WordCounts = (0, {}), absent_names: frozenset[str] | None = None,
+    ) -> None:
         super().__init__(hits)
         self.counts = counts
+        self.absent_names = absent_names
 
 
 class Form(NamedTuple):
