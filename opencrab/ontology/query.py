@@ -2196,7 +2196,7 @@ class HybridQuery:
                 similar = self._similarities(
                     question, merged, vector_hits, fts_hits, pack_ids=pack_ids, spaces=spaces, version=version, changed=changed,
                 )
-                merged = by_similarity(mix_similarity(merged, similar), question, similar)
+                merged = by_similarity(mix_similarity(merged, similar, merged.cover), question, similar)
                 if similar and not vector_hits and embed_trace.last_from_fallback:
                     warnings.append(_EMBED_FALLBACK_WARNING)  # #709: without a vector hit the line above is not there.
             merged = raise_named(merged, question, bm25_hits)

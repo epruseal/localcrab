@@ -132,7 +132,7 @@ def unmixed(monkeypatch):
     """섞기가 없는 제품의 답을 준다. 대조군이다."""
     def ask(env: _Env, **kw: Any) -> Any:
         with monkeypatch.context() as patch:
-            patch.setattr(query_module, "mix_similarity", lambda items, _similarity: items)
+            patch.setattr(query_module, "mix_similarity", lambda items, _similarity, _cover: items)
             return env.ask(**kw)
 
     return ask
@@ -185,12 +185,22 @@ def test_a_near_text_goes_before_a_text_that_shares_only_an_expression(seeded, u
     assert scores == sorted(scores, reverse=True) and all(0 < s <= 1.5 for s in scores)
 
 
-def test_the_score_is_the_mean_of_the_rank_score_and_the_similarity(seeded, unmixed):
+def _ask_and_weight(env: _Env, **kw: Any) -> tuple[Any, float]:
+    """답과, 그 답의 점수에서 유사도가 받은 몫을 준다(#1338)."""
+    with patch.object(query_module, "mix_similarity", wraps=mix_similarity) as mix:
+        outcome = env.ask(**kw)
+    cover = mix.call_args.args[2]
+    assert 0 < cover < 1, "질문의 낱말 일부만 글에 있다"
+    return outcome, 1 + 2 * (1 - cover)
+
+
+def test_the_score_is_a_mean_of_the_rank_score_and_the_similarity(seeded, unmixed):
     before = {r.node_id: r.score for r in unmixed(seeded, limit=8).results}
-    after = {r.node_id: r.score for r in seeded.ask(limit=8).results}
+    outcome, weight = _ask_and_weight(seeded, limit=8)
+    after = {r.node_id: r.score for r in outcome.results}
     assert {"near", "far", "other"} <= before.keys() & after.keys()
     for node, _, cosine in (NEAR, FAR, OTHER):
-        assert after[node] == pytest.approx((before[node] + cosine) / 2, abs=1e-3)
+        assert after[node] == pytest.approx((before[node] + weight * cosine) / (1 + weight), abs=1e-3)
 
 
 def test_a_result_without_a_vector_counts_as_one_in_the_middle():
@@ -225,10 +235,10 @@ def test_the_row_that_the_keyword_search_found_is_read(env):
     env.add(*NEAR)
     env.add_crowd()
     env.add("far", FAR[1], 0.32, row="far-chunk")
-    got = env.ask(limit=8)
+    got, weight = _ask_and_weight(env, limit=8)
     assert env.reads == [(["far", "far-chunk"], ["a"])]
     [far] = [r for r in got.results if r.node_id == "far"]
-    assert far.score == pytest.approx((_rank_score(env, "far") + 0.32) / 2, abs=1e-3)
+    assert far.score == pytest.approx((_rank_score(env, "far") + weight * 0.32) / (1 + weight), abs=1e-3)
 
 
 def _rank_score(env: _Env, node: str, **kw: Any) -> float:
@@ -494,8 +504,8 @@ def test_both_rankings_of_a_preferred_pack_have_the_similarity(seeded, monkeypat
     rankings: list[list[str]] = []
     mix = query_module.mix_similarity
 
-    def watched(items: list[dict[str, Any]], similarity: Any) -> list[dict[str, Any]]:
-        out = mix(items, similarity)
+    def watched(items: list[dict[str, Any]], similarity: Any, cover: float) -> list[dict[str, Any]]:
+        out = mix(items, similarity, cover)
         rankings.append([i["node_id"] for i in out if i["node_id"] in ("near", "far")])
         assert similarity["far"] == pytest.approx(0.32, abs=1e-6)
         return out
@@ -555,7 +565,7 @@ def test_a_revision_has_the_similarity_of_its_nearest_source(versions, monkeypat
     search, mix, seen = versions.hybrid._vector_search, query_module.mix_similarity, []
     monkeypatch.setattr(versions.hybrid, "_vector_search",
                         lambda *a, **kw: [r for r in search(*a, **kw) if r.node_id != revision])
-    monkeypatch.setattr(query_module, "mix_similarity", lambda items, found: seen.append(found) or mix(items, found))
+    monkeypatch.setattr(query_module, "mix_similarity", lambda items, found, cover: seen.append(found) or mix(items, found, cover))
     answer = versions.query("zz-near alpha", spaces=spaces)
     assert revision in [r["node_id"] for r in answer["results"]], answer
     assert seen[0][revision] == pytest.approx(0.8, abs=1e-5) and seen[0]["plain"] == pytest.approx(0.98, abs=1e-3)
