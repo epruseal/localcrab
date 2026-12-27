@@ -638,6 +638,8 @@ def test_a_one_letter_name_counts_only_where_no_longer_word_matches() -> None:
              PackInfo(pack_id="prose", description="혈 맥"), PackInfo(pack_id="number", title="3 권")]
     assert _found("고혈압 혈 맥 침 뜸", packs) == [("long", 3.0), ("letters", 0.4)]
     assert _found("3", packs) == []
+    both = PackInfo(pack_id="both", title="고혈압 맥")  # 긴 낱말로 찾은 팩에는 한 글자 이름을 더하지 않는다.
+    assert _found("고혈압 맥", [both]) == [("both", score_pack("고혈압 맥", both)[0])]
     many = "가나다라마바사아자차카타파하"
     words = " ".join(set(many) - {"가"})  # "가"는 조사라 세지 않는다.
     assert _found(words, [PackInfo(pack_id="p", title="x " + words)]) == [("p", 0.9)]

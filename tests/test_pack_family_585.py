@@ -326,6 +326,7 @@ class TestMcpFamilyQuery:
         ({"pack_ids": ["conv", FOREIGN_PRIVATE]}, [pack_selection.PACK_IDS_OUT_OF_SCOPE]),
         ({"pack_ids": ["nosuchpack"], "pack_family": "nosuchfamily"},
          [pack_selection.PACK_IDS_OUT_OF_SCOPE, pack_selection.PACK_FAMILY_EMPTY]),
+        ({"pack_ids": ["nosuchpack"], "limit": 5, "offset": 5}, [pack_selection.PACK_IDS_OUT_OF_SCOPE]),
         ({"pack_ids": ["conv"]}, []), ({"pack_family": FAMILY}, []), ({}, []),
     ])
     def test_a_wrong_pack_is_told_without_the_pack_filter(self, world, monkeypatch, provenance, kwargs, codes):

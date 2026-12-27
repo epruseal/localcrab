@@ -629,6 +629,7 @@ CLASSIFIED: dict[tuple[str, str], str] = {
     ("opencrab/ontology/query.py", "self:_bm25_invalidation_skipped"): "flag of a skipped invalidation, no data",
     ("opencrab/ontology/query.py", "self:state"): (
         "immutable memory BM25 state; same rule as self:_bm25, revision hits never leave it in a version scope"),
+    ("opencrab/ontology/pack_registry.py", "func:_joined_pattern"): "compiled pattern of a question word, no rows",
     ("opencrab/stores/sqlite_vec_store.py", "self:_ann_base"): (
         "bit matrix of every vector row; the candidates are cut from the accepted set of the call snapshot"),
     ("opencrab/stores/sqlite_vec_store.py", "self:_ann_cache"): "same as self:_ann_base",

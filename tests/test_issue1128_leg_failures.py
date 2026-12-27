@@ -275,7 +275,8 @@ def test_an_answer_without_a_failure_is_as_before(world, monkeypatch):
     empty = ask(world, question="qqqzzz")
     assert empty["results"] == [] and set(empty) == set(found)
     nothing = ask(world, pack_ids=["not-there"])
-    assert nothing["results"] == [] and set(nothing) == set(found)
+    assert nothing["results"] == [] and set(nothing) == {*found, "warnings"}  # #1299: 없는 팩을 말할 뿐이다.
+    assert nothing["warnings"] == nothing["pack_filter"]["warnings"]
 
 
 @pytest.fixture

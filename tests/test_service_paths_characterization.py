@@ -511,7 +511,9 @@ class TestQueryResponseMCP:
             "results",
             "selected_packs",
             "pack_filter",
+            "warnings",
         }
+        assert resp["warnings"] == resp["pack_filter"]["warnings"]  # #1299: 등록부에 없는 팩이다.
         assert resp["question"] == "alpha"
         assert resp["spaces_filter"] is None
         # #145: subject_id is the bind_test_principal fixture's principal
