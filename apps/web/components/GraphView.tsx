@@ -347,7 +347,6 @@ export default function GraphView({
             <line x1="12" y1="15" x2="20" y2="17" />
           </svg>
           <div style={{ fontSize: 14 }}>Graph is empty</div>
-          <div style={{ fontSize: 12, color: '#555' }}>Ingest data from the left panel to populate the graph.</div>
         </div>
       )}
       <div ref={tooltipRef} className="graph-tooltip" style={{ display: 'none' }} />

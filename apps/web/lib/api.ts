@@ -93,8 +93,6 @@ export interface QueryResult {
   metadata: Record<string, unknown>
 }
 
-export type SourceType = 'obsidian' | 'notion' | 'gdrive' | 'github'
-
 export type PackVisibility = 'private' | 'public-read' | 'public-fork'
 
 export interface OcPack {
@@ -135,34 +133,6 @@ export async function query(authToken: string, question: string, topK = 5, signa
     method: 'POST',
     authToken,
     body: { question, limit: topK },
-    signal,
-  })
-}
-
-/* ── Ingest (external sources) ───────────────────────────── */
-export async function ingestSource(
-  authToken: string,
-  sourceType: SourceType,
-  accessToken: string,
-  opts: {
-    sourceId?: string
-    sourceUrl?: string
-    query?: string
-    maxItems?: number
-  } = {},
-  signal?: AbortSignal
-) {
-  return requestJson('/api/ingest', {
-    method: 'POST',
-    authToken,
-    body: {
-      source_type: sourceType,
-      access_token: accessToken,
-      source_id: opts.sourceId,
-      source_url: opts.sourceUrl,
-      query: opts.query,
-      max_items: opts.maxItems ?? 25,
-    },
     signal,
   })
 }

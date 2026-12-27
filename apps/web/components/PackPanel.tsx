@@ -21,9 +21,7 @@ interface Props {
   packs: OcPack[]
   loading: boolean
   error: string | null
-  // §149 F2: same block condition as query/ingest (authState !== 'ok' ||
-  // tokenPending) -- a visibility change fired while the token is still
-  // debouncing would launch under the old activeToken (design-fix-v3.1 F2).
+  // Block visibility changes until the server accepts the current token.
   mutationsBlocked: boolean
   // v3.4 F-b: the active identity (same value RightPanel receives) -- a
   // token change clears per-row errors below, mirroring RightPanel's
@@ -48,10 +46,7 @@ export default function PackPanel({ packs, loading, error, mutationsBlocked, aut
   useEffect(() => { setRowError({}) }, [authToken])
 
   async function handleChange(packId: string, visibility: PackVisibility) {
-    // v3.2: the disabled attribute stops real users, but a programmatic
-    // dispatchEvent bypasses the browser's disabled-control suppression and
-    // still reaches this handler -- guard here too, mirroring RightPanel's
-    // handleQuery/handleIngest pattern (measured by scenario 24).
+    // A programmatic event can reach this handler even when the control is disabled.
     if (mutationsBlocked || pending[packId]) return
     setPending(p => ({ ...p, [packId]: true }))
     setRowError(p => {
