@@ -130,9 +130,31 @@ def _sources(settings: Settings, root: Path) -> list[Source]:
     return found
 
 
-def check_import(settings: Settings) -> list[Source]:
-    """가져올 수 있는 폴더인지 보고 원본을 돌려준다. 파일을 만들지 않는다."""
+class RollbackNeeded(layout.LayoutError):
+    """읽기 전용 연결이 되돌릴 수 없는 저널이 있다."""
+
+
+@contextmanager
+def _reading(path: Path, held: dict[Path, sqlite3.Connection] | None = None,
+             *, action: str = "count owner packs") -> Iterator[sqlite3.Connection]:
+    """잠근 파일은 다시 열지 않는다. 중첩해서 연 등록부의 오류에도 해당 파일 이름을 붙인다."""
     from opencrab.stores._legacy_data import _connect_read_only
+
+    try:
+        with nullcontext(held[path]) if held is not None else closing(_connect_read_only(path)) as conn:
+            yield conn
+    except sqlite3.Error as exc:
+        if (held is None and isinstance(exc, sqlite3.OperationalError)
+                and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK):
+            raise RollbackNeeded(
+                f"Cannot {action} because {path.name}-journal needs recovery. "
+                f"--apply will roll back the journal and {action} before moving files."
+            ) from exc
+        raise layout.LayoutError(f"{path.name}: {exc}") from exc
+
+
+def check_import(settings: Settings, *, notices: list[str] | None = None) -> list[Source]:
+    """가져올 수 있는 폴더인지 보고 원본을 돌려준다. DB는 읽기 전용으로 연다."""
     from opencrab.stores.factory import refuse_unready_folder
     from opencrab.stores.local_graph_store import LocalGraphStore
 
@@ -156,10 +178,15 @@ def check_import(settings: Settings) -> list[Source]:
         for item in sources:
             if item.name != "graph.db":
                 continue
-            with closing(_connect_read_only(item.path)) as conn:
-                # 빈 DB의 표는 적용할 때 사본에 만든다.
-                if LocalGraphStore._classify_schema(conn) not in ("fresh", "target"):
-                    raise layout.LayoutError(OLD_GRAPH)
+            try:
+                with _reading(item.path, action="check the graph schema") as conn:
+                    # 빈 DB의 표는 적용할 때 사본에 만든다.
+                    if LocalGraphStore._classify_schema(conn) not in ("fresh", "target"):
+                        raise layout.LayoutError(OLD_GRAPH)
+            except RollbackNeeded as exc:
+                # 적용은 잠근 원본의 사본에서 형식을 다시 확인한다.
+                if notices is not None:
+                    notices.append(str(exc))
         need = 2 * sum(item.size for item in sources) + _SPARE
         free = shutil.disk_usage(root).free
         if free < need:
@@ -170,7 +197,6 @@ def check_import(settings: Settings) -> list[Source]:
 def _unowned_sources(conn: sqlite3.Connection, sources: list[Source], held: dict[Path, sqlite3.Connection] | None) -> int:
     """팩 색인에서 찾은 누락 후보만 본다. source가 있을 때만 등록부를 읽는다."""
     from opencrab.pack import audit
-    from opencrab.stores._legacy_data import _connect_read_only
 
     table = audit._Table(conn, "doc_sources", "source_id", "metadata", False)
     registered: set[str] | None = None
@@ -178,7 +204,7 @@ def _unowned_sources(conn: sqlite3.Connection, sources: list[Source], held: dict
     for (tag,) in conn.execute(f"SELECT {audit._source_tag(table)} FROM {table.scan} WHERE {table.unowned}"):
         if tag is not None and registered is None:
             path = next(item.path for item in sources if item.name == "opencrab.db")
-            with nullcontext(held[path]) if held is not None else closing(_connect_read_only(path)) as registry:
+            with _reading(path, held) as registry:
                 registered = set()
                 if registry.execute("PRAGMA main.table_info(packs)").fetchone():
                     registered = {str(row[0]) for row in registry.execute("SELECT pack_id FROM packs")}
@@ -190,15 +216,15 @@ def _unowned_sources(conn: sqlite3.Connection, sources: list[Source], held: dict
 def owner_warning(settings: Settings, sources: list[Source], held: dict[Path, sqlite3.Connection] | None = None) -> str:
     """문서와 벡터의 소유 누락을 진단과 같은 식으로 센다. 잠근 파일은 다시 열지 않는다."""
     from opencrab.pack import audit
-    from opencrab.stores._legacy_data import _connect_read_only
 
     counts = dict.fromkeys(("doc_nodes", "doc_sources", "vectors"), 0)
+    warnings = []
     vector_path = _vector_path(settings)
     with _one_error():
         for item in sources:
             if item.name != "doc_store.db" and item.path != vector_path:
                 continue
-            with nullcontext(held[item.path]) if held is not None else closing(_connect_read_only(item.path)) as conn:
+            with _reading(item.path, held) as conn:
                 if item.name == "doc_store.db":
                     if conn.execute("PRAGMA main.table_info(doc_nodes)").fetchone():
                         table = audit._Table(conn, "doc_nodes", "node_id", "properties", False)
@@ -214,14 +240,18 @@ def owner_warning(settings: Settings, sources: list[Source], held: dict[Path, sq
                                 f"SELECT count(*) FROM {vectors.rowids} WHERE chunk_id IN (SELECT value FROM json_each(?))",
                                 (json.dumps(missing),)).fetchone()[0]
                     elif reason == "vector_layout_unknown":
-                        raise layout.LayoutError("Cannot check the vector owners. Check VECTOR_COLLECTION and the vector table.")
-    if not any(counts.values()):
+                        del counts["vectors"]
+                        warnings.append("Cannot count vector owners. Check VECTOR_COLLECTION and the vector table.")
+    if any(counts.values()):
+        summary = ", ".join(f"{name}={count}" for name, count in counts.items())
+        warnings.append(f"Rows without an owner pack: {summary}. "
+                        "Check 'opencrab packs backfill-pack-id' first. It skips nodes without paths (nodes_skipped). "
+                        "Use --assume-pack-id only if all skipped rows belong to one pack. "
+                        "Apply the plan and reload the originals. For mixed packs, reload into an empty store instead.")
+    if not warnings:
         return ""
-    summary = ", ".join(f"{name}={count}" for name, count in counts.items())
-    return (f"Rows without an owner pack: {summary}. The single file can refuse later writes to these rows. "
-            "If graph rows lack a pack id, run 'opencrab packs backfill-pack-id' on the separate files. "
-            "Review the plan and add --apply. Then reload the original data and check again. "
-            "Only --apply --accept-unowned imports these rows unchanged.")
+    warnings.append("Only --apply --accept-unowned imports these rows unchanged. The single file can refuse later writes.")
+    return " ".join(warnings)
 
 
 @contextmanager
@@ -385,9 +415,11 @@ def import_folder(settings: Settings, *, accept_unowned: Callable[[str], None] |
     with _run(layout.IMPORT) as run:
         # 이미 보이는 누락은 잠금 파일도 만들기 전에 거부한다. 옮기기 직전에 잠근 연결로 다시 본다.
         if accept_unowned is None and not layout.unfinished(_root(settings)):
-            warning = owner_warning(settings, check_import(settings))
-            if warning:
-                raise layout.LayoutError(warning)
+            sources = check_import(settings)
+            with suppress(RollbackNeeded):
+                warning = owner_warning(settings, sources)
+                if warning:
+                    raise layout.LayoutError(warning)
         done = _place_import(settings, run, accept_unowned)
         _open_once(settings)
         run.event("check")

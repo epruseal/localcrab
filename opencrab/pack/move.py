@@ -318,13 +318,16 @@ class MoveNodes:
         모두 든다(#980).
         """
         # 색인이 아직 따라가지 못한 문서 변경은 손상이 아니다. 대조보다 먼저 가려 재구성을 안내하지 않는다.
+        pending = False
         for row in conn.execute(f"SELECT space,node_id FROM main.{bm25.PENDING}"):
             if row[1] in ids:
+                pending = True
                 # 색인이 따라잡아도 문서에 빠진 팩은 채워지지 않는다.
                 doc = conn.execute("SELECT properties FROM main.doc_nodes WHERE space=? AND node_id=?", tuple(row)).fetchone()
                 if doc is not None:
                     _document_pack(doc[0])
-                raise MoveConflictError("bm25_pending")
+        if pending:
+            raise MoveConflictError("bm25_pending")
         result = self._rows(conn, ids, sources)
         docs = {(row["space"], row["node_id"]): row for table, row in result if table == "doc_nodes"}
         mappings = {}

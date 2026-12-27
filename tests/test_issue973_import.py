@@ -388,22 +388,101 @@ def test_undo_with_a_custom_vector_file_sees_what_is_in_the_way(new, monkeypatch
     check_content(made, single=False, VECTOR_DB_FILE="custom.db")
 
 
-def test_a_journal_that_a_killed_writer_left_is_rolled_back(five) -> None:
+@pytest.mark.parametrize("name,tag", [
+    ("opencrab.db", None), ("opencrab.db", "registered"), ("opencrab.db", "notes.txt"),
+    ("doc_store.db", None), ("vectors.db", None), ("graph.db", None),
+])
+def test_a_journal_that_a_killed_writer_left_is_rolled_back(five, name, tag) -> None:
+    """확인은 저널을 보존한다. 적용은 저널을 되돌린 뒤 소유와 그래프 형식을 검사한다."""
+    if tag:
+        with closing(sqlite3.connect(five.folder / "doc_store.db")) as conn:
+            metadata = {"source": five.pack if tag == "registered" else tag}
+            conn.execute("UPDATE doc_sources SET metadata=?", (json.dumps(metadata),))
+            conn.commit()
     writer = ("import os, signal, sqlite3, sys\n"
               "conn = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+              "conn.execute('PRAGMA journal_mode=DELETE')\n"
               "conn.execute('PRAGMA cache_size=1')\n"
               "conn.execute('BEGIN')\n"
               "conn.execute('CREATE TABLE zz_torn(a)')\n"
               "for _ in range(500): conn.execute('INSERT INTO zz_torn VALUES (?)', ('x' * 500,))\n"
               "os.kill(os.getpid(), signal.SIGKILL)\n")
-    old = five.folder / "opencrab.db"
+    old = five.folder / name
     subprocess.run([sys.executable, "-c", writer, str(old)])
     assert Path(f"{old}-journal").read_bytes()[:8].hex() == "d9d505f920a163d7"
+    before = snapshot(five.folder)
+    code, said = command()
+    assert code == 0 and snapshot(five.folder) == before, said
+    if tag or name != "opencrab.db":
+        assert f"{name}-journal" in said and "--apply" in said and "roll back" in said, said
+        assert ("graph schema" if name == "graph.db" else "count owner packs") in said, said
     code, said = command("--apply")
+    if tag == "notes.txt":
+        assert code == 1 and "Rows without an owner pack" in said and "doc_sources=1" in said, said
+        assert not (five.folder / KEPT).exists() and not (five.folder / "single.db").exists()
+        code, said = command("--apply", "--accept-unowned")
+        assert "doc_sources=1" in said, said
     assert code == 0, said
     assert "zz_torn" not in tables([five.folder / "single.db"])
-    assert set(os.listdir(five.folder / KEPT)) == set(OLD) and "opencrab.db-journal" not in names(five.folder)
+    assert set(os.listdir(five.folder / KEPT)) == set(OLD) and f"{name}-journal" not in names(five.folder)
     check_content(five, single=True)
+
+
+@pytest.mark.parametrize("name", ["doc_store.db", "vectors.db"])
+def test_owner_check_names_an_unreadable_database(five, name):
+    """깨진 파일의 이름을 알린다. 저널 복구로 미루지 않는다."""
+    (five.folder / name).write_bytes(b"broken database")
+    before = snapshot(five.folder)
+    for args in ((), ("--apply",)):
+        code, said = command(*args)
+        assert code == 1 and f"{name}: file is not a database" in said, said
+        assert snapshot(five.folder) == before
+
+
+def test_owner_check_does_not_defer_a_registry_schema_error(five):
+    """등록부의 열이 없으면 원문 파일과 구별해서 알린다. 적용할 때까지 미루지 않는다."""
+    with closing(sqlite3.connect(five.folder / "doc_store.db")) as conn:
+        conn.execute("UPDATE doc_sources SET metadata=?", (json.dumps({"source": five.pack}),))
+        conn.commit()
+    with closing(sqlite3.connect(five.folder / "opencrab.db")) as conn:
+        conn.executescript("DROP TABLE packs; CREATE TABLE packs (name TEXT);")
+    before = snapshot(five.folder)
+    for args in ((), ("--apply",)):
+        code, said = command(*args)
+        assert code == 1 and "opencrab.db: no such column: pack_id" in said, said
+        assert snapshot(five.folder) == before
+
+
+def test_import_can_accept_a_vector_table_without_a_pack_partition(five):
+    """팩 파티션이 없으면 셀 수 없다고 알린다. 허용해야 옮긴다."""
+    from opencrab.versions import admin
+
+    table = settings_for(five.folder).vector_collection
+    with closing(admin._connect_write(five.folder / "vectors.db")) as conn:
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"CREATE VIRTUAL TABLE {table} USING vec0(node_id TEXT PRIMARY KEY, "
+                     "embedding float[4] distance_metric=cosine, +document TEXT, +metadata TEXT)")
+        conn.execute(f"INSERT INTO {table}(node_id, embedding, document, metadata) VALUES (?, ?, ?, ?)",
+                     ("v1", "[1.0, 2.0, 3.0, 4.0]", "sample", "{}"))
+    before = snapshot(five.folder)
+    for args, expected in (((), 0), (("--apply",), 1), (("--apply", "--accept-unowned"), 0)):
+        code, said = command(*args)
+        assert code == expected and "Cannot count vector owners" in said and "--accept-unowned" in said, said
+        assert "vectors=0" not in said, said
+        if "--accept-unowned" not in args:
+            assert snapshot(five.folder) == before
+    with closing(admin.connect_read(five.folder / "single.db", immutable=False)) as conn:
+        assert conn.execute(f"SELECT node_id, document FROM {table}").fetchall() == [("v1", "sample")]
+
+
+def test_accept_unowned_only_applies_to_imports(five):
+    """확인만 할 수 있다. 되돌리기와 함께 쓰면 사용법을 알린다."""
+    before = snapshot(five.folder)
+    assert command("--accept-unowned")[0] == 0
+    for args in (("--undo",), ("--undo", "--apply")):
+        code, said = command("--accept-unowned", *args)
+        assert code == 2 and "Usage:" in said and "--accept-unowned" in said and "--undo" in said, said
+    assert snapshot(five.folder) == before
 
 
 def test_undo_needs_every_old_file(five) -> None:
@@ -964,6 +1043,7 @@ def test_import_checks_owners_before_moving_any_file(new, monkeypatch, table, fi
         assert all(f"{name}={count}" in said for name, count in counts.items()), said
         if "--accept-unowned" not in args:
             assert "--accept-unowned" in said and "backfill-pack-id" in said and "reload" in said
+            assert "nodes_skipped" in said and "--assume-pack-id" in said
             assert snapshot(new) == before
     tables = audit_packs(settings_for(new, VECTOR_DB_FILE=file), None)["checks"]["rows_without_pack"]["tables"]
     assert {name: tables.get(name, {}).get("count", 0) for name in counts} == counts

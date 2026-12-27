@@ -510,3 +510,18 @@ def test_move_checks_node_document_owner(env, state, reason):
             _plan(env)
     assert env.conn.total_changes == before
     assert not env.backups and not env.manifest.exists()
+
+
+@pytest.mark.parametrize("ids", [["a", "z"], ["z", "a"]])
+def test_missing_owner_takes_priority_over_other_pending_documents(env, ids):
+    """고른 대기 문서에 소유 누락이 있으면 선택 순서와 관계없이 먼저 알린다."""
+    with env.shared.unit_of_work() as conn:
+        conn.execute("UPDATE doc_nodes SET properties=json_set(properties, '$.title', 'edited') WHERE node_id='a'")
+        conn.execute("UPDATE doc_nodes SET properties=json_remove(properties, '$.pack_id') WHERE node_id='z'")
+    assert {row[0] for row in env.conn.execute(f"SELECT node_id FROM {bm25.PENDING}")} == {"a", "z"}
+    before = env.conn.total_changes
+    with pytest.raises(MoveConflictError, match="^bm25_pending$"):
+        env.mover.plan("alpha", "destination-long", node_ids=["a"])
+    with pytest.raises(MoveConflictError, match="^node_doc_without_pack$"):
+        env.mover.plan("alpha", "destination-long", node_ids=ids)
+    assert env.conn.total_changes == before
