@@ -22,7 +22,7 @@ from collections.abc import Callable, Container, Iterable, Mapping, Set
 from typing import Any
 
 from opencrab.common.provenance import without_object
-from opencrab.ontology.code_spell import as_asked, codes, split_names
+from opencrab.ontology.code_spell import codes, split_names
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import (
     HANGUL_RE,
@@ -248,6 +248,9 @@ def bm25_score(
 MOST_RESPELLED = 300
 
 
+_REST_OF_WORD = re.compile(r"\w*")
+
+
 class Respelled:
     """The documents that write a code of the question in another form, read in the form of the question (#1332).
 
@@ -262,9 +265,20 @@ class Respelled:
         self._said: dict[Any, set[str]] = {}
 
     def add(self, key: Any, terms: list[str], text: str, stored: Callable[[str], str] = str) -> None:
-        own, asked = Counter(terms), as_asked(self._question, text)
-        read = own if asked == text else Counter(map(stored, _tokenize(asked)))
+        own = read = Counter(terms)
         names = {code.name for code in codes(self._question) if code.name in self._names and code.pattern.search(text)}
+        for code in codes(self._question):
+            # Only the words of the code change, so the other words of a long text are not split again.
+            lost: list[str] = []
+            got: list[str] = []
+            for match in code.pattern.finditer(text):
+                end = _REST_OF_WORD.match(text, match.end())[0]  # type: ignore[index]
+                lost += _tokenize(match[0] + end)
+                got += _tokenize(code.asked + end)
+            if lost != got:
+                read = read + Counter(map(stored, got))
+                read.subtract(map(stored, lost))
+                read, text = +read, code.read(text)
         self.df.update((read.keys() & self._q_terms) - own.keys())
         self.df.update(names)
         self.terms[key], self._said[key] = (own, read), names

@@ -36,6 +36,10 @@ class Code(NamedTuple):
     pattern: re.Pattern[str]             # any form in a text
     sure: bool                           # a split code that no common words look like (#1322)
 
+    def read(self, text: str) -> str:
+        """``text`` with the form of the question in the place of each form."""
+        return self.pattern.sub(lambda _match: self.asked, text)
+
 
 def _forms(parts: list[str], is_open: list[bool]) -> set[tuple[str, ...]]:
     """Every way to join ``parts`` at the open places. A place that is not open is always a split."""
@@ -91,7 +95,7 @@ def codes(question: str) -> tuple[Code, ...]:
 def as_asked(question: str, text: str) -> str:
     """``text`` with each code of ``question`` in the form that the question has."""
     for code in codes(question):
-        text = code.pattern.sub(lambda _match, asked=code.asked: asked, text)
+        text = code.read(text)
     return text
 
 

@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import random
 import sqlite3
+from collections import Counter
 from typing import Any
 
 import pytest
@@ -26,6 +28,7 @@ from opencrab.ontology.text_cues import (
     query_terms,
     question_words,
     sure_names,
+    tokenize,
 )
 from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _source_fts_rank as source_rank
@@ -85,6 +88,22 @@ def test_a_text_reads_in_the_form_of_the_question():
     text = "yzx-r1은 kt 4417, KT\u20134417급 kt_4417이다. KT-44170 XKT-4417 KT4417a KT.4417 KT, 4417 KT--4417"
     assert as_asked("KT4417 YZXR1", text) == "YZXR1은 KT4417, KT4417급 KT4417이다. KT-44170 XKT-4417 KT4417a KT.4417 KT, 4417 KT--4417"
     assert as_asked(r"QX-2.1", "qx2.1 QX 2 1 QX21") == "QX-2.1 QX-2.1 QX21"
+
+
+def test_a_document_has_the_words_of_the_text_in_the_form_of_the_question():
+    """코드의 낱말만 바꿔 세어도 바꾼 글을 처음부터 나눈 것과 같다."""
+    rng = random.Random(1332)
+    parts = ["KT-4417", "KT4417", "kt 4417", "KT_4417", "4417", "KT", "YZX-R1", "yzxr1", "QX.21", "qx 21", "은", "급이다", "제품", " ", " ", ", ", "\n", "-", "_", ".", "é", "Ab"]
+    changed = 0
+    for question in ("KT4417", "KT-4417 뜻", "kt_4417 YZXR1", "KT 4417은 QX.21 YZX-R1"):
+        respelled = bm25.Respelled(question, tokenize(question))
+        for n in range(400):
+            text = "".join(rng.choices(parts, k=rng.randrange(1, 14)))
+            respelled.add(n, tokenize(text), text)
+            own, read = respelled.terms[n]
+            assert (own, read) == (Counter(tokenize(text)), Counter(tokenize(as_asked(question, text)))), (question, text)
+            changed += own != read
+    assert changed > 100  # 바뀐 글이 충분히 있어야 견준 뜻이 있다.
 
 
 # ───────────────────── 뒤에 붙은 한글 ─────────────────────
