@@ -13,6 +13,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -284,7 +285,7 @@ class _Planner:
                 source_id = own[e["ordinal"]]
             text, pack = self.source_text(source_id, item.index)
             if pack != self.pack:
-                raise VersionWriteError("version_owner_mismatch", item=item.index,
+                raise VersionWriteError("version_owner_mismatch", item=item.index, version_id=item.version_id,
                                         detail="evidence source belongs to a different pack")
             if "offset_bytes" in e and e["offset_bytes"] + e["length_bytes"] > len(text.encode("utf-8")):
                 raise VersionWriteError("version_reference_invalid", item=item.index,
@@ -608,9 +609,13 @@ def _write_content_node(conn: sqlite3.Connection, stores: _Stores, p: Planned, p
     stores.docs.write_version_node_doc(item.space, content.node_type, cid, props)
 
 
-def _check_edge(stores: _Stores, item: Item, pack: str, relation: str, to_type: str, to_id: str) -> None:
+def _check_edge(stores: _Stores, item: Item, pack: str, relation: str, to_type: str, to_space: str, to_id: str) -> None:
+    from opencrab.grammar.validator import validate_edge
     from opencrab.pack.write_gate import edge_identity_conflict, identity_reject_message
 
+    if not validate_edge(item.space, to_space, relation).valid:
+        raise VersionWriteError("invalid_request", item=item.index, version_id=item.version_id,
+                                detail=f"edge relation {relation!r} is not valid for the grammar")
     content = item.content
     assert content is not None
     cid = content.content_id
@@ -634,18 +639,12 @@ def _check_sources(stores: _Stores, item: Item, pack: str, ids: list[str]) -> No
 def _write_content(conn: sqlite3.Connection, stores: _Stores, p: Planned, pack: str, seq: int,
                    vectors: list[list[float]]) -> None:
     """개정본의 엣지, 벡터, 원문과 판본 구성 행."""
-    from opencrab.grammar.validator import validate_edge
-
     item, content = p.item, p.item.content
     assert content is not None
     cid = content.content_id
     for relation, to_id, eprops in sorted(content.edges, key=lambda e: (e[0].encode(), e[1].encode())):
         to_type, to_space = _endpoint(conn, to_id, pack, item)
-        result = validate_edge(item.space, to_space, relation)
-        if not result.valid:
-            raise VersionWriteError("invalid_request", item=item.index, version_id=item.version_id,
-                                    detail=f"edge relation {relation!r} is not valid for the grammar")
-        _check_edge(stores, item, pack, relation, to_type, to_id)
+        _check_edge(stores, item, pack, relation, to_type, to_space, to_id)
         stores.graph.upsert_edge(content.node_type, cid, relation, to_type, to_id, {**eprops, "pack_id": pack})
     ids, texts = content.source_ids(), content.texts()
     _check_sources(stores, item, pack, ids)
@@ -760,17 +759,19 @@ def _preview_owners(planner: _Planner, stores: _Stores, p: Planned) -> None:
     for relation, to_id, _ in sorted(content.edges, key=lambda e: (e[0].encode(), e[1].encode())):
         # 쓰기는 묶음의 노드를 모두 만든 뒤에 엣지를 쓴다.
         if to_id in planner.batch_targets:
-            to_type = planner.batch_targets[to_id].node_type
+            target = planner.batch_targets[to_id]
+            to_type, to_space = target.node_type, target.space
         elif to_id in planner.inline:
-            to_type = planner.inline[to_id][1].node_type
+            parent, revision = planner.inline[to_id]
+            to_type, to_space = revision.node_type, parent.space
         else:
-            to_type, _ = _endpoint(planner.conn, to_id, pack, item)
-        _check_edge(stores, item, pack, relation, to_type, to_id)
+            to_type, to_space = _endpoint(planner.conn, to_id, pack, item)
+        _check_edge(stores, item, pack, relation, to_type, to_space, to_id)
     _check_sources(stores, item, pack, content.source_ids())
 
 
 def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any, channel: str = "loader",
-             *, stores: _Stores | None = None) -> dict[str, Any]:
+             *, stores: _Stores | None = None, savepoint: Callable[[], AbstractContextManager] = nullcontext) -> dict[str, Any]:
     """이관은 옛 행의 소유를 따로 검사하므로 저장소를 넘기지 않는다."""
     planner = _Planner(conn, batch, principal, channel)
     items = []
@@ -779,18 +780,22 @@ def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any, channel: st
         try:
             planned = planner.plan(item)
             if stores is not None and planned.result not in (*REFUSALS, "unchanged"):
-                _preview_owners(planner, stores, planned)
+                # PostgreSQL은 조회 오류를 소유 거부로 바꿔도 저장점으로 돌아가야 다음 항목을 읽을 수 있다.
+                with savepoint():
+                    _preview_owners(planner, stores, planned)
             entry["state"] = public_state(planned.state)
             entry["result"] = planned.result
         except VersionWriteError as exc:
-            # 상태는 이 팩 소유로 확인된 판본만 낸다. 다른 팩의 판본과 소유 거부에는 상태를 넣지 않는다.
-            owner = conn.execute("SELECT pack_id FROM versions WHERE version_id = ?", (item.version_id,)).fetchone()
-            if exc.error != "version_owner_mismatch" and (owner is None or owner[0] == batch.pack_id):
-                entry["state"] = public_state(read_state(conn, item.version_id, planner.epoch))
             entry["result"] = exc.error
             entry["detail"] = exc.detail
-            if stores is not None and exc.error == "version_owner_mismatch":
-                entry.update(exc.payload())
+            if exc.error == "version_owner_mismatch":
+                if stores is not None:
+                    entry.update(exc.payload())
+            else:
+                # 상태는 이 팩의 판본과 미등록 판본에만 낸다.
+                owner = conn.execute("SELECT pack_id FROM versions WHERE version_id = ?", (item.version_id,)).fetchone()
+                if owner is None or owner[0] == batch.pack_id:
+                    entry["state"] = public_state(read_state(conn, item.version_id, planner.epoch))
         items.append(entry)
     return {"dry_run": True, "epoch": planner.epoch, "items": items, **_warned(planner)}
 

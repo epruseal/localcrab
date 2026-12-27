@@ -134,6 +134,67 @@ def test_existing_target_is_not_rewritten(store):
     assert store.docs.get_node_doc("resource", "law:X")["properties"]["pack_id"] == OTHER
 
 
+def test_foreign_evidence_keeps_the_calculated_version_id(store):
+    other = law_item("law:other", body="비공개 글")
+    store.record(batch(other, pack=OTHER))
+    source = write.parse_batch(batch(other)).items[0].content_id
+    item = law_item("law:own", evidence=[{"purpose": "basis", "source_id": source}])
+    _compare(store, [item], True)
+    row = store.record(batch(item, dry_run=True))["items"][0]
+    assert row["version_id"] == write.parse_batch(batch(item)).items[0].version_id
+
+
+def test_edge_grammar_precedes_ownership(store, monkeypatch):
+    items = [law_item("a"), law_item("b", edges=[{"relation": "not_a_relation", "to_id": "a"}])]
+    seen = []
+
+    def foreign(self, *args):
+        seen.append(args)
+        return {"pack_id": OTHER}
+
+    monkeypatch.setattr(type(store.graph), "get_edge", foreign)
+    preview = store.record(batch(*items, dry_run=True))["items"][1]
+    with pytest.raises(VersionWriteError) as caught:
+        store.record(batch(*items))
+    assert preview["result"] == caught.value.error == "invalid_request"
+    assert preview["detail"] == caught.value.detail and not seen
+
+
+@pytest.mark.skipif(not PG_URL, reason="PG 미설정")
+def test_pg_read_error_does_not_abort_the_next_preview(db, monkeypatch):  # noqa: F811
+    """첫 항목의 조회에서 서버가 SQL 오류를 낸다. 다음 항목은 같은 시점의 행을 읽는다."""
+    original = type(db.vec).get_by_id
+
+    def fail_first(self, key):
+        if key == "broken":
+            with self._pg_connection() as conn:
+                conn.exec_driver_sql("SELECT 1 / 0")
+        return original(self, key)
+
+    monkeypatch.setattr(type(db.vec), "get_by_id", fail_first)
+    items = [law_item("broken"), law_item("ok")]
+    before = db.snapshot()
+    first, second = db.record(batch(*items, dry_run=True))["items"]
+    assert first["result"] == "version_owner_mismatch" and "state" not in first
+    assert second["result"] == "recorded"
+    with pytest.raises(VersionWriteError) as caught:
+        db.record(batch(*items))
+    assert caught.value.error == first["result"] and caught.value.detail == first["detail"]
+    assert db.snapshot() == before
+
+
+@pytest.mark.parametrize("world", ["single"], indirect=True)
+def test_closing_a_read_view_keeps_the_stores_resources(world):  # noqa: F811
+    env = world().dep.env
+    reader, token = env.docs._fts_read_conn(), env.docs._bm25_token
+    with env.shared.read_transaction() as snapshot:
+        for store in (env.docs, env.graph, env.vec):
+            store.read_view(snapshot).close()
+        assert snapshot.execute("SELECT 1").fetchone()[0] == 1
+    assert token() is not None and env.docs._fts_read_conn() is reader
+    assert reader.execute("SELECT 1").fetchone()[0] == 1
+
+
 def _occupied(open_store):
     loads = open_store()
     create_pack(loads.dep.sql, loads.dep.user_id, SECOND)
@@ -210,6 +271,43 @@ def test_loader_prepares_an_existing_node_over_a_foreign_source(world):  # noqa:
     assert dep.docs.get_source("kept")["metadata"]["pack_id"] == PACK
 
 
+@pytest.mark.parametrize("incremental", [True, False])
+def test_node_only_needs_the_document_of_its_space(world, incremental):  # noqa: F811
+    loads = _occupied(world)
+    if incremental:
+        loads([_node("old")], [], pack=SECOND, prepared=False)
+    with loads.raw() as dep:
+        for key in ("old", "new"):
+            dep.docs.upsert_node_doc("concept", "Concept", key, {"pack_id": PACK})
+    before = loads.rows()
+    loads([_node("old", label="다른 제목"), _node("new"), _node("doc")], [], pack=SECOND,
+          prepared=True, incremental=incremental)
+    assert not loads.held and {text.split()[0] for text, _ in loads.texts} == {"old", "new"}
+    assert set(loads.rows(SECOND)["vectors"]) == {"old", "new"} and loads.rows() == before
+
+
+@pytest.mark.parametrize("world", ["five"], indirect=True)
+@pytest.mark.parametrize("incremental", [True, False])
+def test_legacy_slots_match_the_writer(world, incremental):  # noqa: F811
+    loads = _occupied(world)
+    with loads.raw() as dep:
+        dep.docs.upsert_source("number", "옛 글", {"source": 42})
+        dep.graph.upsert_node("Document", "bare", {"title": "옛 제목"}, "resource")
+    loads([_node("bare"), _node("number")], [], pack=SECOND, prepared=True, incremental=incremental)
+    assert [(text.split()[0], held) for text, held in loads.texts] == [("number", False)]
+    assert set(loads.rows(SECOND)["vectors"]) == {"number"}
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_bad_id_does_not_disable_the_other_checks(world, incremental):  # noqa: F811
+    loads = _occupied(world)
+    with loads.raw() as dep:
+        _seed(dep, "graph", "graph", PACK)
+    rows = [_node(key) for key in ("bad\ud800", "graph", "source", "doc", "vector", "free")]
+    blocked, _ = load._node_plan_batch(dep.builder, SECOND, rows, {"nodes": {}}, incremental)
+    assert blocked & {"graph", "source", "doc", "vector", "free"} == {"graph", "source", "doc", "vector"}
+
+
 def test_load_retries_after_failed_preparation(world, monkeypatch):  # noqa: F811
     """소유 조회와 미리 임베딩을 실패시킨다. 잠금 안에서 쓰기가 성공과 거부를 정한다."""
     loads = _occupied(world)
@@ -266,5 +364,7 @@ def test_removed_chunk_keeps_a_foreign_vector_out_of_the_plan(world):  # noqa: F
         return list(load._pack_texts(item, dep.builder, dep.principal, set(), {}))
 
     assert len(texts()) == 1
+    _target(dep.env, "doc")
+    assert len(texts()) == 1, "마감은 노드 문서를 덮지 않고 벡터 칸만 채운다"
     _target(dep.env, "vector")
     assert texts() == []

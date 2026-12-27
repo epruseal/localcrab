@@ -519,6 +519,8 @@ class _SqliteConnMixin:
                 self._all_conns.remove(conn)
 
     def close(self) -> None:
+        if self._read_connection is not None:
+            return  # 읽기 사본은 연결과 저장소의 자원을 소유하지 않는다.
         if self._shared is not None:
             # 연결은 같은 파일을 쓰는 다른 저장소와 나눠 쓴다. 마지막 저장소가 닫을 때만 닫힌다.
             self._shared.release(self)

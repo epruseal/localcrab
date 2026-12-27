@@ -66,6 +66,7 @@ from weakref import WeakKeyDictionary
 
 from opencrab.common.graph_identity import (
     GraphMigrationConflict,
+    GraphPropertyCorruptionError,
     GraphPropertyValidationError,
     NodeIdentityConflict,
     prepare_node,
@@ -105,6 +106,7 @@ from opencrab.pack.normalize import (
     edge_properties,
     resolve_chunk_space,
     resolve_edge,
+    resolve_node_space_type,
     row_error,
     transform_chunk_meta,
     transform_node,
@@ -5513,14 +5515,28 @@ def _node_plan_batch(builder, pack_name: str, rows: list[dict], live, incrementa
     try:
         spaces: dict[str, str] = {}
         for row in rows:
-            spaces.setdefault(row["id"], transform_node(pack_name, row)[0])
+            key = row["id"]
+            if key in spaces:
+                continue
+            try:
+                key.encode("utf-8")
+                reject_nul("id", key, graph, docs, builder._vec)
+            except (UnicodeEncodeError, GraphPropertyValidationError):
+                blocked.add(key)  # 이 id를 바인딩할 수 없어도 나머지 행은 조회한다.
+                continue
+            spaces[key] = resolve_node_space_type(row.get("space", "concept"), row.get("node_type", "Concept"))[0]
+        if not spaces:
+            return blocked, digests
         if unread := [key for key in spaces if key not in live["nodes"]]:
             names, params = _in_names("nid", unread)
             for key, *stored in graph._fetch_all(
                 f"SELECT node_id, node_type, space_id, properties FROM {graph._table('graph_nodes')} "
                 f"WHERE node_id IN ({names})", params,
             ):
-                props, digest = graph._stored_node(key, stored)
+                try:
+                    props, digest = graph._stored_node(key, stored)
+                except GraphPropertyCorruptionError:
+                    continue  # 손상된 한 행만 쓰기에서 다시 판정한다.
                 if props.get("pack_id") == pack_name:
                     digests[key] = digest
                 else:
@@ -5621,9 +5637,15 @@ def _pack_texts(item, builder, principal, upcoming, checked) -> Iterator[list[st
         node_id in live["nodes"] and (
             node_id in file_nodes or _is_anchor_node(node_id, live["nodes"][node_id][2])))]
     for batch in _batched(dropped, CHUNK_BATCH):
-        foreign = _foreign_vector_ids(vec, batch, pack_name)
-        yield [changed.get(node_id) or _stored_node_text(node_id, live["nodes"][node_id][0], live["nodes"][node_id][2])
-               for node_id in batch if node_id not in foreign]
+        # 마감은 문서가 아니라 벡터만 쓴다. 벡터를 읽지 못해도 글은 준비한다.
+        try:
+            foreign = _foreign_vector_ids(vec, batch, pack_name)
+        except Exception:  # noqa: BLE001
+            foreign = set()
+        texts = [changed.get(node_id) or _stored_node_text(node_id, live["nodes"][node_id][0], live["nodes"][node_id][2])
+                 for node_id in batch if node_id not in foreign]
+        if texts:
+            yield texts
 
 
 def _stored_node_text(node_id: str, node_type: str, props: Mapping) -> str:

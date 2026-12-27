@@ -194,6 +194,8 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             raise
 
     def close(self) -> None:
+        if self._read_connection is not None:
+            return  # BM25와 FTS 연결은 원래 저장소가 닫는다.
         # #667: ``close`` also runs from inside ``_init_db`` (bootstrap lock timeout), before
         # the token source exists.
         token = getattr(self, "_bm25_token", None)

@@ -816,12 +816,19 @@ class _SqlDocStoreBase(abc.ABC):
         )
         if graph:
             query += f" UNION ALL SELECT node_id, {owner}, NULL FROM {self._table('graph_nodes')} WHERE {wanted}"
+        params = {"ids": bind(ids)}
         if sources:
             wanted, _ = self._dialect.in_string_array("source_id", ":ids")
-            tag, fallback = self._dialect.json_truthy_text("metadata", "pack_id"), self._dialect.json_get_safe("metadata", "source")
+            tag = self._dialect.json_truthy_text("metadata", "pack_id")
+            if spaces is None:
+                fallback = self._dialect.json_get_safe("metadata", "source")
+            else:
+                # 노드 쓰기는 문자열인 source만 옛 소유자로 본다. 청크의 기존 보호 규칙은 그대로 둔다.
+                fallback = self._dialect.json_field("metadata", ":source_key", safe=True).text
+                params["source_key"] = self._dialect.json_field_key("source")
             query += (f" UNION ALL SELECT source_id, COALESCE({tag}, {fallback}), NULL"
                       f" FROM {self._table('doc_sources')} WHERE {wanted}")
-        return {key for key, tag, space in self._fetch_all(query, {"ids": bind(ids)})
+        return {key for key, tag, space in self._fetch_all(query, params)
                 if tag and tag != pack_id and (space is None or spaces is None or spaces.get(key) == space)}
 
     def _source_upsert_sql(self) -> str:

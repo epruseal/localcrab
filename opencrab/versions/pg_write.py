@@ -186,7 +186,7 @@ def record(parsed: Batch, *, graph: Any, docs: Any, vec: Any, sql: Any, principa
         if loader_build is not None:
             _build(db, graph._schema, pack, loader_build, preview=True)
         if parsed.dry_run:
-            return write._dry_run(db, parsed, principal, channel, stores=stores)
+            return write._dry_run(db, parsed, principal, channel, stores=stores, savepoint=db.conn.begin_nested)
     vectors = write._embed(parsed, vec)
     current: list[Any] = [None]
     try:
