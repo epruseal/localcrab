@@ -617,7 +617,8 @@ def test_corrupt_nearest_keeps_scoped_order(opened, monkeypatch, caplog, mode, r
     assert "code=exact_filter_fallback_failed" not in caplog.text
 
 
-@pytest.mark.parametrize("raw", ["{", "null", "[]", None])
+@pytest.mark.parametrize("raw", ["{", "null", "[]", None,
+                                 pytest.param('{"a":' + "[" * 100_000 + "]" * 100_000 + "}", id="too-deep")])
 def test_corrupt_vector_reads_are_marked(opened, caplog, raw):
     """각 읽기 입구에서 손상 표식을 유지한다. 쓰기 검사는 소유를 추정하지 않는다."""
     from opencrab.pack.write_gate import CONFLICT_UNVERIFIABLE, source_identity_conflict
@@ -673,17 +674,15 @@ def test_corrupt_metadata_warning_counts_rows_once(opened, monkeypatch, caplog, 
 
 
 def test_uncertain_spaces_do_not_warn_about_corruption(opened, caplog):
-    """공간 키가 없거나 둘인 객체, SQLite가 읽는 깊이를 넘은 객체는 손상으로 세지 않는다."""
-    rows = [("missing", "P0", "resource", _at(1, 1)), ("twice", "P0", "resource", _at(2, 2)),
-            ("deep", "P0", "resource", _at(3, 3))]
+    """공간 키가 없거나 둘인 객체는 손상으로 세지 않는다."""
+    rows = [("missing", "P0", "resource", _at(1, 1)), ("twice", "P0", "resource", _at(2, 2))]
     _, store = opened("five", "binary", rows)
     with store._tx() as conn:
         conn.executemany(
             f"UPDATE {store._table} SET metadata=? WHERE node_id=?",
-            [('{"pack_id":"P0"}', "missing"), ('{"pack_id":"P0","space":"concept","space":"resource"}', "twice"),
-             ('{"pack_id":"P0","space":"resource","provenance":' + "[" * 1001 + "]" * 1001 + "}", "deep")],
+            [('{"pack_id":"P0"}', "missing"), ('{"pack_id":"P0","space":"concept","space":"resource"}', "twice")],
         )
     assert store.warm()
     where = _build_where(spaces=["resource"], pack_ids=["P0"])
-    assert _ids(store.query("Q", 2, where)) == ["twice", "deep"]
+    assert _ids(store.query("Q", 2, where)) == ["twice"]
     assert "code=vector_metadata_corrupt" not in caplog.text
