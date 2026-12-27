@@ -309,8 +309,6 @@ def _fake_embed(dim: int):
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), True])
 @pytest.mark.parametrize("method", ["add", "upsert", "precomputed"])
 def test_pg_vector_value_contract(pg_engine, value, method) -> None:
-    from sqlalchemy.exc import DBAPIError
-
     table = f"t{uuid.uuid4().hex[:8]}_value"
     vector = [value, 0.0, 0.0, 0.0]
     store = PgVectorStore(
@@ -328,7 +326,7 @@ def test_pg_vector_value_contract(pg_engine, value, method) -> None:
         if isinstance(value, bool):
             assert write() == ["x"]
         else:
-            with pytest.raises(DBAPIError):
+            with pytest.raises(ValueError, match="float32"):
                 write()
     finally:
         store.close()

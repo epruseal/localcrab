@@ -158,6 +158,7 @@ from typing import Any
 
 from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, strip_retired_keys
 from opencrab.common.provenance import KEY as PROVENANCE_KEY
+from opencrab.stores._embedding_utils import usable_vector
 
 logger = logging.getLogger(__name__)
 
@@ -338,22 +339,40 @@ def reject_foreign_slot_writes(
         )
 
 
+class InvalidEmbeddingError(ValueError):
+    """A vector cannot take part in a cosine search."""
+
+
+def validate_vector_values(vectors: list[list[float]]) -> None:
+    """Check new vectors. A usable vector is also finite and nonzero in float32, the precision of both stores.
+
+    A stored vector that is copied is not checked.
+    """
+    try:
+        if all(usable_vector(vector) for vector in vectors):
+            return
+    except (OverflowError, ValueError, TypeError):
+        pass
+    raise InvalidEmbeddingError("Each embedding must be finite and nonzero in float32.")
+
+
 def embed_and_validate(
     embedding_function: Callable[[list[str]], list[list[float]]],
     dim: int,
     texts: list[str],
 ) -> list[list[float]]:
-    """Embed ``texts``. Raise RuntimeError when the result does not fit them.
+    """Embed ``texts``. Raise RuntimeError for a shape mismatch and InvalidEmbeddingError for invalid values.
 
     One vector of length ``dim`` for each text fits. The writers pair the texts with the
     vectors, so a missing vector left out a row that the caller counted as saved (#948).
     """
-    vectors = embedding_function(list(texts))
+    vectors = list(embedding_function(list(texts)))
     if len(vectors) != len(texts):
         raise RuntimeError(f"Embedding returned {len(vectors)} vectors for {len(texts)} texts.")
     for vec in vectors:
         if len(vec) != dim:
             raise RuntimeError(f"Embedding dim {len(vec)} != table dim {dim}.")
+    validate_vector_values(vectors)
     return vectors
 
 

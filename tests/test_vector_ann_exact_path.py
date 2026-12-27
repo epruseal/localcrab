@@ -11,6 +11,7 @@ import logging
 import threading
 import tracemalloc
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -180,7 +181,8 @@ def test_null_distance_loses_no_match(opened, caplog, mode):
     """거리가 NULL인 영벡터가 정밀 재계산의 자리를 차지해 결과가 모자란 경우."""
     store = opened(mode)
     zeros = [(f"zero{i}", "far", [0.0] * DIM) for i in range(2)]
-    _write(store, NEAR + zeros + FAR)
+    with patch(f"{VEC_MODULE}.validate_vector_values"):  # 옛 파일의 영벡터를 재현한다.
+        _write(store, NEAR + zeros + FAR)
     assert _far(store, n=8) == FAR_IDS
     assert _codes(caplog) == ["ann_result_short"]
     _assert_no_private_text(caplog)
@@ -191,7 +193,8 @@ def test_short_result_above_the_exact_cap_is_served(opened, caplog, mode):
     """정확 경로는 상한보다 큰 요청을 보충하지 못하므로, 후보가 빠져도 ANN의 결과로 답한다."""
     store = opened(mode)
     zeros = [(f"zero{i}", "far", [0.0] * DIM) for i in range(2)]
-    _write(store, NEAR + zeros + FAR)
+    with patch(f"{VEC_MODULE}.validate_vector_values"):
+        _write(store, NEAR + zeros + FAR)
     assert _far(store, n=K_CAP + 1) == FAR_IDS
     assert _codes(caplog) == []
 

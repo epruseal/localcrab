@@ -28,6 +28,18 @@ def validate(env):
     env.shared._uow.requested_pack = PACK
 
 
+def test_slot_ownership_uses_the_snapshot(env):
+    """쓰기 가드는 이관이 이미 읽은 행으로만 소유를 확인한다."""
+    from opencrab.versions.legacy import Slots
+
+    empty = Slots(env.conn, env.vec._table, 'x')
+    env.seed_node('x')
+    saved = Slots(env.conn, env.vec._table, 'x')
+    assert list(saved.conflicts('x', PACK)) == []
+    assert empty.foreign_node_ids(['x'], 'other', graph=False) == set()
+    assert saved.foreign_node_ids(['x', 'y'], 'other', graph=False) == {'x'}
+
+
 def test_build_advances_without_a_new_revision(env):
     path = build(env, legacy(env))
     apply(env, path, plan(env, path))

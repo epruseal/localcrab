@@ -91,6 +91,7 @@ class Slots:
     available = True
 
     def __init__(self, conn, table, key):
+        self.key = key
         self.nodes = [tuple(r) for r in conn.execute(
             'SELECT space_id,node_type,properties FROM graph_nodes WHERE node_id=?', (key,))]
         self.docs = [tuple(r) for r in conn.execute(
@@ -108,6 +109,14 @@ class Slots:
 
     def get_node_doc(self, space, key):
         return next(({'properties': metadata(raw)} for s, _, raw in self.docs if s == space), None)
+
+    def foreign_node_ids(self, ids, pack_id, *, graph):
+        rows = self.docs + self.nodes if graph else self.docs
+        for _, _, raw in rows:
+            owner = metadata(raw).get('pack_id')
+            if owner and owner != pack_id and self.key in ids:
+                return {self.key}
+        return set()
 
     def get_source(self, key):
         return {'metadata': metadata(self.source[1])} if self.source else None

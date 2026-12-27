@@ -14,6 +14,7 @@ global, not the package attribute the tests patch.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from collections.abc import Callable, Collection, Iterator
 from itertools import chain
@@ -377,6 +378,8 @@ def _same_text_node(
             or (slot != source_id and kept.get("source_id") != source_id)
         ):
             continue
+        # The graph adds id. Put it last for both planned rows and JSONB reads.
+        kept["id"] = kept.pop("id", slot)
         if kept.get("title") == node_props.get("title"):
             return slot, kept
         found = found or (slot, kept)
@@ -449,7 +452,7 @@ def _content_texts(
         return
     needed = (invalid | refused | unsettled) - planned.keys()
     keeps_id = source_id in needed and _id_is_free(ctx, source_id) is not False
-    if not text_as_node:
+    if not text_as_node and source_id not in planned:
         if not (keeps_id and _source_takes_id(source_id)) and not _source_probe_conflict(ctx, source_id, pack_id):
             yield [text]
         return
@@ -667,6 +670,8 @@ def _ingest_into_pack(
         Both branches now produce the same ``evidence/TextUnit`` graph node
         (#74); the flag no longer decides whether the text is visible to
         graph-based features. What it still decides is the rest of the shape.
+        If this request also writes a node at the text id, both settings use
+        the default path to keep that node and its properties (#1344).
 
         When True (default), ``text`` goes through ``builder.add_node``
         directly: graph + doc_nodes + vector, the vector carrying the NODE's
@@ -1105,7 +1110,7 @@ def _ingest_into_pack(
         # backfill note.
         meta.setdefault("space", "evidence")
 
-        if text_as_node:
+        if text_as_node or source_id in landed_ids:
             # Materialise text as a 9-space evidence/TextUnit graph node so it
             # becomes a grammar-compliant first-class node (graph + doc_nodes +
             # vector), all tagged with pack_id.  builder.add_node handles vector
@@ -1160,7 +1165,7 @@ def _ingest_into_pack(
                         stores["evidence_node"] = "; ".join(failures)
                     else:
                         evidence_node = source_id
-                        added_nodes += 1
+                        added_nodes += source_id not in landed_ids
                         stores["evidence_node"] = "ok"
                     if store_write_succeeded(evidence_stores or {}, "graph"):
                         billable_write = True
@@ -1210,9 +1215,9 @@ def _ingest_into_pack(
                     # #1184: a slot that a node of this request still needs is not in ``slots``.
                     slot, slot_props = stored or (slots[0], node_props)
                     settled = len(final_rejections)
-                    kept_as_is = stored is not None and any(
+                    kept_as_is = stored is not None and (slot in landed_ids or any(
                         slot_props.get(key) != node_props.get(key) for key in ("title", "source")
-                    )
+                    ))
                     outcome, receipt = _store_text_under_derived_id(
                         ctx, pack_id, source_id, slot, slot_props,
                         node_errors, stores, final_rejections, defer_conflict=True, create_load=create_load,
@@ -2103,16 +2108,49 @@ _CREATE_PARTIAL_ERROR = (
 )
 
 
-def _text_source_id(pack_id: str, title: str | None, text: str | None) -> str | None:
+def _titled_text_id(ctx: dict[str, Any], old: str, pack_id: str, title: str, text: str) -> str | None:
+    """The id from before #1344 that holds this title and this text: ``old`` or an id derived from it."""
+    docs = ctx.get("docs")
+    for key in (old, *_derived_text_ids(old, text)):
+        if key is None:
+            continue
+        source = docs.get_source_scoped_exact(key, [pack_id]) if getattr(docs, "available", False) else None
+        # The default path stores only a TextUnit.
+        node = {} if source else ctx["graph"].get_node_by_id_scoped(key, [pack_id]) or {}
+        if source:
+            held = source["metadata"].get("title"), source["text"]
+        elif (node.get("space"), node.get("node_type")) == ("evidence", "TextUnit"):
+            held = node.get("title"), node.get("text")
+        elif key == old and not node:
+            return None
+        else:
+            continue
+        if held == (title, text):
+            return key
+    return None
+
+
+def _text_source_id(
+    pack_id: str, title: str | None, text: str | None, ctx: dict[str, Any] | None = None,
+) -> str | None:
     """The source id of a request text that names none. A retry gets the same id."""
     from opencrab.mcp.tools import _clean_str
 
     if not text:
         return None
-    digest = hashlib.sha1(
-        (_clean_str(title or "") + _clean_str(text)).encode("utf-8", errors="replace")
-    ).hexdigest()
-    return own_text_id(pack_id, digest)
+    title, text = _clean_str(title or ""), _clean_str(text)
+    old = own_text_id(pack_id, hashlib.sha1((title + text).encode()).hexdigest())
+    if not title:
+        return old
+    try:
+        if ctx is not None and (held := _titled_text_id(ctx, old, pack_id, title, text)):
+            return held
+    except Exception as exc:  # noqa: BLE001
+        # The write checks the owner of its id again. A new id can repeat a text, but it cannot replace one.
+        logger.warning("legacy text id not checked error_type=%s", type(exc).__name__)
+    # No untitled UTF-8 text can start with this byte, even if it contains the same JSON.
+    framed = b"\xff" + json.dumps([title, text], ensure_ascii=False, separators=(",", ":")).encode()
+    return own_text_id(pack_id, hashlib.sha1(framed).hexdigest())
 
 
 def _holds_only_request_content(
@@ -2150,7 +2188,7 @@ def _holds_only_request_content(
     # The ids that ``_ingest_into_pack`` tries for the text, in its order. It
     # goes to the next one only when the graph already has the one before.
     text_ids: list[str | None] = [source_id] if text else []
-    if text and source_id and text_as_node:
+    if text and source_id and (text_as_node or source_id in node_ids):
         text_ids += _derived_text_ids(source_id, text)
     # A derived id names its source, so the text of another request at that id does not count (#1184).
 
@@ -2296,7 +2334,7 @@ def _unfinished_creation(
         ctx["sql"], owner_id, pack_id,
         same_load=lambda candidate: _holds_only_request_content(
             ctx, candidate, nodes=nodes, edges=edges, text=text,
-            source_id=source_id or _text_source_id(candidate, title, text), text_as_node=text_as_node,
+            source_id=source_id or _text_source_id(candidate, title, text, ctx), text_as_node=text_as_node,
         ),
         **(match or {}),
     )
@@ -2360,7 +2398,7 @@ def _plan_create(
     if target is None:
         return None
     return _creation_plan(ctx, principal, target, names["title"], names["description"], {
-        "nodes": nodes, "text": text, "source_id": _text_source_id(target, title, text),
+        "nodes": nodes, "text": text, "source_id": _text_source_id(target, title, text, ctx),
         "metadata": {"title": names["title"], "source": "pack_create"}, "text_as_node": text_as_node,
     }, resumed=unfinished is not None)
 
@@ -2433,8 +2471,8 @@ def _plan_create(
                     "type": "boolean",
                     "default": True,
                     "description": (
-                        "False adds a doc_sources row and embeds the raw text. It makes no node "
-                        "for a too long source id."
+                        "False adds a doc_sources row and embeds the raw text, unless the request "
+                        "has a node at the id."
                     ),
                 },
             },
@@ -2468,7 +2506,7 @@ def _plan_create(
             "free, the pack gets the id with a random suffix. The response has the id."
         ),
         "text": "Optional raw text. With text_as_node=true, write an evidence/TextUnit node. When source_id names a same-pack evidence LogEntry, or a same-pack evidence TextUnit with other content, use the derived id <source_id>#text before any fork suffix. If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then use <source_id>#text-<digest> instead, where the digest is the first 16 hex of the sha256 of the text. If one of these nodes already has the same text with another title, the server adds no node, keeps the stored title and says so in warnings. A node of another pack at <source_id>#text refuses the text. When the grammar refuses a node of the request with the id source_id, and no node has that id, the text also gets the derived id, so that you can correct the node and send it again. With text_as_node=false the server then refuses the text, unless source_id is too long for a node. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response returns the id in evidence_node.",
-        "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
+        "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. If this request writes a node at the text id, both settings use the default path and report the text id in evidence_node. With false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
     },
     order=13,
     access=AccessTier.WRITE,
@@ -2601,7 +2639,7 @@ def pack_create(
             nodes=nodes,
             edges=edges,
             text=text,
-            source_id=_text_source_id(slug, title, text),
+            source_id=_text_source_id(slug, title, text, ctx),
             metadata={"title": _clean_str(title), "source": "pack_create"},
             text_as_node=text_as_node,
             tenant_id=tenant_id,
@@ -2669,10 +2707,14 @@ def _plan_ingest(
     if not getattr(ctx["graph"], "available", False):
         return None
     requested, pack_id = pack_id, _clean_str(pack_id)
-    content = {
-        "nodes": nodes, "text": text, "source_id": source_id or _text_source_id(pack_id, title, text),
-        "metadata": _ingest_metadata(title), "text_as_node": text_as_node,
-    }
+
+    def content() -> dict[str, Any]:
+        # Check access before looking up a legacy id.
+        return {
+            "nodes": nodes, "text": text, "source_id": source_id or _text_source_id(pack_id, title, text, ctx),
+            "metadata": _ingest_metadata(title), "text_as_node": text_as_node,
+        }
+
     try:
         assert_writable(ctx["sql"], principal, pack_id)
     except PackNotFoundError:
@@ -2689,7 +2731,7 @@ def _plan_ingest(
         if unfinished is None and free_pack_id(ctx["sql"], pack_id, _content_stores(ctx), exact=True) is None:
             return None
         return _creation_plan(
-            ctx, principal, pack_id, *_missing_pack_names(pack_id, create_title, unfinished), content,
+            ctx, principal, pack_id, *_missing_pack_names(pack_id, create_title, unfinished), content(),
             resumed=unfinished is not None,
         )
     if not (nodes or edges or text):
@@ -2698,7 +2740,7 @@ def _plan_ingest(
         ctx["vector"],
         chain(
             lost_anchor_texts(ctx["sql"], ctx["builder"], pack_id),
-            _content_texts(ctx, principal, pack_id, **content),
+            _content_texts(ctx, principal, pack_id, **content()),
         ),
         read_generation(ctx["sql"], pack_id, must_exist=create_if_missing is True),
     )
@@ -2775,8 +2817,8 @@ def _plan_ingest(
                     "type": "boolean",
                     "default": True,
                     "description": (
-                        "False adds a doc_sources row and embeds the raw text. It makes no node "
-                        "for a too long source id."
+                        "False adds a doc_sources row and embeds the raw text, unless the request "
+                        "has a node at the id."
                     ),
                 },
                 "title": {
@@ -2867,7 +2909,7 @@ def _plan_ingest(
             "The 'title' argument stays the document title."
         ),
         "text": "Optional raw text. Materialised as a 9-space evidence/TextUnit graph node by default (text_as_node=true). Use to append conversation content to a loaded pack. If source_id already names an evidence LogEntry of the same pack, or an evidence TextUnit of the same pack with other content, the TextUnit gets the derived id <source_id>#text (before any fork suffix). If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then the TextUnit gets <source_id>#text-<digest>, where the digest is the first 16 hex of the sha256 of the text. If one of these nodes already has the same text with another title, the server adds no node, keeps the stored title and says so in warnings. A node of another pack at <source_id>#text refuses the text. When the grammar refuses a node of the request with the id source_id, and no node has that id, the text also gets the derived id, so that you can correct the node and send it again. With text_as_node=false the server then refuses the text, unless source_id is too long for a node. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response reports the id in evidence_node.",
-        "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. One exception: with false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
+        "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. If this request writes a node at the text id, both settings use the default path and report the text id in evidence_node. With false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written).",
     },
     order=14,
     access=AccessTier.WRITE,
@@ -3015,6 +3057,7 @@ def pack_ingest(
         pass
 
     ingest_result = _pack_ingest_content(
+        ctx,
         pack_id,
         subject_id,
         nodes=nodes,
@@ -3031,6 +3074,7 @@ def pack_ingest(
 
 
 def _pack_ingest_content(
+    ctx: dict[str, Any],
     pack_id: str,
     subject_id: str,
     *,
@@ -3050,7 +3094,7 @@ def _pack_ingest_content(
         nodes=nodes,
         edges=edges,
         text=text,
-        source_id=source_id or _text_source_id(pack_id, title, text),
+        source_id=source_id or _text_source_id(pack_id, title, text, ctx),
         metadata=_ingest_metadata(title),
         text_as_node=text_as_node,
         tenant_id="default",
@@ -3177,6 +3221,7 @@ def _create_and_ingest(
     error, ingest_result, anchor_optional_failures = _load_reserved_pack(
         ctx, pack_id, subject_id, new_title, new_description,
         lambda: _pack_ingest_content(
+            ctx,
             pack_id,
             subject_id,
             nodes=nodes,

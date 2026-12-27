@@ -734,6 +734,16 @@ def test_a_vector_that_cannot_be_searched_is_not_written(world, monkeypatch, val
     assert (out["repaired"], out["remaining"]) == ([RAW], [NODE]) and _dump(world, without=RAW) == before
 
 
+def test_a_server_that_answers_only_unusable_vectors_is_not_a_stopped_server(world, monkeypatch):
+    rebuild = _stale(world, NODE, RAW)
+    before = _dump(world)
+    plan = _listed(world, rebuild)
+    monkeypatch.setattr(repair, "_require_whole_readers", lambda *_a: None)
+    out = _apply_with(world, plan, lambda texts: [[0.0] * 4 for _ in texts])
+    assert out["failed"] == [{"id": key, "reason": "unusable_vector"} for key in sorted((NODE, RAW))]
+    assert _dump(world) == before
+
+
 def test_an_accepted_row_that_failed_is_still_left(world, monkeypatch):
     """소유를 확인해 준 id도 실패하면 남은 것으로 나온다. 끝난 id의 확인은 다시 묻지 않는다."""
     _document_owner(world)
