@@ -476,30 +476,20 @@ class TestDocParity:
         assert local.supports_keyword
         assert pg.supports_keyword
 
-    def test_keyword_search_top_set_overlap(self, doc_pair):
-        """FTS5 (SQLite) vs tsvector/ts_rank (PG) rank differently in detail,
-        so we assert meaningful top-K overlap rather than identical order —
-        matches the task's 'top-set overlap' acceptance bar."""
+    def test_keyword_search_finds_the_same_sources(self, doc_pair):
+        """The two stores rank with different formulas, but any word is enough in both (#1113)."""
         local, pg = doc_pair
         for query in ["postgresql database", "kubernetes container", "machine learning"]:
             # #147: keyword_search takes the caller's readable pack set now.
             # The fixture tags its sources packA/packB/packC, so the parity
             # question ("do both backends rank the same corpus alike") is
             # only asked when all three are in scope.
-            local_hits = local.keyword_search(query, pack_ids=["packA", "packB", "packC"], limit=10)
-            pg_hits = pg.keyword_search(query, pack_ids=["packA", "packB", "packC"], limit=10)
-            assert local_hits and pg_hits
-            local_ids = {h["source_id"] for h in local_hits}
-            pg_ids = {h["source_id"] for h in pg_hits}
-            overlap = local_ids & pg_ids
-            assert len(overlap) >= 3, (
-                f"low top-10 overlap for {query!r}: local={local_ids} pg={pg_ids}"
-            )
+            local_hits = local.keyword_search(query, pack_ids=["packA", "packB", "packC"], limit=1000)
+            pg_hits = pg.keyword_search(query, pack_ids=["packA", "packB", "packC"], limit=1000)
+            assert {h["source_id"] for h in local_hits} == {h["source_id"] for h in pg_hits} != set(), query
 
-    def test_keyword_search_short_token_fallback(self, doc_pair):
-        """A token strictly shorter than 3 chars ('AI') forces PG's
-        ILIKE + pg_trgm fallback leg (the tsvector leg only matches whole
-        normalised lexemes). Both backends must still return packC docs."""
+    def test_keyword_search_short_token(self, doc_pair):
+        """A token strictly shorter than 3 chars ("AI") is a whole word in both stores."""
         local, pg = doc_pair
         local_hits = local.keyword_search("AI", pack_ids=["packA", "packB", "packC"], limit=10)
         pg_hits = pg.keyword_search("AI", pack_ids=["packA", "packB", "packC"], limit=10)

@@ -53,7 +53,7 @@
 
 아래는 범위 밖 데이터에 여전히 기댈 수 있는 경로다. 후속 이슈가 있는 항목은 그 번호를 적는다.
 
-- **SQLite FTS 레그(`keyword_search`, `keyword_search_per_pack`)**: #814에서 같은 규칙(요청 팩 집합의 통계)으로 바꿨다. 설계와 남는 차이는 [`docs/issue-814-fts-scope-stats.md`](issue-814-fts-scope-stats.md)에 있다. PG의 `ts_rank`와 `similarity`는 문서 하나만 본다.
+- **SQLite FTS 레그(`keyword_search`, `keyword_search_per_pack`)**: #814에서 같은 규칙(요청 팩 집합의 통계)으로 바꿨다. 설계와 남는 차이는 [`docs/issue-814-fts-scope-stats.md`](issue-814-fts-scope-stats.md)에 있다. PG의 원문 검색도 #1113부터 낱말의 무게를 요청 팩에서만 센다.
 - **메모리 경로의 창(#815)**. PostgreSQL은 메모리 색인을 쓴다. SQLite도 DB 색인이 준비되기 전, `OPENCRAB_BM25_DB_INDEX=0`일 때, SQLite가 오래되어 DB 색인을 지원하지 않을 때는 메모리 색인을 쓴다.
   메모리 색인은 저장소 전체에서 최신순으로 창을 채운 뒤 요청한 팩을 고른다.
   창이 잘리면 다른 팩의 최근 노드가 요청한 팩의 노드를 밀어내 결과와 통계가 바뀔 수 있다.

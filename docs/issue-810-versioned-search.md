@@ -218,7 +218,7 @@
 - `_keyword_where`에 수용 조건을 더한다. MATCH, 팩, space 조건과 같은 `WHERE`이고 그 뒤에 `ORDER BY rank LIMIT`이다. `keyword_search`와 `keyword_search_per_pack`이 같은 함수를 쓰므로 둘 다 적용된다.
 - 탐침 Part B가 FTS5에서 같은 자리의 조건이 오라클과 같고, `LIMIT` 뒤에 거른 반례는 현재 판본을 잃는 것을 확인했다.
 - FTS5 `bm25()`의 통계 범위는 #814가 다룬다. 수용 조건은 그 통계를 바꾸지 않는다(10.1절).
-- PostgreSQL 원문 검색(`pg_doc_store.keyword_search`)은 `_keyword_where`를 쓰지 않는다. 짧은 토큰 SQL과 일반 토큰 SQL 두 개가 각자 `LIMIT`을 가진다. 수용 조건과 5.5절의 space 조건을 두 SQL 모두의 `WHERE`, 즉 `LIMIT` 앞에 넣는다. 조건은 바깥 행을 표 별칭으로 한정한 열(`d.source_id`)로 판정한다(#882). U5 전에는 PostgreSQL에 판본 행이 없으므로(S-13) 접두사 조건만 돈다. 실제 판본 조건은 HS2에서 시험한다(H-T15).
+- PostgreSQL 원문 검색(`pg_doc_store.keyword_search`)은 `_keyword_where`를 쓰지 않는다. 짧은 토큰 SQL과 일반 토큰 SQL 두 개가 각자 `LIMIT`을 가진다. 수용 조건과 5.5절의 space 조건을 두 SQL 모두의 `WHERE`, 즉 `LIMIT` 앞에 넣는다. 조건은 바깥 행을 표 별칭으로 한정한 열(`d.source_id`)로 판정한다(#882). U5 전에는 PostgreSQL에 판본 행이 없으므로(S-13) 접두사 조건만 돈다. 실제 판본 조건은 HS2에서 시험한다(H-T15). #1113부터 SQL은 하나다. 무게와 차례는 요청한 팩의 모든 행으로 정하고, 이 조건은 그 뒤에 행을 뺄 때만 쓴다(H-04).
 
 ### 6.5 그래프 확장
 

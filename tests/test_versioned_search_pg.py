@@ -399,7 +399,7 @@ def test_vector_plan_uses_the_index_for_general_rows_only(env, monkeypatch):
         assert "search_vecs_hnsw_idx" not in plans[key], plans[key]
 
 
-# -- H-T01 원문 검색: 짧은 토큰과 일반 토큰 ----------------------------------
+# -- H-T01 원문 검색 --------------------------------------------------------
 
 def _fts(env, question, version, k, spaces=None):
     kw = {"version": version} if version is not None else {}
@@ -407,14 +407,26 @@ def _fts(env, question, version, k, spaces=None):
 
 
 @pytest.mark.parametrize("question", ["alpha", "alpha zz"])
-def test_both_keyword_sql_paths_match_the_oracle(env, question):
-    """일반 토큰 SQL과 짧은 토큰 SQL 모두 수용 조건이 ``LIMIT`` 앞에 있다."""
+def test_the_keyword_search_matches_the_oracle(env, question):
+    """수용 조건이 ``LIMIT`` 앞에 있다."""
     ids = crowded(env)
     plain(env, 1)
     scope = env.scope()
     full = _fts(env, question, None, 100)
     for k in (1, 2, 3):
         assert _fts(env, question, scope, k) == oracle(full, env.keep({ids["cur"]}), k)
+
+
+def test_a_revision_out_of_the_answer_still_counts_for_the_weight_of_a_word(env):
+    """수용되지 않은 개정본을 빼고 세면 ``alpha``가 ``omega``보다 드물어져 순서가 뒤집힌다(H-04, #1113)."""
+    ids = crowded(env)
+    for i in range(2):
+        env.seed_node(f"omega:{i}", pack=PACK, props={"summary": f"omega {i}"})
+        env.seed_source(f"doc:omega:{i}", f"omega words {i}", pack=PACK, node_id=f"omega:{i}")
+    full = _fts(env, "alpha omega", None, 100)
+    assert set(full[:2]) == {"doc:omega:0", "doc:omega:1"} and len(full) > 5
+    for k in (1, 2, 3):
+        assert _fts(env, "alpha omega", env.scope(), k) == oracle(full, env.keep({ids["cur"]}), k)
 
 
 @pytest.mark.parametrize("question", ["alpha", "alpha zz"])

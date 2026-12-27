@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import uuid
 
 import pytest
 
@@ -10,6 +12,8 @@ from opencrab.ontology.bm25 import BM25Index
 from opencrab.ontology.text_cues import question_words, word_forms
 from opencrab.stores import _source_fts_rank as frank
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+PG_URL = os.environ.get("OPENCRAB_PG_TEST_URL")
 
 
 @pytest.fixture
@@ -20,6 +24,28 @@ def store(tmp_path):
     return made
 
 
+@pytest.fixture(params=["sqlite", "pg"])
+def both(request):
+    """The rules of a word that the two stores share (#1113)."""
+    if request.param == "sqlite":
+        yield request.getfixturevalue("store")
+        return
+    if not PG_URL:
+        pytest.skip("OPENCRAB_PG_TEST_URL not set")
+    from sqlalchemy import create_engine, text
+
+    from opencrab.stores.pg_doc_store import PgDocStore
+
+    schema = f"forms_{uuid.uuid4().hex[:12]}"
+    engine = create_engine(PG_URL)
+    try:
+        yield PgDocStore(engine, schema=schema)
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()
+
+
 def _fill(store, **texts):
     for name, text in texts.items():
         store.upsert_source(name, text, {"pack_id": "secret" if name.startswith("secret") else "p"})
@@ -27,6 +53,11 @@ def _fill(store, **texts):
 
 def _search(store, question):
     return {r["source_id"]: r["score"] for r in store.keyword_search(question, pack_ids=["p"], limit=50)}
+
+
+def _same(store, first, second):
+    """PostgreSQL adds a very small part for the texts of the same words."""
+    return first == second if isinstance(store, LocalSQLDocStore) else first == pytest.approx(second, abs=1e-4)
 
 
 def _answer(store, question):
@@ -63,27 +94,27 @@ def test_a_form_fits_the_sound_of_the_stem(stem, found, lost):
 
 @pytest.mark.parametrize("word", ["해고", "GLIMMER"])
 @pytest.mark.parametrize("asked", ["", "를", "에서"])
-def test_a_question_finds_every_form(store, word, asked):
-    _fill(store, bare=f"{word} 기준", subject=f"{word}가 끝났다", object=f"{word}를 다툰다", compound=f"{word}수당 지급",
+def test_a_question_finds_every_form(both, word, asked):
+    _fill(both, bare=f"{word} 기준", subject=f"{word}가 끝났다", object=f"{word}를 다툰다", compound=f"{word}수당 지급",
           other="다른 이야기")
-    assert set(_search(store, word + asked)) == {"bare", "subject", "object"}
+    assert set(_search(both, word + asked)) == {"bare", "subject", "object"}
 
 
-def test_a_code_with_a_number_keeps_the_number(store):
-    _fill(store, bare="ABC-1234 규정", joined="ABC-1234에서 규정", other="ABC-1235에서 규정")
+def test_a_code_with_a_number_keeps_the_number(both):
+    _fill(both, bare="ABC-1234 규정", joined="ABC-1234에서 규정", other="ABC-1235에서 규정")
     assert question_words("ABC-1234 1234") == [("ABC", ("ABC",)), ("1234", ("1234",)), ("1234", ())]
-    got = _search(store, "ABC-1234에서")
-    assert got["bare"] == got["joined"] > got["other"]
+    got = _search(both, "ABC-1234에서")
+    assert _same(both, got["bare"], got["joined"]) and got["joined"] > got["other"]
 
 
-def test_the_documents_show_whether_the_end_is_a_particle(store):
-    _fill(store, city="고양은 넓다", cat="고양이 사진")
-    assert set(_search(store, "고양이")) == {"city", "cat"}
+def test_the_documents_show_whether_the_end_is_a_particle(both):
+    _fill(both, city="고양은 넓다", cat="고양이 사진")
+    assert set(_search(both, "고양이")) == {"city", "cat"}
     # 요청하지 않은 팩의 문서는 근거가 아니다.
-    _fill(store, secret="고양이가 잔다")
-    assert set(_search(store, "고양이")) == {"city", "cat"}
-    _fill(store, cats="고양이가 잔다")
-    assert set(_search(store, "고양이")) == {"cat", "cats"}
+    _fill(both, secret="고양이가 잔다")
+    assert set(_search(both, "고양이")) == {"city", "cat"}
+    _fill(both, cats="고양이가 잔다")
+    assert set(_search(both, "고양이")) == {"cat", "cats"}
 
 
 @pytest.mark.parametrize("asked, right, wrong", [
@@ -93,64 +124,64 @@ def test_the_documents_show_whether_the_end_is_a_particle(store):
     # 알려진 한계: 두 뜻이 함께 있으면 긴 줄기만 쓴다.
     ("공시가", ["공시가를 산정했다"], ["공시를 미뤘다"]),
 ])
-def test_the_longest_reading_in_the_documents_wins(store, asked, right, wrong):
-    _fill(store, **{f"right{i}": t for i, t in enumerate(right)}, **{f"wrong{i}": t for i, t in enumerate(wrong)})
-    assert set(_search(store, asked)) == {f"right{i}" for i in range(len(right))}
+def test_the_longest_reading_in_the_documents_wins(both, asked, right, wrong):
+    _fill(both, **{f"right{i}": t for i, t in enumerate(right)}, **{f"wrong{i}": t for i, t in enumerate(wrong)})
+    assert set(_search(both, asked)) == {f"right{i}" for i in range(len(right))}
 
 
-def test_a_reading_needs_a_document_of_the_asked_packs(store):
-    _fill(store, young="어린 나이", secret="어린이가 온다")
-    assert set(_search(store, "어린이나")) == {"young"}
-    _fill(store, child="어린이가 온다")
-    assert set(_search(store, "어린이나")) == {"child"}
+def test_a_reading_needs_a_document_of_the_asked_packs(both):
+    _fill(both, young="어린 나이", secret="어린이가 온다")
+    assert set(_search(both, "어린이나")) == {"young"}
+    _fill(both, child="어린이가 온다")
+    assert set(_search(both, "어린이나")) == {"child"}
 
 
-def test_a_word_of_one_syllable_is_searched_as_written(store):
+def test_a_word_of_one_syllable_is_searched_as_written(both):
     """"수"와 "수도"처럼, 한 글자에 조사를 붙인 꼴은 대개 다른 낱말이다."""
-    _fill(store, bare="법 조문", topic="법은 어렵다")
-    assert set(_search(store, "법")) == {"bare"}
-    assert set(_search(store, "법은")) == {"topic"}
+    _fill(both, bare="법 조문", topic="법은 어렵다")
+    assert set(_search(both, "법")) == {"bare"}
+    assert set(_search(both, "법은")) == {"topic"}
 
 
-def test_a_longer_particle_does_not_show_a_word(store):
-    _fill(store, topic="회사로는 부족하다", bare="회사 규정")
-    assert set(_search(store, "회사로")) == {"topic", "bare"}
-    _fill(store, defined="규정이란 무엇인가", subject="규정은 넓다")  # "이란", not "규정이" and "란".
-    assert set(_search(store, "규정이")) >= {"defined", "subject"}
+def test_a_longer_particle_does_not_show_a_word(both):
+    _fill(both, topic="회사로는 부족하다", bare="회사 규정")
+    assert set(_search(both, "회사로")) == {"topic", "bare"}
+    _fill(both, defined="규정이란 무엇인가", subject="규정은 넓다")  # "이란", not "규정이" and "란".
+    assert set(_search(both, "규정이")) >= {"defined", "subject"}
 
 
 @pytest.mark.parametrize("asked, stacked", [
     ("서울에서", "서울에서만"), ("회사로는", "회사로도"), ("근로자에게", "근로자에게도"), ("근로자로서", "근로자로서의"),
     ("계약만", "계약만으로"), ("휴가까지", "휴가까지는"), ("창고에", "창고에만"),
 ])
-def test_two_particles_do_not_show_a_word(store, asked, stacked):
+def test_two_particles_do_not_show_a_word(both, asked, stacked):
     """목록에 없는 조사 결합이 문서 하나에 있어도 조사만 다른 문서를 잃지 않는다. 그 문서도 찾는다."""
     word = question_words(asked)[0].stems[-1]
-    _fill(store, bare=f"{word} 안내", of=f"{word}의 안내", stacked=f"{stacked} 다룬다", other="다른 이야기")
-    assert set(_search(store, asked)) == {"bare", "of", "stacked"}
+    _fill(both, bare=f"{word} 안내", of=f"{word}의 안내", stacked=f"{stacked} 다룬다", other="다른 이야기")
+    assert set(_search(both, asked)) == {"bare", "of", "stacked"}
 
 
 @pytest.mark.parametrize("asked, longer, shorter", [("고속도로는", "고속도로를", "고속도의"), ("정신과에서", "정신과를", "정신의")])
-def test_a_word_that_ends_like_a_particle_stays_whole(store, asked, longer, shorter):
-    _fill(store, longer=f"{longer} 찾는다", unclear=f"{longer[:-1]}만 있다", shorter=f"{shorter} 이야기")
-    assert set(_search(store, asked)) == {"longer", "unclear"}
+def test_a_word_that_ends_like_a_particle_stays_whole(both, asked, longer, shorter):
+    _fill(both, longer=f"{longer} 찾는다", unclear=f"{longer[:-1]}만 있다", shorter=f"{shorter} 이야기")
+    assert set(_search(both, asked)) == {"longer", "unclear"}
 
 
-def test_a_letter_that_python_folds_in_another_way(store):
-    _fill(store, city="İstanbul 안내", other="다른 이야기")
-    assert set(_search(store, "İstanbul")) == {"city"}
+def test_a_letter_that_python_folds_in_another_way(both):
+    _fill(both, city="İstanbul 안내", other="다른 이야기")
+    assert set(_search(both, "İstanbul")) == {"city"}
 
 
-def test_a_name_that_ends_with_an_underscore_counts_once(store):
+def test_a_name_that_ends_with_an_underscore_counts_once(both):
     """FTS5는 밑줄을 버리므로 이름의 구절이 붙은 꼴에도 맞는다."""
-    _fill(store, bare="__init__ 실행 설명", joined="__init__을 실행")
-    got = _search(store, "__init__")
+    _fill(both, bare="__init__ 실행 설명", joined="__init__을 실행")
+    got = _search(both, "__init__")
     assert got["bare"] == got["joined"]
 
 
-def test_a_number_of_a_code_is_no_amount(store):
-    _fill(store, code="GPT-4는 모델이다", money="요금은 4만 원", heat="기온은 4도")
-    assert set(_search(store, "GPT-4")) == {"code"}
+def test_a_number_of_a_code_is_no_amount(both):
+    _fill(both, code="GPT-4는 모델이다", money="요금은 4만 원", heat="기온은 4도")
+    assert set(_search(both, "GPT-4")) == {"code"}
 
 
 def test_the_forms_add_up_to_one_word(store):
@@ -159,17 +190,17 @@ def test_the_forms_add_up_to_one_word(store):
     assert got["one"] == got["three"] > got["once"]
 
 
-def test_a_rare_form_does_not_weigh_more(store):
-    _fill(store, rare="해고까지 가나", **{f"d{i}": "해고를 가나" for i in range(6)}, **{f"n{i}": "마바 사아" for i in range(12)})
-    got = _search(store, "해고까지")
-    assert len(got) == 7 and len(set(got.values())) == 1
+def test_a_rare_form_does_not_weigh_more(both):
+    _fill(both, rare="해고까지 가나", **{f"d{i}": "해고를 가나" for i in range(6)}, **{f"n{i}": "마바 사아" for i in range(12)})
+    got = _search(both, "해고까지")
+    assert len(got) == 7 and _same(both, max(got.values()), min(got.values()))
 
 
-def test_documents_outside_the_packs_change_nothing(store, caplog):
-    _fill(store, a="해고는 어렵다", b="해고 수당", c="고양이 고양은")
-    before = {q: _answer(store, q) for q in ("해고를", "고양이", "해고에서 고양이는")}
-    _fill(store, **{f"secret{i}": "해고에서 해고를가 고양이가 고양이는 해고" for i in range(9)})
-    assert {q: _answer(store, q) for q in before} == before and not caplog.records
+def test_documents_outside_the_packs_change_nothing(both, caplog):
+    _fill(both, a="해고는 어렵다", b="해고 수당", c="고양이 고양은")
+    before = {q: _answer(both, q) for q in ("해고를", "고양이", "해고에서 고양이는")}
+    _fill(both, **{f"secret{i}": "해고에서 해고를가 고양이가 고양이는 해고" for i in range(9)})
+    assert {q: _answer(both, q) for q in before} == before and not caplog.records
 
 
 @pytest.mark.parametrize("asked", ["해고", "해고를", "해고까지"])

@@ -20,7 +20,7 @@ fragments its callers actually need:
       SQL fragment, json_extract-vs-->> for per-key JSON access)
 
 WHAT IT DELIBERATELY DOES NOT COVER:
-    - keyword_search: FTS5 bm25() vs tsvector/pg_trgm is too divergent for a
+    - keyword_search: FTS5 bm25() vs tsvector/ts_rank is too divergent for a
       shared fragment (per Stage 6a instructions) — each doc store keeps
       its own full implementation.
     - schema/table qualification (PG's `"schema".table` prefix): that is
