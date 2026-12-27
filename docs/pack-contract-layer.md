@@ -1438,12 +1438,14 @@ relations:
 ## 엣지 문법 예측 (#1137)
 
 `gates.grammar_fit.predict_grammar_fit(nodes, edges)`는 건너뛴 노드 행 수를 `skipped_nodes`로 돌려준다.
-노드 행은 객체여야 하고 id는 비어 있지 않은 문자열이어야 한다. 이 조건을 어기거나 `space`나 `node_type`을 해시할 수 없으면 그 행을 뺀다.
+노드 행은 객체여야 하고 id는 비어 있지 않은 문자열이어야 한다. 이 조건을 어기거나 적재 공간을 정할 때 `TypeError`가 나면 그 행을 뺀다.
+`space`가 목록이나 객체여도 적재기가 `TextEvidence`를 `evidence`로 재분류하면 그 행을 쓴다.
 `node_type`이 `null`이나 정수이면 공간의 기본 유형을 쓴다. `space`와 `node_type`의 기본값은 각각 `concept`과 `Concept`이다.
 
 건너뛴 수가 0보다 클 때만 `detail`에 덧붙인다. 노드 행을 건너뛴 것만으로는 `pass`가 바뀌지 않는다.
 남은 노드에서 끝점을 찾지 못하거나 끝점 id가 목록이면 그 엣지를 `missing_endpoint`로 센다.
 이 엣지는 `total_edges`에서 뺀다. 끝점 누락이나 문법 위반이 하나라도 있으면 `pass`는 거짓이다.
+엣지가 없는 노드의 `node_type`이 목록이면 `check_pack(ev_lt_ok=True)`와 문법 예측을 모두 통과해도 적재기가 멈추므로 `skipped_nodes`도 확인한다.
 
 ## 호출자가 반드시 아는 계약 — `gates/score.py`
 

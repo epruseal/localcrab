@@ -23,7 +23,7 @@ from collections import Counter
 from typing import Any
 
 from opencrab.grammar.validator import validate_edge as _validate_edge
-from opencrab.pack.gates.chunk_bindings import is_hashable, is_ref, split_unusable_nodes
+from opencrab.pack.gates.chunk_bindings import is_ref, split_unusable_nodes
 from opencrab.pack.normalize import resolve_edge, resolve_node_space_type
 from opencrab.pack.schema import ALLOWED
 
@@ -42,12 +42,15 @@ def resolve_effective_space(space: str, node_type: str) -> str:
     return resolve_node_space_type(space, node_type)[0]
 
 
+def _node_space(node) -> str:
+    return resolve_effective_space(node.get("space", "concept"), node.get("node_type", "Concept"))
+
+
 def effective_spaces(nodes) -> dict[str, str]:
     """id -> effective space 맵. 같은 id의 행이 여럿이면 적재기처럼 첫 행을 쓴다(#1168)."""
     spaces: dict[str, str] = {}
     for n in nodes:
-        spaces.setdefault(n["id"], resolve_effective_space(n.get("space", "concept"),
-                                                          n.get("node_type", "Concept")))
+        spaces.setdefault(n["id"], _node_space(n))
     return spaces
 
 
@@ -64,16 +67,20 @@ def fits(label: str, ss: str, ts: str) -> bool:
 def predict_grammar_fit(nodes, edges) -> dict[str, Any]:
     """팩의 nodes/edges 로부터 적재 시 grammar 정합을 예측한다.
 
-    id가 잘못됐거나 space나 node_type을 해시할 수 없는 행은 skipped_nodes로 센다.
-    이 행의 위반은 score와 dangling이 보고한다.
+    id가 잘못됐거나 적재 공간을 정할 때 TypeError가 나는 행은 skipped_nodes로 센다.
     `missing_endpoint` 는 정합 판정 대상에서 빠진 엣지다 — `total_edges` 에 안 들어가고
     별도로 센다. 둘을 합치면 "정합률"이 endpoint 누락을 희석해 버린다.
     """
-    rows = list(nodes)
-    usable, _ = split_unusable_nodes(rows)
-    usable = [n for n in usable if is_hashable(n.get("space")) and is_hashable(n.get("node_type"))]
-    skipped = len(rows) - len(usable)
-    space = effective_spaces(usable)
+    usable, invalid = split_unusable_nodes(list(nodes))
+    skipped = len(invalid)
+    space: dict[str, str] = {}
+    for node in usable:
+        try:
+            resolved = _node_space(node)
+        except TypeError:
+            skipped += 1
+            continue
+        space.setdefault(node["id"], resolved)
     total = miss = 0
     bad: Counter = Counter()
     for e in edges:

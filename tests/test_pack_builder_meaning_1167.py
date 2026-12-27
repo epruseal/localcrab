@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from opencrab.pack.build import Pack
+from opencrab.pack.jsonl_io import iter_jsonl
 from opencrab.pack.normalize import resolve_edge
 from tests.test_load_receipts import load as load  # noqa: F401 -- fixture
 from tests.test_pack_labels_1114 import TYPES, _stored
@@ -125,6 +126,15 @@ def test_two_moved_edges_with_one_target_become_one(pack):
     pack.validate()
     assert [(e["label"], e["target_id"]) for e in pack.edges] == [("cites", "e"), ("constrains", "l"), ("contains", "e")]
     assert not pack._eskip
+
+
+def test_late_evidence_for_a_contradiction_leaves_the_first_citation_unchanged(pack):
+    pack.edge("p", "e", "CITES")
+    pack.edge("p", "d", "contradicts")
+    pack.ev("e", "d", "근거", "본문")
+    pack.save()
+    first = next(iter_jsonl(pack.out / "edges.jsonl"))
+    assert first["label"] == "CITES"
 
 
 @pytest.mark.parametrize("source", ["p", "c"])

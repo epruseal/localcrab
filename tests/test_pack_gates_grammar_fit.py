@@ -75,10 +75,13 @@ class TestUsesTheCanonicalResolvers:
                 inner += [f"{fn.name}:{x.lineno}" for x in ast.walk(fn)
                           if isinstance(x, (ast.Import, ast.ImportFrom))]
         assert not inner, f"함수 안 import 가 남았다(지연 로딩): {inner}"
-        handlers = [f"L{h.lineno}" for h in ast.walk(tree) if isinstance(h, ast.ExceptHandler)]
-        assert not handlers, (
-            f"예외를 삼키는 자리가 남았다 {handlers} — 폴백은 정본과 다른 답을 낸다. "
-            "판정 실패는 삼키지 말고 터뜨려야 게이트가 거짓 초록을 안 낸다")
+        handlers = [h for h in ast.walk(tree) if isinstance(h, ast.ExceptHandler)]
+        assert [ast.unparse(h.type) if h.type else None for h in handlers] == ["TypeError"], (
+            "폴백은 정본과 다른 답을 낸다. 적재기도 읽지 못하는 행을 빼는 TypeError 하나만 허용한다")
+
+    def test_only_prediction_skips_an_unresolvable_space(self):
+        with pytest.raises(TypeError):
+            gf.effective_spaces([_n("a", space=[])])
 
 
 class TestPrediction:
