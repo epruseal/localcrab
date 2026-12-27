@@ -84,6 +84,16 @@ def test_a_code_with_many_places_splits_only_where_the_question_splits_it():
     assert [code.name for code in codes("the 3M1234")] == ["3m1234"]
 
 
+def test_a_long_question_makes_few_patterns(monkeypatch):
+    """코드마다 정규식과 구문이 든다. 팩 고르기는 빈칸으로 나눈 코드만 보므로 아무것도 만들지 않는다."""
+    made: list[str] = []
+    real = code_spell._code
+    monkeypatch.setattr(code_spell, "_code", lambda asked: made.append(asked) or real(asked))
+    question = " ".join(f"QX {i} ZX{i}" for i in range(4400, 4500))
+    assert len(code_spell.spaced_codes(question)) == 100 and made == []
+    assert len(codes(question)) == len(made) == code_spell._MOST_CODES
+
+
 @pytest.mark.parametrize("question", [
     "CPU 90도 넘으면 위험해?", "TV 100만 원 이하", "GPU 8장", "API 30초", "MT 100인 이상", "CPU 90% 넘으면", "SSD 512GB", "SSD 512GB는",
     "in 2024", "from 110 to 730 volts", "The 300 a 730", "It's 300"])
@@ -451,12 +461,10 @@ def test_a_question_without_a_code_reads_nothing_more(make, monkeypatch, questio
 @pytest.fixture(params=[True, False], ids=["split-is-sure", "split-is-not-sure"])
 def split_is_sure(request, monkeypatch):
     monkeypatch.setattr(code_spell, "SPLIT_IS_SURE", request.param)
-    for cached in (codes, code_spell._all_codes):
-        cached.cache_clear()
+    codes.cache_clear()
     yield request.param
     monkeypatch.undo()
-    for cached in (codes, code_spell._all_codes):
-        cached.cache_clear()
+    codes.cache_clear()
 
 
 def _weighed(hq: Any, question: str) -> tuple[float, float, list[tuple[str | None, float]]]:

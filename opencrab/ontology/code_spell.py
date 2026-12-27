@@ -19,10 +19,12 @@ SPLIT_IS_SURE = True
 # The first part before a space: "RTX 5090". Only letters, and a digit must come next.
 BEFORE_SPACE = r"(?:[A-Za-z]{2,8}(?:-[A-Za-z]{1,4})? (?=[0-9]))?"
 _CODE_RE = re.compile(rf"(?<!\w)(?<![A-Za-z0-9_][.-]){BEFORE_SPACE}[A-Za-z0-9]+(?:[-_.\u2010-\u2013][A-Za-z0-9]+)*(?![A-Za-z0-9_])")
+_SPACED_RE = re.compile(r"[A-Za-z] [0-9]")
 _PART_RE = re.compile(r"[a-z]+|[0-9]+")
 _HYPHENS = r"-_\s\u2010-\u2013"
 _OPEN, _CUT, _SPLIT = rf"[{_HYPHENS}]?", rf"[{_HYPHENS}]", r"[^A-Za-z0-9가-힣]{1,2}"
 _MOST_FORMS = 32
+_MOST_CODES = 16  # The first ones of a question. Each costs a pattern and many phrases.
 _MOST_OPEN = 4  # With more places a code splits only where the question splits it.
 # A short English word before a number is no part of a code ("from 110 to 730 volts"), only in capitals ("IS 300").
 _WORDS = frozenset(
@@ -104,14 +106,17 @@ def _forms(parts: list[str], ways: list[tuple[bool, ...]]) -> set[tuple[str, ...
     return found
 
 
-def _code(asked: str) -> Code | None:
+def _is_name(asked: str) -> bool:
+    """Whether ``asked`` has the letters and digits of a code. A number with letters after it is a measure ("220V")."""
+    parts = _PART_RE.findall(asked.lower())
+    return 3 <= sum(map(len, parts)) <= 24 and len(parts) <= 6 and not re.fullmatch("[0-9]+[a-z]*|[a-z]+", "".join(parts))
+
+
+def _code(asked: str) -> Code:
     text = asked.lower()
     found = list(_PART_RE.finditer(text))
     parts = [match[0] for match in found]
     name = "".join(parts)
-    # A number with letters after it is a measure ("220V").
-    if not (3 <= len(name) <= 24 and len(parts) <= 6 and re.search("[a-z]", name)) or re.fullmatch("[0-9]+[a-z]*|[a-z]+", name):
-        return None
     gaps = [text[one.end():two.start()] for one, two in itertools.pairwise(found)]
     is_open = ["." not in gap and not (one.isdigit() and two.isdigit()) for gap, one, two in zip(gaps, parts, parts[1:])]
     many = sum(is_open) > _MOST_OPEN
@@ -136,33 +141,33 @@ def _code(asked: str) -> Code | None:
                 re.compile(rf"(?<!\w){pattern}(?![A-Za-z0-9_])", re.IGNORECASE), sure)
 
 
-@lru_cache(maxsize=256)
-def _all_codes(question: str) -> tuple[Code, ...]:
+def _places(question: str) -> Iterator[tuple[str, bool]]:
+    """Each code of ``question`` as written, and whether the word after it leaves it alone."""
     from opencrab.ontology.text_cues import is_measure  # That module imports this one.
 
-    found, at = [], 0
+    at = 0
     while (match := _CODE_RE.search(question, at)) is not None:
         at = match.end()
         is_code, alone = _is_code(question, match)
         if " " in match[0] and not (is_code and not is_measure(match[0].rpartition(" ")[2])):
             at = match.start() + match[0].index(" ") + 1  # "the 3M1234": the number can start a code of its own.
-        elif (code := _code(match[0])) is not None:
-            found.append(code if alone else code._replace(sure=False))
-    return tuple(found)
+        elif _is_name(match[0]):
+            yield match[0], alone
 
 
 @lru_cache(maxsize=256)
 def codes(question: str) -> tuple[Code, ...]:
     """The codes of a QUESTION. A code that the question writes in two forms is left out: it finds both."""
     found: dict[str, dict[str, Code]] = {}
-    for code in _all_codes(question):
-        found.setdefault(code.name, {}).setdefault(code.asked.lower(), code)
+    for asked, alone in itertools.islice(_places(question), _MOST_CODES):
+        code = _code(asked)
+        found.setdefault(code.name, {}).setdefault(asked.lower(), code if alone else code._replace(sure=False))
     return tuple(code for same in found.values() if len(same) == 1 for code in same.values())
 
 
 def spaced_codes(question: str) -> set[str]:
     """The codes that ``question`` writes with a space, as written."""
-    return {code.asked for code in _all_codes(question) if " " in code.asked}
+    return {asked for asked, _alone in _places(question) if " " in asked} if _SPACED_RE.search(question) else set()
 
 
 def as_asked(question: str, text: str) -> str:
