@@ -7,8 +7,10 @@ import asyncio
 import errno
 import io
 import logging
+import os
 import sqlite3
-from contextlib import closing, contextmanager
+import threading
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -82,18 +84,19 @@ def test_operator_action_inputs():
     from opencrab.stores import _single_file, single_create
     from opencrab.stores._data_folder import MissingStoreFileError
 
-    settings = SimpleNamespace(storage_mode="sqlite", single_sqlite_file="", vector_backend_resolved="sqlite-vec",
-                               local_data_dir=".", vector_db_file=f"{_MARKER}/sample.db")
-    with (
-        patch.object(single_create.layout, "platform_supports_single_file", return_value=True),
-        patch.object(single_create.layout, "data_names", return_value=[settings.vector_db_file]),
-    ):
-        try:
-            single_create.starts_as_one_file(settings)
-        except MissingStoreFileError as exc:
-            assert _MARKER not in str(exc) and "VECTOR_DB_FILE" in str(exc)
-        else:
-            raise AssertionError("저장소 파일 유실을 허용했다.")
+    for outside in (f"/{_MARKER}/sample.db", f"../{_MARKER}/sample.db"):
+        settings = SimpleNamespace(storage_mode="sqlite", single_sqlite_file="", vector_backend_resolved="sqlite-vec",
+                                   local_data_dir=".", vector_db_file=outside)
+        with (
+            patch.object(single_create.layout, "platform_supports_single_file", return_value=True),
+            patch.object(single_create.layout, "data_names", return_value=[outside, f"{outside}-wal", "vectors.db"]),
+        ):
+            try:
+                single_create.starts_as_one_file(settings)
+            except MissingStoreFileError as exc:
+                assert str(exc).startswith("VECTOR_DB_FILE, vectors.db is in LOCAL_DATA_DIR") and _MARKER not in str(exc)
+            else:
+                raise AssertionError("저장소 파일 유실을 허용했다.")
     with patch.object(_single_file.os, "lstat", side_effect=PermissionError(errno.EACCES, _MARKER)):
         try:
             _single_file.reject_single_root("sample")
@@ -102,6 +105,39 @@ def test_operator_action_inputs():
             assert "EACCES" in db_errors.redacted_chain_text(exc)
         else:
             raise AssertionError("읽지 못한 폴더를 허용했다.")
+
+
+def test_lock_holder(tmp_path):
+    """기록은 쓰기 잠금을 쥔 프로세스를 알리고 잠금 파일의 경로는 뺀다. 다른 잠금을 쥔 채 기다린 형도 같다."""
+    from opencrab.locking import file_lock, write_lock
+
+    ready, done = threading.Event(), threading.Event()
+
+    def hold():
+        with write_lock(str(tmp_path), purpose="sample-load"):
+            ready.set()
+            done.wait(30)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    errors = []
+    try:
+        assert ready.wait(30)
+        for outer in (nullcontext(), file_lock("other.lock", str(tmp_path))):
+            try:
+                with outer, write_lock(str(tmp_path), timeout=0.05):
+                    raise AssertionError("쥔 잠금을 얻었다.")
+            except TimeoutError as exc:
+                errors.append(exc)
+    finally:
+        done.set()
+        holder.join()
+    assert [type(exc).__name__ for exc in errors] == ["WriteLockBusyError", "TimeoutError"]
+    for exc in errors:
+        text = db_errors.redacted_chain_text(exc)
+        assert f"timed out after 0.05s. Holder: pid={os.getpid()}, started_at=" in text
+        assert "purpose=sample-load." in text
+        assert str(tmp_path) in str(exc) and str(tmp_path) not in text
 
 
 def test_trace_frames():
@@ -292,7 +328,7 @@ def test_uvicorn_access_and_bind():
             try:
                 await server.startup()
             except SystemExit as exc:
-                assert exc.code == 1
+                assert exc.code  # Uvicorn의 판에 따라 1이나 3이다.
             else:
                 raise AssertionError("서버가 포트 충돌을 무시했다.")
 

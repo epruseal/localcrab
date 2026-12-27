@@ -159,7 +159,7 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
   - `OperatorActionError`의 문장은 고정 사유다. 운영 기록, 응답과 영수증에 그대로 싣는다. 경로, 호스트 이름, 팩 이름과 저장된 값을 넣지 않는다.
   - `exc_info`가 있으면 경로의 마지막 두 부분(`ontology/query.py` 등), 줄 번호와 함수 이름을 `exc_text`에 남기고 `exc_info`를 비운다. 같은 프레임이 반복되면 표준 추적처럼 접는다. 소스 줄, 상위 경로, 지역 변수와 예외 메모는 적지 않는다. 마지막 줄에는 숨긴 원인도 요약한다.
   - 식별자는 psycopg2의 SQLSTATE, 제약, 표와 열 이름, SQLite의 `sqlite_errorname`, OS의 `errno` 이름이다. 예를 들어 `SQLITE_BUSY`는 SQLite 경합이고 `EADDRINUSE`는 서버 주소를 이미 쓰는 경우다. uvicorn 접속 기록은 기존 서식과 토큰 가림 규칙을 따른다.
-  - 입력값이 섞일 수 있는 예외 문장에서 사유를 추출하지 않는다. `DiagnosticError`는 실패를 판정하는 코드가 정한 `log_reason`만 기록에 덧붙인다.
+  - 입력값이 섞일 수 있는 예외 문장에서 사유를 추출하지 않는다. `DiagnosticError`는 실패를 판정하는 코드가 정한 `log_reason`만 기록에 덧붙인다. 형을 바꾸면 안 되는 예외에는 이 패키지가 같은 이름의 속성을 붙인다.
 
     | 자리 | 기록에 남기는 사유 |
     | --- | --- |
@@ -169,6 +169,7 @@ REST 요청의 감사와 사용량 기록은 `apps/api/main.py`의 `_log_event`�
     | 임베딩 재시도와 폴백 | `EmbeddingAnswerError`는 모델 이름을 가린 뒤 차원이나 모델 불일치에 관한 안내 전체를 `log_reason`으로 쓴다. `LocalModelUnavailableError`는 짧은 사유 코드만 쓴다. |
     | 청크와 vault 가져오기 | 다른 팩의 소유, 벡터 메타데이터 손상, 원문 충돌의 고정 안내를 남긴다. |
     | 서버 시작과 저장소 쓰기 | 예전 인증 설정, 미등록 팩과 데이터 폴더 오류의 조치를 남긴다. 설정값, 팩 이름과 경로는 뺀다. |
+    | 쓰기 잠금의 시간 초과 | 기다린 시간과, 잠금을 쥔 프로세스의 pid, 시작 시각, 목적을 남긴다. 잠금 파일의 경로는 뺀다. |
 
   - 문자열을 미리 만들어야 하는 기록에는 `redacted_chain_text`를 쓴다. 적재기의 `_safe_str`와 과금 결과의 `error_summary`가 그 예다. 과금 결과의 `error`는 CLI용이다. 두 HTTP 앱의 `RequestContextApp`은 Starlette가 시작과 종료 실패에 붙인 추적 문자열을 서버에 보내기 전에 교체한다.
   - 잡히지 않은 예외의 세 hook(`sys.excepthook`, `threading.excepthook`, `sys.unraisablehook`)과 `log_safe_text`는 연쇄에 psycopg2 오류가 있거나 고리 수가 상한을 넘을 때 정제한다. 일반 예외의 콘솔 안내는 유지한다.

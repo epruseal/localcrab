@@ -32,7 +32,7 @@ import traceback
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-from opencrab.observability.error_origin import DiagnosticError, OperatorActionError
+from opencrab.observability.error_origin import OperatorActionError
 
 try:  # psycopg2는 기본 의존성이다. 없는 설치에서는 정제할 PostgreSQL 오류도 없다.
     import psycopg2
@@ -149,8 +149,9 @@ def _own_diag_parts(exc: BaseException) -> list[str]:
     """예외 형에 맞는 진단 식별자와 고정 안내만 읽는다."""
     if isinstance(exc, OperatorActionError):
         return [action] if (action := exc.action()) else []
-    if isinstance(exc, DiagnosticError) and exc.log_reason:
-        return [exc.log_reason]
+    # DiagnosticError 밖에서도 이 패키지가 붙인 사유를 쓴다(예: 쓰기 잠금을 쥔 프로세스).
+    if isinstance(reason := getattr(exc, "log_reason", None), str) and reason:
+        return [reason]
     if isinstance(exc, sqlite3.Error):
         kind = getattr(exc, "sqlite_errorname", None)
         return [f"[{kind}]"] if kind else []
