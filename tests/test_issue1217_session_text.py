@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from opencrab.ontology.query import HybridQuery, _Found, _SourceRows
+from opencrab.ontology.query import HybridQuery, _fold_session_texts, _Found, _SourceRows
 from opencrab.ontology.result_text import ResultParts
 from opencrab.services import result_caps
 from opencrab.stores.sql_store import shared_write_unit
@@ -473,6 +473,14 @@ def test_only_the_place_of_a_record_folds_again(env):  # noqa: F811
     home = _item("copy", "본문", _folded_members=[_item("s1#text", "본문"), _item("s2#text", "본문")])
     [shown] = _windows(env, [_item("s1"), _item("s2"), home])
     assert [v["node_id"] for v in shown["_folded_versions"]] == ["s1", "s2"]
+
+
+def test_what_a_joined_record_held_moves_with_it():
+    """없어진 뒷자리에 접혀 있던 본문을 다른 기록이 찾으면 합친 자리로 간다. 없어진 자리로 가면 둘 다 사라진다."""
+    second = _item("s1", _folded_versions=[_item("s2#text", "다른 글")])
+    [shown] = _fold_session_texts([_item("s1#text", "본문"), second, _item("s2")], {"s1": "s1#text", "s2": "s2#text"})
+    assert shown["node_id"] == "s1#text"
+    assert [v["node_id"] for v in shown["_folded_versions"]] == ["s1", "s2#text", "s2"]
 
 
 def test_the_link_of_a_record_whose_text_is_a_member_stays(env, monkeypatch):  # noqa: F811

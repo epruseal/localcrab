@@ -812,7 +812,7 @@ def _fold_session_texts(items: list[dict[str, Any]], texts: dict[str, str]) -> l
             joined["graph_context"] = context or joined.get("graph_context")
         places[first] = joined
         gone.add(max(i, home))
-        at = {node_id: first if place == home else place for node_id, place in at.items()}
+        at = {node_id: first if place in (i, home) else place for node_id, place in at.items()}
     items = [item for place, item in enumerate(places) if place not in gone]
     out: list[dict[str, Any]] = []
     homes: dict[frozenset[str], int] = {}
@@ -2173,10 +2173,7 @@ class HybridQuery:
             if ranked is None:
                 return None
             relevance = [item[_RELEVANCE] for item in ranked if item.get(_RELEVANCE) is not None]
-            # The new order can leave the text of a session record outside the answer, so it takes the place
-            # of the record now. The model read the record there, so the text gets no ``relevance``.
-            merged = self._with_session_texts(
-                replace(found, items=ranked), limit, read_shown, source_rows, proof_packs, spaces)
+            merged = ranked[:limit]
         links = self._result_links(merged, pack_ids, spaces, warnings)
 
         def to_result(item: dict[str, Any], most: float = math.inf) -> QueryResult:
@@ -2500,7 +2497,7 @@ class HybridQuery:
         spaces: list[str] | None,
         width: int = 0,
     ) -> list[dict[str, Any]]:
-        """Show session texts in the first ``limit`` places (#1217). Fold equal bodies after the final cut (#1321).
+        """Show session texts in the first ``limit`` places (#1217). Fold the equal bodies there (#1321).
 
         A client writes the record of a session as an evidence/LogEntry node ``<id>``. The text
         that it sends with the same id gets its own node (#470). The record has a title and dates
@@ -2510,13 +2507,15 @@ class HybridQuery:
         ``found`` gets the parts and the arrivals of a node that no leg found.
 
         With ``width`` above ``limit`` the next items follow, up to that many places (#663). They do
-        not change the first ones: an item gives way when its text took the place of a record there.
+        not change the texts of the first ones: an item gives way when its text took the place of a record there.
         """
         shown = found.items[:limit]
         taken = {node_id for item in shown for node_id in _held_ids(item)}
         # The places that can take a record: a value that a caller wrote under the name of the fold stays.
         open_ids = {
-            node_id for item in shown if _FOLD_METADATA_KEY not in (item.get("metadata") or {}) for node_id in _held_ids(item)}
+            node_id for item in found.items[:max(limit, width)]
+            if _FOLD_METADATA_KEY not in (item.get("metadata") or {}) for node_id in _held_ids(item)
+        }
         texts: dict[str, str] = {}
 
         def stored(node_id: str, pack_id: str, node_type: str) -> tuple[dict[str, Any], str | None] | None:
@@ -2579,7 +2578,7 @@ class HybridQuery:
             if text is None:
                 text_id = derive_text_id(record_id)
                 if (
-                    width or text_id not in open_ids or item.get(_FOLDED_MEMBERS)
+                    text_id not in open_ids or item.get(_FOLDED_MEMBERS)
                     or _FOLD_METADATA_KEY in (item.get("metadata") or {}) or not text_node(text_id, record_id, pack_id)
                 ):
                     return item
@@ -2601,14 +2600,12 @@ class HybridQuery:
             }
 
         out = [with_text(item) for item in shown]
-        if not width:
-            return _fold_session_texts(out, texts)
         if rest := found.items[limit:width]:
             moved = {node_id for item in out for node_id in _held_ids(item)} - taken
             rest = [item for item in rest if moved.isdisjoint(_held_ids(item))]
             taken |= moved.union(*map(_held_ids, rest))
             out += [with_text(item) for item in rest]
-        return out
+        return _fold_session_texts(out, texts)
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
         """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""
