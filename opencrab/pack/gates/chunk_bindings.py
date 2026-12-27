@@ -142,18 +142,20 @@ def chunk_binding_violations(nodes: list[dict], chunks: list[dict]) -> list[str]
         if not is_hashable(node_type):
             continue  # node_type_violations가 보고한다.
         space = node.get("space")
+        metadata = chunk.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        display_id = scalar_meta({"node_id": metadata.get("node_id")}).get("node_id")
         if space == "evidence":
+            if display_id and not is_ref(display_id, rows):
+                violations.append(f"chunk metadata node_id 팩에 없음 {_short(ident)}")
             continue
         if space not in RULE_SPACES:
             violations.append(f"chunk space 허용 밖 {_short(ident)}")
             continue
         if resolve_node_space_type(space, node_type)[0] != space:
             violations.append(f"chunk node 적재 space 불일치 {_short(ident)}")
-        metadata = chunk.get("metadata")
-        metadata = metadata if isinstance(metadata, dict) else {}
         if metadata.get("space") != space:
             violations.append(f"chunk metadata space 불일치 {_short(ident)}")
-        display_id = scalar_meta(metadata).get("node_id")
         if display_id and display_id != ident:
             violations.append(f"chunk metadata node_id 불일치 {_short(ident)}")
     return violations

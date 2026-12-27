@@ -124,17 +124,18 @@ def test_the_dates_of_a_node_in_another_space_or_pack_do_not_come(env):  # noqa:
     def told(node: str, **args: Any) -> bool:
         return "시행일" in _result(env.query("zz-near 신고 기한", use_bm25=False, **args), node)["metadata"]
 
-    assert told("n") and not told("n", spaces=["evidence"]) and not told("m", pack_ids=[PACK, OTHER])
+    assert told("n") and not told("n", spaces=["evidence"]) and not told("other", pack_ids=[PACK, OTHER])
 
 
 @pytest.mark.parametrize("body", ["zz-near 신고 기한 원문", LONG], ids=["short", "long"])
 def test_the_text_of_one_pack_gets_no_dates_of_a_node_of_another(env, body):  # noqa: F811
-    """두 팩이 같은 노드 id를 쓰고 노드와 원문이 함께 맞았다. 짧은 글에는 노드의 줄이 전처럼 있다."""
+    """다른 팩의 노드와 원문이 함께 맞아도 날짜는 그 노드에만 남는다."""
     _node(env, "n", {"name": "zz-near 신고 기한", **TOLD})
     _row(env, "other", body, pack=OTHER, node_id="n")
-    got = _result(env.query("zz-near 신고 기한", pack_ids=[PACK, OTHER]), "n")
-    assert got["text"].startswith(body[:LIMIT]) and not TOLD.keys() & got["metadata"].keys()
-    assert ("시행일: 2026-06-01" in got["text"]) == (body != LONG)
+    answer = env.query("zz-near 신고 기한", pack_ids=[PACK, OTHER])
+    got = _result(answer, "other")
+    assert got["text"] == body[:LIMIT] and not TOLD.keys() & got["metadata"].keys()
+    assert TOLD.items() <= _result(answer, "n")["metadata"].items()
 
 
 @pytest.mark.parametrize("empty", ["", None])

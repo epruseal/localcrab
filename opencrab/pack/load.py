@@ -4547,6 +4547,28 @@ def _filter_chunk_owners(docs, pack_name: str, ids: list[str], *columns: list) -
     return len(blocked)
 
 
+def _warn_chunk_targets(pack_name: str, docs, targets: Counter) -> None:
+    """청크 적재기에 있는 노드 문서로 다른 id를 가리키는 행을 한 번에 대조한다."""
+    if not targets:
+        return
+    try:
+        member, bind = docs._dialect.in_string_array("node_id", ":ids")
+        owner = _json_str_eq(docs._dialect, "properties", "pack_id", "pack")
+        rows = docs._fetch_all(
+            f"SELECT node_id FROM {docs._table('doc_nodes')} WHERE {member} AND {owner}",
+            {"ids": bind(list(targets)), "pack": pack_name},
+        )
+        for row in rows:
+            targets.pop(docs._row_get(row, "node_id"), None)
+    except Exception as exc:
+        log.warning("청크 결속 확인 실패(%s) reason=chunk_node_read_failed error=%s",
+                    _safe_summary_token(pack_name), type(exc).__name__)
+        return
+    if targets:
+        log.warning("청크 metadata.node_id가 팩의 노드에 없음(%s) reason=chunk_node_not_in_pack count=%d",
+                    _safe_summary_token(pack_name), sum(targets.values()))
+
+
 @_loader_write_boundary
 def load_chunks(
     pack_name: str,
@@ -4619,6 +4641,7 @@ def load_chunks(
     first_rows = _FirstRows()
     unread: Counter = Counter()
     unknown_spaces: Counter = Counter()
+    targets: Counter = Counter()
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
     b_metas: list[dict] = []
@@ -4764,6 +4787,8 @@ def load_chunks(
                 err += 1
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
+            if (target := meta.get("node_id")) and target != chunk_id:
+                targets[target] += 1
             b_texts.append(row["text"])
             b_ids.append(chunk_id)
             b_metas.append(meta)
@@ -4773,6 +4798,7 @@ def load_chunks(
     flush()
     _print_unread_fields(pack_name, "청크", "metadata", unread)
     _print_unknown_spaces(pack_name, unknown_spaces)
+    _warn_chunk_targets(pack_name, docs, targets)
     first_rows.report(pack_name, "청크")
     finished(stored=ok, failed=err)
     return ok, err
@@ -4859,6 +4885,7 @@ def load_chunks_incremental(
     first_rows = _FirstRows()
     unread: Counter = Counter()
     unknown_spaces: Counter = Counter()
+    targets: Counter = Counter()
     bypack_ids: set[str] = set()
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
@@ -5027,6 +5054,8 @@ def load_chunks_incremental(
                 reserved_skips += 1
                 log.warning("청크(%s) %s reason=reserved_id", pack_name, chunk_id)
                 continue
+            if (target := meta.get("node_id")) and target != chunk_id:
+                targets[target] += 1
             bypack_ids.add(chunk_id)  # 중복 제외 후
 
             change = _chunk_text_change(live, row["text"])
@@ -5119,6 +5148,7 @@ def load_chunks_incremental(
     flush()
     _print_unread_fields(pack_name, "청크", "metadata", unread)
     _print_unknown_spaces(pack_name, unknown_spaces)
+    _warn_chunk_targets(pack_name, docs, targets)
     first_rows.report(pack_name, "청크")
     if reserved_skips:
         print(f"    청크(증분) reason=reserved_id 건너뜀 {reserved_skips}", flush=True)

@@ -259,13 +259,14 @@ def test_a_row_that_is_not_of_the_candidate_is_as_no_row(env, other, kw):
 
 @pytest.mark.parametrize("cosine", [0.95, 0.9])
 def test_a_hit_of_another_pack_is_not_the_similarity_of_the_candidate(env, cosine):
-    """두 팩이 같은 노드 id를 가지면 병합한 후보의 팩은 하나다. 의미 검색이 찾은 다른 팩의 행은 그 점수를 바꾸지 않는다."""
+    """두 팩의 결과가 갈린다. 벡터가 없는 원문은 두 벡터의 가운데 점수를 쓴다."""
     env.add(*NEAR)
     env.add("far", "다른 팩의 글", cosine, pack="b", row="far-of-b", doc="")
     env.add("far", FAR[1], None)
-    [far] = [r for r in env.ask(limit=8, packs=("a", "b")).results if r.node_id == "far"]
-    assert far.metadata["pack_id"] == "a"
-    assert far.score == pytest.approx((_rank_score(env, "far", packs=("a", "b")) + NEAR[2]) / 2, abs=1e-3), "벡터가 없는 후보다"
+    results = {r.node_id: r for r in env.ask(limit=8, packs=("a", "b")).results}
+    assert results["far"].metadata["pack_id"] == "a" and results["far-of-b"].metadata["pack_id"] == "b"
+    rank = _rank_score(env, "far", packs=("a", "b"))
+    assert results["far"].score == pytest.approx((rank + (NEAR[2] + cosine) / 2) / 2, abs=1e-3)
 
 
 @pytest.mark.parametrize("first", [True, False], ids=["vector-first", "vector-last"])

@@ -4490,7 +4490,9 @@ class _SqlGraphStoreBase(abc.ABC):
                 return results[:limit]
             most *= 4
 
-    def read_nodes_scoped(self, node_ids: list[str], pack_ids: list[str]) -> dict[str, dict[str, Any]]:
+    def read_nodes_scoped(
+        self, node_ids: list[str], pack_ids: list[str], *, outside: set[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
         """The nodes of ``node_ids`` in ``pack_ids`` by id, each as ``get_node_by_id_scoped`` gives it (#1301).
 
         The pack check runs on the rows of the ids, so no index on the pack can start the
@@ -4507,7 +4509,11 @@ class _SqlGraphStoreBase(abc.ABC):
             {"ids": bind(ids)},
         ):
             found[node_id] = None if node_id in found else self.scoped_node_props(row)
-        return {node_id: props for node_id, props in found.items() if props and _node_passes(props, pack_set, False)}
+        readable = {key: props for key, props in found.items() if props and _node_passes(props, pack_set, False)}
+        if outside is not None:
+            # A source can name a node in another pack or a document with no node (#1343).
+            outside.update(key for key, props in found.items() if props and props.get("pack_id") and key not in readable)
+        return readable
 
     def edges_among_scoped(
         self, node_ids: list[str], pack_ids: list[str], spaces: list[str] | None = None
