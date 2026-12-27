@@ -359,11 +359,13 @@ class TestVectorSearchDoubleFailure:
 
 
 class TestKeywordSearchUnavailable:
-    def test_graph_unavailable_returns_empty(self) -> None:
+    def test_graph_unavailable_fails_only_with_readable_packs(self) -> None:
         graph = MagicMock()
         graph.available = False
         hybrid = HybridQuery(MagicMock(available=False), graph)
-        assert hybrid.keyword_search("x", pack_ids=["pack-a"]) == []
+        assert hybrid.keyword_search("x", pack_ids=[]) == []
+        with pytest.raises(LegFailedError):
+            hybrid.keyword_search("x", pack_ids=["pack-a"])
 
 
 class TestKeywordSearchPgRouting:

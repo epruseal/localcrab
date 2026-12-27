@@ -17,6 +17,7 @@ from typing import Any
 # with byte-identical output.
 from opencrab.common.ids import canonical_json as _stable_json
 from opencrab.common.ids import stable_id as _sha_id
+from opencrab.pack.write_gate import public_properties
 
 
 def _clean_props(value: Any) -> dict[str, Any]:
@@ -58,7 +59,7 @@ def _normalise_node(row: dict[str, Any]) -> dict[str, Any]:
             "space": _resolve_space(props),
             "node_type": props.get("node_type") or props.get("type") or (labels[0] if labels else ""),
             "labels": labels,
-            "properties": props,
+            "properties": public_properties(props),
             "evidence_refs": props.get("evidence_refs") or props.get("evidence_ids") or [],
         },
     }
@@ -81,7 +82,9 @@ def _normalise_edge(row: dict[str, Any]) -> dict[str, Any]:
         "source_labels": row.get("source_labels") or [],
         "target_labels": row.get("target_labels") or [],
     }
+    # The fallback id includes the original properties.
     payload["id"] = _edge_id(payload)
+    payload["properties"] = public_properties(rel_props, edge=True)
     return {"kind": "edge", "payload": payload}
 
 

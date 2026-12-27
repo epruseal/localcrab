@@ -975,8 +975,9 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   있고, 속성 없이 찾은 노드는 문장 하나로 읽는다(`read_nodes_scoped`). 앞세운 팩을 다시
   찾으면 읽기도 한 번 더 한다. 읽지 못한 노드는 키가 없어 접히지 않는다. 이 읽기의 실패는
   서버의 기록에만 남는다.
-- 원문도 `text`도 없는 노드의 키는 답에 보이는 그 노드의 속성 전부다(#1325,
+- 원문도 `text`도 없는 노드는 속성 이름과 값으로 키를 만든다(#1325,
   `result_text.fold_key`). 주장은 `statement`에, 개념은 `description`에 본문을 적기 때문이다.
+  답의 글에서 숨긴 쓰기 도구 이름과 팩 id도 `source` 값이면 키에 남는다(#1336).
   날짜와, 찾은 길에 따라 `metadata`로 가는 줄도 넣으므로 찾은 길과 속성의 순서는 키를 바꾸지
   않는다. 빈 값, 지문, 이름에 채운 id, `document_id`는 넣지 않는다. 속성 하나나 날짜, 주장의 상태가 다르면
   저마다 자리를 지킨다. 키는 `statement`,
@@ -1267,6 +1268,9 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - 순서는 원문의 글, 본문 속성(`_TEXT_FIELDS`)의 글, 나머지 속성의 `이름: 값`이고 줄바꿈으로 잇는다. 본문 속성의 값이 글이 아니면
   (숫자, 거짓, 목록) 나머지 속성처럼 적는다. 나머지 속성은 그 결과의 `metadata`에 같은 이름과 같은 값으로 있으면 적지 않는다. 다만 원문도
   본문 속성도 없으면 모두 적는다. BM25와 벡터가 찾은 결과의 `metadata`에는 노드의 속성 가운데 시각만 있다.
+- 노드의 `source`가 쓰기 도구 이름(`pack_create`, `pack_ingest`, `obsidian`)이나 결과의 팩 id와 같으면 글에 덧붙이지 않는다(#1336).
+  사람이 적은 다른 출처와 배열, 객체는 전처럼 표시한다. 저장한 속성, `ontology_get_node`의 답과 낱말 색인은 그대로다.
+  남은 글이 검증한 원문 하나와 같으면 그 증명을 쓴다. 응답에서 그 글을 자르면 `source_locator`로 원문을 이어 읽을 수 있다.
 - 노드의 시각은 `metadata`에 팩이 쓴 이름 그대로 있다(#1295). 본문이 길면 글의 끝이 잘려, 언제 것인지 알 수 없기 때문이다. 시각인지는 이름이 아니라
   값으로 정한다. 값 전체가 `YYYY-MM-DD`이거나 그 뒤에 `T`나 빈칸과 시각이 붙은 글이다. 본문 속성은 이름 없이 글에 보이므로 올리지 않는다(한계: 제목이
   날짜이고 본문이 길면 그 제목은 잘린다). `metadata`의 같은 이름에 이미 값이 있으면 그 값을 두고, 노드의 다른 값은 글에 적는다. 노드를 아직 읽지
@@ -1372,7 +1376,9 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 된다. 이 계약은 snapshot 일관성을 제공하지 않는다.
 
 REST의 `keyword_fallback`은 기존처럼 primary 결과가 없을 때 caller의 전체 readable
-scope에서 검색한다. fallback 문자열은 상한을 적용하되 node 식별자(`id`, `node_id`,
+scope에서 검색한다. 그래프를 쓸 수 없거나 대체 조회가 실패하면 HTTP 200으로 답한다.
+`keyword_fallback`은 비고 `warnings`와 `spaces_filter_warnings`에 같은 경고 한 줄이 붙는다.
+fallback 문자열은 상한을 적용하되 node 식별자(`id`, `node_id`,
 `pack_id`, `space`)와 label은 유지한다. fallback만으로 예산을 넘으면 재개 정보 없이
 고정 오류를 반환한다.
 
@@ -1705,6 +1711,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 질의는 호출자가 읽을 수 있는 팩의 집합을 한 번 구하고, 그 집합으로 팩을 고르고 레그를 차례로 돌린다. 그 사이에 팩이 비공개로 바뀌거나 삭제되면 앞서 구한 집합은 낡는다. MCP `ontology_query`, REST `/api/query`, CLI `query`와 영향 분석(`ontology_impact`, `ontology_lever_simulate`, REST `/api/impact`. #1072), 노드와 원문을 차례로 읽는 `ontology_get_node`(#1296)는 계산이 끝난 뒤 집합을 다시 구해 이 경우를 거른다. 코드는 `opencrab/services/settled_scope.py`의 `settle`이다.
 
+노드와 엣지 목록도 같은 검사를 한다(#1316). MCP의 `ontology_list_nodes`, `ontology_list_edges`와 REST의 `GET /api/nodes`, `GET /api/edges`가 대상이다. 팩을 지정해도 전체 읽기 범위를 확인한다. 범위가 줄면 목록과 건수, 화면에 보이는 연결 수를 함께 다시 계산한다.
+
 - 계산에 쓴 팩이 모두 남아 있으면 그 응답을 보낸다. 팩이 늘어난 것은 다시 계산할 이유가 아니다.
 - 하나라도 빠졌으면 응답을 버리고 새 집합으로 처음부터 다시 계산한다. 후보, BM25 통계와 캐시 키, pending 경고, 앞세운 팩, 표준 식별자가 모두 새 집합만 쓴다. 요청 팩만이 아니라 읽기 범위 전체를 비교한다. 표준 식별자는 요청하지 않은 팩도 읽기 때문이다.
 - 계산이 오류로 끝나도 같은 확인을 한다. 팩이 빠졌으면 그 오류를 버리고 다시 계산한다. `epoch_mismatch`도 같다. 새 계산은 좌표부터 다시 해석하므로 옛 기록선의 값과 섞이지 않는다.
@@ -1725,7 +1733,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 ### 재현 명령
 
 ```bash
-.venv/bin/pytest tests/test_query_scope_withdrawal.py -q
+.venv/bin/pytest tests/test_query_scope_withdrawal.py tests/test_issue1316_list_scope.py -q
 ```
 
 ## 18. REST 사용량 집계 (#960)
@@ -1811,6 +1819,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `graph: N revision nodes could not be read` | 원문으로만 맞은 개정본 N개의 노드를 읽지 못했다. 결과는 있고 `provenance`가 없다 |
 | `graph: the relations between the results could not be read` | 결과는 모두 있고, 결과끼리의 엣지만 `graph_context`에 없다(#1151) |
 | `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
+| `graph: the wider keyword search failed` | REST 대체 검색이 그래프를 쓰지 못했다. `keyword_fallback`에 나올 적중이 빠졌을 수 있다. |
 
 - **모두 실패하면 오류다.** 실행한 검색(벡터, 키워드, 원문)이 모두 실패하면 결과가 없다고 답하지 않고 `search_failed`
   오류를 낸다. MCP는 `{"error": "search_failed", "detail": ...}`, REST는 503과 같은 내용의 `detail`, CLI는 종료 코드
@@ -1819,7 +1828,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 - **실행하지 않은 것은 실패가 아니다.** 호출자가 끈 단계, 범위가 빈 질의, 저장소가 지원하지 않는 원문 검색에는 줄이 없다.
 - **앞세운 팩.** `auto_pack`이 고른 팩에서 다시 찾은 검색(벡터, 키워드, 원문)이 모두 실패하면 모든 팩의 순위로 답하고
   `auto_pack: the search in the preferred pack failed` 줄 하나를 낸다. 둘째 검색에서만 나온 줄은 `in the preferred pack: `으로 시작한다(#1205).
-- 판본의 `epoch_mismatch`는 단계의 실패가 아니다. 질의 전체를 끝낸다. 벡터와 원문 검색, 개정본의 그래프 확장에서 난 메모리
+- 판본의 `epoch_mismatch`는 단계의 실패가 아니다. 질의 전체를 끝낸다. 벡터와 원문 검색, 개정본의 그래프 확장, REST 대체 검색에서 난 메모리
   부족과 재귀 한도 초과도 같다.
 
 한계는 다음과 같다.

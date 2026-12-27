@@ -70,6 +70,10 @@ def _means_evidence(label, space):
         'evidenced_by', 'supports', 'cites')
 
 
+def _contradiction(label, space):
+    return space in ('claim', 'policy') and (label or '').upper() == 'CONTRADICTS'
+
+
 class Pack:
     def __init__(self, slug, title, source_type='reference-public', out_root=None):
         # 출력 루트 결정 순서: 인자 > PACK_OUT_ROOT env > 호스트 주입 기본값.
@@ -96,8 +100,8 @@ class Pack:
         self._space = {}                 # id → space (grammar 정합화용)
         self._ev_of = {}                 # resource id → [evidence id] (traceability 리타겟용)
         self._calls = []                 # edge() 호출과 그 호출이 만든 엣지
-        self._aimed = set()              # 근거가 없을 때 추적 엣지가 가리킨 resource id
-        self._late = False               # 그런 resource에 근거가 생겨 엣지를 다시 놓아야 하는가
+        self._aimed = set()              # 첫 근거를 기다리는 자료 id와 아직 등록하지 않은 반박 근거 id
+        self._late = False               # 기다리던 근거가 생겨 엣지를 다시 놓아야 하는가
         self._eskip = Counter()          # 정합 불가로 드롭된 엣지 (raw_label, ss, ts). 호출자가 적은 쌍이다
 
     def uid(self, *p):
@@ -120,6 +124,9 @@ class Pack:
         validate_node_props(nid, p)
         self._nid.add(nid)
         self._space[nid] = space
+        if space == 'evidence' and nid in self._aimed:
+            self._aimed.remove(nid)
+            self._late = True
         # source_type은 파일의 최상위 구조 필드다. 적재기는 최상위의 값을 저장하지 않으므로 저장소에서는 이 값으로
         # 가를 수 없다(#1167). 저장된 값을 읽는 코드도 없다. 중첩에 남기면 이 값이 있는 노드에만 속성이 생긴다.
         rec = {'id': nid, 'workspace_id': self.slug, 'label': label[:300],
@@ -140,7 +147,7 @@ class Pack:
         this call, ``validate`` and ``save`` place the edges again in the order
         of the calls. The order of ``edge`` and ``ev`` does not change the file.
         KEEP pairs and valid resolve_edge mappings stay as they are.
-        ``contradicts`` from a claim goes from the evidence to the claim.
+        For a claim or policy, ``contradicts`` goes from the evidence to the claim or policy.
         Invalid mappings write no edge and increment _eskip with the pair of
         the caller. Unknown endpoint spaces pass through.
         """
@@ -152,15 +159,17 @@ class Pack:
         self._calls.append([call, made])
         if ss in _TRACE_SRC and tt == 'resource' and not self._ev_of.get(tgt):
             self._aimed.add(tgt)
+        if tt is None and _contradiction(label, ss):
+            self._aimed.add(tgt)
 
     @staticmethod
     def _fit(src, tgt, label, ss, tt):
         """The edge ``(source, relation, target)`` that the grammar accepts for this pair, or None."""
         if not (ss and tt):
             return src, label, tgt
+        if tt == 'evidence' and _contradiction(label, ss) and 'contradicts' in _ALLOWED.get((tt, ss), ()):
+            return tgt, 'contradicts', src
         if (ss, tt) in _KEEP:
-            if (label or '').upper() == 'CONTRADICTS':
-                return tgt, 'contradicts', src
             return src, _KEEP[(ss, tt)], tgt
         m_ss, rel, m_tt, reverse = resolve_edge(label, ss, tt)
         trace_guard = ss in _TRACE_SRC and tt in ('evidence', 'resource')
@@ -170,6 +179,8 @@ class Pack:
 
     def _place(self, src, tgt, label, props, ss, tt):
         """Return the new edge record of one ``edge`` call. None: a repeated edge or a grammar skip."""
+        if tt is None and self._space.get(tgt) == 'evidence' and _contradiction(label, ss):
+            tt = 'evidence'
         targets = [(tgt, tt)]
         if ss in _TRACE_SRC and tt == 'resource':
             targets = [*((e, 'evidence') for e in self._ev_of.get(tgt, ())[:1]), (tgt, tt)]
@@ -191,7 +202,7 @@ class Pack:
                 'created_at': self.now, 'properties': p}
 
     def _settle(self):
-        """``edge``를 부른 뒤에 첫 근거가 생긴 자료가 있으면, 모든 호출을 부른 순서대로 다시 놓는다(#1167).
+        """자료의 첫 근거나 반박의 끝점이 뒤에 생기면 모든 엣지를 호출 순서대로 다시 놓는다.
 
         같은 자리에 남는 엣지는 있던 객체를 그대로 쓴다. 호출자가 ``edges``에 직접 넣은 것은 뒤에 남고 뺀 것은
         되살리지 않는다."""

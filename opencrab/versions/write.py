@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from opencrab.grammar import causal
 from opencrab.pack.ownership import record_pack_write
 from opencrab.versions import identity as vid
 from opencrab.versions import loader_build as loader_builds
@@ -237,7 +238,8 @@ class _Planner:
             if it.op == "record" and it.unit_zone is not None:
                 self.batch_zones.setdefault((it.logical_id, it.jurisdiction), it.unit_zone)
         # 같은 묶음의 기록 항목이 등록할 논리 대상 id. 내용 엣지의 도착이 될 수 있다.
-        self.batch_targets = {it.logical_id for it in batch.items if it.op == "record"}
+        self.batch_targets = {it.logical_id: it.space for it in batch.items if it.op == "record"}
+        self.causal_warnings: list[tuple[str, str]] = []
         # fork 사본 재입력 검사를 마친 논리 대상 id.
         self.fork_checked: set[str] = set()
         # 저장된 논리 대상의 속성이 보낸 것과 다르다는 경고(#1170). 같은 말은 한 번만 적는다. 적재기에는 없다.
@@ -432,6 +434,23 @@ class _Planner:
                                     detail="this pack holds a fork copy of the target")
         self.fork_checked.add(item.logical_id)
 
+    def warn_causal(self, item: Item, content: InlineContent) -> None:
+        """같은 묶음에서 먼저 도착 공간을 찾는다. 뒤 항목의 노드는 아직 그래프에 없다."""
+        for relation, to_id, props in content.edges:
+            if relation not in causal.CAUSAL_NAMES:
+                continue
+            space = self.batch_targets.get(to_id)
+            if space is None and to_id in self.inline:
+                space = self.inline[to_id][0].space
+            if space is None:
+                row = self.conn.execute("SELECT space_id FROM graph_nodes WHERE node_id = ?", (to_id,)).fetchone()
+                if row is None or row[0] is None:
+                    continue
+                space = str(row[0])
+            if lacking := causal.missing(item.space, relation, space, props):
+                self.causal_warnings.append((causal.edge_text(content.content_id, relation, to_id),
+                                             causal.warning(item.space, relation, space, lacking)))
+
     def plan(self, item: Item) -> Planned:
         conn, i = self.conn, item.index
         if item.op == "record":
@@ -489,6 +508,8 @@ class _Planner:
         digest = vid.state_digest(row, attrs, evidence)
         planned.row, planned.attrs, planned.evidence, planned.state_digest = row, attrs, evidence, digest
         planned.result = decide("record", item.expected, state, digest)
+        if self.channel != "loader" and item.content is not None:
+            self.warn_causal(item, item.content)
         return planned
 
 
@@ -738,7 +759,9 @@ def _dry_run(conn: sqlite3.Connection, batch: Batch, principal: Any, channel: st
 
 
 def _warned(planner: _Planner) -> dict[str, list[str]]:
-    return {"warnings": list(planner.warnings)} if planner.warnings else {}
+    warnings = list(planner.warnings)
+    warnings.extend(f"{edge}: {text}" for edge, text in causal.fold_warnings(planner.causal_warnings))
+    return {"warnings": warnings} if warnings else {}
 
 
 def start_incarnation(pack_id: str, *, graph: Any, docs: Any, vec: Any, sql: Any) -> str | int:

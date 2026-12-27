@@ -177,6 +177,11 @@ def _node_pieces(
 
     A digest, and a document id that the ``canonical`` block has, say nothing to a reader (#1116).
     """
+    source = props.get("source")
+    pack_id = metadata.get("pack_id") or props.get("pack_id")
+    if isinstance(source, str) and (source in provenance.WRITER_NAMES or source == pack_id):
+        del props["source"]  # show passes a copy for display only.
+
     pieces: list[str] = []
     seen = [body.strip() for body in bodies]
 
