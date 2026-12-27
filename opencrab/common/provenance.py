@@ -173,12 +173,20 @@ def read(metadata: Mapping[str, Any], *own: Any) -> dict[str, Any] | None:
     return {**origin, **{name: value for name, value in old.items() if name not in have}} or None
 
 
+def equal(one: Any, other: Any) -> bool:
+    """형과 값이 같은가. 참은 1이 아니다."""
+    return type(one) is type(other) and one == other
+
+
+def same(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """모든 행이 같은 형과 값으로 적은 이름만 남긴다."""
+    first, *rest = parts
+    return {name: value for name, value in first.items()
+            if all(name in other and equal(other[name], value) for other in rest)}
+
+
 def common(origins: list[dict[str, Any]]) -> dict[str, Any] | None:
     """여러 행의 글을 함께 보일 때의 출처. 모든 행에서 값이 같은 필드만 남긴다. 위치는 이름마다 본다."""
-    def same(parts: list[dict[str, Any]]) -> dict[str, Any]:
-        first, *rest = parts
-        return {name: value for name, value in first.items() if all(other.get(name) == value for other in rest)}
-
     out, places = same(origins), [origin.get("location") for origin in origins]
     if "location" not in out and all(isinstance(place, dict) for place in places):
         place = same(places)

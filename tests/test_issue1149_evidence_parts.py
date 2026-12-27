@@ -210,7 +210,7 @@ def test_a_row_without_an_address_gets_the_other_fields_from_its_node(world, tmp
 
 
 def test_the_document_of_the_row_resolves_when_the_one_of_the_node_does_not(world, tmp_path):
-    """그래프가 찾은 결과의 ``metadata``에는 노드의 값이 있다. 그 값은 그대로 두고 문서는 원문 행의 것으로 푼다."""
+    """그래프로 찾아도 원문을 붙이면 그 행의 문서가 두 자리에 나온다."""
     pack = Pack(PACK, "보기 팩", out_root=tmp_path / "out")
     doc = pack.resource("doc", "보기 설명서")
     pack.ev("ev-1", doc, "설치 절", "나사를 푼다", node_props={"document_id": "archive-key"})
@@ -223,7 +223,7 @@ def test_the_document_of_the_row_resolves_when_the_one_of_the_node_does_not(worl
             patch.setattr(HybridQuery, leg, lambda *_args, **_kwargs: [])
         found = world.dep.mcp("ontology_query", question="보기 설명서", pack_ids=[PACK])
     found = _evidence(found["results"])["ev-1"]
-    assert found["source"] == "graph" and found["metadata"]["document_id"] == "archive-key"
+    assert found["source"] == "graph" and found["metadata"]["document_id"] == doc
     assert found["canonical"]["document_id"] == doc
     assert "_query_row_document_id" not in found
     for side in LEGS:
@@ -257,6 +257,8 @@ def test_the_row_and_the_node_of_another_pack_are_not_joined(tmp_path, monkeypat
         both = _evidence(env.query("omega", limit=20, pack_ids=list(packs))["results"])["ev-1"]
         assert both["metadata"].get("provenance") == (None if PACK in packs else FROM_NODE)
         if source is not None:
+            assert both["text"] == source["text"]
+            assert both["canonical"]["resolved"] is False
             assert source["text"] == "zz-near omega 부품을 버린다" and "provenance" not in source["metadata"]
     finally:
         env.close()

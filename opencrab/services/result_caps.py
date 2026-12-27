@@ -55,8 +55,11 @@ _PRIVATE_SOURCE_CHARS = "_query_text_source_chars"
 _PRIVATE_NODE_HAS_REST = "_query_node_has_rest"
 # The document id of the source row (#1150). ``canonical_ids`` reads it.
 ROW_DOCUMENT_ID = "_query_row_document_id"
+CUT_PROOFS = "_query_cut_proofs"
+_LOCATOR_LIMIT = 5
 _PRIVATE_KEYS = (
     ROW_DOCUMENT_ID,
+    CUT_PROOFS,
     _PRIVATE_PROVENANCE,
     _PRIVATE_PROVENANCE_INVALIDATED,
     _PRIVATE_TRANSFORMED,
@@ -150,13 +153,13 @@ def _sanitize_public(value: Any) -> tuple[Any, bool]:
     return value, False
 
 
-_Evidence = tuple[Any, bool, bool, Any, bool, tuple[Any, ...]]
+_Evidence = tuple[Any, bool, bool, Any, bool, Any, tuple[Any, ...]]
 
 
 def _capture_evidence(item: Any, *, folded: bool) -> _Evidence:
     """Consume cap-local proof from a private item before it is sanitized."""
     if not isinstance(item, dict):
-        return None, False, False, None, False, ()
+        return None, False, False, None, False, None, ()
     members: tuple[Any, ...] = ()
     if folded:
         metadata = item.get("metadata")
@@ -170,6 +173,7 @@ def _capture_evidence(item: Any, *, folded: bool) -> _Evidence:
         bool(item.get(_PRIVATE_TRANSFORMED)),
         item.get(_PRIVATE_SOURCE_CHARS),
         bool(item.get(_PRIVATE_NODE_HAS_REST)),
+        item.get(CUT_PROOFS),
         members,
     )
 
@@ -219,7 +223,7 @@ def cap_query_item(
     """
     if evidence is None:
         evidence = _capture_evidence(item, folded=folded)
-    provenance, invalidated, transformed, source_chars, node_has_rest, member_evidence = evidence
+    provenance, invalidated, transformed, source_chars, node_has_rest, cut_proofs, member_evidence = evidence
     public_item, private_present = _sanitize_public(item)
     cuts: list[dict[str, Any]] = []
     updates: dict[str, Any] = {}
@@ -318,7 +322,15 @@ def cap_query_item(
             if text_changed and not invalidated and not transformed
             else None
         )
-        if locator is not None:
+        locators = []
+        if text_changed and isinstance(cut_proofs, list):
+            locators = [loc for proof in cut_proofs if (loc := _valid_locator(proof)) is not None]
+        if locators:
+            truncation["source_locators"] = locators[:_LOCATOR_LIMIT]
+            if len(locators) > _LOCATOR_LIMIT:
+                truncation["more_source_locators"] = True
+            truncation["full_text_tool"] = FULL_TEXT_TOOL
+        elif locator is not None:
             truncation["source_locator"] = locator
             truncation["full_text_tool"] = FULL_TEXT_TOOL
         elif text_changed or transformed:

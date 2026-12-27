@@ -140,8 +140,8 @@ def test_a_number_in_an_id_or_the_metadata_or_a_folded_result_counts():
 
 
 def test_the_end_of_a_joined_and_cut_text_is_not_read_as_a_number():
-    """두 레그의 글을 합쳐 자른 자리가 "제99조의5"를 "제99조"로 만들어도, 저장된 조각으로 본다."""
-    body = "가" * 3996 + "제99조의5 뒤의 글"
+    """두 레그의 글을 이어 상한에서 자르면 "제99조의5"가 "제99조"로 끝나도, 저장된 조각으로 본다."""
+    body = "가" * 3990 + "제99조의5 뒤의 글"
     hq = _legs()
     hq._vector_search = lambda *_, **__: [
         QueryResult(source="vector", node_id="long", score=0.9, text=body, metadata={"pack_id": "a"})]
@@ -153,7 +153,7 @@ def test_the_end_of_a_joined_and_cut_text_is_not_read_as_a_number():
         return hq.query(question, pack_ids=["a"], limit=10)
 
     [result] = ask("질의").results
-    assert result.text.endswith("제99조")
+    assert result.text == "다른 조각\n" + body and result.text[:4000].endswith("제99조")
     assert _lines(ask("제99조의5")) == [] and _lines(ask("제99조")) == [_line("제99조")]
 
 

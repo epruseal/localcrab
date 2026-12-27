@@ -1335,7 +1335,7 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 ### 결과의 글 (#1068)
 
 순위와 원문 증명은 색인에 든 글로 계산한다. 접기는 읽을 본문을 본다(10절). 그 글에는 노드 id 조각, `pack id`, `owner id`처럼 읽는 쪽에 필요 없는
-말이 있다. `HybridQuery.query`는 계산이 모두 끝난 뒤 노드가 맞은 결과의 `text`를 읽을 글로 바꾼다
+말이 있다. `HybridQuery.query`는 계산이 끝난 뒤 원문과 노드에서 결과의 `text`를 만든다
 (`opencrab/ontology/result_text.py`). MCP, REST, CLI가 같은 글을 받는다.
 
 - 순서는 원문의 글, 본문 속성(`_TEXT_FIELDS`)의 글, 나머지 속성의 `이름: 값`이고 줄바꿈으로 잇는다. 본문 속성의 값이 글이 아니면
@@ -1351,24 +1351,40 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   원문 행과 팩이 다른 노드의 시각과 결과와 팩이 다른 문서의 시각은 이 자리에 싣지 않는다. 재정렬 서버(#663)에 보내는 글에는 시각의 줄이 그대로
   있어 순위가 바뀌지 않는다.
 - 본문 속성의 값이 앞에 나온 글과 같으면 다시 적지 않는다. 40자 이상인 값은 다른 본문 속성이나 원문에 들어 있기만 해도 적지 않는다.
+- 다른 원문 조각에 든 조각은 다시 보이지 않는다. 낱말이나 수가 조각의 끝을 넘어 이어지면 든 것이 아니다. 그래서 `최대 10`과
+  `최대 100`은 둘 다 보인다(#1357).
+- 원문 조각은 검색 갈래가 찾은 차례로 잇는다. 줄바꿈까지 합쳐 4,000자를 넘으면 원문 낱말 검색의 첫 조각만 맨 앞으로 옮긴다(#1363).
+  다른 조각이 잘리기 전에 그 조각을 담고 있으면 그 가운데 가장 긴 것을 앞에 둔다.
+  이때는 다른 조각이 잘리기 전에 보인 글만 되풀이로 본다. 긴 조각의 잘린 뒤쪽에만 든 짧은 조각은 따로 보인다.
+  본문이 같은 행이 여럿이면 낱말 검색이 찾은 행의 값이 앞이다.
+  그 검색에 맞은 조각이 없으면 차례를 유지한다. 순위, 점수와 재정렬 서버에 보내는 글은 그대로다.
+  재정렬을 끄면(MCP `use_rerank=false`) 첫 적중의 점수를 두고 원문은 하나만 보인다.
+  노드가 먼저 맞으면 뒤에서 찾은 첫 원문을 앞에 붙인다(#1364).
+- `metadata`는 본문이 한 글자라도 보이는 행의 값을 우선한다(#1362). 행이 적지 않았거나 빈 값만 노드의 값으로 채운다.
+  행이 `provenance`에 쪽이나 주소를 적었으면 노드가 옛 이름(`page`, `source_url` 등)으로 적은 다른 값으로 채우지 않는다.
+  노드가 적은 다른 값은 위의 속성 표시 규칙을 따른다. `pack_id`와 `node_id`는 유지하고 `provenance`는 따로 계산한다.
+  행이 여럿이면 모든 행이 같은 값으로 적은 이름만 남긴다. 서로 다른 값은 `metadata.parts`에 글의 차례로 싣는다(#1357).
+  각 항목에는 `source_id`와 다른 값만 있다. 노드와 팩의 id, 공간, 목록과 객체는 싣지 않는다. 행이 적은 `provenance` 객체는
+  서로 다르면 싣는다. 쪽 번호가 그 안에만 있을 수 있다. `source_id`는 행의 id이고, 행이 같은 이름으로 적은 값은 싣지 않는다.
+  앞의 다섯 행까지 싣고 더 있으면 `metadata.more_parts: true`를 붙인다. 한 행만 보이면 두 키가 없다.
 - 노드 id, 노드 형, 공간, 팩, `degree`, 소유자 id는 적지 않는다. 노드 형과 공간은 MCP의 `canonical`에 있다. 출처 객체
   `provenance`도 적지 않는다. 결과의 `metadata`에 있다.
 - 값 전체가 16진수 32자 이상인 속성(제목 같은 본문 속성도, 앞에 `sha256:` 같은 이름이 붙은 것도 같다)은 읽는 쪽에 뜻이 없어 적지 않는다(#1116). MCP가
   `canonical`을 붙이는 질의에서는 `document_id`도 적지 않는다. 이 둘을 빼면 보일 글이 하나도 없을 때는 적는다. 뺀 값은
   `ontology_get_node`에 그대로 있다. 한계: 색인에는 있고 그래프에는 없는 노드는 `canonical`이 풀리지 않아 그 `document_id`가 결과에 없다.
-- `canonical.document_id`는 노드의 `document_id`, 결과의 `metadata.document_id`, 원문 행의 `document_id`, 노드의 `source_id` 가운데 호출자가 읽을 수 있는 노드가 있는 첫 값이다(#1150).
+- `canonical.document_id`는 처음 보이는 행의 `document_id`, 노드의 `document_id`, 결과의 `metadata.document_id`, 노드의 `source_id` 가운데 호출자가 읽을 수 있는 노드가 있는 첫 값이다(#1150, #1357).
+  결과와 같은 id의 노드가 다른 팩에만 있으면 `canonical.resolved`는 거짓이다.
   옛 노드의 `source_id`에는 원본 자료의 열쇠가 들어 있을 수 있어 노드가 없는 값은 건너뛴다. 하나도 없으면 `null`이고 `unresolved_fields`에
   적는다. 이때 노드에 적힌 값은 `text`에도 나오지 않는다. `ontology_get_node`에는 있다.
 - 근거의 본문과 출처는 어느 갈래로 맞았는지에 달리지 않는다(#1149). 노드로만 맞은 `evidence` 공간의 노드와 개정본은 같은 id, 같은 팩의 원문 행을
-  기본 키로 한 번 읽고, 원문 검색과 같은 검증을 거친 본문을 맨 앞에 둔다. `source_locator`와 `truncation`, 행에만 있는 `document_id`도 함께 맞은
+  기본 키로 한 번 읽고, 원문 검색과 같은 검증을 거친 본문을 맨 앞에 둔다. `source_locator`와 `truncation`, 행에만 있는 값도 함께 맞은
   결과와 같다. 원문 행이 없거나 검증을 통과하지 못하면 노드의 글만 준다. 원문으로만 맞았고 보이는 원문 행에 주소가 하나도 없으면 같은 id, 같은 팩의
   노드를 한 번 읽어 행이 적지 않은 출처의 필드를 채운다. 제목 같은 노드의 다른 속성은 붙이지 않는다(시각은 위의 규칙대로 `metadata`에 있다). `spaces`를 정한 질의에서는 원문 검색처럼 그 공간을
   적은 행만, 그 공간의 노드만 쓴다. 원문 저장소가 답하지 않아 원문을 증명하지 못한 결과에는 노드의 출처를 붙이지 않는다. `metadata.node_id`로만 노드를 가리키는 원문 행은 찾지 않는다.
   원문의 글이 앞에 오므로, 본문이 항목 상한보다 길면 제목으로 맞은 결과에도 노드의 글이 보이지 않는다. 응답 예산에 드는 결과의 수도 준다.
 - 이 보충은 순위와 접기가 끝난 뒤에 돌려줄 결과와 접힌 구성원에만 한다. id, 순서, 점수는 그대로다. 접기는 보충할 본문을 미리
   보므로 그 본문이 같은 결과는 이미 접혀 있다(#1301).
-- 원문의 글은 고치지 않는다. 원문만 맞은 결과는 글, 증명, 이어 읽기가 이 단계와 무관하다. 원문이 항목 상한에 닿으면 노드의 글을
-  붙이지 않는다.
+- 원문이 항목 상한에 닿으면 노드의 글을 붙이지 않는다.
 - 벡터 행이 노드의 색인용 글인지는 글이 아니라 메타데이터의 키로 가른다(`is_node_document`). 포크는 옛 id가 든 글을 그대로 복사하고,
   원문도 자기 id로 시작할 수 있기 때문이다. 한계: 팩 파일의 청크가 `document_id` 없이 `metadata`에 자기 id와 같은 `node_id`만 가지면
   키가 노드와 같다. 이런 청크는 벡터만 찾았고 원문의 증명도 읽지 못했을 때 노드로 보인다.
@@ -1400,12 +1416,17 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 - 출처(`metadata.provenance`)는 자르지 않는다(#1092). 잘린 주소는 아무것도 가리키지 않는다.
 - 식별자 자리(`node_id`, `canonical`, `graph_context`의 `anchor_id`와
   `edge_endpoints`와 `edge`, `relations`의 `from_id`와 `to_id`, `selected_packs[i].pack_id`)와 객체 키는 자르지 않는다.
-- 항목의 `truncation`은 다음 네 모양 중 하나이거나 없다: `limit_chars`와 `fields`만 가진 모양, 그 모양에 `source_locator`와 `full_text_tool`을 더한 모양, 그 모양에 `full_text_tool: "ontology_get_node"`를 더한 모양, 그 모양에 `full_text_unavailable`을 더한 모양.
+- `truncation`에는 `limit_chars`와 `fields`가 있다. 글을 자르면 아래 규칙에 따라 읽을 도구나 `full_text_unavailable`을 더한다.
+- 여러 조각을 이은 글이 잘리면 일부만 보이거나 전혀 보이지 않는 조각 중 증명이 있는 것의 위치자를
+  `source_locators`에 표시 순서대로 싣는다(#1363). 앞의 다섯 개까지 싣고 더 있으면 `more_source_locators: true`를 붙인다.
+  목록이 있으면 `full_text_tool`은 `ontology_get_source_range`다. 각 항목을 그대로 `source_locator` 인자로 넘긴다.
+  원문을 모두 보였으면 이어 붙였다는 이유로 잘림 표시를 하지 않는다.
 - `full_text_tool: "ontology_get_node"`는 잘린 부분이 노드의 글이고 그 노드를 읽을 수 있을 때 붙는다(#1068). 항목의 `node_id`를 넘기면 지금 저장된 속성을 자르지 않고 돌려준다.
 - `source_locator`와 `full_text_tool: "ontology_get_source_range"`는 다음 조건을 모두 만족할 때만 붙는다. `text`가 잘렸다. `text`에 변형 표지가 없다. 증명 무효화 표지가 없다. 현재 정확한 source row가 존재하고, 실제 row의 string `metadata.pack_id`가 읽기 범위와 질의 팩 범위에 있으며, backend-owned complete state의 digest와 본문이 일치한다. 표시되는 `text`가 source 본문과 바이트 단위로 같거나 증명된 본문의 앞 4000자와 글자 단위로 같다.
 - `full_text_unavailable`은 `text`가 잘렸거나 변형된 항목에서 locator도 노드를 읽는 도구도 붙지 않았을 때만 붙는다.
-- 변형 표지는 병합이 대표 `text`를 바꾼 경우에만 선다.
-- 병합 전 본문과 source 본문의 일치는 `validate_source_row_payload`가 판정하고, 앞 4000자와의 일치는 병합이 증명된 본문에서 값으로 계산한다. source row의 판정은 `opencrab/stores/_source_integrity.py`의 `validate_source_row_payload` 한 곳이 맡는다.
+- 노드를 읽지 못해 색인용 글을 비웠을 때도 `full_text_unavailable`을 붙인다.
+- `opencrab/stores/_source_integrity.py`의 `validate_source_row_payload`가 병합 전의 글과 저장된 본문이 같은지 판정한다.
+  표시할 글은 그 행들로 다시 만들고, 잘리는 위치는 줄바꿈을 포함해 센다.
 - `ontology_get_source_range(source_locator, offset_bytes, length_bytes)`는 원문의 UTF-8 바이트 구간을 읽는다.
   `offset_bytes`는 0 이상인 정수이고 `length_bytes`는 양의 정수다. locator의 형식이 유효하고 digest가 현재 원문과 일치해야 한다.
   원문 행은 `validate_source_row_payload`를 통과해야 한다. 응답은 크기 예산을 지킨다.
@@ -1419,13 +1440,15 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
   `stale_source_locator`, `response_too_large` 중 하나다. 맞춘 구간이 비거나 시작이 원문 끝 이상이면 `invalid_source_range`다.
   이때 `message`와 `total_bytes`를 주고, 원문이 비지 않았으면 가까운 구간의 `offset_bytes`와 `length_bytes`도 준다(#1148).
 - 응답에는 private 증거(`_query_provenance` 계열 키, `source_integrity`, `_source_classification`)가 어느 깊이에도 실리지 않는다. 모든 공개 cap(결과 항목, 접힌 member, `selected_packs`, REST keyword fallback)은 같은 재귀 sanitizer를 거친다.
-- 앞 4000자만 남은 경우의 `original_chars`(source 전체 길이)는 병합이 만든 값이며 cap은 그 값과 저장 원문의 관계를 따로 인증하지 않는다.
+- `text`의 `original_chars`는 자르기 전 글의 길이다. 여러 조각을 이은 글이면 이은 전체의 길이다.
 - `ontology_get_node(node_id)`는 노드와 id와 팩이 같은 원문 행이 `validate_source_row_payload`를 통과하면 `source`에 글의 앞 4000자, 전체 글자 수, `source_locator`를 싣는다(#1296). 원문은 그 노드의 팩 하나만 범위로 읽는다. 노드가 없으면 읽을 수 있는 팩 전체로 읽고, 온전한 원문이 있으면 `found: false`에 `source`를 더한다(#1312). 노드가 읽을 수 없는 팩에 있을 때와 어디에도 없을 때의 답이 같다. 개정본의 본문도 id가 같은 원문이라 같은 규칙이다. 빈 원문은 싣지 않고, 노드의 속성에 같은 글이 있으면 글을 빼고 글자 수와 locator만 싣는다. 노드의 속성은 자르지 않는다. 이 도구는 locator를 받지 않는다. 구간은 `ontology_get_source_range`가 읽는다.
 - REST `/api/query` 응답도 같은 조건에서 `source_locator`와 `full_text_tool`을 싣는다(#568, #545). REST와 MCP의 질의 객체가 같은 문서 저장소를 연결하기 때문이다. REST에는 locator를 읽는 경로가 없다. 읽는 길은 MCP 도구 `ontology_get_source_range`뿐이고, 같은 원문 저장소에 접근할 수 있어야 하며 호출 주체가 해당 팩의 읽기 권한을 가져야 한다. 설계: `docs/issue-568-rest-doc-store.md`.
 
 ### 응답 예산
 
 응답 길이가 `QUERY_RESPONSE_CHAR_BUDGET`을 넘으면 `results`의 뒤쪽 결과를 덜어 낸다.
+원문 행에서 채운 값과 `metadata.parts`의 문자열도 항목 상한을 적용한 뒤 센다. 위치자 목록은 온전히 센다.
+접힌 구성원의 값과 위치자도 예산에 든다.
 길이의 단위는 표면마다 실제 직렬화 형식을 따른다.
 
 - MCP는 도구 결과 문자열이 outer JSON string에서 차지하는 UTF-8 바이트 길이

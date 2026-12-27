@@ -40,7 +40,7 @@ def _document_id(resolver: _Resolver, props: dict[str, Any], item: dict[str, Any
     """
     metadata = item.get("metadata")
     shown = metadata.get("document_id") if isinstance(metadata, dict) else None
-    for candidate in (props.get("document_id"), shown, item.get(ROW_DOCUMENT_ID), props.get("source_id")):
+    for candidate in (item.get(ROW_DOCUMENT_ID), props.get("document_id"), shown, props.get("source_id")):
         if isinstance(candidate, str) and candidate and resolver.props(candidate) is not None:
             return candidate
     return None
@@ -105,7 +105,9 @@ def _canonical_for(resolver: _Resolver, item: dict[str, Any]) -> dict[str, Any]:
         return {"resolved": False, "reason": "missing_node_id"}
 
     props = resolver.props(node_id)
-    if props is None:
+    metadata = item.get("metadata")
+    pack = metadata.get("pack_id") if isinstance(metadata, dict) else None
+    if props is None or (pack and props.get("pack_id") and props["pack_id"] != pack):
         return {
             "resolved": False,
             "reason": "node_not_found",
@@ -119,8 +121,7 @@ def _canonical_for(resolver: _Resolver, item: dict[str, Any]) -> dict[str, Any]:
     # The dates of the node itself are in the metadata of the result. A document of another pack
     # with that id can be another version of the document.
     document = resolver.props(document_id) if document_id and document_id != node_id else None
-    metadata = item.get("metadata")
-    if document and document.get("pack_id") == (metadata.get("pack_id") if isinstance(metadata, dict) else None):
+    if document and document.get("pack_id") == pack:
         if told := dates(document):
             canonical["document_dates"] = told
     unresolved = [] if document_id else ["document_id"]

@@ -903,7 +903,7 @@ class TestRealStores:
         assert flow.find_reserved(item) == []
         _assert_bounded(response)
 
-    def test_same_node_two_sources_never_keeps_a_locator(self, stack, monkeypatch):
+    def test_same_text_has_two_locators_and_no_single_proof(self, stack, monkeypatch):
         node_id = "dup:node"
         flow.seed_source_rows(stack["docs"], PACK, ["src:a", "src:b"], BIG)
         hits = [
@@ -922,10 +922,11 @@ class TestRealStores:
         assert len(outcome.results) == 1
         result = outcome.results[0]
         assert result.text == BIG  # identical bodies are not concatenated
-        assert result.provenance is None and result.provenance_invalidated is True
+        assert result.provenance is None
         item = caps.cap_query_item(result.to_cap_item())
         assert "source_locator" not in item["truncation"]
-        assert item["truncation"]["full_text_unavailable"] is True
+        assert [loc["source_id"] for loc in item["truncation"]["source_locators"]] == ["src:a", "src:b"]
+        assert "full_text_unavailable" not in item["truncation"]
 
     def test_query_proof_is_bounded_by_full_scope(self, stack, monkeypatch):
         flow.seed_source_rows(stack["docs"], "p2", ["src:x"], BIG)

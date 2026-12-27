@@ -67,7 +67,7 @@ from opencrab.ontology.text_cues import (
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_QUERY_CUES
 from opencrab.pack.fork_remap import DERIVABLE_SOURCE_TYPES, derive_text_id, text_id_source
 from opencrab.pack.write_gate import public_properties
-from opencrab.services.result_caps import QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_ID
+from opencrab.services.result_caps import CUT_PROOFS, QUERY_FIELD_CHAR_LIMIT, ROW_DOCUMENT_ID
 from opencrab.stores import _prepared_embeddings
 from opencrab.stores._graph_protocol import GraphStoreExtended
 from opencrab.stores._source_integrity import PackScope, validate_source_row_payload
@@ -210,6 +210,7 @@ class QueryResult:
     # Private evidence is kept outside public metadata. It crosses the query
     # pipeline only through ``to_cap_item`` and never through ``to_dict``.
     provenance: dict[str, str] | None = field(default=None, repr=False)
+    cut_proofs: list[dict[str, str] | None] = field(default_factory=list, repr=False)
     provenance_invalidated: bool = field(default=False, repr=False)
     text_transformed: bool = field(default=False, repr=False)
     # Length of the proven source text when ``text`` is its exact 4000 character
@@ -219,7 +220,7 @@ class QueryResult:
     source_id: str | None = field(default=None, repr=False)
     # #1068: ontology_get_node returns what a cut of ``text`` takes away.
     node_has_rest: bool = field(default=False, repr=False)
-    # #1150: the document id of the source row, when ``metadata`` can hold the one of the node.
+    # #1150, #1357: the first visible row can name a document that the other rows do not share.
     row_document_id: Any = field(default=None, repr=False)
     # #810 HS1: the version block of a revision result (design 8.2) and the arrival
     # interpretations of a node that a revision anchor reached (design 6.5). Both stay
@@ -279,6 +280,8 @@ class QueryResult:
             return item  # The rest tells about the text.
         if self.provenance is not None:
             item[_PRIVATE_PROVENANCE] = dict(self.provenance)
+        if self.cut_proofs:
+            item[CUT_PROOFS] = self.cut_proofs
         if self.provenance_invalidated:
             item[_PRIVATE_PROVENANCE_INVALIDATED] = True
         if self.text_transformed:
@@ -303,6 +306,7 @@ def _repeats(member: QueryResult, home: QueryResult) -> bool:
     if at < 0 or at + min(len(member.text), QUERY_FIELD_CHAR_LIMIT) > QUERY_FIELD_CHAR_LIMIT:
         return False
     readable = home.node_has_rest or (home.provenance is not None and not home.provenance_invalidated and not home.text_transformed)
+    readable = readable or (bool(home.cut_proofs) and None not in home.cut_proofs)
     return readable or len(member.text) <= QUERY_FIELD_CHAR_LIMIT
 
 
@@ -719,28 +723,43 @@ def _collect_parts(
 
     The merge joins their texts for the ranking, and the parts cannot be told
     apart after it. ``first_only`` follows the merge without reranking, which
-    keeps the first hit of a node.
+    keeps the first hit of a node. A later source can supply its missing body (#1364).
     """
     collected: dict[str, _result_text.ResultParts] = {}
     for items in result_lists:
         for item in items:
             node_id = item.get("node_id")
-            if not node_id or (first_only and node_id in collected):
+            if not node_id:
                 continue
-            parts = collected.setdefault(node_id, _result_text.ResultParts())
             text = item.get("text")
             source = item.get("source")
-            if source == "keyword" or (source == "vector" and not item.get(_NODE_DOCUMENT)):
+            is_row = source == "keyword" or (source == "vector" and not item.get(_NODE_DOCUMENT))
+            if first_only and node_id in collected:
+                kept = collected[node_id]
+                if not is_row or not kept.from_node or kept.bodies:
+                    continue
+                if kept.node_metadata.get("pack_id") and kept.node_metadata["pack_id"] != scope_pack_id(item):
+                    continue
+            parts = collected.setdefault(node_id, _result_text.ResultParts())
+            if is_row:
                 if isinstance(text, str) and text:
-                    parts.bodies.append((text, item.get(_PRIVATE_PROVENANCE)))
+                    proof = item.get(_PRIVATE_PROVENANCE)
+                    if proof and proof.get("pack_id") != scope_pack_id(item):
+                        proof = None
+                    parts.bodies.append((text, proof))
                     # Two legs can find one row.
                     row = (item.get(_ROW_ID) or item.get("source_id") or node_id, text)
-                    if row not in parts.origins:
-                        parts.origins[row] = _row_origin(item)
-                    row_metadata = item.get(_ROW_METADATA) or item.get("metadata") or {}
-                    parts.document_id = parts.document_id or row_metadata.get("document_id")
+                    stored = item.get(_ROW_METADATA) if proof else None
+                    parts.rows.setdefault(row, stored or item.get("metadata") or {})
+                    if source == "keyword" and parts.keyword_row is None:
+                        parts.keyword_row = row
                 continue
             parts.from_node = True
+            for name, value in (item.get("metadata") or {}).items():
+                if value or not parts.node_metadata.get(name):  # An empty value hides no value (#57).
+                    parts.node_metadata[name] = value
+            if pack_id := scope_pack_id(item):
+                parts.node_metadata["pack_id"] = pack_id
             # A source row with the same id can have another space.
             parts.space = parts.space or (item.get("metadata") or {}).get("space") or item.get("space")
             # A graph hit carries the node's properties as its metadata.
@@ -767,7 +786,7 @@ def _with_own_source(
 
     The body of an evidence node or a revision is the source row with the id of the node
     and the same pack. The row passes the check that a found row passes, and it must name
-    a space in ``spaces``, as the source search asks. ``metadata`` gets the document id that only the row holds.
+    a space in ``spaces``, as the source search asks.
     """
     space = parts.space or (parts.props or {}).get("space")
     if not (revision or (space or (read_node() or {}).get("space")) == "evidence"):
@@ -782,12 +801,7 @@ def _with_own_source(
         or (spaces and row_metadata.get("space") not in spaces)
     ):
         return parts
-    if not metadata.get("document_id") and row_metadata.get("document_id"):
-        metadata["document_id"] = row_metadata["document_id"]
-    origin = _provenance.read(row_metadata, proof["pack_id"], node_id)
-    return replace(
-        parts, bodies=[(text, proof)], origins={(node_id, text): origin}, document_id=row_metadata.get("document_id"),
-    )
+    return replace(parts, bodies=[(text, proof)], rows={(node_id, text): row_metadata}, node_metadata=metadata)
 
 
 def _tag_fold_bodies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2163,9 +2177,7 @@ class HybridQuery:
                                 kept[_FOLD_BODIES] = (
                                     kept.get(_FOLD_BODIES, frozenset()) | item[_FOLD_BODIES]
                                 )
-                            # The flat merge keeps the first leg's item unchanged, so
-                            # its proof still matches its own text. The dropped
-                            # occurrence adds no text and needs no invalidation.
+                            # Keep the first score. ResultParts supplies the displayed body and its proof.
                             continue
                         seen[item.get("node_id")] = item
                         item["raw_score"] = item.get("score", 0.0)
@@ -2240,7 +2252,7 @@ class HybridQuery:
 
         unread: set[str] = set()  # The revisions whose node gave no answer about its origin.
 
-        def text_of(item: dict[str, Any], canonical: bool, dates_apart: bool = True) -> tuple[Any, ...]:
+        def text_of(item: dict[str, Any], canonical: bool, *, ranking: bool = False) -> tuple[Any, ...]:
             """The text that a result shows, and what the other fields of the result need from it."""
             metadata = dict(item.get("metadata") or {})
             # #1092: the merged metadata can hold the origin of another row, so the shown rows give it below.
@@ -2261,32 +2273,37 @@ class HybridQuery:
             invalidated = bool(item.get(_PRIVATE_PROVENANCE_INVALIDATED))
             transformed = bool(item.get(_PRIVATE_TRANSFORMED))
             node_has_rest = False
+            cut_proofs: list[dict[str, str] | None] = []
             node_id = item.get("node_id")
             parts = parts_by_node.get(node_id) if node_id else None
             node_props: dict[str, Any] | None = None
             revision = node_id in blocks
             read_node = functools.partial(read_shown, node_id)
-            if parts is not None and parts.from_node:
+            if parts is not None and (parts.from_node or (not ranking and parts.bodies)):
                 if not parts.bodies:
                     parts = _with_own_source(
                         node_id, parts, metadata, read_node, source_rows, proof_packs,
                         spaces=None if revision else spaces, revision=revision,
                     )
+                if not ranking:
+                    metadata = parts.visible_metadata(metadata, QUERY_FIELD_CHAR_LIMIT)
                 # #1068: the ranking text of a node is not for a reader.
                 shown_text = _result_text.show(
-                    node_id, parts, metadata, read_node, QUERY_FIELD_CHAR_LIMIT, canonical, dates_apart,
+                    node_id, parts, metadata, read_node, QUERY_FIELD_CHAR_LIMIT, canonical,
+                    ranking=ranking,
                 )
                 text, provenance = shown_text.text, shown_text.proof
                 transformed, node_has_rest = shown_text.incomplete, shown_text.node_has_rest
                 invalidated, source_chars = False, None
+                cut_proofs = shown_text.cut_proofs
                 node_props = shown_text.props
                 metadata |= shown_text.dates
-            return text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest, source_chars
+            return text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest, source_chars, cut_proofs
 
         relevance: list[float] = []
         if model is not None:
             # Every entry asks with the same text, whatever its ``canonical_ids`` is. The dates stay in it.
-            ranked = self._ranked_by_model(model, question, merged, lambda item: text_of(item, True, False)[0])
+            ranked = self._ranked_by_model(model, question, merged, lambda item: text_of(item, True, ranking=True)[0])
             if ranked is None:
                 return None
             relevance = [item[_RELEVANCE] for item in ranked if item.get(_RELEVANCE) is not None]
@@ -2300,11 +2317,12 @@ class HybridQuery:
             # The score of a place can go down after the fold (#1205, #663), and what it holds goes with it.
             score = min(most, item.get("rerank_score") or item.get("score", 0.0))
             (text, metadata, parts, node_props, provenance, invalidated, transformed, node_has_rest,
-             source_chars) = text_of(item, canonical_ids)
+             source_chars, cut_proofs) = text_of(item, canonical_ids)
             node_id = item.get("node_id")
             revision = node_id in blocks
             read_node = functools.partial(read_shown, node_id)
             metadata = public_properties(metadata)
+            row_document_id = None
             if parts is None:
                 origin = _row_origin(item)
             else:
@@ -2313,13 +2331,16 @@ class HybridQuery:
                     if stored and spaces and not revision and stored.get("space") not in spaces:
                         stored = None
                     # #1295: a result tells the dates of its node, whatever leg found it.
-                    metadata |= _result_text.missing_dates(metadata, parts, stored)
+                    metadata |= _result_text.missing_dates(metadata, parts, stored, QUERY_FIELD_CHAR_LIMIT)
                     if not _provenance.tells_address(parts.visible_origins(QUERY_FIELD_CHAR_LIMIT)):
                         # #1120, #1149: the source rows tell no address. The node with the id of the result can.
                         node_props = stored
                         if node_props is None and revision:
                             unread.add(node_id)
                 pack_id = metadata.get("pack_id")
+                rows = parts.visible_rows(QUERY_FIELD_CHAR_LIMIT)
+                if rows and parts.of_pack(pack_id):
+                    row_document_id = rows[0][1].get("document_id")
                 if node_props is not None and not parts.of_pack(node_props.get("pack_id") or pack_id):
                     node_props = None
                 origin = _result_text.origin(node_id, parts, node_props, pack_id, QUERY_FIELD_CHAR_LIMIT)
@@ -2355,7 +2376,8 @@ class HybridQuery:
                 node_has_rest=node_has_rest,
                 folded_members=member_results,
                 source_id=item.get("source_id"),
-                row_document_id=parts.document_id if parts is not None and parts.of_pack(metadata.get("pack_id")) else None,
+                row_document_id=row_document_id,
+                cut_proofs=cut_proofs,
                 version=blocks.get(item.get("node_id")) if blocks else None,
                 arrivals=arrivals_by_node.get(item.get("node_id")) if arrivals_by_node else None,
                 relevance=item.get(_RELEVANCE),
@@ -2456,6 +2478,7 @@ class HybridQuery:
             if (parts := parts_by_node.get(node_id)) is not None:
                 yield node_id
                 yield from (body for body, _proof in parts.bodies)
+                yield from _article_refs.strings([public_properties(dict(row)) for row in parts.rows.values()])
                 if not parts.bodies and (source := read_source(node_id)) is not None:
                     yield from _article_refs.strings([source[1]["text"], source[1]["metadata"]])
                 yield from _article_refs.strings(public_properties(dict(parts.props or {})))

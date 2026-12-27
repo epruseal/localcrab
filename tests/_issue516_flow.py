@@ -14,6 +14,7 @@ NEEDLE = "needle"
 LIMIT = 4000
 RESERVED_KEYS = (
     "_query_provenance",
+    "_query_cut_proofs",
     "_query_provenance_invalidated",
     "_query_text_transformed",
     "_query_text_source_chars",
@@ -87,12 +88,12 @@ def assert_pre_surface(outcome: Any, cell: str, *, folded: bool) -> None:
     if cell.startswith("strip"):
         assert result.text == result.text.strip()
         assert spec["vector"] != result.text and spec["source"] != result.text
-    assert result.text_transformed is spec["transformed"], cell
+    assert not result.text_transformed, cell
     if folded:
         assert result.folded_count == 1, cell
         member = result.folded_members[0]
         assert member.text == spec["expected"], cell
-        assert member.text_transformed is spec["transformed"], cell
+        assert not member.text_transformed, cell
         assert member.node_id != result.node_id
     else:
         assert result.folded_count == 0, cell
@@ -112,33 +113,13 @@ def find_reserved(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[Any, ...
     return found
 
 
-def assert_public_unchanged(item: dict[str, Any], cell: str) -> None:
-    """Assert one public item of an untransformed cell carries its body and no cut."""
+def assert_public_cell(item: dict[str, Any], cell: str) -> None:
+    """순위 병합이 글을 바꾸어도 응답에 모든 조각이 보이면 잘림 표시가 없다."""
     spec = cell_spec(cell)
     assert item["text"] == spec["expected"], cell
     assert len(item["text"]) == spec["total"], cell
     assert "truncation" not in item, cell
     assert find_reserved(item) == [], cell
-
-
-def assert_public_cell(item: dict[str, Any], cell: str) -> None:
-    """Assert the public item matches the cell: unavailable if transformed, else unchanged."""
-    if cell_spec(cell)["transformed"]:
-        assert_public_unavailable(item, cell)
-    else:
-        assert_public_unchanged(item, cell)
-
-
-def assert_public_unavailable(item: dict[str, Any], cell: str) -> None:
-    """Assert one public result item is unavailable with no locator or private key."""
-    spec = cell_spec(cell)
-    assert item["text"] == spec["expected"], cell
-    truncation = item["truncation"]
-    assert truncation["full_text_unavailable"] is True, cell
-    assert "source_locator" not in truncation, cell
-    assert "full_text_tool" not in truncation, cell
-    assert find_reserved(item) == [], cell
-
 
 # ---- #516 ledger-gap helpers (appended to tests/_issue516_flow.py) ----
 

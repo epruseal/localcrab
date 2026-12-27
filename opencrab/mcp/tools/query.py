@@ -152,6 +152,10 @@ logger = logging.getLogger(__name__)
         "language. (#1324) "
         "The text of a node result is its body properties, then its other properties as "
         "name: value lines. Stored source text comes first and is not changed. (#1068) "
+        "Visible source rows supply metadata. For several rows, metadata.parts lists source_id (the row id) and the values that differ "
+        "in text order for up to five rows. more_parts indicates further rows. "
+        "If the joined rows exceed 4000 characters, the first keyword hit comes first. "
+        "With reranking off, a node hit can include the first matching source row. "
         "The dates and times that the node tells about itself are in the metadata of the "
         "result, with the property names of the pack. canonical.document_dates holds those of "
         "its document. A newer record does not rank higher for them. (#1295) "
@@ -163,6 +167,8 @@ logger = logging.getLogger(__name__)
         "and object keys are not cut. A cut source result has a source locator only "
         "when its current scoped source row proves that it retains the full text. "
         "Use ontology_get_source_range to read that source by UTF-8 byte range. "
+        "For multiple rows, truncation.source_locators lists up to five proven rows that do not fit in full. "
+        "Pass each locator to the same tool. more_source_locators indicates further locators. "
         "When node text is cut and the node can be read, truncation.full_text_tool is "
         "ontology_get_node: with the node_id of the result it gives the properties "
         "that are stored now. "
@@ -307,6 +313,8 @@ def ontology_query(
     shown text is the proven source text or its exact first 4000 characters,
     and the proof is neither missing nor invalidated. Read the whole source with
     ``ontology_get_source_range(source_locator, offset_bytes, length_bytes)``.
+    For multiple source rows, pass each entry of ``truncation.source_locators`` to that tool.
+    The list holds up to five locators. ``more_source_locators`` indicates further locators.
     ``truncation.full_text_unavailable`` appears only on an item whose ``text``
     is cut or transformed and that names no ``full_text_tool``.
     ``ontology_get_node(node_id)`` is that tool when the cut part is node text
