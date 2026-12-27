@@ -83,6 +83,13 @@ def _object(raw):
     return value
 
 
+def _document_pack(raw):
+    pack = _object(raw).get("pack_id")
+    if not isinstance(pack, str) or not pack:
+        raise MoveConflictError("node_doc_without_pack")
+    return pack
+
+
 # 값이 팩 이름이면 원본의 주소가 아니라 태그인 이름(#1092). 이동은 행의 id를 바꾸지 않으므로 행을 가리킬 수 있는
 # ``source_id``와 열쇠인 ``source_key``는 넣지 않는다.
 _TAG_NAMES = ("source", "source_doc", "source_url", "url", "source_ref")
@@ -300,7 +307,7 @@ class MoveNodes:
         limit = int(config["max_text_chars"] or "0")
         terms = bm25.node_terms(node, limit if limit > 0 else None)
         return {"space": row["space"], "node_id": row["node_id"],
-                "pack_id": _object(row["properties"])["pack_id"], "dl": len(terms),
+                "pack_id": _document_pack(row["properties"]), "dl": len(terms),
                 "updated_at": str(row["updated_at"] or ""),
                 "tokens": [(index, term) for index, term in enumerate(terms)]}
 
@@ -311,9 +318,16 @@ class MoveNodes:
         모두 든다(#980).
         """
         # 색인이 아직 따라가지 못한 문서 변경은 손상이 아니다. 대조보다 먼저 가려 재구성을 안내하지 않는다.
+        pending = False
         for row in conn.execute(f"SELECT space,node_id FROM main.{bm25.PENDING}"):
             if row[1] in ids:
-                raise MoveConflictError("bm25_pending")
+                pending = True
+                # 색인이 따라잡아도 문서에 빠진 팩은 채워지지 않는다.
+                doc = conn.execute("SELECT properties FROM main.doc_nodes WHERE space=? AND node_id=?", tuple(row)).fetchone()
+                if doc is not None:
+                    _document_pack(doc[0])
+        if pending:
+            raise MoveConflictError("bm25_pending")
         result = self._rows(conn, ids, sources)
         docs = {(row["space"], row["node_id"]): row for table, row in result if table == "doc_nodes"}
         mappings = {}
@@ -640,8 +654,8 @@ class MoveNodes:
             if cur.rowcount != 1:
                 raise MoveConflictError("conditional_update_count")
         if table == "doc_nodes":
-            old_pack = _object(before["properties"])["pack_id"]
-            new_pack = _object(after["properties"])["pack_id"]
+            old_pack = _document_pack(before["properties"])
+            new_pack = _document_pack(after["properties"])
             bm25.require_mapping_owner(conn, before["space"], before["node_id"], old_pack)
             cur = conn.execute(f"UPDATE main.{bm25.DOCS} SET pack_id=? WHERE space=? AND node_id=? AND pack_id=?",
                                (new_pack, before["space"], before["node_id"], old_pack))

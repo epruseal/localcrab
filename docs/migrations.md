@@ -215,6 +215,7 @@ opencrab --version
 - 사전 조건: 서비스 매니저로 모든 쓰기 주체를 멈출 수 있다. 데이터 디렉터리와 그 부모가 같은 파일시스템이고 마운트 지점이 아니다. 디스크 여유가 다섯 DB 크기 합의 5.3배에 30 GiB를 더한 값 이상이다. 독립 검증 PASS와 사본 시험 PASS 두 파일이 있다(8.8절). 병합이 쓰는 임시 디렉터리가 tmpfs가 아니다. 전환 전에 운영 데이터의 일관된 사본으로 같은 표를 끝까지 한 번 돌려 사본 시험 PASS를 만든다.
 - 정지 범위: 데이터 디렉터리를 여는 모든 서비스와 재인입 타이머. 정지부터 쓰기 개방까지다. 읽기 질의도 이 구간에는 받지 못한다.
 - 명령: 8.9절의 0단계부터 9단계. 보조 도구는 `scripts/unpack_backup_set.py`(백업 세트에서 DB 다섯만 푼다), `scripts/make_publication_evidence.py`(게시 증거 파일), `scripts/check_read_endpoints.py`(읽기 검증)다. 병합과 게시는 `scripts/merge_sqlite_stores.py`, 쓰기 개방 전 승인은 같은 도구의 `authorize` 하위 명령이다.
+- `scripts/merge_sqlite_stores.py`는 소유 팩 누락을 검사하지 않는다. 합치기 전에 `opencrab packs audit --all`의 `checks.rows_without_pack`을 확인한다.
 - 검증: 3단계 `--verify` 출력의 행 수 일치와 FTS, 벡터 조회 일치, 4단계 `authorize applied` 줄의 해시가 PASS 해시와 같음, 6단계 임시 인스턴스의 `RESULT: PASS`, 9단계 개방 직후 `RESULT: PASS`.
 - 원본 표: 옮길 DB에 원본 표가 없으면 단일 파일을 여는 코드가 표 이름을 알리고 거부한다(#954, `docs/issue-671-single-db-conversion.md` 7.1절). 게시 도구도 계획과 `--apply`에서 늘 있어야 하는 표를 확인하고, 빠졌으면 산출물을 만들기 전에 표 이름을 알리고 rc 2로 끝난다(#963). 원본을 고친 뒤 다시 게시한다.
 - 롤백: 쓰기 개방 전에는 8.9절의 갈래 B로 이름을 되돌린다. 쓰기 개방 뒤에는 갈래 D로 롤백 지점 세트(`python -m opencrab.stores.single_restore`)나 다섯 파일 복귀를 고른다. 개방 뒤의 쓰기는 다섯 파일 복귀에서 사라진다.
@@ -427,14 +428,19 @@ export LOCAL_DATA_DIR=<새 데이터 디렉터리>
    - 지울 id는 단일 SQLite에서 `opencrab packs delete PACK_ID --unregistered`로 계획을 보고, 같은 명령에 `--apply --plan-sha256 HEX --backup-to DIR`를 더해 지운다. `HEX`는 계획의 `plan_sha256`이다. 다른 배치에는 등록부 밖 id를 지우는 명령이 없다. 등록한 뒤 소유자로 `delete_pack`을 부른다.
    - 이 문장은 그래프의 id만 알린다. 문서나 벡터에만 남은 id는 서비스를 막지 않지만 그 팩은 보이지 않는다. SQLite 배치에서는 `opencrab packs audit --all`의 `pack_unregistered`로 찾는다.
 3. 서비스를 띄운다.
-4. `pack_id`가 없는 행은 서비스를 막지 않지만 아무에게도 보이지 않는다. `opencrab packs backfill-pack-id`로 계획을 보고 `--apply`로 그래프의 행에 팩을 준다. SQLite 배치만 받는다. 거부와 한계는 [팩 소속의 역보충](pack-contract-layer.md#팩-소속의-역보충-686)에 있다.
+4. `pack_id`가 없는 행은 서비스를 막지 않지만 아무에게도 보이지 않는다. `opencrab packs backfill-pack-id`로 먼저 계획을 본다. SQLite 배치만 받는다. 거부와 한계는 [팩 소속의 역보충](pack-contract-layer.md#팩-소속의-역보충-686)에 있다.
+   - 경로에서 팩을 추론할 수 없는 노드는 건너뛴다. 계획의 `nodes_skipped`와 `edges_skipped`를 보고 건너뛴 행의 소유 팩을 확인한다.
+   - 남은 행이 모두 한 팩의 것임을 확인했을 때만 `--assume-pack-id PACK_ID`를 붙여 계획을 다시 본다. 여러 팩이 섞였으면 빈 저장소에 원본을 다시 적재한다.
+   - 계획을 확인한 뒤 같은 명령에 `--apply`를 붙여 그래프의 행에 팩을 준다.
    - 단일 SQLite는 등록부에 있는 팩만 받는다(`not_registered`). 그 id의 행이 아직 없으면 `packs register`도 `no_content`로 거부한다. MCP 도구 `pack_create`로 그 id의 팩을 먼저 만든다.
    - 다섯 파일은 등록 여부를 보지 않는다. 채운 뒤 새로 생긴 id를 서비스를 다시 띄우기 전에 2번처럼 등록한다.
    - 경로에서 추론한 이름이 지금의 팩 id 형식(첫 글자는 영문자나 숫자이고 나머지는 영문자, 숫자, `.`, `_`, `-`이며, 마침표가 이어지지 않고 239자를 넘지 않는다)에 맞지 않으면 단일 SQLite에서는 이 길로 채울 수 없다. 그 팩을 만들 수 없기 때문이다. 빈 저장소에 모든 팩의 원본을 다시 적재한다.
 
-없어진 기능도 있다. `migrate_pack_ownership.py`는 문서와 벡터의 소유 팩도 채웠다. 지금의 명령은 그래프만 채운다. 다섯 파일에서는 원래의 적재를 다시 실행해 문서와 벡터를 맞춘다. 단일 SQLite에서 소유 팩이 없는 문서와 벡터를 맞추는 일은 #1082에 있다. PostgreSQL에는 `pack_id`가 없는 행을 제자리에서 채우는 명령이 없다. 빈 데이터베이스에 모든 팩의 원본을 다시 적재한다.
+`migrate_pack_ownership.py`는 문서와 벡터의 소유 팩도 채웠다. 지금의 `packs backfill-pack-id`는 그래프만 채운다.
 
-쓰던 저장소에 그대로 다시 적재해서는 `pack_id`가 없는 노드가 고쳐지지 않는다. 적재할 노드에는 `pack_id`가 있어 남은 노드와 내용이 다르므로 `node identity conflict`로 거부된다.
+- 다섯 파일에서 그래프의 팩이 빠졌으면 먼저 위 4번을 실행한다. 이 단계를 건너뛰면 다시 적재할 때 `node identity conflict`로 거부된다. 원래의 적재를 다시 실행해 문서, 원문, 벡터의 소유 팩을 채운 뒤 옮긴다.
+- 이미 단일 파일로 옮겼으면 [25절](#25-있는-폴더를-그-자리에서-단일-파일로)에 따라 `opencrab storage import --undo`로 확인하고 `--undo --apply`로 돌아간다. 가져온 뒤에 쓴 내용은 다섯 파일로 돌아가지 않고 `single-root.undone-<시각>/`에만 남는다. 다섯 파일에서 고친 다음 다시 옮긴다. 옛 파일이 없거나 되돌릴 수 없으면 빈 저장소에 원본을 다시 적재한다.
+- PostgreSQL에는 `pack_id`가 없는 행을 제자리에서 채우는 명령이 없다. 빈 데이터베이스에 모든 팩의 원본을 다시 적재한다.
 
 ## 10. 배포 절차와 editable 설치
 
@@ -1083,12 +1089,20 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 
 - 사전 조건: 백업이 있다. `STORAGE_MODE=sqlite`와 sqlite-vec이다. 데이터 폴더의 파일 시스템에 원본 DB 크기 합의 두 배와 64 MiB가 비어 있고 하드 링크를 만들 수 있다. Windows에서는 쓸 수 없다. 먼저 데이터 폴더를 WSL의 Linux 등 다른 OS로 옮기고 거기서 실행한다. 단일 파일은 임베딩하지 못한 노드와 원문의 쓰기를 거부하므로 임베딩을 준비한다([23절](#23-새-설치의-단일-파일)).
 - 정지 범위: 데이터 폴더를 쓰는 모든 서비스, 타이머, 명령. 명령은 `graph.db`, `doc_store.db`, 벡터 DB를 연 프로세스를 찾으면 거부한다. **`opencrab.db`만 연 채 쉬는 2.0.0 이하의 프로세스는 찾지 못한다.** 그런 프로세스가 남아 있으면 그 뒤의 쓰기가 실패하고, 새 연결이 빈 `opencrab.db`를 만들어 폴더 전체가 거부된다. 그때는 그 프로세스를 끝내고 빈 파일을 치운다.
-- 명령: 첫 줄은 확인만 하고 아무것도 바꾸지 않는다. 옮길 DB를 출력한다. 서비스가 쓰는 `VECTOR_DB_FILE`과 같은 값으로 실행한다. 벡터 DB가 없으면 그 경로를 알린다.
+- 명령: 첫 줄은 옮길 DB를 확인하고 출력한다. 서비스가 쓰는 `VECTOR_DB_FILE`과 같은 값으로 실행한다. 벡터 DB가 없으면 그 경로를 알린다.
+- 확인은 DB를 읽기 전용으로 연다. 강제로 끝난 프로세스의 `-wal`이 남아 있으면 SQLite가 곁파일 `-shm`을 만들거나 다시 만들 수 있다. DB와 `-wal`의 내용은 바뀌지 않는다.
+- 되돌릴 저널 때문에 소유 팩을 세거나 그래프 형식을 확인하지 못하면 파일 이름을 알린다. `--apply`는 옮기기 전에 저널을 되돌리고 다시 검사한다.
 
 ```bash
 opencrab storage import
 opencrab storage import --apply
 ```
+
+문서(`doc_nodes`), 원문(`doc_sources`), 설정한 벡터 표(`vectors`)에서 소유 팩이 빠진 행이 있으면 `Rows without an owner pack`에 표별 수를 알린다. 소유 팩은 비어 있지 않은 문자열 `pack_id`로 정한다. 벡터는 파티션을 본다. 팩을 지정하지 않은 쓰기도 기본 팩을 받으므로 정상 행에는 팩이 있다. 그래프에만 팩이 빠진 경우는 이관을 막지 않는다.
+
+옛 원문에 `pack_id`가 없거나 값이 `null`, 빈 문자열, `0`, `false`이면 `source`를 본다. 여기에 등록된 팩 이름이 문자열로 적혀 있으면 소유 누락으로 세지 않는다. `pack_id`가 배열이나 객체이면 `source`로 메우지 않는다.
+
+소유 팩이 빠졌거나 벡터 표의 구조를 몰라 소유 팩을 세지 못하면 확인은 종료 코드 0으로 끝나고 `--apply`는 옮기기 전에 종료 코드 1로 멈춘다. [9절](#팩-등록부가-없던-시기의-데이터)에 따라 고친 뒤 다시 확인한다. 그대로 옮기려면 `opencrab storage import --apply --accept-unowned`를 쓴다. `--accept-unowned`와 `--undo`는 함께 쓸 수 없다. 단일 파일에서는 그 행을 다시 쓰지 못할 수 있다. 이관 뒤 `opencrab packs audit --all`의 `checks.rows_without_pack.tables`에서 수를 대조한다. 이 집계에는 `source`로 소유를 확인한 원문도 들어간다.
 
 - 검증: `opencrab status`의 저장소가 모두 연결되고, `opencrab user list`와 질의가 전과 같은 결과를 낸다. 확인 단계에서도 그래프의 형식을 검사한다. `--apply`는 옮기기 전에 잠근 원본의 사본에서 그래프 형식을 다시 검사하고 벡터 표의 차원과 원본 표의 유무를 확인한다. 명령은 옮기기 전에 표마다 행 수, 무결성, 벡터 표본을 원본의 사본과 대조하고, 옮긴 뒤 새 DB를 한 번 연다.
 - 롤백: 서비스를 멈추고 아래 명령을 실행한다. 가져온 뒤에 쓴 내용은 다섯 파일로 돌아가지 않는다. `single-root.undone-<시각>/`의 `single.db`에만 남는다. 사용량(`billing.db`)은 두 방향 모두 제자리에 있으므로 이어진다.
@@ -1102,16 +1116,16 @@ opencrab storage import --undo --apply
 
 | 종료 코드 | 뜻 |
 |---|---|
-| 0 | 끝났다. `--apply`가 없으면 확인을 통과했다는 뜻이다 |
+| 0 | 끝났다. `--apply`가 없으면 확인만 끝났다. 경고가 있는지 본다. |
 | 1 | 거부했다. DB 파일을 옮기지 않았다. `--apply` 없이 실행했으면 도중에 끊긴 폴더라는 뜻일 수도 있다. 이유를 출력한다 |
-| 2 | 옮기는 도중에 멈췄거나 새 DB를 열지 못했다. 출력의 이유를 없애고 같은 명령을 다시 실행한다 |
+| 2 | 사용법 오류이면 선택지를 고친다. 옮기는 도중에 멈췄거나 새 DB를 열지 못했으면 원인을 없애고 같은 명령을 다시 실행한다. |
 
 - **옛 파일은 `five-files.before-import/`에 남는다.** 내용을 확인한 뒤 직접 지운다. 지우면 `--undo`를 쓸 수 없다. 남겨 두면 디스크를 원본만큼 더 쓴다. 백업에는 들지 않는다. 다시 가져오기 전에는 이 폴더를 다른 곳으로 옮긴다.
 - 끊겼으면(전원 손실, 강제 종료) 같은 명령을 다시 실행한다. 첫 파일을 옮기기 전이면 처음부터 하고, 그 뒤이면 남은 파일을 마저 옮긴다. 그동안 다른 명령은 이 폴더를 열지 않고 실행할 명령을 알린다. 강제로 종료했으면 `single-root.work-`로 시작하는 폴더가 남을 수 있다. 지워도 된다.
 - 끊긴 사이에 옮길 파일이 바뀌었으면 다시 실행해도 옮기지 않고 종료 코드 2로 끝난다. 그때는 서비스를 멈춘 채 손으로 다섯 파일로 돌린다. `single.db`는 `single-root.undone-<시각>/`이나 `single-root.new/`에만 있어야 한다. 보존 폴더의 파일과 같은 이름이 제자리에도 있으면 링크가 둘인 같은 파일이다. 그때는 보존 폴더의 것을 지운다.
   - 가져오기: `five-files.before-import/`의 파일을 제자리로 옮긴다. 그다음 `manifest.json`, `marker.json`, `single.db.lifetime.lock`, `single-root.new/`, `ledger.json`을 지운다. 새 DB는 아직 아무도 쓰지 않았다.
   - 되돌리기: `five-files.before-import/`에 남은 파일을 제자리로 옮긴다. 그다음 `single-root.new/`를 지우고 `ledger.json`을 `single-root.undone-<시각>/`으로 옮긴다.
-- 거부하는 폴더: 이미 단일 파일이다, `SINGLE_SQLITE_FILE`을 적었다, DB 파일이 없어졌거나 사용자가 없다([19절](#19-덜-갖춰진-데이터-폴더의-거부)), DB 파일이 링크이거나 링크 수가 둘 이상이다, `delete-pack-journals/`에 저널이 있다, 두 DB에 이름이 같은 객체가 있다, 벡터 표가 `EMBED_DIM`이나 `VECTOR_COLLECTION`과 다르다, 그래프가 옛 형식이다(`scripts/migrate_graph_identity.py`를 먼저 실행한다), 원본 표가 없다, 보존 폴더에 파일이 있다, 단일 파일 배치의 이름(`manifest.json` 등)이나 설정이 쓰지 않는 `vectors.db`가 있다, 폴더 안의 벡터 DB가 다른 파일 시스템에 있다.
+- 거부하는 폴더: 이미 단일 파일이다, `SINGLE_SQLITE_FILE`을 적었다, DB 파일이 없어졌거나 사용자가 없다([19절](#19-덜-갖춰진-데이터-폴더의-거부)), DB 파일이 링크이거나 링크 수가 둘 이상이다, `delete-pack-journals/`에 저널이 있다, 두 DB에 이름이 같은 객체가 있다, 벡터 표가 `EMBED_DIM`이나 `VECTOR_COLLECTION`과 다르다, 그래프가 옛 형식이다(`scripts/migrate_graph_identity.py`를 먼저 실행한다), 원본 표가 없다, 소유 팩이 빠진 행이 있거나 벡터 소유를 셀 수 없다(`--accept-unowned`를 주지 않았을 때), 보존 폴더에 파일이 있다, 단일 파일 배치의 이름(`manifest.json` 등)이나 설정이 쓰지 않는 `vectors.db`가 있다, 폴더 안의 벡터 DB가 다른 파일 시스템에 있다.
 - 새 파일의 권한은 소유자만 읽고 쓰는 0600이다. 다른 사용자가 폴더를 함께 쓰고 있었으면 가져온 뒤 권한을 맞춘다.
 - `VECTOR_DB_FILE`이 데이터 폴더 밖이면 내용만 복사하고 그 파일은 제자리에 둔다. 가져온 뒤의 코드는 그 파일을 읽지 않는다. 되돌리면 다시 읽는다.
 - 되돌리기는 이 명령이 만든 단일 파일과 보존 폴더의 옛 파일이 모두 있을 때만 된다. `opencrab init`이나 `scripts/merge_sqlite_stores.py`가 만든 root는 거부한다.

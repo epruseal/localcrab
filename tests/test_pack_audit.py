@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -500,7 +501,7 @@ ALSO = {"claim_promoted_without_evidence": {"relation_requirement": 1}}
 
 
 def test_every_check_has_a_positive_control():
-    assert set(DEFECTS) | {"rows_without_pack"} == set(audit.CHECKS)
+    assert set(DEFECTS) | {"rows_without_pack", "vector_table_not_configured"} == set(audit.CHECKS)
 
 
 @pytest.mark.parametrize("check", DEFECTS)
@@ -1281,7 +1282,9 @@ def test_memory_does_not_follow_the_number_of_ids(world):
                        "SELECT 'Entity', 'bare-' || i, 'concept', json_object('pack_id', 'beta') FROM n")
     hits = dict.fromkeys(("document_missing", "vector_missing", "source_node_missing"), 30_000)
     for scope, small in before.items():
-        assert peak(scope, hits) < small + 2_000_000, scope  # id 하나에 약 130바이트를 쥐면 4 MB 가까이 는다
+        # 파이썬이 이름을 모아 두는 표가 재는 도중에 커지면 꼭대기가 한 번 4 MB 가까이 뛴다. 넘으면 한 번 더 잰다.
+        # id 하나에 약 130바이트를 쥐면 두 번 모두 4 MB 가까이 는다.
+        assert any(peak(scope, hits) < small + 2_000_000 for _ in range(2)), scope
 
 
 def test_missing_pack_index_scans_once_and_says_so(world):
@@ -1416,3 +1419,77 @@ def test_other_vector_backend_skips_only_the_vector_checks(tmp_path, monkeypatch
     _source_node(world)
     _set_type(world, f"{A}-e3", "OntologyAxis")
     assert _hits(audit.audit_packs(settings, A)) == {"source_node_missing": 1, "node_type_unknown": 1}
+
+
+@pytest.mark.parametrize("pack", ["[old]", "{old}"])
+def test_migrated_pack_names_keep_their_owner(world, pack):
+    """이관한 팩 이름이 괄호로 시작해도 문서와 벡터의 소유가 맞는다."""
+    world.run("sql", "UPDATE packs SET pack_id = ? WHERE pack_id = ?", (pack, B))
+    for role, table in (("graph", "graph_nodes"), ("docs", "doc_nodes")):
+        world.run(role, f"UPDATE {table} SET properties = json_set(properties, '$.pack_id', ?) WHERE node_id = ?",
+                  (pack, NODE))
+    world.set_vector_owner(NODE, pack)
+    world.set_vector_metadata_owner(NODE, pack)
+    assert _hits(world.audit(pack)) == {}
+    assert world.audit()["checks"]["rows_without_pack"]["count"] == 0
+    if world.layout == "single":
+        from opencrab.pack import delete_plan, provenance_backfill
+
+        plan = delete_plan.plan(world.settings, world.principal, pack)
+        assert not plan.survey.blocked and plan.survey.deletes["nodes"] == 1
+        world.run("graph", "UPDATE graph_nodes SET properties = json_remove(properties, '$.pack_id') WHERE node_id = ?",
+                  (NODE,))
+        with contextlib.closing(admin.connect_read(world.path("graph"), immutable=False)) as conn:
+            backfill = provenance_backfill.plan_single(conn, pack, VEC)
+        assert pack in backfill.gained and not backfill.summary["owner_conflicts"]
+
+
+def test_container_is_not_a_pack_with_the_same_spelling(world):
+    """배열의 JSON 표기가 옛 팩 이름과 같아도 그 팩의 행이 아니다."""
+    world.run("sql", "UPDATE packs SET pack_id = '[]' WHERE pack_id = ?", (B,))
+    world.run("graph", "UPDATE graph_nodes SET properties = ? WHERE node_id = ?", ('{"pack_id":[]}', NODE))
+    assert world.audit("[]")["counts"]["graph_nodes"] == 0
+
+
+def test_json_values_checks_repeated_keys_and_vector_metadata(world):
+    """중첩한 키의 중복과 벡터 메타데이터의 비표준 값은 요청할 때만 센다."""
+    world.run("docs", "UPDATE doc_nodes SET properties = ? WHERE node_id = ?",
+              ('{"pack_id":"alpha","pack_id":"beta"}', NODE))
+    if world.layout == "single":
+        from opencrab.pack import delete_plan
+
+        assert delete_plan.plan(world.settings, world.principal, A).survey.blocked
+    world.run("docs", "UPDATE doc_sources SET metadata = ? WHERE source_id = ?",
+              ('{"pack_id":"alpha","nested":[{"x":1,"x":2}]}', RAW))
+    for suffix, raw in (("e0", '{"pack_id":"alpha","x":NaN}'), ("e1", '{"pack_id":"alpha","x":0,"x":1}'),
+                        ("e2", '{"pack_id":"alpha","items":[{"x":1},{"x":2}]}'), ("e3", "broken")):
+        world.run("vec", f"UPDATE {VEC} SET metadata = ? WHERE node_id = ?", (raw, f"{A}-{suffix}"))
+    for scope in (None, A, B):
+        assert "json_not_standard" not in world.audit(scope)["checks"]
+        check = world.audit(scope, json_values=True)["checks"]["json_not_standard"]
+        assert check["count"] == (0 if scope == B else 5)
+        assert set(check["samples"]) == (set() if scope == B else {NODE, RAW, f"{A}-e0", f"{A}-e1"})
+
+
+def test_other_vector_tables_warn_only_when_nonempty(world):
+    """설정 밖의 벡터 표는 이름과 행 수만 알린다."""
+    for name in ("previous", "unused"):
+        world.run("vec", f"CREATE VIRTUAL TABLE {name} USING vec0(node_id TEXT PRIMARY KEY, "
+                         "pack_id TEXT PARTITION KEY, embedding float[4])")
+    world.run("vec", f"INSERT INTO previous(node_id, pack_id, embedding) SELECT node_id, pack_id, embedding "
+                     f"FROM {VEC} WHERE node_id = ?", (NODE,))
+    for scope in (None, A):
+        out = world.audit(scope)
+        assert out["gate"] == "warn"
+        assert out["checks"]["vector_table_not_configured"]["tables"] == {"previous": 1}
+    if world.layout == "single":
+        from opencrab.pack import delete_plan
+
+        assert delete_plan.plan(world.settings, world.principal, A).survey.blocked
+
+
+def test_empty_vector_partition_has_no_owner(world):
+    """벡터의 소유는 파티션으로 센다."""
+    world.set_vector_owner(NODE, "")
+    out = world.audit()["checks"]["rows_without_pack"]
+    assert out["count"] == out["tables"]["vectors"]["count"] == 1

@@ -305,22 +305,6 @@ SELECT COUNT(*) FROM graph_nodes
   이 DELETE 를 안 넓히면 그 엣지가 **매 증분마다 stale 로 뽑혀 0행을 지운다** —
   조용한 과다계상이 조용한 영구 무동작이 된다. 두 술어는 **짝**이다.
 
-`pack_id` 없이 `source`/`source_id` 로만 태그된 `graph_nodes`/`graph_edges`/`doc_nodes`
-행은 회수 술어와 증분 대사 술어 어느 쪽에도 직접 안 걸린다(`pack`-only 잔여는 위 "`pack`
-만 있고..." 판정대로 무해, 이 사각지대와 안 섞인다). **단 `graph_edges` 와 `doc_nodes` 는
-예외가 있다** — 그런 엣지도 양 끝 노드 중 하나가 `pack_id` 로 회수되면 `graph.delete_node()`
-의 cascade 로 함께 지워진다(엣지 자신의 태그와 무관). `doc_nodes` 트윈도 마찬가지다 —
-`delete_pack` 은 `pack_id` 로 고른 각 graph 노드의 `node_id` 로
-`docs.delete_node_doc(space, node_id)` 를 그 doc_nodes 행 자신의 태그와 무관하게
-호출하므로, `source`/`source_id`-only 로만 태그된 doc_nodes 트윈도 같은 node_id 의 graph
-노드가 `pack_id` 로 회수되면 함께 지워진다. 이 문단이 말하는 "안 걸린다"는 양 끝/짝
-노드가 어느 팩에도 안 걸린 경우다. `load.fallback_tag_without_pack_id_counts()` 가 그
-잔여의 존재를 전역(팩 비한정)으로 탐지한다(localcrab #164) — 실제로 그런 행이 나오면
-어떻게 닫을지(생산자 `pack_id` 필수화 vs 주기적 sweep), 그리고 이 함수를 실제 진단
-표면에 연결할지는 localcrab #325 가 다룬다(`fallback_tag_without_pack_id_counts()`를
-호출하는 프로덕션 코드는 현재 저장소에 없다. `live_pack_state`와 `incremental_finalize`는
-`opencrab/versions/migration.py`가 부른다).
-
 ### 2. `pack_live_counts()` 는 `int | None` 을 돌려준다
 
 `None` 은 **"셀 방법이 없다"**(백엔드가 팩 단위 열거를 지원 안 함), `0` 은 **"세어 보니 없다"** 다.
@@ -1290,7 +1274,7 @@ opencrab packs audit PACK_ID --provenance # 출처 필드가 채워진 수도 �
 opencrab packs audit --all --file <백업 세트>/single.db
 ```
 
-종료 코드 0은 통과나 경고, 1은 실패 판정, 2는 진단하지 못함이다. 잠기거나 깨진 파일과 옛 열 구성은 `store_unreadable`(종료 코드 2)이다. 결과는 JSON이다(`schema`는 `localcrab.pack-audit/v1`). `checks`의 건수는 전량이고 행이 아니라 id를 센다(엣지 검사는 엣지를 센다). 예시 id는 `--limit`개까지다. 본문과 속성 값은 싣지 않는다.
+종료 코드 0은 통과나 경고, 1은 실패 판정, 2는 진단하지 못함이다. 잠기거나 깨진 파일과 옛 열 구성은 `store_unreadable`(종료 코드 2)이다. 결과는 JSON이다(`schema`는 `localcrab.pack-audit/v1`). `checks`는 전체 건수를 싣는다. 보통 id를 세고 엣지 검사는 엣지를 센다. `rows_without_pack`과 `json_not_standard`는 행 수, `vector_table_not_configured`는 표 수를 센다. 예시 id는 `--limit`개까지다. 본문과 속성 값은 싣지 않는다.
 
 ### 검사
 
@@ -1324,8 +1308,11 @@ opencrab packs audit --all --file <백업 세트>/single.db
 | `node_space_differs` | 유형은 알지만 노드가 그 유형의 공간에 있지 않다. `spaces`에 유형, 공간, 맞는 공간과 수가 있다. 문법에 없는 공간은 이름을 싣지 않고 `null`로 적는다 | 경고 |
 | `pack_unregistered` | 행의 소유 팩이 팩 등록부에 없다 | 실패 |
 | `pack_partial`, `pack_creating` | 팩의 상태가 `partial`, `creating`이다 | 실패, 경고 |
-| `rows_without_pack` | 소유 팩이 없는 행이다. `source`나 `source_id` 태그만 있는 행은 `fallback_tagged`로 따로 센다(#325). `--all`에서만 본다 | 경고 |
-| `json_not_standard` | 저장된 값이 표준 JSON이 아니다(`NaN`, `Infinity`, 깨진 값). `--json-values`에서만 본다 | 실패 |
+| `vector_table_not_configured` | 설정 밖의 벡터 표 중 행이 있는 표의 수를 센다. 팩 하나를 보더라도 표 이름과 전체 행 수만 알린다. 그 행의 소유와 내용은 검사하지 않는다. | 경고 |
+| `rows_without_pack` | 소유 팩으로 쓸 `pack_id`가 없는 행 수를 센다. 벡터는 파티션 키에 팩이 빠진 행이 있을 때만 그 수를 싣는다. `source`나 `source_id` 태그만 있는 행은 `fallback_tagged`로 따로 센다(#325). `--all`에서만 본다. | 경고 |
+| `json_not_standard` | 속성과 원문 및 벡터 메타데이터에 중복 키, `NaN`, `Infinity` 또는 깨진 JSON이 있는 행 수를 센다. `--json-values`에서만 본다. | 실패 |
+
+`packs backfill-pack-id`의 소유 대조는 중복 키와 설정 밖의 벡터 표를 검사하지 않는다. 역보충 계획이 통과해도 이 두 문제로 삭제가 막힐 수 있다. 옛 저장소를 고치기 전에 `opencrab packs audit --all --json-values`로 확인한다.
 
 `edge_endpoint_owner_differs`는 #148 이전의 엣지다. 새 쓰기는 거부하고 있는 엣지는 지우지 않는다(#696, [규칙](#3-3-엣지와-양-끝-노드는-한-팩에-있다-148-353-696)). 이 엣지는 두 팩을 모두 읽을 수 있는 사용자에게만 나온다. `ontology_list_edges`에 팩을 주면 엣지가 속한 팩의 목록에 나온다(#1297). 다른 조회는 한 팩으로 한정하면 뺀다.
 
@@ -1374,7 +1361,7 @@ opencrab packs audit --all --file <백업 세트>/single.db
 
 ### 소유 팩
 
-행의 소유 팩은 문자열 `pack_id`다. 빈 값, `0`, `false`는 없는 것이다. 다른 숫자, 객체와 배열은 어느 팩의 조회에도 걸리지 않으므로 소유 팩이 없는 행(`rows_without_pack`)으로 센다. 원문에 `pack_id`가 없으면 `source`를 본다. `source`에는 파일 이름 같은 출처도 들어가므로 등록된 팩의 이름일 때만 소유 팩으로 읽는다. 벡터의 소유 팩은 `vec0` 표의 파티션 값이고, 메타데이터의 `pack_id`가 그것과 같아야 한다.
+행의 소유 팩은 비어 있지 않은 문자열 `pack_id`다. 이관한 이름은 `[`나 `{`로 시작해도 된다. 빈 값, `0`, `false`는 없는 것이다. 다른 숫자, 객체와 배열은 어느 팩의 조회에도 걸리지 않으므로 소유 팩이 없는 행(`rows_without_pack`)으로 센다. 원문에 `pack_id`가 없으면 `source`를 본다. `source`에는 파일 이름 같은 출처도 들어가므로 등록된 팩의 이름일 때만 소유 팩으로 읽는다. 벡터의 소유 팩은 `vec0` 표의 파티션 값이고, 메타데이터의 `pack_id`가 그것과 같아야 한다.
 
 ### 스냅숏과 비용
 
@@ -1786,7 +1773,7 @@ PYTHONPATH=. python scripts/qa/mutate_module.py . opencrab/pack/load.py \
 **단일 SQLite의 한계.** 팩을 받을 노드의 문서, 원문이나 벡터에 소유 팩이 없거나 다른 팩이 적혀 있으면 적용을 거부한다(`owner_conflicts`). 그래프만 팩을 얻으면 `packs audit`이 실패로 판정하고, 그 팩의 `packs delete`가 막힐 수 있기 때문이다. 문서에 적힌 팩이 맞고 `--assume-pack-id`로 준 팩이 틀렸으면 맞는 팩으로 다시 돌린다. 경로에서 추론한 팩은 이 선택지로 바뀌지 않는다. 그 밖에는 그런 행을 제자리에서 고치는 명령이 아직 없다. `repair-rows`는 소유 팩이 없는 문서와 원문을 `row_without_pack`과 `source_without_pack_id`로 건너뛰고, 적재는 소유 팩이 다른 행을 바꾸지 않는다. 그때 할 수 있는 일은 둘이다.
 
 - 모든 팩의 입력이 있으면 빈 저장소에 전부 다시 적재한다.
-- 전환 전의 다섯 파일을 계속 쓸 수 있으면, 거기서 역보충하고 다시 적재한 뒤 단일 파일로 옮긴다.
+- 전환 전의 다섯 파일을 계속 쓸 수 있으면, [이관 문서 9절](migrations.md#팩-등록부가-없던-시기의-데이터)의 순서로 역보충하고 다시 적재한 뒤 단일 파일로 옮긴다.
 
 둘 다 안 되면 지금은 고칠 방법이 없다. 저장소를 그대로 둔다.
 

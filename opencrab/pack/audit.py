@@ -22,7 +22,7 @@ import struct
 import time
 import types
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Container, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import chain, islice
 from pathlib import Path
@@ -76,6 +76,7 @@ CHECKS: dict[str, str] = {
     "source_owner_differs": FAIL,
     "vector_owner_differs": FAIL,
     "vector_orphan": FAIL,
+    "vector_table_not_configured": WARN,
     "vector_text_differs": FAIL,
     "vector_text_incomplete": WARN,
     "vector_missing": WARN,
@@ -280,12 +281,20 @@ class _Findings:
 
 
 def _owner(value: Any) -> Owner:
-    """저장된 ``pack_id``의 소유 팩. 비어 있지 않은 문자열만 팩 이름이다.
+    """비어 있지 않은 문자열만 팩 이름이다."""
+    return value if isinstance(value, str) and value else None
 
-    숫자, 객체와 배열은 어느 팩의 조회에도 걸리지 않는다(``load._doc_owner_pred``). SQLite는 객체와 배열을
-    JSON 문자열로 돌려준다. 팩 이름은 그 글자로 시작하지 못한다(``ownership.PACK_ID_RE``).
-    """
-    return value if isinstance(value, str) and value and value[0] not in "{[" else None
+
+def _owner_expr(column: str, pack: str) -> str:
+    """배열과 객체의 첫 글자가 있는 값만 JSON 형을 확인한다. 보통 이름은 색인에서 바로 읽는다."""
+    return (f"CASE WHEN substr({pack}, 1, 1) IN ('[', '{{') THEN "
+            f"CASE WHEN json_type({column}, '$.pack_id') = 'text' THEN {pack} END ELSE {pack} END")
+
+
+def _standard(column: str) -> str:
+    """같은 객체에 같은 키가 둘이면 거부한다. 깨진 값에는 json_tree를 부르지 않는다."""
+    return (f"CASE WHEN json_valid({column}) THEN NOT EXISTS (SELECT 1 FROM json_tree({column}) "
+            "GROUP BY parent, key HAVING count(*) > 1) ELSE 0 END")
 
 
 def _batches(items: Iterable[Any]) -> Iterator[list[Any]]:
@@ -318,42 +327,58 @@ class _Table:
             "SELECT name, sql FROM main.sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
             (name,)) if "".join(sql.lower().split()).replace('"', "").endswith(want)), None)
         self.pack = plain if self.index else SQLITE.json_get_safe(json_column, "pack_id")
+        self.scan = f'{name} INDEXED BY "{self.index}"' if self.index else name
         # 읽기는 속성의 공간이 글이면 열보다 먼저 쓴다(_merge_space).
         self.given_space = SQLITE.json_field(json_column, "'$.space'", safe=True).text
-        self.valid = f"json_valid({json_column})" if json_values else "1"
+        self.owner = _owner_expr(json_column, self.pack)
+        self.valid = _standard(json_column) if json_values else "1"
         self.absent = f"({self.pack} IS NULL OR {self.pack} = '' OR {self.pack} = 0)"
         # _owner가 팩 이름으로 읽지 않는 값. 숫자는 문자열보다 앞에 놓인다.
-        self.unowned = (f"({self.pack} IS NULL OR {self.pack} <= '' OR ({self.pack} >= '[' AND {self.pack} < '\\') "
-                        f"OR ({self.pack} >= '{{' AND {self.pack} < '|'))")
+        self.unowned = f"coalesce({self.owner}, '') <= ''"
+
+    def _scope(self, pack: str) -> str:
+        # 색인으로 찾은 값이 배열이나 객체의 표기와 같을 수 있다.
+        guard = f" AND {self.owner} IS NOT NULL" if pack.startswith(("[", "{")) else ""
+        return f"{self.pack} = ?{guard}"
 
     def rows(self, columns: str, pack: str | None) -> Iterator[tuple]:
         """팩 하나 또는 전체의 행. 끝의 두 열은 표준 JSON인지와 저장된 ``pack_id``다."""
-        columns = f"{columns}, {self.valid}, {self.pack}"
+        columns = f"{columns}, {self.valid}, {self.owner}"
         if pack is None:
-            hint = f' INDEXED BY "{self.index}"' if self.index else ""
-            return self.conn.execute(f"SELECT {columns} FROM {self.name}{hint}")
-        return self.conn.execute(f"SELECT {columns} FROM {self.name} WHERE {self.pack} = ?", (pack,))
+            return self.conn.execute(f"SELECT {columns} FROM {self.scan}")
+        return self.conn.execute(f"SELECT {columns} FROM {self.name} WHERE {self._scope(pack)}", (pack,))
 
     def of_types(self, node_types: list[str], pack: str | None) -> Iterator[tuple]:
         """유형이 ``node_types``에 드는 노드의 (id, 유형, 저장된 ``pack_id``)."""
         hint = f' INDEXED BY "{self.index}"' if pack is not None and self.index else ""
-        scope = f" AND {self.pack} = ?" if pack is not None else ""
+        scope = f" AND {self._scope(pack)}" if pack is not None else ""
         return self.conn.execute(
-            f"SELECT node_id, node_type, {self.pack} FROM {self.name}{hint} WHERE {_in('node_type')}{scope}",
+            f"SELECT node_id, node_type, {self.owner} FROM {self.name}{hint} WHERE {_in('node_type')}{scope}",
             (json.dumps(node_types), *([] if pack is None else [pack])))
 
     def foreign(self, columns: str, key: str, ids: str, pack: str) -> Iterator[tuple]:
         """``key`` 열이 ``ids``에 드는 행 가운데 소유 팩이 ``pack``이 아닌 것."""
-        return self.conn.execute(f"SELECT {columns}, {self.pack} FROM {self.name} "
-                                 f"WHERE {_in(key)} AND {self.pack} IS NOT ?", (ids, pack))
+        return self.conn.execute(f"SELECT {columns}, {self.owner} FROM {self.name} "
+                                 f"WHERE {_in(key)} AND {self.owner} IS NOT ?", (ids, pack))
 
     def lookup_owner(self, ids: str) -> Iterator[tuple]:
-        return self.conn.execute(f"SELECT {self.id}, {self.pack} FROM {self.name} WHERE {_in(self.id)}", (ids,))
+        return self.conn.execute(f"SELECT {self.id}, {self.owner} FROM {self.name} WHERE {_in(self.id)}", (ids,))
 
     def lookup(self, columns: str, ids: str, spaces: str | None = None) -> Iterator[tuple]:
         where = _in(self.id) + (f" AND {_in('space')}" if spaces is not None else "")
         args = (ids,) if spaces is None else (ids, spaces)
-        return self.conn.execute(f"SELECT {self.id}, {columns}, {self.pack} FROM {self.name} WHERE {where}", args)
+        return self.conn.execute(f"SELECT {self.id}, {columns}, {self.owner} FROM {self.name} WHERE {where}", args)
+
+
+def _source_tag(table: _Table) -> str:
+    """배열과 객체도 owner 식에서 NULL이 되지만 source로 메우지 않는다."""
+    tag = SQLITE.json_field(table.json, "'$.source'", safe=True).text
+    return f"CASE WHEN {table.absent} THEN {tag} END"
+
+
+def _registered_source(tag: Any, packs: Container[str]) -> Owner:
+    """source에는 파일 이름도 들어가므로 등록된 팩 이름만 받는다."""
+    return tag if isinstance(tag, str) and tag in packs else None
 
 
 class _Vectors:
@@ -368,24 +393,27 @@ class _Vectors:
         self.conn = conn
         quoted = table.replace('"', '""')
         self.chunks, self.rowids = f'"{quoted}_chunks"', f'"{quoted}_rowids"'
-        self.auxiliary, self.meta_owner = f'"{quoted}_auxiliary"', SQLITE.json_get_safe(f"a.{metadata}", "pack_id")
+        self.auxiliary, self.metadata = f'"{quoted}_auxiliary"', f"a.{metadata}"
+        self.meta_owner = _owner_expr(self.metadata, SQLITE.json_get_safe(self.metadata, "pack_id"))
         self.partition = partition
         self.has_text, self.text = document is not None, f"a.{document}" if document else "NULL"
         self.owners = {chunk: _owner(owner) for chunk, owner in conn.execute(
             f"SELECT chunk_id, {partition} FROM {self.chunks}")}
 
-    def rows(self, pack: str | None) -> Iterator[tuple[str, Owner]]:
+    def rows(self, pack: str | None, json_values: bool) -> Iterator[tuple[str, None, int, Owner]]:
+        valid = _standard(self.metadata) if json_values else "1"
+        join = f" LEFT JOIN {self.auxiliary} a ON a.rowid = r.rowid" if json_values else ""
+        select = f"SELECT r.id, r.chunk_id, {valid} FROM {self.rowids} r{join}"
         if pack is None:
-            for node_id, chunk in self.conn.execute(f"SELECT id, chunk_id FROM {self.rowids}"):
-                yield node_id, self.owners.get(chunk)
+            for node_id, chunk, ok in self.conn.execute(select):
+                yield node_id, None, ok, self.owners.get(chunk)
             return
         for chunk, rowids in self.conn.execute(
                 f"SELECT chunk_id, rowids FROM {self.chunks} WHERE {self.partition} = ?", (pack,)):
             for batch in _batches(struct.unpack(f"<{len(rowids) // 8}q", rowids)):
-                for (node_id,) in self.conn.execute(
-                        f"SELECT id FROM {self.rowids} WHERE {_in('rowid')} AND chunk_id = ?",
-                        (json.dumps(batch), chunk)):
-                    yield node_id, pack
+                for node_id, _, ok in self.conn.execute(
+                        f"{select} WHERE {_in('r.rowid')} AND r.chunk_id = ?", (json.dumps(batch), chunk)):
+                    yield node_id, None, ok, pack
 
     def lookup(self, ids: str) -> Iterator[tuple[str, Owner, Owner, str]]:
         """id마다 파티션의 소유 팩, 메타데이터의 소유 팩과 벡터의 글."""
@@ -420,11 +448,12 @@ class _Store:
         self.tables = (self.nodes, self.edges, self.docs, self.sources)
         self.json_values = json_values
         self.vectors = vectors
+        self.other_vectors: dict[str, int] = {}
         self.doc_spaces = _spaces(docs, "doc_nodes")
         # 바이트로 견준다. UTF-8이 아닌 값이 진단을 멈추지 않게 한다. 글이 아닌 값은 빈 글로 읽는다. 키가 없으면 NULL이다.
         kind = f"json_type(CASE WHEN {json_valid_expr('properties')} THEN properties END, '$.space')"
         self._doc_given_space = f"CASE WHEN {kind} IS NOT NULL THEN CAST(COALESCE({self.docs.given_space}, '') AS BLOB) END"
-        self._source_tag = SQLITE.json_get_safe("metadata", "source")
+        self._source_tag = _source_tag(self.sources)
         # 글인 값만 노드를 가리킨다. 바이트로 읽는다. UTF-8이 아닌 값이 진단을 멈추지 않게 한다.
         named = SQLITE.json_field("metadata", "'$.node_id'", safe=True).text
         self._source_node = f"CAST({named} AS BLOB)"
@@ -441,7 +470,7 @@ class _Store:
         stream = table.rows(f"source_id, {self._source_tag}", pack if table.index else None)
         if pack in self.packs and table.index:
             stream = chain(stream, table.conn.execute(
-                f"SELECT source_id, {self._source_tag}, {table.valid}, {table.pack} FROM doc_sources "
+                f"SELECT source_id, {self._source_tag}, {table.valid}, {table.owner} FROM doc_sources "
                 f"WHERE {table.absent} AND {SQLITE.json_get('metadata', 'source')} = ?", (pack,)))
         for source_id, tag, valid, raw in stream:
             owner = self._source_owner(raw, tag)
@@ -462,7 +491,7 @@ class _Store:
     def _source_owner(self, raw: Any, tag: Any) -> Owner:
         if raw:
             return _owner(raw)
-        return tag if isinstance(tag, str) and tag in self.packs else None
+        return _registered_source(tag, self.packs)
 
     def in_graph(self, ids: list[str], pack: str | None) -> set[str]:
         """그래프에 있는 id. ``pack``이 있으면 그 팩의 노드만 본다."""
@@ -617,7 +646,7 @@ class _Audit:
         yield "doc_nodes", store.docs.rows("node_id, space", pack)
         yield "doc_sources", ((node_id, None, valid, owner) for node_id, valid, owner in store.source_rows(pack))
         if store.vectors is not None:
-            yield "vectors", ((node_id, None, 1, owner) for node_id, owner in store.vectors.rows(pack))
+            yield "vectors", store.vectors.rows(pack, store.json_values)
 
     def nodes(self) -> None:
         """id마다 한 번 판정한다. 범위의 행이 처음 나오는 표와 공간의 차례에서 판정한다."""
@@ -637,6 +666,8 @@ class _Audit:
         """행을 소유 팩별로 세고 표준 JSON이 아닌 행을 적는다."""
         self.rows[table].update(_owner(row[-1]) for row in batch)
         for row in batch:
+            if table == "vectors" and row[-1] is None:
+                self.found.add("rows_without_pack", (), row[0])
             if not row[-2]:
                 self.found.add("json_not_standard", {_owner(row[-1])}, row[0])
 
@@ -743,14 +774,20 @@ class _Audit:
         """
         tables: dict[str, dict[str, int]] = {}
         for table in self.store.tables:
+            # 앞서 센 소유 누락이 없으면 다시 읽지 않는다. 원문은 source로 소유를 메웠을 수 있다.
+            if table is not self.store.sources and not self.rows[table.name][None]:
+                tables[table.name] = {"count": 0, "fallback_tagged": 0}
+                continue
             tagged = " OR ".join(_json_string_present(SQLITE, table.json, key) for key in ("source", "source_id"))
             count = tag_count = 0
             for node_id, tag in table.conn.execute(
-                    f"SELECT {table.id}, ({table.absent} AND ({tagged})) FROM {table.name} WHERE {table.unowned}"):
+                    f"SELECT {table.id}, ({table.absent} AND ({tagged})) FROM {table.scan} WHERE {table.unowned}"):
                 count += 1
                 tag_count += bool(tag)
                 self.found.add("rows_without_pack", (), node_id)
             tables[table.name] = {"count": count, "fallback_tagged": tag_count}
+        if self.rows["vectors"][None]:
+            tables["vectors"] = {"count": self.rows["vectors"][None]}
         return tables
 
 
@@ -760,6 +797,10 @@ def _report(audit: _Audit, *, unowned: dict[str, dict[str, int]] | None, skipped
     skip_names = {item["name"] for item in skipped}
     checks: dict[str, Any] = {}
     for name, severity in CHECKS.items():
+        if name == "vector_table_not_configured":
+            if tables_with_rows := audit.store.other_vectors:
+                checks[name] = {"gate": severity, "count": len(tables_with_rows), "tables": tables_with_rows, "samples": []}
+            continue
         if name in skip_names or ("vectors" in skip_names and name in _VECTOR_CHECKS):
             continue
         count = found.counts[name]
@@ -937,12 +978,20 @@ def audit_packs(settings: Any, pack: str | None, *, file: str | None = None, lim
             source, paths = "store", _five_files(settings)
         conns = stack.enter_context(_reading(paths, immutable=file is not None))
         vectors, reason = None, "backend_not_supported"
+        names = admin.vec_tables(conns["vec"]) if "vec" in conns else []
+        table = settings.vector_collection if "vec" in conns else ""
         if "vec" in conns:
-            table = settings.vector_collection
-            if file is not None:  # 백업의 컬렉션 이름은 지금 설정과 다를 수 있다.
-                table = admin._primary_vec_table(conns["vec"], table)
+            if file is not None and len(names) == 1:  # 백업의 컬렉션 이름은 지금 설정과 다를 수 있다.
+                table = names[0]
             vectors, reason = _vectors(conns["vec"], table)
         store = _Store(conns["graph"], conns["docs"], conns["sql"], vectors, json_values=json_values)
+        for name in names:
+            if name.lower() == table.lower():
+                continue
+            quoted = name.replace('"', '""')
+            count = conns["vec"].execute(f'SELECT count(*) FROM main."{quoted}_rowids"').fetchone()[0]
+            if count:
+                store.other_vectors[name] = count
         out = audit_store(store, pack, limit=limit, vectors_reason=reason, provenance=provenance)
     out["source"] = source
     out["snapshot"] = "single" if len(set(paths.values())) == 1 else "per_file"

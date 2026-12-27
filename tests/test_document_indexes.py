@@ -209,7 +209,6 @@ def _product_reads(store, graph) -> None:
     store.count_malformed_properties()
     pack_load.live_pack_state("p", graph, store, SimpleNamespace(available=False))
     pack_load._doc_node_fingerprints(store, "p")
-    pack_load.fallback_tag_without_pack_id_counts(graph, store)
 
 
 @pytest.mark.parametrize("analyzed", [False, True])

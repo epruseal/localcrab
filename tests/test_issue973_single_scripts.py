@@ -155,7 +155,7 @@ def test_one_file_moves_the_same_rows_as_the_five_files(five, database, monkeypa
         [[stored]] = conn.execute("SELECT embedding FROM vectors_kure")
     assert struct.pack("4f", *map(float, text.strip("[]").split(","))) == stored  # float32 그대로다.
 
-    assert command("--apply")[0] == 0
+    assert command("--apply", "--accept-unowned")[0] == 0  # src2에는 소유 팩이 없다(#1082).
     # SQLite는 표 이름의 대소문자를 가리지 않는다.
     edit(five.folder, "ALTER TABLE impact_records RENAME TO moved_aside", "ALTER TABLE moved_aside RENAME TO IMPACT_RECORDS")
     source = tables([five.folder / "single.db"])

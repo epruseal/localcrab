@@ -3574,18 +3574,22 @@ def storage() -> None:
 @storage.command("import")
 @click.option("--undo", is_flag=True, help="Move the separate files back. Content written after the import stays aside.")
 @click.option("--apply", "apply_changes", is_flag=True, help="Change the folder. The default only checks it.")
-def storage_import(undo: bool, apply_changes: bool) -> None:
+@click.option("--accept-unowned", is_flag=True, help="Import rows with missing or unknown owners. Cannot be used with --undo.")
+def storage_import(undo: bool, apply_changes: bool, accept_unowned: bool) -> None:
     """Move the separate database files of LOCAL_DATA_DIR into one file.
 
     Stop every service and command that uses the folder first. The default
     only checks the folder. The old files stay in the folder
     'five-files.before-import'. Exit code 1 means that nothing was moved. Exit
-    code 2 means that the command stopped midway: run the same command again.
+    code 2 signals a usage error or an interrupted move. For an interrupted
+    move, correct the cause and run the same command again.
     """
     from opencrab.config import get_settings
     from opencrab.stores import _single_layout as layout
     from opencrab.stores import single_import
 
+    if undo and accept_unowned:
+        raise click.UsageError("--accept-unowned cannot be used with --undo.")
     cfg = get_settings()
     said: list[str] = []
     if apply_changes:
@@ -3595,7 +3599,7 @@ def storage_import(undo: bool, apply_changes: bool) -> None:
             single_import.undo_import(cfg)
             said = ["The separate files are back. The single database is in a folder with the name single-root.undone-<time>."]
         elif apply_changes:
-            done = single_import.import_folder(cfg)
+            done = single_import.import_folder(cfg, accept_unowned=_say if accept_unowned else None)
             said = [f"The folder uses one file now. The old files are in {layout.KEPT}. Start the services and check the content. "
                     "Then delete that folder, or go back with 'opencrab storage import --undo --apply'."]
             if done != layout.IMPORT:
@@ -3606,12 +3610,20 @@ def storage_import(undo: bool, apply_changes: bool) -> None:
                     "Content that was written after the import stays only in the folder single-root.undone-<time>.",
                     "Nothing was changed. Stop the services, then add --apply."]
         else:
-            sources = single_import.check_import(cfg)
-            said = [f"{item.path} ({item.size:,} bytes){'' if item.kept else ' stays where it is'}" for item in sources]
+            sources = single_import.check_import(cfg, notices=said)
+            said.extend(f"{item.path} ({item.size:,} bytes){'' if item.kept else ' stays where it is'}" for item in sources)
             vectors = single_import.missing_vectors(cfg)
             if vectors:
                 said.append(f"There is no vector database at {vectors}. If the services use another VECTOR_DB_FILE, set it here too.")
-            said.append("Nothing was changed. Stop the services, then add --apply.")
+            try:
+                warning = single_import.owner_warning(cfg, sources)
+            except single_import.RollbackNeeded as exc:
+                warning = str(exc)
+            if warning:
+                said.append(warning)
+                said.append("Nothing was changed.")
+            else:
+                said.append("Nothing was changed. Stop the services, then add --apply.")
     except (layout.LayoutError, KeyboardInterrupt) as exc:
         _say((f"Cannot change {cfg.local_data_dir}: {str(exc) or 'interrupted'}", "red"), to=err_console)
         midway = isinstance(exc, layout.StartedError) or layout.stopped_midway(cfg.local_data_dir)
