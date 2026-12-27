@@ -18,7 +18,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 from _vec_helpers import build_vector_store  # noqa: E402
 
-from opencrab.stores.sqlite_vec_store import _eval_where  # noqa: E402
+from opencrab.stores.sqlite_vec_store import _build_predicate  # noqa: E402
 
 DIM = 8
 
@@ -70,33 +70,22 @@ class TestUnownedRowsFollowThePartitionColumn:
         assert _ids(store, {"space": "s1"}) == ["a", "ks"]
 
 
-class TestNegativeOperatorsMatchThePgColumnPredicate:
-    """pgvector compares the column only, where an unowned row is ''."""
-
-    @pytest.mark.parametrize(
-        ("cond", "expected"),
-        [
-            ({"$ne": "A"}, True),
-            ({"$ne": ""}, False),
-            ({"$nin": ["A"]}, True),
-            ({"$nin": [""]}, False),
-            ({"$nin": []}, True),
-            ({"$eq": ""}, True),
-        ],
-    )
+class TestPackMetadataPredicate:
     @pytest.mark.parametrize("meta", [{}, {"pack_id": None}, {"pack_id": ""}])
-    def test_unowned_metadata_reads_as_the_empty_owner(self, meta, cond, expected):
-        assert _eval_where({"pack_id": cond}, meta) is expected
+    def test_unowned_metadata_reads_as_the_empty_owner(self, meta):
+        assert _build_predicate({"pack_id": ""})(meta)
+        assert _build_predicate({"pack_id": {"$in": ["", "A"]}})(meta)
+        assert not _build_predicate({"pack_id": "A"})(meta)
 
     def test_other_values_keep_their_prior_reading(self):
-        assert _eval_where({"pack_id": "None"}, {"pack_id": "None"}) is True
-        assert _eval_where({"pack_id": 5}, {"pack_id": 5}) is True
-        assert _eval_where({"pack_id": ""}, {"pack_id": 0}) is False
-        assert _eval_where({"pack_id": ""}, {"pack_id": False}) is False
+        assert _build_predicate({"pack_id": "None"})({"pack_id": "None"})
+        assert not _build_predicate({"pack_id": "5"})({"pack_id": 5})
+        assert not _build_predicate({"pack_id": ""})({"pack_id": 0})
+        assert not _build_predicate({"pack_id": ""})({"pack_id": False})
 
     def test_other_missing_keys_still_never_match(self):
-        assert _eval_where({"space": {"$ne": "x"}}, {}) is False
-        assert _eval_where({"space": "x"}, {}) is False
+        assert not _build_predicate({"space": ""})({})
+        assert not _build_predicate({"space": {"$in": [""]}})({})
 
     def test_the_stored_metadata_is_not_rewritten(self, store):
         hit = next(h for h in store.query("doc", n_results=20) if h["id"] == "keyless")

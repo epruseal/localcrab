@@ -110,15 +110,15 @@ def test_short_restricted_result_can_exclude_null_rows(opened, monkeypatch, capl
 
 def test_null_row_predicate_error_does_not_hide_valid_match(opened, monkeypatch, caplog):
     monkeypatch.setattr(f"{VEC_MODULE}._VEC0_K_MAX", 2)
-    store = opened("mixed", zeros=True)
-    for rid, score in [("zero0", "bad"), ("zero1", "bad"), ("near", 0),
-                       ("tie0", 0), ("tie1", 0), ("orthogonal", 0), ("opposite", 1)]:
-        store._conn.execute(
-            f"UPDATE {store._table} SET metadata = ? WHERE node_id = ?",
-            [json.dumps({"pack_id": "P0", "score": score}), rid],
-        )
+    rows = [("near0", "P0", "near", Q), ("near1", "P0", "near", Q), ROWS[-1]]
+    store = opened("mixed", zeros=True, rows=rows)
+    # JSON null을 읽은 뒤 공간 조건을 평가할 때만 오류가 난다.
+    store._conn.executemany(
+        f"UPDATE {store._table} SET metadata = 'null' WHERE node_id = ?",
+        [("zero0",), ("zero1",)],
+    )
     store._conn.commit()
-    assert [row["id"] for row in store.query("Q", 1, {"score": {"$gt": 0}})] == ["opposite"]
+    assert [row["id"] for row in store.query("Q", 1, {"space": "far"})] == ["opposite"]
     assert "code=exact_filter_fallback_failed" not in caplog.text
 
 

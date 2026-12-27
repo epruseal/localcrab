@@ -82,6 +82,7 @@ from opencrab.stores._vector_base import (
     validate_import_records,
     validate_lengths,
     validate_vector_values,
+    where_terms,
 )
 
 logger = logging.getLogger(__name__)
@@ -552,12 +553,12 @@ class PgVectorStore:
         ``version``(#882, #810 6.2절)은 호출 좌표의 ``SourceJudge``다. 있으면
         ``_version_query``가 판본 수용 조건으로 고른다."""
         self._require_available()
+        where_sql, params = _build_where_sql(where)
         if n_results <= 0:
             return []
         qvec = self._embed([query_text])[0]
         qlit = _to_pgvector_literal(qvec)
 
-        where_sql, params = _build_where_sql(where)
         if version is not None:
             return self._version_query(qlit, int(n_results), where_sql, params, version)
         sql = (
@@ -847,93 +848,28 @@ def _build_where_sql(
     "누락 키는 매치 실패" 규칙이 SQL 3-값 논리로 자동 재현된다 — sqlite-vec의
     ``_MISSING`` sentinel 같은 명시적 분기가 필요 없다. 반환값이 ``(None, {})``
     이면 필터 없음(전체 매치)."""
-    if not where:
+    terms = where_terms(where)
+    if not terms:
         return None, {}
     params: dict[str, Any] = {}
-    counter = [0]
 
-    def bind(val: Any) -> str:
-        counter[0] += 1
-        name = f"w{counter[0]}"
-        params[name] = val
+    def bind(value: str | list[str]) -> str:
+        name = f"w{len(params) + 1}"
+        params[name] = value
         return f":{name}"
 
-    def col_expr(key: str) -> str:
-        if key == "pack_id":
-            return "pack_id"
-        key_param = bind(key)
-        return f"(metadata ->> {key_param})"
-
-    def eval_field(key: str, cond: Any) -> str:
-        expr = col_expr(key)
-        is_meta = key != "pack_id"
-
-        def bv(v: Any) -> str:
-            return bind(str(v) if is_meta else v)
-
-        if isinstance(cond, dict):
-            clauses = []
-            for op, operand in cond.items():
-                if op == "$in":
-                    if not operand:
-                        clauses.append("FALSE")
-                    elif key == "pack_id":
-                        # issue #147 §3.4(c): pack_id's $in is where
-                        # readable_pack_ids(principal) — every non-private
-                        # pack in the deployment, unbounded by anything the
-                        # caller controls — actually lands, via
-                        # query.py's _build_where. The generic per-value `IN
-                        # (:w1, :w2, ...)` branch below would bind one
-                        # parameter per pack; at deployment scale that risks
-                        # the same "too many bind parameters" failure mode
-                        # the graph/doc stores' `in_string_array` conversion
-                        # exists to avoid (see _sql_dialect.py). One array
-                        # bind (`= ANY(CAST(:w AS text[]))`) sidesteps it
-                        # regardless of scope size — reusing
-                        # POSTGRES.in_string_array for the SQL text keeps
-                        # this in sync with the graph/doc stores' identical
-                        # array-bind form instead of hand-duplicating it.
-                        name = bind([str(v) for v in operand])
-                        frag, _transform = POSTGRES.in_string_array(expr, name)
-                        clauses.append(frag)
-                    else:
-                        names = [bv(v) for v in operand]
-                        clauses.append(f"{expr} IN ({', '.join(names)})")
-                elif op == "$nin":
-                    frag = f"{expr} IS NOT NULL"
-                    if operand:
-                        names = [bv(v) for v in operand]
-                        frag += f" AND {expr} NOT IN ({', '.join(names)})"
-                    clauses.append(frag)
-                elif op == "$eq":
-                    clauses.append(f"{expr} = {bv(operand)}")
-                elif op == "$ne":
-                    clauses.append(f"{expr} != {bv(operand)}")
-                elif op == "$gt":
-                    clauses.append(f"{expr} > {bv(operand)}")
-                elif op == "$gte":
-                    clauses.append(f"{expr} >= {bv(operand)}")
-                elif op == "$lt":
-                    clauses.append(f"{expr} < {bv(operand)}")
-                elif op == "$lte":
-                    clauses.append(f"{expr} <= {bv(operand)}")
-                else:  # 미지원 연산자 -> 보수적 비매치
-                    clauses.append("FALSE")
-            return " AND ".join(clauses) if clauses else "TRUE"
-        # 스칼라 등가
-        return f"{expr} = {bv(cond)}"
-
-    def eval_clause(clause: dict[str, Any]) -> str:
-        parts = []
-        for key, cond in clause.items():
-            if key == "$and":
-                sub = [f"({eval_clause(c)})" for c in cond] if cond else []
-                parts.append(" AND ".join(sub) if sub else "TRUE")
-            elif key == "$or":
-                sub = [f"({eval_clause(c)})" for c in cond] if cond else []
-                parts.append(" OR ".join(sub) if sub else "FALSE")
-            else:
-                parts.append(eval_field(key, cond))
-        return " AND ".join(parts) if parts else "TRUE"
-
-    return eval_clause(where), params
+    clauses = []
+    for field, values, is_in in terms:
+        if not values:
+            return "FALSE", {}
+        expr = "pack_id" if field == "pack_id" else f"(metadata ->> {bind(field)})"
+        if not is_in:
+            clauses.append(f"{expr} = {bind(values[0])}")
+        elif field == "pack_id":
+            # 읽을 수 있는 팩이 많아도 배열 하나만 바인드한다(#147).
+            fragment, _ = POSTGRES.in_string_array(expr, bind(values))
+            clauses.append(fragment)
+        else:
+            names = ", ".join(bind(value) for value in values)
+            clauses.append(f"{expr} IN ({names})")
+    return " AND ".join(clauses), params

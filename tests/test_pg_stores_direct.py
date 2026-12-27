@@ -227,21 +227,10 @@ class TestBuildWhereSqlOperators:
         assert sql == "(metadata ->> :w1) = :w2"
         assert params == {"w1": "status", "w2": "active"}
 
-    @pytest.mark.parametrize(
-        "op,frag",
-        [
-            ("$eq", "="),
-            ("$ne", "!="),
-            ("$gt", ">"),
-            ("$gte", ">="),
-            ("$lt", "<"),
-            ("$lte", "<="),
-        ],
-    )
-    def test_comparison_operators(self, op, frag) -> None:
-        sql, params = _build_where_sql({"score": {op: "5"}})
-        assert sql == f"(metadata ->> :w1) {frag} :w2"
-        assert params == {"w1": "score", "w2": "5"}
+    @pytest.mark.parametrize("op", ["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$nin", "$regex"])
+    def test_unsupported_operator_raises(self, op) -> None:
+        with pytest.raises(ValueError):
+            _build_where_sql({"score": {op: "5"}})
 
     def test_in_with_values_binds_one_array_not_one_bind_per_value(self) -> None:
         """#147 (contract flip): pack_id membership is ONE array bind.
@@ -261,33 +250,11 @@ class TestBuildWhereSqlOperators:
         assert sql == "FALSE"
         assert params == {}
 
-    def test_nin_with_values_excludes_null_and_listed(self) -> None:
-        sql, params = _build_where_sql({"status": {"$nin": ["x"]}})
-        assert sql == (
-            "(metadata ->> :w1) IS NOT NULL AND (metadata ->> :w1) NOT IN (:w2)"
-        )
-        assert params == {"w1": "status", "w2": "x"}
-
-    def test_nin_empty_list_only_requires_non_null(self) -> None:
-        sql, params = _build_where_sql({"status": {"$nin": []}})
-        assert sql == "(metadata ->> :w1) IS NOT NULL"
-        assert params == {"w1": "status"}
-
-    def test_unsupported_operator_is_conservative_false(self) -> None:
-        sql, _ = _build_where_sql({"status": {"$regex": ".*"}})
-        assert sql == "FALSE"
-
-    def test_and_or_nesting(self) -> None:
-        where = {
-            "$and": [
-                {"pack_id": "a"},
-                {"$or": [{"status": "x"}, {"status": "y"}]},
-            ]
-        }
+    def test_and_binds_pack_and_metadata(self) -> None:
+        where = {"$and": [{"pack_id": {"$in": ["a"]}}, {"status": {"$in": ["x", "y"]}}]}
         sql, params = _build_where_sql(where)
-        assert sql.count(" AND ") >= 1
-        assert " OR " in sql
-        assert set(params.values()) == {"a", "status", "x", "y"}
+        assert sql == "pack_id = ANY(CAST(:w1 AS text[])) AND (metadata ->> :w2) IN (:w3, :w4)"
+        assert params == {"w1": ["a"], "w2": "status", "w3": "x", "w4": "y"}
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +456,7 @@ class TestPgVectorStoreDirect:
             assert hits_none == []
 
             hits_op = store.query(
-                "alpha doc", n_results=10, where={"status": {"$ne": "inactive"}}
+                "alpha doc", n_results=10, where={"status": {"$in": ["active"]}}
             )
             assert {h["id"] for h in hits_op} == {"v1"}
         finally:

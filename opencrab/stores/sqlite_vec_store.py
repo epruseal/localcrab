@@ -123,6 +123,7 @@ from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sqlite_base import _SqliteConnMixin
 from opencrab.stores._vector_base import (
+    WhereTerm,
     default_metadatas,
     embed_and_validate,
     generate_add_ids,
@@ -134,6 +135,7 @@ from opencrab.stores._vector_base import (
     validate_import_records,
     validate_lengths,
     validate_vector_values,
+    where_terms,
 )
 
 logger = logging.getLogger(__name__)
@@ -1126,15 +1128,13 @@ class SqliteVecStore(_SqliteConnMixin):
         fallback (#739) see it, so an accepted row past the KNN cut is found.
         """
         self._require_available()
+        terms = where_terms(where)
         if n_results <= 0:
             return []
-        qvec = self._embed([query_text])[0]
 
-        predicate = _build_predicate(where)          # full post-filter (or None)
-        pack_values = _extract_pack_values(where)    # pushdown targets (or None)
-        # fully pushed down only if structurally pack-only AND the pack clause is
-        # actually pushable (eq/$in). Otherwise a residual post-filter is needed.
-        pack_only = _is_pack_only(where) and pack_values is not None
+        predicate = _predicate(terms)
+        pack_values = _pack_values(terms)
+        pack_only = _is_pack_only(terms) and pack_values is not None
         row_predicate: _RowPredicate | None = None
         # #810 HS1 design 5.4 (second row): with no version in the scope the condition is the
         # prefix test alone. A pack-only filter then keeps the KNN size and reads of a call
@@ -1145,7 +1145,8 @@ class SqliteVecStore(_SqliteConnMixin):
             prefix_pack_only = pack_only and row_predicate.prefix_only
             predicate = row_predicate
             pack_only = False
-        by_space = _space_filter(where, row_predicate)
+        by_space = _space_filter_for_terms(terms, row_predicate)
+        qvec = self._embed([query_text])[0]
 
         # issue #147 §3.4(c): large-scope fallback. `pack_values` here can be
         # `readable_pack_ids(principal)` — every non-private pack in the
@@ -2734,8 +2735,7 @@ class SqliteVecStore(_SqliteConnMixin):
         recall only.
 
         - ``pack_only`` (the whole filter reads only ``pack_id``): a scope value
-          stays when ``predicate({"pack_id": value})`` holds, so ``$ne`` and a
-          second pack clause count too. The result is the top ``budget`` of the
+          stays if it passes every pack test. The result is the top ``budget`` of the
           remaining rows by hamming distance. No database read. With a prefix-only
           row predicate, the walk below also drops the revision rows by id and
           reads further blocks for them: a scope before the first recorded version
@@ -3144,48 +3144,19 @@ def _prefetch(predicate: Any, rows: list[dict[str, Any]]) -> None:
 
 
 def _extract_pack_values(where: dict[str, Any] | None) -> list[str] | None:
-    """Extract pack_id values to push down to the vec0 partition key — from a
-    flat ``{"pack_id": scalar}``, ``{"pack_id": {"$in": [...]}}``, or the
-    ``pack_id`` clause inside ``{"$and": [...]}``. Returns None when there is no
-    pushable pack constraint (the post-filter then handles any pack condition)."""
-    if not where:
-        return None
-    clause: dict[str, Any] | None = None
-    if "pack_id" in where:
-        clause = where
-    elif "$and" in where and isinstance(where["$and"], list):
-        for c in where["$and"]:
-            if isinstance(c, dict) and "pack_id" in c:
-                clause = c
-                break
-    if clause is None:
-        return None
-    cond = clause["pack_id"]
-    if isinstance(cond, dict):
-        vals = cond.get("$in")
-        if isinstance(vals, list) and vals:
-            # dedup (preserve order) so a repeated pack does not scan its
-            # partition twice and emit duplicate result rows.
-            return list(dict.fromkeys(str(v) for v in vals))
-        return None  # non-$in operator on pack_id → leave to post-filter
-    return [str(cond)]
+    return _pack_values(where_terms(where))
 
 
-def _is_pack_only(where: dict[str, Any] | None) -> bool:
-    """True when the entire filter is structurally pack_id-only (so, combined
-    with a non-None _extract_pack_values, the partition pushdown fully satisfies
-    it and no residual post-filter is required)."""
-    if not where:
-        return True
-    keys = set(where.keys())
-    if keys == {"pack_id"}:
-        return True
-    if keys == {"$and"} and isinstance(where["$and"], list):
-        return all(
-            isinstance(c, dict) and set(c.keys()) == {"pack_id"}
-            for c in where["$and"]
-        )
-    return False
+def _pack_values(terms: list[WhereTerm]) -> list[str] | None:
+    """Scan each partition of the first pack test once. The predicate checks all tests."""
+    for term in terms:
+        if term.field == "pack_id":
+            return list(dict.fromkeys(term.values)) or None
+    return None
+
+
+def _is_pack_only(terms: list[WhereTerm]) -> bool:
+    return all(term.field == "pack_id" for term in terms)
 
 
 def _space_sql(column: str) -> str:
@@ -3203,28 +3174,23 @@ def _is_revision(row_id: Any) -> bool:
 
 
 def _space_filter(where: dict[str, Any] | None, version: _RowPredicate | None) -> _SpaceFilter | None:
-    """The filter as a ``_SpaceFilter``, or None when it reads another field or has no space (#1307).
+    return _space_filter_for_terms(where_terms(where), version)
 
-    With ``version`` the spaces are not in ``where``: they are those of the predicate.
-    """
+
+def _space_filter_for_terms(terms: list[WhereTerm], version: _RowPredicate | None) -> _SpaceFilter | None:
+    """Use the space array for one space test and any pack tests (#1307)."""
     if version is not None:
-        if not version.spaces or not _is_pack_only(where):
+        if not version.spaces or not _is_pack_only(terms):
             return None
         pack, spaces = version.base, version.spaces
     else:
-        clauses = [{key: value} for key, value in (where or {}).items()]
-        if len(clauses) == 1 and isinstance(clauses[0].get("$and"), list):
-            clauses = clauses[0]["$and"]
-        if not all(isinstance(clause, dict) and clause.keys() in ({"pack_id"}, {"space"}) for clause in clauses):
+        if any(term.field not in ("pack_id", "space") for term in terms):
             return None
-        wanted = [clause["space"] for clause in clauses if "space" in clause]
+        wanted = [term.values for term in terms if term.field == "space"]
         if len(wanted) != 1:
             return None
-        spaces = wanted[0]["$in"] if isinstance(wanted[0], dict) and wanted[0].keys() == {"$in"} else wanted
-        packs = [clause for clause in clauses if "pack_id" in clause]
-        pack = _build_predicate({"$and": packs} if packs else None)
-    if not isinstance(spaces, list) or not all(isinstance(space, str) for space in spaces):
-        return None
+        spaces = wanted[0]
+        pack = _predicate([term for term in terms if term.field == "pack_id"])
     return _SpaceFilter(pack, tuple({_SPACE_READ, *(_SPACE_CODES.get(space, _SPACE_READ) for space in spaces)}))
 
 
@@ -3283,35 +3249,17 @@ def _metadata_space(raw: Any) -> Any:
 def _build_predicate(
     where: dict[str, Any] | None,
 ) -> Callable[[dict[str, Any]], bool] | None:
-    """Compile a ``where`` dict into a metadata predicate.
+    return _predicate(where_terms(where))
 
-    Supports the operators localcrab actually emits (query.py, _build_where):
-    flat ``{field: scalar}`` equality, ``{field: {"$in": [...]}}`` membership,
-    ``{"$and": [...]}`` / ``{"$or": [...]}`` composition, plus ``$eq``/``$ne``.
-    A missing metadata key never matches an equality or membership test. The key ``pack_id`` is the exception. An absent or None
-    ``pack_id`` reads as the empty owner. The partition column stores the
-    same value. Returns None when ``where`` is empty (no filtering)."""
-    if not where:
+
+def _predicate(terms: list[WhereTerm]) -> Callable[[dict[str, Any]], bool] | None:
+    if not terms:
         return None
 
     def match(meta: dict[str, Any]) -> bool:
-        return _eval_where(where, meta)
+        return all(_read_field(meta, term.field) in term.values for term in terms)
 
     return match
-
-
-def _eval_where(clause: dict[str, Any], meta: dict[str, Any]) -> bool:
-    for key, cond in clause.items():
-        if key == "$and":
-            if not all(_eval_where(sub, meta) for sub in cond):
-                return False
-        elif key == "$or":
-            if not any(_eval_where(sub, meta) for sub in cond):
-                return False
-        else:
-            if not _eval_field(_read_field(meta, key), cond):
-                return False
-    return True
 
 
 def _read_field(meta: dict[str, Any], key: str) -> Any:
@@ -3322,6 +3270,7 @@ def _read_field(meta: dict[str, Any], key: str) -> Any:
     those rows (#85). This function folds only an absent or None ``pack_id``.
     Every other value keeps its reading, including 0 and False, which
     ``slot_owner`` also folds. Every other missing key reads as ``_MISSING``.
+    This contract excludes rows that external writers insert with a NULL partition key (#462).
     """
     if key == "pack_id":
         value = meta.get(key)
@@ -3330,37 +3279,3 @@ def _read_field(meta: dict[str, Any], key: str) -> Any:
 
 
 _MISSING = object()
-
-
-def _eval_field(value: Any, cond: Any) -> bool:
-    if isinstance(cond, dict):
-        for op, operand in cond.items():
-            if op == "$in":
-                if value is _MISSING or value not in operand:
-                    return False
-            elif op == "$nin":
-                if value is _MISSING or value in operand:
-                    return False
-            elif op == "$eq":
-                if value is _MISSING or value != operand:
-                    return False
-            elif op == "$ne":
-                if value is _MISSING or value == operand:
-                    return False
-            elif op == "$gt":
-                if value is _MISSING or not value > operand:
-                    return False
-            elif op == "$gte":
-                if value is _MISSING or not value >= operand:
-                    return False
-            elif op == "$lt":
-                if value is _MISSING or not value < operand:
-                    return False
-            elif op == "$lte":
-                if value is _MISSING or not value <= operand:
-                    return False
-            else:  # unknown operator → conservative no-match
-                return False
-        return True
-    # scalar equality
-    return value is not _MISSING and value == cond

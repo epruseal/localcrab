@@ -286,8 +286,8 @@ def test_scoped_candidates_widen_past_the_first_block(opened, monkeypatch, mode,
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_extra_pack_operators_stay_in_the_candidate_filter(opened, monkeypatch, mode):
-    """한 `pack_id` 조건의 `$ne`와 둘째 팩 절이 후보 판정에 든다. 가장 가까운 팩이 R개를 채워도 n개가 나온다."""
+def test_second_pack_clause_stays_in_the_candidate_filter(opened, monkeypatch, mode):
+    """가장 가까운 팩이 후보를 다 채워도 두 팩 조건에 모두 맞는 행을 찾는다."""
     packs = [f"P{i:02d}" for i in range(40)]
     rng = np.random.default_rng(3)
     rows = [(f"near{i:02d}", "P00", "s", _near(rng)) for i in range(40)]
@@ -295,10 +295,10 @@ def test_extra_pack_operators_stay_in_the_candidate_filter(opened, monkeypatch, 
     _path, _shared, vec = opened(mode, ef=_query_ef)
     _write_rows(vec, rows)
     rerank = _counter(monkeypatch, vec, "_knn_bit_rerank")
+    scope = {"pack_id": {"$in": packs[:34]}}
     cases = [
-        ({"pack_id": {"$in": packs[:33], "$ne": "P00"}}, 5),
-        ({"$and": [{"pack_id": {"$in": packs[:34]}}, {"pack_id": {"$in": ["P10", "P20", "P30"]}}]}, 3),
-        ({"$and": [{"pack_id": {"$in": packs[:33], "$ne": "P00"}}, {"space": "s"}]}, 5),
+        ({"$and": [scope, {"pack_id": {"$in": ["P10", "P20", "P30"]}}]}, 3),
+        ({"$and": [scope, {"pack_id": {"$in": packs[1:]}}, {"space": "s"}]}, 5),
     ]
     for where, n in cases:
         hits = vec.query("Q", n_results=n, where=where)

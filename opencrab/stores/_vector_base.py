@@ -154,13 +154,50 @@ import math
 import struct
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, strip_retired_keys
 from opencrab.common.provenance import KEY as PROVENANCE_KEY
 from opencrab.stores._embedding_utils import usable_vector
 
 logger = logging.getLogger(__name__)
+
+
+class WhereTerm(NamedTuple):
+    field: str
+    values: list[str]
+    is_in: bool  # PostgreSQL binds even a single pack in an $in list as an array.
+
+
+def where_terms(where: dict[str, Any] | None) -> list[WhereTerm]:
+    """Validate a field test or a flat conjunction of field tests before embedding."""
+    if where is None:
+        return []
+    if not isinstance(where, dict):
+        raise ValueError("where must be a dictionary.")
+    if not where:
+        return []
+    clauses = where["$and"] if where.keys() == {"$and"} else [where]
+    if not isinstance(clauses, list) or not clauses:
+        raise ValueError("$and requires a nonempty list of field tests.")
+
+    terms = []
+    for clause in clauses:
+        if not isinstance(clause, dict) or len(clause) != 1:
+            raise ValueError("Each where clause must test one field.")
+        field, condition = next(iter(clause.items()))
+        if not isinstance(field, str) or not field or field.startswith("$"):
+            raise ValueError("Expected a field name in where.")
+        if isinstance(condition, str):
+            terms.append(WhereTerm(field, [condition], False))
+        elif isinstance(condition, dict) and condition.keys() == {"$in"}:
+            values = condition["$in"]
+            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                raise ValueError("$in requires a list of strings.")
+            terms.append(WhereTerm(field, values.copy(), True))
+        else:
+            raise ValueError("A field test requires a string or an $in list.")
+    return terms
 
 
 def sanitize_metadata(meta: dict[str, Any]) -> dict[str, Any]:
