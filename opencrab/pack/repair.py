@@ -40,9 +40,8 @@ from opencrab.ontology.builder import validate_node_input
 from opencrab.pack import audit, write_gate
 from opencrab.pack.ownership import record_pack_write
 from opencrab.stores import _node_bm25_sqlite as bm25
-from opencrab.stores._embedding_utils import usable_vector
 from opencrab.stores._fts_rowid_guard import size_total
-from opencrab.stores._vector_base import sanitize_metadata
+from opencrab.stores._vector_base import InvalidEmbeddingError, sanitize_metadata
 from opencrab.stores.embedding_reach import (
     REMOTE_LIMIT,
     Tokenizer,
@@ -600,6 +599,8 @@ def _embed(store: Any, texts: list[str]) -> tuple[list[list[float] | Exception],
     """
     try:
         return [*_ask(store, texts)], True
+    except InvalidEmbeddingError:  # 서버는 답했다. 잘못된 벡터의 글만 아래에서 가린다.
+        pass
     except Exception:  # noqa: BLE001 -- 실패한 까닭은 아래에서 글마다 가린다.
         if not _answers(store):
             return [], False
@@ -607,6 +608,8 @@ def _embed(store: Any, texts: list[str]) -> tuple[list[list[float] | Exception],
     for text in texts:
         try:
             made += _ask(store, [text])
+        except InvalidEmbeddingError as exc:
+            made.append(exc)
         except Exception as exc:  # noqa: BLE001 -- 이 글의 행만 실패로 적는다.
             if not _answers(store):
                 return made, False
@@ -722,10 +725,10 @@ def _apply_all(settings: Any, principal: Any, stores: Any, approved: Plan, out: 
                 if action.vector is not None and node_id not in made:
                     raise _RowFailedError("embedding_unavailable")
                 vector = made.get(node_id)
+                if isinstance(vector, InvalidEmbeddingError):
+                    raise _RowFailedError("unusable_vector")
                 if isinstance(vector, Exception):
                     raise vector
-                if vector is not None and not usable_vector(vector):
-                    raise _RowFailedError("unusable_vector")
                 same = _apply_one(action, fingerprint, stores, principal, settings.vector_collection,
                            node_id in approved.accepted, approved.rebuild.get(node_id), None if vector is None else [vector])
             except _RowFailedError as exc:

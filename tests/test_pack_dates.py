@@ -626,8 +626,8 @@ LOCK_ORDERS = {
     "edge": (CONTENT_WRITES["edge"], ["graph", "pack"]),
     "source": (CONTENT_WRITES["source"], ["graph", "pack"]),
     "copied-source": (_copy_source, ["graph", "pack"]),
-    "load-chunks": (CONTENT_WRITES["load-chunks"], ["pack"]),
-    "load-chunks-incremental": (CONTENT_WRITES["load-chunks-incremental"], ["pack"]),
+    "load-chunks": (CONTENT_WRITES["load-chunks"], ["graph", "pack"]),
+    "load-chunks-incremental": (CONTENT_WRITES["load-chunks-incremental"], ["graph", "pack"]),
 }
 
 

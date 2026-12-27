@@ -29,7 +29,7 @@ from opencrab.ontology.builder import REGISTRY_NOT_WRITTEN
 from opencrab.ontology.query import HybridQuery
 from opencrab.pack import source_writer
 from opencrab.pack.fork_remap import SOURCE_NODE_ID_BUDGET
-from opencrab.pack.ownership import create_pack
+from opencrab.pack.ownership import create_pack, ensure_default_pack
 from opencrab.stores._single_file import SharedSqliteFile
 from opencrab.stores.sqlite_vec_store import SqliteVecStore
 from scripts.probe_single_db_crash import _supported_single_fixture
@@ -477,11 +477,25 @@ def _damage(rest, node_id):
     ("/api/ingest", {**SOURCE, "source_id": "from925"}, "from925", "from925"),
 ])
 def test_a_damaged_row_is_a_503(either, path, body, damaged, named):
+    if path == "/api/ingest":
+        either.env.pack_id = ensure_default_pack(either.sql, "test-user")
     either.env.seed_endpoints()
     _damage(either, damaged)
     before = either.tables()
     stores = _assert_refused(either, either.post(path, body), 503, f"{named}: {UNVERIFIABLE}")
     assert stores == {}
+    assert either.tables() == before
+    _assert_no_record(either)
+
+
+def test_foreign_document_precedes_damaged_graph(either):
+    """다른 팩의 노드 문서가 있으면 손상된 그래프를 읽기 전에 원문 쓰기를 거부한다."""
+    either.env.seed_endpoints()
+    _damage(either, "from925")
+    before = either.tables()
+    response = either.ingest(source_id="from925")
+    assert response.status_code == 422, response.text
+    assert "source identity is already attributed to a different pack" in response.json()["detail"]
     assert either.tables() == before
     _assert_no_record(either)
 

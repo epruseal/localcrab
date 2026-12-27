@@ -1007,29 +1007,18 @@ def test_12c_over_budget_id_same_pack_different_type_is_a_node_identity_conflict
     assert stack["docs"].get_source(over) is None
 
 
-def test_12c_over_budget_id_doc_nodes_only_foreign_row_succeeds_via_carve_out(stack):
-    """(c) 예산을 넘는 id 인데 doc_nodes 에만 남의 팩 행이 있고 그래프는 비어있으면,
-
-    카브아웃(`_existing_node_rows` 가 `[]` 를 돌려줌)이 먼저 적용돼 그래프
-    노드를 아예 만들지 않는다. `node_identity_conflict`/`builder.add_node` 는
-    호출조차 되지 않으므로 doc_nodes 의 이 남의 행은 전혀 프로브되지 않고
-    적재가 성공한다 — 카브아웃이 그래프만 보고 doc_nodes 를 보지 않는다는
-    것의 직접적 증거다.
-    """
+def test_12c_over_budget_id_doc_nodes_only_foreign_row_is_refused(stack):
+    """긴 id로 노드를 만들지 않아도 다른 팩의 노드 문서를 보호한다."""
     over = "G" * (_budget() + 1)
     stack["docs"].upsert_node_doc(
         "evidence", "TextUnit", over, {"pack_id": "pack-b", "text": "남의 것"},
     )
     assert stack["graph"].get_nodes_by_id(over) == []
 
-    receipt = _write(stack, source_id=over)
-
-    assert receipt["stores"]["graph"] == (
-        "skipped (id exceeds the node id limit after fork remap)"
-    ), receipt["stores"]
-    assert receipt["stores"]["documents"].startswith("ok"), receipt["stores"]
-    assert receipt["stores"]["vector"].startswith("ok"), receipt["stores"]
-    assert stack["vector"].get_by_id(over) is not None
+    with pytest.raises(ValueError, match="already attributed"):
+        _write(stack, source_id=over)
+    assert stack["docs"].get_source(over) is None
+    assert stack["vector"].get_by_id(over) is None
     assert stack["graph"].get_nodes_by_id(over) == []
 
 

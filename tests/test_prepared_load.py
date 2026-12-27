@@ -85,15 +85,15 @@ class _Loads:
             finally:
                 self.texts = [(text, held) for group, held in self.dep.embedder.calls[before:] for text in group]
 
-    def plain(self, pack, files, incremental):
+    def plain(self, pack, files, incremental, **node_options):
         dep = self.dep
         if not incremental:
-            return (pack_load.load_nodes(pack, files[0], dep.builder, {}),
+            return (pack_load.load_nodes(pack, files[0], dep.builder, {}, **node_options),
                     pack_load.load_chunks(pack, files[1], dep.vec, dep.docs, sql=dep.sql))
         live = pack_load.live_pack_state(pack, dep.graph, dep.docs, dep.vec)
         return (tuple(pack_load.load_nodes_incremental(
                     pack, files[0], dep.builder, {}, live["nodes"], dep.graph, dep.docs, live["doc_node_spaces"],
-                    vec=dep.vec, sql=dep.sql)),
+                    vec=dep.vec, sql=dep.sql, **node_options)),
                 pack_load.load_chunks_incremental(
                     pack, files[1], dep.vec, dep.docs, live["chunks"], sql=dep.sql))
 
@@ -184,6 +184,489 @@ def test_a_prepared_load_stores_the_same_and_embeds_nothing_under_the_lock(world
         for _ in range(2):
             loads(_SECOND_NODES, _SECOND_CHUNKS, prepared=True)
         assert loads.texts == []
+
+
+def _first_load(loads, nodes, chunks, incremental, prepared, ids):
+    if prepared:
+        return loads(nodes, chunks, prepared=True, incremental=incremental)
+    with principal_scope(loads.dep.principal), loads.lock():
+        return loads.plain(PACK, [loads.file(nodes), loads.file(chunks)], incremental, upcoming_source_ids=ids)
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+@pytest.mark.parametrize("prepared", [True, False])
+def test_first_sources_cost_only_the_vectors_that_remain(world, incremental, prepared):
+    """네 저장과 영수증을 대조한다. 노드만 있는 id와 원문만 있는 id도 둔다."""
+    nodes = [_node("c1"), _node("c2"), _node("alone")]
+    chunks = [_chunk(1), _chunk(2), _chunk(3)]
+    plain = world()
+    counts = plain(nodes, chunks, incremental=incremental, prepared=False)
+    assert len(plain.texts) == len(nodes) + len(chunks)
+    expected = plain.rows()
+    loads = world()
+    assert _first_load(loads, nodes, chunks, incremental, prepared, {"c1", "c2", "c3"}) == counts
+    assert loads.rows() == expected
+    calls = loads.dep.embedder.calls
+    assert [held for group, held in calls for _ in group] == [not prepared] * len(expected["vectors"])
+    assert sorted(t for group, _ in calls for t in group) == sorted(v[0] for v in expected["vectors"].values())
+
+
+def _nodes_only(loads, item, **options):
+    """청크를 쓰기 전의 벡터를 확인하려고 노드 단계까지만 실행한다."""
+    dep = loads.dep
+    if not item.incremental:
+        return pack_load.load_nodes(PACK, item.nodes_file, dep.builder, {}, **options)
+    live = pack_load.live_pack_state(PACK, dep.graph, dep.docs, dep.vec)
+    return pack_load.load_nodes_incremental(
+        PACK, item.nodes_file, dep.builder, {}, live["nodes"], dep.graph, dep.docs, live["doc_node_spaces"],
+        vec=dep.vec, sql=dep.sql, **options)
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_stopping_before_the_first_source_keeps_the_new_node_text(world, incremental):
+    """전량은 기존 노드를 바꾸지 않으므로 옛 벡터만 남은 칸에 쓴다."""
+    loads = world()
+    dep = loads.dep
+    if incremental:
+        loads([_node("c1", label="옛 글")], [], prepared=False)
+    else:
+        with loads.raw():
+            dep.vec.upsert_texts(["옛 글"], [{"pack_id": PACK}], ["c1"])
+    assert "옛 글" in loads.rows()["vectors"]["c1"][0]
+    nodes = [_node("c1", label="새 글")]
+    item = LoadInput(PACK, loads.file(nodes), loads.file([_chunk(1)]), incremental)
+    dep.embedder.calls.clear()
+    with principal_scope(dep.principal), pytest.raises(RuntimeError, match="청크 앞에서 중단"):
+        with prepared_load([item], builder=dep.builder, lock=loads.lock):
+            assert _nodes_only(loads, item)[:5] == ((0, 1, 0, 0, 0) if incremental else (1, 0, 0))
+            raise RuntimeError("청크 앞에서 중단")
+    calls = dep.embedder.calls.copy()
+    assert loads(nodes, [], prepared=True)[0][:5] == (0, 0, 1, 0, 0)
+    text = loads.rows()["vectors"]["c1"][0]
+    assert "새 글" in text and "옛 글" not in text
+    assert [(s, held) for group, held in calls for s in group] == [(text, False), ("본문 1", False)]
+    assert loads.texts == []
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+@pytest.mark.parametrize("prepared", [True, False])
+def test_source_failure_preserves_input_space_and_id(world, incremental, prepared):
+    """그래프가 덧쓰는 속성을 입력에서 받으면 처음 쓴 글과 벡터를 보존한다."""
+    nodes = [_node("c1", properties={"space": "resource"}), _node("c2", properties={"id": "c2"})]
+    chunks = [_chunk(1), _chunk(2)]
+    plain = world()
+    plain(nodes, [], prepared=False, incremental=incremental)
+    expected = plain.rows()["vectors"]
+    assert set(expected) == {"c1", "c2"}
+    loads = world()
+    _fail(loads, lambda texts, _locked: any(text.startswith("본문") for text in texts))
+    _, result = _first_load(loads, nodes, chunks, incremental, prepared, {"c1", "c2"})
+    assert result[:5] == ((0, 0, 0, 0, 2) if incremental else (0, 2))
+    assert loads.rows()["vectors"] == expected
+    if prepared:
+        assert not any("노드" in text for text in loads.held)
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_unconfirmed_vectors_are_not_deferred(world, monkeypatch, incremental):
+    """벡터를 열거하지 못하면 잠금 전에도 노드 글을 준비한다."""
+    loads = world()
+    dep = loads.dep
+    item = LoadInput(PACK, loads.file([_node("c1")]), loads.file([_chunk(1)]), incremental)
+    monkeypatch.setattr(pack_load, "_live_vec_ids", lambda *_: None)
+    with principal_scope(dep.principal), prepared_load([item], builder=dep.builder, lock=loads.lock):
+        assert _nodes_only(loads, item)[0] == 1
+        assert "노드 c1" in loads.rows()["vectors"]["c1"][0]
+    dep.embedder.assert_outside(2)
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+@pytest.mark.parametrize("hint", [set(), {"c1"}])
+def test_prepared_ids_override_the_callers_subset(world, incremental, hint):
+    loads = world()
+    dep = loads.dep
+    files = [loads.file([_node("c1"), _node("c2")]), loads.file([_chunk(1), _chunk(2)])]
+    with principal_scope(dep.principal), prepared_load(
+            [LoadInput(PACK, *files, incremental)], builder=dep.builder, lock=loads.lock):
+        loads.plain(PACK, files, incremental, upcoming_source_ids=hint)
+    assert dep.embedder.calls == [(["본문 1", "본문 2"], False)]
+    assert set(loads.rows()["vectors"]) == {"c1", "c2"}
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+@pytest.mark.parametrize("step", ["nodes", "chunks"])
+def test_an_interrupted_direct_load_does_not_charge_the_next_call(world, incremental, step):
+    """같은 등록부로 청크만 다시 부를 때 중단된 호출의 칸을 건드리지 않는다."""
+    loads = world()
+    dep = loads.dep
+    nodes = [_node("c1")]
+    files = [loads.file(nodes + ([{}] if step == "nodes" else [])), loads.file([_chunk(1)])]
+    if step == "chunks":
+        seal_jsonl(files[1])
+        files[1].write_text("", encoding="utf-8")
+    with principal_scope(dep.principal), loads.lock():
+        with pytest.raises(KeyError if step == "nodes" else RuntimeError,
+                           match="id" if step == "nodes" else "완결 표지와 파일이 다르다"):
+            loads.plain(PACK, files, incremental, upcoming_source_ids={"c1"})
+        assert dep.vec.get_by_id("c1") is None and dep.graph.get_nodes_by_id("c1")
+        _fail(loads, lambda *_: True)
+        if incremental:
+            result = pack_load.load_chunks_incremental(PACK, loads.file([]), dep.vec, dep.docs, {}, sql=dep.sql)
+            assert result[:5] == (0, 0, 0, 0, 0)
+        else:
+            assert pack_load.load_chunks(PACK, loads.file([]), dep.vec, dep.docs, sql=dep.sql) == (0, 0)
+        ends = [r["details"] for r in dep.docs.get_audit_log(limit=50)
+                if r["event_type"] == "pack_load_end" and r["details"]["step"] == "chunks"]
+        assert [end["failed"] for end in ends] == [0]
+        assert dep.embedder.calls == []
+    _fail(loads, lambda *_: False)
+    assert loads(nodes, [], prepared=True)[0][:5] == (0, 1, 0, 0, 0)
+    assert "노드 c1" in loads.rows()["vectors"]["c1"][0]
+
+
+def _stop(loads, nodes, chunks, step):
+    """직접 부른 적재를 노드 단계 뒤나 청크 단계 안에서 멈춘다."""
+    files = [loads.file(nodes), loads.file(chunks)]
+    if step == "chunks":
+        seal_jsonl(files[1])
+        files[1].write_text("", encoding="utf-8")
+        with pytest.raises(RuntimeError):
+            loads.plain(PACK, files, True, upcoming_source_ids={row["id"] for row in chunks})
+    else:
+        _nodes_only(loads, LoadInput(PACK, *files), upcoming_source_ids={row["id"] for row in chunks})
+    assert loads.dep.vec.get_by_id("c1") is None
+
+
+@pytest.mark.parametrize("step", ["between", "chunks"])
+def test_a_node_dropped_after_an_interrupted_load_leaves_no_vector(world, step):
+    """멈춘 호출이 미룬 노드가 다음 입력에서 빠지면 지운다. 그 칸을 다시 채우면 지운 노드가 검색에 남는다."""
+    loads = world()
+    dep = loads.dep
+    with principal_scope(dep.principal), loads.lock():
+        _stop(loads, [_node("c1"), _node("k")], [_chunk(1)], step)
+        live = pack_load.live_pack_state(PACK, dep.graph, dep.docs, dep.vec)
+        files = [loads.file([_node("k"), _node("c2")]), loads.file([_chunk(2)])]
+        nodes, chunks = loads.plain(PACK, files, True, upcoming_source_ids={"c2"})
+        done = pack_load.incremental_finalize(
+            PACK, dep.graph, dep.docs, dep.vec, live, nodes[5], chunks[5], set(), True, 2, 1, sql=dep.sql)
+    assert (nodes[:5], chunks[:5], done["delete_failed"]) == ((1, 0, 1, 0, 0), (1, 0, 0, 0, 0), 0)
+    rows = loads.rows()
+    assert set(rows["nodes"]) == set(rows["vectors"]) == {"k", "c2"}
+
+
+def test_chunks_of_a_remade_pack_ignore_the_slots_of_the_old_one(world):
+    loads = world()
+    dep = loads.dep
+    with principal_scope(dep.principal):
+        with loads.lock():
+            _stop(loads, [_node("c1")], [_chunk(1)], "between")
+        dep.recreate_pack(PACK)
+        with loads.lock():
+            assert pack_load.load_chunks(PACK, loads.file([_chunk(2)]), dep.vec, dep.docs, sql=dep.sql) == (1, 0)
+    assert dep.vec.get_by_id("c2")["document"] == "본문 2"
+
+
+@pytest.mark.parametrize("spell", ["str", "dots"])
+def test_another_spelling_of_the_same_path_uses_the_prepared_ids(world, spell):
+    loads = world()
+    dep = loads.dep
+    files = [loads.file([_node("c1"), _node("c2")]), loads.file([_chunk(1), _chunk(2)])]
+    (dep.folder / "sub").mkdir()
+    given = str(files[0]) if spell == "str" else dep.folder / "sub" / ".." / files[0].name
+    with principal_scope(dep.principal), prepared_load(
+            [LoadInput(PACK, given, files[1])], builder=dep.builder, lock=loads.lock):
+        loads.plain(PACK, files, True)
+    assert dep.embedder.calls == [(["본문 1", "본문 2"], False)]
+
+
+def test_two_node_files_of_a_prepared_pack_keep_the_slots_of_both(world):
+    """앞 파일의 노드가 내준 칸도 원문이 거부되면 채운다."""
+    loads = world()
+    dep = loads.dep
+    chunks = loads.file([_chunk(1), _chunk(2)])
+    files = [loads.file([_node("c1")]), loads.file([_node("c2")])]
+    _fail(loads, lambda texts, _locked: any(text.startswith("본문") for text in texts))
+    with principal_scope(dep.principal), prepared_load(
+            [LoadInput(PACK, file, chunks, False) for file in files], builder=dep.builder, lock=loads.lock):
+        for file in files:
+            pack_load.load_nodes(PACK, file, dep.builder, {})
+        assert pack_load.load_chunks(PACK, chunks, dep.vec, dep.docs, sql=dep.sql) == (0, 2)
+    assert {key: text.split()[0] for key, (text, *_) in loads.rows()["vectors"].items()} == {"c1": "c1", "c2": "c2"}
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+@pytest.mark.parametrize("prepared", [True, False])
+def test_refused_first_source_gets_the_node_vector(world, monkeypatch, incremental, prepared):
+    """묶음과 개별 쓰기 모두 거부한다. 다섯 파일은 원문보다 벡터를 먼저 쓴다."""
+    loads = world()
+    nodes = [_node("c1"), _node("c2")]
+    chunks = [_chunk(1), _chunk(1, "뒤의 글"), _chunk(2)]
+    write = loads.dep.docs.upsert_source
+
+    def reject(key, text, meta):
+        if key == "c1":
+            raise ValueError("원문 거부")
+        return write(key, text, meta)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loads.dep.docs, "upsert_source", reject)
+        by_node, by_chunk = _first_load(loads, nodes, chunks, incremental, prepared, {"c1", "c2"})
+    assert by_node[:5] == ((2, 0, 0, 0, 0) if incremental else (2, 0, 0))
+    assert by_chunk[:5] == ((1, 0, 0, 0, 2) if incremental else (1, 2))
+    rows = loads.rows()
+    assert set(rows["chunks"]) == {"c2"}
+    assert "노드 c1" in rows["vectors"]["c1"][0]
+    assert rows["vectors"]["c2"][0] == "본문 2"
+    assert [held for group, held in loads.dep.embedder.calls for t in group if "노드 c1" in t] == [True]
+    again = loads(nodes, chunks, prepared=True)
+    assert again[0][:5] == (0, 0, 2, 0, 0) and again[1][:5] == (1, 0, 0, 1, 1)
+    assert loads.rows()["vectors"]["c1"][0] == "본문 1"
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_empty_first_body_and_an_absent_hint_leave_no_gap(world, incremental):
+    """빈 글을 받지 않는 임베딩 함수다. 뒤 행으로 첫 행을 대체하지 않는다."""
+    loads = world()
+    _fail(loads, lambda texts, _locked: "" in texts)
+    chunks = [dict(_chunk(1), text=""), _chunk(1, "뒤의 글")]
+    _first_load(loads, [_node("c1"), _node("c2")], chunks, incremental, False, {"c1", "c2"})
+    rows = loads.rows()
+    assert not rows["chunks"]
+    for key in ("c1", "c2"):
+        assert f"노드 {key}" in rows["vectors"][key][0]
+
+
+def test_an_accepted_empty_body_owns_the_slot_even_with_a_duplicate(world):
+    """빈 글을 받아 저장했다면 뒤 행이나 노드의 글로 바꾸지 않는다."""
+    loads = world()
+    chunks = [dict(_chunk(1), text=""), _chunk(1, "뒤의 글")]
+    assert loads([_node("c1")], chunks, prepared=True)[1][:5] == (1, 0, 0, 0, 1)
+    rows = loads.rows()
+    assert rows["chunks"]["c1"][0] == rows["vectors"]["c1"][0] == ""
+    assert loads.texts == [("", False)]
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_a_stopped_chunk_load_recovers_on_the_next_increment(world, incremental):
+    loads = world()
+    dep = loads.dep
+    nodes = [_node("c1"), _node("c2")]
+    files = [loads.file(nodes), loads.file([_chunk(1), _chunk(2)])]
+    with pytest.raises(RuntimeError, match="완결 표지와 파일이 다르다"), principal_scope(dep.principal):
+        with prepared_load([LoadInput(PACK, *files, incremental)], builder=dep.builder, lock=loads.lock):
+            seal_jsonl(files[1])
+            files[1].write_text("", encoding="utf-8")
+            loads.plain(PACK, files, incremental)
+    assert not loads.rows()["chunks"] and not loads.rows()["vectors"]
+    assert [text for group, _ in dep.embedder.calls for text in group] == ["본문 1", "본문 2"]
+    by_node, by_chunk = loads(nodes, [_chunk(1)], prepared=True)
+    assert by_node[:5] == (0, 2, 0, 0, 0) and by_node[6] == by_chunk[6] == 0
+    slots = loads.rows()["vectors"]
+    assert slots["c1"][0] == "본문 1" and "노드 c2" in slots["c2"][0]
+
+
+def test_finalize_fills_a_slot_when_the_chunk_step_is_omitted(world):
+    """노드의 영수증은 성공이다. 마감은 원문이 없는 칸을 채우고 삭제로 세지 않는다."""
+    loads = world()
+    dep = loads.dep
+    with principal_scope(dep.principal), loads.lock():
+        live = pack_load.live_pack_state(PACK, dep.graph, dep.docs, dep.vec)
+        result = pack_load.load_nodes_incremental(
+            PACK, loads.file([_node("c1")]), dep.builder, {}, live["nodes"], dep.graph, dep.docs,
+            live["doc_node_spaces"], vec=dep.vec, sql=dep.sql, upcoming_source_ids={"c1"})
+        assert result[:5] == (1, 0, 0, 0, 0) and result[6] == 0
+        assert dep.embedder.calls == [] and dep.vec.get_by_id("c1") is None
+        done = pack_load.incremental_finalize(
+            PACK, dep.graph, dep.docs, dep.vec, live, result[5], set(), set(), False, 1, 0, sql=dep.sql)
+    assert done["delete_failed"] == done["delete_deferred"] == done["chunk_del"] == 0
+    assert "노드 c1" in loads.rows()["vectors"]["c1"][0]
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_first_source_does_not_take_another_packs_slot(world, incremental):
+    loads = world()
+    dep = loads.dep
+    second = create_pack(dep.sql, dep.user_id, SECOND)
+    loads([_node("c1")], [_chunk(1, "다른 팩의 본문")], prepared=False, pack=second)
+    before = loads.rows(second)
+    nodes, chunks = loads([_node("c1"), _node("c2")], [_chunk(1), _chunk(2)],
+                          prepared=True, incremental=incremental)
+    assert nodes[0] == 1 and chunks[0] == 1 and chunks[4 if incremental else 1] == 1
+    assert loads.rows(second) == before
+    assert set(loads.rows()["vectors"]) == {"c2"}
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_another_pack_cannot_fill_a_deferred_slot_first(world, incremental):
+    """모든 노드를 먼저 실으면 다른 팩이 먼저 청크를 쓸 수 있다."""
+    loads = world()
+    dep = loads.dep
+    second = create_pack(dep.sql, dep.user_id, SECOND)
+    nodes, chunks = loads.file([_node("c1")]), loads.file([_chunk(1)])
+    other = loads.file([_chunk(1, "다른 팩의 글"), _chunk(2)])
+    inputs = [LoadInput(PACK, nodes, chunks, False), LoadInput(second, None, other, incremental)]
+    with principal_scope(dep.principal), prepared_load(inputs, builder=dep.builder, lock=loads.lock):
+        assert pack_load.load_nodes(PACK, nodes, dep.builder, {}) == (1, 0, 0)
+        if incremental:
+            result = pack_load.load_chunks_incremental(second, other, dep.vec, dep.docs, {}, sql=dep.sql)
+            assert result[:5] == (1, 0, 0, 0, 1) and result[5] == {"c1", "c2"}
+        else:
+            assert pack_load.load_chunks(second, other, dep.vec, dep.docs, sql=dep.sql) == (1, 1)
+        assert pack_load.load_chunks(PACK, chunks, dep.vec, dep.docs, sql=dep.sql) == (1, 0)
+    assert loads.rows()["vectors"]["c1"][0] == "본문 1"
+    assert set(loads.rows(second)["chunks"]) == set(loads.rows(second)["vectors"]) == {"c2"}
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_foreign_node_in_a_batch_keeps_the_other_slots_in_order(world, incremental):
+    """가운데 행을 빼도 양옆의 새 글과 바뀐 글을 구별하고 빠진 원문의 칸만 채운다."""
+    loads = world()
+    dep = loads.dep
+    second = create_pack(dep.sql, dep.user_id, SECOND)
+    loads([_node("c1")], [], prepared=False, pack=second)
+    before = loads.rows(second)
+    loads([], [_chunk(3, "옛 글")], prepared=False)
+    nodes = [_node("c2"), _node("c4")]
+    chunks = [_chunk(2), _chunk(1), _chunk(3)]
+    _, result = _first_load(loads, nodes, chunks, incremental, False, {"c2", "c4"})
+    assert result[:5] == ((1, 1, 0, 0, 1) if incremental else (2, 1))
+    assert loads.rows(second) == before
+    rows = loads.rows()
+    assert set(rows["chunks"]) == {"c2", "c3"}
+    for key in ("c2", "c3"):
+        text, vector, _ = rows["vectors"][key]
+        assert text == rows["chunks"][key][0] == f"본문 {key[1:]}"
+        assert vector == [round(x, 4) for x in dep.embedder([text])[0]]
+    assert "노드 c4" in rows["vectors"]["c4"][0]
+
+
+def test_prepared_load_fills_a_slot_if_the_caller_omits_the_chunks(world):
+    loads = world()
+    dep = loads.dep
+    item = LoadInput(PACK, loads.file([_node("c1")]), loads.file([_chunk(1)]), False)
+    with principal_scope(dep.principal), prepared_load([item], builder=dep.builder, lock=loads.lock):
+        assert pack_load.load_nodes(PACK, item.nodes_file, dep.builder, {}) == (1, 0, 0)
+        assert dep.vec.get_by_id("c1") is None
+    assert "노드 c1" in loads.rows()["vectors"]["c1"][0]
+
+
+def _end(dep, step):
+    """시작과 끝이 한 쌍인 감사 기록에서 마친 수를 읽는다."""
+    rows = dep.docs.get_audit_log(limit=50)
+    events = [(row["event_type"], row["details"]) for row in rows if row["details"].get("step") == step]
+    assert sorted(event for event, _ in events) == ["pack_load_end", "pack_load_start"]
+    assert len({details["load_id"] for _, details in events}) == 1
+    return dict(events)["pack_load_end"]
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_a_failed_fallback_is_visible_and_the_next_load_retries(world, incremental, caplog):
+    loads = world()
+    nodes = [_node("c1"), _node("c2")]
+    _fail(loads, lambda texts, _locked: any("노드 c1" in text for text in texts))
+    _, chunks = _first_load(loads, nodes, [], incremental, False, {"c1", "c2"})
+    assert chunks[:5] == ((0, 0, 0, 0, 1) if incremental else (0, 1))
+    assert _end(loads.dep, "chunks")["failed"] == 1
+    assert "reason=node_vector_write_failed" in caplog.text
+    assert set(loads.rows()["vectors"]) == {"c2"}
+    _fail(loads, lambda *_: False)
+    assert loads(nodes, [], prepared=True)[0][:5] == (0, 1, 1, 0, 0)
+    assert set(loads.rows()["vectors"]) == {"c1", "c2"}
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_chunk_and_slot_failures_count_an_id_once(world, incremental):
+    """첫 행과 복구가 함께 실패한 id, 원문이 빠진 id와 내용이 다른 뒤 행을 구분한다."""
+    loads = world()
+    nodes = [_node("c1"), _node("c2"), _node("c3")]
+    _fail(loads, lambda texts, _locked: any("노드 c2" not in text for text in texts))
+    chunks = [_chunk(1), _chunk(2), _chunk(1, "두 번째"), _chunk(1, "세 번째")]
+    _, result = _first_load(loads, nodes, chunks, incremental, False, {"c1", "c2", "c3"})
+    # 청크 오류 둘, 다른 뒤 행 둘, 복구만 실패한 c3 하나다.
+    assert result[:5] == ((0, 0, 0, 0, 5) if incremental else (0, 5))
+    assert _end(loads.dep, "chunks")["failed"] == 5
+    assert set(loads.rows()["vectors"]) == {"c2"}
+
+
+def test_unconfirmed_slots_count_once(world, monkeypatch, caplog):
+    """원문 확인에 실패하면 이미 성공하거나 거부한 id는 빼고 남은 칸만 오류에 더한다."""
+    loads = world()
+
+    def unreadable(*args):
+        raise OSError("판독 오류")
+
+    monkeypatch.setattr(pack_load, "_current_source_ids", unreadable)
+    _fail(loads, lambda texts, _locked: texts == ["본문 1"])
+    nodes = [_node("c1"), _node("c2"), _node("c3")]
+    with principal_scope(loads.dep.principal), loads.lock():
+        assert pack_load.load_nodes(PACK, loads.file(nodes), loads.dep.builder, {},
+                                    upcoming_source_ids={"c1", "c2", "c3"}) == (3, 0, 0)
+        result = pack_load.load_chunks(PACK, loads.file([_chunk(1), _chunk(2)]), loads.dep.vec,
+                                       loads.dep.docs, sql=loads.dep.sql, batch_size=1)
+    assert result == (1, 2)
+    assert _end(loads.dep, "chunks")["failed"] == 2
+    assert "reason=source_read_failed" in caplog.text
+    assert loads.rows()["vectors"]["c2"][0] == "본문 2"
+
+
+def test_finalize_counts_a_failed_deferred_slot(world):
+    loads = world()
+    dep = loads.dep
+    _fail(loads, lambda *_: True)
+    with principal_scope(dep.principal), loads.lock():
+        live = pack_load.live_pack_state(PACK, dep.graph, dep.docs, dep.vec)
+        result = pack_load.load_nodes_incremental(
+            PACK, loads.file([_node("c1")]), dep.builder, {}, live["nodes"], dep.graph, dep.docs,
+            live["doc_node_spaces"], vec=dep.vec, sql=dep.sql, upcoming_source_ids={"c1"})
+        done = pack_load.incremental_finalize(
+            PACK, dep.graph, dep.docs, dep.vec, live, result[5], set(), set(), False, 1, 0, sql=dep.sql)
+    assert done["delete_failed"] == _end(dep, "finalize")["delete_failed"] == 1
+    assert done["delete_deferred"] == done["chunk_del"] == 0
+    assert dep.vec.get_by_id("c1") is None
+
+
+def test_prepared_exit_reports_a_failed_deferred_slot(world):
+    """청크 적재와 마감을 모두 생략하면 실패를 받을 반환값이 없다."""
+    loads = world()
+    dep = loads.dep
+    item = LoadInput(PACK, loads.file([_node("c1")]), loads.file([_chunk(1)]), False)
+    _fail(loads, lambda *_: True)
+    with principal_scope(dep.principal), pytest.raises(RuntimeError, match="deferred node vector"):
+        with prepared_load([item], builder=dep.builder, lock=loads.lock):
+            assert pack_load.load_nodes(PACK, item.nodes_file, dep.builder, {}) == (1, 0, 0)
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+@pytest.mark.parametrize("prepared", [True, False])
+def test_invalid_source_vectors_leave_the_node_text(world, incremental, prepared):
+    """잘못된 값이 있는 묶음을 건별로 다시 쓰면 거부한 두 칸만 노드의 글로 채운다."""
+    loads = world()
+    dep = loads.dep
+
+    def faulty(texts):
+        vectors = dep.embedder(texts)
+        for text, vector in zip(texts, vectors):
+            if text == "본문 1":
+                vector[0] = float("nan")
+            if text == "본문 3":
+                vector[:] = [0.0] * len(vector)
+        return vectors
+
+    dep.vec._ef = faulty
+    nodes = [_node(f"c{i}") for i in range(1, 4)]
+    chunks = [_chunk(i) for i in range(1, 4)]
+    _, result = _first_load(loads, nodes, chunks, incremental, prepared, {"c1", "c2", "c3"})
+    assert result[:5] == ((1, 0, 0, 0, 2) if incremental else (1, 2))
+    assert _end(dep, "chunks")["failed"] == 2
+    rows = loads.rows()
+    assert set(rows["chunks"]) == {"c2"}
+    assert rows["vectors"]["c2"][0] == "본문 2"
+    for key in ("c1", "c3"):
+        assert f"노드 {key}" in rows["vectors"][key][0]
+    dep.vec._ef = dep.embedder
+    assert loads(nodes, chunks, prepared=True)[1][:5] == (2, 0, 0, 1, 0)
+    vectors = loads.rows()["vectors"]
+    assert all(vectors[row["id"]][0] == row["text"] for row in chunks)
 
 
 def test_a_full_load_accepts_the_zero_degree_of_an_earlier_load(world):
@@ -299,7 +782,8 @@ def test_a_changed_node_with_a_nested_space_is_prepared(world):
 def test_the_first_load_of_a_pack_is_prepared_in_the_batches_of_the_loader(world, monkeypatch):
     loads = world()
     chunks = [_chunk(i) for i in range(pack_load.CHUNK_BATCH + 3)]
-    assert loads([], chunks, prepared=True, incremental=False) == ((0, 0, 0), (len(chunks), 0))
+    nodes = [_node(chunks[i]["id"]) for i in (0, -1)]
+    assert loads(nodes, chunks, prepared=True, incremental=False) == ((len(nodes), 0, 0), (len(chunks), 0))
     assert [len(group) for group, _held in loads.dep.embedder.calls] == [pack_load.CHUNK_BATCH, 3]
     assert loads.held == []
 

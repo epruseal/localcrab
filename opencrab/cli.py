@@ -1942,7 +1942,7 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
         else:
             ids = list(node_ids)
             if node_ids_file:
-                ids.extend(line.strip() for line in Path(node_ids_file).read_text().splitlines() if line.strip())
+                ids.extend(line for line in Path(node_ids_file).read_text().split("\n") if line)
             plan = mover.plan(source, target, node_ids=ids, node_type=node_type, space=space,
                               where=where, with_neighbors=with_neighbors, batch_rows=batch_rows)
             result = {"mode": "apply" if apply_changes else "dry_run", "from": source, "to": target,
