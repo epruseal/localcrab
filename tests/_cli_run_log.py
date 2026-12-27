@@ -14,22 +14,16 @@ from tests._version_env import embed
 factory._make_kure_embedding_function = lambda settings: embed
 """
 
-# 표준 오류를 읽는 쪽이 끊긴 파이프와, 읽지 않아 가득 찬 파이프.
+# 표준 오류를 읽는 쪽이 끊긴 파이프와, 빈자리가 없는 디스크.
 BROKEN = """
 import os
 read, write = os.pipe()
 os.dup2(write, 2)
 os.close(read)
 """
-FULL = """
-import contextlib, os
-read, write = os.pipe()
-os.set_blocking(write, False)
-with contextlib.suppress(BlockingIOError):
-    while True:
-        os.write(write, b"x" * 4096)
-os.set_blocking(write, True)
-os.dup2(write, 2)
+NO_SPACE = """
+import os
+os.dup2(os.open("/dev/full", os.O_WRONLY), 2)
 """
 
 

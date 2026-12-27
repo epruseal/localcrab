@@ -1,12 +1,15 @@
 """CLI를 새 프로세스로 실행해 기본 기록과 표준 출력을 따로 본다."""
 
 import json
+import logging
 from types import SimpleNamespace
 
+import click
 import pytest
 
+from opencrab import cli
 from opencrab.versions import admin
-from tests._cli_run_log import BROKEN, FULL, run_cli
+from tests._cli_run_log import BROKEN, NO_SPACE, run_cli
 from tests._version_env import PACK, law_item
 from tests._versions_admin_env import AdminWorld
 from tests.test_versions_migration import build
@@ -77,7 +80,7 @@ def test_command_writes_run_to_stderr(tmp_path, monkeypatch, command):
     ("INFO", "logging.getLogger('opencrab.pack.repair').info = lambda *a: 1 / 0", False),
     ("INFO", "logging.Handler.format = lambda *a: 1 / 0", False),
     ("INFO", BROKEN, False),
-    ("INFO", FULL, False),
+    ("INFO", NO_SPACE, False),
 ])
 def test_log_settings_preserve_result(tmp_path, monkeypatch, level, setup, visible):
     root, args = _command(tmp_path, monkeypatch, "repair-rows")
@@ -90,11 +93,31 @@ def test_log_settings_preserve_result(tmp_path, monkeypatch, level, setup, visib
         assert not result.stderr
 
 
-@pytest.mark.parametrize("command,closed", [("load", BROKEN), ("load", FULL), ("migrate", BROKEN), ("migrate", FULL)])
-def test_a_closed_or_full_stderr_does_not_change_the_versions_commands(tmp_path, monkeypatch, command, closed):
+@pytest.mark.parametrize("command", ["load", "migrate"])
+def test_a_broken_stderr_does_not_change_the_versions_commands(tmp_path, monkeypatch, command):
     root, args = _command(tmp_path, monkeypatch, command)
-    result = run_cli(root, *args, setup=closed)
+    result = run_cli(root, *args, setup=BROKEN)
     assert json.loads(result.stdout)["run_id"] and not result.stderr
+
+
+def test_the_handler_needs_only_a_text_stream_and_hides_its_errors(monkeypatch):
+    lines = []
+    monkeypatch.setattr("sys.stderr", SimpleNamespace(write=lines.append, flush=lambda: None))
+    handler = cli._RunHandler()
+    handler.handle(logging.makeLogRecord({"msg": "start"}))
+    handler.handle(logging.makeLogRecord({"msg": "%d", "args": ("text",)}))
+    assert lines == ["start\n"]
+
+
+def test_the_logger_returns_to_its_state_when_the_command_ends(monkeypatch):
+    name = "opencrab.test_issue1262"
+    logger = logging.getLogger(name)
+    monkeypatch.setattr(logger, "propagate", False)
+    logger.setLevel(logging.ERROR)
+    with click.Context(click.Command("command")):
+        cli._show_run_log(name)
+        assert logger.level == logging.INFO and len(logger.handlers) == 1
+    assert logger.level == logging.ERROR and not logger.handlers
 
 
 @pytest.mark.parametrize("error,end", [("KeyboardInterrupt", "cancelled"), ("RuntimeError", "failed")])

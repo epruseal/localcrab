@@ -17,7 +17,6 @@ import contextlib
 import json
 import logging
 import os
-import select
 import shutil
 import sqlite3
 import sys
@@ -54,24 +53,17 @@ err_console = Console(stderr=True, emoji=False)
 
 
 class _RunHandler(logging.Handler):
-    """Write each event to stderr. An event that cannot be written is dropped.
-
-    Do not use the buffer of ``sys.stderr``: text that stays there makes Python exit with 120. Do not wait
-    for a full pipe: a command can hold the write lock here. For the same reason ``emit`` does not flush
-    ``sys.stderr``, so an earlier text without a newline can come after the event. A writable pipe on Linux
-    has room for 4096 bytes. Keep each event shorter: a longer one can wait.
-    """
+    """Write each event to the current ``sys.stderr``. An event that fails does not change the command."""
 
     def emit(self, record: logging.LogRecord) -> None:
         with contextlib.suppress(Exception):
             line = self.format(record) + "\n"
             try:
-                fd = sys.stderr.fileno()
-            except OSError:  # The stream has no file, for example in a test.
                 sys.stderr.write(line)
-                return
-            if os.name == "nt" or select.select([], [fd], [], 0)[1]:
-                os.write(fd, line.encode())
+                sys.stderr.flush()
+            except OSError:
+                # The text stays in the buffer. Without this, the flush at exit fails again and Python exits with 120.
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
 
 
 def _show_run_log(name: str) -> None:

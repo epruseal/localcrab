@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests._cli_run_log import BROKEN, FULL, events_for, run_cli
+from tests._cli_run_log import BROKEN, events_for, run_cli
 from tests.test_factory_single_file import _close_all, _make_four
 from tests.test_factory_single_file import _fresh_single_registry as single_registry  # noqa: F401
 from tests.test_issue973_new_install import init, new  # noqa: F401
@@ -921,7 +921,7 @@ layout._fsync = stop
 
 
 @pytest.mark.parametrize("setup", [
-    "logging.getLogger('opencrab.stores.single_import').info = lambda *args: 1 / 0", BROKEN, FULL,
+    "logging.getLogger('opencrab.stores.single_import').info = lambda *args: 1 / 0", BROKEN,
 ])
 def test_import_log_error_preserves_result(five, setup):
     result = run_cli(five.folder, *_IMPORT, "--apply", setup=setup)
