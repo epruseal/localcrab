@@ -3207,6 +3207,8 @@ class HybridQuery:
             node_of = _vector_row_node(version, hits)
             results: list[QueryResult] = []
             for hit in hits:
+                if hit.get("property_decode_error"):
+                    continue
                 meta = hit.get("metadata") or {}
                 if fallback_spaces is not None and not (version is not None and is_revision(hit.get("id"))):
                     space = meta.get("space")

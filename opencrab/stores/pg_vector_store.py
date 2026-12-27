@@ -60,7 +60,6 @@ WHERE 번역 (``where`` dict → SQL, sqlite-vec과의 차이):
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import math
 from collections.abc import Callable
@@ -68,6 +67,7 @@ from typing import Any
 
 from opencrab.stores import _prepared_embeddings
 from opencrab.stores._graph_common import IDENT_RE as _IDENT_RE
+from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._json import dump_props
 from opencrab.stores._pg_data_dir import pack_write
 from opencrab.stores._sql_dialect import POSTGRES
@@ -86,6 +86,20 @@ from opencrab.stores._vector_base import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _metadata_fields(raw: Any) -> dict[str, Any]:
+    meta, corrupted = decode_properties(raw)
+    if corrupted:
+        return {"metadata": meta, "property_decode_error": True}
+    return {"metadata": meta}
+
+
+def _warn_corrupt_metadata(hits: list[dict[str, Any]]) -> int:
+    count = sum(1 for hit in hits if hit.get("property_decode_error"))
+    if count:
+        logger.warning("cannot read vector metadata: code=vector_metadata_corrupt rows=%d", count)
+    return count
 
 
 def _to_pgvector_literal(vec: list[float]) -> str:
@@ -559,40 +573,29 @@ class PgVectorStore:
         qvec = self._embed([query_text])[0]
         qlit = _to_pgvector_literal(qvec)
 
-        if version is not None:
-            return self._version_query(qlit, int(n_results), where_sql, params, version)
-        sql = (
-            f"SELECT node_id, document, metadata, "
-            f"embedding <=> (:qvec)::vector AS distance FROM {self._table} "
-        )
-        if where_sql is not None:
-            sql += f"WHERE {where_sql} "
-        sql += "ORDER BY distance LIMIT :limit"
-        params = dict(params)
-        params["qvec"] = qlit
-        params["limit"] = int(n_results)
-
         from sqlalchemy import text
 
-        with self._pg_connection() as conn:
-            # SET은 파라미터 바인딩을 지원하지 않는 유틸리티 커맨드라 리터럴로
-            # 보간한다 — self._ef_search는 생성자에서 int() 캐스트되어 안전.
-            conn.execute(text(f"SET hnsw.ef_search = {self._ef_search}"))
-            rows = conn.execute(text(sql), params).fetchall()
-
-        hits: list[dict[str, Any]] = []
-        for row in rows:
-            meta = row.metadata
-            if not isinstance(meta, dict):
-                meta = json.loads(meta) if meta else {}
-            hits.append(
-                {
-                    "id": row.node_id,
-                    "document": row.document,
-                    "metadata": meta,
-                    "distance": float(row.distance),
-                }
-            )
+        for attempt in range(2):
+            if version is not None:
+                hits = self._version_query(qlit, int(n_results), where_sql, params, version)
+            else:
+                sql = (
+                    f"SELECT node_id, document, metadata, "
+                    f"embedding <=> (:qvec)::vector AS distance FROM {self._table} "
+                )
+                if where_sql is not None:
+                    sql += f"WHERE {where_sql} "
+                sql += "ORDER BY distance LIMIT :limit"
+                with self._pg_connection() as conn:
+                    # SET은 바인딩을 지원하지 않는다. 생성자가 정수로 바꾼 값을 쓴다.
+                    conn.execute(text(f"SET hnsw.ef_search = {self._ef_search}"))
+                    rows = conn.execute(text(sql), dict(params, qvec=qlit, limit=int(n_results))).fetchall()
+                hits = [self._hit(row) for row in rows]
+            corrupt = _warn_corrupt_metadata(hits)
+            if attempt or where_sql is None or not corrupt:
+                break
+            # 팩 열만 맞는 손상 행을 기록했다. 같은 임베딩으로 정상 행의 순위를 다시 구한다.
+            where_sql = f"({where_sql}) AND jsonb_typeof(metadata) = 'object'"
         return hits
 
     def _version_query(self, qlit: str, n: int, where_sql: str | None, params: dict[str, Any],
@@ -657,10 +660,8 @@ class PgVectorStore:
 
     @staticmethod
     def _hit(row: Any) -> dict[str, Any]:
-        meta = row.metadata
-        if not isinstance(meta, dict):
-            meta = json.loads(meta) if meta else {}
-        return {"id": row.node_id, "document": row.document, "metadata": meta, "distance": float(row.distance)}
+        return {"id": row.node_id, "document": row.document, **_metadata_fields(row.metadata),
+                "distance": float(row.distance)}
 
     def distances_of(
         self, vector: list[float], ids: list[str], pack_ids: list[str], *, version: Any = None,
@@ -684,9 +685,11 @@ class PgVectorStore:
                 {"qvec": _to_pgvector_literal(vector), "row_ids": id_array(list(ids)),
                  "packs": pack_array(list(pack_ids))},
             ).fetchall()
-        return [{"id": row.node_id, "distance": float(row.distance),
-                 "metadata": (row.metadata if isinstance(row.metadata, dict) else json.loads(row.metadata or "{}"))}
+        hits = [{"id": row.node_id, "distance": float(row.distance),
+                 **_metadata_fields(row.metadata)}
                 for row in rows if row.distance is not None and math.isfinite(row.distance)]
+        _warn_corrupt_metadata(hits)
+        return hits
 
     def get_by_id(self, doc_id: str) -> dict[str, Any] | None:
         self._require_available()
@@ -702,11 +705,9 @@ class PgVectorStore:
             ).fetchone()
         if row is None:
             return None
-        meta = row.metadata
-        if meta and not isinstance(meta, dict):
-            meta = json.loads(meta)
-        # An empty list stays a list. The ownership check refuses it (#952).
-        return {"id": row.node_id, "document": row.document, "metadata": {} if meta is None else meta}
+        hit = {"id": row.node_id, "document": row.document, **_metadata_fields(row.metadata)}
+        _warn_corrupt_metadata([hit])
+        return hit
 
     # ------------------------------------------------------------------
     # 팩 단위 raw export/import (#200)
@@ -737,17 +738,15 @@ class PgVectorStore:
             ).fetchall()
         records: list[dict[str, Any]] = []
         for row in rows:
-            meta = row.metadata
-            if not isinstance(meta, dict):
-                meta = json.loads(meta) if meta else {}
             records.append(
                 {
                     "id": row.node_id,
                     "embedding": _from_pgvector_literal(row.embedding),
                     "document": row.document,
-                    "metadata": meta,
+                    **_metadata_fields(row.metadata),
                 }
             )
+        _warn_corrupt_metadata(records)
         return records
 
     def import_vectors(

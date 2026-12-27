@@ -159,6 +159,7 @@ from typing import Any, NamedTuple
 from opencrab.common.pack_tags import LEGACY_PACK_ALIAS_KEY, strip_retired_keys
 from opencrab.common.provenance import KEY as PROVENANCE_KEY
 from opencrab.stores._embedding_utils import usable_vector
+from opencrab.stores._json import dump_props
 
 logger = logging.getLogger(__name__)
 
@@ -203,15 +204,16 @@ def where_terms(where: dict[str, Any] | None) -> list[WhereTerm]:
 def sanitize_metadata(meta: dict[str, Any]) -> dict[str, Any]:
     """Convert metadata values to scalars before a write.
 
-    Rejects non-finite floats (NaN/Infinity) outright instead of passing them
-    through (localcrab#82's vector-store sibling of the doc-store finding --
-    see ``opencrab.stores._json.dump_props`` for the SQL-JSON-column choke
-    point used by the doc/graph/PG-vector stores). ``None`` becomes ``""`` and
-    a nested value becomes its ``str()``. The ``provenance`` object stays an object (#1092), so a
-    search hit has the same value as the stored source row.
+    Reject non-finite numbers and key names that JSON makes equal. Apply the
+    source store's JSON rules to nested values before conversion. The
+    serializer sets the depth limit. The caller runs this before the embedding.
+    Keep the ``provenance`` object intact (#1092). Convert other nested values
+    to strings and ``None`` to an empty string.
     """
     clean: dict[str, Any] = {}
     for k, v in meta.items():
+        if isinstance(v, (dict, list, tuple)):
+            dump_props(v)
         if isinstance(v, float) and not math.isfinite(v):
             raise ValueError(f"metadata[{k!r}] must be a finite number, got {v!r}")
         if isinstance(v, (str, int, float, bool)) or (k == PROVENANCE_KEY and isinstance(v, dict)):
@@ -220,6 +222,7 @@ def sanitize_metadata(meta: dict[str, Any]) -> dict[str, Any]:
             clean[k] = ""
         else:
             clean[k] = str(v)
+    dump_props(clean)
     return clean
 
 

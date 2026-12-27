@@ -1700,11 +1700,12 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 
 ## 15. REST 쓰기의 상태 코드 (#927, #948, #952)
 
-`POST /api/nodes`, `POST /api/edges`, `PATCH /api/edges`는 그래프가 확인한 쓰기를 200으로 알리고 사용량으로
-기록한다. `PATCH`로 바뀐 값이 없으면 200을 주고 사용량은 기록하지 않는다.
+`POST /api/nodes`, `PATCH /api/nodes`, `POST /api/edges`, `PATCH /api/edges`는 그래프가 확인한 쓰기를 200으로 알리고 사용량으로
+기록한다. 바뀐 값이 없을 때 사용량을 기록하지 않는 경로는 `PATCH /api/edges`뿐이다.
 필수 저장소는 그래프 하나다(#163). 선택 저장소만 실패하고 그래프에 남은 쓰기는 200이며
 `stores`가 그 상태를 알린다. `stores.sql`의 값은 `skipped (registry not written)` 하나다(#635). 단일 SQLite 파일에서는 노드의 docs, vector
-실패가 그래프 쓰기까지 되돌리므로 실패다. SQLite가 트랜잭션 전체를 되돌린 감사 실패도 같다(#822).
+실패가 그래프 쓰기까지 되돌리므로 실패다. 노드 속성 변경은 감사 행만 실패해도 되돌린다.
+다른 쓰기는 SQLite가 트랜잭션 전체를 되돌린 감사 실패에만 이 규칙을 적용한다(#822).
 다섯 파일 배치와 PostgreSQL의 REST는 저장소마다 커밋하므로 이 되돌림이 없다. MCP 도구의 판정과
 같다(`docs/mcp-protocol-compat.md`, #925).
 
@@ -1716,6 +1717,8 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `no match`, `no match (missing node: ...)` | 409 | 끝점 노드가 있는지, 형이 저장 상태와 맞는지 보고 고친 뒤 다시 보낸다 |
 | `unavailable`, `unavailable (...)` | 503 | 그래프 상태를 확인한 뒤 다시 보낸다 |
 | `error: ...`와 그 밖의 값 | 500 | 저장 여부를 확인하거나 같은 요청을 다시 보낸다 |
+
+`PATCH /api/nodes`의 권한, 경합, 입력과 저장소별 오류는 [노드의 속성 변경](mcp-tool-catalog.md#노드의-속성-변경-1200)에 있다.
 
 `PATCH /api/edges`는 엣지나 끝점이 없거나 읽을 수 없으면 404다.
 처음부터 끝점이 다른 팩에 속하거나 두 공간과 관계의 조합이 문법에 없으면 바뀔 값이 없어도 422다.
@@ -1892,7 +1895,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | 값 | 답하는 질문 | 무엇에서 나오는가 |
 |---|---|---|
 | `GET /api/usage`의 수 | 지금 저장소에 이 사용자의 것이 얼마나 있는가. 무료 등급 제한의 기준이다 | 저장된 행을 센다. `queries`만 `query` 감사 행의 수다(18절) |
-| `billing_events` | MCP 도구와 `crabharness`의 성공한 쓰기와 검색이 언제 몇 번 있었는가. 추가만 한다 | `ontology_add_node`, `ontology_set_claim_status`, `ontology_add_edge`, 속성이 바뀐 `ontology_update_edge`, `pack_ingest`, 내용이 있는 `pack_create`, `harness_promotion_apply`, `ontology_query`와 `crabharness promotion-apply`. REST와 `opencrab` 명령은 쓰지 않는다 |
+| `billing_events` | MCP 도구와 `crabharness`의 성공한 쓰기와 검색이 언제 몇 번 있었는가. 추가만 한다 | `ontology_add_node`, `ontology_update_node`, `ontology_set_claim_status`, `ontology_add_edge`, 속성이 바뀐 `ontology_update_edge`, `pack_ingest`, 내용이 있는 `pack_create`, `harness_promotion_apply`, `ontology_query`와 `crabharness promotion-apply`. REST와 `opencrab` 명령은 쓰지 않는다 |
 | `api_meter` 감사 행 | `api` 등급의 REST 호출이 언제 있었는가 | 등급이 `api`인 서버에서 성공한 요청. 저장되지 않은 쓰기와 `GET /api/nodes`, `GET /api/edges`, `GET /api/status`는 남기지 않는다. `/api/usage`의 수는 이 행을 세지 않고, `recent_activity`에는 이 행도 나온다 |
 
 - 한 값으로 다른 값을 검산하지 않는다. 같은 일을 다르게 센다. 지우고 다시 쓴 노드는 `/api/usage`에서 하나이고

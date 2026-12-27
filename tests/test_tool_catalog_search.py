@@ -50,6 +50,7 @@ _PACK_QUERY_EXPECTED = [
     "ontology_record_versions",
     "ontology_set_claim_status",
     "ontology_update_edge",
+    "ontology_update_node",
 ]
 
 

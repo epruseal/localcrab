@@ -647,3 +647,65 @@ class TestSqliteVecNullMetadata:
             assert {**record["metadata"], "pack_id": DST_PACK}
         finally:
             store.close()
+
+
+@pytest.mark.parametrize("ann", ["", "binary"])
+def test_sqlite_insert_checks_final_json(tmp_path, ann):
+    """두 표 모두 최종 직렬화에서 중복 키를 거부한다."""
+    store = build_vector_store("sqlite-vec", tmp_path, ann=ann)
+    try:
+        with pytest.raises(ValueError, match="duplicate"):
+            store._insert_params("bad", "sample", {1: "a", "1": "b"}, [0.1] * 32)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("raw", [None, [], [1], "broken"])
+def test_pg_vector_decode_marks_every_read(raw, caplog):
+    """드라이버가 객체 이외의 값을 주면 모든 읽기가 같은 표식을 단다."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from opencrab.stores.pg_vector_store import PgVectorStore
+
+    row = SimpleNamespace(node_id="bad", metadata=raw, document="sample", distance=0.1, embedding="[1,0]")
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = [row]
+    conn.execute.return_value.fetchone.return_value = row
+    store = PgVectorStore.__new__(PgVectorStore)
+    store._available = True
+    store._ef_search = 10
+    store._table = "sample"
+    store._pg_connection = lambda: nullcontext(conn)
+    store._embed = Mock(wraps=MockEF(2))
+    warning = "cannot read vector metadata: code=vector_metadata_corrupt rows="
+    for hit in (store._hit(row), store.query("sample")[0], store.get_by_id("bad"),
+                store.distances_of([1, 0], ["bad"], ["P0"])[0], store.export_pack_vectors("P0")[0]):
+        assert hit["metadata"] == {}
+        assert hit["property_decode_error"] is True
+    assert [msg for msg in caplog.messages if "code=vector_metadata_corrupt" in msg] == [warning + "1"] * 4
+
+    good = SimpleNamespace(node_id="good", metadata={"pack_id": "P0"}, document="sample", distance=0.2)
+    other = SimpleNamespace(node_id="other", metadata=raw, document="sample", distance=0.15)
+    conn.execute.return_value.fetchall.side_effect = [[row, other], [good]]
+    store._embed.reset_mock()
+    caplog.clear()
+    assert [hit["id"] for hit in store.query("sample", 2, {"pack_id": "P0"})] == ["good"]
+    assert [msg for msg in caplog.messages if "code=vector_metadata_corrupt" in msg] == [warning + "2"]
+    store._embed.assert_called_once()
+    sql = str(conn.execute.call_args.args[0])
+    assert "jsonb_typeof(metadata) = 'object'" in sql.split("LIMIT")[0]
+
+    judge = Mock(spaces=[], calls={"exact": 0})
+    judge.scope.table.return_value = store._table
+    judge.scope.present = False
+    judge.scope.pg_snapshot.return_value = nullcontext(conn)
+    judge.general_sql.return_value = "TRUE"
+    store._iterative = False
+    conn.execute.return_value.fetchall.side_effect = [[row], [good]]
+    store._embed.reset_mock()
+    caplog.clear()
+    assert [hit["id"] for hit in store.query("sample", 1, {"pack_id": "P0"}, version=judge)] == ["good"]
+    store._embed.assert_called_once()
+    assert [msg for msg in caplog.messages if "code=vector_metadata_corrupt" in msg] == [warning + "1"]

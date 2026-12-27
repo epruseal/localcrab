@@ -198,12 +198,11 @@ def _null_properties(pg):
     pg.q("UPDATE graph_nodes SET properties = 'null'::jsonb WHERE node_id = 'n6'")
 
 
-# JSONB `null`은 빈 속성으로 읽힌다. 손상(`props_unreadable`)이 아니라 소유 팩이 없는 행이다.
 _PROTECTED = {
     "anchor": (_anchor, "anchor"),
     "owner": (_owner_changed, "owner_conflict"),
     "edge": (_unreadable_edge, "owner_unreadable"),
-    "null": (_null_properties, "owner_conflict"),
+    "null": (_null_properties, "props_unreadable"),
 }
 
 
@@ -327,3 +326,18 @@ def test_unverified_backend_shows_up_as_deferred(pg):
         pg.vec._available = True
     assert _counts(res) == (0, 0, 0, 0, 1, 0, 2), res
     assert "c6" in pg.sources() and pg.owned("n6")[0] is True
+
+
+def test_jsonb_null_marks_stored_objects(pg):
+    """PG가 None으로 읽은 행을 손상으로 처리한다."""
+    from opencrab.common.graph_identity import GraphPropertyCorruptionError
+
+    pg.docs.log_event("sample", "c1", {})
+    pg.q("UPDATE graph_nodes SET properties = 'null'::jsonb WHERE node_id = 'n1'")
+    pg.q("UPDATE doc_sources SET metadata = 'null'::jsonb WHERE source_id = 'c1'")
+    pg.q("UPDATE audit_log SET details = 'null'::jsonb WHERE event_type = 'sample'")
+    with pytest.raises(GraphPropertyCorruptionError):
+        pg.graph.get_node("Document", "n1")
+    assert pg.graph.find_by_relations("n1", ["cites"]) == []
+    assert pg.docs.get_source("c1")["property_decode_error"] is True
+    assert pg.docs.get_audit_log(event_type="sample")[0]["property_decode_error"] is True

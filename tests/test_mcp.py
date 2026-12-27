@@ -33,16 +33,17 @@ class TestToolDispatch:
     def test_tools_list_not_empty(self):
         from opencrab.mcp.tools import TOOLS
 
-        # #1179에서 엣지 속성 변경 도구를 추가했다.
+        # #1200에서 노드 속성 변경 도구를 추가했다.
         # 비노출(주석처리): query_bm25, rebac, workflow×2, approval, billing×2,
         #   identity×5, canonicalize×2, promotion×4, ontology_extract, ontology_ingest
-        assert len(TOOLS) == 25
+        assert len(TOOLS) == 26
         names = [t["name"] for t in TOOLS]
         # Core exposed
         assert "ontology_manifest" in names
         assert "ontology_add_node" in names
         assert "ontology_add_edge" in names
         assert "ontology_update_edge" in names
+        assert "ontology_update_node" in names
         assert "ontology_query" in names
         assert "ontology_impact" in names
         assert "ontology_lever_simulate" in names
@@ -1039,7 +1040,7 @@ class TestMCPServer:
         assert response["id"] == 2
         assert "tools" in response["result"]
         tools = response["result"]["tools"]
-        assert len(tools) == 25
+        assert len(tools) == 26
         range_tool = next(t for t in tools if t["name"] == "ontology_get_source_range")
         assert range_tool["inputSchema"]["required"] == [
             "source_locator", "offset_bytes", "length_bytes",
