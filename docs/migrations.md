@@ -1273,6 +1273,8 @@ PostgreSQL은 사본의 `doc_nodes.properties`를 JSONB 객체로 읽어 같은 
    포크도 해당 팩에서 따로 쓴다. 같은 팩의 원문과 id를 공유하면 벡터는 원문 것으로 남는다([24절](#24-원문과-노드가-같은-id를-쓰는-벡터)).
 3. 파일의 속성을 그대로 보내면 적재기가 더한 `label`이나 JSON 글로 바꾼 객체 때문에 충돌할 수 있다.
    파일이 원본이면 `load_nodes`로 전량 적재해도 된다. 증분 적재(`incremental`)는 같은 행을 건너뛰므로 쓰지 않는다.
+   속성에 `created_by`, `user_id`, `tenant_id`, `subject_id`가 있는 노드는 두 도구가 거부한다. 원본 파일로 전량 적재한다.
+   원본 파일이 없는 포크는 [노드 색인을 다시 만들면](issue-541-db-bm25.md) 낱말 검색이 찾는다. 벡터는 옛 글로 남는다.
 4. `stores.docs`와 노드 소유의 `stores.vector`가 `ok`로 시작하는지 본다. `pack_ingest`는 `status`가 `ok`이고
    `node_errors`가 비었는지 본다. 벡터의 `document`와 검색을 확인한다. SQLite는 위 검사에서 `pending`이 0이고 `ok`가 참이어야 한다.
 
