@@ -223,6 +223,9 @@ class QueryResult:
     # #663: the score of the rerank server for this question and this text. Servers use different ranges.
     # None, and no key in to_dict(), when no model read the result.
     relevance: float | None = None
+    # #1323: the result that this one is folded into shows this ``text``, so an answer does not give it
+    # again. The object keeps it, because the article check (#664) reads it.
+    text_repeated: bool = field(default=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -234,6 +237,8 @@ class QueryResult:
             "graph_context": self.graph_context,
             "raw_score": self.raw_score,
         }
+        if self.text_repeated:
+            del out["text"]
         if self.version is not None:
             out["version"] = self.version
         if self.arrivals is not None:
@@ -255,6 +260,10 @@ class QueryResult:
             block["members"] = [member.to_cap_item() for member in self.folded_members]
             metadata[_FOLD_METADATA_KEY] = block
             item["metadata"] = metadata
+        if self.row_document_id:
+            item[ROW_DOCUMENT_ID] = self.row_document_id
+        if self.text_repeated:
+            return item  # The rest tells about the text.
         if self.provenance is not None:
             item[_PRIVATE_PROVENANCE] = dict(self.provenance)
         if self.provenance_invalidated:
@@ -265,9 +274,23 @@ class QueryResult:
             item[_PRIVATE_SOURCE_CHARS] = self.source_chars
         if self.node_has_rest:
             item[_PRIVATE_NODE_HAS_REST] = True
-        if self.row_document_id:
-            item[ROW_DOCUMENT_ID] = self.row_document_id
         return item
+
+
+def _repeats(member: QueryResult, home: QueryResult) -> bool:
+    """Tell if the answer shows the text of ``member`` in ``home``, the result that it is folded into (#1323).
+
+    The lines must be whole, because "pressure: 10" is a part of "pressure: 100" and says another thing.
+    When the answer cuts the text of ``member``, ``home`` must tell where the rest is. A text that a merge
+    cut has a rest that nobody can compare here, and a node that could not be read has an empty text.
+    """
+    if not member.text or not home.text or member.source_chars is not None:
+        return False
+    at = f"\n{home.text}\n".find(f"\n{member.text}\n")
+    if at < 0 or at + min(len(member.text), QUERY_FIELD_CHAR_LIMIT) > QUERY_FIELD_CHAR_LIMIT:
+        return False
+    readable = home.node_has_rest or (home.provenance is not None and not home.provenance_invalidated and not home.text_transformed)
+    return readable or len(member.text) <= QUERY_FIELD_CHAR_LIMIT
 
 
 @dataclass
@@ -2132,13 +2155,7 @@ class HybridQuery:
                 {"node_id": other["node_id"], "score": min(score, other.get("rerank_score") or other.get("score", 0.0))}
                 for other in item.get(_FOLDED_VERSIONS) or []
             ]
-            if members or versions:
-                metadata[_FOLD_METADATA_KEY] = {
-                    "count": len(members) + len(versions),
-                    "members": [member.to_dict() for member in member_results],
-                    **({"versions": versions} if versions else {}),
-                }
-            return QueryResult(
+            result = QueryResult(
                 source=item.get("source", "hybrid"),
                 node_id=node_id,
                 score=score,
@@ -2164,6 +2181,15 @@ class HybridQuery:
                 arrivals=arrivals_by_node.get(item.get("node_id")) if arrivals_by_node else None,
                 relevance=item.get(_RELEVANCE),
             )
+            if members or versions:
+                for member in member_results:
+                    member.text_repeated = _repeats(member, result)
+                metadata[_FOLD_METADATA_KEY] = {
+                    "count": len(members) + len(versions),
+                    "members": [member.to_dict() for member in member_results],
+                    **({"versions": versions} if versions else {}),
+                }
+            return result
 
         # Convert back to QueryResult
         with span("result_convert"):
@@ -2328,17 +2354,19 @@ class HybridQuery:
     ) -> None:
         """Give a result that no source row found the body that the answer shows for it as the fold key (#1301).
 
-        That is the source row of the node (``_with_own_source``), or else the ``text`` of the node. A
-        node without both gets no key: two nodes with the same title can be different things, and the
-        index text does not tell ``a-1`` from ``a_1``. The rows are read in one statement, and so are
-        the nodes that came without properties.
+        That is the source row of the node (``_with_own_source``), or else the ``text`` of the node, or
+        else all the properties that it shows (``result_text.fold_key``, #1325). A node with only a title
+        gets no key: two nodes with the same title can be different things, and the index text does not
+        tell ``a-1`` from ``a_1``. Neither does a session record without a text. Its place shows the text of
+        the session (#1217), and two sessions with one title have different texts. The rows are read in one statement, and so are the nodes that came
+        without properties.
         """
         alone = {
             node_id: (item, parts) for item in items
             if not item.get(_FOLD_BODIES) and (parts := parts_by_node.get(node_id := item.get("node_id"))) is not None
         }
         revisions = {node_id for node_id in alone if is_revision(node_id)} if version is not None and version.present else set()
-        bodies: dict[str, Any] = {}
+        bodies: dict[str, str | None] = {}
         nodes = {node_id: parts.props for node_id, (_, parts) in alone.items() if parts.props is not None}
         try:
             if (unread := [node_id for node_id in alone if node_id not in nodes]) and self._graph.available:
@@ -2351,11 +2379,15 @@ class HybridQuery:
                 own = _with_own_source(
                     node_id, replace(parts, space=spaces_of[node_id]), {"pack_id": scope_pack_id(item)}, dict, source_rows,
                     proof_packs, spaces=None if revision else spaces, revision=revision)
-                bodies[node_id] = own.bodies[0][0] if own.bodies else node.get("text")
+                text = own.bodies[0][0] if own.bodies else node.get("text")
+                if isinstance(text, str) and text.strip():
+                    bodies[node_id] = text
+                elif (parts.node_type or node.get("node_type")) != "LogEntry":
+                    bodies[node_id] = _result_text.fold_key(node_id, node)
         except Exception as exc:
             logger.debug("Read for the fold failed: %s", type(exc).__name__)
         for node_id, body in bodies.items():
-            if isinstance(body, str) and body.strip():
+            if body:
                 alone[node_id][0][_FOLD_BODIES] = frozenset((body,))
 
     def _tag_sessions(self, items: list[dict[str, Any]]) -> None:

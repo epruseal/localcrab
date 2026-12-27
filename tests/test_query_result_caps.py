@@ -1010,9 +1010,12 @@ class TestRealStores:
         rep = next(r for r in response["results"] if "folded_duplicates" in r["metadata"])
         members = rep["metadata"]["folded_duplicates"]["members"]
         assert rep["metadata"]["folded_duplicates"]["count"] == len(members) == 2
+        # #1323: the result shows this text and tells where the rest is.
+        assert rep["text"] == body[:LIMIT]
+        assert rep["truncation"]["fields"][0]["original_chars"] == len(body)
+        assert _read_source(stack, rep["truncation"]["source_locator"]) == body
         for member in members:
-            assert member["text"] == body[:LIMIT]
-            assert member["truncation"]["fields"][0]["original_chars"] == len(body)
+            assert "text" not in member and "truncation" not in member
             assert member["canonical"]["resolved"] is True
         _assert_bounded(response)
 

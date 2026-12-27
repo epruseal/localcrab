@@ -184,7 +184,7 @@ def test_the_next_page_repeats_and_skips_nothing(env, monkeypatch):  # noqa: F81
 
 
 def test_a_version_with_the_same_text_is_a_member(env):  # noqa: F811
-    """접은 까닭을 가른다. 같은 본문은 전처럼 ``members``에 전체 결과로 남는다."""
+    """접은 까닭을 가른다. 같은 본문은 ``members``에 결과로 남는다. 되풀이되는 글만 없다(#1323)."""
     _node(env, "s1", {"text": "zz-near turn"}, "evidence", "TextUnit")
     _node(env, "s1#text", {"text": "zz-near turn and more", "source_id": "s1"}, "evidence", "TextUnit")
     ids = {"s1", "s1#text", "copy"}
@@ -195,7 +195,7 @@ def test_a_version_with_the_same_text_is_a_member(env):  # noqa: F811
     [copy] = _cells(results, {"copy", "copy-2"})
     assert len(_folded(session)["versions"]) == 1 and _folded(session)["members"] == []
     assert len(_folded(copy)["members"]) == 1 and "versions" not in _folded(copy)
-    assert _folded(copy)["members"][0]["text"] == "zz-near turn body"
+    assert copy["text"] == "zz-near turn body" and "text" not in _folded(copy)["members"][0]
 
 
 def _item(key, body=None, session=None, **metadata):

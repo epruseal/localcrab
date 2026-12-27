@@ -224,8 +224,11 @@ def test_member_keeps_every_field_it_had_unfolded(rerank):
     block = rep.metadata["folded_duplicates"]
     assert block["count"] == 1 == rep.folded_count
     by_id = {r.node_id: r.to_dict() for r in unfolded}
-    assert block["members"] == [by_id[m["node_id"]] for m in block["members"]]
     member = block["members"][0]
+    whole = by_id[member["node_id"]]
+    if not rerank:  # Both show "S" only, so the member does not repeat it (#1323).
+        assert whole.pop("text") == "S" == rep.text == rep.folded_members[0].text
+    assert member == whole
     assert member["metadata"]["doc"] == "BLUE"
     if rerank:
         # The text of the node follows the vector body (#1068).

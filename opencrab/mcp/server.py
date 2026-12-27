@@ -55,6 +55,9 @@ INSTRUCTIONS = (
     "OpenCrab exposes the MetaOntology OS grammar. "
     "Use ontology_manifest to explore the full grammar, "
     "then add nodes/edges and query the ontology. "
+    "Packs can hold texts in more than one language, and a question finds the texts "
+    "in its own language best. When the answer can be in another language, "
+    "ask again in that language. "
     "The tool descriptions are short. For the full contract of a tool, call "
     "tool_search with query=<tool name>, include_schema=true and limit=1."
 )

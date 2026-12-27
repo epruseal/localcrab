@@ -40,7 +40,9 @@ enough, get the full contract of one tool with
   graph + vector + BM25 search. Prefer it over listing tools
   (`ontology_list_nodes`/`ontology_list_edges`) when the question is "what's
   relevant to X" rather than "give me everything of type Y". Use
-  `ontology_get_node` when the exact node id is already known.
+  `ontology_get_node` when the exact node id is already known. A question
+  finds the texts in its own language best. When the answer can be in a text
+  of another language, ask again in that language.
 - **Add knowledge**: use `ontology_add_node` and `ontology_add_edge` to load
   new nodes and edges. Both validate against the grammar from
   `ontology_manifest`, so confirm the intended node/edge types against it

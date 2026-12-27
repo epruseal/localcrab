@@ -129,7 +129,7 @@ def test_an_identifier_that_one_search_finds_often_changes_nothing(make, monkeyp
 @pytest.mark.parametrize("memory", [False, True])
 @pytest.mark.parametrize("asked", ["KT4417인데", "KT4417이면", "KT4417고장", "KT4417이", "KT4417 인데"])
 def test_the_source_search_counts_an_identifier_joined_to_any_hangul(make, monkeypatch, asked, memory):
-    """원문 검색은 조사가 아닌 말이 붙은 이름을 찾지 못한다. 노드 검색은 찾으므로 원문에서 흔한지도 알아야 한다."""
+    """조사가 아닌 말이 붙은 이름도 원문에서 흔하면 노드 쪽의 글을 올리지 않는다."""
     many = {f"many{i}": f"KT4417 점검 일지 {i}" for i in range(11)}
     hq = make({**NEAR, "few": RIGHT}, {**NEAR, **many}, memory=memory)
     ask = lambda: _ask(hq, f"{asked} {QUESTION.replace('KT4417', '')}")  # noqa: E731

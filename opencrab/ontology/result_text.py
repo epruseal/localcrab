@@ -32,6 +32,9 @@ _NODE_VECTOR_KEYS = frozenset({"pack_id", "source", "node_id", "space"})
 # A long value that is part of a text above it is not shown again. A shorter one can
 # be in that text by chance, so only an equal text hides it.
 _REPEAT_MIN_CHARS = 40
+# The properties with the body of a node that has no ``text`` (#1325), and the ones that only name a place.
+_BODY_FIELDS = frozenset({"statement", "description", "summary", "content"})
+_PLACE_FIELDS = frozenset({"source", "heading_path"})
 # A fingerprint, with or without a name such as ``sha256:`` in front (#1116).
 _DIGEST = re.compile(r"(?:[\w-]+:)?[0-9a-fA-F]{32,}")
 # A calendar day, alone or with a time after it (#1295). A year or eight digits can be another number.
@@ -162,6 +165,11 @@ def _value_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
+def _is_node_id(text: str, node_id: str) -> bool:
+    """The pack loader gives a node without a name its id as the name, and a fork keeps that value."""
+    return text == node_id or node_id.startswith(text + REMAP_SEP)
+
+
 def _node_pieces(
     node_id: str, props: dict[str, Any], metadata: dict[str, Any], bodies: list[str], canonical: bool
 ) -> list[str]:
@@ -177,9 +185,7 @@ def _node_pieces(
 
     for name in _TEXT_FIELDS:
         text = _value_text(props[name]) if isinstance(props.get(name), str) else ""
-        # The pack loader gives a node without a name its id as the name, and a fork
-        # keeps that value.
-        if text == node_id or node_id.startswith(text + REMAP_SEP) or _is_digest(text):
+        if _is_node_id(text, node_id) or _is_digest(text):
             continue
         if text and text not in seen and not repeats(text):
             pieces = [p for p in pieces if len(p) < _REPEAT_MIN_CHARS or p not in text] + [text]
@@ -209,6 +215,27 @@ def _node_pieces(
         return pieces + lines([name for name in listed if says_something(name)])
     # Such a result would have no text at all.
     return lines([name for name in others if says_something(name)]) or lines(others)
+
+
+def fold_key(node_id: str, props: Mapping[str, Any]) -> str | None:
+    """What a result shows of a node without a source body, or None when that does not identify it (#1325).
+
+    It has each property with its name. The shown text is no key: it leaves out a value that is a part of
+    another one, and the order of the properties decides which. The dates and the lines that the metadata of
+    a result can hold are here, so the leg that found the node changes nothing. Two nodes with one name and
+    some short values can be different things: a body property or a long text must be there.
+    """
+    shown = {
+        name: text for name, value in provenance.text_properties(props).items()
+        if name not in _STRUCTURE_KEYS and name != "document_id" and value is not None and not _is_digest(value)
+        and (text := _value_text(value)) and not (name in _TEXT_FIELDS and _is_node_id(text, node_id))
+    }
+    if not any(
+        name in _BODY_FIELDS or (name not in _PLACE_FIELDS and len(text) >= _REPEAT_MIN_CHARS and len(text.split()) > 1)
+        for name, text in shown.items() if isinstance(props[name], str)
+    ):
+        return None
+    return json.dumps(shown, ensure_ascii=False, sort_keys=True)
 
 
 def origin(

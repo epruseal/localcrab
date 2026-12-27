@@ -19,6 +19,7 @@ from opencrab.mcp import protocol
 from opencrab.mcp import server as server_module
 from opencrab.mcp import tools as tools_pkg
 from opencrab.mcp.server import INSTRUCTIONS, MCPServer
+from opencrab.mcp.tools._registry import _REGISTRY
 
 _DOC = Path(__file__).resolve().parent.parent / "docs" / "mcp-protocol-compat.md"
 _HEADING = "## 사용자가 정해지기 전에 답하는 요청 (#169)"
@@ -99,6 +100,13 @@ def test_the_instructions_name_only_the_two_tools_of_the_first_step():
     """The text is a constant for every caller, so it must not grow into a list of the tools."""
     named = {name for name in tools_pkg.TOOL_SCHEMAS if name in INSTRUCTIONS}
     assert named == {"ontology_manifest", "tool_search"}
+
+
+def test_the_caller_reads_that_it_can_ask_in_another_language():
+    """#1324. ``tools/list`` has no room for it. ``tool_search`` gives the details."""
+    query = _REGISTRY["ontology_query"]
+    assert all("ask again in that language" in text for text in (INSTRUCTIONS, query.details))
+    assert "language" not in query.schema["description"]
 
 
 @pytest.mark.parametrize("modern", [False, True], ids=["legacy", "modern"])

@@ -380,8 +380,19 @@ def has_word_list(conn: sqlite3.Connection) -> bool:
 
 
 def phrases(query: str) -> list[Word]:
-    """Return the words of ``query``, in query order. A form of a word cannot hold a quote or an operator."""
-    return question_words(query or "")
+    """Return the words of ``query``, in query order. A form of a word cannot hold a quote or an operator.
+
+    Then come the sure names that are no word of their own (#1335). In "KT4417인데" the end is no particle, so
+    the word has no reading that a document has. The word stays, because "MP3플레이어" can be the written name.
+    """
+    words = question_words(query or "")
+    own = {name.lower() for word in words if (name := _own_name(word))}
+    return words + [Word(name, (name,)) for name in sorted(sure_names(query or "") - own)]
+
+
+def _own_name(word: Word) -> str | None:
+    """The identifier that ``word`` is, alone or with a particle."""
+    return next(filter(is_name, (word.token, *word.stems)), None)
 
 
 def idf(n_rows: int, n_hits: int) -> float:
@@ -814,7 +825,10 @@ def rank(
     words = phrases(query)
     if not words:
         return _EMPTY
-    names = {word: name.lower() for word in words if (name := next(filter(is_name, (word.token, *word.stems)), None))}
+    names = {word: name.lower() for word in words if (name := _own_name(word))}
+    # Only these can be absent (#1302). A row or a node can hold an added name (#1335) in a form that no search
+    # counts for it: "MP3" in "MP3플레이어".
+    asked = frozenset(names[word] for word in question_words(query) if word in names)
     # The first read pins the snapshot; the cache opens only after it (#667 rule).
     n_whole, tokens_whole = _whole_totals(conn, committed=committed)
     cache = open_cache() if open_cache is not None and committed else None
@@ -829,14 +843,14 @@ def rank(
             cache.put(("rows", scope.key), in_scope)
     n_scope = len(in_scope.rowids)
     if n_whole <= 0 or tokens_whole <= 0 or n_scope <= 0 or in_scope.tokens <= 0:
-        return replace(_EMPTY, absent_names=frozenset(names.values()))
+        return replace(_EMPTY, absent_names=asked)
 
     avgdl_whole = float(tokens_whole) / float(n_whole)
     forms = _Forms(conn, in_scope, n_whole, avgdl_whole, cache)
     rows_of = {word: forms.word_rows(word) for word in dict.fromkeys(words)}
     grouped = [rows_of[word] for word in words]
     # A common word has only the rows of its written form, so the number of rows tells about the name (#1302).
-    absent = frozenset(names.values()) - {name for word, name in names.items() if rows_of[word][2]}
+    absent = asked - {name for word, name in names.items() if rows_of[word][2]}
     candidates = np.unique(np.concatenate([where for where, _counts, _n in grouped]))
     if scope.exclude_revisions:
         # #842: the version scope has no version (prefix test only). The row map flags
@@ -855,8 +869,6 @@ def rank(
     # A common word has only the rows of its written form in ``where``. Its number tells that it is common.
     n_holders = {name: max(len(holders[name]), *(n for _where, n in found)) for name, found in said.items()}
     sure = sure_names(query)
-    # The name in "KT4417인데" is no word of this search, but the node search finds it. So this counts it too.
-    n_holders |= {name: forms.word_rows(Word(name, (name,)))[2] for name in sure - n_holders.keys()}
     common = frozenset(name for name in sure if n_holders[name] > RARE_NAME_DOCS)
     if not len(candidates):
         return replace(_EMPTY, absent_names=absent, common_names=common)

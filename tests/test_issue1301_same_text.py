@@ -264,7 +264,8 @@ def test_the_same_text_of_two_packs_takes_one_place(dep, packs, rerank):
     found = _group(results, *ids)
     members = found["metadata"]["folded_duplicates"]["members"]
     assert {each["node_id"]: each["metadata"]["pack_id"] for each in (found, *members)} == ids
-    assert all(each["text"].startswith(SAME) and each["score"] <= found["score"] for each in members)
+    assert found["text"].startswith(SAME)
+    assert all(each.get("text", SAME).startswith(SAME) and each["score"] <= found["score"] for each in members)
     assert {r["node_id"] for r in results} == {found["node_id"], *others}
     if rerank:  # 접어서 빈 자리는 다음 결과가 채운다. 재정렬이 없으면 갈래마다 limit개만 찾는다.
         assert len(_ask(dep, pack_ids=packs, use_rerank=rerank, limit=3)) == 3

@@ -147,6 +147,9 @@ logger = logging.getLogger(__name__)
     },
     details=(
         "Hybrid vector + BM25 + graph search with RRF reranking. "
+        "A question finds the texts in its own language best, and no warning tells about the "
+        "others. When the answer can be in a text of another language, ask again in that "
+        "language. (#1324) "
         "The text of a node result is its body properties, then its other properties as "
         "name: value lines. Stored source text comes first and is not changed. (#1068) "
         "The dates and times that the node tells about itself are in the metadata of the "
@@ -186,6 +189,8 @@ logger = logging.getLogger(__name__)
         "query. null means that no edge to another result was found. It does not mean that the "
         "node has no relations: read them with ontology_list_edges. A version result (vrev:) "
         "takes no part in this. (#1151) "
+        "Results with one body take one place, and metadata.folded_duplicates.members has the "
+        "others. A member without a text key has a text that is in the text of the result. (#1323) "
         "A session record without a text (LogEntry) gives its place to the stored text of the "
         "session. node_id is then the text node, the score is the one of the record, and the "
         "record is in metadata.folded_duplicates.versions. graph_context can still name the "
