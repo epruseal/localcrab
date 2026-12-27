@@ -332,6 +332,16 @@ class QueryOutcome:
     warnings: list[str] = field(default_factory=list)
     # #1205: the pack that ``prefer_pack`` chose, as ``{"pack_id", "score"}``, or nothing.
     selected_packs: list[dict[str, Any]] = field(default_factory=list)
+    # #1372: the ids whose node or source row could not be read, and the ones that another line tells already.
+    _unread: set[str] = field(default_factory=set, init=False, repr=False)
+    _told: set[str] = field(default_factory=set, repr=False)
+
+    def tell_unread(self, ids: Collection[str]) -> None:
+        """Tell in one line of ``warnings`` how many ids could not be read. An entry can add its own reads."""
+        old = _leg_failure.rows_unread(len(self._unread))
+        self._unread |= set(ids) - self._told
+        if self._unread:
+            self.warnings[:] = [*(line for line in self.warnings if line != old), _leg_failure.rows_unread(len(self._unread))]
 
     def __iter__(self):
         return iter(self.results)
@@ -625,7 +635,8 @@ class _SourceRows:
     Each caller asks with the same packs.
     """
 
-    def __init__(self, doc_store: Any) -> None:
+    def __init__(self, doc_store: Any, unread: set[str] | None = None) -> None:
+        self._unread = set() if unread is None else unread  # Gets the ids whose read failed (#1372).
         self._read = getattr(doc_store, "get_source_scoped_exact", None)
         self._read_many = getattr(doc_store, "get_sources_scoped_exact", None)
         self._rows: dict[str, Any] = {}
@@ -641,7 +652,11 @@ class _SourceRows:
         if source_id not in self._rows:
             self._rows[source_id] = None
             if callable(self._read):
-                self._rows[source_id] = self._read(source_id, pack_ids)
+                try:
+                    self._rows[source_id] = self._read(source_id, pack_ids)
+                except Exception:
+                    self._unread.add(source_id)
+                    raise
         return self._rows[source_id]
 
 
@@ -1883,7 +1898,17 @@ class HybridQuery:
         another record line raises ``VersionEpochMismatchError`` for the whole call.
         """
         question = join_jamo(question)
-        source_rows = _SourceRows(self._doc_store)
+        unread: set[str] = set()
+        source_rows = _SourceRows(self._doc_store, unread)
+
+        def read_node(node_id: str, packs: list[str]) -> dict[str, Any] | None:
+            try:
+                return self._read_node(node_id, packs)
+            except Exception as exc:
+                logger.debug("Node read for a result failed: %s", type(exc).__name__)
+                unread.add(node_id)
+                return None
+
         targets = _SourceTargets(self._graph, self._doc_store, pack_ids, full_scope)
         # A locator is private proof of a source row inside the caller's full
         # readable scope AND the searched packs. An absent full scope leaves
@@ -1891,7 +1916,8 @@ class HybridQuery:
         proof_packs = PackScope(set(pack_ids) & (full_scope if full_scope is not None else set(pack_ids)))
         joins = prefer_pack and limit >= 1 and len(set(pack_ids)) > 1
         search = functools.partial(
-            self._search, question, source_rows=source_rows, targets=targets, proof_packs=proof_packs, spaces=spaces,
+            self._search, question, source_rows=source_rows, targets=targets, read_node=read_node,
+            proof_packs=proof_packs, spaces=spaces,
             limit=max(limit, _VOTERS) if joins else limit,
             graph_depth=graph_depth, use_bm25=use_bm25, use_rerank=use_rerank, use_fts=use_fts, version=version,
             rare_tops_only=joins,
@@ -1927,7 +1953,7 @@ class HybridQuery:
             canonical_ids=canonical_ids, source_rows=source_rows, proof_packs=proof_packs,
             # Two steps can need the same node, and so can the answer after a failed model. Each node is read once.
             read_shown=functools.cache(
-                lambda key: targets.nodes[key] if key in targets.nodes else self._read_node(key, pack_ids)
+                lambda key: targets.nodes[key] if key in targets.nodes else read_node(key, pack_ids)
             ),
         )
         outcome = None
@@ -1944,6 +1970,7 @@ class HybridQuery:
         if outcome is None:
             outcome = show(found)
         outcome.selected_packs = [chosen] if chosen is not None else []
+        outcome.tell_unread(unread)
         return outcome
 
     def _search(
@@ -1953,6 +1980,7 @@ class HybridQuery:
         *,
         source_rows: _SourceRows,
         targets: _SourceTargets,
+        read_node: Callable[[str, list[str]], dict[str, Any] | None],
         proof_packs: PackScope,
         spaces: list[str] | None,
         limit: int,
@@ -2188,7 +2216,7 @@ class HybridQuery:
         # --- Stage 5: Fold identical stored bodies (#482) and versions of a session (#1152) ---
         # Contract: docs/ARCHITECTURE.md, "질의 결과의 동일 본문 접기".
         self._tag_shown_bodies(merged, parts_by_node, pack_ids, source_rows, proof_packs, spaces, version)
-        self._tag_sessions(merged)
+        self._tag_sessions(merged, read_node)
         merged = _fold_identical_bodies(merged)
 
         # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
@@ -2396,7 +2424,9 @@ class HybridQuery:
         with span("result_convert"):
             results = [to_result(item) for item in merged]
         self._add_relations(results, pack_ids, spaces, read_shown, warnings)
-        if unread and self._graph.available:  # A closed store has its own line already.
+        if not self._graph.available:  # A closed store has its own line already.
+            unread = set()
+        if unread:
             warnings.append(_leg_failure.revisions_unread(len(unread)))
         # The best of all that the model read, so a small ``limit`` changes nothing.
         if self._min_relevance is not None and relevance and max(relevance) < self._min_relevance:
@@ -2418,7 +2448,7 @@ class HybridQuery:
             if absent:
                 named, more = ", ".join(absent[:_REFERENCES_NAMED]), len(absent) - _REFERENCES_NAMED
                 warnings.append(_REFERENCE_MISSING.format(f"{named} and {more} more" if more > 0 else named))
-        return QueryOutcome(results=results, warnings=warnings)
+        return QueryOutcome(results=results, warnings=warnings, _told=unread)
 
     @observed("query.model")
     def _ranked_by_model(
@@ -2645,7 +2675,9 @@ class HybridQuery:
             if body:
                 alone[node_id][0][_FOLD_BODIES] = frozenset((body,))
 
-    def _tag_sessions(self, items: list[dict[str, Any]]) -> None:
+    def _tag_sessions(
+        self, items: list[dict[str, Any]], read_node: Callable[[str, list[str]], dict[str, Any] | None],
+    ) -> None:
         """Mark the results that hold versions of one session's text (#1152).
 
         ``pack_ingest`` stores a later text of ``<id>`` under an id of ``derive_text_id``
@@ -2660,7 +2692,7 @@ class HybridQuery:
         claims = Counter((pack_id, key) for _, node_id, pack_id, source in named for key in (node_id, source) if key)
 
         def evidence_type(node_id: str, pack_id: str) -> tuple[str | None, dict[str, Any]]:
-            node = self._read_node(node_id, [pack_id]) or {}
+            node = read_node(node_id, [pack_id]) or {}
             return node.get("node_type") if node.get("space") == "evidence" else None, node
 
         versions: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -2801,14 +2833,10 @@ class HybridQuery:
         return out
 
     def _read_node(self, node_id: str, pack_ids: list[str]) -> dict[str, Any] | None:
-        """The stored properties of a node in ``pack_ids``, or None when no node can be read (#1068)."""
+        """The stored properties of a node in ``pack_ids``, or None when there is no such node (#1068)."""
         if not self._graph.available:
             return None
-        try:
-            props = self._graph.get_node_by_id_scoped(node_id, pack_ids)
-        except Exception as exc:
-            logger.debug("Node read for a result text failed: %s", type(exc).__name__)
-            return None
+        props = self._graph.get_node_by_id_scoped(node_id, pack_ids)
         return props if isinstance(props, dict) and not props.get("property_decode_error") else None
 
     def _bm25_probe_fingerprint(self) -> tuple[int, str] | None:

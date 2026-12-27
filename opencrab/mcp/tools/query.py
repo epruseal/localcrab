@@ -249,7 +249,7 @@ logger = logging.getLogger(__name__)
         "include_unpackaged": (
             "IGNORED (#147). Reads are always scoped to the packs you can read, and data belonging to no pack is outside every scope. Passing true returns a warning, not unpackaged rows."
         ),
-        "include_canonical_ids": "Resolve each result against the graph (exact lookup) and attach canonical pack_id/node_id/node_type/space/document_id, plus canonical source/relation/target for graph edges. Unresolvable ids are reported as unresolved, never substituted.",
+        "include_canonical_ids": "Resolve each result against the graph (exact lookup) and attach canonical pack_id/node_id/node_type/space/document_id, plus canonical source/relation/target for graph edges. Unresolvable ids are reported as unresolved, never substituted. The reason lookup_failed means that the read failed: the node can exist. A warnings line tells how many ids could not be read. (#1372)",
     },
     order=3,
     # #150: WRITE, not READ, despite the read-shaped name and writes=False
@@ -470,9 +470,12 @@ def ontology_query(
                     if result.folded_count
                     for member in result_dict["metadata"]["folded_duplicates"]["members"]
                 ]
+                unread: set[str] = set()
                 enrich_canonical(
-                    ctx.get("graph"), result_dicts + members, pack_ids=sorted(scope)
+                    ctx.get("graph"), result_dicts + members, pack_ids=sorted(scope), failed=unread
                 )
+                if unread:
+                    outcome.tell_unread(unread)
         except ReadError:
             raise
         except Exception as exc:

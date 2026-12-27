@@ -11,6 +11,7 @@ Two rules the implementation must never break:
 1. Exact match only. If ``get_node_by_id`` returns nothing, the result is
    marked unresolved. A similar id is never searched for, scored, or
    substituted — a wrong-but-plausible id is worse than a declared miss.
+   A read that failed is no miss: its reason is ``lookup_failed`` (#1372).
 2. Additive only. Existing keys (``node_id``, ``metadata``, ``graph_context``
    and its ``anchor_id``/``relation_type``) are left byte-identical; this
    module only adds ``canonical`` and ``graph_context["edge"]``.
@@ -41,8 +42,11 @@ def _document_id(resolver: _Resolver, props: dict[str, Any], item: dict[str, Any
     metadata = item.get("metadata")
     shown = metadata.get("document_id") if isinstance(metadata, dict) else None
     for candidate in (item.get(ROW_DOCUMENT_ID), props.get("document_id"), shown, props.get("source_id")):
-        if isinstance(candidate, str) and candidate and resolver.props(candidate) is not None:
-            return candidate
+        if isinstance(candidate, str) and candidate:
+            if resolver.props(candidate) is not None:
+                return candidate
+            if candidate in resolver.failed:  # The next one can be another document.
+                return None
     return None
 
 
@@ -62,13 +66,14 @@ class _Resolver:
     Anchors repeat heavily across a result set (graph expansion emits many
     neighbours per anchor), so the cache turns a fan-out of edge-endpoint
     lookups back into one lookup per distinct node_id. ``None`` is cached too
-    — a miss must not be retried.
+    — a miss must not be retried. ``failed`` has the ids whose read failed.
     """
 
     def __init__(self, graph: Any, pack_ids: list[str]) -> None:
         self._graph = graph
         self._pack_ids = pack_ids
         self._cache: dict[str, dict[str, Any] | None] = {}
+        self.failed: set[str] = set()
 
     def props(self, node_id: str) -> dict[str, Any] | None:
         if node_id in self._cache:
@@ -86,6 +91,7 @@ class _Resolver:
             raise
         except Exception as exc:  # noqa: BLE001 — enrichment is best-effort
             logger.debug("canonical lookup failed for %s: %s", node_id, exc)
+            self.failed.add(node_id)
             found = None
         self._cache[node_id] = found
         return found
@@ -110,7 +116,7 @@ def _canonical_for(resolver: _Resolver, item: dict[str, Any]) -> dict[str, Any]:
     if props is None or (pack and props.get("pack_id") and props["pack_id"] != pack):
         return {
             "resolved": False,
-            "reason": "node_not_found",
+            "reason": "lookup_failed" if node_id in resolver.failed else "node_not_found",
             "requested_node_id": node_id,
         }
 
@@ -147,7 +153,7 @@ def _edge_for(resolver: _Resolver, context: dict[str, Any]) -> dict[str, Any]:
     if source is None or target is None:
         return {
             "resolved": False,
-            "reason": "endpoint_not_found",
+            "reason": "endpoint_not_found" if resolver.failed.isdisjoint((from_id, to_id)) else "lookup_failed",
             "source_id": from_id,
             "target_id": to_id,
             "relation": relation,
@@ -166,8 +172,11 @@ def enrich(
     resolve_edges: bool = True,
     *,
     pack_ids: list[str],
+    failed: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Attach canonical ids to ``results`` in place; returns the same list.
+
+    ``failed`` gets the ids whose read failed, for the warning of the query (#1372).
 
     ``results`` are ``QueryResult.to_dict()`` shapes. A store that is missing
     or unavailable is a no-op, not an error: enrichment never degrades the
@@ -197,4 +206,6 @@ def enrich(
         context = item.get("graph_context")
         if resolve_edges and isinstance(context, dict):
             context["edge"] = _edge_for(resolver, context)
+    if failed is not None:
+        failed |= resolver.failed
     return results

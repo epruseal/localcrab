@@ -34,6 +34,11 @@ def revisions_unread(count: int) -> str:
     return f"graph: {count} revision nodes could not be read; their results have no provenance"
 
 
+def rows_unread(count: int) -> str:
+    return (f"lookup: the node or the source row of {count} ids could not be read; "
+            "dates, origins, source locators and canonical ids may be missing")
+
+
 def bm25_failure(warnings: Iterable[str]) -> str | None:
     """Return the line that says that the keyword leg could not search."""
     # The import is here because that module imports query.py, which imports this one.
