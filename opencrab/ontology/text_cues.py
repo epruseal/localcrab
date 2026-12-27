@@ -394,11 +394,10 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     # The article is a word of its own in "제38조제1항" (#1369). In "제38조는" and "제38조의2에서" it is a reading of the word.
     # "별표1" is not added: the index has it as a piece of "별표12" too, so the wrong annexes would get the points.
     for article in (each for each in index_words(text) if " " not in each and (each.startswith("제") or len(each) > 3)):
-        if article in tokens or (article in forms and forms[article].reading):
-            continue
-        if word := next((t for t in tokens if t.startswith(article) and can_follow(article, t[len(article):])), None):
+        words = [t for t in tokens if t.startswith(article) and can_follow(article, t[len(article):])]
+        for word in words:
             add(article, Form(word, JOINED_WEIGHT, True, reading=True))
-        else:
+        if not words:
             tokens.append(article)
     # A word that the question also has on its own is not a form.
     for token in tokens:
