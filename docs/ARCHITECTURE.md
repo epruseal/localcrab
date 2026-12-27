@@ -1362,7 +1362,9 @@ python scripts/reconcile_doc_graph_nodes.py --apply --backup-to /path/to/backup 
 된다. 이 계약은 snapshot 일관성을 제공하지 않는다.
 
 REST의 `keyword_fallback`은 기존처럼 primary 결과가 없을 때 caller의 전체 readable
-scope에서 검색한다. fallback 문자열은 상한을 적용하되 node 식별자(`id`, `node_id`,
+scope에서 검색한다. 그래프를 쓸 수 없거나 대체 조회가 실패하면 HTTP 200으로 답한다.
+`keyword_fallback`은 비고 `warnings`와 `spaces_filter_warnings`에 같은 경고 한 줄이 붙는다.
+fallback 문자열은 상한을 적용하되 node 식별자(`id`, `node_id`,
 `pack_id`, `space`)와 label은 유지한다. fallback만으로 예산을 넘으면 재개 정보 없이
 고정 오류를 반환한다.
 
@@ -1801,6 +1803,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 | `graph: N revision nodes could not be read` | 원문으로만 맞은 개정본 N개의 노드를 읽지 못했다. 결과는 있고 `provenance`가 없다 |
 | `graph: the relations between the results could not be read` | 결과는 모두 있고, 결과끼리의 엣지만 `graph_context`에 없다(#1151) |
 | `graph: the store is not available` | 그래프 저장소를 쓸 수 없다. 이웃이 없고, 노드에서 읽는 글과 `canonical`도 빠진다 |
+| `graph: the wider keyword search failed` | REST 대체 검색이 그래프를 쓰지 못했다. `keyword_fallback`에 나올 적중이 빠졌을 수 있다. |
 
 - **모두 실패하면 오류다.** 실행한 검색(벡터, 키워드, 원문)이 모두 실패하면 결과가 없다고 답하지 않고 `search_failed`
   오류를 낸다. MCP는 `{"error": "search_failed", "detail": ...}`, REST는 503과 같은 내용의 `detail`, CLI는 종료 코드
@@ -1809,7 +1812,7 @@ CLI `--json-output`은 기존 list 형식을 예산 안에서 유지한다. list
 - **실행하지 않은 것은 실패가 아니다.** 호출자가 끈 단계, 범위가 빈 질의, 저장소가 지원하지 않는 원문 검색에는 줄이 없다.
 - **앞세운 팩.** `auto_pack`이 고른 팩에서 다시 찾은 검색(벡터, 키워드, 원문)이 모두 실패하면 모든 팩의 순위로 답하고
   `auto_pack: the search in the preferred pack failed` 줄 하나를 낸다. 둘째 검색에서만 나온 줄은 `in the preferred pack: `으로 시작한다(#1205).
-- 판본의 `epoch_mismatch`는 단계의 실패가 아니다. 질의 전체를 끝낸다. 벡터와 원문 검색, 개정본의 그래프 확장에서 난 메모리
+- 판본의 `epoch_mismatch`는 단계의 실패가 아니다. 질의 전체를 끝낸다. 벡터와 원문 검색, 개정본의 그래프 확장, REST 대체 검색에서 난 메모리
   부족과 재귀 한도 초과도 같다.
 
 한계는 다음과 같다.

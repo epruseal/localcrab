@@ -1044,7 +1044,7 @@ def _http_status(exc: BaseException) -> str | None:
 
 
 def _answer_query(payload: QueryRequest, auth: AuthContext, ctx: ApiContext) -> dict[str, Any]:
-    from opencrab.ontology.leg_failure import SEARCH_FAILED
+    from opencrab.ontology.leg_failure import SEARCH_FAILED, LegFailedError
     from opencrab.services.settled_scope import SCOPE_CHANGED, settle
     from opencrab.versions import search as vsearch
     from opencrab.versions.coords import ReadError
@@ -1093,13 +1093,16 @@ def _answer_query(payload: QueryRequest, auth: AuthContext, ctx: ApiContext) -> 
             # same effective_pack_ids the primary leg already tried would make it
             # search the identical space and always come up empty too. Widening
             # stops at the caller's own read scope, never past it.
-            keyword_fallback = ctx.hybrid.keyword_search(
-                keyword=payload.question,
-                spaces=payload.spaces,
-                limit=payload.limit,
-                pack_ids=sorted(scope),
-                **vkw,
-            )
+            try:
+                keyword_fallback = ctx.hybrid.keyword_search(
+                    keyword=payload.question,
+                    spaces=payload.spaces,
+                    limit=payload.limit,
+                    pack_ids=sorted(scope),
+                    **vkw,
+                )
+            except LegFailedError as exc:
+                outcome.warnings.append(exc.warning)
             if version is not None:
                 # #810 HS1 (design 6.7): a revision node of the fallback gets its version block.
                 blocks = version.blocks(

@@ -3229,18 +3229,24 @@ class HybridQuery:
         limit:
             Max results.
         """
-        if not self._graph.available:
-            return []
         if not pack_ids:
             return []
+        if not self._graph.available:
+            raise LegFailedError(_leg_failure.FALLBACK_FAILED)
 
         # The store applies the keyword and space filters in its SQL WHERE ahead
         # of LIMIT (issue #86). Reading a capped export page and filtering it in
         # Python would hide every match past the cap.
-        rows = self._graph.search_nodes(
-            keyword, pack_ids=pack_ids, spaces=spaces, limit=limit,
-            **({"version": version} if version is not None else {}),
-        )
+        try:
+            rows = self._graph.search_nodes(
+                keyword, pack_ids=pack_ids, spaces=spaces, limit=limit,
+                **({"version": version} if version is not None else {}),
+            )
+        except _ENDS_THE_QUERY:
+            raise
+        except Exception as exc:
+            logger.warning("Graph keyword search failed (%s)", type(exc).__name__)
+            raise LegFailedError(_leg_failure.FALLBACK_FAILED) from None
         return [
             {
                 "node": row.get("props", {}),
