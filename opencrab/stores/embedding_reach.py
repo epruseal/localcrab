@@ -12,6 +12,7 @@ import os
 from collections.abc import Callable
 from typing import Any
 
+from opencrab.stores._embedding_utils import usable_vector
 from opencrab.stores.llamacpp_embedding import _HF_FILENAME, _default_gguf_dir
 
 REMOTE_LIMIT = 8192  # 원격 모델(KURE-v1)의 한도. 넘는 창은 원격도 자른다.
@@ -41,7 +42,7 @@ class Tokenizer:
         """시작과 끝 토큰을 넣은 토큰 수. 옛 폴백이 센 방법과 같다."""
         try:
             return len(self._llm.tokenize(text.encode("utf-8")))
-        except (RuntimeError, UnicodeEncodeError):
+        except Exception:
             # 라이브러리의 예외 문장은 글을 담는다.
             raise ValueError("토큰을 세지 못했다") from None
 
@@ -70,5 +71,6 @@ def reads_to_the_end(embed: Callable[[list[str]], Any], tokenizer: Any, window: 
     """
     base = head(tokenizer, window, REMOTE_LIMIT - TAIL_CHARS - 1)
     alone, longer = ([float(value) for value in vector] for vector in embed([base, f"{base} {base[:TAIL_CHARS][::-1]}"]))
-    norm = math.hypot(*alone) * math.hypot(*longer)
-    return norm > 0 and sum(map(operator.mul, alone, longer)) / norm < SAME
+    if not (usable_vector(alone) and usable_vector(longer)):
+        return False
+    return sum(map(operator.mul, alone, longer)) < SAME * math.hypot(*alone) * math.hypot(*longer)

@@ -538,7 +538,8 @@ def test_no_text_or_address_reaches_the_output_or_the_run_folder(tmp_path, capfd
         assert SECRET not in place and "user:pw" not in place and "z0w" not in place
 
 
-def test_the_tokenizer_error_does_not_carry_the_text(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("error", [RuntimeError, ValueError])
+def test_the_tokenizer_error_does_not_carry_the_text(tmp_path, monkeypatch, error) -> None:
     class Llama:
         def __init__(self, **kwargs):
             assert kwargs["vocab_only"] is True
@@ -546,7 +547,7 @@ def test_the_tokenizer_error_does_not_carry_the_text(tmp_path, monkeypatch) -> N
                 raise ValueError(f"Failed to load model from file: {kwargs['model_path']}")
 
         def tokenize(self, text):
-            raise RuntimeError(f'Failed to tokenize: text="{text!r}"')
+            raise error(f'Failed to tokenize: text="{text!r}"')
 
     fake = types.ModuleType("llama_cpp")
     fake.Llama = Llama

@@ -619,7 +619,8 @@ def _down(_texts):
 
 @pytest.mark.parametrize("bad", [
     lambda texts: _hash_embed([text[:5] for text in texts]), lambda texts: [[0.0] * 4 for _ in texts],
-    lambda texts: [[float("nan")] * 4 for _ in texts], _down], ids=["cuts", "zero", "nan", "down"])
+    lambda texts: [[float("nan")] * 4 for _ in texts], _down, lambda texts: [[1.0, 0, 0, 0], [0, 1e-12, 0, 0]]],
+    ids=["cuts", "zero", "nan", "down", "tiny"])
 def test_every_remote_must_read_a_long_text_to_its_end(world, bad):
     """앞부분만 읽는 원격이 하나라도 있으면 아무것도 바꾸지 않는다. 잘린 벡터를 잘린 벡터로 바꾸게 된다."""
     from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
@@ -657,6 +658,20 @@ def test_the_text_with_the_most_tokens_is_the_one_that_is_read_to_its_end(world,
         _apply_with(world, _listed(world, rebuild), embed)
     assert refused.value.payload()["error"] == "remote_not_verified" and RAW in json.dumps(refused.value.payload())
     assert _dump(world) == before and list(world.backups.iterdir()) == []
+
+
+def test_a_row_outside_the_list_is_checked_too(world):
+    """목록에 없는 어긋난 행의 벡터도 이 실행이 원격으로 만든다."""
+    text = "앞 " * 200 + "뒤 " * 600
+    world.run("docs", "UPDATE doc_sources SET text = ? WHERE source_id = ?", (text, RAW))  # 벡터의 글과 다르다.
+    _reindex(world)
+    plan = _listed(world, _stale(world, NODE))
+    assert {row["id"]: row["classes"] for row in plan.public()["repairs"]} == {
+        NODE: ["vector_rebuild"], RAW: ["vector_text_differs"]}
+    before = _dump(world)
+    with pytest.raises(admin.AdminError) as refused:
+        _apply_with(world, plan, lambda texts: _word_embed(texts, 511))
+    assert RAW in json.dumps(refused.value.payload()) and _dump(world) == before
 
 
 def _no_vocabulary(_path):

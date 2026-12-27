@@ -555,22 +555,24 @@ def _ask(store: Any, texts: list[str]) -> list[list[float]]:
 
 
 def _require_whole_readers(settings: Any, store: Any, approved: Plan) -> None:
-    """목록의 벡터를 만들 원격이 모두 긴 글을 끝까지 읽는지 본다(#967). 아니면 잘린 벡터를 잘린 벡터로 바꾼다.
+    """목록을 준 실행의 벡터를 만들 원격이 모두 긴 글을 끝까지 읽는지 본다(#967). 아니면 잘린 벡터를 잘린 벡터로 바꾼다.
 
-    토큰이 가장 많은 창으로 본다. 답하지 않는 원격도 받지 않는다. 실행하는 동안 살아나 확인하지 않은 벡터를 만들 수 있다.
+    목록에 없는 행의 벡터도 이 실행이 만들면 함께 본다. 토큰이 가장 많은 창으로 본다. 답하지 않는 원격도 받지 않는다.
+    실행하는 동안 살아나 확인하지 않은 벡터를 만들 수 있다.
     """
     def refuse(reason: str) -> AdminError:
         return AdminError("remote_not_verified", f"no row was changed: {reason}")
 
-    windows = [(action.rows.node_id, window) for action in approved.actions if REBUILD in action.classes and action.vector
+    windows = [(action.rows.node_id, window) for action in approved.actions if action.vector
                for window in _split_windows(action.vector[0])]
-    if not windows:
+    if not (approved.rebuild and windows):
         return
     try:
         tokenizer = Tokenizer(fallback_model_path(settings))
         size, node_id, window = max((tokenizer.count(window), node_id, window) for node_id, window in windows)
     except (TokenizerError, ValueError) as exc:
-        raise refuse(f"the tokens of the listed texts cannot be counted: {exc}") from None
+        # 두 예외 모두 고정된 문장이다. 라이브러리의 문장은 글이나 경로를 담는다.
+        raise refuse(f"the tokens of the texts cannot be counted: {exc}") from None
     if size > REMOTE_LIMIT:
         raise refuse(f"a part of the text of {node_id} has more than {REMOTE_LIMIT} tokens, and no server reads it to its end")
     for index, remote in enumerate(getattr(store._ef, "remotes", [store._ef])):
