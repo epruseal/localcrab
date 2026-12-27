@@ -13,6 +13,7 @@ from opencrab.auth import principal_scope
 from opencrab.pack import load as pack_load
 from opencrab.pack.gates.dangling import check_pack
 from opencrab.pack.gates.grammar_fit import predict_grammar_fit
+from opencrab.pack.gates.relations import count_rows
 from tests.test_load_receipts import load, mode  # noqa: F401 -- fixture
 from tests.test_single_incremental_load import PACK, _chunk, _edge, _node, _write_jsonl
 
@@ -193,11 +194,35 @@ def test_the_grammar_gate_takes_the_first_row_too():
     assert predict_grammar_fit(nodes, [_edge("e1", "a1", "a2")])["pass"]
 
 
+@pytest.mark.parametrize("space", [[], {}])
+def test_the_gate_keeps_evidence_that_the_loader_reclassifies(load, space):  # noqa: F811
+    nodes = [_node("e", space=space, node_type="TextEvidence"), _node("c", space="claim", node_type="Claim")]
+    edges = [_edge("link", "e", "c") | {"label": "supports"}]
+    fit = predict_grammar_fit(nodes, edges)
+    assert load.nodes(nodes) == (2, 0, 0)
+    assert load.edges(edges) == (1, 0, 0)
+    assert (fit["pass"], fit["skipped_nodes"], fit["missing_endpoint"]) == (True, 0, 0)
+
+
+@pytest.mark.parametrize("space", [[], {}])
+def test_a_reclassified_first_row_still_decides_the_edge(load, space):  # noqa: F811
+    nodes = [_node("e", space=space, node_type="TextEvidence"), _node("e", space="concept", node_type="Concept"),
+             _node("k", space="concept", node_type="Concept")]
+    edges = [_edge("link", "e", "k") | {"label": "related_to"}]
+    fit = predict_grammar_fit(nodes, edges)
+    assert load.nodes(nodes) == (2, 0, 1)
+    assert load.edges(edges) == (0, 1, 0)
+    assert (fit["pass"], fit["skipped_nodes"], fit["violations"]) == (False, 0, 1)
+    assert fit["violations_detail"][0]["from_space"] == "evidence"
+
+
 def test_the_row_after_a_refused_row_is_not_written(load, mode):  # noqa: F811
-    """둘째 행을 쓰면 결과가 행의 순서가 아니라 첫 행의 거부에 달린다."""
-    rows = [_node("a1", node_type="CrawlRun"), _node("a1")]
-    assert load.nodes(rows, mode) == (0, 1, 1)
-    assert "a1" not in load.live()["nodes"]
+    """첫 행이 거부되면 관계 게이트와 적재기 모두 같은 id의 다음 행을 쓰지 않는다."""
+    rows = [_node("a1", node_type="CrawlRun"), _node("a2"), _node("a1")]
+    _, stored = count_rows(rows, [])
+    before = set(load.live()["nodes"])
+    assert load.nodes(rows, mode) == (1, 1, 1)
+    assert set(stored) == set(load.live()["nodes"]) - before == {"a2"}
 
 
 # ───────────────────── 4. id가 같은 청크 행 ─────────────────────

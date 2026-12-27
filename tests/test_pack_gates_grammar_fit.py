@@ -75,13 +75,49 @@ class TestUsesTheCanonicalResolvers:
                 inner += [f"{fn.name}:{x.lineno}" for x in ast.walk(fn)
                           if isinstance(x, (ast.Import, ast.ImportFrom))]
         assert not inner, f"함수 안 import 가 남았다(지연 로딩): {inner}"
-        handlers = [f"L{h.lineno}" for h in ast.walk(tree) if isinstance(h, ast.ExceptHandler)]
-        assert not handlers, (
-            f"예외를 삼키는 자리가 남았다 {handlers} — 폴백은 정본과 다른 답을 낸다. "
-            "판정 실패는 삼키지 말고 터뜨려야 게이트가 거짓 초록을 안 낸다")
+        handlers = [h for h in ast.walk(tree) if isinstance(h, ast.ExceptHandler)]
+        assert [ast.unparse(h.type) if h.type else None for h in handlers] == ["TypeError"], (
+            "폴백은 정본과 다른 답을 낸다. 적재기도 읽지 못하는 행을 빼는 TypeError 하나만 허용한다")
+
+    def test_only_prediction_skips_an_unresolvable_space(self):
+        with pytest.raises(TypeError):
+            gf.effective_spaces([_n("a", space=[])])
 
 
 class TestPrediction:
+    def test_unusable_nodes_leave_the_other_predictions_intact(self):
+        nodes = [_n("a"), _n("b"), _n("x", space=[]), _n("y", space={}),
+                 _n("z", node_type=[]), _n("w", node_type={}), {}, _n([]), _n(1), _n(""), []]
+        edges = [_e("a", "b", "related_to"), _e("a", "b", "없는관계"),
+                 _e("x", "a", "related_to"), _e("b", "w", "related_to")]
+        r = gf.predict_grammar_fit(iter(nodes), iter(edges))
+        assert (r["skipped_nodes"], r["total_edges"], r["violations"], r["missing_endpoint"]) == (9, 2, 1, 2)
+        assert r["violations_detail"][0]["label"] == "없는관계"
+        assert r["detail"] == "엣지 2건 중 grammar 미정합 1건, endpoint 누락 2건, 노드 건너뜀 9건"
+        assert r["pass"] is False
+
+    def test_skipping_nodes_alone_does_not_fail_the_edge_gate(self):
+        r = gf.predict_grammar_fit([{}, _n("x", node_type=[]), {"id": "a"}, {"id": "a"}, _n("b")],
+                                   [_e("a", "b", "related_to")])
+        assert (r["skipped_nodes"], r["total_edges"], r["pass"]) == (2, 1, True)
+
+    @pytest.mark.parametrize("source,target", [("source_id", "target_id"), ("from_id", "to_id")])
+    def test_unhashable_endpoints_count_as_missing(self, source, target):
+        edges = [{source: ["a"], target: "b"}, {source: "a", target: ["b"]}, _e("a", "b", "related_to")]
+        r = gf.predict_grammar_fit([_n("a"), _n("b")], edges)
+        assert (r["total_edges"], r["violations"], r["missing_endpoint"], r["pass"]) == (1, 0, 2, False)
+
+    @pytest.mark.parametrize("node_type", [None, 7])
+    def test_hashable_unknown_types_keep_the_space_default(self, node_type):
+        nodes = [_n("e", "evidence", node_type), _n("p", "policy", "Policy")]
+        r = gf.predict_grammar_fit(nodes, [_e("e", "p", "contradicts")])
+        assert r["skipped_nodes"] == 0 and r["pass"] is True
+        assert r["detail"] == "엣지 1건 중 grammar 미정합 0건, endpoint 누락 0건"
+
+    def test_hashable_unknown_space_still_reaches_the_grammar(self):
+        r = gf.predict_grammar_fit([_n("a", space=7), _n("b")], [_e("a", "b", "related_to")])
+        assert (r["skipped_nodes"], r["total_edges"], r["violations"], r["missing_endpoint"]) == (0, 1, 1, 0)
+
     def test_clean_pack_passes(self):
         """기대값을 **리터럴로** 적는다.
 
@@ -143,7 +179,7 @@ class TestPrediction:
 
 
 class TestReturnContract:
-    KEYS = {"pass", "total_edges", "violations", "missing_endpoint",
+    KEYS = {"pass", "total_edges", "violations", "missing_endpoint", "skipped_nodes",
             "top_violations", "violations_detail", "detail"}
     DETAIL_KEYS = {"label", "from_space", "to_space", "count", "allowed"}
 
@@ -152,7 +188,7 @@ class TestReturnContract:
         edges = [_e(f"a{i}", f"b{i}", f"없는관계{i}") for i in range(n)]
         return gf.predict_grammar_fit(nodes, edges)
 
-    def test_top_level_keys_are_exactly_these_seven(self):
+    def test_top_level_keys_are_exactly_these_eight(self):
         assert set(self._bad().keys()) == self.KEYS
 
     def test_violation_detail_keys_are_exactly_these_five(self):

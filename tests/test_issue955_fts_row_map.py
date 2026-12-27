@@ -90,10 +90,11 @@ def _raw(path):
 
 
 def _rows(rows: frank.ScopeRows) -> list[tuple]:
-    """팩 번호의 순서와 무관한 행 목록."""
-    return [(int(rowid), int(length), None if pack < 0 else (rows.packs[pack],), bool(revision), int(source))
-            for rowid, length, pack, revision, source in
-            zip(rows.rowids, rows.lengths, rows.pack_index, rows.revision, rows.source, strict=True)]
+    """팩과 공간의 번호 순서와 무관한 행 목록."""
+    return [(int(rowid), int(length), None if pack < 0 else (rows.packs[pack],), bool(revision), int(source),
+             None if space < 0 else rows.spaces[space])
+            for rowid, length, pack, revision, source, space in
+            zip(rows.rowids, rows.lengths, rows.pack_index, rows.revision, rows.source, rows.space_index, strict=True)]
 
 
 def _built(path) -> frank.ScopeRows:
@@ -111,8 +112,10 @@ def _agree(store, path, note: object = "") -> None:
     try:
         for scope in SCOPES:
             for query in ("alpha", "beta word3", "ghost"):
-                got, want = (s.keyword_search(query, pack_ids=scope, limit=500) for s in (store, fresh))
-                assert _shape(got) == _shape(want), (note, scope, query)
+                for spaces in (None, ["claim"], ["evidence", "none"]):
+                    got, want = (s.keyword_search(query, pack_ids=scope, limit=500, spaces=spaces)
+                                 for s in (store, fresh))
+                    assert _shape(got) == _shape(want), (note, scope, query, spaces)
     finally:
         fresh.close()
     assert _rows(store._fts_scope_cache._map.rows) == _rows(_built(path)), note
@@ -139,7 +142,8 @@ def _mixed_writes(rng: random.Random, store, other, path):
     sid = f"{rng.choice('pqr')}{rng.randrange(25)}"
     pack = rng.choice("pqr")
     text = " ".join(rng.choices(["alpha", "beta", "word3", "ghost", "plain"], k=rng.randint(1, 12)))
-    meta = f'{{"pack_id": "{pack}"}}'
+    space = rng.choice(["", ', "space": "claim"', ', "space": "evidence"', ', "space": 3'])
+    meta = f'{{"pack_id": "{pack}"{space}}}'
 
     def raw(*statements):
         def run():
@@ -170,7 +174,7 @@ def _mixed_writes(rng: random.Random, store, other, path):
     return rng.choice([
         ("upsert", lambda: store.upsert_source(sid, text, {"pack_id": pack})),
         ("upsert", lambda: store.upsert_source(sid, text, {"pack_id": pack})),
-        ("other upsert", lambda: other.upsert_source(sid, text, {"pack_id": pack})),
+        ("other upsert", lambda: other.upsert_source(sid, text, {"pack_id": pack, "space": "claim"})),
         ("delete", lambda: other.delete_sources_with_state([sid])),
         ("node", lambda: store.upsert_node_doc("resource", "Document", sid, {"title": text})),
         ("retag", raw(("UPDATE doc_sources SET metadata = ? WHERE source_id = ?", meta, sid))),
@@ -608,7 +612,7 @@ def test_an_old_snapshot_gets_its_own_rows(store, path, floor, monkeypatch):
     _fill(store, 20)
     store.keyword_search("alpha", pack_ids=["p"])
     cache = store._fts_scope_cache
-    scope = frank.Scope(PACK_EXPR, {}, None, ("p",))
+    scope = frank.Scope(PACK_EXPR, ("p",))
     with contextlib.closing(sqlite3.connect(path)) as slow:
         slow.execute("BEGIN")
         old = changes.position(slow)

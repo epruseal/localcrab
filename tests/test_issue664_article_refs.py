@@ -128,7 +128,7 @@ def test_the_version_and_the_document_id_of_the_row_count():
     assert "제99조의5" in told(row_document_id="규정 제99조의5") and "제99조의5" not in told()
 
 
-def test_a_result_without_a_text_gives_no_line():
+def test_a_result_without_text_or_a_readable_node_gives_no_line():
     assert _lines(_query([*ROWS[:3], ("a", "bare", "")], "제99조")) == []
 
 
@@ -185,6 +185,23 @@ def _warnings(e: SearchEnv, question: str, **kw: Any) -> list[list[str]]:
 def test_the_three_entries_give_the_same_line(env):
     assert _warnings(env, "zz-near 제99조의5 신고 기한") == [[_line("제99조의5")]] * 3
     assert _warnings(env, "zz-near 제3조 신고 기한") == [[]] * 3
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_a_node_with_only_a_hidden_source_does_not_hide_a_missing_number(env, monkeypatch, available):
+    """글이 빈 노드도 속성을 읽을 수 있으면 조문 번호를 확인할 수 있다."""
+    from opencrab.auth import principal_scope
+    from opencrab.ontology.builder import OntologyBuilder
+
+    with principal_scope(env.principal):
+        OntologyBuilder(env.graph, env.docs, env.sql, env.vec).add_node(
+            "concept", "Concept", "bare", {"name": "bare", "source": PACK}, pack_id=PACK)
+    if not available:
+        monkeypatch.setattr(env.graph, "_available", False)
+    got = env.query("보기법 제99조 점검", use_bm25=False, use_fts=False)
+    assert [r["text"] for r in got["results"] if r["node_id"] == "bare"] == [""]
+    lines = [w for w in got.get("warnings", []) if w.startswith("question: ")]
+    assert lines == ([_line("제99조")] if available else [])
 
 
 def test_a_number_before_the_offset_counts(env):

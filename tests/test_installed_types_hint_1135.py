@@ -98,3 +98,42 @@ def test_extract_stores_a_node_of_an_installed_type(world, tmp_path):  # noqa: F
     assert CONTRACT.strip() in prompts[0]
     stored = world.run("graph", "SELECT node_type, space_id FROM graph_nodes WHERE node_id = 'lease-1'")
     assert [tuple(row) for row in stored] == [("Contract", "resource")]
+
+
+def test_required_fields_in_the_prompt_suffice_for_every_grammar_type():
+    lines = _grammar_text().splitlines()
+    for space, info in SPACES.items():
+        for name in info["node_types"]:
+            prefix = f"  {name}: {NODE_TYPE_MEANINGS[name]['meaning']}"
+            [line] = [line for line in lines if line.startswith(prefix)]
+            fields = (loader.load_type_schema(name) or {}).get("properties", {})
+            props = {}
+            for key, spec in fields.items():
+                if spec.get("required") and "default" not in spec:
+                    assert key in line.partition(", required properties: ")[2], name
+                    if spec.get("enum"):
+                        assert f"{key} ({', '.join(spec['enum'])})" in line
+                        props[key] = spec["enum"][0]
+                    elif spec.get("type") == "float":
+                        assert f"{key} (float)" in line
+                        props[key] = 0.5
+                    else:
+                        props[key] = "example"
+            if not props:
+                assert line == prefix
+            assert validate_node(space, name, props).valid, name
+
+
+def test_prompt_tracks_required_fields_in_both_schema_directories(home, tmp_path, monkeypatch):
+    monkeypatch.setattr(loader, "SCHEMAS_DIR", tmp_path)
+    home.mkdir(parents=True)
+    for name, folder, space in (("Document", tmp_path, "resource"), ("Widget", home, "concept")):
+        path = folder / f"{name}.yaml"
+        schema = f"type: {name}\nspace: {space}\nproperties:\n  size: {{type: integer, required: true, default: 1}}\n"
+        path.write_text(schema, encoding="utf-8")
+        assert "required properties:" not in _grammar_text()
+        path.write_text(schema + "  shade: {type: string, required: true, enum: [red, blue]}\n", encoding="utf-8")
+        [line] = [s for s in _grammar_text().splitlines() if s.startswith(f"  {name}:")]
+        assert line.endswith(", required properties: shade (red, blue)")
+        assert validate_node(space, name, {"shade": "blue"}).valid
+        path.unlink()

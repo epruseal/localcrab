@@ -184,6 +184,30 @@ class TestZipStructure:
 
 
 class TestEdgeNormalization:
+    def test_zip_reports_dropped_fields_by_name_without_their_values(self, tmp_path, capsys):
+        edges = [
+            {"id": "e1", "from": "a", "to": "b", "confidence": 0.8, "properties": {"note": "유지"}},
+            {"id": "e2", "source": "b", "target": "a", "confidence": 0.7, "note": "누락"},
+            {"id": "e3", "from": "a", "to": "없는 노드", "rank": None},
+        ]
+        d = _pack(tmp_path, "p", [_n("a", space="resource"), _n("b")], edges)
+        out = tmp_path / "out.zip"
+        manifest = build_zip(d, out)
+        assert capsys.readouterr().out.strip() == "ZIP에서 엣지 최상위 필드를 뺐다. 'confidence' x2, 'note' x1, 'rank' x1"
+        assert manifest["counts"]["edges_skipped"] == 1
+        with zipfile.ZipFile(out) as zf:
+            assert json.loads(zf.read("manifest.json")) == manifest
+            rows = [json.loads(line) for line in zf.read("graph/edges.jsonl").splitlines()]
+        assert [row["properties"] for row in rows] == [{"note": "유지"}, {}]
+        assert all("confidence" not in row and "note" not in row for row in rows)
+
+    def test_zip_reports_only_aliases_that_disagree_with_the_selected_endpoints(self, tmp_path, capsys):
+        edge = {"id": "e", "source_id": "a", "target_id": "b", "from": "a", "to": "a",
+                "source": "b", "target": "b", "label": "cites", "relation": "supports"}
+        d = _pack(tmp_path, "p", [_n("a", space="resource"), _n("b")], [edge])
+        build_zip(d, tmp_path / "out.zip")
+        assert capsys.readouterr().out.strip() == "ZIP에서 엣지 최상위 필드를 뺐다. 'relation' x1, 'source' x1, 'to' x1"
+
     def test_dangling_edge_is_skipped_and_counted(self, tmp_path):
         d = _pack(tmp_path, "p", [_n("a", space="resource")],
                   edges=[{"id": "e1", "source_id": "a", "target_id": "ghost"}],
@@ -193,13 +217,15 @@ class TestEdgeNormalization:
         assert manifest["counts"]["edges"] == 0
         assert manifest["counts"]["edges_skipped"] == 1
 
-    def test_alias_keys_from_to_are_recognized(self, tmp_path):
+    @pytest.mark.parametrize("source,target", [("from", "to"), ("source", "target"), ("from_id", "to_id")])
+    def test_alias_keys_from_to_are_recognized(self, tmp_path, capsys, source, target):
         d = _pack(tmp_path, "p", [_n("a", space="resource"), _n("b", space="resource")],
-                  edges=[{"id": "e1", "from": "a", "to": "b"}],
+                  edges=[{"id": "e1", source: "a", target: "b"}],
                   chunks=[_c("c1", "hi")])
         out = tmp_path / "out.zip"
         manifest = build_zip(d, out)
 
+        assert capsys.readouterr().out == ""
         assert manifest["counts"]["edges"] == 1
         assert manifest["counts"]["edges_skipped"] == 0
         with zipfile.ZipFile(out) as zf:

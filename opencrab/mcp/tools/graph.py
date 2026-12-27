@@ -25,7 +25,7 @@ from opencrab.ontology.claim_status import CLAIM, NEXT, STALE
 from opencrab.ontology.impact import node_name
 from opencrab.pack.request_items import item_problem
 from opencrab.pack.write_gate import public_properties
-from opencrab.services import result_caps
+from opencrab.services import node_listing, result_caps
 from opencrab.stores._source_integrity import validate_source_row_payload
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
@@ -587,14 +587,22 @@ def ontology_get_node(node_id: str) -> dict[str, Any]:
     #1296: ``source`` gives the stored text and the locator to read the rest. It is a
     second read, so a pack that leaves the scope between the two discards the answer.
     """
-    from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
-    from opencrab.services.settled_scope import settle
-    from opencrab.versions.coords import ReadError
+    from opencrab.mcp.tools import _clean_str, _get_context
 
     ctx = _get_context()
     node_id = _clean_str(node_id)
+    return _settled_read(ctx, lambda scope: _read_node(ctx, node_id, scope))
+
+
+def _settled_read(
+    ctx: dict[str, Any], compute: Callable[[frozenset[str]], dict[str, Any]],
+) -> dict[str, Any]:
+    from opencrab.mcp.tools import _current_read_scope
+    from opencrab.services.settled_scope import settle
+    from opencrab.versions.coords import ReadError
+
     try:
-        return settle(lambda: _current_read_scope(ctx), lambda scope: _read_node(ctx, node_id, scope))
+        return settle(lambda: _current_read_scope(ctx), compute)
     except ReadError as exc:
         return exc.payload()
 
@@ -853,9 +861,8 @@ def ontology_list_nodes(
     current state). Callers must not assume ``total`` and ``len(nodes)``
     are always perfectly reconciled under concurrent writes.
     """
-    from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
-    from opencrab.services import node_listing
-    from opencrab.services.pack_selection import narrow_to_named, validate_pack_family
+    from opencrab.mcp.tools import _clean_str, _get_context
+    from opencrab.services.pack_selection import validate_pack_family
 
     try:
         pack_family = validate_pack_family(pack_family)
@@ -866,13 +873,22 @@ def ontology_list_nodes(
 
     ctx = _get_context()
     pack_id = _clean_str(pack_id) if pack_id else None
+    return _settled_read(ctx, lambda scope: _list_nodes(ctx, scope, space, pack_id, pack_family, selection, limit))
+
+
+def _list_nodes(
+    ctx: dict[str, Any], scope: frozenset[str], space: str | None, pack_id: str | None,
+    pack_family: str | None, selection: node_listing.NodeSelection, limit: int,
+) -> dict[str, Any]:
+    from opencrab.mcp.tools import _clean_str
+    from opencrab.services.pack_selection import narrow_to_named
+
     cleaned_space = _clean_str(space) if space else None
 
     # #147: pack_id=None no longer means "no filter" -- it means "every pack
     # I can read". A named pack_id is intersected with that set, so naming
     # someone else's private pack lands on the same empty list as naming a
     # pack_id that was never created (#143 invariant 7).
-    scope = _current_read_scope(ctx)
     effective, _, warnings = narrow_to_named(scope, [pack_id] if pack_id else None, pack_family)
 
     graph_store = ctx["graph"]
@@ -1025,9 +1041,9 @@ def ontology_list_edges(
     #1340: the answer for a ``node_id`` does not tell if the node exists. An edge of it
     has the short ends of ``_end_props``, because a node can have hundreds of edges.
     """
-    from opencrab.mcp.tools import _clean_str, _current_read_scope, _get_context
+    from opencrab.mcp.tools import _clean_str, _get_context
     from opencrab.services.node_listing import checked_offset
-    from opencrab.services.pack_selection import narrow_to_named, validate_pack_family
+    from opencrab.services.pack_selection import validate_pack_family
 
     try:
         pack_family = validate_pack_family(pack_family)
@@ -1037,11 +1053,19 @@ def ontology_list_edges(
         return {"error": str(exc)}
 
     ctx = _get_context()
-    graph = ctx["graph"]
     pack_id = _clean_str(pack_id) if pack_id else None
-    chosen: dict[str, Any] = {"node_id": _clean_str(node_id)} if node_id else {}
+    node_id = _clean_str(node_id) if node_id else None
+    return _settled_read(
+        ctx, lambda scope: _list_edges(ctx["graph"], scope, pack_id, pack_family, limit, node_id, offset))
 
-    scope = _current_read_scope(ctx)
+
+def _list_edges(
+    graph: Any, scope: frozenset[str], pack_id: str | None, pack_family: str | None, limit: int,
+    node_id: str | None, offset: int,
+) -> dict[str, Any]:
+    from opencrab.services.pack_selection import narrow_to_named
+
+    chosen: dict[str, Any] = {"node_id": node_id} if node_id else {}
     effective, _, warnings = narrow_to_named(scope, [pack_id] if pack_id else None, pack_family)
     choice = {f"{name}_filter": value for name, value in chosen.items()} | _pack_choice_fields(pack_family, warnings)
     if offset:
