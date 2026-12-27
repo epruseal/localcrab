@@ -485,6 +485,14 @@ def _delay_stop():
         yield
 
 
+def _first_stop(exc):
+    """Return the stop that a later cleanup error replaced, or ``exc``."""
+    stop = exc
+    while stop is not None and not isinstance(stop, (KeyboardInterrupt, SystemExit)):
+        stop = stop.__context__
+    return stop or exc
+
+
 def export_pack(cfg, pack: str, output: Path) -> dict:
     """Read one snapshot. Remove only the file that this run creates on failure."""
     run, start = uuid.uuid4().hex, time.monotonic()
@@ -517,7 +525,8 @@ def export_pack(cfg, pack: str, output: Path) -> dict:
             result["sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
         event("completed")
         return result
-    except BaseException as exc:
+    except BaseException as error:
+        exc = _first_stop(error)  # ZipFile raises ValueError if a member is still open.
         event("failed" if isinstance(exc, Exception) else "cancelled")
         if created is not None:
             try:
@@ -528,5 +537,5 @@ def export_pack(cfg, pack: str, output: Path) -> dict:
             except OSError as cleanup:
                 raise AdminError("io_error", error_detail(cleanup)) from None
         if isinstance(exc, AdminError) or not isinstance(exc, Exception):
-            raise
+            raise exc
         raise AdminError(error_name(exc), error_detail(exc)) from None

@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import zipfile
 import zlib
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 
 from opencrab.common.graph_identity import parse_properties_object
 from opencrab.pack import export, ownership
@@ -182,9 +182,11 @@ def _names(db, src, dst, fresh):
 
 @contextmanager
 def _temporary_db(directory):
-    fd, name = tempfile.mkstemp(dir=directory)
+    name = None
     try:
-        os.close(fd)
+        with export._delay_stop():
+            fd, name = tempfile.mkstemp(dir=directory)
+            os.close(fd)
         with closing(sqlite3.connect(name)) as db:
             try:
                 os.unlink(name)
@@ -195,7 +197,8 @@ def _temporary_db(directory):
             yield db
     finally:
         if name is not None:
-            os.unlink(name)
+            with suppress(FileNotFoundError):  # A stop can come between the unlink and None.
+                os.unlink(name)
 
 
 @contextmanager
