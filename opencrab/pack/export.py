@@ -469,20 +469,31 @@ def _delay_stop():
     if threading.current_thread() is not threading.main_thread():
         yield  # Python runs the handlers in the main thread only.
         return
-    held = []
+    held, handlers, delayed = [], {}, True
+
+    def hold(number, frame):
+        if delayed:
+            held.append(number)
+        else:  # A stop cut the change back short. Finish it, then stop.
+            signal.signal(number, handlers[number])
+            handlers[number](number, frame)
 
     def resend():
         for number in held:
             signal.raise_signal(number)
 
-    with ExitStack() as undo:  # Each step runs even if a signal stops the one before it.
+    with ExitStack() as undo:  # Each step gets its turn even if a signal stops the one before it.
         undo.callback(resend)
-        for number in (signal.SIGTERM, signal.SIGINT):
-            handler = signal.getsignal(number)
-            if callable(handler):  # An ignored or default signal cannot raise here.
-                undo.callback(signal.signal, number, handler)
-                signal.signal(number, lambda received, _: held.append(received))
-        yield
+        try:
+            for number in (signal.SIGTERM, signal.SIGINT):
+                handler = signal.getsignal(number)
+                if callable(handler):  # An ignored or default signal cannot raise here.
+                    handlers[number] = handler
+                    undo.callback(signal.signal, number, handler)
+                    signal.signal(number, hold)
+            yield
+        finally:
+            delayed = False
 
 
 def _first_stop(exc):
