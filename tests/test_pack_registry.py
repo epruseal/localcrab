@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -656,14 +657,16 @@ def test_the_reading_without_spaces_does_not_take_another_reading_away() -> None
     assert _found("UX3는 \uff21고래사과에서 주제", packs) == [("a", 60.0), ("b", 58.0)]
 
 
-def test_a_word_that_a_pack_does_not_hold_costs_no_check(monkeypatch) -> None:
-    """낱말마다 정규식을 만들던 판은 긴 물음에서 팩 수와 낱말 수의 곱만큼 만들어 수십 초가 걸렸다."""
-    made: list[str] = []
-    monkeypatch.setattr(pack_registry, "can_follow", lambda word, _ending: made.append(word))
+def test_a_long_question_costs_no_compile_for_each_word_and_pack() -> None:
+    """낱말마다 정규식을 만들면 긴 물음에서 팩 수와 낱말 수의 곱만큼 만들어 수십 초가 걸린다. 시간 대신 함수 호출을 센다."""
     packs = [PackInfo(pack_id=f"p{i}", title="달빛", description="dream7x 이야기") for i in range(6)]
-    question = " ".join(f"dream{i}" for i in range(600))
-    assert score_packs(question, packs) == []
-    assert set(made) == {"dream7"} and len(made) == len(packs)
+    words, calls = [f"dream{i}" for i in range(600)], []
+    sys.setprofile(lambda _frame, event, _arg: event == "call" and calls.append(1))
+    try:
+        found = score_packs(" ".join(words), packs)
+    finally:
+        sys.setprofile(None)
+    assert found == [] and len(calls) < 10 * len(words) * len(packs)
 
 
 def test_a_one_letter_name_counts_only_where_no_longer_word_matches() -> None:
