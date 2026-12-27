@@ -408,6 +408,32 @@ def test_legacy_fingerprint_comes_from_the_untrimmed_list(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_short_node_text_keeps_order_and_spacing() -> None:
+    props = {"body": "첫  줄", "title": "제목", "name": "이름", "tag_list": ["봄", {"a_b": 2}]}
+    node = {"node_id": "log-a_b", "node_type": "Concept", "properties": props}
+    assert _node_text(node) == "log a b Concept 이름 제목 body 첫  줄 tag list 봄 a b 2"
+
+
+def test_long_property_order_uses_each_string_and_keeps_ties() -> None:
+    """문자열 하나가 옛 상한을 넘어야 속성을 미룬다. 길이가 같으면 차례를 지킨다."""
+    short = "가" * 1200
+    first, second = "나" * 1201, "다" * 1201
+    props = {"long_log": [first], "tags": [short, short], "a": second, "note": "점검"}
+    assert _node_text({"properties": props}) == f"tags {short} {short} note 점검 long log {first} a {second}"
+
+
+def test_property_limits_apply_to_each_nested_value() -> None:
+    """속성 값의 깊이는 0부터 센다. 깊이 2의 문자열까지 넣는다."""
+    props = {
+        "tags": ["가"] * 49 + ["끝", "초과"],
+        "notes": {f"k{i}": i for i in range(81)},
+        "nested": [{"line": "나" * 65536 + "초과", "deep": ["초과"]}],
+    }
+    text = _node_text({"properties": props})
+    assert "끝" in text and "k79 79" in text and "나" * 65536 in text
+    assert "초과" not in text and "k80" not in text
+
+
 def _long_node(node_id: str = "long", pack_id: str = "A") -> dict:
     return {
         "node_id": node_id,

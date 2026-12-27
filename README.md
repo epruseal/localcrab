@@ -475,7 +475,7 @@ opencrab serve
 | `OPENCRAB_TIER` | `free` | REST 앱의 등급(`free` \| `pro` \| `api`, 그 밖의 값은 `free`). `free`는 벡터와 소스 수에 상한을 둔다 |
 | `PORT` | `8001` | `python -m apps.api.main`으로 띄운 REST 앱의 포트(`0.0.0.0`에 바인드한다. 루프백만 열려면 `uvicorn apps.api.main:app --host 127.0.0.1 --ws none`을 쓴다. `--ws none`이 없으면 DEBUG 로그에 WebSocket 요청의 `Authorization` 헤더가 남는다) |
 | `JSONL_SHARD_LIMIT` | `41943040` (40 MiB) | Pack JSONL 샤드 하나의 바이트 상한 |
-| `EMBED_WINDOW_CHARS` | `9000` | 임베딩 입력이 이 글자 수를 넘으면 윈도우로 나눠 임베딩한 뒤 평균 풀링한다 |
+| `EMBED_WINDOW_CHARS` | `9000` | 임베딩할 글을 이 길이로 나누고 창별 벡터를 평균한다. 마지막 창이 1,500자 미만이면 앞 창에 합친다. |
 | `OPENCRAB_BM25_DB_INDEX` | `1` | `0`이면 영속 노드 BM25 색인을 쓰지 않는다([issue-541](./docs/issue-541-db-bm25.md)) |
 | `OPENCRAB_BM25_CACHE` | `1` | `0`이면 BM25 게시 목록 캐시를 만들지 않는다. 스토어를 만들 때 한 번 읽는다([issue-667](./docs/issue-667-bm25-posting-cache.md)) |
 | `OPENCRAB_BACKUP_LOCK_TIMEOUT` | `60` | 백업이 `write.lock`을 기다리는 상한(초). `--lock-timeout`이 우선한다. 유한한 0 이상의 숫자가 아니면 거부한다 |
@@ -487,6 +487,11 @@ opencrab serve
 | `OPENCRAB_BM25_DEBOUNCE` | `1.5` | BM25 백그라운드 재빌드 디바운스(초) — 연속 ingest를 1회 재빌드로 합침. 상세: [ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
 | `OPENCRAB_BM25_MAX_NODE_CHARS` | `65536` | BM25가 노드마다 토큰화하는 평문(`_node_text`)의 앞 글자 수. 노드는 색인에서 빠지지 않고 뒷부분 단어만 BM25로 찾지 못한다(0 이하이면 자르지 않는다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
 | `OPENCRAB_BM25_CHAR_BUDGET` | `200_000_000` | BM25 창을 최신 노드부터 채울 때, 담은 노드의 `properties` 저장 길이 합이 이 값 이상이 되면 멈춘다(0 이하이면 끈다). 상세: [issue-506-bm25-memory.md](./docs/issue-506-bm25-memory.md) |
+
+노드 BM25와 임베딩은 같은 글을 쓴다. `name`, `content` 등 지정 속성을 먼저 넣는다.
+그 밖의 속성은 `Claim.statement`와 `Concept.body`를 포함해 문자열마다 앞 65,536자를 넣는다.
+목록은 앞 50개, 객체는 앞 80개 항목을 읽는다. 속성 값의 깊이를 0으로 세어 깊이 2까지 읽는다.
+이 제한은 BM25의 노드 상한을 꺼도 남는다. 옛 색인은 [이관 절차](./docs/migrations.md#32-긴-속성이-잘린-노드)를 따른다.
 
 ---
 

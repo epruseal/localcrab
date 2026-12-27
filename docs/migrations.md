@@ -35,6 +35,7 @@
 29. [임베딩 모델의 검사](#29-임베딩-모델의-검사)
 30. [이름과 본문이 빠진 벡터](#30-이름과-본문이-빠진-벡터)
 31. [`%XX`나 `?`가 있는 데이터 폴더](#31-xx나-가-있는-데이터-폴더)
+32. [긴 속성이 잘린 노드](#32-긴-속성이-잘린-노드)
 
 ## 1. 버전 규칙
 
@@ -1210,3 +1211,61 @@ SQL 저장소가 `LOCAL_DATA_DIR`을 문자열 주소로 바꾸지 않고 그대
 - 롤백: 데이터 형식은 바뀌지 않는다. 옛 코드로 돌아가면 이 이름의 폴더를 다시 잘못 연다. 먼저 폴더의 이름을 바꾼다. 단일 파일 폴더의 이름을 바꾸려면 백업에서 새 폴더로 복원한다.
 
 재현 명령: `pytest tests/test_issue1279_path_url.py -q`.
+
+## 32. 긴 속성이 잘린 노드
+
+`_TEXT_FIELDS` 밖의 문자열은 값마다 앞 1,200자에서 65,536자로 색인 범위가 늘었다(#1172).
+색인 형식은 그대로다. 배포해도 저장된 노드 BM25 게시물과 벡터는 그대로 남는다.
+옛 게시물에 없는 낱말은 그 게시물로 찾을 수 없다. 가지치기 중 후보의 낱말 수가 달라지면
+검색 범위에서 질의어의 게시물을 모두 훑어 순위를 매긴다. 질의가 느려질 수 있다.
+이 노드를 옮기면 `bm25_mapping_content`로 거부될 수 있다.
+
+### 대상 찾기
+
+백업 사본에서 `statement`, `body` 등 지정 이름 밖에 1,200자를 넘는 문자열이 있는 노드를 찾는다.
+아래 예는 새 코드로 별도 Python 프로세스에서 실행한다. 단일 SQLite는 `single.db`, 다섯 파일은
+`doc_store.db`를 연다. 같은 문서에서 두 상한으로 만든 글을 견주므로 목록과 깊이 제한 밖의 값은 빠진다.
+
+```python
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from opencrab.ontology import bm25
+
+uri = Path("single.db").resolve().as_uri() + "?mode=ro"
+sql = "SELECT space, node_id, properties FROM doc_nodes WHERE length(properties) > 1200"
+with closing(sqlite3.connect(uri, uri=True)) as db:
+    for space, key, raw in db.execute(sql):
+        props = json.loads(raw)
+        node = {"properties": props}
+        with patch.object(bm25, "_MAX_PROPERTY_TEXT", 1200):
+            old = bm25._node_text(node)
+        if old != bm25._node_text(node):
+            print(json.dumps([props.get("pack_id"), space, key]))
+```
+
+출력은 팩 id, 공간, 노드 id 순이다. 이미 다시 쓴 노드도 나온다.
+배포 전 백업에서 대상을 고른다. 배포 후라면 쓰기 기록과 노드 벡터의 `document`도 확인한다.
+PostgreSQL은 사본의 `doc_nodes.properties`를 JSONB 객체로 읽어 같은 비교를 한다.
+메모리 BM25는 새로 만들 때 새 글을 쓰지만 저장된 벡터는 그대로다.
+
+`packs audit`의 `vector_text_incomplete`는 지정 속성만 검사한다.
+`packs repair-rows`는 노드 BM25가 문서와 다르면 `bm25_stale`로 건너뛴다.
+
+### 대상만 다시 쓰기
+
+1. 백업을 확인하고 대상 팩의 다른 쓰기를 멈춘다. 새 코드로 서버를 실행한다.
+2. 팩 소유자가 MCP `ontology_add_node`에 `pack_id`를 지정한다. 처음 보낸 `space`, `node_type`,
+   `node_id`와 전체 `properties`를 그대로 보낸다. 여러 건이면 `pack_ingest`에 `pack_id`와 대상만 담은
+   `nodes`를 보낸다. 원문과 엣지는 보내지 않는다. 충돌하면 원래 입력을 확인한다.
+3. 두 호출 모두 같은 내용으로 노드 BM25와 벡터를 다시 쓴다. 같은 팩의 원문과 id를 공유하면
+   벡터는 원문의 것이므로 바뀌지 않는다([24절](#24-원문과-노드가-같은-id를-쓰는-벡터)).
+   증분 적재(`incremental`)는 문서와 그래프가 같고 벡터가 있으면 건너뛴다. 이 작업에 쓰지 않는다.
+4. `ontology_add_node`는 `stores.docs`가 `ok`로 시작하는지 본다. 노드가 벡터를 소유하면 `stores.vector`도 확인한다.
+   `pack_ingest`는 `status`가 `ok`이고 `node_errors`가 비었는지 본다.
+   노드 벡터의 `document`에서 늘어난 부분을 확인한다. 노드 상한 안에서 예전에 빠졌던 낱말을 검색한다.
+   SQLite의 영속 색인은 `opencrab packs bm25-index verify`에서 `pending`이 0이고 `ok`가 참인지 확인한다.
+5. 되돌릴 때는 쓰기를 멈추고 코드와 저장소를 함께 배포 전 백업으로 복원한다.

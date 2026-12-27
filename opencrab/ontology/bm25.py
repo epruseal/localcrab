@@ -69,10 +69,12 @@ _TEXT_FIELDS = (
     "source",
     "heading_path",
 )
-_MAX_PROPERTY_TEXT = 1200
 
 # #506: per-node tokenising cut. ``OPENCRAB_BM25_MAX_NODE_CHARS`` <= 0 turns it off.
 _MAX_NODE_CHARS_DEFAULT = 65536
+_MAX_PROPERTY_TEXT = _MAX_NODE_CHARS_DEFAULT
+# Use the old limit to keep short properties searchable when long values expand.
+_DEFER_PROPERTY_CHARS = 1200
 
 
 def max_text_chars_setting() -> int | None:
@@ -255,11 +257,19 @@ def _node_text(node: dict[str, Any]) -> str:
         val = props.get(field)
         if val:
             parts.append(str(val))
+    deferred: list[tuple[str, str]] = []
     for key, val in props.items():
         if key in _TEXT_FIELDS:
             continue
-        parts.append(str(key).replace("_", " "))
-        parts.extend(_flatten_property_text(val))
+        name = str(key).replace("_", " ")
+        values = _flatten_property_text(val)
+        if any(len(value) > _DEFER_PROPERTY_CHARS for value in values):
+            deferred.append((name, " ".join(values)))
+        else:
+            parts.append(name)
+            parts.extend(values)
+    for name, text in sorted(deferred, key=lambda item: len(item[1])):
+        parts.extend((name, text))
     return " ".join(parts)
 
 

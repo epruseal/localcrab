@@ -298,6 +298,25 @@ def test_entry_conditions_use_the_full_scan(tmp_path, monkeypatch, forced):
     assert warnings and warnings[0].startswith("BM25 coverage pending changes")
 
 
+def test_old_property_cut_falls_back_to_stored_ranking(tmp_path, monkeypatch, forced, caplog):
+    """옛 게시물과 새 게시물이 섞여도 순위와 점수는 전체 훑기 결과와 같다."""
+    monkeypatch.delenv("OPENCRAB_BM25_MAX_NODE_CHARS", raising=False)
+    monkeypatch.setattr(prune, "SCAN_US", 1e12)
+    store = _store(tmp_path)
+    with monkeypatch.context() as old:
+        old.setattr(bm25_mod, "_MAX_PROPERTY_TEXT", 1200)
+        store.upsert_node_doc("claim", "Claim", "old", {"pack_id": "pa", "statement": "valve " * 220 + "tailword"})
+        assert store.node_bm25_sync_pending() == 0
+    store.upsert_node_doc("claim", "Claim", "new", {"pack_id": "pa", "statement": "valve"})
+    assert store.node_bm25_sync_pending() == 0
+    full, _ = _full(store, monkeypatch, "valve", ["pa"])
+    got, warnings = _search(store, "valve", ["pa"])
+    assert not warnings and forced["select"] == 1
+    assert f"{FALLBACK} to the full scan: dl" in caplog.text
+    assert [hit["node_id"] for hit in got] == ["old", "new"]
+    assert _shape(got) == _shape(full)
+
+
 def test_inconsistencies_fall_back_to_the_full_scan(tmp_path, monkeypatch, forced, caplog):
     store = _store(tmp_path)
     _skewed(store)

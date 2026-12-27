@@ -120,6 +120,56 @@ def test_db_index_equals_the_full_memory_index(tmp_path, monkeypatch, seed):
                     assert warnings == []
 
 
+def test_long_properties_reach_both_indexes_and_the_embedder(tmp_path, monkeypatch):
+    """같은 노드를 다시 쓰면 두 색인과 임베딩에 1,300자 뒤의 낱말이 들어간다."""
+    from tests._version_env import PACK
+    from tests._write_entry_env import Deployment
+
+    monkeypatch.delenv("OPENCRAB_BM25_MAX_NODE_CHARS", raising=False)
+    dep = Deployment(tmp_path, monkeypatch, "five")
+    try:
+        fields = [("Claim", "statement", "sunrise"), ("Concept", "body", "sunset"),
+                  ("Concept", "content", "moonlight")]
+        nodes = [
+            {"space": kind.lower(), "node_type": kind, "node_id": field,
+             "properties": {"name": "기록", field: "앞 " * 650 + word}}
+            for kind, field, word in fields
+        ]
+        with monkeypatch.context() as old:
+            old.setattr(bm25_mod, "_MAX_PROPERTY_TEXT", 1200)
+            assert dep.mcp("pack_ingest", pack_id=PACK, nodes=nodes)["status"] == "ok"
+            assert dep.docs.node_bm25_sync_pending() == 0
+            assert not _db(dep.docs, "sunrise", [PACK])[0]
+        dep.embedder.calls.clear()
+        result = dep.mcp("pack_ingest", pack_id=PACK, nodes=nodes)
+        assert result["status"] == "ok", result
+        for _, field, word in fields:
+            hits, warnings = _db(dep.docs, word, [PACK])
+            assert not warnings
+            assert [hit["node_id"] for hit in hits] == [field]
+            assert _shape(hits) == _shape(_oracle(dep.docs, word, [PACK]))
+            assert any(word in text for texts, _ in dep.embedder.calls for text in texts)
+            assert word in dep.vec.get_by_id(field)["document"]
+    finally:
+        dep.close()
+
+
+@pytest.mark.parametrize("statement, question", [
+    ("저녁 점검은 두 번 한다", "저녁 점검"),
+    ("x" * 1991 + " tailword", "tailword"),
+], ids=["short", "long"])
+def test_long_log_keeps_the_shorter_statement_searchable(tmp_path, monkeypatch, statement, question):
+    """긴 기록이 먼저 와도 두 색인에서 짧은 주장과 2,000자 주장의 끝 낱말을 찾는다."""
+    monkeypatch.delenv("OPENCRAB_BM25_MAX_NODE_CHARS", raising=False)
+    store = _store(tmp_path)
+    props = {"log": "z" * 70000, "statement": statement, "pack_id": "pa"}
+    store.upsert_node_doc("claim", "Claim", "check", props)
+    hits, warnings = _db(store, question, ["pa"])
+    assert not warnings
+    assert [hit["node_id"] for hit in hits] == ["check"]
+    assert _shape(hits) == _shape(_oracle(store, question, ["pa"]))
+
+
 def test_token_round_trip_and_long_token_surrogate(tmp_path):
     store = _store(tmp_path)
     long_a = "가" * 600 + "나"
