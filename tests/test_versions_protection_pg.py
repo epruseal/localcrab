@@ -92,13 +92,17 @@ def mutation(db, table, trigger, sql):
     ('doc_nodes', 'ver_trg_docnode_own',
      "UPDATE doc_nodes SET properties=properties || jsonb_build_object('pack_id','other') WHERE node_id='law:A'",
      'target_doc_node_pack'),
-    ('vecs', 'ver_vtrg_upd',
+    ('vecs', 'ver_vtrg_own',
      "UPDATE vecs SET metadata=metadata || jsonb_build_object('pack_id','other') "
+     "WHERE node_id IN (SELECT source_id FROM content_sources WHERE role='chunk')",
+     'source_vector_mismatch'),
+    ('vecs', 'ver_vtrg_own',
+     "UPDATE vecs SET pack_id='other' "
      "WHERE node_id IN (SELECT source_id FROM content_sources WHERE role='chunk')",
      'source_vector_mismatch'),
 ])
 def test_verify_reports_wrong_json_pack(populated, table, trigger, sql, violation):
-    """문서나 벡터의 JSONB 팩만 달라도 전체 검증이 실패한다."""
+    """문서의 팩, 벡터의 JSONB 팩과 팩 열 가운데 하나만 달라도 전체 검증이 실패한다."""
     with mutation(populated, table, trigger, sql) as report:
         assert not report['ok'] and 'integrity_violations' in report['problems']
         assert {k: v for k, v in report['integrity'].items() if v} == {violation: 1}

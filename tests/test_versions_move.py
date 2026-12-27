@@ -293,6 +293,7 @@ def test_wm04_new_version_on_planned_target_between_batches(env, no_backup):
     ("target_doc", "target_doc_node_pack"),
     ("metadata", "source_vector_mismatch"),
     ("empty_metadata", "source_vector_mismatch"),
+    ("partition", "source_vector_mismatch"),
     ("document", "source_vector_mismatch"),
     ("missing", "source_vector_missing"),
 ])
@@ -312,6 +313,13 @@ def test_pack_checks_agree_on_one_bad_row(raw_env, change, violation):
                          "WHERE node_id = ?", (OTHER, sid))
         elif change == "empty_metadata":
             conn.execute(f"UPDATE {env.vec._table} SET metadata = '' WHERE node_id = ?", (sid,))
+        elif change == "partition":
+            # vec0은 파티션 열을 고치지 못한다. 같은 행을 다른 파티션에 다시 넣는다.
+            kept = "embedding, document, metadata"
+            row = conn.execute(f"SELECT {kept} FROM {env.vec._table} WHERE node_id = ?", (sid,)).fetchone()
+            conn.execute(f"DELETE FROM {env.vec._table} WHERE node_id = ?", (sid,))
+            conn.execute(f"INSERT INTO {env.vec._table} (node_id, pack_id, {kept}) VALUES (?, ?, ?, ?, ?)",
+                         (sid, OTHER, *row))
         elif change == "document":
             conn.execute(f"UPDATE {env.vec._table} SET document = 'changed' WHERE node_id = ?", (sid,))
         else:
@@ -348,6 +356,21 @@ def test_pack_checks_scope_both_ends_of_evidence(raw_env):
     assert vmove.mismatches(env.conn, ["law:A", "law:B"], env.vec._table) == full
     assert vmove.mismatches(env.conn, ["law:A"], env.vec._table) == {"evidence_pack": 1}
     assert vmove.mismatches(env.conn, ["law:C"], env.vec._table) == {}
+
+
+def test_pack_checks_read_the_pack_of_the_edge_end(raw_env):
+    """엣지 끝의 노드가 다른 팩이면, 그 엣지를 가진 대상의 검증이 센다."""
+    env = raw_env
+    env.record(batch(law_item("law:A")))
+    cite(env, "law:B", "law:A", edge=True)
+    with shared_write_unit(env.sql) as conn:
+        conn.execute("DROP TRIGGER ver_trg_node_own")
+        conn.execute("UPDATE graph_nodes SET properties = json_set(properties, '$.pack_id', ?) "
+                     "WHERE node_id = 'law:A'", (OTHER,))
+        conn.execute(vschema.expected_triggers()["ver_trg_node_own"])
+    assert env.violations() == {"target_node_pack": 1, "content_edge_pack": 1}
+    assert vmove.mismatches(env.conn, ["law:B"], env.vec._table) == {"content_edge_pack": 1}
+    assert vmove.mismatches(env.conn, ["law:A"], env.vec._table) == {"target_node_pack": 1}
 
 
 def test_wm05_targets_only_change_is_not_caught_by_triggers(env):
