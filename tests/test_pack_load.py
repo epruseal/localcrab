@@ -3145,7 +3145,7 @@ def _write_jsonl_chunks_tmp(rows):
 class _NullDocs:
     """벡터 회수 시험에서 노드가 없는 문서 저장소를 대신한다."""
 
-    def foreign_node_ids(self, ids, pack_id, *, graph):
+    def foreign_node_ids(self, ids, pack_id, *, graph, sources=False):
         return set()
 
     def upsert_source(self, *a, **kw):

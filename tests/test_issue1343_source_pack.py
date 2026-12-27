@@ -169,7 +169,9 @@ def test_load_warns_but_keeps_the_row(dep, tmp_path, caplog, incremental, graph_
             dep.docs.delete_node_doc("evidence", "d")
         assert dep.docs.get_node_doc("evidence", "d") is None
     _node(dep, "u", {"text": LAST}, SECOND)
+    _load(dep, tmp_path, PACK, [_chunk("solo", FIRST, "solo")])  # 다른 팩에 노드 없이 원문만 있다(#1358).
     rows = [_chunk("u", LAST, "u"), _chunk("part", FIRST, "u"), _chunk("missing", LAST, "report"),
+            _chunk("points", LAST, "solo"),
             _chunk("other", LAST, "d"), _chunk("another", FIRST, "d")]
     for _ in range(2 if incremental else 1):
         caplog.clear()

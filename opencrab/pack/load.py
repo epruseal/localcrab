@@ -86,6 +86,7 @@ from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.builder import (
     VECTOR_OF_SOURCE,
     OntologyBuilder,
+    discard_failed_vector,
     load_write_failures,
     node_vector_metadata,
     store_write_succeeded,
@@ -4660,16 +4661,32 @@ class _ChunkRows(_FirstRows):
 
 def _filter_chunk_owners(docs, pack_name: str, ids: list[str], *columns: list) -> set[str]:
     """한 번에 소유를 확인한다. 거부한 행은 벡터와 변경 종류도 같은 자리에서 뺀다."""
-    blocked = docs.foreign_node_ids(ids, pack_name, graph=True)
+    blocked = docs.foreign_node_ids(ids, pack_name, graph=True, sources=True)
     if not blocked:
         return blocked
     if not columns:  # 한 건의 쓰기
-        raise ValueError("A node of another pack owns this id.")
+        raise ValueError("A node or a source of another pack owns this id.")
     keep = [i for i, key in enumerate(ids) if key not in blocked]
     for column in (ids, *columns):
         column[:] = [column[i] for i in keep]
     log.warning("청크 거부(%s) %d reason=foreign_pack_identity", pack_name, len(blocked))
     return blocked
+
+
+def _undo_chunk_vector(vec, docs, pack_name: str, sid: str, txt: str) -> None:
+    """벡터를 쓴 뒤 원문을 저장하지 못한 청크의 칸을 저장된 원문에 맞춘다(#1358).
+
+    원문이 없으면 지운다. 옛 원문이 있으면 그 글로 다시 써서 의미 검색에 남긴다.
+    """
+    try:
+        source = docs.get_source(sid)
+        if source is None:
+            vec.delete([sid], pack_id=pack_name)
+        elif source["text"] != txt:
+            # `source`만 있는 옛 원문도 이 팩의 것이다. 벡터의 소유 팩은 `pack_id`로 적는다.
+            vec.upsert_texts(texts=[source["text"]], ids=[sid], metadatas=[{**source["metadata"], "pack_id": pack_name}])
+    except Exception:  # noqa: BLE001 -- 원래 쓰기의 오류만 보고한다.
+        pass
 
 
 def _note_chunk_target(targets: Counter, row: dict) -> None:
@@ -4775,6 +4792,7 @@ def load_chunks(
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
     b_metas: list[dict] = []
+    placed: set[str] = set()  # 벡터를 쓴 청크. 저장소마다 따로 커밋할 때만 채운다.
 
     def flush_single(sid: str, txt: str, meta: dict, vector: Any = None) -> bool:
         """청크 1건 upsert. 성공 시 True — **doc 쓰기까지 성공해야** True다.
@@ -4808,15 +4826,19 @@ def load_chunks(
         try:
             _filter_chunk_owners(docs, pack_name, [sid])
             vec.upsert_texts(texts=[txt], ids=[sid], metadatas=[meta])
+            placed.add(sid)
             ingested()
         except Exception as exc2:
             first_rows.failed.add(sid)
+            if sid in placed:
+                _undo_chunk_vector(vec, docs, pack_name, sid, txt)
             log.warning("청크 개별 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc2)
             return False
         try:
             docs.upsert_source(sid, txt, meta)
         except Exception as exc3:
             first_rows.failed.add(sid)
+            _undo_chunk_vector(vec, docs, pack_name, sid, txt)
             log.warning("청크 doc 쓰기 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc3)
             return False
         ok += 1
@@ -4876,6 +4898,7 @@ def load_chunks(
                 if not b_ids:
                     return
                 vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
+                placed.update(b_ids)
                 ingested()
             except Exception as exc:
                 # 배치 실패 시 건별 재시도 (1건 결함이 배치 전체를 날리지 않게)
@@ -4890,6 +4913,7 @@ def load_chunks(
                         docs.upsert_source(sid, txt, meta)
                     except Exception as exc3:
                         first_rows.failed.add(sid)
+                        _undo_chunk_vector(vec, docs, pack_name, sid, txt)
                         log.warning("청크 doc 쓰기 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc3)
                     else:
                         ok += 1
@@ -5025,6 +5049,7 @@ def load_chunks_incremental(
     b_texts: list[str]  = []
     b_ids:   list[str]  = []
     b_metas: list[dict] = []
+    placed: set[str] = set()  # 벡터를 쓴 청크. 저장소마다 따로 커밋할 때만 채운다.
     b_kinds: list[str]  = []      # "new" | "txt" — flush 후 c_new/c_txt 반영용
 
     # R1(#142 재리뷰): text·meta 가 라이브와 동일해도 **벡터만** 유실됐을 수
@@ -5072,15 +5097,19 @@ def load_chunks_incremental(
         try:
             _filter_chunk_owners(docs, pack_name, [sid])
             vec.upsert_texts(texts=[txt], ids=[sid], metadatas=[meta])
+            placed.add(sid)
             ingested()
         except Exception as exc2:
             first_rows.failed.add(sid)
+            if sid in placed:
+                _undo_chunk_vector(vec, docs, pack_name, sid, txt)
             log.warning("청크 개별 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc2)
             return
         try:
             docs.upsert_source(sid, txt, meta)
         except Exception as exc3:
             first_rows.failed.add(sid)
+            _undo_chunk_vector(vec, docs, pack_name, sid, txt)
             log.warning("청크 doc 쓰기 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc3)
             return
         if kind == "new":
@@ -5145,6 +5174,7 @@ def load_chunks_incremental(
             if not b_ids:
                 return
             vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
+            placed.update(b_ids)
             ingested()
         except Exception as exc:
             # 배치 실패 시 건별 재시도 (1건 결함이 배치 전체를 날리지 않게)
@@ -5158,6 +5188,7 @@ def load_chunks_incremental(
                     docs.upsert_source(sid, txt, meta)
                 except Exception as exc3:
                     first_rows.failed.add(sid)
+                    _undo_chunk_vector(vec, docs, pack_name, sid, txt)
                     log.warning("청크 doc 쓰기 오류(%s) %s: %s", pack_name, (sid if shared is not None else sid[:8]), exc3)
                     continue
                 if kind == "new":
@@ -5588,12 +5619,17 @@ def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written, *,
         log.warning("원문이 없는 칸을 노드의 글로 쓰지 못함(%s) %d건 reason=%s error=%s",
                     pack_name, len(keys), reason, error)
 
-    def write_slots(batch: list[tuple[str, tuple[str, dict]]]) -> None:
+    def write_slots(batch: list[tuple[str, tuple[str, dict]]], *, retry: bool = False) -> None:
         nonlocal done
         texts = [text for _node_id, (text, _meta) in batch]
         with embeddings.embedded_first(vec, texts), write_unit():
-            vec.upsert_texts(texts=texts, metadatas=[meta for _node_id, (_text, meta) in batch],
-                             ids=[node_id for node_id, _slot in batch])
+            try:
+                vec.upsert_texts(texts=texts, metadatas=[meta for _node_id, (_text, meta) in batch],
+                                 ids=[node_id for node_id, _slot in batch])
+            except Exception:
+                if retry:
+                    discard_failed_vector(vec, batch[0][0], pack_name, texts[0])
+                raise
             written()
         done += len(batch)
 
@@ -5619,7 +5655,7 @@ def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written, *,
         except Exception:  # noqa: BLE001 -- 한 글의 실패가 같은 묶음의 칸을 비우지 않게 하나씩 다시 쓴다.
             for item in batch:
                 try:
-                    write_slots([item])
+                    write_slots([item], retry=True)
                 except Exception as exc:  # noqa: BLE001
                     fail([item[0]], "node_vector_write_failed", type(exc).__name__)
     return done, failed

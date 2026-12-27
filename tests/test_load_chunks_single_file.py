@@ -2,7 +2,7 @@
 
 벡터와 doc 저장소가 한 ``SharedSqliteFile``을 나눠 쓰면 ``load_chunks``는 배치(와 건별 재시도)를 한
 트랜잭션에 넣고 예외를 삼키지 않는다. 한 건의 쓰기가 실패하면 그 건은 벡터 행도 doc 행도 남지
-않는다. 다섯 파일 구조(대조군)는 doc 쓰기 실패 건에 벡터 행이 남는다(현재 동작).
+않는다. 다섯 파일에서는 원문 쓰기가 실패하면 먼저 쓴 벡터를 지운다(#1358).
 
 시험 DB의 초기 벡터와 doc 행은 0이다. 배치 크기 B=8, 총 청크 N=19로 가득 찬 배치 둘과 부분 배치를 덮는다.
 """
@@ -523,18 +523,13 @@ def test_without_injection_every_chunk_is_written(env):
 
 # 첫 배치 안(c3), 둘째 배치 안(c11), 마지막 부분 배치 안(c17)
 @pytest.mark.parametrize("bad", ["c3", "c11", "c17"])
-def test_doc_write_failure_leaves_no_vector_row_only_on_single_file(env, bad):
+def test_doc_write_failure_leaves_no_vector_row_on_either_layout(env, bad):
     env.inject_doc_error(bad)
     ok, err = env.run()
     assert (ok, err) == (N - 1, 1)
     vec_ids, doc_ids = env.ids()
-    assert bad not in doc_ids
-    if env.layout == "single":
-        assert bad not in vec_ids
-        assert vec_ids == doc_ids and len(doc_ids) == N - 1
-    else:
-        # 대조군: 벡터 배치가 먼저 커밋되므로 실패한 건의 벡터 행이 고아로 남는다.
-        assert vec_ids - doc_ids == {bad}
+    assert bad not in vec_ids and bad not in doc_ids
+    assert vec_ids == doc_ids and len(doc_ids) == N - 1
 
 
 @pytest.mark.parametrize("bad", ["c3", "c11"])
