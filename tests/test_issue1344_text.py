@@ -89,3 +89,17 @@ def test_source_only_update(dep):  # noqa: F811
         answer = ingest(dep, text=body, source_id="note", text_as_node=False)
         assert answer["status"] == "ok" and answer["text_ingested"] and answer["evidence_node"] == "note"
         assert dep.docs.get_source("note")["text"] == stored(dep, "note")["text"] == body
+
+
+@pytest.mark.parametrize("as_node", [True, False])
+@pytest.mark.parametrize("broken", ["docs", "graph"])
+def test_an_unreadable_legacy_id_does_not_stop_the_request(dep, caplog, broken, as_node):  # noqa: F811
+    """옛 id를 읽지 못하면 새 id로 쓴다. 함께 보낸 노드도 잃지 않고, 옛 id의 다른 글도 덮지 않는다."""
+    old = own_text_id(PACK, hashlib.sha1(b"abacus").hexdigest())
+    ingest(dep, source_id=old, title="a", text="bacus", text_as_node=broken == "graph")
+    name = {"docs": "get_source_scoped_exact", "graph": "get_node_by_id_scoped"}[broken]
+    node = {"space": "concept", "node_type": "Topic", "node_id": "fern", "properties": {"name": "fern"}}
+    with patch.object(getattr(dep, broken), name, side_effect=RuntimeError("secret")):
+        answer = ingest(dep, nodes=[node], title="ab", text="acus", text_as_node=as_node)
+    assert answer["evidence_node"] not in (None, old) and stored(dep, "fern") and stored(dep, old)["text"] == "bacus"
+    assert "legacy text id not checked error_type=RuntimeError" in caplog.text and "secret" not in caplog.text

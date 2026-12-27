@@ -2108,6 +2108,18 @@ _CREATE_PARTIAL_ERROR = (
 )
 
 
+def _has_titled_text(ctx: dict[str, Any], source_id: str, pack_id: str, title: str, text: str) -> bool:
+    """Does the id from before #1344 hold this title and this text?"""
+    docs = ctx.get("docs")
+    source = docs.get_source_scoped_exact(source_id, [pack_id]) if getattr(docs, "available", False) else None
+    if source:
+        return (source["metadata"].get("title"), source["text"]) == (title, text)
+    # The default path stores only a TextUnit.
+    node = ctx["graph"].get_node_by_id_scoped(source_id, [pack_id]) or {}
+    return (node.get("space"), node.get("node_type"), node.get("title"), node.get("text")) == (
+        "evidence", "TextUnit", title, text)
+
+
 def _text_source_id(
     pack_id: str, title: str | None, text: str | None, ctx: dict[str, Any] | None = None,
 ) -> str | None:
@@ -2120,19 +2132,12 @@ def _text_source_id(
     old = own_text_id(pack_id, hashlib.sha1((title + text).encode()).hexdigest())
     if not title:
         return old
-    if ctx is not None:
-        docs = ctx.get("docs")
-        source = docs.get_source_scoped_exact(old, [pack_id]) if getattr(docs, "available", False) else None
-        if source:
-            if source["text"] == text and source["metadata"].get("title") == title:
-                return old
-        else:
-            # The default path stores only a TextUnit.
-            node = ctx["graph"].get_node_by_id_scoped(old, [pack_id])
-            if node and node.get("space") == "evidence" and node.get("node_type") == "TextUnit" and (
-                node.get("title"), node.get("text")
-            ) == (title, text):
-                return old
+    try:
+        if ctx is not None and _has_titled_text(ctx, old, pack_id, title, text):
+            return old
+    except Exception as exc:  # noqa: BLE001
+        # The write checks the owner of its id again. A new id can repeat a text, but it cannot replace one.
+        logger.warning("legacy text id not checked error_type=%s", type(exc).__name__)
     # No untitled UTF-8 text can start with this byte, even if it contains the same JSON.
     framed = b"\xff" + json.dumps([title, text], ensure_ascii=False, separators=(",", ":")).encode()
     return own_text_id(pack_id, hashlib.sha1(framed).hexdigest())
