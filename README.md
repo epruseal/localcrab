@@ -225,6 +225,8 @@ opencrab serve --transport http --host 127.0.0.1 --port <port> --allow-query-tok
 
 명시 id와 조건 선택은 함께 지정하지 않는다. `--where`는 키가 존재하고 값의 문자열이 같을 때만 선택한다. 경계 간선이 있으면 거부하며 `--with-neighbors`는 원 팩의 이웃까지 선택을 확장한다.
 
+노드 문서가 없어도 옮길 수 있다. 문서가 있는데 소유 팩이 빠졌으면 `node_doc_without_pack`으로 거부한다. 다른 팩이 적힌 경우는 `mixed_pack_or_alias`다. 소유 팩이 빠졌으면 [이관 절차](./docs/migrations.md#팩-등록부가-없던-시기의-데이터)에 따라 원본을 다시 적재한다.
+
 판본 행이 있는 팩도 옮긴다([#808 설계](./docs/issue-808-write-contract.md) 11.2절). 선택 단위는 논리 대상이다. 논리 대상 하나를 고르면 그 판본, 과거 개정본을 포함한 모든 개정본 노드, 원문과 청크 원문, 벡터, 노드 문서, 개정본에서 나가는 간선이 한 배치 트랜잭션에서 함께 옮겨진다.
 
 - 개정본 노드(`vrev:`)를 `--node-id`나 `--node-ids-file`로 직접 고르면 논리 대상을 함께 주어도 `version_move_partial_selection`으로 거부한다. 조건 선택은 그 개정본의 논리 대상도 조건이 고를 때만 받는다.

@@ -484,3 +484,29 @@ def test_node_file_preserves_spaces(env, tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert env.graph.get_node_by_id_scoped(" a ", ["destination-long"])
     assert env.graph.get_node_by_id_scoped("a", ["alpha"])
+
+
+@pytest.mark.parametrize("state,reason", [
+    ("matching", None), ("absent", None), ("other", "mixed_pack_or_alias"), ("missing", "node_doc_without_pack"),
+    ("pending", "node_doc_without_pack"),
+])
+def test_move_checks_node_document_owner(env, state, reason):
+    """문서가 없는 경우와 문서에서 팩만 빠진 경우를 가른다. 거부한 계획은 쓰지 않는다."""
+    with env.shared.unit_of_work():
+        if state == "absent":
+            env.conn.execute("DELETE FROM doc_nodes WHERE node_id='a'")
+        elif state in ("missing", "pending"):
+            env.conn.execute("UPDATE doc_nodes SET properties=json_remove(properties, '$.pack_id') WHERE node_id='a'")
+        elif state == "other":
+            env.conn.execute("UPDATE doc_nodes SET properties=json_set(properties, '$.pack_id', 'other') WHERE node_id='a'")
+        if state in ("absent", "other", "missing"):
+            bm25.reindex_key(env.conn, env.docs._row_to_node, "resource", "a")
+
+    before = env.conn.total_changes
+    if reason is None:
+        assert _plan(env)["ids"] == ["a", "z"]
+    else:
+        with pytest.raises(MoveConflictError, match=f"^{reason}$"):
+            _plan(env)
+    assert env.conn.total_changes == before
+    assert not env.backups and not env.manifest.exists()

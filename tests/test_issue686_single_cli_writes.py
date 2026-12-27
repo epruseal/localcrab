@@ -314,7 +314,7 @@ def test_a_load_repairs_rows_without_a_pack_only_in_five_files(world):
     world.close()
     if world.layout == "single":
         assert errors
-        assert _hits(world.audit()) == {"rows_without_pack": 2}
+        assert _hits(world.audit()) == {"rows_without_pack": 3}
     else:
         assert not errors
         assert _hits(world.audit()) == {}

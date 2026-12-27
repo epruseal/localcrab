@@ -22,8 +22,8 @@ import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator
-from contextlib import closing, contextmanager, suppress
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -167,6 +167,63 @@ def check_import(settings: Settings) -> list[Source]:
         return sources
 
 
+def _unowned_sources(conn: sqlite3.Connection, sources: list[Source], held: dict[Path, sqlite3.Connection] | None) -> int:
+    """팩 색인에서 찾은 누락 후보만 본다. source가 있을 때만 등록부를 읽는다."""
+    from opencrab.pack import audit
+    from opencrab.stores._legacy_data import _connect_read_only
+
+    table = audit._Table(conn, "doc_sources", "source_id", "metadata", False)
+    registered: set[str] | None = None
+    count = 0
+    for (tag,) in conn.execute(f"SELECT {audit._source_tag(table)} FROM {table.scan} WHERE {table.unowned}"):
+        if tag is not None and registered is None:
+            path = next(item.path for item in sources if item.name == "opencrab.db")
+            with nullcontext(held[path]) if held is not None else closing(_connect_read_only(path)) as registry:
+                registered = set()
+                if registry.execute("PRAGMA main.table_info(packs)").fetchone():
+                    registered = {str(row[0]) for row in registry.execute("SELECT pack_id FROM packs")}
+        if audit._registered_source(tag, registered or ()) is None:
+            count += 1
+    return count
+
+
+def owner_warning(settings: Settings, sources: list[Source], held: dict[Path, sqlite3.Connection] | None = None) -> str:
+    """문서와 벡터의 소유 누락을 진단과 같은 식으로 센다. 잠근 파일은 다시 열지 않는다."""
+    from opencrab.pack import audit
+    from opencrab.stores._legacy_data import _connect_read_only
+
+    counts = dict.fromkeys(("doc_nodes", "doc_sources", "vectors"), 0)
+    vector_path = _vector_path(settings)
+    with _one_error():
+        for item in sources:
+            if item.name != "doc_store.db" and item.path != vector_path:
+                continue
+            with nullcontext(held[item.path]) if held is not None else closing(_connect_read_only(item.path)) as conn:
+                if item.name == "doc_store.db":
+                    if conn.execute("PRAGMA main.table_info(doc_nodes)").fetchone():
+                        table = audit._Table(conn, "doc_nodes", "node_id", "properties", False)
+                        counts["doc_nodes"] = conn.execute(f"SELECT count(*) FROM {table.scan} WHERE {table.unowned}").fetchone()[0]
+                    if conn.execute("PRAGMA main.table_info(doc_sources)").fetchone():
+                        counts["doc_sources"] = _unowned_sources(conn, sources, held)
+                if item.path == vector_path:
+                    vectors, reason = audit._vectors(conn, settings.vector_collection)
+                    if vectors is not None:
+                        missing = [chunk for chunk, owner in vectors.owners.items() if owner is None]
+                        if missing:
+                            counts["vectors"] = conn.execute(
+                                f"SELECT count(*) FROM {vectors.rowids} WHERE chunk_id IN (SELECT value FROM json_each(?))",
+                                (json.dumps(missing),)).fetchone()[0]
+                    elif reason == "vector_layout_unknown":
+                        raise layout.LayoutError("Cannot check the vector owners. Check VECTOR_COLLECTION and the vector table.")
+    if not any(counts.values()):
+        return ""
+    summary = ", ".join(f"{name}={count}" for name, count in counts.items())
+    return (f"Rows without an owner pack: {summary}. The single file can refuse later writes to these rows. "
+            "If graph rows lack a pack id, run 'opencrab packs backfill-pack-id' on the separate files. "
+            "Review the plan and add --apply. Then reload the original data and check again. "
+            "Only --apply --accept-unowned imports these rows unchanged.")
+
+
 @contextmanager
 def _held(paths: list[Path]) -> Iterator[dict[Path, sqlite3.Connection]]:
     """DB마다 독점 잠금을 쥔 연결 하나를 연다. WAL의 DB는 다른 프로세스가 열고만 있어도 얻지 못한다."""
@@ -289,15 +346,20 @@ def _run(mode: str) -> Iterator[_Run]:
     run.event("completed")
 
 
-def _import(settings: Settings, root: Path, run: _Run) -> None:
+def _import(settings: Settings, root: Path, run: _Run, accept_unowned: Callable[[str], None] | None) -> None:
     sources = check_import(settings)  # 잠금을 기다리는 동안 바뀌었을 수 있다.
-    layout.discard_staging(root)
-    layout.drop_kept_folder(root)
     with tempfile.TemporaryDirectory(prefix="single-root.work-", dir=root) as folder:
         work = Path(folder)
         if not has_links(work):
             raise layout.LayoutError("the file system of the folder has no hard links")
         with _held([item.path for item in sources]) as held:
+            warning = owner_warning(settings, sources, held)
+            if warning:
+                if accept_unowned is None:
+                    raise layout.LayoutError(warning)
+                accept_unowned(warning)
+            layout.discard_staging(root)
+            layout.drop_kept_folder(root)
             merged = _build(settings, held, sources, work)
             run.event("copy")
             moved = [item.kept for item in sources if item.kept]
@@ -315,16 +377,24 @@ def _import(settings: Settings, root: Path, run: _Run) -> None:
     _drop_caches(root, moved)
 
 
-def import_folder(settings: Settings) -> str:
-    """가져오기를 하거나, 끊긴 가져오기를 마저 한다. 마친 명령의 이름을 돌려준다."""
+def import_folder(settings: Settings, *, accept_unowned: Callable[[str], None] | None = None) -> str:
+    """가져오기를 하거나, 끊긴 가져오기를 마저 한다. 마친 명령의 이름을 돌려준다.
+
+    ``accept_unowned``를 주면 소유 누락을 받아들이고 경고 문장을 이 함수에 넘긴다.
+    """
     with _run(layout.IMPORT) as run:
-        done = _place_import(settings, run)
+        # 이미 보이는 누락은 잠금 파일도 만들기 전에 거부한다. 옮기기 직전에 잠근 연결로 다시 본다.
+        if accept_unowned is None and not layout.unfinished(_root(settings)):
+            warning = owner_warning(settings, check_import(settings))
+            if warning:
+                raise layout.LayoutError(warning)
+        done = _place_import(settings, run, accept_unowned)
         _open_once(settings)
         run.event("check")
         return done
 
 
-def _place_import(settings: Settings, run: _Run) -> str:
+def _place_import(settings: Settings, run: _Run, accept_unowned: Callable[[str], None] | None) -> str:
     with _one_error():
         root = _refuse_settings(settings)
         with file_lock(layout.LAYOUT_LOCK, str(root), timeout=_LOCK_WAIT):
@@ -339,7 +409,7 @@ def _place_import(settings: Settings, run: _Run) -> str:
                 done = layout.IMPORT
                 with write_lock(str(root), timeout=_LOCK_WAIT):
                     settings.detect_single_file()
-                    _import(settings, root, run)
+                    _import(settings, root, run, accept_unowned)
         settings.detect_single_file()
     return done
 

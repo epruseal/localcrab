@@ -3574,7 +3574,8 @@ def storage() -> None:
 @storage.command("import")
 @click.option("--undo", is_flag=True, help="Move the separate files back. Content written after the import stays aside.")
 @click.option("--apply", "apply_changes", is_flag=True, help="Change the folder. The default only checks it.")
-def storage_import(undo: bool, apply_changes: bool) -> None:
+@click.option("--accept-unowned", is_flag=True, help="Import documents, sources and vectors without a pack id.")
+def storage_import(undo: bool, apply_changes: bool, accept_unowned: bool) -> None:
     """Move the separate database files of LOCAL_DATA_DIR into one file.
 
     Stop every service and command that uses the folder first. The default
@@ -3595,7 +3596,7 @@ def storage_import(undo: bool, apply_changes: bool) -> None:
             single_import.undo_import(cfg)
             said = ["The separate files are back. The single database is in a folder with the name single-root.undone-<time>."]
         elif apply_changes:
-            done = single_import.import_folder(cfg)
+            done = single_import.import_folder(cfg, accept_unowned=_say if accept_unowned else None)
             said = [f"The folder uses one file now. The old files are in {layout.KEPT}. Start the services and check the content. "
                     "Then delete that folder, or go back with 'opencrab storage import --undo --apply'."]
             if done != layout.IMPORT:
@@ -3611,7 +3612,12 @@ def storage_import(undo: bool, apply_changes: bool) -> None:
             vectors = single_import.missing_vectors(cfg)
             if vectors:
                 said.append(f"There is no vector database at {vectors}. If the services use another VECTOR_DB_FILE, set it here too.")
-            said.append("Nothing was changed. Stop the services, then add --apply.")
+            warning = single_import.owner_warning(cfg, sources)
+            if warning:
+                said.append(warning)
+                said.append("Nothing was changed.")
+            else:
+                said.append("Nothing was changed. Stop the services, then add --apply.")
     except (layout.LayoutError, KeyboardInterrupt) as exc:
         _say((f"Cannot change {cfg.local_data_dir}: {str(exc) or 'interrupted'}", "red"), to=err_console)
         midway = isinstance(exc, layout.StartedError) or layout.stopped_midway(cfg.local_data_dir)

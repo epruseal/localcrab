@@ -930,3 +930,94 @@ def test_import_log_error_preserves_result(five, setup):
     undo = run_cli(five.folder, *_IMPORT, "--undo", "--apply", setup=setup)
     assert not undo.stderr and "The separate files are back" in undo.stdout
     check_content(five, single=False)
+
+
+@pytest.mark.parametrize("table,file", [
+    ("doc_nodes", "vectors.db"), ("doc_sources", "vectors.db"),
+    ("vectors", "vectors.db"), ("vectors", "doc_store.db"), ("vectors", "custom.db"),
+])
+def test_import_checks_owners_before_moving_any_file(new, monkeypatch, table, file):  # noqa: F811
+    """한 표에만 소유 팩이 없다. 확인과 거부는 파일을 보존하고 강제 이관은 같은 수를 남긴다."""
+    from opencrab.pack.audit import audit_packs
+
+    monkeypatch.setenv("VECTOR_DB_FILE", file)
+    fill(new, VECTOR_DB_FILE=file)
+    cfg = settings_for(new, VECTOR_DB_FILE=file)
+    stores = _make_four(cfg)
+    try:
+        _, docs, vec, _ = stores
+        docs.upsert_node_doc("concept", "Entity", "old", {"pack_id": "[old]"})
+        if table == "doc_nodes":
+            docs.upsert_node_doc("concept", "Entity", "missing", {})
+        elif table == "doc_sources":
+            docs.upsert_source("missing", "sample", {})
+        else:
+            vec.upsert_texts(["sample"], metadatas=[{}], ids=["missing"])
+    finally:
+        _close_all(stores)
+
+    counts = {name: int(name == table) for name in ("doc_nodes", "doc_sources", "vectors")}
+    before = snapshot(new)
+    for args, expected in (([], 0), (["--apply"], 1), (["--apply", "--accept-unowned"], 0)):
+        code, said = command(*args)
+        assert code == expected, said
+        assert all(f"{name}={count}" in said for name, count in counts.items()), said
+        if "--accept-unowned" not in args:
+            assert "--accept-unowned" in said and "backfill-pack-id" in said and "reload" in said
+            assert snapshot(new) == before
+    tables = audit_packs(settings_for(new, VECTOR_DB_FILE=file), None)["checks"]["rows_without_pack"]["tables"]
+    assert {name: tables.get(name, {}).get("count", 0) for name in counts} == counts
+
+
+def test_import_rechecks_owners_after_taking_locks(five, monkeypatch):
+    """사전 확인 뒤에 원문의 팩이 빠지면 잠근 원본에서 거부한다."""
+    from opencrab.stores import single_import
+
+    def change():
+        with closing(sqlite3.connect(five.folder / "doc_store.db")) as conn:
+            conn.execute("UPDATE doc_sources SET metadata = '{}'")
+            conn.commit()
+
+    patched(monkeypatch, single_import, "_held", before=change)
+    code, said = command("--apply")
+    assert code == 1 and "doc_sources=1" in said, said
+    assert not (five.folder / KEPT).exists() and not (five.folder / "single.db").exists()
+
+
+@pytest.mark.parametrize("case", ["registered", "filename", "array", "no_registry"])
+def test_import_uses_registered_source_only_when_pack_id_is_absent(five, case):
+    """등록된 팩을 source에 적은 옛 원문은 이관한 뒤에도 그 팩으로 다시 쓸 수 있다."""
+    from opencrab.stores.sql_store import shared_write_unit
+
+    metadata: dict[str, object] = {"source": "notes.txt" if case == "filename" else five.pack}
+    if case == "array":
+        metadata["pack_id"] = []
+    with closing(sqlite3.connect(five.folder / "doc_store.db")) as conn:
+        conn.execute("UPDATE doc_sources SET metadata = ? WHERE source_id = 'src1'", (json.dumps(metadata),))
+        conn.commit()
+    if case == "no_registry":
+        with closing(sqlite3.connect(five.folder / "opencrab.db")) as conn:
+            conn.execute("DROP TABLE packs")
+            conn.commit()
+
+    before = snapshot(five.folder)
+    for args, expected in (((), 0), (("--apply",), 0 if case == "registered" else 1)):
+        code, said = command(*args)
+        assert code == expected, said
+        if case == "registered":
+            assert "Rows without" not in said, said
+        else:
+            assert "Rows without an owner pack" in said and "doc_sources=1" in said, said
+            assert snapshot(five.folder) == before
+    if case != "registered":
+        return
+
+    stores = _make_four(settings_for(five.folder))
+    try:
+        _, docs, _, sql = stores
+        with shared_write_unit(sql):
+            sql.shared_file.validate_pack_writes({five.pack: sql.shared_file.pack_incarnation(five.pack)})
+            docs.upsert_source("src1", "revised text", {"pack_id": five.pack})
+        assert docs.get_source("src1")["text"] == "revised text"
+    finally:
+        _close_all(stores)
