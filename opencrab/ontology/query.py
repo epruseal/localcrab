@@ -42,6 +42,7 @@ from opencrab.ontology import claim_status as _claim_status
 from opencrab.ontology import leg_failure as _leg_failure
 from opencrab.ontology import result_text as _result_text
 from opencrab.ontology.builder import node_vector_metadata
+from opencrab.ontology.code_spell import as_asked
 from opencrab.ontology.impact import node_name
 from opencrab.ontology.leg_failure import LegFailedError
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
@@ -1189,7 +1190,7 @@ def _without_fork_sources(question: str, hits: list[dict[str, Any]]) -> list[dic
             shown = without_fork_source(hit.get("properties") or {})
             if len(shown) != len(hit.get("properties") or {}):
                 text = _bm25_mod._node_text({**hit, "properties": shown})
-                if set(terms).isdisjoint(tokenize(text)):
+                if set(terms).isdisjoint(tokenize(as_asked(question, text))):
                     continue
                 hit = {**hit, "properties": shown, "text": text}
                 hit.pop(RARE_NAME, None)
@@ -2480,7 +2481,8 @@ class HybridQuery:
                 )
 
             absent = _article_refs.missing(
-                question, stored(merged, results), _article_refs.model_names(question, found.absent_names))
+                question, (as_asked(question, text) for text in stored(merged, results)),
+                _article_refs.model_names(question, found.absent_names))
             absent += _article_refs.of_other_laws(
                 question, (stored([item], [result]) for item, result in zip(merged, results)))
             if absent:

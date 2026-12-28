@@ -22,6 +22,7 @@ from collections.abc import Callable, Container, Iterable, Mapping, Set
 from typing import Any
 
 from opencrab.common.provenance import without_object
+from opencrab.ontology.code_spell import codes, split_names
 from opencrab.ontology.pack_provenance import in_pack_scope, scope_pack_id
 from opencrab.ontology.text_cues import (
     HANGUL_RE,
@@ -31,7 +32,9 @@ from opencrab.ontology.text_cues import (
     Form,
     WordCounts,
     WordHits,
+    code_phrases,
     names_before_endings,
+    names_before_words,
     question_names,
     question_words,
     sure_names,
@@ -102,27 +105,65 @@ def _said_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) ->
     The fragments of a word say nothing here, because a similar word has them too. The word of a name
     and an ending ("KT4417용") says the name, and so do its forms (#1379).
     """
-    ended = names_before_endings(question.lower())
+    ended, before = names_before_endings(question.lower()), names_before_words(question.lower())
     whole = {term: ended[token] for token, stems in question_words(question.lower()) if token in ended for term in (token, *stems)}
     said: dict[str, list[str]] = {name: [] for name in question_names(question)}
     for term, count in df.items():
         form = forms.get(term)
         # The ASCII part of "LG전자" is a name of the question and also a form of that word (#1154).
-        name = term if term in said else whole.get(term) or (whole.get(form.name, form.name) if form is not None and form.joined else "")
+        name = term if term in said else whole.get(term, "")
+        if not name and form is not None and form.joined:
+            name = before.get(form.name, "") if form.other else whole.get(form.name, form.name)
         if count > 0 and name in said:
             said[name].append(term)
     return said
 
 
-def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> dict[str, set[str]]:
+def unread_names(question: str) -> set[str]:
+    """Each word of the codes of ``question``, and each code in one word: what the documents with another form say (#1332)."""
+    return {word for code in codes(question) for word in (code.name, *code.node_words)}
+
+
+class RareNames(dict[str, set[str]]):
+    """The terms that say each rare name of a question (#1218)."""
+
+    as_asked: frozenset[str] = frozenset()  # The ones that are rare only in the form of the question (#1332).
+
+
+def rare_names(
+    question: str, df: Mapping[str, int], forms: dict[str, Form], as_asked: Mapping[str, int], respelled: Respelled,
+) -> RareNames:
     """The rare names of ``question`` that a document has, with the terms of ``df`` that say each (#1218).
 
     ``df`` counts the documents of the requested packs. The counts of a name and its joined
     forms add up, so a document with two of them counts twice and a name in ``RARE_NAME_DOCS``
     documents or fewer can stay without the mark, but a name in more never gets it.
+
+    ``as_asked`` counts only the documents with the form of the question (#1332). A name that is rare in it stays rare,
+    but only for these documents. Else many texts with another form would hide the text that the question names.
     """
-    said = _said_names(question, df, forms).items()
-    return {name: set(terms) for name, terms in said if terms and sum(df[t] for t in terms) <= RARE_NAME_DOCS}
+    def rare(df: Mapping[str, int], expanded: bool) -> dict[str, set[str]]:
+        found = {}
+        for name, terms in _said_names(question, df, forms).items():
+            if not terms:
+                continue
+            count = sum(df[t] for t in terms)
+            if expanded and count > RARE_NAME_DOCS and len(terms) > 1 and not respelled.df.keys().isdisjoint(terms):
+                # 원래 꼴로 이미 센 글에 다른 꼴로 읽은 낱말이 더 있어도 문서 수는 늘지 않는다.
+                group = set(terms)
+                for original, read in respelled.terms.values():
+                    extra = group.intersection(read) - original.keys()
+                    if extra:
+                        count -= len(extra) - int(group.isdisjoint(original))
+            if count <= RARE_NAME_DOCS:
+                found[name] = set(terms)
+        return found
+
+    every = rare(df, True)
+    own = {name: terms for name, terms in rare(as_asked, False).items() if name not in every}
+    found = RareNames({**every, **own})
+    found.as_asked = frozenset(own)
+    return found
 
 
 def absent_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> frozenset[str]:
@@ -130,15 +171,24 @@ def absent_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -
     return frozenset(name for name, terms in _said_names(question, df, forms).items() if not terms)
 
 
-def common_names(question: str, df: Mapping[str, int], forms: dict[str, Form]) -> frozenset[str]:
-    """The sure names of ``question`` that are not rare (#1322). ``df`` is as in ``rare_names``."""
-    said, sure = _said_names(question, df, forms).items(), sure_names(question)
-    return frozenset(name for name, terms in said if name in sure and sum(df[t] for t in terms) > RARE_NAME_DOCS)
+def common_names(question: str, df: Mapping[str, int], forms: dict[str, Form], rare: RareNames, too_many: bool = False) -> frozenset[str]:
+    """The sure names of ``question`` that are not ``rare`` (#1322). ``df`` is as in ``rare_names``.
+
+    ``too_many`` tells that more than ``MOST_RESPELLED`` documents write a code in another form (#1332). ``df`` does not
+    have them. With two codes nobody knows which one has the many documents, so neither is common for that reason.
+    """
+    said, sure = _said_names(question, df, forms).items(), sure_names(question) - rare.keys()
+    many = unread_names(question) if too_many and len(codes(question)) == 1 else set()
+    return frozenset(name for name, terms in said if name in sure and (name in many or sum(df[t] for t in terms) > RARE_NAME_DOCS))
 
 
-def name_marks(terms: Set[str], rare: Mapping[str, set[str]], sure: Set[str]) -> dict[str, Any]:
-    """The marks of a hit whose document has ``terms`` (#1218, #1322). ``rare`` comes from ``rare_names``."""
-    held = sorted(name for name, said in rare.items() if not said.isdisjoint(terms))
+def name_marks(terms: Set[str], rare: RareNames, sure: Set[str], as_asked: Set[str] | None = None) -> dict[str, Any]:
+    """The marks of a hit whose document has ``terms`` (#1218, #1322). ``rare`` comes from ``rare_names``.
+
+    ``as_asked`` are the terms without another form of a code (``Respelled.as_asked``), when they differ from ``terms``.
+    """
+    own = terms if as_asked is None else as_asked
+    held = sorted(name for name, said in rare.items() if not said.isdisjoint(own if name in rare.as_asked else terms))
     surely = tuple(name for name in held if name in sure)
     return {**({RARE_NAME: True} if held else {}), **({SURE_NAMES: surely} if surely else {})}
 
@@ -239,6 +289,70 @@ def bm25_score(
     return add_up(parts, slots or {})
 
 
+# #1332: a code that more documents of the scope write in another form is left as it is, because the search reads each of them again.
+MOST_RESPELLED = 300
+
+
+_REST_OF_WORD = re.compile(r"\w*")
+
+
+class Respelled:
+    """The documents that write a code of the question in another form, read in the form of the question (#1332).
+
+    ``add`` takes the terms of a document and its text. ``df`` is then the number of documents that each term
+    gets in addition. It also counts the sure names that the question splits ("kt4417" for "KT-4417").
+    ``own_df`` counts these names only in the documents with the form of the question.
+    """
+
+    def __init__(self, question: str, q_terms: Iterable[str]) -> None:
+        self._question, self._q_terms, self._names = question, frozenset(q_terms), split_names(question)
+        self.df: Counter[str] = Counter()
+        self.own_df: Counter[str] = Counter()
+        self.terms: dict[Any, tuple[Counter[str], Counter[str]]] = {}
+        self._said: dict[Any, tuple[set[str], set[str]]] = {}
+
+    def add(self, key: Any, terms: list[str], text: str, stored: Callable[[str], str] = str) -> None:
+        own = read = Counter(terms)
+        said = [(code, ways) for code in codes(self._question) if code.name in self._names and (ways := code.said(text))]
+        names, as_asked = {code.name for code, _ways in said}, {code.name for code, ways in said if code.asked.lower() in ways}
+        for code in codes(self._question):
+            # Only the words of the code change, so the other words of a long text are not split again.
+            lost: list[str] = []
+            got: list[str] = []
+            for match in code.found(text):
+                end = _REST_OF_WORD.match(text, match.end())[0]  # type: ignore[index]
+                lost += _tokenize(match[0] + end)
+                got += _tokenize(code.asked + end)
+            if lost != got:
+                read = read + Counter(map(stored, got))
+                read.subtract(map(stored, lost))
+                read, text = +read, code.read(text)
+        self.df.update((read.keys() & self._q_terms) - own.keys())
+        self.df.update(names)
+        self.own_df.update(as_asked)
+        self.terms[key], self._said[key] = (own, read), (names, as_asked)
+
+    def held(self, key: Any) -> set[str]:
+        """Each term that the document has in one of the two readings, and its split names."""
+        return self._said[key][0].union(*self.terms[key])
+
+    def as_asked(self, key: Any) -> set[str]:
+        """``held`` without the forms that the question does not have. "KT4417" does not say "KT-4417" here."""
+        return self.terms[key][0].keys() - self._names | self._said[key][1]
+
+    def score(self, key: Any, q_tokens: list[str], idf: dict[str, float], avgdl: float, slots: Slots) -> float:
+        """The better score of the two readings, so another form never costs a document its place."""
+        return max(bm25_score(q_tokens, tf, idf, tf.total(), avgdl, slots) for tf in self.terms[key])
+
+
+def says_phrase(tokens: list[str], counts: Mapping[str, int], phrases: Mapping[str, Set[tuple[str, ...]]]) -> bool:
+    """Whether ``tokens`` have one of ``phrases`` (``code_phrases``). ``counts`` are their counts."""
+    ends = phrases.keys() & counts.keys()
+    return bool(ends) and any(
+        token in ends and any(tuple(tokens[max(0, at - len(before)):at]) == before for before in phrases[token])
+        for at, token in enumerate(tokens))
+
+
 def _flatten_property_text(value: Any, tails: list[str], depth: int = 0) -> list[str]:
     """Return the original parts and collect the tails of long strings."""
     if value is None or depth > 2:
@@ -322,6 +436,7 @@ class BM25Index:
         # Build-time fingerprint of the source doc set; consumers compare it
         # against the live store fingerprint to decide whether to rebuild.
         self._fingerprint: tuple[int, str] = (0, "")
+        self._max_text_chars: int | None = None
 
     # ------------------------------------------------------------------
     # Build
@@ -359,6 +474,7 @@ class BM25Index:
         """
         idx = cls()
         idx._docs = nodes
+        idx._max_text_chars = max_text_chars
         # #506: one str object per distinct token. A per-document tokenize()
         # result holds a fresh str for every occurrence, which made the token
         # lists most of the index's memory. Sharing leaves scores unchanged.
@@ -468,6 +584,9 @@ class BM25Index:
         total_len = 0
         df: Counter[str] = Counter()
         candidates: list[tuple[int, dict[str, int], int]] = []
+        phrases = code_phrases(query)
+        written: list[int] = []  # The documents with another form of a code, also those that the filters below drop.
+        dropped: set[int] = set()
 
         # #411: walk only the documents of the requested packs. The bucket is
         # a build-time snapshot, so each candidate's pack is re-checked with
@@ -487,20 +606,36 @@ class BM25Index:
                 counts = Counter(toks)
                 tf = {term: counts[term] for term in q_set if term in counts}
                 df.update(tf.keys())
+                if phrases and says_phrase(toks, counts, phrases):
+                    written.append(i)
                 # Space filter
-                if tf and not (spaces and doc.get("space") not in spaces):
-                    if exclude_prefix is not None and str(doc.get("node_id") or "").startswith(exclude_prefix):
-                        continue
+                if (spaces and doc.get("space") not in spaces) or (
+                        exclude_prefix is not None and str(doc.get("node_id") or "").startswith(exclude_prefix)):
+                    dropped.add(i)
+                elif tf:
                     candidates.append((i, tf, len(toks)))
 
         if not n_docs:
             return [], {}, (0, {}), frozenset()
         avgdl = total_len / n_docs
+        respelled = Respelled(query, q_set)
+        too_many = len(written) > MOST_RESPELLED
+        if not too_many:
+            for i in written:
+                respelled.add(i, self._tokens[i], _node_text(self._docs[i])[:self._max_text_chars])
+        own_df = {**df, **respelled.own_df}
+        df.update(respelled.df)
         idf = query_idf(n_docs, df, forms)
         slots = name_slots(forms)
         scores: list[tuple[int, float]] = []
+        candidates = [each for each in candidates if each[0] not in respelled.terms]
+        for i in respelled.terms.keys() - dropped:
+            candidates.append((i, dict.fromkeys(respelled.held(i), 1), 0))
         for i, tf, dl in candidates:
-            score = bm25_score(q_tokens, tf, idf, dl, avgdl, slots)
+            if i in respelled.terms:
+                score = respelled.score(i, q_tokens, idf, avgdl, slots)
+            else:
+                score = bm25_score(q_tokens, tf, idf, dl, avgdl, slots)
             if score > 0:
                 scores.append((i, score))
 
@@ -508,10 +643,11 @@ class BM25Index:
         # reverse-sort over a position-ordered scan did.
         scores.sort(key=lambda x: (-x[1], x[0]))
         marks: dict[int, dict[str, Any]] = {}
-        if rare := rare_names(query, df, forms):
+        if rare := rare_names(query, df, forms, own_df, respelled):
             sure = sure_names(query)
-            marks = {i: mark for i, tf, _dl in candidates if (mark := name_marks(tf.keys(), rare, sure))}
-        return scores, marks, (n_docs, df), common_names(query, df, forms)
+            marks = {i: mark for i, tf, _dl in candidates if (mark := name_marks(
+                tf.keys(), rare, sure, respelled.as_asked(i) if i in respelled.terms else None))}
+        return scores, marks, (n_docs, df), common_names(query, df, forms, rare, too_many)
 
     def _hit(self, idx: int, score: float) -> dict[str, Any]:
         doc = self._docs[idx]

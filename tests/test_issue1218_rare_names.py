@@ -181,7 +181,7 @@ def test_what_an_identifier_is(word, expected):
 
 
 @pytest.mark.parametrize(("question", "names"), [
-    ("Run_Query의 뜻", {"run_query"}), ("ABC-1234에서 측정", {"abc", "1234"}), ("오류 1234", {"1234"}), ("kq전자", {"kq"}),
+    ("Run_Query의 뜻", {"run_query"}), ("ABC-1234에서 측정", {"abc", "1234", "abc1234"}), ("오류 1234", {"1234"}), ("kq전자", {"kq"}),
     ("zx90q함수", {"zx90q"}), ("2024년 1234오류 90분 10일", set()), ("측정 방법", set())])
 def test_the_identifiers_of_a_question(question, names):
     assert question_names(question) == names

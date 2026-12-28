@@ -22,6 +22,13 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from opencrab.ontology.article_refs import index_words
+from opencrab.ontology.code_spell import (
+    BEFORE_SPACE,
+    code_particles,
+    codes,
+    spaced_codes,
+    split_names,
+)
 
 HANGUL_RE = re.compile(r"[가-힣]")
 _JAMO_RE = re.compile(r"[가-힣]?[\u1100-\u11ff]+")
@@ -60,10 +67,10 @@ def tokenize(text: str) -> list[str]:
 # 질의에만 쓰는 규칙(#1062). "ZX90R에서"는 문서의 낱말 "zx90r"과 다른 낱말이 된다. 색인은 ``tokenize``로 만들므로
 # 그 함수를 고치면 색인을 다시 만들어야 한다. 그래서 질의를 나누는 쪽에서 이름을 더한다.
 # 이름은 하이픈과 점으로 이은 코드까지 한 덩어리로 보고, 영문 글자가 있는 두 글자 이상만 센다. 숫자만 있으면 조사와 단위를
-# 가를 수 없다("3과", "360도", "2024부터").
+# 가를 수 없다("3과", "360도", "2024부터"). 빈칸으로 나눈 코드("KT 4417로")도 이름이다(#1332).
 _NAME = (
     r"(?<!\w)(?<![A-Za-z0-9_][.-])(?=[0-9_.-]{0,64}[A-Za-z])(?=[A-Za-z0-9_.-]{2})"
-    r"((?:[A-Za-z0-9_]+[.-])*([A-Za-z0-9_]+))"
+    rf"({BEFORE_SPACE}(?:[A-Za-z0-9_]+[.-])*([A-Za-z0-9_]+))"
 )
 _AFTER_NAME = (
     r"에게서|에게|에서|에|으로서|으로써|으로|로서|로써|로|이랑|랑|이나|나|이라는|라는|이라고|라고|이란|란|이며|하고"
@@ -95,10 +102,17 @@ _NAME_ENDINGS = ("이다", "다", "입니다", "인", "이고", "이면", "면",
 # 질문에서 값이나 이름 뒤에 붙는 말(#1379): "이다"의 꼴, "일 때"의 "일", "용", "짜리". 뒤의 둘에는 조사와 "이다"의 꼴이 또 붙는다.
 _ENDING = "|".join((*_NAME_ENDINGS, "일"))
 _NAME_AND_ENDING_RE = re.compile(rf"{_NAME}(?:(?:용|짜리)(?:{_AFTER_NAME}|{_ENDING})?|{_ENDING}){_LAST}")
+_NAME_AND_WORD_RE = re.compile(rf"{_NAME}[가-힣]\w*")
 
 
 def _name_endings(stem: str) -> tuple[str, ...]:
     return _NAME_ENDINGS if re.search(r"[A-Za-z0-9]$", stem) and re.search(r"[A-Za-z]", stem) else ()
+
+
+def _has_name(match: re.Match[str], text: str) -> bool:
+    """Whether the name of ``match`` is one. A number after a word and a space is one only in a code: not in "CPU 90도" (#1332)."""
+    number = match[1].rpartition(" ")[2]
+    return number == match[1] or match[1] in spaced_codes(text) or re.search(r"[A-Za-z]", number) is not None
 
 
 def words_and_names(text: str) -> list[tuple[str, str | None]]:
@@ -108,7 +122,7 @@ def words_and_names(text: str) -> list[tuple[str, str | None]]:
     ``("측정", None)``. Hangul that is not a particle can be a part of the name,
     so "LG전자" has no name. A number alone has none either.
     """
-    names = {m.start(2): m.group(2) for m in _NAME_AND_PARTICLE_RE.finditer(text)}
+    names = {m.start(2): m.group(2) for m in _NAME_AND_PARTICLE_RE.finditer(text) if _has_name(m, text)}
     return [(m.group(), names.get(m.start())) for m in re.finditer(r"\w+", text)]
 
 
@@ -116,10 +130,23 @@ def names_before_endings(text: str) -> dict[str, str]:
     """The ``\\w+`` tokens of a QUERY that are a name and an ending which is no particle, with the name (#1379).
 
     "250kg이면 10kW용은" gives ``{"250kg이면": "250kg", "10kW용은": "10kW"}``. The ending can also be a part of the
-    word ("A4면"), so the caller looks for the token too. A number alone is no name here ("KT-4417인데", "30분이면").
+    word ("A4면"), so the caller looks for the token too. A number is a name only at the end of a code
+    ("KT-4417인데", #1332), not in "30분이면".
     """
+    asked = {code.asked for code in codes(text)}
     return {text[m.start(2):m.end()]: m[2] for m in _NAME_AND_ENDING_RE.finditer(text)
-            if is_name(m[2]) and re.search(r"[A-Za-z]", m[2]) and not _NAME_AND_PARTICLE_RE.match(text, m.start())}
+            if is_name(m[2]) and (m[1] in asked or re.search(r"[A-Za-z]", m[2])) and not _NAME_AND_PARTICLE_RE.match(text, m.start())}
+
+
+def names_before_words(text: str) -> dict[str, str]:
+    """``names_before_endings``, also with the end of each code before any other Hangul (#1332).
+
+    "KT-4417급 KT4418급" gives ``{"4417급": "4417", "KT4418급": "KT4418"}``. A document can write such a name
+    in a form that no search counts ("MP3" in "MP3플레이어"), so its absence says nothing (#1335).
+    """
+    asked = {code.asked for code in codes(text)}
+    return {text[m.start(2):m.end()]: m[2] for m in _NAME_AND_WORD_RE.finditer(text)
+            if m[1] in asked and is_name(m[2]) and not _NAME_AND_PARTICLE_RE.match(text, m.start())} | names_before_endings(text)
 
 
 # 원문 키워드 검색이 한 낱말로 보는 끝(#1063). 질의에서 뗄 때와 꼴을 만들 때 같은 목록을 쓴다. "인"은 넣지 않는다.
@@ -152,6 +179,13 @@ def _fits(stem: str, particle: str) -> bool:
     if particle[0] in "은이을과":
         return final != 0
     return particle[0] not in "는가를와나랑라란" or final == 0
+
+
+def _joined(name: str) -> list[str]:
+    """The forms of a name of the question that a document can write with Hangul after it. A number here is the end of a code (#1332)."""
+    if name.isdecimal():
+        return [name + end for end in (*_COMMON_PARTICLES, *_NAME_ENDINGS) if _fits(name, end)]
+    return [name + end for end in (*_COMMON_PARTICLES, *_name_endings(name))]
 
 
 def word_forms(stem: str) -> list[str]:
@@ -187,7 +221,7 @@ class Word(NamedTuple):
 
 
 # 하이픈과 점으로 이은 코드("ABC-1234에서")는 조사까지 한 덩어리다.
-_UNIT_RE = re.compile(r"\w+(?:[.-]\w+)*")
+_UNIT_RE = re.compile(rf"(?:(?<!\w){BEFORE_SPACE})?\w+(?:[.-]\w+)*")
 
 
 def _stems(token: str) -> tuple[str, ...]:
@@ -220,7 +254,8 @@ def readings(stems: tuple[str, ...]) -> Iterator[Reading]:
 def question_words(text: str) -> list[Word]:
     """Return each ``\\w+`` token of a QUERY with its readings, in query order (#1063)."""
     out: list[Word] = []
-    for unit in _UNIT_RE.findall(text):
+    spaced = tuple(spaced_codes(text))
+    for unit in (unit for found in _UNIT_RE.findall(text) for unit in ([found] if found.startswith(spaced) else found.split(" "))):
         out += [Word(token, (name,) if name else _stems(token)) for token, name in words_and_names(unit)]
         number = out[-1].token
         if number != unit and number.isdecimal() and re.search(r"[A-Za-z]", unit):
@@ -230,7 +265,7 @@ def question_words(text: str) -> list[Word]:
 
 def without_particles(text: str) -> str:
     """Return ``text`` without the particles that ``words_and_names`` finds."""
-    return _NAME_AND_PARTICLE_RE.sub(r"\1", text)
+    return _NAME_AND_PARTICLE_RE.sub(lambda match: match[1] if _has_name(match, text) else match[0], text)
 
 
 # #1218: a name that this many documents of the searched packs hold, or fewer, points to its documents.
@@ -258,7 +293,8 @@ def question_names(text: str) -> set[str]:
     found: set[str] = set()
     for token, name in words_and_names(text.lower()):
         found.update([name] if name else _ASCII_PART_RE.findall(token) if HANGUL_RE.search(token) else [token])
-    return {word for word in found if is_name(word)}
+    found.update(names_before_words(text.lower()).values())
+    return {word for word in found if is_name(word)} | split_names(text)
 
 
 # The key of a BM25 or FTS hit that holds a rare sure name of the question (``sure_names``), with the names (#1322).
@@ -274,18 +310,43 @@ _MEASURE_RE = re.compile(
     r"|k?n|[kmh]?pa|bar|psi|db|lm|lx|k?cal|k?j|[fr]pm|fps|dpi|px|pt|r?em|[cfkpix])", re.IGNORECASE)
 
 
+def is_measure(word: str) -> bool:
+    """Whether ``word`` is a number with a unit ("220V")."""
+    return _MEASURE_RE.fullmatch(word) is not None
+
+
 def sure_names(text: str) -> set[str]:
     """The names of a QUESTION that no common word looks like, in lower case (#1322).
 
     Such a name has letters and digits ("KT4417"), an underscore inside ("lantern_sync") or a
     capital after a small letter ("lanternSync"). An acronym, an English word and a number, also
-    one with a unit ("220V"), are not sure.
+    one with a unit ("220V"), are not sure. "KT-4417" gives "kt4417" (#1332).
     """
     names = question_names(text)
-    return {word.lower() for word in _WORD_RE.findall(text) if word.lower() in names and _SURE_NAME_RE.match(word) and not _MEASURE_RE.fullmatch(word)}
+    return {word.lower() for word in _WORD_RE.findall(text) if word.lower() in names and _SURE_NAME_RE.match(word)
+            and not is_measure(word)} | split_names(text)
 
 
 WordCounts = tuple[int, Mapping[str, int]]
+
+
+def code_phrases(question: str) -> dict[str, set[tuple[str, ...]]]:
+    """The other forms of the codes of ``question`` in the node index (#1332), as phrases: the last word and the words before it.
+
+    The last word has each particle and ending that can follow it. A split code that is a sure name has its own
+    form here too, because the search must count the documents with it.
+    """
+    found: dict[str, set[tuple[str, ...]]] = {}
+    for code in codes(question):
+        for *before, last in (*code.node_forms, *([code.node_words] if code.sure else [])):
+            for form in code_ends(last):
+                found.setdefault(form, set()).add(tuple(before))
+    return found
+
+
+def code_ends(last: str) -> list[str]:
+    """``word_forms`` of the last word of a code. An ending can follow its number too, as nothing else is before it ("KT-4417입니다")."""
+    return [*word_forms(last), *((last + ending for ending in (*_NAME_ENDINGS, *code_particles(last))) if last.isdecimal() else ())]
 
 
 class WordHits(list[Any]):
@@ -353,7 +414,8 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     A name without a particle gets the joined forms too, when the question has
     Hangul (#1063). In a question without Hangul only a sure name gets them
     (``sure_names``, #1331): "KT4417 error" finds "KT4417은". Its other words stay
-    as ``tokenize`` gives them. Else each would cost a search for each particle.
+    as ``tokenize`` gives them. Else each would cost a search for each particle. The
+    last word of a code gets the forms in each question (#1332): "KT-4417" finds "KT-4417은".
 
     ``tokenize`` counts each piece of a Hangul word as a word, so one common
     verb would have the weight of four to six words (#1154). Here the pieces are
@@ -372,10 +434,11 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
     """
     sure = sure_names(text)  # A capital can make a name sure.
     text = text.lower()
+    last = {word for code in codes(text) if len(word := code.node_words[-1]) > 3}  # The index has a shorter one as a piece.
     tokens: list[str] = []
     forms: dict[str, Form] = {}
     korean = HANGUL_RE.search(text)
-    ended = names_before_endings(text)
+    ended = names_before_words(text)
     named = {name or token for token, name in words_and_names(text)}  # These bring their own forms.
 
     def add(term: str, form: Form) -> None:
@@ -390,9 +453,11 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
             stem = _stems(token)[-1]  # "10kw용" for "10kw용은"
             for particle in _COMMON_PARTICLES:
                 add(stem + particle, Form(token, JOINED_WEIGHT, True))
+        if name.isdecimal():  # The number of a code: "4417" in "4417인데".
+            add(name, Form(token, JOINED_WEIGHT, True, other=True))
         if len(name) > 3 and name not in named:
-            for particle in (*_COMMON_PARTICLES, *_name_endings(name)):
-                add(name + particle, Form(token, JOINED_WEIGHT, True, other=True))
+            for form in _joined(name):
+                add(form, Form(token, JOINED_WEIGHT, True, other=True))
         named.add(name)
 
     for token, name in words_and_names(text):
@@ -411,16 +476,16 @@ def query_terms(text: str) -> tuple[list[str], dict[str, Form]]:
                     add(stem, Form(token, JOINED_WEIGHT, True, reading=True))
             for piece in pieces:
                 add(piece, Form(token, 2 * FRAGMENTS_WEIGHT / (len(pieces) + 1), False))
-            if (korean or token in sure) and len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
+            if token in last or (korean or token in sure) and len(token) > 3 and _ASCII_PART_RE.fullmatch(token):
                 # Documents can hold the name only with a particle ("JSON을").
-                for particle in (*_COMMON_PARTICLES, *_name_endings(token)):
-                    add(token + particle, Form(token, JOINED_WEIGHT, True))
+                for form in _joined(token):
+                    add(form, Form(token, JOINED_WEIGHT, True))
             continue
         tokens.append(name)
         add(token, Form(name, JOINED_WEIGHT, True))
         if len(name) > 3:
-            for particle in (*_COMMON_PARTICLES, *_name_endings(name)):
-                add(name + particle, Form(name, JOINED_WEIGHT, True))
+            for form in _joined(name):
+                add(form, Form(name, JOINED_WEIGHT, True))
             fragments = {name[i:i + n] for n in (2, 3) for i in range(len(name) - n + 1)}
             for fragment in fragments:
                 add(fragment, Form(name, FRAGMENTS_WEIGHT / len(fragments), False))

@@ -144,6 +144,8 @@ logger = logging.getLogger(__name__)
         "A question finds the texts in its own language best, and no warning tells about the "
         "others. When the answer can be in a text of another language, ask again in that "
         "language. (#1324) "
+        "A code with letters and digits also finds the texts that write it in another form: \"QX-1400\", "
+        "\"QX 1400\" and \"QX1400\" are one code. A PostgreSQL source search finds only the written form. (#1332) "
         "The text of a node result is its body properties, then its other properties as "
         "name: value lines. Stored source text comes first and is not changed. (#1068) "
         "Visible source rows supply metadata. For several rows, metadata.parts lists source_id (the row id) and the values that differ "
