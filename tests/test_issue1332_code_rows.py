@@ -6,7 +6,8 @@ import sqlite3
 
 import pytest
 
-from opencrab.ontology.text_cues import SURE_NAMES
+from opencrab.ontology.code_spell import as_asked, codes, spaced_codes
+from opencrab.ontology.text_cues import SURE_NAMES, query_terms, question_words, word_forms
 from opencrab.stores import _source_fts_rank as rank
 from tests.test_issue1322_sure_names import make as make  # noqa: F401
 
@@ -43,8 +44,9 @@ def test_read_limit_per_code(make, monkeypatch, over):  # noqa: F811
 
     def collect(self, code, phrases):
         result = code_rows(self, code, phrases)
+        ids = dict(self._execute(f"SELECT id, c0 FROM {rank.CONTENT}", ()))
         for _phrase, positions in result.rows:
-            matched.update(positions.tolist())
+            matched.update(ids[rowid] for rowid in self._in_scope.rowids[positions].tolist())
         return result
 
     monkeypatch.setattr(rank._Forms, "code_rows", collect)
@@ -60,7 +62,7 @@ def test_read_limit_per_code(make, monkeypatch, over):  # noqa: F811
     assert len(reads) == (0 if over else 1)
     # R20만 맞아도 낱말 검색 결과에 든다. 코드로 센 행은 구문 결과에서 확인한다.
     assert "comma" in {h["node_id"] for h in hits}
-    assert len(matched) == len(rows) - int(not over)
+    assert matched == (set(rows) if over else set(rows) - {"comma"})
 
 
 @pytest.mark.parametrize("tail", ["과", "도", "만"])
@@ -90,6 +92,50 @@ def test_one_document_with_two_spellings(make):  # noqa: F811
         hits = search(h, "KT4417")
         found.append(sum("kt4417" in row.get(SURE_NAMES, ()) for row in hits))
     assert found == [10, 10, 10], found
+
+
+@pytest.mark.parametrize("amount", ["100", "1000"])
+def test_currency_is_not_a_code(make, amount):  # noqa: F811
+    question = f"TV {amount}만 원 이하"
+    rows = {"price": question, "model": f"TV{amount} 제품"}
+    hq = make(rows, rows)
+    for search in (_sources, _nodes):
+        assert not any(SURE_NAMES in h for h in search(hq, question))
+        assert {h["node_id"] for h in search(hq, f"TV{amount}") if SURE_NAMES in h} == {"model"}
+    assert not codes(question) and not spaced_codes(question)
+    assert as_asked(f"TV{amount}", question) == question
+    assert not any(word.stems == (amount,) for word in question_words(question))
+
+
+def test_plain_numbers_keep_their_readings(make):  # noqa: F811
+    rows = {"number": "4417", "unit": "4417도", "limit": "4417만", "with": "4417과"}
+    hq = make(rows, rows)
+    assert not set(word_forms("4417")).intersection({"4417도", "4417만", "4417과"})
+    assert query_terms("4417") == (["4417"], {})
+    for search in (_nodes, _sources):
+        assert [hit["node_id"] for hit in search(hq, "4417")] == ["number"]
+    for year in ("1998", "2026"):
+        assert not codes(f"KT {year}도")
+
+
+def test_duplicate_spelling_after_the_pattern_limit():
+    question = "KT 4417 " + " ".join(f"ZX{i}" for i in range(100, 115)) + " KT-4417 LM 9900"
+    assert spaced_codes(question) == {"LM 9900"}
+    assert {code.name for code in codes(question)} == {f"zx{i}" for i in range(100, 115)}
+
+
+def test_underscore_counts_real_occurrences(make):  # noqa: F811
+    rows = {"two": "KT_4417 KT_4417", "one": "KT_4417 KT, 4417", "other": "KT_4417 QX 4417"}
+    scores = {h["node_id"]: h["score"] for h in _sources(make({}, rows), "KT_4417")}
+    assert scores["two"] > scores["one"] == scores["other"]
+
+
+@pytest.mark.parametrize(("asked", "form", "loose"), [("KT_4417", "KT-4417", False), ("A_730", "a 730 page book", True)])
+def test_underscore_over_the_read_limit(make, asked, form, loose):  # noqa: F811
+    rows = {f"row{i}": form for i in range(301)}
+    rows["joined"] = asked.replace("_", "")
+    hits = _sources(make({}, rows), asked)
+    assert {hit["node_id"] for hit in hits} == ({"joined"} if loose else set(rows))
 
 
 def test_two_forms_in_a_question_do_not_join_a_number(make):  # noqa: F811
