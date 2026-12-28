@@ -241,7 +241,7 @@ class Settings(BaseSettings):
     # GGUF 폴백(CPU, 느림)으로 떨어진다. 콤마로 여러 URL 을 나열하면
     # ResilientEmbeddingFunction 이 순서대로 시도해 GGUF 로 내려가기 전에
     # 다른 원격 서버를 우선 시도한다. 환경변수 이름은 그대로 두어(하위호환)
-    # 단일 URL 만 넣는 기존 배포는 동작 변화가 없다.
+    # 단일 URL도 같은 설정을 쓰며, 질문은 서버가 하나여도 복구 확인 때 폴백을 앞당긴다(#1428).
     # 예: OPENAI_API_BASE="http://embed-host-1:1234/v1,http://embed-host-2:1234/v1"
     openai_api_base: str = Field(
         default="http://localhost:1234/v1",
@@ -263,6 +263,7 @@ class Settings(BaseSettings):
     # OpenAI 호환 서버 HTTP 타임아웃(초). 기본 8s.
     # 로컬 네트워크 기준 정상 응답은 1-3s이므로 8s면 충분.
     # 느린 원격 네트워크나 대형 배치 요청이라면 OPENAI_TIMEOUT 환경변수로 늘릴 것.
+    # 연결은 이 값과 2초 가운데 작은 쪽까지만 기다린다(#1428).
     openai_timeout: float = Field(default=8.0, alias="OPENAI_TIMEOUT")
 
     # 재정렬 서버(#663, docs/issue-663-rerank.md). 주소가 비면 쓰지 않는다. 예: "http://host:8080".

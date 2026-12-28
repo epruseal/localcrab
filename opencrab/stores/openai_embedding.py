@@ -35,6 +35,10 @@ from opencrab.stores._embedding_utils import (
 
 logger = logging.getLogger(__name__)
 
+# 연결을 기다리는 상한(초)이다(#1428). 모델을 올리는 서버도 연결은 바로 받는다. 연결되지 않는 서버를 답의 제한
+# 시간까지 기다리지 않는다. 첫 연결 요청이 사라져도 1초 뒤에 다시 보내는 것까지 기다린다.
+_CONNECT_SECONDS = 2.0
+
 # httpx 는 응답을 받을 때마다 "httpx" logger 에 요청 URL 을 INFO 로 기록한다
 # ('HTTP Request: POST <URL> "HTTP/1.1 200 OK"'). 운영 기본 수준(INFO)에서 임베딩 호출마다
 # 엔드포인트 URL(사용자 정보 포함)이 남는다(#593). 이 logger 에 URL 인자를 고정 문구로 바꾸는
@@ -112,7 +116,7 @@ class OpenAIEmbeddingFunction:
     dim : int
         임베딩 차원 (KURE = 1024). 서버가 다른 차원으로 답하면 EmbeddingAnswerError다.
     timeout : float
-        HTTP 타임아웃(초). 기본 30s. 네트워크 지연에 따라 조정.
+        HTTP 타임아웃(초). 기본 30s. 네트워크 지연에 따라 조정. 연결은 이 값과 2초 가운데 작은 쪽까지만 기다린다.
     batch : int
         한 번에 보낼 최대 문자열 수. 서버 단일 요청 제한에 맞게 조정.
     api_key : str | None
@@ -147,14 +151,14 @@ class OpenAIEmbeddingFunction:
         라벨(primary[i])로 엔드포인트를 구분한다."""
         return self._api_base
 
-    def __call__(self, input: list[str]) -> list[list[float]]:
-        """텍스트 리스트 → 임베딩 리스트 (batch 단위 처리)."""
+    def __call__(self, input: list[str], *, first_connect: float | None = None) -> list[list[float]]:
+        """질문의 남은 연결 예산은 첫 묶음에만 적용한다. 다음 묶음은 서버가 이미 답한 뒤다."""
         if not input:
             return []
         result: list[list[float]] = []
         for i in range(0, len(input), self._batch):
             chunk = input[i : i + self._batch]
-            result.extend(self._embed_batch(chunk))
+            result.extend(self._embed_batch(chunk, first_connect if i == 0 else None))
         return result
 
     # ------------------------------------------------------------------
@@ -225,12 +229,15 @@ class OpenAIEmbeddingFunction:
             return {"Authorization": f"Bearer {self._api_key}"}
         return {}
 
-    def _embed_batch(self, texts: list[str]) -> list[list[float]]:
+    def _embed_batch(self, texts: list[str], first_connect: float | None = None) -> list[list[float]]:
+        connect = min(self._timeout, _CONNECT_SECONDS)
+        if first_connect is not None:
+            connect = min(connect, first_connect)
         resp = httpx.post(
             f"{self._api_base}/embeddings",
             json={"model": self._model, "input": texts},
             headers=self._headers(),
-            timeout=self._timeout,
+            timeout=httpx.Timeout(self._timeout, connect=connect),
         )
         resp.raise_for_status()
         data = resp.json()
