@@ -67,18 +67,22 @@ def test_each_branch_compares_once_per_connection(env, compare):
         env.shared.local.conn = env.shared.new_conn()
 
 
-def test_temp_index_disables_graph_memo_in_both_directions(env, compare):
+@pytest.mark.parametrize("nodes", [True, False])
+def test_temp_index_disables_layout_memo_in_both_directions(env, compare, nodes):
     conn = env.shared.connection()
     conn.execute("CREATE TEMP TABLE scratch(x)")
     conn.execute("CREATE INDEX temp.spare ON scratch(x)")
-    _check(env)
+    _check(env, nodes)
+    compare.reset_mock()
+    _check(env, nodes)
+    assert compare.called
     conn.execute("DROP INDEX temp.spare")
     compare.reset_mock()
-    _check(env)
+    _check(env, nodes)
     assert compare.called
     conn.execute("CREATE INDEX temp.spare ON scratch(x)")
     compare.reset_mock()
-    _check(env)
+    _check(env, nodes)
     assert compare.called
 
 

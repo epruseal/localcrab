@@ -1058,6 +1058,7 @@ class SharedSqliteFile:
         같은 연결에서 번호가 그대로면 트리거와 외래 키도 그대로이므로 다시 읽지 않는다. 거부는 기억하지 않는다.
         DDL을 한 단위의 확인도 기억하지 않는다. 그 DDL을 되돌리면 번호가 앞 값으로 돌아가고, 그 뒤의 다른 DDL이
         같은 번호를 다시 만든다. 임시 객체와 판본 표의 행은 이 번호에 나타나지 않으므로 매번 읽는다.
+        쓰기 배치를 재사용할 수 있으면 분기별 성공을 담는 사전을 반환한다. 그 밖에는 None을 반환한다.
         """
         version = _schema_version(conn)
         known = getattr(self.local, "known_shape", None)
