@@ -49,7 +49,7 @@ def test_loader_compares_once(env, tmp_path, monkeypatch, compare):
     loader = _Load(env, tmp_path)
     layout = Mock(wraps=env.shared.require_write_layout)
     monkeypatch.setattr(env.shared, "require_write_layout", layout)
-    assert loader.nodes([_node(f"n{i}") for i in range(5)]) == (5, 0, 0)
+    assert loader.nodes([_node(f"n{i}") for i in range(5)], mode="incremental") == (5, 0, 0)
     assert layout.call_count >= 5
     assert sum(call.args[0] == "idx_packs_incarnation" for call in compare.call_args_list) == 1
 
