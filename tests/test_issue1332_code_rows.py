@@ -38,6 +38,16 @@ def test_read_limit_per_code(make, monkeypatch, over):  # noqa: F811
         del rows["b0"]
     hq = make({}, rows)
     reads = []
+    matched = set()
+    code_rows = rank._Forms.code_rows
+
+    def collect(self, code, phrases):
+        result = code_rows(self, code, phrases)
+        for _phrase, positions in result.rows:
+            matched.update(positions.tolist())
+        return result
+
+    monkeypatch.setattr(rank._Forms, "code_rows", collect)
     execute = rank._Forms._execute
 
     def watch(self, sql, params):
@@ -48,7 +58,9 @@ def test_read_limit_per_code(make, monkeypatch, over):  # noqa: F811
     monkeypatch.setattr(rank._Forms, "_execute", watch)
     hits = _sources(hq, "QX7-R20")
     assert len(reads) == (0 if over else 1)
-    assert ("comma" in {h["node_id"] for h in hits}) == over
+    # R20만 맞아도 낱말 검색 결과에 든다. 코드로 센 행은 구문 결과에서 확인한다.
+    assert "comma" in {h["node_id"] for h in hits}
+    assert len(matched) == len(rows) - int(not over)
 
 
 @pytest.mark.parametrize("tail", ["과", "도", "만"])
