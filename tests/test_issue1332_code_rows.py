@@ -6,6 +6,7 @@ import sqlite3
 
 import pytest
 
+from opencrab.ontology import code_spell
 from opencrab.ontology.code_spell import as_asked, codes, spaced_codes
 from opencrab.ontology.text_cues import SURE_NAMES, query_terms, question_words, word_forms
 from opencrab.stores import _source_fts_rank as rank
@@ -94,9 +95,9 @@ def test_one_document_with_two_spellings(make):  # noqa: F811
     assert found == [10, 10, 10], found
 
 
-@pytest.mark.parametrize("amount", ["100", "1000"])
-def test_currency_is_not_a_code(make, amount):  # noqa: F811
-    question = f"TV {amount}만 원 이하"
+@pytest.mark.parametrize(("amount", "ending"), [("100", "만 원 이하"), ("1000", "만 원 이하"), ("1000", "만원")])
+def test_currency_is_not_a_code(make, amount, ending):  # noqa: F811
+    question = f"TV {amount}{ending}"
     rows = {"price": question, "model": f"TV{amount} 제품"}
     hq = make(rows, rows)
     for search in (_sources, _nodes):
@@ -124,10 +125,34 @@ def test_plain_numbers_keep_their_readings(make):  # noqa: F811
         assert not codes(f"KT {year}도")
 
 
-def test_duplicate_spelling_after_the_pattern_limit():
-    question = "KT 4417 " + " ".join(f"ZX{i}" for i in range(100, 115)) + " KT-4417 LM 9900"
-    assert spaced_codes(question) == {"LM 9900"}
-    assert {code.name for code in codes(question)} == {f"zx{i}" for i in range(100, 115)}
+def test_particle_before_a_word_starting_with_currency(make):  # noqa: F811
+    question = "KT 4417만 원인 분석"
+    assert spaced_codes(question) == {"KT 4417"}
+    assert as_asked("KT4417", question) == "KT4417만 원인 분석"
+    rows = {"split": question, "joined": "KT4417 원인 분석", "price": "KT 4417만 원 이하"}
+    hq = make(rows, rows)
+    for search in (_nodes, _sources):
+        for asked in (question, "KT4417"):
+            assert {h["node_id"] for h in search(hq, asked) if "kt4417" in h.get(SURE_NAMES, ())} == {"split", "joined"}
+
+
+@pytest.mark.parametrize("position", [16, 17])
+@pytest.mark.parametrize("repeat", ["KT 4417", "kt 4417", "KT-4417"])
+def test_duplicate_spelling_at_the_pattern_limit(monkeypatch, position, repeat):
+    middle = [f"ZX{i}" for i in range(100, 100 + position - 2)]
+    question = " ".join(["KT 4417", *middle, repeat, "LM 9900"])
+    expected = list(middle) if repeat == "KT-4417" else ["KT 4417", *middle]
+    made = []
+    original = code_spell._code
+    monkeypatch.setattr(code_spell, "_code", lambda asked: made.append(asked) or original(asked))
+    codes.cache_clear()
+    try:
+        assert spaced_codes(question) == ({"LM 9900"} if repeat == "KT-4417" else {"LM 9900", "KT 4417", repeat})
+        assert not made
+        assert [code.asked for code in codes(question)] == expected
+        assert made == expected
+    finally:
+        codes.cache_clear()
 
 
 def test_underscore_counts_real_occurrences(make):  # noqa: F811
