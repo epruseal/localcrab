@@ -386,7 +386,7 @@ class ResilientEmbeddingFunction:
         if _is_remote_only.get():
             raise RemoteUnavailableError("no remote embedding server answered")
 
-        # 모든 primary 가 unhealthy 이거나 실패했거나, 최근에 실패한 것의 답만 남았다 → fallback 경로
+        # 폴백을 부른 까닭을 기록한다. 예산으로 건너뛴 서버를 장애로 보고하지 않는다.
         if first_skipped in unsent:
             logger.info("임베딩 폴백: 로컬 GGUF (연결 예산 소진, primary 미시도)")
         elif first_skipped is not None:
