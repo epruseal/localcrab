@@ -107,6 +107,12 @@ def test_currency_is_not_a_code(make, amount):  # noqa: F811
     assert not any(word.stems == (amount,) for word in question_words(question))
 
 
+@pytest.mark.parametrize("unit", ["원", "원까지", "달러", "유로", "엔", "위안"])
+def test_explicit_currency_and_particle(unit):
+    assert not codes(f"TV 1000만 {unit}")
+    assert spaced_codes("KT 4417만 원한다") == {"KT 4417"}
+
+
 def test_plain_numbers_keep_their_readings(make):  # noqa: F811
     rows = {"number": "4417", "unit": "4417도", "limit": "4417만", "with": "4417과"}
     hq = make(rows, rows)

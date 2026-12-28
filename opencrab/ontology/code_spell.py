@@ -30,6 +30,7 @@ _WORDS = frozenset(
 _GAPS = {(False, True): _OPEN, (True,): _SPLIT, (False,): ""}
 _LAST_WORD_RE = re.compile(r"\w+$")
 _HANGUL_WORD_RE = re.compile(r"[가-힣]\w*")
+_CURRENCY_RE = re.compile(r"\s+(?:원|달러|유로|엔|위안)(?:[은는이가을를의에]|으로|부터|까지)?(?!\w)")
 
 
 def code_particles(stem: str) -> tuple[str, ...]:
@@ -64,6 +65,8 @@ def _is_code(text: str, match: re.Match[str]) -> tuple[bool, bool]:
     alone = after is None or _can_end(stem, after[0], spaced)
     if not spaced:
         return True, alone
+    if after and after[0] == "만" and stem.isdecimal() and _CURRENCY_RE.match(text, after.end()):
+        return False, False  # "TV 1000만 원"은 수량이다.
     if re.match(r"[%‰℃℉°]|[.,][0-9]", text[match.end():match.end() + 2]) or not alone:
         return False, False
     if word and space:
@@ -169,29 +172,34 @@ def _places(question: str) -> Iterator[tuple[str, bool]]:
             yield match[0], alone
 
 
+def _single_forms(question: str, limit: int | None = None) -> Iterator[tuple[str, bool]]:
+    """두 꼴이 함께 나온 이름은 제외한다. 상한 뒤에 나온 다른 꼴도 확인하되 패턴은 만들지 않는다."""
+    first: dict[str, str] = {}
+    multiple: set[str] = set()
+    places = []
+    for index, (asked, alone) in enumerate(_places(question)):
+        spelling = asked.lower()
+        key = "".join(_PART_RE.findall(spelling))
+        if key in first and first[key] != spelling:
+            multiple.add(key)
+        if limit is None or (index < limit and key not in first):
+            first[key] = spelling
+            places.append((key, asked, alone))
+    return ((asked, alone) for key, asked, alone in places if key not in multiple)
+
+
 @lru_cache(maxsize=256)
 def codes(question: str) -> tuple[Code, ...]:
     """The codes of a QUESTION. A code that the question writes in two forms is left out: it finds both."""
-    found: dict[str, dict[str, Code]] = {}
-    for asked, alone in itertools.islice(_places(question), _MOST_CODES):
-        code = _code(asked)
-        found.setdefault(code.name, {}).setdefault(asked.lower(), code if alone else code._replace(sure=False))
-    return tuple(code for same in found.values() if len(same) == 1 for code in same.values())
+    return tuple(_code(asked) if alone else _code(asked)._replace(sure=False)
+                 for asked, alone in _single_forms(question, _MOST_CODES))
 
 
 def spaced_codes(question: str) -> set[str]:
     """The codes that ``question`` writes with a space, as written."""
     if not _SPACED_RE.search(question):
         return set()
-    # 팩을 고를 때는 정규식을 만들지 않는다. 두 꼴로 물은 코드는 codes와 같이 제외한다.
-    seen: dict[str, set[str]] = {}
-    spaced = set()
-    for asked, _alone in _places(question):
-        key = "".join(_PART_RE.findall(asked.lower()))
-        seen.setdefault(key, set()).add(asked.lower())
-        if " " in asked:
-            spaced.add((key, asked))
-    return {asked for key, asked in spaced if len(seen[key]) == 1}
+    return {asked for asked, _alone in _single_forms(question) if " " in asked}
 
 
 def as_asked(question: str, text: str) -> str:
