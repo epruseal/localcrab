@@ -74,8 +74,9 @@ def test_particle_on_a_spaced_code(make, tail, memory):  # noqa: F811
             assert {h["node_id"] for h in hits if "kt4417" in h.get(SURE_NAMES, ())} == {"joined", "split"}, (question, search)
 
 
-def test_one_real_and_one_false_occurrence(make):  # noqa: F811
-    rows = {"comma": "KT4417 부품. KT, 4417 개를 센다", "one": "KT4417 부품. LM, 4417 개를 센다", "two": "KT4417 부품. KT-4417 개를 센다"}
+@pytest.mark.parametrize("first", ["KT4417", "KT-4417"])
+def test_one_real_and_one_false_occurrence(make, first):  # noqa: F811
+    rows = {"comma": f"{first} 부품. KT, 4417 개를 센다", "one": f"{first} 부품. LM, 4417 개를 센다", "two": f"{first} 부품. KT-4417 개를 센다"}
     hits = _sources(make({}, rows), "KT4417")
     scores = {h["node_id"]: h["score"] for h in hits}
     assert scores["comma"] == scores["one"] < scores["two"], scores
