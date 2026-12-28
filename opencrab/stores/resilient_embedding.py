@@ -23,7 +23,7 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
     모델과 차원이 다르면 가린 모델 이름과 조치 또는 차원 안내를 남긴다(#1233).
   - 질의의 질문(``question()``)은 0.3초 안에 답이 없을 때 다음 primary 에도 같은 글을 보내고 먼저 온 답을 쓴다.
     모델을 내려놓은 서버가 깨어나는 몇 초를 기다리지 않는다. 쓰기와 적재는 차례로만 보낸다(#1254).
-    답이 없는 서버가 모두 최근에 실패한 것이면 더 기다리지 않고 fallback 을 쓴다(#1428).
+    남은 요청이 모두 장애 후 첫 확인이면 폴백을 앞당긴다. 확인 중에 다시 물으면 자기 답을 기다린다(#1428).
   - 모든 primary 가 unhealthy 이거나 전부 실패 → fallback 호출. ``remote_only()`` 안에서는 부르지 않고
     예외를 낸다(#967).
   - health_ttl(기본 15s) 동안 해당 primary 장애 캐시 → 불필요한 재시도 방지.
@@ -59,6 +59,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
+from opencrab.stores import openai_embedding
 from opencrab.stores._embedding_utils import (
     EmbeddingAnswerError,
     LocalModelUnavailableError,
@@ -341,6 +342,8 @@ class ResilientEmbeddingFunction:
         # _unhealthy_until/_failures/_resume 의 읽기·쓰기를 보호한다(#577 이후
         # 도구가 여러 스레드에서 같은 인스턴스를 쓴다). 쥔 채 원격 호출은 하지 않는다.
         self._state_lock = threading.Lock()
+        # 첫 확인을 보낸 서버 번호만 둔다. 다른 질문에 글이나 답을 넘기지 않는다.
+        self._checking: set[int] = set()
         # 폴백 사용 횟수. 폴백은 설계상 정상 동작이지만 CPU 라 10배 이상 느리다.
         # 2026-08-04 적재에서 primary 가 통째로 오배선돼 전량이 이 경로로 갔는데,
         # WARNING 154줄 외에 집계가 없어 43분이 지나서야 발견됐다. 이 인스턴스의
@@ -436,12 +439,19 @@ class ResilientEmbeddingFunction:
             attempted = True
             yield i
 
-    def _try(self, index: int, input: list[str]) -> list[list[float]] | None:
+    def _try(self, index: int, input: list[str], deadline: float | None = None) -> list[list[float]] | None:
         """primary 하나를 부른다. 실패하면 기록하고 건너뛰게 한 뒤 None 이다."""
         with self._state_lock:
             outage = self._outages[index]
+        primary = self._primaries[index]
         try:
-            out = self._primaries[index](input)
+            if deadline is not None and isinstance(primary, openai_embedding.OpenAIEmbeddingFunction):
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    return None  # 보내지 않은 요청은 장애가 아니다.
+                out = primary(input, first_connect=remaining)
+            else:
+                out = primary(input)
         except Exception as exc:
             logger.warning(
                 "임베딩 primary 실패 (%s): %s → 다음 엔드포인트 시도",
@@ -472,18 +482,31 @@ class ResilientEmbeddingFunction:
         사용 집계에 넣지 않으며, 예외이면 다른 실패와 같이 센다. 요청은 취소하지 않는다. 그 요청이 서버의 모델을
         올려 다음 질의가 빨라진다. 스레드는 프로세스의 끝을 막지 않게 데몬이다.
 
-        답이 없는 primary 가 모두 최근에 실패한 것이면 더 기다리지 않는다(#1428). 살아났는지 확인하는 시간을 질문이 내지
-        않는다. 뒤에서 끝난 요청이 성공하면 다음 질문부터 그 primary 를 쓴다. ``remote_only()``는 끝까지 기다린다.
+        남은 요청이 모두 복구 확인이면 폴백을 앞당긴다(#1428). 같은 서버를 이미 확인하는 중이면 자기 답을 기다린다.
+        기다릴지는 보낼 때 정한다. 수리는 연결 예산을 나누지 않고 끝까지 기다린다.
         둘째 값은 남은 답을 기다리는 함수다. 폴백도 답하지 못한 호출이 부른다.
         """
         answers: queue.SimpleQueue[tuple[int, list[list[float]] | BaseException | None]] = queue.SimpleQueue()
         waiting: set[int] = set()
 
-        def ask(index: int) -> None:
+        checks: set[int] = set()
+        repair = _is_remote_only.get()
+        deadline = None if repair else self._clock() + openai_embedding._CONNECT_SECONDS
+
+        def finish(index: int) -> None:
+            with self._state_lock:
+                self._checking.discard(index)
+
+        def ask(index: int, checking: bool) -> None:
+            out: list[list[float]] | BaseException | None
             try:
-                answers.put((index, self._try(index, input)))
-            except BaseException as exc:  # noqa: BLE001 -- 취소처럼 실패로 세지 않는 예외다. 부른 스레드가 올린다.
-                answers.put((index, exc))
+                out = self._try(index, input, deadline)
+            except BaseException as exc:  # noqa: BLE001 -- 부른 스레드가 취소를 올린다.
+                out = exc
+            finally:
+                if checking:
+                    finish(index)
+            answers.put((index, out))
 
         def take(timeout: float | None = None) -> list[list[float]] | None:
             index, out = answers.get(timeout=timeout)
@@ -500,15 +523,24 @@ class ResilientEmbeddingFunction:
 
         for i in turns:
             waiting.add(i)
+            with self._state_lock:
+                checking = not repair and i not in self._checking and self._recent_failure(i)
+                if checking:
+                    self._checking.add(i)
+                    checks.add(i)
             try:
-                threading.Thread(target=ask, args=(i,), name="embedding-primary", daemon=True).start()
+                threading.Thread(target=ask, args=(i, checking), name="embedding-primary", daemon=True).start()
             except RuntimeError:  # 스레드를 더 만들 수 없다. 여기서 묻는다.
-                ask(i)
+                ask(i, checking)
+            except BaseException:
+                if checking:
+                    finish(i)
+                raise
             with suppress(queue.Empty):
                 while waiting:
                     if (out := take(_ASK_NEXT_AFTER)) is not None:
                         return out, rest
-        while waiting and (_is_remote_only.get() or not all(map(self._is_retry_target, waiting))):
+        while not waiting.issubset(checks):
             if (out := take()) is not None:
                 return out, rest
         return None, rest
@@ -572,10 +604,11 @@ class ResilientEmbeddingFunction:
     def _is_retry_target(self, index: int) -> bool:
         """연속 실패 횟수가 양수이고 그 실패 기록이 오래되지 않았으면 True(#594)."""
         with self._state_lock:
-            return (
-                self._failures[index] > 0
-                and self._clock() < self._unhealthy_until[index] + _FAILURE_MEMORY_SECONDS
-            )
+            return self._recent_failure(index)
+
+    def _recent_failure(self, index: int) -> bool:
+        """호출자가 상태 잠금을 쥐고 읽는다."""
+        return self._failures[index] > 0 and self._clock() < self._unhealthy_until[index] + _FAILURE_MEMORY_SECONDS
 
     def _mark_unhealthy(self, index: int, refused: str, outage: int) -> None:
         """연속 실패 횟수를 올리고 건너뜀 기한을 정한다. 간격은 health_ttl 에서

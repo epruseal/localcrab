@@ -151,14 +151,14 @@ class OpenAIEmbeddingFunction:
         라벨(primary[i])로 엔드포인트를 구분한다."""
         return self._api_base
 
-    def __call__(self, input: list[str]) -> list[list[float]]:
-        """텍스트 리스트 → 임베딩 리스트 (batch 단위 처리)."""
+    def __call__(self, input: list[str], *, first_connect: float | None = None) -> list[list[float]]:
+        """질문의 남은 연결 예산은 첫 묶음에만 적용한다. 다음 묶음은 서버가 이미 답한 뒤다."""
         if not input:
             return []
         result: list[list[float]] = []
         for i in range(0, len(input), self._batch):
             chunk = input[i : i + self._batch]
-            result.extend(self._embed_batch(chunk))
+            result.extend(self._embed_batch(chunk, first_connect if i == 0 else None))
         return result
 
     # ------------------------------------------------------------------
@@ -229,12 +229,15 @@ class OpenAIEmbeddingFunction:
             return {"Authorization": f"Bearer {self._api_key}"}
         return {}
 
-    def _embed_batch(self, texts: list[str]) -> list[list[float]]:
+    def _embed_batch(self, texts: list[str], first_connect: float | None = None) -> list[list[float]]:
+        connect = min(self._timeout, _CONNECT_SECONDS)
+        if first_connect is not None:
+            connect = min(connect, first_connect)
         resp = httpx.post(
             f"{self._api_base}/embeddings",
             json={"model": self._model, "input": texts},
             headers=self._headers(),
-            timeout=httpx.Timeout(self._timeout, connect=min(self._timeout, _CONNECT_SECONDS)),
+            timeout=httpx.Timeout(self._timeout, connect=connect),
         )
         resp.raise_for_status()
         data = resp.json()

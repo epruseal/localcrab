@@ -146,9 +146,23 @@ def test_the_fallback_answers_when_only_the_server_that_failed_lately_is_left(as
 
 def test_questions_during_one_outage_count_it_once(ask_soon):  # noqa: F811
     chain, (server,), _clock = _failed_once(1, _Server(9))
-    for text in ("하나", "둘", "셋"):
-        assert _ask(chain, text) == [[9, 0.0]]
-    server.free.set()
+    assert _ask(chain, "하나") == [[9, 0.0]]
+    assert server.asked.wait(WAIT)
+    # 계속 꺼져 있으면 확인 중에 들어온 질문은 자기 연결이 실패할 때까지 기다린다.
+    pending = []
+    try:
+        for text in ("둘", "셋"):
+            server.asked.clear()
+            asking, got = _in_background(lambda text=text: _ask(chain, text))
+            pending.append((asking, got))
+            assert server.asked.wait(WAIT)
+            asking.join(0.1)
+            assert asking.is_alive()
+    finally:
+        server.free.set()
+    for asking, got in pending:
+        asking.join(WAIT)
+        assert got == [[[9, 0.0]]]
     _settle()
     assert len(server.calls) == 4 and chain._failures == [2] and _counts(chain) == (0, 4, 4)
 
@@ -255,16 +269,24 @@ def full():
     listener.bind(("127.0.0.1", 0))
     listener.listen(0)
     held = [socket.socket() for _ in range(3)]
-    for one in held:
-        one.setblocking(False)
-        one.connect_ex(listener.getsockname())
-    probe = socket.socket()
-    probe.settimeout(0.2)
-    with probe, pytest.raises(TimeoutError):
-        probe.connect(listener.getsockname())
-    yield f"http://127.0.0.1:{listener.getsockname()[1]}/v1"
-    for one in (*held, listener):
-        one.close()
+    try:
+        for one in held:
+            one.setblocking(False)
+            one.connect_ex(listener.getsockname())
+        with socket.socket() as probe:
+            probe.settimeout(0.2)
+            try:
+                probe.connect(listener.getsockname())
+            except TimeoutError:
+                pass
+            except ConnectionRefusedError:
+                pytest.skip("이 환경은 대기열이 차면 연결을 즉시 거부한다.")
+            else:
+                pytest.skip("이 환경에서는 대기열이 차지 않았다.")
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}/v1"
+    finally:
+        for one in (*held, listener):
+            one.close()
 
 
 @pytest.fixture
@@ -324,9 +346,20 @@ def test_only_the_connection_has_the_shorter_limit(monkeypatch, timeout, connect
 
 
 def test_the_first_question_leaves_two_dead_servers_at_the_connection_limit(full, ask_soon, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(openai_embedding, "_CONNECT_SECONDS", 0.2, raising=False)
+    monkeypatch.setattr(resilient_embedding, "_ASK_NEXT_AFTER", 0.3)
     local = _Server(9)
     chain = ResilientEmbeddingFunction([_remote(full, 5.0), _remote(full, 5.0)], local)
+    post, calls = httpx.post, []
+
+    def timed(*args, timeout, **kwargs):
+        calls.append((time.monotonic(), timeout.connect, timeout.read))
+        return post(*args, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(httpx, "post", timed)
     start = time.monotonic()
     assert _ask(chain, "질문") == [[9, 0.0]]
-    assert time.monotonic() - start < 4 and _counts(chain) == (0, 2, 1)
+    assert _counts(chain) == (0, 2, 1) and len(calls) == 2
+    assert all(read == 5.0 for _, _, read in calls)
+    assert 0 < calls[1][1] < calls[0][1] <= 2.0
+    assert calls[1][0] + calls[1][1] == pytest.approx(calls[0][0] + calls[0][1], abs=0.1)
+    print("연결 제한", calls[0][1], calls[1][1], "경과", time.monotonic() - start)

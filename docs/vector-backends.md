@@ -573,7 +573,7 @@ opencrab serve
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수 C(recall 튜닝 노브). 큰 팩 범위 검색의 후보 예산은 `max(C, 4096)`. 코드 상한 없음(캐시 행 수가 상한) |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터 `hnsw.ef_search`(recall/속도 트레이드오프, pgvector 전용). §4.2 재측정으로 값을 150에서 500으로 올렸다(recall@10 게이트 ≥0.95 확보) |
 | `EMBEDDING_BACKEND` | `openai` | OpenAI 호환 서버+GGUF 폴백. 다른 값은 없다 |
-| `OPENAI_API_BASE` | `http://<server-host>:1234/v1` | OpenAI 호환 서버 주소. 콤마로 여러 URL 을 나열하면 순서대로 시도하는 체인이 된다(예: `http://a:1234/v1,http://b:1234/v1`) — 첫 서버 장애 시 다음 서버, 전부 장애 시 GGUF 폴백. 질의의 질문은 첫 서버가 늦을 때도 다음 서버에 묻고(#1254), 답이 남은 서버가 모두 최근에 실패한 것이면 GGUF를 쓴다(#1428). 단일 URL 이면 기존과 동일 |
+| `OPENAI_API_BASE` | `http://<server-host>:1234/v1` | OpenAI 호환 서버 주소. 여러 URL을 콤마로 나열하면 차례로 시도한다. 질문은 앞 서버가 늦을 때에도 다음 서버에 묻는다(#1254). 최근에 실패한 서버만 남으면 GGUF 폴백을 앞당길 수 있다. 서버가 하나여도 같다(#1428). |
 | `OPENAI_EMBED_MODEL` | `text-embedding-kure-v1` | 서버에 로드된 임베딩 모델 id |
 | `EMBED_DIM` | `1024` | 임베딩 차원(모델에 맞게 설정) |
 | `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 GGUF 폴백 경로. `OPENAI_EMBED_MODEL`이 KURE-v1이 아니면 같은 모델의 파일을 적어야 폴백이 켜진다(#1241) |
