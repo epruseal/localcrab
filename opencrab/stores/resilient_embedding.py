@@ -334,7 +334,7 @@ class ResilientEmbeddingFunction:
         # primary 별로 지금까지 센 실패의 수. 성공해도 줄지 않는다. 함께 기다린 요청들의 실패를 가린다(#1254).
         self._outages: list[int] = [0] * len(self._primaries)
         # primary 별 마지막 실패가 응답의 거부였으면 그 문장(#1233). 그 밖에는 빈 글이다. 폴백까지 온 호출만 읽고,
-        # 그때 모든 primary 의 마지막 시도는 실패다. 그래서 성공이 지우지 않는다. 지우면 함께 도는 호출이 까닭을 잃는다.
+        # 성공이 지우면 함께 도는 호출이 까닭을 잃는다. 연결 예산으로 건너뛴 서버의 문장은 읽지 않는다.
         self._refused: list[str] = [""] * len(self._primaries)
         # 다음 호출이 스캔을 시작할 위치. 예산에 걸려 건너뛴 첫 재시도 대상의
         # 위치를 기록해 그 대상이 굶지 않게 한다. 평소 0.
@@ -366,11 +366,12 @@ class ResilientEmbeddingFunction:
             return [], False
 
         skipped: list[int] = []
+        unsent: set[int] = set()
         turns = self._turns(skipped)
         rest = None
         # 서버가 하나이고 최근에 실패하지 않았으면 함께 기다릴 것이 없다.
         if _is_question.get() and (len(self._primaries) > 1 or self._is_retry_target(0)):
-            out, rest = self._ask_together(input, turns)
+            out, rest = self._ask_together(input, turns, skipped, unsent)
         else:
             out = self._ask_in_turn(input, turns)
         first_skipped = skipped[0] if skipped else None
@@ -386,7 +387,9 @@ class ResilientEmbeddingFunction:
             raise RemoteUnavailableError("no remote embedding server answered")
 
         # 모든 primary 가 unhealthy 이거나 실패했거나, 최근에 실패한 것의 답만 남았다 → fallback 경로
-        if first_skipped is not None:
+        if first_skipped in unsent:
+            logger.info("임베딩 폴백: 로컬 GGUF (연결 예산 소진, primary 미시도)")
+        elif first_skipped is not None:
             logger.info(
                 "임베딩 폴백: 로컬 GGUF (시도 예산 %.0fs 소진, 재시도 대상 primary 미시도)",
                 self._attempt_budget,
@@ -408,7 +411,8 @@ class ResilientEmbeddingFunction:
             if isinstance(exc, LocalModelUnavailableError):
                 # 대체할 모델이 없으면 원격의 답을 거부한 것이 고칠 까닭이다(#1233). 다른 예외는 형을 바꾸지 않는다.
                 with self._state_lock:
-                    refused = next(filter(None, self._refused), None)
+                    # 연결 예산 때문에 묻지 않은 서버에는 이전 성공보다 앞선 거부 문장이 남아 있을 수 있다.
+                    refused = next((why for i, why in enumerate(self._refused) if why and i not in unsent), None)
                 if refused:
                     raise EmbeddingAnswerError(refused) from exc
             raise
@@ -439,17 +443,14 @@ class ResilientEmbeddingFunction:
             attempted = True
             yield i
 
-    def _try(self, index: int, input: list[str], deadline: float | None = None) -> list[list[float]] | None:
+    def _try(self, index: int, input: list[str], first_connect: float | None = None) -> list[list[float]] | None:
         """primary 하나를 부른다. 실패하면 기록하고 건너뛰게 한 뒤 None 이다."""
         with self._state_lock:
             outage = self._outages[index]
         primary = self._primaries[index]
         try:
-            if deadline is not None and isinstance(primary, openai_embedding.OpenAIEmbeddingFunction):
-                remaining = deadline - self._clock()
-                if remaining <= 0:
-                    return None  # 보내지 않은 요청은 장애가 아니다.
-                out = primary(input, first_connect=remaining)
+            if first_connect is not None:
+                out = primary(input, first_connect=first_connect)
             else:
                 out = primary(input)
         except Exception as exc:
@@ -474,7 +475,7 @@ class ResilientEmbeddingFunction:
         return None
 
     def _ask_together(
-        self, input: list[str], turns: Iterator[int],
+        self, input: list[str], turns: Iterator[int], skipped: list[int], unsent: set[int],
     ) -> tuple[list[list[float]] | None, Callable[[], list[list[float]] | None]]:
         """질문을 묻고, 답이 늦으면 다음 primary 에도 물어 먼저 온 답을 쓴다(#1254).
 
@@ -497,10 +498,10 @@ class ResilientEmbeddingFunction:
             with self._state_lock:
                 self._checking.discard(index)
 
-        def ask(index: int, checking: bool) -> None:
+        def ask(index: int, checking: bool, remaining: float | None) -> None:
             out: list[list[float]] | BaseException | None
             try:
-                out = self._try(index, input, deadline)
+                out = self._try(index, input, remaining)
             except BaseException as exc:  # noqa: BLE001 -- 부른 스레드가 취소를 올린다.
                 out = exc
             finally:
@@ -522,6 +523,14 @@ class ResilientEmbeddingFunction:
             return None
 
         for i in turns:
+            # 시도 예산과 같은 순서로 기록해야 다음 호출이 가장 먼저 밀린 서버부터 묻는다.
+            remaining = None
+            if deadline is not None and isinstance(self._primaries[i], openai_embedding.OpenAIEmbeddingFunction):
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    skipped.append(i)
+                    unsent.add(i)
+                    continue
             waiting.add(i)
             with self._state_lock:
                 checking = not repair and i not in self._checking and self._recent_failure(i)
@@ -529,9 +538,9 @@ class ResilientEmbeddingFunction:
                     self._checking.add(i)
                     checks.add(i)
             try:
-                threading.Thread(target=ask, args=(i, checking), name="embedding-primary", daemon=True).start()
+                threading.Thread(target=ask, args=(i, checking, remaining), name="embedding-primary", daemon=True).start()
             except RuntimeError:  # 스레드를 더 만들 수 없다. 여기서 묻는다.
-                ask(i, checking)
+                ask(i, checking, remaining)
             except BaseException:
                 if checking:
                     finish(i)
