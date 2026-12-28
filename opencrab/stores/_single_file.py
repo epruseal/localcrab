@@ -1231,22 +1231,22 @@ class SharedSqliteFile:
                 shadow = name + suffix
                 require(shadow)
                 if name == vector_name:
-                    layouts = {
+                    shadow_layouts = {
                         "_info": f'CREATE TABLE "{name}_info" (key text primary key, value any)',
                         "_chunks": f'CREATE TABLE "{name}_chunks"(chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,size INTEGER NOT NULL,sequence_id integer,partition00,validity BLOB NOT NULL, rowids BLOB NOT NULL)',
                         "_rowids": f'CREATE TABLE "{name}_rowids"(rowid INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,chunk_id INTEGER,chunk_offset INTEGER)',
                         "_auxiliary": f'CREATE TABLE "{name}_auxiliary"( rowid integer PRIMARY KEY , value00, value01)',
                     }
-                    shadow_ddl = layouts.get(suffix, f'CREATE TABLE "{shadow}"(rowid PRIMARY KEY,vectors BLOB NOT NULL)')
+                    shadow_ddl = shadow_layouts.get(suffix, f'CREATE TABLE "{shadow}"(rowid PRIMARY KEY,vectors BLOB NOT NULL)')
                 else:
-                    layouts = {
+                    shadow_layouts = {
                         "_data": "(id INTEGER PRIMARY KEY, block BLOB)",
                         "_idx": "(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
                         "_docsize": "(id INTEGER PRIMARY KEY, sz BLOB" + (", origin INTEGER)" if name == nbm.FTS else ")"),
                         "_config": "(k PRIMARY KEY, v) WITHOUT ROWID",
                         "_content": "(id INTEGER PRIMARY KEY, c0, c1)",
                     }
-                    shadow_ddl = f"CREATE TABLE '{shadow}'" + layouts[suffix]
+                    shadow_ddl = f"CREATE TABLE '{shadow}'" + shadow_layouts[suffix]
                 require(shadow, ddl=shadow_ddl)
                 allowed_types = {"table", "shadow"} if name == vector_name else {"shadow"}
                 if table_types.get(ascii_identifier(shadow)) not in allowed_types:
