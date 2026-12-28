@@ -183,6 +183,10 @@ _failed_shared_files_lock = threading.RLock()
 _active_units = threading.local()
 
 
+# 노드용과 청크용으로 마지막에 통과한 벡터 표 이름, 차원, 비트 열 유무를 하나씩 둔다.
+_WriteLayouts = dict[bool, tuple[str, int, bool]]
+
+
 def _schema_version(conn: sqlite3.Connection) -> int:
     """``main``의 스키마 판 번호. SQLite는 DDL마다 올리고, 다른 연결의 DDL도 여기에 나타난다."""
     return conn.execute("PRAGMA main.schema_version").fetchone()[0]
@@ -1048,20 +1052,26 @@ class SharedSqliteFile:
         )
         return protected
 
-    def _require_unshadowed_storage(self, conn) -> None:
+    def _require_unshadowed_storage(self, conn) -> _WriteLayouts | None:
         """보호 저장소의 형태가 지원하는 것인지 확인한다. ``main``의 형태는 통과하면 판 번호로 기억한다(#1077).
 
         같은 연결에서 번호가 그대로면 트리거와 외래 키도 그대로이므로 다시 읽지 않는다. 거부는 기억하지 않는다.
         DDL을 한 단위의 확인도 기억하지 않는다. 그 DDL을 되돌리면 번호가 앞 값으로 돌아가고, 그 뒤의 다른 DDL이
         같은 번호를 다시 만든다. 임시 객체와 판본 표의 행은 이 번호에 나타나지 않으므로 매번 읽는다.
+        쓰기 배치를 재사용할 수 있으면 분기별 성공을 담는 사전을 반환한다. 그 밖에는 None을 반환한다.
         """
         version = _schema_version(conn)
         known = getattr(self.local, "known_shape", None)
         if known is not None and known[0] is conn and known[1] == version:
-            protected, state = known[2:]
+            protected, state, layouts = known[2:]
         else:
             known, protected, state = None, self._protected_names(conn), None
+            layouts = {}
+        reusable = self.in_unit_of_work and version == self._uow.schema_version
         for name, kind, table in conn.execute("SELECT name, type, tbl_name FROM temp.sqlite_master"):
+            # 그래프의 index_xinfo는 main을 지정하지 않으므로 TEMP 색인을 볼 수 있다.
+            if kind == "index":
+                reusable = False
             if ascii_identifier(name) in protected or (kind == "trigger" and ascii_identifier(table) in protected):
                 raise PackWriteRejectedError("temporary object shadows protected SQLite storage")
         from opencrab.stores import _node_bm25_sqlite as nbm
@@ -1076,7 +1086,7 @@ class SharedSqliteFile:
         ):
             raise PackWriteRejectedError("single SQLite version schema is partially installed")
         if known is not None:
-            return
+            return layouts if reusable else None
         expected = {ascii_identifier(ddl.split()[5]): ddl for ddl in nbm.ddl_statements() if ddl.startswith("CREATE TRIGGER")}
         expected.update({ascii_identifier(ddl.split()[2]): ddl for ddl in _PACK_WRITE_TRIGGERS})
         expected.update(vschema.expected_triggers())
@@ -1103,17 +1113,44 @@ class SharedSqliteFile:
                 ) and not vschema.is_allowed_cascade(table_name, rows):
                     raise PackWriteRejectedError("unexpected foreign key action on protected SQLite storage")
         if self.in_unit_of_work and version == self._uow.schema_version:
-            self.local.known_shape = (conn, version, protected, state)
+            self.local.known_shape = (conn, version, protected, state, layouts)
+        return layouts if reusable else None
+
+    @staticmethod
+    def _require_source_fts(conn, docs) -> None:
+        if docs is None or not docs.available or not docs._fts_ok or not docs._read_only_fts_ok(conn, safe_log=True):
+            raise PackWriteRejectedError("single SQLite source FTS is unavailable")
+
+    @staticmethod
+    def _require_node_indexes(conn, docs, graph, *, known: bool) -> None:
+        if graph is None or (not known and graph._classify_schema(conn) != "target"):
+            raise PackWriteRejectedError("single SQLite graph schema is unavailable")
+        graph._require_write_available()
+        if not docs._node_bm25_ok or not docs._read_only_node_bm25_ok(conn, safe_log=True):
+            raise PackWriteRejectedError("single SQLite node BM25 is unavailable")
 
     def require_write_layout(self, *, node_indexes: bool, docs=None, graph=None, vec=None) -> None:
-        """현재 쓰기 연결에서 로더가 사용하는 객체와 쓰기 분기를 확인한다."""
+        """같은 연결과 판 번호에서 통과한 쓰기 배치의 DDL만 재사용한다(#1429).
+
+        청크용 검사는 노드 표를 보지 않는다. 두 분기를 따로 기억하고, 적중해도 TEMP 어휘와
+        저장소 상태를 다시 확인한다. 최초 검사에서는 구조와 상태를 기존 거부 순서대로 본다.
+        """
         from opencrab.stores import _node_bm25_sqlite as nbm
         from opencrab.stores import _source_fts_sqlite as sfts
         from opencrab.stores._sql_dialect import SQLITE
         from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA
 
         conn = self.connection()
-        self._require_unshadowed_storage(conn)
+        layouts = self._require_unshadowed_storage(conn)
+        key = (getattr(vec, "_table", None), getattr(vec, "_dim", None), getattr(vec, "_has_bit_column", None))
+        if layouts is not None and layouts.get(node_indexes) == key:
+            sfts.require_protection_vocab(conn, create=False)
+            self._require_source_fts(conn, docs)
+            if node_indexes:
+                self._require_node_indexes(conn, docs, graph, known=True)
+            if vec is None or not vec.available:
+                raise PackWriteRejectedError("single SQLite vector store is unavailable")
+            return
         objects = {ascii_identifier(name): (kind, table, ddl) for kind, name, table, ddl in conn.execute(
             "SELECT type, name, tbl_name, sql FROM main.sqlite_master"
         )}
@@ -1162,15 +1199,10 @@ class SharedSqliteFile:
         sfts.require_protection_vocab(conn, create=False)
         require(sfts.FTS, ddl="CREATE VIRTUAL TABLE doc_sources_fts USING fts5(source_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 0')")
         require(sfts.INDEX, "index", sfts.INDEX_DDL)
-        if docs is None or not docs.available or not docs._fts_ok or not docs._read_only_fts_ok(conn, safe_log=True):
-            raise PackWriteRejectedError("single SQLite source FTS is unavailable")
+        self._require_source_fts(conn, docs)
         virtuals = [sfts.FTS]
         if node_indexes:
-            if graph is None or graph._classify_schema(conn) != "target":
-                raise PackWriteRejectedError("single SQLite graph schema is unavailable")
-            graph._require_write_available()
-            if not docs._node_bm25_ok or not docs._read_only_node_bm25_ok(conn, safe_log=True):
-                raise PackWriteRejectedError("single SQLite node BM25 is unavailable")
+            self._require_node_indexes(conn, docs, graph, known=False)
             for ddl in nbm.ddl_statements():
                 tokens = ddl.split()
                 kind = "table" if tokens[1] == "VIRTUAL" else tokens[1].lower()
@@ -1200,26 +1232,28 @@ class SharedSqliteFile:
                 shadow = name + suffix
                 require(shadow)
                 if name == vector_name:
-                    layouts = {
+                    shadow_layouts = {
                         "_info": f'CREATE TABLE "{name}_info" (key text primary key, value any)',
                         "_chunks": f'CREATE TABLE "{name}_chunks"(chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,size INTEGER NOT NULL,sequence_id integer,partition00,validity BLOB NOT NULL, rowids BLOB NOT NULL)',
                         "_rowids": f'CREATE TABLE "{name}_rowids"(rowid INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,chunk_id INTEGER,chunk_offset INTEGER)',
                         "_auxiliary": f'CREATE TABLE "{name}_auxiliary"( rowid integer PRIMARY KEY , value00, value01)',
                     }
-                    shadow_ddl = layouts.get(suffix, f'CREATE TABLE "{shadow}"(rowid PRIMARY KEY,vectors BLOB NOT NULL)')
+                    shadow_ddl = shadow_layouts.get(suffix, f'CREATE TABLE "{shadow}"(rowid PRIMARY KEY,vectors BLOB NOT NULL)')
                 else:
-                    layouts = {
+                    shadow_layouts = {
                         "_data": "(id INTEGER PRIMARY KEY, block BLOB)",
                         "_idx": "(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
                         "_docsize": "(id INTEGER PRIMARY KEY, sz BLOB" + (", origin INTEGER)" if name == nbm.FTS else ")"),
                         "_config": "(k PRIMARY KEY, v) WITHOUT ROWID",
                         "_content": "(id INTEGER PRIMARY KEY, c0, c1)",
                     }
-                    shadow_ddl = f"CREATE TABLE '{shadow}'" + layouts[suffix]
+                    shadow_ddl = f"CREATE TABLE '{shadow}'" + shadow_layouts[suffix]
                 require(shadow, ddl=shadow_ddl)
                 allowed_types = {"table", "shadow"} if name == vector_name else {"shadow"}
                 if table_types.get(ascii_identifier(shadow)) not in allowed_types:
                     raise PackWriteRejectedError(f"single SQLite shadow table is unavailable: {shadow}")
+        if layouts is not None:
+            layouts[node_indexes] = key
 
     def validate_pack_writes(self, packs: dict[str, str]) -> None:
         """열린 쓰기 트랜잭션에서 팩 세대와 삭제 예약을 확인한다."""

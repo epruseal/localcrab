@@ -116,7 +116,7 @@ def test_a_loader_checks_the_shape_once_for_all_rows(tmp_path, monkeypatch, chec
         env.close()
 
 
-def test_the_layout_check_tokenizes_each_statement_once(env):
+def test_the_layout_check_does_not_request_tokens_again(env):
     """청크 적재, 복제, 이동은 묶음마다 이 확인을 부른다."""
 
     def layout():
@@ -127,7 +127,7 @@ def test_the_layout_check_tokenizes_each_statement_once(env):
     before = single_file._schema_tokens.cache_info()
     layout()
     after = single_file._schema_tokens.cache_info()
-    assert after.misses == before.misses and after.hits > before.hits
+    assert after == before
 
 
 # ───────────────────── 다시 확인한다 ─────────────────────
