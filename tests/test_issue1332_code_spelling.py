@@ -551,7 +551,7 @@ def test_the_source_search_counts_a_code_once(make, monkeypatch, question):  # n
         return hit["score"]
 
     found = {ending: score(ending) for ending in ("", "은", "이다")}
-    monkeypatch.setattr(source_rank._Forms, "code_rows", lambda *_a: ([], source_rank.np.zeros(0, dtype="int64"), 0))
+    monkeypatch.setattr(source_rank, "codes", lambda _q: ())
     assert set(found.values()) == {score("은")}
 
 

@@ -26,7 +26,7 @@ import re
 import sqlite3
 import threading
 from array import array
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -715,6 +715,22 @@ def _locate(sorted_ids: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.nda
     return pos, found
 
 
+@dataclass
+class _CodeRows:
+    """한 코드의 구문별 위치, 질문과 같은 꼴의 행, 확인하지 못해 뺀 행의 수."""
+
+    rows: list[tuple[tuple[str, ...], np.ndarray]]
+    own: np.ndarray
+    unread: int = 0
+
+    def words(self, own: bool = False) -> WordRows:
+        """밑줄이 있는 한 낱말은 원문 색인에서 여러 낱말이다. 확인한 자리로만 센다."""
+        parts = [self.own] if own else [where for _phrase, where in self.rows]
+        joined = np.concatenate(parts) if parts else self.own[:0]
+        rows, counts = np.unique(joined, return_counts=True)
+        return rows, counts.astype(np.float64), len(rows)
+
+
 class _Forms:
     """The FTS rows of the forms of the question's words, in one snapshot (#1063)."""
 
@@ -830,33 +846,35 @@ class _Forms:
         """The ones of ``words`` that the index can have: all of them without the word list."""
         return known_words(self._execute, f"temp.{WORD_LIST}", words) if self._listed and words else words
 
-    def code_rows(
-        self, code: Code, phrases: list[tuple[str, ...]],
-    ) -> tuple[list[tuple[tuple[str, ...], np.ndarray]], np.ndarray, int]:
-        """The rows in scope of each occurrence of ``code`` in ``phrases`` (#1332).
-
-        The second value has the rows with the form of the question. The last one is the number of rows that were
-        left out because nobody read them.
-
-        A phrase does not see what is between the words ("KT, 4417") or that "a 730" is no code, so the text of a
-        row decides. More rows than ``MOST_RESPELLED`` are not read: such a code is common, and one row more or less
-        changes little. But most of them can be other words when the code is loose ("a 100 percent"), so only its
-        joined form counts then.
-        """
+    def code_rows(self, code: Code, phrases: list[tuple[str, ...]]) -> _CodeRows:
+        """같은 꼴과 다른 꼴을 합쳐 한 코드의 행을 한 번만 읽는다. 한 낱말은 색인만으로 안다."""
         rows = [(phrase, np.repeat(where, counts.astype(np.int64)))
                 for phrase, (where, counts) in ((phrase, self.rows(" ".join(phrase))) for phrase in phrases) if len(where)]
+        joined = [(phrase, where) for phrase, where in rows if len(phrase) == 1]
         split = [where for phrase, where in rows if len(phrase) > 1]
         read = np.unique(np.concatenate(split)) if split else np.zeros(0, dtype=np.int64)
         if len(read) > MOST_RESPELLED and code.is_loose:
-            return [(phrase, where) for phrase, where in rows if len(phrase) == 1], read[:0], len(read)
+            return _CodeRows(joined, read[:0], len(read))
         if not 0 < len(read) <= MOST_RESPELLED:
-            return rows, read, 0
+            return _CodeRows(rows, read)
+        ids = self._in_scope.rowids[read].tolist()
         texts = dict(self._execute(f"SELECT id, c1 FROM {CONTENT} WHERE id IN (SELECT value FROM json_each(?))",
-                                   (json.dumps(self._in_scope.rowids[read].tolist()),)))
-        ways = [code.said(texts.get(rowid) or "") for rowid in self._in_scope.rowids[read].tolist()]
-        said, as_asked = read[[bool(each) for each in ways]], read[[code.asked.lower() in each for each in ways]]
-        rows = [(phrase, where if len(phrase) == 1 else where[np.isin(where, said)]) for phrase, where in rows]
-        return [(phrase, where) for phrase, where in rows if len(where)], as_asked, 0
+                                   (json.dumps(ids),)))
+        # 한 행 안의 'KT4417'이 'KT, 4417'까지 살리지 않게 맞은 자리마다 구문을 확인한다.
+        allowed = {phrase for phrase, _where in rows if len(phrase) > 1}
+        checked: dict[tuple[str, ...], list[int]] = defaultdict(list)
+        own = []
+        for pos, rowid in zip(read, ids):
+            text = texts.get(rowid) or ""
+            for match in code.mentions(text):
+                tail = re.match(r"[가-힣]+", text[match.end():match.end() + 16])
+                phrase = tuple(re.findall(r"[a-z0-9가-힣]+", match[0].lower() + (tail[0] if tail else "")))
+                if phrase in allowed:
+                    checked[phrase].append(pos)
+                    if match[0].lower() == code.asked.lower():
+                        own.append(pos)
+        joined.extend((phrase, np.asarray(places, dtype=np.int64)) for phrase, places in checked.items())
+        return _CodeRows(joined, np.unique(np.asarray(own, dtype=np.int64)))
 
     def with_code(self, word_rows: WordRows, word: str, others: list[tuple[tuple[str, ...], np.ndarray]]) -> WordRows:
         """``word_rows`` with the rows that write the code of ``word`` in another form. ``others`` is from ``code_rows``."""
@@ -966,21 +984,28 @@ def rank(
     said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the rows of each name, for all its forms in the question
     own_said: dict[str, list[tuple[np.ndarray, int]]] = {}  # the same for ``as_asked``
     # Each form of a code, where a particle or an ending can follow. ``word_rows`` has no "4417입니다" for a number.
-    written_codes = [(code, [[(*before, end) for *before, last in written for end in code_ends(last)] for written in (
-        code.source_forms, [code.source_words] if code.sure or code.source_words[-1].isdecimal() else [])]) for code in codes(query)]
-    # A phrase with a word that the index does not have costs a search and finds nothing.
-    known = forms.known({word for _code, both in written_codes for each in both for phrase in each for word in phrase})
-    for code, both in written_codes:
-        (others, _own, _unread), (same, own_rows, unread) = (
-            forms.code_rows(code, [phrase for phrase in each if known.issuperset(phrase)]) for each in both)
+    written_codes = []
+    for code in codes(query):
+        spellings = list(code.source_forms)
+        if len(code.source_words) > 1:
+            spellings.append(code.source_words)
+        written_codes.append((code, [(*before, end) for *before, last in spellings for end in code_ends(last)]))
+    known = forms.known({word for _code, variants in written_codes for phrase in variants for word in phrase})
+    for code, variants in written_codes:
+        matches = forms.code_rows(code, [phrase for phrase in variants if known.issuperset(phrase)])
         for word in rows_of:
-            if (own_word := (word.stems or (word.token,))[-1].lower()) in {*code.source_words, *code.node_words}:
-                rows_of[word] = forms.with_code(rows_of[word], own_word, [*others, *same])
+            own_word = (word.stems or (word.token,))[-1].lower()
+            if code.node_words == (own_word,) and "_" in own_word:
+                # unicode61은 밑줄과 쉼표를 구별하지 않는다. word_rows의 구문 결과를 그대로 두면 안 된다.
+                rows_of[word] = matches.words()
+                as_asked[word] = matches.words(own=True)
+            elif own_word in {*code.source_words, *code.node_words}:
+                rows_of[word] = forms.with_code(rows_of[word], own_word, matches.rows)
         if code.sure:
-            found = [rows for _phrase, rows in (*others, *same)]
+            found = [rows for _phrase, rows in matches.rows]
             holding = np.unique(np.concatenate(found)) if found else np.zeros(0, dtype=np.int64)
-            said[code.name] = [(holding, len(holding) + unread)]
-            own_said[code.name] = [(own_rows, len(own_rows) + unread)]
+            said[code.name] = [(holding, len(holding) + matches.unread)]
+            own_said[code.name] = [(matches.own, len(matches.own) + matches.unread)]
     sure = sure_names(query)
     less: set[Word] = set()
     before = {token: name.lower() for token, name in names_before_words(query).items()}

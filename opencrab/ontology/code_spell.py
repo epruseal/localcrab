@@ -32,6 +32,13 @@ _LAST_WORD_RE = re.compile(r"\w+$")
 _HANGUL_WORD_RE = re.compile(r"[가-힣]\w*")
 
 
+def code_particles(stem: str) -> tuple[str, ...]:
+    """네 자리 이상인 코드의 끝에서만 수량과 겹치는 조사를 허용한다. 연도는 제외한다."""
+    if len(stem) >= 4 and stem.isdecimal() and not re.fullmatch(r"(?:19|20)[0-9]{2}", stem):
+        return ("과", "도", "만")
+    return ()
+
+
 def _can_end(stem: str, tail: str, spaced: bool) -> bool:
     """Whether the Hangul word ``tail`` after a code leaves it a code: a particle, "이다", "급" or "용", not a counter ("90도")."""
     from opencrab.ontology.text_cues import (  # That module imports this one.
@@ -39,7 +46,7 @@ def _can_end(stem: str, tail: str, spaced: bool) -> bool:
         can_follow,
     )
 
-    if can_follow(stem, tail) or tail.startswith(("급", "용")):
+    if can_follow(stem, tail) or tail in code_particles(stem) or tail.startswith(("급", "용")):
         return True
     return tail in _NAME_ENDINGS and not (spaced and tail in ("인", "면"))  # "100인" is 100 persons, "3면" three sides.
 
@@ -88,7 +95,11 @@ class Code(NamedTuple):
 
     def said(self, text: str) -> set[str]:
         """The forms, in lower case, in which ``text`` names the code: "KT-4417" and "KT-4417은", not "KT-4417호"."""
-        return {match[0].lower() for match in self.pattern.finditer(text) if all(_is_code(text, match))}
+        return {match[0].lower() for match in self.mentions(text)}
+
+    def mentions(self, text: str) -> Iterator[re.Match[str]]:
+        """글이 이름을 말하는 자리만 돌려준다. 같은 이름이 여러 번 나올 수 있다."""
+        return (match for match in self.pattern.finditer(text) if all(_is_code(text, match)))
 
     def read(self, text: str) -> str:
         """``text`` with the form of the question in the place of each form."""
@@ -170,7 +181,17 @@ def codes(question: str) -> tuple[Code, ...]:
 
 def spaced_codes(question: str) -> set[str]:
     """The codes that ``question`` writes with a space, as written."""
-    return {asked for asked, _alone in _places(question) if " " in asked} if _SPACED_RE.search(question) else set()
+    if not _SPACED_RE.search(question):
+        return set()
+    # 팩을 고를 때는 정규식을 만들지 않는다. 두 꼴로 물은 코드는 codes와 같이 제외한다.
+    seen: dict[str, set[str]] = {}
+    spaced = set()
+    for asked, _alone in _places(question):
+        key = "".join(_PART_RE.findall(asked.lower()))
+        seen.setdefault(key, set()).add(asked.lower())
+        if " " in asked:
+            spaced.add((key, asked))
+    return {asked for key, asked in spaced if len(seen[key]) == 1}
 
 
 def as_asked(question: str, text: str) -> str:

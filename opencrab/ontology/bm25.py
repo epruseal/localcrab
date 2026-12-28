@@ -130,7 +130,9 @@ class RareNames(dict[str, set[str]]):
     as_asked: frozenset[str] = frozenset()  # The ones that are rare only in the form of the question (#1332).
 
 
-def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form], as_asked: Mapping[str, int]) -> RareNames:
+def rare_names(
+    question: str, df: Mapping[str, int], forms: dict[str, Form], as_asked: Mapping[str, int], respelled: Respelled,
+) -> RareNames:
     """The rare names of ``question`` that a document has, with the terms of ``df`` that say each (#1218).
 
     ``df`` counts the documents of the requested packs. The counts of a name and its joined
@@ -140,12 +142,25 @@ def rare_names(question: str, df: Mapping[str, int], forms: dict[str, Form], as_
     ``as_asked`` counts only the documents with the form of the question (#1332). A name that is rare in it stays rare,
     but only for these documents. Else many texts with another form would hide the text that the question names.
     """
-    def rare(df: Mapping[str, int]) -> dict[str, set[str]]:
-        said = _said_names(question, df, forms).items()
-        return {name: set(terms) for name, terms in said if terms and sum(df[t] for t in terms) <= RARE_NAME_DOCS}
+    def rare(df: Mapping[str, int], expanded: bool) -> dict[str, set[str]]:
+        found = {}
+        for name, terms in _said_names(question, df, forms).items():
+            if not terms:
+                continue
+            count = sum(df[t] for t in terms)
+            if expanded and count > RARE_NAME_DOCS and len(terms) > 1 and not respelled.df.keys().isdisjoint(terms):
+                # 원래 꼴로 이미 센 글에 다른 꼴로 읽은 낱말이 더 있어도 문서 수는 늘지 않는다.
+                group = set(terms)
+                for original, read in respelled.terms.values():
+                    extra = group.intersection(read) - original.keys()
+                    if extra:
+                        count -= len(extra) - int(group.isdisjoint(original))
+            if count <= RARE_NAME_DOCS:
+                found[name] = set(terms)
+        return found
 
-    every = rare(df)
-    own = {name: terms for name, terms in rare(as_asked).items() if name not in every}
+    every = rare(df, True)
+    own = {name: terms for name, terms in rare(as_asked, False).items() if name not in every}
     found = RareNames({**every, **own})
     found.as_asked = frozenset(own)
     return found
@@ -628,7 +643,7 @@ class BM25Index:
         # reverse-sort over a position-ordered scan did.
         scores.sort(key=lambda x: (-x[1], x[0]))
         marks: dict[int, dict[str, Any]] = {}
-        if rare := rare_names(query, df, forms, own_df):
+        if rare := rare_names(query, df, forms, own_df, respelled):
             sure = sure_names(query)
             marks = {i: mark for i, tf, _dl in candidates if (mark := name_marks(
                 tf.keys(), rare, sure, respelled.as_asked(i) if i in respelled.terms else None))}

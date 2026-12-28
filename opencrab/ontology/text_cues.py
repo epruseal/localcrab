@@ -22,7 +22,13 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from opencrab.ontology.article_refs import index_words
-from opencrab.ontology.code_spell import BEFORE_SPACE, codes, spaced_codes, split_names
+from opencrab.ontology.code_spell import (
+    BEFORE_SPACE,
+    code_particles,
+    codes,
+    spaced_codes,
+    split_names,
+)
 
 HANGUL_RE = re.compile(r"[가-힣]")
 _JAMO_RE = re.compile(r"[가-힣]?[\u1100-\u11ff]+")
@@ -340,7 +346,7 @@ def code_phrases(question: str) -> dict[str, set[tuple[str, ...]]]:
 
 def code_ends(last: str) -> list[str]:
     """``word_forms`` of the last word of a code. An ending can follow its number too, as nothing else is before it ("KT-4417입니다")."""
-    return [*word_forms(last), *((last + ending for ending in _NAME_ENDINGS) if last.isdecimal() else ())]
+    return [*word_forms(last), *((last + ending for ending in (*_NAME_ENDINGS, *code_particles(last))) if last.isdecimal() else ())]
 
 
 class WordHits(list[Any]):
