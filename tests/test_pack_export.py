@@ -10,6 +10,8 @@ import os
 import re
 import signal
 import sqlite3
+import subprocess
+import sys
 import tracemalloc
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -440,24 +442,7 @@ def test_io_detail(tmp_path, monkeypatch):
             with pytest.raises(AdminError) as caught:
                 _run(e, path)
             assert caught.value.payload() == {"error": reason, "detail": detail}
-            assert not path.exists()
-
-
-def test_stat_failure(tmp_path, monkeypatch):
-    """만든 파일의 상태를 읽지 못해도 그 파일을 지운다."""
-    with store(tmp_path, monkeypatch) as e:
-        path, fstat = tmp_path / "failed.zip", os.fstat
-
-        def fail(fd):
-            if path.exists():
-                raise OSError(errno.EIO, "private")
-            return fstat(fd)
-
-        monkeypatch.setattr(os, "fstat", fail)
-        with pytest.raises(AdminError) as caught:
-            _run(e, path)
-        assert caught.value.payload() == {"error": "io_error", "detail": "EIO"}
-        assert not path.exists()
+            assert not path.exists() and not _pending(path)
 
 
 def test_memory(tmp_path, monkeypatch):
@@ -846,7 +831,7 @@ def test_sigterm(tmp_path, monkeypatch):
         path = tmp_path / "interrupted.zip"
 
         def interrupt(*args):
-            assert path.exists()
+            assert not path.exists() and _pending(path)
             signal.raise_signal(signal.SIGTERM)
 
         monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
@@ -855,16 +840,13 @@ def test_sigterm(tmp_path, monkeypatch):
         try:
             result = CliRunner().invoke(main, ["packs", "export", PACK, "-o", str(path)])
             assert result.exit_code == 143 and result.stdout == ""
-            assert not path.exists()
+            assert not path.exists() and not _pending(path)
             assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
         finally:
             signal.signal(signal.SIGTERM, previous)
 
 
-@pytest.mark.parametrize(
-    ("point", "swap"),
-    [("exists", False), *((p, s) for p in ("created", "before_stat", "after_stat") for s in (False, True))],
-)
+@pytest.mark.parametrize(("point", "swap"), [("exists", False), ("created", False), ("created", True)])
 @pytest.mark.parametrize(("number", "code"), [(signal.SIGINT, 1), (signal.SIGTERM, 143)])
 def test_interrupted_creation(tmp_path, monkeypatch, number, code, point, swap):
     """파일을 만드는 동안 첫 중단 신호가 와도 이 실행이 만든 파일만 지운다."""
@@ -885,22 +867,20 @@ def test_interrupted_creation(tmp_path, monkeypatch, number, code, point, swap):
                     os.replace(other, path)
                 signal.raise_signal(number)
 
+        lstat = type(path).lstat
+
+        def checking(target):
+            if target == path:
+                stop("exists")
+            return lstat(target)
+
         def opening(target, *args, **kw):
-            if target != path:
+            if not _is_pending(target, path):
                 return create(target, *args, **kw)
-            stop("exists")
             fd = create(target, *args, **kw)
             made[fd] = stat(fd)
             stop("created")
             return fd
-
-        def reading(fd):
-            if fd not in made or sent:
-                return stat(fd)
-            stop("before_stat")
-            info = stat(fd)
-            stop("after_stat")
-            return info
 
         monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
         command = ["packs", "export", PACK, "-o", str(path)]
@@ -909,7 +889,7 @@ def test_interrupted_creation(tmp_path, monkeypatch, number, code, point, swap):
         try:
             with monkeypatch.context() as scoped:
                 scoped.setattr(os, "open", opening)
-                scoped.setattr(os, "fstat", reading)
+                scoped.setattr(type(path), "lstat", checking)
                 result = CliRunner().invoke(main, command)
             assert sent == [point]
             assert (result.exit_code, result.stdout) == (code, "")
@@ -920,7 +900,7 @@ def test_interrupted_creation(tmp_path, monkeypatch, number, code, point, swap):
         if swap or point == "exists":
             assert path.read_bytes() == b"keep"
             path.unlink()
-        assert not path.exists()
+        assert not path.exists() and not _pending(path)
         for fd, info in made.items():
             with suppress(OSError):
                 assert not os.path.samestat(stat(fd), info)
@@ -1023,7 +1003,7 @@ def test_two_stops(tmp_path, monkeypatch):
 
         def opening(target, *args, **kw):
             fd = create(target, *args, **kw)
-            if target == path:
+            if _is_pending(target, path):
                 sent.append(signal.SIGTERM)
                 send(signal.SIGTERM)
             return fd
@@ -1048,7 +1028,7 @@ def test_two_stops(tmp_path, monkeypatch):
             result = CliRunner().invoke(main, ["packs", "export", PACK, "-o", str(path)])
         assert sent[:2] == [signal.SIGTERM, signal.SIGINT]
         assert (result.exit_code, result.stdout) == (143, "")
-        assert not path.exists()
+        assert not path.exists() and not _pending(path)
         assert _run(e, path)["nodes"] == 3
 
 
@@ -1079,7 +1059,7 @@ def test_open_member(tmp_path, monkeypatch, cause):
             assert json.loads(result.stdout) == {"error": "snapshot_unavailable", "detail": "ValueError"}
         else:
             assert (result.exit_code, result.stdout) == ({signal.SIGINT: 1, signal.SIGTERM: 143}[cause], "")
-        assert not path.exists()
+        assert not path.exists() and not _pending(path)
         assert _run(e, path)["nodes"] == 3
 
 
@@ -1111,3 +1091,184 @@ def test_edge_ids(tmp_path, monkeypatch, layout):
                 assert stored.get(rel, {}).items() <= row["properties"].items()
             ingest = _rows(z, "neo4j/opencrab_ingest.jsonl")
             assert [r["payload"] for r in ingest if r["kind"] == "edge"] == edges
+
+
+def _is_pending(target, path):
+    return isinstance(target, str) and os.path.dirname(target) == str(path.parent) and bool(
+        re.fullmatch(r"\.opencrab-\w+\.tmp", os.path.basename(target)))
+
+
+def _pending(path):
+    return [name for name in map(str, path.parent.iterdir()) if _is_pending(name, path)]
+
+
+def _no_links(*args):
+    raise OSError(errno.EPERM, "private")
+
+
+@pytest.mark.parametrize("links", [True, False])
+@pytest.mark.parametrize("cause", ["ok", "race", "disk", "replace"])
+def test_publish(tmp_path, monkeypatch, cause, links):
+    """완성한 ZIP만 최종 이름을 얻는다. 하드 링크가 없는 폴더에서도 같고, 남의 파일을 덮거나 지우지 않는다."""
+    with store(tmp_path, monkeypatch) as e:
+        path = tmp_path / "garden.zip"
+        write, digest, seen = export._write, hashlib.file_digest, []
+
+        def writing(*args):
+            if not seen:
+                seen.append("write")
+                assert not path.exists()
+                (pending,) = _pending(path)
+                assert os.stat(pending).st_mode & 0o777 == 0o600
+                if cause in ("race", "disk"):
+                    path.write_bytes(b"keep")
+                if cause == "disk":
+                    raise OSError(errno.ENOSPC, "full")
+            return write(*args)
+
+        def hashing(*args):
+            seen.append("digest")
+            assert path.exists() == (cause == "race")
+            return digest(*args)
+
+        def replacing(*args):
+            raise OSError(errno.EIO, "private")
+
+        monkeypatch.setattr(export, "_write", writing)
+        monkeypatch.setattr(hashlib, "file_digest", hashing)
+        if not links:
+            monkeypatch.setattr(os, "link", _no_links)
+        if cause == "replace":
+            monkeypatch.setattr(os, "replace", replacing)
+        umask = os.umask(0)
+        try:
+            if cause == "ok" or cause == "replace" and links:
+                result = _run(e, path)
+                assert seen == ["write", "digest"]
+                assert result["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+                assert path.stat().st_mode & 0o777 == 0o600
+                with zipfile.ZipFile(path) as archive:
+                    assert result["sources"] == len(_rows(archive, "sources/index.jsonl")) > 0
+            else:
+                with pytest.raises(AdminError) as caught:
+                    _run(e, path)
+                assert caught.value.payload() == {
+                    "race": {"error": "output_exists", "detail": ""},
+                    "disk": {"error": "io_error", "detail": "ENOSPC"},
+                    "replace": {"error": "io_error", "detail": "EIO"},
+                }[cause]
+                assert path.exists() == (cause != "replace")
+                assert not path.exists() or path.read_bytes() == b"keep"
+        finally:
+            os.umask(umask)
+        assert not _pending(path)
+
+
+def test_folder_through_link(tmp_path, monkeypatch):
+    """임시 파일은 최종 이름과 같은 폴더에 둔다. 링크 뒤의 ``..``은 링크가 가리킨 폴더의 위다."""
+    with store(tmp_path, monkeypatch) as e:
+        inner = tmp_path / "disk" / "inner"
+        inner.mkdir(parents=True)
+        (tmp_path / "usb").symlink_to(inner)
+        write, seen = export._write, []
+
+        def writing(*args):
+            seen.append(len(_pending(tmp_path / "disk" / "garden.zip")))
+            return write(*args)
+
+        monkeypatch.setattr(export, "_write", writing)
+        _run(e, tmp_path / "usb" / ".." / "garden.zip")
+        assert set(seen) == {1} and [p.name for p in inner.parent.iterdir() if p != inner] == ["garden.zip"]
+
+
+def test_long_name(tmp_path, monkeypatch):
+    """폴더가 받지 못하는 긴 이름은 쓰기 전에 거절한다."""
+    with store(tmp_path, monkeypatch) as e:
+        monkeypatch.setattr(export, "_write", lambda *args: pytest.fail("쓰기"))
+        with pytest.raises(AdminError) as caught:
+            _run(e, tmp_path / ("봄" * 300 + ".zip"))
+        assert caught.value.payload() == {"error": "io_error", "detail": "ENAMETOOLONG"}
+
+
+@pytest.mark.parametrize("cause", ["exists", "disk"])
+def test_exit_context(tmp_path, monkeypatch, cause):
+    """프로그램이 끝나는 중에 부른 내보내기가 실패해도 종료 코드 1과 JSON으로 알린다."""
+    from opencrab.cli import main
+
+    with store(tmp_path, monkeypatch) as e:
+        path = tmp_path / "garden.zip"
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        if cause == "exists":
+            path.write_bytes(b"keep")
+        else:
+            def full(*args):
+                raise OSError(errno.ENOSPC, "private")
+
+            monkeypatch.setattr(export, "_write", full)
+        with pytest.raises(SystemExit) as outer:
+            try:
+                raise SystemExit(0)
+            finally:
+                result = CliRunner().invoke(main, ["packs", "export", PACK, "-o", str(path)])
+        assert outer.value.code == 0 and result.exit_code == 1
+        assert json.loads(result.stdout) == (
+            {"error": "output_exists", "detail": ""} if cause == "exists"
+            else {"error": "io_error", "detail": "ENOSPC"})
+        assert path.exists() == (cause == "exists") and not _pending(path)
+
+
+@pytest.mark.parametrize("links", [True, False])
+@pytest.mark.parametrize("point", ["digest", "publish"])
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_stop_finishing(tmp_path, monkeypatch, number, point, links):
+    """이름을 붙이기 전에 멈추면 최종 이름이 없다. 붙이는 도중이면 완성본이 남는다."""
+    with store(tmp_path, monkeypatch) as e:
+        path = tmp_path / "garden.zip"
+        owner, name = (hashlib, "file_digest") if point == "digest" else (os, "link" if links else "replace")
+        work = getattr(owner, name)
+
+        def stop(*args):
+            assert len(_pending(path)) == 1
+            signal.raise_signal(number)
+            return work(*args)
+
+        if not links:
+            monkeypatch.setattr(os, "link", _no_links)
+        monkeypatch.setattr(owner, name, stop)
+        with _handlers(signal.default_int_handler, _terminate):
+            with pytest.raises(KeyboardInterrupt if number == signal.SIGINT else SystemExit):
+                _run(e, path)
+        assert not _pending(path) and path.exists() == (point == "publish")
+        if point == "publish":
+            with zipfile.ZipFile(path) as archive:
+                assert archive.testzip() is None and len(_rows(archive, "graph/nodes.jsonl")) == 3
+
+
+_WORKER = """
+import json, os, signal, sys, threading, time
+from pathlib import Path
+from types import SimpleNamespace
+from opencrab.pack import export
+
+def stop(*args):
+    os.kill(os.getpid(), int(sys.argv[4]))
+    time.sleep(60)
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+export._write = stop
+args = (SimpleNamespace(**json.loads(sys.argv[1])), sys.argv[2], Path(sys.argv[3]))
+threading.Thread(target=export.export_pack, args=args, daemon=True).start()
+time.sleep(60)
+"""
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_worker_stop(tmp_path, monkeypatch, number):
+    """작업 스레드가 쓰는 동안 신호로 프로세스가 끝나면 임시 파일만 남는다."""
+    with store(tmp_path, monkeypatch) as e:
+        path = tmp_path / "worker.zip"
+        args = [json.dumps(vars(e.cfg)), PACK, str(path), str(int(number))]
+        done = subprocess.run([sys.executable, "-c", _WORKER, *args], timeout=50, capture_output=True)
+        assert done.returncode in (-number, 128 + number), done
+        assert not path.exists() and len(_pending(path)) == 1
+        assert _run(e, path)["nodes"] == 3
