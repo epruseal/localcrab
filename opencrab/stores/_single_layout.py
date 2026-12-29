@@ -194,7 +194,7 @@ def refuse_unmerged(root: Path, name: str) -> None:
     """되돌리기는 보존한 DB의 본체만 옮긴다. 곁파일에만 있는 변경은 보존 폴더에 남아 사라진다(#1456)."""
     suffix = unmerged_side(root / name)
     if suffix:
-        raise LayoutError(f"{name}{suffix} has changes that are not in {name}. Run a query on {name} with sqlite3 to merge them")
+        raise LayoutError(f"{name}{suffix} has changes that are not in {name}. Merge them with: sqlite3 {name} 'PRAGMA quick_check'")
 
 
 def refuse_intruders(root: Path, command: str, known: set[str]) -> None:

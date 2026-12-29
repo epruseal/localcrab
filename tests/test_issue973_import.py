@@ -1140,6 +1140,26 @@ def _drop_tables(path: Path, *lost: str) -> None:
             conn.execute(f"DROP TABLE {table}")
 
 
+def test_a_registry_from_before_users_is_not_a_loss(five) -> None:
+    """첫 판의 등록부에는 사용자, 토큰, 팩 표가 없다. 명령은 전처럼 사용자가 없다고 거부한다."""
+    from opencrab.stores import single_import
+
+    with closing(sqlite3.connect(five.folder / "doc_store.db")) as conn:
+        conn.execute("UPDATE doc_sources SET metadata = ?", (json.dumps({"source": five.pack}),))
+        conn.commit()
+    _drop_tables(five.folder / "opencrab.db", "api_tokens", "packs", "users")
+    before = snapshot(five.folder)
+    for args in ((), ("--apply",)):
+        code, said = command(*args)
+        assert code == 1 and "No user exists" in said and "lost source tables" not in said, said
+    cfg = settings_for(five.folder)
+    sources = single_import._sources(cfg, five.folder)
+    for item in sources:
+        single_import._check_tables(item.name, item.path)
+    assert "doc_sources=1" in single_import.owner_warning(cfg, sources)  # 등록된 팩이 없으므로 source로 메우지 않는다.
+    assert snapshot(five.folder) == before
+
+
 @pytest.mark.parametrize("undo", [False, True], ids=["import", "undo"])
 @pytest.mark.parametrize("name,lost", [
     ("doc_store.db", ["doc_sources"]), ("doc_store.db", ["doc_nodes", "doc_sources", "audit_log"]), ("opencrab.db", ["packs"]),
@@ -1180,7 +1200,7 @@ def test_undo_refuses_changes_beside_a_kept_file(five, mode, side) -> None:
     """되돌리기는 본체만 옮긴다. 저널과 WAL에만 있는 변경은 보존 폴더에 남는다."""
     assert command("--apply")[0] == 0
     kept = five.folder / KEPT / "doc_store.db"
-    paths, clean = [kept, Path(f"{kept}-{side}")], kept.read_bytes()
+    paths = [kept, Path(f"{kept}-{side}")]
     with closing(sqlite3.connect(kept, isolation_level=None)) as conn:
         conn.execute(f"PRAGMA journal_mode={mode}")
         conn.execute("PRAGMA cache_size=1")
@@ -1196,8 +1216,10 @@ def test_undo_refuses_changes_beside_a_kept_file(five, mode, side) -> None:
     code, said = command("--undo", "--apply")
     assert code == 1 and f"{KEPT}/doc_store.db-{side} has changes" in said, said
     assert snapshot(five.folder) == before
+    with closing(sqlite3.connect(kept)) as conn:  # 안내한 명령이 하는 일이다.
+        assert "PRAGMA quick_check" in said and conn.execute("PRAGMA quick_check").fetchone() == ("ok",)
+    assert not paths[1].exists()
     # 내용이 없는 WAL과 다 써서 머리를 지운 저널은 막지 않는다.
-    kept.write_bytes(clean)
     paths[1].write_bytes(b"" if mode == "WAL" else bytes(512))
     code, said = command("--undo", "--apply")
     assert code == 0, said
