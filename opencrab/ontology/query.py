@@ -106,6 +106,9 @@ _LOW_RELEVANCE = (
     "rerank: the relevance of every result is below RERANK_MIN_RELEVANCE; the searched packs may not have an answer"
 )
 _REFERENCE_MISSING = "question: no returned result contains {}; the searched packs may not have it"
+_REFERENCE_NOT_SEARCHED = "question: the search did not look for {}; use a larger limit or ask for fewer articles at a time"
+_ARTICLE_HITS = 20  # The ``limit`` of such a search. Many texts can cite the number of the article.
+_ARTICLE_SEARCHES = 10  # One question looks for so many articles at most (#1458).
 _REFERENCES_NAMED = 5  # The line names so many numbers. It goes into the budget of the answer.
 
 # Edge-type weights for graph expansion scoring
@@ -925,6 +928,112 @@ def _held(item: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _held_ids(item: dict[str, Any]) -> set[str]:
     return {node_id for each in _held(item) if (node_id := each.get("node_id"))}
+
+
+# What can hold the title or the text of an article.
+_TITLE_FIELDS = ("name", "label", "title", "heading", "text", "content")
+
+
+def _fit(
+    ref: _article_refs.Reference, item: dict[str, Any], parts: Mapping[str, _result_text.ResultParts],
+    read_node: Callable[[str], dict[str, Any] | None],
+) -> int:
+    """How well ``item`` is the asked article itself (#1458). The title can be in the node and the text in a source row."""
+    bodies: list[str] = []
+    values: list[str] = []
+    for node_id in _held_ids(item):
+        if (found := parts.get(node_id)) is None:
+            continue
+        bodies += [body for body, _proof in found.bodies]
+        for fields in (*found.rows.values(), found.props or read_node(node_id) or {}):
+            fields = public_properties(dict(fields))
+            bodies += [value for name in _TITLE_FIELDS if isinstance(value := fields.get(name), str)]
+            values += _article_refs.strings(fields)
+    return ref.fit(bodies, values)
+
+
+def _find_article(
+    look: Callable[[str, list[str]], _Found], scopes: list[list[str]], ref: _article_refs.Reference, have: int,
+    home: str | None, read_node: Callable[[str], dict[str, Any] | None],
+) -> tuple[dict[str, Any], _Found] | None:
+    """The result that is the asked article itself, when its fit is above ``have`` (#1458).
+
+    A question about one article finds it, so ``look`` asks the two word searches such a question. The
+    preferred pack comes first. Of equal fits the one in the pack ``home`` wins, and then the first one.
+    """
+    best, hit = (have, True), None
+    for packs in scopes:
+        try:
+            found = look(ref.query, packs)
+        except ReadError as exc:
+            if exc.error != _leg_failure.SEARCH_FAILED:
+                raise
+            continue
+        for item in found.items:
+            fit = _fit(ref, item, found.parts, lambda _node_id: None)
+            if fit == 2:  # The node of a source row can tell the law.
+                fit = _fit(ref, item, found.parts, read_node)
+            # In more than one pack, an article that does not tell its law can be of any law.
+            if not (fit == 2 and ref.sure and len(packs) > 1) and (key := (fit, scope_pack_id(item) == home)) > best:
+                best, hit = key, (item, found)
+        if best[0] == 3:
+            break
+    return hit
+
+
+@observed("query.articles")
+def _with_asked_articles(
+    question: str,
+    items: list[dict[str, Any]],
+    parts: dict[str, _result_text.ResultParts],
+    window: int,
+    find: Callable[..., tuple[dict[str, Any], _Found] | None],
+    read_node: Callable[[str], dict[str, Any] | None],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Give a place to each article of the question that is stored and not in ``items`` (#1458).
+
+    A text about many words of the question goes before a short article with one number. The first result
+    stays, and so do the asked articles that are here. The found ones take the last places, in the order
+    of the question. The second value names the articles that it did not look for. When ``items`` has all
+    of them, this reads nothing more and gives the same list.
+    """
+    keep = {0} if items else set()
+    missing: list[tuple[_article_refs.Reference, int]] = []
+    for ref in _article_refs.references(question):
+        fits = [_fit(ref, item, parts, read_node) for item in items]
+        have = max(fits, default=0)
+        if have:
+            keep.add(fits.index(have))
+        if have < ref.enough:
+            missing.append((ref, have))
+    added: list[dict[str, Any]] = []
+    not_searched: list[str] = []
+    home = scope_pack_id(items[0]) if items else None
+    for searches, (ref, have) in enumerate(missing):
+        if len(keep) + len(added) >= window or searches >= _ARTICLE_SEARCHES:
+            not_searched += [] if have else [ref.written]
+            continue
+        if (hit := find(ref, have, home, read_node)) is None:
+            continue
+        item, found = hit
+        ids = _held_ids(item)
+        at = next((at for at, other in enumerate([*items, *added]) if ids & _held_ids(other)), None)
+        for node_id in ids & found.parts.keys():
+            new, old = found.parts[node_id], parts.get(node_id)
+            # Two articles can be two chunks of one node, and then they share its place.
+            parts[node_id] = new if at is None or old is None else replace(
+                old, bodies=old.bodies + new.bodies, rows={**old.rows, **new.rows}, keyword_row=old.keyword_row or new.keyword_row)
+        if at is None:
+            added.append(item)
+        elif at < len(items):
+            keep.add(at)
+    if not added:
+        return items, not_searched
+    others = [at for at in range(len(items)) if at not in keep]
+    keep.update(others[:window - len(added) - len(keep)])
+    out = [item for at, item in enumerate(items) if at in keep]
+    low = min((item.get("rerank_score") or item.get("score") or 0.0 for item in out), default=1.0)
+    return out + [{**item, "score": low, "rerank_score": low} for item in added], not_searched
 
 
 def _pack_and_id(item: dict[str, Any]) -> tuple[str | None, Any]:
@@ -1947,7 +2056,7 @@ class HybridQuery:
         proof_packs = PackScope(set(pack_ids) & (full_scope if full_scope is not None else set(pack_ids)))
         joins = prefer_pack and limit >= 1 and len(set(pack_ids)) > 1
         search = functools.partial(
-            self._search, question, source_rows=source_rows, targets=targets, read_node=read_node,
+            self._search, source_rows=source_rows, targets=targets, read_node=read_node,
             proof_packs=proof_packs, spaces=spaces,
             limit=max(limit, _VOTERS) if joins else limit,
             graph_depth=graph_depth, use_bm25=use_bm25, use_rerank=use_rerank, use_fts=use_fts, version=version,
@@ -1959,14 +2068,14 @@ class HybridQuery:
         with _prepared_embeddings.reused(renew=not joins) as embed_no_more:
             if pack_ids:  # The word legs run while the server answers (#1254).
                 _prepared_embeddings.start(self._vector, question)
-            found = wide = search(pack_ids)
+            found = wide = search(question, pack_ids)
             chosen = _vote(found.items, question) if prefer_pack else None
             if joins:
                 own, failed = _Found([], []), []
                 if chosen is not None:
                     embed_no_more()
                     try:
-                        own = search([chosen["pack_id"]])
+                        own = search(question, [chosen["pack_id"]])
                     except ReadError as exc:
                         if exc.error != _leg_failure.SEARCH_FAILED:
                             raise
@@ -1982,6 +2091,10 @@ class HybridQuery:
         show = functools.partial(
             self._shown, question=question, pack_ids=pack_ids, spaces=spaces, limit=limit, version=version,
             canonical_ids=canonical_ids, source_rows=source_rows, proof_packs=proof_packs,
+            find_article=functools.partial(
+                _find_article, functools.partial(search, limit=_ARTICLE_HITS, words_only=True),
+                [[chosen["pack_id"]], pack_ids] if joins and chosen is not None else [pack_ids],
+            ) if use_bm25 or use_fts else None,
             # Two steps can need the same node, and so can the answer after a failed model. Each node is read once.
             read_shown=functools.cache(
                 lambda key: targets.nodes[key] if key in targets.nodes else read_node(key, pack_ids)
@@ -2024,12 +2137,14 @@ class HybridQuery:
         use_fts: bool,
         version: Any,
         rare_tops_only: bool,
+        words_only: bool = False,
     ) -> _Found:
         """Search the legs in ``pack_ids`` and rank what they found. See ``query`` for the parameters.
 
         ``proof_packs`` bounds the source rows that can prove a locator: the
         caller's full readable scope AND the packs of the query. ``rare_tops_only``
         (#1238) keeps a lexical top hit in the window only when it holds a rare name.
+        ``words_only`` (#1458) asks neither the vector leg nor the graph, and gives all that the word legs found.
         """
         result_lists: list[list[dict[str, Any]]] = []
         # #810 HS1: pass the scope to a leg only when it exists, so a leg that a
@@ -2116,13 +2231,14 @@ class HybridQuery:
         vector_searched = False
         with fallback_trace() as embed_trace:
             try:
-                vector_hits = self._vector_search(
-                    question, spaces, profile.vector_limit,
-                    pack_ids=pack_ids, include_unpackaged=include_unpackaged,
-                    warnings=warnings, **vkw,
-                )
-                vector_searched = True
-                searched += 1
+                if not words_only:
+                    vector_hits = self._vector_search(
+                        question, spaces, profile.vector_limit,
+                        pack_ids=pack_ids, include_unpackaged=include_unpackaged,
+                        warnings=warnings, **vkw,
+                    )
+                    vector_searched = True
+                    searched += 1
             except LegFailedError as exc:
                 warnings.append(exc.warning)
                 failed += 1
@@ -2184,7 +2300,7 @@ class HybridQuery:
             + [hit.get("node_id") for hit in fts_hits],
             profile.anchor_limit,
         )
-        if anchor_ids:
+        if anchor_ids and not words_only:
             graph_results = self._graph_expand(
                 anchor_ids, profile.graph_depth, profile.graph_limit,
                 pack_ids=pack_ids, include_unpackaged=include_unpackaged,
@@ -2269,6 +2385,8 @@ class HybridQuery:
             warnings.append(_leg_failure.FOLD_FAILED)
         self._tag_sessions(merged, read_node)
         merged = _fold_identical_bodies(merged)
+        if words_only:
+            return _Found(merged, warnings, parts_by_node)
 
         # --- Stage 6: Keep leg top hits in the returned window (#556, #571) ---
         # Contract: docs/ARCHITECTURE.md, "결합 결과의 레그 상위".
@@ -2309,6 +2427,7 @@ class HybridQuery:
         proof_packs: PackScope,
         read_shown: Callable[[str], dict[str, Any] | None],
         model: RerankServer | None = None,
+        find_article: Callable[..., tuple[dict[str, Any], _Found] | None] | None = None,
     ) -> QueryOutcome | None:
         """The first ``limit`` ranked items as results. See ``query`` for the parameters.
 
@@ -2391,6 +2510,16 @@ class HybridQuery:
             # the answer, and then the text takes the place of the record. The model read the record there.
             merged = self._with_session_texts(
                 replace(found, items=ranked), limit, read_shown, source_rows, proof_packs, spaces)
+        not_searched: list[str] = []
+        if find_article is not None and limit > 1:
+            window = limit if found.most is None else min(limit, found.most)
+            before = merged
+            merged, not_searched = _with_asked_articles(
+                question, merged, parts_by_node, window, find_article,
+                # A node of a space that the question leaves out tells nothing here.
+                lambda node_id: node if (node := read_shown(node_id)) and (not spaces or node.get("space") in spaces) else None)
+            if merged is not before and version is not None and version.present:
+                blocks |= version.blocks(i for item in merged for i in _held_ids(item) if is_revision(i) and i not in blocks)
         links = self._result_links(merged, pack_ids, spaces, warnings)
 
         def to_result(item: dict[str, Any], most: float = math.inf, *, member: bool = False) -> QueryResult:
@@ -2496,9 +2625,12 @@ class HybridQuery:
                 _article_refs.model_names(question, found.absent_names))
             absent += _article_refs.of_other_laws(
                 question, (stored([item], [result]) for item, result in zip(merged, results)))
-            if absent:
-                named, more = ", ".join(absent[:_REFERENCES_NAMED]), len(absent) - _REFERENCES_NAMED
-                warnings.append(_REFERENCE_MISSING.format(f"{named} and {more} more" if more > 0 else named))
+            for line, names in (
+                (_REFERENCE_MISSING, [name for name in absent if name not in not_searched]), (_REFERENCE_NOT_SEARCHED, not_searched),
+            ):
+                if names:
+                    named, more = ", ".join(names[:_REFERENCES_NAMED]), len(names) - _REFERENCES_NAMED
+                    warnings.append(line.format(f"{named} and {more} more" if more > 0 else named))
         return QueryOutcome(results=results, warnings=warnings, _told=unread)
 
     @observed("query.model")

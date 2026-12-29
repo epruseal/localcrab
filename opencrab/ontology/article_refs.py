@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Collection, Iterable, Iterator
+from dataclasses import dataclass, replace
 from typing import Any
 
 # One or two results often leave out a number that the next results have.
@@ -44,6 +45,9 @@ _NO_LAW = re.compile(
 )
 # These name no law without the law before them.
 _UNDER_A_LAW = frozenset({"시행령", "시행규칙", "시행세칙"})
+# "감리기준 제3조" and "...에 관한 법률 제3조" name what the article is of (#1458). A topic ends the same way
+# ("안전점검기준 제72조"), so such a name only puts its articles first and refuses no other one.
+_MAYBE_LAW = re.compile(r"[가-힣]{2,}(?:기준|지침|고시|훈령|예규|요령)|법률")
 # The words before a number, without the marks around a name. "「온실관리법」의" is the name too.
 _BEFORE = re.compile(r"[^\s「」『』〈〉《》()\[\]\"'“”‘’]+")
 _AFTER_MARK = re.compile(r"(?<=[」』〉》)\]\"'”’])\s*의\s*$")
@@ -107,18 +111,24 @@ def asked(question: str) -> dict[str, list[Number]]:
     return out
 
 
+def _words_of(match: re.Match[str], numbers: list[Number]) -> Iterator[str]:
+    for kind, main, branch in numbers[-1:] if match["counted"] else numbers:  # "제3조의 2가지 요건" asks for 제3조.
+        tail = f"의{branch}" if branch else ""
+        yield from [f"제{main}조{tail}"] if kind == "조" else [f"별표 {main}{tail}", f"별표{main}{tail}"]
+
+
 def index_words(question: str) -> list[str]:
     """The articles and annexes of the question as the words and phrases of a text, for the word searches (#1369).
 
     The question can join a number to the next word ("제38조제1항") or to a particle ("별표 13의").
     An annex has two forms, because a text writes it with a space or without one.
     """
-    found: dict[str, None] = {}
-    for match, _written, numbers in _asked(question):
-        for kind, main, branch in numbers[-1:] if match["counted"] else numbers:  # "제3조의 2가지 요건" asks for 제3조.
-            tail = f"의{branch}" if branch else ""
-            found.update(dict.fromkeys([f"제{main}조{tail}"] if kind == "조" else [f"별표 {main}{tail}", f"별표{main}{tail}"]))
-    return list(found)
+    return list(dict.fromkeys(word for match, _written, numbers in _asked(question) for word in _words_of(match, numbers)))
+
+
+def _own_word(words: Iterable[str]) -> re.Pattern[str]:
+    spaced = "|".join(r"\s*".join(re.findall(r"[0-9]+|[^0-9\s]", word)) for word in words)
+    return re.compile(rf"(?<!\w)(?:{spaced})(?!\w|{_BRANCH}(?!{_COUNT}))")
 
 
 def has_own_word(question: str, texts: Iterable[str]) -> bool:
@@ -127,10 +137,9 @@ def has_own_word(question: str, texts: Iterable[str]) -> bool:
     The text can have spaces between the parts: "제 38 조", "별표  13". "제38조 의2" is another article than 제38조,
     and "제38조 의 2가지 요건" is not.
     """
-    words = [r"\s*".join(re.findall(r"[0-9]+|[^0-9\s]", word)) for word in index_words(question)]
-    if not words:
+    if not (words := index_words(question)):
         return False
-    own = re.compile(rf"(?<!\w)(?:{'|'.join(words)})(?!\w|{_BRANCH}(?!{_COUNT}))")
+    own = _own_word(words)
     return any(own.search(text) for text in texts)
 
 
@@ -244,6 +253,127 @@ def of_other_laws(question: str, results: Iterable[Iterable[str]]) -> list[str]:
         if not wanted:
             break
     return [written for written in wanted if written in named & elsewhere]
+
+
+# The number of the article itself has its title after it, or ends a title: "제72조(업무)", "[별표 2] 기준".
+_TITLED = re.compile(r"\s*(?:\((?:[^()]|\([^()]*\))*\)|[\])】〉>])")
+# "② 법 제12조(정의)" is in a sentence.
+_IN_A_SENTENCE = re.compile(r"[①-⑳.,;]|(?<![가-힣])(?:법|영|규칙|조례)\s*$")
+_MARKS = re.compile(r"[「」『』〈〉《》\"'“”‘’]")
+
+
+@dataclass(frozen=True)
+class _Law:
+    """A law name of the question. ``said`` is the text from the number before it to its end, because only that has all of "건설기술 진흥법"."""
+
+    end: int
+    words: tuple[str, ...]
+    said: list[str]
+
+    def is_cut(self) -> bool:
+        """"진흥법" is only the end of many names."""
+        return len(self.words[0]) <= 3 and self.words[0] not in _UNDER_A_LAW
+
+    def is_named(self, name: list[str]) -> bool:
+        written, size = "".join(name), len(self.words)
+        if any("".join(self.said[-n:]) == written for n in range(1, len(self.said) + 1)):
+            return True
+        if tuple(name[-size:]) == self.words and (len(name) == size or not self.is_cut()):
+            return True
+        # "산안법" is short for "산업안전보건법": each letter begins a part. "주택법" is no short form of "주택임대차보호법".
+        short, *under = self.words
+        return len(short) == 3 and re.fullmatch(".+".join(short) + "".join(under), written) is not None
+
+
+@dataclass(frozen=True)
+class Reference:
+    """An article or annex of a question, to find the article itself (#1458)."""
+
+    written: str
+    word: re.Pattern[str]
+    laws: tuple[_Law, ...]  # The name before the number, or before an earlier number. The best reading comes first.
+    sure: bool              # The question names a law, so an article of another law is not the asked one.
+    enough: int             # The ``fit`` that needs no search for a better one.
+    query: str              # What the word searches look for.
+
+    def fit(self, bodies: Iterable[str], values: Iterable[str]) -> int:
+        """How well a result is the asked article itself: 3 yes, 2 its law is not told, 1 it is of another law, 0 no.
+
+        A text that only cites the number is not the article. ``bodies`` are its texts and titles. ``values``
+        can tell the law of a bare "제72조(업무)".
+        """
+        own, names = False, []
+        for body in bodies:
+            for at, line in enumerate(unicodedata.normalize("NFC", body).splitlines()):
+                for match in self.word.finditer(line):
+                    before, after = line[:match.start()].strip(" \t[〔【「『<〈"), line[match.end():]
+                    title, name = _TITLED.match(after), _name_at_the_end(before)
+                    after = after[title.end():] if title else after
+                    if (
+                        (title or not before or (name and not at and not after.strip()))
+                        and len(before) <= _LONGEST_NAMES and not _IN_A_SENTENCE.search(before)
+                        and not (_REFERS.match(after) or (title and re.match("[가-힣]", after)))
+                    ):
+                        own = True
+                        names += [name] if name else []
+        if not own or not self.laws:
+            return 3 * own
+        names = names or [_name_at_the_end(value) for value in values if _is_name_line(value)]
+        fits = [3 - at for at, law in enumerate(self.laws) if any(map(law.is_named, names))]
+        return max(fits, default=2 if not names else int(not self.sure))
+
+
+def _name_at_the_end(text: str) -> list[str]:
+    """The law name that ends ``text``, with the Korean words before it, because a name can have many words."""
+    words = [word.removesuffix("의") for word in re.split(r"[^\s가-힣]", _MARKS.sub(" ", text))[-1].split()]
+    return words if words and (_is_law(words[-1]) or _MAYBE_LAW.fullmatch(words[-1])) else []
+
+
+def references(question: str) -> list[Reference]:
+    """The articles and annexes of the question in its order.
+
+    One without a law name takes the last one before it, or else the first one after it.
+    """
+    asked = sorted(_asked(question), key=lambda each: each[0].start())
+    if not asked:
+        return []
+    text = asked[0][0].string
+    laws: list[_Law] = []
+    near: list[_Law] = []  # "감리기준" just before a number
+    far: list[_Law] = []   # "감리기준" in another place
+    parent: _Law | None = None
+    for token in _BEFORE.finditer(text):
+        word, end = token[0].rstrip(",").removesuffix("의"), token.end()
+        number = max((match.end() for match, *_ in asked if match.end() <= token.start()), default=0)
+        said = [*re.findall("[가-힣]+", text[number:token.start()]), word]
+        if word in _UNDER_A_LAW:
+            if parent and laws[-1] is parent and not text[parent.end:token.start()].strip():
+                laws.pop()  # "온실관리법 시행령" is one name.
+            laws.append(_Law(end, (parent.words[0], word), [*parent.said, word]) if parent else _Law(end, (word,), said))
+        elif _is_law(word):
+            parent = _Law(end, (word,), said)
+            laws.append(parent)
+        elif word == "법" and parent:  # "시행령 제71조와 법 제58조"
+            laws.append(replace(parent, end=end))
+        elif _MAYBE_LAW.fullmatch(word):
+            joins = any(not re.search(r"\w", _AFTER_MARK.sub("", text[end:match.start()])) for match, *_ in asked if match.start() >= end)
+            (near if joins else far).append(_Law(end, (word,), said))
+    out: dict[str, Reference] = {}
+    for match, written, numbers in asked:
+        def last(names: list[_Law], start: int = match.start()) -> list[_Law]:
+            return [name for name in names if name.end <= start][-1:]
+
+        law, other = last(laws), last(near)
+        if law and other and other[0].end < law[0].end:
+            other = []
+        law = law or laws[:1]
+        names = other + law or last(far) or far[:1]
+        words = list(_words_of(match, numbers))
+        # The end of a long name finds little, so the words before it go with it.
+        query = [word for name in names for word in (name.said[-5:] if name.is_cut() else name.words)]
+        search = " ".join([*query, words[0]])
+        out.setdefault(search, Reference(written, _own_word(words), tuple(names), bool(law), 3 if other else 2 if law else 1, search))
+    return list(out.values())
 
 
 def model_names(question: str, absent: Collection[str]) -> list[str]:
