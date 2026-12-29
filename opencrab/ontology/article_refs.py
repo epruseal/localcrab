@@ -122,11 +122,14 @@ def asked(question: str) -> dict[str, list[Number]]:
     return out
 
 
+_SPACED = "\x1f"  # ``Reference.last`` has this space before a number that is a phrase too. No question has it.
+
+
 def _words_of(match: re.Match[str], numbers: list[Number]) -> Iterator[str]:
     for kind, main, branch in numbers[-1:] if match["counted"] else numbers:  # "제3조의 2가지 요건" asks for 제3조.
         tail = f"의{branch}" if branch else ""
         yield from [f"제{main}조{tail}"] if kind == "조" else [f"별표 {main}{tail}", f"별표{main}{tail}"]
-        if match.string[match.start() - 1:match.start()] == '"' and kind == "조":  # ``Reference.last``
+        if match.string[match.start() - 1:match.start()] == _SPACED and kind == "조":
             yield f"제 {main} 조{tail}"
 
 
@@ -284,12 +287,13 @@ _ANY_NUMBER = re.compile(r"(?<!\w)(?:제\s*[0-9]+\s*조|별\s*표\s*[0-9]+)(?:\s
 _CITES = re.compile(r"\s*(?:,|각\s*호|단서|본문|[전후]단|(?:제\s*[0-9]+\s*[항호]\s*)*제\s*[0-9]+\s*[항호][가-힣])")
 # "② 법 제12조(정의)" is in a sentence, and "산업안전보건기준에 관한 규칙 제12조(정의)" is a title.
 # "담당자는 제72조(보관) 규정" and "담당자는 온실관리법 제72조(보관) 규정" cite it too.
-_NAMED = r"\s+[「『]?(?:[가-힣]+\s+){0,2}[가-힣]+(?:법|규칙|규정|조례)(?:\s+시행[가-힣]+)?[」』]?"
+_QUOTED = r"\s+[「『][^「」『』]+[」』]"
+_NAMED = rf"(?:{_QUOTED}|\s+(?:[가-힣]+\s+){{0,2}}[가-힣]+(?:법|규칙|규정|조례)(?:\s+시행[가-힣]+)?)"
 _IN_A_SENTENCE = re.compile(
-    r"[①-⑳.,;]|(?<![가-힣])(?<!한 )(?:법|영|규칙|조례)\s*$|(?:[은는를에와]|(?<!마)을|에서|에게|부터|까지|및|또는|따[라른]|[0-9](?:\s*[년월일]|-[0-9]+))$"
+    rf"[①-⑳.,;]|(?<![가-힣])(?<!한 )(?:법|영|규칙|조례)\s*$|(?:[은는를에와]|(?<!마)을|에서|에게|부터|까지|및|또는|따[라른]|[0-9]\s*[년월일]|[0-9]{{4}}-[0-9]+-[0-9]+)$"
     rf"|[가-힣]{{2}}(?:(?<![받같않높낮])은|(?<![하되])는){_NAMED}$")
 # "담당자가 제72조(보관) 규정", but not a title: "제2절 허가 제72조(신청)", "인사평가 제72조(점검)".
-_MAYBE_IN_A_SENTENCE = re.compile(rf"(?!#|.*제\s*[0-9]+\s*[편장절관]\s).*(?:[이가과로도]|[가-힣]{{2}}[이가]{_NAMED})\n\s*[가-힣]")
+_MAYBE_IN_A_SENTENCE = re.compile(rf"(?!#|.*제\s*[0-9]+\s*[편장절관]\s).*(?:[이가과로도]|[가-힣]{{2}}[이가]{_QUOTED})\n\s*[가-힣]")
 # These before a law name are no part of it: "현행 근로기준법", "점검은 근로기준법".
 _NO_PART = re.compile("현행|개정|기존|종전|최신|관련|해당|대한민국|및|또는|그리고|[가-힣]{2,}(?:[은는을를에와]|에서|따라|따른)")
 _MARKS = re.compile(r"[「」『』〈〉《》\"'“”‘’]")
@@ -401,7 +405,7 @@ class Reference:
 def _titles(word: re.Pattern[str], line: str, first: bool = False) -> Iterator[tuple[str, str]]:
     """What is before and after each ``word`` that is the title of an article, and not a part of a sentence."""
     found = [*word.finditer(line)]
-    if len(found) > 1 and "|" in line[found[0].end():found[-1].start()] and not _names_before(line[:found[0].start()]):
+    if len(found) > 1 and "|" in line[found[0].end():found[-1].start()] and not _of_name_lines([line.strip(" \t|").split("|")[0]]):
         return  # "| 제72조(보관) | 제72조(기록) |" compares two versions.
     marks = " \t[〔【「『<〈"
     begin = len(line) - len(line.lstrip(marks))
@@ -515,7 +519,7 @@ def references(question: str) -> list[Reference]:
         words = list(_words_of(match, numbers))
         query = " ".join([*(word for name in names for word in name.query()), words[0]])
         queries = [query]
-        last = re.sub("제([0-9]+)조", r'"제 \1 조"', " ".join([*(word for name in names for word in name.query(last=True)), words[0]]))
+        last = re.sub("제([0-9]+)조", rf"{_SPACED}제 \1 조", " ".join([*(word for name in names for word in name.query(last=True)), words[0]]))
         if not names:  # Many laws have a 제60조, and the words around the number tell which one (#1384).
             start, end = match.span()
             about = [*_WORDS.findall(text[max(0, start - _LONGEST_NAMES):start])[-4:], *_WORDS.findall(text[end:end + _LONGEST_NAMES])[:8]]

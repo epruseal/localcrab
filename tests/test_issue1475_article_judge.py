@@ -94,6 +94,16 @@ def test_what_looks_like_another_law_does_not_stop_the_other_searches(fill, show
     assert got[:2] == [G0, "blue73"] and got[2] in ("red", "red74") and not [w for w in warnings if "did not look" in w]
 
 
+def test_what_looks_like_another_law_does_not_go_up(fill):  # noqa: F811
+    """창에 이미 있는 것과 새로 찾은 것이 함께 있어도, 끝말만 같은 법의 조문은 제 차례보다 앞으로 오지 않는다."""
+    hq = fill({"a": {**GUIDES, "red": RED, "red74": RED.replace("72", "74")}})
+    question = "푸른 새싹관리법 제72조 제74조"
+    assert _ask(hq, question, G0, G1, "red")[0] == [G0, G1, "red"]
+    assert _ask(hq, question, G0, G1, "red", limit=4)[0] == [G0, G1, "red", "red74"]
+    assert _ask(hq, question, G0, G1, G2)[0][:2] == [G0, G1]
+    assert _ask(hq, question, G0, "red", G1)[0] == [G0, "red", "red74"]
+
+
 @pytest.mark.parametrize("prefer_pack", [True, False])
 def test_the_only_law_is_found_behind_a_topic_word(fill, prefer_pack):  # noqa: F811
     """``보관 절차 새싹관리법``의 ``절차``는 주제이다. 하나뿐인 그 법의 조문은 팩이 여럿이어도 답에 든다."""
@@ -170,12 +180,28 @@ def test_a_spaced_number_is_found_behind_a_topic_word(fill, layout):  # noqa: F8
     assert _ask(hq, ", 보관 절차 새싹관리법 제72조")[0] == [G0, "own", G1]
 
 
+@pytest.mark.parametrize("own", ["새싹관리법 제 72 조의2 (납부)", "제 72 조의2 (납부)"])
+def test_a_spaced_branch_number_is_found_among_common_numbers(fill, layout, own):  # noqa: F811
+    if layout == "nodes":
+        pytest.skip("노드 색인은 낱말의 차례를 보지 않는다")
+    rows = {f"a{n}": f"새싹관리법 제 72 조 (신고)\n{n}일 이내에 제출한다." for n in range(150)}
+    hq = fill({"a": {**GUIDES, **rows, "own": f"{own}\n납세자는 기한 이내에 납부한다."}})
+    assert _ask(hq, "새싹관리법 제72조의2" if own.startswith("새") else "제72조의2")[0] == [G0, "own", G1]
+
+
+def test_an_annex_is_found_behind_a_topic_word(fill):  # noqa: F811
+    cites = {f"c{n}": f"보관 절차 안내 {n}. 보관 절차는 새싹관리법 별표 2 에 따른다. 담당자는 결과를 적고 자료를 {n}일 안에 낸다." for n in range(150)}
+    laws = {f"a{n}": f"새싹관리법 [별표 {n}] 점검\n관리자는 계획을 세우고 결과를 관청에 알린다." for n in range(3, 60)}
+    hq = fill({"a": {**GUIDES, **cites, **laws, "own": "새싹관리법 [별표 2] 허가\n관리자는 새싹을 옮기려면 관청의 허가를 받는다."}})
+    assert _ask(hq, ", 보관 절차 새싹관리법 별표 2")[0] == [G0, "own", G1]
+
+
 def test_the_words_of_the_first_search_stay():
     """처음의 검색에는 띄어 쓴 번호의 구절이 없다. 그래서 질문의 첫 결과가 바뀌지 않는다."""
-    for question in ("제 3 조", "달꽃관리법 제 3 조", "제3조"):
+    for question in ("제 3 조", "달꽃관리법 제 3 조", "제3조", '안내 "제3조"', '안내 "제 3 조"'):
         assert article_refs.index_words(question) == ["제3조"], question
         [ref] = article_refs.references(question)
-        assert [article_refs.index_words(query) for query in ref.queries] == [["제3조"]]
+        assert {*map(tuple, map(article_refs.index_words, ref.queries))} == {("제3조",)}
         assert [article_refs.index_words(query) for query in ref.last] == [["제3조", "제 3 조"]]
 
 
@@ -205,8 +231,11 @@ def test_the_words_of_the_first_search_stay():
         "제2장에서는 담당자가", "2020년")),
     ("제72조", "신구 대조표\n| 제72조(보관) | 제72조(기록) |", 0), ("제72조", "| 제72조(업무) | 날마다 한다. |", 4),
     ("제72조", "새싹관리법 | 제72조(업무) | 제72조(업무) 한다.", 4),
+    ("제72조", "| 현행 | 푸른 새싹관리법 제72조(보관) | 푸른 새싹관리법 제72조(기록) |", 0),
+    ("제72조", "담당자가 「온실의 안전에 관한 법률」 제72조(보관) 규정", 0), ("제72조", "담당자는 「온실의 안전에 관한 법률」 제72조(보관) 규정", 0),
+    ("제72조", "어린이 새싹안전 관리법 제72조(보관) 누구든지 새싹을 보관한다.", 4),
     *(("제72조", f"{before} 제72조(보관)", 4) for before in (
-        "온실관리 지침(고시)", "온실관리 지침", "온실관리법의", "달꽃관리법 > 제4장 시설 >", "제2절 허가", "제4장 시설 및 도로", "인사평가", "## 수수료 부과", "위임받은 사무 처리규정", "온실 마을", "##", "**")),
+        "온실관리 지침(고시)", "온실관리 지침", "온실관리법의", "달꽃관리법 > 제4장 시설 >", "제2절 허가", "제4장 시설 및 도로", "인사평가", "## 수수료 부과", "위임받은 사무 처리규정", "## 1-2", "온실 마을", "##", "**")),
     ("산업안전보건기준에 관한 규칙 제2조", "산업안전보건기준에 관한 규칙 제2조(적용)", 4),
     ("제72조", "제72조(보관) 삭제", 4), ("제72조", "제72조 삭제 <2020. 1. 1.>", 4),
     ("제72조", "제2절 허가 제72조(보관) 규정을 둔다.", 4), ("제72조", "## 수수료 부과 제72조(보관) 규정을 둔다.", 4),
