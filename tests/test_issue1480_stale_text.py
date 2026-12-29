@@ -1,6 +1,7 @@
 """색인이 지금 글과 어긋난 노드가 있어도 가지치기가 전체 계산과 같은 답을 낸다(#1480)."""
 
 import sqlite3
+import threading
 
 import pytest
 
@@ -112,17 +113,64 @@ def test_a_changed_text_that_passes_the_checks_is_not_trusted_beside_one_that_fa
     assert _logged(caplog) == [_index_only(1)]
 
 
-@pytest.mark.parametrize("room", [cmod.MAX_STATS, 0])
-def test_the_same_question_again_gives_the_same_answer(store, monkeypatch, room):
-    """앞 검색이 남긴 출현 목록이 다음 검색에서 읽을 글을 바꾸지 않는다. ``room``이 0이면 표시를 남길 자리가 없다."""
+def _two_stale(store, monkeypatch):
+    """``a``는 검사를 통과하고 ``b``는 길이가 달라 드러난다. ``rare``의 배열이 캐시에 있으면 ``b``의 글을 읽지 않는다."""
     monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 1000)
-    store._bm25_cache = cmod.PostingCache(max_stats=room)
+    store._bm25_cache = cmod.PostingCache()
     _write(store, [_node("a", "rare steel " + "pad " * 6, "pa"), _node("b", "rare steel " + "pad " * 7, "pa"),
                    _node("c", "steel " + "pad " * 6, "pa"), _node("far", "rare " * 3000, "pb")])
     _change(store, {"a": "rare spare " + "pad " * 6, "b": "rare steel " + "pad " * 6})
     expected = _full(store, monkeypatch, "rare steel", limit=1)
     assert [hit["node_id"] for hit in expected[0]] == ["a"]
+    return expected
+
+
+def test_the_same_question_again_gives_the_same_answer(store, monkeypatch):
+    """앞 검색이 남긴 출현 목록이 다음 검색에서 읽을 글을 바꾸지 않는다."""
+    expected = _two_stale(store, monkeypatch)
     assert [_ask(store, "rare steel", limit=1) for _ in range(3)] == [expected] * 3
+
+
+@pytest.mark.parametrize("then", ["nothing", "a write"])
+def test_a_search_of_another_thread_does_not_change_the_answer(store, monkeypatch, then):
+    """첫 검색이 가지치기에 들어선 뒤 다른 스레드의 검색이 배열을 캐시에 둔다. 쓰기까지 오면 세대도 바뀐다."""
+    expected = _two_stale(store, monkeypatch)
+    real, others = prune.select, []
+
+    def other():
+        others.append(_ask(store, "rare steel", limit=1))
+
+    def second(*args, **kwargs):
+        if not others:
+            others.append(None)
+            thread = threading.Thread(target=other)
+            thread.start()
+            thread.join()
+        out = real(*args, **kwargs)
+        if then == "a write" and threading.current_thread() is threading.main_thread():
+            store._bm25_cache.open_session("a later version", 10**9)
+        return out
+
+    monkeypatch.setattr(prune, "select", second)
+    assert _ask(store, "rare steel", limit=1) == expected
+    assert others == [None, expected]
+
+
+def test_a_full_cache_still_keeps_the_mark(store, monkeypatch):
+    """범위 통계의 자리가 차도 표시는 남는다. 없으면 다시 고른 검색의 배열이 ``alpha``와 ``beta`` 하나를 밀어낸다."""
+    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 50_000)
+    common = [f"zeta{i}" for i in range(3)]
+    heavy = " ".join(["alpha", "beta", *common])
+    _write(store, [_node("a", "alpha beta beta beta pad", "pa"), _node("c", "alpha alpha alpha pad pad", "pa"),
+                   _node("b", "lost " + " ".join(common), "pa"), *[_node(f"d{i}", "beta" + " pad" * 30, "pa") for i in range(3)],
+                   *[_node(f"g{i}", " ".join(common) + " pad" * 9, "pa") for i in range(4)],
+                   *[_node(f"pc{i}", heavy, "pc") for i in range(3)], *[_node(f"far{i}", f"{heavy} " * 1000, "pb") for i in range(60)]])
+    _change(store, {"a": "alpha spare spare spare pad", "b": "lost " + " ".join(common) + " pad"})
+    asks = [(heavy, ["pa"], 3), ("alpha beta", ["pb"], 3), *[(f"lost {word}", ["pa"], 3) for word in common],
+            ("alpha beta", ["pc"], 1), ("alpha beta", ["pa"], 1)]
+    expected = [_full(store, monkeypatch, *ask) for ask in asks]
+    store._bm25_cache = cmod.PostingCache(max_stats=6)
+    assert [_ask(store, *ask) for ask in asks] == expected
 
 
 @pytest.mark.parametrize("scan_us", [1e9, 0])
@@ -141,10 +189,18 @@ def test_a_stale_text_with_a_respelled_code_leaves_its_place_to_the_next(store, 
     assert ("pruned search fell back to the full scan: respelled score" in _logged(caplog)) is (now != "KT-4417")
 
 
-def test_a_document_that_a_scan_missed_is_an_index_fault(store, monkeypatch, caplog):
-    """글이 색인과 달라 보여도 출현 목록에 그 문서가 있으면 색인의 결함이라 전체 계산으로 간다(#1215)."""
+@pytest.mark.parametrize("marked", [False, True])
+def test_a_document_that_a_scan_missed_is_an_index_fault(store, monkeypatch, caplog, marked):
+    """앞 낱말의 출현 목록에 있는 문서가 뒤 낱말에서 처음 나오면 전체 계산으로 간다(#1215). 글을 읽지 않는 검색도 그렇다."""
     monkeypatch.setattr("opencrab.stores._node_bm25_scope.WIDE_PART", 10**9)
-    _write(store, [_node(f"n{i}", "rare steel" if i < 3 else "steel joint", "pa") for i in range(8)])
+    _write(store, [_node(f"n{i}", "rare steel" if i < 3 else "steel joint", "pa") for i in range(8)] + [_node("old", "orange", "pa")])
+    if marked:
+        _change(store, {"old": "orange spare"})
+        with monkeypatch.context() as m:
+            m.setattr(prune, "SCAN_US", 1e9)
+            assert _ask(store, "orange") == _full(store, monkeypatch, "orange")
+        assert _logged(caplog) == [_index_only(1)]
+        caplog.clear()
     expected = _full(store, monkeypatch, "rare steel", limit=20)
     real = prune._match_docs
 

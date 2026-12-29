@@ -37,7 +37,7 @@ class _Generation:
         self.stats: dict[str, tuple[int, int]] = {}
         # #781: statistics of one requested pack set. The key is a tuple whose first item
         # names the value ("docs", "df" or "stale"), so it never meets a key of ``stats``.
-        self.scope: dict[tuple, tuple[int, ...]] = {}
+        self.scope: dict[tuple, tuple[int, ...]] = {("stale",): (0,)}  # The count limit cannot refuse this one (#1480).
         # term -> (doc keys, tf). #1215: ("scope", packs) -> (doc keys, dl) of the documents of
         # the packs, and ("scope", packs, term) -> the places there of those that hold the term.
         self.postings: OrderedDict[Hashable, tuple[np.ndarray, ...]] = OrderedDict()

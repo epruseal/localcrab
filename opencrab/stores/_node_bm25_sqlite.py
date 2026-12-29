@@ -1068,8 +1068,10 @@ def _search(
         and os.getenv("OPENCRAB_BM25_PRUNE", "1") != "0"
         and _prune.eligible(len(q_terms), sum(cfs.values()), limit, indexed)
     ):
-        cache, stale = session, ("stale",)
-        for read_texts in (True, False) if cache is None or cache.scope_get(stale) is None else (False,):
+        def texts_ok() -> bool:
+            return session is None or session.scope_get(("stale",)) == (0,)
+
+        for read_texts in (True, False) if texts_ok() else (False,):
             try:
                 pruned = _prune.select(
                     conn, row_to_node,
@@ -1077,15 +1079,17 @@ def _search(
                     q_terms=q_terms, idf=indexed, df=dfs, cf=cfs, avgdl=avgdl,
                     pack_set=pack_set, spaces=spaces, limit=limit,
                     max_text_chars=max_text_chars,
-                    node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=cache,
+                    node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=session,
                     row_cond=row_cond, slots=slots, scope=scope, read_texts=read_texts,
                 )
+                # The arrays that a search without texts keeps can hide a text that differs from another thread's search.
+                if read_texts and not texts_ok():
+                    continue
                 return render(with_respelled(pruned, limit), strict=True), warnings
             except _prune.StaleTextError as exc:
                 logger.warning("node BM25 search uses the index only: the text of %d candidates differs from it", exc.args[0])
-                # The arrays of the next pass change which texts a later search reads, so that one reads none.
-                if cache is not None and not cache.scope_put(stale, (1,)):
-                    cache = None
+                if session is not None:
+                    session.scope_put(("stale",), (1,))
             except _prune.PruneFallbackError as exc:
                 logger.warning("node BM25 pruned search fell back to the full scan: %s", exc.reason)
                 break

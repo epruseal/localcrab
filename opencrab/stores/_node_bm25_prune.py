@@ -279,6 +279,7 @@ def select(
     want = set(idf)
     cand = _Candidates()
     seen = _Seen()
+    posted = _Seen()  # The documents of the scanned postings.
     closed = False
     log = stats if stats is not None else {}
     log.update({"postings": 0, "retokenised": 0, "admitted": 0, "terms": len(pending),
@@ -340,9 +341,6 @@ def select(
             cand.has_exact[j] = True
         log["retokenised"] += len(keys)
         if stale:
-            # The texts do not tell whether a scan missed a document that came later (#1215). The postings do.
-            if any(_lookup(*postings(term), cand.keys[idx]).tolist() != tfs for term, tfs in scanned.items()):
-                raise PruneFallbackError("tf")
             raise StaleTextError(stale)
 
     def add_tf(term: str, tf: np.ndarray) -> None:
@@ -391,6 +389,9 @@ def select(
         term = pending.pop(0)
         new_keys, new_dl = new_docs(term)
         log["admitted"] += new_keys.size
+        # A document of a scanned term must come with that term (#1215). A later one has no tf of it.
+        if not posted.take(new_keys).all():
+            raise PruneFallbackError("tf")
         if text_cost(new_dl) + text_cost(cand.dls[nonexact]) < SCAN_US * scan_cf(term):
             start = cand.keys.size
             cand.add(new_keys, new_dl)
@@ -400,6 +401,7 @@ def select(
             continue  # Documents taken later cannot hold this term (design 6.4, 1).
         p_keys, p_tf = postings(term)
         log["postings"] += 1
+        posted.take(p_keys)
         tf_old = _lookup(p_keys, p_tf, cand.keys)
         tf_new = _lookup(p_keys, p_tf, new_keys)
         if new_keys.size and not np.all(tf_new > 0):
