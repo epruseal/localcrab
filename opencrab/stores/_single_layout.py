@@ -39,6 +39,7 @@ _LIFETIME_LOCK = "single.db.lifetime.lock"
 NEW_ROOT_FILES = (LEDGER, "manifest.json", "marker.json", _LIFETIME_LOCK, BILLING, SINGLE)
 
 _SIDECARS = ("-wal", "-shm", "-journal")
+_JOURNAL_MAGIC = bytes.fromhex("d9d505f920a163d7")  # 되돌릴 내용이 있는 롤백 저널의 첫 여덟 바이트
 # 임시 폴더에 있을 수 있는 이름의 전부다.
 _STAGED = frozenset({
     _OWNER, _MOVES, f"{_MOVES}.tmp", *NEW_ROOT_FILES,
@@ -177,6 +178,23 @@ def intruders(root: Path, command: str, known: tuple[str, ...] = ()) -> list[str
 def side_files(*names: str) -> set[str]:
     """DB 이름마다 그 이름과 SQLite가 옆에 두는 파일의 이름."""
     return {f"{name}{suffix}" for name in names for suffix in ("", *_SIDECARS)}
+
+
+def unmerged_side(path: Path) -> str:
+    """본체에 없는 변경이 있는 곁파일의 접미사. 없으면 빈 글이다. 다 쓴 저널은 남아도 머리가 지워져 있다."""
+    for suffix in ("-wal", "-journal"):
+        with suppress(FileNotFoundError), open(f"{path}{suffix}", "rb") as handle:
+            head = handle.read(len(_JOURNAL_MAGIC))
+            if head and (suffix == "-wal" or head == _JOURNAL_MAGIC):
+                return suffix
+    return ""
+
+
+def refuse_unmerged(root: Path, name: str) -> None:
+    """되돌리기는 보존한 DB의 본체만 옮긴다. 곁파일에만 있는 변경은 보존 폴더에 남아 사라진다(#1456)."""
+    suffix = unmerged_side(root / name)
+    if suffix:
+        raise LayoutError(f"{name}{suffix} has changes that are not in {name}. Merge them with: sqlite3 {name} 'PRAGMA quick_check'")
 
 
 def refuse_intruders(root: Path, command: str, known: set[str]) -> None:
@@ -428,11 +446,15 @@ def _checked_list(root: Path) -> tuple[str, list[dict[str, Any]]]:
     if not foreign and not _valid_moves(command, moves):
         raise LayoutError("the list of files to move is invalid")
     ends = {path.split("/")[0] for move in moves or () for path in (move["from"], move["to"])} - {STAGING}
-    found = foreign or intruders(root, command, (*NEW_ROOT_FILES, *ends))
+    # 제자리에 둔 billing.db의 곁파일에는 커밋한 사용량이 있을 수 있다. 새로 놓는 billing.db에는 곁파일이 없어야 한다(#1456).
+    stays = BILLING not in ends and os.path.lexists(root / BILLING)
+    found = foreign or intruders(root, command, (*NEW_ROOT_FILES, *ends, *(side_files(BILLING) if stays else ())))
     if found:
         raise LayoutError(f"{', '.join(found)} must not be in a folder that a command is making")
     for move in moves:
         name = move["to"]
+        if command == UNDO and os.path.lexists(root / move["from"]):
+            refuse_unmerged(root, move["from"])
         places = [path for path in (root / move["from"], root / name) if os.path.lexists(path)]
         stats = [os.lstat(path) for path in places]
         # 두 곳에 있으면 링크를 걸고 끊긴 같은 파일이어야 한다.

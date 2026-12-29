@@ -1,6 +1,7 @@
 """#1115: 단일 파일 백업은 사본의 무결성을 한 번만 검사한다. 줄인 검사가 놓치는 바이트가 없어야 한다."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -357,3 +358,73 @@ def test_the_command_says_what_it_did_not_repeat(built, tmp_path, monkeypatch, c
     dest.mkdir()
     assert bk._main(["--to", str(dest), "--trust-recorded-check"]) == 1
     assert "--verify" in capsys.readouterr().err and list(dest.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# #1453: 파일 목록이 사본을 빠뜨린 세트
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("layout", ["five", "single"])
+@pytest.mark.parametrize("step", ["_manifest_files", "_fsync_tree"])
+def test_a_folder_that_cannot_be_listed_stops_the_backup(request, tmp_path, monkeypatch, layout, step):
+    """``os.walk``는 목록을 읽지 못한 폴더를 조용히 건너뛴다."""
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    real, scandir = getattr(bk, step), os.scandir
+
+    def unreadable(staging, *args):
+        def once(path):
+            monkeypatch.setattr(os, "scandir", scandir)
+            raise OSError(errno.EIO, "directory read", str(path))
+
+        monkeypatch.setattr(os, "scandir", once)
+        return real(staging, *args)
+
+    monkeypatch.setattr(bk, step, unreadable)
+    with pytest.raises(bk.BackupError, match="no set was published.*directory read"):
+        if layout == "single":
+            _backup(request.getfixturevalue("built"), dest)
+        else:
+            bk.backup_data_dir(request.getfixturevalue("live_dir"), dest, settings=_Settings())
+    assert os.scandir is scandir and list(dest.iterdir()) == []
+
+
+def test_a_manifest_without_a_copied_database_is_not_published(live_dir, tmp_path, monkeypatch):  # noqa: F811
+    """이름표와 경로가 다른 벡터 DB 하나만 빠져도 발행하지 않는다."""
+    vector = tmp_path / "other.db"
+    shutil.copyfile(live_dir / "vectors.db", vector)
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    real = bk._manifest_files
+    monkeypatch.setattr(bk, "_manifest_files", lambda *args: {
+        rel: meta for rel, meta in real(*args).items() if rel != "external-vector/other.db"})
+    with pytest.raises(bk.BackupError, match="external-vector/other.db: a copied database"):
+        bk.backup_data_dir(live_dir, dest, settings=_Settings(vector_db_file=str(vector)))
+    assert list(dest.iterdir()) == []
+
+
+@pytest.mark.parametrize("damage", ["unlisted", "lost", "link"])
+def test_verify_needs_every_copied_database(live_dir, damage):  # noqa: F811
+    folder = bk.backup_data_dir(live_dir, settings=_Settings()).set_dir
+    if damage != "unlisted":
+        (folder / "graph.db").unlink()
+    if damage == "link":
+        (folder / "graph.db").symlink_to("billing.db")
+        _edit(folder, lambda m: m["files"].update({"graph.db": {"symlink": True}}))
+    else:
+        _edit(folder, lambda m: m["files"].pop("graph.db"))
+    with pytest.raises(bk.BackupError, match="graph.db: a copied database"):
+        bk.verify_backup_set(folder)
+
+
+@pytest.mark.parametrize("name", FILES)
+def test_a_set_without_a_copied_database_is_not_restored(built, tmp_path, name):
+    from tests.test_issue973_new_root import restore, snapshot
+
+    folder = _backup(built, tmp_path / "bk").set_dir
+    _edit(folder, lambda m: m["files"].pop(name))
+    before = snapshot(built.root)
+    code, said = restore(folder, _single_settings(built.root))
+    assert code == 1 and f"{name}: a copied database" in said, said
+    assert snapshot(built.root) == before

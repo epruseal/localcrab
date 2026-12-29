@@ -122,6 +122,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/sqlite_vec_store.py', '_data_version', 'vector_sql'): ('8415d69bd6c6d1c0', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/sqlite_vec_store.py', '_detect_bit_column', 'vector_sql'): ('2f7a0e8def5a81c1', 'untouched: connection setup, schema read or read snapshot statement'),
     ('opencrab/stores/single_create.py', 'merge_files', 'vector_sql'): ('e5cd1bec040f8fbc', 'untouched: 새 설치의 빈 DB에 벡터 표가 아직 없다는 표식 표를 만든다(#973).'),
+    ('opencrab/stores/single_import.py', '_check_tables', 'vector_sql'): ('af1d8623bb3d4fdf', 'untouched: 옮기기 앞에서 원본의 표 이름을 읽는 SELECT다. 벡터 행을 쓰지 않는다(#1456).'),
     ('opencrab/stores/single_import.py', '_fold', 'vector_sql'): ('3f8c1957616c4f2a', 'untouched: 다섯 파일 원본의 잠금 확인과 WAL 접기다. 벡터 행을 쓰지 않는다(#973).'),
     ('opencrab/stores/single_import.py', '_held', 'vector_sql'): ('842c34834864b457', 'untouched: 다섯 파일 원본의 잠금 확인과 WAL 접기다. 벡터 행을 쓰지 않는다(#973).'),
     ('opencrab/stores/single_import.py', '_unowned_sources', 'vector_sql'): ('513bdc3ba5724d44', 'untouched: 가져오기 앞에서 소유 팩이 없는 행을 세는 SELECT다. 벡터 행을 쓰지 않는다(#1082).'),

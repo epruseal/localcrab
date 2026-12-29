@@ -16,12 +16,14 @@ from typing import Any
 # 저장소를 한 번 열면 늘 생기고 단일 모드보다 먼저 있던 표다. 정상 이력의 단일 DB에는 모두 있다.
 # 새 표를 만드는 판본에서 이 목록에 그 표를 넣으면 이전 판본의 단일 DB가 열리지 않는다. 그런 표는
 # PUBLISHED_SOURCE_TABLES에 넣는다.
-REQUIRED_SOURCE_TABLES = (
-    "graph_nodes", "graph_edges",
-    "doc_nodes", "doc_sources", "audit_log",
-    "ontology_nodes", "ontology_edges", "impact_records", "lever_simulations",
-    "rebac_policies", "users", "api_tokens", "packs",
+# 한 줄은 저장소가 함께 만드는 표와, 그 표가 있던 저장소에만 생기는 뒤 판의 표다. 첫 판에는 ``users``의 줄이 없었다.
+_TABLE_GROUPS = (
+    (("graph_nodes", "graph_edges"), ("graph_migration_receipts",)),
+    (("doc_nodes", "doc_sources", "audit_log"), ("doc_source_integrity", "doc_source_changes", "doc_sources_fts", "doc_nodes_bm25_meta")),
+    (("ontology_nodes", "ontology_edges", "impact_records", "lever_simulations", "rebac_policies"), ("users", "api_tokens", "packs")),
+    (("users", "api_tokens", "packs"), ()),
 )
+REQUIRED_SOURCE_TABLES = tuple(name for together, _later in _TABLE_GROUPS for name in together)
 
 # 정상 이력에서 없을 수 있는 원본 표다. 뒤 판본이 더했거나, 기능을 처음 쓸 때 생기거나, 게시 도구가 만든다.
 # 게시 manifest의 tables에 있을 때만 유실로 본다.
@@ -53,6 +55,19 @@ class SourceTablesMissingError(RuntimeError):
             "The database was not opened, so no empty table hides the loss. "
             "Stop the services and restore a backup set with python -m opencrab.stores.single_restore."
         )
+
+
+def lost_source_tables(schema: Iterable[tuple[str, str | None]]) -> tuple[str, ...]:
+    """게시하지 않은 DB 하나의 ``SCHEMA_QUERY`` 행만으로 없어진 표를 찾는다(#1456).
+
+    함께 생긴 표도 나중에 생긴 표도 없으면 유실로 보지 않는다. 벡터 표의 이름은 설정이 정하므로 근거가 아니다.
+    """
+    from opencrab.stores._single_file import ascii_identifier
+    from opencrab.stores.sqlite_vec_store import _is_vec0
+
+    present = {ascii_identifier(name) for name, sql in schema if not _is_vec0(sql)}
+    return tuple(name for together, later in _TABLE_GROUPS if present.intersection((*together, *later))
+                 for name in together if name not in present)
 
 
 def missing_source_tables(schema: Iterable[tuple[str, str | None]], manifest: dict[str, Any]) -> tuple[str, ...]:

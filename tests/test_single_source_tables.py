@@ -23,6 +23,7 @@ from opencrab.stores._source_tables import (
     REQUIRED_SOURCE_TABLES,
     VECTOR_TABLE_LABEL,
     SourceTablesMissingError,
+    lost_source_tables,
     missing_source_tables,
 )
 from tests.test_factory_single_file import (
@@ -152,6 +153,23 @@ def test_missing_source_tables_rules():
         assert missing_source_tables(required[1:], manifest) == (REQUIRED_SOURCE_TABLES[0],)
     # SQLite 이름 비교처럼 ASCII 대소문자를 가리지 않는다.
     assert missing_source_tables([(name.upper(), sql) for name, sql in full], published) == ()
+
+
+def test_lost_source_tables_needs_evidence():
+    """#1456: 함께 생긴 표나 뒤에 생긴 표가 남았을 때만 유실이다."""
+    def lost(names):
+        return lost_source_tables(_rows(*names))
+
+    assert lost(REQUIRED_SOURCE_TABLES) == lost([]) == lost(["vectors_kure"]) == ()
+    assert lost_source_tables([("graph_migration_receipts", _VEC_DDL)]) == ()
+    before_users = [name for name in REQUIRED_SOURCE_TABLES if name not in ("users", "api_tokens", "packs")]
+    assert lost(before_users) == ()
+    for name in REQUIRED_SOURCE_TABLES:
+        assert lost([other.upper() for other in REQUIRED_SOURCE_TABLES if other != name]) == (name,)
+    assert lost(["graph_migration_receipts"]) == ("graph_nodes", "graph_edges")
+    for later in ("doc_source_integrity", "doc_source_changes", "doc_sources_fts", "doc_nodes_bm25_meta"):
+        assert lost([later]) == ("doc_nodes", "doc_sources", "audit_log")
+    assert "rebac_policies" in lost(["users", "api_tokens", "packs"])
 
 
 def test_missing_source_tables_vector_rule():
