@@ -1079,6 +1079,8 @@ def _search(
             return render(with_respelled(pruned, limit), strict=True), warnings
         except _prune.PruneFallbackError as exc:
             logger.warning("node BM25 pruned search fell back to the full scan: %s", exc.reason)
+        except sqlite3.DataError:  # A posting list is one text, and it can pass the length limit of SQLite (#1480).
+            logger.warning("node BM25 pruned search fell back to the full scan: text length")
     return render(with_respelled(full_scored()), strict=False), warnings
 
 

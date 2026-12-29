@@ -64,6 +64,8 @@ def test_the_answer_is_that_of_the_full_scan(store, monkeypatch, caplog, now, co
     _write(store, [_node(f"old{i}", "quartz quartz steel", "pa") for i in range(count)])
     _write(store, [_node(f"new{i}", "steel", "pa" if i < 6 else "pb", "claim") for i in range(40)])
     _change(store, {f"old{i}": now for i in range(count)})
+    pruned, real = [], prune.select
+    monkeypatch.setattr(prune, "select", lambda *args, **kwargs: pruned.append(1) or real(*args, **kwargs))
     for packs, spaces in [(["pa", "pb"], None), (["pa"], None), (["pa"], ["evidence"])]:
         expected = _full(store, monkeypatch, "quartz steel", packs, spaces=spaces)
         assert {f"old{i}" for i in range(count)} <= {hit["node_id"] for hit in expected[0]}
@@ -73,7 +75,7 @@ def test_the_answer_is_that_of_the_full_scan(store, monkeypatch, caplog, now, co
             occurrences = [s for s in sql if f"FROM {nbm.VINST} WHERE term=" in s]
             assert len(occurrences) == len(set(occurrences))
         assert got == [expected] * 2
-    assert _logged(caplog) == []
+    assert _logged(caplog) == [] and len(pruned) == 6
 
 
 @pytest.mark.parametrize("limit", [1, 3])
@@ -99,3 +101,17 @@ def test_a_stale_text_with_a_respelled_code_leaves_its_place_to_the_next(store, 
         assert len(expected[0]) == min(limit, 2 if now == "spare" else 3)
         assert _ask(store, "KT4417 steel", limit=limit) == expected
     assert ("pruned search fell back to the full scan: respelled score" in _logged(caplog)) is (now != "KT-4417")
+
+
+def test_a_posting_list_past_the_text_limit_of_sqlite_takes_the_full_scan(store, monkeypatch, caplog):
+    """전체 계산은 출현을 한 줄씩 읽으므로 이 한도가 없다. 좁은 팩의 검색도 색인 전체의 출현 목록을 읽는다."""
+    _write(store, [_node("a", "steel", "pa"), *[_node(f"b{i}", "steel " * 600, "pb") for i in range(40)]])
+    expected = _full(store, monkeypatch, "steel", limit=1)
+    assert expected[0] and not expected[2]
+    conn = store._fts_read_conn()
+    before = conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 40_000)
+    try:
+        assert _ask(store, "steel", limit=1) == expected
+    finally:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, before)
+    assert _logged(caplog) == ["pruned search fell back to the full scan: text length"]
