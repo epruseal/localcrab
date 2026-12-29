@@ -41,25 +41,28 @@ def _documents(conn: sqlite3.Connection, table: str, session: Any | None) -> tup
     """``(doc_key, dl, group)`` of each indexed document with ascending keys, and the ``(pack, space)`` of each group."""
     held = session.postings_get(("docs",)) if session is not None else None
     if held is None:
-        rows = f"(SELECT doc_key, dl, pack_id, space FROM {table} ORDER BY doc_key)"
-        try:  # Three texts take a third of the time of one row for each document.
+        try:  # Three texts take less than half of the time of one row for each document.
             count, *texts, names = conn.execute(
                 f"SELECT count(*), group_concat(doc_key, ' '), group_concat(dl, ' '), "
-                f"group_concat(pack_id || char(31) || space, char(31)) FROM {rows}"
+                f"group_concat(pack_id || char(30) || space, char(31)) FROM {table}"
             ).fetchone()
             keys, dl = map(_ints, texts)
             said = names.split("\x1f") if names else []
-            whole = keys.size == dl.size == count and len(said) == 2 * count  # A name can have the separator.
-            groups = list(zip(said[::2], said[1::2]))
+            number = {name: i for i, name in enumerate(dict.fromkeys(said))}
+            groups = [tuple(name.split("\x1e")) for name in number]
+            # A name can have a separator, and SQLite does not promise the sequence of the rows.
+            whole = keys.size == dl.size == len(said) == count and bool((keys[1:] > keys[:-1]).all()) and all(
+                len(group) == 2 for group in groups)
         except sqlite3.DataError:  # The texts can pass the length limit of SQLite (#1480).
             whole = False
         if not whole:
-            read = [tuple(row) for row in conn.execute(f"SELECT * FROM {rows}")]
-            keys, dl = np.array([row[:2] for row in read], dtype=np.int64).reshape(-1, 2).T
-            groups = [row[2:] for row in read]
-        number = {group: i for i, group in enumerate(dict.fromkeys(groups))}
-        held = (keys, dl.astype(np.int32), np.fromiter(map(number.__getitem__, groups), dtype=np.int32, count=len(groups)),
-                np.array(list(number), dtype=object).reshape(-1, 2))
+            rows = [tuple(row) for row in conn.execute(f"SELECT doc_key, dl, pack_id, space FROM {table} ORDER BY doc_key")]
+            keys, dl = np.array([row[:2] for row in rows], dtype=np.int64).reshape(-1, 2).T
+            said = [row[2:] for row in rows]
+            number = {group: i for i, group in enumerate(dict.fromkeys(said))}
+            groups = list(number)
+        held = (keys, dl.astype(np.int32), np.fromiter(map(number.__getitem__, said), dtype=np.int32, count=len(said)),
+                np.array(groups, dtype=object).reshape(-1, 2))
         if session is not None:
             session.postings_put(("docs",), *held)
     return held

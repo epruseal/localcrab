@@ -330,14 +330,27 @@ def test_texts_past_the_length_limit_of_sqlite_are_read_as_rows(tmp_path, monkey
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, before)
 
 
-def test_a_pack_name_can_have_the_separator_of_the_texts(tmp_path):
+@pytest.mark.parametrize("mark", ["\x1e", "\x1f"])
+def test_a_pack_name_can_have_a_separator_of_the_texts(tmp_path, mark):
     store = _store(tmp_path)
-    for i, pack in enumerate(["pa", "pa\x1fevidence", "pb"] * 3):
+    names = ["pa", f"pa{mark}evidence", "pb"]
+    for i, pack in enumerate(names * 3):
         store.upsert_node_doc("evidence", "Note", f"n{i}", {"text": "steel " * (i + 1), "pack_id": pack})
     assert store.node_bm25_sync_pending() == 0
-    for packs in (["pa"], ["pa\x1fevidence"], ["evidence"], ["pb", "pa"]):
+    for packs in (["pa"], [names[1]], ["evidence"], ["pb", "pa"]):
         got = _search(store, "steel", packs)
         assert _whole(got) == _whole(_full(store, "steel", packs)) and {h["pack_id"] for h in got[0]} == set(packs) - {"evidence"}
+
+
+@pytest.mark.parametrize("keys", [[], [4], [2, 5, 9], [9, 2, 5]])
+def test_the_documents_come_in_the_sequence_of_their_keys(keys):
+    """This table has no primary key, so its rows can come in another sequence."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE d(doc_key, dl, pack_id, space)")
+    conn.executemany("INSERT INTO d VALUES (?, ?, ?, ?)", [(key, key * 10, f"p{key % 2}", "claim") for key in keys])
+    got, dl, group, groups = arrays._documents(conn, "d", None)
+    assert got.tolist() == sorted(keys) and dl.tolist() == [key * 10 for key in sorted(keys)]
+    assert [tuple(groups[i]) for i in group] == [(f"p{key % 2}", "claim") for key in sorted(keys)]
 
 
 def test_a_document_that_the_index_table_does_not_have_adds_nothing(tmp_path):
