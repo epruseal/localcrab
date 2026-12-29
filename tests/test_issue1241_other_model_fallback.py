@@ -64,10 +64,11 @@ def _chain(model: str, path: str = ""):
 @pytest.mark.parametrize(("model", "version"), [
     ("text-embedding-kure-v1", 1), ("nlpai-lab/KURE-v1", 1), ("kure", 1), ("KURE-v1-Q8_0.gguf", 1), ("kure-v1.0", 1), ("v3/kure-v1", 1), ("v3-kure-v1", 1),
     ("KURE-3", 3), ("KURE3", 3), ("kure-q8_0", 1), ("kure-8bit", 1), ("kure-1024", 1), ("kure-v20250101", 1), ("kure-v1-v20250101", 1),
-    # 마지막 이름에 kure가 없으면 판이 적힌 가장 가까운 폴더에서만 읽는다(#1439).
+    ("kure_3", 3), ("KURE-10", 10), ("KURE-1.5", 1.5),
+    # 마지막 이름에 판이 없으면 판이 적힌 가장 가까운 폴더를 따른다(#1439).
     ("kure-lab/KURE-3", 3), ("kure-lab.KURE-3", 3), ("kure-lab/other", None), ("kure-lab/bge-m3", None), ("kure/3.gguf", None),
     ("models/KURE-v1/model.gguf", 1), ("KURE-v1-GGUF/ggml-model-Q8_0.gguf", 1), ("models/KURE-3/model.gguf", 3), ("kure/model.gguf", None),
-    ("KURE-3/KURE-v1/model.gguf", 1), ("KURE-3/kure-files/model.gguf", 3), ("KURE-v1/KURE-v3.gguf", 3), ("KURE-3/kure.gguf", 1),
+    ("KURE-3/KURE-v1/model.gguf", 1), ("KURE-3/kure-files/model.gguf", 3), ("KURE-v1/KURE-v3.gguf", 3), ("KURE-3/kure.gguf", 3), ("KURE-v3/kure-q8_0.gguf", 3), ("KURE-v1/kure-q8_0.gguf", 1),
     ("KURE-v1/kure-v1-v2/m.gguf", None),
     ("hub/models--nlpai-lab--KURE-v1/snapshots/0a1b2c", 1), ("hub/models--kure-lab--KURE-3/snapshots/0a1b2c", 3),
     ("hub/models--kure-lab--bge-m3/snapshots/0a1b2c", None),

@@ -1361,7 +1361,7 @@ sqlite3 -readonly <벡터 파일> 'PRAGMA auto_vacuum; PRAGMA integrity_check;'
 
 `OPENAI_EMBED_MODEL`이 KURE-v1이 아니고 `LOCAL_GGUF_PATH`가 비어 있으면 로컬 폴백이 꺼진다(#1241). 전에는 원격이 모두 실패하면 설정과 상관없이 KURE-v1이 임베딩했다. 차원이 같으면 다른 모델의 벡터가 조용히 섞였다. 기본 설정은 그대로다.
 
-마지막 이름에 `kure`가 있고 판이 1이거나 없으면 KURE-v1으로 본다(`text-embedding-kure-v1`, `nlpai-lab/KURE-v1`, `kure`). 마지막 이름에 `kure`가 없으면 판이 적힌 가장 가까운 폴더에서 읽는다(`KURE-v1/model.gguf`). 전에는 조직의 이름도 읽어 `kure-lab/KURE-3`을 KURE-v1으로 보았다(#1439). 폴더에 판 없이 `kure`만 있거나(`kure/model.gguf`) 서로 다른 판이 함께 적힌 이름은 이제 폴백이 꺼지므로 아래 표의 첫 줄을 따른다. 폴백이 꺼지는 설정이면 서버를 시작할 때 표준 오류나 로그에 `임베딩 폴백이 꺼져 있다`로 시작하는 한 줄이 나온다.
+마지막 이름에 `kure`가 있고 판이 1이거나 없으면 KURE-v1으로 본다(`text-embedding-kure-v1`, `nlpai-lab/KURE-v1`, `kure`). 마지막 이름에 판이 없으면 판이 적힌 가장 가까운 폴더를 따른다(`KURE-v1/model.gguf`). 전에는 조직의 이름도 읽어 `kure-lab/KURE-3`을 KURE-v1으로 보았다(#1439). 폴더에 판 없이 `kure`만 있거나(`kure/model.gguf`) 서로 다른 판이 함께 적힌 이름은 이제 폴백이 꺼지므로 아래 표의 첫 줄을 따른다. 폴백이 꺼지는 설정이면 서버를 시작할 때 표준 오류나 로그에 `임베딩 폴백이 꺼져 있다`로 시작하는 한 줄이 나온다.
 
 | 설치 | 할 일 |
 |---|---|
