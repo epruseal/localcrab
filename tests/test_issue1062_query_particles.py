@@ -342,19 +342,16 @@ def test_pruning_keeps_the_full_order_when_a_name_has_many_forms(tmp_path, monke
             text = " ".join(rng.choices(forms, k=rng.randrange(0, 7)) + rng.choices(words, k=rng.randrange(1, 12)))
             store.upsert_node_doc("s", "Note", f"n{i}", {"text": text, "pack_id": f"p{i % 3}"})
         packs = ["p0", "p1", "p2"]
-        # 다시 토큰화하는 길은 정확한 점수를 바로 낸다. 비싸게 두면 부분 점수를 더하는 길로 간다.
-        for retok in (prune.RETOK_BASE_US, 10.0**9):
-            monkeypatch.setattr(prune, "RETOK_BASE_US", retok)
-            for question in ("Docker에서 배포 실패", "Docker는 RX7에서 원인", "Docker에서 Docker 설정", "RX7에서 도구", "Docker에서"):
-                got = []
-                for limit_cf in (-1, 10**9):
-                    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", limit_cf)
-                    monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "1" if limit_cf < 0 else "0")
-                    hits, _warnings = store.node_bm25_search(question, pack_ids=packs, spaces=None, limit=limit)
-                    got.append([(h["node_id"], h["score"]) for h in hits])
-                assert got[0] == got[1], (question, retok)
-        assert len(done) == len(calls) == 10     # 전체 계산으로 물러난 질의가 없다
-        assert any(s["retokenised"] for s in done[:5]) and all(s["postings"] and not s["retokenised"] for s in done[5:])
+        for question in ("Docker에서 배포 실패", "Docker는 RX7에서 원인", "Docker에서 Docker 설정", "RX7에서 도구", "Docker에서"):
+            got = []
+            for limit_cf in (-1, 10**9):
+                monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", limit_cf)
+                monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "1" if limit_cf < 0 else "0")
+                hits, _warnings = store.node_bm25_search(question, pack_ids=packs, spaces=None, limit=limit)
+                got.append([(h["node_id"], h["score"]) for h in hits])
+            assert got[0] == got[1], question
+        assert len(done) == len(calls) == 5     # 전체 계산으로 물러난 질의가 없다
+        assert all(s["postings"] for s in done)
     finally:
         store.close()
 

@@ -37,8 +37,8 @@ def forced(monkeypatch):
     # #667: the counts below assume every posting read goes to SQLite. The cache has its own
     # tests (tests/test_node_bm25_cache.py).
     monkeypatch.setenv("OPENCRAB_BM25_CACHE", "0")
-    calls = {"select": 0, "postings": 0, "retok": 0, "stats": {}}
-    real_select, real_postings, real_terms = prune.select, prune._postings, nbm.node_terms
+    calls = {"select": 0, "postings": 0, "stats": {}}
+    real_select, real_postings = prune.select, prune._postings
 
     def select(*a, **k):
         calls["select"] += 1
@@ -49,13 +49,8 @@ def forced(monkeypatch):
         calls["postings"] += 1
         return real_postings(*a, **k)
 
-    def terms(*a, **k):
-        calls["retok"] += 1
-        return real_terms(*a, **k)
-
     monkeypatch.setattr(prune, "select", select)
     monkeypatch.setattr(prune, "_postings", postings)
-    monkeypatch.setattr(nbm, "node_terms", terms)
     return calls
 
 
@@ -189,65 +184,8 @@ def test_pruning_takes_only_the_rare_term_documents(tmp_path, monkeypatch, force
     assert forced["select"] == 1
     # The group closes after the rare term: the 400 common documents never enter.
     assert stats["admitted"] == 60, stats
+    assert forced["postings"] == 4  # Each term once.
     assert stats["chosen"] < 60, stats
-    assert FALLBACK not in caplog.text
-
-
-def test_a_pruned_document_is_not_admitted_again_by_a_later_term(tmp_path, monkeypatch, forced, caplog):
-    """A document dropped as too weak stays out when a later term matches it again. The
-    result does not show a second admission, so the check reads the `admitted` count."""
-    # Taking every term through the match join and a full re-read makes each candidate
-    # exact, so the weak ones drop while terms are still pending.
-    monkeypatch.setattr(prune, "SCAN_US", 1e9)
-    store = _store(tmp_path)
-    for i in range(300):
-        store.upsert_node_doc("evidence", "Note", f"f{i:03d}", {"text": "filler", "pack_id": "pa"})
-    for i in range(10):
-        store.upsert_node_doc("evidence", "Note", f"z{i:02d}",
-                              {"text": "zrare " + "pad " * 40, "pack_id": "pa"})
-    for i in range(2):
-        store.upsert_node_doc("evidence", "Note", f"s{i:02d}",
-                              {"text": "xrare xrare xrare", "pack_id": "pa"})
-    for i in range(20):
-        store.upsert_node_doc("evidence", "Note", f"w{i:02d}",
-                              {"text": "xrare yrare " + "pad " * 40, "pack_id": "pa"})
-    for i in range(10):
-        store.upsert_node_doc("evidence", "Note", f"y{i:02d}", {"text": "yrare", "pack_id": "pa"})
-    assert store.node_bm25_sync_pending() == 0
-    caplog.set_level(logging.WARNING)
-    q = "zrare xrare yrare"
-    got, _ = _search(store, q, ["pa"], limit=2)
-    full, _ = _full(store, monkeypatch, q, ["pa"], limit=2)
-    assert _shape(got) == _shape(full) == _shape(_oracle(store, q, ["pa"], limit=2))
-    stats = forced["stats"]
-    # 10 z documents, 22 x documents and 10 y-only documents. The 20 documents that hold x
-    # and y dropped after the x step and do not count a second time at the y step.
-    assert stats["admitted"] == 10 + 22 + 10, stats
-    assert FALLBACK not in caplog.text
-
-
-def test_each_finish_path_matches_the_full_scan(tmp_path, monkeypatch, forced, caplog):
-    store = _store(tmp_path)
-    _skewed(store)
-    caplog.set_level(logging.WARNING)
-    q = "qxrare alpha beta gamma"
-    full, _ = _full(store, monkeypatch, q, ["pa"], limit=10)
-    # Posting scans only: re-tokenising never looks cheaper.
-    with monkeypatch.context() as m:
-        m.setattr(prune, "RETOK_BASE_US", 1e12)
-        before = dict(forced)
-        got, _ = _search(store, q, ["pa"], limit=10)
-        assert _shape(got) == _shape(full)
-        assert forced["retok"] == before["retok"]
-        assert forced["postings"] - before["postings"] == 4
-    # Re-tokenising everything: posting scans never look cheaper.
-    with monkeypatch.context() as m:
-        m.setattr(prune, "SCAN_US", 1e12)
-        before = dict(forced)
-        got, _ = _search(store, q, ["pa"], limit=10)
-        assert _shape(got) == _shape(full)
-        assert forced["postings"] == before["postings"]
-        assert forced["retok"] > before["retok"]
     assert FALLBACK not in caplog.text
 
 
@@ -298,10 +236,9 @@ def test_entry_conditions_use_the_full_scan(tmp_path, monkeypatch, forced):
     assert warnings and warnings[0].startswith("BM25 coverage pending changes")
 
 
-def test_old_property_cut_falls_back_to_stored_ranking(tmp_path, monkeypatch, forced, caplog):
+def test_old_property_cut_keeps_the_stored_ranking(tmp_path, monkeypatch, forced, caplog):
     """옛 게시물과 새 게시물이 섞여도 순위와 점수는 전체 훑기 결과와 같다."""
     monkeypatch.delenv("OPENCRAB_BM25_MAX_NODE_CHARS", raising=False)
-    monkeypatch.setattr(prune, "SCAN_US", 1e12)
     store = _store(tmp_path)
     with monkeypatch.context() as old:
         old.setattr(bm25_mod, "_MAX_PROPERTY_TEXT", 1200)
@@ -312,12 +249,12 @@ def test_old_property_cut_falls_back_to_stored_ranking(tmp_path, monkeypatch, fo
     full, _ = _full(store, monkeypatch, "valve", ["pa"])
     got, warnings = _search(store, "valve", ["pa"])
     assert not warnings and forced["select"] == 1
-    assert f"{FALLBACK} to the full scan: dl" in caplog.text
+    assert FALLBACK not in caplog.text  # The search reads no text (#1480).
     assert [hit["node_id"] for hit in got] == ["old", "new"]
     assert _shape(got) == _shape(full)
 
 
-def test_inconsistencies_fall_back_to_the_full_scan(tmp_path, monkeypatch, forced, caplog):
+def test_a_document_outside_the_postings_falls_back(tmp_path, monkeypatch, forced, caplog):
     store = _store(tmp_path)
     _skewed(store)
     caplog.set_level(logging.WARNING)
@@ -331,23 +268,9 @@ def test_inconsistencies_fall_back_to_the_full_scan(tmp_path, monkeypatch, force
 
     with monkeypatch.context() as m:
         m.setattr(prune, "_postings", short_postings)
-        m.setattr(prune, "RETOK_BASE_US", 1e12)
         got, _ = _search(store, q, ["pa"], limit=10)
     assert _shape(got) == _shape(full)
     assert FALLBACK in caplog.text and "match outside postings" in caplog.text
-    caplog.clear()
-
-    real_terms = nbm.node_terms
-
-    def short_terms(node, max_chars):
-        return real_terms(node, max_chars)[1:]
-
-    with monkeypatch.context() as m:
-        m.setattr(nbm, "node_terms", short_terms)
-        m.setattr(prune, "SCAN_US", 1e12)
-        got, _ = _search(store, q, ["pa"], limit=10)
-    assert _shape(got) == _shape(full)
-    assert FALLBACK in caplog.text and "dl" in caplog.text
 
 
 def test_a_document_that_comes_after_the_scan_of_its_term_falls_back(tmp_path, monkeypatch, forced, caplog):
@@ -362,13 +285,8 @@ def test_a_document_that_comes_after_the_scan_of_its_term_falls_back(tmp_path, m
 
     def without_the_first(conn, fts, docs, term, *a, **k):
         keys, dl = real_match(conn, fts, docs, term, *a, **k)
-        if term != "qxrare":
-            monkeypatch.setattr(prune, "RETOK_BASE_US", 0.0)
-            monkeypatch.setattr(prune, "RETOK_TOKEN_US", 0.0)
-            return keys, dl
-        return keys[1:], dl[1:]
+        return (keys[1:], dl[1:]) if term == "qxrare" else (keys, dl)
 
-    monkeypatch.setattr(prune, "RETOK_BASE_US", 1e12)
     monkeypatch.setattr(prune, "_match_docs", without_the_first)
     got, _ = _search(store, "qxrare alpha", ["pa"], limit=20)
     assert _shape(got) == _shape(full)
@@ -436,27 +354,8 @@ def _remove_behind_the_triggers(raw: sqlite3.Connection, node_id: str) -> None:
                 "('evidence','filler','Note','{\"text\":\"zzfiller\",\"pack_id\":\"pz\"}','2026-01-01')")
 
 
-def test_retokeniser_finds_a_row_removed_behind_the_triggers(tmp_path, monkeypatch, forced,
-                                                             caplog):
-    store = _store(tmp_path)
-    _skewed(store)
-    caplog.set_level(logging.WARNING)
-    q = "qxrare alpha"
-    top = _full(store, monkeypatch, q, ["pa"], limit=5)[0][0]["node_id"]
-    # Remove a top row behind the triggers: the snapshot has no pending key.
-    with _drop_triggers(store) as raw:
-        _remove_behind_the_triggers(raw, top)
-    full, _ = _full(store, monkeypatch, q, ["pa"], limit=5)
-    got, _ = _search(store, q, ["pa"], limit=5)
-    assert top not in {h["node_id"] for h in got}
-    assert _shape(got) == _shape(full)
-    # The seeding re-tokeniser or the row check finds the missing row.
-    assert FALLBACK in caplog.text
-    assert "node row" in caplog.text or "missing row" in caplog.text
-
-
 def test_a_row_removed_behind_the_triggers_alone_reports_unavailable(tmp_path, monkeypatch):
-    """#554 behavior change: the original set-up of the test above, without the filler row.
+    """#554 behavior change: a row removed as in ``test_row_check_falls_back``, without the filler row.
 
     The row count then differs from the stats with no pending key. Before #554 the row
     check of #567 answered; now the serving check reports the index as unavailable.
@@ -476,8 +375,7 @@ def test_a_row_removed_behind_the_triggers_alone_reports_unavailable(tmp_path, m
 
 
 @pytest.mark.parametrize("change", ["delete", "move"])
-def test_row_check_falls_back_without_retokenising(tmp_path, monkeypatch, forced, caplog,
-                                                   change):
+def test_row_check_falls_back(tmp_path, monkeypatch, forced, caplog, change):
     store = _store(tmp_path)
     _skewed(store)
     caplog.set_level(logging.WARNING)
@@ -490,11 +388,7 @@ def test_row_check_falls_back_without_retokenising(tmp_path, monkeypatch, forced
             raw.execute("UPDATE doc_nodes SET properties=json_set(properties, '$.pack_id', 'pz') "
                         "WHERE node_id=?", (top,))
     full, _ = _full(store, monkeypatch, q, ["pa"], limit=5)
-    monkeypatch.setattr(prune, "SEED_BUDGET_US", 0.0)
-    monkeypatch.setattr(prune, "RETOK_BASE_US", 1e12)
-    before = forced["retok"]
     got, _ = _search(store, q, ["pa"], limit=5)
-    assert forced["retok"] == before
     assert top not in {h["node_id"] for h in got}
     assert _shape(got) == _shape(full)
     reason = "missing row" if change == "delete" else "pack changed"

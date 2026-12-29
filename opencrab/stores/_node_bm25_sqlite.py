@@ -941,12 +941,16 @@ def _search(
         scored.sort(key=lambda c: -c[0])
         return scored
 
-    def with_respelled(scored: list[tuple]) -> list[tuple]:
-        """``scored`` with the documents of ``respelled`` and their better scores (#1332). No document loses, so the best ones stay."""
+    def with_respelled(scored: list[tuple], sure_of: int = 0) -> list[tuple]:
+        """``scored`` with the documents of ``respelled`` and their better scores (#1332). Only a document whose text
+        differs from the index can lose (#1480). Then the first ``sure_of`` can need one that the pruner left out."""
         if not updated:
             return scored
         own = [(respelled.score(key, q_terms, idf, avgdl, slots), upd, *key) for key, upd in updated.items()]
-        return in_order([*(each for each in scored if each[2:] not in updated), *(each for each in own if each[0] > 0)])
+        merged = in_order([*(each for each in scored if each[2:] not in updated), *(each for each in own if each[0] > 0)])
+        if 0 < sure_of <= len(scored) and (len(merged) < sure_of or merged[sure_of - 1][0] < scored[sure_of - 1][0]):
+            raise _prune.PruneFallbackError("respelled score")
+        return merged
 
     def full_scored() -> list[tuple]:
         tf_by_doc: dict[int, dict[str, int]] = defaultdict(dict)
@@ -1066,17 +1070,17 @@ def _search(
     ):
         try:
             pruned = _prune.select(
-                conn, row_to_node,
+                conn,
                 names={"fts": FTS, "vinst": VINST, "docs": DOCS},
                 q_terms=q_terms, idf=indexed, df=dfs, cf=cfs, avgdl=avgdl,
                 pack_set=pack_set, spaces=spaces, limit=limit,
-                max_text_chars=max_text_chars,
-                node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=session,
-                row_cond=row_cond, slots=slots, scope=scope,
+                cache=session, row_cond=row_cond, slots=slots, scope=scope,
             )
-            return render(with_respelled(pruned), strict=True), warnings
+            return render(with_respelled(pruned, limit), strict=True), warnings
         except _prune.PruneFallbackError as exc:
             logger.warning("node BM25 pruned search fell back to the full scan: %s", exc.reason)
+        except sqlite3.DataError:  # A posting list is one text, and it can pass the length limit of SQLite (#1480).
+            logger.warning("node BM25 pruned search fell back to the full scan: text length")
     return render(with_respelled(full_scored()), strict=False), warnings
 
 

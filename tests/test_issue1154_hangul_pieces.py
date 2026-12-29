@@ -201,20 +201,16 @@ def test_pruning_keeps_the_full_order(tmp_path, monkeypatch, limit, seed):
     monkeypatch.setattr(prune, "select", select)
     try:
         _fill(store, seed, 200)
-        # 다시 토큰화하는 길은 정확한 점수를 바로 낸다. 비싸게 두면 부분 점수를 더하는 길로 간다.
-        for retok in (prune.RETOK_BASE_US, 10.0**9):
-            monkeypatch.setattr(prune, "RETOK_BASE_US", retok)
-            for question in QUESTIONS:
-                got = []
-                for pruned in (True, False):
-                    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1 if pruned else 10**9)
-                    monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "1" if pruned else "0")
-                    hits, _warnings = store.node_bm25_search(question, pack_ids=["p0", "p1", "p2"], spaces=None, limit=limit)
-                    got.append([(h["node_id"], h["score"]) for h in hits])
-                assert got[0] == got[1], (question, retok)
-        half = len(QUESTIONS)
-        assert len(done) == 2 * half     # 전체 계산으로 물러난 질의가 없다
-        assert all(s["postings"] and not s["retokenised"] for s in done[half:])
+        for question in QUESTIONS:
+            got = []
+            for pruned in (True, False):
+                monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1 if pruned else 10**9)
+                monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "1" if pruned else "0")
+                hits, _warnings = store.node_bm25_search(question, pack_ids=["p0", "p1", "p2"], spaces=None, limit=limit)
+                got.append([(h["node_id"], h["score"]) for h in hits])
+            assert got[0] == got[1], question
+        assert len(done) == len(QUESTIONS)     # 전체 계산으로 물러난 질의가 없다
+        assert all(s["postings"] for s in done)
     finally:
         store.close()
 
