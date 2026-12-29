@@ -1107,7 +1107,7 @@ def _no_links(*args):
 
 
 @pytest.mark.parametrize("links", [True, False])
-@pytest.mark.parametrize("cause", ["ok", "race", "disk", "replace"])
+@pytest.mark.parametrize("cause", ["ok", "race", "disk", "replace", "close"])
 def test_publish(tmp_path, monkeypatch, cause, links):
     """완성한 ZIP만 최종 이름을 얻는다. 하드 링크가 없는 폴더에서도 같고, 남의 파일을 덮거나 지우지 않는다."""
     with store(tmp_path, monkeypatch) as e:
@@ -1134,15 +1134,31 @@ def test_publish(tmp_path, monkeypatch, cause, links):
         def replacing(*args):
             raise OSError(errno.EIO, "private")
 
+        create, close, reserved = os.open, os.close, []
+
+        def opening(target, *args, **kw):
+            fd = create(target, *args, **kw)
+            if target == path:
+                reserved.append(fd)
+            return fd
+
+        def closing_(fd):
+            close(fd)
+            if fd in reserved:
+                raise OSError(errno.EIO, "private")
+
         monkeypatch.setattr(export, "_write", writing)
         monkeypatch.setattr(hashlib, "file_digest", hashing)
         if not links:
             monkeypatch.setattr(os, "link", _no_links)
         if cause == "replace":
             monkeypatch.setattr(os, "replace", replacing)
+        if cause == "close":
+            monkeypatch.setattr(os, "open", opening)
+            monkeypatch.setattr(os, "close", closing_)
         umask = os.umask(0)
         try:
-            if cause == "ok" or cause == "replace" and links:
+            if cause == "ok" or cause in ("replace", "close") and links:
                 result = _run(e, path)
                 assert seen == ["write", "digest"]
                 assert result["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
@@ -1155,9 +1171,8 @@ def test_publish(tmp_path, monkeypatch, cause, links):
                 assert caught.value.payload() == {
                     "race": {"error": "output_exists", "detail": ""},
                     "disk": {"error": "io_error", "detail": "ENOSPC"},
-                    "replace": {"error": "io_error", "detail": "EIO"},
-                }[cause]
-                assert path.exists() == (cause != "replace")
+                }.get(cause, {"error": "io_error", "detail": "EIO"})
+                assert path.exists() == (cause in ("race", "disk"))
                 assert not path.exists() or path.read_bytes() == b"keep"
         finally:
             os.umask(umask)

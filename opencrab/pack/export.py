@@ -514,10 +514,11 @@ def _publish(pending, output):
     except OSError:
         # exFAT and some network folders have no hard links. Reserve the name, then replace only that empty file.
         try:
-            os.close(os.open(output, os.O_CREAT | os.O_EXCL, 0o600))
+            fd = os.open(output, os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
             raise AdminError("output_exists") from None
         try:
+            os.close(fd)
             os.replace(pending, output)
         except OSError:
             output.unlink()
