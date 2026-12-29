@@ -379,3 +379,40 @@ def test_the_command_line_gives_the_same_answers(dep, monkeypatch):
     assert json.loads(late.stdout) == [] and "warning: offset 2 is not less than limit 2" in late.stderr
     assert "no space has the name 'Evidence'" in run(QUESTION, "--spaces", "Evidence").stderr
     assert "warning: offset" not in run(QUESTION).stderr
+
+
+def test_a_small_prediction_keeps_its_direction(dep):
+    """#1464: 0은 영향이 없다는 뜻이다. 네 자리로 나오던 값은 그대로다."""
+    for space, key in (("lever", "price"), ("outcome", "sales")):
+        dep.mcp("ontology_add_node", pack_id=PACK, space=space, node_type=space.title(), node_id=key, properties={"name": key})
+    dep.mcp("ontology_add_edge", pack_id=PACK, from_space="lever", from_id="price", relation="raises", to_space="outcome",
+            to_id="sales")
+    for magnitude, expected in ((0.0001, -0.0001), (0.00001, -0.00001), (0.012346, -0.0123), (0.0, 0.0)):
+        got = dep.mcp("ontology_lever_simulate", lever_id="price", direction="lowers", magnitude=magnitude)
+        assert [item["predicted_delta"] for item in got["predicted_outcome_changes"]] == [expected]
+
+
+def test_a_prediction_is_zero_only_without_a_change():
+    for action in impact_mod.LEVER_DIRECTIONS:
+        for relation in impact_mod.LEVER_DIRECTIONS:
+            still = "stabilizes" in (action, relation)
+            for magnitude in (0.0, math.ulp(0.0), 1e-12, 1e-5):
+                value = impact_mod._predict_delta(action, relation, magnitude)
+                if still or not magnitude:
+                    assert repr(value) == "0.0"
+                else:
+                    assert value and (value < 0) == ((action, relation).count("lowers") == 1)
+    assert [impact_mod._predict_delta("optimizes", "raises", m) for m in (0.1, 1e-5, 3e-5)] == [0.08, 8e-06, 2.4e-05]
+
+
+def test_the_details_of_ontology_versions_tell_what_a_call_needs(dep):
+    """#1464: 설명의 조건과 실제 검사가 같다."""
+    [tool] = dep.mcp("tool_search", query="ontology_versions", include_schema=True, limit=1)["tools"]
+    assert "The first call needs mode, and mode=timeline needs axis." in tool["description"]
+    assert f"limit is from 1 to {read_args.MAX_LIMIT} (default {read_args.DEFAULT_LIMIT})." in tool["description"]
+    for arguments, error in (({}, "mode_required"), ({"mode": "timeline"}, "axis_required"),
+                             ({"mode": "history", "limit": read_args.MAX_LIMIT + 1}, "invalid_limit")):
+        assert dep.mcp("ontology_versions", **arguments)["error"] == error
+    for mode in read_args.MODES:
+        needed = {"axis": "recorded"} if mode == "timeline" else {}
+        assert "error" not in dep.mcp("ontology_versions", mode=mode, limit=read_args.MAX_LIMIT, **needed)

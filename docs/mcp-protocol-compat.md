@@ -82,7 +82,8 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 - `node_receipts`와 `edge_receipts`는 쓰기 호출의 기록이다. 그래프가 확인하지 않은 쓰기의 영수증도 남는다. 저장 여부는 목록 길이가 아니라 `summary`와 `errors`로 판단한다.
 - 선택 저장소(docs, vector)만 실패한 쓰기는 저장된 것으로 세고 `stores`가 그 상태를 알린다(#925와 같다).
 - 실패한 항목만 고쳐 그 항목만 든 패키지로 다시 적용한다.
-- `dry_run`은 쓰지 않는다. 무효한 항목이 있어도 검사 결과인 `errors`로만 알리고 최상위 `error`는 없다. 이 `errors`에는 `index`가 없다.
+- `dry_run`은 쓰지 않는다. 무효한 항목이 있어도 검사 결과인 `errors`로만 알리고 최상위 `error`는 없다. 모양이 틀린 항목에는 실제 쓰기처럼 `index`가 있고, 문법에 어긋난 항목에는 없다.
+- 항목의 `properties: null`은 생략과 같다. `properties`가 객체가 아니거나 필수 키가 없는 항목은 그 항목만 거부한다(#1464). `nodes`나 `edges`가 배열이 아니거나 묶음의 필수 키가 없으면 묶음 전체를 거부한다.
 
 `crabharness promotion-apply`도 같은 규칙으로 `summary`와 `errors`를 낸다. 엣지는 `<from> -[<relation>]-> <to>`로 적고, 로컬 명령이므로 거부 이유는 예외 문장 그대로다. `errors`가 비어 있지 않으면 종료 코드 1로 끝난다. `--dry-run`도 엣지의 문법을 검사한다(#612).
 

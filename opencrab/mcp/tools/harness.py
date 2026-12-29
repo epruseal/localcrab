@@ -13,8 +13,8 @@ from typing import Any
 from opencrab.pack.request_items import (
     NothingToStoreError,
     admit_package,
-    item_problems,
     package_problem,
+    read_promotion,
 )
 
 from ._registry import AccessTier, client_error_text, safe_tool_error, tool
@@ -55,8 +55,7 @@ def _plan_promotion(
     from opencrab.auth import current_principal
     from opencrab.pack.prepared_write import plan_nodes
 
-    promo = PromotionPackage.model_validate(package)
-    refused = item_problems("node", package.get("nodes", []))
+    promo, refused, _ = read_promotion(PromotionPackage, package)
     ctx = get_context()
     return plan_nodes(
         graph=ctx["graph"], docs=ctx["docs"], vector=ctx["vector"], sql=ctx["sql"], principal=current_principal(),
@@ -155,14 +154,12 @@ def harness_promotion_apply(
     from opencrab.grammar.validator import validate_edge, validate_node
 
     try:
-        promo = PromotionPackage.model_validate(package)
+        promo, refused_nodes, refused_edges = read_promotion(PromotionPackage, package)
     except Exception as exc:
         return {"error": safe_tool_error("harness_promotion_apply", exc)}
     # #1166: the model accepts a name that it does not know and drops what is under it.
     if problem := package_problem(package):
         return {"error": problem}
-    refused_nodes = item_problems("node", package.get("nodes", []))
-    refused_edges = item_problems("edge", package.get("edges", []))
 
     node_receipts: list[dict[str, Any]] = []
     edge_receipts: list[dict[str, Any]] = []
