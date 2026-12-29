@@ -99,7 +99,7 @@ def test_a_found_article_is_not_searched_again(fill):  # noqa: F811
 
 def test_one_more_search_only_when_nothing_is_found(fill):  # noqa: F811
     hq = fill({"a": {**GUIDES, "own": "제72조(점검)\n점검한다.", "bare": "제73조(신고)\n신고"}})
-    assert _ask(hq, "제72조")[2] == 1
+    assert _ask(hq, "제72조")[2] == 1 and _ask(hq, "달꽃관리법 제72조")[2] == 1
     assert _ask(hq, "제99조")[2] == 3  # 둘레의 낱말과 함께, 번호만으로, 띄어 쓴 번호로
     assert _ask(hq, "별표 9")[2] == 2  # 별표는 두 꼴을 늘 함께 찾는다.
     # 창에 받아들일 조문이 있으면 더 나은 것이 없어도 띄어 쓴 번호를 찾지 않는다.
@@ -171,6 +171,12 @@ def test_what_is_the_article_itself(question, body, fit):
 ])
 def test_the_searches_of_a_question(question, queries):
     assert [ref.queries[0] for ref in article_refs.references(question)] == queries
+
+
+def test_a_particle_that_is_joined_to_the_next_word_cites_the_number():
+    results = [["달꽃관리법 안내"], ["제3조에서 정한다. 별꽃관리법 제3조와같이 한다."]]
+    assert not article_refs.of_other_laws("달꽃관리법 제3조", results)
+    assert article_refs.of_other_laws("달꽃관리법 제3조", [*results[:1], ["별꽃관리법 제3조 와이어로프"]])
 
 
 def test_a_group_of_workers_is_no_article():
