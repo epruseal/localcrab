@@ -9,8 +9,9 @@ import os
 import signal
 import tempfile
 import zipfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
+from unicodedata import normalize
 
 import pytest
 from click.testing import CliRunner
@@ -895,18 +896,11 @@ def _lines(rows):
     return b"".join((json.dumps(row, ensure_ascii=False) + "\n").encode() for row in rows)
 
 
-@pytest.mark.parametrize("layout", SQLITE)
-def test_new_installation(tmp_path, monkeypatch, layout):
-    """init만 한 폴더에 처음 불러온다. 내용이 있는데 벡터 표가 없으면 거부한다."""
+def _empty_sqlite(root, monkeypatch, layout):
     from opencrab.auth import bootstrap_local_user
     from opencrab.config import Settings
     from opencrab.stores import single_create
-    from opencrab.stores._data_folder import MissingStoreFileError
 
-    path = tmp_path / "pack.zip"
-    with _target(tmp_path / "first", monkeypatch) as e:
-        _parts(e, path)
-    root = tmp_path / "second"
     root.mkdir()
     monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
     cfg = Settings(
@@ -920,6 +914,19 @@ def test_new_installation(tmp_path, monkeypatch, layout):
         bootstrap_local_user(sql, issue_token=False)
         sql.close()
         assert not list(root.glob("graph.db*"))
+    return cfg
+
+
+@pytest.mark.parametrize("layout", SQLITE)
+def test_new_installation(tmp_path, monkeypatch, layout):
+    """init만 한 폴더에 처음 불러온다. 내용이 있는데 벡터 표가 없으면 거부한다."""
+    from opencrab.stores._data_folder import MissingStoreFileError
+
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path / "first", monkeypatch) as e:
+        _parts(e, path)
+    root = tmp_path / "second"
+    cfg = _empty_sqlite(root, monkeypatch, layout)
     assert importer.import_pack(cfg, path)["status"] == "checked"
     assert importer.import_pack(cfg, path, apply=True)["status"] == "ready"
     assert importer.import_pack(cfg, path)["blockers"]["id_conflict"]["vectors"] == 3
@@ -1016,11 +1023,9 @@ def test_schema_and_title_pg(tmp_path, monkeypatch):
             importer.import_pack(e.cfg, path, "copy", new_ids=True)
 
 
-@needs_pg
-def test_new_installation_pg(tmp_path, monkeypatch):
-    """등록부만 초기화한 새 스키마에서 확인은 표를 만들지 않고 적용은 새 팩을 완성한다."""
+@contextmanager
+def _empty_pg(root, monkeypatch):
     import uuid
-    from contextlib import closing
 
     from sqlalchemy import create_engine, text
 
@@ -1030,11 +1035,7 @@ def test_new_installation_pg(tmp_path, monkeypatch):
     from opencrab.stores.pg_graph_store import PGGraphStore
     from tests._version_pg_env import admin_engine, scoped_url
 
-    path = tmp_path / "pack.zip"
-    with monkeypatch.context() as m, _target(tmp_path / "sender", m) as e:
-        _parts(e, path)
     schema = "t1396_" + uuid.uuid4().hex[:10]
-    root = tmp_path / "receiver"
     root.mkdir()
     monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
     url = scoped_url(schema)
@@ -1059,6 +1060,21 @@ def test_new_installation_pg(tmp_path, monkeypatch):
                 query = text("SELECT tablename FROM pg_tables WHERE schemaname=current_schema()")
                 return set(conn.execute(query).scalars())
 
+        yield cfg, tables
+    finally:
+        engine.dispose()
+        with admin.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        admin.dispose()
+
+
+@needs_pg
+def test_new_installation_pg(tmp_path, monkeypatch):
+    """등록부만 초기화한 새 스키마에서 확인은 표를 만들지 않고 적용은 새 팩을 완성한다."""
+    path = tmp_path / "pack.zip"
+    with monkeypatch.context() as m, _target(tmp_path / "sender", m) as e:
+        _parts(e, path)
+    with _empty_pg(tmp_path / "receiver", monkeypatch) as (cfg, tables):
         before = tables()
         content = {"graph_nodes", "graph_edges", "doc_nodes", "doc_sources", cfg.embed_collection}
         assert {"users", "packs"} <= before and not content & before
@@ -1067,11 +1083,6 @@ def test_new_installation_pg(tmp_path, monkeypatch):
         assert importer.import_pack(cfg, path, "copy", apply=True) == dict(plan, status="ready")
         assert content <= tables()
         assert export.export_pack(cfg, "copy", tmp_path / "again.zip")["nodes"] == plan["nodes"]
-    finally:
-        engine.dispose()
-        with admin.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        admin.dispose()
 
 
 @needs_pg
@@ -1229,3 +1240,141 @@ def test_limits(tmp_path, monkeypatch):
         _zip(path, parts | {FILES["nodes"]: _lines(nodes), FILES["edges"]: b""})
         kinds = importer.import_pack(e.cfg, path, "next", new_ids=True)["blockers"]["grammar_mismatch"]
         assert len(kinds) == 101 and kinds[-1] == {"type": None, "reason": ["more"], "count": 3}
+
+
+@contextmanager
+def _empty(root, monkeypatch, layout):
+    """빈 설치와 같은 임베딩 함수를 준비한다."""
+    import uuid
+
+    # 노드의 검색 글에 소유자 id가 들어가므로 두 설치에서 같은 시험 사용자를 만든다.
+    monkeypatch.setattr("opencrab.auth.uuid", SimpleNamespace(uuid4=lambda: uuid.UUID(int=1)))
+    monkeypatch.setattr(factory, "_make_kure_embedding_function", lambda cfg: _embed)
+    if layout == "pg":
+        with _empty_pg(root, monkeypatch) as (cfg, _):
+            yield cfg
+    else:
+        yield _empty_sqlite(root, monkeypatch, layout)
+
+
+@contextmanager
+def _tools(cfg, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from opencrab.auth import get_local_user
+    from opencrab.ontology.builder import OntologyBuilder
+    from opencrab.ontology.query import HybridQuery
+
+    with closing(cli._make_stores(cfg, sql=True, graph=True, doc=True, vector=True)) as st:
+        st.hybrid = HybridQuery(st.vector, st.graph, doc_store=st.doc)
+        builder = OntologyBuilder(st.graph, st.doc, st.sql, vec=st.vector)
+        ctx = dict(sql=st.sql, graph=st.graph, docs=st.doc, vector=st.vector, hybrid=st.hybrid,
+                   builder=builder, billing=MagicMock(), impact=MagicMock())
+        monkeypatch.setattr("opencrab.mcp.tools._get_context", lambda: ctx)
+        with principal_scope(get_local_user(st.sql)):
+            yield SimpleNamespace(_hybrid=st.hybrid, builder=builder, sql=st.sql)
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_hangul_roundtrip(tmp_path, monkeypatch, layout):
+    """한글 제목으로 만든 팩을 빈 설치에 옮겨 행과 검색 결과를 대조한다."""
+    from opencrab.mcp.tools import pack_create
+
+    pack = "봄-정원"
+    path, again = tmp_path / "garden.zip", tmp_path / "again.zip"
+
+    def scores(e):
+        found = {r.node_id: r.score for r in e._hybrid.query("violet", pack_ids=[pack], use_rerank=False)}
+        assert len(found) == 4
+        if layout == "pg":
+            # JSONB가 키의 차례를 바꾸므로 속성이 여럿인 앵커는 임베딩한 글이 원본과 다르다.
+            del found["dataset:" + pack]
+        return pytest.approx(found)
+
+    with monkeypatch.context() as m, _empty(tmp_path / "first", m, layout) as cfg:
+        with _tools(cfg, m) as e:
+            made = pack_create(title="봄 정원", text="violet garden", text_as_node=False)
+            assert made["pack_id"] == pack, made
+            for key in ("violet", "leaf"):
+                e.builder.add_node("resource", "Document", key, {"title": key}, pack_id=pack)
+            e.builder.add_edge("resource", "violet", "cites", "resource", "leaf", pack_id=pack)
+            answer = scores(e)
+        original = export.export_pack(cfg, pack, path)
+        assert original["nodes"] >= 3 and original["edges"] and original["sources"]
+    with _empty(tmp_path / "second", monkeypatch, layout) as cfg:
+        plan = importer.import_pack(cfg, path)
+        assert plan["status"] == "checked"
+        assert importer.import_pack(cfg, path, apply=True) == dict(plan, status="ready")
+        restored = export.export_pack(cfg, pack, again)
+        for axis in FILES:
+            assert original[axis] == plan[axis] == restored[axis]
+        assert _rows(path) == _rows(again)
+        with _tools(cfg, monkeypatch) as e:
+            assert ownership.get_pack(e.sql, pack)["title"] == "봄 정원"
+            assert scores(e).expected == answer
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_hangul_creation(tmp_path, monkeypatch, layout):
+    """직접 지정한 한글 이름으로 만들고 갈래내고 적재한다. 갈래도 옮길 수 있다."""
+    from opencrab.mcp.tools import pack_create, pack_fork, pack_ingest
+
+    path = tmp_path / "fork.zip"
+    with _empty(tmp_path / "new", monkeypatch, layout) as cfg:
+        with _tools(cfg, monkeypatch):
+            assert pack_create(title="정원", pack_id="정원1")["pack_id"] == "정원1"
+            assert "error" not in pack_ingest(pack_id="정원1", text="violet")
+            for name, wanted in (("갈래", "갈래"), (None, "정원1-fork")):
+                forked = pack_fork("정원1", new_pack_id=name)
+                assert (forked.get("status"), forked.get("pack_id")) == ("ok", wanted), forked
+            assert pack_ingest(pack_id="새팩", create_if_missing=True, text="violet")["created"]
+        assert export.export_pack(cfg, "갈래", path)["nodes"] == 2
+        assert importer.import_pack(cfg, path)["error"] == "pack_taken"
+        assert importer.import_pack(cfg, path, "옮긴-갈래", new_ids=True, apply=True)["status"] == "ready"
+
+
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("bad", [
+    normalize("NFD", "비공개"), "비공개/꽃", "비공개..꽃", "비공개 꽃", "비공개\n", "비공개" * 86,
+])
+def test_import_id_detail(tmp_path, monkeypatch, override, bad):
+    """거절한 답은 규칙과 바꾸는 방법을 알리고 받은 이름을 되풀이하지 않는다."""
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path, monkeypatch) as e:
+        parts = _parts(e, path)
+        args = ["--pack-id", bad] if override else []
+        if not override:
+            parts[MANIFEST] = json.dumps(dict(json.loads(parts[MANIFEST]), pack_id=bad))
+            _zip(path, parts)
+        monkeypatch.setattr("opencrab.config.get_settings", lambda: e.cfg)
+        result = CliRunner().invoke(cli.main, ["packs", "import", str(path), *args])
+        assert result.exit_code == 1
+        payload = json.loads(result.stdout)
+        assert payload["error"] == "invalid_pack_id"
+        for word in ("--pack-id", "256" if len(bad) > 256 else "NFC"):
+            assert word in payload["detail"]
+        assert "비공개" not in normalize("NFC", result.output)
+        parts[MANIFEST] = json.dumps(dict(json.loads(parts[MANIFEST]), pack_id=" "))
+        _zip(path, parts)
+        with pytest.raises(AdminError) as caught:
+            importer.import_pack(e.cfg, path, "copy")
+        assert caught.value.payload() == {"error": "invalid_pack_id", "detail": "the archive has no pack_id"}
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_legacy_pack_name(tmp_path, monkeypatch, layout):
+    """규칙보다 먼저 만든 이름의 팩도 내보내고, 이름을 주면 옮기고, 지울 수 있다."""
+    from opencrab.pack import fork
+
+    old = normalize("NFD", "옛정원")
+    path = tmp_path / "old.zip"
+    with _target(tmp_path, monkeypatch, layout) as e:
+        ownership.create_pack(e.sql, e.user_id, old)
+        e.node("leaf", pack=old)
+        assert fork._requested_slug(old, None) == old + "-fork"
+        assert export.export_pack(e.cfg, old, path)["nodes"] == 1
+        with pytest.raises(AdminError, match="invalid_pack_id"):
+            importer.import_pack(e.cfg, path)
+        e.delete(old)
+        assert not e.graph.get_nodes_by_id("leaf")
+        assert importer.import_pack(e.cfg, path, "새정원", apply=True)["status"] == "ready"

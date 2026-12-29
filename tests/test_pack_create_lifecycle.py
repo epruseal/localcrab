@@ -722,10 +722,16 @@ class TestFailureResponseNamesTheRetainedPack:
 # explicit pack_id 형식/길이 검증 (#180)
 # ---------------------------------------------------------------------------
 class TestExplicitPackIdFormatValidation:
-    """명시적 ``pack_id`` 는 등록부/그래프 앵커에 닿기 전에
-    ``validate_pack_id_format`` 을 지난다 (#180). 자동 슬러그
-    (``pack_id`` 생략) 경로는 이 검증 대상이 아니다(design §17 -- 범위는
-    "명시적 pack_id" 로 한정)."""
+    """직접 준 id와 제목에서 만든 id를 등록 전에 검사한다."""
+
+    def test_long_title_gives_a_cut_id(self, sql):
+        """제목에서 만든 id도 앵커 노드의 한도 안에 든다. 넘으면 그 팩을 옮길 수 없다."""
+        from opencrab.pack.ownership import PACK_ID_BUDGET
+
+        title = "봄" * (PACK_ID_BUDGET + 1)
+        result = _create(_base_ctx(sql), title=title)
+        assert result.get("pack_id") == "봄" * PACK_ID_BUDGET, result
+        assert get_pack(sql, result["pack_id"])["title"] == title
 
     def test_malformed_explicit_pack_id_is_rejected(self, sql):
         ctx = _base_ctx(sql)
@@ -787,11 +793,8 @@ class TestExplicitPackIdFormatValidation:
 
     def test_explicit_empty_string_pack_id_is_rejected_before_slug_derivation(self, sql):
         """``pack_id=""`` 는 "생략" 이 아니라 "명시적으로 무효한 값" 이다
-        (형제 진입점 ``fork_pack`` 의 ``new_pack_id=""`` 과 같은 관례). 이
-        가드가 없으면 슬러그가 조용히 자동 생성돼(한글 제목이면 한글 슬러그)
-        위 형식 검증에 걸리는 내부 모순이 생긴다 -- 그 모순 자체가 회귀
-        대상이므로, 등록부 조회가 단 한 번도 실행되지 않았음을 spy 로
-        고정한다."""
+        (형제 진입점 ``fork_pack`` 의 ``new_pack_id=""`` 과 같은 관례).
+        제목에서 id를 만들거나 등록부를 조회하지 않는다."""
         import opencrab.pack.ownership as ownership_mod
 
         ctx = _base_ctx(sql)

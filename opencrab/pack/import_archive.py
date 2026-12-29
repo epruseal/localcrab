@@ -61,8 +61,12 @@ def _manifest(archive, pack):
           and all(name == "sources" for name in t["requires"]),
           "unsupported_format")
     src = m["pack_id"]
-    check(isinstance(src, str) and src.strip() and not ownership.validate_pack_id_format(
-        src if pack is None else pack, max_len=ownership.PACK_ID_COLUMN_LIMIT), "invalid_pack_id")
+    if not (isinstance(src, str) and src.strip()):
+        raise AdminError("invalid_pack_id", "the archive has no pack_id")
+    if reason := ownership.validate_pack_id_format(
+        src if pack is None else pack, max_len=ownership.PACK_ID_COLUMN_LIMIT
+    ):
+        raise AdminError("invalid_pack_id", f"{reason}; set another name with --pack-id")
     check(isinstance(m["title"], str) and isinstance(t["files"], dict))
     for field in (t["title"], m["description"]):
         check(field is None or isinstance(field, str))

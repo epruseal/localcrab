@@ -9,6 +9,18 @@ The ZIP must be useful in two places:
 - Hosted ingestion: OpenCrab SaaS can read the normalized graph and evidence
   index without depending on private LocalCrab internals.
 
+## 팩 id
+
+첫 글자는 ASCII 영문자와 숫자, 완성형 한글 음절(U+AC00부터 U+D7A3까지) 가운데 하나다.
+둘째 글자부터는 `.`, `_`, `-`도 쓴다. `..`은 쓸 수 없다.
+`pack_create`, 새 이름을 준 `pack_fork`, `pack_ingest`의 `create_if_missing`, 조립과 불러오기가 이 규칙을 쓴다.
+만들기, 복제와 `create_if_missing`은 239자까지, 조립과 불러오기는 256자까지 받는다.
+`pack_create`가 제목에서 만든 id가 이보다 길면 239자에서 자른다.
+
+조합형(NFD) 한글은 자동으로 바꾸지 않고 거부한다. 완성형(NFC)으로 바꾼 이름은 다른 팩 id다.
+규칙보다 먼저 만든 팩은 원래 id로 읽고, 내보내고, 지울 수 있다.
+이름을 주지 않은 `pack_fork`는 그런 id에 `-fork`를 붙인다. 규칙에 맞지 않는 이름의 팩을 불러올 때는 `--pack-id`로 새 이름을 준다.
+
 ## LocalCrab에서 적재한 팩 내보내기
 
 `opencrab packs export garden -o garden.zip`은 판본이 없는 팩을 한 시점에서 읽는다.
@@ -113,7 +125,7 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
 | `snapshot_unavailable` | 읽기 시점을 고정할 수 없거나 고정 중에 등록부가 바뀌었다. |
 | `unsupported_format` | Pack v1과 transfer 1이 필요하다. 필수 기능은 sources만 지원한다. |
 | `invalid_archive`, `archive_limit` | 파일이 손상됐거나 행 규칙 또는 한도를 어겼다. |
-| `invalid_pack_id`, `pack_taken` | 유효한 새 이름을 `--pack-id`로 준다. 지우는 중이거나 판본 적재 기록이 남은 이름도 쓸 수 없다. |
+| `invalid_pack_id`, `pack_taken` | 유효한 새 이름을 `--pack-id`로 준다. `invalid_pack_id`의 `detail`에 규칙이 있다. 지우는 중이거나 판본 적재 기록이 남은 이름도 쓸 수 없다. |
 | `unsupported_nul` | PostgreSQL은 U+0000을 저장하지 못한다. 해당 행 수를 센다. 제목과 설명은 합쳐서 한 행이다. |
 | `title_too_long` | PostgreSQL의 제목은 512자까지다. 원본 팩의 제목을 `packs set-title`로 줄이고 다시 내보낸다. |
 | `store_table_missing` | 내용이 있는 저장소에 표나 벡터 파일이 없다. 벡터 표의 이름 설정을 확인하거나 백업에서 되돌린다. |
