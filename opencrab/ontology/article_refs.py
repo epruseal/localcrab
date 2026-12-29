@@ -40,6 +40,7 @@ _ANNEX = re.compile(
 # "①" stays a sign. NFKC makes a digit from it, and "제99조의5①" would become 제99조의51.
 # A copied text can have characters without a width in a name or a number, and they go away.
 _WIDE_DIGITS = {0xFF10 + digit: str(digit) for digit in range(10)} | dict.fromkeys([0x200B, 0x2060, 0xFEFF], "")
+_SPACED = "\x1f"  # ``Reference.last`` has this space before a number that is a phrase too. No question has it.
 
 # The name of a law ends with one of these. The two-letter ones are listed, because most such words are not laws.
 _LAW = re.compile(r"[가-힣]*(?:[가-힣]{2}(?:법|령)|[가-힣](?:규칙|규정|조례|세칙))|[민상형헌세]법")
@@ -120,9 +121,6 @@ def asked(question: str) -> dict[str, list[Number]]:
     for _match, written, numbers in _asked(question):
         out.setdefault(written, numbers)
     return out
-
-
-_SPACED = "\x1f"  # ``Reference.last`` has this space before a number that is a phrase too. No question has it.
 
 
 def _words_of(match: re.Match[str], numbers: list[Number]) -> Iterator[str]:

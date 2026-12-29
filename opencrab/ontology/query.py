@@ -1066,7 +1066,7 @@ def _with_asked_articles(
         read(at)
         settle()
     keep = {*places.values()}
-    if len(pool) > len(items) > 1 and len(keep) < 2:
+    if len(items) > 1 and len(keep) < 2:
         keep.add(1)  # A found one that looks like another law got no place. It comes in from the third place on.
     others = sorted((at for at in range(len(pool)) if at not in keep), key=lambda at: (at not in unsure, at < len(items)))
     keep.update(others[:limit - len(keep)])
