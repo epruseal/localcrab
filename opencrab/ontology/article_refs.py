@@ -346,7 +346,7 @@ class Reference:
                         and not (_REFERS.match(after) or (title and re.match("[가-힣]", after)))
                     ):
                         own = True
-                        names += found or _of_name_lines(lines[:at])
+                        names += found or _nearest(_of_name_lines(lines[:at]))
         if not own or not self.laws:
             return 4 * own
         if not names:
@@ -363,15 +363,15 @@ def _name_at_the_end(text: str) -> list[str]:
     return words if _is_law(last) or _MAYBE_LAW.fullmatch(last) or _is_act(words) else []
 
 
+def _nearest(names: list[list[str]]) -> list[list[str]]:
+    """The last law of ``names``, and the names after it that can also be a topic."""
+    laws = [at for at, name in enumerate(names) if not _MAYBE_LAW.fullmatch(name[-1])]
+    return names[max(laws, default=0):]
+
+
 def _names_before(text: str) -> list[list[str]]:
-    """The law of a path like "온실관리법 > 제4장 시설 > ", and the names after it that can also be a topic."""
-    names: list[list[str]] = []
-    for part in reversed(re.split("[>›|/]", text)):
-        if name := _name_at_the_end(part):
-            names.append(name)
-            if not _MAYBE_LAW.fullmatch(name[-1]):
-                break
-    return names
+    """The law of a path like "온실관리법 > 제4장 시설 > "."""
+    return _nearest([name for part in re.split("[>›|/]", text) if (name := _name_at_the_end(part))])
 
 
 def _of_name_lines(lines: Iterable[str]) -> list[list[str]]:
