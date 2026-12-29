@@ -39,10 +39,13 @@ def kure_version(model: str) -> float | None:
     ``kure`` 바로 뒤의 번호와 그 뒤의 ``v``가 붙은 번호이고, 없으면 1이다. 서버마다 이름이 다르다
     (``text-embedding-kure-v1``, ``nlpai-lab/KURE-v1``, ``kure``, ``KURE-3``). 마지막 이름에 판이 없으면 판이 적힌 가장 가까운
     폴더를 따른다(``KURE-v1/model.gguf``). 판이 없는 폴더(``kure-lab``)는 조직의 이름일 수 있다(#1439).
+    1이면 ``told_kure_version``도 1이다. 다르면 받아들인 원격의 답에 KURE-v1의 폴백이 섞인다.
     """
     last, found = _nearest_versions(model)
     if not found:
-        return 1.0 if "kure" in last else None
+        if "kure" not in last:
+            return None
+        found = _kure_versions(model.casefold()) or [1.0]  # 판만 적은 폴더(``kure/v3/kure-q8_0.gguf``)
     return found[0] if len(set(found)) == 1 else None
 
 

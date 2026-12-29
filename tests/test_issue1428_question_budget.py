@@ -61,7 +61,7 @@ def test_another_result_does_not_change_the_wait(retry):
     def ask(texts):
         if texts == ["다른 요청"]:
             return _Server(3, fail=not retry)(texts)
-        chain._try(0, ["다른 요청"])
+        chain._try(0, ["다른 요청"], [""])
         return remote(texts)
 
     chain._primaries[0] = ask

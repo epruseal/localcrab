@@ -356,6 +356,8 @@ def _store(root: Path, vectors: QueryVectors | None) -> Iterator[dict[str, Any]]
         settings = get_settings()
         if settings.single_sqlite_file != str(single) or os.path.realpath(settings.local_data_dir) != str(root):
             raise EvalError("settings_do_not_point_at_copy")
+        if vectors is not None and not vectors.known and not settings.openai_api_bases:
+            raise EvalError("no_embedding_server")
         if tools._context:
             raise EvalError("store_already_open")
         ctx = tools._get_context()

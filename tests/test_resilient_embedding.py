@@ -260,12 +260,6 @@ def test_force_check_returns_false_when_all_unavailable() -> None:
     assert ef.force_check() is False
 
 
-def test_empty_primary_list_raises() -> None:
-    fallback = _MockFallback()
-    with pytest.raises(ValueError):
-        ResilientEmbeddingFunction(primary=[], fallback=fallback)
-
-
 # ----------------------------------------------------------------------
 # factory._make_kure_embedding_function: multi-base wiring (no network — EF
 # construction is pure, only __call__/ping hit the network).
@@ -845,14 +839,14 @@ def test_remote_only_ends_when_the_block_raises() -> None:
     assert ef(["글"]) == [[0.0, 1.0]]
 
 
-def test_remote_only_gives_an_unusable_window_instead_of_a_part_of_the_text() -> None:
-    """합치면 나머지 창만 담은 벡터가 된다(#967). 블록 밖의 임베딩은 바꾸지 않는다."""
+def test_an_unusable_window_is_not_replaced_by_a_part_of_the_text() -> None:
+    """합치면 나머지 창만 담은 벡터가 된다(#967). 블록 밖에서는 폴백이 그 창을 임베딩한다(#1439)."""
     text = "a" * 9000 + "b" * 9000
 
     def remote(texts: list[str]) -> list[list[float]]:
         return [[0.0, 0.0] if part[0] == "b" else [1.0, 0.0] for part in texts]
 
     ef = ResilientEmbeddingFunction(primary=remote, fallback=_MockFallback())
-    assert ef([text, "a"]) == [[1.0, 0.0], [1.0, 0.0]]
+    assert ef([text, "a"]) == [pytest.approx([0.5 ** 0.5] * 2), [1.0, 0.0]]
     with remote_only():
         assert ef([text, "a"]) == [[0.0, 0.0], [1.0, 0.0]]

@@ -66,7 +66,9 @@ directory that already has separate files keeps them. Support for this layout en
 **Set up embeddings before the first tool call.** The single file stores a node
 or a source together with its vector, so a write is refused while no embedding
 server answers and the local model (the `gguf` extra) is not installed. Put
-`OPENAI_API_BASE` and `EMBED_DIM` in `<PLUGIN_DATA>/localcrab.env`. The first
+`OPENAI_API_BASE` and `EMBED_DIM` in `<PLUGIN_DATA>/localcrab.env`. An empty
+`OPENAI_API_BASE=` uses only the local model, and the server then refuses to
+start until that model is ready. The first
 tool call that opens the vector store, a read included, fixes `EMBED_DIM`.
 
 When bootstrap actually creates the local user and store, the server prints

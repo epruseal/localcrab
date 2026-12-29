@@ -354,7 +354,7 @@ python -m opencrab.stores.backup --verify <백업경로>/backup.<세트 식별�
 
 ## 임베딩 백엔드
 
-**`openai`**(유일한 값): OpenAI 호환 임베딩 서버(LM Studio, Ollama 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction` 구조입니다. KURE-v1(한국어 특화, 1024d)이 기본 모델입니다. GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선)을 자동 다운로드하며, 외부 서버 없이도 완전 로컬로 동작할 수 있습니다(`pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요). 저사양 환경은 `LOCAL_GGUF_PATH`로 Q4_K_M(438MB) 등 다른 양자화를 지정할 수 있습니다. 폴백이 적재한 모델은 마지막 사용 뒤 일정 시간(생성자 인자 `idle_unload_seconds`, 기본 120초)이 지나면 내려놓습니다(`Llama.close()` 뒤에 glibc에서는 `malloc_trim`으로 힙 반환을 시도합니다). 다음 폴백 호출이 모델을 다시 올립니다(설계: `docs/issue-508-gguf-fallback-release.md`). 폴백은 512토큰을 넘는 입력을 창으로 나눠 임베딩하고 벡터 하나로 합치므로 긴 문서는 길이에 비례해 오래 걸립니다(설계: `docs/issue-657-fallback-long-input.md`).
+**`openai`**(유일한 값): OpenAI 호환 임베딩 서버(LM Studio, Ollama 등)를 primary로, 로컬 GGUF를 fallback으로 쓰는 `ResilientEmbeddingFunction` 구조입니다. KURE-v1(한국어 특화, 1024d)이 기본 모델입니다. GGUF 폴백은 KURE-v1-Q8_0(약 635MB, 품질 우선)을 자동 다운로드하며, 외부 서버 없이도 완전 로컬로 동작할 수 있습니다(`pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요). 저사양 환경은 `LOCAL_GGUF_PATH`로 Q4_K_M(438MB) 등 다른 양자화를 지정할 수 있습니다. 폴백이 적재한 모델은 마지막 사용 뒤 일정 시간(`LOCAL_GGUF_IDLE_SECONDS`, 기본 120초)이 지나면 내려놓습니다(`Llama.close()` 뒤에 glibc에서는 `malloc_trim`으로 힙 반환을 시도합니다). 다음 폴백 호출이 모델을 다시 올립니다(설계: `docs/issue-508-gguf-fallback-release.md`). 폴백은 512토큰을 넘는 입력을 창으로 나눠 임베딩하고 벡터 하나로 합치므로 긴 문서는 길이에 비례해 오래 걸립니다(설계: `docs/issue-657-fallback-long-input.md`).
 
 | 모델 | top-1 (5건) | MRR | 정답-무관 마진 | 건당 속도 |
 |------|-------------|-----|----------------|-----------|
@@ -383,11 +383,12 @@ CPU 자원이 부족하면 한국어 경량 임베딩 [`BM-K/KoSimCSE-roberta`](
 | 환경변수 | 기본값 | 설명 |
 |----------|--------|------|
 | `EMBEDDING_BACKEND` | `openai` | OpenAI 호환 서버(+GGUF 폴백). 다른 값은 없다 |
-| `OPENAI_API_BASE` | `http://localhost:1234/v1` | OpenAI 호환 서버 주소. 콤마 구분으로 여러 URL 지정 시 순서대로 시도하는 체인(첫 서버 장애 시 다음 서버를 시도하고 모두 실패하면 GGUF로 폴백) |
+| `OPENAI_API_BASE` | `http://localhost:1234/v1` | OpenAI 호환 서버 주소. 콤마 구분으로 여러 URL 지정 시 순서대로 시도하는 체인(첫 서버 장애 시 다음 서버를 시도하고 모두 실패하면 GGUF로 폴백). 빈 값을 적으면 [로컬 모델만 쓴다](#로컬-모델만-쓰는-설치) |
 | `OPENAI_EMBED_MODEL` | `text-embedding-kure-v1` | 서버에 로드된 모델 id |
 | `OPENAI_API_KEY` | _(없음)_ | 임베딩 서버가 인증을 요구할 때의 Bearer 토큰 (아웃바운드 자격증명) |
 | `EMBED_DIM` | `1024` | 임베딩 차원 (모델에 맞게 설정) |
 | `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 폴백 GGUF 경로. `OPENAI_EMBED_MODEL`과 같은 모델이어야 한다. 비어 있으면 KURE-v1을 받고, 설정한 모델이 KURE-v1이 아니면 폴백을 쓰지 않는다 |
+| `LOCAL_GGUF_IDLE_SECONDS` | `120`(로컬 모델만 쓰면 `1800`) | 로컬 모델을 마지막 사용 뒤 메모리에 두는 시간(초). `0`이면 내리지 않는다 |
 | `EMBED_COLLECTION` | `opencrab_vectors_kure` | pgvector 벡터 표 이름. sqlite-vec은 `VECTOR_COLLECTION`을 쓴다 |
 | `OPENAI_TIMEOUT` | `8.0` | 서버 응답 타임아웃(초). 연결은 이 값과 2초 가운데 작은 쪽까지만 기다린다 |
 
@@ -398,13 +399,30 @@ export OPENAI_EMBED_MODEL=text-embedding-kure-v1
 opencrab serve
 ```
 
+### 로컬 모델만 쓰는 설치
+
+임베딩 서버 없이 이 장치의 CPU로만 임베딩하려면 `OPENAI_API_BASE`를 빈 값으로 적는다. 적지 않은 것과 다르다. 적지 않으면 `http://localhost:1234/v1`에 먼저 묻는다.
+
+```bash
+pip install "opencrab[gguf]"
+export OPENAI_API_BASE=
+opencrab serve
+```
+
+- 원격에 묻지 않는다. 답에 폴백 경고가 붙지 않고, `GET /status`는 로컬 모델의 호출을 `primary_calls`와 `primary_failures`로 세며 `"primary_backend": "local"`을 더한다. `opencrab ingest`의 끝줄은 `local model`로 적는다.
+- 서버와 `opencrab ingest`는 시작할 때 라이브러리와 모델 파일을 본다. 파일이 없으면 KURE-v1(약 635MB)을 받는다. MCP 클라이언트가 띄우는 stdio 서버는 받는 동안 시간 초과로 끊길 수 있으므로, 터미널에서 `opencrab serve`를 한 번 먼저 띄워 받아 둔다. 준비하지 못하면 할 일을 알리고 시작하지 않는다.
+- 다른 모델은 `OPENAI_EMBED_MODEL`에 이름을, `LOCAL_GGUF_PATH`에 파일을, `EMBED_DIM`에 차원을 적는다.
+- 모델은 마지막 사용 뒤 1800초 동안 메모리에 둔다. 메모리가 모자라면 `LOCAL_GGUF_IDLE_SECONDS`를 줄이고, 첫 질문의 지연을 없애려면 `0`을 적는다.
+- **원격으로 적재한 폴더에서 비우지 않는다.** 저장된 벡터와 질문의 벡터를 다른 실행기가 만들게 되는데 이 설정에서는 그 경고가 없다. 같은 KURE-v1이면 짧은 글의 차이는 작지만, 512토큰을 넘는 글은 로컬 모델이 창으로 나눠 합치므로 더 크다. 새 폴더에 다시 적재하는 편이 낫다.
+- `packs repair-rows`의 벡터 다시 만들기(`--rebuild-vectors`)는 원격이 있어야 한다. 나머지 수리는 된다.
+
 **재정렬 서버(선택)**: 교차 인코더 서버(TEI, vLLM, Infinity, llama.cpp)가 있으면 `RERANK_API_BASE`에 적는다. 질의가 앞의 결과 20개를 그 점수로 다시 매긴다. 비우면 쓰지 않는다. 질문과 검색된 글이 그 서버로 나간다. 띄우는 예와 나머지 설정(`RERANK_MODEL`, `RERANK_API_KEY`, `RERANK_TIMEOUT`, `RERANK_MIN_RELEVANCE`)은 [재정렬 서버](docs/issue-663-rerank.md)에 있다.
 
 **다중 원격 엔드포인트(장애 대비)**: `OPENAI_API_BASE`에 콤마로 여러 URL을 나열하면
 순서대로 시도된다. 첫 서버가 죽어도 GGUF(CPU) 폴백으로 내려가기 전에 다음 서버를
 우선 시도한다. 질의의 질문은 첫 서버가 0.3초 안에 답하지 않으면(쉬는 동안 내려놓은 모델을 다시 올리는 때)
 다음 서버에도 물어 먼저 온 답을 쓴다. 남은 요청이 모두 장애 후 첫 확인이면 폴백을 앞당긴다.
-확인 중에 다시 물으면 새 질문의 원격 답을 기다린다. 첫 연결은 질문마다 2초의 예산을 나눠 쓴다. 쓰기와 적재는 차례로만 묻는다. 각 엔드포인트는 독립적으로 헬스 TTL을 추적하므로, 죽어 있는 서버
+확인 중에 다시 물으면 새 질문의 원격 답을 기다린다. 첫 연결은 질문마다 2초의 예산을 나눠 쓴다. 쓰기와 적재는 차례로만 묻는다. 어느 글의 벡터만 영벡터이거나 유한하지 않으면 그 글만 다음 서버와 로컬 모델에 다시 묻는다. 각 엔드포인트는 독립적으로 헬스 TTL을 추적하므로, 죽어 있는 서버
 하나가 매 요청마다 지연을 만들지 않는다. 모든 엔드포인트가 동일 모델(KURE-v1)을
 서빙한다고 가정한다(컬렉션 재사용 보장).
 
@@ -420,11 +438,12 @@ curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
 
 | 값 | 뜻 |
 |---|---|
-| `primary_calls`, `primary_failures` | 원격이 처리한 호출과 실패한 호출. 건너뛴 원격은 세지 않는다 |
+| `primary_calls`, `primary_failures` | 원격이 처리한 호출과 실패한 호출. 건너뛴 원격은 세지 않는다. 원격이 없는 설정이면 로컬 모델의 호출이다 |
 | `fallback_calls`, `fallback_failures` | 로컬 폴백이 처리한 호출과 실패한 호출 |
 | `last_primary_at`, `last_primary_failure_at`, `last_fallback_at` | 마지막으로 처리하거나 실패한 시각(UTC). 없으면 `null` |
 | `fallback_since` | 원격이 마지막으로 처리한 뒤 폴백이 처음 처리한 시각. 원격이 다시 처리하면 `null`이다. 원격 장애가 시작한 시각이 아니다 |
 | `counting_since` | 세기 시작한 시각. 서버를 다시 시작하면 모든 수가 0이 된다 |
+| `primary_backend` | 원격이 없는 설정에만 있고 값은 `local`이다 |
 
 값은 모두 `embedding` 아래에 있다. 호출 하나는 배치 하나를 엔드포인트에 맡긴 것이며 문장 수나 HTTP 요청 수가 아니다. 서버 프로세스마다 따로 세므로 각각 물어본다. `opencrab ingest`는 끝에 그 실행의 수를 한 줄로 낸다. stdio 서버, 다른 CLI 명령과 스크립트는 이 집계를 보이지 않는다.
 

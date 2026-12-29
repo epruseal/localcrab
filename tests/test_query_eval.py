@@ -655,6 +655,23 @@ def test_embedding_failure_asks_once_and_fails_the_run(world, monkeypatch, capsy
     assert "node leg_error_vector" in error and "secret" not in error
 
 
+def test_an_evaluation_without_a_remote_server_says_so(world, monkeypatch, capsys):
+    """로컬 모델로 바꾸지 않는다(#1443). 받아 둔 질의 벡터가 있으면 서버가 없어도 된다."""
+    from opencrab.config import get_settings
+
+    _prepare(world)
+    monkeypatch.setenv("OPENAI_API_BASE", "")
+    get_settings.cache_clear()
+    assert qe.main(_args(world, "run", "run.json")) == 1
+    assert capsys.readouterr().err.strip() == "ERROR no_embedding_server" and world.asked == []
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:9/secret-host")
+    get_settings.cache_clear()
+    assert qe.main(_args(world, "run", "run.json")) == 0
+    monkeypatch.setenv("OPENAI_API_BASE", "")
+    get_settings.cache_clear()
+    assert qe.main(_args(world, "run", "run2.json")) == 0
+
+
 def test_stale_answer_stops_the_run_by_question_id(world, capsys):
     _prepare(world)
     world.rows[1]["answers"][0]["ids"] = [_id("gone", "source", world.pack)]

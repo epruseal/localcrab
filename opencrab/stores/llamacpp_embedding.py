@@ -38,9 +38,18 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.observability.db_errors import redacted_chain_text
-from opencrab.stores._embedding_utils import LocalModelUnavailableError, l2_normalize, require_dim
+from opencrab.stores._embedding_utils import (
+    LocalModelUnavailableError,
+    l2_normalize,
+    require_dim,
+    usable_vector,
+)
 
 logger = logging.getLogger(__name__)
+
+IDLE_UNLOAD_SECONDS = 120.0
+# 원격 없이 이 모델만 쓰면 질문마다 다시 올리지 않게 더 오래 둔다(#1443).
+LOCAL_ONLY_IDLE_UNLOAD_SECONDS = 1800.0
 
 
 class LlamaCppEmbeddingFunction:
@@ -77,7 +86,7 @@ class LlamaCppEmbeddingFunction:
         dim: int = 1024,
         n_threads: int = 4,
         n_ctx: int = 512,
-        idle_unload_seconds: float = 120.0,
+        idle_unload_seconds: float = IDLE_UNLOAD_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         download: bool = True,
     ) -> None:
@@ -178,7 +187,8 @@ class LlamaCppEmbeddingFunction:
                 resp = llm.create_embedding(text)
             # 합치기 전에 창마다 본다. 합친 뒤에는 어긋난 창이 가려진다(#1233).
             [vector] = require_dim([l2_normalize(resp["data"][0]["embedding"])], self._dim, "the local GGUF model")
-            if len(windows) == 1:
+            # 쓸 수 없는 창은 합치지 않고 그대로 돌려준다. 합치면 나머지 창만 담은 벡터가 된다(#1439).
+            if len(windows) == 1 or not usable_vector(vector):
                 return vector
             if not pooled:
                 pooled = [0.0] * len(vector)
@@ -264,29 +274,50 @@ class LlamaCppEmbeddingFunction:
             finally:
                 self._llm_init_owner = None
 
-    def _load_model(self) -> Any:
-        """GGUF 를 읽어 ``Llama`` 객체를 만든다(``_llm_lock`` 아래에서만 부른다)."""
-        import os
-        # ── GGUF 파일 존재 확인 / 자동 다운로드 ──────────────────
-        if not self._gguf_path or not os.path.exists(self._gguf_path):
-            if not self._download:
-                raise LocalModelUnavailableError(
-                    "로컬 대체 모델은 KURE-v1인데 OPENAI_EMBED_MODEL의 이름이 KURE-v1을 가리키지 않아 대신 쓸 수 없습니다. "
-                    "LOCAL_GGUF_PATH에 같은 모델의 GGUF 파일이 있어야 합니다. 지금은 비어 있거나 그 파일이 없습니다.",
-                    log_reason="local_model_mismatch",
-                )
-            self._gguf_path = _ensure_local_gguf(self._gguf_path)
+    def prepare(self) -> None:
+        """가중치를 올리지 않고 쓸 수 있는지 본다. 파일이 없으면 내려받는다. 못 쓰면 ``LocalModelUnavailableError`` 다(#1443)."""
+        llama = self._library_and_file()
+        try:
+            # 어휘만 연다. 끝이 잘린 파일도 라이브러리가 여기서 거부한다.
+            llm = llama(model_path=self._gguf_path, vocab_only=True, n_ctx=64, n_batch=64, verbose=False)
+            told = llm.metadata
+            llm.close()
+        except Exception as exc:  # noqa: BLE001 -- 라이브러리의 예외 문장은 경로를 담는다.
+            raise LocalModelUnavailableError("로컬 모델 파일이 온전한 GGUF가 아닙니다", log_reason="not_gguf") from exc
+        _trim_heap()
+        # 어휘만 열면 n_embd()는 0이다. 파일에 적힌 차원을 읽고, 없으면 첫 임베딩의 검사에 맡긴다.
+        dim = told.get(f"{told.get('general.architecture')}.embedding_length")
+        if dim is not None and dim != str(self._dim):
+            raise LocalModelUnavailableError(f"로컬 모델의 벡터는 {dim}차원인데 EMBED_DIM은 {self._dim}입니다", log_reason="wrong_dim")
 
+    def _library_and_file(self) -> Any:
+        """``Llama`` 클래스를 돌려주고 파일을 갖춘다. 라이브러리가 없으면 큰 파일을 받기 전에 끝난다(#1443)."""
+        import os
+
+        missing = not self._gguf_path or not os.path.exists(self._gguf_path)
+        if missing and not self._download:
+            raise LocalModelUnavailableError(
+                "로컬 대체 모델은 KURE-v1인데 OPENAI_EMBED_MODEL의 이름이 KURE-v1을 가리키지 않아 대신 쓸 수 없습니다. "
+                "LOCAL_GGUF_PATH에 같은 모델의 GGUF 파일이 있어야 합니다. 지금은 비어 있거나 그 파일이 없습니다.",
+                log_reason="local_model_mismatch",
+            )
         try:
             from llama_cpp import Llama  # type: ignore[import]
-        except ImportError as exc:
+        except (ImportError, OSError, RuntimeError) as exc:  # 네이티브 파일을 열지 못하면 뒤의 두 형이다.
             raise LocalModelUnavailableError(
-                "llama-cpp-python 이 설치되지 않았습니다. "
+                "llama-cpp-python 을 불러오지 못했습니다. "
                 "pip install llama-cpp-python 으로 설치하세요.",
                 log_reason="llama_cpp_missing",
             ) from exc
+        if missing:
+            self._gguf_path = _ensure_local_gguf(self._gguf_path)
+        return Llama
+
+    def _load_model(self) -> Any:
+        """GGUF 를 읽어 ``Llama`` 객체를 만든다(``_llm_lock`` 아래에서만 부른다)."""
+        llama = self._library_and_file()
         logger.info("로컬 GGUF 로드 중: %s", self._gguf_path)
-        llm = Llama(
+        llm = llama(
             model_path=self._gguf_path,
             embedding=True,
             # 입력을 자르는 값은 n_ctx 가 아니라 n_batch 다. 셋을 같게 둬야
@@ -460,6 +491,10 @@ def _ensure_local_gguf(requested_path: str) -> str:
 
     if os.path.exists(target):
         return target
+    # 적은 이름의 파일이 없으면 아래에서 그 폴더에 받는다. 앞서 받은 것이 있으면 다시 연결하지 않는다(#1443).
+    received = os.path.join(os.path.dirname(target) or gguf_dir, _HF_FILENAME)
+    if os.path.isfile(received):
+        return received
 
     logger.warning(
         "로컬 KURE GGUF 파일이 없습니다: %s\n"

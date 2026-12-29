@@ -167,12 +167,17 @@ def _exit_if_partial_failure(has_failures: bool) -> None:
         raise SystemExit(EXIT_PARTIAL_FAILURE)
 
 
-def _report_embedding_usage(before: dict[str, Any], after: dict[str, Any]) -> None:
+def _report_embedding_usage(before: dict[str, Any], after: dict[str, Any], *, local_only: bool = False) -> None:
     """Print how many embedding calls of this run the remote server and the local
-    fallback served and failed (#89). Print nothing when the run embedded nothing."""
+    fallback served and failed (#89). Print nothing when the run embedded nothing.
+    Without a remote server the primary counts are those of the local model (#1443)."""
     keys = ("primary_calls", "primary_failures", "fallback_calls", "fallback_failures")
     primary, primary_failed, fallback, fallback_failed = (after[k] - before[k] for k in keys)
     if not (primary or primary_failed or fallback or fallback_failed):
+        return
+    if local_only:
+        style = "yellow" if primary_failed else "cyan"
+        console.print(f"[{style}]Embedding calls: local model {primary} (failed {primary_failed})[/{style}]")
         return
     style = "yellow" if primary_failed or fallback or fallback_failed else "cyan"
     console.print(
@@ -236,6 +241,7 @@ def _make_stores(
     sql: bool = False,
     json_errors: bool = False,
     create_doc: bool = True,
+    embeds: bool = False,
 ) -> SimpleNamespace:
     """Construct only the store backends a command actually needs.
 
@@ -251,6 +257,10 @@ def _make_stores(
     A folder that lost a store file is refused before the first store opens,
     because an open makes an empty file that hides the loss (#973).
 
+    ``embeds=True`` also refuses a local model that cannot be used when no remote
+    server is set (#1443). The vector table does not exist yet, so a wrong
+    dimension is not fixed in it.
+
     The stores close when the command ends (``_close_with_command``). A command
     that must close them before it prints calls ``close`` of the result, so a
     blocked output pipe does not keep the single file in use. A command that
@@ -262,10 +272,13 @@ def _make_stores(
         make_graph_store,
         make_sql_store,
         make_vector_store,
+        refuse_unready_local_model,
     )
 
     if cfg.is_local:  # PostgreSQL에는 없어질 파일이 없다. 연결하지 못한 저장소는 아래에서 비가용이 된다.
         _refuse_folder(cfg, need_registry=not sql)
+    if embeds:
+        refuse_unready_local_model(cfg)
     # #140: construction is failure-atomic. A partly built namespace that
     # is abandoned mid-construction must not leave stores open. Build in order,
     # and close what exists if a later factory raises.
@@ -456,7 +469,8 @@ def init(force: bool) -> None:
                 "[bold]Next steps:[/bold]\n\n"
                 "1. Optional: edit [cyan].env[/cyan] to change LOCAL_DATA_DIR.\n"
                 "2. Prepare embeddings before you write content:\n"
-                "   start the server at OPENAI_API_BASE, or run [cyan]pip install 'opencrab\\[gguf]'[/cyan]\n"
+                "   start the server at OPENAI_API_BASE, or set OPENAI_API_BASE to an empty value\n"
+                "   and run [cyan]pip install 'opencrab\\[gguf]'[/cyan] to use only the local model\n"
                 "3. Add to Claude Code MCP config:\n"
                 "   [cyan]claude mcp add opencrab -- opencrab serve[/cyan]\n"
                 "4. Seed example data:\n"
@@ -721,6 +735,7 @@ def serve(
             make_graph_store,
             make_sql_store,
             refuse_unready_folder,
+            refuse_unready_local_model,
             warn_storage,
         )
 
@@ -733,6 +748,7 @@ def serve(
         startup_sql = startup_graph = None
         try:
             refuse_unready_folder(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773).
+            refuse_unready_local_model(cfg)
             startup_sql = make_sql_store(cfg)
             startup_graph = make_graph_store(cfg)
             assert_registry_covers_graph(startup_sql, startup_graph)
@@ -760,16 +776,17 @@ def serve(
     # transport == "http"
     from opencrab.config import get_settings
     from opencrab.mcp.http_app import create_app
-    from opencrab.stores.factory import refuse_unready_folder
+    from opencrab.stores.factory import refuse_unready_folder, refuse_unready_local_model
 
     cfg = get_settings()
-    if cfg.is_local:
-        # lifespan도 같은 검사를 한다. 여기서 먼저 하면 uvicorn의 traceback 없이 이유만 보인다(#1006).
-        try:
+    # lifespan도 같은 검사를 한다. 여기서 먼저 하면 uvicorn의 traceback 없이 이유만 보인다(#1006).
+    try:
+        if cfg.is_local:
             refuse_unready_folder(cfg)
-        except RuntimeError as exc:
-            err_console.print(str(exc), style="red", markup=False, highlight=False, soft_wrap=True)
-            raise SystemExit(1) from exc
+        refuse_unready_local_model(cfg)
+    except RuntimeError as exc:
+        err_console.print(str(exc), style="red", markup=False, highlight=False, soft_wrap=True)
+        raise SystemExit(1) from exc
     bind_host = host or cfg.mcp_http_host
     bind_port = port or cfg.mcp_http_port
 
@@ -981,7 +998,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
         raise SystemExit(1) from exc
 
     cfg = get_settings()
-    stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
+    stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, embeds=True)
     vector, graph, docs = stores.vector, stores.graph, stores.doc
     hybrid = stores.hybrid = HybridQuery(vector, graph, doc_store=docs)
 
@@ -1114,7 +1131,7 @@ def ingest(path: str, recursive: bool, extension: str, pack_id: str | None) -> N
             _say("  ", ("FAIL", "red"), f" {file.name}: ", _console_error_text(exc))
 
     console.print(f"\n[bold green]Ingested {ok_count}/{len(files)} files.[/bold green]")
-    _report_embedding_usage(usage_before, PROCESS_USAGE.snapshot())
+    _report_embedding_usage(usage_before, PROCESS_USAGE.snapshot(), local_only=not cfg.openai_api_bases)
     # #189: an empty file is skipped above (neither ok_count nor fail_count),
     # not a failure -- only this except-branch counter may flip the exit code.
     _exit_if_partial_failure(fail_count > 0)

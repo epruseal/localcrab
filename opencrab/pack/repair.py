@@ -566,6 +566,9 @@ def _require_whole_readers(settings: Any, store: Any, approved: Plan) -> None:
                for window in _split_windows(action.vector[0])]
     if not (approved.rebuild and windows):
         return
+    remotes = getattr(store._ef, "remotes", [store._ef])
+    if not remotes:
+        raise refuse("OPENAI_API_BASE names no embedding server, and the local model cannot make these vectors")
     try:
         tokenizer = Tokenizer(fallback_model_path(settings))
         size, node_id, window = max((tokenizer.count(window), node_id, window) for node_id, window in windows)
@@ -574,7 +577,7 @@ def _require_whole_readers(settings: Any, store: Any, approved: Plan) -> None:
         raise refuse(f"the tokens of the texts cannot be counted: {exc}") from None
     if size > REMOTE_LIMIT:
         raise refuse(f"a part of the text of {node_id} has more than {REMOTE_LIMIT} tokens, and no server reads it to its end")
-    for index, remote in enumerate(getattr(store._ef, "remotes", [store._ef])):
+    for index, remote in enumerate(remotes):
         try:
             whole = reads_to_the_end(remote, tokenizer, window)
         except Exception as exc:

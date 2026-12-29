@@ -655,6 +655,18 @@ def test_every_remote_must_read_a_long_text_to_its_end(world, bad):
     assert _dump(world) == before and list(world.backups.iterdir()) == []
 
 
+def test_vectors_are_not_made_again_without_a_remote_server(world):
+    """원격이 없는 설정이다(#1443). 로컬 모델은 긴 글을 창으로 나눠 합친 근사만 만든다."""
+    from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
+
+    plan = _listed(world, _stale(world, NODE, RAW))
+    before = _dump(world)
+    with pytest.raises(admin.AdminError, match="remote_not_verified") as refused:
+        _apply_with(world, plan, ResilientEmbeddingFunction(primary=[], fallback=_embed))
+    assert "OPENAI_API_BASE" in json.dumps(refused.value.payload())
+    assert _dump(world) == before and list(world.backups.iterdir()) == []
+
+
 @pytest.mark.parametrize("most", [300, 511, 520, None])
 def test_the_text_with_the_most_tokens_is_the_one_that_is_read_to_its_end(world, most):
     """글자가 가장 많은 글이 아니라 토큰이 가장 많은 글로 본다. 잘린 벡터를 고쳤다고 하지 않고, 옳은 원격은 받는다."""

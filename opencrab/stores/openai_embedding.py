@@ -104,6 +104,10 @@ def _shown(name: str) -> str:
     return "".join(ch if ch.isalnum() or ch in ".-_/:@+" else "?" for ch in name[:80])
 
 
+class ConnectBudgetError(httpx.ConnectTimeout):
+    """질문의 남은 연결 예산으로 줄인 제한 안에 연결하지 못했다. 온전한 제한으로 물으면 답할 수 있다(#1439)."""
+
+
 class OpenAIEmbeddingFunction:
     """OpenAI 호환 /v1/embeddings 호출 EF.
 
@@ -230,15 +234,19 @@ class OpenAIEmbeddingFunction:
         return {}
 
     def _embed_batch(self, texts: list[str], first_connect: float | None = None) -> list[list[float]]:
-        connect = min(self._timeout, _CONNECT_SECONDS)
-        if first_connect is not None:
-            connect = min(connect, first_connect)
-        resp = httpx.post(
-            f"{self._api_base}/embeddings",
-            json={"model": self._model, "input": texts},
-            headers=self._headers(),
-            timeout=httpx.Timeout(self._timeout, connect=connect),
-        )
+        limit = min(self._timeout, _CONNECT_SECONDS)
+        connect = limit if first_connect is None else min(limit, first_connect)
+        try:
+            resp = httpx.post(
+                f"{self._api_base}/embeddings",
+                json={"model": self._model, "input": texts},
+                headers=self._headers(),
+                timeout=httpx.Timeout(self._timeout, connect=connect),
+            )
+        except httpx.ConnectTimeout as exc:
+            if connect < limit:
+                raise ConnectBudgetError("the connection budget of the question ran out") from exc
+            raise
         resp.raise_for_status()
         data = resp.json()
         vecs = [item["embedding"] for item in _in_input_order(data["data"], len(texts))]

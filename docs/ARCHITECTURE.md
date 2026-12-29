@@ -790,7 +790,7 @@ SQLite 3.45 이상에서 이 술어는 JSON5 텍스트도 통과시킨다. `json
 ## 8. 임베딩 백엔드 (EMBEDDING_BACKEND)
 
 값은 `openai` 하나다.
-- `openai`: OpenAI 호환 `/v1/embeddings` API 백엔드(*모델*이 아니라 *전송 방식*). 실제 OpenAI 클라우드 모델(`text-embedding-3-*`)도, 자체호스팅 서버(LM Studio·Ollama·vLLM·HF TEI) 모델도 사용 가능. 모델은 `OPENAI_EMBED_MODEL`, 차원은 `EMBED_DIM`으로 지정. 한국어 추천 기본은 KURE-v1 (한국어 SOTA, 1024d). 컬렉션: `opencrab_vectors_kure`. primary(원격 서버) 실패 시 로컬 GGUF로 자동 폴백(KURE-v1-Q8_0, ~635MB, 자동 다운로드, `pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요; 저사양은 `LOCAL_GGUF_PATH`로 Q4_K_M 지정 가능) — 외부 서버 없이도 완전 로컬 동작 가능.
+- `openai`: OpenAI 호환 `/v1/embeddings` API 백엔드(*모델*이 아니라 *전송 방식*). 실제 OpenAI 클라우드 모델(`text-embedding-3-*`)도, 자체호스팅 서버(LM Studio·Ollama·vLLM·HF TEI) 모델도 사용 가능. 모델은 `OPENAI_EMBED_MODEL`, 차원은 `EMBED_DIM`으로 지정. 한국어 추천 기본은 KURE-v1 (한국어 SOTA, 1024d). 컬렉션: `opencrab_vectors_kure`. primary(원격 서버) 실패 시 로컬 GGUF로 자동 폴백(KURE-v1-Q8_0, ~635MB, 자동 다운로드, `pip install "opencrab[gguf]"`로 `llama-cpp-python` 설치 필요; 저사양은 `LOCAL_GGUF_PATH`로 Q4_K_M 지정 가능) — 외부 서버 없이도 완전 로컬 동작 가능(`OPENAI_API_BASE`를 비운다, 아래 #1443 항목).
   - **경량 대안(CPU 부담 시)**: [`BM-K/KoSimCSE-roberta`](https://huggingface.co/BM-K/KoSimCSE-roberta) (RoBERTa-base, ~110M, 768d) — KURE보다 가볍지만 한국어 전용·품질 다소 낮음. OpenAI 호환 서버(HF TEI 등)에 서빙 + `EMBED_DIM=768` + 별도 `EMBED_COLLECTION`이면 코드 수정 없이 사용(전량 재색인). 로컬 폴백은 꺼진다. 그 모델의 GGUF를 `LOCAL_GGUF_PATH`에 적으면 켜진다.
   - **한 컬렉션 = 한 모델**: 모델·차원을 바꾸면 새 `EMBED_COLLECTION` + 전량 재색인 필요. 서로 다른 모델 벡터를 한 컬렉션에 섞지 말 것. primary/fallback도 동일 모델·차원이어야 함.
 
@@ -841,8 +841,22 @@ make_vector_store(settings)
   요청을 보낼 때 기다릴지 정하므로 그 뒤에 다른 요청이 성공하거나 실패해도 결정은 바뀌지 않는다.
   건너뜀 기간이 끝나고 600초 이상 시도하지 않은 엔드포인트는 상태를 모르므로 처음처럼 기다린다(#594).
   요청 스레드를 만들 수 없으면 호출한 스레드가 직접 묻는다. 이때는 원격 요청이 끝나야 폴백으로 갈 수 있다.
+  0.3초는 요청을 보낸 때부터 잰다. 늦게 온 다른 요청의 오류는 이 시간을 늘리지 않는다(#1439).
+  예산으로 줄인 제한 안에 연결하지 못한 것은 장애로 보지 않는다. `primary_failures`에는 세지만 그 서버를 건너뛰지 않는다.
+  온전한 제한으로 물으면 답할 수 있기 때문이다. 대신 그 서버가 답할 때까지, 길게는 600초 동안 질문은 복구 확인처럼 짧게만 기다린다(#1439).
   로컬 GGUF를 쓸 수 없으면 남은 답을 기다린다. **대가:** 서버가 계속 꺼져 있어도 첫 폴백 직후에 다시 물으면 둘째 질문은
   연결 제한까지 기다릴 수 있다. 재현: `.venv/bin/pytest tests/test_issue1428_dead_embedding_server.py tests/test_issue1428_question_budget.py -q`.
+- **쓸 수 없는 벡터(#1439)**: 서버가 답했지만 어느 글의 벡터가 영벡터이거나 유한하지 않으면 그 글만 다음 엔드포인트와 로컬 GGUF에
+  차례로 다시 묻는다. 나머지 글의 벡터는 그대로 쓴다. 답한 서버이므로 건너뛰지 않는다. 쓸 수 있는 벡터가 하나도 없는 답만
+  실패로 센다. 모든 서버와 로컬 GGUF가 쓸 수 없는 벡터를 준 글은 그 벡터를 돌려주어 저장소가 그 행만 거부한다(#1345).
+  긴 글의 한 창이 그러면 창을 합치지 않는다. 합치면 나머지 창만 담은 벡터가 그 글을 대신한다.
+  **대가:** 그런 글이 있는 묶음은 글이 남은 만큼 요청을 더 보낸다. 재현: `.venv/bin/pytest tests/test_issue1439_partial_answers.py -q`.
+- **로컬 모델만 쓰는 설치(#1443)**: `OPENAI_API_BASE`에 주소가 하나도 없으면(빈 값, 공백, 쉼표만) primary 목록이 비고 로컬 GGUF가
+  주된 길이 된다. 이 경로는 원격에 묻지 않고, 폴백 기록(#709)을 남기지 않고, 처리와 실패를 `primary_*`에 센다. 값을 적지 않은 때의
+  기본 주소는 그대로다. 서버(stdio 둘, HTTP, REST)와 `opencrab ingest`는 `factory.refuse_unready_local_model`로 라이브러리와 파일을
+  먼저 보고, 쓸 수 없으면 `LocalModelNotReadyError`로 끝난다. 어휘만 열어 보므로 끝이 잘린 파일도 여기서 드러난다. 가중치는 올리지 않는다. 조회 명령은 막지 않는다. 원격이 하나라도 있으면
+  이 검사는 아무것도 하지 않는다. 파일을 받기 전에 라이브러리부터 불러 본다. 원격의 벡터가 있어야 하는 일(`remote_only()`)은 까닭을 알리고 거부한다.
+  재현: `.venv/bin/pytest tests/test_issue1443_local_only.py -q`.
 - **응답과 글의 짝(#1074)**: 원격 응답의 항목은 `index`로 제자리에 놓는다. 모든 항목의 `index`가 없거나
   `null`이면 배열 순서를 쓴다. 항목 수가 글 수와 다르거나, `index`가 일부에만 있거나, 겹치거나, 범위 밖이거나, 정수가 아니면 그
   엔드포인트의 실패로 센다. 그래서 다음 엔드포인트를 시도하고, 남은 것이 없으면 로컬 GGUF가 임베딩한다. 재현: `.venv/bin/pytest tests/test_issue1074_embedding_index.py -q`.

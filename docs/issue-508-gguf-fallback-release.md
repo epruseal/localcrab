@@ -94,8 +94,8 @@ S4(`close()` 직후)와 S5와 S6의 값을 비교해 해제 순서(`close()` 다
 
 ## 호출자와 형제 경로
 
-- `LlamaCppEmbeddingFunction`의 생성 지점은 `opencrab/stores/factory.py`의 `_make_kure_embedding_function` 하나다. 인자를 넘기지 않으므로 기본 `idle_unload_seconds`가 적용된다.
-- 호출 지점은 `ResilientEmbeddingFunction._embed_chain`의 `self._fallback(input)` 하나다. 호출 계약(`list[str]` 입력, 벡터 리스트 출력, 예외 전파)은 그대로다.
+- `LlamaCppEmbeddingFunction`의 생성 지점은 `opencrab/stores/factory.py`의 `_make_kure_embedding_function` 하나다. #1443부터 `_local_model`이 만들고 `LOCAL_GGUF_IDLE_SECONDS`를 `idle_unload_seconds`로 넘긴다. 적지 않으면 원격이 있을 때 120초, 없을 때 1800초다. 원격이 없으면 이 모델이 모든 질문을 임베딩하므로 질문 사이에 내리지 않게 더 오래 둔다.
+- 호출 지점은 `ResilientEmbeddingFunction`의 둘이다. `_embed_chain`은 원격의 폴백으로, `_ask_local`은 원격이 없을 때 부른다(#1443). 호출 계약(`list[str]` 입력, 벡터 리스트 출력, 예외 전파)은 그대로다.
 - 시험이 `_get_llm`, `_llm_lock`, `_llm_init_owner`, `_llm`을 직접 읽는다. 이 이름과 의미를 유지한다.
 - 같은 프로세스에 폴백 EF가 여러 개 있을 수 있다(REST 앱과 MCP 컨텍스트가 각자 만든다). 각 EF가 자기 타이머로 자기 모델을 해제한다. EF 사이의 조정은 하지 않는다.
 - 형제 경로: 다른 EF(원격 `OpenAIEmbeddingFunction`, Chroma 쪽 로컬 EF)는 이 변경이 건드리지 않는다. 그 EF들의 모델 수명은 이 변경의 범위 밖이다.

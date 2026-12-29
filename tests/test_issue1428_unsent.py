@@ -73,9 +73,9 @@ def test_unsent_does_not_report_an_old_refusal(monkeypatch):
 
     monkeypatch.setattr(httpx, "post", post)
     chain._fallback = unavailable
-    assert chain._try(1, ["거부"]) is None
+    assert chain._try(1, ["거부"], [""] * 2) is None
     clock.now += 121
-    assert chain._try(1, ["성공"]) == [[1, 0]]
+    assert chain._try(1, ["성공"], [""] * 2) == [[1, 0]]
     with pytest.raises(LocalModelUnavailableError):
         _ask(chain, "질문")
     assert _counts(chain) == (0, 2, 0)

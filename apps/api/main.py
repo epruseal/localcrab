@@ -102,6 +102,7 @@ from opencrab.stores.factory import (
     make_sql_store,
     make_vector_store,
     refuse_unready_folder,
+    refuse_unready_local_model,
     warn_storage,
 )
 
@@ -652,6 +653,7 @@ async def lifespan(app: FastAPI) -> Any:
                 if off := embedding_fallback_off(get_settings()):
                     logger.warning(off)
                 refuse_unready_folder(get_settings())  # 거부할 폴더에 파일을 만들지 않는다(#1006).
+                refuse_unready_local_model(get_settings())
                 app.state.context = _build_context()
                 # #147: the registry/graph reconciliation guard needs a live sql + graph
                 # store, so it cannot run before _build_context() the way
