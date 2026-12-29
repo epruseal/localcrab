@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+import time
 import zlib
 from contextlib import contextmanager
 from itertools import product
@@ -275,6 +276,38 @@ def test_a_named_article_of_another_pack_is_better_than_one_of_an_unknown_law(de
     assert got.selected_packs[0]["pack_id"] == PACK and _ids(got)[-1] == "named" and "bare" not in _ids(got)
 
 
+def test_an_unnamed_article_in_the_window_does_not_hide_the_named_one(dep, tmp_path):  # noqa: F811
+    """팩이 여럿이면 창에 있는 이름 없는 조문이 어느 법의 것인지 모른다. 팩이 하나면 더 찾지 않는다."""
+    _fill(dep, tmp_path, {**GUIDES, "bare": "제72조(점검)\n점검한다."})
+    _fill(dep, tmp_path, {"named": "온실관리법 제72조(등록)\n등록한다."}, pack=SECOND)
+    for prefer in (True, False):
+        with _first(dep.hybrid, "bare", *GUIDES):
+            got = dep.hybrid.query(f"{TOPIC} 온실관리법 제72조", pack_ids=[PACK, SECOND], limit=4, prefer_pack=prefer)
+        assert _ids(got) == ["bare", "guide0", "guide1", "named"]
+    with patch.object(dep.hybrid, "_fts_search", wraps=dep.hybrid._fts_search) as search, _first(dep.hybrid, "bare", *GUIDES):
+        got = dep.hybrid.query(f"{TOPIC} 온실관리법 제72조", pack_ids=[PACK], limit=4)
+    assert _ids(got) == ["bare", "guide0", "guide1", "guide2"] and search.call_count == 1
+
+
+def test_the_pack_of_the_first_result_decides_between_equal_articles(dep, tmp_path):  # noqa: F811
+    _fill(dep, tmp_path, {**GUIDES, "near": "제72조(신고)\n" + "온실의 신고는 해마다 한다. " * 9})
+    _fill(dep, tmp_path, {"far": "제72조(신고)\n신고"}, pack=SECOND)
+    with _first(dep.hybrid):
+        got, _warnings = _query(dep, "제72조", pack_ids=[PACK, SECOND], auto_pack=False)
+    assert [*got][-1] == "near"
+
+
+def test_a_source_that_only_the_answer_reads_counts(dep, tmp_path):  # noqa: F811
+    """어느 검색도 원문을 찾지 않았어도, 답이 그 원문을 보이면 조문이 답에 있다."""
+    _fill(dep, tmp_path, {**GUIDES, "own": "제72조(업무)\n업무"}, {"own": f"{TOPIC} 온실관리법"})
+    _fill(dep, tmp_path, {"b73": "제73조(신고)\n신고"}, {"b73": "온실관리법 제73조(신고)"})
+    with _first(dep.hybrid, "guide0", "guide1", "own"):
+        got, _warnings = _query(dep, "제72조", limit=3, use_fts=False)
+        assert [*got] == ["guide0", "guide1", "own"] and "제72조(업무)" in got["own"]["text"]
+        got, _warnings = _query(dep, "제72조 제73조", limit=3, use_fts=False)
+        assert [*got] == ["guide0", "own", "b73"]
+
+
 def test_a_node_of_another_space_does_not_tell_the_law(dep, tmp_path):  # noqa: F811
     """같은 id의 노드가 묻지 않은 공간에 있으면 그 제목으로 고르지 않는다."""
     from opencrab.auth import principal_scope
@@ -307,6 +340,20 @@ def test_two_chunks_of_one_node_share_its_place(dep, tmp_path):  # noqa: F811
         got, warnings = _query(dep, "온실관리법 제71조 제72조 제73조")
     assert [*got] == ["guide0", "guide1", "guide2", "book"] and not warnings
     assert all(f"제{n}조(신고)\n{n}일" in got["book"]["text"] for n in (71, 72, 73))
+
+
+def test_an_article_already_here_keeps_its_place(dep, tmp_path):  # noqa: F811
+    """창에 있는 노드에 조각을 더한 자리와, 이름을 못 맞춘 같은 번호의 자리는 다른 조문에 내주지 않는다."""
+    long = "국토의 계획 및 이용에 관한 법률"
+    _fill(dep, tmp_path, {**GUIDES, "q71": f"{long} 제71조(신고)\n신고", "a72": "온실관리법 제72조(점검)\n점검"})
+    _node(dep, "book", {"title": "온실관리법"})
+    _load(dep, tmp_path, PACK, [_chunk("book1", f"{TOPIC} 머리말", "book"), _chunk("book73", "제73조(등록)\n등록", "book")])
+    with _first(dep.hybrid, "guide0", "guide1", "q71"):
+        got, _warnings = _query(dep, "국토계획법 제71조, 온실관리법 제72조", limit=3)
+    assert [*got] == ["guide0", "q71", "a72"]
+    with _first(dep.hybrid, "guide0", "guide1", "book"):
+        got, _warnings = _query(dep, "온실관리법 제73조 제72조", limit=3)
+    assert [*got] == ["guide0", "book", "a72"] and "제73조(등록)" in got["book"]["text"]
 
 
 def test_a_revision_of_the_asked_time_comes_in(versions):  # noqa: F811
@@ -392,23 +439,59 @@ def test_the_articles_of_a_question(question, queries):
     assert [ref.query for ref in article_refs.references(question)] == queries
 
 
+GONG = "공공기관의 운영에 관한 법률"
+
+
 @pytest.mark.parametrize(("question", "body", "values", "fit"), [
-    ("제72조", "제72조(업무)\n① 한다.", (), 3), ("제72조", "제71조(대상)\n① 한다.\n제72조(업무)\n① 한다.", (), 3),
-    ("제72조", "제72조 업무의 범위", (), 3), ("제72조", "온실관리법 제72조", (), 3), ("제72조", "안내서 > 온실관리법 제72조(업무)", (), 3),
+    # 번호로 시작하는 글이 조문 자신이고, 인용은 아니다.
+    ("제72조", "제72조(업무)\n① 한다.", (), 4), ("제72조", "제71조(대상)\n① 한다.\n제72조(업무)\n① 한다.", (), 4),
+    ("제72조", "제72조 업무의 범위", (), 4), ("제72조", "온실관리법 제72조", (), 4), ("제72조", "안내서 > 온실관리법 제72조(업무)", (), 4),
     ("제72조", "제72조의2(업무)", (), 0), ("제72조", "제72조제1항에 따른 업무", (), 0), ("제72조", "제72조에 따른 업무", (), 0),
-    ("제72조", "제72조 및 제73조의 업무", (), 0), ("제72조", "제72조(업무)에 따른 자", (), 0), ("제72조", "제72조(업무)를 어긴 자", (), 0), ("제72조", "제72조(업무) 및 제73조(등록)", (), 0),
-    ("제72조", "① 법 제72조(업무) 참조", (), 0), ("제72조", "이 영 제72조(업무)", (), 0), ("제72조", "제172조(업무)", (), 0),
-    ("별표 2", "[별표 2] 시설의 기준(제71조 관련)", (), 3), ("제71조", "[별표 2] 시설의 기준(제71조 관련)", (), 0), ("별표 2", "[별표 21] 시설", (), 0),
-    ("온실관리법 시행령 제72조", "온실관리법 시행령 제72조(업무)", (), 3), ("온실관리법 시행령 제72조", "온실관리법 제72조(업무)", (), 0),
-    ("온실관리법 제72조", "온실관리법 시행령 제72조(업무)", (), 0), ("시행령 제72조", "온실관리법 시행령 제72조(업무)", (), 3),
-    ("온실관리법 제72조", "제72조(업무)", (), 2), ("온실관리법 제72조", "제72조(업무)", ("온실관리법",), 3), ("온실관리법 제72조", "제72조(업무)", ("농장관리법",), 0),
-    ("온관법 시행령 제72조", "온실관리법 시행령 제72조(업무)", (), 3), ("온관법 제72조", "온실관리법 시행령 제72조(업무)", (), 0),
-    ("주택법 제4조", "주택임대차보호법 제4조(해지)", (), 0), ("산안법 제4조", "산업안전보건법 제4조(정부)", (), 3),
-    ("민법 제72조", "난민법 제72조(업무)", (), 0), ("난민법 제72조", "민법 제72조(업무)", (), 0), ("형법 제72조", "형사소송법 제72조(업무)", (), 0),
-    ("건설기술 진흥법 제72조", "건설기술 진흥법 제72조(업무)", (), 3), ("건설기술 진흥법 제72조", "소방산업 진흥법 제72조(업무)", (), 0),
-    ("감리기준 제3조와 온실관리법", "정보시스템 감리기준 제3조(목적)", (), 3), ("감리기준 제3조와 온실관리법", "온실관리법 제3조(목적)", (), 2),
-    ("안전점검기준 제3조", "온실관리법 제3조(목적)", (), 1), ("시설 안전에 관한 법률 제3조", "시설 안전에 관한 법률 제3조(목적)", (), 3),
+    ("제72조", "제72조 및 제73조의 업무", (), 0), ("제72조", "제72조(업무)에 따른 자", (), 0), ("제72조", "제72조(업무)를 어긴 자", (), 0),
+    ("제72조", "제72조(업무) 및 제73조(등록)", (), 0), ("제72조", "① 법 제72조(업무) 참조", (), 0), ("제72조", "이 영 제72조(업무)", (), 0),
+    ("제72조", "제172조(업무)", (), 0), ("별표 2", "[별표 21] 시설", (), 0),
+    ("별표 2", "[별표 2] 시설의 기준(제71조 관련)", (), 4), ("제71조", "[별표 2] 시설의 기준(제71조 관련)", (), 0),
+    # 물은 법의 조문인가.
+    ("온실관리법 시행령 제72조", "온실관리법 시행령 제72조(업무)", (), 4), ("온실관리법 시행령 제72조", "온실관리법 제72조(업무)", (), 1),
+    ("온실관리법 제72조", "온실관리법 시행령 제72조(업무)", (), 1), ("시행령 제72조", "온실관리법 시행령 제72조(업무)", (), 4),
+    ("민법 제72조", "난민법 제72조(업무)", (), 1), ("난민법 제72조", "민법 제72조(업무)", (), 1), ("형법 제72조", "형사소송법 제72조(업무)", (), 1),
+    ("주택법 제4조", "주택임대차보호법 제4조(해지)", (), 1), ("건설기술진흥법 제72조", "건설기술 진흥법 제72조(업무)", (), 4),
+    ("점검 건설기술 진흥법 제72조", "건설기술 진흥법 제72조(업무)", (), 4), ("건설기술 진흥법 제72조", "소방산업 진흥법 제72조(업무)", (), 1),
+    ("절차 지방공무원 복무규정 제3조", "지방공무원 복무규정 제3조(근무)", (), 4), ("절차 지방공무원 복무규정 제3조", "국가공무원 복무규정 제3조(근무)", (), 1),
+    ("복무규정 제3조", "국가공무원 복무규정 제3조(근무)", (), 4), (f"{GONG} 제3조", f"{GONG} 제3조(정의)", (), 4),
+    ("시설물의 안전 및 유지관리에 관한 특별법 제7조", "시설물의 안전 및 유지관리에 관한 특별법 제7조(점검)", (), 4),
+    ("온실 안전에 관한 법률 제3조", f"{GONG} 제3조(정의)", (), 1),
+    # 줄인 이름은 확실하지 않다.
+    ("산안법 제4조", "산업안전보건법 제4조(정부)", (), 2), ("산안법 제4조", "산업안전보건법 시행령 제4조(정부)", (), 1),
+    ("산안법 시행령 제4조", "산업안전보건법 시행령 제4조(정부)", (), 2), ("중처법 제4조", "중대재해 처벌 등에 관한 법률 제4조(의무)", (), 2),
+    # 법이 글에 없으면 제목이나 다른 값이 말한다.
+    ("온실관리법 제72조", "제72조(업무)", (), 2), ("온실관리법 제72조", "제72조(업무)", ("온실관리법",), 4), ("온실관리법 제72조", "제72조(업무)", ("농장관리법",), 1),
+    ("민법 제3조", "제3조(목적)", ("민법",), 4), ("민법 제3조", "제3조(목적)", ("형법",), 1), ("건축법 제3조", "제3조(목적)", ("도로법",), 1),
+    ("온실관리법 제72조", "제72조(업무)", ("안전점검기준",), 2),
+    # "기준"은 이름일 수도 주제일 수도 있다.
+    ("감리기준 제3조와 온실관리법", "정보시스템 감리기준 제3조(목적)", (), 4), ("감리기준 제3조와 온실관리법", "온실관리법 제3조(목적)", (), 3),
+    ("안전점검기준 제3조", "온실관리법 제3조(목적)", (), 1),
 ])
 def test_what_is_the_article_itself(question, body, values, fit):
     [ref] = article_refs.references(question)
     assert ref.fit([body], values) == fit
+    assert ref.fit([body], values) >= ref.least(False) or fit < 2
+
+
+@pytest.mark.parametrize("name", ["온실관리법 시행령에서", "온실관리법 시행령은", "온실관리법 시행령에 따른", "온실관리법 시행령상", "「온실관리법 시행령」의",
+                                  "온실관리법과 그 시행령", "온실관리법과 같은 법 시행령에서는"])
+def test_a_law_name_with_a_particle(name):
+    [ref] = article_refs.references(f"안전점검은 {name} 제72조")
+    assert ref.query == "온실관리법 시행령 제72조"
+    assert [ref.fit([f"{law} 제72조(업무)"], ()) for law in ("온실관리법 시행령", "온실관리법", "농장관리법 시행령")] == [4, 1, 1]
+
+
+def test_a_long_question_is_read_in_a_short_time():
+    """읽는 시간이 길이의 제곱으로 늘지 않는다."""
+    def seconds(times: int) -> float:
+        question = "온실관리법 제71조 " + "안전점검 시설기준은 온실관리법에서 정한 대상 " * times
+        start = time.perf_counter()
+        assert len(article_refs.references(question)) == 1
+        return time.perf_counter() - start
+
+    assert min(seconds(2000) for _ in range(3)) < 20 * min(seconds(250) for _ in range(3))

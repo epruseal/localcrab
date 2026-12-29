@@ -934,22 +934,22 @@ def _held_ids(item: dict[str, Any]) -> set[str]:
 _TITLE_FIELDS = ("name", "label", "title", "heading", "text", "content")
 
 
-def _fit(
-    ref: _article_refs.Reference, item: dict[str, Any], parts: Mapping[str, _result_text.ResultParts],
+def _article_texts(
+    item: dict[str, Any], parts_of: Callable[[str], _result_text.ResultParts | None],
     read_node: Callable[[str], dict[str, Any] | None],
-) -> int:
-    """How well ``item`` is the asked article itself (#1458). The title can be in the node and the text in a source row."""
+) -> tuple[list[str], list[str]]:
+    """The texts and titles of ``item``, and all its values (#1458). The title can be in the node and the text in a source row."""
     bodies: list[str] = []
     values: list[str] = []
     for node_id in _held_ids(item):
-        if (found := parts.get(node_id)) is None:
+        if (found := parts_of(node_id)) is None:
             continue
         bodies += [body for body, _proof in found.bodies]
         for fields in (*found.rows.values(), found.props or read_node(node_id) or {}):
             fields = public_properties(dict(fields))
             bodies += [value for name in _TITLE_FIELDS if isinstance(value := fields.get(name), str)]
             values += _article_refs.strings(fields)
-    return ref.fit(bodies, values)
+    return bodies, values
 
 
 def _find_article(
@@ -970,13 +970,12 @@ def _find_article(
                 raise
             continue
         for item in found.items:
-            fit = _fit(ref, item, found.parts, lambda _node_id: None)
+            fit = ref.fit(*_article_texts(item, found.parts.get, lambda _node_id: None))
             if fit == 2:  # The node of a source row can tell the law.
-                fit = _fit(ref, item, found.parts, read_node)
-            # In more than one pack, an article that does not tell its law can be of any law.
-            if not (fit == 2 and ref.sure and len(packs) > 1) and (key := (fit, scope_pack_id(item) == home)) > best:
+                fit = ref.fit(*_article_texts(item, found.parts.get, read_node))
+            if fit >= ref.least(len(packs) > 1) and (key := (fit, scope_pack_id(item) == home)) > best:
                 best, hit = key, (item, found)
-        if best[0] == 3:
+        if best[0] == 4:
             break
     return hit
 
@@ -985,9 +984,11 @@ def _find_article(
 def _with_asked_articles(
     question: str,
     items: list[dict[str, Any]],
-    parts: dict[str, _result_text.ResultParts],
-    window: int,
+    found: _Found,
+    limit: int,
+    several: bool,
     find: Callable[..., tuple[dict[str, Any], _Found] | None],
+    parts_of: Callable[[dict[str, Any], str], _result_text.ResultParts | None],
     read_node: Callable[[str], dict[str, Any] | None],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Give a place to each article of the question that is stored and not in ``items`` (#1458).
@@ -995,33 +996,38 @@ def _with_asked_articles(
     A text about many words of the question goes before a short article with one number. The first result
     stays, and so do the asked articles that are here. The found ones take the last places, in the order
     of the question. The second value names the articles that it did not look for. When ``items`` has all
-    of them, this reads nothing more and gives the same list.
+    of them, this reads nothing more and gives the same list. ``found`` gets the parts of the new ones.
     """
+    if not (refs := _article_refs.references(question)):
+        return items, []
+    texts = [_article_texts(item, functools.partial(parts_of, item), read_node) for item in items]
     keep = {0} if items else set()
+    unsure: set[int] = set()  # The number is the asked one, and the law looks like another one.
     missing: list[tuple[_article_refs.Reference, int]] = []
-    for ref in _article_refs.references(question):
-        fits = [_fit(ref, item, parts, read_node) for item in items]
+    for ref in refs:
+        fits = [ref.fit(*each) for each in texts]
         have = max(fits, default=0)
-        if have:
+        if have >= ref.least(False):
             keep.add(fits.index(have))
-        if have < ref.enough:
+        unsure.update(at for at, fit in enumerate(fits) if fit)
+        if have < ref.enough(several):
             missing.append((ref, have))
     added: list[dict[str, Any]] = []
     not_searched: list[str] = []
     home = scope_pack_id(items[0]) if items else None
     for searches, (ref, have) in enumerate(missing):
-        if len(keep) + len(added) >= window or searches >= _ARTICLE_SEARCHES:
-            not_searched += [] if have else [ref.written]
+        if len(keep) + len(added) >= limit or searches >= _ARTICLE_SEARCHES:
+            not_searched += [] if have >= ref.least(False) else [ref.written]
             continue
         if (hit := find(ref, have, home, read_node)) is None:
             continue
-        item, found = hit
+        item, extra = hit
         ids = _held_ids(item)
         at = next((at for at, other in enumerate([*items, *added]) if ids & _held_ids(other)), None)
-        for node_id in ids & found.parts.keys():
-            new, old = found.parts[node_id], parts.get(node_id)
+        for node_id in ids & extra.parts.keys():
+            new, old = extra.parts[node_id], found.parts.get(node_id)
             # Two articles can be two chunks of one node, and then they share its place.
-            parts[node_id] = new if at is None or old is None else replace(
+            found.parts[node_id] = new if at is None or old is None else replace(
                 old, bodies=old.bodies + new.bodies, rows={**old.rows, **new.rows}, keyword_row=old.keyword_row or new.keyword_row)
         if at is None:
             added.append(item)
@@ -1029,8 +1035,8 @@ def _with_asked_articles(
             keep.add(at)
     if not added:
         return items, not_searched
-    others = [at for at in range(len(items)) if at not in keep]
-    keep.update(others[:window - len(added) - len(keep)])
+    others = sorted((at for at in range(len(items)) if at not in keep), key=lambda at: at not in unsure)
+    keep.update(others[:limit - len(added) - len(keep)])
     out = [item for at, item in enumerate(items) if at in keep]
     low = min((item.get("rerank_score") or item.get("score") or 0.0 for item in out), default=1.0)
     return out + [{**item, "score": low, "rerank_score": low} for item in added], not_searched
@@ -2511,11 +2517,19 @@ class HybridQuery:
             merged = self._with_session_texts(
                 replace(found, items=ranked), limit, read_shown, source_rows, proof_packs, spaces)
         not_searched: list[str] = []
-        if find_article is not None and limit > 1:
-            window = limit if found.most is None else min(limit, found.most)
+        if find_article is not None:
+            def shown_parts(item: dict[str, Any], node_id: str) -> _result_text.ResultParts | None:
+                # The result shows the source row of a node also when no leg found the row.
+                if (parts := parts_by_node.get(node_id)) is None or parts.bodies:
+                    return parts
+                revision = node_id in blocks
+                return _with_own_source(
+                    node_id, parts, {"pack_id": scope_pack_id(item)}, functools.partial(read_shown, node_id), source_rows,
+                    proof_packs, spaces=None if revision else spaces, revision=revision)
+
             before = merged
             merged, not_searched = _with_asked_articles(
-                question, merged, parts_by_node, window, find_article,
+                question, merged, found, limit, len(set(pack_ids)) > 1, find_article, shown_parts,
                 # A node of a space that the question leaves out tells nothing here.
                 lambda node_id: node if (node := read_shown(node_id)) and (not spaces or node.get("space") in spaces) else None)
             if merged is not before and version is not None and version.present:
