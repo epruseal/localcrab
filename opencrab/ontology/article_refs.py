@@ -375,8 +375,9 @@ def references(question: str) -> list[Reference]:
                 laws.append(replace(parent, end=end))
             continue
         # A name does not go over another number or a comma.
-        cut = max((match.end() for match, *_ in asked if match.end() <= start), default=0)
-        said = [*re.findall("[가-힣]+", re.split("[,.;:?!]", text[max(cut, start - _LONGEST_NAMES):start])[-1]), word]
+        cut = max(start - _LONGEST_NAMES, 0, *(match.end() for match, *_ in asked if match.end() <= start))
+        before = re.sub(r"^\w+", "", text[cut:start]) if cut else text[:start]  # "제3조와"
+        said = [*re.findall("[가-힣]+", re.split("[,.;:?!]", before)[-1]), word]
         if word in _UNDER_A_LAW:
             if parent and laws[-1] is parent and not text[parent.end:start].strip():
                 laws.pop()  # "온실관리법 시행령" is one name.
