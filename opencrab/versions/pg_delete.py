@@ -12,14 +12,15 @@ from opencrab.versions import pg_schema, pg_write
 
 
 def applies(graph: Any) -> bool:
-    """판본 표를 둘 수 있는 실제 PostgreSQL 그래프 저장소인가.
+    """판본 표를 둘 수 있는 실제 PostgreSQL 그래프 저장소나 같은 스키마의 문서 저장소인가.
 
     방언 이름만 같은 대역 저장소는 기존 경로를 그대로 탄다. 지금 쓸 수 있는지는 보지 않는다. 열 때 확인하지 못한
     저장소에는 판본이 있는지 알 수 없으므로 판본을 읽는 아래 함수들이 거부한다(#232).
     """
+    from opencrab.stores.pg_doc_store import PgDocStore
     from opencrab.stores.pg_graph_store import PGGraphStore
 
-    return isinstance(graph, PGGraphStore)
+    return isinstance(graph, (PGGraphStore, PgDocStore))
 
 
 def _connect(graph: Any) -> Any:

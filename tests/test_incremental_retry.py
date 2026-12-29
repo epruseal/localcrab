@@ -1,4 +1,4 @@
-"""삭제 상한으로 멈춘 증분 적재를 다시 돌려도 멈춘 적재가 저장한 행이 분모를 늘리지 않는다(#1435).
+"""마감 전이나 삭제 상한에서 멈춘 증분 적재의 새 행은 재실행의 분모를 늘리지 않는다(#1435, #1446).
 
 지어낸 자료만 쓴다. 저장 모드는 다섯 파일, 단일 SQLite, PostgreSQL이다.
 """
@@ -8,29 +8,37 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from opencrab.auth import principal_scope
+from opencrab.common.timefmt import utc_seconds
 from opencrab.pack import load
-from opencrab.pack.ownership import create_pack
-from tests._version_env import PACK
+from opencrab.pack.ownership import create_pack, get_pack
+from tests._version_env import PACK, batch, law_item
 from tests.test_prepared_load import SECOND, world  # noqa: F401
-from tests.test_single_incremental_load import _chunk, _node
+from tests.test_single_incremental_load import _chunk, _edge, _node
 
 
 def _live(loads, pack=PACK):
     return load.live_pack_state(pack, loads.dep.graph, loads.dep.docs, loads.dep.vec)
 
 
-def _round(loads, nodes, chunks=(), *, force=False, prepared=False, pack=PACK):
-    """노드 ``n<i>``와 청크 ``c<i>``로 적재 한 번을 끝까지 돌린다. 문자열은 노드 id 그대로다."""
+def _round(loads, nodes, chunks=(), *, force=False, prepared=False, pack=PACK, edges=False, append_only=False):
+    """노드 ``n<i>``와 청크 ``c<i>``를 적재한다. 문자열은 노드 id 그대로다."""
     dep = loads.dep
     item = load.LoadInput(pack, loads.file([_node(i if isinstance(i, str) else f"n{i}") for i in nodes]),
                           loads.file([_chunk(i) for i in chunks]))
     with principal_scope(dep.principal):
         with load.prepared_load([item], builder=dep.builder, lock=loads.lock) if prepared else loads.lock():
-            live = _live(loads, pack)
-            n = load.load_nodes_incremental(pack, item.nodes_file, dep.builder, {}, live["nodes"], dep.graph, dep.docs,
-                                            live["doc_node_spaces"], vec=dep.vec, sql=dep.sql)
-            c = load.load_chunks_incremental(pack, item.chunks_file, dep.vec, dep.docs, live["chunks"], sql=dep.sql)
-            return load.incremental_finalize(pack, dep.graph, dep.docs, dep.vec, live, n[5], c[5], set(), force,
+            live, ids, applied = _live(loads, pack), {}, set()
+            options = {"append_only": True} if append_only else {}
+            n = load.load_nodes_incremental(pack, item.nodes_file, dep.builder, ids, live["nodes"], dep.graph, dep.docs,
+                                            live["doc_node_spaces"], vec=dep.vec, sql=dep.sql, **options)
+            if edges:
+                path = loads.file([_edge("e", "n4", "n5")])
+                assert load.load_edges(pack, path, dep.builder, ids, applied) == (1, 0, 0)
+            c = load.load_chunks_incremental(pack, item.chunks_file, dep.vec, dep.docs, live["chunks"],
+                                             batch_size=4, sql=dep.sql, **options)
+            if append_only:
+                return
+            return load.incremental_finalize(pack, dep.graph, dep.docs, dep.vec, live, n[5], c[5], applied, force,
                                              len(nodes), len(chunks), sql=dep.sql)
 
 
@@ -48,7 +56,7 @@ def test_the_same_input_stops_again_and_deletes_nothing(world, prepared):  # noq
     before = loads.rows()
     assert len(before["nodes"]) == len(before["chunks"]) == 20
     for _ in range(2):
-        _stopped(loads, "노드 4/10.*청크 4/10.*앞서 멈춘 마감.*지금은 노드 20, 청크 20, doc 20",
+        _stopped(loads, "노드 4/10.*청크 4/10.*앞서 끊기거나 멈춘 적재.*지금은 노드 20, 청크 20, doc 20",
                  range(4, 20), range(4, 20), prepared=prepared)
         assert loads.rows() == before
     # 입력이 조금 달라져도 상한은 남는다.
@@ -184,7 +192,7 @@ def test_a_forced_deletion_whose_end_is_lost_leaves_the_stop(world, monkeypatch)
     with monkeypatch.context() as patch:
         patch.setattr(docs, "log_event", lose)
         assert _round(loads, range(4, 20), force=True)["node_del"] == 4
-    _stopped(loads, "노드 4/10.*앞서 멈춘 마감.*지금은 노드 16", range(8, 20))
+    _stopped(loads, "노드 4/10.*앞서 끊기거나 멈춘 적재.*지금은 노드 16", range(8, 20))
     assert _round(loads, range(8, 20), force=True)["node_del"] == 4
     assert _round(loads, range(11, 20))["node_del"] == 3
 
@@ -229,7 +237,185 @@ def test_a_stop_that_cannot_be_recorded_says_so(world, monkeypatch, caplog):  # 
         patch.setattr(docs, "log_event", lose)
         _stopped(loads, "노드 4/10.*기록하지 못했다.*자동 재실행을 멈춘다", range(4, 20))
     assert "reason=audit_write_failed" in caplog.text and "injected" not in caplog.text
-    with monkeypatch.context() as patch, pytest.raises(OSError, match="injected"):
+    _stopped(loads, "노드 4/10", range(4, 20))
+    dep, live = loads.dep, _live(loads)
+    with principal_scope(dep.principal), loads.lock(), monkeypatch.context() as patch:
         patch.setattr(docs, "_fetch_one", fail)
-        _round(loads, range(4, 20))
+        with pytest.raises(OSError, match="injected"):
+            load.incremental_finalize(PACK, dep.graph, docs, dep.vec, live, {f"n{i}" for i in range(4, 20)},
+                                      set(), set(), False, 16, 0, sql=dep.sql)
     assert len(_live(loads)["nodes"]) == 20
+
+
+@pytest.mark.parametrize("stop", ["node", "nodes", "edges", "chunk", "chunks"])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_retry_before_finalize(world, monkeypatch, stop, prepared):  # noqa: F811
+    """첫 묶음이나 단계 끝에서 끊어도 새 행이 분모에 들지 않는다."""
+    loads = world()
+    _round(loads, range(10), range(10))
+    incoming = [*range(10, 20), *range(4, 10)]
+    # 청크를 쓴 뒤에는 청크 축만 상한을 넘는다.
+    chunks_only = stop in ("chunk", "chunks")
+    nodes, chunks = (range(20), incoming) if chunks_only else (incoming, range(10))
+    read = load._iter_input
+
+    def interrupted(path, kind):
+        for number, row in enumerate(read(path, kind), 1):
+            yield row
+            if kind == stop and number == (1 if kind == "node" else 4):
+                raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(load, "_iter_input", interrupted)
+        if stop in ("nodes", "edges", "chunks"):
+            next_step = {"nodes": "load_edges", "edges": "load_chunks_incremental", "chunks": "incremental_finalize"}
+            patch.setattr(load, next_step[stop], _interrupt)
+        _round(loads, nodes, chunks, prepared=prepared, edges=True)
+    live = _live(loads)
+    assert len(live["nodes"]) == (11 if stop == "node" else 20)
+    assert len(live["chunks"]) == {"chunk": 14, "chunks": 20}.get(stop, 10)
+    assert bool(live["edges"]) == (stop not in ("node", "nodes"))
+    match = "노드 0/10.*청크 4/10" if chunks_only else "노드 4/10.*청크 0/10"
+    _stopped(loads, match, nodes, chunks, prepared=prepared, edges=True)
+    after = _live(loads)
+    for axis in ("nodes", "doc_node_spaces", "chunks", "vec_ids", "edges"):
+        assert set(live[axis]) <= set(after[axis])
+
+
+def test_retry_with_only_document_candidates(world, monkeypatch):  # noqa: F811
+    loads = world()
+    _round(loads, range(10))
+    with loads.raw() as dep:
+        for i in range(4):
+            dep.graph.delete_node("Document", f"n{i}")
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(load, "load_chunks_incremental", _interrupt)
+        _round(loads, range(4, 20))
+    _stopped(loads, "doc 삭제 후보 비율 초과 .*4/10", range(4, 20))
+    assert len(_live(loads)["doc_node_spaces"]) == 20
+
+
+def test_append_only_does_not_limit_a_later_finalize(world):  # noqa: F811
+    """더하기만 한 호출은 뒤의 첫 마감에 옛 분모를 남기지 않는다."""
+    loads = world()
+    for start in (0, 10):
+        _round(loads, range(start, start + 10), range(start, start + 10), append_only=True)
+    done = _round(loads, range(4, 20), range(4, 20))
+    assert done["node_del"] == done["chunk_del"] == 4
+
+
+def test_append_only_does_not_clear_an_interrupted_start(world, monkeypatch):  # noqa: F811
+    """더하기 전용 호출을 사이에 끼워도 끊긴 적재의 분모를 지킨다."""
+    loads = world()
+    _round(loads, range(10), range(10))
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(load, "incremental_finalize", _interrupt)
+        _round(loads, range(4, 20), range(4, 20))
+    _round(loads, [20], [20], append_only=True)
+    _stopped(loads, "노드 4/10.*청크 4/10", range(4, 21), range(4, 21))
+
+
+def test_retry_after_clock_reversal(world, monkeypatch):  # noqa: F811
+    """미래 시각의 마감 다음에 끊긴 시작을 읽는다. 다시 끊겨도 가장 작은 수를 지킨다."""
+    loads = world()
+    docs = loads.dep.docs
+    write = docs.log_event
+    with monkeypatch.context() as patch:
+        patch.setattr(docs, "log_event", lambda *args, **kwargs: write(
+            *args, **{**kwargs, "timestamp": datetime.now(UTC) + timedelta(hours=1)}))
+        _round(loads, range(10), range(10))
+    with monkeypatch.context() as patch:
+        patch.setattr(load, "incremental_finalize", _interrupt)
+        for end in (20, 21):
+            with pytest.raises(KeyboardInterrupt):
+                _round(loads, range(4, end), range(4, end))
+    _stopped(loads, "노드 4/10.*청크 4/10", range(4, 21), range(4, 21))
+    assert _round(loads, range(21), range(21))["node_del"] == 0
+    assert _round(loads, range(4, 21), range(4, 21))["node_del"] == 4
+
+
+@pytest.mark.parametrize("step", ["nodes", "chunks"])
+def test_missing_start_prevents_writes(world, monkeypatch, step):  # noqa: F811
+    """분모를 남기지 못한 단계는 새 행을 쓰지 않는다."""
+    loads = world()
+    docs = loads.dep.docs
+    write = docs.log_event
+
+    def lose(event, *args, **kwargs):
+        if event == "pack_load_start" and kwargs["details"]["step"] == step:
+            raise OSError("injected")
+        return write(event, *args, **kwargs)
+
+    monkeypatch.setattr(docs, "log_event", lose)
+    with pytest.raises(OSError, match="injected"):
+        _round(loads, range(2), range(2))
+    live = _live(loads)
+    assert not live[step]
+    assert live["vec_ids"] == set(live["nodes"])
+
+
+def test_rows_of_the_earlier_version(world):  # noqa: F811
+    """앞선 판이 남긴 멈춤은 듣는다. 분모가 없는 앞선 판의 시작은 그 멈춤을 가리지 않는다."""
+    loads = world()
+    dep = loads.dep
+    _round(loads, range(20), range(20))
+    dep.docs.log_event("pack_load_blocked", dep.user_id, {
+        "pack_id": PACK, "step": "finalize", "pack_created_at": utc_seconds(get_pack(dep.sql, PACK)["created_at"]),
+        "bases": {"nodes": 10, "docs": 10, "chunks": 10}})
+    dep.docs.log_event("pack_load_start", dep.user_id, {"pack_id": PACK, "step": "nodes", "load_id": "x"})
+    _stopped(loads, "노드 4/10.*청크 4/10", range(4, 20), range(4, 20))
+
+
+def test_a_first_load_that_broke_off_does_not_limit_the_corrected_input(world, monkeypatch):  # noqa: F811
+    """빈 팩에는 지킬 행이 없었다. 고친 입력은 지금 수로 센 상한만 지킨다. 멈춤을 기록하지 못해도 그 수가 남는다."""
+    loads = world()
+    docs = loads.dep.docs
+    write = docs.log_event
+
+    def lose(event, *args, **kwargs):
+        if event == "pack_load_blocked":
+            raise OSError("injected")
+        return write(event, *args, **kwargs)
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(load, "incremental_finalize", _interrupt)
+        _round(loads, range(20), range(20))
+    with monkeypatch.context() as patch:
+        patch.setattr(docs, "log_event", lose)
+        for _ in range(2):
+            _stopped(loads, "노드 7/20.*청크 7/20", range(7, 40), range(7, 40))
+    done = _round(loads, range(6, 40), range(6, 40))
+    assert done["node_del"] == done["chunk_del"] == 6
+
+
+def test_an_empty_axis_of_a_stop_stays_empty(world):  # noqa: F811
+    """멈춘 마감이 남긴 0은 그대로다. 그 적재가 더한 원문은 다음 분모에 들지 않는다."""
+    loads = world()
+    _round(loads, range(10))
+    _stopped(loads, "노드 4/10", range(4, 20), range(10))
+    _stopped(loads, "청크 1/0", range(20), range(9))
+    assert len(_live(loads)["chunks"]) == 10
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_version_targets_stay_out_of_the_counts(world, monkeypatch, known):  # noqa: F811
+    """판본의 논리 대상과 id가 같은 노드, 문서, 원문은 끊긴 적재가 남긴 수에 들지 않는다. 끊긴 뒤 새 노드가 대상이 되어도 그 수는 같다."""
+    loads = world()
+    if loads.dep.mode == "five":
+        pytest.skip("다섯 파일에는 판본이 없다")
+    target = "c9" if known else "c19"
+    _round(loads, [*range(9), "c9"], range(10))
+    if known:
+        loads.dep.env.record(batch(law_item(target)))
+    nodes = [*range(3, 9), "c9", *range(10, 19), "c19"]
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(load, "incremental_finalize", _interrupt)
+        _round(loads, nodes, range(3, 20))
+    if known:
+        _stopped(loads, "노드 3/9.*청크 3/9", nodes, range(3, 20))
+        blocked, = loads.dep.docs.get_audit_log(event_type="pack_load_blocked")
+        assert blocked["details"]["bases"] == {"nodes": 9, "docs": 9, "chunks": 9}
+    else:
+        loads.dep.env.record(batch(law_item(target)))
+        done = _round(loads, nodes, range(3, 20))
+        assert done["node_del"] == done["chunk_del"] == 3

@@ -3459,7 +3459,7 @@ class TestVecMetaUpdatePackScope:
         principal = Principal(user_id=_LIVE_TEST_USER, is_local=True, disabled=False)
         with principal_scope(principal):
             stats = pack_load.load_chunks_incremental(
-                "pack-b", chunks_file, vec, _NullDocs(), live_chunks, sql=pack_sql)
+                "pack-b", chunks_file, vec, _NullDocs(), live_chunks, sql=pack_sql, append_only=True)
         c_new, c_txt, c_meta, c_same, err, _bypack, _vu = stats
 
         assert err == 1, f"교차 팩 청크가 실패로 세어지지 않았다 (err={err})"
@@ -3520,7 +3520,7 @@ class TestVecMetaUpdatePackScope:
         principal = Principal(user_id=_LIVE_TEST_USER, is_local=True, disabled=False)
         with principal_scope(principal):
             stats = pack_load.load_chunks_incremental(
-                "pack-b", chunks_file, vec, _NullDocs(), live_chunks, sql=pack_sql)
+                "pack-b", chunks_file, vec, _NullDocs(), live_chunks, sql=pack_sql, append_only=True)
         c_new, c_txt, c_meta, c_same, err, _bypack, _vu = stats
 
         assert err == 1, f"교차 팩 청크가 실패로 세어지지 않았다 (err={err})"
@@ -4752,7 +4752,7 @@ class TestSlotOwnershipThroughTheRealStores:
         principal = Principal(user_id=_LIVE_TEST_USER, is_local=True, disabled=False)
         with principal_scope(principal):
             stats = pack_load.load_chunks_incremental(
-                "pack-b", chunks_file, real_vec, _NullDocs(), {}, sql=pack_sql)
+                "pack-b", chunks_file, real_vec, _NullDocs(), {}, sql=pack_sql, append_only=True)
         c_new, c_txt, c_meta, c_same, err, _bypack, _vu = stats
 
         assert err == 1, f"교차 팩 청크가 실패로 세어지지 않았다 (err={err})"
@@ -4768,7 +4768,7 @@ class TestSlotOwnershipThroughTheRealStores:
         principal = Principal(user_id=_LIVE_TEST_USER, is_local=True, disabled=False)
         with principal_scope(principal):
             stats = pack_load.load_chunks_incremental(
-                "pack-b", chunks_file, real_vec, _NullDocs(), {}, sql=pack_sql)
+                "pack-b", chunks_file, real_vec, _NullDocs(), {}, sql=pack_sql, append_only=True)
         c_new, _c_txt, _c_meta, _c_same, err, _bypack, _vu = stats
 
         assert err == 0, f"정상 적재가 실패했다 (err={err})"

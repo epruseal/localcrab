@@ -1,7 +1,7 @@
 """적재는 행마다가 아니라 호출마다 감사 행을 남기고, 감사 행의 키는 시각 순서다 (#1197).
 
 - 적재 함수의 호출 하나는 시작과 끝을 한 줄씩 남긴다. 수는 팩의 크기와 무관하다.
-- 끊긴 호출은 시작한 줄만 남는다. 감사 행을 쓰지 못해도 적재의 답은 같다.
+- 끊긴 호출은 시작한 줄만 남는다. 삭제 상한의 분모 외에는 기록이 실패해도 적재의 답은 같다.
 - 도구와 REST가 쓰는 길은 지금처럼 행마다 남긴다.
 
 합성 자료만 쓴다. 저장 모드는 다섯 파일, 단일 SQLite, PostgreSQL이다.
@@ -305,10 +305,14 @@ def _answers(load, folder):  # noqa: F811
     return out
 
 
-def test_a_load_does_not_fail_when_the_audit_does(load, monkeypatch, caplog, tmp_path):  # noqa: F811
+def test_only_the_delete_bases_are_required(load, monkeypatch, caplog, tmp_path):  # noqa: F811
     env, before = load.env, _audit(load.env)
+    live = load.live()
+    write = env.docs.log_event
 
-    def fail(*_args, **_kwargs):
+    def fail(event, *args, **kwargs):
+        if event == "pack_load_start" and "bases" in kwargs["details"]:
+            return write(event, *args, **kwargs)
         raise OSError("sentinel-in-the-error-text")
 
     with monkeypatch.context() as patch:
@@ -318,9 +322,15 @@ def test_a_load_does_not_fail_when_the_audit_does(load, monkeypatch, caplog, tmp
     stored, linked, texts, final = lost[3]
     assert (tuple(stored[:5]), linked, texts[:5]) == ((1, 0, 2, 0, 0), (1, 0, 0), (1, 0, 0, 1, 0))
     assert (final["delete_failed"], final["edge_del"] >= 1) == (0, True)
-    assert _audit(env) == before
+    rows = _audit(env)[len(before):]
+    assert [(event, row["step"]) for event, row in rows] == [
+        ("pack_load_start", "nodes"), ("pack_load_start", "chunks")]
+    nodes = {"nodes": len(live["nodes"]) + 2, "docs": len(live["doc_node_spaces"]) + 2}
+    chunks = {"chunks": len(live["chunks"]) + 1}
+    assert rows[0][1]["bases"] == nodes
+    assert rows[1][1]["bases"] == {**nodes, **chunks}
     warned = [record.getMessage() for record in caplog.records if "reason=audit_write_failed" in record.getMessage()]
-    assert len(warned) == 14 and all("error=OSError" in text for text in warned)
+    assert len(warned) == 12 and all("error=OSError" in text for text in warned)
     assert "sentinel-in-the-error-text" not in caplog.text
 
 
