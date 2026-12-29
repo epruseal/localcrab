@@ -194,11 +194,11 @@ def test_the_words_around_the_number_choose_the_law(dep, tmp_path):  # noqa: F81
         assert search.call_count == 2 and [*got][1] in {*laws, "leave"}
 
 
-def test_a_number_alone_is_asked_once(dep, tmp_path):  # noqa: F811
+def test_a_number_alone_is_asked_once_in_each_form(dep, tmp_path):  # noqa: F811
     _fill(dep, tmp_path, GUIDES)
     with patch.object(dep.hybrid, "_fts_search", wraps=dep.hybrid._fts_search) as search:
         dep.hybrid.query("제99조", pack_ids=[PACK], limit=4)
-    assert search.call_count == 2
+    assert [call.args[0] for call in search.call_args_list] == ["제99조", "제99조", "\x1f제 99 조"]
 
 
 def test_a_number_is_found_when_many_texts_of_the_topic_cite_it(dep, tmp_path):  # noqa: F811

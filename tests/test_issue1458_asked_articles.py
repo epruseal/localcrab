@@ -420,7 +420,7 @@ def test_one_question_looks_for_ten_articles_at_most(dep, tmp_path):  # noqa: F8
     _fill(dep, tmp_path, GUIDES)
     with patch.object(dep.hybrid, "_fts_search", wraps=dep.hybrid._fts_search) as search:
         _got, warnings = _query(dep, " ".join(f"제{n}조" for n in range(71, 83)), limit=50)
-    assert search.call_count == 1 + 2 * 10  # 둘레의 낱말과 함께 한 번, 번호만으로 한 번
+    assert search.call_count == 1 + 3 * 10  # 둘레의 낱말과 함께 한 번, 번호만으로 한 번, 띄어 쓴 번호로 한 번(#1475)
     assert warnings[1] == "question: the search did not look for 제81조, 제82조; use a larger limit or ask for fewer articles at a time"
 
 
