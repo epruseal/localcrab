@@ -154,13 +154,41 @@ def test_a_row_that_nobody_proved_gets_nothing_of_the_node(env):  # noqa: F811
 
 
 @pytest.mark.parametrize("address", [False, True])
-def test_only_the_dates_of_a_claim_come_with_its_source(env, address):  # noqa: F811
-    """행이 주소를 적었으면 노드의 상태는 전처럼 나오지 않는다(#1090)."""
+def test_only_the_dates_and_the_status_of_a_claim_come_with_its_source(env, address):  # noqa: F811
+    """행이 주소를 적었어도 상태는 주장의 것이다(#1463)."""
     _node(env, "c", {"statement": "x", "confidence": 0.5, "status": "validated", **TOLD}, "claim", "Claim")
     _row(env, "src", "zz-near 신고 기한", node_id="c", **({"source_url": "https://example.org/a"} if address else {}))
     env.monkeypatch.setattr(env.vec, "query", _only(env.vec, "src"))
     got = _result(_ask(env, use_bm25=False), "c")["metadata"]
-    assert TOLD.items() <= got.items() and ("status" in got) == (not address)
+    assert TOLD.items() <= got.items() and got["status"] == "validated" and "confidence" not in got
+
+
+def test_the_status_beside_an_address_is_of_the_same_pack_and_space_and_costs_no_read(env):  # noqa: F811
+    for key in ("c", "foreign", "same"):
+        _node(env, key, {"statement": "x", "status": "rejected"}, "claim", "Claim")
+    with shared_write_unit(env.sql):  # 노드의 벡터를 지워야 다른 팩의 원문이 같은 id를 쓸 수 있다.
+        env.shared.validate_pack_writes({PACK: env.shared.pack_incarnation(PACK)})
+        env.shared._uow.requested_pack = PACK
+        env.vec.delete(["same"], PACK)
+    _evidence(env, "note", {"title": "기록", "status": "other"})
+    rows = {"src-c": PACK, "src-foreign": OTHER, "src-note": PACK, "src-absent": PACK}
+    for source_id, pack in rows.items():
+        _row(env, source_id, f"zz-near 신고 기한 {source_id}", pack, source_id[4:], status="row", source_url="https://example.org/a")
+    _row(env, "same", "zz-near 신고 기한 same", OTHER, status="row", source_url="https://example.org/a")
+    env.monkeypatch.setattr(env.vec, "query", _only(env.vec, *rows, "same"))
+    read: list[str] = []
+    one, many = env.graph.get_node_by_id_scoped, env.graph.read_nodes_scoped
+    env.monkeypatch.setattr(env.graph, "get_node_by_id_scoped", lambda key, *a, **kw: read.append(key) or one(key, *a, **kw))
+    env.monkeypatch.setattr(env.graph, "read_nodes_scoped", lambda keys, *a, **kw: read.extend(keys) or many(keys, *a, **kw))
+
+    def status(key: str, **args: Any) -> Any:
+        answer = env.query("zz-near 신고 기한", pack_ids=[PACK, OTHER], use_bm25=False, use_fts=False, use_rerank=False,
+                           include_canonical_ids=False, **args)
+        return _result(answer, key)["metadata"]["status"]
+
+    assert status("c") == "rejected" and read.count("c") == 1
+    assert [status(key) for key in ("src-foreign", "same", "note", "absent")] == ["row"] * 4
+    assert status("c", spaces=["evidence"]) == "row"
 
 
 @pytest.mark.parametrize("failing", [False, True])

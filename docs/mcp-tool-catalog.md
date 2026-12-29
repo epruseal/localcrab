@@ -374,8 +374,9 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
 - 팩 적재, 포크, 이동은 이 규칙을 보지 않는다. 파일이나 원본의 상태가 그대로 들어간다. **파일로 다시 적재하면 파일의
   상태가 이긴다.** 바꾼 상태를 남기려면 파일에도 적는다. 증분 적재가 그렇다. 지우지 않은 팩 위의 전량 적재는 앞처럼
   내용이 다른 노드를 신원 충돌로 거부한다.
-- `ontology_query`의 결과는 `candidate`가 아닌 주장의 `metadata.status`에 상태를 싣는다. 순위는 바뀌지 않는다. 주장의
-  노드가 아니라 원문만 맞은 결과에는 없다. 그때는 `ontology_get_node`로 본다.
+- `ontology_query`의 결과는 `candidate`가 아닌 주장의 `metadata.status`에 상태를 싣는다. 순위는 바뀌지 않는다. 원문만
+  맞았어도, 재정렬을 껐어도 같고, 원문이 적은 `status`보다 주장의 상태가 앞선다(#1463). 주장이 다른 팩이나 묻지 않은 공간에
+  있거나 노드를 읽지 못했으면 원문의 `status`가 그대로 남는다. 그때는 `ontology_get_node`로 본다.
 - 근거 없는 `promoted`는 적재 전 검사와 `packs audit`(`claim_promoted_without_evidence`)이 센다.
 
 ## 인과 관계의 방법과 근거 (#1091)
