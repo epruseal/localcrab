@@ -154,6 +154,20 @@ def test_the_order_does_not_depend_on_a_clock_that_went_back(world, monkeypatch,
     assert _round(loads, range(8, 20))["node_del"] == 4
 
 
+def test_a_round_without_deletions_ends_a_stop_of_a_later_time(world, monkeypatch):  # noqa: F811
+    """지울 후보가 없는 마감도 시계가 뒤로 간 뒤에 앞선 멈춤을 끝낸다."""
+    loads = world()
+    docs = loads.dep.docs
+    write = docs.log_event
+    _round(loads, range(10))
+    with monkeypatch.context() as patch:
+        patch.setattr(docs, "log_event", lambda *args, **kwargs: write(
+            *args, **{**kwargs, "timestamp": datetime.now(UTC) + timedelta(hours=1)}))
+        _stopped(loads, "노드 4/10", range(4, 20))
+    assert _round(loads, range(20))["node_del"] == 0
+    assert _round(loads, range(4, 20))["node_del"] == 4
+
+
 def test_a_forced_deletion_whose_end_is_lost_leaves_the_stop(world, monkeypatch):  # noqa: F811
     """끝 기록이 없으면 다음 적재는 옛 분모로 세어 멈춘다. 지우지 않는 쪽이다. 다시 강제하면 풀린다."""
     loads = world()

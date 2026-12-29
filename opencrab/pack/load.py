@@ -6263,12 +6263,9 @@ def incremental_finalize(
     # 행은 재확인됐는가"다. doc_node_spaces 는 이미 앵커를 뺀 채로 온다(F4-b).
     doc_del_candidates = set(doc_node_spaces) - bypack_node_ids
 
-    now = bases = {"nodes": len(live_nodes), "chunks": len(live_chunks), "docs": len(doc_node_spaces)}
+    now = {"nodes": len(live_nodes), "chunks": len(live_chunks), "docs": len(doc_node_spaces)}
     pack_created_at = utc_seconds(pack_row["created_at"])
-    last_finalize = None
-    no_nodes, no_chunks = bool(live_nodes and not pin_node_input), bool(live_chunks and not pin_chunk_input)
-    if no_nodes or no_chunks or node_del_candidates or chunk_del_candidates or doc_del_candidates:
-        bases, last_finalize = _delete_bases(docs, pack_name, pack_created_at, now)
+    bases, last_finalize = _delete_bases(docs, pack_name, pack_created_at, now)
 
     def stop(reason: str) -> NoReturn:
         """이번 적재가 저장한 행은 남는다. 다음 마감이 그 행을 분모에 넣지 않게 지금 분모를 남기고 멈춘다."""
@@ -6282,12 +6279,12 @@ def incremental_finalize(
         sys.exit(f"ERROR: [{pack_name}] {reason}")
 
     # ── 안전핀 0: by-pack 파일 누락 의심 (0-항목인데 라이브엔 데이터 존재) ──
-    if no_nodes:
+    if not pin_node_input and live_nodes:
         stop(
             f"by-pack 노드 0건 · 라이브 {len(live_nodes)}건 —"
             " by-pack 파일 누락 의심 — 삭제 폭주 방지 중단"
         )
-    if no_chunks:
+    if not pin_chunk_input and live_chunks:
         stop(
             f"by-pack 청크 0건 · 라이브 {len(live_chunks)}건 —"
             " by-pack 파일 누락 의심 — 삭제 폭주 방지 중단"
