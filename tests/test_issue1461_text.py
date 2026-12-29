@@ -1,6 +1,7 @@
 """자동 id에 저장한 원문을 고친 뒤 처음 요청이 다시 와도 고친 글을 지킨다."""
 
-from contextlib import ExitStack, contextmanager
+import sqlite3
+from contextlib import ExitStack, closing, contextmanager
 from itertools import islice
 from unittest.mock import patch
 
@@ -113,6 +114,23 @@ def test_an_unchanged_text_keeps_its_id(dep, args, as_node):  # noqa: F811
     assert [row["node_type"] for row in dep.graph.export_nodes_scoped([PACK], 9)].count("TextUnit") == 1
 
 
+def test_the_ids_of_stored_texts_do_not_change():
+    """이미 저장된 글을 다시 보냈을 때 찾아야 하는 id다. 꼴이 바뀌면 모든 글이 한 벌씩 더 생긴다."""
+    assert pack._text_source_id("reed", None, "점검 기록") == "reed:doc:5e099a601a5b"
+    assert pack._text_source_id("reed", "등대", "점검 기록") == "reed:doc:dc3586c78c13"
+    assert list(islice(pack._framed_text_ids("reed", None, "점검 기록"), 2)) == ["reed:doc:d6d2af7a3cb9", "reed:doc:527042d949f9"]
+
+
+def test_without_a_document_store(dep, monkeypatch):  # noqa: F811
+    if dep.mode != "five":
+        pytest.skip("문서 저장소만 없을 수 있는 배치가 아니다.")
+    key, other, _ = slots(FIRST[0])
+    monkeypatch.setattr(type(dep.docs), "available", False)
+    monkeypatch.setattr(dep.docs, "get_source", None)
+    send(dep, source_id=key, text="고친 글")
+    assert send(dep, **FIRST[0])["evidence_node"] == other and stored(dep, key)["text"] == "고친 글"
+
+
 @first
 def test_a_corrected_copy_also_survives(dep, args):  # noqa: F811
     """옮긴 글도 돌려받은 id로 고칠 수 있다."""
@@ -140,17 +158,17 @@ def test_a_text_in_only_one_store_also_stays(dep, state):  # noqa: F811
     assert answer["evidence_node"] == other and len(answer["warnings"]) == 1
 
 
-@pytest.mark.parametrize("newer", ["row", "node"])
-def test_a_title_corrected_in_only_one_store_stays(dep, newer):  # noqa: F811
-    """다섯 파일에서는 고친 제목이 두 저장소 가운데 하나에만 닿을 수 있다."""
+@pytest.mark.parametrize(("node", "row", "warned"), [("고친 제목", "처음 제목", 1), ("처음 제목", "고친 제목", 0)])
+def test_the_title_of_the_node_is_the_newest_one(dep, node, row, warned):  # noqa: F811
+    """제목을 고치거나 되돌리던 쓰기가 노드에만 닿고 끝난 상태다. 노드를 먼저 쓰므로 노드의 제목이 새것이다."""
+    if dep.mode == "single":
+        pytest.skip("단일 파일은 한 번에 쓰므로 생기지 않는 상태다.")
     key = slots(FIRST[1])[0]
-    send(dep, source_id=key, text="처음 글", title="고친 제목" if newer == "node" else "처음 제목")
-    with store_write(dep):
-        row = dep.docs.get_source(key)
-        title = "고친 제목" if newer == "row" else "처음 제목"
-        dep.docs.upsert_source(key, "처음 글", {**row["metadata"], "title": title})
-    assert len(send(dep, **FIRST[1])["warnings"]) == 1
-    assert sources(dep) == {key: ("고친 제목", "처음 글")} and stored(dep, key)["title"] == "고친 제목"
+    send(dep, source_id=key, title=row, text="처음 글")
+    with patch.object(dep.docs, "upsert_source", side_effect=RuntimeError("비밀")):
+        assert ingest(dep, source_id=key, title=node, text="처음 글", text_as_node=False)["status"] == "partial"
+    assert len(send(dep, **FIRST[1]).get("warnings", [])) == warned
+    assert sources(dep) == {key: (node, "처음 글")} and stored(dep, key)["title"] == node
 
 
 def test_a_named_source_is_still_corrected(dep):  # noqa: F811
@@ -179,6 +197,35 @@ def test_an_id_that_a_text_cannot_take_is_still_refused(dep, held):  # noqa: F81
     answer = ingest(dep, text_as_node=False, **FIRST[0])
     final(answer, "node_identity_conflict" if held == "own-topic" else "foreign_pack_identity")
     assert "warnings" not in answer and not sources(dep)
+
+
+@pytest.mark.parametrize("state", ["foreign", "topic", "damaged"])
+def test_a_half_stored_node_is_still_refused(dep, state):  # noqa: F811
+    """노드가 그래프에만 있거나 다른 글의 행이 함께 있어도, 다음 id로 넘어가지 않고 전처럼 거부한다."""
+    if dep.mode == "single" and state != "topic":
+        pytest.skip("단일 파일에서는 생기지 않는 상태다.")
+    if dep.mode == "pg" and state == "damaged":
+        pytest.skip("SQLite 파일을 직접 고쳐 만드는 상태다.")
+    key = slots(FIRST[0])[0]
+    if state == "foreign":
+        _foreign(dep, text_node(key, "남의 글"))
+        dep.docs.delete_node_doc("evidence", key)
+        dep.vec.delete(ids=[key])
+    elif state == "topic":
+        ingest(dep, nodes=[topic(key)])
+        with store_write(dep):
+            dep.docs.upsert_source(key, "행의 글", {"pack_id": PACK})
+    else:
+        send(dep, source_id=key, text="고친 글")
+        with closing(sqlite3.connect(dep.folder / "graph.db")) as other, other:
+            assert other.execute("UPDATE graph_nodes SET properties = '[1]' WHERE node_id = ?", (key,)).rowcount == 1
+    before = sources(dep)
+    answer = ingest(dep, text_as_node=False, **FIRST[0])
+    if state == "damaged":
+        assert (answer["status"], answer["retryable"]) == ("partial", True)
+    else:
+        final(answer, "node_identity_conflict" if state == "topic" else "foreign_pack_identity")
+    assert "warnings" not in answer and sources(dep) == before
 
 
 @first
@@ -221,6 +268,12 @@ def test_a_refused_node_of_the_request_keeps_the_next_id(dep):  # noqa: F811
     answer = ingest(dep, nodes=[{**text_node(other, "노드"), "node_type": "NoSuchType"}], text_as_node=False, **FIRST[0])
     assert answer["evidence_node"] == last and not stored(dep, other)
     assert send(dep, nodes=[text_node(other, "노드")], **FIRST[0])["evidence_node"] == last
+
+
+def test_a_refused_node_at_a_stored_text_does_not_move_it(dep):  # noqa: F811
+    key = send(dep, **FIRST[0])["evidence_node"]
+    answer = ingest(dep, nodes=[{**text_node(key, "노드"), "node_type": "NoSuchType"}], text_as_node=False, **FIRST[0])
+    assert answer["evidence_node"] == key and "warnings" not in answer and len(sources(dep)) == 1
 
 
 def test_a_failed_write_tells_only_what_is_stored(dep):  # noqa: F811

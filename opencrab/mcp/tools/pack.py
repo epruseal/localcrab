@@ -2195,31 +2195,40 @@ def _auto_source_slot(
     Returns the id, the stored title to keep when only the title differs, and the reason why
     the write must not run.
     """
+    skipped = set(taken) - {source_id}
     for key in chain((source_id,), _framed_text_ids(pack_id, title, text)):
-        if key != source_id and key in taken:
+        if key in skipped:
             continue
+        skipped.add(key)
         reason = _source_probe_conflict(ctx, key, pack_id)
         if reason:
             return key, None, reason
         try:
-            held = _source_texts(ctx, key)
+            held = _source_texts(ctx, pack_id, key)
         except Exception as exc:  # noqa: BLE001 -- the text at the id can be another one
             logger.warning("stored text not read error_type=%s", type(exc).__name__)
             return key, None, CONFLICT_UNVERIFIABLE
+        if held is None:
+            return key, None, None
         if all(stored == text for stored, _title in held):
-            # A correction can have reached only one of the stores. The title that differs is the corrected one.
-            return key, next((stored or "" for _text, stored in held if (stored or "") != (title or "")), None), None
+            # A write that failed can have reached only the node, so the title of the node is the newest one.
+            stored_title = (held[0][1] if held else title) or ""
+            return key, None if stored_title == (title or "") else stored_title, None
     raise AssertionError("the ids do not end")
 
 
-def _source_texts(ctx: dict[str, Any], source_id: str) -> list[tuple[Any, Any]]:
-    """The text and the title that ``write_source`` would replace: of its TextUnit, written first, and of the source row."""
-    docs = ctx["docs"]
-    # The write refuses a node of another type.
-    held = [
-        (row.get("text"), row.get("title"))
-        for row in ctx["graph"].get_nodes_by_id(source_id) if row.get("node_type") == "TextUnit"
-    ]
+def _source_texts(ctx: dict[str, Any], pack_id: str, source_id: str) -> list[tuple[Any, Any]] | None:
+    """The text and the title that ``write_source`` would replace: of its TextUnit, written first, and of the source row.
+
+    ``None``: the id has a node that ``write_source`` does not replace. It refuses the text and gives the reason.
+    """
+    docs, rows = ctx["docs"], ctx["graph"].get_nodes_by_id(source_id)
+    if any(
+        row.get("node_type") != "TextUnit" or row.get("pack_id") not in (None, pack_id) or row.get("property_decode_error")
+        for row in rows
+    ):
+        return None
+    held = [(row.get("text"), row.get("title")) for row in rows]
     if getattr(docs, "available", False) and (row := docs.get_source(source_id)):
         held.append((row["text"], row["metadata"].get("title")))
     return held
