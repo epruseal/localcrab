@@ -327,6 +327,31 @@ def sure_names(text: str) -> set[str]:
             and not is_measure(word)} | split_names(text)
 
 
+def name_finder(question: str) -> Callable[[str, str], bool] | None:
+    """A check if a text or a node id has a sure name of ``question`` (#1424). None if the question has no such name.
+
+    "AB125" is in "AB125는" and not in "AB1250". A code is also found in its other forms (#1332).
+    In an id "_" is a space, because it joins words there: "scooter_ab125_2010".
+    """
+    names = sure_names(question)
+    if not names:
+        return None
+    forms = [code for code in codes(question) if code.sure or not names.isdisjoint(_WORD_RE.findall(code.asked.lower()))]
+
+    def either(words: Iterable[str]) -> re.Pattern[str]:
+        return re.compile(rf"(?<![a-z0-9_])(?:{'|'.join(map(re.escape, words))})(?![a-z0-9_])")
+
+    in_text, in_id = either(names), either(name.replace("_", " ") for name in names)
+
+    def has_name(text: str, node_id: str) -> bool:
+        words = node_id.replace("_", " ")
+        return in_text.search(text.lower()) is not None or in_id.search(words.lower()) is not None or any(
+            all(number in where for number in code.digits) and any(code.mentions(where))  # The numbers first: most texts lack them.
+            for code in forms for where in (text, words))
+
+    return has_name
+
+
 WordCounts = tuple[int, Mapping[str, int]]
 
 

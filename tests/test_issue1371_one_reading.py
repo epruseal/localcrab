@@ -240,8 +240,8 @@ def _between_the_searches(e, write, cut):
     """첫 순위와 앞세운 팩의 검색 사이에 쓴다. ``cut``이면 첫 순위의 상한 밖으로 밀린 때처럼 그 결과를 첫 순위에서 뺀다."""
     real, waiting = query_mod._vote, [write]
 
-    def vote(items):
-        chosen = real(items)
+    def vote(items, question):
+        chosen = real(items, question)
         if waiting:
             waiting.pop()()
             if cut:

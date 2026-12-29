@@ -1593,7 +1593,7 @@ def query(
         click.echo(cli_warning_text(warning), err=True)
     for sp in selected_packs:
         click.echo(
-            f"info: auto-pack prefers '{sp['pack_id']}' (share of the first results={sp['score']:.2f})",
+            f"info: auto-pack prefers '{sp['pack_id']}' (share of the votes={sp['score']:.2f})",
             err=True,
         )
 

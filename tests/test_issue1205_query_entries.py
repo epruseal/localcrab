@@ -137,3 +137,31 @@ def test_the_preferred_pack_is_in_the_read_scope(env):
     assert got["pack_filter"]["preferred_pack"] == PACK
     assert _ids(got) and {node_id[0] for node_id in _ids(got)} == {"x"}
     assert OTHER not in json.dumps(got, ensure_ascii=False)
+
+
+def test_the_results_with_the_name_of_the_question_choose_the_pack(env):
+    """#1424: 앞의 열 가운데 많은 것은 OTHER의 것이지만 질문의 이름은 PACK의 글에만 있다."""
+    env.seed_source("src:named", "Alba AB125 제원", node_id="named")
+    question = f"AB125 {ASKED}"
+    responses = [_mcp(env, question, limit=8), _rest(env, question, limit=8)]
+    cli = env.cli(question, "--auto-pack", "--limit", "8", pack=None)
+    responses.append(json.loads(cli.stdout))
+    assert _ids(responses[0]) == _ids(responses[1]) == _ids(responses[2])
+    for response in responses:
+        assert response["selected_packs"] == [{"pack_id": PACK, "score": 1.0}]
+        assert response["pack_filter"]["preferred_pack"] == PACK
+    assert f"info: auto-pack prefers '{PACK}' (share of the votes=1.00)" in cli.stderr
+
+
+def test_a_name_in_a_pack_that_the_caller_cannot_read_changes_nothing(env):
+    from opencrab.auth import Principal, create_user
+    from opencrab.pack.ownership import set_visibility
+
+    set_visibility(env.sql, env.principal, PACK, "public-read")
+    reader = Principal(user_id=create_user(env.sql, "reader"), is_local=False, disabled=False)
+    question = f"AB125 {ASKED}"
+    before = _mcp(env, question, principal=reader, limit=8)
+    env.seed_source("src:hidden", "Alba AB125 제원", pack=OTHER, node_id="hidden")
+    got = _mcp(env, question, principal=reader, limit=8)
+    assert got["selected_packs"] == before["selected_packs"] and _ids(got) == _ids(before)
+    assert got["pack_filter"]["preferred_pack"] == PACK and OTHER not in json.dumps(got, ensure_ascii=False)

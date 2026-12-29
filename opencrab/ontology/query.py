@@ -62,6 +62,7 @@ from opencrab.ontology.text_cues import (
     WordCounts,
     WordHits,
     join_jamo,
+    name_finder,
     query_terms,
     tokenize,
 )
@@ -991,17 +992,24 @@ def _fold_session_texts(items: list[dict[str, Any]], texts: dict[str, str]) -> l
 
 
 @observed("vote")
-def _vote(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _vote(items: list[dict[str, Any]], question: str = "") -> dict[str, Any] | None:
     """The pack that the first results point to, or None without results (#1205).
 
     Each of the first ``_VOTERS`` results gives ``1 / (60 + rank)`` to its pack, and to the
-    packs of the results folded into it. The pack with the highest sum wins, and the first
-    one of equal sums. ``score`` is its share of all the votes. No pack is searched for this,
-    so the choice costs nothing and a question that has results always has a pack.
+    packs of the results folded into it. If one or more of them have a sure name of ``question``
+    in their text or node id, only those vote (#1424). The pack with the highest sum wins, and
+    the first one of equal sums. ``score`` is its share of the votes. No pack is searched for
+    this, so the choice costs little and a question that has results always has a pack.
     """
+    voters = list(enumerate(map(_held, items[:_VOTERS]), 1))
+    if (names := name_finder(question)) is not None:
+        voters = [
+            (rank, held) for rank, held in voters
+            if any(names(each.get("text") or "", each.get("node_id") or "") for each in held)
+        ] or voters
     votes: dict[str, float] = {}
-    for rank, item in enumerate(items[:_VOTERS], 1):
-        for pack_id in dict.fromkeys(p for each in _held(item) if (p := scope_pack_id(each))):
+    for rank, held in voters:
+        for pack_id in dict.fromkeys(p for each in held if (p := scope_pack_id(each))):
             votes[pack_id] = votes.get(pack_id, 0.0) + 1 / (_RRF_K + rank)
     if not votes:
         return None
@@ -1951,7 +1959,7 @@ class HybridQuery:
             if pack_ids:  # The word legs run while the server answers (#1254).
                 _prepared_embeddings.start(self._vector, question)
             found = wide = search(pack_ids)
-            chosen = _vote(found.items) if prefer_pack else None
+            chosen = _vote(found.items, question) if prefer_pack else None
             if joins:
                 own, failed = _Found([], []), []
                 if chosen is not None:

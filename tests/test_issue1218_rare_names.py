@@ -117,7 +117,7 @@ def test_a_top_hit_without_a_rare_name_changes_nothing(leg):
 def test_a_common_top_hit_takes_no_place_before_the_mix(monkeypatch, leg, chosen):
     """고른 팩의 두 목록에 모두 있는 흔한 상위다. 자리를 받으면 열째 답이 밀려난다(#1238)."""
     if not chosen:
-        monkeypatch.setattr("opencrab.ontology.query._vote", lambda items: None)
+        monkeypatch.setattr("opencrab.ontology.query._vote", lambda items, question: None)
     common, rare = (_legs("a", **{leg: [("gold", marked)]}) for marked in (False, True))
     got = _ask(common)
     assert bool(got.selected_packs) is chosen
@@ -134,7 +134,7 @@ def test_a_rare_top_hit_stays_without_a_second_ranking(monkeypatch, limit, cause
     """첫 검색은 10칸으로 지킨다. 그 답만 남아도 실제 ``limit`` 안에서 다시 지킨다(#1238)."""
     hq = _legs(bm25=[("gold", True)])
     if cause == "no pack":
-        monkeypatch.setattr("opencrab.ontology.query._vote", lambda items: None)
+        monkeypatch.setattr("opencrab.ontology.query._vote", lambda items, question: None)
 
     # 벡터와 원문의 실패는 예외이고, 낱말 검색의 실패는 경고 줄이다(#1128).
     def failing(leg: Any, failed: Any) -> Any:
