@@ -583,3 +583,35 @@ def test_a_pack_without_a_promoted_claim_has_no_new_line(tmp_path):
     assert graded["promoted_without_evidence"] == {"count": 0, "samples": []}
     assert not any("promoted" in line for line in graded["report"])
 
+
+# ───────────────────── 원문이 원본의 주소를 적은 결과 (#1463) ─────────────────────
+
+
+def _addressed(key, **told):
+    return {"id": key, "document_id": key, "text": "자작나무 기록",
+            "metadata": {"space": "claim", "provenance": {"source_ref": "guide"}, **told}}
+
+
+@every_store
+@pytest.mark.parametrize("own", [{}, {"status": "promoted"}])
+def test_a_rejected_claim_is_rejected_beside_an_address(dep, own):
+    load(dep, [claim("c"), claim("plain")], [_addressed("c", **own), _addressed("plain", **own), _addressed("alone", **own)])
+    dep.patch.setattr("opencrab.ontology.query._fold_identical_bodies", lambda merged: merged)
+    assert dep.mcp("ontology_set_claim_status", node_id="c", status="rejected")["status"] == "rejected"
+    for rerank in (True, False):
+        found = dep.world.results("자작나무", use_rerank=rerank)
+        assert {key: found[key].get("status") for key in ("c", "plain", "alone")} == {
+            "c": "rejected", "plain": None, "alone": own.get("status")}, rerank
+        assert found["c"]["provenance"]["source_ref"] == "guide"
+
+
+@every_store
+@pytest.mark.parametrize("legs", [{"use_fts": False}, {"use_fts": True}])
+def test_each_status_is_the_same_without_the_rerank_and_in_folded_members(dep, legs):
+    load(dep, [claim(key, key) for key in STATUSES], [_addressed(key, status="old") for key in STATUSES])
+    if legs["use_fts"]:
+        dep.patch.setattr(dep.hybrid, "_vector_search", lambda *_args, **_kwargs: [])
+    for rerank in (True, False):
+        [top] = dep.mcp("ontology_query", question="자작나무", pack_ids=[PACK], use_rerank=rerank, use_bm25=False, **legs)["results"]
+        members = top["metadata"]["folded_duplicates"]["members"]
+        assert {hit["node_id"]: hit["metadata"].get("status") for hit in (top, *members)} == {key: key for key in STATUSES}

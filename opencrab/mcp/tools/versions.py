@@ -25,7 +25,8 @@ _SPAN = {
 }
 
 DESCRIPTION = (
-    "Read recorded versions by time. mode=as_of selects the version that is valid in its period at valid_at "
+    "Read recorded versions by time. The first call needs mode, and mode=timeline needs axis. limit is from 1 "
+    "to 1000 (default 100). mode=as_of selects the version that is valid in its period at valid_at "
     "for each result unit (logical_id, jurisdiction). mode=history returns every recorded state with its "
     "evidence rows. mode=timeline lists versions in axis order (event, valid_from or recorded). known_at, or "
     "known_seq with epoch, fixes what the store knew. Give the response known_seq, epoch and valid_window "

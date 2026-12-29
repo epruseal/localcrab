@@ -2580,16 +2580,16 @@ class HybridQuery:
                 origin = _row_origin(item)
             else:
                 if node_props is None and (revision or parts.all_proven()):
-                    stored = read_node()
-                    if stored and spaces and not revision and stored.get("space") not in spaces:
-                        stored = None
+                    # The status of a claim comes from here too (#1463). ``origin`` below takes the address of
+                    # the node only when the source rows tell none (#1120, #1149).
+                    node_props = read_node()
+                    if node_props and spaces and not revision and node_props.get("space") not in spaces:
+                        node_props = None
                     # #1295: a result tells the dates of its node, whatever leg found it.
-                    metadata |= _result_text.missing_dates(metadata, parts, stored, QUERY_FIELD_CHAR_LIMIT)
-                    if not _provenance.tells_address(parts.visible_origins(QUERY_FIELD_CHAR_LIMIT)):
-                        # #1120, #1149: the source rows tell no address. The node with the id of the result can.
-                        node_props = stored
-                        if node_props is None and revision:
-                            unread.add(node_id)
+                    metadata |= _result_text.missing_dates(metadata, parts, node_props, QUERY_FIELD_CHAR_LIMIT)
+                    if node_props is None and revision and not _provenance.tells_address(
+                            parts.visible_origins(QUERY_FIELD_CHAR_LIMIT)):
+                        unread.add(node_id)
                 pack_id = metadata.get("pack_id")
                 rows = parts.visible_rows(QUERY_FIELD_CHAR_LIMIT)
                 if rows and parts.of_pack(pack_id):

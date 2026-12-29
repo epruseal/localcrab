@@ -115,6 +115,24 @@ def item_problems(kind: str, items: Iterable[Any]) -> dict[int, str]:
     return {index: f"{kind}s[{index}]: {text}" for index, item in enumerate(items) if (text := item_problem(kind, item))}
 
 
+def read_promotion(model: Any, package: Mapping[str, Any]) -> tuple[Any, dict[int, str], dict[int, str]]:
+    """승격 묶음의 모델과, 거부할 노드와 엣지의 자리와 문장이다(#1464).
+
+    모델은 틀린 항목이 하나만 있어도 묶음 전체를 거부한다. 그래서 항목을 먼저 보고, 거부할 항목은 빈 항목으로 자리만 지킨다.
+    """
+    sent, refused = dict(package), {}
+    for kind, required in _REQUIRED.items():
+        items = package.get(f"{kind}s")
+        listed = isinstance(items, list)  # 목록이 아니면 모델이 거부한다.
+        refused[kind] = bad = item_problems(kind, items) if listed else {}
+        if listed:
+            sent[f"{kind}s"] = [
+                dict.fromkeys(required, "") if index in bad else {key: value for key, value in item.items() if value is not None}
+                for index, item in enumerate(items)
+            ]
+    return model.model_validate(sent), refused["node"], refused["edge"]
+
+
 class NothingToStoreError(ValueError):
     """승격 묶음의 모든 항목이 요청만으로 거부된다. ``nodes``와 ``edges``는 문법으로 거부한 항목의 자리와 까닭이다."""
 

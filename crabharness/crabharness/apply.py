@@ -77,7 +77,6 @@ def apply_promotion_package(
         raise FileNotFoundError(f"Promotion package not found: {path}")
 
     raw = json.loads(path.read_text(encoding="utf-8"))
-    package = PromotionPackage.model_validate(raw)
 
     # Import OpenCrab components — optional dependency
     try:
@@ -93,8 +92,8 @@ def apply_promotion_package(
         from opencrab.pack.request_items import (
             NothingToStoreError,
             admit_package,
-            item_problems,
             package_problem,
+            read_promotion,
         )
         from opencrab.pack.write_gate import reject_boundary_identity
         from opencrab.stores._single_file import reject_single_root
@@ -112,6 +111,7 @@ def apply_promotion_package(
             "Install it with: pip install -e ../  (from the crabharness directory)"
         ) from exc
 
+    package, refused_nodes, refused_edges = read_promotion(PromotionPackage, raw)
     settings = Settings()
 
     node_receipts: list[dict[str, Any]] = []
@@ -126,8 +126,6 @@ def apply_promotion_package(
             "errors": [{"error": problem}], "dry_run": dry_run,
             "summary": {"nodes_written": 0, "edges_written": 0, "errors": 1},
         }
-    refused_nodes = item_problems("node", raw.get("nodes", []))
-    refused_edges = item_problems("edge", raw.get("edges", []))
 
     if dry_run:
         # Validate grammar + schema without writing

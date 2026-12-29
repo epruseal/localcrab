@@ -341,13 +341,16 @@ def package(**parts):
     return {"package_id": "p", "mission_id": "m", "run_id": "r", **parts}
 
 
-@pytest.fixture(params=["tool", "command"])
-def apply(request, one, tmp_path, monkeypatch):
-    """승격 묶음을 쓰는 두 입구다."""
+@pytest.fixture
+def crabharness(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "crabharness"))
     for name in [name for name in sys.modules if name.split(".")[0] == "crabharness"]:
         monkeypatch.delitem(sys.modules, name)
 
+
+@pytest.fixture(params=["tool", "command"])
+def apply(request, one, tmp_path, monkeypatch, crabharness):
+    """승격 묶음을 쓰는 두 입구다."""
     def by_command(sent, dry_run):
         from crabharness.apply import apply_promotion_package
 
@@ -403,6 +406,44 @@ def test_a_package_item_with_a_wrong_shape_is_not_written(one, apply, dry_run):
     if not dry_run:
         assert answer["summary"] == {"nodes_written": 2, "edges_written": 1, "errors": 2}
         assert stored(one, "a") and not stored(one, f"{SECRET}?") and list(edges(one)) == [("b", "a")]
+
+
+MIXED = package(  # null은 생략과 같다. 틀린 항목은 모델이 묶음을 거부하기 전에 자리로 가린다(#1464).
+    nodes=[topic("a"), topic("bad", properties=SECRET), topic("b", properties=None), without(topic("c"), "space")],
+    edges=[link("a", "b", properties=None), link("b", "a", properties=[])],
+)
+MIXED_ERRORS = [
+    {"index": 1, "error": "nodes[1]: 'properties' must be an object"}, {"index": 3, "error": "nodes[3]: 'space' is required"},
+    {"index": 1, "error": "edges[1]: 'properties' must be an object"},
+]
+
+
+def test_a_wrong_or_null_item_does_not_stop_the_others(one, apply):
+    for dry_run in (True, False):
+        answer = apply(MIXED, dry_run)
+        assert answer["errors"] == MIXED_ERRORS and [row["node_id"] for row in answer["node_receipts"]] == ["a", "b"]
+        assert len(answer["edge_receipts"]) == 1 and bool(stored(one, "a")) is not dry_run
+    assert answer["summary"] == {"nodes_written": 2, "edges_written": 1, "errors": 3} and list(edges(one)) == [("a", "b")]
+
+
+def test_a_refused_item_of_a_package_reaches_no_store_and_no_embedding(dep, crabharness):
+    answer = dep.mcp("harness_promotion_apply", package=MIXED, pack_id=PACK)
+    assert answer["errors"] == MIXED_ERRORS
+    ids = {row["props"]["id"] for row in dep.graph.export_nodes_scoped([PACK], 100) if row["labels"] == ["Topic"]}
+    assert ids == {"a", "b"} and list(edges(dep)) == [("a", "b")] and not stored(dep, "")
+    assert not any(held for _texts, held in dep.embedder.calls)
+    texts = [text for texts, _held in dep.embedder.calls for text in texts]
+    assert len(texts) == 2 and all(texts), texts
+
+
+def test_a_list_or_a_field_of_a_package_with_a_wrong_type_is_refused(one, apply):
+    """항목이 아닌 틀림은 전처럼 모델이 묶음째 거부한다."""
+    for sent in (package(nodes=None), package(nodes={"a": 1}), {"nodes": [topic("a")]}):
+        try:
+            refused = "ValidationError" in apply(sent)["error"]
+        except ValueError:
+            refused = True
+        assert refused and stored(one, "a") is None
 
 
 def test_the_check_reads_the_keys_of_the_public_schema():

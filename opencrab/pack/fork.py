@@ -1009,7 +1009,7 @@ def _fork_pack_inner(
         # A stored row can carry identity fields among its properties. Pass
         # only writer-safe properties downstream; the graph writer stamps the
         # identity columns itself.
-        props = node_content(raw_props, node_id)
+        props = node_content(raw_props)
         record = dict(record)
         record["props"] = props
         labels = record.get("labels") or []

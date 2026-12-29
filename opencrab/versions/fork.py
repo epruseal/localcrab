@@ -67,7 +67,8 @@ class Target:
     origin: str  # 새 행의 ``forked_from_id``. 최초 원자료 논리 대상 id다.
     node_type: str
     space: str
-    props: dict[str, Any]  # 저장 정체 열과 ``pack_id``를 뺀 속성. 쓰기 때 대상 팩과 호출자로 다시 찍는다.
+    # 저장 정체 열과 ``pack_id``를 뺀 속성. 쓰기 때 대상 팩과 호출자로 다시 찍는다. 원본에 있던 ``node_id``는 남긴다(#1462).
+    props: dict[str, Any]
     new: str = ""
 
 
@@ -174,7 +175,7 @@ def collect_owned(conn: Any, pack_id: str, pack_rows: dict[str, set]) -> Collect
         targets[logical_id] = Target(
             old=logical_id, axis_kind=str(axis_kind), origin=forked_from_id or logical_id,
             node_type=str(node[0]), space=str(node[1]),
-            props={k: v for k, v in _props(node[2], _NODE_STORAGE_KEYS).items() if k != "owner_id"})
+            props={k: v for k, v in _props(node[2], _NODE_STORAGE_KEYS - {"node_id"}).items() if k != "owner_id"})
     units = [(str(r[0]), str(r[1]), r[2]) for r in conn.execute(
         "SELECT u.logical_id, u.jurisdiction, u.time_zone FROM result_units u "
         "JOIN logical_targets t ON t.logical_id = u.logical_id WHERE t.pack_id = ?", (pack_id,))]
@@ -249,6 +250,8 @@ def remap(col: Collected, salt: str) -> None:
             raise VersionForkError(TOO_LONG, f"a logical target id is {len(target.new)} characters after the fork "
                                              f"remap, past the {vid.LOGICAL_ID_LIMIT}-character limit")
         col.mapping[target.old] = target.new
+        if "node_id" in target.props:
+            target.props["node_id"] = target.new
     for copy in col.copies.values():
         copy.new = vid.version_id(col.targets[copy.target_old].new, copy.jurisdiction, copy.source_key,
                                   copy.parallel_key, copy.version_key)

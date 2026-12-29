@@ -476,4 +476,6 @@ def _predict_delta(action_direction: str, edge_relation: str, magnitude: float) 
     edge_sign = {"raises": +1.0, "lowers": -1.0, "stabilizes": 0.0, "optimizes": +0.8}.get(
         edge_relation, +1.0
     )
-    return round(direction_sign * edge_sign * magnitude, 4) + 0.0  # -0.0 becomes 0.0.
+    delta = direction_sign * edge_sign * magnitude
+    # Four digits after the point, or four significant digits when that hides the change (#1464). -0.0 becomes 0.0.
+    return round(delta, 4) or float(f"{delta:.4g}") + 0.0

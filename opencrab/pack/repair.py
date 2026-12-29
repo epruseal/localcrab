@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.common.graph_identity import parse_properties_object, without_other_space
+from opencrab.common.json_walk import same_json
 from opencrab.ontology.bm25 import _node_text
 from opencrab.ontology.builder import validate_node_input
 from opencrab.pack import audit, write_gate
@@ -311,7 +312,7 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
         if not state.title_anchor and (graph_owner, kind, space) not in state.docs:
             action.writes.append("document")
             old = [_object(raw) for doc_space, _, raw, _ in rows.docs if doc_space == space]
-            action.lost = sum(1 for doc in old for key, value in doc.items() if props.get(key) != value)
+            action.lost = sum(1 for doc in old for key, value in doc.items() if not same_json(props.get(key), value))
         if any(doc_space != space for _, _, doc_space in state.docs):
             action.writes.append("other_space_documents")
         action.replaces = sorted(str(owner) for owner in others)
