@@ -1,0 +1,313 @@
+"""행이 많은 팩으로 좁힌 질의가 그 팩의 벡터를 모두 읽지 않는다 (#1473).
+
+경계의 상수를 낮춰 작은 저장소에서 새 길을 지난다. 답은 모든 행을 읽어 고른 정답과 견준다.
+"""
+
+from __future__ import annotations
+
+import types
+from fractions import Fraction
+
+import numpy as np
+import pytest
+
+from opencrab.stores import sqlite_vec_store as vs
+from tests.test_issue1307_space_rows import FEW, NAMES, World
+
+ANY = None  # 공간 조건이 없는 질의
+
+
+class Packs(World):
+    """팩만으로 좁힌 질의도 정답과 견준다."""
+
+    def expected(self, packs, spaces, n=10):
+        if spaces is not ANY:
+            return super().expected(packs, spaces, n)
+        norm = float(np.linalg.norm(self.q))
+        return sorted((round(1 - float(v @ self.q) / float(np.linalg.norm(v) * norm), 5), i)
+                      for i, (pack, _, v) in self.rows.items() if pack in packs)[:n]
+
+    def check(self, packs, spaces, n=10, store=None, **kw):
+        want = self.expected(packs, spaces, n + 4)
+        got = (store or self.vec).query("q", n, self.where(packs, spaces), **kw)
+        assert [round(hit["distance"], 5) for hit in got] == pytest.approx([d for d, _ in want[:n]], abs=2e-5)
+        assert len({hit["id"] for hit in got}) == len(got)
+        assert {hit["id"] for hit in got} <= {i for _, i in want}
+        assert all(hit["metadata"]["pack_id"] in packs for hit in got)
+        return got
+
+    @staticmethod
+    def where(packs, spaces):
+        pack = {"pack_id": {"$in": packs}}
+        return pack if spaces is ANY else {"$and": [pack, {"space": {"$in": spaces}}]}
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch, request):
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 100)
+    monkeypatch.setattr(vs, "_KNN_ROWS_PER_READ", 1)
+    monkeypatch.setattr(vs, "_KNN_ROWS_PER_READ_OLD_FILE", 1)  # 단일 파일은 병합이 만들 때만 쪽 지도를 가진다.
+    built = Packs(tmp_path / "v.db", getattr(request, "param", "single"))
+    yield built
+    built.close()
+
+
+both = pytest.mark.parametrize("world", ["single", "five"], indirect=True)
+
+
+@pytest.fixture
+def paths(world, monkeypatch):
+    """질의가 지난 길: 배열로 고른 답은 "int8", 정확한 KNN은 그 팩의 이름(표 전체는 None)."""
+    seen = []
+    refine, knn = world.vec._ann_refine_exact, world.vec._knn
+    monkeypatch.setattr(world.vec, "_ann_refine_exact", lambda *a: seen.append("int8") or refine(*a))
+    monkeypatch.setattr(world.vec, "_knn", lambda qvec, k, pack: seen.append(pack) or knn(qvec, k, pack))
+    return seen
+
+
+@both
+@pytest.mark.parametrize("spaces", [ANY, NAMES[:1], [*NAMES[:2], "not-in-the-grammar"]])
+@pytest.mark.parametrize("packs", [["big"], FEW])
+def test_a_large_scope_does_not_read_every_vector(world, paths, packs, spaces):
+    """다른 팩의 가까운 행, 지워진 행, 거리가 없는 벡터가 있어도 요청한 수의 맞는 행이 나온다."""
+    world.write({f"other{i}": ("p30", NAMES[0], world.q) for i in range(200)})
+    gone = [i for _, i in world.expected(packs, spaces, 3)]
+    world.vec.delete(gone)
+    for i in gone:
+        del world.rows[i]
+    with world.vec._tx() as conn:  # 지금의 적재는 영벡터를 받지 않는다. 옛 파일에는 있다.
+        for i in range(20):
+            conn.execute(world.vec._insert_sql(), world.vec._insert_params(
+                f"zero{i}", "글", {"pack_id": "big", "space": NAMES[0]}, [0.0] * 32))
+    world.warm()
+    for n in (1, 10, 30):
+        world.check(packs, spaces, n)
+    assert set(paths) == {"int8"}
+
+
+@both
+def test_a_small_scope_or_one_that_the_cache_cannot_help_keeps_the_exact_knn(world, paths, monkeypatch):
+    def takes(expected, packs=("big",), spaces=ANY, n=10):
+        paths.clear()
+        world.check(list(packs), spaces, n)
+        assert paths == expected
+
+    built = []
+    build = world.vec._build_ann_cache
+    monkeypatch.setattr(world.vec, "_build_ann_cache", lambda: built.append(1) or build())
+    takes(["big"])
+    assert not built and world.vec._ann_cache is None  # 만들지 않는다.
+    world.warm()
+    takes(["int8"])
+    takes(["p01", "p02"], ["p01", "p02"])
+    rare = sum((pack, space) == ("big", NAMES[3]) for pack, space, _ in world.rows.values())
+    assert 30 < rare <= 100
+    takes([], spaces=[NAMES[3]])  # 팩이 커도 맞는 행이 적으면 그 행들의 정확한 KNN이다(#1307).
+    unsure = sum(pack == "big" and space not in NAMES[:-1] for pack, space, _ in world.rows.values())
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", rare + unsure)
+    takes([], spaces=[NAMES[3]])
+    for certain, path in ((rare, []), (rare - 1, ["int8"])):  # 공간을 읽어야 아는 행을 빼고 센다.
+        monkeypatch.setattr(vs, "_SPACE_IDS_MAX", certain)
+        paths.clear()
+        world.check(["big"], [NAMES[3]])
+        assert [p for p in paths if p == "int8"] == path
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 100)
+    rows = sum(pack == "big" for pack, *_ in world.rows.values())
+    n = rows // 3  # 다시 읽을 행이 3n개다. 경계에서는 정확한 길이다.
+    monkeypatch.setattr(world.vec, "_knn_rows_per_read", Fraction(rows, 3 * n))
+    takes(["big"], n=n)
+    takes(["int8"], n=n - 1)
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", rows)
+    takes(["big"], n=n - 1)
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", rows - 1)
+    takes(["int8"])
+
+
+@both
+def test_only_rows_that_match_for_certain_make_a_scope_large(world, paths, monkeypatch):
+    """팩 조건이 둘이면 교집합의 행을 세고, 공간을 읽어야 아는 행은 세지 않는다."""
+    world.write({f"none{i}": ("big", ANY, np.roll(world.q, 1)) for i in range(300)})
+    world.warm()
+    small = {"pack_id": "p01"}
+    for terms in ([{"pack_id": {"$in": ["big", "p01"]}}, small], [small, {"pack_id": {"$in": ["big", "p01"]}}]):
+        got = world.vec.query("q", 10, {"$and": terms})
+        assert [round(h["distance"], 5) for h in got] == pytest.approx(
+            [d for d, _ in world.expected(["p01"], ANY)], abs=2e-5)
+    world.check(["big"], [NAMES[3]])
+    assert "int8" not in paths and None not in paths
+
+
+@both
+def test_another_field_keeps_the_exact_knn(world, paths):
+    world.warm()
+    assert world.vec.query("q", 10, {"$and": [{"pack_id": "big"}, {"title": "없음"}]}) == []
+    assert "int8" not in paths
+
+
+def test_a_query_inside_a_transaction_keeps_the_exact_knn(world, paths):
+    world.warm()
+    with world.vec._shared.unit_of_work():
+        world.write({"mine": ("big", "claim", world.q)})
+        assert world.vec.query("q", 3, world.where(["big"], ANY))[0]["id"] == "mine"
+    assert paths == ["big"]
+
+
+@pytest.mark.parametrize("world", ["five"], indirect=True)
+def test_a_file_without_the_page_map_needs_more_rows(tmp_path, monkeypatch, world):
+    """그런 파일에서는 행 하나를 읽을 때 청크의 앞쪽을 함께 읽는다."""
+    monkeypatch.setattr(vs, "_KNN_ROWS_PER_READ_OLD_FILE", 30)
+    monkeypatch.setattr(vs.SqliteVecStore, "_configure_empty_file", lambda self, conn: None)
+    old = Packs(tmp_path / "old.db", "five")
+    try:
+        assert old.vec._conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+        for built, answered in ((old, "exact"), (world, "int8")):
+            built.warm()
+            used = []
+            real = built.vec._ann_refine_exact
+            monkeypatch.setattr(built.vec, "_ann_refine_exact", lambda *a, r=real, u=used, **k: u.append(1) or r(*a, **k))
+            built.check(["big"], ANY, 10)  # 행은 820개쯤, 다시 읽을 행은 30개다.
+            assert bool(used) == (answered == "int8")
+        old.vec._knn_rows_per_read = 10
+        monkeypatch.setattr(old.vec, "_exact_filtered", None)
+        old.check(["big"], ANY, 10)
+    finally:
+        old.close()
+
+
+@both
+@pytest.mark.parametrize("broken", ["_get_ann_cache", "_wanted_rows", "_ann_best_cosines", "_ann_refine_exact"])
+def test_a_failure_gives_the_exact_answer_of_the_packs(world, paths, monkeypatch, broken, caplog):
+    world.warm()
+    monkeypatch.setattr(world.vec, broken, lambda *a, **k: (_ for _ in ()).throw(ValueError("비밀")))
+    world.check(["big", "p01"], ANY)
+    assert paths == ["big", "p01"]  # 표 전체의 KNN(None)은 없다.
+    assert "비밀" not in caplog.text
+
+
+@both
+def test_a_short_result_gives_the_exact_answer_of_the_packs(world, paths, monkeypatch):
+    """후보가 마지막 단계에서 빠져 모자라면 정확한 길로 간다."""
+    world.warm()
+    real = world.vec._ann_refine_exact
+    monkeypatch.setattr(world.vec, "_ann_refine_exact", lambda *a: real(*a)[:4])
+    world.check(["big"], ANY)
+    assert paths == ["int8", "big"]
+
+
+@both
+def test_a_commit_while_the_candidates_are_read(world, paths, monkeypatch):
+    """후보를 읽는 사이 다른 프로세스가 쓰면, 다섯 파일 배치는 새 상태에서 다시 답하고 단일 파일은 질의의 스냅숏으로 답한다."""
+    world.warm()
+    other = world.open()
+    before = [d for d, _ in world.expected(["big"], ANY)]
+    real = world.vec._ann_refine_exact
+
+    def raced(*args):
+        got = real(*args)
+        world.write({"new": ("big", "claim", world.q)}, other)
+        return got
+
+    monkeypatch.setattr(world.vec, "_ann_refine_exact", raced)
+    got = world.vec.query("q", 10, world.where(["big"], ANY))
+    if world.mode == "single":
+        assert [round(h["distance"], 5) for h in got] == pytest.approx(before, abs=2e-5)
+        assert paths == ["int8"]
+    else:
+        assert got[0]["id"] == "new" and paths == ["int8", "big"]
+
+
+@both
+def test_the_cache_is_obtained_once_and_only_for_a_large_scope(world, paths, monkeypatch):
+    """두 번째로 얻으면 스냅숏을 연 뒤에 무효화 세대를 읽는다. 작은 팩의 질의는 바뀐 행도 읽지 않는다."""
+    world.warm()
+    got = []
+    real = world.vec._get_ann_cache
+    monkeypatch.setattr(world.vec, "_get_ann_cache", lambda **k: got.append(k) or real(**k))
+    world.check(["p01"], ANY)
+    world.check(["big"], ANY, 300)  # 다시 읽을 행이 팩의 행보다 많다.
+    assert got == []
+    world.write({"late": ("big", NAMES[0], world.q)})
+    world.rows["late"] = ("big", NAMES[0], world.q)
+    for spaces in (ANY, NAMES[:1]):
+        got.clear()
+        paths.clear()
+        assert world.check(["big"], spaces)[0]["id"] == "late"
+        assert got == [{"full": False}] and paths == ["int8"]
+
+
+def _judge(present, spaces=None, accepted=()):
+    """``SourceJudge``의 자리에 서는 판정자. ``accepted``의 개정본만 받는다."""
+    def nothing(*_):
+        return None
+
+    return types.SimpleNamespace(spaces=spaces, scope=types.SimpleNamespace(present=present), bind=nothing,
+                                 finish=nothing, seal=nothing, prefetch=nothing, load_all=nothing,
+                                 accepts=lambda row_id: row_id in accepted)
+
+
+@both
+def test_revision_rows_do_not_take_the_place_of_other_rows(world, paths):
+    """개정본이 가장 가깝고 후보의 예산보다 많아도, 판본 조건을 지나는 행이 요청한 수만큼 나온다."""
+    world.write({f"r{i}": ("big", "claim", world.q) for i in range(700)})
+    world.sql("UPDATE vectors_kure_rowids SET id = 'vrev:' || id WHERE id LIKE 'r%'")
+    world.warm()
+    kept = "vrev:r5"
+    world.check(["big"], ANY, version=_judge(present=False))
+    assert paths == ["int8"]
+    got = world.vec.query("q", 10, world.where(["big"], ANY), version=_judge(True, NAMES[:1], {kept}))
+    assert got[0]["id"] == kept and paths == ["int8", "int8"]
+    want = [d for d, _ in world.expected(["big"], NAMES[:1], 9)]
+    assert [round(h["distance"], 5) for h in got[1:]] == pytest.approx(want, abs=2e-5)
+    got = world.vec.query("q", 10, world.where(["big"], ANY), version=_judge(True, None, {kept}))
+    assert got[0]["id"] == kept and paths == ["int8"] * 3
+    want = [d for d, _ in world.expected(["big"], ANY, 9)]
+    assert [round(h["distance"], 5) for h in got[1:]] == pytest.approx(want, abs=2e-5)
+
+
+@pytest.mark.parametrize("groups, noise, fast", [
+    (1, 0.6, True), (100, 0.9, True), (0, 1.0, True), (1, 0.1, None), (4, 0.1, None), (1, 0.03, None), (1, 0.01, False)])
+def test_the_nearest_rows_are_found_in_packs_of_any_shape(tmp_path, monkeypatch, caplog, groups, noise, fast):
+    """부호의 거리로 후보를 자르면 한 방향에 몰린 팩과 고르게 흩은 팩에서 가까운 행을 잃는다. int8로 갈리지 않을 만큼
+    촘촘한 팩은 정확한 KNN이 답한다."""
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 100)
+    monkeypatch.setattr(vs, "_KNN_ROWS_PER_READ", 1)
+    caplog.set_level("INFO", logger=vs.logger.name)
+    dim, rng = 1024, np.random.default_rng(11)
+    centers = rng.standard_normal((groups, dim)) if groups else np.zeros((1, dim))
+
+    def near(n, share, spread):
+        rows = share * centers[np.arange(n) % len(centers)] + spread * rng.standard_normal((n, dim))
+        return (rows / np.linalg.norm(rows, axis=1, keepdims=True)).astype(np.float32)
+
+    rows, asked = near(3000, 1, noise), near(10, 0.75, 1)
+    store = vs.SqliteVecStore(str(tmp_path / "v.db"), lambda texts: [asked[int(t)].tolist() for t in texts], dim,
+                              ann="binary")
+    try:
+        store.upsert_precomputed(["글"] * len(rows), [{"pack_id": "big"}] * len(rows),
+                                 [str(i) for i in range(len(rows))], rows.tolist())
+        store.warm()
+        cache = store._ann_cache
+        best = store._ann_best_cosines(cache, np.arange(len(rows)), asked[0].tolist())
+        assert np.mean(best >= rows[[int(i) for i in cache.ids]] @ asked[0]) > 0.99  # 반올림 오차를 더한 값이다.
+        found = 0
+        for i, vector in enumerate(asked):
+            last = np.sort(1 - rows @ vector)[9] + 1e-6  # 단정밀도의 끝자리로 갈리는 짝은 어느 것이든 맞다.
+            found += sum(hit["distance"] <= last for hit in store.query(str(i), 10, {"pack_id": "big"}))
+        assert found >= 0.99 * 10 * len(asked)
+        close = caplog.text.count("code=large_packs_unused reason=close")
+        assert caplog.text.count("large_packs_unused") == close <= len(asked)
+        assert fast is None or close == (0 if fast else len(asked))
+    finally:
+        store.close()
+
+
+def test_a_store_without_the_cache_does_not_read_the_page_map(tmp_path):
+    """``VECTOR_ANN``을 켜지 않은 설치는 새 길의 경계가 필요 없다."""
+    asked = []
+    for ann in ("", "binary"):
+        store = vs.SqliteVecStore(str(tmp_path / f"v{ann}.db"), list, 32, ann=ann)
+        store._conn.set_trace_callback(asked.append)
+        store._init_db()
+        assert any("auto_vacuum" in sql for sql in asked) == (ann == "binary")
+        store.close()

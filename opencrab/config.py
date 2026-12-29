@@ -411,9 +411,10 @@ class Settings(BaseSettings):
     #                      ① bit 해밍 coarse(부호 1bit 사본, 후보 C개 추림) →
     #                      ② float cosine rerank 로 답해 179k×1024d 브루트포스
     #                      p95 ~868ms 를 ~30ms 대로 낮춘다. 팩이 _PACK_KNN_MAX(32)개
-    #                      이하인 pack-scoped 검색은 partition 사전필터로 이미 ~8ms 라
-    #                      exact 유지(안전 기본). 그보다 큰 팩 범위 질의도 이 경로를
+    #                      이하이고 행이 적은 pack-scoped 검색은 partition 사전필터로
+    #                      빠르므로 exact 유지(안전 기본). 그보다 큰 팩 범위 질의도 이 경로를
     #                      타며 후보는 범위 안에서 조건에 맞는 행으로 고른다(#705).
+    #                      행이 많은 팩은 ① 없이 맞는 행을 모두 rerank 한다(#1473).
     #
     # 전제: vec0 테이블에 embedding_bit 컬럼 필요. 신규/빈 DB 는 생성 시 자동 포함,
     #       기존 DB 는 scripts/migrate_add_binary_quantization.py 로 비파괴 backfill

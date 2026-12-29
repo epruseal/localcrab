@@ -45,7 +45,9 @@ BINARY 2-STAGE ANN (VECTOR_ANN=binary, docs/vector-backends.md section 4.1):
          top ~3n are refined with EXACT float cosine (``vec_distance_cosine``
          point queries) — returned distances are exact, contract preserved.
     A pack filter of at most ``_PACK_KNN_MAX`` packs stays on the exact
-    per-pack float path (already ~8ms via the partition key). A larger pack
+    per-pack float path (the partition key makes it fast) unless its packs
+    have many rows: the rerank and the refine step then take every matching
+    row (#1473, ``_knn_of_large_packs``). A larger pack
     scope (issue #147 §3.4(c)) takes the same two stages, but its candidates
     are the rows of the scope that match the whole filter, at least
     ``max(C, 4096)`` of them when that many exist (#705, ``_scoped_candidates``).
@@ -414,6 +416,17 @@ _SPACE_CODES = {space: code for code, space in enumerate(SPACES, 1)}
 # faster than the KNN of ``_VEC0_K_MAX`` rows that finds matches of a common space.
 _SPACE_IDS_MAX = 20_000
 
+# ``_knn_of_large_packs`` answers a query with few packs when more rows than ``_SPACE_IDS_MAX`` match,
+# and more than this many for each row of ``_refine_pool`` (#1473): the exact KNN then takes about
+# twice as long (docs/vector-backends.md). In a file without ``auto_vacuum`` the read of one row can
+# read its whole chunk (see ``_ann_refine_exact``).
+_KNN_ROWS_PER_READ = 200
+_KNN_ROWS_PER_READ_OLD_FILE = 1024
+
+# Three standard deviations of the error of an int8 row times a unit query, in int8 steps (#1473).
+# The rounding of one value has a standard deviation of 1/sqrt(12).
+_INT8_ERROR = 0.87
+
 _ANN_SERIALS = itertools.count(1)
 
 # Upper bound on the rows of one metadata block in the scoped candidate walk (#705 A4). It
@@ -486,10 +499,11 @@ class _AnnCache:
 
 
 class _SpaceFilter(NamedTuple):
-    """A filter that reads only the pack and the space of a row (#1307, ``_space_filter``)."""
+    """A filter that reads only the pack and the space of a row (#1307, ``_space_filter``), or, when
+    ``codes`` is None, the pack alone (#1473)."""
 
     pack: Callable[[dict[str, Any]], bool] | None  # the pack condition alone
-    codes: tuple[int, ...]  # ``_SPACE_READ`` and the codes of the wanted spaces
+    codes: tuple[int, ...] | None  # ``_SPACE_READ`` and the codes of the wanted spaces
 
 
 class _SpaceRows(NamedTuple):
@@ -539,7 +553,8 @@ class SqliteVecStore(_SqliteConnMixin):
         ann:
             ``""`` (default, off — exact brute-force only, 기존 동작 불변) or
             ``"binary"`` (2-stage bit-hamming coarse + float-cosine rerank for
-            GLOBAL queries; docs/vector-backends.md §4.1). ``"binary"`` requires the table to have the
+            GLOBAL queries, and a rerank for packs with many rows;
+            docs/vector-backends.md §4.1). ``"binary"`` requires the table to have the
             ``embedding_bit`` column (run scripts/migrate_add_binary_quantization.py
             on an existing DB; new/empty DBs get it at CREATE). Missing column →
             warning + silent fallback to the exact path.
@@ -574,6 +589,7 @@ class SqliteVecStore(_SqliteConnMixin):
         # _init_db from PRAGMA table_info. Drives the write path independently
         # of `ann` (vec0 requires a value for every vector column on INSERT).
         self._has_bit_column = False
+        self._knn_rows_per_read = _KNN_ROWS_PER_READ
         # In-process ANN cache (docs/vector-backends.md §4.1). Built lazily on the first global ANN
         # query; invalidated by this store's writes and by freshness checks.
         self._ann_cache: _AnnCache | None = None
@@ -758,6 +774,8 @@ class SqliteVecStore(_SqliteConnMixin):
                     # never-migrated DB must keep the original INSERT byte-for-byte.
                     self._has_bit_column = self._detect_bit_column(conn)
                     self._available = True
+            if self._ann == "binary" and not self._conn.execute("PRAGMA auto_vacuum").fetchone()[0]:
+                self._knn_rows_per_read = _KNN_ROWS_PER_READ_OLD_FILE
             if self._ann == "binary" and not self._has_bit_column:
                 logger.warning(
                     "SqliteVecStore: ann='binary' requested but table '%s' has "
@@ -1224,8 +1242,9 @@ class SqliteVecStore(_SqliteConnMixin):
         snapshot_opened = self._shared is not None and not self._conn.in_transaction
         pack_scope: frozenset[str] | None = None
         # #705: the ANN candidate stage still needs to know that the whole filter reads only
-        # `pack_id`, after `pack_only` is forced False below.
-        scope_pack_only = False
+        # `pack_id`, after `pack_only` is forced False below. With few packs (#1473) a version test
+        # can come on top: it reads the id of a row.
+        scope_pack_only = pack_values is not None and _all_terms_test_pack_id(terms)
         if (
             (self._shared is None or snapshot_opened)
             and pack_values is not None
@@ -1442,11 +1461,10 @@ class SqliteVecStore(_SqliteConnMixin):
 
         - ``pack_values`` present → one partition-pushed KNN per pack, merged
           (exact within each pack, so the global top-n across packs is exact).
-          Pack-scoped search stays EXACT even under ``ann="binary"`` — the
-          partition pre-filter already makes it fast (~8ms measured), so
-          docs/vector-backends.md §4.1 keeps exact as the safe default here.
           With ``by_space`` and a cache, the KNN takes only the ids of the wanted
           spaces (#1307, ``_space_rows``). The answer is the same.
+          That KNN reads every vector of the packs, so ``_knn_of_large_packs``
+          answers when the cache shows that many rows match (#1473).
         - ``ann="binary"`` eligible (bit column present) and EITHER no filter at
           all OR the large-scope pack fallback (``pack_scope`` set, issue #147
           §3.4(c): ``query()`` clears ``pack_values`` above ``_PACK_KNN_MAX``)
@@ -1470,12 +1488,19 @@ class SqliteVecStore(_SqliteConnMixin):
         """
         if pack_values:
             # Before any database read, as `_get_ann_cache` below.
-            matching = (self._space_rows(pack_values, by_space)
-                        if allow_ann and by_space is not None and n_results < _VEC0_K_MAX else None)
-            if matching is not None and sum(map(len, matching.by_pack.values())) <= _SPACE_IDS_MAX:
+            scope = by_space or (_SpaceFilter(getattr(predicate, "base", predicate), None) if scope_pack_only else None)
+            many = max(_SPACE_IDS_MAX, self._knn_rows_per_read * _refine_pool(n_results))
+            found = (self._space_rows(pack_values, scope, many)
+                     if allow_ann and scope and n_results < _VEC0_K_MAX else None)
+            count = 0 if found is None else sum(map(len, found.by_pack.values()))
+            matching = found if by_space is not None else None
+            rows = None
+            if count > many:
+                rows = self._knn_of_large_packs(qvec, predicate, n_results, found, many, by_space is not None)
+            elif matching is not None and count <= _SPACE_IDS_MAX:
                 rows = self._knn_of_space(qvec, predicate, n_results, matching, each=True)
-                if rows is not None:
-                    return rows
+            if rows is not None:
+                return rows
             return self._exact_filtered(qvec, predicate, fetch_k, n_results, pack_values, matching=matching)
         # `allow_ann` (#671) is true in five-file mode on a connection without an open
         # transaction (#705), or in single-file mode inside the query's own read snapshot.
@@ -1831,7 +1856,8 @@ class SqliteVecStore(_SqliteConnMixin):
             (by_space.pack is None or by_space.pack({"pack_id": name}) for name in cache.pack_names),
             dtype=bool, count=len(cache.pack_names),
         )
-        return np.isin(cache.spaces, by_space.codes) & packs[cache.packs]
+        wanted = packs[cache.packs]
+        return wanted if by_space.codes is None else wanted & np.isin(cache.spaces, by_space.codes)
 
     def _judged_rows(self, cache: _AnnCache, rows: Any, predicate: Callable[[dict[str, Any]], bool]) -> list[int]:
         """The rows of ``rows`` (each in ``_wanted_rows``) that pass ``predicate``. Only a row with
@@ -1848,11 +1874,13 @@ class SqliteVecStore(_SqliteConnMixin):
         passed = set(self._matching_rows(cache, read, predicate))
         return [i for i, ask in zip(rows.tolist(), unsure.tolist()) if not ask or i in passed]
 
-    def _space_rows(self, packs: list[str], by_space: _SpaceFilter) -> _SpaceRows | None:
+    def _space_rows(self, packs: list[str], by_space: _SpaceFilter, many: int) -> _SpaceRows | None:
         """The rows of ``packs`` that can pass ``by_space``, or None when the ANN cache cannot tell.
 
         Only a cache that is there, or one that needs the changed rows only, is used: a query with
         few packs does not need the cache, so it does not start a full build or wait for another one.
+        A filter without spaces needs the rows only when they are more than ``many`` (#1473). When the
+        last cache had fewer, it gives None and does not read the rows that changed since.
         """
         import numpy as np
 
@@ -1862,19 +1890,23 @@ class SqliteVecStore(_SqliteConnMixin):
         if not self._conn.in_transaction and (state := self._data_version()) is None:
             return None
         try:
+            last = self._ann_base
+            if by_space.codes is None and (last is None or last.packs is None
+                                           or self._wanted_rows(last, by_space).sum() <= many):
+                return None
             cache = self._get_ann_cache(full=False)
             if cache is None or cache.packs is None:
                 return None
             code = {name: i for i, name in enumerate(cache.pack_names)}
             owned = np.isin(cache.packs, [code[pack] for pack in packs if pack in code])
-            if not self._fill_ann_spaces(cache, _ANN_BLOCK_MAX, np.flatnonzero(owned)):
+            if by_space.codes is not None and not self._fill_ann_spaces(cache, _ANN_BLOCK_MAX, np.flatnonzero(owned)):
                 return None
             rows = np.flatnonzero(owned & self._wanted_rows(cache, by_space))
             of_pack = cache.packs[rows]
             by_pack = {pack: rows[of_pack == code[pack]] for pack in packs if pack in code}
         except Exception as exc:
             logger.warning(
-                "the rows of a space were not found in the ANN cache, exact search serves the query: "
+                "the rows of a scope were not found in the ANN cache, exact search serves the query: "
                 "code=ann_space_rows_failed type=%s",
                 type(exc).__name__,
             )
@@ -1920,6 +1952,67 @@ class SqliteVecStore(_SqliteConnMixin):
             reason,
         )
         return None
+
+    def _knn_of_large_packs(
+        self, qvec: list[float], predicate: Callable[[dict[str, Any]], bool], n_results: int,
+        found: _SpaceRows, many: int, spaces: bool,
+    ) -> list[dict[str, Any]] | None:
+        """Top ``n_results`` of the rows ``found`` without a read of every vector (#1473).
+
+        The int8 values of the cache rank all of them, and the first ``_refine_pool`` rows get their
+        exact distance as in ``_knn_bit_rerank``. The sign bits do not choose candidates here: in a pack of
+        similar rows they lose near ones. ``spaces`` says that the filter has a space.
+
+        None means that the exact KNN of each pack must answer: not more than ``many`` rows match for
+        certain, a row that was not read can be as near as the last hit (the rows are too similar for
+        int8 values), this step failed or came out short, or in five-file mode another connection committed.
+        """
+        import numpy as np
+
+        cache = found.cache
+        try:
+            rows = np.concatenate(list(found.by_pack.values()))
+            if not spaces and isinstance(predicate, _RowPredicate):
+                predicate.judge.load_all()
+                ids = [cache.ids[i] for i in rows.tolist()]
+                rows = rows[[not _is_revision(row_id) or predicate.judge.accepts(row_id) for row_id in ids]]
+            if (np.count_nonzero(cache.spaces[rows] != _SPACE_READ) if spaces else len(rows)) <= many:
+                return None
+            if spaces:
+                rows = np.array(self._judged_rows(cache, rows, predicate))
+            best, pool = self._ann_best_cosines(cache, rows, qvec), _refine_pool(n_results)
+            order = np.argpartition(-best, pool)  # The row at ``pool`` is the best one that is not read.
+            hits = self._ann_refine_exact(qvec, [cache.ids[i] for i in rows[order[:pool]].tolist()])
+            kept = self._post_filter(hits, predicate, n_results)
+            if found.state is not None and found.state != self._data_version():
+                reason = "state_changed"
+            elif len(kept) < n_results:
+                reason = "short"
+            elif 1 - kept[-1]["distance"] < best[order[pool]]:
+                reason = "close"
+            else:
+                return hits
+        except Exception as exc:
+            reason = type(exc).__name__
+        logger.info("the rerank of large packs did not answer, exact search serves the query: "
+                    "code=large_packs_unused reason=%s", reason)
+        return None
+
+    def _ann_best_cosines(self, cache: _AnnCache, rows: Any, qvec: list[float]) -> Any:
+        """The highest cosine that each of ``rows`` can have by its int8 values (#1473). The scale of a
+        row has no effect on its cosine."""
+        import numpy as np
+
+        q = np.asarray(qvec, dtype=np.float32)
+        q = q / (np.linalg.norm(q) or 1.0)
+        best = np.empty(len(rows), dtype=np.float32)
+        for start in range(0, len(rows), _ANN_RERANK_ROWS):
+            sub = cache.q8[cache.slots[rows[start:start + _ANN_RERANK_ROWS]]].astype(np.float32)
+            norm = np.sqrt(np.einsum("ij,ij->i", sub, sub))
+            norm[norm == 0] = np.inf
+            best[start:start + _ANN_RERANK_ROWS] = (sub @ q + _INT8_ERROR) / norm
+            del sub  # else it lives until the next step has made its own rows
+        return best
 
     # ------------------------------------------------------------------
     # Binary 2-stage ANN (docs/vector-backends.md §4.1): in-process cache path
@@ -2941,7 +3034,7 @@ class SqliteVecStore(_SqliteConnMixin):
             denom[denom == 0] = 1.0
             sims[start:start + _ANN_RERANK_ROWS] = (sub @ q) / denom
             del sub  # else it lives until the next step has made its own rows
-        r = min(len(cand), max(3 * int(n_results), int(n_results) + 20))
+        r = min(len(cand), _refine_pool(n_results))
         top_local = (
             np.argpartition(-sims, r - 1)[:r] if r < len(cand) else np.arange(len(cand))
         )
@@ -3138,6 +3231,11 @@ _VERSION_FETCH_MULT = 16
 def _version_fetch_k(n_results: int) -> int:
     n = max(int(n_results), 1)
     return min(max(n * _VERSION_FETCH_MULT, n + 16), _VEC0_K_MAX)
+
+
+def _refine_pool(n_results: int) -> int:
+    """How many rows ``_ann_refine_exact`` reads for ``n_results`` rows."""
+    return max(3 * int(n_results), int(n_results) + 20)
 
 
 class _RowPredicate:
