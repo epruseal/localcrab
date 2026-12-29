@@ -267,7 +267,6 @@ def remote_only() -> Iterator[None]:
     """이 블록의 임베딩은 폴백을 쓰지 않는다. 모든 primary 가 실패하면 ``RemoteUnavailableError`` 다(#967).
 
     긴 글의 폴백 벡터는 창을 합친 근사다. 원격의 벡터로 바꾸려는 수리가 쓴다. 이 체인을 부르는 임베딩만 막는다.
-    창 하나라도 쓸 수 없는 벡터이면 합치지 않고 그것을 그 글의 답으로 준다.
     요청의 표(``_prepared_embeddings``)에 미리 만들어 둔 벡터는 보지 않는다.
     """
     token = _is_remote_only.set(True)
@@ -275,6 +274,30 @@ def remote_only() -> Iterator[None]:
         yield
     finally:
         _is_remote_only.reset(token)
+
+
+class _Call:
+    """한 호출의 글, 지금까지 받은 벡터와 원격의 거부 사유다. 함께 도는 다른 호출과 나누지 않는다(#1439)."""
+
+    def __init__(self, texts: list[str], servers: int) -> None:
+        self.texts = texts
+        self.vectors: list[list[float]] = [[] for _ in texts]
+        self.left = set(range(len(texts)))  # 쓸 수 있는 벡터를 아직 받지 못한 글의 자리
+        self.refused = [""] * servers
+
+    def add(self, places: list[int], vectors: list[list[float]], who: str) -> bool:
+        """답을 담는다. 쓸 벡터를 하나라도 새로 얻었으면 참이다. 먼저 받은 쓸 수 있는 벡터는 바꾸지 않는다."""
+        before, bad = len(self.left), 0
+        for k, vector in zip(places, vectors, strict=True):
+            usable = usable_vector(vector)
+            bad += not usable
+            if k in self.left:
+                self.vectors[k] = vector
+                if usable:
+                    self.left.discard(k)
+        if bad:
+            logger.warning("임베딩 답에 쓸 수 없는 벡터가 있다 (%s): 글 %d개 중 %d개", who, len(places), bad)
+        return len(self.left) < before
 
 
 class ResilientEmbeddingFunction:
@@ -329,12 +352,14 @@ class ResilientEmbeddingFunction:
         # primary 별 독립 unhealthy TTL. 인덱스로 추적(동일 EF 인스턴스
         # 중복 등록 엣지케이스에도 안전).
         self._unhealthy_until: list[float] = [0.0] * len(self._primaries)
+        # 예산으로 줄인 연결 제한을 넘긴 primary 를 질문이 짧게만 기다릴 기한(#1439). 장애가 아니므로 건너뛰지 않는다.
+        self._brief_until: list[float] = [0.0] * len(self._primaries)
         # primary 별 연속 실패 횟수(성공하면 0). 건너뜀 간격 계산에 쓴다.
         self._failures: list[int] = [0] * len(self._primaries)
         # primary 별로 지금까지 센 실패의 수. 성공해도 줄지 않는다. 함께 기다린 요청들의 실패를 가린다(#1254).
         self._outages: list[int] = [0] * len(self._primaries)
-        # primary 별 마지막 실패가 응답의 거부였으면 그 문장(#1233). 그 밖에는 빈 글이다. 폴백까지 온 호출만 읽고,
-        # 성공이 지우면 함께 도는 호출이 까닭을 잃는다. 연결 예산으로 건너뛴 서버의 문장은 읽지 않는다.
+        # primary 별 마지막 장애가 응답의 거부였으면 그 문장(#1233). 그 밖에는 빈 글이다. 그 장애로 건너뛰는 호출만 읽는다.
+        # 서버에 물은 호출은 제가 받은 사유를 쓴다(#1439).
         self._refused: list[str] = [""] * len(self._primaries)
         # 다음 호출이 스캔을 시작할 위치. 예산에 걸려 건너뛴 첫 재시도 대상의
         # 위치를 기록해 그 대상이 굶지 않게 한다. 평소 0.
@@ -360,34 +385,40 @@ class ResilientEmbeddingFunction:
         받지 않는다. 예산에 걸린 재시도 대상은 건너뛰고 스캔을 계속한다(뒤에
         한 번도 실패하지 않은 primary 가 있을 수 있다).
 
-        반환값은 (벡터 목록, 폴백이 처리했는지)다. 폴백 기록(#709)은 공개 호출이
+        쓸 수 없는 벡터(영벡터, 유한하지 않은 값)를 받은 글만 다음 primary 와 폴백에 다시 묻는다. 그 서버는 답했으므로
+        건너뛰게 하지 않는다. 모두 그런 벡터만 준 글은 그 벡터를 돌려준다. 저장소가 그 행만 거부한다(#1439).
+
+        반환값은 (벡터 목록, 폴백의 벡터를 썼는지)다. 폴백 기록(#709)은 공개 호출이
         풀링까지 끝낸 뒤 ``__call__`` 이 남긴다."""
         if not input:
             return [], False
 
         skipped: list[int] = []
         unsent: set[int] = set()
-        turns = self._turns(skipped)
+        call = _Call(input, len(self._primaries))
+        turns = self._turns(skipped, call.refused)
         rest = None
         # 서버가 하나이고 최근에 실패하지 않았으면 함께 기다릴 것이 없다.
         if _is_question.get() and (len(self._primaries) > 1 or self._is_retry_target(0)):
-            out, rest = self._ask_together(input, turns, skipped, unsent)
+            rest = self._ask_together(call, turns, skipped, unsent)
         else:
-            out = self._ask_in_turn(input, turns)
+            self._ask_in_turn(call, turns)
         first_skipped = skipped[0] if skipped else None
         with self._state_lock:
             # 건너뛴 재시도 대상이 있으면 성공해도 그 차례를 남긴다.
             self._resume = 0 if first_skipped is None else first_skipped
-        if out is not None:
-            for usage in self._usages:
-                usage.primary_succeeded()
-            return out, False
+        if not call.left:
+            return call.vectors, False
 
         if _is_remote_only.get():
+            if all(call.vectors):
+                return call.vectors, False
             raise RemoteUnavailableError("no remote embedding server answered")
 
         # 폴백을 부른 까닭을 기록한다. 예산으로 건너뛴 서버를 장애로 보고하지 않는다.
-        if first_skipped in unsent:
+        if all(call.vectors):
+            logger.info("임베딩 폴백: 로컬 GGUF (primary 가 쓸 수 없는 벡터를 준 글 %d개)", len(call.left))
+        elif first_skipped in unsent:
             logger.info("임베딩 폴백: 로컬 GGUF (연결 예산 소진, primary 미시도)")
         elif first_skipped is not None:
             logger.info(
@@ -396,33 +427,32 @@ class ResilientEmbeddingFunction:
             )
         else:
             logger.info("임베딩 폴백: 로컬 GGUF (모든 primary 장애, unhealthy 또는 최근에 실패해 답을 기다리지 않음)")
+        used, places = False, sorted(call.left)
+        error: Exception | None = None
         try:
-            out = self._fallback(input)
-        except Exception as exc:
-            for usage in self._usages:
-                usage.fallback_failed()
-            # 폴백이 답하지 못하면 기다리지 않고 둔 요청의 답이 남은 길이다(#1428).
-            if rest is not None and (out := rest()) is not None:
-                for usage in self._usages:
-                    usage.primary_succeeded()
-                return out, False
-            if isinstance(exc, (LocalModelUnavailableError, EmbeddingAnswerError)):
-                logger.warning("임베딩 폴백을 쓸 수 없다: %s", _failure_summary(exc))
-            if isinstance(exc, LocalModelUnavailableError):
-                # 대체할 모델이 없으면 원격의 답을 거부한 것이 고칠 까닭이다(#1233). 다른 예외는 형을 바꾸지 않는다.
-                with self._state_lock:
-                    # 연결 예산 때문에 묻지 않은 서버에는 이전 성공보다 앞선 거부 문장이 남아 있을 수 있다.
-                    refused = next((why for i, why in enumerate(self._refused) if why and i not in unsent), None)
-                if refused:
-                    raise EmbeddingAnswerError(refused) from exc
-            raise
+            used = call.add(places, self._fallback([input[k] for k in places]), "fallback")
+        except Exception as exc:  # noqa: BLE001 -- 남은 답이 없으면 아래에서 올린다.
+            error = exc
         for usage in self._usages:
-            usage.fallback_succeeded()
-        return out, True
+            usage.fallback_succeeded() if used else usage.fallback_failed()
+        # 폴백이 답하지 못하면 기다리지 않고 둔 요청의 답이 남은 길이다(#1428).
+        if rest is not None and call.left:
+            rest()
+        if not call.left:
+            return call.vectors, used
+        answered = all(call.vectors)
+        if error is not None and (answered or isinstance(error, (LocalModelUnavailableError, EmbeddingAnswerError))):
+            logger.warning("임베딩 폴백을 쓸 수 없다: %s", _failure_summary(error))
+        if error is None or answered:
+            return call.vectors, used
+        if isinstance(error, LocalModelUnavailableError) and (refused := next(filter(None, call.refused), "")):
+            # 대체할 모델이 없으면 원격의 답을 거부한 것이 고칠 까닭이다(#1233). 다른 예외는 형을 바꾸지 않는다.
+            raise EmbeddingAnswerError(refused) from error
+        raise error
 
-    def _turns(self, skipped: list[int]) -> Iterator[int]:
+    def _turns(self, skipped: list[int], refused: list[str]) -> Iterator[int]:
         """시도할 primary 의 번호를 차례로 낸다. 건너뜀 기한과 예산은 그 차례가 왔을 때 본다. 예산에 걸려 건너뛴
-        번호는 ``skipped`` 에 적는다."""
+        번호는 ``skipped`` 에, 건너뛰게 한 장애가 거부였으면 그 문장을 ``refused`` 에 적는다."""
         count = len(self._primaries)
         t0 = self._clock()
         with self._state_lock:
@@ -430,21 +460,29 @@ class ResilientEmbeddingFunction:
         attempted = False
         for k in range(count):
             i = (start + k) % count
-            if not self._is_healthy(i):
-                continue
-            if (
-                attempted
-                and self._attempt_budget is not None
-                and self._clock() - t0 >= self._attempt_budget
-                and self._is_retry_target(i)
-            ):
+            with self._state_lock:
+                down = self._clock() < self._unhealthy_until[i]
+                late = (
+                    not down
+                    and attempted
+                    and self._attempt_budget is not None
+                    and self._clock() - t0 >= self._attempt_budget
+                    and self._recent_failure(i)
+                )
+                if down or late:  # 건너뛰게 한 그 장애의 사유다. 잠금을 놓으면 새 장애가 바꿀 수 있다.
+                    refused[i] = self._refused[i]
+            if late:
                 skipped.append(i)
+            if down or late:
                 continue
             attempted = True
             yield i
 
-    def _try(self, index: int, input: list[str], first_connect: float | None = None) -> list[list[float]] | None:
-        """primary 하나를 부른다. 실패하면 기록하고 건너뛰게 한 뒤 None 이다."""
+    def _try(
+        self, index: int, input: list[str], refused: list[str], first_connect: float | None = None,
+    ) -> list[list[float]] | None:
+        """primary 하나를 부른다. 실패하면 기록하고 건너뛰게 한 뒤 None 이다. 쓸 수 있는 벡터가 하나도 없는 답은 실패로만 센다.
+        ``first_connect`` 는 질문의 남은 연결 예산이다. 그것으로 줄인 제한 안에 연결하지 못한 서버는 건너뛰지 않는다(#1439)."""
         with self._state_lock:
             outage = self._outages[index]
         primary = self._primaries[index]
@@ -454,29 +492,47 @@ class ResilientEmbeddingFunction:
             else:
                 out = primary(input)
         except Exception as exc:
+            for usage in self._usages:
+                usage.primary_failed()
+            if isinstance(exc, openai_embedding.ConnectBudgetError):
+                with self._state_lock:
+                    if outage == self._outages[index]:  # 그사이 장애를 셌으면 장애의 규칙을 따른다.
+                        self._brief_until[index] = self._clock() + _FAILURE_MEMORY_SECONDS
+                logger.info("임베딩 연결 예산 소진 (%s): 줄인 제한 안에 연결하지 못했다", _label(index))
+                return None
             logger.warning(
                 "임베딩 primary 실패 (%s): %s → 다음 엔드포인트 시도",
                 _label(index),
                 _failure_summary(exc),
             )
-            for usage in self._usages:
-                usage.primary_failed()
-            self._mark_unhealthy(index, exc.log_reason if isinstance(exc, EmbeddingAnswerError) else "", outage)
+            refused[index] = exc.log_reason if isinstance(exc, EmbeddingAnswerError) else ""
+            self._mark_unhealthy(index, refused[index], outage)
             return None
         with self._state_lock:
             self._failures[index] = 0
-            self._unhealthy_until[index] = 0.0
+            self._unhealthy_until[index] = self._brief_until[index] = 0.0
+        if not any(map(usable_vector, out)):  # 기다리지 않고 둔 답도 센다.
+            for usage in self._usages:
+                usage.primary_failed()
         return out
 
-    def _ask_in_turn(self, input: list[str], turns: Iterator[int]) -> list[list[float]] | None:
+    def _keep(self, index: int, call: _Call, places: list[int], out: list[list[float]]) -> bool:
+        """primary 의 답을 담고 쓴 것을 센다. 더 물을 글이 없으면 참이다."""
+        if call.add(places, out, _label(index)):
+            for usage in self._usages:
+                usage.primary_succeeded()
+        return not call.left
+
+    def _ask_in_turn(self, call: _Call, turns: Iterator[int]) -> None:
         for i in turns:
-            if (out := self._try(i, input)) is not None:
-                return out
-        return None
+            places = sorted(call.left)
+            out = self._try(i, [call.texts[k] for k in places], call.refused)
+            if out is not None and self._keep(i, call, places, out):
+                return
 
     def _ask_together(
-        self, input: list[str], turns: Iterator[int], skipped: list[int], unsent: set[int],
-    ) -> tuple[list[list[float]] | None, Callable[[], list[list[float]] | None]]:
+        self, call: _Call, turns: Iterator[int], skipped: list[int], unsent: set[int],
+    ) -> Callable[[], None]:
         """질문을 묻고, 답이 늦으면 다음 primary 에도 물어 먼저 온 답을 쓴다(#1254).
 
         기다리는 요청이 모두 실패하면 바로 다음으로 간다. 늦게 온 답은 버린다. 성공이면 그 서버의 실패 기록만 지우고
@@ -485,74 +541,78 @@ class ResilientEmbeddingFunction:
 
         남은 요청이 모두 복구 확인이면 폴백을 앞당긴다(#1428). 같은 서버를 이미 확인하는 중이면 자기 답을 기다린다.
         기다릴지는 보낼 때 정한다. 수리는 연결 예산을 나누지 않고 끝까지 기다린다.
-        둘째 값은 남은 답을 기다리는 함수다. 폴백도 답하지 못한 호출이 부른다.
+        돌려주는 것은 남은 답을 기다리는 함수다. 폴백도 답하지 못한 호출이 부른다.
         """
-        answers: queue.SimpleQueue[tuple[int, list[list[float]] | BaseException | None]] = queue.SimpleQueue()
+        answers: queue.SimpleQueue[tuple[int, list[int], list[list[float]] | BaseException | None]] = queue.SimpleQueue()
         waiting: set[int] = set()
 
         checks: set[int] = set()
         repair = _is_remote_only.get()
-        deadline = None if repair else self._clock() + openai_embedding._CONNECT_SECONDS
+        deadline: float | None = None
 
         def finish(index: int) -> None:
             with self._state_lock:
                 self._checking.discard(index)
 
-        def ask(index: int, checking: bool, remaining: float | None) -> None:
+        def ask(index: int, places: list[int], checking: bool, remaining: float | None) -> None:
             out: list[list[float]] | BaseException | None
             try:
-                out = self._try(index, input, remaining)
+                out = self._try(index, [call.texts[k] for k in places], call.refused, remaining)
             except BaseException as exc:  # noqa: BLE001 -- 부른 스레드가 취소를 올린다.
                 out = exc
             finally:
                 if checking:
                     finish(index)
-            answers.put((index, out))
+            answers.put((index, places, out))
 
-        def take(timeout: float | None = None) -> list[list[float]] | None:
-            index, out = answers.get(timeout=timeout)
+        def take(timeout: float | None = None) -> bool:
+            index, places, out = answers.get(timeout=timeout)
             waiting.discard(index)
             if isinstance(out, BaseException):
                 raise out
-            return out
+            return out is not None and self._keep(index, call, places, out)
 
-        def rest() -> list[list[float]] | None:
-            while waiting:
-                if (out := take()) is not None:
-                    return out
-            return None
+        def rest() -> None:
+            while waiting and not take():
+                pass
 
         for i in turns:
             # 시도 예산과 같은 순서로 기록해야 다음 호출이 가장 먼저 밀린 서버부터 묻는다.
-            remaining = None
-            if deadline is not None and isinstance(self._primaries[i], openai_embedding.OpenAIEmbeddingFunction):
-                remaining = deadline - self._clock()
-                if remaining <= 0:
+            sent_at, places, remaining = self._clock(), sorted(call.left), None
+            if not repair and isinstance(self._primaries[i], openai_embedding.OpenAIEmbeddingFunction):
+                if deadline is None:  # 첫 서버는 제 제한을 그대로 쓴다.
+                    deadline = sent_at + openai_embedding._CONNECT_SECONDS
+                elif (remaining := deadline - sent_at) <= 0:
                     skipped.append(i)
                     unsent.add(i)
+                    with self._state_lock:
+                        if self._failures[i]:  # 마지막 답이 거부였고 그 뒤에 답한 적이 없다. 오래됐어도 까닭은 그것이다.
+                            call.refused[i] = self._refused[i]
                     continue
             waiting.add(i)
             with self._state_lock:
                 checking = not repair and i not in self._checking and self._recent_failure(i)
                 if checking:
                     self._checking.add(i)
+                # 줄인 제한을 넘긴 서버는 다른 질문이 확인하는 중이어도 짧게 기다린다. 이어지는 질문이 2초씩 늦지 않는다.
+                if checking or (not repair and sent_at < self._brief_until[i]):
                     checks.add(i)
             try:
-                threading.Thread(target=ask, args=(i, checking, remaining), name="embedding-primary", daemon=True).start()
+                threading.Thread(target=ask, args=(i, places, checking, remaining), name="embedding-primary", daemon=True).start()
             except RuntimeError:  # 스레드를 더 만들 수 없다. 여기서 묻는다.
-                ask(i, checking, remaining)
+                ask(i, places, checking, remaining)
             except BaseException:
                 if checking:
                     finish(i)
                 raise
             with suppress(queue.Empty):
-                while waiting:
-                    if (out := take(_ASK_NEXT_AFTER)) is not None:
-                        return out, rest
+                while waiting:  # 늦은 오류가 와도 다시 재지 않는다. 남은 서버에 보낼 연결 예산이 줄기 때문이다(#1439).
+                    if take(max(0.0, sent_at + _ASK_NEXT_AFTER - self._clock())):
+                        return rest
         while not waiting.issubset(checks):
-            if (out := take()) is not None:
-                return out, rest
-        return None, rest
+            if take():
+                break
+        return rest
 
     @property
     def remotes(self) -> list[Any]:
@@ -588,8 +648,8 @@ class ResilientEmbeddingFunction:
             return vecs
         out: list[list[float]] = []
         for a, b in spans:
-            # 쓸 수 없는 창을 합치면 나머지 창만 담은 벡터가 된다. 수리는 그 창을 그대로 받아 거부한다(#967).
-            bad = [v for v in vecs[a:b] if not usable_vector(v)] if _is_remote_only.get() else []
+            # 쓸 수 없는 창을 합치면 나머지 창만 담은 벡터가 된다. 그 창을 그대로 돌려줘 저장소가 거부하게 한다(#967, #1439).
+            bad = [v for v in vecs[a:b] if not usable_vector(v)]
             if bad or b - a == 1:
                 out.append(bad[0] if bad else vecs[a])
             else:
@@ -604,11 +664,6 @@ class ResilientEmbeddingFunction:
     # ------------------------------------------------------------------
     # 헬스 TTL 관리 (primary 별 독립)
     # ------------------------------------------------------------------
-
-    def _is_healthy(self, index: int) -> bool:
-        """건너뜀 기한이 지났으면(또는 실패한 적이 없으면) True."""
-        with self._state_lock:
-            return self._clock() >= self._unhealthy_until[index]
 
     def _is_retry_target(self, index: int) -> bool:
         """연속 실패 횟수가 양수이고 그 실패 기록이 오래되지 않았으면 True(#594)."""
@@ -627,15 +682,16 @@ class ResilientEmbeddingFunction:
         ``outage`` 는 요청을 보낼 때 읽은 ``_outages`` 다. 그 뒤에 다른 요청의 실패를 이미 셌으면 다시 세지 않는다. 서버가
         멈추면 질문 여럿이 그 답을 함께 기다리다 차례로 실패한다. 장애는 하나다(#1254)."""
         with self._state_lock:
-            self._refused[index] = refused
             if outage != self._outages[index]:
                 return
+            self._refused[index] = refused
             self._outages[index] += 1
             self._failures[index] += 1
             failures = self._failures[index]
             cap = max(self._max_backoff, self._health_ttl)
             interval = min(self._health_ttl * 2 ** min(failures - 1, 20), cap)
             self._unhealthy_until[index] = self._clock() + interval
+            self._brief_until[index] = 0.0  # 이제 장애다. 다음 확인은 장애의 규칙을 따른다.
         logger.info(
             "primary(%s) 를 %.0fs 동안 건너뜀 (연속 실패 %d회)",
             _label(index),
@@ -657,7 +713,7 @@ class ResilientEmbeddingFunction:
         for i, ef in enumerate(self._primaries):
             if hasattr(ef, "ping") and ef.ping():
                 with self._state_lock:
-                    self._unhealthy_until[i] = 0.0
+                    self._unhealthy_until[i] = self._brief_until[i] = 0.0
                     self._failures[i] = 0
                 any_healthy = True
                 logger.info("primary(%s) 헬스체크 성공 → 폴백 해제", _label(i))

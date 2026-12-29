@@ -394,7 +394,7 @@ def test_pooling_failure_keeps_the_previous_record() -> None:
         ef(["fallback first"])
         try:
             short_primary([_LONG_TEXT])
-        except IndexError:
+        except ValueError:
             pass
         else:
             raise AssertionError("pooling did not fail")
@@ -410,7 +410,7 @@ def test_pooling_failure_keeps_the_previous_record() -> None:
         ef(["plain first"])
         try:
             short_fallback([_LONG_TEXT])
-        except IndexError:
+        except ValueError:
             pass
         else:
             raise AssertionError("pooling did not fail")

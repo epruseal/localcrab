@@ -38,7 +38,12 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.observability.db_errors import redacted_chain_text
-from opencrab.stores._embedding_utils import LocalModelUnavailableError, l2_normalize, require_dim
+from opencrab.stores._embedding_utils import (
+    LocalModelUnavailableError,
+    l2_normalize,
+    require_dim,
+    usable_vector,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +183,8 @@ class LlamaCppEmbeddingFunction:
                 resp = llm.create_embedding(text)
             # 합치기 전에 창마다 본다. 합친 뒤에는 어긋난 창이 가려진다(#1233).
             [vector] = require_dim([l2_normalize(resp["data"][0]["embedding"])], self._dim, "the local GGUF model")
-            if len(windows) == 1:
+            # 쓸 수 없는 창은 합치지 않고 그대로 돌려준다. 합치면 나머지 창만 담은 벡터가 된다(#1439).
+            if len(windows) == 1 or not usable_vector(vector):
                 return vector
             if not pooled:
                 pooled = [0.0] * len(vector)

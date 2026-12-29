@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sys
+from itertools import product
 from types import SimpleNamespace
 
 import httpx
@@ -15,7 +16,11 @@ from fastapi.testclient import TestClient
 from opencrab.auth import bootstrap_local_user
 from opencrab.config import Settings, get_settings
 from opencrab.stores import llamacpp_embedding
-from opencrab.stores._embedding_utils import LocalModelUnavailableError, kure_version
+from opencrab.stores._embedding_utils import (
+    LocalModelUnavailableError,
+    kure_version,
+    told_kure_version,
+)
 from opencrab.stores.factory import _make_kure_embedding_function, embedding_fallback_off
 from opencrab.stores.sql_store import SQLStore
 from opencrab.stores.sqlite_vec_store import SqliteVecStore
@@ -69,6 +74,8 @@ def _chain(model: str, path: str = ""):
     ("kure-lab/KURE-3", 3), ("kure-lab.KURE-3", 3), ("kure-lab/other", None), ("kure-lab/bge-m3", None), ("kure/3.gguf", None),
     ("models/KURE-v1/model.gguf", 1), ("KURE-v1-GGUF/ggml-model-Q8_0.gguf", 1), ("models/KURE-3/model.gguf", 3), ("kure/model.gguf", None),
     ("KURE-3/KURE-v1/model.gguf", 1), ("KURE-3/kure-files/model.gguf", 3), ("KURE-v1/KURE-v3.gguf", 3), ("KURE-3/kure.gguf", 3), ("KURE-v3/kure-q8_0.gguf", 3), ("KURE-v1/kure-q8_0.gguf", 1),
+    # 판만 적은 폴더. 답의 검사가 읽는 판과 같아야 한다.
+    ("models/kure/v3/kure-q8_0.gguf", 3), ("kure/v1/kure-q8_0.gguf", 1), ("kure/v3/v1/kure.gguf", None), ("v3/kure-q8_0.gguf", 1),
     ("KURE-v1/kure-v1-v2/m.gguf", None),
     ("hub/models--nlpai-lab--KURE-v1/snapshots/0a1b2c", 1), ("hub/models--kure-lab--KURE-3/snapshots/0a1b2c", 3),
     ("hub/models--kure-lab--bge-m3/snapshots/0a1b2c", None),
@@ -76,6 +83,14 @@ def _chain(model: str, path: str = ""):
     ("KURE-v3", 3), ("kure-v2", 2), ("kure-v10", 10), ("kure-v1.5", 1.5), ("BAAI/bge-m3", None), ("e5-v1", None), ("", None)])
 def test_the_name_tells_the_version_of_kure(model, version):
     assert kure_version(model) == version
+
+
+def test_the_fallback_is_never_another_version_than_the_accepted_answer():
+    """폴백을 허락하는 이름이면 답의 검사도 KURE-v1만 받는다. 어긋나면 KURE-v3의 벡터에 KURE-v1의 폴백이 섞인다."""
+    parts = ["models", "kure", "kure-lab", "v1", "v3", "KURE-v1", "KURE-3", "kure-v1-v3", "kure-q8_0.gguf", "m.gguf", "bge-m3"]
+    names = ["/".join(name) for size in (1, 2, 3) for name in product(parts, repeat=size)]
+    allowed = [name for name in names if kure_version(name) == 1]
+    assert allowed and [name for name in allowed if told_kure_version(name) != 1] == []
 
 
 @pytest.mark.parametrize("model", [
