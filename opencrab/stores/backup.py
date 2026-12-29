@@ -821,6 +821,11 @@ def _hash_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _raise(error: OSError) -> None:
+    """``os.walk`` skips a directory that it cannot list. With this handler it raises the error (#1453)."""
+    raise error
+
+
 def _manifest_files(root: Path, checked: Mapping[str, str] | None = None) -> dict[str, dict[str, Any]]:
     """Every file under ``root`` except the manifest. Links are recorded, not followed.
 
@@ -829,7 +834,7 @@ def _manifest_files(root: Path, checked: Mapping[str, str] | None = None) -> dic
     """
     checked = checked or {}
     files: dict[str, dict[str, Any]] = {}
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise, followlinks=False):
         here = Path(dirpath)
         for d in list(dirnames):
             if (here / d).is_symlink():
@@ -847,6 +852,17 @@ def _manifest_files(root: Path, checked: Mapping[str, str] | None = None) -> dic
             else:
                 files[rel] = {"size": f.stat().st_size, "sha256": _hash_file(f)}
     return dict(sorted(files.items()))
+
+
+def _unlisted_copies(entries: list[Any], files: dict[str, Any]) -> list[str]:
+    """Name each copied database that ``files`` does not list as a regular file (#1453)."""
+    found = []
+    for entry in entries:
+        if isinstance(entry, dict) and "capture" in entry:
+            meta = files.get(str(entry.get("path")))
+            if not isinstance(meta, dict) or meta.get("symlink"):
+                found.append(f"{entry.get('path')}: a copied database is not in the file list")
+    return found
 
 
 def _manifest_label(label: str) -> str:
@@ -881,6 +897,9 @@ def _write_manifest(
         "entries": entries,
         "files": _manifest_files(staging, checked),
     }
+    unlisted = _unlisted_copies(entries, manifest["files"])
+    if unlisted:
+        raise BackupError("; ".join(unlisted))
     if recovery is not None:
         manifest["single_db_recovery"] = recovery
     fd = os.open(str(staging / MANIFEST_NAME), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
@@ -1030,7 +1049,7 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
 
     Checks that every listed file exists, that links are still links, that
     sizes and sha256 match, and that every SQLite entry that declares a
-    ``capture`` passes ``integrity_check`` (opened immutable and read-only). A
+    ``capture`` is in ``files`` and passes ``integrity_check`` (opened immutable and read-only). A
     file that is in the set but not in the manifest is reported as ``unlisted``
     and is not a failure (except in a single-file set): other tools add their own state beside a set. Raises
     ``BackupError`` naming every mismatch. A file is integrity-checked at most once.
@@ -1044,10 +1063,10 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
     Limits: a copy that changed to other sound content before the backup hashed it passes.
     A change that leaves every stat value as it was is found only if a later read sees it.
     The manifest is trusted for its own structure. An entry whose ``capture`` is
-    missing is not integrity-checked (except the two databases of a single-file set), an entry's ``path`` is not required to
-    appear in ``files``, a directory inside the set replaced by a link is not detected (a set root
-    that is a link is refused),
-    and a file removed from both the set and ``files`` goes unnoticed. The
+    missing is not integrity-checked (except the two databases of a single-file set).
+    A directory inside the set replaced by a link is not detected (a set root
+    that is a link is refused). A file without a ``capture`` that is removed from both
+    the set and ``files`` goes unnoticed. The
     check finds damage and loss of the files the manifest lists; it is not
     meant to resist someone who edits the manifest.
     """
@@ -1078,7 +1097,7 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
     if not isinstance(files, dict) or not isinstance(entries, list):
         raise BackupError(f"{MANIFEST_NAME} in {root.name} is malformed")
 
-    problems: list[str] = []
+    problems = _unlisted_copies(entries, files)
     intact: set[str] = set()
     marks: dict[str, tuple[int, ...]] = {}
     for rel, meta in files.items():
@@ -1227,7 +1246,7 @@ def _fsync_tree(root: Path) -> None:
     links, and opening a link's target would flush something outside the set.
     """
     dirs: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise, followlinks=False):
         here = Path(dirpath)
         dirs.append(here)
         for name in filenames:
