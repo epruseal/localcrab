@@ -10,6 +10,7 @@ import re
 import sqlite3
 import zlib
 from contextlib import contextmanager
+from itertools import product
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -192,18 +193,19 @@ LAWS = {"farm": "농장관리법", "green": "온실관리법", "plant": "재배�
 @pytest.fixture
 def laws(dep, tmp_path):  # noqa: F811
     """법 셋의 시행령에 같은 번호가 있다. 법의 이름은 노드의 제목에만 있고, 글은 원문에만 있다."""
-    rows = {f"{key}{n}": f"제{n}조(위탁)\n신고일은 {len(key) * n}일이다." for key in LAWS for n in (71, 72)} | {"farm73": "제73조(위탁)\n신고"}
+    rows = {f"{key}{n}": f"제{n}조(위탁)\n신고일은 {len(law) * n + at}일이다." for at, (key, law) in enumerate(LAWS.items()) for n in (71, 72)} | {"farm73": "제73조(위탁)\n신고"}
     titles = {key: f"{LAWS[key[:-2]]} 시행령 제{key[-2:]}조(위탁)" for key in rows}
     _fill(dep, tmp_path, {**GUIDES, **rows}, titles)
     return dep
 
 
 def test_the_article_of_the_asked_law_comes_in(laws):
-    for key, law in LAWS.items():
+    # 노드의 낱말 검색을 끄면 원문만 찾으므로, 법의 이름은 그 노드를 읽어야 안다.
+    for (at, (key, law)), args in product(enumerate(LAWS.items()), ({}, {"use_bm25": False})):
         with _first(laws.hybrid):
-            got, warnings = _query(laws, f"{law} 시행령 제71조와 제72조")
+            got, warnings = _query(laws, f"{law} 시행령 제71조와 제72조", **args)
         assert set(got) == {"guide0", "guide1", f"{key}71", f"{key}72"} and not warnings
-        assert f"신고일은 {len(key) * 72}일이다." in got[f"{key}72"]["text"]
+        assert f"신고일은 {len(law) * 72 + at}일이다." in got[f"{key}72"]["text"]
     # 다른 법에만 있는 번호는 넣지 않는다.
     with _first(laws.hybrid):
         got, warnings = _query(laws, "온실관리법 시행령 제71조와 제73조")
@@ -394,7 +396,7 @@ def test_the_articles_of_a_question(question, queries):
     ("제72조", "제72조(업무)\n① 한다.", (), 3), ("제72조", "제71조(대상)\n① 한다.\n제72조(업무)\n① 한다.", (), 3),
     ("제72조", "제72조 업무의 범위", (), 3), ("제72조", "온실관리법 제72조", (), 3), ("제72조", "안내서 > 온실관리법 제72조(업무)", (), 3),
     ("제72조", "제72조의2(업무)", (), 0), ("제72조", "제72조제1항에 따른 업무", (), 0), ("제72조", "제72조에 따른 업무", (), 0),
-    ("제72조", "제72조 및 제73조의 업무", (), 0), ("제72조", "제72조(업무)에 따른 자", (), 0), ("제72조", "제72조(업무) 및 제73조(등록)", (), 0),
+    ("제72조", "제72조 및 제73조의 업무", (), 0), ("제72조", "제72조(업무)에 따른 자", (), 0), ("제72조", "제72조(업무)를 어긴 자", (), 0), ("제72조", "제72조(업무) 및 제73조(등록)", (), 0),
     ("제72조", "① 법 제72조(업무) 참조", (), 0), ("제72조", "이 영 제72조(업무)", (), 0), ("제72조", "제172조(업무)", (), 0),
     ("별표 2", "[별표 2] 시설의 기준(제71조 관련)", (), 3), ("제71조", "[별표 2] 시설의 기준(제71조 관련)", (), 0), ("별표 2", "[별표 21] 시설", (), 0),
     ("온실관리법 시행령 제72조", "온실관리법 시행령 제72조(업무)", (), 3), ("온실관리법 시행령 제72조", "온실관리법 제72조(업무)", (), 0),

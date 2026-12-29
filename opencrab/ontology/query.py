@@ -2094,7 +2094,7 @@ class HybridQuery:
             find_article=functools.partial(
                 _find_article, functools.partial(search, limit=_ARTICLE_HITS, words_only=True),
                 [[chosen["pack_id"]], pack_ids] if joins and chosen is not None else [pack_ids],
-            ) if use_bm25 or use_fts else None,
+            ),
             # Two steps can need the same node, and so can the answer after a failed model. Each node is read once.
             read_shown=functools.cache(
                 lambda key: targets.nodes[key] if key in targets.nodes else read_node(key, pack_ids)
