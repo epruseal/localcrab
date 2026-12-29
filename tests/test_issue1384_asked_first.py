@@ -142,9 +142,18 @@ def test_a_comment_with_the_article_in_it_does_not_take_its_place(dep, tmp_path)
     with _first(dep.hybrid, "guide0", "guide1", "note", "a72"):
         got, _warnings = _query(dep, "제72조")
     assert [*got] == ["guide0", "a72", "guide1", "note"]
-    with _first(dep.hybrid):  # 둘 다 창 밖이면 조문을 넣는다.
-        got, _warnings = _query(dep, "제72조")
-    assert [*got][1] == "a72" and "note" not in got
+
+
+def test_the_search_takes_the_article_and_not_a_comment(dep, tmp_path):  # noqa: F811
+    """둘 다 창 밖이면 낱말 검색에서 해설이 앞서도 조문을 넣는다. 조문이 다른 팩에 있어도 같다."""
+    note = "해설서\n온실관리법 제72조(신고) 풀이\n온실관리법 제73조(등록) 풀이\n온실관리법 제72조 제73조"
+    long = "\n" + "관리자는 바뀐 것을 관청에 알리고 기록을 남긴다. " * 12
+    _fill(dep, tmp_path, {**GUIDES, "note": note, "own": f"온실관리법 제72조(신고){long}"})
+    _fill(dep, tmp_path, {"other": f"온실관리법 제73조(등록){long}"}, pack=SECOND)
+    for number, wanted in (("제72조", "own"), ("제73조", "other")):
+        with _first(dep.hybrid):
+            got, _warnings = _query(dep, f"온실관리법 {number}", pack_ids=[PACK, SECOND], auto_pack=False)
+        assert [*got][1] == wanted and "note" not in got
 
 
 def test_a_folded_member_does_not_make_the_first_line():
