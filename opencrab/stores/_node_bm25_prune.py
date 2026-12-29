@@ -8,8 +8,9 @@ computation.
 
 Term-at-a-time MaxScore: terms are taken in descending upper bound. When the
 upper bound of the pending terms falls below the k-th lower bound, the search
-takes no new documents. Candidates get the pending terms from a posting scan
-or from re-tokenising their current row.
+takes no new documents. Candidates get the pending terms from a posting scan.
+Every count comes from the index, as in the full computation. The current text of a
+document can differ from it (#1480).
 
 Every function reads inside the caller's read transaction. Nothing is written.
 """
@@ -20,7 +21,6 @@ import json
 import math
 import sqlite3
 from collections import Counter
-from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -32,13 +32,7 @@ from opencrab.stores._sql_dialect import SQLITE
 FULL_SCAN_CF_MAX = 50_000
 PRUNE_MAX_TERMS = 4096
 
-# Cost estimates in microseconds (design 6.3). They choose paths, not results.
-SCAN_US = 0.25           # one posting occurrence
-RETOK_BASE_US = 50.0     # re-tokenising one document
-RETOK_TOKEN_US = 1.0     # plus one stored token
-SEED_BUDGET_US = 30_000.0
-SEED_MAX = 400
-SEEN_KEYS = 64_000_000   # from this document key on, no array has a place for each key
+SEEN_KEYS = 64_000_000  # from this document key on, no array has a place for each key
 
 
 class PruneFallbackError(Exception):
@@ -47,13 +41,6 @@ class PruneFallbackError(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
-
-
-class StaleTextError(Exception):
-    """The current text of this many candidates has other terms than the index (#1480)."""
-
-
-RowToNode = Callable[[Any], dict[str, Any]]
 
 
 def eligible(n_terms: int, cf_sum: int, limit: int, idf: dict[str, float]) -> bool:
@@ -110,17 +97,6 @@ def _kth(values: np.ndarray, k: int) -> float:
     if values.size < k:
         return -math.inf
     return float(np.partition(values, values.size - k)[values.size - k])
-
-
-def _topk_index(values: np.ndarray, k: int) -> np.ndarray:
-    """Indices of the k largest values (ties broken arbitrarily)."""
-    if values.size <= k:
-        return np.arange(values.size)
-    return np.argpartition(values, values.size - k)[values.size - k:]
-
-
-def _retok_cost(dls: np.ndarray) -> float:
-    return float(RETOK_BASE_US * dls.size + RETOK_TOKEN_US * float(dls.sum()))
 
 
 def pack_member(expr: str, placeholder: str, packs: list[str]) -> tuple[str, str]:
@@ -193,20 +169,15 @@ class _Candidates:
         self.dls = empty
         self.order = empty
         self.part = np.zeros(0, dtype=np.float64)
-        self.exact = np.zeros(0, dtype=np.float64)
-        self.has_exact = np.zeros(0, dtype=bool)
         self.count = 0
-        self.tfs: dict[str, tuple[np.ndarray, np.ndarray]] = {}  # term -> (order, tf) without an exact score
+        self.tfs: dict[str, tuple[np.ndarray, np.ndarray]] = {}  # term -> (order, tf)
         # name of ``Slots`` -> (place, order, contribution) of each term of the name (#1154)
         self.shares: dict[str, list[tuple[int, np.ndarray, np.ndarray]]] = {}
-
-    def lower(self) -> np.ndarray:
-        return np.where(self.has_exact, self.exact, self.part)
 
     def keep(self, mask: np.ndarray) -> None:
         if mask.all():
             return
-        for name in ("keys", "dls", "order", "part", "exact", "has_exact"):
+        for name in ("keys", "dls", "order", "part"):
             setattr(self, name, getattr(self, name)[mask])
 
     def add(self, keys: np.ndarray, dls: np.ndarray) -> None:
@@ -216,11 +187,9 @@ class _Candidates:
         self.order = np.concatenate((self.order, np.arange(self.count, self.count + n)))
         self.count += n
         self.part = np.concatenate((self.part, np.zeros(n)))
-        self.exact = np.concatenate((self.exact, np.zeros(n)))
-        self.has_exact = np.concatenate((self.has_exact, np.zeros(n, dtype=bool)))
 
     def tfs_of(self, idx: np.ndarray) -> dict[str, list[int]]:
-        """The tf of each scanned term in the candidates ``idx``, which have no exact score."""
+        """The tf of each scanned term in the candidates ``idx``."""
         order = self.order[idx]
         return {term: _lookup(*held, order).tolist() for term, held in self.tfs.items()}
 
@@ -232,7 +201,6 @@ def _more(place: int, share: np.ndarray, part: np.ndarray) -> np.ndarray:
 
 def select(
     conn: sqlite3.Connection,
-    row_to_node: RowToNode,
     *,
     names: dict[str, str],
     q_terms: list[str],
@@ -243,15 +211,11 @@ def select(
     pack_set: list[str],
     spaces: list[str] | None,
     limit: int,
-    max_text_chars: int | None,
-    node_terms: Callable[[dict[str, Any], int | None], list[str]],
-    node_columns: str,
     stats: dict[str, Any] | None = None,
     cache: Any | None = None,
     row_cond: str | None = None,
     slots: Slots | None = None,
     scope: Any | None = None,
-    read_texts: bool = True,
 ) -> list[tuple[float, str, str, str]]:
     """Return ``(score, updated_at, space, node_id)`` in search order.
 
@@ -260,12 +224,10 @@ def select(
     ties (design 6.4). Raises ``PruneFallbackError`` when a consistency check fails.
     ``cache`` is a ``_node_bm25_cache.Session`` or ``None``. With a session, a heavy
     term's posting arrays come from the cache and a scan of such a term costs nothing
-    (#667 design 5.3). The cost changes the path only, never the result.
+    (#667 design 5.3). The cost changes the sequence of the scans only, never the result.
     ``slots`` are the terms that say one name or word; a document gets one share for them (#1062, #1154).
     ``scope`` is a ``_node_bm25_scope.ScopeDocs`` or ``None``. With it, the documents of a term come
     from the MATCH set that the scope df read (#1215).
-    ``read_texts`` lets the search count terms in the current text of a candidate. When one text differs
-    from the index, the others are in doubt too: ``StaleTextError`` asks for a search without texts (#1480).
     """
     slots = slots or {}
     fts, vinst, docs = names["fts"], names["vinst"], names["docs"]
@@ -276,13 +238,12 @@ def select(
     # so its rounding error is relative to the value. rho covers it many times.
     rho = 2.0 ** -30 * (len(q_terms) + 32)
     pending = sorted(idf, key=lambda t: (-ub[t], t))
-    want = set(idf)
     cand = _Candidates()
     seen = _Seen()
     posted = _Seen()  # The documents of the scanned postings.
     closed = False
     log = stats if stats is not None else {}
-    log.update({"postings": 0, "retokenised": 0, "admitted": 0, "terms": len(pending),
+    log.update({"postings": 0, "admitted": 0, "terms": len(pending),
                 "cache_hits": 0, "cache_stores": 0})
 
     def new_docs(term: str) -> tuple[np.ndarray, np.ndarray]:
@@ -300,9 +261,6 @@ def select(
         ok = scope.accepted(keys, spaces, row_cond)
         return keys[ok], dl[ok]
 
-    def text_cost(dls: np.ndarray) -> float:
-        return _retok_cost(dls) if read_texts else math.inf
-
     def scan_cf(term: str) -> int:
         """Occurrences that a scan of ``term`` reads. None when its arrays are cached."""
         return 0 if cache is not None and cache.has_postings(term) else cf[term]
@@ -318,33 +276,8 @@ def select(
             log["cache_stores"] += 1
         return found
 
-    def retokenise(idx: np.ndarray, must_hold: str | None = None, first_new: int = -1) -> None:
-        keys = [int(x) for x in cand.keys[idx]]
-        where: dict[int, tuple[str, str]] = {}
-        for key, space, node_id in _doc_rows(conn, docs, "space, node_id", keys):
-            where[int(key)] = (space, node_id)
-        scanned = cand.tfs_of(idx)
-        stale = 0
-        for i, (j, key) in enumerate(zip(idx, keys)):
-            if key not in where:
-                raise PruneFallbackError("docs row")
-            row = conn.execute(
-                f"SELECT {node_columns} FROM doc_nodes WHERE space=? AND node_id=?", where[key]
-            ).fetchone()
-            if row is None:
-                raise PruneFallbackError("node row")
-            terms = node_terms(row_to_node(row), max_text_chars)
-            tf_map = Counter(t for t in terms if t in want)
-            stale += (len(terms) != int(cand.dls[j]) or any(tf_map[term] != tfs[i] for term, tfs in scanned.items())
-                      or (must_hold is not None and j >= first_new and not tf_map[must_hold]))
-            cand.exact[j] = bm25_score(q_terms, tf_map, idf, int(cand.dls[j]), avgdl, slots)
-            cand.has_exact[j] = True
-        log["retokenised"] += len(keys)
-        if stale:
-            raise StaleTextError(stale)
-
     def add_tf(term: str, tf: np.ndarray) -> None:
-        rows = np.flatnonzero((tf > 0) & ~cand.has_exact)
+        rows = np.flatnonzero(tf > 0)
         order = cand.order[rows]
         cand.tfs[term] = (order, tf[rows])
         part = _contrib(tf[rows], cand.dls[rows], idf[term], mult[term], avgdl)
@@ -365,21 +298,10 @@ def select(
     while pending:
         rest = math.fsum(ub[t] for t in pending)
         if cand.keys.size:
-            top = _topk_index(cand.lower(), k)
-            top = top[~cand.has_exact[top]]
-            if 0 < top.size <= SEED_MAX and text_cost(cand.dls[top]) <= SEED_BUDGET_US:
-                retokenise(top)
-            theta = _kth(cand.lower(), k)
-            upper = np.where(cand.has_exact, cand.exact, cand.part + rest)
-            cand.keep(upper * (1 + rho) >= theta * (1 - rho))
+            theta = _kth(cand.part, k)
+            cand.keep((cand.part + rest) * (1 + rho) >= theta * (1 - rho))
             closed = closed or theta * (1 - rho) > rest * (1 + rho)
-        nonexact = np.flatnonzero(~cand.has_exact)
         if closed:
-            scan_cost = SCAN_US * sum(scan_cf(t) for t in pending)
-            if text_cost(cand.dls[nonexact]) <= scan_cost:
-                if nonexact.size:
-                    retokenise(nonexact)
-                break
             term = max(pending, key=lambda t: (ub[t] / max(scan_cf(t), 1), t))
             pending.remove(term)
             p_keys, p_tf = postings(term)
@@ -392,13 +314,6 @@ def select(
         # A document of a scanned term must come with that term (#1215). A later one has no tf of it.
         if not posted.take(new_keys).all():
             raise PruneFallbackError("tf")
-        if text_cost(new_dl) + text_cost(cand.dls[nonexact]) < SCAN_US * scan_cf(term):
-            start = cand.keys.size
-            cand.add(new_keys, new_dl)
-            idx = np.concatenate((nonexact, np.arange(start, cand.keys.size)))
-            if idx.size:
-                retokenise(idx, must_hold=term, first_new=start)
-            continue  # Documents taken later cannot hold this term (design 6.4, 1).
         p_keys, p_tf = postings(term)
         log["postings"] += 1
         posted.take(p_keys)
@@ -411,17 +326,13 @@ def select(
 
     if cand.keys.size == 0:
         return []
-    low = cand.lower()
-    chosen = np.flatnonzero(low >= _kth(low, k) * (1 - 2 * rho))
+    chosen = np.flatnonzero(cand.part >= _kth(cand.part, k) * (1 - 2 * rho))
     log["chosen"] = int(chosen.size)
     scored_idx: list[tuple[float, int]] = []
     scanned = cand.tfs_of(chosen)
     for i, j in enumerate(chosen):
-        if cand.has_exact[j]:
-            score = float(cand.exact[j])
-        else:
-            tf_map = {t: tfs[i] for t, tfs in scanned.items() if tfs[i] > 0}
-            score = bm25_score(q_terms, tf_map, idf, int(cand.dls[j]), avgdl, slots)
+        tf_map = {t: tfs[i] for t, tfs in scanned.items() if tfs[i] > 0}
+        score = bm25_score(q_terms, tf_map, idf, int(cand.dls[j]), avgdl, slots)
         if score > 0:
             scored_idx.append((score, int(cand.keys[j])))
     info: dict[int, tuple[str, str, str]] = {}

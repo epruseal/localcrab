@@ -1068,31 +1068,17 @@ def _search(
         and os.getenv("OPENCRAB_BM25_PRUNE", "1") != "0"
         and _prune.eligible(len(q_terms), sum(cfs.values()), limit, indexed)
     ):
-        def texts_ok() -> bool:
-            return session is None or session.scope_get(("stale",)) == (0,)
-
-        for read_texts in (True, False) if texts_ok() else (False,):
-            try:
-                pruned = _prune.select(
-                    conn, row_to_node,
-                    names={"fts": FTS, "vinst": VINST, "docs": DOCS},
-                    q_terms=q_terms, idf=indexed, df=dfs, cf=cfs, avgdl=avgdl,
-                    pack_set=pack_set, spaces=spaces, limit=limit,
-                    max_text_chars=max_text_chars,
-                    node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=session,
-                    row_cond=row_cond, slots=slots, scope=scope, read_texts=read_texts,
-                )
-                # The arrays that a search without texts keeps can hide a text that differs from another thread's search.
-                if read_texts and not texts_ok():
-                    continue
-                return render(with_respelled(pruned, limit), strict=True), warnings
-            except _prune.StaleTextError as exc:
-                logger.warning("node BM25 search uses the index only: the text of %d candidates differs from it", exc.args[0])
-                if session is not None:
-                    session.scope_put(("stale",), (1,))
-            except _prune.PruneFallbackError as exc:
-                logger.warning("node BM25 pruned search fell back to the full scan: %s", exc.reason)
-                break
+        try:
+            pruned = _prune.select(
+                conn,
+                names={"fts": FTS, "vinst": VINST, "docs": DOCS},
+                q_terms=q_terms, idf=indexed, df=dfs, cf=cfs, avgdl=avgdl,
+                pack_set=pack_set, spaces=spaces, limit=limit,
+                cache=session, row_cond=row_cond, slots=slots, scope=scope,
+            )
+            return render(with_respelled(pruned, limit), strict=True), warnings
+        except _prune.PruneFallbackError as exc:
+            logger.warning("node BM25 pruned search fell back to the full scan: %s", exc.reason)
     return render(with_respelled(full_scored()), strict=False), warnings
 
 
