@@ -120,6 +120,8 @@ def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[fl
         return make(texts)
     keys = [_key(store, text) for text in texts]
     found: dict[tuple[int, int, str], array[float] | None] = {}  # ``None``은 쓸 수 없는 벡터를 받은 글이다.
+    # 적재에서는 쓸 수 없는 벡터를 받은 글을 다시 묻지 않는다. 그 글만 물은 답이 서버를 쉬게 할 수 있다(#1476).
+    refused = table.failures if table.max_bytes is not None else table.load.failures if table.load is not None else {}
     missing = []
     for key in dict.fromkeys(keys):
         if key in table.vectors and not table.renew:
@@ -128,9 +130,10 @@ def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[fl
         if table.load is not None and key in table.load.vectors:
             found[key] = table.load.vectors[key]
             continue
-        if key in table.failures and not table.retry:
-            if not isinstance(table.failures[key], InvalidEmbeddingError):
-                raise table.failures[key]
+        failure = refused.get(key) or (None if table.retry else table.failures.get(key))
+        if failure is not None:
+            if not isinstance(failure, InvalidEmbeddingError):
+                raise failure
             found[key] = None
             continue
         missing.append(key)
@@ -157,7 +160,6 @@ def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[fl
             elif vector is None and table.preparing:
                 table.failures[key] = InvalidEmbeddingError([None])
                 table.size += sys.getsizeof(key[-1]) + _ENTRY_BYTES
-    # 표에서 찾은 글과 되풀이한 글까지 부른 쪽의 자리에 놓는다.
     answer = [None if (vector := found[key]) is None else list(vector) for key in keys]
     if any(vector is None for vector in answer):
         raise InvalidEmbeddingError(answer)
@@ -355,14 +357,13 @@ def embedded_first(store: Any, texts: Sequence[str]) -> Iterator[None]:
 
     저장소마다 따로 커밋하는 배치에서 임베딩하는 동안 프로세스가 죽어도 그래프에만 행이 남지 않는다.
     요청의 표가 이미 열려 있으면 그 표를 쓰고, 이미 준비한 글은 다시 만들지 않는다. 적재의 표가 열려 있으면
-    이 쓰기만의 표를 연다. 여기서 난 실패가 같은 글을 쓰는 뒤의 행까지 실패시키지 않는다. 준비할 때 쓸 수 없는
-    벡터를 받은 글은 이 표에서도 다시 묻지 않는다(#1465).
+    이 쓰기만의 표를 연다. 여기서 난 실패가 같은 글을 쓰는 뒤의 행까지 실패시키지 않는다.
     """
     table = _current.get()
     if table is None:
         table = _Table()
     elif table.max_bytes is not None:
-        table = _Table(load=table, failures=dict(table.failures), locked=table.locked, reason=table.reason, inside=table.inside)
+        table = _Table(load=table, locked=table.locked, reason=table.reason, inside=table.inside)
     with nullcontext() if table is _current.get() else _open(table):
         # 준비가 이미 실패한 글은 쓰기가 자기 차례에 그 예외를 올린다.
         prepare(store, [texts], retry=False)

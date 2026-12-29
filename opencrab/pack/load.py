@@ -5763,7 +5763,7 @@ def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written, *,
     def write_slots(batch: list[tuple[str, tuple[str, dict]]], *, retry: bool = False) -> None:
         nonlocal done
         texts = [text for _node_id, (text, _meta) in batch]
-        with embeddings.embedded_first(vec, texts), write_unit():
+        with write_unit():
             try:
                 vec.upsert_texts(texts=texts, metadatas=[meta for _node_id, (_text, meta) in batch],
                                  ids=[node_id for node_id, _slot in batch])
