@@ -991,21 +991,26 @@ def _fold_session_texts(items: list[dict[str, Any]], texts: dict[str, str]) -> l
     return out
 
 
+# The text of a node in the word index also has these two properties (``bm25._node_text``). They are no words of the node.
+_STAMPS_RE = re.compile(r"\b(?:pack|owner) id \S+")
+
+
 @observed("vote")
 def _vote(items: list[dict[str, Any]], question: str = "") -> dict[str, Any] | None:
     """The pack that the first results point to, or None without results (#1205).
 
     Each of the first ``_VOTERS`` results gives ``1 / (60 + rank)`` to its pack, and to the
     packs of the results folded into it. If one or more of them have a sure name of ``question``
-    in their text or node id, only those vote (#1424). The pack with the highest sum wins, and
-    the first one of equal sums. ``score`` is its share of the votes. No pack is searched for
-    this, so the choice costs little and a question that has results always has a pack.
+    in their text or node id, only those vote (#1424). The name of a pack does not count. The pack
+    with the highest sum wins, and the first one of equal sums. ``score`` is its share of the votes.
+    No pack is searched for this, so the choice costs little and a question that has results always
+    has a pack.
     """
     voters = list(enumerate(map(_held, items[:_VOTERS]), 1))
     if (names := name_finder(question)) is not None:
         voters = [
             (rank, held) for rank, held in voters
-            if any(names(each.get("text") or "", each.get("node_id") or "") for each in held)
+            if any(names(_STAMPS_RE.sub(" ", each.get("text") or ""), each.get("node_id") or "") for each in held)
         ] or voters
     votes: dict[str, float] = {}
     for rank, held in voters:

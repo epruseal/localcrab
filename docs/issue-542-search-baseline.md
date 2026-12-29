@@ -29,7 +29,7 @@
 
 결합 결과는 레그 결과의 rerank, 동일 본문 접기(#482), 레그 상위의 반환 창 보장(#556, #571. BM25와 FTS 상위 2를 후보로 창 크기의 절반까지 보호하고, 창 밖에 남은 BM25와 FTS 1위는 `fusion:` 경고로 알린다(#1275). 계약은 `docs/ARCHITECTURE.md`의 "결합 결과의 레그 상위" 소절이다), 상위 `limit` 자르기의 결과다.
 
-권한 경계는 `read_scope`(주체가 소유하거나 `private`가 아닌 `ready` 팩)와 `in_pack_scope`(엄격한 `pack_id` 일치)로 정해진다. `resolve_packs`는 명시 `pack_ids`를 `narrow`로 읽기 범위와 교차한다. 하나라도 빠지면 `pack_ids_out_of_scope` 경고를 낸다. 교차 결과가 비면 `HybridQuery.query`는 store를 부르지 않고 빈 결과를 낸다. 팩을 명시하지 않으면 읽기 범위 전체가 대상이다. `auto_pack`이면 읽기 범위 전체에서 찾고, 첫 결과들이 몰린 팩에서 한 번 더 찾아 두 순위를 번갈아 싣는다(#1205).
+권한 경계는 `read_scope`(주체가 소유하거나 `private`가 아닌 `ready` 팩)와 `in_pack_scope`(엄격한 `pack_id` 일치)로 정해진다. `resolve_packs`는 명시 `pack_ids`를 `narrow`로 읽기 범위와 교차한다. 하나라도 빠지면 `pack_ids_out_of_scope` 경고를 낸다. 교차 결과가 비면 `HybridQuery.query`는 store를 부르지 않고 빈 결과를 낸다. 팩을 명시하지 않으면 읽기 범위 전체가 대상이다. `auto_pack`이면 읽기 범위 전체에서 찾고, 첫 결과들이 몰린 팩에서 한 번 더 찾아 두 순위를 번갈아 싣는다(#1205). 질문의 이름이 든 첫 결과가 있으면 그것들만 보고 고른다(#1424).
 
 ## 3. 목표 규모와 단계
 

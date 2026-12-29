@@ -126,14 +126,30 @@ def test_a_question_without_a_found_name_has_the_same_answer(fill, monkeypatch, 
     assert got == before and got.selected_packs[0]["pack_id"] == OTHER
 
 
+@pytest.mark.parametrize("written", ["신형AB-125", "AB-125모델", "AB-125"])
+def test_a_text_with_the_code_as_asked_votes(fill, written):
+    """바른 팩의 글 여섯과 다른 팩의 글 하나가 질문과 같은 꼴을 적었다. 여섯을 놓치면 하나가 팩을 고른다."""
+    rows = {NAMED: {f"spec{i}": f"{written} 브레이크 패드 부품 번호 표 {i}" for i in range(6)},
+            "flea-market": {"ask0": "중고 AB-125 패드 나눔합니다", **{f"ask{i}": f"중고 의자 나눔합니다 {i}" for i in range(1, 6)}},
+            ETC: _rows(0)[ETC]}
+    got = _ask(fill(rows), "AB-125 브레이크 패드 부품 번호", pack_ids=[*rows])
+    assert [p["pack_id"] for p in got.selected_packs] == [NAMED], _ids(got)
+
+
+def test_the_name_of_a_pack_does_not_vote(fill):
+    rows = {OTHER: _rows(0)[OTHER], ETC: _rows(0)[ETC], "ab125-notes": {f"memo{i}": f"창고 브레이크 점검 일지 {i}" for i in range(6)}}
+    got = _ask(fill(rows), pack_ids=[*rows])
+    assert [p["pack_id"] for p in got.selected_packs] == [OTHER], _ids(got)
+
+
 # ───────────────────── 표를 세는 규칙 ─────────────────────
 
 
-def _item(pack: str, text: str = "다른 글", node_id: str = "x", folded: tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:
+def _item(pack: str, text: str | None = "다른 글", node_id: str | None = "x", folded: tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:
     return {"node_id": node_id, "text": text, "metadata": {"pack_id": pack}, **({"_folded_members": [*folded]} if folded else {})}
 
 
-def _counted(question: str, **last: str) -> bool:
+def _counted(question: str, **last: Any) -> bool:
     """앞의 아홉은 이름이 없는 팩 z의 것이고 열째만 팩 a의 것이다. 열째에서 이름을 찾으면 a를 고른다."""
     chosen = _vote([*[_item("z", node_id=f"z{i}") for i in range(9)], _item("a", **last)], question)
     assert chosen is not None and (chosen["score"] == 1.0) is (chosen["pack_id"] == "a")
@@ -147,7 +163,11 @@ def _counted(question: str, **last: str) -> bool:
     # 코드의 다른 꼴(#1332).
     ("AB125 패드", "AB-125는 가볍다", True), ("AB125 패드", "ab 125 제원", True), ("AB-125 패드", "AB125 제원", True),
     ("AB 125 패드", "AB-125 제원", True), ("ab_125 패드", "AB-125 제원", True), ("AB-125 패드", "AB-126 제원", False),
-    ("AB125 패드", "신형AB-125", False), ("AB125 패드", "ab 125개", False), ("AB-125 패드", "AB-125호", False),
+    ("AB125 패드", "신형AB-125", False), ("AB125 패드", "ab 125개", False), ("AB125 패드", "AB-125호", False),
+    ("AB-125 패드", "AB125호", False), ("AB-125 패드", "신형AB125", False), ("AB-12-34 패드", "AB1234", False),
+    # 질문에 적힌 꼴이면 앞뒤에 한글이 붙어도 센다. 빈칸은 어느 말과 수든 이으므로 뺀다.
+    ("AB-125 패드", "신형AB-125", True), ("AB-125 패드", "AB-125모델", True), ("AB-12-34 패드", "신형ab-12-34", True),
+    ("AB-125 패드", "XAB-125", False), ("AB 125 패드", "AB 125개", False), ("AB 125 패드", "다른 글", False),
     # 글에 코드의 뒤쪽만 있을 수 있다.
     ("QX-G991N 전지", "G991N 전지", True),
     # 숫자가 없는 이름.
@@ -157,7 +177,10 @@ def _counted(question: str, **last: str) -> bool:
     ("Lantern 오류", "Lantern", False), ("220V 배선", "220V", False), ("ABS 2007 배선", "ABS 2007", False), ("AB125 ABS 2007 배선", "ABS 2007", False), ("", "AB125", False),
     ("AB-125(AB 125) 패드", "AB125", False),  # 두 꼴로 적은 코드는 이름으로 읽지 않는다(#1332).
     # 이름이 둘이면 하나만 있어도 된다.
-    ("AB125 M8x40 볼트", "M8x40 토크", True),
+    ("AB125 M8x40 볼트", "M8x40 토크", True), ("AB125 CD-250 볼트", "CD250 토크", True),
+    # 팩 id와 주인의 id는 낱말 색인의 글에 있어도 노드의 글이 아니다.
+    ("AB125 패드", "점검 일지 pack id ab125-notes owner id usr-ab125", False), ("AB125 패드", "pack id notes owner id usr AB125", True),
+    ("AB125 패드", None, False),
 ])
 def test_the_name_in_a_text(question, text, found):
     assert _counted(question, text=text) is found
@@ -167,6 +190,8 @@ def test_the_name_in_a_text(question, text, found):
     ("AB125 패드", "scooter_ab125_2010", True), ("AB125 패드", "scooter:AB-125:2010", True), ("AB-125 패드", "scooter_ab_125", True),
     ("AB125 패드", "scooter_ab1250", False), ("AB125 패드", "scooter_125", False),
     ("lantern_sync 오류", "src_lantern_sync_v2", True), ("lantern_sync 오류", "src_lantern_syncer", False),
+    ("lanternSync 오류", "src_LanternSync", True), ("AB-125 패드", "scooter_AB125", True), ("AB-125 패드", "scooter-ab-125", True),
+    ("A100 전지", "a_100", True), ("A100 전지", "doc_a_100_2", True), ("AB 125 패드", "scooter_ab_125", True), ("AB125 패드", None, False),
 ])
 def test_the_name_in_a_node_id(question, node_id, found):
     assert _counted(question, node_id=node_id) is found
