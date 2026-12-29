@@ -3750,8 +3750,9 @@ def _chunk_text_change(live, text) -> str | None:
 def _same_chunk_meta(stored: dict, meta: dict) -> bool:
     if same_json(stored, meta):
         return True
-    try:  # JSONB가 돌려주는 10**23은 파이썬에서 1e23과 같지 않다.
-        return _canon_json(stored) == _canon_json(meta)
+    try:  # JSONB가 돌려주는 10**23은 파이썬에서 1e23과 같지 않다. 느린 비교는 다르다고 나온 값에만 한다.
+        return stored.keys() == meta.keys() and all(
+            same_json(value, meta[key]) or _canon_json(value) == _canon_json(meta[key]) for key, value in stored.items())
     except (ValueError, RecursionError):
         return False
 
