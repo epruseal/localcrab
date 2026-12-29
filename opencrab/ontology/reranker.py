@@ -33,7 +33,7 @@ from opencrab.common.provenance import text_properties
 from opencrab.observability.search_trace import observed
 from opencrab.ontology.bm25 import bm25_score, name_slots, query_idf
 from opencrab.ontology.code_spell import as_asked
-from opencrab.ontology.text_cues import HANGUL_RE, WordCounts
+from opencrab.ontology.text_cues import HANGUL_RE, WordCounts, found_cues
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
 from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
@@ -66,11 +66,6 @@ _SOURCE_WEIGHTS = {
 }
 
 
-def _query_has_relation_intent(query: str) -> bool:
-    q = query.lower()
-    return any(cue in q for cue in _RELATION_CUES)
-
-
 def _item_text(item: dict[str, Any]) -> str:
     parts = [str(item.get("text") or "")]
     metadata = item.get("metadata") or {}
@@ -87,19 +82,18 @@ def _item_text(item: dict[str, Any]) -> str:
         parts.append(str(graph_context))
     except Exception:
         pass
-    return " ".join(parts).lower()
+    return " ".join(parts)
 
 
-def _intent_boost(query: str, item: dict[str, Any]) -> float:
-    if not _query_has_relation_intent(query):
+def _intent_boost(cues: list[str], item: dict[str, Any]) -> float:
+    """``cues``는 질문에 있는 관계 단서다. 하나도 없으면 가산이 없다."""
+    if not cues:
         return 1.0
 
     source = str(item.get("source") or "hybrid")
     sources = set(item.get("sources") or [source])
     boost = max(_SOURCE_WEIGHTS.get(str(candidate), 1.0) for candidate in sources)
-    haystack = _item_text(item)
-
-    matched_cues = sum(1 for cue in _RELATION_CUES if cue in query.lower() and cue in haystack)
+    matched_cues = len(found_cues(_item_text(item), cues))
     if matched_cues:
         boost += min(0.24, matched_cues * 0.08)
     if "graph" in sources:
@@ -270,6 +264,7 @@ class Reranker:
             bm25_cross = _cross_scores(query, {nid: item.get("text") or "" for nid, item in all_results.items()}, counts)
 
         # Final score fusion
+        cues = found_cues(query, _RELATION_CUES)
         final: list[tuple[str, float]] = []
         for nid in all_results:
             rrf = rrf_scores.get(nid, 0.0) / max_rrf
@@ -280,7 +275,7 @@ class Reranker:
             source_count = len(all_results[nid].get("sources") or [])
             if source_count > 1:
                 score += min(0.1, 0.04 * (source_count - 1))
-            score *= _intent_boost(query, all_results[nid])
+            score *= _intent_boost(cues, all_results[nid])
             final.append((nid, round(score, 4)))
 
         final.sort(key=lambda x: x[1], reverse=True)

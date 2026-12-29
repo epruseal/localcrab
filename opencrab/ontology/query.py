@@ -61,6 +61,7 @@ from opencrab.ontology.text_cues import (
     SURE_NAMES,
     WordCounts,
     WordHits,
+    found_cues,
     join_jamo,
     name_finder,
     query_terms,
@@ -460,15 +461,10 @@ def _vector_request_size(limit: int, *, overfetch: bool) -> int:
     return max(base * _VECTOR_OVERFETCH, 20)
 
 
-def _contains_any(text: str, cues: tuple[str, ...]) -> bool:
-    lowered = text.lower()
-    return any(cue in lowered for cue in cues)
-
-
 def _profile_for_query(question: str, limit: int, graph_depth: int) -> _QueryProfile:
     """Use higher recall for relationship and multi-hop questions."""
-    relation_intent = _contains_any(question, _RELATION_QUERY_CUES)
-    multihop_intent = _contains_any(question, _MULTIHOP_QUERY_CUES)
+    relation_intent = bool(found_cues(question, _RELATION_QUERY_CUES))
+    multihop_intent = bool(found_cues(question, _MULTIHOP_QUERY_CUES))
     depth = min(graph_depth, MAX_GRAPH_DEPTH)
     if relation_intent:
         depth = max(depth, 2)
