@@ -647,8 +647,8 @@ def _leg(*texts: str) -> list[dict[str, Any]]:
 
 def test_the_cross_score_reads_only_the_start_of_a_text(monkeypatch):
     lengths: list[int] = []
-    real = reranker._tokenize
-    monkeypatch.setattr(reranker, "_tokenize", lambda text: lengths.append(len(text)) or real(text))
+    real = reranker.count_terms
+    monkeypatch.setattr(reranker, "count_terms", lambda text, want: lengths.append(len(text)) or real(text, want))
     texts = ["짧은 글", "가 나 " * 50_000, "다" * _CROSS_CHARS]
     ranked = Reranker().rerank("짧은 글", [_leg(*texts)], top_k=None)
     assert lengths == [4, _CROSS_CHARS, _CROSS_CHARS] and _CROSS_CHARS == 4000
