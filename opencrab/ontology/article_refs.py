@@ -318,15 +318,16 @@ class _Law:
         1.5 when another word is before the same end: "푸른 새싹관리법" is not "붉은 새싹관리법", but in "보관 절차 새싹관리법" the word is a topic.
         """
         plain, said = _plain(name), _plain(self.said)
-        if _WHOLE_NAME.fullmatch(self.words[0]) and _plain(name[-len(self.words):]) == "".join(self.words):
-            asked, stored = _word_before(self.said, self.words), _word_before(name, self.words)
-            if asked and len(name) == len(self.words):
-                return 3.5
-            return 1.5 if asked and stored and asked != stored else 4
+        asked = _WHOLE_NAME.fullmatch(self.words[0]) and _word_before(self.said, self.words)
+        if asked and plain == "".join(self.words):
+            return 3.5
         if any(_plain(self.said[-n:]) == plain for n in range(1, len(self.said) + 1)):
             return 4
         if any(_plain(name[-n:]) == said for n in range(1, len(name))):  # The question has only the end of the name.
             return 4
+        if _WHOLE_NAME.fullmatch(self.words[0]) and _plain(name[-len(self.words):]) == "".join(self.words):
+            stored = _word_before(name, self.words)
+            return 1.5 if asked and stored and asked != stored else 4
         # "산안법" is short for "산업안전보건법": each letter begins a part. "공공기관운영법" begins "공공기관의 운영에 관한 법률".
         short, *under = self.words
         long = ".+".join(short) if len(short) == 3 else short[:-1] + ".*에관한법"
