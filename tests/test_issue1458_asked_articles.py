@@ -175,6 +175,18 @@ def _first(hq: Any, *shown: str):
         yield
 
 
+GUIDE_TITLES = {key: f"{TOPIC} {key}" for key in GUIDES}
+
+
+@contextmanager
+def _titles_only(hq: Any):
+    """주제가 든 긴 질문에서는 노드 색인만 찾는다."""
+    fts = hq._fts_search
+    with patch.object(hq, "_vector_search", return_value=[]), patch.object(
+            hq, "_fts_search", lambda question, *args, **kw: [] if question.startswith(TOPIC) else fts(question, *args, **kw)):
+        yield
+
+
 def _fill(dep: Any, tmp_path: Any, rows: dict[str, str], titles: dict[str, str] | None = None, pack: str = PACK) -> None:
     """원문 행과 그 노드. ``titles``가 있으면 그 노드에 제목만 둔다."""
     for key, title in (titles or {}).items():
@@ -299,13 +311,16 @@ def test_the_pack_of_the_first_result_decides_between_equal_articles(dep, tmp_pa
 
 def test_a_source_that_only_the_answer_reads_counts(dep, tmp_path):  # noqa: F811
     """어느 검색도 원문을 찾지 않았어도, 답이 그 원문을 보이면 조문이 답에 있다."""
-    _fill(dep, tmp_path, {**GUIDES, "own": "제72조(업무)\n업무"}, {"own": f"{TOPIC} 온실관리법"})
+    _fill(dep, tmp_path, {**GUIDES, "own": "제72조(업무)\n업무"}, {**GUIDE_TITLES, "own": f"{TOPIC} 온실관리법"})
     _fill(dep, tmp_path, {"b73": "제73조(신고)\n신고"}, {"b73": "온실관리법 제73조(신고)"})
-    with _first(dep.hybrid, "guide0", "guide1", "own"):
-        got, _warnings = _query(dep, "제72조", limit=3, use_fts=False)
+    with _first(dep.hybrid, "guide0", "guide1", "own"), _titles_only(dep.hybrid):
+        got, _warnings = _query(dep, "제72조", limit=3)
         assert [*got] == ["guide0", "guide1", "own"] and "제72조(업무)" in got["own"]["text"]
-        got, _warnings = _query(dep, "제72조 제73조", limit=3, use_fts=False)
+        got, _warnings = _query(dep, "제72조 제73조", limit=3)
         assert [*got] == ["guide0", "own", "b73"]
+        with patch.object(dep.hybrid, "_search", wraps=dep.hybrid._search) as search:
+            _query(dep, "제72조", limit=3)
+        assert search.call_count == 1
 
 
 def test_a_node_of_another_space_does_not_tell_the_law(dep, tmp_path):  # noqa: F811
@@ -345,13 +360,13 @@ def test_two_chunks_of_one_node_share_its_place(dep, tmp_path):  # noqa: F811
 def test_an_article_already_here_keeps_its_place(dep, tmp_path):  # noqa: F811
     """창에 있는 노드에 조각을 더한 자리와, 이름을 못 맞춘 같은 번호의 자리는 다른 조문에 내주지 않는다."""
     long = "국토의 계획 및 이용에 관한 법률"
-    _fill(dep, tmp_path, {**GUIDES, "q71": f"{long} 제71조(신고)\n신고", "a72": "온실관리법 제72조(점검)\n점검"})
+    _fill(dep, tmp_path, {**GUIDES, "q71": f"{long} 제71조(신고)\n신고", "a72": "온실관리법 제72조(점검)\n점검"}, GUIDE_TITLES)
     _node(dep, "book", {"title": "온실관리법"})
     _load(dep, tmp_path, PACK, [_chunk("book1", f"{TOPIC} 머리말", "book"), _chunk("book73", "제73조(등록)\n등록", "book")])
     with _first(dep.hybrid, "guide0", "guide1", "q71"):
         got, _warnings = _query(dep, "국토계획법 제71조, 온실관리법 제72조", limit=3)
     assert [*got] == ["guide0", "q71", "a72"]
-    with _first(dep.hybrid, "guide0", "guide1", "book"):
+    with _first(dep.hybrid, "guide0", "guide1", "book"), _titles_only(dep.hybrid):
         got, _warnings = _query(dep, "온실관리법 제73조 제72조", limit=3)
     assert [*got] == ["guide0", "book", "a72"] and "제73조(등록)" in got["book"]["text"]
 
@@ -460,6 +475,7 @@ GONG = "공공기관의 운영에 관한 법률"
     ("점검 건설기술 진흥법 제72조", "건설기술 진흥법 제72조(업무)", (), 4), ("건설기술 진흥법 제72조", "소방산업 진흥법 제72조(업무)", (), 1),
     ("절차 지방공무원 복무규정 제3조", "지방공무원 복무규정 제3조(근무)", (), 4), ("절차 지방공무원 복무규정 제3조", "국가공무원 복무규정 제3조(근무)", (), 1),
     ("복무규정 제3조", "국가공무원 복무규정 제3조(근무)", (), 4), (f"{GONG} 제3조", f"{GONG} 제3조(정의)", (), 4),
+    ("공공기관 운영에 관한 법률 제3조", f"{GONG} 제3조(정의)", (), 4),
     ("시설물의 안전 및 유지관리에 관한 특별법 제7조", "시설물의 안전 및 유지관리에 관한 특별법 제7조(점검)", (), 4),
     ("온실 안전에 관한 법률 제3조", f"{GONG} 제3조(정의)", (), 1),
     # 줄인 이름은 확실하지 않다.
