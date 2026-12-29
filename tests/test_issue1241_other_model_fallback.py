@@ -62,14 +62,30 @@ def _chain(model: str, path: str = ""):
 
 
 @pytest.mark.parametrize(("model", "version"), [
-    ("text-embedding-kure-v1", 1), ("nlpai-lab/KURE-v1", 1), ("kure", 1), ("KURE-v1-Q8_0.gguf", 1), ("kure-v1.0", 1), ("v3/kure-v1-v2", 1),
-    ("KURE-3", 3), ("KURE3", 3), ("kure/3.gguf", 3), ("kure-q8_0", 1), ("kure-8bit", 1), ("kure-1024", 1), ("kure/v20250101/m.gguf", 1),
+    ("text-embedding-kure-v1", 1), ("nlpai-lab/KURE-v1", 1), ("kure", 1), ("KURE-v1-Q8_0.gguf", 1), ("kure-v1.0", 1), ("v3/kure-v1", 1), ("v3-kure-v1", 1),
+    ("KURE-3", 3), ("KURE3", 3), ("kure-q8_0", 1), ("kure-8bit", 1), ("kure-1024", 1), ("kure-v20250101", 1), ("kure-v1-v20250101", 1),
+    # 마지막 이름에 kure가 없으면 판이 적힌 가장 가까운 폴더에서만 읽는다(#1439).
+    ("kure-lab/KURE-3", 3), ("kure-lab.KURE-3", 3), ("kure-lab/other", None), ("kure-lab/bge-m3", None), ("kure/3.gguf", None),
+    ("models/KURE-v1/model.gguf", 1), ("KURE-v1-GGUF/ggml-model-Q8_0.gguf", 1), ("models/KURE-3/model.gguf", 3), ("kure/model.gguf", None),
+    ("KURE-3/KURE-v1/model.gguf", 1), ("KURE-3/kure-files/model.gguf", 3), ("KURE-v1/KURE-v3.gguf", 3), ("KURE-3/kure.gguf", 1),
+    ("KURE-v1/kure-v1-v2/m.gguf", None),
+    ("hub/models--nlpai-lab--KURE-v1/snapshots/0a1b2c", 1), ("hub/models--kure-lab--KURE-3/snapshots/0a1b2c", 3),
+    ("hub/models--kure-lab--bge-m3/snapshots/0a1b2c", None),
+    ("kure-v1-v2", None), ("kure-3-v1", None), ("kure-v1-kure-v1.0", 1), ("models/nlpai-lab/KURE-v1/", 1), ("nlpai-lab/kure/", 1), (r"kure-3\KURE-v1-Q4_K_M.gguf", 1),
     ("KURE-v3", 3), ("kure-v2", 2), ("kure-v10", 10), ("kure-v1.5", 1.5), ("BAAI/bge-m3", None), ("e5-v1", None), ("", None)])
 def test_the_name_tells_the_version_of_kure(model, version):
     assert kure_version(model) == version
 
 
-@pytest.mark.parametrize("model", ["BAAI/bge-m3", "KURE-v3"])
+@pytest.mark.parametrize("model", [
+    "KURE-v1-f16.gguf", "KURE-v1-fp16", "kure-v1-bf16", "kure-v1-int8", "kure-v1-IQ4_XS.gguf", "KURE-v1.i1-Q4_K_M.gguf", "kure-v1-mlx",
+    "kure-v1-mlx-8bit", "kure-v1-onnx", "nlpai-lab/KURE-v1:fastest", "kure:latest", "text-embedding-kure-v1@q8_0", "text-embedding-kure-v1:2",
+    "hf.co/mykor/KURE-v1-gguf:Q8_0", "nlpai-lab.KURE-v1-GGUF", "kure_v1_q8_0", "kure-embedding-v1", "embedding-kure-v1", "KURE-v1 Q8"])
+def test_the_names_in_use_stay_kure_v1(model):
+    assert kure_version(model) == 1
+
+
+@pytest.mark.parametrize("model", ["BAAI/bge-m3", "KURE-v3", "kure-lab/KURE-3", "kure-lab/other"])
 def test_another_model_has_no_local_fallback(local, caplog, tmp_path, model):
     store = SqliteVecStore(str(tmp_path / "v.db"), embedding_function=_chain(model), dim=2)
     try:
@@ -99,7 +115,7 @@ def test_the_given_file_is_used_for_any_model(local, tmp_path, model):
 
 
 @pytest.mark.parametrize(("model", "path", "off"), [
-    ("BAAI/bge-m3", "", True), ("KURE-v3", "", True), ("BAAI/bge-m3", "missing.gguf", True),
+    ("BAAI/bge-m3", "", True), ("KURE-v3", "", True), ("kure-lab/KURE-3", "", True), ("models/KURE-v1/model.gguf", "", False), ("BAAI/bge-m3", "missing.gguf", True),
     ("BAAI/bge-m3", "mine.gguf", False), ("kure", "", False), ("kure", "missing.gguf", False)])
 def test_the_line_tells_whether_the_fallback_is_off(tmp_path, model, path, off):
     (tmp_path / "mine.gguf").write_bytes(b"x")

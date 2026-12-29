@@ -20,20 +20,22 @@ class LocalModelUnavailableError(DiagnosticError):
 
 
 # 이름에는 판이 아닌 수도 있다: 양자화(``Q8_0``, ``8bit``), 차원(``1024``), 날짜(``v20250101``).
-_KURE_VERSION = re.compile(r"^[\W_]*(\d{1,2}(?:\.\d+)?)(?![\da-z]|\.\d)|v(\d{1,2}(?:\.\d+)?)(?!\d)")
+_KURE_VERSION = re.compile(r"kure[\W_]*(\d{1,2}(?:\.\d+)?)(?![\da-z]|\.\d)|v(\d{1,2}(?:\.\d+)?)(?!\d)")
 
 
 def kure_version(model: str) -> float | None:
-    """모델의 이름이 가리키는 KURE의 판. KURE가 아니면 ``None``이다.
+    """모델의 이름이 가리키는 KURE의 판. KURE가 아니거나 서로 다른 판이 함께 적혀 있으면 ``None``이다.
 
-    ``kure`` 바로 뒤의 번호나 ``v``가 붙은 첫 번호이고, 없으면 1이다. 서버마다 이름이 다르다
-    (``text-embedding-kure-v1``, ``nlpai-lab/KURE-v1``, ``kure``, ``KURE-3``).
+    ``kure`` 바로 뒤의 번호와 그 뒤의 ``v``가 붙은 번호이고, 없으면 1이다. 서버마다 이름이 다르다
+    (``text-embedding-kure-v1``, ``nlpai-lab/KURE-v1``, ``kure``, ``KURE-3``). 마지막 이름에서 읽는다. 거기에 ``kure``가
+    없으면 판이 적힌 가장 가까운 폴더에서 읽는다(``KURE-v1/model.gguf``). 판이 없는 폴더(``kure-lab``)는 조직의 이름일 수 있다(#1439).
     """
-    _, kure, rest = model.casefold().partition("kure")
-    if not kure:
-        return None
-    found = _KURE_VERSION.search(rest)
-    return float(found[1] or found[2]) if found else 1.0
+    def read(name: str) -> set[float]:
+        return {float(a or b) for a, b in _KURE_VERSION.findall(name, name.index("kure"))} if "kure" in name else set()
+
+    *folders, last = re.split(r"[/\\]", model.casefold().rstrip("/\\"))
+    found = read(last) or ({1.0} if "kure" in last else next(filter(None, map(read, reversed(folders))), set()))
+    return found.pop() if len(found) == 1 else None
 
 
 def require_dim(vectors: list[list[float]], dim: int, who: str) -> list[list[float]]:

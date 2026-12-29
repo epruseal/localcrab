@@ -160,11 +160,20 @@ def test_the_list_is_asked_with_the_key(server):
 
 @pytest.mark.parametrize("listed", ["only_the_answer", "no_list"])
 @pytest.mark.parametrize(("asked", "answered"), [
-    ("text-embedding-kure-v1", "kure-v3"), ("KURE-v3", "text-embedding-kure-v1"), ("kure", "nlpai-lab/KURE-v3"), ("kure-v1", "KURE-3")])
+    ("text-embedding-kure-v1", "kure-v3"), ("KURE-v3", "text-embedding-kure-v1"), ("kure", "nlpai-lab/KURE-v3"), ("kure-v1", "KURE-3"),
+    ("kure-v1", "kure-lab/KURE-3")])
 def test_another_version_of_kure_is_refused_without_the_list(server, listed, asked, answered):
     server.answers, server.listed = [answered], [answered] if listed == "only_the_answer" else None
     with pytest.raises(EmbeddingAnswerError, match=f"answered with model {answered}, not {asked}"):
         _remote(asked)(["a"])
+    assert server.asked == ["embeddings"]
+
+
+def test_the_folder_of_the_answered_file_tells_the_version(server):
+    """파일의 경로로 답하는 서버의 판은 폴더에서 읽는다. 경로는 오류에 적지 않는다."""
+    server.answers = ["models/KURE-3/model.gguf"]
+    with pytest.raises(EmbeddingAnswerError, match="answered with model model.gguf, not kure-v1"):
+        _remote("kure-v1")(["a"])
     assert server.asked == ["embeddings"]
 
 
