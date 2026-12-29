@@ -158,14 +158,17 @@ def test_a_tool_write_still_leaves_one_row_each(load):  # noqa: F811
     assert [event for event, _ in _audit(env)[before:]] == ["node_upsert", "node_upsert", "edge_upsert"]
 
 
-def test_a_finalize_that_the_safety_pin_stops_leaves_no_row(load):  # noqa: F811
+def test_a_finalize_that_the_safety_pin_stops_leaves_one_row(load):  # noqa: F811
+    """시작과 끝은 없다. 다음 마감이 쓸 분모만 남긴다(#1435)."""
     env = load.env
     assert load.nodes([_node("a1")]) == (1, 0, 0)
     before, live = _audit(env), load.live()
     with principal_scope(env.principal), pytest.raises(SystemExit):
         pack_load.incremental_finalize(
             PACK, env.graph, env.docs, env.vec, live, set(), set(live["chunks"]), set(), True, 0, 0, sql=env.sql)
-    assert _audit(env) == before
+    (event, details), = _audit(env)[len(before):]
+    assert event == "pack_load_blocked" and set(details) == {"pack_id", "step", "pack_created_at", "bases"}
+    assert details["bases"] == {"nodes": len(live["nodes"]), "chunks": len(live["chunks"]), "docs": len(live["doc_node_spaces"])}
 
 
 def test_a_call_that_writes_nothing_leaves_no_row(load, monkeypatch):  # noqa: F811

@@ -30,7 +30,7 @@ from tests.test_store_bootstrap_lock_timeout_578 import _Holder
 
 BEFORE = datetime(2001, 6, 1, tzinfo=UTC)
 PAUSE = audit_prune.PAUSE  # 고정물이 0으로 바꾸기 전의 값
-KEPT = ("query", "api_meter", "ingest", "pack_load_start", "pack_load_end")
+KEPT = ("query", "api_meter", "ingest", "pack_load_start", "pack_load_end", "pack_load_blocked")
 
 
 class _Store:

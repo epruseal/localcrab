@@ -1571,6 +1571,7 @@ def test_shared_vector_pg_deletes_normal_target_and_keeps_scalar_target(tmp_path
                 "graph_edges(from_id text, to_id text, properties jsonb)",
                 "doc_sources(source_id text, metadata jsonb)",
                 "doc_nodes(node_id text, properties jsonb)",
+                "audit_log(event_type text, details jsonb, timestamp timestamptz)",
             ):
                 conn.exec_driver_sql("CREATE TEMP TABLE " + definition)
             for key in keys:
