@@ -270,6 +270,9 @@ def of_other_laws(question: str, results: Iterable[Iterable[str]]) -> list[str]:
 
 # The number of the article itself has its title after it, or ends a title: "제72조(업무)", "[별표 2] 기준".
 _TITLED = re.compile(r"\s*(?:\((?:[^()]|\([^()]*\))*\)|【[^】]*】|[\])】〉>])")
+_ANY_NUMBER = re.compile(r"(?<!\w)(?:제\s*[0-9]+\s*조|별\s*표\s*[0-9]+)(?:\s*의\s*[0-9]+)?(?!\w)")
+# "제72조 제1항의 신고는" and "제71조, 제72조의 규정은" cite the number at the start of a line.
+_CITES = re.compile(r"\s*(?:,|각\s*호|단서|본문|[전후]단|(?:제\s*[0-9]+\s*[항호]\s*)*제\s*[0-9]+\s*[항호][가-힣])")
 # "② 법 제12조(정의)" is in a sentence, and "산업안전보건기준에 관한 규칙 제12조(정의)" is a title.
 _IN_A_SENTENCE = re.compile(r"[①-⑳.,;]|(?<![가-힣])(?<!한 )(?:법|영|규칙|조례)\s*$")
 _MARKS = re.compile(r"[「」『』〈〉《》\"'“”‘’]")
@@ -315,8 +318,8 @@ class Reference:
     word: re.Pattern[str]
     laws: tuple[_Law, ...]  # The name before the number, or before an earlier number. The best reading comes first.
     sure: bool              # The question names a law, so an article of another law is not the asked one.
-    near: bool              # The best reading can also be a topic: "안전점검기준 제72조".
-    query: str              # What the word searches look for.
+    topic: bool             # The best reading can also be a topic: "안전점검기준 제72조".
+    queries: tuple[str, ...]  # What the word searches look for, until one finds the article.
 
     def least(self, several: bool) -> int:
         """The lowest ``fit`` that can be the asked article. In several packs, one that does not tell its law can be of any law."""
@@ -324,29 +327,34 @@ class Reference:
 
     def enough(self, several: bool) -> int:
         """The ``fit`` that needs no search for a better one."""
-        return 4 if self.near else self.least(several)
+        return 4 if self.topic else self.least(several)
+
+    def begins(self, bodies: Iterable[str]) -> bool:
+        """Whether one of ``bodies`` starts with the article, after the law name. A comment on the article can have it further down."""
+        for body in bodies:
+            lines = [line for line in unicodedata.normalize("NFC", body).splitlines() if line.strip()]
+            first = next((line for line in lines if not _of_name_lines([line])), "")
+            if any(True for _title in _titles(self.word, first, first=True)):
+                return True
+        return False
 
     def fit(self, bodies: Iterable[str], values: Iterable[str]) -> int:
-        """How well a result is the asked article itself: 4 or 3 yes, 2 its law is not sure, 1 it is of another law, 0 no.
+        """How well a result is the asked article itself.
 
-        A text that only cites the number is not the article. ``bodies`` are its texts and titles. ``values``
-        can tell the law of a bare "제72조(업무)".
+        4 and 3 are the article, 2 does not tell its law for sure, 1 is of another law, and 0 is not the article.
+        A text that only cites the number is not the article, and neither is a list of titles (#1384). ``bodies``
+        are its texts and titles. ``values`` can tell the law of a bare "제72조(업무)".
         """
         own, names = False, []
         for body in bodies:
             lines = unicodedata.normalize("NFC", body).splitlines()
             for at, line in enumerate(lines):
-                for match in self.word.finditer(line):
-                    before, after = line[:match.start()].strip(" \t[〔【「『<〈"), line[match.end():]
-                    title, found = _TITLED.match(after), _names_before(before)
-                    after = after[title.end():] if title else after
-                    if (
-                        (title or not before or (found and not at and not after.strip()))
-                        and len(before) <= _LONGEST_NAMES and not _IN_A_SENTENCE.search(before)
-                        and not (_REFERS.match(after) or (title and re.match("[가-힣]", after)))
-                    ):
-                        own = True
-                        names += found or _nearest(_of_name_lines(lines[:at]))
+                for before, after in _titles(self.word, line, first=not at):
+                    follows = next((each for each in (after, *lines[at + 1:]) if re.search(r"[^\W\d_]", each)), None)
+                    if _is_only_a_title(follows) if follows else any(map(_is_only_a_title, lines[:at])):
+                        continue  # The next text is only the title of another article, so this is a list.
+                    own = True
+                    names += _names_before(before) or _nearest(_of_name_lines(lines[:at]))
         if not own or not self.laws:
             return 4 * own
         if not names:
@@ -354,6 +362,30 @@ class Reference:
         fits = [fit - at for at, law in enumerate(self.laws) for name in names if (fit := law.fit(name))]
         # A value like "시설기준" can be a topic.
         return max(fits, default=1 if any(not _MAYBE_LAW.fullmatch(name[-1]) for name in names) else 2)
+
+
+def _titles(word: re.Pattern[str], line: str, first: bool = False) -> Iterator[tuple[str, str]]:
+    """What is before and after each ``word`` that is the title of an article, and not a part of a sentence."""
+    for match in word.finditer(line):
+        before, after = line[:match.start()].strip(" \t[〔【「『<〈"), line[match.end():]
+        title = _TITLED.match(after)
+        after = after[title.end():] if title else after
+        if (
+            (title or not before or (first and not after.strip() and _names_before(before)))
+            and len(before) <= _LONGEST_NAMES and not _IN_A_SENTENCE.search(before)
+            and not (_REFERS.match(after) or (re.match("[가-힣]", after) if title else _CITES.match(after)))
+        ):
+            yield before, after
+
+
+def _is_only_a_title(line: str) -> bool:
+    """"제9조(등록) ... 12" and "온실관리법 별표 2", also before another number. "제9조 각 호의 시설은" is a text."""
+    if (number := _ANY_NUMBER.search(line)) is None:
+        return False
+    name, after = line[:number.start()].strip(" \t[〔【「『<〈,·-*#"), line[number.end():]
+    title = _TITLED.match(after)
+    end = re.compile(r"[\W\d_]*(?:$|제\s*[0-9]+\s*조)" if title else r"[\W\d_]*$")
+    return (not name or bool(_names_before(name))) and end.match(after, title.end() if title else 0) is not None
 
 
 def _name_at_the_end(text: str) -> list[str]:
@@ -381,6 +413,9 @@ def _of_name_lines(lines: Iterable[str]) -> list[list[str]]:
 def _is_act(words: list[str]) -> bool:
     """"시설물의 안전에 관한 법률", but not "관련 법률"."""
     return len(words) > 2 and _ACT.fullmatch(words[-1].removesuffix("의")) is not None and words[-2] in ("관한", "위한", "대한")
+
+
+_WORDS = re.compile(r"[^\W\d_]{2,}")
 
 
 def references(question: str) -> list[Reference]:
@@ -435,7 +470,13 @@ def references(question: str) -> list[Reference]:
         names = other + law or last(far) or far[:1]
         words = list(_words_of(match, numbers))
         query = " ".join([*(word for name in names for word in name.query()), words[0]])
-        out.setdefault(query, Reference(written, _own_word(words), tuple(names), bool(law), bool(other), query))
+        queries = [query]
+        if not names:  # Many laws have a 제60조, and the words around the number tell which one (#1384).
+            start, end = match.span()
+            about = [*_WORDS.findall(text[max(0, start - _LONGEST_NAMES):start])[-4:], *_WORDS.findall(text[end:end + _LONGEST_NAMES])[:8]]
+            queries = [" ".join([*about, query]), *queries][not about:]
+        out.setdefault(query, Reference(
+            written, _own_word(words), tuple(names), bool(law), names != law, tuple(queries)))
     return list(out.values())
 
 
