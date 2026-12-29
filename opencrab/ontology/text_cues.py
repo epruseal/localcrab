@@ -11,7 +11,8 @@ NOTE: ``QUERY_RELATION_CUES`` (query.py's former ``_RELATION_QUERY_CUES``) and
 near-duplicates that predate this extraction: the query-side list had
 "applicable" where the rerank-side list had "because" instead. Unified
 2026-07-06 by user decision (recall-favoring) into one canonical
-``RELATION_CUES`` tuple; both names are now aliases of it.
+``RELATION_CUES`` tuple; both names are now aliases of it. Both modules find the
+cues in a text with ``found_cues`` (#1436).
 """
 
 from __future__ import annotations
@@ -580,3 +581,34 @@ QUERY_MULTIHOP_CUES = (
 )
 
 RERANK_RELATION_CUES = RELATION_CUES
+
+# 낱말을 이루는 영문 글자(악센트 글자와 따로 적은 악센트 포함)와 숫자. 붙은 한글과 기호는 낱말을 나눈다("law는").
+_LETTERS = r"A-Za-z0-9\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0300-\u036f\u1e00-\u1eff"
+_CUE_WORD_RE = re.compile(rf"[{_LETTERS}_]+")
+# 단서로 시작하지만 뜻이 다른 낱말. "law"만 짧아서 "lawn"이나 사람 이름의 앞머리와 겹치므로 이어질 말을 정한다.
+_NOT_CUE_RE = re.compile(r"law(?!s?$|ful|less|giv|break|mak|suit|yer)|changeling|connecticut|causeway|chainsaw")
+
+
+def _is_word(cue: str, text: str, lowered: str) -> bool:
+    # 뒤보기는 "openclaw"가 많은 글을 빨리 지나가게 할 뿐이다. 앞의 경계는 아래에서 정한다.
+    for hit in re.finditer(rf"{cue}(?<![{_LETTERS}]{cue})", lowered):
+        before = hit.start()
+        while before and text[before - 1] == "_":
+            before -= 1
+        if _CUE_WORD_RE.match(text[before - 1:before]):  # "claim_law"는 이름이고, 강조한 "_law_"는 낱말이다.
+            continue
+        word = _CUE_WORD_RE.match(text, hit.start())[0].rstrip("_")  # type: ignore[index]
+        if not _SURE_NAME_RE.match(word) and not _NOT_CUE_RE.match(word.lower()):
+            return True
+    return False
+
+
+def found_cues(text: str, cues: Sequence[str]) -> list[str]:
+    """``cues`` 가운데 ``text``에 있는 단서(#1436). 질문의 판정과 결과의 가산이 함께 쓴다.
+
+    한글 단서는 조사와 복합어가 붙으므로 어디에 있어도 맞는다. 영문 단서는 낱말의 처음에서만 맞고 뒤는 이어져도
+    된다("changes"). 그래서 "openclaw"는 "law"가 아니다. 이름("change_log", "riskScore")은 물은 대상이므로 보지 않는다.
+    결과의 글은 길이에 상한이 없어 온 글을 낱말로 나누지 않고 단서가 있는 자리만 본다.
+    """
+    lowered = text.replace("İ", "i").lower()  # 이 글자만 소문자가 두 글자라 뒤의 자리가 밀린다.
+    return [cue for cue in cues if cue in lowered and (not cue.isascii() or _is_word(cue, text, lowered))]

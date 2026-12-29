@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from statistics import median
 from typing import Any
 
@@ -33,7 +33,7 @@ from opencrab.common.provenance import text_properties
 from opencrab.observability.search_trace import observed
 from opencrab.ontology.bm25 import bm25_score, name_slots, query_idf
 from opencrab.ontology.code_spell import as_asked
-from opencrab.ontology.text_cues import HANGUL_RE, WordCounts
+from opencrab.ontology.text_cues import HANGUL_RE, WordCounts, found_cues
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
 from opencrab.ontology.text_cues import query_terms as _query_terms
 from opencrab.ontology.text_cues import tokenize as _tokenize
@@ -66,9 +66,17 @@ _SOURCE_WEIGHTS = {
 }
 
 
-def _query_has_relation_intent(query: str) -> bool:
-    q = query.lower()
-    return any(cue in q for cue in _RELATION_CUES)
+def _strings(value: Any) -> Iterator[str]:
+    """``value`` 안의 키와 값. dict를 통째로 글로 바꾸면 줄바꿈이 ``\\n``으로 적혀 다음 낱말에 붙는다(#1436)."""
+    if isinstance(value, Mapping):
+        for key, inner in value.items():
+            yield str(key)
+            yield from _strings(inner)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for inner in value:
+            yield from _strings(inner)
+    else:
+        yield str(value)
 
 
 def _item_text(item: dict[str, Any]) -> str:
@@ -83,23 +91,22 @@ def _item_text(item: dict[str, Any]) -> str:
     # The same holds for the origin of the text (#1092).
     metadata = text_properties(metadata)
     try:
-        parts.append(str(metadata))
-        parts.append(str(graph_context))
+        parts.extend(_strings(metadata))
+        parts.extend(_strings(graph_context))
     except Exception:
         pass
-    return " ".join(parts).lower()
+    return " ".join(parts)
 
 
-def _intent_boost(query: str, item: dict[str, Any]) -> float:
-    if not _query_has_relation_intent(query):
+def _intent_boost(cues: list[str], item: dict[str, Any]) -> float:
+    """``cues``는 질문에 있는 관계 단서다. 하나도 없으면 가산이 없다."""
+    if not cues:
         return 1.0
 
     source = str(item.get("source") or "hybrid")
     sources = set(item.get("sources") or [source])
     boost = max(_SOURCE_WEIGHTS.get(str(candidate), 1.0) for candidate in sources)
-    haystack = _item_text(item)
-
-    matched_cues = sum(1 for cue in _RELATION_CUES if cue in query.lower() and cue in haystack)
+    matched_cues = len(found_cues(_item_text(item), cues))
     if matched_cues:
         boost += min(0.24, matched_cues * 0.08)
     if "graph" in sources:
@@ -270,6 +277,7 @@ class Reranker:
             bm25_cross = _cross_scores(query, {nid: item.get("text") or "" for nid, item in all_results.items()}, counts)
 
         # Final score fusion
+        cues = found_cues(query, _RELATION_CUES)
         final: list[tuple[str, float]] = []
         for nid in all_results:
             rrf = rrf_scores.get(nid, 0.0) / max_rrf
@@ -280,7 +288,7 @@ class Reranker:
             source_count = len(all_results[nid].get("sources") or [])
             if source_count > 1:
                 score += min(0.1, 0.04 * (source_count - 1))
-            score *= _intent_boost(query, all_results[nid])
+            score *= _intent_boost(cues, all_results[nid])
             final.append((nid, round(score, 4)))
 
         final.sort(key=lambda x: x[1], reverse=True)
