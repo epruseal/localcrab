@@ -1094,7 +1094,7 @@ def test_import_rechecks_owners_after_taking_locks(five, monkeypatch):
     assert not (five.folder / KEPT).exists() and not (five.folder / "single.db").exists()
 
 
-@pytest.mark.parametrize("case", ["registered", "filename", "array", "no_registry"])
+@pytest.mark.parametrize("case", ["registered", "filename", "array"])
 def test_import_uses_registered_source_only_when_pack_id_is_absent(five, case):
     """등록된 팩을 source에 적은 옛 원문은 이관한 뒤에도 그 팩으로 다시 쓸 수 있다."""
     from opencrab.stores.sql_store import shared_write_unit
@@ -1105,10 +1105,6 @@ def test_import_uses_registered_source_only_when_pack_id_is_absent(five, case):
     with closing(sqlite3.connect(five.folder / "doc_store.db")) as conn:
         conn.execute("UPDATE doc_sources SET metadata = ? WHERE source_id = 'src1'", (json.dumps(metadata),))
         conn.commit()
-    if case == "no_registry":
-        with closing(sqlite3.connect(five.folder / "opencrab.db")) as conn:
-            conn.execute("DROP TABLE packs")
-            conn.commit()
 
     before = snapshot(five.folder)
     for args, expected in (((), 0), (("--apply",), 0 if case == "registered" else 1)):
@@ -1131,3 +1127,157 @@ def test_import_uses_registered_source_only_when_pack_id_is_absent(five, case):
         assert docs.get_source("src1")["text"] == "revised text"
     finally:
         _close_all(stores)
+
+
+# ---------------------------------------------------------------------------
+# #1456: 사라진 원본 표, 끊긴 명령과 사용량 DB의 곁파일
+# ---------------------------------------------------------------------------
+
+
+def _drop_tables(path: Path, *lost: str) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        for table in lost:
+            conn.execute(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("undo", [False, True], ids=["import", "undo"])
+@pytest.mark.parametrize("name,lost", [
+    ("doc_store.db", ["doc_sources"]), ("doc_store.db", ["doc_nodes", "doc_sources", "audit_log"]), ("opencrab.db", ["packs"]),
+])
+def test_a_lost_source_table_stops_both_directions(five, undo, name, lost) -> None:
+    """사본을 만들면 빠진 표가 빈 표로 생긴다. 그 전에 남은 표와 원문 무결성 기록으로 유실을 안다."""
+    folder = five.folder
+    if undo:
+        assert command("--apply")[0] == 0
+    _drop_tables((folder / KEPT if undo else folder) / name, *lost)
+    before = snapshot(folder)
+    for options in ((), ("--apply",)):
+        code, said = command(*(("--undo",) if undo else ()), *options)
+        assert code == 1 and f"{name} lost source tables: {', '.join(lost)}." in said, said
+        assert snapshot(folder) == before
+
+
+def test_a_table_lost_before_the_lock_stops_the_import(five, monkeypatch) -> None:
+    from opencrab.stores import single_import
+
+    patched(monkeypatch, single_import, "_held", before=lambda: _drop_tables(five.folder / "doc_store.db", "doc_sources"))
+    code, said = command("--apply", "--accept-unowned")
+    assert code == 1 and "doc_store.db lost source tables: doc_sources." in said, said
+    assert not (five.folder / KEPT).exists() and not (five.folder / "single.db").exists()
+
+
+def test_a_store_without_the_later_tables_moves_both_ways(five) -> None:
+    """옛 판의 문서 DB에는 원문 무결성 표와 검색 색인이 없다."""
+    _drop_tables(five.folder / "doc_store.db", "doc_source_integrity", "doc_sources_fts")
+    for args in ((), ("--undo",)):
+        code, said = command(*args, "--apply")
+        assert code == 0, said
+    check_content(five, single=False)
+
+
+@pytest.mark.parametrize("mode,side", [("DELETE", "journal"), ("WAL", "wal")])
+def test_undo_refuses_changes_beside_a_kept_file(five, mode, side) -> None:
+    """되돌리기는 본체만 옮긴다. 저널과 WAL에만 있는 변경은 보존 폴더에 남는다."""
+    assert command("--apply")[0] == 0
+    kept = five.folder / KEPT / "doc_store.db"
+    paths, clean = [kept, Path(f"{kept}-{side}")], kept.read_bytes()
+    with closing(sqlite3.connect(kept, isolation_level=None)) as conn:
+        conn.execute(f"PRAGMA journal_mode={mode}")
+        conn.execute("PRAGMA cache_size=1")
+        conn.execute("BEGIN")
+        conn.execute("CREATE TABLE zz_more(a)")
+        conn.executemany("INSERT INTO zz_more VALUES (?)", [("x" * 500,)] * 500)
+        if mode == "WAL":
+            conn.execute("COMMIT")
+        killed = [path.read_bytes() for path in paths]
+    for path, data in zip(paths, killed, strict=True):
+        path.write_bytes(data)
+    before = snapshot(five.folder)
+    code, said = command("--undo", "--apply")
+    assert code == 1 and f"{KEPT}/doc_store.db-{side} has changes" in said, said
+    assert snapshot(five.folder) == before
+    # 내용이 없는 WAL과 다 써서 머리를 지운 저널은 막지 않는다.
+    kept.write_bytes(clean)
+    paths[1].write_bytes(b"" if mode == "WAL" else bytes(512))
+    code, said = command("--undo", "--apply")
+    assert code == 0, said
+
+
+def test_a_stopped_undo_refuses_changes_beside_a_kept_file(five, monkeypatch) -> None:
+    from opencrab.stores.single_import import undo_import
+
+    assert command("--apply")[0] == 0
+    run_killed(monkeypatch, lambda: undo_import(settings_for(five.folder)), 2, after=True)
+    side = five.folder / KEPT / "doc_store.db-wal"
+    side.write_bytes(b"committed later")
+    before = snapshot(five.folder)
+    code, said = command("--undo", "--apply")
+    assert code == 2 and f"{KEPT}/{side.name} has changes" in said and snapshot(five.folder) == before, said
+
+
+@pytest.mark.parametrize("file", ["vectors.db", "doc_store.db"])
+def test_the_name_of_the_vector_table_is_not_evidence(new, monkeypatch, file) -> None:  # noqa: F811
+    monkeypatch.setenv("VECTOR_COLLECTION", "graph_migration_receipts")
+    monkeypatch.setenv("VECTOR_DB_FILE", file)
+    fill(new)
+    for args in ((), ("--undo",)):
+        code, said = command(*args, "--apply")
+        assert code == 0, said
+
+
+@pytest.mark.parametrize("undo", [False, True], ids=["import", "undo"])
+@pytest.mark.parametrize("wal", [False, True], ids=["journal", "wal"])
+def test_a_stopped_command_goes_on_beside_the_side_files_of_billing(five, monkeypatch, undo, wal) -> None:
+    from opencrab.stores import single_import
+
+    folder = five.folder
+    if undo:
+        assert command("--apply")[0] == 0
+
+    def billing() -> dict[str, str]:
+        return {name: value for name, value in snapshot(folder).items() if name.startswith("billing.db")}
+
+    with closing(sqlite3.connect(folder / "billing.db", isolation_level=None)) as conn:
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE only_in_the_wal(a)")
+        else:
+            conn.execute("BEGIN")
+            conn.execute("DELETE FROM billing_events")
+        before = billing()
+        assert {"billing.db-wal", "billing.db-shm"} <= set(before) if wal else "billing.db-journal" in before
+        work = single_import.undo_import if undo else single_import.import_folder
+        run_killed(monkeypatch, lambda: work(settings_for(folder)), 2, after=True)
+        code, said = command(*(("--undo",) if undo else ()), "--apply")
+        assert code == 0 and billing() == before, said
+    assert usage(folder) == 1
+    assert ("only_in_the_wal" in tables([folder / "billing.db"])) is wal
+
+
+def test_a_stopped_command_needs_the_billing_file_of_the_side_files(five, monkeypatch) -> None:
+    from opencrab.stores.single_import import import_folder
+
+    run_killed(monkeypatch, lambda: import_folder(settings_for(five.folder)), 2, after=True)
+    (five.folder / "billing.db").rename(five.folder / "billing.db-wal")
+    before = snapshot(five.folder)
+    code, said = command("--apply")
+    assert code == 2 and "billing.db-wal must not be" in said and snapshot(five.folder) == before, said
+
+
+@pytest.mark.parametrize("at", [2, 2 * MOVES + 1], ids=["before", "after"])
+def test_a_new_billing_file_does_not_take_an_old_wal(five, monkeypatch, at) -> None:
+    """새 파일을 놓기 앞과 뒤에 끊긴 명령 모두 남의 곁파일을 거부한다."""
+    from opencrab.stores.single_import import import_folder
+
+    (five.folder / "billing.db").unlink()
+    side = five.folder / "billing.db-wal"
+    side.write_bytes(b"old")
+    before = snapshot(five.folder)
+    code, said = command("--apply")
+    assert code == 1 and side.name in said and snapshot(five.folder) == before, said
+    side.unlink()
+    run_killed(monkeypatch, lambda: import_folder(settings_for(five.folder)), at, after=True)
+    assert (five.folder / "billing.db").exists() is (at > 2)
+    side.write_bytes(b"old")
+    code, said = command("--apply")
+    assert code == 2 and side.name in said and side.read_bytes() == b"old", said

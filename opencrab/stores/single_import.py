@@ -49,7 +49,6 @@ _VECTORS = "vectors.db"
 _LOCK_WAIT = 5.0
 _COPY_LIMIT = 24 * 3600.0
 _SPARE = 64 * 1024 * 1024
-_JOURNAL_MAGIC = bytes.fromhex("d9d505f920a163d7")  # 되돌릴 내용이 있는 롤백 저널의 첫 여덟 바이트
 
 
 @dataclass(frozen=True)
@@ -152,6 +151,20 @@ def _reading(path: Path, held: dict[Path, sqlite3.Connection] | None = None,
         raise layout.LayoutError(f"{path.name}: {exc}") from exc
 
 
+def _check_tables(name: str, path: Path, held: dict[Path, sqlite3.Connection] | None = None) -> None:
+    """저장소를 만들면 빠진 표가 빈 표로 생긴다. 그 전에 원본에서 표의 유실과 그래프 형식을 본다(#1456)."""
+    from opencrab.stores._source_tables import SCHEMA_QUERY, lost_source_tables
+    from opencrab.stores.single_merge import check_graph_schema
+
+    graph = name == "graph.db"
+    with _reading(path, held, action="check the graph schema" if graph else "check the source tables") as conn:
+        if graph:
+            check_graph_schema(conn)
+        lost = lost_source_tables(conn.execute(SCHEMA_QUERY))
+    if lost:
+        raise layout.LayoutError(f"{name} lost source tables: {', '.join(lost)}. Restore the file from a backup (docs/live-backup.md)")
+
+
 def check_import(settings: Settings, *, notices: list[str] | None = None) -> list[Source]:
     """가져올 수 있는 폴더인지 보고 원본을 돌려준다. DB는 읽기 전용으로 연다."""
     from opencrab.stores.factory import refuse_unready_folder
@@ -172,17 +185,13 @@ def check_import(settings: Settings, *, notices: list[str] | None = None) -> lis
         if os.path.lexists(kept) and (kept.is_symlink() or not kept.is_dir() or any(files for _at, _folders, files in os.walk(kept))):
             raise layout.LayoutError(f"{layout.KEPT} is there from an earlier import. Move it away")
         sources = _sources(settings, root)
-        layout.refuse_intruders(root, layout.IMPORT, layout.side_files(layout.BILLING, *(item.kept for item in sources if item.kept)))
+        stay = [layout.BILLING] if os.path.lexists(root / layout.BILLING) else []  # 새로 놓을 DB에는 남은 -wal이 섞인다.
+        layout.refuse_intruders(root, layout.IMPORT, layout.side_files(*stay, *(item.kept for item in sources if item.kept)))
         for item in sources:
-            if item.name != "graph.db":
-                continue
             try:
-                with _reading(item.path, action="check the graph schema") as conn:
-                    from opencrab.stores.single_merge import check_graph_schema
-
-                    check_graph_schema(conn)
+                _check_tables(item.name, item.path)
             except RollbackNeeded as exc:
-                # 적용은 잠근 원본의 사본에서 형식을 다시 확인한다.
+                # 적용은 저널을 되돌린 잠근 연결로 다시 확인한다.
                 if notices is not None:
                     notices.append(str(exc))
         need = 2 * sum(item.size for item in sources) + _SPARE
@@ -280,15 +289,10 @@ def _held(paths: list[Path]) -> Iterator[dict[Path, sqlite3.Connection]]:
 def _fold(path: Path, conn: sqlite3.Connection) -> None:
     """WAL을 본체에 모두 반영하고 곁파일을 지운다. 파일을 옮기면 곁파일은 옛 자리에 남기 때문이다."""
     busy, frames, done = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-    wal, journal = Path(f"{path}-wal"), Path(f"{path}-journal")
-    left = wal.stat().st_size if os.path.lexists(wal) else 0
-    if os.path.lexists(journal):  # 독점 잠금을 쥔 연결은 다 쓴 저널을 지우지 않고 머리만 지운다.
-        with open(journal, "rb") as handle:
-            left = left or handle.read(len(_JOURNAL_MAGIC)) == _JOURNAL_MAGIC
-    if busy or frames != done or left:
+    if busy or frames != done or layout.unmerged_side(path):
         raise layout.LayoutError(f"{path.name} keeps changes outside its main file")
-    for side in (wal, journal, Path(f"{path}-shm")):  # 이 연결은 -shm을 쓰지 않는다. 남은 것은 끊긴 프로세스의 것이다.
-        side.unlink(missing_ok=True)
+    for suffix in ("-wal", "-journal", "-shm"):  # 이 연결은 -shm을 쓰지 않는다. 남은 것은 끊긴 프로세스의 것이다.
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
 
 
 def _no_embedding(_texts: list[str]) -> list[list[float]]:
@@ -381,6 +385,8 @@ def _import(settings: Settings, root: Path, run: _Run, accept_unowned: Callable[
         if not has_links(work):
             raise layout.LayoutError("the file system of the folder has no hard links")
         with _held([item.path for item in sources]) as held:
+            for item in sources:
+                _check_tables(item.name, item.path, held)
             warning = owner_warning(settings, sources, held)
             if warning:
                 if accept_unowned is None:
@@ -468,10 +474,13 @@ def check_undo(settings: Settings) -> list[str]:
         if not isinstance(moved, list) or not moved:
             raise layout.LayoutError("this database was not made by 'opencrab storage import'")
         for name in moved:
+            kept = root / layout.KEPT / name
             try:
-                _regular(root / layout.KEPT / name)
+                _regular(kept)
             except FileNotFoundError:
                 raise layout.LayoutError(f"{layout.KEPT}/{name} is missing. Nothing was changed") from None
+            layout.refuse_unmerged(root, f"{layout.KEPT}/{name}")
+            _check_tables(name, kept)
             for side in layout.side_files(name):  # 남은 -wal은 되돌린 DB에 섞인다.
                 if os.path.lexists(root / side):
                     raise layout.LayoutError(f"{side} is in the folder. Move it away")
