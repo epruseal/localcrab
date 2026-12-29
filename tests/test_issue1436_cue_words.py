@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import tracemalloc
+
 import pytest
 
 from opencrab.ontology.query import _profile_for_query
@@ -11,11 +13,12 @@ from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES, RELATION_CUES, foun
 # 단서를 품었지만 관계를 묻지 않는 낱말과 이름.
 OTHER_WORDS = [
     "openclaw", "claw", "flaw", "lawn", "exchange", "interchange", "asterisk", "Delaware", "Lawrence", "lawson", "changeling",
-    "échange", "e\u0301change", "OpenClaw", "change_log", "riskScore", "law38", "ChangeLog", "__risk_table__",
+    "échange", "e\u0301change", "\u1e1flaw", "OpenClaw", "change_log", "riskScore", "law38", "ChangeLog", "__risk_table__", "claim_law", "claim__law",
 ]
 CUE_WORDS = {
     "law": "law", "laws": "law", "LAW": "law", "Lawful": "law", "lawyers": "law", "lawsuit": "law", "lawmakers": "law",
-    "law는": "law", "관련law": "law", "why": "why", "WHY?": "why", "_why_": "why", "**why**": "why",
+    "lawless": "law", "lawgiver": "law", "lawbreaker": "law", "by-law": "law", "high-risk": "risk",
+    "law는": "law", "관련law": "law", "why": "why", "WHY?": "why", "_why_": "why", "_laws_": "law", "**why**": "why",
     "change": "change", "changes": "change", "changed": "change", "change-log": "change", "regulations": "regulation",
     "risks": "risk", "risky": "risk", "risk-free": "risk", "reason's": "reason", "reasoning": "reason", "because": "because",
     "law×flaw": "law", "변경이력": "변경", "이유는": "이유", "openclaw의 변경이력": "변경", "openclaw law": "law",
@@ -38,7 +41,10 @@ def _boosted(question: str) -> bool:
 
 
 def _widened(question: str) -> bool:
-    return _profile_for_query(question, 10, 1) != _profile_for_query("설정 파일", 10, 1)
+    profile = _profile_for_query(question, 10, 1)
+    limits = (profile.vector_limit, profile.bm25_limit, profile.graph_limit, profile.anchor_limit)
+    assert limits in ((40, 60, 60, 6), (80, 100, 100, 12)) and (limits[0] == 80) == (profile.graph_depth > 1)
+    return limits[0] == 80
 
 
 @pytest.mark.parametrize("word", OTHER_WORDS)
@@ -60,7 +66,7 @@ def test_every_relation_cue_matches_itself(cue):
 
 
 @pytest.mark.parametrize(("word", "depth"), [
-    *((cue, 3) for cue in QUERY_MULTIHOP_CUES), ("connected", 3), ("causes", 3), ("multi-hop", 3), ("multiple", 3), ("effective", 3),
+    *((cue, 3) for cue in QUERY_MULTIHOP_CUES), ("connected", 3), ("causes", 3), ("multi-hop", 3), ("supply-chain", 3), ("multiple", 3), ("effective", 3),
     ("interconnect", 1), ("langchain", 1), ("Connecticut", 1), ("causeway", 1), ("chainsaw", 1), ("chain_id", 1),
     # "because"는 관계 단서지만 안의 "cause"는 단서가 아니다.
     ("because", 2),
@@ -98,6 +104,34 @@ def test_the_cues_of_a_result_follow_the_same_rule(text, holds):
 
     assert ask("점검") == 1.0
     assert ask(text) == (1.08 if holds else 1.0)
+
+
+@pytest.mark.parametrize("space", [" ", "\n", "\t", "\r\n", "\u00a0", "\u3000", "\u200b"])
+@pytest.mark.parametrize("place", ["metadata", "graph_context"])
+def test_a_cue_in_a_property_counts_after_any_space(place, space):
+    """속성의 줄바꿈이 다음 낱말에 붙은 글자로 읽히지 않는다. 목록과 안쪽 dict의 값, 키도 본다."""
+    def ask(value: object) -> float:
+        [row] = Reranker().rerank("law", [[{"node_id": "only", "text": "점검", "source": "vector", "score": 1.0, place: value}]],
+                                  use_bm25_cross=False)
+        return row["rerank_score"]
+
+    assert ask({"summary": f"점검{space}law"}) == ask({"notes": [{"summary": f"점검{space}law"}]}) == ask({"law": "점검"}) == 1.08
+    assert ask({"summary": f"점검{space}openclaw"}) == 1.0
+
+
+def test_a_long_text_is_not_cut_into_words():
+    """글의 길이에 상한이 없다(#1257). 소문자로 바꾼 사본 말고는 글만큼 큰 것을 만들지 않는다."""
+    text = "openclaw exchange risk_score " * 20_000
+    tracemalloc.start()
+    try:
+        assert found_cues(text, RELATION_CUES) == []
+        assert tracemalloc.get_traced_memory()[1] < 3 * len(text)
+    finally:
+        tracemalloc.stop()
+
+
+def test_a_letter_with_a_longer_small_form_moves_no_place():
+    assert found_cues("İİİ law riskScore", RELATION_CUES) == ["law"]
 
 
 def test_a_cue_counts_once_and_keeps_the_order_of_the_list():

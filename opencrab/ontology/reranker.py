@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from statistics import median
 from typing import Any
 
@@ -66,6 +66,19 @@ _SOURCE_WEIGHTS = {
 }
 
 
+def _strings(value: Any) -> Iterator[str]:
+    """``value`` 안의 키와 값. dict를 통째로 글로 바꾸면 줄바꿈이 ``\\n``으로 적혀 다음 낱말에 붙는다(#1436)."""
+    if isinstance(value, Mapping):
+        for key, inner in value.items():
+            yield str(key)
+            yield from _strings(inner)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for inner in value:
+            yield from _strings(inner)
+    else:
+        yield str(value)
+
+
 def _item_text(item: dict[str, Any]) -> str:
     parts = [str(item.get("text") or "")]
     metadata = item.get("metadata") or {}
@@ -78,8 +91,8 @@ def _item_text(item: dict[str, Any]) -> str:
     # The same holds for the origin of the text (#1092).
     metadata = text_properties(metadata)
     try:
-        parts.append(str(metadata))
-        parts.append(str(graph_context))
+        parts.extend(_strings(metadata))
+        parts.extend(_strings(graph_context))
     except Exception:
         pass
     return " ".join(parts)
