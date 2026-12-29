@@ -4105,9 +4105,10 @@ def load_nodes_incremental(
         # Read the source before the broad write try. A missing source reader,
         # source error, or malformed result must stop before this node can
         # overwrite a same-id chunk vector. Earlier rows keep the loader's
-        # existing row-at-a-time commits.
+        # existing row-at-a-time commits. No store holds an id that cannot be
+        # stored, so the write rejects that row alone (#1418).
         try:
-            shared_source = _same_pack_source(docs, node_id, pack_name)
+            shared_source = _can_be_stored(graph, node_id) and _same_pack_source(docs, node_id, pack_name)
         except Exception as exc:
             if shared is not None:
                 from opencrab.common.graph_identity import PropertyDecodeDepthError
@@ -4636,7 +4637,7 @@ def load_edges(
         # 상위에 안 든 몫도 건수로 밝혀 "일부만 보여주고 숨김"이 되지 않게 한다.
         # 집계 총합은 reasons가 아니라 이 호출에서 센 skip+err로 잡는다 —
         # 호출부가 내용이 든 Counter를 재사용하면 '그 외 -99건' 같은 음수가 나온다.
-        shown = reasons.most_common(8)
+        shown = [(tuple(_safe_summary_token(str(part)) for part in why), n) for why, n in reasons.most_common(8)]
         print(f"    [{pack_name}] skip/err 사유({len(reasons)}종): " + ' · '.join(
             f'{kind} {lbl} {a}->{b} x{n}' if b else f'{kind} {lbl}({a}) x{n}'
             for (kind, lbl, a, b), n in shown), flush=True)
@@ -4658,9 +4659,10 @@ def _invalid_chunk_text(row: dict, docs, vec) -> bool:
     if row_error("chunk", row) == RowError.TEXT:
         return True
     try:
+        row["text"].encode("utf-8")
         reject_nul("text", row["text"], docs, vec)
         reject_nul("metadata", row.get("metadata"), docs, vec)
-    except GraphPropertyValidationError:
+    except (UnicodeEncodeError, GraphPropertyValidationError):
         return True
     return False
 
