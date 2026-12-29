@@ -10,7 +10,8 @@
 그 자리에서 임베딩이 실패한 것과 같게 처리한다.
 
 팩 적재의 표는 다르다(#1058). 글이 많고 적재가 실패한 글을 스스로 다시 시도하기 때문이다. ``prepare``에
-``max_bytes``를 준 표는 준비할 때 성공한 벡터만 갖고, 잠금 안에서는 읽기만 한다.
+``max_bytes``를 준 표는 준비할 때 받은 정상 벡터와, 쓸 수 없는 벡터를 받은 글만 갖는다. 잠금 안에서는 읽기만 한다.
+묶음의 일부만 쓸 수 없는 벡터이면 정상 벡터를 부른 쪽이 준 글의 순서로 예외에 담는다(#1465).
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any
 
+from opencrab.stores._vector_base import InvalidEmbeddingError
 from opencrab.stores.resilient_embedding import _record_backend, fallback_trace, question
 
 logger = logging.getLogger(__name__)
@@ -59,7 +61,7 @@ class _Table:
     expected: dict[str, str] = field(default_factory=dict)
     changed: set[str] = field(default_factory=set)
     inside: Counter[str] = field(default_factory=Counter)
-    # 적재의 표만 쓴다. ``failed``는 실패한 글의 수이고 실패 자체는 두지 않는다.
+    # 적재의 표만 쓴다. ``failed``는 답을 받지 못한 글의 수이고 그 실패 자체는 두지 않는다.
     max_bytes: int | None = None
     size: int = 0
     failed: int = 0
@@ -117,7 +119,9 @@ def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[fl
     if table is None:
         return make(texts)
     keys = [_key(store, text) for text in texts]
-    found = {}
+    found: dict[tuple[int, int, str], array[float] | None] = {}  # ``None``은 쓸 수 없는 벡터를 받은 글이다.
+    # 적재에서는 쓸 수 없는 벡터를 받은 글을 다시 묻지 않는다. 그 글만 물은 답이 서버를 쉬게 할 수 있다(#1476).
+    refused = table.failures if table.max_bytes is not None else table.load.failures if table.load is not None else {}
     missing = []
     for key in dict.fromkeys(keys):
         if key in table.vectors and not table.renew:
@@ -126,29 +130,40 @@ def embed(store: Any, texts: list[str], make: Callable[[list[str]], list[list[fl
         if table.load is not None and key in table.load.vectors:
             found[key] = table.load.vectors[key]
             continue
-        if key in table.failures and not table.retry:
-            raise table.failures[key]
+        failure = refused.get(key) or (None if table.retry else table.failures.get(key))
+        if failure is not None:
+            if not isinstance(failure, InvalidEmbeddingError):
+                raise failure
+            found[key] = None
+            continue
         missing.append(key)
     if missing:
         if table.locked:
             table.inside[STATE_CHANGED if table.changed else table.reason] += len(missing)
         coming = table.coming.pop(missing[0], None) if len(missing) == 1 else None
         try:
-            made = [array("d", vector) for vector in (
-                make([text for *_, text in missing]) if coming is None else coming.result())]
+            vectors: Sequence[list[float] | None] = make([text for *_, text in missing]) if coming is None else coming.result()
+        except InvalidEmbeddingError as exc:
+            vectors = exc.partial
         except Exception as exc:
             if table.preparing and table.max_bytes is not None:
                 table.failed += len(missing)
             elif table.preparing:
                 table.failures.update(dict.fromkeys(missing, exc))
             raise
-        found.update(zip(missing, made))
-        if table.preparing or table.max_bytes is None:
-            for key, vector in zip(missing, made):
+        for key, made in zip(missing, vectors, strict=True):
+            vector = found[key] = None if made is None else array("d", made)
+            if vector is not None and (table.preparing or table.max_bytes is None):
                 table.vectors[key] = vector
                 table.failures.pop(key, None)
                 table.size += sys.getsizeof(key[-1]) + len(vector) * vector.itemsize + _ENTRY_BYTES
-    return [list(found[key]) for key in keys]
+            elif vector is None and table.preparing:
+                table.failures[key] = InvalidEmbeddingError([None])
+                table.size += sys.getsizeof(key[-1]) + _ENTRY_BYTES
+    answer = [None if (vector := found[key]) is None else list(vector) for key in keys]
+    if any(vector is None for vector in answer):
+        raise InvalidEmbeddingError(answer)
+    return answer
 
 
 def ready(store: Any, text: str) -> bool:
@@ -223,10 +238,11 @@ def prepare(
                 try:
                     make(list(group))
                     streak = 0
-                except Exception:  # noqa: BLE001 -- 예외는 표에 있고, 쓰기가 자기 차례에 올린다.
+                except Exception as exc:  # noqa: BLE001 -- 예외는 표에 있고, 쓰기가 자기 차례에 올린다.
                     if all_or_nothing:
                         break
-                    streak += 1
+                    # 쓸 수 없는 벡터를 준 서버는 답한 것이다(#1465).
+                    streak = 0 if isinstance(exc, InvalidEmbeddingError) else streak + 1
             if max_bytes is not None:
                 if table.failed:
                     table.reason = PREPARE_FAILED

@@ -4713,6 +4713,21 @@ def _filter_chunk_owners(docs, pack_name: str, ids: list[str], *columns: list) -
     return blocked
 
 
+def _drop_unusable(pack_name: str, exc: InvalidEmbeddingError, failed: set[str], ids: list[str], *columns: list) -> list:
+    """쓸 수 없는 벡터를 받은 청크를 묶음에서 빼고 실패로 센다. 남은 청크의 벡터를 같은 순서로 돌려준다(#1465).
+
+    쓰기 잠금 안일 수 있으므로 그 글을 다시 묻지 않는다. 다음 증분 적재가 다시 넣는다.
+    """
+    for sid, vector in zip(ids, exc.partial, strict=True):
+        if vector is None:
+            failed.add(sid)
+            log.warning("청크 거부(%s) %s reason=unusable_vector", pack_name, sid)
+    keep = [i for i, vector in enumerate(exc.partial) if vector is not None]
+    for column in (ids, *columns):
+        column[:] = [column[i] for i in keep]
+    return [exc.partial[i] for i in keep]
+
+
 def _undo_chunk_vector(vec, docs, pack_name: str, sid: str, txt: str) -> None:
     """벡터를 쓴 뒤 원문을 저장하지 못한 청크의 칸을 저장된 원문에 맞춘다(#1358).
 
@@ -4776,7 +4791,7 @@ def load_chunks(
     단일 SQLite 모드는 vec, docs, sql의 공유 구성, 원본 FTS와 벡터 가용성을 검사한다.
     지원 삭제 저널이 없거나 활성 작업 단위 또는 원시 트랜잭션이 있으면 쓰기 전에 거부한다.
     각 단위는 호출 시작 세대와 요청 팩을 검증하고 실제 연결에서 재인가한다.
-    벡터 값이 잘못되면 건별로 재시도한다. 그 밖의 준비 오류는 각 id를 err로 세고 배치를 한 번 비운다.
+    벡터 값이 잘못된 글만 err로 세고 나머지는 받은 벡터로 쓴다. 그 밖의 준비 오류는 각 id를 err로 세고 배치를 한 번 비운다.
     시작 실패는 원 예외로 중단한다. 결과 미확인은 `ChunkTransactionUncertainError`,
     정상 본문 뒤 rollback_only는 `LoaderRollbackOnlyError`, 정리 실패는
     `LoaderWriteCleanupError`로 중단한다. 확인된 본문 rollback과 정상 정리만 재시도한다.
@@ -4897,8 +4912,8 @@ def load_chunks(
                 vectors = vec.prepare_upsert_vectors(b_texts)
                 if shared is not None and len(vectors) != len(b_texts):
                     raise ValueError("embedding result count differs from chunk count")
-            except InvalidEmbeddingError:
-                vectors = None  # 아래 건별 재시도로 잘못된 글만 가려낸다.
+            except InvalidEmbeddingError as exc:
+                vectors = _drop_unusable(pack_name, exc, first_rows.failed, b_ids, b_texts, b_metas)
             except Exception:
                 if shared is not None:
                     for sid in b_ids:
@@ -4937,7 +4952,13 @@ def load_chunks(
                 first_rows.failed.update(_filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas))
                 if not b_ids:
                     return
-                vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
+                try:
+                    vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
+                except InvalidEmbeddingError as exc:
+                    vectors = _drop_unusable(pack_name, exc, first_rows.failed, b_ids, b_texts, b_metas)
+                    if not b_ids:
+                        return
+                    vec.upsert_precomputed(b_texts, b_metas, b_ids, vectors)
                 placed.update(b_ids)
                 ingested()
             except Exception as exc:
@@ -5163,8 +5184,8 @@ def load_chunks_incremental(
                 vectors = vec.prepare_upsert_vectors(b_texts)
                 if shared is not None and len(vectors) != len(b_texts):
                     raise ValueError("embedding result count differs from chunk count")
-            except InvalidEmbeddingError:
-                vectors = None
+            except InvalidEmbeddingError as exc:
+                vectors = _drop_unusable(pack_name, exc, first_rows.failed, b_ids, b_texts, b_metas, b_kinds)
             except Exception:
                 if shared is not None:
                     for sid in b_ids:
@@ -5209,7 +5230,13 @@ def load_chunks_incremental(
             first_rows.failed.update(_filter_chunk_owners(docs, pack_name, b_ids, b_texts, b_metas, b_kinds))
             if not b_ids:
                 return
-            vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
+            try:
+                vec.upsert_texts(texts=b_texts, ids=b_ids, metadatas=b_metas)
+            except InvalidEmbeddingError as exc:
+                vectors = _drop_unusable(pack_name, exc, first_rows.failed, b_ids, b_texts, b_metas, b_kinds)
+                if not b_ids:
+                    return
+                vec.upsert_precomputed(b_texts, b_metas, b_ids, vectors)
             placed.update(b_ids)
             ingested()
         except Exception as exc:
@@ -5736,7 +5763,7 @@ def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written, *,
     def write_slots(batch: list[tuple[str, tuple[str, dict]]], *, retry: bool = False) -> None:
         nonlocal done
         texts = [text for _node_id, (text, _meta) in batch]
-        with embeddings.embedded_first(vec, texts), write_unit():
+        with write_unit():
             try:
                 vec.upsert_texts(texts=texts, metadatas=[meta for _node_id, (_text, meta) in batch],
                                  ids=[node_id for node_id, _slot in batch])
@@ -5764,14 +5791,18 @@ def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written, *,
                 nodes[node_id] = (_stored_node_text(node_id, node_type, props),
                                   node_vector_metadata(props.get("space") or space, node_id, pack_name))
     for batch in _batched(list(nodes.items()), CHUNK_BATCH):
-        try:
-            write_slots(batch)
-        except Exception:  # noqa: BLE001 -- 한 글의 실패가 같은 묶음의 칸을 비우지 않게 하나씩 다시 쓴다.
-            for item in batch:
-                try:
-                    write_slots([item], retry=True)
-                except Exception as exc:  # noqa: BLE001
-                    fail([item[0]], "node_vector_write_failed", type(exc).__name__)
+        # 묶음에서 받은 벡터를 이 표에 두고 하나씩 다시 쓸 때도 쓴다(#1465).
+        with embeddings.embedded_first(vec, [text for _node_id, (text, _meta) in batch]):
+            try:
+                write_slots(batch)
+            except Exception as first:  # noqa: BLE001 -- 한 글의 실패가 같은 묶음의 칸을 비우지 않게 하나씩 다시 쓴다.
+                for item in batch:
+                    if not isinstance(first, InvalidEmbeddingError):
+                        embeddings.prepare(vec, [[item[1][0]]])
+                    try:
+                        write_slots([item], retry=True)
+                    except Exception as exc:  # noqa: BLE001
+                        fail([item[0]], "node_vector_write_failed", type(exc).__name__)
     return done, failed
 
 

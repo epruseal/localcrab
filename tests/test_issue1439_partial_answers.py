@@ -505,3 +505,45 @@ def test_a_repair_fails_only_the_row_of_the_bad_text(single, monkeypatch, second
     assert out["failed"] == ([] if second else [{"id": bad, "reason": "unusable_vector"}])
     assert out["repaired"] == [node for node in NAMED if second or node != bad]
     assert set(chain._failures) == {0}
+
+
+# ───────────────────── 벡터가 아닌 답(#1476) ─────────────────────
+
+
+@pytest.mark.parametrize("bad", [None, [], [98765.25], [98765.25, 0.0, 0.0], [None, None], [98765.25, "비공개"], [10**400, 0]])
+def test_only_the_text_without_a_vector_goes_to_the_next_server(monkeypatch, caplog, bad):
+    """같은 글이 두 번 있어도 그 자리만 다음 서버와 폴백에 간다. 답한 서버는 쉬지 않는다."""
+    local = []
+
+    def fallback(texts):
+        local.append(texts)
+        return [OTHER] * len(texts)
+
+    w = _World(monkeypatch, (0.0, {"비공개": bad}), (0.0, ZERO), local=fallback)
+    texts = ["가", "비공개", "가", "다"]
+    assert w.chain(texts) == [GOOD, OTHER, GOOD, GOOD]
+    assert [(index, group) for index, _, group, _ in w.sent] == [(0, texts), (1, ["비공개"])]
+    assert local == [["비공개"]] and w.chain._failures == [0, 0]
+    assert "글 4개 중 1개" in caplog.text
+    assert "비공개" not in caplog.text and "98765.25" not in caplog.text
+
+
+@pytest.mark.parametrize("nothing", [None, [], [None, None]])
+def test_an_answer_without_a_vector_does_not_rest_the_server(monkeypatch, nothing):
+    """노드처럼 글 하나만 물은 요청이다. 길이가 없는 답은 다른 모델이라는 증거가 아니다."""
+    w = _World(monkeypatch, (0.0, {"나쁨": nothing}))
+    assert w.chain(["나쁨"]) == [ZERO]
+    assert w.chain(["가"]) == [GOOD]
+    assert w.chain._failures == [0] and _usage(w.chain) == (1, 1, 0, 1)
+
+
+@pytest.mark.parametrize("texts", [["비공개"], ["비공개", "빈"], ["비공개", "비공개", "없음"]])
+def test_an_answer_of_another_length_only_rests_the_server(monkeypatch, caplog, texts):
+    """길이가 있는 벡터가 모두 틀리면 다른 모델의 답이다(#1233). 글 하나뿐일 때도 그렇다."""
+    w = _World(monkeypatch, (0.0, {"비공개": [98765.25], "빈": [], "없음": None}))
+    for group in (texts, ["가"]):
+        with pytest.raises(EmbeddingAnswerError, match="returned 1 dimensions, but EMBED_DIM is 2") as info:
+            w.chain(group)
+        for output in (str(info.value), repr(info.value), caplog.text):
+            assert "비공개" not in output and "98765.25" not in output
+    assert len(w.sent) == 1 and w.chain._failures == [1]

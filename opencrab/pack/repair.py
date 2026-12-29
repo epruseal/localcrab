@@ -598,13 +598,14 @@ def _answers(store: Any) -> bool:
 def _embed(store: Any, texts: list[str]) -> tuple[list[list[float] | Exception], bool]:
     """앞에서부터 글마다 벡터나 예외, 그리고 서버가 답하는지. 답하지 않으면 거기서 멈춘다.
 
-    실패하면 짧은 글 하나로 서버가 답하는지 본다. 답하면 묶음을 한 건씩 다시 한다. 임베딩할 수 없는 글 하나가 묶음을
-    막지 않고, 멈춘 서버에 행마다 시간 초과를 기다리지도 않는다.
+    쓸 수 없는 벡터가 섞인 답이면 그 글만 예외이고 다시 묻지 않는다(#1465). 요청이 실패하면 짧은 글 하나로 서버가
+    답하는지 본다. 답하면 묶음을 한 건씩 다시 한다. 임베딩할 수 없는 글 하나가 묶음을 막지 않고, 멈춘 서버에 행마다
+    시간 초과를 기다리지도 않는다.
     """
     try:
         return [*_ask(store, texts)], True
-    except InvalidEmbeddingError:  # 서버는 답했다. 잘못된 벡터의 글만 아래에서 가린다.
-        pass
+    except InvalidEmbeddingError as exc:  # 서버는 답했다.
+        return [InvalidEmbeddingError([None]) if vector is None else vector for vector in exc.partial], True
     except Exception:  # noqa: BLE001 -- 실패한 까닭은 아래에서 글마다 가린다.
         if not _answers(store):
             return [], False

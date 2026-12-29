@@ -95,6 +95,18 @@ def test_a_response_that_does_not_fit_the_texts_is_refused(monkeypatch, name):
         _remote()(TEXTS)
 
 
+@pytest.mark.parametrize("name", ["duplicate", "one_missing", "one_extra_without_index", "only_some"])
+def test_a_missing_vector_does_not_hide_a_wrong_pairing(monkeypatch, name):
+    """벡터 하나가 ``null``이어도 개수나 인덱스가 어긋나면 답 전체를 거부한다(#1476)."""
+    def change(items: Items) -> Items:
+        items[1]["embedding"] = None
+        return REFUSED[name](items)
+
+    _serve(monkeypatch, change)
+    with pytest.raises(RuntimeError, match="Embedding server returned"):
+        _remote()(TEXTS)
+
+
 def test_counts_that_cancel_out_across_requests_are_refused(monkeypatch):
     """첫 요청이 하나 많고 다음 요청이 하나 적으면 합은 글 수와 같다."""
     calls = []

@@ -655,6 +655,33 @@ def test_embedding_failure_asks_once_and_fails_the_run(world, monkeypatch, capsy
     assert "node leg_error_vector" in error and "secret" not in error
 
 
+@pytest.mark.parametrize("stored", [False, True])
+def test_an_unusable_vector_is_not_kept_for_the_next_run(world, monkeypatch, stored):
+    """원격은 벡터가 없는 글에 영벡터를 준다(#1476). 받아 두면 서버가 나아도 같은 실패가 되풀이된다."""
+    _prepare(world)
+    good = qe._remote_embed
+    if stored:  # 앞 판이 받아 둔 영벡터
+        with monkeypatch.context() as patch:
+            patch.setattr(qe.QueryVectors, "__init__", _keep_all(qe.QueryVectors.__init__))
+            patch.setattr(qe, "_remote_embed", lambda settings, text: [0.0] * len(good(settings, text)))
+            assert qe.main(_args(world, "run", "run.json")) == 1
+        assert "[0.0, 0.0" in world.vectors.read_text()
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(qe, "_remote_embed", lambda settings, text: [0.0] * len(good(settings, text)))
+            assert qe.main(_args(world, "run", "run.json")) == 1
+        assert not world.vectors.exists()
+    assert qe.main(_args(world, "run", "run.json")) == 0
+
+
+def _keep_all(init):
+    def keep(self, path):
+        init(self, path)
+        self.usable = lambda vector: True
+
+    return keep
+
+
 def test_an_evaluation_without_a_remote_server_says_so(world, monkeypatch, capsys):
     """로컬 모델로 바꾸지 않는다(#1443). 받아 둔 질의 벡터가 있으면 서버가 없어도 된다."""
     from opencrab.config import get_settings

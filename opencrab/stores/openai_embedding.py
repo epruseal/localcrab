@@ -118,7 +118,8 @@ class OpenAIEmbeddingFunction:
     model : str
         임베딩 모델 id. 예: "text-embedding-kure-v1", "text-embedding-3-small"
     dim : int
-        임베딩 차원 (KURE = 1024). 서버가 다른 차원으로 답하면 EmbeddingAnswerError다.
+        임베딩 차원 (KURE = 1024). 서버가 다른 차원으로 답하면 EmbeddingAnswerError다. 옳은 벡터 사이의 몇 개만
+        틀리면 그 자리가 영벡터다(#1476).
     timeout : float
         HTTP 타임아웃(초). 기본 30s. 네트워크 지연에 따라 조정. 연결은 이 값과 2초 가운데 작은 쪽까지만 기다린다.
     batch : int
@@ -250,7 +251,21 @@ class OpenAIEmbeddingFunction:
         resp.raise_for_status()
         data = resp.json()
         vecs = [item["embedding"] for item in _in_input_order(data["data"], len(texts))]
-        require_dim(vecs, self._dim, "the embedding server")
+        # 옳은 길이가 하나도 없으면 다른 모델의 답이다. ``null``과 빈 배열은 길이를 말하지 않는다(#1476).
+        given = [v for v in vecs if v]
+        if self._dim not in map(len, given):
+            require_dim(given, self._dim, "the embedding server")
         self._check_model(data.get("model"))
-        # KURE 등은 이미 L2 정규화된 벡터를 반환하나, 안전하게 재정규화.
-        return [l2_normalize(v) for v in vecs]
+        return [self._unit(v) for v in vecs]
+
+    def _unit(self, vector: Any) -> list[float]:
+        """길이가 1인 벡터. 벡터가 아니면 영벡터이고, 부른 쪽이 그 글만 다시 묻거나 거부한다(#1439, #1476).
+
+        KURE 등은 이미 L2 정규화된 벡터를 반환하나, 안전하게 재정규화.
+        """
+        try:
+            if len(vector) == self._dim:
+                return l2_normalize(vector)
+        except (TypeError, OverflowError):  # ``null``이거나 원소를 수로 쓸 수 없다.
+            pass
+        return [0.0] * self._dim

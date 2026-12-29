@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from opencrab.auth import bootstrap_local_user
 from opencrab.config import Settings, get_settings
-from opencrab.stores import llamacpp_embedding
+from opencrab.stores import llamacpp_embedding, resilient_embedding
 from opencrab.stores._embedding_utils import (
     LocalModelUnavailableError,
     kure_version,
@@ -79,6 +79,13 @@ def _chain(model: str, path: str = ""):
     ("KURE-v1/kure-v1-v2/m.gguf", None),
     ("hub/models--nlpai-lab--KURE-v1/snapshots/0a1b2c", 1), ("hub/models--kure-lab--KURE-3/snapshots/0a1b2c", 3),
     ("hub/models--kure-lab--bge-m3/snapshots/0a1b2c", None),
+    # 마지막 이름이 다른 모델이면 폴더의 판은 조직의 이름이다(#1476).
+    ("kure-v1-lab/bge-m3", None), (r"KURE-v1-lab\\other.v2", None), ("hub/models--kure-lab--bge-m3", None),
+    ("models--kure-v1-lab--bge-m3/snapshots/0a1b2c", None), ("hub/models--kure-v1-lab--bge-m3/snapshots/0a1b2c/model.gguf", None),
+    ("models--kure-v3-lab--KURE-v1-Q8_0", 1), ("models--kure-v1-lab--KURE-3", 3), ("models--kure-v1", 1),
+    ("hub/models--nlpai-lab--KURE-v1/snapshots/0a1b2c/model.safetensors", 1), ("KURE-v1/onnx/model.onnx", 1),
+    # 캐시가 아닌 폴더의 이름은 그대로 읽는다.
+    ("KURE-v1/snapshots/KURE-v3.gguf", 3), ("models/snapshots/KURE-v1-Q8_0.gguf", 1), ("KURE-v1/snapshots/model.gguf", 1),
     ("kure-v1-v2", None), ("kure-3-v1", None), ("kure-v1-kure-v1.0", 1), ("models/nlpai-lab/KURE-v1/", 1), ("nlpai-lab/kure/", 1), (r"kure-3\KURE-v1-Q4_K_M.gguf", 1),
     ("KURE-v3", 3), ("kure-v2", 2), ("kure-v10", 10), ("kure-v1.5", 1.5), ("BAAI/bge-m3", None), ("e5-v1", None), ("", None)])
 def test_the_name_tells_the_version_of_kure(model, version):
@@ -87,7 +94,8 @@ def test_the_name_tells_the_version_of_kure(model, version):
 
 def test_the_fallback_is_never_another_version_than_the_accepted_answer():
     """폴백을 허락하는 이름이면 답의 검사도 KURE-v1만 받는다. 어긋나면 KURE-v3의 벡터에 KURE-v1의 폴백이 섞인다."""
-    parts = ["models", "kure", "kure-lab", "v1", "v3", "KURE-v1", "KURE-3", "kure-v1-v3", "kure-q8_0.gguf", "m.gguf", "bge-m3"]
+    parts = ["models", "kure", "kure-lab", "v1", "v3", "KURE-v1", "KURE-3", "kure-v1-v3", "kure-q8_0.gguf", "m.gguf", "bge-m3",
+             "kure-v1-lab", "models--kure-v3-lab--KURE-v1", "models--kure-v1-lab--bge-m3", "snapshots"]
     names = ["/".join(name) for size in (1, 2, 3) for name in product(parts, repeat=size)]
     allowed = [name for name in names if kure_version(name) == 1]
     assert allowed and [name for name in allowed if told_kure_version(name) != 1] == []
@@ -114,6 +122,21 @@ def test_another_model_has_no_local_fallback(local, caplog, tmp_path, model):
         store.close()
     assert local.opened == [] and local.downloads == 0
     assert "임베딩 폴백을 쓸 수 없다: LocalModelUnavailableError reason=local_model_mismatch" in caplog.text
+
+
+@pytest.mark.parametrize(("model", "mended"), [
+    ("kure-v1-lab/bge-m3", False), ("hub/models--kure-lab--bge-m3", False), ("KURE-v1/model.gguf", True)])
+def test_a_missing_window_is_not_mended_with_another_model(local, monkeypatch, model, mended):
+    """긴 글의 한 창만 영벡터다. 다른 모델의 창을 로컬 KURE-v1로 채워 평균하지 않는다(#1476)."""
+    def post(url, *, json, **_kw):
+        data = [{"embedding": [float(text.startswith("가")), 0.0]} for text in json["input"]]
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"data": data})
+
+    monkeypatch.setattr(httpx, "post", post)
+    text = "가" * resilient_embedding.EMBED_WINDOW_CHARS + "나" * 2000
+    [vector] = _chain(model)([text])
+    assert (vector == [0.0, 0.0]) is not mended and (vector[1] > 0) is mended
+    assert bool(local.opened) is mended
 
 
 @pytest.mark.parametrize("model", ["text-embedding-kure-v1", "nlpai-lab/KURE-v1", "kure"])

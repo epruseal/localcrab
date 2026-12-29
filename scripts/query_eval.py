@@ -275,9 +275,12 @@ def _remote_embed(settings: Any, text: str) -> list[float]:
 
 
 class QueryVectors:
-    """질의 벡터를 파일에 한 번만 받아 둔다. pool과 모든 run이 같은 벡터를 쓴다."""
+    """질의 벡터를 파일에 한 번만 받아 둔다. pool과 모든 run이 같은 벡터를 쓴다. 쓸 수 없는 벡터는 두지 않는다."""
 
     def __init__(self, path: Path) -> None:
+        from opencrab.stores._embedding_utils import usable_vector
+
+        self.usable = usable_vector
         self.path, self.requests, self.failed = _outside_stores(path), 0, False
         self.settings: Any = None
         self.known: dict[str, list[float]] = {}
@@ -285,7 +288,8 @@ class QueryVectors:
             _plain_file(path, "vectors_file")
             for line in path.read_text(encoding="utf-8").splitlines():
                 row = json.loads(line)
-                self.known[row["key"]] = row["vector"]
+                if self.usable(row["vector"]):
+                    self.known[row["key"]] = row["vector"]
 
     def __call__(self, texts: list[str]) -> list[list[float]]:
         out = []
@@ -297,6 +301,8 @@ class QueryVectors:
                 self.requests += 1
                 try:
                     vector = [float(x) for x in _remote_embed(self.settings, text)]
+                    if not self.usable(vector):
+                        raise RuntimeError("unusable embedding")
                 except Exception:
                     self.failed = True  # 검색 경로가 다시 물어도 서버에 요청하지 않는다
                     raise

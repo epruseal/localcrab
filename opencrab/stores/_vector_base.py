@@ -391,7 +391,21 @@ def slot_owner_changed(doc_id: str) -> ValueError:
 
 
 class InvalidEmbeddingError(ValueError):
-    """A vector cannot take part in a cosine search."""
+    """A vector cannot take part in a cosine search.
+
+    ``partial`` keeps the usable vectors in input order, with ``None`` for each bad one (#1465). The message has no values.
+    """
+
+    def __init__(self, partial: list[list[float] | None]) -> None:
+        super().__init__("Each embedding must be finite and nonzero in float32.")
+        self.partial = partial
+
+
+def _usable(vector: list[float]) -> bool:
+    try:
+        return usable_vector(vector)
+    except (OverflowError, ValueError, TypeError):
+        return False
 
 
 def validate_vector_values(vectors: list[list[float]]) -> None:
@@ -399,12 +413,9 @@ def validate_vector_values(vectors: list[list[float]]) -> None:
 
     A stored vector that is copied is not checked.
     """
-    try:
-        if all(usable_vector(vector) for vector in vectors):
-            return
-    except (OverflowError, ValueError, TypeError):
-        pass
-    raise InvalidEmbeddingError("Each embedding must be finite and nonzero in float32.")
+    partial = [vector if _usable(vector) else None for vector in vectors]
+    if any(vector is None for vector in partial):
+        raise InvalidEmbeddingError(partial)
 
 
 def embed_and_validate(
