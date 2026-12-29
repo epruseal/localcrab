@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import random
+import re
 import tracemalloc
 
 import pytest
 
 from opencrab.ontology.query import _profile_for_query
 from opencrab.ontology.reranker import Reranker, mix_similarity
-from opencrab.ontology.text_cues import QUERY_MULTIHOP_CUES, RELATION_CUES, found_cues
+from opencrab.ontology.text_cues import (
+    _LETTERS,
+    _NOT_CUE_RE,
+    _SURE_NAME_RE,
+    QUERY_MULTIHOP_CUES,
+    RELATION_CUES,
+    found_cues,
+)
 
 # 단서를 품었지만 관계를 묻지 않는 낱말과 이름.
 OTHER_WORDS = [
@@ -117,6 +126,23 @@ def test_a_cue_in_a_property_counts_after_any_space(place, space):
 
     assert ask({"summary": f"점검{space}law"}) == ask({"notes": [{"summary": f"점검{space}law"}]}) == ask({"law": "점검"}) == 1.08
     assert ask({"summary": f"점검{space}openclaw"}) == 1.0
+
+
+def _cues_word_by_word(text: str, cues: list[str]) -> list[str]:
+    """온 글을 낱말로 나누어 보는 느린 기준."""
+    words = [word.strip("_").lower() for word in re.findall(rf"[{_LETTERS}_]+", text) if not _SURE_NAME_RE.match(word)]
+    return [cue for cue in cues if (any(word.startswith(cue) and not _NOT_CUE_RE.match(word) for word in words)
+                                    if cue.isascii() else cue in text)]
+
+
+def test_reading_only_the_places_of_a_cue_gives_the_same_answer():
+    cues = [*dict.fromkeys((*RELATION_CUES, *QUERY_MULTIHOP_CUES))]
+    parts = [*cues, "openclaw", "lawn", "Law", "RISK", "Why", "Id", "A", "s", "ed", "4", "é", "e\u0301", "\u1e1f", "İ", "×", "는", "의",
+             "_", "__", "___", "-", ".", "\n", " ", " ", " "]
+    chance = random.Random(1436)
+    for _ in range(20_000):
+        text = "".join(chance.choice(parts) for _ in range(chance.randint(1, 9)))
+        assert found_cues(text, cues) == _cues_word_by_word(text, cues), repr(text)
 
 
 def test_a_long_text_is_not_cut_into_words():

@@ -20,7 +20,6 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from functools import lru_cache
 from typing import Any, NamedTuple
 
 from opencrab.ontology.article_refs import index_words
@@ -590,14 +589,14 @@ _CUE_WORD_RE = re.compile(rf"[{_LETTERS}_]+")
 _NOT_CUE_RE = re.compile(r"law(?!s?$|ful|less|giv|break|mak|suit|yer)|changeling|connecticut|causeway|chainsaw")
 
 
-@lru_cache
-def _word_start(cue: str) -> re.Pattern[str]:
-    """앞에 이어진 글자가 없는 ``cue``. 단서를 먼저 적어야 그 글자열이 없는 곳을 빨리 지나간다. 강조한 "_why_"는 맞는다."""
-    return re.compile(cue + "".join(rf"(?<![{_LETTERS}]{gap}{cue})" for gap in ("", "_", "__")))
-
-
 def _is_word(cue: str, text: str, lowered: str) -> bool:
-    for hit in _word_start(cue).finditer(lowered):
+    # 뒤보기는 "openclaw"가 많은 글을 빨리 지나가게 할 뿐이다. 앞의 경계는 아래에서 정한다.
+    for hit in re.finditer(rf"{cue}(?<![{_LETTERS}]{cue})", lowered):
+        before = hit.start()
+        while before and text[before - 1] == "_":
+            before -= 1
+        if _CUE_WORD_RE.match(text[before - 1:before]):  # "claim_law"는 이름이고, 강조한 "_law_"는 낱말이다.
+            continue
         word = _CUE_WORD_RE.match(text, hit.start())[0].rstrip("_")  # type: ignore[index]
         if not _SURE_NAME_RE.match(word) and not _NOT_CUE_RE.match(word.lower()):
             return True
@@ -611,6 +610,5 @@ def found_cues(text: str, cues: Sequence[str]) -> list[str]:
     된다("changes"). 그래서 "openclaw"는 "law"가 아니다. 이름("change_log", "riskScore")은 물은 대상이므로 보지 않는다.
     결과의 글은 길이에 상한이 없어 온 글을 낱말로 나누지 않고 단서가 있는 자리만 본다.
     """
-    text = text.replace("İ", "I")  # 이 글자만 소문자가 두 글자라 뒤의 자리가 밀린다.
-    lowered = text.lower()
+    lowered = text.replace("İ", "i").lower()  # 이 글자만 소문자가 두 글자라 뒤의 자리가 밀린다.
     return [cue for cue in cues if cue in lowered and (not cue.isascii() or _is_word(cue, text, lowered))]
