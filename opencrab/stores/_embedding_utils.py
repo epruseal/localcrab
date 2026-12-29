@@ -28,14 +28,13 @@ def _kure_versions(name: str) -> list[float]:
 
 
 # 허깅페이스 캐시의 폴더(``models--조직--이름/snapshots/판의 해시``)에서 모델의 이름이 아닌 부분
-_CACHE_PARTS = re.compile(r"models--(?:[^/\\]*--)?|[/\\]snapshots[/\\][^/\\]*$")
-# 이름을 폴더에만 적는 모델 파일
-_MODEL_FILES = (".gguf", ".safetensors", ".onnx", ".bin")
+_CACHE_PARTS = re.compile(r"models--(?:[^/\\]*--)?([^/\\]+)(?:[/\\]snapshots[/\\][0-9a-f]+(?![^/\\]))?")
+_MODEL_FILES = (".gguf", ".safetensors", ".onnx", ".bin")  # 이름을 폴더에만 적는 모델 파일
 
 
 def _nearest_versions(model: str) -> tuple[str, list[float]]:
     """견줄 경로와, 판이 적힌 이름 가운데 끝에서 가장 가까운 것의 판들. 이름은 경로의 한 마디다."""
-    path = _CACHE_PARTS.sub("", model.casefold().rstrip("/\\"))
+    path = _CACHE_PARTS.sub(r"\1", model.casefold().rstrip("/\\"))
     return path, next(filter(None, map(_kure_versions, reversed(re.split(r"[/\\]", path)))), [])
 
 

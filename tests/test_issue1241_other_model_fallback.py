@@ -84,6 +84,8 @@ def _chain(model: str, path: str = ""):
     ("models--kure-v1-lab--bge-m3/snapshots/0a1b2c", None), ("hub/models--kure-v1-lab--bge-m3/snapshots/0a1b2c/model.gguf", None),
     ("models--kure-v3-lab--KURE-v1-Q8_0", 1), ("models--kure-v1-lab--KURE-3", 3), ("models--kure-v1", 1),
     ("hub/models--nlpai-lab--KURE-v1/snapshots/0a1b2c/model.safetensors", 1), ("KURE-v1/onnx/model.onnx", 1),
+    # 캐시가 아닌 폴더의 이름은 그대로 읽는다.
+    ("KURE-v1/snapshots/KURE-v3.gguf", 3), ("models/snapshots/KURE-v1-Q8_0.gguf", 1), ("KURE-v1/snapshots/model.gguf", 1),
     ("kure-v1-v2", None), ("kure-3-v1", None), ("kure-v1-kure-v1.0", 1), ("models/nlpai-lab/KURE-v1/", 1), ("nlpai-lab/kure/", 1), (r"kure-3\KURE-v1-Q4_K_M.gguf", 1),
     ("KURE-v3", 3), ("kure-v2", 2), ("kure-v10", 10), ("kure-v1.5", 1.5), ("BAAI/bge-m3", None), ("e5-v1", None), ("", None)])
 def test_the_name_tells_the_version_of_kure(model, version):

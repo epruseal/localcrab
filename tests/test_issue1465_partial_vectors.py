@@ -216,6 +216,28 @@ def test_deferred_nodes_next_to_a_bad_vector_are_asked_once(dep, incremental, ca
     assert "1건 reason=node_vector_write_failed" in caplog.text
 
 
+def test_a_bad_text_is_not_asked_again_when_the_batch_request_fails(dep):  # noqa: F811
+    """칸을 채우는 묶음에 준비할 때 나쁜 벡터를 받은 글과 준비하지 않은 글이 섞이고, 묶음의 요청이 한 번 실패한다."""
+    loads, asked, nodes = _Loads(dep), [], [_node(f"c{i}") for i in range(1, 5)]
+    refused = f"c2 Document {'노드 c2 ' * 3}pack id {PACK} owner id {dep.user_id}"  # 저장된 노드 c2의 글과 같은 원문이다.
+    chunks = [_chunk(i, refused if i == 2 else f"본문 {i}") for i in range(1, 5)]
+
+    def answer(texts):
+        if not dep.embedder.locked():  # 준비할 때는 모든 원문의 벡터가 나쁘다.
+            return [[0.0] * dep.vec._dim for _text in texts]
+        asked.append(list(texts))
+        if len(asked) == 1:
+            raise ConnectionError("one request failed")
+        return [_vector(text, dep.vec._dim) for text in texts]
+
+    dep.vec._ef = answer
+    loads(nodes, chunks, prepared=True)
+    assert [len(texts) for texts in asked] == [3, 1, 1, 1] and not any(refused in texts for texts in asked)
+    vectors = loads.rows()["vectors"]
+    assert {key: row[1] for key, row in vectors.items()} == {
+        key: _vector(vectors[key][0], dep.vec._dim) for key in ("c1", "c3", "c4")}
+
+
 # ───────────────────── 수리 ─────────────────────
 
 
@@ -285,3 +307,27 @@ def test_a_malformed_vector_fails_its_own_chunk_and_the_next_batch_is_sent(dep, 
     assert {key: row[0] for key, row in rows["chunks"].items()} == wanted
     assert {key: row[:2] for key, row in rows["vectors"].items()} == {
         key: (text, [round(x, 4) for x in unit(text)]) for key, text in wanted.items()}
+
+
+@EACH_LOADER
+@pytest.mark.parametrize("prepared", [True, False])
+def test_a_repeated_malformed_text_does_not_rest_the_server(dep, monkeypatch, incremental, prepared):  # noqa: F811
+    """틀린 길이를 받은 글이 다음 묶음에 또 있다. 준비가 그 글만 다시 물으면 답 전체의 길이가 틀려 서버가 쉰다."""
+    loads, sent, dim = _Loads(dep), [], dep.vec._dim
+    # 적재의 묶음은 256건이다. 두 묶음의 정상 글은 같고 틀린 글이 저마다 하나씩 있다. 첫 자리의 길이가 틀린다.
+    batch = ["나", *["가"] * 255]
+    texts = [*batch, *batch, "다"]
+
+    def post(url, *, json, **_kw):
+        sent.append(sorted(set(json["input"])))
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"data": [
+            {"index": i, "embedding": [9.0] if text == "나" else l2_normalize(_vector(text, dim))}
+            for i, text in enumerate(json["input"])]})
+
+    monkeypatch.setattr(httpx, "post", post)
+    dep.vec._ef = chain = ResilientEmbeddingFunction(OpenAIEmbeddingFunction("http://embed", "toy", dim), _no_model)
+    counts = loads([], _rows(texts), prepared=prepared, incremental=incremental)[1]
+    assert counts[:5] == _counts(incremental, 511, 2) and chain._failures == [0]
+    assert sum("나" in group for group in sent) == (1 if prepared else 2) and sent[-1] == ["다"]
+    wanted = {f"c{i}": text for i, text in enumerate(texts) if text != "나"}
+    assert {key: row[0] for key, row in loads.rows()["vectors"].items()} == wanted
