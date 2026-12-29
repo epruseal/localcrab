@@ -271,6 +271,8 @@ def of_other_laws(question: str, results: Iterable[Iterable[str]]) -> list[str]:
 # The number of the article itself has its title after it, or ends a title: "제72조(업무)", "[별표 2] 기준".
 _TITLED = re.compile(r"\s*(?:\((?:[^()]|\([^()]*\))*\)|【[^】]*】|[\])】〉>])")
 _ANY_NUMBER = re.compile(r"(?<!\w)(?:제\s*[0-9]+\s*조|별\s*표\s*[0-9]+)(?:\s*의\s*[0-9]+)?(?!\w)")
+# "제72조 제1항의 신고는" and "제71조, 제72조의 규정은" cite the number at the start of a line.
+_CITES = re.compile(r"\s*(?:,|각\s*호|단서|본문|[전후]단|(?:제\s*[0-9]+\s*[항호]\s*)*제\s*[0-9]+\s*[항호][가-힣])")
 # "② 법 제12조(정의)" is in a sentence, and "산업안전보건기준에 관한 규칙 제12조(정의)" is a title.
 _IN_A_SENTENCE = re.compile(r"[①-⑳.,;]|(?<![가-힣])(?<!한 )(?:법|영|규칙|조례)\s*$")
 _MARKS = re.compile(r"[「」『』〈〉《》\"'“”‘’]")
@@ -328,14 +330,20 @@ class Reference:
         return 4 if self.topic else self.least(several)
 
     def begins(self, bodies: Iterable[str]) -> bool:
-        """Whether one of ``bodies`` has the article in its first line. A comment on the article can have it further down."""
-        return any(True for body in bodies for line in body.splitlines()[:1] for _title in _titles(self.word, line, first=True))
+        """Whether one of ``bodies`` starts with the article, after the law name. A comment on the article can have it further down."""
+        for body in bodies:
+            lines = [line for line in unicodedata.normalize("NFC", body).splitlines() if line.strip()]
+            first = next((line for line in lines if not _of_name_lines([line])), "")
+            if any(True for _title in _titles(self.word, first, first=True)):
+                return True
+        return False
 
     def fit(self, bodies: Iterable[str], values: Iterable[str]) -> int:
-        """How well a result is the asked article itself: 4 or 3 yes, 2 its law is not sure, 1 it is of another law, 0 no.
+        """How well a result is the asked article itself.
 
-        A text that only cites the number is not the article, and neither is a list of titles (#1384). ``bodies`` are its texts and titles. ``values``
-        can tell the law of a bare "제72조(업무)".
+        4 and 3 are the article, 2 does not tell its law for sure, 1 is of another law, and 0 is not the article.
+        A text that only cites the number is not the article, and neither is a list of titles (#1384). ``bodies``
+        are its texts and titles. ``values`` can tell the law of a bare "제72조(업무)".
         """
         own, names = False, []
         for body in bodies:
@@ -343,10 +351,8 @@ class Reference:
             for at, line in enumerate(lines):
                 for before, after in _titles(self.word, line, first=not at):
                     follows = next((each for each in (after, *lines[at + 1:]) if re.search(r"[^\W\d_]", each)), None)
-                    if follows is None and len(lines) > 1 or follows is not None and any(
-                        not name or _names_before(name) for name, _after in _titles(_ANY_NUMBER, re.sub(r"^\W+", "", follows))
-                    ):
-                        continue  # Only the title of another article follows, so this is a list.
+                    if _is_only_a_title(follows) if follows else any(map(_is_only_a_title, lines[:at])):
+                        continue  # The next text is only the title of another article, so this is a list.
                     own = True
                     names += _names_before(before) or _nearest(_of_name_lines(lines[:at]))
         if not own or not self.laws:
@@ -367,9 +373,19 @@ def _titles(word: re.Pattern[str], line: str, first: bool = False) -> Iterator[t
         if (
             (title or not before or (first and not after.strip() and _names_before(before)))
             and len(before) <= _LONGEST_NAMES and not _IN_A_SENTENCE.search(before)
-            and not (_REFERS.match(after) or (title and re.match("[가-힣]", after)))
+            and not (_REFERS.match(after) or (re.match("[가-힣]", after) if title else _CITES.match(after)))
         ):
             yield before, after
+
+
+def _is_only_a_title(line: str) -> bool:
+    """"제9조(등록) ... 12" and "온실관리법 별표 2", also before another number. "제9조 각 호의 시설은" is a text."""
+    if (number := _ANY_NUMBER.search(line)) is None:
+        return False
+    name, after = line[:number.start()].strip(" \t[〔【「『<〈,·-*#"), line[number.end():]
+    title = _TITLED.match(after)
+    end = re.compile(r"[\W\d_]*(?:$|제\s*[0-9]+\s*조)" if title else r"[\W\d_]*$")
+    return (not name or bool(_names_before(name))) and end.match(after, title.end() if title else 0) is not None
 
 
 def _name_at_the_end(text: str) -> list[str]:

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -18,7 +19,9 @@ from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._version_env import PACK
 from tests.test_issue1301_same_text import SECOND, _node
 from tests.test_issue1301_same_text import dep as dep  # noqa: F401
+from tests.test_issue1343_source_pack import _chunk, _load
 from tests.test_issue1458_asked_articles import (
+    GUIDE_TITLES,
     GUIDES,
     TOPIC,
     _fill,
@@ -27,6 +30,7 @@ from tests.test_issue1458_asked_articles import (
     _nothing,
     _pairs,
     _query,
+    _titles_only,
     _whole,
 )
 from tests.test_issue1458_asked_articles import pytestmark as pytestmark
@@ -138,19 +142,36 @@ def test_a_comment_with_the_article_in_it_does_not_take_its_place(dep, tmp_path)
     with _first(dep.hybrid, "guide0", "guide1", "note", "a72"):
         got, _warnings = _query(dep, "제72조")
     assert [*got] == ["guide0", "a72", "guide1", "note"]
+    with _first(dep.hybrid):  # 둘 다 창 밖이면 조문을 넣는다.
+        got, _warnings = _query(dep, "제72조")
+    assert [*got][1] == "a72" and "note" not in got
+
+
+def test_a_folded_member_does_not_make_the_first_line():
+    """접힌 구성원이 조문으로 시작해도, 보이는 글이 다른 글이면 조문 자신보다 앞서지 않는다."""
+    parts = {key: query_module._result_text.ResultParts(bodies=[(text, None)]) for key, text in (
+        ("session", "점검 대화"), ("text", "제38조(신고)\n신고"), ("own", "온실관리법\n제38조(신고)\n신고"))}
+    refs = article_refs.references("제38조")
+    folded = {"node_id": "session", query_module._FOLDED_MEMBERS: [{"node_id": "text"}]}
+    fits = [query_module._article_fits(refs, item, parts.get, lambda _node_id: None) for item in (folded, {"node_id": "own"})]
+    assert fits == [[(4, False)], [(4, True)]]
 
 
 def test_a_number_without_a_law_in_several_packs(dep, tmp_path):  # noqa: F811
     """어느 법의 것인지 모르므로 따로 찾은 조문은 끝에 둔다. 원래 답에 있던 조문은 앞으로 온다."""
-    _fill(dep, tmp_path, {**GUIDES, **_rows(71)})
+    _fill(dep, tmp_path, {**GUIDES, **_rows(71)}, GUIDE_TITLES)
     _fill(dep, tmp_path, {"b72": "제72조(신고)\n신고"}, pack=SECOND)
     for packs, wanted in (([PACK, SECOND], ["guide0", "a71", "guide1", "b72"]), ([PACK], ["guide0", "a71", "guide1", "guide2"])):
         with _first(dep.hybrid, "guide0", "guide1", "guide2", "a71"):
             got, _warnings = _query(dep, "제71조 제72조", pack_ids=packs, auto_pack=False)
         assert [*got] == wanted
-    with _first(dep.hybrid):
-        got, _warnings = _query(dep, "제71조", pack_ids=[PACK])
-    assert [*got][1] == "a71"
+    # 답에 있던 노드에 찾은 조각을 더한 것도 따로 찾은 것이다.
+    _node(dep, "book", {"title": f"{TOPIC} 책"})
+    _load(dep, tmp_path, PACK, [_chunk("book1", "머리말", "book"), _chunk("book74", "제74조(신고)\n신고", "book")])
+    for packs, wanted in (([PACK, SECOND], ["guide0", "guide1", "book"]), ([PACK], ["guide0", "book", "guide1"])):
+        with _first(dep.hybrid, "guide0", "guide1", "book"), _titles_only(dep.hybrid):
+            got, _warnings = _query(dep, "제74조", pack_ids=packs, auto_pack=False)
+        assert [*got] == wanted and "제74조(신고)" in got["book"]["text"]
 
 
 def test_the_words_around_the_number_choose_the_law(dep, tmp_path):  # noqa: F811
@@ -196,7 +217,8 @@ def test_a_list_of_titles_does_not_stop_the_search(dep, tmp_path):  # noqa: F811
         with patch.object(query_module, "_with_asked_articles", _nothing):
             before, _warnings = _query(dep, "온실관리법 제72조")
     assert [*got] == ["guide0", "own", "list", "guide1"]
-    assert {r["score"] for r in got.values()} <= {r["score"] for r in before.values()}  # 다른 검색의 점수는 견줄 수 없다.
+    scores = [r["score"] for r in before.values()][:3]
+    assert [r["score"] for r in got.values()] == sorted([*scores, min(scores)], reverse=True)  # 다른 검색의 점수는 견줄 수 없다.
 
 
 def test_a_name_away_from_the_number_looks_for_its_article(dep, tmp_path):  # noqa: F811
@@ -206,7 +228,18 @@ def test_a_name_away_from_the_number_looks_for_its_article(dep, tmp_path):  # no
     assert [*got] == ["guide0", "own", "other", "guide1"]
 
 
+def test_an_article_without_a_law_does_not_join_the_one_that_is_there(dep, tmp_path):  # noqa: F811
+    """떨어진 이름이 주제일 때, 답에 있는 조문으로 충분하면 어느 법인지 모르는 조문을 더 넣지 않는다."""
+    _fill(dep, tmp_path, {**GUIDES, "own": "온실관리법 시행령 제72조(업체의 등록기준)\n업체는 등록한다."})
+    _fill(dep, tmp_path, {"bare": "제72조(보안)\n보안"}, pack=SECOND)
+    for window, wanted in ((("own", "guide0", "guide1", "guide2"),) * 2, (("guide0", "guide1", "guide2", "guide3"), None)):
+        with _first(dep.hybrid, *window):
+            got, _warnings = _query(dep, ", 등록기준 가운데 업체를 정한 제72조", pack_ids=[PACK, SECOND], auto_pack=False)
+        assert (tuple(got) == wanted) if wanted else {"own", "bare"} & got.keys()
+
+
 def test_begins():
     [ref] = article_refs.references("온실관리법 제72조")
     assert ref.begins(["해설\n제72조(업무)", "온실관리법 제72조(업무)\n한다."])
     assert not ref.begins(["해설\n제72조(업무)", "", "제72조에 따라 한다."])
+    assert ref.begins([unicodedata.normalize("NFD", "온실관리법\n\n제72조(업무)\n한다.")])

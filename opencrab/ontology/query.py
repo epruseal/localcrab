@@ -937,12 +937,12 @@ _TITLE_FIELDS = ("name", "label", "title", "heading", "text", "content", "summar
 
 def _article_texts(
     item: dict[str, Any], parts_of: Callable[[str], _result_text.ResultParts | None],
-    read_node: Callable[[str], dict[str, Any] | None],
+    read_node: Callable[[str], dict[str, Any] | None], members: bool = True,
 ) -> tuple[list[str], list[str]]:
     """The texts and titles of ``item``, and all its values (#1458). The title can be in the node and the text in a source row."""
     bodies: list[str] = []
     values: list[str] = []
-    for node_id in _held_ids(item):
+    for node_id in _held_ids(item) if members else [item.get("node_id") or ""]:
         if (found := parts_of(node_id)) is None:
             continue
         bodies += [body for body, _proof in found.bodies]
@@ -953,6 +953,14 @@ def _article_texts(
     return bodies, values
 
 
+def _article_fits(refs: list[_article_refs.Reference], item: dict[str, Any], *readers: Callable[[str], Any]) -> list[tuple[int, bool]]:
+    """How well ``item`` is each asked article, and whether its own text starts with it."""
+    texts, values = _article_texts(item, *readers)
+    fits = [ref.fit(texts, values) for ref in refs]
+    own = _article_texts(item, *readers, members=False)[0] if max(fits) > 2 else []
+    return [(fit, fit > 2 and ref.begins(own)) for ref, fit in zip(refs, fits)]
+
+
 def _find_article(
     look: Callable[[str, list[str]], _Found], scopes: list[list[str]], ref: _article_refs.Reference, have: int,
     home: str | None, read_node: Callable[[str], dict[str, Any] | None],
@@ -960,9 +968,10 @@ def _find_article(
     """The result that is the asked article itself, when its fit is above ``have`` (#1458).
 
     A question about one article finds it, so ``look`` asks the two word searches such a question. The
-    preferred pack comes first. Of equal fits the one in the pack ``home`` wins, and then the first one.
+    preferred pack comes first. Of equal fits one that starts with the article wins, then one in the pack ``home``,
+    and then the first one. When the results already have one that can be the article, only a sure one is better.
     """
-    best, hit = (have, True), None
+    best, hit = (max(have, 2) if have >= ref.least(False) else have, True, True), None
     for packs, query in itertools.product(scopes, ref.queries):
         try:
             found = look(query, packs)
@@ -971,10 +980,10 @@ def _find_article(
                 raise
             continue
         for item in found.items:
-            fit = ref.fit(*_article_texts(item, found.parts.get, lambda _node_id: None))
+            [(fit, begins)] = _article_fits([ref], item, found.parts.get, lambda _node_id: None)
             if fit == 2:  # The node of a source row can tell the law.
-                fit = ref.fit(*_article_texts(item, found.parts.get, read_node))
-            if fit >= ref.least(len(packs) > 1) and (key := (fit, scope_pack_id(item) == home)) > best:
+                [(fit, begins)] = _article_fits([ref], item, found.parts.get, read_node)
+            if fit >= ref.least(len(packs) > 1) and (key := (fit, begins, scope_pack_id(item) == home)) > best:
                 best, hit = key, (item, found)
         if best[0] == 4:
             break
@@ -1005,9 +1014,8 @@ def _with_asked_articles(
     fits: list[list[tuple[int, bool]]] = [[] for _ref in refs]
 
     def read(at: int) -> None:
-        texts, values = _article_texts(pool[at], functools.partial(parts_of, pool[at]), read_node)
-        for ref, row in zip(refs, fits):
-            row[at:at + 1] = [(fit := ref.fit(texts, values), fit > 2 and ref.begins(texts))]
+        for row, fit in zip(fits, _article_fits(refs, pool[at], functools.partial(parts_of, pool[at]), read_node)):
+            row[at:at + 1] = [fit]
 
     for at in range(len(pool)):
         read(at)
@@ -1046,8 +1054,8 @@ def _with_asked_articles(
     first = [min(keep)] if keep else []
     for ref, row in zip(refs, fits):
         # In several packs a number without a law can be of any law, so only a result of the question itself goes up.
-        can = [at for at in keep if row[at][0] > 2 and (ref.laws or not several or at < len(items))]
-        first += sorted(can, key=lambda at: (row[at], -at))[-1:]
+        if ref.laws or not several or all(ref is not each for each, _have in missing):
+            first += sorted((at for at in keep if row[at][0] > 2), key=lambda at: (row[at], -at))[-1:]
     order = [*dict.fromkeys((*first, *sorted(keep)))]
 
     def score(at: int) -> float:
