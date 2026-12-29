@@ -61,14 +61,41 @@ def test_a_number_that_becomes_a_boolean_is_a_change(world):
     assert dep.embedder.calls == []
 
 
+def test_booleans_of_an_unchanged_pack_are_never_written_again(world, monkeypatch):
+    """어느 저장소가 참을 1로 돌려주면 매번 바뀐 행으로 센다. 맨 위, 목록 안, 객체 안을 함께 본다."""
+    dep, marks = world.dep, {"yes": True, "no": False, "list": [True, False, 1, 0], "size": 1}
+    deep = {"provenance": {"source_ref": "guide", "marks": [{"ok": True}, [False, 1]], "ok": False}}
+    pack = SimpleNamespace(
+        nodes=[{"id": "tree", "space": "concept", "node_type": "Concept", "label": "나무", "properties": {"name": "나무", **marks, **deep}}],
+        chunks=[{"id": "leaf", "text": "과수원 기록", "metadata": {**marks, **deep}}])
+    nodes, chunks = world.load(pack, incremental=True)
+    assert (nodes[:5], chunks[:5]) == ((1, 0, 0, 0, 0), (1, 0, 0, 0, 0))
+    dep.embedder.calls.clear()
+    written: list[str] = []
+    for store in (dep.graph, dep.docs, dep.vec):
+        for name in dir(store):
+            if name.startswith(("upsert", "rewrite", "update", "add_", "replace")) and callable(getattr(store, name)):
+                def spy(*args, _name=name, _real=getattr(store, name), **kwargs):
+                    written.append(_name)
+                    return _real(*args, **kwargs)
+                monkeypatch.setattr(store, name, spy)
+    for _ in range(2):
+        nodes, chunks = world.load(pack, incremental=True)
+        assert (nodes[:5], chunks[:5]) == ((0, 0, 1, 0, 0), (0, 0, 0, 1, 0))
+    assert (written, dep.embedder.calls) == ([], [])
+    pack.nodes[0]["properties"]["list"] = pack.chunks[0]["metadata"]["list"] = [True, False, True, 0]
+    nodes, chunks = world.load(pack, incremental=True)  # 대조군: 바뀐 행은 쓰고, 위의 기록에 남는다.
+    assert (nodes[:5], chunks[:5]) == ((0, 1, 0, 0, 0), (0, 0, 1, 0, 0)) and written
+
+
 def test_the_other_comparisons_tell_a_boolean_from_a_number(world):
     """문서의 지문이 없을 때의 노드와, 어긋난 행의 수리가 세는 바뀔 값이다."""
     live = ("Concept", "concept", {"name": "나무", "flags": [1]})
     for flag, same in ((True, False), (1.0, True)):
         props = {"name": "나무", "flags": [flag]}
         assert _node_state(world.dep.graph, "Concept", "tree", "concept", props, live, {"tree": {"concept"}}, None).same is same
-    rows = _Rows("tree", ("Concept", "concept", '{"pack_id":"p1","ok":[true],"n":1}'),
-                 [("concept", "Topic", '{"pack_id":"p1","ok":[1],"n":1.0}', "")], None, None, {}, False, True)
+    rows = _Rows("tree", ("Concept", "concept", '{"pack_id":"p1","ok":[true],"same":[true,false],"n":1}'),
+                 [("concept", "Topic", '{"pack_id":"p1","ok":[1],"same":[true,false],"n":1.0}', "")], None, None, {}, False, True)
     assert _decide(rows, {"p1": ("owner", True)}, None, False).public()["document_values_replaced"] == 1
 
 
