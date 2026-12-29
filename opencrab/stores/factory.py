@@ -355,7 +355,7 @@ def embedding_fallback_off(settings: Settings) -> str:
     """로컬 폴백이 꺼지는 설정이면 그 까닭이다. 서버가 시작할 때 한 줄로 알린다(#1241). 켜지면 빈 글이다."""
     if kure_version(settings.openai_embed_model) == 1 or os.path.exists(settings.local_gguf_path):
         return ""
-    return ("임베딩 폴백이 꺼져 있다: OPENAI_EMBED_MODEL이 KURE-v1이 아니고 LOCAL_GGUF_PATH에 파일이 없다. "
+    return ("임베딩 폴백이 꺼져 있다: OPENAI_EMBED_MODEL의 이름이 KURE-v1을 가리키지 않고 LOCAL_GGUF_PATH에 파일이 없다. "
             "원격 임베딩 서버가 모두 멈추면 임베딩도 실패한다")
 
 

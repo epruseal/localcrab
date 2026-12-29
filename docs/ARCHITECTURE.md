@@ -881,7 +881,10 @@ make_vector_store(settings)
 - **GGUF 자동 다운로드**: `LOCAL_GGUF_PATH` 미설정·파일 없으면 HuggingFace에서 KURE-v1을 자동 다운로드.
 - **다른 모델이면 폴백을 끈다(#1241)**: `OPENAI_EMBED_MODEL`이 KURE-v1이 아니면 내려받지 않고, 이미 받아 둔 KURE-v1도 쓰지 않는다. 두 모델의 벡터는
   견줄 수 없는데 차원이 같으면 섞여도 드러나지 않기 때문이다. 이름에 `kure`가 있고(대소문자는 가리지 않는다) 판이 1이거나 없으면 KURE-v1으로
-  본다. 판은 `kure` 바로 뒤의 번호(`KURE-3`)나 그 뒤의 `v`가 붙은 첫 번호(`kure-v3`)이고 두 자리까지만 읽는다. 양자화, 차원과 날짜의 수는 판이 아니다. 다른 모델의 폴백은 `LOCAL_GGUF_PATH`에 같은 모델의 GGUF 파일을 적어 켠다. 그 파일이 설정한 모델인지는 제품이
+  본다. 판은 `kure` 바로 뒤의 번호(`KURE-3`)나 그 뒤의 `v`가 붙은 번호(`kure-v3`)이고 두 자리까지만 읽는다. 양자화, 차원과 날짜의 수는 판이 아니다.
+  마지막 이름에 판이 없으면 판이 적힌 가장 가까운 폴더를 따른다(#1439). `kure-lab/KURE-3`은 3, `KURE-v1/model.gguf`는 1이다.
+  판이 없는 폴더는 조직의 이름일 수 있어 `kure-lab/other`와 `kure/model.gguf`는 KURE가 아니다. 서로 다른 판이 함께 적힌
+  이름(`kure-v1-v2`)도 KURE-v1으로 보지 않는다. 다른 모델의 폴백은 `LOCAL_GGUF_PATH`에 같은 모델의 GGUF 파일을 적어 켠다. 그 파일이 설정한 모델인지는 제품이
   보지 않는다. 폴백이 꺼지는 설정이면 서버(MCP의 HTTP와 stdio, REST)가 시작할 때 한 줄로 알린다. 폴백이 꺼진 채로 원격이
   모두 실패하면 임베딩은 `LocalModelUnavailableError`이고 까닭은 `WARNING`으로 남는다. `opencrab serve`의 stdio는 `ERROR`만 기록하므로 시작할 때의 안내만 보인다. 재현:
   `.venv/bin/pytest tests/test_issue1241_other_model_fallback.py -q`.

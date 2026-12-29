@@ -271,7 +271,7 @@ class LlamaCppEmbeddingFunction:
         if not self._gguf_path or not os.path.exists(self._gguf_path):
             if not self._download:
                 raise LocalModelUnavailableError(
-                    "로컬 대체 모델은 KURE-v1인데 OPENAI_EMBED_MODEL은 다른 모델이라 대신 쓸 수 없습니다. "
+                    "로컬 대체 모델은 KURE-v1인데 OPENAI_EMBED_MODEL의 이름이 KURE-v1을 가리키지 않아 대신 쓸 수 없습니다. "
                     "LOCAL_GGUF_PATH에 같은 모델의 GGUF 파일이 있어야 합니다. 지금은 비어 있거나 그 파일이 없습니다.",
                     log_reason="local_model_mismatch",
                 )
