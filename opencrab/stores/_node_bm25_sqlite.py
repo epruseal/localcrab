@@ -20,7 +20,7 @@ import os
 import sqlite3
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from typing import TYPE_CHECKING, Any
 
 from opencrab.observability.error_origin import with_log_reason
@@ -155,6 +155,14 @@ def node_terms(node: dict[str, Any], max_text_chars: int | None) -> list[str]:
     return [fts_term(t) for t in tokenize(_node_text(node)[:max_text_chars])]
 
 
+def _node_counts(node: dict[str, Any], max_text_chars: int | None, want: Container[str]) -> tuple[int, Counter[str]]:
+    """The length of ``node_terms`` and the counts of the terms in ``want``."""
+    from opencrab.ontology.bm25 import _node_text
+    from opencrab.ontology.text_cues import count_terms
+
+    return count_terms(_node_text(node)[:max_text_chars], want, fts_term)
+
+
 def _respelled(
     conn: sqlite3.Connection, row_to_node: RowToNode, question: str, q_terms: list[str],
     pack_set: list[str], accepted: str, accepted_params: list[str], max_text_chars: int | None,
@@ -165,7 +173,7 @@ def _respelled(
     also meet the SQL condition ``accepted``. The last value is true when they are too many to read.
     """
     from opencrab.ontology.bm25 import MOST_RESPELLED, Respelled, _node_text
-    from opencrab.ontology.text_cues import code_phrases, tokenize
+    from opencrab.ontology.text_cues import code_phrases, count_terms
 
     found = Respelled(question, q_terms)
     ends = code_phrases(question)
@@ -198,7 +206,7 @@ def _respelled(
     ):
         node, (upd, ok) = row_to_node(row), held[row["doc_key"]]
         text = _node_text(node)[:max_text_chars]
-        found.add(key := (row["space"], row["node_id"]), [fts_term(term) for term in tokenize(text)], text, fts_term)
+        found.add(key := (row["space"], row["node_id"]), count_terms(text, stored=fts_term)[1], text, fts_term)
         if ok:
             updated[key] = upd
     return found, updated, False
@@ -990,7 +998,7 @@ def _search(
             row = conn.execute(
                 f"SELECT {_NODE_COLUMNS} FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
             if row is not None and (space, node_id) not in seen:
-                tf_map = Counter(node_terms(row_to_node(row), max_text_chars))
+                _length, tf_map = _node_counts(row_to_node(row), max_text_chars, idf)
                 scored.append((bm25_score(q_terms, tf_map, idf, int(dl), avgdl, slots), upd, space, node_id))
         return in_order(scored)
 
@@ -1040,7 +1048,7 @@ def _search(
             if (key := (node["space"], node["node_id"])) in updated:
                 marks = name_marks(respelled.held(key), rare, sure, respelled.as_asked(key))
             elif any(term in text.lower() for term in rare_terms):
-                marks = name_marks(set(node_terms(node, max_text_chars)), rare, sure)
+                marks = name_marks(_node_counts(node, max_text_chars, rare_terms)[1].keys(), rare, sure)
             out.append({
                 "node_id": node.get("node_id"),
                 "space": node.get("space"),

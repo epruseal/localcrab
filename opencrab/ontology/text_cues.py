@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from opencrab.ontology.article_refs import index_words
@@ -63,6 +64,30 @@ def tokenize(text: str) -> list[str]:
             for n in (2, 3):
                 tokens.extend(token[i : i + n] for i in range(0, len(token) - n + 1))
     return tokens
+
+
+def count_terms(
+    text: str, want: Container[str] | None = None, stored: Callable[[str], str] = str,
+) -> tuple[int, Counter[str]]:
+    """The length of ``tokenize(text)`` and the counts of its terms, only of those in ``want`` when it is given (#1427).
+
+    A word that the text repeats is split one time. ``stored`` gives the form of a word in the index. The pieces of a
+    word are too short to have another form there.
+    """
+    length = 0
+    counts: Counter[str] = Counter()
+    for word, times in Counter(re.findall(r"\w+", text.lower())).items():
+        length += times
+        term = stored(word)
+        if want is None or term in want:
+            counts[term] += times
+        if len(word) >= 3 and HANGUL_RE.search(word):
+            pieces = [word[i : i + n] for n in (2, 3) for i in range(len(word) - n + 1)]
+            length += times * len(pieces)
+            for piece in pieces:
+                if want is None or piece in want:
+                    counts[piece] += times
+    return length, counts
 
 
 # 질의에만 쓰는 규칙(#1062). "ZX90R에서"는 문서의 낱말 "zx90r"과 다른 낱말이 된다. 색인은 ``tokenize``로 만들므로
