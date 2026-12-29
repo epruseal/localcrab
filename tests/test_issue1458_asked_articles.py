@@ -364,7 +364,7 @@ def test_an_article_already_here_keeps_its_place(dep, tmp_path):  # noqa: F811
     _node(dep, "book", {"title": "온실관리법"})
     _load(dep, tmp_path, PACK, [_chunk("book1", f"{TOPIC} 머리말", "book"), _chunk("book73", "제73조(등록)\n등록", "book")])
     with _first(dep.hybrid, "guide0", "guide1", "q71"):
-        got, _warnings = _query(dep, "국토계획법 제71조, 온실관리법 제72조", limit=3)
+        got, _warnings = _query(dep, "국토이용법 제71조, 온실관리법 제72조", limit=3)
     assert [*got] == ["guide0", "q71", "a72"]
     with _first(dep.hybrid, "guide0", "guide1", "book"), _titles_only(dep.hybrid):
         got, _warnings = _query(dep, "온실관리법 제73조 제72조", limit=3)
@@ -507,7 +507,8 @@ GONG = "공공기관의 운영에 관한 법률"
     ("공공기관운영법 제3조", "공공기관 회계법 제3조(정의)", (), 1),
     # 제목이 놓인 길과 위의 줄도 법을 말한다.
     ("온실관리법 제72조", "온실관리법 > 제4장 시설 > 제72조(업무)", (), 4), ("온실관리법 제72조", "온실관리법 시행령 > 제4장 시설 > 제72조(업무)", (), 1),
-    ("온실관리법 시행령 제72조", "법령 > 온실관리법 > 온실관리법 시행령 > 제72조(업무)", (), 4), ("온실관리법 제72조", "온실관리법 > 시설기준 > 제72조(업무)", (), 4),
+    ("온실관리법 시행령 제72조", "법령 > 온실관리법 > 온실관리법 시행령 > 제72조(업무)", (), 4),
+    ("온실관리법 제72조", "법령 > 온실관리법 > 온실관리법 시행령 > 제72조(업무)", (), 1), ("온실관리법 제72조", "온실관리법 > 시설기준 > 제72조(업무)", (), 4),
     ("온실관리법 제72조", "온실관리법 시행령\n제4장 시설\n제72조(업무)\n한다.", (), 1), ("온실관리법 제72조", "온실관리법\n제72조(업무)\n한다.", (), 4),
     ("온실관리법 제72조", "제72조(업무)\n농장관리법\n한다.", (), 2), ("온실관리법 제72조", "온실관리법 제72조【업무】", (), 4),
     ("온실관리법 시행령 제71조와 동법 제72조", "온실관리법 제72조(업무)", (), 4), ("온실관리법 시행령 제71조와 동법 제72조", "온실관리법 시행령 제72조(업무)", (), 1),
@@ -533,11 +534,11 @@ def test_a_law_name_with_a_particle(name):
     assert [ref.fit([f"{law} 제72조(업무)"], ()) for law in ("온실관리법 시행령", "온실관리법", "농장관리법 시행령")] == [4, 1, 1]
 
 
-@pytest.mark.parametrize("unit", ["안전점검 시설기준은 온실관리법 제71조에서 정한 대상 ", "온실관리법 제71조, "])
+@pytest.mark.parametrize("unit", ["안전점검 시설기준은 온실관리법에서 정한 대상 ", "안전점검 시설기준은 온실관리법 제71조에서 정한 대상 ", "온실관리법 제71조, "])
 def test_a_long_question_is_read_in_a_short_time(unit):
     """읽는 시간이 길이의 제곱으로 늘지 않는다."""
     def seconds(times: int) -> float:
-        question = unit * times
+        question = "온실관리법 제71조 " + unit * times
         start = time.perf_counter()
         assert len(article_refs.references(question)) == 1
         return time.perf_counter() - start
