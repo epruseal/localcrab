@@ -108,7 +108,8 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
   원문의 `complete`가 `null`이거나 `false`이면 `unknown`으로 저장한다.
 - 확인한 행과 id 매핑을 임시 SQLite 파일 하나에 둔다. `TMPDIR`이 없으면 데이터 폴더를 쓴다.
   소유자만 읽고 쓸 수 있게 만들고 열자마자 이름을 지운다. 열린 파일을 지울 수 없으면 닫은 뒤 지운다.
-  `--pack-id`는 팩 이름과 앵커 참조를 바꾼다. `--new-ids`는 팩 복제 규칙으로 id와 참조를 바꾼다.
+  `--pack-id`는 팩 이름과 앵커 참조를 바꾼다. 앵커 노드가 없는 팩의 앵커 참조도 바꾼다.
+  `--new-ids`는 팩 복제 규칙으로 id와 참조를 바꾼다.
   임의의 중첩 속성이나 본문을 찾아 바꾸지 않는다. 그래프 노드가 있는 id만 변경 전후 모두 256자 이내여야 한다.
   노드가 없는 원문의 id는 길이를 막지 않는다. `--pack-id`를 주면 원본 팩의 이름은 형식을 보지 않는다.
   옛 별칭 `pack`과 속성에 남은 신원 필드(`node_type`, `from_type` 등)는 팩 복제와 같이 뺀다.
@@ -138,7 +139,7 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
 | `store_table_missing` | 내용이 있는 저장소에 표나 벡터 파일이 없다. 벡터 표의 이름 설정을 확인하거나 백업에서 되돌린다. |
 | `invalid_id`, `duplicate_id` | 예약된 id이거나 길이 또는 유일성 규칙에 맞지 않는다. |
 | `invalid_endpoint`, `invalid_anchor`, `ambiguous_id` | 끝점이나 앵커가 맞지 않거나, 원본이나 새 팩의 이름이 콘텐츠 id와 같다. |
-| `id_conflict` | 노드, 문서, 원문 또는 벡터가 있는 id다. `--new-ids`를 쓴다. |
+| `id_conflict` | 노드, 문서, 원문 또는 벡터가 있는 id다. `--new-ids`를 쓴다. 다른 팩이 새 앵커의 id를 쓰고 있으면 다른 `--pack-id`를 준다. |
 | `grammar_mismatch` | 공간이 `null`인 노드 등 받는 쪽의 문법과 설치한 스키마에 맞지 않는 행을 유형과 사유별로 센다. |
 | `reservation_lost` | 예약이나 쓸 자리가 바뀌었다. |
 | `embedding_failed` | 잠금 밖에서 두 번 더 시도해도 실패했다. `detail`에는 예외 형이나 운영체제 오류 이름만 쓴다. |

@@ -137,13 +137,13 @@ def _read(db, file, pack):
 
 
 class Mapping:
-    """Look up only references present in the current row. ``extra`` is one more known id."""
+    """Look up only references present in the current row."""
 
-    def __init__(self, db, predicate="1", extra=None):
-        self.db, self.predicate, self.extra = db, predicate, extra
+    def __init__(self, db, predicate="1"):
+        self.db, self.predicate = db, predicate
 
     def __contains__(self, key):
-        return key == self.extra or self[key] is not None
+        return self[key] is not None
 
     def __getitem__(self, key):
         row = self.db.execute(f"SELECT new FROM ids WHERE old=? AND {self.predicate}", (key,))
@@ -166,6 +166,9 @@ def _names(db, src, dst, fresh):
         db.execute("INSERT INTO ids VALUES(?,?,?,?,?,?,?)",
                    (old, None, kind is not None, source, root, kind and kind != "TextUnit",
                     remap.own_text_root(old, dst)))
+    if src != dst:
+        # A property can name the anchor that the archive lacks. This row is neither a node nor a source.
+        db.execute("INSERT OR IGNORE INTO ids(old,node,source) VALUES(?,0,0)", (anchor,))
     for old, root, node in db.execute("SELECT old, root, node FROM ids"):
         new = old
         if old == anchor:

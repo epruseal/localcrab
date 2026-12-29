@@ -681,7 +681,7 @@ def test_batches(tmp_path, monkeypatch):
             apply=True,
             progress=lambda axis, n: progress.append((axis, n)),
         )
-        assert r["status"] == "ready" and sizes == [256, 4]
+        assert r["status"] == "ready" and sizes == [256, 5]  # ZIP에 없는 앵커도 본다.
         assert progress[:9] == [("sources", min(n * 32, 257)) for n in range(1, 10)]
         again = tmp_path / "again.zip"
         export.export_pack(e.cfg, "copy", again)
@@ -1170,7 +1170,7 @@ def test_fork_rules(tmp_path, monkeypatch):
             with pytest.raises(AdminError, match="ambiguous_id"):
                 importer.import_pack(e.cfg, path, "a", new_ids=fresh)
         result = importer.import_pack(e.cfg, path, "copy", new_ids=True, apply=True)
-        assert result["status"] == "ready" and result["notes"]["leftover_ids"] == 1, result
+        assert result["status"] == "ready" and result["notes"]["leftover_ids"] == 0, result
         export.export_pack(e.cfg, "copy", again)
         done = _rows(again)
         assert any(row["id"].startswith(long) for row in done["sources"])
@@ -1187,6 +1187,112 @@ def test_fork_rules(tmp_path, monkeypatch):
         assert {
             (r["type"], *r["reason"], r["count"]) for r in result["blockers"]["grammar_mismatch"]
         } == {(kind, "pack", 1) for kind in ("Document", "cites", "source")}
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_absent_anchor(tmp_path, monkeypatch, layout, fresh):
+    """앵커 노드가 없는 팩도 이름을 바꾸면 참조가 새 앵커를 가리킨다. 복제한 결과와 같다."""
+    from opencrab.pack import fork
+
+    path, again = tmp_path / "pack.zip", tmp_path / "again.zip"
+
+    def refs(rows):
+        # 이름을 바꾸거나 복제해도 id의 앞은 그대로다.
+        found = {(axis, row["id"].partition("~")[0], (row.get("metadata") or row["properties"]).get("document_id"))
+                 for axis in ("nodes", "sources") for row in rows[axis]}
+        return {ref for ref in found if ref[2]}
+
+    with monkeypatch.context() as m, _target(tmp_path / "first", m, layout) as e:
+        ownership.create_pack(e.sql, e.user_id, GARDEN)
+        with principal_scope(e.principal):
+            props = {"title": "leaf", "document_id": ANCHOR, "extra": [ANCHOR]}
+            e.builder.add_node("resource", "Document", "leaf", props, pack_id=GARDEN)
+            e.source("note", "violet", pack=GARDEN, metadata={"document_id": ANCHOR})
+            export.export_pack(e.cfg, GARDEN, path)
+            copied = fork.fork_pack(e.sql, e.graph, e.docs, e.vec, e._hybrid, e.builder,
+                                    principal=e.principal, src_pack_id=GARDEN, new_pack_id="pond")
+            assert copied["status"] == "ok", copied
+        export.export_pack(e.cfg, "pond", again)
+        wanted = refs(_rows(again))
+    assert {ref for *_, ref in wanted} == {"dataset:pond"} and ("sources", "note", "dataset:pond") in wanted
+    rows = _rows(path)
+    assert ANCHOR not in {row["id"] for row in rows["nodes"]}
+    again.unlink()
+    with _target(tmp_path / "second", monkeypatch, layout) as e:
+        ownership.create_pack(e.sql, e.user_id, GARDEN)
+        with principal_scope(e.principal):
+            e.builder.add_node("resource", "Dataset", ANCHOR, {"name": "other"}, pack_id=GARDEN)
+        other = tmp_path / "other.zip"
+        export.export_pack(e.cfg, GARDEN, other)
+        before = _rows(other)
+        other.unlink()
+        result = importer.import_pack(e.cfg, path, "pond", new_ids=fresh, apply=True)
+        assert result["status"] == "ready", result
+        assert result["nodes"] == len(rows["nodes"]) and result["sources"] == 1
+        assert result["embed"] == len({row["id"] for axis in ("nodes", "sources") for row in rows[axis]})
+        assert result["notes"]["leftover_ids"] == 1  # 중첩된 값은 바꾸지 않고 센다.
+        export.export_pack(e.cfg, "pond", again)
+        assert refs(_rows(again)) == wanted
+        export.export_pack(e.cfg, GARDEN, other)
+        assert _rows(other) == before
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_absent_anchor_same_name(tmp_path, monkeypatch, fresh):
+    """이름을 바꾸지 않으면 앵커 참조는 그대로고, 파생 본문의 출처는 제 id를 따른다."""
+    path, again = tmp_path / "pack.zip", tmp_path / "again.zip"
+    with monkeypatch.context() as m, _target(tmp_path / "first", m) as e:
+        ownership.create_pack(e.sql, e.user_id, GARDEN)
+        with principal_scope(e.principal):
+            for space, kind, key, props in (
+                ("resource", "Document", "leaf", {"title": "leaf", "document_id": ANCHOR}),
+                ("evidence", "TextUnit", ANCHOR + "#text", {"text": "violet", "source_id": ANCHOR}),
+            ):
+                e.builder.add_node(space, kind, key, props, pack_id=GARDEN)
+        assert export.export_pack(e.cfg, GARDEN, path)["nodes"] == 2
+    with _target(tmp_path / "second", monkeypatch) as e:
+        result = importer.import_pack(e.cfg, path, new_ids=fresh, apply=True)
+        assert (result["status"], result["embed"], result["notes"]["leftover_ids"]) == ("ready", 2, 0), result
+        export.export_pack(e.cfg, GARDEN, again)
+        if not fresh:
+            assert _rows(again) == _rows(path)
+        text, leaf = _rows(again)["nodes"]
+        tail = leaf["id"].removeprefix("leaf")
+        assert bool(tail) == fresh and leaf["properties"]["document_id"] == ANCHOR
+        assert (text["id"], text["properties"]["source_id"]) == (ANCHOR + "#text" + tail, ANCHOR + tail)
+
+
+def test_taken_anchor(tmp_path, monkeypatch):
+    """다른 팩이나 ZIP의 다른 행이 새 앵커의 id를 쓰면 거절한다. 이름을 바꾸지 않으면 앵커를 보지 않는다."""
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path, monkeypatch) as e:
+        parts = _parts(e, path)
+        rows = _rows(path)
+        assert "dataset:" + PACK not in {row["id"] for row in rows["nodes"]}
+        e.node("dataset:taken")
+        e.node("dataset:free")
+        result = importer.import_pack(e.cfg, path, "taken", new_ids=True)
+        assert (result["error"], result["detail"]) == ("id_conflict", "--pack-id")
+        assert result["blockers"]["id_conflict"]["nodes"] == 1
+        # 없는 앵커의 길이는 이름을 막지 않는다.
+        longest = "봄" * ownership.PACK_ID_COLUMN_LIMIT
+        assert importer.import_pack(e.cfg, path, longest, new_ids=True)["status"] == "checked"
+        assert importer.import_pack(e.cfg, path, "pond", new_ids=True)["status"] == "checked"
+        m = json.loads(parts[MANIFEST])
+        m["pack_id"] = "free"
+        for axis in ("nodes", "edges"):
+            for row in rows[axis]:
+                row["properties"]["pack_id"] = "free"
+        for row in rows["sources"]:
+            row["metadata"]["pack_id"] = "free"
+        _zip(path, {FILES[axis]: _lines(items) for axis, items in rows.items()} | {MANIFEST: json.dumps(m)})
+        assert importer.import_pack(e.cfg, path, new_ids=True)["status"] == "checked"
+        rows["nodes"].append(dict(rows["nodes"][0], id="dataset:pond"))
+        _zip(path, {FILES[axis]: _lines(items) for axis, items in rows.items()} | {MANIFEST: json.dumps(m)})
+        with pytest.raises(AdminError, match="duplicate_id"):
+            importer.import_pack(e.cfg, path, "pond")
+        assert importer.import_pack(e.cfg, path, "pond", new_ids=True)["status"] == "checked"
 
 
 @pytest.mark.parametrize("holder", ["journal", "delete", "loader"])

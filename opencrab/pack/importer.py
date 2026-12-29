@@ -69,8 +69,7 @@ def _plan(db, manifest, dst, principal, notes, errors, blocked, graph_store):
     form = graph_store.stored_form
     nul_rows = int(refuses_nul and has_nul((manifest["transfer"]["title"], manifest["description"])))
     ids, nodes = Mapping(db), Mapping(db, "node")
-    # The archive can lack the anchor that a property names.
-    changed = Mapping(db, "new!=old", ownership.anchor_node_id(src) if src != dst else None)
+    changed = Mapping(db, "new!=old")
     stamp = dict(pack_id=dst, principal=principal, origin="server")
     sums = Counter()
     for rid, axis, old, raw in db.execute("SELECT rowid,axis,old,data FROM items"):
@@ -224,12 +223,12 @@ def _taken(directory, pack, graph, docs, vec, table, absent):
     return next(export._sources(docs, pack, Counter(), guards), None) is not None
 
 
-def _preflight(cfg, db, m, pack, table):
+def _preflight(cfg, db, m, pack, table, new_ids):
     counts = m["counts"]
     notes = dict(promoted_claims=0, leftover_ids=0)
     result = dict(status="checked", nodes=counts["nodes"], edges=counts["edges"],
                   sources=counts["chunks"],
-                  embed=db.execute("SELECT count(*) FROM ids").fetchone()[0],
+                  embed=db.execute("SELECT count(*) FROM ids WHERE node OR source").fetchone()[0],
                   notes=notes, blockers={})
     blocked = result["blockers"]
     conflicts, errors = Counter(), _Errors()
@@ -238,7 +237,7 @@ def _preflight(cfg, db, m, pack, table):
         absent = _absent(graph, docs, vec, table)
         if taken or _taken(cfg.local_data_dir, pack, graph, docs, vec, table, absent):
             blocked["pack_taken"] = 1
-        cursor = db.execute("SELECT new FROM ids")
+        cursor = db.execute("SELECT new FROM ids")  # Also the new anchor that the archive lacks.
         while batch := cursor.fetchmany(256):
             conflicts.update(_slots(graph, docs, vec, table, [r[0] for r in batch],
                                     absent=absent))
@@ -253,9 +252,10 @@ def _preflight(cfg, db, m, pack, table):
         blocked["grammar_mismatch"] = [dict(type=k, reason=reason, count=n)
                                        for (k, *reason), n in errors.items()]
     if blocked:
-        hints = {"pack_taken": "--pack-id", "id_conflict": "--new-ids"}
+        # With new ids, only the anchor can conflict. It follows the pack name.
+        hints = {"pack_taken": "--pack-id", "id_conflict": "--pack-id" if new_ids else "--new-ids"}
         result.update(status="refused", error=next(iter(blocked)),
-                      detail=" ".join(v for k, v in hints.items() if k in blocked))
+                      detail=" ".join(dict.fromkeys(v for k, v in hints.items() if k in blocked)))
     return result, principal, sums
 
 
@@ -510,7 +510,7 @@ def _import(cfg, path, pack, new_ids, apply, event):
     with staged(cfg, path, pack, new_ids) as (db, m, dst):
         check(not pg or len(m["transfer"]["title"] or "") <= TITLE_LIMIT, "title_too_long")
         event("staged", sum(m["counts"][k] for k in ("nodes", "edges", "chunks")))
-        result, principal, sums = _preflight(cfg, db, m, dst, table)
+        result, principal, sums = _preflight(cfg, db, m, dst, table, new_ids)
         event("checked", result["embed"])
         if not apply or result["blockers"]:
             return result
