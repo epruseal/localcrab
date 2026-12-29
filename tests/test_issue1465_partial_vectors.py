@@ -83,13 +83,20 @@ def test_only_the_bad_text_of_a_batch_fails(dep, incremental, stops_after, bad):
     _check(loads, {f"c{i}": text for i, text in enumerate(texts)})
 
 
-def test_a_changed_text_with_a_bad_vector_keeps_the_stored_row(dep):  # noqa: F811
+@pytest.mark.parametrize("prepared", [True, False])
+def test_a_changed_text_with_a_bad_vector_keeps_the_stored_row(dep, prepared):  # noqa: F811
+    """옛 원문과 옛 벡터가 함께 남는다. 그래서 다음 적재가 그 글만 다시 바뀐 것으로 세고 넣는다."""
     loads = _Loads(dep)
     _answers(dep, "")
-    loads([], _rows("가나다"), prepared=False)
-    _answers(dep, "마")
-    assert loads([], _rows("라마바"), prepared=False)[1][:5] == (0, 2, 0, 0, 1)
-    _check(loads, {"c0": "라", "c1": "나", "c2": "바"})
+    loads([], _rows("가나다"), prepared=prepared)
+    for counts in ((0, 2, 0, 0, 1), (0, 0, 0, 2, 1)):
+        _answers(dep, "마")
+        assert loads([], _rows("라마바"), prepared=prepared)[1][:5] == counts
+        _check(loads, {"c0": "라", "c1": "나", "c2": "바"})
+    calls = _answers(dep, "")
+    assert loads([], _rows("라마바"), prepared=prepared)[1][:5] == (0, 1, 0, 2, 0)
+    assert calls == [["마"]]
+    _check(loads, {"c0": "라", "c1": "마", "c2": "바"})
 
 
 @EACH_LOADER
