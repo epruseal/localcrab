@@ -970,14 +970,11 @@ def _find_article(
     A question about one article finds it, so ``look`` asks the two word searches such a question. The
     preferred pack comes first. Of equal fits one that starts with the article wins, then one in the pack ``home``,
     and then the first one. When the results already have one that can be the article, only a sure one is better.
-    When nothing is found, the last search is for a number that is stored with spaces: "제 72 조".
+    When nothing is found, or only what looks like another law, ``ref.last`` is one more search.
     """
     best, hit = (max(have, 2) if have >= ref.least(False) else have, True, True), None
-    looks = [*itertools.product(scopes, ref.queries)]
-    if have < ref.least(False) and (spaced := re.sub("제([0-9]+)조", r"제 \1 조", ref.queries[-1])) != ref.queries[-1]:
-        looks.append((scopes[-1], spaced))
-    for at, (packs, query) in enumerate(looks):
-        if hit and at == len(scopes) * len(ref.queries):
+    for packs, query in [*itertools.product(scopes, ref.queries), *itertools.product(scopes[-1:], ref.last)]:
+        if query in ref.last and best[0] >= 2:
             break
         try:
             found = look(query, packs)
@@ -989,9 +986,10 @@ def _find_article(
             [(fit, begins)] = _article_fits([ref], item, found.parts.get, lambda _node_id: None)
             if fit == 2:  # The node of a source row can tell the law.
                 [(fit, begins)] = _article_fits([ref], item, found.parts.get, read_node)
-            if fit >= ref.least(len(packs) > 1) and (key := (fit, begins, scope_pack_id(item) == home)) > best:
+            fits = fit >= ref.least(len(packs) > 1) or fit == _article_refs.LIKE_ANOTHER
+            if fits and (key := (fit, begins, scope_pack_id(item) == home)) > best:
                 best, hit = key, (item, found)
-        if best[0] >= 3.5:
+        if best[0] >= 4:
             break
     return hit
 
@@ -1065,11 +1063,11 @@ def _with_asked_articles(
                 rows={**old.rows, **new.rows}, keyword_row=old.keyword_row or new.keyword_row)
         if at == len(pool):
             pool.append(item)
-        places[i] = at
         read(at)
         settle()
-    # In two places the last one is just behind the first result, and what looks like another law does not come there.
-    keep = {at for i, at in places.items() if i < 0 or at < len(items) or limit > 2 or fits[i][at][0] >= 2}
+    keep = {*places.values()}
+    # What looks like another law got no place. It comes in from the third place on.
+    keep.update([at for at in range(len(items), len(pool)) if at not in keep][:max(0, limit - max(len(keep), 2))])
     others = sorted((at for at in range(len(items)) if at not in keep), key=lambda at: at not in unsure)
     keep.update(others[:limit - len(keep)])
     first = [min(keep)] if keep else []
