@@ -17,7 +17,6 @@ import pytest
 from opencrab.ontology import bm25 as bm25_mod
 from opencrab.ontology.bm25 import BM25Index
 from opencrab.ontology.query import HybridQuery
-from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._document_indexes import drop_document_indexes
@@ -103,13 +102,8 @@ def _memory(store):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("prune_mode", ["forced", "off", "default"])
 @pytest.mark.parametrize("seed", [1, 2])
-def test_db_search_ignores_an_out_of_scope_pack(tmp_path, monkeypatch, seed, prune_mode):
-    if prune_mode == "forced":
-        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
-    elif prune_mode == "off":
-        monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "0")
+def test_db_search_ignores_an_out_of_scope_pack(tmp_path, seed):
     with_secret, without = _twins(tmp_path, seed)
     compared = 0
     for q in _QUESTIONS:
@@ -145,8 +139,7 @@ def test_db_scores_follow_the_requested_scope(tmp_path):
 
 
 @pytest.mark.parametrize("seed", [1, 2])
-def test_db_search_equals_the_memory_oracle_with_scope_statistics(tmp_path, monkeypatch, seed):
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
+def test_db_search_equals_the_memory_oracle_with_scope_statistics(tmp_path, seed):
     with_secret, _without = _twins(tmp_path, seed)
     index = _memory(with_secret)
     for q in _QUESTIONS:
@@ -175,19 +168,6 @@ def test_a_term_found_only_outside_the_scope_adds_nothing(tmp_path):
     assert _shape(got) == _shape(want) == _shape(plain)
 
 
-def test_a_scope_that_holds_every_document_reads_no_scope_frequency(tmp_path, monkeypatch):
-    store = LocalSQLDocStore(str(tmp_path / "all.db"))
-    _write(store, _rows(random.Random(5), ["pa", "pb"], 80, "n"))
-
-    def fail(*a, **k):
-        raise AssertionError("the scope df query ran for a scope that holds every document")
-
-    monkeypatch.setattr(nbm, "_scope_frequencies", fail)
-    got, _ = _db(store, "qxalpha steel", ["pa", "pb"], limit=10)
-    want = _memory(store).search("qxalpha steel", limit=10, pack_ids=["pa", "pb"])
-    assert got and _shape(got) == _shape(want)
-
-
 def test_cached_scope_statistics_follow_a_new_generation(tmp_path):
     store = LocalSQLDocStore(str(tmp_path / "cache.db"))
     assert store._bm25_cache is not None
@@ -197,7 +177,7 @@ def test_cached_scope_statistics_follow_a_new_generation(tmp_path):
     first, _ = _db(store, q, ["pa"], limit=10)
     second, _ = _db(store, q, ["pa"], limit=10)
     assert _shape(first) == _shape(second)
-    assert store._bm25_cache.counts["scope_hits"] > 0
+    assert store._bm25_cache.counts["hits"] > 0
     _write(store, [("evidence", "new-pa", "Note",
                     json.dumps({"text": "qxalpha qxalpha steel", "pack_id": "pa"}),
                     "2026-03-01T00:00:00+00:00")])
@@ -207,9 +187,8 @@ def test_cached_scope_statistics_follow_a_new_generation(tmp_path):
     assert _shape(after) == _shape(want)
 
 
-def test_cached_scope_statistics_keep_scopes_apart(tmp_path, monkeypatch):
-    """One generation, no write: every scope reads its own cached values."""
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)  # every term is heavy, so df is cached
+def test_cached_scope_statistics_keep_scopes_apart(tmp_path):
+    """One generation, no write: every scope counts its own values in the same arrays."""
     store = LocalSQLDocStore(str(tmp_path / "cache.db"))
     assert store._bm25_cache is not None
     _write(store, _rows(random.Random(8), ["pa", "pb"], 120, "n")
@@ -223,65 +202,15 @@ def test_cached_scope_statistics_keep_scopes_apart(tmp_path, monkeypatch):
                 got, _ = _db(store, q, scope, spaces, limit=10)
                 want = index.search(q, spaces=spaces, limit=10, pack_ids=scope)
                 assert _shape(got) == _shape(want), (scope, spaces)
-    assert store._bm25_cache.counts["scope_hits"] > 0
+    assert store._bm25_cache.counts["hits"] > 0
     # Order, repeats and empty ids name the same scope.
     plain, _ = _db(store, q, ["pa", "pb"], limit=10)
     messy, _ = _db(store, q, ["pb", "pa", "pa", ""], limit=10)
     assert _shape(messy) == _shape(plain)
-    # A term of no document in the scope: cached as 0, adds nothing.
+    # A term of no document in the scope adds nothing.
     only, _ = _db(store, "qxsecretnever steel", ["pa"], limit=10)
     steel, _ = _db(store, "steel", ["pa"], limit=10)
     assert _shape(only) == _shape(steel)
-
-
-def test_scope_df_recounts_from_the_vocabulary_when_the_match_count_differs(tmp_path, caplog):
-    """A MATCH set that is not the posting set falls back to the instance vocabulary."""
-    store = LocalSQLDocStore(str(tmp_path / "fallback.db"))
-    _write(store, _rows(random.Random(10), ["pa", "pb"], 80, "n")
-           + _secret_rows(random.Random(11), 40))
-    with store._tx() as conn:
-        df, cf = conn.execute(f"SELECT doc, cnt FROM {nbm.VROW} WHERE term='steel'").fetchone()
-        assert df > 0
-        caplog.clear()
-        right = nbm._scope_frequencies(conn, None, ("pa",), {"steel": df}, {"steel": cf})
-        assert "vocabulary table" not in caplog.text
-        wrong = nbm._scope_frequencies(conn, None, ("pa",), {"steel": df + 1}, {"steel": cf})
-        assert "vocabulary table" in caplog.text
-        want = conn.execute(
-            f"SELECT count(*) FROM {nbm.DOCS} d WHERE d.pack_id='pa' AND d.doc_key IN "
-            f"(SELECT doc FROM {nbm.VINST} WHERE term='steel')"
-        ).fetchone()[0]
-        # A MATCH statement whose whole and scope counts are both wrong: the value must come
-        # from the vocabulary recount, not from the scope count of the MATCH statement.
-        caplog.clear()
-        broken = nbm._scope_frequencies(_WrongMatchCounts(conn), None, ("pa",),
-                                        {"steel": df}, {"steel": cf})
-        assert "vocabulary table" in caplog.text
-    assert right == wrong == broken == {"steel": want}
-    assert 0 < want < df
-
-
-class _WrongMatchCounts:
-    """A connection whose MATCH count statement returns a wrong whole and scope count."""
-
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    def execute(self, sql, params=()):
-        if "MATCH ?1), count(*)" in sql:
-            return _Rows([(10**6, 10**6 - 1)])
-        return self._conn.execute(sql, params)
-
-
-class _Rows:
-    def __init__(self, rows) -> None:
-        self._rows = rows
-
-    def fetchone(self):
-        return self._rows[0]
-
-    def fetchall(self):
-        return list(self._rows)
 
 
 # ---------------------------------------------------------------------------
@@ -620,13 +549,8 @@ def test_scope_pending_lookup_binds_the_pack_list_once(tmp_path, monkeypatch):
     assert with_secret.node_bm25_status()["pending"] == 0
 
 
-@pytest.mark.parametrize("prune_mode", ["forced", "off"])
-def test_scope_df_and_pruning_bind_the_match_term_once(tmp_path, monkeypatch, prune_mode):
+def test_a_scope_at_the_variable_limit(tmp_path):
     """A scope one below the variable limit, with and without out-of-scope indexed documents."""
-    if prune_mode == "forced":
-        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
-    else:
-        monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "0")
     with_secret, without = _twins(tmp_path, 2)
     _limit_variables(with_secret, without)
     packs = _many_packs(_VAR_LIMIT - 1)

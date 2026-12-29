@@ -15,7 +15,6 @@ import sqlite3
 import pytest
 
 from opencrab.stores import _node_bm25_cache as ncache
-from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores._single_file import SharedSqliteFile
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
@@ -29,17 +28,6 @@ _LIMIT = 24
 _PACKS = [f"p{i:03d}" for i in range(_LIMIT * 3)]
 _WORDS = ["beam", "column", "load", "steel", "건축", "설계"]
 _QUESTIONS = ["qxrare steel", "steel beam load", "건축"]
-
-
-@pytest.fixture(params=["pruned", "full"])
-def path(request, monkeypatch):
-    """가지치기를 늘 거치는 경로와 전체 계산만 하는 경로."""
-    if request.param == "pruned":
-        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
-        monkeypatch.delenv("OPENCRAB_BM25_PRUNE", raising=False)
-    else:
-        monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "0")
-    return request.param
 
 
 def _node(node_id, text, pack_id, space="evidence"):
@@ -81,7 +69,7 @@ def _limit(store):
 
 @pytest.mark.parametrize("count", [_LIMIT - 1, _LIMIT, len(_PACKS)])
 @pytest.mark.parametrize("pending", [False, True])
-def test_the_pack_count_does_not_meet_the_variable_limit(tmp_path, monkeypatch, path, count, pending):
+def test_the_pack_count_does_not_meet_the_variable_limit(tmp_path, monkeypatch, count, pending):
     """한도를 낮춘 연결이 낮추지 않은 연결과 같은 결과와 경고를 낸다."""
     store = LocalSQLDocStore(str(tmp_path / "doc.db"))
     _write(store, _corpus())
@@ -115,20 +103,8 @@ def test_the_search_time_drain_takes_a_wide_scope(tmp_path):
     store.close()
 
 
-def test_the_vocabulary_recount_takes_a_wide_scope(tmp_path):
-    """전체 df가 MATCH 수와 다르면 어휘 표에서 다시 센다. 그 문장도 팩 수와 관계없다."""
-    store = LocalSQLDocStore(str(tmp_path / "doc.db"))
-    _write(store, _corpus())
-    _limit(store)
-    conn, packs = store._fts_read_conn(), tuple(_PACKS[:_LIMIT + 5])
-    df = conn.execute(f"SELECT doc FROM {nbm.VROW} WHERE term='steel'").fetchone()[0]
-    right, recounted = (nbm._scope_frequencies(conn, None, packs, {"steel": n}, {"steel": n}) for n in (df, df + 1))
-    assert right == recounted and 0 < right["steel"] < df
-    store.close()
-
-
 @pytest.mark.parametrize("count", [_LIMIT - 1, _LIMIT, len(_PACKS)])
-def test_a_term_outside_the_scope_does_not_show_at_the_limit(tmp_path, path, count):
+def test_a_term_outside_the_scope_does_not_show_at_the_limit(tmp_path, count):
     """용어가 범위 밖 팩에만 있을 때와 아무 데도 없을 때의 결과와 경고가 같다."""
     answers = []
     for name, extra in (("with", [_node("s0", "qxsecret " * 5, "outside")]), ("without", [])):
@@ -143,8 +119,8 @@ def test_a_term_outside_the_scope_does_not_show_at_the_limit(tmp_path, path, cou
 
 def test_one_pack_is_compared_with_equality():
     """팩 하나인 범위는 행마다 배열을 찾지 않는다. 그 비용이 검색 시간에 그대로 더해진다."""
-    assert prune.pack_member("d.pack_id", "?2", ["p0"]) == ("d.pack_id = ?2", "p0")
-    cond, value = prune.pack_member("d.pack_id", "?2", ["p0", "p1"])
+    assert nbm.pack_member("d.pack_id", "?2", ["p0"]) == ("d.pack_id = ?2", "p0")
+    cond, value = nbm.pack_member("d.pack_id", "?2", ["p0", "p1"])
     assert cond.count("?") == 1 and json.loads(value) == ["p0", "p1"]
 
 

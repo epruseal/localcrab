@@ -1,7 +1,7 @@
-"""In-process cache of term statistics and posting arrays for the node BM25 search (#667).
+"""In-process cache of the index arrays for the node BM25 search (#667).
 
-Design: docs/issue-667-bm25-posting-cache.md. The cache holds values that the search reads
-from the ``fts5vocab`` tables. A value is valid for one database version. The version is the
+Design: docs/issue-667-bm25-posting-cache.md. The cache holds what ``_node_bm25_arrays`` reads
+from the index tables. A value is valid for one database version. The version is the
 ``PRAGMA data_version`` of a dedicated connection that only reads (design 5.2). A session is bound
 to the version of one query snapshot and reads or writes only while that version is the
 current generation. ``PostingCache`` and ``Session`` never open SQLite. ``TokenSource`` opens
@@ -21,7 +21,7 @@ import numpy as np
 from opencrab.stores._sqlite_base import fixed_path
 
 MAX_BYTES = 64 * 1024 * 1024
-MAX_STATS = 4096
+MAX_ARRAYS = 4096
 SWITCH = "OPENCRAB_BM25_CACHE"
 
 
@@ -34,12 +34,7 @@ class _Generation:
     def __init__(self, token: Hashable, stamp: int) -> None:
         self.token = token
         self.stamp = stamp
-        self.stats: dict[str, tuple[int, int]] = {}
-        # #781: statistics of one requested pack set. The key is a tuple whose first item
-        # names the value ("docs" or "df"), so it never meets a key of ``stats``.
-        self.scope: dict[tuple, tuple[int, ...]] = {}
-        # term -> (doc keys, tf). #1215: ("scope", packs) -> (doc keys, dl) of the documents of
-        # the packs, and ("scope", packs, term) -> the places there of those that hold the term.
+        # term -> (places, tf), and ("docs",) -> the arrays of the document table (#1427).
         self.postings: OrderedDict[Hashable, tuple[np.ndarray, ...]] = OrderedDict()
         self.bytes = 0
         # #1235: a search of this version found that the index tables agree (#554).
@@ -49,14 +44,13 @@ class _Generation:
 class PostingCache:
     """One cache per store. Every method holds the lock for its whole check and change."""
 
-    def __init__(self, max_bytes: int = MAX_BYTES, max_stats: int = MAX_STATS) -> None:
+    def __init__(self, max_bytes: int = MAX_BYTES, max_arrays: int = MAX_ARRAYS) -> None:
         self._lock = threading.Lock()
         self._gen: _Generation | None = None
         self._max_bytes = max_bytes
-        self._max_stats = max_stats
+        self._max_arrays = max_arrays
         # Totals over the life of the cache. Tests read them.
-        self.counts = {"stats_hits": 0, "postings_hits": 0, "scope_hits": 0, "stores": 0,
-                       "scope_stores": 0}
+        self.counts = {"hits": 0, "stores": 0}
 
     def open_session(self, token: Hashable | None, stamp: int) -> Session | None:
         """Bind a session to ``token``, the version of the caller's snapshot.
@@ -78,40 +72,6 @@ class PostingCache:
         gen = self._gen
         return gen if gen is not None and gen.token == token else None
 
-    def _stats_get(self, token: Hashable, term: str) -> tuple[int, int] | None:
-        with self._lock:
-            gen = self._current(token)
-            found = gen.stats.get(term) if gen is not None else None
-            if found is not None:
-                self.counts["stats_hits"] += 1
-            return found
-
-    def _stats_put(self, token: Hashable, term: str, df: int, cf: int) -> bool:
-        with self._lock:
-            gen = self._current(token)
-            if gen is None or (term not in gen.stats and len(gen.stats) >= self._max_stats):
-                return False
-            gen.stats[term] = (df, cf)
-            self.counts["stores"] += 1
-            return True
-
-    def _scope_get(self, token: Hashable, key: tuple) -> tuple[int, ...] | None:
-        with self._lock:
-            gen = self._current(token)
-            found = gen.scope.get(key) if gen is not None else None
-            if found is not None:
-                self.counts["scope_hits"] += 1
-            return found
-
-    def _scope_put(self, token: Hashable, key: tuple, value: tuple[int, ...]) -> bool:
-        with self._lock:
-            gen = self._current(token)
-            if gen is None or (key not in gen.scope and len(gen.scope) >= self._max_stats):
-                return False
-            gen.scope[key] = value
-            self.counts["scope_stores"] += 1
-            return True
-
     def _serving_ok(self, token: Hashable) -> bool:
         with self._lock:
             gen = self._current(token)
@@ -123,18 +83,13 @@ class PostingCache:
             if gen is not None:
                 gen.serving_ok = True
 
-    def _postings_has(self, token: Hashable, term: str) -> bool:
-        with self._lock:
-            gen = self._current(token)
-            return gen is not None and term in gen.postings
-
     def _postings_get(self, token: Hashable, term: Hashable) -> tuple[np.ndarray, ...] | None:
         with self._lock:
             gen = self._current(token)
             found = gen.postings.get(term) if gen is not None else None
             if found is not None:
                 gen.postings.move_to_end(term)
-                self.counts["postings_hits"] += 1
+                self.counts["hits"] += 1
             return found
 
     def _postings_put(self, token: Hashable, term: Hashable, arrays: tuple[np.ndarray, ...]) -> bool:
@@ -149,7 +104,7 @@ class PostingCache:
             if old is not None:
                 gen.bytes -= _bytes(old)
             # The count has a limit too: a small array has fewer bytes than its entry (#1215).
-            while gen.postings and (gen.bytes + size > self._max_bytes or len(gen.postings) >= self._max_stats):
+            while gen.postings and (gen.bytes + size > self._max_bytes or len(gen.postings) >= self._max_arrays):
                 gen.bytes -= _bytes(gen.postings.popitem(last=False)[1])
             gen.postings[term] = arrays
             gen.bytes += size
@@ -164,27 +119,12 @@ class Session:
         self._cache = cache
         self._token = token
 
-    def stats_get(self, term: str) -> tuple[int, int] | None:
-        return self._cache._stats_get(self._token, term)
-
-    def stats_put(self, term: str, df: int, cf: int) -> bool:
-        return self._cache._stats_put(self._token, term, df, cf)
-
-    def scope_get(self, key: tuple) -> tuple[int, ...] | None:
-        return self._cache._scope_get(self._token, key)
-
-    def scope_put(self, key: tuple, value: tuple[int, ...]) -> bool:
-        return self._cache._scope_put(self._token, key, value)
-
     def serving_ok(self) -> bool:
         """True when a search of this version passed the serving check (#1235)."""
         return self._cache._serving_ok(self._token)
 
     def serving_passed(self) -> None:
         self._cache._serving_passed(self._token)
-
-    def has_postings(self, term: str) -> bool:
-        return self._cache._postings_has(self._token, term)
 
     def postings_get(self, term: Hashable) -> tuple[np.ndarray, ...] | None:
         return self._cache._postings_get(self._token, term)
@@ -300,18 +240,3 @@ class Scope:
         if self._pre is None or self._token_fn() != self._pre:
             return None
         return self._cache.open_session(self._pre, self._stamp)
-
-
-def cached_stats(
-    session: Session | None, terms: list[str]
-) -> tuple[dict[str, tuple[int, int]], list[str]]:
-    """Split ``terms`` into the cached ``(df, cf)`` pairs and the terms still to read."""
-    found: dict[str, tuple[int, int]] = {}
-    missing: list[str] = []
-    for term in terms:
-        hit = session.stats_get(term) if session is not None else None
-        if hit is None:
-            missing.append(term)
-        else:
-            found[term] = hit
-    return found, missing

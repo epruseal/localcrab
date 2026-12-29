@@ -17,8 +17,8 @@ from opencrab.ontology.bm25 import BM25Index
 from opencrab.ontology.leg_failure import BM25_FAILED
 from opencrab.ontology.query import HybridQuery, _without_fork_sources, _word_counts
 from opencrab.ontology.reranker import Reranker, _cross_scores
-from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests.bm25_reference import in_use as reference_in_use
 
 pytestmark = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0), reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
 
@@ -130,15 +130,8 @@ LONG = "긴이름" * 400  # 색인에는 해시로 들어간다.
 def test_every_way_to_search_gives_the_same_weights(make, seen, monkeypatch, question):
     nodes = {**_common(), **TEXTS, "code": "ZX90R 설명서", "long": f"{LONG} 안내"}
     hq = make(nodes, TEXTS)
-    pruned: list[int] = []
-    select = prune.select
-    monkeypatch.setattr(prune, "select", lambda *a, **kw: pruned.append(1) or select(*a, **kw))
-    with monkeypatch.context() as patch:
-        patch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
-        answers = [_shape(_ask(hq, question))]
-    assert pruned
-    with monkeypatch.context() as patch:
-        patch.setenv("OPENCRAB_BM25_PRUNE", "0")
+    answers = [_shape(_ask(hq, question))]
+    with reference_in_use():
         answers.append(_shape(_ask(hq, question)))
     with monkeypatch.context() as patch:
         patch.setattr(hq, "_node_index_store", lambda: None)

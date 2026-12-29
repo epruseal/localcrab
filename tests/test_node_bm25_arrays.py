@@ -1,0 +1,359 @@
+"""#1427: the SQLite node BM25 search adds the scores of each term in arrays.
+
+Design: docs/issue-1427-bm25-arrays.md. The answer must be the one of ``bm25_reference``, which
+counts each document with ``bm25_score``, and the one of the memory index.
+"""
+
+from __future__ import annotations
+
+import random
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+
+from opencrab.ontology import bm25 as bm25_mod
+from opencrab.ontology.bm25 import BM25Index
+from opencrab.stores import _node_bm25_arrays as arrays
+from opencrab.stores import _node_bm25_cache as cmod
+from opencrab.stores import _node_bm25_sqlite as nbm
+from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests import bm25_reference
+from tests._document_indexes import drop_document_indexes
+
+pytestmark = pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 43, 0),
+    reason="FTS5 contentless_delete needs SQLite 3.43 or newer",
+)
+
+
+def _store(tmp_path, name="doc.db") -> LocalSQLDocStore:
+    store = LocalSQLDocStore(str(tmp_path / name))
+    assert store.supports_node_bm25
+    return store
+
+
+def _search(store, q, packs, spaces=None, limit=10, **kwargs):
+    result = store.node_bm25_search(q, pack_ids=packs, spaces=spaces, limit=limit, **kwargs)
+    assert result is not None
+    return result
+
+
+def _full(store, *a, **k):
+    with bm25_reference.in_use():
+        return _search(store, *a, **k)
+
+
+def _oracle(store, q, packs, spaces=None, limit=10):
+    nodes = store.list_nodes(limit=10**9)
+    index = BM25Index.build(nodes, max_text_chars=bm25_mod.max_text_chars_setting())
+    return index.search(q, spaces=spaces, limit=limit, pack_ids=packs)
+
+
+def _shape(hits):
+    return [(h["node_id"], h["space"], h["node_type"], h["score"], h["pack_id"], h["text"],
+             h["properties"]) for h in hits]
+
+
+_KO = ["건축", "설계", "변경이유", "적용불가", "구조물", "안전관리", "검토의견", "콘크리트"]
+_EN = ["beam", "column", "load", "reason", "steel", "frame", "joint", "safety"]
+_RARE = ["qxalpha", "qxbravo", "qxcharlie"]
+
+
+def _zipf_corpus(store, rng: random.Random, n: int = 220) -> None:
+    words = _KO + _EN
+    weights = [1.0 / (r + 1) ** 1.1 for r in range(len(words))]
+    packs = ["pa", "pb", "pc"]
+    for i in range(n):
+        body = rng.choices(words, weights, k=rng.randint(1, 30))
+        if i % 9 == 0:
+            body += [rng.choice(_RARE)] * rng.randint(1, 3)
+        props = {"text": " ".join(body), "title": rng.choice(_EN), "pack_id": rng.choice(packs)}
+        if i % 37 == 0:
+            props["pack_id"] = ""
+        if i % 41 == 0:
+            props["pack_id"] = 7
+        if i % 43 == 0:
+            props["text"] += " " + "건축물 " * 3000
+        store.upsert_node_doc("evidence" if i % 5 else "concept", "Note", f"n{i:04d}", props)
+    for j in range(6):  # identical bodies so the k-th place has ties
+        store.upsert_node_doc("evidence", "Note", f"dup{j}", {"text": "steel beam qxalpha",
+                                                              "pack_id": "pa"})
+    drop_document_indexes(store._conn)
+    with store._tx() as conn:
+        conn.execute(
+            "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
+            "VALUES ('evidence', 'broken', 'Note', '{not json', '2026-01-01T00:00:00+00:00')"
+        )
+    assert store.node_bm25_sync_pending() == 0
+
+
+_QUESTIONS = ["qxalpha steel beam", "건축 설계 load", "steel", "qxbravo 콘크리트 구조물 frame",
+              "load load frame joint safety", "변경 이유 적용", "7", "zzz-none",
+              "qxcharlie beam beam column 건축"]
+
+
+def _whole(answer):
+    """Everything that a search returns: the hits, what it says about the names, and the warnings."""
+    hits, warnings = answer
+    return list(hits), vars(hits), warnings
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_the_answer_is_that_of_the_reference_and_the_memory_index(tmp_path, monkeypatch, seed):
+    monkeypatch.setenv("OPENCRAB_BM25_MAX_NODE_CHARS", "4000")
+    store = _store(tmp_path)
+    _zipf_corpus(store, random.Random(seed))
+    scopes = [["pa"], ["pb", "pc"], ["pa", "pb", "pc", "7"], ["missing"]]
+    for q in _QUESTIONS:
+        for scope in scopes:
+            for spaces in (None, ["concept"]):
+                for limit in (1, 3, 10, 40, 0, -2):
+                    got = _search(store, q, scope, spaces, limit)
+                    assert _whole(got) == _whole(_full(store, q, scope, spaces, limit)), (q, scope, spaces, limit)
+                    if limit > 0:
+                        assert _shape(got[0]) == _shape(_oracle(store, q, scope, spaces, limit)), (q, scope, spaces, limit)
+                    assert got[1] == []
+
+
+def test_db_oracle_of_541(tmp_path, monkeypatch):
+    """The #541 oracle comparison."""
+    from tests.test_node_bm25_index import _corpus
+
+    monkeypatch.setenv("OPENCRAB_BM25_MAX_NODE_CHARS", "4000")
+    store = _store(tmp_path)
+    _corpus(store, random.Random(1))
+    questions = ["건축 설계", "steel beam", "변경 이유 적용", "load load frame", "안전", "7",
+                 "joint 콘크리트 구조물", "zzz-none"]
+    for q in questions:
+        for scope in (["pa"], ["pb", "pc"], ["pa", "pb", "pc", "7"], ["7"], ["missing"]):
+            for spaces in (None, ["concept"], ["evidence", "concept"]):
+                for limit in (1, 3, 10):
+                    got, _ = _search(store, q, scope, spaces, limit)
+                    assert _shape(got) == _shape(_oracle(store, q, scope, spaces, limit))
+
+
+def _skewed(store, n_rare: int = 60, n_common: int = 400) -> None:
+    for i in range(n_common):
+        store.upsert_node_doc("evidence", "Note", f"c{i:04d}",
+                              {"text": "alpha beta gamma " * (1 + i % 3), "pack_id": "pa"})
+    for i in range(n_rare):
+        store.upsert_node_doc("evidence", "Note", f"r{i:04d}",
+                              {"text": "qxrare " * (1 + i % 4) + "alpha " * (1 + i % 7),
+                               "pack_id": "pa"})
+    assert store.node_bm25_sync_pending() == 0
+
+
+def test_only_the_first_documents_are_scored_again(tmp_path, monkeypatch):
+    """The arrays choose them, and ``bm25_score`` gives their scores."""
+    store = _store(tmp_path)
+    _skewed(store)
+    q, scored = "qxrare alpha beta gamma", []
+    real = arrays.bm25_score
+    monkeypatch.setattr(arrays, "bm25_score", lambda *a: scored.append(1) or real(*a))
+    got, _ = _search(store, q, ["pa"], limit=10)
+    assert 10 <= len(scored) < 60  # 460 documents hold a term.
+    assert _shape(got) == _shape(_full(store, q, ["pa"], limit=10)[0]) == _shape(_oracle(store, q, ["pa"], limit=10))
+
+
+def test_average_length_below_one(tmp_path):
+    """Verifier counterexample: 225 documents, total length 45."""
+    store = _store(tmp_path)
+    for i in range(223):  # no token: punctuation id, no type, no properties
+        store.upsert_node_doc("evidence", "", "-" * (i + 1), {})
+    store.upsert_node_doc("evidence", "", "+", {"text": "x", "pack_id": "pa"})
+    store.upsert_node_doc("evidence", "", "*", {"text": "x " * 10 + "f " * 28, "pack_id": "pa"})
+    assert store.node_bm25_sync_pending() == 0
+    st = store.node_bm25_status()
+    assert (st["doc_count"], st["total_len"]) == (225, 45)
+    for limit in (1, 2):
+        got, _ = _search(store, "x", ["pa"], limit=limit)
+        full, _ = _full(store, "x", ["pa"], limit=limit)
+        assert _shape(got) == _shape(full)
+
+
+def test_long_repeated_query(tmp_path):
+    store = _store(tmp_path)
+    _zipf_corpus(store, random.Random(7))
+    for q in ("steel " * 1000, "qxalpha " * 500 + "건축 설계 beam " * 200):
+        got, _ = _search(store, q, ["pa", "pb"], limit=10)
+        full, _ = _full(store, q, ["pa", "pb"], limit=10)
+        assert _shape(got) == _shape(full)
+
+
+def test_old_property_cut_keeps_the_stored_ranking(tmp_path, monkeypatch):
+    """옛 게시물과 새 게시물이 섞여도 순위와 점수는 색인에 있는 길이와 수로 센다."""
+    monkeypatch.delenv("OPENCRAB_BM25_MAX_NODE_CHARS", raising=False)
+    store = _store(tmp_path)
+    with monkeypatch.context() as old:
+        old.setattr(bm25_mod, "_MAX_PROPERTY_TEXT", 1200)
+        store.upsert_node_doc("claim", "Claim", "old", {"pack_id": "pa", "statement": "valve " * 199 + "sundial"})
+        assert store.node_bm25_sync_pending() == 0
+    store.upsert_node_doc("claim", "Claim", "new", {"pack_id": "pa", "statement": "valve"})
+    assert store.node_bm25_sync_pending() == 0
+    full, _ = _full(store, "valve", ["pa"])
+    got, warnings = _search(store, "valve", ["pa"])
+    assert not warnings
+    assert [hit["node_id"] for hit in got] == ["old", "new"]
+    assert _shape(got) == _shape(full)
+
+
+def _drop_triggers(store) -> sqlite3.Connection:
+    raw = sqlite3.connect(store._db_path)
+    for name in nbm.TRIGGERS:
+        raw.execute(f'DROP TRIGGER "{name}"')
+    return raw
+
+
+def _remove_behind_the_triggers(raw: sqlite3.Connection, node_id: str) -> None:
+    """Delete a row behind the triggers and add an unrelated one, so the row count stays.
+
+    #554: a row count that differs from the stats with no pending key fails the serving
+    check before the search starts. Keeping the count reaches the row check of #567.
+    """
+    raw.execute("DELETE FROM doc_nodes WHERE node_id=?", (node_id,))
+    raw.execute("INSERT INTO doc_nodes VALUES "
+                "('evidence','filler-' || ?,'Note','{\"text\":\"zzfiller\",\"pack_id\":\"pz\"}','2026-01-01')", (node_id,))
+
+
+def test_a_row_removed_behind_the_triggers_alone_reports_unavailable(tmp_path):
+    """#554 behavior change: a row removed as in ``test_a_dropped_document_gives_its_place_to_the_next``, without the filler row.
+
+    The row count then differs from the stats with no pending key. Before #554 the row
+    check of #567 answered; now the serving check reports the index as unavailable.
+    """
+    from tests.test_node_bm25_index import _hybrid
+
+    store = _store(tmp_path)
+    _skewed(store)
+    q = "qxrare alpha"
+    top = _full(store, q, ["pa"], limit=5)[0][0]["node_id"]
+    with _drop_triggers(store) as raw:
+        raw.execute("DELETE FROM doc_nodes WHERE node_id=?", (top,))
+    assert store.node_bm25_ready()
+    hq = _hybrid(store)
+    assert hq._bm25_search_with_warnings(q, None, 5, pack_ids=["pa"]) == ([], [nbm.UNAVAILABLE_WARNING])
+    hq.shutdown_bm25()
+
+
+@pytest.mark.parametrize("change", ["delete", "move", "pending"])
+@pytest.mark.parametrize("dropped", [1, 9])
+def test_a_dropped_document_gives_its_place_to_the_next(tmp_path, monkeypatch, change, dropped):
+    """The check of the current rows drops the best documents, so the answer needs later ones."""
+    store = _store(tmp_path)
+    _skewed(store)
+    q = "qxrare alpha"
+    top = [h["node_id"] for h in _search(store, q, ["pa"], limit=dropped)[0]]
+    monkeypatch.setattr(store, "_node_bm25_try_drain", lambda *a, **k: None)
+    if change == "pending":
+        with store._tx() as conn:
+            conn.executemany("UPDATE doc_nodes SET properties=json_set(properties, '$.text', 'x') WHERE node_id=?", [(n,) for n in top])
+    else:
+        with _drop_triggers(store) as raw:
+            for n in top:
+                if change == "delete":
+                    _remove_behind_the_triggers(raw, n)
+                else:
+                    raw.execute("UPDATE doc_nodes SET properties=json_set(properties, '$.pack_id', 'pz') WHERE node_id=?", (n,))
+    asked, real = [], arrays.Ranking.first
+    monkeypatch.setattr(arrays.Ranking, "first", lambda self, k: asked.append(k) or real(self, k))
+    got = _search(store, q, ["pa"], limit=2)
+    assert _whole(got) == _whole(_full(store, q, ["pa"], limit=2))
+    assert len(got[0]) == 2 and not set(top) & {h["node_id"] for h in got[0]}
+    assert asked == ([2, 8] if dropped == 1 else [2, 8, 32])
+    assert got[1] == ([nbm.PENDING_WARNING.format(n=dropped)] if change == "pending" else [])
+
+
+_VERSION = SimpleNamespace(  # The shape of a version condition: some nodes are not in the version.
+    present=True, check_epoch=lambda _conn: None,
+    row_sql=lambda expr, _kind: f"(substr({expr}, -1) NOT IN ('3', '7') OR {expr} = ':nid')")
+
+
+@pytest.mark.parametrize("cache", ["1", "0"])
+@pytest.mark.parametrize("spaces", [None, ["concept"], ["nowhere"]])
+def test_the_version_condition_comes_before_the_cut(tmp_path, monkeypatch, spaces, cache):
+    monkeypatch.setenv(cmod.SWITCH, cache)
+    store = _store(tmp_path)
+    _zipf_corpus(store, random.Random(4))
+    for q in _QUESTIONS:
+        for limit in (1, 5, 40, 0):
+            got = _search(store, q, ["pa", "pb"], spaces, limit, version=_VERSION)
+            assert _whole(got) == _whole(_full(store, q, ["pa", "pb"], spaces, limit, version=_VERSION)), (q, limit)
+            assert not any(h["node_id"][-1] in "37" for h in got[0])
+
+
+@pytest.mark.parametrize("max_bytes", [500, 4000, 9000, cmod.MAX_BYTES])
+def test_threads_that_share_one_cache_get_their_own_answers(tmp_path, max_bytes):
+    """At the small limits the arrays of the documents or of a term leave while another search uses them."""
+    store = _store(tmp_path)
+    _zipf_corpus(store, random.Random(5))
+    asks = [(q, packs, spaces, limit) for q in _QUESTIONS for packs in (["pa"], ["pb", "pc"], ["pa", "pb", "pc"])
+            for spaces in (None, ["concept"]) for limit in (1, 10)]
+    want = [_whole(_full(store, *ask)) for ask in asks]
+    cache = store._bm25_cache = cmod.PostingCache(max_bytes=max_bytes)
+    with ThreadPoolExecutor(6) as pool:
+        got = list(pool.map(lambda ask: _whole(_search(store, *ask)), asks * 4))
+    assert got == want * 4
+    assert cache.counts["hits"] and cache._gen.bytes <= max_bytes
+
+
+def test_the_arrays_of_the_documents_can_leave_the_cache(tmp_path):
+    store = _store(tmp_path)
+    _skewed(store)
+    want = _full(store, "qxrare alpha beta gamma", ["pa"])
+    _search(store, "qxrare", ["pa"])
+    size = store._bm25_cache._gen.bytes
+    cache = store._bm25_cache = cmod.PostingCache(max_bytes=size)
+    held = []
+    for _ in range(3):
+        assert _whole(_search(store, "qxrare alpha beta gamma", ["pa"])) == _whole(want)
+        held.append(("docs",) in cache._gen.postings)
+    assert held == [False] * 3 and cache._gen.postings
+
+
+@pytest.mark.parametrize("cache", ["1", "0"])
+def test_texts_past_the_length_limit_of_sqlite_are_read_as_rows(tmp_path, monkeypatch, cache):
+    """#1480: the arrays come as texts, and the limit cuts neither the search nor its answer."""
+    monkeypatch.setenv(cmod.SWITCH, cache)
+    store = _store(tmp_path)
+    _skewed(store)
+    want = [_whole(_full(store, "qxrare alpha", packs, limit=5)) for packs in (["pa"], ["pb"])]
+    conn = store._fts_read_conn()
+    before = conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1000)
+    try:
+        for name, columns in ((nbm.DOCS, "doc_key"), (nbm.VINST, "doc")):
+            with pytest.raises(sqlite3.DataError):
+                conn.execute(f"SELECT group_concat({columns}, ' ') FROM {name}").fetchone()
+        assert [_whole(_search(store, "qxrare alpha", packs, limit=5)) for packs in (["pa"], ["pb"])] == want
+    finally:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, before)
+
+
+def test_a_pack_name_can_have_the_separator_of_the_texts(tmp_path):
+    store = _store(tmp_path)
+    for i, pack in enumerate(["pa", "pa\x1fevidence", "pb"] * 3):
+        store.upsert_node_doc("evidence", "Note", f"n{i}", {"text": "steel " * (i + 1), "pack_id": pack})
+    assert store.node_bm25_sync_pending() == 0
+    for packs in (["pa"], ["pa\x1fevidence"], ["evidence"], ["pb", "pa"]):
+        got = _search(store, "steel", packs)
+        assert _whole(got) == _whole(_full(store, "steel", packs)) and {h["pack_id"] for h in got[0]} == set(packs) - {"evidence"}
+
+
+def test_a_document_that_the_index_table_does_not_have_adds_nothing(tmp_path):
+    """The postings can name a key without a row in the document table. The reference joins the two tables."""
+    store = _store(tmp_path)
+    _skewed(store, n_rare=5, n_common=5)
+    with store._tx() as conn:
+        conn.execute(f"INSERT INTO {nbm.FTS}(rowid, tokens) VALUES (100000, 'qxrare qxrare')")
+        docs = arrays.PackDocs(conn, nbm.DOCS, nbm.VINST, ["pa"], None)
+        assert docs.count == 10 and docs.df("qxrare") == 5
+
+
+def test_postings_that_do_not_ascend_are_counted_by_sqlite():
+    """The text gives the counts only when the rows of a document are together."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE v(term, doc)")
+    conn.executemany("INSERT INTO v VALUES (?, ?)", [("a", 7), ("a", 3), ("a", 7), ("b", 3), ("b", 3), ("b", 9)])
+    assert [[column.tolist() for column in arrays._postings(conn, "v", term)] for term in ("a", "b", "c")] == [
+        [[3, 7], [1, 2]], [[3, 9], [2, 1]], [[], []]]

@@ -56,7 +56,7 @@
 | 팩 선택 | `opencrab/services/pack_selection.py`의 `resolve_packs`, 자동 선택의 팩별 BM25와 FTS 탐침 | 탐침도 상위 `k`를 자른다 | 만료 판본만 맞는 팩이 선택될 수 있다 |
 | 벡터(SQLite) | `opencrab/stores/sqlite_vec_store.py`의 `query`, `_select_query_mode`, `_exact_filtered`, `_knn_bit_rerank`, `_knn_matching` | 팩 수가 `_PACK_KNN_MAX` 이하면 팩마다 vec0 KNN(파티션 키). 넘으면 ANN 캐시의 범위 후보. 팩 밖 조건은 파이썬 후처리이고, 잘림이 일치 행을 놓칠 수 있으면 정확 대체(#739)로 다시 찾는다 | 만료 판본 벡터가 상위 `k`를 채운다 |
 | 벡터(PostgreSQL) | `opencrab/stores/pg_vector_store.py`의 `query` | `WHERE` 뒤 `ORDER BY distance LIMIT`. HNSW 색인 | 같은 문제. HNSW는 색인 후보 뒤에 `WHERE`를 거른다 |
-| 노드 BM25(DB 색인) | `opencrab/stores/_node_bm25_sqlite.py`의 `_search`, `opencrab/stores/_node_bm25_prune.py`의 `select`, `_match_docs` | 팩과 space 조건이 `docs` 표 조인의 `WHERE`에 들어간다. 정확 가지치기(#567)도 후보를 `_match_docs`에서만 받는다 | 개정본 노드 문서가 후보가 된다 |
+| 노드 BM25(DB 색인) | `opencrab/stores/_node_bm25_sqlite.py`의 `_search`, `opencrab/stores/_node_bm25_arrays.py`의 `Ranking` | 팩과 space 조건을 문서 배열에서 고른 뒤에 앞의 `k`개를 자른다(#1427) | 개정본 노드 문서가 후보가 된다 |
 | 노드 BM25(메모리) | `opencrab/ontology/bm25.py`의 `BM25Index`, `opencrab/ontology/query.py`의 `_bm25_search_state`, `_Bm25CacheWorker._read_window` | DB 색인이 없거나 준비되지 않았거나 `OPENCRAB_BM25_DB_INDEX=0`일 때 쓴다(`_node_index_store`). PostgreSQL 문서 저장소는 DB 색인이 없어 늘 이 경로다. 저장소가 최근순 행 상한과 문자 예산(#506)으로 먼저 창을 자른 뒤, 창 안의 문서를 점수 낸다 | 만료와 미래 판본이 창을 채우면 먼저 쓴 현재 판본이 창 밖으로 밀려난다. 창은 쓰기 뒤 재구축 전까지 새 개정본도 모른다 |
 | 원문 FTS(SQLite) | `opencrab/stores/local_sql_doc_store.py`의 `keyword_search`, `keyword_search_per_pack`, `_keyword_where` | MATCH와 팩, space 조건이 한 `WHERE`에 있고 그 뒤 `ORDER BY rank LIMIT` | 개정본 원문이 후보가 된다. 순위 통계의 범위는 #814 |
 | 원문 검색(PostgreSQL) | `opencrab/stores/pg_doc_store.py`의 `keyword_search` | `_keyword_where`를 쓰지 않는다. 짧은 토큰과 일반 토큰을 별도 SQL 둘로 찾고 각각 `LIMIT`이 있다 | 같은 문제 |
@@ -197,8 +197,7 @@
 
 ### 6.3 노드 BM25
 
-- DB 색인 전체 계산(`full_scored`): 수용 조건을 `docs` 조인의 `WHERE`에 팩, space 조건과 함께 넣는다.
-- DB 색인 가지치기(#567): 후보는 `_match_docs`와 `ScopeDocs.accepted`(좁은 범위, #1215)에서만 들어온다. 수용 조건을 두 문장의 `WHERE`에 넣는다. 가지치기의 상한은 문서를 빼는 조건에서 그대로 유효하므로 정확 상위 `k` 성질이 유지된다. 게시 목록 캐시(#667)는 모든 문서의 게시를 담지만 두 입구가 모두 조건을 걸어서 수용되지 않은 문서가 후보가 되지 않는다.
+- DB 색인(`_node_bm25_arrays`): 수용 조건은 `PackDocs.accepted`에서만 건다. 점수가 있는 문서의 번호에 SQL 조건을 걸고, 그 뒤에 앞의 `k`개를 자른다. 배열 캐시(#667)는 모든 문서를 담지만 이 입구를 지난 문서만 답에 든다.
 - 결과 검사(`checked`)의 팩 재확인 자리에 행 조건을 함께 둔다. 검색 뒤 확정된 쓰기로 행 상태가 바뀐 경우를 지금 팩 변경처럼 다룬다.
 - 메모리 경로(`BM25Index`): 저장소가 최근순 행 상한과 문자 예산으로 창을 먼저 자르고(`_read_window`, #506), 색인은 창 안의 문서만 안다. 창 안에서 수용 조건을 걸어도 창 밖으로 밀려난 현재 판본은 돌아오지 않는다. 쓰기 뒤 재구축 전의 색인은 새 개정본도 모른다. 그래서 판본 존재 표식(5.4절)이 참인 호출에서는 아래 규칙을 쓴다(H-04a).
   - DB 색인을 쓸 수 있으면(`_node_index_store`가 저장소를 돌려줌) 노드 BM25는 DB 색인 경로만 쓴다. 이 경로에는 창이 없다. 이 경로의 끝은 셋이다.
@@ -429,7 +428,7 @@
 
 | 번호 | 사례 | 기대 |
 |---|---|---|
-| H-T01 | 혼잡: 한 조문의 만료 판본과 미래 판본 여럿이 질의와 거의 같은 본문이고, 현재 판본은 점수가 낮다. 레그마다 따로 본다. 벡터 팩별 정확 경로(대체 있음과 없음), ANN 범위 후보, 전역 경로, BM25 DB 전체 계산과 가지치기, FTS 단일과 팩별, PostgreSQL 원문 검색의 짧은 토큰과 일반 토큰(HS2) | 각 레그의 후보 목록이 오라클과 같다. 현재 판본이 결과에 있다. 수용 조건을 잘린 뒤로 옮긴 변이에서 실패한다 |
+| H-T01 | 혼잡: 한 조문의 만료 판본과 미래 판본 여럿이 질의와 거의 같은 본문이고, 현재 판본은 점수가 낮다. 레그마다 따로 본다. 벡터 팩별 정확 경로(대체 있음과 없음), ANN 범위 후보, 전역 경로, BM25 DB 색인, FTS 단일과 팩별, PostgreSQL 원문 검색의 짧은 토큰과 일반 토큰(HS2) | 각 레그의 후보 목록이 오라클과 같다. 현재 판본이 결과에 있다. 수용 조건을 잘린 뒤로 옮긴 변이에서 실패한다 |
 | H-T01b | 메모리 BM25 창: 현재 판본을 먼저 쓰고 미래와 만료 판본을 뒤에 써서 창(#506)을 넘긴다. DB 색인 있음, DB 색인 준비 전, `OPENCRAB_BM25_DB_INDEX=0`, 준비 확인 뒤 `NotReadyError`, DB 색인 검색 예외, 판본 없는 범위(대조군). #781 머지 전후 코드 모두 | DB 색인이 있으면 현재 판본이 BM25 결과에 있고 오라클과 같다. 검색 예외는 지금처럼 BM25 적중이 없고 `UNAVAILABLE_WARNING` 하나이며 저하 경고는 없다. 준비 전, 환경 변수, `NotReadyError`는 BM25 레그에 개정본 적중이 없고 저하 경고 하나가 있으며 개정본이 아닌 적중은 판본 없는 범위의 메모리 경로와 같다. 판본 없는 범위는 경고 없이 지금과 같다. 창 안에서만 수용을 거는 변이는 현재 판본을 잃는다 |
 | H-T02 | 과거 질의: #806 E-01, E-03, E-04, E-11 자료에 과거 `valid_at`, 과거 `known_at`, 둘 다 | 결과의 청크 본문, locator로 읽은 바이트, 그래프 결과의 엣지가 그 좌표에서 고른 개정본의 것이다. 오라클과 같다 |
 | H-T03 | 판본 읽기 도구와의 대조: 유효 축 결과마다 응답 `as_of`의 좌표로 `ontology_versions`(`as_of`, `logical_ids = [logical_id]`). 사건 결과마다 같은 `known_seq`, `epoch`로 `history` | 유효 축은 결과의 `version_id`가 그 단위의 후보 행에 있고 `unit_status`, `inclusion`, 경계 객체가 같다. 사건은 `version_id`와 `recorded_from_seq`가 같은 상태 행이 하나 있고 그 근거 행이 읽힌다. 사건을 `as_of`로 부른 대조군은 `not_applicable` 행만 낸다 |
@@ -490,7 +489,7 @@ python3 scripts/probe_versioned_search.py --sqlite-dir <존재하는 상위 디�
 - Part C(병합 키와 도착 해석): 개정본 키 병합은 결과마다 판본 하나이고, 논리 대상 키 병합은 두 판본 본문을 이어 붙인다(반례). 표시용 id 정규화(7.1절): 메타데이터 `node_id`가 개정본 id인 일반 청크가 정규화 키로는 따로 남고, 메타데이터 키로는 재순위 병합에서 본문이 섞이고 평면 병합에서 하나를 잃는다(반례). 도착 해석 표(6.5절): 혼합 앵커의 두 순서와 앵커인 도착에서 관할 둘의 해석이 같고, 첫 문맥 방식은 일반 앵커가 먼저일 때와 앵커인 도착에서 해석을 잃는다(반례).
 - Part D(비용): 파티션 KNN의 `k`별 시간, id 제한 KNN의 id 수별 시간, 수용 집합 질의의 시간과 실행 계획을 출력한다. 판단하지 않는다.
 
-탐침은 판정과 적용 위치의 성질만 확인한다. 대역 표는 필요한 열만 둔다. 실제 저장소 클래스, 가지치기, ANN 캐시, 재순위, 응답 모양은 14절의 구현 시험이 확인한다. 실행 결과는 이슈 코멘트에 둔다.
+탐침은 판정과 적용 위치의 성질만 확인한다. 대역 표는 필요한 열만 둔다. 실제 저장소 클래스, ANN 캐시, 재순위, 응답 모양은 14절의 구현 시험이 확인한다. 실행 결과는 이슈 코멘트에 둔다.
 
 ## 16. 이전 계약 대조
 
@@ -527,7 +526,7 @@ python3 scripts/probe_versioned_search.py --sqlite-dir <존재하는 상위 디�
 | #815 | 6.3절 | 메모리 창의 범위 밖 의존. 판본 범위의 개정본 적중은 이 문서가 6.3절로 막는다. 개정본 문서도 창을 채우므로 일반 문서가 밀릴 수 있다. 공용 창을 유지하는 [이유와 피하는 방법](./issue-781-bm25-scope-stats.md#4-남는-차이)을 참고한다. |
 | #820 | 10.2절 | 판본 쓰기도 벡터 쓰기다. 증분 갱신의 시험에 판본 쓰기를 넣는다 |
 | #780 | 12절 M2 | 판본 있는 범위의 팩 수별 지연을 함께 잰다 |
-| #781 | 6.3절, 10.1절 | 변경 없음. HS1은 #781 머지 뒤 그 `_search`와 `_match_docs`에 수용 조건을 더한다. 6.3절의 경로 규칙은 머지 전후에 같다 |
+| #781 | 6.3절, 10.1절 | 변경 없음. HS1은 #781 머지 뒤 그 `_search`에 수용 조건을 더한다. 6.3절의 경로 규칙은 머지 전후에 같다 |
 | #826 | 5.5절 | 모든 레그(후보, 통계, 캐시 키, pending)의 권한을 레그 읽기 스냅숏으로 묶는다. 비공개 전환 경쟁 시험(옛 H-T12의 주입)을 가져간다 |
 | #868 | 11절 | REST와 CLI의 `valid_at`, `known_at` 입력. 재현 인자와 `as_of`는 HS1에 있다. #868이 같은 해석 함수로 더했다 |
 

@@ -11,8 +11,8 @@ import pytest
 
 from opencrab.ontology.bm25 import BM25Index, bm25_idf, bm25_score, name_slots, query_idf
 from opencrab.ontology.text_cues import FRAGMENTS_WEIGHT, JOINED_WEIGHT, Form, query_terms, tokenize
-from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests.bm25_reference import in_use as reference_in_use
 from tests.test_issue1062_query_particles import _index, _ranked, needs_node_bm25
 
 
@@ -187,30 +187,16 @@ def _fill(store: LocalSQLDocStore, seed: int, count: int) -> None:
 @needs_node_bm25
 @pytest.mark.parametrize("seed", [1, 2, 3])
 @pytest.mark.parametrize("limit", [1, 3, 10])
-def test_pruning_keeps_the_full_order(tmp_path, monkeypatch, limit, seed):
-    """조각마다 하한을 더하면 실제 점수보다 커져서, 가지치기가 맞는 문서를 버린다."""
+def test_the_first_documents_are_those_of_the_reference(tmp_path, limit, seed):
+    """배열에서 조각마다 점수를 더하면 실제 점수와 달라져서, 앞의 문서를 고를 때 맞는 문서를 버린다."""
     store = LocalSQLDocStore(str(tmp_path / "doc.db"))
-    real, done = prune.select, []
-
-    def select(*args, **kwargs):
-        stats: dict = {}
-        out = real(*args, stats=stats, **kwargs)
-        done.append(stats)
-        return out
-
-    monkeypatch.setattr(prune, "select", select)
     try:
         _fill(store, seed, 200)
         for question in QUESTIONS:
-            got = []
-            for pruned in (True, False):
-                monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1 if pruned else 10**9)
-                monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "1" if pruned else "0")
-                hits, _warnings = store.node_bm25_search(question, pack_ids=["p0", "p1", "p2"], spaces=None, limit=limit)
-                got.append([(h["node_id"], h["score"]) for h in hits])
-            assert got[0] == got[1], question
-        assert len(done) == len(QUESTIONS)     # 전체 계산으로 물러난 질의가 없다
-        assert all(s["postings"] for s in done)
+            ask = {"pack_ids": ["p0", "p1", "p2"], "spaces": None, "limit": limit}
+            hits = store.node_bm25_search(question, **ask)
+            with reference_in_use():
+                assert hits == store.node_bm25_search(question, **ask), question
     finally:
         store.close()
 

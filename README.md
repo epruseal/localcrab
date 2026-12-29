@@ -555,7 +555,6 @@ opencrab serve
 | `OPENCRAB_BM25_DB_INDEX` | `1` | `0`이면 영속 노드 BM25 색인을 쓰지 않는다([issue-541](./docs/issue-541-db-bm25.md)) |
 | `OPENCRAB_BM25_CACHE` | `1` | `0`이면 BM25 posting 캐시를 만들지 않는다. 스토어를 만들 때 한 번 읽는다([issue-667](./docs/issue-667-bm25-posting-cache.md)) |
 | `OPENCRAB_BACKUP_LOCK_TIMEOUT` | `60` | 백업이 `write.lock`을 기다리는 상한(초). `--lock-timeout`이 우선한다. 유한한 0 이상의 숫자가 아니면 거부한다 |
-| `OPENCRAB_BM25_PRUNE` | `1` | `0`이면 BM25 상위 k 가지치기를 끈다 |
 | `PACK_OUT_ROOT` | _(없음)_ | 팩 빌드 라이브러리(`opencrab.pack.build.Pack`)의 출력 루트. `out_root` 인자가 우선하고, 둘 다 없으면 호스트가 `DEFAULT_OUT_ROOT`를 주입하지 않은 한 `ValueError`로 거부한다 |
 | `PACK_LIB_STRICT` | _(꺼짐)_ | `Pack.validate`의 `strict`가 `None`일 때 쓴다. `1`이면 문법 위반, 끊어진 참조, 적재할 때 `node_type` 때문에 공간이 바뀌는 노드를 `ValueError`로 거부한다. 그 밖의 값에서는 이 셋에 경고만 낸다. 노드 최상위의 비구조 키는 항상 `ValueError`로 거부한다. |
 | `ANTHROPIC_API_KEY` | _(없음)_ | `opencrab extract`의 `--api-key` 미지정 시 폴백(Claude 모델 호출용) |

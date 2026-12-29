@@ -496,29 +496,6 @@ def test_node_grammar_reason():
     assert "label" in stream.getvalue() and _MARKER not in stream.getvalue()
 
 
-def test_prune_reason():
-    """일관성 검사에서 그만둔 까닭은 전체 검색으로 넘어가는 경고에 남는다."""
-    from opencrab.stores import _node_bm25_prune as prune
-    from opencrab.stores import _node_bm25_sqlite as index
-
-    conn = Mock()
-    conn.execute.side_effect = [
-        Mock(fetchone=lambda: (1,)), Mock(fetchone=lambda: (1, 1)), [("sample", 1, 1)], [], [],
-    ]
-    with (
-        patch.dict("os.environ", OPENCRAB_BM25_PRUNE="1"),
-        patch.object(index, "is_ready", return_value=True),
-        patch.object(index, "pending_count", return_value=0),
-        patch.object(index, "serving_fault", return_value=None),
-        patch.object(index, "_scope_statistics", return_value=(1, 1, {"sample": 1}, None)),
-        patch.object(prune, "eligible", return_value=True),
-        patch.object(prune, "select", side_effect=prune.PruneFallbackError("match count")),
-        _output(index.logger.name) as stream,
-    ):
-        index._search(conn, Mock(), "sample", pack_ids=["p"], spaces=None, limit=1)
-    assert "fell back to the full scan: match count" in stream.getvalue()
-
-
 def test_startup_advice():
     from opencrab.stores import _data_folder
 

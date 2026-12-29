@@ -581,7 +581,7 @@ MODULES = (
     "opencrab/stores/local_sql_doc_store.py",
     "opencrab/stores/_sql_doc_base.py",
     "opencrab/stores/_node_bm25_sqlite.py",
-    "opencrab/stores/_node_bm25_prune.py",
+    "opencrab/stores/_node_bm25_arrays.py",
     "opencrab/stores/_node_bm25_cache.py",
     "opencrab/stores/_sql_graph_base.py",
     "opencrab/stores/local_graph_store.py",
@@ -635,8 +635,8 @@ CLASSIFIED: dict[tuple[str, str], str] = {
     ("opencrab/stores/sqlite_vec_store.py", "self:_ann_cache_lock"): "lock, no data",
     ("opencrab/stores/sqlite_vec_store.py", "self:_ann_seen"): "thread-local freshness stamp of the ANN cache",
     ("opencrab/stores/local_sql_doc_store.py", "self:_bm25_cache"): (
-        "node BM25 postings and statistics; statistics do not depend on acceptance (10.1) and the candidate "
-        "entry applies the acceptance condition in SQL"),
+        "node BM25 arrays of the documents and the terms; they do not depend on acceptance (10.1), and the search "
+        "applies the acceptance condition before the cut"),
     ("opencrab/stores/local_sql_doc_store.py", "self:_bm25_token"): "generation token of the posting cache",
     ("opencrab/stores/local_sql_doc_store.py", "self:_fts_scope_cache"): (
         "FTS5 row map, scope statistics and the revision flag of each source; none depends on acceptance or time "

@@ -7,13 +7,11 @@
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 
 import pytest
 
 from opencrab.ontology import query as query_mod
-from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores import sqlite_vec_store as vec_mod
 from opencrab.versions.search import DEGRADED_WARNING
@@ -148,45 +146,23 @@ def _bm25_ids(env, version, k):
     return [h["node_id"] for h in hits]
 
 
-@pytest.mark.parametrize("wide_part", [1, 10**9], ids=["arrays", "joined"])
-@pytest.mark.parametrize("mode", ["full", "prune"])
-def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, caplog, mode, wide_part):
-    """H-T01 BM25: DB 전체 계산과 가지치기의 두 후보 입구(#1215) 모두 오라클과 같다."""
-    monkeypatch.setattr("opencrab.stores._node_bm25_scope.WIDE_PART", wide_part)
-    monkeypatch.setenv("OPENCRAB_BM25_CACHE", "0")
-    selected = {"n": 0}
-    if mode == "prune":
-        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
-        monkeypatch.delenv("OPENCRAB_BM25_PRUNE", raising=False)
-        real = prune.select
-
-        def spy(*a, **k):
-            selected["n"] += 1
-            return real(*a, **k)
-
-        monkeypatch.setattr(prune, "select", spy)
-    else:
-        monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "0")
+@pytest.mark.parametrize("cache", ["1", "0"])
+def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, cache):
+    """H-T01 BM25: 판본 조건을 앞의 k개를 고르기 전에 건다."""
+    monkeypatch.setenv("OPENCRAB_BM25_CACHE", cache)
     ids = crowded(env)
     plain(env, 1)
     _ready(env)
     scope = env.scope()
     full = _bm25_ids(env, None, 100)
     k = 2
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger=nbm.__name__):
-        got = _bm25_ids(env, scope, k)
+    got = _bm25_ids(env, scope, k)
     assert got == oracle(full, env.keep({ids["cur"]}), k)
     assert ids["cur"] in got
-    if mode == "prune":
-        assert selected["n"] >= 1
-        # 가지치기가 후보 조건을 자르기 전에 걸면 일관성 검사의 대체(전체 계산)가 없다.
-        assert not [r for r in caplog.records if "fell back to the full scan" in r.getMessage()]
 
 
-def test_node_bm25_score_does_not_depend_on_coordinates(env, monkeypatch):
+def test_node_bm25_score_does_not_depend_on_coordinates(env):
     """H-T17: 좌표만 다른 두 질의가 같은 개정본 문서를 내면 그 점수가 같다(10.1절)."""
-    monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "0")
     specs = [("old", "2020-01-01", "2025-01-01", "alpha shared words"),
              ("new", "2025-01-01", None, "alpha other words")]
     ids = crowded(env, specs=specs)

@@ -8,7 +8,7 @@ import pytest
 
 from opencrab.stores import _node_bm25_sqlite as nbm
 from tests.test_bm25_scope_stats import _hybrid
-from tests.test_node_bm25_prune import _shape, _store
+from tests.test_node_bm25_arrays import _shape, _store
 
 pytestmark = pytest.mark.skipif(
     sqlite3.sqlite_version_info < (3, 43, 0),

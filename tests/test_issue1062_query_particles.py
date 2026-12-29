@@ -30,10 +30,10 @@ from opencrab.ontology.text_cues import (
     without_particles,
     words_and_names,
 )
-from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores._source_fts_rank import phrases
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+from tests.bm25_reference import in_use as reference_in_use
 from tests.test_doc_store_equivalence import pg_store as pg_store  # noqa: PLC0414  (고정물이다)
 
 NAMES = ["ZX90R", "QNTAL", "ABC-1234", "ZX-4", "my_code"]
@@ -289,13 +289,7 @@ def _ranked(hits: list[dict]) -> list[tuple[str, float]]:
 
 
 @needs_node_bm25
-@pytest.mark.parametrize("pruned", [False, True])
-def test_the_stored_node_index_gives_the_same_result(tmp_path, monkeypatch, pruned):
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1 if pruned else 10**9)
-    monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "1" if pruned else "0")
-    calls: list[int] = []
-    real = prune.select
-    monkeypatch.setattr(prune, "select", lambda *a, **k: calls.append(1) or real(*a, **k))
+def test_the_stored_node_index_gives_the_same_result(tmp_path):
     store = LocalSQLDocStore(str(tmp_path / "doc.db"))
     try:
         for name in NAMES:
@@ -314,44 +308,27 @@ def test_the_stored_node_index_gives_the_same_result(tmp_path, monkeypatch, prun
                 hits, _warnings = store.node_bm25_search(question, pack_ids=everywhere, spaces=None, limit=1000)
                 assert _ranked(hits) == _ranked(index.search(question, limit=1000, pack_ids=everywhere))
                 assert next(h for h in hits if h["pack_id"] == pack)["node_id"] == f"{pack}:right"
-        assert bool(calls) == pruned
     finally:
         store.close()
 
 
 @needs_node_bm25
 @pytest.mark.parametrize("limit", [1, 3, 10])
-def test_pruning_keeps_the_full_order_when_a_name_has_many_forms(tmp_path, monkeypatch, limit):
-    """부분 점수가 꼴마다 더해지면 실제 점수보다 커져서, 가지치기가 맞는 문서를 버린다."""
+def test_the_first_documents_stay_when_a_name_has_many_forms(tmp_path, limit):
+    """배열의 점수가 꼴마다 더해지면 실제 점수와 달라져서, 앞의 문서를 고를 때 맞는 문서를 버린다."""
     rng = random.Random(1062)
     forms = ["Docker", "Docker는", "Docker를", "Docker에서", "Docker의", "Docker용", "Dock3r에서", "RX7", "RX7에서", "RX70에서"]
     words = "배포 실패 원인 정리 안내 설정 도구 바다 사과 가방".split()
     store = LocalSQLDocStore(str(tmp_path / "doc.db"))
-    real, calls, done = prune.select, [], []
-
-    def select(*args, **kwargs):
-        calls.append(1)
-        stats: dict = {}
-        out = real(*args, stats=stats, **kwargs)
-        done.append(stats)
-        return out
-
-    monkeypatch.setattr(prune, "select", select)
     try:
         for i in range(150):
             text = " ".join(rng.choices(forms, k=rng.randrange(0, 7)) + rng.choices(words, k=rng.randrange(1, 12)))
             store.upsert_node_doc("s", "Note", f"n{i}", {"text": text, "pack_id": f"p{i % 3}"})
         packs = ["p0", "p1", "p2"]
         for question in ("Docker에서 배포 실패", "Docker는 RX7에서 원인", "Docker에서 Docker 설정", "RX7에서 도구", "Docker에서"):
-            got = []
-            for limit_cf in (-1, 10**9):
-                monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", limit_cf)
-                monkeypatch.setenv("OPENCRAB_BM25_PRUNE", "1" if limit_cf < 0 else "0")
-                hits, _warnings = store.node_bm25_search(question, pack_ids=packs, spaces=None, limit=limit)
-                got.append([(h["node_id"], h["score"]) for h in hits])
-            assert got[0] == got[1], question
-        assert len(done) == len(calls) == 5     # 전체 계산으로 물러난 질의가 없다
-        assert all(s["postings"] for s in done)
+            hits = store.node_bm25_search(question, pack_ids=packs, spaces=None, limit=limit)
+            with reference_in_use():
+                assert hits == store.node_bm25_search(question, pack_ids=packs, spaces=None, limit=limit), question
     finally:
         store.close()
 

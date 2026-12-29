@@ -16,20 +16,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import sqlite3
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Container
+from collections.abc import Callable, Container, Iterable
 from typing import TYPE_CHECKING, Any
 
 from opencrab.observability.error_origin import with_log_reason
 from opencrab.stores import _fts_rowid_guard as _rowid_guard
-from opencrab.stores import _node_bm25_cache as _cache
-from opencrab.stores import _node_bm25_prune as _prune
-from opencrab.stores import _node_bm25_scope as _scope
 from opencrab.stores._fts_words import known_words
+from opencrab.stores._node_bm25_arrays import PackDocs, Ranking, Scored, in_order
 from opencrab.stores._source_fts_sqlite import DerivedRowProtectionError
+from opencrab.stores._sql_dialect import SQLITE
 
 if TYPE_CHECKING:
     from opencrab.ontology.bm25 import Respelled
@@ -163,13 +161,35 @@ def _node_counts(node: dict[str, Any], max_text_chars: int | None, want: Contain
     return count_terms(_node_text(node)[:max_text_chars], want, fts_term)
 
 
+def pack_member(expr: str, placeholder: str, packs: list[str]) -> tuple[str, str]:
+    """The condition that ``expr`` is one of ``packs``, and the value of its one bind (#914).
+
+    The pack list is one JSON array, so the count of SQL variables does not follow the count
+    of packs. Before that, a scope at the variable limit failed, and only when a query term was
+    in the index, so the warning told about packs outside the scope. A pack id has only the
+    characters of ``PACK_ID_RE``, and a search narrows the requested packs to registered ones.
+    So no id here has a NUL, which some SQLite versions cut in JSON text.
+
+    One pack is compared with ``=``, because the array lookup costs more for each row.
+    """
+    if len(packs) == 1:
+        return f"{expr} = {placeholder}", packs[0]
+    cond, bind = SQLITE.in_string_array(expr, placeholder)
+    return cond, bind(packs)
+
+
+def match_phrase(term: str) -> str:
+    """The MATCH text that finds only ``term``."""
+    return '"' + term.replace('"', '""') + '"'
+
+
 def _respelled(
     conn: sqlite3.Connection, row_to_node: RowToNode, question: str, q_terms: list[str],
     pack_set: list[str], accepted: str, accepted_params: list[str], max_text_chars: int | None,
-) -> tuple[Respelled, dict[tuple[str, str], str], bool]:
+) -> tuple[Respelled, dict[tuple[str, str], tuple[int, str]], bool]:
     """The documents of the packs that write a code of the question in another form (#1332).
 
-    The key of a document is ``(space, node_id)``. The second value has the ``updated_at`` of the ones that
+    The key of a document is ``(space, node_id)``. The second value has the ``(doc_key, updated_at)`` of the ones that
     also meet the SQL condition ``accepted``. The last value is true when they are too many to read.
     """
     from opencrab.ontology.bm25 import MOST_RESPELLED, Respelled, _node_text
@@ -185,15 +205,15 @@ def _respelled(
     possible = [(before, end) for end in ends.keys() & known for before in ends[end] if known.issuperset(before)]
     # The words before the last one are the same for each of its endings, so one search can drop all these phrases.
     absent = {before for before in {before for before, _end in possible if len(before) > 1} if conn.execute(
-        f"SELECT 1 FROM {FTS} WHERE {FTS} MATCH ? LIMIT 1", (_prune.match_phrase(" ".join(before)),)).fetchone() is None}
+        f"SELECT 1 FROM {FTS} WHERE {FTS} MATCH ? LIMIT 1", (match_phrase(" ".join(before)),)).fetchone() is None}
     phrases = sorted(" ".join((*before, end)) for before, end in possible if before not in absent)
     if not phrases:
         return found, {}, False
-    member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
+    member, packs = pack_member("d.pack_id", "?", pack_set)
     rows = conn.execute(
         f"SELECT d.doc_key, d.updated_at, (1{accepted}) FROM {FTS} f CROSS JOIN {DOCS} d ON d.doc_key = f.rowid "
         f"WHERE {FTS} MATCH ? AND {member} LIMIT {MOST_RESPELLED + 1}",
-        [*accepted_params, " OR ".join(map(_prune.match_phrase, phrases)), packs],
+        [*accepted_params, " OR ".join(map(match_phrase, phrases)), packs],
     ).fetchall()
     if len(rows) > MOST_RESPELLED:
         return found, {}, True
@@ -208,7 +228,7 @@ def _respelled(
         text = _node_text(node)[:max_text_chars]
         found.add(key := (row["space"], row["node_id"]), count_terms(text, stored=fts_term)[1], text, fts_term)
         if ok:
-            updated[key] = upd
+            updated[key] = row["doc_key"], upd
     return found, updated, False
 
 
@@ -523,8 +543,8 @@ def scope_pending_keys(
     if not allowed:
         return []
     # The pack list appears three times and is bound once (a numbered parameter).
-    indexed_in, packs = _prune.pack_member("d.pack_id", "?1", allowed)
-    current_in, _ = _prune.pack_member("json_extract(n.properties, '$.pack_id')", "?1", allowed)
+    indexed_in, packs = pack_member("d.pack_id", "?1", allowed)
+    current_in, _ = pack_member("json_extract(n.properties, '$.pack_id')", "?1", allowed)
     # One SQL pass drops the keys that are surely out of scope: no indexed row in the packs, and
     # a current row whose valid JSON properties carry a text pack_id outside the packs. Python
     # then confirms the rest with ``scope_pack_id``. The SQL test drops a key only when that
@@ -699,80 +719,6 @@ def serving_fault(conn: sqlite3.Connection, *, pending: bool) -> str | None:
     return None
 
 
-def _scope_statistics(
-    conn: sqlite3.Connection,
-    session: Any | None,
-    pack_set: list[str],
-    n_docs: int,
-    dfs: dict[str, int],
-    cfs: dict[str, int],
-) -> tuple[int, int, dict[str, int], _scope.ScopeDocs | None]:
-    """``(N, total length, df per term)`` of the indexed documents in ``pack_set`` (#781).
-
-    ``dfs`` and ``cfs`` are the index-wide values of the query terms. A session of the
-    #667 cache keeps the values of one database version. The last value is the documents
-    themselves for the pruner, or ``None`` when the scope is wide (#1215).
-    """
-    key = tuple(pack_set)
-    n_scope, len_scope, scope = _scope.read_scope(conn, FTS, DOCS, key, n_docs, session)
-    if n_scope == 0:
-        return 0, 0, {}, None  # The search has no result, so it reads no term.
-    if n_scope == n_docs:
-        # Every indexed document is in the scope, so the index-wide df is the scope df.
-        return n_scope, len_scope, dict(dfs), scope
-    return n_scope, len_scope, _scope_frequencies(conn, session, key, dfs, cfs, scope), scope
-
-
-def _scope_frequencies(
-    conn: sqlite3.Connection,
-    session: Any | None,
-    key: tuple[str, ...],
-    dfs: dict[str, int],
-    cfs: dict[str, int],
-    scope: _scope.ScopeDocs | None = None,
-) -> dict[str, int]:
-    """df of each term among the indexed documents of the packs in ``key`` (#781).
-
-    The count reads the term's MATCH set, the same set as the pruner's ``_match_docs``.
-    The statement also counts the whole MATCH set. When that count differs from the
-    index-wide df, the term's df is counted again from the instance vocabulary, which the
-    full computation reads. A heavy term's value is cached, as its index-wide pair is (#667).
-    ``CROSS JOIN`` keeps the term's rows as the outer loop, as in ``_match_docs`` (#1193).
-    With ``scope``, the count comes from its arrays and the pruner uses the same read (#1215).
-    """
-    # ?1 is the term (the MATCH statement uses it twice) and ?2 is the pack list.
-    member, packs = _prune.pack_member("d.pack_id", "?2", list(key))
-    out: dict[str, int] = {}
-    for term, df in dfs.items():
-        heavy = session is not None and cfs[term] > _prune.FULL_SCAN_CF_MAX
-        if heavy:
-            hit = session.scope_get(("df", term, key))
-            if hit is not None:
-                out[term] = hit[0]
-                continue
-        if scope is not None:
-            held = scope.holding(term, df, cfs[term])
-            total, scoped = (df, held.size) if held is not None else (None, None)
-        else:
-            total, scoped = conn.execute(
-                f"SELECT (SELECT count(*) FROM {FTS} WHERE {FTS} MATCH ?1), count(*) "
-                f"FROM {FTS} f CROSS JOIN {DOCS} d ON d.doc_key = f.rowid "
-                f"WHERE {FTS} MATCH ?1 AND {member}",
-                (_prune.match_phrase(term), packs),
-            ).fetchone()
-        if total != df:
-            logger.warning("node BM25 scope df read the vocabulary table: match count differs")
-            scoped = conn.execute(
-                f"SELECT count(DISTINCT v.doc) FROM {VINST} v CROSS JOIN {DOCS} d ON d.doc_key = v.doc "
-                f"WHERE v.term = ?1 AND {member}",
-                (term, packs),
-            ).fetchone()[0]
-        out[term] = int(scoped)
-        if heavy:
-            session.scope_put(("df", term, key), (int(scoped),))
-    return out
-
-
 def search(
     conn: sqlite3.Connection,
     row_to_node: RowToNode,
@@ -815,8 +761,7 @@ def _search(
     """``search`` without timing.
 
     ``version`` (#810 HS1, design 6.3) is the call's ``VersionScope`` or None.
-    Its node row condition joins the pack and space conditions of the full
-    computation and of the pruner's candidate entry, so the cut sees accepted
+    Its node row condition joins the pack and space conditions, so the cut sees accepted
     documents only. The statistics stay the same (design 10.1). The result
     check reads the condition again, and the search checks the record line of
     its snapshot.
@@ -859,8 +804,7 @@ def _search(
     warnings: list[str] = []
     pack_set = sorted({p for p in pack_ids if p})
     # #781: the warning counts only the pending keys of the requested packs. The count of the
-    # whole table still chooses the serving check and the pruning entry below; both keep the
-    # result the same.
+    # whole table still chooses the serving check below, which keeps the result the same.
     n_pending = pending_count(conn)
     n_seen = 0
     if n_pending:
@@ -882,39 +826,12 @@ def _search(
             raise IndexIntegrityError(f"node BM25 index fails a serving check: {fault}")
         if session is not None:
             session.serving_passed()
-    stats = conn.execute(f"SELECT doc_count, total_len FROM {STATS} WHERE id=1").fetchone()
-    n_docs = int(stats[0]) if stats else 0
-    if n_docs <= 0:
-        return WordHits(absent_names=None if n_seen else absent_names(question, {}, forms)), warnings
-
-    uniq = list(dict.fromkeys(q_terms))
-    # ``dfs`` and ``cfs`` are index-wide. They choose paths and check the MATCH sets of
-    # the pruner. The scores use the scope values below (#781).
-    dfs: dict[str, int] = {}
-    cfs: dict[str, int] = {}
-    # #667: heavy terms come from the cache. The vocabulary read costs time in proportion to
-    # the term's occurrences, so only the terms the cache does not hold are read.
-    cached, missing = _cache.cached_stats(session, uniq)
-    for term, (df, cnt) in cached.items():
-        dfs[term] = df
-        cfs[term] = cnt
-    if missing:
-        # #1063: a name of a Korean question has many forms, so the terms are one variable.
-        for term, df, cnt in conn.execute(
-            f"SELECT term, doc, cnt FROM {VROW} WHERE term IN (SELECT value FROM json_each(?))",
-            (json.dumps(missing),),
-        ):
-            if df:
-                dfs[term] = int(df)
-                cfs[term] = int(cnt)
-                if session is not None and int(cnt) > _prune.FULL_SCAN_CF_MAX:
-                    session.stats_put(term, int(df), int(cnt))
     # #781: N, avgdl and df of the scores come from the indexed documents of the requested
     # packs, so documents of other packs do not change the scores or the order.
-    n_scope, len_scope, scope_df, scope = _scope_statistics(conn, session, pack_set, n_docs, dfs, cfs)
-    if n_scope <= 0:
+    docs = PackDocs(conn, DOCS, VINST, pack_set, session)
+    if not docs.count:
         return WordHits(absent_names=None if n_seen else absent_names(question, {}, forms)), warnings
-    avgdl = len_scope / n_scope
+    scope_df = {term: docs.df(term) for term in dict.fromkeys(q_terms)}
     max_text_chars = _decode_chars(_meta(conn).get("max_text_chars"))
     space_sql = ""
     space_params: list[str] = []
@@ -928,9 +845,7 @@ def _search(
     own_df = {**scope_df, **respelled.own_df}
     if respelled.df:
         scope_df = dict(Counter(scope_df) + respelled.df)
-    idf = query_idf(n_scope, {term: df for term, df in scope_df.items() if df > 0}, forms)
-    # The index has no document with the other terms. ``respelled`` has the documents that they count.
-    indexed = {term: value for term, value in idf.items() if term in dfs}
+    idf = query_idf(docs.count, {term: df for term, df in scope_df.items() if df > 0}, forms)
     rare = rare_names(question, scope_df, forms, own_df, respelled)
     # #1302: a row that waits for the index can hold a name that the index does not have.
     absent = None if n_seen else absent_names(question, scope_df, forms)
@@ -939,55 +854,19 @@ def _search(
     rare_terms = {term for terms in rare.values() for term in terms}
     sure = sure_names(question) & rare.keys()
     common = common_names(question, scope_df, forms, rare, too_many)
-    counts = n_scope, {token: scope_df.get(term, 0) for token, term in zip(tokens, q_terms)}
-    member, packs = _prune.pack_member("d.pack_id", "?", pack_set)
+    counts = docs.count, {token: scope_df.get(term, 0) for token, term in zip(tokens, q_terms)}
+    member, packs = pack_member("d.pack_id", "?", pack_set)
 
-    def in_order(scored: list[tuple]) -> list[tuple]:
-        # (-score, updated_at DESC, space, node_id): stable sorts, last key first.
-        scored.sort(key=lambda c: (c[2], c[3]))
-        scored.sort(key=lambda c: c[1], reverse=True)
-        scored.sort(key=lambda c: -c[0])
-        return scored
+    def own_scores(keys: Iterable[tuple[str, str]]) -> list[Scored]:
+        """The documents of ``respelled`` with the scores of their current text (#1332)."""
+        return [(respelled.score(key, q_terms, idf, docs.avgdl, slots), updated[key][1], *key) for key in keys]
 
-    def with_respelled(scored: list[tuple], sure_of: int = 0) -> list[tuple]:
-        """``scored`` with the documents of ``respelled`` and their better scores (#1332). Only a document whose text
-        differs from the index can lose (#1480). Then the first ``sure_of`` can need one that the pruner left out."""
-        if not updated:
-            return scored
-        own = [(respelled.score(key, q_terms, idf, avgdl, slots), upd, *key) for key, upd in updated.items()]
-        merged = in_order([*(each for each in scored if each[2:] not in updated), *(each for each in own if each[0] > 0)])
-        if 0 < sure_of <= len(scored) and (len(merged) < sure_of or merged[sure_of - 1][0] < scored[sure_of - 1][0]):
-            raise _prune.PruneFallbackError("respelled score")
-        return merged
-
-    def full_scored() -> list[tuple]:
-        tf_by_doc: dict[int, dict[str, int]] = defaultdict(dict)
-        info: dict[int, tuple[int, str, str, str]] = {}
-        for term in indexed:
-            # ``CROSS JOIN`` keeps the term's rows as the outer loop (#1193).
-            for doc_key, tf, dl, upd, space, node_id in conn.execute(
-                f"SELECT v.doc, COUNT(*), d.dl, d.updated_at, d.space, d.node_id "
-                f"FROM {VINST} v CROSS JOIN {DOCS} d ON d.doc_key = v.doc "
-                f"WHERE v.term = ? AND {member}{space_sql} GROUP BY v.doc",
-                [term, packs, *space_params],
-            ):
-                tf_by_doc[doc_key][term] = int(tf)
-                info[doc_key] = (int(dl), upd, space, node_id)
-
-        scored = []
-        for doc_key, tf_map in tf_by_doc.items():
-            dl, upd, space, node_id = info[doc_key]
-            score = bm25_score(q_terms, tf_map, idf, dl, avgdl, slots)
-            if score > 0:
-                scored.append((score, upd, space, node_id))
-        return in_order(scored)
-
-    def named(hits: list[dict[str, Any]]) -> list[tuple]:
+    def named(hits: list[dict[str, Any]]) -> list[Scored]:
         """The scored documents with a rare sure name that are not in ``hits`` (#1322). A rare name has few."""
         seen = {(hit["space"], hit["node_id"]) for hit in hits}
         said = {term for name in sure for term in rare[name]}
-        scored = [(respelled.score(key, q_terms, idf, avgdl, slots), upd, *key) for key, upd in updated.items()
-                  if key not in seen and SURE_NAMES in name_marks(respelled.held(key), rare, sure, respelled.as_asked(key))]
+        scored = own_scores(key for key in updated if key not in seen and SURE_NAMES in name_marks(
+            respelled.held(key), rare, sure, respelled.as_asked(key)))
         seen.update(updated)
         for dl, upd, space, node_id in conn.execute(
             f"SELECT DISTINCT d.dl, d.updated_at, d.space, d.node_id "
@@ -999,14 +878,12 @@ def _search(
                 f"SELECT {_NODE_COLUMNS} FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
             if row is not None and (space, node_id) not in seen:
                 _length, tf_map = _node_counts(row_to_node(row), max_text_chars, idf)
-                scored.append((bm25_score(q_terms, tf_map, idf, int(dl), avgdl, slots), upd, space, node_id))
+                scored.append((bm25_score(q_terms, tf_map, idf, int(dl), docs.avgdl, slots), upd, space, node_id))
         return in_order(scored)
 
     allowed = set(pack_set)
 
-    def checked(
-        cands: list[tuple], want: int | None, strict: bool
-    ) -> list[dict[str, Any]]:
+    def checked(cands: list[Scored], want: int | None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for score, _upd, space, node_id in cands:
             if want is not None and len(out) >= want:
@@ -1014,33 +891,23 @@ def _search(
             if conn.execute(
                 f"SELECT 1 FROM {PENDING} WHERE space=? AND node_id=?", (space, node_id)
             ).fetchone() is not None:
-                if strict:
-                    raise _prune.PruneFallbackError("pending row")
                 continue
             row = conn.execute(
                 f"SELECT {_NODE_COLUMNS} FROM doc_nodes WHERE space=? AND node_id=?",
                 (space, node_id),
             ).fetchone()
             if row is None:
-                if strict:
-                    raise _prune.PruneFallbackError("missing row")
                 continue
             node = row_to_node(row)
             cur_pid = scope_pack_id(node)
             if cur_pid is None or cur_pid not in allowed:
-                if strict:
-                    raise _prune.PruneFallbackError("pack changed")
                 continue
             if spaces and node.get("space") not in spaces:
-                if strict:
-                    raise _prune.PruneFallbackError("space changed")
                 continue
             if row_cond is not None and not (
                 version.keeps_without_versions(node_id) if not version.present
                 else conn.execute(f"SELECT 1 WHERE {row_check}", {"nid": node_id}).fetchone() is not None
             ):
-                if strict:
-                    raise _prune.PruneFallbackError("version changed")
                 continue
             text = _node_text(node)
             # The cheap test comes first: few documents hold a rare name, and a text can be long.
@@ -1061,35 +928,20 @@ def _search(
             })
         return out
 
-    def render(scored: list[tuple], strict: bool) -> WordHits:
-        # BM25Index.search applies ``scores[:limit]``; a non-positive limit keeps
-        # that slice meaning, so every candidate is checked first.
-        want = limit if limit > 0 else None
-        hits = checked(scored, want, strict=strict)
-        more = checked(named(hits), None, strict=strict) if sure and len(hits) == want else []
-        return WordHits(hits if want is not None else hits[:limit], counts, absent, more, common)
-
-    # #567: exact top-k pruning when the snapshot has no pending row (design 6.1).
-    if (
-        not n_pending
-        and indexed
-        and os.getenv("OPENCRAB_BM25_PRUNE", "1") != "0"
-        and _prune.eligible(len(q_terms), sum(cfs.values()), limit, indexed)
-    ):
-        try:
-            pruned = _prune.select(
-                conn,
-                names={"fts": FTS, "vinst": VINST, "docs": DOCS},
-                q_terms=q_terms, idf=indexed, df=dfs, cf=cfs, avgdl=avgdl,
-                pack_set=pack_set, spaces=spaces, limit=limit,
-                cache=session, row_cond=row_cond, slots=slots, scope=scope,
-            )
-            return render(with_respelled(pruned, limit), strict=True), warnings
-        except _prune.PruneFallbackError as exc:
-            logger.warning("node BM25 pruned search fell back to the full scan: %s", exc.reason)
-        except sqlite3.DataError:  # A posting list is one text, and it can pass the length limit of SQLite (#1480).
-            logger.warning("node BM25 pruned search fell back to the full scan: text length")
-    return render(with_respelled(full_scored()), strict=False), warnings
+    ranking = Ranking(docs, q_terms, idf, slots, spaces=spaces, row_cond=row_cond,
+                      without=[doc_key for doc_key, _upd in updated.values()])
+    own = [each for each in own_scores(updated) if each[0] > 0]
+    # BM25Index.search applies ``scores[:limit]``; a non-positive limit keeps
+    # that slice meaning, so every candidate is checked first.
+    want = k = limit if limit > 0 else None
+    while True:
+        scored, more = ranking.first(k)
+        hits = checked(in_order(scored + own)[:k if more else None], want)
+        if not more or len(hits) == want:
+            break
+        k *= 4  # The check dropped documents, so the answer needs later ones.
+    others = checked(named(hits), None) if sure and len(hits) == want else []
+    return WordHits(hits if want is not None else hits[:limit], counts, absent, others, common), warnings
 
 
 # ---------------------------------------------------------------------------

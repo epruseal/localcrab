@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from opencrab.stores import _node_bm25_sqlite as nbm
-from tests.test_node_bm25_prune import _search, _shape, _skewed, _store
+from tests.test_node_bm25_arrays import _search, _shape, _skewed, _store
 
 pytestmark = pytest.mark.skipif(
     sqlite3.sqlite_version_info < (3, 43, 0),
@@ -37,18 +37,6 @@ def test_slow_search_keeps_hits_and_warnings(tmp_path, monkeypatch):
     assert _search(store, rare, ["pa"], limit=10)[1] == []
     assert _search(store, "qzxnotindexed", ["pa"], limit=10)[1] == []
     assert _search(store, common, ["no-such-pack"], limit=10)[1] == []
-
-
-def test_no_latency_warning_on_either_search_path(tmp_path, monkeypatch):
-    from opencrab.stores import _node_bm25_prune as prune
-
-    store = _store(tmp_path)
-    _skewed(store)
-    monkeypatch.setattr(nbm, "LEG_BUDGET_MS", -1.0)
-    for bound in (200, 150, 149):
-        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", bound)
-        _hits, warnings = _search(store, "qxrare", ["pa"], limit=10)
-        assert warnings == []
 
 
 class _Clock:
