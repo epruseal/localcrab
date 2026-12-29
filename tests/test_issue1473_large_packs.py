@@ -104,6 +104,15 @@ def test_a_small_scope_or_one_that_the_cache_cannot_help_keeps_the_exact_knn(wor
     rare = sum((pack, space) == ("big", NAMES[3]) for pack, space, _ in world.rows.values())
     assert 30 < rare <= 100
     takes([], spaces=[NAMES[3]])  # 팩이 커도 맞는 행이 적으면 그 행들의 정확한 KNN이다(#1307).
+    unsure = sum(pack == "big" and space not in NAMES[:-1] for pack, space, _ in world.rows.values())
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", rare + unsure)
+    takes([], spaces=[NAMES[3]])
+    for certain, path in ((rare, []), (rare - 1, ["int8"])):  # 공간을 읽어야 아는 행을 빼고 센다.
+        monkeypatch.setattr(vs, "_SPACE_IDS_MAX", certain)
+        paths.clear()
+        world.check(["big"], [NAMES[3]])
+        assert [p for p in paths if p == "int8"] == path
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 100)
     rows = sum(pack == "big" for pack, *_ in world.rows.values())
     n = rows // 3  # 다시 읽을 행이 3n개다. 경계에서는 정확한 길이다.
     monkeypatch.setattr(world.vec, "_knn_rows_per_read", Fraction(rows, 3 * n))
@@ -167,7 +176,7 @@ def test_a_file_without_the_page_map_needs_more_rows(tmp_path, monkeypatch, worl
 
 
 @both
-@pytest.mark.parametrize("broken", ["_get_ann_cache", "_wanted_rows", "_ann_rerank_candidates", "_ann_refine_exact"])
+@pytest.mark.parametrize("broken", ["_get_ann_cache", "_wanted_rows", "_ann_best_cosines", "_ann_refine_exact"])
 def test_a_failure_gives_the_exact_answer_of_the_packs(world, paths, monkeypatch, broken, caplog):
     world.warm()
     monkeypatch.setattr(world.vec, broken, lambda *a, **k: (_ for _ in ()).throw(ValueError("비밀")))
@@ -256,30 +265,46 @@ def test_revision_rows_do_not_take_the_place_of_other_rows(world, paths):
     assert [round(h["distance"], 5) for h in got[1:]] == pytest.approx(want, abs=2e-5)
 
 
-@pytest.mark.parametrize("groups, noise", [(1, 0.1), (1, 0.6), (4, 0.1), (100, 0.9), (0, 1.0)])
-def test_the_nearest_rows_are_found_in_packs_of_any_shape(tmp_path, monkeypatch, groups, noise):
-    """부호의 거리로 후보를 자르면 한 방향에 몰린 팩과 고르게 흩은 팩에서 가까운 행을 잃는다."""
+@pytest.mark.parametrize("groups, noise, fast", [
+    (1, 0.6, True), (100, 0.9, True), (0, 1.0, True), (1, 0.1, None), (4, 0.1, None), (1, 0.03, None), (1, 0.01, False)])
+def test_the_nearest_rows_are_found_in_packs_of_any_shape(tmp_path, monkeypatch, caplog, groups, noise, fast):
+    """부호의 거리로 후보를 자르면 한 방향에 몰린 팩과 고르게 흩은 팩에서 가까운 행을 잃는다. int8로 갈리지 않을 만큼
+    촘촘한 팩은 정확한 KNN이 답한다."""
     monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 100)
     monkeypatch.setattr(vs, "_KNN_ROWS_PER_READ", 1)
+    caplog.set_level("INFO", logger=vs.logger.name)
     dim, rng = 1024, np.random.default_rng(11)
     centers = rng.standard_normal((groups, dim)) if groups else np.zeros((1, dim))
 
-    def near(n):
-        rows = centers[np.arange(n) % len(centers)] + noise * rng.standard_normal((n, dim))
+    def near(n, share, spread):
+        rows = share * centers[np.arange(n) % len(centers)] + spread * rng.standard_normal((n, dim))
         return (rows / np.linalg.norm(rows, axis=1, keepdims=True)).astype(np.float32)
 
-    rows, asked = near(3000), near(10)
+    rows, asked = near(3000, 1, noise), near(10, 0.75, 1)
     store = vs.SqliteVecStore(str(tmp_path / "v.db"), lambda texts: [asked[int(t)].tolist() for t in texts], dim,
                               ann="binary")
     try:
         store.upsert_precomputed(["글"] * len(rows), [{"pack_id": "big"}] * len(rows),
                                  [str(i) for i in range(len(rows))], rows.tolist())
         store.warm()
-        monkeypatch.setattr(store, "_exact_filtered", None)
         found = 0
         for i, vector in enumerate(asked):
             last = np.sort(1 - rows @ vector)[9] + 1e-6  # 단정밀도의 끝자리로 갈리는 짝은 어느 것이든 맞다.
             found += sum(hit["distance"] <= last for hit in store.query(str(i), 10, {"pack_id": "big"}))
         assert found >= 0.99 * 10 * len(asked)
+        close = caplog.text.count("code=large_packs_unused reason=close")
+        assert caplog.text.count("large_packs_unused") == close <= len(asked)
+        assert fast is None or close == (0 if fast else len(asked))
     finally:
+        store.close()
+
+
+def test_a_store_without_the_cache_does_not_read_the_page_map(tmp_path):
+    """``VECTOR_ANN``을 켜지 않은 설치는 새 길의 경계가 필요 없다."""
+    asked = []
+    for ann in ("", "binary"):
+        store = vs.SqliteVecStore(str(tmp_path / f"v{ann}.db"), list, 32, ann=ann)
+        store._conn.set_trace_callback(asked.append)
+        store._init_db()
+        assert any("auto_vacuum" in sql for sql in asked) == (ann == "binary")
         store.close()

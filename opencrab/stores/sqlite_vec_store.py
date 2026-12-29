@@ -423,6 +423,10 @@ _SPACE_IDS_MAX = 20_000
 _KNN_ROWS_PER_READ = 200
 _KNN_ROWS_PER_READ_OLD_FILE = 1024
 
+# Three standard deviations of the error of an int8 row times a unit query, in int8 steps (#1473).
+# The rounding of one value has a standard deviation of 1/sqrt(12).
+_INT8_ERROR = 0.87
+
 _ANN_SERIALS = itertools.count(1)
 
 # Upper bound on the rows of one metadata block in the scoped candidate walk (#705 A4). It
@@ -770,7 +774,7 @@ class SqliteVecStore(_SqliteConnMixin):
                     # never-migrated DB must keep the original INSERT byte-for-byte.
                     self._has_bit_column = self._detect_bit_column(conn)
                     self._available = True
-            if not self._conn.execute("PRAGMA auto_vacuum").fetchone()[0]:
+            if self._ann == "binary" and not self._conn.execute("PRAGMA auto_vacuum").fetchone()[0]:
                 self._knn_rows_per_read = _KNN_ROWS_PER_READ_OLD_FILE
             if self._ann == "binary" and not self._has_bit_column:
                 logger.warning(
@@ -1960,7 +1964,8 @@ class SqliteVecStore(_SqliteConnMixin):
         similar rows they lose near ones. ``spaces`` says that the filter has a space.
 
         None means that the exact KNN of each pack must answer: not more than ``many`` rows match for
-        certain, this step failed or came out short, or in five-file mode another connection committed.
+        certain, a row that was not read can be as near as the last hit (the rows are too similar for
+        int8 values), this step failed or came out short, or in five-file mode another connection committed.
         """
         import numpy as np
 
@@ -1975,11 +1980,16 @@ class SqliteVecStore(_SqliteConnMixin):
                 return None
             if spaces:
                 rows = np.array(self._judged_rows(cache, rows, predicate))
-            hits = self._ann_refine_exact(qvec, self._ann_rerank_candidates(cache, rows, qvec, n_results))
+            best, pool = self._ann_best_cosines(cache, rows, qvec), _refine_pool(n_results)
+            order = np.argpartition(-best, pool)  # The row at ``pool`` is the best one that is not read.
+            hits = self._ann_refine_exact(qvec, [cache.ids[i] for i in rows[order[:pool]].tolist()])
+            kept = self._post_filter(hits, predicate, n_results)
             if found.state is not None and found.state != self._data_version():
                 reason = "state_changed"
-            elif len(self._post_filter(hits, predicate, n_results)) < n_results:
+            elif len(kept) < n_results:
                 reason = "short"
+            elif 1 - kept[-1]["distance"] < best[order[pool]]:
+                reason = "close"
             else:
                 return hits
         except Exception as exc:
@@ -1987,6 +1997,22 @@ class SqliteVecStore(_SqliteConnMixin):
         logger.info("the rerank of large packs did not answer, exact search serves the query: "
                     "code=large_packs_unused reason=%s", reason)
         return None
+
+    def _ann_best_cosines(self, cache: _AnnCache, rows: Any, qvec: list[float]) -> Any:
+        """The highest cosine that each of ``rows`` can have by its int8 values (#1473). The scale of a
+        row has no effect on its cosine."""
+        import numpy as np
+
+        q = np.asarray(qvec, dtype=np.float32)
+        q = q / (np.linalg.norm(q) or 1.0)
+        best = np.empty(len(rows), dtype=np.float32)
+        for start in range(0, len(rows), _ANN_RERANK_ROWS):
+            sub = cache.q8[cache.slots[rows[start:start + _ANN_RERANK_ROWS]]].astype(np.float32)
+            norm = np.sqrt(np.einsum("ij,ij->i", sub, sub))
+            norm[norm == 0] = np.inf
+            best[start:start + _ANN_RERANK_ROWS] = (sub @ q + _INT8_ERROR) / norm
+            del sub  # else it lives until the next step has made its own rows
+        return best
 
     # ------------------------------------------------------------------
     # Binary 2-stage ANN (docs/vector-backends.md §4.1): in-process cache path
@@ -2995,16 +3021,16 @@ class SqliteVecStore(_SqliteConnMixin):
         """Stage 2 (rerank): int8-dequantized cosine over the coarse
         candidates (RAM, ~5ms) → node ids of the top R = max(3n, n+20)
         refinement pool. It scores ``_ANN_RERANK_ROWS`` rows at a time, so only
-        the scores, not the float rows, grow with the candidates (#740). The
-        scale of a row has no effect on its cosine."""
+        the scores, not the float rows, grow with the candidates (#740)."""
         import numpy as np
 
         q = np.asarray(qvec, dtype=np.float32)
         q_norm = np.linalg.norm(q) or 1.0
         sims = np.empty(len(cand), dtype=np.float32)
         for start in range(0, len(cand), _ANN_RERANK_ROWS):
-            sub = cache.q8[cache.slots[cand[start:start + _ANN_RERANK_ROWS]]].astype(np.float32)
-            denom = np.sqrt(np.einsum("ij,ij->i", sub, sub)) * q_norm
+            slots = cache.slots[cand[start:start + _ANN_RERANK_ROWS]]
+            sub = cache.q8[slots].astype(np.float32) * cache.scale[slots, None]
+            denom = np.linalg.norm(sub, axis=1) * q_norm
             denom[denom == 0] = 1.0
             sims[start:start + _ANN_RERANK_ROWS] = (sub @ q) / denom
             del sub  # else it lives until the next step has made its own rows

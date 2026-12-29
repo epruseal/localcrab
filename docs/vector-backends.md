@@ -219,7 +219,7 @@ ANN을 탈 수 있는 질의가 캐시로 답하지 못하면 exact 경로가 �
 | `code=ann_cache_contended reason=install` | 질의가 기다리는 동안 다른 질의가 캐시를 설치했는데 이 질의의 상태와 맞지 않음 | INFO |
 | `code=ann_cache_failed type=<예외 형>` | 캐시의 신선도 확인, 갱신이나 빌드가 실패함 | WARNING |
 | `code=ann_scope_candidates_failed type=<예외 형>` | 큰 범위의 후보 단계가 실패함(캐시는 남음) | WARNING |
-| `code=large_packs_unused reason=<까닭이나 예외 형>` | 행이 많은 팩의 길이 실패했거나, `short`(후보가 빠져 결과가 모자람)이거나, `state_changed`(다섯 파일 모드에서 그 사이 다른 연결이 커밋함) | INFO |
+| `code=large_packs_unused reason=<까닭이나 예외 형>` | 행이 많은 팩의 길이 실패했거나, `short`(후보가 빠져 결과가 모자람)이거나, `close`(벡터가 서로 너무 비슷해 int8 값으로 가릴 수 없음)이거나, `state_changed`(다섯 파일 모드에서 그 사이 다른 연결이 커밋함) | INFO |
 | `code=ann_result_short` | 정밀 재계산에서 후보가 빠져(거리가 NULL이거나, 다섯 파일 모드에서 그 사이 지워지거나 조건을 벗어남) 결과가 모자라고, 뒤에 맞는 행이 더 있을 수 있음 | INFO |
 
 캐시 실패는 캐시와 증분의 기준을 함께 비우므로 다음 질의가 전체를 읽는다(행 파일이 있으면 되살린다). 그
@@ -250,13 +250,17 @@ pack isolation 특성은 ANN on/off와 무관하게 동일하다.
 여기서는 부호 거리로 후보를 자르지 않는다. 팩 하나의 벡터는 서로 비슷할 수 있고, 그때 부호 거리는 가까운 행을 놓친다. 지어낸 3만 행 팩에서
 행의 1/3을 후보로 남겨도 상위 10의 재현율이 0.60(거의 같은 벡터가 한 방향에 몰린 팩)이나 0.64(축이 치우친 팩에 팩에 없는 주제를
 물음)까지 떨어졌다. `VECTOR_ANN_COARSE_K`는 이 길에 쓰이지 않는다. int8 값은 행마다 1KB라, 6만 행이면 벡터 240MB 대신 메모리의
-60MB를 훑는다. 거리가 똑같거나 int8로 갈리지 않을 만큼 가까운 행끼리는 exact KNN과 차례나 뽑힌 행이 다를 수 있다.
+60MB를 훑는다.
+
+int8 값에는 반올림 오차가 있어, 거의 같은 벡터가 많은 팩(행끼리의 cosine이 0.999쯤)에서는 가까운 행을 놓칠 수 있다. 그래서 읽지 않은 행
+가운데 가장 좋은 점수에 오차(표준편차의 세 배, `_INT8_ERROR`)를 더해도 마지막 결과에 못 미칠 때만 답한다. 아니면 exact KNN이 답하고
+`reason=close`를 남긴다. 이런 쿼리는 두 길의 시간이 모두 든다. 거리가 같은 행끼리는 exact KNN과 차례가 다를 수 있다.
 
 다음이면 팩마다 exact KNN으로 답한다. 표 전체의 KNN으로는 가지 않는다.
 
 - 캐시가 없거나 전체를 다시 지어야 한다. 이 쿼리는 구축을 시작하지도 기다리지도 않는다. 공간 조건이 없으면 마지막 캐시로 먼저 세어,
   행이 적은 팩의 쿼리는 바뀐 행을 읽지도 않는다.
-- 점수 계산이나 읽기가 실패했거나, 결과가 모자라거나, 다섯 파일 모드에서 그 사이 다른 연결이 커밋했다(`code=large_packs_unused`).
+- 점수 계산이나 읽기가 실패했거나, 결과가 모자라거나, 읽지 않은 행이 더 가까울 수 있거나, 다섯 파일 모드에서 그 사이 다른 연결이 커밋했다(`code=large_packs_unused`).
 - 팩과 공간 밖의 조건이 있다. 또 메타데이터를 읽어야 공간을 아는 행을 빼고 세면 위의 두 수에 못 미친다.
 
 **공간으로 좁힌 쿼리(#1307).** 공간은 메타데이터에만 있어, 배열이 없으면 행을 하나씩 읽어야 안다. 그래서 ANN
@@ -594,7 +598,7 @@ opencrab serve
 | `VECTOR_BACKEND` | _(미설정: 저장소 모드를 따름, §2)_ | `sqlite-vec` \| `pgvector` |
 | `VECTOR_DB_FILE` | `vectors.db` | sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위) |
 | `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. DB에 있는 vec0 표와 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(MCP 서버는 저장소가 필요한 첫 도구 호출에서, REST 앱은 기동할 때 실패한다) |
-| `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색과 큰 팩 범위(팩 32개 초과) 검색의 2단계 양자화 가속(§4.1, sqlite-vec 전용) |
+| `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색, 큰 팩 범위(팩 32개 초과) 검색, 행이 많은 팩 검색의 양자화 가속(§4.1, sqlite-vec 전용) |
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수 C(recall 튜닝 노브). 큰 팩 범위 검색의 후보 예산은 `max(C, 4096)`. 코드 상한 없음(캐시 행 수가 상한) |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터 `hnsw.ef_search`(recall/속도 트레이드오프, pgvector 전용). §4.2 재측정으로 값을 150에서 500으로 올렸다(recall@10 게이트 ≥0.95 확보) |
 | `EMBEDDING_BACKEND` | `openai` | OpenAI 호환 서버+GGUF 폴백. 다른 값은 없다 |
