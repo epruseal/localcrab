@@ -281,13 +281,12 @@ class TestExistenceNonDisclosure:
 
     @pytest.mark.parametrize("kwargs", [{}, {"nodes": [NODE]}])
     def test_occupied_malformed_or_empty_requests_get_todays_response(self, stack, kwargs):
-        # A Hangul id fails validate_pack_id_format; an earlier auto-slugged
-        # pack_create can still have registered it. An empty request is the
-        # other check that must not change the answer for an occupied id.
+        # 이미 등록한 옛 이름과 유효한 한글 이름을 모두 확인한다.
+        _foreign_row(stack["sql"], "옛 팩", PACK_STATUS_READY)
         _foreign_row(stack["sql"], "한글팩", PACK_STATUS_READY)
         _foreign_row(stack["sql"], "bob-empty-584", PACK_STATUS_READY)
 
-        for pack_id in ("한글팩", "bob-empty-584"):
+        for pack_id in ("옛 팩", "한글팩", "bob-empty-584"):
             flagged = _ingest(stack, pack_id=pack_id, create_if_missing=True, **kwargs)
             plain = _ingest(stack, pack_id=pack_id, **kwargs)
             assert flagged == plain

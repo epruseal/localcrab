@@ -38,25 +38,29 @@ def test_assemble_pack_v1_from_neo4j_ingest(tmp_path: Path):
     assert manifest["counts"]["nodes"] == 2
 
 
-@pytest.mark.parametrize("pack_id", ["../evil", "/abs/path", "a/b"])
+@pytest.mark.parametrize("pack_id", ["../evil", "/abs/path", "a/b", "봄..날", "봄" * 257])
 def test_assemble_pack_v1_rejects_invalid_pack_id(tmp_path: Path, pack_id: str):
     source = tmp_path / "stage"
     source.mkdir()
     out = tmp_path / "pack.zip"
 
-    with pytest.raises(ValueError, match="invalid pack_id"):
+    with pytest.raises(ValueError, match="pack_id") as caught:
         assemble_pack_v1(source, out, pack_id=pack_id, title="Pack Test")
+    assert pack_id not in str(caught.value)
 
 
-def test_assemble_pack_v1_accepts_valid_pack_id(tmp_path: Path):
+@pytest.mark.parametrize("pack_id", ["my-pack_v1", "봄" * 256])
+def test_assemble_pack_v1_accepts_valid_pack_id(tmp_path: Path, pack_id: str):
     source = tmp_path / "stage"
     source.mkdir()
     out = tmp_path / "pack.zip"
 
-    status = assemble_pack_v1(source, out, pack_id="my-pack_v1", title="Pack Test")
+    status = assemble_pack_v1(source, out, pack_id=pack_id, title="Pack Test")
 
     assert status["status"] == "ok"
-    assert status["pack_id"] == "my-pack_v1"
+    assert status["pack_id"] == pack_id
+    with zipfile.ZipFile(out) as archive:
+        assert json.loads(archive.read("manifest.json"))["pack_id"] == pack_id
 
 
 # --- _quality_report: metrics must reflect real pack state, not hardcoded 1.0 ---

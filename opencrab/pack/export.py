@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -496,17 +497,37 @@ def _delay_stop():
             delayed = False
 
 
-def _first_stop(exc):
-    """Return the stop that a later cleanup error replaced, or ``exc``."""
+def _first_stop(exc, outer):
+    """Return the stop that a later cleanup error replaced, or ``exc``. The caller handles ``outer`` already."""
     stop = exc
-    while stop is not None and not isinstance(stop, (KeyboardInterrupt, SystemExit)):
+    while stop is not None and stop is not outer:
+        if isinstance(stop, (KeyboardInterrupt, SystemExit)):
+            return stop
         stop = stop.__context__
-    return stop or exc
+    return exc
+
+
+def _publish(pending, output):
+    """Give the finished file its name. Never replace the file of another writer."""
+    try:
+        os.link(pending, output)
+    except OSError:
+        # exFAT and some network folders have no hard links. Reserve the name, then replace only that empty file.
+        try:
+            fd = os.open(output, os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            raise AdminError("output_exists") from None
+        try:
+            os.close(fd)
+            os.replace(pending, output)
+        except OSError:
+            output.unlink()
+            raise
 
 
 def export_pack(cfg, pack: str, output: Path) -> dict:
-    """Read one snapshot. Remove only the file that this run creates on failure."""
-    run, start = uuid.uuid4().hex, time.monotonic()
+    """Read one snapshot into a temporary file, then give the finished file its name."""
+    run, start, outer = uuid.uuid4().hex, time.monotonic(), sys.exception()
 
     def event(phase, rows=0):
         with suppress(Exception):
@@ -515,38 +536,37 @@ def export_pack(cfg, pack: str, output: Path) -> dict:
                 "elapsed": round(time.monotonic() - start, 3), "rows": rows}))
 
     event("started")
-    created = None
+    pending = None
     try:
         with ExitStack() as stack, ExitStack() as files:
             snapshot = stack.enter_context(_snapshot(cfg, pack))
             event("snapshot")
+            with suppress(FileNotFoundError):
+                output.lstat()
+                raise AdminError("output_exists")
             with _delay_stop():  # A stop between these lines would lose the new file.
-                try:
-                    fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-                except FileExistsError:
-                    raise AdminError("output_exists") from None
-                created = ()  # O_EXCL made this file. Its stat is not known yet.
+                # An absolute path can name another folder than ``output`` does, for example after "link/..".
+                name = os.path.join(output.parent, f".opencrab-{run}.tmp")
+                fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                pending = name
                 file = files.enter_context(os.fdopen(fd, "w+b"))
-                created = os.fstat(fd)
             with zipfile.ZipFile(file, "w", allowZip64=True) as archive:
                 result = _archive(archive, cfg, pack, snapshot, event)
             stack.close()
             result["bytes"] = file.tell()
             file.seek(0)
             result["sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
+        with _delay_stop():
+            _publish(pending, output)
         event("completed")
         return result
     except BaseException as error:
-        exc = _first_stop(error)  # ZipFile raises ValueError if a member is still open.
+        exc = _first_stop(error, outer)  # ZipFile raises ValueError if a member is still open.
         event("failed" if isinstance(exc, Exception) else "cancelled")
-        if created is not None:
-            try:
-                if not created or os.path.samestat(created, output.lstat()):
-                    output.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup:
-                raise AdminError("io_error", error_detail(cleanup)) from None
         if isinstance(exc, AdminError) or not isinstance(exc, Exception):
             raise exc
         raise AdminError(error_name(exc), error_detail(exc)) from None
+    finally:
+        if pending:
+            with suppress(OSError):  # The name is private. A leftover changes no result.
+                os.unlink(pending)

@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 VISIBILITIES = ("private", "public-read", "public-fork")
 
-PACK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+PACK_ID_RE = re.compile(r"^[A-Za-z0-9가-힣][A-Za-z0-9가-힣._-]*$")
 
 # Registry lifecycle states (#170). ``ready`` is the
 # absorbing state: nothing transitions out of it, and nothing transitions
@@ -86,15 +86,17 @@ PACK_ID_BUDGET = PACK_ID_COLUMN_LIMIT - _PACK_ID_COLLISION_SUFFIX_LEN - _ANCHOR_
 def validate_pack_id_format(
     pack_id: str, *, max_len: int, over_length_noun: str = "limit"
 ) -> str | None:
-    """explicit pack_id 형식/길이 판정 (#180). None=유효, str=거부 사유.
+    """새 팩의 pack_id 형식/길이 판정 (#180). None=유효, str=거부 사유.
 
     호출자는 반드시 이 함수를 어떤 레지스트리 조회(get_pack/begin_pack_creation)
     보다도 먼저 호출한다 -- 형식 판정이 순수 문자열 연산이라 존재 여부를 조회하지
     않고 끝나므로, 거부 응답이 "이 pack_id 를 이미 누가 쓰고 있는지" 를 드러내지
-    않는다. 문자 집합은 ``opencrab.pack.assembler.assemble_pack_v1`` 이 쓰는
-    것과 동일한 객체(``PACK_ID_RE``)이며 첫 글자 alnum 필수 + '.', '_', '-' 만
-    허용한다 -- '/' 를 비롯한 모든 경로 세그먼트 위험 문자를 원천 배제한다(#149의
-    REST pack_id 경로변수 후속).
+    않는다. 문자 집합(``PACK_ID_RE``)은 영문자, 숫자, 완성형 한글 음절과 '.', '_',
+    '-' 이고 첫 글자는 문장 부호가 아니다 -- '/' 를 비롯한 모든 경로 세그먼트 위험
+    문자를 원천 배제한다(#149의 REST pack_id 경로변수 후속). 조합형(NFD) 한글은 바꾸지
+    않고 거부한다. 바꾸면 요청과 다른 팩이 된다(#1442).
+
+    거부 사유에 받은 pack_id 를 싣지 않는다.
 
     ``over_length_noun`` 은 길이 초과 메시지의 마지막 단어만 바꾼다 -- 호출자별로
     이미 고정된 문구(예: fork.py 의 "...character budget")를 보존하기 위함이며,
@@ -102,8 +104,9 @@ def validate_pack_id_format(
     """
     if not PACK_ID_RE.fullmatch(pack_id) or ".." in pack_id:
         return (
-            f"invalid pack_id: {pack_id!r} (expected ASCII letters, digits, "
-            "'.', '_', '-' only, starting with a letter or digit)"
+            f"invalid pack_id of {len(pack_id)} characters (expected ASCII letters, digits, "
+            "composed (NFC) Hangul syllables, '.', '_', '-' only, starting with a letter, "
+            "digit or syllable, without '..')"
         )
     if len(pack_id) > max_len:
         return f"pack_id exceeds the {max_len}-character {over_length_noun}"

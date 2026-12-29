@@ -9,6 +9,18 @@ The ZIP must be useful in two places:
 - Hosted ingestion: OpenCrab SaaS can read the normalized graph and evidence
   index without depending on private LocalCrab internals.
 
+## 팩 id
+
+첫 글자는 ASCII 영문자와 숫자, 완성형 한글 음절(U+AC00부터 U+D7A3까지) 가운데 하나다.
+둘째 글자부터는 `.`, `_`, `-`도 쓴다. `..`은 쓸 수 없다.
+`pack_create`, 새 이름을 준 `pack_fork`, `pack_ingest`의 `create_if_missing`, 조립과 불러오기가 이 규칙을 쓴다.
+만들기, 복제와 `create_if_missing`은 239자까지, 조립과 불러오기는 256자까지 받는다.
+`pack_create`가 제목에서 만든 id가 이보다 길면 239자에서 자른다.
+
+조합형(NFD) 한글은 자동으로 바꾸지 않고 거부한다. 완성형(NFC)으로 바꾼 이름은 다른 팩 id다.
+규칙보다 먼저 만든 팩은 원래 id로 읽고, 내보내고, 지울 수 있다.
+이름을 주지 않은 `pack_fork`는 그런 id에 `-fork`를 붙인다. 규칙에 맞지 않는 이름의 팩을 불러올 때는 `--pack-id`로 새 이름을 준다.
+
 ## LocalCrab에서 적재한 팩 내보내기
 
 `opencrab packs export garden -o garden.zip`은 판본이 없는 팩을 한 시점에서 읽는다.
@@ -22,9 +34,17 @@ The ZIP must be useful in two places:
 SQLite가 롤백 저널을 쓰면 내보내는 동안 다른 쓰기가 기다린다.
 팩 색인을 쓰면 읽는 시간은 대체로 팩 크기를 따른다. 색인이 없으면 표 전체를 훑는다.
 복합 키를 쓰는 옛 그래프(`legacy_graph_layout`)는 먼저 [이관 문서](./migrations.md) 2절대로 옮긴다. 단일 파일은 5절을 따른다.
-SIGINT나 SIGTERM으로 중단하면 만들던 파일을 지우고 표준 출력에 JSON을 쓰지 않는다.
-SIGKILL이나 정리하는 동안 온 신호로 끝나면 만들던 파일이 남을 수 있다.
-ZIP을 다 쓴 뒤 결과를 출력하기 전에 중단하면 완성한 파일이 남을 수 있다.
+
+출력 폴더에 `.opencrab-<임의의 글자>.tmp`를 소유자만 읽고 쓸 수 있게 만들어 쓴다.
+ZIP을 닫고 해시를 낸 뒤에 최종 이름을 붙이므로, 쓰는 동안에는 최종 이름의 파일이 없다.
+최종 이름의 파일이 이미 있거나 쓰는 동안 생기면 그 파일을 두고 `output_exists`로 끝낸다.
+최종 이름은 하드 링크로 붙인다. 하드 링크가 없는 폴더(exFAT 등)에서는 빈 파일로 이름을 잡고 곧바로 임시 파일로 바꾼다.
+이 두 단계 사이에 강제로 끝나면 빈 파일이 남는다. 그 사이에 다른 프로그램이 같은 이름으로 파일을 옮겨 놓으면 덮을 수 있다.
+SIGINT나 SIGTERM으로 중단하면 임시 파일을 지우고 표준 출력에 JSON을 쓰지 않는다.
+최종 이름을 붙인 뒤 결과를 출력하기 전에 중단하면 완성한 파일이 남는다.
+SIGKILL이나 정리하는 동안 온 신호로 끝나면 임시 파일이 남을 수 있다.
+신호는 주 스레드만 멈춘다. 작업 스레드의 내보내기는 프로세스가 끝나면 임시 파일을 남기고, 프로세스가 그 스레드를 기다리면 끝까지 쓰고 완성한 파일을 남긴다.
+쓰는 내보내기가 없으면 남은 임시 파일을 지워도 된다.
 
 ```json
 {"id":"seed","text":"","metadata":{"pack_id":"garden","user_id":null},"complete":true,"text_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
@@ -89,13 +109,15 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
   원문의 `complete`가 `null`이거나 `false`이면 `unknown`으로 저장한다.
 - 확인한 행과 id 매핑을 임시 SQLite 파일 하나에 둔다. `TMPDIR`이 없으면 데이터 폴더를 쓴다.
   소유자만 읽고 쓸 수 있게 만들고 열자마자 이름을 지운다. 열린 파일을 지울 수 없으면 닫은 뒤 지운다.
-  `--pack-id`는 팩 이름과 앵커 참조를 바꾼다. `--new-ids`는 팩 복제 규칙으로 id와 참조를 바꾼다.
+  `--pack-id`는 팩 이름과 앵커 참조를 바꾼다. 앵커 노드가 없는 팩의 앵커 참조도 바꾼다.
+  `--new-ids`는 팩 복제 규칙으로 id와 참조를 바꾼다.
   임의의 중첩 속성이나 본문을 찾아 바꾸지 않는다. 그래프 노드가 있는 id만 변경 전후 모두 256자 이내여야 한다.
   노드가 없는 원문의 id는 길이를 막지 않는다. `--pack-id`를 주면 원본 팩의 이름은 형식을 보지 않는다.
   옛 별칭 `pack`과 속성에 남은 신원 필드(`node_type`, `from_type` 등)는 팩 복제와 같이 뺀다.
 - `--apply`는 확인을 다시 한다. 비공개 팩을 `creating`으로 예약한다.
   원문, 노드, 엣지 순으로 쓴다. 원문과 노드가 같은 id를 쓰면 원문만 임베딩한다.
-  적재기와 같이 빈 원문도 임베딩한다. 노드의 검색 글에는 id와 유형이 들어간다.
+  적재기와 같이 빈 원문도 임베딩한다. 노드의 검색 글에는 id와 유형, 받는 쪽 소유자의 id가 들어간다.
+  그래서 같은 임베딩 모델을 써도 노드의 의미 검색 점수와 순위는 원본과 다를 수 있다.
   행 수와 지문, 소유자, 벡터에 저장한 글과 사용자 정보를 대조한 뒤 `ready`로 바꾼다.
   PostgreSQL은 등록부에 적재 시각이 남아 있으면 내용 표가 모두 없어도 새 설치로 보지 않는다.
   이때 확인과 적용은 모두 표를 만들기 전에 `store_table_missing`으로 거부한다.
@@ -113,13 +135,13 @@ ZIP은 DEFLATE와 ZIP64를 쓴다. JSONL 한 줄은 LF를 포함해 16 MiB까지
 | `snapshot_unavailable` | 읽기 시점을 고정할 수 없거나 고정 중에 등록부가 바뀌었다. |
 | `unsupported_format` | Pack v1과 transfer 1이 필요하다. 필수 기능은 sources만 지원한다. |
 | `invalid_archive`, `archive_limit` | 파일이 손상됐거나 행 규칙 또는 한도를 어겼다. |
-| `invalid_pack_id`, `pack_taken` | 유효한 새 이름을 `--pack-id`로 준다. 지우는 중이거나 판본 적재 기록이 남은 이름도 쓸 수 없다. |
+| `invalid_pack_id`, `pack_taken` | 유효한 새 이름을 `--pack-id`로 준다. `invalid_pack_id`의 `detail`에 규칙이 있다. 지우는 중이거나 판본 적재 기록이 남은 이름도 쓸 수 없다. |
 | `unsupported_nul` | PostgreSQL은 U+0000을 저장하지 못한다. 해당 행 수를 센다. 제목과 설명은 합쳐서 한 행이다. |
 | `title_too_long` | PostgreSQL의 제목은 512자까지다. 원본 팩의 제목을 `packs set-title`로 줄이고 다시 내보낸다. |
 | `store_table_missing` | 내용이 있는 저장소에 표나 벡터 파일이 없다. 벡터 표의 이름 설정을 확인하거나 백업에서 되돌린다. |
 | `invalid_id`, `duplicate_id` | 예약된 id이거나 길이 또는 유일성 규칙에 맞지 않는다. |
 | `invalid_endpoint`, `invalid_anchor`, `ambiguous_id` | 끝점이나 앵커가 맞지 않거나, 원본이나 새 팩의 이름이 콘텐츠 id와 같다. |
-| `id_conflict` | 노드, 문서, 원문 또는 벡터가 있는 id다. `--new-ids`를 쓴다. |
+| `id_conflict` | 노드, 문서, 원문 또는 벡터가 있는 id다. `--new-ids`를 쓴다. 다른 팩이 새 앵커의 id를 쓰고 있으면 다른 `--pack-id`를 준다. |
 | `grammar_mismatch` | 공간이 `null`인 노드 등 받는 쪽의 문법과 설치한 스키마에 맞지 않는 행을 유형과 사유별로 센다. |
 | `reservation_lost` | 예약이나 쓸 자리가 바뀌었다. |
 | `embedding_failed` | 잠금 밖에서 두 번 더 시도해도 실패했다. `detail`에는 예외 형이나 운영체제 오류 이름만 쓴다. |

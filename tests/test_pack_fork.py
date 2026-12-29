@@ -2365,7 +2365,7 @@ class TestSlugLengthBoundaries:
 
 class TestExplicitNewPackIdFormatRejection:
     """명시적 ``new_pack_id`` 는 길이뿐 아니라 형식(문자 집합)도 검증된다
-    (#180). 이전에는 길이만 걸렸고 ``/``, 공백, 비ASCII 같은 형식 위반은
+    (#180). 이전에는 길이만 걸렸고 ``/``, 공백 같은 형식 위반은
     그대로 통과해 등록부/그래프 앵커에 도달했다."""
 
     def test_malformed_new_pack_id_is_rejected(self, stack):

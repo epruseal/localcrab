@@ -61,8 +61,12 @@ def _manifest(archive, pack):
           and all(name == "sources" for name in t["requires"]),
           "unsupported_format")
     src = m["pack_id"]
-    check(isinstance(src, str) and src.strip() and not ownership.validate_pack_id_format(
-        src if pack is None else pack, max_len=ownership.PACK_ID_COLUMN_LIMIT), "invalid_pack_id")
+    if not (isinstance(src, str) and src.strip()):
+        raise AdminError("invalid_pack_id", "the archive has no pack_id")
+    if reason := ownership.validate_pack_id_format(
+        src if pack is None else pack, max_len=ownership.PACK_ID_COLUMN_LIMIT
+    ):
+        raise AdminError("invalid_pack_id", f"{reason}; set another name with --pack-id")
     check(isinstance(m["title"], str) and isinstance(t["files"], dict))
     for field in (t["title"], m["description"]):
         check(field is None or isinstance(field, str))
@@ -133,13 +137,13 @@ def _read(db, file, pack):
 
 
 class Mapping:
-    """Look up only references present in the current row. ``extra`` is one more known id."""
+    """Look up only references present in the current row."""
 
-    def __init__(self, db, predicate="1", extra=None):
-        self.db, self.predicate, self.extra = db, predicate, extra
+    def __init__(self, db, predicate="1"):
+        self.db, self.predicate = db, predicate
 
     def __contains__(self, key):
-        return key == self.extra or self[key] is not None
+        return self[key] is not None
 
     def __getitem__(self, key):
         row = self.db.execute(f"SELECT new FROM ids WHERE old=? AND {self.predicate}", (key,))
@@ -162,6 +166,9 @@ def _names(db, src, dst, fresh):
         db.execute("INSERT INTO ids VALUES(?,?,?,?,?,?,?)",
                    (old, None, kind is not None, source, root, kind and kind != "TextUnit",
                     remap.own_text_root(old, dst)))
+    if src != dst:
+        # A property can name the anchor that the archive lacks. This row is neither a node nor a source.
+        db.execute("INSERT OR IGNORE INTO ids(old,node,source) VALUES(?,0,0)", (anchor,))
     for old, root, node in db.execute("SELECT old, root, node FROM ids"):
         new = old
         if old == anchor:

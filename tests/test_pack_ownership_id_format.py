@@ -11,12 +11,13 @@ design v2 §3).
 
 from __future__ import annotations
 
+import unicodedata
+
 import pytest
 
 from opencrab.pack.ownership import (
     PACK_ID_BUDGET,
     PACK_ID_COLUMN_LIMIT,
-    PACK_ID_RE,
     validate_pack_id_format,
 )
 
@@ -32,6 +33,10 @@ def test_column_limit_and_budget_match_fork_derivation():
     "pack_id",
     [
         "coffee",
+        "카페",
+        "가A.힣_9-한",
+        "a한",
+        "봄" * PACK_ID_BUDGET,
         "coffee-shop",
         "coffee_shop",
         "coffee.v2",
@@ -50,7 +55,13 @@ def test_valid_pack_id_accepted(pack_id):
         "coffee/shop",
         "coffee shop",
         "coffee\tshop",
-        "카페",
+        "카페\n",
+        "카\x00페",
+        "ㄱ",
+        "가ㄱ",
+        unicodedata.normalize("NFD", "카페"),
+        "漢",
+        "가\ud7a4",
         ".coffee",
         "-coffee",
         "coffee..shop",
@@ -61,7 +72,8 @@ def test_valid_pack_id_accepted(pack_id):
 def test_malformed_pack_id_rejected(pack_id):
     reason = validate_pack_id_format(pack_id, max_len=PACK_ID_BUDGET)
     assert reason is not None
-    assert "invalid pack_id" in reason
+    assert "invalid pack_id" in reason and "NFC" in reason
+    assert not pack_id.strip(".-") or pack_id not in reason
 
 
 def test_length_at_exactly_max_len_is_accepted():
@@ -88,11 +100,3 @@ def test_over_length_noun_can_be_overridden():
     reason = validate_pack_id_format(pack_id, max_len=PACK_ID_BUDGET, over_length_noun="budget")
     assert "budget" in reason
     assert "limit" not in reason
-
-
-def test_pack_id_re_object_is_shared_with_assembler():
-    """assembler.py 는 이 정규식 객체를 재수출해 재사용한다(#180 design §2) --
-    로컬 재정의가 아니라 같은 객체인지까지 확인한다."""
-    from opencrab.pack.assembler import _PACK_ID_RE
-
-    assert _PACK_ID_RE is PACK_ID_RE

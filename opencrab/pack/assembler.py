@@ -13,7 +13,7 @@ from typing import Any
 from opencrab.common.hashing import file_sha256
 from opencrab.grammar.manifest import GRAMMAR_VERSION
 from opencrab.pack.jsonl_io import iter_jsonl, jsonl_exists
-from opencrab.pack.ownership import PACK_ID_RE as _PACK_ID_RE
+from opencrab.pack.ownership import PACK_ID_COLUMN_LIMIT, validate_pack_id_format
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -277,8 +277,8 @@ def assemble_pack_v1(
     값은 `"opencrab-cloud-pack-v1"`, 입력은 nodes/edges/chunks.jsonl 3파일 평면
     디렉터리다. 교차 참조 0건 — 통합하지 마라.
     """
-    if not _PACK_ID_RE.fullmatch(pack_id) or ".." in pack_id:
-        raise ValueError(f"invalid pack_id: {pack_id!r}")
+    if reason := validate_pack_id_format(pack_id, max_len=PACK_ID_COLUMN_LIMIT):
+        raise ValueError(reason)
     source = Path(source_dir).expanduser().resolve()
     if not source.exists():
         raise FileNotFoundError(source)
@@ -287,8 +287,7 @@ def assemble_pack_v1(
     title = title or pack_id
 
     with tempfile.TemporaryDirectory(prefix="opencrab-pack-v1-") as tmp_name:
-        root = Path(tmp_name) / pack_id
-        root.mkdir(parents=True)
+        root = Path(tmp_name)
 
         _stage_optional_dirs(source, root)
         nodes, edges, evidence, ingest_src, ingest_rows = _load_graph_data(source)
