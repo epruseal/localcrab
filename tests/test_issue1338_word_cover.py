@@ -1,4 +1,4 @@
-"""#1338: 질문의 낱말이 글에 덜 담겼을수록 유사도의 몫을 크게 한다.
+"""#1338, #1432: 질문의 낱말이 글에 덜 담겼을수록 유사도의 몫을 크게 한다.
 
 저장소는 진짜이고 임베딩은 글마다 유사도를 정한 가짜다. 자료는 지어낸 것이다.
 """
@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from opencrab.ontology import query as query_module
+from opencrab.ontology import reranker
 from opencrab.ontology.reranker import Reranker, _cross_scores, mix_similarity
 from tests.test_issue1258_similarity import _Env
 
@@ -95,6 +96,46 @@ def test_an_identifier_that_left_the_space_cannot_change_the_weight(tmp_path, mo
         env.vec.close()
 
 
+def test_a_found_identifier_and_a_failed_vector_search_do_not_use_the_cover(tmp_path, monkeypatch):
+    """#1432: 몫의 상한을 바꿔도 이 두 질의의 답과 점수는 그대로다."""
+    env = _Env(tmp_path)
+    try:
+        for node, (text, cosine, _) in TEXTS.items():
+            env.add(node, text, cosine, doc="both")
+        env.add("code", "ZX90R 안내", 0.1, doc="both")
+
+        def ask(question: str) -> list[Any]:
+            env.embed.cosine[question] = 1.0
+            answers = []
+            for share in (2, 6):
+                monkeypatch.setattr(reranker, "_NO_WORDS", share)
+                found = env.hybrid.query(question, pack_ids=["a"], limit=4)
+                answers.append(([(r.node_id, r.score) for r in found.results], found.warnings))
+            return answers
+
+        old, new = ask(f"{SPOKEN} ZX90R")
+        assert old == new and "code" in dict(new[0])
+        old, new = ask(SPOKEN)
+        assert old != new, "대조군이다"
+        env.embed.broken = True
+        old, new = ask(f"{SPOKEN} 요금")
+        assert old == new and new[0] and new[1]
+    finally:
+        env.close()
+        env.vec.close()
+
+
+def test_the_example_of_the_issue_1432():
+    question = "겨울에 물 나오는 데가 얼어 터지면 누가 돈 내?"
+    rows = {"right": ("동파로 수도관이 파손된 경우의 수리비는 임대인이 부담한다.", 0.71), "words0": ("누가 돈 내고 겨울에 바다를 가나", 0.43),
+            "words1": ("물 나오는 데가 막히면 거름망을 씻는다", 0.48), "words2": ("겨울에 물 마시는 습관을 들이는 법", 0.44)}
+    legs = {"vector": ("right", "words1"), "bm25": ("words0", "words1", "words2"), "keyword": ("words1", "words0")}
+    found = Reranker().rerank(question, [[{"node_id": n, "text": rows[n][0], "source": source} for n in nodes] for source, nodes in legs.items()],
+                              top_k=None, counts=(1000, {}))
+    mixed = mix_similarity(found, {node: cosine for node, (_, cosine) in rows.items()}, found.cover)
+    assert [(i["node_id"], i["rerank_score"]) for i in mixed] == [("right", 0.6135), ("words1", 0.579), ("words0", 0.5091), ("words2", 0.4477)]
+
+
 def test_a_question_without_a_word_follows_the_similarity(ask):
     assert [node for node, _ in ask("?!")] == ["parking", "locker", "umbrella"]
 
@@ -128,7 +169,7 @@ def test_a_high_median_also_helps_a_text_without_a_vector():
     similarity = {"word": 0.8, "near": 1.0}
     scores = [next(i["rerank_score"] for i in mix_similarity(ITEMS, similarity, cover) if i["node_id"] == "bare")
               for cover in (1.0, 0.0)]
-    assert scores == [0.75, 0.825]
+    assert scores == [0.75, 0.8625]
 
 
 def test_a_rare_word_counts_more_for_the_cover():
@@ -155,8 +196,8 @@ ITEMS = [{"node_id": n, "rerank_score": s} for n, s in (("word", 1.0), ("bare", 
 
 @pytest.mark.parametrize(("cover", "want"), [
     (1.0, [("word", 0.65), ("bare", 0.55), ("near", 0.55)]),        # 몫 1
-    (0.5, [("near", 0.6), ("word", 0.5333), ("bare", 0.5333)]),     # 몫 2
-    (0.0, [("near", 0.625), ("bare", 0.525), ("word", 0.475)]),     # 몫 3
+    (0.5, [("near", 0.64), ("bare", 0.52), ("word", 0.44)]),        # 몫 4
+    (0.0, [("near", 0.6625), ("bare", 0.5125), ("word", 0.3875)]),  # 몫 7
 ])
 def test_the_fewer_words_the_more_the_similarity_weighs(cover, want):
     similarity = {"word": 0.3, "near": 0.7}

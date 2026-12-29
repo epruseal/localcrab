@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import sqlite3
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
-from opencrab.ontology.article_refs import index_words
+from opencrab.ontology import article_refs
+from opencrab.ontology import query as query_module
+from opencrab.ontology.article_refs import has_own_word, index_words
 from opencrab.ontology.text_cues import Word, query_terms, question_words
 from opencrab.stores import _source_fts_rank as rank
 from tests import test_issue1322_sure_names as sure_tests
@@ -143,6 +146,42 @@ def test_the_article_comes_before_the_ones_that_cite_it(ask, where):
         ids, warned = told(question)
         assert "law38" in ids and [i for i in ids if i.startswith("cite")] and not warned, question
         assert where == "source" or "제38조제1항" not in question or ids[0] == "law38", question
+
+
+@pytest.mark.parametrize(("question", "text", "own"), [
+    ("제38조제1항은 무엇을 정하나", "제38조(보고) ① 관리자는", True), ("제38조", "제40조 제38조제1항에 따른", False),
+    ("제38조", "온실법제38조 위반", False), ("제38조", "제138조(점검)", False), ("제38조", "제38조의2(특례)", False), ("제38조의2제1항", "제38조의2(특례)", True),
+    ("별표 13의 기준", "[별표 13] 점검", True), ("별표13", "「별표13」", True), ("별표 1", "[별표 13] 점검", False),
+    ("제38조", "제 38 조 (보고)", True), ("제38조", "제38 조", True), ("제38조의2", "제 38 조의 2 (특례)", True),
+    ("제38조", "제 138 조", False), ("제38조", "제 38 조제1항", False), ("제38조", "제 38 조 의2 (특례)", False), ("제38조", "제38조 의무", True),
+    ("제38조", "제38조 의 2가지 요건", True), ("제38조", "제38조 의 12개 요건", True), ("제38조", "제38조 의 12", False), ("별표 13", "별표 13 의 3가지 기준", True),
+    ("별표 13", "별표 13 의 3", False),
+    ("별표 13", "[별표  13] 점검", True), ("별표 13", "별표\t13", True), ("별표 13", "별표  130", False),
+    ("제3조와 제38조", "제38조(보고)", True), ("온실의 점검", "제38조(보고)", False), ("", "", False),
+])
+def test_a_text_with_the_number_as_its_own_word(question, text, own):
+    assert has_own_word(question, ["다른 글", text]) is own
+    assert has_own_word(question, []) is False
+
+
+def test_a_found_article_keeps_the_weight_of_the_similarity_at_one(make, monkeypatch):  # noqa: F811
+    """#1432: 유사도로는 제38조와 제138조를 가르지 못한다. 몫을 키우면 그 조문을 인용한 조문이 앞에 온다."""
+    def near(text: str) -> float:
+        return 1.0 if text.endswith("정하나") else 0.72 if "에 따른" in text else 0.7
+
+    monkeypatch.setattr(sure_tests, "_embed", lambda texts: [[c := near(t), (1 - c * c) ** 0.5] for t in texts])
+    hq = make({**LAW, **CITES})
+
+    def first_and_cover(question: str) -> tuple[str | None, float]:
+        with patch.object(query_module, "mix_similarity", wraps=query_module.mix_similarity) as mix:
+            return _ask(hq, question).results[0].node_id, mix.call_args.args[2]
+
+    asked = "제38조는 무엇을 정하나"
+    assert first_and_cover(asked) == ("law38", 1.0)
+    assert first_and_cover("제999조는 무엇을 정하나")[1] < 1, "그 번호의 글이 없으면 다른 질문과 같다"
+    monkeypatch.setattr(article_refs, "has_own_word", lambda *_: False)
+    first, cover = first_and_cover(asked)
+    assert first != "law38" and cover < 1
 
 
 def test_the_source_search_scores_the_article_above_the_ones_that_cite_it(make):  # noqa: F811

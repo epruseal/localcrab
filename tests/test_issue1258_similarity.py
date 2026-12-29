@@ -191,7 +191,7 @@ def _ask_and_weight(env: _Env, **kw: Any) -> tuple[Any, float]:
         outcome = env.ask(**kw)
     cover = mix.call_args.args[2]
     assert 0 < cover < 1, "질문의 낱말 일부만 글에 있다"
-    return outcome, 1 + 2 * (1 - cover)
+    return outcome, 1 + 6 * (1 - cover)
 
 
 def _mean(rank: float, cosine: float, weight: float) -> Any:
