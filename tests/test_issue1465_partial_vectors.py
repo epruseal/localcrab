@@ -1,4 +1,4 @@
-"""묶음의 일부만 쓸 수 없는 벡터일 때 나머지 글을 받은 벡터로 저장한다(#1465).
+"""묶음의 일부만 쓸 수 없는 벡터일 때 나머지 글을 받은 벡터로 저장한다(#1465, #1476).
 
 세 저장 방식의 실제 저장소를 쓰고 임베딩의 답만 지어낸다. 저장된 벡터는 글마다 대조한다.
 """
@@ -7,14 +7,22 @@ from __future__ import annotations
 
 import logging
 
+import httpx
 import pytest
 
+from opencrab.auth import principal_scope
 from opencrab.observability.error_origin import receipt_text
+from opencrab.pack import load as pack_load
 from opencrab.pack import repair
 from opencrab.pack.ownership import create_pack
 from opencrab.stores import _prepared_embeddings as embeddings
+from opencrab.stores._embedding_utils import l2_normalize
 from opencrab.stores._vector_base import InvalidEmbeddingError, embed_and_validate
+from opencrab.stores.openai_embedding import OpenAIEmbeddingFunction
+from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
+from tests._version_env import PACK
 from tests.test_issue1166_item_shapes import dep  # noqa: F401
+from tests.test_issue1439_partial_answers import _no_model
 from tests.test_prepared_load import SECOND, _chunk, _Loads, _node
 
 EACH_LOADER = pytest.mark.parametrize("incremental", [True, False])
@@ -241,3 +249,39 @@ def test_an_answer_of_the_wrong_shape_gives_no_vector(vectors):
     with pytest.raises(RuntimeError) as info:
         embed_and_validate(lambda _: vectors, 1, ["가", "나"])
     assert not hasattr(info.value, "partial")
+
+
+# ───────────────────── 서버의 답부터 저장까지(#1476) ─────────────────────
+
+
+@EACH_LOADER
+@pytest.mark.parametrize("bad", ["null", "empty", "short", "null_items", "zero"])
+def test_a_malformed_vector_fails_its_own_chunk_and_the_next_batch_is_sent(dep, monkeypatch, incremental, bad):  # noqa: F811
+    """답은 역순이고 같은 글이 두 번 있다. 다음 묶음도 같은 서버에 간다."""
+    loads, sent, dim = _Loads(dep), [], dep.vec._dim
+    value = {"null": None, "empty": [], "short": [9.0], "null_items": [None] * dim, "zero": [0.0] * dim}[bad]
+    texts = list("가나다가라마")
+
+    def unit(text):
+        return l2_normalize([1.0, float("가다라마".index(text))] + [0.0] * (dim - 2))
+
+    def post(url, *, json, **_kw):
+        group = json["input"]
+        sent.append("".join(group))
+        data = [{"index": i, "embedding": value if text == "나" else unit(text)} for i, text in enumerate(group)]
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"data": data[::-1]})
+
+    monkeypatch.setattr(httpx, "post", post)
+    dep.vec._ef = chain = ResilientEmbeddingFunction(OpenAIEmbeddingFunction("http://embed", "toy", dim), _no_model)
+    path = loads.file(_rows(texts))
+    with principal_scope(dep.principal):
+        if incremental:
+            counts = pack_load.load_chunks_incremental(PACK, path, dep.vec, dep.docs, {}, 4, sql=dep.sql)
+        else:
+            counts = pack_load.load_chunks(PACK, path, dep.vec, dep.docs, 4, sql=dep.sql)
+    assert counts[:5] == _counts(incremental, 5, 1)
+    assert sent == ["가나다가", "라마"] and chain._failures == [0]
+    rows, wanted = loads.rows(), {f"c{i}": text for i, text in enumerate(texts) if text != "나"}
+    assert {key: row[0] for key, row in rows["chunks"].items()} == wanted
+    assert {key: row[:2] for key, row in rows["vectors"].items()} == {
+        key: (text, [round(x, 4) for x in unit(text)]) for key, text in wanted.items()}

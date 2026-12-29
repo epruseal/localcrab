@@ -276,6 +276,16 @@ def test_each_batch_and_window_is_checked(server, monkeypatch):
     assert chain(["가" * 4000]) == [[0.0, 1.0]]
 
 
+@pytest.mark.parametrize("vector", [None, []])
+def test_an_answer_without_vectors_still_tells_another_model(server, vector):
+    """벡터가 하나도 없어도 다른 모델의 답이면 거부한다(#1476)."""
+    server.answers, server.vector = [OTHER], vector
+    with pytest.raises(EmbeddingAnswerError, match="answered with model kure-a, not kure-b"):
+        _remote()(["a"])
+    server.answers = [ASKED]
+    assert _remote()(["a", "b"]) == [[0.0, 0.0]] * 2
+
+
 def test_another_dimension_is_refused_with_both_numbers(server):
     server.vector = [1.0, 0.0, 0.0]
     with pytest.raises(EmbeddingAnswerError, match="returned 3 dimensions, but EMBED_DIM is 2"):

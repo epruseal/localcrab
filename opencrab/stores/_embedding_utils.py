@@ -27,10 +27,16 @@ def _kure_versions(name: str) -> list[float]:
     return [float(a or b) for a, b in _KURE_VERSION.findall(name, name.index("kure"))] if "kure" in name else []
 
 
+# 허깅페이스 캐시의 폴더(``models--조직--이름/snapshots/판의 해시``)에서 모델의 이름이 아닌 부분
+_CACHE_PARTS = re.compile(r"models--(?:[^/\\]*--)?|[/\\]snapshots[/\\][^/\\]*$")
+# 이름을 폴더에만 적는 모델 파일
+_MODEL_FILES = (".gguf", ".safetensors", ".onnx", ".bin")
+
+
 def _nearest_versions(model: str) -> tuple[str, list[float]]:
-    """마지막 이름과, 판이 적힌 이름 가운데 끝에서 가장 가까운 것의 판들. 이름은 경로의 한 마디다."""
-    names = re.split(r"[/\\]", model.casefold().rstrip("/\\"))
-    return names[-1], next(filter(None, map(_kure_versions, reversed(names))), [])
+    """견줄 경로와, 판이 적힌 이름 가운데 끝에서 가장 가까운 것의 판들. 이름은 경로의 한 마디다."""
+    path = _CACHE_PARTS.sub("", model.casefold().rstrip("/\\"))
+    return path, next(filter(None, map(_kure_versions, reversed(re.split(r"[/\\]", path)))), [])
 
 
 def kure_version(model: str) -> float | None:
@@ -38,22 +44,23 @@ def kure_version(model: str) -> float | None:
 
     ``kure`` 바로 뒤의 번호와 그 뒤의 ``v``가 붙은 번호이고, 없으면 1이다. 서버마다 이름이 다르다
     (``text-embedding-kure-v1``, ``nlpai-lab/KURE-v1``, ``kure``, ``KURE-3``). 마지막 이름에 판이 없으면 판이 적힌 가장 가까운
-    폴더를 따른다(``KURE-v1/model.gguf``). 판이 없는 폴더(``kure-lab``)는 조직의 이름일 수 있다(#1439).
+    폴더를 따른다(``KURE-v1/model.gguf``). 판이 없는 폴더(``kure-lab``)는 조직의 이름일 수 있다(#1439). 마지막 이름이 모델
+    파일도 ``kure``도 아니면 판이 있는 폴더(``kure-v1-lab/bge-m3``)도 조직의 이름이다(#1476).
     1이면 ``told_kure_version``도 1이다. 다르면 받아들인 원격의 답에 KURE-v1의 폴백이 섞인다.
     """
-    last, found = _nearest_versions(model)
-    if not found:
-        if "kure" not in last:
-            return None
-        found = _kure_versions(model.casefold()) or [1.0]  # 판만 적은 폴더(``kure/v3/kure-q8_0.gguf``)
+    path, found = _nearest_versions(model)
+    if "kure" not in re.split(r"[/\\]", path)[-1] and not (found and path.endswith(_MODEL_FILES)):
+        return None
+    found = found or _kure_versions(path) or [1.0]  # 판만 적은 폴더(``kure/v3/kure-q8_0.gguf``)
     return found[0] if len(set(found)) == 1 else None
 
 
 def told_kure_version(model: str) -> float | None:
     """두 이름을 견줄 때의 판(#1233). ``kure_version``과 달리 모르는 판이 없다. 판이 여럿이면 처음 것이고, 판만 적은 폴더
     (``kure/v3``)와 판이 없는 폴더도 읽는다. 다른 판의 답을 놓치면 벡터가 섞인다."""
-    found = _nearest_versions(model)[1] or _kure_versions(model.casefold())
-    return found[0] if found else 1.0 if "kure" in model.casefold() else None
+    path, found = _nearest_versions(model)
+    found = found or _kure_versions(path)
+    return found[0] if found else 1.0 if "kure" in path else None
 
 
 def require_dim(vectors: list[list[float]], dim: int, who: str) -> list[list[float]]:
