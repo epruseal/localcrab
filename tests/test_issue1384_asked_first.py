@@ -120,6 +120,18 @@ def test_only_the_places_change(dep, tmp_path):  # noqa: F811
     assert _whole(ask("제72조")) == _whole(before)
 
 
+def test_an_article_that_is_not_sure_stays(dep, tmp_path):  # noqa: F811
+    """줄인 이름에 맞는 조문과 어느 법인지 적혀 있지 않은 조문은 옮기지 않는다. 같은 번호가 둘이면 앞의 것을 옮긴다."""
+    _fill(dep, tmp_path, {**GUIDES, "bare": "제4조(신고)\n신고", "safe": "산업안전보건법 제4조(정부)\n정부", "a5": "제5조(신고)\n신고", "b5": "제5조(등록)\n등록"})
+    for key in ("bare", "safe"):
+        with _first(dep.hybrid, "guide0", "guide1", key):
+            got, _warnings = _query(dep, "산안법 제4조")
+        assert [*got] == ["guide0", "guide1", key]
+    with _first(dep.hybrid, "guide0", "guide1", "b5", "a5"):
+        got, _warnings = _query(dep, "제5조")
+    assert [*got] == ["guide0", "b5", "guide1", "a5"]
+
+
 def test_a_comment_with_the_article_in_it_does_not_take_its_place(dep, tmp_path):  # noqa: F811
     note = "온실관리법 해설\n신고를 자세히 풀이한다.\n제72조(신고)\n72일"
     _fill(dep, tmp_path, {**GUIDES, **_rows(72), "note": note})
@@ -152,6 +164,13 @@ def test_the_words_around_the_number_choose_the_law(dep, tmp_path):  # noqa: F81
         assert search.call_count == 2 and [*got][1] in {*laws, "leave"}
 
 
+def test_a_number_alone_is_asked_once(dep, tmp_path):  # noqa: F811
+    _fill(dep, tmp_path, GUIDES)
+    with patch.object(dep.hybrid, "_fts_search", wraps=dep.hybrid._fts_search) as search:
+        dep.hybrid.query("제99조", pack_ids=[PACK], limit=4)
+    assert search.call_count == 2
+
+
 def test_a_number_is_found_when_many_texts_of_the_topic_cite_it(dep, tmp_path):  # noqa: F811
     """둘레의 낱말로 찾지 못하면 번호만으로 찾는다."""
     cites = {f"cite{n}": f"시기 절차 계획서 보고서 {n}번은 제3조 에 따라 낸다" for n in range(90)}
@@ -174,7 +193,10 @@ def test_a_list_of_titles_does_not_stop_the_search(dep, tmp_path):  # noqa: F811
     _fill(dep, tmp_path, {**GUIDES, "list": "관련 법규\n온실관리법 제71조(대상)\n온실관리법 제72조(점검)\n온실관리법 제73조(등록)", "own": "온실관리법 제72조(점검)\n점검한다."})
     with _first(dep.hybrid, "guide0", "list", "guide1", "guide2"):
         got, _warnings = _query(dep, "온실관리법 제72조")
+        with patch.object(query_module, "_with_asked_articles", _nothing):
+            before, _warnings = _query(dep, "온실관리법 제72조")
     assert [*got] == ["guide0", "own", "list", "guide1"]
+    assert {r["score"] for r in got.values()} <= {r["score"] for r in before.values()}  # 다른 검색의 점수는 견줄 수 없다.
 
 
 def test_a_name_away_from_the_number_looks_for_its_article(dep, tmp_path):  # noqa: F811

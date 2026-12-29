@@ -460,7 +460,7 @@ def references(question: str) -> list[Reference]:
             about = [*_WORDS.findall(text[max(0, start - _LONGEST_NAMES):start])[-4:], *_WORDS.findall(text[end:end + _LONGEST_NAMES])[:8]]
             queries = [" ".join([*about, query]), *queries][not about:]
         out.setdefault(query, Reference(
-            written, _own_word(words), tuple(names), bool(law), bool(names) and names != law, tuple(queries)))
+            written, _own_word(words), tuple(names), bool(law), names != law, tuple(queries)))
     return list(out.values())
 
 

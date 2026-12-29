@@ -964,8 +964,6 @@ def _find_article(
     """
     best, hit = (have, True), None
     for packs, query in itertools.product(scopes, ref.queries):
-        if hit and query != ref.queries[0]:  # The words around the number found it.
-            continue
         try:
             found = look(query, packs)
         except ReadError as exc:
