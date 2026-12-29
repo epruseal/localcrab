@@ -60,7 +60,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
         'checked: calls a vector store method that runs _require_version_free',
     ),
     ('opencrab/pack/load.py', 'delete_vectors', 'vector_method'): ('0334d4f00eac8c76', 'checked: calls a vector store method that runs _require_version_free'),
-    ('opencrab/pack/load.py', 'flush', 'vector_method'): ('532eea4d159fae27', 'checked: calls a vector store method that runs _require_version_free'),
+    ('opencrab/pack/load.py', 'flush', 'vector_method'): ('235299ad30d5fed7', 'checked: calls a vector store method that runs _require_version_free'),
     ('opencrab/ontology/builder.py', 'discard_failed_vector', 'vector_method'): (
         '4d8a9ebbc30a92f7',
         'checked: calls a vector store method that runs _require_version_free',

@@ -169,8 +169,9 @@ def test_chunk_vector_without_its_source_is_cleared(world, monkeypatch, incremen
     assert slots(loads)["c1"] == before["c1"]
 
 
-def test_only_the_failed_deferred_node_retry_clears_a_slot(world, monkeypatch):  # noqa: F811
-    """첫 원문이 없어 노드로 채울 때도 묶음에서 실패한 칸만 지운다."""
+@pytest.mark.parametrize("answered", [False, True])
+def test_only_the_failed_deferred_node_retry_clears_a_slot(world, monkeypatch, answered):  # noqa: F811
+    """첫 원문이 없어 노드로 채울 때도 묶음에서 실패한 칸만 지운다. 서버가 쓸 수 없는 벡터로 답한 때도 같다(#1465)."""
     from opencrab.pack.load import load_chunks, load_nodes
 
     loads = world()
@@ -184,7 +185,11 @@ def test_only_the_failed_deferred_node_retry_clears_a_slot(world, monkeypatch): 
             # 미룬 칸에 원문 벡터만 남은 상태다.
             spoil(loads, "c1", "첫 원문")
             spoil(loads, "c2", "둘째 원문")
-        fail_on(loads, "노드 c2")
+        if answered:
+            dep.vec._ef = lambda texts: [
+                [0.0] * len(vector) if "노드 c2" in text else vector for text, vector in zip(texts, dep.embedder(texts), strict=True)]
+        else:
+            fail_on(loads, "노드 c2")
         assert load_chunks(PACK, loads.file([]), dep.vec, dep.docs, sql=dep.sql) == (0, 1)
     assert set(slots(loads)) == {"c1"}
     if loads.dep.mode == "single":
