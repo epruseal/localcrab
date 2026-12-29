@@ -257,4 +257,4 @@ def test_a_long_line_is_read_in_a_short_time(unit):
         article_refs.missing("제99조", [body])
         return time.perf_counter() - start
 
-    assert min(seconds(2000) for _ in range(3)) < 20 * min(seconds(250) for _ in range(3))
+    assert min(seconds(8000) for _ in range(3)) < 20 * min(seconds(1000) for _ in range(3))
