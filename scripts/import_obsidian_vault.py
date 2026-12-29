@@ -1078,7 +1078,7 @@ def main() -> None:
         print(
             f"WARNING: {result['notes_without_vector']} note text(s) and {result['nodes_without_vector']} node(s) "
             "were stored without a vector and are not in semantic search -- "
-            "import the vault again when the embedding server answers",
+            "import the vault again when the embedding server or the local model works",
             file=sys.stderr,
         )
 

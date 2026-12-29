@@ -36,6 +36,7 @@ ResilientEmbeddingFunction — 다중 원격(LM Studio 등) ↔ 로컬 GGUF 자�
     예산에 걸려 건너뛴 첫 재시도 대상은 다음 호출의 첫 후보가 된다(굶김 방지).
     설계: docs/issue-581-embed-backoff.md
   - 모든 엔드포인트와 fallback 이 같은 모델(KURE-v1)을 낸다고 전제한다.
+  - primary 가 하나도 없으면 fallback 이 주된 길이다(#1443). 폴백으로 세거나 알리지 않는다.
 
 대안:
   - Circuit breaker 패턴: health_ttl 대신 실패 횟수 기반.
@@ -308,7 +309,7 @@ class ResilientEmbeddingFunction:
     primary : Any | list[Any]
         정상 운용 EF. OpenAIEmbeddingFunction 권장. 리스트로 여러 개
         넘기면 순서대로 시도(다중 원격 엔드포인트 체인). 단일 EF 를 넘기면
-        길이 1 리스트로 정규화된다(기존 호출부 하위호환).
+        길이 1 리스트로 정규화된다(기존 호출부 하위호환). 빈 리스트이면 fallback 만 쓴다(#1443).
     fallback : Any
         모든 primary 장애 시 사용하는 EF. LlamaCppEmbeddingFunction 권장.
     health_ttl : float
@@ -340,8 +341,6 @@ class ResilientEmbeddingFunction:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._primaries: list[Any] = list(primary) if isinstance(primary, list) else [primary]
-        if not self._primaries:
-            raise ValueError("primary 리스트가 비어있습니다 — 최소 1개 필요")
         if attempt_budget is not None and attempt_budget <= 0:
             raise ValueError("attempt_budget 은 양수여야 합니다")
         self._fallback = fallback
@@ -392,6 +391,8 @@ class ResilientEmbeddingFunction:
         풀링까지 끝낸 뒤 ``__call__`` 이 남긴다."""
         if not input:
             return [], False
+        if not self._primaries:
+            return self._ask_local(input), False
 
         skipped: list[int] = []
         unsent: set[int] = set()
@@ -449,6 +450,21 @@ class ResilientEmbeddingFunction:
             # 대체할 모델이 없으면 원격의 답을 거부한 것이 고칠 까닭이다(#1233). 다른 예외는 형을 바꾸지 않는다.
             raise EmbeddingAnswerError(refused) from error
         raise error
+
+    def _ask_local(self, input: list[str]) -> list[list[float]]:
+        """원격이 없는 설정에서 로컬 모델에 묻는다. 주된 길이므로 primary 의 자리에 센다(#1443)."""
+        if _is_remote_only.get():
+            raise RemoteUnavailableError("no remote embedding server is configured")
+        call, used = _Call(input, 0), False
+        try:
+            used = call.add(list(range(len(input))), self._fallback(input), "local")
+        except Exception as exc:
+            logger.warning("로컬 임베딩 실패: %s", _failure_summary(exc))
+            raise
+        finally:
+            for usage in self._usages:
+                usage.primary_succeeded() if used else usage.primary_failed()
+        return call.vectors
 
     def _turns(self, skipped: list[int], refused: list[str]) -> Iterator[int]:
         """시도할 primary 의 번호를 차례로 낸다. 건너뜀 기한과 예산은 그 차례가 왔을 때 본다. 예산에 걸려 건너뛴
@@ -708,8 +724,8 @@ class ResilientEmbeddingFunction:
 
     def force_check(self) -> bool:
         """모든 primary 를 핑해 성공한 것의 TTL 을 해제한다(선택). 운영
-        스크립트에서 사용 가능. 하나라도 healthy 해지면 True 반환."""
-        any_healthy = False
+        스크립트에서 사용 가능. 하나라도 healthy 해지면 True 반환. 원격이 없으면 건너뛸 것도 없으므로 True 다(#1443)."""
+        any_healthy = not self._primaries
         for i, ef in enumerate(self._primaries):
             if hasattr(ef, "ping") and ef.ping():
                 with self._state_lock:

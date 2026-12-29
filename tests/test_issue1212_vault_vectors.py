@@ -143,6 +143,23 @@ def test_a_text_that_the_server_refuses_does_not_stop_the_other_texts(dep, monke
     assert all(held is False for _, held in dep.embedder.calls)
 
 
+@pytest.mark.parametrize("zero", [False, True])
+def test_a_bad_text_does_not_stop_the_others_with_the_local_model_only(dep, zero):
+    """원격이 없으면 풀 건너뜀도 없다(#1443). 글 하나가 실패해도 나머지를 임베딩한다."""
+    def embed(texts):
+        if not texts[0].startswith("거부"):
+            return dep.embedder(texts)
+        if zero:
+            return [[0.0] * 4 for _ in texts]
+        raise RuntimeError("로컬 GGUF 토큰화 실패")
+
+    dep.vec._ef = ResilientEmbeddingFunction([], embed)
+    _write(dep.vault, {"a": "거부 글", "b": "받는 글", "c": "또 받는 글"})
+    out = _import(dep)
+    assert out["notes_without_vector"] == 1, out
+    assert [bool(dep.vec.get_by_id(_source(dep, name))) for name in "abc"] == [False, True, True]
+
+
 def test_a_server_that_answers_but_does_not_embed_is_given_up(dep, monkeypatch):
     monkeypatch.setattr(script, "_GIVE_UP_AFTER", 3)
     _real_function(dep)

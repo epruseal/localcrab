@@ -18,7 +18,7 @@ import threading
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
-from opencrab.observability.error_origin import with_log_reason
+from opencrab.observability.error_origin import OperatorActionError, with_log_reason
 from opencrab.observability.stderr import write_stderr
 from opencrab.stores._data_folder import (
     refuse_folder_without_user,
@@ -353,10 +353,60 @@ def warn_storage(settings: Settings, graph: GraphStore | None, *, log: logging.L
 
 def embedding_fallback_off(settings: Settings) -> str:
     """로컬 폴백이 꺼지는 설정이면 그 까닭이다. 서버가 시작할 때 한 줄로 알린다(#1241). 켜지면 빈 글이다."""
+    if not settings.openai_api_bases:
+        return ""  # 로컬 모델이 주된 길이다. 쓸 수 없으면 ``refuse_unready_local_model``이 시작을 막는다(#1443).
     if kure_version(settings.openai_embed_model) == 1 or os.path.exists(settings.local_gguf_path):
         return ""
     return ("임베딩 폴백이 꺼져 있다: OPENAI_EMBED_MODEL의 이름이 KURE-v1을 가리키지 않고 LOCAL_GGUF_PATH에 파일이 없다. "
             "원격 임베딩 서버가 모두 멈추면 임베딩도 실패한다")
+
+
+class LocalModelNotReadyError(OperatorActionError):
+    """원격 임베딩 서버가 없는 설정인데 로컬 모델을 쓸 수 없다(#1443)."""
+
+
+_NOT_READY = {
+    "local_model_mismatch": "OPENAI_EMBED_MODEL의 이름이 KURE-v1을 가리키지 않고 LOCAL_GGUF_PATH에 파일이 없다",
+    "llama_cpp_missing": "llama-cpp-python을 불러오지 못했다",
+    "huggingface_hub_missing": "모델 파일이 없고 그것을 받을 huggingface_hub도 없다",
+    "download_failed": "KURE-v1을 내려받지 못했다",
+    "not_gguf": "모델 파일이 온전한 GGUF가 아니다",
+    "wrong_dim": "모델의 차원이 EMBED_DIM과 다르다",
+}
+
+
+def refuse_unready_local_model(settings: Settings) -> None:
+    """원격이 없는 설정에서 로컬 모델을 쓸 수 없으면 시작하지 않는다(#1443). 어휘만 열어 보고 가중치는 올리지 않는다.
+
+    파일이 없으면 여기서 내려받는다. 원격이 하나라도 있으면 아무것도 하지 않는다.
+    """
+    from opencrab.stores._embedding_utils import LocalModelUnavailableError
+
+    if settings.openai_api_bases:
+        return
+    try:
+        _local_model(settings).prepare()
+    except LocalModelUnavailableError as exc:
+        raise LocalModelNotReadyError(
+            f"OPENAI_API_BASE가 비어 있어 로컬 모델로만 임베딩하는데 그 모델을 쓸 수 없다: {_NOT_READY[exc.log_reason]}. "
+            "OPENAI_API_BASE에 임베딩 서버의 주소를 적거나, 로컬 모델을 준비한다. 로컬 모델은 pip install 'opencrab[gguf]'로 "
+            "설치하고, LOCAL_GGUF_PATH에 GGUF 파일을 적거나 비워 두어 KURE-v1(약 635MB)을 받게 한다."
+        ) from exc
+
+
+def _local_model(settings: Settings) -> Any:
+    from opencrab.stores import llamacpp_embedding
+
+    idle = settings.local_gguf_idle_seconds
+    if idle is None:
+        idle = (llamacpp_embedding.IDLE_UNLOAD_SECONDS if settings.openai_api_bases
+                else llamacpp_embedding.LOCAL_ONLY_IDLE_UNLOAD_SECONDS)
+    return llamacpp_embedding.LlamaCppEmbeddingFunction(
+        gguf_path=settings.local_gguf_path,
+        dim=settings.embed_dim,
+        idle_unload_seconds=idle,
+        download=kure_version(settings.openai_embed_model) == 1,
+    )
 
 
 def _make_kure_embedding_function(settings: Settings) -> Any:
@@ -373,8 +423,8 @@ def _make_kure_embedding_function(settings: Settings) -> Any:
     local_gguf_path 가 비어있으면 llamacpp_embedding._ensure_local_gguf() 가
     KURE-v1-Q8_0 을 자동 다운로드. 모든 원격이 장애일 때 폴백으로 사용됨. openai_embed_model 이
     KURE-v1 이 아니면 내려받지 않고, local_gguf_path 의 파일이 있을 때만 폴백을 쓴다(#1241).
+    openai_api_bases 가 비어 있으면 로컬 모델이 주된 길이다(#1443).
     """
-    from opencrab.stores.llamacpp_embedding import LlamaCppEmbeddingFunction
     from opencrab.stores.openai_embedding import OpenAIEmbeddingFunction
     from opencrab.stores.resilient_embedding import ResilientEmbeddingFunction
 
@@ -388,17 +438,12 @@ def _make_kure_embedding_function(settings: Settings) -> Any:
         )
         for api_base in settings.openai_api_bases
     ]
-    fallback_ef = LlamaCppEmbeddingFunction(
-        gguf_path=settings.local_gguf_path,
-        dim=settings.embed_dim,
-        download=kure_version(settings.openai_embed_model) == 1,
-    )
     # 호출당 실패한 원격 시도 시간 상한: 시간 초과의 두 배(primary 둘이 모두
     # 시간 초과까지 가는 최악을 허용). 시간 초과가 양수가 아니면 예산을 끈다
     # (예산은 양수여야 한다). 근거: docs/issue-581-embed-backoff.md
     return ResilientEmbeddingFunction(
         primary=primary_efs,
-        fallback=fallback_ef,
+        fallback=_local_model(settings),
         attempt_budget=(2 * settings.openai_timeout if settings.openai_timeout > 0 else None),
     )
 

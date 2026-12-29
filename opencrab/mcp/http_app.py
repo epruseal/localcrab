@@ -1421,9 +1421,17 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
         Each server process has its own counts, so ask each one. The handler
         reads counters in memory. It builds no tool context and opens no
         vector store; only the token lookup reads the database.
+
+        #1443: ``primary_backend`` is present only when no remote server is
+        configured. Then the primary counts are those of the local model.
         """
+        from opencrab.config import get_settings
+
         await _check_off_loop(request, creds)
-        return JSONResponse({"embedding": PROCESS_USAGE.snapshot()}, headers=_NO_STORE)
+        usage: dict[str, Any] = dict(PROCESS_USAGE.snapshot())
+        if not get_settings().openai_api_bases:
+            usage["primary_backend"] = "local"
+        return JSONResponse({"embedding": usage}, headers=_NO_STORE)
 
     return router
 
@@ -1550,6 +1558,7 @@ async def _startup_registry_check(app: FastAPI) -> Any:
         make_graph_store,
         make_sql_store,
         refuse_unready_folder,
+        refuse_unready_local_model,
         warn_storage,
     )
 
@@ -1565,6 +1574,7 @@ async def _startup_registry_check(app: FastAPI) -> Any:
             # #892: Starlette가 기동 예외를 문자열로 바꿔 Uvicorn에 넘기므로 기록 정제기가 보지 못한다.
             with db_errors.reraise_redacted(logger, "MCP HTTP startup registry check failed"):
                 refuse_unready_folder(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773, #1006).
+                refuse_unready_local_model(cfg)
                 startup_sql = make_sql_store(cfg)
                 startup_graph = make_graph_store(cfg)
                 assert_registry_covers_graph(startup_sql, startup_graph)

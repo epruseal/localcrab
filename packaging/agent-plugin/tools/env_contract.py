@@ -53,6 +53,7 @@ ENV_CONTRACT: dict[str, str] = {
     "WRITE_LOCK_TIMEOUT": "튜너블",
     "EMBED_COLLECTION": "튜너블",
     "LOCAL_GGUF_PATH": "상태 위치",
+    "LOCAL_GGUF_IDLE_SECONDS": "튜너블",
     "VECTOR_BACKEND": "설정 소스 선택",
     "VECTOR_DB_FILE": "상태 위치",
     "SINGLE_SQLITE_FILE": "상태 위치",

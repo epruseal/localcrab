@@ -690,6 +690,7 @@ def main() -> None:
         make_graph_store,
         make_sql_store,
         refuse_unready_folder,
+        refuse_unready_local_model,
         warn_storage,
     )
 
@@ -702,6 +703,7 @@ def main() -> None:
     startup_sql = startup_graph = None
     try:
         refuse_unready_folder(cfg)  # 거부할 폴더에 SQL 파일을 만들지 않는다(#773, #1006).
+        refuse_unready_local_model(cfg)
         startup_sql = make_sql_store(cfg)
         startup_graph = make_graph_store(cfg)
         assert_registry_covers_graph(startup_sql, startup_graph)

@@ -260,12 +260,6 @@ def test_force_check_returns_false_when_all_unavailable() -> None:
     assert ef.force_check() is False
 
 
-def test_empty_primary_list_raises() -> None:
-    fallback = _MockFallback()
-    with pytest.raises(ValueError):
-        ResilientEmbeddingFunction(primary=[], fallback=fallback)
-
-
 # ----------------------------------------------------------------------
 # factory._make_kure_embedding_function: multi-base wiring (no network — EF
 # construction is pure, only __call__/ping hit the network).

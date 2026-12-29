@@ -236,6 +236,7 @@ class Settings(BaseSettings):
     # 대안: openai 패키지 미설치라 httpx 직접 호출 방식 채택.
     # 기본값은 LM Studio 로컬 기본 포트. 원격 서버는 OPENAI_API_BASE 로 지정.
     # 서버 미가동이어도 로컬 GGUF 폴백(ResilientEmbeddingFunction)으로 동작한다.
+    # 빈 값을 적으면 원격을 쓰지 않고 로컬 모델이 주된 길이 된다(#1443).
     #
     # 다중 원격 지원(변경 이유): 원격 GPU 서버가 1대뿐이면 재부팅/점검 중
     # GGUF 폴백(CPU, 느림)으로 떨어진다. 콤마로 여러 URL 을 나열하면
@@ -298,8 +299,11 @@ class Settings(BaseSettings):
     # KURE-v1 이 아니면 내려받지 않고 폴백을 끈다(#1241).
     # 다른 모델을 쓰려면 LOCAL_GGUF_PATH 로 직접 경로 지정.
     local_gguf_path: str = Field(default="", alias="LOCAL_GGUF_PATH")
+    # 로컬 모델을 마지막 사용 뒤 몇 초 동안 메모리에 두는지. 0이면 내리지 않는다. 비우면 원격이 있을 때 120, 없을 때 1800이다(#1443).
+    local_gguf_idle_seconds: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, alias="LOCAL_GGUF_IDLE_SECONDS")
 
-    @field_validator("rerank_min_relevance", mode="before")
+    @field_validator("rerank_min_relevance", "local_gguf_idle_seconds", mode="before")
     @classmethod
     def _blank_is_unset(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value

@@ -575,11 +575,18 @@ opencrab serve
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수 C(recall 튜닝 노브). 큰 팩 범위 검색의 후보 예산은 `max(C, 4096)`. 코드 상한 없음(캐시 행 수가 상한) |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터 `hnsw.ef_search`(recall/속도 트레이드오프, pgvector 전용). §4.2 재측정으로 값을 150에서 500으로 올렸다(recall@10 게이트 ≥0.95 확보) |
 | `EMBEDDING_BACKEND` | `openai` | OpenAI 호환 서버+GGUF 폴백. 다른 값은 없다 |
-| `OPENAI_API_BASE` | `http://<server-host>:1234/v1` | OpenAI 호환 서버 주소. 여러 URL을 콤마로 나열하면 차례로 시도한다. 질문은 앞 서버가 늦을 때에도 다음 서버에 묻는다(#1254). 최근에 실패한 서버만 남으면 GGUF 폴백을 앞당길 수 있다. 서버가 하나여도 같다(#1428). |
+| `OPENAI_API_BASE` | `http://<server-host>:1234/v1` | OpenAI 호환 서버 주소. 여러 URL을 콤마로 나열하면 차례로 시도한다. 질문은 앞 서버가 늦을 때에도 다음 서버에 묻는다(#1254). 최근에 실패한 서버만 남으면 GGUF 폴백을 앞당길 수 있다. 서버가 하나여도 같다(#1428). 빈 값을 적으면 로컬 모델만 쓴다(#1443, 아래 7.1절). |
 | `OPENAI_EMBED_MODEL` | `text-embedding-kure-v1` | 서버에 로드된 임베딩 모델 id |
 | `EMBED_DIM` | `1024` | 임베딩 차원(모델에 맞게 설정) |
 | `LOCAL_GGUF_PATH` | _(자동 다운로드)_ | 로컬 GGUF 폴백 경로. `OPENAI_EMBED_MODEL`이 KURE-v1이 아니면 같은 모델의 파일을 적어야 폴백이 켜진다(#1241) |
+| `LOCAL_GGUF_IDLE_SECONDS` | `120`(로컬 모델만 쓰면 `1800`) | 로컬 모델을 마지막 사용 뒤 메모리에 두는 시간(초). `0`이면 내리지 않는다(#1443) |
 | `EMBED_COLLECTION` | `opencrab_vectors_kure` | pgvector 벡터 표 이름 |
+
+### 7.1 로컬 모델만 쓰는 설치
+
+`OPENAI_API_BASE`를 빈 값으로 적으면 두 벡터 저장소 모두 로컬 GGUF로만 임베딩한다(#1443). 벡터 표와 차원은 같다. 준비와 시작 검사는
+[README의 로컬 모델만 쓰는 설치](../README.md#로컬-모델만-쓰는-설치)에 있다. 원격으로 만든 벡터가 이미 있는 표에서 비우면 두 실행기의 벡터가 섞인다.
+저장된 자료만으로는 어느 쪽이 만들었는지 가릴 수 없어 막거나 경고하지 않는다. 새 폴더나 새 표에 다시 적재한다.
 
 ---
 
