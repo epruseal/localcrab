@@ -434,7 +434,7 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   `metadata.folded_duplicates.versions`에 있다(#1217, [규칙](ARCHITECTURE.md#본문-없는-세션-기록-1217)).
 - 팩을 정하지 않은 질의의 `pack_filter`는 `pack_ids: null`, `pack_count`, `scope: "all_readable"`이다. 목록은
   `content_pack_list`가 준다. `auto_pack`은 팩을 정하지 않은 질의에서 기본으로 켜지고, 찾는 팩을 줄이지 않는다. 첫 결과들이 몰린 팩 하나에서 한 번 더 찾아 모든 팩의 결과와
-  번갈아 싣고, 그 팩을 `preferred_pack`과 `selected_packs`에 적는다(#1205, [앞세운 팩](ARCHITECTURE.md)).
+  번갈아 싣고, 그 팩을 `preferred_pack`과 `selected_packs`에 적는다(#1205, [앞세운 팩](ARCHITECTURE.md)). 질문의 품번이나 함수 이름이 든 첫 결과가 있으면 그것들만 보고 고른다(#1424).
 - 글이 어느 원본의 어디에서 왔는지는 결과의 `metadata.provenance`에 있다. `ontology_get_source_range`는 `provenance`로 준다. 팩이
   적지 않았으면 키가 없다(#1092, [출처 필드](pack-contract-layer.md#출처-필드-1092)). 같은 근거의 출처는 제목으로 물어도 본문 문장으로 물어도
   같다(#1149).
