@@ -1259,7 +1259,7 @@ opencrab packs prune-audit --before 2026-12-01 --apply   # 지운다
 서비스와 같은 환경 변수로 실행한다. 다섯 파일, 단일 파일, PostgreSQL에서 같다. `--before`는 ISO 8601 날짜나 시각이고 시간대가 없으면 UTC다. 그 시각의 행과 그 뒤의 행은 남는다. 미래의 시각은 거부한다. 도는 동안 더 앞선 시각으로 들어온 행은 남을 수 있다. 다시 실행하면 지운다. SQLite에서는 제품이 쓰는 UTC 표기(`2026-12-01T00:00:00+00:00`)의 행만 고른다. 다른 도구가 넣은 다른 표기의 행은 수에도 들지 않고 남는다.
 
 - **지운 행은 되돌릴 수 없다.** `--apply` 전에 [백업](./live-backup.md)을 만든다. 되돌리는 길은 그 백업의 복원뿐이고, 복원하면 백업 뒤의 다른 쓰기도 사라진다.
-- 지우지 않는 것: `query`, `api_meter`, `ingest`, `pack_load_start`, `pack_load_end`와 그 밖의 모든 이벤트. 이 명령으로 고를 수도 없다. 그래서 `GET /api/usage`의 `queries`와 사용량은 그대로다. `recent_activity`는 최신 여덟 건이므로 지운 행이 그 안에 있었으면 더 앞선 다른 기록이 올라온다. `collection_stats`의 `audit_log`는 준다.
+- 지우지 않는 것: `query`, `api_meter`, `ingest`, `pack_load_start`, `pack_load_end`, `pack_load_blocked`와 그 밖의 모든 이벤트. 이 명령으로 고를 수도 없다. 그래서 `GET /api/usage`의 `queries`와 사용량은 그대로다. `recent_activity`는 최신 여덟 건이므로 지운 행이 그 안에 있었으면 더 앞선 다른 기록이 올라온다. `collection_stats`의 `audit_log`는 준다.
 - 정지 범위: 없다. 서비스가 돌고 있어도 된다. 1,000행마다 커밋하고, SQLite에서는 `write.lock`을 그동안만 쥐었다가 0.15초를 쉰다. 지울 행을 찾는 읽기는 잠금 밖에서 한다. PostgreSQL에는 이 잠금이 없고 묶음마다 트랜잭션 하나다. [백업](./live-backup.md)이나 적재처럼 `write.lock`을 오래 쥐는 작업이 있으면 `WRITE_LOCK_TIMEOUT`까지 기다리고, 넘으면 종료 코드 1로 끝난다.
 - 끊겼을 때: 커밋한 묶음까지 지워져 있다. 같은 명령을 다시 실행하면 남은 행부터 지운다. 오류나 Ctrl-C로 끝나면 그때까지 지운 수를 `deleted`에 낸다. 커밋과 셈 사이에 끊긴 한 묶음은 빠질 수 있다. 정확한 수나 강제로 종료한 뒤의 상태는 `--apply` 없이 실행한 결과의 남은 수로 본다.
 - 크기: `approx_bytes`는 행과 색인(`event_id`의 키, `idx_audit_ts`, 있으면 `idx_audit_subject`)의 항목으로 어림한 값이다. SQLite에서는 묶음마다 지운 쪽이 WAL에도 쓰인다. 옛 키는 무작위라서 한 묶음이 키 색인의 여러 쪽을 고친다. 그래서 지우는 동안 쓰는 양은 비는 크기의 여러 배이고, 행이 많을수록 배수가 커진다. WAL은 체크포인트가 다시 쓰지만, 다른 연결이 읽기를 오래 열어 두면 그동안 계속 커진다.

@@ -39,7 +39,7 @@
 그 사실 자체는 이번 전환으로 안 바뀐다. protocol 승격은 4백엔드 전부 구현을 요구하므로
 별건으로 다룬다.
 
-**`sys.exit` 가 `incremental_finalize` 안에 3곳 있다**(증분 삭제 안전핀). 라이브러리
+**`sys.exit` 가 `incremental_finalize` 안에 있다**(증분 삭제 안전핀). 라이브러리
 코드로서는 부적절하지만 이 커밋은 순수 이동이라 행동을 바꾸지 않는다. 예외로의 승격도 별건.
 """
 from __future__ import annotations
@@ -55,13 +55,13 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import cache, partial, wraps
 from itertools import islice
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NoReturn
 from weakref import WeakKeyDictionary
 
 from opencrab.common.graph_identity import (
@@ -74,6 +74,7 @@ from opencrab.common.graph_identity import (
 from opencrab.common.ids import time_ordered_id
 from opencrab.common.json_walk import reject_nul
 from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
+from opencrab.common.timefmt import utc_seconds
 from opencrab.grammar.manifest import SPACES, space_for_node_type
 from opencrab.grammar.validator import GrammarValidationError, validate_edge
 from opencrab.locking import (
@@ -307,11 +308,17 @@ def _loader_write_unit(shared, sql, principal, pack_name, incarnation, *,
         raise
 
 
-def _audit_load(docs, principal, pack_name, step) -> Callable[..., None]:
+def _time_after(earlier: datetime | None) -> datetime | None:
+    """감사 행의 시각. 시계가 뒤로 가도 ``earlier``보다 늦다. None이면 저장소가 지금을 쓴다(#1435)."""
+    return None if earlier is None else max(datetime.now(UTC), earlier + timedelta(microseconds=1))
+
+
+def _audit_load(docs, principal, pack_name, step, after: datetime | None = None) -> Callable[..., None]:
     """적재 함수 호출의 시작을 감사 기록에 한 줄 남기고, 끝을 남기는 함수를 준다(#1197).
 
     두 줄은 ``details.load_id``가 같다. 예외나 강제 종료로 끊긴 호출은 시작한 줄만 남는다. 기록하지 못해도 적재의
     결과를 바꾸지 않고 경고만 남긴다. 호출자가 연 쓰기 단위 안이면 그 단위와 함께 남거나 사라진다.
+    ``after``는 이 두 줄보다 앞서야 하는 기록의 시각이다.
     """
     load_id = time_ordered_id()
 
@@ -320,7 +327,8 @@ def _audit_load(docs, principal, pack_name, step) -> Callable[..., None]:
             return
         try:
             docs.log_event(event, subject_id=principal.user_id,
-                           details={"pack_id": pack_name, "step": step, "load_id": load_id, **counts})
+                           details={"pack_id": pack_name, "step": step, "load_id": load_id, **counts},
+                           timestamp=_time_after(after))
         except Exception as exc:  # noqa: BLE001 -- 감사 행의 실패는 적재의 실패가 아니다(#375)
             log.warning("적재 감사 기록 유실(%s) step=%s event=%s reason=audit_write_failed error=%s",
                         pack_name, step, event, db_errors.safe_error_text(exc))
@@ -6053,6 +6061,29 @@ def _finalize_version_report(graph, pack_name: str, owned_live: dict, version_no
     return version_owned, absent_targets, absent_versions
 
 
+def _delete_bases(docs, pack_name: str, created_at: str | None,
+                  now: dict[str, int]) -> tuple[dict[str, int], datetime | None]:
+    """삭제 상한의 분모. 앞선 마감이 안전핀으로 멈췄으면 그때 남긴 수와 지금 수 가운데 작은 쪽이다(#1435).
+
+    멈춘 적재가 저장한 행은 남는다. 그 행을 다음 분모에 넣으면 같은 입력이 상한을 통과한다. 끝까지 간 마감이
+    앞선 멈춤을 끝낸다. 같은 이름으로 다시 만든 팩은 등록 시각이 다르다. 둘째 값은 이 팩의 마지막 마감 기록의 시각이다.
+    """
+    step, pack = (docs._dialect.json_get_safe("details", key) for key in ("step", "pack_id"))
+    row = docs._fetch_one(
+        f"SELECT event_type, details, timestamp FROM {docs._table('audit_log')} "
+        f"WHERE event_type IN ('pack_load_end', 'pack_load_blocked') AND {step} = 'finalize' AND {pack} = :pack "
+        "ORDER BY timestamp DESC LIMIT 1", {"pack": pack_name})
+    if row is None:
+        return now, None
+    last = datetime.fromisoformat(str(docs._row_get(row, "timestamp")))
+    if docs._row_get(row, "event_type") != "pack_load_blocked":
+        return now, last
+    details = _as_json_dict(docs._row_get(row, "details"))
+    if details["pack_created_at"] != created_at:
+        return now, last
+    return {axis: min(count, details["bases"][axis]) for axis, count in now.items()}, last
+
+
 class _FinalizeDelete(NamedTuple):
     key: Any
     deleted: bool = False
@@ -6206,7 +6237,6 @@ def incremental_finalize(
     delete_failed = 0
     delete_deferred: int | None = 0
 
-    # ── 안전핀 0: by-pack 파일 누락 의심 (0-항목인데 라이브엔 데이터 존재) ──
     # 입력 쪽도 판본 소유 id를 뺀 집합으로 센다. 입력에 논리 대상만 남아도 일반 노드 입력 0건을 잡는다.
     pin_node_input = set(bypack_node_ids) - owned_ids
     pin_chunk_input = set(bypack_chunk_ids) - owned_ids
@@ -6222,16 +6252,6 @@ def incremental_finalize(
             raise VersionWriteError("legacy_changed")
         return {"node_del": 0, "chunk_del": 0, "edge_del": 0, "vec_orphan_del": 0, "doc_orphan_del": 0,
                 "delete_failed": 0, "delete_deferred": 0}
-    if not pin_node_input and live_nodes:
-        sys.exit(
-            f"ERROR: [{pack_name}] by-pack 노드 0건 · 라이브 {len(live_nodes)}건 —"
-            " by-pack 파일 누락 의심 — 삭제 폭주 방지 중단"
-        )
-    if not pin_chunk_input and live_chunks:
-        sys.exit(
-            f"ERROR: [{pack_name}] by-pack 청크 0건 · 라이브 {len(live_chunks)}건 —"
-            " by-pack 파일 누락 의심 — 삭제 폭주 방지 중단"
-        )
 
     # ── 삭제 후보 (앵커 제외) ──────────────────────────────────────────
     node_del_candidates = {nid for nid in (set(live_nodes) - bypack_node_ids) if not _is_anchor(nid)}
@@ -6240,6 +6260,36 @@ def incremental_finalize(
     # "노드 자체가 사라졌는가"고, 이건 "이 노드가 남아있어도 이 space 의 doc
     # 행은 재확인됐는가"다. doc_node_spaces 는 이미 앵커를 뺀 채로 온다(F4-b).
     doc_del_candidates = set(doc_node_spaces) - bypack_node_ids
+
+    now = bases = {"nodes": len(live_nodes), "chunks": len(live_chunks), "docs": len(doc_node_spaces)}
+    pack_created_at = utc_seconds(pack_row["created_at"])
+    last_finalize = None
+    no_nodes, no_chunks = bool(live_nodes and not pin_node_input), bool(live_chunks and not pin_chunk_input)
+    if no_nodes or no_chunks or node_del_candidates or chunk_del_candidates or doc_del_candidates:
+        bases, last_finalize = _delete_bases(docs, pack_name, pack_created_at, now)
+
+    def stop(reason: str) -> NoReturn:
+        """이번 적재가 저장한 행은 남는다. 다음 마감이 그 행을 분모에 넣지 않게 지금 분모를 남기고 멈춘다."""
+        try:
+            docs.log_event("pack_load_blocked", subject_id=principal.user_id, details={
+                "pack_id": pack_name, "step": "finalize", "pack_created_at": pack_created_at, "bases": bases},
+                timestamp=_time_after(last_finalize))
+        except Exception as exc:  # noqa: BLE001 -- 기록하지 못해도 이번 마감은 멈춘다.
+            log.warning("멈춤 기록 유실(%s) reason=audit_write_failed error=%s", pack_name, db_errors.safe_error_text(exc))
+            reason += " 멈춘 사실을 기록하지 못했다. 다시 돌리면 상한을 통과해 지울 수 있으므로 자동 재실행을 멈춘다."
+        sys.exit(f"ERROR: [{pack_name}] {reason}")
+
+    # ── 안전핀 0: by-pack 파일 누락 의심 (0-항목인데 라이브엔 데이터 존재) ──
+    if no_nodes:
+        stop(
+            f"by-pack 노드 0건 · 라이브 {len(live_nodes)}건 —"
+            " by-pack 파일 누락 의심 — 삭제 폭주 방지 중단"
+        )
+    if no_chunks:
+        stop(
+            f"by-pack 청크 0건 · 라이브 {len(live_chunks)}건 —"
+            " by-pack 파일 누락 의심 — 삭제 폭주 방지 중단"
+        )
 
     # ── 안전핀: doc_node_spaces 가 비었는데 후보가 있으면 불변식 위반 ──────
     # doc_del_candidates 는 집합 뺄셈이라 정의상 doc_node_spaces 의 부분집합이다.
@@ -6254,30 +6304,23 @@ def incremental_finalize(
         )
 
     # ── 안전핀 30%: 삭제 폭주 방지 ───────────────────────────────────────
-    node_ratio  = len(node_del_candidates)  / max(1, len(live_nodes))
-    chunk_ratio = len(chunk_del_candidates) / max(1, len(live_chunks))
-    if (node_ratio > 0.30 or chunk_ratio > 0.30) and not force_delete:
-        sys.exit(
-            f"ERROR: [{pack_name}] 삭제 후보 비율 초과 — "
-            f"노드 {len(node_del_candidates)}/{len(live_nodes)}({node_ratio:.1%}) "
-            f"청크 {len(chunk_del_candidates)}/{len(live_chunks)}({chunk_ratio:.1%}) — "
-            "--force-delete 로 강행하십시오."
-        )
-    # doc 축 30% 핀은 노드/청크와 별도다 — 분모가 doc_node_spaces 의 **노드 수**다
-    # (행 수가 아니다). 한 노드가 여러 space 에 걸쳐 있으면 행 수가 노드 수보다
-    # 많아지므로, 행 수를 분모로 쓰면 같은 삭제량도 비율이 낮게 나와 핀이 무뎌진다.
-    # doc_node_spaces 가 비면 후보도 비므로(위 불변식 핀에서 이미 확인됐다) 건너뛴다.
-    if doc_node_spaces:
-        doc_node_ratio = len(doc_del_candidates) / len(doc_node_spaces)
-        if doc_node_ratio > 0.30 and not force_delete:
-            sys.exit(
-                f"ERROR: [{pack_name}] doc 삭제 후보 비율 초과 — "
-                f"{len(doc_del_candidates)}/{len(doc_node_spaces)}({doc_node_ratio:.1%}) — "
-                "--force-delete 로 강행하십시오."
-            )
+    # doc 축의 분모는 doc_node_spaces 의 **노드 수**다(행 수가 아니다). 한 노드가 여러 space 에
+    # 걸쳐 있으면 행 수가 노드 수보다 많아 같은 삭제량도 비율이 낮게 나온다.
+    node_ratio = len(node_del_candidates) / max(1, bases["nodes"])
+    chunk_ratio = len(chunk_del_candidates) / max(1, bases["chunks"])
+    doc_ratio = len(doc_del_candidates) / max(1, bases["docs"])
+    if max(node_ratio, chunk_ratio, doc_ratio) > 0.30 and not force_delete:
+        over = (
+            f"삭제 후보 비율 초과 — 노드 {len(node_del_candidates)}/{bases['nodes']}({node_ratio:.1%}) "
+            f"청크 {len(chunk_del_candidates)}/{bases['chunks']}({chunk_ratio:.1%})"
+            if max(node_ratio, chunk_ratio) > 0.30 else
+            f"doc 삭제 후보 비율 초과 — {len(doc_del_candidates)}/{bases['docs']}({doc_ratio:.1%})")
+        stop(f"{over} — --force-delete 로 강행하십시오." + (
+            "" if bases == now else
+            f" 분모는 앞서 멈춘 마감의 수다. 지금은 노드 {now['nodes']}, 청크 {now['chunks']}, doc {now['docs']}이다."))
 
     # 안전핀이 멈춘 호출은 아무것도 지우지 않으므로 시작한 줄도 남기지 않는다.
-    finished = _audit_load(docs, principal, pack_name, "finalize")
+    finished = _audit_load(docs, principal, pack_name, "finalize", last_finalize)
     delete_failed += _finish_node_slots(sql, pack_name, docs, vec, _take_node_slots(sql, pack_name))
 
     # ── 현재 상태 재판정: 첫 데이터 삭제 전에 지우지 않을 id 를 정한다(#724, #725, #728) ──
