@@ -16,7 +16,7 @@ BINARY MODE (--mode binary, docs/vector-backends.md section 4.1 gate):
   - recall@10 : 2-stage top-10 vs exact float top-10 overlap, per C
     → the smallest C with recall >= 0.95 is reported as the adopted C
   - pack isolation leak on the exact partition-filtered path (must stay 0;
-    pack-scoped search keeps the exact path under VECTOR_ANN=binary)
+    packs with few rows keep the exact path under VECTOR_ANN=binary)
 
   Usage:
     python scripts/qa/bench_vector_backend.py --mode binary \

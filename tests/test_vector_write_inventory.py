@@ -128,6 +128,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/single_import.py', '_unowned_sources', 'vector_sql'): ('513bdc3ba5724d44', 'untouched: 가져오기 앞에서 소유 팩이 없는 행을 세는 SELECT다. 벡터 행을 쓰지 않는다(#1082).'),
     ('opencrab/stores/single_import.py', 'owner_warning', 'vector_sql'): ('28b5a78800bb7023', 'untouched: 가져오기 앞에서 소유 팩이 없는 행을 세는 SELECT다. 벡터 행을 쓰지 않는다(#1082).'),
     ('opencrab/stores/sqlite_vec_store.py', '_create_table', 'vector_sql'): ('a68818895bed30ba', 'untouched: CREATE of the vector table; drops the marker table of a new root (#973)'),
+    ('opencrab/stores/sqlite_vec_store.py', '_init_db', 'vector_sql'): ('efcdfb79cef73e55', 'untouched: connection setup, schema read or read snapshot statement (#1473)'),
     ('opencrab/stores/sqlite_vec_store.py', '_knn_matching', 'vector_sql'): ('75dbb4acd9c66c33', 'untouched: dynamic SELECT of the ids and the metadata (#1307)'),
     ('opencrab/stores/sqlite_vec_store.py', 'replace_vector_metadata', 'vector_sql'): ('03d075661c2ff4d7', 'untouched: opens and ends the transaction or the savepoint of _replace_vector_metadata (#1307)'),
     ('opencrab/stores/sqlite_vec_store.py', '_replace_vector_metadata', 'vector_sql'): ('18f6884ca01ab75e', 'checked: writes one row again with its own vector; each caller of replace_vector_metadata is a vector_meta site and skips version-owned ids (#1307)'),

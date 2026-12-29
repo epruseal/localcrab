@@ -908,9 +908,9 @@ make_vector_store(settings)
 `STORAGE_MODE=pg` 는 `pgvector`, `sqlite` 는 `sqlite-vec` 이다. 명시 설정은 항상 우선한다.
 - `sqlite-vec`(`STORAGE_MODE=sqlite` 기본): `SqliteVecStore`(vec0, `LOCAL_DATA_DIR/vectors.db`). 벡터를 graph/doc/sql 과 같은
   SQLite WAL 규율로 저장한다. 임베딩은 KURE 공유 헬퍼 `_make_kure_embedding_function` 로 앱측 계산 후 INSERT.
-  검색 경로는 이원화: 팩 32개 이하의 pack-scoped 는 partition key exact KNN(~8ms), 전역(pack 미지정)과
+  검색 경로는 이원화: 팩 32개 이하의 pack-scoped 는 partition key exact KNN, 전역(pack 미지정)과
   팩 32개를 넘는 큰 범위는 기본 exact 브루트포스이며 `VECTOR_ANN=binary` 옵트인 시 **binary 2단계 ANN**(bit
-  hamming coarse → float cosine rerank, 큰 범위는 조건에 맞는 범위 행만 후보)으로 가속(기본 off, 기존 경로 불변; 기존 DB 는
+  hamming coarse → float cosine rerank, 큰 범위는 조건에 맞는 범위 행만 후보, 행이 많은 팩은 맞는 행을 모두 rerank)으로 가속(기본 off, 기존 경로 불변; 기존 DB 는
   `scripts/migrate_add_binary_quantization.py` 로 bit 컬럼 backfill).
   설계·성능(전역 브루트포스·binary 2단계): `docs/vector-backends.md` §4.1.
 - `pgvector`(`STORAGE_MODE=pg` 기본): `PgVectorStore`(HNSW `m=16,ef_construction=64`,

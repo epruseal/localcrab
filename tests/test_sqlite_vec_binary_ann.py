@@ -5,7 +5,7 @@ docs/vector-backends.md section 4.1. Covers:
     vec_quantize_binary)
   - 2-stage result == exact result when C >= corpus size (synthetic data)
   - ann off (default) leaves the schema and behaviour 100% unchanged
-  - pack-scoped queries never take the ANN path (coarse-stage pack leak = 0
+  - queries of packs with few rows never take the ANN path (coarse-stage pack leak = 0
     by construction — whitebox + blackbox)
   - migration script: idempotency, backfill correctness, data preservation
 Uses tmp_path + MockEF only (no network, no real data).
@@ -225,7 +225,7 @@ class TestPackFilterWithAnn:
 
     def test_pack_query_never_takes_ann_path(self, tmp_path, monkeypatch):
         """Whitebox regression guard: a pack-constrained query must not call
-        _knn_bit_rerank (pack-scoped keeps the exact partition path)."""
+        _knn_bit_rerank (packs with few rows keep the exact partition path)."""
         ann = build_vector_store(
             "sqlite-vec", tmp_path, dim=DIM, ann="binary",
         )
