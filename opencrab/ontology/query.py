@@ -950,10 +950,10 @@ def _article_texts(
             fields = public_properties(dict(fields))
             bodies += [value for name in _TITLE_FIELDS if isinstance(value := fields.get(name), str)]
             values += _article_refs.strings(fields)
-    return bodies, values
+    return [*dict.fromkeys(bodies)], values
 
 
-def _article_fits(refs: list[_article_refs.Reference], item: dict[str, Any], *readers: Callable[[str], Any]) -> list[tuple[int, bool]]:
+def _article_fits(refs: list[_article_refs.Reference], item: dict[str, Any], *readers: Callable[[str], Any]) -> list[tuple[float, bool]]:
     """How well ``item`` is each asked article, and whether its own text starts with it."""
     texts, values = _article_texts(item, *readers)
     fits = [ref.fit(texts, values) for ref in refs]
@@ -962,7 +962,7 @@ def _article_fits(refs: list[_article_refs.Reference], item: dict[str, Any], *re
 
 
 def _find_article(
-    look: Callable[[str, list[str]], _Found], scopes: list[list[str]], ref: _article_refs.Reference, have: int,
+    look: Callable[[str, list[str]], _Found], scopes: list[list[str]], ref: _article_refs.Reference, have: float,
     home: str | None, read_node: Callable[[str], dict[str, Any] | None],
 ) -> tuple[dict[str, Any], _Found] | None:
     """The result that is the asked article itself, when its fit is above ``have`` (#1458).
@@ -970,9 +970,15 @@ def _find_article(
     A question about one article finds it, so ``look`` asks the two word searches such a question. The
     preferred pack comes first. Of equal fits one that starts with the article wins, then one in the pack ``home``,
     and then the first one. When the results already have one that can be the article, only a sure one is better.
+    When nothing is found, the last search is for a number that is stored with spaces: "제 72 조".
     """
     best, hit = (max(have, 2) if have >= ref.least(False) else have, True, True), None
-    for packs, query in itertools.product(scopes, ref.queries):
+    looks = [*itertools.product(scopes, ref.queries)]
+    if have < ref.least(False) and (spaced := re.sub("제([0-9]+)조", r"제 \1 조", ref.queries[-1])) != ref.queries[-1]:
+        looks.append((scopes[-1], spaced))
+    for at, (packs, query) in enumerate(looks):
+        if hit and at == len(scopes) * len(ref.queries):
+            break
         try:
             found = look(query, packs)
         except ReadError as exc:
@@ -985,7 +991,7 @@ def _find_article(
                 [(fit, begins)] = _article_fits([ref], item, found.parts.get, read_node)
             if fit >= ref.least(len(packs) > 1) and (key := (fit, begins, scope_pack_id(item) == home)) > best:
                 best, hit = key, (item, found)
-        if best[0] == 4:
+        if best[0] >= 3.5:
             break
     return hit
 
@@ -1011,7 +1017,7 @@ def _with_asked_articles(
     if not (refs := _article_refs.references(question)):
         return items, []
     pool = [*items]
-    fits: list[list[tuple[int, bool]]] = [[] for _ref in refs]
+    fits: list[list[tuple[float, bool]]] = [[] for _ref in refs]
 
     def read(at: int) -> None:
         for row, fit in zip(fits, _article_fits(refs, pool[at], functools.partial(parts_of, pool[at]), read_node)):
@@ -1019,22 +1025,33 @@ def _with_asked_articles(
 
     for at in range(len(pool)):
         read(at)
-    keep = {0} if items else set()
-    missing: list[tuple[_article_refs.Reference, int]] = []
-    for ref, row in zip(refs, fits):
-        best = max(row, default=(0, False))
-        if best[0] >= ref.least(False):
-            keep.add(row.index(best))
-        if best[0] < ref.enough(several):
-            missing.append((ref, best[0]))
+
+    def best(i: int) -> tuple[float, bool]:
+        return max(fits[i], default=(0, False))
+
+    # The place of the first result, and of the best result for each article.
+    places = {-1: 0} if items else {}
+
+    def settle() -> None:
+        places.update((i, fits[i].index(best(i))) for i, ref in enumerate(refs) if best(i)[0] >= ref.least(False))
+
+    settle()
+    missing = [i for i, ref in enumerate(refs) if best(i)[0] < ref.enough(several)]
     # Here the number is the asked one, and the law can look like another one.
     unsure = {at for row in fits for at, (fit, _begins) in enumerate(row) if fit}
     not_searched: list[str] = []
+    searches = 0
     home = scope_pack_id(items[0]) if items else None
-    for searches, (ref, have) in enumerate(missing):
-        if len(keep) >= limit or searches >= _ARTICLE_SEARCHES:
+    for i in missing:
+        ref, have = refs[i], best(i)[0]
+        if have >= ref.enough(several):  # A search for another article found it too.
+            continue
+        # One that does not tell its law gives its place to the asked article.
+        taken = {at for each, at in places.items() if each != i or have > 2}
+        if len(taken) >= limit or searches >= _ARTICLE_SEARCHES:
             not_searched += [] if have >= ref.least(False) else [ref.written]
             continue
+        searches += 1
         if (hit := find(ref, have, home, read_node)) is None:
             continue
         item, extra = hit
@@ -1044,17 +1061,21 @@ def _with_asked_articles(
             new, old = extra.parts[node_id], parts_of(pool[at], node_id) if at < len(pool) else None
             # Two articles can be two chunks of one node, and then they share its place.
             found.parts[node_id] = new if old is None else replace(
-                old, bodies=old.bodies + new.bodies, rows={**old.rows, **new.rows}, keyword_row=old.keyword_row or new.keyword_row)
+                old, bodies=old.bodies + [each for each in new.bodies if each not in old.bodies],
+                rows={**old.rows, **new.rows}, keyword_row=old.keyword_row or new.keyword_row)
         if at == len(pool):
             pool.append(item)
-        keep.add(at)
+        places[i] = at
         read(at)
+        settle()
+    # In two places the last one is just behind the first result, and what looks like another law does not come there.
+    keep = {at for i, at in places.items() if i < 0 or at < len(items) or limit > 2 or fits[i][at][0] >= 2}
     others = sorted((at for at in range(len(items)) if at not in keep), key=lambda at: at not in unsure)
     keep.update(others[:limit - len(keep)])
     first = [min(keep)] if keep else []
-    for ref, row in zip(refs, fits):
+    for i, (ref, row) in enumerate(zip(refs, fits)):
         # In several packs a number without a law can be of any law, so only a result of the question itself goes up.
-        if ref.laws or not several or all(ref is not each for each, _have in missing):
+        if ref.laws or not several or i not in missing:
             first += sorted((at for at in keep if row[at][0] > 2), key=lambda at: (row[at], -at))[-1:]
     order = [*dict.fromkeys((*first, *sorted(keep)))]
 

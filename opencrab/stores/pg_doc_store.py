@@ -45,6 +45,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from opencrab.observability.db_errors import safe_error_text
+from opencrab.ontology.article_refs import index_words
 from opencrab.ontology.text_cues import Word, question_words, readings
 from opencrab.stores._graph_common import IDENT_RE as _SCHEMA_IDENT_RE
 from opencrab.stores._graph_common import decode_properties
@@ -109,6 +110,8 @@ def _search_words(query: str) -> list[list[tuple[str | None, str]]]:
             choices.append((_any_of(reading.shown), _any_of((*written, *reading.forms, *unclear))))
             unclear += reading.unclear
         found.append([*choices[:-1], (None, choices[-1][1] if choices else _any_of(written))])
+    # "제 72 조" is three common words, and only their order tells the article (#1475).
+    found += [[(None, " <-> ".join(f"'{word}'" for word in each.split()))] for each in index_words(query) if each.startswith("제 ")]
     return found
 
 
