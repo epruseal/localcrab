@@ -78,7 +78,7 @@ def _plan(db, manifest, dst, principal, notes, errors, blocked, graph_store):
         kind = row["node_type"] if axis == "nodes" else row["relation"] if axis == "edges" else "source"
         orig = row[name]
         if axis != "sources":
-            orig = remap.edge_content(orig) if axis == "edges" else remap.node_content(orig, old)
+            orig = remap.edge_content(orig) if axis == "edges" else remap.node_content(orig)
         try:
             canonicalize_pack_alias(orig)  # The row still has the name of the source pack.
         except ValueError:

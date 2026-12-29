@@ -434,7 +434,7 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
     # 중첩 값이 우선한다 — 정본 위치가 중첩이기 때문이다(schema.absorb_legacy_top_level 정본,
     # cloud.py 도 같은 함수를 쓴다 — 22c82c6). flatten_props 는 값 단위
     # 변환이라 흡수 전/후 어느 시점에 적용해도 최종 승자 값은 같다.
-    # statement 폴백은 흡수 전 값(_nested_only)만 본다(아래 사유).
+    # statement를 지어 넣을 재료는 흡수 전 값(_nested_only)에서만 찾는다(아래 사유).
     _nested_only = flatten_props(row.get("properties") or {})
     raw_props = absorb_legacy_top_level(row)
     # 노드의 공간과 다른 속성 ``space``는 저장하지 않는다. 문서와 벡터의 글에만 남기 때문이다(#1169).
@@ -456,10 +456,8 @@ def transform_node(pack_name: str, row: dict) -> tuple[str, str, str, dict]:
         props["title"] = label
     if node_type in ("Team", "Org", "Outcome", "Lever") and not props.get("name"):
         props["name"] = label
-    # 발동 조건도 _nested_only로 본다. 흡수 후 props를 보면, 최상위에 statement 키를 가진
-    # 팩이 생기는 순간 흡수분이 그대로 statement가 되어 같은 무음 변경이 재발한다
-    # (현재 데이터에는 최상위 statement 0건이라 미발현, 2026-08-04 검증 지적).
-    if node_type in ("Claim", "CollectionCompleteness", "Covariate") and not _nested_only.get("statement"):
+    # 최상위에 적은 statement는 다른 속성처럼 받는다(#1462). 문장이 어디에도 없을 때만 지어 넣는다.
+    if node_type in ("Claim", "CollectionCompleteness", "Covariate") and not props.get("statement"):
         # 폴백 소스는 _nested_only(정본 위치)만 본다. 레거시 최상위 흡수분을 여기 끌어들이면
         # 이미 적재된 Claim의 statement가 여러 팩에서 조용히 바뀐다. 실측 확인 결과 그 변화가
         # 개선이 아니었다: 완결 문장인 label이 짧은 명사구인 description으로 대체되는

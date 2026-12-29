@@ -72,7 +72,7 @@ from opencrab.common.graph_identity import (
     prepare_node,
 )
 from opencrab.common.ids import time_ordered_id
-from opencrab.common.json_walk import reject_nul
+from opencrab.common.json_walk import reject_nul, same_json
 from opencrab.common.pack_tags import RETIRED_KEYS, strip_retired_keys
 from opencrab.common.timefmt import utc_seconds
 from opencrab.grammar.manifest import SPACES, space_for_node_type
@@ -3676,7 +3676,7 @@ def _node_state(graph, node_type, node_id, space, props, live, doc_node_spaces, 
     #
     # | 저장소                          | same 뒤 어긋날 수 있는가 | 잡는 조건                                    |
     # |----------------------------------|--------------------------|-----------------------------------------------|
-    # | graph(노드+인접 edge 타입 스냅샷) | 그렇다(그래프 쓰기 실패) | file_cmp==live_cmp, live[1]==cmp_space(P1-A, #379 재검토). edge 타입 스냅샷은 노드 갱신과 같은 트랜잭션(_sql_graph_base.py, neo4j_store.py)이라 독립 축이 아니다 |
+    # | graph(노드+인접 edge 타입 스냅샷) | 그렇다(그래프 쓰기 실패) | same_json(file_cmp, live_cmp), live[1]==cmp_space(P1-A, #379 재검토). edge 타입 스냅샷은 노드 갱신과 같은 트랜잭션(_sql_graph_base.py, neo4j_store.py)이라 독립 축이 아니다 |
     # | docs(행 존재, 일반 노드)          | 그렇다                   | doc_row_missing(R2)                            |
     # | docs(행 존재/공간 잔재, 앵커)     | **그렇다(의도적 미검사, 이번 라운드가 만든 gap 아님)** | 없음. F4-b 가 doc_node_spaces 조회에서 앵커를 빼고, R2 가 doc_row_missing 에도 같은 제외를 걸어 그 오탐(앵커마다 매 런 행 부재로 오판)을 막았다 |
     # | docs(공간 잔재, 일반 노드)        | 그렇다                   | _cleanup_stale_doc_spaces(F4-c)                |
@@ -3699,7 +3699,7 @@ def _node_state(graph, node_type, node_id, space, props, live, doc_node_spaces, 
     # docs(행 존재, 일반 노드) 행의 재발 여부는 `load_nodes_incremental`의 `n_doc_recovered`
     # 집계 경고로 관측한다(#301). doc 쓰기가 지속 실패 중이면 이 값이
     # 매 런 0 아래로 안 떨어진다.
-    if not (live[0] == cmp_node_type and file_cmp == live_cmp and live[1] == cmp_space):
+    if not (live[0] == cmp_node_type and same_json(file_cmp, live_cmp) and live[1] == cmp_space):
         return _NodeState(space)
 
     # R2(#142 재리뷰): graph 는 same 이어도 이번 space 의 doc 행이
@@ -3745,6 +3745,15 @@ def _chunk_text_change(live, text) -> str | None:
     if live is None:
         return "new"
     return "txt" if live[0] != text else None
+
+
+def _same_chunk_meta(stored: dict, meta: dict) -> bool:
+    if same_json(stored, meta):
+        return True
+    try:  # JSONB가 돌려주는 10**23은 파이썬에서 1e23과 같지 않다.
+        return _canon_json(stored) == _canon_json(meta)
+    except (ValueError, RecursionError):
+        return False
 
 
 @_loader_write_boundary
@@ -5257,7 +5266,7 @@ def load_chunks_incremental(
                 b_texts.append(row["text"])
                 b_metas.append(meta)
                 b_kinds.append(change)
-            elif strip_retired_keys(live[1]) != meta:
+            elif not _same_chunk_meta(strip_retired_keys(live[1]), meta):
                 try:
                     with (write_unit() if atomic else contextlib.nullcontext()):
                         _filter_chunk_owners(docs, pack_name, [chunk_id])

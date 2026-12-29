@@ -948,3 +948,17 @@ def test_h4_reads_general_edges_to_revisions_again(env, monkeypatch):
     assert out["status"] == "partial", out
     assert out["error"].startswith("H4 post-write verification found leaked references"), out
     assert "node_id='g1'" in out["error"]
+
+
+def test_a_version_target_keeps_its_node_id_property(env):
+    """#1462: 원본에 적힌 대상에만 사본의 id로 바꿔 싣는다."""
+    builder = OntologyBuilder(env.graph, env.docs, env.sql, vec=env.vec)
+    with principal_scope(env.principal):
+        for lid, extra in (("law:A", {"node_id": "law:A"}), ("law:B", {})):
+            builder.add_node("resource", "Document", lid, {"title": f"{lid} title", **extra}, pack_id=PACK)
+            history(env, lid)
+    assert fork(env, PACK, new_pack_id="copy")["status"] == "ok"
+    made = {row["props"]["title"]: row["props"] for row in env.graph.export_nodes_scoped(["copy"], 100)
+            if row["props"].get("title", "").startswith("law:")}
+    assert made["law:A title"]["node_id"] == made["law:A title"]["id"] != "law:A"
+    assert "node_id" not in made["law:B title"]

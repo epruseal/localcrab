@@ -1484,3 +1484,17 @@ def test_legacy_pack_name(tmp_path, monkeypatch, layout):
         e.delete(old)
         assert not e.graph.get_nodes_by_id("leaf")
         assert importer.import_pack(e.cfg, path, "새정원", apply=True)["status"] == "ready"
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_an_import_with_new_ids_keeps_a_node_id_property(tmp_path, monkeypatch, layout):
+    """#1462: 원본에 적힌 것만 새 id로 바꿔 싣는다."""
+    path = tmp_path / "garden.zip"
+    with _target(tmp_path, monkeypatch, layout) as e:
+        with principal_scope(e.principal):
+            for key, extra in (("tree", {"node_id": "tree"}), ("leaf", {})):
+                assert e.builder.add_node("concept", "Concept", key, {"name": key, **extra}, pack_id=PACK)["stores"]["graph"] == "ok"
+        export.export_pack(e.cfg, PACK, path)
+        assert importer.import_pack(e.cfg, path, "copy", new_ids=True, apply=True)["status"] == "ready"
+        made = {row["props"].get("name"): row["props"] for row in e.graph.export_nodes_scoped(["copy"], 100)}
+        assert made["tree"]["node_id"] == made["tree"]["id"] != "tree" and "node_id" not in made["leaf"]

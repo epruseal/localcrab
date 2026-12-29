@@ -18,6 +18,22 @@ def _children(value: Any) -> Any:
     return value if isinstance(value, (list, tuple)) else ()
 
 
+def same_json(left: Any, right: Any) -> bool:
+    """``==`` that tells a boolean from a number at every depth. 1 and 1.0 stay equal."""
+    if left != right:
+        return False
+    stack: list[Any] = [([left], [right])]
+    while stack:
+        a, b = stack.pop()
+        for x, y in ((a[key], b[key]) for key in a) if isinstance(a, dict) else zip(a, b):
+            if type(x) is not type(y):
+                if bool in (type(x), type(y)):
+                    return False
+            elif isinstance(x, (dict, list)):
+                stack.append((x, y))
+    return True
+
+
 def nested_deeper_than(value: Any, limit: int) -> bool:
     """True when ``value`` has more than ``limit`` levels of objects and lists."""
     level = [value] if isinstance(value, (dict, list, tuple)) else []

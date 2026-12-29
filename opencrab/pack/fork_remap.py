@@ -366,12 +366,9 @@ def remap_props(
     return _remap_reference_keys(props, mapping, src_pack=src_pack, dst_pack=dst_pack)
 
 
-def node_content(props: Mapping[str, Any], node_id: str) -> dict[str, Any]:
-    """저장소의 신원 필드를 뺀 노드의 속성."""
-    return {
-        key: value for key, value in props.items()
-        if key not in _NODE_FIELDS and not (key == "node_id" and value == node_id)
-    }
+def node_content(props: Mapping[str, Any]) -> dict[str, Any]:
+    """저장소의 신원 필드를 뺀 노드의 속성. ``node_id``는 사용자가 적은 속성이라 두고 ``remap_props``가 바꾼다(#1462)."""
+    return {key: value for key, value in props.items() if key not in _NODE_FIELDS}
 
 
 def edge_content(props: Mapping[str, Any]) -> dict[str, Any]:
