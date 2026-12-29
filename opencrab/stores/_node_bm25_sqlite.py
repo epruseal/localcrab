@@ -941,12 +941,16 @@ def _search(
         scored.sort(key=lambda c: -c[0])
         return scored
 
-    def with_respelled(scored: list[tuple]) -> list[tuple]:
-        """``scored`` with the documents of ``respelled`` and their better scores (#1332). No document loses, so the best ones stay."""
+    def with_respelled(scored: list[tuple], sure_of: int = 0) -> list[tuple]:
+        """``scored`` with the documents of ``respelled`` and their better scores (#1332). Only a document whose text
+        differs from the index can lose (#1480). Then the first ``sure_of`` can need one that the pruner left out."""
         if not updated:
             return scored
         own = [(respelled.score(key, q_terms, idf, avgdl, slots), upd, *key) for key, upd in updated.items()]
-        return in_order([*(each for each in scored if each[2:] not in updated), *(each for each in own if each[0] > 0)])
+        merged = in_order([*(each for each in scored if each[2:] not in updated), *(each for each in own if each[0] > 0)])
+        if 0 < sure_of <= len(scored) and (len(merged) < sure_of or merged[sure_of - 1][0] < scored[sure_of - 1][0]):
+            raise _prune.PruneFallbackError("respelled score")
+        return merged
 
     def full_scored() -> list[tuple]:
         tf_by_doc: dict[int, dict[str, int]] = defaultdict(dict)
@@ -1064,19 +1068,27 @@ def _search(
         and os.getenv("OPENCRAB_BM25_PRUNE", "1") != "0"
         and _prune.eligible(len(q_terms), sum(cfs.values()), limit, indexed)
     ):
-        try:
-            pruned = _prune.select(
-                conn, row_to_node,
-                names={"fts": FTS, "vinst": VINST, "docs": DOCS},
-                q_terms=q_terms, idf=indexed, df=dfs, cf=cfs, avgdl=avgdl,
-                pack_set=pack_set, spaces=spaces, limit=limit,
-                max_text_chars=max_text_chars,
-                node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=session,
-                row_cond=row_cond, slots=slots, scope=scope,
-            )
-            return render(with_respelled(pruned), strict=True), warnings
-        except _prune.PruneFallbackError as exc:
-            logger.warning("node BM25 pruned search fell back to the full scan: %s", exc.reason)
+        cache, stale = session, ("stale",)
+        for read_texts in (True, False) if cache is None or cache.scope_get(stale) is None else (False,):
+            try:
+                pruned = _prune.select(
+                    conn, row_to_node,
+                    names={"fts": FTS, "vinst": VINST, "docs": DOCS},
+                    q_terms=q_terms, idf=indexed, df=dfs, cf=cfs, avgdl=avgdl,
+                    pack_set=pack_set, spaces=spaces, limit=limit,
+                    max_text_chars=max_text_chars,
+                    node_terms=node_terms, node_columns=_NODE_COLUMNS, cache=cache,
+                    row_cond=row_cond, slots=slots, scope=scope, read_texts=read_texts,
+                )
+                return render(with_respelled(pruned, limit), strict=True), warnings
+            except _prune.StaleTextError as exc:
+                logger.warning("node BM25 search uses the index only: the text of %d candidates differs from it", exc.args[0])
+                # The arrays of the next pass change which texts a later search reads, so that one reads none.
+                if cache is not None and not cache.scope_put(stale, (1,)):
+                    cache = None
+            except _prune.PruneFallbackError as exc:
+                logger.warning("node BM25 pruned search fell back to the full scan: %s", exc.reason)
+                break
     return render(with_respelled(full_scored()), strict=False), warnings
 
 

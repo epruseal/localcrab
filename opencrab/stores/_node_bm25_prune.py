@@ -49,6 +49,10 @@ class PruneFallbackError(Exception):
         self.reason = reason
 
 
+class StaleTextError(Exception):
+    """The current text of this many candidates has other terms than the index (#1480)."""
+
+
 RowToNode = Callable[[Any], dict[str, Any]]
 
 
@@ -247,6 +251,7 @@ def select(
     row_cond: str | None = None,
     slots: Slots | None = None,
     scope: Any | None = None,
+    read_texts: bool = True,
 ) -> list[tuple[float, str, str, str]]:
     """Return ``(score, updated_at, space, node_id)`` in search order.
 
@@ -259,6 +264,8 @@ def select(
     ``slots`` are the terms that say one name or word; a document gets one share for them (#1062, #1154).
     ``scope`` is a ``_node_bm25_scope.ScopeDocs`` or ``None``. With it, the documents of a term come
     from the MATCH set that the scope df read (#1215).
+    ``read_texts`` lets the search count terms in the current text of a candidate. When one text differs
+    from the index, the others are in doubt too: ``StaleTextError`` asks for a search without texts (#1480).
     """
     slots = slots or {}
     fts, vinst, docs = names["fts"], names["vinst"], names["docs"]
@@ -292,6 +299,9 @@ def select(
         ok = scope.accepted(keys, spaces, row_cond)
         return keys[ok], dl[ok]
 
+    def text_cost(dls: np.ndarray) -> float:
+        return _retok_cost(dls) if read_texts else math.inf
+
     def scan_cf(term: str) -> int:
         """Occurrences that a scan of ``term`` reads. None when its arrays are cached."""
         return 0 if cache is not None and cache.has_postings(term) else cf[term]
@@ -313,6 +323,7 @@ def select(
         for key, space, node_id in _doc_rows(conn, docs, "space, node_id", keys):
             where[int(key)] = (space, node_id)
         scanned = cand.tfs_of(idx)
+        stale = 0
         for i, (j, key) in enumerate(zip(idx, keys)):
             if key not in where:
                 raise PruneFallbackError("docs row")
@@ -322,17 +333,17 @@ def select(
             if row is None:
                 raise PruneFallbackError("node row")
             terms = node_terms(row_to_node(row), max_text_chars)
-            if len(terms) != int(cand.dls[j]):
-                raise PruneFallbackError("dl")
             tf_map = Counter(t for t in terms if t in want)
-            for term, tfs in scanned.items():
-                if tf_map.get(term, 0) != tfs[i]:
-                    raise PruneFallbackError("tf")
-            if must_hold is not None and j >= first_new and tf_map.get(must_hold, 0) <= 0:
-                raise PruneFallbackError("match without term")
+            stale += (len(terms) != int(cand.dls[j]) or any(tf_map[term] != tfs[i] for term, tfs in scanned.items())
+                      or (must_hold is not None and j >= first_new and not tf_map[must_hold]))
             cand.exact[j] = bm25_score(q_terms, tf_map, idf, int(cand.dls[j]), avgdl, slots)
             cand.has_exact[j] = True
         log["retokenised"] += len(keys)
+        if stale:
+            # The texts do not tell whether a scan missed a document that came later (#1215). The postings do.
+            if any(_lookup(*postings(term), cand.keys[idx]).tolist() != tfs for term, tfs in scanned.items()):
+                raise PruneFallbackError("tf")
+            raise StaleTextError(stale)
 
     def add_tf(term: str, tf: np.ndarray) -> None:
         rows = np.flatnonzero((tf > 0) & ~cand.has_exact)
@@ -358,7 +369,7 @@ def select(
         if cand.keys.size:
             top = _topk_index(cand.lower(), k)
             top = top[~cand.has_exact[top]]
-            if 0 < top.size <= SEED_MAX and _retok_cost(cand.dls[top]) <= SEED_BUDGET_US:
+            if 0 < top.size <= SEED_MAX and text_cost(cand.dls[top]) <= SEED_BUDGET_US:
                 retokenise(top)
             theta = _kth(cand.lower(), k)
             upper = np.where(cand.has_exact, cand.exact, cand.part + rest)
@@ -367,7 +378,7 @@ def select(
         nonexact = np.flatnonzero(~cand.has_exact)
         if closed:
             scan_cost = SCAN_US * sum(scan_cf(t) for t in pending)
-            if _retok_cost(cand.dls[nonexact]) <= scan_cost:
+            if text_cost(cand.dls[nonexact]) <= scan_cost:
                 if nonexact.size:
                     retokenise(nonexact)
                 break
@@ -380,7 +391,7 @@ def select(
         term = pending.pop(0)
         new_keys, new_dl = new_docs(term)
         log["admitted"] += new_keys.size
-        if _retok_cost(new_dl) + _retok_cost(cand.dls[nonexact]) < SCAN_US * scan_cf(term):
+        if text_cost(new_dl) + text_cost(cand.dls[nonexact]) < SCAN_US * scan_cf(term):
             start = cand.keys.size
             cand.add(new_keys, new_dl)
             idx = np.concatenate((nonexact, np.arange(start, cand.keys.size)))
