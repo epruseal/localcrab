@@ -1025,9 +1025,9 @@ def _with_asked_articles(
         ids = _held_ids(item)
         at = next((at for at, other in enumerate([*items, *added]) if ids & _held_ids(other)), None)
         for node_id in ids & extra.parts.keys():
-            new, old = extra.parts[node_id], found.parts.get(node_id)
+            new, old = extra.parts[node_id], parts_of([*items, *added][at], node_id) if at is not None else None
             # Two articles can be two chunks of one node, and then they share its place.
-            found.parts[node_id] = new if at is None or old is None else replace(
+            found.parts[node_id] = new if old is None else replace(
                 old, bodies=old.bodies + new.bodies, rows={**old.rows, **new.rows}, keyword_row=old.keyword_row or new.keyword_row)
         if at is None:
             added.append(item)
@@ -2524,8 +2524,9 @@ class HybridQuery:
                     return parts
                 revision = node_id in blocks
                 return _with_own_source(
-                    node_id, parts, {"pack_id": scope_pack_id(item)}, functools.partial(read_shown, node_id), source_rows,
-                    proof_packs, spaces=None if revision else spaces, revision=revision)
+                    node_id, parts, {**(item.get("metadata") or {}), "pack_id": scope_pack_id(item)},
+                    functools.partial(read_shown, node_id), source_rows, proof_packs,
+                    spaces=None if revision else spaces, revision=revision)
 
             before = merged
             merged, not_searched = _with_asked_articles(

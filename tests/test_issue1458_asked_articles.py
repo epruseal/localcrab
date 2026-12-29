@@ -371,6 +371,23 @@ def test_an_article_already_here_keeps_its_place(dep, tmp_path):  # noqa: F811
     assert [*got] == ["guide0", "book", "a72"] and "제73조(등록)" in got["book"]["text"]
 
 
+def test_a_new_chunk_does_not_hide_the_source_of_its_node(dep, tmp_path):  # noqa: F811
+    """답을 만들 때만 읽는 원문의 조문은, 그 노드에 다른 조각을 더해도 남는다."""
+    _node(dep, "book", {"title": f"{TOPIC} 온실관리법"})
+    _load(dep, tmp_path, PACK, [_chunk("book", "제72조(점검)\n점검", "book"), _chunk("book73", "제73조(등록)\n등록", "book")])
+    with _first(dep.hybrid, "book"), _titles_only(dep.hybrid):
+        got, warnings = _query(dep, "온실관리법 제72조와 제73조", limit=3)
+    assert [*got] == ["book"] and not warnings and all(text in got["book"]["text"] for text in ("제72조(점검)", "제73조(등록)"))
+
+
+def test_an_article_of_a_law_with_the_same_last_word_does_not_stop_the_warning(dep, tmp_path):  # noqa: F811
+    _fill(dep, tmp_path, {**GUIDES, "n3": "국가공무원 복무규정 제3조(근무)\n국가 근무", "l1": "지방공무원 복무규정 제1조(목적)\n지방 목적"})
+    with _first(dep.hybrid, "guide0", "n3", "l1"):
+        got, warnings = _query(dep, "지방공무원 복무규정 제3조")
+        assert [*got] == ["guide0", "n3", "l1"] and "복무규정 제3조" in _line(warnings)
+        assert not _query(dep, "국가공무원 복무규정 제3조")[1] and not _query(dep, "복무규정 제3조")[1]
+
+
 def test_a_revision_of_the_asked_time_comes_in(versions):  # noqa: F811
     times = {"now": {}, "old": {"valid_from": "2020-01-01", "valid_to": "2021-01-01"}}
     now, old = (
@@ -447,7 +464,7 @@ def test_a_failed_word_search_leaves_the_answer(dep, tmp_path):  # noqa: F811
     ("건설기술 진흥법 제12조와 시행령 제71조", ["건설기술 진흥법 제12조", "건설기술 진흥법 시행령 제71조"]),
     ("온실관리법 제3조와 진흥법 제4조", ["온실관리법 제3조", "진흥법 제4조"]),
     ("감리기준 제3조, 제4조와 온실관리법 제71조", ["감리기준 온실관리법 제3조", "감리기준 온실관리법 제4조", "온실관리법 제71조"]),
-    ("정보시스템 감리기준 점검 제3조", ["감리기준 제3조"]), ("온실관리법 안전점검기준 대상 제3조", ["온실관리법 제3조"]),
+    ("정보시스템 감리기준 점검 제3조", ["정보시스템 감리기준 제3조"]), ("온실관리법 안전점검기준 대상 제3조", ["온실관리법 제3조"]),
     ("건설기술 진흥법 제3조, 소방산업 진흥법 제3조", ["건설기술 진흥법 제3조", "소방산업 진흥법 제3조"]),
     ("제3조의 2가지 요건과 제3조", ["제3조"]), ("예산은 3조, 안전점검 기준", []),
 ])
@@ -478,9 +495,22 @@ GONG = "공공기관의 운영에 관한 법률"
     ("공공기관 운영에 관한 법률 제3조", f"{GONG} 제3조(정의)", (), 4),
     ("시설물의 안전 및 유지관리에 관한 특별법 제7조", "시설물의 안전 및 유지관리에 관한 특별법 제7조(점검)", (), 4),
     ("온실 안전에 관한 법률 제3조", f"{GONG} 제3조(정의)", (), 1),
+    ("산업안전보건기준에 관한 규칙 제2조", "산업안전보건기준에 관한 규칙 제2조(적용)", (), 4),
+    ("산업안전보건기준에 관한 규칙 제2조", "산업안전보건법 제2조(정의)", (), 1),
+    ("산업안전보건법 제2조", "산업안전보건기준에 관한 규칙 제2조(적용)", (), 1),
+    ("휴가 근로기준법 제60조", "현행 근로기준법 제60조(휴가)", (), 4), ("휴가 근로기준법 시행령 제60조", "현행 근로기준법 시행령 제60조(휴가)", (), 4),
+    ("휴가 근로기준법 시행령 제60조", "현행 근로기준법 제60조(휴가)", (), 1), ("민법 제1조,형법 제72조", "형법 제72조(업무)", (), 4),
     # 줄인 이름은 확실하지 않다.
     ("산안법 제4조", "산업안전보건법 제4조(정부)", (), 2), ("산안법 제4조", "산업안전보건법 시행령 제4조(정부)", (), 1),
     ("산안법 시행령 제4조", "산업안전보건법 시행령 제4조(정부)", (), 2), ("중처법 제4조", "중대재해 처벌 등에 관한 법률 제4조(의무)", (), 2),
+    ("공공기관운영법 시행령 제3조", f"{GONG} 시행령 제3조(정의)", (), 2), ("공공기관운영법 제3조", f"{GONG} 시행령 제3조(정의)", (), 1),
+    ("공공기관운영법 제3조", "공공기관 회계법 제3조(정의)", (), 1),
+    # 제목이 놓인 길과 위의 줄도 법을 말한다.
+    ("온실관리법 제72조", "온실관리법 > 제4장 시설 > 제72조(업무)", (), 4), ("온실관리법 제72조", "온실관리법 시행령 > 제4장 시설 > 제72조(업무)", (), 1),
+    ("온실관리법 시행령 제72조", "법령 > 온실관리법 > 온실관리법 시행령 > 제72조(업무)", (), 4), ("온실관리법 제72조", "온실관리법 > 시설기준 > 제72조(업무)", (), 4),
+    ("온실관리법 제72조", "온실관리법 시행령\n제4장 시설\n제72조(업무)\n한다.", (), 1), ("온실관리법 제72조", "온실관리법\n제72조(업무)\n한다.", (), 4),
+    ("온실관리법 제72조", "제72조(업무)\n농장관리법\n한다.", (), 2), ("온실관리법 제72조", "온실관리법 제72조【업무】", (), 4),
+    ("온실관리법 시행령 제71조와 동법 제72조", "온실관리법 제72조(업무)", (), 4), ("온실관리법 시행령 제71조와 동법 제72조", "온실관리법 시행령 제72조(업무)", (), 1),
     # 법이 글에 없으면 제목이나 다른 값이 말한다.
     ("온실관리법 제72조", "제72조(업무)", (), 2), ("온실관리법 제72조", "제72조(업무)", ("온실관리법",), 4), ("온실관리법 제72조", "제72조(업무)", ("농장관리법",), 1),
     ("민법 제3조", "제3조(목적)", ("민법",), 4), ("민법 제3조", "제3조(목적)", ("형법",), 1), ("건축법 제3조", "제3조(목적)", ("도로법",), 1),
@@ -490,7 +520,7 @@ GONG = "공공기관의 운영에 관한 법률"
     ("안전점검기준 제3조", "온실관리법 제3조(목적)", (), 1),
 ])
 def test_what_is_the_article_itself(question, body, values, fit):
-    [ref] = article_refs.references(question)
+    ref = article_refs.references(question)[-1]
     assert ref.fit([body], values) == fit
     assert ref.fit([body], values) >= ref.least(False) or fit < 2
 
@@ -503,10 +533,11 @@ def test_a_law_name_with_a_particle(name):
     assert [ref.fit([f"{law} 제72조(업무)"], ()) for law in ("온실관리법 시행령", "온실관리법", "농장관리법 시행령")] == [4, 1, 1]
 
 
-def test_a_long_question_is_read_in_a_short_time():
+@pytest.mark.parametrize("unit", ["안전점검 시설기준은 온실관리법 제71조에서 정한 대상 ", "온실관리법 제71조, "])
+def test_a_long_question_is_read_in_a_short_time(unit):
     """읽는 시간이 길이의 제곱으로 늘지 않는다."""
     def seconds(times: int) -> float:
-        question = "온실관리법 제71조 " + "안전점검 시설기준은 온실관리법에서 정한 대상 " * times
+        question = unit * times
         start = time.perf_counter()
         assert len(article_refs.references(question)) == 1
         return time.perf_counter() - start
