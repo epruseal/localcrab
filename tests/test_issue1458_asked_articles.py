@@ -127,7 +127,7 @@ def test_the_table_of_the_issue(law_pack, monkeypatch):
         assert scores == sorted(scores, reverse=True)
         missing = wanted - set(_ids(before))
         lost += len(missing)
-        if not missing:
+        if not wanted:
             assert _whole(got) == _whole(before), question
     assert lost, "고치기 전에는 빠지는 조문이 있다"
 
@@ -270,9 +270,10 @@ def test_the_preferred_pack_comes_first_and_then_all_packs(dep, tmp_path):  # no
     dep.embedder.calls.clear()
     with patch.object(dep.hybrid, "_fts_search", wraps=dep.hybrid._fts_search) as search, _first(dep.hybrid):
         got = dep.hybrid.query(f"{TOPIC} 제72조 제73조", pack_ids=[PACK, SECOND], limit=4, prefer_pack=True)
-    assert got.selected_packs[0]["pack_id"] == PACK and _ids(got)[2:] == ["own", "only"]
+    assert got.selected_packs[0]["pack_id"] == PACK and _ids(got)[2:] == ["own", "only"]  # 이름이 없으면 앞에 두지 않는다.
     assert [(call.args[0], call.kwargs["pack_ids"]) for call in search.call_args_list[2:]] == [
-        ("제72조", [PACK]), ("제73조", [PACK]), ("제73조", [PACK, SECOND])]
+        ("시기 절차 계획서 보고서 제72조", [PACK]), ("시기 절차 계획서 보고서 제73조", [PACK]),
+        ("제73조", [PACK]), ("시기 절차 계획서 보고서 제73조", [PACK, SECOND])]
     assert len(dep.embedder.calls) == 1
     # 어느 법인지 적히지 않은 조문은 팩 여럿을 함께 찾을 때 넣지 않는다.
     with _first(dep.hybrid):
@@ -285,7 +286,7 @@ def test_a_named_article_of_another_pack_is_better_than_one_of_an_unknown_law(de
     _fill(dep, tmp_path, {"named": "온실관리법 제72조(등록)\n등록한다."}, pack=SECOND)
     with _first(dep.hybrid):
         got = dep.hybrid.query(f"{TOPIC} 온실관리법 제72조", pack_ids=[PACK, SECOND], limit=4, prefer_pack=True)
-    assert got.selected_packs[0]["pack_id"] == PACK and _ids(got)[-1] == "named" and "bare" not in _ids(got)
+    assert got.selected_packs[0]["pack_id"] == PACK and _ids(got)[1] == "named" and "bare" not in _ids(got)
 
 
 def test_an_unnamed_article_in_the_window_does_not_hide_the_named_one(dep, tmp_path):  # noqa: F811
@@ -295,7 +296,7 @@ def test_an_unnamed_article_in_the_window_does_not_hide_the_named_one(dep, tmp_p
     for prefer in (True, False):
         with _first(dep.hybrid, "bare", *GUIDES):
             got = dep.hybrid.query(f"{TOPIC} 온실관리법 제72조", pack_ids=[PACK, SECOND], limit=4, prefer_pack=prefer)
-        assert _ids(got) == ["bare", "guide0", "guide1", "named"]
+        assert _ids(got) == ["bare", "named", "guide0", "guide1"]
     with patch.object(dep.hybrid, "_fts_search", wraps=dep.hybrid._fts_search) as search, _first(dep.hybrid, "bare", *GUIDES):
         got = dep.hybrid.query(f"{TOPIC} 온실관리법 제72조", pack_ids=[PACK], limit=4)
     assert _ids(got) == ["bare", "guide0", "guide1", "guide2"] and search.call_count == 1
@@ -315,7 +316,7 @@ def test_a_source_that_only_the_answer_reads_counts(dep, tmp_path):  # noqa: F81
     _fill(dep, tmp_path, {"b73": "제73조(신고)\n신고"}, {"b73": "온실관리법 제73조(신고)"})
     with _first(dep.hybrid, "guide0", "guide1", "own"), _titles_only(dep.hybrid):
         got, _warnings = _query(dep, "제72조", limit=3)
-        assert [*got] == ["guide0", "guide1", "own"] and "제72조(업무)" in got["own"]["text"]
+        assert [*got] == ["guide0", "own", "guide1"] and "제72조(업무)" in got["own"]["text"]
         got, _warnings = _query(dep, "제72조 제73조", limit=3)
         assert [*got] == ["guide0", "own", "b73"]
         with patch.object(dep.hybrid, "_search", wraps=dep.hybrid._search) as search:
@@ -344,7 +345,7 @@ def test_many_citations_do_not_hide_the_article(dep, tmp_path):  # noqa: F811
     _fill(dep, tmp_path, {**GUIDES, **cites, "own": own})
     with _first(dep.hybrid):
         got, _warnings = _query(dep, "온실관리법 제72조")
-    assert [*got][-1] == "own"
+    assert [*got][1] == "own"
 
 
 def test_two_chunks_of_one_node_share_its_place(dep, tmp_path):  # noqa: F811
@@ -353,7 +354,7 @@ def test_two_chunks_of_one_node_share_its_place(dep, tmp_path):  # noqa: F811
     _load(dep, tmp_path, PACK, [*(_chunk(key, text, key) for key, text in GUIDES.items()), *chunks])
     with _first(dep.hybrid):
         got, warnings = _query(dep, "온실관리법 제71조 제72조 제73조")
-    assert [*got] == ["guide0", "guide1", "guide2", "book"] and not warnings
+    assert [*got] == ["guide0", "book", "guide1", "guide2"] and not warnings
     assert all(f"제{n}조(신고)\n{n}일" in got["book"]["text"] for n in (71, 72, 73))
 
 
@@ -365,7 +366,7 @@ def test_an_article_already_here_keeps_its_place(dep, tmp_path):  # noqa: F811
     _load(dep, tmp_path, PACK, [_chunk("book1", f"{TOPIC} 머리말", "book"), _chunk("book73", "제73조(등록)\n등록", "book")])
     with _first(dep.hybrid, "guide0", "guide1", "q71"):
         got, _warnings = _query(dep, "국토이용법 제71조, 온실관리법 제72조", limit=3)
-    assert [*got] == ["guide0", "q71", "a72"]
+    assert [*got] == ["guide0", "a72", "q71"]
     with _first(dep.hybrid, "guide0", "guide1", "book"), _titles_only(dep.hybrid):
         got, _warnings = _query(dep, "온실관리법 제73조 제72조", limit=3)
     assert [*got] == ["guide0", "book", "a72"] and "제73조(등록)" in got["book"]["text"]
@@ -410,7 +411,7 @@ def test_the_first_result_stays_and_the_order_of_the_question_decides(dep, tmp_p
     _fill(dep, tmp_path, {**GUIDES, **rows})
     with _first(dep.hybrid, "guide0", "guide1", "guide2", "a75", "guide3"):
         got, warnings = _query(dep, "별표13 제72조 제75조 제74조 제71조", limit=5)
-    assert [*got] == ["guide0", "a75", "annex", "a72", "a74"]
+    assert [*got] == ["guide0", "annex", "a72", "a75", "a74"]
     assert [r["score"] for r in got.values()] == sorted((r["score"] for r in got.values()), reverse=True)
     assert warnings == ["question: the search did not look for 제71조; use a larger limit or ask for fewer articles at a time"]
 
@@ -419,7 +420,7 @@ def test_one_question_looks_for_ten_articles_at_most(dep, tmp_path):  # noqa: F8
     _fill(dep, tmp_path, GUIDES)
     with patch.object(dep.hybrid, "_fts_search", wraps=dep.hybrid._fts_search) as search:
         _got, warnings = _query(dep, " ".join(f"제{n}조" for n in range(71, 83)), limit=50)
-    assert search.call_count == 1 + 10
+    assert search.call_count == 1 + 2 * 10  # 둘레의 낱말과 함께 한 번, 번호만으로 한 번
     assert warnings[1] == "question: the search did not look for 제81조, 제82조; use a larger limit or ask for fewer articles at a time"
 
 
@@ -430,7 +431,7 @@ def test_an_article_that_the_model_pushed_out_comes_back(dep, tmp_path, monkeypa
     monkeypatch.setattr(dep.hybrid, "_rerank_server", model)
     with _first(dep.hybrid, "guide0", "guide1", "law", "guide2", "guide3", "guide4"):
         got, warnings = _query(dep, "제72조", limit=3)
-    assert model.scores.call_count == 1 and [*got][2] == "law" and "relevance" not in got["law"] and not warnings
+    assert model.scores.call_count == 1 and [*got] == ["guide0", "law", "guide1"] and "relevance" not in got["law"] and not warnings
 
 
 def test_a_failed_word_search_leaves_the_answer(dep, tmp_path):  # noqa: F811
@@ -466,10 +467,12 @@ def test_a_failed_word_search_leaves_the_answer(dep, tmp_path):  # noqa: F811
     ("감리기준 제3조, 제4조와 온실관리법 제71조", ["감리기준 온실관리법 제3조", "감리기준 온실관리법 제4조", "온실관리법 제71조"]),
     ("정보시스템 감리기준 점검 제3조", ["정보시스템 감리기준 제3조"]), ("온실관리법 안전점검기준 대상 제3조", ["온실관리법 제3조"]),
     ("건설기술 진흥법 제3조, 소방산업 진흥법 제3조", ["건설기술 진흥법 제3조", "소방산업 진흥법 제3조"]),
-    ("제3조의 2가지 요건과 제3조", ["제3조"]), ("예산은 3조, 안전점검 기준", []),
+    ("제3조의 2가지 요건과 제3조", ["요건과 제3조"]),
+    ("하나 둘째 셋째 넷째 다섯째 제60조 ④ 3년 이상 계속 근로한 근로자의 휴가 일수, 제61조", [
+        "둘째 셋째 넷째 다섯째 이상 계속 근로한 근로자의 휴가 일수 제60조", "근로한 근로자의 휴가 일수 제61조"]), ("예산은 3조, 안전점검 기준", []),
 ])
 def test_the_articles_of_a_question(question, queries):
-    assert [ref.query for ref in article_refs.references(question)] == queries
+    assert [ref.queries[0] for ref in article_refs.references(question)] == queries
 
 
 GONG = "공공기관의 운영에 관한 법률"
@@ -484,6 +487,12 @@ GONG = "공공기관의 운영에 관한 법률"
     ("제72조", "제72조(업무) 및 제73조(등록)", (), 0), ("제72조", "① 법 제72조(업무) 참조", (), 0), ("제72조", "이 영 제72조(업무)", (), 0),
     ("제72조", "제172조(업무)", (), 0), ("별표 2", "[별표 21] 시설", (), 0),
     ("별표 2", "[별표 2] 시설의 기준(제71조 관련)", (), 4), ("제71조", "[별표 2] 시설의 기준(제71조 관련)", (), 0),
+    # 제목만 늘어놓은 글은 조문 자신이 아니다(#1384).
+    *((f"점검기준 제{n}조", "관련 법규\n온실관리법 시행령 제71조(대상)\n온실 점검기준 제3조(시기)\n온실 점검기준 제6조(발주)\n온실 점검기준 별표2", (), n // 6 * 4) for n in (3, 6)),
+    *((f"제{n}조", "결과를 적어 낸다.\n\n온실 점검기준\n\n제8조(요구)\n\n제9조(설계) ... 12\n\n제10조(종료) ... 14", (), 0) for n in (8, 9, 10)),
+    ("제4조", "제4조(대상) 제6조(시기)", (), 0), ("제6조", "제4조(대상) 제6조(시기)", (), 4), ("제4조", "제4조(대상), 제6조(시기)", (), 0),
+    ("제5조", "제5조(구성)\n1. 위원장", (), 4), ("제5조", "제4조(대상)\n한다.\n제5조(구성) ① 위원장", (), 4),
+    ("제5조", "제5조(구성)\n위원회는 제6조(시기)에 따라 모인다.", (), 4), ("제5조", "제5조(구성)\n제6조에 따라 모인다.", (), 4),
     # 물은 법의 조문인가.
     ("온실관리법 시행령 제72조", "온실관리법 시행령 제72조(업무)", (), 4), ("온실관리법 시행령 제72조", "온실관리법 제72조(업무)", (), 1),
     ("온실관리법 제72조", "온실관리법 시행령 제72조(업무)", (), 1), ("시행령 제72조", "온실관리법 시행령 제72조(업무)", (), 4),
@@ -510,8 +519,8 @@ GONG = "공공기관의 운영에 관한 법률"
     ("온실관리법 시행령 제72조", "법령 > 온실관리법 > 온실관리법 시행령 > 제72조(업무)", (), 4),
     ("온실관리법 제72조", "법령 > 온실관리법 > 온실관리법 시행령 > 제72조(업무)", (), 1), ("온실관리법 제72조", "온실관리법 > 시설기준 > 제72조(업무)", (), 4),
     ("온실관리법 제72조", "온실관리법 시행령\n제4장 시설\n제72조(업무)\n한다.", (), 1), ("온실관리법 제72조", "온실관리법\n제72조(업무)\n한다.", (), 4),
-    ("온실관리법 제72조", "온실관리법\n시설기준\n제72조(업무)", (), 4),
-    ("온실관리법 제72조", "온실관리법\n제71조(점검)\n농장관리법\n제72조(업무)", (), 1), ("농장관리법 제72조", "온실관리법\n제71조(점검)\n농장관리법\n제72조(업무)", (), 4),
+    ("온실관리법 제72조", "온실관리법\n시설기준\n제72조(업무)\n한다.", (), 4),
+    ("온실관리법 제72조", "온실관리법\n제71조(점검)\n농장관리법\n제72조(업무)\n한다.", (), 1), ("농장관리법 제72조", "온실관리법\n제71조(점검)\n농장관리법\n제72조(업무)\n한다.", (), 4),
     ("온실관리법 제72조", "제72조(업무)\n농장관리법\n한다.", (), 2), ("온실관리법 제72조", "온실관리법 제72조【업무】", (), 4),
     ("온실관리법 시행령 제71조와 동법 제72조", "온실관리법 제72조(업무)", (), 4), ("온실관리법 시행령 제71조와 동법 제72조", "온실관리법 시행령 제72조(업무)", (), 1),
     # 법이 글에 없으면 제목이나 다른 값이 말한다.
@@ -532,7 +541,7 @@ def test_what_is_the_article_itself(question, body, values, fit):
                                   "온실관리법과 그 시행령", "온실관리법과 같은 법 시행령에서는"])
 def test_a_law_name_with_a_particle(name):
     [ref] = article_refs.references(f"안전점검은 {name} 제72조")
-    assert ref.query == "온실관리법 시행령 제72조"
+    assert ref.queries == ("온실관리법 시행령 제72조",)
     assert [ref.fit([f"{law} 제72조(업무)"], ()) for law in ("온실관리법 시행령", "온실관리법", "농장관리법 시행령")] == [4, 1, 1]
 
 
