@@ -287,6 +287,9 @@ def test_the_nearest_rows_are_found_in_packs_of_any_shape(tmp_path, monkeypatch,
         store.upsert_precomputed(["글"] * len(rows), [{"pack_id": "big"}] * len(rows),
                                  [str(i) for i in range(len(rows))], rows.tolist())
         store.warm()
+        cache = store._ann_cache
+        best = store._ann_best_cosines(cache, np.arange(len(rows)), asked[0].tolist())
+        assert np.mean(best >= rows[[int(i) for i in cache.ids]] @ asked[0]) > 0.99  # 반올림 오차를 더한 값이다.
         found = 0
         for i, vector in enumerate(asked):
             last = np.sort(1 - rows @ vector)[9] + 1e-6  # 단정밀도의 끝자리로 갈리는 짝은 어느 것이든 맞다.
