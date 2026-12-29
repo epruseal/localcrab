@@ -11,6 +11,7 @@ Approach:
   - BM25 cross-score: when the original query text is available, additionally
     scores each result's text against the query using in-memory BM25.
   - Final score = alpha * rrf_score + (1-alpha) * bm25_cross_score
+  - English prose (#1373): for a question in Korean, an English text gets a part of the word score that it cannot have.
   - Similarity (#1258): ``mix_similarity`` then takes a weighted mean of that score and the cosine
     similarity of each result to the question. The similarity weight rises from 1 to 7 as word coverage falls (#1338, #1432).
   - Language (#1314): ``by_similarity`` then places the Korean texts for a question without Hangul.
@@ -23,6 +24,7 @@ RRF constant k=60 (standard, prevents high-rank docs dominating).
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator, Mapping
@@ -32,7 +34,7 @@ from typing import Any
 from opencrab.common.provenance import text_properties
 from opencrab.observability.search_trace import observed
 from opencrab.ontology.bm25 import bm25_score, name_slots, query_idf
-from opencrab.ontology.code_spell import as_asked
+from opencrab.ontology.code_spell import as_asked, named_codes
 from opencrab.ontology.text_cues import HANGUL_RE, WordCounts, found_cues
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
 from opencrab.ontology.text_cues import query_terms as _query_terms
@@ -47,6 +49,14 @@ _ALPHA = 0.5   # weight for RRF vs BM25 cross-score (#1305)
 _CROSS_CHARS = 4000
 # #1338: the similarity weighs this much more than 1 when no text has a word of the question (#1432).
 _NO_WORDS = 6
+# #1373: an English text gets at most this part of the word score that a question in Korean cannot give it.
+_ENGLISH_SHARE = 0.5
+# #1373: a text is English prose when it has this many different words of the list below, and for
+# each Hangul letter at least ten Latin ones. A list of names, a table or a log has fewer of them.
+_PROSE_WORDS = 5
+_FUNCTION_WORDS = frozenset(
+    "the of and to in is are was were for with that this by from as on at or be it an not which their can".split())
+_LATIN_NAME_RE = re.compile(r"(?<![a-z0-9])[a-z][a-z0-9]+")
 # #1292: a name must be more alike to the question than this to raise its result.
 _ALIKE = 0.5
 # #1292: this many results of one pack with one name are records of one thing, not the thing itself.
@@ -200,6 +210,73 @@ def _cross_scores(query: str, texts: Mapping[str, str], counts: WordCounts) -> _
     return cross
 
 
+def _is_english_prose(text: str) -> bool:
+    """Whether the text is English sentences (#1373)."""
+    words = re.findall("[a-z]+", text.lower())
+    return (len(_FUNCTION_WORDS.intersection(words)) >= _PROSE_WORDS
+            and 10 * len(HANGUL_RE.findall(text)) <= sum(map(len, words)))
+
+
+def _has_names(question: str, text: str) -> bool:
+    """Whether the text has each Latin word of the question, and each code of it in any form (#1332)."""
+    asked = named_codes(question)
+    if asked is None:
+        return False
+    for code in asked:
+        question = code.pattern.sub(" ", question)
+    words = set(_LATIN_NAME_RE.findall(question.lower()))
+    return (not words or words <= set(_LATIN_NAME_RE.findall(text.lower()))) and all(any(code.found(text)) for code in asked)
+
+
+def _whole_words(text: str) -> str:
+    """The first part of the text. The last word goes when the limit can have cut it: "KT-44170" is not "KT-4417"."""
+    return text if len(text) < _CROSS_CHARS else "".join((text[:_CROSS_CHARS + 1] + "-").rsplit(None, 1)[:-1])
+
+
+def _english_scores(
+    question: str, texts: Mapping[str, str], result_lists: list[list[dict[str, Any]]], max_rrf: float, cover: float,
+    scores: Mapping[str, float],
+) -> dict[str, float]:
+    """The new ``scores`` of the English texts for a question with Hangul, as if words had found them in part (#1373).
+
+    No Korean word of the question can be in an English text, so a missing word says nothing about it.
+    A name in Latin letters can be there, so a text without one of them gets nothing here. Only a
+    text of the vector search counts. For each word search that has results without it, it gets
+    a share of the score at its place in the vector search. The word score is the same share of its rank score.
+    The share is ``_ENGLISH_SHARE``, but not more than the part of the question that the best text does not ``cover``:
+    next to a text with each word of the question, an English text has little to make up for. The rank score is
+    at most 1, and each search counts for a text once, at its first place: many parts of one long text are not
+    many reasons for it.
+    The place in the vector search is all that speaks for such a text. So the new score is not more than that of
+    any other text before it there. A score of today that is higher stays.
+    When no text has a word of the question, there is nothing to make up for: call this only with a ``cover``.
+    """
+    if not HANGUL_RE.search(question):
+        return {}
+    share = min(_ENGLISH_SHARE, 1 - cover)
+    places: dict[Any, dict[str, int]] = {}
+    rrf: dict[str, float] = defaultdict(float)
+    for found in result_lists:
+        for place, item in enumerate(found, 1):
+            own = places.setdefault(item.get("source"), {})
+            if (nid := item.get("node_id")) and nid not in own:
+                own[nid] = place
+                rrf[nid] += 1 / (_RRF_K + place)
+    legs = [places[source] for source in ("bm25", "keyword") if source in places]
+    most = max(max_rrf, (1 + share * len(legs)) / (_RRF_K + 1))
+    raised: dict[str, float] = {}
+    ahead = math.inf
+    for nid, place in places.get("vector", {}).items():
+        if _is_english_prose(text := _whole_words(texts[nid])) and _has_names(question, text):
+            missed = share * sum(nid not in leg for leg in legs)
+            part = min(1.0, (rrf[nid] + missed / (_RRF_K + place)) / most)
+            score = part * (_ALPHA + (1 - _ALPHA) * share) + min(0.1, 0.04 * missed)
+            raised[nid] = max(scores[nid], min(ahead, round(score, 4)))
+        else:
+            ahead = min(ahead, scores[nid])
+    return raised
+
+
 class Reranker:
     """
     Reranks a list of QueryResult dicts using RRF + optional BM25 cross-scoring.
@@ -274,11 +351,12 @@ class Reranker:
         # BM25 cross-score (query vs each result's text)
         bm25_cross = _CrossScores()
         if use_bm25_cross:
-            bm25_cross = _cross_scores(query, {nid: item.get("text") or "" for nid, item in all_results.items()}, counts)
+            texts = {nid: item.get("text") or "" for nid, item in all_results.items()}
+            bm25_cross = _cross_scores(query, texts, counts)
 
         # Final score fusion
         cues = found_cues(query, _RELATION_CUES)
-        final: list[tuple[str, float]] = []
+        scores: dict[str, float] = {}
         for nid in all_results:
             rrf = rrf_scores.get(nid, 0.0) / max_rrf
             if use_bm25_cross:
@@ -289,9 +367,11 @@ class Reranker:
             if source_count > 1:
                 score += min(0.1, 0.04 * (source_count - 1))
             score *= _intent_boost(cues, all_results[nid])
-            final.append((nid, round(score, 4)))
+            scores[nid] = round(score, 4)
+        if bm25_cross.cover:
+            scores.update(_english_scores(query, texts, result_lists, max_rrf, bm25_cross.cover, scores))
 
-        final.sort(key=lambda x: x[1], reverse=True)
+        final = sorted(scores.items(), key=lambda x: x[1], reverse=True)
 
         output = Ranked()
         if use_bm25_cross:

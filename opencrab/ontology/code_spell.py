@@ -195,6 +195,13 @@ def codes(question: str) -> tuple[Code, ...]:
                  for asked, alone in _single_forms(question, _MOST_CODES))
 
 
+@lru_cache(maxsize=256)
+def named_codes(question: str) -> tuple[Code, ...] | None:
+    """The codes that a QUESTION names, or None for too many. ``codes`` leaves out one in two forms (#1373)."""
+    found = [asked for asked, _alone in itertools.islice(_places(question), _MOST_CODES + 1)]
+    return None if len(found) > _MOST_CODES else tuple(map(_code, found))
+
+
 def spaced_codes(question: str) -> set[str]:
     """The codes that ``question`` writes with a space, as written."""
     if not _SPACED_RE.search(question):
