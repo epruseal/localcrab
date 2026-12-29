@@ -71,7 +71,7 @@ def before(monkeypatch):
 
 def test_the_only_answer_is_a_korean_text(env, before):
     env.add({**ENGLISH, "ko": (KOREAN, 0.6)})
-    assert "ko" not in dict(before(env.ask))
+    assert before(env.ask)[0][0] != "ko"
     got = env.ask()
     assert got[0][0] == "ko"
     assert [score for _, score in got] == sorted((score for _, score in got), reverse=True)

@@ -12,7 +12,7 @@ Approach:
     scores each result's text against the query using in-memory BM25.
   - Final score = alpha * rrf_score + (1-alpha) * bm25_cross_score
   - Similarity (#1258): ``mix_similarity`` then takes a weighted mean of that score and the cosine
-    similarity of each result to the question. The similarity weight rises from 1 to 3 as word coverage falls (#1338).
+    similarity of each result to the question. The similarity weight rises from 1 to 7 as word coverage falls (#1338, #1432).
   - Language (#1314): ``by_similarity`` then places the Korean texts for a question without Hangul.
   - Name (#1292): ``raise_named`` then raises the result whose name is nearly the question.
   - Identifier (#1322): ``raise_sure`` then raises the results that hold a rare sure name of the question.
@@ -45,8 +45,8 @@ _ALPHA = 0.5   # weight for RRF vs BM25 cross-score (#1305)
 # #1257: the cross score reads only this many first characters of a text. The time to tokenise
 # follows the length, and the texts of a query have no limit. The answer keeps the whole text.
 _CROSS_CHARS = 4000
-# #1338: the similarity weighs this much more than 1 when no text has a word of the question.
-_NO_WORDS = 2
+# #1338: the similarity weighs this much more than 1 when no text has a word of the question (#1432).
+_NO_WORDS = 6
 # #1292: a name must be more alike to the question than this to raise its result.
 _ALIKE = 0.5
 # #1292: this many results of one pack with one name are records of one thing, not the thing itself.
@@ -315,7 +315,7 @@ def mix_similarity(
     Equal means keep their order. Without any similarity the items come back as they are.
 
     #1338: ``cover`` (``Ranked.cover``) sets the weight of the similarity. The score weighs 1.
-    The similarity weighs 1 at full coverage and 3 at zero coverage.
+    The similarity weighs 1 at full coverage and 7 at zero coverage (#1432).
     """
     known = [similarity[item["node_id"]] for item in items if item["node_id"] in similarity]
     if not known:

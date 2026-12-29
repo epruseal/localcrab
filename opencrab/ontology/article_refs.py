@@ -17,10 +17,11 @@ from typing import Any
 MIN_WINDOW = 3
 
 # A counter after a number: "별표 2개만", "제3조의 2가지 요건". "개정" and "개요" are other words.
-_COUNTED = (
+_COUNT = (
     r"(?P<counted>\s*가지|\s*개(?![가-힣])|\s*개(?=[를만씩의가는은와도로나당]|월|뿐|까지|밖|이(?![가-힣])|이상|이하|정도)"
-    r"|건|종|장|쪽|번째|년)?"
+    r"|건|종|장|쪽|번째|년)"
 )
+_COUNTED = f"{_COUNT}?"
 # "제23조의1항" is paragraph 1 of 제23조, and "제1조의2호" is item 2.
 _BRANCH = r"(?P<joint>\s*의\s*)(?P<branch>[0-9]{1,5})(?![0-9]|[항호]|목(?!적))"
 # "이제 3조" and "세액공제 5조 원" are other words before a number. "제1조합" is a union, and "세액공제3조원" is money.
@@ -118,6 +119,19 @@ def index_words(question: str) -> list[str]:
             tail = f"의{branch}" if branch else ""
             found.update(dict.fromkeys([f"제{main}조{tail}"] if kind == "조" else [f"별표 {main}{tail}", f"별표{main}{tail}"]))
     return list(found)
+
+
+def has_own_word(question: str, texts: Iterable[str]) -> bool:
+    """Whether a text has an article or annex of the question as a word of its own, not in "제38조제1항" (#1432).
+
+    The text can have spaces between the parts: "제 38 조", "별표  13". "제38조 의2" is another article than 제38조,
+    and "제38조 의 2가지 요건" is not.
+    """
+    words = [r"\s*".join(re.findall(r"[0-9]+|[^0-9\s]", word)) for word in index_words(question)]
+    if not words:
+        return False
+    own = re.compile(rf"(?<!\w)(?:{'|'.join(words)})(?!\w|{_BRANCH}(?!{_COUNT}))")
+    return any(own.search(text) for text in texts)
 
 
 def _is_law(word: str) -> bool:

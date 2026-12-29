@@ -2208,6 +2208,8 @@ class HybridQuery:
                 )
                 # 드문 식별자를 찾았으면 낮은 유사도가 그 단서를 밀어내지 않게 기존 평균을 쓴다(#1322, #1335).
                 has_identifier = bool(named) and any(item["node_id"] in named for item in merged)
+                # 유사도로는 제38조와 제138조를 가르지 못하므로, 물은 조문이나 별표를 찾았을 때도 같다(#1432).
+                has_identifier = has_identifier or _article_refs.has_own_word(question, (item.get("text") or "" for item in merged))
                 cover = 1.0 if has_identifier else merged.cover
                 merged = by_similarity(mix_similarity(merged, similar, cover), question, similar)
                 if similar and not vector_hits and embed_trace.last_from_fallback:
