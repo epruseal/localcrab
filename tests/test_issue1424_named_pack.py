@@ -15,6 +15,7 @@ from _vec_helpers import build_vector_store
 
 from opencrab.ontology import query as query_module
 from opencrab.ontology.query import HybridQuery, _vote
+from opencrab.ontology.text_cues import RARE_NAME, SURE_NAMES
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._version_pg_env import PG_URL
 from tests._version_search_env import SearchEnv
@@ -251,16 +252,17 @@ def test_a_name_with_a_number_stays_a_name(name):
     assert name[0].isdigit() or find(f"{word} {number} 자료", "") and find(f"{word}{number} 자료", "")
 
 
-def test_ordinal_does_not_raise_a_result_or_choose_a_pack(fill):
-    """설명서의 차례만 맞은 결과는 이름으로 앞에 오거나 팩을 고르지 않는다."""
-    question = "What is the 2nd law"
-    manual = "the 2nd edition of the manual"
-    hq = fill({NAMED: {"manual": manual}, OTHER: {"law": "What is the law"}})
-    nodes = hq._bm25_search_with_warnings(question, pack_ids=[NAMED, OTHER], spaces=None, limit=10)[0]
-    sources = hq._fts_search(question, None, 10, pack_ids=[NAMED, OTHER])
-    assert any(h["node_id"] == "manual" for h in [*nodes, *sources])
-    assert not query_module._with_sure_names(nodes, sources)[2]
+def test_an_ordinal_does_not_raise_a_result_or_choose_a_pack(fill):
+    """차례만 맞은 설명서는 이름의 자리(#1218, #1322)를 받거나 팩을 고르지 않는다(#1433)."""
+    question, manual = "What is the 2nd law", "2nd edition of handbook 패드 부품 번호"  # 벡터 검색에서는 멀다
+    hq = fill({NAMED: {"manual": manual}, OTHER: {f"law{i}": f"What is the law {i}" for i in range(12)}})
+    nodes = hq._bm25_search_with_warnings(question, pack_ids=[NAMED, OTHER], spaces=None, limit=20)[0]
+    sources = hq._fts_search(question, None, 20, pack_ids=[NAMED, OTHER])
+    found = [h for h in (*nodes, *sources) if h["node_id"] == "manual"]
+    assert found and not any(mark in h for h in found for mark in (RARE_NAME, SURE_NAMES))
     assert not _counted(question, text=manual)
+    outcome = _ask(hq, question, limit=2)
+    assert "manual" not in _ids(outcome) and outcome.selected_packs[0]["pack_id"] == OTHER
 
 
 @pytest.mark.parametrize("limit", [1, 10])

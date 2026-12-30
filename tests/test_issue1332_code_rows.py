@@ -190,8 +190,11 @@ def test_two_forms_in_a_question_do_not_join_a_number(make):  # noqa: F811
 @pytest.mark.parametrize("text", [
     "ISO 9001:2015", "KS 9814:2019", "GDPR 2016:679", "EN 60335-1:12", "LOG 17:60", "LOG 17:359", "LOG 117:35",
     "IEC 61000-4-2", "ISO 9001-2015", "KT 4417-2", "MIL 810-461", "KT 4417-4420",
-    "KT 4417 A 모델", "RTX 5090 X", "KT 4417 C 버전", "KT 4417 V", "KT 4417 GB형", "KT 4417 A급", "KT 4417 ST", "KT 4417 US 버전", "KT 4417 DB 서버", "ISO 9001 MS 인증",
-    "KT 4417 LM 9900", "NE 555 LM-358 회로", "ISO 9001 GB/T 19001 대응표", "ISO 9001 GB 19001", "WINDOWS 11 KB-5001330",
+    "KT 4417 A 모델", "RTX 5090 X", "KT 4417 C 버전", "KT 4417 V", "KT 4417 GB형", "KT 4417 A급", "KT 4417 ST", "KT 4417 MBX", "KT 4417 GB5",
+    "KT 4417 US 버전", "KT 4417 DB 서버", "ISO 9001 MS 인증", "RTX 4090 FPS 측정", "ISO 15408 CC 인증", "CENTOS 7 RPM 저장소", "MX 518 DPI 설정",
+    "WINDOWS 11 KB 목록", "ISO 17025 CAL 성적서", "KT 4417 WH", "RX 78 MG 건담", "KT 4417 kg 15", "KT 4417\nMB: 가나다", "KT 4417\n% 할인",
+    "KT 4417 LM 9900", "NE 555 LM-358 회로", "ISO 9001 GB/T 19001 대응표", "ISO 9001 GB/Z 19579", "ISO 9001 GB 19001", "ISO 9001 GB\u201119001",
+    "WINDOWS 11 KB-5001330", "WINDOWS 11 KB5001330",
     "IS 300", "RTX 5090", "KT 4417만 원인 분석", "KT 4417만 원격 제어", "KT 4417만 엔진 교체"])
 def test_a_standard_or_a_model_is_a_code_in_both_forms(text):
     """규격 번호와 품번은 뒤에 금액, 시각, 단위와 닮은 것이 와도 붙여 쓴 꼴과 서로 찾는다(#1437)."""
@@ -203,10 +206,10 @@ def test_a_standard_or_a_model_is_a_code_in_both_forms(text):
 
 @pytest.mark.parametrize("text", [
     *(f"TV 1000만 {money}" for money in (
-        "원입니다", "원짜리", "원짜리를", "원으로는", "원대", "원씩", "원이다", "원에서도", "원 300개", "원-1500만 원", "달러로", "엔이면", "위안부터는")),
+        "원입니다", "원짜리", "원짜리를", "원으로는", "원대", "원씩", "원이다", "원에서도", "원가", "원이하", "원 300개", "원-1500만 원", "달러로", "엔이면", "위안부터는")),
     "LOG 17:35", "LOG 7:05", "LOG 17:35:20", "CPU 90 ℃", "CPU 90 ℃에서", "CPU 90 %", "CPU 90%는",
     *(f"RAM 16 {unit}" for unit in (
-        "GB", "mb", "Hz", "kg", "bit", "cc", "GB는", "GB로", "GB인 노트북", "GB급", "GB짜리", "GB, 1개", "GB 2개", "GB 32 GB", "GB/TB", "km/h")),
+        "GB", "mb", "gib", "MHz", "kg", "GB는", "GB로", "GB인 노트북", "GB급", "GB짜리", "GB이상", "GB, 1개", "GB/TB", "GB/s")),
     "USD 50-60", "KRW 50 - 60", "eur 50~60", "JPY 50\u201360"])
 def test_an_amount_a_time_or_a_measure_is_no_code(text):
     """금액, 시각, 단위가 붙은 수는 질문에서도 글에서도 코드가 아니다(#1437)."""

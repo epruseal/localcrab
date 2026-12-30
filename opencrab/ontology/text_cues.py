@@ -316,13 +316,13 @@ def question_names(text: str) -> set[str]:
     """The identifiers of a QUESTION in lower case, also the ones joined to Hangul.
 
     ``tokenize`` cuts a word with Hangul into fragments ("2024년" gives "024"). A fragment is not a word
-    of the question, so it is not here. A number joined to Hangul is a quantity or a date, not a name.
+    of the question, so it is not here. A number joined to Hangul is a quantity or a date, not a name, and so is an ordinal.
     """
     found: set[str] = set()
     for token, name in words_and_names(text.lower()):
         found.update([name] if name else _ASCII_PART_RE.findall(token) if HANGUL_RE.search(token) else [token])
     found.update(names_before_words(text.lower()).values())
-    return {word for word in found if is_name(word)} | split_names(text)
+    return {word for word in found if is_name(word) and not is_ordinal(word)} | split_names(text)
 
 
 # The key of a BM25 or FTS hit that holds a rare sure name of the question (``sure_names``), with the names (#1322).
@@ -333,15 +333,20 @@ SURE_NAME_HITS = 2
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 _SURE_NAME_RE = re.compile(r"(?=.*[A-Za-z])(?:.*[0-9]|.*[^_]_+[^_]|.*[a-z][A-Z])")
 # A number with one of these is a measure, as a number joined to Hangul is ("2024년"). The list is closed: "7Zip" and "2FA" are names.
+_ORDINAL_RE = re.compile(r"[0-9]*(?:(?<!1)(?:1st|2nd|3rd)|(?:1[1-3]|[04-9])th)", re.IGNORECASE)
 _MEASURE_RE = re.compile(
     r"[0-9]++(?:[mk]?v|m?ah?|[mk]?w|k?wh|k?va|[kmg]?hz|[mk]?g|[kmcnu]?m|m?l|[mnu]?s|h|hrs?|min|[kmgt]i?b|[kmg]?bps"
-    r"|k?n|[kmh]?pa|bar|psi|db|lm|lx|k?cal|k?j|[fr]pm|fps|dpi|px|pt|r?em|[cfkpix]|cc|bit)"
-    r"|[0-9]*(?:(?<!1)(?:1st|2nd|3rd)|(?:1[1-3]|[04-9])th)", re.IGNORECASE)  # An ordinal, and not the model "1000ST".
+    r"|k?n|[kmh]?pa|bar|psi|db|lm|lx|k?cal|k?j|[fr]pm|fps|dpi|px|pt|r?em|[cfkpix]|cc|bit)", re.IGNORECASE)
 
 
 def is_measure(word: str) -> bool:
     """Whether ``word`` is a number with a unit or an ordinal ("220V", "2nd")."""
-    return _MEASURE_RE.fullmatch(word) is not None
+    return _MEASURE_RE.fullmatch(word) is not None or is_ordinal(word)
+
+
+def is_ordinal(word: str) -> bool:
+    """Whether ``word`` is an English ordinal ("2nd", "11th"), and not a model like "1000ST" (#1433)."""
+    return _ORDINAL_RE.fullmatch(word) is not None
 
 
 def sure_names(text: str) -> set[str]:
