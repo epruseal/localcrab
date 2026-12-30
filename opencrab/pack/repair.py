@@ -99,12 +99,14 @@ class _Action:
     replaces: list[str] = field(default_factory=list)  # 행을 내주는 다른 팩
     vector: tuple[str, dict[str, Any]] | None = None  # 쓸 벡터의 본문과 메타데이터
     lost: int = 0  # 문서에만 있거나 그래프와 값이 달라 문서에서 없어지는 속성의 수
+    other_lost: int = 0  # 지울 다른 공간의 문서에 있고, 수리 뒤 남는 문서에는 없거나 값이 다른 속성의 수(#1455)
 
     def public(self) -> dict[str, Any]:
         out = {"id": self.rows.node_id, "classes": self.classes, "writes": self.writes, "owner": self.owner,
                "basis": self.basis}
         out |= {"replaces_owner": self.replaces} if self.replaces else {}
-        return out | ({"document_values_replaced": self.lost} if self.lost else {})
+        out |= {"document_values_replaced": self.lost} if self.lost else {}
+        return out | ({"other_space_values_lost": self.other_lost} if self.other_lost else {})
 
 
 def _object(raw: str | None) -> dict[str, Any]:
@@ -309,12 +311,18 @@ def _decide(rows: _Rows, packs: dict[str, tuple[str, bool]], principal: Any, acc
             if props.get(key) == value:
                 del props[key]
         action = _Action(rows, graph_owner, basis, classes, [], space, kind, props)
+        here = [_object(raw) for doc_space, _, raw, _ in rows.docs if doc_space == space]
+        elsewhere = [_object(raw) for doc_space, _, raw, _ in rows.docs if doc_space != space]
+        final = here[0] if here else props  # 수리 뒤에 남는 문서
         if not state.title_anchor and (graph_owner, kind, space) not in state.docs:
             action.writes.append("document")
-            old = [_object(raw) for doc_space, _, raw, _ in rows.docs if doc_space == space]
-            action.lost = sum(1 for doc in old for key, value in doc.items() if not same_json(props.get(key), value))
-        if any(doc_space != space for _, _, doc_space in state.docs):
+            action.lost = sum(1 for doc in here for key, value in doc.items() if not same_json(props.get(key), value))
+            final = props
+        if elsewhere:
             action.writes.append("other_space_documents")
+            # 위의 수와 달리, 값이 null인 속성이 없어지는 것도 센다.
+            action.other_lost = sum(1 for doc in elsewhere for key, value in doc.items()
+                                    if key not in final or not same_json(final[key], value))
         action.replaces = sorted(str(owner) for owner in others)
 
     if state.has_vector and state.vector is None:
