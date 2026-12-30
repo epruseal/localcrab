@@ -718,14 +718,18 @@ class SqliteVecStore(_SqliteConnMixin):
         if declared is None:
             raise VectorTableMismatchError("unreadable", self._table, self._dim, found, shared=self._shared is not None)
         if declared != self._dim and conn.execute(f'SELECT 1 FROM main."{name}_rowids" LIMIT 1').fetchone():  # noqa: S608
+            sql = conn.execute("SELECT sql FROM main.sqlite_master WHERE name = ?", (name,)).fetchone()[0]
+            if _declared_dim(sql) == self._dim:  # 두 읽기 사이에 다른 연결이 첫 벡터를 썼다.
+                return self._dim
             raise VectorTableMismatchError("dim", self._table, self._dim, found, shared=self._shared is not None)
         return declared
 
     def _awaits_dimension(self, conn: Any) -> bool:
         """Is the table still empty with another dimension (#1494)? Another process can have decided since the open."""
         if self._dim_open:
-            self._has_bit_column = self._detect_bit_column(conn)
             open_now = self._check_existing_table(conn) != self._dim
+            if conn.in_transaction or not open_now:  # A reader must not undo what a writer thread of this store saw.
+                self._has_bit_column = self._detect_bit_column(conn)
             if conn.in_transaction:  # A rollback can take this state back.
                 return open_now
             self._dim_open = open_now

@@ -264,10 +264,11 @@ class PgVectorStore:
         try:
             check_vector_table(conn, self._table, self._dim)
         except PgVectorTableMismatchError as exc:
-            if exc.reason != "dim" or exc.found[0][1] is None or conn.execute(
-                    text(f"SELECT 1 FROM {self._table} LIMIT 1")).first() is not None:
+            if exc.reason != "dim" or exc.found[0][1] is None:
                 raise
-            return True
+            if conn.execute(text(f"SELECT 1 FROM {self._table} LIMIT 1")).first() is None:
+                return True
+            check_vector_table(conn, self._table, self._dim)  # The first vector can arrive between the two reads.
         return False
 
     def _take_dimension(self, conn: Any) -> None:

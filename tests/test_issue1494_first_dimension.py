@@ -363,6 +363,81 @@ def test_a_cache_of_the_old_table_is_not_used_for_the_new_one(tmp_path, monkeypa
         each.close()
 
 
+@pytest.mark.parametrize(("before", "after"), [("", "binary"), ("binary", "")], ids=["binary-added", "binary-removed"])
+def test_a_first_write_at_any_moment_of_a_read(tmp_path, before, after):
+    """검색이나 열기의 문장마다 그 앞에 다른 연결의 첫 쓰기를 넣는다. 어느 때에도 거부되지 않고 뒤의 쓰기가 남는다."""
+    def store(path, dim, ann):
+        return SqliteVecStore(str(path), _vector(dim), dim, "t", guard_existing_table=True, ann=ann)
+    for step in range(200):
+        path = tmp_path / f"{step}.db"
+        store(path, 16, before).close()
+        reader, writer, seen = store(path, 8, after), store(path, 8, after), []
+
+        def first_write(_sql, seen=seen, step=step, writer=writer):
+            seen.append(1)
+            if len(seen) == step + 1:
+                _add(writer)
+        reader._conn.set_trace_callback(first_write)
+        assert reader.query("a") in ([], writer.query("a"))
+        reader._check_existing_table(reader._conn)
+        reader._conn.set_trace_callback(None)
+        if len(seen) <= step:
+            break
+        _add(reader, "bb")
+        assert {hit["id"] for hit in reader.query("a")} == {"a", "bb"}
+        reader.close()
+        writer.close()
+    assert 3 < step < 199
+    reader.close()
+    writer.close()
+
+
+def test_a_search_on_another_thread_during_the_first_write(tmp_path, monkeypatch):
+    SqliteVecStore(str(tmp_path / "v.db"), _vector(16), 16, "t", guard_existing_table=True).close()
+    store = SqliteVecStore(str(tmp_path / "v.db"), _vector(8), 8, "t", guard_existing_table=True, ann="binary")
+    owners, answers = store._slot_owners, []
+
+    def search_first(*args):
+        thread = threading.Thread(target=lambda: answers.append(store.query("a")))
+        thread.start()
+        thread.join(30)
+        return owners(*args)
+    monkeypatch.setattr(store, "_slot_owners", search_first)
+    _add(store)
+    assert answers == [[]] and [hit["id"] for hit in store.query("a")] == ["a"]
+    store.close()
+
+
+@pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
+def test_a_first_write_between_the_two_reads_of_the_check(monkeypatch):
+    """정의를 읽은 뒤 행을 보기 앞에 다른 연결이 첫 벡터를 쓴다. 올바른 차원의 검색은 거부되지 않는다."""
+    from sqlalchemy import create_engine, text
+
+    from opencrab.stores import pg_vector_store as module
+
+    table, check, engine = f"t1494_{uuid.uuid4().hex[:10]}", module.check_vector_table, create_engine(PG_URL)
+
+    def store(dim):
+        return module.PgVectorStore(engine, _vector(dim), dim=dim, collection_name=table)
+    try:
+        assert store(16).available
+        reader, writer, wrote = store(8), store(8), []
+
+        def check_then_write(conn, *args):
+            try:
+                check(conn, *args)
+            finally:
+                if not wrote:
+                    wrote.append(1)
+                    _add(writer)
+        monkeypatch.setattr(module, "check_vector_table", check_then_write)
+        assert [hit["id"] for hit in reader.query("a")] == ["a"]
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+        engine.dispose()
+
+
 @pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
 def test_a_first_dimension_past_the_limit_of_the_index_can_be_corrected():
     """HNSW는 2000차원까지다. 표만 남고 색인이 실패한 뒤에도 고친 값으로 열린다."""
@@ -431,12 +506,18 @@ def test_the_layout_check_accepts_the_table_that_another_process_made_again(tmp_
                              guard_existing_table=True, ann="binary") for env in (first, second)]
     try:
         assert not any(store._has_bit_column for store in stores)
-        for env, store, name in zip((first, second), stores, ("a", "bb")):
+        def load(env, store, name, fail=False):
             with shared_write_unit(env.sql):
                 env.shared.require_write_layout(node_indexes=True, docs=env.docs, graph=env.graph, vec=store)
                 env.shared.validate_pack_writes({PACK: env.shared.pack_incarnation(PACK)})
                 env.shared._uow.requested_pack = PACK
                 store.upsert_texts([name], [{"pack_id": PACK}], [name])
+                if fail:
+                    raise RuntimeError("뒤의 쓰기가 실패했다")
+        with pytest.raises(RuntimeError, match="뒤의"):
+            load(first, stores[0], "a", fail=True)
+        load(first, stores[0], "a")  # 되돌아간 표에는 다시 앞의 열이 있다.
+        load(second, stores[1], "bb")
         for store in stores:
             assert store._has_bit_column and {hit["id"] for hit in store.query("a")} == {"a", "bb"}
     finally:
