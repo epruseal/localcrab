@@ -44,6 +44,7 @@ import sqlite3
 import threading
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 if TYPE_CHECKING:
@@ -291,7 +292,10 @@ class _SqliteConnMixin:
         # 잠금을 기다리는 동안 이 폴더가 단일 파일이 되었을 수 있다(#973). 그 폴더에 새 파일을 만들지 않는다.
         if not self._private_db:
             reject_root_of(self._db_path)
-        conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        if self._create or self._private_db:
+            conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        else:  # 살펴본 뒤에 없어진 파일을 다시 만들지 않는다.
+            conn = sqlite3.connect(f"{Path(self._db_path).as_uri()}?mode=rw", uri=True, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         if self._create:  # 둘 다 파일의 머리를 바꿀 수 있다.
             self._configure_empty_file(conn)

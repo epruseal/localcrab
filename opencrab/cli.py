@@ -157,15 +157,14 @@ def _keep_wal(cfg: Settings) -> None:
     """
     from opencrab.stores._legacy_data import _connect_read_only, has_sqlite_journal
 
-    if not cfg.is_local:
-        return
+    stores = ("graph.db", "doc_store.db", "opencrab.db") if cfg.is_local else ()
     names = [cfg.single_sqlite_file] if cfg.single_sqlite_file else [
-        os.path.join(cfg.local_data_dir, name) for name in ("graph.db", "doc_store.db", "opencrab.db", cfg.vector_db_file)]
+        os.path.join(cfg.local_data_dir, name) for name in (*stores, cfg.vector_db_file)]
     for path in names:
         if os.path.isfile(path) and has_sqlite_journal(os.path.realpath(path)):
-            conn = _connect_read_only(path)
-            _close_with_command(conn)
             with contextlib.suppress(sqlite3.Error):  # The store that opens this file reports the error.
+                conn = _connect_read_only(path)
+                _close_with_command(conn)
                 conn.execute("SELECT 1 FROM sqlite_master").fetchone()
 
 

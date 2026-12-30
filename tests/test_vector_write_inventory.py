@@ -90,6 +90,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[str, str]] = {
     ('opencrab/stores/_sqlite_base.py', '_exec', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: graph and document store executor; vector rows use the vector store'),
     ('opencrab/stores/_sqlite_base.py', '_new_conn', 'vector_sql'): ('a12cbdaa0ad330c0', 'untouched: graph and document store executor; vector rows use the vector store'),
     ('opencrab/stores/_sqlite_base.py', '_set_optional_indexes', 'vector_sql'): ('480c0e1626d8d7fd', 'untouched: builds, drops and analyzes optional indexes of the graph and document tables'),
+    ('opencrab/stores/_sqlite_base.py', '_stand_in_tables', 'vector_sql'): ('67f79d97797a002d', 'untouched: 미리보기의 연결에만 있는 빈 임시 그래프 표와 문서 표를 만든다(#1455)'),
     ('opencrab/stores/_sqlite_base.py', '_tx', 'vector_sql'): ('b665f6e8b9d0de63', 'untouched: graph and document store executor; vector rows use the vector store'),
     ('opencrab/stores/local_sql_doc_store.py', '_exec_node_write', 'vector_sql'): ('595c7ba7d4ec2b2a', 'untouched: document table statement; DB triggers guard version-owned document rows'),
     ('opencrab/stores/local_sql_doc_store.py', '_exec_scoped_write_many', 'vector_sql'): ('c8bb5f91b0d8e491', 'untouched: document table statement; DB triggers guard version-owned document rows'),

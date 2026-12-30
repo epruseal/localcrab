@@ -129,7 +129,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
              per-thread connection writes the WAL file at a time (avoids
              SQLITE_BUSY); reads take no lock and run concurrently under WAL.
         ``create=False`` (#942, #1367): 기존 파일을 열기만 한다. 빠진 표와 색인을 만들거나 채우지 않는다.
-        빠진 표는 빈 표로 읽는다(#1455).
         """
         if not create and shared is None and db_path != ":memory:" and not Path(db_path).is_file():
             raise ValueError("create=False needs an existing SQLite file")
@@ -200,7 +199,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         """
         if not self._create:
             conn = self._conn
-            self._stand_in_tables(conn, DOC_STORE_SCHEMA)
             self._fts_ok = self._read_only_fts_ok(conn)
             self._node_bm25_ok = self._read_only_node_bm25_ok(conn)
             self._available = True

@@ -27,6 +27,7 @@ from opencrab.stores._data_folder import (
 )
 from opencrab.stores._embedding_utils import kure_version
 from opencrab.stores._legacy_data import (
+    _present,
     legacy_data_present,
     refuse_empty_store_files,
     refuse_empty_vector_table,
@@ -220,7 +221,7 @@ def _refuse_new_root(settings: Settings, store: Any) -> Any:
 
 def _path_to_open(path: str, create: bool) -> str:
     """다섯 파일의 저장소가 열 경로. SQLite는 없는 파일을 만들며 열므로 미리보기는 메모리의 DB로 대신한다(#1455)."""
-    return path if create or os.path.lexists(path) else ":memory:"
+    return path if create or _present(os.path.realpath(path)) else ":memory:"
 
 
 def make_graph_store(settings: Settings, *, create: bool = True) -> Any:
@@ -565,11 +566,14 @@ def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
     if settings.is_local:
         from pathlib import Path
 
+        from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
         refuse_missing_store_files(settings)
         db_path = _path_to_open(str(Path(settings.local_data_dir) / "doc_store.db"), create)
         docs = _refuse_new_root(settings, LocalSQLDocStore(db_path, create=create))
+        if not create:
+            docs._stand_in_tables(docs._conn, DOC_STORE_SCHEMA)
         warn_unread_json_documents(settings, docs)
         return docs
     from opencrab.stores.pg_doc_store import PgDocStore
@@ -583,6 +587,8 @@ def make_sql_store(settings: Settings, *, create: bool = True) -> Any:
     ``create=False``는 SQLite에서 빠진 표와 열을 만들지 않고 연다(#1455). 호출자가 파일이 있는지 먼저 본다.
     팩 등록부가 옛 판이면 거부한다. pg에서는 뜻이 없다.
     """
+    from sqlalchemy.exc import SQLAlchemyError
+
     from opencrab.stores.sql_store import SQLStore, sqlite_file_url
 
     if settings.storage_mode == "pg" and not getattr(settings, "single_sqlite_file", ""):
@@ -594,7 +600,15 @@ def make_sql_store(settings: Settings, *, create: bool = True) -> Any:
                 shared, lambda: SQLStore(url=sqlite_file_url(path), create_tables=create, shared=shared))
     else:
         store = SQLStore(url=settings.sqlite_url, create_tables=create)
-    if not create and store.available and store.lacks_packs_columns():
+    if create or not store.available:
+        return store
+    try:
+        old = store.lacks_packs_columns()
+    except SQLAlchemyError as exc:  # 잠겼거나 손상된 파일이다. 표를 만들며 열 때처럼 비가용으로 준다.
+        logger.warning("SQL store unavailable (reason=registry_unreadable, exception=%s)", type(exc).__name__)
+        store.close()
+        return store
+    if old:
         store.close()
         raise OperatorActionError(
             "The pack registry is empty or from an older version, and a preview does not change it. "

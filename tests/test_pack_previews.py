@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -16,6 +17,7 @@ from opencrab.config import get_settings
 from opencrab.pack import ownership
 from opencrab.stores import factory, single_create
 from tests.test_factory_single_file import _DIM, _point_at
+from tests.test_single_source_tables import _authorized_and_pointed, _drop, _forget_in_manifest
 
 MOVE = ("move-nodes", "--from", "garden", "--to", "pond", "--node-id", "leaf")
 REGISTRY = ("repair-registry", "--older-than", "0")
@@ -77,7 +79,7 @@ def folder(request, tmp_path, monkeypatch):
     get_settings.cache_clear()
 
 
-def _prepare(root: Path, single: bool, state: str) -> sqlite3.Connection | None:
+def _prepare(root: Path, single: bool, state: str) -> list[sqlite3.Connection]:
     """저장소를 ``state``로 만든다. ``shared``이면 쓰고 닫지 않은 연결을 준다."""
     docs = root / ("single.db" if single else "doc_store.db")
     if state != "fresh":
@@ -91,17 +93,18 @@ def _prepare(root: Path, single: bool, state: str) -> sqlite3.Connection | None:
         for name in FIVE:
             _sql(root / name, "PRAGMA journal_mode=DELETE")
     if state not in ("shared", "stopped"):
-        return None
-    other = sqlite3.connect(docs)
-    other.execute("UPDATE doc_sources SET text = 'red'")
-    other.commit()
+        return []
+    others = [sqlite3.connect(root / name) for name in (["single.db"] if single else FIVE)]
+    for other in others:
+        other.execute("PRAGMA user_version = 7")
+    left = _files(root)
     if state == "shared":
-        return other
-    left = {path: path.read_bytes() for path in (docs, Path(f"{docs}-wal"))}
-    other.close()
-    for path, data in left.items():
-        path.write_bytes(data)
-    return None
+        return others
+    for other in others:
+        other.close()
+    for name, data in left.items():
+        (root / name).write_bytes(data)
+    return []
 
 
 @pytest.mark.parametrize("state", ["fresh", "old", "shared", "stopped", "copy"])
@@ -110,9 +113,10 @@ def test_previews_do_not_change_the_databases(folder, state) -> None:
     root, single = folder
     if single and state == "copy":
         pytest.skip("단일 파일은 늘 WAL이다")
-    other = _prepare(root, single, state)
+    others = _prepare(root, single, state)
     before = _files(root)
-    assert any(name.endswith("-wal") for name in before) == (state in ("shared", "stopped"))
+    wals = {name for name in before if name.endswith("-wal")}
+    assert wals == ({f"{name}-wal" for name in (["single.db"] if single else FIVE)} if state in ("shared", "stopped") else set())
     registry = _output(*REGISTRY)
     assert _files(root) == before
     assert [(row["pack_id"], row["action"]) for row in registry["rows"]] == [("lake", "demote")]
@@ -128,7 +132,7 @@ def test_previews_do_not_change_the_databases(folder, state) -> None:
         assert _files(root) == before
         # 벡터 표가 없는 파일에서 이 두 명령의 계획이 나오지 않는 것은 다른 결함이다(#1515).
         assert done.exit_code == (0 if single and state != "fresh" else 2), done.output
-    if other is not None:
+    for other in others:
         other.close()
 
 
@@ -146,6 +150,7 @@ def test_the_apply_does_what_the_plan_said_without_a_vector_table(folder, tmp_pa
 
 @pytest.mark.parametrize("folder", ["five"], indirect=True)
 @pytest.mark.parametrize("name, how", [("graph.db", "missing"), ("graph.db", "empty"), ("graph.db", "no tables"),
+                                       ("graph.db", "broken link"), ("vectors.db", "broken link"),
                                        ("doc_store.db", "missing"), ("doc_store.db", "empty"),
                                        ("doc_store.db", "one table")])
 def test_a_missing_file_or_table_reads_as_empty(folder, monkeypatch, name, how) -> None:
@@ -159,12 +164,19 @@ def test_a_missing_file_or_table_reads_as_empty(folder, monkeypatch, name, how) 
     else:
         for path in root.glob(f"{name}*"):
             path.unlink()
-        if how != "missing":
+        if how == "broken link":
+            (root / name).symlink_to("elsewhere.db")
+        elif how != "missing":
             (root / name).touch()
         if how == "no tables":
             _sql(root / name, "PRAGMA journal_mode=WAL")
             assert (root / name).stat().st_size
     monkeypatch.chdir(root.parent)
+    if how == "broken link":
+        before = {path.name for path in root.iterdir()} | {"write.lock"}
+        assert _output(*ANCHOR)["counts"]["would_create"] == 1
+        assert {path.name for path in root.iterdir()} <= before | {f"{db}-{end}" for db in FIVE for end in ("wal", "shm")}
+        return
     before = _files(root)
     assert _output(*ANCHOR)["counts"]["would_create"] == 1
     assert _files(root) == before and [path.name for path in root.parent.iterdir()] == [root.name]
@@ -183,18 +195,47 @@ def test_the_tables_that_remain_are_still_checked(folder) -> None:
 
 
 @pytest.mark.parametrize("folder", ["five"], indirect=True)
-@pytest.mark.parametrize("old", [True, False])
-def test_a_preview_does_not_upgrade_an_old_registry(folder, old) -> None:
-    """등록부가 비었거나 열이 빠진 폴더에서는 갱신하는 명령을 알리고 1로 끝난다."""
+@pytest.mark.parametrize("how, says", [("old", "opencrab status"), ("empty", "opencrab status"),
+                                       ("missing", "opencrab init"), ("damaged", "SQL store unavailable")])
+def test_a_preview_does_not_change_an_unusable_registry(folder, how, says) -> None:
+    """등록부를 읽을 수 없으면 할 일을 알리고 1로 끝난다. 옛 판은 갱신한 뒤에 계획이 나온다."""
     root, _ = folder
-    if old:
-        _sql(root / "opencrab.db", "ALTER TABLE packs DROP COLUMN ingested_at")
+    path = root / "opencrab.db"
+    if how == "old":
+        _sql(path, "ALTER TABLE packs DROP COLUMN ingested_at")
+    elif how == "missing":
+        path.unlink()
     else:
-        (root / "opencrab.db").write_bytes(b"")
+        path.write_bytes(b"" if how == "empty" else b"not a database" * 100)
     before = _files(root)
     for command in (REGISTRY, ANCHOR):
         result = _run(*command)
-        assert result.exit_code == 1 and "opencrab status" in result.output
+        assert result.exit_code == 1 and says in result.output, result.output
         assert _files(root) == before
-    assert CliRunner().invoke(cli.main, ["status"]).exit_code == 0
-    assert _output(*REGISTRY)["counts"]["creating"] == (1 if old else 0)
+    if says == "opencrab status":
+        assert CliRunner().invoke(cli.main, ["status"]).exit_code == 0
+        assert _output(*REGISTRY)["counts"]["creating"] == (1 if how == "old" else 0)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="권한으로 막을 수 없는 사용자다")
+@pytest.mark.parametrize("folder", ["five"], indirect=True)
+def test_a_file_that_cannot_be_read_costs_only_its_answer(folder) -> None:
+    """남은 WAL이 있는 벡터 파일을 읽을 수 없어도 두 계획은 나온다."""
+    root, single = folder
+    _prepare(root, single, "stopped")
+    (root / "vectors.db").chmod(0)
+    try:
+        assert [row["action"] for row in _output(*REGISTRY)["rows"]] == ["demote"]
+        assert _output(*ANCHOR)["rows"][0]["probes"]["vector"] == "unknown"
+    finally:
+        (root / "vectors.db").chmod(0o600)
+
+
+def test_an_index_command_still_writes_a_file_without_a_later_table(tmp_path, monkeypatch) -> None:
+    """미리보기의 임시 표가 같은 방식으로 여는 색인 명령에 생기면 단일 파일의 쓰기 보호가 거부한다."""
+    built = _authorized_and_pointed(tmp_path, monkeypatch)
+    _forget_in_manifest(built.root, "doc_source_integrity")
+    _drop(built.root, "doc_source_integrity")
+    get_settings.cache_clear()
+    done = _run("bm25-index", "rebuild", "--yes")
+    assert done.exit_code == 0, done.output
