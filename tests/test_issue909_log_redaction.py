@@ -741,7 +741,8 @@ def test_first_tool_vector_dimension():
     def mismatch(settings):
         sql = "CREATE VIRTUAL TABLE sample USING vec0(embedding float[8])"
         conn = Mock()
-        conn.execute.side_effect = [[("sample", "table", sql)], [("sample", sql)], Mock()]  # 셋째는 벡터가 있는 표다.
+        again = Mock(**{"fetchone.return_value": (sql,)})  # 셋째는 벡터가 있는 표이고, 넷째는 다시 읽은 정의다.
+        conn.execute.side_effect = [[("sample", "table", sql)], [("sample", sql)], Mock(), again]
         SqliteVecStore._check_existing_table(SimpleNamespace(_table="sample", _dim=16, _shared=None), conn)
 
     with (
