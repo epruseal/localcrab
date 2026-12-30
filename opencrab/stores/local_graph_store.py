@@ -20,6 +20,7 @@ THREAD SAFETY: each thread gets its own sqlite3 connection (threading.local) —
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -57,8 +58,10 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
 
     _dialect = SQLITE
 
-    def __init__(self, db_path: str, *, shared: Any = None) -> None:
+    def __init__(self, db_path: str, *, shared: Any = None, create: bool = True) -> None:
+        """``create=False``는 파일에 쓰지 않고 연다. 표가 없으면 빈 그래프로 읽는다(#1455)."""
         os.makedirs(os.path.dirname(db_path) if os.path.dirname(db_path) else ".", exist_ok=True)
+        self._create = create
         self._available = False
         self._schema_state = "unconfigured"
         self._init_conn_state(db_path, shared)
@@ -335,9 +338,12 @@ class LocalGraphStore(_SqliteConnMixin, _SqlGraphStoreBase):
         # 수 있다 — 분류부터 최종 가용성 판정까지 통째로 write.lock 안에서
         # 돈다(재진입 가능하므로 이미 락을 쥔 진입점 안에서도 안전).
         try:
-            with self._bootstrap_lock():
+            with self._bootstrap_lock() if self._create else contextlib.nullcontext():
                 conn = self._conn  # 이 스레드 커넥션 생성 + WAL pragma 적용
                 state = self._classify_schema(conn)
+                if state == "fresh" and not self._create:
+                    self._stand_in_tables(conn, GRAPH_STORE_SCHEMA)
+                    state = "target"
                 if state == "fresh":
                     with self._tx(immediate=True) as tx_conn:
                         for ddl in (*SQLITE.render_ddl(GRAPH_STORE_SCHEMA), SQLITE.render_index(EDGE_IN_INDEX)):

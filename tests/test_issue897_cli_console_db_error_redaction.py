@@ -209,7 +209,7 @@ def _extract_file(env: Any, exc: BaseException) -> Result:
 def _repair_anchors_builder(env: Any, exc: BaseException) -> Result:
     graph = MagicMock(available=True)
     env.monkeypatch.setattr(cli, "_make_stores", lambda *a, **k: SimpleNamespace(sql=MagicMock(available=True)))
-    env.monkeypatch.setattr(cli, "_optional_store", lambda cfg, kind: graph if kind == "graph" else None)
+    env.monkeypatch.setattr(cli, "_optional_store", lambda cfg, kind, **_: graph if kind == "graph" else None)
     with patch("opencrab.ontology.builder.OntologyBuilder", side_effect=exc), \
             patch("opencrab.pack.lifecycle.repair_missing_anchors", return_value={}):
         result = CliRunner().invoke(main, ["packs", "repair-anchors"])

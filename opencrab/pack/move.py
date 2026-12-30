@@ -181,6 +181,8 @@ class MoveNodes:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.table):
             raise MoveConflictError("invalid_collection")
         self.keys = {**_KEYS, self.table: ("node_id",), bm25.DOCS: ("space", "node_id")}
+        if vec.table_missing:  # 미리보기는 아직 없는 벡터 표를 만들지 않는다(#1455).
+            del self.keys[self.table]
 
     @contextlib.contextmanager
     def _snapshot(self):
@@ -244,12 +246,12 @@ class MoveNodes:
     def _global_checks(self, conn, source, target):
         for table, key in (("graph_nodes", "node_id"), ("doc_nodes", "node_id"),
                            ("doc_sources", "source_id"), (self.table, "node_id")):
-            if conn.execute(f'SELECT 1 FROM main."{table}" WHERE "{key}" IN (?,?) LIMIT 1', (source, target)).fetchone():
+            if table in self.keys and conn.execute(f'SELECT 1 FROM main."{table}" WHERE "{key}" IN (?,?) LIMIT 1', (source, target)).fetchone():
                 raise MoveConflictError("content_name_collision")
         from opencrab.stores.sqlite_vec_store import _is_vec0
 
         tables = [row[0] for row in conn.execute("SELECT name,sql FROM main.sqlite_master WHERE type='table'") if _is_vec0(row[1])]
-        if [name.lower() for name in tables] != [self.table.lower()]:
+        if [name.lower() for name in tables] != [self.table.lower()] * (self.table in self.keys):
             raise MoveConflictError("extra_vector_collection")
 
     def _rows(self, conn, ids, sources=()):

@@ -47,7 +47,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
 if TYPE_CHECKING:
-    from opencrab.stores._sql_dialect import IndexSpec
+    from opencrab.stores._sql_dialect import IndexSpec, SchemaSpec
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +195,8 @@ class _SqliteConnMixin:
 
     _db_path: str
     _private_db: bool = False
+    # False이면 여는 것만으로 파일에 쓰지 않는다. 미리보기가 쓴다(#1455). ``_init_conn_state`` 앞에서 정한다.
+    _create: bool = True
     _local: threading.local
     _conns_lock: Any
     _all_conns: ConnList
@@ -291,13 +293,25 @@ class _SqliteConnMixin:
             reject_root_of(self._db_path)
         conn = sqlite3.connect(self._db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        self._configure_empty_file(conn)
-        conn.execute("PRAGMA journal_mode=WAL")
+        if self._create:  # 둘 다 파일의 머리를 바꿀 수 있다.
+            self._configure_empty_file(conn)
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         self._configure_connection(conn)
         with self._conns_lock:
             self._all_conns.append(conn)
         return conn
+
+    @staticmethod
+    def _stand_in_tables(conn: sqlite3.Connection, schema: SchemaSpec) -> None:
+        """파일에 없는 표를 이 연결만 보는 빈 임시 표로 대신한다. 파일에는 쓰지 않는다(#1455)."""
+        from opencrab.stores._sql_dialect import SQLITE, SchemaSpec
+
+        have = {row[0].lower() for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'")}
+        for table in schema.tables:
+            if table.name not in have:
+                [ddl] = SQLITE.render_ddl(SchemaSpec((table,), ()))
+                conn.execute(ddl.replace("CREATE TABLE", "CREATE TEMP TABLE", 1))
 
     def read_view(self, snapshot: sqlite3.Connection) -> Self:
         """읽기 트랜잭션 안에서만 쓰는 조회용 사본이다. 원래 저장소의 연결은 바꾸지 않는다."""

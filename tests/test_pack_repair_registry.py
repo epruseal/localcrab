@@ -1059,6 +1059,7 @@ class TestRepairSurvivesUnbuildableStores:
 
         import opencrab.cli as cli_mod
         from opencrab.cli import main
+        from opencrab.stores.sql_store import SQLStore
 
         real = cli_mod._make_stores
 
@@ -1069,7 +1070,7 @@ class TestRepairSurvivesUnbuildableStores:
 
         monkeypatch.setattr(cli_mod, "_make_stores", _explode_on_vector)
         monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
-        (tmp_path / "opencrab.db").touch()
+        SQLStore(f"sqlite:///{tmp_path / 'opencrab.db'}").close()
 
         result = CliRunner().invoke(main, ["packs", "repair-registry"])
 

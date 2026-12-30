@@ -532,6 +532,8 @@ class SqliteVecStore(_SqliteConnMixin):
 
     # The table is empty and has another dimension. The first vector decides (#1494, `_take_dimension`).
     _dim_open = False
+    # `create=False` found no vec0 table (#1455). `get_by_id` then answers that there is no such row.
+    table_missing = False
     # Rows below which no ANN row file is written (#956): a full build of so few rows is fast.
     _ANN_FILE_MIN_ROWS = 4096
 
@@ -546,6 +548,7 @@ class SqliteVecStore(_SqliteConnMixin):
         *,
         shared: Any = None,
         guard_existing_table: bool = False,
+        create: bool = True,
     ) -> None:
         """
         Parameters
@@ -581,6 +584,9 @@ class SqliteVecStore(_SqliteConnMixin):
             #671 B7: True이면 표를 만들기 전에 DB의 vec0 표와 이름 및 차원을 대조하고, 다르면
             ``VectorTableMismatchError``로 거부한다(빈 표를 조용히 만들지 않는다). 기본 False는 종전 동작이다.
             factory는 배치와 무관하게 True를 넘긴다(#693).
+        create:
+            False이면 있는 파일에 표를 만들지 않는다(#1455). 표가 없으면 ``table_missing``이 참이고
+            ``get_by_id``만 쓸 수 있다. 미리보기만 이렇게 연다.
         """
         if embedding_function is None:
             raise ValueError("SqliteVecStore requires an embedding_function.")
@@ -598,6 +604,7 @@ class SqliteVecStore(_SqliteConnMixin):
         self._ann = ann
         self._ann_coarse_k = int(ann_coarse_k)
         self._guard_existing_table = bool(guard_existing_table)
+        self._create = create
         # Whether the ACTUAL table schema has the embedding_bit column — set in
         # _init_db from PRAGMA table_info. Drives the write path independently
         # of `ann` (vec0 requires a value for every vector column on INSERT).
@@ -636,7 +643,7 @@ class SqliteVecStore(_SqliteConnMixin):
         self._init_conn_state(db_path, shared)
         try:
             self._init_db()
-            if self._available:
+            if self._available and create:
                 self._discard_foreign_ann_file()
         except BaseException as exc:
             # 일반 예외는 _init_db가 삼킨다. 중단(KeyboardInterrupt 등)이 생성자 밖으로 나가면
@@ -804,6 +811,10 @@ class SqliteVecStore(_SqliteConnMixin):
         # issue #141 항목 2: CREATE TABLE 을 write.lock 으로 감싼다(재진입
         # 가능하므로 이미 락을 쥔 진입점 안에서도 안전).
         try:
+            if not self._create:
+                self.table_missing = self._check_existing_table(self._conn) is None
+                self._available = True
+                return
             # #691: 결속을 검증한 단일 파일의 표가 최신이면 write.lock 없이 끝낸다.
             if not self._lock_free_bootstrap():
                 parent = os.path.dirname(self._db_path)
@@ -3295,6 +3306,8 @@ class SqliteVecStore(_SqliteConnMixin):
 
     def get_by_id(self, doc_id: str) -> dict[str, Any] | None:
         self._require_available()
+        if self.table_missing:
+            return None
         row = self._conn.execute(
             f"SELECT node_id, document, metadata FROM {self._table}"
             " WHERE node_id = ?",
