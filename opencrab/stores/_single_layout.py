@@ -428,7 +428,8 @@ def _move_all(root: Path, command: str, moves: list[dict[str, Any]]) -> None:
             try:
                 os.link(old, new)
             except FileExistsError:
-                if not os.path.samestat(os.lstat(old), os.lstat(new)):
+                # 링크를 걸고 끊긴 파일은 링크가 둘이다. 하나이면 폴더 링크를 거쳐 만난 마지막 파일이다(#1468).
+                if not os.path.samestat(os.lstat(old), os.lstat(new)) or os.lstat(old).st_nlink < 2:
                     raise LayoutError(f"another process made {name} in {root}") from None
             started = True
             _fsync(new.parent)

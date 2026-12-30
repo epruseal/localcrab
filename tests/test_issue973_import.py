@@ -406,6 +406,47 @@ def test_a_folder_that_cannot_be_imported_stays_as_it_is(five, monkeypatch, chan
     assert after == {name: value for name, value in before.items() if name not in LOCKS}
 
 
+@pytest.mark.parametrize("child", ["", "nested"])
+@pytest.mark.parametrize("args", [(), ("--apply",), ("--apply", "--accept-unowned")])
+def test_a_kept_folder_that_cannot_be_listed_stops_the_import(five, child, args) -> None:
+    """읽지 못한 보존 폴더는 빈 폴더가 아니다(#1468). 잠금 파일도 만들지 않는다."""
+    unread = five.folder / KEPT / child
+    unread.mkdir(parents=True)
+    (unread / "graph.db").write_bytes(b"old")
+    before = snapshot(five.folder)
+    with permission(unread, 0o300):
+        code, said = command(*args)
+    assert code == 1 and "Permission denied" in said and str(unread) in said, said
+    assert snapshot(five.folder) == before
+
+
+@pytest.mark.parametrize("place", ["nested", "empty", "unread"])
+def test_a_folder_link_in_the_kept_folder_stops_the_import(five, monkeypatch, place) -> None:
+    """링크를 따라 옮기면 하나뿐인 벡터 파일을 지우거나, 볼 수 없는 폴더에서 도중에 멈춘다(#1468)."""
+    folder, target = five.folder, five.folder / place
+    (folder / "nested").mkdir()
+    os.rename(folder / "vectors.db", folder / "nested" / "search.db")
+    monkeypatch.setenv("VECTOR_DB_FILE", "nested/search.db")
+    target.mkdir(exist_ok=True)
+    (folder / KEPT).mkdir()
+    (folder / KEPT / "nested").symlink_to(f"../{place}")
+    before = snapshot(folder)
+    with permission(target, 0o300 if place == "unread" else 0o700):
+        for args in ((), ("--apply",)):
+            code, said = command(*args)
+            assert code == 1 and f"{KEPT} is there from an earlier import" in said, said
+    assert snapshot(folder) == before
+    check_content(five, single=False, VECTOR_DB_FILE="nested/search.db")
+
+
+@pytest.mark.parametrize("child", ["", "nested"])
+def test_an_empty_kept_folder_does_not_stop_the_import(five, child) -> None:
+    (five.folder / KEPT / child).mkdir(parents=True)
+    assert command()[0] == 0
+    assert command("--apply")[0] == 0
+    check_content(five, single=True)
+
+
 @pytest.mark.parametrize("late", [False, True], ids=["before", "after"])
 @pytest.mark.parametrize("name", ["nested/search.db", "nested/link/../../search.db"])
 def test_a_vector_file_that_cannot_be_inspected_stops_the_import(new, monkeypatch, name, late) -> None:  # noqa: F811
@@ -466,6 +507,20 @@ def test_a_vector_file_that_is_hidden_after_the_check_is_one_error(five, monkeyp
         patched(monkeypatch, single_import, "missing_vectors", before=lambda: nested.chmod(0))
         code, said = command()
     assert code == 1 and said.startswith("Cannot change") and "search.db cannot be inspected" in said, said
+
+
+@pytest.mark.parametrize("linked", ["old", "new"])
+def test_a_move_through_a_folder_link_does_not_delete_the_only_file(tmp_path, linked) -> None:
+    """원본과 놓을 자리가 한 파일이면 지울 것이 없다(#1468). 링크를 걸고 끊긴 파일은 링크가 둘이다."""
+    from opencrab.stores import _single_layout as layout
+
+    real, link = ("new", "old") if linked == "old" else ("old", "new")
+    (tmp_path / real).mkdir()
+    (tmp_path / real / "search.db").write_bytes(b"only")
+    (tmp_path / link).symlink_to(real)
+    with pytest.raises(layout.LayoutError, match="another process made new/search.db"):
+        layout._move_all(tmp_path, layout.IMPORT, [{"from": "old/search.db", "to": "new/search.db"}])
+    assert (tmp_path / real / "search.db").read_bytes() == b"only"
 
 
 @pytest.mark.parametrize("name", ["graph.db", "graph.db-wal", "opencrab.db-journal", "vectors.db"])

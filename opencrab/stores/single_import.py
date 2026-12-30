@@ -167,6 +167,7 @@ def _check_tables(name: str, path: Path, held: dict[Path, sqlite3.Connection] | 
 
 def check_import(settings: Settings, *, notices: list[str] | None = None) -> list[Source]:
     """가져올 수 있는 폴더인지 보고 원본을 돌려준다. DB는 읽기 전용으로 연다."""
+    from opencrab.stores.backup import _raise
     from opencrab.stores.factory import refuse_unready_folder
 
     with _one_error():
@@ -182,8 +183,11 @@ def check_import(settings: Settings, *, notices: list[str] | None = None) -> lis
                 "deletions away"
             )
         kept = root / layout.KEPT
+        # os.walk는 폴더 링크를 따라가지 않는다. 링크가 옮길 폴더를 가리키면 원본과 옮길 자리가 같은 파일이 된다(#1468).
         if layout.entry_exists(kept) and (
-            kept.is_symlink() or not kept.is_dir() or any(files for _at, _folders, files in os.walk(kept))
+            kept.is_symlink() or not kept.is_dir()
+            or any(files or any(os.path.islink(os.path.join(at, name)) for name in folders)
+                   for at, folders, files in os.walk(kept, onerror=_raise))
         ):
             raise layout.LayoutError(f"{layout.KEPT} is there from an earlier import. Move it away")
         sources = _sources(settings, root)
@@ -424,11 +428,11 @@ def import_folder(settings: Settings, *, accept_unowned: Callable[[str], None] |
     with _run(layout.IMPORT) as run:
         with _one_error():
             resumes = layout.unfinished(_root(settings))
-        # 이미 보이는 누락은 잠금 파일도 만들기 전에 거부한다. 옮기기 직전에 잠근 연결로 다시 본다.
-        if accept_unowned is None and not resumes:
+        # 이미 보이는 까닭은 잠금 파일도 만들기 전에 거부한다. 옮기기 직전에 잠근 연결로 다시 본다.
+        if not resumes:
             sources = check_import(settings)
             with suppress(RollbackNeeded):
-                warning = owner_warning(settings, sources)
+                warning = "" if accept_unowned else owner_warning(settings, sources)
                 if warning:
                     raise layout.LayoutError(warning)
         done = _place_import(settings, run, accept_unowned)
