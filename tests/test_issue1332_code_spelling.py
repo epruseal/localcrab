@@ -791,6 +791,10 @@ def test_too_many_forms_without_the_mixed_ones_are_left_as_they_are(nodes_of, mo
     assert list(hits) == [] and not hits.absent_names
     hits = nodes_of({**OTHER, **{f"m{i}": "QX_7-R20 표시" for i in range(5)}})("QX7R20")
     assert list(hits) == [] and not hits.absent_names, "읽지 않은 글에 있으므로 없다고 하지 않는다"
+    hits = nodes_of({**OTHER, **{f"m{i}": "QX_7-R20 표시" for i in range(5)}})("QX-7-R20")
+    assert not hits.absent_names and hits.common_names == {"qx7r20"}, "메모리 색인은 없는 이름을 세지 않으므로 흔한 이름으로 본다"
+    hits = nodes_of({**OTHER, "kt": "KT-4417 표시", **{f"m{i}": "QX_7-R20 표시" for i in range(5)}})("KT4417 QX7R20")
+    assert _surely(hits) == {"kt": ("kt4417",)} and not hits.absent_names, "다른 코드의 글을 읽었어도 같다"
 
 
 @pytest.mark.parametrize("ending", ["", "은", "이다", "입니다", "인데", "이면"])

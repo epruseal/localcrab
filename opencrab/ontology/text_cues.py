@@ -402,11 +402,7 @@ def code_phrases(question: str, *, mixed: bool = True) -> dict[str, set[tuple[st
     for code in codes(question):
         for *words, last in (*code.node_forms, *(code.mixed_forms if mixed else []), *([code.node_words] if code.sure else [])):
             before.setdefault(last, set()).add(tuple(words))
-    found: dict[str, set[tuple[str, ...]]] = {}
-    for last, phrases in before.items():
-        for form in code_ends(last):
-            found[form] = found[form] | phrases if form in found else phrases
-    return found
+    return {form: phrases for last, phrases in before.items() for form in code_ends(last)}  # Only Hangul follows a last word.
 
 
 def code_ends(last: str) -> list[str]:

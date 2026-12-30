@@ -226,8 +226,8 @@ def _respelled(
     too_many = len(rows) > MOST_RESPELLED
     if too_many and (less := code_phrases(question, mixed=False)) != ends:  # Without the mixed forms they can be few (#1438).
         rows = _phrase_rows(conn, less, pack_set, accepted, accepted_params, MOST_RESPELLED + 1)
-    if len(rows) > MOST_RESPELLED:
-        return found, {}, True
+    if not rows or len(rows) > MOST_RESPELLED:
+        return found, {}, too_many
     updated = {}
     held = {doc_key: (upd, ok) for doc_key, upd, ok in rows}
     for row in conn.execute(
