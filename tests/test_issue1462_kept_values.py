@@ -97,6 +97,8 @@ def test_the_other_comparisons_tell_a_boolean_from_a_number(world):
     rows = _Rows("tree", ("Concept", "concept", '{"pack_id":"p1","ok":[true],"same":[true,false],"n":1}'),
                  [("concept", "Topic", '{"pack_id":"p1","ok":[1],"same":[true,false],"n":1.0}', "")], None, None, {}, False, True)
     assert _decide(rows, {"p1": ("owner", True)}, None, False).public()["document_values_replaced"] == 1
+    rows.docs = [("resource", *rows.docs[0][1:])]
+    assert _decide(rows, {"p1": ("owner", True)}, None, False).public()["other_space_values_lost"] == 1
 
 
 def test_a_fork_keeps_a_node_id_property(world):

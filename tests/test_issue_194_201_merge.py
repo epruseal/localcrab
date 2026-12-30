@@ -534,6 +534,42 @@ class TestCLIRepairAnchorsApply:
         assert written["created_by"] == "localcrab-mcp:pack_fork" and "forked_from" not in written
         assert get_pack(sql, pack_id)["status"] == PACK_STATUS_READY
 
+    def test_a_failed_anchor_ends_with_1(self, cli_env, monkeypatch):
+        """팩 하나라도 앵커를 만들지 못하면 결과를 모두 낸 뒤 1로 끝난다(#1455). 계획, 있는 앵커와 건너뜀은 0이다."""
+        from _vec_helpers import build_vector_store
+        from click.testing import CliRunner
+
+        from opencrab.cli import main
+        from opencrab.config import get_settings
+        from opencrab.stores.factory import make_sql_store
+
+        sql = make_sql_store(get_settings())
+        owner = create_user(sql, "Operator")
+        good, bad = create_pack(sql, owner, "good"), create_pack(sql, owner, "bad")
+        real = OntologyBuilder.add_node
+
+        def add_node(self, *args, **kwargs):
+            if kwargs["pack_id"] == bad:
+                raise OSError("disk I/O error")
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(OntologyBuilder, "add_node", add_node)
+        # 명령마다 저장소를 닫으므로 새로 연다.
+        monkeypatch.setattr("opencrab.stores.factory.make_vector_store",
+                            lambda *_a, **_k: build_vector_store("sqlite-vec", cli_env, dim=32))
+
+        def run(*args):
+            result = CliRunner().invoke(main, ["packs", "repair-anchors", *args])
+            payload, _ = json.JSONDecoder().raw_decode(result.output[result.output.index("{"):])
+            return result.exit_code, {name: n for name, n in payload["counts"].items() if n and name != "checked"}
+
+        assert run() == (0, {"would_create": 3}), "사용자의 기본 팩도 앵커가 없다"
+        assert run("--apply") == (1, {"created": 2, "failed": 1})
+        assert run("--pack-id", good, "--apply") == (0, {"already_present": 1})
+        assert run("--pack-id", "absent", "--apply") == (0, {"skipped": 1})
+        monkeypatch.setattr("opencrab.pack.write_gate.node_identity_conflict", lambda *_a, **_k: "foreign")
+        assert run("--pack-id", bad, "--apply") == (0, {"blocked": 1})
+
 
 # ---------------------------------------------------------------------------
 # #223 / #224: the repair commands join the write.lock map, and their plans

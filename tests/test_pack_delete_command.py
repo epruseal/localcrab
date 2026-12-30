@@ -25,11 +25,12 @@ from tests.test_factory_single_file import (
     _fresh_single_registry as single_registry,  # noqa: F401  (autouse 고정물)
 )
 from tests.test_pack_audit import RAW, SECRET, VEC, A, B, World, _build, _hits, _tree, _write_source
+from tests.test_single_source_tables import _forget_in_manifest
 
 NODE = f"{A}-e3"
 OTHER = "someone-else"
-_TABLES = ("graph_nodes", "graph_edges", "doc_nodes", "doc_sources", "ontology_nodes", "ontology_edges", "packs",
-           "pack_delete_operations")
+_TABLES = ("graph_nodes", "graph_edges", "doc_nodes", "doc_sources", "doc_source_integrity", "ontology_nodes",
+           "ontology_edges", "packs", "pack_delete_operations")
 
 
 @pytest.fixture
@@ -442,6 +443,10 @@ CHANGES = {
                                               "WHERE from_id = ?", (f"{A}-e1",)),
     "edge_of_other": _edge_of_other,
     "registry_node": lambda w: w.run("sql", "DELETE FROM ontology_nodes WHERE node_id = ?", (NODE,)),
+    "registry_node_type": lambda w: w.run("sql", "UPDATE ontology_nodes SET node_type = 'Dataset' WHERE node_id = ?", (NODE,)),
+    "integrity": lambda w: w.run("docs", "UPDATE doc_source_integrity SET source_integrity = "
+                                         "json_object('state', 'changed') WHERE source_id = ?", (RAW,)),
+    "integrity_removed": lambda w: w.run("docs", "DELETE FROM doc_source_integrity WHERE source_id = ?", (RAW,)),
     "new_node": _new_node,
     "fork": _new_fork,
     "status": lambda w: w.run("sql", "UPDATE packs SET status = 'partial' WHERE pack_id = ?", (A,)),
@@ -475,6 +480,25 @@ def test_a_change_after_the_plan_stops_the_deletion(world, monkeypatch, name):
     assert new.sha256 != approved.sha256
     with pytest.raises(admin.AdminError, match="plan_changed"):
         _apply(world, new, sha=approved.sha256)
+    assert _dump(world) == changed
+
+
+def test_an_old_file_without_integrity_records_can_be_planned(world):
+    """무결성 표가 없는 옛 파일의 계획도 만들고 그대로 적용한다(#1455)."""
+    _forget_in_manifest(world.root, "doc_source_integrity")
+    world.run("docs", "DROP TABLE doc_source_integrity")
+    plan = _plan(world)
+    assert _apply(world, plan)["ok"], "적용이 저장소를 열며 빈 표를 만들어도 앞의 승인이 남는다"
+    assert not any(_of(_dump(world), A).values())
+
+
+def test_the_integrity_table_is_found_in_any_letter_case(world):
+    """SQLite의 표 이름은 대소문자를 가리지 않는다. 이름만 다르게 적힌 표의 기록도 지문에 든다."""
+    world.run("docs", "ALTER TABLE doc_source_integrity RENAME TO kept_aside")
+    world.run("docs", "ALTER TABLE kept_aside RENAME TO Doc_Source_Integrity")
+    before = _plan(world).sha256
+    CHANGES["integrity"](world)
+    assert _plan(world).sha256 != before
 
 
 def test_a_version_after_the_plan_changes_the_fingerprint(world):

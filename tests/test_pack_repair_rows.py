@@ -118,6 +118,15 @@ def _plan(world: World, pack: str | None = None, *accept: str) -> repair.Plan:
     return repair.plan(world.settings, world.principal, pack, accept=frozenset(accept))
 
 
+def _earlier_sha(world: World) -> str:
+    """#1455 앞의 판이 지금의 행으로 내던 계획의 지문. ``other_space_values_lost`` 칸이 없었다."""
+    real = repair._Action.public
+    with world.monkeypatch.context() as patched:
+        patched.setattr(repair._Action, "public", lambda self: {
+            name: value for name, value in real(self).items() if name != "other_space_values_lost"})
+        return _plan(world).sha256
+
+
 def _apply(world: World, plan: repair.Plan, **kwargs: Any) -> dict[str, Any]:
     world.open()
     graph, docs, vec, sql = world.stores
@@ -1142,13 +1151,59 @@ def test_blank_source_keeps_its_vector(world):
 
 
 def test_replaced_document_values_are_counted_in_the_plan(world):
-    """문서에만 있던 값은 그래프에 맞추면서 없어진다. 계획이 그 수를 알린다. 값과 키는 싣지 않는다."""
+    """문서에만 있던 값은 그래프에 맞추면서 없어진다. 계획이 그 수를 알린다. 값과 키는 싣지 않는다.
+
+    다른 공간의 문서가 없으면 #1455 앞의 판에서 본 계획도 그대로 적용한다.
+    """
     world.run("docs", "UPDATE doc_nodes SET node_type = 'Topic', properties = json_set(properties, '$.only_here', ?, "
                       "'$.name', 'other') WHERE node_id = ?", (SECRET, NODE))
     _reindex(world)
-    [action] = _plan(world).public()["repairs"]
+    plan = _plan(world)
+    [action] = plan.public()["repairs"]
     assert action["document_values_replaced"] == 2
     assert SECRET not in json.dumps(action) and "only_here" not in json.dumps(action)
+    assert set(action) == {"id", "classes", "writes", "owner", "basis", "document_values_replaced"}
+    assert _apply(world, plan, sha=_earlier_sha(world))["ok"]
+
+
+@pytest.mark.parametrize("target, lost, replaced", [("absent", 3, None), ("kept", 2, None), ("rewritten", 6, 1)])
+def test_values_lost_with_documents_of_other_spaces_are_counted_in_the_plan(world, target, lost, replaced):
+    """다른 공간에서 지울 문서마다, 수리 뒤 남는 문서에 없거나 값이 다른 속성을 센다(#1455)."""
+    if target == "absent":
+        _old_row(world, space="resource")
+    else:
+        _document_space(world)
+        world.run("docs", "INSERT INTO doc_nodes(space, node_id, node_type, properties, updated_at) "
+                          "SELECT 'claim', node_id, node_type, properties, updated_at FROM doc_nodes "
+                          "WHERE space = 'resource' AND node_id = ?", (NODE,))
+        _reindex(world)
+        [action] = _plan(world).public()["repairs"]
+        assert "other_space_documents" in action["writes"] and "other_space_values_lost" not in action, "사본은 잃을 값이 없다"
+        # 남는 문서에도 있는 값은, 그 문서를 그래프로 다시 쓸 때만 없어진다.
+        world.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.only_here', ?, '$.empty', NULL) "
+                          "WHERE space = 'concept' AND node_id = ?", (SECRET, NODE))
+    if target == "rewritten":
+        _document_type(world)
+    world.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.only_here', ?, '$.name', 'other', "
+                      "'$.empty', NULL) WHERE space <> 'concept' AND node_id = ?", (SECRET, NODE))
+    _reindex(world)
+    approved = _plan(world)
+    [action] = approved.public()["repairs"]
+    assert (action["other_space_values_lost"], action.get("document_values_replaced")) == (lost, replaced)
+    assert SECRET not in json.dumps(approved.public()) and "only_here" not in json.dumps(approved.public())
+    world.run("docs", "UPDATE doc_nodes SET properties = json_set(properties, '$.name', 'another') "
+                      "WHERE space = 'resource' AND node_id = ?", (NODE,))
+    _reindex(world)
+    now = _plan(world)
+    assert now.public()["repairs"] == [action], "수가 같아도 값이 바뀌면 승인을 다시 받는다"
+    before = _dump(world)
+    for sha in (approved.sha256, _earlier_sha(world)):  # 뒤의 것은 사라질 값을 말하지 않은 앞 판의 계획이다.
+        with pytest.raises(admin.AdminError, match="plan_changed"):
+            _apply(world, now, sha=sha)
+    assert _dump(world) == before
+    assert _apply(world, now)["ok"]
+    [(space, raw)] = world.run("docs", "SELECT space, properties FROM doc_nodes WHERE node_id = ?", (NODE,))
+    assert space == "concept" and ("only_here" in json.loads(raw)) == (target == "kept")
 
 
 @pytest.mark.parametrize("raw", ["[1]", '"text"', "3", '{"pack_id": "alpha", "pack_id": "alpha"}'])

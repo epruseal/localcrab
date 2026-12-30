@@ -61,6 +61,7 @@ class _Survey:
     digest: str
     scope: dict[str, list] | None = None
     content: str | None = None  # 지울 내용의 행만의 지문. 백업 세트의 같은 행과 대조한다.
+    registered: str | None = None  # 함께 지울 등록부의 행과 원문의 무결성 기록의 지문. 쓰임은 ``content``와 같다.
 
 
 @dataclass(frozen=True)
@@ -181,15 +182,15 @@ def _survey(conn: sqlite3.Connection, table: str, pack_id: str, scope: dict[str,
         "SELECT pack_id, incarnation, status FROM main.packs WHERE forked_from = ?", (pack_id,)))
     # 등록부 밖 id의 임시 등록 행은 삭제 트랜잭션에만 있다. 지문에 넣지 않는다.
     row = None if unregistered else tuple(conn.execute("SELECT * FROM main.packs WHERE pack_id = ?", (pack_id,)).fetchone())
-    content = digests.hexdigest()
-    digest = repair._digest([SCHEMA, pack_id, unregistered, row, forks, blocked, registry, content])
+    content, registered = digests.hexdigest(), _registered(conn, pack_id, scope, registry, unregistered=unregistered)
+    digest = repair._digest([SCHEMA, pack_id, unregistered, row, forks, blocked, registry, content, registered])
     return _Survey(
         deletes={"nodes": len(nodes), "edges": len(scope["edges"]), "node_documents": len(documents),
                  "sources": len(scope["sources"]), "vectors": len(scope["vectors"]),
                  "registry_nodes": len(registry["nodes"]), "registry_edges": len(registry["edges"]),
                  "version_rows": versions},
         other_edges=[{"pack_id": owner, "count": edges[owner]} for owner in sorted(edges, key=lambda o: o or "")],
-        forks=len(forks), blocked=blocked, digest=digest, scope=scope, content=content)
+        forks=len(forks), blocked=blocked, digest=digest, scope=scope, content=content, registered=registered)
 
 
 def _left_behind(conn: sqlite3.Connection, table: str, nodes: list[tuple], documents: list[tuple],
@@ -341,7 +342,7 @@ class _Review:
         if now.digest != plan.sha256:
             raise AdminError("plan_changed", "the rows changed after the plan; nothing was deleted")
         if self.reused is not None:
-            self.reused.require(now, _registered(conn, plan, scope))
+            self.reused.require(now)
 
     def after(self, conn: sqlite3.Connection, rows: delete_rows.DeleteRows) -> None:
         """``rows``는 지운 뒤에 고른 행이다. 글자 태그가 남지 않은 것은 삭제가 이미 보았다. 여기서는 나머지를 본다."""
@@ -352,23 +353,27 @@ class _Review:
             raise AdminError("rows_remain", "rows of the pack id would remain; nothing was deleted")
 
 
-def _registered(conn: sqlite3.Connection, plan: Plan, scope: dict[str, list]) -> str:
+def _registered(conn: sqlite3.Connection, pack_id: str, scope: dict[str, list], registry: dict[str, list], *,
+                unregistered: bool) -> str:
     """내용과 함께 지우는 등록부의 행, 원문의 무결성 기록과 팩의 등록 행의 지문.
 
-    등록 행의 ``updated_at``은 뺀다. 이어진 다른 팩을 먼저 지우면 바뀐다.
+    등록 행의 ``updated_at``은 뺀다. 이어진 다른 팩을 먼저 지우면 바뀐다. 없는 행은 넣지 않는다. 그래야 무결성
+    표가 없는 옛 파일의 계획이, 적용이 저장소를 열며 빈 표를 만든 뒤에도 같다(#1455).
     """
     digests = _RowDigests()
-    registry = load._atomic_delete_registry_keys(conn, scope)
+    integrity = conn.execute("SELECT 1 FROM main.sqlite_master WHERE type = 'table' "
+                             "AND name = 'doc_source_integrity' COLLATE NOCASE").fetchone()
     for kind, table, keys, where in (
         ("registry_node", "ontology_nodes", registry["nodes"], "space = ? AND node_id = ?"),
         ("registry_edge", "ontology_edges", registry["edges"],
          "from_space = ? AND from_id = ? AND relation = ? AND to_space = ? AND to_id = ?"),
-        ("integrity", "doc_source_integrity", scope["sources"], "source_id = ?"),
+        ("integrity", "doc_source_integrity", scope["sources"] if integrity else [], "source_id = ?"),
     ):
         for key in keys:
-            digests.add(kind, conn.execute(f"SELECT * FROM main.{table} WHERE {where}", key).fetchone() or ())  # noqa: S608
-    if not plan.unregistered:  # 등록부 밖 id의 임시 등록 행은 되돌릴 것이 아니다.
-        found = conn.execute("SELECT * FROM main.packs WHERE pack_id = ?", (plan.pack_id,))
+            for row in conn.execute(f"SELECT * FROM main.{table} WHERE {where}", key):  # noqa: S608
+                digests.add(kind, row)
+    if not unregistered:  # 등록부 밖 id의 임시 등록 행은 되돌릴 것이 아니다.
+        found = conn.execute("SELECT * FROM main.packs WHERE pack_id = ?", (pack_id,))
         names = [column[0] for column in found.description]
         for row in found:
             digests.add("pack", ((name, value) for name, value in zip(names, row, strict=True) if name != "updated_at"))
@@ -385,13 +390,13 @@ class _ReusedSet:
     content: str
     registered: str
 
-    def require(self, now: _Survey, registered: str) -> None:
+    def require(self, now: _Survey) -> None:
         """삭제 트랜잭션 안에서 부른다. 세트를 확인한 뒤에 그 파일이 바뀌거나 없어진 것도 거부한다."""
         from opencrab.stores.backup import _stat_mark
 
         with contextlib.suppress(OSError):
             if all(_stat_mark(path) == mark for path, mark in self.marks.items()):
-                if (self.content, self.registered) == (now.content, registered):
+                if (self.content, self.registered) == (now.content, now.registered):
                     return
                 raise AdminError("backup_refused",
                                  "nothing was deleted; the set does not hold the rows to delete as they are now")
@@ -418,7 +423,8 @@ def _reused_set(settings: Any, approved: Plan, set_dir: str) -> _ReusedSet:
             with contextlib.suppress(TypeError, ValueError):
                 created_at = datetime.fromisoformat(manifest.get("created_at")).isoformat()
             return _ReusedSet(folder, created_at, marks, content.hexdigest(),
-                              _registered(conn, approved, scope))
+                              _registered(conn, approved.pack_id, scope, load._atomic_delete_registry_keys(conn, scope),
+                                          unregistered=approved.unregistered))
     except Exception as exc:
         raise AdminError("backup_refused", "nothing was deleted; the set is missing, damaged, of another store "
                                            f"or without the rows to delete: {type(exc).__name__}") from exc
