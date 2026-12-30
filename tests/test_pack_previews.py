@@ -10,12 +10,14 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from sqlalchemy.exc import OperationalError
 
 from opencrab import cli
 from opencrab.auth import bootstrap_local_user, get_local_user
 from opencrab.config import get_settings
 from opencrab.pack import ownership
 from opencrab.stores import factory, single_create
+from opencrab.stores.sql_store import SQLStore
 from tests.test_factory_single_file import _DIM, _point_at
 from tests.test_single_source_tables import _authorized_and_pointed, _drop, _forget_in_manifest
 
@@ -197,8 +199,9 @@ def test_the_tables_that_remain_are_still_checked(folder) -> None:
 
 @pytest.mark.parametrize("folder", ["five"], indirect=True)
 @pytest.mark.parametrize("how, says", [("old", "opencrab status"), ("empty", "opencrab status"),
-                                       ("missing", "opencrab init"), ("damaged", "SQL store unavailable")])
-def test_a_preview_does_not_change_an_unusable_registry(folder, how, says) -> None:
+                                       ("missing", "opencrab init"), ("damaged", "SQL store unavailable"),
+                                       ("locked", "SQL store unavailable")])
+def test_a_preview_does_not_change_an_unusable_registry(folder, monkeypatch, how, says) -> None:
     """등록부를 읽을 수 없으면 할 일을 알리고 1로 끝난다. 옛 판은 갱신한 뒤에 계획이 나온다."""
     root, _ = folder
     path = root / "opencrab.db"
@@ -206,6 +209,11 @@ def test_a_preview_does_not_change_an_unusable_registry(folder, how, says) -> No
         _sql(path, "ALTER TABLE packs DROP COLUMN ingested_at")
     elif how == "missing":
         path.unlink()
+    elif how == "locked":
+        def refuse(_store):
+            raise OperationalError("PRAGMA", {}, sqlite3.OperationalError("database is locked"))
+
+        monkeypatch.setattr(SQLStore, "lacks_packs_columns", refuse)
     else:
         path.write_bytes(b"" if how == "empty" else b"not a database" * 100)
     before = _files(root)
@@ -216,6 +224,17 @@ def test_a_preview_does_not_change_an_unusable_registry(folder, how, says) -> No
     if says == "opencrab status":
         assert CliRunner().invoke(cli.main, ["status"]).exit_code == 0
         assert _output(*REGISTRY)["counts"]["creating"] == (1 if how == "old" else 0)
+
+
+def test_a_preview_makes_no_registry_in_a_new_folder(tmp_path, monkeypatch) -> None:
+    """단일 파일로 시작하지 않는 설정의 새 폴더에도 빈 등록부를 만들지 않는다."""
+    _point_at(monkeypatch, tmp_path)
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
+    monkeypatch.setenv("VECTOR_BACKEND", "pgvector")
+    get_settings.cache_clear()
+    result = _run(*REGISTRY)
+    assert result.exit_code == 1 and "opencrab init" in result.output
+    assert _files(tmp_path) == {}
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="권한으로 막을 수 없는 사용자다")
