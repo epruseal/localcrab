@@ -95,6 +95,10 @@ _EMBED_FALLBACK_WARNING = (
 _IN_PREFERRED_PACK = "in the preferred pack: "
 # #1205: this many first results choose the pack of ``prefer_pack``.
 _VOTERS = 10
+_KEPT_PER_RESULT = 4  # A query with reranking keeps so many ranked results for each asked one.
+# #1485: A query for up to so many results searches as far as one for ``_VOTERS``, which keeps this many.
+# So a larger ``limit`` keeps the first results. Above it each search reads the most rows that it may.
+_SAME_SEARCH = _KEPT_PER_RESULT * _VOTERS
 _PREFERRED_PACK_FAILED = (
     "auto_pack: the search in the preferred pack failed, so the results are in the order of all packs"
 )
@@ -482,7 +486,7 @@ def _profile_for_query(question: str, limit: int, graph_depth: int) -> _QueryPro
         graph_limit=min(max(limit * (multiplier + 2), 50), 220),
         graph_depth=depth,
         anchor_limit=12 if relation_intent or multihop_intent else 6,
-        rerank_limit=min(max(limit * 4, 20), 80),
+        rerank_limit=min(max(limit * _KEPT_PER_RESULT, 20), 80),
         # The budget follows the final depth, not the question type, because
         # callers may pass a depth of 2 or more for a plain question (#59).
         max_expand_anchors=3 if depth > 1 else 5,
@@ -525,7 +529,8 @@ _LARGER_LIMIT = "; a larger limit can show them"
 # #1365: a search reads a fixed number of rows, and rows of one node join into one result.
 _RERANK_LIMIT = "limit: a query with reranking returns at most {} results; more can match"
 _ROWS_LIMIT = "limit: the search stopped before it had {} results; "
-_FIND_MORE = {True: "a larger limit or a narrower question can find more", False: "more can match, so ask a narrower question"}
+_FIND_MORE = {
+    True: f"a narrower question or a limit above {_SAME_SEARCH} can find more", False: "more can match, so ask a narrower question"}
 _FOLD_METADATA_KEY = "folded_duplicates"
 _PRIVATE_PROVENANCE = "_query_provenance"
 _PRIVATE_NODE_UNREAD = "_query_node_unread"
@@ -918,7 +923,7 @@ class _Found:
     most: int | None = None                                   # the rerank cap
     tops: list[str] = field(default_factory=list)             # the lexical top hits that the window keeps (#1218)
     leg_tops: list[str] = field(default_factory=list)         # the ranked first hits of the lexical legs, for the fusion line
-    grows: bool | None = None                                 # a search stopped at its rows: a larger limit reads more, or not (#1365)
+    grows: bool | None = None                                 # a search stopped at its rows: a limit above _SAME_SEARCH reads more, or not (#1365)
     absent_names: frozenset[str] = frozenset()                # the names of the question that both lexical legs counted in no document (#1302)
 
 
@@ -1200,7 +1205,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
     above a first place in one. The score of a result is the higher one of its two scores,
     and never above the score before it. The first hits of the BM25 and FTS legs over all packs
     that hold a rare name stay in the answer (#1218): they can be in the second half of the
-    ranking, because the other words of the question are common. They take the last places.
+    ranking, because the other words of the question are common. They take the last of the first ``_VOTERS`` places.
     A node keeps the arrivals of both searches (#1249): the second one can reach it from more anchors.
     An empty ``own`` gives the first ranking, cut at ``limit`` by the same rule (#1238).
     ``width`` above ``limit`` gives more results after the same first ones (#663).
@@ -1258,7 +1263,7 @@ def _take_turns(whole: _Found, own: _Found, limit: int, width: int | None = None
             item = fold.items[place]
             top = min(top, max([score(item), *(best[node_id] for node_id in _held_ids(item))]))
             fold.items[place] = {**item, "score": top, "rerank_score": top}  # the reader of an item takes a zero for a missing score
-    out.items = _reserve_leg_tops(fold.items, whole.tops, most)[:width]
+    out.items = _reserve_leg_tops(fold.items, whole.tops, min(most, _VOTERS))[:width]
     out.warnings += _fusion_line(whole.tops, out.items)
     return out
 
@@ -2029,7 +2034,8 @@ class HybridQuery:
         spaces:
             Optional list of space IDs to filter results.
         limit:
-            Maximum number of results to return.
+            Maximum number of results to return. Up to ``_SAME_SEARCH`` it cuts one ranking
+            (#1485). The exceptions are in docs/ARCHITECTURE.md, "요청한 수와 순위".
         graph_depth:
             Neighbourhood expansion depth from vector-hit anchors.
         use_bm25:
@@ -2066,9 +2072,7 @@ class HybridQuery:
             Also search in the one pack that the results of ``pack_ids`` point to
             (``_vote``), and give the results of the two searches in turn
             (``_take_turns``) (#1205). ``selected_packs`` of the outcome names the pack.
-            Results of other packs stay. The question is embedded once. Both searches
-            rank at least ``_VOTERS`` results, so a small ``limit`` gives the first
-            results of a larger one.
+            Results of other packs stay. The question is embedded once.
 
         Returns
         -------
@@ -2206,7 +2210,7 @@ class HybridQuery:
         vkw: dict[str, Any] = {"version": version} if version is not None else {}
         arrivals_by_node: dict[str, list[dict[str, Any]]] = {}
         include_unpackaged = False
-        profile = _profile_for_query(question, limit, graph_depth)
+        profile = _profile_for_query(question, limit if words_only or limit > _SAME_SEARCH else _VOTERS, graph_depth)
 
         # #51: the warnings are a local list. This object serves many requests at once, so a
         # list on the instance would mix their warnings.
@@ -2265,7 +2269,7 @@ class HybridQuery:
         absent = frozenset() if None in counted else counted[0] & counted[1]
 
         most = _profile_for_query(question, 10**6, graph_depth)
-        # #1365: for each search that gave all the rows it may read, whether a larger limit reads more.
+        # #1365: for each search that gave all the rows it may read, whether a limit above _SAME_SEARCH reads more.
         stopped = [profile.bm25_limit < most.bm25_limit for hits in (bm25_hits, fts_hits) if len(hits) >= profile.bm25_limit]
 
         # Keep the hits until their result ids are known (#1322, #1343).
@@ -2455,7 +2459,8 @@ class HybridQuery:
                 for hits in (bm25_hits, fts_hits)
             )))
             place_ids = [*dict.fromkeys(node_id for node_id in (*named, *lexical) if node_id)]
-            merged = _reserve_leg_tops(merged, place_ids, window)
+            # The first ``_VOTERS`` places choose the pack, so the kept hits do not depend on ``limit`` (#1485).
+            merged = _reserve_leg_tops(merged, place_ids, min(window, _VOTERS))
             # #1275: only a first hit of a lexical leg counts. The caller can do nothing about the others.
             ranked = {node_id for item in merged for node_id in _held_ids(item)}
             leg_tops = [node_id for hits in (bm25_hits, fts_hits) if hits and (node_id := hits[0].get("node_id")) in ranked]
@@ -2664,7 +2669,9 @@ class HybridQuery:
 
         # Convert back to QueryResult
         with span("result_convert"):
-            results = [to_result(item) for item in merged]
+            results: list[QueryResult] = []
+            for item in merged:  # A kept hit can stand before a higher score (#1485). The scores still go down.
+                results.append(to_result(item, results[-1].score if results else math.inf))
         self._add_relations(results, pack_ids, spaces, read_shown, warnings)
         if not self._graph.available:  # A closed store has its own line already.
             unread = set()

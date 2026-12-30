@@ -208,7 +208,7 @@ def test_767_space_cut_reports_incomplete(tmp_path, monkeypatch) -> None:
         dim=2,
     )
     try:
-        ids = [*[f"near-{i}" for i in range(110)], "answer"]
+        ids = [*[f"near-{i}" for i in range(170)], "answer"]
         store.upsert_precomputed(
             [f"document {node_id}" for node_id in ids],
             [

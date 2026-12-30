@@ -168,7 +168,10 @@ def _first(hq: Any, *shown: str):
         found = search(question, *args, **kw)
         if question.startswith(TOPIC):
             by_id = {item["node_id"]: item for item in found.items}
-            found.items = [by_id[key] for key in (shown or GUIDES) if key in by_id]
+            items = [by_id[key] for key in (shown or GUIDES) if key in by_id]
+            # 실제 순위처럼 점수는 앞자리가 높다.
+            scores = sorted((item.get("rerank_score") or item["score"] for item in items), reverse=True)
+            found.items = [{**item, "score": score, "rerank_score": score} for item, score in zip(items, scores)]
         return found
 
     with patch.object(hq, "_search", ranked):

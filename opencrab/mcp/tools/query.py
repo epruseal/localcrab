@@ -226,6 +226,8 @@ logger = logging.getLogger(__name__)
         "limit": (
             "Maximum number of results (default 10). A query with reranking returns at most 80; "
             "a warning tells when a larger limit reaches that number. (#1148) "
+            "Up to 40, a larger limit usually only adds results after the same first ones, and the "
+            "selected pack stays. Above 40 the searches read more rows, and both can change. (#1485) "
             "With or without reranking, each search reads a limited number of rows, and the rows of "
             "one node give one result. A `limit:` warning tells when a search stopped there "
             "with fewer results than limit, so more can match. (#1365)"
