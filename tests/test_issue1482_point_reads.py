@@ -147,6 +147,30 @@ def test_same_slot_in_another_commit(tmp_path, refine):
         assert store.distances_of(Q, ["second"], ["a"])[0]["distance"] == 1.0
 
 
+@pytest.mark.parametrize("read", ["_ann_refine_exact", "query"])
+def test_two_vectors_of_one_commit_are_scored_from_one_state(tmp_path, read):
+    """첫 거리를 읽은 뒤에 한 커밋이 두 벡터를 맞바꿔도 두 거리는 같은 때의 것이다(#1486의 재현 3)."""
+    path = tmp_path / "v.db"
+    with closing(_open(path)) as store, closing(_open(path)) as writer:
+        near = store._ef(["질문"])[0]
+        far = [-x for x in near]
+        _put(writer, [("left", "a", near), ("right", "b", far)])
+        counts = []
+
+        class Swap(_Watch):
+            def execute(self, sql, *args):
+                if "vec_distance_cosine" in sql:
+                    counts.append(sql)
+                    if len(counts) == 2:
+                        writer.upsert_precomputed(["새 글"] * 2, [{"pack_id": "a"}, {"pack_id": "b"}], ["left", "right"], [far, near])
+                return self.conn.execute(sql, *args)
+
+        hits = getattr(Swap(store).view, read)(*(("질문", 2) if read == "query" else (near, ["left", "right"])))
+        assert len(counts) == 2
+        assert {h["id"]: round(h["distance"], 5) for h in hits} == {"left": 0.0, "right": 2.0}
+        assert [h["id"] for h in store.query("질문", 1)] == ["right"]
+
+
 def test_outer_snapshot_and_query(tmp_path):
     """이미 열린 구간은 호출자가 닫는다. 단일 파일 질의도 다시 시작하지 않는다."""
     with closing(_open(tmp_path / "v.db", True)) as store:

@@ -218,14 +218,15 @@ def test_rows_with_the_same_distance_come_as_in_the_exact_knn(world, paths):
     chunks, reused = world.vec._conn.execute(sql + " WHERE id >= 's'").fetchone()
     assert chunks > 2 and reused
     for packs in (["big"], ["big", "p01"], ["p01", "big"]):
-        for n in (1, 7, 400, 499):  # 거리가 같은 행의 사이에서 자른다.
+        # 거리가 같은 행의 사이에서 자른다. 1과 7은 읽지 않은 행에도 같은 거리가 있어 정확한 길이 답한다(close).
+        for n in (1, 7, 300, 400):
             lists = []
             for edge in (0, 10**6):
                 world.vec._knn_rows_per_read = edge
                 paths.clear()
                 hits = world.vec.query("q", n, world.where(packs, ANY))
                 lists.append([(h["id"], h["distance"], h["document"], h["metadata"]) for h in hits])
-                assert paths == (packs if edge else ["int8"])
+                assert paths == (packs if edge else ["int8"] if n >= 300 else ["int8", *packs])
             assert lists[0] == lists[1] and len(lists[0]) == n
 
 
