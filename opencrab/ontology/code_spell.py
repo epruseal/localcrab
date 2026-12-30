@@ -21,6 +21,7 @@ _PART_RE = re.compile(r"[a-z]+|[0-9]+")
 _HYPHENS = r"-_\s\u2010-\u2013"
 _OPEN, _CUT, _SPLIT = rf"[{_HYPHENS}]?", rf"[{_HYPHENS}]", r"[^A-Za-z0-9가-힣]{1,2}"
 _MOST_FORMS = 32
+_MOST_MIXED = 4  # With more parts a code has too many forms with hyphens and underscores.
 _MOST_CODES = 16  # The first ones of a question. Each costs a pattern and many phrases.
 _MOST_OPEN = 4  # With more places a code splits only where the question splits it.
 # A short English word before a number is no part of a code ("from 110 to 730 volts"), only in capitals ("IS 300").
@@ -169,8 +170,11 @@ def _code(asked: str) -> Code:
     capitals = re.match("[A-Z]{2}", asked) and re.match("[A-Za-z]*", asked)[0].isupper()  # type: ignore[index]
     sure = (len(node_words) > 1 and "." not in asked and (" " not in asked or bool(capitals))
             and not re.search(r"(?<![0-9])(?:19|20)[0-9]{2}$| [0-9]$", asked))  # "ABS 2007" has a year, "PC 2" a count.
-    return Code(asked, name, node_words, source_words,
-                sorted((forms | {("_".join(form),) for form in forms}) - {node_words}), sorted(forms - {source_words}),
+    node_forms = forms | {("_".join(form),) for form in forms}
+    if len(parts) <= _MOST_MIXED:  # A text can have both signs in one code, "QX_7-R20", and "_" joins two words of the node index (#1438).
+        signs = itertools.product(*((" ", "_") if way == (True,) else ("", " ", "_") for way in ways))
+        node_forms |= {tuple("".join(map(str.__add__, parts, (*each, ""))).split()) for each in signs}
+    return Code(asked, name, node_words, source_words, sorted(node_forms - {node_words}), sorted(forms - {source_words}),
                 re.compile(rf"(?<!\w){pattern}(?![A-Za-z0-9_])", re.IGNORECASE), sure,
                 tuple(part for part in parts if part.isdigit()), len(parts) == 2 and (len(parts[0]) == 1 or parts[0] in _WORDS))
 
