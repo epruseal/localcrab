@@ -23,6 +23,13 @@ from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+from opencrab.stores._single_file import (
+    UnreadableFolderError,
+    decode_binding_json,
+    entry_stat,
+    read_binding_file,
+)
+
 LAYOUT_LOCK = "bootstrap.lock"
 LEDGER = "ledger.json"
 SINGLE = "single.db"
@@ -67,21 +74,24 @@ def platform_supports_single_file() -> bool:
     return hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
 
 
+def entry_exists(path: str | os.PathLike[str]) -> bool:
+    """이름이 있으면 참이다. 링크를 따라가지 않는다. 알 수 없으면 ``UnreadableFolderError``다."""
+    return entry_stat(path) is not None
+
+
 def detected_single_file(folder: str) -> str:
     """``folder``가 인가된 단일 root이면 ``single.db``의 실제 경로를, 아니면 빈 글을 돌려준다. 읽기만 한다.
 
-    결속은 저장소를 여는 쪽이 검증한다. 다섯 파일의 이름이 함께 있거나, 옮기다 끊겼거나, 대장을 읽지 못하면 고르지 않는다. 그러면
-    ``reject_single_root``가 그 폴더를 거부한다.
+    결속은 저장소를 여는 쪽이 검증한다. 다섯 파일의 이름이 함께 있거나, 옮기다 끊겼거나, 이름이나 대장을 읽지 못하면 고르지 않는다.
+    그러면 ``reject_single_root``가 그 폴더를 거부한다.
     """
     root = os.path.realpath(folder)
     path = os.path.join(root, SINGLE)
-    if not os.path.lexists(path) or any(os.path.lexists(os.path.join(root, name)) for name in _FIVE_FILE_STORES):
-        return ""
-    if stopped_midway(root):
-        return ""
-    from opencrab.stores._single_file import decode_binding_json, read_binding_file
-
     try:
+        if not entry_exists(path) or any(entry_exists(os.path.join(root, name)) for name in _FIVE_FILE_STORES):
+            return ""
+        if stopped_midway(root):
+            return ""
         folder_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             ledger = decode_binding_json(read_binding_file(folder_fd, LEDGER))
@@ -94,16 +104,14 @@ def detected_single_file(folder: str) -> str:
 
 def stopped_midway(folder: str | os.PathLike[str]) -> bool:
     """첫 파일을 옮긴 뒤 마지막 파일을 다 옮기지 못한 폴더이면 참이다. 다 옮기고 목록만 남은 폴더는 온전하다."""
-    def there(*parts: str) -> bool:
-        return os.path.lexists(os.path.join(folder, *parts))
-
-    if not (there(LEDGER) and there(STAGING, _MOVES)):
+    root = Path(folder)
+    if not entry_exists(root / LEDGER):
         return False
-    try:
-        # 되돌리기가 single.db의 링크를 걸고 끊겼으면 링크가 둘이다.
-        return there(STAGING, SINGLE) or os.lstat(os.path.join(folder, SINGLE)).st_nlink > 1
-    except FileNotFoundError:
-        return True
+    single = entry_stat(root / SINGLE)
+    if single is None or single.st_nlink > 1:  # 되돌리기가 single.db의 링크를 걸고 끊겼으면 링크가 둘이다.
+        return entry_exists(root / STAGING / _MOVES)
+    # 대장과 DB가 제자리에 있다. 남은 임시 폴더를 볼 수 없어도 온전한 root를 막지 않는다. 결속은 여는 쪽이 검증한다.
+    return all(os.path.lexists(root / STAGING / name) for name in (_MOVES, SINGLE))
 
 
 def _stopped_command(folder: str | os.PathLike[str]) -> str:
@@ -119,15 +127,18 @@ def stopped_undo(folder: str | os.PathLike[str]) -> str:
 
 
 def refusal_advice(folder: str) -> str:
-    """단일 root의 표식이 있는데 고를 수 없는 폴더에서 할 일을 한 문장으로 준다."""
-    if stopped_midway(folder):
-        command = _AGAIN.get(_stopped_command(folder))
-        return f"A command that makes this folder stopped before its end. Run the same command again{f': {command}' if command else ''}."
-    mixed = [name for name in _FIVE_FILE_STORES if os.path.lexists(os.path.join(folder, name))]
-    if mixed:
-        return f"{' and '.join(mixed)} must not be in the folder of a single database. Find what wrote it, then move it away."
-    if not os.path.lexists(os.path.join(folder, SINGLE)):
-        return "ledger.json is there but single.db is missing. Restore it from a backup (docs/live-backup.md)."
+    """단일 root의 표식이 있는데 고를 수 없는 폴더에서 할 일을 한 문장으로 준다. 호출자는 이미 거부하기로 했다."""
+    try:
+        if stopped_midway(folder):
+            command = _AGAIN.get(_stopped_command(folder))
+            return f"A command that makes this folder stopped before its end. Run the same command again{f': {command}' if command else ''}."
+        mixed = [name for name in _FIVE_FILE_STORES if entry_exists(os.path.join(folder, name))]
+        if mixed:
+            return f"{' and '.join(mixed)} must not be in the folder of a single database. Find what wrote it, then move it away."
+        if not entry_exists(os.path.join(folder, SINGLE)):
+            return "ledger.json is there but single.db is missing. Restore it from a backup (docs/live-backup.md)."
+    except UnreadableFolderError as exc:
+        return str(exc)
     return ""
 
 
@@ -136,7 +147,7 @@ def other_names(root: Path, known: tuple[str, ...] = ()) -> list[str]:
 
     잠금 파일, ``known``, 임시 폴더의 정해진 파일만 이 모듈의 것이다. 이름이 같아도 일반 파일이 아니면 아니다.
     """
-    if not os.path.lexists(root):
+    if not entry_exists(root):
         return []
     return [name for name in _strangers(root, {*_LOCKS, *known}) if name != STAGING] + _strangers_in_staging(root)
 
@@ -197,6 +208,12 @@ def refuse_unmerged(root: Path, name: str) -> None:
         raise LayoutError(f"{name}{suffix} has changes that are not in {name}. Merge them with: sqlite3 {name} 'PRAGMA quick_check'")
 
 
+def refuse_lost_billing(root: Path) -> None:
+    """제자리에 두는 과금 파일이 사라졌으면 알린다. 그대로 끝내면 다음에 여는 쪽이 빈 파일로 대신한다(#1478)."""
+    if not entry_exists(root / BILLING):
+        raise LayoutError(f"{BILLING} is missing. Restore it from a backup (docs/live-backup.md)")
+
+
 def refuse_intruders(root: Path, command: str, known: set[str]) -> None:
     """첫 파일을 옮기기 전에, 옮긴 뒤의 검사가 거부할 이름을 알린다. 남은 ``single.db-wal``은 새 DB에 섞인다."""
     found = intruders(root, command, tuple(known))
@@ -225,13 +242,13 @@ def _strangers(folder: Path, known: set[str] | frozenset[str]) -> list[str]:
 
 def _strangers_in_staging(root: Path) -> list[str]:
     staging = root / STAGING
-    if not os.path.lexists(staging):
+    if not entry_exists(staging):
         return []
     if staging.is_symlink() or not staging.is_dir():
         return [STAGING]
     if not os.listdir(staging):
         return []  # 표식을 쓰기 전에 끊긴 것이다.
-    if not os.path.lexists(staging / _OWNER):
+    if not entry_exists(staging / _OWNER):
         return [STAGING]
     return [f"{STAGING}/{name}" for name in _strangers(staging, _STAGED)]
 
@@ -242,7 +259,7 @@ def discard_staging(root: Path) -> None:
     foreign = _strangers_in_staging(root)
     if foreign:
         raise LayoutError(f"{', '.join(foreign)} was not made by this command. Move it away, then run the command again.")
-    if os.path.lexists(staging):
+    if entry_exists(staging):
         for path in sorted(staging.iterdir(), key=lambda item: (item.name == _OWNER, item.name != _MOVES)):
             os.unlink(path)
         staging.rmdir()
@@ -289,7 +306,7 @@ def staged(root: Path) -> Iterator[Path]:
     except StartedError:
         raise
     except Exception:
-        with suppress(OSError, LayoutError):
+        with suppress(OSError, LayoutError, UnreadableFolderError):
             discard_staging(root)
         raise
 
@@ -316,7 +333,7 @@ def _bind_database(path: Path, identity: dict[str, str]) -> None:
         busy, frames, done = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         if busy or frames != done:
             raise LayoutError("the new database keeps frames in its WAL")
-    left = [suffix for suffix in _SIDECARS if os.path.lexists(f"{path}{suffix}")]
+    left = [suffix for suffix in _SIDECARS if entry_exists(f"{path}{suffix}")]
     if left:
         raise LayoutError(f"the new database keeps a side file: {', '.join(left)}")
     _fsync(path, os.O_RDWR)
@@ -332,7 +349,7 @@ def seal(root: Path, staging: Path, *, source: str, moved: list[str] | None = No
         "db_uuid": secrets.token_hex(16), "generation": secrets.token_hex(16),
     }
     _bind_database(staging / SINGLE, identity)
-    billing = next(folder / BILLING for folder in (staging, root) if os.path.lexists(folder / BILLING))
+    billing = next(folder / BILLING for folder in (staging, root) if entry_exists(folder / BILLING))
     _fsync(billing, os.O_RDWR)
 
     def encoded(payload: dict[str, Any]) -> bytes:
@@ -350,13 +367,13 @@ def seal(root: Path, staging: Path, *, source: str, moved: list[str] | None = No
     write_new(staging / LEDGER, encoded({"state": "authorized", **identity, "manifest_digest": digest}))
     write_new(staging / _LIFETIME_LOCK, b"")
     for name in NEW_ROOT_FILES:
-        if os.path.lexists(staging / name):
+        if entry_exists(staging / name):
             (staging / name).chmod(0o600)
 
 
 def new_root_moves(staging: Path) -> list[tuple[str, str]]:
     """임시 폴더의 새 파일을 옮기는 순서. ``billing.db``는 만들었을 때만 있다."""
-    return [(f"{STAGING}/{name}", name) for name in NEW_ROOT_FILES if name != BILLING or os.path.lexists(staging / name)]
+    return [(f"{STAGING}/{name}", name) for name in NEW_ROOT_FILES if name != BILLING or entry_exists(staging / name)]
 
 
 def _identity(path: Path) -> list[int]:
@@ -402,8 +419,8 @@ def _move_all(root: Path, command: str, moves: list[dict[str, Any]]) -> None:
     try:
         for move in moves:
             name, old, new = move["to"], root / move["from"], root / move["to"]
-            if not os.path.lexists(old):
-                if not os.path.lexists(new):
+            if not entry_exists(old):
+                if not entry_exists(new):
                     raise LayoutError(f"{name} is missing")
                 continue
             _make_folder(root, new.parent)
@@ -428,7 +445,7 @@ def _move_all(root: Path, command: str, moves: list[dict[str, Any]]) -> None:
         raise
     if command == UNDO:
         drop_kept_folder(root)
-    with suppress(OSError, LayoutError):  # 남아도 root는 온전하다.
+    with suppress(OSError, LayoutError, UnreadableFolderError):  # 남아도 root는 온전하다.
         discard_staging(root)
 
 
@@ -447,15 +464,20 @@ def _checked_list(root: Path) -> tuple[str, list[dict[str, Any]]]:
         raise LayoutError("the list of files to move is invalid")
     ends = {path.split("/")[0] for move in moves or () for path in (move["from"], move["to"])} - {STAGING}
     # 제자리에 둔 billing.db의 곁파일에는 커밋한 사용량이 있을 수 있다. 새로 놓는 billing.db에는 곁파일이 없어야 한다(#1456).
-    stays = BILLING not in ends and os.path.lexists(root / BILLING)
-    found = foreign or intruders(root, command, (*NEW_ROOT_FILES, *ends, *(side_files(BILLING) if stays else ())))
+    stays = BILLING not in ends and entry_exists(root / BILLING)
+    found = foreign or sorted({
+        *intruders(root, command, (*NEW_ROOT_FILES, *ends, *(side_files(BILLING) if stays else ()))),
+        *_sides_in_the_way(root, moves),
+    })
     if found:
         raise LayoutError(f"{', '.join(found)} must not be in a folder that a command is making")
+    if BILLING not in ends:
+        refuse_lost_billing(root)
     for move in moves:
         name = move["to"]
-        if command == UNDO and os.path.lexists(root / move["from"]):
+        if command == UNDO and entry_exists(root / move["from"]):
             refuse_unmerged(root, move["from"])
-        places = [path for path in (root / move["from"], root / name) if os.path.lexists(path)]
+        places = [path for path in (root / move["from"], root / name) if entry_exists(path)]
         stats = [os.lstat(path) for path in places]
         # 두 곳에 있으면 링크를 걸고 끊긴 같은 파일이어야 한다.
         same = places and all(stat.S_ISREG(info.st_mode) and os.path.samestat(info, stats[0]) for info in stats)
@@ -464,6 +486,21 @@ def _checked_list(root: Path) -> tuple[str, list[dict[str, Any]]]:
         if not same or stats[0].st_nlink != len(places):
             raise LayoutError(f"{name} is missing or is not the file that the stopped command made")
     return command, moves
+
+
+def _sides_in_the_way(root: Path, moves: list[dict[str, Any]]) -> list[str]:
+    """다섯 파일의 DB를 옮길 때 섞일 곁파일. 목록에 적힌 이름으로 본다. 벡터 파일은 이름을 바꿔 쓸 수 있다(#1478).
+
+    보존 폴더에 이미 놓인 DB의 곁파일은 보지 않는다. 그 DB를 연 프로세스의 것일 수 있고, 되돌릴 때 본다.
+    """
+    kept, places = f"{KEPT}/", set()
+    for move in moves:
+        old, new = move["from"], move["to"]
+        if old.startswith(kept) or new.startswith(kept):
+            places |= {path for path in (old, new) if not path.startswith(kept)}
+        if new.startswith(kept) and not entry_exists(root / new):
+            places.add(new)
+    return [side for side in side_files(*places) - places if entry_exists(root / side)]
 
 
 def _valid_moves(command: str, moves: Any) -> bool:
@@ -485,14 +522,16 @@ def unfinished(root: Path) -> bool:
 
     첫 파일을 옮기기 전에 끊긴 폴더는 서비스가 다시 쓰고 있을 수 있다. 잠금을 새로 얻고 처음부터 한다.
     """
-    if stopped_midway(root) or not os.path.lexists(root / STAGING / _MOVES):
-        return stopped_midway(root)
+    if stopped_midway(root):
+        return True
     try:
+        if not entry_exists(root / STAGING / _MOVES):
+            return False
         command = check_stopped(root)
-    except (OSError, ValueError, LayoutError):
+    except (OSError, ValueError, LayoutError, UnreadableFolderError):
         return False
     # 도중이 아니면 첫 파일의 앞이거나 마지막 파일의 뒤다. 다 옮겼으면 되돌리기는 대장이 없고 나머지는 있다.
-    return os.path.lexists(root / LEDGER) != (command == UNDO)
+    return entry_exists(root / LEDGER) != (command == UNDO)
 
 
 def finish_stopped(root: Path) -> str:

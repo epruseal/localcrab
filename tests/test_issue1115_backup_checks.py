@@ -390,6 +390,67 @@ def test_a_folder_that_cannot_be_listed_stops_the_backup(request, tmp_path, monk
     assert os.scandir is scandir and list(dest.iterdir()) == []
 
 
+@pytest.mark.parametrize("layout,child", [("five", ""), ("five", "nested"), ("single", ""), ("single", "delete-pack-journals")])
+def test_a_set_that_cannot_be_listed_is_not_verified(request, tmp_path, monkeypatch, capsys, layout, child):
+    """이름을 아는 파일만 읽을 수 있으면 목록 밖의 파일을 찾지 못한다(#1478)."""
+    from tests.test_issue973_import import permission
+    from tests.test_issue973_new_root import patched, snapshot
+
+    if layout == "single":
+        folder = _backup(request.getfixturevalue("built"), tmp_path / "bk").set_dir
+    else:
+        (tmp_path / "bk").mkdir()
+        folder = bk.backup_data_dir(request.getfixturevalue("live_dir"), tmp_path / "bk", settings=_Settings()).set_dir
+    unread = folder / child
+    unread.mkdir(exist_ok=True)
+    if child != "delete-pack-journals":
+        (unread / ("single.db-wal" if layout == "single" else "graph.db-wal")).write_bytes(b"of another copy")
+    before = snapshot(folder)
+    with permission(unread, unread.stat().st_mode), monkeypatch.context() as patch:
+        if child == "delete-pack-journals":  # 세트의 목록은 읽고 저널의 목록만 읽지 못한다.
+            patched(patch, bk, "_verify_single_db_recovery", before=lambda: unread.chmod(0o311))
+        else:
+            unread.chmod(0o311)
+        capsys.readouterr()
+        code = bk._main(["--verify", str(folder)])
+    said = capsys.readouterr()
+    assert code == 1 and said.out == "" and len(said.err.splitlines()) == 1, said
+    assert "cannot be listed" in said.err and str(unread) in said.err, said
+    assert snapshot(folder) == before
+
+
+def test_a_journal_folder_that_cannot_be_examined_is_not_an_empty_one(tmp_path):
+    """원본의 삭제 저널을 볼 수 없으면 저널이 없는 세트를 만들지 않는다. ``Path.exists``는 파이썬 판에 따라 거짓을 준다."""
+    from tests.test_issue973_import import permission
+
+    folder = tmp_path / "data"
+    folder.mkdir()
+    bk._require_no_delete_journals(folder)
+    with permission(folder, 0), pytest.raises(bk.BackupError, match="cannot be examined"):
+        bk._require_no_delete_journals(folder)
+
+
+def test_a_backup_of_a_given_folder_does_not_need_the_configured_folder(live_dir, tmp_path, monkeypatch, capsys):  # noqa: F811
+    """설정의 폴더를 볼 수 없어도 ``--data-dir``로 준 폴더는 백업한다."""
+    from opencrab.config import get_settings
+    from tests.test_issue973_import import permission
+
+    hidden, dest = tmp_path / "hidden", tmp_path / "bk"
+    (hidden / "data").mkdir(parents=True)
+    dest.mkdir()
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(hidden / "data"))
+    monkeypatch.setenv("LOCALCRAB_ENV_FILE", os.devnull)
+    monkeypatch.setenv("STORAGE_MODE", "sqlite")
+    monkeypatch.delenv("SINGLE_SQLITE_FILE", raising=False)
+    get_settings.cache_clear()
+    try:
+        with permission(hidden, 0):
+            code = bk._main(["--data-dir", str(live_dir), "--to", str(dest)])
+    finally:
+        get_settings.cache_clear()
+    assert code == 0 and len(list(dest.iterdir())) == 1, capsys.readouterr()
+
+
 def test_a_manifest_without_a_copied_database_is_not_published(live_dir, tmp_path, monkeypatch):  # noqa: F811
     """이름표와 경로가 다른 벡터 DB 하나만 빠져도 발행하지 않는다."""
     vector = tmp_path / "other.db"

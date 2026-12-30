@@ -286,7 +286,7 @@ def _swap_files(plan: _Plan) -> None:
     os.link(root / _SINGLE, plan.saved_path(_SINGLE))  # S3
     for name in _SIDECARS:  # S4
         path = root / name
-        if os.path.lexists(path):
+        if layout.entry_exists(path):
             os.rename(path, root / (name + suffix))
     os.link(root / _BILLING, plan.saved_path(_BILLING))  # S5
     os.rename(plan.tmp_path(_BILLING), root / _BILLING)
@@ -379,7 +379,7 @@ def _apply(plan: _Plan, settings: Any, say: Callable[[str], None]) -> int:
 def _makes_new_root(settings: Any) -> bool:
     """이미 있는 root가 아니라 새 root를 만드는 호출인지 본다. 끊긴 만들기도 여기에 든다."""
     single = getattr(settings, "single_sqlite_file", "")
-    return not (single and os.path.lexists(single)) or layout.unfinished(Path(single).parent)
+    return not (single and layout.entry_exists(single)) or layout.unfinished(Path(single).parent)
 
 
 def _new_root_folder(settings: Any) -> Path:
