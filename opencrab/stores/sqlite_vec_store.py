@@ -106,6 +106,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -422,8 +423,8 @@ _SPACE_CODES = {space: code for code, space in enumerate(SPACES, 1)}
 # faster than the KNN of ``_VEC0_K_MAX`` rows that finds matches of a common space.
 _SPACE_IDS_MAX = 20_000
 
-# ``_knn_of_large_packs`` answers a query with few packs when more than this many rows match for each
-# row of ``_refine_pool`` (#1473, #1482): the exact KNN then takes longer (docs/vector-backends.md).
+# ``_knn_of_large_packs`` answers a query with few packs when the packs have more than this many rows for
+# each row of ``_refine_pool`` (#1473, #1482, #1504): the exact KNN then takes longer (docs/vector-backends.md).
 # In a file without ``auto_vacuum`` the read of one row can read its whole chunk (see ``_chunk_points``).
 _KNN_ROWS_PER_READ = 25
 _KNN_ROWS_PER_READ_OLD_FILE = 1024
@@ -511,14 +512,19 @@ class _SpaceFilter(NamedTuple):
     codes: tuple[int, ...] | None  # ``_SPACE_READ`` and the codes of the wanted spaces
 
 
-class _SpaceRows(NamedTuple):
-    """The rows of some packs that can pass a ``_SpaceFilter``, as indices into ``cache``.
+@dataclass
+class _SpaceRows:
+    """The rows of some packs that can pass a ``_SpaceFilter``, as indices into ``cache``, for one query.
 
-    ``state`` is ``PRAGMA data_version`` from before the rows were found, or None in a transaction."""
+    ``state`` is ``PRAGMA data_version`` from before the rows were found, or None in a transaction.
+    ``size`` is the number of all rows of the packs: the exact KNN reads the vector of each.
+    ``judged`` says that every row of ``by_pack`` passes the predicate (``_judge``)."""
 
     cache: _AnnCache
     by_pack: dict[str, Any]
     state: int | None
+    size: int
+    judged: bool = False
 
 
 class SqliteVecStore(_SqliteConnMixin):
@@ -1506,7 +1512,7 @@ class SqliteVecStore(_SqliteConnMixin):
           With ``by_space`` and a cache, the KNN takes only the ids of the wanted
           spaces (#1307, ``_space_rows``). The answer is the same.
           That KNN reads every vector of the packs, so ``_knn_of_large_packs``
-          answers when the cache shows that many rows match (#1473).
+          answers when the cache shows that the packs have many rows (#1473, #1504).
         - ``ann="binary"`` eligible (bit column present) and EITHER no filter at
           all OR the large-scope pack fallback (``pack_scope`` set, issue #147
           §3.4(c): ``query()`` clears ``pack_values`` above ``_PACK_KNN_MAX``)
@@ -1537,8 +1543,8 @@ class SqliteVecStore(_SqliteConnMixin):
             count = 0 if found is None else sum(map(len, found.by_pack.values()))
             matching = found if by_space is not None else None
             rows = None
-            if count > many:
-                rows = self._knn_of_large_packs(qvec, predicate, n_results, found, many, by_space is not None)
+            if found is not None and found.size > many:
+                rows = self._knn_of_large_packs(qvec, predicate, n_results, found, by_space is not None)
             if rows is None and matching is not None and count <= _SPACE_IDS_MAX:
                 rows = self._knn_of_space(qvec, predicate, n_results, matching, each=True)
             if rows is not None:
@@ -1916,6 +1922,16 @@ class SqliteVecStore(_SqliteConnMixin):
         passed = set(self._matching_rows(cache, read, predicate))
         return [i for i, ask in zip(rows.tolist(), unsure.tolist()) if not ask or i in passed]
 
+    def _judge(self, found: _SpaceRows, predicate: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
+        """The rows of each pack that pass. The next step of the query does not read their metadata again (#1504)."""
+        import numpy as np
+
+        if not found.judged:
+            found.by_pack = {pack: np.array(self._judged_rows(found.cache, rows, predicate), dtype=np.intp)
+                             for pack, rows in found.by_pack.items()}
+            found.judged = True
+        return found.by_pack
+
     def _space_rows(self, packs: list[str], by_space: _SpaceFilter, many: int) -> _SpaceRows | None:
         """The rows of ``packs`` that can pass ``by_space``, or None when the ANN cache cannot tell.
 
@@ -1940,7 +1956,9 @@ class SqliteVecStore(_SqliteConnMixin):
             if cache is None or cache.packs is None:
                 return None
             code = {name: i for i, name in enumerate(cache.pack_names)}
-            owned = np.isin(cache.packs, [code[pack] for pack in packs if pack in code])
+            # A second pack test can leave out some of ``packs``. The KNN of the rows does not read those.
+            asked = [pack for pack in packs if pack in code and (by_space.pack is None or by_space.pack({"pack_id": pack}))]
+            owned = np.isin(cache.packs, [code[pack] for pack in asked])
             if by_space.codes is not None and not self._fill_ann_spaces(cache, _ANN_BLOCK_MAX, np.flatnonzero(owned)):
                 return None
             rows = np.flatnonzero(owned & self._wanted_rows(cache, by_space))
@@ -1953,7 +1971,7 @@ class SqliteVecStore(_SqliteConnMixin):
                 type(exc).__name__,
             )
             return None
-        return _SpaceRows(cache, by_pack, state)
+        return _SpaceRows(cache, by_pack, state, int(owned.sum()))
 
     def _knn_of_space(
         self, qvec: list[float], predicate: Callable[[dict[str, Any]], bool], n_results: int,
@@ -1970,8 +1988,7 @@ class SqliteVecStore(_SqliteConnMixin):
         """
         cache = matching.cache
         try:
-            ids = {pack: [cache.ids[i] for i in self._judged_rows(cache, rows, predicate)]
-                   for pack, rows in matching.by_pack.items()}
+            ids = {pack: [cache.ids[i] for i in rows.tolist()] for pack, rows in self._judge(matching, predicate).items()}
             if not each and len(ids) > 1:
                 ids = {None: [node_id for wanted in ids.values() for node_id in wanted]}
             found = [(row["distance"], pack, row) for pack, wanted in ids.items()
@@ -1997,7 +2014,7 @@ class SqliteVecStore(_SqliteConnMixin):
 
     def _knn_of_large_packs(
         self, qvec: list[float], predicate: Callable[[dict[str, Any]], bool], n_results: int,
-        found: _SpaceRows, many: int, spaces: bool,
+        found: _SpaceRows, spaces: bool,
     ) -> list[dict[str, Any]] | None:
         """Top ``n_results`` of the rows ``found`` without a read of every vector (#1473).
 
@@ -2005,27 +2022,29 @@ class SqliteVecStore(_SqliteConnMixin):
         exact distance as in ``_knn_bit_rerank``. The sign bits do not choose candidates here: in a pack of
         similar rows they lose near ones. ``spaces`` says that the filter has a space.
 
-        None means that the exact KNN of each pack must answer: not more than ``many`` rows match for
-        certain, a row that was not read can be as near as the last hit (the rows are too similar for
-        int8 values), this step failed or came out short, or in five-file mode another connection committed.
+        None means that the exact KNN of each pack must answer: a row that was not read can be as near as
+        the last hit (the rows are too similar for int8 values), this step failed or came out short, or in
+        five-file mode another connection committed.
         """
         import numpy as np
 
         cache = found.cache
         try:
-            rows = np.concatenate(list(found.by_pack.values()))
+            if not _product_declaration(self._conn, self._table):
+                return None  # The distance of an external table can be another one than the cosine.
+            rows = np.concatenate(list((self._judge(found, predicate) if spaces else found.by_pack).values()))
             if not spaces and isinstance(predicate, _RowPredicate):
                 predicate.judge.load_all()
                 ids = [cache.ids[i] for i in rows.tolist()]
                 rows = rows[[not _is_revision(row_id) or predicate.judge.accepts(row_id) for row_id in ids]]
-            if (np.count_nonzero(cache.spaces[rows] != _SPACE_READ) if spaces else len(rows)) <= many:
-                return None
-            if spaces:
-                rows = np.array(self._judged_rows(cache, rows, predicate))
-            best, pool = self._ann_best_cosines(cache, rows, qvec), _refine_pool(n_results)
-            order = np.argpartition(-best, pool)  # The row at ``pool`` is the best one that is not read.
-            pack_of = {cache.ids[i]: cache.pack_names[cache.packs[i]] for i in rows[order[:pool]].tolist()}
-            hits, packs = self._ann_refine_exact(qvec, list(pack_of)), list(found.by_pack)
+            some_out = spaces or len(rows) < found.size
+            unread, pool = -np.inf, _refine_pool(n_results)
+            if len(rows) > pool:  # Else every row that matches gets its exact distance.
+                best = self._ann_best_cosines(cache, rows, qvec)
+                order = np.argpartition(-best, pool)  # The row at ``pool`` is the best one that is not read.
+                rows, unread = rows[order[:pool]], best[order[pool]]
+            pack_of = {cache.ids[i]: cache.pack_names[cache.packs[i]] for i in rows.tolist()}
+            hits, packs = self._ann_refine_exact(qvec, list(pack_of), False), list(found.by_pack)
             # The exact KNNs give rows with the same distance in the order of the packs. When some rows of the
             # packs do not match, ``_knn_matching`` can answer in place of them, in another order.
             hits.sort(key=lambda hit: (hit["distance"], packs.index(pack_of[hit["id"]])))
@@ -2033,12 +2052,11 @@ class SqliteVecStore(_SqliteConnMixin):
             near = [(hit["distance"], pack_of[hit["id"]]) for hit in hits if kept and hit["distance"] <= kept[-1]["distance"]]
             if found.state is not None and found.state != self._data_version():
                 reason = "state_changed"
-            elif len(kept) < n_results:
+            elif len(kept) < n_results and (unread > -np.inf or len(hits) < len(pack_of)):
                 reason = "short"
-            elif 1 - kept[-1]["distance"] < best[order[pool]]:
+            elif kept and 1 - kept[-1]["distance"] < unread:
                 reason = "close"
-            elif (spaces or len(rows) < sum(map(len, found.by_pack.values()))) and any(
-                    a[0] == b[0] and a[1] != b[1] for a, b in itertools.pairwise(near)):
+            elif some_out and any(a[0] == b[0] and a[1] != b[1] for a, b in itertools.pairwise(near)):
                 reason = "tie"
             else:
                 return hits
@@ -3139,13 +3157,18 @@ class SqliteVecStore(_SqliteConnMixin):
         return points
 
     def _ann_refine_exact(
-        self, qvec: list[float], refine_ids: list[str]
+        self, qvec: list[float], refine_ids: list[str], confirm: bool = True
     ) -> list[dict[str, Any]]:
         """Stage 3 (refine): EXACT float cosine + document/metadata for the
-        refinement pool. Returned distances are exact — same contract as :meth:`_knn`."""
+        refinement pool. Returned distances are exact — same contract as :meth:`_knn`.
+
+        A KNN of the whole table confirms each row without a distance (a zero vector). Without
+        ``confirm`` such a row gives no answer at all: the exact KNN of the packs costs less (#1504)."""
         scored: list[dict[str, Any]] = []
         for row in self._point_rows(qvec, refine_ids):
             if row["distance"] is None:
+                if not confirm:
+                    return []
                 try:
                     null_distance = None in self._knn_distances(qvec, [row["node_id"]]).values()
                 except Exception:
