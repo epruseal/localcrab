@@ -817,7 +817,7 @@ opencrab status
 - `ontology_query`는 본문이 `text`가 아닌 속성(`Claim`의 `statement`, 개념의 `description` 등)에 있는 노드도 보이는 글이 글자까지 같으면 한 결과로 접는다(#1325). 나머지는 `members`에 있다.
 - `ontology_query`는 본문 없는 세션 기록(LogEntry) 자리에 그 세션의 본문 노드를 보인다(#1217). 자리와 점수는 그대로이고 `node_id`, `text`, `metadata`가 본문 노드의 것이다. 기록의 id는 `metadata.folded_duplicates.versions`에 있다. 결과에서 LogEntry의 id나 속성(끝난 때 등)을 읽던 코드는 그 id로 `ontology_get_node`를 부른다. 기록만 차례로 읽는 일은 `ontology_list_nodes`가 한다. REST와 CLI도 같다. 본문이 실리므로 응답이 커진다. 상한을 넘으면 MCP, REST와 `--json-envelope`은 이어받기로 나뉘고, 목록만 내는 `query --json-output`은 `response_too_large`이므로 `--limit`을 줄이거나 `--json-envelope`을 쓴다.
 - `pack_ingest`에 같은 본문을 제목만 바꿔 다시 보내면 사본을 만들지 않고 `warnings`로 알린다(#1152). `#text` 자리까지 다른 제목이 있던 요청은 전에 `derived_id_conflict`였고 이제 성공이다.
-- `pack_ingest`에 `source_id` 없이 `text_as_node: false`로 보낸 글이 자동 id에 있는 고친 글을 되돌리지 않는다(#1461). 보낸 글은 다른 자동 id에 저장하고 `warnings`로 알린다. 제목만 고친 글이면 저장된 제목을 지킨다. 원문을 고치던 코드는 `source_id`를 적는다([규칙](./mcp-protocol-compat.md#자동-id의-글을-고친-뒤-1461)).
+- `pack_ingest`에 `source_id` 없이 `text_as_node: false`로 보낸 글이 자동 id에 있는 글과 다르면 다른 id에 저장하고 `warnings`로 알린다(#1461). 본문이 같으면 저장된 제목과 노드 속성, 원문 메타데이터를 지킨다(#1472). 원문을 고치려면 `source_id`를 적는다([규칙](./mcp-protocol-compat.md#자동-id의-글을-고친-뒤-1461)).
 - 읽기 응답의 노드 속성에 값이 0인 `degree`가 없다(#1155). 생산자가 값을 주지 않은 노드이고, 이웃이 없다는 뜻이 아니었다. 이 이름을 늘 읽던 코드는 없는 경우를 다룬다.
 - `write.lock`을 얻지 못한 쓰기 도구의 오류는 `WriteLockBusyError`이고 `the write did not start; send it again`을 담는다(#1054). 예전에는 `TimeoutError`였다. 이 형 이름으로 가리던 코드는 새 이름을 본다.
 - `ontology_get_node`의 응답에 `node`가 없다(#1068). 같은 내용인 `properties`를 읽는다.

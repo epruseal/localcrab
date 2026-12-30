@@ -293,8 +293,9 @@ python -c "import json; from opencrab.mcp.tools import TOOLS; print(len(json.dum
   앵커 노드의 글은 팩 파일을 고쳐 증분 적재한다. 판본의 논리 대상과 개정본도 고칠 수 없다.
   새 개정본은 `ontology_record_versions`로 기록한다.
 - 같은 팩에서 id와 본문이 원문과 같은 `evidence` 공간의 `TextUnit`은 원문의 사본이다.
-  `text`와 원문에서 가져온 `title`, `source`, `provenance`는 `pack_ingest`로 원문을 다시 보내 바꾼다.
-  같은 원문을 다시 보내면 사본에 따로 추가한 속성은 사라진다.
+  `text`와 원문에서 가져온 `title`, `source`, `provenance`는 `pack_ingest`로 원문을 다시 보내 바꾼다. `source_id`와 `text_as_node: false`를 적는다.
+  이때 사본에 따로 추가한 속성과 `provenance`는 사라진다. 새 `provenance`는 REST `/api/ingest`의 `metadata`로 적는다.
+  `source_id` 없이 같은 본문을 다시 보내면 모두 그대로 남는다(#1472).
   청크와 id만 공유하는 노드는 이 속성들도 바꿀 수 있다. 두 경우 모두 원문의 벡터는 그대로다.
   원문이 있는지 확인할 수 없으면 쓰지 않는다.
 - `changed`에는 실제 바뀐 이름과 이전 값이 있다. 새 이름의 이전 값은 `null`이다.

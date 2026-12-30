@@ -527,8 +527,9 @@ def _plan_node_update(get_context: Callable[[], dict[str, Any]], **fields: Any) 
         "set": (
             "Replace whole top-level values. Omit identity fields, pack, pack_id and server keys. "
             "Use ontology_set_claim_status for Claim status. An evidence/TextUnit mirrors a source in the same pack "
-            "when both id and text match. Use pack_ingest for text and any title, source or provenance from that source. "
-            "Resending the source removes extra properties."
+            "when both id and text match. The source controls text and any title, source or provenance it supplies. "
+            "Replacing it with pack_ingest (source_id and text_as_node=false) removes extra properties. "
+            "Resending the same text without source_id keeps them."
         ),
         "unset": "Remove optional properties only. The same restrictions apply as for set. A change also removes legacy pack and node_type properties.",
     },

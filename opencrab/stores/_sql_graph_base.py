@@ -992,6 +992,11 @@ class _SqlGraphStoreBase(abc.ABC):
         return normalize_edge_properties(from_id, relation, to_id, props)
 
     def get_node_digest(self, node_id: str, *, node_type: str | None = None) -> str | None:
+        found = self.get_node_with_digest(node_id, node_type=node_type)
+        return (found[1] or None) if found else None
+
+    def get_node_with_digest(self, node_id: str, *, node_type: str | None = None) -> tuple[dict[str, Any], str] | None:
+        """The properties and the CAS token of one read (#1472). The token is empty when the row has no digest."""
         self._require_available()
         sql = f"SELECT node_type, space_id, properties FROM {self._table('graph_nodes')} WHERE node_id=:nid"
         params: dict[str, Any] = {"nid": node_id}
@@ -999,16 +1004,7 @@ class _SqlGraphStoreBase(abc.ABC):
             sql += " AND node_type=:nt"
             params["nt"] = node_type
         row = self._fetch_one(sql, params)
-        if not row:
-            return None
-        raw_props, corrupted = decode_properties(row[2])
-        if corrupted:
-            raise GraphPropertyCorruptionError(f"node properties corrupted: {node_id}")
-        props = _merge_space(raw_props, row[1])
-        try:
-            return canonical_node_digest(row[0], row[1] or props.get("space"), props)
-        except (TypeError, ValueError):
-            return None
+        return self._stored_node(node_id, row) if row else None
 
     def get_edge_digest(
         self, from_id: str, relation: str, to_id: str, *, from_type: str | None = None, to_type: str | None = None

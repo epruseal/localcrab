@@ -449,7 +449,7 @@ def test_source_write():
         receipt = source_writer._write_source_legs(
             None, None, docs, None, graph=None, text="sample", source_id="row", meta={},
             pack_id="p", pack_row={}, origin="server", fork_copy=True, create_load=False,
-            write_vector=False, write_graph=False, source_copy_state=None, _atomic_inner=False,
+            kept_node=None, write_vector=False, write_graph=False, source_copy_state=None, _atomic_inner=False,
             _precomputed_vectors=None, _expected_pack_incarnation=None,
         )
     assert receipt["stores"]["documents"] == "error: _BrokenError"

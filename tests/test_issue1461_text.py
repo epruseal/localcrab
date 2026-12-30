@@ -9,8 +9,10 @@ import pytest
 
 from opencrab.mcp.tools import pack
 from opencrab.stores.sql_store import shared_write_unit
+from tests._pack_dates_env import raw_write
 from tests._version_env import PACK
 from tests.test_issue1166_item_shapes import (  # noqa: F401
+    OTHER,
     _foreign,
     dep,
     final,
@@ -202,27 +204,30 @@ def test_an_id_that_a_text_cannot_take_is_still_refused(dep, held):  # noqa: F81
 @pytest.mark.parametrize("state", ["foreign", "topic", "damaged"])
 def test_a_half_stored_node_is_still_refused(dep, state):  # noqa: F811
     """노드가 그래프에만 있거나 다른 글의 행이 함께 있어도, 다음 id로 넘어가지 않고 전처럼 거부한다."""
-    if dep.mode == "single" and state != "topic":
-        pytest.skip("단일 파일에서는 생기지 않는 상태다.")
     if dep.mode == "pg" and state == "damaged":
         pytest.skip("SQLite 파일을 직접 고쳐 만드는 상태다.")
     key = slots(FIRST[0])[0]
     if state == "foreign":
         _foreign(dep, text_node(key, "남의 글"))
-        dep.docs.delete_node_doc("evidence", key)
-        dep.vec.delete(ids=[key])
+        raw_write(dep.sql, lambda: dep.docs.delete_node_doc("evidence", key), OTHER)
+        raw_write(dep.sql, lambda: dep.vec.delete(ids=[key]), OTHER)
+        assert not dep.docs.get_node_doc("evidence", key) and not dep.vec.get_by_id(key)
     elif state == "topic":
         ingest(dep, nodes=[topic(key)])
         with store_write(dep):
             dep.docs.upsert_source(key, "행의 글", {"pack_id": PACK})
     else:
         send(dep, source_id=key, text="고친 글")
-        with closing(sqlite3.connect(dep.folder / "graph.db")) as other, other:
+        path = dep.env.path if dep.mode == "single" else dep.folder / "graph.db"
+        with closing(sqlite3.connect(path)) as other, other:
             assert other.execute("UPDATE graph_nodes SET properties = '[1]' WHERE node_id = ?", (key,)).rowcount == 1
+        assert stored(dep, key)["property_decode_error"]
     before = sources(dep)
     answer = ingest(dep, text_as_node=False, **FIRST[0])
     if state == "damaged":
         assert (answer["status"], answer["retryable"]) == ("partial", True)
+        assert "cannot verify existing ownership" in answer["node_errors"][0]
+        assert stored(dep, key)["property_decode_error"]
     else:
         final(answer, "node_identity_conflict" if state == "topic" else "foreign_pack_identity")
     assert "warnings" not in answer and sources(dep) == before

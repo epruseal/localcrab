@@ -62,7 +62,7 @@ def env(request, tmp_path, monkeypatch):
         use(e, e.a)
         yield e
     finally:
-        # A command opens the graph store in ``public``, so it also binds that schema.
+        # ``claim-data-dir`` also binds ``public``, where a deployment has its graph store.
         e.q(f"DROP TABLE IF EXISTS public.{TABLE}")
         e.close()
 
@@ -430,7 +430,12 @@ def cli(env, *args: str) -> tuple[int, str]:
 
     from opencrab.cli import main
     from opencrab.config import get_settings
+    from opencrab.stores.pg_doc_store import PgDocStore
+    from opencrab.stores.pg_graph_store import PGGraphStore
 
+    # A command opens these two stores in ``public``. Tables there break other tests of the same database (#1488).
+    for store in (PGGraphStore, PgDocStore):
+        env.monkeypatch.setattr(store.__init__, "__defaults__", (env.schema,))
     env.monkeypatch.setenv("STORAGE_MODE", "pg")
     env.monkeypatch.setenv("POSTGRES_URL", env.url)
     get_settings.cache_clear()

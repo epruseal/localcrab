@@ -252,6 +252,9 @@ class GraphStore(Protocol):
     def get_node_digest(self, node_id: str, *, node_type: str | None = None) -> str | None:
         ...
 
+    def get_node_with_digest(self, node_id: str, *, node_type: str | None = None) -> tuple[dict[str, Any], str] | None:
+        ...
+
     def get_edge_digest(self, from_id: str, relation: str, to_id: str, *, from_type: str | None = None, to_type: str | None = None) -> str | None:
         ...
 
