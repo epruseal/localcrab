@@ -427,9 +427,9 @@ _SPACE_IDS_MAX = 20_000
 _KNN_ROWS_PER_READ = 25
 _KNN_ROWS_PER_READ_OLD_FILE = 1024
 
-# Three standard deviations of the error of an int8 row times a unit query, in int8 steps (#1473).
-# The rounding of one value has a standard deviation of 1/sqrt(12).
-_INT8_ERROR = 0.87
+# Ten standard deviations of the error of an int8 row times a unit query, in int8 steps (#1473, #1482).
+# The rounding of one value has a standard deviation of 1/sqrt(12). This width is not a guarantee.
+_INT8_ERROR = 2.9
 
 _ANN_SERIALS = itertools.count(1)
 
@@ -1998,8 +1998,7 @@ class SqliteVecStore(_SqliteConnMixin):
         return None
 
     def _ann_best_cosines(self, cache: _AnnCache, rows: Any, qvec: list[float]) -> Any:
-        """The cosine of each of ``rows`` by its int8 values, plus ``_INT8_ERROR`` (#1473). The scale of a
-        row has no effect on its cosine."""
+        """The cosine of each of ``rows`` by its int8 values, plus ``_INT8_ERROR`` (#1473). Its scale has no effect."""
         import numpy as np
 
         q = np.asarray(qvec, dtype=np.float32)

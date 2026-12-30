@@ -354,6 +354,23 @@ def test_the_nearest_rows_are_found_in_packs_of_any_shape(tmp_path, monkeypatch,
         store.close()
 
 
+@pytest.mark.parametrize("space", [None, "claim"])
+def test_a_rounding_error_that_leans_one_way_does_not_hide_the_nearest_row(tmp_path, caplog, space):
+    """첫 행의 작은 값 31개는 int8에서 모두 0이 되어 점수가 가장 낮아진다. 가장 가까운 행인데 다시 읽을 행에 들지 못한다(#1482)."""
+    caplog.set_level("INFO", logger=vs.logger.name)
+    rows = [[1.0] + [0.0038] * 31, [1.0, 0.09] + [0.0] * 30, *[[1.0, 0.01] + [0.0] * 30] * 524]
+    store = vs.SqliteVecStore(str(tmp_path / "v.db"), lambda texts: [[0.0] + [1.0] * 31 for _ in texts], 32, ann="binary")
+    try:
+        store.upsert_precomputed(["글"] * len(rows), [{"pack_id": "p", "space": "claim"}] * len(rows),
+                                 [f"r{i}" for i in range(len(rows))], rows)
+        store.warm()
+        where = {"pack_id": "p"} if space is None else {"$and": [{"pack_id": "p"}, {"space": space}]}
+        [hit] = store.query("q", 1, where)
+        assert hit["id"] == "r0" and "code=large_packs_unused reason=close" in caplog.text
+    finally:
+        store.close()
+
+
 def test_a_store_without_the_cache_does_not_read_the_page_map(tmp_path):
     """``VECTOR_ANN``을 켜지 않은 설치는 새 길의 경계가 필요 없다."""
     asked = []
