@@ -88,6 +88,7 @@ class ToolSpec:
     # 도구 목록에 싣지 않는 긴 글(#531). ``tool()``의 설명을 본다.
     details: str | None = None
     argument_details: dict[str, str] = field(default_factory=dict)
+    embeds_query: bool = False
 
 
 def tool(
@@ -101,6 +102,7 @@ def tool(
     plan: Callable[..., Any] | None = None,
     details: str | None = None,
     argument_details: dict[str, str] | None = None,
+    embeds_query: bool = False,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register `fn` as the handler for MCP tool `name`, with its tools/list schema.
 
@@ -162,6 +164,10 @@ def tool(
     log line of the request, so a wrong plan costs time, not data. A handler
     that embeds and has no plan holds write.lock for the whole embedding call.
 
+    `embeds_query=True` (#1451) is for a tool without `writes` that embeds the
+    question. The HTTP server runs it on the search threads, so that a slow
+    embedding server does not hold the threads of the other reads.
+
     `details` and `argument_details` (#531) hold the text that is too long for
     tools/list. A client puts tools/list into the context of the model at each
     connection, so the descriptions in `schema` are short: what the tool does,
@@ -185,7 +191,8 @@ def tool(
             raise ValueError(f"tool {name!r} order={resolved_order} collides with {collision!r}")
         _REGISTRY[name] = ToolSpec(
             name=name, schema=schema, fn=fn, order=resolved_order, access=access, writes=writes,
-            execution_error=execution_error, plan=plan, details=details, argument_details=argument_details or {},
+            embeds_query=embeds_query, execution_error=execution_error, plan=plan, details=details,
+            argument_details=argument_details or {},
         )
         return fn
 
@@ -286,8 +293,9 @@ def tool_pool_kind(name: Any, principal: Principal) -> str | None:
     """Which worker pool should run a ``tools/call`` for *name* (#577).
 
     Returns ``"write"`` when the principal may call the tool and the tool
-    needs the cross-process write.lock (``spec.writes``), ``"read"`` when it
-    may call a tool that does not, and ``None`` when *name* is not a string,
+    needs the cross-process write.lock (``spec.writes``), ``"search"`` when it
+    may call another tool that embeds the question (``spec.embeds_query``),
+    ``"read"`` for the rest, and ``None`` when *name* is not a string,
     is unhashable, is not registered, or is hidden from the principal. The
     last case is the one ``dispatch_tool`` turns into ``UnknownToolError``
     before it runs any tool code, so there is no tool body to run.
@@ -302,7 +310,9 @@ def tool_pool_kind(name: Any, principal: Principal) -> str | None:
         return None
     if spec is None or not _tool_allowed(spec, principal):
         return None
-    return "write" if spec.writes else "read"
+    if spec.writes:
+        return "write"
+    return "search" if spec.embeds_query else "read"
 
 
 def _full_input_schema(spec: ToolSpec) -> dict[str, Any]:
