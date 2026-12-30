@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import types
 from fractions import Fraction
 
@@ -46,8 +47,8 @@ class Packs(World):
 def world(tmp_path, monkeypatch, request):
     monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 100)
-    monkeypatch.setattr(vs, "_KNN_ROWS_PER_READ", 1)
-    monkeypatch.setattr(vs, "_KNN_ROWS_PER_READ_OLD_FILE", 1)  # 단일 파일은 병합이 만들 때만 쪽 지도를 가진다.
+    monkeypatch.setattr(vs, "_KNN_ROWS_PER_READ", Fraction(100, 30))  # 요청 10은 30행을 다시 읽으므로 100행이 경계다.
+    monkeypatch.setattr(vs, "_KNN_ROWS_PER_READ_OLD_FILE", Fraction(100, 30))  # 단일 파일은 병합이 만들 때만 쪽 지도를 가진다.
     built = Packs(tmp_path / "v.db", getattr(request, "param", "single"))
     yield built
     built.close()
@@ -93,6 +94,9 @@ def test_a_small_scope_or_one_that_the_cache_cannot_help_keeps_the_exact_knn(wor
         world.check(list(packs), spaces, n)
         assert paths == expected
 
+    def edge(rows, n=10):
+        monkeypatch.setattr(world.vec, "_knn_rows_per_read", Fraction(rows, vs._refine_pool(n)))
+
     built = []
     build = world.vec._build_ann_cache
     monkeypatch.setattr(world.vec, "_build_ann_cache", lambda: built.append(1) or build())
@@ -105,23 +109,18 @@ def test_a_small_scope_or_one_that_the_cache_cannot_help_keeps_the_exact_knn(wor
     assert 30 < rare <= 100
     takes([], spaces=[NAMES[3]])  # 팩이 커도 맞는 행이 적으면 그 행들의 정확한 KNN이다(#1307).
     unsure = sum(pack == "big" and space not in NAMES[:-1] for pack, space, _ in world.rows.values())
-    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", rare + unsure)
-    takes([], spaces=[NAMES[3]])
-    for certain, path in ((rare, []), (rare - 1, ["int8"])):  # 공간을 읽어야 아는 행을 빼고 센다.
-        monkeypatch.setattr(vs, "_SPACE_IDS_MAX", certain)
-        paths.clear()
-        world.check(["big"], [NAMES[3]])
-        assert [p for p in paths if p == "int8"] == path
+    for most, path in ((rare + unsure, []), (rare + unsure - 1, ["big"])):
+        monkeypatch.setattr(vs, "_SPACE_IDS_MAX", most)
+        takes(path, spaces=[NAMES[3]])
     monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 100)
+    for certain, path in ((rare, []), (rare - 1, ["int8"])):  # 공간을 읽어야 아는 행을 빼고 센다.
+        edge(certain)
+        takes(path, spaces=[NAMES[3]])
     rows = sum(pack == "big" for pack, *_ in world.rows.values())
     n = rows // 3  # 다시 읽을 행이 3n개다. 경계에서는 정확한 길이다.
-    monkeypatch.setattr(world.vec, "_knn_rows_per_read", Fraction(rows, 3 * n))
+    edge(rows, n)
     takes(["big"], n=n)
     takes(["int8"], n=n - 1)
-    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", rows)
-    takes(["big"], n=n - 1)
-    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", rows - 1)
-    takes(["int8"])
 
 
 @both
@@ -183,6 +182,54 @@ def test_a_failure_gives_the_exact_answer_of_the_packs(world, paths, monkeypatch
     world.check(["big", "p01"], ANY)
     assert paths == ["big", "p01"]  # 표 전체의 KNN(None)은 없다.
     assert "비밀" not in caplog.text
+
+
+@both
+@pytest.mark.parametrize("most, path", [(1000, []), (100, ["big"])])
+def test_a_space_scope_that_int8_refuses_keeps_the_knn_of_its_rows(world, paths, monkeypatch, most, path):
+    """경계보다 행이 많아도, int8이 답하지 못하면 ``_SPACE_IDS_MAX``까지는 맞는 행들의 KNN이 답한다(#1482)."""
+    world.warm()
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", most)
+    monkeypatch.setattr(world.vec, "_ann_best_cosines", None)
+    world.check(["big"], NAMES[:1])
+    assert paths == path
+
+
+@both
+def test_rows_with_the_same_distance_come_as_in_the_exact_knn(world, paths):
+    """같은 글은 벡터가 같다. 조각과 팩이 여럿이고 지운 자리를 다시 써도 두 길의 목록이 같다(#1482)."""
+    near = [world.q, np.roll(world.q, 1), world.q + np.roll(world.q, 2)]
+    same = {f"s{i:04d}": (("big", "p01")[i % 5 == 0], "claim", near[i * 7 % 3]) for i in range(1500)}
+    world.write(same)
+    world.vec.delete(list(same)[1100:1120])
+    world.write({f"t{i}": ("big", "claim", near[i % 3]) for i in range(20)})  # 지운 자리에 들어간다.
+    world.warm()
+    sql = f"SELECT count(DISTINCT chunk_id), max(id >= 't' AND chunk_offset < 1000) FROM {world.vec._table}_rowids"
+    chunks, reused = world.vec._conn.execute(sql + " WHERE id >= 's'").fetchone()
+    assert chunks > 2 and reused
+    for packs in (["big"], ["big", "p01"], ["p01", "big"]):
+        for n in (1, 7, 400, 499):  # 거리가 같은 행의 사이에서 자른다.
+            lists = []
+            for edge in (0, 10**6):
+                world.vec._knn_rows_per_read = edge
+                paths.clear()
+                hits = world.vec.query("q", n, world.where(packs, ANY))
+                lists.append([(h["id"], h["distance"], h["document"], h["metadata"]) for h in hits])
+                assert (paths[0] == "int8") == (edge == 0)
+            assert lists[0] == lists[1] and len(lists[0]) == n
+
+
+@both
+def test_the_partition_decides_the_order_of_the_packs(world, paths):
+    """메타데이터에 팩이 없는 행은 이름이 빈 팩에 든다. 거리가 같으면 그 팩이 요청에 적힌 차례를 따른다(#1482)."""
+    world.vec.upsert_precomputed(["글"] * 2, [{}, {"pack_id": "p01"}], ["none", "named"], [world.q.tolist()] * 2)
+    world.warm()
+    for packs, first in ((["p01", "", "big"], "named"), (["", "p01", "big"], "none")):
+        for edge in (0, 10**6):
+            world.vec._knn_rows_per_read = edge
+            paths.clear()
+            hits = world.vec.query("q", 2, {"pack_id": {"$in": packs}})
+            assert hits[0]["id"] == first and (paths[0] == "int8") == (edge == 0), packs
 
 
 @both
@@ -311,3 +358,14 @@ def test_a_store_without_the_cache_does_not_read_the_page_map(tmp_path):
         store._init_db()
         assert any("auto_vacuum" in sql for sql in asked) == (ann == "binary")
         store.close()
+
+
+def test_a_file_that_does_not_tell_the_page_map_counts_as_an_old_one(tmp_path):
+    """``PRAGMA auto_vacuum``이 행을 주지 않아도 저장소가 열린다(#1482)."""
+    store = vs.SqliteVecStore(str(tmp_path / "v.db"), list, 32, ann="binary")
+    assert store._knn_rows_per_read == vs._KNN_ROWS_PER_READ
+    store._conn.set_authorizer(lambda action, name, *_: sqlite3.SQLITE_IGNORE
+                               if (action, name) == (sqlite3.SQLITE_PRAGMA, "auto_vacuum") else sqlite3.SQLITE_OK)
+    store._init_db()
+    assert store._available and store._knn_rows_per_read == vs._KNN_ROWS_PER_READ_OLD_FILE
+    store.close()

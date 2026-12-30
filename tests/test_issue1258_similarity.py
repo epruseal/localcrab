@@ -630,9 +630,11 @@ def test_a_row_is_read_by_its_key(tmp_path):
     store._conn.set_trace_callback(statements.append)
     _near(store, ["r1", "r2"], ["a"])
     store._conn.set_trace_callback(None)
-    [sql] = {s for s in statements if "vec_distance_cosine" in s}
+    [sql] = [s for s in statements if "AS wanted" in s]
     plan = " ".join(str(row[3]) for row in store._conn.execute("EXPLAIN QUERY PLAN " + sql))
-    assert plan.startswith("SCAN wanted") and "SCAN v VIRTUAL TABLE" in plan and ":2!" in plan, plan  # "2!"는 vec0의 키 하나 읽기다.
+    assert plan.startswith("SCAN wanted") and "SEARCH r USING" in plan and "(id=?)" in plan, plan
+    assert all(f"SEARCH {alias} USING INTEGER PRIMARY KEY" in plan for alias in ("c", "a")), plan
+    assert sum("vec_distance_cosine" in s for s in statements) == 1
     store._conn.create_function("vec_distance_cosine", 2, lambda *_: pytest.fail("the vector was read"))
     assert _near(store, ["r2"], ["a"]) == {}
     store.close()
