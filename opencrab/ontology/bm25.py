@@ -175,7 +175,7 @@ def common_names(question: str, df: Mapping[str, int], forms: dict[str, Form], r
     """The sure names of ``question`` that are not ``rare`` (#1322). ``df`` is as in ``rare_names``.
 
     ``too_many`` tells that more than ``MOST_RESPELLED`` documents write a code in another form (#1332). ``df`` does not
-    have them. With two codes nobody knows which one has the many documents, so neither is common for that reason.
+    have them, or not the ones with a mixed form (#1438). With two codes nobody knows which one has the many documents, so neither is common for that reason.
     """
     said, sure = _said_names(question, df, forms).items(), sure_names(question) - rare.keys()
     many = unread_names(question) if too_many and len(codes(question)) == 1 else set()
@@ -620,8 +620,10 @@ class BM25Index:
             return [], {}, (0, {}), frozenset()
         avgdl = total_len / n_docs
         respelled = Respelled(query, q_set)
-        too_many = len(written) > MOST_RESPELLED
-        if not too_many:
+        if too_many := len(written) > MOST_RESPELLED:  # Without the mixed forms they can be few (#1438).
+            phrases = code_phrases(query, mixed=False)
+            written = [i for i in written if says_phrase(self._tokens[i], Counter(self._tokens[i]), phrases)]
+        if len(written) <= MOST_RESPELLED:
             for i in written:
                 respelled.add(i, self._tokens[i], _node_text(self._docs[i])[:self._max_text_chars])
         own_df = {**df, **respelled.own_df}

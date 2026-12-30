@@ -19,7 +19,7 @@ import logging
 import sqlite3
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Container, Iterable
+from collections.abc import Callable, Container, Iterable, Mapping, Set
 from typing import TYPE_CHECKING, Any
 
 from opencrab.observability.error_origin import with_log_reason
@@ -183,23 +183,10 @@ def match_phrase(term: str) -> str:
     return '"' + term.replace('"', '""') + '"'
 
 
-def _respelled(
-    conn: sqlite3.Connection, row_to_node: RowToNode, question: str, q_terms: list[str],
-    pack_set: list[str], accepted: str, accepted_params: list[str], max_text_chars: int | None,
-) -> tuple[Respelled, dict[tuple[str, str], tuple[int, str]], bool]:
-    """The documents of the packs that write a code of the question in another form (#1332).
-
-    The key of a document is ``(space, node_id)``. The second value has the ``(doc_key, updated_at)`` of the ones that
-    also meet the SQL condition ``accepted``. The last value is true when they are too many to read.
-    """
-    from opencrab.ontology.bm25 import MOST_RESPELLED, Respelled, _node_text
-    from opencrab.ontology.pack_provenance import scope_pack_id
-    from opencrab.ontology.text_cues import code_phrases, count_terms
-
-    found = Respelled(question, q_terms)
-    ends = code_phrases(question)
-    if not ends:
-        return found, {}, False
+def _phrase_rows(
+    conn: sqlite3.Connection, ends: Mapping[str, Set[tuple[str, ...]]], pack_set: list[str], accepted: str, accepted_params: list[str], most: int,
+) -> list[Any]:
+    """The documents of the packs with one of the phrases of ``code_phrases``, not more than ``most``."""
     # A phrase with a word that the index does not have costs a search and finds nothing.
     words = {*ends, *(word for each in ends.values() for before in each for word in before)}
     known = known_words(conn.execute, VROW, words)
@@ -209,13 +196,36 @@ def _respelled(
         f"SELECT 1 FROM {FTS} WHERE {FTS} MATCH ? LIMIT 1", (match_phrase(" ".join(before)),)).fetchone() is None}
     phrases = sorted(" ".join((*before, end)) for before, end in possible if before not in absent)
     if not phrases:
-        return found, {}, False
+        return []
     member, packs = pack_member("d.pack_id", "?", pack_set)
-    rows = conn.execute(
+    return conn.execute(
         f"SELECT d.doc_key, d.updated_at, (1{accepted}) FROM {FTS} f CROSS JOIN {DOCS} d ON d.doc_key = f.rowid "
-        f"WHERE {FTS} MATCH ? AND {member} LIMIT {MOST_RESPELLED + 1}",
+        f"WHERE {FTS} MATCH ? AND {member} LIMIT {most}",
         [*accepted_params, " OR ".join(map(match_phrase, phrases)), packs],
     ).fetchall()
+
+
+def _respelled(
+    conn: sqlite3.Connection, row_to_node: RowToNode, question: str, q_terms: list[str],
+    pack_set: list[str], accepted: str, accepted_params: list[str], max_text_chars: int | None,
+) -> tuple[Respelled, dict[tuple[str, str], tuple[int, str]], bool]:
+    """The documents of the packs that write a code of the question in another form (#1332).
+
+    The key of a document is ``(space, node_id)``. The second value has the ``(doc_key, updated_at)`` of the ones that
+    also meet the SQL condition ``accepted``. The last value is true when they are too many to read all.
+    """
+    from opencrab.ontology.bm25 import MOST_RESPELLED, Respelled, _node_text
+    from opencrab.ontology.pack_provenance import scope_pack_id
+    from opencrab.ontology.text_cues import code_phrases, count_terms
+
+    found = Respelled(question, q_terms)
+    ends = code_phrases(question)
+    if not ends:
+        return found, {}, False
+    rows = _phrase_rows(conn, ends, pack_set, accepted, accepted_params, MOST_RESPELLED + 1)
+    too_many = len(rows) > MOST_RESPELLED
+    if too_many and (less := code_phrases(question, mixed=False)) != ends:  # Without the mixed forms they can be few (#1438).
+        rows = _phrase_rows(conn, less, pack_set, accepted, accepted_params, MOST_RESPELLED + 1)
     if len(rows) > MOST_RESPELLED:
         return found, {}, True
     updated = {}
@@ -232,7 +242,7 @@ def _respelled(
         found.add(key := (row["space"], row["node_id"]), count_terms(text, stored=fts_term)[1], text, fts_term)
         if ok:
             updated[key] = row["doc_key"], upd
-    return found, updated, False
+    return found, updated, too_many
 
 
 # ---------------------------------------------------------------------------

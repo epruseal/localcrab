@@ -67,10 +67,9 @@ NEAR = {"next": "KT-4418 표시는 전원이 꺼진 것이다", "apart": "KT 부
 def test_the_forms_of_a_code(question, forms):
     [code] = codes(question)
     assert set(code.source_forms) == forms
-    found = {*code.node_forms, code.node_words}
-    both = {form for form in found if len(form) > 1 and any("_" in word for word in form)}  # #1438
-    assert found - both == {*forms, code.source_words, *(("_".join(form),) for form in (*forms, code.source_words))}
-    assert {tuple("_".join(form).split("_")) for form in both} <= {*forms, code.source_words}
+    assert set(code.node_forms) | {code.node_words} == {*forms, code.source_words, *(("_".join(form),) for form in (*forms, code.source_words))}
+    assert all(len(form) > 1 and any("_" in word for word in form) for form in code.mixed_forms)  # #1438
+    assert {tuple("_".join(form).split("_")) for form in code.mixed_forms} <= {*forms, code.source_words}
 
 
 @pytest.mark.parametrize("question", [
@@ -680,14 +679,14 @@ def test_a_code_with_few_parts_has_each_mix_of_hyphens_and_underscores():
     """밑줄은 노드 색인에서만 낱말을 잇는다. 안쪽을 나눈 꼴이 많아도 섞은 꼴은 모두 있다."""
     for question, own in (("QX7R20", 3 ** 3), ("ABC-DEF-12-34", 3 * 3 * 2), ("XY-12-34", 3 * 2)):
         [code] = codes(question)
-        forms = {form for form in (*code.node_forms, code.node_words) if "".join(form).replace("_", "") == code.name}
+        forms = {form for form in (*code.node_forms, *code.mixed_forms, code.node_words) if "".join(form).replace("_", "") == code.name}
         parts = re.findall("[a-z]+|[0-9]+", code.name) if question == "QX7R20" else question.lower().split("-")
         whole = {form for form in forms if re.fullmatch("[ _]?".join(parts), " ".join(form))}
         assert len(whole) == own, question
-        assert code.node_words not in code.node_forms
+        assert code.node_words not in (*code.node_forms, *code.mixed_forms) and not {*code.node_forms} & {*code.mixed_forms}
         assert not any("_" in word for form in code.source_forms for word in form), "원문 색인은 밑줄에서도 나눈다"
     [code] = codes("AB12CD34E")
-    assert not any("_" in word for form in code.node_forms if len(form) > 1 for word in form), "조각이 다섯이면 섞은 꼴을 찾지 않는다"
+    assert code.mixed_forms == [], "조각이 다섯이면 섞은 꼴을 찾지 않는다"
 
 
 def _check_mixed(search: Any) -> None:
@@ -743,3 +742,61 @@ def test_a_mixed_form_ranks_as_the_hyphens_do(store, question, written):  # noqa
     assert found(written) == found(hyphens)
     hits, first, told = found(written)
     assert hits == [("right", True, (question.replace("-", "").lower(),))] and first == "right" and not told
+
+
+@pytest.fixture(params=["single", "five", "memory"])
+def nodes_of(request, make, tmp_path, monkeypatch):  # noqa: F811
+    """노드를 담고 찾는 함수를 주는 저장소 셋: SQLite의 두 배치와 메모리 색인."""
+    from tests._version_env import PACK
+    from tests._version_search_env import SearchEnv
+
+    opened: list[Any] = []
+
+    def load(rows: dict[str, str]) -> Any:
+        if request.param != "single":
+            hq = make(rows, memory=request.param == "memory")
+            return lambda question, limit=50: _nodes(hq, question, limit)
+        opened.append(env := SearchEnv(tmp_path / f"n{len(opened)}", monkeypatch, install=False))
+        for key, text in rows.items():
+            env.seed_node(key, props={"summary": text})
+        return lambda question, limit=50: env.hybrid._bm25_search_with_warnings(question, pack_ids=[PACK], spaces=None, limit=limit)[0]
+
+    yield load
+    for env in opened:
+        env.close()
+
+
+def _surely(hits: Any) -> dict[str, Any]:
+    return {h["node_id"]: h.get(SURE_NAMES) for h in hits}
+
+
+@pytest.mark.parametrize("other", ["QX_7-R20", "QX_7, R20"])
+def test_too_many_mixed_forms_hide_no_form_that_was_found_before(nodes_of, monkeypatch, other):
+    """섞은 꼴까지 세어 상한을 넘으면 섞은 꼴만 빼고 다시 찾는다. 쉼표로 나눈 글은 구문에는 맞지만 코드가 아니다."""
+    monkeypatch.setattr(bm25, "MOST_RESPELLED", 4)
+    few, many = ({**OTHER, "hyphen": "QX-7-R20 표시", "kt": "KT-4417 표시", **{f"m{i}": f"{other} 표시" for i in range(n)}} for n in (3, 4))
+    is_code = "," not in other
+    search = nodes_of(few)
+    assert _surely(search("QX7R20")) == {"hyphen": ("qx7r20",), **({f"m{i}": ("qx7r20",) for i in range(3)} if is_code else {})}, "상한과 같은 수는 모두 찾는다"
+    search = nodes_of(many)
+    hits = search("QX7R20")
+    assert _surely(hits) == {"hyphen": ("qx7r20",)} and hits[0][RARE_NAME]
+    assert _surely(search("KT4417 QX7R20")) == {"hyphen": ("qx7r20",), "kt": ("kt4417",)}
+    assert not hits.absent_names and hits.common_names == set()
+
+
+def test_too_many_forms_without_the_mixed_ones_are_left_as_they_are(nodes_of, monkeypatch):
+    monkeypatch.setattr(bm25, "MOST_RESPELLED", 4)
+    hits = nodes_of({**OTHER, **{f"h{i}": "QX-7-R20 표시" for i in range(5)}, "mixed": "QX_7-R20 표시"})("QX7R20")
+    assert list(hits) == [] and not hits.absent_names
+    hits = nodes_of({**OTHER, **{f"m{i}": "QX_7-R20 표시" for i in range(5)}})("QX7R20")
+    assert list(hits) == [] and not hits.absent_names, "읽지 않은 글에 있으므로 없다고 하지 않는다"
+
+
+@pytest.mark.parametrize("ending", ["", "은", "이다", "입니다", "인데", "이면"])
+def test_a_mixed_form_with_an_ending_is_found(nodes_of, ending):
+    """밑줄로 이은 숫자(`9814_1`)의 뒤에도 "이다"의 꼴이 붙는다."""
+    search = nodes_of({**OTHER, "ks": f"KS-9814_1{ending} 표시", "xy": f"XY-12_34{ending} 표시", "qx": f"QX_7-R20{ending} 표시"})
+    for question, key in (("KS9814-1", "ks"), ("XY-12-34", "xy"), ("QX7R20", "qx")):
+        hits = search(question)
+        assert question.replace("-", "").lower() in (_surely(hits)[key] or ()) and not hits.absent_names, question

@@ -104,6 +104,7 @@ class Code(NamedTuple):
     node_words: tuple[str, ...]          # ``asked`` in the node index, where "_" is a letter
     source_words: tuple[str, ...]        # ``asked`` in the source index
     node_forms: list[tuple[str, ...]]    # the other forms
+    mixed_forms: list[tuple[str, ...]]   # the ones with both signs, only in the node index: "QX_7-R20" (#1438)
     source_forms: list[tuple[str, ...]]
     pattern: re.Pattern[str]             # any form in a text
     sure: bool                           # a split code that no common words look like (#1322)
@@ -170,11 +171,12 @@ def _code(asked: str) -> Code:
     capitals = re.match("[A-Z]{2}", asked) and re.match("[A-Za-z]*", asked)[0].isupper()  # type: ignore[index]
     sure = (len(node_words) > 1 and "." not in asked and (" " not in asked or bool(capitals))
             and not re.search(r"(?<![0-9])(?:19|20)[0-9]{2}$| [0-9]$", asked))  # "ABS 2007" has a year, "PC 2" a count.
-    node_forms = forms | {("_".join(form),) for form in forms}
-    if len(parts) <= _MOST_MIXED:  # A text can have both signs in one code, "QX_7-R20", and "_" joins two words of the node index (#1438).
+    node_forms = {*forms, *(("_".join(form),) for form in forms), node_words}
+    mixed = set()
+    if len(parts) <= _MOST_MIXED:  # "_" joins two words of the node index.
         signs = itertools.product(*((" ", "_") if way == (True,) else ("", " ", "_") for way in ways))
-        node_forms |= {tuple("".join(map(str.__add__, parts, (*each, ""))).split()) for each in signs}
-    return Code(asked, name, node_words, source_words, sorted(node_forms - {node_words}), sorted(forms - {source_words}),
+        mixed = {tuple("".join(map(str.__add__, parts, (*each, ""))).split()) for each in signs} - node_forms
+    return Code(asked, name, node_words, source_words, sorted(node_forms - {node_words}), sorted(mixed), sorted(forms - {source_words}),
                 re.compile(rf"(?<!\w){pattern}(?![A-Za-z0-9_])", re.IGNORECASE), sure,
                 tuple(part for part in parts if part.isdigit()), len(parts) == 2 and (len(parts[0]) == 1 or parts[0] in _WORDS))
 
