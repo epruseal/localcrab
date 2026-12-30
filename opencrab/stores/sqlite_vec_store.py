@@ -1980,15 +1980,20 @@ class SqliteVecStore(_SqliteConnMixin):
             order = np.argpartition(-best, pool)  # The row at ``pool`` is the best one that is not read.
             pack_of = {cache.ids[i]: cache.pack_names[cache.packs[i]] for i in rows[order[:pool]].tolist()}
             hits, packs = self._ann_refine_exact(qvec, list(pack_of)), list(found.by_pack)
-            # As the exact KNNs, whose rows with the same distance are in the order of the packs.
+            # The exact KNNs give rows with the same distance in the order of the packs. When some rows of the
+            # packs do not match, ``_knn_matching`` can answer in place of them, in another order.
             hits.sort(key=lambda hit: (hit["distance"], packs.index(pack_of[hit["id"]])))
             kept = self._post_filter(hits, predicate, n_results)
+            near = [(hit["distance"], pack_of[hit["id"]]) for hit in hits if kept and hit["distance"] <= kept[-1]["distance"]]
             if found.state is not None and found.state != self._data_version():
                 reason = "state_changed"
             elif len(kept) < n_results:
                 reason = "short"
             elif 1 - kept[-1]["distance"] < best[order[pool]]:
                 reason = "close"
+            elif (spaces or len(rows) < sum(map(len, found.by_pack.values()))) and any(
+                    a[0] == b[0] and a[1] != b[1] for a, b in itertools.pairwise(near)):
+                reason = "tie"
             else:
                 return hits
         except Exception as exc:

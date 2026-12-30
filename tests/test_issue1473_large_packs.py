@@ -73,6 +73,11 @@ def paths(world, monkeypatch):
 def test_a_large_scope_does_not_read_every_vector(world, paths, packs, spaces):
     """다른 팩의 가까운 행, 지워진 행, 거리가 없는 벡터가 있어도 요청한 수의 맞는 행이 나온다."""
     world.write({f"other{i}": ("p30", NAMES[0], world.q) for i in range(200)})
+    rng = np.random.default_rng(5)  # 다른 팩의 행과 벡터가 같으면 정확한 길이 차례를 정한다(아래 시험).
+    alone = {i: (pack, space, rng.standard_normal(32).astype(np.float32))
+             for i, (pack, space, _) in world.rows.items() if pack in ("p01", "p02")}
+    world.write(alone)
+    world.rows.update(alone)
     gone = [i for _, i in world.expected(packs, spaces, 3)]
     world.vec.delete(gone)
     for i in gone:
@@ -220,8 +225,34 @@ def test_rows_with_the_same_distance_come_as_in_the_exact_knn(world, paths):
                 paths.clear()
                 hits = world.vec.query("q", n, world.where(packs, ANY))
                 lists.append([(h["id"], h["distance"], h["document"], h["metadata"]) for h in hits])
-                assert (paths[0] == "int8") == (edge == 0)
+                assert paths == (packs if edge else ["int8"])
             assert lists[0] == lists[1] and len(lists[0]) == n
+
+
+@both
+@pytest.mark.parametrize("case", ["space", "revision"])
+def test_a_tie_of_two_packs_keeps_the_order_of_the_exact_path(world, monkeypatch, caplog, case):
+    """팩의 행이 다 맞지 않으면 정확한 길은 맞는 행을 한 KNN으로 묶을 수 있다. 그때 차례는 팩이 아니라 조각이 정한다(#1482)."""
+    monkeypatch.setattr(vs, "_VEC0_K_MAX", 60)  # 가까운 행 100개가 정확한 길의 KNN을 자른다.
+    caplog.set_level("INFO", logger=vs.logger.name)
+    far = [np.cos(a) * world.q + np.sin(a) * np.linalg.norm(world.q) * np.eye(32)[0] for a in np.linspace(0.6, 1.5, 150)]
+    for pack in ("zeta", "alpha"):  # 적재한 차례와 요청에 적힌 차례가 다르다.
+        world.write({f"{pack}-near{i}": (pack, "evidence", world.q) for i in range(100)})
+        world.write({f"{pack}{i}": (pack, "claim", v) for i, v in enumerate(far)})
+    how = {"where": world.where(["alpha", "zeta"], ["claim"])}
+    if case == "revision":
+        world.sql("UPDATE vectors_kure_rowids SET id = 'vrev:' || id WHERE id LIKE '%-near%'")
+        how = {"where": world.where(["alpha", "zeta"], ANY), "version": _judge(present=False)}
+    world.vec._knn_rows_per_read = 1
+    for n in (1, 3, 10):
+        world.warm()
+        fast = world.vec.query("q", n, **how)
+        assert "code=large_packs_unused reason=tie" in caplog.text
+        caplog.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(world.vec, "_ann", "")
+            exact = world.vec.query("q", n, **how)
+        assert fast == exact and exact[0]["id"] == "zeta0" and len(exact) == n
 
 
 @both
@@ -367,6 +398,10 @@ def test_a_rounding_error_that_leans_one_way_does_not_hide_the_nearest_row(tmp_p
         where = {"pack_id": "p"} if space is None else {"$and": [{"pack_id": "p"}, {"space": space}]}
         [hit] = store.query("q", 1, where)
         assert hit["id"] == "r0" and "code=large_packs_unused reason=close" in caplog.text
+        caplog.clear()
+        store.delete(["r9"])  # 요청 1은 21행을 다시 읽는다. 그 25배인 525행까지는 int8을 쓰지 않는다.
+        store.warm()
+        assert store.query("q", 1, where)[0]["id"] == "r0" and "large_packs_unused" not in caplog.text
     finally:
         store.close()
 
