@@ -2172,9 +2172,6 @@ class HybridQuery:
         if outcome is None:
             outcome = show(found)
         outcome.selected_packs = [chosen] if chosen is not None else []
-        told = _RERANK_LIMIT.partition("{")[0]
-        if found.grows is not None and len(outcome.results) < limit and not any(told in w for w in outcome.warnings):
-            outcome.warnings.append(_ROWS_LIMIT.format(limit) + _FIND_MORE[found.grows])
         outcome.tell_unread(unread)
         return outcome
 
@@ -2569,25 +2566,50 @@ class HybridQuery:
             # the answer, and then the text takes the place of the record. The model read the record there.
             merged = self._with_session_texts(
                 replace(found, items=ranked), limit, read_shown, source_rows, proof_packs, spaces)
+
+        def shown_parts(item: dict[str, Any], node_id: str) -> _result_text.ResultParts | None:
+            # The result shows the source row of a node also when no leg found the row.
+            if (parts := parts_by_node.get(node_id)) is None or parts.bodies:
+                return parts
+            revision = node_id in blocks
+            return _with_own_source(
+                node_id, parts, {**(item.get("metadata") or {}), "pack_id": scope_pack_id(item)},
+                functools.partial(read_shown, node_id), source_rows, proof_packs,
+                spaces=None if revision else spaces, revision=revision)
+
+        def read_inside(node_id: str) -> dict[str, Any] | None:
+            """The node, but nothing when it is not in ``spaces`` now."""
+            node = read_shown(node_id)
+            space = node_space(node.get("space"), node.get("node_type") or "") if node and spaces else None
+            return node if space is None or space in spaces else None
+
+        def inside(item: dict[str, Any]) -> bool:
+            """Whether ``item`` still tells something when its node is not in ``spaces`` (#1486)."""
+            node_id = item.get("node_id")
+            parts = None if node_id in blocks else parts_by_node.get(node_id)
+            if parts is None or not parts.from_node or read_inside(node_id) is not None or read_shown(node_id) is None:
+                return True
+            parts = shown_parts(item, node_id)
+            parts_by_node[node_id] = _result_text.ResultParts(bodies=parts.bodies, rows=parts.rows, keyword_row=parts.keyword_row)
+            return bool(parts.bodies)
+
         not_searched: list[str] = []
         if find_article is not None:
-            def shown_parts(item: dict[str, Any], node_id: str) -> _result_text.ResultParts | None:
-                # The result shows the source row of a node also when no leg found the row.
-                if (parts := parts_by_node.get(node_id)) is None or parts.bodies:
-                    return parts
-                revision = node_id in blocks
-                return _with_own_source(
-                    node_id, parts, {**(item.get("metadata") or {}), "pack_id": scope_pack_id(item)},
-                    functools.partial(read_shown, node_id), source_rows, proof_packs,
-                    spaces=None if revision else spaces, revision=revision)
-
             before = merged
             merged, not_searched = _with_asked_articles(
-                question, merged, found, limit, len(set(pack_ids)) > 1, find_article, shown_parts,
-                # A node of a space that the question leaves out tells nothing here.
-                lambda node_id: node if (node := read_shown(node_id)) and (not spaces or node.get("space") in spaces) else None)
+                question, merged, found, limit, len(set(pack_ids)) > 1, find_article, shown_parts, read_inside)
             if merged is not before and version is not None and version.present:
                 blocks |= version.blocks(i for item in merged for i in _held_ids(item) if is_revision(i) and i not in blocks)
+        ranked_count = len(merged)
+        read_told = read_shown
+        if spaces and (version is None or not version.given):
+            read_told = read_inside
+            # A member takes the place of a result that is not in ``spaces``.
+            merged = [
+                {**held[0], **{key: item[key] for key in _PLACE_KEYS & item.keys()}, _FOLDED_MEMBERS: held[1:],
+                 _FOLDED_VERSIONS: item.get(_FOLDED_VERSIONS)}
+                for item in merged if (held := [each for each in (item, *(item.get(_FOLDED_MEMBERS) or ())) if inside(each)])
+            ]
         links = self._result_links(merged, pack_ids, spaces, warnings)
 
         def to_result(item: dict[str, Any], most: float = math.inf, *, member: bool = False) -> QueryResult:
@@ -2597,7 +2619,6 @@ class HybridQuery:
                 item, canonical_ids, current=not member)
             node_id = item.get("node_id")
             revision = node_id in blocks
-            read_node = functools.partial(read_shown, node_id)
             metadata = public_properties(metadata)
             row_document_id = None
             if parts is None:
@@ -2606,9 +2627,7 @@ class HybridQuery:
                 if node_props is None and (revision or parts.all_proven()):
                     # The status of a claim comes from here too (#1463). ``origin`` below takes the address of
                     # the node only when the source rows tell none (#1120, #1149).
-                    node_props = read_node()
-                    if node_props and spaces and not revision and node_props.get("space") not in spaces:
-                        node_props = None
+                    node_props = (read_shown if revision else read_inside)(node_id)
                     # #1295: a result tells the dates of its node, whatever leg found it.
                     metadata |= _result_text.missing_dates(metadata, parts, node_props, QUERY_FIELD_CHAR_LIMIT)
                     if node_props is None and revision and not _provenance.tells_address(
@@ -2686,7 +2705,7 @@ class HybridQuery:
         ):
             def stored(items: list[dict[str, Any]], shown: list[QueryResult]) -> Iterator[str]:
                 return self._stored_texts(
-                    items, shown, parts_by_node, read_shown,
+                    items, shown, parts_by_node, read_told,
                     lambda node_id: _proven_source(source_rows, node_id, proof_packs),
                 )
 
@@ -2701,6 +2720,9 @@ class HybridQuery:
                 if names:
                     named, more = ", ".join(names[:_REFERENCES_NAMED]), len(names) - _REFERENCES_NAMED
                     warnings.append(line.format(f"{named} and {more} more" if more > 0 else named))
+        told = _RERANK_LIMIT.partition("{")[0]
+        if found.grows is not None and ranked_count < limit and not any(told in w for w in warnings):
+            warnings.append(_ROWS_LIMIT.format(limit) + _FIND_MORE[found.grows])
         return QueryOutcome(results=results, warnings=warnings, _told=unread)
 
     @observed("query.model")
