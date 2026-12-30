@@ -2590,6 +2590,9 @@ def packs_repair_anchors(
     )
 
     console.print_json(json.dumps(summary, ensure_ascii=False, default=str))
+    # `blocked` and `skipped` are verdicts that the plan gives too, not failures (#1455).
+    if apply_changes and summary["counts"]["failed"]:
+        raise SystemExit(1)
     if not apply_changes:
         console.print(
             "[dim]Dry-run only. Re-run with --apply to persist these changes.[/dim]"
