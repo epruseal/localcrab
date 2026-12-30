@@ -2584,9 +2584,7 @@ class HybridQuery:
             return node if space is None or space in spaces else None
 
         def inside(item: dict[str, Any], member: bool) -> bool:
-            """Whether ``item`` still tells something when its node is not in ``spaces`` (#1486).
-
-            A member with properties shows the node of its search, so it needs no read."""
+            """Whether ``item`` tells something in ``spaces`` (#1486). A member shows the node of its search, if any."""
             node_id = item.get("node_id")
             parts = None if node_id in blocks else parts_by_node.get(node_id)
             if parts is None or not parts.from_node or (member and parts.props is not None) or (
@@ -2614,8 +2612,8 @@ class HybridQuery:
                     if inside(each, bool(held)):
                         held.append(each)
                 if held:  # A member takes the place of a result that is not in ``spaces``.
-                    merged.append({**held[0], **{key: item[key] for key in _PLACE_KEYS & item.keys()},
-                                   _FOLDED_MEMBERS: held[1:], _FOLDED_VERSIONS: item.get(_FOLDED_VERSIONS)})
+                    place = {key: value for key, value in item.items() if key in _PLACE_KEYS or key == _FOLDED_VERSIONS}
+                    merged.append({**held[0], **place, _FOLDED_MEMBERS: held[1:]})
         links = self._result_links(merged, pack_ids, spaces, warnings)
 
         def to_result(item: dict[str, Any], most: float = math.inf, *, member: bool = False) -> QueryResult:

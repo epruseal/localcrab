@@ -82,6 +82,22 @@ def test_the_source_row_in_the_space_stays(loads, monkeypatch, space, found):
         assert _told(_ask(loads.dep, spaces=[space])) == _told(during)
 
 
+def test_a_neighbour_that_left_the_space_is_no_result(loads, monkeypatch):
+    """``bud``는 관계로만 찾는다. 그래프 확장 뒤에 옮겨져도 나오지 않는다."""
+    def nodes(space, kind):
+        return [_node("anchor", label="zz-near 온실"), _node("bud", node_type=kind, space=space, label="이웃")], []
+    loads(*nodes("resource", "Document"), prepared=False)
+    edge = loads.dep.mcp("ontology_add_edge", from_id="anchor", from_space="resource", relation="cites", to_id="bud",
+                         to_space="resource", pack_id=PACK)
+    assert "error" not in edge, edge
+    real = loads.dep.vec.query
+    monkeypatch.setattr(loads.dep.vec, "query", lambda **kw: [hit for hit in real(**kw) if hit["id"] == "anchor"])
+    before = {row["node_id"]: row["source"] for row in _ask(loads.dep, "zz-near")["results"]}
+    assert before.keys() == {"anchor", "bud"} and before["bud"] == "graph"
+    waiting = _during(loads, monkeypatch, "_graph_expand", lambda: loads(*nodes("claim", "Claim"), prepared=False))
+    assert {*_told(_ask(loads.dep, "zz-near"))} == {"anchor"} and not waiting
+
+
 def test_the_answer_reads_each_node_once_and_adds_no_limit_line(loads, monkeypatch):
     loads(*_rows("resource", others=59), prepared=False)
     reads, real = Counter(), loads.dep.graph.get_node_by_id_scoped
