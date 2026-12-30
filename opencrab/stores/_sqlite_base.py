@@ -42,6 +42,7 @@ import os
 import re
 import sqlite3
 import threading
+import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
@@ -141,6 +142,50 @@ def optional_index_names(conn: sqlite3.Connection, indexes: Iterable[IndexSpec])
     return found
 
 
+class ConnList(list):
+    """The open connections of one file, and the live holders of the threads that opened them (#1450)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.holders: weakref.WeakSet[_ThreadConn] = weakref.WeakSet()
+
+
+class _ThreadConn:
+    """The thread-local holder of one file connection. The connection closes when its thread ends (#814, #1450)."""
+
+    __slots__ = ("conn", "__weakref__")
+
+    def __init__(self, conn: Any, lock: Any, conns: ConnList, reads: list[Any] | None = None) -> None:
+        self.conn = conn
+        with lock:
+            conns.holders.add(self)
+        # The finalizer does not refer to the store or to this holder: it would keep them alive.
+        # At the end of the process it does nothing. A daemon thread can still read on the
+        # connection, and a close under a running statement can crash the process (#959).
+        weakref.finalize(self, self.release, conn, lock, conns, reads).atexit = False
+
+    @staticmethod
+    def release(conn: Any, lock: Any, conns: list[Any], reads: list[Any] | None = None) -> None:
+        """Close the connection unless the store already took it. The close rolls back an open transaction.
+
+        The garbage collector can call this on any thread, also on one that holds ``lock``. So
+        ``lock`` is reentrant. No other thread uses ``conn``: its own thread ended or gave it up.
+        """
+        with lock:
+            if reads is not None and conn in reads:
+                reads.remove(conn)
+            if conn not in conns:
+                return
+            conns.remove(conn)  # First, so that a collection during the close does not close it again.
+            try:
+                conn.close()
+            except BaseException as exc:  # noqa: BLE001 - the store closes it again
+                conns.append(conn)
+                logger.debug("SQLite connection release failed: %s", type(exc).__name__)
+                if not isinstance(exc, Exception):
+                    raise
+
+
 class _SqliteConnMixin:
     """Thread-local sqlite3 connection scaffolding shared by the SQLite-backed
     stores. Subclasses call ``_init_conn_state(db_path)`` once from
@@ -151,8 +196,8 @@ class _SqliteConnMixin:
     _db_path: str
     _private_db: bool = False
     _local: threading.local
-    _conns_lock: threading.Lock
-    _all_conns: list[Any]
+    _conns_lock: Any
+    _all_conns: ConnList
     _lock: threading.Lock
     _shared: Any = None  # #671: 공유 파일 객체(기본 없음)
     _read_connection: sqlite3.Connection | None = None
@@ -197,22 +242,18 @@ class _SqliteConnMixin:
         self._shared = shared
         # 쓰기 직렬화 락: 스레드별 커넥션이 같은 WAL 파일에 동시에 쓰면 SQLITE_BUSY가
         # 나므로, 프로세스 내에서는 한 번에 한 writer만 쓰도록 직렬화한다.
-        self._lock = threading.Lock()
+        self._lock = threading.Lock() if shared is None else shared.lock
         # 스레드-로컬 커넥션: 단일 sqlite3 커넥션을 여러 스레드가 공유하면 읽기조차
         # "API misuse"로 깨진다. 스레드마다 자기 커넥션을 쓰면 WAL이 reader/writer를
         # 격리해 읽기는 락 없이 동시 진행된다.
-        self._local = threading.local()
+        self._local = threading.local() if shared is None else shared.local
         # Transaction ownership is per worker thread.  Keeping this beside
         # the thread-local connection prevents one writer from making every
         # concurrent writer look like a nested transaction.
         self._graph_tx_state = threading.local()
-        self._conns_lock = threading.Lock()
-        self._all_conns = []
+        self._conns_lock = threading.RLock() if shared is None else shared.conns_lock
+        self._all_conns = ConnList() if shared is None else shared.all_conns
         if shared is not None:
-            self._local = shared.local
-            self._lock = shared.lock
-            self._conns_lock = shared.conns_lock
-            self._all_conns = shared.all_conns
             overridden = type(self)._configure_connection is not _SqliteConnMixin._configure_connection
             shared.acquire(self, self._configure_connection if overridden else None)
 
@@ -275,6 +316,8 @@ class _SqliteConnMixin:
         conn = getattr(self._local, "conn", None)
         if conn is None:
             conn = self._new_conn()
+            if not self._private_db:
+                self._local.holder = _ThreadConn(conn, self._conns_lock, self._all_conns)
             self._local.conn = conn
         return conn
 
@@ -526,12 +569,15 @@ class _SqliteConnMixin:
             self._shared.release(self)
             return
         with self._conns_lock:
-            for conn in self._all_conns:
+            while self._all_conns:  # The garbage collector can take one out during a close (#1450).
+                conn = self._all_conns.pop(0)
                 try:
                     conn.close()
                 except Exception as exc:
                     logger.debug("%s.close: connection close error: %s", type(self).__name__, exc)
-            self._all_conns.clear()
+                except BaseException:
+                    self._all_conns.append(conn)  # The next ``close`` closes it.
+                    raise
 
     @contextlib.contextmanager
     def _bootstrap_lock(self) -> Iterator[None]:

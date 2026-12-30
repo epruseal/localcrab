@@ -314,11 +314,10 @@ def _batch_is_modern(request: Request, body: list[Any]) -> bool:
 
 
 # #577: worker pools for tool calls and the token check. Their sizes are
-# fixed so the number of threads is fixed. The SQLite stores keep one
-# connection per thread in `_all_conns` and do not close the connections of
-# threads that have ended, so a fixed set of threads caps the connection
-# count. The SQLite document store also keeps one FTS read connection per
-# thread that searched (#814). That connection closes when its thread ends. One write thread runs the MCP write calls one after another. The auth
+# fixed, so the number of threads and of SQLite connections is fixed. A store
+# keeps one connection per thread, and the document store one more per thread
+# that searched (#814). They close when the thread ends (#1450). One write
+# thread runs the MCP write calls one after another. The auth
 # worker (below, #580) is one thread too and lives in the same table.
 #
 # The pools belong to the PROCESS, not to a router. The gateway builds one app

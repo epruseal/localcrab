@@ -319,7 +319,7 @@ def test_reservation_serializes_closed_check_and_owner_append(tmp_path):
         def append(self, owner):
             appending.set()
             assert release_attempted.wait(5)
-            if not shared.conns_lock.locked():
+            if not shared.conns_lock._is_owned():
                 assert released.wait(5)
             return super().append(owner)
 

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from opencrab.observability.error_origin import OperatorActionError, with_log_reason
+from opencrab.stores._sqlite_base import ConnList, _ThreadConn
 
 logger = logging.getLogger(__name__)
 
@@ -589,8 +590,8 @@ class SharedSqliteFile:
             self._open_checked_file()
         self.local = threading.local()
         self.lock = threading.RLock()
-        self.conns_lock = threading.Lock()
-        self.all_conns: list[sqlite3.Connection] = []
+        self.conns_lock = threading.RLock()  # 연결의 마무리 함수가 다시 잠글 수 있다(#1450).
+        self.all_conns = ConnList()
         self._hooks: list[ConnHook] = []
         self._owner_hooks: list[tuple[Any, ConnHook]] = []
         self._uow = threading.local()
@@ -847,6 +848,8 @@ class SharedSqliteFile:
             if self._checkpointer is None and hasattr(owner, "_checkpoint_if_wal_large"):
                 self._checkpointer = owner
             if hook is not None and hook not in self._hooks:
+                # 훅이 도는 동안 수거가 끝난 스레드의 연결을 닫지 못하게 붙든다(#1450).
+                held = list(self.all_conns.holders)
                 try:
                     if any(conn.in_transaction for conn in self.all_conns):
                         raise RuntimeError("cannot register a connection hook during a transaction")
@@ -857,6 +860,8 @@ class SharedSqliteFile:
                     if self._checkpointer is owner:
                         self._checkpointer = None
                     raise
+                finally:
+                    del held
                 self._hooks.append(hook)
             if hook is not None:
                 self._owner_hooks.append((owner, hook))
@@ -866,14 +871,14 @@ class SharedSqliteFile:
         with self.lock, self.conns_lock:
             if self._users:
                 raise RuntimeError("shared SQLite file still has owners")
-            if not self._closed or self.all_conns:
-                self._close_locked()
+            self._close_locked()
 
     def _close_locked(self) -> None:
         self._closed = True
         remaining = []
         interrupt = None
-        for conn in self.all_conns:
+        while self.all_conns:  # 닫는 동안 수거가 끝난 스레드의 연결을 뺄 수 있다(#1450).
+            conn = self.all_conns.pop(0)
             try:
                 conn.close()
             except BaseException as exc:  # noqa: BLE001
@@ -911,7 +916,8 @@ class SharedSqliteFile:
         """저장소를 뺀다. 마지막 저장소면 연결을 닫는다."""
         with self.lock, self.conns_lock:
             if owner not in self._users:
-                if not self._users and self._closed and self.all_conns:
+                # 닫지 못한 연결을 그 스레드가 뒤에 닫았어도 수명 잠금은 여기서 푼다(#1450).
+                if not self._users and self._closed:
                     self._close_locked()
                 return
             self._users.remove(owner)
@@ -965,6 +971,7 @@ class SharedSqliteFile:
         conn = getattr(self.local, "conn", None)
         if conn is None:
             conn = self.new_conn()
+            self.local.holder = _ThreadConn(conn, self.conns_lock, self.all_conns)
             self.local.conn = conn
         return conn
 

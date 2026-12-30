@@ -77,7 +77,9 @@ class TestNormal:
         t.join()
 
         assert other_conn[0] is not main_conn
-        assert len(store._all_conns) == 2
+        assert store._all_conns == [main_conn]
+        with pytest.raises(sqlite3.ProgrammingError):
+            other_conn[0].execute("SELECT 1")
 
     def test_close_closes_all_registered_conns(self, tmp_path):
         store = _FakeStore(str(tmp_path / "a.db"))
@@ -152,10 +154,7 @@ def test_shared_discard_serializes_close_with_registration(tmp_path):
 
     class Connection(sqlite3.Connection):
         def close(self):
-            acquired = shared.conns_lock.acquire(blocking=False)
-            locked.append(not acquired)
-            if acquired:
-                shared.conns_lock.release()
+            locked.append(real_lock._is_owned())
             super().close()
 
     conn = sqlite3.connect(path, factory=Connection)
