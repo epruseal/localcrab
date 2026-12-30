@@ -581,7 +581,6 @@ def test_a_root_made_during_the_checks_before_the_lock_is_used(new, monkeypatch,
 def test_the_dimension_can_change_until_the_first_vector_store(new) -> None:
     from opencrab.stores import factory
     from opencrab.stores._source_tables import SourceTablesMissingError
-    from opencrab.stores.sqlite_vec_store import VectorTableMismatchError
 
     assert init()[0] == 0
     with closing(factory.make_graph_store(settings_for(new))) as graph:  # 다른 저장소를 열어도 표식은 남는다.
@@ -590,8 +589,8 @@ def test_the_dimension_can_change_until_the_first_vector_store(new) -> None:
     with closing(factory.make_vector_store(settings_for(new, EMBED_DIM=8))) as vec:
         assert vec.available
     assert not rows(new, f"SELECT 1 FROM sqlite_master WHERE name = '{PENDING}'")
-    with pytest.raises(VectorTableMismatchError):
-        factory.make_vector_store(settings_for(new))
+    with closing(factory.make_vector_store(settings_for(new))) as vec:  # 벡터가 없으면 다시 바꿀 수 있다(#1494).
+        assert vec.available
 
     # 만든 표가 없어지면 새 표로 가리지 않는다.
     import sqlite_vec

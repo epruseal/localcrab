@@ -377,10 +377,15 @@ opencrab serve
 - **설치**: `pip install ".[pg]"`(pgvector 파이썬 패키지 — Postgres 확장 자체는
   `CREATE EXTENSION vector`를 스토어 ensure-schema가 최초 사용 시 idempotent하게 실행).
 - 저장소를 열 때 `EMBED_COLLECTION` 표에서 `node_id` 하나가 기본 키인지 확인한다.
-  `embedding`은 `EMBED_DIM`과 같은 차원을 지정한 `vector(n)`이어야 한다.
+  `embedding`은 `EMBED_DIM`과 같은 차원을 지정한 `vector(n)`이어야 한다. 빈 표의 차원은 달라도 된다(아래 "표의 차원").
   둘 중 하나라도 다르면 색인을 만들기 전에 `PgVectorTableMismatchError`로 거부한다.
   오류에 나온 표 이름과 현재 형을 확인한다. 기존 모델과 차원에 설정을 맞추거나 새 표에 다시 적재한다.
-  기존 표를 자동으로 바꾸지 않는다. 다른 열과 색인의 정의는 검사하지 않는다.
+  행이 있는 표를 자동으로 바꾸지 않는다. 다른 열과 색인의 정의는 검사하지 않는다.
+- **표의 차원**(sqlite-vec과 pgvector가 같다, #1494): 저장소를 여는 것만으로 표가 생기지만, 벡터가 하나도 없으면 차원은 정해진 것이 아니다.
+  `EMBED_DIM`이 달라도 열리고 검색은 빈 답을 준다. 첫 벡터를 쓰는 트랜잭션에서 표를 `EMBED_DIM`의 차원으로 바꾼다(vec0는 지우고 다시 만들고,
+  pgvector는 열의 형을 바꾸고 색인을 확인한다). 여는 것, 읽는 것, 지우는 것은 표를 바꾸지 않는다. 벡터를 모두 지운 표도 빈 표다. 벡터가 하나라도 있으면
+  지금처럼 거부한다. 앞의 차원으로 떠 있던 프로세스는 바뀐 뒤의 벡터 검색이 실패하고, 벡터를 함께 쓰는
+  노드와 원문의 쓰기는 어느 저장소도 바꾸기 앞에 거부된다. 설정을 고치고 다시 시작한다.
 - **이관**: 기존 SQLite(doc_store.db/opencrab.db/vectors.db) → PG는
   `scripts/migrate_sqlite_to_pg.py --only doc,sql,vector`로 1:1 복사한다(재임베딩 불필요. sqlite-vec 표준이
   이미 KURE 1024d이므로 벡터는 raw float 그대로 옮긴다). graph.db는 이 스크립트로 옮기지 못한다
@@ -604,7 +609,7 @@ opencrab serve
 |----------|--------|------|
 | `VECTOR_BACKEND` | _(미설정: 저장소 모드를 따름, §2)_ | `sqlite-vec` \| `pgvector` |
 | `VECTOR_DB_FILE` | `vectors.db` | sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위) |
-| `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. DB에 있는 vec0 표와 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(MCP 서버는 저장소가 필요한 첫 도구 호출에서, REST 앱은 기동할 때 실패한다) |
+| `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. DB에 있는 vec0 표와 이름이 다르거나, 벡터가 든 표의 차원이 `EMBED_DIM`과 다르면 벡터 저장소 생성을 거부한다(MCP 서버는 저장소가 필요한 첫 도구 호출에서, REST 앱은 기동할 때 실패한다) |
 | `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색, 큰 팩 범위(팩 32개 초과) 검색, 행이 많은 팩 검색의 양자화 가속(§4.1, sqlite-vec 전용) |
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수 C(recall 튜닝 노브). 큰 팩 범위 검색의 후보 예산은 `max(C, 4096)`. 코드 상한 없음(캐시 행 수가 상한) |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터 `hnsw.ef_search`(recall/속도 트레이드오프, pgvector 전용). §4.2 재측정으로 값을 150에서 500으로 올렸다(recall@10 게이트 ≥0.95 확보) |

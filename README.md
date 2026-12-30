@@ -40,7 +40,7 @@ opencrab init
 
 설정은 실제 환경변수, 현재 디렉터리의 `.env`, 표준 환경 파일(`~/.openclaw/localcrab-kure.env`, `LOCALCRAB_ENV_FILE`로 바꿀 수 있음) 순으로 읽는다. 앞의 것이 뒤의 것을 덮는다. `LOCAL_DATA_DIR`의 기본값은 `~/.local/share/localcrab`이다. `SINGLE_SQLITE_FILE`은 적지 않는다. 적었으면 `opencrab init`이 거부된다. 끊긴 `opencrab init`은 다시 실행하면 이어서 끝난다.
 
-노드와 원문을 쓰기 전에 임베딩을 준비한다. 임베딩 서버(`OPENAI_API_BASE`)를 켜거나 로컬 모델을 쓰는 `gguf`를 함께 설치한다([임베딩 백엔드](#임베딩-백엔드)). 단일 파일은 임베딩하지 못한 노드와 원문을 저장하지 않고 쓰기를 거부한다. `EMBED_DIM`과 `VECTOR_COLLECTION`은 벡터 저장소를 처음 열 때 굳는다. `opencrab status`나 `query` 같은 읽기도 연다. 그래서 `opencrab init` 바로 뒤에, 다른 명령을 쓰기 전에 정한다. `init` 전의 다른 명령은 파일을 만들지 않고 끝난다.
+노드와 원문을 쓰기 전에 임베딩을 준비한다. 임베딩 서버(`OPENAI_API_BASE`)를 켜거나 로컬 모델을 쓰는 `gguf`를 함께 설치한다([임베딩 백엔드](#임베딩-백엔드)). 단일 파일은 임베딩하지 못한 노드와 원문을 저장하지 않고 쓰기를 거부한다. `VECTOR_COLLECTION`은 벡터 저장소를 처음 열 때 굳는다. `opencrab status`나 `query` 같은 읽기도 연다. `EMBED_DIM`은 첫 벡터를 쓸 때 굳는다. 둘 다 `opencrab init` 바로 뒤에, 다른 명령을 쓰기 전에 정한다. `init` 전의 다른 명령은 파일을 만들지 않고 끝난다.
 
 ### 3. 실행
 
@@ -477,7 +477,7 @@ curl -s -H "Authorization: Bearer <token>" http://<host>:<port>/status
 |----------|--------|------|
 | `VECTOR_BACKEND` | _(미설정 = 저장소 모드를 따름)_ | `sqlite-vec` \| `pgvector` |
 | `VECTOR_DB_FILE` | `vectors.db` | 다섯 파일 배치의 sqlite-vec 벡터 DB 파일명(`LOCAL_DATA_DIR` 하위). 단일 파일은 쓰지 않는다 |
-| `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. DB에 있는 vec0 표와 이름이나 `EMBED_DIM`이 다르면 벡터 저장소 생성을 거부한다(`docs/vector-backends.md`) |
+| `VECTOR_COLLECTION` | `vectors_kure` | sqlite-vec vec0 테이블명. DB에 있는 vec0 표와 이름이 다르거나, 벡터가 든 표의 차원이 `EMBED_DIM`과 다르면 벡터 저장소 생성을 거부한다(`docs/vector-backends.md`) |
 | `VECTOR_ANN` | _(미설정 = off)_ | `binary` = 전역 검색, 큰 팩 범위(팩 32개 초과) 검색, 행이 많은 팩 검색의 양자화 가속(sqlite-vec 전용) |
 | `VECTOR_ANN_COARSE_K` | `512` | binary 2단계 coarse 후보 수(recall 튜닝). 큰 팩 범위 검색은 범위 안에서 조건에 맞는 행 `max(이 값, 4096)`개를 후보 예산으로 쓴다 |
 | `PG_EF_SEARCH` | `500` | pgvector HNSW 쿼리 세션 파라미터(recall/속도 트레이드오프, pgvector 전용) |

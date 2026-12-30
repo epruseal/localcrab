@@ -870,7 +870,7 @@ make_vector_store(settings)
   주된 길이 된다. 이 경로는 원격에 묻지 않고, 폴백 기록(#709)을 남기지 않고, 처리와 실패를 `primary_*`에 센다. 값을 적지 않은 때의
   기본 주소는 그대로다. 서버(stdio 둘, HTTP, REST)와 임베딩하는 쓰기 명령은 `factory.refuse_unready_local_model`로 라이브러리와 파일을
   먼저 보고, 쓸 수 없으면 `LocalModelNotReadyError`로 끝난다. 어휘만 열어 보므로 끝이 잘린 파일도 여기서 드러난다. 가중치는 올리지 않는다.
-  그래서 틀린 `EMBED_DIM`으로 첫 벡터 표를 만들지 않는다(#1477). 조회 명령은 막지 않는다. `packs repair-rows`는 벡터 표가 없으면 스스로 멈추므로 보지 않는다.
+  조회 명령은 막지 않는다. 틀린 `EMBED_DIM`으로 연 빈 벡터 표는 첫 벡터를 쓸 때 맞는 차원으로 다시 만든다(#1494). `packs repair-rows`는 벡터 표가 없으면 스스로 멈추므로 보지 않는다.
   `packs repair-anchors`도 보지 않는다. 벡터 저장소를 열지 못해도 그래프의 앵커를 고치는 명령이다. 저장소는 열리고 임베딩만 실패하면 단일 파일은 그 팩을 되돌리고 `failed`로 알린다. 원격이 하나라도 있으면
   이 검사는 아무것도 하지 않는다. 파일을 받기 전에 라이브러리부터 불러 본다. 원격의 벡터가 있어야 하는 일(`remote_only()`)은 까닭을 알리고 거부한다.
   재현: `.venv/bin/pytest tests/test_issue1443_local_only.py -q`.

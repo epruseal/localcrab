@@ -101,7 +101,9 @@ def test_vector_refusal_precedes_indexes_and_hides_url(shared):
     """색인을 만들기 전에 거부한다. 자체 엔진만 닫고 오류에 접속 정보를 싣지 않는다."""
     engine = MagicMock(spec=Engine)
     conn = engine.begin.return_value.__enter__.return_value
-    conn.execute.return_value = [("node_id", "text", -1, True), ("embedding", "vector", 3, False)]
+    columns = MagicMock()  # 표에 벡터가 한 건 있다.
+    columns.__iter__.side_effect = lambda: iter([("node_id", "text", -1, True), ("embedding", "vector", 3, False)])
+    conn.execute.return_value = columns
     with patch("sqlalchemy.create_engine", return_value=engine), pytest.raises(VectorTableMismatchError) as caught:
         PgVectorStore(engine if shared else _SAMPLE_URL, _embed, dim=4, collection_name="Samples")
     message = str(caught.value)

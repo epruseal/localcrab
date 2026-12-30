@@ -352,12 +352,15 @@ def decide(kind: str, value: str) -> None:
 
 
 @contextmanager
-def embedded_first(store: Any, texts: Sequence[str]) -> Iterator[None]:
+def embedded_first(store: Any, texts: Sequence[str], *, check: bool = True) -> Iterator[None]:
     """첫 저장소에 커밋하기 전에 글을 임베딩해 둔다(#934).
 
     저장소마다 따로 커밋하는 배치에서 임베딩하는 동안 프로세스가 죽어도 그래프에만 행이 남지 않는다.
     요청의 표가 이미 열려 있으면 그 표를 쓰고, 이미 준비한 글은 다시 만들지 않는다. 적재의 표가 열려 있으면
     이 쓰기만의 표를 연다. 여기서 난 실패가 같은 글을 쓰는 뒤의 행까지 실패시키지 않는다.
+
+    벡터 표의 차원이 저장소를 연 뒤에 다르게 정해졌으면 여기서 거부한다(#1494). 아직 아무것도 쓰지 않았다.
+    임베딩하는 동안에도 정해질 수 있으므로 그 뒤에 본다.
     """
     table = _current.get()
     if table is None:
@@ -367,4 +370,7 @@ def embedded_first(store: Any, texts: Sequence[str]) -> Iterator[None]:
     with nullcontext() if table is _current.get() else _open(table):
         # 준비가 이미 실패한 글은 쓰기가 자기 차례에 그 예외를 올린다.
         prepare(store, [texts], retry=False)
+        require = getattr(store, "require_dimension", None)
+        if check and require is not None and getattr(store, "available", False):
+            require()
         yield

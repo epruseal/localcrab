@@ -7,6 +7,7 @@ VectorTableMismatchError로 거부한다. 합성 root와 해시 임베딩만 쓴
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from pathlib import Path
 
@@ -348,7 +349,8 @@ def test_t12_five_file_mode_refuses_the_same_changes(tmp_path, monkeypatch, chan
     """#693: 다섯 파일도 다른 표를 새로 만들지 않고 거부한다."""
     data = tmp_path / "data"
     data.mkdir()
-    _five_file_vec(data, monkeypatch).close()
+    with contextlib.closing(_five_file_vec(data, monkeypatch)) as vec:  # 벡터가 있어야 차원이 정해진다(#1494).
+        vec.upsert_precomputed(["a"], [{"pack_id": "p"}], ["a"], [[1.0] * _DIM])
     with pytest.raises(VectorTableMismatchError) as caught:
         _five_file_vec(data, monkeypatch, **change)
     assert caught.value.reason == reason

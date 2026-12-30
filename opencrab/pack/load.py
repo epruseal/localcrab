@@ -5821,7 +5821,7 @@ def _rewrite_node_slots(graph, vec, pack_name: str, ids, write_unit, written, *,
                                   node_vector_metadata(props.get("space") or space, node_id, pack_name))
     for batch in _batched(list(nodes.items()), CHUNK_BATCH):
         # 묶음에서 받은 벡터를 이 표에 두고 하나씩 다시 쓸 때도 쓴다(#1465).
-        with embeddings.embedded_first(vec, [text for _node_id, (text, _meta) in batch]):
+        with embeddings.embedded_first(vec, [text for _node_id, (text, _meta) in batch], check=False):
             try:
                 write_slots(batch)
             except Exception as first:  # noqa: BLE001 -- 한 글의 실패가 같은 묶음의 칸을 비우지 않게 하나씩 다시 쓴다.

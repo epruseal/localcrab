@@ -186,6 +186,7 @@ class PgVectorStore:
 
     # JSONB는 U+0000을 담지 못한다. write_source가 첫 쓰기 전에 읽는다(#1010).
     refuses_nul = True
+    _dim_open = False  # The table is empty and has another dimension (#1494).
 
     def __init__(
         self,
@@ -256,6 +257,39 @@ class PgVectorStore:
                 self._require_version_protection(conn)
             yield conn
 
+    def require_dimension(self) -> None:
+        """Refuse before the first store changes: another process can have given the table its dimension (#1494)."""
+        with self._pg_connection() as conn:
+            self._awaits_dimension(conn)
+
+    def _awaits_dimension(self, conn: Any) -> bool:
+        """Is the table empty with another dimension? The first vector then decides (#1494). Refuses any other mismatch."""
+        from sqlalchemy import text
+
+        try:
+            check_vector_table(conn, self._table, self._dim)
+        except PgVectorTableMismatchError as exc:
+            if exc.reason != "dim" or exc.found[0][1] is None:
+                raise
+            if conn.execute(text(f"SELECT 1 FROM {self._table} LIMIT 1")).first() is None:
+                return True
+            check_vector_table(conn, self._table, self._dim)  # The first vector can arrive between the two reads.
+        return False
+
+    def _take_dimension(self, conn: Any) -> None:
+        """Before the first vector: give the empty table the configured dimension. The indexes and triggers stay."""
+        from sqlalchemy import text
+
+        if not self._dim_open:
+            return
+        try:
+            check_vector_table(conn, self._table, self._dim)
+        except PgVectorTableMismatchError:
+            conn.execute(text(f"LOCK TABLE {self._table} IN ACCESS EXCLUSIVE MODE"))
+            if self._awaits_dimension(conn):  # Another first writer can have been here before the lock.
+                conn.execute(text(f"ALTER TABLE {self._table} ALTER COLUMN embedding TYPE vector({self._dim})"))
+                conn.execute(text(self._hnsw_sql()))
+
     def _require_version_protection(self, conn: Any) -> None:
         """판본 표가 있는 스키마에서 이 표에 보호 트리거가 없으면 쓰기를 거부한다(#881).
 
@@ -310,6 +344,10 @@ class PgVectorStore:
             logger.warning("PgVectorStore connect failed: %s", safe_error_text(exc))
             self._available = False
 
+    def _hnsw_sql(self) -> str:
+        return (f"CREATE INDEX IF NOT EXISTS {self._table}_hnsw_idx ON {self._table} "
+                "USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=64)")
+
     def _ensure_schema(self) -> None:
         """멱등 스키마 생성 — extension/table/pack_id btree/HNSW. 최초 사용 시 1회."""
         from sqlalchemy import text
@@ -328,27 +366,23 @@ class PgVectorStore:
                         ")"
                     )
                 )
-                check_vector_table(conn, self._table, self._dim)
+                self._dim_open = self._awaits_dimension(conn)
                 conn.execute(
                     text(
                         f"CREATE INDEX IF NOT EXISTS {self._table}_pack_id_idx "
                         f"ON {self._table} (pack_id)"
                     )
                 )
+            # 차원이 정해지지 않은 표의 색인은 첫 벡터를 쓸 때 만든다. 앞의 차원이 HNSW의 한도를 넘었을 수 있다(#1494).
             # HNSW 빌드는 별도 트랜잭션 — /dev/shm 64MB 환경에서 병렬 빌드가 실패하는
             # 것을 프리플라이트로 확인했으므로, 빌드 직전 세션 파라미터로 회피한다.
             # SET(세션 단위, SET LOCAL 아님)은 커밋되면 커넥션에 남지만 이 커넥션은
             # 풀로 반환 후 재사용돼도 무해(다음 DDL에도 동일하게 안전한 값).
-            with self._engine.begin() as conn:
-                conn.execute(text("SET maintenance_work_mem = '512MB'"))
-                conn.execute(text("SET max_parallel_maintenance_workers = 0"))
-                conn.execute(
-                    text(
-                        f"CREATE INDEX IF NOT EXISTS {self._table}_hnsw_idx "
-                        f"ON {self._table} USING hnsw (embedding vector_cosine_ops) "
-                        "WITH (m=16, ef_construction=64)"
-                    )
-                )
+            if not self._dim_open:
+                with self._engine.begin() as conn:
+                    conn.execute(text("SET maintenance_work_mem = '512MB'"))
+                    conn.execute(text("SET max_parallel_maintenance_workers = 0"))
+                    conn.execute(text(self._hnsw_sql()))
             logger.info(
                 "PgVectorStore initialised (table=%s, dim=%d, ef_search=%d)",
                 self._table,
@@ -430,6 +464,7 @@ class PgVectorStore:
             "VALUES (:node_id, :pack_id, (:embedding)::vector, :document, (:metadata)::jsonb)"
         )
         with self._pg_connection(write=True) as conn:
+            self._take_dimension(conn)
             for _id, txt, meta, vec, meta_json in zip(
                 ids, texts, metadatas, vectors, serialized_metadata
             ):
@@ -526,6 +561,8 @@ class PgVectorStore:
             f"OR {self._table}.pack_id = EXCLUDED.pack_id"
         )
         with self._pg_connection(write=True) as conn:
+            if ids:
+                self._take_dimension(conn)
             reject_foreign_slot_writes(ids, metadatas, self._slot_owners(conn, ids))
             for _id, txt, meta, vec, meta_json in zip(
                 ids, texts, metadatas, vectors, serialized_metadata
@@ -626,6 +663,11 @@ class PgVectorStore:
             return []
         qvec = self._embed([query_text])[0]
         qlit = _to_pgvector_literal(qvec)
+        if self._dim_open:  # The index can still hold deleted vectors of the other length.
+            with self._pg_connection() as conn:
+                if self._awaits_dimension(conn):
+                    return []
+            self._dim_open = getattr(self._pg_uow, "active", False)  # A rollback can take this state back.
 
         from sqlalchemy import text
 
@@ -831,6 +873,7 @@ class PgVectorStore:
             "VALUES (:node_id, :pack_id, (:embedding)::vector, :document, (:metadata)::jsonb)"
         )
         with self._pg_connection(write=True) as conn:
+            self._take_dimension(conn)
             for record, meta_json in zip(clean, serialized_metadata):
                 meta = record["metadata"]
                 conn.execute(
