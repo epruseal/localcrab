@@ -195,7 +195,7 @@ def test_two_forms_in_a_question_do_not_join_a_number(make):  # noqa: F811
     "WINDOWS 11 KB 목록", "ISO 17025 CAL 성적서", "KT 4417 WH", "RX 78 MG 건담", "KT 4417 kg 15", "KT 4417\nMB: 가나다", "KT 4417\n% 할인",
     "KT 4417 LM 9900", "NE 555 LM-358 회로", "ISO 9001 GB/T 19001 대응표", "ISO 9001 GB/Z 19579", "ISO 9001 GB 19001", "ISO 9001 GB\u201119001",
     "WINDOWS 11 KB-5001330", "WINDOWS 11 KB5001330",
-    "IS 300", "RTX 5090", "KT 4417만 원인 분석", "KT 4417만 원격 제어", "KT 4417만 엔진 교체"])
+    "IS 300", "RTX 5090", "KT 4417만 원인 분석", "KT 4417만 원격 제어", "KT 4417만 원가계산 방법", "KT 4417만 엔진 교체"])
 def test_a_standard_or_a_model_is_a_code_in_both_forms(text):
     """규격 번호와 품번은 뒤에 금액, 시각, 단위와 닮은 것이 와도 붙여 쓴 꼴과 서로 찾는다(#1437)."""
     joined = text.replace(" ", "", 1)
