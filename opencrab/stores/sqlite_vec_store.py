@@ -1306,7 +1306,7 @@ class SqliteVecStore(_SqliteConnMixin):
             finally:
                 if row_predicate is not None:
                     row_predicate.judge.seal()
-                conn.rollback()
+                self.end_read(conn)
         else:
             # This is five-file mode, or single-file mode inside an open transaction (no ANN there).
             # Five-file mode follows the same rule inside an open transaction (#705): a cache
@@ -1349,7 +1349,7 @@ class SqliteVecStore(_SqliteConnMixin):
                 version.check_epoch(conn)
         finally:
             if snapshot_opened:
-                conn.rollback()
+                self.end_read(conn)
         hits = [{"id": row["node_id"], **_metadata_fields(row["metadata"]), "distance": float(row["distance"])}
                 for row in map(rows.get, dict.fromkeys(ids)) if row and row["distance"] is not None]  # NaN is NULL.
         _report_corrupt_hits(hits)
@@ -1376,7 +1376,7 @@ class SqliteVecStore(_SqliteConnMixin):
                 self._open_snapshot()
                 cache = self._get_ann_cache()
             finally:
-                conn.rollback()
+                self.end_read(conn)
         if cache is None:
             return False
         self._fill_ann_spaces(cache, None)
@@ -2723,7 +2723,7 @@ class SqliteVecStore(_SqliteConnMixin):
                         cache = self._build_ann_cache()
             finally:
                 if own_snapshot:
-                    conn.rollback()
+                    self.end_read(conn)
             with self._ann_epoch_lock:
                 if self._ann_epoch == epoch:
                     self._ann_cache = cache
@@ -2983,7 +2983,7 @@ class SqliteVecStore(_SqliteConnMixin):
                 metadata.update(conn.execute(sql, (json.dumps(chunk),)).fetchall())
         finally:
             if own_snapshot:
-                conn.rollback()
+                self.end_read(conn)
         matched: list[int] = []
         corrupt: list[str] = []
         for index, rowid in zip(block.tolist(), rowids):
@@ -3377,8 +3377,11 @@ def replace_vector_metadata(conn: Any, table: str, node_id: str, pack_id: str, m
     the write are in one write transaction. The caller checks the owner and commits.
     """
     began = not conn.in_transaction
-    conn.execute("BEGIN IMMEDIATE" if began else "SAVEPOINT vector_metadata")
+    if not began:
+        conn.execute("SAVEPOINT vector_metadata")
     try:
+        if began:
+            conn.execute("BEGIN IMMEDIATE")  # It can raise after it opened the transaction (#1452).
         changed = _replace_vector_metadata(conn, table, (node_id, pack_id), metadata)
     except BaseException:
         if began:

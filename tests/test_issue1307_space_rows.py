@@ -507,6 +507,24 @@ def test_a_failed_rewrite_keeps_the_old_row(world, fails, outer):
 
 
 @both
+def test_an_interrupted_begin_leaves_no_transaction(world):
+    """``BEGIN IMMEDIATE``가 트랜잭션을 연 뒤에 끊겨도 쓰기 잠금을 남기지 않는다(#1452)."""
+    conn = world.vec._conn
+
+    class Interrupted:
+        def execute(self, sql, *args):
+            conn.execute(sql, *args)
+            raise sqlite3.OperationalError("interrupted")
+
+        def __getattr__(self, name):
+            return getattr(conn, name)
+
+    with pytest.raises(sqlite3.OperationalError):
+        vs.replace_vector_metadata(Interrupted(), "vectors_kure", "any", "big", "{}")
+    assert not conn.in_transaction
+
+
+@both
 def test_the_caller_commits_the_new_metadata(world):
     node = world.expected(["big"], ["evidence"])[0][1]
     assert vs.replace_vector_metadata(world.vec._conn, "vectors_kure", node, "big", '{"pack_id": "big", "space": "claim"}')

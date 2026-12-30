@@ -181,6 +181,23 @@ def ctx():
     made.records.close()
 
 
+def test_only_valid_grammar_lookups_are_metered(ctx, monkeypatch):
+    """없는 공간과 관계는 422로 거부하고 정상 조회만 한 번 기록한다."""
+    from unittest.mock import Mock
+
+    add = Mock()
+    monkeypatch.setattr(ctx.records, "add", add)
+    monkeypatch.setattr(api, "get_context", lambda: ctx)
+    for args in ({"space": "resorce"}, {"relation": "missing"}):
+        with pytest.raises(api.HTTPException) as caught:
+            api.get_manifest(**args, auth=_AUTH)
+        assert caught.value.status_code == 422
+        assert caught.value.detail["error"] == "unknown_grammar_name"
+    add.assert_not_called()
+    assert api.get_manifest(space="resource", auth=_AUTH) == api.describe_grammar("resource", None)
+    add.assert_called_once_with(ctx.docs, "api_meter", _AUTH.user_id, {"endpoint": "/api/manifest", "tier": "api"})
+
+
 def test_the_reader_goes_on_while_the_write_waits(ctx):
     before = datetime.now(UTC)
     api._meter_call(ctx, _AUTH, "/first")

@@ -529,6 +529,41 @@ def test_a_failed_close_is_reported_without_the_error_text(monkeypatch, caplog):
     assert _CLOSED not in caplog.text
 
 
+@pytest.mark.parametrize("failed", [True, False])
+def test_rest_close_checks_all_stores_before_reporting_success(monkeypatch, caplog, failed):
+    """한 저장소가 실패해도 나머지를 닫고 오류 원문과 잘못된 완료 기록을 남기지 않는다."""
+    ctx = MagicMock()
+    order = []
+    for store in ("graph", "docs", "vector", "sql"):
+        getattr(ctx, store).close.side_effect = lambda name=store: order.append(name)
+    if failed:
+        error = sqlite3.OperationalError("private value")
+        error.sqlite_errorname = "SQLITE_BUSY"
+
+        def fail():
+            order.append("graph")
+            raise error
+
+        ctx.graph.close.side_effect = fail
+    mcp = MagicMock()
+    mcp.close.side_effect = lambda: order.append("mcp")
+
+    async def run():
+        async with _lifespan("rest", monkeypatch, lambda: ctx):
+            monkeypatch.setattr(tools_mod, "_context", {"sql": mcp})
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(run())
+    for store in (ctx.graph, ctx.docs, ctx.vector, ctx.sql, mcp):
+        store.close.assert_called_once_with()
+    assert order == ["graph", "docs", "vector", "sql", "mcp"]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "close" in r.getMessage()]
+    expected = "Failed to close MagicMock during context cleanup: OperationalError [SQLITE_BUSY]"
+    assert warnings == ([expected] if failed else [])
+    assert "private value" not in caplog.text
+    assert (_CLOSED in caplog.text) == (not failed)
+
+
 @pytest.fixture
 def server_handler():
     """Stand in for the SIGTERM handler that uvicorn installs before startup."""

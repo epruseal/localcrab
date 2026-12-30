@@ -165,7 +165,8 @@ def env(tmp_path, monkeypatch):
             created.append(self)
 
         def submit(self, fn, /, *args, **kwargs):
-            self.submits += 1
+            if args:  # 스레드를 시작하는 빈 작업은 세지 않는다.
+                self.submits += 1
             return super().submit(fn, *args, **kwargs)
 
     # raising=False: on the unfixed code the module has no such name; the
@@ -289,6 +290,42 @@ def test_loop_answers_while_a_write_tool_runs(env):
 # ---------------------------------------------------------------------------
 # T2 -- one write thread, pool widths
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    ("tool", "pool", "started"), [("probe_w", "write", 0), ("probe_r", "read", 0), ("probe_r", "read", 1)]
+)
+def test_a_refused_call_never_runs(env, monkeypatch, batch, tool, pool, started):
+    """스레드를 시작하지 못해 거절한 호출은 다음 요청이 와도 실행하지 않는다. 일부만 시작한 때도 같다."""
+    start = threading.Thread.start
+    left = []
+
+    def refuse(thread):
+        if thread.name.startswith(f"mcp-{pool}"):
+            if not left:
+                raise RuntimeError("can't start new thread")
+            left.pop()
+        return start(thread)
+
+    async def scenario(client):
+        first = _call(tool, {"tag": "first"})
+        body = [first, _call(tool, {"tag": "second"}, rid=2)] if batch else first
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", refuse)
+            refused = []
+            for _ in range(2):
+                left[:] = [None] * started
+                refused.append(await _post(client, env, body))
+        reply = await _post(client, env, _call(tool, {"tag": "next"}))
+        assert _text(reply) == {"tag": "next"}
+        assert [tag for event, tag in env.state.order if event != "end"] == ["next"]
+        for response in refused:
+            assert response.status_code == 503
+            assert response.headers["Retry-After"] == http_mod.TOKEN_STORE_RETRY_AFTER
+            assert response.headers["Cache-Control"] == "no-store"
+
+    _run(scenario, remote_errors=False)
 
 
 def test_write_calls_share_one_thread_and_do_not_overlap(env):
@@ -688,7 +725,8 @@ def cold_real(tmp_path, monkeypatch):
             created.append(self)
 
         def submit(self, fn, /, *args, **kwargs):
-            self.submits += 1
+            if args:  # 스레드를 시작하는 빈 작업은 세지 않는다.
+                self.submits += 1
             return super().submit(fn, *args, **kwargs)
 
     monkeypatch.setattr(http_mod, "ThreadPoolExecutor", Recording, raising=False)

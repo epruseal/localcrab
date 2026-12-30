@@ -80,6 +80,88 @@ def _write_pair(docs, vec, sid="s1"):
     docs.upsert_source(sid, "본문", {"pack_id": "p"})
 
 
+@pytest.mark.parametrize("stage", ["begin", "schema", "body", "commit", "rollback"])
+def test_shared_write_releases_both_locks_after_failure(tmp_path, monkeypatch, stage):
+    """쓰기 도중 예외가 나도 파일 잠금이 풀리고 같은 스레드에서 다시 쓸 수 있다."""
+    import fcntl
+
+    from opencrab.stores import _single_file
+    from opencrab.stores.sql_store import shared_write_unit
+
+    path = str(tmp_path / "single.db")
+    shared = SharedSqliteFile(path)
+    with contextlib.closing(SQLStore(f"sqlite:///{path}", shared=shared)) as sql:
+        conn = shared.connection()
+        error = KeyboardInterrupt()
+
+        def fail():
+            assert conn.in_transaction
+            raise error
+
+        class Connection:
+            def __getattr__(self, name):
+                return getattr(conn, name)
+
+            def execute(self, statement, *args):
+                result = conn.execute(statement, *args)
+                if stage in ("begin", "rollback") and statement == "BEGIN IMMEDIATE":
+                    fail()
+                return result
+
+            def rollback(self):
+                if stage == "rollback":
+                    raise sqlite3.OperationalError("rollback refused")
+                conn.rollback()
+
+            def commit(self):
+                if stage == "commit":
+                    fail()
+                conn.commit()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(shared, "connection", Connection)
+            if stage == "schema":
+                patch.setattr(_single_file, "_schema_version", lambda _: fail())
+            with pytest.raises(KeyboardInterrupt) as caught, shared_write_unit(sql) as tx:
+                tx.execute("CREATE TABLE lost (x)")
+                if stage == "body":
+                    fail()
+        assert caught.value is error
+        assert (shared.connection() is conn) == (stage != "rollback")
+        assert not shared.connection().in_transaction and not shared.in_unit_of_work
+        with (tmp_path / "write.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with shared_write_unit(sql) as tx:
+            tx.execute("CREATE TABLE saved (x)")
+        with contextlib.closing(sqlite3.connect(path, timeout=0)) as other:
+            assert other.execute("SELECT name FROM sqlite_master WHERE name IN ('lost','saved')").fetchall() == [
+                ("saved",)
+            ]
+            assert other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+
+
+def test_a_write_that_cannot_roll_back_closes_its_connection(tmp_path, monkeypatch):
+    """붙든 객체를 다른 곳이 쥐고 있어도 쓰기 잠금을 쥔 연결을 바로 닫는다(#1452)."""
+    connect = sqlite3.connect
+
+    class Refused(sqlite3.Connection):
+        def rollback(self):
+            raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, factory=Refused, **kw))
+    shared = SharedSqliteFile(str(tmp_path / "docs.db"))
+    conn = shared.connection()
+    holder = shared.local.holder
+    with pytest.raises(ValueError), shared.unit_of_work():
+        raise ValueError
+    assert holder.conn is conn and conn not in shared.all_conns
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+    with shared.unit_of_work() as fresh:
+        assert fresh is not conn
+    shared.close()
+
+
 def test_direct_sqlite_stores_reject_unmanaged_unified_database(tmp_path):
     path = tmp_path / "unified.db"
     with sqlite3.connect(path) as conn:

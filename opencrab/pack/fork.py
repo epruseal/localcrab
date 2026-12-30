@@ -777,8 +777,9 @@ class _ReadSnapshot:
         conn = sql.shared_file.connection()
         if conn.in_transaction:
             raise _reject("pack_fork cannot run inside an open transaction")
-        conn.execute("BEGIN")
+        self._end_read = graph.end_read
         try:
+            conn.execute("BEGIN")
             # A deferred BEGIN takes its snapshot at the first read.
             self.incarnated = conn.execute(
                 "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='pack_delete_operations'"
@@ -787,8 +788,7 @@ class _ReadSnapshot:
                 _after_snapshot_hook()
         except BaseException:
             # The caller gets no object to close, so the transaction ends here.
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
+            self._end_read(conn)
             raise
         self.conn = conn
 
@@ -864,8 +864,7 @@ class _ReadSnapshot:
         if conn is None:
             return True
         held = bool(conn.in_transaction)
-        if held:
-            conn.execute("ROLLBACK")
+        self._end_read(conn)
         return held
 
 

@@ -427,6 +427,21 @@ class _SqliteConnMixin:
             return  # The data exists only on this connection.
         self._drop_stuck_conn(conn)
 
+    def end_read(self, conn: Any) -> None:
+        """End a read transaction that the caller opened on the thread connection of this store.
+
+        The rows that it read stay valid when the first ROLLBACK fails, so an ordinary error does not
+        reach the caller. But a connection must not stay in the transaction: the next reads of the
+        thread would see the old state, and the WAL could not shrink (#1452).
+        """
+        try:
+            conn.rollback()
+        except BaseException as exc:
+            logger.warning("%s: end of a read failed: %s", type(self).__name__, type(exc).__name__)
+            self._abort_tx(conn)
+            if not isinstance(exc, Exception):
+                raise
+
     def _drop_stuck_conn(self, conn: Any) -> None:
         """Hook: forget a connection of this store that keeps its transaction open."""
         self._discard_conn(conn)

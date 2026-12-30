@@ -638,3 +638,26 @@ class TestWalCheckpoint:
         assert old_conn not in store._all_conns
         # no duplicate entries — a torn list from a lock mismatch could double-add
         assert len(store._all_conns) == len(set(id(c) for c in store._all_conns))
+
+
+def test_an_interrupt_at_the_end_of_a_read_reaches_the_caller(tmp_path):
+    """읽기 끝의 중단은 삼키지 않는다. 그래도 트랜잭션은 남기지 않는다(#1452)."""
+    store = _FakeStore(str(tmp_path / "a.db"))
+    conn = store._conn
+    left = [KeyboardInterrupt()]
+
+    class Interrupted:
+        def __getattr__(self, name):
+            return getattr(conn, name)
+
+        def rollback(self):
+            if left:
+                raise left.pop()
+            conn.rollback()
+
+    conn.execute("BEGIN")
+    with pytest.raises(KeyboardInterrupt):
+        store.end_read(Interrupted())
+    assert not conn.in_transaction
+    assert store._conn is conn
+    store.close()

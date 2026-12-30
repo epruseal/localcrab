@@ -389,6 +389,33 @@ class TestAssertWritable:
 
 
 class TestSetVisibility:
+    def test_reply_keeps_its_own_commit(self, tmp_path, monkeypatch):
+        """첫 커밋과 응답 사이에 다음 변경이 끝나도 첫 응답은 첫 값을 준다."""
+        from contextlib import closing, contextmanager
+
+        from opencrab.pack import ownership
+        from opencrab.stores.sql_store import SQLStore
+
+        with closing(SQLStore(f"sqlite:///{tmp_path}/packs.db")) as sql:
+            owner = create_user(sql, "Alice")
+            principal = Principal(user_id=owner, is_local=False, disabled=False)
+            create_pack(sql, owner, "grove")
+            write = ownership.pack_write
+
+            @contextmanager
+            def change_after_commit(engine):
+                with write(engine) as conn:
+                    yield conn
+                monkeypatch.setattr(ownership, "pack_write", write)
+                assert get_pack(sql, "grove")["visibility"] == "public-read"
+                second = set_visibility(sql, principal, "grove", "private")
+                assert second["visibility"] == "private"
+
+            monkeypatch.setattr(ownership, "pack_write", change_after_commit)
+            first = set_visibility(sql, principal, "grove", "public-read")
+            assert first["visibility"] == "public-read"
+            assert get_pack(sql, "grove")["visibility"] == "private"
+
     def test_owner_can_change_visibility(self, sql, alice):
         create_pack(sql, alice, "mine")
         principal = Principal(user_id=alice, is_local=False, disabled=False)

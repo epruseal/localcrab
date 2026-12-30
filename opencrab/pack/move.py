@@ -188,11 +188,11 @@ class MoveNodes:
             conn = self.shared.connection()
             if conn.in_transaction:
                 raise MoveConflictError("nested_snapshot")
-            conn.execute("BEGIN")
             try:
+                conn.execute("BEGIN")
                 yield conn
             finally:
-                conn.rollback()
+                self.graph.end_read(conn)
 
     def _packs(self, conn, source, target):
         if not source or not target or source == target:

@@ -61,6 +61,7 @@ _SELECT_COLS = (
     "pack_id, owner_id, visibility, title, description, forked_from, "
     "is_default, status, created_at, updated_at, ingested_at"
 )
+_SELECT_PACK = f"SELECT {_SELECT_COLS} FROM packs WHERE pack_id = :pid"  # noqa: S608
 
 
 def anchor_node_id(pack_id: str) -> str:
@@ -305,15 +306,14 @@ def get_pack(sql: Any, pack_id: str) -> dict[str, Any] | None:
     """
     from sqlalchemy import text
 
-    query = f"SELECT {_SELECT_COLS} FROM packs WHERE pack_id = :pid"  # noqa: S608
     shared = getattr(sql, "_shared", None)
     if shared is not None and shared.in_unit_of_work:
-        row = shared.connection().execute(query, {"pid": pack_id}).fetchone()
+        row = shared.connection().execute(_SELECT_PACK, {"pid": pack_id}).fetchone()
     else:
         uow = getattr(sql, "_pg_uow", None)
         cm = uow.connection() if uow is not None else sql._engine.connect()
         with cm as conn:
-            row = conn.execute(text(query), {"pid": pack_id}).fetchone()
+            row = conn.execute(text(_SELECT_PACK), {"pid": pack_id}).fetchone()
     return _row_to_dict(row) if row else None
 
 
@@ -1620,9 +1620,8 @@ def set_visibility(sql: Any, principal: Principal, pack_id: str, visibility: str
             ),
             {"vis": visibility, "pid": pack_id},
         )
-    pack = get_pack(sql, pack_id)
-    assert pack is not None  # just wrote it inside this same function
-    return pack
+        row = conn.execute(text(_SELECT_PACK), {"pid": pack_id}).one()
+        return _row_to_dict(row)
 
 
 def same_pack_source(docs: Any, source_id: str, pack_name: str) -> bool:

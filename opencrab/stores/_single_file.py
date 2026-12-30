@@ -1341,6 +1341,16 @@ class SharedSqliteFile:
         finally:
             self._uow.safe_log = prior
 
+    def _rollback(self, conn: sqlite3.Connection) -> None:
+        """되돌리지 못한 연결은 버린다. 남기면 이 스레드의 다음 쓰기가 모두 실패한다(#1452)."""
+        try:
+            conn.rollback()
+        except BaseException:
+            if conn.in_transaction:
+                self.local.conn = None
+                _ThreadConn.release(conn, self.conns_lock, self.all_conns)
+            raise
+
     @contextlib.contextmanager
     def _unit_of_work(self, *, outcome: dict | None = None) -> Iterator[sqlite3.Connection]:
         """한 논리 쓰기를 한 트랜잭션으로 묶는다.
@@ -1354,7 +1364,6 @@ class SharedSqliteFile:
             if depth == 0:
                 if conn.in_transaction:
                     raise RuntimeError("unit_of_work cannot start inside an open transaction")
-                conn.execute("BEGIN IMMEDIATE")
                 self._uow.rollback_only = False
                 self._uow.validated_packs = {}
                 self._uow.delete_operation = None
@@ -1367,6 +1376,7 @@ class SharedSqliteFile:
             self._uow.depth = depth + 1
             try:
                 if depth == 0:
+                    conn.execute("BEGIN IMMEDIATE")  # 잠금을 얻은 뒤에도 예외를 낼 수 있다(#1452).
                     self._uow.schema_version = _schema_version(conn)
                 _active_units.depth = getattr(_active_units, "depth", 0) + 1
                 try:
@@ -1384,7 +1394,7 @@ class SharedSqliteFile:
                 if depth == 0:
                     self._uow.after_commit = []
                     try:
-                        conn.rollback()
+                        self._rollback(conn)
                         if outcome is not None:
                             outcome["state"] = "rolled_back"
                     except BaseException as rollback_exc:
@@ -1409,7 +1419,7 @@ class SharedSqliteFile:
                     if outcome is not None:
                         outcome["rollback_only"] = True
                     try:
-                        conn.rollback()
+                        self._rollback(conn)
                     except BaseException as rollback_exc:
                         if outcome is not None:
                             outcome["rollback_error"] = rollback_exc
@@ -1426,7 +1436,7 @@ class SharedSqliteFile:
                     self._uow.after_commit = []
                     # commit이 실패하면 열린 트랜잭션이 연결에 남지 않게 되돌린다.
                     try:
-                        conn.rollback()
+                        self._rollback(conn)
                     except BaseException as rollback_exc:
                         if outcome is not None:
                             outcome["rollback_error"] = rollback_exc
