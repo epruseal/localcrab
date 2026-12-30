@@ -257,6 +257,12 @@ _PRODUCT_COLUMNS = re.compile(
 )
 
 
+def _product_declaration(conn: Any, table: str) -> str:
+    """The column declarations of ``table`` when the product made them, else an empty string."""
+    declared = ",".join(" ".join(column.split()) for column in _vec0_columns(conn, table))
+    return declared if _PRODUCT_COLUMNS.fullmatch(declared) else ""
+
+
 def _pack_rows_in_shadow(conn: Any, table: str) -> str | None:
     """``FROM ... WHERE`` that selects the rows of one pack from the shadow tables of a ``vec0`` table (#989).
 
@@ -271,8 +277,7 @@ def _pack_rows_in_shadow(conn: Any, table: str) -> str | None:
     A row without its chunk is damage. vec0 raises an error for it, so None sends the caller to
     the virtual table: a fork must stop there and not copy a part of the pack.
     """
-    declared = ",".join(" ".join(column.split()) for column in _vec0_columns(conn, table))
-    layout = _vec0_layout(conn, table) if _PRODUCT_COLUMNS.fullmatch(declared) else None
+    layout = _vec0_layout(conn, table) if _product_declaration(conn, table) else None
     if layout is None:
         return None
     name = table.replace('"', '""')
@@ -416,16 +421,15 @@ _SPACE_CODES = {space: code for code, space in enumerate(SPACES, 1)}
 # faster than the KNN of ``_VEC0_K_MAX`` rows that finds matches of a common space.
 _SPACE_IDS_MAX = 20_000
 
-# ``_knn_of_large_packs`` answers a query with few packs when more rows than ``_SPACE_IDS_MAX`` match,
-# and more than this many for each row of ``_refine_pool`` (#1473): the exact KNN then takes about
-# twice as long (docs/vector-backends.md). In a file without ``auto_vacuum`` the read of one row can
-# read its whole chunk (see ``_ann_refine_exact``).
-_KNN_ROWS_PER_READ = 200
+# ``_knn_of_large_packs`` answers a query with few packs when more than this many rows match for each
+# row of ``_refine_pool`` (#1473, #1482): the exact KNN then takes longer (docs/vector-backends.md).
+# In a file without ``auto_vacuum`` the read of one row can read its whole chunk (see ``_chunk_points``).
+_KNN_ROWS_PER_READ = 25
 _KNN_ROWS_PER_READ_OLD_FILE = 1024
 
-# Three standard deviations of the error of an int8 row times a unit query, in int8 steps (#1473).
-# The rounding of one value has a standard deviation of 1/sqrt(12).
-_INT8_ERROR = 0.87
+# Ten standard deviations of the error of an int8 row times a unit query, in int8 steps (#1473, #1482).
+# The rounding of one value has a standard deviation of 1/sqrt(12). This width is not a guarantee.
+_INT8_ERROR = 2.9
 
 _ANN_SERIALS = itertools.count(1)
 
@@ -774,7 +778,7 @@ class SqliteVecStore(_SqliteConnMixin):
                     # never-migrated DB must keep the original INSERT byte-for-byte.
                     self._has_bit_column = self._detect_bit_column(conn)
                     self._available = True
-            if self._ann == "binary" and not self._conn.execute("PRAGMA auto_vacuum").fetchone()[0]:
+            if self._ann == "binary" and not (self._conn.execute("PRAGMA auto_vacuum").fetchone() or (0,))[0]:
                 self._knn_rows_per_read = _KNN_ROWS_PER_READ_OLD_FILE
             if self._ann == "binary" and not self._has_bit_column:
                 logger.warning(
@@ -1328,10 +1332,7 @@ class SqliteVecStore(_SqliteConnMixin):
         """The rows ``ids`` that ``pack_ids`` own, with their cosine distance to ``vector`` (#1258).
 
         The keys are id/metadata/distance, and the distance is the one that ``query`` gives. A row
-        without a distance is not in the answer. It embeds nothing. The outer loop of the join gives
-        one id at a time, so each row is one read by its key, as in ``_ann_refine_exact``. A KNN with
-        an id condition (``_knn_distances``) reads every vector of the table. ``+`` keeps the pack
-        condition out of the plan of ``vec0``, so SQLite tests it before it reads the vector.
+        without a distance is not in the answer. It embeds nothing.
         ``version`` (an ``opencrab.versions.search.VersionScope``) makes the read check the record
         line in its own snapshot, as each leg does.
         """
@@ -1343,19 +1344,14 @@ class SqliteVecStore(_SqliteConnMixin):
         try:
             if snapshot_opened:
                 self._open_snapshot()
-            rows = conn.execute(
-                "SELECT v.node_id, v.metadata, vec_distance_cosine(v.embedding, ?)"
-                f" FROM json_each(?) AS wanted CROSS JOIN {self._table} AS v ON v.node_id = wanted.value"  # noqa: S608
-                " WHERE +v.pack_id IN (SELECT value FROM json_each(?))",
-                (self._serialize(vector), json.dumps(list(dict.fromkeys(ids))), json.dumps(list(pack_ids))),
-            ).fetchall()
+            rows = {row["node_id"]: row for row in self._point_rows(vector, list(dict.fromkeys(ids)), set(pack_ids))}
             if version is not None:
                 version.check_epoch(conn)
         finally:
             if snapshot_opened:
                 conn.rollback()
-        hits = [{"id": row[0], **_metadata_fields(row[1]), "distance": float(row[2])}
-                for row in rows if row[2] is not None]  # SQLite gives NULL for NaN.
+        hits = [{"id": row["node_id"], **_metadata_fields(row["metadata"]), "distance": float(row["distance"])}
+                for row in map(rows.get, dict.fromkeys(ids)) if row and row["distance"] is not None]  # NaN is NULL.
         _report_corrupt_hits(hits)
         return hits
 
@@ -1489,7 +1485,7 @@ class SqliteVecStore(_SqliteConnMixin):
         if pack_values:
             # Before any database read, as `_get_ann_cache` below.
             scope = by_space or (_SpaceFilter(getattr(predicate, "base", predicate), None) if scope_pack_only else None)
-            many = max(_SPACE_IDS_MAX, self._knn_rows_per_read * _refine_pool(n_results))
+            many = self._knn_rows_per_read * _refine_pool(n_results)
             found = (self._space_rows(pack_values, scope, many)
                      if allow_ann and scope and n_results < _VEC0_K_MAX else None)
             count = 0 if found is None else sum(map(len, found.by_pack.values()))
@@ -1497,7 +1493,7 @@ class SqliteVecStore(_SqliteConnMixin):
             rows = None
             if count > many:
                 rows = self._knn_of_large_packs(qvec, predicate, n_results, found, many, by_space is not None)
-            elif matching is not None and count <= _SPACE_IDS_MAX:
+            if rows is None and matching is not None and count <= _SPACE_IDS_MAX:
                 rows = self._knn_of_space(qvec, predicate, n_results, matching, each=True)
             if rows is not None:
                 return rows
@@ -1982,14 +1978,22 @@ class SqliteVecStore(_SqliteConnMixin):
                 rows = np.array(self._judged_rows(cache, rows, predicate))
             best, pool = self._ann_best_cosines(cache, rows, qvec), _refine_pool(n_results)
             order = np.argpartition(-best, pool)  # The row at ``pool`` is the best one that is not read.
-            hits = self._ann_refine_exact(qvec, [cache.ids[i] for i in rows[order[:pool]].tolist()])
+            pack_of = {cache.ids[i]: cache.pack_names[cache.packs[i]] for i in rows[order[:pool]].tolist()}
+            hits, packs = self._ann_refine_exact(qvec, list(pack_of)), list(found.by_pack)
+            # The exact KNNs give rows with the same distance in the order of the packs. When some rows of the
+            # packs do not match, ``_knn_matching`` can answer in place of them, in another order.
+            hits.sort(key=lambda hit: (hit["distance"], packs.index(pack_of[hit["id"]])))
             kept = self._post_filter(hits, predicate, n_results)
+            near = [(hit["distance"], pack_of[hit["id"]]) for hit in hits if kept and hit["distance"] <= kept[-1]["distance"]]
             if found.state is not None and found.state != self._data_version():
                 reason = "state_changed"
             elif len(kept) < n_results:
                 reason = "short"
             elif 1 - kept[-1]["distance"] < best[order[pool]]:
                 reason = "close"
+            elif (spaces or len(rows) < sum(map(len, found.by_pack.values()))) and any(
+                    a[0] == b[0] and a[1] != b[1] for a, b in itertools.pairwise(near)):
+                reason = "tie"
             else:
                 return hits
         except Exception as exc:
@@ -1999,18 +2003,18 @@ class SqliteVecStore(_SqliteConnMixin):
         return None
 
     def _ann_best_cosines(self, cache: _AnnCache, rows: Any, qvec: list[float]) -> Any:
-        """The highest cosine that each of ``rows`` can have by its int8 values (#1473). The scale of a
-        row has no effect on its cosine."""
+        """The cosine of each of ``rows`` by its int8 values, plus ``_INT8_ERROR`` (#1473). Its scale has no effect."""
         import numpy as np
 
         q = np.asarray(qvec, dtype=np.float32)
         q = q / (np.linalg.norm(q) or 1.0)
         best = np.empty(len(rows), dtype=np.float32)
-        for start in range(0, len(rows), _ANN_RERANK_ROWS):
-            sub = cache.q8[cache.slots[rows[start:start + _ANN_RERANK_ROWS]]].astype(np.float32)
+        step = 256  # The float rows of a step then stay in the CPU cache (#1482).
+        for start in range(0, len(rows), step):
+            sub = cache.q8[cache.slots[rows[start:start + step]]].astype(np.float32)
             norm = np.sqrt(np.einsum("ij,ij->i", sub, sub))
             norm[norm == 0] = np.inf
-            best[start:start + _ANN_RERANK_ROWS] = (sub @ q + _INT8_ERROR) / norm
+            best[start:start + step] = (sub @ q + _INT8_ERROR) / norm
             del sub  # else it lives until the next step has made its own rows
         return best
 
@@ -2780,8 +2784,8 @@ class SqliteVecStore(_SqliteConnMixin):
              ``query()`` would drop do not take candidate places.
         2. rerank : int8-dequantized cosine over the candidates (RAM),
            keep the top R = max(3n, n+20).
-        3. refine : EXACT float cosine + document/metadata for those R rows via
-           vec0 point queries (see ``_ann_refine_exact`` for the cost). Returned
+        3. refine : EXACT float cosine + document/metadata for those R rows
+           (``_ann_refine_exact``, see ``_chunk_points`` for the cost). Returned
            distances are exact — same contract as :meth:`_knn`.
 
         Returns None when the cache failed or changed while the query waited, when
@@ -3040,33 +3044,64 @@ class SqliteVecStore(_SqliteConnMixin):
         )
         return [cache.ids[i] for i in cand[top_local]]
 
+    def _point_rows(self, vector: list[float], ids: list[str], packs: set[str] | None = None) -> list[Any]:
+        """The rows ``ids`` that exist, with their exact distance to ``vector`` (#1482). vec0 prepares its
+        statements again for each row, so it answers only when ``_chunk_points`` does not. ``packs`` leaves
+        out other packs before their vectors are read, and gives no document."""
+        conn, table, q, wanted = self._conn, self._table, self._serialize(vector), json.dumps(ids)
+        try:
+            with contextlib.nullcontext() if conn.in_transaction else self._own_tx(conn):
+                if (points := self._chunk_points(q, wanted, packs)) is not None:
+                    return points
+        except Exception as exc:
+            logger.info("the chunks were not read, vec0 answers: code=chunk_points_unused reason=%s", type(exc).__name__)
+        if packs is None:
+            sql = f"SELECT node_id, document, metadata, vec_distance_cosine(embedding, ?) AS distance FROM {table} WHERE node_id = ?"  # noqa: S608
+            return [row for node_id in ids if (row := conn.execute(sql, (q, node_id)).fetchone()) is not None]
+        # The outer loop gives one id at a time, so each row is one read by its key. ``+`` keeps the pack
+        # condition out of the plan of ``vec0``, so SQLite tests it before it reads the vector.
+        return conn.execute(
+            "SELECT v.node_id, v.metadata, vec_distance_cosine(v.embedding, ?) AS distance"
+            f" FROM json_each(?) AS wanted CROSS JOIN {table} AS v ON v.node_id = wanted.value"  # noqa: S608
+            " WHERE +v.pack_id IN (SELECT value FROM json_each(?))", (q, wanted, json.dumps(list(packs)))).fetchall()
+
+    def _chunk_points(self, q: bytes, wanted: str, packs: set[str] | None) -> list[dict[str, Any]] | None:
+        """``_point_rows`` from the shadow tables, in the order in which a KNN gives rows with the same
+        distance, or None for a table that the product did not declare. It opens each vector chunk once:
+        without ``auto_vacuum`` a read follows the pages of the chunk from the first one (#1231,
+        docs/migrations.md section 28). The caller holds a snapshot: a slot can get another row."""
+        conn, table, size, points = self._conn, self._table, self._dim * 4, []
+        hidden = conn.execute("SELECT 1 FROM temp.sqlite_master WHERE name = ? COLLATE NOCASE", (table,)).fetchone()
+        if hidden or f" float[{self._dim}] " not in _product_declaration(conn, table):
+            return None
+        rows = conn.execute(
+            "SELECT r.id AS node_id, r.chunk_id, r.chunk_offset, c.partition00 AS pack, a.value01 AS metadata,"  # noqa: S608
+            f" {'a.value00' if packs is None else 'NULL'} AS document, c.chunk_id + a.rowid AS complete"
+            f" FROM json_each(?) AS wanted CROSS JOIN main.{table}_rowids r ON r.id = wanted.value"
+            f" LEFT JOIN main.{table}_chunks c ON c.chunk_id = r.chunk_id"
+            f" LEFT JOIN main.{table}_auxiliary a ON a.rowid = r.rowid ORDER BY r.chunk_id, r.chunk_offset DESC", (wanted,),
+        ).fetchall()
+        if any(row["complete"] is None for row in rows):
+            raise sqlite3.DatabaseError("a vector row without its chunk or its metadata")
+        rows = [row for row in rows if packs is None or row["pack"] in packs]
+        for chunk, slots in itertools.groupby(rows, key=lambda row: row["chunk_id"]):
+            with conn.blobopen(f"{table}_vector_chunks00", "vectors", chunk, readonly=True) as blob:
+                for row in slots:
+                    blob.seek(row["chunk_offset"] * size)
+                    distance = conn.execute("SELECT vec_distance_cosine(?, ?)", (blob.read(size), q)).fetchone()[0]
+                    points.append(dict(row, distance=distance))
+        return points
+
     def _ann_refine_exact(
         self, qvec: list[float], refine_ids: list[str]
     ) -> list[dict[str, Any]]:
         """Stage 3 (refine): EXACT float cosine + document/metadata for the
-        refinement pool via vec0 point queries. Returned distances are exact —
-        same contract as :meth:`_knn`.
-
-        A query reads one vector out of a chunk of 1024. In an older file it reads
-        every page of the chunk before the vector too, up to 4MB at 1024 dimensions.
-        A file with ``auto_vacuum=INCREMENTAL`` (a new file, #1231) skips these pages
-        where the pages of the chunk are in sequence. A chunk in scattered free pages
-        costs the same as before. docs/migrations.md section 28 changes an older
-        file. The answers are the same."""
-        qser = self._serialize(qvec)
+        refinement pool. Returned distances are exact — same contract as :meth:`_knn`."""
         scored: list[dict[str, Any]] = []
-        for nid in refine_ids:
-            row = self._conn.execute(
-                f"SELECT node_id, document, metadata,"
-                f" vec_distance_cosine(embedding, ?) AS distance"
-                f" FROM {self._table} WHERE node_id = ?",
-                (qser, nid),
-            ).fetchone()
-            if row is None:  # deleted concurrently
-                continue
+        for row in self._point_rows(qvec, refine_ids):
             if row["distance"] is None:
                 try:
-                    null_distance = self._knn_distances(qvec, [nid])[nid] is None
+                    null_distance = None in self._knn_distances(qvec, [row["node_id"]]).values()
                 except Exception:
                     null_distance = False
                 if null_distance:

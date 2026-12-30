@@ -316,6 +316,22 @@ def _load_mixed(store):
     )
 
 
+def _candidate_statements(monkeypatch, vec):
+    """후보를 고르는 문장만 모은다. 그 뒤의 정밀 재계산도 보조 표를 읽는다(#1482)."""
+    statements = []
+    original = vec._scoped_candidates
+
+    def traced(*args, **kwargs):
+        vec._conn.set_trace_callback(statements.append)
+        try:
+            return original(*args, **kwargs)
+        finally:
+            vec._conn.set_trace_callback(None)
+
+    monkeypatch.setattr(vec, "_scoped_candidates", traced)
+    return statements
+
+
 @pytest.mark.parametrize("mode", MODES)
 def test_pack_only_scope_reads_no_metadata(opened, monkeypatch, mode):
     """팩만 거르는 범위 질의는 후보 단계에서 메타데이터를 읽지 않는다. 다른 조건이 있으면 읽는다."""
@@ -323,28 +339,19 @@ def test_pack_only_scope_reads_no_metadata(opened, monkeypatch, mode):
     _path, _shared, vec = opened(mode)
     _load_mixed(vec)
     assert vec.query("synthetic document 3 topic 3")  # builds the cache
-    conn = vec._conn
-    statements: list[str] = []
-    conn.set_trace_callback(statements.append)
-    try:
-        hits = vec.query("synthetic document 3 topic 3", n_results=N, where={"pack_id": {"$in": ["A", "B"]}})
-        pack_only = list(statements)
-        statements.clear()
-        residual = vec.query(
-            "synthetic document 3 topic 3", n_results=N,
-            where=_build_where(spaces=["s1"], pack_ids=["A", "B"]),
-        )
-    finally:
-        conn.set_trace_callback(None)
-    # Statements that vec0 runs inside its own virtual-table calls (the refine point reads)
-    # reach the trace with a leading "--"; only the store's own statements count here.
-    def own(trace):
-        return [s for s in trace if not s.lstrip().startswith("--")]
+    statements = _candidate_statements(monkeypatch, vec)
+    hits = vec.query("synthetic document 3 topic 3", n_results=N, where={"pack_id": {"$in": ["A", "B"]}})
+    pack_only = list(statements)
+    statements.clear()
+    residual = vec.query(
+        "synthetic document 3 topic 3", n_results=N,
+        where=_build_where(spaces=["s1"], pack_ids=["A", "B"]),
+    )
 
     assert hits and {h["metadata"]["pack_id"] for h in hits} == {"A", "B"}
-    assert not [s for s in own(pack_only) if "_auxiliary" in s or "json_each" in s], pack_only
+    assert not [s for s in pack_only if "_auxiliary" in s or "json_each" in s], pack_only
     assert residual and {h["metadata"]["space"] for h in residual} == {"s1"}
-    assert [s for s in own(statements) if "_auxiliary" in s]
+    assert [s for s in statements if "_auxiliary" in s]
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -780,13 +787,8 @@ def test_metadata_statement_reads_at_most_the_block_cap(opened, monkeypatch, mod
     assert vec.query("Q")  # builds the cache
     refined = _refined(monkeypatch, vec)
     where = _build_where(spaces=["far"], pack_ids=["N0", "N1", "N2", "F0", "F1"])
-    conn = vec._conn
-    statements: list[str] = []
-    conn.set_trace_callback(statements.append)
-    try:
-        hits = vec.query("Q", n_results=5, where=where)
-    finally:
-        conn.set_trace_callback(None)
+    statements = _candidate_statements(monkeypatch, vec)
+    hits = vec.query("Q", n_results=5, where=where)
     reads = [
         len(json.loads(match.group(1)))
         for s in statements
