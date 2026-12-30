@@ -61,7 +61,7 @@ def _fingerprint(axis, row):
     return _digest([*(row[k] for k in fields), props])
 
 
-def _plan(db, manifest, dst, principal, notes, errors, blocked, graph_store):
+def _plan(db, manifest, dst, principal, notes, errors, graph_store):
     from opencrab.common.json_walk import has_nul
 
     src = manifest["pack_id"]
@@ -70,6 +70,7 @@ def _plan(db, manifest, dst, principal, notes, errors, blocked, graph_store):
     nul_rows = int(refuses_nul and has_nul((manifest["transfer"]["title"], manifest["description"])))
     ids, nodes = Mapping(db), Mapping(db, "node")
     changed = Mapping(db, "new!=old")
+    anchor, named = ownership.anchor_node_id(dst), False
     stamp = dict(pack_id=dst, principal=principal, origin="server")
     sums = Counter()
     for rid, axis, old, raw in db.execute("SELECT rowid,axis,old,data FROM items"):
@@ -107,6 +108,7 @@ def _plan(db, manifest, dst, principal, notes, errors, blocked, graph_store):
         else:
             row["complete"] = bool(row["complete"])
             props["user_id"] = principal.user_id
+        named = named or any(props.get(key) == anchor for key in remap.REFERENCE_KEYS)
         notes["leftover_ids"] += remap.leftover_ids(props, changed, old).total()
         if refuses_nul and has_nul((props, kind, row.get("text") if axis == "sources" else None)):
             nul_rows += 1
@@ -139,9 +141,7 @@ def _plan(db, manifest, dst, principal, notes, errors, blocked, graph_store):
         row[name] = props
         data = json.dumps(row, ensure_ascii=False)
         db.execute("UPDATE items SET data=? WHERE rowid=?", (data, rid))
-    if nul_rows:
-        blocked["unsupported_nul"] = nul_rows
-    return sums
+    return sums, named, nul_rows
 
 
 def _absent(graph, docs, vec, table):
@@ -237,26 +237,35 @@ def _preflight(cfg, db, m, pack, table, new_ids):
         absent = _absent(graph, docs, vec, table)
         if taken or _taken(cfg.local_data_dir, pack, graph, docs, vec, table, absent):
             blocked["pack_taken"] = 1
-        cursor = db.execute("SELECT new FROM ids")  # Also the new anchor that the archive lacks.
+        # Only the anchor follows the pack name. A property can name an anchor that the archive lacks.
+        anchor = ownership.anchor_node_id(pack)
+        held = _slots(graph, docs, vec, table, [anchor], absent=absent)
+        cursor = db.execute("SELECT new FROM ids WHERE (node OR source) AND new!=?", (anchor,))
         while batch := cursor.fetchmany(256):
             conflicts.update(_slots(graph, docs, vec, table, [r[0] for r in batch],
                                     absent=absent))
-    if conflicts.total():
-        blocked["id_conflict"] = dict(conflicts)
     from opencrab.stores.local_graph_store import LocalGraphStore
     from opencrab.stores.pg_graph_store import PGGraphStore
 
     graph_store = PGGraphStore if cfg.storage_mode == "pg" else LocalGraphStore
-    sums = _plan(db, m, pack, principal, notes, errors, blocked, graph_store)
+    sums, named, nul_rows = _plan(db, m, pack, principal, notes, errors, graph_store)
+    owned = db.execute("SELECT 1 FROM ids WHERE new=? AND (node OR source)", (anchor,)).fetchone()
+    hints = ["--pack-id"] if blocked else []
+    if conflicts.total():
+        hints.append("--new-ids")
+    if (owned or named) and held.total():
+        hints.append("--pack-id")
+        conflicts.update(held)
+    if conflicts.total():
+        blocked["id_conflict"] = dict(conflicts)
+    if nul_rows:
+        blocked["unsupported_nul"] = nul_rows
     if errors:
         blocked["grammar_mismatch"] = [dict(type=k, reason=reason, count=n)
                                        for (k, *reason), n in errors.items()]
     if blocked:
-        # With new ids, only the anchor can conflict. It follows the pack name.
-        hints = {"pack_taken": "--pack-id", "id_conflict": "--pack-id" if new_ids else "--new-ids"}
-        result.update(status="refused", error=next(iter(blocked)),
-                      detail=" ".join(dict.fromkeys(v for k, v in hints.items() if k in blocked)))
-    return result, principal, sums
+        result.update(status="refused", error=next(iter(blocked)), detail=" ".join(dict.fromkeys(hints)))
+    return result, principal, sums, anchor if named and not owned else None
 
 
 def _nodes(db, table, space, pack, guards):
@@ -382,7 +391,7 @@ def _change(sql, pack, user, tag, inc, status):
     return ok
 
 
-def _apply(cfg, db, m, pack, table, result, principal, sums, st, event):
+def _apply(cfg, db, m, pack, table, result, principal, sums, anchor, st, event):
     sql, uid = st.sql, principal.user_id
     shared = getattr(sql, "shared_file", None)
     inc = secrets.token_hex(16) if shared else None
@@ -431,6 +440,8 @@ def _apply(cfg, db, m, pack, table, result, principal, sums, st, event):
         except Exception as exc:
             raise AdminError("verification_failed", export.error_detail(exc)) from None
         with write_lock(cfg.local_data_dir):
+            if anchor:
+                _check_slots(st, table, [anchor], pack)
             check(get_local_user(sql) == principal and _change(sql, pack, uid, tag, inc, "ready"),
                   "reservation_lost")
         result["status"] = "ready"
@@ -467,7 +478,10 @@ def _recheck(st, axis, rows, table, pack):
                                     r["to_type"], r["to_id"]) is None, "reservation_lost")
         return
     paired = {r["id"] for r, pair in rows if axis == "nodes" and pair}
-    keys = [r["id"] for r, _ in rows]
+    _check_slots(st, table, [r["id"] for r, _ in rows], pack, paired)
+
+
+def _check_slots(st, table, keys, pack, paired=()):
     with (nullcontext(None) if st.sql._is_sqlite else st.sql._engine.connect()) as conn:
         graph, docs, vec = ((st.graph._conn, st.doc._conn, st.vector._conn) if conn is None
                             else (conn, conn, conn))
@@ -510,11 +524,11 @@ def _import(cfg, path, pack, new_ids, apply, event):
     with staged(cfg, path, pack, new_ids) as (db, m, dst):
         check(not pg or len(m["transfer"]["title"] or "") <= TITLE_LIMIT, "title_too_long")
         event("staged", sum(m["counts"][k] for k in ("nodes", "edges", "chunks")))
-        result, principal, sums = _preflight(cfg, db, m, dst, table, new_ids)
+        result, principal, sums, anchor = _preflight(cfg, db, m, dst, table, new_ids)
         event("checked", result["embed"])
         if not apply or result["blockers"]:
             return result
         with principal_scope(principal), closing(_make_stores(
-            cfg, graph=True, doc=True, vector=True, sql=True, json_errors=True
+            cfg, graph=True, doc=True, vector=True, sql=True, json_errors=True, embeds=bool(result["embed"])
         )) as stores:
-            return _apply(cfg, db, m, dst, table, result, principal, sums, stores, event)
+            return _apply(cfg, db, m, dst, table, result, principal, sums, anchor, stores, event)

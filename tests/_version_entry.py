@@ -115,7 +115,7 @@ def _cli(env: Any, batch: Any) -> dict[str, Any]:
     path = env.next_input_path("batch.json")
     path.write_text(json.dumps(batch, ensure_ascii=False), encoding="utf-8")
     stores = SimpleNamespace(graph=env.graph, vector=env.vec, doc=env.docs, sql=env.sql)
-    with mock.patch.object(cli, "_versions_write_stores", lambda: stores), \
+    with mock.patch.object(cli, "_versions_write_stores", lambda *, embeds: stores), \
             mock.patch("opencrab.auth.require_local_principal", lambda: env.principal):
         got = CliRunner().invoke(cli.main, ["versions", "record", "--input", str(path)])
     if got.exception is not None and not isinstance(got.exception, SystemExit):

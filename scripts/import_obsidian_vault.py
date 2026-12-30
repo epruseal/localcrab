@@ -45,6 +45,7 @@ from opencrab.stores.factory import (
     make_graph_store,
     make_sql_store,
     make_vector_store,
+    refuse_unready_local_model,
 )
 from opencrab.versions.owned import version_owned_now
 
@@ -1026,6 +1027,7 @@ def import_vault(
     # as opencrab.cli's write paths) rather than assume one is already bound.
     # The user is the one of the folder that takes the notes (#973).
     principal = require_local_principal(settings)
+    refuse_unready_local_model(settings)
     with hold_single_file(settings), principal_scope(principal):
         return _import_vault_unlocked(
             vault_root, local_data_dir, notes, pack_id=pack_id, lock=lambda: write_lock(str(local_data_dir)),

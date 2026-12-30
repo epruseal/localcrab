@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import signal
+import sqlite3
+import sys
 import tempfile
 import zipfile
 from contextlib import closing, contextmanager
@@ -51,6 +53,7 @@ def _target(root, monkeypatch, layout="five"):
     with store(root, monkeypatch, layout) as e:
         cfg = e.cfg
         cfg.is_local = layout != "pg"
+        cfg.openai_api_bases = ["remote"]
         cfg.vector_collection = cfg.embed_collection = e.vec._table
         cfg.vector_db_file = "vectors.db"
         cfg.vector_ann, cfg.vector_ann_coarse_k = "", 0
@@ -681,7 +684,7 @@ def test_batches(tmp_path, monkeypatch):
             apply=True,
             progress=lambda axis, n: progress.append((axis, n)),
         )
-        assert r["status"] == "ready" and sizes == [256, 5]  # ZIP에 없는 앵커도 본다.
+        assert r["status"] == "ready" and sizes == [1, 256, 4]  # 처음은 앵커다.
         assert progress[:9] == [("sources", min(n * 32, 257)) for n in range(1, 10)]
         again = tmp_path / "again.zip"
         export.export_pack(e.cfg, "copy", again)
@@ -918,6 +921,49 @@ def _empty_sqlite(root, monkeypatch, layout):
 
 
 @pytest.mark.parametrize("layout", SQLITE)
+def test_first_import_dimension(tmp_path, monkeypatch, layout):
+    """차원이 다르면 표와 예약을 만들지 않는다. 설정을 고치면 같은 ZIP을 넣을 수 있다."""
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path / "first", monkeypatch) as e:
+        parts = _parts(e, path)
+    root = tmp_path / "second"
+    cfg = _empty_sqlite(root, monkeypatch, layout)
+    cfg.openai_api_base = ""
+    cfg.embed_dim = 3
+    model = tmp_path / "toy.gguf"
+    model.touch()
+    cfg.local_gguf_path = str(model)
+    metadata = {"general.architecture": "bert", "bert.embedding_length": "4"}
+    llama = SimpleNamespace(metadata=metadata, close=lambda: None)
+    monkeypatch.setitem(sys.modules, "llama_cpp", SimpleNamespace(Llama=lambda **kw: llama))
+    assert importer.import_pack(cfg, path)["status"] == "checked"
+    with pytest.raises(factory.LocalModelNotReadyError, match="EMBED_DIM"):
+        importer.import_pack(cfg, path, apply=True)
+    monkeypatch.setattr("opencrab.config.get_settings", lambda: cfg)
+    args = ["packs", "import", str(path), "--apply"]
+    refused = CliRunner().invoke(cli.main, args)
+    assert refused.exit_code == 1 and json.loads(refused.stdout)["detail"] == "LocalModelNotReadyError"
+    with closing(sqlite3.connect(cfg.single_sqlite_file or root / "opencrab.db")) as db:
+        assert not db.execute("SELECT 1 FROM packs WHERE pack_id=?", (PACK,)).fetchone()
+        if layout == "single":
+            assert db.execute("SELECT name FROM sqlite_master WHERE name IN (?,?)",
+                              ("vector_table_pending", cfg.vector_collection)).fetchall() == [("vector_table_pending",)]
+        else:
+            assert not (root / cfg.vector_db_file).exists()
+    cfg.embed_dim = 4
+    retried = CliRunner().invoke(cli.main, args)
+    assert retried.exit_code == 0 and json.loads(retried.stdout)["status"] == "ready"
+    model.unlink()
+    cfg.openai_embed_model = "toy"
+    _zip(path, parts | {name: b"" for name in FILES.values()})
+    empty = importer.import_pack(cfg, path, "empty", apply=True)
+    assert (empty["status"], empty["embed"]) == ("ready", 0)
+    cfg.openai_api_base = "remote"
+    _zip(path, parts)
+    assert importer.import_pack(cfg, path, "copy", new_ids=True, apply=True)["status"] == "ready"
+
+
+@pytest.mark.parametrize("layout", SQLITE)
 def test_new_installation(tmp_path, monkeypatch, layout):
     """init만 한 폴더에 처음 불러온다. 내용이 있는데 벡터 표가 없으면 거부한다."""
     from opencrab.stores._data_folder import MissingStoreFileError
@@ -1041,7 +1087,8 @@ def _empty_pg(root, monkeypatch):
     url = scoped_url(schema)
     cfg = SimpleNamespace(storage_mode="pg", single_sqlite_file="", is_local=False, postgres_url=url,
                           local_data_dir=str(root), vector_backend_resolved="pgvector", embed_collection="v_" + schema,
-                          embed_dim=4, openai_embed_model="toy", pg_ef_search=40, write_lock_timeout=5.0)
+                          embed_dim=4, openai_embed_model="toy", openai_api_bases=["remote"],
+                          pg_ef_search=40, write_lock_timeout=5.0)
     admin = admin_engine()
     engine = create_engine(normalize_pg_url(url), connect_args=pg_connect_args(url))
     with admin.begin() as conn:
@@ -1263,8 +1310,144 @@ def test_absent_anchor_same_name(tmp_path, monkeypatch, fresh):
         assert (text["id"], text["properties"]["source_id"]) == (ANCHOR + "#text" + tail, ANCHOR + tail)
 
 
+def test_reimport_own_anchor(tmp_path, monkeypatch):
+    """지운 팩을 같은 이름으로 넣을 때 방금 쓴 자기 앵커는 충돌하지 않는다."""
+    path, backups = tmp_path / "pack.zip", tmp_path / "backups"
+    backups.mkdir()
+    with _target(tmp_path, monkeypatch, "single") as e:
+        _seed(e, path)
+        plan = delete_plan.plan(e.cfg, e.principal, GARDEN)
+        assert delete_plan.apply(e.cfg, _opened(e), plan, plan_sha256=plan.sha256, backup_to=str(backups))["ok"]
+        assert importer.import_pack(e.cfg, path, apply=True)["status"] == "ready"
+        assert e.graph.get_node("Dataset", ANCHOR)["pack_id"] == GARDEN
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("rename", [False, True])
+def test_anchor_owner(tmp_path, monkeypatch, layout, rename):
+    """대조 뒤에 다른 팩이 원문의 앵커 자리를 쓰면 잠금 안에서 확인하고 미완료로 남긴다."""
+    path = tmp_path / "pack.zip"
+    with _target(tmp_path, monkeypatch, layout) as e:
+        parts = _parts(e, path)
+        source = _rows(path)["sources"][0]
+        manifest = json.loads(parts[MANIFEST])
+        manifest["pack_id"] = GARDEN
+        source["metadata"].update(pack_id=GARDEN, document_id=ANCHOR)
+        _zip(path, {MANIFEST: json.dumps(manifest), FILES["nodes"]: b"", FILES["edges"]: b"",
+                    FILES["sources"]: _lines([source])})
+        dst = "pond" if rename else GARDEN
+        key = ownership.anchor_node_id(dst)
+        verify, slots = importer._verify, importer._slots
+        checks = []
+
+        def inspect(graph, docs, vec, table, keys, *args, **kw):
+            if key in keys:
+                checks.append(held_write_lock_dir() is not None)
+            return slots(graph, docs, vec, table, keys, *args, **kw)
+
+        def occupy(*args):
+            verify(*args)
+            assert held_write_lock_dir() is None
+            assert e.node(key)["stores"]["graph"] == "ok"
+
+        monkeypatch.setattr(importer, "_verify", occupy)
+        monkeypatch.setattr(importer, "_slots", inspect)
+        result = importer.import_pack(e.cfg, path, dst, new_ids=True, apply=True)
+        assert (result["status"], result.get("error")) == ("partial", "reservation_lost")
+        assert checks == [False, True]
+        assert ownership.get_pack(e.sql, dst)["status"] == "partial"
+        assert dst not in read_scope(e.sql, e.principal)
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("fresh", [False, True])
+def test_same_anchor_conflict(tmp_path, monkeypatch, layout, fresh):
+    """같은 이름도 최상위 참조가 있으면 남의 앵커를 거부한다. 중첩 값만 있으면 넣는다."""
+    path = tmp_path / "pack.zip"
+    with monkeypatch.context() as m, _target(tmp_path / "first", m) as e:
+        ownership.create_pack(e.sql, e.user_id, GARDEN)
+        with principal_scope(e.principal):
+            props = {"title": "leaf", "document_id": ANCHOR, "extra": [ANCHOR]}
+            e.builder.add_node("resource", "Document", "leaf", props, pack_id=GARDEN)
+        export.export_pack(e.cfg, GARDEN, path)
+    with _target(tmp_path / "second", monkeypatch, layout) as e:
+        assert e.node(ANCHOR)["stores"]["graph"] == "ok"
+        for apply in (False, True):
+            result = importer.import_pack(e.cfg, path, new_ids=fresh, apply=apply)
+            assert (result.get("error"), result.get("detail")) == ("id_conflict", "--pack-id"), result
+            assert result["blockers"]["id_conflict"]["nodes"] == 1
+            assert ownership.get_pack(e.sql, GARDEN) is None
+        with zipfile.ZipFile(path) as z:
+            parts = {name: z.read(name) for name in (MANIFEST, *FILES.values())}
+        rows = _rows(path)["nodes"]
+        del rows[0]["properties"]["document_id"]
+        _zip(path, parts | {FILES["nodes"]: _lines(rows)})
+        renamed = importer.import_pack(e.cfg, path, "pond", new_ids=fresh)
+        assert renamed["status"] == "checked" and renamed["notes"]["leftover_ids"] == 1
+        result = importer.import_pack(e.cfg, path, new_ids=fresh, apply=True)
+        assert (result["status"], result["embed"]) == ("ready", 1)
+
+
+def test_derived_text_with_taken_anchor(tmp_path, monkeypatch):
+    """파생 본문의 출처가 새 id를 따르면 남이 앵커 자리를 써도 넣는다. 그대로면 남의 노드를 가리키므로 거절한다."""
+    path, again = tmp_path / "pack.zip", tmp_path / "again.zip"
+    with monkeypatch.context() as m, _target(tmp_path / "first", m) as e:
+        ownership.create_pack(e.sql, e.user_id, GARDEN)
+        with principal_scope(e.principal):
+            e.builder.add_node("evidence", "TextUnit", ANCHOR + "#text", {"text": "violet", "source_id": ANCHOR},
+                               pack_id=GARDEN)
+        export.export_pack(e.cfg, GARDEN, path)
+    with _target(tmp_path / "second", monkeypatch) as e:
+        assert e.node(ANCHOR)["stores"]["graph"] == "ok"
+        assert importer.import_pack(e.cfg, path)["error"] == "id_conflict"
+        result = importer.import_pack(e.cfg, path, new_ids=True, apply=True)
+        assert result["status"] == "ready", result
+        export.export_pack(e.cfg, GARDEN, again)
+        text, = _rows(again)["nodes"]
+        assert text["properties"]["source_id"] == text["id"].replace("#text", "") != ANCHOR
+
+
+def test_conflict_hints(tmp_path, monkeypatch):
+    """앵커가 충돌하면 새 이름을, 다른 id가 충돌하면 새 id를 권한다. 권한 것을 함께 주면 된다."""
+    path = tmp_path / "pack.zip"
+    with monkeypatch.context() as m, _target(tmp_path / "first", m) as e:
+        ownership.create_pack(e.sql, e.user_id, GARDEN)
+        with principal_scope(e.principal):
+            for kind, key, props in (("Dataset", ANCHOR, {"name": "flower"}),
+                                     ("Document", "leaf", {"title": "leaf", "document_id": ANCHOR})):
+                e.builder.add_node("resource", kind, key, props, pack_id=GARDEN)
+        export.export_pack(e.cfg, GARDEN, path)
+    rows = _rows(path)["nodes"]
+    with zipfile.ZipFile(path) as z:
+        parts = {name: z.read(name) for name in (MANIFEST, *FILES.values())}
+    with _target(tmp_path / "second", monkeypatch) as e:
+        e.node(ANCHOR)
+        assert importer.import_pack(e.cfg, path)["detail"] == "--pack-id"  # ZIP에 앵커가 있다.
+        e.node("leaf")
+        for kept in (rows, [row for row in rows if row["id"] == "leaf"]):
+            _zip(path, parts | {FILES["nodes"]: _lines(kept)})
+            result = importer.import_pack(e.cfg, path)
+            assert (result["error"], result["detail"]) == ("id_conflict", "--new-ids --pack-id"), result
+            assert result["blockers"]["id_conflict"] == {"nodes": 2, "documents": 2, "sources": 0, "vectors": 2}
+            assert importer.import_pack(e.cfg, path, "pond", new_ids=True)["status"] == "checked"
+
+
+def test_new_name_with_own_anchor_id(tmp_path, monkeypatch):
+    """참조가 없어도 ZIP의 다른 노드가 새 앵커의 id를 쓰면 거절한다. 넣으면 그 팩을 복제할 수 없다."""
+    path = tmp_path / "pack.zip"
+    with monkeypatch.context() as m, _target(tmp_path / "first", m) as e:
+        ownership.create_pack(e.sql, e.user_id, GARDEN)
+        with principal_scope(e.principal):
+            e.builder.add_node("resource", "Document", "dataset:pond", {"title": "leaf"}, pack_id=GARDEN)
+        export.export_pack(e.cfg, GARDEN, path)
+    with _target(tmp_path / "second", monkeypatch) as e:
+        with pytest.raises(AdminError, match="duplicate_id"):
+            importer.import_pack(e.cfg, path, "pond")
+        assert importer.import_pack(e.cfg, path, "pond", new_ids=True)["status"] == "checked"
+
+
 def test_taken_anchor(tmp_path, monkeypatch):
-    """다른 팩이나 ZIP의 다른 행이 새 앵커의 id를 쓰면 거절한다. 이름을 바꾸지 않으면 앵커를 보지 않는다."""
+    """이름을 바꿔도 참조가 있을 때만 없는 앵커의 자리를 검사한다."""
     path = tmp_path / "pack.zip"
     with _target(tmp_path, monkeypatch) as e:
         parts = _parts(e, path)
@@ -1272,8 +1455,11 @@ def test_taken_anchor(tmp_path, monkeypatch):
         assert "dataset:" + PACK not in {row["id"] for row in rows["nodes"]}
         e.node("dataset:taken")
         e.node("dataset:free")
+        assert importer.import_pack(e.cfg, path, "taken", new_ids=True)["status"] == "checked"
+        rows["edges"][0]["properties"]["node_id"] = ownership.anchor_node_id(PACK)
+        _zip(path, parts | {FILES["edges"]: _lines(rows["edges"])})
         result = importer.import_pack(e.cfg, path, "taken", new_ids=True)
-        assert (result["error"], result["detail"]) == ("id_conflict", "--pack-id")
+        assert (result.get("error"), result.get("detail")) == ("id_conflict", "--pack-id"), result
         assert result["blockers"]["id_conflict"]["nodes"] == 1
         # 없는 앵커의 길이는 이름을 막지 않는다.
         longest = "봄" * ownership.PACK_ID_COLUMN_LIMIT
@@ -1288,6 +1474,7 @@ def test_taken_anchor(tmp_path, monkeypatch):
             row["metadata"]["pack_id"] = "free"
         _zip(path, {FILES[axis]: _lines(items) for axis, items in rows.items()} | {MANIFEST: json.dumps(m)})
         assert importer.import_pack(e.cfg, path, new_ids=True)["status"] == "checked"
+        rows["edges"][0]["properties"]["node_id"] = "dataset:free"
         rows["nodes"].append(dict(rows["nodes"][0], id="dataset:pond"))
         _zip(path, {FILES[axis]: _lines(items) for axis, items in rows.items()} | {MANIFEST: json.dumps(m)})
         with pytest.raises(AdminError, match="duplicate_id"):

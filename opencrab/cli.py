@@ -1172,7 +1172,7 @@ def claim_status(node_id: str, status: str) -> None:
     except RuntimeError as exc:
         _say((str(exc), "red"))
         raise SystemExit(1) from exc
-    stores = _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True)
+    stores = _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True, embeds=True)
     try:
         check_data_dir(stores.sql, stores.graph, stores.doc, stores.vector)
         builder = OntologyBuilder(stores.graph, stores.doc, stores.sql, vec=stores.vector)
@@ -3332,10 +3332,10 @@ def _versions_principal():
                        failed=True)
 
 
-def _versions_write_stores():
+def _versions_write_stores(*, embeds=True):
     from opencrab.config import get_settings
     # 한 번 실행하는 CLI에는 무효화할 검색 캐시가 없다.
-    return _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True, json_errors=True)
+    return _make_stores(get_settings(), graph=True, vector=True, doc=True, sql=True, json_errors=True, embeds=embeds)
 
 
 def _migration_failure(exc: Exception) -> None:
@@ -3436,7 +3436,7 @@ def versions_record(input_path: str, dry_run: bool) -> None:
         batch = {**batch, "dry_run": True}
     try:
         principal = _versions_principal()
-        stores = _versions_write_stores()
+        stores = _versions_write_stores(embeds=isinstance(batch, dict) and not batch.get("dry_run"))
         plan = partial(plan_versions, batch, graph=stores.graph, docs=stores.doc, vector=stores.vector,
                        sql=stores.sql, principal=principal)
         with principal_scope(principal), prepared_write("cli: versions record", plan, write_lock):
@@ -3475,7 +3475,7 @@ def versions_load(pack_id: str, input_path: str, fill_expected: bool, dry_run: b
         return
     try:
         principal = _versions_principal()
-        stores = _versions_write_stores()
+        stores = _versions_write_stores(embeds=not dry_run)
         _show_run_log("opencrab.pack.load_versions")
         with principal_scope(principal):
             report = load_versions(pack_id, input_path, graph=stores.graph, docs=stores.doc, vec=stores.vector,
