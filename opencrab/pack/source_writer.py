@@ -349,6 +349,7 @@ def write_source(
     origin: Literal["client", "server"] = "client",
     fork_copy: bool = False,
     create_load: bool = False,
+    kept_node: tuple[Mapping[str, Any] | None, str | None] | None = None,
     write_vector: bool = True,
     write_graph: bool = True,
     source_copy_state: SourceCopyState | None = None,
@@ -399,6 +400,10 @@ def write_source(
     ``create_load`` (#939) routes authorization through
     ``write_gate.authorize_create_load``, for the first content load of a pack
     that ``pack_create`` or ``pack_ingest(create_if_missing=True)`` reserved.
+
+    ``kept_node``: the properties of the node that already has this text, and the CAS token of the same read (#1472).
+    The write gives the node these properties, and not the ones of ``metadata``. ``(None, None)``: the caller found
+    no node at the id, so the write does not replace one that came after that.
 
     ``write_vector`` (design v7 §4-C-3), default True, skips the vector leg
     entirely when False and records ``"skipped (raw copy)"`` under
@@ -503,7 +508,7 @@ def write_source(
                 output = write_source(
                     sql, hybrid, docs, vector, graph=graph, text=text, source_id=source_id,
                     metadata=metadata, pack_id=pack_id, origin=origin, fork_copy=fork_copy,
-                    create_load=create_load,
+                    create_load=create_load, kept_node=kept_node,
                     write_vector=write_vector, write_graph=write_graph,
                     source_copy_state=source_copy_state, _atomic_inner=True,
                     _precomputed_vectors=prepared, _expected_pack_incarnation=incarnation,
@@ -536,8 +541,8 @@ def write_source(
         return _write_source_legs(
             sql, hybrid, docs, vector, graph=graph, text=text, source_id=source_id, meta=meta,
             pack_id=pack_id, pack_row=pack_row, origin=origin, fork_copy=fork_copy,
-            create_load=create_load, write_vector=write_vector, write_graph=write_graph,
-            source_copy_state=source_copy_state,
+            create_load=create_load, kept_node=kept_node,
+            write_vector=write_vector, write_graph=write_graph, source_copy_state=source_copy_state,
             _atomic_inner=_atomic_inner, _precomputed_vectors=_precomputed_vectors,
             _expected_pack_incarnation=_expected_pack_incarnation,
         )
@@ -574,6 +579,7 @@ def _write_source_legs(
     origin: Literal["client", "server"],
     fork_copy: bool,
     create_load: bool,
+    kept_node: tuple[Mapping[str, Any] | None, str | None] | None,
     write_vector: bool,
     write_graph: bool,
     source_copy_state: SourceCopyState | None,
@@ -599,6 +605,7 @@ def _write_source_legs(
         receipt, graph, docs, sql, vector,
         text=text, source_id=source_id, meta=meta, pack_id=pack_id,
         origin=origin, fork_copy=fork_copy, create_load=create_load, write_graph=write_graph,
+        kept_node=kept_node,
         expected_pack_incarnation=_expected_pack_incarnation,
     ):
         receipt["stores"]["documents"] = _SKIPPED_GRAPH_FAILED
@@ -779,6 +786,7 @@ def _graph_leg(
     origin: str,
     fork_copy: bool,
     create_load: bool,
+    kept_node: tuple[Mapping[str, Any] | None, str | None] | None,
     write_graph: bool,
     expected_pack_incarnation: str | None = None,
 ) -> bool:
@@ -825,20 +833,21 @@ def _graph_leg(
         receipt["stores"]["graph"] = _GRAPH_SKIPPED_LONG_ID
         return True
 
-    node_props = _source_node_props(text, meta, pack_id)
-
     # Properties are REPLACED, not merged (design v13 §4.2). The node is a
     # projection of the source, so it mirrors the latest source write: a
     # re-ingest whose metadata has no `title` leaves a node with no `title`.
-    # Merging was tried and withdrawn -- it needs a second read for the base,
-    # and a base read separated from the CAS token read is a lost update.
+    # A retry of the same text corrects nothing, so its caller gives the
+    # properties and the token of one read (#1472).
+    node_props, digest = kept_node or (None, _node_digest(graph, source_id, rows))
+    if node_props is None:
+        node_props = _source_node_props(text, meta, pack_id)
     builder = OntologyBuilder(graph, docs, sql, vec=vector)
     try:
         node_receipt = builder.add_node(
             space=_SOURCE_NODE_SPACE,
             node_type=_SOURCE_NODE_TYPE,
             node_id=source_id,
-            properties=node_props,
+            properties=dict(node_props),
             pack_id=pack_id,
             origin=origin,
             fork_copy=fork_copy,
@@ -851,7 +860,7 @@ def _graph_leg(
             # reason.
             write_vector=False,
             # The CAS token of an existing row of this type (see `_node_digest`).
-            _expected_current_digest=_node_digest(graph, source_id, rows),
+            _expected_current_digest=digest,
             _expected_pack_incarnation=expected_pack_incarnation,
         )
     except (GraphSchemaMigrationRequired, GraphWriteUnavailable) as exc:

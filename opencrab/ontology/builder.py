@@ -999,7 +999,10 @@ class OntologyBuilder:
         if expected_source is not None and source != expected_source:
             raise NodeIdentityConflict(property_patch.STALE_NODE)
         if record is not None and names & source_node_fields(record, node.pack_id, node.space, node.node_type, node.properties):
-            raise ValueError("The source controls these properties. Send the source again with pack_ingest.")
+            raise ValueError(
+                "The source controls these properties. Send the source again with pack_ingest, source_id and "
+                "text_as_node=false."
+            )
         item = {"node_id": node_id, "node_type": node.node_type, "space": node.space}
         props, changed = property_patch.apply_patch(
             "node", item, node.properties, values, remove, self._graph.stored_form)

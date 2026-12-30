@@ -27,10 +27,12 @@ from opencrab.common.graph_identity import (
     NodeIdentityConflict,
 )
 from opencrab.common.json_walk import reject_nul
-from opencrab.common.pack_tags import apply_pack_tag
+from opencrab.common.pack_tags import apply_pack_tag, strip_retired_keys
 from opencrab.common.text import slugify
+from opencrab.grammar.manifest import SPACES
 from opencrab.grammar.validator import GrammarValidationError
 from opencrab.observability.error_origin import receipt_text, type_or_action
+from opencrab.ontology.property_patch import NODE_FIELDS
 from opencrab.pack.fork_remap import (
     DERIVABLE_SOURCE_TYPES,
     SOURCE_NODE_ID_BUDGET,
@@ -41,6 +43,7 @@ from opencrab.pack.fork_remap import (
 from opencrab.pack.request_items import item_problem, request_problems, text_problem
 from opencrab.pack.write_gate import (
     CONFLICT_UNVERIFIABLE,
+    NODE_STAMPED,
     REJECT_DERIVED_CONFLICT,
     REJECT_EDGE_CONFLICT,
     REJECT_FOREIGN_PACK,
@@ -49,6 +52,7 @@ from opencrab.pack.write_gate import (
     REJECT_NODE_CONFLICT,
     REJECT_RESERVED_ID,
     REJECT_SOURCE_INPUT,
+    SOURCE_STAMPED,
     EdgeSpaceMismatchError,
     IdentityUnverifiableError,
     IdentityWriteRejectedError,
@@ -1304,10 +1308,11 @@ def _ingest_into_pack(
             # ahead of the doc_sources row and the vector -- see
             # opencrab/pack/source_writer.py for why (graph leg first and
             # required, one ownership stamp shared by all three legs).
-            asked, kept_title = source_id, None
+            asked, title = source_id, meta.get("title")
+            kept_node = None
             if auto_id:
-                source_id, kept_title, reason = _auto_source_slot(
-                    ctx, pack_id, source_id, meta.get("title"), text, landed_ids | needed
+                source_id, meta, kept_node, reason = _auto_source_slot(
+                    ctx, pack_id, source_id, meta, text, landed_ids | needed
                 )
             else:
                 reason = _source_probe_conflict(ctx, source_id, pack_id)
@@ -1318,9 +1323,6 @@ def _ingest_into_pack(
             else:
                 from opencrab.auth import current_principal
                 from opencrab.pack.source_writer import validate_source_input, write_source
-
-                if kept_title is not None:
-                    meta["title"] = kept_title
 
                 # #74: only these four become a response. NOT `except
                 # Exception` like the evidence branch above -- write_source now
@@ -1347,6 +1349,7 @@ def _ingest_into_pack(
                         graph=ctx["graph"],
                         text=text, source_id=source_id,
                         metadata=meta, pack_id=pack_id, create_load=create_load,
+                        kept_node=kept_node,
                     )
                 except (
                     ValueError,
@@ -1394,7 +1397,7 @@ def _ingest_into_pack(
                             f"{asked}: this id now has another text, which did not change, so your text is stored "
                             f"at '{source_id}'. To replace a stored text, send its id as source_id"
                         )
-                    if text_ingested and kept_title is not None:
+                    if text_ingested and (meta.get("title") or "") != (title or ""):
                         warnings.append(f"{source_id}: this id already has this text, so its stored title did not change")
 
     # #66 codex re-review, findings [4]/[6]: the billing gate must be
@@ -2182,56 +2185,64 @@ def _framed_text_ids(pack_id: str, title: str | None, text: str) -> Iterator[str
         yield own_text_id(pack_id, hashlib.sha1(framed).hexdigest())
 
 
+def _kept_metadata(stored: dict[str, Any], source_id: str) -> dict[str, Any]:
+    """The stored metadata of a source for a retry of its text (#1472).
+
+    The server writes the owner and the pack again. An old row can have an id or a space that
+    ``validate_source_input`` refuses now (#544, #1169). The retry did not send that value, so it is left out.
+    """
+    own = (None, "", source_id)
+    good = {"source_id": own, "node_id": own, "space": tuple(SPACES)}
+    return {k: v for k, v in strip_retired_keys(stored).items()
+            if k not in SOURCE_STAMPED and (k not in good or v in good[k])}
+
+
 def _auto_source_slot(
-    ctx: dict[str, Any], pack_id: str, source_id: str, title: str | None, text: str, taken: Collection[str],
-) -> tuple[str, str | None, str | None]:
-    """Where ``write_source`` puts a text whose request named no ``source_id`` (#1461).
+    ctx: dict[str, Any], pack_id: str, source_id: str, meta: dict[str, Any], text: str, taken: Collection[str],
+) -> tuple[str, dict[str, Any], tuple[dict[str, Any] | None, str | None] | None, str | None]:
+    """Where ``write_source`` puts a text whose request named no ``source_id``, and with what metadata.
 
     A caller can correct the text at an automatic id, and then the first request can come
-    again. The corrected text stays, and the text of the request goes to the next id. The
-    same request always finds the same id. ``taken`` has the ids that nodes of this request
-    have or need.
+    again. The corrected text stays, and the text of the request goes to the next id (#1461). The
+    same request always finds the same id. A stored text that is the same keeps its metadata and the
+    properties of its node (#1472). ``taken`` has the ids that nodes of this request have or need.
 
-    Returns the id, the stored title to keep when only the title differs, and the reason why
-    the write must not run.
+    Returns the id, the metadata, the ``kept_node`` of ``write_source``, and the reason why the
+    write must not run.
     """
+    docs, graph = ctx["docs"], ctx["graph"]
     skipped = set(taken) - {source_id}
-    for key in chain((source_id,), _framed_text_ids(pack_id, title, text)):
+    for key in chain((source_id,), _framed_text_ids(pack_id, meta.get("title"), text)):
         if key in skipped:
             continue
         skipped.add(key)
         reason = _source_probe_conflict(ctx, key, pack_id)
         if reason:
-            return key, None, reason
+            return key, meta, None, reason
         try:
-            held = _source_texts(ctx, pack_id, key)
+            rows = graph.get_nodes_by_id(key)
+            if any(
+                row.get("node_type") != "TextUnit" or (row.get("pack_id") or pack_id) != pack_id
+                or row.get("property_decode_error") for row in rows
+            ):
+                # ``write_source`` does not replace this node. It refuses the text and gives the reason.
+                return key, meta, None, None
+            node, digest = (graph.get_node_with_digest(key, node_type="TextUnit") if rows else None) or (None, None)
+            source = docs.get_source(key) if getattr(docs, "available", False) else None
+            if any(held.get("text") != text for held in (node, source) if held):
+                continue
+            kept = _kept_metadata(source["metadata"], key) if source else meta
+            if not node:
+                return key, kept, (None, None), None
+            # A write that failed can have reached only the node, so the title of the node is the newest one.
+            if (node.get("title") or "") != (kept.get("title") or ""):
+                kept = {**kept, "title": node.get("title") or ""}
+            props = {k: v for k, v in strip_retired_keys(node).items() if k not in (*NODE_STAMPED, *NODE_FIELDS)}
+            return key, kept, (props, digest or None), None
         except Exception as exc:  # noqa: BLE001 -- the text at the id can be another one
             logger.warning("stored text not read error_type=%s", type(exc).__name__)
-            return key, None, CONFLICT_UNVERIFIABLE
-        if held is None:
-            return key, None, None
-        if all(stored == text for stored, _title in held):
-            # A write that failed can have reached only the node, so the title of the node is the newest one.
-            stored_title = (held[0][1] if held else title) or ""
-            return key, None if stored_title == (title or "") else stored_title, None
+            return key, meta, None, CONFLICT_UNVERIFIABLE
     raise AssertionError("the ids do not end")
-
-
-def _source_texts(ctx: dict[str, Any], pack_id: str, source_id: str) -> list[tuple[Any, Any]] | None:
-    """The text and the title that ``write_source`` would replace: of its TextUnit, written first, and of the source row.
-
-    ``None``: the id has a node that ``write_source`` does not replace. It refuses the text and gives the reason.
-    """
-    docs, rows = ctx["docs"], ctx["graph"].get_nodes_by_id(source_id)
-    if any(
-        row.get("node_type") != "TextUnit" or row.get("pack_id") not in (None, pack_id) or row.get("property_decode_error")
-        for row in rows
-    ):
-        return None
-    held = [(row.get("text"), row.get("title")) for row in rows]
-    if getattr(docs, "available", False) and (row := docs.get_source(source_id)):
-        held.append((row["text"], row["metadata"].get("title")))
-    return held
 
 
 def _text_source_id(
@@ -2987,7 +2998,7 @@ def _plan_ingest(
             "The 'title' argument stays the document title."
         ),
         "text": "Optional raw text. Materialised as a 9-space evidence/TextUnit graph node by default (text_as_node=true). Use to append conversation content to a loaded pack. If source_id already names an evidence LogEntry of the same pack, or an evidence TextUnit of the same pack with other content, the TextUnit gets the derived id <source_id>#text (before any fork suffix). If <source_id>#text would exceed the id length limit, the server refuses the text with node_identity_conflict. That id can already hold another node or another text after the ownership check passed. Then the TextUnit gets <source_id>#text-<digest>, where the digest is the first 16 hex of the sha256 of the text. If one of these nodes already has the same text with another title, the server adds no node, keeps the stored title and says so in warnings. A node of another pack at <source_id>#text refuses the text. When the grammar refuses a node of the request with the id source_id, and no node has that id, the text also gets the derived id, so that you can correct the node and send it again. With text_as_node=false the server then refuses the text, unless source_id is too long for a node. If <source_id>#text is occupied and <source_id>#text-<digest> would exceed the id length limit, the server does not try it and refuses the text with derived_id_conflict. The response reports the id in evidence_node.",
-        "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. If this request writes a node at the text id, both settings use the default path and report the text id in evidence_node. With false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written). With false and no source_id, the text does not replace another text at its automatic id: the server stores it at another id and warnings names both ids. To correct a stored text, send its id as source_id with false.",
+        "text_as_node": "Both settings store text as an evidence/TextUnit graph node. True (default) writes graph+doc_nodes+vector with the node's own text; false additionally records a doc_sources row and embeds the raw text instead. If this request writes a node at the text id, both settings use the default path and report the text id in evidence_node. With false, a source_id too long to survive as a node id through a pack fork gets no node (the doc_sources row and vector are still written). With false and no source_id, the text does not replace another text at its automatic id: the server stores it at another id and warnings names both ids. Resending the same text without source_id keeps node properties and source metadata. To correct a stored text, send its id as source_id with false.",
     },
     order=14,
     access=AccessTier.WRITE,
