@@ -229,7 +229,7 @@ def test_a_name_in_a_place_without_a_pack_chooses_no_pack():
     assert _vote([{"node_id": "x", "text": "AB125"}], QUESTION) is None
 
 
-@pytest.mark.parametrize("word", ["1st", "2nd", "3rd", "4th", "11th", "112th", "121st", "125cc", "64bit", "32bit"])
+@pytest.mark.parametrize("word", ["1st", "2nd", "3rd", "4th", "11th", "112th", "121st", "125cc", "64bit", "32bit", "90dB", "5ms"])
 def test_an_ordinal_or_a_measure_is_no_name(word):
     """차례와 단위가 붙은 수는 혼자서도, 앞 낱말과 함께도 이름이 아니다(#1433)."""
     from opencrab.ontology.code_spell import codes, spaced_codes
@@ -263,6 +263,18 @@ def test_an_ordinal_does_not_raise_a_result_or_choose_a_pack(fill):
     assert not _counted(question, text=manual)
     outcome = _ask(hq, question, limit=2)
     assert "manual" not in _ids(outcome) and outcome.selected_packs[0]["pack_id"] == OTHER
+
+
+def test_a_measure_can_be_rare_and_is_no_sure_name(fill, layout):
+    """단위가 붙은 수는 확실한 이름이 아니어도 드문 이름의 표시(#1218)를 받는다(#1433)."""
+    if layout == "pg":
+        pytest.skip("PostgreSQL gives no marks")
+    hq = fill({NAMED: {"engine": "125cc engine"}, OTHER: {"law": "the law"}})
+    nodes = hq._bm25_search_with_warnings("125cc", pack_ids=[NAMED, OTHER], spaces=None, limit=5)[0]
+    sources = hq._fts_search("125cc", None, 5, pack_ids=[NAMED, OTHER])
+    assert nodes or sources
+    for hits in (nodes, sources):
+        assert [(h["node_id"], RARE_NAME in h, SURE_NAMES in h) for h in hits] in ([], [("engine", True, False)])
 
 
 @pytest.mark.parametrize("limit", [1, 10])
