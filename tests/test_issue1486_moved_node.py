@@ -141,6 +141,19 @@ def test_a_folded_node_that_left_the_space_gives_nothing(loads, monkeypatch, mov
         assert during["score"] == pytest.approx(before["score"], abs=0.05)
 
 
+def test_a_folded_member_adds_no_read(loads, monkeypatch):
+    """낱말 검색이 찾은 구성원은 이미 속성이 있다. 대표 자리에 설 때만 노드를 읽는다."""
+    loads(*_pair("resource", "resource"), prepared=False)
+    reads, real = [], loads.dep.graph.get_node_by_id_scoped
+    monkeypatch.setattr(loads.dep.graph, "get_node_by_id_scoped", lambda key, *args, **kw: reads.append(key) or real(key, *args, **kw))
+    options = {"include_canonical_ids": False}
+    [first] = _ask(loads.dep, **options)["results"]
+    assert first["metadata"]["folded_duplicates"]["count"] == 1 and reads == [first["node_id"]]
+    # 둘 다 옮겨지면 구성원도 읽고, 찾은 때의 글로 자리를 채우지 않는다.
+    waiting = _during(loads, monkeypatch, "_bm25_search_with_warnings", lambda: loads(*_pair("claim", "claim"), prepared=False))
+    assert _ask(loads.dep, **options)["results"] == [] and not waiting
+
+
 def test_only_the_source_row_of_an_outside_node_speaks(loads):
     """쓰기가 없어도 행은 공간 안에, 노드는 밖에 있을 수 있다. 노드의 제목은 경고를 없애지 않고 관계도 붙지 않는다."""
     rows = [{"id": "leaf", "text": f"{WORD} 보관 원문", "metadata": {"space": "resource", "node_id": "leaf"}}]

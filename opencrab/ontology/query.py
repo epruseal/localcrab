@@ -2583,11 +2583,14 @@ class HybridQuery:
             space = node_space(node.get("space"), node.get("node_type") or "") if node and spaces else None
             return node if space is None or space in spaces else None
 
-        def inside(item: dict[str, Any]) -> bool:
-            """Whether ``item`` still tells something when its node is not in ``spaces`` (#1486)."""
+        def inside(item: dict[str, Any], member: bool) -> bool:
+            """Whether ``item`` still tells something when its node is not in ``spaces`` (#1486).
+
+            A member with properties shows the node of its search, so it needs no read."""
             node_id = item.get("node_id")
             parts = None if node_id in blocks else parts_by_node.get(node_id)
-            if parts is None or not parts.from_node or read_inside(node_id) is not None or read_shown(node_id) is None:
+            if parts is None or not parts.from_node or (member and parts.props is not None) or (
+                    read_inside(node_id) is read_shown(node_id)):
                 return True
             parts = shown_parts(item, node_id)
             parts_by_node[node_id] = _result_text.ResultParts(bodies=parts.bodies, rows=parts.rows, keyword_row=parts.keyword_row)
@@ -2604,12 +2607,15 @@ class HybridQuery:
         read_told = read_shown
         if spaces and (version is None or not version.given):
             read_told = read_inside
-            # A member takes the place of a result that is not in ``spaces``.
-            merged = [
-                {**held[0], **{key: item[key] for key in _PLACE_KEYS & item.keys()}, _FOLDED_MEMBERS: held[1:],
-                 _FOLDED_VERSIONS: item.get(_FOLDED_VERSIONS)}
-                for item in merged if (held := [each for each in (item, *(item.get(_FOLDED_MEMBERS) or ())) if inside(each)])
-            ]
+            ranked, merged = merged, []
+            for item in ranked:
+                held: list[dict[str, Any]] = []
+                for each in (item, *(item.get(_FOLDED_MEMBERS) or ())):
+                    if inside(each, bool(held)):
+                        held.append(each)
+                if held:  # A member takes the place of a result that is not in ``spaces``.
+                    merged.append({**held[0], **{key: item[key] for key in _PLACE_KEYS & item.keys()},
+                                   _FOLDED_MEMBERS: held[1:], _FOLDED_VERSIONS: item.get(_FOLDED_VERSIONS)})
         links = self._result_links(merged, pack_ids, spaces, warnings)
 
         def to_result(item: dict[str, Any], most: float = math.inf, *, member: bool = False) -> QueryResult:
