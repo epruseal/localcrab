@@ -315,6 +315,31 @@ def test_two_first_writers_at_the_same_time(opened):
     assert not failed and opened(8).count() == 4
 
 
+def test_the_second_first_writer_waits_for_the_first(opened, monkeypatch):
+    """하나가 빈 표를 확인한 바로 뒤에 다른 하나가 쓴다. 잠금이 없으면 벡터를 잃거나 교착한다."""
+    opened(16)
+    one, two, failed = opened(8), opened(8), []
+    check = one._awaits_dimension
+
+    def write():
+        try:
+            _add(two, "bb")
+        except Exception as exc:  # noqa: BLE001
+            failed.append(exc)
+    other = threading.Thread(target=write)
+
+    def check_then_let_the_other_write(conn):
+        found = check(conn)
+        if other.ident is None:
+            other.start()
+            other.join(1)
+        return found
+    monkeypatch.setattr(one, "_awaits_dimension", check_then_let_the_other_write)
+    _add(one)
+    other.join(60)
+    assert not failed and opened(8).count() == 2
+
+
 def test_two_first_writers_with_two_dimensions(opened):
     """먼저 쓴 쪽의 차원이 남는다. 다른 쪽은 거부되고 행을 남기지 않는다."""
     opened(16)
