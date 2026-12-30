@@ -257,6 +257,11 @@ class PgVectorStore:
                 self._require_version_protection(conn)
             yield conn
 
+    def require_dimension(self) -> None:
+        """Refuse before the first store changes: another process can have given the table its dimension (#1494)."""
+        with self._pg_connection() as conn:
+            self._awaits_dimension(conn)
+
     def _awaits_dimension(self, conn: Any) -> bool:
         """Is the table empty with another dimension? The first vector then decides (#1494). Refuses any other mismatch."""
         from sqlalchemy import text

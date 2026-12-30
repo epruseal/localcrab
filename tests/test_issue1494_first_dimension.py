@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import sqlite3
@@ -15,7 +16,11 @@ from contextlib import closing
 import pytest
 
 from opencrab.stores.sqlite_vec_store import SqliteVecStore, VectorTableMismatchError, _declared_dim
+from tests._version_env import PACK
+from tests.test_issue1165_vector_slot import full, slots, sync
 from tests.test_issue932_http_shutdown import _five_files, _Served, embedding  # noqa: F401
+from tests.test_prepared_load import world  # noqa: F401
+from tests.test_single_incremental_load import _chunk, _node
 
 PG_URL = os.environ.get("OPENCRAB_PG_TEST_URL")
 RIGHT, WRONG = 8, 4
@@ -58,6 +63,19 @@ class _Install:
             row = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'vectors_kure'").fetchone()
             rows = conn.execute("SELECT count(*) FROM vectors_kure_rowids").fetchone()[0] if row else 0
         return _declared_dim(row[0]) if row else None, rows
+
+
+    def content(self):
+        """노드, 원문, 벡터의 모든 행."""
+        found = {}
+        for name, file, sql in (
+            ("nodes", "graph.db", "SELECT * FROM graph_nodes ORDER BY node_id"),
+            ("sources", "doc_store.db", "SELECT source_id, text, metadata FROM doc_sources ORDER BY source_id"),
+            ("vectors", "vectors.db", "SELECT id, value00 FROM vectors_kure_rowids JOIN vectors_kure_auxiliary USING (rowid) ORDER BY id"),
+        ):
+            with closing(sqlite3.connect(self.data / ("single.db" if self.layout == "single" else file))) as conn:
+                found[name] = conn.execute(sql).fetchall()
+        return found
 
 
 @pytest.fixture(params=["five", "single"])
@@ -105,7 +123,7 @@ def test_separate_files_with_an_empty_table_can_be_imported_with_the_corrected_d
 
 
 def test_a_server_that_opened_the_table_before_refuses_after_the_change(install):
-    """앞의 차원으로 떠 있는 서버는 바뀐 표에서 틀린 답을 내지 않고 벡터를 쓰지 않는다. 단일 파일은 노드도 되돌린다."""
+    """앞의 차원으로 떠 있는 서버는 바뀐 표에서 틀린 답을 내지 않는다. 쓰기는 아무것도 남기지 않고 거부한다."""
     install.server.dim = WRONG
     server = _Served(install.tmp, install.server, install.data, install.secret)
     try:
@@ -119,15 +137,20 @@ def test_a_server_that_opened_the_table_before_refuses_after_the_change(install)
         install.server.dim = RIGHT
         out = install.ingest()
         assert out.returncode == 0, out.stdout + out.stderr
-        before = install.declared()
-        assert before[0] == RIGHT and before[1] > 0
+        before = install.content()
+        assert install.declared()[0] == RIGHT and all(before.values())
+        [(source, _text, metadata)] = before["sources"]
         install.server.dim = WRONG
         answer = call("ontology_query", question="여과기")
         assert "vector" in answer.partition("warnings")[2], answer
-        written = call("ontology_add_node", space="resource", node_type="Document", node_id="n1",
-                       properties={"title": "새 노드"})
-        assert '"vector": "error: ' in written and install.declared() == before, written
-        assert install.layout == "five" or '"graph": "error: rolled back"' in written, written
+        for name, arguments in (
+            ("ontology_add_node", {"space": "resource", "node_type": "Document", "node_id": "n1",
+                                   "properties": {"title": "새 노드"}}),
+            ("pack_ingest", {"pack_id": json.loads(metadata)["pack_id"], "source_id": source, "text": "바꾼 글", "text_as_node": False}),
+        ):
+            written = call(name, **arguments)
+            assert "rror" in written and "pack not found" not in written, written
+            assert install.content() == before, written
     finally:
         server.close()
 
@@ -464,7 +487,7 @@ def test_a_first_dimension_past_the_limit_of_the_index_can_be_corrected():
 def test_a_unit_of_work_changes_the_table_once_and_takes_it_back(tmp_path, monkeypatch):
     """단일 파일의 쓰기 단위 안에서 두 번 쓰고, 단위가 되돌아가면 표도 되돌아간다."""
     from opencrab.stores.sql_store import shared_write_unit
-    from tests._version_env import DIM, PACK, VersionEnv
+    from tests._version_env import DIM, VersionEnv
 
     env = VersionEnv(tmp_path / "single", monkeypatch)
     store = SqliteVecStore(str(env.path), _vector(8), 8, env.vec._table, shared=env.shared, guard_existing_table=True)
@@ -497,7 +520,7 @@ def test_a_unit_of_work_changes_the_table_once_and_takes_it_back(tmp_path, monke
 def test_the_layout_check_accepts_the_table_that_another_process_made_again(tmp_path, monkeypatch):
     """적재는 쓰기 앞에 표의 정의를 견준다. 첫 벡터 앞에도, 다른 프로세스가 열을 바꾼 뒤에도 거부하지 않는다."""
     from opencrab.stores.sql_store import shared_write_unit
-    from tests._version_env import PACK, VersionEnv
+    from tests._version_env import VersionEnv
 
     first = VersionEnv(tmp_path / "single", monkeypatch)
     second = copy.copy(first)
@@ -525,3 +548,45 @@ def test_the_layout_check_accepts_the_table_that_another_process_made_again(tmp_
             store.close()
         second.close()
         first.close()
+
+
+@pytest.mark.parametrize("world", ["five", pytest.param("pg", marks=pytest.mark.skipif(
+    not PG_URL, reason="OPENCRAB_PG_TEST_URL not set"))], indirect=True)
+def test_a_store_that_cannot_write_refuses_before_the_graph_changes(world):  # noqa: F811
+    """저장소마다 커밋하는 배치에서, 표가 빈 때에 연 저장소의 차원이 졌으면 노드와 원문도 바꾸지 않는다."""
+    from opencrab.auth import principal_scope
+    from opencrab.ontology.builder import OntologyBuilder
+    from opencrab.pack.source_writer import write_source
+
+    loads = world()
+    dep = loads.dep
+    if dep.mode == "pg":
+        from opencrab.stores.pg_vector_store import PgVectorStore
+
+        old = PgVectorStore(dep.vec._engine, _vector(16), dim=16, collection_name=dep.vec._table)
+    else:
+        old = SqliteVecStore(dep.vec._db_path, _vector(16), 16, dep.vec._table, guard_existing_table=True)
+    assert old._dim_open
+    assert full(loads, [_node("n1")], [_chunk(1)]) == ((1, 0, 0), (1, 0))
+
+    def state():
+        return slots(loads), dep.graph.get_node_by_id("n1"), dep.docs.get_source("c1"), dep.docs.get_node_doc("resource", "n1")
+    before, builder = state(), OntologyBuilder(dep.graph, dep.docs, dep.sql, vec=old)
+    assert set(before[0]) == {"n1", "c1"}
+    with principal_scope(dep.principal):
+        with pytest.raises(VectorTableMismatchError):
+            builder.update_node_properties("n1", {"label": "바꾼 이름"}, None)
+        with pytest.raises(VectorTableMismatchError):
+            write_source(dep.sql, dep.hybrid, dep.docs, old, graph=dep.graph, text="바꾼 글", source_id="c1", pack_id=PACK)
+    assert state() == before
+    if dep.mode == "five":  # 묶음 적재는 행마다 실패로 세고 끝난다.
+        right, dep.vec, dep.builder = dep.vec, old, builder
+        by_node, by_chunk = loads([_node("n1", label="바꾼 이름")], [_chunk(1, "바꾼 글")], prepared=False)
+        assert by_node[4] == by_chunk[4] == 1 and state() == before
+        dep.vec = right  # 원문을 지운 뒤 노드의 칸을 다시 쓰는 자리도 실패로 센다.
+        full(loads, [_node("n1"), _node("c1")], [_chunk(i) for i in range(1, 9)])
+        dep.vec = old
+        sync(loads, [_node("n1"), _node("c1")], [_chunk(i) for i in range(2, 9)])
+        assert dep.docs.get_source("c1") is None and dep.graph.get_node_by_id("c1")
+        dep.vec = right
+    old.close()

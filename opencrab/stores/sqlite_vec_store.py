@@ -724,6 +724,11 @@ class SqliteVecStore(_SqliteConnMixin):
             raise VectorTableMismatchError("dim", self._table, self._dim, found, shared=self._shared is not None)
         return declared
 
+    def require_dimension(self) -> None:
+        """Refuse before the first store changes: another process can have given the table its dimension (#1494)."""
+        if self._guard_existing_table:
+            self._check_existing_table(self._conn)
+
     def _awaits_dimension(self, conn: Any) -> bool:
         """Is the table still empty with another dimension (#1494)? Another process can have decided since the open."""
         if self._dim_open:
