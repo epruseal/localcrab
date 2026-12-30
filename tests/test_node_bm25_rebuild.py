@@ -20,7 +20,6 @@ from opencrab.locking import write_lock
 from opencrab.ontology.builder import OntologyBuilder
 from opencrab.pack.move import MoveConflictError
 from opencrab.stores import _fts_rowid_guard as guard
-from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.factory import make_doc_store
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
@@ -332,7 +331,6 @@ def test_rebuild_without_disk_space_keeps_the_old_index(path, point):
 
 def test_open_searches_see_the_old_index_and_then_the_new_one(path, monkeypatch):
     """재구성 전에 연 저장소가 도중에는 앞 색인으로, 커밋 뒤에는 새 색인으로 답한다."""
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 0)
     _raw(path, f"DELETE FROM {nbm.FTS} WHERE rowid=5", f"INSERT INTO {nbm.FTS}(rowid,tokens) VALUES (5,'common stray')",
          "DELETE FROM doc_nodes WHERE node_id='n000'")
     docs = make_doc_store(get_settings())
@@ -354,8 +352,7 @@ def test_open_searches_see_the_old_index_and_then_the_new_one(path, monkeypatch)
         ask("first")
         old, old_keys = ask("cached"), keys()
         assert len(old[0]) == 1 and len(old[1]) == NODES - 1
-        assert docs._bm25_cache.counts["stores"] and docs._bm25_cache.counts["postings_hits"]
-        assert docs._bm25_cache.counts["scope_hits"]
+        assert docs._bm25_cache.counts["stores"] and docs._bm25_cache.counts["hits"]
         step, during = nbm.backfill_step, []
 
         def watched(*args):

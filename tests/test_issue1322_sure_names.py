@@ -20,10 +20,10 @@ from opencrab.ontology import query as query_module
 from opencrab.ontology.query import HybridQuery, _with_sure_names
 from opencrab.ontology.reranker import raise_sure
 from opencrab.ontology.text_cues import RARE_NAME, SURE_NAMES, WordHits, sure_names
-from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._version_env import batch, law_item
 from tests._version_search_env import SearchEnv
+from tests.bm25_reference import in_use as reference_in_use
 
 pytestmark = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0), reason="FTS5 contentless_delete needs SQLite 3.43 or newer")
 
@@ -203,27 +203,20 @@ def test_a_search_in_a_space_finds_no_text_of_another_space(make):
     assert got[0] == "right" and "away" not in got
 
 
-def test_every_way_to_search_finds_and_marks_the_same_texts(make, monkeypatch, caplog):
+def test_every_way_to_search_finds_and_marks_the_same_texts(make, monkeypatch):
     """질문의 낱말이 다 든 글 하나가 두 이름 가운데 하나를 이미 담았다. 다른 하나는 뒤에 있다."""
     both = f"{QUESTION} ZX90R을 함께 본다"
     hq = make({**BASE, "top": QUESTION, "k1": RIGHT, "k2": f"{RIGHT} 둘째", "z": "ZX90R 표시는 다르다", "zjoin": "ZX90R과 KT4417", **{f"m{i}": f"QW77E {i}" for i in range(11)}})
     _add(hq, {"away": "ZX90R 다른 공간"}, space="resource")
     _add(hq, {"secret": "ZX90R 다른 팩"}, pack="secret")
     question = f"{both} QW77E"
-    pruned: list[int] = []
-    select = prune.select
-    monkeypatch.setattr(prune, "select", lambda *a, **kw: pruned.append(1) or select(*a, **kw))
 
     def shape(limit: int) -> Any:
         hits, _ = hq._bm25_search_with_warnings(question, pack_ids=["a"], spaces=["evidence"], limit=limit)
         return [[(h["node_id"], h.get(SURE_NAMES), h.get(RARE_NAME)) for h in part] for part in (hits, hits.more)], hits.common_names
 
-    with monkeypatch.context() as patch:
-        patch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
-        cut = shape(3)
-    assert pruned and "fell back" not in caplog.text, "찾는 범위 밖의 노드는 처음부터 읽지 않는다"
-    with monkeypatch.context() as patch:
-        patch.setenv("OPENCRAB_BM25_PRUNE", "0")
+    cut = shape(3)
+    with reference_in_use():
         whole, everything = shape(3), shape(200)
     monkeypatch.setattr(hq, "_node_index_store", lambda: None)
     assert cut == whole == shape(3)

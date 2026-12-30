@@ -1,8 +1,6 @@
-"""#667: the in-process cache of term statistics and posting arrays of the node BM25 search.
+"""#667: the in-process cache of the index arrays of the node BM25 search.
 
-Design: docs/issue-667-bm25-posting-cache.md (section 8 lists these tests). The pruned path
-runs on small corpora only when ``FULL_SCAN_CF_MAX`` is lowered, which also lowers the cache
-threshold, so each integration test lowers it.
+Design: docs/issue-667-bm25-posting-cache.md (section 8 lists these tests).
 """
 
 from __future__ import annotations
@@ -16,13 +14,10 @@ import numpy as np
 import pytest
 
 from opencrab.stores import _node_bm25_cache as cmod
-from opencrab.stores import _node_bm25_prune as prune
-from opencrab.stores import _node_bm25_scope as scope_mod
 from opencrab.stores import _node_bm25_sqlite as nbm
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
-from tests.test_node_bm25_prune import (
+from tests.test_node_bm25_arrays import (
     _QUESTIONS,
-    FALLBACK,
     _full,
     _oracle,
     _search,
@@ -45,20 +40,19 @@ def _no_cache_switch(monkeypatch):
 
 
 @pytest.fixture
-def lowered(monkeypatch):
-    """Force the pruned path and let every term count as heavy. Records the stats of each select."""
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
-    monkeypatch.delenv("OPENCRAB_BM25_PRUNE", raising=False)
-    monkeypatch.delenv(cmod.SWITCH, raising=False)
+def uses(monkeypatch):
+    """How many arrays each search took from the cache and gave to it."""
     calls: list[dict] = []
-    real = prune.select
+    real = nbm._search
 
-    def select(*a, **k):
-        k["stats"] = {}
-        calls.append(k["stats"])
-        return real(*a, **k)
+    def search(*args, cache_scope=None, **kwargs):
+        counts = cache_scope._cache.counts if cache_scope is not None else {"hits": 0, "stores": 0}
+        before = dict(counts)
+        out = real(*args, cache_scope=cache_scope, **kwargs)
+        calls.append({name: counts[name] - before[name] for name in counts})
+        return out
 
-    monkeypatch.setattr(prune, "select", select)
+    monkeypatch.setattr(nbm, "_search", search)
     return calls
 
 
@@ -73,17 +67,12 @@ def test_session_reads_back_what_it_wrote():
     cache = cmod.PostingCache()
     s = cache.open_session("t1", 1)
     assert s is not None
-    assert s.stats_get("a") is None and not s.has_postings("a") and s.postings_get("a") is None
-    assert cache.counts == {"stats_hits": 0, "postings_hits": 0, "scope_hits": 0, "stores": 0,
-                            "scope_stores": 0}  # misses count nothing
-    assert s.stats_put("a", 5, 9) is True
+    assert s.postings_get("a") is None
+    assert cache.counts == {"hits": 0, "stores": 0}  # misses count nothing
     assert s.postings_put("a", *_arrays()) is True
-    assert s.stats_get("a") == (5, 9)
     keys, tf = s.postings_get("a")
     assert keys.tolist() == [0, 1, 2] and tf.tolist() == [1, 1, 1]
-    assert s.has_postings("a")
-    assert cache.counts == {"stats_hits": 1, "postings_hits": 1, "scope_hits": 0, "stores": 2,
-                            "scope_stores": 0}
+    assert cache.counts == {"hits": 1, "stores": 1}
     with pytest.raises(ValueError):
         keys[0] = 7
 
@@ -108,38 +97,35 @@ def test_stored_arrays_are_read_only_and_a_view_is_copied():
 def test_a_newer_generation_hides_the_entries_of_an_older_session():
     cache = cmod.PostingCache()
     a = cache.open_session("t1", 1)
-    a.stats_put("x", 1, 1)
+    a.postings_put("x", *_arrays())
     b = cache.open_session("t2", 2)
     assert b is not None
-    assert b.stats_get("x") is None
-    assert a.stats_put("y", 2, 2) is False  # the old session cannot write into the new generation
-    assert a.postings_put("y", *_arrays()) is False
-    assert b.stats_get("y") is None and not b.has_postings("y")
-    assert a.stats_get("x") is None and a.stats_get("y") is None and a.postings_get("y") is None
+    assert b.postings_get("x") is None
+    assert a.postings_put("y", *_arrays()) is False  # the old session cannot write into the new generation
+    assert b.postings_get("y") is None
+    assert a.postings_get("x") is None and a.postings_get("y") is None
     # The newer generation holds the same terms with other values. The old session must not
     # read them: its snapshot has another version.
-    b.stats_put("x", 9, 9)
     b.postings_put("x", *_arrays(5))
-    assert b.stats_get("x") == (9, 9) and b.has_postings("x")
-    assert a.stats_get("x") is None and a.postings_get("x") is None and not a.has_postings("x")
+    assert b.postings_get("x")[0].size == 5 and a.postings_get("x") is None
 
 
 def test_an_older_snapshot_cannot_replace_a_newer_generation():
     cache = cmod.PostingCache()
     new = cache.open_session("t2", 20)
-    new.stats_put("x", 1, 1)
+    new.postings_put("x", *_arrays())
     assert cache.open_session("t1", 10) is None
-    assert new.stats_get("x") == (1, 1)
+    assert new.postings_get("x") is not None
     again = cache.open_session("t2", 5)  # same version: shares the generation
-    assert again is not None and again.stats_get("x") == (1, 1)
+    assert again is not None and again.postings_get("x") is not None
 
 
 def test_a_newer_snapshot_replaces_an_older_generation():
     cache = cmod.PostingCache()
     old = cache.open_session("t1", 10)
-    old.stats_put("x", 1, 1)
+    old.postings_put("x", *_arrays())
     new = cache.open_session("t2", 20)
-    assert new is not None and new.stats_get("x") is None
+    assert new is not None and new.postings_get("x") is None
 
 
 def test_oldest_posting_leaves_first_and_oversize_is_refused():
@@ -151,13 +137,13 @@ def test_oldest_posting_leaves_first_and_oversize_is_refused():
     s.postings_put("b", keys, tf)
     assert s.postings_get("a") is not None  # "a" is now the newest
     s.postings_put("c", keys, tf)
-    assert s.has_postings("a") and s.has_postings("c") and not s.has_postings("b")
+    assert list(cache._gen.postings) == ["a", "c"]
     big = _arrays(300)
     assert s.postings_put("big", *big) is False
-    assert not s.has_postings("big") and s.has_postings("a")
+    assert list(cache._gen.postings) == ["a", "c"]
     # An entry of exactly ``max_bytes`` fits.
     exact = cmod.PostingCache(max_bytes=size).open_session("t", 1)
-    assert exact.postings_put("x", *_arrays(100)) is True and exact.has_postings("x")
+    assert exact.postings_put("x", *_arrays(100)) is True and exact.postings_get("x") is not None
 
 
 def test_a_stored_term_replaces_its_old_arrays_without_counting_them_twice():
@@ -168,17 +154,18 @@ def test_a_stored_term_replaces_its_old_arrays_without_counting_them_twice():
     s.postings_put("a", keys, tf)
     s.postings_put("b", keys.copy(), tf.copy())
     s.postings_put("a", keys.copy(), tf.copy())  # same term, same size: nothing else leaves
-    assert s.has_postings("a") and s.has_postings("b")
+    assert set(cache._gen.postings) == {"a", "b"}
 
 
-def test_stats_entries_are_capped():
-    cache = cmod.PostingCache(max_stats=2)
+def test_the_number_of_arrays_has_a_limit_too():
+    """An array of a rare term has fewer bytes than its entry, so the bytes alone are no limit (#1215)."""
+    cache = cmod.PostingCache(max_arrays=2)
     s = cache.open_session("t", 1)
-    puts = [s.stats_put(f"t{i}", i, i) for i in range(3)]
-    assert puts == [True, True, False]
-    assert s.stats_get("t2") is None and s.stats_get("t0") == (0, 0)
-    assert s.stats_put("t0", 7, 7) is True  # a term that is already in stays writable
-    assert s.stats_get("t0") == (7, 7)
+    for term in ("a", "b"):
+        assert s.postings_put(term, *_arrays(0)) is True
+    s.postings_get("a")
+    s.postings_put("c", *_arrays(0))
+    assert list(cache._gen.postings) == ["a", "c"]
 
 
 def test_scope_needs_equal_tokens_before_and_after_the_snapshot():
@@ -557,11 +544,9 @@ def _twin(tmp_path, seed):
 
 
 @pytest.mark.parametrize("seed", [1, 2])
-def test_cache_on_equals_cache_off_the_full_scan_and_the_oracle(
-        tmp_path, monkeypatch, lowered, caplog, seed):
+def test_cache_on_equals_cache_off_the_reference_and_the_oracle(tmp_path, monkeypatch, uses, seed):
     monkeypatch.setenv("OPENCRAB_BM25_MAX_NODE_CHARS", "4000")
     on, off = _twin(tmp_path, seed)
-    caplog.set_level(logging.WARNING)
     scopes = [["pa"], ["pb", "pc"], ["pa", "pb", "pc", "7"], ["missing"]]
     for q in _QUESTIONS:
         for scope in scopes:
@@ -570,40 +555,39 @@ def test_cache_on_equals_cache_off_the_full_scan_and_the_oracle(
                     cold, _ = _search(on, q, scope, spaces, limit)
                     warm, _ = _search(on, q, scope, spaces, limit)
                     plain, _ = _search(off, q, scope, spaces, limit)
-                    assert lowered[-1].get("cache_hits", 0) == 0
-                    full, _ = _full(on, monkeypatch, q, scope, spaces, limit)
+                    assert uses[-1] == {"hits": 0, "stores": 0}
+                    full, _ = _full(on, q, scope, spaces, limit)
                     want = _oracle(on, q, scope, spaces, limit)
                     assert _shape(cold) == _shape(warm) == _shape(plain) == _shape(full) \
                         == _shape(want), (q, scope, spaces, limit)
-    assert sum(call.get("cache_hits", 0) for call in lowered) > 0
-    assert FALLBACK not in caplog.text
+    assert sum(call["hits"] for call in uses) > 0
 
 
-def test_a_write_by_any_connection_starts_a_new_generation(tmp_path, lowered):
+def test_a_write_by_any_connection_starts_a_new_generation(tmp_path, uses):
     store = _store(tmp_path)
     _skewed(store)
     other = LocalSQLDocStore(str(tmp_path / "doc.db"))
     q = "qxrare alpha beta gamma"
     first, _ = _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_stores"] > 0 and lowered[-1]["cache_hits"] == 0
+    assert uses[-1]["stores"] > 0 and uses[-1]["hits"] == 0
     second, _ = _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] > 0 and _shape(first) == _shape(second)
+    assert uses[-1]["hits"] > 0 and _shape(first) == _shape(second)
     other.upsert_node_doc("evidence", "Note", "rnew",
                           {"text": "qxrare qxrare qxrare qxrare alpha", "pack_id": "pa"})
     after, _ = _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] == 0
+    assert uses[-1]["hits"] == 0
     assert "rnew" in [h["node_id"] for h in after]
     assert _shape(after) == _shape(_oracle(store, q, ["pa"], limit=10))
     store.upsert_node_doc("evidence", "Note", "rnew2",
                           {"text": "qxrare qxrare qxrare qxrare qxrare alpha", "pack_id": "pa"})
     again, _ = _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] == 0
+    assert uses[-1]["hits"] == 0
     assert "rnew2" in [h["node_id"] for h in again]
     assert _shape(again) == _shape(_oracle(store, q, ["pa"], limit=10))
     other.close()
 
 
-def test_a_warm_query_reads_no_vocabulary_table(tmp_path, lowered):
+def test_a_warm_query_reads_no_vocabulary_table(tmp_path, uses):
     """Negative control: only statements on the two fts5vocab tables are counted.
 
     #554: the serving check reads the first row of the instance table. #1235: only the first
@@ -631,20 +615,20 @@ def test_a_warm_query_reads_no_vocabulary_table(tmp_path, lowered):
     assert vocab_reads(checks=1) > 0
 
 
-def test_a_replaced_database_file_switches_the_cache_off(tmp_path, lowered):
+def test_a_replaced_database_file_switches_the_cache_off(tmp_path, uses):
     store = _store(tmp_path)
     _skewed(store)
     q = "qxrare alpha beta gamma"
     _search(store, q, ["pa"], limit=10)
     _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] > 0
+    assert uses[-1]["hits"] > 0
     spare = _store(tmp_path, "spare.db")
     _skewed(spare)
     spare.close()
     os.replace(tmp_path / "spare.db", tmp_path / "doc.db")
     for _ in range(2):
         _search(store, q, ["pa"], limit=10)
-        assert lowered[-1]["cache_hits"] == 0 and lowered[-1]["cache_stores"] == 0
+        assert uses[-1]["hits"] == 0 and uses[-1]["stores"] == 0
 
 
 def test_closing_the_store_closes_the_token_connection(tmp_path):
@@ -658,7 +642,7 @@ def test_closing_the_store_closes_the_token_connection(tmp_path):
         conn.execute("SELECT 1")  # the connection is closed, not only dropped
 
 
-def test_a_caller_transaction_bypasses_the_cache(tmp_path, lowered):
+def test_a_caller_transaction_bypasses_the_cache(tmp_path, uses):
     store = _store(tmp_path)
     _skewed(store)
     q = "qxrare alpha beta gamma"
@@ -667,11 +651,11 @@ def test_a_caller_transaction_bypasses_the_cache(tmp_path, lowered):
     conn.execute("BEGIN")
     try:
         _search(store, q, ["pa"], limit=10)
-        assert lowered[-1]["cache_hits"] == 0 and lowered[-1]["cache_stores"] == 0
+        assert uses[-1]["hits"] == 0 and uses[-1]["stores"] == 0
     finally:
         conn.commit()
     _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] > 0
+    assert uses[-1]["hits"] > 0
 
 
 class _Source:
@@ -688,18 +672,18 @@ class _Source:
         return self._after
 
 
-def test_a_commit_between_the_two_token_reads_bypasses_the_cache(tmp_path, lowered):
+def test_a_commit_between_the_two_token_reads_bypasses_the_cache(tmp_path, uses):
     store = _store(tmp_path)
     _skewed(store)
     q = "qxrare alpha beta gamma"
     store._bm25_token = _Source("v1", "v2")
     for _ in range(2):
         _search(store, q, ["pa"], limit=10)
-        assert lowered[-1]["cache_hits"] == 0 and lowered[-1]["cache_stores"] == 0
+        assert uses[-1]["hits"] == 0 and uses[-1]["stores"] == 0
     store._bm25_token = _Source("v1", "v1")
     _search(store, q, ["pa"], limit=10)
     _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] > 0
+    assert uses[-1]["hits"] > 0
 
 
 class _CommitAfterPost:
@@ -720,7 +704,7 @@ class _CommitAfterPost:
         return token
 
 
-def test_a_commit_after_the_second_token_read_does_not_mix_versions(tmp_path, lowered):
+def test_a_commit_after_the_second_token_read_does_not_mix_versions(tmp_path, uses):
     """The second read must come after the snapshot is pinned. A commit that follows it is not
     in the snapshot, so the result equals the oracle before that commit."""
     store = _store(tmp_path)
@@ -729,7 +713,7 @@ def test_a_commit_after_the_second_token_read_does_not_mix_versions(tmp_path, lo
     q = "qxrare alpha beta gamma"
     _search(store, q, ["pa"], limit=10)
     _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] > 0
+    assert uses[-1]["hits"] > 0
     want = _oracle(store, q, ["pa"], limit=10)
     real = store._bm25_token
 
@@ -749,7 +733,7 @@ def test_a_commit_after_the_second_token_read_does_not_mix_versions(tmp_path, lo
     other.close()
 
 
-def test_a_search_runs_without_the_cache_when_the_file_cannot_be_read(tmp_path, lowered):
+def test_a_search_runs_without_the_cache_when_the_file_cannot_be_read(tmp_path, uses):
     """A failed read of the file identity must not stop the search. The store keeps its own
     connection, so the search still finds the same hits."""
     store = _store(tmp_path)
@@ -757,46 +741,24 @@ def test_a_search_runs_without_the_cache_when_the_file_cannot_be_read(tmp_path, 
     q = "qxrare alpha beta gamma"
     want, _ = _search(store, q, ["pa"], limit=10)
     _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] > 0
+    assert uses[-1]["hits"] > 0
     os.replace(tmp_path / "doc.db", tmp_path / "away.db")
     got, _ = _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] == 0
+    assert uses[-1]["hits"] == 0
     assert _shape(got) == _shape(want)
     store.close()
 
 
-def test_a_failed_token_read_bypasses_the_cache(tmp_path, lowered):
+def test_a_failed_token_read_bypasses_the_cache(tmp_path, uses):
     store = _store(tmp_path)
     _skewed(store)
     store._bm25_token = _Source(None, None)
     for _ in range(2):
         _search(store, "qxrare alpha", ["pa"], limit=10)
-        assert lowered[-1]["cache_hits"] == 0 and lowered[-1]["cache_stores"] == 0
+        assert uses[-1]["hits"] == 0 and uses[-1]["stores"] == 0
 
 
-def test_a_term_is_cached_only_above_the_full_scan_bound(tmp_path, monkeypatch, lowered):
-    """``qxrare`` occurs 150 times. A term at the bound is not cached, a term above it is.
-    Every search here takes the pruned path, so it reads the arrays."""
-    store = _store(tmp_path)
-    _skewed(store)
-    cache = store._bm25_cache
-    monkeypatch.setattr(prune, "eligible", lambda *_args: True)
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 150)
-    monkeypatch.setattr(scope_mod, "WIDE_PART", 10**9)  # The documents of a narrow scope are kept at every bound (#1215).
-    for _ in range(2):
-        _search(store, "qxrare", ["pa"], limit=10)
-    # #781: the scope values have their own counts (tests/test_bm25_scope_stats.py).
-    assert {k: cache.counts[k] for k in ("stats_hits", "postings_hits", "stores")} == \
-        {"stats_hits": 0, "postings_hits": 0, "stores": 0}
-    assert lowered[-1]["cache_stores"] == 0 and lowered[-1]["cache_hits"] == 0
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", 149)
-    _search(store, "qxrare", ["pa"], limit=10)
-    assert lowered[-1]["cache_stores"] > 0 and cache.counts["stores"] >= 2
-    _search(store, "qxrare", ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] > 0 and cache.counts["stats_hits"] > 0
-
-
-def test_the_switch_is_read_when_the_store_is_made(tmp_path, monkeypatch, lowered):
+def test_the_switch_is_read_when_the_store_is_made(tmp_path, monkeypatch, uses):
     monkeypatch.setenv(cmod.SWITCH, "0")
     off = _store(tmp_path, "off.db")
     monkeypatch.delenv(cmod.SWITCH)
@@ -805,31 +767,10 @@ def test_the_switch_is_read_when_the_store_is_made(tmp_path, monkeypatch, lowere
     _skewed(off)
     for _ in range(2):
         _search(off, "qxrare alpha", ["pa"], limit=10)
-        assert lowered[-1]["cache_hits"] == 0 and lowered[-1]["cache_stores"] == 0
+        assert uses[-1]["hits"] == 0 and uses[-1]["stores"] == 0
 
 
-def test_a_pruned_search_falls_back_with_a_warm_cache(tmp_path, monkeypatch, lowered, caplog):
-    store = _store(tmp_path)
-    _skewed(store)
-    q = "qxrare alpha beta gamma"
-    want, _ = _search(store, q, ["pa"], limit=10)
-    _search(store, q, ["pa"], limit=10)
-    assert lowered[-1]["cache_hits"] > 0
-
-    def broken(*a, **k):
-        raise prune.PruneFallbackError("forced")
-
-    monkeypatch.setattr(scope_mod, "WIDE_PART", 10**9)  # The fault is in the joined read (#1215).
-    monkeypatch.setattr(prune, "_match_docs", broken)
-    caplog.set_level(logging.WARNING)
-    got, _ = _search(store, q, ["pa"], limit=10)
-    assert FALLBACK in caplog.text
-    assert _shape(got) == _shape(want) == _shape(_oracle(store, q, ["pa"], limit=10))
-
-
-@pytest.mark.parametrize("wide_part", [1, 10**9], ids=["arrays", "joined"])
-def test_cached_arrays_cannot_be_changed_by_the_search(tmp_path, monkeypatch, lowered, wide_part):
-    monkeypatch.setattr(scope_mod, "WIDE_PART", wide_part)
+def test_cached_arrays_cannot_be_changed_by_the_search(tmp_path):
     store = _store(tmp_path)
     _skewed(store)
     q = "qxrare alpha beta gamma"
@@ -837,7 +778,7 @@ def test_cached_arrays_cannot_be_changed_by_the_search(tmp_path, monkeypatch, lo
         _search(store, q, ["pa"], limit=10)
     gen = store._bm25_cache._gen
     assert gen.postings
-    assert any(name[0] == "scope" for name in gen.postings) == (wide_part == 1)
+    assert ("docs",) in gen.postings and "qxrare" in gen.postings
     assert not any(array.flags.writeable for arrays in gen.postings.values() for array in arrays)
 
 
@@ -882,17 +823,14 @@ def _open_cursor(store):
     return cursor
 
 
-@pytest.mark.parametrize("cf_max", ["low", "default"])
 @pytest.mark.parametrize("other_pack", [False, True], ids=["whole-index", "part-of-index"])
 @pytest.mark.parametrize("write", [_add_node, _change_count, _drop_term, _swap_nodes])
 def test_an_open_cursor_does_not_put_old_values_in_the_new_generation(
-        tmp_path, monkeypatch, caplog, write, other_pack, cf_max):
+        tmp_path, monkeypatch, write, other_pack):
     """An open cursor keeps an old snapshot on the store connection while another connection
     commits. The version token is already new. The search must not store values of the old
-    snapshot under it: every search equals the oracle, with no fallback to the full scan, and
+    snapshot under it: every search equals the oracle, and
     the new generation still fills and answers."""
-    if cf_max == "low":
-        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
     store = _store(tmp_path)
     _cursor_corpus(store, other_pack)
     q = "qxterm beta"
@@ -908,20 +846,14 @@ def test_an_open_cursor_does_not_put_old_values_in_the_new_generation(
     assert plain._bm25_cache is None
     want = _shape(_oracle(plain, q, ["pa"], limit=100))
     assert _shape(_search(plain, q, ["pa"], limit=100)[0]) == want
-    caplog.set_level(logging.WARNING)
     before = dict(counts)
     for step in ("during the cursor", "after the cursor", "again"):
         hits, warnings = _search(store, q, ["pa"], limit=100)
         assert _shape(hits) == want and warnings == [], step
         # The first search of the new generation already fills it, while the cursor is open.
-        assert counts["scope_stores"] > before["scope_stores"], step
+        assert counts["stores"] > before["stores"], step
         cursor.close()
-    assert FALLBACK not in caplog.text
-    # The scope statistics are cached at every bound, the term values only above it.
-    assert counts["scope_hits"] > before["scope_hits"]
-    if cf_max == "low":
-        for name in ("stores", "stats_hits", "postings_hits"):
-            assert counts[name] > before[name], name
+    assert counts["hits"] > before["hits"]
     writer.close()
     plain.close()
     store.close()
@@ -968,11 +900,10 @@ def test_the_read_connection_holds_no_snapshot_after_a_node_search(tmp_path, mon
             other.close()
         store.node_bm25_sync_pending()
 
-    for cf_max in (prune.FULL_SCAN_CF_MAX, -1):
-        monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", cf_max)
+    for step in ("cold", "warm"):
         hits, _ = _search(store, "qxterm beta", ["pa"])
         assert hits
-        assert_free(cf_max)
+        assert_free(step)
     kept = []
     for steps in range(1, 400, 7):
         read_conn.set_progress_handler(lambda: 1, steps)
@@ -1066,7 +997,7 @@ def test_a_path_through_a_link_opens_the_file_that_sqlite_opens(tmp_path, monkey
     for _ in range(2):
         hits, warnings = _search(store, "qxterm", ["pa"])
         assert [h["properties"]["text"] for h in hits] == ["qxterm linked"] and warnings == []
-    assert store._bm25_cache.counts["scope_hits"] > 0
+    assert store._bm25_cache.counts["hits"] > 0
     linked = os.stat(tmp_path / "real" / "doc.db")
     assert store._bm25_token._ident == (linked.st_dev, linked.st_ino)
     store.close()

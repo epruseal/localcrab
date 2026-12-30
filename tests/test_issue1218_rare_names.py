@@ -23,7 +23,6 @@ from opencrab.ontology.query import (
     _take_turns,
 )
 from opencrab.ontology.text_cues import RARE_NAME, RARE_NAME_DOCS, is_name, question_names
-from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
 DECOYS = [f"d{n:02d}" for n in range(12)]
@@ -304,12 +303,11 @@ def test_a_name_that_only_the_source_search_finds_stays_in_the_answer(tmp_path, 
 
 
 @needs_fts
-def test_the_pruned_search_gives_the_same_marks(tmp_path, monkeypatch):
+def test_a_cut_search_gives_the_same_marks(tmp_path):
     marks = _Marks(tmp_path / "s.db", [("a", f"zx90r 측정 {i}") for i in range(4)] + [("a", "측정 결과")] * 40)
     full = marks.stored("zx90r 측정")
-    monkeypatch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
-    pruned = marks.store.node_bm25_search("zx90r 측정", pack_ids=["a"], spaces=None, limit=8)[0]
-    assert pruned == full[:8] and _marked(pruned) == ["n000", "n001", "n002", "n003"]
+    cut = marks.store.node_bm25_search("zx90r 측정", pack_ids=["a"], spaces=None, limit=8)[0]
+    assert cut == full[:8] and _marked(cut) == ["n000", "n001", "n002", "n003"]
 
 
 @needs_fts

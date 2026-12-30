@@ -283,19 +283,19 @@ def test_a_query_without_a_withdrawal_runs_each_leg_once(env, monkeypatch, entry
 
 @needs_fts
 def test_the_settled_answer_uses_one_pack_set_everywhere(env, monkeypatch):
-    """확정된 계산의 BM25 통계와 캐시 키, pending 경고, 표준 식별자가 모두 남은 팩만 쓴다."""
+    """확정된 계산의 BM25 통계, pending 경고, 표준 식별자가 모두 남은 팩만 쓴다."""
     statistics, identities = [], []
-    real_stats, real_enrich = nbm._scope_statistics, canonical_ids.enrich
+    real_docs, real_enrich = nbm.PackDocs, canonical_ids.enrich
 
-    def stats(conn, session, pack_set, *args):
-        statistics.append(list(pack_set))
-        return real_stats(conn, session, pack_set, *args)
+    def docs(conn, table, vinst, packs, session):
+        statistics.append(list(packs))
+        return real_docs(conn, table, vinst, packs, session)
 
     def enrich(graph, items, *, pack_ids, failed):
         identities.append(set(pack_ids))
         return real_enrich(graph, items, pack_ids=pack_ids, failed=failed)
 
-    monkeypatch.setattr(nbm, "_scope_statistics", stats)
+    monkeypatch.setattr(nbm, "PackDocs", docs)
     monkeypatch.setattr(canonical_ids, "enrich", enrich)
     # 빠질 팩의 대기 키. 검색 시 소진을 꺼서 경고가 남게 한다.
     monkeypatch.setattr(type(env.docs), "_node_bm25_try_drain", lambda *a, **k: None)

@@ -81,7 +81,8 @@ def test_tokenize_mixed_cjk_ascii_emoji() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Equivalence: bm25._tokenize and reranker._tokenize both alias text_cues.tokenize
+# Equivalence: bm25._tokenize aliases text_cues.tokenize. The reranker counts with
+# text_cues.count_terms (tests/test_issue1427_term_counts.py).
 # ---------------------------------------------------------------------------
 
 _CASES = [
@@ -95,13 +96,14 @@ _CASES = [
 
 
 @pytest.mark.parametrize("text", _CASES)
-def test_bm25_and_reranker_tokenize_are_identical(text: str) -> None:
-    assert bm25._tokenize(text) == reranker._tokenize(text) == text_cues.tokenize(text)
+def test_the_counts_are_those_of_tokenize(text: str) -> None:
+    tokens = text_cues.tokenize(text)
+    assert text_cues.count_terms(text) == (len(tokens), {token: tokens.count(token) for token in tokens})
 
 
-def test_bm25_and_reranker_tokenize_is_the_same_function_object() -> None:
+def test_bm25_tokenize_is_the_same_function_object() -> None:
     assert bm25._tokenize is text_cues.tokenize
-    assert reranker._tokenize is text_cues.tokenize
+    assert reranker.count_terms is text_cues.count_terms
 
 
 # ---------------------------------------------------------------------------

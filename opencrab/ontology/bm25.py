@@ -311,7 +311,7 @@ class Respelled:
         self.terms: dict[Any, tuple[Counter[str], Counter[str]]] = {}
         self._said: dict[Any, tuple[set[str], set[str]]] = {}
 
-    def add(self, key: Any, terms: list[str], text: str, stored: Callable[[str], str] = str) -> None:
+    def add(self, key: Any, terms: Iterable[str], text: str, stored: Callable[[str], str] = str) -> None:
         own = read = Counter(terms)
         said = [(code, ways) for code in codes(self._question) if code.name in self._names and (ways := code.said(text))]
         names, as_asked = {code.name for code, _ways in said}, {code.name for code, ways in said if code.asked.lower() in ways}

@@ -35,10 +35,9 @@ from opencrab.common.provenance import text_properties
 from opencrab.observability.search_trace import observed
 from opencrab.ontology.bm25 import bm25_score, name_slots, query_idf
 from opencrab.ontology.code_spell import as_asked, named_codes
-from opencrab.ontology.text_cues import HANGUL_RE, WordCounts, found_cues
+from opencrab.ontology.text_cues import HANGUL_RE, WordCounts, count_terms, found_cues
 from opencrab.ontology.text_cues import RELATION_CUES as _RELATION_CUES
 from opencrab.ontology.text_cues import query_terms as _query_terms
-from opencrab.ontology.text_cues import tokenize as _tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -198,11 +197,12 @@ def _cross_scores(query: str, texts: Mapping[str, str], counts: WordCounts) -> _
     if not terms:
         return _CrossScores(dict.fromkeys(texts, 0.0))
     documents, df = counts
-    words = {key: _tokenize(as_asked(query, text[:_CROSS_CHARS])) for key, text in texts.items()}
-    idf = query_idf(documents, {term: df.get(term, 0) for term in terms}, forms, set().union(*words.values()))
-    mean = sum(map(len, words.values())) / max(len(words), 1)
+    want = {*terms, *forms, *(form.name for form in forms.values())}
+    words = {key: count_terms(as_asked(query, text[:_CROSS_CHARS]), want) for key, text in texts.items()}
+    idf = query_idf(documents, {term: df.get(term, 0) for term in terms}, forms, set().union(*(own for _length, own in words.values())))
+    mean = sum(length for length, _own in words.values()) / max(len(words), 1)
     slots = name_slots(forms)
-    scores = {key: bm25_score(terms, Counter(own), idf, len(own), mean, slots) for key, own in words.items()}
+    scores = {key: bm25_score(terms, own, idf, length, mean, slots) for key, (length, own) in words.items()}
     best = max(scores.values(), default=0.0)
     cross = _CrossScores({key: score / (best or 1.0) for key, score in scores.items()})
     ideal = bm25_score(terms, Counter(terms), idf, mean, mean, slots)

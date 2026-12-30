@@ -36,12 +36,12 @@ from opencrab.ontology.text_cues import (
     tokenize,
     words_and_names,
 )
-from opencrab.stores import _node_bm25_prune as prune
 from opencrab.stores import _node_bm25_sqlite as node_index
 from opencrab.stores import _source_fts_rank as source_rank
 from opencrab.stores._fts_words import known_words
 from opencrab.stores._source_fts_rank import phrases
 from tests import test_issue1322_sure_names as sure_tests
+from tests.bm25_reference import in_use as reference_in_use
 from tests.test_issue1322_sure_names import _add, _ask
 from tests.test_issue1322_sure_names import make as make  # noqa: F401 -- fixture
 from tests.test_issue1379_question_endings import store as store  # noqa: F401 -- fixture
@@ -251,23 +251,17 @@ def _nodes(hq: Any, question: str, limit: int = 5, **kw: Any) -> Any:
 
 
 @pytest.mark.parametrize("spaces", [None, ["evidence"]])
-def test_the_ways_to_search_the_nodes_agree(make, monkeypatch, caplog, spaces):  # noqa: F811
-    """가지치기, 전체 계산, 메모리 색인의 답이 같다. 찾는 범위 밖의 글은 답에 없고, 다른 공간의 글은 문서 빈도에 든다."""
+def test_the_ways_to_search_the_nodes_agree(make, monkeypatch, spaces):  # noqa: F811
+    """배열의 계산, 참조 구현, 메모리 색인의 답이 같다. 찾는 범위 밖의 글은 답에 없고, 다른 공간의 글은 문서 빈도에 든다."""
     rows = {f"r{i}": f"{written} 벨트 {'참고 ' * i}" for i, written in enumerate(WRITTEN)}
     hq = make({**OTHER, **NEAR, **rows, "mixed": "KT 부품 KT4417 상자", "z": "ZX90R과 YZX-R1"})
     _add(hq, {"away": "KT 4417 다른 공간"}, space="resource")
     _add(hq, {f"secret{i}": f"KT 4417 다른 팩 {i}" for i in range(20)}, pack="secret")
     questions = [*ASKED, "KT 부품 KT4417", "kt 4417 벨트", "ZX-90R yzxr1", "KT4417 ZX90R YZXR1", "벨트 참고"]
-    pruned: list[int] = []
-    select = prune.select
-    monkeypatch.setattr(prune, "select", lambda *a, **kw: pruned.append(1) or select(*a, **kw))
     for limit in (1, 3, 50):
         for question in questions:
-            with monkeypatch.context() as patch:
-                patch.setattr(prune, "FULL_SCAN_CF_MAX", -1)
-                cut = _told(_nodes(hq, question, limit, spaces=spaces))
-            with monkeypatch.context() as patch:
-                patch.setenv("OPENCRAB_BM25_PRUNE", "0")
+            cut = _told(_nodes(hq, question, limit, spaces=spaces))
+            with reference_in_use():
                 whole = _told(_nodes(hq, question, limit, spaces=spaces))
             with monkeypatch.context() as patch:
                 patch.setattr(hq, "_node_index_store", lambda: None)
@@ -275,7 +269,6 @@ def test_the_ways_to_search_the_nodes_agree(make, monkeypatch, caplog, spaces): 
             assert cut == whole == memory, (question, limit)
             found = {node for part in cut[0] for node, *_ in part}
             assert not any(node.startswith("secret") for node in found) and ("away" in found) <= (spaces is None)
-    assert len(pruned) == 3 * len(questions) and "fell back" not in caplog.text
 
 
 def test_another_form_takes_no_score_from_a_document(make):  # noqa: F811

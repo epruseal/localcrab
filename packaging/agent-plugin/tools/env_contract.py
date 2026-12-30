@@ -102,9 +102,6 @@ ENV_CONTRACT: dict[str, str] = {
     # #541: "0" sends BM25 searches to the memory window instead of the
     # SQLite node index (rollback switch, docs/issue-541-db-bm25.md 5.5).
     "OPENCRAB_BM25_DB_INDEX": "튜너블",
-    # #567: "0" turns off the exact top-k pruning and keeps the full DB index
-    # scan (rollback switch, docs/issue-567-bm25-prune.md 6.7).
-    "OPENCRAB_BM25_PRUNE": "튜너블",
     # #667: "0" turns off the in-process posting cache of the node BM25 search (rollback
     # switch, docs/issue-667-bm25-posting-cache.md). The store reads it when it is made.
     "OPENCRAB_BM25_CACHE": "튜너블",
