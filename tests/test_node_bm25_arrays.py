@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -310,15 +311,19 @@ def _write(store, texts, pack="pa"):
     assert store.node_bm25_sync_pending() == 0
 
 
-def test_equal_scores_that_differ_in_the_last_bit_of_the_sum(tmp_path):
-    """Words with equal counts give equal scores, but the arrays add them in another sequence."""
-    store, rng = _store(tmp_path), random.Random(1)
-    words = [f"w{chr(97 + i)}x" for i in range(12)]
-    picks = [sorted(rng.sample(range(12), 5)) for _ in range(60)]
+@pytest.mark.parametrize("seed", [1, 2])
+def test_equal_scores_that_differ_in_the_last_bit_of_the_sum(tmp_path, seed):
+    """Words with equal counts give equal scores, but the arrays add them in another sequence.
+
+    Without the margin, each of the eight questions gives another answer for one or more of the limits.
+    """
+    store, rng = _store(tmp_path), random.Random(seed)
+    words = [f"w{chr(97 + i)}x" for i in range(24)]
+    picks = [sorted(rng.sample(range(24), 9)) for _ in range(60)]
     _write(store, {f"n{i:03d}": " ".join(words[place] for place in pick)
-                   for i, pick in enumerate(both for each in picks for both in (each, [11 - place for place in each]))})
+                   for i, pick in enumerate(both for each in picks for both in (each, [23 - place for place in each]))})
     for _ in range(4):
-        question = " ".join(rng.sample(words, 12))
+        question = " ".join(rng.sample(words, 24))
         for limit in range(1, 30, 2):
             assert _whole(_search(store, question, ["pa"], limit=limit)) == _whole(_full(store, question, ["pa"], limit=limit))
 
@@ -385,7 +390,7 @@ def test_texts_past_the_length_limit_of_sqlite_are_read_as_rows(tmp_path, monkey
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, before)
 
 
-@pytest.mark.parametrize("mark", ["\x1e", "\x1f"])
+@pytest.mark.parametrize("mark", ["\x1e", "\x1f", "\x1eb\x1f"])
 def test_a_pack_name_can_have_a_separator_of_the_texts(tmp_path, mark):
     store = _store(tmp_path)
     names = ["pa", f"pa{mark}evidence", "pb"]
@@ -425,3 +430,20 @@ def test_the_counts_of_the_postings():
     conn.executemany("INSERT INTO v VALUES (?, ?)", [("a", 7), ("a", 3), ("a", 7), ("b", 3), ("b", 3), ("b", 9), ("d", -1), ("d", 2)])
     assert [[column.tolist() for column in arrays._postings(conn, "v", term)] for term in "abcd"] == [
         [[3, 7], [1, 2]], [[3, 9], [2, 1]], [[], []], [[-1, 2], [1, 1]]]
+
+
+def test_the_sum_is_the_score_of_each_document(tmp_path):
+    """Each kind of form of a name, in terms that the question repeats, adds what ``bm25_score`` adds."""
+    store, rng = _store(tmp_path), random.Random(3)
+    words = [f"w{chr(97 + i)}x" for i in range(10)]
+    _write(store, {f"n{i:02d}": " ".join(rng.choices(words, k=rng.randint(1, 12))) for i in range(50)})
+    slots = {word: (f"name{i % 2}", i // 2) for i, word in enumerate(words[:8])}
+    assert {place for _name, place in slots.values()} == {0, 1, 2, 3}
+    q_terms = words + words[::2] + words[:4]
+    with store._tx() as conn:
+        docs = arrays.PackDocs(conn, nbm.DOCS, nbm.VINST, ["pa"], None)
+        idf = {word: rng.uniform(0.1, 3) for word in words}
+        ranking = arrays.Ranking(docs, q_terms, idf, slots, spaces=None, row_cond=None, without=[])
+        counts = [Counter({word: n for word in words for at, n in zip(*docs.holding(word)) if at == place}) for place in range(50)]
+    want = [bm25_mod.bm25_score(q_terms, held, idf, dl, docs.avgdl, slots) for held, dl in zip(counts, docs.dl)]
+    assert ranking._margin < 1e-4 and ranking._part.tolist() == pytest.approx(want, abs=ranking._margin)
