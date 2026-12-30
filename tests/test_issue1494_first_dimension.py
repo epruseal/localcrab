@@ -17,8 +17,8 @@ import pytest
 
 from opencrab.stores.sqlite_vec_store import SqliteVecStore, VectorTableMismatchError, _declared_dim
 from tests._version_env import PACK
-from tests.test_issue1165_vector_slot import full, slots, sync
 from tests.test_issue932_http_shutdown import _five_files, _Served, embedding  # noqa: F401
+from tests.test_issue1165_vector_slot import full, slots, sync
 from tests.test_prepared_load import world  # noqa: F401
 from tests.test_single_incremental_load import _chunk, _node
 
