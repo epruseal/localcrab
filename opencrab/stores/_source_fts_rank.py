@@ -43,6 +43,7 @@ from opencrab.ontology.text_cues import (
     can_follow,
     code_ends,
     is_name,
+    is_ordinal,
     names_before_endings,
     names_before_words,
     question_words,
@@ -955,7 +956,7 @@ def rank(
     words = phrases(query)
     if not words:
         return _EMPTY
-    names = {word: name.lower() for word in words if (name := _own_name(word))}
+    names = {word: name.lower() for word in words if (name := _own_name(word)) and not is_ordinal(name)}
     # Only these can be absent (#1302). A row or a node can hold another added name (#1335) in a form that no search
     # counts for it: "MP3" in "MP3플레이어". The search counts each form of a name before an ending (#1379).
     ended = {token: name.lower() for token, name in names_before_endings(query).items()}

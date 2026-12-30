@@ -15,6 +15,7 @@ from _vec_helpers import build_vector_store
 
 from opencrab.ontology import query as query_module
 from opencrab.ontology.query import HybridQuery, _vote
+from opencrab.ontology.text_cues import RARE_NAME, SURE_NAMES
 from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 from tests._version_pg_env import PG_URL
 from tests._version_search_env import SearchEnv
@@ -226,3 +227,48 @@ def test_a_name_in_every_place_changes_nothing():
 def test_a_name_in_a_place_without_a_pack_chooses_no_pack():
     """팩이 없는 결과는 읽기 범위 밖이라 실제 순위에는 없다."""
     assert _vote([{"node_id": "x", "text": "AB125"}], QUESTION) is None
+
+
+@pytest.mark.parametrize("word", ["1st", "2nd", "3rd", "4th", "11th", "112th", "121st", "125cc", "64bit", "32bit"])
+def test_an_ordinal_or_a_measure_is_no_name(word):
+    """차례와 단위가 붙은 수는 혼자서도, 앞 낱말과 함께도 이름이 아니다(#1433)."""
+    from opencrab.ontology.code_spell import codes, spaced_codes
+    from opencrab.ontology.text_cues import is_measure, sure_names
+
+    for token in (word, word.upper()):
+        text = f"KT {token}"
+        assert is_measure(token) and not sure_names(token)
+        assert not sure_names(text) and not codes(text) and not spaced_codes(text)
+
+
+@pytest.mark.parametrize("name", ["7Zip", "2FA", "AB125", "LM358N", "KT125cc", "KZ1000ST", "KZ 1000ST", "KZ 11ST"])
+def test_a_name_with_a_number_stays_a_name(name):
+    """수로 시작하는 이름과 붙여 쓴 품번은 이름이고, 붙여 쓴 품번은 띄어 쓴 글에서도 찾는다(#1433)."""
+    from opencrab.ontology.text_cues import name_finder
+
+    find = name_finder(name)
+    assert find and find(f"새 {name}은", "")
+    word, number = name[:2], name[2:].strip()
+    assert name[0].isdigit() or find(f"{word} {number} 자료", "") and find(f"{word}{number} 자료", "")
+
+
+def test_an_ordinal_does_not_raise_a_result_or_choose_a_pack(fill):
+    """차례만 맞은 설명서는 이름의 자리(#1218, #1322)를 받거나 팩을 고르지 않는다(#1433)."""
+    question, manual = "What is the 2nd law", "2nd edition of handbook 패드 부품 번호"  # 벡터 검색에서는 멀다
+    hq = fill({NAMED: {"manual": manual}, OTHER: {f"law{i}": f"What is the law {i}" for i in range(12)}})
+    nodes = hq._bm25_search_with_warnings(question, pack_ids=[NAMED, OTHER], spaces=None, limit=20)[0]
+    sources = hq._fts_search(question, None, 20, pack_ids=[NAMED, OTHER])
+    found = [h for h in (*nodes, *sources) if h["node_id"] == "manual"]
+    assert found and not any(mark in h for h in found for mark in (RARE_NAME, SURE_NAMES))
+    assert not _counted(question, text=manual)
+    outcome = _ask(hq, question, limit=2)
+    assert "manual" not in _ids(outcome) and outcome.selected_packs[0]["pack_id"] == OTHER
+
+
+@pytest.mark.parametrize("limit", [1, 10])
+def test_numbers_with_a_separator_do_not_find_the_joined_code(fill, limit):
+    """숫자 사이의 구분자는 이름의 일부다. "KT-44-17"은 "KT4417"만 적은 글을 찾지 않는다(#1437)."""
+    hq = fill({NAMED: {"split": "KT-44-17 참고", "joined": "KT4417 자료"}, OTHER: {"far": "KT4417"}})
+    nodes = hq._bm25_search_with_warnings("KT-44-17", pack_ids=[NAMED, OTHER], spaces=None, limit=limit)[0]
+    sources = hq._fts_search("KT-44-17", None, limit, pack_ids=[NAMED, OTHER])
+    assert {h["node_id"] for hits in (nodes, sources) for h in (*hits, *getattr(hits, "more", ()))} == {"split"}

@@ -193,6 +193,7 @@ def _respelled(
     also meet the SQL condition ``accepted``. The last value is true when they are too many to read.
     """
     from opencrab.ontology.bm25 import MOST_RESPELLED, Respelled, _node_text
+    from opencrab.ontology.pack_provenance import scope_pack_id
     from opencrab.ontology.text_cues import code_phrases, count_terms
 
     found = Respelled(question, q_terms)
@@ -225,6 +226,8 @@ def _respelled(
         (json.dumps(list(held)),),
     ):
         node, (upd, ok) = row_to_node(row), held[row["doc_key"]]
+        if scope_pack_id(node) not in pack_set:
+            continue
         text = _node_text(node)[:max_text_chars]
         found.add(key := (row["space"], row["node_id"]), count_terms(text, stored=fts_term)[1], text, fts_term)
         if ok:
@@ -777,6 +780,7 @@ def _search(
         rare_names,
         unread_names,
     )
+    from opencrab.ontology.code_spell import split_names
     from opencrab.ontology.pack_provenance import scope_pack_id
     from opencrab.ontology.text_cues import (
         SURE_NAMES,
@@ -851,7 +855,8 @@ def _search(
     absent = None if n_seen else absent_names(question, scope_df, forms)
     if absent and too_many:
         absent -= unread_names(question)  # One of them has these documents.
-    rare_terms = {term for terms in rare.values() for term in terms}
+    # Only Respelled checks the separators in a split name like "KT-44-17".
+    rare_terms = {term for terms in rare.values() for term in terms} - split_names(question)
     sure = sure_names(question) & rare.keys()
     common = common_names(question, scope_df, forms, rare, too_many)
     counts = docs.count, {token: scope_df.get(term, 0) for token, term in zip(tokens, q_terms)}
@@ -864,7 +869,7 @@ def _search(
     def named(hits: list[dict[str, Any]]) -> list[Scored]:
         """The scored documents with a rare sure name that are not in ``hits`` (#1322). A rare name has few."""
         seen = {(hit["space"], hit["node_id"]) for hit in hits}
-        said = {term for name in sure for term in rare[name]}
+        said = {term for name in sure for term in rare[name]} & rare_terms
         scored = own_scores(key for key in updated if key not in seen and SURE_NAMES in name_marks(
             respelled.held(key), rare, sure, respelled.as_asked(key)))
         seen.update(updated)

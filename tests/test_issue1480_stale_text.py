@@ -113,3 +113,17 @@ def test_a_posting_list_past_the_text_limit_of_sqlite_is_read_as_rows(store):
         assert _ask(store, "steel", limit=1) == expected
     finally:
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, before)
+
+
+def test_moved_node_does_not_change_the_old_pack_score(store, monkeypatch):
+    """다른 팩으로 옮긴 행의 새 글은 옛 팩의 코드 빈도를 바꾸지 않는다."""
+    _write(store, [_node("kept", "KT4417", "pa"), _node("moved", "KT-4417", "pa")])
+    monkeypatch.setattr(store, "_node_bm25_try_drain", lambda *args, **kw: None)
+
+    def score(text):
+        _write(store, [_node("moved", text, "pb")], drain=False)
+        hits, _, warnings = _ask(store, "KT4417")
+        assert warnings and [h["node_id"] for h in hits] == ["kept"]
+        return hits[0]["score"]
+
+    assert score("KT-4417") == score("안내")

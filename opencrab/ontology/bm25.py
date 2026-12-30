@@ -334,7 +334,8 @@ class Respelled:
 
     def held(self, key: Any) -> set[str]:
         """Each term that the document has in one of the two readings, and its split names."""
-        return self._said[key][0].union(*self.terms[key])
+        own, read = self.terms[key]
+        return (own.keys() | read.keys()) - self._names | self._said[key][0]
 
     def as_asked(self, key: Any) -> set[str]:
         """``held`` without the forms that the question does not have. "KT4417" does not say "KT-4417" here."""
