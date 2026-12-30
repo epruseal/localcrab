@@ -1221,8 +1221,9 @@ class SharedSqliteFile:
             virtuals.append(nbm.FTS)
         if vec is None or not vec.available:
             raise PackWriteRejectedError("single SQLite vector store is unavailable")
-        vec._check_existing_table(conn)
-        require(vec._table, ddl=vec._create_table_sql(with_bit=vec._has_bit_column))
+        dim = vec._check_existing_table(conn)
+        vec._awaits_dimension(conn)  # Another process can have made the empty table again (#1494).
+        require(vec._table, ddl=vec._create_table_sql(with_bit=vec._has_bit_column, dim=dim))
         vector_name = next(name for (name,) in conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'")
                            if ascii_identifier(name) == ascii_identifier(vec._table))
         virtuals.append(vector_name)

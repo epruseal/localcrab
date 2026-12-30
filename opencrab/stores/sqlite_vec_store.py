@@ -172,10 +172,11 @@ class VectorTableMismatchError(RuntimeError):
         self.expected_dim = expected_dim
         self.found = list(found)
         listing = ", ".join(f"{name}(차원 {dim})" for name, dim in self.found) or "없음"
-        advice = (
-            "설정을 DB에 맞추거나 DB를 설정에 맞게 다시 게시한다. 아직 쓴 것이 없는 새 설치이면 single.db, billing.db, "
+        fresh = "" if reason == "dim" else (
+            " 아직 쓴 것이 없는 새 설치이면 single.db, billing.db, "
             "ledger.json, manifest.json, marker.json, single.db.lifetime.lock을 치우고 'opencrab init'을 다시 실행해도 된다."
-        ) if shared else (
+        )
+        advice = f"설정을 DB에 맞추거나 DB를 설정에 맞게 다시 게시한다.{fresh}" if shared else (
             "설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 VECTOR_DB_FILE로 다른 파일을 고른다."
         )
         super().__init__(
@@ -523,6 +524,8 @@ class _SpaceRows(NamedTuple):
 class SqliteVecStore(_SqliteConnMixin):
     """sqlite-vec (vec0) adapter with the public interface of PgVectorStore."""
 
+    # The table is empty and has another dimension. The first vector decides (#1494, `_take_dimension`).
+    _dim_open = False
     # Rows below which no ANN row file is written (#956): a full build of so few rows is fast.
     _ANN_FILE_MIN_ROWS = 4096
 
@@ -670,28 +673,29 @@ class SqliteVecStore(_SqliteConnMixin):
         # sets this; made explicit so the WAL multi-writer contract is in-code.)
         conn.execute("PRAGMA busy_timeout=5000")
 
-    def _create_table_sql(self, with_bit: bool = False) -> str:
+    def _create_table_sql(self, with_bit: bool = False, dim: int | None = None) -> str:
+        dim = dim or self._dim
         # The bit column is declared WITHOUT distance_metric — hamming is the
         # implied (and only) metric for bit vectors; an explicit
         # `distance_metric=hamming` fails vec0's column parser (0.1.9 preflight).
-        bit_col = f"embedding_bit bit[{self._dim}], " if with_bit else ""
+        bit_col = f"embedding_bit bit[{dim}], " if with_bit else ""
         return (
             f"CREATE VIRTUAL TABLE IF NOT EXISTS {self._table} USING vec0("
             "node_id TEXT PRIMARY KEY, "
             "pack_id TEXT partition key, "
-            f"embedding float[{self._dim}] distance_metric=cosine, "
+            f"embedding float[{dim}] distance_metric=cosine, "
             f"{bit_col}"
             "+document TEXT, "
             "+metadata TEXT"
             ")"
         )
 
-    def _check_existing_table(self, conn: Any) -> None:
+    def _check_existing_table(self, conn: Any) -> int | None:
         """게시 DB의 vec0 표와 설정(이름, 차원)을 대조해 다르면 표를 만들기 전에 거부한다(#671 B7).
 
         읽기만 한다. 판정 순서는 R1(name), R3(kind), R4(unreadable), R2(dim)이다. 같은 이름의 객체도
         vec0 표도 없는 새 DB는 통과시켜 종전처럼 첫 생성을 한다. 이름은 SQLite 식별자 규칙대로 ASCII 대소문자를
-        구분하지 않고 비교한다.
+        구분하지 않고 비교한다. 빈 표의 차원은 아직 정해지지 않은 것이므로 거부하지 않는다(#1494). 표의 차원을 돌려준다.
         """
         from opencrab.stores._single_file import ascii_identifier
 
@@ -706,15 +710,41 @@ class SqliteVecStore(_SqliteConnMixin):
         if not named:
             if found:
                 raise VectorTableMismatchError("name", self._table, self._dim, found, shared=self._shared is not None)
-            return
-        _, kind, sql = named[0]
+            return None
+        name, kind, sql = named[0]
         if kind != "table" or not _is_vec0(sql):
             raise VectorTableMismatchError("kind", self._table, self._dim, found, shared=self._shared is not None)
         declared = _declared_dim(sql)
         if declared is None:
             raise VectorTableMismatchError("unreadable", self._table, self._dim, found, shared=self._shared is not None)
-        if declared != self._dim:
+        if declared != self._dim and conn.execute(f'SELECT 1 FROM main."{name}_rowids" LIMIT 1').fetchone():  # noqa: S608
             raise VectorTableMismatchError("dim", self._table, self._dim, found, shared=self._shared is not None)
+        return declared
+
+    def _awaits_dimension(self, conn: Any) -> bool:
+        """Is the table still empty with another dimension (#1494)? Another process can have decided since the open."""
+        if self._dim_open:
+            self._has_bit_column = self._detect_bit_column(conn)
+            open_now = self._check_existing_table(conn) != self._dim
+            if conn.in_transaction:  # A rollback can take this state back.
+                return open_now
+            self._dim_open = open_now
+        return self._dim_open
+
+    def _take_dimension(self, conn: Any) -> None:
+        """Before the first vector: make the empty table again with the configured dimension (#1494)."""
+        if not self._dim_open:
+            return
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        if self._awaits_dimension(conn):
+            rowids = f"{self._table}_rowids"
+            seq = conn.execute("SELECT seq FROM main.sqlite_sequence WHERE name = ? COLLATE NOCASE", (rowids,)).fetchone()
+            conn.execute(f"DROP TABLE main.{self._table}")
+            conn.execute(self._create_table_sql(with_bit=self._ann == "binary"))
+            if seq is not None:  # The ANN cache of another process knows a row by its number.
+                conn.execute("INSERT INTO main.sqlite_sequence (name, seq) VALUES (?, ?)", (rowids, seq[0]))
+            self._has_bit_column = self._detect_bit_column(conn)
 
     def _is_pending(self, conn: Any) -> bool:
         """새 설치의 "벡터 표가 아직 없음" 표식이 있으면 참이다(#973)."""
@@ -749,11 +779,11 @@ class SqliteVecStore(_SqliteConnMixin):
         """
         from opencrab.stores._sqlite_base import ddl_is_noop
 
-        self._check_existing_table(conn)
+        dim = self._check_existing_table(conn)
         has_bit = self._detect_bit_column(conn)
-        if self._is_pending(conn) or not ddl_is_noop(conn, [self._create_table_sql(with_bit=has_bit)]):
+        if self._is_pending(conn) or not ddl_is_noop(conn, [self._create_table_sql(with_bit=has_bit, dim=dim)]):
             return None
-        return {"_has_bit_column": has_bit, "_available": True}
+        return {"_has_bit_column": has_bit, "_dim_open": dim != self._dim, "_available": True}
 
     def _init_db(self) -> None:
         # issue #141 항목 2: CREATE TABLE 을 write.lock 으로 감싼다(재진입
@@ -767,7 +797,7 @@ class SqliteVecStore(_SqliteConnMixin):
                 with self._bootstrap_lock():
                     conn = self._conn
                     if self._guard_existing_table:
-                        self._check_existing_table(conn)
+                        self._dim_open = self._check_existing_table(conn) not in (None, self._dim)
                     # New/empty DBs get the bit column at CREATE when ann=binary; an
                     # EXISTING float-only table is left untouched (IF NOT EXISTS) — vec0
                     # cannot ALTER TABLE ADD COLUMN, so pre-existing DBs are upgraded by
@@ -927,8 +957,9 @@ class SqliteVecStore(_SqliteConnMixin):
         validate_lengths(texts, metadatas, ids)
         clean_meta = [sanitize_metadata(m) for m in metadatas]
         vectors = self._embed(texts)
-        insert_sql = self._insert_sql()
         with self._tx() as conn:
+            self._take_dimension(conn)
+            insert_sql = self._insert_sql()
             self._require_version_free(conn, ids)
             self._require_pack_owners([slot_owner(meta) for meta in clean_meta])
             for _id, text, meta, vec in zip(ids, texts, clean_meta, vectors):
@@ -991,8 +1022,10 @@ class SqliteVecStore(_SqliteConnMixin):
             validate_vector_values(vectors)
         reject_batch_pack_conflicts(ids, metadatas)
         clean_meta = [sanitize_metadata(m) for m in metadatas]
-        insert_sql = self._insert_sql()
         with self._tx() as conn:
+            if ids:
+                self._take_dimension(conn)
+            insert_sql = self._insert_sql()
             self._require_version_free(conn, ids)
             owners = self._slot_owners(conn, ids)
             self._require_pack_owners([slot_owner(meta) for meta in clean_meta] + list(owners.values()))
@@ -1212,6 +1245,10 @@ class SqliteVecStore(_SqliteConnMixin):
             pack_only = False
         by_space = _space_filter_for_terms(terms, row_predicate)
         qvec = self._embed([query_text])[0]
+        # vec0 takes no vector of another length, also in an empty table. The ANN cache reads its epoch before
+        # its snapshot, so this read comes before both.
+        if self._awaits_dimension(self._conn):
+            return []
 
         # issue #147 §3.4(c): large-scope fallback. `pack_values` here can be
         # `readable_pack_ids(principal)` — every non-private pack in the
@@ -3180,8 +3217,9 @@ class SqliteVecStore(_SqliteConnMixin):
         clean = validate_import_records(records, pack_id=pack_id, dim=self._dim)
         if not clean:
             return []
-        insert_sql = self._insert_sql()
         with self._tx() as conn:
+            self._take_dimension(conn)
+            insert_sql = self._insert_sql()
             self._require_version_free(conn, [record["id"] for record in clean])
             self._require_pack_owners([pack_id])
             for record in clean:

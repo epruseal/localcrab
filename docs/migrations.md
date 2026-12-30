@@ -1059,7 +1059,7 @@ PostgreSQL은 `VACUUM`이 지나간 페이지만 색인만으로 읽는다. 엣�
 | 사용자가 없다 | 같은 `LOCAL_DATA_DIR`로 `opencrab init`을 실행한다. 초기화한 폴더가 따로 있으면 경로를 고친다 |
 | 남은 파일에 내용이나 그 등록이 있는데 `graph.db`나 `doc_store.db`가 없다 | 백업에서 되살린다. 그 내용 없이 계속하려면 그 이름의 빈 파일을 직접 만들고 서비스를 한 번 시작한다. 표는 그때 생긴다 |
 | `graph.db`나 `doc_store.db`가 있는데 `opencrab.db`가 없다 | 백업에서 되살린다. 원래 등록부가 없던 옛 설치이면 `opencrab init`을 실행한다. `OPENCRAB_BOOTSTRAP_ON_EMPTY=1`은 이 폴더에 사용자를 만들지 않는다. 폴더의 이름에 `%XX`가 있으면 [31절](#31-xx나-가-있는-데이터-폴더)을 먼저 본다 |
-| 벡터 표의 이름이나 차원이 `VECTOR_COLLECTION`, `EMBED_DIM`과 다르다 | 설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 `VECTOR_DB_FILE`로 다른 파일을 고른다. 옛 `chroma/`가 남아 있으면 [6절](#6-chroma에서-sqlite-vec로)의 거부가 먼저다 |
+| 벡터 표의 이름이 `VECTOR_COLLECTION`과 다르거나, 벡터가 든 표의 차원이 `EMBED_DIM`과 다르다 | 설정을 DB에 맞춘다. 다른 컬렉션을 새로 만들려면 `VECTOR_DB_FILE`로 다른 파일을 고른다. 옛 `chroma/`가 남아 있으면 [6절](#6-chroma에서-sqlite-vec로)의 거부가 먼저다 |
 | `LOCAL_DATA_DIR`에 심볼릭 링크와 그 뒤의 `..`가 있어 두 폴더로 읽힌다(#702). 살펴볼 권한이 없는 폴더 뒤에 `..`가 있는 값도 같다 | 전에는 `opencrab.db`, `billing.db`, `write.lock`, `delete-pack-journals/`가 `..`를 글자로 접은 폴더에, 나머지가 링크를 푼 폴더에 생겼다. 서비스를 멈추고 두 폴더를 각각 `LOCAL_DATA_DIR`에 절대 경로로 적어 백업한다. DB는 곁파일(`-wal`, `-journal`)까지, `delete-pack-journals/`는 통째로 한 폴더에 모으고 그 절대 경로를 `LOCAL_DATA_DIR`에 적는다. 양쪽에 같은 이름의 파일이 있으면 어느 것이 쓰던 것인지 확인하기 전에는 덮어쓰지 않는다 |
 | 폴더를 살펴볼 수 없다(#700) | 문장 끝의 괄호가 이유다. 권한이면 프로세스의 사용자가 그 폴더를 읽고 상위 폴더를 지날 수 있게 한다. 순환하는 링크이면 링크를 고친다 |
 
@@ -1128,7 +1128,7 @@ REST 앱(`apps/api`)은 이제 CLI와 같은 곳에서 설정을 읽는다(#88).
 - **`init` 전의 다른 명령은 새 폴더에 파일을 만들지 않는다.** `status`, `user add`, `user list`, `token list`, `packs repair-registry`, `packs repair-anchors`, `extract --dry-run`은 전에 빈 DB를 만들었다. 이제 `extract --dry-run`은 저장소를 열지 않고 미리보기를 하고, 나머지는 종료 코드 1로 끝난다. 위 표에서 전과 같은 설정은 그대로다.
 - 단일 파일은 노드와 원문을 벡터까지 한 번에 저장한다. 임베딩 서버도 `gguf`도 없으면 쓰기를 거부한다. 다섯 파일은 벡터 없이 저장했다. `scripts/import_obsidian_vault.py`는 임베딩 없이도 저장한다(#1212의 줄). 로컬 모델만 쓰는 설정에서는 그 모델을 쓸 수 없으면 가져오기를 시작하지 않는다(#1477).
 - 단일 파일로 시작한 뒤에는 `VECTOR_BACKEND=pgvector`를 켤 수 없다. 저장소 전체를 PostgreSQL로 옮기는 절차는 [7절](#7-sqlite에서-postgresql로)에 있고 단일 파일도 받는다. 벡터만 PostgreSQL에 두는 구성은 [3.0.0에서 지원이 끝난다](#300에서-지원이-끝나는-배치).
-- 벡터 표는 벡터 저장소를 처음 열 때 만든다. `opencrab status`나 질의도 연다. 그 전에는 `EMBED_DIM`과 `VECTOR_COLLECTION`을 바꿀 수 있다. 그 뒤에 바꾸면 거부한다. 아직 쓴 것이 없으면 위 표의 여섯 파일을 치우고 `opencrab init`을 다시 실행한다. `VECTOR_ANN=binary`가 쓰는 열도 이때만 생긴다. 나중에 더하는 스크립트는 단일 파일을 거부한다. 빈 표 `vector_table_pending`이 아직 만들지 않았다는 표식이다. 이 표식도 벡터 표도 없으면 유실로 보고 열지 않는다.
+- 벡터 표는 벡터 저장소를 처음 열 때 만든다. `opencrab status`나 질의도 연다. `VECTOR_COLLECTION`은 그 뒤에 바꾸면 거부한다. 아직 쓴 것이 없으면 위 표의 여섯 파일을 치우고 `opencrab init`을 다시 실행한다. `EMBED_DIM`은 벡터가 하나도 없는 동안 바꿀 수 있다. 첫 벡터를 쓸 때 표를 그 차원으로 다시 만든다(#1494, [벡터 저장소 문서](./vector-backends.md)의 "표의 차원"). 벡터가 있으면 거부한다. `VECTOR_ANN=binary`가 쓰는 열은 표를 만들 때만 생긴다. 나중에 더하는 스크립트는 단일 파일을 거부한다. 빈 표 `vector_table_pending`이 아직 만들지 않았다는 표식이다. 이 표식도 벡터 표도 없으면 유실로 보고 열지 않는다.
 - `opencrab init`이 토큰을 보이기 전에 끊겼으면 다시 실행한 뒤 `opencrab user list`로 사용자를 찾아 `opencrab token issue <사용자 id>`로 새 토큰을 만든다. 강제로 종료했으면 데이터 폴더에 `single-root.work-`로 시작하는 폴더가 남을 수 있다. 지워도 된다.
 - `scripts/import_obsidian_vault.py`는 `--local-data-dir`로 받은 폴더의 사용자로 쓴다. 전에는 설정의 폴더에서 사용자를 찾아, 두 폴더의 사용자가 다르면 실패했다.
 - `scripts/import_obsidian_vault.py`는 위키링크 엣지를 노트를 모두 쓴 뒤에 쓴다(#1159). 전에는 뒤에 처리하는 노트로 가는 링크를 첫 가져오기에서 저장하지 못했다. 한 번만 가져온 vault는 다시 가져오면 빠진 링크가 채워진다.
@@ -1242,7 +1242,7 @@ opencrab storage import --undo --apply
 - 끊긴 사이에 옮길 파일이 바뀌었으면 다시 실행해도 옮기지 않고 종료 코드 2로 끝난다. 그때는 서비스를 멈춘 채 손으로 다섯 파일로 돌린다. `single.db`는 `single-root.undone-<시각>/`이나 `single-root.new/`에만 있어야 한다. 보존 폴더의 파일과 같은 이름이 제자리에도 있으면 링크가 둘인 같은 파일이다. 그때는 보존 폴더의 것을 지운다.
   - 가져오기: `five-files.before-import/`의 파일을 제자리로 옮긴다. 그다음 `manifest.json`, `marker.json`, `single.db.lifetime.lock`, `single-root.new/`, `ledger.json`을 지운다. 새 DB는 아직 아무도 쓰지 않았다.
   - 되돌리기: `five-files.before-import/`에 남은 파일을 제자리로 옮긴다. 그다음 `single-root.new/`를 지우고 `ledger.json`을 `single-root.undone-<시각>/`으로 옮긴다.
-- 거부하는 폴더: 이미 단일 파일이다, `SINGLE_SQLITE_FILE`을 적었다, DB 파일이 없어졌거나 사용자가 없다([19절](#19-덜-갖춰진-데이터-폴더의-거부)), DB 파일이 링크이거나 링크 수가 둘 이상이다, `delete-pack-journals/`에 저널이 있다, 두 DB에 이름이 같은 객체가 있다, 벡터 표가 `EMBED_DIM`이나 `VECTOR_COLLECTION`과 다르다, 그래프가 옛 형식이다(`scripts/migrate_graph_identity.py`를 먼저 실행한다), 그래프가 알 수 없는 형식이다(출력한 이유의 표, 색인, 뷰를 본다), 원본 표가 없다, 소유 팩이 빠진 행이 있거나 벡터 소유를 셀 수 없다(`--accept-unowned`를 주지 않았을 때), 보존 폴더에 파일이나 링크가 있거나 그 목록을 읽지 못한다, 단일 파일 배치의 이름(`manifest.json` 등)이나 설정이 쓰지 않는 `vectors.db`가 있다, 폴더 안의 벡터 DB가 다른 파일 시스템에 있다.
+- 거부하는 폴더: 이미 단일 파일이다, `SINGLE_SQLITE_FILE`을 적었다, DB 파일이 없어졌거나 사용자가 없다([19절](#19-덜-갖춰진-데이터-폴더의-거부)), DB 파일이 링크이거나 링크 수가 둘 이상이다, `delete-pack-journals/`에 저널이 있다, 두 DB에 이름이 같은 객체가 있다, 벡터 표의 이름이 `VECTOR_COLLECTION`과 다르거나 벡터가 든 표의 차원이 `EMBED_DIM`과 다르다, 그래프가 옛 형식이다(`scripts/migrate_graph_identity.py`를 먼저 실행한다), 그래프가 알 수 없는 형식이다(출력한 이유의 표, 색인, 뷰를 본다), 원본 표가 없다, 소유 팩이 빠진 행이 있거나 벡터 소유를 셀 수 없다(`--accept-unowned`를 주지 않았을 때), 보존 폴더에 파일이나 링크가 있거나 그 목록을 읽지 못한다, 단일 파일 배치의 이름(`manifest.json` 등)이나 설정이 쓰지 않는 `vectors.db`가 있다, 폴더 안의 벡터 DB가 다른 파일 시스템에 있다.
 - 새 파일의 권한은 소유자만 읽고 쓰는 0600이다. 다른 사용자가 폴더를 함께 쓰고 있었으면 가져온 뒤 권한을 맞춘다.
 - `VECTOR_DB_FILE`이 데이터 폴더 밖이면 내용만 복사하고 그 파일은 제자리에 둔다. 가져온 뒤의 코드는 그 파일을 읽지 않는다. 되돌리면 다시 읽는다.
 - 되돌리기는 이 명령이 만든 단일 파일과 보존 폴더의 옛 파일이 모두 있을 때만 된다. `opencrab init`이나 `scripts/merge_sqlite_stores.py`가 만든 root는 거부한다.

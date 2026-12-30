@@ -1,0 +1,446 @@
+"""#1494: 빈 벡터 표의 차원은 정해진 것이 아니다. 첫 벡터를 쓸 때 ``EMBED_DIM``으로 정한다."""
+
+from __future__ import annotations
+
+import copy
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import uuid
+from contextlib import closing
+
+import pytest
+
+from opencrab.stores.sqlite_vec_store import SqliteVecStore, VectorTableMismatchError, _declared_dim
+from tests.test_issue932_http_shutdown import _five_files, _Served, embedding  # noqa: F401
+
+PG_URL = os.environ.get("OPENCRAB_PG_TEST_URL")
+RIGHT, WRONG = 8, 4
+
+
+# ---------------------------------------------------------------------------
+# 실제 명령
+# ---------------------------------------------------------------------------
+
+
+class _Install:
+    def __init__(self, tmp_path, server, layout):
+        self.tmp, self.server, self.layout = tmp_path, server, layout
+        if layout == "five":
+            self.data, self.secret = _five_files(tmp_path)
+        else:
+            self.data, self.secret = tmp_path / "data", ""
+            out = self.run("init")
+            assert out.returncode == 0, out.stderr
+            self.secret = re.search(r"[\w-]{24,}", out.stdout.partition("save it now")[2]).group()
+
+    def env(self, dim):
+        dropped = ("OPENCRAB_", "LOCAL_", "MCP_", "OPENAI_", "EMBED", "VECTOR_", "SINGLE_", "WRITE_LOCK", "STORAGE_")
+        return {**{k: v for k, v in os.environ.items() if not k.startswith(dropped)},
+                "HOME": str(self.tmp), "LOCALCRAB_ENV_FILE": os.devnull, "STORAGE_MODE": "sqlite",
+                "LOCAL_DATA_DIR": str(self.data), "EMBEDDING_BACKEND": "openai", "EMBED_DIM": str(dim),
+                "OPENAI_API_BASE": f"http://127.0.0.1:{self.server.server_port}/v1", "COLUMNS": "200"}
+
+    def run(self, *args, dim=RIGHT, **env):
+        return subprocess.run([sys.executable, "-m", "opencrab.cli", *args], capture_output=True, text=True,
+                              cwd=self.tmp, env={**self.env(dim), **env}, timeout=120)
+
+    def ingest(self, dim=RIGHT, name="note", **env):
+        path = self.tmp / f"{name}.md"
+        path.write_text(f"{name} 여과기를 청소한다.\n", encoding="utf-8")
+        return self.run("ingest", str(path), dim=dim, **env)
+
+    def declared(self):
+        with closing(sqlite3.connect(self.data / ("single.db" if self.layout == "single" else "vectors.db"))) as conn:
+            row = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'vectors_kure'").fetchone()
+            rows = conn.execute("SELECT count(*) FROM vectors_kure_rowids").fetchone()[0] if row else 0
+        return _declared_dim(row[0]) if row else None, rows
+
+
+@pytest.fixture(params=["five", "single"])
+def install(request, tmp_path, embedding):  # noqa: F811
+    embedding.dim = RIGHT
+    return _Install(tmp_path, embedding, request.param)
+
+
+@pytest.mark.parametrize("command", [
+    ("status",), ("query", "여과기"), ("packs", "register", "sample", "--apply"),
+    ("packs", "repair-registry", "--older-than", "1", "--apply"),
+    ("packs", "move-nodes", "--from", "a", "--to", "b", "--node-id", "n", "--apply",
+     "--manifest", "moved.json", "--backup-to", "backup.db"),  # 단일 파일에만 있는 명령이다.
+], ids=lambda value: "-".join(value[:2]))
+def test_a_command_before_the_first_vector_does_not_decide_the_dimension(install, command):
+    install.run(*command, dim=WRONG)
+    if command[1:2] != ("move-nodes",) or install.layout == "single":
+        assert install.declared() == (WRONG, 0)  # 명령이 저장소를 열었다.
+    status = install.run("status")
+    assert "UNAVAILABLE" not in status.stdout, status.stdout + status.stderr
+    out = install.ingest()
+    assert out.returncode == 0, out.stdout + out.stderr
+    dim, rows = install.declared()
+    assert dim == RIGHT and rows > 0
+    refused = install.run("status", dim=WRONG)
+    assert "UNAVAILABLE" in refused.stdout
+    assert install.ingest(dim=WRONG, name="other").returncode != 0 and install.declared() == (dim, rows)
+
+
+@pytest.mark.parametrize("install", ["five"], indirect=True)
+def test_separate_files_with_an_empty_table_can_be_imported_with_the_corrected_dimension(install):
+    install.run("status", dim=WRONG)
+    assert install.declared() == (WRONG, 0)
+    out = install.run("storage", "import", "--apply")
+    assert out.returncode == 0, out.stdout + out.stderr
+    install.layout = "single"
+    assert install.declared() == (WRONG, 0)  # 가져오기는 표를 그대로 옮긴다.
+    status = install.run("status")
+    assert status.returncode == 0 and "UNAVAILABLE" not in status.stdout, status.stdout + status.stderr
+    out = install.ingest()
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert install.declared()[0] == RIGHT and install.declared()[1] > 0
+    found = install.run("query", "여과기")
+    assert found.returncode == 0 and "note" in found.stdout and "vector" in found.stdout, found.stdout + found.stderr
+
+
+def test_a_server_that_opened_the_table_before_refuses_after_the_change(install):
+    """앞의 차원으로 떠 있는 서버는 바뀐 표에서 틀린 답을 내지 않고 벡터를 쓰지 않는다. 단일 파일은 노드도 되돌린다."""
+    install.server.dim = WRONG
+    server = _Served(install.tmp, install.server, install.data, install.secret)
+    try:
+        def call(name, **arguments):
+            status, body = server.post({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                        "params": {"name": name, "arguments": arguments}})
+            assert status == 200
+            return str(body)
+        assert "vector" not in str(call("ontology_query", question="여과기")).partition("warnings")[2]
+        assert install.declared()[1] == 0
+        install.server.dim = RIGHT
+        out = install.ingest()
+        assert out.returncode == 0, out.stdout + out.stderr
+        before = install.declared()
+        assert before[0] == RIGHT and before[1] > 0
+        install.server.dim = WRONG
+        answer = call("ontology_query", question="여과기")
+        assert "vector" in answer.partition("warnings")[2], answer
+        written = call("ontology_add_node", space="resource", node_type="Document", node_id="n1",
+                       properties={"title": "새 노드"})
+        assert '"vector": "error: ' in written and install.declared() == before, written
+        assert install.layout == "five" or '"graph": "error: rolled back"' in written, written
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize(("before", "after"), [("", "binary"), ("binary", "")], ids=["binary-added", "binary-removed"])
+def test_a_server_writes_after_another_process_made_the_table_with_other_columns(install, before, after):
+    """표를 다시 만들면 이진 근사의 열도 생기거나 없어진다. 먼저 떠 있던 서버의 첫 쓰기가 거부되지 않는다."""
+    install.run("status", dim=WRONG, VECTOR_ANN=before)
+    assert install.declared() == (WRONG, 0)
+    server = _Served(install.tmp, install.server, install.data, install.secret, VECTOR_ANN=after)
+    try:
+        def add(node_id):
+            status, body = server.post({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "ontology_add_node", "arguments": {
+                    "space": "resource", "node_type": "Document", "node_id": node_id,
+                    "properties": {"title": "새 노드"}}}})
+            assert status == 200
+            return str(body)
+        status, _ = server.post({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                 "params": {"name": "ontology_query", "arguments": {"question": "여과기"}}})
+        assert status == 200 and install.declared() == (WRONG, 0)  # 서버가 앞의 표를 열었다.
+        out = install.ingest(VECTOR_ANN=after)
+        assert out.returncode == 0, out.stdout + out.stderr
+        dim, rows = install.declared()
+        written = add("n1")
+        assert dim == RIGHT and install.declared() == (RIGHT, rows + 1), written
+    finally:
+        server.close()
+
+
+# ---------------------------------------------------------------------------
+# 저장소
+# ---------------------------------------------------------------------------
+
+
+def _vector(dim):
+    return lambda texts: [[1.0] + [float(len(t))] + [0.0] * (dim - 2) for t in texts]
+
+
+@pytest.fixture(params=["sqlite", "binary", pytest.param("pg", marks=pytest.mark.skipif(
+    not PG_URL, reason="OPENCRAB_PG_TEST_URL not set"))])
+def opened(request, tmp_path):
+    """같은 표를 정한 차원으로 여는 함수."""
+    stores, table = [], f"t1494_{uuid.uuid4().hex[:10]}"
+
+    def make(dim):
+        if request.param == "pg":
+            from opencrab.stores.pg_vector_store import PgVectorStore
+
+            store = PgVectorStore(PG_URL, _vector(dim), dim=dim, collection_name=table)
+        else:
+            store = SqliteVecStore(str(tmp_path / "v.db"), _vector(dim), dim, table, guard_existing_table=True,
+                                   ann="binary" if request.param == "binary" else "")
+        stores.append(store)
+        assert store.available
+        return store
+    def declared():
+        """표에 적힌 차원. 다른 연결로 읽는다."""
+        if request.param == "pg":
+            from sqlalchemy import create_engine, text
+
+            engine = create_engine(PG_URL)
+            try:
+                with engine.connect() as conn:
+                    return conn.execute(text("SELECT atttypmod FROM pg_attribute WHERE attrelid = to_regclass(:t)"
+                                             " AND attname = 'embedding'"), {"t": table}).scalar_one()
+            finally:
+                engine.dispose()
+        with closing(sqlite3.connect(tmp_path / "v.db")) as conn:
+            return _declared_dim(conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0])
+
+    make.declared = declared
+    yield make
+    for store in stores:
+        store.close()
+    if request.param == "pg":
+        from sqlalchemy import create_engine, text
+
+        engine = create_engine(PG_URL)
+        with engine.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+        engine.dispose()
+
+
+def _add(store, name="a"):
+    return store.upsert_texts([name], [{"pack_id": "p", "space": "resource"}], [name])
+
+
+def _import(store, name="a"):
+    return store.import_vectors([{"id": name, "embedding": _vector(store._dim)([name])[0], "document": name,
+                                  "metadata": {"pack_id": "p"}}], pack_id="p")
+
+
+@pytest.mark.parametrize("write", [_add, _import, lambda store: store.add_texts(["a"], [{"pack_id": "p"}], ["a"])],
+                         ids=["upsert", "import", "add"])
+def test_the_first_vector_decides(opened, write):
+    opened(16)
+    store = opened(8)
+    assert store.query("a") == [] and store.count() == 0 and store.get_by_id("a") is None
+    assert store.delete(["a"]) == 0 and store.export_pack_vectors("p") == [] and not store.has_pack_rows("p")
+    assert store.distances_of(_vector(8)(["a"])[0], ["a"], ["p"]) == []
+    write(store)
+    assert [hit["id"] for hit in store.query("a")] == ["a"] and store.count() == 1
+    assert len(store.export_pack_vectors("p")[0]["embedding"]) == 8
+    _add(store, "bb")
+    assert not store._dim_open  # 정해진 뒤에는 검색마다 표의 정의를 다시 읽지 않는다.
+    assert {hit["id"] for hit in opened(8).query("a")} == {"a", "bb"}
+    with pytest.raises(VectorTableMismatchError) as caught:
+        opened(16)
+    assert caught.value.reason == "dim"
+
+
+def test_an_open_or_a_read_does_not_change_the_table(opened):
+    right = opened(8)
+    wrong = opened(16)
+    assert wrong.query("a") == [] and wrong.delete(["a"]) == 0
+    assert wrong.upsert_precomputed([], [], [], []) == [] and wrong.upsert_texts([]) == []
+    assert opened.declared() == 8
+    _add(right)
+    assert [hit["id"] for hit in right.query("a")] == ["a"]
+    with pytest.raises(Exception):  # noqa: B017 -- 저장소마다 형이 다르다.
+        wrong.query("a")
+    with pytest.raises(VectorTableMismatchError):
+        _add(wrong, "b")
+    assert right.count() == 1 and [hit["id"] for hit in right.query("a")] == ["a"]
+
+
+def test_a_store_with_the_old_dimension_refuses_after_the_change(opened):
+    old = opened(16)
+    assert old.query("a") == []
+    _add(opened(8))
+    for call in (lambda: old.query("a"), lambda: _add(old, "b")):
+        with pytest.raises(Exception):  # noqa: B017
+            call()
+    assert opened(8).count() == 1
+
+
+def test_two_stores_with_the_same_new_dimension_share_the_change(opened):
+    opened(16)
+    one, two = opened(8), opened(8)
+    _add(one)
+    assert [hit["id"] for hit in two.query("a")] == ["a"]
+    _add(two, "bb")
+    assert one.count() == two.count() == 2
+
+
+def test_two_first_writers_at_the_same_time(opened):
+    opened(16)
+    stores, failed, ready = [opened(8) for _ in range(4)], [], threading.Barrier(4)
+
+    def write(store, name):
+        ready.wait(30)
+        try:
+            _add(store, name)
+        except Exception as exc:  # noqa: BLE001
+            failed.append(exc)
+    threads = [threading.Thread(target=write, args=(store, f"n{i}")) for i, store in enumerate(stores)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert not failed and opened(8).count() == 4
+
+
+def test_two_first_writers_with_two_dimensions(opened):
+    """먼저 쓴 쪽의 차원이 남는다. 다른 쪽은 거부되고 행을 남기지 않는다."""
+    opened(16)
+    stores, failed, ready = {8: opened(8), 24: opened(24)}, [], threading.Barrier(2)
+
+    def write(dim):
+        ready.wait(30)
+        try:
+            _add(stores[dim], f"n{dim}")
+        except Exception:  # noqa: BLE001
+            failed.append(dim)
+    threads = [threading.Thread(target=write, args=(dim,)) for dim in stores]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    [loser] = failed
+    winner = 32 - loser
+    assert opened.declared() == winner and opened(winner).count() == 1
+
+
+def test_a_failed_first_write_leaves_the_table(opened):
+    opened(16)
+    store = opened(8)
+    with pytest.raises(Exception):  # noqa: B017 -- 같은 id 둘
+        store.add_texts(["a", "a"], [{"pack_id": "p"}] * 2, ["a", "a"])
+    assert opened.declared() == 16 and store.count() == 0
+    assert store.query("a") == []
+    _add(store)
+    assert [hit["id"] for hit in store.query("a")] == ["a"]
+
+
+def test_a_table_whose_vectors_are_all_deleted_is_empty_again(opened):
+    old = opened(16)
+    _add(old)
+    with pytest.raises(VectorTableMismatchError):
+        opened(8)
+    assert old.delete(["a"]) == 1
+    store = opened(8)
+    assert store.query("a") == []  # 색인에는 지운 벡터가 아직 남아 있을 수 있다.
+    _add(store, "bb")
+    assert [hit["id"] for hit in opened(8).query("a")] == ["bb"]
+
+
+def test_a_cache_of_the_old_table_is_not_used_for_the_new_one(tmp_path, monkeypatch):
+    """행 번호가 다시 1부터 시작하면, 떠 있는 프로세스의 캐시가 새 행을 옛 행으로 본다."""
+    monkeypatch.setattr(SqliteVecStore, "_ANN_FILE_MIN_ROWS", 1)
+    made = []
+
+    def store(dim):
+        made.append(SqliteVecStore(str(tmp_path / "v.db"), _vector(dim), dim, "t", guard_existing_table=True, ann="binary"))
+        return made[-1]
+    old = store(8)
+    names = ["a", "bb", "ccc"]
+    for name in names:
+        _add(old, name)
+    assert len(old.query("a")) == 3
+    other = store(8)
+    assert other.delete(names) == 3
+    middle = store(16)
+    _add(middle, "m")
+    assert middle.delete(["m"]) == 1
+    last = store(8)
+    for name in ("dddd", "eeeee", "ffffff"):
+        _add(last, name)
+    for reader in (old, store(8)):  # 떠 있던 프로세스와, 캐시 파일을 읽는 새 프로세스
+        assert {hit["id"] for hit in reader.query("a")} == {"dddd", "eeeee", "ffffff"}
+    for each in made:
+        each.close()
+
+
+@pytest.mark.skipif(not PG_URL, reason="OPENCRAB_PG_TEST_URL not set")
+def test_a_first_dimension_past_the_limit_of_the_index_can_be_corrected():
+    """HNSW는 2000차원까지다. 표만 남고 색인이 실패한 뒤에도 고친 값으로 열린다."""
+    from sqlalchemy import create_engine, text
+
+    from opencrab.stores.pg_vector_store import PgVectorStore
+
+    table = f"t1494_{uuid.uuid4().hex[:10]}"
+    engine = create_engine(PG_URL)
+    try:
+        assert not PgVectorStore(engine, _vector(3072), dim=3072, collection_name=table).available
+        store = PgVectorStore(engine, _vector(8), dim=8, collection_name=table)
+        assert store.available and store.query("a") == []
+        _add(store)
+        assert [hit["id"] for hit in store.query("a")] == ["a"]
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT to_regclass(:name)"), {"name": f"{table}_hnsw_idx"}).scalar_one()
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+        engine.dispose()
+
+
+def test_a_unit_of_work_changes_the_table_once_and_takes_it_back(tmp_path, monkeypatch):
+    """단일 파일의 쓰기 단위 안에서 두 번 쓰고, 단위가 되돌아가면 표도 되돌아간다."""
+    from opencrab.stores.sql_store import shared_write_unit
+    from tests._version_env import DIM, PACK, VersionEnv
+
+    env = VersionEnv(tmp_path / "single", monkeypatch)
+    store = SqliteVecStore(str(env.path), _vector(8), 8, env.vec._table, shared=env.shared, guard_existing_table=True)
+
+    def declared():
+        with closing(sqlite3.connect(env.path)) as conn:
+            return _declared_dim(conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (store._table,)).fetchone()[0])
+
+    def write(fail):
+        with shared_write_unit(env.sql):
+            env.shared.validate_pack_writes({PACK: env.shared.pack_incarnation(PACK)})
+            env.shared._uow.requested_pack = PACK
+            for name in ("a", "bb"):
+                store.upsert_texts([name], [{"pack_id": PACK}], [name])
+            assert store.count() == 2
+            if fail:
+                raise RuntimeError("뒤의 쓰기가 실패했다")
+    try:
+        assert declared() == DIM != 8
+        with pytest.raises(RuntimeError, match="뒤의"):
+            write(True)
+        assert declared() == DIM and store.count() == 0 and store.query("a") == []
+        write(False)
+        assert declared() == 8 and {hit["id"] for hit in store.query("a")} == {"a", "bb"}
+    finally:
+        store.close()
+        env.close()
+
+
+def test_the_layout_check_accepts_the_table_that_another_process_made_again(tmp_path, monkeypatch):
+    """적재는 쓰기 앞에 표의 정의를 견준다. 첫 벡터 앞에도, 다른 프로세스가 열을 바꾼 뒤에도 거부하지 않는다."""
+    from opencrab.stores.sql_store import shared_write_unit
+    from tests._version_env import PACK, VersionEnv
+
+    first = VersionEnv(tmp_path / "single", monkeypatch)
+    second = copy.copy(first)
+    second.open()  # 같은 파일을 따로 연 두 번째 프로세스에 해당한다.
+    stores = [SqliteVecStore(str(env.path), _vector(8), 8, env.vec._table, shared=env.shared,
+                             guard_existing_table=True, ann="binary") for env in (first, second)]
+    try:
+        assert not any(store._has_bit_column for store in stores)
+        for env, store, name in zip((first, second), stores, ("a", "bb")):
+            with shared_write_unit(env.sql):
+                env.shared.require_write_layout(node_indexes=True, docs=env.docs, graph=env.graph, vec=store)
+                env.shared.validate_pack_writes({PACK: env.shared.pack_incarnation(PACK)})
+                env.shared._uow.requested_pack = PACK
+                store.upsert_texts([name], [{"pack_id": PACK}], [name])
+        for store in stores:
+            assert store._has_bit_column and {hit["id"] for hit in store.query("a")} == {"a", "bb"}
+    finally:
+        for store in stores:
+            store.close()
+        second.close()
+        first.close()

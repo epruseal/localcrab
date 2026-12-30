@@ -423,6 +423,8 @@ class TestPgVectorStoreDirect:
             with pg_engine.begin() as conn:
                 conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
                 conn.execute(text(f"CREATE TABLE {table} (node_id text, pack_id text, {column}{key})"))
+                if actual == "vector(3)":  # 빈 표의 차원은 정해진 것이 아니다(#1494).
+                    conn.execute(text(f"INSERT INTO {table} VALUES ('a', 'p', '[1,2,3]')"))
             with pytest.raises(VectorTableMismatchError) as caught:
                 PgVectorStore(pg_engine, _fake_embed(4), dim=4, collection_name=table)
             message = str(caught.value)
