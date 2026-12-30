@@ -535,7 +535,10 @@ class TestCLIRepairAnchorsApply:
         assert get_pack(sql, pack_id)["status"] == PACK_STATUS_READY
 
     def test_a_failed_anchor_ends_with_1(self, cli_env, monkeypatch):
-        """팩 하나라도 앵커를 만들지 못하면 결과를 모두 낸 뒤 1로 끝난다(#1455). 계획, 있는 앵커와 건너뜀은 0이다."""
+        """앵커를 만들지 못했거나 그래프를 읽지 못한 팩이 있으면 결과를 모두 낸 뒤 1로 끝난다(#1455).
+
+        계획, 있는 앵커, 막힘과 그 밖의 건너뜀은 0이다.
+        """
         from _vec_helpers import build_vector_store
         from click.testing import CliRunner
 
