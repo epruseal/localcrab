@@ -188,6 +188,21 @@ def test_only_the_source_row_of_an_outside_node_speaks(loads):
     assert next(row for row in whole["results"] if row["node_id"] == "leaf")["relations"]
 
 
+@pytest.mark.parametrize("member", [False, True])
+@pytest.mark.parametrize("space, spaces, told", [("claim", ["resource"], True), ("resource", ["resource"], False), ("claim", None, False)])
+def test_a_source_row_outside_the_space_does_not_answer_a_number(loads, monkeypatch, space, spaces, told, member):
+    """번호가 그 원문에만 있고 결과는 원문을 보이지 못하면 경고가 나온다. 접힌 구성원의 원문도 같다(#1505)."""
+    nodes = [_node(name, label=f"{WORD} 보관", text=f"{WORD} 보관") for name in ("leaf", "twin")[:1 + member]]
+    row = {"id": "leaf", "text": "제72조(보관)", "metadata": {"space": space, "node_id": "leaf"}}
+    loads(nodes, [row], prepared=False)
+    monkeypatch.setattr(loads.dep.vec, "query", lambda **_kw: [])  # 노드만 찾고 원문은 찾지 못한 질의다.
+    answer = _ask(loads.dep, f"{WORD} 제72조 보관", limit=10, spaces=spaces, use_fts=False)
+    [shown] = answer["results"]
+    assert "제72조" not in str(shown) and shown["metadata"].get("folded_duplicates", {}).get("count", 0) == member
+    line = _REFERENCE_MISSING.partition("{")[0]
+    assert bool([w for w in answer.get("warnings", []) if w.startswith(line) and "72" in w]) == told
+
+
 @pytest.mark.parametrize("kind, stays", [("Claim", False), ("Document", True), ("Unknown", True), (None, True)])
 def test_a_node_without_a_stored_space_has_the_one_of_its_type(loads, monkeypatch, kind, stays):
     """종류로도 공간을 알 수 없거나 노드를 읽지 못하면(``None``) 찾은 대로 둔다."""

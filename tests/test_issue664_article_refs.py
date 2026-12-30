@@ -223,7 +223,10 @@ def test_a_number_in_the_text_of_a_folded_version_counts(env):
     assert not any(w.startswith("question: ") for w in got.get("warnings", []))
 
 
-def test_the_text_of_a_folded_version_that_no_leg_found_counts(env):
+@pytest.mark.parametrize("space, spaces, absent", [
+    ("evidence", None, "제3조"), ("evidence", ["evidence"], "제3조"), ("resource", ["evidence"], "제99조의5, 제3조")])
+def test_the_text_of_a_folded_version_that_no_leg_found_counts(env, space, spaces, absent):
+    """요청한 공간 밖의 원문은 세지 않는다(#1505)."""
     from opencrab.ontology.builder import OntologyBuilder
     from opencrab.ontology.query import _Found
     from opencrab.ontology.result_text import ResultParts
@@ -234,7 +237,7 @@ def test_the_text_of_a_folded_version_that_no_leg_found_counts(env):
     [second] = _save(env, "s1", "둘째 본문")
     first = "s1#text-0123456789abcdef"  # 노드에는 글이 없고 원문 행에만 있다.
     _node(env, first, {"title": "빈 판", "source_id": "s1"}, "evidence", "TextUnit")
-    env.seed_source(first, "제99조의5 첫 본문", space="evidence", vector=False)
+    env.seed_source(first, "제99조의5 첫 본문", space=space, vector=False)
 
     def item(node_id: str, **more: Any) -> dict[str, Any]:
         return {"node_id": node_id, "metadata": {"pack_id": PACK}, "score": 0.5, "source": "bm25", **more}
@@ -242,9 +245,35 @@ def test_the_text_of_a_folded_version_that_no_leg_found_counts(env):
     env.hybrid._search = lambda *_, **__: _Found(
         [item(second, _folded_versions=[item(first)])], [],
         parts={node_id: ResultParts(from_node=True, space="evidence") for node_id in (first, second)})
-    got = env.query("제99조의5와 제3조", use_rerank=False)
+    got = env.query("제99조의5와 제3조", use_rerank=False, spaces=spaces)
     assert [r["node_id"] for r in got["results"]] == [second] and "제99조의5" not in str(got["results"])
-    assert [w for w in got["warnings"] if w.startswith("question: ")] == [_line("제3조")]
+    assert [w for w in got["warnings"] if w.startswith("question: ")] == [_line(absent)]
+
+
+def test_the_source_of_a_folded_revision_counts_in_any_space(tmp_path, monkeypatch):
+    """개정본의 원문 행에는 공간이 없다. 판본의 판정이 공간을 이미 보았다(#1505)."""
+    from opencrab.ontology.query import _FOLDED_MEMBERS, _Found
+    from opencrab.ontology.result_text import ResultParts
+    from tests._version_env import batch, law_item
+
+    if sqlite3.sqlite_version_info < (3, 43, 0):
+        pytest.skip("FTS5 contentless_delete needs SQLite 3.43 or newer")
+    e = SearchEnv(tmp_path / "s", monkeypatch)
+    try:
+        done = e.record(batch(*(law_item(f"law:W:{n}", "a", body=f"zz-near 제{n}조 보관", valid_from="2025-01-01") for n in (71, 72))))
+        first, second = [item["content_id"] for item in done["items"]]
+
+        def item(node_id: str, **more: Any) -> dict[str, Any]:
+            return {"node_id": node_id, "metadata": {"pack_id": PACK}, "score": 0.5, "source": "bm25", **more}
+
+        e.hybrid._search = lambda *_, **__: _Found(
+            [item(first, **{_FOLDED_MEMBERS: [item(second)]})], [],
+            parts={node_id: ResultParts(space="resource") for node_id in (first, second)})
+        got = e.query("제72조와 제3조", spaces=["resource"], use_rerank=False)
+        assert [r["node_id"] for r in got["results"]] == [first] and "제72조" not in str(got["results"])
+        assert [w for w in got["warnings"] if w.startswith("question: ")] == [_line("제3조")]
+    finally:
+        e.close()
 
 
 def test_the_document_id_of_the_node_counts_when_only_its_source_row_is_found(env):

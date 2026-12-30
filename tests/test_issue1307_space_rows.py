@@ -376,6 +376,7 @@ def test_another_process_moves_and_deletes_nodes(world):
 def test_a_commit_between_the_rows_and_their_knn(world, monkeypatch):
     """배열에서 id를 얻은 뒤 다른 프로세스가 노드를 옮기면, 다섯 파일 배치는 새 상태에서 다시 답한다. 단일 파일은
     질의의 스냅숏으로 답한다."""
+    world.vec._knn_rows_per_read = 1000  # 행이 많은 팩의 길(#1504)로 가지 않는다.
     world.warm()
     other = world.open()
     before = world.expected(["big"], ["claim"])

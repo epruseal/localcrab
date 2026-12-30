@@ -112,16 +112,16 @@ def test_a_small_scope_or_one_that_the_cache_cannot_help_keeps_the_exact_knn(wor
     takes(["p01", "p02"], ["p01", "p02"])
     rare = sum((pack, space) == ("big", NAMES[3]) for pack, space, _ in world.rows.values())
     assert 30 < rare <= 100
-    takes([], spaces=[NAMES[3]])  # 팩이 커도 맞는 행이 적으면 그 행들의 정확한 KNN이다(#1307).
+    takes(["int8"], spaces=[NAMES[3]])  # 맞는 행이 경계보다 적어도 팩이 크면 새 길이다(#1504).
+    rows = sum(pack == "big" for pack, *_ in world.rows.values())
+    for most, path in ((rows, []), (rows - 1, ["int8"])):  # 팩의 행을 모두 센다.
+        edge(most)
+        takes(path, spaces=[NAMES[3]])
+    edge(rows)  # 작은 팩은 맞는 행들의 정확한 KNN이다(#1307).
     unsure = sum(pack == "big" and space not in NAMES[:-1] for pack, space, _ in world.rows.values())
     for most, path in ((rare + unsure, []), (rare + unsure - 1, ["big"])):
         monkeypatch.setattr(vs, "_SPACE_IDS_MAX", most)
         takes(path, spaces=[NAMES[3]])
-    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 100)
-    for certain, path in ((rare, []), (rare - 1, ["int8"])):  # 공간을 읽어야 아는 행을 빼고 센다.
-        edge(certain)
-        takes(path, spaces=[NAMES[3]])
-    rows = sum(pack == "big" for pack, *_ in world.rows.values())
     n = rows // 3  # 다시 읽을 행이 3n개다. 경계에서는 정확한 길이다.
     edge(rows, n)
     takes(["big"], n=n)
@@ -129,17 +129,123 @@ def test_a_small_scope_or_one_that_the_cache_cannot_help_keeps_the_exact_knn(wor
 
 
 @both
-def test_only_rows_that_match_for_certain_make_a_scope_large(world, paths, monkeypatch):
-    """팩 조건이 둘이면 교집합의 행을 세고, 공간을 읽어야 아는 행은 세지 않는다."""
-    world.write({f"none{i}": ("big", ANY, np.roll(world.q, 1)) for i in range(300)})
+def test_the_packs_of_two_terms_are_those_in_both(world, paths):
+    """팩 조건이 둘이면 교집합의 행을 센다."""
     world.warm()
     small = {"pack_id": "p01"}
     for terms in ([{"pack_id": {"$in": ["big", "p01"]}}, small], [small, {"pack_id": {"$in": ["big", "p01"]}}]):
         got = world.vec.query("q", 10, {"$and": terms})
         assert [round(h["distance"], 5) for h in got] == pytest.approx(
             [d for d, _ in world.expected(["p01"], ANY)], abs=2e-5)
-    world.check(["big"], [NAMES[3]])
+        got = world.vec.query("q", 10, {"$and": [*terms, {"space": NAMES[0]}]})  # 팩의 행도 교집합으로 센다(#1504).
+        assert [round(h["distance"], 5) for h in got] == pytest.approx(
+            [d for d, _ in world.expected(["p01"], NAMES[:1])], abs=2e-5)
     assert "int8" not in paths and None not in paths
+
+
+@both
+@pytest.mark.parametrize("packs", [["big"], ["big", "p01"]])
+@pytest.mark.parametrize("matching", [0, 1, 9, 10, 29, 30, 31, 60])
+def test_few_matching_rows_of_a_large_pack_come_without_a_read_of_its_vectors(world, paths, monkeypatch, packs, matching):
+    """요청 10은 30행을 다시 읽는다. 맞는 행이 그보다 적거나 없어도 답은 정확한 길과 같다(#1504)."""
+    # 거리가 같은 짝, 공간을 읽어야 아는 행, 개정본이 섞여 있고 개정본은 하나만 받는다. 두 팩의 행은 거리가 다르다.
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 1000)
+    axis = np.linalg.norm(world.q) * np.eye(32)[0]
+    world.write({f"m{i:02d}": (packs[i % 3 == 2 and len(packs) > 1], "policy", world.q + (i // 3 * 2 + (i % 3 == 2)) / 50 * axis)
+                 for i in range(matching - 1)})
+    world.write({f"r{i}": ("big", "policy", world.q) for i in range(40)})
+    world.sql("UPDATE vectors_kure_rowids SET id = 'vrev:' || id WHERE id LIKE 'r%'")
+    world.write({f"none{i}": ("big", ANY, world.q) for i in range(300)})
+    world.vec.delete([i for i, (_, space, _) in world.rows.items() if space == "policy"])
+    world.warm()
+    lists, ranked, rank = [], [], world.vec._ann_best_cosines
+    monkeypatch.setattr(world.vec, "_ann_best_cosines", lambda cache, rows, q: ranked.append(len(rows)) or rank(cache, rows, q))
+    refused = []
+    monkeypatch.setattr(world.vec, "_knn_of_space", lambda *a, real=world.vec._knn_of_space, **kw: refused.append(1) or real(*a, **kw))
+    for edge in (vs._KNN_ROWS_PER_READ, 10**6):
+        assert not refused  # 새 길이 스스로 답했다.
+        world.vec._knn_rows_per_read = edge
+        lists.append([(h["id"], h["distance"], h["document"], h["metadata"]) for h in world.vec.query(
+            "q", 10, world.where(packs, ANY), version=_judge(True, ["policy"], {"vrev:r3"} if matching else ()))])
+    assert lists[0] == lists[1] and len(lists[0]) == min(matching, 10)
+    assert ("vrev:r3" in [row[0] for row in lists[0]]) == bool(matching)
+    assert paths == ["int8"] and refused == [1]  # 앞의 질의만 새 길이고, 뒤의 질의는 맞는 행들의 KNN이다.
+    assert ranked == ([matching] if matching > 30 else [])  # 모두 읽을 때는 줄 세우지 않는다.
+
+
+@both
+@pytest.mark.parametrize("n", [1, 5, 10])
+def test_few_rows_of_two_packs_with_one_distance_keep_their_order(world, paths, monkeypatch, caplog, n):
+    """맞는 행을 모두 읽어도 두 팩의 거리가 같으면 정확한 길이 차례를 정한다(#1504)."""
+    caplog.set_level("INFO", logger=vs.logger.name)
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 1000)
+    for pack in ("p01", "big"):  # 적재한 차례와 요청에 적힌 차례가 다르다.
+        world.write({f"{pack}-{i}": (pack, "policy", np.roll(world.q, i // 2)) for i in range(8)})
+    world.vec.delete([i for i, (_, space, _) in world.rows.items() if space == "policy"])
+    world.warm()
+    lists = []
+    for edge in (vs._KNN_ROWS_PER_READ, 10**6):
+        world.vec._knn_rows_per_read = edge
+        lists.append([(h["id"], h["distance"], h["document"], h["metadata"])
+                      for h in world.vec.query("q", n, world.where(["big", "p01"], ["policy"]))])
+        assert ("code=large_packs_unused reason=tie" in caplog.text) == (edge != 10**6)
+        caplog.clear()
+    assert lists[0] == lists[1] and len(lists[0]) == n and paths.count("int8") == 1
+
+
+@both
+def test_the_rows_that_need_their_metadata_are_judged_once(world, monkeypatch):
+    """새 길이 답하지 못해도 다음 길이 같은 행의 메타데이터를 또 읽지 않는다(#1504)."""
+    world.write({f"none{i}": ("big", ANY, world.q) for i in range(300)})
+    odd = {f"odd-in{i}": ("big", NAMES[-1], np.roll(world.q, i)) for i in range(5)}  # 읽어야 알고, 맞는 행이다.
+    world.write(odd)
+    world.rows.update(odd)
+    world.warm()
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 1000)
+    judged, real = [], world.vec._matching_rows
+    monkeypatch.setattr(world.vec, "_matching_rows", lambda cache, rows, *a: judged.append(len(rows)) or real(cache, rows, *a))
+    monkeypatch.setattr(world.vec, "_ann_refine_exact", None)
+    world.check(["big"], [NAMES[3], NAMES[-1]])
+    assert len(judged) == 1 and judged[0] >= 300
+
+
+@both
+def test_an_external_table_keeps_its_own_distance(world, paths):
+    """제품이 만들지 않은 L2 표에서 정확히 다시 읽는 cosine은 그 표의 거리가 아니다(#1504)."""
+    ddl = world.vec._create_table_sql(with_bit=True)
+    with world.vec._tx() as conn:
+        conn.execute(f"DROP TABLE {world.vec._table}")
+        conn.execute(ddl.replace("distance_metric=cosine", "distance_metric=l2"))
+    axis = np.eye(32, dtype=np.float32)[0]
+    rows = {"same-way": ("big", "claim", 10 * world.q), "nearest": ("big", "claim", world.q + axis)}
+    world.write({**rows, **{f"far{i}": ("big", "evidence", -world.q) for i in range(200)}})
+    world.warm()
+    for spaces in (["claim"], ANY):
+        [hit] = world.vec.query("q", 1, world.where(["big"], spaces))
+        assert hit["id"] == "nearest" and hit["distance"] == pytest.approx(1)
+    assert "int8" not in paths
+
+
+@both
+@pytest.mark.parametrize("zeros", [1, 12])
+def test_rows_without_a_distance_do_not_each_read_the_table(world, paths, monkeypatch, zeros):
+    """옛 영벡터가 다시 읽을 행에 있으면 행마다 표 전체를 읽어 확인하지 않고 정확한 KNN이 답한다(#1504)."""
+    rows = {f"m{i}": ("big", "policy", np.roll(world.q, i)) for i in range(12)}
+    world.vec.delete([i for i, (_, space, _) in world.rows.items() if space == "policy"])
+    world.write(rows)
+    with world.vec._tx() as conn:  # 지금의 적재는 영벡터를 받지 않는다. 옛 파일에는 있다.
+        for i in range(zeros):
+            conn.execute(world.vec._insert_sql(), world.vec._insert_params(
+                f"zero{i}", "글", {"pack_id": "big", "space": "policy"}, [0.0] * 32))
+    world.warm()
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 1000)
+    lists, whole, real = [], [], world.vec._knn_distances
+    monkeypatch.setattr(world.vec, "_knn_distances", lambda *a: whole.append(1) or real(*a))
+    for edge in (vs._KNN_ROWS_PER_READ, 10**6):
+        world.vec._knn_rows_per_read = edge
+        lists.append([(h["id"], h["distance"]) for h in world.vec.query("q", 10, world.where(["big"], ["policy"]))])
+    assert lists[0] == lists[1] and {i for i, _ in lists[0]} <= rows.keys() and len(lists[0]) == 10
+    assert paths == ["int8"] and not whole
 
 
 @both
@@ -270,35 +376,42 @@ def test_the_partition_decides_the_order_of_the_packs(world, paths):
 
 
 @both
-def test_a_short_result_gives_the_exact_answer_of_the_packs(world, paths, monkeypatch):
-    """후보가 마지막 단계에서 빠져 모자라면 정확한 길로 간다."""
+@pytest.mark.parametrize("spaces", [ANY, ["policy"]])
+def test_a_short_result_gives_the_exact_answer_of_the_packs(world, paths, monkeypatch, spaces):
+    """후보가 마지막 단계에서 빠져 모자라면 정확한 길로 간다. 맞는 행을 모두 읽은 때도 같다(#1504)."""
+    world.write({f"m{i}": ("big", "policy", np.roll(world.q, i)) for i in range(12)})
+    world.rows.update({f"m{i}": ("big", "policy", np.roll(world.q, i)) for i in range(12)})
     world.warm()
+    assert len(world.expected(["big"], ["policy"], 99)) < 30
+    monkeypatch.setattr(vs, "_SPACE_IDS_MAX", 1)
     real = world.vec._ann_refine_exact
     monkeypatch.setattr(world.vec, "_ann_refine_exact", lambda *a: real(*a)[:4])
-    world.check(["big"], ANY)
-    assert paths == ["int8", "big"]
+    world.check(["big"], spaces)
+    assert paths[:2] == ["int8", "big"]
 
 
 @both
-def test_a_commit_while_the_candidates_are_read(world, paths, monkeypatch):
-    """후보를 읽는 사이 다른 프로세스가 쓰면, 다섯 파일 배치는 새 상태에서 다시 답하고 단일 파일은 질의의 스냅숏으로 답한다."""
+@pytest.mark.parametrize("spaces", [ANY, ["claim"]])
+def test_a_commit_while_the_candidates_are_read(world, paths, monkeypatch, spaces):
+    """후보를 읽는 사이 다른 프로세스가 공간 없는 행을 옮기면, 다섯 파일 배치는 새 상태에서 다시 답하고 단일 파일은
+    질의의 스냅숏으로 답한다. 앞에서 한 공간의 판정이 새 답에 남지 않는다(#1504)."""
     world.warm()
     other = world.open()
-    before = [d for d, _ in world.expected(["big"], ANY)]
+    before = [d for d, _ in world.expected(["big"], spaces)]
     real = world.vec._ann_refine_exact
 
     def raced(*args):
         got = real(*args)
-        world.write({"new": ("big", "claim", world.q)}, other)
+        world.write({"odd0": ("big", "claim", world.q)}, other)
         return got
 
     monkeypatch.setattr(world.vec, "_ann_refine_exact", raced)
-    got = world.vec.query("q", 10, world.where(["big"], ANY))
+    got = world.vec.query("q", 10, world.where(["big"], spaces))
     if world.mode == "single":
         assert [round(h["distance"], 5) for h in got] == pytest.approx(before, abs=2e-5)
         assert paths == ["int8"]
     else:
-        assert got[0]["id"] == "new" and paths == ["int8", "big"]
+        assert got[0]["id"] == "odd0" and paths == ["int8", "big"]
 
 
 @both

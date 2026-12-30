@@ -2707,11 +2707,14 @@ class HybridQuery:
         if self._reference_warning and limit >= _article_refs.MIN_WINDOW and results and all(
             r.text or (r.node_id and read_shown(r.node_id) is not None) for r in results
         ):
+            def read_source(node_id: str) -> tuple[dict[str, str], Mapping[str, Any]] | None:
+                """The source row, but nothing when a result cannot show it (``_with_own_source``, #1505)."""
+                found = _proven_source(source_rows, node_id, proof_packs)
+                outside = found and spaces and node_id not in blocks and found[1]["metadata"].get("space") not in spaces
+                return None if outside else found
+
             def stored(items: list[dict[str, Any]], shown: list[QueryResult]) -> Iterator[str]:
-                return self._stored_texts(
-                    items, shown, parts_by_node, read_told,
-                    lambda node_id: _proven_source(source_rows, node_id, proof_packs),
-                )
+                return self._stored_texts(items, shown, parts_by_node, read_told, read_source)
 
             absent = _article_refs.missing(
                 question, (as_asked(question, text) for text in stored(merged, results)),
