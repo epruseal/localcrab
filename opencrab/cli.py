@@ -2571,7 +2571,7 @@ def packs_repair_anchors(
 
     from opencrab.config import get_settings
     from opencrab.ontology.builder import OntologyBuilder
-    from opencrab.pack.lifecycle import repair_missing_anchors
+    from opencrab.pack.lifecycle import PROBE_UNKNOWN, repair_missing_anchors
 
     cfg = get_settings()
     if not apply_changes:
@@ -2621,8 +2621,12 @@ def packs_repair_anchors(
     )
 
     console.print_json(json.dumps(summary, ensure_ascii=False, default=str))
-    # `blocked` and `skipped` are verdicts that the plan gives too, not failures (#1455).
-    if apply_changes and summary["counts"]["failed"]:
+    # `blocked` and `skipped` are verdicts, not failures (#1455). But a pack is not
+    # checked at all when the graph does not answer, so that skip fails the apply.
+    if apply_changes and (
+        summary["counts"]["failed"]
+        or any(row.get("probes", {}).get("graph") == PROBE_UNKNOWN for row in summary["rows"])
+    ):
         raise SystemExit(1)
     if not apply_changes:
         console.print(

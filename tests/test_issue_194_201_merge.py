@@ -570,6 +570,14 @@ class TestCLIRepairAnchorsApply:
         monkeypatch.setattr("opencrab.pack.write_gate.node_identity_conflict", lambda *_a, **_k: "foreign")
         assert run("--pack-id", bad, "--apply") == (0, {"blocked": 1})
 
+        def closed(*_args, **_kwargs):
+            raise OSError("disk I/O error")
+
+        monkeypatch.setattr("opencrab.stores.factory.make_graph_store", closed)
+        assert run("--pack-id", good) == (0, {"skipped": 1})
+        assert run("--pack-id", good, "--apply") == (1, {"skipped": 1}), "그래프를 읽지 못했으니 확인한 것이 없다"
+        assert run("--pack-id", "absent", "--apply") == (0, {"skipped": 1})
+
 
 # ---------------------------------------------------------------------------
 # #223 / #224: the repair commands join the write.lock map, and their plans
