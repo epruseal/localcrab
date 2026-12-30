@@ -280,8 +280,10 @@ def readings(stems: tuple[str, ...]) -> Iterator[Reading]:
 def question_words(text: str) -> list[Word]:
     """Return each ``\\w+`` token of a QUERY with its readings, in query order (#1063)."""
     out: list[Word] = []
-    spaced = tuple(spaced_codes(text))
-    for unit in (unit for found in _UNIT_RE.findall(text) for unit in ([found] if found.startswith(spaced) else found.split(" "))):
+    spaced = spaced_codes(text)
+    lengths = {len(code) for code in spaced}  # A question can have many codes, but they have few lengths.
+    for unit in (unit for found in _UNIT_RE.findall(text)
+                 for unit in ([found] if any(found[:n] in spaced for n in lengths) else found.split(" "))):
         out += [Word(token, (name,) if name else _stems(token)) for token, name in words_and_names(unit)]
         number = out[-1].token
         if number != unit and number.isdecimal() and re.search(r"[A-Za-z]", unit):
@@ -332,12 +334,13 @@ _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 _SURE_NAME_RE = re.compile(r"(?=.*[A-Za-z])(?:.*[0-9]|.*[^_]_+[^_]|.*[a-z][A-Z])")
 # A number with one of these is a measure, as a number joined to Hangul is ("2024년"). The list is closed: "7Zip" and "2FA" are names.
 _MEASURE_RE = re.compile(
-    r"[0-9]+(?:[mk]?v|m?ah?|[mk]?w|k?wh|k?va|[kmg]?hz|[mk]?g|[kmcnu]?m|m?l|[mnu]?s|h|hrs?|min|[kmgt]i?b|[kmg]?bps"
-    r"|k?n|[kmh]?pa|bar|psi|db|lm|lx|k?cal|k?j|[fr]pm|fps|dpi|px|pt|r?em|[cfkpix])", re.IGNORECASE)
+    r"[0-9]++(?:[mk]?v|m?ah?|[mk]?w|k?wh|k?va|[kmg]?hz|[mk]?g|[kmcnu]?m|m?l|[mnu]?s|h|hrs?|min|[kmgt]i?b|[kmg]?bps"
+    r"|k?n|[kmh]?pa|bar|psi|db|lm|lx|k?cal|k?j|[fr]pm|fps|dpi|px|pt|r?em|[cfkpix]|cc|bit)"
+    r"|[0-9]*(?:(?<!1)(?:1st|2nd|3rd)|(?:1[1-3]|[04-9])th)", re.IGNORECASE)  # An ordinal, and not the model "1000ST".
 
 
 def is_measure(word: str) -> bool:
-    """Whether ``word`` is a number with a unit ("220V")."""
+    """Whether ``word`` is a number with a unit or an ordinal ("220V", "2nd")."""
     return _MEASURE_RE.fullmatch(word) is not None
 
 

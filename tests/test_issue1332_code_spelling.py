@@ -99,6 +99,7 @@ def test_a_long_question_makes_few_patterns(monkeypatch):
 
 @pytest.mark.parametrize("question", [
     "CPU 90도 넘으면 위험해?", "TV 100만 원 이하", "GPU 8장", "API 30초", "MT 100인 이상", "CPU 90% 넘으면", "SSD 512GB", "SSD 512GB는",
+    "LOG 17:35", "RAM 16 GB", "CPU 90 ℃", "USD 50-60", "KT 125cc", "KT 2nd",
     "in 2024", "from 110 to 730 volts", "The 300 a 730", "It's 300"])
 def test_a_word_and_a_number_are_not_always_a_code(question):
     """빈칸 뒤의 숫자에 세는 말이나 단위가 붙거나 앞이 영어의 짧은 기능어이면 코드가 아니다. 낱말도 코드가 없을 때처럼 나눈다."""
@@ -641,3 +642,18 @@ def test_a_code_that_too_many_documents_write_in_another_form_is_not_rare(make, 
     assert both.common_names == set(), "어느 코드의 글이 많은지 모른다"
     assert [(h["node_id"], h[SURE_NAMES]) for h in both if SURE_NAMES in h] == [("rare", ("zx90r",))]
     assert _nodes(hq, "ZX90R")[0][SURE_NAMES] == ("zx90r",)
+
+
+def test_split_numbers_in_extra_hits(store, make):  # noqa: F811
+    """창이 차면 숫자 사이의 구분자까지 맞은 글만 더한다."""
+    rows = {"joined": "KT4417", "split": "KT-44-17", "also": "KT44-17 참고", "near": "KT4417 참고"}
+    sources, nodes, _ = store(rows, rows)
+    memory = make(rows, memory=True)
+    for search in (nodes, sources, lambda q, limit: _nodes(memory, q, limit)):
+        hits = search("KT-44-17", 1)
+        assert len(hits) == 1 and len(hits.more) == 1
+        assert {h["node_id"] for h in (*hits, *hits.more)} == {"split", "also"}
+        for limit in (1, 10):
+            hits = search("KT-44-17 참고", limit)
+            assert {h["node_id"] for h in (*hits, *hits.more) if SURE_NAMES in h} == {"split", "also"}
+            assert all(h["score"] > 0 and SURE_NAMES in h for h in hits.more)

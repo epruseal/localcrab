@@ -28,9 +28,16 @@ _WORDS = frozenset(
     "a i an the in on at to of by or and for from with than over under about into no not is are was as up per if so do be it its we he"
     " all any via".split())
 _GAPS = {(False, True): _OPEN, (True,): _SPLIT, (False,): ""}
-_LAST_WORD_RE = re.compile(r"\w+$")
+_LAST_WORD_RE = re.compile(r"\b\w+$")
 _HANGUL_WORD_RE = re.compile(r"[가-힣]\w*")
-_CURRENCY_RE = re.compile(r"\s+(?:원|달러|유로|엔|위안)(?:[은는이가을를의에]|으로|부터|까지)?(?!\w)")
+# What makes the number before it a quantity or a time (#1437): "90 ℃", "3.5", "17:35". A standard also has a colon: "ISO 9001:2015".
+_QUANTITY_RE = re.compile(r"\s*[%‰℃℉°]|[.,][0-9]|(?:(?<=\s[0-9])|(?<=\s[0-9]{2})):[0-5][0-9](?![0-9])")
+# "1000만 원" and "16 GB", with the Hangul after it. After a space only units that no version or word looks like: "KT 4417 US",
+# "KT 4417 DB 서버" and "KT 4417 A" are models. "GB/T 19001" and "KB 5001330" are the next code.
+_UNIT_AFTER_RE = re.compile(
+    r"(?:만\s+(원|달러|유로|엔|위안)|\s+([kmgt]i?b|[kmg]?hz|[mk]g|[kmcn]m|[mk]w|k?wh|mah|kva|[kmg]?bps|[hkm]pa|k?cal|rpm|fps|dpi|psi|bit|cc)"
+    r"(?!/t(?![a-z])|-\w|\s[0-9]{3}))([가-힣]*)(?!\w)", re.IGNORECASE)
+_MONEY_RANGE_RE = re.compile(r"(?:USD|KRW|EUR|JPY|CNY)\s[0-9]+\s?[-~\u2010-\u2013]\s?[0-9]", re.IGNORECASE)
 
 
 def code_particles(stem: str) -> tuple[str, ...]:
@@ -52,6 +59,17 @@ def _can_end(stem: str, tail: str, spaced: bool) -> bool:
     return tail in _NAME_ENDINGS and not (spaced and tail in ("인", "면"))  # "100인" is 100 persons, "3면" three sides.
 
 
+def _is_quantity(text: str, match: re.Match[str]) -> bool:
+    """Whether what is around ``match``, a word and a number, makes the number an amount, a time or a measure (#1437)."""
+    if _QUANTITY_RE.match(text, match.end()) or _MONEY_RANGE_RE.match(text, match.start()):
+        return True
+    unit = _UNIT_AFTER_RE.match(text, match.end())
+    if unit is None:
+        return False
+    money, measure, tail = unit.groups()  # "KT 4417 GB형" is a model, and "KT 4417만 원인" the cause of one.
+    return tail.startswith(("짜리", "대", "씩")) or _can_end(money or measure, tail, bool(money))
+
+
 def _is_code(text: str, match: re.Match[str]) -> tuple[bool, bool]:
     """Whether ``match`` in a question or a text is a code, and whether the word after it leaves the code alone.
 
@@ -65,9 +83,7 @@ def _is_code(text: str, match: re.Match[str]) -> tuple[bool, bool]:
     alone = after is None or _can_end(stem, after[0], spaced)
     if not spaced:
         return True, alone
-    if after and after[0] == "만" and stem.isdecimal() and _CURRENCY_RE.match(text, after.end()):
-        return False, False  # "TV 1000만 원"은 수량이다.
-    if re.match(r"[%‰℃℉°]|[.,][0-9]", text[match.end():match.end() + 2]) or not alone:
+    if not alone or _is_quantity(text, match):
         return False, False
     if word and space:
         if (word.lower() in _WORDS and not (len(word) > 1 and word.isupper())) or (
@@ -202,11 +218,12 @@ def named_codes(question: str) -> tuple[Code, ...] | None:
     return None if len(found) > _MOST_CODES else tuple(map(_code, found))
 
 
-def spaced_codes(question: str) -> set[str]:
+@lru_cache(maxsize=256)
+def spaced_codes(question: str) -> frozenset[str]:
     """The codes that ``question`` writes with a space, as written."""
     if not _SPACED_RE.search(question):
-        return set()
-    return {asked for asked, _alone in _single_forms(question) if " " in asked}
+        return frozenset()
+    return frozenset(asked for asked, _alone in _single_forms(question) if " " in asked)
 
 
 def as_asked(question: str, text: str) -> str:
