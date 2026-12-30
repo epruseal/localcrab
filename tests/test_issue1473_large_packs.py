@@ -190,6 +190,11 @@ def test_a_space_scope_that_int8_refuses_keeps_the_knn_of_its_rows(world, paths,
     """경계보다 행이 많아도, int8이 답하지 못하면 ``_SPACE_IDS_MAX``까지는 맞는 행들의 KNN이 답한다(#1482)."""
     world.warm()
     monkeypatch.setattr(vs, "_SPACE_IDS_MAX", most)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.vec, "_knn_of_space", None)  # int8이 답하면 다시 고르지 않는다.
+        world.check(["big"], NAMES[:1])
+        assert paths == ["int8"]
+    paths.clear()
     monkeypatch.setattr(world.vec, "_ann_best_cosines", None)
     world.check(["big"], NAMES[:1])
     assert paths == path

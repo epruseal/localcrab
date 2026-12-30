@@ -634,6 +634,7 @@ def test_a_row_is_read_by_its_key(tmp_path):
     plan = " ".join(str(row[3]) for row in store._conn.execute("EXPLAIN QUERY PLAN " + sql))
     assert plan.startswith("SCAN wanted") and "SEARCH r USING" in plan and "(id=?)" in plan, plan
     assert all(f"SEARCH {alias} USING INTEGER PRIMARY KEY" in plan for alias in ("c", "a")), plan
+    assert "value00" not in sql  # 본문은 읽지 않는다.
     assert sum("vec_distance_cosine" in s for s in statements) == 1
     store._conn.create_function("vec_distance_cosine", 2, lambda *_: pytest.fail("the vector was read"))
     assert _near(store, ["r2"], ["a"]) == {}

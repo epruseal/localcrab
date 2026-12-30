@@ -204,6 +204,17 @@ def test_partial_read_and_epoch_failure(tmp_path, caplog):
         assert store.query("질문", 1)
 
 
+def test_a_table_of_another_dimension_gives_no_distance(tmp_path):
+    """설정의 차원이 표와 다르면 조각에서 엉뚱한 자리를 읽지 않고 vec0의 오류를 낸다."""
+    path = str(tmp_path / "v.db")
+    with closing(SqliteVecStore(path, MockEF(16), 16)) as store:
+        _put(store, [("one", "a", Q + Q)])
+    with closing(_open(path)) as store:
+        for read in (lambda: store.distances_of(Q, ["one"], ["a"]), lambda: store._ann_refine_exact(Q, ["one"])):
+            with pytest.raises(sqlite3.OperationalError):
+                read()
+
+
 @pytest.mark.parametrize("shadow", ["rowids", "chunks", "auxiliary"])
 def test_a_temporary_table_does_not_take_the_place_of_a_shadow_table(tmp_path, shadow):
     with closing(_open(tmp_path / "v.db")) as store:
