@@ -96,6 +96,7 @@ def _prepare(root: Path, single: bool, state: str) -> list[sqlite3.Connection]:
         return []
     others = [sqlite3.connect(root / name) for name in (["single.db"] if single else FIVE)]
     for other in others:
+        other.execute("PRAGMA journal_mode=WAL")  # 등록부 파일만 처음부터 WAL이 아니다.
         other.execute("PRAGMA user_version = 7")
     left = _files(root)
     if state == "shared":
