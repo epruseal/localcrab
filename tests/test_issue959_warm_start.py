@@ -162,7 +162,8 @@ from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 seen = []
 def look():
     try:
-        seen[0].execute("SELECT 1")
+        for conn in seen:
+            conn.execute("SELECT 1")
         print("open")
     except Exception as exc:
         print(type(exc).__name__)
@@ -175,7 +176,7 @@ def read():
     conn = store._fts_read_conn()
     conn.execute("BEGIN")
     conn.execute("SELECT count(*) FROM doc_sources").fetchone()
-    seen.append(conn)
+    seen.extend([conn, store._conn])
     ready.set()
     never.wait()
 

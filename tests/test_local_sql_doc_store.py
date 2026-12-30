@@ -149,7 +149,7 @@ def test_scoped_exact_reader_reads_source_and_helper_in_one_statement(tmp_path):
     writer_done = threading.Event()
     results: dict[str, object] = {}
     errors: list[BaseException] = []
-    connections: dict[str, int] = {}
+    connections: dict[str, object] = {}  # 끝난 스레드의 연결은 사라지므로 객체를 쥐고 견준다(#1450).
 
     def trace(sql: str) -> None:
         text = " ".join(sql.split())
@@ -162,7 +162,7 @@ def test_scoped_exact_reader_reads_source_and_helper_in_one_statement(tmp_path):
     def reader() -> None:
         try:
             conn = store._conn
-            connections["reader"] = id(conn)
+            connections["reader"] = conn
             conn.set_trace_callback(trace)
             try:
                 results["old"] = store.get_source_scoped_exact("source", ["old-pack", "new-pack"])
@@ -175,7 +175,7 @@ def test_scoped_exact_reader_reads_source_and_helper_in_one_statement(tmp_path):
     def writer() -> None:
         try:
             assert writer_go.wait(10)
-            connections["writer"] = id(store._conn)
+            connections["writer"] = store._conn
             store.upsert_source("source", "body", {"pack_id": "new-pack"})
         except BaseException as exc:  # pragma: no cover - reported by the assertions below
             errors.append(exc)
@@ -196,7 +196,7 @@ def test_scoped_exact_reader_reads_source_and_helper_in_one_statement(tmp_path):
         writer_go.set()
         writer_thread.join(15)
         assert errors == [], errors
-        assert connections["reader"] != connections["writer"], "the two threads use two connections"
+        assert connections["reader"] is not connections["writer"], "the two threads use two connections"
         assert len(statements) == 1, statements
         old = results["old"]
         assert old is not None

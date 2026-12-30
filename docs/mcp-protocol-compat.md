@@ -30,6 +30,8 @@ era 의 단일 출처는 **요청 바디**다. HTTP 헤더는 era 판정에 쓰�
 - `GET /mcp`·`DELETE /mcp` → **405** (`Allow: POST`). 2026-07-28 규정이며 legacy Streamable HTTP 도 세션 미발급 서버의 405 를 허용한다. (변경 전 DELETE 는 200 ack 였다.)
 - **Origin 검증**(모든 `/mcp` 요청, 라우팅·인증보다 앞): Origin 헤더 부재 → 통과(비브라우저 클라이언트). loopback(`localhost`/`127.0.0.1`/`[::1]`, 임의 포트) → 통과. `MCP_ALLOWED_ORIGINS` 정확 일치 → 통과. 그 외 → **403**(no-store). DNS rebinding 방어의 스펙 MUST.
 
+두 세대 모두 서버가 도구 워커의 스레드를 시작하지 못하면 503과 `Retry-After`를 받는다. 서버는 그 요청을 실행하지 않으므로 배치도 통째로 다시 보낼 수 있다(#1452).
+
 ### stdio 전송
 
 한 줄이 요청 하나다. 객체가 아닌 JSON 값은 배열까지 모두 `id`가 `null`인 -32600으로 답하고 다음 줄을 읽는다(#1051). stdio는 배치를 받지 않는다. 읽지 못한 줄은 -32700이다. 재현: `pytest tests/test_issue1051_stdio_non_object_lines.py`.

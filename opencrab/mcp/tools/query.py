@@ -266,6 +266,7 @@ logger = logging.getLogger(__name__)
     # __init__.py), so it is not the side-effect-free read its schema
     # description implies; #150's registry test pins this.
     access=AccessTier.WRITE,
+    embeds_query=True,
 )
 def ontology_query(
     question: str,

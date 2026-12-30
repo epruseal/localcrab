@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -29,8 +30,6 @@ def env(tmp_path, monkeypatch, request):
     dim = 32 if binary else 4
     path = _supported_single_fixture(root, dim=dim)
     if binary:
-        import sqlite3
-
         import sqlite_vec
 
         conn = sqlite3.connect(path)
@@ -525,3 +524,20 @@ def test_missing_owner_takes_priority_over_other_pending_documents(env, ids):
     with pytest.raises(MoveConflictError, match="^node_doc_without_pack$"):
         env.mover.plan("alpha", "destination-long", node_ids=ids)
     assert env.conn.total_changes == before
+
+
+def test_an_interrupted_begin_leaves_no_snapshot(env, monkeypatch):
+    """``BEGIN``이 트랜잭션을 연 뒤에 끊겨도 스레드의 연결에 옛 스냅숏을 남기지 않는다(#1452)."""
+    class Interrupted:
+        def __getattr__(self, name):
+            return getattr(env.conn, name)
+
+        def execute(self, sql, *args):
+            env.conn.execute(sql, *args)
+            raise sqlite3.OperationalError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.shared, "connection", Interrupted)
+        with pytest.raises(sqlite3.OperationalError), env.mover._snapshot():
+            pass
+    assert not env.conn.in_transaction

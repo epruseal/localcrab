@@ -46,7 +46,7 @@ from opencrab.config import get_settings
 from opencrab.grammar.meanings import GrammarNameError
 from opencrab.grammar.validator import describe_grammar
 from opencrab.locking import WriteLockBusyError, close_quietly, write_lock
-from opencrab.mcp.tools import client_error_text, safe_tool_error
+from opencrab.mcp.tools import _close_all, client_error_text, safe_tool_error
 from opencrab.observability import db_errors
 from opencrab.observability.auth_log import AuthLog, credential_fault
 from opencrab.observability.error_origin import OperatorActionError, type_or_action
@@ -610,20 +610,14 @@ def _stop_bm25_worker(hybrid: Any) -> None:
         logger.debug("Failed to stop the BM25 worker: %s", exc)
 
 
-def _close_context(ctx: ApiContext | None) -> None:
+def _close_context(ctx: ApiContext | None) -> bool:
     if ctx is None:
-        return
+        return True
 
     _stop_bm25_worker(getattr(ctx, "hybrid", None))
     ctx.records.close()
-    for store_name in ("graph", "docs", "vector", "sql"):
-        store = getattr(ctx, store_name, None)
-        close = getattr(store, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception as exc:
-                logger.debug("Failed to close %s: %s", store_name, exc)
+    # _close_all closes in reverse order. Keep the REST order.
+    return _close_all([getattr(ctx, name, None) for name in ("sql", "vector", "docs", "graph")])
 
 
 @asynccontextmanager
@@ -642,8 +636,8 @@ async def lifespan(app: FastAPI) -> Any:
     # it and ends lock waits, those of the startup below included, when a stop
     # signal arrives. #933: it closes both contexts only when no REST request and
     # no /mcp call still runs.
-    def close() -> None:
-        _close_context(getattr(app.state, "context", None))
+    def close() -> bool:
+        return _close_context(getattr(app.state, "context", None))
 
     try:
         async with mcp_shutdown_scope(close):
@@ -872,11 +866,12 @@ def get_manifest(
     auth: AuthContext = Depends(require_auth),
 ) -> dict[str, Any]:
     ctx = get_context()
-    _meter_call(ctx, auth, "/api/manifest")
     try:
-        return describe_grammar(space, relation)
+        result = describe_grammar(space, relation)
     except GrammarNameError as exc:
         raise HTTPException(status_code=422, detail=exc.payload()) from exc
+    _meter_call(ctx, auth, "/api/manifest")
+    return result
 
 
 @app.post("/api/ingest")

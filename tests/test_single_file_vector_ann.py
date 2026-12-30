@@ -159,6 +159,120 @@ def test_exception_after_begin_in_open_snapshot_leaves_no_open_transaction(env, 
     assert vec.query("synthetic document 1 topic 1")
 
 
+@pytest.mark.parametrize("read", ["query", "distances", "warm", "build", "metadata"])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_vector_snapshot_recovers_after_rollback_failure(tmp_path, monkeypatch, read, persistent):
+    """첫 실패는 다시 시도하고 계속 실패하면 연결을 버린다. 다음 조회는 새 커밋을 본다."""
+    import contextlib
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    from opencrab.stores import sqlite_vec_store
+    from opencrab.stores.local_graph_store import LocalGraphStore
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+
+    path = str(tmp_path / "vectors.db")
+    shared = SharedSqliteFile(path) if read in ("query", "distances", "warm") else None
+    with contextlib.ExitStack() as stores:
+        vec = stores.enter_context(contextlib.closing(_open(path, shared)))
+        if shared:
+            graph = stores.enter_context(contextlib.closing(LocalGraphStore(path, shared=shared)))
+            docs = stores.enter_context(contextlib.closing(LocalSQLDocStore(path, shared=shared)))
+            assert graph._conn is docs._conn is vec._conn
+        _load(vec, IDS[:2])
+        if read == "metadata":
+            cache = vec._get_ann_cache()
+            monkeypatch.setattr(sqlite_vec_store, "_ANN_BLOCK_MAX", 1)
+        old = vec._conn
+        attempts = []
+
+        def authorize(action, arg, *_):
+            if action == sqlite3.SQLITE_TRANSACTION and arg == "ROLLBACK":
+                attempts.append(arg)
+                if persistent or len(attempts) == 1:
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        old.set_authorizer(authorize)
+        if read == "query":
+            assert vec.query("tree")
+        elif read == "distances":
+            assert vec.distances_of([1.0] * DIM, IDS[:2], PACKS, version=Mock())
+        elif read == "metadata":
+            assert vec._matching_rows(cache, np.arange(2), lambda meta: True) == [0, 1]
+        else:
+            assert vec.warm()
+        assert len(attempts) == (3 if persistent else 2)
+        if shared:
+            assert graph.count_nodes() == 0
+            assert docs.get_source("missing") is None
+            assert graph._conn is docs._conn is vec._conn
+            assert shared.all_conns.count(vec._conn) == 1
+        assert (vec._conn is not old) == persistent
+        if persistent:
+            assert old not in vec._all_conns
+            with pytest.raises(sqlite3.ProgrammingError):
+                old.execute("SELECT 1")
+        else:
+            old.set_authorizer(None)
+        assert not vec._conn.in_transaction
+        with contextlib.closing(sqlite3.connect(path, timeout=0)) as writer:
+            writer.execute("CREATE TABLE fresh (x)")
+            assert vec._conn.execute("SELECT count(*) FROM fresh").fetchone()[0] == 0
+            assert tuple(writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) == (0, 0, 0)
+        vec.delete([IDS[0]])
+        assert _ids(vec.query("tree")) == [IDS[1]]
+
+
+@pytest.mark.parametrize("read", ["resolve", "fork", "move"])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_a_shared_read_leaves_no_open_transaction_after_rollback_failure(tmp_path, read, persistent):
+    """시간 좌표의 해석, 팩 복사와 이동의 사전 조회도 스냅숏의 끝이 실패한 뒤 새 커밋을 본다(#1452)."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from opencrab.pack.fork import _ReadSnapshot
+    from opencrab.pack.move import MoveNodes
+    from opencrab.stores.local_graph_store import LocalGraphStore
+    from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
+    from opencrab.stores.sql_store import SQLStore
+    from opencrab.versions.search import _resolve_snapshot
+
+    path = str(tmp_path / "vectors.db")
+    shared = SharedSqliteFile(path)
+    with contextlib.ExitStack() as stores:
+        graph, docs, sql, vec = (
+            stores.enter_context(contextlib.closing(store))
+            for store in (LocalGraphStore(path, shared=shared), LocalSQLDocStore(path, shared=shared),
+                          SQLStore(f"sqlite:///{path}", shared=shared), _open(path, shared))
+        )
+        old = shared.connection()
+        refused = []
+
+        def authorize(action, arg, *_):
+            if action == sqlite3.SQLITE_TRANSACTION and arg == "ROLLBACK" and (persistent or not refused):
+                refused.append(arg)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        old.set_authorizer(authorize)
+        if read == "fork":
+            assert _ReadSnapshot(sql, graph, docs, vec).close()
+        else:
+            mover = SimpleNamespace(shared=shared, graph=graph)
+            with _resolve_snapshot(shared, graph) if read == "resolve" else MoveNodes._snapshot(mover) as conn:
+                assert conn is old and conn.in_transaction
+        assert refused
+        assert (shared.connection() is not old) == persistent
+        if not persistent:
+            old.set_authorizer(None)
+        assert not shared.connection().in_transaction
+        with contextlib.closing(sqlite3.connect(path, timeout=0)) as writer:
+            writer.execute("CREATE TABLE fresh (x)")
+            assert shared.connection().execute("SELECT count(*) FROM fresh").fetchone()[0] == 0
+
+
 def test_large_scope_uses_one_global_knn_inside_the_snapshot(tmp_path, monkeypatch):
     from opencrab.stores import sqlite_vec_store
 

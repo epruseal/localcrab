@@ -259,7 +259,8 @@ def test_a_read_connection_that_cannot_end_its_transaction_is_dropped(tmp_path, 
     old = store._fts_read_conn()
     broken = _Stuck(old)
     store._fts_read.holder.conn = broken
-    store._fts_read_conns = [broken]
+    store._fts_read_conns[:] = [broken]
+    store._all_conns[store._all_conns.index(old)] = broken
     with pytest.raises(sqlite3.OperationalError, match="commit interrupted"):
         run()
     with pytest.raises(sqlite3.ProgrammingError):

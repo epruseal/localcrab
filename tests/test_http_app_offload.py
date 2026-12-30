@@ -165,7 +165,8 @@ def env(tmp_path, monkeypatch):
             created.append(self)
 
         def submit(self, fn, /, *args, **kwargs):
-            self.submits += 1
+            if args:  # 스레드를 시작하는 빈 작업은 세지 않는다.
+                self.submits += 1
             return super().submit(fn, *args, **kwargs)
 
     # raising=False: on the unfixed code the module has no such name; the
@@ -291,6 +292,42 @@ def test_loop_answers_while_a_write_tool_runs(env):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    ("tool", "pool", "started"), [("probe_w", "write", 0), ("probe_r", "read", 0), ("probe_r", "read", 1)]
+)
+def test_a_refused_call_never_runs(env, monkeypatch, batch, tool, pool, started):
+    """스레드를 시작하지 못해 거절한 호출은 다음 요청이 와도 실행하지 않는다. 일부만 시작한 때도 같다."""
+    start = threading.Thread.start
+    left = []
+
+    def refuse(thread):
+        if thread.name.startswith(f"mcp-{pool}"):
+            if not left:
+                raise RuntimeError("can't start new thread")
+            left.pop()
+        return start(thread)
+
+    async def scenario(client):
+        first = _call(tool, {"tag": "first"})
+        body = [first, _call(tool, {"tag": "second"}, rid=2)] if batch else first
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", refuse)
+            refused = []
+            for _ in range(2):
+                left[:] = [None] * started
+                refused.append(await _post(client, env, body))
+        reply = await _post(client, env, _call(tool, {"tag": "next"}))
+        assert _text(reply) == {"tag": "next"}
+        assert [tag for event, tag in env.state.order if event != "end"] == ["next"]
+        for response in refused:
+            assert response.status_code == 503
+            assert response.headers["Retry-After"] == http_mod.TOKEN_STORE_RETRY_AFTER
+            assert response.headers["Cache-Control"] == "no-store"
+
+    _run(scenario, remote_errors=False)
+
+
 def test_write_calls_share_one_thread_and_do_not_overlap(env):
     state = env.state
 
@@ -314,7 +351,7 @@ def test_write_calls_share_one_thread_and_do_not_overlap(env):
     assert state.threads["a"] == state.threads["b"]
     assert state.threads["a"].startswith("mcp-write")
     assert state.threads["r1"].startswith("mcp-read")
-    assert env.widths() == {"mcp-write": 1, "mcp-read": 4}
+    assert env.widths() == {"mcp-write": 1, "mcp-read": 2}
     # The auth worker is not an executor any more (#580). Its width is one live
     # thread, counted from the threads themselves.
     assert len(_auth_threads(env)) == 1
@@ -688,7 +725,8 @@ def cold_real(tmp_path, monkeypatch):
             created.append(self)
 
         def submit(self, fn, /, *args, **kwargs):
-            self.submits += 1
+            if args:  # 스레드를 시작하는 빈 작업은 세지 않는다.
+                self.submits += 1
             return super().submit(fn, *args, **kwargs)
 
     monkeypatch.setattr(http_mod, "ThreadPoolExecutor", Recording, raising=False)
@@ -707,7 +745,7 @@ def _cold_probes(cold: _Cold, env: _Env):
 
     def submitted() -> int:
         # Requests handed to the tool pools so far (the auth pool is not counted).
-        return env.submits("mcp-write") + env.submits("mcp-read")
+        return sum(pool.submits for pool in env.created)
 
     def fake_build(*, only_available: bool = False):  # noqa: ARG001
         cold.builds += 1
@@ -807,7 +845,7 @@ def test_cold_context_is_built_by_the_write_thread_only(cold_real, monkeypatch, 
     assert cold.errors == [], cold.errors
     # While the context is empty every tool call goes to the write pool: the
     # read pool must not have received a single request.
-    assert env.submits("mcp-read") == 0
+    assert env.submits("mcp-read") == env.submits("mcp-search") == 0
     assert cold.build_threads and all(name.startswith("mcp-write") for name in cold.build_threads)
 
 
@@ -917,3 +955,146 @@ def test_real_stores_handle_a_read_during_a_write_without_losing_a_leg(real_env)
     listed = json.dumps(listing)
     for node_id in ("prime", "w0", "w1", "w2"):
         assert node_id in listed
+
+
+def test_list_answers_while_four_queries_wait_for_embeddings(real_env, monkeypatch):
+    """임베딩을 막고 검색을 더 보낸다. 목록은 임베딩을 풀기 전에 돌아온다."""
+    from _vec_helpers import MockEF
+
+    env, ef = real_env
+    entered = []
+    release = threading.Event()
+    monkeypatch.setattr(http_mod, "_POOLS", {})
+
+    def embed(self, input):  # noqa: A002
+        if any("needle" in text for text in input):
+            entered.extend(input)
+            assert release.wait(_HOLD)
+        return MockEF(self._dim)(input)
+
+    monkeypatch.setattr(type(ef), "__call__", embed)
+
+    async def scenario(client):
+        prime = await _post(client, env, _call("ontology_add_node", _user_args("pine", "pine")))
+        assert "error" not in _text(prime)
+        queries = [asyncio.create_task(_post(client, env, _call(
+            "ontology_query", {"question": f"needle {i}", "use_rerank": False}, rid=i
+        ))) for i in range(8)]
+        try:
+            await _until(lambda: len(entered) >= 4, "검색 네 건의 임베딩", _HOLD)
+            reply = await asyncio.wait_for(
+                _post(client, env, _call("ontology_list_nodes", {"space": "subject"}, rid=9)), _HOLD / 2
+            )
+            assert "pine" in json.dumps(_text(reply))
+            assert len(entered) == 4 and not any(task.done() for task in queries)
+            assert any(label == "search:ontology_query" for label, _ in http_mod._running.values())
+        finally:
+            release.set()
+            replies = await asyncio.gather(*queries)
+        assert all("error" not in _text(reply) for reply in replies)
+
+    try:
+        _run(scenario)
+    finally:
+        _stop_auth_workers()
+        for pool in http_mod._POOLS.values():
+            if isinstance(pool, ThreadPoolExecutor):
+                pool.shutdown()
+
+
+def test_a_cancelled_search_gives_its_turn_to_the_next(env, monkeypatch):
+    """줄에서 취소한 검색은 실행하지 않고, 그 뒤의 검색은 워커 하나만 비면 실행된다."""
+    entered = []
+    holds = {i: threading.Event() for i in range(4)}
+
+    def hold(server, item):
+        entered.append(item["id"])
+        if item["id"] in holds:
+            assert holds[item["id"]].wait(_HOLD)
+        return {"jsonrpc": "2.0", "id": item["id"], "result": {}}
+
+    monkeypatch.setattr(MCPServer, "handle_request", hold)
+
+    async def scenario(client):
+        def send(i):
+            return asyncio.create_task(_post(client, env, _call("ontology_query", rid=i)))
+
+        active = [send(i) for i in range(4)]
+        try:
+            await _until(lambda: len(entered) == 4, "검색 네 건이 실행 중이다.", _HOLD)
+            cancelled = send(4)
+            await _until(lambda: env.submits("mcp-search") == 5, "다섯째가 기다린다.", _HOLD)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            following = send(5)
+            holds[0].set()
+            assert (await asyncio.wait_for(following, _HOLD / 2)).status_code == 200
+            assert sorted(entered) == [0, 1, 2, 3, 5]
+        finally:
+            for event in holds.values():
+                event.set()
+            await asyncio.gather(*active)
+
+    _run(scenario)
+
+
+def test_search_routing_preserves_initialisation_and_writes(monkeypatch):
+    """초기화와 쓰기는 검색보다 먼저 풀을 정한다."""
+    principal = Principal(user_id="local", is_local=True, disabled=False)
+    search, read, write = map(_call, ("ontology_query", "ontology_list_nodes", "ontology_add_node"))
+    monkeypatch.setattr(tools_mod, "_context", {})
+    assert http_mod._choose_pool([search], principal) == "write"
+    monkeypatch.setattr(tools_mod, "_context", {"stub": object()})
+    assert http_mod._choose_pool([read, search, write], principal) == "write"
+    assert http_mod._choose_pool([read, search], principal) == "search"
+    assert http_mod._call_label("search", search, principal) == "search:ontology_query"
+
+
+def test_shutdown_waits_for_running_searches_and_skips_queued_calls(env, monkeypatch):
+    """실행 중 취소해도 종료까지 저장소를 지킨다. 대기 중인 검색과 묶음은 실행하지 않는다."""
+    entered, closes = [], []
+    release = threading.Event()
+    monkeypatch.setattr(http_mod, "_stopping", False)
+    monkeypatch.setattr(tools_mod, "close_context", lambda timeout: closes.append(timeout))
+
+    def hold(server, item):
+        entered.append(item["id"])
+        assert release.wait(_HOLD)
+        return {"jsonrpc": "2.0", "id": item["id"], "result": {}}
+
+    monkeypatch.setattr(MCPServer, "handle_request", hold)
+
+    async def scenario(client):
+        def send(body):
+            return asyncio.create_task(_post(client, env, body))
+
+        active = [send(_call("ontology_query", rid=i)) for i in range(4)]
+        tasks = list(active)
+        try:
+            await _until(lambda: len(entered) == 4, "검색 네 건이 실행 중이다.", _HOLD)
+            active[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await active[0]
+            notice = _call("ontology_query")
+            del notice["id"]
+            batch = send([notice, _call("probe_r", rid=11)])
+            single = send(_call("ontology_query", rid=12))
+            tasks.extend([batch, single])
+            await _until(lambda: env.submits("mcp-search") == 6, "검색 풀에서 두 건이 기다린다.", _HOLD)
+            http_mod._stopping = True
+            await http_mod._close_after_last_call()
+            assert not closes
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert sorted(entered) == list(range(4))
+        assert single.result().status_code == 503
+        [error] = batch.result().json()
+        assert error["id"] == 11 and error["error"]["code"] == http_mod.INTERNAL_ERROR
+        # 취소한 요청의 응답은 먼저 끝났다. 그 워커가 끝나기를 따로 기다린다.
+        await _until(lambda: not http_mod._running, "취소한 검색의 워커가 끝난다.", _HOLD)
+        await http_mod._close_after_last_call()
+        assert closes == [tools_mod.CONTEXT_CLOSE_SECONDS]
+
+    _run(scenario)

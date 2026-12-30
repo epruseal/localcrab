@@ -525,7 +525,7 @@ def _unavailable(args: Mapping[str, Any]) -> None:
 
 
 @contextlib.contextmanager
-def _resolve_snapshot(shared: Any) -> Iterator[Any]:
+def _resolve_snapshot(shared: Any, graph: Any) -> Iterator[Any]:
     """The read transaction of the resolution (5.1).
 
     #842 M1: a new read connection loads the whole schema on its first read, and the
@@ -548,8 +548,7 @@ def _resolve_snapshot(shared: Any) -> Iterator[Any]:
         conn.execute("BEGIN")
         yield conn
     finally:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
+        graph.end_read(conn)
 
 
 def _pg_store(graph: Any) -> PgStore | None:
@@ -581,7 +580,7 @@ def resolve(*, graph: Any, docs: Any, vec: Any, sql: Any, full_scope: Iterable[s
     if not _sqlite_version_tables(shared.connection()):
         _unavailable(args)
         return None
-    with _resolve_snapshot(shared) as conn:
+    with _resolve_snapshot(shared, graph) as conn:
         if vschema.schema_state(conn) != vschema.VersionSchemaState.INSTALLED:
             if _sqlite_version_data(conn):
                 raise ReadError(read_tx.UNAVAILABLE,

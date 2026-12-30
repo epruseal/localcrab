@@ -48,7 +48,6 @@ import logging
 import sqlite3
 import threading
 import time
-import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,7 +63,7 @@ from opencrab.stores import _source_fts_sqlite as _sfts
 from opencrab.stores._graph_common import decode_properties
 from opencrab.stores._sql_dialect import SQLITE
 from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA, DOCUMENT_INDEXES, _SqlDocStoreBase
-from opencrab.stores._sqlite_base import _SqliteConnMixin, ddl_is_noop
+from opencrab.stores._sqlite_base import _SqliteConnMixin, _ThreadConn, ddl_is_noop
 
 logger = logging.getLogger(__name__)
 
@@ -105,27 +104,6 @@ def _keyword_hit(hit: Any, row: Any, meta: dict[str, Any]) -> dict[str, Any]:
         **({RARE_NAME: True} if hit.rare_name else {}),
         **({SURE_NAMES: hit.sure_names} if hit.sure_names else {}),
     }
-
-
-class _ReadConn:
-    """The thread-local holder of one FTS read connection (#814)."""
-
-    __slots__ = ("conn", "__weakref__")
-
-    def __init__(self, conn: Any) -> None:
-        self.conn = conn
-
-
-def _release_read_conn(store_ref: weakref.ReferenceType, conn: Any) -> None:
-    """Finalizer of a ``_ReadConn``: the thread that owned it ended."""
-    store = store_ref()
-    try:
-        if store is not None:
-            store._drop_read_conn(conn)
-        else:
-            conn.close()
-    except Exception as exc:  # noqa: BLE001 - a finalizer must not raise
-        logger.debug("FTS read connection release failed: %s", type(exc).__name__)
 
 
 class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
@@ -171,7 +149,6 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
         # #814, #851: per-thread read connections of the source FTS rank and the node BM25
         # search (_fts_read_conn).
         self._fts_read = threading.local()
-        self._fts_read_lock = threading.Lock()
         self._fts_read_conns: list[Any] = []
         self._init_conn_state(db_path, shared)
         try:
@@ -203,12 +180,10 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             if token is not None:
                 token.close()
             # #814: the read connections belong to this store, also on a shared file.
-            lock = getattr(self, "_fts_read_lock", None)
-            if lock is not None:
-                with lock:
-                    read_conns, self._fts_read_conns = self._fts_read_conns, []
-                for conn in read_conns:
-                    self._discard_conn(conn)
+            with self._conns_lock:
+                read_conns = list(self._fts_read_conns)
+            for conn in read_conns:
+                self._drop_read_conn(conn)
         finally:
             super().close()  # #985: 앞의 닫기가 실패해도 공유 파일의 소유를 푼다.
 
@@ -1403,24 +1378,14 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
             conn = self._new_conn()
             if self.supports_keyword:
                 _frank.open_word_list(conn)
-            with self._fts_read_lock:
+            with self._conns_lock:
                 self._fts_read_conns.append(conn)
-            holder = _ReadConn(conn)
-            # The thread-local value goes away when the thread ends. The connection
-            # then closes, so ended threads leave no open connection behind.
-            # At the end of the process it does nothing: a daemon thread can still read on the
-            # connection (#959), and a close under a running statement can crash the process.
-            weakref.finalize(holder, _release_read_conn, weakref.ref(self), conn).atexit = False
+            holder = _ThreadConn(conn, self._conns_lock, self._all_conns, self._fts_read_conns)
             self._fts_read.holder = holder
         return holder.conn
 
     def _drop_read_conn(self, conn: Any) -> None:
-        """Close one read connection unless ``close`` already took it."""
-        with self._fts_read_lock:
-            if not any(c is conn for c in self._fts_read_conns):
-                return
-            self._fts_read_conns = [c for c in self._fts_read_conns if c is not conn]
-        self._discard_conn(conn)
+        _ThreadConn.release(conn, self._conns_lock, self._all_conns, self._fts_read_conns)
 
     @staticmethod
     def _keyword_rows(

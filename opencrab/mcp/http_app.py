@@ -39,10 +39,10 @@ rule, attaching a junk ``Authorization`` header would bypass the
 THREADING (#577). The event loop must not run tool code. A write tool that
 embeds on the CPU fallback takes tens of seconds. While it ran on the loop
 thread, ``/healthz`` and every other request of the process stopped answering.
-``mcp_post`` hands ``tools/call`` work to two fixed pools: ``mcp-write`` (one
-thread) and ``mcp-read`` (four threads). A legacy JSON-RPC batch that contains
+``mcp_post`` uses three pools for ``tools/call``. They are ``mcp-write`` (one thread),
+``mcp-search`` (four) and ``mcp-read`` (two). A legacy JSON-RPC batch that contains
 a ``tools/call`` runs as one unit on one of these pools. A ``ping`` in that
-batch runs there too. The token lookup of every ``/mcp`` route runs on a third
+batch runs there too. The token lookup of every ``/mcp`` route runs on a separate
 worker, ``mcp-auth`` (one thread, a bounded queue, #580). Single ``initialize``, ``tools/list`` and
 ``ping`` requests, and batches without a ``tools/call``, stay on the loop. An
 error for a ``tools/call`` (for example an unknown tool name) is produced by
@@ -314,11 +314,11 @@ def _batch_is_modern(request: Request, body: list[Any]) -> bool:
 
 
 # #577: worker pools for tool calls and the token check. Their sizes are
-# fixed so the number of threads is fixed. The SQLite stores keep one
-# connection per thread in `_all_conns` and do not close the connections of
-# threads that have ended, so a fixed set of threads caps the connection
-# count. The SQLite document store also keeps one FTS read connection per
-# thread that searched (#814). That connection closes when its thread ends. One write thread runs the MCP write calls one after another. The auth
+# fixed, so the number of threads and of SQLite connections is fixed. A store
+# keeps one connection per thread, and the document store one more per thread
+# that searched (#814). They close when the thread ends (#1450). One write
+# thread runs the MCP write calls one after another. Searches wait for the
+# embedding server, so they have their own threads (#1451). The auth
 # worker (below, #580) is one thread too and lives in the same table.
 #
 # The pools belong to the PROCESS, not to a router. The gateway builds one app
@@ -328,19 +328,37 @@ def _batch_is_modern(request: Request, body: list[Any]) -> bool:
 # under an address-space limit). They are created lazily, under a lock,
 # because several event loops (test clients, each on its own thread) can ask
 # at the same time.
-_READ_WORKERS = 4
+_WORKERS = {"write": 1, "search": 4, "read": 2}
 _POOLS: dict[str, Any] = {}
 _POOLS_LOCK = threading.Lock()
+
+
+def _tool_unavailable(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=503, detail=detail,
+        headers={"Retry-After": TOKEN_STORE_RETRY_AFTER, **_NO_STORE},
+    )
 
 
 def _pool(name: str) -> ThreadPoolExecutor:
     with _POOLS_LOCK:
         pool = _POOLS.get(name)
         if pool is None:
-            width = _READ_WORKERS if name == "read" else 1
-            pool = _POOLS[name] = ThreadPoolExecutor(
-                max_workers=width, thread_name_prefix=f"mcp-{name}"
+            pool = ThreadPoolExecutor(
+                max_workers=_WORKERS[name], thread_name_prefix=f"mcp-{name}"
             )
+            # ``submit`` queues a call before it starts a thread. If the start fails, the caller gets
+            # an error, and a later thread still runs the call (#1452). So start every thread first.
+            started = threading.Event()
+            try:
+                for _ in range(_WORKERS[name]):
+                    pool.submit(started.wait)
+            except (RuntimeError, MemoryError):
+                pool.shutdown(wait=False)
+                raise _tool_unavailable("Server cannot start a worker thread; this call was not run") from None
+            finally:
+                started.set()
+            _POOLS[name] = pool
         return pool
 
 
@@ -575,7 +593,7 @@ def _running_label(call: str | dict[str, Any]) -> str:
     return f"{call['method']} {template}" if template else "unrouted request"
 
 
-def _close_mcp_stores() -> None:
+def _close_mcp_stores(*, app_closed: bool = True) -> None:
     """Stop the BM25 worker and close the tool stores.
 
     The log line means that every ``close()`` returned without an error. A store
@@ -585,7 +603,7 @@ def _close_mcp_stores() -> None:
     lookup can still run on it.
     """
     started = time.monotonic()
-    if tools_pkg.close_context(tools_pkg.CONTEXT_CLOSE_SECONDS):
+    if tools_pkg.close_context(tools_pkg.CONTEXT_CLOSE_SECONDS) and app_closed:
         logger.info(
             "MCP shutdown: BM25 worker stopped and stores closed in %.1fs",
             time.monotonic() - started,
@@ -593,7 +611,7 @@ def _close_mcp_stores() -> None:
 
 
 @asynccontextmanager
-async def mcp_shutdown_scope(close_app: Callable[[], None] | None = None) -> AsyncIterator[None]:
+async def mcp_shutdown_scope(close_app: Callable[[], bool | None] | None = None) -> AsyncIterator[None]:
     """Lifespan part that stops the MCP side of an app in order (#932, #590).
 
     Both apps that mount ``mcp_router`` use it, whatever starts them. On entry
@@ -603,7 +621,8 @@ async def mcp_shutdown_scope(close_app: Callable[[], None] | None = None) -> Asy
     write.lock wait. The startup steps of an app can wait for write.lock too, so
     the scope goes around them. On exit it closes the stores, unless a call
     still runs. ``close_app`` closes the stores that the app itself opened. It
-    runs under the same condition and the same limit (#933).
+    runs under the same condition and the same limit (#933). It returns False when a
+    store did not close, and then the scope does not log that all stores closed (#1452).
     """
     global _stopping
     _stopping = False
@@ -641,7 +660,7 @@ async def mcp_shutdown_scope(close_app: Callable[[], None] | None = None) -> Asy
             cancel_write_lock_waits(False)
 
 
-async def _close_after_last_call(close_app: Callable[[], None] | None = None) -> None:
+async def _close_after_last_call(close_app: Callable[[], bool | None] | None = None) -> None:
     now = time.monotonic()
     with _RUNNING_LOCK:
         running = [f"{_running_label(call)} ({now - since:.1f}s)" for call, since in [*_running.values(), *_cut]]
@@ -659,10 +678,9 @@ async def _close_after_last_call(close_app: Callable[[], None] | None = None) ->
 
     def close() -> None:
         try:
-            if close_app is not None:
-                close_app()  # The REST app waits for the BM25 worker without a time limit.
+            app_closed = close_app is None or close_app() is not False
             if not expired:  # A later server can use the tool context after the limit.
-                _close_mcp_stores()
+                _close_mcp_stores(app_closed=app_closed)
         except Exception as exc:
             logger.warning("MCP shutdown: store cleanup failed", exc_info=exc)
 
@@ -960,7 +978,7 @@ def _auth_worker() -> _AuthWorker:
 def _call_kind(item: Any, principal: Principal) -> str | None:
     """Pool kind for one JSON-RPC item, or None when it is not a tools/call.
 
-    "write" / "read" come from ``tool_pool_kind``; a tools/call that names an
+    The kinds "write", "search" and "read" come from ``tool_pool_kind``. A tools/call that names an
     unknown or hidden tool is "unknown". Never raises on client-shaped JSON.
     """
     if not isinstance(item, dict) or item.get("method") != "tools/call":
@@ -973,7 +991,7 @@ def _call_kind(item: Any, principal: Principal) -> str | None:
 def _call_label(pool: str, item: Any, principal: Principal) -> str:
     """The pool and the tool name for a log line. A name the caller cannot use
     is "unknown": it is client text."""
-    known = _call_kind(item, principal) in ("read", "write")
+    known = _call_kind(item, principal) in _WORKERS
     return f"{pool}:{item['params']['name'] if known else 'unknown'}"
 
 
@@ -983,7 +1001,8 @@ def _choose_pool(items: list[Any], principal: Principal) -> str | None:
     컨텍스트가 비어 있으면 읽기 도구도 쓰기 풀에서 실행한다. 이 풀 선택은
     첫 초기화를 한 워커에 모으는 기존 정책이다. 도구 계층은 이 선택과 별개로
     초기화 잠금을 write.lock보다 먼저 얻어 잠금 역전을 막는다(#684).
-    초기화가 끝나면 읽기 도구는 읽기 풀을 사용한다. 컨텍스트 게시가 딕셔너리를
+    초기화가 끝나면 질문을 임베딩하는 도구는 검색 풀을, 나머지 읽기 도구는 읽기 풀을 사용한다.
+    임베딩이 느려도 나머지 읽기는 기다리지 않는다(#1451). 컨텍스트 게시가 딕셔너리를
     재바인딩하므로 호출 시점의 패키지 속성을 읽는다.
     """
     kinds = [k for k in (_call_kind(item, principal) for item in items) if k is not None]
@@ -991,8 +1010,10 @@ def _choose_pool(items: list[Any], principal: Principal) -> str | None:
         return None
     if "write" in kinds:
         return "write"
-    if "read" in kinds:
-        return "read" if tools_pkg._context else "write"
+    if "search" in kinds or "read" in kinds:
+        if not tools_pkg._context:
+            return "write"
+        return "search" if "search" in kinds else "read"
     return "read"  # only unknown or hidden tool names: rejected before any context use
 
 
@@ -1164,11 +1185,7 @@ def mcp_router(*, allow_query_token: bool = False) -> APIRouter:
                 _pool(pool_name), ctx.run, fn, *args
             )
         except _ServerStoppingError:
-            raise HTTPException(
-                status_code=503,
-                detail="Server is stopping; this call was not run",
-                headers={"Retry-After": TOKEN_STORE_RETRY_AFTER, **_NO_STORE},
-            ) from None
+            raise _tool_unavailable("Server is stopping; this call was not run") from None
 
     async def _check_off_loop(
         request: Request, creds: HTTPAuthorizationCredentials | None
