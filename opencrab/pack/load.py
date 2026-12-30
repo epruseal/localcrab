@@ -313,12 +313,13 @@ def _time_after(earlier: datetime | None) -> datetime | None:
     return None if earlier is None else max(datetime.now(UTC), earlier + timedelta(microseconds=1))
 
 
-def _audit_load(docs, principal, pack_name, step, after: datetime | None = None) -> Callable[..., None]:
+def _audit_load(docs, principal, pack_name, step, after: datetime | None = None, **start: Any) -> Callable[..., None]:
     """적재 함수 호출의 시작을 감사 기록에 한 줄 남기고, 끝을 남기는 함수를 준다(#1197).
 
     두 줄은 ``details.load_id``가 같다. 예외나 강제 종료로 끊긴 호출은 시작한 줄만 남는다. 기록하지 못해도 적재의
     결과를 바꾸지 않고 경고만 남긴다. 호출자가 연 쓰기 단위 안이면 그 단위와 함께 남거나 사라진다.
-    ``after``는 이 두 줄보다 앞서야 하는 기록의 시각이다.
+    ``after``는 이 두 줄보다 앞서야 하는 기록의 시각이다. ``start``는 시작한 줄에만 더한다. 삭제 상한의 분모
+    ``bases``가 든 시작을 기록하지 못하면 예외를 낸다. 다음 적재가 잘못된 분모로 지우지 않게 첫 쓰기 앞에서 멈춘다(#1446).
     """
     load_id = time_ordered_id()
 
@@ -332,9 +333,28 @@ def _audit_load(docs, principal, pack_name, step, after: datetime | None = None)
         except Exception as exc:  # noqa: BLE001 -- 감사 행의 실패는 적재의 실패가 아니다(#375)
             log.warning("적재 감사 기록 유실(%s) step=%s event=%s reason=audit_write_failed error=%s",
                         pack_name, step, event, db_errors.safe_error_text(exc))
+            if "bases" in counts:
+                raise
 
-    record("pack_load_start")
+    record("pack_load_start", **start)
     return partial(record, "pack_load_end")
+
+
+def _audit_incremental(docs, principal, pack_name, step, pack_row, append_only: bool,
+                       live: dict[str, dict]) -> Callable[..., None]:
+    """증분 단계의 시작에 삭제 상한의 분모를 남긴다. 마감 전에 끊겨도 다음 적재가 그 수로 센다(#1446).
+
+    ``live``는 축마다 id가 키인 라이브 행이다. 마감처럼 판본 소유 id를 빼고 센다. 비어 있는 축은 지킬 행이 없으므로
+    남기지 않는다. 0을 남기면 끊긴 처음 적재를 고쳐 다시 돌릴 때 한 행만 빠져도 멈춘다.
+    """
+    if append_only:
+        return _audit_load(docs, principal, pack_name, step)
+    owned = version_owned_ids(docs, pack_name)
+    owned_ids = owned["nodes"] | owned["sources"]
+    now = {axis: len(rows) - sum(key in rows for key in owned_ids) for axis, rows in live.items()}
+    created_at = utc_seconds(pack_row["created_at"])
+    bases, last = _delete_bases(docs, pack_name, created_at, {axis: count for axis, count in now.items() if count})
+    return _audit_load(docs, principal, pack_name, step, last, pack_created_at=created_at, bases=bases)
 
 
 def _other_owner_map(graph, docs, keys, pack_name) -> tuple[dict[str, set[str]], dict[tuple[str, str], str]]:
@@ -2947,7 +2967,10 @@ def live_pack_state(pack_name: str, graph, docs, vec) -> dict:
 
 
 def version_owned_ids(graph, pack_name: str) -> dict[str, set]:
-    """팩 하나의 판본 소유 id(#808 계약 10.1절). 판본 표가 없는 저장소는 빈 집합이다."""
+    """팩 하나의 판본 소유 id(#808 계약 10.1절). 판본 표가 없는 저장소는 빈 집합이다.
+
+    ``graph``에는 같은 파일이나 스키마를 쓰는 문서 저장소를 주어도 된다(#1446).
+    """
     from opencrab.versions import pg_delete
     from opencrab.versions.owned import pack_owned
 
@@ -3772,10 +3795,12 @@ def load_nodes_incremental(
     sql: Any = None,
     recover_vectors: bool = False,
     upcoming_source_ids: set[str] | None = None,
+    append_only: bool = False,
 ) -> tuple[int, int, int, int, int, set, int]:
     """노드 증분 적재. 라이브와 동일한 행은 완전 스킵(어떤 스토어도 미접촉).
 
     ``upcoming_source_ids``는 전량 적재와 같다. 벡터 유실과 변경은 미루기 전에 판정한다.
+    ``append_only``는 이 적재를 마감하지 않는다는 뜻이다. 삭제 상한의 분모를 남기지 않는다(#1446).
 
     "동일"은 그래프 행과 문서 행 양쪽이 파일과 같다는 뜻이다(#374). 문서 행의
     `node_type` 과 properties(무시 키 제외)가 다르면 same 으로 세지 않고 chg 로
@@ -3972,7 +3997,8 @@ def load_nodes_incremental(
                                   docs=docs, graph=graph, vec=vec, node_indexes=True)
 
     pending = _node_slots(builder, pack_name, incarnation)
-    finished = _audit_load(docs, principal, pack_name, "nodes")
+    finished = _audit_incremental(docs, principal, pack_name, "nodes", pack_row, append_only,
+                                  {"nodes": live_nodes, "docs": doc_node_spaces})
 
     # 판본 소유 id(#808 계약 10.2절). 이종 공간 정리와 구 타입 행 정리가 건너뛴다.
     version_owned = version_owned_ids(graph, pack_name)["nodes"]
@@ -5032,8 +5058,11 @@ def load_chunks_incremental(
     *,
     sql,
     recover_vectors: bool = False,
+    append_only: bool = False,
 ) -> tuple[int, int, int, int, int, set, int]:
     """청크 증분 적재.
+
+    ``append_only``는 노드 증분 적재와 같다.
 
     반환: (c_new, c_txt, c_meta, c_same, err, bypack_ids, vec_unrecovered)
     - c_meta: 텍스트 불변·메타 변경 행 중 `rewrite_source_metadata` 가 정상 반환한 행만 센다.
@@ -5093,7 +5122,7 @@ def load_chunks_incremental(
     check_data_dir(sql, docs, vec)
     shared, incarnation = _loader_shared_entry(
         sql, principal, pack_name, docs=docs, vec=vec, incremental=True)
-    finished = _audit_load(docs, principal, pack_name, "chunks")
+    finished = _audit_incremental(docs, principal, pack_name, "chunks", pack_row, append_only, {"chunks": live_chunks})
 
     def write_unit():
         return _loader_write_unit(shared, sql, principal, pack_name, incarnation,
@@ -6106,25 +6135,28 @@ def _finalize_version_report(graph, pack_name: str, owned_live: dict, version_no
 
 def _delete_bases(docs, pack_name: str, created_at: str | None,
                   now: dict[str, int]) -> tuple[dict[str, int], datetime | None]:
-    """삭제 상한의 분모. 앞선 마감이 안전핀으로 멈췄으면 그때 남긴 수와 지금 수 가운데 작은 쪽이다(#1435).
+    """삭제 상한의 분모. 마지막으로 끝난 마감 뒤의 증분 적재가 남긴 수와 지금 수 가운데 축마다 작은 쪽이다(#1435, #1446).
 
-    멈춘 적재가 저장한 행은 남는다. 그 행을 다음 분모에 넣으면 같은 입력이 상한을 통과한다. 끝까지 간 마감이
-    앞선 멈춤을 끝낸다. 같은 이름으로 다시 만든 팩은 등록 시각이 다르다. 둘째 값은 이 팩의 마지막 마감 기록의 시각이다.
+    끊기거나 멈춘 적재가 저장한 행은 남는다. 그 행을 다음 분모에 넣으면 같은 입력이 상한을 통과한다. 증분의 시작과
+    마감의 멈춤은 앞선 줄의 분모를 이어받으므로 마지막 한 줄만 읽는다. 끝까지 간 마감이 앞선 분모를 끝낸다. 같은
+    이름으로 다시 만든 팩은 등록 시각이 다르다. 둘째 값은 읽은 줄의 시각이다. 다음 줄은 시계가 뒤로 가도 그보다 늦어야 한다.
     """
-    step, pack = (docs._dialect.json_get_safe("details", key) for key in ("step", "pack_id"))
+    step, pack, bases = (docs._dialect.json_get_safe("details", key) for key in ("step", "pack_id", "bases"))
     row = docs._fetch_one(
         f"SELECT event_type, details, timestamp FROM {docs._table('audit_log')} "
-        f"WHERE event_type IN ('pack_load_end', 'pack_load_blocked') AND {step} = 'finalize' AND {pack} = :pack "
+        f"WHERE event_type IN ('pack_load_start', 'pack_load_end', 'pack_load_blocked') AND {pack} = :pack "
+        f"AND (event_type <> 'pack_load_start' AND {step} = 'finalize' OR {bases} IS NOT NULL) "
         "ORDER BY timestamp DESC LIMIT 1", {"pack": pack_name})
     if row is None:
         return now, None
     last = datetime.fromisoformat(str(docs._row_get(row, "timestamp")))
-    if docs._row_get(row, "event_type") != "pack_load_blocked":
+    if docs._row_get(row, "event_type") == "pack_load_end":
         return now, last
     details = _as_json_dict(docs._row_get(row, "details"))
     if details["pack_created_at"] != created_at:
         return now, last
-    return {axis: min(count, details["bases"][axis]) for axis, count in now.items()}, last
+    earlier = details["bases"]
+    return {**earlier, **{axis: min(count, earlier.get(axis, count)) for axis, count in now.items()}}, last
 
 
 class _FinalizeDelete(NamedTuple):
@@ -6306,17 +6338,17 @@ def incremental_finalize(
 
     now = {"nodes": len(live_nodes), "chunks": len(live_chunks), "docs": len(doc_node_spaces)}
     pack_created_at = utc_seconds(pack_row["created_at"])
-    bases, last_finalize = _delete_bases(docs, pack_name, pack_created_at, now)
+    bases, last = _delete_bases(docs, pack_name, pack_created_at, now)
 
     def stop(reason: str) -> NoReturn:
         """이번 적재가 저장한 행은 남는다. 다음 마감이 그 행을 분모에 넣지 않게 지금 분모를 남기고 멈춘다."""
         try:
             docs.log_event("pack_load_blocked", subject_id=principal.user_id, details={
                 "pack_id": pack_name, "step": "finalize", "pack_created_at": pack_created_at, "bases": bases},
-                timestamp=_time_after(last_finalize))
+                timestamp=_time_after(last))
         except Exception as exc:  # noqa: BLE001 -- 기록하지 못해도 이번 마감은 멈춘다.
             log.warning("멈춤 기록 유실(%s) reason=audit_write_failed error=%s", pack_name, db_errors.safe_error_text(exc))
-            reason += " 멈춘 사실을 기록하지 못했다. 다시 돌리면 상한을 통과해 지울 수 있으므로 자동 재실행을 멈춘다."
+            reason += " 멈춘 사실을 기록하지 못했다. 앞 단계가 분모를 남기지 않았으면 다시 돌릴 때 지울 수 있으므로 자동 재실행을 멈춘다."
         sys.exit(f"ERROR: [{pack_name}] {reason}")
 
     # ── 안전핀 0: by-pack 파일 누락 의심 (0-항목인데 라이브엔 데이터 존재) ──
@@ -6357,10 +6389,10 @@ def incremental_finalize(
             f"doc 삭제 후보 비율 초과 — {len(doc_del_candidates)}/{bases['docs']}({doc_ratio:.1%})")
         stop(f"{over} — --force-delete 로 강행하십시오." + (
             "" if bases == now else
-            f" 분모는 앞서 멈춘 마감의 수다. 지금은 노드 {now['nodes']}, 청크 {now['chunks']}, doc {now['docs']}이다."))
+            f" 분모는 앞서 끊기거나 멈춘 적재의 수다. 지금은 노드 {now['nodes']}, 청크 {now['chunks']}, doc {now['docs']}이다."))
 
     # 안전핀이 멈춘 호출은 아무것도 지우지 않으므로 시작한 줄도 남기지 않는다.
-    finished = _audit_load(docs, principal, pack_name, "finalize", last_finalize)
+    finished = _audit_load(docs, principal, pack_name, "finalize", last)
     delete_failed += _finish_node_slots(sql, pack_name, docs, vec, _take_node_slots(sql, pack_name))
 
     # ── 현재 상태 재판정: 첫 데이터 삭제 전에 지우지 않을 id 를 정한다(#724, #725, #728) ──

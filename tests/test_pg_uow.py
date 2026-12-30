@@ -372,7 +372,7 @@ def test_pg_chunk_short_embedding_batch_retries_missing_vectors(tmp_path, monkey
     path.write_text("\n".join(json.dumps({"id": str(i), "text": "text", "metadata": {}}) for i in range(2)))
     with principal_scope(Principal(user_id="owner", is_local=True, disabled=False)):
         if incremental:
-            result = load.load_chunks_incremental("p", path, vec, docs, {}, sql=sql)
+            result = load.load_chunks_incremental("p", path, vec, docs, {}, sql=sql, append_only=True)
             assert result[0] == 2 and result[4] == 0
         else:
             assert load.load_chunks("p", path, vec, docs, sql=sql) == (2, 0)
@@ -408,7 +408,7 @@ def test_pg_chunk_public_begin_failure_is_not_retried(tmp_path, monkeypatch, pat
     with principal_scope(Principal(user_id="owner", is_local=True, disabled=False)):
         with pytest.raises(RuntimeError, match="begin failure") as caught:
             if incremental:
-                load.load_chunks_incremental("p", path, vec, docs, live, sql=sql)
+                load.load_chunks_incremental("p", path, vec, docs, live, sql=sql, append_only=True)
             else:
                 load.load_chunks("p", path, vec, docs, sql=sql)
     assert caught.value is failure
@@ -446,7 +446,7 @@ def test_pg_chunk_fallback_begin_failure_after_confirmed_rollback(tmp_path, monk
     with principal_scope(Principal(user_id="owner", is_local=True, disabled=False)):
         with pytest.raises(RuntimeError, match="fallback begin failure") as caught:
             if incremental:
-                load.load_chunks_incremental("p", path, vec, docs, {}, sql=sql)
+                load.load_chunks_incremental("p", path, vec, docs, {}, sql=sql, append_only=True)
             else:
                 load.load_chunks("p", path, vec, docs, sql=sql)
     assert caught.value is failure
@@ -481,7 +481,7 @@ def test_pg_chunk_metadata_uncertain_does_not_return_or_retry(tmp_path, monkeypa
     path.write_text(json.dumps({"id": "s", "text": "text", "metadata": {}}))
     with principal_scope(Principal(user_id="owner", is_local=True, disabled=False)):
         with pytest.raises(load.ChunkTransactionUncertainError):
-            load.load_chunks_incremental("p", path, vec, docs, {"s": ("text", {"old": True})}, sql=sql)
+            load.load_chunks_incremental("p", path, vec, docs, {"s": ("text", {"old": True})}, sql=sql, append_only=True)
     engine.begin.assert_called_once()
     docs.rewrite_source_metadata.assert_called_once()
     vec.prepare_upsert_vectors.assert_not_called()

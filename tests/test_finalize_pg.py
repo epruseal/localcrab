@@ -341,3 +341,19 @@ def test_jsonb_null_marks_stored_objects(pg):
     assert pg.graph.find_by_relations("n1", ["cites"]) == []
     assert pg.docs.get_source("c1")["property_decode_error"] is True
     assert pg.docs.get_audit_log(event_type="sample")[0]["property_decode_error"] is True
+
+
+def test_retry_after_only_finalize_rolls_back(pg, tmp_path):
+    """마감만 감싼 쓰기 단위가 멈춤 기록을 되돌려도 원문 단계의 분모가 남는다."""
+    path = _write_jsonl(tmp_path / "chunks.jsonl", [
+        {"id": f"c{i}", "text": f"본문 {i}", "metadata": {}} for i in range(4, 17)])
+    with principal_scope(pg.principal):
+        for _ in range(2):
+            live = pg.live()
+            chunks = pack_load.load_chunks_incremental(PACK, path, pg.vec, pg.docs, live["chunks"], sql=pg.sql)
+            assert chunks[4] == 0
+            with pytest.raises(SystemExit, match="청크 3/8"), pg.uow.unit_of_work():
+                pack_load.incremental_finalize(PACK, pg.graph, pg.docs, pg.vec, live, set(live["nodes"]),
+                                               chunks[5], live["edges"], False, 8, 13, sql=pg.sql)
+            assert pg.docs.get_audit_log(event_type="pack_load_blocked") == []
+            assert len(pg.live()["chunks"]) == 16
