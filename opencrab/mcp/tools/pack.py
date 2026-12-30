@@ -2236,7 +2236,10 @@ def _auto_source_slot(
             # A write that failed can have reached only the node, so the title of the node is the newest one.
             if (node.get("title") or "") != (kept.get("title") or ""):
                 kept = {**kept, "title": node.get("title") or ""}
-            props = {k: v for k, v in strip_retired_keys(node).items() if k not in (*NODE_STAMPED, *NODE_FIELDS)}
+            # An old node can have a name or a ``node_id`` that the store refuses now. The retry did not send it.
+            left_out = {*NODE_STAMPED, *NODE_FIELDS, "node_digest", "space_id", "property_decode_error"}
+            props = {k: v for k, v in strip_retired_keys(node).items()
+                     if k not in left_out and (k != "node_id" or v == key)}
             return key, kept, (props, digest or None), None
         except Exception as exc:  # noqa: BLE001 -- the text at the id can be another one
             logger.warning("stored text not read error_type=%s", type(exc).__name__)

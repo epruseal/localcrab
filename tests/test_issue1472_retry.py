@@ -100,7 +100,8 @@ def refused(answer, key):
 
 
 OLD = [("node", {"node_type": "TextUnit"}), ("node", {"space": "resource"}), ("node", {"pack_id": ""}),
-       ("node", {"pack": "former"}), ("row", {"pack": "former"}),
+       ("node", {"pack": "former"}), ("node", {"property_decode_error": False}), ("node", {"node_digest": "former"}),
+       ("node", {"space_id": "former"}), ("node", {"node_id": "former"}), ("row", {"pack": "former"}),
        ("row", {"source_id": "former", "node_id": "former"}), ("row", {"space": "former"})]
 
 
