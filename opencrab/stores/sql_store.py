@@ -379,6 +379,7 @@ _PACKS_ONE_DEFAULT_INDEX_SQLITE = (
     "ON packs (owner_id) WHERE is_default = 1"
 )
 _PACKS_STATUS_INDEX = "CREATE INDEX IF NOT EXISTS idx_packs_status ON packs (status)"
+_PACKS_ADDED_COLUMNS = {"is_default", "status", "ingested_at"}
 
 
 class SQLStore:
@@ -576,9 +577,15 @@ class SQLStore:
         if not ddl_is_noop(conn, [*_TABLES_SQL_SQLITE, _PACKS_ONE_DEFAULT_INDEX_SQLITE, _PACKS_STATUS_INDEX]):
             return None
         columns = {row[1] for row in conn.execute("PRAGMA main.table_info(packs)")}
-        if not {"is_default", "status", "ingested_at"} <= columns:
+        if not _PACKS_ADDED_COLUMNS <= columns:
             return None
         return {}
+
+    def lacks_packs_columns(self) -> bool:
+        """Return True if the ``packs`` table of a SQLite file is missing or has no column that a later version added."""
+        with self._engine.connect() as conn:
+            columns = {row[1] for row in conn.exec_driver_sql("PRAGMA main.table_info(packs)")}
+        return not _PACKS_ADDED_COLUMNS <= columns
 
     def _register_root_check(self) -> None:
         """새 연결을 만들거나 풀에서 꺼낼 때마다 폴더가 단일 파일이 되었는지 본다(#973).

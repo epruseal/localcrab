@@ -114,6 +114,8 @@ stdio 분기, `opencrab.mcp.server.main`, HTTP lifespan)는 이 예외로 기동
 만든다. `_optional_store`는 그 생성에서 난
 이 예외를 잡아 `None`을 돌려주므로, SQL 스토어가 열린 뒤에는 명령이 계속된다
 (예: 벡터 DB 파일이 하위 디렉터리에 있고 그 디렉터리의 잠금만 점유된 경우).
+SQLite에서 `packs repair-registry`와 `packs repair-anchors`의 미리보기(`--apply` 없음)는
+저장소에 쓰지 않으므로 이 잠금을 기다리지 않는다(#1455).
 
 잠금과 무관한 초기화 실패(손상된 파일, 확장 로드 실패 등)는 종전대로
 `available=False`로 남는다. 재현 명령:

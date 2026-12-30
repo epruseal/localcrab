@@ -27,6 +27,7 @@ from opencrab.stores._data_folder import (
 )
 from opencrab.stores._embedding_utils import kure_version
 from opencrab.stores._legacy_data import (
+    _present,
     legacy_data_present,
     refuse_empty_store_files,
     refuse_empty_vector_table,
@@ -218,8 +219,15 @@ def _refuse_new_root(settings: Settings, store: Any) -> Any:
     return store
 
 
-def make_graph_store(settings: Settings) -> Any:
+def _path_to_open(path: str, create: bool) -> str:
+    """다섯 파일의 저장소가 열 경로. SQLite는 없는 파일을 만들며 열므로 미리보기는 메모리의 DB로 대신한다(#1455)."""
+    return path if create or _present(os.path.realpath(path)) else ":memory:"
+
+
+def make_graph_store(settings: Settings, *, create: bool = True) -> Any:
     """Return PGGraphStore (pg) or LocalGraphStore (sqlite).
+
+    ``create=False``는 SQLite에서 파일에 쓰지 않고 연다(#1455). pg에서는 뜻이 없다.
 
     서버의 시작 경로는 모두 이 함수를 지난다. 그래서 지운 백엔드의 데이터만 남은 폴더를
     여기서 거부한다(#773).
@@ -230,7 +238,7 @@ def make_graph_store(settings: Settings) -> Any:
         path = _single_mode_checks(settings)
         refuse_empty_store_files(settings)
         with _reserved_single_file(path) as shared:
-            return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared))
+            return _build_on_single_file(shared, lambda: LocalGraphStore(db_path=path, shared=shared, create=create))
     refuse_empty_store_files(settings)
     refuse_missing_store_files(settings)
     refuse_empty_vector_table(settings, make_vector_store)
@@ -241,7 +249,8 @@ def make_graph_store(settings: Settings) -> Any:
     else:
         from opencrab.stores.local_graph_store import LocalGraphStore
 
-        graph = _refuse_new_root(settings, LocalGraphStore(db_path=os.path.join(settings.local_data_dir, "graph.db")))
+        path = _path_to_open(os.path.join(settings.local_data_dir, "graph.db"), create)
+        graph = _refuse_new_root(settings, LocalGraphStore(db_path=path, create=create))
     try:
         refuse_unmigrated_graph(settings, graph)
     except BaseException:
@@ -448,7 +457,7 @@ def _make_kure_embedding_function(settings: Settings) -> Any:
     )
 
 
-def make_vector_store(settings: Settings) -> Any:
+def make_vector_store(settings: Settings, *, create: bool = True) -> Any:
     """벡터 스토어 백엔드를 VECTOR_BACKEND(resolved) 로 선택해 반환.
 
     VECTOR_BACKEND 명시 설정이 없으면 vector_backend_resolved 가 저장소 모드로
@@ -461,6 +470,8 @@ def make_vector_store(settings: Settings) -> Any:
                      있다(벡터만 PG로 보내는 조합. 이 경우 postgres_url 로 자체 엔진 생성).
 
     설계: docs/vector-backends.md §2. 임베딩은 백엔드와 무관하게 동일.
+
+    ``create=False``는 SQLite에서 파일에 쓰지 않고 연다(#1455). pgvector에서는 뜻이 없다.
     """
     single_path = _single_mode_checks(settings) if getattr(settings, "single_sqlite_file", "") else ""
     backend = settings.vector_backend_resolved
@@ -487,6 +498,7 @@ def make_vector_store(settings: Settings) -> Any:
                         ann_coarse_k=settings.vector_ann_coarse_k,
                         shared=shared,
                         guard_existing_table=True,
+                        create=create,
                     )
 
                 return _build_on_single_file(shared, build)
@@ -496,7 +508,7 @@ def make_vector_store(settings: Settings) -> Any:
         # 벡터 파일이 하위 폴더나 밖에 있으면 생성자의 검사가 데이터 폴더를 보지 못한다(#973).
         reject_single_root(settings.local_data_dir)
         refuse_missing_store_files(settings)
-        db_path = os.path.join(settings.local_data_dir, settings.vector_db_file)
+        db_path = _path_to_open(os.path.join(settings.local_data_dir, settings.vector_db_file), create)
         ef = _make_kure_embedding_function(settings)
         return _refuse_new_root(settings, SqliteVecStore(
             db_path=db_path,
@@ -506,6 +518,7 @@ def make_vector_store(settings: Settings) -> Any:
             ann=settings.vector_ann,
             ann_coarse_k=settings.vector_ann_coarse_k,
             guard_existing_table=True,
+            create=create,
         ))
 
     if backend == "pgvector":
@@ -542,7 +555,7 @@ def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
         state.  A fixed filename ("doc_store.db") makes the path predictable
         for operators and migration tooling.
 
-    ``create=False``는 단일 모드에서만 쓴다. 빠진 표와 색인을 만들지 않고 연다(#942).
+    ``create=False``는 SQLite에서 빠진 표와 색인을 만들지 않고 연다(#942, #1455). pg에서는 뜻이 없다.
     """
     if getattr(settings, "single_sqlite_file", ""):
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
@@ -553,11 +566,14 @@ def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
     if settings.is_local:
         from pathlib import Path
 
+        from opencrab.stores._sql_doc_base import DOC_STORE_SCHEMA
         from opencrab.stores.local_sql_doc_store import LocalSQLDocStore
 
         refuse_missing_store_files(settings)
-        db_path = Path(settings.local_data_dir) / "doc_store.db"
-        docs = _refuse_new_root(settings, LocalSQLDocStore(str(db_path)))
+        db_path = _path_to_open(str(Path(settings.local_data_dir) / "doc_store.db"), create)
+        docs = _refuse_new_root(settings, LocalSQLDocStore(db_path, create=create))
+        if not create:
+            docs._stand_in_tables(docs._conn, DOC_STORE_SCHEMA)
         warn_unread_json_documents(settings, docs)
         return docs
     from opencrab.stores.pg_doc_store import PgDocStore
@@ -565,17 +581,40 @@ def make_doc_store(settings: Settings, *, create: bool = True) -> Any:
     return PgDocStore(_get_pg_engine(settings.postgres_url))
 
 
-def make_sql_store(settings: Settings) -> Any:
-    """sqlite는 SQLite를 쓰고 pg는 공유 PostgreSQL 엔진을 쓴다."""
+def make_sql_store(settings: Settings, *, create: bool = True) -> Any:
+    """sqlite는 SQLite를 쓰고 pg는 공유 PostgreSQL 엔진을 쓴다.
+
+    ``create=False``는 SQLite에서 빠진 표와 열을 만들지 않고 연다(#1455). 호출자가 파일이 있는지 먼저 본다.
+    팩 등록부가 옛 판이면 거부한다. pg에서는 뜻이 없다.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+
     from opencrab.stores.sql_store import SQLStore, sqlite_file_url
 
+    if settings.storage_mode == "pg" and not getattr(settings, "single_sqlite_file", ""):
+        return SQLStore(url=settings.postgres_url, engine=_get_pg_engine(settings.postgres_url))
     if getattr(settings, "single_sqlite_file", ""):
         path = _single_mode_checks(settings)
         with _reserved_single_file(path) as shared:
-            return _build_on_single_file(shared, lambda: SQLStore(url=sqlite_file_url(path), shared=shared))
-    url = settings.postgres_url if settings.storage_mode == "pg" else settings.sqlite_url
-    engine = _get_pg_engine(url) if settings.storage_mode == "pg" else None
-    return SQLStore(url=url, engine=engine)
+            store = _build_on_single_file(
+                shared, lambda: SQLStore(url=sqlite_file_url(path), create_tables=create, shared=shared))
+    else:
+        store = SQLStore(url=settings.sqlite_url, create_tables=create)
+    if create or not store.available:
+        return store
+    try:
+        old = store.lacks_packs_columns()
+    except SQLAlchemyError as exc:  # 잠겼거나 손상된 파일이다. 표를 만들며 열 때처럼 비가용으로 준다.
+        logger.warning("SQL store unavailable (reason=registry_unreadable, exception=%s)", type(exc).__name__)
+        store.close()
+        return store
+    if old:
+        store.close()
+        raise OperatorActionError(
+            "The pack registry is empty or from an older version, and a preview does not change it. "
+            "Run 'opencrab status' once to update the registry, then try again."
+        )
+    return store
 
 
 @contextlib.contextmanager

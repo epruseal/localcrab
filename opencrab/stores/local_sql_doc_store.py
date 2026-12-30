@@ -130,7 +130,7 @@ class LocalSQLDocStore(_SqliteConnMixin, _SqlDocStoreBase):
              SQLITE_BUSY); reads take no lock and run concurrently under WAL.
         ``create=False`` (#942, #1367): 기존 파일을 열기만 한다. 빠진 표와 색인을 만들거나 채우지 않는다.
         """
-        if not create and shared is None and not Path(db_path).is_file():
+        if not create and shared is None and db_path != ":memory:" and not Path(db_path).is_file():
             raise ValueError("create=False needs an existing SQLite file")
         self._create = create
         self._available = False

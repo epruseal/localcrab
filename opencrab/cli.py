@@ -149,6 +149,25 @@ def _close_with_command(*stores: Any, opened: SimpleNamespace | None = None) -> 
     return close
 
 
+def _keep_wal(cfg: Settings) -> None:
+    """Keep the WAL that a stopped process left as it is while a preview runs (#1455).
+
+    SQLite moves the WAL into the database when the last connection closes. A read-only connection
+    cannot do that, so this one opens before the stores and closes after them.
+    """
+    from opencrab.stores._legacy_data import _connect_read_only, has_sqlite_journal
+
+    stores = ("graph.db", "doc_store.db", "opencrab.db") if cfg.is_local else ()
+    names = [cfg.single_sqlite_file] if cfg.single_sqlite_file else [
+        os.path.join(cfg.local_data_dir, name) for name in (*stores, cfg.vector_db_file)]
+    for path in names:
+        if os.path.isfile(path) and has_sqlite_journal(os.path.realpath(path)):
+            with contextlib.suppress(sqlite3.Error):  # The store that opens this file reports the error.
+                conn = _connect_read_only(path)
+                _close_with_command(conn)
+                conn.execute("SELECT 1 FROM sqlite_master").fetchone()
+
+
 # #189: `extract`/`ingest` each process a batch of files and previously
 # reported per-file failures only in the summary line, never in the process
 # exit code -- a caller checking only the exit code saw success even when
@@ -241,6 +260,7 @@ def _make_stores(
     sql: bool = False,
     json_errors: bool = False,
     create_doc: bool = True,
+    preview: bool = False,
     embeds: bool = False,
 ) -> SimpleNamespace:
     """Construct only the store backends a command actually needs.
@@ -253,6 +273,9 @@ def _make_stores(
 
     ``create_doc=False`` opens the document store of a single SQLite file
     without the creation of missing tables and indexes (``make_doc_store``).
+
+    ``preview=True`` opens the SQLite stores without a write to their files (#1455). A missing
+    file or table reads as an empty one.
 
     A folder that lost a store file is refused before the first store opens,
     because an open makes an empty file that hides the loss (#973).
@@ -276,7 +299,7 @@ def _make_stores(
     )
 
     if cfg.is_local:  # PostgreSQL에는 없어질 파일이 없다. 연결하지 못한 저장소는 아래에서 비가용이 된다.
-        _refuse_folder(cfg, need_registry=not sql)
+        _refuse_folder(cfg, need_registry=preview or not sql)
     if embeds:
         refuse_unready_local_model(cfg)
     # #140: construction is failure-atomic. A partly built namespace that
@@ -284,10 +307,11 @@ def _make_stores(
     # and close what exists if a later factory raises.
     built: list[Any] = []
     requested = (
-        (graph, make_graph_store),
-        (vector, make_vector_store),
-        (doc, make_doc_store if create_doc else partial(make_doc_store, create=False)),
-        (sql, make_sql_store),
+        (graph, partial(make_graph_store, create=False) if preview else make_graph_store),
+        (vector, partial(make_vector_store, create=False) if preview else make_vector_store),
+        (doc, partial(make_doc_store, create=False) if preview or (cfg.single_sqlite_file and not create_doc)
+         else make_doc_store),
+        (sql, partial(make_sql_store, create=False) if preview else make_sql_store),
     )
     made: list[Any] = []
     try:
@@ -2060,8 +2084,11 @@ def packs_move_nodes(source, target, node_ids, node_ids_file, node_type, space, 
         cfg = get_settings()
         if not cfg.single_sqlite_file:
             raise RuntimeError("single_sqlite_required")
+        preview = not (apply_changes or replay)
+        if preview:
+            _keep_wal(cfg)
         principal = require_local_principal()
-        stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True)
+        stores = _make_stores(cfg, graph=True, vector=True, doc=True, sql=True, preview=preview)
         mover = MoveNodes(stores.doc._shared, stores.graph, stores.doc, stores.vector, principal, settings=cfg)
         _show_run_log("opencrab.pack.move")
         if replay:
@@ -2397,7 +2424,7 @@ def _backfill_five_files(cfg: Any, plan: dict[str, Any]) -> dict[str, Any]:
     return {**plan, "dry_run": False, "receipt": receipt}
 
 
-def _optional_store(cfg: Any, kind: str) -> Any:
+def _optional_store(cfg: Any, kind: str, *, preview: bool = False) -> Any:
     """Build one content store for ``packs repair-registry``, or ``None``.
 
     Construction itself can raise (a vector backend whose embedding backend
@@ -2408,7 +2435,7 @@ def _optional_store(cfg: Any, kind: str) -> Any:
     what happened -- there is no store to ask.
     """
     try:
-        return getattr(_make_stores(cfg, **{kind: True}), kind)
+        return getattr(_make_stores(cfg, **{kind: True}, preview=preview), kind)
     except Exception as exc:  # noqa: BLE001 -- a store we cannot build is one we cannot ask
         from opencrab.observability.error_origin import type_or_action
         from opencrab.stores.sqlite_vec_store import VectorTableMismatchError
@@ -2481,13 +2508,15 @@ def packs_repair_registry(
     # the degraded state it exists for -- a vector backend that raises on
     # construction (a mismatched embedding backend, an uninstalled driver)
     # would block a repair whose decision rests only on the graph probe.
-    sql = _make_stores(cfg, sql=True).sql
+    if not apply_changes:
+        _keep_wal(cfg)
+    sql = _make_stores(cfg, sql=True, preview=not apply_changes).sql
     if not sql.available:
         console.print("[red]SQL store unavailable.[/red]")
         raise SystemExit(1)
-    graph = _optional_store(cfg, "graph")
-    doc = _optional_store(cfg, "doc")
-    vector = _optional_store(cfg, "vector")
+    graph = _optional_store(cfg, "graph", preview=not apply_changes)
+    doc = _optional_store(cfg, "doc", preview=not apply_changes)
+    vector = _optional_store(cfg, "vector", preview=not apply_changes)
     summary = repair_incomplete_packs(
         sql,
         graph,
@@ -2542,16 +2571,18 @@ def packs_repair_anchors(
 
     from opencrab.config import get_settings
     from opencrab.ontology.builder import OntologyBuilder
-    from opencrab.pack.lifecycle import repair_missing_anchors
+    from opencrab.pack.lifecycle import PROBE_UNKNOWN, repair_missing_anchors
 
     cfg = get_settings()
-    sql = _make_stores(cfg, sql=True).sql
+    if not apply_changes:
+        _keep_wal(cfg)
+    sql = _make_stores(cfg, sql=True, preview=not apply_changes).sql
     if not sql.available:
         console.print("[red]SQL store unavailable.[/red]")
         raise SystemExit(1)
-    graph = _optional_store(cfg, "graph")
-    doc = _optional_store(cfg, "doc")
-    vector = _optional_store(cfg, "vector")
+    graph = _optional_store(cfg, "graph", preview=not apply_changes)
+    doc = _optional_store(cfg, "doc", preview=not apply_changes)
+    vector = _optional_store(cfg, "vector", preview=not apply_changes)
 
     # Built in BOTH modes, deliberately (#224). A dry run is supposed to
     # predict the apply, and `ensure_anchor` treats "no usable builder" as a
@@ -2590,8 +2621,12 @@ def packs_repair_anchors(
     )
 
     console.print_json(json.dumps(summary, ensure_ascii=False, default=str))
-    # `blocked` and `skipped` are verdicts that the plan gives too, not failures (#1455).
-    if apply_changes and summary["counts"]["failed"]:
+    # `blocked` and `skipped` are verdicts, not failures (#1455). But a pack is not
+    # checked at all when the graph does not answer, so that skip fails the apply.
+    if apply_changes and (
+        summary["counts"]["failed"]
+        or any(row.get("probes", {}).get("graph") == PROBE_UNKNOWN for row in summary["rows"])
+    ):
         raise SystemExit(1)
     if not apply_changes:
         console.print(
@@ -3079,6 +3114,8 @@ def packs_repair_rows(pack_id: str | None, whole: bool, accept: tuple[str, ...],
     stores = None
     try:
         rebuild = repair.read_rebuild_list(rebuild_list) if rebuild_list else None
+        if not apply_changes:
+            _keep_wal(cfg)
         principal = require_local_principal()
         plan = repair.plan(cfg, principal, pack_id, accept=frozenset(accept), rebuild=rebuild)
         result = plan.public()
@@ -3204,6 +3241,8 @@ def packs_delete(pack_id: str, unregistered: bool, as_user: str | None, accept_u
     cfg = get_settings()
     stores = None
     try:
+        if not apply_changes:
+            _keep_wal(cfg)
         plan = delete_plan.plan(cfg, require_local_principal(), pack_id, unregistered=unregistered,
                                 accept_untagged=accept_untagged, as_user=as_user)
         result = plan.public()
