@@ -15,12 +15,14 @@ import json
 import math
 import sqlite3
 from collections import Counter
-from collections.abc import Container
+from collections.abc import Container, Iterator
 from typing import Any
 
 import numpy as np
 
 from opencrab.ontology.bm25 import _B, _DELTA, _K1, LARGEST, Slots, bm25_score, name_share
+
+KEYS_AT_ONCE = 10_000
 
 Scored = tuple[float, str, str, str]  # score, updated_at, space, node_id
 
@@ -74,13 +76,21 @@ def _postings(conn: sqlite3.Connection, vinst: str, term: str) -> tuple[np.ndarr
         count, text = conn.execute(f"SELECT count(*), group_concat(doc, ' ') FROM {vinst} WHERE term=?", (term,)).fetchone()
         found = _ints(text)
         if found.size == count and not (found[1:] < found[:-1]).any():
-            starts = np.flatnonzero(np.diff(found, prepend=-1))
+            starts = np.flatnonzero(np.diff(found, prepend=found[:1] - 1))
             return found[starts], np.diff(starts, append=found.size)
     except sqlite3.DataError:  # The text of a very common term can pass the length limit of SQLite (#1480).
         pass
     rows = conn.execute(f"SELECT doc, count(*) FROM {vinst} WHERE term=? GROUP BY doc ORDER BY doc", (term,)).fetchall()
     keys, tf = np.array(rows, dtype=np.int64).reshape(-1, 2).T
     return keys, tf
+
+
+def _rows(conn: sqlite3.Connection, table: str, columns: str, keys: np.ndarray, where: str = "1") -> Iterator[tuple]:
+    """``columns`` of the documents ``keys`` that pass ``where``. The keys go in parts, so none passes the length limit."""
+    for start in range(0, keys.size, KEYS_AT_ONCE):
+        yield from conn.execute(
+            f"SELECT {columns} FROM json_each(?) j CROSS JOIN {table} d ON d.doc_key = j.value WHERE {where}",
+            (json.dumps(keys[start:start + KEYS_AT_ONCE].tolist()),))
 
 
 class PackDocs:
@@ -123,13 +133,10 @@ class PackDocs:
         """The mask of the places ``at`` whose document passes the space and version conditions."""
         ok = self._in_groups(1, spaces)[at] if spaces else np.ones(at.size, dtype=bool)
         if row_cond is not None:
-            rows = self._conn.execute(
-                f"SELECT j.key FROM json_each(?) j CROSS JOIN {self._table} d ON d.doc_key = j.value WHERE {row_cond}",
-                (json.dumps(self.keys[at].tolist()),),
-            )
-            passed = np.zeros(at.size, dtype=bool)
-            passed[np.fromiter((row[0] for row in rows), dtype=np.int64)] = True
-            ok &= passed
+            passed = np.array([key for key, in _rows(self._conn, self._table, "d.doc_key", self.keys[at], row_cond)], dtype=np.int64)
+            own = np.zeros(at.size, dtype=bool)
+            own[_find(self.keys[at], passed)[0]] = True
+            ok &= own
         return ok
 
 
@@ -211,8 +218,5 @@ class Ranking:
             score = bm25_score(self._q_terms, held, self._idf, dl, docs.avgdl, self._slots)
             if score > 0:
                 scores[key] = score
-        rows = docs._conn.execute(
-            f"SELECT doc_key, updated_at, space, node_id FROM {docs._table} WHERE doc_key IN (SELECT value FROM json_each(?))",
-            (json.dumps(list(scores)),),
-        )
+        rows = _rows(docs._conn, docs._table, "d.doc_key, d.updated_at, d.space, d.node_id", np.array(list(scores), dtype=np.int64))
         return in_order([(scores[key], upd, space, node_id) for key, upd, space, node_id in rows])

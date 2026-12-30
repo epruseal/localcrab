@@ -997,7 +997,7 @@ def test_a_path_through_a_link_opens_the_file_that_sqlite_opens(tmp_path, monkey
     for _ in range(2):
         hits, warnings = _search(store, "qxterm", ["pa"])
         assert [h["properties"]["text"] for h in hits] == ["qxterm linked"] and warnings == []
-    assert store._bm25_cache.counts["scope_hits"] > 0
+    assert store._bm25_cache.counts["hits"] > 0
     linked = os.stat(tmp_path / "real" / "doc.db")
     assert store._bm25_token._ident == (linked.st_dev, linked.st_ino)
     store.close()

@@ -85,10 +85,10 @@ def _check(conn, statements):
 @pytest.mark.parametrize("packs", [_PACKS[:1], _PACKS[:7]], ids=["one-pack", "packs"])
 @pytest.mark.parametrize("case", CASES, ids=_name)
 def test_no_statement_starts_at_the_space(store, packs, case):
-    """판본의 조건은 점수가 있는 문서의 번호에서, 뒤에 붙는 고유 이름의 글(#1322)은 낱말에서 시작한다."""
+    """판본의 조건과 고른 문서의 줄은 문서의 번호에서, 뒤에 붙는 고유 이름의 글(#1322)은 낱말에서 시작한다."""
     conn, answers = store._fts_read_conn(), []
     statements = _joins(conn, lambda: answers.append(_search(store, "ZX90R steel", packs, limit=1, **case)))
-    assert ["json_each" in sql.split(" CROSS JOIN ")[0] for sql in statements] == [True] * (case["version"] is not None) + [False]
+    assert ["json_each" in sql.split(" CROSS JOIN ")[0] for sql in statements] == [True] * (case["version"] is not None) + [True, False]
     _check(conn, statements)
     assert len(answers[0][0].more) == (2 if case["spaces"] != ["concept"] else 0)
 

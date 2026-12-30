@@ -6,6 +6,7 @@ counts each document with ``bm25_score``, and the one of the memory index.
 
 from __future__ import annotations
 
+import json
 import random
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -276,11 +277,15 @@ def test_the_version_condition_comes_before_the_cut(tmp_path, monkeypatch, space
     monkeypatch.setenv(cmod.SWITCH, cache)
     store = _store(tmp_path)
     _zipf_corpus(store, random.Random(4))
+    asked, real = [], arrays.Ranking.first
+    monkeypatch.setattr(arrays.Ranking, "first", lambda self, k: asked.append(k) or real(self, k))
     for q in _QUESTIONS:
         for limit in (1, 5, 40, 0):
+            asked.clear()
             got = _search(store, q, ["pa", "pb"], spaces, limit, version=_VERSION)
             assert _whole(got) == _whole(_full(store, q, ["pa", "pb"], spaces, limit, version=_VERSION)), (q, limit)
             assert not any(h["node_id"][-1] in "37" for h in got[0])
+            assert len(asked) <= 1  # The check of the rows drops nothing, so no search asks again.
 
 
 @pytest.mark.parametrize("max_bytes", [500, 4000, 9000, cmod.MAX_BYTES])
@@ -296,6 +301,52 @@ def test_threads_that_share_one_cache_get_their_own_answers(tmp_path, max_bytes)
         got = list(pool.map(lambda ask: _whole(_search(store, *ask)), asks * 4))
     assert got == want * 4
     assert cache.counts["hits"] and cache._gen.bytes <= max_bytes
+
+
+def _write(store, texts, pack="pa"):
+    with store._tx() as conn:
+        conn.executemany("INSERT INTO doc_nodes VALUES ('claim', ?, 'Note', ?, '2026-01-01')",
+                         [(node_id, json.dumps({"text": text, "pack_id": pack})) for node_id, text in texts.items()])
+    assert store.node_bm25_sync_pending() == 0
+
+
+def test_equal_scores_that_differ_in_the_last_bit_of_the_sum(tmp_path):
+    """Words with equal counts give equal scores, but the arrays add them in another sequence."""
+    store, rng = _store(tmp_path), random.Random(1)
+    words = [f"w{chr(97 + i)}x" for i in range(12)]
+    picks = [sorted(rng.sample(range(12), 5)) for _ in range(60)]
+    _write(store, {f"n{i:03d}": " ".join(words[place] for place in pick)
+                   for i, pick in enumerate(both for each in picks for both in (each, [11 - place for place in each]))})
+    for _ in range(4):
+        question = " ".join(rng.sample(words, 12))
+        for limit in range(1, 30, 2):
+            assert _whole(_search(store, question, ["pa"], limit=limit)) == _whole(_full(store, question, ["pa"], limit=limit))
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_respelled_texts_and_dropped_documents_together(tmp_path, seed):
+    """A document with the score of its current text (#1332) must not come before one that the first k did not have."""
+    store, rng = _store(tmp_path), random.Random(seed)
+    _write(store, {f"n{i:02d}": rng.choice(["steel " * rng.randint(1, 9), "KT-4417 " + "steel " * rng.randint(0, 6), "beam steel"]) for i in range(40)})
+    with store._tx() as conn:
+        conn.executemany("UPDATE doc_nodes SET properties=json_set(properties, '$.pack_id', 'pz') WHERE node_id=?", [(f"n{i:02d}",) for i in rng.sample(range(40), 13)])
+        conn.execute(f"DELETE FROM {nbm.PENDING}")
+    for question in ("KT4417 steel", "steel KT4417 beam"):
+        for limit in (1, 2, 3, 5, 8):
+            assert _whole(_search(store, question, ["pa"], limit=limit)) == _whole(_full(store, question, ["pa"], limit=limit)), (question, limit)
+
+
+def test_a_document_without_a_score_above_zero_is_no_hit(tmp_path):
+    """The current texts of "a" and "b" add to the count of "kt", so it is more than the number of documents."""
+    store = _store(tmp_path)
+    _write(store, {"a": "KT-4417 steel", "b": "KT-4417 beam", "d": "KT steel", "e": "KT beam"})
+    with store._tx() as conn:
+        conn.execute("UPDATE doc_nodes SET properties=json_set(properties, '$.text', 'KT4417') WHERE node_id IN ('a', 'b')")
+        conn.execute(f"DELETE FROM {nbm.PENDING}")
+    for question in ("KT-4417", "KT-4417 steel"):
+        for limit in (1, 3, 9):
+            got = _search(store, question, ["pa"], limit=limit)
+            assert _whole(got) == _whole(_full(store, question, ["pa"], limit=limit)) and all(h["score"] > 0 for h in got[0])
 
 
 def test_the_arrays_of_the_documents_can_leave_the_cache(tmp_path):
@@ -319,6 +370,7 @@ def test_texts_past_the_length_limit_of_sqlite_are_read_as_rows(tmp_path, monkey
     store = _store(tmp_path)
     _skewed(store)
     want = [_whole(_full(store, "qxrare alpha", packs, limit=5)) for packs in (["pa"], ["pb"])]
+    same_score = _whole(_full(store, "alpha beta gamma", ["pa"], limit=1, version=_VERSION))
     conn = store._fts_read_conn()
     before = conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1000)
     try:
@@ -326,6 +378,9 @@ def test_texts_past_the_length_limit_of_sqlite_are_read_as_rows(tmp_path, monkey
             with pytest.raises(sqlite3.DataError):
                 conn.execute(f"SELECT group_concat({columns}, ' ') FROM {name}").fetchone()
         assert [_whole(_search(store, "qxrare alpha", packs, limit=5)) for packs in (["pa"], ["pb"])] == want
+        # 133 documents have the same best score, and 460 meet the version condition. Their keys are too long for one text.
+        monkeypatch.setattr(arrays, "KEYS_AT_ONCE", 100)
+        assert _whole(_search(store, "alpha beta gamma", ["pa"], limit=1, version=_VERSION)) == same_score
     finally:
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, before)
 
@@ -363,10 +418,10 @@ def test_a_document_that_the_index_table_does_not_have_adds_nothing(tmp_path):
         assert docs.count == 10 and docs.df("qxrare") == 5
 
 
-def test_postings_that_do_not_ascend_are_counted_by_sqlite():
-    """The text gives the counts only when the rows of a document are together."""
+def test_the_counts_of_the_postings():
+    """The text gives the counts only when the rows of a document are together. A key can be below zero."""
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE v(term, doc)")
-    conn.executemany("INSERT INTO v VALUES (?, ?)", [("a", 7), ("a", 3), ("a", 7), ("b", 3), ("b", 3), ("b", 9)])
-    assert [[column.tolist() for column in arrays._postings(conn, "v", term)] for term in ("a", "b", "c")] == [
-        [[3, 7], [1, 2]], [[3, 9], [2, 1]], [[], []]]
+    conn.executemany("INSERT INTO v VALUES (?, ?)", [("a", 7), ("a", 3), ("a", 7), ("b", 3), ("b", 3), ("b", 9), ("d", -1), ("d", 2)])
+    assert [[column.tolist() for column in arrays._postings(conn, "v", term)] for term in "abcd"] == [
+        [[3, 7], [1, 2]], [[3, 9], [2, 1]], [[], []], [[-1, 2], [1, 1]]]

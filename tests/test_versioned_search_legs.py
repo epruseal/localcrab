@@ -149,7 +149,8 @@ def _bm25_ids(env, version, k):
 @pytest.mark.parametrize("cache", ["1", "0"])
 def test_node_bm25_db_leg_matches_oracle_under_crowding(env, monkeypatch, cache):
     """H-T01 BM25: 판본 조건을 앞의 k개를 고르기 전에 건다."""
-    monkeypatch.setenv("OPENCRAB_BM25_CACHE", cache)
+    if cache == "0":
+        monkeypatch.setattr(env.docs, "_bm25_cache", None)
     ids = crowded(env)
     plain(env, 1)
     _ready(env)

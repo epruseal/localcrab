@@ -40,7 +40,7 @@ def test_the_node_counts_are_those_of_the_stored_terms():
     for limit in (None, 9):
         terms = nbm.node_terms(node, limit)
         want = {*terms[::2], "없는말"}
-        assert nbm._node_counts(node, limit, want) == (len(terms), Counter(t for t in terms if t in want))
+        assert nbm._node_counts(node, limit, want) == Counter(t for t in terms if t in want)
 
 
 @pytest.mark.parametrize("question", ["KT4417 steel", "KT-4417 설계변경", "250kg이면 밸브", "펌프 steel", "제38조의2 설계변경은", "steel " * 3, "가" * 400])

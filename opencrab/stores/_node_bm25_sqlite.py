@@ -153,12 +153,12 @@ def node_terms(node: dict[str, Any], max_text_chars: int | None) -> list[str]:
     return [fts_term(t) for t in tokenize(_node_text(node)[:max_text_chars])]
 
 
-def _node_counts(node: dict[str, Any], max_text_chars: int | None, want: Container[str]) -> tuple[int, Counter[str]]:
-    """The length of ``node_terms`` and the counts of the terms in ``want``."""
+def _node_counts(node: dict[str, Any], max_text_chars: int | None, want: Container[str]) -> Counter[str]:
+    """How many times ``node_terms`` has each term in ``want``."""
     from opencrab.ontology.bm25 import _node_text
     from opencrab.ontology.text_cues import count_terms
 
-    return count_terms(_node_text(node)[:max_text_chars], want, fts_term)
+    return count_terms(_node_text(node)[:max_text_chars], want, fts_term)[1]
 
 
 def pack_member(expr: str, placeholder: str, packs: list[str]) -> tuple[str, str]:
@@ -877,7 +877,7 @@ def _search(
             row = conn.execute(
                 f"SELECT {_NODE_COLUMNS} FROM doc_nodes WHERE space=? AND node_id=?", (space, node_id)).fetchone()
             if row is not None and (space, node_id) not in seen:
-                _length, tf_map = _node_counts(row_to_node(row), max_text_chars, idf)
+                tf_map = _node_counts(row_to_node(row), max_text_chars, idf)
                 scored.append((bm25_score(q_terms, tf_map, idf, int(dl), docs.avgdl, slots), upd, space, node_id))
         return in_order(scored)
 
@@ -915,7 +915,7 @@ def _search(
             if (key := (node["space"], node["node_id"])) in updated:
                 marks = name_marks(respelled.held(key), rare, sure, respelled.as_asked(key))
             elif any(term in text.lower() for term in rare_terms):
-                marks = name_marks(_node_counts(node, max_text_chars, rare_terms)[1].keys(), rare, sure)
+                marks = name_marks(_node_counts(node, max_text_chars, rare_terms).keys(), rare, sure)
             out.append({
                 "node_id": node.get("node_id"),
                 "space": node.get("space"),
