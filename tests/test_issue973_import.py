@@ -9,7 +9,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,6 +48,19 @@ def command(*args: str) -> tuple[int, str]:
     result = CliRunner().invoke(main, ["storage", "import", *args])
     assert result.exception is None or isinstance(result.exception, SystemExit), repr(result.exception)
     return result.exit_code, " ".join(result.output.split())
+
+
+@contextmanager
+def permission(folder: Path, mode: int):
+    """폴더의 실제 권한을 잠시 바꾼다. ``0300``은 이름을 아는 파일만 열고 ``0``은 아무것도 보지 못한다."""
+    if os.geteuid() == 0:
+        pytest.skip("root는 권한 없는 폴더도 읽는다")
+    before = folder.stat().st_mode
+    folder.chmod(mode)
+    try:
+        yield
+    finally:
+        folder.chmod(before)
 
 
 def tables(paths: list[Path]) -> dict[str, list]:
@@ -391,6 +404,123 @@ def test_a_folder_that_cannot_be_imported_stays_as_it_is(five, monkeypatch, chan
     assert code == 1 and reason in said, said
     after = {name: value for name, value in snapshot(five.folder).items() if name not in LOCKS}
     assert after == {name: value for name, value in before.items() if name not in LOCKS}
+
+
+@pytest.mark.parametrize("child", ["", "nested"])
+@pytest.mark.parametrize("args", [(), ("--apply",), ("--apply", "--accept-unowned")])
+def test_a_kept_folder_that_cannot_be_listed_stops_the_import(five, child, args) -> None:
+    """읽지 못한 보존 폴더는 빈 폴더가 아니다(#1468). 잠금 파일도 만들지 않는다."""
+    unread = five.folder / KEPT / child
+    unread.mkdir(parents=True)
+    (unread / "graph.db").write_bytes(b"old")
+    before = snapshot(five.folder)
+    with permission(unread, 0o300):
+        code, said = command(*args)
+    assert code == 1 and "Permission denied" in said and str(unread) in said, said
+    assert snapshot(five.folder) == before
+
+
+@pytest.mark.parametrize("place", ["nested", "empty", "unread"])
+def test_a_folder_link_in_the_kept_folder_stops_the_import(five, monkeypatch, place) -> None:
+    """링크를 따라 옮기면 하나뿐인 벡터 파일을 지우거나, 볼 수 없는 폴더에서 도중에 멈춘다(#1468)."""
+    folder, target = five.folder, five.folder / place
+    (folder / "nested").mkdir()
+    os.rename(folder / "vectors.db", folder / "nested" / "search.db")
+    monkeypatch.setenv("VECTOR_DB_FILE", "nested/search.db")
+    target.mkdir(exist_ok=True)
+    (folder / KEPT).mkdir()
+    (folder / KEPT / "nested").symlink_to(f"../{place}")
+    before = snapshot(folder)
+    with permission(target, 0o300 if place == "unread" else 0o700):
+        for args in ((), ("--apply",)):
+            code, said = command(*args)
+            assert code == 1 and f"{KEPT} is there from an earlier import" in said, said
+    assert snapshot(folder) == before
+    check_content(five, single=False, VECTOR_DB_FILE="nested/search.db")
+
+
+@pytest.mark.parametrize("child", ["", "nested"])
+def test_an_empty_kept_folder_does_not_stop_the_import(five, child) -> None:
+    (five.folder / KEPT / child).mkdir(parents=True)
+    assert command()[0] == 0
+    assert command("--apply")[0] == 0
+    check_content(five, single=True)
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["before", "after"])
+@pytest.mark.parametrize("name", ["nested/search.db", "nested/link/../../search.db"])
+def test_a_vector_file_that_cannot_be_inspected_stops_the_import(new, monkeypatch, name, late) -> None:  # noqa: F811
+    """조회하지 못한 벡터 파일은 없는 파일이 아니다(#1478). 잠금을 기다린 뒤에도 같다.
+
+    링크를 풀지 못한 채 ``..``를 접으면 벡터 파일이 없는 다른 폴더가 나온다.
+    """
+    from opencrab.stores import single_import
+
+    monkeypatch.setenv("VECTOR_DB_FILE", name)
+    (new / "nested").mkdir()
+    (new / "deep" / "one" / "two").mkdir(parents=True)
+    (new / "nested" / "link").symlink_to(new / "deep" / "one" / "two")
+    made = fill(new, VECTOR_DB_FILE=name)
+    assert (new / ("deep/search.db" if "link" in name else name)).is_file()
+    before = {name: value for name, value in snapshot(new).items() if name not in LOCKS}
+    with permission(new / "nested", 0o700), monkeypatch.context() as patch:
+        if late:
+            patched(patch, single_import, "_import", before=lambda: (new / "nested").chmod(0))
+        else:
+            (new / "nested").chmod(0)
+            with pytest.raises(single_import.layout.LayoutError, match="search.db cannot be inspected"):
+                single_import.check_import(settings_for(new, VECTOR_DB_FILE=name))
+            code, said = command()
+            assert code == 1 and "search.db cannot be inspected (Permission denied)" in said, said
+        code, said = command("--apply")
+    assert code == 1 and "search.db cannot be inspected (Permission denied)" in said, said
+    assert {name: value for name, value in snapshot(new).items() if name not in LOCKS} == before
+    assert command("--apply")[0] == 0
+    check_content(made, single=True, VECTOR_DB_FILE=name)
+
+
+@pytest.mark.parametrize("args", [(), ("--apply",), ("--undo",), ("--undo", "--apply")])
+def test_the_first_reason_is_told_when_the_folder_cannot_be_inspected(five, monkeypatch, args) -> None:
+    """도중에 멈춘 폴더인지 보다가 난 오류가 처음의 까닭을 가리지 않는다(#1478)."""
+    from opencrab.stores import single_import
+
+    def stop(*_args, **_options):
+        five.folder.chmod(0)
+        raise single_import.layout.LayoutError("the first reason")
+
+    with permission(five.folder, 0o700):
+        for name in ("check_import", "check_undo"):
+            monkeypatch.setattr(single_import, name, stop)
+        code, said = command(*args)
+    assert code == 1 and said.count("Cannot change") == 1 and "the first reason" in said, said
+    assert "cannot be inspected" not in said, said
+
+
+def test_a_vector_file_that_is_hidden_after_the_check_is_one_error(five, monkeypatch) -> None:
+    from opencrab.stores import single_import
+
+    nested = five.folder / "nested"
+    nested.mkdir()
+    (five.folder / "vectors.db").rename(nested / "search.db")
+    monkeypatch.setenv("VECTOR_DB_FILE", "nested/search.db")
+    with permission(nested, 0o700):
+        patched(monkeypatch, single_import, "missing_vectors", before=lambda: nested.chmod(0))
+        code, said = command()
+    assert code == 1 and said.startswith("Cannot change") and "search.db cannot be inspected" in said, said
+
+
+@pytest.mark.parametrize("linked", ["old", "new"])
+def test_a_move_through_a_folder_link_does_not_delete_the_only_file(tmp_path, linked) -> None:
+    """원본과 놓을 자리가 한 파일이면 지울 것이 없다(#1468). 링크를 걸고 끊긴 파일은 링크가 둘이다."""
+    from opencrab.stores import _single_layout as layout
+
+    real, link = ("new", "old") if linked == "old" else ("old", "new")
+    (tmp_path / real).mkdir()
+    (tmp_path / real / "search.db").write_bytes(b"only")
+    (tmp_path / link).symlink_to(real)
+    with pytest.raises(layout.LayoutError, match="another process made new/search.db"):
+        layout._move_all(tmp_path, layout.IMPORT, [{"from": "old/search.db", "to": "new/search.db"}])
+    assert (tmp_path / real / "search.db").read_bytes() == b"only"
 
 
 @pytest.mark.parametrize("name", ["graph.db", "graph.db-wal", "opencrab.db-journal", "vectors.db"])
@@ -773,17 +903,23 @@ def test_the_steps_are_all_counted(five, monkeypatch) -> None:
         assert len(seen) == STEPS, seen
 
 
-@pytest.mark.parametrize("after", [False, True], ids=["before", "after"])
+@pytest.mark.parametrize("after,name", [(False, "vectors.db"), (True, "nested/search.db")], ids=["before", "after"])
 @pytest.mark.parametrize("at", range(1, STEPS + 1))
 @pytest.mark.parametrize("undo", [False, True], ids=["import", "undo"])
-def test_a_run_killed_at_any_move_is_finished_by_the_next(five, monkeypatch, undo, at, after) -> None:
+def test_a_run_killed_at_any_move_is_finished_by_the_next(five, monkeypatch, undo, at, after, name) -> None:
+    """``at``번째의 앞과 그 앞 단계의 뒤는 같은 상태다. 그래서 뒤쪽은 이름을 바꾼 벡터 파일로 돌린다(#1478)."""
     from opencrab.stores.single_import import import_folder, undo_import
 
     folder = five.folder
+    old = {*OLD[:3], name}
+    (folder / name).parent.mkdir(exist_ok=True)
+    (folder / "vectors.db").rename(folder / name)
+    monkeypatch.setenv("VECTOR_DB_FILE", name)
     if undo:
         assert command("--apply")[0] == 0
         use_it(folder)
-    run_killed(monkeypatch, lambda: (undo_import if undo else import_folder)(settings_for(folder)), at, after=after)
+    work = undo_import if undo else import_folder
+    run_killed(monkeypatch, lambda: work(settings_for(folder, VECTOR_DB_FILE=name)), at, after=after)
     done = at + after - 2
     args = ("--undo", "--apply") if undo else ("--apply",)
     if 0 < done < 2 * MOVES:
@@ -795,12 +931,12 @@ def test_a_run_killed_at_any_move_is_finished_by_the_next(five, monkeypatch, und
     code, said = command(*args)
     # 다 옮긴 뒤 목록까지 지우고 끊겼으면 할 일이 없다.
     assert code == (1 if done > 2 * MOVES else 0), said
-    assert not names(folder) & ({"single.db", "ledger.json"} if undo else set(OLD))
-    check_content(five, single=not undo)
+    assert not any((folder / gone).exists() for gone in (("single.db", "ledger.json") if undo else old))
+    check_content(five, single=not undo, VECTOR_DB_FILE=name)
     if undo:
         assert node_ids(folder / "graph.db") == {"n1"} and usage(folder) == 2 and not (folder / KEPT).exists()
     else:
-        assert set(os.listdir(folder / KEPT)) == set(OLD)
+        assert {str(path.relative_to(folder / KEPT)) for path in (folder / KEPT).rglob("*.db")} == old
 
 
 def test_an_undo_that_stopped_before_the_first_move_takes_the_locks_again(five, monkeypatch) -> None:
@@ -1235,6 +1371,116 @@ def test_a_stopped_undo_refuses_changes_beside_a_kept_file(five, monkeypatch) ->
     before = snapshot(five.folder)
     code, said = command("--undo", "--apply")
     assert code == 2 and f"{KEPT}/{side.name} has changes" in said and snapshot(five.folder) == before, said
+
+
+def _stopped_with(five, monkeypatch, name: str, *, undo: bool, at: int) -> None:
+    """벡터 파일의 이름이 ``name``인 폴더에서 가져오기나 되돌리기가 ``at``번째 단계 뒤에 끊긴 상태를 만든다."""
+    from opencrab.stores.single_import import import_folder, undo_import
+
+    folder = five.folder
+    (folder / name).parent.mkdir(exist_ok=True)
+    (folder / "vectors.db").rename(folder / name)
+    if undo:
+        import_folder(settings_for(folder, VECTOR_DB_FILE=name))
+    work = undo_import if undo else import_folder
+    run_killed(monkeypatch, lambda: work(settings_for(folder, VECTOR_DB_FILE=name)), at, after=True)
+
+
+@pytest.mark.parametrize("undo,place", [(True, ""), (False, ""), (False, KEPT)], ids=["undo", "import", "import-kept"])
+@pytest.mark.parametrize("name,suffix", [("search.db", "-wal"), ("nested/search.db", "-shm"), ("nested/search.db", "-journal")])
+def test_a_stopped_command_does_not_mix_a_side_file_into_a_custom_vector_file(five, monkeypatch, undo, place, name, suffix) -> None:
+    """옮길 목록의 이름으로 본다. 지금 설정의 ``VECTOR_DB_FILE``이 달라도 거부한다(#1478)."""
+    folder, args = five.folder, ("--undo", "--apply") if undo else ("--apply",)
+    _stopped_with(five, monkeypatch, name, undo=undo, at=3)
+    side = folder / place / f"{name}{suffix}"
+    side.parent.mkdir(parents=True, exist_ok=True)
+    side.write_bytes(b"of another copy")
+    before = snapshot(folder)
+    code, said = command(*args)
+    assert code == 2 and f"{side.relative_to(folder)} must not be" in said, said
+    assert snapshot(folder) == before
+    side.unlink()
+    assert command(*args)[0] == 0
+    check_content(five, single=not undo, VECTOR_DB_FILE=name)
+
+
+def test_a_stopped_import_goes_on_beside_the_side_file_of_a_kept_file(five, monkeypatch) -> None:
+    """보존 폴더에 이미 놓인 DB를 열어 본 프로세스가 남긴 것이다. 새 DB에는 섞이지 않는다."""
+    _stopped_with(five, monkeypatch, "search.db", undo=False, at=1 + 2 * (1 + len(OLD)))
+    kept = five.folder / KEPT / "search.db"
+    assert kept.exists() and not (five.folder / "search.db").exists()
+    Path(f"{kept}-wal").write_bytes(b"later")
+    assert command("--apply")[0] == 0
+    assert Path(f"{kept}-wal").read_bytes() == b"later"
+    check_content(five, single=True, VECTOR_DB_FILE="search.db")
+
+
+def test_an_undo_needs_the_billing_file_that_stays(five) -> None:
+    """가져온 뒤에는 과금 파일이 늘 있다. 사라졌으면 첫 파일을 옮기기 전에 알린다."""
+    (five.folder / "billing.db").unlink()  # 처음부터 없던 폴더는 가져오면서 만든다.
+    assert command("--apply")[0] == 0
+    (five.folder / "billing.db").rename(five.folder.parent / "billing.db")
+    before = snapshot(five.folder)
+    for args in (("--undo",), ("--undo", "--apply")):
+        code, said = command(*args)
+        assert code == 1 and "billing.db is missing" in said, said
+    assert {name: value for name, value in snapshot(five.folder).items() if name not in LOCKS} == {
+        name: value for name, value in before.items() if name not in LOCKS}
+    (five.folder.parent / "billing.db").rename(five.folder / "billing.db")
+    assert command("--undo", "--apply")[0] == 0
+    check_content(five, single=False)
+
+
+@pytest.mark.parametrize("undo", [False, True], ids=["import", "undo"])
+def test_a_stopped_command_needs_the_billing_file_that_stays(five, monkeypatch, undo) -> None:
+    """제자리에 둔 과금 파일이 사라졌으면 빈 파일로 대신하지 않는다."""
+    folder, args = five.folder, ("--undo", "--apply") if undo else ("--apply",)
+    _stopped_with(five, monkeypatch, "search.db", undo=undo, at=3)
+    (folder / "billing.db").rename(folder.parent / "billing.db")
+    before = snapshot(folder)
+    code, said = command(*args)
+    assert code == 2 and "billing.db is missing" in said and snapshot(folder) == before, said
+    (folder.parent / "billing.db").rename(folder / "billing.db")
+    assert command(*args)[0] == 0 and usage(folder) == 1
+
+
+@pytest.mark.parametrize("undo", [False, True], ids=["import", "undo"])
+def test_a_stopped_folder_that_cannot_be_inspected_is_not_a_lost_database(five, monkeypatch, undo) -> None:
+    """목록을 볼 수 없으면 백업에서 되돌리라고 하지 않는다. 볼 수 있게 되면 이어 간다."""
+    from opencrab.stores._single_file import UnreadableFolderError, reject_single_root
+
+    folder, args = five.folder, ("--undo", "--apply") if undo else ("--apply",)
+    _stopped_with(five, monkeypatch, "search.db", undo=undo, at=3)
+    before = snapshot(folder)
+    with permission(folder / "single-root.new", 0):
+        code, said = command(*args)
+        # 단일 root의 표식을 이미 보았다. 비가용으로 넘기는 형이 아니어야 한다.
+        with pytest.raises(RuntimeError, match="requires SINGLE_SQLITE_FILE.*moves.json cannot be inspected") as refused:
+            reject_single_root(str(folder))
+    assert not isinstance(refused.value, UnreadableFolderError)
+    assert code == 1 and said.count("cannot be inspected") == 1 and "Restore" not in said, said
+    assert snapshot(folder) == before
+    assert command(*args)[0] == 0
+    check_content(five, single=not undo, VECTOR_DB_FILE="search.db")
+
+
+def test_a_finished_import_does_not_need_the_staging_folder(five, monkeypatch) -> None:
+    """파일을 다 놓은 뒤에는 임시 폴더를 치우지 못하거나 볼 수 없어도 끝난 전환이다."""
+    from opencrab.stores import _single_layout as layout
+
+    staging = five.folder / layout.STAGING
+    with permission(five.folder, 0o700), monkeypatch.context() as patch:
+        patched(patch, layout, "discard_staging",
+                before=lambda: staging.chmod(0o400) if (five.folder / layout.SINGLE).exists() else None)
+        code, said = command("--apply")
+    try:
+        assert code == 0 and staging.is_dir(), said
+        check_content(five, single=True)
+        assert not layout.unfinished(five.folder)
+    finally:
+        staging.chmod(0o700)
+    assert command("--undo", "--apply")[0] == 0
+    check_content(five, single=False)
 
 
 @pytest.mark.parametrize("file", ["vectors.db", "doc_store.db"])

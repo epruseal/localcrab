@@ -114,10 +114,10 @@ def _sources(settings: Settings, root: Path) -> list[Source]:
             size += os.stat(f"{path}-wal").st_size
         return Source(name, path, str(path.relative_to(root)) if inside else "", size)
 
-    found = [source(name, root / name) for name in SOURCES if os.path.lexists(root / name)]
+    found = [source(name, root / name) for name in SOURCES if layout.entry_exists(root / name)]
     given = root / settings.vector_db_file
-    vectors = Path(os.path.realpath(given.parent), given.name)
-    if os.path.lexists(vectors):
+    vectors = Path(os.path.realpath(given.parent, strict=layout.entry_exists(given)), given.name)
+    if layout.entry_exists(vectors):
         if vectors.is_relative_to(root):
             _movable(vectors, root)  # 폴더 안의 링크는 옮긴 뒤에 남는다.
         vectors = _vector_path(settings)
@@ -167,6 +167,7 @@ def _check_tables(name: str, path: Path, held: dict[Path, sqlite3.Connection] | 
 
 def check_import(settings: Settings, *, notices: list[str] | None = None) -> list[Source]:
     """가져올 수 있는 폴더인지 보고 원본을 돌려준다. DB는 읽기 전용으로 연다."""
+    from opencrab.stores.backup import _raise
     from opencrab.stores.factory import refuse_unready_folder
 
     with _one_error():
@@ -176,16 +177,21 @@ def check_import(settings: Settings, *, notices: list[str] | None = None) -> lis
             raise layout.LayoutError("this folder already uses one file")
         refuse_unready_folder(settings)
         journals = root / "delete-pack-journals"
-        if os.path.lexists(journals) and (journals.is_symlink() or not journals.is_dir() or os.listdir(journals)):
+        if layout.entry_exists(journals) and (journals.is_symlink() or not journals.is_dir() or os.listdir(journals)):
             raise layout.LayoutError(
                 "delete-pack-journals is not empty. Run the pack deletion that stopped again. Move the journals of completed "
                 "deletions away"
             )
         kept = root / layout.KEPT
-        if os.path.lexists(kept) and (kept.is_symlink() or not kept.is_dir() or any(files for _at, _folders, files in os.walk(kept))):
+        # os.walk는 폴더 링크를 따라가지 않는다. 링크가 옮길 폴더를 가리키면 원본과 옮길 자리가 같은 파일이 된다(#1468).
+        if layout.entry_exists(kept) and (
+            kept.is_symlink() or not kept.is_dir()
+            or any(files or any(os.path.islink(os.path.join(at, name)) for name in folders)
+                   for at, folders, files in os.walk(kept, onerror=_raise))
+        ):
             raise layout.LayoutError(f"{layout.KEPT} is there from an earlier import. Move it away")
         sources = _sources(settings, root)
-        stay = [layout.BILLING] if os.path.lexists(root / layout.BILLING) else []  # 새로 놓을 DB에는 남은 -wal이 섞인다.
+        stay = [layout.BILLING] if layout.entry_exists(root / layout.BILLING) else []  # 새로 놓을 DB에는 남은 -wal이 섞인다.
         layout.refuse_intruders(root, layout.IMPORT, layout.side_files(*stay, *(item.kept for item in sources if item.kept)))
         for item in sources:
             try:
@@ -226,8 +232,8 @@ def owner_warning(settings: Settings, sources: list[Source], held: dict[Path, sq
 
     counts = dict.fromkeys(("doc_nodes", "doc_sources", "vectors"), 0)
     warnings = []
-    vector_path = _vector_path(settings)
     with _one_error():
+        vector_path = _vector_path(settings)
         for item in sources:
             if item.name != "doc_store.db" and item.path != vector_path:
                 continue
@@ -334,13 +340,16 @@ def _build(settings: Settings, held: dict[Path, sqlite3.Connection], sources: li
 
 
 def _vector_path(settings: Settings) -> Path:
-    return Path(os.path.realpath(_root(settings) / settings.vector_db_file))
+    path = _root(settings) / settings.vector_db_file
+    # 있는 파일의 링크를 푸는 동안의 오류를 숨기면 다른 경로가 나온다. 그러면 벡터 없이 옮긴다(#1478).
+    return Path(os.path.realpath(path, strict=layout.entry_exists(path)))
 
 
 def missing_vectors(settings: Settings) -> str:
     """설정이 가리키는 벡터 DB가 없으면 그 경로를, 있으면 빈 글을 준다."""
-    path = _vector_path(settings)
-    return "" if path.exists() else str(path)
+    with _one_error():
+        path = _vector_path(settings)
+        return "" if path.exists() else str(path)
 
 
 def _drop_caches(root: Path, names: list[str]) -> None:
@@ -399,7 +408,7 @@ def _import(settings: Settings, root: Path, run: _Run, accept_unowned: Callable[
             moved = [item.kept for item in sources if item.kept]
             with layout.staged(root) as staging:
                 os.rename(merged, staging / layout.SINGLE)
-                if not os.path.lexists(root / layout.BILLING):
+                if not layout.entry_exists(root / layout.BILLING):
                     os.rename(work / "five" / layout.BILLING, staging / layout.BILLING)
                 layout.seal(root, staging, source=layout.IMPORT, moved=moved)
                 for item in sources:
@@ -417,11 +426,13 @@ def import_folder(settings: Settings, *, accept_unowned: Callable[[str], None] |
     ``accept_unowned``를 주면 소유 누락을 받아들이고 경고 문장을 이 함수에 넘긴다.
     """
     with _run(layout.IMPORT) as run:
-        # 이미 보이는 누락은 잠금 파일도 만들기 전에 거부한다. 옮기기 직전에 잠근 연결로 다시 본다.
-        if accept_unowned is None and not layout.unfinished(_root(settings)):
+        with _one_error():
+            resumes = layout.unfinished(_root(settings))
+        # 이미 보이는 까닭은 잠금 파일도 만들기 전에 거부한다. 옮기기 직전에 잠근 연결로 다시 본다.
+        if not resumes:
             sources = check_import(settings)
             with suppress(RollbackNeeded):
-                warning = owner_warning(settings, sources)
+                warning = "" if accept_unowned else owner_warning(settings, sources)
                 if warning:
                     raise layout.LayoutError(warning)
         done = _place_import(settings, run, accept_unowned)
@@ -468,11 +479,12 @@ def check_undo(settings: Settings) -> list[str]:
         root = _refuse_settings(settings)
         _refuse_stopped(root)
         if not settings.single_sqlite_file:
-            advice = layout.refusal_advice(str(root)) if os.path.lexists(root / layout.LEDGER) else ""
+            advice = layout.refusal_advice(str(root)) if layout.entry_exists(root / layout.LEDGER) else ""
             raise layout.LayoutError(advice or "this folder does not use one file")
         moved = json.loads((root / "manifest.json").read_bytes()).get("moved")
         if not isinstance(moved, list) or not moved:
             raise layout.LayoutError("this database was not made by 'opencrab storage import'")
+        layout.refuse_lost_billing(root)
         for name in moved:
             kept = root / layout.KEPT / name
             try:
@@ -482,7 +494,7 @@ def check_undo(settings: Settings) -> list[str]:
             layout.refuse_unmerged(root, f"{layout.KEPT}/{name}")
             _check_tables(name, kept)
             for side in layout.side_files(name):  # 남은 -wal은 되돌린 DB에 섞인다.
-                if os.path.lexists(root / side):
+                if layout.entry_exists(root / side):
                     raise layout.LayoutError(f"{side} is in the folder. Move it away")
         layout.refuse_intruders(root, layout.UNDO, {*layout.NEW_ROOT_FILES, *layout.side_files(layout.SINGLE, layout.BILLING)})
         return moved

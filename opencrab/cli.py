@@ -3720,7 +3720,9 @@ def storage_import(undo: bool, apply_changes: bool, accept_unowned: bool) -> Non
                 said.append("Nothing was changed. Stop the services, then add --apply.")
     except (layout.LayoutError, KeyboardInterrupt) as exc:
         _say((f"Cannot change {cfg.local_data_dir}: {str(exc) or 'interrupted'}", "red"), to=err_console)
-        midway = isinstance(exc, layout.StartedError) or layout.stopped_midway(cfg.local_data_dir)
+        midway = isinstance(exc, layout.StartedError)
+        with contextlib.suppress(layout.UnreadableFolderError):  # 볼 수 없는 폴더에서는 위의 까닭만 알린다(#1478).
+            midway = midway or layout.stopped_midway(cfg.local_data_dir)
         raise SystemExit(2 if midway and apply_changes else 1) from exc
     for line in said:
         _say(line)

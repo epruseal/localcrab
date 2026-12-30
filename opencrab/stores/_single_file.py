@@ -410,14 +410,24 @@ def _single_marker(uri: str, timeout: float) -> bool:
 
 _SINGLE_ROOT_NAMES = ("ledger.json", "single.db")
 _SINGLE_ROOT_MESSAGE = "single SQLite root requires SINGLE_SQLITE_FILE"
-_UNREADABLE_FOLDER = (
-    "The folder of the store files cannot be inspected, so nothing was opened or created in it. Check that the user of "
-    "this process can read the folder and pass through each parent folder, then try again."
-)
 
 
 class UnreadableFolderError(OperatorActionError):
-    """단일 root인지 살펴볼 수 없는 폴더(#700). 모르는 폴더에 잠금 파일을 만들지 않도록 엄격하게 거부한다."""
+    """파일이 있는지 알 수 없는 폴더(#700). 모르는 폴더에 잠금 파일을 만들지 않도록 엄격하게 거부한다."""
+
+
+def entry_stat(path: str | os.PathLike[str]) -> os.stat_result | None:
+    """링크를 따라가지 않고 본다. 없으면 None이다. 권한과 입출력의 오류는 없음이 아니다(#1478)."""
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        reason = os.strerror(exc.errno) if exc.errno is not None else type(exc).__name__
+        raise UnreadableFolderError(
+            f"{os.path.basename(path)} cannot be inspected ({reason}). Check that the user of this process can read the folder "
+            "of the store files and pass through each parent folder, then try again."
+        ) from exc
 
 
 def reject_single_root(directory: str) -> None:
@@ -429,14 +439,7 @@ def reject_single_root(directory: str) -> None:
     한계: 호출자가 준 디렉터리 바로 아래만 본다. VECTOR_DB_FILE이 상대 하위 경로이면 그 하위 디렉터리를
     보므로 root 자체를 가리켜도 잡지 못한다.
     """
-    for name in _SINGLE_ROOT_NAMES:
-        try:
-            os.lstat(os.path.join(directory, name))
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError as exc:
-            reason = os.strerror(exc.errno) if exc.errno is not None else type(exc).__name__
-            raise UnreadableFolderError(f"{_UNREADABLE_FOLDER} ({reason})") from exc
+    if any(entry_stat(os.path.join(directory, name)) for name in _SINGLE_ROOT_NAMES):
         from opencrab.stores._single_layout import refusal_advice
 
         raise RuntimeError(f"{_SINGLE_ROOT_MESSAGE}: {directory}. {refusal_advice(directory)}".rstrip(". "))
@@ -444,7 +447,7 @@ def reject_single_root(directory: str) -> None:
 
 def reject_published_root(db_path: str | os.PathLike[str]) -> None:
     """DB 옆에 게시 대장이 있으면 거부한다. 결속과 원본 표를 검사하지 않는 측정 도구가 부른다(#954)."""
-    if os.path.lexists(os.path.join(os.path.dirname(os.path.realpath(db_path)), "ledger.json")):
+    if entry_stat(os.path.join(os.path.dirname(os.path.realpath(db_path)), "ledger.json")):
         raise RuntimeError("this tool opens test copies only; the directory is a published single SQLite root")
 
 

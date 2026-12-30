@@ -854,6 +854,17 @@ def _manifest_files(root: Path, checked: Mapping[str, str] | None = None) -> dic
     return dict(sorted(files.items()))
 
 
+def _names_under(root: Path, folder: Path) -> set[str]:
+    """Every file under ``folder``, relative to ``root``. A folder that cannot be listed is an error (#1478)."""
+    try:
+        return {
+            Path(here, name).relative_to(root).as_posix()
+            for here, _dirs, names in os.walk(folder, onerror=_raise) for name in names
+        }
+    except OSError as exc:
+        raise BackupError(f"the files of the backup set cannot be listed: {exc}") from exc
+
+
 def _unlisted_copies(entries: list[Any], files: dict[str, Any]) -> list[str]:
     """Name each copied database that ``files`` does not list as a regular file (#1453)."""
     found = []
@@ -981,11 +992,10 @@ def _verify_single_db_recovery(
     from opencrab.pack import delete_journal
 
     journal_dir = root / "delete-pack-journals"
-    if journal_dir.is_symlink() or (journal_dir.exists() and not journal_dir.is_dir()):
+    journals_there = _present(journal_dir)
+    if journals_there and (journal_dir.is_symlink() or not journal_dir.is_dir()):
         raise BackupError("single SQLite recovery journal directory is invalid")
-    actual_journals = {
-        path.relative_to(root).as_posix() for path in journal_dir.rglob("*") if not path.is_dir()
-    } if journal_dir.exists() else set()
+    actual_journals = _names_under(root, journal_dir) if journals_there else set()
     if actual_journals != set(journals.values()):
         raise BackupError("single SQLite recovery journal files differ from manifest")
     from opencrab.pack.load import (
@@ -1148,13 +1158,7 @@ def verify_backup_set(set_dir: str | Path, *, trust_recorded_check: bool = False
         except BackupError as exc:
             problems.append(str(exc))
 
-    unlisted = sorted(
-        p.relative_to(root).as_posix()
-        for p in root.rglob("*")
-        if not p.is_dir()
-        and p.relative_to(root).as_posix() not in files
-        and p.name != MANIFEST_NAME
-    )
+    unlisted = sorted(rel for rel in _names_under(root, root) - files.keys() if Path(rel).name != MANIFEST_NAME)
     if problems:
         reason = f"backup set {root.name} failed verification"
         raise with_log_reason(BackupError(f"{reason}: " + "; ".join(problems)), f"{reason} ({len(problems)} problems)")
@@ -1719,7 +1723,7 @@ def _atomic_backup_operations(conn) -> list[list[Any]]:
 
 def _require_no_delete_journals(data_dir: Path) -> None:
     journals = data_dir / "delete-pack-journals"
-    if journals.is_symlink() or (journals.exists() and (not journals.is_dir() or any(journals.iterdir()))):
+    if _present(journals) and (journals.is_symlink() or not journals.is_dir() or any(journals.iterdir())):
         raise BackupError(f"{_DELETE_TRACE_MESSAGE}: delete-pack-journals가 비어 있지 않다")
 
 
