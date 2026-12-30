@@ -215,11 +215,13 @@ def seed(pack_id: str | None = None) -> int:
         make_graph_store,
         make_sql_store,
         make_vector_store,
+        refuse_unready_local_model,
     )
 
     cfg = get_settings()
     # #148: every write needs a bound principal. Find the local user before a store opens, because an open makes files.
     principal = require_local_principal()
+    refuse_unready_local_model(cfg)
 
     # Init stores via factory to respect STORAGE_MODE
     # Built inside a boundary that closes them (#140).

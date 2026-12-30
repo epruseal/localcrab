@@ -1287,3 +1287,53 @@ def test_worker_stop(tmp_path, monkeypatch, number):
         assert done.returncode in (-number, 128 + number), done
         assert not path.exists() and len(_pending(path)) == 1
         assert _run(e, path)["nodes"] == 3
+
+
+@pytest.mark.parametrize("layout", SQLITE)
+@pytest.mark.parametrize("cause", [errno.EIO, errno.ENOSPC, errno.EACCES, errno.EEXIST])
+def test_link_failure(tmp_path, monkeypatch, layout, cause):
+    """링크 오류 뒤에는 최종 이름을 예약하지 않는다. 그 사이에 생긴 파일도 그대로 둔다."""
+    path = tmp_path / "garden.zip"
+    raced = cause == errno.EIO and layout == "single"
+    with store(tmp_path, monkeypatch, layout) as e:
+        create = os.open
+        reserved = []
+
+        def opening(target, *args, **kw):
+            if target == path:
+                reserved.append(target)
+            return create(target, *args, **kw)
+
+        def fail(*args):
+            if raced:
+                path.write_bytes(b"keep")
+            raise OSError(cause, "private")
+
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "link", fail)
+        with pytest.raises(AdminError) as caught:
+            _run(e, path)
+        assert not reserved and not _pending(path)
+        if cause == errno.EEXIST:
+            assert caught.value.error == "output_exists"
+        else:
+            assert caught.value.payload() == {"error": "io_error", "detail": errno.errorcode[cause]}
+        if raced:
+            assert path.read_bytes() == b"keep"
+        else:
+            assert not path.exists()
+
+
+@pytest.mark.parametrize("cause", [errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EXDEV, errno.EMLINK,
+                                   errno.EINVAL])
+def test_link_unavailable(tmp_path, monkeypatch, cause):
+    """하드 링크를 만들 수 없는 폴더에서는 빈 파일을 예약해 교체한다."""
+    pending, output = tmp_path / "pending", tmp_path / "out"
+    pending.write_bytes(b"done")
+
+    def fail(*args):
+        raise OSError(cause, "private")
+
+    monkeypatch.setattr(os, "link", fail)
+    export._publish(pending, output)
+    assert output.read_bytes() == b"done" and not pending.exists()

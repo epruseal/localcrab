@@ -194,7 +194,7 @@ def _cli(env, args, *, stdin=None):
     from opencrab import cli
 
     stores = SimpleNamespace(graph=env.graph, vector=env.vec, doc=env.docs, sql=env.sql)
-    with mock.patch.object(cli, "_versions_write_stores", lambda: stores), \
+    with mock.patch.object(cli, "_versions_write_stores", lambda *, embeds: stores), \
             mock.patch("opencrab.auth.require_local_principal", lambda: env.principal):
         got = CliRunner().invoke(cli.main, ["versions", *args], input=stdin)
     if got.exception is not None and not isinstance(got.exception, SystemExit):

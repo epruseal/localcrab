@@ -192,7 +192,7 @@ def test_a_load_whose_second_line_cannot_get_the_lock_keeps_the_first_line(versi
                 fcntl.flock(holder, fcntl.LOCK_EX)
 
         versioned.embedder.before = another_process_writes
-        with mock.patch.object(cli, "_versions_write_stores", lambda: stores), \
+        with mock.patch.object(cli, "_versions_write_stores", lambda *, embeds: stores), \
                 mock.patch("opencrab.auth.require_local_principal", lambda: versioned.principal):
             got = CliRunner().invoke(cli.main, ["versions", "load", "--input", str(path), "--pack", PACK])
     assert got.exit_code == 1, got.output

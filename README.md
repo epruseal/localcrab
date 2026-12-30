@@ -411,6 +411,8 @@ opencrab serve
 
 - 원격에 묻지 않는다. 답에 폴백 경고가 붙지 않고, `GET /status`는 로컬 모델의 호출을 `primary_calls`와 `primary_failures`로 세며 `"primary_backend": "local"`을 더한다. `opencrab ingest`의 끝줄은 `local model`로 적는다.
 - 서버와 `opencrab ingest`는 시작할 때 라이브러리와 모델 파일을 본다. 파일이 없으면 KURE-v1(약 635MB)을 받는다. MCP 클라이언트가 띄우는 stdio 서버는 받는 동안 시간 초과로 끊길 수 있으므로, 터미널에서 `opencrab serve`를 한 번 먼저 띄워 받아 둔다. 준비하지 못하면 할 일을 알리고 시작하지 않는다.
+- `claim-status`와 판본 쓰기(`versions record`, `load`, `migrate`)도 로컬 모델을 확인한다. `packs import --apply`는 임베딩할 행이 있을 때만 확인한다. 볼트 가져오기, 예제 적재, 원문 벡터 복구 스크립트도 쓰기 전에 확인한다.
+- `opencrab query`는 로컬 모델을 쓸 수 없어도 경고를 내고 낱말로 검색한 결과를 보여 준다.
 - 다른 모델은 `OPENAI_EMBED_MODEL`에 이름을, `LOCAL_GGUF_PATH`에 파일을, `EMBED_DIM`에 차원을 적는다.
 - 모델은 마지막 사용 뒤 1800초 동안 메모리에 둔다. 메모리가 모자라면 `LOCAL_GGUF_IDLE_SECONDS`를 줄이고, 첫 질문의 지연을 없애려면 `0`을 적는다.
 - **원격으로 적재한 폴더에서 비우지 않는다.** 저장된 벡터와 질문의 벡터를 다른 실행기가 만들게 되는데 이 설정에서는 그 경고가 없다. 같은 KURE-v1이면 짧은 글의 차이는 작지만, 512토큰을 넘는 글은 로컬 모델이 창으로 나눠 합치므로 더 크다. 새 폴더에 다시 적재하는 편이 낫다.

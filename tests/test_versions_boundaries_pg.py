@@ -35,7 +35,7 @@ def test_cli_load_writes_on_installed_store(db, monkeypatch, tmp_path, options):
     line = loader_line(batch(law_item()), build)
     path.write_text(json.dumps(line) + '\n', encoding='utf-8')
     stores = SimpleNamespace(graph=db.graph, vector=db.vec, doc=db.docs, sql=db.sql)
-    monkeypatch.setattr(cli, '_versions_write_stores', lambda: stores)
+    monkeypatch.setattr(cli, '_versions_write_stores', lambda *, embeds: stores)
     monkeypatch.setattr(cli, '_versions_principal', lambda: db.principal)
     before = db.snapshot()
     result = CliRunner().invoke(cli.main, ['versions', 'load', '--pack', PACK, '--input', str(path), *options])

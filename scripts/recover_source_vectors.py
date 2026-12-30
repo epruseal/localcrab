@@ -414,7 +414,11 @@ def _main(argv: list[str] | None = None) -> int:
         parser.error("--apply requires --backup-to")
     from opencrab.config import get_settings
     from opencrab.stores.backup import verify_backup_set
-    from opencrab.stores.factory import make_sql_store, make_vector_store
+    from opencrab.stores.factory import (
+        make_sql_store,
+        make_vector_store,
+        refuse_unready_local_model,
+    )
 
     settings = get_settings()
     if not _supported_settings(settings):
@@ -427,6 +431,8 @@ def _main(argv: list[str] | None = None) -> int:
             print("refused: --backup-to must be an existing directory outside the data directory", file=sys.stderr)
             return 1
     principal = require_local_principal()
+    if args.apply:
+        refuse_unready_local_model(settings)
     # An old doc_store.db can stay in a single root. Its text must not replace a current vector.
     reader = SourceReader(Path(settings.local_data_dir) / (single or "doc_store.db"))
     sql = make_sql_store(settings)
