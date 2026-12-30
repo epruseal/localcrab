@@ -409,7 +409,7 @@ def stack_factory(tmp_path):
     return build
 
 
-@pytest.mark.parametrize(("copies", "real", "limit"), [(50, 10, 10), (90, 20, 20)])
+@pytest.mark.parametrize(("copies", "real", "limit"), [(50, 10, 10), (90, 50, 50)])
 def test_copies_beyond_the_rerank_cap_do_not_shrink_the_result(stack_factory, copies, real, limit):
     # rerank_limit is smaller than the copy count, so a cut before the fold
     # leaves only the copies and the fold reduces them to one result.

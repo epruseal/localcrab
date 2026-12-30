@@ -13,7 +13,7 @@ from tests.test_issue1090_claim_status import _rest, _run
 from tests.test_prepared_load import SECOND, world  # noqa: F401
 from tests.test_query_lexical_reservation import _hybrid
 
-MORE = "limit: the search stopped before it had {} results; a larger limit or a narrower question can find more"
+MORE = "limit: the search stopped before it had {} results; a narrower question or a limit above 40 can find more"
 NARROW = "limit: the search stopped before it had {} results; more can match, so ask a narrower question"
 RERANK = "limit: a query with reranking returns at most 80 results; more can match"
 WORD = "여과기"
@@ -65,7 +65,7 @@ def test_the_fragments_of_one_document_can_fill_the_search(shelf, rerank):
     for scope in ({"pack_ids": [PACK]}, {}):
         assert _ask(dep, limit=10, use_rerank=rerank, **scope) == ({"manual"}, [MORE.format(10)])
         # 알린 대로 하면 모두 나온다. 이때는 줄이 없다.
-        assert _ask(dep, limit=25, use_rerank=rerank, **scope) == ({"manual", *OTHERS}, [])
+        assert _ask(dep, limit=41, use_rerank=rerank, **scope) == ({"manual", *OTHERS}, [])
         # 결과가 limit만큼 찼다.
         assert _ask(dep, limit=1, use_rerank=rerank, **scope) == ({"manual"}, [])
 
@@ -87,8 +87,8 @@ def test_rest_and_the_command_give_the_same_line(shelf):
 
 def test_the_highest_row_limit_does_not_ask_for_a_larger_limit(shelf):
     dep = shelf(200)
-    assert _ask(dep, limit=25, pack_ids=[PACK]) == ({"manual"}, [MORE.format(25)])
-    assert _ask(dep, limit=100, pack_ids=[PACK]) == ({"manual"}, [NARROW.format(100)])
+    assert _ask(dep, limit=40, pack_ids=[PACK]) == ({"manual"}, [MORE.format(40)])
+    assert _ask(dep, limit=41, pack_ids=[PACK]) == ({"manual"}, [NARROW.format(41)])
 
 
 def test_a_large_limit_without_reranking_tells_that_the_search_stopped():
