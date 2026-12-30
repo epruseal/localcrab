@@ -26,6 +26,7 @@ uses ("alice", "mallory", "someone-else") as a ``users`` row via
 
 from __future__ import annotations
 
+from unicodedata import normalize
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -152,6 +153,23 @@ def _vanish_row(sql_, pack_id, owner_id):
 
 
 class TestNormalPath:
+    @pytest.mark.parametrize("title, expected", [
+        ("여름 정원", "여름-정원"),
+        (normalize("NFD", "여름 정원"), "여름-정원"),
+        (normalize("NFD", "가을 정원 2027"), "가을-정원-2027"),
+        (normalize("NFD", "Café 정원"), "cafe-정원"),
+        ("Café garden", "caf-garden"),
+        ("Garden Notes", "garden-notes"),
+        ("2027", "2027"),
+        ("\u1113\u1161", "pack"),
+    ])
+    def test_auto_id_joins_only_hangul(self, sql, title, expected):
+        """id에서만 한글 자모를 합친다. 등록부에는 받은 제목을 그대로 쓴다."""
+        result = _create(_base_ctx(sql), title=title)
+        assert "error" not in result, result
+        assert result["pack_id"] == expected
+        assert get_pack(sql, expected)["title"] == title
+
     def test_normal_creates_ready_pack_and_ingests(self, sql):
         ctx = _base_ctx(sql)
         result = _create(ctx, title="My Pack", pack_id="my-pack")
