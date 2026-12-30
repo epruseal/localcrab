@@ -392,23 +392,22 @@ def name_finder(question: str) -> Callable[[str, str], bool] | None:
 WordCounts = tuple[int, Mapping[str, int]]
 
 
-def code_phrases(question: str) -> dict[str, set[tuple[str, ...]]]:
+def code_phrases(question: str, *, mixed: bool = True) -> dict[str, set[tuple[str, ...]]]:
     """The other forms of the codes of ``question`` in the node index (#1332), as phrases: the last word and the words before it.
 
     The last word has each particle and ending that can follow it. A split code that is a sure name has its own
-    form here too, because the search must count the documents with it.
+    form here too, because the search must count the documents with it. ``mixed`` adds ``Code.mixed_forms``.
     """
-    found: dict[str, set[tuple[str, ...]]] = {}
+    before: dict[str, set[tuple[str, ...]]] = {}  # A code has many forms and few last words.
     for code in codes(question):
-        for *before, last in (*code.node_forms, *([code.node_words] if code.sure else [])):
-            for form in code_ends(last):
-                found.setdefault(form, set()).add(tuple(before))
-    return found
+        for *words, last in (*code.node_forms, *(code.mixed_forms if mixed else []), *([code.node_words] if code.sure else [])):
+            before.setdefault(last, set()).add(tuple(words))
+    return {form: phrases for last, phrases in before.items() for form in code_ends(last)}  # Only Hangul follows a last word.
 
 
 def code_ends(last: str) -> list[str]:
     """``word_forms`` of the last word of a code. An ending can follow its number too, as nothing else is before it ("KT-4417입니다")."""
-    return [*word_forms(last), *((last + ending for ending in (*_NAME_ENDINGS, *code_particles(last))) if last.isdecimal() else ())]
+    return [*word_forms(last), *((last + ending for ending in (*_NAME_ENDINGS, *code_particles(last))) if last.replace("_", "").isdecimal() else ())]
 
 
 class WordHits(list[Any]):

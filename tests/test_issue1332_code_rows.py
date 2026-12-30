@@ -191,10 +191,12 @@ def test_two_forms_in_a_question_do_not_join_a_number(make):  # noqa: F811
     "ISO 9001:2015", "KS 9814:2019", "GDPR 2016:679", "EN 60335-1:12", "LOG 17:60", "LOG 17:359", "LOG 117:35",
     "IEC 61000-4-2", "ISO 9001-2015", "KT 4417-2", "MIL 810-461", "KT 4417-4420",
     "KT 4417 A 모델", "RTX 5090 X", "KT 4417 C 버전", "KT 4417 V", "KT 4417 GB형", "KT 4417 A급", "KT 4417 ST", "KT 4417 MBX", "KT 4417 GB5",
-    "KT 4417 US 버전", "KT 4417 DB 서버", "ISO 9001 MS 인증", "RTX 4090 FPS 측정", "ISO 15408 CC 인증", "CENTOS 7 RPM 저장소", "MX 518 DPI 설정",
+    "KT 4417 US 버전", "KT 4417 DB 서버", "ISO 9001 MS 인증", "Oracle 19 DB 설치", "oracle 19 db", "MySQL 80 DB 백업", "SQL 2019 DB는",
+    "ORA 600 DB 오류", "HTTP 404 DB 오류", "Office 365 MS 계정", "Exchange 2019 MS 서버", "HP 1020 PT 자료", "KS 9814 PSI 시험",
+    "RTX 4090 FPS 측정", "ISO 15408 CC 인증", "CENTOS 7 RPM 저장소", "MX 518 DPI 설정",
     "WINDOWS 11 KB 목록", "ISO 17025 CAL 성적서", "KT 4417 WH", "RX 78 MG 건담", "KT 4417 kg 15", "KT 4417\nMB: 가나다", "KT 4417\n% 할인",
-    "KT 4417 LM 9900", "NE 555 LM-358 회로", "ISO 9001 GB/T 19001 대응표", "ISO 9001 GB/Z 19579", "ISO 9001 GB 19001", "ISO 9001 GB\u201119001",
-    "WINDOWS 11 KB-5001330", "WINDOWS 11 KB5001330",
+    "KT 4417 LM 9900", "NE 555 LM-358 회로", "ISO 9001 GB/T 19001 대응표", "ISO 9001 GB/Z 19579", "ISO 9001 GB/T19001", "ISO 9001 GB 19001", "ISO 9001 GB\u201119001",
+    "WINDOWS 11 KB-5001330", "WINDOWS 11 KB\u20115001330", "WINDOWS 11 KB\u20135001330", "WINDOWS 11 KB5001330",
     "IS 300", "RTX 5090", "KT 4417만 원인 분석", "KT 4417만 원격 제어", "KT 4417만 원가계산 방법", "KT 4417만 엔진 교체"])
 def test_a_standard_or_a_model_is_a_code_in_both_forms(text):
     """규격 번호와 품번은 뒤에 금액, 시각, 단위와 닮은 것이 와도 붙여 쓴 꼴과 서로 찾는다(#1437)."""

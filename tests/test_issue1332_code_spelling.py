@@ -68,6 +68,8 @@ def test_the_forms_of_a_code(question, forms):
     [code] = codes(question)
     assert set(code.source_forms) == forms
     assert set(code.node_forms) | {code.node_words} == {*forms, code.source_words, *(("_".join(form),) for form in (*forms, code.source_words))}
+    assert all(len(form) > 1 and any("_" in word for word in form) for form in code.mixed_forms)  # #1438
+    assert {tuple("_".join(form).split("_")) for form in code.mixed_forms} <= {*forms, code.source_words}
 
 
 @pytest.mark.parametrize("question", [
@@ -657,3 +659,148 @@ def test_split_numbers_in_extra_hits(store, make):  # noqa: F811
             hits = search("KT-44-17 참고", limit)
             assert {h["node_id"] for h in (*hits, *hits.more) if SURE_NAMES in h} == {"split", "also"}
             assert all(h["score"] > 0 and SURE_NAMES in h for h in hits.more)
+
+
+# ───────────────────── 구분자를 섞은 코드(#1438) ─────────────────────
+
+
+MIXED = {
+    "QX7R20": ["QX7R20", "QX-7-R20", "QX_7_R20", "QX7_R20", "QX-7 R20", "QX_7-R20", "QX-7_R20"],
+    "STM32F103": ["STM32F103", "STM-32-F103", "STM_32-F103", "STM-32_F103", "STM32_F-103", "STM_32F-103"],
+    "ABC-DEF-12-34": ["ABC-DEF-12-34", "ABC_DEF_12-34", "ABC_DEF-12_34", "ABC-DEF_12-34", "ABC_DEF12-34"],
+    "XY-12-34": ["XY-12-34", "XY_12-34", "XY-12_34", "XY12_34", "XY_12_34"],
+}
+# 색인은 노드 id의 낱말도 담으므로 id에 코드를 적지 않는다.
+MIXED_ROWS = {f"same{group}:{i}": f"{written} 표시" for group, each in enumerate(MIXED.values()) for i, written in enumerate(each)}
+MIXED_NEAR = {"r21": "QX_7-R21 표시", "f104": "STM_32-F104 표시", "35": "ABC_DEF_12-35 표시", "36": "XY_12-36 표시", "long": "QX_7-R200 표시", "head": "NQX_7-R20 표시"}
+
+
+def test_a_code_with_few_parts_has_each_mix_of_hyphens_and_underscores():
+    """밑줄은 노드 색인에서만 낱말을 잇는다. 안쪽을 나눈 꼴이 많아도 섞은 꼴은 모두 있다."""
+    for question, own in (("QX7R20", 3 ** 3), ("ABC-DEF-12-34", 3 * 3 * 2), ("XY-12-34", 3 * 2)):
+        [code] = codes(question)
+        forms = {form for form in (*code.node_forms, *code.mixed_forms, code.node_words) if "".join(form).replace("_", "") == code.name}
+        parts = re.findall("[a-z]+|[0-9]+", code.name) if question == "QX7R20" else question.lower().split("-")
+        whole = {form for form in forms if re.fullmatch("[ _]?".join(parts), " ".join(form))}
+        assert len(whole) == own, question
+        assert code.node_words not in (*code.node_forms, *code.mixed_forms) and not {*code.node_forms} & {*code.mixed_forms}
+        assert not any("_" in word for form in code.source_forms for word in form), "원문 색인은 밑줄에서도 나눈다"
+    [code] = codes("AB12CD34E")
+    assert code.mixed_forms == [], "조각이 다섯이면 섞은 꼴을 찾지 않는다"
+
+
+def _check_mixed(search: Any) -> None:
+    """어느 꼴로 물어도 그 코드의 글이 모두, 그 글만 앞에 있고 이름의 표시가 있다."""
+    for group, (name, all_written) in enumerate(MIXED.items()):
+        rows = {key for key in MIXED_ROWS if key.startswith(f"same{group}:")}
+        for question in (written for written in all_written if " " not in written):
+            hits = search(question, 30)
+            asked = question.lower() if re.fullmatch(r"\w+", question) else name.replace("-", "").lower()
+            assert {h["node_id"] for h in hits if asked in h.get(SURE_NAMES, ())} == rows == {h["node_id"] for h in hits[:len(rows)]}, question
+
+
+@pytest.mark.parametrize("where", ["source", "node"])
+def test_each_mix_finds_each_mix(store, where):  # noqa: F811
+    rows = {**OTHER, **MIXED_ROWS, **MIXED_NEAR}
+    of_sources, of_nodes, _ask_all = store({}, rows) if where == "source" else store(rows, {})
+    _check_mixed(of_sources if where == "source" else of_nodes)
+
+
+def test_each_mix_finds_each_mix_in_memory(make):  # noqa: F811
+    hq = make({**OTHER, **MIXED_ROWS, **MIXED_NEAR}, memory=True)
+    _check_mixed(lambda question, limit: _nodes(hq, question, limit))
+
+
+def test_each_mix_finds_each_mix_in_postgres(tmp_path, monkeypatch):
+    """PostgreSQL의 노드는 메모리 색인으로 찾는다. 원문 검색은 #1332부터 다른 꼴을 찾지 않는다."""
+    from tests._version_pg_env import PG_URL
+    from tests._version_search_pg_env import PACK, PgSearchEnv
+
+    if not PG_URL:
+        pytest.skip("PostgreSQL 시험 주소가 없다.")
+    env = PgSearchEnv(tmp_path, monkeypatch, install=False)
+    try:
+        for key, text in {**OTHER, **MIXED_ROWS, **MIXED_NEAR}.items():
+            env.seed_node(key, props={"summary": text})
+        _check_mixed(lambda question, limit: env.hybrid._bm25_search(question, None, limit, pack_ids=[PACK]))
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize(("question", "written"), [
+    (name, written) for name, written in (("QX7R20", "QX_7-R20"), ("QX7R20", "QX-7_R20"), ("STM32F103", "STM_32-F103"), ("ABC-DEF-12-34", "ABC_DEF_12-34"))
+])
+def test_a_mixed_form_ranks_as_the_hyphens_do(store, question, written):  # noqa: F811
+    """첫 자리와 이름의 표시가 이음표로만 적은 글과 같고, 없다고 알리지 않는다."""
+    def found(text: str) -> Any:
+        _of_sources, of_nodes, ask = store({**OTHER, **MIXED_NEAR, "right": f"{text} 표시는 이송 벨트의 장력이 풀린 것이다"}, {})
+        outcome = ask(f"{question}은 무슨 뜻인가")
+        return ([(h["node_id"], h.get(RARE_NAME), h.get(SURE_NAMES)) for h in of_nodes(question)][:1],
+                outcome.results[0].node_id, _lines(outcome))
+
+    hyphens = "-".join(re.findall("[A-Z]+|[0-9]+", question))
+    assert found(written) == found(hyphens)
+    hits, first, told = found(written)
+    assert hits == [("right", True, (question.replace("-", "").lower(),))] and first == "right" and not told
+
+
+@pytest.fixture(params=["single", "five", "memory"])
+def nodes_of(request, make, tmp_path, monkeypatch):  # noqa: F811
+    """노드를 담고 찾는 함수를 주는 저장소 셋: SQLite의 두 배치와 메모리 색인."""
+    from tests._version_env import PACK
+    from tests._version_search_env import SearchEnv
+
+    opened: list[Any] = []
+
+    def load(rows: dict[str, str]) -> Any:
+        if request.param != "single":
+            hq = make(rows, memory=request.param == "memory")
+            return lambda question, limit=50: _nodes(hq, question, limit)
+        opened.append(env := SearchEnv(tmp_path / f"n{len(opened)}", monkeypatch, install=False))
+        for key, text in rows.items():
+            env.seed_node(key, props={"summary": text})
+        return lambda question, limit=50: env.hybrid._bm25_search_with_warnings(question, pack_ids=[PACK], spaces=None, limit=limit)[0]
+
+    yield load
+    for env in opened:
+        env.close()
+
+
+def _surely(hits: Any) -> dict[str, Any]:
+    return {h["node_id"]: h.get(SURE_NAMES) for h in hits}
+
+
+@pytest.mark.parametrize("other", ["QX_7-R20", "QX_7, R20"])
+def test_too_many_mixed_forms_hide_no_form_that_was_found_before(nodes_of, monkeypatch, other):
+    """섞은 꼴까지 세어 상한을 넘으면 섞은 꼴만 빼고 다시 찾는다. 쉼표로 나눈 글은 구문에는 맞지만 코드가 아니다."""
+    monkeypatch.setattr(bm25, "MOST_RESPELLED", 4)
+    few, many = ({**OTHER, "hyphen": "QX-7-R20 표시", "kt": "KT-4417 표시", **{f"m{i}": f"{other} 표시" for i in range(n)}} for n in (3, 4))
+    is_code = "," not in other
+    search = nodes_of(few)
+    assert _surely(search("QX7R20")) == {"hyphen": ("qx7r20",), **({f"m{i}": ("qx7r20",) for i in range(3)} if is_code else {})}, "상한과 같은 수는 모두 찾는다"
+    search = nodes_of(many)
+    hits = search("QX7R20")
+    assert _surely(hits) == {"hyphen": ("qx7r20",)} and hits[0][RARE_NAME]
+    assert _surely(search("KT4417 QX7R20")) == {"hyphen": ("qx7r20",), "kt": ("kt4417",)}
+    assert not hits.absent_names and hits.common_names == set()
+
+
+def test_too_many_forms_without_the_mixed_ones_are_left_as_they_are(nodes_of, monkeypatch):
+    monkeypatch.setattr(bm25, "MOST_RESPELLED", 4)
+    hits = nodes_of({**OTHER, **{f"h{i}": "QX-7-R20 표시" for i in range(5)}, "mixed": "QX_7-R20 표시"})("QX7R20")
+    assert list(hits) == [] and not hits.absent_names
+    hits = nodes_of({**OTHER, **{f"m{i}": "QX_7-R20 표시" for i in range(5)}})("QX7R20")
+    assert list(hits) == [] and not hits.absent_names, "읽지 않은 글에 있으므로 없다고 하지 않는다"
+    hits = nodes_of({**OTHER, **{f"m{i}": "QX_7-R20 표시" for i in range(5)}})("QX-7-R20")
+    assert not hits.absent_names and hits.common_names == {"qx7r20"}, "메모리 색인은 없는 이름을 세지 않으므로 흔한 이름으로 본다"
+    hits = nodes_of({**OTHER, "kt": "KT-4417 표시", **{f"m{i}": "QX_7-R20 표시" for i in range(5)}})("KT4417 QX7R20")
+    assert _surely(hits) == {"kt": ("kt4417",)} and not hits.absent_names, "다른 코드의 글을 읽었어도 같다"
+
+
+@pytest.mark.parametrize("ending", ["", "은", "이다", "입니다", "인데", "이면"])
+def test_a_mixed_form_with_an_ending_is_found(nodes_of, ending):
+    """밑줄로 이은 숫자(`9814_1`)의 뒤에도 "이다"의 꼴이 붙는다."""
+    search = nodes_of({**OTHER, "ks": f"KS-9814_1{ending} 표시", "xy": f"XY-12_34{ending} 표시", "qx": f"QX_7-R20{ending} 표시"})
+    for question, key in (("KS9814-1", "ks"), ("XY-12-34", "xy"), ("QX7R20", "qx")):
+        hits = search(question)
+        assert question.replace("-", "").lower() in (_surely(hits)[key] or ()) and not hits.absent_names, question
