@@ -360,10 +360,8 @@ def embedded_first(store: Any, texts: Sequence[str], *, check: bool = True) -> I
     이 쓰기만의 표를 연다. 여기서 난 실패가 같은 글을 쓰는 뒤의 행까지 실패시키지 않는다.
 
     벡터 표의 차원이 저장소를 연 뒤에 다르게 정해졌으면 여기서 거부한다(#1494). 아직 아무것도 쓰지 않았다.
+    임베딩하는 동안에도 정해질 수 있으므로 그 뒤에 본다.
     """
-    require = getattr(store, "require_dimension", None)
-    if check and require is not None and getattr(store, "available", False):
-        require()
     table = _current.get()
     if table is None:
         table = _Table()
@@ -372,4 +370,7 @@ def embedded_first(store: Any, texts: Sequence[str], *, check: bool = True) -> I
     with nullcontext() if table is _current.get() else _open(table):
         # 준비가 이미 실패한 글은 쓰기가 자기 차례에 그 예외를 올린다.
         prepare(store, [texts], retry=False)
+        require = getattr(store, "require_dimension", None)
+        if check and require is not None and getattr(store, "available", False):
+            require()
         yield
