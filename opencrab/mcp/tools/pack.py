@@ -130,16 +130,15 @@ def _pack_error(ctx: dict[str, Any], slug: str, subject_id: str, message: str,
 
 
 def _slugify(text: str) -> str:
-    """Generate a URL-safe pack_id slug from a title string.
+    """Make a pack id from a title.
 
-    Strips MCP surrogate junk first (``_clean_str``) then delegates to the
-    shared slugify with ``allow_hangul=True``. Dropping Hangul collapsed every
-    all-Korean title onto the same fallback (``pack``), so distinct Korean packs
-    would have collided on one id — keeping Hangul makes the slug faithful.
+    The id keeps Hangul. Without it, every all-Korean title yields the same ``pack``.
+    A decomposed title, such as a macOS file name, gives the same id as a composed one (#1457).
     """
     from opencrab.mcp.tools import _clean_str
+    from opencrab.ontology.text_cues import join_jamo
 
-    return slugify(_clean_str(text), allow_hangul=True, fallback="pack")
+    return slugify(join_jamo(_clean_str(text)), allow_hangul=True, fallback="pack")
 
 
 def _nine_space_hint() -> str:
@@ -2237,7 +2236,10 @@ def _auto_source_slot(
             # A write that failed can have reached only the node, so the title of the node is the newest one.
             if (node.get("title") or "") != (kept.get("title") or ""):
                 kept = {**kept, "title": node.get("title") or ""}
-            props = {k: v for k, v in strip_retired_keys(node).items() if k not in (*NODE_STAMPED, *NODE_FIELDS)}
+            # An old node can have a name or a ``node_id`` that the store refuses now. The retry did not send it.
+            left_out = {*NODE_STAMPED, *NODE_FIELDS, "node_digest", "space_id", "property_decode_error"}
+            props = {k: v for k, v in strip_retired_keys(node).items()
+                     if k not in left_out and (k != "node_id" or v == key)}
             return key, kept, (props, digest or None), None
         except Exception as exc:  # noqa: BLE001 -- the text at the id can be another one
             logger.warning("stored text not read error_type=%s", type(exc).__name__)

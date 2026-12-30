@@ -354,3 +354,58 @@ def test_the_envelope_warning_is_the_one_the_query_writes():
     from opencrab.ontology import query
 
     assert WARNING in json.dumps([value for value in vars(query).values() if isinstance(value, str)])
+
+
+def test_query_without_local_model(local, folder, tmp_path):
+    """모델을 잃어도 벡터 검색 실패를 알리고 낱말로 찾은 글을 돌려준다."""
+    from opencrab.ontology.leg_failure import VECTOR_FAILED
+
+    folder("")
+    path = tmp_path / "leaf.txt"
+    path.write_text("나사를 조인다", encoding="utf-8")
+    assert _run("ingest", str(path))[0].exit_code == 0
+    local.kure.unlink()
+    done, answer = _run("query", "나사", "--json-envelope")
+    assert done.exit_code == 0 and VECTOR_FAILED in done.stderr, answer
+    assert "나사를 조인다" in json.dumps(json.loads(done.stdout)["results"], ensure_ascii=False)
+
+
+def test_first_vector_writers(local, tmp_path, monkeypatch):
+    """쓰기 입구는 첫 벡터 표에 틀린 차원을 고정하지 않는다."""
+    from opencrab.stores import single_create
+    from opencrab.stores.factory import make_vector_store
+    from scripts import import_obsidian_vault, recover_source_vectors, seed_ontology
+
+    root = tmp_path / "store"
+    root.mkdir()
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(root))
+    cfg = _settings(LOCAL_DATA_DIR=str(root), STORAGE_MODE="sqlite", VECTOR_BACKEND="sqlite-vec",
+                    SINGLE_SQLITE_FILE="", EMBED_DIM=3)
+    single_create.create_root(cfg, issue_token=False)
+    monkeypatch.setattr("opencrab.config.get_settings", lambda: cfg)
+    path = tmp_path / "batch.json"
+    path.write_text('{"ok": true}', encoding="utf-8")
+    for args in (["claim-status", "leaf", "validated"], ["versions", "record", "--input", str(path)],
+                 ["versions", "load", "--pack", "garden", "--input", str(path)],
+                 ["versions", "migrate", "--pack", "garden", "--input", str(tmp_path), "--plan", str(path), "--apply"]):
+        done, text = _run(*args)
+        assert done.exit_code == 1 and ("EMBED_DIM" in text or "version_write_failed" in text), (args, text)
+    with pytest.raises(LocalModelNotReadyError, match="EMBED_DIM"):
+        seed_ontology.seed()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "note.md").write_text("petal", encoding="utf-8")
+    monkeypatch.setattr(import_obsidian_vault, "get_settings", lambda: cfg)
+    with pytest.raises(LocalModelNotReadyError, match="EMBED_DIM"):
+        import_obsidian_vault.import_vault(vault, root)
+    with pytest.raises(LocalModelNotReadyError, match="EMBED_DIM"):
+        recover_source_vectors._main(["--approved", str(path), "--run-dir", str(tmp_path / "run"),
+                                      "--backup-to", str(tmp_path), "--apply"])
+    cfg.embed_dim = 2
+    make_vector_store(cfg).close()
+    # 쓰지 않는 계획에는 모델이 없어도 된다.
+    local.kure.unlink()
+    assert recover_source_vectors._main(["--approved", str(path), "--run-dir", str(tmp_path / "run")]) == 1
+    for args in (["record"], ["load", "--pack", "garden"]):
+        done, text = _run("versions", *args, "--input", str(path), "--dry-run")
+        assert done.exit_code == 1 and "LocalModelNotReadyError" not in text, (args, text)

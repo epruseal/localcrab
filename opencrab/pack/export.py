@@ -508,11 +508,16 @@ def _first_stop(exc, outer):
 
 
 def _publish(pending, output):
-    """Give the finished file its name. Never replace the file of another writer."""
+    """Publish the finished file. Reserve the name only if a hard link is unavailable."""
     try:
         os.link(pending, output)
-    except OSError:
-        # exFAT and some network folders have no hard links. Reserve the name, then replace only that empty file.
+    except FileExistsError:
+        raise AdminError("output_exists") from None
+    except OSError as exc:
+        # Windows reports EINVAL for a volume without hard links, such as exFAT.
+        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EXDEV, errno.EMLINK,
+                             errno.EINVAL):
+            raise
         try:
             fd = os.open(output, os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
